@@ -90,6 +90,10 @@
 #include "ggml-et.h"
 #endif
 
+#ifdef GGML_USE_GAUDI
+#include "ggml-gaudi.h"
+#endif
+
 namespace fs = std::filesystem;
 
 static std::string path_str(const fs::path & path) {
@@ -152,6 +156,9 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_HEXAGON
         register_backend(ggml_backend_hexagon_reg());
+#endif
+#ifdef GGML_USE_GAUDI
+        register_backend(ggml_backend_gaudi_reg());
 #endif
 #ifdef GGML_USE_CANN
         register_backend(ggml_backend_cann_reg());
@@ -587,6 +594,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("virtgpu", silent, dir_path);
     ggml_backend_load_best("opencl", silent, dir_path);
     ggml_backend_load_best("hexagon", silent, dir_path);
+    ggml_backend_load_best("gaudi", silent, dir_path);
     ggml_backend_load_best("musa", silent, dir_path);
     ggml_backend_load_best("openvino", silent, dir_path);
     ggml_backend_load_best("cpu", silent, dir_path);
