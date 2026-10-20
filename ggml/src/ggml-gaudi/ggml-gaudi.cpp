@@ -488,25 +488,12 @@ static const ggml_backend_device_i ggml_backend_gaudi_device_interface = {
 
 // backend reg
 //
-// Declaration order untangles a cycle: the interface vtable needs the
-// accessors (by address), the registry constructor needs the vtable, and the
-// accessor definitions need the complete registry type — so prototypes, then
-// vtable, then the registry class, then the accessor bodies.
-static const char * ggml_backend_gaudi_reg_get_name(ggml_backend_reg_t reg);
-static size_t       ggml_backend_gaudi_reg_get_device_count(ggml_backend_reg_t reg);
-static ggml_backend_dev_t ggml_backend_gaudi_reg_get_device(ggml_backend_reg_t reg, size_t index);
-static void *       ggml_backend_gaudi_reg_get_proc_address(ggml_backend_reg_t reg, const char * name);
-
-static const ggml_backend_reg_i ggml_backend_gaudi_reg_interface = {
-    /* .get_name          = */ ggml_backend_gaudi_reg_get_name,
-    /* .get_device_count  = */ ggml_backend_gaudi_reg_get_device_count,
-    /* .get_device        = */ ggml_backend_gaudi_reg_get_device,
-    /* .get_proc_address  = */ ggml_backend_gaudi_reg_get_proc_address,
-};
-
 // One-time registry initialization runs in the constructor; the function-local
 // static in ggml_backend_gaudi_reg() gives thread-safe single construction
-// (C++ magic statics), so no mutex/flag dance is needed.
+// (C++ magic statics), so no mutex/flag dance is needed. The interface vtable
+// and its accessors are members of the registry class — accessor bodies
+// defined in-class are compiled in complete-class context, so no
+// declaration-order gymnastics are required.
 struct ggml_backend_gaudi_reg_context {
     ggml_backend_reg                reg;
     std::vector<ggml_backend_dev_t> devices;
@@ -524,38 +511,49 @@ struct ggml_backend_gaudi_reg_context {
         }
 
         reg = ggml_backend_reg{ /* .api_version = */ GGML_BACKEND_API_VERSION,
-                                /* .iface       = */ ggml_backend_gaudi_reg_interface,
+                                /* .iface       = */ iface,
                                 /* .context     = */ this };
     }
+
+    static ggml_backend_gaudi_reg_context * from_reg(ggml_backend_reg_t reg) {
+        return (ggml_backend_gaudi_reg_context *) reg->context;
+    }
+
+    static const char * get_name(ggml_backend_reg_t reg) {
+        GGML_UNUSED(reg);
+
+        return GGML_GAUDI_NAME;
+    }
+
+    static size_t get_device_count(ggml_backend_reg_t reg) {
+        return from_reg(reg)->devices.size();
+    }
+
+    static ggml_backend_dev_t get_device(ggml_backend_reg_t reg, size_t index) {
+        ggml_backend_gaudi_reg_context * ctx = from_reg(reg);
+
+        GGML_ASSERT(index < ctx->devices.size());
+
+        return ctx->devices[index];
+    }
+
+    static void * get_proc_address(ggml_backend_reg_t reg, const char * name) {
+        GGML_UNUSED(reg);
+        GGML_UNUSED(name);
+
+        // reserved for future use
+        return nullptr;
+    }
+
+    static const ggml_backend_reg_i iface;
 };
 
-static const char * ggml_backend_gaudi_reg_get_name(ggml_backend_reg_t reg) {
-    GGML_UNUSED(reg);
-
-    return GGML_GAUDI_NAME;
-}
-
-static size_t ggml_backend_gaudi_reg_get_device_count(ggml_backend_reg_t reg) {
-    ggml_backend_gaudi_reg_context * ctx = (ggml_backend_gaudi_reg_context *) reg->context;
-
-    return ctx->devices.size();
-}
-
-static ggml_backend_dev_t ggml_backend_gaudi_reg_get_device(ggml_backend_reg_t reg, size_t index) {
-    ggml_backend_gaudi_reg_context * ctx = (ggml_backend_gaudi_reg_context *) reg->context;
-
-    GGML_ASSERT(index < ctx->devices.size());
-
-    return ctx->devices[index];
-}
-
-static void * ggml_backend_gaudi_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
-    GGML_UNUSED(reg);
-    GGML_UNUSED(name);
-
-    // reserved for future use
-    return nullptr;
-}
+const ggml_backend_reg_i ggml_backend_gaudi_reg_context::iface = {
+    /* .get_name          = */ ggml_backend_gaudi_reg_context::get_name,
+    /* .get_device_count  = */ ggml_backend_gaudi_reg_context::get_device_count,
+    /* .get_device        = */ ggml_backend_gaudi_reg_context::get_device,
+    /* .get_proc_address  = */ ggml_backend_gaudi_reg_context::get_proc_address,
+};
 
 // backend registry, called only once for the gaudi backend
 ggml_backend_reg_t ggml_backend_gaudi_reg() {
