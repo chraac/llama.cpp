@@ -52,30 +52,24 @@
 
 /**
  * @brief Static information about the Gaudi devices on this host.
+ *
+ * Probing runs in the constructor; the function-local static in
+ * ggml_gaudi_info() gives thread-safe single construction (C++ magic
+ * statics). The next milestone probes via the hlthunk shim (dlopen
+ * libhlthunk.so → hlthunk_init and device enumeration). Until then the
+ * backend reports zero devices, which is a valid state: the backend still
+ * registers, but no device is exposed to the scheduler.
  */
 struct ggml_gaudi_device_info {
     int32_t device_count = 0;
+
+    ggml_gaudi_device_info() {
+        GGML_LOG_INFO("ggml_gaudi_device_info: H0 scaffold, no device probe yet — reporting 0 devices\n");
+    }
 };
 
-/**
- * @brief Probes the host for Gaudi devices.
- *
- * The next milestone probes via the hlthunk shim (dlopen libhlthunk.so →
- * hlthunk_init and device enumeration). Until then the backend reports zero
- * devices, which is a valid state: the backend still registers, but no device
- * is exposed to the scheduler.
- */
-static ggml_gaudi_device_info ggml_gaudi_init() {
-    ggml_gaudi_device_info info;
-
-    info.device_count = 0;
-    GGML_LOG_INFO("%s: H0 scaffold, no device probe yet — reporting 0 devices\n", __func__);
-
-    return info;
-}
-
 static const ggml_gaudi_device_info & ggml_gaudi_info() {
-    static ggml_gaudi_device_info info = ggml_gaudi_init();
+    static ggml_gaudi_device_info info;
     return info;
 }
 
