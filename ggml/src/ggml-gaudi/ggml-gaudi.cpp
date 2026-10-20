@@ -37,8 +37,11 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -53,18 +56,34 @@
 /**
  * @brief Static information about the Gaudi devices on this host.
  *
- * Probing runs in the constructor; the function-local static in
+ * The probe runs in the constructor; the function-local static in
  * ggml_gaudi_info() gives thread-safe single construction (C++ magic
- * statics). The next milestone probes via the hlthunk shim (dlopen
- * libhlthunk.so → hlthunk_init and device enumeration). Until then the
- * backend reports zero devices, which is a valid state: the backend still
- * registers, but no device is exposed to the scheduler.
+ * statics). It counts the accel subsystem nodes the habanalabs KMD creates
+ * (/dev/accel/accelN, one per card; control nodes like accelControlDcp0 are
+ * skipped) — a presence check only. The usability probe (hlthunk init,
+ * firmware) arrives with the H1 shim; until then a present card registers as
+ * a device that claims no ops.
  */
 struct ggml_gaudi_device_info {
     int32_t device_count = 0;
 
     ggml_gaudi_device_info() {
-        GGML_LOG_INFO("ggml_gaudi_device_info: H0 scaffold, no device probe yet — reporting 0 devices\n");
+        std::error_code ec;
+        for (const auto & entry : std::filesystem::directory_iterator("/dev/accel", ec)) {
+            std::string name = entry.path().filename().string();
+
+            // keep accelN only (skip accelControlDcp* etc.)
+            if (name.size() <= 5 || name.compare(0, 5, "accel") != 0 ||
+                !std::all_of(name.begin() + 5, name.end(), [](char c) { return std::isdigit((unsigned char) c); })) {
+                continue;
+            }
+
+            if (device_count < GGML_GAUDI_MAX_DEVICES) {
+                device_count++;
+            }
+        }
+
+        GGML_LOG_INFO("ggml_gaudi_device_info: %d Gaudi device(s) found under /dev/accel\n", device_count);
     }
 };
 
