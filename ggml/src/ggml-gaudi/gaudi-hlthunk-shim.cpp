@@ -26,8 +26,8 @@
 
 #include "gaudi-hlthunk-shim.h"
 
+#include "ggml-backend-dl.h"
 #include "ggml-impl.h"
-#include "libdl.h"
 
 #include <cstdlib>
 #include <cstring>

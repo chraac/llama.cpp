@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ggml.h"  // GGML_API
+
 #ifdef _WIN32
 #   define WIN32_LEAN_AND_MEAN
 #   ifndef NOMINMAX
@@ -39,7 +41,9 @@ struct dl_handle_deleter {
 
 using dl_handle_ptr = std::unique_ptr<dl_handle, dl_handle_deleter>;
 
-dl_handle * dl_load_library(const fs::path & path);
-void * dl_get_sym(dl_handle * handle, const char * name);
-const char * dl_error();
+// exported so backend libraries (which link only ggml-base) can use them
+// instead of carrying private dlopen shims
+GGML_API dl_handle * dl_load_library(const fs::path & path);
+GGML_API void * dl_get_sym(dl_handle * handle, const char * name);
+GGML_API const char * dl_error();
 
