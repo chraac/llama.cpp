@@ -1,0 +1,220 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-hlthunk-shim.cpp — dlopen the hlthunk library and resolve the pfn set
+// (ggml-hexagon htp-drv pattern). The library is either the real
+// hl-thunk-open lib (device host) or the CI stub from GGML_GAUDI_FAKE.
+
+#include "gaudi-hlthunk-shim.h"
+
+#include "ggml-impl.h"
+
+#include "libdl.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+
+// pfn typedefs — one per extern "C" declaration in the header
+typedef int      (*hlthunk_open_pfn_t)(enum hlthunk_device_name, const char *);
+typedef int      (*hlthunk_close_pfn_t)(int);
+typedef int      (*hlthunk_get_device_count_pfn_t)(enum hlthunk_device_name);
+typedef uint32_t (*hlthunk_get_device_id_from_fd_pfn_t)(int);
+typedef int      (*hlthunk_get_hw_ip_info_pfn_t)(int, struct hlthunk_hw_ip_info *);
+typedef uint64_t (*hlthunk_device_memory_alloc_pfn_t)(int, uint64_t, uint64_t, bool, bool);
+typedef int      (*hlthunk_device_memory_free_pfn_t)(int, uint64_t);
+typedef uint64_t (*hlthunk_device_memory_map_pfn_t)(int, uint64_t, uint64_t);
+typedef uint64_t (*hlthunk_host_memory_map_pfn_t)(int, void *, uint64_t, uint64_t);
+typedef int      (*hlthunk_memory_unmap_pfn_t)(int, uint64_t);
+
+static hlthunk_open_pfn_t                  hlthunk_open_pfn;
+static hlthunk_close_pfn_t                 hlthunk_close_pfn;
+static hlthunk_get_device_count_pfn_t      hlthunk_get_device_count_pfn;
+static hlthunk_get_device_id_from_fd_pfn_t hlthunk_get_device_id_from_fd_pfn;
+static hlthunk_get_hw_ip_info_pfn_t        hlthunk_get_hw_ip_info_pfn;
+static hlthunk_device_memory_alloc_pfn_t   hlthunk_device_memory_alloc_pfn;
+static hlthunk_device_memory_free_pfn_t    hlthunk_device_memory_free_pfn;
+static hlthunk_device_memory_map_pfn_t     hlthunk_device_memory_map_pfn;
+static hlthunk_host_memory_map_pfn_t       hlthunk_host_memory_map_pfn;
+static hlthunk_memory_unmap_pfn_t          hlthunk_memory_unmap_pfn;
+
+// resolved wrappers; reachable only after a successful gaudi_hlthunk_load()
+// (callers gate device creation on it), a null pfn here is a programming error
+
+int hlthunk_open(enum hlthunk_device_name device_name, const char * busid) {
+    return hlthunk_open_pfn(device_name, busid);
+}
+
+int hlthunk_close(int fd) {
+    return hlthunk_close_pfn(fd);
+}
+
+int hlthunk_get_device_count(enum hlthunk_device_name device_name) {
+    return hlthunk_get_device_count_pfn(device_name);
+}
+
+uint32_t hlthunk_get_device_id_from_fd(int fd) {
+    return hlthunk_get_device_id_from_fd_pfn(fd);
+}
+
+int hlthunk_get_hw_ip_info(int fd, struct hlthunk_hw_ip_info * hw_ip) {
+    return hlthunk_get_hw_ip_info_pfn(fd, hw_ip);
+}
+
+uint64_t hlthunk_device_memory_alloc(int fd, uint64_t size, uint64_t page_size, bool contiguous, bool shared) {
+    return hlthunk_device_memory_alloc_pfn(fd, size, page_size, contiguous, shared);
+}
+
+int hlthunk_device_memory_free(int fd, uint64_t handle) {
+    return hlthunk_device_memory_free_pfn(fd, handle);
+}
+
+uint64_t hlthunk_device_memory_map(int fd, uint64_t handle, uint64_t hint_addr) {
+    return hlthunk_device_memory_map_pfn(fd, handle, hint_addr);
+}
+
+uint64_t hlthunk_host_memory_map(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size) {
+    return hlthunk_host_memory_map_pfn(fd, host_virt_addr, hint_addr, host_size);
+}
+
+int hlthunk_memory_unmap(int fd, uint64_t device_virt_addr) {
+    return hlthunk_memory_unmap_pfn(fd, device_virt_addr);
+}
+
+// library loading
+
+using dl_handle_ptr = std::unique_ptr<dl_handle, dl_handle_deleter>;
+
+struct gaudi_hlthunk_state {
+    dl_handle_ptr handle;
+    bool          is_stub = false;
+    std::string   path;
+};
+
+static const gaudi_hlthunk_state & gaudi_hlthunk_state_get() {
+    static gaudi_hlthunk_state state = [] {
+        gaudi_hlthunk_state s;
+
+        // candidate paths in priority order: the CI stub, an explicit
+        // override, then the plain SONAMEs (the builder image installs
+        // libhl-thunk.so with a libhlthunk.so symlink)
+        std::string candidates[4];
+        int         ncandidates = 0;
+
+        if (const char * fake = getenv("GGML_GAUDI_FAKE")) {
+            candidates[ncandidates++] = fake;
+            s.is_stub                 = true;
+        }
+        if (const char * lib = getenv("GGML_GAUDI_LIBRARY")) {
+            candidates[ncandidates++] = lib;
+        }
+        candidates[ncandidates++] = "libhlthunk.so";
+        candidates[ncandidates++] = "libhl-thunk.so";
+
+        for (int i = 0; i < ncandidates; i++) {
+            dl_handle_ptr handle{ dl_load_library(fs::path(candidates[i])) };
+            if (!handle) {
+                GGML_LOG_DEBUG("ggml-gaudi: could not load %s (%s)\n", candidates[i].c_str(), dl_error());
+                continue;
+            }
+
+#define GAUDI_DLSYM(type, pfn, symbol)                                                        \
+    do {                                                                                      \
+        pfn = (type) dl_get_sym(handle.get(), #symbol);                                       \
+        if (nullptr == pfn) {                                                                 \
+            GGML_LOG_ERROR("ggml-gaudi: %s: missing symbol %s\n", candidates[i].c_str(), #symbol); \
+            return s; /* leaves handle empty -> dlclose via unique_ptr */                     \
+        }                                                                                     \
+    } while (0)
+
+            GAUDI_DLSYM(hlthunk_open_pfn_t, hlthunk_open_pfn, hlthunk_open);
+            GAUDI_DLSYM(hlthunk_close_pfn_t, hlthunk_close_pfn, hlthunk_close);
+            GAUDI_DLSYM(hlthunk_get_device_count_pfn_t, hlthunk_get_device_count_pfn, hlthunk_get_device_count);
+            GAUDI_DLSYM(hlthunk_get_device_id_from_fd_pfn_t, hlthunk_get_device_id_from_fd_pfn, hlthunk_get_device_id_from_fd);
+            GAUDI_DLSYM(hlthunk_get_hw_ip_info_pfn_t, hlthunk_get_hw_ip_info_pfn, hlthunk_get_hw_ip_info);
+            GAUDI_DLSYM(hlthunk_device_memory_alloc_pfn_t, hlthunk_device_memory_alloc_pfn, hlthunk_device_memory_alloc);
+            GAUDI_DLSYM(hlthunk_device_memory_free_pfn_t, hlthunk_device_memory_free_pfn, hlthunk_device_memory_free);
+            GAUDI_DLSYM(hlthunk_device_memory_map_pfn_t, hlthunk_device_memory_map_pfn, hlthunk_device_memory_map);
+            GAUDI_DLSYM(hlthunk_host_memory_map_pfn_t, hlthunk_host_memory_map_pfn, hlthunk_host_memory_map);
+            GAUDI_DLSYM(hlthunk_memory_unmap_pfn_t, hlthunk_memory_unmap_pfn, hlthunk_memory_unmap);
+#undef GAUDI_DLSYM
+
+            s.path   = candidates[i];
+            s.handle = std::move(handle);
+            return s;
+        }
+
+        return s;
+    }();
+
+    return state;
+}
+
+bool gaudi_hlthunk_load() {
+    return gaudi_hlthunk_state_get().handle != nullptr;
+}
+
+bool gaudi_hlthunk_available() {
+    return gaudi_hlthunk_state_get().handle != nullptr;
+}
+
+bool gaudi_hlthunk_is_stub() {
+    return gaudi_hlthunk_state_get().is_stub;
+}
+
+const char * gaudi_hlthunk_loaded_path() {
+    return gaudi_hlthunk_state_get().path.c_str();
+}
+
+// copies — stub-only in H1 (device VAs are host pointers there); the real
+// LIN_DMA submission arrives with the H3 CB ladder
+
+bool gaudi_hlthunk_copy_h2d(uint64_t dst_va, const void * src, size_t size) {
+    if (!gaudi_hlthunk_is_stub()) {
+        GGML_LOG_ERROR("ggml-gaudi: host->device copies need the H3 DMA path (stub-only for now)\n");
+        return false;
+    }
+
+    memcpy((void *) dst_va, src, size);
+    return true;
+}
+
+bool gaudi_hlthunk_copy_d2h(void * dst, uint64_t src_va, size_t size) {
+    if (!gaudi_hlthunk_is_stub()) {
+        GGML_LOG_ERROR("ggml-gaudi: device->host copies need the H3 DMA path (stub-only for now)\n");
+        return false;
+    }
+
+    memcpy(dst, (const void *) src_va, size);
+    return true;
+}
+
+bool gaudi_hlthunk_memset_dev(uint64_t dst_va, uint8_t value, size_t size) {
+    if (!gaudi_hlthunk_is_stub()) {
+        GGML_LOG_ERROR("ggml-gaudi: device memset needs the H3 DMA path (stub-only for now)\n");
+        return false;
+    }
+
+    memset((void *) dst_va, value, size);
+    return true;
+}

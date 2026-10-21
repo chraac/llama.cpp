@@ -1,0 +1,145 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-hlthunk-shim.h — dlopen'd access to libhlthunk (hl-thunk-open), after
+// the ggml-hexagon htp-drv pattern.
+//
+// The C ABI below is pinned to hl-thunk-open @ 2a06732 (verified against
+// /opt/hl-thunk/include/uapi/hlthunk.h in the builder image, 2026-10-20).
+// Structs are copied COMPLETE on purpose: the real library writes whole
+// objects through these pointers, so a partial declaration would overflow
+// our buffers. The CI stub (test_stubs/hlthunk_stub.cpp) compiles against
+// this same header, keeping consumer and fake in ABI lockstep.
+
+#pragma once
+
+#include <cstdint>
+
+// ---------------------------------------------------------------------------
+// C ABI surface (subset the backend uses)
+// ---------------------------------------------------------------------------
+
+// values must match enum hlthunk_device_name in hlthunk.h
+enum hlthunk_device_name {
+    HLTHUNK_DEVICE_GOYA          = 0,
+    HLTHUNK_DEVICE_GRECO         = 1,
+    HLTHUNK_DEVICE_GAUDI         = 2,
+    HLTHUNK_DEVICE_INVALID       = 3,
+    HLTHUNK_DEVICE_DONT_CARE     = 4,
+    HLTHUNK_DEVICE_GAUDI2        = 5,
+    HLTHUNK_DEVICE_GAUDI_HL2000M = 6,
+    HLTHUNK_DEVICE_GAUDI3        = 7,
+};
+
+#define GAUDI_HL_INFO_VERSION_MAX_LEN  128
+#define GAUDI_HL_INFO_CARD_NAME_MAX_LEN 16
+
+// field-for-field copy of struct hlthunk_hw_ip_info (hlthunk.h @ 2a06732)
+struct hlthunk_hw_ip_info {
+    uint64_t sram_base_address;
+    uint64_t dram_base_address;
+    uint64_t dram_size;
+    uint32_t sram_size;
+    uint32_t num_of_events;
+    uint32_t device_id;
+    uint32_t cpld_version;
+    uint32_t psoc_pci_pll_nr;
+    uint32_t psoc_pci_pll_nf;
+    uint32_t psoc_pci_pll_od;
+    uint32_t psoc_pci_pll_div_factor;
+    uint16_t tpc_enabled_mask;
+    uint8_t  dram_enabled;
+    uint8_t  cpucp_version[GAUDI_HL_INFO_VERSION_MAX_LEN];
+    uint32_t module_id;
+    uint8_t  card_name[GAUDI_HL_INFO_CARD_NAME_MAX_LEN];
+    uint32_t decoder_enabled_mask;
+    uint8_t  mme_master_slave_mode;
+    uint64_t tpc_enabled_mask_ext;
+    uint64_t dram_page_size;
+    uint16_t first_available_interrupt_id;
+    uint32_t edma_enabled_mask;
+    uint16_t server_type;
+    uint64_t pdma_user_owned_ch_mask;
+    uint16_t number_of_user_interrupts;
+    uint64_t device_mem_alloc_default_page_size;
+    uint64_t nic_ports_mask;
+    uint8_t  interposer_version;
+    uint8_t  substrate_version;
+    uint64_t nic_ports_external_mask;
+    uint32_t mme_enabled_mask;
+    uint8_t  odp_supported;
+    uint8_t  security_enabled;
+    uint8_t  revision_id;
+    uint16_t tpc_interrupt_id;
+    uint64_t engine_core_interrupt_reg_addr;
+    uint32_t rotator_enabled_mask;
+    uint32_t sched_arc_enabled_mask;
+    uint64_t reserved_dram_size;
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// device lifecycle
+int      hlthunk_open(enum hlthunk_device_name device_name, const char * busid);
+int      hlthunk_close(int fd);
+int      hlthunk_get_device_count(enum hlthunk_device_name device_name);
+uint32_t hlthunk_get_device_id_from_fd(int fd);
+int      hlthunk_get_hw_ip_info(int fd, struct hlthunk_hw_ip_info * hw_ip);
+
+// memory: alloc returns an opaque handle, map turns it into a device VA
+uint64_t hlthunk_device_memory_alloc(int fd, uint64_t size, uint64_t page_size, bool contiguous, bool shared);
+int      hlthunk_device_memory_free(int fd, uint64_t handle);
+uint64_t hlthunk_device_memory_map(int fd, uint64_t handle, uint64_t hint_addr);
+uint64_t hlthunk_host_memory_map(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size);
+int      hlthunk_memory_unmap(int fd, uint64_t device_virt_addr);
+
+#ifdef __cplusplus
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// shim API — defined in gaudi-hlthunk-shim.cpp (the hlthunk_* functions above
+// resolve through dlsym'd pfns there); the stub provides its own definitions.
+// ---------------------------------------------------------------------------
+
+// Load the library. Search order: $GGML_GAUDI_FAKE (test stub path),
+// $GGML_GAUDI_LIBRARY, then the SONAMEs "libhlthunk.so" / "libhl-thunk.so".
+// Thread-safe (magic static); returns false when no library could be loaded
+// or a required symbol is missing — callers treat that as "no devices".
+bool gaudi_hlthunk_load();
+
+bool gaudi_hlthunk_available();
+
+// true when the loaded library came from $GGML_GAUDI_FAKE (the CI stub);
+// device descriptions say so, and copy helpers may dereference device VAs.
+bool gaudi_hlthunk_is_stub();
+
+const char * gaudi_hlthunk_loaded_path();
+
+// Host <-> device copies (design-notes §6.3). H1: only valid under the stub,
+// where a device VA is a host pointer, so these are memcpy. The real LIN_DMA
+// submission over a PDMA channel lands with the H3 CB ladder.
+bool gaudi_hlthunk_copy_h2d(uint64_t dst_va, const void * src, size_t size);
+bool gaudi_hlthunk_copy_d2h(void * dst, uint64_t src_va, size_t size);
+bool gaudi_hlthunk_memset_dev(uint64_t dst_va, uint8_t value, size_t size);
