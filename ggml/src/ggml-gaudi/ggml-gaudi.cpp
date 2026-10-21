@@ -24,7 +24,9 @@
 //
 // This file wires up the full backend surface (reg / device / backend /
 // buffer-type vtables) but is inert by design:
-//   - no device probe yet, so the backend registers with zero devices and the
+//   - device presence is probed by counting /dev/accel/accelN nodes (no
+//     usability probe yet — that arrives with the hlthunk shim), so on hosts
+//     without the KMD the backend registers with zero devices and the
 //     scheduler simply never places work on GAUDI;
 //   - no op is claimed (supports_op returns false for everything);
 //   - buffers are malloc-backed host-staging placeholders, to be swapped for
@@ -42,6 +44,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -412,107 +415,115 @@ static ggml_guid_t ggml_backend_gaudi_guid() {
 }
 
 // backend device
+//
+// Self-contained like the registry below: the ggml_backend_device is a member
+// wired to this object in the constructor (context = this, reg back-pointer is
+// set by the registry), and the device accessors are static members — in-class
+// bodies are complete-class context, so no declaration-order gymnastics.
+struct ggml_backend_gaudi_device_impl {
+    ggml_backend_device dev;
+    int                 device;
+    std::string         name;
+    std::string         description;
 
-struct ggml_backend_gaudi_device_context {
-    int         device;
-    std::string name;
-    std::string description;
-};
-
-static const char * ggml_backend_gaudi_device_get_name(ggml_backend_dev_t dev) {
-    ggml_backend_gaudi_device_context * ctx = (ggml_backend_gaudi_device_context *) dev->context;
-
-    return ctx->name.c_str();
-}
-
-static const char * ggml_backend_gaudi_device_get_description(ggml_backend_dev_t dev) {
-    ggml_backend_gaudi_device_context * ctx = (ggml_backend_gaudi_device_context *) dev->context;
-
-    return ctx->description.c_str();
-}
-
-static void ggml_backend_gaudi_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
-    // 0 bytes indicates no memory to report (ggml-backend.h); the real probe
-    // via the hlthunk shim arrives with the next milestone.
-    GGML_UNUSED(dev);
-
-    *free  = 0;
-    *total = 0;
-}
-
-static enum ggml_backend_dev_type ggml_backend_gaudi_device_get_type(ggml_backend_dev_t dev) {
-    GGML_UNUSED(dev);
-
-    return GGML_BACKEND_DEVICE_TYPE_GPU;
-}
-
-static void ggml_backend_gaudi_device_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
-    props->name        = ggml_backend_gaudi_device_get_name(dev);
-    props->description = ggml_backend_gaudi_device_get_description(dev);
-    props->type        = ggml_backend_gaudi_device_get_type(dev);
-    ggml_backend_gaudi_device_get_memory(dev, &props->memory_free, &props->memory_total);
-
-    props->caps = {
-        /* .async                 = */ false,  // H0: all accessors are synchronous by contract
-        /* .host_buffer           = */ false,  // enable when pinned staging memory lands
-        /* .buffer_from_host_ptr  = */ false,
-        /* .events                = */ false,
-        /* .mmap_support          = */ false,
-    };
-}
-
-static ggml_backend_t ggml_backend_gaudi_device_init(ggml_backend_dev_t dev, const char * params) {
-    GGML_UNUSED(params);
-
-    ggml_backend_gaudi_device_context * ctx = (ggml_backend_gaudi_device_context *) dev->context;
-
-    return ggml_backend_gaudi_init(ctx->device);
-}
-
-static bool ggml_backend_gaudi_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    if (ggml_backend_buft_is_gaudi(buft)) {
-        ggml_backend_gaudi_device_context *      dev_ctx  = (ggml_backend_gaudi_device_context *) dev->context;
-        ggml_backend_gaudi_buffer_type_context * buft_ctx = (ggml_backend_gaudi_buffer_type_context *) buft->context;
-
-        return buft_ctx->device == dev_ctx->device;
+    ggml_backend_gaudi_device_impl(int32_t device) :
+        device(device),
+        name(GGML_GAUDI_NAME + std::to_string(device)),
+        description("Intel Gaudi HPU") {
+        dev = ggml_backend_device{ /* .iface   = */ iface,
+                                   /* .reg     = */ nullptr,  // wired by the registry
+                                   /* .context = */ this };
     }
 
-    return false;
-}
+    static ggml_backend_gaudi_device_impl * from_dev(ggml_backend_dev_t dev) {
+        return (ggml_backend_gaudi_device_impl *) dev->context;
+    }
 
-static ggml_backend_buffer_type_t ggml_backend_gaudi_device_get_buffer_type(ggml_backend_dev_t dev) {
-    ggml_backend_gaudi_device_context * ctx = (ggml_backend_gaudi_device_context *) dev->context;
+    static const char * get_name(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
 
-    return ggml_backend_gaudi_buffer_type(ctx->device);
-}
+    static const char * get_description(ggml_backend_dev_t dev) { return from_dev(dev)->description.c_str(); }
 
-static ggml_backend_buffer_type_t ggml_backend_gaudi_device_get_host_buffer_type(ggml_backend_dev_t dev) {
-    GGML_UNUSED(dev);
+    static void get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+        // 0 bytes indicates no memory to report (ggml-backend.h); the real probe
+        // via the hlthunk shim arrives with the next milestone.
+        GGML_UNUSED(dev);
 
-    return ggml_backend_gaudi_host_buffer_type();
-}
+        *free  = 0;
+        *total = 0;
+    }
 
-static bool ggml_backend_gaudi_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    GGML_UNUSED(dev);
-    GGML_UNUSED(op);
+    static enum ggml_backend_dev_type get_type(ggml_backend_dev_t dev) {
+        GGML_UNUSED(dev);
 
-    // H0 scaffold: no op is claimed. The ADD first and MUL_MAT GEMV ladder
-    // claims land with the launcher milestone.
-    return false;
-}
+        return GGML_BACKEND_DEVICE_TYPE_GPU;
+    }
 
-static const ggml_backend_device_i ggml_backend_gaudi_device_interface = {
-    /* .get_name                = */ ggml_backend_gaudi_device_get_name,
-    /* .get_description         = */ ggml_backend_gaudi_device_get_description,
-    /* .get_memory              = */ ggml_backend_gaudi_device_get_memory,
-    /* .get_type                = */ ggml_backend_gaudi_device_get_type,
-    /* .get_props               = */ ggml_backend_gaudi_device_get_props,
-    /* .init_backend            = */ ggml_backend_gaudi_device_init,
-    /* .get_buffer_type         = */ ggml_backend_gaudi_device_get_buffer_type,
-    /* .get_host_buffer_type    = */ ggml_backend_gaudi_device_get_host_buffer_type,
+    static void get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+        props->name        = get_name(dev);
+        props->description = get_description(dev);
+        props->type        = get_type(dev);
+        get_memory(dev, &props->memory_free, &props->memory_total);
+
+        props->caps = {
+            /* .async                 = */ false,  // H0: all accessors are synchronous by contract
+            /* .host_buffer           = */ false,  // enable when pinned staging memory lands
+            /* .buffer_from_host_ptr  = */ false,
+            /* .events                = */ false,
+            /* .mmap_support          = */ false,
+        };
+    }
+
+    static ggml_backend_t init_backend(ggml_backend_dev_t dev, const char * params) {
+        GGML_UNUSED(params);
+
+        return ggml_backend_gaudi_init(from_dev(dev)->device);
+    }
+
+    static bool supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+        if (ggml_backend_buft_is_gaudi(buft)) {
+            ggml_backend_gaudi_buffer_type_context * buft_ctx =
+                (ggml_backend_gaudi_buffer_type_context *) buft->context;
+
+            return buft_ctx->device == from_dev(dev)->device;
+        }
+
+        return false;
+    }
+
+    static ggml_backend_buffer_type_t get_buffer_type(ggml_backend_dev_t dev) {
+        return ggml_backend_gaudi_buffer_type(from_dev(dev)->device);
+    }
+
+    static ggml_backend_buffer_type_t get_host_buffer_type(ggml_backend_dev_t dev) {
+        GGML_UNUSED(dev);
+
+        return ggml_backend_gaudi_host_buffer_type();
+    }
+
+    static bool supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+        GGML_UNUSED(dev);
+        GGML_UNUSED(op);
+
+        // H0 scaffold: no op is claimed. The ADD first and MUL_MAT GEMV ladder
+        // claims land with the launcher milestone.
+        return false;
+    }
+
+    static const ggml_backend_device_i iface;
+};
+
+const ggml_backend_device_i ggml_backend_gaudi_device_impl::iface = {
+    /* .get_name                = */ ggml_backend_gaudi_device_impl::get_name,
+    /* .get_description         = */ ggml_backend_gaudi_device_impl::get_description,
+    /* .get_memory              = */ ggml_backend_gaudi_device_impl::get_memory,
+    /* .get_type                = */ ggml_backend_gaudi_device_impl::get_type,
+    /* .get_props               = */ ggml_backend_gaudi_device_impl::get_props,
+    /* .init_backend            = */ ggml_backend_gaudi_device_impl::init_backend,
+    /* .get_buffer_type         = */ ggml_backend_gaudi_device_impl::get_buffer_type,
+    /* .get_host_buffer_type    = */ ggml_backend_gaudi_device_impl::get_host_buffer_type,
     /* .buffer_from_host_ptr    = */ NULL,  // not supported
-    /* .supports_op             = */ ggml_backend_gaudi_supports_op,
-    /* .supports_buft           = */ ggml_backend_gaudi_supports_buft,
+    /* .supports_op             = */ ggml_backend_gaudi_device_impl::supports_op,
+    /* .supports_buft           = */ ggml_backend_gaudi_device_impl::supports_buft,
     /* .offload_op              = */ NULL,  // nothing to offload yet
     /* .event_new               = */ NULL,  // events not supported (caps.events = false)
     /* .event_free              = */ NULL,
@@ -526,20 +537,17 @@ static const ggml_backend_device_i ggml_backend_gaudi_device_interface = {
 // (C++ magic statics), so no mutex/flag dance is needed. The interface vtable
 // and its accessors are members of the registry class — accessor bodies
 // defined in-class are compiled in complete-class context, so no
-// declaration-order gymnastics are required.
+// declaration-order gymnastics are required. Devices are held by unique_ptr:
+// each ggml_backend_device embeds a self-pointer (context = &impl), so their
+// addresses must stay stable.
 struct ggml_backend_gaudi_reg_context {
-    ggml_backend_reg                 reg;
-    std::vector<ggml_backend_device> devices;
+    ggml_backend_reg                                             reg;
+    std::vector<std::unique_ptr<ggml_backend_gaudi_device_impl>> devices;
 
     ggml_backend_gaudi_reg_context() {
         for (int32_t i = 0; i < ggml_gaudi_info().device_count; i++) {
-            ggml_backend_gaudi_device_context * dev_ctx = new ggml_backend_gaudi_device_context();
-            dev_ctx->device                             = i;
-            dev_ctx->name                               = GGML_GAUDI_NAME + std::to_string(i);
-            dev_ctx->description                        = "Intel Gaudi HPU";
-            devices.push_back({ /* .iface   = */ ggml_backend_gaudi_device_interface,
-                                /* .reg     = */ &reg,
-                                /* .context = */ dev_ctx });
+            devices.push_back(std::make_unique<ggml_backend_gaudi_device_impl>(i));
+            devices.back()->dev.reg = &reg;
         }
 
         reg = ggml_backend_reg{ /* .api_version = */ GGML_BACKEND_API_VERSION,
@@ -564,7 +572,7 @@ struct ggml_backend_gaudi_reg_context {
 
         GGML_ASSERT(index < ctx->devices.size());
 
-        return &ctx->devices[index];
+        return &ctx->devices[index]->dev;
     }
 
     static void * get_proc_address(ggml_backend_reg_t reg, const char * name) {
