@@ -27,7 +27,6 @@
 #include "gaudi-hlthunk-shim.h"
 
 #include "ggml-impl.h"
-
 #include "libdl.h"
 
 #include <cstdlib>
@@ -102,8 +101,6 @@ int hlthunk_memory_unmap(int fd, uint64_t device_virt_addr) {
 }
 
 // library loading
-
-using dl_handle_ptr = std::unique_ptr<dl_handle, dl_handle_deleter>;
 
 struct gaudi_hlthunk_state {
     dl_handle_ptr handle;

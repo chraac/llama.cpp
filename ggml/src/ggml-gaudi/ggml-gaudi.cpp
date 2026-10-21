@@ -20,22 +20,20 @@
  * IN THE SOFTWARE.
  */
 
-// ggml-gaudi — Intel Gaudi (Habana HPU) backend, H0 scaffold.
+// ggml-gaudi — Intel Gaudi (Habana HPU) backend.
 //
-// This file wires up the full backend surface (reg / device / backend /
-// buffer-type vtables) but is inert by design:
-//   - device presence is probed by counting /dev/accel/accelN nodes (no
-//     usability probe yet — that arrives with the hlthunk shim), so on hosts
-//     without the KMD the backend registers with zero devices and the
-//     scheduler simply never places work on GAUDI;
-//   - no op is claimed (supports_op returns false for everything);
-//   - buffers are malloc-backed host-staging placeholders, to be swapped for
-//     hlthunk_device_memory_alloc in the next milestone.
-// The launch path (mock launcher, hlthunk shim, TPC kernels) lands in
-// ggml-gaudi/gaudi-ops.cpp and friends later; nothing here links vendor code.
+// H1 state: devices are probed through the hlthunk shim (the real library on
+// a device host, or the CI stub via GGML_GAUDI_FAKE — under the stub a device
+// VA is a host pointer, which makes the whole path hardware-free); buffers
+// allocate via hlthunk device memory; ADD (f32) is claimed and runs through
+// the mock launcher (GGML_GAUDI_STUB_COMPUTE=1 CPU-computes it). The hlthunk
+// loader (CB packets, TPC kernels) and the real DMA copy path are H3.
+// Nothing here links vendor code — libhlthunk is dlopen'd at runtime.
 
 #include "ggml-gaudi.h"
 
+#include "gaudi-hlthunk-shim.h"
+#include "gaudi-ops.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 
@@ -61,32 +59,52 @@
  *
  * The probe runs in the constructor; the function-local static in
  * ggml_gaudi_info() gives thread-safe single construction (C++ magic
- * statics). It counts the accel subsystem nodes the habanalabs KMD creates
- * (/dev/accel/accelN, one per card; control nodes like accelControlDcp0 are
- * skipped) — a presence check only. The usability probe (hlthunk init,
- * firmware) arrives with the H1 shim; until then a present card registers as
- * a device that claims no ops.
+ * statics). Devices exist only through the hlthunk shim (design-notes §6):
+ * the real library on a device host, or the CI stub via GGML_GAUDI_FAKE —
+ * under the stub a device VA is a host pointer, which is what makes the H1
+ * host-side paths testable without hardware. When no library can be loaded,
+ * the /dev/accel/accelN devfs count is logged as a diagnostic (KMD present
+ * but userspace missing) and 0 devices are reported.
  */
 struct ggml_gaudi_device_info {
     int32_t device_count = 0;
 
     ggml_gaudi_device_info() {
-        std::error_code ec;
-        for (const auto & entry : std::filesystem::directory_iterator("/dev/accel", ec)) {
-            std::string name = entry.path().filename().string();
+        if (!gaudi_hlthunk_load()) {
+            int32_t present = 0;
 
-            // keep accelN only (skip accelControlDcp* etc.)
-            if (name.size() <= 5 || name.compare(0, 5, "accel") != 0 ||
-                !std::all_of(name.begin() + 5, name.end(), [](char c) { return std::isdigit((unsigned char) c); })) {
-                continue;
+            std::error_code ec;
+            for (const auto & entry : std::filesystem::directory_iterator("/dev/accel", ec)) {
+                std::string name = entry.path().filename().string();
+
+                // keep accelN only (skip accelControlDcp* etc.)
+                if (name.size() <= 5 || name.compare(0, 5, "accel") != 0 ||
+                    !std::all_of(name.begin() + 5, name.end(), [](char c) { return std::isdigit((unsigned char) c); })) {
+                    continue;
+                }
+
+                if (present < GGML_GAUDI_MAX_DEVICES) {
+                    present++;
+                }
             }
 
-            if (device_count < GGML_GAUDI_MAX_DEVICES) {
-                device_count++;
+            if (present > 0) {
+                GGML_LOG_WARN("ggml_gaudi_device_info: %d Gaudi device(s) present under /dev/accel but no hlthunk library "
+                              "loaded — reporting 0 devices\n",
+                              present);
             }
+
+            return;
         }
 
-        GGML_LOG_INFO("ggml_gaudi_device_info: %d Gaudi device(s) found under /dev/accel\n", device_count);
+        // negative returns are -errno (e.g. no device/driver) — treat as none
+        int32_t count = hlthunk_get_device_count(HLTHUNK_DEVICE_GAUDI2);
+        if (count > 0) {
+            device_count = std::min(count, GGML_GAUDI_MAX_DEVICES);
+        }
+
+        GGML_LOG_INFO("ggml_gaudi_device_info: %d Gaudi device(s) via %s%s\n", device_count, gaudi_hlthunk_loaded_path(),
+                      gaudi_hlthunk_is_stub() ? " (stub)" : "");
     }
 };
 
@@ -96,6 +114,9 @@ static const ggml_gaudi_device_info & ggml_gaudi_info() {
 }
 
 // gaudi buffer type
+
+// defined after the device impl; buffer allocation needs the device's fd
+static int ggml_gaudi_device_fd(int32_t device);
 
 /**
  * @brief Context of a gaudi buffer type, identifying the owning device.
@@ -108,17 +129,33 @@ struct ggml_backend_gaudi_buffer_type_context {
 /**
  * @brief Context of an allocated gaudi buffer.
  *
- * H0 placeholder: the allocation is a plain host malloc ("host staging"
- * placeholder, design-notes §3). The destructor is the single free point the
- * later hlthunk allocator has to replace.
+ * Device buffers hold a hlthunk allocation (handle + mapped device VA — one
+ * alloc per ggml_backend_buffer, design-notes §3). Host-staging buffers are
+ * plain host malloc; pinning them into the device MMU (hlthunk_host_memory_map)
+ * starts mattering when the device actually reads them (H3+). Under the CI
+ * stub a device VA is a host pointer, so both paths run everywhere.
  */
 struct ggml_backend_gaudi_buffer_context {
-    int32_t device;
-    void *  host_ptr = nullptr;
+    int32_t  device;
+    int      fd;
+    uint64_t handle;  // hlthunk allocation handle (device buffers)
+    uint64_t base;    // device VA (device buffers) or host pointer (host buffers)
+    bool     host;
 
-    ggml_backend_gaudi_buffer_context(int32_t device, void * host_ptr) : device(device), host_ptr(host_ptr) {}
+    ggml_backend_gaudi_buffer_context(int32_t device, int fd, uint64_t handle, uint64_t base, bool host) :
+        device(device),
+        fd(fd),
+        handle(handle),
+        base(base),
+        host(host) {}
 
-    ~ggml_backend_gaudi_buffer_context() { free(host_ptr); }
+    ~ggml_backend_gaudi_buffer_context() {
+        if (host) {
+            free((void *) (uintptr_t) base);
+        } else if (handle) {
+            hlthunk_device_memory_free(fd, handle);
+        }
+    }
 };
 
 static const char * ggml_backend_gaudi_buffer_type_name(ggml_backend_buffer_type_t buft) {
@@ -140,7 +177,7 @@ static void ggml_backend_gaudi_buffer_free_buffer(ggml_backend_buffer_t buffer) 
 static void * ggml_backend_gaudi_buffer_get_base(ggml_backend_buffer_t buffer) {
     ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
 
-    return ctx->host_ptr;
+    return (void *) (uintptr_t) ctx->base;
 }
 
 static enum ggml_status ggml_backend_gaudi_buffer_init_tensor(ggml_backend_buffer_t buffer,
@@ -156,9 +193,13 @@ static void ggml_backend_gaudi_buffer_memset_tensor(ggml_backend_buffer_t buffer
                                                     uint8_t               value,
                                                     size_t                offset,
                                                     size_t                size) {
-    GGML_UNUSED(buffer);
+    ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
 
-    memset((char *) tensor->data + offset, value, size);
+    if (ctx->host) {
+        memset((char *) tensor->data + offset, value, size);
+    } else {
+        gaudi_hlthunk_memset_dev((uint64_t) tensor->data + offset, value, size);
+    }
 }
 
 static void ggml_backend_gaudi_buffer_set_tensor(ggml_backend_buffer_t buffer,
@@ -166,9 +207,15 @@ static void ggml_backend_gaudi_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                  const void *          data,
                                                  size_t                offset,
                                                  size_t                size) {
-    GGML_UNUSED(buffer);
+    ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
 
-    memcpy((char *) tensor->data + offset, data, size);
+    if (ctx->host) {
+        memcpy((char *) tensor->data + offset, data, size);
+    } else {
+        // H1: the copy helper is stub-only (memcpy over the mmap pool); the
+        // LIN_DMA submission over a PDMA channel is the H3 copy path
+        gaudi_hlthunk_copy_h2d((uint64_t) tensor->data + offset, data, size);
+    }
 }
 
 static void ggml_backend_gaudi_buffer_get_tensor(ggml_backend_buffer_t      buffer,
@@ -176,15 +223,23 @@ static void ggml_backend_gaudi_buffer_get_tensor(ggml_backend_buffer_t      buff
                                                  void *                     data,
                                                  size_t                     offset,
                                                  size_t                     size) {
-    GGML_UNUSED(buffer);
+    ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
 
-    memcpy(data, (const char *) tensor->data + offset, size);
+    if (ctx->host) {
+        memcpy(data, (const char *) tensor->data + offset, size);
+    } else {
+        gaudi_hlthunk_copy_d2h(data, (uint64_t) tensor->data + offset, size);
+    }
 }
 
 static void ggml_backend_gaudi_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
 
-    memset(ctx->host_ptr, value, buffer->size);
+    if (ctx->host) {
+        memset((void *) (uintptr_t) ctx->base, value, buffer->size);
+    } else {
+        gaudi_hlthunk_memset_dev(ctx->base, value, buffer->size);
+    }
 }
 
 static const ggml_backend_buffer_i ggml_backend_gaudi_buffer_interface = {
@@ -209,16 +264,23 @@ static ggml_backend_buffer_t ggml_backend_gaudi_buffer_type_alloc_buffer(ggml_ba
         size = GGML_GAUDI_BUFFER_ALIGNMENT;
     }
 
-    // H0 host-staging placeholder: plain malloc. Replaced by device memory
-    // via the hlthunk allocator in the next milestone.
-    void * host_ptr = malloc(size);
-    if (host_ptr == nullptr) {
-        GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: malloc failed\n", __func__, size / 1024.0 / 1024.0,
-                       buft_ctx->device);
+    // one hlthunk allocation per ggml_backend_buffer (design-notes §3)
+    int      fd     = ggml_gaudi_device_fd(buft_ctx->device);
+    uint64_t handle = hlthunk_device_memory_alloc(fd, size, /*page_size*/ 0, /*contiguous*/ true, /*shared*/ false);
+    if (handle == 0) {
+        GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: hlthunk_device_memory_alloc failed\n", __func__,
+                       size / 1024.0 / 1024.0, buft_ctx->device);
         return nullptr;
     }
 
-    ggml_backend_gaudi_buffer_context * ctx = new ggml_backend_gaudi_buffer_context(buft_ctx->device, host_ptr);
+    uint64_t base = hlthunk_device_memory_map(fd, handle, /*hint_addr*/ 0);
+    if (base == 0) {
+        GGML_LOG_ERROR("%s: mapping device allocation on device %d failed\n", __func__, buft_ctx->device);
+        hlthunk_device_memory_free(fd, handle);
+        return nullptr;
+    }
+
+    ggml_backend_gaudi_buffer_context * ctx = new ggml_backend_gaudi_buffer_context(buft_ctx->device, fd, handle, base, false);
 
     return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_interface, ctx, size);
 }
@@ -279,15 +341,16 @@ static ggml_backend_buffer_t ggml_backend_gaudi_host_buffer_type_alloc_buffer(gg
                                                                               size_t                     size) {
     GGML_UNUSED(buft);
 
-    // H0 host-staging placeholder: plain malloc; pinned memory (synHostMalloc
-    // / hlthunk equivalent) in a later milestone.
+    // host staging: plain host memory; hlthunk_host_memory_map (pinning it
+    // into the device MMU) starts mattering when the device reads it (H3+)
     void * host_ptr = malloc(size);
     if (host_ptr == nullptr) {
         GGML_LOG_ERROR("%s: allocating %.2f MiB: malloc failed\n", __func__, size / 1024.0 / 1024.0);
         return nullptr;
     }
 
-    ggml_backend_gaudi_buffer_context * ctx = new ggml_backend_gaudi_buffer_context(-1, host_ptr);
+    ggml_backend_gaudi_buffer_context * ctx =
+        new ggml_backend_gaudi_buffer_context(/*device*/ -1, /*fd*/ -1, /*handle*/ 0, (uint64_t) host_ptr, true);
 
     return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_interface, ctx, size);
 }
@@ -330,9 +393,8 @@ static ggml_backend_buffer_type_t ggml_backend_gaudi_host_buffer_type() {
 // Self-contained like the device and registry below: the ggml_backend is a
 // member wired to this object in the constructor, and the backend accessors
 // are static members — in-class bodies are complete-class context, so no
-// declaration-order gymnastics. The compute/copy streams and the launcher
-// handle arrive with the hlthunk milestone; the context so far only tracks
-// the owning device.
+// declaration-order gymnastics. The context owns the launcher (design-notes
+// §1); the compute/copy streams join it with the H3 hlthunk loader.
 
 static ggml_guid_t ggml_backend_gaudi_guid() {
     static ggml_guid guid = { 0x6f, 0x43, 0xa7, 0x11, 0xe2, 0x58, 0x4c, 0x8b,
@@ -341,10 +403,11 @@ static ggml_guid_t ggml_backend_gaudi_guid() {
 }
 
 struct ggml_backend_gaudi_context {
-    ggml_backend backend;
-    int32_t      device;
+    ggml_backend                        backend;
+    int32_t                             device;
+    std::unique_ptr<ggml::gaudi::launcher> launcher;
 
-    explicit ggml_backend_gaudi_context(int32_t device) : device(device) {
+    explicit ggml_backend_gaudi_context(int32_t device) : device(device), launcher(ggml::gaudi::create_launcher()) {
         backend = ggml_backend{ /* .guid      = */ ggml_backend_gaudi_guid(),
                                 /* .interface = */ iface,
                                 /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device),
@@ -394,12 +457,28 @@ struct ggml_backend_gaudi_context {
     }
 
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
-        GGML_UNUSED(backend);
-        GGML_UNUSED(cgraph);
+        ggml_backend_gaudi_context * ctx = from_backend(backend);
 
-        GGML_LOG_ERROR("%s: error: no ops implemented yet (H0 scaffold)\n", __func__);
+        // eager loop (design-notes §3): launch node by node, synchronize once
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            ggml_tensor * node = cgraph->nodes[i];
 
-        return GGML_STATUS_FAILED;
+            if (ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE ||
+                node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE) {
+                continue;
+            }
+
+            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                continue;
+            }
+
+            if (!ggml_gaudi_compute_forward(*ctx->launcher, node)) {
+                GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                return GGML_STATUS_FAILED;
+            }
+        }
+
+        return ctx->launcher->synchronize() == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
     static const ggml_backend_i iface;
@@ -430,9 +509,13 @@ const ggml_backend_i ggml_backend_gaudi_context::iface = {
 // wired to this object in the constructor (context = this, reg back-pointer is
 // set by the registry), and the device accessors are static members — in-class
 // bodies are complete-class context, so no declaration-order gymnastics.
+// The constructor opens the hlthunk fd and reads the hw_ip info, so
+// description and memory numbers reflect the device (or the CI stub).
 struct ggml_backend_gaudi_device_impl {
     ggml_backend_device dev;
     int                 device;
+    int                 fd = -1;
+    uint64_t            memory_total = 0;
     std::string         name;
     std::string         description;
 
@@ -440,9 +523,26 @@ struct ggml_backend_gaudi_device_impl {
         device(device),
         name(GGML_GAUDI_NAME + std::to_string(device)),
         description("Intel Gaudi HPU") {
+        fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, /*busid*/ nullptr);
+
+        struct hlthunk_hw_ip_info hw_ip;
+        if (fd >= 0 && hlthunk_get_hw_ip_info(fd, &hw_ip) == 0) {
+            if (hw_ip.card_name[0] != '\0') {
+                description = std::string((const char *) hw_ip.card_name,
+                                          strnlen((const char *) hw_ip.card_name, GAUDI_HL_INFO_CARD_NAME_MAX_LEN));
+            }
+            memory_total = hw_ip.dram_enabled ? (hw_ip.dram_size - hw_ip.reserved_dram_size) : 0;
+        }
+
         dev = ggml_backend_device{ /* .iface   = */ iface,
                                    /* .reg     = */ nullptr,  // wired by the registry
                                    /* .context = */ this };
+    }
+
+    ~ggml_backend_gaudi_device_impl() {
+        if (fd >= 0) {
+            hlthunk_close(fd);
+        }
     }
 
     static ggml_backend_gaudi_device_impl * from_dev(ggml_backend_dev_t dev) {
@@ -454,12 +554,12 @@ struct ggml_backend_gaudi_device_impl {
     static const char * get_description(ggml_backend_dev_t dev) { return from_dev(dev)->description.c_str(); }
 
     static void get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
-        // 0 bytes indicates no memory to report (ggml-backend.h); the real probe
-        // via the hlthunk shim arrives with the next milestone.
-        GGML_UNUSED(dev);
+        // H1: no allocation accounting — report the usable DRAM as both
+        // free and total; accounting arrives with the real allocator work.
+        ggml_backend_gaudi_device_impl * impl = from_dev(dev);
 
-        *free  = 0;
-        *total = 0;
+        *free  = impl->memory_total;
+        *total = impl->memory_total;
     }
 
     static enum ggml_backend_dev_type get_type(ggml_backend_dev_t dev) {
@@ -512,11 +612,41 @@ struct ggml_backend_gaudi_device_impl {
 
     static bool supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
         GGML_UNUSED(dev);
-        GGML_UNUSED(op);
 
-        // H0 scaffold: no op is claimed. The ADD first and MUL_MAT GEMV ladder
-        // claims land with the launcher milestone.
-        return false;
+        // leaf/input tensors (src-less GGML_OP_NONE) must be accepted: the
+        // scheduler and test-backend-ops probe every tensor in the context,
+        // not just op nodes; the eager loop never dispatches them
+        if (op->op == GGML_OP_NONE) {
+            return true;
+        }
+
+        // H1 claims the first rung of the ladder only: ADD on contiguous
+        // f32 tensors. The mock launcher CPU-computes it under the stub
+        // (GGML_GAUDI_STUB_COMPUTE=1); non-f32 ADD cases report "not
+        // supported" and stay on other backends. MUL_MAT GEMV and the dtype
+        // ladder follow with real kernels (H2/H4).
+        if (op->op != GGML_OP_ADD) {
+            return false;
+        }
+
+        const struct ggml_tensor * a = op->src[0];
+        const struct ggml_tensor * b = op->src[1];
+        if (a == nullptr || b == nullptr) {
+            return false;
+        }
+
+        if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
+            return false;
+        }
+
+        // same-shape only for now: broadcast ADD (ggml's repeated-src form)
+        // needs kernel-side index math, which arrives with the real TPC
+        // kernels; the mock computes a plain elementwise loop
+        if (ggml_nelements(op) != ggml_nelements(a) || ggml_nelements(op) != ggml_nelements(b)) {
+            return false;
+        }
+
+        return ggml_is_contiguous(op) && ggml_is_contiguous(a) && ggml_is_contiguous(b);
     }
 
     static const ggml_backend_device_i iface;
@@ -539,6 +669,13 @@ const ggml_backend_device_i ggml_backend_gaudi_device_impl::iface = {
     /* .event_free              = */ NULL,
     /* .event_synchronize       = */ NULL,
 };
+
+// buffer allocation needs each device's hlthunk fd (forward-declared above)
+static int ggml_gaudi_device_fd(int32_t device) {
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device);
+
+    return ggml_backend_gaudi_device_impl::from_dev(dev)->fd;
+}
 
 // backend reg
 //

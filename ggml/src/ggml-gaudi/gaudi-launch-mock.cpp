@@ -1,0 +1,128 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-launch-mock.cpp — the CI launcher (design-notes §1/§6): records every
+// launch descriptor (debug_dump prints them; future tests assert on geometry)
+// and, with GGML_GAUDI_STUB_COMPUTE=1, CPU-computes the supported kernels over
+// the stub's mmap pool — device VAs are host pointers there — so
+// test-backend-ops compares green end-to-end with zero hardware.
+
+#include "gaudi-launch.h"
+
+#include "ggml-impl.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace ggml::gaudi {
+
+namespace {
+
+bool gaudi_mock_env_compute() {
+    const char * v = getenv("GGML_GAUDI_STUB_COMPUTE");
+    return v != nullptr && v[0] == '1';
+}
+
+class mock_launcher : public launcher {
+    std::vector<gaudi_launch_desc> records_;
+    bool                           compute_ = false;
+
+    // ADD: 2 inputs, 1 output, all element_size == 4, index_space[0] = total
+    // elements. Semantics: out[i] = a[i] + b[i].
+    int compute_add_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1 || d.index_space[0] == 0) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_add_f32: bad descriptor geometry\n");
+            return -1;
+        }
+
+        const gaudi_tensor_view & a = d.tensors[0];
+        const gaudi_tensor_view & b = d.tensors[1];
+        const gaudi_tensor_view & o = d.tensors[2];
+
+        if (a.element_size != 4 || b.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_add_f32: non-f32 operand\n");
+            return -1;
+        }
+
+        const uint32_t n = d.index_space[0];
+        const float *  pa = (const float *) a.device_addr;
+        const float *  pb = (const float *) b.device_addr;
+        float *        po = (float *) o.device_addr;
+
+        for (uint32_t i = 0; i < n; i++) {
+            po[i] = pa[i] + pb[i];
+        }
+
+        return 0;
+    }
+
+public:
+    mock_launcher() : compute_(gaudi_mock_env_compute()) {
+        GGML_LOG_INFO("gaudi-mock: launcher up (compute %s)\n", compute_ ? "on" : "off");
+    }
+
+    int launch(const gaudi_launch_desc & d) override {
+        records_.push_back(d);
+
+        if (!compute_) {
+            return 0;
+        }
+
+        if (strcmp(d.kernel_name, "ggml_add_f32") == 0) {
+            return compute_add_f32(d);
+        }
+
+        GGML_LOG_WARN("gaudi-mock: no CPU compute for kernel %s (recorded only)\n", d.kernel_name);
+        return 0;
+    }
+
+    int synchronize() override {
+        // the mock executes inline; nothing to drain
+        return 0;
+    }
+
+    void debug_dump() override {
+        GGML_LOG_INFO("gaudi-mock: %zu launch(es) recorded\n", records_.size());
+        for (const auto & r : records_) {
+            GGML_LOG_INFO("gaudi-mock:   %s index_space={%u,%u,%u,%u,%u} in=%u out=%u\n", r.kernel_name, r.index_space[0],
+                          r.index_space[1], r.index_space[2], r.index_space[3], r.index_space[4], r.n_inputs,
+                          r.n_outputs);
+        }
+    }
+};
+
+}  // namespace
+
+launcher * create_launcher(launch_mode mode) {
+    // $GGML_GAUDI_LAUNCH dispatch (design-notes §8); H1 has one real mode
+    if (mode == launch_mode::AUTO) {
+        const char * v = getenv("GGML_GAUDI_LAUNCH");
+        if (v != nullptr && strcmp(v, "mock") != 0) {
+            GGML_LOG_WARN("gaudi-launch: mode '%s' not built yet, using mock\n", v);
+        }
+    }
+
+    return new mock_launcher();
+}
+
+}  // namespace ggml::gaudi

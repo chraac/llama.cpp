@@ -1,5 +1,11 @@
 #pragma once
 
+// Portable dlopen shim, private to ggml-gaudi. This is a copy of the
+// ggml-hexagon/ggml-opencl libdl.h pattern rather than an include of
+// ggml/src/ggml-backend-dl.h: those dl_* functions live in the ggml target
+// WITHOUT export visibility (GGML_SHARED builds -fvisibility=hidden), so
+// they cannot be referenced from a backend shared library.
+
 #ifdef _WIN32
 #   define WIN32_LEAN_AND_MEAN
 #   ifndef NOMINMAX
@@ -12,6 +18,7 @@
 #    include <unistd.h>
 #endif
 #include <filesystem>
+#include <memory>
 
 namespace fs = std::filesystem;
 
@@ -77,3 +84,5 @@ static inline const char * dl_error() {
 }
 
 #endif
+
+using dl_handle_ptr = std::unique_ptr<dl_handle, dl_handle_deleter>;

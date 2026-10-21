@@ -1,0 +1,68 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-ops.cpp — translate a ggml op node into a gaudi_launch_desc (design-
+// notes §1/§4) and hand it to the launcher. The launcher decides what
+// "executing" means: the mock records and (optionally) CPU-computes; the H3
+// hlthunk loader turns the same descriptor into TCL writes + a CP_DMA launch.
+
+#include "gaudi-ops.h"
+
+#include "ggml-impl.h"
+
+#include <cstring>
+
+// The tensor's data pointer IS its buffer's device VA (under the CI stub that
+// VA is a host mmap pointer, which is what makes the whole path testable).
+static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view(const ggml_tensor * t) {
+    ggml::gaudi::gaudi_tensor_view v = {};
+
+    v.device_addr  = (uint64_t) t->data;
+    v.element_size = (uint32_t) ggml_type_size(t->type);
+    for (int i = 0; i < GGML_MAX_DIMS && i < GAUDI_MAX_DIMS; i++) {
+        v.dims[i] = (uint32_t) t->ne[i];  // ggml ne[] is already FCD-first
+    }
+
+    return v;
+}
+
+bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
+    switch (dst->op) {
+        case GGML_OP_ADD: {
+            // elementwise: one instance per output element, 1-D index space
+            // (design-notes §4: "ADD: 1-D index space over total elements")
+            ggml::gaudi::gaudi_launch_desc d = {};
+
+            d.kernel_name                = "ggml_add_f32";
+            d.index_space[0]             = (uint32_t) ggml_nelements(dst);
+            d.tensors[0]                 = gaudi_tensor_view(dst->src[0]);
+            d.tensors[1]                 = gaudi_tensor_view(dst->src[1]);
+            d.tensors[2]                 = gaudi_tensor_view(dst);
+            d.n_inputs                   = 2;
+            d.n_outputs                  = 1;
+
+            return l.launch(d) == 0;
+        }
+        default:
+            return false;
+    }
+}

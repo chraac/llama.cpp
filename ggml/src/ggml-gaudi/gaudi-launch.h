@@ -1,0 +1,82 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-launch.h — the launcher interface (design-notes §1). Deliberately
+// free of vendor headers: the backend builds launch descriptors, launchers
+// execute them. H1 ships the mock (records + optional CPU compute against
+// the CI stub's mmap pool); the hlthunk loader (CB packets, kernel ELF
+// upload, SOB chains) is the H3 milestone.
+
+#pragma once
+
+#include <cstdint>
+
+#define GAUDI_MAX_TENSORS 8
+#define GAUDI_MAX_DIMS    5
+
+namespace ggml::gaudi {
+
+// tensor operand view. dims are logical, FCD (fastest-varying) first — the
+// Synapse/TPC convention; trailing dims are 0.
+struct gaudi_tensor_view {
+    uint64_t device_addr;               // device VA (host pointer under the stub)
+    uint32_t dims[GAUDI_MAX_DIMS];
+    uint32_t element_size;
+};
+
+struct gaudi_launch_desc {
+    const char *         kernel_name;   // e.g. "ggml_add_f32"; resolved by the launcher
+    uint32_t             index_space[GAUDI_MAX_DIMS];  // dim0 = instances, 0 = unused
+    gaudi_tensor_view    tensors[GAUDI_MAX_TENSORS];   // inputs then outputs
+    uint32_t             n_inputs;
+    uint32_t             n_outputs;
+};
+
+class launcher {
+public:
+    virtual ~launcher() = default;
+
+    // enqueue; stream-order asynchronous from the caller's perspective
+    virtual int launch(const gaudi_launch_desc & d) = 0;
+
+    // block until everything launched so far has drained
+    virtual int synchronize() = 0;
+
+    // mock: dump recorded launches for debugging
+    virtual void debug_dump() {}
+};
+
+enum class launch_mode {
+    MOCK,
+    IMPERATIVE,
+    GRAPH,
+    HLTHUNK,
+    BRIDGE,
+    AUTO,
+};
+
+// Create the launcher selected by $GGML_GAUDI_LAUNCH (design-notes §8).
+// H1 implements MOCK only; anything else logs and falls back to it.
+// The caller owns the returned launcher.
+launcher * create_launcher(launch_mode mode = launch_mode::AUTO);
+
+}  // namespace ggml::gaudi
