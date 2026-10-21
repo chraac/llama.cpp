@@ -115,9 +115,7 @@ struct ggml_backend_gaudi_buffer_context {
 
     ggml_backend_gaudi_buffer_context(int32_t device, void * host_ptr) : device(device), host_ptr(host_ptr) {}
 
-    ~ggml_backend_gaudi_buffer_context() {
-        free(host_ptr);
-    }
+    ~ggml_backend_gaudi_buffer_context() { free(host_ptr); }
 };
 
 static const char * ggml_backend_gaudi_buffer_type_name(ggml_backend_buffer_type_t buft) {
@@ -142,26 +140,39 @@ static void * ggml_backend_gaudi_buffer_get_base(ggml_backend_buffer_t buffer) {
     return ctx->host_ptr;
 }
 
-static enum ggml_status ggml_backend_gaudi_buffer_init_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor) {
+static enum ggml_status ggml_backend_gaudi_buffer_init_tensor(ggml_backend_buffer_t buffer,
+                                                              struct ggml_tensor *  tensor) {
     GGML_UNUSED(buffer);
     GGML_UNUSED(tensor);
 
     return GGML_STATUS_SUCCESS;
 }
 
-static void ggml_backend_gaudi_buffer_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+static void ggml_backend_gaudi_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+                                                    struct ggml_tensor *  tensor,
+                                                    uint8_t               value,
+                                                    size_t                offset,
+                                                    size_t                size) {
     GGML_UNUSED(buffer);
 
     memset((char *) tensor->data + offset, value, size);
 }
 
-static void ggml_backend_gaudi_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+static void ggml_backend_gaudi_buffer_set_tensor(ggml_backend_buffer_t buffer,
+                                                 struct ggml_tensor *  tensor,
+                                                 const void *          data,
+                                                 size_t                offset,
+                                                 size_t                size) {
     GGML_UNUSED(buffer);
 
     memcpy((char *) tensor->data + offset, data, size);
 }
 
-static void ggml_backend_gaudi_buffer_get_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+static void ggml_backend_gaudi_buffer_get_tensor(ggml_backend_buffer_t      buffer,
+                                                 const struct ggml_tensor * tensor,
+                                                 void *                     data,
+                                                 size_t                     offset,
+                                                 size_t                     size) {
     GGML_UNUSED(buffer);
 
     memcpy(data, (const char *) tensor->data + offset, size);
@@ -261,7 +272,8 @@ static const char * ggml_backend_gaudi_host_buffer_type_name(ggml_backend_buffer
     return GGML_GAUDI_NAME " Host";
 }
 
-static ggml_backend_buffer_t ggml_backend_gaudi_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+static ggml_backend_buffer_t ggml_backend_gaudi_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
+                                                                              size_t                     size) {
     GGML_UNUSED(buft);
 
     // H0 host-staging placeholder: plain malloc; pinned memory (synHostMalloc
@@ -337,7 +349,11 @@ static void ggml_backend_gaudi_free(ggml_backend_t backend) {
     delete backend;
 }
 
-static void ggml_backend_gaudi_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+static void ggml_backend_gaudi_set_tensor_async(ggml_backend_t       backend,
+                                                struct ggml_tensor * tensor,
+                                                const void *         data,
+                                                size_t               offset,
+                                                size_t               size) {
     GGML_UNUSED(backend);
 
     // H0: staging buffers are host memory, copies are plain memcpy; the
@@ -345,7 +361,11 @@ static void ggml_backend_gaudi_set_tensor_async(ggml_backend_t backend, struct g
     memcpy((char *) tensor->data + offset, data, size);
 }
 
-static void ggml_backend_gaudi_get_tensor_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+static void ggml_backend_gaudi_get_tensor_async(ggml_backend_t             backend,
+                                                const struct ggml_tensor * tensor,
+                                                void *                     data,
+                                                size_t                     offset,
+                                                size_t                     size) {
     GGML_UNUSED(backend);
 
     memcpy(data, (const char *) tensor->data + offset, size);
@@ -508,19 +528,18 @@ static const ggml_backend_device_i ggml_backend_gaudi_device_interface = {
 // defined in-class are compiled in complete-class context, so no
 // declaration-order gymnastics are required.
 struct ggml_backend_gaudi_reg_context {
-    ggml_backend_reg                reg;
-    std::vector<ggml_backend_dev_t> devices;
+    ggml_backend_reg                 reg;
+    std::vector<ggml_backend_device> devices;
 
     ggml_backend_gaudi_reg_context() {
         for (int32_t i = 0; i < ggml_gaudi_info().device_count; i++) {
             ggml_backend_gaudi_device_context * dev_ctx = new ggml_backend_gaudi_device_context();
-            dev_ctx->device                           = i;
-            dev_ctx->name                              = GGML_GAUDI_NAME + std::to_string(i);
-            dev_ctx->description                       = "Intel Gaudi HPU";
-            ggml_backend_dev_t dev = new ggml_backend_device{ /* .iface   = */ ggml_backend_gaudi_device_interface,
-                                                              /* .reg     = */ &reg,
-                                                              /* .context = */ dev_ctx };
-            devices.push_back(dev);
+            dev_ctx->device                             = i;
+            dev_ctx->name                               = GGML_GAUDI_NAME + std::to_string(i);
+            dev_ctx->description                        = "Intel Gaudi HPU";
+            devices.push_back({ /* .iface   = */ ggml_backend_gaudi_device_interface,
+                                /* .reg     = */ &reg,
+                                /* .context = */ dev_ctx });
         }
 
         reg = ggml_backend_reg{ /* .api_version = */ GGML_BACKEND_API_VERSION,
@@ -538,16 +557,14 @@ struct ggml_backend_gaudi_reg_context {
         return GGML_GAUDI_NAME;
     }
 
-    static size_t get_device_count(ggml_backend_reg_t reg) {
-        return from_reg(reg)->devices.size();
-    }
+    static size_t get_device_count(ggml_backend_reg_t reg) { return from_reg(reg)->devices.size(); }
 
     static ggml_backend_dev_t get_device(ggml_backend_reg_t reg, size_t index) {
         ggml_backend_gaudi_reg_context * ctx = from_reg(reg);
 
         GGML_ASSERT(index < ctx->devices.size());
 
-        return ctx->devices[index];
+        return &ctx->devices[index];
     }
 
     static void * get_proc_address(ggml_backend_reg_t reg, const char * name) {
