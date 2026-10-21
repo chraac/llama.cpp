@@ -38,6 +38,7 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -113,280 +114,260 @@ static const ggml_gaudi_device_info & ggml_gaudi_info() {
     return info;
 }
 
-// gaudi buffer type
+// gaudi buffer
+//
+// Accessors and the interface vtable are members of this class, same idiom as
+// the backend/device/registry below — the ggml_backend_buffer itself is
+// allocated by ggml_backend_buffer_init with context = this object. Device
+// buffers hold a hlthunk allocation (fd + handle + mapped device VA — one
+// alloc per ggml_backend_buffer, design-notes §3); host-staging buffers are
+// plain host malloc, and pinning them into the device MMU
+// (hlthunk_host_memory_map) starts mattering when the device actually reads
+// them (H3+). Under the CI stub a device VA is a host pointer, so both paths
+// run everywhere.
 
 // defined after the device impl; buffer allocation needs the device's fd
 static int ggml_gaudi_device_fd(int32_t device);
 
-/**
- * @brief Context of a gaudi buffer type, identifying the owning device.
- */
-struct ggml_backend_gaudi_buffer_type_context {
-    int32_t     device;
-    std::string name;
-};
-
-/**
- * @brief Context of an allocated gaudi buffer.
- *
- * Device buffers hold a hlthunk allocation (handle + mapped device VA — one
- * alloc per ggml_backend_buffer, design-notes §3). Host-staging buffers are
- * plain host malloc; pinning them into the device MMU (hlthunk_host_memory_map)
- * starts mattering when the device actually reads them (H3+). Under the CI
- * stub a device VA is a host pointer, so both paths run everywhere.
- */
-struct ggml_backend_gaudi_buffer_context {
-    int32_t  device;
+struct ggml_backend_gaudi_buffer_impl {
     int      fd;
     uint64_t handle;  // hlthunk allocation handle (device buffers)
     uint64_t base;    // device VA (device buffers) or host pointer (host buffers)
     bool     host;
 
-    ggml_backend_gaudi_buffer_context(int32_t device, int fd, uint64_t handle, uint64_t base, bool host) :
-        device(device),
+    ggml_backend_gaudi_buffer_impl(int fd, uint64_t handle, uint64_t base, bool host) :
         fd(fd),
         handle(handle),
         base(base),
         host(host) {}
 
-    ~ggml_backend_gaudi_buffer_context() {
+    ~ggml_backend_gaudi_buffer_impl() {
         if (host) {
             free((void *) (uintptr_t) base);
         } else if (handle) {
             hlthunk_device_memory_free(fd, handle);
         }
     }
+
+    static ggml_backend_gaudi_buffer_impl * from_buffer(ggml_backend_buffer_t buffer) {
+        return (ggml_backend_gaudi_buffer_impl *) buffer->context;
+    }
+
+    static void free_buffer(ggml_backend_buffer_t buffer) { delete from_buffer(buffer); }
+
+    static void * get_base(ggml_backend_buffer_t buffer) { return (void *) (uintptr_t) from_buffer(buffer)->base; }
+
+    static enum ggml_status init_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor) {
+        GGML_UNUSED(buffer);
+        GGML_UNUSED(tensor);
+
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static void memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+        if (from_buffer(buffer)->host) {
+            memset((char *) tensor->data + offset, value, size);
+        } else {
+            gaudi_hlthunk_memset_dev((uint64_t) tensor->data + offset, value, size);
+        }
+    }
+
+    static void set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+        if (from_buffer(buffer)->host) {
+            memcpy((char *) tensor->data + offset, data, size);
+        } else {
+            // H1: the copy helper is stub-only (memcpy over the mmap pool); the
+            // LIN_DMA submission over a PDMA channel is the H3 copy path
+            gaudi_hlthunk_copy_h2d((uint64_t) tensor->data + offset, data, size);
+        }
+    }
+
+    static void get_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+        if (from_buffer(buffer)->host) {
+            memcpy(data, (const char *) tensor->data + offset, size);
+        } else {
+            gaudi_hlthunk_copy_d2h(data, (uint64_t) tensor->data + offset, size);
+        }
+    }
+
+    static void clear(ggml_backend_buffer_t buffer, uint8_t value) {
+        ggml_backend_gaudi_buffer_impl * ctx = from_buffer(buffer);
+
+        if (ctx->host) {
+            memset((void *) (uintptr_t) ctx->base, value, buffer->size);
+        } else {
+            gaudi_hlthunk_memset_dev(ctx->base, value, buffer->size);
+        }
+    }
+
+    static const ggml_backend_buffer_i iface;
 };
 
-static const char * ggml_backend_gaudi_buffer_type_name(ggml_backend_buffer_type_t buft) {
-    ggml_backend_gaudi_buffer_type_context * buft_ctx = (ggml_backend_gaudi_buffer_type_context *) buft->context;
-
-    return buft_ctx->name.c_str();
-}
-
-static bool ggml_backend_buft_is_gaudi(ggml_backend_buffer_type_t buft) {
-    return buft->iface.get_name == ggml_backend_gaudi_buffer_type_name;
-}
-
-static void ggml_backend_gaudi_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
-
-    delete ctx;
-}
-
-static void * ggml_backend_gaudi_buffer_get_base(ggml_backend_buffer_t buffer) {
-    ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
-
-    return (void *) (uintptr_t) ctx->base;
-}
-
-static enum ggml_status ggml_backend_gaudi_buffer_init_tensor(ggml_backend_buffer_t buffer,
-                                                              struct ggml_tensor *  tensor) {
-    GGML_UNUSED(buffer);
-    GGML_UNUSED(tensor);
-
-    return GGML_STATUS_SUCCESS;
-}
-
-static void ggml_backend_gaudi_buffer_memset_tensor(ggml_backend_buffer_t buffer,
-                                                    struct ggml_tensor *  tensor,
-                                                    uint8_t               value,
-                                                    size_t                offset,
-                                                    size_t                size) {
-    ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
-
-    if (ctx->host) {
-        memset((char *) tensor->data + offset, value, size);
-    } else {
-        gaudi_hlthunk_memset_dev((uint64_t) tensor->data + offset, value, size);
-    }
-}
-
-static void ggml_backend_gaudi_buffer_set_tensor(ggml_backend_buffer_t buffer,
-                                                 struct ggml_tensor *  tensor,
-                                                 const void *          data,
-                                                 size_t                offset,
-                                                 size_t                size) {
-    ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
-
-    if (ctx->host) {
-        memcpy((char *) tensor->data + offset, data, size);
-    } else {
-        // H1: the copy helper is stub-only (memcpy over the mmap pool); the
-        // LIN_DMA submission over a PDMA channel is the H3 copy path
-        gaudi_hlthunk_copy_h2d((uint64_t) tensor->data + offset, data, size);
-    }
-}
-
-static void ggml_backend_gaudi_buffer_get_tensor(ggml_backend_buffer_t      buffer,
-                                                 const struct ggml_tensor * tensor,
-                                                 void *                     data,
-                                                 size_t                     offset,
-                                                 size_t                     size) {
-    ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
-
-    if (ctx->host) {
-        memcpy(data, (const char *) tensor->data + offset, size);
-    } else {
-        gaudi_hlthunk_copy_d2h(data, (uint64_t) tensor->data + offset, size);
-    }
-}
-
-static void ggml_backend_gaudi_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
-    ggml_backend_gaudi_buffer_context * ctx = (ggml_backend_gaudi_buffer_context *) buffer->context;
-
-    if (ctx->host) {
-        memset((void *) (uintptr_t) ctx->base, value, buffer->size);
-    } else {
-        gaudi_hlthunk_memset_dev(ctx->base, value, buffer->size);
-    }
-}
-
-static const ggml_backend_buffer_i ggml_backend_gaudi_buffer_interface = {
-    /* .free_buffer     = */ ggml_backend_gaudi_buffer_free_buffer,
-    /* .get_base        = */ ggml_backend_gaudi_buffer_get_base,
-    /* .init_tensor     = */ ggml_backend_gaudi_buffer_init_tensor,
-    /* .memset_tensor   = */ ggml_backend_gaudi_buffer_memset_tensor,
-    /* .set_tensor      = */ ggml_backend_gaudi_buffer_set_tensor,
-    /* .get_tensor      = */ ggml_backend_gaudi_buffer_get_tensor,
+const ggml_backend_buffer_i ggml_backend_gaudi_buffer_impl::iface = {
+    /* .free_buffer     = */ ggml_backend_gaudi_buffer_impl::free_buffer,
+    /* .get_base        = */ ggml_backend_gaudi_buffer_impl::get_base,
+    /* .init_tensor     = */ ggml_backend_gaudi_buffer_impl::init_tensor,
+    /* .memset_tensor   = */ ggml_backend_gaudi_buffer_impl::memset_tensor,
+    /* .set_tensor      = */ ggml_backend_gaudi_buffer_impl::set_tensor,
+    /* .get_tensor      = */ ggml_backend_gaudi_buffer_impl::get_tensor,
     /* .set_tensor_2d   = */ NULL,
     /* .get_tensor_2d   = */ NULL,
     /* .cpy_tensor      = */ NULL,  // fall back to the generic set/get path
-    /* .clear           = */ ggml_backend_gaudi_buffer_clear,
+    /* .clear           = */ ggml_backend_gaudi_buffer_impl::clear,
     /* .reset           = */ NULL,
 };
 
-static ggml_backend_buffer_t ggml_backend_gaudi_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    ggml_backend_gaudi_buffer_type_context * buft_ctx = (ggml_backend_gaudi_buffer_type_context *) buft->context;
+// gaudi device buffer type
+//
+// Self-contained like the registry: the ggml_backend_buffer_type is a member
+// wired to this object in the constructor (context = this), and the accessors
+// are static members. One instance per device, held by unique_ptr so the
+// self-pointer stays stable.
+struct ggml_backend_gaudi_buffer_type_impl {
+    ggml_backend_buffer_type buft;
+    int32_t                  device;
+    std::string              name;
 
-    size = GGML_PAD(size, GGML_GAUDI_BUFFER_ALIGNMENT);
-    if (size == 0) {
-        size = GGML_GAUDI_BUFFER_ALIGNMENT;
+    ggml_backend_gaudi_buffer_type_impl(int32_t device, ggml_backend_dev_t dev) :
+        device(device),
+        name(GGML_GAUDI_NAME + std::to_string(device)) {
+        buft = ggml_backend_buffer_type{ /* .iface   = */ iface,
+                                         /* .device   = */ dev,
+                                         /* .context = */ this };
     }
 
-    // one hlthunk allocation per ggml_backend_buffer (design-notes §3)
-    int      fd     = ggml_gaudi_device_fd(buft_ctx->device);
-    uint64_t handle = hlthunk_device_memory_alloc(fd, size, /*page_size*/ 0, /*contiguous*/ true, /*shared*/ false);
-    if (handle == 0) {
-        GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: hlthunk_device_memory_alloc failed\n", __func__,
-                       size / 1024.0 / 1024.0, buft_ctx->device);
-        return nullptr;
+    static ggml_backend_gaudi_buffer_type_impl * from_buft(ggml_backend_buffer_type_t buft) {
+        return (ggml_backend_gaudi_buffer_type_impl *) buft->context;
     }
 
-    uint64_t base = hlthunk_device_memory_map(fd, handle, /*hint_addr*/ 0);
-    if (base == 0) {
-        GGML_LOG_ERROR("%s: mapping device allocation on device %d failed\n", __func__, buft_ctx->device);
-        hlthunk_device_memory_free(fd, handle);
-        return nullptr;
+    static bool is_gaudi(ggml_backend_buffer_type_t buft) { return buft->iface.get_name == get_name; }
+
+    static const char * get_name(ggml_backend_buffer_type_t buft) { return from_buft(buft)->name.c_str(); }
+
+    static size_t get_alignment(ggml_backend_buffer_type_t buft) {
+        GGML_UNUSED(buft);
+
+        return GGML_GAUDI_BUFFER_ALIGNMENT;
     }
 
-    ggml_backend_gaudi_buffer_context * ctx = new ggml_backend_gaudi_buffer_context(buft_ctx->device, fd, handle, base, false);
+    static ggml_backend_buffer_t alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+        ggml_backend_gaudi_buffer_type_impl * type = from_buft(buft);
 
-    return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_interface, ctx, size);
-}
+        size = GGML_PAD(size, GGML_GAUDI_BUFFER_ALIGNMENT);
+        if (size == 0) {
+            size = GGML_GAUDI_BUFFER_ALIGNMENT;
+        }
 
-static size_t ggml_backend_gaudi_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(buft);
+        // one hlthunk allocation per ggml_backend_buffer (design-notes §3)
+        int      fd     = ggml_gaudi_device_fd(type->device);
+        uint64_t handle = hlthunk_device_memory_alloc(fd, size, /*page_size*/ 0, /*contiguous*/ true, /*shared*/ false);
+        if (handle == 0) {
+            GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: hlthunk_device_memory_alloc failed\n", __func__,
+                           size / 1024.0 / 1024.0, type->device);
+            return nullptr;
+        }
 
-    return GGML_GAUDI_BUFFER_ALIGNMENT;
-}
+        uint64_t base = hlthunk_device_memory_map(fd, handle, /*hint_addr*/ 0);
+        if (base == 0) {
+            GGML_LOG_ERROR("%s: mapping device allocation on device %d failed\n", __func__, type->device);
+            hlthunk_device_memory_free(fd, handle);
+            return nullptr;
+        }
 
-static const ggml_backend_buffer_type_i ggml_backend_gaudi_buffer_type_interface = {
-    /* .get_name            = */ ggml_backend_gaudi_buffer_type_name,
-    /* .alloc_buffer        = */ ggml_backend_gaudi_buffer_type_alloc_buffer,
+        return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_impl::iface,
+                                        new ggml_backend_gaudi_buffer_impl(fd, handle, base, false), size);
+    }
+
+    static const ggml_backend_buffer_type_i iface;
+
+    // buffer type for a given device index (one instance per device)
+    static ggml_backend_buffer_type_t get(int32_t device) {
+        static std::mutex           mutex;
+        std::lock_guard<std::mutex> lock(mutex);
+
+        if (device >= ggml_backend_gaudi_get_device_count()) {
+            return nullptr;
+        }
+
+        static std::array<std::unique_ptr<ggml_backend_gaudi_buffer_type_impl>, GGML_GAUDI_MAX_DEVICES> types;
+
+        if (!types[0]) {
+            for (int32_t i = 0; i < ggml_gaudi_info().device_count; i++) {
+                types[i] = std::make_unique<ggml_backend_gaudi_buffer_type_impl>(i, ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), i));
+            }
+        }
+
+        return &types[device]->buft;
+    }
+};
+
+const ggml_backend_buffer_type_i ggml_backend_gaudi_buffer_type_impl::iface = {
+    /* .get_name            = */ ggml_backend_gaudi_buffer_type_impl::get_name,
+    /* .alloc_buffer        = */ ggml_backend_gaudi_buffer_type_impl::alloc_buffer,
     /* .alloc_buffer_n      = */ NULL,
-    /* .get_alignment       = */ ggml_backend_gaudi_buffer_type_get_alignment,
+    /* .get_alignment       = */ ggml_backend_gaudi_buffer_type_impl::get_alignment,
     /* .get_max_size        = */ NULL,  // defaults to SIZE_MAX
     /* .get_alloc_size      = */ NULL,  // defaults to ggml_nbytes
     /* .get_alloc_size_n    = */ NULL,
     /* .is_host             = */ NULL,  // defaults to false
 };
 
-/**
- * @brief Retrieves the gaudi buffer type for a specified device.
- */
-static ggml_backend_buffer_type_t ggml_backend_gaudi_buffer_type(int32_t device) {
-    static std::mutex           mutex;
-    std::lock_guard<std::mutex> lock(mutex);
+// gaudi host buffer type — stateless singleton (context stays nullptr)
+struct ggml_backend_gaudi_host_buffer_type {
+    static const char * get_name(ggml_backend_buffer_type_t buft) {
+        GGML_UNUSED(buft);
 
-    if (device >= ggml_backend_gaudi_get_device_count()) {
-        return nullptr;
+        return GGML_GAUDI_NAME " Host";
     }
 
-    static ggml_backend_buffer_type ggml_backend_gaudi_buffer_types[GGML_GAUDI_MAX_DEVICES];
-
-    static bool ggml_backend_gaudi_buffer_type_initialized = false;
-
-    if (!ggml_backend_gaudi_buffer_type_initialized) {
-        for (int32_t i = 0; i < ggml_gaudi_info().device_count; i++) {
-            ggml_backend_gaudi_buffer_types[i] = {
-                /* .iface    = */ ggml_backend_gaudi_buffer_type_interface,
-                /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), i),
-                /* .context  = */ new ggml_backend_gaudi_buffer_type_context{ i, GGML_GAUDI_NAME + std::to_string(i) },
-            };
+    static ggml_backend_buffer_t alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+        // host staging: plain host memory; hlthunk_host_memory_map (pinning it
+        // into the device MMU) starts mattering when the device reads it (H3+)
+        void * host_ptr = malloc(size);
+        if (host_ptr == nullptr) {
+            GGML_LOG_ERROR("%s: allocating %.2f MiB: malloc failed\n", __func__, size / 1024.0 / 1024.0);
+            return nullptr;
         }
-        ggml_backend_gaudi_buffer_type_initialized = true;
+
+        return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_impl::iface,
+                                        new ggml_backend_gaudi_buffer_impl(/*fd*/ -1, /*handle*/ 0, (uint64_t) host_ptr, true), size);
     }
 
-    return &ggml_backend_gaudi_buffer_types[device];
-}
+    static size_t get_alignment(ggml_backend_buffer_type_t buft) {
+        GGML_UNUSED(buft);
 
-static const char * ggml_backend_gaudi_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(buft);
-
-    return GGML_GAUDI_NAME " Host";
-}
-
-static ggml_backend_buffer_t ggml_backend_gaudi_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
-                                                                              size_t                     size) {
-    GGML_UNUSED(buft);
-
-    // host staging: plain host memory; hlthunk_host_memory_map (pinning it
-    // into the device MMU) starts mattering when the device reads it (H3+)
-    void * host_ptr = malloc(size);
-    if (host_ptr == nullptr) {
-        GGML_LOG_ERROR("%s: allocating %.2f MiB: malloc failed\n", __func__, size / 1024.0 / 1024.0);
-        return nullptr;
+        return GGML_GAUDI_BUFFER_ALIGNMENT;
     }
 
-    ggml_backend_gaudi_buffer_context * ctx =
-        new ggml_backend_gaudi_buffer_context(/*device*/ -1, /*fd*/ -1, /*handle*/ 0, (uint64_t) host_ptr, true);
+    static bool is_host(ggml_backend_buffer_type_t buft) {
+        GGML_UNUSED(buft);
 
-    return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_interface, ctx, size);
-}
+        return true;
+    }
 
-static size_t ggml_backend_gaudi_host_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(buft);
+    static const ggml_backend_buffer_type_i iface;
 
-    return GGML_GAUDI_BUFFER_ALIGNMENT;
-}
+    static ggml_backend_buffer_type_t get() {
+        static ggml_backend_buffer_type buft = {
+            /* .iface   = */ iface,
+            /* .device   = */ nullptr,
+            /* .context = */ nullptr,
+        };
 
-static bool ggml_backend_gaudi_host_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(buft);
+        return &buft;
+    }
+};
 
-    return true;
-}
-
-static const ggml_backend_buffer_type_i ggml_backend_gaudi_host_buffer_type_interface = {
-    /* .get_name            = */ ggml_backend_gaudi_host_buffer_type_name,
-    /* .alloc_buffer        = */ ggml_backend_gaudi_host_buffer_type_alloc_buffer,
+const ggml_backend_buffer_type_i ggml_backend_gaudi_host_buffer_type::iface = {
+    /* .get_name            = */ ggml_backend_gaudi_host_buffer_type::get_name,
+    /* .alloc_buffer        = */ ggml_backend_gaudi_host_buffer_type::alloc_buffer,
     /* .alloc_buffer_n      = */ NULL,
-    /* .get_alignment       = */ ggml_backend_gaudi_host_buffer_type_get_alignment,
+    /* .get_alignment       = */ ggml_backend_gaudi_host_buffer_type::get_alignment,
     /* .get_max_size        = */ NULL,  // defaults to SIZE_MAX
     /* .get_alloc_size      = */ NULL,  // defaults to ggml_nbytes
     /* .get_alloc_size_n    = */ NULL,
-    /* .is_host             = */ ggml_backend_gaudi_host_buffer_type_is_host,
+    /* .is_host             = */ ggml_backend_gaudi_host_buffer_type::is_host,
 };
-
-static ggml_backend_buffer_type_t ggml_backend_gaudi_host_buffer_type() {
-    static ggml_backend_buffer_type buft = {
-        /* .iface   = */ ggml_backend_gaudi_host_buffer_type_interface,
-        /* .device   = */ nullptr,
-        /* .context = */ nullptr,
-    };
-
-    return &buft;
-}
 
 // backend
 //
@@ -590,24 +571,21 @@ struct ggml_backend_gaudi_device_impl {
     }
 
     static bool supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-        if (ggml_backend_buft_is_gaudi(buft)) {
-            ggml_backend_gaudi_buffer_type_context * buft_ctx =
-                (ggml_backend_gaudi_buffer_type_context *) buft->context;
-
-            return buft_ctx->device == from_dev(dev)->device;
+        if (ggml_backend_gaudi_buffer_type_impl::is_gaudi(buft)) {
+            return ggml_backend_gaudi_buffer_type_impl::from_buft(buft)->device == from_dev(dev)->device;
         }
 
         return false;
     }
 
     static ggml_backend_buffer_type_t get_buffer_type(ggml_backend_dev_t dev) {
-        return ggml_backend_gaudi_buffer_type(from_dev(dev)->device);
+        return ggml_backend_gaudi_buffer_type_impl::get(from_dev(dev)->device);
     }
 
     static ggml_backend_buffer_type_t get_host_buffer_type(ggml_backend_dev_t dev) {
         GGML_UNUSED(dev);
 
-        return ggml_backend_gaudi_host_buffer_type();
+        return ggml_backend_gaudi_host_buffer_type::get();
     }
 
     static bool supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
