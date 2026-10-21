@@ -34,17 +34,18 @@
 #include <memory>
 #include <mutex>
 
-// pfn typedefs — one per extern "C" declaration in the header
-typedef int (*hlthunk_open_pfn_t)(enum hlthunk_device_name, const char *);
-typedef int (*hlthunk_close_pfn_t)(int);
-typedef int (*hlthunk_get_device_count_pfn_t)(enum hlthunk_device_name);
-typedef uint32_t (*hlthunk_get_device_id_from_fd_pfn_t)(int);
-typedef int (*hlthunk_get_hw_ip_info_pfn_t)(int, struct hlthunk_hw_ip_info *);
-typedef uint64_t (*hlthunk_device_memory_alloc_pfn_t)(int, uint64_t, uint64_t, bool, bool);
-typedef int (*hlthunk_device_memory_free_pfn_t)(int, uint64_t);
-typedef uint64_t (*hlthunk_device_memory_map_pfn_t)(int, uint64_t, uint64_t);
-typedef uint64_t (*hlthunk_host_memory_map_pfn_t)(int, void *, uint64_t, uint64_t);
-typedef int (*hlthunk_memory_unmap_pfn_t)(int, uint64_t);
+// pfn types derive from the header's own declarations — no hand-written
+// signatures to drift
+using hlthunk_open_pfn_t                  = decltype(&hlthunk_open);
+using hlthunk_close_pfn_t                 = decltype(&hlthunk_close);
+using hlthunk_get_device_count_pfn_t      = decltype(&hlthunk_get_device_count);
+using hlthunk_get_device_id_from_fd_pfn_t = decltype(&hlthunk_get_device_id_from_fd);
+using hlthunk_get_hw_ip_info_pfn_t        = decltype(&hlthunk_get_hw_ip_info);
+using hlthunk_device_memory_alloc_pfn_t   = decltype(&hlthunk_device_memory_alloc);
+using hlthunk_device_memory_free_pfn_t    = decltype(&hlthunk_device_memory_free);
+using hlthunk_device_memory_map_pfn_t     = decltype(&hlthunk_device_memory_map);
+using hlthunk_host_memory_map_pfn_t       = decltype(&hlthunk_host_memory_map);
+using hlthunk_memory_unmap_pfn_t          = decltype(&hlthunk_memory_unmap);
 
 static hlthunk_open_pfn_t                  hlthunk_open_pfn;
 static hlthunk_close_pfn_t                 hlthunk_close_pfn;
