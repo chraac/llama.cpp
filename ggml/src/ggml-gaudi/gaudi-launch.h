@@ -38,21 +38,21 @@ namespace ggml::gaudi {
 // tensor operand view. dims are logical, FCD (fastest-varying) first — the
 // Synapse/TPC convention; trailing dims are 0.
 struct gaudi_tensor_view {
-    uint64_t device_addr;               // device VA (host pointer under the stub)
+    uint64_t device_addr;  // device VA (host pointer under the stub)
     uint32_t dims[GAUDI_MAX_DIMS];
     uint32_t element_size;
 };
 
 struct gaudi_launch_desc {
-    const char *         kernel_name;   // e.g. "ggml_add_f32"; resolved by the launcher
-    uint32_t             index_space[GAUDI_MAX_DIMS];  // dim0 = instances, 0 = unused
-    gaudi_tensor_view    tensors[GAUDI_MAX_TENSORS];   // inputs then outputs
-    uint32_t             n_inputs;
-    uint32_t             n_outputs;
+    const char *      kernel_name;                  // e.g. "ggml_add_f32"; resolved by the launcher
+    uint32_t          index_space[GAUDI_MAX_DIMS];  // dim0 = instances, 0 = unused
+    gaudi_tensor_view tensors[GAUDI_MAX_TENSORS];   // inputs then outputs
+    uint32_t          n_inputs;
+    uint32_t          n_outputs;
 };
 
 class launcher {
-public:
+  public:
     virtual ~launcher() = default;
 
     // enqueue; stream-order asynchronous from the caller's perspective

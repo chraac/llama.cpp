@@ -92,7 +92,8 @@ struct ggml_gaudi_device_info {
 
                 // keep accelN only (skip accelControlDcp* etc.)
                 if (name.size() <= 5 || name.compare(0, 5, "accel") != 0 ||
-                    !std::all_of(name.begin() + 5, name.end(), [](char c) { return std::isdigit((unsigned char) c); })) {
+                    !std::all_of(name.begin() + 5, name.end(),
+                                 [](char c) { return std::isdigit((unsigned char) c); })) {
                     continue;
                 }
 
@@ -102,9 +103,10 @@ struct ggml_gaudi_device_info {
             }
 
             if (present > 0) {
-                GGML_LOG_WARN("ggml_gaudi_device_info: %d Gaudi device(s) present under /dev/accel but no hlthunk library "
-                              "loaded — reporting 0 devices\n",
-                              present);
+                GGML_LOG_WARN(
+                    "ggml_gaudi_device_info: %d Gaudi device(s) present under /dev/accel but no hlthunk library "
+                    "loaded — reporting 0 devices\n",
+                    present);
             }
 
             return 0;
@@ -180,7 +182,11 @@ struct ggml_backend_gaudi_buffer_impl {
         return GGML_STATUS_SUCCESS;
     }
 
-    static void memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    static void memset_tensor(ggml_backend_buffer_t buffer,
+                              struct ggml_tensor *  tensor,
+                              uint8_t               value,
+                              size_t                offset,
+                              size_t                size) {
         if (from_buffer(buffer)->host) {
             memset((char *) tensor->data + offset, value, size);
         } else {
@@ -188,7 +194,11 @@ struct ggml_backend_gaudi_buffer_impl {
         }
     }
 
-    static void set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    static void set_tensor(ggml_backend_buffer_t buffer,
+                           struct ggml_tensor *  tensor,
+                           const void *          data,
+                           size_t                offset,
+                           size_t                size) {
         if (from_buffer(buffer)->host) {
             memcpy((char *) tensor->data + offset, data, size);
         } else {
@@ -198,7 +208,11 @@ struct ggml_backend_gaudi_buffer_impl {
         }
     }
 
-    static void get_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    static void get_tensor(ggml_backend_buffer_t      buffer,
+                           const struct ggml_tensor * tensor,
+                           void *                     data,
+                           size_t                     offset,
+                           size_t                     size) {
         if (from_buffer(buffer)->host) {
             memcpy(data, (const char *) tensor->data + offset, size);
         } else {
@@ -240,9 +254,9 @@ const ggml_backend_buffer_i ggml_backend_gaudi_buffer_impl::iface = {
 // are static members. One instance per device, held by unique_ptr so the
 // self-pointer stays stable.
 struct ggml_backend_gaudi_buffer_type_impl {
-    const int32_t                  device;
-    const std::string              name;
-    ggml_backend_buffer_type       buft;  // handed out as a non-const handle, so not const
+    const int32_t            device;
+    const std::string        name;
+    ggml_backend_buffer_type buft;  // handed out as a non-const handle, so not const
 
     ggml_backend_gaudi_buffer_type_impl(int32_t device, ggml_backend_dev_t dev) :
         device(device),
@@ -308,7 +322,8 @@ struct ggml_backend_gaudi_buffer_type_impl {
 
         if (!types[0]) {
             for (int32_t i = 0; i < ggml_gaudi_info().device_count; i++) {
-                types[i] = std::make_unique<ggml_backend_gaudi_buffer_type_impl>(i, ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), i));
+                types[i] = std::make_unique<ggml_backend_gaudi_buffer_type_impl>(
+                    i, ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), i));
             }
         }
 
@@ -344,8 +359,9 @@ struct ggml_backend_gaudi_host_buffer_type {
             return nullptr;
         }
 
-        return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_impl::iface,
-                                        new ggml_backend_gaudi_buffer_impl(/*fd*/ -1, /*handle*/ 0, (uint64_t) host_ptr, true), size);
+        return ggml_backend_buffer_init(
+            buft, ggml_backend_gaudi_buffer_impl::iface,
+            new ggml_backend_gaudi_buffer_impl(/*fd*/ -1, /*handle*/ 0, (uint64_t) host_ptr, true), size);
     }
 
     static size_t get_alignment(ggml_backend_buffer_type_t buft) {
@@ -399,9 +415,9 @@ static ggml_guid_t ggml_backend_gaudi_guid() {
 }
 
 struct ggml_backend_gaudi_context {
-    const int32_t                        device;
+    const int32_t                                device;
     const std::unique_ptr<ggml::gaudi::launcher> launcher;
-    ggml_backend                        backend;  // handed out as a non-const handle, so not const
+    ggml_backend                                 backend;  // handed out as a non-const handle, so not const
 
     explicit ggml_backend_gaudi_context(int32_t device) :
         device(device),
@@ -421,9 +437,7 @@ struct ggml_backend_gaudi_context {
         return GGML_GAUDI_NAME;
     }
 
-    static void free(ggml_backend_t backend) {
-        delete from_backend(backend);
-    }
+    static void free(ggml_backend_t backend) { delete from_backend(backend); }
 
     static void set_tensor_async(ggml_backend_t       backend,
                                  struct ggml_tensor * tensor,
@@ -509,12 +523,12 @@ const ggml_backend_i ggml_backend_gaudi_context::iface = {
 // gymnastics. The constructor opens the hlthunk fd and reads the hw_ip info,
 // so description and memory numbers reflect the device (or the CI stub).
 struct ggml_backend_gaudi_device_impl {
-    const int                 device;
-    const int                 fd;           // hlthunk fd (-1 when open failed)
-    const uint64_t            memory_total; // usable DRAM
-    const std::string         name;
-    const std::string         description;
-    ggml_backend_device       dev;  // handed out as a non-const handle, so not const
+    const int           device;
+    const int           fd;            // hlthunk fd (-1 when open failed)
+    const uint64_t      memory_total;  // usable DRAM
+    const std::string   name;
+    const std::string   description;
+    ggml_backend_device dev;  // handed out as a non-const handle, so not const
 
     // constructor helpers (static: no members touched)
     static int open_fd() { return hlthunk_open(HLTHUNK_DEVICE_GAUDI2, /*busid*/ nullptr); }

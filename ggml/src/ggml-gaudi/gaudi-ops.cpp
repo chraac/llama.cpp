@@ -47,21 +47,22 @@ static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view(const ggml_tensor * t) {
 
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     switch (dst->op) {
-        case GGML_OP_ADD: {
-            // elementwise: one instance per output element, 1-D index space
-            // (design-notes §4: "ADD: 1-D index space over total elements")
-            ggml::gaudi::gaudi_launch_desc d = {};
+        case GGML_OP_ADD:
+            {
+                // elementwise: one instance per output element, 1-D index space
+                // (design-notes §4: "ADD: 1-D index space over total elements")
+                ggml::gaudi::gaudi_launch_desc d = {};
 
-            d.kernel_name                = "ggml_add_f32";
-            d.index_space[0]             = (uint32_t) ggml_nelements(dst);
-            d.tensors[0]                 = gaudi_tensor_view(dst->src[0]);
-            d.tensors[1]                 = gaudi_tensor_view(dst->src[1]);
-            d.tensors[2]                 = gaudi_tensor_view(dst);
-            d.n_inputs                   = 2;
-            d.n_outputs                  = 1;
+                d.kernel_name    = "ggml_add_f32";
+                d.index_space[0] = (uint32_t) ggml_nelements(dst);
+                d.tensors[0]     = gaudi_tensor_view(dst->src[0]);
+                d.tensors[1]     = gaudi_tensor_view(dst->src[1]);
+                d.tensors[2]     = gaudi_tensor_view(dst);
+                d.n_inputs       = 2;
+                d.n_outputs      = 1;
 
-            return l.launch(d) == 0;
-        }
+                return l.launch(d) == 0;
+            }
         default:
             return false;
     }

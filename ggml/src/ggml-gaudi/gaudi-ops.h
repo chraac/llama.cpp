@@ -26,7 +26,6 @@
 #pragma once
 
 #include "gaudi-launch.h"
-
 #include "ggml.h"
 
 // Build a launch descriptor for dst's op and enqueue it on the launcher.

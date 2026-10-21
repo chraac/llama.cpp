@@ -49,13 +49,14 @@ struct hlthunk_stub_pool {
 static hlthunk_stub_pool & hlthunk_stub_pool_get() {
     static hlthunk_stub_pool pool = [] {
         hlthunk_stub_pool p;
-#    ifdef _WIN32
+#ifdef _WIN32
         // not a supported test path, but keep the module loadable
         p.base = 0;
-#    else
-        void * mapping = mmap(nullptr, STUB_POOL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+#else
+        void * mapping =
+            mmap(nullptr, STUB_POOL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         p.base = mapping == MAP_FAILED ? 0 : (uint64_t) mapping;
-#    endif
+#endif
         return p;
     }();
     return pool;
@@ -107,9 +108,9 @@ int hlthunk_get_hw_ip_info(int fd, struct hlthunk_hw_ip_info * hw_ip) {
     (void) fd;
 
     memset(hw_ip, 0, sizeof(*hw_ip));
-    hw_ip->dram_base_address              = 0;
-    hw_ip->dram_size                      = STUB_POOL_SIZE;
-    hw_ip->dram_enabled                   = 1;
+    hw_ip->dram_base_address                  = 0;
+    hw_ip->dram_size                          = STUB_POOL_SIZE;
+    hw_ip->dram_enabled                       = 1;
     hw_ip->device_mem_alloc_default_page_size = 2 << 20;
     strncpy((char *) hw_ip->card_name, "GAUDI2-STUB", GAUDI_HL_INFO_CARD_NAME_MAX_LEN - 1);
     return 0;

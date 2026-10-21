@@ -51,7 +51,7 @@ enum hlthunk_device_name {
     HLTHUNK_DEVICE_GAUDI3        = 7,
 };
 
-#define GAUDI_HL_INFO_VERSION_MAX_LEN  128
+#define GAUDI_HL_INFO_VERSION_MAX_LEN   128
 #define GAUDI_HL_INFO_CARD_NAME_MAX_LEN 16
 
 // field-for-field copy of struct hlthunk_hw_ip_info (hlthunk.h @ 2a06732)

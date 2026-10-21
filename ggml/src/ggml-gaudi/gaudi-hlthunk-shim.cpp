@@ -35,16 +35,16 @@
 #include <mutex>
 
 // pfn typedefs — one per extern "C" declaration in the header
-typedef int      (*hlthunk_open_pfn_t)(enum hlthunk_device_name, const char *);
-typedef int      (*hlthunk_close_pfn_t)(int);
-typedef int      (*hlthunk_get_device_count_pfn_t)(enum hlthunk_device_name);
+typedef int (*hlthunk_open_pfn_t)(enum hlthunk_device_name, const char *);
+typedef int (*hlthunk_close_pfn_t)(int);
+typedef int (*hlthunk_get_device_count_pfn_t)(enum hlthunk_device_name);
 typedef uint32_t (*hlthunk_get_device_id_from_fd_pfn_t)(int);
-typedef int      (*hlthunk_get_hw_ip_info_pfn_t)(int, struct hlthunk_hw_ip_info *);
+typedef int (*hlthunk_get_hw_ip_info_pfn_t)(int, struct hlthunk_hw_ip_info *);
 typedef uint64_t (*hlthunk_device_memory_alloc_pfn_t)(int, uint64_t, uint64_t, bool, bool);
-typedef int      (*hlthunk_device_memory_free_pfn_t)(int, uint64_t);
+typedef int (*hlthunk_device_memory_free_pfn_t)(int, uint64_t);
 typedef uint64_t (*hlthunk_device_memory_map_pfn_t)(int, uint64_t, uint64_t);
 typedef uint64_t (*hlthunk_host_memory_map_pfn_t)(int, void *, uint64_t, uint64_t);
-typedef int      (*hlthunk_memory_unmap_pfn_t)(int, uint64_t);
+typedef int (*hlthunk_memory_unmap_pfn_t)(int, uint64_t);
 
 static hlthunk_open_pfn_t                  hlthunk_open_pfn;
 static hlthunk_close_pfn_t                 hlthunk_close_pfn;
@@ -135,21 +135,23 @@ static const gaudi_hlthunk_state & gaudi_hlthunk_state_get() {
                 continue;
             }
 
-#define GAUDI_DLSYM(type, pfn, symbol)                                                        \
-    do {                                                                                      \
-        pfn = (type) dl_get_sym(handle.get(), #symbol);                                       \
-        if (nullptr == pfn) {                                                                 \
+#define GAUDI_DLSYM(type, pfn, symbol)                                                             \
+    do {                                                                                           \
+        pfn = (type) dl_get_sym(handle.get(), #symbol);                                            \
+        if (nullptr == pfn) {                                                                      \
             GGML_LOG_ERROR("ggml-gaudi: %s: missing symbol %s\n", candidates[i].c_str(), #symbol); \
-            return s; /* leaves handle empty -> dlclose via unique_ptr */                     \
-        }                                                                                     \
+            return s; /* leaves handle empty -> dlclose via unique_ptr */                          \
+        }                                                                                          \
     } while (0)
 
             GAUDI_DLSYM(hlthunk_open_pfn_t, hlthunk_open_pfn, hlthunk_open);
             GAUDI_DLSYM(hlthunk_close_pfn_t, hlthunk_close_pfn, hlthunk_close);
             GAUDI_DLSYM(hlthunk_get_device_count_pfn_t, hlthunk_get_device_count_pfn, hlthunk_get_device_count);
-            GAUDI_DLSYM(hlthunk_get_device_id_from_fd_pfn_t, hlthunk_get_device_id_from_fd_pfn, hlthunk_get_device_id_from_fd);
+            GAUDI_DLSYM(hlthunk_get_device_id_from_fd_pfn_t, hlthunk_get_device_id_from_fd_pfn,
+                        hlthunk_get_device_id_from_fd);
             GAUDI_DLSYM(hlthunk_get_hw_ip_info_pfn_t, hlthunk_get_hw_ip_info_pfn, hlthunk_get_hw_ip_info);
-            GAUDI_DLSYM(hlthunk_device_memory_alloc_pfn_t, hlthunk_device_memory_alloc_pfn, hlthunk_device_memory_alloc);
+            GAUDI_DLSYM(hlthunk_device_memory_alloc_pfn_t, hlthunk_device_memory_alloc_pfn,
+                        hlthunk_device_memory_alloc);
             GAUDI_DLSYM(hlthunk_device_memory_free_pfn_t, hlthunk_device_memory_free_pfn, hlthunk_device_memory_free);
             GAUDI_DLSYM(hlthunk_device_memory_map_pfn_t, hlthunk_device_memory_map_pfn, hlthunk_device_memory_map);
             GAUDI_DLSYM(hlthunk_host_memory_map_pfn_t, hlthunk_host_memory_map_pfn, hlthunk_host_memory_map);

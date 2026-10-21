@@ -27,7 +27,6 @@
 // test-backend-ops compares green end-to-end with zero hardware.
 
 #include "gaudi-launch.h"
-
 #include "ggml-impl.h"
 
 #include <cstdlib>
@@ -64,7 +63,7 @@ class mock_launcher : public launcher {
             return -1;
         }
 
-        const uint32_t n = d.index_space[0];
+        const uint32_t n  = d.index_space[0];
         const float *  pa = (const float *) a.device_addr;
         const float *  pb = (const float *) b.device_addr;
         float *        po = (float *) o.device_addr;
@@ -76,7 +75,7 @@ class mock_launcher : public launcher {
         return 0;
     }
 
-public:
+  public:
     mock_launcher() : compute_(gaudi_mock_env_compute()) {
         GGML_LOG_INFO("gaudi-mock: launcher up (compute %s)\n", compute_ ? "on" : "off");
     }
@@ -104,9 +103,9 @@ public:
     void debug_dump() override {
         GGML_LOG_INFO("gaudi-mock: %zu launch(es) recorded\n", records_.size());
         for (const auto & r : records_) {
-            GGML_LOG_INFO("gaudi-mock:   %s index_space={%u,%u,%u,%u,%u} in=%u out=%u\n", r.kernel_name, r.index_space[0],
-                          r.index_space[1], r.index_space[2], r.index_space[3], r.index_space[4], r.n_inputs,
-                          r.n_outputs);
+            GGML_LOG_INFO("gaudi-mock:   %s index_space={%u,%u,%u,%u,%u} in=%u out=%u\n", r.kernel_name,
+                          r.index_space[0], r.index_space[1], r.index_space[2], r.index_space[3], r.index_space[4],
+                          r.n_inputs, r.n_outputs);
         }
     }
 };
