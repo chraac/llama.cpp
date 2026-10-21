@@ -68,9 +68,21 @@
  * but userspace missing) and 0 devices are reported.
  */
 struct ggml_gaudi_device_info {
-    int32_t device_count = 0;
+    const int32_t device_count;
 
-    ggml_gaudi_device_info() {
+    ggml_gaudi_device_info() : device_count(probe_device_count()) {}
+
+    /**
+     * @brief Probes the host for Gaudi devices.
+     *
+     * Devices exist only through the hlthunk shim (design-notes §6): the real
+     * library on a device host, or the CI stub via GGML_GAUDI_FAKE — under the
+     * stub a device VA is a host pointer, which is what makes the H1 host-side
+     * paths testable without hardware. When no library can be loaded, the
+     * /dev/accel/accelN devfs count is logged as a diagnostic (KMD present but
+     * userspace missing) and 0 devices are reported.
+     */
+    static int32_t probe_device_count() {
         if (!gaudi_hlthunk_load()) {
             int32_t present = 0;
 
@@ -95,17 +107,21 @@ struct ggml_gaudi_device_info {
                               present);
             }
 
-            return;
+            return 0;
         }
 
         // negative returns are -errno (e.g. no device/driver) — treat as none
         int32_t count = hlthunk_get_device_count(HLTHUNK_DEVICE_GAUDI2);
         if (count > 0) {
-            device_count = std::min(count, GGML_GAUDI_MAX_DEVICES);
+            count = std::min(count, GGML_GAUDI_MAX_DEVICES);
+        } else {
+            count = 0;
         }
 
-        GGML_LOG_INFO("ggml_gaudi_device_info: %d Gaudi device(s) via %s%s\n", device_count, gaudi_hlthunk_loaded_path(),
+        GGML_LOG_INFO("ggml_gaudi_device_info: %d Gaudi device(s) via %s%s\n", count, gaudi_hlthunk_loaded_path(),
                       gaudi_hlthunk_is_stub() ? " (stub)" : "");
+
+        return count;
     }
 };
 
@@ -130,10 +146,10 @@ static const ggml_gaudi_device_info & ggml_gaudi_info() {
 static int ggml_gaudi_device_fd(int32_t device);
 
 struct ggml_backend_gaudi_buffer_impl {
-    int      fd;
-    uint64_t handle;  // hlthunk allocation handle (device buffers)
-    uint64_t base;    // device VA (device buffers) or host pointer (host buffers)
-    bool     host;
+    const int      fd;
+    const uint64_t handle;  // hlthunk allocation handle (device buffers)
+    const uint64_t base;    // device VA (device buffers) or host pointer (host buffers)
+    const bool     host;
 
     ggml_backend_gaudi_buffer_impl(int fd, uint64_t handle, uint64_t base, bool host) :
         fd(fd),
@@ -224,17 +240,16 @@ const ggml_backend_buffer_i ggml_backend_gaudi_buffer_impl::iface = {
 // are static members. One instance per device, held by unique_ptr so the
 // self-pointer stays stable.
 struct ggml_backend_gaudi_buffer_type_impl {
-    ggml_backend_buffer_type buft;
-    int32_t                  device;
-    std::string              name;
+    const int32_t                  device;
+    const std::string              name;
+    ggml_backend_buffer_type       buft;  // handed out as a non-const handle, so not const
 
     ggml_backend_gaudi_buffer_type_impl(int32_t device, ggml_backend_dev_t dev) :
         device(device),
-        name(GGML_GAUDI_NAME + std::to_string(device)) {
-        buft = ggml_backend_buffer_type{ /* .iface   = */ iface,
-                                         /* .device   = */ dev,
-                                         /* .context = */ this };
-    }
+        name(GGML_GAUDI_NAME + std::to_string(device)),
+        buft(ggml_backend_buffer_type{ /* .iface   = */ iface,
+                                       /* .device   = */ dev,
+                                       /* .context = */ this }) {}
 
     static ggml_backend_gaudi_buffer_type_impl * from_buft(ggml_backend_buffer_type_t buft) {
         return (ggml_backend_gaudi_buffer_type_impl *) buft->context;
@@ -384,16 +399,17 @@ static ggml_guid_t ggml_backend_gaudi_guid() {
 }
 
 struct ggml_backend_gaudi_context {
-    ggml_backend                        backend;
-    int32_t                             device;
-    std::unique_ptr<ggml::gaudi::launcher> launcher;
+    const int32_t                        device;
+    const std::unique_ptr<ggml::gaudi::launcher> launcher;
+    ggml_backend                        backend;  // handed out as a non-const handle, so not const
 
-    explicit ggml_backend_gaudi_context(int32_t device) : device(device), launcher(ggml::gaudi::create_launcher()) {
-        backend = ggml_backend{ /* .guid      = */ ggml_backend_gaudi_guid(),
-                                /* .interface = */ iface,
-                                /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device),
-                                /* .context   = */ this };
-    }
+    explicit ggml_backend_gaudi_context(int32_t device) :
+        device(device),
+        launcher(ggml::gaudi::create_launcher()),
+        backend(ggml_backend{ /* .guid      = */ ggml_backend_gaudi_guid(),
+                              /* .interface = */ iface,
+                              /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device),
+                              /* .context   = */ this }) {}
 
     static ggml_backend_gaudi_context * from_backend(ggml_backend_t backend) {
         return (ggml_backend_gaudi_context *) backend->context;
@@ -487,38 +503,48 @@ const ggml_backend_i ggml_backend_gaudi_context::iface = {
 // backend device
 //
 // Self-contained like the registry below: the ggml_backend_device is a member
-// wired to this object in the constructor (context = this, reg back-pointer is
-// set by the registry), and the device accessors are static members — in-class
-// bodies are complete-class context, so no declaration-order gymnastics.
-// The constructor opens the hlthunk fd and reads the hw_ip info, so
-// description and memory numbers reflect the device (or the CI stub).
+// wired to this object in the constructor (context = this, reg back-pointer
+// passed in by the registry), and the device accessors are static members —
+// in-class bodies are complete-class context, so no declaration-order
+// gymnastics. The constructor opens the hlthunk fd and reads the hw_ip info,
+// so description and memory numbers reflect the device (or the CI stub).
 struct ggml_backend_gaudi_device_impl {
-    ggml_backend_device dev;
-    int                 device;
-    int                 fd = -1;
-    uint64_t            memory_total = 0;
-    std::string         name;
-    std::string         description;
+    const int                 device;
+    const int                 fd;           // hlthunk fd (-1 when open failed)
+    const uint64_t            memory_total; // usable DRAM
+    const std::string         name;
+    const std::string         description;
+    ggml_backend_device       dev;  // handed out as a non-const handle, so not const
 
-    ggml_backend_gaudi_device_impl(int32_t device) :
-        device(device),
-        name(GGML_GAUDI_NAME + std::to_string(device)),
-        description("Intel Gaudi HPU") {
-        fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, /*busid*/ nullptr);
+    // constructor helpers (static: no members touched)
+    static int open_fd() { return hlthunk_open(HLTHUNK_DEVICE_GAUDI2, /*busid*/ nullptr); }
 
+    static uint64_t read_memory_total(int fd) {
         struct hlthunk_hw_ip_info hw_ip;
         if (fd >= 0 && hlthunk_get_hw_ip_info(fd, &hw_ip) == 0) {
-            if (hw_ip.card_name[0] != '\0') {
-                description = std::string((const char *) hw_ip.card_name,
-                                          strnlen((const char *) hw_ip.card_name, GAUDI_HL_INFO_CARD_NAME_MAX_LEN));
-            }
-            memory_total = hw_ip.dram_enabled ? (hw_ip.dram_size - hw_ip.reserved_dram_size) : 0;
+            return hw_ip.dram_enabled ? (hw_ip.dram_size - hw_ip.reserved_dram_size) : 0;
         }
-
-        dev = ggml_backend_device{ /* .iface   = */ iface,
-                                   /* .reg     = */ nullptr,  // wired by the registry
-                                   /* .context = */ this };
+        return 0;
     }
+
+    static std::string make_description(int fd) {
+        struct hlthunk_hw_ip_info hw_ip;
+        if (fd >= 0 && hlthunk_get_hw_ip_info(fd, &hw_ip) == 0 && hw_ip.card_name[0] != '\0') {
+            return std::string((const char *) hw_ip.card_name,
+                               strnlen((const char *) hw_ip.card_name, GAUDI_HL_INFO_CARD_NAME_MAX_LEN));
+        }
+        return "Intel Gaudi HPU";
+    }
+
+    ggml_backend_gaudi_device_impl(int32_t device, ggml_backend_reg_t reg) :
+        device(device),
+        fd(open_fd()),
+        memory_total(read_memory_total(fd)),
+        name(GGML_GAUDI_NAME + std::to_string(device)),
+        description(make_description(fd)),
+        dev(ggml_backend_device{ /* .iface   = */ iface,
+                                 /* .reg     = */ reg,
+                                 /* .context = */ this }) {}
 
     ~ggml_backend_gaudi_device_impl() {
         if (fd >= 0) {
@@ -666,18 +692,16 @@ static int ggml_gaudi_device_fd(int32_t device) {
 // each ggml_backend_device embeds a self-pointer (context = &impl), so their
 // addresses must stay stable.
 struct ggml_backend_gaudi_reg_context {
-    ggml_backend_reg                                             reg;
+    ggml_backend_reg                                             reg;  // handed out as a non-const handle, so not const
     std::vector<std::unique_ptr<ggml_backend_gaudi_device_impl>> devices;
 
-    ggml_backend_gaudi_reg_context() {
+    ggml_backend_gaudi_reg_context() :
+        reg(ggml_backend_reg{ /* .api_version = */ GGML_BACKEND_API_VERSION,
+                              /* .iface       = */ iface,
+                              /* .context     = */ this }) {
         for (int32_t i = 0; i < ggml_gaudi_info().device_count; i++) {
-            devices.push_back(std::make_unique<ggml_backend_gaudi_device_impl>(i));
-            devices.back()->dev.reg = &reg;
+            devices.push_back(std::make_unique<ggml_backend_gaudi_device_impl>(i, &reg));
         }
-
-        reg = ggml_backend_reg{ /* .api_version = */ GGML_BACKEND_API_VERSION,
-                                /* .iface       = */ iface,
-                                /* .context     = */ this };
     }
 
     static ggml_backend_gaudi_reg_context * from_reg(ggml_backend_reg_t reg) {
