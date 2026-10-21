@@ -326,93 +326,103 @@ static ggml_backend_buffer_type_t ggml_backend_gaudi_host_buffer_type() {
 }
 
 // backend
-
-/**
- * @brief Context of a gaudi backend (stream) instance.
- *
- * The compute/copy streams and the launcher handle arrive with the hlthunk
- * milestone; the context so far only tracks the owning device.
- */
-struct ggml_backend_gaudi_context {
-    int32_t device;
-
-    explicit ggml_backend_gaudi_context(int32_t device) : device(device) {}
-};
-
-static const char * ggml_backend_gaudi_name(ggml_backend_t backend) {
-    GGML_UNUSED(backend);
-
-    return GGML_GAUDI_NAME;
-}
-
-static void ggml_backend_gaudi_free(ggml_backend_t backend) {
-    ggml_backend_gaudi_context * gaudi_ctx = (ggml_backend_gaudi_context *) backend->context;
-
-    delete gaudi_ctx;
-    delete backend;
-}
-
-static void ggml_backend_gaudi_set_tensor_async(ggml_backend_t       backend,
-                                                struct ggml_tensor * tensor,
-                                                const void *         data,
-                                                size_t               offset,
-                                                size_t               size) {
-    GGML_UNUSED(backend);
-
-    // H0: staging buffers are host memory, copies are plain memcpy; the
-    // dedicated copy stream arrives with the hlthunk milestone.
-    memcpy((char *) tensor->data + offset, data, size);
-}
-
-static void ggml_backend_gaudi_get_tensor_async(ggml_backend_t             backend,
-                                                const struct ggml_tensor * tensor,
-                                                void *                     data,
-                                                size_t                     offset,
-                                                size_t                     size) {
-    GGML_UNUSED(backend);
-
-    memcpy(data, (const char *) tensor->data + offset, size);
-}
-
-static void ggml_backend_gaudi_synchronize(ggml_backend_t backend) {
-    // Nothing is enqueued in H0; a no-op drain of compute + copy streams comes
-    // with the real launcher.
-    GGML_UNUSED(backend);
-}
-
-static enum ggml_status ggml_backend_gaudi_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
-    GGML_UNUSED(backend);
-    GGML_UNUSED(cgraph);
-
-    GGML_LOG_ERROR("%s: error: no ops implemented yet (H0 scaffold)\n", __func__);
-
-    return GGML_STATUS_FAILED;
-}
-
-static const ggml_backend_i ggml_backend_gaudi_interface = {
-    /* .get_name                = */ ggml_backend_gaudi_name,
-    /* .free                    = */ ggml_backend_gaudi_free,
-    /* .set_tensor_async        = */ ggml_backend_gaudi_set_tensor_async,
-    /* .get_tensor_async        = */ ggml_backend_gaudi_get_tensor_async,
-    /* .set_tensor_2d_async     = */ NULL,
-    /* .get_tensor_2d_async     = */ NULL,
-    /* .cpy_tensor_async        = */ NULL,  // fall back to the generic set/get path
-    /* .synchronize             = */ ggml_backend_gaudi_synchronize,
-    /* .graph_plan_create       = */ NULL,
-    /* .graph_plan_free         = */ NULL,
-    /* .graph_plan_update       = */ NULL,
-    /* .graph_plan_compute      = */ NULL,
-    /* .graph_compute           = */ ggml_backend_gaudi_graph_compute,
-    /* .event_record            = */ NULL,
-    /* .event_wait              = */ NULL,
-    /* .graph_optimize          = */ NULL,
-};
+//
+// Self-contained like the device and registry below: the ggml_backend is a
+// member wired to this object in the constructor, and the backend accessors
+// are static members — in-class bodies are complete-class context, so no
+// declaration-order gymnastics. The compute/copy streams and the launcher
+// handle arrive with the hlthunk milestone; the context so far only tracks
+// the owning device.
 
 static ggml_guid_t ggml_backend_gaudi_guid() {
     static ggml_guid guid = { 0x6f, 0x43, 0xa7, 0x11, 0xe2, 0x58, 0x4c, 0x8b,
                               0xa5, 0xd0, 0x37, 0x9e, 0x6b, 0x21, 0xc4, 0xf8 };
     return &guid;
 }
+
+struct ggml_backend_gaudi_context {
+    ggml_backend backend;
+    int32_t      device;
+
+    explicit ggml_backend_gaudi_context(int32_t device) : device(device) {
+        backend = ggml_backend{ /* .guid      = */ ggml_backend_gaudi_guid(),
+                                /* .interface = */ iface,
+                                /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device),
+                                /* .context   = */ this };
+    }
+
+    static ggml_backend_gaudi_context * from_backend(ggml_backend_t backend) {
+        return (ggml_backend_gaudi_context *) backend->context;
+    }
+
+    static const char * get_name(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+
+        return GGML_GAUDI_NAME;
+    }
+
+    static void free(ggml_backend_t backend) {
+        delete from_backend(backend);
+    }
+
+    static void set_tensor_async(ggml_backend_t       backend,
+                                 struct ggml_tensor * tensor,
+                                 const void *         data,
+                                 size_t               offset,
+                                 size_t               size) {
+        GGML_UNUSED(backend);
+
+        // H0: staging buffers are host memory, copies are plain memcpy; the
+        // dedicated copy stream arrives with the hlthunk milestone.
+        memcpy((char *) tensor->data + offset, data, size);
+    }
+
+    static void get_tensor_async(ggml_backend_t             backend,
+                                 const struct ggml_tensor * tensor,
+                                 void *                     data,
+                                 size_t                     offset,
+                                 size_t                     size) {
+        GGML_UNUSED(backend);
+
+        memcpy(data, (const char *) tensor->data + offset, size);
+    }
+
+    static void synchronize(ggml_backend_t backend) {
+        // Nothing is enqueued in H0; a no-op drain of compute + copy streams comes
+        // with the real launcher.
+        GGML_UNUSED(backend);
+    }
+
+    static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+        GGML_UNUSED(backend);
+        GGML_UNUSED(cgraph);
+
+        GGML_LOG_ERROR("%s: error: no ops implemented yet (H0 scaffold)\n", __func__);
+
+        return GGML_STATUS_FAILED;
+    }
+
+    static const ggml_backend_i iface;
+};
+
+const ggml_backend_i ggml_backend_gaudi_context::iface = {
+    /* .get_name                = */ ggml_backend_gaudi_context::get_name,
+    /* .free                    = */ ggml_backend_gaudi_context::free,
+    /* .set_tensor_async        = */ ggml_backend_gaudi_context::set_tensor_async,
+    /* .get_tensor_async        = */ ggml_backend_gaudi_context::get_tensor_async,
+    /* .set_tensor_2d_async     = */ NULL,
+    /* .get_tensor_2d_async     = */ NULL,
+    /* .cpy_tensor_async        = */ NULL,  // fall back to the generic set/get path
+    /* .synchronize             = */ ggml_backend_gaudi_context::synchronize,
+    /* .graph_plan_create       = */ NULL,
+    /* .graph_plan_free         = */ NULL,
+    /* .graph_plan_update       = */ NULL,
+    /* .graph_plan_compute      = */ NULL,
+    /* .graph_compute           = */ ggml_backend_gaudi_context::graph_compute,
+    /* .event_record            = */ NULL,
+    /* .event_wait              = */ NULL,
+    /* .graph_optimize          = */ NULL,
+};
 
 // backend device
 //
@@ -609,13 +619,7 @@ ggml_backend_t ggml_backend_gaudi_init(int32_t device) {
 
     ggml_backend_gaudi_context * ctx = new ggml_backend_gaudi_context(device);
 
-    ggml_backend_t gaudi_backend =
-        new ggml_backend{ /* .guid      = */ ggml_backend_gaudi_guid(),
-                          /* .interface = */ ggml_backend_gaudi_interface,
-                          /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device),
-                          /* .context   = */ ctx };
-
-    return gaudi_backend;
+    return &ctx->backend;
 }
 
 bool ggml_backend_is_gaudi(ggml_backend_t backend) {
