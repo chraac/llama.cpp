@@ -1,0 +1,85 @@
+# kernels/CMakeLists.txt — TPC-C kernels, sim-harness glue and simulator
+# gtests (H2). Everything here requires habanatools (tpc-clang, libtpcsim,
+# test-core, glue headers) and is gated by GGML_GAUDI_KERNELS in the parent
+# directory — never built outside the builder container.
+#
+# Build recipe follows Habana_Custom_Kernel (Apache-2.0): tpc-clang
+# cross-compiles in the build dir, objcopy wraps the TPC ELF into an x86
+# object, and the glue .so embeds it via objcopy's _binary__ symbols.
+
+find_program(TPC_OBJDUMP tpc-llvm-objdump)
+find_file(TPC_ELF_READER_LIB NAMES libTpcElfReader.so PATHS /usr/lib/habanatools)
+find_package(GTest REQUIRED)  # parent does this too; harmless repeat
+find_package(Threads REQUIRED)
+
+set(HABANATOOLS_INCLUDE /usr/lib/habanatools/include)
+
+foreach(k add_f32 gemv_f32 gemv_bf16)
+    # 1) cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile
+    #    to ./name_gaudi2.o so objcopy's symbol name is stable)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
+        COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.c
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -c ./${k}_gaudi2.c
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c
+        VERBATIM)
+
+    # 2) wrap into an x86 object for embedding into the glue .so
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
+        COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64 ./${k}_gaudi2.o ./${k}_gaudi2_x86.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
+        VERBATIM)
+
+    # 3) disassembly (objdump round-trip assertion)
+    if (TPC_OBJDUMP)
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.tpcasm
+            COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                    --mcpu=gaudi2 ./${k}_gaudi2.o > ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.tpcasm
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
+            VERBATIM)
+        set(EXTRA_ASM ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.tpcasm)
+    else()
+        set(EXTRA_ASM)
+    endif()
+
+    # the raw ELF as a target other builds can depend on
+    add_custom_target(${k}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o ${EXTRA_ASM})
+
+    list(APPEND GLUE_OBJECTS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o)
+    list(APPEND GLUE_ASM ${EXTRA_ASM})
+endforeach()
+
+# sim-harness glue .so — embeds the three ELFs (never loaded at runtime)
+add_library(ggml_gaudi_kernels_glue SHARED
+    glue/entry_points.cpp
+    glue/entry_points.hpp
+    glue/kernel_blobs.h
+    ${GLUE_OBJECTS}
+    ${GLUE_ASM})
+set_target_properties(ggml_gaudi_kernels_glue PROPERTIES LINKER_LANGUAGE CXX)
+target_include_directories(ggml_gaudi_kernels_glue PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/glue ${HABANATOOLS_INCLUDE})
+
+# sim gtests — same binaries run on silicon later via TPC_RUNNER=1
+foreach(t add_f32 gemv_f32 gemv_bf16)
+    add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
+    target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
+    target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue
+        ${TPCSIM_LIB} ${TPCTESTS_CORE_LIB} GTest::gtest_main pthread)
+endforeach()
+
+# ELF-extract test against the built ELFs (H3 loader's artifact path)
+if (TPC_ELF_READER_LIB)
+    add_executable(test-tpc-elf-extract tests/elf_extract_test.cpp)
+    target_include_directories(test-tpc-elf-extract PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor ${HABANATOOLS_INCLUDE})
+    target_compile_definitions(test-tpc-elf-extract PRIVATE
+        GAUDI_KERNEL_ELF_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    # NB: GTest::gtest_main must precede libTpcElfReader — the reader .so
+    # exports its own main() (an ELF-dump tool) and would otherwise win the
+    # symbol resolution
+    target_link_libraries(test-tpc-elf-extract PRIVATE GTest::gtest_main ${TPC_ELF_READER_LIB})
+    add_dependencies(test-tpc-elf-extract add_f32-elf gemv_f32-elf gemv_bf16-elf)
+endif()

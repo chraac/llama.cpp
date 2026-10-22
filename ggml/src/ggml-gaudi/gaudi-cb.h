@@ -1,0 +1,140 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-cb.h — QMAN command-buffer packet builder (route plan §0/§4; design-
+// notes §6.4). Emits raw Gaudi2 CP packets (vendor/gaudi2_packets.h) into a
+// byte stream plus a patch table, so the H3 hlthunk loader can prebuild CB
+// templates, patch device addresses, and submit with one ioctl.
+//
+// H2 scope: the deterministic packet stream only — the hlthunk CB envelope,
+// mmap'd buffers and ioctl submission are H3. All emitter arguments are
+// explicit values or `symbol`s (fixed sentinels + a recorded patch point), so
+// golden-byte tests (tests/test-gaudi-cb.cpp) pin byte-exact output.
+//
+// HONESTY NOTE: G2's true TCL descriptor layout and packet semantics on real
+// QMANs are the H3 unknowns. What these emitters pin is *structure and
+// determinism* of our stream, not hardware correctness; reg offsets are
+// explicit arguments so an H3 correction is a data change, not an API change.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "gaudi-launch.h"
+
+namespace ggml::gaudi::cb {
+
+// a field in the byte stream to be rewritten at launch time (device addresses
+// etc.). width is in bytes (4 or 8).
+struct patch_point {
+    uint32_t id;
+    size_t   offset;
+    uint8_t  width;
+};
+
+// an unpatched field: the builder writes a fixed sentinel (0xC0DE…|id) and
+// records the offset, so template bytes are identical across builds.
+struct symbol {
+    uint32_t id;
+};
+
+// barrier bits for the packet ctl word (eng_barrier/msg_barrier)
+enum class barrier : uint8_t {
+    none    = 0,
+    eng     = 1,
+    msg     = 2,
+    eng_msg = 3,
+};
+
+// so_upd.mode — set vs. add (semantics confirmed against HW in H3)
+enum class sob_op : uint8_t {
+    set = 0,
+    inc = 1,
+};
+
+class builder {
+  public:
+    builder() = default;
+
+    // allocate the next patch symbol
+    symbol sym();
+
+    // ---- config writes (reg_offset is 16-bit, TPC-CFG-relative in practice) ----
+    builder & wreg32(uint32_t reg_offset, uint32_t value, barrier b = barrier::eng_msg);
+    builder & wreg32(uint32_t reg_offset, symbol value, barrier b = barrier::eng_msg);
+    builder & wreg_bulk(uint32_t reg_offset, const uint32_t * values, size_t count,
+                        barrier b = barrier::eng_msg);
+
+    // ---- G1 AddTclSeq-shaped tensor descriptor (one per gaudi_tensor_view).
+    // Emits dims/element_size words + the base address as a patched symbol.
+    // NOTE: G2 TCL layout is an H3 unknown — tcl_base_reg and word order are
+    // explicit so a correction only regenerates the golden vectors.
+    builder & tcl_descriptor(uint32_t tcl_base_reg, const gaudi_tensor_view & t, symbol addr);
+
+    // ---- engine data movement / launch ----
+    builder & lin_dma(uint64_t src, uint64_t dst, uint32_t size, barrier b = barrier::eng);
+    builder & lin_dma(symbol src, symbol dst, uint32_t size, barrier b = barrier::eng);
+    // THE launch: TPC fetches the program at src_addr and runs it
+    builder & cp_dma(uint64_t src, uint32_t size, barrier b = barrier::eng_msg);
+    builder & cp_dma(symbol src, uint32_t size, barrier b = barrier::eng_msg);
+
+    // ---- sync choreography ----
+    builder & msg_short_sob(uint16_t addr_offset, uint16_t sync_value, sob_op op,
+                            barrier b = barrier::eng);
+    builder & msg_short_monitor_arm(uint16_t addr_offset, uint8_t sync_group_id, uint8_t mask,
+                                    uint16_t sync_value, barrier b = barrier::eng);
+    builder & fence(uint8_t fence_id, uint8_t dec_val, uint8_t target_val,
+                    barrier b = barrier::eng);
+
+    // ---- stream housekeeping ----
+    builder & nop();
+    builder & align_to(size_t bytes);  // NOP-pad to a multiple of `bytes`
+
+    // ---- output ----
+    const std::vector<uint8_t> & bytes() const { return buf_; }
+    const std::vector<patch_point> & patches() const { return patches_; }
+
+    // rewrite a patched field in place (little-endian) — the H3 launch-time
+    // operation; exercised by the golden-byte patch_replay test.
+    void apply_patch(uint32_t id, uint64_t value);
+
+  private:
+    // every packet's ctl word shares the same top byte: opcode:5, eng_barrier,
+    // (swtc), msg_barrier (vendor/gaudi2_packets.h)
+    static uint32_t make_ctl(uint8_t opcode, barrier b);
+
+    void append(const void * data, size_t size);
+    void record_patch(symbol s, size_t offset, uint8_t width);
+    void append_symbol_64(symbol s);  // append 8-byte sentinel + patch record
+
+    std::vector<uint8_t>     buf_;
+    std::vector<patch_point> patches_;
+    uint32_t                 next_sym_ = 0;
+};
+
+// sentinel constants — fixed, so golden bytes never move
+static constexpr uint32_t SYMBOL_SENTINEL32 = 0xC0DE0000u;
+static constexpr uint64_t SYMBOL_SENTINEL64 = 0xC0DE0000C0DE0000ull;
+
+}  // namespace ggml::gaudi::cb

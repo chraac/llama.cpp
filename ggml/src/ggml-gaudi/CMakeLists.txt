@@ -1,11 +1,21 @@
 set(TARGET_NAME ggml-gaudi)
 
+# gaudi-cb.cpp includes the vendored gaudi2 uapi packet header, whose
+# zero-length trailing arrays GCC accepts but MSVC rejects — build it only on
+# GNU-ish toolchains (the backend otherwise compiles anywhere)
+set(GAUDI_CB_SRC)
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    list(APPEND GAUDI_CB_SRC gaudi-cb.cpp)
+endif()
+
 ggml_add_backend_library(${TARGET_NAME}
     ggml-gaudi.cpp
     gaudi-ops.cpp
     gaudi-ops.h
     gaudi-launch.h
     gaudi-launch-mock.cpp
+    gaudi-cb.h
+    ${GAUDI_CB_SRC}
     gaudi-hlthunk-shim.cpp
     gaudi-hlthunk-shim.h
     ../../include/ggml-gaudi.h)
@@ -20,4 +30,33 @@ if (GGML_GAUDI_STUB)
     add_library(ggml-gaudi-stub MODULE test_stubs/hlthunk_stub.cpp)
     set_target_properties(ggml-gaudi-stub PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})  # beside libggml-gaudi, staged by the same globs
+endif()
+
+# Host-side gtests (H2): golden-byte tests for the gaudi-cb packet builder.
+# Off by default so plain GGML_GAUDI builds and non-Linux hosts are untouched;
+# enabled inside the builder container (-DGGML_GAUDI_TESTS=on).
+option(GGML_GAUDI_TESTS "ggml-gaudi: host-side gtests (requires GTest)" OFF)
+if (GGML_GAUDI_TESTS)
+    find_package(GTest REQUIRED)
+    add_executable(test-gaudi-cb tests/test-gaudi-cb.cpp gaudi-cb.cpp)
+    target_include_directories(test-gaudi-cb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(test-gaudi-cb PRIVATE
+        GAUDI_CB_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/cb_golden")
+    target_link_libraries(test-gaudi-cb PRIVATE GTest::gtest_main)
+    # run directly by the builder scripts (tests/ ctest wiring is for LLAMA_BUILD_TESTS)
+endif()
+
+# TPC kernels + simulator gtests (H2): tpc-clang cross-compile, glue .so
+# (sim-harness only) and sim golden-value tests. Requires habanatools —
+# enabled only inside the builder container (-DGGML_GAUDI_KERNELS=on).
+option(GGML_GAUDI_KERNELS "ggml-gaudi: TPC kernels + simulator tests (requires habanatools)" OFF)
+if (GGML_GAUDI_KERNELS)
+    find_program(TPC_CLANG tpc-clang)
+    find_library(TPCSIM_LIB NAMES tpcsim_shared PATHS /usr/lib/habanatools)
+    find_library(TPCTESTS_CORE_LIB NAMES tpc_tests_core_ext PATHS /usr/lib/habanatools)
+    find_package(GTest REQUIRED)
+    if (NOT TPC_CLANG OR NOT TPCSIM_LIB OR NOT TPCTESTS_CORE_LIB)
+        message(FATAL_ERROR "GGML_GAUDI_KERNELS=ON requires habanatools (tpc-clang, libtpcsim_shared.so, libtpc_tests_core_ext.so)")
+    endif()
+    add_subdirectory(kernels)
 endif()

@@ -1,0 +1,17 @@
+// kernels/glue/kernel_blobs.h — embedded TPC ELF blob symbols.
+//
+// Each kernels/<k>_gaudi2.c is cross-compiled by tpc-clang and wrapped with
+// `objcopy -I binary` into an x86 object linked into this glue .so (the
+// official Habana_Custom_Kernel build recipe). The symbols follow objcopy's
+// path encoding for "./<name>.o": _binary___<name>_o_start/end.
+
+#pragma once
+
+extern "C" {
+extern unsigned char _binary___add_f32_gaudi2_o_start[];
+extern unsigned char _binary___add_f32_gaudi2_o_end[];
+extern unsigned char _binary___gemv_f32_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f32_gaudi2_o_end[];
+extern unsigned char _binary___gemv_bf16_gaudi2_o_start[];
+extern unsigned char _binary___gemv_bf16_gaudi2_o_end[];
+}

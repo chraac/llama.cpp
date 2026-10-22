@@ -1,0 +1,37 @@
+// kernels/glue/entry_points.hpp — glue declarations (sim-harness only).
+//
+// This glue implements the tpc_lib_api contract (gc_interface.h from the
+// pinned habanatools deb) so the TPC simulator / test-core can instantiate
+// our kernels. On the HLTHUNK route it is NEVER loaded at runtime — no GUIDs,
+// no GC_KERNEL_PATH; the H3 loader consumes the ELF blobs directly.
+
+#pragma once
+
+#include <cstdint>
+
+#include <gc_interface.h>
+#include <tpc_kernel_lib_interface.h>
+
+namespace ggml::gaudi::glue {
+
+// stable GUID indices into GetKernelGuids' output — tests and any future
+// consumer reference kernels by position
+enum ggml_gaudi2_kernel : uint32_t {
+    GGML_GAUDI2_KERNEL_ADD_F32    = 0,
+    GGML_GAUDI2_KERNEL_GEMV_F32   = 1,
+    GGML_GAUDI2_KERNEL_GEMV_BF16  = 2,
+    GGML_GAUDI2_KERNEL_COUNT      = 3,
+};
+
+}  // namespace ggml::gaudi::glue
+
+extern "C" {
+
+tpc_lib_api::GlueCodeReturn GetKernelGuids(tpc_lib_api::DeviceId device_id,
+                                           uint32_t *            num_kernels,
+                                           tpc_lib_api::GuidInfo kernel_ids[]);
+
+tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(const tpc_lib_api::HabanaKernelParams *     in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation *    out_defs);
+
+}  // extern "C"

@@ -1,0 +1,213 @@
+// kernels/glue/entry_points.cpp — tpc_lib_api glue for the three ggml
+// kernels (sim-harness only; see entry_points.hpp).
+//
+// Structure follows src/gaudi2_src/add_f32_gaudi2.cpp from
+// github.com/HabanaAI/Habana_Custom_Kernel (Apache-2.0): validate geometry →
+// index space → access patterns → ELF copy. Access-pattern semantics:
+// tensor coordinate range per index-space value i is [a*i + start_b,
+// a*i + end_b]; a == 0 marks a constant range (whole dim per work point).
+
+#include "entry_points.hpp"
+#include "kernel_blobs.h"
+
+#include <cstring>
+
+namespace ggml::gaudi::glue {
+
+namespace {
+
+struct blob {
+    unsigned char * start;
+    unsigned char * end;
+};
+
+const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
+    {_binary___add_f32_gaudi2_o_start,    _binary___add_f32_gaudi2_o_end},
+    {_binary___gemv_f32_gaudi2_o_start,   _binary___gemv_f32_gaudi2_o_end},
+    {_binary___gemv_bf16_gaudi2_o_start,  _binary___gemv_bf16_gaudi2_o_end},
+};
+
+const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
+    "ggml_add_f32_gaudi2",
+    "ggml_gemv_f32_gaudi2",
+    "ggml_gemv_bf16_gaudi2",
+};
+
+// ---- shared helpers -------------------------------------------------------
+
+bool validate_2in_1out(const tpc_lib_api::HabanaKernelParams * in_defs,
+                       tpc_lib_api::TensorDataType             dtype_in,
+                       tpc_lib_api::TensorDataType             dtype_w,
+                       tpc_lib_api::TensorDataType             dtype_out) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 2) {
+        return false;
+    }
+    if (in_defs->outputTensorNr != 1) {
+        return false;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != dtype_in ||
+        in_defs->inputTensors[1].geometry.dataType != dtype_w ||
+        in_defs->outputTensors[0].geometry.dataType != dtype_out) {
+        return false;
+    }
+    return true;
+}
+
+// vectorized dim0: 64 elements per index-space value, f(i) = 64*i + [0, 63]
+void map_dim0_vec64(tpc_lib_api::TensorAccessPattern & p) {
+    p.mapping[0].indexSpaceDim = 0;
+    p.mapping[0].a             = 64;
+    p.mapping[0].start_b       = 0;
+    p.mapping[0].end_b         = 63;
+}
+
+// constant full-range dim: every work point touches [0, size-1]
+void map_dim_const(tpc_lib_api::TensorAccessPattern & p, int dim, uint64_t size) {
+    p.mapping[dim].indexSpaceDim = 0;  // unused when a == 0
+    p.mapping[dim].a             = 0;
+    p.mapping[dim].start_b       = 0;
+    p.mapping[dim].end_b         = (float) size - 1;
+}
+
+tpc_lib_api::GlueCodeReturn copy_elf(const blob &                     b,
+                                     tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    const unsigned isa_size = (unsigned) (b.end - b.start);
+    if (out_defs->kernel.elfSize < isa_size) {
+        out_defs->kernel.elfSize = isa_size;
+        return tpc_lib_api::GLUE_INSUFFICIENT_ELF_BUFFER;
+    }
+    memcpy(out_defs->kernel.kernelElf, b.start, isa_size);
+    out_defs->kernel.elfSize = isa_size;
+    return tpc_lib_api::GLUE_SUCCESS;
+}
+
+// ---- per-kernel instantiation --------------------------------------------
+
+tpc_lib_api::GlueCodeReturn instantiate_add_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (!validate_2in_1out(in_defs, DATA_F32, DATA_F32, DATA_F32)) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    if (in_defs->inputTensors[0].geometry.maxSizes[0] != in_defs->inputTensors[1].geometry.maxSizes[0] ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != in_defs->inputTensors[0].geometry.maxSizes[0]) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    const uint64_t n = in_defs->outputTensors[0].geometry.maxSizes[0];
+
+    out_defs->indexSpaceRank    = 5;
+    out_defs->indexSpaceGeometry[0] = (n + 63) / 64;  // 64 f32 lanes per work point
+    for (int d = 1; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = in_defs->outputTensors[0].geometry.maxSizes[d];
+    }
+
+    map_dim0_vec64(out_defs->inputTensorAccessPattern[0]);
+    map_dim0_vec64(out_defs->inputTensorAccessPattern[1]);
+    map_dim0_vec64(out_defs->outputTensorAccessPattern[0]);
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_ADD_F32], out_defs);
+}
+
+tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                             tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                             uint32_t                               kernel) {
+    using namespace tpc_lib_api;
+    const bool bf16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16);
+    if (!validate_2in_1out(in_defs, DATA_F32, bf16 ? DATA_BF16 : DATA_F32, DATA_F32)) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t k = in_defs->inputTensors[1].geometry.maxSizes[0];  // weight dim0
+    const uint64_t n = in_defs->inputTensors[1].geometry.maxSizes[1];  // weight dim1 = rows
+
+    // geometry sanity: activation and output must be single K/N vectors
+    if (in_defs->inputTensors[0].geometry.maxSizes[0] != k ||
+        in_defs->inputTensors[0].geometry.maxSizes[1] != 1 ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != n ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank    = 5;
+    out_defs->indexSpaceGeometry[0] = n;  // one work point per output row
+    for (int d = 1; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // activation {K,1}: whole K per work point (constant range)
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, k);
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
+
+    // weight {K,N}: whole K, row selected by index
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, k);
+    out_defs->inputTensorAccessPattern[1].mapping[1].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[1].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[1].end_b         = 0;
+
+    // output {N,1}: one element per work point
+    out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 0;
+
+    return copy_elf(blobs[kernel], out_defs);
+}
+
+}  // namespace
+
+}  // namespace ggml::gaudi::glue
+
+extern "C" tpc_lib_api::GlueCodeReturn GetKernelGuids(tpc_lib_api::DeviceId device_id,
+                                                      uint32_t *            num_kernels,
+                                                      tpc_lib_api::GuidInfo kernel_ids[]) {
+    using namespace tpc_lib_api;
+    if (num_kernels == nullptr) {
+        return GLUE_FAILED;
+    }
+    if (device_id != DEVICE_ID_GAUDI2) {
+        *num_kernels = 0;
+        return GLUE_SUCCESS;
+    }
+    if (kernel_ids == nullptr) {
+        *num_kernels = ggml::gaudi::glue::GGML_GAUDI2_KERNEL_COUNT;
+        return GLUE_SUCCESS;
+    }
+    if (*num_kernels < ggml::gaudi::glue::GGML_GAUDI2_KERNEL_COUNT) {
+        *num_kernels = ggml::gaudi::glue::GGML_GAUDI2_KERNEL_COUNT;
+        return GLUE_FAILED;
+    }
+    *num_kernels = ggml::gaudi::glue::GGML_GAUDI2_KERNEL_COUNT;
+    for (uint32_t i = 0; i < ggml::gaudi::glue::GGML_GAUDI2_KERNEL_COUNT; i++) {
+        strcpy(kernel_ids[i].name, ggml::gaudi::glue::kernel_names[i]);
+    }
+    return GLUE_SUCCESS;
+}
+
+extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs == nullptr || out_defs == nullptr) {
+        return GLUE_FAILED;
+    }
+
+    for (uint32_t i = 0; i < ggml::gaudi::glue::GGML_GAUDI2_KERNEL_COUNT; i++) {
+        if (strcmp(in_defs->guid.name, ggml::gaudi::glue::kernel_names[i]) == 0) {
+            switch (i) {
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_ADD_F32:
+                    return ggml::gaudi::glue::instantiate_add_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32:
+                    return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16:
+                    return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
+            }
+        }
+    }
+    return GLUE_FAILED;
+}
