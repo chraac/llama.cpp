@@ -70,11 +70,12 @@ foreach(t add_f32 gemv_f32 gemv_bf16)
         ${TPCSIM_LIB} ${TPCTESTS_CORE_LIB} GTest::gtest_main pthread)
 endforeach()
 
-# ELF-extract test against the built ELFs (H3 loader's artifact path)
+# ELF-extract test against the built ELFs (H3 loader's artifact path): the
+# MIT-clean gaudi-tpc-elf decoder vs the libTpcElfReader oracle on same bytes
 if (TPC_ELF_READER_LIB)
-    add_executable(test-tpc-elf-extract tests/elf_extract_test.cpp)
+    add_executable(test-tpc-elf-extract tests/elf_extract_test.cpp ../gaudi-tpc-elf.cpp)
     target_include_directories(test-tpc-elf-extract PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor ${HABANATOOLS_INCLUDE})
+        ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../vendor ${HABANATOOLS_INCLUDE})
     target_compile_definitions(test-tpc-elf-extract PRIVATE
         GAUDI_KERNEL_ELF_DIR="${CMAKE_CURRENT_BINARY_DIR}")
     # NB: GTest::gtest_main must precede libTpcElfReader — the reader .so

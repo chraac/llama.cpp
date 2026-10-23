@@ -1,16 +1,19 @@
-// kernels/tests/elf_extract_test.cpp — ExtractTpcBinaryFromElf over the
-// built kernel ELFs (design-notes §9.5, Container-B row). This is the exact
-// artifact path the H3 hlthunk loader consumes: ELF → TPC binary → device
-// upload. Validates the vendored tpc_elf_api.hpp against real tpc-clang
-// output of the pinned 1.24.2 toolchain.
+// kernels/tests/elf_extract_test.cpp — the H3 loader's artifact path over the
+// built kernel ELFs (design-notes §9.5, Container-B row): the MIT-clean
+// gaudi-tpc-elf decoder (v20: header == .tpc_metadata section, established
+// empirically 2026-10-23) cross-checked against the 1.24.2 libTpcElfReader
+// oracle on the same bytes. Validates against real tpc-clang output of the
+// pinned toolchain.
 
 #include <cstdlib>
 #include <gtest/gtest.h>
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
+#include "../../gaudi-tpc-elf.h"
 #include "../../vendor/tpc_elf_api.hpp"
 
 namespace {
@@ -31,43 +34,55 @@ std::vector<unsigned char> read_file(const char * path) {
     return buf;
 }
 
-void check_elf(const char * path) {
+void check_elf(const char * path, bool expect_special_function) {
     const auto elf = read_file(path);
     ASSERT_FALSE(elf.empty()) << "cannot read " << path << " (kernel not built?)";
 
-    void *    binary     = nullptr;
-    uint32_t  binary_len = 0;
-    ASSERT_EQ(TpcElfTools::ExtractTpcBinaryFromElf(elf.data(), (uint32_t) elf.size(), binary, binary_len),
+    // oracle: the 1.24.2 reader .so
+    void *    oracle_binary = nullptr;
+    uint32_t  oracle_len    = 0;
+    ASSERT_EQ(TpcElfTools::ExtractTpcBinaryFromElf(elf.data(), (uint32_t) elf.size(), oracle_binary, oracle_len),
               TpcElfTools::TPC_ELF_SUCCESS);
-    ASSERT_NE(binary, nullptr);
-    ASSERT_GT(binary_len, 0u) << "empty TPC binary in " << path;
+    ASSERT_GT(oracle_len, 0u) << "empty TPC binary in " << path;
 
-    TpcElfTools::TPCProgramHeader header = {};
-    ASSERT_EQ(TpcElfTools::ExtractTpcProgramHeaderFromElf(elf.data(), (uint32_t) elf.size(), header),
+    TpcElfTools::TPCProgramHeader oracle_header = {};
+    ASSERT_EQ(TpcElfTools::ExtractTpcProgramHeaderFromElf(elf.data(), (uint32_t) elf.size(), oracle_header),
               TpcElfTools::TPC_ELF_SUCCESS);
 
-    // header sanity. NOTE: the vendored tpc_elf_api.hpp is the archived
-    // G1-era layout (SynapseAI_Core) — its flag bitfields do NOT match
-    // current tpc-clang (v20) ELFs (e.g. mmioUse reads a G2-reserved bit).
-    // H3 must reconcile the header layout against the 1.24.2 reader before
-    // the loader honors any flag; here we only assert version readability
-    // and log the raw flags.
-    printf("%s: tpc binary %u bytes, header version %u (G1-layout flags: "
-           "specialFunctionUsed=%d printfUsed=%d lockUnlock=%d mmioUse=%d "
-           "rmwStore=%u scalarLoad=%u)\n",
-           path, binary_len, header.version, (int) header.specialFunctionUsed, (int) header.printfUsed,
-           (int) header.lockUnlock, (int) header.mmioUse, (unsigned) header.rmwStore,
-           (unsigned) header.scalarLoad);
-    EXPECT_GT(header.version, 0u) << path;
+    // ours: MIT-clean decoder (v20)
+    ggml::gaudi::tpc_elf kernel;
+    std::string          error;
+    ASSERT_TRUE(ggml::gaudi::load_tpc_elf(elf.data(), elf.size(), kernel, error)) << error;
+
+    // binary: identical view of the uploadable TPC code
+    EXPECT_EQ(kernel.tpc_binary_size, oracle_len) << path;
+    ASSERT_EQ(memcmp(kernel.tpc_binary, oracle_binary, oracle_len), 0) << path;
+
+    // header: the .so copies .tpc_metadata verbatim, so the full struct must
+    // be byte-identical to our raw view (the reconciliation proof)
+    ASSERT_EQ(sizeof(oracle_header), sizeof(kernel.header.raw));
+    EXPECT_EQ(memcmp(kernel.header.raw, &oracle_header, sizeof(kernel.header.raw)), 0) << path;
+
+    // decoded v20 fields
+    EXPECT_EQ(kernel.header.version(), 20u) << path;
+    EXPECT_EQ(kernel.header.march(), ggml::gaudi::tpc_program_header_v20::march_gaudi2) << path;
+    EXPECT_EQ(kernel.header.special_function_used(), expect_special_function) << path;
+    EXPECT_FALSE(kernel.header.mmio_use()) << path;  // safe-default by construction
+    EXPECT_NE(kernel.kernel_name.find("gaudi2"), std::string::npos) << path;
+
+    printf("%s: %s — binary %u bytes, v20 header (version=%u march=%u sf=%d)\n", path, kernel.kernel_name.c_str(),
+           kernel.tpc_binary_size, kernel.header.version(), kernel.header.march(),
+           (int) kernel.header.special_function_used());
 }
 
 }  // namespace
 
 // ELF paths come from kernels/CMakeLists.txt (GAUDI_KERNEL_ELF_DIR compile
-// definition pointing at the kernels build dir).
-TEST(TpcElfExtract, AddF32)    { check_elf(GAUDI_KERNEL_ELF_DIR "/add_f32_gaudi2.o"); }
-TEST(TpcElfExtract, GemvF32)   { check_elf(GAUDI_KERNEL_ELF_DIR "/gemv_f32_gaudi2.o"); }
-TEST(TpcElfExtract, GemvBf16)  { check_elf(GAUDI_KERNEL_ELF_DIR "/gemv_bf16_gaudi2.o"); }
+// definition pointing at the kernels build dir); the bool is the expected
+// special-function flag (the gemv kernels use reduce_add, add does not).
+TEST(TpcElfExtract, AddF32)    { check_elf(GAUDI_KERNEL_ELF_DIR "/add_f32_gaudi2.o", false); }
+TEST(TpcElfExtract, GemvF32)   { check_elf(GAUDI_KERNEL_ELF_DIR "/gemv_f32_gaudi2.o", true); }
+TEST(TpcElfExtract, GemvBf16)  { check_elf(GAUDI_KERNEL_ELF_DIR "/gemv_bf16_gaudi2.o", true); }
 
 TEST(TpcElfExtract, RejectsGarbage) {
     unsigned char junk[64] = {1, 2, 3, 4};
@@ -75,4 +90,8 @@ TEST(TpcElfExtract, RejectsGarbage) {
     uint32_t      len      = 0;
     EXPECT_NE(TpcElfTools::ExtractTpcBinaryFromElf(junk, sizeof(junk), binary, len),
               TpcElfTools::TPC_ELF_SUCCESS);
+
+    ggml::gaudi::tpc_elf kernel;
+    std::string          error;
+    EXPECT_FALSE(ggml::gaudi::load_tpc_elf(junk, sizeof(junk), kernel, error)) << "decoder accepted garbage";
 }

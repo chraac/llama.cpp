@@ -8,6 +8,12 @@
 #ifndef TPC_ELF_API_HPP
 #define TPC_ELF_API_HPP
 
+// REFERENCE-ONLY (G1-era, from SynapseAI_Core): this layout does NOT match
+// tpc-clang v20 ELFs. The H3 loader path uses gaudi-tpc-elf.{h,cpp} instead —
+// the v20 header is byte-for-byte the .tpc_metadata section (established
+// 2026-10-23 against the 1.24.2 libTpcElfReader; see docs/h3-oracle-notes.md
+// §7). Kept for the libTpcElfReader oracle tests and G1-recipe comparison.
+
 #include <gc_interface.h>
 
 extern "C"{

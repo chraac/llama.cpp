@@ -38,6 +38,8 @@ The same `sim-*` binaries run in the simulator by default and on silicon with
   `RunSimulation` on 2-D tensors.
 - **GetKernelGuids is capacity-based**: the caller sets `*num_kernels` to the
   buffer capacity; passing 0 with a valid buffer returns `GLUE_FAILED`.
-- **G1-era `tpc_elf_api.hpp` flag bitfields don't match tpc-clang v20 ELFs**
-  (e.g. `mmioUse` reads a reserved bit) — H3 must reconcile the header layout
-  before the loader honors any flag. See `tests/elf_extract_test.cpp`.
+- ~~**G1-era `tpc_elf_api.hpp` flag bitfields don't match tpc-clang v20 ELFs**~~
+  **RECONCILED (H3 A3, 2026-10-23):** the v20 header is byte-for-byte the ELF's
+  `.tpc_metadata` section (and v20 emits ELF32). The loader uses
+  `../gaudi-tpc-elf.{h,cpp}`; the vendored G1 header stays reference-only and
+  `tests/elf_extract_test.cpp` proves byte-equality vs the 1.24.2 reader .so.

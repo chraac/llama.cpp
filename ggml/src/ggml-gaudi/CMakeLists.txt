@@ -16,6 +16,8 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-launch-mock.cpp
     gaudi-cb.h
     ${GAUDI_CB_SRC}
+    gaudi-tpc-elf.h
+    gaudi-tpc-elf.cpp
     gaudi-hlthunk-shim.cpp
     gaudi-hlthunk-shim.h
     ../../include/ggml-gaudi.h)
