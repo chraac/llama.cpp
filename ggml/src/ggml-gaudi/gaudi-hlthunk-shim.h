@@ -97,6 +97,49 @@ struct hlthunk_hw_ip_info {
     uint64_t reserved_dram_size;
 };
 
+// command-submission structs. hlthunk_cs_in/out are hlthunk.h:232-244
+// @ 2a06732; the chunk arrays point at the DRIVER-UAPI struct hl_cs_chunk
+// (habanalabs_accel.h:2038 @ 1.24.2-481) — at this pin it is named hl_cs_chunk
+// (the hlcs_chunk rename is upstream-master only). Full-copy structs for the
+// same reason as hlthunk_hw_ip_info: the real library writes whole objects
+// through these pointers.
+struct hl_cs_chunk {
+    union {
+        uint64_t cb_handle;       // host CB handle, or SRAM/DRAM/mapped-host device VA
+        uint64_t signal_seq_arr;  // HL_CS_FLAGS_WAIT: array of signal seqs
+        uint64_t encaps_signal_seq;
+    };
+    uint32_t queue_index;         // hw queue id the CB lands on
+    union {
+        uint32_t cb_size;         // valid bytes in the CB (payload only)
+        uint32_t num_signal_seq_arr;
+        uint32_t encaps_signal_offset;
+    };
+    uint32_t cs_chunk_flags;      // HL_CS_CHUNK_FLAGS_*
+};
+
+struct hlthunk_cs_in {
+    void *   chunks_restore;
+    void *   chunks_execute;
+    uint32_t num_chunks_restore;
+    uint32_t num_chunks_execute;
+    uint32_t flags;
+};
+
+struct hlthunk_cs_out {
+    uint64_t seq;
+    uint32_t status;
+    uint16_t sob_count_before_submission;
+};
+
+// pinned UAPI values (habanalabs_accel.h @ 1.24.2-481)
+#define GAUDI_HL_WAIT_CS_STATUS_COMPLETED   0
+#define GAUDI_HL_CS_CHUNK_FLAGS_USER_ALLOC_CB 0x1
+
+static_assert(sizeof(hl_cs_chunk) == 24, "hl_cs_chunk drifted from the pinned UAPI");
+static_assert(sizeof(hlthunk_cs_in) == 32, "hlthunk_cs_in drifted from the pin (64-bit)");
+static_assert(sizeof(hlthunk_cs_out) == 16, "hlthunk_cs_out drifted from the pin (64-bit)");
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -114,6 +157,19 @@ int      hlthunk_device_memory_free(int fd, uint64_t handle);
 uint64_t hlthunk_device_memory_map(int fd, uint64_t handle, uint64_t hint_addr);
 uint64_t hlthunk_host_memory_map(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size);
 int      hlthunk_memory_unmap(int fd, uint64_t device_virt_addr);
+
+// command buffers + submission (hlthunk.h @ 2a06732 — see docs/h3-oracle-notes.md §1)
+int      hlthunk_request_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle);
+int      hlthunk_request_mapped_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle);
+int      hlthunk_destroy_command_buffer(int fd, uint64_t cb_handle);
+int      hlthunk_get_mapped_cb_device_va_by_handle(int fd, uint64_t cb_handle, uint64_t * device_va);
+int      hlthunk_command_submission(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out);
+int      hlthunk_command_submission_timeout(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out,
+                                            uint32_t timeout_sec);
+int      hlthunk_wait_for_cs(int fd, uint64_t seq, uint64_t timeout_us, uint32_t * status);
+uint64_t hlthunk_host_memory_map_flags(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size,
+                                       uint32_t flags);
+char *   hlthunk_get_version(void);
 
 #ifdef __cplusplus
 }
@@ -137,6 +193,14 @@ bool gaudi_hlthunk_available();
 bool gaudi_hlthunk_is_stub();
 
 const char * gaudi_hlthunk_loaded_path();
+
+// library version string from hlthunk_get_version ("" when unavailable).
+// gaudi_hlthunk_version_check() logs an error when it does not contain the
+// pinned suite train; callers make it fatal under GGML_GAUDI_STRICT_VERSION=1
+// (risk register: FW-vintage sensitivity).
+#define GAUDI_HLTHUNK_EXPECTED_TRAIN "1.24.2"
+const char * gaudi_hlthunk_version();
+bool         gaudi_hlthunk_version_check();
 
 // Host <-> device copies (design-notes §6.3). H1: only valid under the stub,
 // where a device VA is a host pointer, so these are memcpy. The real LIN_DMA

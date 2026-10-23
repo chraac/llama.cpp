@@ -30,9 +30,13 @@
 // the fake stays in ABI lockstep by construction.
 
 #include "../gaudi-hlthunk-shim.h"
+#include "../vendor/gaudi2_packets.h"
+#include "hlthunk_stub_journal.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #ifndef _WIN32
 #    include <sys/mman.h>
@@ -112,6 +116,10 @@ int hlthunk_get_hw_ip_info(int fd, struct hlthunk_hw_ip_info * hw_ip) {
     hw_ip->dram_size                          = STUB_POOL_SIZE;
     hw_ip->dram_enabled                       = 1;
     hw_ip->device_mem_alloc_default_page_size = 2 << 20;
+    // fake engine geometry so launcher/session code paths are uniform on the
+    // stub (docs/h3-oracle-notes.md §4): 25 TPCs, PDMA channel 0 user-owned
+    hw_ip->tpc_enabled_mask_ext               = 0x1FFFFFF;
+    hw_ip->pdma_user_owned_ch_mask            = 0x1;
     strncpy((char *) hw_ip->card_name, "GAUDI2-STUB", GAUDI_HL_INFO_CARD_NAME_MAX_LEN - 1);
     return 0;
 }
@@ -168,4 +176,225 @@ int hlthunk_memory_unmap(int fd, uint64_t device_virt_addr) {
     (void) fd;
     (void) device_virt_addr;
     return 0;
+}
+
+// --- command buffers ---------------------------------------------------------
+
+// CBs under the stub are plain host memory; the "handle" IS the pointer (the
+// identity mapping matches hlthunk_host_memory_map). Allocation keeps the
+// oracle-notes §2 shape: 64-byte aligned payload + reserved ARC-suffix
+// headroom, so consumer size math matches the real G2 model.
+int hlthunk_request_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle) {
+    (void) fd;
+    if (!cb_handle) return -1;
+
+    uint64_t total = ((uint64_t) cb_size + 4096 + 63) & ~(uint64_t) 63;
+    void *   cb    = malloc(total);
+    if (!cb) return -1;
+    memset(cb, 0, total);
+    *cb_handle = (uint64_t) cb;
+    return 0;
+}
+
+int hlthunk_request_mapped_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle) {
+    return hlthunk_request_command_buffer(fd, cb_size, cb_handle);
+}
+
+int hlthunk_destroy_command_buffer(int fd, uint64_t cb_handle) {
+    (void) fd;
+    free((void *) cb_handle);
+    return 0;
+}
+
+int hlthunk_get_mapped_cb_device_va_by_handle(int fd, uint64_t cb_handle, uint64_t * device_va) {
+    (void) fd;
+    if (!device_va) return -1;
+    *device_va = cb_handle;  // identity: the stub's device VA space is host memory
+    return 0;
+}
+
+uint64_t hlthunk_host_memory_map_flags(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size,
+                                       uint32_t flags) {
+    (void) fd; (void) hint_addr; (void) host_size; (void) flags;
+    return (uint64_t) host_virt_addr;
+}
+
+// --- command submission: Tier-1 journal + Tier-2 interpretation --------------
+//
+// The stub does NOT model the QMAN/TPC engines (design-notes §6). It parses
+// every submitted CB with the vendored gaudi2 packet layouts, rejects
+// malformed streams, journals opcode sequences for the tests, and interprets
+// exactly the packet classes that have host-side meaning under the identity
+// mapping: LIN_DMA moves bytes (or memsets), everything else is a journaled
+// no-op. CP_DMA / LOAD_AND_EXE / WREG_* are counted, never simulated.
+
+struct hlthunk_stub_journal {
+    std::vector<ggml_gaudi_stub_journal_entry> entries;
+    uint64_t                                   next_seq = 1;
+};
+
+static hlthunk_stub_journal & hlthunk_stub_journal_get() {
+    static hlthunk_stub_journal journal;
+    return journal;
+}
+
+static bool hlthunk_stub_parse_cb(uint64_t cb_addr, uint32_t cb_size, ggml_gaudi_stub_journal_entry & e) {
+    const uint8_t * p   = (const uint8_t *) cb_addr;
+    uint32_t        off = 0;
+
+    while (off < cb_size) {
+        if ((off & 7) != 0 || off + 8 > cb_size) {
+            return false;  // packets are 8-byte units; truncated header
+        }
+
+        uint64_t hdr;
+        memcpy(&hdr, p + off, sizeof(hdr));
+        uint8_t opcode = (uint8_t) ((hdr >> 56) & 0x1F);
+
+        uint32_t w0;
+        memcpy(&w0, p + off, sizeof(w0));
+
+        uint32_t len = 0;
+        switch (opcode) {
+            case PACKET_WREG_32:
+            case PACKET_MSG_SHORT:
+            case PACKET_FENCE:
+            case PACKET_NOP:
+            case PACKET_STOP:
+            case PACKET_ARB_POINT:
+            case PACKET_REPEAT:
+            case PACKET_WAIT:
+            case PACKET_WREG_64_SHORT:
+                len = 8;
+                break;
+            case PACKET_MSG_LONG:
+            case PACKET_MSG_PROT:
+            case PACKET_CP_DMA:
+            case PACKET_LOAD_AND_EXE:
+            case PACKET_WREG_64_LONG:
+                len = 16;
+                break;
+            case PACKET_LIN_DMA:
+            case PACKET_CB_LIST:
+                len = 24;
+                break;
+            case PACKET_WREG_BULK:
+            case PACKET_WRITE_ARC_STREAM:
+                len = 8 + 8 * (uint64_t) (w0 & 0xFFFF);  // size64:16
+                break;
+            default:
+                return false;  // unknown opcode — same reject the hw QM would do
+        }
+
+        if (off + len > cb_size) {
+            return false;  // truncated payload
+        }
+
+        if (opcode == PACKET_LIN_DMA) {
+            uint32_t tsize, ctl;
+            uint64_t src, dst;
+            memcpy(&tsize, p + off, 4);
+            memcpy(&ctl, p + off + 4, 4);
+            memcpy(&src, p + off + 8, 8);
+            memcpy(&dst, p + off + 16, 8);
+
+            e.lin_dma_src  = src;
+            e.lin_dma_dst  = dst;
+            e.lin_dma_size = tsize;
+
+            // memset flag is bit 4 of ctl (packet_lin_dma); value = low byte of src
+            if (ctl & (1u << 4)) {
+                memset((void *) dst, (uint8_t) src, tsize);
+            } else {
+                memcpy((void *) dst, (const void *) src, tsize);
+            }
+        }
+
+        if (e.num_packets < GGML_GAUDI_STUB_JOURNAL_MAX_PACKETS) {
+            e.opcodes[e.num_packets] = opcode;
+        }
+        e.num_packets++;
+        off += len;
+    }
+    return true;
+}
+
+static int hlthunk_stub_do_submission(struct hlthunk_cs_in * in, struct hlthunk_cs_out * out) {
+    if (!in || !out) return -1;
+    if (in->num_chunks_restore != 0) return -1;  // restore chunks unused by this backend
+    if (in->num_chunks_execute != 0 && !in->chunks_execute) return -1;
+
+    hlthunk_stub_journal & j  = hlthunk_stub_journal_get();
+    const uint64_t        seq = j.next_seq;
+    bool                  ok  = true;
+
+    for (uint32_t i = 0; i < in->num_chunks_execute; i++) {
+        struct hl_cs_chunk * c = ((struct hl_cs_chunk *) in->chunks_execute) + i;
+
+        ggml_gaudi_stub_journal_entry e;
+        memset(&e, 0, sizeof(e));
+        e.qid     = c->queue_index;
+        e.cb_size = c->cb_size;
+        if (!hlthunk_stub_parse_cb(c->cb_handle, c->cb_size, e)) {
+            e.malformed = 1;
+            ok          = false;
+        } else {
+            e.seq = seq;
+        }
+        j.entries.push_back(e);
+    }
+
+    if (!ok) {
+        out->seq = 0;
+        return -1;
+    }
+
+    j.next_seq++;
+    out->seq    = seq;
+    out->status = 0;
+    return 0;
+}
+
+int hlthunk_command_submission(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out) {
+    (void) fd;
+    return hlthunk_stub_do_submission(in, out);
+}
+
+int hlthunk_command_submission_timeout(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out,
+                                       uint32_t timeout_sec) {
+    (void) fd; (void) timeout_sec;
+    return hlthunk_stub_do_submission(in, out);
+}
+
+int hlthunk_wait_for_cs(int fd, uint64_t seq, uint64_t timeout_us, uint32_t * status) {
+    (void) fd; (void) timeout_us;
+    if (!status) return -1;
+
+    const hlthunk_stub_journal & j = hlthunk_stub_journal_get();
+    if (seq == 0 || seq >= j.next_seq) {
+        return -1;  // unknown sequence number
+    }
+    *status = GAUDI_HL_WAIT_CS_STATUS_COMPLETED;  // everything "completes" instantly
+    return 0;
+}
+
+char * hlthunk_get_version() {
+    static char version[] = "hl-thunk stub (suite 1.24.2-481)";
+    return version;
+}
+
+// --- journal query API (dlsym'd by the tests) --------------------------------
+
+extern "C" uint32_t ggml_gaudi_stub_journal_count(void) {
+    return (uint32_t) hlthunk_stub_journal_get().entries.size();
+}
+
+extern "C" const ggml_gaudi_stub_journal_entry * ggml_gaudi_stub_journal_get(uint32_t index) {
+    const hlthunk_stub_journal & j = hlthunk_stub_journal_get();
+    if (index >= j.entries.size()) return nullptr;
+    return &j.entries[index];
+}
+
+extern "C" void ggml_gaudi_stub_journal_reset(void) {
+    hlthunk_stub_journal_get().entries.clear();
 }

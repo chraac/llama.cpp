@@ -46,6 +46,15 @@ using hlthunk_device_memory_free_pfn_t    = decltype(&hlthunk_device_memory_free
 using hlthunk_device_memory_map_pfn_t     = decltype(&hlthunk_device_memory_map);
 using hlthunk_host_memory_map_pfn_t       = decltype(&hlthunk_host_memory_map);
 using hlthunk_memory_unmap_pfn_t          = decltype(&hlthunk_memory_unmap);
+using hlthunk_request_command_buffer_pfn_t     = decltype(&hlthunk_request_command_buffer);
+using hlthunk_request_mapped_command_buffer_pfn_t = decltype(&hlthunk_request_mapped_command_buffer);
+using hlthunk_destroy_command_buffer_pfn_t     = decltype(&hlthunk_destroy_command_buffer);
+using hlthunk_command_submission_pfn_t         = decltype(&hlthunk_command_submission);
+using hlthunk_command_submission_timeout_pfn_t = decltype(&hlthunk_command_submission_timeout);
+using hlthunk_wait_for_cs_pfn_t                = decltype(&hlthunk_wait_for_cs);
+using hlthunk_host_memory_map_flags_pfn_t      = decltype(&hlthunk_host_memory_map_flags);
+using hlthunk_get_version_pfn_t                = decltype(&hlthunk_get_version);
+using hlthunk_get_mapped_cb_device_va_pfn_t    = decltype(&hlthunk_get_mapped_cb_device_va_by_handle);
 
 static hlthunk_open_pfn_t                  hlthunk_open_pfn;
 static hlthunk_close_pfn_t                 hlthunk_close_pfn;
@@ -57,6 +66,15 @@ static hlthunk_device_memory_free_pfn_t    hlthunk_device_memory_free_pfn;
 static hlthunk_device_memory_map_pfn_t     hlthunk_device_memory_map_pfn;
 static hlthunk_host_memory_map_pfn_t       hlthunk_host_memory_map_pfn;
 static hlthunk_memory_unmap_pfn_t          hlthunk_memory_unmap_pfn;
+static hlthunk_request_command_buffer_pfn_t     hlthunk_request_command_buffer_pfn;
+static hlthunk_request_mapped_command_buffer_pfn_t hlthunk_request_mapped_command_buffer_pfn;
+static hlthunk_destroy_command_buffer_pfn_t     hlthunk_destroy_command_buffer_pfn;
+static hlthunk_command_submission_pfn_t         hlthunk_command_submission_pfn;
+static hlthunk_command_submission_timeout_pfn_t hlthunk_command_submission_timeout_pfn;
+static hlthunk_wait_for_cs_pfn_t                hlthunk_wait_for_cs_pfn;
+static hlthunk_host_memory_map_flags_pfn_t      hlthunk_host_memory_map_flags_pfn;
+static hlthunk_get_version_pfn_t                hlthunk_get_version_pfn;
+static hlthunk_get_mapped_cb_device_va_pfn_t    hlthunk_get_mapped_cb_device_va_by_handle_pfn;
 
 // resolved wrappers; reachable only after a successful gaudi_hlthunk_load()
 // (callers gate device creation on it), a null pfn here is a programming error
@@ -99,6 +117,44 @@ uint64_t hlthunk_host_memory_map(int fd, void * host_virt_addr, uint64_t hint_ad
 
 int hlthunk_memory_unmap(int fd, uint64_t device_virt_addr) {
     return hlthunk_memory_unmap_pfn(fd, device_virt_addr);
+}
+
+int hlthunk_request_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle) {
+    return hlthunk_request_command_buffer_pfn(fd, cb_size, cb_handle);
+}
+
+int hlthunk_request_mapped_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle) {
+    return hlthunk_request_mapped_command_buffer_pfn(fd, cb_size, cb_handle);
+}
+
+int hlthunk_destroy_command_buffer(int fd, uint64_t cb_handle) {
+    return hlthunk_destroy_command_buffer_pfn(fd, cb_handle);
+}
+
+int hlthunk_get_mapped_cb_device_va_by_handle(int fd, uint64_t cb_handle, uint64_t * device_va) {
+    return hlthunk_get_mapped_cb_device_va_by_handle_pfn(fd, cb_handle, device_va);
+}
+
+int hlthunk_command_submission(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out) {
+    return hlthunk_command_submission_pfn(fd, in, out);
+}
+
+int hlthunk_command_submission_timeout(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out,
+                                        uint32_t timeout_sec) {
+    return hlthunk_command_submission_timeout_pfn(fd, in, out, timeout_sec);
+}
+
+int hlthunk_wait_for_cs(int fd, uint64_t seq, uint64_t timeout_us, uint32_t * status) {
+    return hlthunk_wait_for_cs_pfn(fd, seq, timeout_us, status);
+}
+
+uint64_t hlthunk_host_memory_map_flags(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size,
+                                       uint32_t flags) {
+    return hlthunk_host_memory_map_flags_pfn(fd, host_virt_addr, hint_addr, host_size, flags);
+}
+
+char * hlthunk_get_version() {
+    return hlthunk_get_version_pfn();
 }
 
 // library loading
@@ -157,6 +213,21 @@ static const gaudi_hlthunk_state & gaudi_hlthunk_state_get() {
             GAUDI_DLSYM(hlthunk_device_memory_map_pfn_t, hlthunk_device_memory_map_pfn, hlthunk_device_memory_map);
             GAUDI_DLSYM(hlthunk_host_memory_map_pfn_t, hlthunk_host_memory_map_pfn, hlthunk_host_memory_map);
             GAUDI_DLSYM(hlthunk_memory_unmap_pfn_t, hlthunk_memory_unmap_pfn, hlthunk_memory_unmap);
+            GAUDI_DLSYM(hlthunk_request_command_buffer_pfn_t, hlthunk_request_command_buffer_pfn,
+                        hlthunk_request_command_buffer);
+            GAUDI_DLSYM(hlthunk_request_mapped_command_buffer_pfn_t, hlthunk_request_mapped_command_buffer_pfn,
+                        hlthunk_request_mapped_command_buffer);
+            GAUDI_DLSYM(hlthunk_destroy_command_buffer_pfn_t, hlthunk_destroy_command_buffer_pfn,
+                        hlthunk_destroy_command_buffer);
+            GAUDI_DLSYM(hlthunk_get_mapped_cb_device_va_pfn_t, hlthunk_get_mapped_cb_device_va_by_handle_pfn,
+                        hlthunk_get_mapped_cb_device_va_by_handle);
+            GAUDI_DLSYM(hlthunk_command_submission_pfn_t, hlthunk_command_submission_pfn, hlthunk_command_submission);
+            GAUDI_DLSYM(hlthunk_command_submission_timeout_pfn_t, hlthunk_command_submission_timeout_pfn,
+                        hlthunk_command_submission_timeout);
+            GAUDI_DLSYM(hlthunk_wait_for_cs_pfn_t, hlthunk_wait_for_cs_pfn, hlthunk_wait_for_cs);
+            GAUDI_DLSYM(hlthunk_host_memory_map_flags_pfn_t, hlthunk_host_memory_map_flags_pfn,
+                        hlthunk_host_memory_map_flags);
+            GAUDI_DLSYM(hlthunk_get_version_pfn_t, hlthunk_get_version_pfn, hlthunk_get_version);
 #undef GAUDI_DLSYM
 
             s.path   = candidates[i];
@@ -184,6 +255,33 @@ bool gaudi_hlthunk_is_stub() {
 
 const char * gaudi_hlthunk_loaded_path() {
     return gaudi_hlthunk_state_get().path.c_str();
+}
+
+// library version probe (risk register: FW-vintage sensitivity). The real
+// hlthunk version string embeds the suite train; a mismatch vs the pinned
+// train warns, and GGML_GAUDI_STRICT_VERSION=1 makes it fatal.
+const char * gaudi_hlthunk_version() {
+    static const std::string version = [] {
+        if (!gaudi_hlthunk_available() || !hlthunk_get_version_pfn) {
+            return std::string();
+        }
+        const char * v = hlthunk_get_version_pfn();
+        return v ? std::string(v) : std::string();
+    }();
+    return version.c_str();
+}
+
+bool gaudi_hlthunk_version_check() {
+    static const bool ok = [] {
+        const char * v         = gaudi_hlthunk_version();
+        const bool   matches   = v && strstr(v, GAUDI_HLTHUNK_EXPECTED_TRAIN) != nullptr;
+        if (!matches) {
+            GGML_LOG_ERROR("ggml-gaudi: hlthunk version '%s' does not contain the pinned train '%s'\n", v ? v : "?",
+                           GAUDI_HLTHUNK_EXPECTED_TRAIN);
+        }
+        return matches;
+    }();
+    return ok;
 }
 
 // copies — stub-only in H1 (device VAs are host pointers there); the real

@@ -24,9 +24,10 @@ ggml_add_backend_library(${TARGET_NAME}
 
 # CI stand-in for libhlthunk (design-notes §6): one fake device over an mmap
 # pool, loaded at runtime via GGML_GAUDI_FAKE. Placed next to the backend
-# library so deployment globs (libggml*.so*) pick it up.
+# library so deployment globs (libggml*.so*) pick it up. GNU/Clang only since
+# H3: it parses CBs with the vendored gaudi2 uapi packet header.
 option(GGML_GAUDI_STUB "ggml-gaudi: build the hlthunk test stub library" ON)
-if (GGML_GAUDI_STUB)
+if (GGML_GAUDI_STUB AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_library(ggml-gaudi-stub MODULE test_stubs/hlthunk_stub.cpp)
     set_target_properties(ggml-gaudi-stub PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})  # beside libggml-gaudi, staged by the same globs
@@ -44,6 +45,21 @@ if (GGML_GAUDI_TESTS)
         GAUDI_CB_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/cb_golden")
     target_link_libraries(test-gaudi-cb PRIVATE GTest::gtest_main)
     # run directly by the builder scripts (tests/ ctest wiring is for LLAMA_BUILD_TESTS)
+
+    # H3: shim + stub integration for the CS/CB API — dlopens the staged stub
+    # module through the shim's own load path ($GGML_GAUDI_FAKE), checks pfn
+    # resolution, pinned struct layout, the submission journal, Tier-2 LIN_DMA
+    # and malformed-CB rejection. Linux-only (procfs + mmap pool).
+    if (UNIX)
+        add_executable(test-gaudi-shim-cs tests/test-gaudi-shim-cs.cpp gaudi-hlthunk-shim.cpp)
+        # shim.cpp pulls ggml-backend-dl.h / ggml-impl.h from ggml/src (private
+        # headers the backend library target gets via ggml_add_backend_library)
+        target_include_directories(test-gaudi-shim-cs PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-shim-cs PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
+        add_dependencies(test-gaudi-shim-cs ggml-gaudi-stub)  # the test dlopens it
+    endif()
 endif()
 
 # TPC kernels + simulator gtests (H2): tpc-clang cross-compile, glue .so
