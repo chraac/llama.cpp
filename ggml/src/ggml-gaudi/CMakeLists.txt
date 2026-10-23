@@ -1,11 +1,12 @@
 set(TARGET_NAME ggml-gaudi)
 
-# gaudi-cb.cpp includes the vendored gaudi2 uapi packet header, whose
-# zero-length trailing arrays GCC accepts but MSVC rejects — build it only on
-# GNU-ish toolchains (the backend otherwise compiles anywhere)
+# gaudi-cb.cpp / gaudi-hlthunk-session.cpp include the vendored gaudi2 uapi
+# packet header, whose zero-length trailing arrays GCC accepts but MSVC
+# rejects — build them only on GNU-ish toolchains (the backend otherwise
+# compiles anywhere; MSVC falls back to the stub-only copy helpers)
 set(GAUDI_CB_SRC)
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    list(APPEND GAUDI_CB_SRC gaudi-cb.cpp)
+    list(APPEND GAUDI_CB_SRC gaudi-cb.cpp gaudi-hlthunk-session.cpp)
 endif()
 
 ggml_add_backend_library(${TARGET_NAME}
@@ -20,6 +21,8 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-tpc-elf.cpp
     gaudi-hlthunk-shim.cpp
     gaudi-hlthunk-shim.h
+    gaudi-hlthunk-session.h
+    gaudi-qids.h
     ../../include/ggml-gaudi.h)
 
 # dl access goes through ggml-backend-dl (ggml target), so no dl link here.
@@ -61,6 +64,17 @@ if (GGML_GAUDI_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
         target_link_libraries(test-gaudi-shim-cs PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
         add_dependencies(test-gaudi-shim-cs ggml-gaudi-stub)  # the test dlopens it
+
+        # H3 A5: the per-fd session (user-CB alloc/map, submit+wait, LIN_DMA
+        # copies) exercised end-to-end against the stub journal; links the
+        # shim too (the session calls the hlthunk_* wrappers)
+        add_executable(test-gaudi-session tests/test-gaudi-session.cpp
+            gaudi-hlthunk-session.cpp gaudi-cb.cpp gaudi-hlthunk-shim.cpp)
+        target_include_directories(test-gaudi-session PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-session PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
+        add_dependencies(test-gaudi-session ggml-gaudi-stub)
     endif()
 endif()
 

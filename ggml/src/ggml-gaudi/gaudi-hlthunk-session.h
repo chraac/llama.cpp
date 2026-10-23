@@ -1,0 +1,114 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// gaudi-hlthunk-session.h — one RAII command-submission session per device fd
+// (H3 A5): CB allocation on the G2 user-CB path (host memory mapped into the
+// device MMU, USER_ALLOC_CB chunks — docs/h3-oracle-notes.md §2), submission
+// + wait, and the synchronous LIN_DMA copies that back device set/get_tensor
+// (design-notes §6.3). The CI stub runs the same paths (its device VAs are
+// identity-mapped host memory, and its submission interpreter performs the
+// LIN_DMA) — see test_gaudi-session.cpp.
+
+#pragma once
+
+#include "gaudi-hlthunk-shim.h"
+#include "gaudi-qids.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace ggml::gaudi {
+
+class hlthunk_session {
+  public:
+    hlthunk_session() = default;
+    hlthunk_session(const hlthunk_session &)             = delete;
+    hlthunk_session & operator=(const hlthunk_session &) = delete;
+    ~hlthunk_session();  // never closes an attached fd
+
+    // attach to an already-open device fd: probe hw_ip + library version.
+    // logs a warning on version-train mismatch; fatal under
+    // GGML_GAUDI_STRICT_VERSION=1 (returns false)
+    bool attach(int fd);
+    bool ok() const { return fd_ >= 0; }
+    int  fd() const { return fd_; }
+
+    const hlthunk_hw_ip_info & hw_ip() const { return hw_ip_; }
+
+    // copy qid: first user-owned PDMA channel (pdma_user_owned_ch_mask),
+    // stream 0; launch default: first enabled TPC, stream 0
+    uint32_t copy_qid() const { return copy_qid_; }
+    uint32_t launch_qid() const { return launch_qid_; }
+
+    // a user CB: 64B-aligned host memory with the 4K ARC-suffix headroom
+    // (oracle §2), mapped into the device MMU
+    struct cb_buffer {
+        void *   host       = nullptr;
+        uint64_t device_va  = 0;
+        size_t   capacity   = 0;  // payload + 4096 headroom, 64B-rounded
+    };
+    bool alloc_cb(cb_buffer & cb, size_t payload_bytes);
+    void free_cb(cb_buffer & cb);
+
+    // submit `payload_bytes` of the CB on a qid; returns the CS seq (0 on
+    // failure). H3 stays per-op synchronous: pair with wait()
+    uint64_t submit(const cb_buffer & cb, uint32_t payload_bytes, uint32_t qid);
+    bool     wait(uint64_t seq, uint64_t timeout_us, uint32_t * status = nullptr);
+
+    // synchronous host<->device copies via LIN_DMA on the copy qid; the host
+    // pointer is mapped into the device MMU for the duration of the copy
+    bool copy_h2d(uint64_t dst_va, const void * src, size_t size);
+    bool copy_d2h(void * dst, uint64_t src_va, size_t size);
+
+    static constexpr uint64_t default_timeout_us = 5ull * 1000 * 1000;
+
+  private:
+    bool lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t size);
+
+    int                fd_        = -1;
+    hlthunk_hw_ip_info hw_ip_     = {};
+    uint32_t           copy_qid_  = gaudi2_pdma_qid(0);
+    uint32_t           launch_qid_ = gaudi2_tpc_qid(0);
+};
+
+// process-wide per-fd session cache — buffer impls reach the session by the
+// fd they already carry; sessions never close the fds
+hlthunk_session & gaudi_session_for_fd(int fd);
+
+#if defined(__GNUC__) || defined(__clang__)
+// real session copies (gaudi-hlthunk-session.cpp, GNU/Clang: shares gaudi-cb)
+bool gaudi_session_copy_h2d(int fd, uint64_t dst_va, const void * src, size_t size);
+bool gaudi_session_copy_d2h(int fd, void * dst, uint64_t src_va, size_t size);
+#else
+// non-GNU hosts: the CI stub's device VAs are host pointers, so the
+// stub-only memcpy helpers carry the contract (real-lib runs are Linux)
+inline bool gaudi_session_copy_h2d(int fd, uint64_t dst_va, const void * src, size_t size) {
+    (void) fd;
+    return gaudi_hlthunk_copy_h2d(dst_va, src, size);
+}
+inline bool gaudi_session_copy_d2h(int fd, void * dst, uint64_t src_va, size_t size) {
+    (void) fd;
+    return gaudi_hlthunk_copy_d2h(dst, src_va, size);
+}
+#endif
+
+} // namespace ggml::gaudi

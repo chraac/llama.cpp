@@ -33,6 +33,7 @@
 #include "ggml-gaudi.h"
 
 #include "gaudi-hlthunk-shim.h"
+#include "gaudi-hlthunk-session.h"
 #include "gaudi-ops.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -190,7 +191,13 @@ struct ggml_backend_gaudi_buffer_impl {
         if (from_buffer(buffer)->host) {
             memset((char *) tensor->data + offset, value, size);
         } else {
-            gaudi_hlthunk_memset_dev((uint64_t) tensor->data + offset, value, size);
+            // H3: zero-fill via the same mapped-host staging the copies use
+            uint8_t * staging = (uint8_t *) malloc(size);
+            if (staging != nullptr) {
+                memset(staging, value, size);
+                ggml::gaudi::gaudi_session_copy_h2d(from_buffer(buffer)->fd, (uint64_t) tensor->data + offset, staging, size);
+                free(staging);
+            }
         }
     }
 
@@ -202,9 +209,10 @@ struct ggml_backend_gaudi_buffer_impl {
         if (from_buffer(buffer)->host) {
             memcpy((char *) tensor->data + offset, data, size);
         } else {
-            // H1: the copy helper is stub-only (memcpy over the mmap pool); the
-            // LIN_DMA submission over a PDMA channel is the H3 copy path
-            gaudi_hlthunk_copy_h2d((uint64_t) tensor->data + offset, data, size);
+            // H3 A5: real LIN_DMA submission over a user-owned PDMA channel
+            // (design-notes §6.3); on the CI stub the Tier-2 interpreter
+            // performs the same copy, so both worlds share one path
+            ggml::gaudi::gaudi_session_copy_h2d(from_buffer(buffer)->fd, (uint64_t) tensor->data + offset, data, size);
         }
     }
 
@@ -216,7 +224,7 @@ struct ggml_backend_gaudi_buffer_impl {
         if (from_buffer(buffer)->host) {
             memcpy(data, (const char *) tensor->data + offset, size);
         } else {
-            gaudi_hlthunk_copy_d2h(data, (uint64_t) tensor->data + offset, size);
+            ggml::gaudi::gaudi_session_copy_d2h(from_buffer(buffer)->fd, data, (uint64_t) tensor->data + offset, size);
         }
     }
 

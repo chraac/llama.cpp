@@ -1,0 +1,240 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// gaudi-hlthunk-session.cpp — per-fd command-submission session (H3 A5).
+// GNU/Clang only like gaudi-cb.cpp: it builds packets via the cb builder.
+
+#include "gaudi-hlthunk-session.h"
+
+#include "gaudi-cb.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+
+namespace ggml::gaudi {
+
+hlthunk_session::~hlthunk_session() {
+    // an attached fd is owned by the device/backend, not the session
+}
+
+bool hlthunk_session::attach(int fd) {
+    if (fd < 0) {
+        return false;
+    }
+    if (hlthunk_get_hw_ip_info(fd, &hw_ip_) != 0) {
+        return false;
+    }
+
+    if (!gaudi_hlthunk_version_check() && getenv("GGML_GAUDI_STRICT_VERSION") != nullptr) {
+        return false;
+    }
+
+    // copy channel: first user-owned PDMA channel, stream 0
+    const uint64_t pdma_mask = hw_ip_.pdma_user_owned_ch_mask;
+    uint32_t       pdma_ch   = 0;
+    if (pdma_mask != 0) {
+        for (uint32_t ch = 0; ch < 32; ch++) {
+            if (pdma_mask & (1ull << ch)) {
+                pdma_ch = ch;
+                break;
+            }
+        }
+    }
+    copy_qid_ = gaudi2_pdma_qid(pdma_ch);
+
+    // launch queue: first enabled TPC, stream 0
+    uint32_t tpc = 0;
+    if (hw_ip_.tpc_enabled_mask_ext != 0) {
+        for (uint32_t i = 0; i < GAUDI2_NUM_TPCS; i++) {
+            if (hw_ip_.tpc_enabled_mask_ext & (1ull << i)) {
+                tpc = i;
+                break;
+            }
+        }
+    }
+    launch_qid_ = gaudi2_tpc_qid(tpc);
+
+    fd_ = fd;
+    return true;
+}
+
+static void * cb_alloc_host(size_t bytes) {
+    // 64B alignment per the oracle-notes CB model
+#if defined(_WIN32)
+    return _aligned_malloc(bytes, 64);
+#else
+    return std::aligned_alloc(64, (bytes + 63) & ~(size_t) 63);
+#endif
+}
+
+static void cb_free_host(void * p) {
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
+bool hlthunk_session::alloc_cb(cb_buffer & cb, size_t payload_bytes) {
+    if (!ok()) {
+        return false;
+    }
+
+    cb.capacity = ((payload_bytes + 4096) + 63) & ~(size_t) 63;  // + ARC-suffix headroom
+    cb.host     = cb_alloc_host(cb.capacity);
+    if (cb.host == nullptr) {
+        return false;
+    }
+    memset(cb.host, 0, cb.capacity);
+
+    cb.device_va = hlthunk_host_memory_map(fd_, cb.host, /*hint*/ 0, cb.capacity);
+    if (cb.device_va == 0) {
+        cb_free_host(cb.host);
+        cb.host = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void hlthunk_session::free_cb(cb_buffer & cb) {
+    if (cb.device_va != 0 && ok()) {
+        hlthunk_memory_unmap(fd_, cb.device_va);
+    }
+    if (cb.host != nullptr) {
+        cb_free_host(cb.host);
+    }
+    cb = cb_buffer{};
+}
+
+uint64_t hlthunk_session::submit(const cb_buffer & cb, uint32_t payload_bytes, uint32_t qid) {
+    if (!ok() || cb.device_va == 0 || payload_bytes == 0 || payload_bytes > cb.capacity) {
+        return 0;
+    }
+
+    hl_cs_chunk chunk{};
+    chunk.cb_handle      = cb.device_va;  // user CB: the mapped device VA
+    chunk.queue_index    = qid;
+    chunk.cb_size        = payload_bytes;
+    chunk.cs_chunk_flags = GAUDI_HL_CS_CHUNK_FLAGS_USER_ALLOC_CB;
+
+    hlthunk_cs_in  in{};
+    hlthunk_cs_out out{};
+    in.chunks_execute     = &chunk;
+    in.num_chunks_execute = 1;
+
+    if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+        return 0;
+    }
+    return out.seq;
+}
+
+bool hlthunk_session::wait(uint64_t seq, uint64_t timeout_us, uint32_t * status) {
+    if (!ok() || seq == 0) {
+        return false;
+    }
+
+    uint32_t st = 0;
+    if (hlthunk_wait_for_cs(fd_, seq, timeout_us, &st) != 0) {
+        return false;
+    }
+    if (status != nullptr) {
+        *status = st;
+    }
+    return st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
+}
+
+bool hlthunk_session::lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t size) {
+    if (!ok() || size == 0) {
+        return false;
+    }
+
+    // one LIN_DMA packet (+ trailing fence) on the copy qid, submitted from a
+    // scratch user CB (a pooled CB is a later optimization)
+    cb::builder b;
+    b.lin_dma(src_va, dst_va, size, cb::barrier::eng);
+    b.fence(0, 1, 1);
+
+    cb_buffer scratch;
+    if (!alloc_cb(scratch, b.bytes().size())) {
+        return false;
+    }
+    memcpy(scratch.host, b.bytes().data(), b.bytes().size());
+
+    const uint64_t seq = submit(scratch, (uint32_t) b.bytes().size(), copy_qid_);
+    const bool     okw = wait(seq, default_timeout_us);
+    free_cb(scratch);
+    return seq != 0 && okw;
+}
+
+bool hlthunk_session::copy_h2d(uint64_t dst_va, const void * src, size_t size) {
+    if (!ok()) {
+        return false;
+    }
+    const uint64_t src_va = hlthunk_host_memory_map(fd_, const_cast<void *>(src), 0, size);
+    if (src_va == 0) {
+        return false;
+    }
+    const bool ok = lin_dma_copy(src_va, dst_va, (uint32_t) size);
+    hlthunk_memory_unmap(fd_, src_va);
+    return ok;
+}
+
+bool hlthunk_session::copy_d2h(void * dst, uint64_t src_va, size_t size) {
+    if (!ok()) {
+        return false;
+    }
+    const uint64_t dst_map = hlthunk_host_memory_map(fd_, dst, 0, size);
+    if (dst_map == 0) {
+        return false;
+    }
+    const bool ok = lin_dma_copy(src_va, dst_map, (uint32_t) size);
+    hlthunk_memory_unmap(fd_, dst_map);
+    return ok;
+}
+
+// per-fd session cache: magic static, never closes the fds (the device impl
+// owns them); a null entry keeps a default (ok()==false) session
+hlthunk_session & gaudi_session_for_fd(int fd) {
+    static std::map<int, std::unique_ptr<hlthunk_session>> sessions;
+    static std::mutex                                      mu;
+
+    std::lock_guard<std::mutex> lock(mu);
+    auto &                      entry = sessions[fd];
+    if (entry == nullptr) {
+        entry = std::make_unique<hlthunk_session>();
+        entry->attach(fd);
+    }
+    return *entry;
+}
+
+bool gaudi_session_copy_h2d(int fd, uint64_t dst_va, const void * src, size_t size) {
+    return gaudi_session_for_fd(fd).copy_h2d(dst_va, src, size);
+}
+
+bool gaudi_session_copy_d2h(int fd, void * dst, uint64_t src_va, size_t size) {
+    return gaudi_session_for_fd(fd).copy_d2h(dst, src_va, size);
+}
+
+} // namespace ggml::gaudi

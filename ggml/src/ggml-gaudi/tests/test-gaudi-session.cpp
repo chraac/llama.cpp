@@ -1,0 +1,201 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// test-gaudi-session.cpp — the per-fd hlthunk session (H3 A5) exercised
+// end-to-end against the CI stub: attach + geometry-derived qids, user-CB
+// allocation and submission (journaled by the stub), and the LIN_DMA copy
+// path that backs device set/get_tensor. Linux-only (procfs + stub module).
+
+#include "../gaudi-hlthunk-session.h"
+
+#include "../gaudi-cb.h"
+#include "../test_stubs/hlthunk_stub_journal.h"
+#include "../vendor/gaudi2_packets.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+using namespace ggml::gaudi;
+
+std::string stub_module_path() {
+    if (const char * p = getenv("GGML_GAUDI_STUB_SO")) {
+        return p;
+    }
+    char    buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) {
+        return "libggml-gaudi-stub.so";
+    }
+    buf[n] = '\0';
+    std::string path(buf);
+    return path.substr(0, path.find_last_of('/') + 1) + "libggml-gaudi-stub.so";
+}
+
+struct stub_journal_api {
+    decltype(&ggml_gaudi_stub_journal_count) count;
+    decltype(&ggml_gaudi_stub_journal_get)   get;
+    decltype(&ggml_gaudi_stub_journal_reset) reset;
+};
+
+class SessionTest : public ::testing::Test {
+  protected:
+    void SetUp() override {
+        setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
+        ASSERT_TRUE(gaudi_hlthunk_load());
+
+        if (fd < 0) {
+            fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+            ASSERT_GE(fd, 0);
+        }
+        if (!journal.count) {
+            void * h = dlopen(gaudi_hlthunk_loaded_path(), RTLD_NOLOAD | RTLD_NOW);
+            ASSERT_NE(h, nullptr);
+            journal.count = (decltype(journal.count)) dlsym(h, "ggml_gaudi_stub_journal_count");
+            journal.get   = (decltype(journal.get)) dlsym(h, "ggml_gaudi_stub_journal_get");
+            journal.reset = (decltype(journal.reset)) dlsym(h, "ggml_gaudi_stub_journal_reset");
+            ASSERT_NE(journal.count, nullptr);
+            ASSERT_NE(journal.get, nullptr);
+            ASSERT_NE(journal.reset, nullptr);
+        }
+        journal.reset();
+    }
+
+    static int              fd;
+    static stub_journal_api journal;
+};
+
+int              SessionTest::fd      = -1;
+stub_journal_api SessionTest::journal = {};
+
+TEST_F(SessionTest, AttachDerivesQidsFromGeometry) {
+    hlthunk_session s;
+    ASSERT_TRUE(s.attach(SessionTest::fd));
+    EXPECT_EQ(s.fd(), SessionTest::fd);
+
+    // stub geometry: 25 TPCs enabled, PDMA channel 0 user-owned
+    EXPECT_EQ(s.hw_ip().tpc_enabled_mask_ext, 0x1FFFFFFu);
+    EXPECT_EQ(s.copy_qid(), gaudi2_pdma_qid(0));
+    EXPECT_EQ(s.launch_qid(), gaudi2_tpc_qid(0));
+}
+
+TEST(QidFormula, MatchesPinnedUapiValues) {
+    EXPECT_EQ(gaudi2_tpc_qid(0), 20u);   // DCORE0_TPC_0_0
+    EXPECT_EQ(gaudi2_tpc_qid(1), 24u);   // DCORE0_TPC_1_0
+    EXPECT_EQ(gaudi2_tpc_qid(6), 44u);   // DCORE0_TPC_6_0 (25th TPC on dcore0)
+    EXPECT_EQ(gaudi2_tpc_qid(7), 60u);   // DCORE1_TPC_0_0 (dcore stride 40)
+    EXPECT_EQ(gaudi2_tpc_qid(24), 44u);  // last TPC special case
+    EXPECT_EQ(gaudi2_pdma_qid(0), 0u);
+    EXPECT_EQ(gaudi2_pdma_qid(1), 4u);
+}
+
+TEST_F(SessionTest, UserCbSubmitAndCopyRoundTrip) {
+    hlthunk_session s;
+    ASSERT_TRUE(s.attach(SessionTest::fd));
+
+    // device-side buffer through the plain alloc/map API (what the backend's
+    // device buffers use)
+    const size_t      bytes = 1024;
+    const uint64_t    handle = hlthunk_device_memory_alloc(s.fd(), bytes, 0, true, false);
+    const uint64_t    dst_va = hlthunk_device_memory_map(s.fd(), handle, 0);
+    ASSERT_NE(dst_va, 0u);
+
+    std::vector<uint8_t> src(bytes);
+    for (size_t i = 0; i < bytes; i++) {
+        src[i] = (uint8_t) (i * 7 + 1);
+    }
+
+    // h2d through the real LIN_DMA path (Tier-2 interpreter performs it)
+    ASSERT_TRUE(s.copy_h2d(dst_va, src.data(), bytes));
+    EXPECT_EQ(memcmp((const void *) dst_va, src.data(), bytes), 0);
+
+    std::vector<uint8_t> back(bytes, 0);
+    ASSERT_TRUE(s.copy_d2h(back.data(), dst_va, bytes));
+    EXPECT_EQ(back, src);
+
+    // journal: two LIN_DMA submissions on the copy qid (PDMA_0_0 = 0)
+    const uint32_t n = journal.count();
+    ASSERT_GE(n, 2u);
+    const ggml_gaudi_stub_journal_entry * last = journal.get(n - 1);
+    ASSERT_NE(last, nullptr);
+    EXPECT_EQ(last->qid, 0u);
+    EXPECT_EQ(last->opcodes[0], PACKET_LIN_DMA);
+    EXPECT_EQ(last->lin_dma_size, bytes);
+}
+
+TEST_F(SessionTest, AllocCbSubmitsJournaledPayload) {
+    hlthunk_session s;
+    ASSERT_TRUE(s.attach(SessionTest::fd));
+
+    // a NOP + fence payload built with the cb builder, submitted via the
+    // session's user-CB path
+    cb::builder b;
+    b.nop();
+    b.fence(0, 1, 1);
+
+    hlthunk_session::cb_buffer cb;
+    ASSERT_TRUE(s.alloc_cb(cb, b.bytes().size()));
+    EXPECT_NE(cb.host, nullptr);
+    EXPECT_NE(cb.device_va, 0u);
+    EXPECT_GE(cb.capacity, b.bytes().size() + 4096);
+
+    memcpy(cb.host, b.bytes().data(), b.bytes().size());
+    const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.launch_qid());
+    ASSERT_NE(seq, 0u);
+    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us));
+
+    const ggml_gaudi_stub_journal_entry * e = journal.get(journal.count() - 1);
+    ASSERT_NE(e, nullptr);
+    EXPECT_EQ(e->seq, seq);
+    EXPECT_EQ(e->qid, s.launch_qid());
+    EXPECT_EQ(e->opcodes[0], PACKET_NOP);
+    EXPECT_EQ(e->opcodes[1], PACKET_FENCE);
+    EXPECT_EQ(e->malformed, 0);
+
+    s.free_cb(cb);
+    EXPECT_EQ(cb.host, nullptr);
+    EXPECT_EQ(cb.device_va, 0u);
+}
+
+TEST_F(SessionTest, SessionForFdCache) {
+    hlthunk_session & a = gaudi_session_for_fd(SessionTest::fd);
+    hlthunk_session & b = gaudi_session_for_fd(SessionTest::fd);
+    EXPECT_EQ(&a, &b);
+    EXPECT_TRUE(a.ok());
+
+    // copy through the cache entry (what buffer set/get_tensor uses)
+    uint64_t   dst = hlthunk_device_memory_map(SessionTest::fd, hlthunk_device_memory_alloc(SessionTest::fd, 64, 0, true, false), 0);
+    uint64_t   in[4] = { 1, 2, 3, 4 };
+    uint64_t   out[4] = {};
+    ASSERT_TRUE(gaudi_session_copy_h2d(SessionTest::fd, dst, in, sizeof(in)));
+    ASSERT_TRUE(gaudi_session_copy_d2h(SessionTest::fd, out, dst, sizeof(out)));
+    EXPECT_EQ(memcmp(in, out, sizeof(in)), 0);
+}
+
+} // namespace
