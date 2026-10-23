@@ -6,7 +6,7 @@ set(TARGET_NAME ggml-gaudi)
 # compiles anywhere; MSVC falls back to the stub-only copy helpers)
 set(GAUDI_CB_SRC)
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    list(APPEND GAUDI_CB_SRC gaudi-cb.cpp gaudi-hlthunk-session.cpp)
+    list(APPEND GAUDI_CB_SRC gaudi-cb.cpp gaudi-hlthunk-session.cpp gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp)
 endif()
 
 ggml_add_backend_library(${TARGET_NAME}
@@ -15,7 +15,7 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-ops.h
     gaudi-launch.h
     gaudi-launch-mock.cpp
-    gaudi-cb.h
+    gaudi-kernel-loader.h
     ${GAUDI_CB_SRC}
     gaudi-tpc-elf.h
     gaudi-tpc-elf.cpp

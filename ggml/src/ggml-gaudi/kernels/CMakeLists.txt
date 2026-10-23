@@ -83,4 +83,18 @@ if (TPC_ELF_READER_LIB)
     # symbol resolution
     target_link_libraries(test-tpc-elf-extract PRIVATE GTest::gtest_main ${TPC_ELF_READER_LIB})
     add_dependencies(test-tpc-elf-extract add_f32-elf gemv_f32-elf gemv_bf16-elf)
+
+    # H3 A6: the real launcher against the CI stub — factory dispatch,
+    # kernel upload-once, journaled launch sequence (needs the real kernel
+    # ELFs, so it lives under the kernels gate). Links the whole launch
+    # stack: session + shim + cb + loader + the factory in the mock impl.
+    add_executable(test-gaudi-launch-hlthunk ../tests/test-gaudi-launch-hlthunk.cpp
+        ../gaudi-launch-hlthunk.cpp ../gaudi-kernel-loader.cpp ../gaudi-hlthunk-session.cpp
+        ../gaudi-cb.cpp ../gaudi-hlthunk-shim.cpp ../gaudi-launch-mock.cpp)
+    target_include_directories(test-gaudi-launch-hlthunk PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+    target_compile_definitions(test-gaudi-launch-hlthunk PRIVATE
+        GAUDI_KERNEL_ELF_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(test-gaudi-launch-hlthunk PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
+    add_dependencies(test-gaudi-launch-hlthunk add_f32-elf ggml-gaudi-stub)
 endif()

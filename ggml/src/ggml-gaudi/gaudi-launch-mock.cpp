@@ -113,13 +113,28 @@ class mock_launcher : public launcher {
 }  // namespace
 
 launcher * create_launcher(launch_mode mode) {
-    // $GGML_GAUDI_LAUNCH dispatch (design-notes §8); H1 has one real mode
-    if (mode == launch_mode::AUTO) {
+    // $GGML_GAUDI_LAUNCH dispatch (design-notes §8)
+    launch_mode m = mode;
+    if (m == launch_mode::AUTO) {
         const char * v = getenv("GGML_GAUDI_LAUNCH");
-        if (v != nullptr && strcmp(v, "mock") != 0) {
-            GGML_LOG_WARN("gaudi-launch: mode '%s' not built yet, using mock\n", v);
+        if (v != nullptr && strcmp(v, "hlthunk") == 0) {
+            m = launch_mode::HLTHUNK;
         }
     }
+
+#if defined(__GNUC__) || defined(__clang__)
+    if (m == launch_mode::HLTHUNK) {
+        if (launcher * l = create_hlthunk_launcher()) {
+            return l;
+        }
+        GGML_LOG_WARN("gaudi-launch: hlthunk launcher unavailable — falling back to mock\n");
+        return new mock_launcher();
+    }
+#else
+    if (m == launch_mode::HLTHUNK) {
+        GGML_LOG_WARN("gaudi-launch: hlthunk launcher not built on this toolchain — using mock\n");
+    }
+#endif
 
     return new mock_launcher();
 }

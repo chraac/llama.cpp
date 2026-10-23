@@ -75,8 +75,15 @@ enum class launch_mode {
 };
 
 // Create the launcher selected by $GGML_GAUDI_LAUNCH (design-notes §8).
-// H1 implements MOCK only; anything else logs and falls back to it.
+// AUTO resolves the env var ("mock" | "hlthunk"); HLTHUNK builds the real
+// loader (H3 A6) and falls back to the mock when no usable device exists.
 // The caller owns the returned launcher.
 launcher * create_launcher(launch_mode mode = launch_mode::AUTO);
+
+// real hlthunk loader impl (gaudi-launch-hlthunk.cpp, GNU/Clang only) —
+// opens its own device fd + session, uploads kernel ELFs, submits the §6.4
+// launch CB per op. Returns nullptr when no usable device: callers fall back
+// to the mock launcher.
+launcher * create_hlthunk_launcher();
 
 }  // namespace ggml::gaudi

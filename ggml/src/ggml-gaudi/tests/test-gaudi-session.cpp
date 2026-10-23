@@ -108,9 +108,10 @@ TEST_F(SessionTest, AttachDerivesQidsFromGeometry) {
 TEST(QidFormula, MatchesPinnedUapiValues) {
     EXPECT_EQ(gaudi2_tpc_qid(0), 20u);   // DCORE0_TPC_0_0
     EXPECT_EQ(gaudi2_tpc_qid(1), 24u);   // DCORE0_TPC_1_0
-    EXPECT_EQ(gaudi2_tpc_qid(6), 44u);   // DCORE0_TPC_6_0 (25th TPC on dcore0)
-    EXPECT_EQ(gaudi2_tpc_qid(7), 60u);   // DCORE1_TPC_0_0 (dcore stride 40)
-    EXPECT_EQ(gaudi2_tpc_qid(24), 44u);  // last TPC special case
+    EXPECT_EQ(gaudi2_tpc_qid(5), 40u);   // DCORE0_TPC_5_0
+    EXPECT_EQ(gaudi2_tpc_qid(6), 60u);   // linear index 6 = dcore1/tpc0
+    EXPECT_EQ(gaudi2_tpc_qid(7), 64u);   // dcore1/tpc1
+    EXPECT_EQ(gaudi2_tpc_qid(24), 44u);  // 25th TPC = dcore0/tpc6 (special case)
     EXPECT_EQ(gaudi2_pdma_qid(0), 0u);
     EXPECT_EQ(gaudi2_pdma_qid(1), 4u);
 }
