@@ -98,6 +98,20 @@ class builder {
     // THE launch: TPC fetches the program at src_addr and runs it
     builder & cp_dma(uint64_t src, uint32_t size, barrier b = barrier::eng_msg);
     builder & cp_dma(symbol src, uint32_t size, barrier b = barrier::eng_msg);
+    // LOAD_AND_EXE (rung-2 primitive): the QMAN loads a mini-CB / predicate
+    // map from src_addr and optionally executes it. cfg bits per the uapi:
+    // load, exe, dst (1 = load into CB pointer slot), pmap (predicate map).
+    builder & load_and_exe(uint64_t src, bool load, bool exe, bool dst = false, bool pmap = false,
+                           barrier b = barrier::eng_msg);
+    builder & load_and_exe(symbol src, bool load, bool exe, bool dst = false, bool pmap = false,
+                           barrier b = barrier::eng_msg);
+
+    // ---- full-address message writes ----
+    // MSG_LONG: a 32-bit write to a full 64-bit address — the G1
+    // addMonitorForNode shape (monitor config + SOB resets at absolute
+    // sync-manager addresses; docs/h3-oracle-notes.md §8)
+    builder & msg_long(uint64_t addr, uint32_t value, barrier b = barrier::eng);
+    builder & msg_long(symbol addr, uint32_t value, barrier b = barrier::eng);
 
     // ---- sync choreography ----
     builder & msg_short_sob(uint16_t addr_offset, uint16_t sync_value, sob_op op,
@@ -136,5 +150,24 @@ class builder {
 // sentinel constants — fixed, so golden bytes never move
 static constexpr uint32_t SYMBOL_SENTINEL32 = 0xC0DE0000u;
 static constexpr uint64_t SYMBOL_SENTINEL64 = 0xC0DE0000C0DE0000ull;
+
+// per-tensor register stride inside the descriptor block: G2 EML
+// KERNEL_TENSOR sections are 0x50 apart (docs/h3-oracle-notes.md §6);
+// rung-3 corrects this alongside the word order if the windowed view differs
+static constexpr uint32_t TCL_TENSOR_STRIDE = 0x50;
+
+// a built per-op launch CB (§6.4 / G1 ExecuteProgram shape): fence → one
+// tcl_descriptor per tensor (inputs then outputs) → CP_DMA(kernel device
+// addr, size) → SOB inc → 64B alignment. Tensor base addresses and the
+// kernel address are patch symbols, returned for launch-time patching.
+struct launch_cb {
+    std::vector<uint8_t>     bytes;
+    std::vector<patch_point> patches;
+    uint32_t                 tensor_addr[GAUDI_MAX_TENSORS] = {};  // symbol ids
+    uint32_t                 n_tensors                       = 0;
+    uint32_t                 kernel_addr                     = 0;  // symbol id
+};
+
+launch_cb build_launch_cb(const gaudi_launch_desc & d, uint32_t tcl_base_reg, uint32_t kernel_size);
 
 }  // namespace ggml::gaudi::cb

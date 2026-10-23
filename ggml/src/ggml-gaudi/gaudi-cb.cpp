@@ -38,8 +38,10 @@ static_assert(sizeof(packet_wreg32)    == 8,  "uapi layout");
 static_assert(sizeof(packet_lin_dma)   == 24, "uapi layout");
 static_assert(sizeof(packet_cp_dma)    == 16, "uapi layout");
 static_assert(sizeof(packet_msg_short) == 8,  "uapi layout");
+static_assert(sizeof(packet_msg_long)  == 16, "uapi layout");
 static_assert(sizeof(packet_fence)     == 8,  "uapi layout");
 static_assert(sizeof(packet_nop)       == 8,  "uapi layout");
+static_assert(sizeof(packet_load_and_exe) == 16, "uapi layout");
 
 symbol builder::sym() {
     return symbol{next_sym_++};
@@ -166,6 +168,48 @@ builder & builder::cp_dma(symbol src, uint32_t size, barrier b) {
     return *this;
 }
 
+builder & builder::load_and_exe(uint64_t src, bool load, bool exe, bool dst, bool pmap, barrier b) {
+    packet_load_and_exe pkt = {};
+    pkt.load    = load;
+    pkt.exe     = exe;
+    pkt.dst     = dst;
+    pkt.pmap    = pmap;
+    pkt.ctl     = make_ctl(PACKET_LOAD_AND_EXE, b);
+    pkt.src_addr = src;
+    append(&pkt, sizeof(pkt));
+    return *this;
+}
+
+builder & builder::load_and_exe(symbol src, bool load, bool exe, bool dst, bool pmap, barrier b) {
+    packet_load_and_exe pkt = {};
+    pkt.load = load;
+    pkt.exe  = exe;
+    pkt.dst  = dst;
+    pkt.pmap = pmap;
+    pkt.ctl  = make_ctl(PACKET_LOAD_AND_EXE, b);
+    append(&pkt, offsetof(packet_load_and_exe, src_addr));
+    append_symbol_64(src);
+    return *this;
+}
+
+builder & builder::msg_long(uint64_t addr, uint32_t value, barrier b) {
+    packet_msg_long pkt = {};
+    pkt.value = value;
+    pkt.ctl   = make_ctl(PACKET_MSG_LONG, b);
+    pkt.addr  = addr;
+    append(&pkt, sizeof(pkt));
+    return *this;
+}
+
+builder & builder::msg_long(symbol addr, uint32_t value, barrier b) {
+    packet_msg_long pkt = {};
+    pkt.value = value;
+    pkt.ctl   = make_ctl(PACKET_MSG_LONG, b);
+    append(&pkt, offsetof(packet_msg_long, addr));
+    append_symbol_64(addr);
+    return *this;
+}
+
 builder & builder::msg_short_sob(uint16_t addr_offset, uint16_t sync_value, sob_op op,
                                   barrier b) {
     packet_msg_short pkt = {};
@@ -225,6 +269,31 @@ void builder::apply_patch(uint32_t id, uint64_t value) {
             buf_[p.offset + i] = (uint8_t) (value >> (8 * i));  // little-endian
         }
     }
+}
+
+launch_cb build_launch_cb(const gaudi_launch_desc & d, uint32_t tcl_base_reg, uint32_t kernel_size) {
+    builder   b;
+    launch_cb out;
+
+    b.fence(0, 1, 1);
+
+    const uint32_t n = d.n_inputs + d.n_outputs;
+    for (uint32_t i = 0; i < n && i < GAUDI_MAX_TENSORS; i++) {
+        const uint32_t addr_sym = b.sym().id;
+        out.tensor_addr[out.n_tensors++] = addr_sym;
+        // per-tensor stride: G2 EML sections are TCL_TENSOR_STRIDE apart
+        // (docs/h3-oracle-notes.md §6); rung-3 corrects alongside word order
+        b.tcl_descriptor(tcl_base_reg + i * TCL_TENSOR_STRIDE, d.tensors[i], symbol{addr_sym});
+    }
+
+    out.kernel_addr = b.sym().id;
+    b.cp_dma(symbol{out.kernel_addr}, kernel_size);
+    b.msg_short_sob(0x10, 1, sob_op::inc);
+    b.align_to(64);
+
+    out.bytes   = b.bytes();
+    out.patches = b.patches();
+    return out;
 }
 
 }  // namespace ggml::gaudi::cb

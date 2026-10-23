@@ -117,6 +117,21 @@ std::vector<builder> build_cases() {
         b.apply_patch(3, 0x0000A00010000000ull);
         cases.push_back(std::move(b));
     }
+    {  // 5: load_and_exe_scalar — rung-2 primitive (device-resident mini-CB
+        // loaded and executed; dst=1 slots it into the CB pointer)
+        builder b;
+        b.load_and_exe(b.sym(), /*load*/ true, /*exe*/ true, /*dst*/ true);
+        b.fence(0, 1, 1);
+        cases.push_back(std::move(b));
+    }
+    {  // 6: msg_long_monitor — full-address message writes (G1
+        // addMonitorForNode shape: monitor config words, then a fence)
+        builder b;
+        b.msg_long(b.sym(), 0x0000BEEF);
+        b.msg_long(b.sym(), 1);
+        b.fence(0, 1, 1);
+        cases.push_back(std::move(b));
+    }
     return cases;
 }
 
@@ -126,6 +141,8 @@ const std::vector<std::string> CASE_NAMES = {
     "sob_monitor_chain",
     "wreg_bulk_descriptor",
     "patch_replay",
+    "load_and_exe_scalar",
+    "msg_long_monitor",
 };
 
 // ---- vector serialization ----
@@ -199,7 +216,7 @@ TEST_P(GoldenCbTest, BytesMatchGoldenVector) {
     EXPECT_EQ(meta_ss.str(), to_meta(b)) << CASE_NAMES[idx] << ": patch table diverged";
 }
 
-INSTANTIATE_TEST_SUITE_P(CbGoldenCases, GoldenCbTest, ::testing::Range<size_t>(0, 5));
+INSTANTIATE_TEST_SUITE_P(CbGoldenCases, GoldenCbTest, ::testing::Range<size_t>(0, 7));
 
 // structural sanity independent of the vectors: uapi packet sizes and the
 // sentinel/patch machinery
@@ -232,4 +249,30 @@ TEST(CbStructural, PacketSizesAndPatching) {
     c.apply_patch(s.id, 0x1122334455667788ull);
     memcpy(&v, buf.data() + 8, 8);
     EXPECT_EQ(v, 0x1122334455667788ull);
+
+    // launch template: full §6.4 sequence with per-tensor stride + patch ids
+    ggml::gaudi::gaudi_launch_desc desc = {};
+    desc.kernel_name                      = "ggml_add_f32";
+    desc.index_space[0]                   = N_ELEM;
+    desc.n_inputs                         = 2;
+    desc.n_outputs                        = 1;
+    for (int i = 0; i < 3; i++) {
+        desc.tensors[i].dims[0]      = N_ELEM;
+        desc.tensors[i].element_size = 4;
+    }
+    const launch_cb tmpl = build_launch_cb(desc, TCL_BASE_REG, 0x380);
+    ASSERT_EQ(tmpl.n_tensors, 3u);
+    EXPECT_EQ(tmpl.kernel_addr, 3u);           // syms 0..2 = tensors, 3 = kernel
+    EXPECT_EQ(tmpl.bytes.size() % 64u, 0u);    // aligned
+    EXPECT_EQ(tmpl.patches.size(), 4u);        // 3 tensor addrs (4B) + kernel addr (8B)
+    // byte level: exactly the case-0 recipe with 0x50 tensor strides
+    builder expect;
+    expect.fence(0, 1, 1);
+    expect.tcl_descriptor(TCL_BASE_REG + 0 * TCL_TENSOR_STRIDE, desc.tensors[0], symbol{0});
+    expect.tcl_descriptor(TCL_BASE_REG + 1 * TCL_TENSOR_STRIDE, desc.tensors[1], symbol{1});
+    expect.tcl_descriptor(TCL_BASE_REG + 2 * TCL_TENSOR_STRIDE, desc.tensors[2], symbol{2});
+    expect.cp_dma(symbol{3}, 0x380);
+    expect.msg_short_sob(0x10, 1, sob_op::inc);
+    expect.align_to(64);
+    EXPECT_EQ(tmpl.bytes, expect.bytes());
 }
