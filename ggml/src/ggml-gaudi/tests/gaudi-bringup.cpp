@@ -151,14 +151,14 @@ uint32_t count_op(const ggml_gaudi_stub_journal_entry * e, uint8_t opcode) {
 
 // ① open/probe + NOP CB on the TPC queue
 int rung_smoke() {
-    const int count = hlthunk_get_device_count(HLTHUNK_DEVICE_GAUDI2);
+    const int count = hlthunk_get_device_count(HLTHUNK_DEVICE_DONT_CARE);
     printf("device count (GAUDI2): %d\n", count);
     if (count <= 0) {
         printf("[RUNG 1 FAIL] no devices\n");
         return 1;
     }
 
-    const int fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
     if (fd < 0) {
         printf("[RUNG 1 FAIL] open failed\n");
         return 1;
@@ -203,7 +203,7 @@ int rung_smoke() {
 
 // ② device-resident mini-CB loaded and executed via LOAD_AND_EXE
 int rung_load_and_exe() {
-    const int fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
     hlthunk_session s;
     if (fd < 0 || !s.attach(fd)) {
         printf("[RUNG 2 FAIL] no session\n");
@@ -268,7 +268,7 @@ int rung_load_and_exe() {
 
 // ③ candidate TCL descriptor sequence + readback instructions
 int rung_tcl_readback() {
-    const int fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
     hlthunk_session s;
     if (fd < 0 || !s.attach(fd)) {
         printf("[RUNG 3 FAIL] no session\n");
@@ -341,7 +341,7 @@ int rung_add_launch() {
 
     // device operands: device VAs are global, so a separate fd/session for
     // the operand buffers works alongside the launcher's own
-    const int       fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+    const int       fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
     hlthunk_session sess;
     if (fd < 0 || !sess.attach(fd)) {
         printf("[RUNG 4 FAIL] operand session\n");
@@ -423,7 +423,7 @@ int rung_add_launch() {
 
 // ⑤ SOB signal -> armed monitor -> dependent second CB (one CS, two chunks)
 int rung_sob_chain() {
-    const int fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
     hlthunk_session s;
     if (fd < 0 || !s.attach(fd)) {
         printf("[RUNG 5 FAIL] no session\n");

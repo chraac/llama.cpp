@@ -114,7 +114,7 @@ struct ggml_gaudi_device_info {
         }
 
         // negative returns are -errno (e.g. no device/driver) — treat as none
-        int32_t count = hlthunk_get_device_count(HLTHUNK_DEVICE_GAUDI2);
+        int32_t count = hlthunk_get_device_count(HLTHUNK_DEVICE_DONT_CARE);
         if (count > 0) {
             count = std::min(count, GGML_GAUDI_MAX_DEVICES);
         } else {
@@ -539,7 +539,7 @@ struct ggml_backend_gaudi_device_impl {
     ggml_backend_device dev;  // handed out as a non-const handle, so not const
 
     // constructor helpers (static: no members touched)
-    static int open_fd() { return hlthunk_open(HLTHUNK_DEVICE_GAUDI2, /*busid*/ nullptr); }
+    static int open_fd() { return hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, /*busid*/ nullptr); }
 
     static uint64_t read_memory_total(int fd) {
         struct hlthunk_hw_ip_info hw_ip;

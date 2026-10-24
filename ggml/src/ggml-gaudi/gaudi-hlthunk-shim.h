@@ -49,6 +49,13 @@ enum hlthunk_device_name {
     HLTHUNK_DEVICE_GAUDI2        = 5,
     HLTHUNK_DEVICE_GAUDI_HL2000M = 6,
     HLTHUNK_DEVICE_GAUDI3        = 7,
+    // gaudi2 silicon revisions (1.24.1+ thunk): a rev-B card (e.g. HL-225,
+    // PCI 1da3:1020 rev 01) reports GAUDI2B, not GAUDI2 — so enumeration and
+    // open() use DONT_CARE and gaudi2-ness is verified via hw_ip afterwards
+    HLTHUNK_DEVICE_GAUDI2B       = 8,
+    HLTHUNK_DEVICE_GAUDI2C       = 9,
+    HLTHUNK_DEVICE_GAUDI2D       = 10,
+    HLTHUNK_DEVICE_GAUDI2E       = 11,
 };
 
 #define GAUDI_HL_INFO_VERSION_MAX_LEN   128

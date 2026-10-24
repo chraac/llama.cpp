@@ -84,7 +84,7 @@ static uint64_t hlthunk_stub_bump(uint64_t size) {
 // --- device lifecycle -------------------------------------------------------
 
 int hlthunk_get_device_count(enum hlthunk_device_name device_name) {
-    return device_name == HLTHUNK_DEVICE_GAUDI2 ? 1 : 0;
+    return (device_name == HLTHUNK_DEVICE_GAUDI2 || device_name == HLTHUNK_DEVICE_DONT_CARE) ? 1 : 0;
 }
 
 int hlthunk_open(enum hlthunk_device_name device_name, const char * busid) {

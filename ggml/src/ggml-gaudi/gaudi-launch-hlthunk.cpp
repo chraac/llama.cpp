@@ -49,7 +49,7 @@ static constexpr uint32_t GAUDI_TCL_BASE_REG = 0xF00;
 class hlthunk_launcher final : public launcher {
   public:
     hlthunk_launcher() {
-        fd_ = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, /*busid*/ nullptr);
+        fd_ = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, /*busid*/ nullptr);
         if (fd_ < 0 || !session_.attach(fd_)) {
             GGML_LOG_ERROR("ggml-gaudi: hlthunk launcher: no usable device (fd=%d)\n", fd_);
             if (fd_ >= 0) {
