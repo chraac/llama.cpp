@@ -172,14 +172,17 @@ static const gaudi_hlthunk_state & gaudi_hlthunk_state_get() {
         // candidate paths in priority order: the CI stub, an explicit
         // override, then the plain SONAMEs (the builder image installs
         // libhl-thunk.so with a libhlthunk.so symlink)
+        // NB: env vars set-but-empty are ignored — dlopen("") returns the
+        // main program's own handle, which would (before the wrappers went
+        // hidden) resolve every pfn to our own wrappers = infinite recursion
         std::string candidates[4];
         int         ncandidates = 0;
 
-        if (const char * fake = getenv("GGML_GAUDI_FAKE")) {
+        if (const char * fake = getenv("GGML_GAUDI_FAKE"); fake != nullptr && *fake != '\0') {
             candidates[ncandidates++] = fake;
             s.is_stub                 = true;
         }
-        if (const char * lib = getenv("GGML_GAUDI_LIBRARY")) {
+        if (const char * lib = getenv("GGML_GAUDI_LIBRARY"); lib != nullptr && *lib != '\0') {
             candidates[ncandidates++] = lib;
         }
         candidates[ncandidates++] = "libhlthunk.so";

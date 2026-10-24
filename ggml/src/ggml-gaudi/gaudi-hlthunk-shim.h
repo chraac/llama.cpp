@@ -140,36 +140,51 @@ static_assert(sizeof(hl_cs_chunk) == 24, "hl_cs_chunk drifted from the pinned UA
 static_assert(sizeof(hlthunk_cs_in) == 32, "hlthunk_cs_in drifted from the pin (64-bit)");
 static_assert(sizeof(hlthunk_cs_out) == 16, "hlthunk_cs_out drifted from the pin (64-bit)");
 
+// The hlthunk_* wrappers below are INTERNAL to the consuming module (backend
+// library / tests): hidden visibility on the consumer side so they can never
+// interpose the real library's own exported symbols through the PLT — the
+// first real-lib run segfaulted with infinite interposition recursion
+// (our wrapper -> lib call -> interposed back to our wrapper) before this.
+// The CI stub is the ONE module that must export them (the shim dlsym's it),
+// so it builds with GAUDI_HLTHUNK_STUB_BUILD for default visibility.
+#if defined(GAUDI_HLTHUNK_STUB_BUILD)
+#    define GAUDI_HLTHUNK_API __attribute__((visibility("default")))
+#elif defined(__GNUC__)
+#    define GAUDI_HLTHUNK_API __attribute__((visibility("hidden")))
+#else
+#    define GAUDI_HLTHUNK_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 // device lifecycle
-int      hlthunk_open(enum hlthunk_device_name device_name, const char * busid);
-int      hlthunk_close(int fd);
-int      hlthunk_get_device_count(enum hlthunk_device_name device_name);
-uint32_t hlthunk_get_device_id_from_fd(int fd);
-int      hlthunk_get_hw_ip_info(int fd, struct hlthunk_hw_ip_info * hw_ip);
+GAUDI_HLTHUNK_API int      hlthunk_open(enum hlthunk_device_name device_name, const char * busid);
+GAUDI_HLTHUNK_API int      hlthunk_close(int fd);
+GAUDI_HLTHUNK_API int      hlthunk_get_device_count(enum hlthunk_device_name device_name);
+GAUDI_HLTHUNK_API uint32_t hlthunk_get_device_id_from_fd(int fd);
+GAUDI_HLTHUNK_API int      hlthunk_get_hw_ip_info(int fd, struct hlthunk_hw_ip_info * hw_ip);
 
 // memory: alloc returns an opaque handle, map turns it into a device VA
-uint64_t hlthunk_device_memory_alloc(int fd, uint64_t size, uint64_t page_size, bool contiguous, bool shared);
-int      hlthunk_device_memory_free(int fd, uint64_t handle);
-uint64_t hlthunk_device_memory_map(int fd, uint64_t handle, uint64_t hint_addr);
-uint64_t hlthunk_host_memory_map(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size);
-int      hlthunk_memory_unmap(int fd, uint64_t device_virt_addr);
+GAUDI_HLTHUNK_API uint64_t hlthunk_device_memory_alloc(int fd, uint64_t size, uint64_t page_size, bool contiguous, bool shared);
+GAUDI_HLTHUNK_API int      hlthunk_device_memory_free(int fd, uint64_t handle);
+GAUDI_HLTHUNK_API uint64_t hlthunk_device_memory_map(int fd, uint64_t handle, uint64_t hint_addr);
+GAUDI_HLTHUNK_API uint64_t hlthunk_host_memory_map(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size);
+GAUDI_HLTHUNK_API int      hlthunk_memory_unmap(int fd, uint64_t device_virt_addr);
 
 // command buffers + submission (hlthunk.h @ 2a06732 — see docs/h3-oracle-notes.md §1)
-int      hlthunk_request_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle);
-int      hlthunk_request_mapped_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle);
-int      hlthunk_destroy_command_buffer(int fd, uint64_t cb_handle);
-int      hlthunk_get_mapped_cb_device_va_by_handle(int fd, uint64_t cb_handle, uint64_t * device_va);
-int      hlthunk_command_submission(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out);
-int      hlthunk_command_submission_timeout(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out,
+GAUDI_HLTHUNK_API int      hlthunk_request_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle);
+GAUDI_HLTHUNK_API int      hlthunk_request_mapped_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle);
+GAUDI_HLTHUNK_API int      hlthunk_destroy_command_buffer(int fd, uint64_t cb_handle);
+GAUDI_HLTHUNK_API int      hlthunk_get_mapped_cb_device_va_by_handle(int fd, uint64_t cb_handle, uint64_t * device_va);
+GAUDI_HLTHUNK_API int      hlthunk_command_submission(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out);
+GAUDI_HLTHUNK_API int      hlthunk_command_submission_timeout(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out,
                                             uint32_t timeout_sec);
-int      hlthunk_wait_for_cs(int fd, uint64_t seq, uint64_t timeout_us, uint32_t * status);
-uint64_t hlthunk_host_memory_map_flags(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size,
+GAUDI_HLTHUNK_API int      hlthunk_wait_for_cs(int fd, uint64_t seq, uint64_t timeout_us, uint32_t * status);
+GAUDI_HLTHUNK_API uint64_t hlthunk_host_memory_map_flags(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size,
                                        uint32_t flags);
-char *   hlthunk_get_version(void);
+GAUDI_HLTHUNK_API char *   hlthunk_get_version(void);
 
 #ifdef __cplusplus
 }

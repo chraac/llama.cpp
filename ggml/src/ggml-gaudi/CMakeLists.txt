@@ -34,6 +34,7 @@ ggml_add_backend_library(${TARGET_NAME}
 option(GGML_GAUDI_STUB "ggml-gaudi: build the hlthunk test stub library" ON)
 if (GGML_GAUDI_STUB AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_library(ggml-gaudi-stub MODULE test_stubs/hlthunk_stub.cpp)
+    target_compile_definitions(ggml-gaudi-stub PRIVATE GAUDI_HLTHUNK_STUB_BUILD)  # export the C ABI (consumers hide it)
     set_target_properties(ggml-gaudi-stub PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})  # beside libggml-gaudi, staged by the same globs
 endif()
