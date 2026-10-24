@@ -1,0 +1,546 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// gaudi-bringup.cpp — the H3b card bring-up ladder as one executable (plan
+// §H3b): each rung is a subcommand printing machine-greppable
+// "[RUNG n PASS/FAIL]" lines, nonzero exit on failure. The same subcommands
+// run against the CI stub (GGML_GAUDI_FAKE) where they validate structure
+// only — the stub deliberately does not model the QMAN/TPC engines, so TPC
+// rungs assert the journaled packet sequences instead of device state.
+//
+// Rungs (docs/h3-oracle-notes.md §9):
+//   smoke        (1) hlthunk open/count/hw_ip/version + NOP CB on the TPC qid
+//   load_and_exe (2) device-resident mini-CB, LOAD_AND_EXE + fence (+debugfs)
+//   tcl_readback (3) candidate TCL descriptor sequence (+debugfs compare)
+//   add_launch   (4) full add_f32: ELF upload + operands + CP_DMA launch +
+//                      d2h + CPU compare   <- exit criteria minus wiring
+//   sob_chain    (5) SOB signal -> armed monitor -> dependent CB
+//   full             all of the above in order
+//
+// Usage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--dump]
+//                      [--stub <libggml-gaudi-stub.so>]
+// Card runbook: see --help; debugfs readbacks (rungs 2-3) need root.
+
+#include "../gaudi-hlthunk-session.h"
+#include "../gaudi-kernel-loader.h"
+#include "../gaudi-launch.h"
+
+#include "../gaudi-cb.h"
+#include "../gaudi-hlthunk-shim.h"
+#include "../test_stubs/hlthunk_stub_journal.h"
+#include "../vendor/gaudi2_packets.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace ggml::gaudi;
+using namespace ggml::gaudi::cb;
+
+namespace {
+
+uint64_t g_timeout_us = 5ull * 1000 * 1000;
+uint32_t g_qid_override = 0;
+bool     g_dump         = false;
+
+// ---- stub journal (null when running against the real library) -------------
+
+struct journal_api {
+    decltype(&ggml_gaudi_stub_journal_count) count = nullptr;
+    decltype(&ggml_gaudi_stub_journal_get)   get   = nullptr;
+    decltype(&ggml_gaudi_stub_journal_reset) reset = nullptr;
+};
+
+journal_api journal() {
+    journal_api j;
+    if (!gaudi_hlthunk_is_stub()) {
+        return j;
+    }
+    void * h = dlopen(gaudi_hlthunk_loaded_path(), RTLD_NOLOAD | RTLD_NOW);
+    if (h == nullptr) {
+        return j;
+    }
+    j.count = (decltype(j.count)) dlsym(h, "ggml_gaudi_stub_journal_count");
+    j.get   = (decltype(j.get)) dlsym(h, "ggml_gaudi_stub_journal_get");
+    j.reset = (decltype(j.reset)) dlsym(h, "ggml_gaudi_stub_journal_reset");
+    return j;
+}
+
+bool on_stub() {
+    return gaudi_hlthunk_is_stub();
+}
+
+// ---- helpers ----------------------------------------------------------------
+
+void dump_cb(const char * tag, const void * data, size_t size) {
+    if (!g_dump) {
+        return;
+    }
+    printf("%s (%zu bytes):\n", tag, size);
+    const uint8_t * p = (const uint8_t *) data;
+    for (size_t i = 0; i < size; i += 16) {
+        printf("  %04zx:", i);
+        for (size_t k = 0; k < 16 && i + k < size; k++) {
+            printf(" %02x", p[i + k]);
+        }
+        printf("\n");
+    }
+}
+
+// one CS with N chunks (multi-chunk submission is the rung-5 shape)
+bool submit_chunks(hlthunk_session & s, hlthunk_session::cb_buffer * cbs, const uint32_t * payloads,
+                   const uint32_t * qids, uint32_t n) {
+    std::vector<hl_cs_chunk> chunks(n);
+    for (uint32_t i = 0; i < n; i++) {
+        chunks[i].cb_handle      = cbs[i].device_va;
+        chunks[i].queue_index    = g_qid_override ? g_qid_override : qids[i];
+        chunks[i].cb_size        = payloads[i];
+        chunks[i].cs_chunk_flags = GAUDI_HL_CS_CHUNK_FLAGS_USER_ALLOC_CB;
+    }
+    hlthunk_cs_in  in{};
+    hlthunk_cs_out out{};
+    in.chunks_execute     = chunks.data();
+    in.num_chunks_execute = n;
+    return hlthunk_command_submission(s.fd(), &in, &out) == 0 && out.seq != 0 &&
+           s.wait(out.seq, g_timeout_us);
+}
+
+bool submit_one(hlthunk_session & s, hlthunk_session::cb_buffer & cb, uint32_t payload, uint32_t qid) {
+    return submit_chunks(s, &cb, &payload, &qid, 1);
+}
+
+uint32_t count_op(const ggml_gaudi_stub_journal_entry * e, uint8_t opcode) {
+    if (e == nullptr) {
+        return 0;
+    }
+    const uint32_t n = e->num_packets < GGML_GAUDI_STUB_JOURNAL_MAX_PACKETS ? e->num_packets :
+                                                                                 GGML_GAUDI_STUB_JOURNAL_MAX_PACKETS;
+    uint32_t c = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (e->opcodes[i] == opcode) {
+            c++;
+        }
+    }
+    return c;
+}
+
+// ---- rungs -------------------------------------------------------------------
+
+// ① open/probe + NOP CB on the TPC queue
+int rung_smoke() {
+    const int count = hlthunk_get_device_count(HLTHUNK_DEVICE_GAUDI2);
+    printf("device count (GAUDI2): %d\n", count);
+    if (count <= 0) {
+        printf("[RUNG 1 FAIL] no devices\n");
+        return 1;
+    }
+
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+    if (fd < 0) {
+        printf("[RUNG 1 FAIL] open failed\n");
+        return 1;
+    }
+
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[RUNG 1 FAIL] session attach failed\n");
+        return 1;
+    }
+
+    hlthunk_hw_ip_info hw = s.hw_ip();
+    printf("card: %s  dram: %llu MB  tpcs: %llu  pdma_user_ch: %llx\n", hw.card_name,
+           (unsigned long long) (hw.dram_size >> 20), (unsigned long long) hw.tpc_enabled_mask_ext,
+           (unsigned long long) hw.pdma_user_owned_ch_mask);
+    printf("hlthunk version: %s (expected train %s)\n", gaudi_hlthunk_version(), GAUDI_HLTHUNK_EXPECTED_TRAIN);
+    if (!gaudi_hlthunk_version_check()) {
+        printf("WARN: version-train mismatch (GGML_GAUDI_STRICT_VERSION=1 makes this fatal)\n");
+    }
+
+    cb::builder b;
+    b.nop();
+    b.fence(0, 1, 1);
+
+    hlthunk_session::cb_buffer cb;
+    if (!s.alloc_cb(cb, b.bytes().size())) {
+        printf("[RUNG 1 FAIL] CB alloc\n");
+        return 1;
+    }
+    memcpy(cb.host, b.bytes().data(), b.bytes().size());
+    dump_cb("rung-1 NOP CB", cb.host, b.bytes().size());
+
+    const bool ok = submit_one(s, cb, (uint32_t) b.bytes().size(), s.launch_qid());
+    s.free_cb(cb);
+    if (!ok) {
+        printf("[RUNG 1 FAIL] NOP CB submit/wait\n");
+        return 1;
+    }
+    printf("[RUNG 1 PASS] open + hw_ip + NOP CB on qid %u\n", s.launch_qid());
+    return 0;
+}
+
+// ② device-resident mini-CB loaded and executed via LOAD_AND_EXE
+int rung_load_and_exe() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+    hlthunk_session s;
+    if (fd < 0 || !s.attach(fd)) {
+        printf("[RUNG 2 FAIL] no session\n");
+        return 1;
+    }
+
+    // mini-CB: a WREG32 of a known constant to the TCL-window base (the
+    // debugfs readback target; adjust once rung 3 pins the window)
+    static constexpr uint32_t SCRATCH_REG  = 0xF00;
+    static constexpr uint32_t SCRATCH_VAL  = 0xCAFEBABE;
+
+    cb::builder mini;
+    mini.wreg32(SCRATCH_REG, SCRATCH_VAL);
+    mini.fence(0, 1, 1);
+
+    // mini-CB storage: device DRAM (uploaded via the copy channel)
+    const uint64_t handle = hlthunk_device_memory_alloc(fd, mini.bytes().size(), 0, true, false);
+    const uint64_t dev    = handle != 0 ? hlthunk_device_memory_map(fd, handle, 0) : 0;
+    if (dev == 0 || !s.copy_h2d(dev, mini.bytes().data(), mini.bytes().size())) {
+        printf("[RUNG 2 FAIL] mini-CB upload\n");
+        return 1;
+    }
+    dump_cb("rung-2 mini-CB", mini.bytes().data(), mini.bytes().size());
+
+    // main CB: LOAD_AND_EXE(dev, load=1, exe=1, dst=1) + fence
+    cb::builder main_b;
+    main_b.load_and_exe(dev, /*load*/ true, /*exe*/ true, /*dst*/ true);
+    main_b.fence(0, 1, 1);
+
+    hlthunk_session::cb_buffer cb;
+    if (!s.alloc_cb(cb, main_b.bytes().size())) {
+        printf("[RUNG 2 FAIL] CB alloc\n");
+        return 1;
+    }
+    memcpy(cb.host, main_b.bytes().data(), main_b.bytes().size());
+    dump_cb("rung-2 main CB", cb.host, main_b.bytes().size());
+
+    const journal_api j  = journal();
+    const bool        ok = submit_one(s, cb, (uint32_t) main_b.bytes().size(), s.launch_qid());
+    s.free_cb(cb);
+    if (!ok) {
+        printf("[RUNG 2 FAIL] LOAD_AND_EXE submit/wait\n");
+        return 1;
+    }
+
+    if (on_stub()) {
+        const ggml_gaudi_stub_journal_entry * e = j.get(j.count() - 1);
+        if (e == nullptr || count_op(e, PACKET_LOAD_AND_EXE) != 1) {
+            printf("[RUNG 2 FAIL] stub: LOAD_AND_EXE not journaled\n");
+            return 1;
+        }
+        printf("[RUNG 2 PASS] (stub: structure only — no TPC model)\n");
+        return 0;
+    }
+
+    // card: verify the scratch write via debugfs (root); print the target
+    printf("[RUNG 2 PASS] LOAD_AND_EXE submitted (verify: debugfs read of the scratch reg — run as root:\n");
+    printf("  cat /sys/kernel/debug/habanalabs/accel0/<tpc cfg dump> and look for 0x%08x @ 0x%x)\n", SCRATCH_VAL,
+           SCRATCH_REG);
+    return 0;
+}
+
+// ③ candidate TCL descriptor sequence + readback instructions
+int rung_tcl_readback() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+    hlthunk_session s;
+    if (fd < 0 || !s.attach(fd)) {
+        printf("[RUNG 3 FAIL] no session\n");
+        return 1;
+    }
+
+    gaudi_launch_desc d = {};
+    d.kernel_name        = "ggml_add_f32";
+    d.n_inputs           = 2;
+    d.n_outputs          = 1;
+    for (int i = 0; i < 3; i++) {
+        d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+        d.tensors[i].dims[0]      = 64;
+        d.tensors[i].element_size = 4;
+    }
+
+    // the candidate sequence: the launch template's TCL section, alone
+    const cb::launch_cb tmpl  = cb::build_launch_cb(d, 0xF00, 0x1000);
+    const size_t        tcl_len = tmpl.bytes.size();  // whole CB (fence..align)
+
+    hlthunk_session::cb_buffer cb;
+    if (!s.alloc_cb(cb, tcl_len)) {
+        printf("[RUNG 3 FAIL] CB alloc\n");
+        return 1;
+    }
+    memcpy(cb.host, tmpl.bytes.data(), tcl_len);
+    dump_cb("rung-3 TCL candidate CB", cb.host, tcl_len);
+
+    const journal_api j = journal();
+    const bool ok = submit_one(s, cb, (uint32_t) tcl_len, s.launch_qid());
+    s.free_cb(cb);
+    if (!ok) {
+        printf("[RUNG 3 FAIL] TCL CB submit/wait\n");
+        return 1;
+    }
+
+    if (on_stub()) {
+        const ggml_gaudi_stub_journal_entry * e = j.get(j.count() - 1);
+        if (e == nullptr || count_op(e, PACKET_WREG_BULK) < 3) {
+            printf("[RUNG 3 FAIL] stub: TCL writes not journaled\n");
+            return 1;
+        }
+        printf("[RUNG 3 PASS] (stub: structure only, NO hardware evidence)\n");
+        return 0;
+    }
+
+    printf("[RUNG 3 PASS-seq] submitted — now compare vs hardware (root):\n");
+    printf("  EML KERNEL_TENSOR blocks (docs/h3-oracle-notes.md §6): per-tensor 20 words, stride 0x50\n");
+    printf("  expected dims/element_size/base words per the dumped CB above; regen goldens with\n");
+    printf("  GAUDI_CB_GOLDEN_REGEN=1 once the layout matches\n");
+    return 0;
+}
+
+// ④ full add_f32 through the real launcher: exit criteria minus the wiring
+int rung_add_launch() {
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    if (l == nullptr) {
+        printf("[RUNG 4 FAIL] no hlthunk launcher\n");
+        return 1;
+    }
+
+    // operands on the device: a+b via ggml_add_f32
+    static constexpr uint32_t N = 64;
+    float a[N], b[N], ref[N];
+    for (uint32_t i = 0; i < N; i++) {
+        a[i]   = (float) i * 0.5f;
+        b[i]   = (float) (N - i) * 0.25f;
+        ref[i] = a[i] + b[i];
+    }
+
+    // device operands: device VAs are global, so a separate fd/session for
+    // the operand buffers works alongside the launcher's own
+    const int       fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+    hlthunk_session sess;
+    if (fd < 0 || !sess.attach(fd)) {
+        printf("[RUNG 4 FAIL] operand session\n");
+        return 1;
+    }
+
+    const uint64_t in_h  = hlthunk_device_memory_alloc(fd, sizeof(a) * 3, 0, true, false);
+    const uint64_t in_va = in_h != 0 ? hlthunk_device_memory_map(fd, in_h, 0) : 0;
+    if (in_va == 0) {
+        printf("[RUNG 4 FAIL] operand alloc\n");
+        return 1;
+    }
+    const uint64_t a_va = in_va;
+    const uint64_t b_va = in_va + sizeof(a);
+    const uint64_t y_va = in_va + sizeof(a) * 2;
+
+    if (!sess.copy_h2d(a_va, a, sizeof(a)) || !sess.copy_h2d(b_va, b, sizeof(b))) {
+        printf("[RUNG 4 FAIL] operand upload\n");
+        return 1;
+    }
+
+    gaudi_launch_desc d = {};
+    d.kernel_name        = "ggml_add_f32";
+    d.index_space[0]     = N;
+    d.n_inputs           = 2;
+    d.n_outputs          = 1;
+    d.tensors[0]         = { a_va, { N, 0, 0, 0, 0 }, 4 };
+    d.tensors[1]         = { b_va, { N, 0, 0, 0, 0 }, 4 };
+    d.tensors[2]         = { y_va, { N, 0, 0, 0, 0 }, 4 };
+
+    const journal_api j  = journal();
+    const uint32_t    j0 = j.count ? j.count() : 0;
+    if (l->launch(d) != 0) {
+        printf("[RUNG 4 FAIL] launch\n");
+        return 1;
+    }
+
+    if (on_stub()) {
+        // the stub cannot execute the TPC: structural PASS only
+        bool saw_upload = false, saw_launch = false;
+        for (uint32_t i = j0; i < j.count(); i++) {
+            const ggml_gaudi_stub_journal_entry * e = j.get(i);
+            if (e != nullptr && e->opcodes[0] == PACKET_LIN_DMA && e->lin_dma_size >= 512) {
+                saw_upload = true;
+            }
+            if (e != nullptr && count_op(e, PACKET_CP_DMA) >= 1) {
+                saw_launch = true;
+            }
+        }
+        if (!saw_upload || !saw_launch) {
+            printf("[RUNG 4 FAIL] stub: upload/launch not journaled\n");
+            return 1;
+        }
+        printf("[RUNG 4 PASS] (stub: structure only — numeric ADD is card-only)\n");
+        return 0;
+    }
+
+    float y[N] = {};
+    if (!sess.copy_d2h(y, y_va, sizeof(y))) {
+        printf("[RUNG 4 FAIL] result download\n");
+        return 1;
+    }
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < N; i++) {
+        if (y[i] != ref[i]) {
+            if (bad < 4) {
+                printf("  y[%u]=%f ref=%f\n", i, (double) y[i], (double) ref[i]);
+            }
+            bad++;
+        }
+    }
+    if (bad != 0) {
+        printf("[RUNG 4 FAIL] %u/%u mismatches\n", bad, N);
+        return 1;
+    }
+    printf("[RUNG 4 PASS] add_f32 on device, %u/%u exact\n", N - bad, N);
+    return 0;
+}
+
+// ⑤ SOB signal -> armed monitor -> dependent second CB (one CS, two chunks)
+int rung_sob_chain() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
+    hlthunk_session s;
+    if (fd < 0 || !s.attach(fd)) {
+        printf("[RUNG 5 FAIL] no session\n");
+        return 1;
+    }
+
+    // CB1 (TPC qid): arm monitor on SOB group 3, inc SOB 0x10, fence
+    // CB2 (TPC qid): SOB set + fence — submitted in the SAME CS so the
+    // queue order + monitor arming is exercised end to end
+    cb::builder b1;
+    b1.msg_short_monitor_arm(0x20, /*sync_group*/ 3, /*mask*/ 0xFF, /*threshold*/ 1);
+    b1.msg_short_sob(0x10, 1, sob_op::inc);
+    b1.fence(0, 1, 1);
+
+    cb::builder b2;
+    b2.msg_short_sob(0x10, 0, sob_op::set);
+    b2.fence(0, 1, 1);
+
+    hlthunk_session::cb_buffer cbs[2];
+    const uint32_t payloads[2] = { (uint32_t) b1.bytes().size(), (uint32_t) b2.bytes().size() };
+    if (!s.alloc_cb(cbs[0], payloads[0]) || !s.alloc_cb(cbs[1], payloads[1])) {
+        printf("[RUNG 5 FAIL] CB alloc\n");
+        return 1;
+    }
+    memcpy(cbs[0].host, b1.bytes().data(), payloads[0]);
+    memcpy(cbs[1].host, b2.bytes().data(), payloads[1]);
+    dump_cb("rung-5 CB1", cbs[0].host, payloads[0]);
+    dump_cb("rung-5 CB2", cbs[1].host, payloads[1]);
+
+    const uint32_t qids[2] = { s.launch_qid(), s.launch_qid() };
+    const journal_api j     = journal();
+    const uint32_t    j0    = j.count ? j.count() : 0;
+    const bool ok = submit_chunks(s, cbs, payloads, qids, 2);
+    s.free_cb(cbs[0]);
+    s.free_cb(cbs[1]);
+    if (!ok) {
+        printf("[RUNG 5 FAIL] chain submit/wait\n");
+        return 1;
+    }
+
+    if (on_stub()) {
+        if (j.count() - j0 != 2) {
+            printf("[RUNG 5 FAIL] stub: expected 2 journaled CBs\n");
+            return 1;
+        }
+        printf("[RUNG 5 PASS] (stub: structure only)\n");
+        return 0;
+    }
+    printf("[RUNG 5 PASS] SOB/monitor chain completed\n");
+    return 0;
+}
+
+void usage() {
+    printf("gaudi-bringup — H3 card bring-up ladder (one rung per invocation)\n"
+           "usage: gaudi-bringup <smoke|load_and_exe|tcl_readback|add_launch|sob_chain|full>\n"
+           "                    [--timeout-us N] [--qid N] [--dump] [--stub <path>]\n"
+           "\n"
+           "Card runbook (remote host, via run_device.sh -- ./gaudi-bringup <rung>):\n"
+           "  0. host: habanalabs DKMS 1.24.x loaded, hl-smi shows the card, /dev/accel/* present\n"
+           "  1. smoke        — first thing after boot; no root needed\n"
+           "  2. load_and_exe — root for the debugfs readback (or run bare with sudo)\n"
+           "  3. tcl_readback — root; fixes the TCL layout (then regen CB goldens)\n"
+           "  4. add_launch   — the H3 exit criteria minus the launcher wiring\n"
+           "  5. sob_chain    — multi-chunk CS + sync objects\n"
+           "  6. GGML_GAUDI_LAUNCH=hlthunk test-backend-ops -b GAUDI0 -o ADD  (B6)\n"
+           "\n"
+           "Stub mode (CI): set GGML_GAUDI_FAKE=<stub.so> (or --stub <path>) and\n"
+           "GGML_GAUDI_KERNEL_PATH=<kernels dir>; rungs validate journal structure.\n");
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    if (argc < 2) {
+        usage();
+        return 2;
+    }
+    std::string rung = argv[1];
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--timeout-us") == 0 && i + 1 < argc) {
+            g_timeout_us = strtoull(argv[++i], nullptr, 0);
+        } else if (strcmp(argv[i], "--qid") == 0 && i + 1 < argc) {
+            g_qid_override = (uint32_t) strtoul(argv[++i], nullptr, 0);
+        } else if (strcmp(argv[i], "--dump") == 0) {
+            g_dump = true;
+        } else if (strcmp(argv[i], "--stub") == 0 && i + 1 < argc) {
+            setenv("GGML_GAUDI_FAKE", argv[++i], 1);
+        } else {
+            usage();
+            return 2;
+        }
+    }
+
+    // load the library before any rung touches it (env is set above)
+    if (!gaudi_hlthunk_load()) {
+        printf("FAIL: no hlthunk library (real device host, or --stub <path>)\n");
+        return 1;
+    }
+
+    int rc = 1;
+    if (rung == "smoke") {
+        rc = rung_smoke();
+    } else if (rung == "load_and_exe") {
+        rc = rung_load_and_exe();
+    } else if (rung == "tcl_readback") {
+        rc = rung_tcl_readback();
+    } else if (rung == "add_launch") {
+        rc = rung_add_launch();
+    } else if (rung == "sob_chain") {
+        rc = rung_sob_chain();
+    } else if (rung == "full") {
+        rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
+    } else {
+        usage();
+        return 2;
+    }
+
+    printf(rc == 0 ? "gaudi-bringup: %s OK\n" : "gaudi-bringup: %s FAILED\n", rung.c_str());
+    return rc;
+}

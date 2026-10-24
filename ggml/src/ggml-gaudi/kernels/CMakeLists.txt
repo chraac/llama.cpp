@@ -97,4 +97,15 @@ if (TPC_ELF_READER_LIB)
         GAUDI_KERNEL_ELF_DIR="${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(test-gaudi-launch-hlthunk PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
     add_dependencies(test-gaudi-launch-hlthunk add_f32-elf ggml-gaudi-stub)
+
+    # H3 A7: the card bring-up ladder as one executable (rungs = subcommands,
+    # greppable [RUNG n PASS/FAIL] lines). CI runs `full` against the stub
+    # (structure-only); the card host runs the same binary via run_device.sh.
+    add_executable(gaudi-bringup ../tests/gaudi-bringup.cpp
+        ../gaudi-launch-hlthunk.cpp ../gaudi-kernel-loader.cpp ../gaudi-hlthunk-session.cpp
+        ../gaudi-cb.cpp ../gaudi-hlthunk-shim.cpp ../gaudi-launch-mock.cpp)
+    target_include_directories(gaudi-bringup PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+    target_link_libraries(gaudi-bringup PRIVATE ggml ${CMAKE_DL_LIBS})
+    add_dependencies(gaudi-bringup add_f32-elf ggml-gaudi-stub)
 endif()
