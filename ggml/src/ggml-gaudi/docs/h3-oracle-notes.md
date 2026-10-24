@@ -98,17 +98,30 @@ submits a NOP packet CB on a TPC qid and waits — the pin's own rung-① recipe
 
 `NUM_OF_PQ_PER_QMAN = 4`, `NUM_OF_TPC_PER_DCORE = 6`, 4 dcores + dcore0-tpc6 → 25 TPCs
 [specs/gaudi2/gaudi2.h:86-96]. TPC qid = `GAUDI2_QUEUE_ID_DCORE<d>_TPC_<i>_0 + stream`
-(dcore = tpc_id/6, instance = tpc_id%6; last TPC special-cases to
+(dcore = tpc_id/6, instance = tpc_id%6; the 25th TPC (linear index 24) special-cases to
 `GAUDI2_QUEUE_ID_DCORE0_TPC_6_0 + stream`) [P hlthunk_tests_gaudi2.c `gaudi2_get_tpc_qid`].
 PDMA-down ch0 = `GAUDI2_QUEUE_ID_PDMA_0_0 + stream` [P `gaudi2_get_dma_down_qid`].
 TPC discovery: `hw_ip->tpc_enabled_mask_ext` (ffs → first tpc_id).
 
-**Numeric values of the GAUDI2_QUEUE_ID_* enum are NOT in this pin's tree** (grep-verified
-absent; the checked-out tests don't even compile standalone). Source of truth to pin at A7:
-the DKMS driver source (`gaudi2P.h` in the habanalabs-dkms deb — same enum, GPL file, read
-during bring-up only) or upstream hl-thunk-open master tests header. **[B0]** record values in
-this doc when extracted; keep them as named constants in `gaudi-bringup`/session code, never
-magic numbers.
+**Values PINNED (2026-10-23):** the enum lives in the driver UAPI itself —
+`habanalabs_accel.h` @ 1.24.2-481, the same header already vendored into the builder
+image at `/usr/local/include/drm/` (the pin's own test tree references it via hlthunk.h's
+include, which is why grep in /opt/hl-thunk alone finds no definition):
+
+| constant | value |
+|---|---|
+| `GAUDI2_QUEUE_ID_PDMA_0_0` | 0 |
+| `GAUDI2_QUEUE_ID_DCORE0_EDMA_0_0` | 8 |
+| `GAUDI2_QUEUE_ID_DCORE0_TPC_0_0` | 20 |
+| `GAUDI2_QUEUE_ID_DCORE0_TPC_1_0` | 24 |
+| `GAUDI2_QUEUE_ID_DCORE0_TPC_5_0` | 40 |
+| `GAUDI2_QUEUE_ID_DCORE0_TPC_6_0` | 44 (25th TPC on dcore0) |
+| `GAUDI2_QUEUE_ID_DCORE1_TPC_0_0` | 60 (dcore stride 40) |
+| `GAUDI2_QUEUE_ID_CPU_PQ` | 260 |
+
+Coded in `gaudi-qids.h` (`gaudi2_tpc_qid`, `gaudi2_pdma_qid`) and asserted against these
+values in `tests/test-gaudi-session.cpp`. **[B0]** sanity-check one on card (rung 1 accepts
+submissions on qid 20).
 
 ## 5. Packet recipes (gaudi2 impls, pin) — cross-check for gaudi-cb emitters
 
