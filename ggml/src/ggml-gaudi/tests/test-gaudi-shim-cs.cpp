@@ -136,7 +136,7 @@ TEST_F(ShimCsTest, StubResolvesFullPfnSetAndGeometry) {
 
     const char * v = gaudi_hlthunk_version();
     ASSERT_NE(v, nullptr);
-    EXPECT_NE(strstr(v, "1.24.2"), nullptr) << "version: " << v;
+    EXPECT_NE(strstr(v, "1.24.1"), nullptr) << "version: " << v;
     EXPECT_TRUE(gaudi_hlthunk_version_check());
 }
 

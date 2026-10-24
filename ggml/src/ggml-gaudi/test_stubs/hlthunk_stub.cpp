@@ -379,7 +379,8 @@ int hlthunk_wait_for_cs(int fd, uint64_t seq, uint64_t timeout_us, uint32_t * st
 }
 
 char * hlthunk_get_version() {
-    static char version[] = "hl-thunk stub (suite 1.24.2-481)";
+    // mirrors the pinned hl-thunk-open build's self-identification
+    static char version[] = "hl-thunk stub (1.24.1-2a06732)";
     return version;
 }
 

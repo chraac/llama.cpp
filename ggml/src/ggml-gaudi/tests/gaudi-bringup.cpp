@@ -124,8 +124,23 @@ bool submit_chunks(hlthunk_session & s, hlthunk_session::cb_buffer * cbs, const 
     hlthunk_cs_out out{};
     in.chunks_execute     = chunks.data();
     in.num_chunks_execute = n;
-    return hlthunk_command_submission(s.fd(), &in, &out) == 0 && out.seq != 0 &&
-           s.wait(out.seq, g_timeout_us);
+
+    const int submit_rc = hlthunk_command_submission(s.fd(), &in, &out);
+    if (submit_rc != 0 || out.seq == 0) {
+        printf("  diag: submit rc=%d seq=%llu qid[0]=%u cb_va=0x%llx size=%u\n", submit_rc,
+               (unsigned long long) out.seq, chunks[0].queue_index, (unsigned long long) chunks[0].cb_handle,
+               chunks[0].cb_size);
+        return false;
+    }
+
+    uint32_t status = 0xFFFF;
+    const int wait_rc = hlthunk_wait_for_cs(s.fd(), out.seq, g_timeout_us, &status);
+    if (wait_rc != 0 || status != GAUDI_HL_WAIT_CS_STATUS_COMPLETED) {
+        printf("  diag: wait rc=%d seq=%llu status=%u (0=completed 1=busy 2=timedout)\n", wait_rc,
+               (unsigned long long) out.seq, status);
+        return false;
+    }
+    return true;
 }
 
 bool submit_one(hlthunk_session & s, hlthunk_session::cb_buffer & cb, uint32_t payload, uint32_t qid) {

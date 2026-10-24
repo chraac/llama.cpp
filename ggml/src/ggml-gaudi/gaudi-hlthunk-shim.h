@@ -219,8 +219,10 @@ const char * gaudi_hlthunk_loaded_path();
 // library version string from hlthunk_get_version ("" when unavailable).
 // gaudi_hlthunk_version_check() logs an error when it does not contain the
 // pinned suite train; callers make it fatal under GGML_GAUDI_STRICT_VERSION=1
-// (risk register: FW-vintage sensitivity).
-#define GAUDI_HLTHUNK_EXPECTED_TRAIN "1.24.2"
+// (risk register: FW-vintage sensitivity). NOTE: the pinned hl-thunk-open
+// build @2a06732 reports itself as "1.24.1-2a06732" (verified on the card
+// host) — the 1.24.2 suite pin applies to the tools/UAPI debs, not this lib.
+#define GAUDI_HLTHUNK_EXPECTED_TRAIN "1.24.1"
 const char * gaudi_hlthunk_version();
 bool         gaudi_hlthunk_version_check();
 
