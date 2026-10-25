@@ -55,6 +55,8 @@ constexpr uint32_t CPU_ID_MME_QMAN_ARC0   = 31;
 constexpr uint32_t CPU_ID_EDMA_QMAN_ARC0  = 33;
 constexpr uint32_t CPU_ID_PDMA_QMAN_ARC0  = 41;  // PDMA_0 channels
 constexpr uint32_t CPU_ID_PDMA_QMAN_ARC1  = 42;  // PDMA_1 channels
+constexpr uint32_t CPU_ID_ALL             = 0xFE;  // broadcast to every engine ARC
+constexpr uint32_t CPU_ID_INVALID         = 0xFF;  // no engine ARC acts
 
 // engine group types (hlthunk_tests.h dup_group_id) — the scheduler broadcasts
 // each envelope to every ARC of the group; only the cpu_id match acts on it

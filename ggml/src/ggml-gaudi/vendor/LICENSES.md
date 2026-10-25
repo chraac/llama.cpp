@@ -10,11 +10,19 @@ modification is noted in the file itself.
 | `asic_reg/gaudi2/dcore0_tpc0_cfg_regs.h` | hl-thunk-open `include/specs/gaudi2/asic_reg/` | MIT (SPDX) | `2a0673214b7ac03fefac5639b53d63fc3206ec49` |
 | `asic_reg/gaudi2/dcore0_tpc0_qm_regs.h` | hl-thunk-open `include/specs/gaudi2/asic_reg/` | MIT (SPDX) | `2a0673214b7ac03fefac5639b53d63fc3206ec49` |
 | `tpc_elf_api.hpp` | [SynapseAI_Core](https://github.com/HabanaAI/SynapseAI_Core) `external_includes/tpc_elf_api.hpp` | MIT (SPDX) | master (2026-10-22 clone) |
+| `scal/gaudi2_stream_pkts.h` | [Intel_Gaudi3_Software](https://github.com/intel/Intel_Gaudi3_Software) `qman_fw/engines-arc/include/gaudi2_arc_{host,sched,eng,common}_packets.h`, `scal/{include/scal.h,src/platform/gaudi2/scal_{rt,init}_gaudi2.cpp}`, `specs/gaudi2/asic_reg/arc_farm_arc0_*_regs.h` | MIT (`COPYING.MIT` at the repo root; the `qman_fw` headers carry SPDX-MIT tags) | local tree, 2026-10-25 |
 
 Local modifications:
 
 - `gaudi2_packets.h` — off-Linux `__u*` typedef stand-ins replacing
   `<linux/types.h>` (comment in place); no layout change.
+- `scal/gaudi2_stream_pkts.h` — **not verbatim**: a dword-explicit
+  re-expression of the packet/register layouts (same approach as
+  `../gaudi-arc-cmds.h`) so there is no bitfield or packing UB and the golden
+  tests can pin bytes. Each constant names the source file it came from in the
+  header comment; `docs/h3-oracle-notes.md` §13 has the field-by-field
+  evidence. `CPU_ID_*` deliberately stay in `../gaudi-arc-cmds.h` so a CPU id
+  can never mean two things.
 
 Notably **not** vendored (deliberate, 2026-10-22): `gc_interface.h` and
 `tpc_kernel_lib_interface.h`. The copies shipped in the habanatools

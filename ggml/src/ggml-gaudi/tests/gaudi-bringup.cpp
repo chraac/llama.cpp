@@ -46,7 +46,9 @@
 #include "../gaudi-sched-arc.h"
 
 #include "../gaudi-cb.h"
+#include "../gaudi-ecb-list.h"
 #include "../gaudi-hlthunk-shim.h"
+#include "../gaudi-scal-stream.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
 #include "../vendor/gaudi2_packets.h"
 
@@ -604,10 +606,115 @@ int rung_arc_queue() {
 }
 
 
+// ⓖ scal_stream — ladder steps (a) heartbeat + (b) NOP consumption of the
+// scal-ccb transport (plan §H3c.3), one invocation per phase so a hang costs
+// one driver reload. Everything except map/register failure is reported as
+// INFO/WARN: the production FW's answers are the data we are here to collect.
+int rung_scal_stream() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    if (fd < 0) {
+        printf("[SCAL FAIL] open\n");
+        return 1;
+    }
+
+    std::string   err;
+    scal_stream * ss = scal_stream::acquire(fd, &err);
+    if (ss == nullptr) {
+        printf("[SCAL FAIL] acquire: %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    printf("[SCAL INFO] ring va=0x%llx core=0x%08x size=%u, ecb area core=0x%08x\n",
+           (unsigned long long) ss->ring_dev_va(), ss->ring_core_addr(), ss->ring_size(),
+           ss->ecb_area_core_addr());
+
+    auto dump_regs = [&](const char * tag) {
+        ss->refresh_fw();
+        const scal_fw_state & f = ss->fw();
+        printf("%s: canary=0x%08x hb=%u sched_type=%u so_set=%u assert=0x%x exc=0x%x ckpt=%u\n", tag,
+               f.canary, f.heartbeat, f.sched_type, f.last_so_set_alloc_start_id, f.assert_code, f.exception_code,
+               f.checkpoint_index);
+    };
+    auto dump_ccbs = [&](const char * tag) {
+        ss->refresh_fw();
+        printf("%s ccb:", tag);
+        for (uint32_t i = 0; i < SCHED_ARC_MAX_STREAMS; i++) {
+            if (ss->fw().ccb_size[i] != 0) {
+                printf(" [%u]=0x%08x/%u", i, ss->fw().ccb_addr[i], ss->fw().ccb_size[i]);
+            }
+        }
+        printf("\n");
+    };
+
+    // (a) aliveness: a free-running heartbeat that does not move means these
+    // DCCM offsets do not hold the production scheduler registers
+    dump_regs("a. snapshot");
+    dump_ccbs("a. snapshot");
+    if (on_stub()) {
+        // the stub's scheduler only runs inside ggml_gaudi_stub_scal_step()
+        printf("[SCAL INFO] (a) heartbeat idle (stub FW runs only when stepped)\n");
+    } else {
+        const bool alive = ss->fw_alive(500);
+        printf("[SCAL %s] (a) heartbeat %s\n", alive ? "INFO" : "WARN", alive ? "moving" : "FROZEN");
+    }
+
+    // (b) register a fresh 64 KB ring in ccb[31] and ring one NOP through the
+    // PI doorbell; on the stub the Tier-3 scheduler then consumes it
+    if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &err)) {
+        printf("[SCAL FAIL] (b) register_ring: %s\n", err.c_str());
+        scal_stream::release(fd);
+        hlthunk_close(fd);
+        return 1;
+    }
+    dump_regs("b. after-reg");
+    dump_ccbs("b. after-reg");
+
+    const uint32_t nop_pkt[1] = { sched_nop_word(0) };
+    if (!ss->submit_packet(nop_pkt, sizeof(nop_pkt), &err)) {
+        printf("[SCAL FAIL] (b) submit NOP: %s\n", err.c_str());
+        scal_stream::release(fd);
+        hlthunk_close(fd);
+        return 1;
+    }
+    printf("[SCAL INFO] (b) PI %u rung on stream %u\n", ss->pi(), ss->stream_id());
+
+    bool consumed_ok = true;
+    if (on_stub()) {
+        // the stub's scheduler runs only when asked: step it here
+        void * h    = dlopen(gaudi_hlthunk_loaded_path(), RTLD_NOLOAD | RTLD_NOW);
+        auto   step = h != nullptr ? (uint32_t (*)(int)) dlsym(h, "ggml_gaudi_stub_scal_step") : nullptr;
+        auto   ci   = h != nullptr ? (uint32_t (*)(int, uint32_t)) dlsym(h, "ggml_gaudi_stub_scal_ci") : nullptr;
+        if (step == nullptr) {
+            printf("[SCAL FAIL] (b) stub has no scal emulator\n");
+            consumed_ok = false;
+        } else {
+            const uint32_t consumed = step(fd);
+            const uint32_t at       = ci != nullptr ? ci(fd, ss->stream_id()) : 0;
+            consumed_ok             = consumed == 1;
+            printf("[SCAL %s] (b) scheduler consumed %u command(s), ci=%u (expected 1, ci=%u)\n",
+                   consumed_ok ? "PASS" : "FAIL", consumed, at, ss->pi());
+        }
+    } else {
+        usleep(200 * 1000);  // give the FW time to pick the ring up
+    }
+
+    dump_regs("b. after-nop");
+    dump_ccbs("b. after-nop");
+    if (g_dump) {
+        dump_cb("ring head", ss->ring(), 64);
+    }
+
+    scal_stream::release(fd);
+    hlthunk_close(fd);
+    printf("[SCAL INFO] triage: FROZEN hb -> wrong FW/offsets (check sched_type); PI accepted but no movement "
+           "-> PI units or the canary (GAUDI_SCAL_CANARY=1); assert/exception -> recipe base or group/cpu\n");
+    return consumed_ok ? 0 : 1;
+}
+
 void usage() {
     printf("gaudi-bringup — H3 card bring-up ladder (one rung per invocation)\n"
-           "usage: gaudi-bringup <smoke|load_and_exe|tcl_readback|add_launch|sob_chain|full>\n"
-           "                    [--timeout-us N] [--qid N] [--submit sched|legacy] [--dump]\n"
+           "usage: gaudi-bringup <smoke|load_and_exe|tcl_readback|add_launch|sob_chain|arc_queue|scal_stream|full>\n"
+           "                    [--timeout-us N] [--qid N] [--submit sched|legacy|stream] [--dump]\n"
            "                    [--stub <path>]\n"
            "\n"
            "Card runbook (remote host, via run_device.sh -- ./gaudi-bringup <rung>):\n"
@@ -618,7 +725,9 @@ void usage() {
            "  3. tcl_readback — root; fixes the TCL layout (then regen CB goldens)\n"
            "  4. add_launch   — the H3 exit criteria minus the launcher wiring\n"
            "  5. sob_chain    — multi-chunk submission + sync objects\n"
-           "  6. GGML_GAUDI_LAUNCH=hlthunk test-backend-ops -b GAUDI0 -o ADD  (B6)\n"
+           "  6. scal_stream  — scal-ccb transport: DCCM snapshot, heartbeat, ring\n"
+           "                    registration + PI doorbell (plan §H3c.3 a/b)\n"
+           "  7. GGML_GAUDI_LAUNCH=hlthunk test-backend-ops -b GAUDI0 -o ADD  (B6)\n"
            "\n"
            "Stub mode (CI): set GGML_GAUDI_FAKE=<stub.so> (or --stub <path>) and\n"
            "GGML_GAUDI_KERNEL_PATH=<kernels dir>; rungs validate journal structure.\n");
@@ -675,6 +784,8 @@ int main(int argc, char ** argv) {
         rc = rung_sob_chain();
     } else if (rung == "arc_queue") {
         rc = rung_arc_queue();
+    } else if (rung == "scal_stream") {
+        rc = rung_scal_stream();
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {

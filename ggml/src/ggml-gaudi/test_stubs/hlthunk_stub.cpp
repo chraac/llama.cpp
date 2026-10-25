@@ -32,9 +32,11 @@
 #include "../gaudi-hlthunk-shim.h"
 #include "../vendor/asic_reg/gaudi2/dcore0_sync_mngr_regs.h"
 #include "../vendor/gaudi2_packets.h"
+#include "../vendor/scal/gaudi2_stream_pkts.h"
 #include "hlthunk_stub_journal.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
@@ -167,17 +169,66 @@ uint64_t hlthunk_device_memory_map(int fd, uint64_t handle, uint64_t hint_addr) 
     return pool.base + handle;  // the VA *is* a host pointer under the stub
 }
 
+// --- host memory reachable by the ARCs --------------------------------------
+//
+// The real driver maps host pages into a reserved VA window whose low 32 bits
+// are the ARC-visible "core" address (scal's region-9 scheme). The stub keeps
+// the same shape: a map hint becomes the device VA verbatim, and the registry
+// below resolves core addresses back to the host pages so the scheduler
+// emulator can read ccb rings and ECB lists.
+
+struct hlthunk_stub_host_map {
+    uint64_t dev_va;
+    void *   host;
+    uint64_t size;
+};
+
+static std::vector<hlthunk_stub_host_map> & hlthunk_stub_host_maps_get() {
+    static std::vector<hlthunk_stub_host_map> maps;
+    return maps;
+}
+
+// core address -> host pointer (nullptr when outside every mapping)
+static void * hlthunk_stub_host_from_core(uint32_t core_addr) {
+    for (const hlthunk_stub_host_map & m : hlthunk_stub_host_maps_get()) {
+        const uint32_t base = (uint32_t) (m.dev_va & 0xFFFFFFFFull);
+        if (core_addr >= base && (uint64_t) (core_addr - base) < m.size) {
+            return (uint8_t *) m.host + (core_addr - base);
+        }
+    }
+    return nullptr;
+}
+
 uint64_t hlthunk_host_memory_map(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size) {
     (void) fd;
-    (void) hint_addr;
-    (void) host_size;
 
-    return (uint64_t) host_virt_addr;  // identity: host memory needs no pin here
+    if (host_virt_addr == nullptr) {
+        return 0;
+    }
+    // honor the hint like the driver's ARC-on-host windows do (the caller's
+    // core addressing depends on it); fall back to identity when unhinted
+    const uint64_t dev_va = hint_addr != 0 ? hint_addr : (uint64_t) host_virt_addr;
+
+    for (hlthunk_stub_host_map & m : hlthunk_stub_host_maps_get()) {
+        if (m.dev_va == dev_va) {
+            m.host = host_virt_addr;
+            m.size = host_size;
+            return dev_va;
+        }
+    }
+    hlthunk_stub_host_maps_get().push_back({ dev_va, host_virt_addr, host_size });
+    return dev_va;
 }
 
 int hlthunk_memory_unmap(int fd, uint64_t device_virt_addr) {
     (void) fd;
-    (void) device_virt_addr;
+    std::vector<hlthunk_stub_host_map> & maps = hlthunk_stub_host_maps_get();
+    for (size_t i = 0; i < maps.size(); i++) {
+        if (maps[i].dev_va == device_virt_addr) {
+            maps.erase(maps.begin() + (std::ptrdiff_t) i);
+            break;
+        }
+    }
     return 0;
 }
 
@@ -218,8 +269,8 @@ int hlthunk_get_mapped_cb_device_va_by_handle(int fd, uint64_t cb_handle, uint64
 
 uint64_t hlthunk_host_memory_map_flags(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size,
                                        uint32_t flags) {
-    (void) fd; (void) hint_addr; (void) host_size; (void) flags;
-    return (uint64_t) host_virt_addr;
+    (void) flags;
+    return hlthunk_host_memory_map(fd, host_virt_addr, hint_addr, host_size);
 }
 
 // --- command submission: Tier-1 journal + Tier-2 interpretation --------------
@@ -663,15 +714,253 @@ int hlthunk_wait_for_interrupt_by_handle(int fd, uint64_t cq_counters_handle, ui
                                       target_value, interrupt_id, timeout_us, status);
 }
 
+// --- Tier-3: ARC block maps + the scheduler ccb emulator --------------------
+//
+// The production scheduler FW is reached through two mmap'd ARC blocks (its
+// DCCM registers and the ACP PI doorbells) plus host memory mapped into the
+// ARC's PCI window. The stub keeps all three as plain memory so the transport
+// code under test runs unmodified; the "firmware" itself runs only inside
+// ggml_gaudi_stub_scal_step().
+
+namespace gsc = ggml::gaudi;
+
+struct hlthunk_stub_scal {
+    uint8_t * dccm = nullptr;  // sched_registers_t image (ccb[32] + regs)
+    uint8_t * acp  = nullptr;  // ACP block: PI doorbells
+    uint8_t * aux  = nullptr;  // AUX block: scratchpads + region registers
+    uint32_t  ci[gsc::SCHED_ARC_MAX_STREAMS] = {};  // per-stream consumer index (bytes)
+    uint64_t  recipe_base[8] = {};                  // UPDATE_RECIPE_BASE_V2 image
+};
+
+static hlthunk_stub_scal & hlthunk_stub_scal_get() {
+    static hlthunk_stub_scal state = [] {
+        hlthunk_stub_scal s;
+        s.dccm = (uint8_t *) calloc(1, 0x1000);
+        s.acp  = (uint8_t *) calloc(1, 0x1000);
+        s.aux  = (uint8_t *) calloc(1, 0x1000);
+        if (s.dccm != nullptr) {
+            const uint32_t type = 1;  // a plausible scheduler_type_t
+            memcpy(s.dccm + gsc::SCHED_REG_SCHED_TYPE, &type, sizeof(type));
+        }
+        return s;
+    }();
+    return state;
+}
+
 int hlthunk_get_hw_block(int fd, uint64_t block_address, uint32_t * block_size, uint64_t * handle) {
-    (void) fd; (void) block_address; (void) block_size; (void) handle;
-    return -1;  // DCCM diagnostics are a card-only path
+    (void) fd;
+    if (block_size == nullptr || handle == nullptr) {
+        return -1;
+    }
+    // the hw-block ioctl is debug-mode gated on the real driver; same gate here
+    if (!hlthunk_stub_debug_mode_get()) {
+        return -1;
+    }
+
+    hlthunk_stub_scal & st     = hlthunk_stub_scal_get();
+    uint8_t *           block  = nullptr;
+    if (block_address == gsc::ARC0_DCCM0_BASE) {
+        block = st.dccm;
+    } else if (block_address == gsc::ARC0_ACP_ENG_BASE) {
+        block = st.acp;
+    } else if (block_address == gsc::ARC0_AUX_BASE) {
+        block = st.aux;
+    }
+    if (block == nullptr) {
+        return -1;  // only the sched-ARC blocks are modelled
+    }
+
+    *block_size = 0x1000;
+    *handle     = (uint64_t) block;  // the handle IS the block pointer (stub convention)
+    return 0;
 }
 
 char * hlthunk_get_version() {
     // mirrors the pinned hl-thunk-open build's self-identification
     static char version[] = "hl-thunk stub (1.24.1-2a06732)";
     return version;
+}
+
+// --- Tier-3: the scheduler ccb emulator -------------------------------------
+
+// walk the static ECB list a dispatch points at and run every static
+// descriptor through the Tier-2 CB interpreter
+static void hlthunk_stub_scal_run_static_list(const uint8_t * list, uint32_t stream_id, uint32_t engine_group,
+                                              hlthunk_stub_scal & st, hlthunk_stub_journal & j) {
+    uint32_t list_size = 0;
+    memcpy(&list_size, list, sizeof(list_size));
+    list_size = (list_size >> 8) & 0xFFFFFF;  // eng_arc_cmd_list_size_t.list_size
+
+    uint32_t off = 4;  // past LIST_SIZE
+    while (off + 4 <= list_size) {
+        uint32_t word = 0;
+        memcpy(&word, list + off, sizeof(word));
+        const uint32_t cmd = word & 0xF;
+        if (cmd == gsc::ECB_CMD_LIST_SIZE) {
+            off += 4;
+            continue;
+        }
+        if (cmd == gsc::ECB_CMD_STATIC_DESC_V2) {
+            uint32_t addr_offset = 0;
+            memcpy(&addr_offset, list + off + 4, sizeof(addr_offset));
+            const uint32_t cpu_index  = (word >> 8) & 0xFF;
+            const uint32_t cb_size    = (word >> 16) & 0x1FFF;
+            const uint32_t addr_index = (word >> 29) & 0x7;
+            const uint64_t target     = st.recipe_base[addr_index] + addr_offset;
+
+            ggml_gaudi_stub_journal_entry e;
+            memset(&e, 0, sizeof(e));
+            e.qid           = 20;  // DCORE0_TPC_0_0 — the queue this backend launches on
+            e.cb_size       = cb_size;
+            e.scal_stream   = 1;
+            e.scal_stream_id = stream_id;
+            e.arc_cpu_id    = cpu_index;
+            e.arc_eng_group = engine_group;
+            if (hlthunk_stub_parse_cb(target, cb_size, e)) {
+                e.seq = j.next_seq++;
+            } else {
+                e.malformed = 1;
+            }
+            j.entries.push_back(e);
+            off += 8;
+            continue;
+        }
+        if (cmd == gsc::ECB_CMD_NOP) {
+            off += 4 + 4 * ((word >> 9) & 0x7FFFFF);
+            continue;
+        }
+        return;  // a command class the stub does not model
+    }
+}
+
+extern "C" uint32_t ggml_gaudi_stub_scal_step(int fd) {
+    (void) fd;
+    hlthunk_stub_scal & st = hlthunk_stub_scal_get();
+    if (st.dccm == nullptr || st.acp == nullptr) {
+        return 0;
+    }
+
+    // the FW heartbeat: one tick per step
+    uint32_t heartbeat = 0;
+    memcpy(&heartbeat, st.dccm + gsc::SCHED_REG_HEARTBEAT, sizeof(heartbeat));
+    heartbeat++;
+    memcpy(st.dccm + gsc::SCHED_REG_HEARTBEAT, &heartbeat, sizeof(heartbeat));
+
+    hlthunk_stub_journal & j        = hlthunk_stub_journal_get();
+    uint32_t               consumed = 0;
+
+    for (uint32_t stream = 0; stream < gsc::SCHED_ARC_MAX_STREAMS; stream++) {
+        const uint32_t ccb = stream * gsc::CCB_T_DWORDS * 4;
+        uint32_t       ring_core = 0;
+        uint32_t       ring_size = 0;
+        memcpy(&ring_core, st.dccm + ccb + gsc::CCB_FIELD_ADDR, sizeof(ring_core));
+        memcpy(&ring_size, st.dccm + ccb + gsc::CCB_FIELD_SIZE, sizeof(ring_size));
+        if (ring_core == 0 || ring_size == 0) {
+            continue;
+        }
+
+        const uint8_t * ring = (const uint8_t *) hlthunk_stub_host_from_core(ring_core);
+        if (ring == nullptr) {
+            continue;
+        }
+
+        // PI is (ring bytes) / (ring_size >> 16) — plain bytes for 64 KB
+        uint32_t unit = ring_size >> 16;
+        if (unit == 0) {
+            unit = 1;
+        }
+        uint32_t pi = 0;
+        memcpy(&pi, st.acp + stream * gsc::ACP_PI_REG_STRIDE, sizeof(pi));
+        pi *= unit;
+
+        uint32_t ci = st.ci[stream];
+        for (uint32_t i = 0; i < ring_size / 4 && ci != pi; i++) {
+            const uint32_t off = ci % ring_size;
+            uint32_t       d0 = 0;
+            memcpy(&d0, ring + off, sizeof(d0));
+            const uint32_t opcode = d0 & 0x1F;
+            uint32_t       len    = 0;
+
+            if (opcode == gsc::SCHED_CMD_NOP) {
+                len = 4 + 4 * ((d0 >> 5) & 0x7FFFFFF);
+            } else if (opcode == gsc::SCHED_CMD_UPDATE_RECIPE_BASE_V2) {
+                const uint32_t n_addrs = (d0 >> 5) & 0x7;
+                len                    = (gsc::SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 2 * n_addrs) * 4;
+                for (uint32_t a = 0; a < n_addrs && a < 8; a++) {
+                    uint32_t lo = 0;
+                    uint32_t hi = 0;
+                    memcpy(&lo, ring + (off + 8 + 8 * a) % ring_size, sizeof(lo));
+                    memcpy(&hi, ring + (off + 12 + 8 * a) % ring_size, sizeof(hi));
+                    const uint32_t index = (d0 >> (16 + 4 * a)) & 0xF;
+                    if (index < 8) {
+                        st.recipe_base[index] = (uint64_t) lo | ((uint64_t) hi << 32);
+                    }
+                }
+            } else if (opcode == gsc::SCHED_CMD_DISPATCH_COMPUTE_ECB_LIST_V3) {
+                len = gsc::SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4;
+                uint32_t w1 = 0;
+                uint32_t w2 = 0;
+                memcpy(&w1, ring + (off + 4) % ring_size, sizeof(w1));
+                memcpy(&w2, ring + (off + 8) % ring_size, sizeof(w2));
+                const uint32_t dynamic_core = (w2 & 0xFFFFFF) << 8;
+                const uint32_t static_core  = dynamic_core + ((w1 & 0xFFFF) << 8);
+                const uint32_t engine_group = (d0 >> 10) & 0xF;
+
+                const uint8_t * static_list = (const uint8_t *) hlthunk_stub_host_from_core(static_core);
+                if (static_list == nullptr) {
+                    // the dispatch named memory we do not have: stop before it
+                    break;
+                }
+                hlthunk_stub_scal_run_static_list(static_list, stream, engine_group, st, j);
+            } else {
+                break;  // unmodelled command: leave CI on it for triage
+            }
+
+            ci += len;
+            consumed++;
+        }
+        st.ci[stream] = ci % ring_size;
+    }
+
+    return consumed;
+}
+
+extern "C" uint32_t ggml_gaudi_stub_scal_pi(int fd, uint32_t stream_id) {
+    (void) fd;
+    hlthunk_stub_scal & st = hlthunk_stub_scal_get();
+    if (st.acp == nullptr || stream_id >= gsc::SCHED_ARC_MAX_STREAMS) {
+        return 0;
+    }
+    uint32_t pi = 0;
+    memcpy(&pi, st.acp + stream_id * gsc::ACP_PI_REG_STRIDE, sizeof(pi));
+    return pi;
+}
+
+extern "C" uint32_t ggml_gaudi_stub_scal_ci(int fd, uint32_t stream_id) {
+    (void) fd;
+    hlthunk_stub_scal & st = hlthunk_stub_scal_get();
+    if (stream_id >= gsc::SCHED_ARC_MAX_STREAMS) {
+        return 0;
+    }
+    return st.ci[stream_id];
+}
+
+extern "C" void ggml_gaudi_stub_scal_reset(void) {
+    hlthunk_stub_scal & st = hlthunk_stub_scal_get();
+    if (st.dccm != nullptr) {
+        memset(st.dccm, 0, 0x1000);
+        const uint32_t type = 1;
+        memcpy(st.dccm + gsc::SCHED_REG_SCHED_TYPE, &type, sizeof(type));
+    }
+    if (st.acp != nullptr) {
+        memset(st.acp, 0, 0x1000);
+    }
+    if (st.aux != nullptr) {
+        memset(st.aux, 0, 0x1000);
+    }
+    memset(st.ci, 0, sizeof(st.ci));
+    memset(st.recipe_base, 0, sizeof(st.recipe_base));
+    // host-memory maps are owned by the map/unmap API contract, not the "FW"
 }
 
 // --- journal query API (dlsym'd by the tests) --------------------------------

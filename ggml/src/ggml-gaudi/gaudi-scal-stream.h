@@ -1,0 +1,172 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-scal-stream.h — the scal-ccb stream transport (plan §H3c, rung-1 v3).
+// The production scheduler firmware does not serve the debug DCCM queue; it
+// polls per-stream cyclic command buffers that the host registers in the
+// scheduler ARC's DCCM and rings through ACP PI doorbell registers.
+//
+// One instance per fd (the session and the launcher each own an fd, and
+// hlthunk memory mappings are per-fd), holding:
+//
+//   * mmap'd scheduler DCCM0  — ccb_t[32], canary, heartbeat, checkpoint[]
+//   * mmap'd ACP block        — the per-stream PI doorbell registers
+//   * 128 KB of host memory mapped into the ARC's PCI region 9 window:
+//       + 0x00000 .. 0x0FFFF   the 64 KB command ring (`ccb_addr`)
+//       + 0x10000 .. 0x1FFFF   the ECB-list area (static/dynamic lists)
+//
+// The transport is bring-up gated: acquire() maps and snapshots, then
+// register_ring()/submit_packet() light up the FW. See tests/gaudi-bringup.cpp
+// rung `scal_stream` for the ladder that walks those steps on a card.
+//
+// Single producer: one ring, one PI, one ECB-list area per fd — the H3 session
+// submits synchronously, so packets are never interleaved. A concurrent
+// producer would need its own stream id + ECB area.
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "vendor/scal/gaudi2_stream_pkts.h"
+
+namespace ggml::gaudi {
+
+// Production sched_registers_t snapshot (vendor/scal/gaudi2_stream_pkts.h for
+// the offsets). Values are whatever the ARC has in DCCM right now.
+struct scal_fw_state {
+    bool     mapped                    = false;
+    uint32_t canary                    = 0;
+    uint32_t heartbeat                 = 0;
+    uint32_t sched_type                = 0;
+    uint32_t last_so_set_alloc_start_id = 0;
+    uint32_t assert_code               = 0;
+    uint32_t exception_code            = 0;
+    uint32_t checkpoint_index          = 0;
+    uint32_t ccb_addr[SCHED_ARC_MAX_STREAMS] = {};
+    uint32_t ccb_size[SCHED_ARC_MAX_STREAMS] = {};
+
+    // SCAL_INIT_COMPLETED written by the host after bring-up (scal
+    // activateEngines); firmware runs Post Init once it sees it
+    bool init_complete() const { return canary == SCAL_INIT_COMPLETED; }
+    bool faulted() const { return assert_code != 0 || exception_code != 0; }
+};
+
+class scal_stream {
+  public:
+    // Per-fd registry. acquire() maps the ARC blocks + the host ring on first
+    // use; returns nullptr and fills `err` when the device refuses (no debug
+    // mode, unmappable ACP block, hint VA unavailable, ...).
+    static scal_stream * acquire(int fd, std::string * err = nullptr);
+    static void           release(int fd);
+    static scal_stream *  find(int fd);
+
+    ~scal_stream();
+    scal_stream(const scal_stream &) = delete;
+    scal_stream & operator=(const scal_stream &) = delete;
+
+    // ---- state ------------------------------------------------------------
+    bool refresh_fw();                       // re-read sched_registers_t
+    const scal_fw_state & fw() const { return fw_; }
+
+    // heartbeat is a free-running FW counter: two reads a few ms apart
+    bool fw_alive(uint32_t wait_ms = 20);
+
+    uint32_t ring_size() const { return ring_size_; }
+    uint32_t ecb_area_size() const { return ecb_area_size_; }
+    uint64_t ring_dev_va() const { return ring_dev_va_; }
+    uint32_t ring_core_addr() const { return ring_core_addr_; }        // e.g. 0x90000000
+    uint32_t ecb_area_core_addr() const { return ecb_area_core_addr_; } // ring + 0x10000
+    uint8_t * ring() { return ring_; }
+    uint8_t * ecb_area() { return ecb_area_; }
+    uint32_t pi() const { return pi_; }
+    uint32_t stream_id() const { return stream_id_; }
+
+    // ---- bring-up steps ---------------------------------------------------
+    // Write one ccb_t entry: the ring the FW should poll for `stream_id`.
+    // Idempotent; first success flips registered().
+    bool register_ring(uint32_t stream_id, std::string * err = nullptr);
+    bool registered() const { return registered_; }
+
+    // Host-side activation of the production firmware: writes
+    // SCAL_INIT_COMPLETED into the sched canary (scal activateEngines). Only
+    // valid once the FW config scratchpads are set up — see plan §H3c.4.
+    bool activate_fw(std::string * err = nullptr);
+
+    // ---- submission -------------------------------------------------------
+    // Copy one sched packet into the ring (padding to the next 256-byte FW
+    // window when it would straddle, as the FW consumes in 256-byte chunks)
+    // and ring the PI doorbell. `size` must be a dword multiple, <= 256.
+    bool submit_packet(const void * pkt, uint32_t size, std::string * err = nullptr);
+
+    // zero the ccb entry and doorbell back to 0 (best effort; a stuck CS or a
+    // driver reload is the only hard reset)
+    void unregister_ring();
+
+    // ---- raw access (bring-up / triage) ------------------------------------
+    bool read_dccm(uint32_t offset, void * dst, uint32_t size) const;
+    bool write_dccm32(uint32_t offset, uint32_t value);
+    bool doorbell(uint32_t pi_bytes, std::string * err = nullptr);
+
+  private:
+    scal_stream(int fd, uint8_t * host, uint32_t map_size);
+
+    bool init(std::string * err);
+    void teardown();
+    void ring_write(uint32_t ring_offset, const void * src, uint32_t size);
+
+    int      fd_;
+    bool     ready_     = false;
+    bool     debug_held_ = false;   // SET_MODE acquired (must be released)
+    bool     registered_ = false;
+    uint32_t stream_id_ = CCB_DEFAULT_STREAM_ID;
+
+    uint8_t * dccm_     = nullptr;  // scheduler ARC0 DCCM0
+    uint32_t  dccm_size_ = 0;
+    uint8_t * acp_      = nullptr;  // ACP block (PI doorbells)
+    uint32_t  acp_size_ = 0;
+
+    uint8_t * host_     = nullptr;  // 128 KB host buffer
+    uint32_t  map_size_ = 0;
+    uint64_t  ring_dev_va_ = 0;
+    uint32_t  ring_core_addr_ = CORE_REGION_PCI;
+    uint8_t * ring_     = nullptr;  // host_ + 0
+    uint32_t  ring_size_ = CCB_MIN_SIZE;
+    uint8_t * ecb_area_ = nullptr;  // host_ + ring size
+    uint32_t  ecb_area_size_ = 0;
+    uint32_t  ecb_area_core_addr_ = 0;
+
+    uint32_t pi_ = 0;  // cumulative ring byte position (mod ring_size)
+    scal_fw_state fw_;
+};
+
+// ---------------------------------------------------------------------------
+// transport-routing dispatch (session + completion DB entry point)
+// ---------------------------------------------------------------------------
+
+// Dispatch one ECB payload — `cb_dev_va`/`cb_size` is the QMAN command buffer
+// the engine should execute — to the engine group that owns `qid`, honouring
+// GAUDI_SUBMIT: the debug envelope (default/legacy) or the scal ccb ring
+// (stream). Returns false when the selected transport rejects the payload.
+bool gaudi_dispatch_ecb(int fd, uint64_t cb_dev_va, uint32_t cb_size, uint32_t qid);
+
+}  // namespace ggml::gaudi

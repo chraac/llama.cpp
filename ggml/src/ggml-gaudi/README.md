@@ -42,7 +42,7 @@ production serves scal ccb rings only. **Next: the scal-ccb registration fallbac
 |---|---|
 | `GGML_GAUDI_LAUNCH` | launcher selection: `mock` (default/auto) \| `hlthunk` (real; falls back to mock without a device) |
 | `GGML_GAUDI_KERNEL_PATH` | kernel ELF dir (default `./kernels`; files `<name>_gaudi2.o`, `ggml_` prefix stripped) |
-| `GAUDI_SUBMIT` | submission transport: `sched` (default — f/w scal scheduler via the ECB envelope) \| `legacy` (direct user-CB CS chunks, stock systems) |
+| `GAUDI_SUBMIT` | submission transport: `sched` (default — f/w scal scheduler via the ECB envelope) \| `stream` (production scal ccb ring + ACP PI doorbell, plan §H3c) \| `legacy` (direct user-CB CS chunks, stock systems) |
 | `GGML_GAUDI_FAKE` | path to `libggml-gaudi-stub.so` — CI mode (fake device over an mmap pool) |
 | `GGML_GAUDI_STUB_COMPUTE` | `1`: the mock launcher CPU-computes claimed ops over the stub pool |
 | `GGML_GAUDI_LIBRARY` | explicit libhlthunk path (default SONAMEs `libhlthunk.so` / `libhl-thunk.so`) |
@@ -60,6 +60,7 @@ run_device.sh --host <user@host> -- ./gaudi-bringup load_and_exe  # rung 2 (debu
 run_device.sh --host <user@host> -- ./gaudi-bringup tcl_readback  # rung 3: pins the TCL layout
 run_device.sh --host <user@host> -- ./gaudi-bringup add_launch    # rung 4: ADD on device
 run_device.sh --host <user@host> -- ./gaudi-bringup sob_chain     # rung 5
+run_device.sh --host <user@host> -- ./gaudi-bringup scal_stream   # §H3c a/b: FW + ring probe
 run_device.sh --host <user@host> --env GGML_GAUDI_LAUNCH=hlthunk  # B6: exit criteria
 ```
 
@@ -72,6 +73,15 @@ the envelope executed on production FW. If it hangs silently: (a) check
 dmesg/`hl-smi`, (b) map sched ARC0's DCCM and watch the queue pi/ci + canary, (c) try
 the PDMA copy queue (`--qid 0`), (d) driver reload, then the scal-ccb fallback task
 (oracle-notes §11 risk note).
+
+**`GAUDI_SUBMIT=stream`** is the P1 fallback (plan §H3c): the production scheduler
+polls per-stream cyclic command buffers, so the same CB is launched by writing
+`UPDATE_RECIPE_BASE_V2` + `DISPATCH_COMPUTE_ECB_LIST_V3` into a 64 KB ring that the
+host registered in `sched_registers_t.ccb[31]`, then ringing the ACP PI doorbell.
+Completion is unchanged (SOB → monitor → counter CQ). The `scal_stream` rung walks
+the transport only (DCCM snapshot, heartbeat, ring registration, one NOP); on a card
+start there after a **driver reload**, since the §12 session left junk dwords in
+`ccb[0]`.
 
 `--shell` drops into the device container for debugfs/root probes. Rung 3 fixes
 are data edits (TCL stride/word order in `gaudi-cb`) + a golden regen

@@ -39,13 +39,15 @@
 
 namespace ggml::gaudi {
 
-// submission transport: sched-ARC (rung-1 v2, default) rides the f/w scal
-// scheduler through the debug-ioctl ECB envelope; legacy keeps the v1 direct
-// user-CB CS chunks for stock systems where the queues are host-owned.
-// GAUDI_SUBMIT=legacy selects it.
+// submission transport:
+//  - sched_arc (rung-1 v2, default): the debug-ioctl ECB envelope
+//  - stream (rung-1 v3): the production scal ccb ring + ACP PI doorbell
+//  - legacy: v1 direct user-CB CS chunks for stock systems
+// GAUDI_SUBMIT=legacy|stream selects the alternatives.
 enum class submit_transport {
     sched_arc,
     legacy,
+    stream,
 };
 
 submit_transport gaudi_submit_transport_from_env();

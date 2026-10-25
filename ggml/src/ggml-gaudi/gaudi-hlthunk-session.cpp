@@ -26,6 +26,7 @@
 #include "gaudi-hlthunk-session.h"
 
 #include "gaudi-cb.h"
+#include "gaudi-scal-stream.h"
 #include "gaudi-sched-arc.h"
 
 #include <cstdlib>
@@ -42,6 +43,9 @@ submit_transport gaudi_submit_transport_from_env() {
     const char * t = getenv("GAUDI_SUBMIT");
     if (t != nullptr && strcmp(t, "legacy") == 0) {
         return submit_transport::legacy;
+    }
+    if (t != nullptr && strcmp(t, "stream") == 0) {
+        return submit_transport::stream;  // rung-1 v3: scal ccb ring
     }
     return submit_transport::sched_arc;  // rung-1 v2 default
 }
@@ -165,15 +169,20 @@ uint64_t hlthunk_session::submit(cb_buffer & cb, uint32_t payload_bytes, uint32_
         return 0;
     }
 
-    if (gaudi_submit_transport_from_env() == submit_transport::sched_arc) {
+    const submit_transport transport = gaudi_submit_transport_from_env();
+    if (transport != submit_transport::legacy) {
         // completion DB lazily brings up CQ + sync objects on first use (its
-        // init CB rides the envelope too)
-        if (!comp_.ensure_init(fd_, hw_ip_, copy_qid())) {
+        // init CB rides the selected transport too — gaudi_dispatch_ecb routes
+        // the debug envelope or the scal ccb ring). The ccb transport only
+        // dispatches to TPC groups, so its init CB goes to the launch queue
+        // (the copy queue is a PDMA group there).
+        const uint32_t init_qid = transport == submit_transport::stream ? launch_qid_ : copy_qid();
+        if (!comp_.ensure_init(fd_, hw_ip_, init_qid)) {
             return 0;
         }
         payload_bytes = comp_.patch_group_tail((uint8_t *) cb.host, cb.capacity, payload_bytes,
                                                /*first_in_group*/ true, /*group_chunks*/ 1);
-        if (payload_bytes == 0 || !gaudi_sched_arc_dispatch_ecb(fd_, cb.device_va, payload_bytes, qid)) {
+        if (payload_bytes == 0 || !gaudi_dispatch_ecb(fd_, cb.device_va, payload_bytes, qid)) {
             return 0;
         }
         last_was_sched_ = true;
@@ -188,7 +197,8 @@ uint64_t hlthunk_session::submit_group(cb_buffer * cbs, const uint32_t * payload
     if (!ok() || cbs == nullptr || payloads == nullptr || n == 0) {
         return 0;
     }
-    if (gaudi_submit_transport_from_env() != submit_transport::sched_arc) {
+    const submit_transport transport = gaudi_submit_transport_from_env();
+    if (transport == submit_transport::legacy) {
         // legacy transport: fall back to one CS with n chunks
         std::vector<hl_cs_chunk> chunks(n);
         for (uint32_t i = 0; i < n; i++) {
@@ -205,13 +215,16 @@ uint64_t hlthunk_session::submit_group(cb_buffer * cbs, const uint32_t * payload
         return hlthunk_command_submission(fd_, &in, &out) != 0 ? 0 : out.seq;
     }
 
-    if (!comp_.ensure_init(fd_, hw_ip_, copy_qid())) {
+    // see submit(): the ccb transport brings the completion DB up on the
+    // launch queue, the envelope path keeps using the copy queue
+    const uint32_t init_qid = transport == submit_transport::stream ? launch_qid_ : copy_qid();
+    if (!comp_.ensure_init(fd_, hw_ip_, init_qid)) {
         return 0;
     }
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t grown = comp_.patch_group_tail((uint8_t *) cbs[i].host, cbs[i].capacity, payloads[i],
                                                       /*first_in_group*/ i == 0, n);
-        if (grown == 0 || !gaudi_sched_arc_dispatch_ecb(fd_, cbs[i].device_va, grown, qid)) {
+        if (grown == 0 || !gaudi_dispatch_ecb(fd_, cbs[i].device_va, grown, qid)) {
             return 0;
         }
     }

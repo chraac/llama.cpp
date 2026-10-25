@@ -7,7 +7,7 @@ set(TARGET_NAME ggml-gaudi)
 set(GAUDI_CB_SRC)
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     list(APPEND GAUDI_CB_SRC gaudi-cb.cpp gaudi-hlthunk-session.cpp gaudi-sched-arc.cpp gaudi-completion.cpp
-        gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp)
+        gaudi-scal-stream.cpp gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp)
 endif()
 
 ggml_add_backend_library(${TARGET_NAME}
@@ -20,10 +20,13 @@ ggml_add_backend_library(${TARGET_NAME}
     ${GAUDI_CB_SRC}
     gaudi-tpc-elf.h
     gaudi-tpc-elf.cpp
+    gaudi-ecb-list.h
+    gaudi-ecb-list.cpp
     gaudi-hlthunk-shim.cpp
     gaudi-hlthunk-shim.h
     gaudi-hlthunk-session.h
     gaudi-sched-arc.h
+    gaudi-scal-stream.h
     gaudi-completion.h
     gaudi-arc-cmds.h
     gaudi-qids.h
@@ -86,6 +89,25 @@ if (GGML_GAUDI_TESTS)
         add_executable(test-gaudi-arc-cmds tests/test-gaudi-arc-cmds.cpp)
         target_include_directories(test-gaudi-arc-cmds PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_link_libraries(test-gaudi-arc-cmds PRIVATE GTest::gtest_main)
+
+        # H3 rung-1 v3: scal-ccb ECB lists + dispatch program — golden bytes
+        # for LIST_SIZE/STATIC_DESC_V2/NOP, the minimal list pair and the
+        # UPDATE_RECIPE_BASE_V2 + DISPATCH_COMPUTE_ECB_LIST_V3 ring program
+        add_executable(test-gaudi-ecb-list tests/test-gaudi-ecb-list.cpp gaudi-ecb-list.cpp)
+        target_include_directories(test-gaudi-ecb-list PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(test-gaudi-ecb-list PRIVATE GTest::gtest_main)
+
+        # H3 rung-1 v3: the scal-ccb transport against the stub's Tier-3
+        # scheduler emulator (ARC block maps, ccb registration, PI doorbell,
+        # window padding, a full update_recipe_base + dispatch launch)
+        add_executable(test-gaudi-scal-stream tests/test-gaudi-scal-stream.cpp
+            gaudi-scal-stream.cpp gaudi-sched-arc.cpp gaudi-hlthunk-session.cpp gaudi-completion.cpp
+            gaudi-cb.cpp gaudi-ecb-list.cpp gaudi-hlthunk-shim.cpp)
+        target_include_directories(test-gaudi-scal-stream PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-scal-stream PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
+        add_dependencies(test-gaudi-scal-stream ggml-gaudi-stub)  # the test dlopens it
     endif()
 endif()
 

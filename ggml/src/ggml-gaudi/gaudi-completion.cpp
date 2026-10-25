@@ -29,7 +29,7 @@
 #include "gaudi-completion.h"
 
 #include "gaudi-cb.h"
-#include "gaudi-sched-arc.h"
+#include "gaudi-scal-stream.h"
 #include "ggml-impl.h"
 
 #include "vendor/asic_reg/gaudi2/dcore0_sync_mngr_regs.h"
@@ -199,7 +199,9 @@ bool completion_db::ensure_init(int fd, const hlthunk_hw_ip_info & hw_ip, uint32
         GGML_LOG_ERROR("ggml-gaudi: completion: init CB map failed\n");
         return false;
     }
-    const bool dispatched = gaudi_sched_arc_dispatch_ecb(fd, init_va, (uint32_t) bytes.size(), init_qid);
+    // the init CB rides the selected transport (GAUDI_SUBMIT): the debug
+    // envelope, or the scal ccb ring when the production FW serves it
+    const bool dispatched = gaudi_dispatch_ecb(fd, init_va, (uint32_t) bytes.size(), init_qid);
     hlthunk_memory_unmap(fd, init_va);
     if (!dispatched) {
         GGML_LOG_ERROR("ggml-gaudi: completion: init CB dispatch failed\n");

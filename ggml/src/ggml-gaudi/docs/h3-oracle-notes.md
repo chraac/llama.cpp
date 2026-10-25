@@ -344,3 +344,86 @@ scal_rt_gaudi2.cpp — ccb_t rings in DCCM). Port the registration so production
 FW polls OUR rings. Alternative (heavier, untested on secured boot): port
 `hltests_arc_init` and load the BFM FW ourselves (takes over sched + engine ARC
 cores; the tests' complete world). Decision pending.
+
+## 13. The scal-ccb stream protocol (mined 2026-10-25, Intel_Gaudi3_Software)
+
+Everything `vendor/scal/gaudi2_stream_pkts.h`, `gaudi-scal-stream` and
+`gaudi-ecb-list` encode, with the file each fact came from. Tree:
+`h:/code/cpp/ml/intel/Intel_Gaudi3_Software` (MIT — `COPYING.MIT` at the root;
+the `qman_fw` headers carry SPDX-MIT tags, the `scal` sources have no per-file
+tag).
+
+**Registration** — `scal/src/platform/gaudi2/scal_rt_gaudi2.cpp`
+`setStreamBuffer` (≈line 142): two `writeLbwReg`s into sched ARC0's DCCM
+(`sched_registers_t` starts at the DCCM base):
+
+- `ccb[id].ccb_addr = buffer->base + pool->coreBase` — a **32-bit core**
+  address, 128-byte aligned (the pool's region base is the top nibble)
+- `ccb[id].ccb_size` — ≥ 2^16, ≤ 2^24, power of two ("first stage FW supports
+  only 2^16"); `ccb_ctxt_dccm_offset` stays 0
+
+**Submission** — same file, `streamSubmit` (≈line 124):
+`writeLbwReg(stream->pi, (pi % coreBuffer->size) / submission_alignment)` with
+`submission_alignment = size >> 16` — i.e. **PI is in ring bytes** for a 64 KB
+ring (only gaudi3 uses 64). `stream->pi = acpHostAddress + stream->id`
+(`scal_init_gaudi2.cpp` `mapLBWBlocks`), so the doorbell for stream *n* is the
+ACP block + `4*n` (`mmARC_FARM_ARC0_ACP_ENG_ACP_PI_REG_0 = 0x4E8F000`).
+
+**DCCM layout** — `qman_fw/engines-arc/include/gaudi2_arc_host_packets.h`
+`struct sched_registers_t`: `ccb_t ccb[32]` @0 (12 bytes each in production;
+the `pi`/`ci` fields only exist under `USE_FW_ACP`), `canary` @0x180,
+`heartbeat` @0x184, `sched_type` @0x188, `last_so_set_alloc_start_id` @0x18C,
+`assert_code` @0x190, `exception_code` @0x194, `checkpoint_index` @0x198,
+`checkpoint[256]` @0x19C → 0x59C.
+
+**Host memory the ARCs can reach** — `scal/src/common/scal_base.h`
+(`MemoryExtensionRange`: PCI = 9, size 0x10000000) +
+`scal_init_gaudi2.cpp` `initMemoryPools`: device VA =
+`RESERVED_VA_RANGE_FOR_ARC_ON_HOST{,_HPAGE}_START` + the region-scaled low bits,
+and the core address is that low 32-bit word. So mapping host memory at
+`0xFFF0F80090000000` makes it `0x90000000` to the ARCs. The driver owns that VA
+range; `hlthunk_host_memory_map(hint)` must return the hint (scal asserts it).
+
+**Region-9 window registers** — `createCoreConfigQmanProgram` programs the ARC
+AUX block (`mmARC_FARM_ARC0_AUX_*`, base 0x4E88000; `PCIE_LSB_ADDR` 0x4E88138 /
+`PCIE_MSB_ADDR` 0x4E8813C) over QMAN `msg_short` packets. Not yet replicated —
+card probe; if the hint map fails or the FW faults on a region-9 fetch, this is
+the first suspect.
+
+**Activation** — `scal_init_gaudi2.cpp` `activateEngines()`: after writing the
+FW init config through the AUX scratchpads (`SCHED_FW_CONFIG_ADDR_SCRATCHPAD_ID
+= 1`, `..._SIZE_... = 2`), scal writes `SCAL_INIT_COMPLETED = 0x00010000`
+(`gaudi2_arc_common_packets.h`) into the sched canary. `scal_stream::activate_fw`
+performs only that last write — the config program is the open question.
+
+**Sched ring commands** — `gaudi2_arc_sched_packets.h` opcodes (FENCE_WAIT 0,
+LBW_WRITE 1, LBW_BURST_WRITE 2, DISPATCH_BARRIER 3, FENCE_INC_IMMEDIATE 4,
+NOP 5, ALLOC_BARRIER_V2 6, DISPATCH_COMPUTE_ECB_LIST_V3 7,
+PDMA_BATCH_TRANSFER 8, UPDATE_RECIPE_BASE_V2 9, LBW_READ 10, MEM_FENCE 11) and
+the builders in `scal/src/infra/packets/common/sched_pkts.cpp`:
+`static_ecb_list_offset = (addrStatic - addrDynamic) >> 8`,
+`dynamic_ecb_list_addr_256 = addrDynamic >> 8`,
+`single_static_chunk = staticSize <= 256` (when no per-engine offset is used),
+`single_dynamic_chunk = dynamicSize <= 256`. The engine group numbering is
+`scal.h` `ScalComputeGroups` (TPC = 1, PDMA_TX_CMD = 4) — *not* the BFM
+`dup_group_id` numbering in `gaudi-arc-cmds.h` (PDMA_TX_CMD = 8).
+
+**Recipe bases** — `sched_arc_cmd_update_recipe_base_v2_t`: 8-byte header
+(opcode, n addrs, n groups, four 4-bit indices) + n u64 device VAs. A
+`static_desc_v2` targets `recipe_base[addr_index] + addr_offset`; QMAN HW
+fetches it. Recipe indices (`arc_fw_recipe_indices_t`): 0 PATCHING, 1 EXECUTE,
+2 DYNAMIC, 7 the GC NOP kernel.
+
+**ECB lists** — `gaudi2_arc_eng_packets.h`: `LIST_SIZE` (first command, counts
+itself), `STATIC_DESC_V2` (cpu_index / size:13 / addr_index:3 / addr_offset),
+`NOP` (padding dwords, `switch_cq` on the last chunk). The reference "minimal
+valid list" is `synapse/tests/utils/test_dummy_recipe.cpp`
+`createSingleValidEcbList`: 0x80-byte chunks, `LIST_SIZE(topology_start, yield)`
++ a trailing NOP padding to the chunk end; `switch_cq` is only set on chunks
+≥ 1, so a single-chunk (128-byte) list carries no `switch_cq` — the shape our
+builder emits and the shape synapse's own tests run on silicon.
+
+**What this tree does not answer** (the P1c probes): whether production FW
+services a ccb before `activateEngines`' config program; whether it gates on the
+canary alone; whether region 9 is already programmed by the driver; PI
+granularity beyond gaudi2's documented bytes.
