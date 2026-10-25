@@ -190,3 +190,36 @@ already golden-tested in `gaudi-cb` (`msg_short_sob`, `msg_short_monitor_arm`). 
 | 3 | EML tensor word layout + write path | debugfs dump after GC-run on vault image (read-only), or write-then-readback probes | synapse-reference CB mining |
 | 4 | CP_DMA-launch semantics (+TPC_EXECUTE/ICACHE regs) | G1 recipe (§6.1); debugfs TPC status regs | TPC_CFG_TPC_EXECUTE poke variant |
 | 5 | SOB/monitor chain | packets known; G1 addMonitorForNode | — |
+
+## 10. Card-host findings (2026-10-24, chraac-tester @ 192.168.1.115)
+
+First live hardware session. The ladder's host-side layers all work: builder image +
+`--device /dev/accel` passthrough, real-lib load, DONT_CARE enumeration, hw_ip (HL225,
+97536 MB, 24 TPCs, `pdma_user_owned_ch_mask=0`), HL_INFO/HL_MEMORY/HL_CS/HL_WAIT_CS
+ioctls all succeed. Fixed on the way: consumer-side wrapper visibility (dlopen("") alias
+→ recursion), empty-env guard, GAUDI2B revision enum, expected-train 1.24.1 (the pinned
+hl-thunk identifies as `1.24.1-2a06732`).
+
+**Rung-1 status: CS accepted (seq=1) but the CB never completes** (wait → BUSY at 5 s /
+ETIMEDOUT at 60 s; 4K NOP-padded CB; qid 20 TPC). A stuck CS wedges subsequent opens
+until driver reload. Root-cause assessment: on this platform the driver brings the
+engines up under the f/w **scal scheduler** (what Synapse/PyTorch use — verified working
+per the HL-225 deployment manual), and **legacy direct-to-engine-queue submissions are
+not served**. The pin's own tests default `legacy_mode_enabled=1`, but their Gaudi2
+non-legacy path (`gaudi2_submit_cs` → `hltests_sched_arc_submit_cs`) routes every
+submission through **CPU_ID_SCHED_ARC0** with an ECB (engine-command-buffer) dispatch
+envelope — the reimplemented scal protocol, MIT source at `tests/common/
+hlthunk_tests_arc.c` + `tests/engines-arc/` in the image.
+
+**Next step (rung-1 v2): port the sched-ARC submission layer** — `hltests_arc_db`
+(doorbell buffers + fw_info per ARC), `hltests_sched_arc_send_cb`, and the gaudi2
+`add_sched_arc_nop_cmd` / `add_sched_arc_dispatch_static_ecb_list` envelope builders —
+then submit our packet CBs as ECB payloads. This is the concrete form of the route's
+"G1→G2 port" risk budget; everything below the envelope (packets, CBs, copies) is
+unchanged.
+
+Platform note (HL-225 on non-certified platform): the driver needs the three SerDes
+source patches + `nic_ports_ext_mask=0` — builder-repo `scripts/fix-driver-one-shot.sh`
+re-applies them after any dkms reinstall; **`iommu=pt` must stay in the kernel cmdline**
+(1.24.1 host-resident PMMU panics otherwise). Firmware: preboot 1.19.0/fw-56.1.0,
+boot-fit 62.6.2-sec-11.
