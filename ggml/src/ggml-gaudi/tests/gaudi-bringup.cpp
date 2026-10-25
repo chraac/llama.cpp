@@ -870,6 +870,139 @@ int rung_fw_load() {
     return rc;
 }
 
+// halt `core`, submit scal's resetQMANs() program on `qid` and wait for it.
+// Shared by the §H4 rungs: nothing runs on a QMAN before this.
+bool bringup_reset_qman(hlthunk_session & s, uint32_t qid, const char * tag) {
+    const uint32_t cpu  = gaudi2_queue_to_arc_cpu(qid);
+    const bool     pdma = qid == gaudi2_pdma_qid(0) || qid == gaudi2_pdma_qid(1);
+    std::string    err;
+    const uint32_t cores[1] = { cpu };
+    if (!scal_init_halt_cores(s.fd(), cores, 1, &err)) {
+        printf("[%s FAIL] halt core %u: %s\n", tag, cpu, err.c_str());
+        return false;
+    }
+    const qman_reset_program prog = build_qman_reset_program(pdma);
+    if (prog.size == 0) {
+        printf("[%s FAIL] reset program build\n", tag);
+        return false;
+    }
+    hlthunk_session::cb_buffer cb;
+    if (!s.alloc_cb(cb, prog.size)) {
+        printf("[%s FAIL] cb alloc\n", tag);
+        return false;
+    }
+    memcpy(cb.host, prog.bytes, prog.size);
+    const uint64_t seq = s.submit(cb, prog.size, qid);
+    uint32_t       status = 0xFFFF;
+    const bool     ok     = seq != 0 && s.wait(seq, g_timeout_us, &status);
+    s.free_cb(cb);
+    printf("[%s %s] qid %u (arc %u) reset\n", tag, ok ? "INFO" : "FAIL", qid, cpu);
+    return ok;
+}
+
+// fw_hbm — H4 M3(a): place each image's 256 KB HBM section in ARC-reachable
+// device memory and verify it by device->host readback.
+int rung_fw_hbm() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    if (fd < 0) {
+        printf("[FWH FAIL] open\n");
+        return 1;
+    }
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[FWH FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    // bring-up runs before the firmware exists, so it must use the plain
+    // user-CB path (the envelope and the ccb ring both need running FW)
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+
+    if (!bringup_reset_qman(s, s.launch_qid(), "FWH") || !bringup_reset_qman(s, s.copy_qid(), "FWH")) {
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const std::string dir = g_fw_dir.empty() ? "/opt/habanalabs/engines_fw" : g_fw_dir;
+    fw_image          sched;
+    fw_image          eng;
+    std::string       err;
+    if (!scal_init_load_fw_image(dir + "/sched_cmpt_media.bin", sched, &err) ||
+        !scal_init_load_fw_image(dir + "/eng_tpc_cmpt.bin", eng, &err)) {
+        printf("[FWH FAIL] image parse: %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    int      rc = 0;
+    hbm_image hit[2];
+    const fw_image * images[2] = { &sched, &eng };
+    const char *     names[2]  = { "sched", "eng" };
+    for (int i = 0; i < 2; i++) {
+        if (!scal_init_place_hbm(fd, *images[i], hit[i], &err)) {
+            printf("[FWH FAIL] %s: %s\n", names[i], err.c_str());
+            rc = 1;
+            continue;
+        }
+        printf("[FWH INFO] %s hbm: %u B at dev 0x%llx (core 0x%08x)\n", names[i], hit[i].size,
+               (unsigned long long) hit[i].device_va, hit[i].core_addr);
+
+        // read it back with the same fence-free path and compare
+        std::vector<uint8_t> back(images[i]->hbm.size(), 0);
+        if (!scal_init_read_back(fd, back.data(), hit[i].device_va, (uint32_t) back.size(), &err)) {
+            printf("[FWH FAIL] %s hbm readback: %s\n", names[i], err.c_str());
+            rc = 1;
+        } else if (memcmp(back.data(), images[i]->hbm.data(), back.size()) != 0) {
+            printf("[FWH FAIL] %s hbm readback mismatch\n", names[i]);
+            rc = 1;
+        } else {
+            printf("[FWH PASS] %s hbm verified (%u B)\n", names[i], (uint32_t) back.size());
+        }
+    }
+
+    for (int i = 0; i < 2; i++) {
+        scal_init_release_hbm(fd, hit[i]);
+    }
+    printf("[FWH INFO] next (M3b): fill scheduler_config_t/engine_config_t, write the AUX "
+           "scratchpads by QMAN msg_short, RUN the cores, then the canary\n");
+    hlthunk_close(fd);
+    return rc;
+}
+
+// Diagnostic for a failed HBM copy: submit the same LIN_DMA ourselves and
+// report each stage (host map, submit, wait) so the failing layer is obvious.
+void bringup_copy_probe(hlthunk_session & s, uint64_t dst_va, const void * src, uint32_t size) {
+    const uint64_t src_va = hlthunk_host_memory_map(s.fd(), const_cast<void *>(src), 0, size);
+    printf("[FWH DIAG] host map src: 0x%llx (%u B)\n", (unsigned long long) src_va, size);
+    if (src_va == 0) {
+        return;
+    }
+
+    for (int use_fence = 1; use_fence >= 0; use_fence--) {
+        cb::builder b;
+        b.lin_dma(src_va, dst_va, size, cb::barrier::eng);
+        if (use_fence) {
+            b.fence(0, 1, 1);
+        }
+        hlthunk_session::cb_buffer cb;
+        if (!s.alloc_cb(cb, b.bytes().size())) {
+            printf("[FWH DIAG] fence=%d: cb alloc failed\n", use_fence);
+            continue;
+        }
+        memcpy(cb.host, b.bytes().data(), b.bytes().size());
+        const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.copy_qid());
+        uint32_t       status = 0xFFFF;
+        const bool     ok = seq != 0 && s.wait(seq, 3ull * 1000 * 1000, &status);
+        printf("[FWH DIAG] fence=%d: seq %llu, wait %s, status %u\n", use_fence, (unsigned long long) seq,
+               ok ? "OK" : "TIMEOUT", status);
+        s.free_cb(cb);
+        if (ok) {
+            break;
+        }
+    }
+    hlthunk_memory_unmap(s.fd(), src_va);
+}
+
 void usage() {    printf("gaudi-bringup — H3 card bring-up ladder (one rung per invocation)\n"
            "usage: gaudi-bringup <smoke|load_and_exe|tcl_readback|add_launch|sob_chain|arc_queue|scal_stream|full>\n"
            "                    [--timeout-us N] [--qid N] [--submit sched|legacy|stream] [--dump]\n"
@@ -952,6 +1085,8 @@ int main(int argc, char ** argv) {
         rc = rung_fw_image();
     } else if (rung == "fw_load") {
         rc = rung_fw_load();
+    } else if (rung == "fw_hbm") {
+        rc = rung_fw_hbm();
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {

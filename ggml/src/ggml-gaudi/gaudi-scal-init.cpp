@@ -26,6 +26,7 @@
 
 #include "gaudi-cb.h"
 #include "gaudi-hlthunk-shim.h"
+#include "gaudi-hlthunk-session.h"
 
 #include <cstring>
 #include <fstream>
@@ -264,6 +265,139 @@ bool scal_init_load_dccm(int fd, uint32_t core_id, const fw_image & img, bool ve
 
     if (mapped) {
         munmap(base, block_size);
+    }
+    return ok;
+}
+
+bool scal_init_place_hbm(int fd, const fw_image & img, hbm_image & out, std::string * err) {
+    if (fd < 0 || img.hbm.empty()) {
+        if (err != nullptr) {
+            *err = "hbm place: empty image";
+        }
+        return false;
+    }
+
+    const uint64_t size = ((uint64_t) img.hbm.size() + 0x1FFFFFull) & ~0x1FFFFFull;  // 2 MB rounded
+    const uint64_t handle =
+        hlthunk_device_memory_alloc(fd, size, /*page_size*/ 0x200000, /*contiguous*/ true, /*shared*/ false);
+    if (handle == 0) {
+        if (err != nullptr) {
+            *err = "hbm place: device_memory_alloc failed";
+        }
+        return false;
+    }
+
+    // device memory must live in the ARC-on-HBM window with the region base in
+    // the low 32 bits — that word IS the core address (scal's pool scheme,
+    // initMemoryPools: offset = 0x10000000 * addressExtensionIdx). Region 5 is
+    // scal's hbm_shared; we run exclusive, and the region registers still have
+    // to be programmed before the ARC can dereference it (M3b).
+    const uint64_t hint = ARC_HBM_WINDOW + ((uint64_t) HBM_REGION_INDEX << 28);
+    const uint64_t va   = hlthunk_device_memory_map(fd, handle, hint);
+    if (va == 0) {
+        hlthunk_device_memory_free(fd, handle);
+        if (err != nullptr) {
+            *err = "hbm place: device_memory_map failed";
+        }
+        return false;
+    }
+    if (va != hint) {
+        hlthunk_device_memory_free(fd, handle);
+        if (err != nullptr) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "hbm place: driver returned VA 0x%llx, hint was 0x%llx (not ARC-reachable)",
+                     (unsigned long long) va, (unsigned long long) hint);
+            *err = buf;
+        }
+        return false;
+    }
+
+    bool ok = false;
+    if (gaudi_hlthunk_is_stub()) {
+        memcpy(reinterpret_cast<void *>(uintptr_t(va)), img.hbm.data(), img.hbm.size());
+        ok = true;
+    } else {
+        // the device VAs are not host pointers: move the bytes with a plain
+        // LIN_DMA CB. Deliberately no fence/barrier — the QMAN fence counters
+        // are only initialised by the FW-load config, and a fence that never
+        // fires wedges the queue (observed on the card 2026-10-25).
+        const uint64_t src_va = hlthunk_host_memory_map(fd, const_cast<uint8_t *>(img.hbm.data()), 0,
+                                                        img.hbm.size());
+        if (src_va != 0) {
+            hlthunk_session & s = gaudi_session_for_fd(fd);
+            cb::builder      b;
+            b.lin_dma(src_va, va, (uint32_t) img.hbm.size(), cb::barrier::none);
+
+            hlthunk_session::cb_buffer cb;
+            if (s.alloc_cb(cb, b.bytes().size())) {
+                memcpy(cb.host, b.bytes().data(), b.bytes().size());
+                const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.copy_qid());
+                ok                 = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us);
+                s.free_cb(cb);
+            }
+            hlthunk_memory_unmap(fd, src_va);
+        }
+    }
+    if (!ok) {
+        hlthunk_device_memory_free(fd, handle);
+        if (err != nullptr) {
+            *err = "hbm place: copy into device memory failed";
+        }
+        return false;
+    }
+
+    out.handle    = handle;
+    out.device_va = va;
+    out.core_addr = (uint32_t) (va & 0xFFFFFFFFull);
+    out.size      = (uint32_t) img.hbm.size();
+    return true;
+}
+
+void scal_init_release_hbm(int fd, hbm_image & img) {
+    if (img.device_va != 0) {
+        hlthunk_memory_unmap(fd, img.device_va);
+        img.device_va = 0;
+    }
+    if (img.handle != 0) {
+        hlthunk_device_memory_free(fd, img.handle);
+        img.handle = 0;
+    }
+}
+
+bool scal_init_read_back(int fd, void * dst, uint64_t device_va, uint32_t size, std::string * err) {
+    if (fd < 0 || dst == nullptr || device_va == 0 || size == 0) {
+        if (err != nullptr) {
+            *err = "read back: bad arguments";
+        }
+        return false;
+    }
+    if (gaudi_hlthunk_is_stub()) {
+        memcpy(dst, reinterpret_cast<const void *>(uintptr_t(device_va)), size);
+        return true;
+    }
+
+    const uint64_t dst_va = hlthunk_host_memory_map(fd, dst, 0, size);
+    if (dst_va == 0) {
+        if (err != nullptr) {
+            *err = "read back: host map failed";
+        }
+        return false;
+    }
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    cb::builder      b;
+    b.lin_dma(device_va, dst_va, size, cb::barrier::none);
+
+    bool ok = false;
+    hlthunk_session::cb_buffer cb;
+    if (s.alloc_cb(cb, b.bytes().size())) {
+        memcpy(cb.host, b.bytes().data(), b.bytes().size());
+        const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.copy_qid());
+        ok                 = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us);
+        s.free_cb(cb);
+    }
+    hlthunk_memory_unmap(fd, dst_va);
+    if (!ok && err != nullptr) {
+        *err = "read back: LIN_DMA failed";
     }
     return ok;
 }

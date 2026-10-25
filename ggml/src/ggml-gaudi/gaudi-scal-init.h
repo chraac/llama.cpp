@@ -111,4 +111,31 @@ uint64_t scal_init_dccm_block(uint32_t core_id);
 // host-visible here, so a plain mapped write is the shorter path.
 bool scal_init_load_dccm(int fd, uint32_t core_id, const fw_image & img, bool verify, std::string * err = nullptr);
 
+// Where an image's HBM section ended up. The FW dereferences this memory at
+// runtime, so it must be ARC-reachable (region 4..7); the core address is the
+// low 32 bits of the driver-assigned VA, exactly like the host-pool scheme.
+struct hbm_image {
+    uint64_t handle    = 0;  // device-memory handle, for release
+    uint64_t device_va = 0;  // 64-bit VA (QMAN / descriptors)
+    uint32_t core_addr = 0;  // 32-bit ARC address (what the FW config gets)
+    uint32_t size      = 0;  // bytes copied
+};
+
+// ARC-on-HBM window (RESERVED_VA_RANGE_FOR_ARC_ON_HBM_START) and the region
+// this backend places the FW images in (scal's hbm_shared uses 5).
+constexpr uint64_t ARC_HBM_WINDOW   = 0x1001900000000000ull;
+constexpr uint32_t HBM_REGION_INDEX = 5;
+constexpr uint64_t ARC_HBM_HINT     = ARC_HBM_WINDOW + ((uint64_t) HBM_REGION_INDEX << 28);
+
+// Allocate 2 MB-aligned device memory in the ARC-on-HBM window at the hinted
+// VA (the driver must honour the hint — scal asserts on it), map it and copy
+// the image's HBM section in with a fence-free LIN_DMA CB.
+bool scal_init_place_hbm(int fd, const fw_image & img, hbm_image & out, std::string * err = nullptr);
+void scal_init_release_hbm(int fd, hbm_image & img);
+
+// Read device memory back into a host buffer with the same fence-free LIN_DMA
+// path (the session's copy_d2h appends a QMAN fence, which we cannot use
+// before the FW config initialises the fence counters).
+bool scal_init_read_back(int fd, void * dst, uint64_t device_va, uint32_t size, std::string * err = nullptr);
+
 }  // namespace ggml::gaudi
