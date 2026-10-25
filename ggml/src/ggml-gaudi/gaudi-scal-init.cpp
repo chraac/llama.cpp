@@ -28,6 +28,7 @@
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <utility>
@@ -465,7 +466,17 @@ uint64_t scal_init_aux_addr(const core_config & c) {
     // The AUX block sits 0x8000 below the scheduler's DCCM (mmARC_FARM_ARC0_
     // AUX_BASE - mmARC_FARM_ARC0_DCCM0_BASE = -0x8000) and 0x8000 above the
     // local 64 KB QMAN window for a co-located QMAN.
-    return c.local ? (QMAN_LOCAL_ADDRESS + 0x8000) : (c.dccm_block - 0x8000);
+    // GAUDI_SCAL_AUX=phys selects the physical AUX block (dcore0/tpc0 ->
+    // 0x1000007FFC008000) instead of the local-aperture form; the aperture one
+    // stalls the QMAN on this KMD (card-observed), so both are probeable.
+    static const bool aux_phys = [] {
+        const char * v = getenv("GAUDI_SCAL_AUX");
+        return v != nullptr && strcmp(v, "phys") == 0;
+    }();
+    if (c.local) {
+        return aux_phys ? (c.dccm_block + 0x8000) : (QMAN_LOCAL_ADDRESS + 0x8000);
+    }
+    return c.dccm_block - 0x8000;
 }
 
 uint32_t scal_init_fence_sp_value(const core_config & c) {
@@ -480,6 +491,17 @@ bringup_program scal_init_build_config_program(const core_config & c) {
 
     cb::builder b;
     const uint32_t cp = 4;  // lower CP index (upperCP=false)
+
+    // aux write: msg_short through cp_msg_base3 (the reference path), or a
+    // plain msg_long to the full 64-bit aux address (bisect alternative)
+    const uint64_t aux_base = scal_init_aux_addr(c);
+    auto aux_write = [&](uint32_t reg_off, uint32_t value) {
+        if ((c.stages & CFG_STAGE_MSG_LONG) != 0) {
+            b.msg_long(aux_base + reg_off, value, cb::barrier::none);
+        } else {
+            b.msg_short_raw(AUX_MSG_BASE_INDEX, (uint16_t) reg_off, value, cb::barrier::none);
+        }
+    };
 
     // (0) seed each CP's message base pointer: the core's DCCM (local CP gets
     // the 64 KB local window). Without this the aux writes below would land in
@@ -506,7 +528,7 @@ bringup_program scal_init_build_config_program(const core_config & c) {
         b.wreg32(qman_fence0_cnt(cp), 0, cb::barrier::none);
         b.fence(0, 1, 1, cb::barrier::eng);
     }
-    if ((c.stages & CFG_STAGE_AUX) == 0) {
+    if ((c.stages & (CFG_STAGE_ARC_NUM | CFG_STAGE_HBM0 | CFG_STAGE_SP)) == 0) {
         const std::vector<uint8_t> & bytes = b.bytes();
         if (bytes.size() <= sizeof(out.bytes)) {
             memcpy(out.bytes, bytes.data(), bytes.size());
@@ -517,19 +539,23 @@ bringup_program scal_init_build_config_program(const core_config & c) {
 
     // (2) HBM0 region: msb = high 32 bits of the pool VA, lsb = low 32 / 256MB,
     // offset = the image slot inside the pool
-    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_HBM0_MSB, (uint32_t) (c.hbm_base_va >> 32), cb::barrier::none);
-    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_HBM0_LSB,
-                    (uint32_t) ((c.hbm_base_va & 0xFFFFFFFFull) >> 28), cb::barrier::none);
-    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_HBM0_OFFSET, c.hbm_offset, cb::barrier::none);
+    if ((c.stages & CFG_STAGE_HBM0) != 0) {
+        aux_write(AUX_REG_HBM0_MSB, (uint32_t) (c.hbm_base_va >> 32));
+        aux_write(AUX_REG_HBM0_LSB, (uint32_t) ((c.hbm_base_va & 0xFFFFFFFFull) >> 28));
+        aux_write(AUX_REG_HBM0_OFFSET, c.hbm_offset);
+    }
 
     // (3) identity
-    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_ARC_NUM, c.core_id, cb::barrier::none);
+    if ((c.stages & CFG_STAGE_ARC_NUM) != 0) {
+        aux_write(AUX_REG_ARC_NUM, c.core_id);
+    }
 
     // (4) scratchpads: SP0 = completion fence, SP1/SP2 = config address + size
-    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_SCRATCHPAD + 0, scal_init_fence_sp_value(c),
-                    cb::barrier::none);
-    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_SCRATCHPAD + 4, c.config_addr, cb::barrier::none);
-    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_SCRATCHPAD + 8, c.config_size, cb::barrier::none);
+    if ((c.stages & CFG_STAGE_SP) != 0) {
+        aux_write(AUX_REG_SCRATCHPAD + 0, scal_init_fence_sp_value(c));
+        aux_write(AUX_REG_SCRATCHPAD + 4, c.config_addr);
+        aux_write(AUX_REG_SCRATCHPAD + 8, c.config_size);
+    }
 
     const std::vector<uint8_t> & bytes = b.bytes();
     if (bytes.size() > sizeof(out.bytes)) {

@@ -184,11 +184,14 @@ inline constexpr uint32_t qman_fence0_rdata(uint32_t cp) { return 0xA290 + 4 * c
 
 // Program stages (bisect knob: a wrong aux write stalls the QMAN, so each
 // group can be submitted on its own from the rung)
-constexpr uint32_t CFG_STAGE_BASE2  = 0x1;  // seed cp_msg_base2 for 5 CPs
-constexpr uint32_t CFG_STAGE_BASE3  = 0x2;  // point cp_msg_base3 at the AUX block
-constexpr uint32_t CFG_STAGE_FLUSH  = 0x4;  // fence counter reset + fence
-constexpr uint32_t CFG_STAGE_AUX    = 0x8;  // hbm0 / arc_num / scratchpads
-constexpr uint32_t CFG_STAGE_ALL    = 0xF;
+constexpr uint32_t CFG_STAGE_BASE2   = 0x01;  // seed cp_msg_base2 for 5 CPs
+constexpr uint32_t CFG_STAGE_BASE3   = 0x02;  // point cp_msg_base3 at the AUX block
+constexpr uint32_t CFG_STAGE_FLUSH   = 0x04;  // fence counter reset + fence
+constexpr uint32_t CFG_STAGE_ARC_NUM = 0x08;  // aux arc_num (a single msg_short)
+constexpr uint32_t CFG_STAGE_HBM0    = 0x10;  // aux hbm0 msb/lsb/offset
+constexpr uint32_t CFG_STAGE_SP      = 0x20;  // aux scratchpads SP0/SP1/SP2
+constexpr uint32_t CFG_STAGE_MSG_LONG = 0x40;  // aux writes as msg_long (full 64-bit addr) instead of msg_short+base3
+constexpr uint32_t CFG_STAGE_ALL     = 0x3F;
 
 struct bringup_program {
     uint8_t  bytes[512];
@@ -205,7 +208,7 @@ struct core_config {
     uint32_t hbm_offset   = 0;      // coreIdx * 256KB
     uint64_t qman_dccm    = 0;      // DCCM block of the QMAN that runs the program
     bool     local        = true;   // qman co-located with the core (TPC) vs farm (scheduler)
-    uint32_t stages       = 0xF;    // bisect knob, see CFG_STAGE_*
+    uint32_t stages       = CFG_STAGE_ALL;  // bisect knob, see CFG_STAGE_*
 };
 
 // The AUX block address this core's msg_base3 has to point at: the core's own

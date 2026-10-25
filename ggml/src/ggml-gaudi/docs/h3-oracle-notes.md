@@ -565,3 +565,35 @@ in `irq/137-gaudi2` while modules were unloaded under a wedged CS, leaving
 and `addr`/`data32`/`data64` (MMIO read/write — but `hl_access_mem` rejected
 0x4E90180 and 0x40000000 as "invalid addr", so its allow-list needs finding
 before it can be used as a register oracle).
+
+**8. M3b bisect result: every QMAN message write stalls.** On the card, with a
+fresh device per run and a `hard_reset` between attempts:
+
+- base2 seeding (stage 0x01) — completes
+- + base3 (0x03) — completes
+- + **one** aux `msg_short` (`arc_num`, 0x0B) — **stalls**
+- aux via `msg_long` to the same address (0x4B) — **stalls**
+- aux at the physical block `0x1000007FFC008000` instead of the local aperture
+  `0x1000007FFCA08000` (`GAUDI_SCAL_AUX=phys`) — **stalls**
+
+So it is not the fence, not the packet type, and not the choice between the two
+address forms: the QMAN will not accept a message write to the engine AUX block
+from our CB. Every stall also leaves the device latching `PCIE_ADDR_DEC_ERR`
+(uncorrectable events increment), i.e. the write is going somewhere undecodable.
+
+Working hypothesis for the next session: one of the *earlier* writes in the
+reference program — most likely `cp_ext_switch` / the CP message-path setup in
+`resetQMANs` — is what makes externals writable, and our reset program (which
+only sets `cp_ext_switch=0` as scal does) is not equivalent on this KMD.
+Do not keep guessing: get scal's actual CBs.
+
+**The decisive next step — dump scal's own init command buffers.** The card
+host runs a working Synapse stack, and scal submits its init through
+`hlthunk_command_submission` just like us. An `LD_PRELOAD` shim that
+intercepts `hlthunk_command_submission` / `hlthunk_host_memory_map` and dumps
+every CB (device VA, size, first N bytes) while a minimal Synapse program
+initialises the device gives us, in one run: the exact packet order, the exact
+aux addresses and the exact `cp_msg_base2/3` values scal programs — replacing
+every remaining guess in M3b. Keep the dump offline (it is Intel binary
+behaviour, not source) and encode only what we need as constants, with the
+`createCoreConfigQmanProgram` lines as the citation.
