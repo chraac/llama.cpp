@@ -139,17 +139,25 @@ TEST_F(HlthunkLauncherTest, LaunchSequenceJournaledAndUploadHappensOnce) {
     fclose(f);
     ASSERT_TRUE(load_tpc_elf(buf.data(), buf.size(), probe, err)) << err;
 
-    // journal: exactly one kernel-upload LIN_DMA of the .text size, and two
+    // journal: exactly one kernel-upload LIN_DMA of the .text size, two
     // launch CBs each carrying 3 (WREG_BULK, WREG_32) TCL pairs + CP_DMA +
-    // SOB + fence
-    uint32_t uploads = 0, launches = 0;
+    // the SOB completion tail — all riding the sched-ARC envelope (default
+    // transport) — plus one completion-DB init CB (CQ config MSG_LONGs)
+    uint32_t uploads = 0, launches = 0, inits = 0;
     for (uint32_t i = 0; i < journal.count(); i++) {
         const ggml_gaudi_stub_journal_entry * e = journal.get(i);
         ASSERT_NE(e, nullptr);
         if (e->opcodes[0] == PACKET_LIN_DMA && e->lin_dma_size == probe.tpc_binary_size) {
             uploads++;
+        } else if (count_opcodes(e, PACKET_CP_DMA) == 0) {
+            // completion-DB init CB: MSG_LONG CQ-config block first
+            EXPECT_EQ(e->sched_arc, 1u);
+            EXPECT_GE(count_opcodes(e, PACKET_MSG_LONG), 7u);
+            inits++;
         } else {
-            EXPECT_EQ(e->qid, gaudi2_tpc_qid(0)) << "launch CB on the wrong queue";
+            EXPECT_EQ(e->sched_arc, 1u) << "default transport rides the envelope";
+            EXPECT_EQ(e->arc_cpu_id, 6u) << "launch CB must target the TPC engine ARC";
+            EXPECT_EQ(e->arc_eng_group, 1u);
             EXPECT_EQ(count_opcodes(e, PACKET_WREG_BULK), 3u);
             EXPECT_EQ(count_opcodes(e, PACKET_WREG_32), 3u);
             EXPECT_GE(count_opcodes(e, PACKET_CP_DMA), 1u);
@@ -159,6 +167,7 @@ TEST_F(HlthunkLauncherTest, LaunchSequenceJournaledAndUploadHappensOnce) {
     }
     EXPECT_EQ(uploads, 1u) << "kernel ELF must upload once across launches";
     EXPECT_EQ(launches, 2u);
+    EXPECT_EQ(inits, 1u);
 }
 
 TEST_F(HlthunkLauncherTest, UnknownKernelFailsCleanly) {

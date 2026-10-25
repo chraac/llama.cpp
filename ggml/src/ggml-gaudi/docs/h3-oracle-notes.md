@@ -223,3 +223,84 @@ source patches + `nic_ports_ext_mask=0` — builder-repo `scripts/fix-driver-one
 re-applies them after any dkms reinstall; **`iommu=pt` must stay in the kernel cmdline**
 (1.24.1 host-resident PMMU panics otherwise). Firmware: preboot 1.19.0/fw-56.1.0,
 boot-fit 62.6.2-sec-11.
+
+## 11. The sched-ARC submission protocol (mined 2026-10-25, kernel-deb-verified)
+
+Everything §10 pointed at, now pinned fact by fact. Sources: the pin's own tests
+(`tests/common/hlthunk_tests_arc.c`, `tests/common/hlthunk_completion.c`, MIT; ref
+copies stashed in the builder repo `build_gaudi/`) plus the 1.24.1 dkms deb (the exact
+driver on the card). Implemented as `gaudi-sched-arc` + `gaudi-completion`
+(transport) and `gaudi-arc-cmds.h` (layout).
+
+### Transport — not doorbells, not a new CS ioctl
+
+1. `hlthunk_debug(fd, {op=HL_DEBUG_OP_SET_MODE, enable=1})` — device must be in debug
+   mode or the op below returns EPERM (kernel `hl_debug_op_requires_debug`,
+   habanalabs_ioctl.c:1637 of the 1.24.1 deb).
+2. `hlthunk_debug(fd, {op=HL_DEBUG_OP_SCHED_SUBMIT_BUF=1031,
+   input=hl_debug_params_scheduler{cpu_id=0, queue_id=0, buffer=&cmd, size}})`.
+   Kernel (`gaudi2_scheduler_submit_buf`, gaudi2.c:12516 of the deb) does a plain
+   dword-by-dword `WREG32(mmARC_FARM_ARC0_AUX + ARC_AUX_DCCM_QUEUE_PUSH_REG_0)` —
+   pushes the command into sched ARC0's DCCM FIFO. Constraints: size ≤
+   MAX_SCHEDULER_BUF_SIZE (128), multiple of 4, queue_id must be 0.
+3. The command is a `sched_arc_cmd_dispatch_static_ecb_t` (engines-arc
+   `common/include/arc_sched_packets.h`, SPDX-MIT) — **20 packed bytes**:
+   `{opcode:5 = 0 (DISPATCH_STATIC_ECB), predicate:5, engine_group_type:4,
+   reserved:18 | size:u32 | engine_cpu_id:u32 | addr:u64}`. `addr` = device VA of the
+   ECB (our user CB), `size` = payload bytes.
+4. FW pops it from the DCCM queue and broadcasts `{addr, size, engine_cpu_id}` to
+   every enabled engine ARC of `engine_group_type`; only the ARC whose cpu matches
+   acts — it pushes addr/size into its QMAN CQ fetcher and the QMAN HW fetches +
+   executes the CB. FW-side chain: engines-arc `scheduler/src/qman_cmds.c:52`.
+
+Queue→(cpu, group) for our qids (hlthunk_tests_gaudi2_ref.c:335/494):
+`qid 20 (DCORE0_TPC_0_0) → CPU_ID_TPC_QMAN_ARC0 = 6, ENG_GROUP_TPC_COMPUTE = 1`;
+`qid 0 (PDMA_0_0) → CPU_ID_PDMA_QMAN_ARC0 = 41, ENG_GROUP_PDMA_TX_CMD = 8`.
+TPC cpu = 6 + 6·dcore + tpc; the 25th TPC (qid 44 → ARC24) carries
+ENG_GROUP_INVALID (isolated, never broadcast to). Full enums vendored in
+`gaudi-arc-cmds.h`.
+
+### Completion — no CS seq exists on this path
+
+The tests use pure-HW SOB/monitor/CQ (tests-common `hlthunk_completion.c`),
+FW-independent:
+
+- **CQ**: `hlthunk_request_mapped_command_buffer` + `mmap` +
+  `hlthunk_get_mapped_cb_device_va_by_handle`; an 8-byte CQ in counter mode
+  (`CQ_INC_MODE=1`, "64 bits with data increment") — every monitor payload adds to
+  the counter. Configured by MSG_LONG writes to the SM GLBL CQ registers
+  (`CQ_BASE_ADDR_L/H`, `CQ_SIZE_LOG2`, `LBW_ADDR_L/H` = virtual-MSIX doorbell,
+  `LBW_DATA` = interrupt id, `CQ_INC_MODE`; gaudi2 reg values vendored in
+  `vendor/asic_reg/gaudi2/dcore0_sync_mngr_regs.h`).
+- **Monitor** (short mode): one MSG_SHORT config word (`MON_CONFIG`: cq_en + lbw_en +
+  wr_num) + PAY_ADDRL (= the CQ id when cq-targeted) / PAY_ADDRH / PAY_DATA (payload),
+  then the arm (`MON_ARM`: mode bit 1 = SOB_EQUAL, threshold, sob selection via
+  group_id = sob/8 + mask = ~(1<<(sob&7))). Offsets are msg_short base-0 relative to
+  `MON_PAY_ADDRL_0 = 0x4108000`.
+- **SOB writes**: msg_short with **base=1**, `msg_addr_offset = sob_id*4`, value =
+  so_upd{sync_value:15, mode(0=set/1=inc)} — the H2 emitter omitted the base bit;
+  fixed, goldens regenerated.
+- **Per submission**: patch the CB tail with `[SOB set 0][monitor arm EQ n_chunks]`
+  on the group's first CB and a trailing `[SOB inc 1, EB+MB]` on every CB; the
+  monitor fires on the last increment and bumps the counter CQ. Wait =
+  `hlthunk_wait_for_interrupt_by_handle(fd, cq_handle, 0, target, intid, …)` (the
+  MSIX doorbell wakes it), host-memory poll of the mapped CQ as fallback.
+- **Bootstrap**: the init CB (CQ config + sync-object clear) is itself dispatched
+  through the envelope; its completion is observed by polling the mmap'd CQ memory.
+- **Multi-session**: sync-object pools are device-global; our device fd and launcher
+  fd each get a distinct slot (`first_available_* + slot`) so a second init can never
+  re-point the first session's CQ.
+
+Simplification vs the reference: no payload CQ / per-entry SOB pool — that machinery
+identifies out-of-order completions across submitters; this backend is
+single-in-flight (submit → wait → submit) under one submission lock, so the counter
+alone is exact. H4's async launcher revisit will revisit if needed.
+
+### Known risk (carried to P1)
+
+The scheduler FW source we have is the C++ BFM build; production FW consumes scal's
+HBW rings (`ccb_t` in DCCM, scal_rt_gaudi2.cpp:175) and *should* also poll the DCCM
+command queue, but that's unproven until the card session. Fallback (only if silent):
+scal-style ccb registration in mapped sched-ARC DCCM (`hlthunk_get_hw_block` of the
+ARC AUX block) — bigger lift; diagnose first via DCCM queue pi/ci + canary
+(`--dump-arc` bringup flag, P1 failure ladder step b).

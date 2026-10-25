@@ -55,6 +55,11 @@ using hlthunk_wait_for_cs_pfn_t                = decltype(&hlthunk_wait_for_cs);
 using hlthunk_host_memory_map_flags_pfn_t      = decltype(&hlthunk_host_memory_map_flags);
 using hlthunk_get_version_pfn_t                = decltype(&hlthunk_get_version);
 using hlthunk_get_mapped_cb_device_va_pfn_t    = decltype(&hlthunk_get_mapped_cb_device_va_by_handle);
+using hlthunk_debug_pfn_t                      = decltype(&hlthunk_debug);
+using hlthunk_get_sync_manager_info_pfn_t      = decltype(&hlthunk_get_sync_manager_info);
+using hlthunk_wait_for_interrupt_pfn_t         = decltype(&hlthunk_wait_for_interrupt);
+using hlthunk_wait_for_interrupt_by_handle_pfn_t = decltype(&hlthunk_wait_for_interrupt_by_handle);
+using hlthunk_get_hw_block_pfn_t               = decltype(&hlthunk_get_hw_block);
 
 static hlthunk_open_pfn_t                  hlthunk_open_pfn;
 static hlthunk_close_pfn_t                 hlthunk_close_pfn;
@@ -75,6 +80,11 @@ static hlthunk_wait_for_cs_pfn_t                hlthunk_wait_for_cs_pfn;
 static hlthunk_host_memory_map_flags_pfn_t      hlthunk_host_memory_map_flags_pfn;
 static hlthunk_get_version_pfn_t                hlthunk_get_version_pfn;
 static hlthunk_get_mapped_cb_device_va_pfn_t    hlthunk_get_mapped_cb_device_va_by_handle_pfn;
+static hlthunk_debug_pfn_t                      hlthunk_debug_pfn;
+static hlthunk_get_sync_manager_info_pfn_t      hlthunk_get_sync_manager_info_pfn;
+static hlthunk_wait_for_interrupt_pfn_t         hlthunk_wait_for_interrupt_pfn;
+static hlthunk_wait_for_interrupt_by_handle_pfn_t hlthunk_wait_for_interrupt_by_handle_pfn;
+static hlthunk_get_hw_block_pfn_t               hlthunk_get_hw_block_pfn;
 
 // resolved wrappers; reachable only after a successful gaudi_hlthunk_load()
 // (callers gate device creation on it), a null pfn here is a programming error
@@ -157,6 +167,30 @@ char * hlthunk_get_version() {
     return hlthunk_get_version_pfn();
 }
 
+int hlthunk_debug(int fd, struct hl_debug_args * debug) {
+    return hlthunk_debug_pfn(fd, debug);
+}
+
+int hlthunk_get_sync_manager_info(int fd, int dcore_id, struct hlthunk_sync_manager_info * info) {
+    return hlthunk_get_sync_manager_info_pfn(fd, dcore_id, info);
+}
+
+int hlthunk_wait_for_interrupt(int fd, void * addr, uint64_t target_value, uint32_t interrupt_id,
+                               uint64_t timeout_us, uint32_t * status) {
+    return hlthunk_wait_for_interrupt_pfn(fd, addr, target_value, interrupt_id, timeout_us, status);
+}
+
+int hlthunk_wait_for_interrupt_by_handle(int fd, uint64_t cq_counters_handle, uint64_t cq_counters_offset,
+                                         uint64_t target_value, uint32_t interrupt_id, uint64_t timeout_us,
+                                         uint32_t * status) {
+    return hlthunk_wait_for_interrupt_by_handle_pfn(fd, cq_counters_handle, cq_counters_offset, target_value,
+                                                    interrupt_id, timeout_us, status);
+}
+
+int hlthunk_get_hw_block(int fd, uint64_t block_address, uint32_t * block_size, uint64_t * handle) {
+    return hlthunk_get_hw_block_pfn(fd, block_address, block_size, handle);
+}
+
 // library loading
 
 struct gaudi_hlthunk_state {
@@ -231,6 +265,14 @@ static const gaudi_hlthunk_state & gaudi_hlthunk_state_get() {
             GAUDI_DLSYM(hlthunk_host_memory_map_flags_pfn_t, hlthunk_host_memory_map_flags_pfn,
                         hlthunk_host_memory_map_flags);
             GAUDI_DLSYM(hlthunk_get_version_pfn_t, hlthunk_get_version_pfn, hlthunk_get_version);
+            GAUDI_DLSYM(hlthunk_debug_pfn_t, hlthunk_debug_pfn, hlthunk_debug);
+            GAUDI_DLSYM(hlthunk_get_sync_manager_info_pfn_t, hlthunk_get_sync_manager_info_pfn,
+                        hlthunk_get_sync_manager_info);
+            GAUDI_DLSYM(hlthunk_wait_for_interrupt_pfn_t, hlthunk_wait_for_interrupt_pfn,
+                        hlthunk_wait_for_interrupt);
+            GAUDI_DLSYM(hlthunk_wait_for_interrupt_by_handle_pfn_t, hlthunk_wait_for_interrupt_by_handle_pfn,
+                        hlthunk_wait_for_interrupt_by_handle);
+            GAUDI_DLSYM(hlthunk_get_hw_block_pfn_t, hlthunk_get_hw_block_pfn, hlthunk_get_hw_block);
 #undef GAUDI_DLSYM
 
             s.path   = candidates[i];

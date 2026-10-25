@@ -5,11 +5,15 @@ Raw command-submission backend for Habana Gaudi 2: mainline-style KMD + `libhlth
 `agent-plans/llama.cpp/gaudi/ggml-gaudi-design-notes.md` + route plan
 (`ggml-gaudi-plan-hlthunk.md`); the H3 evidence base lives in `docs/h3-oracle-notes.md`.
 
-**Status (2026-10-24):** H0–H2 done (scaffold, shim+stub+mock ADD e2e, TPC kernels +
+**Status (2026-10-25):** H0–H2 done (scaffold, shim+stub+mock ADD e2e, TPC kernels +
 sim + CB goldens). **H3a done**: full CS/CB shim, v20 ELF decoder, session + real
 LIN_DMA copies, the real `hlthunk` launcher, and the `gaudi-bringup` ladder — all
-CI-green against the stub. Remaining: **H3b card bring-up** (rung ladder on the remote
-host via `run_device.sh`), then the H4/H5 op ladder.
+CI-green against the stub. **Rung-1 v2 (sched-ARC transport) implemented**: the first
+card session proved legacy direct-queue submissions dead on this platform (f/w scal
+scheduler owns the queues, oracle-notes §10), so submissions now ride the
+debug-ioctl ECB envelope + pure-HW SOB/monitor/CQ completion (oracle-notes §11) —
+CI-green against the stub, card verification is the next session. Remaining: **H3b
+card bring-up** (rung ladder on the remote host via `run_device.sh`), then H4/H5.
 
 ## Layout
 
@@ -21,11 +25,14 @@ host via `run_device.sh`), then the H4/H5 op ladder.
 | `gaudi-kernel-loader.{h,cpp}` | kernel ELF decode + upload-once cache |
 | `gaudi-hlthunk-shim.{h,cpp}` | dlopen'd libhlthunk pfns (ABI pinned to hl-thunk @ 2a06732) |
 | `gaudi-hlthunk-session.{h,cpp}` | per-fd session: user CBs, submit/wait, LIN_DMA copies |
+| `gaudi-arc-cmds.h` | sched-ARC dispatch envelope + queue→(cpu, group) tables (vendored MIT) |
+| `gaudi-sched-arc.{h,cpp}` | rung-1 v2 transport: debug-mode gate + SCHED_SUBMIT_BUF carrier |
+| `gaudi-completion.{h,cpp}` | pure-HW completion DB: counter CQ + SOB/monitor tail patching |
 | `gaudi-cb.{h,cpp}` | QMAN packet builder + golden-byte tests (`tests/cb_golden/`) |
 | `gaudi-qids.h` | queue ids pinned from the driver UAPI |
 | `gaudi-tpc-elf.{h,cpp}` | MIT-clean tpc-clang v20 ELF decoder (header == `.tpc_metadata`) |
 | `kernels/` | TPC-C kernels + glue + sim gtests (habanatools-gated) |
-| `test_stubs/` | CI stub libhlthunk (+ submission journal) |
+| `test_stubs/` | CI stub libhlthunk (+ submission journal + mini sync manager) |
 | `tests/` | host gtests + `gaudi-bringup` |
 
 ## Environment knobs
@@ -34,6 +41,7 @@ host via `run_device.sh`), then the H4/H5 op ladder.
 |---|---|
 | `GGML_GAUDI_LAUNCH` | launcher selection: `mock` (default/auto) \| `hlthunk` (real; falls back to mock without a device) |
 | `GGML_GAUDI_KERNEL_PATH` | kernel ELF dir (default `./kernels`; files `<name>_gaudi2.o`, `ggml_` prefix stripped) |
+| `GAUDI_SUBMIT` | submission transport: `sched` (default — f/w scal scheduler via the ECB envelope) \| `legacy` (direct user-CB CS chunks, stock systems) |
 | `GGML_GAUDI_FAKE` | path to `libggml-gaudi-stub.so` — CI mode (fake device over an mmap pool) |
 | `GGML_GAUDI_STUB_COMPUTE` | `1`: the mock launcher CPU-computes claimed ops over the stub pool |
 | `GGML_GAUDI_LIBRARY` | explicit libhlthunk path (default SONAMEs `libhlthunk.so` / `libhl-thunk.so`) |
@@ -53,6 +61,16 @@ run_device.sh --host <user@host> -- ./gaudi-bringup add_launch    # rung 4: ADD 
 run_device.sh --host <user@host> -- ./gaudi-bringup sob_chain     # rung 5
 run_device.sh --host <user@host> --env GGML_GAUDI_LAUNCH=hlthunk  # B6: exit criteria
 ```
+
+Submissions default to the **sched-ARC transport** (rung-1 v2): each CB is dispatched
+to the f/w scal scheduler through the `SCHED_SUBMIT_BUF` debug ioctl as a
+dispatch-static-ECB envelope, and completion rides pure-HW SOB/monitor/CQ —
+`GAUDI_SUBMIT=legacy` (or `--submit legacy`) keeps the v1 direct-queue CS chunks for
+stock systems. **Rung-1 v2 expected pass** = the smoke rung's CQ-counter line moves:
+the envelope executed on production FW. If it hangs silently: (a) check
+dmesg/`hl-smi`, (b) map sched ARC0's DCCM and watch the queue pi/ci + canary, (c) try
+the PDMA copy queue (`--qid 0`), (d) driver reload, then the scal-ccb fallback task
+(oracle-notes §11 risk note).
 
 `--shell` drops into the device container for debugfs/root probes. Rung 3 fixes
 are data edits (TCL stride/word order in `gaudi-cb`) + a golden regen

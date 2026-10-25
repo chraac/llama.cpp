@@ -42,6 +42,12 @@ struct ggml_gaudi_stub_journal_entry {
     uint64_t lin_dma_dst;
     uint64_t lin_dma_size;
     uint8_t  malformed;   // parse failed -> the submission was rejected
+    // sched-ARC envelope (rung-1 v2): this CB arrived via the debug-ioctl
+    // SCHED_SUBMIT_BUF carrier instead of a CS; qid stays 0 and the engine
+    // ARC routing is recorded explicitly
+    uint8_t  sched_arc;       // 1 = envelope submission
+    uint32_t arc_cpu_id;      // engine ARC cpu the envelope named
+    uint32_t arc_eng_group;   // engine group of the broadcast
 };
 
 #ifdef __cplusplus
@@ -51,6 +57,10 @@ extern "C" {
 uint32_t ggml_gaudi_stub_journal_count(void);
 const ggml_gaudi_stub_journal_entry * ggml_gaudi_stub_journal_get(uint32_t index);
 void     ggml_gaudi_stub_journal_reset(void);
+
+// device debug-mode flag as driven by HL_DEBUG_OP_SET_MODE (the SCHED_SUBMIT_BUF
+// carrier rejects submissions while it is off, like the real EPERM gate)
+uint32_t ggml_gaudi_stub_debug_mode(void);
 
 #ifdef __cplusplus
 }

@@ -26,17 +26,31 @@
 #include "gaudi-hlthunk-session.h"
 
 #include "gaudi-cb.h"
+#include "gaudi-sched-arc.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace ggml::gaudi {
 
+// read per call so tests/scripts can flip it without restarting the process
+submit_transport gaudi_submit_transport_from_env() {
+    const char * t = getenv("GAUDI_SUBMIT");
+    if (t != nullptr && strcmp(t, "legacy") == 0) {
+        return submit_transport::legacy;
+    }
+    return submit_transport::sched_arc;  // rung-1 v2 default
+}
+
 hlthunk_session::~hlthunk_session() {
     // an attached fd is owned by the device/backend, not the session
+    if (fd_ >= 0 && gaudi_sched_arc_debug_mode_active(fd_)) {
+        gaudi_sched_arc_debug_mode_release(fd_);
+    }
 }
 
 bool hlthunk_session::attach(int fd) {
@@ -128,11 +142,7 @@ void hlthunk_session::free_cb(cb_buffer & cb) {
     cb = cb_buffer{};
 }
 
-uint64_t hlthunk_session::submit(const cb_buffer & cb, uint32_t payload_bytes, uint32_t qid) {
-    if (!ok() || cb.device_va == 0 || payload_bytes == 0 || payload_bytes > cb.capacity) {
-        return 0;
-    }
-
+uint64_t hlthunk_session::submit_legacy(const cb_buffer & cb, uint32_t payload_bytes, uint32_t qid) {
     hl_cs_chunk chunk{};
     chunk.cb_handle      = cb.device_va;  // user CB: the mapped device VA
     chunk.queue_index    = qid;
@@ -150,9 +160,74 @@ uint64_t hlthunk_session::submit(const cb_buffer & cb, uint32_t payload_bytes, u
     return out.seq;
 }
 
+uint64_t hlthunk_session::submit(cb_buffer & cb, uint32_t payload_bytes, uint32_t qid) {
+    if (!ok() || cb.device_va == 0 || payload_bytes == 0 || payload_bytes > cb.capacity) {
+        return 0;
+    }
+
+    if (gaudi_submit_transport_from_env() == submit_transport::sched_arc) {
+        // completion DB lazily brings up CQ + sync objects on first use (its
+        // init CB rides the envelope too)
+        if (!comp_.ensure_init(fd_, hw_ip_, copy_qid())) {
+            return 0;
+        }
+        payload_bytes = comp_.patch_group_tail((uint8_t *) cb.host, cb.capacity, payload_bytes,
+                                               /*first_in_group*/ true, /*group_chunks*/ 1);
+        if (payload_bytes == 0 || !gaudi_sched_arc_dispatch_ecb(fd_, cb.device_va, payload_bytes, qid)) {
+            return 0;
+        }
+        last_was_sched_ = true;
+        return comp_.next_seq();
+    }
+
+    last_was_sched_ = false;
+    return submit_legacy(cb, payload_bytes, qid);
+}
+
+uint64_t hlthunk_session::submit_group(cb_buffer * cbs, const uint32_t * payloads, uint32_t n, uint32_t qid) {
+    if (!ok() || cbs == nullptr || payloads == nullptr || n == 0) {
+        return 0;
+    }
+    if (gaudi_submit_transport_from_env() != submit_transport::sched_arc) {
+        // legacy transport: fall back to one CS with n chunks
+        std::vector<hl_cs_chunk> chunks(n);
+        for (uint32_t i = 0; i < n; i++) {
+            chunks[i].cb_handle      = cbs[i].device_va;
+            chunks[i].queue_index    = qid;
+            chunks[i].cb_size        = payloads[i];
+            chunks[i].cs_chunk_flags = GAUDI_HL_CS_CHUNK_FLAGS_USER_ALLOC_CB;
+        }
+        hlthunk_cs_in  in{};
+        hlthunk_cs_out out{};
+        in.chunks_execute     = chunks.data();
+        in.num_chunks_execute = n;
+        last_was_sched_       = false;
+        return hlthunk_command_submission(fd_, &in, &out) != 0 ? 0 : out.seq;
+    }
+
+    if (!comp_.ensure_init(fd_, hw_ip_, copy_qid())) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t grown = comp_.patch_group_tail((uint8_t *) cbs[i].host, cbs[i].capacity, payloads[i],
+                                                      /*first_in_group*/ i == 0, n);
+        if (grown == 0 || !gaudi_sched_arc_dispatch_ecb(fd_, cbs[i].device_va, grown, qid)) {
+            return 0;
+        }
+    }
+    last_was_sched_ = true;
+    return comp_.next_seq();
+}
+
 bool hlthunk_session::wait(uint64_t seq, uint64_t timeout_us, uint32_t * status) {
     if (!ok() || seq == 0) {
         return false;
+    }
+
+    if (last_was_sched_) {
+        // no CS seq exists on the sched-ARC path — seq is the completion
+        // counter handed out at submit time
+        return comp_.wait(seq, timeout_us, status);
     }
 
     uint32_t st = 0;

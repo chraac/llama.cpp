@@ -140,12 +140,16 @@ TEST_F(SessionTest, UserCbSubmitAndCopyRoundTrip) {
     ASSERT_TRUE(s.copy_d2h(back.data(), dst_va, bytes));
     EXPECT_EQ(back, src);
 
-    // journal: two LIN_DMA submissions on the copy qid (PDMA_0_0 = 0)
+    // journal: the copies ride the sched-ARC envelope on the PDMA engine ARC
+    // (copy qid 0 -> CPU_ID_PDMA_QMAN_ARC0=41, group PDMA_TX_CMD=8) with the
+    // LIN_DMA still journaled (Tier-2 interpreter runs the envelope's ECB)
     const uint32_t n = journal.count();
     ASSERT_GE(n, 2u);
     const ggml_gaudi_stub_journal_entry * last = journal.get(n - 1);
     ASSERT_NE(last, nullptr);
-    EXPECT_EQ(last->qid, 0u);
+    EXPECT_EQ(last->sched_arc, 1u);
+    EXPECT_EQ(last->arc_cpu_id, 41u);
+    EXPECT_EQ(last->arc_eng_group, 8u);
     EXPECT_EQ(last->opcodes[0], PACKET_LIN_DMA);
     EXPECT_EQ(last->lin_dma_size, bytes);
 }
@@ -171,17 +175,76 @@ TEST_F(SessionTest, AllocCbSubmitsJournaledPayload) {
     ASSERT_NE(seq, 0u);
     ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us));
 
+    // default transport: the launch CB arrived via the envelope on the TPC
+    // engine ARC (launch qid 20 -> CPU_ID_TPC_QMAN_ARC0=6, TPC group 1); the
+    // session seq is the completion counter, not the journal seq — the wait
+    // above proves the SOB->monitor->CQ chain completed it
     const ggml_gaudi_stub_journal_entry * e = journal.get(journal.count() - 1);
     ASSERT_NE(e, nullptr);
-    EXPECT_EQ(e->seq, seq);
-    EXPECT_EQ(e->qid, s.launch_qid());
+    EXPECT_EQ(e->sched_arc, 1u);
+    EXPECT_EQ(e->arc_cpu_id, 6u);
+    EXPECT_EQ(e->arc_eng_group, 1u);
     EXPECT_EQ(e->opcodes[0], PACKET_NOP);
-    EXPECT_EQ(e->opcodes[1], PACKET_FENCE);
     EXPECT_EQ(e->malformed, 0);
+    // the completion tail is patched past the user payload: SOB set + arm +
+    // SOB inc (msg_short opcodes) follow the NOP
+    EXPECT_GE(e->num_packets, 4u);
 
     s.free_cb(cb);
     EXPECT_EQ(cb.host, nullptr);
     EXPECT_EQ(cb.device_va, 0u);
+}
+
+TEST_F(SessionTest, LegacyTransportSubmitsDirectChunks) {
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    hlthunk_session s;
+    ASSERT_TRUE(s.attach(SessionTest::fd));
+
+    cb::builder b;
+    b.nop();
+    b.fence(0, 1, 1);
+
+    hlthunk_session::cb_buffer cb;
+    ASSERT_TRUE(s.alloc_cb(cb, b.bytes().size()));
+    memcpy(cb.host, b.bytes().data(), b.bytes().size());
+
+    // stock-system path: plain CS chunks, no envelope, no debug mode
+    const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.launch_qid());
+    ASSERT_NE(seq, 0u);
+    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us));
+
+    const ggml_gaudi_stub_journal_entry * e = journal.get(journal.count() - 1);
+    ASSERT_NE(e, nullptr);
+    EXPECT_EQ(e->sched_arc, 0u);
+    EXPECT_EQ(e->qid, s.launch_qid());
+    EXPECT_EQ(e->seq, seq);  // legacy: journal seq IS the CS seq
+    EXPECT_EQ(e->cb_size, b.bytes().size());  // no completion tail appended
+    s.free_cb(cb);
+
+    unsetenv("GAUDI_SUBMIT");
+}
+
+TEST_F(SessionTest, SchedArcEntersDebugMode) {
+    hlthunk_session s;
+    ASSERT_TRUE(s.attach(SessionTest::fd));
+
+    // the envelope carrier is gated on device debug mode — the transport
+    // enters it on first dispatch (and the session holds it until teardown)
+    void * h = dlopen(gaudi_hlthunk_loaded_path(), RTLD_NOLOAD | RTLD_NOW);
+    ASSERT_NE(h, nullptr);
+    auto debug_mode = (uint32_t (*)(void)) dlsym(h, "ggml_gaudi_stub_debug_mode");
+    ASSERT_NE(debug_mode, nullptr);
+
+    cb::builder b;
+    b.nop();
+    hlthunk_session::cb_buffer cb;
+    ASSERT_TRUE(s.alloc_cb(cb, b.bytes().size()));
+    memcpy(cb.host, b.bytes().data(), b.bytes().size());
+    const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.launch_qid());
+    ASSERT_NE(seq, 0u);
+    EXPECT_EQ(debug_mode(), 1u);
+    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us));
+    s.free_cb(cb);
 }
 
 TEST_F(SessionTest, SessionForFdCache) {

@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "gaudi-completion.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-qids.h"
 
@@ -37,6 +38,17 @@
 #include <cstdint>
 
 namespace ggml::gaudi {
+
+// submission transport: sched-ARC (rung-1 v2, default) rides the f/w scal
+// scheduler through the debug-ioctl ECB envelope; legacy keeps the v1 direct
+// user-CB CS chunks for stock systems where the queues are host-owned.
+// GAUDI_SUBMIT=legacy selects it.
+enum class submit_transport {
+    sched_arc,
+    legacy,
+};
+
+submit_transport gaudi_submit_transport_from_env();
 
 class hlthunk_session {
   public:
@@ -60,7 +72,8 @@ class hlthunk_session {
     uint32_t launch_qid() const { return launch_qid_; }
 
     // a user CB: 64B-aligned host memory with the 4K ARC-suffix headroom
-    // (oracle §2), mapped into the device MMU
+    // (oracle §2), mapped into the device MMU. The headroom is where the
+    // sched-ARC completion tail lands at submit time
     struct cb_buffer {
         void *   host       = nullptr;
         uint64_t device_va  = 0;
@@ -70,9 +83,19 @@ class hlthunk_session {
     void free_cb(cb_buffer & cb);
 
     // submit `payload_bytes` of the CB on a qid; returns the CS seq (0 on
-    // failure). H3 stays per-op synchronous: pair with wait()
-    uint64_t submit(const cb_buffer & cb, uint32_t payload_bytes, uint32_t qid);
+    // failure). H3 stays per-op synchronous: pair with wait(). On the
+    // sched-ARC path the completion tail is patched into the CB first (the
+    // buffer is modified within its allocation headroom)
+    uint64_t submit(cb_buffer & cb, uint32_t payload_bytes, uint32_t qid);
     bool     wait(uint64_t seq, uint64_t timeout_us, uint32_t * status = nullptr);
+
+    // multi-chunk group (rung-5 shape): one monitor arm across all chunks,
+    // every chunk's tail carries the SOB increment; a single wait() on the
+    // returned seq covers the whole group. Chunks must land on one queue
+    uint64_t submit_group(cb_buffer * cbs, const uint32_t * payloads, uint32_t n, uint32_t qid);
+
+    // completion DB diagnostics (sched-ARC path)
+    const completion_db & completion() const { return comp_; }
 
     // synchronous host<->device copies via LIN_DMA on the copy qid; the host
     // pointer is mapped into the device MMU for the duration of the copy
@@ -82,12 +105,15 @@ class hlthunk_session {
     static constexpr uint64_t default_timeout_us = 5ull * 1000 * 1000;
 
   private:
-    bool lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t size);
+    uint64_t submit_legacy(const cb_buffer & cb, uint32_t payload_bytes, uint32_t qid);
+    bool     lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t size);
 
     int                fd_        = -1;
     hlthunk_hw_ip_info hw_ip_     = {};
     uint32_t           copy_qid_  = gaudi2_pdma_qid(0);
     uint32_t           launch_qid_ = gaudi2_tpc_qid(0);
+    completion_db      comp_;               // sched-ARC path only
+    bool               last_was_sched_ = false;
 };
 
 // process-wide per-fd session cache — buffer impls reach the session by the

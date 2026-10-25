@@ -90,6 +90,7 @@ if (TPC_ELF_READER_LIB)
     # stack: session + shim + cb + loader + the factory in the mock impl.
     add_executable(test-gaudi-launch-hlthunk ../tests/test-gaudi-launch-hlthunk.cpp
         ../gaudi-launch-hlthunk.cpp ../gaudi-kernel-loader.cpp ../gaudi-hlthunk-session.cpp
+        ../gaudi-sched-arc.cpp ../gaudi-completion.cpp
         ../gaudi-cb.cpp ../gaudi-hlthunk-shim.cpp ../gaudi-launch-mock.cpp)
     target_include_directories(test-gaudi-launch-hlthunk PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../..)
@@ -103,6 +104,7 @@ if (TPC_ELF_READER_LIB)
     # (structure-only); the card host runs the same binary via run_device.sh.
     add_executable(gaudi-bringup ../tests/gaudi-bringup.cpp
         ../gaudi-launch-hlthunk.cpp ../gaudi-kernel-loader.cpp ../gaudi-hlthunk-session.cpp
+        ../gaudi-sched-arc.cpp ../gaudi-completion.cpp
         ../gaudi-cb.cpp ../gaudi-hlthunk-shim.cpp ../gaudi-launch-mock.cpp)
     target_include_directories(gaudi-bringup PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../..)

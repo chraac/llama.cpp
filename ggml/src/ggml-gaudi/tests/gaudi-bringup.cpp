@@ -110,34 +110,31 @@ void dump_cb(const char * tag, const void * data, size_t size) {
     }
 }
 
-// one CS with N chunks (multi-chunk submission is the rung-5 shape)
+// one submission with N chunks (multi-chunk is the rung-5 shape) through the
+// session — transport per GAUDI_SUBMIT: sched-ARC envelope (default) or
+// legacy CS chunks
 bool submit_chunks(hlthunk_session & s, hlthunk_session::cb_buffer * cbs, const uint32_t * payloads,
                    const uint32_t * qids, uint32_t n) {
-    std::vector<hl_cs_chunk> chunks(n);
-    for (uint32_t i = 0; i < n; i++) {
-        chunks[i].cb_handle      = cbs[i].device_va;
-        chunks[i].queue_index    = g_qid_override ? g_qid_override : qids[i];
-        chunks[i].cb_size        = payloads[i];
-        chunks[i].cs_chunk_flags = GAUDI_HL_CS_CHUNK_FLAGS_USER_ALLOC_CB;
+    // multi-chunk groups must land on one queue (a single monitor arm covers
+    // the group); pick the first qid
+    for (uint32_t i = 1; i < n; i++) {
+        if (qids[i] != qids[0]) {
+            printf("  diag: multi-chunk group spans queues (%u vs %u)\n", qids[i], qids[0]);
+            return false;
+        }
     }
-    hlthunk_cs_in  in{};
-    hlthunk_cs_out out{};
-    in.chunks_execute     = chunks.data();
-    in.num_chunks_execute = n;
+    const uint32_t qid = g_qid_override ? g_qid_override : qids[0];
 
-    const int submit_rc = hlthunk_command_submission(s.fd(), &in, &out);
-    if (submit_rc != 0 || out.seq == 0) {
-        printf("  diag: submit rc=%d seq=%llu qid[0]=%u cb_va=0x%llx size=%u\n", submit_rc,
-               (unsigned long long) out.seq, chunks[0].queue_index, (unsigned long long) chunks[0].cb_handle,
-               chunks[0].cb_size);
+    const uint64_t seq = s.submit_group(cbs, payloads, n, qid);
+    if (seq == 0) {
+        printf("  diag: submit failed qid=%u transport=%s\n", qid,
+               gaudi_submit_transport_from_env() == submit_transport::sched_arc ? "sched-arc" : "legacy");
         return false;
     }
 
     uint32_t status = 0xFFFF;
-    const int wait_rc = hlthunk_wait_for_cs(s.fd(), out.seq, g_timeout_us, &status);
-    if (wait_rc != 0 || status != GAUDI_HL_WAIT_CS_STATUS_COMPLETED) {
-        printf("  diag: wait rc=%d seq=%llu status=%u (0=completed 1=busy 2=timedout)\n", wait_rc,
-               (unsigned long long) out.seq, status);
+    if (!s.wait(seq, g_timeout_us, &status)) {
+        printf("  diag: wait seq=%llu status=%u (0=completed 1=busy)\n", (unsigned long long) seq, status);
         return false;
     }
     return true;
@@ -215,7 +212,15 @@ int rung_smoke() {
         printf("[RUNG 1 FAIL] NOP CB submit/wait\n");
         return 1;
     }
-    printf("[RUNG 1 PASS] open + hw_ip + NOP CB on qid %u\n", s.launch_qid());
+    const bool sched = gaudi_submit_transport_from_env() == submit_transport::sched_arc;
+    if (sched) {
+        printf("[RUNG 1 PASS] open + hw_ip + NOP CB on qid %u via sched-ARC envelope "
+               "(debug-ioctl carrier; CQ counter=%llu sob=%u mon=%u cq=%u)\n",
+               s.launch_qid(), (unsigned long long) s.completion().cq_counter(), s.completion().sob_id(),
+               s.completion().mon_id(), s.completion().cq_id());
+    } else {
+        printf("[RUNG 1 PASS] open + hw_ip + NOP CB on qid %u via legacy CS chunks\n", s.launch_qid());
+    }
     return 0;
 }
 
@@ -483,8 +488,17 @@ int rung_sob_chain() {
     }
 
     if (on_stub()) {
-        if (j.count() - j0 != 2) {
+        // sched transport journals the completion-DB init CB before the two
+        // chunks; the last two entries are the chain's CBs
+        if (j.count() - j0 < 2) {
             printf("[RUNG 5 FAIL] stub: expected 2 journaled CBs\n");
+            return 1;
+        }
+        const ggml_gaudi_stub_journal_entry * e1 = j.get(j.count() - 2);
+        const ggml_gaudi_stub_journal_entry * e2 = j.get(j.count() - 1);
+        if (e1 == nullptr || e2 == nullptr || count_op(e1, PACKET_MSG_SHORT) < 2 ||
+            count_op(e2, PACKET_MSG_SHORT) < 1) {
+            printf("[RUNG 5 FAIL] stub: chain SOB packets not journaled\n");
             return 1;
         }
         printf("[RUNG 5 PASS] (stub: structure only)\n");
@@ -497,15 +511,17 @@ int rung_sob_chain() {
 void usage() {
     printf("gaudi-bringup — H3 card bring-up ladder (one rung per invocation)\n"
            "usage: gaudi-bringup <smoke|load_and_exe|tcl_readback|add_launch|sob_chain|full>\n"
-           "                    [--timeout-us N] [--qid N] [--dump] [--stub <path>]\n"
+           "                    [--timeout-us N] [--qid N] [--submit sched|legacy] [--dump]\n"
+           "                    [--stub <path>]\n"
            "\n"
            "Card runbook (remote host, via run_device.sh -- ./gaudi-bringup <rung>):\n"
            "  0. host: habanalabs DKMS 1.24.x loaded, hl-smi shows the card, /dev/accel/* present\n"
-           "  1. smoke        — first thing after boot; no root needed\n"
+           "  1. smoke        — first thing after boot; no root needed; sched-ARC envelope\n"
+           "                    is the default transport (--submit legacy for stock systems)\n"
            "  2. load_and_exe — root for the debugfs readback (or run bare with sudo)\n"
            "  3. tcl_readback — root; fixes the TCL layout (then regen CB goldens)\n"
            "  4. add_launch   — the H3 exit criteria minus the launcher wiring\n"
-           "  5. sob_chain    — multi-chunk CS + sync objects\n"
+           "  5. sob_chain    — multi-chunk submission + sync objects\n"
            "  6. GGML_GAUDI_LAUNCH=hlthunk test-backend-ops -b GAUDI0 -o ADD  (B6)\n"
            "\n"
            "Stub mode (CI): set GGML_GAUDI_FAKE=<stub.so> (or --stub <path>) and\n"
@@ -525,6 +541,15 @@ int main(int argc, char ** argv) {
             g_timeout_us = strtoull(argv[++i], nullptr, 0);
         } else if (strcmp(argv[i], "--qid") == 0 && i + 1 < argc) {
             g_qid_override = (uint32_t) strtoul(argv[++i], nullptr, 0);
+        } else if (strcmp(argv[i], "--submit") == 0 && i + 1 < argc) {
+            // transport override (same knob as the GAUDI_SUBMIT env): sched
+            // (default) or legacy
+            if (strcmp(argv[i + 1], "sched") == 0 || strcmp(argv[i + 1], "sched-arc") == 0) {
+                unsetenv("GAUDI_SUBMIT");
+            } else {
+                setenv("GAUDI_SUBMIT", argv[i + 1], 1);
+            }
+            i++;
         } else if (strcmp(argv[i], "--dump") == 0) {
             g_dump = true;
         } else if (strcmp(argv[i], "--stub") == 0 && i + 1 < argc) {

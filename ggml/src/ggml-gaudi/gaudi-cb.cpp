@@ -216,7 +216,34 @@ builder & builder::msg_short_sob(uint16_t addr_offset, uint16_t sync_value, sob_
     pkt.so_upd.sync_value = sync_value & 0x7FFF;
     pkt.so_upd.mode       = op == sob_op::inc ? 1 : 0;
     pkt.ctl               = make_ctl(PACKET_MSG_SHORT, b);
+    pkt.base              = 1;  // sync-object base (add_write_to_sob_pkt)
     pkt.msg_addr_offset   = addr_offset & 0xFFFF;
+    append(&pkt, sizeof(pkt));
+    return *this;
+}
+
+builder & builder::msg_short_raw(uint8_t base, uint16_t addr_offset, uint32_t value, barrier b) {
+    packet_msg_short pkt = {};
+    pkt.value           = value;
+    pkt.ctl             = make_ctl(PACKET_MSG_SHORT, b);
+    pkt.base            = base & 0x3;
+    pkt.msg_addr_offset = addr_offset & 0xFFFF;
+    append(&pkt, sizeof(pkt));
+    return *this;
+}
+
+builder & builder::msg_short_mon_config(uint16_t addr_offset, uint8_t wr_num, uint8_t msb_sid, bool long_sob,
+                                        bool cq_enable, bool lbw_enable, barrier b) {
+    packet_msg_short pkt = {};
+    // mon_config_register word (vendor gaudi2_packets.h), as packed by
+    // gaudi2_add_config_monitor_pkt; base stays 0 (monitor base)
+    pkt.ctl                        = make_ctl(PACKET_MSG_SHORT, b);
+    pkt.mon_config_register.wr_num = wr_num & 0x3;
+    pkt.mon_config_register.msb_sid = msb_sid & 0xF;
+    pkt.mon_config_register.long_sob = long_sob ? 1 : 0;
+    pkt.mon_config_register.cq_en = cq_enable ? 1 : 0;
+    pkt.mon_config_register.lbw_en = lbw_enable ? 1 : 0;
+    pkt.msg_addr_offset = addr_offset & 0xFFFF;
     append(&pkt, sizeof(pkt));
     return *this;
 }

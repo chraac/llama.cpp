@@ -141,11 +141,52 @@ struct hlthunk_cs_out {
 
 // pinned UAPI values (habanalabs_accel.h @ 1.24.2-481)
 #define GAUDI_HL_WAIT_CS_STATUS_COMPLETED   0
+#define GAUDI_HL_WAIT_CS_STATUS_BUSY        1
 #define GAUDI_HL_CS_CHUNK_FLAGS_USER_ALLOC_CB 0x1
+
+// sched-ARC submission transport (habanalabs_accel.h @ 1.24.2-481; the
+// debug-ioctl route is what the 1.24.1 driver on the card implements —
+// gaudi2_scheduler_submit_buf pushes the buffer dword-by-dword into sched
+// ARC0's DCCM command FIFO. SCHED_SUBMIT_BUF requires the device to be in
+// debug mode first (SET_MODE enable=1), else EPERM).
+#define GAUDI_HL_DEBUG_OP_SET_MODE          7
+#define GAUDI_HL_DEBUG_OP_SCHED_SUBMIT_BUF  1031
+
+// full copy of struct hl_debug_params_scheduler (habanalabs_accel.h @ pin)
+struct hl_debug_params_scheduler {
+    uint64_t cpu_id;    // scheduler ARC cpu (always 0 here)
+    uint64_t queue_id;  // scheduler queue (must be 0 — SCHED_QUEUES_IN_USE)
+    uint64_t buffer;    // user pointer to the command bytes
+    uint32_t size;      // <= MAX_SCHEDULER_BUF_SIZE (128), multiple of 4
+    uint32_t reserved;
+};
+
+// full copy of struct hl_debug_args (habanalabs_accel.h @ pin)
+struct hl_debug_args {
+    uint64_t input_ptr;
+    uint64_t output_ptr;
+    uint32_t input_size;
+    uint32_t output_size;
+    uint32_t op;       // GAUDI_HL_DEBUG_OP_*
+    uint32_t reg_idx;
+    uint32_t enable;   // SET_MODE: 1 enter, 0 leave
+    uint32_t ctx_id;   // unused
+};
+
+// full copy of struct hlthunk_sync_manager_info (hlthunk.h @ 2a06732)
+struct hlthunk_sync_manager_info {
+    uint32_t first_available_sync_object;
+    uint32_t first_available_monitor;
+    uint32_t first_available_cq;
+    uint32_t reserved;
+};
 
 static_assert(sizeof(hl_cs_chunk) == 24, "hl_cs_chunk drifted from the pinned UAPI");
 static_assert(sizeof(hlthunk_cs_in) == 32, "hlthunk_cs_in drifted from the pin (64-bit)");
 static_assert(sizeof(hlthunk_cs_out) == 16, "hlthunk_cs_out drifted from the pin (64-bit)");
+static_assert(sizeof(hl_debug_params_scheduler) == 32, "hl_debug_params_scheduler drifted from the pinned UAPI");
+static_assert(sizeof(hl_debug_args) == 40, "hl_debug_args drifted from the pinned UAPI");
+static_assert(sizeof(hlthunk_sync_manager_info) == 16, "hlthunk_sync_manager_info drifted from the pin");
 
 // The hlthunk_* wrappers below are INTERNAL to the consuming module (backend
 // library / tests): hidden visibility on the consumer side so they can never
@@ -192,6 +233,21 @@ GAUDI_HLTHUNK_API int      hlthunk_wait_for_cs(int fd, uint64_t seq, uint64_t ti
 GAUDI_HLTHUNK_API uint64_t hlthunk_host_memory_map_flags(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size,
                                        uint32_t flags);
 GAUDI_HLTHUNK_API char *   hlthunk_get_version(void);
+
+// sched-ARC transport + completion (H3 rung-1 v2): debug-ioctl carrier for
+// the ECB dispatch envelope, sync-object geometry, and the mapped-CQ wait
+GAUDI_HLTHUNK_API int      hlthunk_debug(int fd, struct hl_debug_args * debug);
+GAUDI_HLTHUNK_API int      hlthunk_get_sync_manager_info(int fd, int dcore_id,
+                                       struct hlthunk_sync_manager_info * info);
+GAUDI_HLTHUNK_API int      hlthunk_wait_for_interrupt(int fd, void * addr, uint64_t target_value,
+                                       uint32_t interrupt_id, uint64_t timeout_us, uint32_t * status);
+GAUDI_HLTHUNK_API int      hlthunk_wait_for_interrupt_by_handle(int fd, uint64_t cq_counters_handle,
+                                       uint64_t cq_counters_offset, uint64_t target_value,
+                                       uint32_t interrupt_id, uint64_t timeout_us, uint32_t * status);
+// diagnostics/fallback only (DCCM peek for the P1 failure ladder): block
+// handle + plain mmap(fd, handle) maps it into the process
+GAUDI_HLTHUNK_API int      hlthunk_get_hw_block(int fd, uint64_t block_address, uint32_t * block_size,
+                                       uint64_t * handle);
 
 #ifdef __cplusplus
 }

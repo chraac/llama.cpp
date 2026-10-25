@@ -6,7 +6,8 @@ set(TARGET_NAME ggml-gaudi)
 # compiles anywhere; MSVC falls back to the stub-only copy helpers)
 set(GAUDI_CB_SRC)
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    list(APPEND GAUDI_CB_SRC gaudi-cb.cpp gaudi-hlthunk-session.cpp gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp)
+    list(APPEND GAUDI_CB_SRC gaudi-cb.cpp gaudi-hlthunk-session.cpp gaudi-sched-arc.cpp gaudi-completion.cpp
+        gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp)
 endif()
 
 ggml_add_backend_library(${TARGET_NAME}
@@ -22,6 +23,9 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-hlthunk-shim.cpp
     gaudi-hlthunk-shim.h
     gaudi-hlthunk-session.h
+    gaudi-sched-arc.h
+    gaudi-completion.h
+    gaudi-arc-cmds.h
     gaudi-qids.h
     ../../include/ggml-gaudi.h)
 
@@ -70,12 +74,18 @@ if (GGML_GAUDI_TESTS)
         # copies) exercised end-to-end against the stub journal; links the
         # shim too (the session calls the hlthunk_* wrappers)
         add_executable(test-gaudi-session tests/test-gaudi-session.cpp
-            gaudi-hlthunk-session.cpp gaudi-cb.cpp gaudi-hlthunk-shim.cpp)
+            gaudi-hlthunk-session.cpp gaudi-cb.cpp gaudi-sched-arc.cpp gaudi-completion.cpp gaudi-hlthunk-shim.cpp)
         target_include_directories(test-gaudi-session PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
         target_link_libraries(test-gaudi-session PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
         add_dependencies(test-gaudi-session ggml-gaudi-stub)
+
+        # H3 rung-1 v2: the sched-ARC dispatch envelope — golden bytes (qid 20
+        # and qid 0 vectors), queue→cpu/group tables; header + qids only
+        add_executable(test-gaudi-arc-cmds tests/test-gaudi-arc-cmds.cpp)
+        target_include_directories(test-gaudi-arc-cmds PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(test-gaudi-arc-cmds PRIVATE GTest::gtest_main)
     endif()
 endif()
 

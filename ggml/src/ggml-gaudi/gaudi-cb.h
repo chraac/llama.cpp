@@ -114,8 +114,20 @@ class builder {
     builder & msg_long(symbol addr, uint32_t value, barrier b = barrier::eng);
 
     // ---- sync choreography ----
+    // SOB write: msg_short with base=1 (sync-object base); addr_offset is
+    // the byte offset into the SOB object array (sob_id * 4)
     builder & msg_short_sob(uint16_t addr_offset, uint16_t sync_value, sob_op op,
                             barrier b = barrier::eng);
+    // raw msg_short value write at a base-relative offset (monitor payload
+    // address/data registers — base 0 = monitor base)
+    builder & msg_short_raw(uint8_t base, uint16_t addr_offset, uint32_t value, barrier b = barrier::eng);
+    // monitor configuration word (MON_CONFIG + mon_id*4): long/short mode,
+    // CQ targeting, write count. Short-mode single-write CQ monitors are the
+    // completion-DB shape (tests/common/hlthunk_completion.c, MIT)
+    builder & msg_short_mon_config(uint16_t addr_offset, uint8_t wr_num, uint8_t msb_sid, bool long_sob,
+                                   bool cq_enable, bool lbw_enable, barrier b = barrier::eng);
+    // arm a monitor: mode bit 1 = SOB_EQUAL; sync_group_id = sob_id/8 and
+    // mask = ~(1 << (sob_id%8)) select the watched SOB (arm_monitor pkt)
     builder & msg_short_monitor_arm(uint16_t addr_offset, uint8_t sync_group_id, uint8_t mask,
                                     uint16_t sync_value, barrier b = barrier::eng);
     builder & fence(uint8_t fence_id, uint8_t dec_val, uint8_t target_val,
