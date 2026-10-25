@@ -8,12 +8,13 @@ Raw command-submission backend for Habana Gaudi 2: mainline-style KMD + `libhlth
 **Status (2026-10-25):** H0–H2 done (scaffold, shim+stub+mock ADD e2e, TPC kernels +
 sim + CB goldens). **H3a done**: full CS/CB shim, v20 ELF decoder, session + real
 LIN_DMA copies, the real `hlthunk` launcher, and the `gaudi-bringup` ladder — all
-CI-green against the stub. **Rung-1 v2 (sched-ARC transport) implemented**: the first
-card session proved legacy direct-queue submissions dead on this platform (f/w scal
-scheduler owns the queues, oracle-notes §10), so submissions now ride the
-debug-ioctl ECB envelope + pure-HW SOB/monitor/CQ completion (oracle-notes §11) —
-CI-green against the stub, card verification is the next session. Remaining: **H3b
-card bring-up** (rung ladder on the remote host via `run_device.sh`), then H4/H5.
+CI-green against the stub. **Rung-1 v2 (sched-ARC transport) implemented + card-tested**:
+submissions ride the debug-ioctl ECB envelope + pure-HW SOB/monitor/CQ completion
+(oracle-notes §11), all CI-green. Card verdict (oracle-notes §12): the transport lands
+(SET_MODE, SCHED_SUBMIT_BUF, hw-block DCCM map, sync-manager info all work), but
+production FW never consumes the DCCM queue — it's the pin's *own BFM FW* that polls it;
+production serves scal ccb rings only. **Next: the scal-ccb registration fallback**
+(scal sources at `intel/Intel_Gaudi3_Software/scal/`), then rungs 2–5, H4/H5.
 
 ## Layout
 

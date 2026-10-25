@@ -304,3 +304,43 @@ command queue, but that's unproven until the card session. Fallback (only if sil
 scal-style ccb registration in mapped sched-ARC DCCM (`hlthunk_get_hw_block` of the
 ARC AUX block) — bigger lift; diagnose first via DCCM queue pi/ci + canary
 (`--dump-arc` bringup flag, P1 failure ladder step b).
+
+## 12. Rung-1 v2 card session (2026-10-25 PM) — transport lands, production FW doesn't serve it
+
+The envelope layer (§11) ran on the card. Everything below the scheduler works;
+the scheduler itself is the wall.
+
+**What works on production FW (all first-try):**
+- `SET_MODE` debug-mode enter (and the whole session: no wedges, no dmesg noise).
+- Real `get_sync_manager_info(dcore 0)`: first_sob=437, first_mon=361, first_cq=2
+  (FW reserves the low pool ids; the per-session slot allocation from §11 absorbs
+  this by construction).
+- `SCHED_SUBMIT_BUF` ioctl: accepted (rc=0) every time.
+- `hlthunk_get_hw_block` + mmap of sched ARC0's DCCM0 (0x1000007FFCE90000,
+  0x10000 window) — **after** entering debug mode (the hw-block ioctl is
+  debug-gated too).
+- LIN_DMA copies, CB mapping, the whole pre-existing stack — unchanged.
+
+**What doesn't:** the init CB dispatched through the envelope never executes
+(counter CQ stays 0; no CB effects). `gaudi-bringup arc_queue` (new diagnostic
+rung) mapped the DCCM and probed:
+- FW-info words (sched_registers_t @ DCCM+0: canary/asic_model/checkpoint_idx/
+  log_buf_ci) read zero and only canary/checkpoint_idx ticked to 1 during the
+  session — no live log/checkpoint traffic.
+- Three pushed NOP envelopes: no dwords ever appear at the BFM layout's queue
+  area (qs[0] @ DCCM+0x410), and nothing is consumed anywhere observable.
+
+**Root cause (now proven, not just suspected):** the DCCM command queue is a
+property of the *pin's own test FW*, not production FW. `hltests_arc_init`
+(tests/common/hlthunk_tests_arc.c:872) **loads its own BFM scheduler FW** to the
+ARCs (host/device memory blocks, region setup, config, `ENGINE_CORE_RUN`, stream
+config) before any sched-ARC submission — on real silicon too
+(`hltests_asic_load_fw_to_device`, FW images from the build path). Production FW
+(the sec-11 boot on this card) serves scal's registered ccb rings instead.
+
+**Next step — the P1 fallback (scal-style ccb registration), its own session:**
+scal sources are local (`intel/Intel_Gaudi3_Software/scal/src/`,
+scal_rt_gaudi2.cpp — ccb_t rings in DCCM). Port the registration so production
+FW polls OUR rings. Alternative (heavier, untested on secured boot): port
+`hltests_arc_init` and load the BFM FW ourselves (takes over sched + engine ARC
+cores; the tests' complete world). Decision pending.
