@@ -61,6 +61,15 @@ enum hlthunk_device_name {
 #define GAUDI_HL_INFO_VERSION_MAX_LEN   128
 #define GAUDI_HL_INFO_CARD_NAME_MAX_LEN 16
 
+// values must match enum hl_engine_command in drm/habanalabs_accel.h
+enum hl_engine_command {
+    HL_ENGINE_CORE_HALT  = 1,
+    HL_ENGINE_CORE_RUN   = 2,
+    HL_ENGINE_STALL      = 3,
+    HL_ENGINE_RESUME     = 4,
+    HL_ENGINE_COMMAND_MAX,
+};
+
 // field-for-field copy of struct hlthunk_hw_ip_info (hlthunk.h @ 2a06732)
 struct hlthunk_hw_ip_info {
     uint64_t sram_base_address;
@@ -248,6 +257,9 @@ GAUDI_HLTHUNK_API int      hlthunk_wait_for_interrupt_by_handle(int fd, uint64_t
 // handle + plain mmap(fd, handle) maps it into the process
 GAUDI_HLTHUNK_API int      hlthunk_get_hw_block(int fd, uint64_t block_address, uint32_t * block_size,
                                        uint64_t * handle);
+// FW bring-up (§H4): halt/run ARC cores through the driver
+GAUDI_HLTHUNK_API int      hlthunk_engines_command(int fd, const uint32_t * engine_ids, uint32_t num_engines,
+                                       enum hl_engine_command command);
 
 #ifdef __cplusplus
 }

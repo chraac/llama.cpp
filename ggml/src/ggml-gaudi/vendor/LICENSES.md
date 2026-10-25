@@ -22,7 +22,9 @@ Local modifications:
   tests can pin bytes. Each constant names the source file it came from in the
   header comment; `docs/h3-oracle-notes.md` §13 has the field-by-field
   evidence. `CPU_ID_*` deliberately stay in `../gaudi-arc-cmds.h` so a CPU id
-  can never mean two things.
+  can never mean two things. It also carries `arc_fw_metadata_t` + the sched/
+  engine FW uuids and `ARC_FW_INIT_CONFIG_VER` (same upstream header), which is
+  all the §H4 firmware-image parser needs.
 
 Notably **not** vendored (deliberate, 2026-10-22): `gc_interface.h` and
 `tpc_kernel_lib_interface.h`. The copies shipped in the habanatools

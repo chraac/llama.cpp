@@ -48,6 +48,7 @@
 #include "../gaudi-cb.h"
 #include "../gaudi-ecb-list.h"
 #include "../gaudi-hlthunk-shim.h"
+#include "../gaudi-scal-init.h"
 #include "../gaudi-scal-stream.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
 #include "../vendor/gaudi2_packets.h"
@@ -71,6 +72,7 @@ namespace {
 uint64_t g_timeout_us = 5ull * 1000 * 1000;
 uint32_t g_qid_override = 0;
 bool     g_dump         = false;
+std::string g_fw_dir;  // --fw-dir (default /opt/habanalabs/engines_fw)
 
 // ---- stub journal (null when running against the real library) -------------
 
@@ -711,8 +713,164 @@ int rung_scal_stream() {
     return consumed_ok ? 0 : 1;
 }
 
-void usage() {
-    printf("gaudi-bringup — H3 card bring-up ladder (one rung per invocation)\n"
+// ⓗ qman_reset — §H4 M1. The driver leaves the ARC firmware unloaded, so a
+// QMAN submission has nothing to run until the cores are halted and the QMANs
+// are reset (scal's own first two init steps). This rung halts the launch
+// core, submits scal's exact resetQMANs() program over the v1 user-CB path,
+// and waits — the substrate the whole FW bring-up rides on.
+int rung_qman_reset() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    if (fd < 0) {
+        printf("[QMR FAIL] open\n");
+        return 1;
+    }
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[QMR FAIL] session attach\n");
+        return 1;
+    }
+
+    const uint32_t qid = g_qid_override ? g_qid_override : s.launch_qid();
+    const uint32_t cpu = gaudi2_queue_to_arc_cpu(qid);
+    const bool     pdma = qid == gaudi2_pdma_qid(0) || qid == gaudi2_pdma_qid(1);
+    printf("[QMR INFO] qid %u -> arc cpu %u (%s)\n", qid, cpu, pdma ? "pdma" : "tpc/compute");
+
+    std::string err;
+    const uint32_t cores[1] = { cpu };
+    if (!scal_init_halt_cores(fd, cores, 1, &err)) {
+        printf("[QMR FAIL] halt core %u: %s\n", cpu, err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    printf("[QMR INFO] core %u halted\n", cpu);
+
+    // the envelope transport needs running FW, so force the direct-CS path
+    const char * prev = getenv("GAUDI_SUBMIT");
+    const std::string prev_val = prev != nullptr ? prev : "";
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+
+    const qman_reset_program prog = build_qman_reset_program(pdma);
+    int rc = 1;
+    if (prog.size == 0) {
+        printf("[QMR FAIL] reset program does not fit the CB builder output\n");
+    } else {
+        hlthunk_session::cb_buffer cb;
+        if (!s.alloc_cb(cb, prog.size)) {
+            printf("[QMR FAIL] cb alloc\n");
+        } else {
+            memcpy(cb.host, prog.bytes, prog.size);
+            const uint64_t seq = s.submit(cb, prog.size, qid);
+            printf("[QMR INFO] submitted %u bytes on qid %u (seq %llu)\n", prog.size, qid,
+                   (unsigned long long) seq);
+            uint32_t   status = 0xFFFF;
+            const bool ok     = seq != 0 && s.wait(seq, g_timeout_us, &status);
+            printf("[QMR %s] reset program %s (status %u)\n", ok ? "PASS" : "FAIL",
+                   ok ? "completed" : "did NOT complete", status);
+            rc = ok ? 0 : 1;
+            s.free_cb(cb);
+        }
+    }
+
+    if (prev != nullptr) {
+        setenv("GAUDI_SUBMIT", prev_val.c_str(), 1);
+    } else {
+        unsetenv("GAUDI_SUBMIT");
+    }
+    hlthunk_close(fd);
+    if (rc != 0) {
+        printf("[QMR INFO] triage: timeout with a fresh driver load is expected until "
+               "resetQMANs+loadFWImage run in one go in the same process; a stuck CS wedges "
+               "opens until the driver is reloaded\n");
+    }
+    return rc;
+}
+
+// fw_image — H4 M2 (parser half): read and validate the production ARC FW
+// images scal loads. Pure host-side; no device access.
+int rung_fw_image() {
+    const std::string dir = g_fw_dir.empty() ? "/opt/habanalabs/engines_fw" : g_fw_dir;
+    const char * names[] = { "sched_cmpt_media.bin", "eng_tpc_cmpt.bin" };
+    int rc = 0;
+    for (const char * name : names) {
+        const std::string path = dir + "/" + name;
+        fw_image          img;
+        std::string       err;
+        if (!scal_init_load_fw_image(path, img, &err)) {
+            printf("[FWI FAIL] %s: %s\n", name, err.c_str());
+            rc = 1;
+            continue;
+        }
+        printf("[FWI INFO] %s: %s FW v%u.%u (specs 0x%x), dccm %u B in %u chunk(s), hbm %u B\n", name,
+               img.scheduler ? "scheduler" : "engine", img.meta.major_version, img.meta.minor_version,
+               img.meta.specs_version, img.meta.dccm_section_size, img.dccm_chunks, img.meta.hbm_section_size);
+        printf("[FWI INFO] %s: dccm[0..7]=%02x%02x%02x%02x %02x%02x%02x%02x\n", name, img.dccm[0], img.dccm[1],
+               img.dccm[2], img.dccm[3], img.dccm[4], img.dccm[5], img.dccm[6], img.dccm[7]);
+    }
+    printf("[FWI %s] images %s\n", rc == 0 ? "PASS" : "FAIL", rc == 0 ? "parsed" : "rejected");
+    return rc;
+}
+
+// fw_load — H4 M2 (device half): halt the cores and put the parsed images into
+// the ARC DCCMs, verifying by readback. Still no config, so the cores stay
+// halted and the FW does not run yet.
+int rung_fw_load() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    if (fd < 0) {
+        printf("[FWL FAIL] open\n");
+        return 1;
+    }
+    const std::string dir = g_fw_dir.empty() ? "/opt/habanalabs/engines_fw" : g_fw_dir;
+
+    fw_image    sched;
+    fw_image    eng;
+    std::string err;
+    if (!scal_init_load_fw_image(dir + "/sched_cmpt_media.bin", sched, &err)) {
+        printf("[FWL FAIL] scheduler image: %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    if (!scal_init_load_fw_image(dir + "/eng_tpc_cmpt.bin", eng, &err)) {
+        printf("[FWL FAIL] engine image: %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint32_t sched_core = CPU_ID_SCHED_ARC0;
+    const uint32_t tpc_core   = CPU_ID_TPC_QMAN_ARC0;  // the launch qid's ARC
+    const uint32_t cores[2]   = { sched_core, tpc_core };
+    if (!scal_init_halt_cores(fd, cores, 2, &err)) {
+        printf("[FWL FAIL] halt: %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    printf("[FWL INFO] halted cores %u (sched) and %u (tpc)\n", sched_core, tpc_core);
+
+    int rc = 0;
+    if (!scal_init_load_dccm(fd, sched_core, sched, true, &err)) {
+        printf("[FWL FAIL] sched dccm (0x%llx): %s\n",
+               (unsigned long long) scal_init_dccm_block(sched_core), err.c_str());
+        rc = 1;
+    } else {
+        printf("[FWL PASS] sched dccm 0x%llx: %u B loaded + verified\n",
+               (unsigned long long) scal_init_dccm_block(sched_core), (uint32_t) sched.dccm.size());
+    }
+    if (!scal_init_load_dccm(fd, tpc_core, eng, true, &err)) {
+        printf("[FWL FAIL] tpc dccm (0x%llx): %s\n",
+               (unsigned long long) scal_init_dccm_block(tpc_core), err.c_str());
+        rc = 1;
+    } else {
+        printf("[FWL PASS] tpc dccm 0x%llx: %u B loaded + verified\n",
+               (unsigned long long) scal_init_dccm_block(tpc_core), (uint32_t) eng.dccm.size());
+    }
+
+    printf("[FWL INFO] next (M3): FW config through the AUX scratchpads + core RUN; a "
+           "readback mismatch here means the DCCM is not plain host-writable and the "
+           "msg_short copy program is required\n");
+    hlthunk_close(fd);
+    return rc;
+}
+
+void usage() {    printf("gaudi-bringup — H3 card bring-up ladder (one rung per invocation)\n"
            "usage: gaudi-bringup <smoke|load_and_exe|tcl_readback|add_launch|sob_chain|arc_queue|scal_stream|full>\n"
            "                    [--timeout-us N] [--qid N] [--submit sched|legacy|stream] [--dump]\n"
            "                    [--stub <path>]\n"
@@ -757,6 +915,8 @@ int main(int argc, char ** argv) {
             i++;
         } else if (strcmp(argv[i], "--dump") == 0) {
             g_dump = true;
+        } else if (strcmp(argv[i], "--fw-dir") == 0 && i + 1 < argc) {
+            g_fw_dir = argv[++i];
         } else if (strcmp(argv[i], "--stub") == 0 && i + 1 < argc) {
             setenv("GGML_GAUDI_FAKE", argv[++i], 1);
         } else {
@@ -786,6 +946,12 @@ int main(int argc, char ** argv) {
         rc = rung_arc_queue();
     } else if (rung == "scal_stream") {
         rc = rung_scal_stream();
+    } else if (rung == "qman_reset") {
+        rc = rung_qman_reset();
+    } else if (rung == "fw_image") {
+        rc = rung_fw_image();
+    } else if (rung == "fw_load") {
+        rc = rung_fw_load();
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {

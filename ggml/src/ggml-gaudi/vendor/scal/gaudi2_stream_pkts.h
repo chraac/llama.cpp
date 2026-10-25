@@ -348,4 +348,33 @@ inline uint32_t ecb_write_static_desc(uint8_t * p, uint32_t cpu_index, uint32_t 
     return ECB_PKT_STATIC_DESC_WORDS * 4;
 }
 
+// ---------------------------------------------------------------------------
+// ARC firmware images (gaudi2_arc_host_packets.h): every
+// /opt/habanalabs/engines_fw/<name>.bin starts with this header, then the
+// DCCM and HBM loadable sections at the offsets it names. scal's
+// loadFWImageFromFile_gaudi2 (scal_utilities_gaudi2.cpp) is the reference
+// parser; ARC_FW_INIT_CONFIG_VER must match the running scal's value.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t ARC_FW_INIT_CONFIG_VER = 0x1A;
+
+constexpr uint32_t SCHED_FW_UUID[4] = { 0x326a7af9, 0x68b04180, 0xa7e6fa9c, 0xa83a9e05 };
+constexpr uint32_t ENG_FW_UUID[4]   = { 0x8535bf20, 0x8e5640a3, 0xa4eaa098, 0x2c1b6df2 };
+
+struct arc_fw_metadata {
+    uint32_t uuid[4];
+    uint32_t specs_version;
+    uint32_t major_version;
+    uint32_t minor_version;
+    uint32_t hbm_section_size;
+    uint32_t hbm_section_offset;
+    uint32_t dccm_section_size;
+    uint32_t dccm_section_offset;
+};
+static_assert(sizeof(arc_fw_metadata) == 44, "arc_fw_metadata is 11 dwords on the wire");
+
+// scheduler images occupy both 32 KB DCCM chunks, engine images one
+constexpr uint32_t SCHED_IMAGE_DCCM_BYTES = 0x10000;
+constexpr uint32_t ENGINE_IMAGE_DCCM_BYTES = 0x8000;
+
 } // namespace ggml::gaudi

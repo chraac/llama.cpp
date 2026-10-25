@@ -427,3 +427,77 @@ builder emits and the shape synapse's own tests run on silicon.
 services a ccb before `activateEngines`' config program; whether it gates on the
 canary alone; whether region 9 is already programmed by the driver; PI
 granularity beyond gaudi2's documented bytes.
+
+## 14. P1c card session (2026-10-25 late) — FW isn't loaded, and the v1 path works
+
+Ran after a **full driver reload** (habanalabs_ib/en/cn/habanalabs/compat + modprobe;
+~50 s FW load; `Found GAUDI2 device with 96GB DRAM`). Two things came out of it.
+
+**1. `scal_stream` (H3c) on silicon.** `hlthunk_host_memory_map` **ignores the
+hint**: asked for `0xfff0f80090000000`, got `0xfff0000100200000`. The low 32 bits
+are still the ARC "core" address the driver assigned, so `scal_stream` derives
+`ring_core_addr_` from the returned VA — registration in `ccb[31]` wrote and read
+back correctly (`0x00200000/65536`), and the **ACP block maps fine** (PI
+doorbells available). But the FW state at DCCM+0 is all zeros — canary 0,
+heartbeat frozen, `sched_type` 0 — so nothing consumes the ring.
+The AUX block is **not** user-mappable (`Invalid block address
+0x1000007ffce88000`, see `gaudi2_user_mapped_blocks_init`): the user-mapped set is
+every ARC DCCM, the ARC ACP blocks, dcore1-3 sync-manager OBJS/GLBL, NIC UMR and
+DEC. Region/scratchpad programming therefore has to ride QMAN programs (as scal
+does), not host LBW writes.
+
+**2. Root cause of §12 (and of §10).** The driver does **not** load the
+scheduler/engine ARC firmware: `habanalabs` only loads the PSOC boot/linux FIT
+(`gaudi2_init_firmware_loader`). `scal` loads the ARC FW itself —
+`Scal_Gaudi2::Init()` = halt cores → `resetQMANs` → `configureSMs` →
+`loadFWImage` (DCCM+HBM images from `/opt/habanalabs/engines_fw/*.bin`, present
+on the box) → `loadTPCNopKernel` → `configSchedulers`/`configEngines` →
+`activateEngines` (canary). With a freshly loaded driver the ARCs are empty, so
+**both** transports are inert — that, not the transport, is what §12 observed.
+
+**3. The bootstrap transport works.** `scal_qman_gaudi2.cpp` `submitQmanWkld()`
+submits QMAN programs through `hlthunk_host_memory_map` +
+`hlthunk_command_submission` + `HL_CS_CHUNK_FLAGS_USER_ALLOC_CB` — i.e. our v1
+path. New rung `gaudi-bringup qman_reset` (H4 M1) halts the launch core
+(`hlthunk_engines_command(HL_ENGINE_CORE_HALT)`) and submits scal's exact
+`resetQMANs()` program (WReg32 `cp_ext_switch`=0 ×2, `arc_cq_cfg0`=1,
+`cq_cfg0[4]`=1 at DCCM offsets `0xA894`/`0xA800`/`0xA0F0`, i.e. QMAN block base
+`0xA000` in the ARC DCCM window). On the card: **PASS, seq 1, status 0** — a user
+CB completes on a fresh driver load once the core is halted and the QMAN reset.
+
+**4. FW images parse as expected (H4 M2, parser half).** `gaudi-bringup fw_image`
+(needs the host's `/opt/habanalabs/engines_fw` mounted into the device
+container — run_device.sh/compose now do that):
+
+```
+sched_cmpt_media.bin: scheduler FW v2.0 (specs 0x1a), dccm 65536 B in 2 chunk(s), hbm 262144 B
+eng_tpc_cmpt.bin:     engine FW    v2.0 (specs 0x1a), dccm 32768 B in 1 chunk(s), hbm 262144 B
+```
+
+`specs_version` 0x1a == `ARC_FW_INIT_CONFIG_VER`, and the DCCM sizes match the
+reference's chunking (scheduler = both 32 KB halves, engine = one), so the
+metadata offsets/sizes are being read correctly. The DCCM sections start with
+zero words (vector table), so the first bytes are not a sanity signal — use the
+FW's own version words once it is running.
+
+**5. DCCM writes are plain host writes (H4 M2, device half).** `gaudi-bringup
+fw_load` halts ARC0 (sched) + ARC6 (dcore0/tpc0 QMAN ARC), then memcpy's the
+parsed image into each mapped DCCM block and verifies by readback:
+
+```
+[FWL PASS] sched dccm 0x1000007ffce90000: 65536 B loaded + verified
+[FWL PASS] tpc   dccm 0x1000007ffc000000: 32768 B loaded + verified
+```
+
+So scal's `msg_short` HBM→DCCM copy program is an optimisation, not a
+requirement — the user-mapped DCCM block is writable at 64 KB (sched) / 32 KB
+(engine). DCCM block base = `gaudi2_arc_dccm_bases[cpu_id]` from the driver;
+dcore0's TPC ARCs are `0x1000007FFC000000 + 0x10000 * tpc`.
+
+What is still missing before the FW can run (M3): the **HBM section** of each
+image placed in ARC-reachable memory with its address in the FW config, and the
+config itself — scal writes `scheduler_config_t` / `engine_config_t`
+(`gaudi2_arc_host_packets.h`) into HBM and then programs the ARC AUX
+scratchpads (`SCHED_FW_CONFIG_ADDR/SIZE`, `arc_num`, `base3`) with QMAN
+`msg_short` writes (the AUX block is not host-mappable), then RUNs the cores
+and finally writes the canary.

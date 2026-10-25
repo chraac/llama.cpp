@@ -7,7 +7,7 @@ set(TARGET_NAME ggml-gaudi)
 set(GAUDI_CB_SRC)
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     list(APPEND GAUDI_CB_SRC gaudi-cb.cpp gaudi-hlthunk-session.cpp gaudi-sched-arc.cpp gaudi-completion.cpp
-        gaudi-scal-stream.cpp gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp)
+        gaudi-scal-stream.cpp gaudi-scal-init.cpp gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp)
 endif()
 
 ggml_add_backend_library(${TARGET_NAME}
@@ -27,6 +27,7 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-hlthunk-session.h
     gaudi-sched-arc.h
     gaudi-scal-stream.h
+    gaudi-scal-init.h
     gaudi-completion.h
     gaudi-arc-cmds.h
     gaudi-qids.h

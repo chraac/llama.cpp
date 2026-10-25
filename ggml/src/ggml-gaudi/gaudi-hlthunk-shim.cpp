@@ -60,6 +60,7 @@ using hlthunk_get_sync_manager_info_pfn_t      = decltype(&hlthunk_get_sync_mana
 using hlthunk_wait_for_interrupt_pfn_t         = decltype(&hlthunk_wait_for_interrupt);
 using hlthunk_wait_for_interrupt_by_handle_pfn_t = decltype(&hlthunk_wait_for_interrupt_by_handle);
 using hlthunk_get_hw_block_pfn_t               = decltype(&hlthunk_get_hw_block);
+using hlthunk_engines_command_pfn_t            = decltype(&hlthunk_engines_command);
 
 static hlthunk_open_pfn_t                  hlthunk_open_pfn;
 static hlthunk_close_pfn_t                 hlthunk_close_pfn;
@@ -85,6 +86,7 @@ static hlthunk_get_sync_manager_info_pfn_t      hlthunk_get_sync_manager_info_pf
 static hlthunk_wait_for_interrupt_pfn_t         hlthunk_wait_for_interrupt_pfn;
 static hlthunk_wait_for_interrupt_by_handle_pfn_t hlthunk_wait_for_interrupt_by_handle_pfn;
 static hlthunk_get_hw_block_pfn_t               hlthunk_get_hw_block_pfn;
+static hlthunk_engines_command_pfn_t            hlthunk_engines_command_pfn;
 
 // resolved wrappers; reachable only after a successful gaudi_hlthunk_load()
 // (callers gate device creation on it), a null pfn here is a programming error
@@ -173,6 +175,11 @@ int hlthunk_debug(int fd, struct hl_debug_args * debug) {
 
 int hlthunk_get_sync_manager_info(int fd, int dcore_id, struct hlthunk_sync_manager_info * info) {
     return hlthunk_get_sync_manager_info_pfn(fd, dcore_id, info);
+}
+
+int hlthunk_engines_command(int fd, const uint32_t * engine_ids, uint32_t num_engines,
+                            enum hl_engine_command command) {
+    return hlthunk_engines_command_pfn(fd, engine_ids, num_engines, command);
 }
 
 int hlthunk_wait_for_interrupt(int fd, void * addr, uint64_t target_value, uint32_t interrupt_id,
@@ -268,6 +275,7 @@ static const gaudi_hlthunk_state & gaudi_hlthunk_state_get() {
             GAUDI_DLSYM(hlthunk_debug_pfn_t, hlthunk_debug_pfn, hlthunk_debug);
             GAUDI_DLSYM(hlthunk_get_sync_manager_info_pfn_t, hlthunk_get_sync_manager_info_pfn,
                         hlthunk_get_sync_manager_info);
+            GAUDI_DLSYM(hlthunk_engines_command_pfn_t, hlthunk_engines_command_pfn, hlthunk_engines_command);
             GAUDI_DLSYM(hlthunk_wait_for_interrupt_pfn_t, hlthunk_wait_for_interrupt_pfn,
                         hlthunk_wait_for_interrupt);
             GAUDI_DLSYM(hlthunk_wait_for_interrupt_by_handle_pfn_t, hlthunk_wait_for_interrupt_by_handle_pfn,

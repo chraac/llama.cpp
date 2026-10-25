@@ -12,9 +12,13 @@ CI-green against the stub. **Rung-1 v2 (sched-ARC transport) implemented + card-
 submissions ride the debug-ioctl ECB envelope + pure-HW SOB/monitor/CQ completion
 (oracle-notes §11), all CI-green. Card verdict (oracle-notes §12): the transport lands
 (SET_MODE, SCHED_SUBMIT_BUF, hw-block DCCM map, sync-manager info all work), but
-production FW never consumes the DCCM queue — it's the pin's *own BFM FW* that polls it;
-production serves scal ccb rings only. **Next: the scal-ccb registration fallback**
-(scal sources at `intel/Intel_Gaudi3_Software/scal/`), then rungs 2–5, H4/H5.
+production FW never consumes the DCCM queue — it's the pin's *own BFM FW* that polls it.
+**Rung-1 v3 (scal-ccb stream transport, plan §H3c) implemented + CI-green** — its
+card run (oracle-notes §14) found the real blocker: *the driver never loads the
+scheduler/engine ARC firmware*, so with a fresh driver load every transport is
+inert. **H4 (FW bring-up) is now the open milestone**: M1 (halt + `resetQMANs`
+over the plain user-CB path) and M2's parser (vendor FW images) pass on the card;
+next is getting the images onto the cores and configuring them.
 
 ## Layout
 
@@ -28,6 +32,9 @@ production serves scal ccb rings only. **Next: the scal-ccb registration fallbac
 | `gaudi-hlthunk-session.{h,cpp}` | per-fd session: user CBs, submit/wait, LIN_DMA copies |
 | `gaudi-arc-cmds.h` | sched-ARC dispatch envelope + queue→(cpu, group) tables (vendored MIT) |
 | `gaudi-sched-arc.{h,cpp}` | rung-1 v2 transport: debug-mode gate + SCHED_SUBMIT_BUF carrier |
+| `gaudi-scal-stream.{h,cpp}` | rung-1 v3 transport: ccb ring registration + ACP PI doorbell + `gaudi_dispatch_ecb()` router |
+| `gaudi-ecb-list.{h,cpp}` | ECB lists + the `update_recipe_base`/`dispatch_compute_ecb_list` ring program |
+| `gaudi-scal-init.{h,cpp}` | FW bring-up (plan §H4): core halt/run, `resetQMANs` program, ARC FW image parser |
 | `gaudi-completion.{h,cpp}` | pure-HW completion DB: counter CQ + SOB/monitor tail patching |
 | `gaudi-cb.{h,cpp}` | QMAN packet builder + golden-byte tests (`tests/cb_golden/`) |
 | `gaudi-qids.h` | queue ids pinned from the driver UAPI |
@@ -61,8 +68,19 @@ run_device.sh --host <user@host> -- ./gaudi-bringup tcl_readback  # rung 3: pins
 run_device.sh --host <user@host> -- ./gaudi-bringup add_launch    # rung 4: ADD on device
 run_device.sh --host <user@host> -- ./gaudi-bringup sob_chain     # rung 5
 run_device.sh --host <user@host> -- ./gaudi-bringup scal_stream   # §H3c a/b: FW + ring probe
+run_device.sh --host <user@host> -- ./gaudi-bringup qman_reset    # §H4 M1: halt + resetQMANs
+run_device.sh --host <user@host> -- ./gaudi-bringup fw_image      # §H4 M2: parse the FW images
 run_device.sh --host <user@host> --env GGML_GAUDI_LAUNCH=hlthunk  # B6: exit criteria
 ```
+
+**The driver does not load the scheduler/engine ARC firmware** — `scal` does, and
+until it does the ARCs are empty and *no* transport executes (oracle-notes §14).
+The vendor images ship with the habanalabs suite in `/opt/habanalabs/engines_fw/`;
+`run_device.sh` mounts that directory read-only into the device container.
+`qman_reset` proves the substrate (halt the launch core, submit scal's
+`resetQMANs` program over the plain user-CB path) and `fw_image` parses and
+validates the images — the two halves of plan §H4 M1/M2 that need no config
+knowledge yet.
 
 Submissions default to the **sched-ARC transport** (rung-1 v2): each CB is dispatched
 to the f/w scal scheduler through the `SCHED_SUBMIT_BUF` debug ioctl as a

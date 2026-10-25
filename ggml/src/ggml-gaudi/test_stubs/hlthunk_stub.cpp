@@ -686,7 +686,8 @@ int hlthunk_debug(int fd, struct hl_debug_args * debug) {
 }
 
 int hlthunk_get_sync_manager_info(int fd, int dcore_id, struct hlthunk_sync_manager_info * info) {
-    (void) fd; (void) dcore_id;
+    (void) fd;
+    (void) dcore_id;
     if (!info) return -1;
     // first user-available ids in each pool (matches what the real driver
     // reports for dcore0; the completion DB takes these verbatim)
@@ -694,6 +695,16 @@ int hlthunk_get_sync_manager_info(int fd, int dcore_id, struct hlthunk_sync_mana
     info->first_available_monitor     = 1;
     info->first_available_cq          = 1;
     info->reserved                    = 0;
+    return 0;
+}
+
+// §H4 FW bring-up: core halt/run is a no-op here (no ARC model)
+int hlthunk_engines_command(int fd, const uint32_t * engine_ids, uint32_t num_engines,
+                            enum hl_engine_command command) {
+    (void) fd;
+    (void) engine_ids;
+    (void) num_engines;
+    (void) command;
     return 0;
 }
 
