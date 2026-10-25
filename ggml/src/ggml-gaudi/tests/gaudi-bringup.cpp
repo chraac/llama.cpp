@@ -43,6 +43,7 @@
 #include "../gaudi-hlthunk-session.h"
 #include "../gaudi-kernel-loader.h"
 #include "../gaudi-launch.h"
+#include "../gaudi-sched-arc.h"
 
 #include "../gaudi-cb.h"
 #include "../gaudi-hlthunk-shim.h"
@@ -56,6 +57,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#include <sys/mman.h>
+#include <unistd.h>
 
 using namespace ggml::gaudi;
 using namespace ggml::gaudi::cb;
@@ -508,6 +512,98 @@ int rung_sob_chain() {
     return 0;
 }
 
+// ⑥ sched-ARC DCCM probe: map sched ARC0's DCCM0 (the user-mappable block —
+// the AUX regs with the queue PI/CI are not), watch the FW-info words
+// (canary/asic_model/checkpoint_index/log_buf_ci — the latter two move if FW
+// is alive), and dump the scheduler soft-queue area (sched_registers_t:
+// common regs @0 + checkpoint[256] @0x10 + qs[0] @0x410) before/after
+// pushing NOP envelopes. Bytes that appear and stay = the kernel push lands
+// but production FW never consumes the DCCM queue (scal-ccb fallback);
+// bytes that vanish = consumed.
+int rung_arc_queue() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    hlthunk_session s;
+    if (fd < 0 || !s.attach(fd)) {
+        printf("[ARCQ FAIL] no session\n");
+        return 1;
+    }
+
+    // the hw-block ioctl is debug-mode-gated on this driver — enter first
+    if (!gaudi_sched_arc_debug_mode_enter(fd)) {
+        printf("[ARCQ FAIL] SET_MODE\n");
+        return 1;
+    }
+
+    // sched ARC0 DCCM0 (hl-thunk gaudi2_blocks.h @ pin; the AUX block with
+    // the queue PI/CI regs is NOT user-mappable — only DCCM/ACP are)
+    constexpr uint64_t ARC0_DCCM0_BASE = 0x1000007FFCE90000ull;
+    constexpr size_t   Q_OFF           = 0x410;  // sched_registers_t.qs[0]
+
+    uint32_t block_size = 0;
+    uint64_t handle     = 0;
+    if (hlthunk_get_hw_block(fd, ARC0_DCCM0_BASE, &block_size, &handle) != 0) {
+        printf("[ARCQ FAIL] get_hw_block(DCCM0) rc\n");
+        return 1;
+    }
+    printf("dccm block: size=0x%x handle=0x%llx\n", block_size, (unsigned long long) handle);
+    void * dccm = mmap(nullptr, block_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) handle);
+    if (dccm == MAP_FAILED) {
+        printf("[ARCQ FAIL] mmap DCCM0\n");
+        return 1;
+    }
+    const volatile uint32_t * regs = (const volatile uint32_t *) dccm;
+    const volatile uint32_t * q    = (const volatile uint32_t *) ((uint8_t *) dccm + Q_OFF);
+
+    auto dump_regs = [&](const char * tag) {
+        printf("%s: canary=0x%08x asic_model=0x%08x checkpoint_idx=%u log_buf_ci=%u\n", tag, regs[0], regs[1],
+               regs[2], regs[3]);
+    };
+    auto dump_q = [&](const char * tag) {
+        printf("%s q@0x410:", tag);
+        for (int i = 0; i < 8; i++) {
+            printf(" %08x", q[i]);
+        }
+        printf("\n");
+    };
+
+    dump_regs("fw-info ");
+    dump_q("before  ");
+    usleep(1000000);
+    dump_regs("1s later");  // checkpoint_idx / log_buf_ci movement = FW alive
+    dump_q("idle    ");
+
+    // push a NOP envelope (8 bytes: opcode 1, pad 0) x3 and watch the queue
+    uint32_t nop_cmd[2] = { 1 /* SCHED_ARC_CMD_NOP */, 0 };
+    for (int i = 0; i < 3; i++) {
+        hl_debug_params_scheduler sched{};
+        sched.cpu_id   = 0;
+        sched.queue_id = 0;
+        sched.buffer   = (uint64_t) (uintptr_t) &nop_cmd;
+        sched.size     = sizeof(nop_cmd);
+        hl_debug_args debug{};
+        debug.op         = GAUDI_HL_DEBUG_OP_SCHED_SUBMIT_BUF;
+        debug.input_ptr  = (uint64_t) (uintptr_t) &sched;
+        debug.input_size = sizeof(sched);
+        const int rc     = hlthunk_debug(fd, &debug);
+        usleep(200000);
+        printf("push %d: rc=%d", i, rc);
+        for (int k = 0; k < 3; k++) {
+            printf(" q[%d]=%08x", k, q[k]);
+        }
+        printf("\n");
+    }
+    usleep(1000000);
+    dump_q("after 1s");
+    dump_regs("final   ");
+
+    munmap(dccm, block_size);
+    gaudi_sched_arc_debug_mode_release(fd);
+    printf("[ARCQ INFO] interpret: fw-info words moving = sched FW alive; NOP dwords "
+           "(01000000 00000000) persisting at q[0..1] = kernel push lands but FW never consumes\n");
+    return 0;  // informational: PASS/FAIL is the rung ladder's job
+}
+
+
 void usage() {
     printf("gaudi-bringup — H3 card bring-up ladder (one rung per invocation)\n"
            "usage: gaudi-bringup <smoke|load_and_exe|tcl_readback|add_launch|sob_chain|full>\n"
@@ -577,6 +673,8 @@ int main(int argc, char ** argv) {
         rc = rung_add_launch();
     } else if (rung == "sob_chain") {
         rc = rung_sob_chain();
+    } else if (rung == "arc_queue") {
+        rc = rung_arc_queue();
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {
