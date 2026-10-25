@@ -197,6 +197,9 @@ int rung_smoke() {
     cb::builder b;
     b.nop();
     b.fence(0, 1, 1);
+    // real-HW hygiene: the reference suite never submits < 0x1000; pad with
+    // NOPs to 4K so the QMAN fetch never sees a short/tail-truncated CB
+    b.align_to(4096);
 
     hlthunk_session::cb_buffer cb;
     if (!s.alloc_cb(cb, b.bytes().size())) {
