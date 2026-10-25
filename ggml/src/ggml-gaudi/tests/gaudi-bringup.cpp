@@ -934,22 +934,34 @@ int rung_fw_hbm() {
         return 1;
     }
 
-    int      rc = 0;
-    hbm_image hit[2];
+    int rc = 0;
+    hbm_pool pool;
+    if (!scal_init_alloc_hbm_pool(fd, pool, &err)) {
+        printf("[FWH FAIL] hbm pool: %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    printf("[FWH INFO] hbm pool: %u B at dev 0x%llx (slot0 core 0x%08x, %u slots)\n", pool.size,
+           (unsigned long long) pool.device_va, pool.core_addr, HBM_POOL_SLOTS);
+
+    // schedulers occupy core index 0, dcore0/tpc0 is core index 6 (scal's
+    // hbm0_offset = coreIdx * 256KB, so the slot is part of the contract)
     const fw_image * images[2] = { &sched, &eng };
     const char *     names[2]  = { "sched", "eng" };
+    const uint32_t   cores[2]  = { CPU_ID_SCHED_ARC0, CPU_ID_TPC_QMAN_ARC0 };
     for (int i = 0; i < 2; i++) {
-        if (!scal_init_place_hbm(fd, *images[i], hit[i], &err)) {
+        const uint64_t slot_va = pool.device_va + (uint64_t) cores[i] * HBM_SLOT_BYTES;
+        if (!scal_init_write_hbm(fd, pool, cores[i], *images[i], &err)) {
             printf("[FWH FAIL] %s: %s\n", names[i], err.c_str());
             rc = 1;
             continue;
         }
-        printf("[FWH INFO] %s hbm: %u B at dev 0x%llx (core 0x%08x)\n", names[i], hit[i].size,
-               (unsigned long long) hit[i].device_va, hit[i].core_addr);
+        printf("[FWH INFO] %s hbm: %u B -> slot %u (core 0x%08x)\n", names[i], (uint32_t) images[i]->hbm.size(),
+               cores[i], scal_init_slot_core_addr(pool, cores[i]));
 
         // read it back with the same fence-free path and compare
         std::vector<uint8_t> back(images[i]->hbm.size(), 0);
-        if (!scal_init_read_back(fd, back.data(), hit[i].device_va, (uint32_t) back.size(), &err)) {
+        if (!scal_init_read_back(fd, back.data(), slot_va, (uint32_t) back.size(), &err)) {
             printf("[FWH FAIL] %s hbm readback: %s\n", names[i], err.c_str());
             rc = 1;
         } else if (memcmp(back.data(), images[i]->hbm.data(), back.size()) != 0) {
@@ -960,9 +972,7 @@ int rung_fw_hbm() {
         }
     }
 
-    for (int i = 0; i < 2; i++) {
-        scal_init_release_hbm(fd, hit[i]);
-    }
+    scal_init_release_hbm(fd, pool);
     printf("[FWH INFO] next (M3b): fill scheduler_config_t/engine_config_t, write the AUX "
            "scratchpads by QMAN msg_short, RUN the cores, then the canary\n");
     hlthunk_close(fd);
@@ -1001,6 +1011,166 @@ void bringup_copy_probe(hlthunk_session & s, uint64_t dst_va, const void * src, 
         }
     }
     hlthunk_memory_unmap(s.fd(), src_va);
+}
+
+// fw_config_eng — H4 M3b (engine half): hand the TPC0 engine ARC its config
+// through the AUX scratchpads, take it out of halt, and read its register
+// window. Success = the engine FW is running (heartbeat at DCCM+0x4).
+int rung_fw_config_eng() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    if (fd < 0) {
+        printf("[FWC FAIL] open\n");
+        return 1;
+    }
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[FWC FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+
+    const uint32_t qid  = s.launch_qid();               // 20 = dcore0/tpc0
+    const uint32_t core = CPU_ID_TPC_QMAN_ARC0;         // 6
+    if (!bringup_reset_qman(s, qid, "FWC")) {
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const std::string dir = g_fw_dir.empty() ? "/opt/habanalabs/engines_fw" : g_fw_dir;
+    fw_image          eng;
+    std::string       err;
+    if (!scal_init_load_fw_image(dir + "/eng_tpc_cmpt.bin", eng, &err)) {
+        printf("[FWC FAIL] engine image: %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // halt + DCCM image + HBM slot + config struct in the pool
+    const uint32_t cores[1] = { core };
+    if (!scal_init_halt_cores(fd, cores, 1, &err) ||
+        !scal_init_load_dccm(fd, core, eng, true, &err)) {
+        printf("[FWC FAIL] dccm: %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    hbm_pool pool;
+    if (!scal_init_alloc_hbm_pool(fd, pool, &err)) {
+        printf("[FWC FAIL] hbm pool: %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    if (!scal_init_write_hbm(fd, pool, core, eng, &err)) {
+        printf("[FWC FAIL] hbm write: %s\n", err.c_str());
+        scal_init_release_hbm(fd, pool);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    hlthunk_sync_manager_info sm{};
+    if (hlthunk_get_sync_manager_info(fd, /*dcore*/ 0, &sm) != 0) {
+        printf("[FWC FAIL] sync manager info\n");
+        scal_init_release_hbm(fd, pool);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    fwcfg::engine_config cfg;
+    engine_cfg_params    params;
+    params.psoc_intr_addr = s.hw_ip().engine_core_interrupt_reg_addr;
+    params.engine_index   = 0;
+    params.group_size     = 1;
+    params.asic_engines   = 1;
+    params.sob_first      = sm.first_available_sync_object;
+    params.mon_first      = sm.first_available_monitor;
+    scal_init_fill_engine_config(cfg, params);
+
+    // the config struct rides in a spare pool slot (7), so its ARC address is
+    // in the same region as the images
+    const uint32_t cfg_core_addr = scal_init_slot_core_addr(pool, 7);
+    fw_image       cfg_img;
+    cfg_img.hbm.assign(reinterpret_cast<const uint8_t *>(&cfg),
+                       reinterpret_cast<const uint8_t *>(&cfg) + sizeof(cfg));
+    if (!scal_init_write_hbm(fd, pool, 7, cfg_img, &err)) {
+        printf("[FWC FAIL] config write: %s\n", err.c_str());
+        scal_init_release_hbm(fd, pool);
+        hlthunk_close(fd);
+        return 1;
+    }
+    printf("[FWC INFO] engine cfg %u B at core 0x%08x (sob %u, mon %u)\n", (uint32_t) sizeof(cfg),
+           cfg_core_addr, params.sob_first, params.mon_first);
+
+    core_config cc;
+    cc.core_id       = core;
+    cc.dccm_block    = scal_init_dccm_block(core);
+    cc.config_addr   = cfg_core_addr;
+    cc.config_size   = (uint32_t) sizeof(cfg);
+    cc.hbm_base_va   = pool.device_va;
+    cc.hbm_offset    = core * HBM_SLOT_BYTES;
+    cc.qman_dccm     = QMAN_LOCAL_ADDRESS;  // co-located QMAN
+    cc.local         = true;
+    if (const char * st = getenv("GAUDI_SCAL_CFG_STAGES")) {  // bisect knob
+        cc.stages = (uint32_t) strtoul(st, nullptr, 0);
+    }
+
+    const bringup_program prog = scal_init_build_config_program(cc);
+    printf("[FWC INFO] config program %u B (aux 0x%llx, SP0 0x%08x)\n", prog.size,
+           (unsigned long long) scal_init_aux_addr(cc), scal_init_fence_sp_value(cc));
+
+    int rc = 0;
+    hlthunk_session::cb_buffer cb;
+    if (prog.size == 0 || !s.alloc_cb(cb, prog.size)) {
+        printf("[FWC FAIL] cb alloc\n");
+        rc = 1;
+    } else {
+        memcpy(cb.host, prog.bytes, prog.size);
+        const uint64_t seq = s.submit(cb, prog.size, qid);
+        uint32_t       status = 0xFFFF;
+        const bool     ok = seq != 0 && s.wait(seq, g_timeout_us, &status);
+        printf("[FWC %s] config program %s (status %u)\n", ok ? "INFO" : "FAIL", ok ? "completed" : "did NOT complete",
+               status);
+        s.free_cb(cb);
+        rc = ok ? 0 : 1;
+    }
+
+    // only the full program defines a coherent state for the ARC; a partial
+    // bisect stage is a QMAN-submission test, not a boot attempt
+    if (rc == 0 && cc.stages != CFG_STAGE_ALL) {
+        printf("[FWC INFO] partial stage 0x%x: core left halted\n", cc.stages);
+    } else if (rc == 0) {
+        if (!scal_init_run_cores(fd, cores, 1, &err)) {
+            printf("[FWC FAIL] RUN: %s\n", err.c_str());
+            rc = 1;
+        } else {
+            printf("[FWC INFO] core %u out of halt\n", core);
+        }
+    }
+
+    // engine_arc_reg_t: canary 0x0, heartbeat 0x4, eng_type 0x8,
+    // assert 0x10, exception 0x14, checkpoint_idx 0x20
+    uint32_t regs[12] = {};
+    if (rc == 0 && scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
+        printf("[FWC INFO] t0: canary=0x%08x hb=%u eng_type=%u assert=0x%x exc=0x%x ckpt=%u\n", regs[0], regs[1],
+               regs[2], regs[4], regs[5], regs[8]);
+        usleep(300 * 1000);
+        if (scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
+            printf("[FWC INFO] t+300ms: canary=0x%08x hb=%u eng_type=%u assert=0x%x exc=0x%x ckpt=%u\n", regs[0],
+                   regs[1], regs[2], regs[4], regs[5], regs[8]);
+            if (regs[1] != 0) {
+                printf("[FWC PASS] engine ARC is executing firmware (heartbeat moving)\n");
+            } else {
+                printf("[FWC FAIL] engine ARC heartbeat still 0 (fw not running or wrong DCCM)\n");
+                rc = 1;
+            }
+        }
+    } else if (rc == 0) {
+        printf("[FWC FAIL] dccm read: %s\n", err.c_str());
+        rc = 1;
+    }
+
+    scal_init_release_hbm(fd, pool);
+    hlthunk_close(fd);
+    return rc;
 }
 
 void usage() {    printf("gaudi-bringup — H3 card bring-up ladder (one rung per invocation)\n"
@@ -1087,6 +1257,8 @@ int main(int argc, char ** argv) {
         rc = rung_fw_load();
     } else if (rung == "fw_hbm") {
         rc = rung_fw_hbm();
+    } else if (rung == "fw_config_eng") {
+        rc = rung_fw_config_eng();
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {

@@ -501,3 +501,67 @@ config itself — scal writes `scheduler_config_t` / `engine_config_t`
 scratchpads (`SCHED_FW_CONFIG_ADDR/SIZE`, `arc_num`, `base3`) with QMAN
 `msg_short` writes (the AUX block is not host-mappable), then RUNs the cores
 and finally writes the canary.
+
+**6. The FW HBM region: one pool, per-core slots, page-aligned hint (H4 M3a).**
+`gaudi-bringup fw_hbm` places both images and verifies them:
+
+```
+[FWH INFO] hbm pool: 2097152 B at dev 0x1001900150000000 (slot0 core 0x50000000, 8 slots)
+[FWH PASS] sched hbm verified (262144 B)      # slot 0  -> core 0x50000000
+[FWH PASS] eng   hbm verified (262144 B)      # slot 6  -> core 0x50180000
+```
+
+Three non-obvious requirements, each found the hard way:
+
+1. **The map hint is honoured only when it is DRAM-page aligned.** scal's
+   constant (0x1001900050000000) was ignored and the driver returned its own
+   block with `low32 = 0` — useless, because the low 32 bits *are* the ARC core
+   address. This KMD's `device_mem_alloc_default_page_size` is **0x30000000**
+   (768 MB), so scal's "bump 4 GB until page-aligned" search (initMemoryPools)
+   is what turns the hint into 0x1001900150000000, keeping `low32 = 0x50000000`
+   (region 5). With that, `addr == hint` and the ARC address is encodable.
+2. **Slots, not packing.** LoadFWHbm copies each image's 256 KB HBM section to
+   `binaryBase + coreIdx * 256KB` and the FW config gets
+   `hbm0_offset = coreIdx * 256KB`; ARCFARM_0 is coreIdx 0, DCORE0_TPC_0 is 6.
+3. **No fences on the copy.** The session's `copy_h2d/copy_d2h` append a
+   `Fence(0,1,1)` and the QMAN fence counters are only initialised by the FW
+   config — a fence that never fires **wedges the device** (one reload cost,
+   uncorrectable event recorded). Bring-up copies use a bare LIN_DMA CB; the
+   same path does the readback verification.
+
+**7. M3b (engine config) — implemented, first QMAN program stalls, bisect in place.**
+The config path is ported (`vendor/scal/gaudi2_fw_config.h`: `engine_config`
+176 B, `scheduler_config` 1292 B — note the synapse params are 16 *dwords*, so
+the subagent's 1356 B was wrong; `scal_init_build_config_program` emits scal's
+packet order with every register offset re-verified against the vendored ASIC
+header: base2 0xA250/0xA264, base3 0xA278/0xA28C, fence0_rdata 0xA2A0 → SP0
+0xF4A0A2A0 matching scal's own computed value).
+
+Card results (bisect knob `GAUDI_SCAL_CFG_STAGES`, bits: 1 base2, 2 base3,
+4 flush/fence, 8 aux msg_shorts):
+
+- stage 1 (seed `cp_msg_base2`, 80 B) — **completes**;
+- stage 3 (+ `cp_msg_base3` → local aux 0x1000007FFCA08000, 96 B) — **completes**;
+- full program (168 B) — **stalls the QMAN** (CS never completes; the ARC is
+  never RUN).
+- After a *successful* stage-3 run the device raised
+  `PCIE_ADDR_DEC_ERR: No error cause for H/W event 412` ~20 s later and the
+  driver reset itself — i.e. leaving the QMAN's base2/base3 pointing where we
+  put them produces an invalid PCIe transaction even with no program running.
+  Prime suspect for the next round: the aux/local-window values are not what
+  this QMAN accepts.
+
+**Recovery without a reboot (important):** `echo 1 | sudo tee
+/sys/class/accel/accel0/device/hard_reset` resets the device (`hl_device_reset`)
+and reloads the FW in ~60 s. Opening before the FW is back fails with a plain
+"open" error, so wait for `hl-smi` to show a temperature/power reading first.
+A *reboot* is only needed if a reload races a pending IRQ (observed once: oops
+in `irq/137-gaudi2` while modules were unloaded under a wedged CS, leaving
+`habanalabs` refcount -1 and stuck modprobes).
+
+**Useful debugfs knobs** under `/sys/kernel/debug/accel/0000:01:00.0/`:
+`skip_reset_on_timeout` (keep a timed-out device instead of resetting it),
+`state_dump`, `mmu_error`, `dump_razwi_events`, `engines`, `command_submission*`,
+and `addr`/`data32`/`data64` (MMIO read/write — but `hl_access_mem` rejected
+0x4E90180 and 0x40000000 as "invalid addr", so its allow-list needs finding
+before it can be used as a register oracle).

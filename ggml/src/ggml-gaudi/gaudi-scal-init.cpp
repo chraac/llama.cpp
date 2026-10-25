@@ -188,6 +188,40 @@ bool scal_init_load_fw_image(const std::string & path, fw_image & out, std::stri
     return true;
 }
 
+bool scal_init_read_dccm(int fd, uint32_t core_id, uint32_t offset, void * dst, uint32_t size,
+                         std::string * err) {
+    const uint64_t block = scal_init_dccm_block(core_id);
+    if (fd < 0 || block == 0 || dst == nullptr || size == 0) {
+        if (err != nullptr) {
+            *err = "dccm read: bad arguments";
+        }
+        return false;
+    }
+    uint32_t block_size = 0;
+    uint64_t handle     = 0;
+    if (hlthunk_get_hw_block(fd, block, &block_size, &handle) != 0 || handle == 0 ||
+        offset + size > block_size) {
+        if (err != nullptr) {
+            *err = "dccm read: block map failed or range out of bounds";
+        }
+        return false;
+    }
+    if (gaudi_hlthunk_is_stub()) {
+        memcpy(dst, reinterpret_cast<const uint8_t *>(uintptr_t(handle)) + offset, size);
+        return true;
+    }
+    void * p = mmap(nullptr, block_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) handle);
+    if (p == MAP_FAILED) {
+        if (err != nullptr) {
+            *err = "dccm read: mmap failed";
+        }
+        return false;
+    }
+    memcpy(dst, static_cast<const uint8_t *>(p) + offset, size);
+    munmap(p, block_size);
+    return true;
+}
+
 uint64_t scal_init_dccm_block(uint32_t core_id) {
     // driver table (gaudi2_arc_dccm_bases[] + CFG_BASE) for the cores this
     // backend drives: sched ARC0-3, dcore0's TPC QMAN ARCs (TPC0 = cpu 6),
@@ -269,99 +303,120 @@ bool scal_init_load_dccm(int fd, uint32_t core_id, const fw_image & img, bool ve
     return ok;
 }
 
-bool scal_init_place_hbm(int fd, const fw_image & img, hbm_image & out, std::string * err) {
-    if (fd < 0 || img.hbm.empty()) {
+bool scal_init_alloc_hbm_pool(int fd, hbm_pool & pool, std::string * err) {
+    const uint32_t size = HBM_POOL_SLOTS * HBM_SLOT_BYTES;  // 8 * 256 KB = 2 MB
+
+    if (fd < 0) {
         if (err != nullptr) {
-            *err = "hbm place: empty image";
+            *err = "hbm pool: bad fd";
         }
         return false;
     }
 
-    const uint64_t size = ((uint64_t) img.hbm.size() + 0x1FFFFFull) & ~0x1FFFFFull;  // 2 MB rounded
     const uint64_t handle =
         hlthunk_device_memory_alloc(fd, size, /*page_size*/ 0x200000, /*contiguous*/ true, /*shared*/ false);
     if (handle == 0) {
         if (err != nullptr) {
-            *err = "hbm place: device_memory_alloc failed";
+            *err = "hbm pool: device_memory_alloc failed";
         }
         return false;
     }
 
-    // device memory must live in the ARC-on-HBM window with the region base in
-    // the low 32 bits — that word IS the core address (scal's pool scheme,
-    // initMemoryPools: offset = 0x10000000 * addressExtensionIdx). Region 5 is
-    // scal's hbm_shared; we run exclusive, and the region registers still have
-    // to be programmed before the ARC can dereference it (M3b).
-    const uint64_t hint = ARC_HBM_WINDOW + ((uint64_t) HBM_REGION_INDEX << 28);
-    const uint64_t va   = hlthunk_device_memory_map(fd, handle, hint);
-    if (va == 0) {
-        hlthunk_device_memory_free(fd, handle);
-        if (err != nullptr) {
-            *err = "hbm place: device_memory_map failed";
-        }
-        return false;
+    // The hint must be ARC-encodable (region base in the low 32 bits) AND
+    // DRAM-page aligned; scal searches for such an offset 4 GB at a time
+    // because DRAM pages are large while only the low word must stay put.
+    hlthunk_hw_ip_info hw_ip{};
+    uint64_t           page = 0x200000;
+    if (hlthunk_get_hw_ip_info(fd, &hw_ip) == 0 && hw_ip.device_mem_alloc_default_page_size != 0) {
+        page = hw_ip.device_mem_alloc_default_page_size;
     }
+    uint64_t offset = (uint64_t) HBM_REGION_INDEX << 28;
+    while (((ARC_HBM_WINDOW + offset) & 0xFFFFFFFFFFFFull) % page != 0) {
+        offset += 0x100000000ull;
+    }
+    const uint64_t hint = ARC_HBM_WINDOW + offset;
+
+    uint64_t va = hlthunk_device_memory_map(fd, handle, hint);
     if (va != hint) {
+        if (va != 0) {
+            hlthunk_memory_unmap(fd, va);
+        }
         hlthunk_device_memory_free(fd, handle);
         if (err != nullptr) {
-            char buf[160];
-            snprintf(buf, sizeof(buf), "hbm place: driver returned VA 0x%llx, hint was 0x%llx (not ARC-reachable)",
-                     (unsigned long long) va, (unsigned long long) hint);
+            char buf[220];
+            snprintf(buf, sizeof(buf),
+                     "hbm pool: driver ignored the hint (page 0x%llx, hint 0x%llx, got 0x%llx) — the VA is not "
+                     "ARC-encodable",
+                     (unsigned long long) page, (unsigned long long) hint, (unsigned long long) va);
             *err = buf;
         }
         return false;
     }
 
-    bool ok = false;
-    if (gaudi_hlthunk_is_stub()) {
-        memcpy(reinterpret_cast<void *>(uintptr_t(va)), img.hbm.data(), img.hbm.size());
-        ok = true;
-    } else {
-        // the device VAs are not host pointers: move the bytes with a plain
-        // LIN_DMA CB. Deliberately no fence/barrier — the QMAN fence counters
-        // are only initialised by the FW-load config, and a fence that never
-        // fires wedges the queue (observed on the card 2026-10-25).
-        const uint64_t src_va = hlthunk_host_memory_map(fd, const_cast<uint8_t *>(img.hbm.data()), 0,
-                                                        img.hbm.size());
-        if (src_va != 0) {
-            hlthunk_session & s = gaudi_session_for_fd(fd);
-            cb::builder      b;
-            b.lin_dma(src_va, va, (uint32_t) img.hbm.size(), cb::barrier::none);
-
-            hlthunk_session::cb_buffer cb;
-            if (s.alloc_cb(cb, b.bytes().size())) {
-                memcpy(cb.host, b.bytes().data(), b.bytes().size());
-                const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.copy_qid());
-                ok                 = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us);
-                s.free_cb(cb);
-            }
-            hlthunk_memory_unmap(fd, src_va);
-        }
-    }
-    if (!ok) {
-        hlthunk_device_memory_free(fd, handle);
-        if (err != nullptr) {
-            *err = "hbm place: copy into device memory failed";
-        }
-        return false;
-    }
-
-    out.handle    = handle;
-    out.device_va = va;
-    out.core_addr = (uint32_t) (va & 0xFFFFFFFFull);
-    out.size      = (uint32_t) img.hbm.size();
+    pool.handle    = handle;
+    pool.device_va = va;
+    pool.core_addr = (uint32_t) (va & 0xFFFFFFFFull);
+    pool.size      = size;
     return true;
 }
 
-void scal_init_release_hbm(int fd, hbm_image & img) {
-    if (img.device_va != 0) {
-        hlthunk_memory_unmap(fd, img.device_va);
-        img.device_va = 0;
+void scal_init_release_hbm(int fd, hbm_pool & pool) {
+    if (pool.device_va != 0) {
+        hlthunk_memory_unmap(fd, pool.device_va);
+        pool.device_va = 0;
     }
-    if (img.handle != 0) {
-        hlthunk_device_memory_free(fd, img.handle);
-        img.handle = 0;
+    if (pool.handle != 0) {
+        hlthunk_device_memory_free(fd, pool.handle);
+        pool.handle = 0;
     }
+}
+
+bool scal_init_write_hbm(int fd, const hbm_pool & pool, uint32_t core_id, const fw_image & img,
+                         std::string * err) {
+    if (fd < 0 || pool.device_va == 0 || core_id >= HBM_POOL_SLOTS || img.hbm.empty()) {
+        if (err != nullptr) {
+            *err = "hbm write: bad arguments";
+        }
+        return false;
+    }
+    if (img.hbm.size() > HBM_SLOT_BYTES) {
+        if (err != nullptr) {
+            *err = "hbm write: image exceeds one 256 KB slot";
+        }
+        return false;
+    }
+    const uint64_t slot_va = pool.device_va + (uint64_t) core_id * HBM_SLOT_BYTES;
+
+    if (gaudi_hlthunk_is_stub()) {
+        memcpy(reinterpret_cast<void *>(uintptr_t(slot_va)), img.hbm.data(), img.hbm.size());
+        return true;
+    }
+
+    const uint64_t src_va =
+        hlthunk_host_memory_map(fd, const_cast<uint8_t *>(img.hbm.data()), 0, img.hbm.size());
+    if (src_va == 0) {
+        if (err != nullptr) {
+            *err = "hbm write: host map of the source failed";
+        }
+        return false;
+    }
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    cb::builder      b;
+    b.lin_dma(src_va, slot_va, (uint32_t) img.hbm.size(), cb::barrier::none);
+
+    bool ok = false;
+    hlthunk_session::cb_buffer cb;
+    if (s.alloc_cb(cb, b.bytes().size())) {
+        memcpy(cb.host, b.bytes().data(), b.bytes().size());
+        const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.copy_qid());
+        ok                 = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us);
+        s.free_cb(cb);
+    }
+    hlthunk_memory_unmap(fd, src_va);
+    if (!ok && err != nullptr) {
+        *err = "hbm write: LIN_DMA failed";
+    }
+    return ok;
 }
 
 bool scal_init_read_back(int fd, void * dst, uint64_t device_va, uint32_t size, std::string * err) {
@@ -400,6 +455,109 @@ bool scal_init_read_back(int fd, void * dst, uint64_t device_va, uint32_t size, 
         *err = "read back: LIN_DMA failed";
     }
     return ok;
+}
+
+// ---------------------------------------------------------------------------
+// M3b — per-core config program
+// ---------------------------------------------------------------------------
+
+uint64_t scal_init_aux_addr(const core_config & c) {
+    // The AUX block sits 0x8000 below the scheduler's DCCM (mmARC_FARM_ARC0_
+    // AUX_BASE - mmARC_FARM_ARC0_DCCM0_BASE = -0x8000) and 0x8000 above the
+    // local 64 KB QMAN window for a co-located QMAN.
+    return c.local ? (QMAN_LOCAL_ADDRESS + 0x8000) : (c.dccm_block - 0x8000);
+}
+
+uint32_t scal_init_fence_sp_value(const core_config & c) {
+    // SP0 tells the FW where to publish its completion fence: the submitting
+    // QMAN's cp_fence0_rdata[4], rebased into the 27-bit local aperture.
+    const uint64_t fence = c.qman_dccm + qman_fence0_rdata(4);
+    return (uint32_t) (fence & 0x07FFFFFFull) | 0xF0000000u;
+}
+
+bringup_program scal_init_build_config_program(const core_config & c) {
+    bringup_program out = {};
+
+    cb::builder b;
+    const uint32_t cp = 4;  // lower CP index (upperCP=false)
+
+    // (0) seed each CP's message base pointer: the core's DCCM (local CP gets
+    // the 64 KB local window). Without this the aux writes below would land in
+    // whatever the QMAN happened to have.
+    if ((c.stages & CFG_STAGE_BASE2) != 0) for (uint32_t i = 0; i < 5; i++) {
+        const uint64_t addr = (c.local && i == cp) ? QMAN_LOCAL_ADDRESS : c.dccm_block;
+        b.wreg32(qman_msg_base2_lo(i), (uint32_t) (addr & 0xFFFFFFFFull), cb::barrier::none);
+        b.wreg32(qman_msg_base2_hi(i), (uint32_t) (addr >> 32), cb::barrier::none);
+    }
+
+    // (1) point cp_msg_base3 at the core's AUX block, so every msg_short below
+    // with base index 3 lands on an aux register
+    // the barrier matters: without it the msg_short packets below can be issued
+    // before the CP has taken the new base3 and then target a stale block —
+    // which stalls the queue (observed on the card)
+    const uint64_t aux = scal_init_aux_addr(c);
+    if ((c.stages & CFG_STAGE_BASE3) != 0) {
+        b.wreg32(qman_msg_base3_lo(cp), (uint32_t) (aux & 0xFFFFFFFFull), cb::barrier::eng);
+        b.wreg32(qman_msg_base3_hi(cp), (uint32_t) (aux >> 32), cb::barrier::eng);
+    }
+    if ((c.stages & CFG_STAGE_FLUSH) != 0) {
+        // the reference flushes here: zero the fence counter, then let a fence
+        // retire, before the first msg_short
+        b.wreg32(qman_fence0_cnt(cp), 0, cb::barrier::none);
+        b.fence(0, 1, 1, cb::barrier::eng);
+    }
+    if ((c.stages & CFG_STAGE_AUX) == 0) {
+        const std::vector<uint8_t> & bytes = b.bytes();
+        if (bytes.size() <= sizeof(out.bytes)) {
+            memcpy(out.bytes, bytes.data(), bytes.size());
+            out.size = (uint32_t) bytes.size();
+        }
+        return out;
+    }
+
+    // (2) HBM0 region: msb = high 32 bits of the pool VA, lsb = low 32 / 256MB,
+    // offset = the image slot inside the pool
+    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_HBM0_MSB, (uint32_t) (c.hbm_base_va >> 32), cb::barrier::none);
+    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_HBM0_LSB,
+                    (uint32_t) ((c.hbm_base_va & 0xFFFFFFFFull) >> 28), cb::barrier::none);
+    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_HBM0_OFFSET, c.hbm_offset, cb::barrier::none);
+
+    // (3) identity
+    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_ARC_NUM, c.core_id, cb::barrier::none);
+
+    // (4) scratchpads: SP0 = completion fence, SP1/SP2 = config address + size
+    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_SCRATCHPAD + 0, scal_init_fence_sp_value(c),
+                    cb::barrier::none);
+    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_SCRATCHPAD + 4, c.config_addr, cb::barrier::none);
+    b.msg_short_raw(AUX_MSG_BASE_INDEX, AUX_REG_SCRATCHPAD + 8, c.config_size, cb::barrier::none);
+
+    const std::vector<uint8_t> & bytes = b.bytes();
+    if (bytes.size() > sizeof(out.bytes)) {
+        return out;  // size 0
+    }
+    memcpy(out.bytes, bytes.data(), bytes.size());
+    out.size = (uint32_t) bytes.size();
+    return out;
+}
+
+void scal_init_fill_engine_config(fwcfg::engine_config & cfg, const engine_cfg_params & p) {
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.version                                  = fwcfg::ARC_FW_INIT_CONFIG_VER;
+    cfg.psoc_arc_intr_addr                       = p.psoc_intr_addr;
+    cfg.engine_count_in_asic[fwcfg::VIRTUAL_SOB_INDEX_TPC] = p.asic_engines;
+    cfg.engine_index                             = p.engine_index;
+    cfg.num_engines_in_group                     = p.group_size;
+    cfg.dccm_queue_count                         = 1;
+    cfg.eng_resp_config[0].sob_start_id          = p.sob_first;
+    cfg.mon_start_id                             = p.mon_first;
+    // 4 monitors for the sync scheme, then the back-to-back monitor, then the
+    // 4 debug monitors (SCHED_CMPT_ENG_* in the FW header)
+    cfg.b2b_mon_id           = p.mon_first + fwcfg::SCHED_CMPT_ENG_SYNC_SCHEME_MON_COUNT;
+    cfg.soset_dbg_mon_start_id = cfg.b2b_mon_id + fwcfg::SCHED_CMPT_ENG_B2B_MON_COUNT;
+    cfg.soset_pool_start_sob_id = p.sob_first + 2;  // after the engine's response pair
+    cfg.tpc_nop_kernel_addr_lo  = (uint32_t) (p.nop_kernel & 0xFFFFFFFFull);
+    cfg.tpc_nop_kernel_addr_hi  = (uint32_t) (p.nop_kernel >> 32);
+    // sfg_*, nic_edma_*, synapse (legacy sync scheme) stay zero
 }
 
 }  // namespace ggml::gaudi
