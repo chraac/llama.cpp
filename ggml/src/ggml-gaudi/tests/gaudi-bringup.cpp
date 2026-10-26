@@ -58,6 +58,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1718,6 +1719,8 @@ void sm_snapshot(int fd, uint32_t dcore, const char * tag) {
 void sm_dump_one(int fd, const char * dir, const char * tag, uint32_t d, int b) {
     static const uint64_t bases[2] = { sm_glbl::OBJS_DCORE0_BASE, sm_glbl::GLBL_DCORE0_BASE };
     static const char *  names[2]  = { "objs", "glbl" };
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);  // containers start w/o the dir
     const uint64_t base = bases[b] + (uint64_t) d * sm_glbl::DCORE_STRIDE;
     uint32_t       size   = 0;
     uint64_t       handle = 0;
@@ -1752,14 +1755,13 @@ void sm_dump_one(int fd, const char * dir, const char * tag, uint32_t d, int b) 
 }
 
 void sm_dump_blocks(int fd, const char * dir, const char * tag) {
-    // the three OBJS blocks, host-proven on the card: a pre-RUN 4th block map
-    // faults a process that already holds many block maps (the oracle's scal
-    // captures died on exactly the 4th, 2026-10-26), and the GLBL blocks other
-    // than dcore1's are not host-mappable at all. The GLBL dump therefore has
-    // its own call site where the CQ state is already final.
+    // the three OBJS blocks, host-proven on the card: dcore0 is dark (§17.2),
+    // and each map costs one slot of a small per-fd budget (the oracle's scal
+    // captures died on extra maps). dcore3 first: it is the SM the engine
+    // configs name, and it survives if an async monitor fault kills the rest.
+    sm_dump_one(fd, dir, tag, 3, 0);  // dcore3 objs
     sm_dump_one(fd, dir, tag, 1, 0);  // dcore1 objs
     sm_dump_one(fd, dir, tag, 2, 0);  // dcore2 objs
-    sm_dump_one(fd, dir, tag, 3, 0);  // dcore3 objs
 }
 
 
@@ -1888,6 +1890,16 @@ int sm_env_check(hlthunk_session & s, const hlthunk_hw_ip_info & hw_ip, uint32_t
     bringup_program mon_prog;
     if (!wrap_program(b, mon_prog, tag) || !submit_program(s, mon_prog, sm_qid, tag, true)) {
         return 1;
+    }
+
+    // When a state dump is requested the active check is skipped: it costs a
+    // block map per dcore (the per-fd budget is small — the FW bring-up's own
+    // maps have to fit) and the dump itself shows the programmed state.
+    {
+        const char * d = getenv("GAUDI_FW_SM_DUMP");
+        if (d && *d) {
+            return 0;
+        }
     }
 
     // active check: bump the armed SOB from the same dcore's QMAN
