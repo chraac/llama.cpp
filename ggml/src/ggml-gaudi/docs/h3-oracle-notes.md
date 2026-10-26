@@ -667,3 +667,21 @@ and whether scal writes `arc_num`/`hbm0_*` with the same encoding we derived.
 Also confirm from the dump whether the engine-config program is submitted on
 qid 20 at all in this workload (the minimal `torch.ones` run may only exercise
 MME/PDMA paths — a TPC kernel workload would be a stronger capture).
+
+**11. Reading the dump — state and next decode step.** The captured payloads are
+`MsgLong` streams, and the addresses scal writes are **not** the AUX block
+layout we modelled: the decoded dwords resolve to addresses of the form
+`0x1000007FFC50xxxx` / `0x7Cxxxxxx` with values such as `0x60`, `0x40`,
+`0x80000001`, `0x8000ffff` — i.e. per-QMAN blocks in the "ARC accessible
+engines" window, plus pairs that look like msb/lsb register halves.
+
+The local decoder still desynchronises on some payloads (large ones such as the
+15 KB and 26 KB programs contain packet types whose length it does not model —
+prime suspect `PACKET_WREG_BULK`, `size64:16` in dword0, 8 + 8*size64 bytes).
+Until that is fixed, the per-register values above are not trustworthy.
+
+To finish the extraction: model every QMAN packet length exactly
+(WRegBulk/CpDma/Repeat/Wait/Nop), then re-run the scratchpad sweep and print,
+for the AUX block that belongs to `dcore0/tpc0`, the SP0/SP1/SP2 values and the
+`hbm0_*`/`arc_num` writes. That yields the engine-config address+size scal
+uses and the exact region encoding — the last unknowns in M3b.
