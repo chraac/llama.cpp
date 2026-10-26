@@ -715,6 +715,145 @@ int rung_scal_stream() {
     return consumed_ok ? 0 : 1;
 }
 
+// ⓙ eml_probe — can the host reach the per-tensor EML descriptor window?
+// §6 pins the descriptors at DCORE0_TPC0_EML_TPC_CFG_KERNEL_TENSOR_<0..15>
+// = 0x1000_0007_FF80_4100 + n*0x50. Both launch paths need a write path into
+// that window; this probes it with a bare LIN_DMA (no fence — the QMAN fence
+// counters are uninitialised on a fresh device) and reads it back.
+int rung_eml_probe() {
+    // mmDCORE0_TPC0_EML_TPC_CFG_KERNEL_TENSOR_0_BASE (gaudi2_blocks.h:69);
+    // notes §6 had a typo (0x10000007FF804100), which routes as host memory.
+    // The window is a REGISTER block: PDMA writes are RAZWI
+    // ("PSOC HBW AW RAZWI ... address 0x1000007FF8041000"), so the only write
+    // path is a QMAN register write. The readback lives in the driver's
+    // debugfs (`addr` + `data32`), which can read cfg regions.
+    const uint64_t eml_base = 0x1000007FF8041000ull;
+    const uint32_t span     = 0x50;  // one TensorDesc2
+
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    if (fd < 0) {
+        printf("[EML FAIL] open\n");
+        return 1;
+    }
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[EML FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+
+    const char * dma_env = getenv("GAUDI_EML_DMA");
+    if (dma_env != nullptr && dma_env[0] != '\0' && strcmp(dma_env, "0") != 0) {
+        // the dead end, kept for the record: a bare LIN_DMA to the register
+        // window retires (status 0) but the write is ignored and the PDMA
+        // raises "HBW write returned with error BRESP" -> device reset
+        void * stage = nullptr;
+        if (posix_memalign(&stage, 4096, span) != 0 || stage == nullptr) {
+            hlthunk_close(fd);
+            return 1;
+        }
+        memset(stage, 0x5A, span);
+        const uint64_t map = hlthunk_host_memory_map(fd, stage, 0, span);
+        if (map == 0) {
+            free(stage);
+            hlthunk_close(fd);
+            return 1;
+        }
+        cb::builder c;
+        c.lin_dma(map, eml_base, span, cb::barrier::none);
+        hlthunk_session::cb_buffer ccb;
+        bool ok = s.alloc_cb(ccb, c.bytes().size());
+        if (ok) {
+            memcpy(ccb.host, c.bytes().data(), c.bytes().size());
+            const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
+            uint32_t       st  = 0;
+            ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+            printf("[EML %s] LIN_DMA probe (seq %llu, status %u)\n", ok ? "PASS" : "FAIL",
+                   (unsigned long long) seq, st);
+            s.free_cb(ccb);
+        }
+        hlthunk_memory_unmap(fd, map);
+        free(stage);
+        hlthunk_close(fd);
+        return ok ? 0 : 1;
+    }
+
+    // QMAN register-write path: WRegBulk into the engine-cfg window at the
+    // offset the EML block maps to (default 0x1000 = TENSOR_0 when the window
+    // base is EML_CFG_BASE 0x1000007FF8040000; GAUDI_EML_OFF overrides).
+    // block_tpc starts with kernel_tensor_0 at offset 0 (tpc_regs.h:1192), and
+    // gaudi2_blocks.h puts TENSOR_0 at EML_TPC_CFG_BASE 0x...41000 — so the
+    // QMAN engine-cfg window is based there and the descriptor offset is 0x0
+    uint32_t off = 0x0;
+    if (const char * v = getenv("GAUDI_EML_OFF"); v != nullptr && v[0] != '\0') {
+        off = (uint32_t) strtoul(v, nullptr, 0);
+    }
+    uint32_t vals[20];
+    for (uint32_t i = 0; i < 20; i++) {
+        vals[i] = 0x5A5A0000u + 4 * i;
+    }
+
+    hlthunk_hw_ip_info hw{};
+    if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
+        printf("[EML FAIL] hw_ip\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t sram_va = hw.sram_base_address + 0x10000;
+
+    cb::builder p;
+    p.wreg_bulk(off, vals, 20, cb::barrier::none);
+    p.align_to(64);
+    const uint32_t cb_size = (uint32_t) p.bytes().size();
+
+    void * stage = nullptr;
+    if (posix_memalign(&stage, 4096, cb_size) != 0 || stage == nullptr) {
+        printf("[EML FAIL] staging alloc\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    memset(stage, 0, cb_size);
+    memcpy(stage, p.bytes().data(), cb_size);
+    const uint64_t src_va = hlthunk_host_memory_map(fd, stage, 0, cb_size);
+    if (src_va == 0) {
+        printf("[EML FAIL] host map\n");
+        free(stage);
+        hlthunk_close(fd);
+        return 1;
+    }
+    cb::builder c;
+    c.lin_dma(src_va, sram_va, cb_size, cb::barrier::none);
+    hlthunk_session::cb_buffer ccb;
+    bool ok = s.alloc_cb(ccb, c.bytes().size());
+    if (ok) {
+        memcpy(ccb.host, c.bytes().data(), c.bytes().size());
+        const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
+        uint32_t       st  = 0;
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        printf("[EML %s] stage CB -> SRAM 0x%llx (seq %llu, status %u)\n", ok ? "PASS" : "FAIL",
+               (unsigned long long) sram_va, (unsigned long long) seq, st);
+        s.free_cb(ccb);
+    }
+    hlthunk_memory_unmap(fd, src_va);
+    free(stage);
+
+    uint64_t seq = 0;
+    if (ok) {
+        seq = s.submit_at(sram_va, cb_size, g_qid_override ? g_qid_override : 20u);
+        uint32_t st = 0;
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        printf("[EML %s] WRegBulk offset 0x%x on qid %u (seq %llu, status %u)\n",
+               ok ? "PASS" : "FAIL", off, g_qid_override ? g_qid_override : 20u,
+               (unsigned long long) seq, st);
+    }
+    printf("[EML INFO] expected at 0x%llx: %08x %08x %08x %08x (read it with debugfs "
+           "`addr`/`data32`)\n",
+           (unsigned long long) eml_base, vals[0], vals[1], vals[2], vals[3]);
+    hlthunk_close(fd);
+    return ok ? 0 : 1;
+}
+
 // ⓘ sram_cb — the §23 launch form: a command buffer that lives in *device*
 // memory (SRAM), submitted by its device VA with no USER_ALLOC_CB flag. The
 // HCK test core launches TPC kernels exactly this way on a fresh driver (no FW,
@@ -2716,7 +2855,7 @@ int rung_fw_bringup() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -2779,6 +2918,8 @@ int main(int argc, char ** argv) {
         rc = rung_scal_stream();
     } else if (rung == "sram_cb") {
         rc = rung_sram_cb();
+    } else if (rung == "eml_probe") {
+        rc = rung_eml_probe();
     } else if (rung == "qman_reset") {
         rc = rung_qman_reset();
     } else if (rung == "fw_image") {
