@@ -114,6 +114,13 @@ uint64_t scal_init_dccm_block(uint32_t core_id);
 // host-visible here, so a plain mapped write is the shorter path.
 bool scal_init_load_dccm(int fd, uint32_t core_id, const fw_image & img, bool verify, std::string * err = nullptr);
 
+// scal's two-half DCCM load for the MME-slave schedulers (ARCs 4/5): their
+// window is 32 KB and AUX.MME_ARC_UPPER_DCCM_EN selects the half, so the image
+// goes in as two QMAN msg_short copies with a switch between them. `qid` is
+// the core's own QMAN (56 for ARC4, 128 for ARC5).
+bool scal_init_load_dccm_mme(int fd, uint32_t core_id, uint32_t qid, const fw_image & img,
+                             std::string * err = nullptr);
+
 // Read a core's DCCM through the same host-mapped block (bring-up triage: the
 // scheduler/engine register windows live at known offsets there).
 bool scal_init_read_dccm(int fd, uint32_t core_id, uint32_t offset, void * dst, uint32_t size,

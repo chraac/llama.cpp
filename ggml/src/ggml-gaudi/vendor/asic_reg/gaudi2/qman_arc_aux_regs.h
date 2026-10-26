@@ -56,6 +56,9 @@ constexpr uint32_t DCCM_QUEUE_SIZE     = 0x520;  // dccm_queue_size[8]
 constexpr uint32_t DCCM_QUEUE_PI       = 0x540;  // dccm_queue_pi[8]
 constexpr uint32_t DCCM_QUEUE_CI       = 0x560;  // dccm_queue_ci[8]
 constexpr uint32_t DCCM_QUEUE_PUSH_REG = 0x580;  // dccm_queue_push_reg[8]
+// the MME-slave ARCs' DCCM window is 32 KB; this bit selects which half
+// (scal's LoadFWDccm toggles it around the two copy halves)
+constexpr uint32_t MME_ARC_UPPER_DCCM_EN = 0x920;
 
 } // namespace ggml::gaudi::qman_arc_aux
 

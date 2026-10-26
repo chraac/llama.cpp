@@ -393,3 +393,34 @@ TEST(gaudi_scal_sync, nop_kernel_blob) {
     EXPECT_EQ(blob[14], 0x80);
     EXPECT_EQ(blob[14 + 4 * 32], 0x80);
 }
+
+// all six schedulers' captured programs and configs are present (scal brings
+// them all up in one RUN)
+TEST(gaudi_scal_sync, captured_programs_and_configs_cover_all_six_arcs) {
+    const uint32_t expect_bytes[6] = { 3584, 1192, 736, 936, 2456, 1656 };
+    for (uint32_t arc = 0; arc < 6; arc++) {
+        SCOPED_TRACE(arc);
+        const std::vector<uint8_t> & prog = smsync::scal_scheduler_program(arc);
+        ASSERT_FALSE(prog.empty());
+        EXPECT_EQ(prog.size(), expect_bytes[arc]);
+
+        uint8_t blob[smsync::SCHEDULER_CONFIG_BYTES];
+        ASSERT_TRUE(smsync::fill_scheduler_config_ref(blob, sizeof(blob), arc));
+        fwcfg::scheduler_config cfg;
+        memcpy(&cfg, blob, sizeof(cfg));
+        EXPECT_EQ(cfg.version, fwcfg::ARC_FW_INIT_CONFIG_VER);
+        EXPECT_EQ(cfg.psoc_arc_intr_addr, 0xfcc4b13cu);
+        EXPECT_EQ(cfg.synapse_params.params[0], fwcfg::ARC_FW_GAUDI2_SYNC_SCHEME);
+    }
+    EXPECT_TRUE(smsync::scal_scheduler_program(6).empty());
+    uint8_t blob[smsync::SCHEDULER_CONFIG_BYTES];
+    EXPECT_FALSE(smsync::fill_scheduler_config_ref(blob, sizeof(blob), 6));
+
+    // the two MME slaves' configs are the scale-up ones (4 slave csgs like
+    // arc 1), the master's 15 csgs are arc 0's
+    uint8_t blob0[smsync::SCHEDULER_CONFIG_BYTES];
+    uint8_t blob4[smsync::SCHEDULER_CONFIG_BYTES];
+    ASSERT_TRUE(smsync::fill_scheduler_config_ref(blob0, sizeof(blob0), 0));
+    ASSERT_TRUE(smsync::fill_scheduler_config_ref(blob4, sizeof(blob4), 4));
+    EXPECT_NE(0, memcmp(blob0, blob4, sizeof(blob0)));
+}

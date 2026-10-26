@@ -27,8 +27,10 @@
 #include "gaudi-cb.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
+#include "vendor/asic_reg/gaudi2/qman_arc_aux_regs.h"
 #include "ggml-impl.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -373,6 +375,114 @@ bool scal_init_load_dccm(int fd, uint32_t core_id, const fw_image & img, bool ve
         munmap(base, block_size);
     }
     return ok;
+}
+
+// The MME-slave schedulers (ARCs 4/5) expose only a 32 KB DCCM window; the
+// upper half is selected by AUX.MME_ARC_UPPER_DCCM_EN. scal's LoadFWDccm
+// copies the low half, writes 1 to the enable, copies the high half, then
+// writes 0 back. The AUX block is not host-mappable, so the switch rides a
+// QMAN MsgLong; the copies ride the QMAN's msg_short window with cp_msg_base3
+// pointed at the DCCM (scal's genLowerCpFWLoad form).
+namespace {
+
+bool submit_qman_program(hlthunk_session & s, const std::vector<uint8_t> & bytes, uint32_t qid,
+                         bool fence_after, std::string * err) {
+    hlthunk_session::cb_buffer cb;
+    if (!s.alloc_cb(cb, 128 + bytes.size())) {
+        if (err != nullptr) {
+            *err = "mme dccm load: cb alloc";
+        }
+        return false;
+    }
+    // a 64 KB program rides scal's CpDma form on hardware (the fetched payload
+    // at cb+128); the CI stub does not execute CpDma, so it gets the bytes
+    // inline
+    uint32_t submit_bytes = (uint32_t) bytes.size();
+    memset(cb.host, 0, 128 + bytes.size());
+    if (!gaudi_hlthunk_is_stub()) {
+        cb::builder w;
+        w.cp_dma(cb.device_va + 128, (uint32_t) bytes.size(), cb::barrier::none);
+        if (fence_after) {
+            w.fence(0, 1, 1, cb::barrier::none);
+        }
+        memcpy(cb.host, w.bytes().data(), w.bytes().size());
+        memcpy((uint8_t *) cb.host + 128, bytes.data(), bytes.size());
+        submit_bytes = (uint32_t) w.bytes().size();
+    } else {
+        memcpy(cb.host, bytes.data(), bytes.size());
+    }
+    const uint64_t seq    = s.submit(cb, submit_bytes, qid);
+    uint32_t       status = 0xFFFF;
+    const bool     ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &status);
+    s.free_cb(cb);
+    if (!ok && err != nullptr) {
+        *err = "mme dccm load: program did not complete (status " + std::to_string(status) + ")";
+    }
+    return ok;
+}
+
+}  // namespace
+
+bool scal_init_load_dccm_mme(int fd, uint32_t core_id, uint32_t qid, const fw_image & img,
+                             std::string * err) {
+    const uint64_t dccm = scal_init_dccm_block(core_id);
+    const uint32_t half = 0x8000;  // the MME DCCM window
+    if (fd < 0 || dccm == 0 || img.dccm.empty() || img.dccm.size() > 2 * half || qid == 0) {
+        if (err != nullptr) {
+            *err = "mme dccm load: unsupported core, image or qid";
+        }
+        return false;
+    }
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        if (err != nullptr) {
+            *err = "mme dccm load: no session for fd";
+        }
+        return false;
+    }
+
+    // the AUX block sits 0x8000 above the DCCM for the MME QMAN ARCs
+    const uint64_t aux = dccm + 0x8000;
+
+    auto copy_half = [&](uint32_t offset) -> bool {
+        cb::builder b;
+        // scal's LoadFWDccm: a *local* core (the MME slaves are co-located with
+        // their QMAN) points cp_msg_base3 at the local 64 KB aperture, not at
+        // the DCCM device address — the DCCM window sits at local+0 and AUX at
+        // local+0x8000
+        b.wreg32(qman_msg_base3_lo(4), (uint32_t) (QMAN_LOCAL_ADDRESS & 0xFFFFFFFFull), cb::barrier::none);
+        b.wreg32(qman_msg_base3_hi(4), (uint32_t) (QMAN_LOCAL_ADDRESS >> 32), cb::barrier::none);
+        const uint32_t n_dwords =
+            std::min<uint32_t>(half, (uint32_t) (img.dccm.size() - std::min<size_t>(offset, img.dccm.size()))) /
+            4;
+        const uint8_t * src = img.dccm.data() + std::min<size_t>(offset, img.dccm.size());
+        for (uint32_t i = 0; i < n_dwords; i++) {
+            uint32_t w = 0;
+            memcpy(&w, src + 4 * i, 4);
+            b.msg_short_raw(AUX_MSG_BASE_INDEX, (uint16_t) (4 * i), w, cb::barrier::none);
+        }
+        // scal's payload increments the fence counter at its end so the CB's
+        // trailing Fence(0,1,1) has something to retire against
+        b.wreg32(qman_fence0_rdata(4), 1, cb::barrier::none);
+        return submit_qman_program(s, b.bytes(), qid, /*fence_after*/ true, err);
+    };
+    auto switch_half = [&](uint32_t upper) -> bool {
+        cb::builder b;
+        b.msg_long(aux + qman_arc_aux::MME_ARC_UPPER_DCCM_EN, upper, cb::barrier::none);
+        return submit_qman_program(s, b.bytes(), qid, /*fence_after*/ false, err);
+    };
+
+    if (!copy_half(0)) {
+        return false;
+    }
+    if (img.dccm.size() > half) {
+        if (!switch_half(1)) return false;
+        if (!copy_half(half)) return false;
+        if (!switch_half(0)) return false;
+    }
+    GGML_LOG_DEBUG("ggml-gaudi: mme dccm: core %u (%zu B, %s) loaded via qid %u\n", core_id,
+                   img.dccm.size(), img.dccm.size() > half ? "two halves" : "one half", qid);
+    return true;
 }
 
 bool scal_init_alloc_hbm_pool(int fd, hbm_pool & pool, std::string * err) {

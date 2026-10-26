@@ -510,7 +510,9 @@ static bool hlthunk_stub_sm_msg_long(hlthunk_stub_sm & sm, uint64_t addr, uint32
     const uint32_t dcore = (uint32_t) (rel / gsc_glbl::DCORE_STRIDE);
     const uint64_t off   = rel % gsc_glbl::DCORE_STRIDE;
     const uint32_t key   = hlthunk_stub_sm::key(dcore, (uint32_t) (off / 4));
-    memcpy(hlthunk_stub_shadow(dcore, /*glbl*/ false) + off, &value, sizeof(value));
+    if (off < 0x20000) {  // the modelled OBJS register area, not a hole in the stride
+        memcpy(hlthunk_stub_shadow(dcore, /*glbl*/ false) + off, &value, sizeof(value));
+    }
 
     if (off < 4 * gsc_objs::SOBS_PER_SM) {
         const uint32_t sob_id = (uint32_t) (off / 4);
@@ -957,7 +959,7 @@ struct hlthunk_stub_scal {
 static hlthunk_stub_scal & hlthunk_stub_scal_get() {
     static hlthunk_stub_scal state = [] {
         hlthunk_stub_scal s;
-        s.dccm = (uint8_t *) calloc(1, 0x1000);
+        s.dccm = (uint8_t *) calloc(1, 0x10000);  // a full ARC DCCM (a scheduler image is 64 KB)
         s.acp  = (uint8_t *) calloc(1, 0x1000);
         s.aux  = (uint8_t *) calloc(1, 0x1000);
         if (s.dccm != nullptr) {
@@ -1022,6 +1024,7 @@ int hlthunk_get_hw_block(int fd, uint64_t block_address, uint32_t * block_size, 
     uint32_t            size   = 0x1000;
     if (block_address == gsc::ARC0_DCCM0_BASE) {
         block = st.dccm;      // shared with the ccb-transport emulator
+        size  = 0x10000;      // a scheduler image covers the full 64 KB DCCM
     } else if (block_address == gsc::ARC0_ACP_ENG_BASE) {
         block = st.acp;
     } else if (block_address == gsc::ARC0_AUX_BASE) {
@@ -1223,7 +1226,7 @@ extern "C" uint32_t ggml_gaudi_stub_scal_ci(int fd, uint32_t stream_id) {
 extern "C" void ggml_gaudi_stub_scal_reset(void) {
     hlthunk_stub_scal & st = hlthunk_stub_scal_get();
     if (st.dccm != nullptr) {
-        memset(st.dccm, 0, 0x1000);
+        memset(st.dccm, 0, 0x10000);
         const uint32_t type = 1;
         memcpy(st.dccm + gsc::SCHED_REG_SCHED_TYPE, &type, sizeof(type));
     }

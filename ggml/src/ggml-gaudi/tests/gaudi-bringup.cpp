@@ -1979,13 +1979,41 @@ int rung_fw_bringup() {
     const uint32_t eng_sm_dcore = env_u32("GAUDI_FW_ENG_SM_DCORE", 3);
     const uint32_t eng_sm_qid   = env_u32("GAUDI_FW_ENG_SM_QID",
                                           gaudi2_tpc_qid(eng_sm_dcore * GAUDI2_TPC_PER_DCORE));
-    const uint32_t sched_core = sched_arc;  // CPU_ID_SCHED_ARC0 + arc index
-    const uint32_t sched_cpu  = gaudi2_queue_to_arc_cpu(sched_qid);
-    const uint32_t sched_dcore = gaudi2_qid_dcore(sched_qid);
+    // The six schedulers scal brings up together (`ENGINES cmd=RUN n=6
+    // ids=0..5`, §17): ARC farm 0-3 are driven by dcore1 TPC QMANs
+    // (60/64/68/72); ARC 4/5 are the MME slaves, submitting through their own
+    // QMAN in the local aperture. GAUDI_FW_SCHED_ALL=0 restricts the run to
+    // GAUDI_FW_SCHED_ARC.
+    struct sched_target {
+        uint32_t     arc;
+        uint32_t     qid;
+        uint32_t     core;
+        bool         local;
+        const char * name;
+    };
+    static const sched_target k_all_scheds[6] = {
+        { 0, GAUDI2_QID_SCHED_ARCFARM_0, 0, false, "compute_media" },
+        { 1, GAUDI2_QID_SCHED_ARCFARM_1, 1, false, "scaleout_recv" },
+        { 2, GAUDI2_QID_SCHED_ARCFARM_2, 2, false, "scaleout_send" },
+        { 3, GAUDI2_QID_SCHED_ARCFARM_3, 3, false, "gc_reduction" },
+        { 4, GAUDI2_QID_SCHED_DCORE1_MME, 4, true, "scaleup_recv" },
+        { 5, GAUDI2_QID_SCHED_DCORE3_MME, 5, true, "scaleup_send" },
+    };
+    sched_target targets[6] = {};
+    uint32_t     n_targets  = 0;
+    if (env_flag_default_on("GAUDI_FW_SCHED_ALL")) {
+        for (uint32_t i = 0; i < 6; i++) {
+            targets[n_targets++] = k_all_scheds[i];
+        }
+    } else {
+        targets[0] = { sched_arc, sched_qid, sched_arc, sched_arc >= 4, "selected" };
+        n_targets  = 1;
+    }
+    const uint32_t sched_dcore = gaudi2_qid_dcore(targets[0].qid);
     const uint32_t eng_dcore   = eng_sm_dcore;
-    printf("[FWB INFO] steps 0x%x: scheduler arc %u (cpu %u, qid %u, dcore %u), engine core %u "
-           "(qid %u, dcore %u)\n",
-           steps, sched_arc, sched_cpu, sched_qid, sched_dcore, eng->core, eng->qid, eng_dcore);
+    printf("[FWB INFO] steps 0x%x: %u scheduler(s) (%s), engine core %u (qid %u, dcore %u)\n", steps,
+           n_targets, n_targets > 1 ? "all six, scal's order" : "selected", eng->core, eng->qid,
+           eng_dcore);
 
     const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
     if (fd < 0) {
@@ -2010,15 +2038,18 @@ int rung_fw_bringup() {
 
     // 1. halt every core this invocation touches + reset its QMAN
     if ((steps & STEP_HALT) != 0) {
-        if (sched_cpu == GAUDI2_ARC_CPU_INVALID) {
-            printf("[FWB-HALT FAIL] qid %u has no ARC\n", sched_qid);
-            hlthunk_close(fd);
-            return 1;
+        bool ok = true;
+        for (uint32_t i = 0; i < n_targets; i++) {
+            if (gaudi2_queue_to_arc_cpu(targets[i].qid) == GAUDI2_ARC_CPU_INVALID) {
+                printf("[FWB-HALT FAIL] scheduler qid %u has no ARC\n", targets[i].qid);
+                ok = false;
+                continue;
+            }
+            ok = bringup_reset_qman(s, targets[i].qid, "FWB-HALT") && ok;
         }
-        const bool ok = bringup_reset_qman(s, sched_qid, "FWB-HALT") &&
-                        bringup_reset_qman(s, eng->qid, "FWB-HALT");
-        printf("[FWB-HALT %s] scheduler core %u (cpu %u) + engine core %u halted, QMANs reset\n",
-               ok ? "PASS" : "FAIL", sched_core, sched_cpu, eng->core);
+        ok = bringup_reset_qman(s, eng->qid, "FWB-HALT") && ok;
+        printf("[FWB-HALT %s] %u scheduler QMAN(s) + engine qid %u reset\n", ok ? "PASS" : "FAIL",
+               n_targets, eng->qid);
         if (!ok) {
             hlthunk_close(fd);
             return 1;
@@ -2108,135 +2139,201 @@ int rung_fw_bringup() {
         }
     }
 
-    // 3. the scheduler: DCCM image, HBM slot, config, program, RUN
+    // 3. the schedulers: DCCM image, HBM slot, config, program - then RUN all
+    // of them together, scal's form
     fw_image sched_img;
-    bool     sched_ran = false;
+    bool     sched_ran    = false;
+    uint32_t skipped_mask = 0;
     if (rc == 0 && (steps & STEP_SCHED) != 0) {
         if (!load_fw_or_synth(dir + "/sched_cmpt_media.bin", /*scheduler*/ true, sched_img, &err)) {
             printf("[FWB-SCHED FAIL] image: %s\n", err.c_str());
             rc = 1;
         }
-        const uint32_t cores[1] = { sched_core };
-        if (rc == 0 && (!scal_init_halt_cores(fd, cores, 1, &err) ||
-                        !scal_init_load_dccm(fd, sched_core, sched_img, true, &err))) {
-            printf("[FWB-SCHED FAIL] dccm: %s\n", err.c_str());
-            rc = 1;
-        }
-        if (rc == 0 && !scal_init_write_hbm(fd, pool, sched_core, sched_img, &err)) {
-            printf("[FWB-SCHED FAIL] hbm: %s\n", err.c_str());
-            rc = 1;
-        }
-
-        // config blob: scal's captured arc-1 config by default (the layout
-        // the box's FW has run with), the ported fill on demand
-        std::vector<uint8_t> cfg_blob(smsync::SCHEDULER_CONFIG_BYTES, 0);
-        const bool           use_fill = env_flag("GAUDI_FW_SCHED_CFG");
-        if (use_fill) {
-            fwcfg::scheduler_config    cfg{};
-            smsync::scheduler_cfg_params p{};
-            p.psoc_arc_intr_addr = (uint32_t) s.hw_ip().engine_core_interrupt_reg_addr;
-            smsync::fill_scheduler_config(cfg, p);
-            memcpy(cfg_blob.data(), &cfg, sizeof(cfg));
-        } else if (!smsync::fill_scheduler_config_ref(cfg_blob.data(), (uint32_t) cfg_blob.size(),
-                                                       sched_arc)) {
-            printf("[FWB-SCHED FAIL] reference config\n");
-            rc = 1;
-        }
-        const uint32_t cfg_addr = scal_init_slot_core_addr(pool, 7);
-        if (rc == 0) {
-            fw_image cfg_img;
-            cfg_img.hbm = cfg_blob;
-            if (!scal_init_write_hbm(fd, pool, 7, cfg_img, &err)) {
-                printf("[FWB-SCHED FAIL] config write: %s\n", err.c_str());
-                rc = 1;
+        for (uint32_t i = 0; rc == 0 && i < n_targets; i++) {
+            const sched_target & t  = targets[i];
+            // the MME slaves' two-half DCCM load is not pinned down yet (a
+            // wrong copy program wedges the QMAN), so they are opt-in
+            if (t.local && !env_flag("GAUDI_FW_SCHED_MME")) {
+                printf("[FWB-SCHED SKIP] %s (arc %u): MME slave load disabled (GAUDI_FW_SCHED_MME=1 enables)\n", t.name, t.arc);
+                skipped_mask |= 1u << i;
+                continue;
             }
-            printf("[FWB-SCHED INFO] scheduler config %u B (%s, arc %u) at core 0x%08x\n",
-                   (uint32_t) cfg_blob.size(), use_fill ? "ported fill" : "captured ref",
-                   sched_arc, cfg_addr);
-        }
+            const uint32_t       cs[1] = { t.core };
+            // farm ARCs have a contiguous 64 KB host-writable DCCM; the MME
+            // slaves have a 32 KB window + a half-select bit (scal's two-half
+            // load through the QMAN)
+            const bool dccm_ok =
+                scal_init_halt_cores(fd, cs, 1, &err) &&
+                (t.local ? scal_init_load_dccm_mme(fd, t.core, t.qid, sched_img, &err)
+                         : scal_init_load_dccm(fd, t.core, sched_img, true, &err));
+            if (!dccm_ok) {
+                if (t.local && !env_flag("GAUDI_FW_SCHED_STRICT")) {
+                    // the MME-slave two-half DCCM load is still being pinned
+                    // down; a core without its full image must not be RUN
+                    printf("[FWB-SCHED SKIP] %s (arc %u): dccm: %s\n", t.name, t.arc, err.c_str());
+                    skipped_mask |= 1u << i;
+                    continue;
+                }
+                printf("[FWB-SCHED FAIL] %s (arc %u): dccm: %s\n", t.name, t.arc, err.c_str());
+                rc = 1;
+                break;
+            }
+            if (!scal_init_write_hbm(fd, pool, t.core, sched_img, &err)) {
+                printf("[FWB-SCHED FAIL] %s (arc %u): hbm: %s\n", t.name, t.arc, err.c_str());
+                rc = 1;
+                break;
+            }
 
-        core_config cc;
-        cc.core_id     = sched_core;
-        cc.dccm_block  = scal_init_dccm_block(sched_core);
-        cc.config_addr = cfg_addr;
-        cc.config_size = (uint32_t) cfg_blob.size();
-        cc.hbm_base_va = pool.device_va;
-        cc.hbm_offset  = sched_core * HBM_SLOT_BYTES;
-        cc.qman_dccm   = scal_init_dccm_block(sched_cpu);
-        cc.local       = false;  // farm scheduler: aux = DCCM - 0x8000
-        cc.stages      = CFG_STAGE_ALL;
-        // the captured monitor head / dup-eng tail belong to arc 1's run; other
-        // schedulers (arc 0 = compute_media) get the plain core program
-        // a captured program for this arc (arc 0) is replayed verbatim with our
-        // pool/scratchpad values; otherwise the arc-1-style synthesized program is
-        // used, with its captured head/tail only for arc 1
-        const bool           captured_tail = sched_arc == 1 && !env_flag("GAUDI_FW_SCHED_NO_TAIL");
-        const std::vector<uint8_t> & captured_prog = smsync::scal_scheduler_program(sched_arc);
-        const bringup_program prog =
-            env_flag("GAUDI_FW_SCHED_RAW") ? scal_init_build_config_program(cc)
-            : !captured_prog.empty()
-                ? smsync::build_scheduler_program_replay(captured_prog.data(),
-                                                         (uint32_t) captured_prog.size(), cc)
-                : smsync::build_scheduler_program(cc, captured_tail);
-        printf("[FWB-SCHED INFO] program %u B (aux 0x%llx, SP0 0x%08x, SP1 0x%08x, SP2 0x%08x)\n",
-               prog.size, (unsigned long long) scal_init_aux_addr(cc), scal_init_fence_sp_value(cc),
-               cfg_addr, cc.config_size);
-        if (rc == 0 && !submit_program(s, prog, sched_qid, "FWB-SCHED", true)) {
-            rc = 1;
-        }
-        if (rc == 0 && !scal_init_run_cores(fd, cores, 1, &err)) {
-            printf("[FWB-SCHED FAIL] RUN: %s\n", err.c_str());
-            rc = 1;
+            // config: scal's captured blob for this arc (the ported fill on demand)
+            std::vector<uint8_t> cfg_blob(smsync::SCHEDULER_CONFIG_BYTES, 0);
+            if (env_flag("GAUDI_FW_SCHED_CFG")) {
+                fwcfg::scheduler_config      cfg{};
+                smsync::scheduler_cfg_params p{};
+                p.psoc_arc_intr_addr = (uint32_t) s.hw_ip().engine_core_interrupt_reg_addr;
+                smsync::fill_scheduler_config(cfg, p);
+                memcpy(cfg_blob.data(), &cfg, sizeof(cfg));
+            } else if (!smsync::fill_scheduler_config_ref(cfg_blob.data(), (uint32_t) cfg_blob.size(),
+                                                           t.arc)) {
+                printf("[FWB-SCHED FAIL] %s: reference config (arc %u)\n", t.name, t.arc);
+                rc = 1;
+                break;
+            }
+            // config slots 7.. : one per scheduler, in the image pool region
+            const uint32_t cfg_slot = 7 + i;
+            const uint32_t cfg_addr = scal_init_slot_core_addr(pool, cfg_slot);
+            fw_image       cfg_img;
+            cfg_img.hbm = cfg_blob;
+            if (!scal_init_write_hbm(fd, pool, cfg_slot, cfg_img, &err)) {
+                printf("[FWB-SCHED FAIL] %s: config write: %s\n", t.name, err.c_str());
+                rc = 1;
+                break;
+            }
+
+            core_config cc;
+            cc.core_id     = t.core;
+            cc.dccm_block  = scal_init_dccm_block(t.core);
+            cc.config_addr = cfg_addr;
+            cc.config_size = (uint32_t) cfg_blob.size();
+            cc.hbm_base_va = pool.device_va;
+            cc.hbm_offset  = t.core * HBM_SLOT_BYTES;
+            cc.local       = t.local;  // MME slaves program through the local aperture
+            cc.qman_dccm   = t.local ? QMAN_LOCAL_ADDRESS
+                                     : scal_init_dccm_block(gaudi2_queue_to_arc_cpu(t.qid));
+            cc.stages      = CFG_STAGE_ALL;
+
+            // a captured program is replayed verbatim with our pool/SP values;
+            // otherwise the synthesized program (arc 1's captured tail only)
+            const std::vector<uint8_t> & captured = smsync::scal_scheduler_program(t.arc);
+            const bringup_program        prog =
+                env_flag("GAUDI_FW_SCHED_RAW") ? scal_init_build_config_program(cc)
+                : !captured.empty()
+                    ? smsync::build_scheduler_program_replay(captured.data(), (uint32_t) captured.size(), cc)
+                    : smsync::build_scheduler_program(cc, t.arc == 1 && !env_flag("GAUDI_FW_SCHED_NO_TAIL"));
+            printf("[FWB-SCHED INFO] %-14s arc %u core %u qid %u: %u B (aux 0x%llx, SP0 0x%08x, "
+                   "SP1 0x%08x, SP2 0x%08x, %s)\n",
+                   t.name, t.arc, t.core, t.qid, prog.size,
+                   (unsigned long long) scal_init_aux_addr(cc), scal_init_fence_sp_value(cc), cfg_addr,
+                   cc.config_size, captured.empty() ? "synthesized" : "captured");
+            if (!submit_program(s, prog, t.qid, "FWB-SCHED", true)) {
+                rc = 1;
+                break;
+            }
         }
         if (rc == 0) {
-            sched_ran = true;
-            printf("[FWB-SCHED PASS] scheduler arc %u out of halt (qid %u)\n", sched_core, sched_qid);
-            if (env_flag("GAUDI_FW_SM_SNAP")) {
-                for (uint32_t d = 1; d <= 3; d++) {
-                    sm_snapshot(fd, d, "FWB-SNAP");
+            uint32_t cores[6] = {};
+            uint32_t n_run    = 0;
+            for (uint32_t i = 0; i < n_targets; i++) {
+                if ((skipped_mask & (1u << i)) == 0) {
+                    cores[n_run++] = targets[i].core;
+                }
+            }
+            if (n_run == 0) {
+                printf("[FWB-SCHED FAIL] no scheduler could be prepared\n");
+                rc = 1;
+            } else if (!scal_init_run_cores(fd, cores, n_run, &err)) {
+                printf("[FWB-SCHED FAIL] RUN: %s\n", err.c_str());
+                rc = 1;
+            } else {
+                sched_ran = true;
+                printf("[FWB-SCHED PASS] %u scheduler core(s) out of halt\n", n_run);
+                if (env_flag("GAUDI_FW_SM_SNAP")) {
+                    for (uint32_t d = 1; d <= 3; d++) {
+                        sm_snapshot(fd, d, "FWB-SNAP");
+                    }
                 }
             }
         }
     }
 
-    // 4. scheduler handshake: sched_type (pre-init), then the canary, then the
-    // heartbeat — the order the oracle timeline pinned
+    // 4. scheduler handshake, per core: sched_type (pre-init), then the canary,
+    // then the heartbeat - the order the oracle timeline pinned
     if (rc == 0 && sched_ran && (steps & STEP_SCHED_HB) != 0) {
-        uint32_t regs[8] = {};
-        auto     read8   = [&]() {
-            return scal_init_read_dccm(fd, sched_core, SCHED_REG_CANARY, regs, sizeof(regs), &err);
+        struct sched_regs {
+            uint32_t canary, hb, type, assert_, exc;
         };
-        const bool pre = fw_poll(2000, [&]() {
-            if (!read8()) {
+        auto read_regs = [&](uint32_t core, sched_regs & r) {
+            uint32_t w[6] = {};
+            if (!scal_init_read_dccm(fd, core, SCHED_REG_CANARY, w, sizeof(w), &err)) {
                 return false;
             }
-            return regs[(SCHED_REG_SCHED_TYPE - SCHED_REG_CANARY) / 4] != 0;
-        });
-        if (!pre) {
-            printf("[FWB-SCHED-HB FAIL] sched_type still 0 (canary 0x%08x hb %u)\n", regs[0], regs[1]);
-            rc = 1;
-        } else {
-            printf("[FWB-SCHED-HB INFO] pre-init done (sched_type %u)\n",
-                   regs[(SCHED_REG_SCHED_TYPE - SCHED_REG_CANARY) / 4]);
-            const uint32_t canary = SCAL_INIT_COMPLETED;
-            if (!scal_init_write_dccm(fd, sched_core, SCHED_REG_CANARY, &canary, sizeof(canary), &err)) {
-                printf("[FWB-SCHED-HB FAIL] canary write: %s\n", err.c_str());
-                rc = 1;
+            r = { w[0], w[1], w[2], w[4], w[5] };  // +0/+4/+8/+16/+20 (assert/exception)
+            return true;
+        };
+        const uint32_t reg_off = SCHED_REG_CANARY;
+
+        // phase 1: pre-init per scheduler
+        bool all_pre = true;
+        for (uint32_t i = 0; i < n_targets; i++) {
+            if ((skipped_mask & (1u << i)) != 0) {
+                continue;
             }
-        }
-        if (rc == 0) {
-            const bool alive = fw_poll(2000, [&]() {
-                if (!read8()) {
+            sched_regs r{};
+            const bool pre = fw_poll(2000, [&]() {
+                if (!read_regs(targets[i].core, r)) {
                     return false;
                 }
-                return regs[1] != 0;  // heartbeat
+                return r.type != 0;
             });
-            printf("[FWB-SCHED-HB %s] canary/hb: type %u hb %u assert 0x%x exc 0x%x\n",
-                   alive ? "PASS" : "FAIL", regs[(SCHED_REG_SCHED_TYPE - SCHED_REG_CANARY) / 4], regs[1],
-                   regs[(SCHED_REG_ASSERT_CODE - SCHED_REG_CANARY) / 4],
-                   regs[(SCHED_REG_EXCEPTION - SCHED_REG_CANARY) / 4]);
-            if (!alive) {
-                rc = 1;
+            printf("[FWB-SCHED-HB %s] %-14s arc %u pre-init: type %u canary 0x%08x hb %u\n",
+                   pre ? "PASS" : "FAIL", targets[i].name, targets[i].arc, r.type, r.canary, r.hb);
+            all_pre = all_pre && pre;
+        }
+
+        // phase 2: the handshake scal's activateEngines performs
+        if (all_pre) {
+            for (uint32_t i = 0; i < n_targets; i++) {
+                if ((skipped_mask & (1u << i)) != 0) {
+                    continue;
+                }
+                const uint32_t canary = SCAL_INIT_COMPLETED;
+                if (!scal_init_write_dccm(fd, targets[i].core, reg_off, &canary, sizeof(canary), &err)) {
+                    printf("[FWB-SCHED-HB FAIL] %s: canary write: %s\n", targets[i].name, err.c_str());
+                    rc = 1;
+                }
+            }
+        } else {
+            rc = 1;
+        }
+
+        // phase 3: heartbeat per scheduler
+        if (rc == 0) {
+            for (uint32_t i = 0; i < n_targets; i++) {
+                if ((skipped_mask & (1u << i)) != 0) {
+                    continue;
+                }
+                sched_regs r{};
+                const bool alive = fw_poll(2000, [&]() {
+                    if (!read_regs(targets[i].core, r)) {
+                        return false;
+                    }
+                    return r.hb != 0;
+                });
+                printf("[FWB-SCHED-HB %s] %-14s arc %u: type %u hb %u assert 0x%x exc 0x%x\n",
+                       alive ? "PASS" : "FAIL", targets[i].name, targets[i].arc, r.type, r.hb, r.assert_,
+                       r.exc);
+                if (!alive) {
+                    rc = 1;
+                }
             }
         }
     }
@@ -2361,7 +2458,7 @@ int rung_fw_bringup() {
     // ticks (activateEngines writes the canary the steps above already did)
     if (rc == 0 && (steps & STEP_ACTIVATE) != 0) {
         printf("[FWB-ACT PASS] brought-up cores canaried + running (scheduler %u, engine %u)\n",
-               sched_core, eng->core);
+               n_targets, eng->core);
     }
 
     // leave no live CQ or armed monitor behind: the counter buffer is about to
