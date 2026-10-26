@@ -1029,6 +1029,10 @@ int hlthunk_get_hw_block(int fd, uint64_t block_address, uint32_t * block_size, 
         block = st.acp;
     } else if (block_address == gsc::ARC0_AUX_BASE) {
         block = st.aux;
+    } else if (hlthunk_stub_dccm_addr_known(block_address + 0x1000)) {
+        // scal's AUX window is DCCM-0x1000, 4096 B (API-level oracle trace,
+        // notes §22); the stub shares ARC0's shadow for every core
+        block = st.aux;
     } else if (hlthunk_stub_dccm_addr_known(block_address)) {
         block = hlthunk_stub_dccm_block_for(block_address, &size);
     } else if (block_address >= gsc_glbl::OBJS_DCORE0_BASE &&

@@ -108,6 +108,15 @@ bool scal_init_load_fw_image(const std::string & path, fw_image & out, std::stri
 // are tabulated; anything else returns 0.
 uint64_t scal_init_dccm_block(uint32_t core_id);
 
+// Map the user-context blocks scal maps during its init (from the API-level
+// CB-oracle trace, notes §22): the four farm scheduler DCCMs and the two MME
+// slave DCCMs, an AUX window at DCCM-0x1000 for each of the six, and dcore1-3's
+// OBJS (81920 B) + GLBL (4096 B). The mappings are kept for the process
+// lifetime (device-side accesses by the FW are resolved in the user context).
+// GLBL is mapped but NEVER read: user reads of that block are a privileged
+// access the driver treats as fatal.
+bool scal_init_map_context(int fd, std::string * err = nullptr);
+
 // Write a parsed image's DCCM section into one core's DCCM through the
 // host-mapped block (the core must be halted). Reads it back and compares.
 // This is what scal does with a msg_short copy program; the DCCM is fully

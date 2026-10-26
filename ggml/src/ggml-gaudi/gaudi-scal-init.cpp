@@ -31,10 +31,12 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <utility>
+#include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
 #    include <sys/mman.h>
@@ -311,6 +313,133 @@ uint64_t scal_init_dccm_block(uint32_t core_id) {
         return tpc_dcore_base[dcore] + (uint64_t) instance * 0x10000ull;
     }
     return 0;
+}
+
+bool scal_init_map_context(int fd, std::string * err) {
+    // The exact block set scal maps at init (its hlthunk_get_hw_block trace,
+    // notes §22): every engine ARC DCCM (32 KB), the four farm scheduler
+    // DCCMs (64 KB) with their AUX windows, the two MME-slave DCCMs + AUX,
+    // and dcore1-3's OBJS (81920) + GLBL (4096). Device-side accesses by the
+    // FW resolve in this user context, so the set has to match scal's before
+    // anything is RUN. GLBL is mapped but never read: user reads of that
+    // block are a privileged access the driver treats as fatal.
+    static const struct {
+        uint64_t addr;
+        uint32_t size;
+    } k_blocks[] = {
+        { 0x1000007ffc000000ull, 32768 },
+        { 0x1000007ffc010000ull, 32768 },
+        { 0x1000007ffc020000ull, 32768 },
+        { 0x1000007ffc030000ull, 32768 },
+        { 0x1000007ffc040000ull, 32768 },
+        { 0x1000007ffc050000ull, 32768 },
+        { 0x1000007ffc0c0000ull, 32768 },
+        { 0x1000007ffc1c0000ull, 32768 },
+        { 0x1000007ffc1d0000ull, 32768 },
+        { 0x1000007ffc200000ull, 32768 },
+        { 0x1000007ffc210000ull, 32768 },
+        { 0x1000007ffc220000ull, 32768 },
+        { 0x1000007ffc230000ull, 32768 },
+        { 0x1000007ffc240000ull, 32768 },
+        { 0x1000007ffc250000ull, 32768 },
+        { 0x1000007ffc2c0000ull, 32768 },
+        { 0x1000007ffc2cf000ull, 4096 },
+        { 0x1000007ffc300000ull, 81920 },
+        { 0x1000007ffc31e000ull, 4096 },
+        { 0x1000007ffc3c0000ull, 32768 },
+        { 0x1000007ffc3d0000ull, 32768 },
+        { 0x1000007ffc400000ull, 32768 },
+        { 0x1000007ffc410000ull, 32768 },
+        { 0x1000007ffc420000ull, 32768 },
+        { 0x1000007ffc430000ull, 32768 },
+        { 0x1000007ffc440000ull, 32768 },
+        { 0x1000007ffc450000ull, 32768 },
+        { 0x1000007ffc4c0000ull, 32768 },
+        { 0x1000007ffc500000ull, 81920 },
+        { 0x1000007ffc51e000ull, 4096 },
+        { 0x1000007ffc5c0000ull, 32768 },
+        { 0x1000007ffc5d0000ull, 32768 },
+        { 0x1000007ffc600000ull, 32768 },
+        { 0x1000007ffc610000ull, 32768 },
+        { 0x1000007ffc620000ull, 32768 },
+        { 0x1000007ffc630000ull, 32768 },
+        { 0x1000007ffc640000ull, 32768 },
+        { 0x1000007ffc650000ull, 32768 },
+        { 0x1000007ffc6c0000ull, 32768 },
+        { 0x1000007ffc6cf000ull, 4096 },
+        { 0x1000007ffc700000ull, 81920 },
+        { 0x1000007ffc71e000ull, 4096 },
+        { 0x1000007ffc7c0000ull, 32768 },
+        { 0x1000007ffc7d0000ull, 32768 },
+        { 0x1000007ffcc80000ull, 32768 },
+        { 0x1000007ffcc90000ull, 32768 },
+        { 0x1000007ffce00000ull, 32768 },
+        { 0x1000007ffce10000ull, 32768 },
+        { 0x1000007ffce8f000ull, 4096 },
+        { 0x1000007ffce90000ull, 65536 },
+        { 0x1000007ffceaf000ull, 4096 },
+        { 0x1000007ffceb0000ull, 65536 },
+        { 0x1000007ffcecf000ull, 4096 },
+        { 0x1000007ffced0000ull, 65536 },
+        { 0x1000007ffceef000ull, 4096 },
+        { 0x1000007ffcef0000ull, 65536 },
+        { 0x1000007ffd410000ull, 32768 },
+        { 0x1000007ffd430000ull, 32768 },
+        { 0x1000007ffd490000ull, 32768 },
+        { 0x1000007ffd4b0000ull, 32768 },
+        { 0x1000007ffd510000ull, 32768 },
+        { 0x1000007ffd530000ull, 32768 },
+        { 0x1000007ffd590000ull, 32768 },
+        { 0x1000007ffd5b0000ull, 32768 },
+        { 0x1000007ffd610000ull, 32768 },
+        { 0x1000007ffd630000ull, 32768 },
+        { 0x1000007ffd690000ull, 32768 },
+        { 0x1000007ffd6b0000ull, 32768 },
+        { 0x1000007ffd710000ull, 32768 },
+        { 0x1000007ffd730000ull, 32768 },
+        { 0x1000007ffd790000ull, 32768 },
+        { 0x1000007ffd7b0000ull, 32768 },
+        { 0x1000007ffd810000ull, 32768 },
+        { 0x1000007ffd830000ull, 32768 },
+        { 0x1000007ffd890000ull, 32768 },
+        { 0x1000007ffd8b0000ull, 32768 },
+        { 0x1000007ffd910000ull, 32768 },
+        { 0x1000007ffd930000ull, 32768 },
+        { 0x1000007ffd990000ull, 32768 },
+        { 0x1000007ffd9b0000ull, 32768 },
+    };
+    static std::vector<void *> keep;  // process-lifetime mappings
+    for (const auto & b : k_blocks) {
+        uint32_t size   = 0;
+        uint64_t handle = 0;
+        if (hlthunk_get_hw_block(fd, b.addr, &size, &handle) != 0 || handle == 0 || size == 0) {
+            if (gaudi_hlthunk_is_stub()) {
+                continue;  // the CI model covers the ARC blocks it needs, not all 80
+            }
+            if (err != nullptr) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "context map: block 0x%llx failed",
+                         (unsigned long long) b.addr);
+                *err = msg;
+            }
+            return false;
+        }
+        if (gaudi_hlthunk_is_stub()) {
+            continue;  // the stub's handle is the shadow pointer already
+        }
+        void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) handle);
+        if (p == MAP_FAILED) {
+            if (err != nullptr) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "context map: block 0x%llx mmap failed",
+                         (unsigned long long) b.addr);
+                *err = msg;
+            }
+            return false;
+        }
+        keep.push_back(p);
+    }
+    return true;
 }
 
 bool scal_init_load_dccm(int fd, uint32_t core_id, const fw_image & img, bool verify, std::string * err) {
