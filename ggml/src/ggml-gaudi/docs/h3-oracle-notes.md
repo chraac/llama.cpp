@@ -640,3 +640,30 @@ Capture: 287 CBs, 93 host maps, 214 `CpDma` payloads. What it shows:
 Raw dumps on the card host: `/tmp/dumps/cb.txt`; decoder scratch locally in
 `/tmp/cb.txt` + `/tmp/cb2.txt` (the `MsgLong` decode still needs 16-byte
 alignment fixed before extracting TPC0's exact region/scratchpad values).
+
+**10. All four submission/write combinations stall.** With a fresh device per
+run (`hard_reset` + 60 s wait), each of these hangs the QMAN on the engine
+config program:
+
+| submission | aux write form | aux address | result |
+|---|---|---|---|
+| inline CB | `msg_short` base 3 | local aperture 0x1000007FFCA08000 | stall |
+| inline CB | `msg_long` | local aperture | stall |
+| inline CB | `msg_short` base 3 | physical 0x1000007FFC008000 | stall |
+| CpDma wrapper (preamble + 128-byte payload) | `msg_short` base 3 | local aperture | stall |
+| CpDma wrapper | `msg_long` | physical | stall |
+| CpDma wrapper | `msg_long` | local aperture | stall |
+
+The preamble (base2 seeding + base3 + fence flush) completes in every case; the
+first *aux write* is what never retires. So the difference to scal is in the
+write itself — value, ordering or a register we have not touched — and the
+answer is in the captured dump, not in more probing.
+
+Next: decode scal's payloads byte-exactly. The local decoder mis-parses
+`msg_long` (16-byte packets) — start from a small payload (e.g. the 176-byte
+engine config) and print raw dwords first, then the packet walk. What to read
+off it: the exact AUX block address for `dcore0/tpc0`, the SP0/SP1/SP2 values
+and whether scal writes `arc_num`/`hbm0_*` with the same encoding we derived.
+Also confirm from the dump whether the engine-config program is submitted on
+qid 20 at all in this workload (the minimal `torch.ones` run may only exercise
+MME/PDMA paths — a TPC kernel workload would be a stronger capture).

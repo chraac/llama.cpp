@@ -1122,6 +1122,46 @@ int rung_fw_config_eng() {
     if (prog.size == 0 || !s.alloc_cb(cb, prog.size)) {
         printf("[FWC FAIL] cb alloc\n");
         rc = 1;
+    } else if (getenv("GAUDI_SCAL_CFG_SUBMIT") != nullptr &&
+               strcmp(getenv("GAUDI_SCAL_CFG_SUBMIT"), "cpdma") == 0) {
+        // scal submits every non-reset program CpDma-fetched: the CB is just a
+        // CpDma packet and the program itself sits 128 bytes later in the same
+        // mapped buffer (scal_qman_gaudi2.cpp submitQmanWkld)
+        // the wrapper carries the CP preamble (message-base setup + flush) and
+        // the payload carries the aux writes, exactly like scal's split
+        core_config pre = cc;
+        pre.stages      = CFG_STAGE_BASE2 | CFG_STAGE_BASE3 | CFG_STAGE_FLUSH;
+        core_config payload = cc;
+        payload.stages      = (cc.stages & (CFG_STAGE_ARC_NUM | CFG_STAGE_HBM0 | CFG_STAGE_SP)) |
+                              (cc.stages & CFG_STAGE_MSG_LONG);
+        const bringup_program prog_pre = scal_init_build_config_program(pre);
+        const bringup_program prog_pay = scal_init_build_config_program(payload);
+        printf("[FWC INFO] cpdma split: preamble %u B, payload %u B\n", prog_pre.size, prog_pay.size);
+
+        hlthunk_session::cb_buffer cb;
+        if (prog_pay.size == 0 || !s.alloc_cb(cb, 128 + prog_pay.size)) {
+            printf("[FWC FAIL] cb alloc (cpdma)\n");
+            rc = 1;
+        } else {
+            memset(cb.host, 0, 128 + prog_pay.size);
+            if (prog_pre.size) {
+                memcpy(cb.host, prog_pre.bytes, prog_pre.size);
+            }
+            cb::builder w;
+            w.cp_dma(cb.device_va + 128, prog_pay.size, cb::barrier::none);
+            memcpy((uint8_t *) cb.host + prog_pre.size, w.bytes().data(), w.bytes().size());
+            memcpy((uint8_t *) cb.host + 128, prog_pay.bytes, prog_pay.size);
+            const uint32_t wrapper_size = prog_pre.size + (uint32_t) w.bytes().size();
+
+            const uint64_t seq = s.submit(cb, wrapper_size, qid);
+            uint32_t       status = 0xFFFF;
+            const bool     ok = seq != 0 && s.wait(seq, g_timeout_us, &status);
+            printf("[FWC %s] config program (wrapper %u B, payload %u B) %s (status %u)\n",
+                   ok ? "INFO" : "FAIL", wrapper_size, prog_pay.size, ok ? "completed" : "did NOT complete",
+                   status);
+            s.free_cb(cb);
+            rc = ok ? 0 : 1;
+        }
     } else {
         memcpy(cb.host, prog.bytes, prog.size);
         const uint64_t seq = s.submit(cb, prog.size, qid);
