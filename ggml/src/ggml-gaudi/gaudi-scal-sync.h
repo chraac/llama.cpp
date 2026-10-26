@@ -116,6 +116,23 @@ bringup_program build_cq_program(uint32_t dcore, uint32_t cq_first, uint32_t cq_
                                  uint64_t counter_buffer_va, bool with_msix = false,
                                  uint32_t intid = 0);
 
+// scal's captured configureCQs shape (the CB oracle's payloads 1/2/4/8, §20):
+// the CQs its completion groups actually name. Only these slots are
+// configured; every other CQ is left at reset defaults (base 0, size_log2 8,
+// inc_mode 0, no LBW doorbell) — exactly as scal leaves them.
+//   dcore1: CQs 0-7,  ISR 0x30-0x33 on CQs 4-7
+//   dcore2: CQs 0-15, ISR 0x44-0x53 on all
+//   dcore3: CQs 0-30, ISR on the even CQs, 0x34 + cq/2
+struct cq_slot {
+    uint32_t cq;
+    int32_t  intid;  // < 0: no LBW doorbell for this CQ
+};
+const cq_slot * scal_cq_shape(uint32_t dcore, uint32_t * count);
+
+// the same, built with our counter buffer (counter addresses differ from
+// scal's by design; the register *shape* is what the FW sees)
+bringup_program build_cq_program_scal(uint32_t dcore, uint64_t counter_buffer_va);
+
 // ---------------------------------------------------------------------------
 // configureMonitors — long-form MsgLong monitor programming
 // ---------------------------------------------------------------------------

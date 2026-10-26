@@ -148,6 +148,66 @@ bringup_program build_cq_program(uint32_t dcore, uint32_t cq_first, uint32_t cq_
 }
 
 // ---------------------------------------------------------------------------
+// scal's captured per-dcore CQ shape (§20, decoded from the cb7 capture)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// dcore1: 0-7, ISR 0x30..0x33 on 4-7
+constexpr cq_slot k_dcore1[] = {
+    { 0, -1 }, { 1, -1 }, { 2, -1 }, { 3, -1 },
+    { 4, 0x30 }, { 5, 0x31 }, { 6, 0x32 }, { 7, 0x33 },
+};
+// dcore2: 0-15, ISR 0x44..0x53 on every CQ
+constexpr cq_slot k_dcore2[] = {
+    { 0, 0x44 }, { 1, 0x45 }, { 2, 0x46 }, { 3, 0x47 },
+    { 4, 0x48 }, { 5, 0x49 }, { 6, 0x4A }, { 7, 0x4B },
+    { 8, 0x4C }, { 9, 0x4D }, { 10, 0x4E }, { 11, 0x4F },
+    { 12, 0x50 }, { 13, 0x51 }, { 14, 0x52 }, { 15, 0x53 },
+};
+// dcore3: 0-30, ISR on the even CQs only (0x34 + cq/2)
+constexpr cq_slot k_dcore3[] = {
+    { 0, 0x34 }, { 1, -1 }, { 2, 0x35 }, { 3, -1 }, { 4, 0x36 }, { 5, -1 },
+    { 6, 0x37 }, { 7, -1 }, { 8, 0x38 }, { 9, -1 }, { 10, 0x39 }, { 11, -1 },
+    { 12, 0x3A }, { 13, -1 }, { 14, 0x3B }, { 15, -1 }, { 16, 0x3C }, { 17, -1 },
+    { 18, 0x3D }, { 19, -1 }, { 20, 0x3E }, { 21, -1 }, { 22, 0x3F }, { 23, -1 },
+    { 24, 0x40 }, { 25, -1 }, { 26, 0x41 }, { 27, -1 }, { 28, 0x42 }, { 29, -1 },
+    { 30, 0x43 },
+};
+
+}  // namespace
+
+const cq_slot * scal_cq_shape(uint32_t dcore, uint32_t * count) {
+    switch (dcore) {
+        case 1: *count = (uint32_t) (sizeof(k_dcore1) / sizeof(k_dcore1[0])); return k_dcore1;
+        case 2: *count = (uint32_t) (sizeof(k_dcore2) / sizeof(k_dcore2[0])); return k_dcore2;
+        case 3: *count = (uint32_t) (sizeof(k_dcore3) / sizeof(k_dcore3[0])); return k_dcore3;
+        default: *count = 0; return nullptr;
+    }
+}
+
+bringup_program build_cq_program_scal(uint32_t dcore, uint64_t counter_buffer_va) {
+    bringup_program      out = {};
+    cb::builder          b;
+    uint32_t             n = 0;
+    const cq_slot *      slots = scal_cq_shape(dcore, &n);
+    for (uint32_t i = 0; i < n; i++) {
+        const cq_slot & s = slots[i];
+        emit_cq_config(b, dcore, s.cq, cq_counter_addr(counter_buffer_va, dcore, s.cq), s.intid >= 0,
+                       (uint32_t) (s.intid < 0 ? 0 : s.intid));
+    }
+    const std::vector<uint8_t> & bytes = b.bytes();
+    if (bytes.size() > sizeof(out.bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: scal cq program overflow (%zu B > %zu B)\n", bytes.size(),
+                       sizeof(out.bytes));
+        return out;
+    }
+    memcpy(out.bytes, bytes.data(), bytes.size());
+    out.size = (uint32_t) bytes.size();
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // configureMonitors
 // ---------------------------------------------------------------------------
 

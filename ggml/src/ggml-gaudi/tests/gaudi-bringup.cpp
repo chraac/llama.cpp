@@ -1841,12 +1841,33 @@ void sm_quiesce_banks(hlthunk_session & s, uint32_t dcore, uint32_t sm_qid, cons
 
 int sm_env_check(hlthunk_session & s, const hlthunk_hw_ip_info & hw_ip, uint32_t dcore, uint32_t sm_qid,
                  uint32_t cq_count, cq_counters & counters, const char * tag,
-                 sm_env_info * out = nullptr) {
+                 sm_env_info * out = nullptr, bool scal_cq = false) {
     if (!smsync::sm_ids::instance().ensure(s.fd(), dcore, &hw_ip)) {
         printf("[%s FAIL] sm id pools (dcore %u)\n", tag, dcore);
         return 1;
     }
     const smsync::sm_id_range ids = smsync::sm_ids::instance().acquire(dcore);
+
+    // scal_cq: reproduce scal's captured CQ shape exactly (§20) — the CQs its
+    // completion groups name, with its ISR ids, and nothing else touched.
+    // Our own probe monitors are skipped too: scal's monitor replay programs
+    // the banks, and the diff showed the probe's two monitors were the only
+    // difference from scal's state.
+    if (scal_cq) {
+        uint32_t       n = 0;
+        const smsync::cq_slot * slots = smsync::scal_cq_shape(dcore, &n);
+        if (out != nullptr) {
+            *out = sm_env_info{ dcore, sm_qid, n, ids };
+        }
+        const bringup_program cq_prog = smsync::build_cq_program_scal(dcore, counters.device);
+        if (cq_prog.size == 0 || !submit_program(s, cq_prog, sm_qid, tag, true)) {
+            return 1;
+        }
+        (void) slots;
+        printf("[%s INFO] dcore %u: scal CQ shape, %u CQs (qid %u)\n", tag, dcore, n, sm_qid);
+        return 0;
+    }
+
     if (out != nullptr) {
         *out = sm_env_info{ dcore, sm_qid, cq_count, ids };
     }
@@ -2149,11 +2170,15 @@ int rung_fw_bringup() {
     // SM1_AXI_ERROR_RESPONSE on an armed monitor write). dcore0's SM is dark
     // and is never programmed (§17.2).
     if (rc == 0 && (steps & STEP_SM) != 0) {
+        // when scal's monitor environment is replayed, the CQ banks must take
+        // scal's exact shape too (§20): its completion groups name CQs 0-30 per
+        // dcore, not all 64
+        const bool replay_on = env_flag_default_on("GAUDI_FW_SM_REPLAY");
         if (sched_dcore > 3) {
             printf("[FWB-SM FAIL] scheduler qid %u has no dcore SM\n", sched_qid);
             rc = 1;
         } else if (sm_env_check(s, s.hw_ip(), sched_dcore, sched_qid, sm_glbl::CQS_PER_SM, counters,
-                                "FWB-SM", &sched_sm) != 0) {
+                                "FWB-SM", &sched_sm, replay_on) != 0) {
             rc = 1;
         }
         if (rc == 0 && eng_dcore != sched_dcore) {
@@ -2161,7 +2186,7 @@ int rung_fw_bringup() {
                 printf("[FWB-SM FAIL] qid %u cannot reach dcore %u's SM\n", eng_sm_qid, eng_dcore);
                 rc = 1;
             } else if (sm_env_check(s, s.hw_ip(), eng_dcore, eng_sm_qid, sm_glbl::CQS_PER_SM, counters,
-                                    "FWB-SM", &eng_sm) != 0) {
+                                    "FWB-SM", &eng_sm, replay_on) != 0) {
                 rc = 1;
             }
         }
@@ -2174,7 +2199,7 @@ int rung_fw_bringup() {
                 }
                 sm_env_info other;
                 if (sm_env_check(s, s.hw_ip(), d, gaudi2_tpc_qid(d * GAUDI2_TPC_PER_DCORE),
-                                 sm_glbl::CQS_PER_SM, counters, "FWB-SM", &other) != 0) {
+                                 sm_glbl::CQS_PER_SM, counters, "FWB-SM", &other, replay_on) != 0) {
                     rc = 1;
                 }
             }
@@ -2205,9 +2230,12 @@ int rung_fw_bringup() {
             // the GLBL/CQ-bank state is final here and nothing writes it again
             // before RUN; dump it now because a 4th block map at the pre-RUN
             // point can fault the device (see sm_dump_blocks)
+            // the GLBL dump is opt-in: the block maps, but reading it is a
+            // privileged access — the driver logs "Error due to un-priv read,
+            // addr 0x1000007ffc31e000" and hard-resets the device
             const char * sm_dir = getenv("GAUDI_FW_SM_DUMP");
-            if (sm_dir && *sm_dir) {
-                sm_dump_one(fd, sm_dir, "ours", 1, 1);  // dcore1 glbl
+            if (sm_dir && *sm_dir && env_flag("GAUDI_FW_SM_DUMP_GLBL")) {
+                sm_dump_one(fd, sm_dir, "ours", 1, 1);  // dcore1 glbl (FATAL unless intended)
             }
         }
     }

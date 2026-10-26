@@ -292,6 +292,45 @@ TEST(gaudi_scal_sync, cq_program_shape) {
     EXPECT_EQ(m.size, 8u * 16u);  // + doorbell address l/h + interrupt id
 }
 
+// scal's captured CQ shape (§20): only the CQs its completion groups name are
+// configured, with per-CQ ISR ids, and CQs without an ISR get no LBW doorbell
+TEST(gaudi_scal_sync, scal_cq_shape_matches_the_capture) {
+    uint32_t n = 0;
+    const smsync::cq_slot * d1 = smsync::scal_cq_shape(1, &n);
+    ASSERT_NE(d1, nullptr);
+    EXPECT_EQ(n, 8u);
+    EXPECT_EQ(d1[0].intid, -1);
+    EXPECT_EQ(d1[4].intid, 0x30);
+    EXPECT_EQ(d1[7].intid, 0x33);
+    const smsync::cq_slot * d2 = smsync::scal_cq_shape(2, &n);
+    ASSERT_NE(d2, nullptr);
+    EXPECT_EQ(n, 16u);
+    EXPECT_EQ(d2[0].intid, 0x44);
+    EXPECT_EQ(d2[15].intid, 0x53);
+    const smsync::cq_slot * d3 = smsync::scal_cq_shape(3, &n);
+    ASSERT_NE(d3, nullptr);
+    EXPECT_EQ(n, 31u);
+    EXPECT_EQ(d3[0].cq, 0u);
+    EXPECT_EQ(d3[0].intid, 0x34);
+    EXPECT_EQ(d3[1].intid, -1);  // odd CQs carry no ISR
+    EXPECT_EQ(d3[30].cq, 30u);
+    EXPECT_EQ(d3[30].intid, 0x43);
+    EXPECT_EQ(smsync::scal_cq_shape(0, &n), nullptr);
+
+    // the built program touches exactly the configured CQs, in scal's order
+    const uint64_t         buf  = 0x1001600150000000ull;
+    const bringup_program  p    = smsync::build_cq_program_scal(1, buf);
+    const std::vector<pkt> pkts = walk(p);
+    ASSERT_EQ(pkts.size(), 4u * 5u + 4u * 8u);  // 4 CQs w/o ISR, 4 with
+    const uint64_t base = sm_glbl::glbl_base(1);
+    EXPECT_EQ(pkts[0].addr, base + sm_glbl::CQ_BASE_ADDR_L);
+    EXPECT_EQ(pkts[20].addr, base + sm_glbl::CQ_BASE_ADDR_L + 4 * 4);
+    EXPECT_EQ(pkts[20].d0, (uint32_t) smsync::cq_counter_addr(buf, 1, 4));  // dcore term present
+    // CQ 4 is the first with a doorbell: its intid write is the 6th of its block
+    EXPECT_EQ(pkts[20 + 5].addr, base + sm_glbl::LBW_DATA + 4 * 4);
+    EXPECT_EQ(pkts[20 + 5].d0, 0x30u);
+}
+
 // one completion-group monitor set, byte-checked against payload 6's first
 // group (dcore3: long-SO 0x1700, SOB 0, mons 16-19, cq 0, mon_index 0)
 TEST(gaudi_scal_sync, comp_group_matches_payload_6) {
