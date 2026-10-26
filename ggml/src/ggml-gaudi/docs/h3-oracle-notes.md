@@ -597,3 +597,46 @@ aux addresses and the exact `cp_msg_base2/3` values scal programs — replacing
 every remaining guess in M3b. Keep the dump offline (it is Intel binary
 behaviour, not source) and encode only what we need as constants, with the
 `createCoreConfigQmanProgram` lines as the citation.
+
+**9. scal oracle: an LD_PRELOAD CB dumper (2026-10-26).** Built a small
+`LD_PRELOAD` shim (`dump_submit.c`, offline diagnostic, not vendored) that
+interposes `hlthunk_command_submission` + `hlthunk_host_memory_map`, tracks the
+user-alloc CB device VAs, and dumps every CB and — following `CpDma` packets —
+the program payload it fetches. Run against a *minimal Synapse init* inside the
+habana pytorch image:
+
+```
+docker run --rm --privileged --ipc=host --device /dev/accel/accel0 \
+  --device /dev/accel/accel_controlD0 -v /tmp/hl_dump.so:/hl_dump.so:ro \
+  -v /tmp/dumps:/dumps -e LD_PRELOAD=/hl_dump.so -e HL_DUMP_FILE=/dumps/cb.txt \
+  <habana pytorch image> python3 -u -c 'import torch, habana_frameworks.torch.hpu as h;
+  x=torch.ones(4,4).to("hpu"); print(float(x.sum()))'
+```
+
+Notes for next time: the container needs **`--privileged --ipc=host`** or
+Synapse fails with `synStatus=26 Device acquire failed`; and `dlsym(RTLD_NEXT)`
+returns NULL because torch dlopens libhl-thunk privately — resolve the real
+symbols by reading the mapped path out of `/proc/self/maps` and
+`dlopen(path, RTLD_NOLOAD)`.
+
+Capture: 287 CBs, 93 host maps, 214 `CpDma` payloads. What it shows:
+
+- **scal wraps its config programs in `CpDma`.** The CB itself only programs
+  `cp_fence0_cnt[0]=0`, `cp_msg_base3` (cp4) and then `Wait`/`Fence`/`CpDma`;
+  the real program (e.g. a 3360-byte scheduler config) is fetched by the QMAN
+  from the mapped buffer at CB+128. `resetQMANs` is the exception — it is
+  submitted inline (`upper_cp`), and its four `WReg32`s match ours exactly
+  (`cp_ext_switch`=0 ×2, `arc_cq_cfg0`=1, `cq_cfg0[4]`=1).
+- **The repair/aux writes scal performs are `MsgLong` to *physical* block
+  addresses** (`0x1000007FFCxxxxxx`), not `MsgShort(base=3)`: `configureSMs`
+  is a 1192-byte all-`MsgLong` program, and the region/scratchpad writes
+  likewise carry full 64-bit addresses (`0x1000007FFC50xxxx`-style AUX blocks,
+  with the usual msb/lsb pairs).
+- `cp_msg_base3` for a `dcore0/tpc0` QMAN is indeed **0x1000007FFCA08000** —
+  the value we use. So the base3 address was never the problem; the *submission
+  form* is the difference: our config program is inline (`UpperCp`), scal's is
+  `CpDma`-fetched, and that is the next thing to mirror.
+
+Raw dumps on the card host: `/tmp/dumps/cb.txt`; decoder scratch locally in
+`/tmp/cb.txt` + `/tmp/cb2.txt` (the `MsgLong` decode still needs 16-byte
+alignment fixed before extracting TPC0's exact region/scratchpad values).
