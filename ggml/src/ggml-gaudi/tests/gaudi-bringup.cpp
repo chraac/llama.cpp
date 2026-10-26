@@ -2278,7 +2278,9 @@ int rung_fw_bringup() {
             // load through the QMAN)
             const bool dccm_ok =
                 scal_init_halt_cores(fd, cs, 1, &err) &&
-                (t.local ? scal_init_load_dccm_mme(fd, t.core, t.qid, sched_img, &err)
+                (t.local ? (gaudi_hlthunk_is_stub() || env_flag("GAUDI_FW_MME_QMAN"))
+                               ? scal_init_load_dccm_mme(fd, t.core, t.qid, sched_img, &err)
+                               : scal_init_load_dccm_mme_direct(fd, t.core, sched_img, true, &err)
                          : scal_init_load_dccm(fd, t.core, sched_img, true, &err));
             if (!dccm_ok) {
                 if (t.local && !env_flag("GAUDI_FW_SCHED_STRICT")) {

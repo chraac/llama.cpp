@@ -130,6 +130,13 @@ bool scal_init_load_dccm(int fd, uint32_t core_id, const fw_image & img, bool ve
 bool scal_init_load_dccm_mme(int fd, uint32_t core_id, uint32_t qid, const fw_image & img,
                              std::string * err = nullptr);
 
+// The same 64 KB load with plain host writes: the AUX window is mappable at
+// DCCM+0xF000 (notes §22), so the half-select bit can be written directly
+// instead of through a QMAN MsgLong — the QMAN copy path stalls on this KMD.
+// Hardware only (the stub keeps the QMAN form so CI still exercises it).
+bool scal_init_load_dccm_mme_direct(int fd, uint32_t core_id, const fw_image & img, bool verify,
+                                    std::string * err = nullptr);
+
 // Read a core's DCCM through the same host-mapped block (bring-up triage: the
 // scheduler/engine register windows live at known offsets there).
 bool scal_init_read_dccm(int fd, uint32_t core_id, uint32_t offset, void * dst, uint32_t size,

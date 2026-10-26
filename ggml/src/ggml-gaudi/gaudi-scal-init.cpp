@@ -614,6 +614,76 @@ bool scal_init_load_dccm_mme(int fd, uint32_t core_id, uint32_t qid, const fw_im
     return true;
 }
 
+// The same MME-slave load with plain host writes: the AUX window maps at
+// DCCM+0xF000 (notes §22), so the half-select bit is a mapped write instead of
+// a QMAN MsgLong — the QMAN form stalls on this KMD, which kept the MME slaves
+// out of every RUN. scal's order is low half -> select 1 -> high half ->
+// select 0; verify by reading each half back through the same window.
+bool scal_init_load_dccm_mme_direct(int fd, uint32_t core_id, const fw_image & img, bool verify,
+                                    std::string * err) {
+    const uint64_t dccm = scal_init_dccm_block(core_id);
+    uint64_t       aux  = 0;
+    switch (core_id) {
+        case 4: aux = 0x1000007FFC2CF000ull; break;  // DCORE1 MME-slave AUX
+        case 5: aux = 0x1000007FFC6CF000ull; break;  // DCORE3 MME-slave AUX
+        default: break;
+    }
+    constexpr uint32_t half = 32768;
+    if (fd < 0 || dccm == 0 || aux == 0 || img.dccm.size() != 2 * half) {
+        if (err != nullptr) {
+            *err = "mme dccm (direct): unsupported core or image size";
+        }
+        return false;
+    }
+    auto map_block = [&](uint64_t block, uint8_t ** out) -> bool {
+        uint32_t size   = 0;
+        uint64_t handle = 0;
+        if (hlthunk_get_hw_block(fd, block, &size, &handle) != 0 || handle == 0 || size == 0) {
+            if (err != nullptr) {
+                *err = "mme dccm (direct): block map failed";
+            }
+            return false;
+        }
+        void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) handle);
+        if (p == MAP_FAILED) {
+            if (err != nullptr) {
+                *err = "mme dccm (direct): mmap failed";
+            }
+            return false;
+        }
+        *out = static_cast<uint8_t *>(p);
+        return true;
+    };
+    uint8_t * dccm_p = nullptr;
+    uint8_t * aux_p  = nullptr;
+    uint32_t  size   = 0;
+    uint64_t  handle = 0;
+    if (!map_block(dccm, &dccm_p) || !map_block(aux, &aux_p)) {
+        return false;  // mappings are process-lifetime; leaking them is harmless here
+    }
+    (void) size;
+    (void) handle;
+    auto * sel = reinterpret_cast<uint32_t *>(aux_p + qman_arc_aux::MME_ARC_UPPER_DCCM_EN);
+
+    const uint8_t * halves[2] = { img.dccm.data(), img.dccm.data() + half };
+    bool            ok        = true;
+    for (uint32_t h = 0; h < 2 && ok; h++) {
+        *sel = h;  // 0 = low half in the 32 KB window, 1 = high half
+        memcpy(dccm_p, halves[h], half);
+        if (verify && memcmp(dccm_p, halves[h], half) != 0) {
+            ok = false;
+        }
+    }
+    *sel = 0;
+    if (!ok && err != nullptr) {
+        *err = "mme dccm (direct): readback mismatch";
+    }
+    if (ok) {
+        GGML_LOG_DEBUG("ggml-gaudi: mme dccm: core %u (65536 B, host-written) loaded\n", core_id);
+    }
+    return ok;  // the mappings stay (they are part of the context scal maps)
+}
+
 bool scal_init_alloc_hbm_pool(int fd, hbm_pool & pool, std::string * err) {
     const uint32_t size = HBM_POOL_SLOTS * HBM_SLOT_BYTES;  // 8 * 256 KB = 2 MB
 
