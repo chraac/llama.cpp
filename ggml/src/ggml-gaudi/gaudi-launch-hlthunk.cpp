@@ -42,7 +42,7 @@
 
 namespace ggml::gaudi {
 
-// TCL descriptor-window base — the rung-3 unknown (docs/h3-oracle-notes.md
+// TCL descriptor-window base — the rung-3 unknown (h3-oracle-notes.md
 // §6): the G2 EML KERNEL_TENSOR location is known, the windowed offset is not
 static constexpr uint32_t GAUDI_TCL_BASE_REG = 0xF00;
 

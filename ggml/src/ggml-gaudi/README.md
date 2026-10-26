@@ -3,7 +3,8 @@
 Raw command-submission backend for Habana Gaudi 2: mainline-style KMD + `libhlthunk`
 (hl-thunk-open, MIT), hand-built QMAN command buffers, zero SynapseAPI. Design:
 `agent-plans/llama.cpp/gaudi/ggml-gaudi-design-notes.md` + route plan
-(`ggml-gaudi-plan-hlthunk.md`); the H3 evidence base lives in `docs/h3-oracle-notes.md`.
+(`ggml-gaudi-plan-hlthunk.md`); the H3 evidence base lives beside them in
+`agent-plans/llama.cpp/gaudi/h3-oracle-notes.md` (planning repo, not this one).
 
 **Status (2026-10-25):** H0–H2 done (scaffold, shim+stub+mock ADD e2e, TPC kernels +
 sim + CB goldens). **H3a done**: full CS/CB shim, v20 ELF decoder, session + real
@@ -109,4 +110,4 @@ are data edits (TCL stride/word order in `gaudi-cb`) + a golden regen
 
 hl-thunk-open `2a06732` · habanalabs suite `1.24.2-481` (tools + DKMS UAPI) ·
 host driver: DKMS 1.24.x (driver ≥ image). The full evidence trail with line
-references: `docs/h3-oracle-notes.md`.
+references: `agent-plans/llama.cpp/gaudi/h3-oracle-notes.md`.

@@ -22,7 +22,7 @@
 
 // gaudi-hlthunk-session.h — one RAII command-submission session per device fd
 // (H3 A5): CB allocation on the G2 user-CB path (host memory mapped into the
-// device MMU, USER_ALLOC_CB chunks — docs/h3-oracle-notes.md §2), submission
+// device MMU, USER_ALLOC_CB chunks — h3-oracle-notes.md §2), submission
 // + wait, and the synchronous LIN_DMA copies that back device set/get_tensor
 // (design-notes §6.3). The CI stub runs the same paths (its device VAs are
 // identity-mapped host memory, and its submission interpreter performs the

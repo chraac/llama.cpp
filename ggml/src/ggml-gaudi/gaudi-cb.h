@@ -109,7 +109,7 @@ class builder {
     // ---- full-address message writes ----
     // MSG_LONG: a 32-bit write to a full 64-bit address — the G1
     // addMonitorForNode shape (monitor config + SOB resets at absolute
-    // sync-manager addresses; docs/h3-oracle-notes.md §8)
+    // sync-manager addresses; h3-oracle-notes.md §8)
     builder & msg_long(uint64_t addr, uint32_t value, barrier b = barrier::eng);
     builder & msg_long(symbol addr, uint32_t value, barrier b = barrier::eng);
 
@@ -168,7 +168,7 @@ static constexpr uint32_t SYMBOL_SENTINEL32 = 0xC0DE0000u;
 static constexpr uint64_t SYMBOL_SENTINEL64 = 0xC0DE0000C0DE0000ull;
 
 // per-tensor register stride inside the descriptor block: G2 EML
-// KERNEL_TENSOR sections are 0x50 apart (docs/h3-oracle-notes.md §6);
+// KERNEL_TENSOR sections are 0x50 apart (h3-oracle-notes.md §6);
 // rung-3 corrects this alongside the word order if the windowed view differs
 static constexpr uint32_t TCL_TENSOR_STRIDE = 0x50;
 

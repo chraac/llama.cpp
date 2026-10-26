@@ -183,7 +183,7 @@ constexpr uint32_t AUX_MSG_BASE_INDEX = 3;                      // cp_msg_base3
 // AUX block registers (specs/gaudi2/asic_reg_structs/qman_arc_aux_regs.h,
 // offsets recomputed from the struct: arc_num 0x114 … scratchpad[0] 0x300).
 // Every one of these is card-confirmed against scal's own engine-config
-// program (docs/h3-oracle-notes.md §16): SRAM 0x130/0x134, PCI 0x138/0x13C,
+// program (h3-oracle-notes.md §16): SRAM 0x130/0x134, PCI 0x138/0x13C,
 // HBM0 0x150/0x154/0x170, HBM1-3 0x158..0x16C with offsets 0x174..0x17C,
 // general purpose [0..6] lsb 0x180+4i / msb 0x19C+4i, arc_num 0x114,
 // scratchpad 0x300+4i.

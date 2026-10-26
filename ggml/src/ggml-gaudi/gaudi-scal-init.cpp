@@ -526,7 +526,7 @@ uint32_t scal_init_fence_sp_value(const core_config & c) {
 }
 
 // scal's packet sequence, byte-for-byte: the program scal submits for a TPC
-// engine is 376 B and this is the same 376 B (docs/h3-oracle-notes.md §16 has
+// engine is 376 B and this is the same 376 B (h3-oracle-notes.md §16 has
 // the decoded dump). Notably scal sets NO barrier bits anywhere in it — an
 // eng_barrier on the base3 writes was our own invention and is what made the
 // packet after it wait for an ack a halted ARC never sends.

@@ -22,7 +22,7 @@
 
 // hlthunk_stub_journal.h — query API for the CI stub's command-submission
 // journal: a Tier-1 record of every submitted CB (parsed with the vendored
-// gaudi2 packet layouts, see docs/h3-oracle-notes.md §5). Test-only; the stub
+// gaudi2 packet layouts, see h3-oracle-notes.md §5). Test-only; the stub
 // MODULE exports these via dlsym, nothing in the backend runtime binds them.
 
 #pragma once

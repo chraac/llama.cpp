@@ -25,7 +25,7 @@
 // The v20 "TPC program header" is byte-for-byte the ELF's `.tpc_metadata`
 // section — established empirically 2026-10-23 by feeding libTpcElfReader
 // (1.24.2) an oversized zeroed buffer and diffing what it wrote against the
-// raw section (docs/h3-oracle-notes.md §7). This replaces the G1-era vendored
+// raw section (h3-oracle-notes.md §7). This replaces the G1-era vendored
 // tpc_elf_api.hpp struct in the loader path (that copy stays vendored for
 // reference only): its layout disagrees with v20 (e.g. its mmioUse byte is 1
 // in every sample, including pure-ALU kernels).

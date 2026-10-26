@@ -111,7 +111,7 @@ if (GGML_GAUDI_TESTS)
         add_dependencies(test-gaudi-scal-stream ggml-gaudi-stub)  # the test dlopens it
 
         # H4 M3b: the per-core FW config program, packet-pinned against scal's
-        # own captured program (docs/h3-oracle-notes.md §16)
+        # own captured program (h3-oracle-notes.md §16)
         add_executable(test-gaudi-scal-init tests/test-gaudi-scal-init.cpp
             gaudi-scal-init.cpp gaudi-scal-stream.cpp gaudi-sched-arc.cpp gaudi-hlthunk-session.cpp
             gaudi-completion.cpp gaudi-cb.cpp gaudi-ecb-list.cpp gaudi-hlthunk-shim.cpp)

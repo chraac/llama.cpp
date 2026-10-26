@@ -22,7 +22,7 @@
 
 // gaudi-qids.h — G2 hardware queue ids. Values are pinned from the driver
 // UAPI enum (habanalabs_accel.h @ 1.24.2-481, vendored into the builder image
-// at /usr/local/include/drm; extracted 2026-10-23 — see docs/h3-oracle-notes.md
+// at /usr/local/include/drm; extracted 2026-10-23 — see h3-oracle-notes.md
 // §4): 4 streams per engine queue (NUM_OF_PQ_PER_QMAN), TPC stride 4 within a
 // dcore, dcore stride 40, the last TPC (dcore0/tpc6) sits at 44.
 

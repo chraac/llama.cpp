@@ -33,7 +33,7 @@
 //     stashed in the builder repo, build_gaudi/hlthunk_tests_gaudi2_ref.c)
 // The envelope is held as five explicit dwords (no bitfields, no packing
 // attributes) so it is portable and byte-exact under the golden tests;
-// provenance in docs/h3-oracle-notes.md §11.
+// provenance in h3-oracle-notes.md §11.
 
 #pragma once
 

@@ -230,7 +230,7 @@ GAUDI_HLTHUNK_API uint64_t hlthunk_device_memory_map(int fd, uint64_t handle, ui
 GAUDI_HLTHUNK_API uint64_t hlthunk_host_memory_map(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size);
 GAUDI_HLTHUNK_API int      hlthunk_memory_unmap(int fd, uint64_t device_virt_addr);
 
-// command buffers + submission (hlthunk.h @ 2a06732 — see docs/h3-oracle-notes.md §1)
+// command buffers + submission (hlthunk.h @ 2a06732 — see h3-oracle-notes.md §1)
 GAUDI_HLTHUNK_API int      hlthunk_request_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle);
 GAUDI_HLTHUNK_API int      hlthunk_request_mapped_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle);
 GAUDI_HLTHUNK_API int      hlthunk_destroy_command_buffer(int fd, uint64_t cb_handle);

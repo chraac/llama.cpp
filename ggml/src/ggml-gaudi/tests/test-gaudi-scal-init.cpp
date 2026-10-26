@@ -5,7 +5,7 @@
 //
 // The reference is scal's own program for dcore0/tpc0 (arc_num 6, qid 20),
 // captured with the LD_PRELOAD CB oracle on the card and decoded in
-// docs/h3-oracle-notes.md §16: 376 bytes =
+// h3-oracle-notes.md §16: 376 bytes =
 //   10x WReg32 (cp_msg_base2 x5) + 2x WReg32 (cp_msg_base3[4])
 //   + WReg32 cp_fence0_cnt[4] + Wait(32,1,0) + Fence(0,1,1)
 //   + 32x MsgShort(base 3) in the order hbm0, SRAM, GP0, HBM1, HBM2, HBM3,

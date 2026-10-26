@@ -69,7 +69,7 @@ void put_u32(uint8_t * p, uint32_t offset, uint32_t value) {
 
 // map one ARC block (DCCM / ACP) through the hw-block ioctl. On a device the
 // block handle is used as an mmap offset — the hlthunk debug convention
-// (docs/h3-oracle-notes.md §9). Under the CI stub the handle IS the block, so
+// (h3-oracle-notes.md §9). Under the CI stub the handle IS the block, so
 // no mmap is involved (and fd 42 would not take one).
 uint8_t * map_arc_block(int fd, uint64_t block_addr, uint32_t * out_size) {
     uint32_t block_size = 0;

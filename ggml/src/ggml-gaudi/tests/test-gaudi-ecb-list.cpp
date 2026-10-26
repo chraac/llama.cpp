@@ -23,7 +23,7 @@
 // test-gaudi-ecb-list.cpp — golden bytes for the H3c ECB lists and the
 // scheduler dispatch program. The vectors are hand-derived from the field
 // layouts in vendor/scal/gaudi2_stream_pkts.h (evidence: plan §H3c.1 and
-// docs/h3-oracle-notes.md §13), mirroring what synapse's
+// h3-oracle-notes.md §13), mirroring what synapse's
 // createSingleValidEcbList()/DispatchComputeEcbListPkt produce.
 
 #include "gaudi-ecb-list.h"

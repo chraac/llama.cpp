@@ -27,7 +27,7 @@
 // only — the stub deliberately does not model the QMAN/TPC engines, so TPC
 // rungs assert the journaled packet sequences instead of device state.
 //
-// Rungs (docs/h3-oracle-notes.md §9):
+// Rungs (h3-oracle-notes.md §9):
 //   smoke        (1) hlthunk open/count/hw_ip/version + NOP CB on the TPC qid
 //   load_and_exe (2) device-resident mini-CB, LOAD_AND_EXE + fence (+debugfs)
 //   tcl_readback (3) candidate TCL descriptor sequence (+debugfs compare)
@@ -347,7 +347,7 @@ int rung_tcl_readback() {
     }
 
     printf("[RUNG 3 PASS-seq] submitted — now compare vs hardware (root):\n");
-    printf("  EML KERNEL_TENSOR blocks (docs/h3-oracle-notes.md §6): per-tensor 20 words, stride 0x50\n");
+    printf("  EML KERNEL_TENSOR blocks (h3-oracle-notes.md §6): per-tensor 20 words, stride 0x50\n");
     printf("  expected dims/element_size/base words per the dumped CB above; regen goldens with\n");
     printf("  GAUDI_CB_GOLDEN_REGEN=1 once the layout matches\n");
     return 0;

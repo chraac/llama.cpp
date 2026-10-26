@@ -319,7 +319,7 @@ launch_cb build_launch_cb(const gaudi_launch_desc & d, uint32_t tcl_base_reg, ui
         const uint32_t addr_sym = b.sym().id;
         out.tensor_addr[out.n_tensors++] = addr_sym;
         // per-tensor stride: G2 EML sections are TCL_TENSOR_STRIDE apart
-        // (docs/h3-oracle-notes.md §6); rung-3 corrects alongside word order
+        // (h3-oracle-notes.md §6); rung-3 corrects alongside word order
         b.tcl_descriptor(tcl_base_reg + i * TCL_TENSOR_STRIDE, d.tensors[i], symbol{addr_sym});
     }
 

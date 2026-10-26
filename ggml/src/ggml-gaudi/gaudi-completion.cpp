@@ -24,7 +24,7 @@
 // (see gaudi-completion.h). Register addresses are vendored in
 // vendor/asic_reg/gaudi2/dcore0_sync_mngr_regs.h; packet shapes come from the
 // pin's gaudi2_add_cq_config_pkt / gaudi2_add_monitor / add_write_to_sob_pkt
-// (MIT), cross-referenced in docs/h3-oracle-notes.md §11.
+// (MIT), cross-referenced in h3-oracle-notes.md §11.
 
 #include "gaudi-completion.h"
 

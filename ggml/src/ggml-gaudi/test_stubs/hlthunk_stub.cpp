@@ -121,7 +121,7 @@ int hlthunk_get_hw_ip_info(int fd, struct hlthunk_hw_ip_info * hw_ip) {
     hw_ip->dram_enabled                       = 1;
     hw_ip->device_mem_alloc_default_page_size = 2 << 20;
     // fake engine geometry so launcher/session code paths are uniform on the
-    // stub (docs/h3-oracle-notes.md §4): 25 TPCs, PDMA channel 0 user-owned
+    // stub (h3-oracle-notes.md §4): 25 TPCs, PDMA channel 0 user-owned
     hw_ip->tpc_enabled_mask_ext               = 0x1FFFFFF;
     hw_ip->pdma_user_owned_ch_mask            = 0x1;
     hw_ip->first_available_interrupt_id       = 1;  // completion DB doorbell id

@@ -20,7 +20,7 @@ Local modifications:
   re-expression of the packet/register layouts (same approach as
   `../gaudi-arc-cmds.h`) so there is no bitfield or packing UB and the golden
   tests can pin bytes. Each constant names the source file it came from in the
-  header comment; `docs/h3-oracle-notes.md` §13 has the field-by-field
+  header comment; `h3-oracle-notes.md` §13 has the field-by-field
   evidence. `CPU_ID_*` deliberately stay in `../gaudi-arc-cmds.h` so a CPU id
   can never mean two things. It also carries `arc_fw_metadata_t` + the sched/
   engine FW uuids and `ARC_FW_INIT_CONFIG_VER` (same upstream header), which is

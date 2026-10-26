@@ -130,7 +130,7 @@ TEST_F(ShimCsTest, StubResolvesFullPfnSetAndGeometry) {
     struct hlthunk_hw_ip_info hw_ip{};
     ASSERT_EQ(hlthunk_get_hw_ip_info(fd, &hw_ip), 0);
 
-    // fake-but-uniform engine geometry (docs/h3-oracle-notes.md §4)
+    // fake-but-uniform engine geometry (h3-oracle-notes.md §4)
     EXPECT_EQ(hw_ip.tpc_enabled_mask_ext, 0x1FFFFFFu);  // 25 TPCs
     EXPECT_EQ(hw_ip.pdma_user_owned_ch_mask, 0x1u);
 

@@ -43,7 +43,7 @@
 //
 // As in gaudi-arc-cmds.h the wire formats are held as explicit dwords (no
 // bitfields) so they are portable and byte-exact under the golden tests.
-// Field-by-field evidence: docs/h3-oracle-notes.md §13.
+// Field-by-field evidence: h3-oracle-notes.md §13.
 
 #pragma once
 
