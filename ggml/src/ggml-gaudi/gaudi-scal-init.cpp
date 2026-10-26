@@ -654,19 +654,22 @@ void scal_init_fill_engine_config(fwcfg::engine_config & cfg, const engine_cfg_p
     // sfg_*, nic_edma_*, synapse (legacy sync scheme) stay zero
 }
 
-bringup_program scal_init_build_cq_program(uint32_t dcore, uint32_t cq, uint64_t counter_dev_va) {
+bringup_program scal_init_build_cq_program(uint32_t dcore, uint32_t cq_first, uint32_t cq_count,
+                                          uint64_t counter_dev_va) {
     bringup_program out = {};
     cb::builder     b;
     const uint64_t base = SM_GLBL_DCORE0_BASE + (uint64_t) dcore * SM_GLBL_DCORE_STRIDE;
-    const uint32_t lo   = (uint32_t) (counter_dev_va & 0xFFFFFFFFull);
-    const uint32_t hi   = (uint32_t) (counter_dev_va >> 32);
-    // scal's configureCQs() order: address, size, then 32-bit mode (clears the
-    // counter) followed by 64-bit mode
-    b.msg_long(base + SM_CQ_BASE_L + 4 * cq, lo, cb::barrier::none);
-    b.msg_long(base + SM_CQ_BASE_H + 4 * cq, hi, cb::barrier::none);
-    b.msg_long(base + SM_CQ_SIZE_LOG2 + 4 * cq, SM_CQ_SIZE_LOG2_VAL, cb::barrier::none);
-    b.msg_long(base + SM_CQ_INC_MODE + 4 * cq, 0, cb::barrier::none);
-    b.msg_long(base + SM_CQ_INC_MODE + 4 * cq, 1, cb::barrier::none);
+    // one 8-byte counter per CQ, laid out exactly as scal's
+    // cqCompletionQueueCountersDeviceAddr + cqIdx*8
+    for (uint32_t i = 0; i < cq_count; i++) {
+        const uint32_t cq = cq_first + i;
+        const uint64_t va = counter_dev_va + (uint64_t) i * 8;
+        b.msg_long(base + SM_CQ_BASE_L + 4 * cq, (uint32_t) (va & 0xFFFFFFFFull), cb::barrier::none);
+        b.msg_long(base + SM_CQ_BASE_H + 4 * cq, (uint32_t) (va >> 32), cb::barrier::none);
+        b.msg_long(base + SM_CQ_SIZE_LOG2 + 4 * cq, SM_CQ_SIZE_LOG2_VAL, cb::barrier::none);
+        b.msg_long(base + SM_CQ_INC_MODE + 4 * cq, 0, cb::barrier::none);  // 32-bit: clears the counter
+        b.msg_long(base + SM_CQ_INC_MODE + 4 * cq, 1, cb::barrier::none);  // then 64-bit mode
+    }
 
     const std::vector<uint8_t> & bytes = b.bytes();
     if (bytes.size() > sizeof(out.bytes)) {

@@ -239,7 +239,7 @@ constexpr uint32_t CFG_STAGE_REGIONS = 0x80;  // the other memory-extension entr
 constexpr uint32_t CFG_STAGE_ALL     = 0xBF;
 
 struct bringup_program {
-    uint8_t  bytes[512];
+    uint8_t  bytes[4096];  // room for the per-dcore CQ block (24 CQs x 5 MsgLong)
     uint32_t size;
 };
 
@@ -282,8 +282,13 @@ constexpr uint32_t SM_CQ_SIZE_LOG2      = 0x250;  // cq_size_log2[64]
 constexpr uint32_t SM_CQ_INC_MODE       = 0x850;  // cq_inc_mode[64]
 constexpr uint32_t SM_CQ_SIZE_LOG2_VAL  = 3;      // c_cq_size_log2: 8-byte counters
 
-// Point completion queue `cq` of `dcore` at a DRAM counter buffer.
-bringup_program scal_init_build_cq_program(uint32_t dcore, uint32_t cq, uint64_t counter_dev_va);
+// Point completion queues [cq_first, cq_first+cq_count) of `dcore` at a counter
+// buffer, the way scal's configureCQs() does: base address (l/h), size_log2,
+// then inc_mode 0 -> 1. The LBW/interrupt registers are deliberately left
+// alone — bring-up does not need interrupts, and scal only sets them for
+// completion groups that have an ISR.
+bringup_program scal_init_build_cq_program(uint32_t dcore, uint32_t cq_first, uint32_t cq_count,
+                                           uint64_t counter_dev_va);
 
 // The engine config size scal registers in scratchpad 2 (SP2) for every engine
 // core on this box: 0xFC = 252 B (scheduler: 0x50C = 1292 B, which matches our

@@ -1093,3 +1093,45 @@ Two side effects worth keeping:
   /sys/class/accel/accel0/device/hard_reset` *did* recover it (FW reload, ~60 s
   until hl-smi shows a temperature again) — worth trying before reaching for a
   reboot.
+
+### 17.3 The whole CQ block is not it either — M4 is the only path left
+
+Configuring **24 completion queues** on dcore3's SM (the block scal programs,
+1920 B of `MsgLong`s: `cq_base_addr_l/h`, `cq_size_log2`, `cq_inc_mode` 0→1 per
+CQ, all pointing into our own counter buffer) completes cleanly (status 0) —
+and TPC0 still dies in pre-init within ~5 ms of RUN, before `eng_type`.
+
+So the SM *completion-queue* state is not what the engine FW's pre-init is
+missing. What remains in scal's init that we skip is the part with real
+structure:
+
+- `configureMonitors()` — per completion group: a long-SO reset, monitor config
+  words (`MonitorG2::buildConfVal`), payload address/data pairs and a long-SO
+  increment, 3+ monitors per group, plus `force_order` handling. This is where
+  the SOBs and monitors the engine configs *name* (`sob_start_id` 0x4002,
+  `mon_start_id` 0x1828, `cmpt_csg_sob_id_base` 0x6400) actually come alive.
+- `configSchedulers()` — the scheduler ARCs (their `scheduler_config_t` matches
+  ours byte-for-byte; canary at DCCM+0x180, heartbeat +0x184) and, in scal's
+  order, they are RUN *before* the engines.
+- `loadTPCNopKernel()` for compute engines.
+
+Those three are M4. The engine-side probing is done: everything we could check
+in isolation (image, aux program, config layout, SM addressing, CQs) is verified
+correct, and the remaining dependency is the scheduler/monitor environment.
+
+Cheap next experiments, for whoever picks M4 up:
+
+1. **Run one scheduler** (e.g. arc 1, qid 64 per the capture) before the
+   engine: halt + DCCM (64 KB, 2 chunks) + `scheduler_config` in HBM + SP0/1/2 +
+   RUN + canary at DCCM+0x180, then poll the heartbeat at +0x184. If the
+   scheduler FW runs, the engine probe becomes a two-step test and we learn
+   whether the engine needs it.
+2. **Port `configureMonitors`** — it is data-driven: the capture has the exact
+   register/value stream for dcore1-3 (payloads of ~127-143 `MsgLong`s into
+   0x…31E000/51E000/71E000 plus the per-cluster blocks at 0x…50a000/508000/
+   50c000/510000), so it can be reconstructed value-for-value before it is
+   understood.
+
+`bringup_program` now carries 4 KB (the CQ block alone is 1.9 KB), and
+`fw_config_eng` configures the CQ block via `scal_init_build_cq_program(dcore,
+first, count, counter_va)`.

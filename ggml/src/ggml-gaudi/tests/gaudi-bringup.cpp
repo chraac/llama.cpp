@@ -1194,7 +1194,9 @@ int rung_fw_config_eng() {
             sm_qid = (uint32_t) strtoul(q, nullptr, 0);
         }
         const uint64_t        ctr_va  = pool.device_va + (uint64_t) 46 * HBM_SLOT_BYTES;
-        const bringup_program cq_prog = scal_init_build_cq_program(cq_dcore, 0 /*cq*/, ctr_va);
+        // scal configures one CQ per completion group; 24 covers what the
+        // capture shows for a dcore, all pointing into our own counter buffer
+        const bringup_program cq_prog = scal_init_build_cq_program(cq_dcore, 0 /*first*/, 24 /*count*/, ctr_va);
         hlthunk_session::cb_buffer cb;
         if (!bringup_reset_qman(s, sm_qid, "FWC-CQ") || cq_prog.size == 0 ||
             !s.alloc_cb(cb, cq_prog.size)) {
