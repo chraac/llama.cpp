@@ -126,6 +126,41 @@ TEST(gaudi_scal_sync, scheduler_config_ref_matches_the_capture) {
     EXPECT_EQ(cfg.eng_grp_cfg[1].dup_trans_data_q_addr, 0xf4a09294u);
 }
 
+// the master scheduler (arc 0 = compute_media): the completion groups the
+// engine configs name, plus 16 SO-sets on dcore3
+TEST(gaudi_scal_sync, scheduler_config_ref_arc0_matches_the_capture) {
+    uint8_t blob[smsync::SCHEDULER_CONFIG_BYTES];
+    ASSERT_TRUE(smsync::fill_scheduler_config_ref(blob, sizeof(blob), 0));
+    fwcfg::scheduler_config cfg;
+    memcpy(&cfg, blob, sizeof(cfg));
+
+    EXPECT_EQ(cfg.version, fwcfg::ARC_FW_INIT_CONFIG_VER);
+    // the compute completion groups: sobs 0x6400+0x80i on dcore3's SM
+    for (uint32_t i = 0; i < 3; i++) {
+        EXPECT_EQ(cfg.csg_config[i].sob_start_id, 0x6400u + 0x80u * i);
+        EXPECT_EQ(cfg.csg_config[i].sob_count, 128u);
+        EXPECT_EQ(cfg.csg_config[i].mon_count, 4u);
+        EXPECT_EQ(cfg.csg_config[i].mon_group_count, 2u);
+        EXPECT_EQ(cfg.csg_config[i].slave_comp_group, 0u);
+        EXPECT_EQ(cfg.csg_config[i].watch_dog_sob_addr, 0xfc704000u + 4 * i);
+    }
+    // the narrow 4-SOB groups (sobs 0x7800..0x783c)
+    EXPECT_EQ(cfg.csg_config[3].sob_start_id, 0x7818u);
+    EXPECT_EQ(cfg.csg_config[3].sob_count, 4u);
+    EXPECT_EQ(cfg.csg_config[14].sob_start_id, 0x783cu);
+    EXPECT_EQ(cfg.csg_config[15].sob_start_id, 0u);  // unused row
+
+    // SO sets: 16 of them, (sob, monitor) = (0x6800+0x80i, 0x1800+i)
+    EXPECT_EQ(cfg.so_sets_count, 16u);
+    for (uint32_t i = 0; i < 16; i++) {
+        EXPECT_EQ(cfg.so_set_config[i].sob_start_id, 0x6800u + 0x80u * i);
+        EXPECT_EQ(cfg.so_set_config[i].mon_id, 0x1800u + i);
+    }
+    // the 24-TPC engine group the TPC engine config depends on
+    EXPECT_EQ(cfg.eng_grp_cfg[1].engine_count_in_group, 24u);
+    EXPECT_EQ(cfg.eng_grp_cfg[2].engine_count_in_group, 5u);  // EDMA queues
+}
+
 // the ported fill must reproduce a struct the FW would accept (shape only —
 // the ids/values differ from any particular capture)
 TEST(gaudi_scal_sync, ported_fill_has_the_captured_shape) {

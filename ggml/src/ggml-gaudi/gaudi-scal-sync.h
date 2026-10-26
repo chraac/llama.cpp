@@ -51,6 +51,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace ggml::gaudi::smsync {
 
@@ -174,6 +175,37 @@ inline uint64_t sched_notify_addr(uint64_t sched_dccm) {
 }
 
 // ---------------------------------------------------------------------------
+// the captured sync-manager monitor environment (configureMonitors)
+// ---------------------------------------------------------------------------
+
+struct sm_replay_pair {
+    uint64_t addr;
+    uint32_t value;
+};
+
+// one captured program: the qid scal submitted it on plus its writes
+struct sm_replay_program {
+    uint32_t            qid;
+    const sm_replay_pair * pairs;
+    uint32_t            count;
+};
+
+// the four captured configureMonitors workloads (qids 56/60/72/96)
+const sm_replay_program * scal_sm_replay(uint32_t * n);
+
+// one program as a MsgLong stream (no barriers, like everything scal submits)
+std::vector<uint8_t> build_sm_replay_program(const sm_replay_program & p);
+
+// scal's captured core-config program for a scheduler arc (arc 0 today); an
+// empty vector means no capture - synthesize with build_scheduler_program
+const std::vector<uint8_t> & scal_scheduler_program(uint32_t sched_arc);
+
+// replay a captured program, substituting only our pool/aperture/scratchpad
+// values (the DUP_ENG tail and monitor head stay scal's)
+bringup_program build_scheduler_program_replay(const uint8_t * bytes, uint32_t size,
+                                               const core_config & c);
+
+// ---------------------------------------------------------------------------
 // scheduler config (configSchedulers)
 // ---------------------------------------------------------------------------
 
@@ -218,7 +250,7 @@ void fill_scheduler_config(fwcfg::scheduler_config & cfg, const scheduler_cfg_pa
 
 // scal's own scheduler_config for arc 1 (scaleout_receive), captured with the
 // CB oracle (oracle-notes §18): the only blob the box's FW has run with.
-bool fill_scheduler_config_ref(uint8_t * dst, uint32_t size);
+bool fill_scheduler_config_ref(uint8_t * dst, uint32_t size, uint32_t sched_arc = 1);
 
 // ---------------------------------------------------------------------------
 // the scheduler core-config program (payload 80, arc 1)
@@ -230,7 +262,9 @@ bool fill_scheduler_config_ref(uint8_t * dst, uint32_t size);
 // SM) and a dup-eng tail (8 MsgShorts into the ARC's DUP_ENG block). The
 // head/tail are pure register writes, so they are replayed from the capture;
 // the knobs below let a card run bisect them off.
-bringup_program build_scheduler_program(const core_config & c);
+// `captured_tail` replays the arc-1 capture's monitor head and dup-eng tail;
+// other schedulers get the plain core program
+bringup_program build_scheduler_program(const core_config & c, bool captured_tail = true);
 
 // the captured head is ~832 B and the tail 64 B; both fit the 4 KB program
 constexpr uint32_t SCHED_HEAD_BYTES = 832;
