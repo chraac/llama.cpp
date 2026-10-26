@@ -291,4 +291,11 @@ struct engine_cfg_params {
 
 void scal_init_fill_engine_config(fwcfg::engine_config & cfg, const engine_cfg_params & p);
 
+// The 252-byte engine config scal itself writes for dcore0/tpc0, captured from
+// the CB oracle on 2026-10-26 (oracle-notes §17). Our vendored struct is a
+// 176-byte revision, so this is the only layout the box's FW has accepted so
+// far — it is a bring-up probe: it carries scal's own sob/monitor ids, which is
+// fine because nothing else in our process owns them.
+bool scal_init_fill_engine_config_ref(uint8_t * dst, uint32_t size);
+
 }  // namespace ggml::gaudi

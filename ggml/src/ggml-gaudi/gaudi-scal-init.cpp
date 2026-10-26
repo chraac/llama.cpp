@@ -651,4 +651,32 @@ void scal_init_fill_engine_config(fwcfg::engine_config & cfg, const engine_cfg_p
     // sfg_*, nic_edma_*, synapse (legacy sync scheme) stay zero
 }
 
+// scal's own engine config for dcore0/tpc0 (arc 6, SP1 0x52000000), verbatim
+// from the CB oracle capture of 2026-10-26. Field offsets differ from our
+// 176-byte vendored struct (version 0x0, soset_pool_start 0x4, mon_start 0x8,
+// dbg_mon 0xc, b2b_mon 0x10, dccm_queue_count 0x20, eng_resp_config[] 0x24,
+// engine_count_in_asic[5] 0x38, engine_index 0x4c, num_engines_in_group 0x50,
+// cmpt_csg_sob_base/count 0x54/0x58, psoc_arc_intr_addr 0x68,
+// synapse_params[16] 0x6c — [0] = sync_scheme_mode = 1, the G2 scheme).
+static const uint32_t k_engine_config_ref[63] = {
+    0x0000001a, 0x00006800, 0x00001828, 0x00001968, 0x00001928, 0x00001e2c, 0xfffff800,
+    0x1000ffff, 0x00000001, 0x00004002, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000018, 0x00000002, 0x00000005, 0x00000002, 0x00000000, 0x00000000, 0x00000018,
+    0x00006400, 0x00001ff8, 0x00000180, 0x00004040, 0x00000023, 0xfcc4b13c, 0x00000001,
+    0x00010001, 0x00010001, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00007000, 0x00007001, 0x00007002, 0x00007003,
+    0x00007004, 0x00007005, 0x00007006, 0x00007007, 0x00007008, 0x00007009, 0x0000700a,
+    0x0000700b, 0x0000700c, 0x0000700d, 0x0000700e, 0x00000000, 0x00000000, 0x00000000,
+};
+
+bool scal_init_fill_engine_config_ref(uint8_t * dst, uint32_t size) {
+    if (dst == nullptr || size < sizeof(k_engine_config_ref)) {
+        return false;
+    }
+    memset(dst, 0, size);
+    memcpy(dst, k_engine_config_ref, sizeof(k_engine_config_ref));
+    return true;
+}
+
 }  // namespace ggml::gaudi

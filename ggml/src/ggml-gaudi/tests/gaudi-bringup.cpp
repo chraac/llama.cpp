@@ -1054,6 +1054,18 @@ int rung_fw_config_eng() {
         hlthunk_close(fd);
         return 1;
     }
+    if (const char * dp = getenv("GAUDI_DUMP_DCCM"); dp != nullptr && dp[0] != '\0') {
+        // diagnostics: dump the loaded DCCM so it can be diffed byte-for-byte
+        // against scal's (the oracle dumps it at HL_ENGINE_CORE_RUN)
+        std::vector<uint8_t> buf(32768);
+        if (scal_init_read_dccm(fd, core, 0, buf.data(), (uint32_t) buf.size(), &err)) {
+            if (FILE * f = fopen(dp, "wb")) {
+                fwrite(buf.data(), 1, buf.size(), f);
+                fclose(f);
+                printf("[FWC INFO] dccm dumped to %s (%u B)\n", dp, (uint32_t) buf.size());
+            }
+        }
+    }
     hbm_pool pool;
     if (!scal_init_alloc_hbm_pool(fd, pool, &err)) {
         printf("[FWC FAIL] hbm pool: %s\n", err.c_str());
@@ -1095,7 +1107,9 @@ int rung_fw_config_eng() {
     // to scal's size; GAUDI_SCAL_CFG_SIZE overrides while the field layout
     // beyond our 176 bytes is being pinned down (oracle-notes §16).
     size_t cfg_bytes = sizeof(cfg);
-    if (const char * v = getenv("GAUDI_SCAL_CFG_SIZE")) {
+    if (const char * v = getenv("GAUDI_SCAL_CFG_SIZE"); v != nullptr && v[0] != '\0') {
+        // compose forwards the knob even when unset — an empty value must fall
+        // through to scal's observed size, not to strtoul("") == 0
         const unsigned long n = strtoul(v, nullptr, 0);
         if (n != 0 && n <= 4096) {
             cfg_bytes = n;
@@ -1105,6 +1119,19 @@ int rung_fw_config_eng() {
     }
     std::vector<uint8_t> cfg_blob(cfg_bytes, 0);
     memcpy(cfg_blob.data(), &cfg, sizeof(cfg) < cfg_bytes ? sizeof(cfg) : cfg_bytes);
+    if (const char * r = getenv("GAUDI_SCAL_CFG_REF"); r != nullptr && r[0] != '\0' && strcmp(r, "0") != 0) {
+        // probe: scal's own captured engine config, byte for byte (oracle-notes
+        // §17). Discriminates "our config struct is wrong" from "something else
+        // about the FW bring-up is wrong".
+        if (!scal_init_fill_engine_config_ref(cfg_blob.data(), (uint32_t) cfg_blob.size())) {
+            printf("[FWC FAIL] reference config needs %u B (have %u)\n", SCAL_ENGINE_CONFIG_BYTES,
+                   (uint32_t) cfg_blob.size());
+            scal_init_release_hbm(fd, pool);
+            hlthunk_close(fd);
+            return 1;
+        }
+        printf("[FWC INFO] using scal's captured engine config (oracle-notes §17)\n");
+    }
     fw_image       cfg_img;
     cfg_img.hbm.assign(cfg_blob.begin(), cfg_blob.end());
     if (!scal_init_write_hbm(fd, pool, 7, cfg_img, &err)) {
@@ -1113,9 +1140,10 @@ int rung_fw_config_eng() {
         hlthunk_close(fd);
         return 1;
     }
-    printf("[FWC INFO] engine cfg %u B (our struct %u B) at core 0x%08x (sob %u, mon %u)\n",
+    printf("[FWC INFO] engine cfg %u B (our struct %u B) at core 0x%08x (sob %u, mon %u, "
+           "psoc_intr 0x%llx)\n",
            (uint32_t) cfg_blob.size(), (uint32_t) sizeof(cfg), cfg_core_addr, params.sob_first,
-           params.mon_first);
+           params.mon_first, (unsigned long long) params.psoc_intr_addr);
 
     core_config cc;
     cc.core_id       = core;
@@ -1188,8 +1216,14 @@ int rung_fw_config_eng() {
     }
 
     // only the full program defines a coherent state for the ARC; a partial
-    // bisect stage is a QMAN-submission test, not a boot attempt
-    if (rc == 0 && cc.stages != CFG_STAGE_ALL) {
+    // bisect stage is a QMAN-submission test, not a boot attempt.
+    // GAUDI_M3B_FORCE_RUN=1 runs the core anyway — the probe for "does the FW
+    // die on its own, independent of what our config program wrote?".
+    const bool force_run = getenv("GAUDI_M3B_FORCE_RUN") != nullptr &&
+                           getenv("GAUDI_M3B_FORCE_RUN")[0] != '\0' &&
+                           strcmp(getenv("GAUDI_M3B_FORCE_RUN"), "0") != 0;
+    bool ran_cores = false;
+    if (rc == 0 && cc.stages != CFG_STAGE_ALL && !force_run) {
         printf("[FWC INFO] partial stage 0x%x: core left halted\n", cc.stages);
     } else if (rc == 0) {
         if (!scal_init_run_cores(fd, cores, 1, &err)) {
@@ -1197,14 +1231,85 @@ int rung_fw_config_eng() {
             rc = 1;
         } else {
             printf("[FWC INFO] core %u out of halt\n", core);
+            ran_cores = true;
         }
     }
 
-    // scal activateEngines(): once the core is RUN, the *host* writes
-    // SCAL_INIT_COMPLETED into the engine's canary (engine_arc_reg_t+0x0). The
-    // FW's pre-init spins on that word; only then does post-init run and the
-    // heartbeat start moving. Without it the core just sits there.
-    if (rc == 0) {
+    // Order matters, and the reference timeline (oracle-notes §17) is explicit:
+    // after RUN the FW runs its *pre-init* and writes eng_type on its own; only
+    // then does scal's activateEngines() write SCAL_INIT_COMPLETED into the
+    // canary, and the heartbeat starts. Writing the canary immediately after
+    // RUN is not harmless — the FW's pre-init clears it, so it never sees the
+    // handshake.
+    const bool fence_enabled = getenv("GAUDI_FW_FENCE") != nullptr &&
+                               getenv("GAUDI_FW_FENCE")[0] != '\0' &&
+                               strcmp(getenv("GAUDI_FW_FENCE"), "0") != 0;
+    auto fence_probe = [&](const char * when, uint32_t timeout_us) -> int {
+        hlthunk_session::cb_buffer cb;
+        cb::builder               b;
+        b.fence(0, 1, 1, cb::barrier::none);
+        if (!s.alloc_cb(cb, (uint32_t) b.bytes().size())) {
+            printf("[FWC FAIL] fence probe (%s): cb alloc\n", when);
+            return 1;
+        }
+        memcpy(cb.host, b.bytes().data(), b.bytes().size());
+        const uint64_t seq    = s.submit(cb, (uint32_t) b.bytes().size(), qid);
+        uint32_t       status = 0xFFFF;
+        const bool     ok     = seq != 0 && s.wait(seq, timeout_us, &status);
+        printf("[FWC %s] %s: FW fence on qid %u %s (status %u)\n", ok ? "INFO" : "FAIL", when, qid,
+               ok ? "retired — engine FW is executing" : "did NOT retire", status);
+        s.free_cb(cb);
+        return ok ? 0 : 1;
+    };
+
+    uint32_t regs[12] = {};
+    uint32_t last[6]  = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
+    auto     log_state = [&](const char * tag, unsigned ms) {
+        const uint32_t cur[6] = { regs[0], regs[1], regs[2], regs[3], regs[ENGINE_ARC_REG_ASSERT / 4],
+                                  regs[ENGINE_ARC_REG_EXCEPTION / 4] };
+        if (memcmp(cur, last, sizeof(cur)) != 0) {
+            printf("[FWC INFO] %s t+%ums: canary=0x%08x hb=%u eng_type=%u assert=0x%x exc=0x%x\n", tag,
+                   ms, cur[0], cur[1], cur[2], cur[4], cur[5]);
+            memcpy(last, cur, sizeof(cur));
+        }
+    };
+
+    bool fw_alive = false;
+    bool pre_init = false;
+    if (rc == 0 && ran_cores) {
+        // phase 1 — pre-init: the FW sets eng_type (1 = TPC) before any handshake
+        for (unsigned i = 0; rc == 0 && i < 400; i++) {  // 2 s
+            usleep(5 * 1000);
+            if (!scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
+                printf("[FWC FAIL] dccm read: %s\n", err.c_str());
+                rc = 1;
+                break;
+            }
+            log_state("pre-init", (i + 1) * 5);
+            if (regs[ENGINE_ARC_REG_ASSERT / 4] != 0 || regs[ENGINE_ARC_REG_EXCEPTION / 4] != 0) {
+                printf("[FWC FAIL] FW faulted during pre-init (assert/exception set)\n");
+                rc = 1;
+                break;
+            }
+            if (regs[ENGINE_ARC_REG_ENG_TYPE / 4] != 0) {
+                pre_init = true;
+                break;
+            }
+        }
+        if (rc == 0 && !pre_init) {
+            printf("[FWC FAIL] FW never reached pre-init (eng_type still 0 after 2 s)\n");
+            rc = 1;
+        }
+    }
+
+    if (rc == 0 && ran_cores && fence_enabled) {
+        if (fence_probe("pre-canary", 500 * 1000) == 0) {
+            fw_alive = true;
+        }
+    }
+
+    // phase 2 — the handshake scal activateEngines() performs
+    if (rc == 0 && ran_cores) {
         const uint32_t canary = SCAL_INIT_COMPLETED;
         if (!scal_init_write_dccm(fd, core, ENGINE_ARC_REG_CANARY, &canary, sizeof(canary), &err)) {
             printf("[FWC FAIL] canary write: %s\n", err.c_str());
@@ -1215,22 +1320,16 @@ int rung_fw_config_eng() {
         }
     }
 
-    // engine_arc_reg_t: canary 0x0, heartbeat 0x4, eng_type 0x8,
-    // assert 0x10, exception 0x14, checkpoint_idx 0x20
-    uint32_t regs[12] = {};
-    bool     fw_alive = false;
-    for (unsigned i = 0; rc == 0 && i < 20 && !fw_alive; i++) {
-        usleep(100 * 1000);
+    // phase 3 — post-init: the heartbeat starts moving
+    for (unsigned i = 0; rc == 0 && ran_cores && i < 200 && !fw_alive; i++) {  // 1 s
+        usleep(5 * 1000);
         if (!scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
             printf("[FWC FAIL] dccm read: %s\n", err.c_str());
             rc = 1;
             break;
         }
-        const uint32_t hb = regs[ENGINE_ARC_REG_HEARTBEAT / 4];
-        printf("[FWC INFO] t+%ums: canary=0x%08x hb=%u eng_type=%u assert=0x%x exc=0x%x ckpt=%u\n",
-               (i + 1) * 100, regs[0], hb, regs[2], regs[ENGINE_ARC_REG_ASSERT / 4],
-               regs[ENGINE_ARC_REG_EXCEPTION / 4], regs[8]);
-        if (hb != 0) {
+        log_state("post-init", (i + 1) * 5);
+        if (regs[ENGINE_ARC_REG_HEARTBEAT / 4] != 0) {
             fw_alive = true;
         } else if (regs[ENGINE_ARC_REG_ASSERT / 4] != 0 || regs[ENGINE_ARC_REG_EXCEPTION / 4] != 0) {
             printf("[FWC FAIL] engine ARC raised assert/exception during post-init\n");
@@ -1238,8 +1337,10 @@ int rung_fw_config_eng() {
             break;
         }
     }
-    if (rc == 0 && !fw_alive) {
-        printf("[FWC FAIL] engine ARC heartbeat still 0 after 2s (fw not running)\n");
+    if (rc == 0 && !ran_cores) {
+        printf("[FWC INFO] core not run (partial stage): no FW probe\n");
+    } else if (rc == 0 && !fw_alive) {
+        printf("[FWC FAIL] engine ARC heartbeat still 0 (fw not running)\n");
         rc = 1;
     } else if (rc == 0) {
         printf("[FWC PASS] engine ARC is executing firmware (heartbeat moving)\n");

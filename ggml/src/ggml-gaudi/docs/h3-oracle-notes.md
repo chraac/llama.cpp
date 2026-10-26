@@ -902,3 +902,106 @@ not be needed for a heartbeat, but expect it in the diff.
 against this section — packet lengths, the 13-word preamble, the Wait/Fence
 pair, "no barrier bits anywhere", all 32 aux offsets/values in scal's order, the
 bisect stage sizes (80/96/120 B, matching the earlier card runs) and SP0.
+
+## 17. M3b, second pass (2026-10-26 PM) — the program and the handshake are right; the FW dies in pre-init
+
+Follow-up session. Short version: **the config program, the aux values and the
+FW image are all correct and verified against scal's own run.** What is still
+missing is the *rest of scal's init* — the engine FW's pre-init trips a device
+error before it sets `eng_type` when it is brought up on its own.
+
+**The engine config blob, captured.** The oracle now follows LIN_DMA sources
+(§15 tracked CpDma payloads only), and `DeviceDmaBuffer::commit()` copies every
+FW config host→device with a LIN_DMA from a just-mapped host buffer — so the
+config bytes fall straight out of the dump. One Synapse run gives all 62 engine
+blobs (252 B each) and the 6 scheduler blobs (1292 B each, matching our struct
+exactly). Layout of the box's engine config (offsets are the *box's*, not our
+vendored 176-B header's):
+
+```
+0x00 version (0x1a)          0x04 soset_pool_start_sob_id   0x08 mon_start_id
+0x0c soset_dbg_mon_start_id  0x10 b2b_mon_id                0x14 (per-cluster, 4 per some core)
+0x18 0xfffff800  0x1c 0x1000ffff (constant, unknown)         0x20 dccm_queue_count
+0x24 eng_resp_config[]       0x38 engine_count_in_asic[5]     0x4c engine_index
+0x50 num_engines_in_group    0x54 cmpt_csg_sob_id_base       0x58 cmpt_csg_sob_id_count
+0x5c / 0x60 / 0x64 (compute-only)   0x68 psoc_arc_intr_addr (0xfcc4b13c)
+0x6c synapse_params[16]      — [0] = 1 = ARC_FW_GAUDI2_SYNC_SCHEME, [1]/[2] = 0x10001
+0xac nic_edma_pm/sm/sl       0xb8..0xf0 0x7000..0x700e (constant, unknown)
+```
+
+Two runs' blobs are bit-identical, so every address in them is stable. The
+complete TPC0 blob is embedded as `k_engine_config_ref` in `gaudi-scal-init.cpp`
+(`GAUDI_SCAL_CFG_REF=1` selects it); the offsets above are also why our
+field-based fill was wrong — `dccm_queue_count` sits at 0x20, not 0x1c, and the
+synapse params start at 0x6c.
+
+**Reference timeline from a real scal run** (new oracle feature
+`HL_DUMP_DCCM_CORE=6`: a thread samples the engine ARC's `engine_arc_reg_t`
+every 2 ms and logs changes):
+
+```
+ARC t=0ms     canary=0x00000000 hb=0      type=0
+ENGINES t=1653ms cmd=2 n=6  ids=0..5            # RUN the schedulers
+ENGINES t=1660ms cmd=2 n=62 ids=6..67           # RUN the engines
+ARC   t=1660ms canary=0x00000000 hb=0      type=1     # <- pre-init done, ~0-2 ms after RUN
+ARC   t=1626.. canary=0x00010000 hb=36756  type=1     # <- heartbeat starts after the canary
+```
+
+So the FW's pre-init is *fast* (eng_type within a poll tick of RUN), the FW
+**does not clear the canary** (it stays 0x10000 for the process lifetime), and
+the heartbeat starts only after the host writes it. Ordering matters:
+`RUN → (FW pre-init, eng_type) → host writes canary → FW post-init, heartbeat`.
+Writing the canary immediately after RUN is at best a no-op and at worst a race.
+
+**Our DCCM image is right.** The oracle dumps the 32 KB DCCM at
+`HL_ENGINE_CORE_RUN`, and the rung dumps its own loaded block
+(`GAUDI_DUMP_DCCM=<path>`). Byte-diff: 3975 differing bytes out of 32768 — all
+of them live state (canary/heartbeat/engine_type at +0, queue pointers at
+0x1000, the 0x8f8f8f8f stack fill at 0x2000). The image load and parse are
+correct, so §14's "DCCM sections start with zero words" is not a red flag.
+
+**What still fails, and how.** With the program at 376 B, our aux values
+(0x1000007FFCA08000, SP0 0xF4A0A2A0, regions, arc_num 6) and scal's exact
+config blob, on a fresh driver load:
+
+```
+config program (CpDma 16 B, program 376 B on qid 20) completed (status 0)
+core 6 out of halt
+pre-init t+5ms: canary=0x00000000 hb=0 eng_type=0 assert=0x0 exc=0x0
+[FWC FAIL] dccm read: block map failed          # device already resetting
+```
+
+i.e. `PCIE_ADDR_DEC_ERR` within a few ms of RUN, **before** `eng_type` is ever
+written. A minimal 80-B program (base2 only) gets ~30 ms instead of ~5 ms, but
+also dies. The config contents make no difference (ref blob vs our field-based
+fill), so the fault is not in the config.
+
+**Conclusion.** The queue half of M3b is finished; the FW half is blocked on
+init steps we do not perform. scal's order is:
+`haltCores → resetQMANs → configureSMs → loadFWImage → loadTPCNopKernel →
+configSchedulers → configEngines(RUN) → activateEngines`. We do halt +
+resetQMANs + loadFWImage + configEngines + activateEngines. The two skipped
+steps are exactly the ones an engine FW's pre-init consumes:
+
+1. **`configureSMs`** — the sync-manager init (its three MsgLong programs are
+   already captured byte-exact in the dump: 832 B + 2×2048 B). The FW arms
+   monitors and writes SOBs in pre-init; on an unconfigured SM that is the
+   obvious candidate for a decode error.
+2. **`loadTPCNopKernel`** — a 288-byte kernel blob in DRAM, 2 KB aligned, whose
+   device address goes into the config; ours is 0 and scal's captured blob
+   points at scal's (now freed) buffer, which is *also* a decode-error
+   candidate for the TPC specifically.
+
+Next probes, cheapest first:
+
+- **PDMA control test** (non-compute, so no NOP kernel): bring up arc 41
+  (`qid 0`, `eng_pdma_tx.bin`, DCCM `mmPDMA0_QM_ARC_DCCM_BASE`, HBM slot 41).
+  If a PDMA engine heartbeats where the TPC does not, the environment is fine
+  and M3b's engine half is done for non-compute engines.
+- **Replay `configureSMs`** from the captured programs (they are pure MsgLong
+  writes to absolute SM addresses, so the submitting QMAN does not matter) and
+  re-run the TPC probe.
+- **Load a NOP kernel** and point the config's kernel-address field at it — the
+  field's offset is still unknown (candidates 0x14/0x18/0x1c, all constant or
+  per-cluster in the capture), so this needs a scal run with a *second*
+  NOP-kernel placement to diff against.
