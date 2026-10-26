@@ -171,6 +171,30 @@ uint64_t hlthunk_session::submit_legacy(const cb_buffer & cb, uint32_t payload_b
     return out.seq;
 }
 
+uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t qid) {
+    if (!ok() || cb_va == 0 || cb_size == 0) {
+        return 0;
+    }
+    hl_cs_chunk chunk{};
+    chunk.cb_handle      = cb_va;  // a device VA (SRAM/DRAM CB), not a kernel handle
+    chunk.queue_index    = qid;
+    chunk.cb_size        = cb_size;
+    // the working reference (HCK test core, notes §23) sets USER_ALLOC_CB on
+    // SRAM chunks too: the flag means "cb_handle is a user-supplied device VA",
+    // not "host-mapped"
+    chunk.cs_chunk_flags = GAUDI_HL_CS_CHUNK_FLAGS_USER_ALLOC_CB;
+
+    hlthunk_cs_in  in{};
+    hlthunk_cs_out out{};
+    in.chunks_execute     = &chunk;
+    in.num_chunks_execute = 1;
+
+    if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+        return 0;
+    }
+    return out.seq;
+}
+
 uint32_t hlthunk_session::completion_dcore(uint32_t qid) {
     if (const char * v = getenv("GAUDI_SM_DCORE"); v != nullptr && v[0] != '\0') {
         const unsigned long n = strtoul(v, nullptr, 0);

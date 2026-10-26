@@ -103,6 +103,12 @@ class hlthunk_session {
     // returned seq covers the whole group. Chunks must land on one queue
     uint64_t submit_group(cb_buffer * cbs, const uint32_t * payloads, uint32_t n, uint32_t qid);
 
+    // submit a CB that already lives in *device* memory (SRAM/DRAM): the chunk
+    // carries its device VA and no USER_ALLOC_CB flag. This is the form the
+    // HCK test core uses for TPC launches on this card (oracle notes §23) and
+    // the one that completes where host-mapped user CBs do not.
+    uint64_t submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t qid);
+
     // completion DB diagnostics (sched-ARC path)
     const completion_db & completion() const { return comp_; }
 

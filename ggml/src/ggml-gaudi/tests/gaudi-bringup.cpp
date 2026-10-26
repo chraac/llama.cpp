@@ -715,6 +715,95 @@ int rung_scal_stream() {
     return consumed_ok ? 0 : 1;
 }
 
+// ⓘ sram_cb — the §23 launch form: a command buffer that lives in *device*
+// memory (SRAM), submitted by its device VA with no USER_ALLOC_CB flag. The
+// HCK test core launches TPC kernels exactly this way on a fresh driver (no FW,
+// no QMAN reset), and it completes where host-mapped user CBs hang. This rung
+// stages a 64-byte NOP CB with one bare LIN_DMA (no fence: the QMAN fence
+// counters are not initialised yet) and submits it on a TPC queue.
+int rung_sram_cb() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    if (fd < 0) {
+        printf("[SRAM FAIL] open\n");
+        return 1;
+    }
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[SRAM FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+
+    hlthunk_hw_ip_info hw{};
+    if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0 || hw.sram_size == 0) {
+        printf("[SRAM FAIL] hw_ip: no user SRAM\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint32_t qid = g_qid_override ? g_qid_override : 20u;  // dcore0/TPC0
+    printf("[SRAM INFO] sram base 0x%llx size 0x%x, qid %u\n",
+           (unsigned long long) hw.sram_base_address, hw.sram_size, qid);
+
+    cb::builder b;
+    b.nop();
+    b.align_to(64);
+    const uint32_t cb_size = (uint32_t) b.bytes().size();
+    const uint64_t sram_va = hw.sram_base_address + 0x10000;  // scratch past the base
+
+    void * stage = nullptr;
+    if (posix_memalign(&stage, 4096, cb_size) != 0 || stage == nullptr) {
+        printf("[SRAM FAIL] staging alloc\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    memset(stage, 0, cb_size);
+    memcpy(stage, b.bytes().data(), cb_size);
+
+    const uint64_t src_va = hlthunk_host_memory_map(fd, stage, 0, cb_size);
+    if (src_va == 0) {
+        printf("[SRAM FAIL] host map\n");
+        free(stage);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // bare LIN_DMA, no fence (scal's copies carry one only after FW config)
+    cb::builder                        c;
+    c.lin_dma(src_va, sram_va, cb_size, cb::barrier::none);
+    hlthunk_session::cb_buffer         ccb;
+    if (!s.alloc_cb(ccb, c.bytes().size())) {
+        printf("[SRAM FAIL] copy cb alloc\n");
+        hlthunk_memory_unmap(fd, src_va);
+        free(stage);
+        hlthunk_close(fd);
+        return 1;
+    }
+    memcpy(ccb.host, c.bytes().data(), c.bytes().size());
+    uint64_t seq    = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
+    uint32_t status = 0;
+    bool     ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &status);
+    printf("[SRAM %s] stage copy qid %u -> SRAM 0x%llx (seq %llu, status %u)\n", ok ? "PASS" : "FAIL",
+           s.copy_qid(), (unsigned long long) sram_va, (unsigned long long) seq, status);
+    s.free_cb(ccb);
+    hlthunk_memory_unmap(fd, src_va);
+    free(stage);
+
+    if (!ok) {
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // the launch form under test: the chunk names the SRAM CB, flags 0
+    seq    = s.submit_at(sram_va, cb_size, qid);
+    status = 0;
+    ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &status);
+    printf("[SRAM %s] TPC qid %u SRAM CB (seq %llu, status %u)\n", ok ? "PASS" : "FAIL", qid,
+           (unsigned long long) seq, status);
+    hlthunk_close(fd);
+    return ok ? 0 : 1;
+}
+
 // ⓗ qman_reset — §H4 M1. The driver leaves the ARC firmware unloaded, so a
 // QMAN submission has nothing to run until the cores are halted and the QMANs
 // are reset (scal's own first two init steps). This rung halts the launch
@@ -2627,7 +2716,7 @@ int rung_fw_bringup() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -2688,6 +2777,8 @@ int main(int argc, char ** argv) {
         rc = rung_arc_queue();
     } else if (rung == "scal_stream") {
         rc = rung_scal_stream();
+    } else if (rung == "sram_cb") {
+        rc = rung_sram_cb();
     } else if (rung == "qman_reset") {
         rc = rung_qman_reset();
     } else if (rung == "fw_image") {
