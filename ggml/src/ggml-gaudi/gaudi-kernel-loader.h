@@ -36,6 +36,13 @@
 
 namespace ggml::gaudi {
 
+// §27: stage the four TPC function-LUT tables from <dir>/tpc_func_lut32.bin
+// into one device arena ([func256][func128][func64][func32]) and return the
+// arena VA (0 when the artifact is missing/failed). `bases` receives the four
+// base-register VAs in tpc::build_program order (32, 64, 128, 256). Shared by
+// the launcher and the bring-up rungs.
+uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir, uint64_t bases[4]);
+
 struct loaded_kernel {
     uint64_t               device_addr = 0;  // device DRAM VA of the TPC binary
     uint32_t               size        = 0;
@@ -49,6 +56,17 @@ class kernel_loader {
     // cached upload; nullptr on any failure (logged)
     const loaded_kernel * get(const char * kernel_name);
 
+    // the TPC function-LUT tables, staged once (§27): tpc-clang lowers
+    // cross-lane reductions (v_f32_reduce_add) to lookup_1c/2c, which read
+    // tables through the four lut_func{32,64,128,256} base registers — the
+    // launch must stage real content and program the bases, or the kernel
+    // faults the device (tpc_hbw_rresp_err). tpc_func_lut32.bin is the 64 KB
+    // payload the HCK test core stages (runtime artifact from the oracle
+    // capture, regenerable; never committed). Returns the 4 base VAs
+    // (func32, func64, func128, func256) or nullptr when unavailable —
+    // kernels that never issue lookups (add_f32) don't need it.
+    const uint64_t * func_luts();
+
     size_t cache_size() const { return cache_.size(); }
     size_t upload_count() const { return uploads_; }
 
@@ -58,6 +76,8 @@ class kernel_loader {
     hlthunk_session &                  session_;
     std::map<std::string, loaded_kernel> cache_;
     size_t                             uploads_ = 0;
+    uint64_t                           lut_vas_[4] = {0, 0, 0, 0};
+    bool                               lut_tried_  = false;
 };
 
 } // namespace ggml::gaudi

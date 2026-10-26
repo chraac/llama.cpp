@@ -128,13 +128,25 @@ class hlthunk_launcher final : public launcher {
         desc.k.kernel_id     = 0;
 
         // descriptor evidence (§26 Phase A): dump the built descriptor next to
-        // the reference conventions so field-level diffs are possible in logs
-        if (getenv("GGML_GAUDI_DUMP_DESC") != nullptr) {
+        // the reference conventions so field-level diffs are possible in logs.
+        // Empty-string check: compose forwards unset knobs as "" (§16 gotcha).
+        if (const char * dump = getenv("GGML_GAUDI_DUMP_DESC"); dump != nullptr && dump[0] != '\0') {
             GGML_LOG_INFO("%s", tpc::desc_dump(desc, n_tensors, d.kernel_name).c_str());
         }
 
         cb::builder prog;
-        tpc::build_program(prog, desc, kernel->device_addr, /*lut*/ nullptr, /*pulses*/ 0,
+        // §27: kernels lowered with lookup_1c/2c (any cross-lane reduction,
+        // e.g. v_f32_reduce_add) read the four function tables through the
+        // lut_func* base registers. The HCK test core stages real LUT content
+        // and programs the bases; without that the lookup reads garbage and
+        // faults the device (tpc_hbw_rresp_err + PMMU page fault). ADD never
+        // reaches a lookup, so it passed without this.
+        const uint64_t * luts = kernels_->func_luts();
+        if (luts == nullptr && getenv("GGML_GAUDI_REQUIRE_LUTS") != nullptr) {
+            GGML_LOG_ERROR("ggml-gaudi: %s needs a TPC LUT payload (not found)\n", d.kernel_name);
+            return -1;
+        }
+        tpc::build_program(prog, desc, kernel->device_addr, luts, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);
         prog.align_to(64);
         const uint32_t cb_size = (uint32_t) prog.bytes().size();

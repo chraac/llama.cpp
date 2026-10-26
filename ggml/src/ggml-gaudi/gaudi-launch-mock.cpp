@@ -100,7 +100,9 @@ class mock_launcher : public launcher {
         }
 
         const uint32_t k = w.dims[0];
-        const uint32_t n = w.dims[1];
+        // rank trim (gaudi-ops): an N=1 weight goes out 1-D, so dims[1]==0
+        // means a single column
+        const uint32_t n = w.dims[1] == 0 ? 1u : w.dims[1];
 
         const float * px = (const float *) x.device_addr;
         const float * pw = (const float *) w.device_addr;

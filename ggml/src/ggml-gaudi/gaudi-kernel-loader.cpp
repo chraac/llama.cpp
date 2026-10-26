@@ -108,4 +108,92 @@ const loaded_kernel * kernel_loader::get(const char * kernel_name) {
     return &cache_[kernel_name];
 }
 
+// §27: the four TPC function-LUT tables. Captured from the HCK test core
+// (oracle dump of a gemv_f32 run): one arena holds all four tables end to end,
+// [func256][func128][func64][func32], with sizes 0x68000 / 0x34000 / 0x1c000 /
+// 0x1c000 bytes — i.e. 26624 entries of 16 B, 26624 of 8 B, 28672 of 4 B each
+// (the func32 region is 0x1c000 B). The test core stages tpc_func_lut32.bin
+// (64 KB, runtime-generated, regenerable) at the func32 base. Kernels with
+// cross-lane reductions (v_f32_reduce_add lowers to lookup_1c/2c) read these
+// through the lut_func* base registers — without the bases programmed the
+// lookup reads garbage and faults the device (tpc_hbw_rresp_err + PMMU page
+// fault, §27).
+namespace {
+constexpr uint64_t lut_func128_off = 0x68000;  // from func256
+constexpr uint64_t lut_func64_off  = 0x9C000;  // from func256 (0x68000 + 0x34000)
+constexpr uint64_t lut_func32_off  = 0xB8000;  // from func256 (0x9C000 + 0x1c000)
+constexpr uint64_t lut_arena_size  = 0xD4000;  // func32_off + its 0x1c000
+} // namespace
+
+std::uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir, uint64_t bases[4]) {
+    bases[0] = bases[1] = bases[2] = bases[3] = 0;
+
+    // preferred: the complete arena (all four tables), captured from the HCK
+    // test core's mapped buffers; fallback: the 64 KB func32 payload only
+    std::vector<uint8_t> full;
+    const bool           have_full = read_whole_file(dir + "/tpc_func_lut.bin", full) && full.size() >= lut_arena_size;
+
+    std::vector<uint8_t> blob;
+    if (!have_full && !read_whole_file(dir + "/tpc_func_lut32.bin", blob)) {
+        return 0;
+    }
+
+    std::vector<uint8_t> arena(lut_arena_size, 0);
+    const bool           replicate =
+        !have_full && getenv("GGML_GAUDI_LUT_REPLICATE") != nullptr;
+    auto place = [&](uint64_t off, uint64_t cap) {
+        memcpy(arena.data() + off, blob.data(), blob.size() < cap ? blob.size() : cap);
+    };
+    if (have_full) {
+        memcpy(arena.data(), full.data(), lut_arena_size);
+    } else if (replicate) {
+        place(0,               0x68000);
+        place(lut_func128_off, 0x34000);
+        place(lut_func64_off,  0x1c000);
+        place(lut_func32_off,  0x1c000);
+    } else {
+        place(lut_func32_off, 0x1c000);
+    }
+
+    const uint64_t handle = hlthunk_device_memory_alloc(session.fd(), arena.size(), 0, true, false);
+    const uint64_t va     = handle != 0 ? hlthunk_device_memory_map(session.fd(), handle, 0) : 0;
+    if (va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: LUT alloc/map failed (%zu bytes)\n", arena.size());
+        return 0;
+    }
+    if (!session.copy_h2d_direct(va, arena.data(), (uint32_t) arena.size())) {
+        GGML_LOG_ERROR("ggml-gaudi: LUT upload failed\n");
+        return 0;
+    }
+
+    // base-register VAs (func32, func64, func128, func256) — the order
+    // tpc::build_program writes them
+    bases[0] = va + lut_func32_off;
+    bases[1] = va + lut_func64_off;
+    bases[2] = va + lut_func128_off;
+    bases[3] = va;
+    GGML_LOG_INFO("ggml-gaudi: TPC function LUT arena 0x%llx (%zu B), tables 32/64/128/256 at "
+                  "0x%llx/0x%llx/0x%llx/0x%llx%s\n", (unsigned long long) va, arena.size(),
+                  (unsigned long long) bases[0], (unsigned long long) bases[1],
+                  (unsigned long long) bases[2], (unsigned long long) bases[3],
+                  replicate ? " (replicated)" : "");
+    return va;
+}
+
+const uint64_t * kernel_loader::func_luts() {
+    if (lut_tried_) {
+        return lut_vas_[0] != 0 ? lut_vas_ : nullptr;
+    }
+    lut_tried_ = true;
+
+    const char * dir = getenv("GGML_GAUDI_KERNEL_PATH");
+    if (stage_func_luts(session_, dir ? dir : "./kernels", lut_vas_) == 0) {
+        GGML_LOG_WARN("ggml-gaudi: no TPC function LUTs in %s; kernels that lower to "
+                      "lookup_1c/2c (reduce/shuffle) will fault — see h3-oracle-notes §27\n",
+                      dir ? dir : "./kernels");
+        return nullptr;
+    }
+    return lut_vas_;
+}
+
 } // namespace ggml::gaudi

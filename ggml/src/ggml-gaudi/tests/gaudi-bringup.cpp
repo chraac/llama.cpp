@@ -1337,6 +1337,13 @@ int rung_gemv_probe() {
         want = [](uint32_t, uint32_t row) { return (float) row; };
     } else if (strcmp(kernel, "gemv_kdim") == 0) {
         want = [](uint32_t kk, uint32_t) { return (float) kk; };
+    } else if (strcmp(kernel, "gemv_wsel") == 0) {
+        // single 64-lane load at {0,row}: w[k,row]=row for all k => 64*row
+        want = [](uint32_t, uint32_t row) { return (float) (64 * row); };
+    } else if (strcmp(kernel, "gemv_lddump") == 0) {
+        // lane dump: checked element-wise against the staged weight below
+    } else if (strcmp(kernel, "gemv_flat") == 0) {
+        // flat weight view: same reference math as gemv_f32
     } else if (strcmp(kernel, "gemv_f32") != 0) {
         printf("[GEMV FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", kernel);
         return 1;
@@ -1401,12 +1408,26 @@ int rung_gemv_probe() {
         return 1;
     }
 
-    // DRAM tensors in the backend layout; the CB rides in SRAM like tpc_launch
+    // DRAM tensors in the backend layout; the CB rides in SRAM like tpc_launch.
+    // GAUDI_GEMV_SRAM=1 puts every operand in SRAM instead — the memory class the
+    // HCK test core's known-good launch uses (a tile-addressing difference
+    // between the two is the last open variable, §27).
     uint64_t              k_va = 0, x_va = 0, w_va = 0, o_va = 0;
+    const bool     lddump  = strcmp(kernel, "gemv_lddump") == 0;
+    const uint64_t o_elems = lddump ? (uint64_t) n * 64 : n;
     const uint64_t        sizes[4] = { tpc.tpc_binary_size, (uint64_t) k * 4,
-                                (uint64_t) k * n * 4, (uint64_t) n * 4 };
+                                (uint64_t) k * n * 4, o_elems * 4 };
     uint64_t *            vas[4]   = { &k_va, &x_va, &w_va, &o_va };
     std::vector<uint64_t> handles;  // leaked with the process (bring-up rung)
+    const bool            sram_mode = gemv_env_u32("GAUDI_GEMV_SRAM", 0) != 0;
+    if (sram_mode) {
+        uint64_t off = 0x200000;  // leave the low SRAM region to the CB
+        for (int i = 0; i < 4; i++) {
+            off            = (off + 0xFFFF) & ~(uint64_t) 0xFFFF;
+            *vas[i]        = hw.sram_base_address + off;
+            off           += sizes[i];
+        }
+    } else {
     for (int i = 0; i < 4; i++) {
         const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
         const uint64_t v = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
@@ -1418,35 +1439,52 @@ int rung_gemv_probe() {
         handles.push_back(h);
         *vas[i] = v;
     }
+    }
     const uint64_t sram_cb = hw.sram_base_address + 0x100000;
     printf("[GEMV INFO] kernel %s (%u B .text) K=%u N=%u: x 0x%llx w 0x%llx o 0x%llx\n", kernel,
            tpc.tpc_binary_size, k, n, (unsigned long long) x_va, (unsigned long long) w_va,
            (unsigned long long) o_va);
 
-    // x = 1, w[k,row] = row ({K,N} FCD-first) ⇒ gemv_f32 reference K*row
-    std::vector<float> x(k, 1.0f), w((size_t) k * n), out(n, -12345.0f);
+    // x = 1, w[k,row] = row ({K,N} FCD-first) — or, with GAUDI_GEMV_WMODE=2,
+    // w[k,row] = 1000*(k+1) + row so any addressing error decodes from the sum
+    const bool w_unique = gemv_env_u32("GAUDI_GEMV_WMODE", 0) == 2;
+    std::vector<float> x(k, 1.0f), w((size_t) k * n), out((size_t) o_elems, -12345.0f);
     for (uint32_t row = 0; row < n; row++) {
         for (uint32_t kk = 0; kk < k; kk++) {
-            w[(size_t) kk * n + row] = (float) row;
+            // FCD-first: k is the fastest dimension — element (k,row) is at
+            // flat row*K + k (the layout the {K,N} descriptor declares)
+            w[(size_t) row * k + kk] = w_unique ? (float) (1000 * (kk + 1) + row) : (float) row;
         }
+    }
+    if (w_unique) {
+        want = [](uint32_t kk, uint32_t row) {
+            return (float) (1000 * (kk * (kk + 1) / 2) + kk * row);
+        };
     }
 
     // descriptors mirror gaudi-ops: activation {K}, weight {K,N} with the
-    // backend's trailing-degenerate trim (N=1 goes out as 1-D — the H1 A/B),
-    // output {N}; index space dim0 = N work items
+    // backend's logical-rank trim (N=1 goes out 1-D — the H1 A/B), output {N};
+    // index space dim0 = N work items
     tpc::desc d = {};
     d.tensors[0] = tpc::make_tensor_1d(x_va, k, 4);
     {
         uint32_t w_dims[5] = {k, n, 0, 0, 0};
-        for (int i = 4; i > 0; i--) {
-            if (w_dims[i] != 1) {
-                break;
+        int      rank      = 1;
+        for (int i = 1; i < 5; i++) {
+            if (w_dims[i] > 1) {
+                rank = i + 1;
             }
+        }
+        for (int i = rank; i < 5; i++) {
             w_dims[i] = 0;
         }
-        d.tensors[1] = tpc::make_tensor(w_va, w_dims, 4);
+        if (strcmp(kernel, "gemv_flat") == 0) {
+            d.tensors[1] = tpc::make_tensor_1d(w_va, (uint64_t) k * n, 4);
+        } else {
+            d.tensors[1] = tpc::make_tensor(w_va, w_dims, 4);
+        }
     }
-    d.tensors[2] = tpc::make_tensor_1d(o_va, n, 4);
+    d.tensors[2] = tpc::make_tensor_1d(o_va, o_elems, 4);
     d.so.message       = 0x80000001u;
     d.so.addr          = 0xFC1006D8u;
     d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
@@ -1454,10 +1492,64 @@ int rung_gemv_probe() {
     d.k.tid[0][1]      = n;  // one work item per output row
     d.k.kernel_config  = tpc::default_kernel_config(0);
     d.k.kernel_id      = 0;
+
+    // GAUDI_GEMV_REFDESC=1 — adopt every convention the HCK test core's
+    // known-good descriptor uses (§27 capture): a declared rank of at least 2,
+    // dims beyond the rank are (size 1, stride 0), every tid dim is (0,1),
+    // kernel_config 0x01060883 (small_vlm + 32 SRFs) and kernel_id 0xab.
+    if (getenv("GAUDI_GEMV_REFDESC") != nullptr) {
+        auto refify = [](tpc::tensor_desc t) {
+            uint32_t rank = 0;
+            for (int i = 0; i < 5; i++) {
+                if ((t.config >> (8 + i)) & 1u) {
+                    rank = (uint32_t) i + 1;
+                }
+            }
+            if (rank < 2) {  // the test core declares a least a 2-D tensor
+                t.dim[1][0] = 1;
+                t.dim[1][1] = rank == 1 ? t.dim[0][0] : 0;
+                rank        = 2;
+                t.config    = (t.config & ~(0x1Fu << 8)) | (0x3u << 8) | (1u << 16);
+            }
+            for (uint32_t i = rank; i < 5; i++) {
+                t.dim[i][0] = 1;
+                t.dim[i][1] = 0;
+            }
+            return t;
+        };
+        for (int i = 0; i < 3; i++) {
+            d.tensors[i] = refify(d.tensors[i]);
+        }
+        for (int i = 1; i < 5; i++) {
+            d.k.tid[i][0] = 0;
+            d.k.tid[i][1] = 1;
+        }
+        d.k.kernel_config = 0x01060883u;
+        d.k.kernel_id     = 0xABu;
+    }
+    // GAUDI_GEMV_TID_HALF=1: the reference descriptor's tid0 is n/2 for f32
+    // (K128N4 capture: tid0=2 with n=4) — VLM packs two points per work item
+    if (getenv("GAUDI_GEMV_TID_HALF") != nullptr) {
+        d.k.tid[0][1] = (n + 1) / 2;
+    }
     printf("%s", tpc::desc_dump(d, 3, kernel).c_str());
 
     cb::builder p;
-    tpc::build_program(p, d, k_va, /*lut*/ nullptr, /*pulses*/ 0, /*exec_eb*/ true);
+    // §27: reduction kernels read the TPC function tables — stage them if the
+    // artifact sits next to the kernel ELF (same layout as the launcher)
+    uint64_t          lut_vas[4] = {0, 0, 0, 0};
+    const std::string kdir       = [&] {
+        std::string d = path;
+        const auto  slash = d.find_last_of('/');
+        return slash == std::string::npos ? std::string(".") : d.substr(0, slash);
+    }();
+    if (stage_func_luts(s, kdir, lut_vas) == 0 && getenv("GGML_GAUDI_REQUIRE_LUTS") != nullptr) {
+        printf("[GEMV FAIL] no TPC LUT artifact in %s\n", kdir.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    tpc::build_program(p, d, k_va, lut_vas[0] != 0 ? lut_vas : nullptr, /*pulses*/ 0,
+                       /*exec_eb*/ true);
     p.align_to(64);
     const uint32_t cb_size = (uint32_t) p.bytes().size();
     if (g_dump) {
@@ -1467,26 +1559,86 @@ int rung_gemv_probe() {
     if (!(sram_write(fd, s, k_va, tpc.tpc_binary, tpc.tpc_binary_size, "kernel") &&
           sram_write(fd, s, x_va, x.data(), x.size() * sizeof(float), "x") &&
           sram_write(fd, s, w_va, w.data(), w.size() * sizeof(float), "w") &&
-          sram_write(fd, s, o_va, out.data(), out.size() * sizeof(float), "out") &&
-          sram_write(fd, s, sram_cb, p.bytes().data(), cb_size, "cb"))) {
+          sram_write(fd, s, o_va, out.data(), out.size() * sizeof(float), "out"))) {
         printf("[GEMV FAIL] staging\n");
         hlthunk_close(fd);
         return 1;
     }
 
-    const uint32_t qid = g_qid_override ? g_qid_override : 20u;  // dcore0/TPC0
-    const uint64_t seq = s.submit_at(sram_cb, cb_size, qid);
-    uint32_t       st  = 0;
-    const bool     ok  = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
-    printf("[GEMV %s] launch qid %u (seq %llu, status %u)\n", ok ? "PASS" : "FAIL", qid,
-           (unsigned long long) seq, st);
+    {
+        // staging sanity: read back the first and a middle weight element
+        std::vector<float> wchk(2, -1.0f);
+        if (!sram_read(fd, s, w_va, wchk.data(), 1 * sizeof(float)) ||
+            !sram_read(fd, s, w_va + (uint64_t) (k * n / 2) * 4, wchk.data() + 1, sizeof(float))) {
+            printf("[GEMV FAIL] weight readback\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+        printf("[GEMV INFO] staged w[0]=%.1f w[mid]=%.1f (first=%.1f mid=%.1f)\n", wchk[0], wchk[1],
+               w[0], w[(size_t) k * n / 2]);
+    }
+
+    // GAUDI_GEMV_SPLIT=<n> partitions dim0 over n TPCs of dcore0 the way the
+    // HCK test core does (DivideIndexSpace: one launch per TPC, each with
+    // tid0 = rows/n and tid_base = its slice start; captured K128N4 used 2).
+    const uint32_t parts = gemv_env_u32("GAUDI_GEMV_SPLIT", 1);
+    bool           ok    = true;
+    for (uint32_t part = 0; part < parts && ok; part++) {
+        const uint32_t rows  = (n + parts - 1) / parts;
+        const uint32_t base  = part * rows;
+        const uint32_t size  = base + rows > n ? n - base : rows;
+        if (size == 0) {
+            continue;
+        }
+        d.k.tid[0][0] = base;
+        d.k.tid[0][1] = size;
+
+        cb::builder pp;
+        tpc::build_program(pp, d, k_va, lut_vas[0] != 0 ? lut_vas : nullptr,
+                           gemv_env_u32("GAUDI_GEMV_PULSES", 0), /*exec_eb*/ true);
+        pp.align_to(64);
+        const uint32_t cb_sz = (uint32_t) pp.bytes().size();
+        const uint64_t slot  = sram_cb + (uint64_t) part * 0x2000;
+        if (!sram_write(fd, s, slot, pp.bytes().data(), cb_sz, "cb")) {
+            ok = false;
+            break;
+        }
+        const uint32_t q = (g_qid_override ? g_qid_override : 20u) + part * 4u;  // TPC0,1,2,...
+        const uint64_t seq = s.submit_at(slot, cb_sz, q);
+        uint32_t       st  = 0;
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        printf("[GEMV %s] launch qid %u tid0=(%u,%u) (seq %llu, status %u)\n", ok ? "PASS" : "FAIL", q,
+               base, size, (unsigned long long) seq, st);
+    }
+    (void) cb_size;
     if (!ok) {
         hlthunk_close(fd);
         return 1;
     }
 
     usleep((useconds_t) gemv_env_u32("GAUDI_GEMV_SLEEP", 100) * 1000);
-    std::vector<float> got(n, 0.0f);
+    if (lddump) {
+        std::vector<float> lanes((size_t) o_elems, 0.0f);
+        if (!sram_read(fd, s, o_va, lanes.data(), lanes.size() * sizeof(float))) {
+            printf("[GEMV FAIL] lane readback\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+        for (uint32_t row = 0; row < n && row < 2; row++) {
+            printf("[GEMV INFO] row %u lanes:", row);
+            for (int j = 0; j < 16; j++) {
+                printf(" %g", lanes[(size_t) row * 64 + j]);
+            }
+            printf("  | weight elements:");
+            for (int j = 0; j < 16; j++) {
+                printf(" %g", w[(size_t) row * k + j]);
+            }
+            printf("\n");
+        }
+        hlthunk_close(fd);
+        return 0;
+    }
+    std::vector<float> got((size_t) o_elems, 0.0f);
     if (!sram_read(fd, s, o_va, got.data(), got.size() * sizeof(float))) {
         printf("[GEMV FAIL] readback\n");
         hlthunk_close(fd);

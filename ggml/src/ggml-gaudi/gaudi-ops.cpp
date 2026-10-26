@@ -43,14 +43,24 @@ static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view(const ggml_tensor * t) {
     }
 
     // Trim trailing degenerate dims: the descriptor's valid-dim mask / last_dim
-    // must describe the tensor's *rank*, like the test core's TensorDesc2
-    // (DIM = the tensor's dim count). A {K, N, 1, 1} weight must go out as a
-    // 2-D descriptor, not a 4-D one — the AGU index math differs.
-    for (int i = GAUDI_MAX_DIMS - 1; i > 0; i--) {
-        if (v.dims[i] != 1) {
-            break;
+    // must describe the tensor's *logical rank*, like the test core's TensorDesc2
+    // and the simulator (a {K,N} weight goes out 2-D — mask 0b11). The rank is
+    // the highest dim with extent > 1; dim0 always stays declared (a {1} tensor
+    // is 1-D size-1, not 0-D); dims of 1 *inside* the rank are real (broadcast).
+    // Card evidence (§26): the old "trailing == 1" walk broke at ggml's unset
+    // dims[4] (0), so {K,N,1,1} went out as a 4-D descriptor (cfg 0x00030f02)
+    // and GEMV computed garbage — ADD survived only because its flat view sets
+    // dims[0] and zeroes the rest.
+    {
+        int rank = 1;
+        for (int i = 1; i < GAUDI_MAX_DIMS; i++) {
+            if (v.dims[i] > 1) {
+                rank = i + 1;
+            }
         }
-        v.dims[i] = 0;
+        for (int i = rank; i < GAUDI_MAX_DIMS; i++) {
+            v.dims[i] = 0;
+        }
     }
 
     return v;
