@@ -15,7 +15,7 @@ find_package(Threads REQUIRED)
 set(HABANATOOLS_INCLUDE /usr/lib/habanatools/include)
 
 # every kernel cross-compiles to a TPC ELF (+ disasm). gemv_row/gemv_kdim are
-# silicon probes (§26 Phase B): same 3-tensor launch form as gemv_f32, loaded
+# silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
 # loop below.
 foreach(k add_f32 gemv_f32 gemv_bf16 gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump)

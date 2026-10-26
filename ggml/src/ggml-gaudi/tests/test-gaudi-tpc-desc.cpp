@@ -21,7 +21,7 @@
  */
 
 // test-gaudi-tpc-desc.cpp — golden bytes for the Gaudi2TpcDesc the launcher
-// builds (§26 Phase A). This is the diff target for GGML_GAUDI_DUMP_DESC
+// builds (§27.1). This is the diff target for GGML_GAUDI_DUMP_DESC
 // output and for any make_tensor change: field expectations follow the
 // captured reference (§24.1) — strides in *elements*, dense over declared
 // dims, trailing dims 0/0, valid_dim_mask = declared rank, dims/tid as

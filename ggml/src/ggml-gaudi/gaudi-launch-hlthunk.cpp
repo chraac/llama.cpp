@@ -127,7 +127,7 @@ class hlthunk_launcher final : public launcher {
         desc.k.kernel_config = tpc::default_kernel_config(0);
         desc.k.kernel_id     = 0;
 
-        // descriptor evidence (§26 Phase A): dump the built descriptor next to
+        // descriptor evidence (§27.1): dump the built descriptor next to
         // the reference conventions so field-level diffs are possible in logs.
         // Empty-string check: compose forwards unset knobs as "" (§16 gotcha).
         if (const char * dump = getenv("GGML_GAUDI_DUMP_DESC"); dump != nullptr && dump[0] != '\0') {

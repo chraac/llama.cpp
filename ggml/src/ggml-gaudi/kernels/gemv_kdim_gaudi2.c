@@ -1,5 +1,5 @@
 // gemv_kdim_gaudi2.c — H3 probe: what does the kernel believe the weight's
-// dim-0 extent is on silicon? (h3-oracle-notes §26, hypothesis 3)
+// dim-0 extent is on silicon? (h3-oracle-notes §27.1, H3 — ruled out)
 //
 // gemv_f32 reads K from get_dim_size(weight, 0) — the VLM tensor-geometry
 // query. This kernel writes that value to every output row so the host can

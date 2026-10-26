@@ -61,7 +61,7 @@ if (GGML_GAUDI_TESTS)
     target_link_libraries(test-gaudi-cb PRIVATE GTest::gtest_main)
     # run directly by the builder scripts (tests/ ctest wiring is for LLAMA_BUILD_TESTS)
 
-    # H4 §26: golden bytes for the Gaudi2TpcDesc the launcher builds — the
+    # H4 §27: golden bytes for the Gaudi2TpcDesc the launcher builds — the
     # diff target for GGML_GAUDI_DUMP_DESC / make_tensor changes. Header-only.
     add_executable(test-gaudi-tpc-desc tests/test-gaudi-tpc-desc.cpp)
     target_include_directories(test-gaudi-tpc-desc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

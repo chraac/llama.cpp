@@ -1,5 +1,5 @@
 // gemv_row_gaudi2.c — H2 probe: is v_f32_st_tnsr_partial writing the element
-// the host thinks it is on silicon? (h3-oracle-notes §26, hypothesis 2)
+// the host thinks it is on silicon? (h3-oracle-notes §27.1, H2 — ruled out)
 //
 // Same tensor signature, index space and output-store form as gemv_f32, but no
 // loads and no math: every work item stores its own row index. In the

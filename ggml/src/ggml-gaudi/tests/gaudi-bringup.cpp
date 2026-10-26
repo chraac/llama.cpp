@@ -1295,7 +1295,7 @@ int rung_tpc_launch() {
     return bad == 0 ? 0 : 1;
 }
 
-// ⓛ gemv_probe — the GEMV descriptor/index-space fast loop (notes §26 Phases
+// ⓛ gemv_probe — the GEMV descriptor/index-space fast loop (notes §27
 // A/B).
 //
 // The backend's MUL_MAT GEMV launch form with deterministic data and no
