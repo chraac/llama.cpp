@@ -116,9 +116,17 @@ constexpr uint32_t gaudi2_queue_to_arc_cpu(uint32_t qid) {
     }
     if (qid >= GAUDI2_QID_DCORE1_TPC_0_0 && qid < GAUDI2_QID_DCORE1_TPC_0_0 + GAUDI2_PQ_PER_QMAN * GAUDI2_TPC_PER_DCORE) {
         const uint32_t rel = qid - GAUDI2_QID_DCORE1_TPC_0_0;
-        // dcore1 TPCs -> ARC12..ARC17; dcore2/3 rows exist in the vendor table
-        // but this backend never submits there (first-enabled-TPC launch qid)
+        // dcore1 TPCs -> ARC12..ARC17
         return CPU_ID_TPC_QMAN_ARC0 + GAUDI2_TPC_PER_DCORE + rel / GAUDI2_PQ_PER_QMAN;
+    }
+    // dcore2 (qid 96) and dcore3 (qid 132) TPC blocks -> ARC18..23 and ARC24..29
+    if (qid >= GAUDI2_QID_DCORE2_TPC_0_0 && qid < GAUDI2_QID_DCORE2_TPC_0_0 + GAUDI2_PQ_PER_QMAN * GAUDI2_TPC_PER_DCORE) {
+        return CPU_ID_TPC_QMAN_ARC0 + 2 * GAUDI2_TPC_PER_DCORE +
+               (qid - GAUDI2_QID_DCORE2_TPC_0_0) / GAUDI2_PQ_PER_QMAN;
+    }
+    if (qid >= GAUDI2_QID_DCORE3_TPC_0_0 && qid < GAUDI2_QID_DCORE3_TPC_0_0 + GAUDI2_PQ_PER_QMAN * GAUDI2_TPC_PER_DCORE) {
+        return CPU_ID_TPC_QMAN_ARC0 + 3 * GAUDI2_TPC_PER_DCORE +
+               (qid - GAUDI2_QID_DCORE3_TPC_0_0) / GAUDI2_PQ_PER_QMAN;
     }
     return GAUDI2_ARC_CPU_INVALID;
 }

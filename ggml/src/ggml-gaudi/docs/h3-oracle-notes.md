@@ -1053,3 +1053,43 @@ Next probes, in order:
    configureMonitors) using the completion-group model, on the SM the engine
    configs actually name — this is M4's `configSchedulers`/`configureSMs` half,
    and it is now the direct prerequisite for any engine heartbeat.
+
+### 17.2 SM addressing pinned down; a single CQ is not enough (same day)
+
+The CQ probe is now parameterised (`GAUDI_CQ_DCORE`, `GAUDI_CQ_QID`) so the two
+axes — which SM global block, which QMAN submits — can be separated. Results:
+
+| SM block | submitting QMAN | result |
+|---|---|---|
+| dcore0 `0x1000007FFC11E000` | qid 0 (PDMA0) | **never retires**, PCIE decode error |
+| dcore0 `0x1000007FFC11E000` | qid 20 (dcore0/tpc0) | **never retires**, PCIE decode error |
+| dcore1 `0x1000007FFC31E000` | qid 60 (dcore1/tpc0) | **completes (status 0)** |
+| dcore3 `0x1000007FFC71E000` | qid 132 (dcore3/tpc0) | **completes (status 0)** |
+
+So message writes to a sync-manager global block work fine — from a QMAN of the
+*same dcore*. dcore0's SM global block is simply not decodable (scal never
+touches it either, §17.1), and the engines' own configs name **sm index 3**
+(`cmpt_csg_sob_id_base` 0x6400, `mon_start_id` 0x1828) — i.e. dcore3's SM.
+
+Configuring CQ 0 on **dcore3's** SM (from qid 132, completes cleanly) and then
+running TPC0 still ends the same way: `PCIE_ADDR_DEC_ERR` within ~5 ms of RUN,
+before `eng_type`. One CQ is not the missing piece — the engine FW's pre-init
+wants the rest of scal's init, i.e. the completion-group model
+(`configureCQs` for every group + `configureMonitors` + the scheduler that owns
+those streams). That is M4's `configSchedulers`/`configureSMs` half, and it is
+now clearly the only path to an engine heartbeat.
+
+Two side effects worth keeping:
+
+- **qid -> ARC mapping fixed.** The dcore blocks after dcore0 are 24 qids wide,
+  not 40: dcore2's TPC block starts at **96** and dcore3's at **132**
+  (dcore1's at 60 happens to equal `20 + 40`). `gaudi2_tpc_qid()` now uses a
+  per-dcore start table and `gaudi2_queue_to_arc_cpu()` covers dcore2/3
+  (ARC18-23 / ARC24-29). Before this, qid 132 mapped to cpu 255, which the
+  driver rejected with "Invalid engine id 255 (max 68)".
+- **Recovery:** that invalid-id call plus the following decode error pushed the
+  driver into "Consecutive fatal errors, stopping hard reset / Device is NOT
+  usable", i.e. it stopped retrying on its own. `echo 1 | sudo tee
+  /sys/class/accel/accel0/device/hard_reset` *did* recover it (FW reload, ~60 s
+  until hl-smi shows a temperature again) — worth trying before reaching for a
+  reboot.

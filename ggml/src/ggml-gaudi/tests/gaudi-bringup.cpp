@@ -1182,9 +1182,19 @@ int rung_fw_config_eng() {
     // dcore1's SM), so this rides qid 20 rather than the target's own qid —
     // from qid 0 (PDMA, a global QMAN) the same program never retired.
     {
-        const uint32_t        sm_qid  = 20;  // dcore0/tpc0
+        // Which SM global block and which QMAN submits it are both knobs: the
+        // capture only ever shows scal writing dcore1-3's SM globals, and always
+        // from a QMAN of the same dcore, so the two axes have to be separated.
+        uint32_t cq_dcore = 0;
+        uint32_t sm_qid   = 20;  // dcore0/tpc0
+        if (const char * d = getenv("GAUDI_CQ_DCORE"); d != nullptr && d[0] != '\0') {
+            cq_dcore = (uint32_t) strtoul(d, nullptr, 0);
+        }
+        if (const char * q = getenv("GAUDI_CQ_QID"); q != nullptr && q[0] != '\0') {
+            sm_qid = (uint32_t) strtoul(q, nullptr, 0);
+        }
         const uint64_t        ctr_va  = pool.device_va + (uint64_t) 46 * HBM_SLOT_BYTES;
-        const bringup_program cq_prog = scal_init_build_cq_program(0 /*dcore*/, 0 /*cq*/, ctr_va);
+        const bringup_program cq_prog = scal_init_build_cq_program(cq_dcore, 0 /*cq*/, ctr_va);
         hlthunk_session::cb_buffer cb;
         if (!bringup_reset_qman(s, sm_qid, "FWC-CQ") || cq_prog.size == 0 ||
             !s.alloc_cb(cb, cq_prog.size)) {
@@ -1197,8 +1207,8 @@ int rung_fw_config_eng() {
         const uint64_t seq    = s.submit(cb, cq_prog.size, sm_qid);
         uint32_t       status = 0xFFFF;
         const bool     ok     = seq != 0 && s.wait(seq, g_timeout_us, &status);
-        printf("[FWC %s] cq0 -> counter 0x%llx (%u B program on qid %u) %s (status %u)\n",
-               ok ? "INFO" : "FAIL", (unsigned long long) ctr_va, cq_prog.size, sm_qid,
+        printf("[FWC %s] cq0 (sm dcore %u, qid %u) -> counter 0x%llx (%u B) %s (status %u)\n",
+               ok ? "INFO" : "FAIL", cq_dcore, sm_qid, (unsigned long long) ctr_va, cq_prog.size,
                ok ? "completed" : "did NOT complete", status);
         s.free_cb(cb);
         if (!ok) {
