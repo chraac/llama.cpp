@@ -255,6 +255,20 @@ constexpr uint32_t AUX_SP0_LOCAL_MASK = 0x07FFFFFFu;
 // attribute of the KMD's host-mapping aperture, not a per-core constant.
 constexpr uint64_t AUX_PCI_REGION_DEFAULT = 0xFFF0780090000000ull;
 
+// The AUX "PCI" region is programmed as (va >> 32) in the MSB register and the
+// top nibble of the low word in the LSB register, so the value the FW sees is
+// the 4-bit-nibble-aligned aperture containing `va`. Point it at a VA the
+// driver handed *this process* (scal's captured constant is its own aperture;
+// using it would send every FW host access to memory we never mapped).
+inline constexpr uint64_t scal_init_host_aperture(uint64_t device_va) {
+    return (device_va & ~0xFFFFFFFFull) | (device_va & 0xF0000000ull);
+}
+
+// Map a tiny host buffer (kept for the process lifetime) and return the
+// aperture containing it — the value to put in a config program's PCI region.
+// Cached: the driver's host aperture is per process, not per mapping.
+bool scal_init_host_aperture_for(int fd, uint64_t * aperture, std::string * err = nullptr);
+
 // QMAN registers in the ARC DCCM window
 inline constexpr uint32_t qman_msg_base2_lo(uint32_t cp) { return 0xA240 + 4 * cp; }
 inline constexpr uint32_t qman_msg_base2_hi(uint32_t cp) { return 0xA254 + 4 * cp; }

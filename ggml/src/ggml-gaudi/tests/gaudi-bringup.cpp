@@ -1231,6 +1231,14 @@ int rung_fw_config_eng() {
     cc.hbm_offset    = core * HBM_SLOT_BYTES;
     cc.qman_dccm     = QMAN_LOCAL_ADDRESS;  // co-located QMAN
     cc.local         = true;
+    uint64_t host_aperture = 0;
+    if (!scal_init_host_aperture_for(fd, &host_aperture, &err)) {
+        printf("[FWC FAIL] %s\n", err.c_str());
+        scal_init_release_hbm(fd, pool);
+        hlthunk_close(fd);
+        return 1;
+    }
+    cc.pci_region_va = host_aperture;  // our host aperture, not scal's
     if (const char * st = getenv("GAUDI_SCAL_CFG_STAGES"); st != nullptr && st[0] != '\0') {
         // bisect knob; compose forwards the var even when unset, so an empty
         // value must not mean "no stages at all" (strtoul("") == 0)
@@ -2136,6 +2144,19 @@ int rung_fw_bringup() {
         printf("[FWB-CTX PASS] scheduler DCCM+AUX, SM OBJS/GLBL mapped (scal's set)\n");
     }
 
+    // The config programs' PCI region tells the FW where *our* host memory
+    // lives. scal's captured constant is its own aperture; using it sends the
+    // FW's host accesses to memory this process never mapped (PCIE decode
+    // error / PMMU fault on va 0 at pre-init).
+    uint64_t host_aperture = 0;
+    if (!scal_init_host_aperture_for(fd, &host_aperture, &err)) {
+        printf("[FWB-CTX FAIL] %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    printf("[FWB-CTX INFO] host aperture 0x%llx (config PCI region)\n",
+           (unsigned long long) host_aperture);
+
     // 1. halt every core this invocation touches + reset its QMAN
     if ((steps & STEP_HALT) != 0) {
         bool ok = true;
@@ -2335,6 +2356,7 @@ int rung_fw_bringup() {
             cc.local       = t.local;  // MME slaves program through the local aperture
             cc.qman_dccm   = t.local ? QMAN_LOCAL_ADDRESS
                                      : scal_init_dccm_block(gaudi2_queue_to_arc_cpu(t.qid));
+            cc.pci_region_va = host_aperture;  // our host aperture, not scal's
             cc.stages      = CFG_STAGE_ALL;
 
             // a captured program is replayed verbatim with our pool/SP values;
@@ -2530,6 +2552,7 @@ int rung_fw_bringup() {
         cc.hbm_offset  = eng->core * HBM_SLOT_BYTES;
         cc.qman_dccm   = scal_init_dccm_block(gaudi2_queue_to_arc_cpu(eng->qid));
         cc.local       = true;
+        cc.pci_region_va = host_aperture;  // our host aperture, not scal's
         cc.stages      = CFG_STAGE_ALL;
         const bringup_program prog = scal_init_build_config_program(cc);
         if (rc == 0 && !submit_program(s, prog, eng->qid, "FWB-ENG", true)) {

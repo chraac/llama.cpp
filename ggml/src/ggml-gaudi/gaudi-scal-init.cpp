@@ -684,6 +684,26 @@ bool scal_init_load_dccm_mme_direct(int fd, uint32_t core_id, const fw_image & i
     return ok;  // the mappings stay (they are part of the context scal maps)
 }
 
+bool scal_init_host_aperture_for(int fd, uint64_t * aperture, std::string * err) {
+    static uint8_t  buf[4096] __attribute__((aligned(4096)));
+    static uint64_t cached;
+    if (aperture == nullptr) {
+        return false;
+    }
+    if (cached == 0) {
+        const uint64_t va = hlthunk_host_memory_map(fd, buf, 0, sizeof(buf));
+        if (va == 0) {
+            if (err != nullptr) {
+                *err = "host aperture: host_memory_map failed";
+            }
+            return false;
+        }
+        cached = scal_init_host_aperture(va);  // stays mapped for the process
+    }
+    *aperture = cached;
+    return true;
+}
+
 bool scal_init_alloc_hbm_pool(int fd, hbm_pool & pool, std::string * err) {
     const uint32_t size = HBM_POOL_SLOTS * HBM_SLOT_BYTES;  // 8 * 256 KB = 2 MB
 
