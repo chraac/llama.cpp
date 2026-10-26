@@ -106,6 +106,9 @@ class HlthunkLauncherTest : public ::testing::Test {
 stub_journal_api HlthunkLauncherTest::journal = {};
 
 TEST_F(HlthunkLauncherTest, LaunchSequenceJournaledAndUploadHappensOnce) {
+    // single-CTA form: one CB per launch(), which the journal contract below
+    // asserts. Partitioning is covered by PartitionedLaunchUsesOneCbPerTpc.
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
 
@@ -178,6 +181,45 @@ TEST_F(HlthunkLauncherTest, UnknownKernelFailsCleanly) {
     d.n_inputs       = 1;
     d.n_outputs      = 1;
     EXPECT_EQ(l->launch(d), -1);
+}
+
+// §27.5: the index space is split across dcore0's TPCs the way the HCK test
+// core does it (one CB per TPC, tid_base = slice start). The stub's device has
+// no partition cap, so GGML_GAUDI_TPC_PARTS is the deterministic input here.
+TEST_F(HlthunkLauncherTest, PartitionedLaunchUsesOneCbPerTpc) {
+    setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    gaudi_launch_desc d = {};
+    d.kernel_name        = "ggml_add_f32";
+    d.index_space[0]     = 8;  // 8 work items -> 2 partitions of 4
+    d.n_inputs           = 2;
+    d.n_outputs          = 1;
+    for (int i = 0; i < 3; i++) {
+        d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+        d.tensors[i].dims[0]      = 512;
+        d.tensors[i].element_size = 4;
+    }
+
+    ASSERT_EQ(l->launch(d), 0);
+
+    // count the launch CBs and their queues: dcore0 TPC0/TPC1 = qid 20/24
+    uint32_t launches = 0;
+    uint32_t q20 = 0, q24 = 0;
+    for (uint32_t i = 0; i < journal.count(); i++) {
+        const ggml_gaudi_stub_journal_entry * e = journal.get(i);
+        ASSERT_NE(e, nullptr);
+        if (count_opcodes(e, PACKET_WREG_BULK) == 1) {
+            launches++;
+            q20 += e->qid == 20;
+            q24 += e->qid == 24;
+        }
+    }
+    EXPECT_EQ(launches, 2u) << "one CB per TPC partition";
+    EXPECT_EQ(q20, 1u) << "partition 0 runs on TPC0 (qid 20)";
+    EXPECT_EQ(q24, 1u) << "partition 1 runs on TPC1 (qid 24)";
+    unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 } // namespace

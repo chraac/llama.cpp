@@ -146,12 +146,24 @@ std::uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir
     };
     if (have_full) {
         memcpy(arena.data(), full.data(), lut_arena_size);
-    } else if (replicate) {
-        place(0,               0x68000);
-        place(lut_func128_off, 0x34000);
-        place(lut_func64_off,  0x1c000);
-        place(lut_func32_off,  0x1c000);
     } else {
+        // partial staging is a probe path, not a correct launch: the f32
+        // reduction pattern lives outside the 64 KB func32 payload, so a
+        // reduce would silently sum the wrong lane count. Refuse unless the
+        // operator explicitly asks for the probe form.
+        if (getenv("GGML_GAUDI_LUT_PARTIAL") == nullptr && !replicate) {
+            GGML_LOG_ERROR("ggml-gaudi: only the 64 KB func32 LUT payload is present; "
+                           "reduction kernels need the full arena (tpc_func_lut.bin). "
+                           "Set GGML_GAUDI_LUT_PARTIAL=1 to stage it anyway (probe only)\n");
+            return 0;
+        }
+        GGML_LOG_WARN("ggml-gaudi: partial LUT arena (64 KB func32 only) — reduction "
+                      "kernels will compute wrong sums; use tpc_func_lut.bin\n");
+        if (replicate) {
+            place(0,               0x68000);
+            place(lut_func128_off, 0x34000);
+            place(lut_func64_off,  0x1c000);
+        }
         place(lut_func32_off, 0x1c000);
     }
 

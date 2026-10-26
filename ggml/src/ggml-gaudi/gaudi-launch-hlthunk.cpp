@@ -146,24 +146,79 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: %s needs a TPC LUT payload (not found)\n", d.kernel_name);
             return -1;
         }
-        tpc::build_program(prog, desc, kernel->device_addr, luts, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true);
-        prog.align_to(64);
-        const uint32_t cb_size = (uint32_t) prog.bytes().size();
 
         if (!ensure_sram_cb()) {
             return -1;
         }
-        if (!session_->copy_h2d_direct(sram_cb_va_, prog.bytes().data(), cb_size)) {
-            GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed\n", d.kernel_name);
-            return -1;
+
+        // ---- dim0 partitioning across dcore0's TPCs (§27.5) ----
+        // The HCK test core divides the index space like this (DivideIndexSpace:
+        // one CB per TPC, tid0 = rows/n, tid_base = the slice start), and both
+        // our kernels honour get_index_space_offset()/size(). Submitting to
+        // several TPCs concurrently is what turns a single-TPC GEMV into a
+        // bandwidth-bound one. GGML_GAUDI_TPC_PARTS=1 restores single-CTA.
+        const uint32_t items = d.index_space[0];
+        uint32_t       parts = 1;
+        if (const char * v = getenv("GGML_GAUDI_TPC_PARTS"); v != nullptr && v[0] != '\0') {
+            parts = (uint32_t) strtoul(v, nullptr, 0);
+        } else {
+            parts = sram_parts_;  // dcore0 TPC count, clamped by the work size
+        }
+        if (parts > sram_parts_) {
+            parts = sram_parts_;
+        }
+        if (parts > items) {
+            parts = items;
+        }
+        if (parts == 0) {
+            parts = 1;
+        }
+        const uint32_t rows_per = (items + parts - 1) / parts;
+
+        std::vector<uint32_t> cb_sizes(parts, 0);
+        std::vector<uint64_t> seqs(parts, 0);
+        for (uint32_t part = 0; part < parts; part++) {
+            tpc::desc pd  = desc;
+            pd.k.tid[0][0] = part * rows_per;
+            pd.k.tid[0][1] = part * rows_per >= items ? 0
+                                                     : std::min(rows_per, items - part * rows_per);
+            if (pd.k.tid[0][1] == 0) {
+                continue;
+            }
+            cb::builder prog;
+            tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
+                               /*exec_eng_barrier*/ true);
+            prog.align_to(64);
+            const uint32_t cb_size = (uint32_t) prog.bytes().size();
+            const uint64_t slot    = sram_cb_va_ + (uint64_t) part * 0x2000;
+            if (!session_->copy_h2d_direct(slot, prog.bytes().data(), cb_size)) {
+                GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed (part %u)\n", d.kernel_name, part);
+                return -1;
+            }
+            cb_sizes[part] = cb_size;
         }
 
-        const uint64_t seq = session_->submit_at(sram_cb_va_, cb_size, session_->launch_qid());
-        const bool     ok  = seq != 0 && session_->wait(seq, hlthunk_session::default_timeout_us);
+        // submit all first, then wait — waiting per part would serialize the TPCs
+        bool ok = true;
+        for (uint32_t part = 0; part < parts && ok; part++) {
+            if (cb_sizes[part] == 0) {
+                continue;
+            }
+            seqs[part] = session_->submit_at(sram_cb_va_ + (uint64_t) part * 0x2000, cb_sizes[part],
+                                             gaudi2_tpc_qid(part, 0));
+            ok         = seqs[part] != 0;
+        }
+        for (uint32_t part = 0; part < parts && ok; part++) {
+            if (cb_sizes[part] == 0) {
+                continue;
+            }
+            ok = session_->wait(seqs[part], hlthunk_session::default_timeout_us);
+            if (!ok) {
+                GGML_LOG_ERROR("ggml-gaudi: launch of %s failed (part %u, seq %llu)\n", d.kernel_name,
+                               part, (unsigned long long) seqs[part]);
+            }
+        }
         if (!ok) {
-            GGML_LOG_ERROR("ggml-gaudi: launch of %s failed (seq %llu)\n", d.kernel_name,
-                           (unsigned long long) seq);
             return -1;
         }
         launches_++;
@@ -192,9 +247,33 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: no user SRAM for the launch CB\n");
             return false;
         }
-        sram_cb_va_ = hw.sram_base_address;
-        GGML_LOG_INFO("ggml-gaudi: TPC launch CB slot at SRAM 0x%llx\n",
-                      (unsigned long long) sram_cb_va_);
+        // one CB slot per TPC partition: slots start at sram+0x1000 and are
+        // 0x2000 apart. On the CI stub SRAM is small, so clamp the fan-out to
+        // what actually fits instead of failing the launch.
+        sram_cb_va_ = hw.sram_base_address + 0x1000;
+        // dcore0 hosts 6 regular TPCs (qids 20..40); the 25th TPC at qid 44 is
+        // isolated from the group broadcast, and a CB on a nonexistent qid
+        // silently never runs — parts=8 lost the last two slices on the card.
+        sram_parts_ = GAUDI2_TPC_PER_DCORE;
+        if (hw.tpc_enabled_mask != 0) {
+            uint32_t n = 0;
+            for (uint32_t m = hw.tpc_enabled_mask; m != 0; m >>= 1) {
+                n += m & 1u;
+            }
+            if (n > 0 && n < sram_parts_) {
+                sram_parts_ = n;
+            }
+        }
+        if (hw.sram_size <= 0x1000) {
+            GGML_LOG_ERROR("ggml-gaudi: no SRAM for launch slots\n");
+            return false;
+        }
+        const uint32_t fit = (hw.sram_size - 0x1000) / 0x2000;
+        if (fit < sram_parts_) {
+            sram_parts_ = fit > 0 ? fit : 1;
+        }
+        GGML_LOG_INFO("ggml-gaudi: TPC launch CB slots at SRAM 0x%llx (%u TPCs)\n",
+                      (unsigned long long) sram_cb_va_, sram_parts_);
         return true;
     }
 
@@ -203,6 +282,7 @@ class hlthunk_launcher final : public launcher {
     hlthunk_session *              session_ = nullptr;  // shared with the backend when fd >= 0
     std::unique_ptr<kernel_loader> kernels_;
     uint64_t                       sram_cb_va_ = 0;
+    uint32_t                       sram_parts_ = 1;  // TPCs used to split the index space
     size_t                         launches_   = 0;
 };
 
