@@ -1708,6 +1708,52 @@ void sm_snapshot(int fd, uint32_t dcore, const char * tag) {
     }
 }
 
+// Full-block dump of every dcore's SM GLBL + OBJS blocks (the state diff at
+// RUN, oracle-notes §18.2/§18.3): the oracle dumps the same blocks around
+// scal's scheduler RUN, tools/hl_sm_diff.py pairs the files. Called just
+// BEFORE our RUN — the FW faults within microseconds of it, so a post-RUN
+// snapshot cannot exist. dcore0's blocks are expected to fail (dark SM).
+void sm_dump_blocks(int fd, const char * dir, const char * tag) {
+    const uint64_t bases[2] = { sm_glbl::OBJS_DCORE0_BASE, sm_glbl::GLBL_DCORE0_BASE };
+    const char *  names[2]  = { "objs", "glbl" };
+    for (uint32_t d = 0; d < 4; d++) {
+        for (int b = 0; b < 2; b++) {
+            const uint64_t base = bases[b] + (uint64_t) d * sm_glbl::DCORE_STRIDE;
+            uint32_t       size   = 0;
+            uint64_t       handle = 0;
+            if (hlthunk_get_hw_block(fd, base, &size, &handle) != 0 || handle == 0 || size == 0) {
+                printf("[SM-DUMP INFO] dcore %u %s unavailable\n", d, names[b]);
+                continue;
+            }
+            uint8_t * blk    = nullptr;
+            bool      mapped = false;
+            if (gaudi_hlthunk_is_stub()) {
+                blk = (uint8_t *) (uintptr_t) handle;
+            } else {
+                void * p = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, (off_t) handle);
+                if (p == MAP_FAILED) {
+                    printf("[SM-DUMP WARN] dcore %u %s map failed\n", d, names[b]);
+                    continue;
+                }
+                blk    = (uint8_t *) p;
+                mapped = true;
+            }
+            char path[512];
+            snprintf(path, sizeof(path), "%s/sm_%s_%s_d%u.bin", dir, tag, names[b], d);
+            FILE * f = fopen(path, "wb");
+            if (f) {
+                fwrite(blk, 1, size, f);
+                fclose(f);
+            }
+            printf("[SM-DUMP INFO] dcore %u %s size %u -> %s\n", d, names[b], size,
+                   f ? path : "(write failed)");
+            if (mapped) {
+                munmap(blk, size);
+            }
+        }
+    }
+}
+
 
 // configure CQs on one dcore + an armed completion-group set with our own ids,
 // then prove the environment actively: an SOB increment from a QMAN of that
@@ -2250,15 +2296,23 @@ int rung_fw_bringup() {
             if (n_run == 0) {
                 printf("[FWB-SCHED FAIL] no scheduler could be prepared\n");
                 rc = 1;
-            } else if (!scal_init_run_cores(fd, cores, n_run, &err)) {
-                printf("[FWB-SCHED FAIL] RUN: %s\n", err.c_str());
-                rc = 1;
             } else {
-                sched_ran = true;
-                printf("[FWB-SCHED PASS] %u scheduler core(s) out of halt\n", n_run);
-                if (env_flag("GAUDI_FW_SM_SNAP")) {
-                    for (uint32_t d = 1; d <= 3; d++) {
-                        sm_snapshot(fd, d, "FWB-SNAP");
+                // state at RUN, before the ioctl: the diff target against the
+                // oracle's pre-RUN dumps (GAUDI_FW_SM_DUMP = output dir)
+                const char * sm_dir = getenv("GAUDI_FW_SM_DUMP");
+                if (sm_dir && *sm_dir) {
+                    sm_dump_blocks(fd, sm_dir, "ours");
+                }
+                if (!scal_init_run_cores(fd, cores, n_run, &err)) {
+                    printf("[FWB-SCHED FAIL] RUN: %s\n", err.c_str());
+                    rc = 1;
+                } else {
+                    sched_ran = true;
+                    printf("[FWB-SCHED PASS] %u scheduler core(s) out of halt\n", n_run);
+                    if (env_flag("GAUDI_FW_SM_SNAP")) {
+                        for (uint32_t d = 1; d <= 3; d++) {
+                            sm_snapshot(fd, d, "FWB-SNAP");
+                        }
                     }
                 }
             }
@@ -2480,7 +2534,7 @@ int rung_fw_bringup() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM GLBL/OBJS blocks just before\n                    RUN (pairs with the oracle's HL_DUMP_SM dumps)\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
