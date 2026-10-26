@@ -51,6 +51,8 @@
 #include "../gaudi-scal-init.h"
 #include "../gaudi-scal-stream.h"
 #include "../gaudi-scal-sync.h"
+#include "../gaudi-tpc-desc.h"
+#include "../gaudi-tpc-elf.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
 #include "../vendor/gaudi2_packets.h"
 
@@ -941,6 +943,615 @@ int rung_sram_cb() {
            (unsigned long long) seq, status);
     hlthunk_close(fd);
     return ok ? 0 : 1;
+}
+
+// ⓚ tpc_launch — the descriptor launch path, on our own data.
+//
+// §24 established that the captured per-TPC program's WRegBulk is a
+// Gaudi2TpcDesc written at qm_tensor_0 (0xB5DC): 16 tensor records + sync
+// object + non-tensor descriptor. This rung rebuilds exactly that stream
+// (gaudi-tpc-desc.h) for a real tpc-clang kernel and verifies the result on
+// silicon: kernel .text + operands staged in SRAM, descriptors pointing at
+// them, execute pushed through the QMAN engine-cfg window.
+//
+//   GAUDI_TPC_TEXT    path to the tpc-clang ELF (required)
+//   GAUDI_TPC_N       element count (default 4096)
+//   GAUDI_TPC_PULSES  0xB0E0 pulses from the capture (default 0: not needed)
+//   GAUDI_TPC_SO      0 = zero the descriptor sync object (default: SOB add 1)
+//   GAUDI_TPC_SLEEP   ms to wait for the TPC after the CB completes (default 100)
+
+static bool sram_write(int fd, hlthunk_session & s, uint64_t dst, const void * src, size_t bytes,
+                       const char * tag) {
+    const size_t alloc = (bytes + 63) & ~(size_t) 63;
+    void *       stage = nullptr;
+    if (posix_memalign(&stage, 4096, alloc) != 0 || stage == nullptr) {
+        return false;
+    }
+    memset(stage, 0, alloc);
+    memcpy(stage, src, bytes);
+    const uint64_t map = hlthunk_host_memory_map(fd, stage, 0, bytes);
+    if (map == 0) {
+        free(stage);
+        return false;
+    }
+    cb::builder                c;
+    hlthunk_session::cb_buffer ccb;
+    bool                       ok = s.alloc_cb(ccb, 24);
+    if (ok) {
+        c.lin_dma(map, dst, (uint32_t) bytes, cb::barrier::none);
+        memcpy(ccb.host, c.bytes().data(), c.bytes().size());
+        const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
+        uint32_t       st  = 0;
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        printf("[TPC %s] stage %zu B -> 0x%llx (seq %llu, status %u)\n", ok ? "PASS" : "FAIL", bytes,
+               (unsigned long long) dst, (unsigned long long) seq, st);
+        s.free_cb(ccb);
+    }
+    hlthunk_memory_unmap(fd, map);
+    free(stage);
+    (void) tag;
+    return ok;
+}
+
+static bool sram_read(int fd, hlthunk_session & s, uint64_t src, void * dst, size_t bytes) {
+    const size_t alloc = (bytes + 63) & ~(size_t) 63;
+    void *       stage = nullptr;
+    if (posix_memalign(&stage, 4096, alloc) != 0 || stage == nullptr) {
+        return false;
+    }
+    memset(stage, 0, alloc);
+    const uint64_t map = hlthunk_host_memory_map(fd, stage, 0, bytes);
+    if (map == 0) {
+        free(stage);
+        return false;
+    }
+    cb::builder                c;
+    hlthunk_session::cb_buffer ccb;
+    bool                       ok = s.alloc_cb(ccb, 24);
+    if (ok) {
+        c.lin_dma(src, map, (uint32_t) bytes, cb::barrier::none);
+        memcpy(ccb.host, c.bytes().data(), c.bytes().size());
+        const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
+        uint32_t       st  = 0;
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        if (ok) {
+            memcpy(dst, stage, bytes);
+        }
+        s.free_cb(ccb);
+    }
+    hlthunk_memory_unmap(fd, map);
+    free(stage);
+    return ok;
+}
+
+// the card needs ~30-60 s to recover from a faulting submission; retry the
+// open instead of failing the rung on the previous run's recovery window
+static int open_device_retry(uint32_t secs = 90) {
+    for (uint32_t i = 0; i < secs; i++) {
+        const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+        if (fd >= 0) {
+            if (i != 0) {
+                printf("[TPC INFO] device open after %us\n", i);
+            }
+            return fd;
+        }
+        if (i == 0) {
+            printf("[TPC INFO] device busy (recovery?), retrying up to %us\n", secs);
+        }
+        sleep(1);
+    }
+    return -1;
+}
+
+int rung_tpc_launch() {
+    // kernel ELF: explicit env first, then the build tree (compile-time path),
+    // then the layout the device container mounts (build_gaudi/kernels)
+    char def_path[512];
+    snprintf(def_path, sizeof(def_path), "%s/add_f32_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
+    const char * path = getenv("GAUDI_TPC_TEXT");
+    if (path == nullptr || path[0] == '\0') {
+        path = access(def_path, R_OK) == 0 ? def_path : "kernels/add_f32_gaudi2.o";
+    }
+    if (path == nullptr || path[0] == '\0') {
+        printf("[TPC FAIL] GAUDI_TPC_TEXT=<tpc-clang ELF> is required\n");
+        return 1;
+    }
+    FILE * f = fopen(path, "rb");
+    if (f == nullptr) {
+        printf("[TPC FAIL] cannot open %s\n", path);
+        return 1;
+    }
+    std::vector<uint8_t> elf;
+    {
+        uint8_t chunk[4096];
+        size_t  n;
+        while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+            elf.insert(elf.end(), chunk, chunk + n);
+        }
+        fclose(f);
+    }
+    tpc_elf     tpc;
+    std::string err;
+    if (!load_tpc_elf(elf.data(), elf.size(), tpc, err)) {
+        printf("[TPC FAIL] %s: %s\n", path, err.c_str());
+        return 1;
+    }
+    printf("[TPC INFO] kernel %s .text %u B\n", tpc.kernel_name.c_str(), tpc.tpc_binary_size);
+
+    uint32_t n = 4096;
+    if (const char * v = getenv("GAUDI_TPC_N"); v != nullptr && v[0] != '\0') {
+        n = (uint32_t) strtoul(v, nullptr, 0);
+    }
+    if (n == 0 || n > (1u << 22)) {
+        printf("[TPC FAIL] bad GAUDI_TPC_N %u\n", n);
+        return 1;
+    }
+    const uint32_t items = (n + 63) / 64;
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[TPC FAIL] open\n");
+        return 1;
+    }
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[TPC FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+
+    hlthunk_hw_ip_info hw{};
+    if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
+        printf("[TPC FAIL] hw_ip\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t sram = hw.sram_base_address;
+    printf("[TPC INFO] sram base 0x%llx size 0x%x, N=%u items=%u\n", (unsigned long long) sram,
+           hw.sram_size, n, items);
+
+    // SRAM layout: kernel .text, the two inputs, the output, then the CB.
+    // Offsets scale with N — fixed 64 KB slots silently overlap for N > 16384.
+    const uint64_t slot   = ((uint64_t) n * sizeof(float) + 0xFFFF) & ~(uint64_t) 0xFFFF;
+    const uint64_t k_off  = 0x00000;
+    const uint64_t a_off  = (k_off + tpc.tpc_binary_size + 0xFFFF) & ~(uint64_t) 0xFFFF;
+    const uint64_t b_off  = a_off + slot;
+    const uint64_t o_off  = b_off + slot;
+    const uint64_t cb_off = o_off + slot;
+    if (cb_off + 0x10000 > hw.sram_size) {
+        printf("[TPC FAIL] N=%u does not fit SRAM (need 0x%llx, have 0x%x)\n", n,
+               (unsigned long long) (cb_off + 0x10000), hw.sram_size);
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t a_va    = sram + a_off;
+    const uint64_t b_va    = sram + b_off;
+    const uint64_t o_va    = sram + o_off;
+    const uint64_t k_va    = sram + k_off;
+
+    std::vector<float> a(n), b(n), out(n);
+    for (uint32_t i = 0; i < n; i++) {
+        a[i]   = 1.5f;
+        b[i]   = 2.25f;
+        out[i] = -1.0f;
+    }
+
+    tpc::desc d               = {};
+    d.tensors[0]              = tpc::make_tensor_1d(a_va, n, 4);
+    d.tensors[1]              = tpc::make_tensor_1d(b_va, n, 4);
+    d.tensors[2]              = tpc::make_tensor_1d(o_va, n, 4);
+    d.so.message              = 0x80000001u;  // SOB add 1
+    d.so.addr                 = 0xFC1006D8u;  // dcore0 OBJS SOB (the capture's)
+    d.k.kernel_base_lo        = (uint32_t) (k_va & 0xFFFFFFFFu);
+    d.k.kernel_base_hi        = (uint32_t) (k_va >> 32);
+    d.k.tid[0][0]             = 0;      // base
+    d.k.tid[0][1]             = items;  // size: ceil(N/64) work items
+    d.k.kernel_config         = tpc::default_kernel_config(0);
+    d.k.kernel_id             = 0;
+    if (const char * v = getenv("GAUDI_TPC_SO"); v != nullptr && v[0] == '0') {
+        d.so.message = 0;
+        d.so.addr    = 0;
+    }
+    // field overrides for A/B runs against the captured reference
+    if (const char * v = getenv("GAUDI_TPC_KCFG"); v != nullptr && v[0] != '\0') {
+        d.k.kernel_config = (uint32_t) strtoul(v, nullptr, 0);
+    }
+    if (const char * v = getenv("GAUDI_TPC_KID"); v != nullptr && v[0] != '\0') {
+        d.k.kernel_id = (uint32_t) strtoul(v, nullptr, 0);
+    }
+    if (const char * v = getenv("GAUDI_TPC_TID"); v != nullptr && v[0] != '\0') {
+        // "<b0,b1,b2,b3,b4>:<s0,s1,s2,s3,s4>"
+        unsigned b[5], s[5];
+        if (sscanf(v, "%u,%u,%u,%u,%u:%u,%u,%u,%u,%u", &b[0], &b[1], &b[2], &b[3], &b[4], &s[0],
+                   &s[1], &s[2], &s[3], &s[4]) == 10) {
+            for (int k = 0; k < 5; k++) {
+                d.k.tid[k][0] = b[k];
+                d.k.tid[k][1] = s[k];
+            }
+        } else {
+            printf("[TPC FAIL] bad GAUDI_TPC_TID '%s'\n", v);
+        }
+    }
+    uint64_t lut[4]  = {0, 0, 0, 0};
+    bool     use_lut = false;
+    if (const char * v = getenv("GAUDI_TPC_LUT"); v != nullptr && v[0] == '1') {
+        // the reference points them at four SRAM buffers; mirror that with the
+        // kernel image tail and the three operands
+        lut[0]   = k_va + tpc.tpc_binary_size;
+        lut[1]   = a_va;
+        lut[2]   = b_va;
+        lut[3]   = o_va;
+        use_lut  = true;
+    }
+
+    // 0xB0E0 pulses: the capture writes 19 of them, but they are not needed for
+    // execution (card A/B 2026-10-26: 0 pulses, same result)
+    uint32_t pulses = 0;
+    if (const char * v = getenv("GAUDI_TPC_PULSES"); v != nullptr && v[0] != '\0') {
+        pulses = (uint32_t) strtoul(v, nullptr, 0);
+    }
+    uint32_t sleep_ms = 100;
+    if (const char * v = getenv("GAUDI_TPC_SLEEP"); v != nullptr && v[0] != '\0') {
+        sleep_ms = (uint32_t) strtoul(v, nullptr, 0);
+    }
+
+    cb::builder p;
+    tpc::build_program(p, d, k_va, use_lut ? lut : nullptr, pulses);
+    p.align_to(64);
+    const uint32_t cb_size = (uint32_t) p.bytes().size();
+    if (g_dump) {
+        dump_cb("tpc_launch", p.bytes().data(), cb_size);
+    }
+
+    bool ok = sram_write(fd, s, k_va, tpc.tpc_binary, tpc.tpc_binary_size, "kernel") &&
+              sram_write(fd, s, a_va, a.data(), a.size() * sizeof(float), "a") &&
+              sram_write(fd, s, b_va, b.data(), b.size() * sizeof(float), "b") &&
+              sram_write(fd, s, o_va, out.data(), out.size() * sizeof(float), "out") &&
+              sram_write(fd, s, sram + cb_off, p.bytes().data(), cb_size, "cb");
+    if (!ok) {
+        printf("[TPC FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint32_t qid = g_qid_override ? g_qid_override : 20u;  // dcore0/TPC0
+    const uint64_t seq = s.submit_at(sram + cb_off, cb_size, qid);
+    uint32_t       st  = 0;
+    ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+    printf("[TPC %s] launch qid %u (seq %llu, status %u, %u pulses)\n", ok ? "PASS" : "FAIL", qid,
+           (unsigned long long) seq, st, pulses);
+    if (!ok) {
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    usleep((useconds_t) sleep_ms * 1000);
+    std::vector<float> got(n, 0.0f);
+    if (!sram_read(fd, s, o_va, got.data(), got.size() * sizeof(float))) {
+        printf("[TPC FAIL] readback\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    uint32_t bad = 0;  // done inline: this rung is card-only bring-up
+    for (uint32_t i = 0; i < n; i++) {
+        if (got[i] != 3.75f) {
+            if (bad < 4) {
+                printf("[TPC INFO] out[%u] = %.6f (want 3.75)\n", i, got[i]);
+            }
+            bad++;
+        }
+    }
+    printf("[TPC %s] add_f32 %u elements: %u mismatches\n", bad == 0 ? "PASS" : "FAIL", n, bad);
+    hlthunk_close(fd);
+    return bad == 0 ? 0 : 1;
+}
+
+// ⓛ tpc_replay — run the captured HCK program verbatim, on its own memory image.
+//
+// The oracle captured *every* SRAM staging copy of a real HCK run, each named
+// `lindma_<n>_dst_<addr>.bin` (§24). Replaying only the CB image reproduces
+// nothing: the descriptor points at the kernel (SRAM+0), four tensor buffers and
+// the aux blob, all staged by separate copies. This rung stages the whole set at
+// their captured addresses, then submits TPC0's program directly on qid 20 and
+// reports which descriptors' buffers changed.
+//
+//   GAUDI_TPC_REPLAY  directory with the captured lindma_*.bin blobs (required)
+//   GAUDI_TPC_SLEEP   ms to wait after the CB completes (default 100)
+//   GAUDI_RPL_DIRECT  0 = submit the capture's CpDma CB, 1 (default) = submit
+//                     the program bytes as the chunk
+
+struct replay_blob {
+    uint64_t             dst;
+    std::vector<uint8_t> data;
+};
+
+// staged content for [addr, addr+len), or false when no blob covers it
+static bool staged_bytes(const std::vector<replay_blob> & blobs, uint64_t addr, uint8_t * out,
+                         size_t len) {
+    for (const auto & b : blobs) {
+        if (addr >= b.dst && addr + len <= b.dst + b.data.size()) {
+            memcpy(out, b.data.data() + (addr - b.dst), len);
+            return true;
+        }
+    }
+    return false;
+}
+
+int rung_tpc_replay() {
+    const char * dir = getenv("GAUDI_TPC_REPLAY");
+    if (dir == nullptr || dir[0] == '\0') {
+        printf("[RPL FAIL] GAUDI_TPC_REPLAY=<blobs dir> is required\n");
+        return 1;
+    }
+    std::vector<replay_blob> blobs;
+    std::error_code          ec;
+    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("lindma_", 0) != 0 || e.path().extension() != ".bin") {
+            continue;
+        }
+        const size_t at = name.find("_dst_");
+        if (at == std::string::npos) {
+            continue;
+        }
+        replay_blob b;
+        b.dst = strtoull(name.c_str() + at + 5, nullptr, 16);
+        FILE * f = fopen(e.path().string().c_str(), "rb");
+        if (f == nullptr) {
+            continue;
+        }
+        uint8_t chunk[4096];
+        size_t  n;
+        while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+            b.data.insert(b.data.end(), chunk, chunk + n);
+        }
+        fclose(f);
+        blobs.push_back(std::move(b));
+    }
+    if (blobs.empty()) {
+        printf("[RPL FAIL] no lindma_*.bin blobs in %s\n", dir);
+        return 1;
+    }
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[RPL FAIL] open\n");
+        return 1;
+    }
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[RPL FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+
+    hlthunk_hw_ip_info hw{};
+    if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
+        printf("[RPL FAIL] hw_ip\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t sram = hw.sram_base_address;
+
+    // A/B aid: replace the reference's kernel .text (the blob staged at SRAM+0)
+    // with ours, keeping the reference descriptor — isolates "does our code
+    // execute at all" from "is our descriptor right".
+    if (const char * kpath = getenv("GAUDI_RPL_KERNEL"); kpath != nullptr && kpath[0] != '\0') {
+        std::vector<uint8_t> kelf;
+        FILE *               kf = fopen(kpath, "rb");
+        if (kf == nullptr) {
+            printf("[RPL FAIL] cannot open kernel %s\n", kpath);
+            hlthunk_close(fd);
+            return 1;
+        }
+        uint8_t chunk[4096];
+        size_t  n;
+        while ((n = fread(chunk, 1, sizeof(chunk), kf)) > 0) {
+            kelf.insert(kelf.end(), chunk, chunk + n);
+        }
+        fclose(kf);
+        tpc_elf     tpc;
+        std::string err;
+        if (!load_tpc_elf(kelf.data(), kelf.size(), tpc, err)) {
+            printf("[RPL FAIL] %s: %s\n", kpath, err.c_str());
+            hlthunk_close(fd);
+            return 1;
+        }
+        bool swapped = false;
+        for (auto & b : blobs) {
+            if (b.dst == sram && b.data.size() >= tpc.tpc_binary_size) {
+                memcpy(b.data.data(), tpc.tpc_binary, tpc.tpc_binary_size);
+                swapped = true;
+            }
+        }
+        printf("[RPL %s] kernel swap: %s (%u B) at SRAM+0\n", swapped ? "INFO" : "FAIL",
+               tpc.kernel_name.c_str(), tpc.tpc_binary_size);
+        if (!swapped) {
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    // the CB image is the blob that starts with a CpDma packet
+    const replay_blob * cb_img = nullptr;
+    for (const auto & b : blobs) {
+        if (b.data.size() >= 16) {
+            uint32_t d1;
+            memcpy(&d1, b.data.data() + 4, 4);
+            if (((d1 >> 24) & 0x1F) == 0x5) {
+                cb_img = &b;
+                break;
+            }
+        }
+    }
+    if (cb_img == nullptr) {
+        printf("[RPL FAIL] no CB image (CpDma) among the blobs\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t prog_va = cb_img->dst + 0x1000;
+    printf("[RPL INFO] %zu blobs, cb image at 0x%llx, program at 0x%llx (sram 0x%llx)\n",
+           blobs.size(), (unsigned long long) cb_img->dst, (unsigned long long) prog_va,
+           (unsigned long long) sram);
+
+    uint32_t sleep_ms = 100;
+    if (const char * v = getenv("GAUDI_TPC_SLEEP"); v != nullptr && v[0] != '\0') {
+        sleep_ms = (uint32_t) strtoul(v, nullptr, 0);
+    }
+
+    for (const auto & b : blobs) {
+        if (b.dst < sram || b.dst + b.data.size() > sram + hw.sram_size) {
+            printf("[RPL FAIL] blob dst 0x%llx out of SRAM\n", (unsigned long long) b.dst);
+            hlthunk_close(fd);
+            return 1;
+        }
+        if (!sram_write(fd, s, b.dst, b.data.data(), b.data.size(), "blob")) {
+            printf("[RPL FAIL] staging 0x%llx\n", (unsigned long long) b.dst);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    // decode the descriptor out of the program: tensor 0's base comes from the
+    // WReg32 at 0xB5DC, the other 1496 bytes from the WRegBulk at 0xB5E0
+    const std::vector<uint8_t> prog(cb_img->data.begin() + 0x1000,
+                                    cb_img->data.begin() + 0x1000 + 1848);
+    uint32_t tensor0_lo = 0;
+    tpc::desc d         = {};
+    bool      have_desc = false;
+    {
+        size_t off = 0;
+        while (off + 8 <= prog.size()) {
+            uint32_t d0, d1;
+            memcpy(&d0, prog.data() + off, 4);
+            memcpy(&d1, prog.data() + off + 4, 4);
+            const uint32_t op  = (d1 >> 24) & 0x1F;
+            const uint32_t reg = (d1 >> 8) & 0xFFFF;
+            if (op == 0x2 && reg == tpc::qm_tensor_0 + 4) {
+                const size_t bytes = 8 * (d0 & 0xFFFF);
+                if (bytes == sizeof(d) - 4) {
+                    memcpy(reinterpret_cast<uint8_t *>(&d) + 4, prog.data() + off + 8, bytes);
+                    d.tensors[0].base_addr_lo = tensor0_lo;
+                    have_desc                 = true;
+                }
+                break;
+            }
+            if (op == 0x1 && reg == tpc::qm_tensor_0) {
+                tensor0_lo = d0;
+            }
+            if (op == 0x2 || op == 0x10) {
+                off += 8 + 8 * (d0 & 0xFFFF);
+            } else if (op == 0x3 || op == 0x7 || op == 0x5 || op == 0xE || op == 0xF || op == 0x13) {
+                off += 16;
+            } else if (op == 0x9) {
+                off += 24;
+            } else {
+                off += 8;
+            }
+        }
+    }
+    if (!have_desc) {
+        printf("[RPL FAIL] no 0xB5E0 bulk descriptor in the program\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const bool direct = getenv("GAUDI_RPL_DIRECT") == nullptr || atoi(getenv("GAUDI_RPL_DIRECT")) != 0;
+    uint64_t   cb_va   = prog_va;
+    uint32_t   cb_size = 1848;
+    if (!direct) {
+        cb::builder c;
+        c.cp_dma(prog_va, 1848, cb::barrier::none);
+        c.align_to(64);
+        cb_size = (uint32_t) c.bytes().size();
+        cb_va   = cb_img->dst + cb_img->data.size();  // past the image
+        if (!sram_write(fd, s, cb_va, c.bytes().data(), cb_size, "cb")) {
+            printf("[RPL FAIL] staging cb\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+    } else {
+        printf("[RPL INFO] direct submission of the program as the chunk\n");
+    }
+
+    const uint32_t qid   = g_qid_override ? g_qid_override : 20u;
+    const uint64_t seq   = s.submit_at(cb_va, cb_size, qid);
+    uint32_t       st    = 0;
+    const bool     cs_ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+    printf("[RPL %s] replay qid %u (seq %llu, status %u)\n", cs_ok ? "PASS" : "FAIL", qid,
+           (unsigned long long) seq, st);
+
+    usleep((useconds_t) sleep_ms * 1000);
+
+    // per-tensor diff against the staged image (a hung CB after tpc_execute
+    // still means the TPC ran, so read back regardless of the CS result)
+    static const uint32_t elem_bytes[4] = {1, 2, 4, 8};
+    bool                  any_changed   = false;
+    for (uint32_t i = 0; i < 16; i++) {
+        const tpc::tensor_desc & t = d.tensors[i];
+        if (t.base_addr_lo == 0 && t.base_addr_hi == 0) {
+            continue;
+        }
+        const uint64_t base = ((uint64_t) t.base_addr_hi << 32) | t.base_addr_lo;
+        uint64_t       n    = 1;
+        for (uint32_t k = 0; k < 5; k++) {
+            if (t.dim[k][0] != 0) {
+                n *= t.dim[k][0];
+            }
+        }
+        const uint64_t bytes = n * elem_bytes[t.config & 3];
+        if (bytes == 0 || bytes > 0x100000 || base < sram || base + bytes > sram + hw.sram_size) {
+            printf("[RPL INFO] T%u base=0x%llx (%llu B) skipped\n", i, (unsigned long long) base,
+                   (unsigned long long) bytes);
+            continue;
+        }
+        std::vector<uint8_t> got(bytes, 0), want(bytes, 0xEE);
+        if (!sram_read(fd, s, base, got.data(), bytes)) {
+            printf("[RPL FAIL] readback T%u\n", i);
+            continue;
+        }
+        const bool have_want = staged_bytes(blobs, base, want.data(), bytes);
+        size_t     diff      = 0;
+        size_t     first     = bytes;
+        for (uint64_t k = 0; k < bytes; k++) {
+            if (got[k] != (have_want ? want[k] : (uint8_t) 0)) {
+                if (first == bytes) {
+                    first = (size_t) k;
+                }
+                diff++;
+            }
+        }
+        printf("[RPL INFO] T%u base=0x%llx %llu B cfg=0x%08x dims=%u,%u,%u,%u,%u: %zu differ%s\n", i,
+               (unsigned long long) base, (unsigned long long) bytes, t.config, t.dim[0][0],
+               t.dim[1][0], t.dim[2][0], t.dim[3][0], t.dim[4][0], diff,
+               have_want ? "" : " (not staged)");
+        if (first + 16 <= bytes) {
+            uint32_t gw[4] = {0, 0, 0, 0}, ww[4] = {0, 0, 0, 0};
+            memcpy(gw, got.data() + first, 16);
+            if (have_want) {
+                memcpy(ww, want.data() + first, 16);
+            }
+            float gf[4], wf[4];
+            memcpy(gf, gw, 16);
+            memcpy(wf, ww, 16);
+            printf("[RPL INFO]   first diff @0x%zx: got %08x %08x %08x %08x (f32 %.4f %.4f %.4f "
+                   "%.4f)\n",
+                   first, gw[0], gw[1], gw[2], gw[3], gf[0], gf[1], gf[2], gf[3]);
+            if (have_want) {
+                printf("[RPL INFO]   staged          %08x %08x %08x %08x (f32 %.4f %.4f %.4f "
+                       "%.4f)\n",
+                       ww[0], ww[1], ww[2], ww[3], wf[0], wf[1], wf[2], wf[3]);
+            }
+        }
+        any_changed = any_changed || diff != 0;
+    }
+    printf("[RPL %s] the TPC %s the operand buffers\n", any_changed ? "PASS" : "FAIL",
+           any_changed ? "wrote" : "did not write");
+    hlthunk_close(fd);
+    return any_changed ? 0 : 1;
 }
 
 // ⓗ qman_reset — §H4 M1. The driver leaves the ARC firmware unloaded, so a
@@ -2855,7 +3466,7 @@ int rung_fw_bringup() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -2918,6 +3529,10 @@ int main(int argc, char ** argv) {
         rc = rung_scal_stream();
     } else if (rung == "sram_cb") {
         rc = rung_sram_cb();
+    } else if (rung == "tpc_launch") {
+        rc = rung_tpc_launch();
+    } else if (rung == "tpc_replay") {
+        rc = rung_tpc_replay();
     } else if (rung == "eml_probe") {
         rc = rung_eml_probe();
     } else if (rung == "qman_reset") {

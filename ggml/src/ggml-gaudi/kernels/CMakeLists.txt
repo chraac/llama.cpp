@@ -109,6 +109,9 @@ if (TPC_ELF_READER_LIB)
         ../gaudi-cb.cpp ../gaudi-hlthunk-shim.cpp ../gaudi-launch-mock.cpp)
     target_include_directories(gaudi-bringup PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+    # the tpc_launch rung defaults GAUDI_TPC_TEXT to the add_f32 ELF built above
+    target_compile_definitions(gaudi-bringup PRIVATE
+        GAUDI_KERNEL_ELF_DIR="${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(gaudi-bringup PRIVATE ggml ${CMAKE_DL_LIBS})
     add_dependencies(gaudi-bringup add_f32-elf ggml-gaudi-stub)
 endif()

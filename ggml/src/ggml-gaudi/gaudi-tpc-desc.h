@@ -1,0 +1,207 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+
+// gaudi-tpc-desc.h — the Gaudi2 TPC descriptor and its launch packet sequence.
+//
+// Ground truth (2026-10-26, h3-oracle-notes §23/§24): the HCK test core's
+// per-TPC command buffer was captured with the LD_PRELOAD oracle and decoded.
+// Its 1496-byte WRegBulk is not a mystery blob — it is a `Gaudi2TpcDesc`
+// (16 tensor descriptors + sync object + non-tensor descriptor) written at
+// qm_tensor_0+4, with the first dword (tensor 0's base address low) written by
+// the preceding WReg32. The register offsets below are the vendor block
+// headers' (specs/gaudi2/asic_reg_structs/tpc_regs.h, `block_tpc`), i.e.
+// `0xB000 + offsetof(block_tpc, field)` in the QMAN engine-cfg window.
+//
+// Field semantics for the tensor block are documented by Synapse's own
+// generator (synapse/src/platform/gaudi2/graph_compiler/tpc_descriptor_generator.cpp)
+// and by the test core's `TensorDesc2` (tpc_test_core_types.h), which is a
+// byte-for-byte prefix of `block_tpc_tensor`.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include "gaudi-cb.h"
+
+namespace ggml::gaudi::tpc {
+
+// ---- register map (QMAN engine-cfg window, TPC block base 0xB000) ----
+//
+//   block_tpc layout: kernel_tensor_0..15 (0x000, 0x50 stride),
+//   kernel_sync_object (0x500), kernel non-tensor (0x508),
+//   qm_tensor_0..15 (0x5DC, 0x50 stride), qm_sync_object (0xADC),
+//   qm non-tensor (0xAE4), tpc_count (0xC18), ..., tpc_cmd (0xD94),
+//   tpc_execute (0xD98), icache base (0xDA0/0xDA4), LUT bases (0xDC4..0xDE0),
+//   axuser (0xE00), special (0xE80).
+inline constexpr uint32_t tpc_block_base   = 0xB000;
+inline constexpr uint32_t qm_tensor_0      = tpc_block_base + 0x5DC;
+inline constexpr uint32_t qm_tensor_stride = 0x50;
+inline constexpr uint32_t qm_sync_object   = tpc_block_base + 0xADC;
+inline constexpr uint32_t qm_desc          = tpc_block_base + 0xAE4;
+inline constexpr uint32_t tpc_cmd          = tpc_block_base + 0xD94;
+inline constexpr uint32_t tpc_execute      = tpc_block_base + 0xD98;
+inline constexpr uint32_t icache_base_lo   = tpc_block_base + 0xDA0;
+inline constexpr uint32_t icache_base_hi   = tpc_block_base + 0xDA4;
+inline constexpr uint32_t lut_func32_lo    = tpc_block_base + 0xDC4;
+inline constexpr uint32_t lut_func32_hi    = tpc_block_base + 0xDC8;
+inline constexpr uint32_t lut_func64_lo    = tpc_block_base + 0xDCC;
+inline constexpr uint32_t lut_func64_hi    = tpc_block_base + 0xDD0;
+inline constexpr uint32_t lut_func128_lo   = tpc_block_base + 0xDD4;
+inline constexpr uint32_t lut_func128_hi   = tpc_block_base + 0xDD8;
+inline constexpr uint32_t lut_func256_lo   = tpc_block_base + 0xDDC;
+inline constexpr uint32_t lut_func256_hi   = tpc_block_base + 0xDE0;
+
+// ---- descriptor records ----
+
+// 0x50 bytes; same layout as the test core's TensorDesc2
+struct tensor_desc {
+    uint32_t base_addr_lo;   // 0x00
+    uint32_t base_addr_hi;   // 0x04
+    uint32_t padding_value;  // 0x08
+    uint32_t config;         // 0x0C: element size type | valid dim mask << 8 | last dim << 16
+    // the five (size, stride) pairs are interleaved in the register block:
+    // dim_0_size, dim_0_stride, dim_1_size, ... (0x10 .. 0x37)
+    uint32_t dim[5][2];      // 0x10: [dim][0] = size, [dim][1] = stride
+    uint32_t pref_stride;    // 0x38
+    uint32_t dim_high[5];    // 0x3C (size_high<<16 | stride_high, 44-bit mode only)
+};
+static_assert(sizeof(tensor_desc) == 0x50, "block_tpc_tensor layout");
+
+// 0x8 bytes
+struct sync_object {
+    uint32_t message;  // 0x00: SO operation | write value (0x80000001 = add 1)
+    uint32_t addr;     // 0x04: SOB address low
+};
+
+// 0xD4 bytes
+struct non_tensor_desc {
+    uint32_t kernel_base_lo;  // 0x00
+    uint32_t kernel_base_hi;  // 0x04
+    // index space per dim: base (offset), size — interleaved in the register
+    // block (tid_base_dim_0, tid_size_dim_0, tid_base_dim_1, ...)
+    uint32_t tid[5][2];       // 0x08: [dim][0] = base, [dim][1] = size
+    uint32_t kernel_config;   // 0x30
+    uint32_t kernel_id;       // 0x34: profiler id
+    uint32_t power_loop;      // 0x38
+    uint32_t srf[32];         // 0x3C: SRF preloads
+    uint32_t kernel_id_inc;   // 0xBC
+    uint32_t tid_high[5];     // 0xC0: base/size high halves (44-bit mode)
+};
+static_assert(sizeof(non_tensor_desc) == 0xD4, "block_tpc_non_tensor_descriptor layout");
+
+struct desc {
+    tensor_desc    tensors[16];  // 0x000
+    sync_object    so;           // 0x500
+    non_tensor_desc k;           // 0x508
+};
+static_assert(offsetof(desc, so) == 0x500, "qm_sync_object offset");
+static_assert(offsetof(desc, k) == 0x508, "qm non-tensor offset");
+static_assert(sizeof(desc) == 0x5DC, "Gaudi2TpcDesc size");
+
+// ---- fill helpers ----
+
+// element size type: 0 = 1 B, 1 = 2 B, 2 = 4 B, 3 = 8 B (VPE
+// VpeTensorDescriptorElementSizeTypeFromElementSizeInBytes)
+inline uint32_t element_size_type(uint32_t bytes) {
+    switch (bytes) {
+        case 1: return 0;
+        case 2: return 1;
+        case 4: return 2;
+        case 8: return 3;
+        default: return 0;
+    }
+}
+
+// 1-D tensor, the shape our elementwise kernels use: dim0 = elements,
+// stride 1, FCD-first. `config` matches the captured 1-D test-core records
+// (e.g. 0x00000102 for f32: elem type 2, valid mask 0x01, last dim 0).
+inline tensor_desc make_tensor_1d(uint64_t addr, uint64_t elements, uint32_t element_bytes,
+                                  uint32_t padding = 0) {
+    tensor_desc t = {};
+    t.base_addr_lo  = (uint32_t) (addr & 0xFFFFFFFFu);
+    t.base_addr_hi  = (uint32_t) (addr >> 32);
+    t.padding_value = padding;
+    t.config        = element_size_type(element_bytes) | (0x01u << 8) | (0u << 16);
+    t.dim[0][0] = (uint32_t) elements;
+    t.dim[0][1] = 1;
+    return t;
+}
+
+// kernel_config: small_vlm:1 | aso_evict_l0:1 | num_valid_srfs:6 |
+// rd_rate_limit_rst_token:8 | wr_rate_limit_rst_token:8 |
+// irf_32bit_compatibility:1. The captured test-core value is 0x01060882
+// (aso_evict_l0, 32 SRFs, tokens 8/6, 32-bit IRF); Synapse's generator uses the
+// same shape with 0x20/0x6 tokens. Keep aso_evict_l0 + 32-bit IRF, no SRFs.
+inline uint32_t default_kernel_config(uint32_t num_srfs) {
+    return 1u << 1                        // aso_evict_l0
+           | ((num_srfs & 0x3F) << 2)     // num_valid_srfs
+           | (0x08u << 8)                 // rd_rate_limit_rst_token
+           | (0x06u << 16)                // wr_rate_limit_rst_token
+           | (1u << 24);                  // irf_32bit_compatibility
+}
+
+// ---- launch program ----
+//
+// The packet order copies the captured per-TPC program verbatim (§24) minus the
+// completion monitor arm. The test core's Fence(0,1,1) is *not* reproduced: on a
+// device whose QMAN fence counters were never initialised (no scal/FW init) it
+// aborts the CS, and the reference kernel runs without it
+// (gaudi-bringup tpc_replay, 2026-10-26).
+//   WReg32 icache hi             point the TPC at its code
+//   WReg32 lut{32,64,128,256}    optional SFU function-table bases
+//   WReg32 icache lo
+//   WReg32 qm_tensor_0 base lo   tensor 0's base address (first dword)
+//   WRegBulk qm_tensor_0 + 4      the remaining 1496 bytes of the descriptor
+//   N x  WReg32 0xB0E0 = 1        NOT needed (card A/B 2026-10-26); kept as
+//                                 an opt-in for replay fidelity
+//   WReg32 tpc_cmd = 0x1F        invalidate i/d/l/t caches (+ prefetch)
+//   WReg32 tpc_execute = 1       push the descriptor
+//
+// The barrier bits copy the capture: plain writes carry no barriers, tpc_cmd
+// carries an engine barrier (its write must retire before execute).
+inline void build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,
+                          const uint64_t lut[4] = nullptr, uint32_t pulses = 0) {
+    b.wreg32(icache_base_hi, (uint32_t) (kernel_va >> 32), cb::barrier::none);
+    if (lut != nullptr) {
+        b.wreg32(lut_func256_lo, (uint32_t) lut[3], cb::barrier::none);
+        b.wreg32(lut_func256_hi, (uint32_t) (lut[3] >> 32), cb::barrier::none);
+        b.wreg32(lut_func128_lo, (uint32_t) lut[2], cb::barrier::none);
+        b.wreg32(lut_func128_hi, (uint32_t) (lut[2] >> 32), cb::barrier::none);
+        b.wreg32(lut_func64_lo, (uint32_t) lut[1], cb::barrier::none);
+        b.wreg32(lut_func64_hi, (uint32_t) (lut[1] >> 32), cb::barrier::none);
+        b.wreg32(lut_func32_lo, (uint32_t) lut[0], cb::barrier::none);
+        b.wreg32(lut_func32_hi, (uint32_t) (lut[0] >> 32), cb::barrier::none);
+    }
+    b.wreg32(icache_base_lo, (uint32_t) (kernel_va & 0xFFFFFFFFu), cb::barrier::none);
+    b.wreg32(qm_tensor_0, d.tensors[0].base_addr_lo, cb::barrier::none);
+    b.wreg_bulk(qm_tensor_0 + 4, reinterpret_cast<const uint32_t *>(&d) + 1,
+                (sizeof(desc) - 4) / sizeof(uint32_t), cb::barrier::none);
+    for (uint32_t i = 0; i < pulses; i++) {
+        b.wreg32(tpc_block_base + 0xE0, 1, cb::barrier::none);
+    }
+    b.wreg32(tpc_cmd, 0x1F, cb::barrier::eng);
+    b.wreg32(tpc_execute, 1, cb::barrier::none);
+}
+
+} // namespace ggml::gaudi::tpc
