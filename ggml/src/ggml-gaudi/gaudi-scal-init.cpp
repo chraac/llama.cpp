@@ -266,6 +266,9 @@ uint64_t scal_init_dccm_block(uint32_t core_id) {
         case 1:  return 0x1000007FFCEB0000ull;  // ARC_FARM_ARC1_DCCM0
         case 2:  return 0x1000007FFCED0000ull;  // ARC_FARM_ARC2_DCCM0
         case 3:  return 0x1000007FFCEF0000ull;  // ARC_FARM_ARC3_DCCM0
+        case 31: return 0x1000007FFC0C0000ull;  // DCORE0_MME0
+        case 41: return 0x1000007FFCC80000ull;  // DCORE0_PDMA0
+        case 42: return 0x1000007FFCC90000ull;  // DCORE0_PDMA1
         default: break;
     }
     if (core_id >= 6 && core_id <= 11) {           // dcore0 TPC0..TPC5, 0x10000 apart
@@ -651,6 +654,29 @@ void scal_init_fill_engine_config(fwcfg::engine_config & cfg, const engine_cfg_p
     // sfg_*, nic_edma_*, synapse (legacy sync scheme) stay zero
 }
 
+bringup_program scal_init_build_cq_program(uint32_t dcore, uint32_t cq, uint64_t counter_dev_va) {
+    bringup_program out = {};
+    cb::builder     b;
+    const uint64_t base = SM_GLBL_DCORE0_BASE + (uint64_t) dcore * SM_GLBL_DCORE_STRIDE;
+    const uint32_t lo   = (uint32_t) (counter_dev_va & 0xFFFFFFFFull);
+    const uint32_t hi   = (uint32_t) (counter_dev_va >> 32);
+    // scal's configureCQs() order: address, size, then 32-bit mode (clears the
+    // counter) followed by 64-bit mode
+    b.msg_long(base + SM_CQ_BASE_L + 4 * cq, lo, cb::barrier::none);
+    b.msg_long(base + SM_CQ_BASE_H + 4 * cq, hi, cb::barrier::none);
+    b.msg_long(base + SM_CQ_SIZE_LOG2 + 4 * cq, SM_CQ_SIZE_LOG2_VAL, cb::barrier::none);
+    b.msg_long(base + SM_CQ_INC_MODE + 4 * cq, 0, cb::barrier::none);
+    b.msg_long(base + SM_CQ_INC_MODE + 4 * cq, 1, cb::barrier::none);
+
+    const std::vector<uint8_t> & bytes = b.bytes();
+    if (bytes.size() > sizeof(out.bytes)) {
+        return out;
+    }
+    memcpy(out.bytes, bytes.data(), bytes.size());
+    out.size = (uint32_t) bytes.size();
+    return out;
+}
+
 // scal's own engine config for dcore0/tpc0 (arc 6, SP1 0x52000000), verbatim
 // from the CB oracle capture of 2026-10-26. Field offsets differ from our
 // 176-byte vendored struct (version 0x0, soset_pool_start 0x4, mon_start 0x8,
@@ -658,7 +684,7 @@ void scal_init_fill_engine_config(fwcfg::engine_config & cfg, const engine_cfg_p
 // engine_count_in_asic[5] 0x38, engine_index 0x4c, num_engines_in_group 0x50,
 // cmpt_csg_sob_base/count 0x54/0x58, psoc_arc_intr_addr 0x68,
 // synapse_params[16] 0x6c — [0] = sync_scheme_mode = 1, the G2 scheme).
-static const uint32_t k_engine_config_ref[63] = {
+static const uint32_t k_engine_config_ref_tpc[63] = {
     0x0000001a, 0x00006800, 0x00001828, 0x00001968, 0x00001928, 0x00001e2c, 0xfffff800,
     0x1000ffff, 0x00000001, 0x00004002, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000018, 0x00000002, 0x00000005, 0x00000002, 0x00000000, 0x00000000, 0x00000018,
@@ -670,12 +696,31 @@ static const uint32_t k_engine_config_ref[63] = {
     0x0000700b, 0x0000700c, 0x0000700d, 0x0000700e, 0x00000000, 0x00000000, 0x00000000,
 };
 
-bool scal_init_fill_engine_config_ref(uint8_t * dst, uint32_t size) {
-    if (dst == nullptr || size < sizeof(k_engine_config_ref)) {
+// Same capture, DCORE0_PDMA0 (arc 41, SP1 0x52002200) — a non-compute engine.
+// Differences from the TPC blob are exactly the per-core fields: no mon ids
+// (mon_start_id = illegal for non-compute), dccm_queue_count 2, engine_index 0,
+// num_engines_in_group 1, the cmpt-csg fields zero.
+static const uint32_t k_engine_config_ref_pdma[63] = {
+    0x0000001a, 0x00000000, 0xffffffff, 0x00000000, 0x00000000, 0x00000000, 0xfffff800,
+    0x1000ffff, 0x00000002, 0x00004006, 0x00004012, 0x00000000, 0x00000000, 0x00000000,
+    0x00000018, 0x00000002, 0x00000005, 0x00000002, 0x00000000, 0x00000000, 0x00000001,
+    0x00006400, 0x00001ff8, 0x00000180, 0x00000000, 0x00000000, 0xfcc4b13c, 0x00000001,
+    0x00010001, 0x00010001, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00007000, 0x00007001, 0x00007002, 0x00007003,
+    0x00007004, 0x00007005, 0x00007006, 0x00007007, 0x00007008, 0x00007009, 0x0000700a,
+    0x0000700b, 0x0000700c, 0x0000700d, 0x0000700e, 0x00000000, 0x00000000, 0x00000000,
+};
+
+bool scal_init_fill_engine_config_ref(uint8_t * dst, uint32_t size, uint32_t core_id) {
+    // PDMA0/1 are the only non-compute blobs captured so far
+    const uint32_t * src = (core_id == 41 || core_id == 42) ? k_engine_config_ref_pdma
+                                                           : k_engine_config_ref_tpc;
+    if (dst == nullptr || size < sizeof(k_engine_config_ref_tpc)) {
         return false;
     }
     memset(dst, 0, size);
-    memcpy(dst, k_engine_config_ref, sizeof(k_engine_config_ref));
+    memcpy(dst, src, sizeof(k_engine_config_ref_tpc));
     return true;
 }
 

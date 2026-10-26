@@ -138,7 +138,8 @@ constexpr uint32_t ENGINE_ARC_REG_CHECKPOINT = 0x20;
 constexpr uint64_t ARC_HBM_WINDOW      = 0x1001900000000000ull;
 constexpr uint32_t HBM_REGION_INDEX    = 5;
 constexpr uint32_t HBM_SLOT_BYTES      = 0x40000;  // c_image_hbm_size
-constexpr uint32_t HBM_POOL_SLOTS      = 8;        // core ids 0..7 cover ARCFARM_0-3 + dcore0 TPC0-2
+constexpr uint32_t HBM_POOL_SLOTS      = 48;       // covers every core id we drive (TPC0-5 = 6-11,
+                                                      // MME0 = 31, PDMA0/1 = 41/42); slot index == cpu id
 
 struct hbm_pool {
     uint64_t handle    = 0;
@@ -268,6 +269,22 @@ uint32_t scal_init_fence_sp_value(const core_config & c);
 
 bringup_program scal_init_build_config_program(const core_config & c);
 
+// Sync-manager global block (block_sob_glbl) per dcore, and the completion
+// queue registers scal's configureCQs() writes. A CQ's counter lives in DRAM
+// and the engine FW bumps it when work completes, so a CQ that points nowhere
+// is a decode error waiting to happen (oracle-notes §17: PDMA and TPC die the
+// same way, which is what pointed here).
+constexpr uint64_t SM_GLBL_DCORE0_BASE  = 0x1000007FFC11E000ull;  // mmDCORE0_SYNC_MNGR_GLBL_BASE
+constexpr uint64_t SM_GLBL_DCORE_STRIDE = 0x200000ull;            // dcore1 = dcore0 + 0x200000
+constexpr uint32_t SM_CQ_BASE_L         = 0x050;  // cq_base_addr_l[64]
+constexpr uint32_t SM_CQ_BASE_H         = 0x150;  // cq_base_addr_h[64]
+constexpr uint32_t SM_CQ_SIZE_LOG2      = 0x250;  // cq_size_log2[64]
+constexpr uint32_t SM_CQ_INC_MODE       = 0x850;  // cq_inc_mode[64]
+constexpr uint32_t SM_CQ_SIZE_LOG2_VAL  = 3;      // c_cq_size_log2: 8-byte counters
+
+// Point completion queue `cq` of `dcore` at a DRAM counter buffer.
+bringup_program scal_init_build_cq_program(uint32_t dcore, uint32_t cq, uint64_t counter_dev_va);
+
 // The engine config size scal registers in scratchpad 2 (SP2) for every engine
 // core on this box: 0xFC = 252 B (scheduler: 0x50C = 1292 B, which matches our
 // struct byte-for-byte). Our vendored engine_config is 176 B, so the box's
@@ -296,6 +313,6 @@ void scal_init_fill_engine_config(fwcfg::engine_config & cfg, const engine_cfg_p
 // 176-byte revision, so this is the only layout the box's FW has accepted so
 // far — it is a bring-up probe: it carries scal's own sob/monitor ids, which is
 // fine because nothing else in our process owns them.
-bool scal_init_fill_engine_config_ref(uint8_t * dst, uint32_t size);
+bool scal_init_fill_engine_config_ref(uint8_t * dst, uint32_t size, uint32_t core_id);
 
 }  // namespace ggml::gaudi

@@ -1005,3 +1005,51 @@ Next probes, cheapest first:
   field's offset is still unknown (candidates 0x14/0x18/0x1c, all constant or
   per-cluster in the capture), so this needs a scal run with a *second*
   NOP-kernel placement to diff against.
+
+### 17.1 PDMA control test + the completion-queue probe (same day)
+
+`fw_config_eng` is now target-parameterised (`GAUDI_M3B_CORE`): core 6 uses
+`eng_tpc_cmpt.bin` on qid 20, **core 41 (DCORE0_PDMA0) uses `eng_pdma_rx.bin`
+on qid 0** with DCCM `0x1000007FFCC80000`, and the HBM pool grew to 48 slots so
+slot 41 (`0xA40000`) exists. The captured PDMA0 config blob is embedded
+alongside the TPC one (non-compute: no mon ids, 2 DCCM queues, engine_index 0,
+num_engines_in_group 1).
+
+Result: **PDMA0 dies exactly like the TPC** — `PCIE_ADDR_DEC_ERR` within ~5 ms
+of RUN, before `eng_type`. So the failure is not compute-specific and not the
+TPC NOP kernel; every engine FW needs something we do not provide.
+
+The obvious shared dependency is the completion path: the FW bumps its CQ
+counter when work completes, and a CQ whose `cq_base_addr` points nowhere is a
+decode error. `configureCQs` writes `cq_base_addr_l/h`, `cq_size_log2` and
+`cq_inc_mode` in the dcore's sync-manager global block
+(`block_sob_glbl`: +0x050/+0x150/+0x250/+0x850, 64 entries each;
+`mmDCORE0_SYNC_MNGR_GLBL_BASE` = 0x1000007FFC11E000, stride 0x200000 per dcore,
+`c_cq_size_log2` = 3). A five-packet program doing exactly that for dcore0/cq0,
+pointing at a counter buffer carved out of our pool (slot 46), was added to the
+rung.
+
+**It never retires** — on qid 0 (PDMA0's own QMAN) *and* on qid 20
+(dcore0/tpc0), both with a clean `resetQMANs` first: the CS times out, the
+device takes another `PCIE_ADDR_DEC_ERR` (uncorrectable 37 -> 41) and
+self-resets. So the SM message write itself is the decode error.
+
+**And scal never writes that block either.** Across the whole capture, every
+SM-global `MsgLong` targets 0x1000007FFC31E000 (dcore1), 0x…51E000 (dcore2) or
+0x…71E000 (dcore3) — `0x1000007FFC11E000` (dcore0) appears *zero* times. Two
+readings: dcore0's SM global is not reachable/present on this part, or the
+engines of dcore0 are meant to use another dcore's SM (their configs' mon/sob
+ids carry sm index 3: `0x6400 = 3*8192 + 1024`, `0x1828 = 3*2048 + 40` — the
+same term for every TPC and PDMA core in the capture, i.e. one shared SM).
+
+Next probes, in order:
+
+1. Write the *same* CQ program at dcore1's global block (0x1000007FFC31E000).
+   If it retires, "dcore0's SM is unreachable" is confirmed and the address was
+   the whole problem; if it also faults, our QMANs cannot message SM blocks at
+   all and the enablement (externals / `cp_msg_base*` seeding before the write)
+   is the thing to find.
+2. Port `configureSMs` properly (allocateCompletionQueues + configureCQs +
+   configureMonitors) using the completion-group model, on the SM the engine
+   configs actually name — this is M4's `configSchedulers`/`configureSMs` half,
+   and it is now the direct prerequisite for any engine heartbeat.

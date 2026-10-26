@@ -205,7 +205,7 @@ TEST(gaudi_scal_init, sp0_is_the_lbu_fence_address) {
 TEST(gaudi_scal_init, reference_engine_config_matches_the_capture) {
     uint8_t  buf[256];
     uint32_t w[63] = {};
-    ASSERT_TRUE(scal_init_fill_engine_config_ref(buf, sizeof(buf)));
+    ASSERT_TRUE(scal_init_fill_engine_config_ref(buf, sizeof(buf), 6));
     memcpy(w, buf, sizeof(w));
     EXPECT_EQ(w[0x00 / 4], 0x0000001au);      // version
     EXPECT_EQ(w[0x20 / 4], 1u);               // dccm_queue_count (one DCCM queue)
@@ -214,5 +214,5 @@ TEST(gaudi_scal_init, reference_engine_config_matches_the_capture) {
     EXPECT_EQ(w[0x68 / 4], 0xfcc4b13cu);      // psoc_arc_intr_addr
     EXPECT_EQ(w[0x6c / 4], 1u);               // synapse_params[0] = G2 sync scheme
     // a buffer shorter than the blob is rejected, never truncated
-    EXPECT_FALSE(scal_init_fill_engine_config_ref(buf, 251));
+    EXPECT_FALSE(scal_init_fill_engine_config_ref(buf, 251, 6));
 }

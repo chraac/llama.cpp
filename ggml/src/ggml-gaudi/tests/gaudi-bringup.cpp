@@ -1030,8 +1030,36 @@ int rung_fw_config_eng() {
     }
     setenv("GAUDI_SUBMIT", "legacy", 1);
 
-    const uint32_t qid  = s.launch_qid();               // 20 = dcore0/tpc0
-    const uint32_t core = CPU_ID_TPC_QMAN_ARC0;         // 6
+    // M3b targets: each core's own qman and its own FW image
+    // (scal_data_gaudi2.h + configs/gaudi2/default.json). GAUDI_M3B_CORE picks
+    // one; 41 is the non-compute control (no TPC NOP kernel involved).
+    struct m3b_target {
+        uint32_t     core;
+        uint32_t     qid;
+        const char * image;
+    };
+    static const m3b_target k_targets[] = {
+        { CPU_ID_TPC_QMAN_ARC0, 20, "eng_tpc_cmpt.bin" },  // DCORE0_TPC0, compute
+        { 41,                   0,  "eng_pdma_rx.bin"  },   // DCORE0_PDMA0, non-compute
+    };
+    uint32_t want = CPU_ID_TPC_QMAN_ARC0;
+    if (const char * cv = getenv("GAUDI_M3B_CORE"); cv != nullptr && cv[0] != '\0') {
+        want = (uint32_t) strtoul(cv, nullptr, 0);
+    }
+    const m3b_target * tgt = nullptr;
+    for (const auto & t : k_targets) {
+        if (t.core == want) {
+            tgt = &t;
+            break;
+        }
+    }
+    if (tgt == nullptr) {
+        printf("[FWC FAIL] unsupported core %u (targets: 6, 41)\n", want);
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint32_t qid  = tgt->qid;
+    const uint32_t core = tgt->core;
     if (!bringup_reset_qman(s, qid, "FWC")) {
         hlthunk_close(fd);
         return 1;
@@ -1040,7 +1068,7 @@ int rung_fw_config_eng() {
     const std::string dir = g_fw_dir.empty() ? "/opt/habanalabs/engines_fw" : g_fw_dir;
     fw_image          eng;
     std::string       err;
-    if (!scal_init_load_fw_image(dir + "/eng_tpc_cmpt.bin", eng, &err)) {
+    if (!scal_init_load_fw_image(dir + "/" + tgt->image, eng, &err)) {
         printf("[FWC FAIL] engine image: %s\n", err.c_str());
         hlthunk_close(fd);
         return 1;
@@ -1123,7 +1151,7 @@ int rung_fw_config_eng() {
         // probe: scal's own captured engine config, byte for byte (oracle-notes
         // §17). Discriminates "our config struct is wrong" from "something else
         // about the FW bring-up is wrong".
-        if (!scal_init_fill_engine_config_ref(cfg_blob.data(), (uint32_t) cfg_blob.size())) {
+        if (!scal_init_fill_engine_config_ref(cfg_blob.data(), (uint32_t) cfg_blob.size(), core)) {
             printf("[FWC FAIL] reference config needs %u B (have %u)\n", SCAL_ENGINE_CONFIG_BYTES,
                    (uint32_t) cfg_blob.size());
             scal_init_release_hbm(fd, pool);
@@ -1144,6 +1172,41 @@ int rung_fw_config_eng() {
            "psoc_intr 0x%llx)\n",
            (uint32_t) cfg_blob.size(), (uint32_t) sizeof(cfg), cfg_core_addr, params.sob_first,
            params.mon_first, (unsigned long long) params.psoc_intr_addr);
+
+    // One completion queue for this dcore, pointed at a counter buffer we own
+    // (pool slot 46): the engine FW bumps the CQ counter when work completes, so
+    // the CQ has to point at real memory before the core is RUN.
+    //
+    // SM writes go out over the LBW fabric, which scal only drives from a QMAN
+    // of the *same dcore* (its configureCQs programs run on dcore1 qids for
+    // dcore1's SM), so this rides qid 20 rather than the target's own qid —
+    // from qid 0 (PDMA, a global QMAN) the same program never retired.
+    {
+        const uint32_t        sm_qid  = 20;  // dcore0/tpc0
+        const uint64_t        ctr_va  = pool.device_va + (uint64_t) 46 * HBM_SLOT_BYTES;
+        const bringup_program cq_prog = scal_init_build_cq_program(0 /*dcore*/, 0 /*cq*/, ctr_va);
+        hlthunk_session::cb_buffer cb;
+        if (!bringup_reset_qman(s, sm_qid, "FWC-CQ") || cq_prog.size == 0 ||
+            !s.alloc_cb(cb, cq_prog.size)) {
+            printf("[FWC FAIL] cq program: setup\n");
+            scal_init_release_hbm(fd, pool);
+            hlthunk_close(fd);
+            return 1;
+        }
+        memcpy(cb.host, cq_prog.bytes, cq_prog.size);
+        const uint64_t seq    = s.submit(cb, cq_prog.size, sm_qid);
+        uint32_t       status = 0xFFFF;
+        const bool     ok     = seq != 0 && s.wait(seq, g_timeout_us, &status);
+        printf("[FWC %s] cq0 -> counter 0x%llx (%u B program on qid %u) %s (status %u)\n",
+               ok ? "INFO" : "FAIL", (unsigned long long) ctr_va, cq_prog.size, sm_qid,
+               ok ? "completed" : "did NOT complete", status);
+        s.free_cb(cb);
+        if (!ok) {
+            scal_init_release_hbm(fd, pool);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
 
     core_config cc;
     cc.core_id       = core;
