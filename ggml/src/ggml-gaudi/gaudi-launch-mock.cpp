@@ -83,6 +83,40 @@ class mock_launcher : public launcher {
         GGML_LOG_INFO("gaudi-mock: launcher up (compute %s)\n", compute_ ? "on" : "off");
     }
 
+    // MUL_MAT GEMV: w {K,N} FCD-first, x {K}, out {N}; one work item per row
+    int compute_gemv_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_f32: bad descriptor geometry%c", 10);
+            return -1;
+        }
+
+        const gaudi_tensor_view & x = d.tensors[0];
+        const gaudi_tensor_view & w = d.tensors[1];
+        const gaudi_tensor_view & o = d.tensors[2];
+
+        if (x.element_size != 4 || w.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_f32: non-f32 operand%c", 10);
+            return -1;
+        }
+
+        const uint32_t k = w.dims[0];
+        const uint32_t n = w.dims[1];
+
+        const float * px = (const float *) x.device_addr;
+        const float * pw = (const float *) w.device_addr;
+        float *       po = (float *) o.device_addr;
+
+        for (uint32_t row = 0; row < n; row++) {
+            float acc = 0.0f;
+            for (uint32_t i = 0; i < k; i++) {
+                acc += px[i] * pw[row * k + i];
+            }
+            po[row] = acc;
+        }
+
+        return 0;
+    }
+
     int launch(const gaudi_launch_desc & d) override {
         records_.push_back(d);
 
@@ -92,6 +126,10 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_add_f32") == 0) {
             return compute_add_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gemv_f32") == 0) {
+            return compute_gemv_f32(d);
         }
 
         GGML_LOG_WARN("gaudi-mock: no CPU compute for kernel %s (recorded only)\n", d.kernel_name);

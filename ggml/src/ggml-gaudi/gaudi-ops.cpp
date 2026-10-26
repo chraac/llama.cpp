@@ -42,6 +42,17 @@ static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view(const ggml_tensor * t) {
         v.dims[i] = (uint32_t) t->ne[i];  // ggml ne[] is already FCD-first
     }
 
+    // Trim trailing degenerate dims: the descriptor's valid-dim mask / last_dim
+    // must describe the tensor's *rank*, like the test core's TensorDesc2
+    // (DIM = the tensor's dim count). A {K, N, 1, 1} weight must go out as a
+    // 2-D descriptor, not a 4-D one — the AGU index math differs.
+    for (int i = GAUDI_MAX_DIMS - 1; i > 0; i--) {
+        if (v.dims[i] != 1) {
+            break;
+        }
+        v.dims[i] = 0;
+    }
+
     return v;
 }
 
@@ -69,6 +80,27 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.tensors[0]     = gaudi_tensor_view_flat(dst->src[0]);
                 d.tensors[1]     = gaudi_tensor_view_flat(dst->src[1]);
                 d.tensors[2]     = gaudi_tensor_view_flat(dst);
+                d.n_inputs       = 2;
+                d.n_outputs      = 1;
+
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_MUL_MAT:
+            {
+                // GEMV: one work item per output row, K inside the row
+                // (kernels/gemv_f32_gaudi2.c — index space dim0 = N rows).
+                // Tensor order matches the kernel signature:
+                // (activation, weight, output).
+                const ggml_tensor * w = dst->src[0];  // {K, N}, FCD-first
+                const ggml_tensor * x = dst->src[1];  // {K, 1}
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+
+                d.kernel_name    = "ggml_gemv_f32";
+                d.index_space[0] = (uint32_t) w->ne[1];
+                d.tensors[0]     = gaudi_tensor_view(x);
+                d.tensors[1]     = gaudi_tensor_view(w);
+                d.tensors[2]     = gaudi_tensor_view(dst);
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
 

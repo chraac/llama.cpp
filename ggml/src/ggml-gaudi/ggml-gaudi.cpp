@@ -646,11 +646,30 @@ struct ggml_backend_gaudi_device_impl {
             return true;
         }
 
-        // H1 claims the first rung of the ladder only: ADD on contiguous
-        // f32 tensors. The mock launcher CPU-computes it under the stub
-        // (GGML_GAUDI_STUB_COMPUTE=1); non-f32 ADD cases report "not
-        // supported" and stay on other backends. MUL_MAT GEMV and the dtype
-        // ladder follow with real kernels (H2/H4).
+        // Claimed ops: ADD (contiguous f32, same shape) and MUL_MAT in the
+        // GEMV form (f32 weights, single-column activation). The mock launcher
+        // CPU-computes both under the stub (GGML_GAUDI_STUB_COMPUTE=1);
+        // everything else stays on other backends until its kernel lands.
+        if (op->op == GGML_OP_MUL_MAT) {
+            const struct ggml_tensor * w   = op->src[0];
+            const struct ggml_tensor * x   = op->src[1];
+            if (w == nullptr || x == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) {
+                return false;
+            }
+            // GEMV only: one activation column, one output row per weight row
+            if (x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || op->ne[1] != 1 || op->ne[2] != 1 ||
+                op->ne[3] != 1) {
+                return false;
+            }
+            if (w->ne[0] != x->ne[0] || op->ne[0] != w->ne[1]) {
+                return false;
+            }
+            return ggml_is_contiguous(op) && ggml_is_contiguous(w) && ggml_is_contiguous(x);
+        }
+
         if (op->op != GGML_OP_ADD) {
             return false;
         }
