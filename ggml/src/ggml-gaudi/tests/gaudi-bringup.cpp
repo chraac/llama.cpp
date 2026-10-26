@@ -1708,50 +1708,58 @@ void sm_snapshot(int fd, uint32_t dcore, const char * tag) {
     }
 }
 
-// Full-block dump of every dcore's SM GLBL + OBJS blocks (the state diff at
-// RUN, oracle-notes §18.2/§18.3): the oracle dumps the same blocks around
-// scal's scheduler RUN, tools/hl_sm_diff.py pairs the files. Called just
-// BEFORE our RUN — the FW faults within microseconds of it, so a post-RUN
-// snapshot cannot exist. dcore0's blocks are expected to fail (dark SM).
-void sm_dump_blocks(int fd, const char * dir, const char * tag) {
-    const uint64_t bases[2] = { sm_glbl::OBJS_DCORE0_BASE, sm_glbl::GLBL_DCORE0_BASE };
-    const char *  names[2]  = { "objs", "glbl" };
-    for (uint32_t d = 0; d < 4; d++) {
-        for (int b = 0; b < 2; b++) {
-            const uint64_t base = bases[b] + (uint64_t) d * sm_glbl::DCORE_STRIDE;
-            uint32_t       size   = 0;
-            uint64_t       handle = 0;
-            if (hlthunk_get_hw_block(fd, base, &size, &handle) != 0 || handle == 0 || size == 0) {
-                printf("[SM-DUMP INFO] dcore %u %s unavailable\n", d, names[b]);
-                continue;
-            }
-            uint8_t * blk    = nullptr;
-            bool      mapped = false;
-            if (gaudi_hlthunk_is_stub()) {
-                blk = (uint8_t *) (uintptr_t) handle;
-            } else {
-                void * p = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, (off_t) handle);
-                if (p == MAP_FAILED) {
-                    printf("[SM-DUMP WARN] dcore %u %s map failed\n", d, names[b]);
-                    continue;
-                }
-                blk    = (uint8_t *) p;
-                mapped = true;
-            }
-            char path[512];
-            snprintf(path, sizeof(path), "%s/sm_%s_%s_d%u.bin", dir, tag, names[b], d);
-            FILE * f = fopen(path, "wb");
-            if (f) {
-                fwrite(blk, 1, size, f);
-                fclose(f);
-            }
-            printf("[SM-DUMP INFO] dcore %u %s size %u -> %s\n", d, names[b], size,
-                   f ? path : "(write failed)");
-            if (mapped) {
-                munmap(blk, size);
-            }
-        }
+// Full-block dump of the SM GLBL + OBJS blocks (the state diff at RUN,
+// oracle-notes §18.2/§18.3): the oracle dumps the same blocks around scal's
+// scheduler RUN, tools/hl_sm_diff.py pairs the files. Called just BEFORE our
+// RUN — the FW faults within microseconds of it, so a post-RUN snapshot
+// cannot exist. dcore0 is not probed: its SM blocks are dark on this part
+// (§17.2) and even a get_hw_block on them faults the device (card-observed
+// 2026-10-26 — the oracle's dcore0 probe poisoned a whole scal capture).
+void sm_dump_one(int fd, const char * dir, const char * tag, uint32_t d, int b) {
+    static const uint64_t bases[2] = { sm_glbl::OBJS_DCORE0_BASE, sm_glbl::GLBL_DCORE0_BASE };
+    static const char *  names[2]  = { "objs", "glbl" };
+    const uint64_t base = bases[b] + (uint64_t) d * sm_glbl::DCORE_STRIDE;
+    uint32_t       size   = 0;
+    uint64_t       handle = 0;
+    if (hlthunk_get_hw_block(fd, base, &size, &handle) != 0 || handle == 0 || size == 0) {
+        printf("[SM-DUMP INFO] dcore %u %s unavailable\n", d, names[b]);
+        return;
     }
+    uint8_t * blk    = nullptr;
+    bool      mapped = false;
+    if (gaudi_hlthunk_is_stub()) {
+        blk = (uint8_t *) (uintptr_t) handle;
+    } else {
+        void * p = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, (off_t) handle);
+        if (p == MAP_FAILED) {
+            printf("[SM-DUMP WARN] dcore %u %s map failed\n", d, names[b]);
+            return;
+        }
+        blk    = (uint8_t *) p;
+        mapped = true;
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/sm_%s_%s_d%u.bin", dir, tag, names[b], d);
+    FILE * f = fopen(path, "wb");
+    if (f) {
+        fwrite(blk, 1, size, f);
+        fclose(f);
+    }
+    printf("[SM-DUMP INFO] dcore %u %s size %u -> %s\n", d, names[b], size, f ? path : "(write failed)");
+    if (mapped) {
+        munmap(blk, size);
+    }
+}
+
+void sm_dump_blocks(int fd, const char * dir, const char * tag) {
+    // the three OBJS blocks, host-proven on the card: a pre-RUN 4th block map
+    // faults a process that already holds many block maps (the oracle's scal
+    // captures died on exactly the 4th, 2026-10-26), and the GLBL blocks other
+    // than dcore1's are not host-mappable at all. The GLBL dump therefore has
+    // its own call site where the CQ state is already final.
+    sm_dump_one(fd, dir, tag, 1, 0);  // dcore1 objs
+    sm_dump_one(fd, dir, tag, 2, 0);  // dcore2 objs
+    sm_dump_one(fd, dir, tag, 3, 0);  // dcore3 objs
 }
 
 
@@ -2182,6 +2190,13 @@ int rung_fw_bringup() {
         }
         if (rc == 0) {
             printf("[FWB-SM PASS] SM environments configured (dcores %u, %u)\n", sched_dcore, eng_dcore);
+            // the GLBL/CQ-bank state is final here and nothing writes it again
+            // before RUN; dump it now because a 4th block map at the pre-RUN
+            // point can fault the device (see sm_dump_blocks)
+            const char * sm_dir = getenv("GAUDI_FW_SM_DUMP");
+            if (sm_dir && *sm_dir) {
+                sm_dump_one(fd, sm_dir, "ours", 1, 1);  // dcore1 glbl
+            }
         }
     }
 
