@@ -49,10 +49,13 @@ constexpr uint32_t SCHED_ARC_CMD_NOP                 = 1;
 
 // engine ARC cpu ids (gaudi2_arc_common_packets.h)
 constexpr uint32_t CPU_ID_SCHED_ARC0      = 0;
+constexpr uint32_t CPU_ID_SCHED_ARC4      = 4;   // DCORE1_MME_0's QM ARC — a scheduler
+constexpr uint32_t CPU_ID_SCHED_ARC5      = 5;   // DCORE3_MME_0's QM ARC — a scheduler
 constexpr uint32_t CPU_ID_TPC_QMAN_ARC0   = 6;   // + n: ARC n owns dcore(n/6)/tpc(n%6)
 constexpr uint32_t CPU_ID_TPC_QMAN_ARC24  = 30;  // the isolated 25th TPC
-constexpr uint32_t CPU_ID_MME_QMAN_ARC0   = 31;
-constexpr uint32_t CPU_ID_EDMA_QMAN_ARC0  = 33;
+constexpr uint32_t CPU_ID_MME_QMAN_ARC0   = 31;  // DCORE0_MME_0
+constexpr uint32_t CPU_ID_MME_QMAN_ARC1   = 32;  // DCORE2_MME_0 (dcore1/3 are schedulers)
+constexpr uint32_t CPU_ID_EDMA_QMAN_ARC0  = 33;  // + n: dcore(n/2) edma(n%2)
 constexpr uint32_t CPU_ID_PDMA_QMAN_ARC0  = 41;  // PDMA_0 channels
 constexpr uint32_t CPU_ID_PDMA_QMAN_ARC1  = 42;  // PDMA_1 channels
 constexpr uint32_t CPU_ID_ALL             = 0xFE;  // broadcast to every engine ARC
@@ -127,6 +130,31 @@ constexpr uint32_t gaudi2_queue_to_arc_cpu(uint32_t qid) {
     if (qid >= GAUDI2_QID_DCORE3_TPC_0_0 && qid < GAUDI2_QID_DCORE3_TPC_0_0 + GAUDI2_PQ_PER_QMAN * GAUDI2_TPC_PER_DCORE) {
         return CPU_ID_TPC_QMAN_ARC0 + 3 * GAUDI2_TPC_PER_DCORE +
                (qid - GAUDI2_QID_DCORE3_TPC_0_0) / GAUDI2_PQ_PER_QMAN;
+    }
+    // MME blocks: dcore0 -> ARC31 (engine), dcore2 -> ARC32 (engine); the
+    // dcore1/dcore3 MME QM ARCs are the slave schedulers ARC4/ARC5
+    if (qid >= GAUDI2_QID_DCORE0_MME_0_0 && qid < GAUDI2_QID_DCORE0_MME_0_0 + GAUDI2_PQ_PER_QMAN) {
+        return CPU_ID_MME_QMAN_ARC0;
+    }
+    if (qid >= GAUDI2_QID_DCORE1_MME_0_0 && qid < GAUDI2_QID_DCORE1_MME_0_0 + GAUDI2_PQ_PER_QMAN) {
+        return CPU_ID_SCHED_ARC4;
+    }
+    if (qid >= GAUDI2_QID_DCORE2_MME_0_0 && qid < GAUDI2_QID_DCORE2_MME_0_0 + GAUDI2_PQ_PER_QMAN) {
+        return CPU_ID_MME_QMAN_ARC1;
+    }
+    if (qid >= GAUDI2_QID_DCORE3_MME_0_0 && qid < GAUDI2_QID_DCORE3_MME_0_0 + GAUDI2_PQ_PER_QMAN) {
+        return CPU_ID_SCHED_ARC5;
+    }
+    // EDMA blocks: 2 engines per dcore, 4 qids each (dcore0..3 starts below)
+    {
+        constexpr uint32_t edma_start[4] = { GAUDI2_QID_DCORE0_EDMA_0_0, GAUDI2_QID_DCORE1_EDMA_0_0,
+                                             GAUDI2_QID_DCORE2_EDMA_0_0, GAUDI2_QID_DCORE3_EDMA_0_0 };
+        for (uint32_t d = 0; d < 4; d++) {
+            if (qid >= edma_start[d] && qid < edma_start[d] + 2 * GAUDI2_PQ_PER_QMAN) {
+                return CPU_ID_EDMA_QMAN_ARC0 + 2 * d +
+                       (qid - edma_start[d]) / GAUDI2_PQ_PER_QMAN;
+            }
+        }
     }
     return GAUDI2_ARC_CPU_INVALID;
 }

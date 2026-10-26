@@ -294,6 +294,11 @@ builder & builder::align_to(size_t bytes) {
     return *this;
 }
 
+builder & builder::raw_bytes(const void * data, size_t size) {
+    append(data, size);
+    return *this;
+}
+
 void builder::apply_patch(uint32_t id, uint64_t value) {
     for (const auto & p : patches_) {
         if (p.id != id) {

@@ -24,7 +24,9 @@
 // UAPI enum (habanalabs_accel.h @ 1.24.2-481, vendored into the builder image
 // at /usr/local/include/drm; extracted 2026-10-23 — see h3-oracle-notes.md
 // §4): 4 streams per engine queue (NUM_OF_PQ_PER_QMAN), TPC stride 4 within a
-// dcore, dcore stride 40, the last TPC (dcore0/tpc6) sits at 44.
+// dcore, and per-dcore EDMA/MME/TPC blocks at the starts below (the dcore
+// stride is 0x38 qids but each block is a different size, so the per-dcore
+// starts are tabulated, not derived).
 
 #pragma once
 
@@ -34,14 +36,30 @@ namespace ggml::gaudi {
 
 constexpr uint32_t GAUDI2_QID_PDMA_0_0          = 0;   // copy channel: first user-owned PDMA
 constexpr uint32_t GAUDI2_QID_DCORE0_EDMA_0_0   = 8;
+constexpr uint32_t GAUDI2_QID_DCORE0_MME_0_0    = 16;
 constexpr uint32_t GAUDI2_QID_DCORE0_TPC_0_0    = 20;  // launch queue: dcore0/tpc0/stream0
-constexpr uint32_t GAUDI2_QID_DCORE0_TPC_1_0    = 24;
 constexpr uint32_t GAUDI2_QID_DCORE0_TPC_5_0    = 40;
 constexpr uint32_t GAUDI2_QID_DCORE0_TPC_6_0    = 44;  // the 25th TPC lives on dcore0
-constexpr uint32_t GAUDI2_QID_DCORE1_TPC_0_0    = 60;  // dcore1 block starts after its MME
-constexpr uint32_t GAUDI2_QID_DCORE2_TPC_0_0    = 96;  // 84 EDMA + 8, 92 MME + 4
-constexpr uint32_t GAUDI2_QID_DCORE3_TPC_0_0    = 132; // 120 EDMA, 128 MME
+constexpr uint32_t GAUDI2_QID_DCORE1_EDMA_0_0   = 48;
+constexpr uint32_t GAUDI2_QID_DCORE1_MME_0_0    = 56;  // MME-slave scheduler ARC4
+constexpr uint32_t GAUDI2_QID_DCORE1_TPC_0_0    = 60;  // compute-media scheduler ARC0
+constexpr uint32_t GAUDI2_QID_DCORE2_EDMA_0_0   = 84;
+constexpr uint32_t GAUDI2_QID_DCORE2_MME_0_0    = 92;  // MME engine ARC (CPU 32)
+constexpr uint32_t GAUDI2_QID_DCORE2_TPC_0_0    = 96;
+constexpr uint32_t GAUDI2_QID_DCORE3_EDMA_0_0   = 120;
+constexpr uint32_t GAUDI2_QID_DCORE3_MME_0_0    = 128; // MME-slave scheduler ARC5
+constexpr uint32_t GAUDI2_QID_DCORE3_TPC_0_0    = 132;
 constexpr uint32_t GAUDI2_QID_CPU_PQ            = 260;
+
+// the scheduler ARC qmans (scal configs/gaudi2/default.json + the capture,
+// oracle-notes §18): the ARC-farm schedulers ride dcore1 TPC qmans, the two
+// MME-slave schedulers their own MME qmans
+constexpr uint32_t GAUDI2_QID_SCHED_ARCFARM_0    = GAUDI2_QID_DCORE1_TPC_0_0 + 0;   // compute+media, arc 0
+constexpr uint32_t GAUDI2_QID_SCHED_ARCFARM_1    = GAUDI2_QID_DCORE1_TPC_0_0 + 4;   // scaleout recv, arc 1
+constexpr uint32_t GAUDI2_QID_SCHED_ARCFARM_2    = GAUDI2_QID_DCORE1_TPC_0_0 + 8;   // scaleout send, arc 2
+constexpr uint32_t GAUDI2_QID_SCHED_ARCFARM_3    = GAUDI2_QID_DCORE1_TPC_0_0 + 12;  // gc+reduction, arc 3
+constexpr uint32_t GAUDI2_QID_SCHED_DCORE1_MME   = GAUDI2_QID_DCORE1_MME_0_0;       // scaleup recv, arc 4
+constexpr uint32_t GAUDI2_QID_SCHED_DCORE3_MME   = GAUDI2_QID_DCORE3_MME_0_0;       // scaleup send, arc 5
 
 constexpr uint32_t GAUDI2_PQ_PER_QMAN = 4;   // streams per engine queue
 constexpr uint32_t GAUDI2_TPC_PER_DCORE = 6;
@@ -69,6 +87,25 @@ constexpr uint32_t gaudi2_tpc_qid(uint32_t tpc_index, uint32_t stream = 0) {
 // PDMA queue id: channel c (0..3), stream s (0..3) — PDMA_0_0 = 0, ch1 = 4.
 constexpr uint32_t gaudi2_pdma_qid(uint32_t channel, uint32_t stream = 0) {
     return GAUDI2_QID_PDMA_0_0 + channel * GAUDI2_PQ_PER_QMAN + stream;
+}
+
+// which dcore's sync manager a queue's QMAN can message (§17.2: SM-global
+// writes only retire from a QMAN of the same dcore). The global QMANs
+// (PDMA, CPU PQ) have no dcore SM of their own -> 4 (invalid; callers check).
+constexpr uint32_t gaudi2_qid_dcore(uint32_t qid) {
+    if (qid >= GAUDI2_QID_DCORE0_EDMA_0_0 && qid < GAUDI2_QID_DCORE1_EDMA_0_0) {
+        return 0;
+    }
+    if (qid >= GAUDI2_QID_DCORE1_EDMA_0_0 && qid < GAUDI2_QID_DCORE2_EDMA_0_0) {
+        return 1;
+    }
+    if (qid >= GAUDI2_QID_DCORE2_EDMA_0_0 && qid < GAUDI2_QID_DCORE3_EDMA_0_0) {
+        return 2;
+    }
+    if (qid >= GAUDI2_QID_DCORE3_EDMA_0_0 && qid < GAUDI2_QID_CPU_PQ) {
+        return 3;
+    }
+    return 4;  // PDMA/NIC/ROT/CPU: global queues
 }
 
 } // namespace ggml::gaudi

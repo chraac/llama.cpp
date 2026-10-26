@@ -73,6 +73,13 @@ class hlthunk_session {
     uint32_t copy_qid() const { return copy_qid_; }
     uint32_t launch_qid() const { return launch_qid_; }
 
+    // Which dcore's sync manager the completion DB programs. The SM-global
+    // writes must come from a QMAN of the same dcore (§17.2). Derived from
+    // the submitting qid when it is an engine queue; global queues (PDMA)
+    // have no dcore of their own, so the historic dcore0 default applies and
+    // GGML_GAUDI_SM_DCORE overrides either choice.
+    static uint32_t completion_dcore(uint32_t qid);
+
     // a user CB: 64B-aligned host memory with the 4K ARC-suffix headroom
     // (oracle §2), mapped into the device MMU. The headroom is where the
     // sched-ARC completion tail lands at submit time

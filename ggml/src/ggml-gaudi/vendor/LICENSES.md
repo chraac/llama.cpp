@@ -9,6 +9,7 @@ modification is noted in the file itself.
 | `gaudi2_packets.h` | [hl-thunk-open](https://github.com/HabanaAI/hl-thunk-open) `include/specs/gaudi2/gaudi2_packets.h` | MIT (SPDX) | `2a0673214b7ac03fefac5639b53d63fc3206ec49` |
 | `asic_reg/gaudi2/dcore0_tpc0_cfg_regs.h` | hl-thunk-open `include/specs/gaudi2/asic_reg/` | MIT (SPDX) | `2a0673214b7ac03fefac5639b53d63fc3206ec49` |
 | `asic_reg/gaudi2/dcore0_tpc0_qm_regs.h` | hl-thunk-open `include/specs/gaudi2/asic_reg/` | MIT (SPDX) | `2a0673214b7ac03fefac5639b53d63fc3206ec49` |
+| `asic_reg/gaudi2/sob_glbl_regs.h`, `sob_objs_regs.h`, `qman_arc_aux_regs.h`, `arc_dup_eng_regs.h`, `gaudi2_blocks.h` | [Intel_Gaudi3_Software](https://github.com/intel/Intel_Gaudi3_Software) `specs/gaudi2/asic_reg_structs/` (sob_glbl, sob_objs, qman_arc_aux, arc_dup_eng) and `specs/gaudi2/asic_reg/gaudi2_blocks.h` | MIT (`COPYING.MIT` at the repo root) | local tree, 2026-10-26 (H4 M4) |
 | `tpc_elf_api.hpp` | [SynapseAI_Core](https://github.com/HabanaAI/SynapseAI_Core) `external_includes/tpc_elf_api.hpp` | MIT (SPDX) | master (2026-10-22 clone) |
 | `scal/gaudi2_stream_pkts.h` | [Intel_Gaudi3_Software](https://github.com/intel/Intel_Gaudi3_Software) `qman_fw/engines-arc/include/gaudi2_arc_{host,sched,eng,common}_packets.h`, `scal/{include/scal.h,src/platform/gaudi2/scal_{rt,init}_gaudi2.cpp}`, `specs/gaudi2/asic_reg/arc_farm_arc0_*_regs.h` | MIT (`COPYING.MIT` at the repo root; the `qman_fw` headers carry SPDX-MIT tags) | local tree, 2026-10-25 |
 
@@ -16,6 +17,14 @@ Local modifications:
 
 - `gaudi2_packets.h` — off-Linux `__u*` typedef stand-ins replacing
   `<linux/types.h>` (comment in place); no layout change.
+- `asic_reg/gaudi2/{sob_glbl,sob_objs,qman_arc_aux,arc_dup_eng}_regs.h` and
+  `gaudi2_blocks.h` — **not verbatim**: the upstream headers are auto-generated
+  bitfield structs under `namespace gaudi2`; these are the register subsets the
+  SM environment and the scheduler program use, re-expressed as explicit
+  offsets and dword encoders (`sob_obj_word`, `mon_config_word`, `mon_arm_word`,
+  `sched_mon_exp_comp_fence`) so there is no bitfield/packing UB and the golden
+  tests pin bytes. Each encoder is `static_assert`ed against scal's own
+  captured words (h3-oracle-notes.md §18).
 - `scal/gaudi2_stream_pkts.h` — **not verbatim**: a dword-explicit
   re-expression of the packet/register layouts (same approach as
   `../gaudi-arc-cmds.h`) so there is no bitfield or packing UB and the golden

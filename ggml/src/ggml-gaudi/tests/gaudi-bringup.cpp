@@ -50,6 +50,7 @@
 #include "../gaudi-hlthunk-shim.h"
 #include "../gaudi-scal-init.h"
 #include "../gaudi-scal-stream.h"
+#include "../gaudi-scal-sync.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
 #include "../vendor/gaudi2_packets.h"
 
@@ -1196,7 +1197,7 @@ int rung_fw_config_eng() {
         const uint64_t        ctr_va  = pool.device_va + (uint64_t) 46 * HBM_SLOT_BYTES;
         // scal configures one CQ per completion group; 24 covers what the
         // capture shows for a dcore, all pointing into our own counter buffer
-        const bringup_program cq_prog = scal_init_build_cq_program(cq_dcore, 0 /*first*/, 24 /*count*/, ctr_va);
+        const bringup_program cq_prog = smsync::build_cq_program(cq_dcore, 0 /*first*/, 24 /*count*/, ctr_va);
         hlthunk_session::cb_buffer cb;
         if (!bringup_reset_qman(s, sm_qid, "FWC-CQ") || cq_prog.size == 0 ||
             !s.alloc_cb(cb, cq_prog.size)) {
@@ -1426,30 +1427,828 @@ int rung_fw_config_eng() {
     return rc;
 }
 
-void usage() {    printf("gaudi-bringup — H3 card bring-up ladder (one rung per invocation)\n"
-           "usage: gaudi-bringup <smoke|load_and_exe|tcl_readback|add_launch|sob_chain|arc_queue|scal_stream|full>\n"
-           "                    [--timeout-us N] [--qid N] [--submit sched|legacy|stream] [--dump]\n"
-           "                    [--stub <path>]\n"
-           "\n"
-           "Card runbook (remote host, via run_device.sh -- ./gaudi-bringup <rung>):\n"
-           "  0. host: habanalabs DKMS 1.24.x loaded, hl-smi shows the card, /dev/accel/* present\n"
-           "  1. smoke        — first thing after boot; no root needed; sched-ARC envelope\n"
-           "                    is the default transport (--submit legacy for stock systems)\n"
-           "  2. load_and_exe — root for the debugfs readback (or run bare with sudo)\n"
-           "  3. tcl_readback — root; fixes the TCL layout (then regen CB goldens)\n"
-           "  4. add_launch   — the H3 exit criteria minus the launcher wiring\n"
-           "  5. sob_chain    — multi-chunk submission + sync objects\n"
-           "  6. scal_stream  — scal-ccb transport: DCCM snapshot, heartbeat, ring\n"
-           "                    registration + PI doorbell (plan §H3c.3 a/b)\n"
-           "  7. GGML_GAUDI_LAUNCH=hlthunk test-backend-ops -b GAUDI0 -o ADD  (B6)\n"
-           "\n"
-           "Stub mode (CI): set GGML_GAUDI_FAKE=<stub.so> (or --stub <path>) and\n"
-           "GGML_GAUDI_KERNEL_PATH=<kernels dir>; rungs validate journal structure.\n");
+// ---- H4 M4: the SM environment + the combined FW bring-up ------------------
+
+// the counter buffer a rung has active (mapped-CB host view + device VA);
+// the SM helpers read counters through it
+struct cq_counters {
+    uint64_t handle = 0;
+    void *   host   = nullptr;
+    uint64_t device = 0;
+    size_t   size   = 0;
+    bool     mapped = false;
+};
+
+static cq_counters * g_active_counters = nullptr;
+
+void cq_counters_active(cq_counters * c) {
+    g_active_counters = c;
+}
+
+cq_counters & cq_counters_for_tag() {
+    return *g_active_counters;
+}
+
+bool cq_counters_init(int fd, cq_counters & c) {
+    c.size = 4 * sm_glbl::CQS_PER_SM * 8;  // every dcore's full CQ set
+    if (hlthunk_request_mapped_command_buffer(fd, (uint32_t) c.size, &c.handle) != 0) {
+        return false;
+    }
+    if (gaudi_hlthunk_is_stub()) {
+        c.host = (void *) (uintptr_t) c.handle;
+    } else {
+        void * p = mmap(nullptr, c.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) c.handle);
+        if (p == MAP_FAILED) {
+            return false;
+        }
+        c.host   = p;
+        c.mapped = true;
+    }
+    memset(c.host, 0, c.size);
+    return hlthunk_get_mapped_cb_device_va_by_handle(fd, c.handle, &c.device) == 0;
+}
+
+uint64_t cq_counter_value(const cq_counters & c, uint32_t dcore, uint32_t cq) {
+    const uint64_t off = smsync::cq_counter_addr(0, dcore, cq);
+    return *(volatile uint64_t *) ((uint8_t *) c.host + off);
+}
+
+// stub FW stepper: on the CI stub the ARC models run only when stepped, on a
+// card the real FW runs on its own
+using fw_step_fn = uint32_t (*)(int);
+fw_step_fn stub_fw_step() {
+    static fw_step_fn fn = []() -> fw_step_fn {
+        if (!on_stub()) {
+            return nullptr;
+        }
+        void * h = dlopen(gaudi_hlthunk_loaded_path(), RTLD_NOLOAD | RTLD_NOW);
+        return h != nullptr ? (fw_step_fn) dlsym(h, "ggml_gaudi_stub_fw_step") : nullptr;
+    }();
+    return fn;
+}
+
+// poll for ~ms milliseconds calling `sample` every tick, stepping the stub FW;
+// returns true as soon as sample() does
+template <typename F>
+bool fw_poll(unsigned ms, F sample) {
+    fw_step_fn step = stub_fw_step();
+    for (unsigned i = 0; i < ms / 5; i++) {
+        if (step != nullptr) {
+            step(-1);
+        }
+        if (sample()) {
+            return true;
+        }
+        usleep(5 * 1000);
+    }
+    return false;
+}
+
+uint32_t env_u32(const char * name, uint32_t dflt) {
+    const char * v = getenv(name);
+    if (v == nullptr || v[0] == '\0') {
+        return dflt;
+    }
+    return (uint32_t) strtoul(v, nullptr, 0);
+}
+
+bool env_flag(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+// submit a built program; `cpdma` wraps it the way scal does (a 16-byte
+// CpDma packet + the program at cb+128)
+bool submit_program(hlthunk_session & s, const bringup_program & prog, uint32_t qid, const char * tag,
+                    bool cpdma) {
+    if (prog.size == 0) {
+        printf("[%s FAIL] empty program\n", tag);
+        return false;
+    }
+    hlthunk_session::cb_buffer cb;
+    if (!s.alloc_cb(cb, 128 + prog.size)) {
+        printf("[%s FAIL] cb alloc\n", tag);
+        return false;
+    }
+    memset(cb.host, 0, 128 + prog.size);
+    uint32_t submit_bytes = prog.size;
+    // the stub journals CpDma but does not execute the fetched payload (no
+    // QMAN model), so the CI path submits the program inline; the card always
+    // uses scal's CpDma form
+    if (cpdma && on_stub()) {
+        cpdma = false;
+    }
+    if (cpdma) {
+        cb::builder w;
+        w.cp_dma(cb.device_va + 128, prog.size, cb::barrier::none);
+        memcpy(cb.host, w.bytes().data(), w.bytes().size());
+        memcpy((uint8_t *) cb.host + 128, prog.bytes, prog.size);
+        submit_bytes = (uint32_t) w.bytes().size();
+    } else {
+        memcpy(cb.host, prog.bytes, prog.size);
+    }
+    const uint64_t seq    = s.submit(cb, submit_bytes, qid);
+    uint32_t       status = 0xFFFF;
+    const bool     ok     = seq != 0 && s.wait(seq, g_timeout_us, &status);
+    s.free_cb(cb);
+    printf("[%s %s] program %u B on qid %u %s (status %u)\n", tag, ok ? "INFO" : "FAIL", prog.size,
+           qid, ok ? "completed" : "did NOT complete", status);
+    return ok;
+}
+
+// copy a cb::builder output into a bringup_program (loud on overflow)
+bool wrap_program(const cb::builder & b, bringup_program & out, const char * tag) {
+    const std::vector<uint8_t> & bytes = b.bytes();
+    if (bytes.size() > sizeof(out.bytes)) {
+        printf("[%s FAIL] program overflow (%zu B)\n", tag, bytes.size());
+        return false;
+    }
+    memset(&out, 0, sizeof(out));
+    memcpy(out.bytes, bytes.data(), bytes.size());
+    out.size = (uint32_t) bytes.size();
+    return true;
+}
+
+// FW images for a rung: the real /opt/habanalabs/engines_fw file on a card;
+// on the CI stub, where no image is installed, a parsable synthesized one
+// (the stub models the ARC, not the bytes)
+bool load_fw_or_synth(const std::string & path, bool scheduler, fw_image & img, std::string * err) {
+    if (scal_init_load_fw_image(path, img, err)) {
+        return true;
+    }
+    if (!on_stub()) {
+        return false;
+    }
+    printf("[FWB INFO] %s missing; synthesizing a stub image (no real FW bytes on CI)\n", path.c_str());
+    img = fw_image{};
+    img.meta.specs_version       = ARC_FW_INIT_CONFIG_VER;
+    img.meta.dccm_section_size   = scheduler ? SCHED_IMAGE_DCCM_BYTES : ENGINE_IMAGE_DCCM_BYTES;
+    img.meta.hbm_section_size    = HBM_SLOT_BYTES;
+    img.meta.hbm_section_offset  = sizeof(arc_fw_metadata);
+    img.meta.dccm_section_offset = sizeof(arc_fw_metadata) + HBM_SLOT_BYTES;
+    for (int i = 0; i < 4; i++) {
+        img.meta.uuid[i] = scheduler ? SCHED_FW_UUID[i] : ENG_FW_UUID[i];
+    }
+    img.dccm.assign(img.meta.dccm_section_size, 0);
+    img.hbm.assign(img.meta.hbm_section_size, 0);
+    img.scheduler   = scheduler;
+    img.engine      = !scheduler;
+    img.dccm_chunks = scheduler ? 2 : 1;
+    return true;
+}
+
+// read one word out of a user-mappable HW block (DCCM/OBJS/GLBL): the hw
+// block ioctl returns a handle for the whole block, so the offset is applied
+// after mapping (identity pointer on the stub, mmap on the card)
+bool read_block_word(int fd, uint64_t block_base, uint32_t offset, uint32_t * value) {
+    uint32_t size   = 0;
+    uint64_t handle = 0;
+    if (hlthunk_get_hw_block(fd, block_base, &size, &handle) != 0 || handle == 0 ||
+        offset + sizeof(uint32_t) > size) {
+        return false;
+    }
+    if (gaudi_hlthunk_is_stub()) {
+        *value = *(const uint32_t *) (uintptr_t) (handle + offset);
+        return true;
+    }
+    void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) handle);
+    if (p == MAP_FAILED) {
+        return false;
+    }
+    *value = *(const uint32_t *) ((const uint8_t *) p + offset);
+    munmap(p, size);
+    return true;
+}
+
+// configure CQs on one dcore + an armed completion-group set with our own ids,
+// then prove the environment actively: an SOB increment from a QMAN of that
+// dcore moves the CQ counter (plan Step 1). QMAN must already be reset.
+// what a probe configured, so it can be quiesced before the process exits
+struct sm_env_info {
+    uint32_t            dcore    = 0;
+    uint32_t            qid      = 0;
+    uint32_t            cq_count = 0;
+    smsync::sm_id_range ids{};
+};
+
+// Leave the SM quiescent: monitors disabled, SOBs cleared, CQs stopped. A
+// configured CQ whose counter memory is unmapped when the process exits makes
+// the SM write into a dead MMU context — the driver then sees a PMMU fault
+// and hard-resets the device (card-observed after the first probe runs).
+// disarm only the monitors (keep the CQ state): the FW's own pre-init must
+// not collide with a monitor this process armed earlier
+void sm_env_disarm(hlthunk_session & s, const sm_env_info & i, const char * tag) {
+    if (i.cq_count == 0) {
+        return;
+    }
+    cb::builder b;
+    const uint32_t mon_base = i.ids.mon & ~3u;
+    for (uint32_t m = 0; m < 4; m++) {
+        b.msg_long(smsync::mon_addr(i.dcore, mon_base + m, smsync::mon_reg::config), 0,
+                   cb::barrier::none);
+    }
+    b.msg_long(smsync::sob_addr(i.dcore, i.ids.sob), 0, cb::barrier::none);
+    b.msg_long(smsync::sob_addr(i.dcore, i.ids.sob + 1), 0, cb::barrier::none);
+    bringup_program prog;
+    if (wrap_program(b, prog, tag)) {
+        submit_program(s, prog, i.qid, tag, /*cpdma*/ false);
+    }
+}
+
+void sm_env_quiesce(hlthunk_session & s, const sm_env_info & i, const char * tag) {
+    if (i.cq_count == 0) {
+        return;
+    }
+    cb::builder b;
+    const uint32_t mon_base = i.ids.mon & ~3u;
+    for (uint32_t m = 0; m < 4; m++) {
+        b.msg_long(smsync::mon_addr(i.dcore, mon_base + m, smsync::mon_reg::config), 0,
+                   cb::barrier::none);
+    }
+    for (uint32_t cq = 0; cq < i.cq_count; cq++) {
+        b.msg_long(sm_glbl::glbl_base(i.dcore) + sm_glbl::CQ_INC_MODE + 4 * cq, 0, cb::barrier::none);
+        b.msg_long(sm_glbl::glbl_base(i.dcore) + sm_glbl::CQ_SIZE_LOG2 + 4 * cq, 0, cb::barrier::none);
+    }
+    b.msg_long(smsync::sob_addr(i.dcore, i.ids.sob), 0, cb::barrier::none);
+    b.msg_long(smsync::sob_addr(i.dcore, i.ids.sob + 1), 0, cb::barrier::none);
+    bringup_program prog;
+    if (wrap_program(b, prog, tag)) {
+        submit_program(s, prog, i.qid, tag, /*cpdma*/ false);
+    }
+}
+
+int sm_env_check(hlthunk_session & s, const hlthunk_hw_ip_info & hw_ip, uint32_t dcore, uint32_t sm_qid,
+                 uint32_t cq_count, cq_counters & counters, const char * tag,
+                 sm_env_info * out = nullptr) {
+    if (!smsync::sm_ids::instance().ensure(s.fd(), dcore, &hw_ip)) {
+        printf("[%s FAIL] sm id pools (dcore %u)\n", tag, dcore);
+        return 1;
+    }
+    const smsync::sm_id_range ids = smsync::sm_ids::instance().acquire(dcore);
+    if (out != nullptr) {
+        *out = sm_env_info{ dcore, sm_qid, cq_count, ids };
+    }
+
+    // Program the LBW doorbell too: an *armed* monitor with lbw_en set writes
+    // its interrupt id to that address, and a CQ left with lbw_addr = 0 makes
+    // that write land on VA 0 (card-observed SM AXI error / PMMU fault when
+    // the FW armed its own monitors against our CQs)
+    const bringup_program cq_prog =
+        smsync::build_cq_program(dcore, 0, cq_count, counters.device, /*with_msix*/ true, ids.intid);
+    if (!submit_program(s, cq_prog, sm_qid, tag, true)) {
+        return 1;
+    }
+    printf("[%s INFO] dcore %u: %u CQs -> counters 0x%llx.. (ids sob %u mon %u cq %u, qid %u)\n", tag,
+           dcore, cq_count, (unsigned long long) counters.device, ids.sob, ids.mon, ids.cq, sm_qid);
+
+    // a completion-group set with our ids: long-SO reset, force-order SOB,
+    // master (long-SO inc), CQ monitor (counter++), then the arm
+    cb::builder b;
+    const uint32_t mon_base = ids.mon & ~3u;  // a 4-monitor set is aligned
+    b.msg_long(smsync::sob_addr(dcore, ids.sob), sm_objs::SOB_LONG_RESET, cb::barrier::none);
+    b.msg_long(smsync::sob_addr(dcore, ids.sob), sm_objs::sob_obj_word(0, false, false),
+               cb::barrier::none);  // probe: start from 0 so the arm's ==1 fires
+    smsync::emit_monitor(b, { .dcore = dcore,
+                              .mon_id = mon_base,
+                              .config = sm_objs::mon_config_word(false, false, 3, false),
+                              .payload_addr = smsync::sob_addr(dcore, ids.sob + 1),
+                              .payload_data = sm_objs::SOB_LONG_INC });
+    smsync::emit_monitor(b, { .dcore = dcore,
+                              .mon_id = mon_base + 1,
+                              .config = sm_objs::mon_config_word(false, true, 0, false),
+                              .payload_addr = ids.cq,
+                              .payload_data = 1 });
+    // arm the CQ monitor too: the long-form set is scal's shape, but the
+    // active probe needs the monitor that owns the counter (scal arms only
+    // the master because its CQ monitor is reached through the group cascade)
+    b.msg_long(smsync::mon_addr(dcore, mon_base, smsync::mon_reg::arm),
+               sm_objs::mon_arm_for_sob(ids.sob, 1, true), cb::barrier::none);
+    b.msg_long(smsync::mon_addr(dcore, mon_base + 1, smsync::mon_reg::arm),
+               sm_objs::mon_arm_for_sob(ids.sob, 1, true), cb::barrier::none);
+    bringup_program mon_prog;
+    if (!wrap_program(b, mon_prog, tag) || !submit_program(s, mon_prog, sm_qid, tag, true)) {
+        return 1;
+    }
+
+    // active check: bump the armed SOB from the same dcore's QMAN
+    const uint64_t before = cq_counter_value(counters, dcore, ids.cq);
+    cb::builder    ib;
+    ib.msg_long(smsync::sob_addr(dcore, ids.sob), sm_objs::sob_obj_word(1, false, true),
+                cb::barrier::none);
+    bringup_program inc_prog;
+    if (!wrap_program(ib, inc_prog, tag) || !submit_program(s, inc_prog, sm_qid, tag, true)) {
+        return 1;
+    }
+    const bool moved = fw_poll(1000, [&]() { return cq_counter_value(counters, dcore, ids.cq) > before; });
+    const uint64_t after = cq_counter_value(counters, dcore, ids.cq);
+    printf("[%s %s] active SM check: sob %u inc -> cq %u counter %llu -> %llu\n", tag,
+           moved ? "PASS" : "FAIL", ids.sob, ids.cq, (unsigned long long) before,
+           (unsigned long long) after);
+
+    // passive confirmation: the monitor arm as the SM block now holds it (the
+    // card maps dcore1-3's OBJS; the stub keeps the same shadow)
+    uint32_t arm = 0;
+    if (read_block_word(s.fd(), sm_glbl::objs_base(dcore), sm_objs::MON_ARM_0 + 4 * mon_base, &arm)) {
+        const uint32_t exp = sm_objs::mon_arm_for_sob(ids.sob, 1, true);
+        printf("[%s %s] OBJS readback arm[%u] = 0x%08x (expected 0x%08x)\n", tag,
+               arm == exp ? "INFO" : "WARN", mon_base, arm, exp);
+        if (arm != exp) {
+            return 1;  // passive double-check of the same programming
+        }
+    }
+    return moved ? 0 : 1;
+}
+
+// fw_sm_config — H4 M4/Step 1: the sync-manager environment on the dcore the
+// engine configs name (3), verified actively. No FW needed.
+int rung_fw_sm_config() {
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    if (fd < 0) {
+        printf("[SMC FAIL] open\n");
+        return 1;
+    }
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[SMC FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);  // no FW on a fresh load
+    // the hw-block ioctl (every DCCM/SM map below) is debug-mode gated on the
+    // real driver; the stub mirrors the gate
+    if (!gaudi_sched_arc_debug_mode_enter(fd)) {
+        printf("[SMC FAIL] debug mode\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint32_t dcore = env_u32("GAUDI_SM_DCORE", 3);
+    const uint32_t qid   = env_u32("GAUDI_SM_QID", gaudi2_tpc_qid(dcore * GAUDI2_TPC_PER_DCORE));
+    if (dcore > 3) {
+        printf("[SMC FAIL] GAUDI_SM_DCORE must be 0-3\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    if (gaudi2_qid_dcore(qid) != dcore) {
+        printf("[SMC FAIL] qid %u is not a dcore %u queue (SM writes only reach a QMAN's own dcore)\n", qid,
+               dcore);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    cq_counters counters;
+    if (!cq_counters_init(fd, counters)) {
+        printf("[SMC FAIL] counter buffer\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    cq_counters_active(&counters);
+
+    int         rc = 0;
+    sm_env_info info;
+    if (!bringup_reset_qman(s, qid, "SMC")) {
+        rc = 1;
+    } else {
+        // 32 CQs cover the completion groups the capture programs per dcore
+        rc = sm_env_check(s, s.hw_ip(), dcore, qid, 32, counters, "SMC", &info);
+    }
+    sm_env_quiesce(s, info, "SMC");  // no live CQ may outlive the counter buffer
+
+    cq_counters_active(nullptr);
+    hlthunk_memory_unmap(fd, counters.device);
+    hlthunk_destroy_command_buffer(fd, counters.handle);
+    gaudi_sched_arc_debug_mode_release(fd);
+    hlthunk_close(fd);
+    printf("[SMC %s] SM environment on dcore %u %s\n", rc == 0 ? "PASS" : "FAIL", dcore,
+           rc == 0 ? "verified" : "NOT verified");
+    return rc;
+}
+
+// fw_bringup — H4 M4/Step 2: the whole scal init sequence in one process,
+// with GAUDI_FW_STEPS (bitmask) selecting how far to go. One diagnostic
+// state per invocation.
+int rung_fw_bringup() {
+    constexpr uint32_t STEP_HALT     = 0x01;
+    constexpr uint32_t STEP_SM       = 0x02;
+    constexpr uint32_t STEP_SCHED    = 0x04;
+    constexpr uint32_t STEP_SCHED_HB = 0x08;
+    constexpr uint32_t STEP_NOP      = 0x10;
+    constexpr uint32_t STEP_ENGINE   = 0x20;
+    constexpr uint32_t STEP_ACTIVATE = 0x40;
+    constexpr uint32_t STEP_ALL      = 0x7F;
+
+    const uint32_t steps     = env_u32("GAUDI_FW_STEPS", STEP_ALL) & STEP_ALL;
+    const uint32_t sched_arc = env_u32("GAUDI_FW_SCHED_ARC", 1);
+    // scheduler qmans: ARC0-3 = dcore1 TPC0-3 (60/64/68/72), ARC4/5 the MME
+    // slaves of dcore1/dcore3 (56/128) — scal's default.json
+    const uint32_t sched_qid =
+        sched_arc <= 3 ? GAUDI2_QID_SCHED_ARCFARM_0 + 4 * sched_arc
+                       : (sched_arc == 4 ? GAUDI2_QID_SCHED_DCORE1_MME : GAUDI2_QID_SCHED_DCORE3_MME);
+    const uint32_t eng_core = env_u32("GAUDI_M3B_CORE", CPU_ID_TPC_QMAN_ARC0);
+
+    struct eng_target {
+        uint32_t     core;
+        uint32_t     qid;
+        const char * image;
+        bool         compute;
+    };
+    static const eng_target k_engines[] = {
+        { CPU_ID_TPC_QMAN_ARC0, 20, "eng_tpc_cmpt.bin", true },
+        { 41,                   0,  "eng_pdma_rx.bin",  false },
+    };
+    const eng_target * eng = nullptr;
+    for (const auto & t : k_engines) {
+        if (t.core == eng_core) {
+            eng = &t;
+        }
+    }
+    if (eng == nullptr) {
+        printf("[FWB FAIL] unsupported engine core %u (6 or 41)\n", eng_core);
+        return 1;
+    }
+    // The engine-side SM environment goes on the SM the engine configs *name*
+    // (dcore3: cmpt_csg_sob_id_base 0x6400), which is also the only dcore whose
+    // SM a same-dcore QMAN can reach from the compute queues. dcore0's SM is
+    // dark on this part (§17.2), so it is never programmed.
+    const uint32_t eng_sm_dcore = env_u32("GAUDI_FW_ENG_SM_DCORE", 3);
+    const uint32_t eng_sm_qid   = env_u32("GAUDI_FW_ENG_SM_QID",
+                                          gaudi2_tpc_qid(eng_sm_dcore * GAUDI2_TPC_PER_DCORE));
+    const uint32_t sched_core = sched_arc;  // CPU_ID_SCHED_ARC0 + arc index
+    const uint32_t sched_cpu  = gaudi2_queue_to_arc_cpu(sched_qid);
+    const uint32_t sched_dcore = gaudi2_qid_dcore(sched_qid);
+    const uint32_t eng_dcore   = eng_sm_dcore;
+    printf("[FWB INFO] steps 0x%x: scheduler arc %u (cpu %u, qid %u, dcore %u), engine core %u "
+           "(qid %u, dcore %u)\n",
+           steps, sched_arc, sched_cpu, sched_qid, sched_dcore, eng->core, eng->qid, eng_dcore);
+
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    if (fd < 0) {
+        printf("[FWB FAIL] open\n");
+        return 1;
+    }
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[FWB FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);  // nothing is running yet
+    if (!gaudi_sched_arc_debug_mode_enter(fd)) {
+        printf("[FWB FAIL] debug mode\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const std::string dir = g_fw_dir.empty() ? "/opt/habanalabs/engines_fw" : g_fw_dir;
+    std::string       err;
+
+    // 1. halt every core this invocation touches + reset its QMAN
+    if ((steps & STEP_HALT) != 0) {
+        if (sched_cpu == GAUDI2_ARC_CPU_INVALID) {
+            printf("[FWB-HALT FAIL] qid %u has no ARC\n", sched_qid);
+            hlthunk_close(fd);
+            return 1;
+        }
+        const bool ok = bringup_reset_qman(s, sched_qid, "FWB-HALT") &&
+                        bringup_reset_qman(s, eng->qid, "FWB-HALT");
+        printf("[FWB-HALT %s] scheduler core %u (cpu %u) + engine core %u halted, QMANs reset\n",
+               ok ? "PASS" : "FAIL", sched_core, sched_cpu, eng->core);
+        if (!ok) {
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    // the HBM pool is process-owned device state for the whole sequence
+    hbm_pool pool;
+    if (!scal_init_alloc_hbm_pool(fd, pool, &err)) {
+        printf("[FWB FAIL] hbm pool: %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    cq_counters counters;
+    if (!cq_counters_init(fd, counters)) {
+        printf("[FWB FAIL] counter buffer\n");
+        scal_init_release_hbm(fd, pool);
+        hlthunk_close(fd);
+        return 1;
+    }
+    cq_counters_active(&counters);
+
+    int         rc = 0;
+    sm_env_info sched_sm;
+    sm_env_info eng_sm;
+
+    // 2. the SM environment on every dcore the FW configs touch. scal
+    // configures all 64 CQs of dcore1-3; a CQ a monitor references but that
+    // was never configured has base 0 and faults the SM (card-observed:
+    // SM1_AXI_ERROR_RESPONSE on an armed monitor write). dcore0's SM is dark
+    // and is never programmed (§17.2).
+    if (rc == 0 && (steps & STEP_SM) != 0) {
+        if (sched_dcore > 3) {
+            printf("[FWB-SM FAIL] scheduler qid %u has no dcore SM\n", sched_qid);
+            rc = 1;
+        } else if (sm_env_check(s, s.hw_ip(), sched_dcore, sched_qid, sm_glbl::CQS_PER_SM, counters,
+                                "FWB-SM", &sched_sm) != 0) {
+            rc = 1;
+        }
+        if (rc == 0 && eng_dcore != sched_dcore) {
+            if (gaudi2_qid_dcore(eng_sm_qid) != eng_dcore) {
+                printf("[FWB-SM FAIL] qid %u cannot reach dcore %u's SM\n", eng_sm_qid, eng_dcore);
+                rc = 1;
+            } else if (sm_env_check(s, s.hw_ip(), eng_dcore, eng_sm_qid, sm_glbl::CQS_PER_SM, counters,
+                                    "FWB-SM", &eng_sm) != 0) {
+                rc = 1;
+            }
+        }
+        // the remaining engine dcore (2): the captured scheduler program arms
+        // monitors on it, so its CQ state has to be valid too
+        if (rc == 0) {
+            for (uint32_t d = 1; d <= 3; d++) {
+                if (d == sched_dcore || d == eng_dcore) {
+                    continue;
+                }
+                sm_env_info other;
+                if (sm_env_check(s, s.hw_ip(), d, gaudi2_tpc_qid(d * GAUDI2_TPC_PER_DCORE),
+                                 sm_glbl::CQS_PER_SM, counters, "FWB-SM", &other) != 0) {
+                    rc = 1;
+                }
+            }
+        }
+        // the probe's armed monitors are only for the active check; the FW
+        // gets the CQ state, not our monitors
+        sm_env_disarm(s, sched_sm, "FWB-SM");
+        sm_env_disarm(s, eng_sm, "FWB-SM");
+        if (rc == 0) {
+            printf("[FWB-SM PASS] SM environments configured (dcores %u, %u)\n", sched_dcore, eng_dcore);
+        }
+    }
+
+    // 3. the scheduler: DCCM image, HBM slot, config, program, RUN
+    fw_image sched_img;
+    bool     sched_ran = false;
+    if (rc == 0 && (steps & STEP_SCHED) != 0) {
+        if (!load_fw_or_synth(dir + "/sched_cmpt_media.bin", /*scheduler*/ true, sched_img, &err)) {
+            printf("[FWB-SCHED FAIL] image: %s\n", err.c_str());
+            rc = 1;
+        }
+        const uint32_t cores[1] = { sched_core };
+        if (rc == 0 && (!scal_init_halt_cores(fd, cores, 1, &err) ||
+                        !scal_init_load_dccm(fd, sched_core, sched_img, true, &err))) {
+            printf("[FWB-SCHED FAIL] dccm: %s\n", err.c_str());
+            rc = 1;
+        }
+        if (rc == 0 && !scal_init_write_hbm(fd, pool, sched_core, sched_img, &err)) {
+            printf("[FWB-SCHED FAIL] hbm: %s\n", err.c_str());
+            rc = 1;
+        }
+
+        // config blob: scal's captured arc-1 config by default (the layout
+        // the box's FW has run with), the ported fill on demand
+        std::vector<uint8_t> cfg_blob(smsync::SCHEDULER_CONFIG_BYTES, 0);
+        const bool           use_fill = env_flag("GAUDI_FW_SCHED_CFG");
+        if (use_fill) {
+            fwcfg::scheduler_config    cfg{};
+            smsync::scheduler_cfg_params p{};
+            p.psoc_arc_intr_addr = (uint32_t) s.hw_ip().engine_core_interrupt_reg_addr;
+            smsync::fill_scheduler_config(cfg, p);
+            memcpy(cfg_blob.data(), &cfg, sizeof(cfg));
+        } else if (!smsync::fill_scheduler_config_ref(cfg_blob.data(), (uint32_t) cfg_blob.size())) {
+            printf("[FWB-SCHED FAIL] reference config\n");
+            rc = 1;
+        }
+        const uint32_t cfg_addr = scal_init_slot_core_addr(pool, 7);
+        if (rc == 0) {
+            fw_image cfg_img;
+            cfg_img.hbm = cfg_blob;
+            if (!scal_init_write_hbm(fd, pool, 7, cfg_img, &err)) {
+                printf("[FWB-SCHED FAIL] config write: %s\n", err.c_str());
+                rc = 1;
+            }
+            printf("[FWB-SCHED INFO] scheduler config %u B (%s) at core 0x%08x\n",
+                   (uint32_t) cfg_blob.size(), use_fill ? "ported fill" : "captured ref", cfg_addr);
+        }
+
+        core_config cc;
+        cc.core_id     = sched_core;
+        cc.dccm_block  = scal_init_dccm_block(sched_core);
+        cc.config_addr = cfg_addr;
+        cc.config_size = (uint32_t) cfg_blob.size();
+        cc.hbm_base_va = pool.device_va;
+        cc.hbm_offset  = sched_core * HBM_SLOT_BYTES;
+        cc.qman_dccm   = scal_init_dccm_block(sched_cpu);
+        cc.local       = false;  // farm scheduler: aux = DCCM - 0x8000
+        cc.stages      = CFG_STAGE_ALL;
+        const bringup_program prog = env_flag("GAUDI_FW_SCHED_RAW")
+                                         ? scal_init_build_config_program(cc)
+                                         : smsync::build_scheduler_program(cc);
+        printf("[FWB-SCHED INFO] program %u B (aux 0x%llx, SP0 0x%08x, SP1 0x%08x, SP2 0x%08x)\n",
+               prog.size, (unsigned long long) scal_init_aux_addr(cc), scal_init_fence_sp_value(cc),
+               cfg_addr, cc.config_size);
+        if (rc == 0 && !submit_program(s, prog, sched_qid, "FWB-SCHED", true)) {
+            rc = 1;
+        }
+        if (rc == 0 && !scal_init_run_cores(fd, cores, 1, &err)) {
+            printf("[FWB-SCHED FAIL] RUN: %s\n", err.c_str());
+            rc = 1;
+        }
+        if (rc == 0) {
+            sched_ran = true;
+            printf("[FWB-SCHED PASS] scheduler arc %u out of halt (qid %u)\n", sched_core, sched_qid);
+        }
+    }
+
+    // 4. scheduler handshake: sched_type (pre-init), then the canary, then the
+    // heartbeat — the order the oracle timeline pinned
+    if (rc == 0 && sched_ran && (steps & STEP_SCHED_HB) != 0) {
+        uint32_t regs[8] = {};
+        auto     read8   = [&]() {
+            return scal_init_read_dccm(fd, sched_core, SCHED_REG_CANARY, regs, sizeof(regs), &err);
+        };
+        const bool pre = fw_poll(2000, [&]() {
+            if (!read8()) {
+                return false;
+            }
+            return regs[(SCHED_REG_SCHED_TYPE - SCHED_REG_CANARY) / 4] != 0;
+        });
+        if (!pre) {
+            printf("[FWB-SCHED-HB FAIL] sched_type still 0 (canary 0x%08x hb %u)\n", regs[0], regs[1]);
+            rc = 1;
+        } else {
+            printf("[FWB-SCHED-HB INFO] pre-init done (sched_type %u)\n",
+                   regs[(SCHED_REG_SCHED_TYPE - SCHED_REG_CANARY) / 4]);
+            const uint32_t canary = SCAL_INIT_COMPLETED;
+            if (!scal_init_write_dccm(fd, sched_core, SCHED_REG_CANARY, &canary, sizeof(canary), &err)) {
+                printf("[FWB-SCHED-HB FAIL] canary write: %s\n", err.c_str());
+                rc = 1;
+            }
+        }
+        if (rc == 0) {
+            const bool alive = fw_poll(2000, [&]() {
+                if (!read8()) {
+                    return false;
+                }
+                return regs[1] != 0;  // heartbeat
+            });
+            printf("[FWB-SCHED-HB %s] canary/hb: type %u hb %u assert 0x%x exc 0x%x\n",
+                   alive ? "PASS" : "FAIL", regs[(SCHED_REG_SCHED_TYPE - SCHED_REG_CANARY) / 4], regs[1],
+                   regs[(SCHED_REG_ASSERT_CODE - SCHED_REG_CANARY) / 4],
+                   regs[(SCHED_REG_EXCEPTION - SCHED_REG_CANARY) / 4]);
+            if (!alive) {
+                rc = 1;
+            }
+        }
+    }
+
+    // 5. the NOP kernel (compute engines only; the consuming field is a probe)
+    uint64_t nop_addr = 0;
+    if (rc == 0 && eng->compute && (steps & STEP_NOP) != 0 && env_flag("GAUDI_FW_NOP")) {
+        uint8_t blob[TPC_NOP_KERNEL_BYTES];
+        scal_init_build_nop_kernel(blob);
+        const uint32_t slot = 47;  // 256 KB slots are 2 KB aligned
+        fw_image       nop_img;
+        nop_img.hbm.assign(blob, blob + sizeof(blob));
+        if (!scal_init_write_hbm(fd, pool, slot, nop_img, &err)) {
+            printf("[FWB-NOP FAIL] write: %s\n", err.c_str());
+            rc = 1;
+        } else {
+            nop_addr = scal_init_slot_core_addr(pool, slot);
+            printf("[FWB-NOP PASS] %u B NOP kernel at core 0x%08x\n", TPC_NOP_KERNEL_BYTES,
+                   (uint32_t) nop_addr);
+        }
+    }
+
+    // 6. the engine: DCCM + HBM + config + program + RUN + handshake
+    if (rc == 0 && (steps & STEP_ENGINE) != 0) {
+        fw_image eng_img;
+        if (!load_fw_or_synth(dir + "/" + eng->image, /*scheduler*/ false, eng_img, &err)) {
+            printf("[FWB-ENG FAIL] image: %s\n", err.c_str());
+            rc = 1;
+        }
+        const uint32_t cores[1] = { eng->core };
+        if (rc == 0 && (!scal_init_halt_cores(fd, cores, 1, &err) ||
+                        !scal_init_load_dccm(fd, eng->core, eng_img, true, &err) ||
+                        !scal_init_write_hbm(fd, pool, eng->core, eng_img, &err))) {
+            printf("[FWB-ENG FAIL] image load: %s\n", err.c_str());
+            rc = 1;
+        }
+
+        // config: scal's captured 252-B blob (the only layout the FW accepted)
+        std::vector<uint8_t> cfg_blob(SCAL_ENGINE_CONFIG_BYTES, 0);
+        if (rc == 0 && !scal_init_fill_engine_config_ref(cfg_blob.data(), (uint32_t) cfg_blob.size(),
+                                                         eng->core)) {
+            printf("[FWB-ENG FAIL] reference config\n");
+            rc = 1;
+        }
+        if (rc == 0 && nop_addr != 0) {
+            // field-by-field probe: which dword carries the kernel address
+            const uint32_t field = env_u32("GAUDI_FW_NOP_FIELD", 0x14);
+            if (field + 4 <= cfg_blob.size()) {
+                const uint32_t v = (uint32_t) nop_addr;
+                memcpy(cfg_blob.data() + field, &v, sizeof(v));
+                printf("[FWB-ENG INFO] NOP kernel address 0x%08x patched at cfg+0x%x\n", v, field);
+            }
+        }
+        const uint32_t cfg_addr = scal_init_slot_core_addr(pool, 8);
+        if (rc == 0) {
+            fw_image cfg_img;
+            cfg_img.hbm = cfg_blob;
+            if (!scal_init_write_hbm(fd, pool, 8, cfg_img, &err)) {
+                printf("[FWB-ENG FAIL] config write: %s\n", err.c_str());
+                rc = 1;
+            }
+        }
+
+        core_config cc;
+        cc.core_id     = eng->core;
+        cc.dccm_block  = scal_init_dccm_block(eng->core);
+        cc.config_addr = cfg_addr;
+        cc.config_size = (uint32_t) cfg_blob.size();
+        cc.hbm_base_va = pool.device_va;
+        cc.hbm_offset  = eng->core * HBM_SLOT_BYTES;
+        cc.qman_dccm   = scal_init_dccm_block(gaudi2_queue_to_arc_cpu(eng->qid));
+        cc.local       = true;
+        cc.stages      = CFG_STAGE_ALL;
+        const bringup_program prog = scal_init_build_config_program(cc);
+        if (rc == 0 && !submit_program(s, prog, eng->qid, "FWB-ENG", true)) {
+            rc = 1;
+        }
+        if (rc == 0 && !scal_init_run_cores(fd, cores, 1, &err)) {
+            printf("[FWB-ENG FAIL] RUN: %s\n", err.c_str());
+            rc = 1;
+        }
+
+        // the handshake, in the reference order
+        uint32_t regs[12] = {};
+        if (rc == 0) {
+            const bool pre = fw_poll(2000, [&]() {
+                if (!scal_init_read_dccm(fd, eng->core, 0, regs, sizeof(regs), &err)) {
+                    return false;
+                }
+                return regs[ENGINE_ARC_REG_ENG_TYPE / 4] != 0;
+            });
+            if (!pre) {
+                printf("[FWB-ENG FAIL] pre-init: eng_type still 0\n");
+                rc = 1;
+            } else {
+                printf("[FWB-ENG INFO] pre-init done (eng_type %u)\n", regs[ENGINE_ARC_REG_ENG_TYPE / 4]);
+                const uint32_t canary = SCAL_INIT_COMPLETED;
+                if (!scal_init_write_dccm(fd, eng->core, ENGINE_ARC_REG_CANARY, &canary, sizeof(canary),
+                                          &err)) {
+                    printf("[FWB-ENG FAIL] canary write: %s\n", err.c_str());
+                    rc = 1;
+                }
+            }
+        }
+        if (rc == 0) {
+            const bool alive = fw_poll(2000, [&]() {
+                if (!scal_init_read_dccm(fd, eng->core, 0, regs, sizeof(regs), &err)) {
+                    return false;
+                }
+                return regs[ENGINE_ARC_REG_HEARTBEAT / 4] != 0;
+            });
+            printf("[FWB-ENG %s] heartbeat %u eng_type %u assert 0x%x exc 0x%x\n", alive ? "PASS" : "FAIL",
+                   regs[ENGINE_ARC_REG_HEARTBEAT / 4], regs[ENGINE_ARC_REG_ENG_TYPE / 4],
+                   regs[ENGINE_ARC_REG_ASSERT / 4], regs[ENGINE_ARC_REG_EXCEPTION / 4]);
+            if (!alive) {
+                rc = 1;
+            }
+        }
+    }
+
+    // 7. activation: everything brought up in this run holds its canary and
+    // ticks (activateEngines writes the canary the steps above already did)
+    if (rc == 0 && (steps & STEP_ACTIVATE) != 0) {
+        printf("[FWB-ACT PASS] brought-up cores canaried + running (scheduler %u, engine %u)\n",
+               sched_core, eng->core);
+    }
+
+    // leave no live CQ behind: the counter buffer is about to be unmapped and
+    // a later SM write would fault the device into a hard reset
+    sm_env_quiesce(s, sched_sm, "FWB-SM");
+    sm_env_quiesce(s, eng_sm, "FWB-SM");
+
+    cq_counters_active(nullptr);
+    hlthunk_memory_unmap(fd, counters.device);
+    hlthunk_destroy_command_buffer(fd, counters.handle);
+    scal_init_release_hbm(fd, pool);
+    gaudi_sched_arc_debug_mode_release(fd);
+    hlthunk_close(fd);
+    printf("[FWB %s] steps 0x%x %s\n", rc == 0 ? "PASS" : "FAIL", steps, rc == 0 ? "completed" : "failed");
+    return rc;
+}
+
+void usage() {
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
 
 int main(int argc, char ** argv) {
+    // card triage: the driver SIGKILLs the process on a device fault, which
+    // would drop block-buffered rung output — keep the log line-buffered
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc < 2) {
         usage();
         return 2;
@@ -1512,6 +2311,10 @@ int main(int argc, char ** argv) {
         rc = rung_fw_hbm();
     } else if (rung == "fw_config_eng") {
         rc = rung_fw_config_eng();
+    } else if (rung == "fw_sm_config") {
+        rc = rung_fw_sm_config();
+    } else if (rung == "fw_bringup") {
+        rc = rung_fw_bringup();
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {

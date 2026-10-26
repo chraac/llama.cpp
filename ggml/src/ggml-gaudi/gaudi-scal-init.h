@@ -44,6 +44,8 @@
 #include <string>
 #include <vector>
 
+#include "vendor/asic_reg/gaudi2/qman_arc_aux_regs.h"
+#include "vendor/asic_reg/gaudi2/sob_glbl_regs.h"
 #include "vendor/scal/gaudi2_fw_config.h"
 #include "vendor/scal/gaudi2_stream_pkts.h"
 
@@ -160,6 +162,19 @@ void scal_init_release_hbm(int fd, hbm_pool & pool);
 bool scal_init_write_hbm(int fd, const hbm_pool & pool, uint32_t core_id, const fw_image & img,
                          std::string * err = nullptr);
 
+// ---------------------------------------------------------------------------
+// loadTPCNopKernel (H4 M4, compute engines only)
+//
+// scal synthesizes a 288-byte kernel from two assembler-produced 32-byte
+// sequences instead of shipping a binary: 4x NOP, HALT, 4x NOP. It must sit
+// 2 KB aligned in ARC-reachable DRAM and its address goes into the engine
+// config; the consuming field in the box's 252-B config is still unpinned
+// (oracle-notes §17/§18), which is why the rung treats it as a knob.
+// ---------------------------------------------------------------------------
+constexpr uint32_t TPC_NOP_KERNEL_BYTES = 288;  // 9 x 32-byte sequences
+
+void scal_init_build_nop_kernel(uint8_t * dst);  // dst must hold TPC_NOP_KERNEL_BYTES
+
 // Core address the FW sees for a slot (what goes into the config).
 inline uint32_t scal_init_slot_core_addr(const hbm_pool & pool, uint32_t core_id) {
     return pool.core_addr + core_id * HBM_SLOT_BYTES;
@@ -180,33 +195,32 @@ bool scal_init_read_back(int fd, void * dst, uint64_t device_va, uint32_t size, 
 constexpr uint64_t QMAN_LOCAL_ADDRESS = 0x1000007FFCA00000ull;  // H: c_local_address
 constexpr uint32_t AUX_MSG_BASE_INDEX = 3;                      // cp_msg_base3
 
-// AUX block registers (specs/gaudi2/asic_reg_structs/qman_arc_aux_regs.h,
-// offsets recomputed from the struct: arc_num 0x114 … scratchpad[0] 0x300).
-// Every one of these is card-confirmed against scal's own engine-config
-// program (h3-oracle-notes.md §16): SRAM 0x130/0x134, PCI 0x138/0x13C,
-// HBM0 0x150/0x154/0x170, HBM1-3 0x158..0x16C with offsets 0x174..0x17C,
-// general purpose [0..6] lsb 0x180+4i / msb 0x19C+4i, arc_num 0x114,
-// scratchpad 0x300+4i.
-constexpr uint32_t AUX_REG_ARC_NUM     = 0x114;
-constexpr uint32_t AUX_REG_SRAM_LSB    = 0x130;
-constexpr uint32_t AUX_REG_SRAM_MSB    = 0x134;
-constexpr uint32_t AUX_REG_PCIE_LSB    = 0x138;
-constexpr uint32_t AUX_REG_PCIE_MSB    = 0x13C;
-constexpr uint32_t AUX_REG_HBM0_LSB    = 0x150;
-constexpr uint32_t AUX_REG_HBM0_MSB    = 0x154;
-constexpr uint32_t AUX_REG_HBM1_LSB    = 0x158;
-constexpr uint32_t AUX_REG_HBM1_MSB    = 0x15C;
-constexpr uint32_t AUX_REG_HBM2_LSB    = 0x160;
-constexpr uint32_t AUX_REG_HBM2_MSB    = 0x164;
-constexpr uint32_t AUX_REG_HBM3_LSB    = 0x168;
-constexpr uint32_t AUX_REG_HBM3_MSB    = 0x16C;
-constexpr uint32_t AUX_REG_HBM0_OFFSET = 0x170;
-constexpr uint32_t AUX_REG_HBM1_OFFSET = 0x174;
-constexpr uint32_t AUX_REG_HBM2_OFFSET = 0x178;
-constexpr uint32_t AUX_REG_HBM3_OFFSET = 0x17C;
-inline constexpr uint32_t AUX_REG_GP_LSB(uint32_t i) { return 0x180 + 4 * i; }
-inline constexpr uint32_t AUX_REG_GP_MSB(uint32_t i) { return 0x19C + 4 * i; }
-constexpr uint32_t AUX_REG_SCRATCHPAD  = 0x300;  // SP0..SP7
+// AUX block registers (vendor/asic_reg/gaudi2/qman_arc_aux_regs.h —
+// offsets recomputed from the upstream struct). Every one of these is
+// card-confirmed against scal's own engine-config program (h3-oracle-notes
+// §16): SRAM 0x130/0x134, PCI 0x138/0x13C, HBM0 0x150/0x154/0x170, HBM1-3
+// 0x158..0x16C with offsets 0x174..0x17C, general purpose [0..6] lsb
+// 0x180+4i / msb 0x19C+4i, arc_num 0x114, scratchpad 0x300+4i.
+constexpr uint32_t AUX_REG_ARC_NUM     = qman_arc_aux::ARC_NUM;
+constexpr uint32_t AUX_REG_SRAM_LSB    = qman_arc_aux::SRAM_LSB;
+constexpr uint32_t AUX_REG_SRAM_MSB    = qman_arc_aux::SRAM_MSB;
+constexpr uint32_t AUX_REG_PCIE_LSB    = qman_arc_aux::PCIE_LSB;
+constexpr uint32_t AUX_REG_PCIE_MSB    = qman_arc_aux::PCIE_MSB;
+constexpr uint32_t AUX_REG_HBM0_LSB    = qman_arc_aux::HBM0_LSB;
+constexpr uint32_t AUX_REG_HBM0_MSB    = qman_arc_aux::HBM0_MSB;
+constexpr uint32_t AUX_REG_HBM1_LSB    = qman_arc_aux::HBM1_LSB;
+constexpr uint32_t AUX_REG_HBM1_MSB    = qman_arc_aux::HBM1_MSB;
+constexpr uint32_t AUX_REG_HBM2_LSB    = qman_arc_aux::HBM2_LSB;
+constexpr uint32_t AUX_REG_HBM2_MSB    = qman_arc_aux::HBM2_MSB;
+constexpr uint32_t AUX_REG_HBM3_LSB    = qman_arc_aux::HBM3_LSB;
+constexpr uint32_t AUX_REG_HBM3_MSB    = qman_arc_aux::HBM3_MSB;
+constexpr uint32_t AUX_REG_HBM0_OFFSET = qman_arc_aux::HBM0_OFFSET;
+constexpr uint32_t AUX_REG_HBM1_OFFSET = qman_arc_aux::HBM1_OFFSET;
+constexpr uint32_t AUX_REG_HBM2_OFFSET = qman_arc_aux::HBM2_OFFSET;
+constexpr uint32_t AUX_REG_HBM3_OFFSET = qman_arc_aux::HBM3_OFFSET;
+inline constexpr uint32_t AUX_REG_GP_LSB(uint32_t i) { return qman_arc_aux::GP_LSB(i); }
+inline constexpr uint32_t AUX_REG_GP_MSB(uint32_t i) { return qman_arc_aux::GP_MSB(i); }
+constexpr uint32_t AUX_REG_SCRATCHPAD  = qman_arc_aux::SCRATCHPAD;  // SP0..SP7
 
 // scal's ScratchPad-0 encoding: the fence register address rebased into the
 // 27-bit local aperture, stamped with the LBU memory-extension index (15).
@@ -239,7 +253,9 @@ constexpr uint32_t CFG_STAGE_REGIONS = 0x80;  // the other memory-extension entr
 constexpr uint32_t CFG_STAGE_ALL     = 0xBF;
 
 struct bringup_program {
-    uint8_t  bytes[4096];  // room for the per-dcore CQ block (24 CQs x 5 MsgLong)
+    // 16 KB: a full 64-CQ dcore block is 64 x 5 MsgLong = 5 KB, and the
+    // bring-up rungs splice several programs; the overflow guard is loud
+    uint8_t  bytes[16384];
     uint32_t size;
 };
 
@@ -270,25 +286,21 @@ uint32_t scal_init_fence_sp_value(const core_config & c);
 bringup_program scal_init_build_config_program(const core_config & c);
 
 // Sync-manager global block (block_sob_glbl) per dcore, and the completion
-// queue registers scal's configureCQs() writes. A CQ's counter lives in DRAM
-// and the engine FW bumps it when work completes, so a CQ that points nowhere
-// is a decode error waiting to happen (oracle-notes §17: PDMA and TPC die the
-// same way, which is what pointed here).
-constexpr uint64_t SM_GLBL_DCORE0_BASE  = 0x1000007FFC11E000ull;  // mmDCORE0_SYNC_MNGR_GLBL_BASE
-constexpr uint64_t SM_GLBL_DCORE_STRIDE = 0x200000ull;            // dcore1 = dcore0 + 0x200000
-constexpr uint32_t SM_CQ_BASE_L         = 0x050;  // cq_base_addr_l[64]
-constexpr uint32_t SM_CQ_BASE_H         = 0x150;  // cq_base_addr_h[64]
-constexpr uint32_t SM_CQ_SIZE_LOG2      = 0x250;  // cq_size_log2[64]
-constexpr uint32_t SM_CQ_INC_MODE       = 0x850;  // cq_inc_mode[64]
-constexpr uint32_t SM_CQ_SIZE_LOG2_VAL  = 3;      // c_cq_size_log2: 8-byte counters
-
-// Point completion queues [cq_first, cq_first+cq_count) of `dcore` at a counter
-// buffer, the way scal's configureCQs() does: base address (l/h), size_log2,
-// then inc_mode 0 -> 1. The LBW/interrupt registers are deliberately left
-// alone — bring-up does not need interrupts, and scal only sets them for
-// completion groups that have an ISR.
-bringup_program scal_init_build_cq_program(uint32_t dcore, uint32_t cq_first, uint32_t cq_count,
-                                           uint64_t counter_dev_va);
+// queue registers scal's configureCQs() writes (see gaudi-scal-sync.h for the
+// ported builder; the constants live in vendor/asic_reg/gaudi2/
+// sob_glbl_regs.h). A CQ's counter lives in device-reachable memory and the
+// engine FW bumps it when work completes, so a CQ that points nowhere is a
+// decode error waiting to happen (oracle-notes §17: PDMA and TPC die the
+// same way, which is what pointed here). dcore0's SM block is dark on this
+// part (§17.2) — every FW-path SM write targets dcore1-3.
+constexpr uint64_t SM_GLBL_DCORE0_BASE  = sm_glbl::GLBL_DCORE0_BASE;
+constexpr uint64_t SM_OBJS_DCORE0_BASE  = sm_glbl::OBJS_DCORE0_BASE;
+constexpr uint64_t SM_GLBL_DCORE_STRIDE = sm_glbl::DCORE_STRIDE;
+constexpr uint32_t SM_CQ_BASE_L         = sm_glbl::CQ_BASE_ADDR_L;   // cq_base_addr_l[64]
+constexpr uint32_t SM_CQ_BASE_H         = sm_glbl::CQ_BASE_ADDR_H;   // cq_base_addr_h[64]
+constexpr uint32_t SM_CQ_SIZE_LOG2      = sm_glbl::CQ_SIZE_LOG2;     // cq_size_log2[64]
+constexpr uint32_t SM_CQ_INC_MODE       = sm_glbl::CQ_INC_MODE;      // cq_inc_mode[64]
+constexpr uint32_t SM_CQ_SIZE_LOG2_VAL  = sm_glbl::CQ_SIZE_LOG2_VAL; // c_cq_size_log2: 8-byte counters
 
 // The engine config size scal registers in scratchpad 2 (SP2) for every engine
 // core on this box: 0xFC = 252 B (scheduler: 0x50C = 1292 B, which matches our

@@ -140,6 +140,9 @@ class builder {
     // ---- stream housekeeping ----
     builder & nop();
     builder & align_to(size_t bytes);  // NOP-pad to a multiple of `bytes`
+    // append a pre-built packet stream verbatim (no re-encoding): the
+    // bring-up rungs splice captured and built programs into one payload
+    builder & raw_bytes(const void * data, size_t size);
 
     // ---- output ----
     const std::vector<uint8_t> & bytes() const { return buf_; }

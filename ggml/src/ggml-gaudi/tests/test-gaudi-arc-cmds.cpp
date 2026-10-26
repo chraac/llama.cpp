@@ -106,10 +106,19 @@ TEST(SchedArcRouting, QueueToArcCpu) {
     EXPECT_EQ(gaudi2_queue_to_arc_cpu(60), CPU_ID_TPC_QMAN_ARC0 + 6);  // dcore1/tpc0 (ARC6+6)
     EXPECT_EQ(gaudi2_queue_to_arc_cpu(80), CPU_ID_TPC_QMAN_ARC0 + 11); // dcore1/tpc5
 
-    // unmapped classes (EDMA/MME/ROT/NIC) are rejected, not guessed
-    EXPECT_EQ(gaudi2_queue_to_arc_cpu(8), GAUDI2_ARC_CPU_INVALID);   // EDMA
-    EXPECT_EQ(gaudi2_queue_to_arc_cpu(16), GAUDI2_ARC_CPU_INVALID);  // MME
-    EXPECT_EQ(gaudi2_queue_to_arc_cpu(252), GAUDI2_ARC_CPU_INVALID); // ROT
+    // EDMA and MME blocks are mapped too (H4: the MME-slave schedulers ride
+    // dcore1/dcore3 MME qmans) — gaudi2_engine_arc_queue_to_cpu_id rows
+    EXPECT_EQ(gaudi2_queue_to_arc_cpu(8), CPU_ID_EDMA_QMAN_ARC0);    // dcore0/edma0
+    EXPECT_EQ(gaudi2_queue_to_arc_cpu(12), CPU_ID_EDMA_QMAN_ARC0 + 1);  // dcore0/edma1
+    EXPECT_EQ(gaudi2_queue_to_arc_cpu(48), CPU_ID_EDMA_QMAN_ARC0 + 2);  // dcore1/edma0
+    EXPECT_EQ(gaudi2_queue_to_arc_cpu(120), CPU_ID_EDMA_QMAN_ARC0 + 6); // dcore3/edma0
+    EXPECT_EQ(gaudi2_queue_to_arc_cpu(16), CPU_ID_MME_QMAN_ARC0);     // dcore0 MME engine
+    EXPECT_EQ(gaudi2_queue_to_arc_cpu(56), CPU_ID_SCHED_ARC4);        // dcore1 MME = sched
+    EXPECT_EQ(gaudi2_queue_to_arc_cpu(92), CPU_ID_MME_QMAN_ARC1);     // dcore2 MME engine
+    EXPECT_EQ(gaudi2_queue_to_arc_cpu(128), CPU_ID_SCHED_ARC5);       // dcore3 MME = sched
+    // unmapped classes (ROT/NIC/CPU) are rejected, not guessed
+    EXPECT_EQ(gaudi2_queue_to_arc_cpu(252), GAUDI2_ARC_CPU_INVALID);  // ROT
+    EXPECT_EQ(gaudi2_queue_to_arc_cpu(260), GAUDI2_ARC_CPU_INVALID);  // CPU PQ
 }
 
 TEST(SchedArcRouting, ArcCpuToEngGroup) {

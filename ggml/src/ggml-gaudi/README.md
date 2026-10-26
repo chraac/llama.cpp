@@ -41,7 +41,8 @@ next is getting the images onto the cores and configuring them.
 | `gaudi-qids.h` | queue ids pinned from the driver UAPI |
 | `gaudi-tpc-elf.{h,cpp}` | MIT-clean tpc-clang v20 ELF decoder (header == `.tpc_metadata`) |
 | `kernels/` | TPC-C kernels + glue + sim gtests (habanatools-gated) |
-| `test_stubs/` | CI stub libhlthunk (+ submission journal + mini sync manager) |
+| `gaudi-scal-sync.{h,cpp}` | sync-manager env: SM id allocator, CQ/monitor builders, scheduler config + program (H4 M4) |
+| `test_stubs/` | CI stub libhlthunk (+ submission journal + mini sync manager + stepped FW model) |
 | `tests/` | host gtests + `gaudi-bringup` |
 
 ## Environment knobs
@@ -55,6 +56,12 @@ next is getting the images onto the cores and configuring them.
 | `GGML_GAUDI_STUB_COMPUTE` | `1`: the mock launcher CPU-computes claimed ops over the stub pool |
 | `GGML_GAUDI_LIBRARY` | explicit libhlthunk path (default SONAMEs `libhlthunk.so` / `libhl-thunk.so`) |
 | `GGML_GAUDI_STRICT_VERSION` | `1`: fail device init when hlthunk's version lacks the pinned train (`1.24.2`) |
+| `GGML_GAUDI_TPC` | launch-TPC index (default: first enabled); the FW bring-up path uses a dcore whose SM is reachable (dcore3 = index 18) |
+| `GAUDI_SM_DCORE` / `GAUDI_SM_QID` | `fw_sm_config` target SM + submitting QMAN (defaults 3 / 132) |
+| `GAUDI_FW_STEPS` | `fw_bringup` bitmask: 1 halt, 2 SM env, 4 scheduler, 8 scheduler handshake, 16 NOP kernel, 32 engine, 64 activate (default `0x7f`) |
+| `GAUDI_FW_SCHED_ARC` | scheduler ARC to bring up (default 1 = scaleout_recv; qids 60/64/68/72 for arcs 0-3, 56/128 for the MME slaves) |
+| `GAUDI_FW_SCHED_CFG` / `GAUDI_FW_SCHED_RAW` | use the ported scheduler-config fill / the plain core program instead of scal's captured ref + replay |
+| `GAUDI_FW_NOP` / `GAUDI_FW_NOP_FIELD` | load the synthesized TPC NOP kernel / the config dword to patch (default 0x14) |
 
 ## Bringing up a card (H3b)
 
@@ -71,6 +78,10 @@ run_device.sh --host <user@host> -- ./gaudi-bringup sob_chain     # rung 5
 run_device.sh --host <user@host> -- ./gaudi-bringup scal_stream   # §H3c a/b: FW + ring probe
 run_device.sh --host <user@host> -- ./gaudi-bringup qman_reset    # §H4 M1: halt + resetQMANs
 run_device.sh --host <user@host> -- ./gaudi-bringup fw_image      # §H4 M2: parse the FW images
+run_device.sh --host <user@host> -- ./gaudi-bringup fw_load       # §H4 M2: load DCCMs
+run_device.sh --host <user@host> -- ./gaudi-bringup fw_hbm        # §H4 M3a: HBM slots
+run_device.sh --host <user@host> -- ./gaudi-bringup fw_sm_config  # §H4 M4/1: SM env, actively verified
+run_device.sh --host <user@host> -- ./gaudi-bringup fw_bringup    # §H4 M4/2: the whole init (GAUDI_FW_STEPS)
 run_device.sh --host <user@host> --env GGML_GAUDI_LAUNCH=hlthunk  # B6: exit criteria
 ```
 
@@ -82,6 +93,19 @@ The vendor images ship with the habanalabs suite in `/opt/habanalabs/engines_fw/
 `resetQMANs` program over the plain user-CB path) and `fw_image` parses and
 validates the images — the two halves of plan §H4 M1/M2 that need no config
 knowledge yet.
+
+**H4 M4 (`fw_sm_config`, `fw_bringup`)** is the FW bring-up itself. The SM
+environment is verified *actively*: a monitor armed on dcore3's sync manager is
+fired by an SOB increment from a dcore3 QMAN, and the CQ counter must move
+(readback-shaped checks can pass while the FW still dies — §17). `fw_bringup`
+runs scal's whole order in one process (halt/QMAN reset → SM env → scheduler
+DCCM+HBM+config+RUN → `sched_type`/canary/heartbeat → optional NOP kernel →
+engine config+handshake), with `GAUDI_FW_STEPS` selecting the last step so one
+run yields one diagnostic state. The scheduler config is scal's own captured
+arc-1 blob by default; `GAUDI_FW_SCHED_CFG=1` swaps in the ported fill. The
+engine config is scal's captured 252-B blob (our vendored header is 176 B).
+Recovery after a decode error: `echo 1 | sudo tee
+/sys/class/accel/accel0/device/hard_reset` + ~60 s.
 
 Submissions default to the **sched-ARC transport** (rung-1 v2): each CB is dispatched
 to the f/w scal scheduler through the `SCHED_SUBMIT_BUF` debug ioctl as a

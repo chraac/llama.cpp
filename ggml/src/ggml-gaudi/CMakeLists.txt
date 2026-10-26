@@ -7,7 +7,7 @@ set(TARGET_NAME ggml-gaudi)
 set(GAUDI_CB_SRC)
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     list(APPEND GAUDI_CB_SRC gaudi-cb.cpp gaudi-hlthunk-session.cpp gaudi-sched-arc.cpp gaudi-completion.cpp
-        gaudi-scal-stream.cpp gaudi-scal-init.cpp gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp)
+        gaudi-scal-stream.cpp gaudi-scal-init.cpp gaudi-scal-sync.cpp gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp)
 endif()
 
 ggml_add_backend_library(${TARGET_NAME}
@@ -28,6 +28,7 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-sched-arc.h
     gaudi-scal-stream.h
     gaudi-scal-init.h
+    gaudi-scal-sync.h
     gaudi-completion.h
     gaudi-arc-cmds.h
     gaudi-qids.h
@@ -78,7 +79,8 @@ if (GGML_GAUDI_TESTS)
         # copies) exercised end-to-end against the stub journal; links the
         # shim too (the session calls the hlthunk_* wrappers)
         add_executable(test-gaudi-session tests/test-gaudi-session.cpp
-            gaudi-hlthunk-session.cpp gaudi-cb.cpp gaudi-sched-arc.cpp gaudi-completion.cpp gaudi-hlthunk-shim.cpp)
+            gaudi-hlthunk-session.cpp gaudi-cb.cpp gaudi-sched-arc.cpp gaudi-completion.cpp
+            gaudi-scal-sync.cpp gaudi-scal-init.cpp gaudi-hlthunk-shim.cpp)
         target_include_directories(test-gaudi-session PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -103,7 +105,7 @@ if (GGML_GAUDI_TESTS)
         # window padding, a full update_recipe_base + dispatch launch)
         add_executable(test-gaudi-scal-stream tests/test-gaudi-scal-stream.cpp
             gaudi-scal-stream.cpp gaudi-sched-arc.cpp gaudi-hlthunk-session.cpp gaudi-completion.cpp
-            gaudi-cb.cpp gaudi-ecb-list.cpp gaudi-hlthunk-shim.cpp)
+            gaudi-scal-sync.cpp gaudi-scal-init.cpp gaudi-cb.cpp gaudi-ecb-list.cpp gaudi-hlthunk-shim.cpp)
         target_include_directories(test-gaudi-scal-stream PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -114,11 +116,22 @@ if (GGML_GAUDI_TESTS)
         # own captured program (h3-oracle-notes.md §16)
         add_executable(test-gaudi-scal-init tests/test-gaudi-scal-init.cpp
             gaudi-scal-init.cpp gaudi-scal-stream.cpp gaudi-sched-arc.cpp gaudi-hlthunk-session.cpp
-            gaudi-completion.cpp gaudi-cb.cpp gaudi-ecb-list.cpp gaudi-hlthunk-shim.cpp)
+            gaudi-completion.cpp gaudi-scal-sync.cpp gaudi-cb.cpp gaudi-ecb-list.cpp gaudi-hlthunk-shim.cpp)
         target_include_directories(test-gaudi-scal-init PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
         target_link_libraries(test-gaudi-scal-init PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
+
+        # H4 M4: the sync-manager environment (id allocator, CQ + monitor
+        # programming, scheduler config + program) pinned against the capture
+        add_executable(test-gaudi-scal-sync tests/test-gaudi-scal-sync.cpp
+            gaudi-scal-sync.cpp gaudi-scal-init.cpp gaudi-scal-stream.cpp gaudi-sched-arc.cpp
+            gaudi-hlthunk-session.cpp gaudi-completion.cpp gaudi-cb.cpp gaudi-ecb-list.cpp
+            gaudi-hlthunk-shim.cpp)
+        target_include_directories(test-gaudi-scal-sync PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-scal-sync PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
     endif()
 endif()
 

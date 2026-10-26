@@ -30,7 +30,11 @@
 // the fake stays in ABI lockstep by construction.
 
 #include "../gaudi-hlthunk-shim.h"
-#include "../vendor/asic_reg/gaudi2/dcore0_sync_mngr_regs.h"
+#include "../gaudi-qids.h"
+#include "../gaudi-scal-init.h"
+#include "../vendor/asic_reg/gaudi2/gaudi2_blocks.h"
+#include "../vendor/asic_reg/gaudi2/sob_glbl_regs.h"
+#include "../vendor/asic_reg/gaudi2/sob_objs_regs.h"
 #include "../vendor/gaudi2_packets.h"
 #include "../vendor/scal/gaudi2_stream_pkts.h"
 #include "hlthunk_stub_journal.h"
@@ -288,6 +292,13 @@ uint64_t hlthunk_host_memory_map_flags(int fd, void * host_virt_addr, uint64_t h
 
 // --- mini sync manager (SOBs, monitors, CQs) — the rung-1 v2 completion path
 
+namespace gsc_glbl = ggml::gaudi::sm_glbl;  // per-dcore SM block constants
+namespace gsc_objs = ggml::gaudi::sm_objs;
+namespace gsc      = ggml::gaudi;           // FW/DCCM register offsets (scal headers)
+using gsc::ENGINE_ARC_REG_CANARY;
+using gsc::ENGINE_ARC_REG_ENG_TYPE;
+using gsc::ENGINE_ARC_REG_HEARTBEAT;
+
 struct hlthunk_stub_sm {
     struct mon {
         uint32_t config = 0;    // mon_config word (cq_en bit 4, lbw_en bit 8)
@@ -307,6 +318,10 @@ struct hlthunk_stub_sm {
         uint64_t pi        = 0;  // payload-mode write cursor
     };
 
+    // keyed by (dcore << 24) | id — the same numeric ids mean different
+    // pools per dcore on hardware, and the rungs use dcore1-3
+    static uint32_t key(uint32_t dcore, uint32_t id) { return (dcore << 24) | id; }
+
     std::unordered_map<uint32_t, uint16_t> sobs;
     std::unordered_map<uint32_t, mon>      mons;
     std::unordered_map<uint32_t, cq>       cqs;
@@ -323,16 +338,33 @@ static bool hlthunk_stub_debug_mode_get() {
     return hlthunk_stub_debug_mode_val;
 }
 
-static void hlthunk_stub_sm_fire(hlthunk_stub_sm & sm, hlthunk_stub_sm::mon & m) {
+// register-shadow buffers: on the card, dcore1-3's OBJS and GLBL blocks are
+// user-mappable, so the rungs read back what they programmed. The stub keeps
+// the same shadow (and still routes the writes through the model).
+static uint8_t * hlthunk_stub_shadow(uint32_t dcore, bool glbl) {
+    static uint8_t * objs[4] = {};
+    static uint8_t * glbls[4] = {};
+    uint8_t *&         p    = glbl ? glbls[dcore] : objs[dcore];
+    if (p == nullptr) {
+        p = (uint8_t *) calloc(1, 0x20000);
+    }
+    return p;
+}
+
+static void hlthunk_stub_sm_fire(hlthunk_stub_sm & sm, uint32_t dcore, hlthunk_stub_sm::mon & m) {
     const bool cq_en = (m.config & (1u << 4)) != 0;
     if (!cq_en) {
         return;
     }
-    auto it = sm.cqs.find(m.pay_addrl);
+    auto it = sm.cqs.find(hlthunk_stub_sm::key(dcore, m.pay_addrl));
     if (it == sm.cqs.end()) {
         return;  // unconfigured CQ: the write is dropped, like on HW
     }
     hlthunk_stub_sm::cq & c = it->second;
+    if (getenv("GAUDI_STUB_TRACE") != nullptr) {
+        fprintf(stderr, "stub: monitor fire -> cq base=0x%llx inc=%d data=%u\n",
+                (unsigned long long) c.base, (int) c.inc_mode, m.pay_data);
+    }
     if (c.inc_mode) {
         *(volatile uint64_t *) (uintptr_t) c.base += m.pay_data;
     } else {
@@ -343,11 +375,16 @@ static void hlthunk_stub_sm_fire(hlthunk_stub_sm & sm, hlthunk_stub_sm::mon & m)
     m.armed = false;  // fires once per arm
 }
 
-static void hlthunk_stub_sm_sob_write(hlthunk_stub_sm & sm, uint32_t sob_id, uint16_t value, bool inc) {
-    const uint16_t v = inc ? (uint16_t) (sm.sobs[sob_id] + value) : value;
-    sm.sobs[sob_id]  = v;
+static void hlthunk_stub_sm_sob_write(hlthunk_stub_sm & sm, uint32_t dcore, uint32_t sob_id,
+                                      uint16_t value, bool inc) {
+    const uint32_t        key = hlthunk_stub_sm::key(dcore, sob_id);
+    const uint16_t        v   = inc ? (uint16_t) (sm.sobs[key] + value) : value;
+    sm.sobs[key]              = v;
 
     for (auto & kv : sm.mons) {
+        if ((kv.first >> 24) != dcore) {
+            continue;
+        }
         hlthunk_stub_sm::mon & m = kv.second;
         if (!m.armed || m.sob_id != sob_id) {
             continue;
@@ -355,32 +392,49 @@ static void hlthunk_stub_sm_sob_write(hlthunk_stub_sm & sm, uint32_t sob_id, uin
         const bool eq = m.mode != 0 && v == m.val;
         const bool ge = m.mode == 0 && v >= m.val;
         if (eq || ge) {
-            hlthunk_stub_sm_fire(sm, m);
+            hlthunk_stub_sm_fire(sm, dcore, m);
         }
     }
 }
 
 // MSG_LONG into the SM CQ-config register banks records CQ geometry instead
-// of writing "device memory" (the register space is not real memory)
+// of writing "device memory" (the register space is not real memory). Only
+// dcore1-3 blocks are decoded, like the card (§17.2: dcore0's is dark).
 static bool hlthunk_stub_sm_cq_config(hlthunk_stub_sm & sm, uint64_t addr, uint32_t value) {
-    if (addr < GAUDI2_CFG_BASE) {
+    // a dcore's stride holds its OBJS block first and GLBL 0x1E000 in; index
+    // by the stride base so every dcore resolves
+    const uint64_t base0 = gsc_glbl::OBJS_DCORE0_BASE;
+    if (addr < base0 || addr >= base0 + 4 * gsc_glbl::DCORE_STRIDE) {
         return false;
     }
-    const uint64_t off = addr - GAUDI2_CFG_BASE;
+    // all four dcores are modelled: on the card dcore0's GLBL block is dark
+    // (§17.2), which the rungs respect by targeting dcore1-3; the CI
+    // completion path still programs dcore0 and must see its CQ fire
+    const uint64_t rel     = addr - base0;
+    const uint32_t dcore   = (uint32_t) (rel / gsc_glbl::DCORE_STRIDE);
+    uint64_t       in_dcore = rel % gsc_glbl::DCORE_STRIDE;
+    const uint64_t glbl_off = gsc_glbl::GLBL_DCORE0_BASE - gsc_glbl::OBJS_DCORE0_BASE;  // 0x1E000
+    if (in_dcore < glbl_off) {
+        return false;  // OBJS block: monitor/SOB registers, not CQ config
+    }
+    const uint64_t off = in_dcore - glbl_off;
     struct bank { uint32_t base; uint8_t kind; };
     static const bank banks[] = {
-        {mmDCORE0_SYNC_MNGR_GLBL_CQ_BASE_ADDR_L_0, 0},
-        {mmDCORE0_SYNC_MNGR_GLBL_CQ_BASE_ADDR_H_0, 1},
-        {mmDCORE0_SYNC_MNGR_GLBL_CQ_SIZE_LOG2_0, 2},
-        {mmDCORE0_SYNC_MNGR_GLBL_LBW_ADDR_L_0, 3},
-        {mmDCORE0_SYNC_MNGR_GLBL_LBW_ADDR_H_0, 4},
-        {mmDCORE0_SYNC_MNGR_GLBL_LBW_DATA_0, 5},
-        {mmDCORE0_SYNC_MNGR_GLBL_CQ_INC_MODE_0, 6},
+        {gsc_glbl::CQ_BASE_ADDR_L, 0},
+        {gsc_glbl::CQ_BASE_ADDR_H, 1},
+        {gsc_glbl::CQ_SIZE_LOG2, 2},
+        {gsc_glbl::LBW_DATA, 5},
+        {gsc_glbl::CQ_INC_MODE, 6},
+        {gsc_glbl::LBW_ADDR_L, 3},
+        {gsc_glbl::LBW_ADDR_H, 4},
     };
     for (const bank & bk : banks) {
-        if (off >= bk.base && off < bk.base + 64 * 4 && ((off - bk.base) & 3) == 0) {
+        if (off >= bk.base && off < bk.base + gsc_glbl::CQS_PER_SM * 4 && ((off - bk.base) & 3) == 0) {
             const uint32_t id = (uint32_t) ((off - bk.base) / 4);
-            hlthunk_stub_sm::cq & c = sm.cqs[id];
+            if (off < 0x20000) {
+                memcpy(hlthunk_stub_shadow(dcore, /*glbl*/ true) + off, &value, sizeof(value));
+            }
+            hlthunk_stub_sm::cq & c = sm.cqs[hlthunk_stub_sm::key(dcore, id)];
             switch (bk.kind) {
                 case 0: c.base = (c.base & 0xFFFFFFFF00000000ull) | value; break;
                 case 1: c.base = (c.base & 0xFFFFFFFFull) | ((uint64_t) value << 32); break;
@@ -395,8 +449,11 @@ static bool hlthunk_stub_sm_cq_config(hlthunk_stub_sm & sm, uint64_t addr, uint3
     return false;
 }
 
-// one MSG_SHORT against the SM model (base 0 = monitor regs, 1 = SOB array)
-static void hlthunk_stub_sm_msg_short(hlthunk_stub_sm & sm, uint32_t ctl, uint32_t value) {
+// one MSG_SHORT against the SM model (base 0 = monitor regs, 1 = SOB array).
+// msg_short reaches the *executing QMAN's own dcore* SM; the stub has no
+// per-QMAN context, so dcore comes from the submission (hlthunk_stub_sm_msg_short
+// callers pass the chunk's qid-derived dcore, defaulting to dcore0).
+static void hlthunk_stub_sm_msg_short(hlthunk_stub_sm & sm, uint32_t dcore, uint32_t ctl, uint32_t value) {
     const uint16_t off  = (uint16_t) (ctl & 0xFFFF);
     const uint8_t  base = (uint8_t) ((ctl >> 22) & 0x3);  // base:2 sits below opcode:5
 
@@ -404,7 +461,7 @@ static void hlthunk_stub_sm_msg_short(hlthunk_stub_sm & sm, uint32_t ctl, uint32
         // so_upd: sync_value:15 | long_mode@24 | mode@31 (SET=0, INC=1)
         const uint16_t v = value & 0x7FFF;
         const bool     inc = (value & (1u << 31)) != 0;
-        hlthunk_stub_sm_sob_write(sm, off / 4, v, inc);
+        hlthunk_stub_sm_sob_write(sm, dcore, off / 4, v, inc);
         return;
     }
     if (base != 0) {
@@ -413,13 +470,13 @@ static void hlthunk_stub_sm_msg_short(hlthunk_stub_sm & sm, uint32_t ctl, uint32
     // monitor registers, offsets relative to MON_PAY_ADDRL_0
     const uint32_t rel = (uint32_t) off;
     if (rel < 0x2000 && (rel & 3) == 0) {  // PAY_ADDRL + mon*4
-        sm.mons[rel / 4].pay_addrl = value;
+        sm.mons[hlthunk_stub_sm::key(dcore, rel / 4)].pay_addrl = value;
     } else if (rel >= 0x2000 && rel < 0x4000 && ((rel - 0x2000) & 3) == 0) {  // PAY_ADDRH
-        sm.mons[(rel - 0x2000) / 4].pay_addrh = value;
+        sm.mons[hlthunk_stub_sm::key(dcore, (rel - 0x2000) / 4)].pay_addrh = value;
     } else if (rel >= 0x4000 && rel < 0x6000 && ((rel - 0x4000) & 3) == 0) {  // PAY_DATA
-        sm.mons[(rel - 0x4000) / 4].pay_data = value;
+        sm.mons[hlthunk_stub_sm::key(dcore, (rel - 0x4000) / 4)].pay_data = value;
     } else if (rel >= 0x6000 && rel < 0x8000 && ((rel - 0x6000) & 3) == 0) {  // MON_ARM
-        hlthunk_stub_sm::mon & m   = sm.mons[(rel - 0x6000) / 4];
+        hlthunk_stub_sm::mon & m   = sm.mons[hlthunk_stub_sm::key(dcore, (rel - 0x6000) / 4)];
         const uint8_t         grp  = value & 0xFF;
         const uint8_t         mask = (value >> 8) & 0xFF;
         int                   bit  = -1;
@@ -434,11 +491,66 @@ static void hlthunk_stub_sm_msg_short(hlthunk_stub_sm & sm, uint32_t ctl, uint32
         m.val    = (uint16_t) ((value >> 17) & 0x7FFF);
         m.armed  = true;
     } else if (rel >= 0x8000 && ((rel - 0x8000) & 3) == 0) {  // MON_CONFIG
-        sm.mons[(rel - 0x8000) / 4].config = value;
+        sm.mons[hlthunk_stub_sm::key(dcore, (rel - 0x8000) / 4)].config = value;
     }
 }
 
-// --- Tier-1/Tier-2 CB journal + interpreter -----------------------------------
+// MSG_LONG into a dcore's OBJS block (the long-form monitor/SOB path in
+// gaudi-scal-sync) — routed into the same model as the msg_short writes.
+// Returns false when the address is not an SM objects register.
+static bool hlthunk_stub_sm_msg_long(hlthunk_stub_sm & sm, uint64_t addr, uint32_t value) {
+    if (getenv("GAUDI_STUB_TRACE") != nullptr) {
+        fprintf(stderr, "stub: sm_msg_long addr=0x%llx val=0x%08x\n", (unsigned long long) addr, value);
+    }
+    const uint64_t base0 = gsc_glbl::OBJS_DCORE0_BASE;
+    if (addr < base0 || addr >= base0 + 4 * gsc_glbl::DCORE_STRIDE) {
+        return false;
+    }
+    const uint64_t rel   = addr - base0;
+    const uint32_t dcore = (uint32_t) (rel / gsc_glbl::DCORE_STRIDE);
+    const uint64_t off   = rel % gsc_glbl::DCORE_STRIDE;
+    const uint32_t key   = hlthunk_stub_sm::key(dcore, (uint32_t) (off / 4));
+    memcpy(hlthunk_stub_shadow(dcore, /*glbl*/ false) + off, &value, sizeof(value));
+
+    if (off < 4 * gsc_objs::SOBS_PER_SM) {
+        const uint32_t sob_id = (uint32_t) (off / 4);
+        const bool     inc    = (value & gsc_objs::SOB_INC_BIT) != 0;
+        const uint16_t v      = (uint16_t) (value & gsc_objs::SOB_VAL_MASK);
+        hlthunk_stub_sm_sob_write(sm, dcore, sob_id, v, inc);
+        return true;
+    }
+    if (off >= 0x8000 && off < 0x10000 + 4 * gsc_objs::MONITORS_PER_SM) {  // 5 banks
+        // monitor banks: MON_PAY_ADDRL / ADDRH / DATA / ARM / CONFIG
+        const uint32_t mon = (uint32_t) ((off - 0x8000) & 0x1FFF) / 4;
+        const uint32_t bank = (uint32_t) ((off - 0x8000) >> 13);  // 0..4
+        hlthunk_stub_sm::mon & m = sm.mons[hlthunk_stub_sm::key(dcore, mon)];
+        switch (bank) {
+            case 0: m.pay_addrl = value; break;
+            case 1: m.pay_addrh = value; break;
+            case 2: m.pay_data = value; break;
+            case 3: {
+                const uint8_t grp  = value & 0xFF;
+                const uint8_t mask = (value >> 8) & 0xFF;
+                int           bit  = -1;
+                for (int i = 0; i < 8; i++) {
+                    if ((mask & (1u << i)) == 0) {
+                        bit = i;
+                        break;
+                    }
+                }
+                m.sob_id = grp * 8 + (bit >= 0 ? (uint32_t) bit : 0);
+                m.mode   = (value >> 16) & 0x1;
+                m.val    = (uint16_t) ((value >> 17) & 0x7FFF);
+                m.armed  = true;
+                break;
+            }
+            default: m.config = value; break;
+        }
+        return true;
+    }
+    (void) key;
+    return false;
+}
 
 struct hlthunk_stub_journal {
     std::vector<ggml_gaudi_stub_journal_entry> entries;
@@ -450,7 +562,8 @@ static hlthunk_stub_journal & hlthunk_stub_journal_get() {
     return journal;
 }
 
-static bool hlthunk_stub_parse_cb(uint64_t cb_addr, uint32_t cb_size, ggml_gaudi_stub_journal_entry & e) {
+static bool hlthunk_stub_parse_cb(uint64_t cb_addr, uint32_t cb_size, ggml_gaudi_stub_journal_entry & e,
+                                  uint32_t dcore = 0) {
     const uint8_t * p   = (const uint8_t *) cb_addr;
     uint32_t        off = 0;
 
@@ -510,6 +623,10 @@ static bool hlthunk_stub_parse_cb(uint64_t cb_addr, uint32_t cb_size, ggml_gaudi
             memcpy(&src, p + off + 8, 8);
             memcpy(&dst, p + off + 16, 8);
 
+            if (getenv("GAUDI_STUB_TRACE") != nullptr) {
+                fprintf(stderr, "stub: lin_dma src=0x%llx dst=0x%llx size=%u\n",
+                        (unsigned long long) src, (unsigned long long) dst, tsize);
+            }
             e.lin_dma_src  = src;
             e.lin_dma_dst  = dst;
             e.lin_dma_size = tsize;
@@ -527,7 +644,7 @@ static bool hlthunk_stub_parse_cb(uint64_t cb_addr, uint32_t cb_size, ggml_gaudi
             uint32_t value, ctl;
             memcpy(&value, p + off, 4);
             memcpy(&ctl, p + off + 4, 4);
-            hlthunk_stub_sm_msg_short(hlthunk_stub_sm_get(), ctl, value);
+            hlthunk_stub_sm_msg_short(hlthunk_stub_sm_get(), dcore, ctl, value);
         }
 
         if (opcode == PACKET_MSG_LONG) {
@@ -536,9 +653,15 @@ static bool hlthunk_stub_parse_cb(uint64_t cb_addr, uint32_t cb_size, ggml_gaudi
             memcpy(&value, p + off, 4);
             memcpy(&ctl, p + off + 4, 4);
             memcpy(&addr, p + off + 8, 8);
-            // a full-address write: SM CQ-config registers configure the model,
-            // anything else lands in (identity-mapped) device memory
-            if (!hlthunk_stub_sm_cq_config(hlthunk_stub_sm_get(), addr, value)) {
+            // a full-address write: SM registers configure the model, anything
+            // else lands in (identity-mapped) device memory
+            if (getenv("GAUDI_STUB_TRACE") != nullptr) {
+                fprintf(stderr, "stub: msg_long addr=0x%llx val=0x%08x\n", (unsigned long long) addr,
+                        value);
+            }
+            if (!hlthunk_stub_sm_cq_config(hlthunk_stub_sm_get(), addr, value) &&
+                !hlthunk_stub_sm_msg_long(hlthunk_stub_sm_get(), addr, value) &&
+                addr < 0x1000000000000ull) {  // device-fabric addresses are not host memory
                 *(volatile uint32_t *) (uintptr_t) addr = value;
             }
         }
@@ -568,7 +691,10 @@ static int hlthunk_stub_do_submission(struct hlthunk_cs_in * in, struct hlthunk_
         memset(&e, 0, sizeof(e));
         e.qid     = c->queue_index;
         e.cb_size = c->cb_size;
-        if (!hlthunk_stub_parse_cb(c->cb_handle, c->cb_size, e)) {
+        // msg_short SM writes reach the *submitting QMAN's own dcore* SM
+        // (§17.2); derive it from the queue id like the driver does
+        const uint32_t dcore = ggml::gaudi::gaudi2_qid_dcore(e.qid);
+        if (!hlthunk_stub_parse_cb(c->cb_handle, c->cb_size, e, dcore < 4 ? dcore : 0)) {
             e.malformed = 1;
             ok          = false;
         } else {
@@ -698,14 +824,99 @@ int hlthunk_get_sync_manager_info(int fd, int dcore_id, struct hlthunk_sync_mana
     return 0;
 }
 
-// §H4 FW bring-up: core halt/run is a no-op here (no ARC model)
+// §H4 FW bring-up: core halt/run is modelled only for the stepped FW
+// emulator below (ggml_gaudi_stub_fw_step) — RUN arms a core, the step writes
+// its pre-init state and then keeps the heartbeat ticking once the host has
+// written the canary, exactly the timeline scal's capture shows (§17).
+struct hlthunk_stub_core {
+    bool     running  = false;
+    bool     is_sched = false;
+    uint32_t eng_type = 0;
+};
+static std::unordered_map<uint32_t, hlthunk_stub_core> & hlthunk_stub_cores_get() {
+    static std::unordered_map<uint32_t, hlthunk_stub_core> cores;
+    return cores;
+}
+
+static bool hlthunk_stub_is_scheduler_core(uint32_t cpu) {
+    return cpu <= 5;  // 0-3 ARC farm, 4/5 the MME-slave schedulers
+}
+
 int hlthunk_engines_command(int fd, const uint32_t * engine_ids, uint32_t num_engines,
                             enum hl_engine_command command) {
     (void) fd;
-    (void) engine_ids;
-    (void) num_engines;
-    (void) command;
+    if (engine_ids == nullptr || num_engines == 0) {
+        return -1;
+    }
+    auto & cores = hlthunk_stub_cores_get();
+    for (uint32_t i = 0; i < num_engines; i++) {
+        hlthunk_stub_core & c = cores[engine_ids[i]];
+        c.is_sched            = hlthunk_stub_is_scheduler_core(engine_ids[i]);
+        c.running             = command == HL_ENGINE_CORE_RUN;
+        if (command == HL_ENGINE_CORE_HALT) {
+            c.eng_type = 0;
+        }
+    }
     return 0;
+}
+
+// one FW tick: pre-init (eng_type/sched_type) then post-init (heartbeat, once
+// the host has written the canary). Exported so the rungs can step it in
+// their poll loops instead of relying on a background thread.
+extern "C" uint32_t ggml_gaudi_stub_fw_step(int fd) {
+    (void) fd;
+    constexpr uint32_t CANARY_VAL = 0x00010000;  // SCAL_INIT_COMPLETED
+    uint32_t           ticks      = 0;
+    for (auto & kv : hlthunk_stub_cores_get()) {
+        hlthunk_stub_core & c = kv.second;
+        if (!c.running) {
+            continue;
+        }
+        const uint64_t block = ggml::gaudi::scal_init_dccm_block(kv.first);
+        uint32_t       size  = 0;
+        uint64_t       handle = 0;
+        if (block == 0 || hlthunk_get_hw_block(fd, block, &size, &handle) != 0 || handle == 0) {
+            continue;
+        }
+        uint8_t * dccm = (uint8_t *) (uintptr_t) handle;
+        if (c.is_sched) {
+            uint32_t type = 0;
+            memcpy(&type, dccm + gsc::SCHED_REG_SCHED_TYPE, sizeof(type));
+            if (type == 0) {
+                type = 1;  // scheduler_type_t: alive
+                memcpy(dccm + gsc::SCHED_REG_SCHED_TYPE, &type, sizeof(type));
+                ticks++;
+                continue;
+            }
+            uint32_t canary = 0;
+            memcpy(&canary, dccm + gsc::SCHED_REG_CANARY, sizeof(canary));
+            if (canary == CANARY_VAL) {
+                uint32_t hb = 0;
+                memcpy(&hb, dccm + gsc::SCHED_REG_HEARTBEAT, sizeof(hb));
+                memcpy(dccm + gsc::SCHED_REG_HEARTBEAT, &(++hb), sizeof(hb));
+                ticks++;
+            }
+            continue;
+        }
+        uint32_t type = 0;
+        memcpy(&type, dccm + gsc::ENGINE_ARC_REG_ENG_TYPE, sizeof(type));
+        if (type == 0) {
+            // pre-init: TPC (6-29) reports 1, PDMA (41/42) 2, others 1
+            type = (kv.first == 41 || kv.first == 42) ? 2 : 1;
+            memcpy(dccm + gsc::ENGINE_ARC_REG_ENG_TYPE, &type, sizeof(type));
+            ticks++;
+            continue;
+        }
+        uint32_t canary = 0;
+        memcpy(&canary, dccm + gsc::ENGINE_ARC_REG_CANARY, sizeof(canary));
+        if (canary == CANARY_VAL) {
+            uint32_t hb = 0;
+            memcpy(&hb, dccm + gsc::ENGINE_ARC_REG_HEARTBEAT, sizeof(hb));
+            memcpy(dccm + gsc::ENGINE_ARC_REG_HEARTBEAT, &(++hb), sizeof(hb));
+            ticks++;
+        }
+    }
+    return ticks;
 }
 
 int hlthunk_wait_for_interrupt(int fd, void * addr, uint64_t target_value, uint32_t interrupt_id,
@@ -758,6 +969,44 @@ static hlthunk_stub_scal & hlthunk_stub_scal_get() {
     return state;
 }
 
+// the FW bring-up path maps every DCCM block it loads (schedulers, TPC/MME/
+// PDMA QMAN ARCs); lazily allocate one buffer per known block address
+struct hlthunk_stub_dccm_block {
+    uint8_t * host = nullptr;
+    uint32_t  size = 0;
+};
+
+static std::unordered_map<uint64_t, hlthunk_stub_dccm_block> & hlthunk_stub_dccm_blocks_get() {
+    static std::unordered_map<uint64_t, hlthunk_stub_dccm_block> blocks;
+    return blocks;
+}
+
+// a DCCM block address this stub models (any core scal_init_dccm_block knows)
+static bool hlthunk_stub_dccm_addr_known(uint64_t addr) {
+    for (uint32_t core = 0; core <= 42; core++) {
+        if (ggml::gaudi::scal_init_dccm_block(core) == addr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint8_t * hlthunk_stub_dccm_block_for(uint64_t addr, uint32_t * size) {
+    auto & blocks = hlthunk_stub_dccm_blocks_get();
+    auto   it     = blocks.find(addr);
+    if (it == blocks.end()) {
+        hlthunk_stub_dccm_block b;
+        b.size = 0x10000;  // one ARC DCCM, 64 KB
+        b.host = (uint8_t *) calloc(1, b.size);
+        if (b.host == nullptr) {
+            return nullptr;
+        }
+        it = blocks.emplace(addr, b).first;
+    }
+    *size = it->second.size;
+    return it->second.host;
+}
+
 int hlthunk_get_hw_block(int fd, uint64_t block_address, uint32_t * block_size, uint64_t * handle) {
     (void) fd;
     if (block_size == nullptr || handle == nullptr) {
@@ -770,19 +1019,34 @@ int hlthunk_get_hw_block(int fd, uint64_t block_address, uint32_t * block_size, 
 
     hlthunk_stub_scal & st     = hlthunk_stub_scal_get();
     uint8_t *           block  = nullptr;
+    uint32_t            size   = 0x1000;
     if (block_address == gsc::ARC0_DCCM0_BASE) {
-        block = st.dccm;
+        block = st.dccm;      // shared with the ccb-transport emulator
     } else if (block_address == gsc::ARC0_ACP_ENG_BASE) {
         block = st.acp;
     } else if (block_address == gsc::ARC0_AUX_BASE) {
         block = st.aux;
+    } else if (hlthunk_stub_dccm_addr_known(block_address)) {
+        block = hlthunk_stub_dccm_block_for(block_address, &size);
+    } else if (block_address >= gsc_glbl::OBJS_DCORE0_BASE &&
+               block_address < gsc_glbl::OBJS_DCORE0_BASE + 4 * gsc_glbl::DCORE_STRIDE) {
+        const uint32_t dcore = (uint32_t) ((block_address - gsc_glbl::OBJS_DCORE0_BASE) /
+                                           gsc_glbl::DCORE_STRIDE);
+        block = hlthunk_stub_shadow(dcore, /*glbl*/ false);
+        size  = 0x20000;
+    } else if (block_address >= gsc_glbl::GLBL_DCORE0_BASE &&
+               block_address < gsc_glbl::GLBL_DCORE0_BASE + 4 * gsc_glbl::DCORE_STRIDE) {
+        const uint32_t dcore = (uint32_t) ((block_address - gsc_glbl::GLBL_DCORE0_BASE) /
+                                           gsc_glbl::DCORE_STRIDE);
+        block = hlthunk_stub_shadow(dcore, /*glbl*/ true);
+        size  = 0x20000;
     }
     if (block == nullptr) {
-        return -1;  // only the sched-ARC blocks are modelled
+        return -1;  // only the ARC DCCM/ACP/AUX blocks are modelled
     }
 
-    *block_size = 0x1000;
-    *handle     = (uint64_t) block;  // the handle IS the block pointer (stub convention)
+    *block_size = size;
+    *handle     = (uint64_t) (uintptr_t) block;  // the handle IS the block pointer (stub convention)
     return 0;
 }
 
@@ -971,6 +1235,11 @@ extern "C" void ggml_gaudi_stub_scal_reset(void) {
     }
     memset(st.ci, 0, sizeof(st.ci));
     memset(st.recipe_base, 0, sizeof(st.recipe_base));
+    // the FW bring-up state: cores back to halted, per-core DCCMs cleared
+    hlthunk_stub_cores_get().clear();
+    for (auto & kv : hlthunk_stub_dccm_blocks_get()) {
+        memset(kv.second.host, 0, kv.second.size);
+    }
     // host-memory maps are owned by the map/unmap API contract, not the "FW"
 }
 

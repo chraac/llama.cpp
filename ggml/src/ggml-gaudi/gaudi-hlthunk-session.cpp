@@ -82,7 +82,8 @@ bool hlthunk_session::attach(int fd) {
     }
     copy_qid_ = gaudi2_pdma_qid(pdma_ch);
 
-    // launch queue: first enabled TPC, stream 0
+    // launch queue: first enabled TPC, stream 0 (GGML_GAUDI_TPC overrides —
+    // the FW bring-up path runs on a dcore whose SM is reachable, dcore3)
     uint32_t tpc = 0;
     if (hw_ip_.tpc_enabled_mask_ext != 0) {
         for (uint32_t i = 0; i < GAUDI2_NUM_TPCS; i++) {
@@ -90,6 +91,12 @@ bool hlthunk_session::attach(int fd) {
                 tpc = i;
                 break;
             }
+        }
+    }
+    if (const char * v = getenv("GGML_GAUDI_TPC"); v != nullptr && v[0] != '\0') {
+        const unsigned long n = strtoul(v, nullptr, 0);
+        if (n < GAUDI2_NUM_TPCS) {
+            tpc = (uint32_t) n;
         }
     }
     launch_qid_ = gaudi2_tpc_qid(tpc);
@@ -164,6 +171,17 @@ uint64_t hlthunk_session::submit_legacy(const cb_buffer & cb, uint32_t payload_b
     return out.seq;
 }
 
+uint32_t hlthunk_session::completion_dcore(uint32_t qid) {
+    if (const char * v = getenv("GAUDI_SM_DCORE"); v != nullptr && v[0] != '\0') {
+        const unsigned long n = strtoul(v, nullptr, 0);
+        if (n < 4) {
+            return (uint32_t) n;
+        }
+    }
+    const uint32_t dcore = gaudi2_qid_dcore(qid);
+    return dcore < 4 ? dcore : 0;  // global QMAN: the historic dcore0
+}
+
 uint64_t hlthunk_session::submit(cb_buffer & cb, uint32_t payload_bytes, uint32_t qid) {
     if (!ok() || cb.device_va == 0 || payload_bytes == 0 || payload_bytes > cb.capacity) {
         return 0;
@@ -177,7 +195,7 @@ uint64_t hlthunk_session::submit(cb_buffer & cb, uint32_t payload_bytes, uint32_
         // dispatches to TPC groups, so its init CB goes to the launch queue
         // (the copy queue is a PDMA group there).
         const uint32_t init_qid = transport == submit_transport::stream ? launch_qid_ : copy_qid();
-        if (!comp_.ensure_init(fd_, hw_ip_, init_qid)) {
+        if (!comp_.ensure_init(fd_, hw_ip_, init_qid, completion_dcore(init_qid))) {
             return 0;
         }
         payload_bytes = comp_.patch_group_tail((uint8_t *) cb.host, cb.capacity, payload_bytes,
@@ -218,7 +236,7 @@ uint64_t hlthunk_session::submit_group(cb_buffer * cbs, const uint32_t * payload
     // see submit(): the ccb transport brings the completion DB up on the
     // launch queue, the envelope path keeps using the copy queue
     const uint32_t init_qid = transport == submit_transport::stream ? launch_qid_ : copy_qid();
-    if (!comp_.ensure_init(fd_, hw_ip_, init_qid)) {
+    if (!comp_.ensure_init(fd_, hw_ip_, init_qid, completion_dcore(init_qid))) {
         return 0;
     }
     for (uint32_t i = 0; i < n; i++) {

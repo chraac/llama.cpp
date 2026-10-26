@@ -57,9 +57,12 @@ class completion_db {
     ~completion_db();  // unmaps the CQ; never closes the fd
 
     // Configure the CQ + clear/arm sync objects. `init_qid' carries the init
-    // CB (the copy qid — MSG_LONG/MSG_SHORT config packets are QMAN-generic).
+    // CB (the copy qid — MSG_LONG/MSG_SHORT config packets are QMAN-generic);
+    // `dcore' selects which dcore's SM pools the ids come from and which SM
+    // the config writes target — it must match the submitting QMAN's dcore
+    // (§17.2: SM-global writes only retire from a QMAN of the same dcore).
     // Idempotent; false = no completion path (transport unusable).
-    bool ensure_init(int fd, const hlthunk_hw_ip_info & hw_ip, uint32_t init_qid);
+    bool ensure_init(int fd, const hlthunk_hw_ip_info & hw_ip, uint32_t init_qid, uint32_t dcore = 0);
 
     bool ok() const { return fd_ >= 0; }
 
@@ -87,6 +90,7 @@ class completion_db {
     bool init_cq_buffer(int fd);
 
     int      fd_         = -1;
+    uint32_t dcore_      = 0;
     uint64_t cq_handle_  = 0;
     uint64_t cq_dev_va_  = 0;
     void *   cq_host_    = nullptr;

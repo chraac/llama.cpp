@@ -30,13 +30,13 @@
 
 #include "gaudi-cb.h"
 #include "gaudi-scal-stream.h"
+#include "gaudi-scal-sync.h"
 #include "ggml-impl.h"
 
-#include "vendor/asic_reg/gaudi2/dcore0_sync_mngr_regs.h"
+#include "vendor/asic_reg/gaudi2/sob_objs_regs.h"
 
 #include <chrono>
 #include <cstring>
-#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -94,31 +94,20 @@ bool completion_db::init_cq_buffer(int fd) {
     return true;
 }
 
-// MSG_LONG CQ-config writes (gaudi2_add_cq_config_pkt shape): base/size/doorbell
-static void emit_cq_config(cb::builder & b, uint32_t cq_id, uint64_t cq_dev_va, uint32_t cq_size_log2,
-                           uint32_t intid, bool counter_mode) {
-    const uint32_t off = cq_id * 4;
-    b.msg_long(GAUDI2_CFG_BASE + mmDCORE0_SYNC_MNGR_GLBL_CQ_BASE_ADDR_L_0 + off,
-               (uint32_t) (cq_dev_va & 0xFFFFFFFFull), cb::barrier::eng_msg);
-    b.msg_long(GAUDI2_CFG_BASE + mmDCORE0_SYNC_MNGR_GLBL_CQ_BASE_ADDR_H_0 + off,
-               (uint32_t) (cq_dev_va >> 32), cb::barrier::eng_msg);
-    b.msg_long(GAUDI2_CFG_BASE + mmDCORE0_SYNC_MNGR_GLBL_CQ_SIZE_LOG2_0 + off, cq_size_log2, cb::barrier::eng_msg);
-    // completion notification: the SM pokes the virtual-MSIX doorbell with the
-    // interrupt id — what wakes hlthunk_wait_for_interrupt
-    b.msg_long(GAUDI2_CFG_BASE + mmDCORE0_SYNC_MNGR_GLBL_LBW_ADDR_L_0 + off,
-               (uint32_t) (GAUDI2_RESERVED_VA_FOR_VIRTUAL_MSIX_DOORBELL_START & 0xFFFFFFFFull), cb::barrier::eng_msg);
-    b.msg_long(GAUDI2_CFG_BASE + mmDCORE0_SYNC_MNGR_GLBL_LBW_ADDR_H_0 + off,
-               (uint32_t) (GAUDI2_RESERVED_VA_FOR_VIRTUAL_MSIX_DOORBELL_START >> 32), cb::barrier::eng_msg);
-    b.msg_long(GAUDI2_CFG_BASE + mmDCORE0_SYNC_MNGR_GLBL_LBW_DATA_0 + off, intid, cb::barrier::eng_msg);
-    b.msg_long(GAUDI2_CFG_BASE + mmDCORE0_SYNC_MNGR_GLBL_CQ_INC_MODE_0 + off, counter_mode ? 1 : 0,
-               cb::barrier::eng_msg);
+// MSG_LONG CQ-config writes (gaudi2_add_cq_config_pkt shape) on the target
+// dcore's SM — the shared builder in gaudi-scal-sync (scal's configureCQs
+// order, no barriers); kept as a local shim for the init CB's shape
+static void emit_cq_config(cb::builder & b, uint32_t dcore, uint32_t cq_id, uint64_t cq_dev_va,
+                           uint32_t intid) {
+    smsync::emit_cq_config(b, dcore, cq_id, cq_dev_va, /*with_msix*/ true, intid);
 }
 
-// arm = msg_short at MON_ARM + mon_id*4; the watched SOB is selected by
-// group id (sob_id/8) + a one-hot-clear mask (arm_monitor pkt in the pin)
+// arm = msg_short at MON_ARM + mon_id*4 (relative to the executing QMAN's SM
+// monitor window — msg_short base 0); the watched SOB is selected by group id
+// (sob_id/8) + a one-hot-clear mask (arm_monitor pkt in the pin)
 static void arm_monitor(cb::builder & b, uint32_t mon_id, uint32_t sob_id, uint16_t sob_val) {
-    b.msg_short_monitor_arm((uint16_t) (mmDCORE0_SYNC_MNGR_OBJS_MON_ARM_0 + mon_id * 4 -
-                                        mmDCORE0_SYNC_MNGR_OBJS_MON_PAY_ADDRL_0),
+    b.msg_short_monitor_arm((uint16_t) (sm_objs::MON_ARM_0 + mon_id * 4 -
+                                        sm_objs::MON_PAY_ADDRL_0),
                             (uint8_t) (sob_id / 8), (uint8_t) ~(1u << (sob_id & 7)), sob_val, cb::barrier::msg);
 }
 
@@ -128,52 +117,48 @@ static void emit_monitor(cb::builder & b, uint32_t mon_id, uint32_t cq_id, uint3
                          uint32_t payload) {
     const uint32_t mon4 = mon_id * 4;
 
-    b.msg_short_mon_config((uint16_t) (mmDCORE0_SYNC_MNGR_OBJS_MON_CONFIG_0 + mon4 -
-                                       mmDCORE0_SYNC_MNGR_OBJS_MON_PAY_ADDRL_0),
+    b.msg_short_mon_config((uint16_t) (sm_objs::MON_CONFIG_0 + mon4 -
+                                       sm_objs::MON_PAY_ADDRL_0),
                            /*wr_num*/ 0, /*msb_sid*/ 0, /*long_sob*/ false, /*cq_enable*/ true,
                            /*lbw_enable*/ true, cb::barrier::none);
-    b.msg_short_raw(/*base*/ 0, (uint16_t) (mmDCORE0_SYNC_MNGR_OBJS_MON_PAY_ADDRL_0 + mon4 -
-                                            mmDCORE0_SYNC_MNGR_OBJS_MON_PAY_ADDRL_0),
+    b.msg_short_raw(/*base*/ 0, (uint16_t) (sm_objs::MON_PAY_ADDRL_0 + mon4 -
+                                            sm_objs::MON_PAY_ADDRL_0),
                     cq_id, cb::barrier::none);  // cq_enable: address = CQ id
-    b.msg_short_raw(0, (uint16_t) (mmDCORE0_SYNC_MNGR_OBJS_MON_PAY_ADDRH_0 + mon4 -
-                                   mmDCORE0_SYNC_MNGR_OBJS_MON_PAY_ADDRL_0),
+    b.msg_short_raw(0, (uint16_t) (sm_objs::MON_PAY_ADDRH_0 + mon4 -
+                                   sm_objs::MON_PAY_ADDRL_0),
                     0, cb::barrier::none);
-    b.msg_short_raw(0, (uint16_t) (mmDCORE0_SYNC_MNGR_OBJS_MON_PAY_DATA_0 + mon4 -
-                                   mmDCORE0_SYNC_MNGR_OBJS_MON_PAY_ADDRL_0),
+    b.msg_short_raw(0, (uint16_t) (sm_objs::MON_PAY_DATA_0 + mon4 -
+                                   sm_objs::MON_PAY_ADDRL_0),
                     payload, cb::barrier::none);
     arm_monitor(b, mon_id, sob_id, sob_val);
 }
 
-bool completion_db::ensure_init(int fd, const hlthunk_hw_ip_info & hw_ip, uint32_t init_qid) {
+bool completion_db::ensure_init(int fd, const hlthunk_hw_ip_info & hw_ip, uint32_t init_qid,
+                                uint32_t dcore) {
     if (fd_ == fd) {
         return true;  // already initialized for this fd
     }
-    if (fd_ >= 0 || fd < 0) {
+    if (fd_ >= 0 || fd < 0 || dcore > 3) {
         return false;
     }
 
-    hlthunk_sync_manager_info sm{};
-    if (hlthunk_get_sync_manager_info(fd, /*dcore*/ 0, &sm) != 0) {
-        GGML_LOG_ERROR("ggml-gaudi: completion: get_sync_manager_info failed\n");
+    // ids come from the shared allocator: the SM pools are device-global, so
+    // two sessions of ours (device fd + launcher fd) must not reuse one
+    // SOB/monitor/CQ — and the FW bring-up path takes its ids from the same
+    // well (gaudi-scal-sync.h)
+    smsync::sm_ids & ids = smsync::sm_ids::instance();
+    if (!ids.ensure(fd, dcore, &hw_ip)) {
+        GGML_LOG_ERROR("ggml-gaudi: completion: sm id pools unavailable for dcore %u\n", dcore);
         return false;
     }
-
-    // the sync-manager pools are DEVICE-global: two sessions of ours (device
-    // fd + launcher fd) must not reuse one SOB/monitor/CQ — the second init
-    // would re-point the CQ and the first session's waits would never fire.
-    // Hand out consecutive slots from the first-available ids instead.
-    static std::mutex          slot_mu;
-    static uint32_t            next_slot = 0;
-    uint32_t                   slot;
-    {
-        std::lock_guard<std::mutex> lock(slot_mu);
-        slot = next_slot++;
-    }
-    sob_   = sm.first_available_sync_object + slot;
-    mon_   = sm.first_available_monitor + slot;
-    cq_    = sm.first_available_cq + slot;
-    intid_ = hw_ip.first_available_interrupt_id + slot;  // one doorbell each
-    GGML_LOG_DEBUG("ggml-gaudi: completion: slot %u -> sob=%u mon=%u cq=%u intid=%u\n", slot, sob_, mon_, cq_, intid_);
+    const smsync::sm_id_range slot = ids.acquire(dcore);
+    sob_   = slot.sob;
+    mon_   = slot.mon;
+    cq_    = slot.cq;
+    intid_ = slot.intid;
+    dcore_ = dcore;
+    GGML_LOG_DEBUG("ggml-gaudi: completion: dcore %u -> sob=%u mon=%u cq=%u intid=%u\n", dcore, sob_,
+                   mon_, cq_, intid_);
 
     if (!init_cq_buffer(fd)) {
         GGML_LOG_ERROR("ggml-gaudi: completion: CQ buffer alloc/map failed\n");
@@ -185,7 +170,7 @@ bool completion_db::ensure_init(int fd, const hlthunk_hw_ip_info & hw_ip, uint32
     // CB is observed by polling the mapped CQ memory (bootstrap: no prior
     // wait path exists yet)
     cb::builder b;
-    emit_cq_config(b, cq_, cq_dev_va_, /*log2(8)*/ 3, intid_, /*counter_mode*/ true);
+    emit_cq_config(b, dcore_, cq_, cq_dev_va_, intid_);
     b.msg_short_sob((uint16_t) (sob_ * 4), 0, cb::sob_op::set, cb::barrier::none);  // known-zero
     emit_monitor(b, mon_, cq_, sob_, /*EQ*/ 1, /*payload*/ 1);
     b.msg_short_sob((uint16_t) (sob_ * 4), 1, cb::sob_op::inc, cb::barrier::eng_msg);

@@ -27,6 +27,7 @@
 #include "gaudi-cb.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
+#include "ggml-impl.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -45,7 +46,24 @@ qman_reset_program wrap(const cb::builder & b) {
     qman_reset_program prog = {};
     const std::vector<uint8_t> & bytes = b.bytes();
     if (bytes.size() > sizeof(prog.bytes)) {
+        // loud, not just size-0: a silently dropped program reads as "build
+        // failed" in the rungs, which hides the real cause (capacity)
+        GGML_LOG_ERROR("ggml-gaudi: qman program overflow (%zu B > %zu B)\n", bytes.size(),
+                       sizeof(prog.bytes));
         return prog;  // size 0: caller treats as failure
+    }
+    memcpy(prog.bytes, bytes.data(), bytes.size());
+    prog.size = (uint32_t) bytes.size();
+    return prog;
+}
+
+bringup_program wrap_program(const cb::builder & b) {
+    bringup_program prog = {};
+    const std::vector<uint8_t> & bytes = b.bytes();
+    if (bytes.size() > sizeof(prog.bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: bringup program overflow (%zu B > %zu B)\n", bytes.size(),
+                       sizeof(prog.bytes));
+        return prog;
     }
     memcpy(prog.bytes, bytes.data(), bytes.size());
     prog.size = (uint32_t) bytes.size();
@@ -258,21 +276,37 @@ bool scal_init_write_dccm(int fd, uint32_t core_id, uint32_t offset, const void 
 }
 
 uint64_t scal_init_dccm_block(uint32_t core_id) {
-    // driver table (gaudi2_arc_dccm_bases[] + CFG_BASE) for the cores this
-    // backend drives: sched ARC0-3, dcore0's TPC QMAN ARCs (TPC0 = cpu 6),
-    // and the dcore0 MME/PDMA ARCs. Everything else is not tabulated yet.
+    // driver table (gaudi2_arc_dccm_bases[] + CFG_BASE; gaudi2_blocks.h):
+    // ARC-farm schedulers 0-3, every TPC QMAN ARC (6-29, 30 = the isolated
+    // 25th TPC), the MME QM ARCs (31 = dcore0 and 32 = dcore2 engines, 4/5
+    // the dcore1/dcore3 MME-slave schedulers) and the PDMA QM ARCs.
     switch (core_id) {
         case 0:  return 0x1000007FFCE90000ull;  // ARC_FARM_ARC0_DCCM0
         case 1:  return 0x1000007FFCEB0000ull;  // ARC_FARM_ARC1_DCCM0
         case 2:  return 0x1000007FFCED0000ull;  // ARC_FARM_ARC2_DCCM0
         case 3:  return 0x1000007FFCEF0000ull;  // ARC_FARM_ARC3_DCCM0
+        case 4:  return 0x1000007FFC2C0000ull;  // DCORE1_MME_QM_ARC (scheduler ARC4)
+        case 5:  return 0x1000007FFC6C0000ull;  // DCORE3_MME_QM_ARC (scheduler ARC5)
         case 31: return 0x1000007FFC0C0000ull;  // DCORE0_MME0
+        case 32: return 0x1000007FFC4C0000ull;  // DCORE2_MME0
         case 41: return 0x1000007FFCC80000ull;  // DCORE0_PDMA0
         case 42: return 0x1000007FFCC90000ull;  // DCORE0_PDMA1
         default: break;
     }
-    if (core_id >= 6 && core_id <= 11) {           // dcore0 TPC0..TPC5, 0x10000 apart
-        return 0x1000007FFC000000ull + (uint64_t) (core_id - 6) * 0x10000ull;
+    // TPC QM ARCs: dcore0 hosts TPC0-5 (cores 6-11) plus the isolated TPC6
+    // (core 30); dcore1-3 host TPC0-5 each (cores 12-29), 0x10000 apart
+    constexpr uint64_t tpc_dcore_base[4] = { 0x1000007FFC000000ull, 0x1000007FFC200000ull,
+                                              0x1000007FFC400000ull, 0x1000007FFC600000ull };
+    if (core_id >= 6 && core_id <= 11) {  // dcore0 TPC0..TPC5
+        return tpc_dcore_base[0] + (uint64_t) (core_id - 6) * 0x10000ull;
+    }
+    if (core_id == 30) {  // the isolated 25th TPC (dcore0/tpc6)
+        return 0x1000007FFC060000ull;
+    }
+    if (core_id >= 12 && core_id <= 29) {  // dcore1-3 TPC0..TPC5 (ARC12..ARC29)
+        const uint32_t dcore    = 1 + (core_id - 12) / 6;
+        const uint32_t instance = (core_id - 12) % 6;
+        return tpc_dcore_base[dcore] + (uint64_t) instance * 0x10000ull;
     }
     return 0;
 }
@@ -375,6 +409,18 @@ bool scal_init_alloc_hbm_pool(int fd, hbm_pool & pool, std::string * err) {
     const uint64_t hint = ARC_HBM_WINDOW + offset;
 
     uint64_t va = hlthunk_device_memory_map(fd, handle, hint);
+    // the CI stub has no ARC address space (device VAs ARE host pointers), so
+    // it cannot honour the hint — the pool is still usable because the stub's
+    // copies are identity maps; a real driver must honour it exactly
+    if (va != hint && gaudi_hlthunk_is_stub() && va != 0) {
+        GGML_LOG_DEBUG("ggml-gaudi: hbm pool: stub ignores the ARC hint (0x%llx), using 0x%llx\n",
+                       (unsigned long long) hint, (unsigned long long) va);
+        pool.handle    = handle;
+        pool.device_va = va;
+        pool.core_addr = (uint32_t) (va & 0xFFFFFFFFull);
+        pool.size      = size;
+        return true;
+    }
     if (va != hint) {
         if (va != 0) {
             hlthunk_memory_unmap(fd, va);
@@ -463,8 +509,7 @@ bool scal_init_read_back(int fd, void * dst, uint64_t device_va, uint32_t size, 
             *err = "read back: bad arguments";
         }
         return false;
-    }
-    if (gaudi_hlthunk_is_stub()) {
+    }    if (gaudi_hlthunk_is_stub()) {
         memcpy(dst, reinterpret_cast<const void *>(uintptr_t(device_va)), size);
         return true;
     }
@@ -493,6 +538,31 @@ bool scal_init_read_back(int fd, void * dst, uint64_t device_va, uint32_t size, 
         *err = "read back: LIN_DMA failed";
     }
     return ok;
+}
+
+// ---------------------------------------------------------------------------
+// loadTPCNopKernel — the synthesized DRAM blob (see the header)
+// ---------------------------------------------------------------------------
+
+void scal_init_build_nop_kernel(uint8_t * dst) {
+    // scal's HARD_CODED_NOP_KERNEL path: tpc_assembler output for NOP and
+    // HALT (32 bytes each), assembled as 4x NOP, HALT, 4x NOP
+    static const uint8_t k_nop[32] = { 0x3f, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x01, 0x00,
+                                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x0f,
+                                       0x00, 0xf0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    static const uint8_t k_halt[32] = { 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x0f,
+                                        0x00, 0xf0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    memset(dst, 0, TPC_NOP_KERNEL_BYTES);
+    for (uint32_t i = 0; i < 4; i++) {
+        memcpy(dst + 32 * i, k_nop, sizeof(k_nop));
+    }
+    memcpy(dst + 32 * 4, k_halt, sizeof(k_halt));
+    for (uint32_t i = 4; i < 8; i++) {
+        memcpy(dst + 32 + 32 * i, k_nop, sizeof(k_nop));  // after the HALT
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -531,8 +601,6 @@ uint32_t scal_init_fence_sp_value(const core_config & c) {
 // eng_barrier on the base3 writes was our own invention and is what made the
 // packet after it wait for an ack a halted ARC never sends.
 bringup_program scal_init_build_config_program(const core_config & c) {
-    bringup_program out = {};
-
     cb::builder b;
     const uint32_t cp = 4;  // lower CP index (upperCP=false)
 
@@ -581,12 +649,7 @@ bringup_program scal_init_build_config_program(const core_config & c) {
         b.fence(0, 1, 1, cb::barrier::none);
     }
     if ((c.stages & (CFG_STAGE_ARC_NUM | CFG_STAGE_HBM0 | CFG_STAGE_SP | CFG_STAGE_REGIONS)) == 0) {
-        const std::vector<uint8_t> & bytes = b.bytes();
-        if (bytes.size() <= sizeof(out.bytes)) {
-            memcpy(out.bytes, bytes.data(), bytes.size());
-            out.size = (uint32_t) bytes.size();
-        }
-        return out;
+        return wrap_program(b);
     }
 
     // (2) HBM0 region: msb = high 32 bits of the pool VA, lsb = low 32 / 256MB,
@@ -625,13 +688,7 @@ bringup_program scal_init_build_config_program(const core_config & c) {
         aux_write(AUX_REG_SCRATCHPAD + 8, c.config_size);
     }
 
-    const std::vector<uint8_t> & bytes = b.bytes();
-    if (bytes.size() > sizeof(out.bytes)) {
-        return out;  // size 0
-    }
-    memcpy(out.bytes, bytes.data(), bytes.size());
-    out.size = (uint32_t) bytes.size();
-    return out;
+    return wrap_program(b);
 }
 
 void scal_init_fill_engine_config(fwcfg::engine_config & cfg, const engine_cfg_params & p) {
@@ -652,32 +709,6 @@ void scal_init_fill_engine_config(fwcfg::engine_config & cfg, const engine_cfg_p
     cfg.tpc_nop_kernel_addr_lo  = (uint32_t) (p.nop_kernel & 0xFFFFFFFFull);
     cfg.tpc_nop_kernel_addr_hi  = (uint32_t) (p.nop_kernel >> 32);
     // sfg_*, nic_edma_*, synapse (legacy sync scheme) stay zero
-}
-
-bringup_program scal_init_build_cq_program(uint32_t dcore, uint32_t cq_first, uint32_t cq_count,
-                                          uint64_t counter_dev_va) {
-    bringup_program out = {};
-    cb::builder     b;
-    const uint64_t base = SM_GLBL_DCORE0_BASE + (uint64_t) dcore * SM_GLBL_DCORE_STRIDE;
-    // one 8-byte counter per CQ, laid out exactly as scal's
-    // cqCompletionQueueCountersDeviceAddr + cqIdx*8
-    for (uint32_t i = 0; i < cq_count; i++) {
-        const uint32_t cq = cq_first + i;
-        const uint64_t va = counter_dev_va + (uint64_t) i * 8;
-        b.msg_long(base + SM_CQ_BASE_L + 4 * cq, (uint32_t) (va & 0xFFFFFFFFull), cb::barrier::none);
-        b.msg_long(base + SM_CQ_BASE_H + 4 * cq, (uint32_t) (va >> 32), cb::barrier::none);
-        b.msg_long(base + SM_CQ_SIZE_LOG2 + 4 * cq, SM_CQ_SIZE_LOG2_VAL, cb::barrier::none);
-        b.msg_long(base + SM_CQ_INC_MODE + 4 * cq, 0, cb::barrier::none);  // 32-bit: clears the counter
-        b.msg_long(base + SM_CQ_INC_MODE + 4 * cq, 1, cb::barrier::none);  // then 64-bit mode
-    }
-
-    const std::vector<uint8_t> & bytes = b.bytes();
-    if (bytes.size() > sizeof(out.bytes)) {
-        return out;
-    }
-    memcpy(out.bytes, bytes.data(), bytes.size());
-    out.size = (uint32_t) bytes.size();
-    return out;
 }
 
 // scal's own engine config for dcore0/tpc0 (arc 6, SP1 0x52000000), verbatim
