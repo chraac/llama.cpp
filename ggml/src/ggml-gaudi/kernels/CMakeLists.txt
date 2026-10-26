@@ -14,9 +14,13 @@ find_package(Threads REQUIRED)
 
 set(HABANATOOLS_INCLUDE /usr/lib/habanatools/include)
 
-foreach(k add_f32 gemv_f32 gemv_bf16)
-    # 1) cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile
-    #    to ./name_gaudi2.o so objcopy's symbol name is stable)
+# every kernel cross-compiles to a TPC ELF (+ disasm). gemv_row/gemv_kdim are
+# silicon probes (§26 Phase B): same 3-tensor launch form as gemv_f32, loaded
+# by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
+# loop below.
+foreach(k add_f32 gemv_f32 gemv_bf16 gemv_row gemv_kdim)
+    # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
+    # ./name_gaudi2.o so objcopy's symbol name is stable)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
         COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.c
         COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -c ./${k}_gaudi2.c
@@ -24,14 +28,7 @@ foreach(k add_f32 gemv_f32 gemv_bf16)
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c
         VERBATIM)
 
-    # 2) wrap into an x86 object for embedding into the glue .so
-    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
-        COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64 ./${k}_gaudi2.o ./${k}_gaudi2_x86.o
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
-        VERBATIM)
-
-    # 3) disassembly (objdump round-trip assertion)
+    # disassembly (objdump round-trip assertion)
     if (TPC_OBJDUMP)
         add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.tpcasm
             COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
@@ -46,9 +43,19 @@ foreach(k add_f32 gemv_f32 gemv_bf16)
 
     # the raw ELF as a target other builds can depend on
     add_custom_target(${k}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o ${EXTRA_ASM})
+endforeach()
 
+# sim-harness kernels additionally wrap into an x86 object for the glue .so
+foreach(k add_f32 gemv_f32 gemv_bf16)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
+        COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64 ./${k}_gaudi2.o ./${k}_gaudi2_x86.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
+        VERBATIM)
     list(APPEND GLUE_OBJECTS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o)
-    list(APPEND GLUE_ASM ${EXTRA_ASM})
+    if (TPC_OBJDUMP)
+        list(APPEND GLUE_ASM ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.tpcasm)
+    endif()
 endforeach()
 
 # sim-harness glue .so — embeds the three ELFs (never loaded at runtime)

@@ -127,6 +127,12 @@ class hlthunk_launcher final : public launcher {
         desc.k.kernel_config = tpc::default_kernel_config(0);
         desc.k.kernel_id     = 0;
 
+        // descriptor evidence (§26 Phase A): dump the built descriptor next to
+        // the reference conventions so field-level diffs are possible in logs
+        if (getenv("GGML_GAUDI_DUMP_DESC") != nullptr) {
+            GGML_LOG_INFO("%s", tpc::desc_dump(desc, n_tensors, d.kernel_name).c_str());
+        }
+
         cb::builder prog;
         tpc::build_program(prog, desc, kernel->device_addr, /*lut*/ nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);

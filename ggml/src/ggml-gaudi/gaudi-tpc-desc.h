@@ -40,7 +40,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "gaudi-cb.h"
 
@@ -179,6 +181,35 @@ inline uint32_t default_kernel_config(uint32_t num_srfs) {
            | (0x08u << 8)                 // rd_rate_limit_rst_token
            | (0x06u << 16)                // wr_rate_limit_rst_token
            | (1u << 24);                  // irf_32bit_compatibility
+}
+
+// Parseable dump of a built descriptor — one line per tensor record plus one
+// for the non-tensor fields (GGML_GAUDI_DUMP_DESC / gemv_probe). This is the
+// diff target against the simulator's TensorDesc2 and the §24.1 capture:
+// strides in elements, dense over declared dims, trailing dims 0/0,
+// valid_dim_mask = declared rank.
+inline std::string desc_dump(const desc & d, uint32_t n_tensors, const char * kernel_name) {
+    char        line[512];
+    std::string out;
+    snprintf(line, sizeof(line), "[gaudi-desc] kernel=%s nt=%u kbase=0x%08x%08x tid0=(%u,%u) "
+              "tid1=(%u,%u) tid2=(%u,%u) tid3=(%u,%u) tid4=(%u,%u) kcfg=0x%08x kid=%u "
+              "so=(0x%08x,0x%08x)\n", kernel_name, n_tensors, d.k.kernel_base_hi,
+              d.k.kernel_base_lo, d.k.tid[0][0], d.k.tid[0][1], d.k.tid[1][0], d.k.tid[1][1],
+              d.k.tid[2][0], d.k.tid[2][1], d.k.tid[3][0], d.k.tid[3][1], d.k.tid[4][0],
+              d.k.tid[4][1], d.k.kernel_config, d.k.kernel_id, d.so.message, d.so.addr);
+    out += line;
+    for (uint32_t i = 0; i < 16; i++) {
+        const tensor_desc & t = d.tensors[i];
+        snprintf(line, sizeof(line),
+                 "[gaudi-desc] t%-2u base=0x%08x%08x cfg=0x%08x d0=(%u,%u) d1=(%u,%u) d2=(%u,%u) "
+                 "d3=(%u,%u) d4=(%u,%u) pref=%u hi=(%x,%x,%x,%x,%x)%s\n", i, t.base_addr_hi,
+                 t.base_addr_lo, t.config, t.dim[0][0], t.dim[0][1], t.dim[1][0], t.dim[1][1],
+                 t.dim[2][0], t.dim[2][1], t.dim[3][0], t.dim[3][1], t.dim[4][0], t.dim[4][1],
+                 t.pref_stride, t.dim_high[0], t.dim_high[1], t.dim_high[2], t.dim_high[3],
+                 t.dim_high[4], (i < n_tensors) ? "" : " (unused)");
+        out += line;
+    }
+    return out;
 }
 
 // ---- launch program ----
