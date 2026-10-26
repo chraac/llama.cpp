@@ -64,6 +64,9 @@ next is getting the images onto the cores and configuring them.
 | `GAUDI_FW_SCHED_NO_TAIL` | `1`: skip arc 1's captured monitor head + dup-eng tail (implied for arcs other than 1) |
 | `GAUDI_FW_SM_REPLAY` | `0`: skip scal's captured configureMonitors replay (default on — the FW re-arms those monitors) |
 | `GAUDI_FW_SM_SNAP` | `1`: dump each SM's armed monitors right after RUN (diagnostic) |
+| `GAUDI_FW_SCHED_ALL` | `0`: bring up only `GAUDI_FW_SCHED_ARC` instead of all six schedulers |
+| `GAUDI_FW_SCHED_MME` | `1`: also load/RUN the two MME-slave schedulers (their two-half DCCM load is still being pinned down) |
+| `GAUDI_FW_SCHED_STRICT` | `1`: a scheduler that cannot be prepared is fatal (default: MME slaves are skipped) |
 | `GAUDI_FW_NOP` / `GAUDI_FW_NOP_FIELD` | load the synthesized TPC NOP kernel / the config dword to patch (default 0x14) |
 
 ## Bringing up a card (H3b)
