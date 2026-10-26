@@ -116,6 +116,21 @@ bool scal_init_load_dccm(int fd, uint32_t core_id, const fw_image & img, bool ve
 // scheduler/engine register windows live at known offsets there).
 bool scal_init_read_dccm(int fd, uint32_t core_id, uint32_t offset, void * dst, uint32_t size,
                          std::string * err = nullptr);
+// Plain host write into the core's DCCM block (the post-RUN canary).
+bool scal_init_write_dccm(int fd, uint32_t core_id, uint32_t offset, const void * src, uint32_t size,
+                          std::string * err = nullptr);
+
+// engine_arc_reg_t (qman_fw/engines-arc/include/gaudi2_arc_host_packets.h):
+// the host writes SCAL_INIT_COMPLETED into `canary` after the core is RUN; the
+// FW then runs its post-init and starts bumping `heartbeat`.
+constexpr uint32_t ENGINE_ARC_REG_CANARY    = 0x00;
+constexpr uint32_t ENGINE_ARC_REG_HEARTBEAT = 0x04;
+constexpr uint32_t ENGINE_ARC_REG_ENG_TYPE  = 0x08;
+constexpr uint32_t ENGINE_ARC_REG_ASSERT    = 0x10;
+constexpr uint32_t ENGINE_ARC_REG_EXCEPTION = 0x14;
+constexpr uint32_t ENGINE_ARC_REG_CHECKPOINT = 0x20;
+// SCAL_INIT_COMPLETED (0x00010000) lives in vendor/scal/gaudi2_stream_pkts.h —
+// the same value goes into both the sched and the engine canary.
 
 // The FW's binary region: one ARC-reachable buffer with a fixed 256 KB slot
 // per ARC cpu id (`hbm0_offset = coreIdx * 256KB`, scal's LoadFWHbm). The
@@ -165,14 +180,42 @@ constexpr uint64_t QMAN_LOCAL_ADDRESS = 0x1000007FFCA00000ull;  // H: c_local_ad
 constexpr uint32_t AUX_MSG_BASE_INDEX = 3;                      // cp_msg_base3
 
 // AUX block registers (specs/gaudi2/asic_reg_structs/qman_arc_aux_regs.h,
-// offsets recomputed from the struct: arc_num 0x114 … scratchpad[0] 0x300)
+// offsets recomputed from the struct: arc_num 0x114 … scratchpad[0] 0x300).
+// Every one of these is card-confirmed against scal's own engine-config
+// program (docs/h3-oracle-notes.md §16): SRAM 0x130/0x134, PCI 0x138/0x13C,
+// HBM0 0x150/0x154/0x170, HBM1-3 0x158..0x16C with offsets 0x174..0x17C,
+// general purpose [0..6] lsb 0x180+4i / msb 0x19C+4i, arc_num 0x114,
+// scratchpad 0x300+4i.
 constexpr uint32_t AUX_REG_ARC_NUM     = 0x114;
+constexpr uint32_t AUX_REG_SRAM_LSB    = 0x130;
+constexpr uint32_t AUX_REG_SRAM_MSB    = 0x134;
 constexpr uint32_t AUX_REG_PCIE_LSB    = 0x138;
 constexpr uint32_t AUX_REG_PCIE_MSB    = 0x13C;
 constexpr uint32_t AUX_REG_HBM0_LSB    = 0x150;
 constexpr uint32_t AUX_REG_HBM0_MSB    = 0x154;
+constexpr uint32_t AUX_REG_HBM1_LSB    = 0x158;
+constexpr uint32_t AUX_REG_HBM1_MSB    = 0x15C;
+constexpr uint32_t AUX_REG_HBM2_LSB    = 0x160;
+constexpr uint32_t AUX_REG_HBM2_MSB    = 0x164;
+constexpr uint32_t AUX_REG_HBM3_LSB    = 0x168;
+constexpr uint32_t AUX_REG_HBM3_MSB    = 0x16C;
 constexpr uint32_t AUX_REG_HBM0_OFFSET = 0x170;
+constexpr uint32_t AUX_REG_HBM1_OFFSET = 0x174;
+constexpr uint32_t AUX_REG_HBM2_OFFSET = 0x178;
+constexpr uint32_t AUX_REG_HBM3_OFFSET = 0x17C;
+inline constexpr uint32_t AUX_REG_GP_LSB(uint32_t i) { return 0x180 + 4 * i; }
+inline constexpr uint32_t AUX_REG_GP_MSB(uint32_t i) { return 0x19C + 4 * i; }
 constexpr uint32_t AUX_REG_SCRATCHPAD  = 0x300;  // SP0..SP7
+
+// scal's ScratchPad-0 encoding: the fence register address rebased into the
+// 27-bit local aperture, stamped with the LBU memory-extension index (15).
+constexpr uint32_t AUX_SP0_LBU_BASE = 0xF0000000u;
+constexpr uint32_t AUX_SP0_LOCAL_MASK = 0x07FFFFFFu;
+
+// The PCI (host-mapped) memory extension on this box: scal's pcie_msb/lsb pair
+// observed in the CB oracle dump (0xfff0780090000000). The value is a device
+// attribute of the KMD's host-mapping aperture, not a per-core constant.
+constexpr uint64_t AUX_PCI_REGION_DEFAULT = 0xFFF0780090000000ull;
 
 // QMAN registers in the ARC DCCM window
 inline constexpr uint32_t qman_msg_base2_lo(uint32_t cp) { return 0xA240 + 4 * cp; }
@@ -186,12 +229,13 @@ inline constexpr uint32_t qman_fence0_rdata(uint32_t cp) { return 0xA290 + 4 * c
 // group can be submitted on its own from the rung)
 constexpr uint32_t CFG_STAGE_BASE2   = 0x01;  // seed cp_msg_base2 for 5 CPs
 constexpr uint32_t CFG_STAGE_BASE3   = 0x02;  // point cp_msg_base3 at the AUX block
-constexpr uint32_t CFG_STAGE_FLUSH   = 0x04;  // fence counter reset + fence
+constexpr uint32_t CFG_STAGE_FLUSH   = 0x04;  // fence counter reset + Wait + Fence
 constexpr uint32_t CFG_STAGE_ARC_NUM = 0x08;  // aux arc_num (a single msg_short)
 constexpr uint32_t CFG_STAGE_HBM0    = 0x10;  // aux hbm0 msb/lsb/offset
 constexpr uint32_t CFG_STAGE_SP      = 0x20;  // aux scratchpads SP0/SP1/SP2
 constexpr uint32_t CFG_STAGE_MSG_LONG = 0x40;  // aux writes as msg_long (full 64-bit addr) instead of msg_short+base3
-constexpr uint32_t CFG_STAGE_ALL     = 0x3F;
+constexpr uint32_t CFG_STAGE_REGIONS = 0x80;  // the other memory-extension entries (SRAM/GP/HBM1-3/PCI)
+constexpr uint32_t CFG_STAGE_ALL     = 0xBF;
 
 struct bringup_program {
     uint8_t  bytes[512];
@@ -208,6 +252,10 @@ struct core_config {
     uint32_t hbm_offset   = 0;      // coreIdx * 256KB
     uint64_t qman_dccm    = 0;      // DCCM block of the QMAN that runs the program
     bool     local        = true;   // qman co-located with the core (TPC) vs farm (scheduler)
+    // memory-extension entries: scal points every unconfigured pool (SRAM,
+    // GP0-5, HBM1-3) at the cores-binary pool and PCI at the host aperture
+    uint64_t ext_base_va  = 0;      // 0 -> use hbm_base_va
+    uint64_t pci_region_va = AUX_PCI_REGION_DEFAULT;
     uint32_t stages       = CFG_STAGE_ALL;  // bisect knob, see CFG_STAGE_*
 };
 
@@ -219,6 +267,14 @@ uint64_t scal_init_aux_addr(const core_config & c);
 uint32_t scal_init_fence_sp_value(const core_config & c);
 
 bringup_program scal_init_build_config_program(const core_config & c);
+
+// The engine config size scal registers in scratchpad 2 (SP2) for every engine
+// core on this box: 0xFC = 252 B (scheduler: 0x50C = 1292 B, which matches our
+// struct byte-for-byte). Our vendored engine_config is 176 B, so the box's
+// header carries 19 more dwords; the fields we fill stay at their vendored
+// offsets until the layout is pinned down (oracle-notes §16), and the buffer is
+// zero-padded to this size so the FW's size check sees scal's value.
+constexpr uint32_t SCAL_ENGINE_CONFIG_BYTES = 252;
 
 // Minimal-but-valid configs for a single-TPC-group bring-up. Sob/monitor ids
 // must sit above the driver's first-available ids and carry their per-sync-

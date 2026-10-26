@@ -1088,28 +1088,47 @@ int rung_fw_config_eng() {
     // the config struct rides in a spare pool slot (7), so its ARC address is
     // in the same region as the images
     const uint32_t cfg_core_addr = scal_init_slot_core_addr(pool, 7);
+    // SP2 must hold the size the FW checks against its own engine_config_t.
+    // scal registers 0xFC = 252 B for every engine core (the scheduler half is
+    // 0x50C = 1292 B, which our struct matches exactly), while our vendored
+    // engine_config is 176 B — the box's header is a wider revision. Zero-pad
+    // to scal's size; GAUDI_SCAL_CFG_SIZE overrides while the field layout
+    // beyond our 176 bytes is being pinned down (oracle-notes §16).
+    size_t cfg_bytes = sizeof(cfg);
+    if (const char * v = getenv("GAUDI_SCAL_CFG_SIZE")) {
+        const unsigned long n = strtoul(v, nullptr, 0);
+        if (n != 0 && n <= 4096) {
+            cfg_bytes = n;
+        }
+    } else if (cfg_bytes < SCAL_ENGINE_CONFIG_BYTES) {
+        cfg_bytes = SCAL_ENGINE_CONFIG_BYTES;
+    }
+    std::vector<uint8_t> cfg_blob(cfg_bytes, 0);
+    memcpy(cfg_blob.data(), &cfg, sizeof(cfg) < cfg_bytes ? sizeof(cfg) : cfg_bytes);
     fw_image       cfg_img;
-    cfg_img.hbm.assign(reinterpret_cast<const uint8_t *>(&cfg),
-                       reinterpret_cast<const uint8_t *>(&cfg) + sizeof(cfg));
+    cfg_img.hbm.assign(cfg_blob.begin(), cfg_blob.end());
     if (!scal_init_write_hbm(fd, pool, 7, cfg_img, &err)) {
         printf("[FWC FAIL] config write: %s\n", err.c_str());
         scal_init_release_hbm(fd, pool);
         hlthunk_close(fd);
         return 1;
     }
-    printf("[FWC INFO] engine cfg %u B at core 0x%08x (sob %u, mon %u)\n", (uint32_t) sizeof(cfg),
-           cfg_core_addr, params.sob_first, params.mon_first);
+    printf("[FWC INFO] engine cfg %u B (our struct %u B) at core 0x%08x (sob %u, mon %u)\n",
+           (uint32_t) cfg_blob.size(), (uint32_t) sizeof(cfg), cfg_core_addr, params.sob_first,
+           params.mon_first);
 
     core_config cc;
     cc.core_id       = core;
     cc.dccm_block    = scal_init_dccm_block(core);
     cc.config_addr   = cfg_core_addr;
-    cc.config_size   = (uint32_t) sizeof(cfg);
+    cc.config_size   = (uint32_t) cfg_blob.size();
     cc.hbm_base_va   = pool.device_va;
     cc.hbm_offset    = core * HBM_SLOT_BYTES;
     cc.qman_dccm     = QMAN_LOCAL_ADDRESS;  // co-located QMAN
     cc.local         = true;
-    if (const char * st = getenv("GAUDI_SCAL_CFG_STAGES")) {  // bisect knob
+    if (const char * st = getenv("GAUDI_SCAL_CFG_STAGES"); st != nullptr && st[0] != '\0') {
+        // bisect knob; compose forwards the var even when unset, so an empty
+        // value must not mean "no stages at all" (strtoul("") == 0)
         cc.stages = (uint32_t) strtoul(st, nullptr, 0);
     }
 
@@ -1118,59 +1137,54 @@ int rung_fw_config_eng() {
            (unsigned long long) scal_init_aux_addr(cc), scal_init_fence_sp_value(cc));
 
     int rc = 0;
-    hlthunk_session::cb_buffer cb;
-    if (prog.size == 0 || !s.alloc_cb(cb, prog.size)) {
+    // scal submits the config program CpDma-fetched (dump-confirmed): the CB is
+    // a single 16-byte CpDma packet and the whole program — base2/base3, fence,
+    // aux writes, scratchpads — sits at cb+128 in the same mapped buffer
+    // (scal_qman_gaudi2.cpp submitQmanWkld). GAUDI_SCAL_CFG_SUBMIT=inline runs
+    // it straight from the CB instead (the form that stalled on the card).
+    const bool inline_cb = getenv("GAUDI_SCAL_CFG_SUBMIT") != nullptr &&
+                           strcmp(getenv("GAUDI_SCAL_CFG_SUBMIT"), "inline") == 0;
+    if (prog.size == 0) {
         printf("[FWC FAIL] cb alloc\n");
         rc = 1;
-    } else if (getenv("GAUDI_SCAL_CFG_SUBMIT") != nullptr &&
-               strcmp(getenv("GAUDI_SCAL_CFG_SUBMIT"), "cpdma") == 0) {
-        // scal submits every non-reset program CpDma-fetched: the CB is just a
-        // CpDma packet and the program itself sits 128 bytes later in the same
-        // mapped buffer (scal_qman_gaudi2.cpp submitQmanWkld)
-        // the wrapper carries the CP preamble (message-base setup + flush) and
-        // the payload carries the aux writes, exactly like scal's split
-        core_config pre = cc;
-        pre.stages      = CFG_STAGE_BASE2 | CFG_STAGE_BASE3 | CFG_STAGE_FLUSH;
-        core_config payload = cc;
-        payload.stages      = (cc.stages & (CFG_STAGE_ARC_NUM | CFG_STAGE_HBM0 | CFG_STAGE_SP)) |
-                              (cc.stages & CFG_STAGE_MSG_LONG);
-        const bringup_program prog_pre = scal_init_build_config_program(pre);
-        const bringup_program prog_pay = scal_init_build_config_program(payload);
-        printf("[FWC INFO] cpdma split: preamble %u B, payload %u B\n", prog_pre.size, prog_pay.size);
-
+    } else if (inline_cb) {
         hlthunk_session::cb_buffer cb;
-        if (prog_pay.size == 0 || !s.alloc_cb(cb, 128 + prog_pay.size)) {
-            printf("[FWC FAIL] cb alloc (cpdma)\n");
+        if (!s.alloc_cb(cb, prog.size)) {
+            printf("[FWC FAIL] cb alloc (inline)\n");
             rc = 1;
         } else {
-            memset(cb.host, 0, 128 + prog_pay.size);
-            if (prog_pre.size) {
-                memcpy(cb.host, prog_pre.bytes, prog_pre.size);
-            }
-            cb::builder w;
-            w.cp_dma(cb.device_va + 128, prog_pay.size, cb::barrier::none);
-            memcpy((uint8_t *) cb.host + prog_pre.size, w.bytes().data(), w.bytes().size());
-            memcpy((uint8_t *) cb.host + 128, prog_pay.bytes, prog_pay.size);
-            const uint32_t wrapper_size = prog_pre.size + (uint32_t) w.bytes().size();
-
-            const uint64_t seq = s.submit(cb, wrapper_size, qid);
+            memcpy(cb.host, prog.bytes, prog.size);
+            const uint64_t seq    = s.submit(cb, prog.size, qid);
             uint32_t       status = 0xFFFF;
             const bool     ok = seq != 0 && s.wait(seq, g_timeout_us, &status);
-            printf("[FWC %s] config program (wrapper %u B, payload %u B) %s (status %u)\n",
-                   ok ? "INFO" : "FAIL", wrapper_size, prog_pay.size, ok ? "completed" : "did NOT complete",
-                   status);
+            printf("[FWC %s] config program (inline %u B) %s (status %u)\n", ok ? "INFO" : "FAIL",
+                   prog.size, ok ? "completed" : "did NOT complete", status);
             s.free_cb(cb);
             rc = ok ? 0 : 1;
         }
     } else {
-        memcpy(cb.host, prog.bytes, prog.size);
-        const uint64_t seq = s.submit(cb, prog.size, qid);
-        uint32_t       status = 0xFFFF;
-        const bool     ok = seq != 0 && s.wait(seq, g_timeout_us, &status);
-        printf("[FWC %s] config program %s (status %u)\n", ok ? "INFO" : "FAIL", ok ? "completed" : "did NOT complete",
-               status);
-        s.free_cb(cb);
-        rc = ok ? 0 : 1;
+        hlthunk_session::cb_buffer cb;
+        if (!s.alloc_cb(cb, 128 + prog.size)) {
+            printf("[FWC FAIL] cb alloc (cpdma)\n");
+            rc = 1;
+        } else {
+            memset(cb.host, 0, 128 + prog.size);
+            cb::builder w;
+            w.cp_dma(cb.device_va + 128, prog.size, cb::barrier::none);
+            memcpy(cb.host, w.bytes().data(), w.bytes().size());
+            memcpy((uint8_t *) cb.host + 128, prog.bytes, prog.size);
+            const uint32_t wrapper_size = (uint32_t) w.bytes().size();
+
+            const uint64_t seq    = s.submit(cb, wrapper_size, qid);
+            uint32_t       status = 0xFFFF;
+            const bool     ok = seq != 0 && s.wait(seq, g_timeout_us, &status);
+            printf("[FWC %s] config program (CpDma wrapper %u B, program %u B on qid %u) %s "
+                   "(status %u)\n",
+                   ok ? "INFO" : "FAIL", wrapper_size, prog.size, qid,
+                   ok ? "completed" : "did NOT complete", status);
+            s.free_cb(cb);
+            rc = ok ? 0 : 1;
+        }
     }
 
     // only the full program defines a coherent state for the ARC; a partial
@@ -1186,26 +1200,49 @@ int rung_fw_config_eng() {
         }
     }
 
+    // scal activateEngines(): once the core is RUN, the *host* writes
+    // SCAL_INIT_COMPLETED into the engine's canary (engine_arc_reg_t+0x0). The
+    // FW's pre-init spins on that word; only then does post-init run and the
+    // heartbeat start moving. Without it the core just sits there.
+    if (rc == 0) {
+        const uint32_t canary = SCAL_INIT_COMPLETED;
+        if (!scal_init_write_dccm(fd, core, ENGINE_ARC_REG_CANARY, &canary, sizeof(canary), &err)) {
+            printf("[FWC FAIL] canary write: %s\n", err.c_str());
+            rc = 1;
+        } else {
+            printf("[FWC INFO] canary 0x%08x written to core %u dccm+0x%x\n", canary, core,
+                   ENGINE_ARC_REG_CANARY);
+        }
+    }
+
     // engine_arc_reg_t: canary 0x0, heartbeat 0x4, eng_type 0x8,
     // assert 0x10, exception 0x14, checkpoint_idx 0x20
     uint32_t regs[12] = {};
-    if (rc == 0 && scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
-        printf("[FWC INFO] t0: canary=0x%08x hb=%u eng_type=%u assert=0x%x exc=0x%x ckpt=%u\n", regs[0], regs[1],
-               regs[2], regs[4], regs[5], regs[8]);
-        usleep(300 * 1000);
-        if (scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
-            printf("[FWC INFO] t+300ms: canary=0x%08x hb=%u eng_type=%u assert=0x%x exc=0x%x ckpt=%u\n", regs[0],
-                   regs[1], regs[2], regs[4], regs[5], regs[8]);
-            if (regs[1] != 0) {
-                printf("[FWC PASS] engine ARC is executing firmware (heartbeat moving)\n");
-            } else {
-                printf("[FWC FAIL] engine ARC heartbeat still 0 (fw not running or wrong DCCM)\n");
-                rc = 1;
-            }
+    bool     fw_alive = false;
+    for (unsigned i = 0; rc == 0 && i < 20 && !fw_alive; i++) {
+        usleep(100 * 1000);
+        if (!scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
+            printf("[FWC FAIL] dccm read: %s\n", err.c_str());
+            rc = 1;
+            break;
         }
-    } else if (rc == 0) {
-        printf("[FWC FAIL] dccm read: %s\n", err.c_str());
+        const uint32_t hb = regs[ENGINE_ARC_REG_HEARTBEAT / 4];
+        printf("[FWC INFO] t+%ums: canary=0x%08x hb=%u eng_type=%u assert=0x%x exc=0x%x ckpt=%u\n",
+               (i + 1) * 100, regs[0], hb, regs[2], regs[ENGINE_ARC_REG_ASSERT / 4],
+               regs[ENGINE_ARC_REG_EXCEPTION / 4], regs[8]);
+        if (hb != 0) {
+            fw_alive = true;
+        } else if (regs[ENGINE_ARC_REG_ASSERT / 4] != 0 || regs[ENGINE_ARC_REG_EXCEPTION / 4] != 0) {
+            printf("[FWC FAIL] engine ARC raised assert/exception during post-init\n");
+            rc = 1;
+            break;
+        }
+    }
+    if (rc == 0 && !fw_alive) {
+        printf("[FWC FAIL] engine ARC heartbeat still 0 after 2s (fw not running)\n");
         rc = 1;
+    } else if (rc == 0) {
+        printf("[FWC PASS] engine ARC is executing firmware (heartbeat moving)\n");
     }
 
     scal_init_release_hbm(fd, pool);

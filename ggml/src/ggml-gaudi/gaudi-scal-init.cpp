@@ -223,6 +223,40 @@ bool scal_init_read_dccm(int fd, uint32_t core_id, uint32_t offset, void * dst, 
     return true;
 }
 
+bool scal_init_write_dccm(int fd, uint32_t core_id, uint32_t offset, const void * src, uint32_t size,
+                          std::string * err) {
+    const uint64_t block = scal_init_dccm_block(core_id);
+    if (fd < 0 || block == 0 || src == nullptr || size == 0) {
+        if (err != nullptr) {
+            *err = "dccm write: bad arguments";
+        }
+        return false;
+    }
+    uint32_t block_size = 0;
+    uint64_t handle     = 0;
+    if (hlthunk_get_hw_block(fd, block, &block_size, &handle) != 0 || handle == 0 ||
+        offset + size > block_size) {
+        if (err != nullptr) {
+            *err = "dccm write: block map failed or range out of bounds";
+        }
+        return false;
+    }
+    if (gaudi_hlthunk_is_stub()) {
+        memcpy(reinterpret_cast<uint8_t *>(uintptr_t(handle)) + offset, src, size);
+        return true;
+    }
+    void * p = mmap(nullptr, block_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) handle);
+    if (p == MAP_FAILED) {
+        if (err != nullptr) {
+            *err = "dccm write: mmap failed";
+        }
+        return false;
+    }
+    memcpy(static_cast<uint8_t *>(p) + offset, src, size);
+    munmap(p, block_size);
+    return true;
+}
+
 uint64_t scal_init_dccm_block(uint32_t core_id) {
     // driver table (gaudi2_arc_dccm_bases[] + CFG_BASE) for the cores this
     // backend drives: sched ARC0-3, dcore0's TPC QMAN ARCs (TPC0 = cpu 6),
@@ -481,11 +515,18 @@ uint64_t scal_init_aux_addr(const core_config & c) {
 
 uint32_t scal_init_fence_sp_value(const core_config & c) {
     // SP0 tells the FW where to publish its completion fence: the submitting
-    // QMAN's cp_fence0_rdata[4], rebased into the 27-bit local aperture.
+    // QMAN's cp_fence0_rdata[4], rebased into the 27-bit local aperture and
+    // stamped with the LBU memory-extension index (scal: lower_27_bits(fenceAddr)
+    // | (MemoryExtensionRange::LBU * 256MB) = 0xF4A0A2A0 for dcore0/tpc0)
     const uint64_t fence = c.qman_dccm + qman_fence0_rdata(4);
-    return (uint32_t) (fence & 0x07FFFFFFull) | 0xF0000000u;
+    return (uint32_t) (fence & AUX_SP0_LOCAL_MASK) | AUX_SP0_LBU_BASE;
 }
 
+// scal's packet sequence, byte-for-byte: the program scal submits for a TPC
+// engine is 376 B and this is the same 376 B (docs/h3-oracle-notes.md §16 has
+// the decoded dump). Notably scal sets NO barrier bits anywhere in it — an
+// eng_barrier on the base3 writes was our own invention and is what made the
+// packet after it wait for an ack a halted ARC never sends.
 bringup_program scal_init_build_config_program(const core_config & c) {
     bringup_program out = {};
 
@@ -502,10 +543,19 @@ bringup_program scal_init_build_config_program(const core_config & c) {
             b.msg_short_raw(AUX_MSG_BASE_INDEX, (uint16_t) reg_off, value, cb::barrier::none);
         }
     };
+    // one memory-extension entry: msb, lsb (32-bit address / 256MB range), and
+    // for HBM1-3 the slot offset
+    auto ext_write = [&](uint32_t lsb_reg, uint32_t msb_reg, uint64_t addr, int offset_reg = -1,
+                         uint32_t offset = 0) {
+        aux_write(msb_reg, (uint32_t) (addr >> 32));
+        aux_write(lsb_reg, (uint32_t) ((addr & 0xFFFFFFFFull) >> 28));
+        if (offset_reg >= 0) {
+            aux_write((uint32_t) offset_reg, offset);
+        }
+    };
 
     // (0) seed each CP's message base pointer: the core's DCCM (local CP gets
-    // the 64 KB local window). Without this the aux writes below would land in
-    // whatever the QMAN happened to have.
+    // the 64 KB local window; scal: cp == c_cps_nr-1 -> c_local_address)
     if ((c.stages & CFG_STAGE_BASE2) != 0) for (uint32_t i = 0; i < 5; i++) {
         const uint64_t addr = (c.local && i == cp) ? QMAN_LOCAL_ADDRESS : c.dccm_block;
         b.wreg32(qman_msg_base2_lo(i), (uint32_t) (addr & 0xFFFFFFFFull), cb::barrier::none);
@@ -514,21 +564,20 @@ bringup_program scal_init_build_config_program(const core_config & c) {
 
     // (1) point cp_msg_base3 at the core's AUX block, so every msg_short below
     // with base index 3 lands on an aux register
-    // the barrier matters: without it the msg_short packets below can be issued
-    // before the CP has taken the new base3 and then target a stale block —
-    // which stalls the queue (observed on the card)
     const uint64_t aux = scal_init_aux_addr(c);
     if ((c.stages & CFG_STAGE_BASE3) != 0) {
-        b.wreg32(qman_msg_base3_lo(cp), (uint32_t) (aux & 0xFFFFFFFFull), cb::barrier::eng);
-        b.wreg32(qman_msg_base3_hi(cp), (uint32_t) (aux >> 32), cb::barrier::eng);
+        b.wreg32(qman_msg_base3_lo(cp), (uint32_t) (aux & 0xFFFFFFFFull), cb::barrier::none);
+        b.wreg32(qman_msg_base3_hi(cp), (uint32_t) (aux >> 32), cb::barrier::none);
     }
     if ((c.stages & CFG_STAGE_FLUSH) != 0) {
-        // the reference flushes here: zero the fence counter, then let a fence
-        // retire, before the first msg_short
+        // zero the fence counter, bump it from a 32-cycle wait, then retire a
+        // fence against it. The Wait is load-bearing: a Fence(0,1,1) with no
+        // increment behind it never retires and stalls the queue.
         b.wreg32(qman_fence0_cnt(cp), 0, cb::barrier::none);
-        b.fence(0, 1, 1, cb::barrier::eng);
+        b.wait(32, 1, 0, cb::barrier::none);
+        b.fence(0, 1, 1, cb::barrier::none);
     }
-    if ((c.stages & (CFG_STAGE_ARC_NUM | CFG_STAGE_HBM0 | CFG_STAGE_SP)) == 0) {
+    if ((c.stages & (CFG_STAGE_ARC_NUM | CFG_STAGE_HBM0 | CFG_STAGE_SP | CFG_STAGE_REGIONS)) == 0) {
         const std::vector<uint8_t> & bytes = b.bytes();
         if (bytes.size() <= sizeof(out.bytes)) {
             memcpy(out.bytes, bytes.data(), bytes.size());
@@ -545,12 +594,28 @@ bringup_program scal_init_build_config_program(const core_config & c) {
         aux_write(AUX_REG_HBM0_OFFSET, c.hbm_offset);
     }
 
-    // (3) identity
+    // (3) the remaining memory extensions, in scal's MemoryExtensionRange order
+    // (SRAM, GP0, HBM1, HBM2, HBM3, PCI, GP1..GP5). Every pool without its own
+    // base is pointed at the cores-binary pool; PCI at the host aperture.
+    if ((c.stages & CFG_STAGE_REGIONS) != 0) {
+        const uint64_t ext = c.ext_base_va != 0 ? c.ext_base_va : c.hbm_base_va;
+        ext_write(AUX_REG_SRAM_LSB, AUX_REG_SRAM_MSB, ext);
+        ext_write(AUX_REG_GP_LSB(0), AUX_REG_GP_MSB(0), ext);
+        ext_write(AUX_REG_HBM1_LSB, AUX_REG_HBM1_MSB, ext, (int) AUX_REG_HBM1_OFFSET, 0);
+        ext_write(AUX_REG_HBM2_LSB, AUX_REG_HBM2_MSB, ext, (int) AUX_REG_HBM2_OFFSET, 0);
+        ext_write(AUX_REG_HBM3_LSB, AUX_REG_HBM3_MSB, ext, (int) AUX_REG_HBM3_OFFSET, 0);
+        ext_write(AUX_REG_PCIE_LSB, AUX_REG_PCIE_MSB, c.pci_region_va);
+        for (uint32_t i = 1; i <= 5; i++) {
+            ext_write(AUX_REG_GP_LSB(i), AUX_REG_GP_MSB(i), ext);
+        }
+    }
+
+    // (4) identity
     if ((c.stages & CFG_STAGE_ARC_NUM) != 0) {
         aux_write(AUX_REG_ARC_NUM, c.core_id);
     }
 
-    // (4) scratchpads: SP0 = completion fence, SP1/SP2 = config address + size
+    // (5) scratchpads: SP0 = completion fence, SP1/SP2 = config address + size
     if ((c.stages & CFG_STAGE_SP) != 0) {
         aux_write(AUX_REG_SCRATCHPAD + 0, scal_init_fence_sp_value(c));
         aux_write(AUX_REG_SCRATCHPAD + 4, c.config_addr);

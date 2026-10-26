@@ -132,6 +132,10 @@ class builder {
                                     uint16_t sync_value, barrier b = barrier::eng);
     builder & fence(uint8_t fence_id, uint8_t dec_val, uint8_t target_val,
                     barrier b = barrier::eng);
+    // WAIT: delay `cycles`, then add inc_val to fence counter `fence_id`. scal
+    // always pairs Wait(32,1,0) with Fence(0,1,1) — the fence has nothing to
+    // retire against unless the wait incremented the counter first.
+    builder & wait(uint32_t cycles, uint8_t inc_val, uint8_t fence_id, barrier b = barrier::eng);
 
     // ---- stream housekeeping ----
     builder & nop();

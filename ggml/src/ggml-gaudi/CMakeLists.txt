@@ -109,6 +109,16 @@ if (GGML_GAUDI_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
         target_link_libraries(test-gaudi-scal-stream PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
         add_dependencies(test-gaudi-scal-stream ggml-gaudi-stub)  # the test dlopens it
+
+        # H4 M3b: the per-core FW config program, packet-pinned against scal's
+        # own captured program (docs/h3-oracle-notes.md §16)
+        add_executable(test-gaudi-scal-init tests/test-gaudi-scal-init.cpp
+            gaudi-scal-init.cpp gaudi-scal-stream.cpp gaudi-sched-arc.cpp gaudi-hlthunk-session.cpp
+            gaudi-completion.cpp gaudi-cb.cpp gaudi-ecb-list.cpp gaudi-hlthunk-shim.cpp)
+        target_include_directories(test-gaudi-scal-init PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-scal-init PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
     endif()
 endif()
 

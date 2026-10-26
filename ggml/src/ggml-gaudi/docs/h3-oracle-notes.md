@@ -769,3 +769,136 @@ Card knobs that make iteration cheap: `echo 1 | sudo tee
 /sys/class/accel/accel0/device/hard_reset` + ~60 s wait between runs;
 `GAUDI_SCAL_CFG_STAGES`, `GAUDI_SCAL_AUX`, `GAUDI_SCAL_CFG_SUBMIT` on
 `gaudi-bringup fw_config_eng`.
+
+> **Done — see §16.** All three extraction targets are answered there (and the
+> "block base" question turned out to be a red herring: 0x1000007FFCA08000 is
+> exactly what scal uses; our barrier bits were the stall). Knobs on
+> `gaudi-bringup fw_config_eng` are now `GAUDI_SCAL_CFG_STAGES` (empty = full),
+> `GAUDI_SCAL_CFG_SIZE` (engine config size, default 252) and
+> `GAUDI_SCAL_CFG_SUBMIT=inline` (default is scal's bare-CpDma form).
+
+## 16. The scal dump, decoded — M3b′ (2026-10-26)
+
+§15's decode is done, and it changed the diagnosis. The walker is
+`agent-plans/llama.cpp/gaudi/tools/hl_decode_dump.py` (`--walk N` decodes one
+CpDma payload); with the packet-length table from §15 every payload in
+`/tmp/cb2.txt` now consumes **exactly** to its end — no packet-type surprises
+beyond the `WRegBulk`/`WriteArcStream` sizes already listed there.
+
+**Shape of the capture.** 287 CBs, 93 host maps, 214 CpDma payloads. The
+per-core FW config programs are payloads 90-151; each is submitted by a
+**16-byte CB that is nothing but `CpDma(src = cb+128, size = program)`** with
+`upper_cp = 0` — so the whole program (base2/base3, fence, every aux write,
+scratchpads) is inside the fetched payload, and our old "preamble in the CB +
+aux writes in the payload" split was never scal's form.
+
+**Which QMAN gets which program** (arc_num = `CPU_ID_*` from
+`gaudi2_arc_common_packets.h`, qid from the chunk's `queue_index`):
+
+| payload | qid | arc_num | core | SP2 |
+|---|---|---|---|---|
+| 93 | **20** | 6 | DCORE0_TPC0 | 0xFC |
+| 94-98 | 24,28,32,36,40 | 7-11 | DCORE0_TPC1-5 | 0xFC |
+| 100-105 | 60,64,68,72,76,80 | 12-17 | DCORE1_TPC0-5 | 0xFC |
+| 92 | 16 | 31 | DCORE0_MME0 | 0xFC |
+| 90 / 91 | 0 / 4 | 41 / 42 | DCORE0_PDMA0/1 | 0xFC |
+| 80-83 | 64,68,72,128 | 1,2,3,5 | ARC_FARM_ARC1..3,5 | 0x50C |
+
+Two corrections to earlier assumptions: **the engine config goes on the core's
+own QMAN** (TPC0 → qid 20, exactly what we submit), and **the scheduler config
+does not go on qid 60** — 60 is DCORE1_TPC_0_0; the four ARC-farm schedulers in
+this capture use qids 64/68/72/128. Their SP2 is 0x50C = 1292 B, which our
+vendored `scheduler_config` matches byte-for-byte.
+
+**dcore0/tpc0's program, verbatim** (payload 93, 584 B = 376 B core config +
+208 B tail):
+
+```
+WReg32 a240/A254, a244/A258, a248/A25C, a24C/A260   cp_msg_base2[0..3] = core DCCM (0x1000007ffcc80000 for this core)
+WReg32 a250/A264                                    cp_msg_base2[4]   = c_local_address 0x1000007ffca00000
+WReg32 a278/A28C                                    cp_msg_base3[4]   = 0x1000007ffca08000
+WReg32 a2F0  = 0                                    cp_fence0_cnt[4]
+Wait(32,1,0)                                        d0 = 0x01000020
+Fence(0,1,1)                                        cfg = 0x00010001
+MsgShort(3) x32, in this order:
+  hbm0 154=0x10016001 150=5 170=0x180000      # msb, lsb(addr/256MB), slot 6*256KB
+  sram 134=0x10016001 130=5                   # GP0 19C/180, then
+  hbm1 15C/158 + 174=0   hbm2 164/160 + 178=0   hbm3 16C/168 + 17C=0
+  pci  13C=0xFFF07800 138=9                   # host aperture 0xfff0780090000000
+  gp1..gp5 1A0/184 1A4/188 1A8/18C 1AC/190 1B0/194
+  arc_num 114=6
+  SP0 300=0xF4A0A2A0   SP1 304=0x52000000   SP2 308=0x000000FC
+```
+
+All `MsgShort`s use **base 3** and **no packet carries a barrier bit**. The
+`0x10016001/5` pairs are `m_coresBinaryDeviceAddress` (0x10016001_50000000) —
+the same value scal uses for *every* unconfigured memory extension, PCI being
+the only exception.
+
+**Why our program stalled (root cause, card-confirmed).** Our base3 `WReg32`s
+carried `barrier::eng` (added earlier as a "make base3 land first" fix). A
+barrier bit makes the CP hold the *following* packet until the engine acks —
+and the ARC is halted, so that ack never comes: the base2/base3 packets retried
+and the first aux write behind them never retired. Nothing was wrong with the
+address: **0x1000007FFCA08000 is exactly what scal points base3 at**, so §15's
+"both candidates are wrong" was a misdiagnosis. Two more gaps in the same area:
+scal's `Fence(0,1,1)` is preceded by `Wait(32,1,0)`, which is what increments
+the fence counter the fence then retires against (our bare fence could never
+complete), and the region writes (SRAM/GP0/HBM1-3/PCI/GP1-5) are part of the
+same program, not optional extras.
+
+After mirroring all of that, on silicon (2026-10-26):
+
+```
+[FWC INFO] config program 376 B (aux 0x1000007ffca08000, SP0 0xf4a0a2a0)
+[FWC INFO] config program (CpDma wrapper 16 B, program 376 B on qid 20) completed (status 0)
+[FWC INFO] core 6 out of halt
+[FWC INFO] canary 0x00010000 written to core 6 dccm+0x0
+[FWC FAIL] dccm read: block map failed ...      # ~100 ms later: device already resetting
+```
+
+`dmesg`: `PCIE_ADDR_DEC_ERR ... Going to reset device`, uncorrectable 20 -> 23.
+So **the QMAN half of M3b is done** — a config program now submits, retires and
+runs on a fresh driver load — and the failure moved into the FW's own post-init,
+which the driver kills within ~100 ms of the canary.
+
+**The engine config buffer is 252 B, not our 176 B.** SP2 is `sizeof(the box's
+engine_config_t)`; the scheduler half (1292) matches our header exactly, so the
+box's *engine* struct carries 19 more dwords than
+`qman_fw/engines-arc/include/gaudi2_arc_host_packets.h` at our snapshot. Not
+recoverable from what ships on the box: the 1.24.2 image's hl-thunk copy is the
+same 176-B header, the `engines_fw/*.so` BFM builds are stripped (no DWARF, only
+`fmt` log strings), and `libscal.so` exports no symbols. The rung now writes a
+zero-padded 252-B blob (`GAUDI_SCAL_CFG_SIZE` overrides) with our fields at
+their vendored offsets.
+
+**Remaining suspects for the post-init fault**, from
+`Scal_Gaudi2::fillEngineConfigs` — fields scal fills that we leave zero:
+
+1. `synapse_params = m_arc_fw_synapse_config_t` (16 dwords, `[0]` =
+   `sync_scheme_mode`). scal binary-copies a struct handed to `scal_init()` by
+   synapse; we write all zeros, i.e. the *legacy* sync scheme. A TPC engine
+   post-initing under a scheme it does not support is the prime suspect.
+2. `cmpt_csg_sob_id_base/count` — the compute completion-group SOB window.
+   scal takes both from its compute-completion SOs pool; ours are 0.
+3. `eng_resp_config[]` / `dccm_queue_count` per cluster ✓ (we do set queue 0),
+   and `mon_start_id` = illegal index for **non-compute** engines (we set it for
+   every core).
+
+**Next (no design work left, just data):** dump scal's own config *bytes*.
+`DeviceDmaBuffer::commit()` copies the config host→device through the workload,
+so extending `hl_dump_submit.c` to follow LIN_DMA sources (translate src VA back
+through the recorded `host_memory_map` ranges, dump min(size, 1 KB)) yields the
+exact 252-B blob — layout and all — in one Synapse run. Then diff it against
+`scal_init_fill_engine_config` and the PCIE_ADDR_DEC_ERR should name itself.
+
+Also noted, not yet needed: TPC payloads carry a 13-packet `MsgLong` tail (MME
+7, PDMA 0) that `createCoreConfigQmanProgram` in our local scal snapshot does not
+emit — either a newer scal revision on the box or a second program merged into
+the same CB. It touches the per-cluster "dup-trans"/monitor registers; it should
+not be needed for a heartbeat, but expect it in the diff.
+
+**Regression guard:** `test-gaudi-scal-init` (7 gtests) pins the whole program
+against this section — packet lengths, the 13-word preamble, the Wait/Fence
+pair, "no barrier bits anywhere", all 32 aux offsets/values in scal's order, the
+bisect stage sizes (80/96/120 B, matching the earlier card runs) and SP0.

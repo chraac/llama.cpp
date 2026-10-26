@@ -270,6 +270,16 @@ builder & builder::fence(uint8_t fence_id, uint8_t dec_val, uint8_t target_val, 
     return *this;
 }
 
+builder & builder::wait(uint32_t cycles, uint8_t inc_val, uint8_t fence_id, barrier b) {
+    packet_wait pkt        = {};
+    pkt.num_cycles_to_wait = cycles & 0xFFFFFF;
+    pkt.inc_val            = inc_val & 0xF;
+    pkt.id                 = fence_id & 0x3;
+    pkt.ctl                = make_ctl(PACKET_WAIT, b);
+    append(&pkt, sizeof(pkt));
+    return *this;
+}
+
 builder & builder::nop() {
     packet_nop pkt = {};
     pkt.ctl = make_ctl(PACKET_NOP, barrier::none);
