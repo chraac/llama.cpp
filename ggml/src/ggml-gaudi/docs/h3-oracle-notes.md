@@ -685,3 +685,87 @@ To finish the extraction: model every QMAN packet length exactly
 for the AUX block that belongs to `dcore0/tpc0`, the SP0/SP1/SP2 values and the
 `hbm0_*`/`arc_num` writes. That yields the engine-config address+size scal
 uses and the exact region encoding — the last unknowns in M3b.
+
+## 15. Handoff (2026-10-26) — decode the scal dump, then rebuild the config
+
+State: H4 M1/M2/M3a pass on the card; M3b is implemented but the first aux write
+stalls the QMAN in all six submission/write combinations. The next move needs no
+card cycles: finish decoding the captured scal payloads, then rebuild our config
+program from scal's own numbers.
+
+**Tool**: `agent-plans/llama.cpp/gaudi/tools/hl_dump_submit.c` (our code, MIT).
+Build and run on the card host:
+
+```bash
+gcc -O2 -shared -fPIC -o /tmp/hl_dump.so /tmp/hl_dump_submit.c -ldl
+mkdir -p /tmp/dumps && chmod 777 /tmp/dumps
+docker run --rm --privileged --ipc=host \
+  --device /dev/accel/accel0 --device /dev/accel/accel_controlD0 \
+  -v /tmp/hl_dump.so:/hl_dump.so:ro -v /tmp/dumps:/dumps \
+  -e LD_PRELOAD=/hl_dump.so -e HL_DUMP_FILE=/dumps/cb.txt \
+  vault.habana.ai/gaudi-docker/1.24.2/ubuntu24.04/habanalabs/pytorch-upstream-installer-2.13.0:latest \
+  python3 -u -c 'import torch, habana_frameworks.torch.hpu as h; x=torch.ones(4,4).to("hpu"); print(float(x.sum()))'
+```
+
+The dump is a text stream of `CB qid=… size=…` blocks with hex lines, then
+`CPDMA src=… size=…` blocks whose `P####:` lines are the fetched program. Keep
+dumps out of the repos (they are device behaviour, regenerable in one run);
+only the tool is checked in.
+
+**Packet lengths — the decoder must model all of them.** The walk desynchronises
+today because bulk writes are unhandled. From `vendor/gaudi2_packets.h`, and
+cross-checked against `test_stubs/hlthunk_stub.cpp`'s parser:
+
+| opcode | packet | bytes |
+|---|---|---|
+| 0x1 | WREG_32 | 8 |
+| 0x2 | WREG_BULK | 8 + 8·(`d0 & 0xFFFF`) |
+| 0x3 | MSG_LONG | 16 |
+| 0x4 | MSG_SHORT | 8 |
+| 0x5 | CP_DMA | 16 |
+| 0x6 | REPEAT | 8 |
+| 0x7 | MSG_PROT | 8 |
+| 0x8 | FENCE | 8 |
+| 0x9 | LIN_DMA | 24 |
+| 0xA | NOP | 8 |
+| 0xB | STOP | 8 |
+| 0xC | ARB_POINT | 8 |
+| 0xD | WAIT | 8 |
+| 0xE | CB_LIST | 24 |
+| 0xF | LOAD_AND_EXE | 16 |
+| 0x10 | WRITE_ARC_STREAM | 8 + 8·(`d0 & 0xFFFF`) |
+| 0x12 | WREG_64_SHORT | 8 |
+| 0x13 | WREG_64_LONG | 16 |
+
+Validation rule: a correct walk consumes **exactly** the payload size; treat any
+over/under-run as a decoder bug, not as data. Field positions already confirmed:
+`WReg32` reg_offset = `(ctl>>8)&0xFFFF`; `MsgShort` offset = `ctl&0xFFFF`, base =
+`(ctl>>22)&3`; `MsgLong` = `{value, ctl, addr_lo, addr_hi}`; `CpDma` =
+`{tsize, ctl, src(u64)}`.
+
+**What to extract** (this is the whole of M3b′):
+
+1. For the AUX block that belongs to `dcore0/tpc0` (qid 20): the SP0/SP1/SP2
+   values (offsets 0x300/0x304/0x308), `arc_num` (0x114), and `hbm0_msb/lsb/offset`
+   (0x154/0x150/0x170).
+2. The *block base* those writes target — our two candidates
+   (0x1000007FFC008000 and 0x1000007FFCA08000) are both wrong, since neither
+   accepts a write; the dump shows scal using per-QMAN blocks in the
+   0x1000007FFC50xxxx / 0x7Cxxxxxx windows.
+3. Whether the engine-config program is submitted on qid 20 at all in this
+   workload — `torch.ones` may only exercise MME/PDMA. If TPC0 is absent, repeat
+   the capture with a TPC kernel workload (e.g. a ReLU/pointwise op in eager
+   mode) before drawing conclusions.
+
+**Then**: rebuild `scal_init_build_config_program` with those addresses/values
+(the stage bisect and the CpDma/msg_long knobs stay useful), card-run
+`fw_config_eng` and look at the engine register window (canary 0x0, heartbeat
+0x4, eng_type 0x8, assert 0x10, exception 0x14, checkpoint 0x20). A heartbeat
+means M3b is done; an assert/exception names the config field. After that: the
+scheduler half (its config program goes on **qid 60**, not 20), `arc_num` per
+core, canary → `sched_registers_t` heartbeat/sched_type, then the §H3c ladder c/d.
+
+Card knobs that make iteration cheap: `echo 1 | sudo tee
+/sys/class/accel/accel0/device/hard_reset` + ~60 s wait between runs;
+`GAUDI_SCAL_CFG_STAGES`, `GAUDI_SCAL_AUX`, `GAUDI_SCAL_CFG_SUBMIT` on
+`gaudi-bringup fw_config_eng`.
