@@ -400,7 +400,7 @@ int rung_add_launch() {
 
     gaudi_launch_desc d = {};
     d.kernel_name        = "ggml_add_f32";
-    d.index_space[0]     = N;
+    d.index_space[0]     = (N + 63) / 64;  // work items (64 lanes each)
     d.n_inputs           = 2;
     d.n_outputs          = 1;
     d.tensors[0]         = { a_va, { N, 0, 0, 0, 0 }, 4 };
@@ -422,8 +422,8 @@ int rung_add_launch() {
             if (e != nullptr && e->opcodes[0] == PACKET_LIN_DMA && e->lin_dma_size >= 512) {
                 saw_upload = true;
             }
-            if (e != nullptr && count_op(e, PACKET_CP_DMA) >= 1) {
-                saw_launch = true;
+            if (e != nullptr && count_op(e, PACKET_WREG_BULK) >= 1) {
+                saw_launch = true;  // the descriptor bulk is the launch signature
             }
         }
         if (!saw_upload || !saw_launch) {
@@ -1111,24 +1111,54 @@ int rung_tpc_launch() {
     printf("[TPC INFO] sram base 0x%llx size 0x%x, N=%u items=%u\n", (unsigned long long) sram,
            hw.sram_size, n, items);
 
-    // SRAM layout: kernel .text, the two inputs, the output, then the CB.
-    // Offsets scale with N — fixed 64 KB slots silently overlap for N > 16384.
-    const uint64_t slot   = ((uint64_t) n * sizeof(float) + 0xFFFF) & ~(uint64_t) 0xFFFF;
-    const uint64_t k_off  = 0x00000;
-    const uint64_t a_off  = (k_off + tpc.tpc_binary_size + 0xFFFF) & ~(uint64_t) 0xFFFF;
-    const uint64_t b_off  = a_off + slot;
-    const uint64_t o_off  = b_off + slot;
-    const uint64_t cb_off = o_off + slot;
-    if (cb_off + 0x10000 > hw.sram_size) {
-        printf("[TPC FAIL] N=%u does not fit SRAM (need 0x%llx, have 0x%x)\n", n,
-               (unsigned long long) (cb_off + 0x10000), hw.sram_size);
-        hlthunk_close(fd);
-        return 1;
+    // Two memory models:
+    //   GAUDI_TPC_DRAM=1 — kernel .text and operands in device DRAM (what the
+    //                      backend does: ggml buffers are device_memory_alloc'd)
+    //   default          — everything in SRAM (the test core's layout)
+    const bool dram = getenv("GAUDI_TPC_DRAM") != nullptr && atoi(getenv("GAUDI_TPC_DRAM")) != 0;
+    uint64_t   k_va = 0, a_va = 0, b_va = 0, o_va = 0, cb_va = 0, sram_cb = 0;
+    std::vector<uint64_t> handles;  // leaked with the process (bring-up rung)
+    if (dram) {
+        const uint64_t sizes[4] = { tpc.tpc_binary_size, (uint64_t) n * 4, (uint64_t) n * 4,
+                                    (uint64_t) n * 4 };
+        uint64_t *     vas[4]   = { &k_va, &a_va, &b_va, &o_va };
+        for (int i = 0; i < 4; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+            const uint64_t v = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (v == 0) {
+                printf("[TPC FAIL] DRAM alloc %d\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+            handles.push_back(h);
+            *vas[i] = v;
+        }
+        cb_va = sram + 0x100000;  // the CB stays in SRAM (engine-visible, tiny)
+        printf("[TPC INFO] DRAM: kernel 0x%llx a 0x%llx b 0x%llx out 0x%llx\n",
+               (unsigned long long) k_va, (unsigned long long) a_va, (unsigned long long) b_va,
+               (unsigned long long) o_va);
+    } else {
+        // SRAM layout: kernel .text, the two inputs, the output, then the CB.
+        // Offsets scale with N — fixed 64 KB slots silently overlap above 16384.
+        const uint64_t slot   = ((uint64_t) n * sizeof(float) + 0xFFFF) & ~(uint64_t) 0xFFFF;
+        const uint64_t k_off  = 0x00000;
+        const uint64_t a_off  = (k_off + tpc.tpc_binary_size + 0xFFFF) & ~(uint64_t) 0xFFFF;
+        const uint64_t b_off  = a_off + slot;
+        const uint64_t o_off  = b_off + slot;
+        const uint64_t cb_off = o_off + slot;
+        if (cb_off + 0x10000 > hw.sram_size) {
+            printf("[TPC FAIL] N=%u does not fit SRAM (need 0x%llx, have 0x%x)\n", n,
+                   (unsigned long long) (cb_off + 0x10000), hw.sram_size);
+            hlthunk_close(fd);
+            return 1;
+        }
+        k_va = sram + k_off;
+        a_va = sram + a_off;
+        b_va = sram + b_off;
+        o_va = sram + o_off;
+        cb_va = sram + cb_off;
     }
-    const uint64_t a_va    = sram + a_off;
-    const uint64_t b_va    = sram + b_off;
-    const uint64_t o_va    = sram + o_off;
-    const uint64_t k_va    = sram + k_off;
+    sram_cb = cb_va;
 
     std::vector<float> a(n), b(n), out(n);
     for (uint32_t i = 0; i < n; i++) {
@@ -1196,27 +1226,44 @@ int rung_tpc_launch() {
         sleep_ms = (uint32_t) strtoul(v, nullptr, 0);
     }
 
+    // engine barrier on execute = the QMAN waits for the TPC before the CS retires
+    const bool exec_eb = getenv("GAUDI_TPC_EB") == nullptr || atoi(getenv("GAUDI_TPC_EB")) != 0;
+
     cb::builder p;
-    tpc::build_program(p, d, k_va, use_lut ? lut : nullptr, pulses);
+    tpc::build_program(p, d, k_va, use_lut ? lut : nullptr, pulses, exec_eb);
     p.align_to(64);
     const uint32_t cb_size = (uint32_t) p.bytes().size();
     if (g_dump) {
         dump_cb("tpc_launch", p.bytes().data(), cb_size);
     }
 
+    // sram_write is a plain LIN_DMA copy: it works for any device VA (SRAM or
+    // DRAM), so DRAM staging reuses it unchanged
     bool ok = sram_write(fd, s, k_va, tpc.tpc_binary, tpc.tpc_binary_size, "kernel") &&
               sram_write(fd, s, a_va, a.data(), a.size() * sizeof(float), "a") &&
               sram_write(fd, s, b_va, b.data(), b.size() * sizeof(float), "b") &&
               sram_write(fd, s, o_va, out.data(), out.size() * sizeof(float), "out") &&
-              sram_write(fd, s, sram + cb_off, p.bytes().data(), cb_size, "cb");
+              sram_write(fd, s, sram_cb, p.bytes().data(), cb_size, "cb");
     if (!ok) {
         printf("[TPC FAIL] staging\n");
         hlthunk_close(fd);
         return 1;
     }
 
+    if (const char * aa = getenv("GAUDI_TPC_ALLOC_AFTER"); aa != nullptr && aa[0] != ' ') {
+        // does N completed LIN_DMA CS break the device allocator? (the backend's
+        // first non-launch allocation after ~15 H2D/D2H copies fails)
+        const uint32_t n_copies = (uint32_t) strtoul(aa, nullptr, 0);
+        uint8_t        scratch[64] = {0};
+        for (uint32_t i = 0; i < n_copies; i++) {
+            sram_write(fd, s, sram + 0x200000, scratch, sizeof(scratch), "probe");
+        }
+        const uint64_t h = hlthunk_device_memory_alloc(fd, 896, 0, true, false);
+        printf("[TPC INFO] alloc after %u copies: handle=0x%llx%c", n_copies, (unsigned long long) h, 10);
+    }
+
     const uint32_t qid = g_qid_override ? g_qid_override : 20u;  // dcore0/TPC0
-    const uint64_t seq = s.submit_at(sram + cb_off, cb_size, qid);
+    const uint64_t seq = s.submit_at(sram_cb, cb_size, qid);
     uint32_t       st  = 0;
     ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
     printf("[TPC %s] launch qid %u (seq %llu, status %u, %u pulses)\n", ok ? "PASS" : "FAIL", qid,

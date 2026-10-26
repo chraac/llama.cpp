@@ -83,7 +83,7 @@ bool kernel_loader::upload(const std::string & name) {
         return false;
     }
 
-    if (!session_.copy_h2d(va, kernel.tpc_binary, kernel.tpc_binary_size)) {
+    if (!session_.copy_h2d_direct(va, kernel.tpc_binary, kernel.tpc_binary_size)) {
         GGML_LOG_ERROR("ggml-gaudi: kernel upload failed for %s\n", name.c_str());
         return false;
     }

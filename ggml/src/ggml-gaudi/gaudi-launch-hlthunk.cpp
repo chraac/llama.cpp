@@ -15,16 +15,20 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
  * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
  */
 
-// gaudi-launch-hlthunk.cpp — the real launcher (H3 A6), the G1-recipe port:
-// kernel ELF cache (upload once) → per-op launch CB from the §6.4 template
-// with tensor/kernel address patch points → submit on the TPC queue →
-// per-op wait (SOB graph choreography is the rung-5+ follow-up; H3 keeps
-// every op synchronous so hangs stay local).
+// gaudi-launch-hlthunk.cpp — the real launcher.
+//
+// H4 form (h3-oracle-notes §24): a TPC *descriptor* launch. The kernel's .text
+// is uploaded once into device DRAM (kernel_loader); each op builds a
+// `Gaudi2TpcDesc` pointing at the operand buffers, wraps it in the launch
+// program (gaudi-tpc-desc.h), stages that command buffer in SRAM and submits it
+// on the TPC queue. The execute packet carries an engine barrier, so the CS
+// completing means the TPC finished — `launch()` stays synchronous and the next
+// op's copies are ordered.
 //
 // GNU/Clang only (cb/session layer); the factory falls back to the mock on
 // other toolchains. The launcher owns its device fd (a second hlthunk_open —
@@ -34,37 +38,54 @@
 #include "gaudi-launch.h"
 
 #include "gaudi-cb.h"
+#include "gaudi-tpc-desc.h"
 #include "ggml-impl.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 
-namespace ggml::gaudi {
+#include <unistd.h>
 
-// TCL descriptor-window base — the rung-3 unknown (h3-oracle-notes.md
-// §6): the G2 EML KERNEL_TENSOR location is known, the windowed offset is not
-static constexpr uint32_t GAUDI_TCL_BASE_REG = 0xF00;
+namespace ggml::gaudi {
 
 class hlthunk_launcher final : public launcher {
   public:
-    hlthunk_launcher() {
-        fd_ = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, /*busid*/ nullptr);
-        if (fd_ < 0 || !session_.attach(fd_)) {
-            GGML_LOG_ERROR("ggml-gaudi: hlthunk launcher: no usable device (fd=%d)\n", fd_);
-            if (fd_ >= 0) {
-                hlthunk_close(fd_);
-                fd_ = -1;
+    explicit hlthunk_launcher(int fd = -1) {
+        if (fd >= 0) {
+            // share the backend's device: this driver allows one hlthunk_open
+            // per device per process (a second attempt returns -1)
+            session_ = &gaudi_session_for_fd(fd);
+        } else {
+            // standalone (tests, bring-up rungs): open our own, retrying through
+            // a recovery window (EBUSY right after a faulting run)
+            for (int attempt = 0; attempt < 120 && fd_ < 0; attempt++) {
+                fd_ = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, /*busid*/ nullptr);
+                if (fd_ < 0) {
+                    usleep(250 * 1000);
+                }
             }
+            if (fd_ >= 0) {
+                session_ = &gaudi_session_for_fd(fd_);
+                owns_fd_ = true;
+            }
+        }
+        if (session_ == nullptr || !session_->ok()) {
+            GGML_LOG_ERROR("ggml-gaudi: hlthunk launcher: no usable device (fd=%d)\n", fd);
+            if (owns_fd_ && fd_ >= 0) {
+                hlthunk_close(fd_);
+            }
+            fd_      = -1;
+            session_ = nullptr;
             return;
         }
-        kernels_ = std::make_unique<kernel_loader>(session_);
-        GGML_LOG_INFO("ggml-gaudi: hlthunk launcher ready (copy qid %u, launch qid %u)\n", session_.copy_qid(),
-                      session_.launch_qid());
+        kernels_ = std::make_unique<kernel_loader>(*session_);
+        GGML_LOG_INFO("ggml-gaudi: hlthunk launcher ready (copy qid %u, launch qid %u)\n", session_->copy_qid(),
+                      session_->launch_qid());
     }
 
     ~hlthunk_launcher() override {
-        if (fd_ >= 0) {
+        if (owns_fd_ && fd_ >= 0) {
             hlthunk_close(fd_);
         }
     }
@@ -81,40 +102,50 @@ class hlthunk_launcher final : public launcher {
             return -1;
         }
 
-        // per-op launch CB: template + patch points (tensor VAs, kernel VA)
-        const cb::launch_cb tmpl = cb::build_launch_cb(d, GAUDI_TCL_BASE_REG, kernel->size);
-
-        hlthunk_session::cb_buffer user_cb;
-        if (!session_.alloc_cb(user_cb, tmpl.bytes.size())) {
+        // ---- descriptor: operand buffers, kernel entry, index space ----
+        tpc::desc      desc      = {};
+        const uint32_t n_tensors = d.n_inputs + d.n_outputs;
+        if (n_tensors == 0 || n_tensors > 16) {
+            GGML_LOG_ERROR("ggml-gaudi: %s: %u tensors (max 16)\n", d.kernel_name, n_tensors);
             return -1;
         }
-        memcpy(user_cb.host, tmpl.bytes.data(), tmpl.bytes.size());
-
-        // apply patches in place on the host copy — the launch-time operation
-        for (uint32_t i = 0; i < tmpl.n_tensors; i++) {
-            const uint64_t addr = d.tensors[i].device_addr;
-            for (const auto & p : tmpl.patches) {
-                if (p.id == tmpl.tensor_addr[i] && p.offset + p.width <= tmpl.bytes.size()) {
-                    for (uint8_t b = 0; b < p.width; b++) {
-                        ((uint8_t *) user_cb.host)[p.offset + b] = (uint8_t) (addr >> (8 * b));
-                    }
-                }
-            }
+        for (uint32_t i = 0; i < n_tensors; i++) {
+            desc.tensors[i] = tpc::make_tensor(d.tensors[i].device_addr, d.tensors[i].dims,
+                                               d.tensors[i].element_size);
         }
-        for (const auto & p : tmpl.patches) {
-            if (p.id == tmpl.kernel_addr && p.offset + p.width <= tmpl.bytes.size()) {
-                for (uint8_t b = 0; b < p.width; b++) {
-                    ((uint8_t *) user_cb.host)[p.offset + b] = (uint8_t) (kernel->device_addr >> (8 * b));
-                }
-            }
+        // Completion: the TPC adds 1 to dcore0's SOB when the descriptor retires.
+        // The address is the 32-bit SM offset the captured reference uses; zero
+        // faults the device (§24), so it is not optional.
+        desc.so.message       = 0x80000001u;
+        desc.so.addr          = 0xFC1006D8u;
+        desc.k.kernel_base_lo = (uint32_t) (kernel->device_addr & 0xFFFFFFFFu);
+        desc.k.kernel_base_hi = (uint32_t) (kernel->device_addr >> 32);
+        for (uint32_t i = 0; i < 5; i++) {
+            desc.k.tid[i][0] = 0;
+            desc.k.tid[i][1] = d.index_space[i];  // work items per dim
+        }
+        desc.k.kernel_config = tpc::default_kernel_config(0);
+        desc.k.kernel_id     = 0;
+
+        cb::builder prog;
+        tpc::build_program(prog, desc, kernel->device_addr, /*lut*/ nullptr, /*pulses*/ 0,
+                           /*exec_eng_barrier*/ true);
+        prog.align_to(64);
+        const uint32_t cb_size = (uint32_t) prog.bytes().size();
+
+        if (!ensure_sram_cb()) {
+            return -1;
+        }
+        if (!session_->copy_h2d_direct(sram_cb_va_, prog.bytes().data(), cb_size)) {
+            GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed\n", d.kernel_name);
+            return -1;
         }
 
-        const uint64_t seq = session_.submit(user_cb, (uint32_t) tmpl.bytes.size(), session_.launch_qid());
-        const bool     ok  = seq != 0 && session_.wait(seq, hlthunk_session::default_timeout_us);
-        session_.free_cb(user_cb);
-
+        const uint64_t seq = session_->submit_at(sram_cb_va_, cb_size, session_->launch_qid());
+        const bool     ok  = seq != 0 && session_->wait(seq, hlthunk_session::default_timeout_us);
         if (!ok) {
-            GGML_LOG_ERROR("ggml-gaudi: launch of %s failed (seq %llu)\n", d.kernel_name, (unsigned long long) seq);
+            GGML_LOG_ERROR("ggml-gaudi: launch of %s failed (seq %llu)\n", d.kernel_name,
+                           (unsigned long long) seq);
             return -1;
         }
         launches_++;
@@ -132,14 +163,33 @@ class hlthunk_launcher final : public launcher {
     }
 
   private:
-    int                              fd_ = -1;
-    hlthunk_session                  session_;
-    std::unique_ptr<kernel_loader>   kernels_;
-    size_t                           launches_ = 0;
+    // one SRAM slot for the launch CB (the program is ~2 KB). Launches are
+    // synchronous, so reusing the slot across ops is safe.
+    bool ensure_sram_cb() {
+        if (sram_cb_va_ != 0) {
+            return true;
+        }
+        const auto & hw = session_->hw_ip();
+        if (hw.sram_base_address == 0 || hw.sram_size < 0x10000) {
+            GGML_LOG_ERROR("ggml-gaudi: no user SRAM for the launch CB\n");
+            return false;
+        }
+        sram_cb_va_ = hw.sram_base_address;
+        GGML_LOG_INFO("ggml-gaudi: TPC launch CB slot at SRAM 0x%llx\n",
+                      (unsigned long long) sram_cb_va_);
+        return true;
+    }
+
+    int                            fd_      = -1;
+    bool                           owns_fd_ = false;
+    hlthunk_session *              session_ = nullptr;  // shared with the backend when fd >= 0
+    std::unique_ptr<kernel_loader> kernels_;
+    uint64_t                       sram_cb_va_ = 0;
+    size_t                         launches_   = 0;
 };
 
-launcher * create_hlthunk_launcher() {
-    auto * l = new hlthunk_launcher();
+launcher * create_hlthunk_launcher(int fd) {
+    auto * l = new hlthunk_launcher(fd);
     if (!l->ready()) {
         delete l;
         return nullptr;

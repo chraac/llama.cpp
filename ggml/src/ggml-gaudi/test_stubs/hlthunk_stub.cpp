@@ -116,10 +116,16 @@ uint32_t hlthunk_get_device_id_from_fd(int fd) {
     return 0x1025;  // Gaudi2
 }
 
+// the stub's VA space is host memory, so "SRAM" is a static host buffer: the
+// TPC launch stages its command buffer there and the journal parses it in place
+static uint8_t g_stub_sram[1u << 20] __attribute__((aligned(4096)));
+
 int hlthunk_get_hw_ip_info(int fd, struct hlthunk_hw_ip_info * hw_ip) {
     (void) fd;
 
     memset(hw_ip, 0, sizeof(*hw_ip));
+    hw_ip->sram_base_address                  = (uint64_t) (uintptr_t) g_stub_sram;
+    hw_ip->sram_size                          = sizeof(g_stub_sram);
     hw_ip->dram_base_address                  = 0;
     hw_ip->dram_size                          = STUB_POOL_SIZE;
     hw_ip->dram_enabled                       = 1;

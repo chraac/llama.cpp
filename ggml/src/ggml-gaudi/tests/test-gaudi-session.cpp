@@ -116,7 +116,31 @@ TEST(QidFormula, MatchesPinnedUapiValues) {
     EXPECT_EQ(gaudi2_pdma_qid(1), 4u);
 }
 
+// scoped env override: the envelope (sched-ARC) transports are opt-in now —
+// the production default is the direct-CS path (h3-oracle-notes §24)
+struct env_guard {
+    const char * name;
+    std::string  old;
+    bool         had = false;
+    env_guard(const char * n, const char * v) : name(n) {
+        const char * p = getenv(n);
+        had = p != nullptr;
+        if (had) {
+            old = p;
+        }
+        setenv(n, v, 1);
+    }
+    ~env_guard() {
+        if (had) {
+            setenv(name, old.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+};
+
 TEST_F(SessionTest, UserCbSubmitAndCopyRoundTrip) {
+    env_guard       env("GAUDI_SUBMIT", "sched");
     hlthunk_session s;
     ASSERT_TRUE(s.attach(SessionTest::fd));
 
@@ -155,6 +179,7 @@ TEST_F(SessionTest, UserCbSubmitAndCopyRoundTrip) {
 }
 
 TEST_F(SessionTest, AllocCbSubmitsJournaledPayload) {
+    env_guard       env("GAUDI_SUBMIT", "sched");
     hlthunk_session s;
     ASSERT_TRUE(s.attach(SessionTest::fd));
 
@@ -225,6 +250,7 @@ TEST_F(SessionTest, LegacyTransportSubmitsDirectChunks) {
 }
 
 TEST_F(SessionTest, SchedArcEntersDebugMode) {
+    env_guard       env("GAUDI_SUBMIT", "sched");
     hlthunk_session s;
     ASSERT_TRUE(s.attach(SessionTest::fd));
 

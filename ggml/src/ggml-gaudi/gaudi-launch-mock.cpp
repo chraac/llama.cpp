@@ -46,8 +46,9 @@ class mock_launcher : public launcher {
     std::vector<gaudi_launch_desc> records_;
     bool                           compute_ = false;
 
-    // ADD: 2 inputs, 1 output, all element_size == 4, index_space[0] = total
-    // elements. Semantics: out[i] = a[i] + b[i].
+    // ADD: 2 inputs, 1 output, all element_size == 4, flattened 1-D, and
+    // index_space[0] = ceil(elements / 64) work items. Semantics:
+    // out[i] = a[i] + b[i].
     int compute_add_f32(const gaudi_launch_desc & d) {
         if (d.n_inputs != 2 || d.n_outputs != 1 || d.index_space[0] == 0) {
             GGML_LOG_ERROR("gaudi-mock: ggml_add_f32: bad descriptor geometry\n");
@@ -63,7 +64,9 @@ class mock_launcher : public launcher {
             return -1;
         }
 
-        const uint32_t n  = d.index_space[0];
+        // index_space is now in 64-lane work items; the flattened output
+        // descriptor carries the element count
+        const uint32_t n  = o.dims[0];
         const float *  pa = (const float *) a.device_addr;
         const float *  pb = (const float *) b.device_addr;
         float *        po = (float *) o.device_addr;
@@ -112,7 +115,7 @@ class mock_launcher : public launcher {
 
 }  // namespace
 
-launcher * create_launcher(launch_mode mode) {
+launcher * create_launcher(launch_mode mode, int fd) {
     // $GGML_GAUDI_LAUNCH dispatch (design-notes §8)
     launch_mode m = mode;
     if (m == launch_mode::AUTO) {
@@ -124,7 +127,7 @@ launcher * create_launcher(launch_mode mode) {
 
 #if defined(__GNUC__) || defined(__clang__)
     if (m == launch_mode::HLTHUNK) {
-        if (launcher * l = create_hlthunk_launcher()) {
+        if (launcher * l = create_hlthunk_launcher(fd)) {
             return l;
         }
         GGML_LOG_WARN("gaudi-launch: hlthunk launcher unavailable — falling back to mock\n");

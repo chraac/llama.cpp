@@ -78,12 +78,16 @@ enum class launch_mode {
 // AUTO resolves the env var ("mock" | "hlthunk"); HLTHUNK builds the real
 // loader (H3 A6) and falls back to the mock when no usable device exists.
 // The caller owns the returned launcher.
-launcher * create_launcher(launch_mode mode = launch_mode::AUTO);
+// `fd` (optional): the device fd the backend already owns. The driver allows a
+// single hlthunk_open per device per process, so the launcher must share it
+// via gaudi_session_for_fd instead of opening its own (two-opens test: fd1 ok,
+// fd2 = -1 on this driver). -1 keeps the standalone behaviour (tests, rungs).
+launcher * create_launcher(launch_mode mode = launch_mode::AUTO, int fd = -1);
 
 // real hlthunk loader impl (gaudi-launch-hlthunk.cpp, GNU/Clang only) —
 // opens its own device fd + session, uploads kernel ELFs, submits the §6.4
 // launch CB per op. Returns nullptr when no usable device: callers fall back
 // to the mock launcher.
-launcher * create_hlthunk_launcher();
+launcher * create_hlthunk_launcher(int fd = -1);
 
 }  // namespace ggml::gaudi

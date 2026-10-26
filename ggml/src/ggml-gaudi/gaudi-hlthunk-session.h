@@ -117,6 +117,12 @@ class hlthunk_session {
     bool copy_h2d(uint64_t dst_va, const void * src, size_t size);
     bool copy_d2h(void * dst, uint64_t src_va, size_t size);
 
+    // direct-CS variants: always the legacy user-CB + hlthunk_wait_for_cs path,
+    // independent of GAUDI_SUBMIT. The TPC launch path stages its CB with these
+    // (device-memory CBs are the only form that works on this driver).
+    bool copy_h2d_direct(uint64_t dst_va, const void * src, size_t size);
+    bool copy_d2h_direct(void * dst, uint64_t src_va, size_t size);
+
     static constexpr uint64_t default_timeout_us = 5ull * 1000 * 1000;
 
   private:

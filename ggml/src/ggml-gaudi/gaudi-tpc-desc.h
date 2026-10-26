@@ -133,19 +133,39 @@ inline uint32_t element_size_type(uint32_t bytes) {
     }
 }
 
-// 1-D tensor, the shape our elementwise kernels use: dim0 = elements,
-// stride 1, FCD-first. `config` matches the captured 1-D test-core records
-// (e.g. 0x00000102 for f32: elem type 2, valid mask 0x01, last dim 0).
-inline tensor_desc make_tensor_1d(uint64_t addr, uint64_t elements, uint32_t element_bytes,
-                                  uint32_t padding = 0) {
+// N-D tensor descriptor. dims are FCD-first with trailing zeros (the ggml
+// operand convention); strides are in elements. `config` packs the element
+// size type, the valid-dim mask and the last valid dim — e.g. 1-D f32 is
+// 0x00000102, matching the captured test-core records.
+inline tensor_desc make_tensor(uint64_t addr, const uint32_t dims[5], uint32_t element_bytes,
+                               uint32_t padding = 0) {
     tensor_desc t = {};
     t.base_addr_lo  = (uint32_t) (addr & 0xFFFFFFFFu);
     t.base_addr_hi  = (uint32_t) (addr >> 32);
     t.padding_value = padding;
-    t.config        = element_size_type(element_bytes) | (0x01u << 8) | (0u << 16);
-    t.dim[0][0] = (uint32_t) elements;
-    t.dim[0][1] = 1;
+
+    uint32_t mask = 0;
+    uint32_t last = 0;
+    uint32_t stride = 1;
+    for (uint32_t i = 0; i < 5; i++) {
+        if (dims[i] == 0) {
+            break;
+        }
+        t.dim[i][0] = dims[i];
+        t.dim[i][1] = stride;
+        stride *= dims[i];
+        mask |= 1u << i;
+        last = i;
+    }
+    t.config = element_size_type(element_bytes) | (mask << 8) | (last << 16);
     return t;
+}
+
+// 1-D short form (elementwise kernels)
+inline tensor_desc make_tensor_1d(uint64_t addr, uint64_t elements, uint32_t element_bytes,
+                                  uint32_t padding = 0) {
+    const uint32_t dims[5] = { (uint32_t) elements, 0, 0, 0, 0 };
+    return make_tensor(addr, dims, element_bytes, padding);
 }
 
 // kernel_config: small_vlm:1 | aso_evict_l0:1 | num_valid_srfs:6 |
@@ -180,8 +200,13 @@ inline uint32_t default_kernel_config(uint32_t num_srfs) {
 //
 // The barrier bits copy the capture: plain writes carry no barriers, tpc_cmd
 // carries an engine barrier (its write must retire before execute).
+// `exec_eng_barrier` puts an engine barrier on the execute write: the QMAN then
+// does not retire the packet (and therefore the CS) until the TPC's queue is
+// empty. That is what makes `hlthunk_wait_for_cs` a real completion for a TPC
+// launch (card A/B: without it a large kernel is still running at CS time).
 inline void build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,
-                          const uint64_t lut[4] = nullptr, uint32_t pulses = 0) {
+                          const uint64_t lut[4] = nullptr, uint32_t pulses = 0,
+                          bool exec_eng_barrier = false) {
     b.wreg32(icache_base_hi, (uint32_t) (kernel_va >> 32), cb::barrier::none);
     if (lut != nullptr) {
         b.wreg32(lut_func256_lo, (uint32_t) lut[3], cb::barrier::none);
@@ -201,7 +226,7 @@ inline void build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_
         b.wreg32(tpc_block_base + 0xE0, 1, cb::barrier::none);
     }
     b.wreg32(tpc_cmd, 0x1F, cb::barrier::eng);
-    b.wreg32(tpc_execute, 1, cb::barrier::none);
+    b.wreg32(tpc_execute, 1, exec_eng_barrier ? cb::barrier::eng : cb::barrier::none);
 }
 
 } // namespace ggml::gaudi::tpc

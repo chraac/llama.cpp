@@ -29,6 +29,7 @@
 #include "gaudi-scal-stream.h"
 #include "gaudi-sched-arc.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -47,7 +48,14 @@ submit_transport gaudi_submit_transport_from_env() {
     if (t != nullptr && strcmp(t, "stream") == 0) {
         return submit_transport::stream;  // rung-1 v3: scal ccb ring
     }
-    return submit_transport::sched_arc;  // rung-1 v2 default
+    if (t != nullptr && strcmp(t, "sched") == 0) {
+        return submit_transport::sched_arc;  // rung-1 v2 envelope
+    }
+    // Default: the direct-CS path. Both envelope transports need scal/ZMQ
+    // firmware on the device; the production card runs without it, and on a
+    // fresh device the completion DB's init CB never completes (h3-oracle-notes
+    // §24). GAUDI_SUBMIT=sched|stream still selects the envelope explicitly.
+    return submit_transport::legacy;
 }
 
 hlthunk_session::~hlthunk_session() {
@@ -175,6 +183,7 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
     if (!ok() || cb_va == 0 || cb_size == 0) {
         return 0;
     }
+    last_was_sched_ = false;  // wait() must use hlthunk_wait_for_cs for this CS
     hl_cs_chunk chunk{};
     chunk.cb_handle      = cb_va;  // a device VA (SRAM/DRAM CB), not a kernel handle
     chunk.queue_index    = qid;
@@ -300,11 +309,13 @@ bool hlthunk_session::lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t si
         return false;
     }
 
-    // one LIN_DMA packet (+ trailing fence) on the copy qid, submitted from a
-    // scratch user CB (a pooled CB is a later optimization)
+    // One LIN_DMA packet on the copy qid, submitted from a scratch user CB.
+    // No fence and no barriers: on a device whose QMAN fence counters were never
+    // initialised (no scal/FW init) the fence never retires, the CS aborts with
+    // status 1, and every later device_memory_alloc fails. The bring-up copies
+    // (§24) have always used this bare form; the copy path now matches.
     cb::builder b;
-    b.lin_dma(src_va, dst_va, size, cb::barrier::eng);
-    b.fence(0, 1, 1);
+    b.lin_dma(src_va, dst_va, size, cb::barrier::none);
 
     cb_buffer scratch;
     if (!alloc_cb(scratch, b.bytes().size())) {
@@ -313,7 +324,12 @@ bool hlthunk_session::lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t si
     memcpy(scratch.host, b.bytes().data(), b.bytes().size());
 
     const uint64_t seq = submit(scratch, (uint32_t) b.bytes().size(), copy_qid_);
-    const bool     okw = wait(seq, default_timeout_us);
+    uint32_t       cst = 0;
+    const bool     okw = wait(seq, default_timeout_us, &cst);
+    if (!okw || cst != GAUDI_HL_WAIT_CS_STATUS_COMPLETED) {
+        fprintf(stderr, "ggml-gaudi: LIN_DMA copy failed (seq %llu, status %u)%c",
+                (unsigned long long) seq, cst, 10);
+    }
     free_cb(scratch);
     return seq != 0 && okw;
 }
@@ -340,6 +356,64 @@ bool hlthunk_session::copy_d2h(void * dst, uint64_t src_va, size_t size) {
         return false;
     }
     const bool ok = lin_dma_copy(src_va, dst_map, (uint32_t) size);
+    hlthunk_memory_unmap(fd_, dst_map);
+    return ok;
+}
+
+// one LIN_DMA on the copy qid, submitted as a host-mapped user CB and waited
+// with the raw CS (no completion DB, no transport selection)
+static bool lin_dma_once(int fd, hlthunk_session & s, uint64_t src_va, uint64_t dst_va, uint32_t size) {
+    cb::builder b;
+    b.lin_dma(src_va, dst_va, size, cb::barrier::none);
+    b.align_to(64);
+
+    hlthunk_session::cb_buffer scratch;
+    if (!s.alloc_cb(scratch, b.bytes().size())) {
+        return false;
+    }
+    memcpy(scratch.host, b.bytes().data(), b.bytes().size());
+
+    hl_cs_chunk chunk{};
+    chunk.cb_handle      = scratch.device_va;
+    chunk.queue_index    = s.copy_qid();
+    chunk.cb_size        = (uint32_t) b.bytes().size();
+    chunk.cs_chunk_flags = GAUDI_HL_CS_CHUNK_FLAGS_USER_ALLOC_CB;
+    hlthunk_cs_in  in{};
+    hlthunk_cs_out out{};
+    in.chunks_execute     = &chunk;
+    in.num_chunks_execute = 1;
+    bool ok = hlthunk_command_submission(fd, &in, &out) == 0 && out.seq != 0;
+    if (ok) {
+        uint32_t st = 0;
+        ok = hlthunk_wait_for_cs(fd, out.seq, hlthunk_session::default_timeout_us, &st) == 0 &&
+             st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
+    }
+    s.free_cb(scratch);
+    return ok;
+}
+
+bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t size) {
+    if (!ok() || size == 0) {
+        return false;
+    }
+    const uint64_t src_va = hlthunk_host_memory_map(fd_, const_cast<void *>(src), 0, size);
+    if (src_va == 0) {
+        return false;
+    }
+    const bool ok = lin_dma_once(fd_, *this, src_va, dst_va, (uint32_t) size);
+    hlthunk_memory_unmap(fd_, src_va);
+    return ok;
+}
+
+bool hlthunk_session::copy_d2h_direct(void * dst, uint64_t src_va, size_t size) {
+    if (!ok() || size == 0) {
+        return false;
+    }
+    const uint64_t dst_map = hlthunk_host_memory_map(fd_, dst, 0, size);
+    if (dst_map == 0) {
+        return false;
+    }
+    const bool ok = lin_dma_once(fd_, *this, src_va, dst_map, (uint32_t) size);
     hlthunk_memory_unmap(fd_, dst_map);
     return ok;
 }

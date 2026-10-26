@@ -112,7 +112,7 @@ TEST_F(HlthunkLauncherTest, LaunchSequenceJournaledAndUploadHappensOnce) {
     // operand VAs from the stub pool, like the backend's device buffers
     gaudi_launch_desc d = {};
     d.kernel_name        = "ggml_add_f32";
-    d.index_space[0]     = 4096;
+    d.index_space[0]     = 64;  // 4096 elements / 64 lanes per work item
     d.n_inputs           = 2;
     d.n_outputs          = 1;
     for (int i = 0; i < 3; i++) {
@@ -139,35 +139,34 @@ TEST_F(HlthunkLauncherTest, LaunchSequenceJournaledAndUploadHappensOnce) {
     fclose(f);
     ASSERT_TRUE(load_tpc_elf(buf.data(), buf.size(), probe, err)) << err;
 
-    // journal: exactly one kernel-upload LIN_DMA of the .text size, two
-    // launch CBs each carrying 3 (WREG_BULK, WREG_32) TCL pairs + CP_DMA +
-    // the SOB completion tail — all riding the sched-ARC envelope (default
-    // transport) — plus one completion-DB init CB (CQ config MSG_LONGs)
-    uint32_t uploads = 0, launches = 0, inits = 0;
+    // Journal (§24 contract): one kernel-.text upload; per launch one LIN_DMA
+    // CB that stages the TPC program into SRAM and one SRAM CB carrying the
+    // five descriptor packets (4 WREG_32 + 1 WREG_BULK + the final execute
+    // WREG_32). TPC launches use the direct-CS form, not the sched-ARC
+    // envelope, and there is no completion-DB init.
+    uint32_t uploads = 0, launches = 0, copies = 0;
     for (uint32_t i = 0; i < journal.count(); i++) {
         const ggml_gaudi_stub_journal_entry * e = journal.get(i);
         ASSERT_NE(e, nullptr);
-        if (e->opcodes[0] == PACKET_LIN_DMA && e->lin_dma_size == probe.tpc_binary_size) {
-            uploads++;
-        } else if (count_opcodes(e, PACKET_CP_DMA) == 0) {
-            // completion-DB init CB: MSG_LONG CQ-config block first
-            EXPECT_EQ(e->sched_arc, 1u);
-            EXPECT_GE(count_opcodes(e, PACKET_MSG_LONG), 7u);
-            inits++;
-        } else {
-            EXPECT_EQ(e->sched_arc, 1u) << "default transport rides the envelope";
-            EXPECT_EQ(e->arc_cpu_id, 6u) << "launch CB must target the TPC engine ARC";
-            EXPECT_EQ(e->arc_eng_group, 1u);
-            EXPECT_EQ(count_opcodes(e, PACKET_WREG_BULK), 3u);
-            EXPECT_EQ(count_opcodes(e, PACKET_WREG_32), 3u);
-            EXPECT_GE(count_opcodes(e, PACKET_CP_DMA), 1u);
-            EXPECT_GE(count_opcodes(e, PACKET_MSG_SHORT), 1u);
+        if (count_opcodes(e, PACKET_WREG_BULK) == 1) {
+            EXPECT_EQ(e->sched_arc, 0u) << "TPC launches use the direct-CS form";
+            EXPECT_EQ(count_opcodes(e, PACKET_WREG_32), 5u)
+                << "icache hi/lo, qm_tensor_0, tpc_cmd, tpc_execute";
+            EXPECT_EQ(count_opcodes(e, PACKET_CP_DMA), 0u);
             launches++;
+        } else if (count_opcodes(e, PACKET_LIN_DMA) == 1) {
+            if (e->lin_dma_size == probe.tpc_binary_size) {
+                uploads++;
+            } else {
+                copies++;  // launch-CB staging copy
+            }
+        } else {
+            ADD_FAILURE() << "unexpected CB in the launch path";
         }
     }
     EXPECT_EQ(uploads, 1u) << "kernel ELF must upload once across launches";
     EXPECT_EQ(launches, 2u);
-    EXPECT_EQ(inits, 1u);
+    EXPECT_EQ(copies, 2u) << "one CB staging copy per launch";
 }
 
 TEST_F(HlthunkLauncherTest, UnknownKernelFailsCleanly) {

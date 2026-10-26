@@ -429,7 +429,7 @@ struct ggml_backend_gaudi_context {
 
     explicit ggml_backend_gaudi_context(int32_t device) :
         device(device),
-        launcher(ggml::gaudi::create_launcher()),
+        launcher(ggml::gaudi::create_launcher(ggml::gaudi::launch_mode::AUTO, ggml_gaudi_device_fd(device))),
         backend(ggml_backend{ /* .guid      = */ ggml_backend_gaudi_guid(),
                               /* .interface = */ iface,
                               /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device),

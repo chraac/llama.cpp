@@ -45,19 +45,30 @@ static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view(const ggml_tensor * t) {
     return v;
 }
 
+// Elementwise kernels index their operands as flat 1-D arrays: the glue's
+// index space is dim0 = ceil(N/64) work items of 64 lanes, and the tensor
+// descriptors the device gets must use the same flattened extent.
+static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view_flat(const ggml_tensor * t) {
+    ggml::gaudi::gaudi_tensor_view v = gaudi_tensor_view(t);
+    const uint64_t                 n = (uint64_t) ggml_nelements(t);
+    memset(v.dims, 0, sizeof(v.dims));
+    v.dims[0] = (uint32_t) n;
+    return v;
+}
+
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ADD:
             {
-                // elementwise: one instance per output element, 1-D index space
-                // (design-notes §4: "ADD: 1-D index space over total elements")
+                // elementwise: 1-D index space, one work item per 64-lane
+                // vector (matches the kernel + the glue's index-space geometry)
                 ggml::gaudi::gaudi_launch_desc d = {};
 
                 d.kernel_name    = "ggml_add_f32";
-                d.index_space[0] = (uint32_t) ggml_nelements(dst);
-                d.tensors[0]     = gaudi_tensor_view(dst->src[0]);
-                d.tensors[1]     = gaudi_tensor_view(dst->src[1]);
-                d.tensors[2]     = gaudi_tensor_view(dst);
+                d.index_space[0] = (uint32_t) ((ggml_nelements(dst) + 63) / 64);
+                d.tensors[0]     = gaudi_tensor_view_flat(dst->src[0]);
+                d.tensors[1]     = gaudi_tensor_view_flat(dst->src[1]);
+                d.tensors[2]     = gaudi_tensor_view_flat(dst);
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
 
