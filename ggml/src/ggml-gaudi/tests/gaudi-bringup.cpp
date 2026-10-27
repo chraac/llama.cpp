@@ -2013,7 +2013,8 @@ int rung_q8_perf() {
         const uint32_t blk   = r / 256, loc = r % 256;
         const uint32_t row   = blk * 256 + (loc >> 1) + 128 * (loc & 1);
         for (uint32_t kk = 0; kk < k; kk++) {
-            wq[(size_t) r * k + kk] = (int8_t) ((row * 3 + kk * 5) & 0x7f);
+            // the kernel reads the weight plane as flat bytes: k*N + row
+            wq[(size_t) kk * n + r] = (int8_t) ((row * 3 + kk * 5) & 0x7f);
         }
     }
     if (!(s.copy_h2d_direct(xq_va, xq.data(), xq_bytes) &&
