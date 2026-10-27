@@ -29,6 +29,7 @@
 #include "gaudi-scal-stream.h"
 #include "gaudi-sched-arc.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -199,6 +200,42 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
     in.num_chunks_execute = 1;
 
     if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+        return 0;
+    }
+    return out.seq;
+}
+
+uint64_t hlthunk_session::submit_at_group(const cb_at * cbs, uint32_t n) {
+    if (!ok() || cbs == nullptr || n == 0 || n > max_cs_chunks) {
+        return 0;
+    }
+    // direct-CS only: the sched-ARC envelope and the scal ccb ring each
+    // dispatch a single engine group, so a multi-qid group cannot ride them
+    if (gaudi_submit_transport_from_env() != submit_transport::legacy) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (cbs[i].cb_va == 0 || cbs[i].cb_size == 0) {
+            return 0;
+        }
+    }
+    last_was_sched_ = false;  // wait() must use hlthunk_wait_for_cs for this CS
+
+    std::vector<hl_cs_chunk> chunks(n);
+    for (uint32_t i = 0; i < n; i++) {
+        chunks[i].cb_handle      = cbs[i].cb_va;  // device VA, like submit_at
+        chunks[i].queue_index    = cbs[i].qid;
+        chunks[i].cb_size        = cbs[i].cb_size;
+        chunks[i].cs_chunk_flags = GAUDI_HL_CS_CHUNK_FLAGS_USER_ALLOC_CB;
+    }
+
+    hlthunk_cs_in  in{};
+    hlthunk_cs_out out{};
+    in.chunks_execute     = chunks.data();
+    in.num_chunks_execute = n;
+    if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+        fprintf(stderr, "ggml-gaudi: submit_at_group: ioctl failed for %u chunks: %s\n", n,
+                strerror(errno));
         return 0;
     }
     return out.seq;

@@ -77,6 +77,20 @@ static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view_flat(const ggml_tensor *
     return v;
 }
 
+// GEMV dispatch names: gemv_f32 is one output row per work item; the block
+// variants (H4 Phase 2 / K1) give each work item R rows so R accumulator
+// chains cover the latency-bound single-stream load path. String literals on
+// purpose — the mock keeps the pointer in its records.
+static const char * gemv_kernel_name(uint32_t rows) {
+    switch (rows) {
+        case 2:  return "ggml_gemv_f32_r2";
+        case 4:  return "ggml_gemv_f32_r4";
+        case 8:  return "ggml_gemv_f32_r8";
+        case 16: return "ggml_gemv_f32_r16";
+        default: return "ggml_gemv_f32";
+    }
+}
+
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ADD:
@@ -97,19 +111,36 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
             }
         case GGML_OP_MUL_MAT:
             {
-                // GEMV: one work item per output row, K inside the row
-                // (kernels/gemv_f32_gaudi2.c — index space dim0 = N rows).
-                // Tensor order matches the kernel signature:
-                // (activation, weight, output).
+                // GEMV: one work item per output row (gemv_f32), or R rows
+                // per work item in the block form (H4 Phase 2 / K1) —
+                // GGML_GAUDI_TPC_ROWS picks R (default 1). The launcher's
+                // tid slicing is opaque work-item counts, so partitioning
+                // needs no change. Tensor order matches the kernel
+                // signature: (activation, weight, output).
                 const ggml_tensor * w = dst->src[0];  // {K, N}, FCD-first
                 const ggml_tensor * x = dst->src[1];  // {K, 1}
 
+                uint32_t rows = 1;
+                if (const char * v = getenv("GGML_GAUDI_TPC_ROWS"); v != nullptr && v[0] != '\0') {
+                    const uint32_t r = (uint32_t) strtoul(v, nullptr, 0);
+                    if (r == 2 || r == 4 || r == 8 || r == 16) {
+                        rows = r;
+                    }
+                }
+                const uint32_t n = (uint32_t) w->ne[1];
+
                 ggml::gaudi::gaudi_launch_desc d = {};
 
-                d.kernel_name    = "ggml_gemv_f32";
-                d.index_space[0] = (uint32_t) w->ne[1];
+                d.kernel_name    = gemv_kernel_name(rows);
+                d.index_space[0] = (n + rows - 1) / rows;
                 d.tensors[0]     = gaudi_tensor_view(x);
                 d.tensors[1]     = gaudi_tensor_view(w);
+                if (rows > 1) {
+                    // the block kernel reads N from the weight descriptor to
+                    // bound its tail rows: keep dim1 declared even when N == 1
+                    // (the backend otherwise trims a {K,1} weight to 1-D)
+                    d.tensors[1].dims[1] = n;
+                }
                 d.tensors[2]     = gaudi_tensor_view(dst);
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;

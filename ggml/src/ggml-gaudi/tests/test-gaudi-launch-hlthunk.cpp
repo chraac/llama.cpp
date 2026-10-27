@@ -222,4 +222,52 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchUsesOneCbPerTpc) {
     unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
+// H4 Phase 1 (S1/S3): a partitioned launch is ONE CS — both TPC chunks share
+// a seq with chunk_count 2 — and ONE staging LIN_DMA covers both slots (the
+// old form paid one PDMA CS per partition).
+TEST_F(HlthunkLauncherTest, PartitionedLaunchIsOneCsOneStagingCopy) {
+    setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    gaudi_launch_desc d = {};
+    d.kernel_name        = "ggml_add_f32";
+    d.index_space[0]     = 8;  // 8 work items -> 2 partitions of 4
+    d.n_inputs           = 2;
+    d.n_outputs          = 1;
+    for (int i = 0; i < 3; i++) {
+        d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+        d.tensors[i].dims[0]      = 512;
+        d.tensors[i].element_size = 4;
+    }
+
+    ASSERT_EQ(l->launch(d), 0);
+
+    uint32_t launches = 0, group_stage = 0, other_lin = 0;
+    uint64_t seqs[2]  = { 0, 0 };
+    for (uint32_t i = 0; i < journal.count(); i++) {
+        const ggml_gaudi_stub_journal_entry * e = journal.get(i);
+        ASSERT_NE(e, nullptr);
+        if (count_opcodes(e, PACKET_WREG_BULK) == 1) {
+            ASSERT_LT(launches, 2u);
+            seqs[launches] = e->seq;
+            EXPECT_EQ(e->chunk_count, 2u) << "both partitions ride one CS";
+            launches++;
+        } else if (count_opcodes(e, PACKET_LIN_DMA) == 1) {
+            if (e->lin_dma_size == 2u * 0x2000u) {
+                group_stage++;  // one copy for both SRAM slots (S3)
+            } else {
+                other_lin++;    // the kernel-.text upload
+            }
+        } else {
+            ADD_FAILURE() << "unexpected CB in the launch path";
+        }
+    }
+    EXPECT_EQ(launches, 2u);
+    EXPECT_EQ(seqs[0], seqs[1]) << "S1: the partitions are chunks of one CS";
+    EXPECT_EQ(group_stage, 1u) << "S3: one staging copy for all partitions";
+    EXPECT_EQ(other_lin, 1u) << "kernel ELF still uploads once";
+    unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
 } // namespace

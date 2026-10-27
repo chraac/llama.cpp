@@ -14,4 +14,13 @@ extern unsigned char _binary___gemv_f32_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f32_gaudi2_o_end[];
 extern unsigned char _binary___gemv_bf16_gaudi2_o_start[];
 extern unsigned char _binary___gemv_bf16_gaudi2_o_end[];
+// H4 Phase 2 (K1): block GEMV variants (one source, -DGEMV_BLOCK_R)
+extern unsigned char _binary___gemv_f32_r2_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f32_r2_gaudi2_o_end[];
+extern unsigned char _binary___gemv_f32_r4_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f32_r4_gaudi2_o_end[];
+extern unsigned char _binary___gemv_f32_r8_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f32_r8_gaudi2_o_end[];
+extern unsigned char _binary___gemv_f32_r16_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f32_r16_gaudi2_o_end[];
 }

@@ -36,6 +36,8 @@ struct ggml_gaudi_stub_journal_entry {
     uint32_t qid;
     uint32_t cb_size;
     uint32_t num_packets; // valid entries in opcodes[]
+    uint16_t chunk_index; // position of this CB inside its CS (0 for single)
+    uint16_t chunk_count; // execute chunks of the CS this CB belongs to
     uint8_t  opcodes[GGML_GAUDI_STUB_JOURNAL_MAX_PACKETS];
     // interpreted LIN_DMA (Tier-2): the last one in this CB, ~0 when none
     uint64_t lin_dma_src;

@@ -34,6 +34,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -118,8 +119,15 @@ stub_journal_api     ShimCsTest::journal = {};
 
 TEST_F(ShimCsTest, StructLayoutPinnedToUapi) {
     // compile-time static_asserts live in gaudi-hlthunk-shim.h; mirror the
-    // pinned widths here so a failure names the struct
-    EXPECT_EQ(sizeof(hl_cs_chunk), 24u);
+    // pinned widths here so a failure names the struct. hl_cs_chunk is the
+    // full 64-B UAPI object (union + pad[10]): the kernel parses chunk
+    // arrays at this stride, and a short struct desyncs every chunk after
+    // the first (card: "Queue index <garbage> is invalid", 2026-10-27).
+    EXPECT_EQ(sizeof(hl_cs_chunk), 64u);
+    EXPECT_EQ(offsetof(hl_cs_chunk, cb_handle), 0u);
+    EXPECT_EQ(offsetof(hl_cs_chunk, queue_index), 8u);
+    EXPECT_EQ(offsetof(hl_cs_chunk, cb_size), 12u);
+    EXPECT_EQ(offsetof(hl_cs_chunk, cs_chunk_flags), 16u);
     EXPECT_EQ(sizeof(hlthunk_cs_in), 32u);
     EXPECT_EQ(sizeof(hlthunk_cs_out), 16u);
     EXPECT_EQ(GAUDI_HL_WAIT_CS_STATUS_COMPLETED, 0);

@@ -25,12 +25,20 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___add_f32_gaudi2_o_start,    _binary___add_f32_gaudi2_o_end},
     {_binary___gemv_f32_gaudi2_o_start,   _binary___gemv_f32_gaudi2_o_end},
     {_binary___gemv_bf16_gaudi2_o_start,  _binary___gemv_bf16_gaudi2_o_end},
+    {_binary___gemv_f32_r2_gaudi2_o_start,  _binary___gemv_f32_r2_gaudi2_o_end},
+    {_binary___gemv_f32_r4_gaudi2_o_start,  _binary___gemv_f32_r4_gaudi2_o_end},
+    {_binary___gemv_f32_r8_gaudi2_o_start,  _binary___gemv_f32_r8_gaudi2_o_end},
+    {_binary___gemv_f32_r16_gaudi2_o_start, _binary___gemv_f32_r16_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
     "ggml_add_f32_gaudi2",
     "ggml_gemv_f32_gaudi2",
     "ggml_gemv_bf16_gaudi2",
+    "ggml_gemv_f32_r2_gaudi2",
+    "ggml_gemv_f32_r4_gaudi2",
+    "ggml_gemv_f32_r8_gaudi2",
+    "ggml_gemv_f32_r16_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -159,6 +167,55 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
     return copy_elf(blobs[kernel], out_defs);
 }
 
+// H4 Phase 2 (K1): block GEMV — one work point owns R consecutive output
+// rows [i*R, i*R + R - 1]; same math as gemv otherwise.
+tpc_lib_api::GlueCodeReturn instantiate_gemv_block(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                   tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                   uint32_t kernel, uint32_t r) {
+    using namespace tpc_lib_api;
+    if (!validate_2in_1out(in_defs, DATA_F32, DATA_F32, DATA_F32)) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t k = in_defs->inputTensors[1].geometry.maxSizes[0];  // weight dim0
+    const uint64_t n = in_defs->inputTensors[1].geometry.maxSizes[1];  // weight dim1 = rows
+
+    if (in_defs->inputTensors[0].geometry.maxSizes[0] != k ||
+        in_defs->inputTensors[0].geometry.maxSizes[1] != 1 ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != n ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank    = 5;
+    out_defs->indexSpaceGeometry[0] = (n + r - 1) / r;  // one work point per R-row block
+    for (int d = 1; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // activation {K,1}: whole K per work point (constant range)
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, k);
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
+
+    // weight {K,N}: whole K; rows [i*R, i*R + R - 1] selected by index
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, k);
+    out_defs->inputTensorAccessPattern[1].mapping[1].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[1].a             = r;
+    out_defs->inputTensorAccessPattern[1].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[1].end_b         = r - 1;
+
+    // output {N,1}: R consecutive elements per work point
+    out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = r;
+    out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = r - 1;
+
+    return copy_elf(blobs[kernel], out_defs);
+}
+
 }  // namespace
 
 }  // namespace ggml::gaudi::glue
@@ -206,6 +263,14 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16:
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R2:
+                    return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 2);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R4:
+                    return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 4);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R8:
+                    return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 8);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R16:
+                    return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 16);
             }
         }
     }

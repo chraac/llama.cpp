@@ -88,6 +88,7 @@ run_device.sh --host <user@host> -- ./gaudi-bringup fw_load       # §H4 M2: loa
 run_device.sh --host <user@host> -- ./gaudi-bringup fw_hbm        # §H4 M3a: HBM slots
 run_device.sh --host <user@host> -- ./gaudi-bringup fw_sm_config  # §H4 M4/1: SM env, actively verified
 run_device.sh --host <user@host> -- ./gaudi-bringup fw_bringup    # §H4 M4/2: the whole init (GAUDI_FW_STEPS)
+run_device.sh --host <user@host> -- ./gaudi-bringup gemv_perf     # H4 perf: median us/run + GB/s + GFLOPS
 run_device.sh --host <user@host> --env GGML_GAUDI_LAUNCH=hlthunk  # B6: exit criteria
 ```
 

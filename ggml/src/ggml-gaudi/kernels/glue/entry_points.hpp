@@ -20,7 +20,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_ADD_F32    = 0,
     GGML_GAUDI2_KERNEL_GEMV_F32   = 1,
     GGML_GAUDI2_KERNEL_GEMV_BF16  = 2,
-    GGML_GAUDI2_KERNEL_COUNT      = 3,
+    // H4 Phase 2 (K1): block GEMV, R rows per work item
+    GGML_GAUDI2_KERNEL_GEMV_F32_R2  = 3,
+    GGML_GAUDI2_KERNEL_GEMV_F32_R4  = 4,
+    GGML_GAUDI2_KERNEL_GEMV_F32_R8  = 5,
+    GGML_GAUDI2_KERNEL_GEMV_F32_R16 = 6,
+    GGML_GAUDI2_KERNEL_COUNT      = 7,
 };
 
 }  // namespace ggml::gaudi::glue

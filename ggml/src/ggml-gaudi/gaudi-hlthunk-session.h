@@ -109,6 +109,19 @@ class hlthunk_session {
     // the one that completes where host-mapped user CBs do not.
     uint64_t submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t qid);
 
+    // one CS with n execute chunks, each a device-resident CB on its own
+    // queue (H4 Phase 1 / S1): the HCK test core's multi-TPC form — the §23
+    // capture is one CS with 16 chunks on dcore0/1/2 TPC qids. One seq
+    // covers the whole group; pair with wait(). Direct-CS only: refuses
+    // unless the transport is legacy (the envelope/ccb routes serve a single
+    // engine group).
+    struct cb_at {
+        uint64_t cb_va;
+        uint32_t cb_size;
+        uint32_t qid;
+    };
+    uint64_t submit_at_group(const cb_at * cbs, uint32_t n);
+
     // completion DB diagnostics (sched-ARC path)
     const completion_db & completion() const { return comp_; }
 
@@ -124,6 +137,10 @@ class hlthunk_session {
     bool copy_d2h_direct(void * dst, uint64_t src_va, size_t size);
 
     static constexpr uint64_t default_timeout_us = 5ull * 1000 * 1000;
+
+    // per-CS execute-chunk cap (the KMD's job limit at this driver pin; the
+    // §23 capture used 16 — confirm against /usr/src/habanalabs-*/hl_cs.c)
+    static constexpr uint32_t max_cs_chunks = 32;
 
   private:
     uint64_t submit_legacy(const cb_buffer & cb, uint32_t payload_bytes, uint32_t qid);

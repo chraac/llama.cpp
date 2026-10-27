@@ -130,7 +130,10 @@ class mock_launcher : public launcher {
             return compute_add_f32(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_f32") == 0) {
+        // block-GEMV variants (H4 Phase 2): same CPU math — the blocking is
+        // a device-side work-distribution choice, not a semantic one
+        if (strcmp(d.kernel_name, "ggml_gemv_f32") == 0 ||
+            strncmp(d.kernel_name, "ggml_gemv_f32_r", 15) == 0) {
             return compute_gemv_f32(d);
         }
 

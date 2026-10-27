@@ -58,6 +58,40 @@ foreach(k add_f32 gemv_f32 gemv_bf16)
     endif()
 endforeach()
 
+# H4 Phase 2 (K1): block GEMV — one source compiled once per R (compile-time
+# R fully unrolls the accumulator chains). Output names gemv_f32_r${r}_gaudi2.o
+# so dispatch ("ggml_gemv_f32_r4") resolves through the loader's naming rule.
+foreach(r 2 4 8 16)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DGEMV_BLOCK_R=${r}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_block_f32_gaudi2.c -o ./gemv_f32_r${r}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_block_f32_gaudi2.c
+        VERBATIM)
+    if (TPC_OBJDUMP)
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.tpcasm
+            COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                    --mcpu=gaudi2 ./gemv_f32_r${r}_gaudi2.o > ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.tpcasm
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o
+            VERBATIM)
+        set(BLOCK_R_ASM ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.tpcasm)
+    else()
+        set(BLOCK_R_ASM)
+    endif()
+    add_custom_target(gemv_f32_r${r}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o ${BLOCK_R_ASM})
+
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2_x86.o
+        COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64 ./gemv_f32_r${r}_gaudi2.o ./gemv_f32_r${r}_gaudi2_x86.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o
+        VERBATIM)
+    list(APPEND GLUE_OBJECTS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2_x86.o)
+    if (TPC_OBJDUMP)
+        list(APPEND GLUE_ASM ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.tpcasm)
+    endif()
+endforeach()
+
 # sim-harness glue .so — embeds the three ELFs (never loaded at runtime)
 add_library(ggml_gaudi_kernels_glue SHARED
     glue/entry_points.cpp
@@ -70,7 +104,7 @@ target_include_directories(ggml_gaudi_kernels_glue PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/glue ${HABANATOOLS_INCLUDE})
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
-foreach(t add_f32 gemv_f32 gemv_bf16)
+foreach(t add_f32 gemv_f32 gemv_bf16 gemv_block_f32)
     add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue

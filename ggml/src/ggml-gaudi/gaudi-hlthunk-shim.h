@@ -115,10 +115,15 @@ struct hlthunk_hw_ip_info {
 
 // command-submission structs. hlthunk_cs_in/out are hlthunk.h:232-244
 // @ 2a06732; the chunk arrays point at the DRIVER-UAPI struct hl_cs_chunk
-// (habanalabs_accel.h:2038 @ 1.24.2-481) — at this pin it is named hl_cs_chunk
-// (the hlcs_chunk rename is upstream-master only). Full-copy structs for the
-// same reason as hlthunk_hw_ip_info: the real library writes whole objects
-// through these pointers.
+// (habanalabs_accel.h:2038 @ 1.24.2-481, byte-identical to the 1.24.1-482
+// kernel on the card — verified 2026-10-27) — at this pin it is named
+// hl_cs_chunk (the hlcs_chunk rename is upstream-master only). Full-copy
+// structs for the same reason as hlthunk_hw_ip_info: the real library (and
+// the kernel, which parses the array in place) read whole objects through
+// these pointers. The tail padding is NOT optional: the kernel walks the
+// array at sizeof(hl_cs_chunk) stride, so a short struct desyncs every
+// chunk after the first (card evidence: "Queue index <garbage> is invalid"
+// — garbage = bytes of chunk[0].cb_handle read as chunk[1].queue_index).
 struct hl_cs_chunk {
     union {
         uint64_t cb_handle;       // host CB handle, or SRAM/DRAM/mapped-host device VA
@@ -132,6 +137,8 @@ struct hl_cs_chunk {
         uint32_t encaps_signal_offset;
     };
     uint32_t cs_chunk_flags;      // HL_CS_CHUNK_FLAGS_*
+    uint32_t collective_engine_id;
+    uint32_t pad[10];             // struct is 64 B at this pin — keep the stride
 };
 
 struct hlthunk_cs_in {
@@ -190,7 +197,7 @@ struct hlthunk_sync_manager_info {
     uint32_t reserved;
 };
 
-static_assert(sizeof(hl_cs_chunk) == 24, "hl_cs_chunk drifted from the pinned UAPI");
+static_assert(sizeof(hl_cs_chunk) == 64, "hl_cs_chunk drifted from the pinned UAPI");
 static_assert(sizeof(hlthunk_cs_in) == 32, "hlthunk_cs_in drifted from the pin (64-bit)");
 static_assert(sizeof(hlthunk_cs_out) == 16, "hlthunk_cs_out drifted from the pin (64-bit)");
 static_assert(sizeof(hl_debug_params_scheduler) == 32, "hl_debug_params_scheduler drifted from the pinned UAPI");

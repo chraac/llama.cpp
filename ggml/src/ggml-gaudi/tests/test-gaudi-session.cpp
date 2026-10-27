@@ -249,6 +249,60 @@ TEST_F(SessionTest, LegacyTransportSubmitsDirectChunks) {
     unsetenv("GAUDI_SUBMIT");
 }
 
+// H4 Phase 1 (S1): one CS, N device-resident chunks on different queues —
+// the HCK test core's multi-TPC form (notes §23). Every chunk journals with
+// its position inside the CS; all chunks share one seq.
+TEST_F(SessionTest, SubmitAtGroupOneCsMultipleQueues) {
+    env_guard       env("GAUDI_SUBMIT", "legacy");
+    hlthunk_session s;
+    ASSERT_TRUE(s.attach(SessionTest::fd));
+
+    // two device-resident NOP CBs (submit_at form: the payload lives in
+    // device memory, the chunk carries its VA)
+    std::vector<uint64_t> vas;
+    uint32_t              sizes[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++) {
+        cb::builder b;
+        b.nop();
+        sizes[i] = (uint32_t) b.bytes().size();
+        const uint64_t h = hlthunk_device_memory_alloc(s.fd(), 4096, 0, true, false);
+        const uint64_t v = h != 0 ? hlthunk_device_memory_map(s.fd(), h, 0) : 0;
+        ASSERT_NE(v, 0u);
+        memcpy((void *) (uintptr_t) v, b.bytes().data(), sizes[i]);
+        vas.push_back(v);
+    }
+
+    const hlthunk_session::cb_at chunks[2] = { { vas[0], sizes[0], gaudi2_tpc_qid(0) },
+                                               { vas[1], sizes[1], gaudi2_tpc_qid(1) } };
+    const uint64_t seq = s.submit_at_group(chunks, 2);
+    ASSERT_NE(seq, 0u);
+    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us));
+
+    ASSERT_EQ(journal.count(), 2u);
+    for (uint32_t i = 0; i < 2; i++) {
+        const ggml_gaudi_stub_journal_entry * e = journal.get(i);
+        ASSERT_NE(e, nullptr);
+        EXPECT_EQ(e->seq, seq) << "every chunk of the group shares one CS seq";
+        EXPECT_EQ(e->chunk_count, 2u);
+        EXPECT_EQ(e->chunk_index, i);
+        EXPECT_EQ(e->qid, chunks[i].qid);
+        EXPECT_EQ(e->opcodes[0], PACKET_NOP);
+        EXPECT_EQ(e->malformed, 0u);
+    }
+}
+
+// the group form is direct-CS only: the envelope/ccb transports route a
+// single engine group, so it must refuse under them
+TEST_F(SessionTest, SubmitAtGroupRefusesNonLegacyTransports) {
+    env_guard       env("GAUDI_SUBMIT", "sched");
+    hlthunk_session s;
+    ASSERT_TRUE(s.attach(SessionTest::fd));
+
+    const hlthunk_session::cb_at chunk = { 0x1000, 8, gaudi2_tpc_qid(0) };
+    EXPECT_EQ(s.submit_at_group(&chunk, 1), 0u);
+    EXPECT_EQ(journal.count(), 0u) << "nothing may reach the device on refusal";
+}
+
 TEST_F(SessionTest, SchedArcEntersDebugMode) {
     env_guard       env("GAUDI_SUBMIT", "sched");
     hlthunk_session s;

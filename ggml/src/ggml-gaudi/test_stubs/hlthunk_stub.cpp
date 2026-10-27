@@ -699,6 +699,8 @@ static int hlthunk_stub_do_submission(struct hlthunk_cs_in * in, struct hlthunk_
         memset(&e, 0, sizeof(e));
         e.qid     = c->queue_index;
         e.cb_size = c->cb_size;
+        e.chunk_index = (uint16_t) i;  // position inside this CS (S1 evidence)
+        e.chunk_count = (uint16_t) in->num_chunks_execute;
         // msg_short SM writes reach the *submitting QMAN's own dcore* SM
         // (§17.2); derive it from the queue id like the driver does
         const uint32_t dcore = ggml::gaudi::gaudi2_qid_dcore(e.qid);

@@ -80,6 +80,12 @@ class hlthunk_launcher final : public launcher {
             return;
         }
         kernels_ = std::make_unique<kernel_loader>(*session_);
+        // the launch path is direct-CS by construction (SRAM CBs, device-VA
+        // chunks, per-op waits); the group form (S1) is legacy-only, so make
+        // legacy the transport when the caller did not pick one explicitly
+        if (const char * t = getenv("GAUDI_SUBMIT"); t == nullptr || t[0] == '\0') {
+            setenv("GAUDI_SUBMIT", "legacy", 1);
+        }
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher ready (copy qid %u, launch qid %u)\n", session_->copy_qid(),
                       session_->launch_qid());
     }
@@ -134,7 +140,6 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_INFO("%s", tpc::desc_dump(desc, n_tensors, d.kernel_name).c_str());
         }
 
-        cb::builder prog;
         // §27: kernels lowered with lookup_1c/2c (any cross-lane reduction,
         // e.g. v_f32_reduce_add) read the four function tables through the
         // lut_func* base registers. The HCK test core stages real LUT content
@@ -175,10 +180,23 @@ class hlthunk_launcher final : public launcher {
         }
         const uint32_t rows_per = (items + parts - 1) / parts;
 
-        std::vector<uint32_t> cb_sizes(parts, 0);
-        std::vector<uint64_t> seqs(parts, 0);
+        // ---- one staging image + one CS (H4 Phase 1: S1 + S3) ----
+        // Every partition program is built into one contiguous image (slot i
+        // at sram_cb_va_ + i*0x2000), staged by ONE LIN_DMA (S3: the old form
+        // paid a PDMA CS submit+wait per partition), then executed as ONE CS
+        // with one chunk per TPC (S1: the HCK test core's form, notes §23 —
+        // the 1.46x six-TPC wall was per-partition CS serialization, §27.6.1).
+        // GGML_GAUDI_CS_SINGLE=0 restores the per-partition submit/wait form.
+        const bool group_cs = [] {
+            const char * v = getenv("GGML_GAUDI_CS_SINGLE");
+            return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+        }();
+
+        std::vector<uint8_t>               stage((size_t) parts * 0x2000, 0);
+        std::vector<hlthunk_session::cb_at> chunks;
+        chunks.reserve(parts);
         for (uint32_t part = 0; part < parts; part++) {
-            tpc::desc pd  = desc;
+            tpc::desc pd   = desc;
             pd.k.tid[0][0] = part * rows_per;
             pd.k.tid[0][1] = part * rows_per >= items ? 0
                                                      : std::min(rows_per, items - part * rows_per);
@@ -190,36 +208,57 @@ class hlthunk_launcher final : public launcher {
                                /*exec_eng_barrier*/ true);
             prog.align_to(64);
             const uint32_t cb_size = (uint32_t) prog.bytes().size();
-            const uint64_t slot    = sram_cb_va_ + (uint64_t) part * 0x2000;
-            if (!session_->copy_h2d_direct(slot, prog.bytes().data(), cb_size)) {
-                GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed (part %u)\n", d.kernel_name, part);
+            if (cb_size > 0x2000) {
+                GGML_LOG_ERROR("ggml-gaudi: %s: partition %u CB %u B overflows the 0x2000 slot\n",
+                               d.kernel_name, part, cb_size);
                 return -1;
             }
-            cb_sizes[part] = cb_size;
+            memcpy(stage.data() + (size_t) part * 0x2000, prog.bytes().data(), cb_size);
+            chunks.push_back({ sram_cb_va_ + (uint64_t) part * 0x2000, cb_size,
+                               gaudi2_tpc_qid(part, 0) });
+        }
+        if (chunks.empty()) {
+            return -1;
         }
 
-        // submit all first, then wait — waiting per part would serialize the TPCs
-        bool ok = true;
-        for (uint32_t part = 0; part < parts && ok; part++) {
-            if (cb_sizes[part] == 0) {
-                continue;
-            }
-            seqs[part] = session_->submit_at(sram_cb_va_ + (uint64_t) part * 0x2000, cb_sizes[part],
-                                             gaudi2_tpc_qid(part, 0));
-            ok         = seqs[part] != 0;
-        }
-        for (uint32_t part = 0; part < parts && ok; part++) {
-            if (cb_sizes[part] == 0) {
-                continue;
-            }
-            ok = session_->wait(seqs[part], hlthunk_session::default_timeout_us);
-            if (!ok) {
-                GGML_LOG_ERROR("ggml-gaudi: launch of %s failed (part %u, seq %llu)\n", d.kernel_name,
-                               part, (unsigned long long) seqs[part]);
-            }
-        }
-        if (!ok) {
+        if (!session_->copy_h2d_direct(sram_cb_va_, stage.data(), (size_t) parts * 0x2000)) {
+            GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed (%u parts)\n", d.kernel_name, parts);
             return -1;
+        }
+
+        if (group_cs) {
+            const uint64_t seq = session_->submit_at_group(chunks.data(), (uint32_t) chunks.size());
+            if (seq == 0) {
+                GGML_LOG_ERROR("ggml-gaudi: group launch of %s: submit rejected (%u chunks)\n",
+                               d.kernel_name, (uint32_t) chunks.size());
+                return -1;
+            }
+            uint32_t st = 0;
+            if (!session_->wait(seq, hlthunk_session::default_timeout_us, &st)) {
+                GGML_LOG_ERROR("ggml-gaudi: group launch of %s: CS %llu not completed (status %u,"
+                               " %u chunks)\n", d.kernel_name, (unsigned long long) seq, st,
+                               (uint32_t) chunks.size());
+                return -1;
+            }
+        } else {
+            // §27.5 baseline: submit all first, then wait — waiting per part
+            // would serialize the TPCs
+            bool                  ok   = true;
+            std::vector<uint64_t> seqs(chunks.size(), 0);
+            for (uint32_t i = 0; i < chunks.size() && ok; i++) {
+                seqs[i] = session_->submit_at(chunks[i].cb_va, chunks[i].cb_size, chunks[i].qid);
+                ok      = seqs[i] != 0;
+            }
+            for (uint32_t i = 0; i < chunks.size() && ok; i++) {
+                ok = session_->wait(seqs[i], hlthunk_session::default_timeout_us);
+                if (!ok) {
+                    GGML_LOG_ERROR("ggml-gaudi: launch of %s failed (part %u, seq %llu)\n", d.kernel_name,
+                                   i, (unsigned long long) seqs[i]);
+                }
+            }
+            if (!ok) {
+                return -1;
+            }
         }
         launches_++;
         return 0;
