@@ -1951,6 +1951,152 @@ int rung_imac_probe() {
     return 0;
 }
 
+// ⓜ q8_perf — Q8_0 GEMV with the int8 MAC, lanes = rows (K8a).
+//
+// Times `gemv_q8_0_lanes` against the same shapes as gemv_perf so the integer
+// path can be judged on silicon: it is the first kernel here that is not
+// instruction-bound by 64-lane f32 MACs. Weight bytes = N*K int8 + N*(K/32)
+// fp16 scales.
+//
+// The staged weights are dummy but *index-correct*: w_q holds
+// ((row*3 + k*5) & 0x7f) in the row-INTERLEAVED order the kernel assumes, and
+// one launch is spot-checked against the host sum, so a broken mapping cannot
+// post a number (the K5 lesson).
+//
+//   GAUDI_Q8_K / GAUDI_Q8_N   shape (default 14336 / 4096)
+//   GAUDI_Q8_RUNS             timed runs (default 30)
+int rung_q8_perf() {
+    const uint32_t k    = gemv_env_u32("GAUDI_Q8_K", 14336);
+    const uint32_t n    = gemv_env_u32("GAUDI_Q8_N", 4096);
+    const uint32_t runs = gemv_env_u32("GAUDI_Q8_RUNS", 30);
+    if (k == 0 || n == 0 || k % 32 != 0 || n % 256 != 0 || runs == 0) {
+        printf("[Q8 FAIL] bad shape (K %u must be %%32, N %u must be %%256)\n", k, n);
+        return 1;
+    }
+    const uint32_t nb = k / 32;
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[Q8 FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+
+    const uint64_t xq_bytes = k, xd_bytes = (uint64_t) nb * 4;
+    const uint64_t wq_bytes = (uint64_t) n * k, wd_bytes = (uint64_t) n * nb * 2;
+    const uint64_t o_bytes  = (uint64_t) n * 4;
+    uint64_t       xq_va = 0, xd_va = 0, wq_va = 0, wd_va = 0, o_va = 0;
+    {
+        const uint64_t sizes[5] = { xq_bytes, xd_bytes, wq_bytes, wd_bytes, o_bytes };
+        uint64_t *     vas[5]   = { &xq_va, &xd_va, &wq_va, &wd_va, &o_va };
+        for (int i = 0; i < 5; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[Q8 FAIL] DRAM alloc %d\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+
+    std::vector<int8_t>  xq(k, 1);
+    std::vector<float>   xd(nb, 1.0f);
+    std::vector<int8_t>  wq((size_t) n * k);
+    std::vector<uint16_t> wd((size_t) n * nb, 0x3C00);  // fp16 1.0
+    std::vector<float>   out(n, -1.0f);
+
+    // row-interleaved: w_q position r carries row (r>>1)+128*(r&1) within each
+    // 256-row block (the inverse of the measured mac.i8 lane map)
+    for (uint32_t r = 0; r < n; r++) {
+        const uint32_t blk   = r / 256, loc = r % 256;
+        const uint32_t row   = blk * 256 + (loc >> 1) + 128 * (loc & 1);
+        for (uint32_t kk = 0; kk < k; kk++) {
+            wq[(size_t) r * k + kk] = (int8_t) ((row * 3 + kk * 5) & 0x7f);
+        }
+    }
+    if (!(s.copy_h2d_direct(xq_va, xq.data(), xq_bytes) &&
+          s.copy_h2d_direct(xd_va, xd.data(), xd_bytes) &&
+          s.copy_h2d_direct(wq_va, wq.data(), wq_bytes) &&
+          s.copy_h2d_direct(wd_va, wd.data(), wd_bytes) &&
+          s.copy_h2d_direct(o_va, out.data(), o_bytes))) {
+        printf("[Q8 FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[Q8 FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    gaudi_launch_desc d = {};
+    d.kernel_name       = "ggml_gemv_q8_0_lanes";
+    d.index_space[0]    = (n + 255) / 256;
+    d.tensors[0]        = { xq_va, { k, 0, 0, 0, 0 }, 1, {} };
+    d.tensors[1]        = { xd_va, { nb, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[2]        = { wq_va, { n, k, 0, 0, 0 }, 1, {} };
+    d.tensors[3]        = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
+    d.tensors[4]        = { o_va, { n, 0, 0, 0, 0 }, 4, {} };
+    d.n_inputs          = 4;
+    d.n_outputs         = 1;
+
+    if (l->launch(d) != 0 || !s.copy_d2h_direct(out.data(), o_va, o_bytes)) {
+        printf("[Q8 FAIL] launch/readback\n");
+        delete l;
+        hlthunk_close(fd);
+        return 1;
+    }
+    {  // spot-check: x_q == 1 so out[row] = sum_k ((row*3 + k*5) & 0x7f)
+        uint32_t bad = 0;
+        for (uint32_t row = 0; row < n && bad < 4; row++) {
+            int32_t want = 0;
+            for (uint32_t kk = 0; kk < k; kk++) {
+                want += (row * 3 + kk * 5) & 0x7f;
+            }
+            if (fabsf(out[row] - (float) want) > 1e-3f * fabsf((float) want) + 1e-2f) {
+                if (bad == 0) {
+                    printf("[Q8] row %u: got %g want %d\n", row, out[row], want);
+                }
+                bad++;
+            }
+        }
+        printf("[Q8 PERF %s] spot-check (first 4 rows checked)\n", bad == 0 ? "PASS" : "FAIL");
+        if (bad != 0) {
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    std::vector<double> us;
+    for (uint32_t i = 0; i <= runs; i++) {
+        const auto     t0  = std::chrono::steady_clock::now();
+        const int      rc  = l->launch(d);
+        const auto     t1  = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[Q8 FAIL] timed launch %u\n", i);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        if (i > 0) {
+            us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+    }
+    delete l;
+    std::sort(us.begin(), us.end());
+    const double   med   = us[us.size() / 2];
+    const uint64_t wbytes = wq_bytes + wd_bytes;
+    printf("[Q8 PERF] median %.1f us/run | weights %.1f MB -> %.1f GB/s | %.1f GFLOPS\n", med,
+           (double) wbytes / 1e6, (double) wbytes / med / 1e3,
+           2.0 * (double) k * n / med / 1e3);
+    hlthunk_close(fd);
+    return 0;
+}
+
 int rung_gemv_perf() {
     const uint32_t k      = gemv_env_u32("GAUDI_GEMV_K", 14336);
     const uint32_t n      = gemv_env_u32("GAUDI_GEMV_N", 4096);
@@ -4469,6 +4615,8 @@ int main(int argc, char ** argv) {
         rc = rung_gemv_probe();
     } else if (rung == "gemv_perf") {
         rc = rung_gemv_perf();
+    } else if (rung == "q8_perf") {
+        rc = rung_q8_perf();
     } else if (rung == "imac_probe") {
         rc = rung_imac_probe();
     } else if (rung == "pdma_bw") {
