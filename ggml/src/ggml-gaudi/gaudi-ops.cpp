@@ -55,6 +55,7 @@ static bool env_on(const char * name) {
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-hlthunk-shim.h"
 
+#include <algorithm>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -64,6 +65,8 @@ namespace {
 struct repack_alloc {
     uint64_t handle = 0;
     uint64_t va     = 0;
+    uint64_t size   = 0;      // chunk size (arena chunks only)
+    bool     arena  = false;  // sub-allocated; never unmapped individually
 };
 
 struct repack_entry {
@@ -72,11 +75,37 @@ struct repack_entry {
     std::vector<repack_alloc> allocs;
 };
 
+// Gaudi2 rounds EVERY hlthunk_device_memory_alloc up to the DRAM page size
+// (768 MiB: `supports_user_set_page_size` is Gaudi3-only, so passing a page
+// size is ignored). One device buffer per repacked weight therefore costs
+// 768 MiB each — the first e2e run exhausted the 96 GiB card after 58 weights
+// (h4-notes §15). Repacks sub-allocate from a bump arena instead: one 768 MiB
+// chunk at a time, entries never individually unmapped, and the arena lives
+// until the fd closes. That bounds a 1.2B Q8 model's repacks to ~2 chunks.
+struct repack_arena {
+    std::vector<repack_alloc> chunks;
+    uint64_t                  used = 0;  // bytes used in the last chunk
+};
+
 std::map<const ggml_tensor *, repack_entry> g_repack;
+std::map<int, repack_arena>                 g_arenas;  // keyed by fd
 std::mutex                                  g_repack_mu;
+
+// the driver's device-allocation granularity, or 0 when it does not round
+// (the CI stub and older drivers report no default page size)
+uint64_t device_alloc_granule(int fd) {
+    struct hlthunk_hw_ip_info hw_ip;
+    if (hlthunk_get_hw_ip_info(fd, &hw_ip) == 0 && hw_ip.device_mem_alloc_default_page_size != 0) {
+        return hw_ip.device_mem_alloc_default_page_size;
+    }
+    return 0;
+}
 
 void repack_release_allocs(int fd, std::vector<repack_alloc> allocs) {
     for (auto & a : allocs) {
+        if (a.arena) {
+            continue;  // part of an arena chunk; freed when the fd closes
+        }
         if (a.va != 0) {
             hlthunk_memory_unmap(fd, a.va);
         }
@@ -91,20 +120,47 @@ void repack_release(int fd, repack_entry & e) {
     e = repack_entry{};
 }
 
-// device allocation + mapping for a repack copy; empty on failure
+// device allocation + mapping for a repack copy, sub-allocated from the fd's
+// bump arena; empty on failure
 repack_alloc repack_alloc_device(int fd, size_t bytes) {
-    repack_alloc a;
-    a.handle = hlthunk_device_memory_alloc(fd, bytes, 0, /*contiguous*/ true, false);
-    if (a.handle != 0) {
-        a.va = hlthunk_device_memory_map(fd, a.handle, 0);
+    // 256 B alignment keeps the tensor-unit address math and the bulk-store
+    // offsets happy for every plane the kernels read
+    bytes = (bytes + 255) & ~(size_t) 255;
+    if (bytes == 0) {
+        bytes = 256;
     }
-    if (a.va == 0) {
-        if (a.handle != 0) {
-            hlthunk_device_memory_free(fd, a.handle);
+
+    const uint64_t granule = device_alloc_granule(fd);
+    repack_arena & arena   = g_arenas[fd];
+
+    // a chunk is one driver allocation: a whole page when the device rounds,
+    // otherwise just enough to amortize the ioctl
+    const uint64_t chunk =
+        granule != 0 ? (bytes + granule - 1) / granule * granule
+                     : std::max<uint64_t>(bytes, 1u << 20);
+
+    if (arena.chunks.empty() || arena.used + bytes > arena.chunks.back().size) {
+        repack_alloc c;
+        c.size   = chunk;
+        c.handle = hlthunk_device_memory_alloc(fd, chunk, 0, /*contiguous*/ true, false);
+        if (c.handle != 0) {
+            c.va = hlthunk_device_memory_map(fd, c.handle, 0);
         }
-        a = repack_alloc{};
+        if (c.va == 0) {
+            if (c.handle != 0) {
+                hlthunk_device_memory_free(fd, c.handle);
+            }
+            return repack_alloc{};
+        }
+        arena.chunks.push_back(c);
+        arena.used = 0;
     }
-    return a;
+
+    repack_alloc out;
+    out.va    = arena.chunks.back().va + arena.used;
+    out.arena = true;
+    arena.used += bytes;
+    return out;
 }
 
 // drop (and free) whatever the cache holds for w — a stale entry if the
