@@ -29,6 +29,7 @@
 
 #include "../gaudi-hlthunk-shim.h"
 #include "../gaudi-qids.h"
+#include "../gaudi-timing.h"
 #include "../gaudi-tpc-elf.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
 // vendored HabanaLabs uapi layout: anonymous struct/union members trip
@@ -276,6 +277,47 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchIsOneCsOneStagingCopy) {
     EXPECT_EQ(seqs[0], seqs[1]) << "S1: the partitions are chunks of one CS";
     EXPECT_EQ(group_stage, 1u) << "S3: one staging copy for all partitions";
     EXPECT_EQ(other_lin, 1u) << "kernel ELF still uploads once";
+    unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
+TEST_F(HlthunkLauncherTest, SteadyStateLaunchDoesNoHostRemap) {
+    // S4/S5 (h4-oracle-notes §9): an hlthunk_memory_unmap costs ~190 us on the
+    // card (a device-MMU teardown), and the launch path used to map + unmap the
+    // staging source and a scratch CB per launch — 384 us of a 700 us launch at
+    // N=K=4096. The staging image and its LIN_DMA CB are now allocated once and
+    // stay mapped, so a warm launch must not touch either ioctl at all.
+    setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    gaudi_launch_desc d = {};
+    d.kernel_name        = "ggml_add_f32";
+    d.index_space[0]     = 8;
+    d.n_inputs           = 2;
+    d.n_outputs          = 1;
+    for (int i = 0; i < 3; i++) {
+        d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+        d.tensors[i].dims[0]      = 512;
+        d.tensors[i].element_size = 4;
+    }
+
+    ASSERT_EQ(l->launch(d), 0);  // warm: SRAM slots + the staging buffer
+
+    timing & t = timing::get();
+    t.reset();
+    ASSERT_EQ(l->launch(d), 0);
+    ASSERT_EQ(l->launch(d), 0);
+
+    EXPECT_EQ(t.host_map.n, 0u) << "the staging mapping must outlive the launch";
+    EXPECT_EQ(t.unmap.n, 0u) << "each unmap is ~190 us on the card";
+    EXPECT_EQ(t.build.n, 2u) << "one CB build per launch";
+    EXPECT_EQ(t.stage.n, 2u) << "one staging copy per launch";
+    EXPECT_EQ(t.compute.n, 2u) << "one compute CS per launch";
+
+    // teardown releases the two long-lived mappings the launcher owns
+    l.reset();
+    EXPECT_EQ(t.unmap.n, 2u) << "staging image + its LIN_DMA CB, once each";
+
     unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 

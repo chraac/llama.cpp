@@ -28,6 +28,7 @@
 #include "gaudi-cb.h"
 #include "gaudi-scal-stream.h"
 #include "gaudi-sched-arc.h"
+#include "gaudi-timing.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -143,7 +144,11 @@ bool hlthunk_session::alloc_cb(cb_buffer & cb, size_t payload_bytes) {
     }
     memset(cb.host, 0, cb.capacity);
 
-    cb.device_va = hlthunk_host_memory_map(fd_, cb.host, /*hint*/ 0, cb.capacity);
+    cb.device_va = 0;
+    {
+        scoped_timing t(timing::get().host_map);
+        cb.device_va = hlthunk_host_memory_map(fd_, cb.host, /*hint*/ 0, cb.capacity);
+    }
     if (cb.device_va == 0) {
         cb_free_host(cb.host);
         cb.host = nullptr;
@@ -154,6 +159,7 @@ bool hlthunk_session::alloc_cb(cb_buffer & cb, size_t payload_bytes) {
 
 void hlthunk_session::free_cb(cb_buffer & cb) {
     if (cb.device_va != 0 && ok()) {
+        scoped_timing t(timing::get().unmap);
         hlthunk_memory_unmap(fd_, cb.device_va);
     }
     if (cb.host != nullptr) {
@@ -174,8 +180,11 @@ uint64_t hlthunk_session::submit_legacy(const cb_buffer & cb, uint32_t payload_b
     in.chunks_execute     = &chunk;
     in.num_chunks_execute = 1;
 
-    if (hlthunk_command_submission(fd_, &in, &out) != 0) {
-        return 0;
+    {
+        scoped_timing t(timing::get().submit);
+        if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+            return 0;
+        }
     }
     return out.seq;
 }
@@ -199,8 +208,11 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
     in.chunks_execute     = &chunk;
     in.num_chunks_execute = 1;
 
-    if (hlthunk_command_submission(fd_, &in, &out) != 0) {
-        return 0;
+    {
+        scoped_timing t(timing::get().submit);
+        if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+            return 0;
+        }
     }
     return out.seq;
 }
@@ -233,10 +245,13 @@ uint64_t hlthunk_session::submit_at_group(const cb_at * cbs, uint32_t n) {
     hlthunk_cs_out out{};
     in.chunks_execute     = chunks.data();
     in.num_chunks_execute = n;
-    if (hlthunk_command_submission(fd_, &in, &out) != 0) {
-        fprintf(stderr, "ggml-gaudi: submit_at_group: ioctl failed for %u chunks: %s\n", n,
-                strerror(errno));
-        return 0;
+    {
+        scoped_timing t(timing::get().submit);
+        if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+            fprintf(stderr, "ggml-gaudi: submit_at_group: ioctl failed for %u chunks: %s\n", n,
+                    strerror(errno));
+            return 0;
+        }
     }
     return out.seq;
 }
@@ -332,8 +347,11 @@ bool hlthunk_session::wait(uint64_t seq, uint64_t timeout_us, uint32_t * status)
     }
 
     uint32_t st = 0;
-    if (hlthunk_wait_for_cs(fd_, seq, timeout_us, &st) != 0) {
-        return false;
+    {
+        scoped_timing t(timing::get().wait);
+        if (hlthunk_wait_for_cs(fd_, seq, timeout_us, &st) != 0) {
+            return false;
+        }
     }
     if (status != nullptr) {
         *status = st;
@@ -419,9 +437,14 @@ static bool lin_dma_once(int fd, hlthunk_session & s, uint64_t src_va, uint64_t 
     hlthunk_cs_out out{};
     in.chunks_execute     = &chunk;
     in.num_chunks_execute = 1;
-    bool ok = hlthunk_command_submission(fd, &in, &out) == 0 && out.seq != 0;
+    bool ok;
+    {
+        scoped_timing t(timing::get().submit);
+        ok = hlthunk_command_submission(fd, &in, &out) == 0 && out.seq != 0;
+    }
     if (ok) {
         uint32_t st = 0;
+        scoped_timing t(timing::get().wait);
         ok = hlthunk_wait_for_cs(fd, out.seq, hlthunk_session::default_timeout_us, &st) == 0 &&
              st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
     }
@@ -429,21 +452,97 @@ static bool lin_dma_once(int fd, hlthunk_session & s, uint64_t src_va, uint64_t 
     return ok;
 }
 
+// large userptr mappings are not reliable in one shot (the 24-partition
+// launch staging is 192 KB and failed outright — "CB staging failed" — then
+// took the device down). Split above 64 KB only: this one-shot form pays a CS
+// submit+wait per chunk, so it stays coarse. staging_upload() splits the same
+// way but packs every packet into ONE CB, so it pays a single round trip.
+constexpr size_t kCopyChunk = 64 * 1024;
+
+bool hlthunk_session::staging_alloc(staging_buffer & s, size_t bytes) {
+    if (!ok() || bytes == 0 || s.host != nullptr) {
+        return false;
+    }
+    s.host = cb_alloc_host(bytes);
+    if (s.host == nullptr) {
+        return false;
+    }
+    memset(s.host, 0, bytes);
+    {
+        scoped_timing t(timing::get().host_map);
+        s.host_va = hlthunk_host_memory_map(fd_, s.host, /*hint*/ 0, bytes);
+    }
+    if (s.host_va == 0) {
+        cb_free_host(s.host);
+        s.host = nullptr;
+        return false;
+    }
+    s.capacity = bytes;
+
+    // worst case program: one 24 B LinDma packet per staging_chunk
+    const size_t packets = (bytes + staging_chunk - 1) / staging_chunk;
+    if (!alloc_cb(s.cb, packets * 32 + 256)) {
+        staging_free(s);
+        return false;
+    }
+    return true;
+}
+
+void hlthunk_session::staging_free(staging_buffer & s) {
+    if (s.cb.host != nullptr) {
+        free_cb(s.cb);
+    }
+    if (s.host_va != 0 && ok()) {
+        scoped_timing t(timing::get().unmap);
+        hlthunk_memory_unmap(fd_, s.host_va);
+    }
+    if (s.host != nullptr) {
+        cb_free_host(s.host);
+    }
+    s = staging_buffer{};
+}
+
+bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t size) {
+    if (!ok() || s.host == nullptr || s.host_va == 0 || dst_va == 0 || size == 0 ||
+        size > s.capacity) {
+        return false;
+    }
+
+    cb::builder b;
+    for (size_t off = 0; off < size; off += staging_chunk) {
+        const size_t n = std::min(staging_chunk, size - off);
+        b.lin_dma(s.host_va + off, dst_va + off, (uint32_t) n, cb::barrier::none);
+    }
+    b.align_to(64);
+    const uint32_t cb_size = (uint32_t) b.bytes().size();
+    if (cb_size > s.cb.capacity) {
+        return false;
+    }
+    memcpy(s.cb.host, b.bytes().data(), cb_size);
+
+    const uint64_t seq = submit_at(s.cb.device_va, cb_size, copy_qid());
+    if (seq == 0) {
+        return false;
+    }
+    return wait(seq, default_timeout_us);
+}
+
 bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t size) {
     if (!ok() || size == 0) {
         return false;
     }
-    // large userptr mappings are not reliable in one shot (the 24-partition
-    // launch staging is 192 KB and failed outright — "CB staging failed" — then
-    // took the device down). Split above 64 KB only: every staging copy costs
-    // its own CS submit+wait (~0.4 ms), so chunking the common 48 KB launch
-    // would double that cost (measured: 1188 -> 1577 us on six partitions).
-    constexpr size_t kChunk = 64 * 1024;
+    // one-shot form: the source is mapped only for the copy, and every map is
+    // paired with a ~190 us unmap (h4-oracle-notes §9) — the launch path uses
+    // the persistent staging_buffer instead; this stays for set_tensor uploads,
+    // where one round trip is noise against the bytes moved
     bool             ok     = true;
-    for (size_t off = 0; off < size && ok; off += kChunk) {
-        const size_t   n   = std::min(kChunk, size - off);
-        const uint64_t sva =
-            hlthunk_host_memory_map(fd_, const_cast<char *>((const char *) src + off), 0, n);
+    for (size_t off = 0; off < size && ok; off += kCopyChunk) {
+        const size_t   n   = std::min(kCopyChunk, size - off);
+        uint64_t       sva = 0;
+        {
+            scoped_timing t(timing::get().host_map);
+            sva = hlthunk_host_memory_map(fd_, const_cast<char *>((const char *) src + off), 0, n);
+        }
         if (sva == 0) {
             fprintf(stderr, "ggml-gaudi: copy_h2d_direct: host map failed (%zu B at +%zu, ptr %p)\n", n,
                     off, src);
@@ -454,7 +553,10 @@ bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t 
             fprintf(stderr, "ggml-gaudi: copy_h2d_direct: LIN_DMA failed (%zu B at +%zu -> 0x%llx)\n", n,
                     off, (unsigned long long) (dst_va + off));
         }
-        hlthunk_memory_unmap(fd_, sva);
+        {
+            scoped_timing t(timing::get().unmap);
+            hlthunk_memory_unmap(fd_, sva);
+        }
     }
     return ok;
 }

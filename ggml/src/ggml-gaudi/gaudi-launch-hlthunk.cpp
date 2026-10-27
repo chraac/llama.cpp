@@ -38,6 +38,7 @@
 #include "gaudi-launch.h"
 
 #include "gaudi-cb.h"
+#include "gaudi-timing.h"
 #include "gaudi-tpc-desc.h"
 #include "ggml-impl.h"
 
@@ -91,6 +92,10 @@ class hlthunk_launcher final : public launcher {
     }
 
     ~hlthunk_launcher() override {
+        timing::get().dump("hlthunk launcher");
+        if (session_ != nullptr) {
+            session_->staging_free(stage_buf_);
+        }
         if (owns_fd_ && fd_ >= 0) {
             hlthunk_close(fd_);
         }
@@ -196,63 +201,89 @@ class hlthunk_launcher final : public launcher {
 
         // ---- one staging image + one CS (H4 Phase 1: S1 + S3) ----
         // Every partition program is built into one contiguous image (slot i
-        // at sram_cb_va_ + i*0x2000), staged by ONE LIN_DMA (S3: the old form
-        // paid a PDMA CS submit+wait per partition), then executed as ONE CS
-        // with one chunk per TPC (S1: the HCK test core's form, notes §23 —
+        // at sram_cb_va_ + i*0x2000), staged by ONE DMA, then executed as ONE
+        // CS with one chunk per TPC (S1: the HCK test core's form, notes §23 —
         // the 1.46x six-TPC wall was per-partition CS serialization, §27.6.1).
+        //
+        // S4/S5: the image is built into the launcher's *persistent* mapped
+        // staging buffer. The historic form mapped the source and a scratch CB
+        // per launch and unmapped both; each hlthunk_memory_unmap costs ~190 us
+        // on this driver, i.e. 384 us of a 700 us launch at N=K=4096
+        // (h4-oracle-notes §9). Keep the one-shot form only as a fallback.
         // GGML_GAUDI_CS_SINGLE=0 restores the per-partition submit/wait form.
         const bool group_cs = [] {
             const char * v = getenv("GGML_GAUDI_CS_SINGLE");
             return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
         }();
 
-        std::vector<uint8_t>               stage((size_t) parts * 0x2000, 0);
+        std::vector<uint8_t>                fallback_stage;
         std::vector<hlthunk_session::cb_at> chunks;
-        chunks.reserve(parts);
 
         uint64_t so_fixed = 0;
         if (const char * v = getenv("GGML_GAUDI_SO_FIXED"); v != nullptr && v[0] != '\0') {
             so_fixed = strtoull(v, nullptr, 0) & 0xFFFFFFFFu;
         }
 
-        for (uint32_t part = 0; part < parts; part++) {
-            const uint32_t qid   = gaudi2_tpc_qid(tpc_ids_[part], 0);
-            const uint32_t dcore = gaudi2_qid_dcore(qid);
+        uint8_t * stage_image = nullptr;
+        {
+            scoped_timing t(timing::get().build);
+            if (staging_ready_) {
+                stage_image = static_cast<uint8_t *>(stage_buf_.host);
+                memset(stage_image, 0, (size_t) parts * 0x2000);
+            } else {
+                fallback_stage.assign((size_t) parts * 0x2000, 0);
+                stage_image = fallback_stage.data();
+            }
+            chunks.reserve(parts);
 
-            tpc::desc pd   = desc;
-            // S9: the completion SO lives in the submitting QMAN's own dcore
-            pd.so.addr     = so_fixed != 0 ? (uint32_t) so_fixed
-                                           : 0xFC1006D8u + (dcore < 4 ? dcore : 0) * 0x200000u;
-            pd.k.tid[0][0] = part * rows_per;
-            pd.k.tid[0][1] = part * rows_per >= items ? 0
-                                                     : std::min(rows_per, items - part * rows_per);
-            if (pd.k.tid[0][1] == 0) {
-                continue;
+            for (uint32_t part = 0; part < parts; part++) {
+                const uint32_t qid   = gaudi2_tpc_qid(tpc_ids_[part], 0);
+                const uint32_t dcore = gaudi2_qid_dcore(qid);
+
+                tpc::desc pd   = desc;
+                // S9: the completion SO lives in the submitting QMAN's own dcore
+                pd.so.addr     = so_fixed != 0 ? (uint32_t) so_fixed
+                                               : 0xFC1006D8u + (dcore < 4 ? dcore : 0) * 0x200000u;
+                pd.k.tid[0][0] = part * rows_per;
+                pd.k.tid[0][1] = part * rows_per >= items ? 0
+                                                         : std::min(rows_per, items - part * rows_per);
+                if (pd.k.tid[0][1] == 0) {
+                    continue;
+                }
+                cb::builder prog;
+                tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
+                                   /*exec_eng_barrier*/ true);
+                prog.align_to(64);
+                const uint32_t cb_size = (uint32_t) prog.bytes().size();
+                if (cb_size > 0x2000) {
+                    GGML_LOG_ERROR("ggml-gaudi: %s: partition %u CB %u B overflows the 0x2000 slot\n",
+                                   d.kernel_name, part, cb_size);
+                    return -1;
+                }
+                memcpy(stage_image + (size_t) part * 0x2000, prog.bytes().data(), cb_size);
+                // Phase 3: the partition's qid comes from the enabled-TPC list, so
+                // partitions fan across dcore0-3 instead of looping over dcore0
+                chunks.push_back({ sram_cb_va_ + (uint64_t) part * 0x2000, cb_size, qid });
             }
-            cb::builder prog;
-            tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
-                               /*exec_eng_barrier*/ true);
-            prog.align_to(64);
-            const uint32_t cb_size = (uint32_t) prog.bytes().size();
-            if (cb_size > 0x2000) {
-                GGML_LOG_ERROR("ggml-gaudi: %s: partition %u CB %u B overflows the 0x2000 slot\n",
-                               d.kernel_name, part, cb_size);
-                return -1;
-            }
-            memcpy(stage.data() + (size_t) part * 0x2000, prog.bytes().data(), cb_size);
-            // Phase 3: the partition's qid comes from the enabled-TPC list, so
-            // partitions fan across dcore0-3 instead of looping over dcore0
-            chunks.push_back({ sram_cb_va_ + (uint64_t) part * 0x2000, cb_size, qid });
         }
         if (chunks.empty()) {
             return -1;
         }
 
-        if (!session_->copy_h2d_direct(sram_cb_va_, stage.data(), (size_t) parts * 0x2000)) {
-            GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed (%u parts)\n", d.kernel_name, parts);
-            return -1;
+        {
+            scoped_timing t(timing::get().stage);
+            const bool staged = staging_ready_
+                                    ? session_->staging_upload(stage_buf_, sram_cb_va_,
+                                                               (size_t) parts * 0x2000)
+                                    : session_->copy_h2d_direct(sram_cb_va_, stage_image,
+                                                                (size_t) parts * 0x2000);
+            if (!staged) {
+                GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed (%u parts)\n", d.kernel_name, parts);
+                return -1;
+            }
         }
 
+        scoped_timing compute_t(timing::get().compute);
         if (group_cs) {
             const uint64_t seq = session_->submit_at_group(chunks.data(), (uint32_t) chunks.size());
             if (seq == 0) {
@@ -288,6 +319,7 @@ class hlthunk_launcher final : public launcher {
             }
         }
         launches_++;
+        timing::get().launches++;
         return 0;
     }
 
@@ -301,6 +333,7 @@ class hlthunk_launcher final : public launcher {
     void debug_dump() override {
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher: %zu launches, %zu kernels cached (%zu uploads)\n", launches_,
                       kernels_ ? kernels_->cache_size() : 0, kernels_ ? kernels_->upload_count() : 0);
+        timing::get().dump("hlthunk launcher");
     }
 
   private:
@@ -358,8 +391,19 @@ class hlthunk_launcher final : public launcher {
             sram_parts_ = fit > 0 ? fit : 1;
             tpc_ids_.resize(sram_parts_);
         }
-        GGML_LOG_INFO("ggml-gaudi: TPC launch CB slots at SRAM 0x%llx (%u TPCs, dcore mask 0x%x)\n",
-                      (unsigned long long) sram_cb_va_, sram_parts_, dcore_mask);
+        GGML_LOG_INFO("ggml-gaudi: TPC launch CB slots at SRAM 0x%llx (%u TPCs, dcore mask 0x%x,"
+                      " SRAM %u KiB)\n",
+                      (unsigned long long) sram_cb_va_, sram_parts_, dcore_mask, hw.sram_size / 1024);
+
+        // S4/S5: one long-lived staging image + its LIN_DMA CB. The per-launch
+        // map/map/unmap/unmap sequence used to cost 384 us of a 700 us launch
+        // at N=K=4096 (h4-oracle-notes §9); the mapping is per-address, so
+        // holding it removes those ioctls from the steady state entirely.
+        staging_ready_ = session_->staging_alloc(stage_buf_, (size_t) sram_parts_ * 0x2000);
+        if (!staging_ready_) {
+            GGML_LOG_WARN("ggml-gaudi: persistent staging buffer unavailable — "
+                          "falling back to a per-launch map/DMA/unmap (+~0.4 ms/launch)\n");
+        }
         return true;
     }
 
@@ -370,6 +414,8 @@ class hlthunk_launcher final : public launcher {
     uint64_t                       sram_cb_va_ = 0;
     uint32_t                       sram_parts_ = 1;  // TPCs used to split the index space
     std::vector<uint32_t>          tpc_ids_;         // linear TPC indices (0..23) in use
+    hlthunk_session::staging_buffer stage_buf_;      // persistent launch staging image
+    bool                           staging_ready_ = false;
     size_t                         launches_   = 0;
 };
 

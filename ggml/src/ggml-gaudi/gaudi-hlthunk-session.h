@@ -130,6 +130,31 @@ class hlthunk_session {
     bool copy_h2d(uint64_t dst_va, const void * src, size_t size);
     bool copy_d2h(void * dst, uint64_t src_va, size_t size);
 
+    // A host staging buffer that stays mapped into the device MMU for the
+    // session's lifetime, plus its own LIN_DMA command buffer.
+    //
+    // Why it exists: `hlthunk_memory_unmap` costs ~190 us on this driver (a
+    // device-MMU teardown / TLB drain — h4-oracle-notes §9), and the launch
+    // path used to pay it twice per launch: map the source, map a scratch CB
+    // for the copy, then unmap both. At N=K=4096 that was 384 us of a 700 us
+    // launch. Mappings are per-address, so one long-lived mapping removes the
+    // ioctls from the steady state entirely.
+    struct staging_buffer {
+        void *    host     = nullptr;  // 64B-aligned, CPU-writable
+        uint64_t  host_va  = 0;        // its device VA (mapped once)
+        size_t    capacity = 0;
+        cb_buffer cb;                  // persistent LIN_DMA program
+    };
+    bool staging_alloc(staging_buffer & s, size_t bytes);
+    void staging_free(staging_buffer & s);
+    // copy the buffer's first `size` bytes to dst_va: one CS of <=64 KB LinDma
+    // packets, one submit + one wait (no map/unmap in the timed path)
+    bool staging_upload(staging_buffer & s, uint64_t dst_va, size_t size);
+
+    // the per-LinDma packet cap: larger one-shot copies have failed outright
+    // (h4-oracle-notes §7), but consecutive packets in one CS cost nothing extra
+    static constexpr size_t staging_chunk = 64 * 1024;
+
     // direct-CS variants: always the legacy user-CB + hlthunk_wait_for_cs path,
     // independent of GAUDI_SUBMIT. The TPC launch path stages its CB with these
     // (device-memory CBs are the only form that works on this driver).
