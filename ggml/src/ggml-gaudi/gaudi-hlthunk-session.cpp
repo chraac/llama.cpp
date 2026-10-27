@@ -433,12 +433,27 @@ bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t 
     if (!ok() || size == 0) {
         return false;
     }
-    const uint64_t src_va = hlthunk_host_memory_map(fd_, const_cast<void *>(src), 0, size);
-    if (src_va == 0) {
-        return false;
+    // large userptr mappings are not reliable in one shot (the 24-partition
+    // launch staging is 192 KB and failed outright — "CB staging failed" — then
+    // took the device down), so copy in fixed chunks
+    constexpr size_t kChunk = 32 * 1024;
+    bool             ok     = true;
+    for (size_t off = 0; off < size && ok; off += kChunk) {
+        const size_t   n   = std::min(kChunk, size - off);
+        const uint64_t sva =
+            hlthunk_host_memory_map(fd_, const_cast<char *>((const char *) src + off), 0, n);
+        if (sva == 0) {
+            fprintf(stderr, "ggml-gaudi: copy_h2d_direct: host map failed (%zu B at +%zu, ptr %p)\n", n,
+                    off, src);
+            return false;
+        }
+        ok = lin_dma_once(fd_, *this, sva, dst_va + off, (uint32_t) n);
+        if (!ok) {
+            fprintf(stderr, "ggml-gaudi: copy_h2d_direct: LIN_DMA failed (%zu B at +%zu -> 0x%llx)\n", n,
+                    off, (unsigned long long) (dst_va + off));
+        }
+        hlthunk_memory_unmap(fd_, sva);
     }
-    const bool ok = lin_dma_once(fd_, *this, src_va, dst_va, (uint32_t) size);
-    hlthunk_memory_unmap(fd_, src_va);
     return ok;
 }
 

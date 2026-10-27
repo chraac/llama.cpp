@@ -219,8 +219,10 @@ class hlthunk_launcher final : public launcher {
                 return -1;
             }
             memcpy(stage.data() + (size_t) part * 0x2000, prog.bytes().data(), cb_size);
+            // Phase 3: the partition's qid comes from the enabled-TPC list, so
+            // partitions fan across dcore0-3 instead of looping over dcore0
             chunks.push_back({ sram_cb_va_ + (uint64_t) part * 0x2000, cb_size,
-                               gaudi2_tpc_qid(part, 0) });
+                               gaudi2_tpc_qid(tpc_ids_[part], 0) });
         }
         if (chunks.empty()) {
             return -1;
@@ -297,19 +299,36 @@ class hlthunk_launcher final : public launcher {
         // 0x2000 apart. On the CI stub SRAM is small, so clamp the fan-out to
         // what actually fits instead of failing the launch.
         sram_cb_va_ = hw.sram_base_address + 0x1000;
-        // dcore0 hosts 6 regular TPCs (qids 20..40); the 25th TPC at qid 44 is
-        // isolated from the group broadcast, and a CB on a nonexistent qid
-        // silently never runs — parts=8 lost the last two slices on the card.
-        sram_parts_ = GAUDI2_TPC_PER_DCORE;
-        if (hw.tpc_enabled_mask != 0) {
-            uint32_t n = 0;
-            for (uint32_t m = hw.tpc_enabled_mask; m != 0; m >>= 1) {
-                n += m & 1u;
-            }
-            if (n > 0 && n < sram_parts_) {
-                sram_parts_ = n;
+
+        // H4 Phase 3: every enabled TPC across dcore0-3, TPC indices 0..23.
+        // Index 24 (qid 44) is the isolated 25th TPC where a CB never runs, so
+        // it is excluded outright (notes §27.5: parts=8 lost its last slices).
+        uint32_t mask = hw.tpc_enabled_mask_ext != 0 ? hw.tpc_enabled_mask_ext : hw.tpc_enabled_mask;
+        mask &= (1u << 24) - 1u;
+
+        // GGML_GAUDI_TPC_DCORE_MASK selects dcores; dcore = tpc_index / 6.
+        // Default is dcore0 ONLY: multi-dcore runs are mechanically fine (24
+        // TPCs measured 244 GB/s) but every partition CB increments the same
+        // hardcoded sync object (0xFC1006D8), and sustained multi-partition
+        // traffic overruns that SOB — the SM reports
+        // "calculated SO value overflow/underflow" and resets the device.
+        // Widening past dcore0 needs per-launch sync objects (catalogue S9).
+        uint32_t dcore_mask = 0x1u;
+        if (const char * v = getenv("GGML_GAUDI_TPC_DCORE_MASK"); v != nullptr && v[0] != '\0') {
+            dcore_mask = (uint32_t) strtoul(v, nullptr, 0) & 0xFu;
+        }
+
+        tpc_ids_.clear();
+        for (uint32_t t = 0; t < 24; t++) {
+            if (((mask >> t) & 1u) != 0 && ((dcore_mask >> (t / GAUDI2_TPC_PER_DCORE)) & 1u) != 0) {
+                tpc_ids_.push_back(t);
             }
         }
+        if (tpc_ids_.empty()) {
+            tpc_ids_.push_back(0);  // unknown geometry: dcore0/tpc0, the historic default
+        }
+        sram_parts_ = (uint32_t) tpc_ids_.size();
+
         if (hw.sram_size <= 0x1000) {
             GGML_LOG_ERROR("ggml-gaudi: no SRAM for launch slots\n");
             return false;
@@ -317,9 +336,10 @@ class hlthunk_launcher final : public launcher {
         const uint32_t fit = (hw.sram_size - 0x1000) / 0x2000;
         if (fit < sram_parts_) {
             sram_parts_ = fit > 0 ? fit : 1;
+            tpc_ids_.resize(sram_parts_);
         }
-        GGML_LOG_INFO("ggml-gaudi: TPC launch CB slots at SRAM 0x%llx (%u TPCs)\n",
-                      (unsigned long long) sram_cb_va_, sram_parts_);
+        GGML_LOG_INFO("ggml-gaudi: TPC launch CB slots at SRAM 0x%llx (%u TPCs, dcore mask 0x%x)\n",
+                      (unsigned long long) sram_cb_va_, sram_parts_, dcore_mask);
         return true;
     }
 
@@ -329,6 +349,7 @@ class hlthunk_launcher final : public launcher {
     std::unique_ptr<kernel_loader> kernels_;
     uint64_t                       sram_cb_va_ = 0;
     uint32_t                       sram_parts_ = 1;  // TPCs used to split the index space
+    std::vector<uint32_t>          tpc_ids_;         // linear TPC indices (0..23) in use
     size_t                         launches_   = 0;
 };
 
