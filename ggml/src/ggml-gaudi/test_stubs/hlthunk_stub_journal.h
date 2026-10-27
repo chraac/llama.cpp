@@ -77,6 +77,7 @@ uint32_t ggml_gaudi_stub_debug_mode(void);
 // it does not model (LBW writes, barriers) are skipped by their encoded length;
 // an unknown opcode stops consumption at that packet so the test can see it.
 uint32_t ggml_gaudi_stub_scal_step(int fd);                 // returns commands consumed
+uint32_t ggml_gaudi_stub_fw_step(int fd);                   // one tick of the stepped FW model
 uint32_t ggml_gaudi_stub_scal_pi(int fd, uint32_t stream_id);
 uint32_t ggml_gaudi_stub_scal_ci(int fd, uint32_t stream_id);
 void     ggml_gaudi_stub_scal_reset(void);                  // zero the ARC blocks + CIs

@@ -16,8 +16,17 @@
 #include <gtest/gtest.h>
 #include <vector>
 
+// proprietary-marked vendor headers — never edit them; the anonymous-struct
+// pedantic noise they emit under -Wpedantic is suppressed at the include site
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
 #include <gc_interface.h>
 #include <tpc_test_core_api.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #include "../glue/entry_points.hpp"
 
@@ -81,7 +90,7 @@ struct SimTensor {
 
         uint32_t validDimMask = 0;
         int      rank         = 0;
-        for (int i = 0; i < gcapi::MAX_TENSOR_DIM; i++) {
+        for (uint32_t i = 0; i < gcapi::MAX_TENSOR_DIM; i++) {
             const uint64_t size = sizes[i] == 0 ? 1 : sizes[i];
             if (sizes[i] != 0) {
                 validDimMask |= (1u << i);
@@ -93,7 +102,7 @@ struct SimTensor {
         // trailing implicit dims are size 1 / stride 1, mirroring how the
         // runtime lays out a rank-R tensor
         uint64_t stride = 1;
-        for (int i = 0; i < gcapi::MAX_TENSOR_DIM; i++) {
+        for (uint32_t i = 0; i < gcapi::MAX_TENSOR_DIM; i++) {
             d.dimDescriptors[i].stride = (uint32_t) stride;
             stride *= d.dimDescriptors[i].size;
         }
@@ -142,7 +151,7 @@ class SimHarness {
 
     void load_tensor(tpc_lib_api::Tensor * t, const SimTensor & s) {
         t->geometry.dims = 0;
-        for (int i = 0; i < gcapi::MAX_TENSOR_DIM; i++) {
+        for (uint32_t i = 0; i < gcapi::MAX_TENSOR_DIM; i++) {
             if (s.sizes[i] != 0) {
                 t->geometry.dims = i + 1;
             }

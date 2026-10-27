@@ -30,7 +30,17 @@
 
 #include <cstring>
 
+// vendored HabanaLabs uapi layout (anonymous struct/union members, which ISO
+// C++ forbids): the file stays byte-for-byte upstream, so silence -Wpedantic
+// here at the include instead of editing it
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
 #include "vendor/gaudi2_packets.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace ggml::gaudi::cb {
 
@@ -61,8 +71,13 @@ uint32_t builder::make_ctl(uint8_t opcode, barrier b) {
 }
 
 void builder::append(const void * data, size_t size) {
-    const auto * p = (const uint8_t *) data;
-    buf_.insert(buf_.end(), p, p + size);
+    // resize + memcpy rather than vector::insert(range): with insert, GCC 13's
+    // inliner reports a bogus -Wstringop-overflow ("writing 8 bytes into a
+    // region of size 0") on every packet emitter inlined into build_launch_cb
+    const auto * p   = (const uint8_t *) data;
+    const size_t old = buf_.size();
+    buf_.resize(old + size);
+    memcpy(buf_.data() + old, p, size);
 }
 
 void builder::record_patch(symbol s, size_t offset, uint8_t width) {

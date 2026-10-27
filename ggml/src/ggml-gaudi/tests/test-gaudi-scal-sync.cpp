@@ -341,7 +341,9 @@ TEST(gaudi_scal_sync, comp_group_matches_payload_6) {
     g.mon_base         = 16;
     g.cq_id            = 0;
     g.long_sob_id      = 0x5C0;   // captured SOB index (objs + 0x1700 bytes)
-    g.sched_dccm       = 0x1000007FFCE90000ull;  // ARC0 DCCM (farm)
+    // ARC0 DCCM (farm) — sched_dccm is the 32-bit SM-payload address, so the
+    // low half of the 0x1000007FFCE90000 aperture VA is what lands in the packet
+    g.sched_dccm       = (uint32_t) 0x1000007FFCE90000ull;
     g.comp_group_index = 0;
     g.mon_index        = 0;
     g.with_isr         = true;  // the captured group wires the MSIX doorbell

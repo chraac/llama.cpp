@@ -35,7 +35,16 @@
 #include "../vendor/asic_reg/gaudi2/gaudi2_blocks.h"
 #include "../vendor/asic_reg/gaudi2/sob_glbl_regs.h"
 #include "../vendor/asic_reg/gaudi2/sob_objs_regs.h"
+// vendored HabanaLabs uapi layout: anonymous struct/union members trip
+// -Wpedantic; suppress at the include, keep the file upstream-verbatim
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
 #include "../vendor/gaudi2_packets.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include "../vendor/scal/gaudi2_stream_pkts.h"
 #include "hlthunk_stub_journal.h"
 

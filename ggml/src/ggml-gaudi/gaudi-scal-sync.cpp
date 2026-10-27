@@ -230,39 +230,37 @@ void emit_comp_group_monitors(cb::builder & b, const comp_group & g) {
     b.msg_long(sob_addr(g.dcore, g.sob_id), sm_objs::sob_obj_word(1, false, false), cb::barrier::none);
     // 3. master monitor: num_writes payload writes, incrementing the long SO
     //    (op=1, long=1, val=1)
-    emit_monitor(b, {
-                       .dcore        = g.dcore,
-                       .mon_id       = g.mon_base,
-                       .config       = sm_objs::mon_config_word(false, false, g.master_writes - 1, false),
-                       .payload_addr = sob_addr(g.dcore, g.long_sob_id),
-                       .payload_data = sm_objs::SOB_LONG_INC,
-                   });
+    monitor_desc master{};
+    master.dcore        = g.dcore;
+    master.mon_id       = g.mon_base;
+    master.config       = sm_objs::mon_config_word(false, false, g.master_writes - 1, false);
+    master.payload_addr = sob_addr(g.dcore, g.long_sob_id);
+    master.payload_data = sm_objs::SOB_LONG_INC;
+    emit_monitor(b, master);
     // 4. CQ monitor: payload address = the CQ id, data = counter++
-    emit_monitor(b, {
-                       .dcore        = g.dcore,
-                       .mon_id       = g.mon_base + 1,
-                       .config       = sm_objs::mon_config_word(false, true, 0, g.with_isr),
-                       .payload_addr = g.cq_id,
-                       .payload_data = 1,
-                   });
+    monitor_desc cq{};
+    cq.dcore        = g.dcore;
+    cq.mon_id       = g.mon_base + 1;
+    cq.config       = sm_objs::mon_config_word(false, true, 0, g.with_isr);
+    cq.payload_addr = g.cq_id;
+    cq.payload_data = 1;
+    emit_monitor(b, cq);
     // 5. in-order monitor: increments the next SOB of the group
-    emit_monitor(b, {
-                       .dcore        = g.dcore,
-                       .mon_id       = g.mon_base + 2,
-                       .config       = 0,
-                       .payload_addr = sob_addr(g.dcore, g.sob_id + 1),
-                       .payload_data = sm_objs::sob_obj_word(1, false, true),
-                   });
+    monitor_desc inorder{};
+    inorder.dcore        = g.dcore;
+    inorder.mon_id       = g.mon_base + 2;
+    inorder.payload_addr = sob_addr(g.dcore, g.sob_id + 1);
+    inorder.payload_data = sm_objs::sob_obj_word(1, false, true);
+    emit_monitor(b, inorder);
     // 6. scheduler notification: sched_mon_exp_comp_fence_t into the
     //    scheduler's DCCM queue push register (so it can re-arm the master)
-    emit_monitor(b, {
-                       .dcore        = g.dcore,
-                       .mon_id       = g.mon_base + 3,
-                       .config       = 0,
-                       .payload_addr = sched_notify_addr(g.sched_dccm),
-                       .payload_data = sm_objs::sched_mon_exp_comp_fence(g.comp_group_index, g.mon_base,
-                                                                         g.dcore, g.mon_index),
-                   });
+    monitor_desc notify{};
+    notify.dcore        = g.dcore;
+    notify.mon_id       = g.mon_base + 3;
+    notify.payload_addr = sched_notify_addr(g.sched_dccm);
+    notify.payload_data = sm_objs::sched_mon_exp_comp_fence(g.comp_group_index, g.mon_base,
+                                                            g.dcore, g.mon_index);
+    emit_monitor(b, notify);
     // 7. arm the master at CMAX, equality (the group's SOB count saturates)
     b.msg_long(mon_addr(g.dcore, g.mon_base, mon_reg::arm),
                sm_objs::mon_arm_for_sob(g.sob_id, sm_objs::COMP_SYNC_GROUP_CMAX_TARGET, true),

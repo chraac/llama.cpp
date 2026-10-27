@@ -54,7 +54,16 @@
 #include "../gaudi-tpc-desc.h"
 #include "../gaudi-tpc-elf.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
+// vendored HabanaLabs uapi layout: anonymous struct/union members trip
+// -Wpedantic; suppress at the include, keep the file upstream-verbatim
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
 #include "../vendor/gaudi2_packets.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -1252,7 +1261,7 @@ int rung_tpc_launch() {
         return 1;
     }
 
-    if (const char * aa = getenv("GAUDI_TPC_ALLOC_AFTER"); aa != nullptr && aa[0] != ' ') {
+    if (const char * aa = getenv("GAUDI_TPC_ALLOC_AFTER"); aa != nullptr && aa[0] != '\0') {
         // does N completed LIN_DMA CS break the device allocator? (the backend's
         // first non-launch allocation after ~15 H2D/D2H copies fails)
         const uint32_t n_copies = (uint32_t) strtoul(aa, nullptr, 0);
@@ -3332,16 +3341,20 @@ int sm_env_check(hlthunk_session & s, const hlthunk_hw_ip_info & hw_ip, uint32_t
     b.msg_long(smsync::sob_addr(dcore, ids.sob), sm_objs::SOB_LONG_RESET, cb::barrier::none);
     b.msg_long(smsync::sob_addr(dcore, ids.sob), sm_objs::sob_obj_word(0, false, false),
                cb::barrier::none);  // probe: start from 0 so the arm's ==1 fires
-    smsync::emit_monitor(b, { .dcore = dcore,
-                              .mon_id = mon_base,
-                              .config = sm_objs::mon_config_word(false, false, 3, false),
-                              .payload_addr = smsync::sob_addr(dcore, ids.sob + 1),
-                              .payload_data = sm_objs::SOB_LONG_INC });
-    smsync::emit_monitor(b, { .dcore = dcore,
-                              .mon_id = mon_base + 1,
-                              .config = sm_objs::mon_config_word(false, true, 0, false),
-                              .payload_addr = ids.cq,
-                              .payload_data = 1 });
+    smsync::monitor_desc probe_master{};
+    probe_master.dcore        = dcore;
+    probe_master.mon_id       = mon_base;
+    probe_master.config       = sm_objs::mon_config_word(false, false, 3, false);
+    probe_master.payload_addr = smsync::sob_addr(dcore, ids.sob + 1);
+    probe_master.payload_data = sm_objs::SOB_LONG_INC;
+    smsync::emit_monitor(b, probe_master);
+    smsync::monitor_desc cq_mon{};
+    cq_mon.dcore        = dcore;
+    cq_mon.mon_id       = mon_base + 1;
+    cq_mon.config       = sm_objs::mon_config_word(false, true, 0, false);
+    cq_mon.payload_addr = ids.cq;
+    cq_mon.payload_data = 1;
+    smsync::emit_monitor(b, cq_mon);
     // arm the CQ monitor too: the long-form set is scal's shape, but the
     // active probe needs the monitor that owns the counter (scal arms only
     // the master because its CQ monitor is reached through the group cascade)

@@ -60,7 +60,6 @@ TEST(AddF32Gaudi2, EdgeValues) {
     SimTensor o({8}, tpc_lib_api::DATA_F32);
 
     const float inf = std::numeric_limits<float>::infinity();
-    const float nan = std::numeric_limits<float>::quiet_NaN();
     const float av[8] = {0.0f, 0.0f, 3.4e38f, -3.4e38f, 1.0f, -1.0f, 1.0f, inf};
     const float bv[8] = {0.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, inf, -inf};
     memcpy(a.f32(), av, sizeof(av));

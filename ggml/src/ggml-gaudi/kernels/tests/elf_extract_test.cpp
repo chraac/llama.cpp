@@ -14,7 +14,16 @@
 #include <vector>
 
 #include "../../gaudi-tpc-elf.h"
+// vendored probe header: it pulls in the proprietary gc_interface.h, whose
+// anonymous structs trip -Wpedantic; suppress at the include, keep vendor verbatim
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
 #include "../../vendor/tpc_elf_api.hpp"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace {
 

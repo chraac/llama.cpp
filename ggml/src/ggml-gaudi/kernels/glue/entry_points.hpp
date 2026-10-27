@@ -9,8 +9,17 @@
 
 #include <cstdint>
 
+// proprietary-marked vendor headers — never edit them; the anonymous-struct
+// pedantic noise they emit under -Wpedantic is suppressed at the include site
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
 #include <gc_interface.h>
 #include <tpc_kernel_lib_interface.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace ggml::gaudi::glue {
 

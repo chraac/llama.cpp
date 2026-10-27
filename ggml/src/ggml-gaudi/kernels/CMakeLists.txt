@@ -48,7 +48,10 @@ endforeach()
 # sim-harness kernels additionally wrap into an x86 object for the glue .so
 foreach(k add_f32 gemv_f32 gemv_bf16)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
-        COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64 ./${k}_gaudi2.o ./${k}_gaudi2_x86.o
+        COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
+                --add-section .note.GNU-stack=/dev/null
+                --set-section-flags .note.GNU-stack=noload,readonly
+                ./${k}_gaudi2.o ./${k}_gaudi2_x86.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
         VERBATIM)
@@ -82,7 +85,10 @@ foreach(r 2 4 8 16)
     add_custom_target(gemv_f32_r${r}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o ${BLOCK_R_ASM})
 
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2_x86.o
-        COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64 ./gemv_f32_r${r}_gaudi2.o ./gemv_f32_r${r}_gaudi2_x86.o
+        COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
+                --add-section .note.GNU-stack=/dev/null
+                --set-section-flags .note.GNU-stack=noload,readonly
+                ./gemv_f32_r${r}_gaudi2.o ./gemv_f32_r${r}_gaudi2_x86.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o
         VERBATIM)

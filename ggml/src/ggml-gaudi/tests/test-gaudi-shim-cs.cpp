@@ -30,7 +30,16 @@
 
 #include "../gaudi-hlthunk-shim.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
+// vendored HabanaLabs uapi layout: anonymous struct/union members trip
+// -Wpedantic; suppress at the include, keep the file upstream-verbatim
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
 #include "../vendor/gaudi2_packets.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #include <gtest/gtest.h>
 

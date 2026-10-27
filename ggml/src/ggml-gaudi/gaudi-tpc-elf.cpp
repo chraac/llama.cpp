@@ -171,7 +171,6 @@ bool load_tpc_elf(const void * elf, size_t size, tpc_elf & out, std::string & er
     if (kinfo) {
         // "KERNELINFOBEGIN KernelName:[<name>] #KERNELINFOEND"
         const char *        needle = "KernelName:[";
-        const char *        b      = (const char *) kinfo->data;
         const unsigned char * hay  = kinfo->data;
         const auto *        first  = std::search(hay, hay + kinfo->size, (const unsigned char *) needle,
                                                 (const unsigned char *) needle + strlen(needle));
