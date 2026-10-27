@@ -150,8 +150,10 @@ std::uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir
         // partial staging is a probe path, not a correct launch: the f32
         // reduction pattern lives outside the 64 KB func32 payload, so a
         // reduce would silently sum the wrong lane count. Refuse unless the
-        // operator explicitly asks for the probe form.
-        if (getenv("GGML_GAUDI_LUT_PARTIAL") == nullptr && !replicate) {
+        // operator explicitly asks for the probe form. (Empty-string check:
+        // docker compose forwards unset knobs as "".)
+        const char * partial = getenv("GGML_GAUDI_LUT_PARTIAL");
+        if ((partial == nullptr || partial[0] == '\0') && !replicate) {
             GGML_LOG_ERROR("ggml-gaudi: only the 64 KB func32 LUT payload is present; "
                            "reduction kernels need the full arena (tpc_func_lut.bin). "
                            "Set GGML_GAUDI_LUT_PARTIAL=1 to stage it anyway (probe only)\n");
