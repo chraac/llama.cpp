@@ -1707,8 +1707,18 @@ int rung_gemv_probe() {
 //
 //   GAUDI_PDMA_MB        payload MiB (default 235 ≈ a k=14336 weight matrix)
 //   GAUDI_PDMA_CHUNK_KB  LIN_DMA packet KiB (default 64 — the proven-safe size)
-//   GAUDI_PDMA_CHANNELS  PDMA engines to spread the payload over (default 1;
+//   GAUDI_PDMA_CHANNELS  DMA engines to spread the payload over (default 1;
 //                        clamped to hw.pdma_user_owned_ch_mask)
+//   GAUDI_PDMA_ENGINE    pdma (default) | edma
+//                        WARNING: edma FAULTS THE DEVICE on this card. The
+//                        submission is accepted (seq != 0) but the engine never
+//                        retires: dmesg shows `EDMA0_QM: err cause: CQ AXI HBW
+//                        error, qid = 8` + `EDMA_0-RAZWI SHARED RR HBW RD
+//                        error, address 0xfff0000100200e00` + `Going to reset
+//                        device`. The EDMA QMAN has no completion queue
+//                        configured -- that is the scal/FW configureCQs work
+//                        (h3-notes §18), not a DMA detail. Recovery: ~60 s for
+//                        the FW reload. h4-oracle-notes §10.
 //   GAUDI_PDMA_RUNS      timed repeats (default 10)
 int rung_pdma_bw() {
     const uint32_t mb      = gemv_env_u32("GAUDI_PDMA_MB", 235);
@@ -1747,12 +1757,29 @@ int rung_pdma_bw() {
         }
     }
 
-    // channels: one PDMA engine per chunk of ONE CS, so the measured number is
-    // the aggregate a tiling design could actually reach (a single engine is
-    // ~62 GB/s — h4-notes §10). Clamped to the user-owned channel mask.
+    // channels: one DMA engine per chunk of ONE CS, so the measured number is
+    // the aggregate a tiling design could actually reach (a single QMAN PDMA
+    // stream is ~62 GB/s — h4-notes §10). Clamped to the user-owned channel
+    // mask. GAUDI_PDMA_ENGINE=edma switches to the device↔device engine class
+    // (one per dcore, qids pinned in gaudi-qids.h) — the plan's §6.3 nominates
+    // EDMA for exactly this direction, and this card advertises 8 of them
+    // while pdma_user_owned_ch_mask is 0.
+    const bool edma = [] {
+        const char * v = getenv("GAUDI_PDMA_ENGINE");
+        return v != nullptr && strcmp(v, "edma") == 0;
+    }();
     uint32_t              chans = gemv_env_u32("GAUDI_PDMA_CHANNELS", 1);
     std::vector<uint32_t> qids;
-    {
+    if (edma) {
+        const uint32_t all[4] = { GAUDI2_QID_DCORE0_EDMA_0_0, GAUDI2_QID_DCORE1_EDMA_0_0,
+                                  GAUDI2_QID_DCORE2_EDMA_0_0, GAUDI2_QID_DCORE3_EDMA_0_0 };
+        for (uint32_t i = 0; i < 4 && qids.size() < chans; i++) {
+            qids.push_back(all[i]);
+        }
+        if (qids.empty()) {
+            qids.push_back(GAUDI2_QID_DCORE0_EDMA_0_0);
+        }
+    } else {
         const uint64_t mask = s.hw_ip().pdma_user_owned_ch_mask;
         for (uint32_t ch = 0; ch < 32 && qids.size() < chans; ch++) {
             if ((mask & (1ull << ch)) != 0) {
@@ -1762,8 +1789,8 @@ int rung_pdma_bw() {
         if (qids.empty()) {
             qids.push_back(s.copy_qid());  // mask empty on the CI stub
         }
-        chans = (uint32_t) qids.size();
     }
+    chans = (uint32_t) qids.size();
     const uint64_t slice = ((bytes / chans) / chunk) * chunk;  // whole packets per engine
 
     std::vector<hlthunk_session::cb_buffer> cbs(chans);
