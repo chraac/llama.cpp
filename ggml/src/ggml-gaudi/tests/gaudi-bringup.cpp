@@ -1757,18 +1757,37 @@ int rung_gemv_perf() {
         }  // handles leak with the process (bring-up rung)
     }
 
+    // GAUDI_GEMV_ACT_SRAM=1: stage the activation in SRAM and point its
+    // descriptor there. Tests protential-optimization K6 — every output row
+    // re-reads the whole K-vector, so at N rows the activation traffic is
+    // N*K*4 B = the weight traffic exactly. If those re-reads miss the TPC
+    // cache, half the DRAM bandwidth goes to x and this removes it (one 57 KB
+    // staging copy per launch buys 235 MB of reads back). No kernel change:
+    // the descriptor base is just a different device VA.
+    const bool act_sram = gemv_env_u32("GAUDI_GEMV_ACT_SRAM", 0) != 0;
+    const uint64_t act_va = act_sram ? s.hw_ip().sram_base_address + 0x200000 : x_va;
+    if (act_sram && (s.hw_ip().sram_base_address == 0 ||
+                     s.hw_ip().sram_size < 0x200000 + (uint64_t) k * 4)) {
+        printf("[GEMV PERF FAIL] GAUDI_GEMV_ACT_SRAM: SRAM too small (%llu B)\n",
+               (unsigned long long) s.hw_ip().sram_size);
+        hlthunk_close(fd);
+        return 1;
+    }
+
     // deterministic data (gemv_probe's): x = 1, w[k,row] = row, {K,N} FCD-first
     std::vector<float> x(k, 1.0f), w((size_t) k * n), o((size_t) o_elems, -12345.0f);
     for (size_t i = 0; i < w.size(); i++) {
         w[i] = (float) (i / k);  // element (k,row) sits at row*K + k
     }
-    if (!(sram_write(fd, s, x_va, x.data(), x.size() * sizeof(float), "x") &&
+    if (!(sram_write(fd, s, act_va, x.data(), x.size() * sizeof(float), "x") &&
           sram_write(fd, s, w_va, w.data(), w.size() * sizeof(float), "w") &&
           sram_write(fd, s, o_va, o.data(), o.size() * sizeof(float), "o"))) {
         printf("[GEMV PERF FAIL] staging\n");
         hlthunk_close(fd);
         return 1;
     }
+    printf("[GEMV PERF] activation %s (0x%llx)\n", act_sram ? "in SRAM" : "in DRAM",
+           (unsigned long long) act_va);
 
     launcher * l = create_hlthunk_launcher(fd);
     if (l == nullptr) {
@@ -1780,7 +1799,7 @@ int rung_gemv_perf() {
     gaudi_launch_desc   d   = {};
     d.kernel_name    = kname.c_str();
     d.index_space[0] = (n + rows - 1) / rows;  // one work item per R-row block
-    d.tensors[0]     = { x_va, { k, 0, 0, 0, 0 }, 4 };
+    d.tensors[0]     = { act_va, { k, 0, 0, 0, 0 }, 4 };
     d.tensors[1]     = { w_va, { k, n, 0, 0, 0 }, 4 };  // stays 2-D: block kernels read N
     d.tensors[2]     = { o_va, { (uint32_t) o_elems, 0, 0, 0, 0 }, 4 };
     d.n_inputs       = 2;
