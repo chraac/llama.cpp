@@ -1855,6 +1855,102 @@ int rung_pdma_bw() {
     return 0;
 }
 
+// ⓜ imac_probe — v_i8_mac_x2_acc16_b semantics (Q8_0 groundwork, K8a).
+//
+// Runs ONE integer MAC and reads the int16 accumulators back, so the operand ->
+// lane mapping, the products-per-lane count and the overflow behaviour come
+// from silicon rather than from guesswork. Pattern: a[i] = i & 0x7f, b = 1.
+// With b == 1 every accumulator lane holds the sum of the a-elements that feed
+// it, so the readback names those indices directly.
+int rung_imac_probe() {
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[IMAC FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[IMAC FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint64_t a_bytes = 512, b_bytes = 512, o_bytes = 512;  // o = 256 int16
+    uint64_t       a_va = 0, b_va = 0, o_va = 0;
+    {
+        const uint64_t sizes[3] = { a_bytes, b_bytes, o_bytes };
+        uint64_t *     vas[3]   = { &a_va, &b_va, &o_va };
+        for (int i = 0; i < 3; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[IMAC FAIL] DRAM alloc %d\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+
+    std::vector<int8_t>  a(a_bytes), b(b_bytes, 1);
+    std::vector<int16_t> o(256, -9999);
+    if (!s.copy_h2d_direct(b_va, b.data(), b_bytes)) {
+        printf("[IMAC FAIL] staging b\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[IMAC FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    gaudi_launch_desc d = {};
+    d.kernel_name       = "ggml_imac_probe";
+    d.index_space[0]    = 1;
+    d.tensors[0]        = { a_va, { 512, 0, 0, 0, 0 }, 1, {} };
+    d.tensors[1]        = { b_va, { 512, 0, 0, 0, 0 }, 1, {} };
+    d.tensors[2]        = { o_va, { 256, 0, 0, 0, 0 }, 2, {} };
+    d.n_inputs          = 2;
+    d.n_outputs         = 1;
+
+    // Impulse response: a = 0 except a[p] = 1, b = 1 everywhere. Each output
+    // lane reports which operand lanes reach it (and how many times), which is
+    // the operand -> lane map the Q8_0 kernel has to be built around.
+    printf("[IMAC] impulse response (a[p] = 1, b = 1):\n");
+    for (int p = 0; p < 256; p++) {
+        if (p != 0 && p != 1 && p != 31 && p != 32 && p != 63 && p != 64 && p != 127 && p != 128 &&
+            p != 129 && p != 192 && p != 255) {
+            continue;
+        }
+        std::fill(a.begin(), a.end(), (int8_t) 0);
+        a[p] = 1;
+        if (!s.copy_h2d_direct(a_va, a.data(), a_bytes)) {
+            printf("[IMAC FAIL] staging a (p=%d)\n", p);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        if (l->launch(d) != 0 || !s.copy_d2h_direct(o.data(), o_va, o_bytes)) {
+            printf("[IMAC FAIL] p=%d launch/readback\n", p);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        printf("[IMAC]  a[%3d] -> lanes:", p);
+        for (int i = 0; i < 256; i++) {
+            if (o[i] != 0) {
+                printf(" %d=%d", i, o[i]);
+            }
+        }
+        printf("\n");
+    }
+    delete l;
+    hlthunk_close(fd);
+    return 0;
+}
+
 int rung_gemv_perf() {
     const uint32_t k      = gemv_env_u32("GAUDI_GEMV_K", 14336);
     const uint32_t n      = gemv_env_u32("GAUDI_GEMV_N", 4096);
@@ -4373,6 +4469,8 @@ int main(int argc, char ** argv) {
         rc = rung_gemv_probe();
     } else if (rung == "gemv_perf") {
         rc = rung_gemv_perf();
+    } else if (rung == "imac_probe") {
+        rc = rung_imac_probe();
     } else if (rung == "pdma_bw") {
         rc = rung_pdma_bw();
     } else if (rung == "tpc_replay") {
