@@ -124,11 +124,20 @@ class hlthunk_launcher final : public launcher {
                                   ? tpc::make_tensor_strided(v.device_addr, v.dims, v.strides, v.element_size)
                                   : tpc::make_tensor(v.device_addr, v.dims, v.element_size);
         }
-        // Completion: the TPC adds 1 to dcore0's SOB when the descriptor retires.
-        // The address is the 32-bit SM offset the captured reference uses; zero
-        // faults the device (§24), so it is not optional.
+        // Completion: the TPC adds 1 to its dcore's SOB when the descriptor
+        // retires. The address is the 32-bit SM offset the captured reference
+        // uses; zero faults the device (§24), so it is not optional.
+        //
+        // S9: the SM a QMAN can message is its OWN dcore's (§17.2), so the
+        // address is per-partition, not global — building every partition
+        // against dcore0's SOB makes dcore1-3 QMANs write across dcores and
+        // the SM answers with an AXI error ("calculated SO value
+        // overflow/underflow") that resets the device (h4-oracle-notes §7).
+        // objs_base(dcore) = 0x1000007FFC100000 + dcore*0x200000, and the SO
+        // lives at +0x6D8, so the low-32 offset steps by 0x200000 per dcore.
+        // GGML_GAUDI_SO_FIXED=<hex> pins one address for probing.
         desc.so.message       = 0x80000001u;
-        desc.so.addr          = 0xFC1006D8u;
+        desc.so.addr          = 0xFC1006D8u;  // default: dcore0; per-part below
         desc.k.kernel_base_lo = (uint32_t) (kernel->device_addr & 0xFFFFFFFFu);
         desc.k.kernel_base_hi = (uint32_t) (kernel->device_addr >> 32);
         for (uint32_t i = 0; i < 5; i++) {
@@ -200,8 +209,20 @@ class hlthunk_launcher final : public launcher {
         std::vector<uint8_t>               stage((size_t) parts * 0x2000, 0);
         std::vector<hlthunk_session::cb_at> chunks;
         chunks.reserve(parts);
+
+        uint64_t so_fixed = 0;
+        if (const char * v = getenv("GGML_GAUDI_SO_FIXED"); v != nullptr && v[0] != '\0') {
+            so_fixed = strtoull(v, nullptr, 0) & 0xFFFFFFFFu;
+        }
+
         for (uint32_t part = 0; part < parts; part++) {
+            const uint32_t qid   = gaudi2_tpc_qid(tpc_ids_[part], 0);
+            const uint32_t dcore = gaudi2_qid_dcore(qid);
+
             tpc::desc pd   = desc;
+            // S9: the completion SO lives in the submitting QMAN's own dcore
+            pd.so.addr     = so_fixed != 0 ? (uint32_t) so_fixed
+                                           : 0xFC1006D8u + (dcore < 4 ? dcore : 0) * 0x200000u;
             pd.k.tid[0][0] = part * rows_per;
             pd.k.tid[0][1] = part * rows_per >= items ? 0
                                                      : std::min(rows_per, items - part * rows_per);
@@ -221,8 +242,7 @@ class hlthunk_launcher final : public launcher {
             memcpy(stage.data() + (size_t) part * 0x2000, prog.bytes().data(), cb_size);
             // Phase 3: the partition's qid comes from the enabled-TPC list, so
             // partitions fan across dcore0-3 instead of looping over dcore0
-            chunks.push_back({ sram_cb_va_ + (uint64_t) part * 0x2000, cb_size,
-                               gaudi2_tpc_qid(tpc_ids_[part], 0) });
+            chunks.push_back({ sram_cb_va_ + (uint64_t) part * 0x2000, cb_size, qid });
         }
         if (chunks.empty()) {
             return -1;

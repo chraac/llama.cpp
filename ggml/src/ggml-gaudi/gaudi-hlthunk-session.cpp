@@ -435,8 +435,10 @@ bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t 
     }
     // large userptr mappings are not reliable in one shot (the 24-partition
     // launch staging is 192 KB and failed outright — "CB staging failed" — then
-    // took the device down), so copy in fixed chunks
-    constexpr size_t kChunk = 32 * 1024;
+    // took the device down). Split above 64 KB only: every staging copy costs
+    // its own CS submit+wait (~0.4 ms), so chunking the common 48 KB launch
+    // would double that cost (measured: 1188 -> 1577 us on six partitions).
+    constexpr size_t kChunk = 64 * 1024;
     bool             ok     = true;
     for (size_t off = 0; off < size && ok; off += kChunk) {
         const size_t   n   = std::min(kChunk, size - off);
