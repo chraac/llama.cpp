@@ -27,10 +27,15 @@
 // test-backend-ops compares green end-to-end with zero hardware.
 
 #include "gaudi-launch.h"
+
+#include "gaudi-hlthunk-shim.h"
 #include "ggml-impl.h"
 
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <vector>
 
 namespace ggml::gaudi {
@@ -45,6 +50,12 @@ bool gaudi_mock_env_compute() {
 class mock_launcher : public launcher {
     std::vector<gaudi_launch_desc> records_;
     bool                           compute_ = false;
+    int                            fd_      = -1;  // backend fd (scratch/repack); -1 standalone
+    struct scratch_alloc {
+        uint64_t handle;
+        uint64_t va;
+    };
+    std::map<size_t, scratch_alloc> scratch_;
 
     // ADD: 2 inputs, 1 output, all element_size == 4, flattened 1-D, and
     // index_space[0] = ceil(elements / 64) work items. Semantics:
@@ -79,8 +90,39 @@ class mock_launcher : public launcher {
     }
 
   public:
-    mock_launcher() : compute_(gaudi_mock_env_compute()) {
-        GGML_LOG_INFO("gaudi-mock: launcher up (compute %s)\n", compute_ ? "on" : "off");
+    explicit mock_launcher(int fd = -1) : compute_(gaudi_mock_env_compute()), fd_(fd) {
+        GGML_LOG_INFO("gaudi-mock: launcher up (compute %s, fd %d)\n", compute_ ? "on" : "off", fd_);
+    }
+
+    ~mock_launcher() override {
+        for (auto & [bytes, s] : scratch_) {
+            (void) bytes;
+            hlthunk_memory_unmap(fd_, s.va);
+            hlthunk_device_memory_free(fd_, s.handle);
+        }
+    }
+
+    int device_fd() const override { return fd_; }
+
+    // same contract as the hlthunk launcher's scratch: launcher-owned,
+    // cached by size. Under the CI stub a device VA is a host pointer, so the
+    // CPU-compute path below reads/writes the same buffer the kernels would.
+    uint64_t scratch(size_t bytes) override {
+        if (fd_ < 0 || bytes == 0) {
+            return 0;
+        }
+        const auto it = scratch_.find(bytes);
+        if (it != scratch_.end()) {
+            return it->second.va;
+        }
+        const uint64_t handle = hlthunk_device_memory_alloc(fd_, bytes, 0, true, false);
+        const uint64_t va     = handle != 0 ? hlthunk_device_memory_map(fd_, handle, 0) : 0;
+        if (va == 0) {
+            GGML_LOG_ERROR("gaudi-mock: scratch: %zu B alloc/map failed%c", bytes, 10);
+            return 0;
+        }
+        scratch_[bytes] = scratch_alloc{ handle, va };
+        return va;
     }
 
     // MUL_MAT GEMV: w {K,N} FCD-first, x {K}, out {N}; one work item per row
@@ -161,6 +203,97 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // Q2: activation quantizer reference — x {K} f32 -> x_q {K} i8, x_d
+    // {K/32} f32. Same arithmetic as the TPC kernel (amax/127, clamp to
+    // +/-127); the kernel rounds half-to-even, this rounds half away from
+    // zero, which can differ by one count on an exact tie.
+    int compute_quantize_q8_1(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 1 || d.n_outputs != 2) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_quantize_q8_1: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];
+        const gaudi_tensor_view & xq = d.tensors[1];
+        const gaudi_tensor_view & xd = d.tensors[2];
+        if (x.element_size != 4 || xq.element_size != 1 || xd.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_quantize_q8_1: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        const uint32_t k  = x.dims[0];
+        const uint32_t nb = k / 32;
+        const float *  px = (const float *) x.device_addr;
+        int8_t *       pq = (int8_t *) xq.device_addr;
+        float *        pd = (float *) xd.device_addr;
+
+        for (uint32_t b = 0; b < nb; b++) {
+            const uint32_t k0 = b * 32;
+            float          amax = 0.0f;
+            for (uint32_t i = 0; i < 32; i++) {
+                const float v = fabsf(px[k0 + i]);
+                amax          = v > amax ? v : amax;
+            }
+            const float scale = amax / 127.0f;
+            const float id    = amax != 0.0f ? 1.0f / scale : 0.0f;
+            for (uint32_t i = 0; i < 32; i++) {
+                float q = px[k0 + i] * id;
+                q       = q > 127.0f ? 127.0f : (q < -127.0f ? -127.0f : q);
+                pq[k0 + i] = (int8_t) roundf(q);
+            }
+            pd[b] = scale;
+        }
+        return 0;
+    }
+
+    // Q8_0 GEMV reference over the REPACKED layout — this is the executable
+    // statement of the kernel's data contract (q8_0-plan.md §3): within each
+    // 256-row block, byte position p carries row (p>>1) + 128*(p&1), and the
+    // weight scales stay in natural row order.
+    int compute_gemv_q8_0(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 4 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q8_0_lanes: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K}
+        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32}
+        const gaudi_tensor_view & wq = d.tensors[2];  // w_q flat {N*K}
+        const gaudi_tensor_view & wd = d.tensors[3];  // w_d {N, K/32}
+        const gaudi_tensor_view & o  = d.tensors[4];
+
+        if (x.element_size != 1 || xd.element_size != 4 || wq.element_size != 1 || wd.element_size != 2 ||
+            o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q8_0_lanes: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        const uint32_t k     = x.dims[0];
+        const uint32_t nb    = k / 32;
+        const uint32_t n_pad = wd.dims[0];  // padded rows (repack multiple of 256)
+        const uint32_t n     = o.dims[0];   // real rows: the tail store is predicated on this
+
+        const int8_t *   qx = (const int8_t *) x.device_addr;
+        const float *    dx = (const float *) xd.device_addr;
+        const int8_t *   qw = (const int8_t *) wq.device_addr;
+        const uint16_t * dw = (const uint16_t *) wd.device_addr;
+        float *          po = (float *) o.device_addr;
+
+        for (uint32_t row = 0; row < n; row++) {
+            const uint32_t blk = row / 256;
+            const uint32_t loc = row % 256;
+            const uint32_t pos = blk * 256 + (loc < 128 ? 2 * loc : 2 * (loc - 128) + 1);
+            float          acc = 0.0f;
+            for (uint32_t b = 0; b < nb; b++) {
+                int32_t isum = 0;
+                for (uint32_t kk = 0; kk < 32; kk++) {
+                    isum += (int32_t) qw[(size_t) (b * 32 + kk) * n_pad + pos] * (int32_t) qx[b * 32 + kk];
+                }
+                acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * dx[b];
+            }
+            po[row] = acc;
+        }
+        return 0;
+    }
+
     int launch(const gaudi_launch_desc & d) override {
         records_.push_back(d);
 
@@ -178,6 +311,14 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_gemv_f16") == 0) {
             return compute_gemv_w2(d, /*bf16*/ false);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_quantize_q8_1") == 0) {
+            return compute_quantize_q8_1(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes") == 0) {
+            return compute_gemv_q8_0(d);
         }
 
         // block-GEMV variants (H4 Phase 2): same CPU math — the blocking is
@@ -224,7 +365,7 @@ launcher * create_launcher(launch_mode mode, int fd) {
             return l;
         }
         GGML_LOG_WARN("gaudi-launch: hlthunk launcher unavailable — falling back to mock\n");
-        return new mock_launcher();
+        return new mock_launcher(fd);
     }
 #else
     if (m == launch_mode::HLTHUNK) {
@@ -232,7 +373,7 @@ launcher * create_launcher(launch_mode mode, int fd) {
     }
 #endif
 
-    return new mock_launcher();
+    return new mock_launcher(fd);
 }
 
 }  // namespace ggml::gaudi

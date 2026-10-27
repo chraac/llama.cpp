@@ -31,12 +31,18 @@
 
 #include <cstring>
 
+// Weight repack cache.
+//
+// K5 lanes=rows (f32, opt-in): the tensor unit will not walk a non-unit dim0
+// stride, so the weights must be copied N-fastest.
+// Q8_0 (the int8 dot kernel): the `mac.i8` deinterleaves its operands, so rows
+// must additionally be permuted inside each 256-row block, and the per-block
+// scales split into their own fp16 plane.
+//
+// Both forms are one-time materialisations keyed by (tensor, source VA) and
+// dropped when the tensor is rewritten or its buffer goes away. One entry can
+// own several device allocations (Q8_0 needs w_q and w_d).
 #if defined(__GNUC__) || defined(__clang__)
-// K5 weight repack: the lanes=rows GEMV needs the weights N-fastest (the
-// tensor unit will not walk a non-unit dim0 stride — h4-oracle-notes §6), so
-// the first GEMV on a tensor materialises a transposed device copy. One-time
-// cost per weight tensor, and the copy lives beside the original (2x device
-// memory for f32 weights) — GGML_GAUDI_GEMV_LANES=0 disables the whole path.
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-hlthunk-shim.h"
 
@@ -46,24 +52,60 @@
 
 namespace {
 
+struct repack_alloc {
+    uint64_t handle = 0;
+    uint64_t va     = 0;
+};
+
 struct repack_entry {
-    int      fd;      // the device fd the copy was allocated on
-    uint64_t src;     // the tensor's device VA when the copy was taken
-    uint64_t handle;  // device allocation holding the N-fastest copy
-    uint64_t va;      // its mapped device VA
+    int                       fd = -1;
+    uint64_t                  src = 0;  // the tensor's device VA when copied
+    std::vector<repack_alloc> allocs;
 };
 
 std::map<const ggml_tensor *, repack_entry> g_repack;
 std::mutex                                  g_repack_mu;
 
+void repack_release_allocs(int fd, std::vector<repack_alloc> allocs) {
+    for (auto & a : allocs) {
+        if (a.va != 0) {
+            hlthunk_memory_unmap(fd, a.va);
+        }
+        if (a.handle != 0) {
+            hlthunk_device_memory_free(fd, a.handle);
+        }
+    }
+}
+
 void repack_release(int fd, repack_entry & e) {
-    if (e.va != 0) {
-        hlthunk_memory_unmap(fd, e.va);
-    }
-    if (e.handle != 0) {
-        hlthunk_device_memory_free(fd, e.handle);
-    }
+    repack_release_allocs(fd, e.allocs);
     e = repack_entry{};
+}
+
+// device allocation + mapping for a repack copy; empty on failure
+repack_alloc repack_alloc_device(int fd, size_t bytes) {
+    repack_alloc a;
+    a.handle = hlthunk_device_memory_alloc(fd, bytes, 0, /*contiguous*/ true, false);
+    if (a.handle != 0) {
+        a.va = hlthunk_device_memory_map(fd, a.handle, 0);
+    }
+    if (a.va == 0) {
+        if (a.handle != 0) {
+            hlthunk_device_memory_free(fd, a.handle);
+        }
+        a = repack_alloc{};
+    }
+    return a;
+}
+
+// drop (and free) whatever the cache holds for w — a stale entry if the
+// tensor was rewritten, or the entry being replaced (caller holds the lock)
+void repack_drop(int fd, const ggml_tensor * w) {
+    const auto it = g_repack.find(w);
+    if (it != g_repack.end()) {
+        repack_release(it->second.fd >= 0 ? it->second.fd : fd, it->second);
+        g_repack.erase(it);
+    }
 }
 
 // returns the N-fastest device VA for w, materialising it on first use (0 on
@@ -71,15 +113,10 @@ void repack_release(int fd, repack_entry & e) {
 uint64_t repack_ensure(int fd, const ggml_tensor * w) {
     std::lock_guard<std::mutex> lock(g_repack_mu);
 
-    const uint64_t src_va = (uint64_t) w->data;
-    auto           it     = g_repack.find(w);
-    if (it != g_repack.end() && it->second.src == src_va) {
-        return it->second.va;
+    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
+        return it->second.allocs[0].va;
     }
-    if (it != g_repack.end()) {  // the tensor was rewritten underneath us
-        repack_release(fd, it->second);
-        g_repack.erase(it);
-    }
+    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
 
     const uint32_t k     = (uint32_t) w->ne[0];
     const uint32_t n     = (uint32_t) w->ne[1];
@@ -89,7 +126,7 @@ uint64_t repack_ensure(int fd, const ggml_tensor * w) {
     ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
 
     std::vector<float> src(count);
-    if (!s.copy_d2h(src.data(), src_va, bytes)) {
+    if (!s.copy_d2h(src.data(), (uint64_t) w->data, bytes)) {
         GGML_LOG_ERROR("ggml-gaudi: K5 repack: reading the weight back failed\n");
         return 0;
     }
@@ -101,33 +138,98 @@ uint64_t repack_ensure(int fd, const ggml_tensor * w) {
     }
     std::vector<float>().swap(src);
 
-    const uint64_t handle = hlthunk_device_memory_alloc(fd, bytes, 0, /*contiguous*/ true, false);
-    if (handle == 0) {
+    repack_alloc a = repack_alloc_device(fd, bytes);
+    if (a.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: K5 repack: %.1f MiB allocation failed — using the row kernel\n",
                       bytes / 1024.0 / 1024.0);
         return 0;
     }
-    const uint64_t va = hlthunk_device_memory_map(fd, handle, 0);
-    if (va == 0 || !s.copy_h2d(va, dst.data(), bytes)) {
+    if (!s.copy_h2d(a.va, dst.data(), bytes)) {
         GGML_LOG_WARN("ggml-gaudi: K5 repack: upload failed — using the row kernel\n");
-        if (va != 0) {
-            hlthunk_memory_unmap(fd, va);
-        }
-        hlthunk_device_memory_free(fd, handle);
+        repack_release_allocs(fd, { a });
         return 0;
     }
-    g_repack[w] = repack_entry{ fd, src_va, handle, va };
+    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { a } };
     if (getenv("GGML_GAUDI_REPACK_DEBUG") != nullptr) {
         float want[4] = { 0, 0, 0, 0 };  // w[0,0], w[0,1], w[0,2], w[0,3]
         float got[4]  = { 0, 0, 0, 0 };
-        s.copy_d2h(want, src_va, 4 * sizeof(float));
-        s.copy_d2h(got, va, 4 * sizeof(float));
+        s.copy_d2h(want, (uint64_t) w->data, 4 * sizeof(float));
+        s.copy_d2h(got, a.va, 4 * sizeof(float));
         GGML_LOG_INFO("ggml-gaudi: repack dbg row0 of w = %.4f %.4f %.4f %.4f | repacked[0..3] = %.4f %.4f %.4f %.4f\n",
                       want[0], want[1], want[2], want[3], got[0], got[1], got[2], got[3]);
     }
     GGML_LOG_INFO("ggml-gaudi: weight %u x %u repacked N-fastest (%.1f MiB)\n", k, n,
                   bytes / 1024.0 / 1024.0);
-    return va;
+    return a.va;
+}
+
+// Q8_0: read the row-contiguous ggml blocks back, permute on the host, upload
+// the two device planes the int8 GEMV reads (q8_0-plan.md §3).
+bool q8_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
+        w_q = it->second.allocs[0].va;
+        w_d = it->second.allocs[1].va;
+        return true;
+    }
+    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+
+    const uint32_t k  = (uint32_t) w->ne[0];
+    const uint32_t n  = (uint32_t) w->ne[1];
+    const uint32_t nb = k / 32;
+    if (k == 0 || n == 0 || nb == 0) {
+        return false;
+    }
+    // rows pad to the 256-row block the int8 kernel processes; the padded rows
+    // carry zero weights and zero scales, and the kernel predicates the tail
+    // store on the real N (q8_0-plan.md Q5)
+    const uint32_t n_pad = (n + 255) / 256 * 256;
+    // block_q8_0 = fp16 d + 32 int8 = 34 bytes, row-contiguous
+    const size_t src_bytes = (size_t) n * nb * 34;
+    if (ggml_nbytes(w) != src_bytes) {
+        GGML_LOG_ERROR("ggml-gaudi: Q8_0 repack: unexpected tensor size (%zu vs %zu)\n", ggml_nbytes(w),
+                       src_bytes);
+        return false;
+    }
+
+    ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
+
+    std::vector<uint8_t> host(src_bytes);
+    if (!s.copy_d2h(host.data(), (uint64_t) w->data, src_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: Q8_0 repack: reading the weight back failed\n");
+        return false;
+    }
+
+    // w_q: N_pad*K int8, row-permuted within 256-row blocks; w_d: N_pad*(K/32)
+    // fp16 scales in natural row order. ~1.06x the original tensor (the padding
+    // costs at most 255 rows).
+    const size_t wq_bytes = (size_t) n_pad * k;
+    const size_t wd_bytes = (size_t) n_pad * nb * 2;
+    std::vector<int8_t>   dst_q(wq_bytes, 0);
+    std::vector<uint16_t> dst_d((size_t) n_pad * nb, 0);
+    ggml::gaudi::q8_0_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
+    std::vector<uint8_t>().swap(host);
+
+    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    if (aq.va == 0 || ad.va == 0) {
+        GGML_LOG_WARN("ggml-gaudi: Q8_0 repack: %.1f MiB allocation failed — Q8_0 weights unavailable\n",
+                      (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    if (!s.copy_h2d(aq.va, dst_q.data(), wq_bytes) || !s.copy_h2d(ad.va, dst_d.data(), wd_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: Q8_0 repack: upload failed\n");
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    GGML_LOG_INFO("ggml-gaudi: Q8_0 weight %u x %u repacked (%.1f + %.1f MiB)\n", k, n,
+                  wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
+    w_q = aq.va;
+    w_d = ad.va;
+    return true;
 }
 
 }  // namespace
@@ -135,6 +237,11 @@ uint64_t repack_ensure(int fd, const ggml_tensor * w) {
 namespace ggml::gaudi {
 uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w) {
     return repack_ensure(fd, w);
+}
+
+bool gaudi_q8_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    w_q = w_d = 0;
+    return q8_repack_ensure(fd, w, w_q, w_d);
 }
 }  // namespace ggml::gaudi
 
@@ -175,8 +282,24 @@ uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w) {
     GGML_UNUSED(w);
     return 0;
 }
+
+bool gaudi_q8_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    GGML_UNUSED(fd);
+    GGML_UNUSED(w);
+    w_q = w_d = 0;
+    return false;
+}
 }  // namespace ggml::gaudi
 #endif
+
+// host-side permutation, straight from the row-contiguous ggml blocks:
+//   src:   row r, block b -> { fp16 d; int8 qs[32] } at (r*nb + b)*34
+//   dst_q: byte k*n + blk*256 + p  holds row blk*256 + (p>>1) + 128*(p&1)
+//   dst_d: element b*n + r        holds row r's block-b scale (fp16, verbatim)
+// The row interleave is the inverse of the measured `mac.i8` lane map
+// (lane = 128*(p&1) + (p>>1), h4-oracle-notes §11); w_d is NOT interleaved.
+// Defined in gaudi-q8-repack.cpp (device-free, so its unit test links it
+// without the whole launcher stack).
 
 // The tensor's data pointer IS its buffer's device VA (under the CI stub that
 // VA is a host mmap pointer, which is what makes the whole path testable).
@@ -271,6 +394,80 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 const uint32_t k = (uint32_t) w->ne[0];
 
                 ggml::gaudi::gaudi_launch_desc d = {};
+
+                // Q8_0 weights (catalogue K8a / D1): the int8 MAC kernel.
+                // Rows live in the 256 MAC lanes and K is the software loop,
+                // so the weight needs the interleaved repack and the
+                // activation needs quantizing first (x_q + x_d in launcher
+                // scratch). Rows pad up to a 256 multiple; the kernel
+                // predicates its tail store on the real output extent.
+                if (w->type == GGML_TYPE_Q8_0) {
+                    const uint32_t nb    = k / 32;
+                    const uint32_t n_pad = (n + 255) / 256 * 256;
+                    // GGML_GAUDI_Q8_TRACE: step-by-step progress, for card bring-up
+                    const bool trace = getenv("GGML_GAUDI_Q8_TRACE") != nullptr;
+                    if (nb == 0 || x->type != GGML_TYPE_F32 || (uint64_t) n_pad * k > 0x7FFFFFFFu ||
+                        l.device_fd() < 0) {
+                        return false;
+                    }
+                    uint64_t w_q = 0, w_d = 0;
+                    if (!ggml::gaudi::gaudi_q8_0_repack(l.device_fd(), w, w_q, w_d)) {
+                        return false;
+                    }
+                    const uint64_t x_q = l.scratch(k);
+                    const uint64_t x_d = l.scratch((size_t) nb * sizeof(float));
+                    if (x_q == 0 || x_d == 0) {
+                        return false;
+                    }
+                    if (trace) {
+                        GGML_LOG_INFO("ggml-gaudi: q8 trace: K %u N %u N_pad %u, w_q 0x%llx w_d 0x%llx "
+                                      "scratch 0x%llx/0x%llx\n", k, n, n_pad, (unsigned long long) w_q,
+                                      (unsigned long long) w_d, (unsigned long long) x_q,
+                                      (unsigned long long) x_d);
+                    }
+
+                    // 1) quantize the activation: {K} f32 -> {K} i8 + {K/32} f32
+                    ggml::gaudi::gaudi_launch_desc q = {};
+                    q.kernel_name    = "ggml_quantize_q8_1";
+                    q.index_space[0] = nb;
+                    q.tensors[0]     = gaudi_tensor_view(x);
+                    q.tensors[1]     = { x_q, { k, 0, 0, 0, 0 }, 1, {} };
+                    q.tensors[2]     = { x_d, { nb, 0, 0, 0, 0 }, 4, {} };
+                    q.n_inputs       = 1;
+                    q.n_outputs      = 2;
+                    if (trace) {
+                        GGML_LOG_INFO("ggml-gaudi: q8 trace: launching quantize\n");
+                    }
+                    if (l.launch(q) != 0) {
+                        GGML_LOG_ERROR("ggml-gaudi: q8: quantize launch failed\n");
+                        return false;
+                    }
+                    if (trace) {
+                        GGML_LOG_INFO("ggml-gaudi: q8 trace: quantize done\n");
+                    }
+
+                    // 2) int8 GEMV: w_q is flat bytes (k*N_pad + position),
+                    //    w_d is {N_pad, blocks} fp16 in natural row order.
+                    //    The output descriptor keeps the real N, which is what
+                    //    bounds the tail store.
+                    d.kernel_name    = "ggml_gemv_q8_0_lanes";
+                    d.index_space[0] = n_pad / 256;
+                    d.tensors[0]     = { x_q, { k, 0, 0, 0, 0 }, 1, {} };
+                    d.tensors[1]     = { x_d, { nb, 0, 0, 0, 0 }, 4, {} };
+                    d.tensors[2]     = { w_q, { n_pad * k, 0, 0, 0, 0 }, 1, {} };
+                    d.tensors[3]     = { w_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
+                    d.tensors[4]     = gaudi_tensor_view(dst);
+                    d.n_inputs       = 4;
+                    d.n_outputs      = 1;
+                    if (trace) {
+                        GGML_LOG_INFO("ggml-gaudi: q8 trace: launching gemv (items %u)\n", d.index_space[0]);
+                    }
+                    const int rc = l.launch(d);
+                    if (trace) {
+                        GGML_LOG_INFO("ggml-gaudi: q8 trace: gemv done rc=%d\n", rc);
+                    }
+                    return rc == 0;
+                }
 
                 // K5 (default): 64 output rows in the 64 lanes. Needs a
                 // N-fastest weight copy — the tensor unit will not walk a

@@ -1,0 +1,71 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-q8-repack.cpp — the host-side Q8_0 weight permutation (q8_0-plan.md
+// §3). Deliberately device-free: no hlthunk, no session, no ggml — just the
+// byte layout — so the unit test links this file alone and pins the contract
+// the TPC kernel reads.
+//
+// Contract:
+//   src   row-contiguous ggml Q8_0: row r, block b -> { fp16 d; int8 qs[32] }
+//         at byte (r*nb + b)*34, nb = K/32
+//   dst_q byte k*N + blk*256 + p holds row blk*256 + (p>>1) + 128*(p&1)
+//   dst_d element b*N + row        holds that row's block-b fp16 scale
+//
+// The row interleave is the inverse of the measured `mac.i8` operand-to-lane
+// map (lane = 128*(p&1) + (p>>1), h4-oracle-notes §11): the MAC deinterleaves
+// its 256-byte operand, so storing row r at position 2r (r < 128) and
+// 2(r-128)+1 (r >= 128) puts the accumulator back in natural row order and one
+// contiguous 256-lane store writes it. w_d is NOT interleaved — the kernel
+// loads the scales at natural row indices and multiplies lanes directly.
+// Getting that backwards produces plausible-but-wrong results everywhere.
+
+#include "gaudi-ops.h"
+
+#include <cstring>
+
+namespace ggml::gaudi {
+
+void q8_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, int8_t * dst_q,
+                      uint16_t * dst_d) {
+    const uint32_t  nb = k / 32;
+    const uint8_t * s  = (const uint8_t *) src;
+
+    for (uint32_t row = 0; row < n; ++row) {
+        const uint32_t blk = row / 256;
+        const uint32_t loc = row % 256;
+        // position inside the 256-byte weight window that the MAC deinterleaves
+        // back to lane `row`
+        const uint32_t  pos     = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        const uint8_t * blk_src = s + (size_t) row * nb * 34;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint8_t * blk_data = blk_src + (size_t) b * 34;
+            memcpy(&dst_d[(size_t) b * n_pad + row], blk_data, 2);  // fp16 scale, verbatim
+            // blk_data[2 + kk] is the int8 of element b*32 + kk
+            for (uint32_t kk = 0; kk < 32; ++kk) {
+                dst_q[(size_t) (b * 32 + kk) * n_pad + blk * 256 + pos] = (int8_t) blk_data[2 + kk];
+            }
+        }
+    }
+}
+
+}  // namespace ggml::gaudi

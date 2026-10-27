@@ -21,20 +21,30 @@
 // in natural row order and one contiguous 256-lane store writes it. The repack
 // is a permutation, not a copy with padding.
 //
-// Accumulator: `mac.i8` accumulates in int16, and two products of 127x127 is
-// already 32258, so the pair is widened after every block and never chained.
-// The activation quantizer must stay symmetric (no -128) or 2*16384 overflows.
+// Accumulator: `mac.i8` accumulates in int16 with ONE product per lane and
+// instruction, so two chained MACs hold 2 * 127 * 127 = 32258 (INT16_MAX is
+// 32767) and three wrap. The kernel therefore widens every TWO MACs, not once
+// per 32-element block: chaining a whole block looks plausible on a fixture
+// with x_q == 1 (products stay small) and is silently wrong on real data —
+// measured on the card, the device summed exactly the int16-wrapped value.
+// The activation quantizer must stay symmetric (no -128) or a single product
+// can be 16384, and 2 * 16384 overflows.
 //
-// Index space: dim0 = ceil(N/256) row blocks.
+// Index space: dim0 = ceil(NP/256) row blocks, NP = the padded row count the
+// repack materialised (the kernel always processes whole 256-row blocks; rows
+// [N, NP) read zero weights). The *real* row count comes from the output
+// descriptor, and the last block's stores are predicated on it, so a tail
+// never writes past the caller's buffer.
 
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output)
 {
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
-    const int N = get_dim_size(w_d, 0);   // dim0 = rows (N-fastest)
-    const int B = get_dim_size(w_d, 1);   // dim1 = 32-element scale blocks
-    const int K = B * 32;
+    const int NP = get_dim_size(w_d, 0);    // padded rows (repack multiple of 256)
+    const int N  = get_dim_size(output, 0); // real rows to write
+    const int B  = get_dim_size(w_d, 1);    // dim1 = 32-element scale blocks
+    const int K  = B * 32;
 
     for (int rb = start[0]; rb < end[0]; ++rb)
     {
@@ -49,21 +59,6 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output)
         {
             const int k0 = b * 32;
 
-            short128_pair_t ia = {0};
-            for (int kk = 0; kk < 32; ++kk)
-            {
-                const int5  xp = {k0 + kk, 0, 0, 0, 0};
-                // flat 1-D byte address: k*N + row0, so no 2-D stride walk
-                const int5  wp = {(k0 + kk) * N + row0, 0, 0, 0, 0};
-                const char256 xv = v_i8_ld_g(gen_addr(xp, x_q));      // broadcast q_x[k]
-                const char256 wv = v_i8_ld_tnsr_b(wp, w_q);           // 256 rows at k
-                ia = v_i8_mac_acc16_b(xv, wv, ia);                    // int16 pair
-            }
-
-            // widen once per block (never chain the int16 accumulator)
-            const float128 lo = convert_short128_to_float128(ia.v1, SW_LINEAR);
-            const float128 hi = convert_short128_to_float128(ia.v2, SW_LINEAR);
-
             // per-row weight scale for this block (two 128-lane f16 loads)
             const int5 sd0 = {row0, b, 0, 0, 0};
             const int5 sd1 = {row0 + 128, b, 0, 0, 0};
@@ -74,19 +69,105 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output)
             const int5  xb = {b, 0, 0, 0, 0};
             const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
 
-            acc0 = v_f32_mac_b(v_f32_mul_b(lo.v1, wl.v1), xs, acc0);
-            acc1 = v_f32_mac_b(v_f32_mul_b(lo.v2, wl.v2), xs, acc1);
-            acc2 = v_f32_mac_b(v_f32_mul_b(hi.v1, wh.v1), xs, acc2);
-            acc3 = v_f32_mac_b(v_f32_mul_b(hi.v2, wh.v2), xs, acc3);
+            // Widening cadence is 2 MACs, not one block: `mac.i8` accumulates
+            // in int16 with ONE product per lane and instruction, so chaining
+            // n of them holds n products of up to 127x127 per lane. Two is the
+            // exact limit (2 * 16129 = 32258 <= INT16_MAX), three wraps —
+            // and a wrapped sum still looks plausible, which is why the
+            // x_q == 1 fixture passed while real activations did not.
+            //
+            // The widened int16 sums accumulate UNSCALED in f32 and the
+            // block's weight/activation scales are applied once at the end
+            // (multiplying by the per-row scale on every widen was 16x the
+            // arithmetic for the same result). 32 products of 127x127 peak at
+            // 516k, exactly representable in f32, so this stays lossless.
+            //
+            // Do NOT try to keep the partial sums in int32 (`v_i16_mac_b`
+            // against ones): it compiles to a much tighter loop (no
+            // unpack/mov_dg), but the int32 accumulator's lane order is the
+            // MAC's position order, which no longer matches the natural-order
+            // weight-scale load or the row store — measured on the card it
+            // returns ~2x-wrong values per row. That route needs an interleaved
+            // w_d plus an un-permute before the store.
+            float64 b0 = 0.0f;
+            float64 b1 = 0.0f;
+            float64 b2 = 0.0f;
+            float64 b3 = 0.0f;
+
+            for (int j = 0; j < 16; ++j)
+            {
+                short128_pair_t ia = {0};
+                for (int m = 0; m < 2; ++m)
+                {
+                    const int kk = j * 2 + m;
+                    const int5  xp = {k0 + kk, 0, 0, 0, 0};
+                    // flat 1-D byte address: k*NP + row0, so no 2-D stride walk
+                    const int5  wp = {(k0 + kk) * NP + row0, 0, 0, 0, 0};
+                    const char256 xv = v_i8_ld_g(gen_addr(xp, x_q));  // broadcast q_x[k]
+                    const char256 wv = v_i8_ld_tnsr_b(wp, w_q);       // 256 rows at k
+                    ia = v_i8_mac_acc16_b(xv, wv, ia);                // int16 pair, 2 deep
+                }
+
+                const float128 lo = convert_short128_to_float128(ia.v1, SW_LINEAR);
+                const float128 hi = convert_short128_to_float128(ia.v2, SW_LINEAR);
+
+                b0 = v_f32_add_b(b0, lo.v1);
+                b1 = v_f32_add_b(b1, lo.v2);
+                b2 = v_f32_add_b(b2, hi.v1);
+                b3 = v_f32_add_b(b3, hi.v2);
+            }
+
+            // row scale x activation scale, once per 32-element block
+            acc0 = v_f32_mac_b(v_f32_mul_b(b0, wl.v1), xs, acc0);
+            acc1 = v_f32_mac_b(v_f32_mul_b(b1, wl.v2), xs, acc1);
+            acc2 = v_f32_mac_b(v_f32_mul_b(b2, wh.v1), xs, acc2);
+            acc3 = v_f32_mac_b(v_f32_mul_b(b3, wh.v2), xs, acc3);
         }
+
+        // Tail predicate: the repack pads rows up to a 256 multiple, so the
+        // last block can run past the real N. Write whole 64-lane chunks while
+        // they fit and a partial chunk on the tail — never past the buffer.
+        const int left0 = N - row0;
+        const int left1 = left0 - 64;
+        const int left2 = left1 - 64;
+        const int left3 = left2 - 64;
 
         const int5 o0 = {row0, 0, 0, 0, 0};
         const int5 o1 = {row0 + 64, 0, 0, 0, 0};
         const int5 o2 = {row0 + 128, 0, 0, 0, 0};
         const int5 o3 = {row0 + 192, 0, 0, 0, 0};
-        v_f32_st_tnsr(o0, output, acc0);
-        v_f32_st_tnsr(o1, output, acc1);
-        v_f32_st_tnsr(o2, output, acc2);
-        v_f32_st_tnsr(o3, output, acc3);
+
+        if (left0 >= 64)
+        {
+            v_f32_st_tnsr(o0, output, acc0);
+        }
+        else if (left0 > 0)
+        {
+            v_f32_st_tnsr_partial(o0, output, acc0, left0 - 1, 0);
+        }
+        if (left1 >= 64)
+        {
+            v_f32_st_tnsr(o1, output, acc1);
+        }
+        else if (left1 > 0)
+        {
+            v_f32_st_tnsr_partial(o1, output, acc1, left1 - 1, 0);
+        }
+        if (left2 >= 64)
+        {
+            v_f32_st_tnsr(o2, output, acc2);
+        }
+        else if (left2 > 0)
+        {
+            v_f32_st_tnsr_partial(o2, output, acc2, left2 - 1, 0);
+        }
+        if (left3 >= 64)
+        {
+            v_f32_st_tnsr(o3, output, acc3);
+        }
+        else if (left3 > 0)
+        {
+            v_f32_st_tnsr_partial(o3, output, acc3, left3 - 1, 0);
+        }
     }
 }

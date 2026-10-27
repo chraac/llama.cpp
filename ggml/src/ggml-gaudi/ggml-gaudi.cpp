@@ -236,6 +236,10 @@ struct ggml_backend_gaudi_buffer_impl {
                            void *                     data,
                            size_t                     offset,
                            size_t                     size) {
+        if (getenv("GGML_GAUDI_Q8_TRACE") != nullptr) {
+            GGML_LOG_INFO("ggml-gaudi: get_tensor: %s (%s) offset %zu size %zu\n", tensor->name,
+                          ggml_op_name(tensor->op), offset, size);
+        }
         if (from_buffer(buffer)->host) {
             memcpy(data, (const char *) tensor->data + offset, size);
         } else {
@@ -492,6 +496,10 @@ struct ggml_backend_gaudi_context {
 
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
         ggml_backend_gaudi_context * ctx = from_backend(backend);
+        const bool trace = getenv("GGML_GAUDI_Q8_TRACE") != nullptr;
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: graph_compute: %d node(s)\n", cgraph->n_nodes);
+        }
 
         // eager loop (design-notes §3): launch node by node, synchronize once
         for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -506,10 +514,17 @@ struct ggml_backend_gaudi_context {
                 continue;
             }
 
+            if (trace) {
+                GGML_LOG_INFO("ggml-gaudi: graph_compute: node %d %s (%s)\n", i, node->name,
+                              ggml_op_name(node->op));
+            }
             if (!ggml_gaudi_compute_forward(*ctx->launcher, node)) {
                 GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 return GGML_STATUS_FAILED;
             }
+        }
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: graph_compute: done\n");
         }
 
         return ctx->launcher->synchronize() == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -675,10 +690,18 @@ struct ggml_backend_gaudi_device_impl {
             // H4 Phase 4 (catalogue D1): bf16 and f16 weights ride the H2
             // kernels — exact upconvert to f32, same MAC/reduce, so only the
             // weight descriptor's element size and the load intrinsic change.
-            // The quantized types stay unclaimed until their kernels land.
+            // Q8_0 (K8a) takes the int8 MAC kernel: rows in the 256 MAC
+            // lanes, K in the loop. Rows are padded up to a 256 multiple by
+            // the repack and the kernel predicates its tail store, so any N
+            // with a 32-aligned K is claimable. The other quantized types stay
+            // unclaimed until their kernels land.
+            const bool q8        = w->type == GGML_TYPE_Q8_0;
             const bool weight_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16 ||
-                                   w->type == GGML_TYPE_F16;
+                                   w->type == GGML_TYPE_F16 || q8;
             if (op->type != GGML_TYPE_F32 || !weight_ok || x->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (q8 && ((w->ne[0] % 32) != 0 || w->ne[0] <= 0 || w->ne[1] <= 0)) {
                 return false;
             }
             // GEMV only: one activation column, one output row per weight row

@@ -29,6 +29,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_f32_r4_gaudi2_o_start,  _binary___gemv_f32_r4_gaudi2_o_end},
     {_binary___gemv_f32_r8_gaudi2_o_start,  _binary___gemv_f32_r8_gaudi2_o_end},
     {_binary___gemv_f32_r16_gaudi2_o_start, _binary___gemv_f32_r16_gaudi2_o_end},
+    {_binary___quantize_q8_1_gaudi2_o_start, _binary___quantize_q8_1_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -39,6 +40,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_f32_r4_gaudi2",
     "ggml_gemv_f32_r8_gaudi2",
     "ggml_gemv_f32_r16_gaudi2",
+    "ggml_quantize_q8_1_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -216,6 +218,55 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_block(const tpc_lib_api::HabanaKern
     return copy_elf(blobs[kernel], out_defs);
 }
 
+// Q2: the Q8_1 activation quantizer — one work point per 32-element block.
+//   in  x   {K}      f32
+//   out x_q {K}      i8      (32 elements per work point)
+//   out x_d {K/32}   f32     (one scale per work point)
+tpc_lib_api::GlueCodeReturn instantiate_quantize_q8_1(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                      tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 1 || in_defs->outputTensorNr != 2) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_I8 ||
+        in_defs->outputTensors[1].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t k  = in_defs->inputTensors[0].geometry.maxSizes[0];
+    const uint64_t nb = k / 32;
+    if (nb == 0 || in_defs->outputTensors[0].geometry.maxSizes[0] != k ||
+        in_defs->outputTensors[1].geometry.maxSizes[0] != nb) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank      = 5;
+    out_defs->indexSpaceGeometry[0] = nb;
+    for (int d = 1; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // x and x_q: 32 consecutive elements per work point
+    out_defs->inputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[0].a             = 32;
+    out_defs->inputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[0].end_b         = 31;
+
+    out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 32;
+    out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 31;
+
+    // x_d: one element per work point
+    out_defs->outputTensorAccessPattern[1].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[1].mapping[0].a             = 1;
+    out_defs->outputTensorAccessPattern[1].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[1].mapping[0].end_b         = 0;
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1], out_defs);
+}
+
 }  // namespace
 
 }  // namespace ggml::gaudi::glue
@@ -271,6 +322,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 8);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R16:
                     return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 16);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1:
+                    return ggml::gaudi::glue::instantiate_quantize_q8_1(in_defs, out_defs);
             }
         }
     }

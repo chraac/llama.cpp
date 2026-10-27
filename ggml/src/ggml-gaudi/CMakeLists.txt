@@ -13,6 +13,7 @@ endif()
 ggml_add_backend_library(${TARGET_NAME}
     ggml-gaudi.cpp
     gaudi-ops.cpp
+    gaudi-q8-repack.cpp
     gaudi-ops.h
     gaudi-launch.h
     gaudi-launch-mock.cpp
@@ -66,6 +67,12 @@ if (GGML_GAUDI_TESTS)
     add_executable(test-gaudi-tpc-desc tests/test-gaudi-tpc-desc.cpp)
     target_include_directories(test-gaudi-tpc-desc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(test-gaudi-tpc-desc PRIVATE GTest::gtest_main)
+
+    # Q1: the Q8_0 weight-layout contract, host-side only — links just the
+    # permutation file (no hlthunk, no session), so it needs no device.
+    add_executable(test-gaudi-q8-repack tests/test-gaudi-q8-repack.cpp gaudi-q8-repack.cpp)
+    target_include_directories(test-gaudi-q8-repack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(test-gaudi-q8-repack PRIVATE GTest::gtest_main ggml)
 
     # H3: shim + stub integration for the CS/CB API — dlopens the staged stub
     # module through the shim's own load path ($GGML_GAUDI_FAKE), checks pfn

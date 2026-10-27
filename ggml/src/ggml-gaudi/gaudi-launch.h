@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #define GAUDI_MAX_TENSORS 8
@@ -69,6 +70,17 @@ class launcher {
     // gaudi-ops uses it for one-time weight repacks that need the shim's
     // alloc/copy path (the K5 lanes=rows kernel needs N-fastest weights).
     virtual int device_fd() const { return -1; }
+
+    // launcher-owned device scratch, cached by byte size: intermediate
+    // buffers an op needs for one launch (the Q8_1 activation quantizer's
+    // x_q/x_d). Launches are synchronous, so reuse across ops is safe, and
+    // the launcher owns the fd the allocation must live on — allocating on
+    // the ggml allocator instead would make every dispatch grow the graph.
+    // Returns the device VA, or 0 when no device is available.
+    virtual uint64_t scratch(size_t bytes) {
+        (void) bytes;
+        return 0;
+    }
 
     // mock: dump recorded launches for debugging
     virtual void debug_dump() {}

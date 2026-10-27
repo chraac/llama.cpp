@@ -45,6 +45,8 @@
 #include "../gaudi-launch.h"
 #include "../gaudi-sched-arc.h"
 
+#include "ggml.h"  // fp16 helpers for the q8_perf fixture
+
 #include "../gaudi-cb.h"
 #include "../gaudi-ecb-list.h"
 #include "../gaudi-hlthunk-shim.h"
@@ -2001,11 +2003,23 @@ int rung_q8_perf() {
         }
     }
 
-    std::vector<int8_t>  xq(k, 1);
-    std::vector<float>   xd(nb, 1.0f);
-    std::vector<int8_t>  wq((size_t) n * k);
-    std::vector<uint16_t> wd((size_t) n * nb, 0x3C00);  // fp16 1.0
-    std::vector<float>   out(n, -1.0f);
+    std::vector<int8_t>   xq(k);
+    std::vector<float>    xd(nb);
+    std::vector<int8_t>   wq((size_t) n * k);
+    std::vector<uint16_t> wd((size_t) n * nb);
+    std::vector<float>    out(n, -1.0f);
+
+    // Realistic magnitudes on purpose: the first version of this fixture used
+    // x_q == 1 and w_d == 1, which keeps every lane's product small enough for
+    // the int16 MAC accumulator to survive a whole 32-element chain. With real
+    // data 32 chained products wrap, and the wrapped sum still looks plausible
+    // — that is exactly how the overflow hid (h4-oracle-notes §11.1).
+    for (uint32_t kk = 0; kk < k; kk++) {
+        xq[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
+    }
+    for (uint32_t b = 0; b < nb; b++) {
+        xd[b] = 0.5f + (float) (b % 5) * 0.25f;
+    }
 
     // row-interleaved: w_q position r carries row (r>>1)+128*(r&1) within each
     // 256-row block (the inverse of the measured mac.i8 lane map)
@@ -2015,6 +2029,10 @@ int rung_q8_perf() {
         for (uint32_t kk = 0; kk < k; kk++) {
             // the kernel reads the weight plane as flat bytes: k*N + row
             wq[(size_t) kk * n + r] = (int8_t) ((row * 3 + kk * 5) & 0x7f);
+        }
+        for (uint32_t b = 0; b < nb; b++) {
+            // w_d is NOT interleaved: natural row order, block-major
+            wd[(size_t) b * n + row] = ggml_fp32_to_fp16(0.25f + (float) ((row * 13 + b * 7) % 9) * 0.125f);
         }
     }
     if (!(s.copy_h2d_direct(xq_va, xq.data(), xq_bytes) &&
@@ -2050,16 +2068,19 @@ int rung_q8_perf() {
         hlthunk_close(fd);
         return 1;
     }
-    {  // spot-check: x_q == 1 so out[row] = sum_k ((row*3 + k*5) & 0x7f)
+    {  // spot-check from the fixture's own definition, first rows (full-N would
+       // cost N*K host flops — the int16-overflow class shows up in row 0)
         uint32_t bad = 0;
         for (uint32_t row = 0; row < n && bad < 4; row++) {
-            int32_t want = 0;
+            double want = 0;
             for (uint32_t kk = 0; kk < k; kk++) {
-                want += (row * 3 + kk * 5) & 0x7f;
+                const uint32_t blk = kk / 32;
+                want += (double) xq[kk] * xd[blk] * ((row * 3 + kk * 5) & 0x7f) *
+                        ggml_fp16_to_fp32(wd[(size_t) blk * n + row]);
             }
-            if (fabsf(out[row] - (float) want) > 1e-3f * fabsf((float) want) + 1e-2f) {
+            if (fabs(out[row] - want) > 1e-3 * fabs(want) + 1e-2) {
                 if (bad == 0) {
-                    printf("[Q8] row %u: got %g want %d\n", row, out[row], want);
+                    printf("[Q8] row %u: got %g want %g\n", row, out[row], want);
                 }
                 bad++;
             }

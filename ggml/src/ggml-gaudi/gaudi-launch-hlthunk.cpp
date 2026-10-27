@@ -44,6 +44,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 
 #include <unistd.h>
@@ -95,6 +96,11 @@ class hlthunk_launcher final : public launcher {
         timing::get().dump("hlthunk launcher");
         if (session_ != nullptr) {
             session_->staging_free(stage_buf_);
+            for (auto & [bytes, s] : scratch_) {
+                (void) bytes;
+                hlthunk_memory_unmap(session_->fd(), s.va);
+                hlthunk_device_memory_free(session_->fd(), s.handle);
+            }
         }
         if (owns_fd_ && fd_ >= 0) {
             hlthunk_close(fd_);
@@ -107,10 +113,18 @@ class hlthunk_launcher final : public launcher {
         if (!ready()) {
             return -1;
         }
+        const bool trace = getenv("GGML_GAUDI_Q8_TRACE") != nullptr;
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: launch trace: %s entry\n", d.kernel_name);
+        }
 
         const loaded_kernel * kernel = kernels_->get(d.kernel_name);
         if (kernel == nullptr) {
             return -1;
+        }
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: launch trace: %s loaded at 0x%llx\n", d.kernel_name,
+                          (unsigned long long) kernel->device_addr);
         }
 
         // ---- descriptor: operand buffers, kernel entry, index space ----
@@ -269,6 +283,10 @@ class hlthunk_launcher final : public launcher {
         if (chunks.empty()) {
             return -1;
         }
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: launch trace: %s built %u chunk(s)\n", d.kernel_name,
+                          (uint32_t) chunks.size());
+        }
 
         {
             scoped_timing t(timing::get().stage);
@@ -284,6 +302,9 @@ class hlthunk_launcher final : public launcher {
         }
 
         scoped_timing compute_t(timing::get().compute);
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: launch trace: %s staged, submitting\n", d.kernel_name);
+        }
         if (group_cs) {
             const uint64_t seq = session_->submit_at_group(chunks.data(), (uint32_t) chunks.size());
             if (seq == 0) {
@@ -329,6 +350,27 @@ class hlthunk_launcher final : public launcher {
     }
 
     int device_fd() const override { return session_ != nullptr ? session_->fd() : -1; }
+
+    // launcher-owned scratch, one allocation per distinct byte size. The
+    // Q8_0 dispatch asks for x_q (K B) and x_d (K/32 * 4 B) once per launch;
+    // keying by size keeps both alive across ops without growing the graph.
+    uint64_t scratch(size_t bytes) override {
+        if (session_ == nullptr || bytes == 0) {
+            return 0;
+        }
+        const auto it = scratch_.find(bytes);
+        if (it != scratch_.end()) {
+            return it->second.va;
+        }
+        const uint64_t handle = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
+        const uint64_t va     = handle != 0 ? hlthunk_device_memory_map(session_->fd(), handle, 0) : 0;
+        if (va == 0) {
+            GGML_LOG_ERROR("ggml-gaudi: scratch: %zu B alloc/map failed\n", bytes);
+            return 0;
+        }
+        scratch_[bytes] = scratch_alloc{ handle, va };
+        return va;
+    }
 
     void debug_dump() override {
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher: %zu launches, %zu kernels cached (%zu uploads)\n", launches_,
@@ -411,6 +453,11 @@ class hlthunk_launcher final : public launcher {
     bool                           owns_fd_ = false;
     hlthunk_session *              session_ = nullptr;  // shared with the backend when fd >= 0
     std::unique_ptr<kernel_loader> kernels_;
+    struct scratch_alloc {
+        uint64_t handle;
+        uint64_t va;
+    };
+    std::map<size_t, scratch_alloc> scratch_;  // launcher-owned intermediates, by byte size
     uint64_t                       sram_cb_va_ = 0;
     uint32_t                       sram_parts_ = 1;  // TPCs used to split the index space
     std::vector<uint32_t>          tpc_ids_;         // linear TPC indices (0..23) in use

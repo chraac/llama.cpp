@@ -35,10 +35,25 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, struct ggml_tensor * 
 // K5 weight repack cache (gaudi-ops.cpp): the lanes=rows GEMV needs the
 // weights N-fastest, so the first GEMV on a tensor allocates a transposed
 // device copy. These drop it when the tensor is rewritten or its buffer dies.
+// The Q8_0 repack shares the same cache and hooks.
 void gaudi_gemv_repack_forget(const struct ggml_tensor * t);
 void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi);
 
 namespace ggml::gaudi {
 // create-or-get the N-fastest device copy of a GEMV weight (0 on failure)
 uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w);
-}
+
+// create-or-get the Q8_0 pair the int8 GEMV reads: w_q (N*K int8, rows
+// interleaved inside each 256-row block) and w_d (N*(K/32) fp16, natural row
+// order). False on failure; the caller must not launch.
+bool gaudi_q8_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d);
+
+// host-side permutation, no device involved — the executable statement of the
+// kernel's layout contract (q8_0-plan.md §3), unit-testable without a card.
+// `src` is a row-contiguous Q8_0 tensor: n rows of K/32 34-byte blocks. The
+// destination planes are n_pad rows wide (n_pad = ceil(n/256)*256, the row
+// block the kernel processes); rows [n, n_pad) must be zero-filled by the
+// caller and hold no weights.
+void q8_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, int8_t * dst_q,
+                      uint16_t * dst_d);
+}  // namespace ggml::gaudi
