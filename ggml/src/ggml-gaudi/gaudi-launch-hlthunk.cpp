@@ -258,6 +258,17 @@ class hlthunk_launcher final : public launcher {
             const char * v = getenv("GGML_GAUDI_SO_PER_PART");
             return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
         }();
+        // N1 (b): reset the SOB to 0 from the QMAN that owns the launch queue,
+        // inside the launch CB itself. The QMAN is on the SOB's own dcore by
+        // construction, and packet order puts the reset before the TPC can
+        // increment it, so the value only ever goes 0 -> 1 and sustained
+        // launches cannot wrap it (h4-notes §13). Same packet form as the
+        // completion DB's reset (gaudi-completion.cpp). Default on;
+        // GGML_GAUDI_SO_SET=0 turns it off for A/B.
+        const bool so_set = [] {
+            const char * v = getenv("GGML_GAUDI_SO_SET");
+            return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+        }();
         uint32_t so_slot[4] = { 0, 0, 0, 0 };
 
         uint8_t * stage_image = nullptr;
@@ -290,6 +301,10 @@ class hlthunk_launcher final : public launcher {
                 const uint32_t slot  = so_per_part ? so_slot[dslot]++ : 0;
                 pd.so.addr           = so_fixed != 0 ? (uint32_t) so_fixed : gaudi_so_addr(dcore, slot);
                 cb::builder prog;
+                if (so_set) {
+                    prog.msg_short_sob((uint16_t) (pd.so.addr & 0xFFFFu), 0, cb::sob_op::set,
+                                       cb::barrier::none);
+                }
                 tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
                                    /*exec_eng_barrier*/ true);
                 prog.align_to(64);

@@ -254,6 +254,51 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchUsesOneCbPerTpc) {
     unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
+// N1 (b): every partition CB starts with an SO set to 0 before the TPC
+// descriptor, so the completion value only ever goes 0 -> 1 and sustained
+// launches cannot wrap it (h4-notes §13). Default on; GGML_GAUDI_SO_SET=0
+// restores the pre-N1 form. The journal sees exactly one MSG_SHORT per launch
+// CB with the knob on, none with it off.
+TEST_F(HlthunkLauncherTest, SoSetPacketPerPartitionByDefault) {
+    setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
+    unsetenv("GGML_GAUDI_SO_SET");
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    gaudi_launch_desc d = {};
+    d.kernel_name        = "ggml_add_f32";
+    d.index_space[0]     = 8;  // 8 work items -> 2 partitions of 4
+    d.n_inputs           = 2;
+    d.n_outputs          = 1;
+    for (int i = 0; i < 3; i++) {
+        d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+        d.tensors[i].dims[0]      = 512;
+        d.tensors[i].element_size = 4;
+    }
+
+    auto launch_msg_short = [&] {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < journal.count(); i++) {
+            const ggml_gaudi_stub_journal_entry * e = journal.get(i);
+            if (e != nullptr && count_opcodes(e, PACKET_WREG_BULK) == 1) {
+                n += count_opcodes(e, PACKET_MSG_SHORT);
+            }
+        }
+        return n;
+    };
+
+    ASSERT_EQ(l->launch(d), 0);
+    EXPECT_EQ(launch_msg_short(), 2u) << "one SO-set per partition CB by default";
+
+    journal.reset();
+    setenv("GGML_GAUDI_SO_SET", "0", 1);
+    ASSERT_EQ(l->launch(d), 0);
+    EXPECT_EQ(launch_msg_short(), 0u) << "=0 restores the pre-N1 form";
+
+    unsetenv("GGML_GAUDI_SO_SET");
+    unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
 // H4 Phase 1 (S1/S3): a partitioned launch is ONE CS — both TPC chunks share
 // a seq with chunk_count 2 — and ONE staging LIN_DMA covers both slots (the
 // old form paid one PDMA CS per partition).
