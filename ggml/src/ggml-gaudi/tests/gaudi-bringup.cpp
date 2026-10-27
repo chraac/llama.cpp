@@ -2022,7 +2022,9 @@ int rung_q8_perf() {
     }
 
     // row-interleaved: w_q position r carries row (r>>1)+128*(r&1) within each
-    // 256-row block (the inverse of the measured mac.i8 lane map)
+    // 256-row block (the inverse of the measured mac.i8 lane map). Weights are
+    // full 8-bit: the kernel chains four products against the 7-bit (63)
+    // activation, which is the int16-safe point (4 * 127 * 63 = 32004).
     for (uint32_t r = 0; r < n; r++) {
         const uint32_t blk   = r / 256, loc = r % 256;
         const uint32_t row   = blk * 256 + (loc >> 1) + 128 * (loc & 1);
@@ -2071,7 +2073,8 @@ int rung_q8_perf() {
     {  // spot-check from the fixture's own definition, first rows (full-N would
        // cost N*K host flops — the int16-overflow class shows up in row 0)
         uint32_t bad = 0;
-        for (uint32_t row = 0; row < n && bad < 4; row++) {
+        const uint32_t rows_checked = n < 8 ? n : 8;
+        for (uint32_t row = 0; row < rows_checked; row++) {
             double want = 0;
             for (uint32_t kk = 0; kk < k; kk++) {
                 const uint32_t blk = kk / 32;
@@ -2084,8 +2087,13 @@ int rung_q8_perf() {
                 }
                 bad++;
             }
+            if (bad != 0) {
+                // full low-row table for lane-order forensics
+                printf("[Q8] dev/want row %u: %.6f / %.6f\n", row, out[row], want);
+            }
         }
-        printf("[Q8 PERF %s] spot-check (first 4 rows checked)\n", bad == 0 ? "PASS" : "FAIL");
+        printf("[Q8 PERF %s] spot-check (first %u rows checked)\n", bad == 0 ? "PASS" : "FAIL",
+               rows_checked);
         if (bad != 0) {
             delete l;
             hlthunk_close(fd);

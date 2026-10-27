@@ -28,7 +28,7 @@
 // Contract:
 //   src   row-contiguous ggml Q8_0: row r, block b -> { fp16 d; int8 qs[32] }
 //         at byte (r*nb + b)*34, nb = K/32
-//   dst_q byte k*N + blk*256 + p holds row blk*256 + (p>>1) + 128*(p&1)
+//   dst_q byte k*N + blk*256 + p holds q_w of row blk*256 + (p>>1) + 128*(p&1)
 //   dst_d element b*N + row        holds that row's block-b fp16 scale
 //
 // The row interleave is the inverse of the measured `mac.i8` operand-to-lane
@@ -38,6 +38,12 @@
 // contiguous 256-lane store writes it. w_d is NOT interleaved — the kernel
 // loads the scales at natural row indices and multiplies lanes directly.
 // Getting that backwards produces plausible-but-wrong results everywhere.
+//
+// The weights stay at the full 8 bits: the kernel chains four `mac.i8`
+// products in an int16 lane, and 4 * 127 * 63 = 32004 <= INT16_MAX with the
+// 7-bit (63) activation the quantizer produces. Quantizing the weights to
+// 7 bits as well would allow an 8-deep chain but measured NMSE 5.0e-4-6.7e-4
+// against test-backend-ops' 5e-4 gate on the card, i.e. a fail.
 
 #include "gaudi-ops.h"
 

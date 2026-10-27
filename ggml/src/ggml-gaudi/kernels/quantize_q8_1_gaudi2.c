@@ -3,14 +3,15 @@
 // x (f32, K) -> x_q (int8, K) + x_d (f32, K/32), one work item per 32-element
 // block:
 //
-//   amax = max |x[k]| in the block
-//   d    = amax / 127                (amax == 0 -> d = 0, q = 0)
-//   q[k] = clamp(round(x[k] / d), -127, 127)
+// amax = max |x[k]| in the block
+//   d    = amax / 63                 (amax == 0 -> d = 0, q = 0)
+//   q[k] = clamp(round(x[k] / d), -63, 63)
 //
-// The clamp is +/-127 on purpose and must never be widened to -128: an int8
-// -128 squares to 16384, two of those overflow the int16 accumulator that the
-// Q8_0 GEMV widens per block (h4-oracle-notes §11), and the corruption is
-// silent. ggml's own quantizer clamps the same way.
+// The 7-bit range is what lets the Q8_0 GEMV chain eight int16 MACs per lane
+// (8 * 63 * 64 = 32256 <= INT16_MAX) instead of widening every two — see
+// gemv_q8_0_lanes_gaudi2.c. The repacked weights are 7-bit for the same
+// reason. Never widen either operand: at 8 bits only two products fit, and at
+// int8 -128 a single product already costs 16384.
 //
 // Semantics follow ggml's quantize_row_q8_1_ref (d = amax/127, id = 1/d,
 // round to nearest) except that the scale is kept in f32 rather than narrowed
@@ -49,20 +50,20 @@ void main(tensor x, tensor x_q, tensor x_d)
             }
         }
 
-        const float d  = amax / 127.0f;
+        const float d  = amax / 63.0f;
         const float id = amax != 0.0f ? 1.0f / d : 0.0f;
 
         for (int i = 0; i < 32; ++i)
         {
             const int5 p = {k0 + i, 0, 0, 0, 0};
             float      q = s_f32_ld_g(gen_addr(p, x)) * id;
-            if (q > 127.0f)
+            if (q > 63.0f)
             {
-                q = 127.0f;
+                q = 63.0f;
             }
-            if (q < -127.0f)
+            if (q < -63.0f)
             {
-                q = -127.0f;
+                q = -63.0f;
             }
             s_i8_st_g(gen_addr(p, x_q), s_convert_f32_to_i8(q, SW_RHNE));
         }

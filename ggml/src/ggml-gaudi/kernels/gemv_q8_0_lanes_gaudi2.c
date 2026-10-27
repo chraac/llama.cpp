@@ -65,7 +65,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output)
             const float128 wh = convert_half128_to_float128(v_f16_ld_tnsr_b(sd1, w_d), SW_LINEAR);
 
             // fold the activation block scale in once (scalar broadcast)
-            const int5  xb = {b, 0, 0, 0, 0};
+            const int5    xb = {b, 0, 0, 0, 0};
             const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
 
             // Widening cadence is 2 MACs, not one block: `mac.i8` accumulates
@@ -88,23 +88,39 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output)
             // weight-scale load or the row store — measured on the card it
             // returns ~2x-wrong values per row. That route needs an interleaved
             // w_d plus an un-permute before the store.
+            // Widening cadence is 4 MACs: `mac.i8` accumulates in int16 with
+            // ONE product per lane and instruction, so a lane holds the sum of
+            // n products. The weights are full 8-bit (|q_w| <= 127) and the
+            // activation quantizer clamps to +/-63, so four products peak at
+            // 4 * 127 * 63 = 32004 <= INT16_MAX. Four is what makes the kernel
+            // economical: `convert_short128_to_float128` lowers to unpack.i16
+            // x2 + mov_dg.unpack x2 + convert.i16 (five instructions per half),
+            // so widening every two 8-bit MACs spent 160 conversion
+            // instructions per 32-block against 32 MACs.
+            //
+            // Measured alternatives (card, K=14336/N=16384): 2-deep 8/8-bit
+            // 1907 us (NMSE ok); 8-deep with 7-bit weights 825 us but NMSE
+            // 5.0e-4-6.7e-4 against test-backend-ops' 5e-4 gate, i.e. a fail;
+            // 4-deep 8-bit-weight / 7-bit-activation (this) is the point that
+            // keeps the weights exact. Do NOT go to 5+ products with 8-bit
+            // weights: it wraps, and a wrapped sum still looks plausible.
             float64 b0 = 0.0f;
             float64 b1 = 0.0f;
             float64 b2 = 0.0f;
             float64 b3 = 0.0f;
 
-            for (int j = 0; j < 16; ++j)
+            for (int j = 0; j < 8; ++j)
             {
                 short128_pair_t ia = {0};
-                for (int m = 0; m < 2; ++m)
+                for (int m = 0; m < 4; ++m)
                 {
-                    const int kk = j * 2 + m;
+                    const int kk = j * 4 + m;
                     const int5  xp = {k0 + kk, 0, 0, 0, 0};
                     // flat 1-D byte address: k*NP + row0, so no 2-D stride walk
                     const int5  wp = {(k0 + kk) * NP + row0, 0, 0, 0, 0};
                     const char256 xv = v_i8_ld_g(gen_addr(xp, x_q));  // broadcast q_x[k]
                     const char256 wv = v_i8_ld_tnsr_b(wp, w_q);       // 256 rows at k
-                    ia = v_i8_mac_acc16_b(xv, wv, ia);                // int16 pair, 2 deep
+                    ia = v_i8_mac_acc16_b(xv, wv, ia);                // int16 pair, 4 deep
                 }
 
                 const float128 lo = convert_short128_to_float128(ia.v1, SW_LINEAR);

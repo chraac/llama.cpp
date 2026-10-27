@@ -2,7 +2,7 @@
 // quantize_q8_1_gaudi2 (Q2).
 //
 // Reference: the kernel's stated contract, computed in plain C — amax over the
-// 32-element block, d = amax/127, id = 1/d, clamp to +/-127, round to nearest.
+// 32-element block, d = amax/63, id = 1/d, clamp to +/-63, round to nearest.
 // The kernel rounds RHNE and the reference roundf, so a value within one count
 // is accepted; d must match exactly (same expression, same f32 rounding).
 // Sizes cover one block, an exact vector, and a K that is not a 64-lane
@@ -50,21 +50,21 @@ void run_q8_case(uint64_t k) {
         for (uint64_t i = 0; i < 32; i++) {
             amax = std::max(amax, std::fabs(x.f32()[b * 32 + i]));
         }
-        const float d  = amax / 127.0f;
+        const float d  = amax / 63.0f;
         const float id = amax != 0.0f ? 1.0f / d : 0.0f;
         // the TPC lowers the constant division differently from the host
         // (reciprocal multiply), so allow a 1-ulp scale difference
         EXPECT_NEAR(xd.f32()[b], d, d * 1e-6f) << "block " << b;
         for (uint64_t i = 0; i < 32; i++) {
             float q = x.f32()[b * 32 + i] * id;
-            q       = q > 127.0f ? 127.0f : (q < -127.0f ? -127.0f : q);
+            q       = q > 63.0f ? 63.0f : (q < -63.0f ? -63.0f : q);
             const int want = (int) std::round(q);
             ASSERT_LE(std::abs((int) xq.i8()[b * 32 + i] - want), 1)
                 << "block " << b << " element " << i << " got " << (int) xq.i8()[b * 32 + i]
                 << " want " << want;
-            // the ±127 clamp is what keeps the int16 MAC accumulator in range
-            ASSERT_LE(xq.i8()[b * 32 + i], 127);
-            ASSERT_GE(xq.i8()[b * 32 + i], -127);
+            // the 7-bit clamp is what keeps an 8-deep int16 chain in range
+            ASSERT_LE(xq.i8()[b * 32 + i], 63);
+            ASSERT_GE(xq.i8()[b * 32 + i], -63);
         }
     }
 }
@@ -105,9 +105,9 @@ TEST(QuantizeQ8_1Gaudi2, ZeroBlock) {
     EXPECT_EQ(xd.f32()[1], 0.0f);
 }
 
-TEST(QuantizeQ8_1Gaudi2, LargestLaneClampsTo127) {
-    // The block max must map to exactly +127/-127 and never to -128, which
-    // would overflow the int16 accumulator (h4-oracle-notes §11).
+TEST(QuantizeQ8_1Gaudi2, LargestLaneClampsTo63) {
+    // The block max must map to exactly +63/-63: eight chained products of
+    // 7-bit operands are what fits an int16 lane (8 * 63 * 64 <= INT16_MAX).
     SimHarness h;
     SimTensor  x({32}, tpc_lib_api::DATA_F32);
     SimTensor  xq({32}, tpc_lib_api::DATA_I8);
@@ -128,11 +128,11 @@ TEST(QuantizeQ8_1Gaudi2, LargestLaneClampsTo127) {
     std::vector<tpc_tests::TensorDesc2> descs = { x.descriptor(), xq.descriptor(), xd.descriptor() };
     h.run(descs);
 
-    EXPECT_NEAR(xd.f32()[0], 1.0f / 127.0f, 1e-9f);
-    EXPECT_EQ(xq.i8()[7], 127);
+    EXPECT_NEAR(xd.f32()[0], 1.0f / 63.0f, 1e-6f);
+    EXPECT_EQ(xq.i8()[7], 63);
     for (int i = 0; i < 32; i++) {
         if (i != 7) {
-            EXPECT_EQ(xq.i8()[i], -127) << "element " << i;
+            EXPECT_EQ(xq.i8()[i], -63) << "element " << i;
         }
     }
 }

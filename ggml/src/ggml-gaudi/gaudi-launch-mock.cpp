@@ -204,9 +204,10 @@ class mock_launcher : public launcher {
     }
 
     // Q2: activation quantizer reference — x {K} f32 -> x_q {K} i8, x_d
-    // {K/32} f32. Same arithmetic as the TPC kernel (amax/127, clamp to
-    // +/-127); the kernel rounds half-to-even, this rounds half away from
-    // zero, which can differ by one count on an exact tie.
+    // {K/32} f32. Same arithmetic as the TPC kernel (amax/63, clamp to
+    // +/-63 — the 7-bit range the GEMV's 8-deep int16 chain needs); the
+    // kernel rounds half-to-even, this rounds half away from zero, which can
+    // differ by one count on an exact tie.
     int compute_quantize_q8_1(const gaudi_launch_desc & d) {
         if (d.n_inputs != 1 || d.n_outputs != 2) {
             GGML_LOG_ERROR("gaudi-mock: ggml_quantize_q8_1: bad descriptor geometry%c", 10);
@@ -233,11 +234,11 @@ class mock_launcher : public launcher {
                 const float v = fabsf(px[k0 + i]);
                 amax          = v > amax ? v : amax;
             }
-            const float scale = amax / 127.0f;
+            const float scale = amax / 63.0f;
             const float id    = amax != 0.0f ? 1.0f / scale : 0.0f;
             for (uint32_t i = 0; i < 32; i++) {
                 float q = px[k0 + i] * id;
-                q       = q > 127.0f ? 127.0f : (q < -127.0f ? -127.0f : q);
+                q       = q > 63.0f ? 63.0f : (q < -63.0f ? -63.0f : q);
                 pq[k0 + i] = (int8_t) roundf(q);
             }
             pd[b] = scale;
