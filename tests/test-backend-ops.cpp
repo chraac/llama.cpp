@@ -12309,6 +12309,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // H4 Gaudi acceptance shape: the >=50% of 2.45 TB/s bar is measured at
+    // N=K=4096 — one bs=1 case per type; unclaimed types print "not supported"
+    // until their kernel lands (the k=14336 ladder above behaves the same)
+    for (ggml_type type_a : all_types) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, 1, 4096, {1, 1}, {1, 1}));
+    }
+
     // Q4_K multi-column mat-vec
     for (int64_t m : {4096, 6144, 6272, 14336}) {
         for (int bs : {1, 2, 3, 4, 8}) {

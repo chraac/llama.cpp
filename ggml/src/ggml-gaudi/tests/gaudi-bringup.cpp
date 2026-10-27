@@ -56,6 +56,8 @@
 #include "../test_stubs/hlthunk_stub_journal.h"
 #include "../vendor/gaudi2_packets.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1657,6 +1659,173 @@ int rung_gemv_probe() {
            bad, n);
     hlthunk_close(fd);
     return bad == 0 ? 0 : 1;
+}
+
+// ⓜ gemv_perf — H4 Phase 0 (protential-optimization T1/T2): chrono the real
+// backend launcher.
+//
+// The production hlthunk launch path — kernel_loader (ELF + LUT arena), SRAM
+// slot staging, GGML_GAUDI_TPC_PARTS fan-out, one CS per partition, per-part
+// wait — around deterministic DRAM tensors (x = 1, w[k,row] = row). Warmup,
+// then timed runs; reports the median us/run with GB/s (weight bytes / t) and
+// GFLOPS so every H4 perf claim reads from one instrument. One warm launch is
+// spot-checked against the CPU reference (gemv_f32: out[row] = K*row;
+// gemv_stream: every lane = (K/64)*row) — a broken kernel must not post a
+// number.
+//
+//   GAUDI_GEMV_K       K (default 14336; 4096 = the acceptance shape)
+//   GAUDI_GEMV_N       N output rows (default 4096)
+//   GAUDI_GEMV_RUNS    timed runs (default 30)
+//   GAUDI_GEMV_WARMUP  warmup runs before timing (default 5)
+//   GAUDI_GEMV_KERNEL  gemv_f32 (default) | gemv_stream (the T2 ceiling
+//                      probe: full-row streaming through one MAC chain, no
+//                      cross-lane reduce — no LUT dependency; output is
+//                      N*64 floats, one accumulator vector per row)
+//   GGML_GAUDI_TPC_PARTS  launcher fan-out (default 6 = dcore0)
+
+int rung_gemv_perf() {
+    const uint32_t k      = gemv_env_u32("GAUDI_GEMV_K", 14336);
+    const uint32_t n      = gemv_env_u32("GAUDI_GEMV_N", 4096);
+    const uint32_t runs   = gemv_env_u32("GAUDI_GEMV_RUNS", 30);
+    const uint32_t warm   = gemv_env_u32("GAUDI_GEMV_WARMUP", 5);
+    const char *   kernel = getenv("GAUDI_GEMV_KERNEL");
+    if (kernel == nullptr || kernel[0] == '\0') {
+        kernel = "gemv_f32";
+    }
+    const bool stream = strcmp(kernel, "gemv_stream") == 0;
+    if (k == 0 || n == 0 || k % 64 != 0 || k > (1u << 22) || n > (1u << 22) || runs == 0) {
+        printf("[GEMV PERF FAIL] bad GAUDI_GEMV_K %u / GAUDI_GEMV_N %u / RUNS %u"
+               " (K must be a multiple of 64)\n", k, n, runs);
+        return 1;
+    }
+    if (!stream && strcmp(kernel, "gemv_f32") != 0) {
+        printf("[GEMV PERF FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", kernel);
+        return 1;
+    }
+    const uint64_t o_elems = stream ? (uint64_t) n * 64 : n;
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[GEMV PERF FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);  // H4 rungs measure the direct-CS path
+
+    // the launcher shares this per-fd session (one hlthunk_open per device)
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[GEMV PERF FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    uint64_t x_va = 0, w_va = 0, o_va = 0;
+    {
+        const uint64_t sizes[3] = { (uint64_t) k * 4, (uint64_t) k * n * 4, o_elems * 4 };
+        uint64_t *    vas[3]    = { &x_va, &w_va, &o_va };
+        for (int i = 0; i < 3; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+            *vas[i] = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {  // alloc failure with free memory = aborted CS
+                printf("[GEMV PERF FAIL] DRAM alloc %d\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }  // handles leak with the process (bring-up rung)
+    }
+
+    // deterministic data (gemv_probe's): x = 1, w[k,row] = row, {K,N} FCD-first
+    std::vector<float> x(k, 1.0f), w((size_t) k * n), o((size_t) o_elems, -12345.0f);
+    for (size_t i = 0; i < w.size(); i++) {
+        w[i] = (float) (i / k);  // element (k,row) sits at row*K + k
+    }
+    if (!(sram_write(fd, s, x_va, x.data(), x.size() * sizeof(float), "x") &&
+          sram_write(fd, s, w_va, w.data(), w.size() * sizeof(float), "w") &&
+          sram_write(fd, s, o_va, o.data(), o.size() * sizeof(float), "o"))) {
+        printf("[GEMV PERF FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[GEMV PERF FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const std::string kname = std::string("ggml_") + kernel;
+    gaudi_launch_desc   d   = {};
+    d.kernel_name    = kname.c_str();
+    d.index_space[0] = n;  // one work item per output row today; Phase 2 blocks it
+    d.tensors[0]     = { x_va, { k, 0, 0, 0, 0 }, 4 };
+    d.tensors[1]     = { w_va, { k, n, 0, 0, 0 }, 4 };
+    d.tensors[2]     = { o_va, { (uint32_t) o_elems, 0, 0, 0, 0 }, 4 };
+    d.n_inputs       = 2;
+    d.n_outputs      = 1;
+
+    printf("[GEMV PERF] kernel=%s K=%u N=%u runs=%u warmup=%u parts=%u (GGML_GAUDI_TPC_PARTS"
+           " or dcore0 default)\n",
+           kernel, k, n, runs, warm, gemv_env_u32("GGML_GAUDI_TPC_PARTS", 6));
+
+    for (uint32_t i = 0; i < warm; i++) {
+        if (l->launch(d) != 0) {
+            printf("[GEMV PERF FAIL] warmup launch %u\n", i);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    {  // correctness spot-check: a broken kernel must not post a perf number
+        std::vector<float> got((size_t) o_elems, 0.0f);
+        if (!sram_read(fd, s, o_va, got.data(), got.size() * sizeof(float))) {
+            printf("[GEMV PERF FAIL] spot-check readback\n");
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        const float    mul   = stream ? (float) (k / 64) : (float) k;  // per-lane ref
+        const uint32_t lanes = stream ? 64 : 1;
+        uint32_t       bad   = 0;
+        for (size_t i = 0; i < got.size(); i++) {
+            const float ref = mul * (float) (i / lanes);
+            bad += got[i] != ref;
+        }
+        printf("[GEMV PERF %s] spot-check: %zu outputs vs CPU reference\n",
+               bad == 0 ? "PASS" : "FAIL", got.size());
+        if (bad != 0) {
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    std::vector<double> us(runs);
+    for (uint32_t i = 0; i < runs; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int  rc = l->launch(d);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[GEMV PERF FAIL] timed launch %u\n", i);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        us[i] = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(us.begin(), us.end());
+    const double med    = us[us.size() / 2];
+    const double bytes  = (double) k * n * 4;
+    const double gbps   = bytes / (med * 1e-6) / 1e9;
+    const double gflops = 2.0 * k * n / med / 1e3;
+    printf("[GEMV PERF] median %.1f us/run (min %.1f max %.1f) | weights %.2f MB -> %.1f GB/s"
+           " (%.1f%% of 2.45 TB/s) | %.2f GFLOPS\n",
+           med, us.front(), us.back(), bytes / 1e6, gbps, gbps / 24.5, gflops);
+    l->debug_dump();
+    delete l;
+    hlthunk_close(fd);
+    printf("[GEMV PERF PASS]\n");
+    return 0;
 }
 
 // ⓛ tpc_replay — run the captured HCK program verbatim, on its own memory image.
@@ -3877,7 +4046,7 @@ int rung_fw_bringup() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe kernel: gemv_f32 | gemv_row | gemv_kdim\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -3944,6 +4113,8 @@ int main(int argc, char ** argv) {
         rc = rung_tpc_launch();
     } else if (rung == "gemv_probe") {
         rc = rung_gemv_probe();
+    } else if (rung == "gemv_perf") {
+        rc = rung_gemv_perf();
     } else if (rung == "tpc_replay") {
         rc = rung_tpc_replay();
     } else if (rung == "eml_probe") {
