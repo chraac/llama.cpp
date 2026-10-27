@@ -67,6 +67,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1709,6 +1710,7 @@ int rung_gemv_perf() {
         }
     }
     const bool stream = strcmp(kernel, "gemv_stream") == 0;
+    const bool lanes  = strcmp(kernel, "gemv_lanes") == 0;  // K5: output in lanes
     uint32_t   rows   = 1;
     if (strncmp(kernel, "gemv_f32_r", 10) == 0) {
         rows = (uint32_t) strtoul(kernel + 10, nullptr, 10);
@@ -1716,13 +1718,17 @@ int rung_gemv_perf() {
             printf("[GEMV PERF FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", kernel);
             return 1;
         }
-    } else if (!stream && strcmp(kernel, "gemv_f32") != 0) {
+    } else if (!stream && !lanes && strcmp(kernel, "gemv_f32") != 0) {
         printf("[GEMV PERF FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", kernel);
         return 1;
     }
     if (k == 0 || n == 0 || k % 64 != 0 || k > (1u << 22) || n > (1u << 22) || runs == 0) {
         printf("[GEMV PERF FAIL] bad GAUDI_GEMV_K %u / GAUDI_GEMV_N %u / RUNS %u"
                " (K must be a multiple of 64)\n", k, n, runs);
+        return 1;
+    }
+    if (lanes && n % 64 != 0) {
+        printf("[GEMV PERF FAIL] gemv_lanes needs N %% 64 == 0 (full 64-lane store), N=%u\n", n);
         return 1;
     }
     const uint64_t o_elems = stream ? (uint64_t) n * 64 : n;
@@ -1779,6 +1785,21 @@ int rung_gemv_perf() {
     for (size_t i = 0; i < w.size(); i++) {
         w[i] = (float) (i / k);  // element (k,row) sits at row*K + k
     }
+    if (lanes) {
+        // K5: the tensor unit will not walk dim0 by a non-unit stride (h4-notes
+        // §6), so stage the weights N-fastest instead: element (k,row) moves to
+        // k*N + row, and the descriptor's dim0 (rows) becomes contiguous. The
+        // transpose is host-side setup and outside the timed region — this
+        // answers the PERF question ("is lanes=rows faster?"); a real deployment
+        // would need a repack (catalogue K7).
+        std::vector<float> wt((size_t) k * n);
+        for (uint32_t row = 0; row < n; row++) {
+            for (uint32_t kk = 0; kk < k; kk++) {
+                wt[(size_t) kk * n + row] = w[(size_t) row * k + kk];
+            }
+        }
+        w.swap(wt);
+    }
     if (!(sram_write(fd, s, act_va, x.data(), x.size() * sizeof(float), "x") &&
           sram_write(fd, s, w_va, w.data(), w.size() * sizeof(float), "w") &&
           sram_write(fd, s, o_va, o.data(), o.size() * sizeof(float), "o"))) {
@@ -1798,16 +1819,25 @@ int rung_gemv_perf() {
     const std::string kname = std::string("ggml_") + kernel;
     gaudi_launch_desc   d   = {};
     d.kernel_name    = kname.c_str();
-    d.index_space[0] = (n + rows - 1) / rows;  // one work item per R-row block
+    d.index_space[0] = lanes ? (n + 63) / 64 : (n + rows - 1) / rows;
     d.tensors[0]     = { act_va, { k, 0, 0, 0, 0 }, 4 };
     d.tensors[1]     = { w_va, { k, n, 0, 0, 0 }, 4 };  // stays 2-D: block kernels read N
+    if (lanes) {
+        // K5: weights staged N-fastest ({N,K}, dim0 contiguous), so a 64-lane
+        // load walks rows and lane j = row row0+j at a fixed k
+        d.tensors[1].dims[0]    = n;
+        d.tensors[1].dims[1]    = k;
+        d.tensors[1].strides[0] = 1;
+        d.tensors[1].strides[1] = n;
+    }
     d.tensors[2]     = { o_va, { (uint32_t) o_elems, 0, 0, 0, 0 }, 4 };
     d.n_inputs       = 2;
     d.n_outputs      = 1;
 
-    printf("[GEMV PERF] kernel=%s K=%u N=%u rows=%u runs=%u warmup=%u parts=%u"
+    printf("[GEMV PERF] kernel=%s K=%u N=%u rows=%u runs=%u warmup=%u parts=%u%s"
            " (GGML_GAUDI_TPC_PARTS or dcore0 default)\n",
-           kernel, k, n, rows, runs, warm, gemv_env_u32("GGML_GAUDI_TPC_PARTS", 6));
+           kernel, k, n, rows, runs, warm, gemv_env_u32("GGML_GAUDI_TPC_PARTS", 6),
+           lanes ? " [lanes=rows]" : "");
 
     for (uint32_t i = 0; i < warm; i++) {
         if (l->launch(d) != 0) {
@@ -1826,15 +1856,30 @@ int rung_gemv_perf() {
             hlthunk_close(fd);
             return 1;
         }
-        const float    mul   = stream ? (float) (k / 64) : (float) k;  // per-lane ref
-        const uint32_t lanes = stream ? 64 : 1;
-        uint32_t       bad   = 0;
+        const float    mul        = stream ? (float) (k / 64) : (float) k;  // per-lane ref
+        const uint32_t lane_group = stream ? 64 : 1;
+        uint32_t       bad        = 0;
         for (size_t i = 0; i < got.size(); i++) {
-            const float ref = mul * (float) (i / lanes);
-            bad += got[i] != ref;
+            const float ref = mul * (float) (i / lane_group);
+            // relative tolerance: the accumulators are f32 and the reference
+            // products reach K*row (5.9e7 at K=14336, row=4095 — past 2^24), so
+            // exact equality would reject a correct kernel on rounding alone
+            const float tol = 1e-3f * fabsf(ref) + 1e-2f;
+            bad += fabsf(got[i] - ref) > tol;
         }
         printf("[GEMV PERF %s] spot-check: %zu outputs vs CPU reference\n",
                bad == 0 ? "PASS" : "FAIL", got.size());
+        if (bad != 0) {
+            size_t shown = 0;
+            for (size_t i = 0; i < got.size() && shown < 6; i++) {
+                const float ref = mul * (float) (i / lane_group);
+                const float tol = 1e-3f * fabsf(ref) + 1e-2f;
+                if (fabsf(got[i] - ref) > tol) {
+                    printf("  [%zu] got=%g want %g\n", i, got[i], ref);
+                    shown++;
+                }
+            }
+        }
         if (bad != 0) {
             delete l;
             hlthunk_close(fd);

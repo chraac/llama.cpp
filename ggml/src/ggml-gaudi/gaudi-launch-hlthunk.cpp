@@ -116,8 +116,13 @@ class hlthunk_launcher final : public launcher {
             return -1;
         }
         for (uint32_t i = 0; i < n_tensors; i++) {
-            desc.tensors[i] = tpc::make_tensor(d.tensors[i].device_addr, d.tensors[i].dims,
-                                               d.tensors[i].element_size);
+            const gaudi_tensor_view & v = d.tensors[i];
+            // explicit strides (K5 lanes=rows) override the FCD-derived walk
+            const bool strided = v.strides[0] != 0 || v.strides[1] != 0 || v.strides[2] != 0 ||
+                                 v.strides[3] != 0 || v.strides[4] != 0;
+            desc.tensors[i] = strided
+                                  ? tpc::make_tensor_strided(v.device_addr, v.dims, v.strides, v.element_size)
+                                  : tpc::make_tensor(v.device_addr, v.dims, v.element_size);
         }
         // Completion: the TPC adds 1 to dcore0's SOB when the descriptor retires.
         // The address is the 32-bit SM offset the captured reference uses; zero

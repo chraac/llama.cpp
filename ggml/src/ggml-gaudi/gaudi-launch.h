@@ -41,6 +41,10 @@ struct gaudi_tensor_view {
     uint64_t device_addr;  // device VA (host pointer under the stub)
     uint32_t dims[GAUDI_MAX_DIMS];
     uint32_t element_size;
+    // element strides; all-zero = FCD-derived (dim0 fastest). A non-zero
+    // entry overrides that axis — the K5 lanes=rows probe declares the
+    // weight as a transposed view {N, K} with strides {K, 1}.
+    uint32_t strides[GAUDI_MAX_DIMS];
 };
 
 struct gaudi_launch_desc {

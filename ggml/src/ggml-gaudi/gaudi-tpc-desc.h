@@ -170,6 +170,31 @@ inline tensor_desc make_tensor_1d(uint64_t addr, uint64_t elements, uint32_t ele
     return make_tensor(addr, dims, element_bytes, padding);
 }
 
+// N-D tensor with EXPLICIT element strides (K5 lanes=rows probe): the same
+// weight buffer viewed as {N, K} with strides {K, 1} so a 64-lane load walks
+// rows instead of k. Valid-dim mask / last-dim are derived from `dims`.
+inline tensor_desc make_tensor_strided(uint64_t addr, const uint32_t dims[5], const uint32_t strides[5],
+                                       uint32_t element_bytes, uint32_t padding = 0) {
+    tensor_desc t = {};
+    t.base_addr_lo  = (uint32_t) (addr & 0xFFFFFFFFu);
+    t.base_addr_hi  = (uint32_t) (addr >> 32);
+    t.padding_value = padding;
+
+    uint32_t mask = 0;
+    uint32_t last = 0;
+    for (uint32_t i = 0; i < 5; i++) {
+        if (dims[i] == 0) {
+            break;
+        }
+        t.dim[i][0] = dims[i];
+        t.dim[i][1] = strides[i];
+        mask |= 1u << i;
+        last = i;
+    }
+    t.config = element_size_type(element_bytes) | (mask << 8) | (last << 16);
+    return t;
+}
+
 // kernel_config: small_vlm:1 | aso_evict_l0:1 | num_valid_srfs:6 |
 // rd_rate_limit_rst_token:8 | wr_rate_limit_rst_token:8 |
 // irf_32bit_compatibility:1. The captured test-core value is 0x01060882
