@@ -90,6 +90,28 @@ uint32_t count_opcodes(const ggml_gaudi_stub_journal_entry * e, uint8_t opcode) 
     return c;
 }
 
+// N1: per-partition sync objects. Six partitions on one dcore must never
+// share an SOB — that is the sustained-load reset the perf suite still hits
+// (h4-notes §7/§8) — and the base must follow the submitting QMAN's dcore,
+// because an SM may only be messaged from its own dcore (§17.2).
+TEST(GaudiSoAddr, PerPartitionSlotsAreDistinctPerDcore) {
+    EXPECT_EQ(gaudi_so_addr(0, 0), 0xFC1006D8u) << "dcore0 slot0 is the captured SO";
+    EXPECT_EQ(gaudi_so_addr(0, 1), 0xFC1006E0u) << "slot stride is 8 B";
+    EXPECT_EQ(gaudi_so_addr(0, 5), 0xFC1006D8u + 5u * 8u);
+    EXPECT_EQ(gaudi_so_addr(1, 0), 0xFC3006D8u) << "one OBJS block (0x200000) per dcore";
+    EXPECT_EQ(gaudi_so_addr(3, 5), 0xFC7006D8u + 5u * 8u);
+    // out-of-range dcore (the dead 25th TPC) clamps to dcore0
+    EXPECT_EQ(gaudi_so_addr(7, 0), 0xFC1006D8u);
+
+    for (uint32_t i = 0; i < 6; ++i) {
+        for (uint32_t j = i + 1; j < 6; ++j) {
+            EXPECT_NE(gaudi_so_addr(0, i), gaudi_so_addr(0, j))
+                << "partitions " << i << " and " << j << " share an SOB";
+        }
+    }
+}
+
+
 class HlthunkLauncherTest : public ::testing::Test {
   protected:
     void SetUp() override {

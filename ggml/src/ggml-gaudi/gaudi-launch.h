@@ -56,6 +56,21 @@ struct gaudi_launch_desc {
     uint32_t          n_outputs;
 };
 
+// N1/S9: completion sync-object address for one partition of a launch.
+//
+// The TPC adds 1 to the addressed SOB when its descriptor retires. Every
+// partition must target a *distinct* SOB: six partitions incrementing one
+// shared address is what trips the SM's "calculated SO value
+// overflow/underflow" check under sustained load and resets the device
+// (h4-oracle-notes §7/§8). The SM is per dcore (a QMAN may only message its
+// own dcore's SM), objs_base steps by 0x200000 per dcore and the SO sits at
+// +0x6D8; `slot` is the partition's index within its dcore group. The
+// message and object strides are both >= 8 B, so slot*8 is a distinct entry
+// under either layout.
+inline uint32_t gaudi_so_addr(uint32_t dcore, uint32_t slot) {
+    return 0xFC1006D8u + (dcore < 4 ? dcore : 0u) * 0x200000u + slot * 8u;
+}
+
 class launcher {
   public:
     virtual ~launcher() = default;

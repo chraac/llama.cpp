@@ -155,15 +155,21 @@ class hlthunk_launcher final : public launcher {
         // uses; zero faults the device (§24), so it is not optional.
         //
         // S9: the SM a QMAN can message is its OWN dcore's (§17.2), so the
-        // address is per-partition, not global — building every partition
+        // address is per-dcore, not global — building every partition
         // against dcore0's SOB makes dcore1-3 QMANs write across dcores and
         // the SM answers with an AXI error ("calculated SO value
         // overflow/underflow") that resets the device (h4-oracle-notes §7).
         // objs_base(dcore) = 0x1000007FFC100000 + dcore*0x200000, and the SO
         // lives at +0x6D8, so the low-32 offset steps by 0x200000 per dcore.
-        // GGML_GAUDI_SO_FIXED=<hex> pins one address for probing.
+        //
+        // N1: every partition of a launch also gets its OWN SOB slot
+        // (gaudi_so_addr): six partitions incrementing one shared address is
+        // the sustained-load hazard that the perf suite still hits on dcore0
+        // (h4-notes §7). GGML_GAUDI_SO_PER_PART=0 restores the shared address
+        // for A/B on the card; GGML_GAUDI_SO_FIXED=<hex> pins one address for
+        // probing and overrides both.
         desc.so.message       = 0x80000001u;
-        desc.so.addr          = 0xFC1006D8u;  // default: dcore0; per-part below
+        desc.so.addr          = gaudi_so_addr(0, 0);  // default: dcore0 slot 0; per-part below
         desc.k.kernel_base_lo = (uint32_t) (kernel->device_addr & 0xFFFFFFFFu);
         desc.k.kernel_base_hi = (uint32_t) (kernel->device_addr >> 32);
         for (uint32_t i = 0; i < 5; i++) {
@@ -245,6 +251,15 @@ class hlthunk_launcher final : public launcher {
             so_fixed = strtoull(v, nullptr, 0) & 0xFFFFFFFFu;
         }
 
+        // N1: one SOB slot per partition within its dcore group. The knob is
+        // the A/B probe on the card: =0 reproduces the old shared-address form
+        // (and the perf-suite reset).
+        const bool so_per_part = [] {
+            const char * v = getenv("GGML_GAUDI_SO_PER_PART");
+            return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+        }();
+        uint32_t so_slot[4] = { 0, 0, 0, 0 };
+
         uint8_t * stage_image = nullptr;
         {
             scoped_timing t(timing::get().build);
@@ -262,15 +277,18 @@ class hlthunk_launcher final : public launcher {
                 const uint32_t dcore = gaudi2_qid_dcore(qid);
 
                 tpc::desc pd   = desc;
-                // S9: the completion SO lives in the submitting QMAN's own dcore
-                pd.so.addr     = so_fixed != 0 ? (uint32_t) so_fixed
-                                               : 0xFC1006D8u + (dcore < 4 ? dcore : 0) * 0x200000u;
                 pd.k.tid[0][0] = part * rows_per;
                 pd.k.tid[0][1] = part * rows_per >= items ? 0
                                                          : std::min(rows_per, items - part * rows_per);
                 if (pd.k.tid[0][1] == 0) {
                     continue;
                 }
+                // S9 + N1: the completion SO lives in the submitting QMAN's
+                // own dcore (S9) and in that partition's own slot (N1), so a
+                // launch never writes one SOB from six QMANs.
+                const uint32_t dslot = dcore < 4 ? dcore : 0;
+                const uint32_t slot  = so_per_part ? so_slot[dslot]++ : 0;
+                pd.so.addr           = so_fixed != 0 ? (uint32_t) so_fixed : gaudi_so_addr(dcore, slot);
                 cb::builder prog;
                 tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
                                    /*exec_eng_barrier*/ true);
