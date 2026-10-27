@@ -1,31 +1,24 @@
-// gemv_lanes_gaudi2.c — GEMV with the OUTPUT in lanes (H4 K5 prototype).
+// gemv_lanes_gaudi2.c — GEMV with the OUTPUT in lanes (H4 K5).
 //
-// STATUS: DOES NOT COMPUTE YET (2026-10-27). Kept as a probe because the
-// supporting facts it established are reusable:
-//   * v_f32_mac_b accumulates correctly through a chained vector accumulator
-//     (4 iterations of 1*2 gave 8 on silicon);
-//   * a descriptor with explicit strides (dim0 stride = K) does NOT give the
-//     transposed access: 63 of 64 k-terms read back as 0. The weights must be
-//     staged N-fastest instead (dim0 = rows contiguous), which works.
-// THE BLOCKER: v_f32_mov_b(v, j) is not a lane broadcast — the .tpcasm shows
-// every MAC reading the same V1 (the whole x block), so each lane multiplies
-// by a different x element. The probe's spot-check used x = 1 and could not
-// see it; random data gives NMSE ~2. Candidate replacements: v_f32_shuffle_b
-// (>= 4 args) or a global scalar load (v_f32_ld_g takes an address_space(3)
-// pointer). Pin that before trusting any GB/s from this kernel.
-// h4-oracle-notes §6.
+// The activation broadcast is a global scalar load: `v_f32_ld_g(gen_addr(..))`
+// loads one element and replicates it across all 64 lanes (LD_G, guide §Load
+// Global: "if the destination is a vector register, the value is being
+// replicated across all lanes"). This replaces the original
+// `v_f32_mov_b(v, j)`, which is NOT a lane broadcast — it lowered to a plain
+// vector move, so every lane multiplied by a different x element (NMSE ~2 with
+// random data; the x = 1 spot-check could not see it). h4-oracle-notes §6.
+//
+// Facts this probe established earlier and still relies on:
+//   * v_f32_mac_b accumulates correctly through a chained vector accumulator;
+//   * the tensor unit does NOT walk a non-unit dim0 stride (63 of 64 k-terms
+//     read back 0), so the weights must be staged N-fastest (dim0 = rows
+//     contiguous) — the descriptor below assumes that repack.
 //
 // dst[row] = sum_k x[k] * w[k, row], with 64 consecutive output rows held in
-// the 64 lanes of one accumulator: lane j owns row row0 + j. Each k step
-// loads one weight element per row (a 64-lane load over the TRANSPOSED weight
-// view) and multiplies by x[k] broadcast from lane j of an activation block.
+// the 64 lanes of one accumulator: lane j owns row row0 + j.
 //
 //   x : {K, 1}  f32 activation
-//   w : {N, K}  f32 weights, STRIDED VIEW of the FCD-first {K,N} buffer:
-//               dim0 = N rows with stride K, dim1 = K with stride 1
-//               (element (k,row) lives at row*K + k — the transposed
-//               descriptor is what routes lanes to rows; the launcher
-//               carries the strides)
+//   w : {N, K}  f32 weights, N-fastest repack ({N, K}, dim0 = rows contiguous)
 //   o : {N, 1}  f32 output — one full 64-lane store per work item
 //
 // Index space: dim0 = ceil(N/64) row blocks.
@@ -35,10 +28,9 @@
 // revisits the same 64 cache lines, so the per-row working set is ~8 KB.
 // Why it might lose: one accumulator chain per work item, and only N/64 work
 // items — the K1 lesson says memory-level parallelism tracks work-item count.
-// This is a probe; measure before believing either.
+// Measure before believing either.
 //
-// v_f32_mov_b(v, N) broadcasts lane N to all lanes (tpc-clang builtin).
-// Requires N % 64 == 0 (full 64-lane store); the probe enforces it.
+// Requires N % 64 == 0 (full 64-lane store); the launcher enforces it.
 
 void main(tensor activation, tensor weight, tensor output)
 {
@@ -53,21 +45,14 @@ void main(tensor activation, tensor weight, tensor output)
 
         float64 acc = 0.0f;
 
-        for (int kb = 0; kb < K; kb += 64)
+        for (int k = 0; k < K; ++k)
         {
-            const int5    ac = {kb, 0, 0, 0, 0};
-            const float64 xv = v_f32_ld_tnsr_b(ac, activation);  // lane j = x[kb+j]
+            const int5 ac = {k, 0, 0, 0, 0};
+            // one scalar global load, broadcast to all 64 lanes
+            const float64 xs = v_f32_ld_g(gen_addr(ac, activation));
 
-            // the lane index must be a compile-time constant for the compiler
-            // to emit a real broadcast (a runtime index degrades to a plain
-            // vector move — seen in the .tpcasm as `mov V1, V1`)
-#pragma unroll
-            for (int j = 0; j < 64; ++j)
-            {
-                const float64 xs = v_f32_mov_b(xv, j);           // broadcast x[kb+j]
-                const int5    wc = {row0, kb + j, 0, 0, 0};      // lanes = rows
-                acc = v_f32_mac_b(xs, v_f32_ld_tnsr_b(wc, weight), acc);
-            }
+            const int5 wc = {row0, k, 0, 0, 0};  // lanes = rows, same k
+            acc = v_f32_mac_b(xs, v_f32_ld_tnsr_b(wc, weight), acc);
         }
 
         const int5 oc = {row0, 0, 0, 0, 0};
