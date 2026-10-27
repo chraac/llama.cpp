@@ -347,6 +347,45 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchIsOneCsOneStagingCopy) {
     unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
+// S8/S11-lite: pipeline mode submits without waiting; each in-flight launch
+// stages its CBs into its own SRAM slot (visible as distinct LIN_DMA dests),
+// and synchronize() drains the queue. A shared slot would let the next launch
+// overwrite a CB the QMAN has not executed yet.
+TEST_F(HlthunkLauncherTest, PipelinedLaunchesUseDistinctSramSlots) {
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    gaudi_launch_desc d = {};
+    d.kernel_name        = "ggml_add_f32";
+    d.index_space[0]     = 64;
+    d.n_inputs           = 2;
+    d.n_outputs          = 1;
+    for (int i = 0; i < 3; i++) {
+        d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+        d.tensors[i].dims[0]      = 4096;
+        d.tensors[i].element_size = 4;
+    }
+
+    l->set_pipeline(true);
+    ASSERT_EQ(l->launch(d), 0);
+    ASSERT_EQ(l->launch(d), 0);
+    l->set_pipeline(false);
+    ASSERT_EQ(l->synchronize(), 0) << "synchronize must drain both pipelined CSs";
+
+    std::vector<uint64_t> stage_dsts;
+    for (uint32_t i = 0; i < journal.count(); i++) {
+        const ggml_gaudi_stub_journal_entry * e = journal.get(i);
+        ASSERT_NE(e, nullptr);
+        if (count_opcodes(e, PACKET_LIN_DMA) == 1 && e->lin_dma_size == 0x2000) {
+            stage_dsts.push_back(e->lin_dma_dst);
+        }
+    }
+    ASSERT_EQ(stage_dsts.size(), 2u) << "one staging copy per launch";
+    EXPECT_NE(stage_dsts[0], stage_dsts[1]) << "pipelined launches must not share an SRAM slot";
+    unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
 TEST_F(HlthunkLauncherTest, SteadyStateLaunchDoesNoHostRemap) {
     // S4/S5 (h4-oracle-notes §9): an hlthunk_memory_unmap costs ~190 us on the
     // card (a device-MMU teardown), and the launch path used to map + unmap the

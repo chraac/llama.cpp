@@ -97,6 +97,14 @@ class launcher {
         return 0;
     }
 
+    // Pipeline mode (S8/S11-lite): when on, launch() submits without waiting
+    // and synchronize() drains everything submitted so far. The backend's
+    // graph_compute enables this per graph and synchronizes at the end, so a
+    // decode graph pays one wait instead of one per op. Implementations must
+    // keep the launched CBs alive until they retire (the hlthunk launcher
+    // cycles a ring of SRAM slots). The default is the synchronous contract.
+    virtual void set_pipeline(bool on) { (void) on; }
+
     // mock: dump recorded launches for debugging
     virtual void debug_dump() {}
 };

@@ -508,7 +508,15 @@ struct ggml_backend_gaudi_context {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: %d node(s)\n", cgraph->n_nodes);
         }
 
-        // eager loop (design-notes §3): launch node by node, synchronize once
+        // eager loop (design-notes §3): launch node by node, synchronize once.
+        // S8/S11-lite pipeline: submit every node without waiting and drain
+        // once at the end, so a decode graph pays one wait instead of one per
+        // op. Default on (`GGML_GAUDI_PIPELINE=0` restores the per-op waits).
+        const bool pipeline = [] {
+            const char * v = getenv("GGML_GAUDI_PIPELINE");
+            return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+        }();
+        ctx->launcher->set_pipeline(pipeline);
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
 
@@ -527,6 +535,8 @@ struct ggml_backend_gaudi_context {
             }
             if (!ggml_gaudi_compute_forward(*ctx->launcher, node)) {
                 GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                ctx->launcher->set_pipeline(false);
+                ctx->launcher->synchronize();
                 return GGML_STATUS_FAILED;
             }
         }
@@ -534,6 +544,7 @@ struct ggml_backend_gaudi_context {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: done\n");
         }
 
+        ctx->launcher->set_pipeline(false);
         return ctx->launcher->synchronize() == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 

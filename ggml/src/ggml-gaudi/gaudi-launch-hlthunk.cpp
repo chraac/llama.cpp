@@ -27,8 +27,10 @@
 // `Gaudi2TpcDesc` pointing at the operand buffers, wraps it in the launch
 // program (gaudi-tpc-desc.h), stages that command buffer in SRAM and submits it
 // on the TPC queue. The execute packet carries an engine barrier, so the CS
-// completing means the TPC finished — `launch()` stays synchronous and the next
-// op's copies are ordered.
+// completing means the TPC finished. `launch()` waits by default; pipeline
+// mode (`set_pipeline`, S8/S11-lite) submits without waiting and
+// `synchronize()` drains, so a decode graph pays one wait instead of one per
+// op. Each in-flight launch gets its own ring slot in SRAM.
 //
 // GNU/Clang only (cb/session layer); the factory falls back to the mock on
 // other toolchains. The launcher owns its device fd (a second hlthunk_open —
@@ -42,8 +44,10 @@
 #include "gaudi-tpc-desc.h"
 #include "ggml-impl.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 
@@ -271,6 +275,23 @@ class hlthunk_launcher final : public launcher {
         }();
         uint32_t so_slot[4] = { 0, 0, 0, 0 };
 
+        // S8/S11-lite: pick the next launch image slot. In pipeline mode a
+        // slot is only reused after the CS that used it has retired.
+        uint32_t ring_slot = 0;
+        if (pipeline_) {
+            while (pending_.size() >= sram_ring_) {
+                uint32_t st = 0;
+                if (!session_->wait(pending_.front(), hlthunk_session::default_timeout_us, &st)) {
+                    GGML_LOG_ERROR("ggml-gaudi: pipelined CS %llu not completed (status %u)\n",
+                                   (unsigned long long) pending_.front(), st);
+                    return -1;
+                }
+                pending_.pop_front();
+            }
+            ring_slot = sram_ring_next_;
+        }
+        const uint64_t sram_base = sram_cb_va_ + (uint64_t) ring_slot * sram_parts_ * 0x2000;
+
         uint8_t * stage_image = nullptr;
         {
             scoped_timing t(timing::get().build);
@@ -317,7 +338,7 @@ class hlthunk_launcher final : public launcher {
                 memcpy(stage_image + (size_t) part * 0x2000, prog.bytes().data(), cb_size);
                 // Phase 3: the partition's qid comes from the enabled-TPC list, so
                 // partitions fan across dcore0-3 instead of looping over dcore0
-                chunks.push_back({ sram_cb_va_ + (uint64_t) part * 0x2000, cb_size, qid });
+                chunks.push_back({ sram_base + (uint64_t) part * 0x2000, cb_size, qid });
             }
         }
         if (chunks.empty()) {
@@ -331,9 +352,9 @@ class hlthunk_launcher final : public launcher {
         {
             scoped_timing t(timing::get().stage);
             const bool staged = staging_ready_
-                                    ? session_->staging_upload(stage_buf_, sram_cb_va_,
+                                    ? session_->staging_upload(stage_buf_, sram_base,
                                                                (size_t) parts * 0x2000)
-                                    : session_->copy_h2d_direct(sram_cb_va_, stage_image,
+                                    : session_->copy_h2d_direct(sram_base, stage_image,
                                                                 (size_t) parts * 0x2000);
             if (!staged) {
                 GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed (%u parts)\n", d.kernel_name, parts);
@@ -352,6 +373,11 @@ class hlthunk_launcher final : public launcher {
                                d.kernel_name, (uint32_t) chunks.size());
                 return -1;
             }
+            if (pipeline_) {
+                pending_.push_back(seq);
+                sram_ring_next_ = (sram_ring_next_ + 1) % sram_ring_;
+                return 0;
+            }
             uint32_t st = 0;
             if (!session_->wait(seq, hlthunk_session::default_timeout_us, &st)) {
                 GGML_LOG_ERROR("ggml-gaudi: group launch of %s: CS %llu not completed (status %u,"
@@ -367,6 +393,18 @@ class hlthunk_launcher final : public launcher {
             for (uint32_t i = 0; i < chunks.size() && ok; i++) {
                 seqs[i] = session_->submit_at(chunks[i].cb_va, chunks[i].cb_size, chunks[i].qid);
                 ok      = seqs[i] != 0;
+            }
+            if (pipeline_) {
+                for (uint32_t i = 0; i < chunks.size(); i++) {
+                    if (seqs[i] != 0) {
+                        pending_.push_back(seqs[i]);
+                    }
+                }
+                sram_ring_next_ = (sram_ring_next_ + 1) % sram_ring_;
+                return ok ? 0 : -1;  // synchronize() drains what was submitted
+            }
+            if (!ok) {
+                return -1;
             }
             for (uint32_t i = 0; i < chunks.size() && ok; i++) {
                 ok = session_->wait(seqs[i], hlthunk_session::default_timeout_us);
@@ -385,9 +423,21 @@ class hlthunk_launcher final : public launcher {
     }
 
     int synchronize() override {
-        // per-op waits make every submission complete before launch() returns
-        return 0;
+        bool ok = true;
+        for (uint64_t seq : pending_) {
+            uint32_t st = 0;
+            if (!session_->wait(seq, hlthunk_session::default_timeout_us, &st)) {
+                GGML_LOG_ERROR("ggml-gaudi: pipelined CS %llu not completed (status %u)\n",
+                               (unsigned long long) seq, st);
+                ok = false;
+                break;
+            }
+        }
+        pending_.clear();
+        return ok ? 0 : -1;
     }
+
+    void set_pipeline(bool on) override { pipeline_ = on; }
 
     int device_fd() const override { return session_ != nullptr ? session_->fd() : -1; }
 
@@ -473,9 +523,21 @@ class hlthunk_launcher final : public launcher {
             sram_parts_ = fit > 0 ? fit : 1;
             tpc_ids_.resize(sram_parts_);
         }
-        GGML_LOG_INFO("ggml-gaudi: TPC launch CB slots at SRAM 0x%llx (%u TPCs, dcore mask 0x%x,"
-                      " SRAM %u KiB)\n",
-                      (unsigned long long) sram_cb_va_, sram_parts_, dcore_mask, hw.sram_size / 1024);
+        // S8/S11-lite: pipeline mode keeps several launch images in SRAM at
+        // once. Ring as many as fit (capped) so a queued launch never sees its
+        // CB overwritten; the oldest CS is waited before a slot is reused.
+        {
+            const uint64_t per_launch = (uint64_t) sram_parts_ * 0x2000;
+            const uint64_t fit_slots  = (hw.sram_size - 0x1000) / per_launch;
+            sram_ring_ = (uint32_t) std::min<uint64_t>(fit_slots, 64);
+            if (sram_ring_ == 0) {
+                sram_ring_ = 1;
+            }
+        }
+        GGML_LOG_INFO("ggml-gaudi: TPC launch CB slots at SRAM 0x%llx (%u TPCs, %u launch slots,"
+                      " dcore mask 0x%x, SRAM %u KiB)\n",
+                      (unsigned long long) sram_cb_va_, sram_parts_, sram_ring_, dcore_mask,
+                      hw.sram_size / 1024);
 
         // S4/S5: one long-lived staging image + its LIN_DMA CB. The per-launch
         // map/map/unmap/unmap sequence used to cost 384 us of a 700 us launch
@@ -504,6 +566,12 @@ class hlthunk_launcher final : public launcher {
     hlthunk_session::staging_buffer stage_buf_;      // persistent launch staging image
     bool                           staging_ready_ = false;
     size_t                         launches_   = 0;
+    // S8/S11-lite pipeline: one SRAM launch image per in-flight launch, oldest
+    // CS waited before its slot is reused; synchronize() drains the rest.
+    bool                 pipeline_       = false;
+    uint32_t             sram_ring_      = 1;
+    uint32_t             sram_ring_next_ = 0;
+    std::deque<uint64_t> pending_;  // submitted, not yet waited
 };
 
 launcher * create_hlthunk_launcher(int fd) {
