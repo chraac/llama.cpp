@@ -65,6 +65,11 @@ class launcher {
     // block until everything launched so far has drained
     virtual int synchronize() = 0;
 
+    // device fd backing this launcher, or -1 when it has none (the mock).
+    // gaudi-ops uses it for one-time weight repacks that need the shim's
+    // alloc/copy path (the K5 lanes=rows kernel needs N-fastest weights).
+    virtual int device_fd() const { return -1; }
+
     // mock: dump recorded launches for debugging
     virtual void debug_dump() {}
 };

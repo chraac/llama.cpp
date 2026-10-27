@@ -31,3 +31,14 @@
 // Build a launch descriptor for dst's op and enqueue it on the launcher.
 // Returns false when the op is not implemented.
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, struct ggml_tensor * dst);
+
+// K5 weight repack cache (gaudi-ops.cpp): the lanes=rows GEMV needs the
+// weights N-fastest, so the first GEMV on a tensor allocates a transposed
+// device copy. These drop it when the tensor is rewritten or its buffer dies.
+void gaudi_gemv_repack_forget(const struct ggml_tensor * t);
+void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi);
+
+namespace ggml::gaudi {
+// create-or-get the N-fastest device copy of a GEMV weight (0 on failure)
+uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w);
+}

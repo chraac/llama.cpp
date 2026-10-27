@@ -274,6 +274,8 @@ class hlthunk_launcher final : public launcher {
         return 0;
     }
 
+    int device_fd() const override { return session_ != nullptr ? session_->fd() : -1; }
+
     void debug_dump() override {
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher: %zu launches, %zu kernels cached (%zu uploads)\n", launches_,
                       kernels_ ? kernels_->cache_size() : 0, kernels_ ? kernels_->upload_count() : 0);

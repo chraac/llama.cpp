@@ -177,7 +177,15 @@ struct ggml_backend_gaudi_buffer_impl {
         return (ggml_backend_gaudi_buffer_impl *) buffer->context;
     }
 
-    static void free_buffer(ggml_backend_buffer_t buffer) { delete from_buffer(buffer); }
+    static void free_buffer(ggml_backend_buffer_t buffer) {
+        // the K5 repack cache holds device copies keyed by tensor; drop the
+        // ones that lived in this buffer before it goes away
+        const auto * impl = from_buffer(buffer);
+        if (!impl->host) {
+            gaudi_gemv_repack_drop_range(impl->base, impl->base + buffer->size);
+        }
+        delete impl;
+    }
 
     static void * get_base(ggml_backend_buffer_t buffer) { return (void *) (uintptr_t) from_buffer(buffer)->base; }
 
@@ -219,6 +227,8 @@ struct ggml_backend_gaudi_buffer_impl {
             // performs the same copy, so both worlds share one path
             ggml::gaudi::gaudi_session_copy_h2d(from_buffer(buffer)->fd, (uint64_t) tensor->data + offset, data, size);
         }
+        // a rewritten tensor invalidates any K5 weight repack made from it
+        gaudi_gemv_repack_forget(tensor);
     }
 
     static void get_tensor(ggml_backend_buffer_t      buffer,

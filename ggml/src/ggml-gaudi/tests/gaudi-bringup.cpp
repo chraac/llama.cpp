@@ -415,9 +415,9 @@ int rung_add_launch() {
     d.index_space[0]     = (N + 63) / 64;  // work items (64 lanes each)
     d.n_inputs           = 2;
     d.n_outputs          = 1;
-    d.tensors[0]         = { a_va, { N, 0, 0, 0, 0 }, 4 };
-    d.tensors[1]         = { b_va, { N, 0, 0, 0, 0 }, 4 };
-    d.tensors[2]         = { y_va, { N, 0, 0, 0, 0 }, 4 };
+    d.tensors[0]         = { a_va, { N, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[1]         = { b_va, { N, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[2]         = { y_va, { N, 0, 0, 0, 0 }, 4, {} };
 
     const journal_api j  = journal();
     const uint32_t    j0 = j.count ? j.count() : 0;
@@ -1820,8 +1820,8 @@ int rung_gemv_perf() {
     gaudi_launch_desc   d   = {};
     d.kernel_name    = kname.c_str();
     d.index_space[0] = lanes ? (n + 63) / 64 : (n + rows - 1) / rows;
-    d.tensors[0]     = { act_va, { k, 0, 0, 0, 0 }, 4 };
-    d.tensors[1]     = { w_va, { k, n, 0, 0, 0 }, 4 };  // stays 2-D: block kernels read N
+    d.tensors[0]     = { act_va, { k, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[1]     = { w_va, { k, n, 0, 0, 0 }, 4, {} };  // stays 2-D: block kernels read N
     if (lanes) {
         // K5: weights staged N-fastest ({N,K}, dim0 contiguous), so a 64-lane
         // load walks rows and lane j = row row0+j at a fixed k
@@ -1830,7 +1830,7 @@ int rung_gemv_perf() {
         d.tensors[1].strides[0] = 1;
         d.tensors[1].strides[1] = n;
     }
-    d.tensors[2]     = { o_va, { (uint32_t) o_elems, 0, 0, 0, 0 }, 4 };
+    d.tensors[2]     = { o_va, { (uint32_t) o_elems, 0, 0, 0, 0 }, 4, {} };
     d.n_inputs       = 2;
     d.n_outputs      = 1;
 

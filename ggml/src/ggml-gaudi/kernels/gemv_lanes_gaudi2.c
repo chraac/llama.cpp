@@ -1,19 +1,19 @@
 // gemv_lanes_gaudi2.c — GEMV with the OUTPUT in lanes (H4 K5 prototype).
 //
-// STATUS: DOES NOT COMPUTE YET (2026-10-27). Kept as a probe because the two
+// STATUS: DOES NOT COMPUTE YET (2026-10-27). Kept as a probe because the
 // supporting facts it established are reusable:
 //   * v_f32_mac_b accumulates correctly through a chained vector accumulator
 //     (4 iterations of 1*2 gave 8 on silicon);
 //   * a descriptor with explicit strides (dim0 stride = K) does NOT give the
-//     transposed access: 63 of 64 k-terms read back as 0, so the accumulator
-//     ends up holding a single term. The tensor unit appears to require the
-//     FCD-contiguous dim0 walk, or it needs a config/permutation field this
-//     launch does not set.
-// Also learned: v_f32_mov_b(v, j) with a RUNTIME lane index lowers to an
-// identity move (`.tpcasm` shows `mov V1, V1`); only a compile-time constant
-// lane is meaningful, so the j loop must be `#pragma unroll`ed.
-// Do not select this kernel expecting correctness — settle the descriptor
-// question first (h4-oracle-notes §6).
+//     transposed access: 63 of 64 k-terms read back as 0. The weights must be
+//     staged N-fastest instead (dim0 = rows contiguous), which works.
+// THE BLOCKER: v_f32_mov_b(v, j) is not a lane broadcast — the .tpcasm shows
+// every MAC reading the same V1 (the whole x block), so each lane multiplies
+// by a different x element. The probe's spot-check used x = 1 and could not
+// see it; random data gives NMSE ~2. Candidate replacements: v_f32_shuffle_b
+// (>= 4 args) or a global scalar load (v_f32_ld_g takes an address_space(3)
+// pointer). Pin that before trusting any GB/s from this kernel.
+// h4-oracle-notes §6.
 //
 // dst[row] = sum_k x[k] * w[k, row], with 64 consecutive output rows held in
 // the 64 lanes of one accumulator: lane j owns row row0 + j. Each k step
