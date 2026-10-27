@@ -74,4 +74,30 @@ void q8_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
     }
 }
 
+// Q4_0 (N2): same row interleave, one packed byte per (row, 2 weights) per
+// 32-element block. ggml's block_q4_0 is {fp16 d; uint8_t qs[16]}, and
+// dequantize_row_q4_0 reads qs[j] as element j (low nibble) and element
+// j+16 (high nibble) — the two weights in one byte are 16 apart, NOT
+// adjacent. The kernel therefore pairs x_q[k0+j] with the low nibble and
+// x_q[k0+j+16] with the high one; this function only copies bytes.
+void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                      uint16_t * dst_d) {
+    const uint32_t  nb = k / 32;
+    const uint8_t * s  = (const uint8_t *) src;
+
+    for (uint32_t row = 0; row < n; ++row) {
+        const uint32_t blk = row / 256;
+        const uint32_t loc = row % 256;
+        const uint32_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        const uint8_t * blk_src = s + (size_t) row * nb * 18;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint8_t * blk_data = blk_src + (size_t) b * 18;
+            memcpy(&dst_d[(size_t) b * n_pad + row], blk_data, 2);  // fp16 scale, verbatim
+            for (uint32_t j = 0; j < 16; ++j) {
+                dst_q[(size_t) (b * 16 + j) * n_pad + blk * 256 + pos] = blk_data[2 + j];
+            }
+        }
+    }
+}
+
 }  // namespace ggml::gaudi

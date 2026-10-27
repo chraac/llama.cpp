@@ -36,7 +36,9 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_GEMV_F32_R16 = 6,
     // Q2: symmetric Q8_1 activation quantizer (f32 -> i8 + f32 block scales)
     GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1 = 7,
-    GGML_GAUDI2_KERNEL_COUNT      = 8,
+    // N2: Q4_0 GEMV (packed nibble weights, same int8 MAC machinery)
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0 = 8,
+    GGML_GAUDI2_KERNEL_COUNT      = 9,
 };
 
 }  // namespace ggml::gaudi::glue

@@ -56,4 +56,18 @@ bool gaudi_q8_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uin
 // caller and hold no weights.
 void q8_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, int8_t * dst_q,
                       uint16_t * dst_d);
+
+// create-or-get the Q4_0 pair the int8 GEMV reads. Same cache and row
+// interleave as Q8_0; the weight plane is the packed nibble bytes, one byte
+// per (row, 2 weights), copied verbatim from ggml's block (h4-next-plan N2).
+bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d);
+
+// host-side Q4_0 permutation: `src` is row-contiguous Q4_0 (n rows of K/32
+// 18-byte blocks {fp16 d; uint8_t qs[16]}). dst_q byte (b*16 + j)*n_pad +
+// blk*256 + pos is a verbatim copy of that row's qs[j], which carries element
+// k0+j in the LOW nibble and k0+j+16 in the HIGH nibble (ggml's
+// dequantize_row_q4_0 order — not adjacent elements). dst_d is the usual
+// N_pad x K/32 fp16 scale plane in natural row order.
+void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                      uint16_t * dst_d);
 }  // namespace ggml::gaudi

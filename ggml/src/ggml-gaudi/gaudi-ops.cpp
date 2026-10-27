@@ -241,6 +241,71 @@ bool q8_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & 
     return true;
 }
 
+// Q4_0: the same cache and row interleave, half the weight bytes.
+// block_q4_0 = { fp16 d; uint8_t qs[16] } = 18 B per 32 values, and the
+// packed plane is one byte per (row, 2 weights) — (K/2) x N_pad. The byte is
+// copied verbatim; the kernel knows that its low nibble is element j and its
+// high nibble element j+16 (ggml's q4_0 block order).
+bool q4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
+        w_q = it->second.allocs[0].va;
+        w_d = it->second.allocs[1].va;
+        return true;
+    }
+    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+
+    const uint32_t k  = (uint32_t) w->ne[0];
+    const uint32_t n  = (uint32_t) w->ne[1];
+    const uint32_t nb = k / 32;
+    if (k == 0 || n == 0 || nb == 0) {
+        return false;
+    }
+    const uint32_t n_pad     = (n + 255) / 256 * 256;
+    const size_t   src_bytes = (size_t) n * nb * 18;
+    if (ggml_nbytes(w) != src_bytes) {
+        GGML_LOG_ERROR("ggml-gaudi: Q4_0 repack: unexpected tensor size (%zu vs %zu)\n", ggml_nbytes(w),
+                       src_bytes);
+        return false;
+    }
+
+    ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
+
+    std::vector<uint8_t> host(src_bytes);
+    if (!s.copy_d2h(host.data(), (uint64_t) w->data, src_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: Q4_0 repack: reading the weight back failed\n");
+        return false;
+    }
+
+    const size_t         wq_bytes = (size_t) n_pad * (k / 2);
+    const size_t         wd_bytes = (size_t) n_pad * nb * 2;
+    std::vector<uint8_t> dst_q(wq_bytes, 0);
+    std::vector<uint16_t> dst_d((size_t) n_pad * nb, 0);
+    ggml::gaudi::q4_0_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
+    std::vector<uint8_t>().swap(host);
+
+    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    if (aq.va == 0 || ad.va == 0) {
+        GGML_LOG_WARN("ggml-gaudi: Q4_0 repack: %.1f MiB allocation failed — Q4_0 weights unavailable\n",
+                      (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    if (!s.copy_h2d(aq.va, dst_q.data(), wq_bytes) || !s.copy_h2d(ad.va, dst_d.data(), wd_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: Q4_0 repack: upload failed\n");
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    GGML_LOG_INFO("ggml-gaudi: Q4_0 weight %u x %u repacked (%.1f + %.1f MiB)\n", k, n,
+                  wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
+    w_q = aq.va;
+    w_d = ad.va;
+    return true;
+}
+
 }  // namespace
 
 namespace ggml::gaudi {
@@ -251,6 +316,11 @@ uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w) {
 bool gaudi_q8_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
     w_q = w_d = 0;
     return q8_repack_ensure(fd, w, w_q, w_d);
+}
+
+bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    w_q = w_d = 0;
+    return q4_repack_ensure(fd, w, w_q, w_d);
 }
 }  // namespace ggml::gaudi
 
@@ -293,6 +363,13 @@ uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w) {
 }
 
 bool gaudi_q8_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    GGML_UNUSED(fd);
+    GGML_UNUSED(w);
+    w_q = w_d = 0;
+    return false;
+}
+
+bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
     GGML_UNUSED(fd);
     GGML_UNUSED(w);
     w_q = w_d = 0;
@@ -404,13 +481,19 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
 
                 ggml::gaudi::gaudi_launch_desc d = {};
 
-                // Q8_0 weights (catalogue K8a / D1): the int8 MAC kernel.
+                // Quantized weights (catalogue K8a / D1): the int8 MAC kernel.
                 // Rows live in the 256 MAC lanes and K is the software loop,
                 // so the weight needs the interleaved repack and the
                 // activation needs quantizing first (x_q + x_d in launcher
                 // scratch). Rows pad up to a 256 multiple; the kernel
                 // predicates its tail store on the real output extent.
-                if (w->type == GGML_TYPE_Q8_0) {
+                //
+                // Q4_0 rides the same machinery: the weight plane is one
+                // packed byte per (row, 2 weights) — half the Q8_0 bytes — and
+                // the kernel unpacks the nibbles, pairing the low with element
+                // j and the high with j+16 (ggml's block order).
+                if (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0) {
+                    const bool     q4    = w->type == GGML_TYPE_Q4_0;
                     const uint32_t nb    = k / 32;
                     const uint32_t n_pad = (n + 255) / 256 * 256;
                     // GGML_GAUDI_Q8_TRACE: step-by-step progress, for card bring-up
@@ -419,8 +502,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         l.device_fd() < 0) {
                         return false;
                     }
-                    uint64_t w_q = 0, w_d = 0;
-                    if (!ggml::gaudi::gaudi_q8_0_repack(l.device_fd(), w, w_q, w_d)) {
+                    uint64_t   w_q = 0, w_d = 0;
+                    const bool repacked =
+                        q4 ? ggml::gaudi::gaudi_q4_0_repack(l.device_fd(), w, w_q, w_d)
+                           : ggml::gaudi::gaudi_q8_0_repack(l.device_fd(), w, w_q, w_d);
+                    if (!repacked) {
                         return false;
                     }
                     const uint64_t x_q = l.scratch(k);
@@ -429,10 +515,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         return false;
                     }
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: q8 trace: K %u N %u N_pad %u, w_q 0x%llx w_d 0x%llx "
-                                      "scratch 0x%llx/0x%llx\n", k, n, n_pad, (unsigned long long) w_q,
-                                      (unsigned long long) w_d, (unsigned long long) x_q,
-                                      (unsigned long long) x_d);
+                        GGML_LOG_INFO("ggml-gaudi: %s trace: K %u N %u N_pad %u, w_q 0x%llx w_d 0x%llx "
+                                      "scratch 0x%llx/0x%llx\n", q4 ? "q4" : "q8", k, n, n_pad,
+                                      (unsigned long long) w_q, (unsigned long long) w_d,
+                                      (unsigned long long) x_q, (unsigned long long) x_d);
                     }
 
                     // 1) quantize the activation: {K} f32 -> {K} i8 + {K/32} f32
@@ -445,35 +531,36 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     q.n_inputs       = 1;
                     q.n_outputs      = 2;
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: q8 trace: launching quantize\n");
+                        GGML_LOG_INFO("ggml-gaudi: %s trace: launching quantize\n", q4 ? "q4" : "q8");
                     }
                     if (l.launch(q) != 0) {
-                        GGML_LOG_ERROR("ggml-gaudi: q8: quantize launch failed\n");
+                        GGML_LOG_ERROR("ggml-gaudi: %s: quantize launch failed\n", q4 ? "q4" : "q8");
                         return false;
                     }
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: q8 trace: quantize done\n");
+                        GGML_LOG_INFO("ggml-gaudi: %s trace: quantize done\n", q4 ? "q4" : "q8");
                     }
 
-                    // 2) int8 GEMV: w_q is flat bytes (k*N_pad + position),
-                    //    w_d is {N_pad, blocks} fp16 in natural row order.
-                    //    The output descriptor keeps the real N, which is what
-                    //    bounds the tail store.
-                    d.kernel_name    = "ggml_gemv_q8_0_lanes";
+                    // 2) int8 GEMV: w_q is flat bytes (one per weight for Q8_0,
+                    //    one per 2 weights for Q4_0), w_d is {N_pad, blocks}
+                    //    fp16 in natural row order. The output descriptor keeps
+                    //    the real N, which is what bounds the tail store.
+                    d.kernel_name    = q4 ? "ggml_gemv_q4_0_lanes" : "ggml_gemv_q8_0_lanes";
                     d.index_space[0] = n_pad / 256;
                     d.tensors[0]     = { x_q, { k, 0, 0, 0, 0 }, 1, {} };
                     d.tensors[1]     = { x_d, { nb, 0, 0, 0, 0 }, 4, {} };
-                    d.tensors[2]     = { w_q, { n_pad * k, 0, 0, 0, 0 }, 1, {} };
+                    d.tensors[2]     = { w_q, { q4 ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
                     d.tensors[3]     = { w_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
                     d.tensors[4]     = gaudi_tensor_view(dst);
                     d.n_inputs       = 4;
                     d.n_outputs      = 1;
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: q8 trace: launching gemv (items %u)\n", d.index_space[0]);
+                        GGML_LOG_INFO("ggml-gaudi: %s trace: launching gemv (items %u)\n", q4 ? "q4" : "q8",
+                                      d.index_space[0]);
                     }
                     const int rc = l.launch(d);
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: q8 trace: gemv done rc=%d\n", rc);
+                        GGML_LOG_INFO("ggml-gaudi: %s trace: gemv done rc=%d\n", q4 ? "q4" : "q8", rc);
                     }
                     return rc == 0;
                 }

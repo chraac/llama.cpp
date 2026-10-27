@@ -698,17 +698,20 @@ struct ggml_backend_gaudi_device_impl {
             // kernels — exact upconvert to f32, same MAC/reduce, so only the
             // weight descriptor's element size and the load intrinsic change.
             // Q8_0 (K8a) takes the int8 MAC kernel: rows in the 256 MAC
-            // lanes, K in the loop. Rows are padded up to a 256 multiple by
-            // the repack and the kernel predicates its tail store, so any N
-            // with a 32-aligned K is claimable. The other quantized types stay
-            // unclaimed until their kernels land.
+            // lanes, K in the loop. Q4_0 (N2) shares that kernel's machinery
+            // with a packed nibble plane half the size. Rows are padded up to
+            // a 256 multiple by the repack and the kernel predicates its tail
+            // store, so any N with a 32-aligned K is claimable. The other
+            // quantized types stay unclaimed until their kernels land.
             const bool q8        = w->type == GGML_TYPE_Q8_0;
+            const bool q4        = w->type == GGML_TYPE_Q4_0;
+            const bool quant     = q8 || q4;
             const bool weight_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16 ||
-                                   w->type == GGML_TYPE_F16 || q8;
+                                   w->type == GGML_TYPE_F16 || quant;
             if (op->type != GGML_TYPE_F32 || !weight_ok || x->type != GGML_TYPE_F32) {
                 return false;
             }
-            if (q8 && ((w->ne[0] % 32) != 0 || w->ne[0] <= 0 || w->ne[1] <= 0)) {
+            if (quant && ((w->ne[0] % 32) != 0 || w->ne[0] <= 0 || w->ne[1] <= 0)) {
                 return false;
             }
             // GEMV only: one activation column, one output row per weight row

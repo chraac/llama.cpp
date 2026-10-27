@@ -30,6 +30,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_f32_r8_gaudi2_o_start,  _binary___gemv_f32_r8_gaudi2_o_end},
     {_binary___gemv_f32_r16_gaudi2_o_start, _binary___gemv_f32_r16_gaudi2_o_end},
     {_binary___quantize_q8_1_gaudi2_o_start, _binary___quantize_q8_1_gaudi2_o_end},
+    {_binary___gemv_q4_0_lanes_gaudi2_o_start, _binary___gemv_q4_0_lanes_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -41,6 +42,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_f32_r8_gaudi2",
     "ggml_gemv_f32_r16_gaudi2",
     "ggml_quantize_q8_1_gaudi2",
+    "ggml_gemv_q4_0_lanes_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -267,6 +269,69 @@ tpc_lib_api::GlueCodeReturn instantiate_quantize_q8_1(const tpc_lib_api::HabanaK
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1], out_defs);
 }
 
+// N2: Q4_0 GEMV over the repacked planes.
+//   in  x_q {K} i8, x_d {K/32} f32, w_q {(K/2)*N_pad} i8 (flat),
+//       w_d {N_pad, K/32} f16
+//   out out {N} f32
+// One work point per 256-row block; the kernel reads the real N from the
+// output descriptor for its tail store.
+tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 4 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_I8 ||
+        in_defs->inputTensors[1].geometry.dataType != DATA_F32 ||
+        in_defs->inputTensors[2].geometry.dataType != DATA_I8 ||
+        in_defs->inputTensors[3].geometry.dataType != DATA_F16 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t k     = in_defs->inputTensors[0].geometry.maxSizes[0];
+    const uint64_t nb    = k / 32;
+    const uint64_t n_pad = in_defs->inputTensors[3].geometry.maxSizes[0];
+    const uint64_t n     = in_defs->outputTensors[0].geometry.maxSizes[0];
+    if (nb == 0 || k % 32 != 0 || n == 0 || n > n_pad || n_pad % 256 != 0 ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != nb ||
+        in_defs->inputTensors[2].geometry.maxSizes[0] != (k / 2) * n_pad ||
+        in_defs->inputTensors[3].geometry.maxSizes[1] != nb) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank      = 5;
+    out_defs->indexSpaceGeometry[0] = n_pad / 256;
+    for (int d = 1; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // x_q {K} and x_d {nb}: whole vectors per work point (scalar loads)
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, k);
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, nb);
+
+    // w_q: flat byte plane, one element per coordinate
+    out_defs->inputTensorAccessPattern[2].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[2].mapping[0].a             = 0;
+    out_defs->inputTensorAccessPattern[2].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[2].mapping[0].end_b         = (float) ((k / 2) * n_pad) - 1;
+
+    // w_d {N_pad, nb}: whole block axis, 256 rows per work point
+    out_defs->inputTensorAccessPattern[3].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[3].mapping[0].a             = 256;
+    out_defs->inputTensorAccessPattern[3].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[3].mapping[0].end_b         = 255;
+    map_dim_const(out_defs->inputTensorAccessPattern[3], 1, nb);
+
+    // out {N}: one row per work point
+    out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 0;
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q4_0], out_defs);
+}
+
 }  // namespace
 
 }  // namespace ggml::gaudi::glue
@@ -324,6 +389,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 16);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1:
                     return ggml::gaudi::glue::instantiate_quantize_q8_1(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0:
+                    return ggml::gaudi::glue::instantiate_gemv_q4_0(in_defs, out_defs);
             }
         }
     }

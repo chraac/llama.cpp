@@ -133,3 +133,113 @@ TEST(GaudiQ8Repack, PositionPermutationIsBijective) {
         ASSERT_EQ(seen[row], 1) << "row " << row;
     }
 }
+
+// ---- Q4_0 (h4-next-plan N2) ------------------------------------------------
+
+namespace {
+
+// ggml's Q4_0 block, spelled out: fp16 scale + 16 packed bytes (32 values).
+struct q4_0_block {
+    uint16_t d;
+    uint8_t  qs[16];
+};
+static_assert(sizeof(q4_0_block) == 18, "Q4_0 block layout");
+
+std::vector<uint8_t> make_q4_0(uint32_t k, uint32_t n) {
+    const uint32_t nb = k / 32;
+
+    std::vector<float> src((size_t) k * n);
+    for (uint32_t row = 0; row < n; row++) {
+        for (uint32_t i = 0; i < k; i++) {
+            src[(size_t) row * k + i] = std::sin(0.017f * (float) (row * 13 + i * 7)) * (1.0f + (float) (i % 5));
+        }
+    }
+
+    std::vector<uint8_t> dst((size_t) n * nb * 18);
+    const size_t         written = ggml_quantize_chunk(GGML_TYPE_Q4_0, src.data(), dst.data(), 0, n, k, nullptr);
+    EXPECT_EQ(written, dst.size());
+    return dst;
+}
+
+const q4_0_block * q4_block_at(const std::vector<uint8_t> & src, uint32_t nb, uint32_t row, uint32_t b) {
+    return (const q4_0_block *) (src.data() + ((size_t) row * nb + b) * 18);
+}
+
+void check_repack_q4(uint32_t k, uint32_t n) {
+    const uint32_t nb    = k / 32;
+    const uint32_t n_pad = (n + 255) / 256 * 256;
+
+    const std::vector<uint8_t> src = make_q4_0(k, n);
+
+    // one packed byte per (row, 2 weights): (K/2) x N_pad
+    std::vector<uint8_t>  dst_q((size_t) n_pad * (k / 2), 0);
+    std::vector<uint16_t> dst_d((size_t) n_pad * nb, 0);
+    ggml::gaudi::q4_0_repack_host(src.data(), k, n, n_pad, dst_q.data(), dst_d.data());
+
+    for (uint32_t row = 0; row < n; row++) {
+        const uint32_t blk = row / 256;
+        const uint32_t loc = row % 256;
+        const uint32_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        for (uint32_t b = 0; b < nb; b++) {
+            const q4_0_block * blk_src = q4_block_at(src, nb, row, b);
+            for (uint32_t j = 0; j < 16; j++) {
+                ASSERT_EQ(dst_q[(size_t) (b * 16 + j) * n_pad + blk * 256 + pos], blk_src->qs[j])
+                    << "row " << row << " block " << b << " j " << j;
+            }
+            ASSERT_EQ(dst_d[(size_t) b * n_pad + row], blk_src->d) << "row " << row << " block " << b;
+        }
+    }
+
+    for (uint32_t row = n; row < n_pad; row++) {
+        const uint32_t blk = row / 256;
+        const uint32_t loc = row % 256;
+        const uint32_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        for (uint32_t m = 0; m < k / 2; m++) {
+            ASSERT_EQ(dst_q[(size_t) m * n_pad + blk * 256 + pos], 0) << "padded row " << row << " m " << m;
+        }
+        for (uint32_t b = 0; b < nb; b++) {
+            ASSERT_EQ(dst_d[(size_t) b * n_pad + row], 0) << "padded row " << row << " block " << b;
+        }
+    }
+}
+
+}  // namespace
+
+// The kernel pairs the LOW nibble with element j and the HIGH nibble with
+// element j+16. Rebuild row 0 from the packed plane and compare with ggml's
+// own dequantizer: reading a byte as adjacent elements (the "even/odd"
+// assumption) fails this, because each value would be paired with a different
+// scale/position.
+TEST(GaudiQ4Repack, NibblePairingMatchesGgml) {
+    const uint32_t k = 64, n = 256, nb = 2, n_pad = 256;
+
+    const std::vector<uint8_t> src = make_q4_0(k, n);
+    std::vector<uint8_t>       dst_q((size_t) n_pad * (k / 2), 0);
+    std::vector<uint16_t>      dst_d((size_t) n_pad * nb, 0);
+    ggml::gaudi::q4_0_repack_host(src.data(), k, n, n_pad, dst_q.data(), dst_d.data());
+
+    std::vector<float> ref(k);
+    const ggml_type_traits * tr = ggml_get_type_traits(GGML_TYPE_Q4_0);
+    ASSERT_NE(tr, nullptr);
+    ASSERT_NE(tr->to_float, nullptr);
+    tr->to_float(src.data(), ref.data(), k);  // row 0
+
+    std::vector<float> got(k);
+    for (uint32_t b = 0; b < nb; b++) {
+        const float d = ggml_fp16_to_fp32((ggml_fp16_t) dst_d[(size_t) b * n_pad + 0]);
+        for (uint32_t j = 0; j < 16; j++) {
+            const uint8_t byte = dst_q[(size_t) (b * 16 + j) * n_pad + 0];
+            got[b * 32 + j]      = (float) ((int) (byte & 0x0F) - 8) * d;
+            got[b * 32 + j + 16] = (float) ((int) (byte >> 4) - 8) * d;
+        }
+    }
+    for (uint32_t i = 0; i < k; i++) {
+        EXPECT_FLOAT_EQ(got[i], ref[i]) << "element " << i;
+    }
+}
+
+TEST(GaudiQ4Repack, OneBlockOneKBlock) { check_repack_q4(32, 256); }
+TEST(GaudiQ4Repack, TwoBlocksTwoKBlocks) { check_repack_q4(64, 512); }
+TEST(GaudiQ4Repack, DecodeShape) { check_repack_q4(1024, 4096); }
+TEST(GaudiQ4Repack, PaddedTail) { check_repack_q4(64, 300); }
+TEST(GaudiQ4Repack, SingleRow) { check_repack_q4(32, 1); }

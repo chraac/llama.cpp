@@ -295,6 +295,57 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // Q4_0 GEMV reference over the same repacked layout. One packed byte per
+    // (row, 2 weights); ggml's block order puts element j in the low nibble
+    // and element j+16 in the high nibble, so the two weights a byte carries
+    // are NOT adjacent. The `-8` bias is the Q4_0 offset.
+    int compute_gemv_q4_0(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 4 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_lanes: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K}
+        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32}
+        const gaudi_tensor_view & wq = d.tensors[2];  // w_q flat {(K/2)*N_pad}
+        const gaudi_tensor_view & wd = d.tensors[3];  // w_d {N_pad, K/32}
+        const gaudi_tensor_view & o  = d.tensors[4];
+
+        if (x.element_size != 1 || xd.element_size != 4 || wq.element_size != 1 || wd.element_size != 2 ||
+            o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_lanes: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        const uint32_t k     = x.dims[0];
+        const uint32_t nb    = k / 32;
+        const uint32_t n_pad = wd.dims[0];
+        const uint32_t n     = o.dims[0];
+
+        const int8_t *   qx = (const int8_t *) x.device_addr;
+        const float *    dx = (const float *) xd.device_addr;
+        const uint8_t *  qw = (const uint8_t *) wq.device_addr;
+        const uint16_t * dw = (const uint16_t *) wd.device_addr;
+        float *          po = (float *) o.device_addr;
+
+        for (uint32_t row = 0; row < n; row++) {
+            const uint32_t blk = row / 256;
+            const uint32_t loc = row % 256;
+            const uint32_t pos = blk * 256 + (loc < 128 ? 2 * loc : 2 * (loc - 128) + 1);
+            float          acc = 0.0f;
+            for (uint32_t b = 0; b < nb; b++) {
+                int32_t isum = 0;
+                for (uint32_t j = 0; j < 16; j++) {
+                    const uint8_t byte = qw[(size_t) (b * 16 + j) * n_pad + pos];
+                    isum += ((int32_t) (byte & 0x0F) - 8) * (int32_t) qx[b * 32 + j];
+                    isum += ((int32_t) (byte >> 4) - 8) * (int32_t) qx[b * 32 + j + 16];
+                }
+                acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * dx[b];
+            }
+            po[row] = acc;
+        }
+        return 0;
+    }
+
     int launch(const gaudi_launch_desc & d) override {
         records_.push_back(d);
 
@@ -320,6 +371,10 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes") == 0) {
             return compute_gemv_q8_0(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes") == 0) {
+            return compute_gemv_q4_0(d);
         }
 
         // block-GEMV variants (H4 Phase 2): same CPU math — the blocking is
