@@ -164,6 +164,11 @@ struct ggml_backend_gaudi_buffer_impl {
         if (host) {
             free((void *) (uintptr_t) base);
         } else if (handle) {
+            // unmap before free: the driver rejects HL_MEM_FREE on a mapped
+            // handle ("handle N is mapped, cannot free") and the allocation
+            // then survives until fd close — a real leak for any process
+            // that cycles buffers (model reloads, graph re-allocs)
+            hlthunk_memory_unmap(fd, base);
             hlthunk_device_memory_free(fd, handle);
         }
     }
