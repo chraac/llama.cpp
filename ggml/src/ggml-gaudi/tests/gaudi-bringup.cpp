@@ -51,6 +51,7 @@
 #include "../gaudi-scal-init.h"
 #include "../gaudi-scal-stream.h"
 #include "../gaudi-scal-sync.h"
+#include "../gaudi-timing.h"
 #include "../gaudi-tpc-desc.h"
 #include "../gaudi-tpc-elf.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
@@ -1693,6 +1694,140 @@ int rung_gemv_probe() {
 //                      N*64 floats, one accumulator vector per row)
 //   GGML_GAUDI_TPC_PARTS  launcher fan-out (default 6 = dcore0)
 
+// ⓜ pdma_bw — M1 precondition probe (h4-oracle-notes §10). The TPC→HBM read
+// path plateaus at ~500 GB/s (20 % of 2.45 TB/s) for every kernel shape and
+// TPC count, so tiling the weights through per-TPC SRAM (catalogue M1) only
+// pays if the DMA engines stream faster than the TPCs can read. This measures
+// exactly that: device→device LIN_DMA over a weight-sized payload, so both the
+// read and the write land in HBM.
+//
+// One CS carries the whole stream (one submit, one wait), and one warm copy
+// pays first-touch page faults. Reported per run: payload / time, plus the
+// DRAM-traffic figure (a copy reads and writes, so 2× the payload).
+//
+//   GAUDI_PDMA_MB        payload MiB (default 235 ≈ a k=14336 weight matrix)
+//   GAUDI_PDMA_CHUNK_KB  LIN_DMA packet KiB (default 64 — the proven-safe size)
+//   GAUDI_PDMA_CHANNELS  PDMA engines to spread the payload over (default 1;
+//                        clamped to hw.pdma_user_owned_ch_mask)
+//   GAUDI_PDMA_RUNS      timed repeats (default 10)
+int rung_pdma_bw() {
+    const uint32_t mb      = gemv_env_u32("GAUDI_PDMA_MB", 235);
+    const uint32_t chunk_kb = gemv_env_u32("GAUDI_PDMA_CHUNK_KB", 64);
+    const uint32_t runs    = gemv_env_u32("GAUDI_PDMA_RUNS", 10);
+    if (mb == 0 || chunk_kb == 0 || runs == 0) {
+        printf("[PDMA FAIL] bad knobs (MB %u, chunk %u KiB, runs %u)\n", mb, chunk_kb, runs);
+        return 1;
+    }
+    const uint64_t bytes = (uint64_t) mb * 1024 * 1024;
+    const uint32_t chunk = chunk_kb * 1024;
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[PDMA FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[PDMA FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    uint64_t src_va = 0, dst_va = 0;
+    {
+        const uint64_t sh = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
+        const uint64_t dh = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
+        src_va = sh != 0 ? hlthunk_device_memory_map(fd, sh, 0) : 0;
+        dst_va = dh != 0 ? hlthunk_device_memory_map(fd, dh, 0) : 0;
+        if (src_va == 0 || dst_va == 0) {  // handles leak with the process (rung)
+            printf("[PDMA FAIL] DRAM alloc (%u MiB x2)\n", mb);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    // channels: one PDMA engine per chunk of ONE CS, so the measured number is
+    // the aggregate a tiling design could actually reach (a single engine is
+    // ~62 GB/s — h4-notes §10). Clamped to the user-owned channel mask.
+    uint32_t              chans = gemv_env_u32("GAUDI_PDMA_CHANNELS", 1);
+    std::vector<uint32_t> qids;
+    {
+        const uint64_t mask = s.hw_ip().pdma_user_owned_ch_mask;
+        for (uint32_t ch = 0; ch < 32 && qids.size() < chans; ch++) {
+            if ((mask & (1ull << ch)) != 0) {
+                qids.push_back(gaudi2_pdma_qid(ch));
+            }
+        }
+        if (qids.empty()) {
+            qids.push_back(s.copy_qid());  // mask empty on the CI stub
+        }
+        chans = (uint32_t) qids.size();
+    }
+    const uint64_t slice = ((bytes / chans) / chunk) * chunk;  // whole packets per engine
+
+    std::vector<hlthunk_session::cb_buffer> cbs(chans);
+    std::vector<hlthunk_session::cb_at>     chunks;
+    chunks.reserve(chans);
+    for (uint32_t i = 0; i < chans; i++) {
+        const uint64_t lo = (uint64_t) i * slice;
+        const uint64_t hi = i + 1 == chans ? bytes : lo + slice;  // last takes the remainder
+        cb::builder    b;
+        for (uint64_t off = lo; off < hi; off += chunk) {
+            const uint32_t n = (uint32_t) std::min<uint64_t>(chunk, hi - off);
+            b.lin_dma(src_va + off, dst_va + off, n, cb::barrier::none);
+        }
+        b.align_to(64);
+        if (!s.alloc_cb(cbs[i], b.bytes().size())) {
+            printf("[PDMA FAIL] CB alloc (engine %u)\n", i);
+            hlthunk_close(fd);
+            return 1;
+        }
+        memcpy(cbs[i].host, b.bytes().data(), b.bytes().size());
+        chunks.push_back({ cbs[i].device_va, (uint32_t) b.bytes().size(), qids[i] });
+    }
+    printf("[PDMA] %u MiB per copy, %u KiB packets, %u engine(s) (qids", mb, chunk_kb, chans);
+    for (uint32_t i = 0; i < chans; i++) {
+        printf(" %u", qids[i]);
+    }
+    printf("), %u runs; user-owned ch mask 0x%llx, edma mask 0x%x\n", runs,
+           (unsigned long long) s.hw_ip().pdma_user_owned_ch_mask, s.hw_ip().edma_enabled_mask);
+
+    std::vector<double> us;
+    us.reserve(runs);
+    for (uint32_t i = 0; i <= runs; i++) {  // run 0 = warm (first-touch + TLB)
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t seq = s.submit_at_group(chunks.data(), (uint32_t) chunks.size());
+        uint32_t       st  = 0;
+        const bool     ok  = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        const auto     t1  = std::chrono::steady_clock::now();
+        const double   t   = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        if (!ok) {
+            printf("[PDMA FAIL] copy %u (seq %llu, status %u)\n", i, (unsigned long long) seq, st);
+            for (auto & cb : cbs) {
+                s.free_cb(cb);
+            }
+            hlthunk_close(fd);
+            return 1;
+        }
+        if (i > 0) {
+            us.push_back(t);
+        }
+        printf("[PDMA] run %u%s: %.1f us -> %.1f GB/s payload (%.1f GB/s DRAM traffic)\n", i,
+               i == 0 ? " (warm)" : "", t, (double) bytes / t / 1e3, 2.0 * (double) bytes / t / 1e3);
+    }
+    std::sort(us.begin(), us.end());
+    const double med = us[us.size() / 2];
+    printf("[PDMA RESULT] median %.1f us | %.1f GB/s payload | %.1f GB/s DRAM\n", med,
+           (double) bytes / med / 1e3, 2.0 * (double) bytes / med / 1e3);
+
+    for (auto & cb : cbs) {
+        s.free_cb(cb);
+    }
+    hlthunk_close(fd);
+    return 0;
+}
+
 int rung_gemv_perf() {
     const uint32_t k      = gemv_env_u32("GAUDI_GEMV_K", 14336);
     const uint32_t n      = gemv_env_u32("GAUDI_GEMV_N", 4096);
@@ -1886,6 +2021,11 @@ int rung_gemv_perf() {
             return 1;
         }
     }
+
+    // launch-timing report (GGML_GAUDI_LAUNCH_TIMING): the tensor setup above
+    // runs through the same session (235 MB of staging copies), so drop those
+    // counts — the averages must describe one launch, not setup + launches.
+    timing::get().reset();
 
     std::vector<double> us(runs);
     for (uint32_t i = 0; i < runs; i++) {
@@ -4206,6 +4346,8 @@ int main(int argc, char ** argv) {
         rc = rung_gemv_probe();
     } else if (rung == "gemv_perf") {
         rc = rung_gemv_perf();
+    } else if (rung == "pdma_bw") {
+        rc = rung_pdma_bw();
     } else if (rung == "tpc_replay") {
         rc = rung_tpc_replay();
     } else if (rung == "eml_probe") {
