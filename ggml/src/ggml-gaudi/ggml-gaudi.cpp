@@ -672,11 +672,12 @@ struct ggml_backend_gaudi_device_impl {
             if (w == nullptr || x == nullptr) {
                 return false;
             }
-            // H4 Phase 4 (catalogue D1): bf16 weights ride the H2 kernel —
-            // exact upconvert to f32, same MAC/reduce, so only the weight
-            // descriptor's element size changes. f16 and the quantized types
-            // stay unclaimed until their kernels land.
-            const bool weight_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16;
+            // H4 Phase 4 (catalogue D1): bf16 and f16 weights ride the H2
+            // kernels — exact upconvert to f32, same MAC/reduce, so only the
+            // weight descriptor's element size and the load intrinsic change.
+            // The quantized types stay unclaimed until their kernels land.
+            const bool weight_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16 ||
+                                   w->type == GGML_TYPE_F16;
             if (op->type != GGML_TYPE_F32 || !weight_ok || x->type != GGML_TYPE_F32) {
                 return false;
             }

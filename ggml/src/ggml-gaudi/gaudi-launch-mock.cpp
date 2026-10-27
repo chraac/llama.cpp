@@ -119,20 +119,15 @@ class mock_launcher : public launcher {
         return 0;
     }
 
-    // MUL_MAT GEMV with bf16 weights: identical math to the f32 kernel after
-    // the upconvert, which is exact (a bf16 is the top half of its f32), so
-    // the mock reference matches what the TPC kernel computes bit-for-bit
-    // up to accumulation order.
-    static float bf16_to_f32(uint16_t v) {
-        const uint32_t bits = (uint32_t) v << 16;
-        float          f;
-        memcpy(&f, &bits, sizeof(f));
-        return f;
-    }
-
-    int compute_gemv_bf16(const gaudi_launch_desc & d) {
+    // MUL_MAT GEMV with 2-byte float weights (bf16 / f16): identical math to
+    // the f32 kernel after the upconvert, which is exact for both (a bf16 is
+    // the top half of its f32; f16 -> f32 widens the mantissa losslessly), so
+    // the mock reference matches what the TPC kernel computes up to
+    // accumulation order.
+    int compute_gemv_w2(const gaudi_launch_desc & d, bool bf16) {
         if (d.n_inputs != 2 || d.n_outputs != 1) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_bf16: bad descriptor geometry%c", 10);
+            GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c", bf16 ? "ggml_gemv_bf16" : "ggml_gemv_f16",
+                           10);
             return -1;
         }
 
@@ -141,8 +136,9 @@ class mock_launcher : public launcher {
         const gaudi_tensor_view & o = d.tensors[2];
 
         if (x.element_size != 4 || w.element_size != 2 || o.element_size != 4) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_bf16: wrong operand widths (x %u, w %u, o %u)%c",
-                           x.element_size, w.element_size, o.element_size, 10);
+            GGML_LOG_ERROR("gaudi-mock: %s: wrong operand widths (x %u, w %u, o %u)%c",
+                           bf16 ? "ggml_gemv_bf16" : "ggml_gemv_f16", x.element_size, w.element_size,
+                           o.element_size, 10);
             return -1;
         }
 
@@ -156,7 +152,8 @@ class mock_launcher : public launcher {
         for (uint32_t row = 0; row < n; row++) {
             float acc = 0.0f;
             for (uint32_t i = 0; i < k; i++) {
-                acc += px[i] * bf16_to_f32(pw[row * k + i]);
+                const uint16_t h = pw[row * k + i];
+                acc += px[i] * (bf16 ? GGML_BF16_TO_FP32(ggml_bf16_t{ h }) : GGML_FP16_TO_FP32(h));
             }
             po[row] = acc;
         }
@@ -176,7 +173,11 @@ class mock_launcher : public launcher {
         }
 
         if (strcmp(d.kernel_name, "ggml_gemv_bf16") == 0) {
-            return compute_gemv_bf16(d);
+            return compute_gemv_w2(d, /*bf16*/ true);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gemv_f16") == 0) {
+            return compute_gemv_w2(d, /*bf16*/ false);
         }
 
         // block-GEMV variants (H4 Phase 2): same CPU math — the blocking is

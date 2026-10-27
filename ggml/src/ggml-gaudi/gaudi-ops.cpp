@@ -311,14 +311,14 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     }
                 }
 
-                // bf16 weights (H4 Phase 4 / catalogue D1): the H2 kernel
-                // upconverts the bf16 row exactly (convert_bfloat128_to_float128)
-                // and runs the same f32 MAC + reduce, so the launch form is
-                // unchanged — only the weight descriptor's element size (2 B ->
-                // element-size type 1) differs. f16 stays unclaimed until this
-                // path is measured on the card (catalogue K3/K4).
-                if (w->type == GGML_TYPE_BF16) {
-                    d.kernel_name    = "ggml_gemv_bf16";
+                // bf16 / f16 weights (H4 Phase 4 / catalogue D1): the H2 bf16
+                // kernel and its f16 twin upconvert the weight row exactly
+                // (convert_{bfloat,half}128_to_float128) and run the same f32
+                // MAC + reduce, so the launch form is unchanged — only the
+                // weight descriptor's element size (2 B -> element-size type 1)
+                // and the load intrinsic differ.
+                if (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16) {
+                    d.kernel_name    = w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16";
                     d.index_space[0] = n;
                     d.tensors[0]     = gaudi_tensor_view(x);
                     d.tensors[1]     = gaudi_tensor_view(w);
