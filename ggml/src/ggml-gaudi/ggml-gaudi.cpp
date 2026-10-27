@@ -51,6 +51,13 @@
 
 #define GGML_GAUDI_NAME "GAUDI"
 
+// compose forwards unset knobs as EMPTY STRINGS, so a presence check is not an
+// "is enabled" check
+static bool env_on(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && v[0] != '\0';
+}
+
 // Buffer alignment (design-notes §3): device allocations guarantee 128 bytes,
 // 256 leaves headroom for later hlthunk/DMA tile alignment without an
 // ABI-visible change.
@@ -236,7 +243,7 @@ struct ggml_backend_gaudi_buffer_impl {
                            void *                     data,
                            size_t                     offset,
                            size_t                     size) {
-        if (getenv("GGML_GAUDI_Q8_TRACE") != nullptr) {
+        if (env_on("GGML_GAUDI_Q8_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: get_tensor: %s (%s) offset %zu size %zu\n", tensor->name,
                           ggml_op_name(tensor->op), offset, size);
         }
@@ -496,7 +503,7 @@ struct ggml_backend_gaudi_context {
 
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
         ggml_backend_gaudi_context * ctx = from_backend(backend);
-        const bool trace = getenv("GGML_GAUDI_Q8_TRACE") != nullptr;
+        const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: %d node(s)\n", cgraph->n_nodes);
         }

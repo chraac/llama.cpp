@@ -29,7 +29,16 @@
 
 #include "ggml-impl.h"
 
+#include <cstdlib>
 #include <cstring>
+
+// Debug knobs arrive through docker compose, which forwards unset variables as
+// EMPTY STRINGS — a presence check is not an "is enabled" check. Every
+// GGML_GAUDI_* flag read in this file must go through this.
+static bool env_on(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && v[0] != '\0';
+}
 
 // Weight repack cache.
 //
@@ -150,7 +159,7 @@ uint64_t repack_ensure(int fd, const ggml_tensor * w) {
         return 0;
     }
     g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { a } };
-    if (getenv("GGML_GAUDI_REPACK_DEBUG") != nullptr) {
+    if (env_on("GGML_GAUDI_REPACK_DEBUG")) {
         float want[4] = { 0, 0, 0, 0 };  // w[0,0], w[0,1], w[0,2], w[0,3]
         float got[4]  = { 0, 0, 0, 0 };
         s.copy_d2h(want, (uint64_t) w->data, 4 * sizeof(float));
@@ -405,7 +414,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     const uint32_t nb    = k / 32;
                     const uint32_t n_pad = (n + 255) / 256 * 256;
                     // GGML_GAUDI_Q8_TRACE: step-by-step progress, for card bring-up
-                    const bool trace = getenv("GGML_GAUDI_Q8_TRACE") != nullptr;
+                    const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
                     if (nb == 0 || x->type != GGML_TYPE_F32 || (uint64_t) n_pad * k > 0x7FFFFFFFu ||
                         l.device_fd() < 0) {
                         return false;

@@ -1536,7 +1536,9 @@ struct test_case {
             }
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
-            if (getenv("GGML_TEST_PRINT_ERR") != nullptr) {
+            // empty-string check: docker compose forwards unset knobs as ""
+            const char * print_err = getenv("GGML_TEST_PRINT_ERR");
+            if (print_err != nullptr && print_err[0] != '\0') {
                 printf("[ERRDBG] %.9g %s\n", err, ud->tc->vars().c_str());
             }
             if (err > ud->tc->max_err(ud->backend1)) {

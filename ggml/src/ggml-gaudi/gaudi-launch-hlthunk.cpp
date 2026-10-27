@@ -51,6 +51,13 @@
 
 namespace ggml::gaudi {
 
+// compose forwards unset knobs as EMPTY STRINGS, so a presence check is not an
+// "is enabled" check (same helper as gaudi-ops.cpp)
+static bool env_on(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && v[0] != '\0';
+}
+
 class hlthunk_launcher final : public launcher {
   public:
     explicit hlthunk_launcher(int fd = -1) {
@@ -113,7 +120,7 @@ class hlthunk_launcher final : public launcher {
         if (!ready()) {
             return -1;
         }
-        const bool trace = getenv("GGML_GAUDI_Q8_TRACE") != nullptr;
+        const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: launch trace: %s entry\n", d.kernel_name);
         }
@@ -180,7 +187,7 @@ class hlthunk_launcher final : public launcher {
         // faults the device (tpc_hbw_rresp_err + PMMU page fault). ADD never
         // reaches a lookup, so it passed without this.
         const uint64_t * luts = kernels_->func_luts();
-        if (luts == nullptr && getenv("GGML_GAUDI_REQUIRE_LUTS") != nullptr) {
+        if (luts == nullptr && env_on("GGML_GAUDI_REQUIRE_LUTS")) {
             GGML_LOG_ERROR("ggml-gaudi: %s needs a TPC LUT payload (not found)\n", d.kernel_name);
             return -1;
         }
