@@ -2037,7 +2037,7 @@ int rung_q8_perf() {
     d.index_space[0]    = (n + 255) / 256;
     d.tensors[0]        = { xq_va, { k, 0, 0, 0, 0 }, 1, {} };
     d.tensors[1]        = { xd_va, { nb, 0, 0, 0, 0 }, 4, {} };
-    d.tensors[2]        = { wq_va, { n, k, 0, 0, 0 }, 1, {} };
+    d.tensors[2]        = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
     d.tensors[3]        = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
     d.tensors[4]        = { o_va, { n, 0, 0, 0, 0 }, 4, {} };
     d.n_inputs          = 4;

@@ -32,8 +32,9 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output)
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
-    const int K = get_dim_size(w_q, 1);   // dim1 = k
-    const int B = K / 32;                 // 32-element scale blocks
+    const int N = get_dim_size(w_d, 0);   // dim0 = rows (N-fastest)
+    const int B = get_dim_size(w_d, 1);   // dim1 = 32-element scale blocks
+    const int K = B * 32;
 
     for (int rb = start[0]; rb < end[0]; ++rb)
     {
@@ -52,7 +53,8 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output)
             for (int kk = 0; kk < 32; ++kk)
             {
                 const int5  xp = {k0 + kk, 0, 0, 0, 0};
-                const int5  wp = {row0, k0 + kk, 0, 0, 0};
+                // flat 1-D byte address: k*N + row0, so no 2-D stride walk
+                const int5  wp = {(k0 + kk) * N + row0, 0, 0, 0, 0};
                 const char256 xv = v_i8_ld_g(gen_addr(xp, x_q));      // broadcast q_x[k]
                 const char256 wv = v_i8_ld_tnsr_b(wp, w_q);           // 256 rows at k
                 ia = v_i8_mac_acc16_b(xv, wv, ia);                    // int16 pair
