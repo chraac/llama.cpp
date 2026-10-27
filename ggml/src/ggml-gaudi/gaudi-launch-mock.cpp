@@ -119,6 +119,51 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // MUL_MAT GEMV with bf16 weights: identical math to the f32 kernel after
+    // the upconvert, which is exact (a bf16 is the top half of its f32), so
+    // the mock reference matches what the TPC kernel computes bit-for-bit
+    // up to accumulation order.
+    static float bf16_to_f32(uint16_t v) {
+        const uint32_t bits = (uint32_t) v << 16;
+        float          f;
+        memcpy(&f, &bits, sizeof(f));
+        return f;
+    }
+
+    int compute_gemv_bf16(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_bf16: bad descriptor geometry%c", 10);
+            return -1;
+        }
+
+        const gaudi_tensor_view & x = d.tensors[0];
+        const gaudi_tensor_view & w = d.tensors[1];
+        const gaudi_tensor_view & o = d.tensors[2];
+
+        if (x.element_size != 4 || w.element_size != 2 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_bf16: wrong operand widths (x %u, w %u, o %u)%c",
+                           x.element_size, w.element_size, o.element_size, 10);
+            return -1;
+        }
+
+        const uint32_t k = w.dims[0];
+        const uint32_t n = w.dims[1] == 0 ? 1u : w.dims[1];
+
+        const float *    px = (const float *) x.device_addr;
+        const uint16_t * pw = (const uint16_t *) w.device_addr;
+        float *          po = (float *) o.device_addr;
+
+        for (uint32_t row = 0; row < n; row++) {
+            float acc = 0.0f;
+            for (uint32_t i = 0; i < k; i++) {
+                acc += px[i] * bf16_to_f32(pw[row * k + i]);
+            }
+            po[row] = acc;
+        }
+
+        return 0;
+    }
+
     int launch(const gaudi_launch_desc & d) override {
         records_.push_back(d);
 
@@ -128,6 +173,10 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_add_f32") == 0) {
             return compute_add_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gemv_bf16") == 0) {
+            return compute_gemv_bf16(d);
         }
 
         // block-GEMV variants (H4 Phase 2): same CPU math — the blocking is

@@ -662,16 +662,22 @@ struct ggml_backend_gaudi_device_impl {
         }
 
         // Claimed ops: ADD (contiguous f32, same shape) and MUL_MAT in the
-        // GEMV form (f32 weights, single-column activation). The mock launcher
-        // CPU-computes both under the stub (GGML_GAUDI_STUB_COMPUTE=1);
-        // everything else stays on other backends until its kernel lands.
+        // GEMV form (f32 or bf16 weights, single-column f32 activation). The
+        // mock launcher CPU-computes both under the stub
+        // (GGML_GAUDI_STUB_COMPUTE=1); everything else stays on other backends
+        // until its kernel lands.
         if (op->op == GGML_OP_MUL_MAT) {
             const struct ggml_tensor * w   = op->src[0];
             const struct ggml_tensor * x   = op->src[1];
             if (w == nullptr || x == nullptr) {
                 return false;
             }
-            if (op->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) {
+            // H4 Phase 4 (catalogue D1): bf16 weights ride the H2 kernel —
+            // exact upconvert to f32, same MAC/reduce, so only the weight
+            // descriptor's element size changes. f16 and the quantized types
+            // stay unclaimed until their kernels land.
+            const bool weight_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16;
+            if (op->type != GGML_TYPE_F32 || !weight_ok || x->type != GGML_TYPE_F32) {
                 return false;
             }
             // GEMV only: one activation column, one output row per weight row

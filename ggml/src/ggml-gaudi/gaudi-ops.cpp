@@ -284,10 +284,12 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // v_f32_mov_b does not broadcast (the .tpcasm reuses one
                     // vector for every MAC), which x==1 hides — see
                     // h4-oracle-notes §6. Enable with GGML_GAUDI_GEMV_LANES=1
-                    // only for further probing.
+                    // only for further probing. f32 only: the N-fastest
+                    // repack is an f32 copy.
                     const char * v    = getenv("GGML_GAUDI_GEMV_LANES");
                     const bool   want = v != nullptr && strcmp(v, "1") == 0;
-                    if (want && n >= 64 && (n % 64) == 0 && l.device_fd() >= 0) {
+                    if (want && w->type == GGML_TYPE_F32 && n >= 64 && (n % 64) == 0 &&
+                        l.device_fd() >= 0) {
                         const uint64_t repacked = ggml::gaudi::gaudi_gemv_repack(l.device_fd(), w);
                         if (repacked != 0) {
                             d.kernel_name    = "ggml_gemv_lanes";
@@ -307,6 +309,23 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                             return l.launch(d) == 0;
                         }
                     }
+                }
+
+                // bf16 weights (H4 Phase 4 / catalogue D1): the H2 kernel
+                // upconverts the bf16 row exactly (convert_bfloat128_to_float128)
+                // and runs the same f32 MAC + reduce, so the launch form is
+                // unchanged — only the weight descriptor's element size (2 B ->
+                // element-size type 1) differs. f16 stays unclaimed until this
+                // path is measured on the card (catalogue K3/K4).
+                if (w->type == GGML_TYPE_BF16) {
+                    d.kernel_name    = "ggml_gemv_bf16";
+                    d.index_space[0] = n;
+                    d.tensors[0]     = gaudi_tensor_view(x);
+                    d.tensors[1]     = gaudi_tensor_view(w);
+                    d.tensors[2]     = gaudi_tensor_view(dst);
+                    d.n_inputs       = 2;
+                    d.n_outputs      = 1;
+                    return l.launch(d) == 0;
                 }
 
                 uint32_t rows = 1;
