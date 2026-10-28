@@ -1,0 +1,171 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-host-map.cpp — see the header. One mapping per host buffer, cached
+// across launches; the ioctl is never on the steady-state launch path.
+
+#include "gaudi-host-map.h"
+
+#include "gaudi-hlthunk-shim.h"
+#include "ggml-impl.h"
+
+#include <map>
+#include <mutex>
+
+namespace ggml::gaudi {
+
+namespace {
+
+struct host_map_entry {
+    int      fd     = -1;
+    uint64_t base   = 0;  // host address `va` refers to
+    uint64_t va     = 0;  // device VA for `base`
+    uint64_t size   = 0;  // bytes covered from `base`
+    uint64_t map_va = 0;  // VA hlthunk returned (may be below `base`)
+};
+
+// keyed by host base; one entry per buffer
+std::map<uint64_t, host_map_entry> & registry() {
+    static std::map<uint64_t, host_map_entry> m;
+    return m;
+}
+
+std::mutex & registry_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+// the entry containing [addr, addr + size), or end()
+std::map<uint64_t, host_map_entry>::iterator find_covering(uint64_t addr, uint64_t size) {
+    auto & reg = registry();
+    auto   it  = reg.upper_bound(addr);
+    if (it == reg.begin()) {
+        return reg.end();
+    }
+    --it;
+    if (addr >= it->second.base && addr + size <= it->second.base + it->second.size) {
+        return it;
+    }
+    return reg.end();
+}
+
+constexpr uint64_t kPage = 4096;
+
+}  // namespace
+
+uint64_t gaudi_host_map(int fd, const void * ptr, size_t size) {
+    if (fd < 0 || ptr == nullptr || size == 0) {
+        return 0;
+    }
+    const uint64_t addr = (uint64_t) ptr;
+
+    std::lock_guard<std::mutex> lock(registry_mu());
+    auto & reg = registry();
+
+    if (auto it = find_covering(addr, size); it != reg.end()) {
+        if (it->second.fd == fd) {
+            return it->second.va + (addr - it->second.base);
+        }
+        GGML_LOG_WARN("ggml-gaudi: host range %p already mapped on fd %d, requested on fd %d\n", ptr,
+                      it->second.fd, fd);
+        return it->second.va + (addr - it->second.base);
+    }
+
+    // Exact range first. If the KMD insists on page alignment (unknown until
+    // the host_map rung runs on a card), retry with the range rounded down —
+    // never up, the tail page may not be backed. The entry always keeps the
+    // caller's base; only the VA carries the alignment delta.
+    uint64_t map_va = hlthunk_host_memory_map(fd, const_cast<void *>(ptr), /*hint*/ 0, size);
+    uint64_t va     = map_va;
+    if (map_va == 0) {
+        const uint64_t floor_addr = addr & ~(kPage - 1);
+        if (floor_addr != addr) {
+            const uint64_t delta  = addr - floor_addr;
+            const uint64_t mapped = ((size + delta + kPage - 1) / kPage) * kPage;
+            map_va = hlthunk_host_memory_map(fd, reinterpret_cast<void *>(floor_addr), /*hint*/ 0, mapped);
+            va     = map_va != 0 ? map_va + delta : 0;
+        }
+    }
+    if (map_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: host map failed (%zu B at %p, fd %d)\n", size, ptr, fd);
+        return 0;
+    }
+
+    // a shorter mapping with the same base can only come from a caller that
+    // mapped a sub-range before the buffer was known; replace it rather than
+    // overwriting the entry and leaking the old mapping
+    if (auto old = reg.find(addr); old != reg.end()) {
+        hlthunk_memory_unmap(old->second.fd, old->second.map_va);
+        reg.erase(old);
+    }
+
+    reg[addr] = host_map_entry{ fd, addr, va, size, map_va };
+    return va;
+}
+
+uint64_t gaudi_host_va(const void * ptr) {
+    if (ptr == nullptr) {
+        return 0;
+    }
+    const uint64_t addr = (uint64_t) ptr;
+
+    std::lock_guard<std::mutex> lock(registry_mu());
+    auto it = find_covering(addr, 1);
+    if (it == registry().end()) {
+        return 0;
+    }
+    return it->second.va + (addr - it->second.base);
+}
+
+void gaudi_host_unmap(const void * ptr) {
+    if (ptr == nullptr) {
+        return;
+    }
+    const uint64_t addr = (uint64_t) ptr;
+
+    std::lock_guard<std::mutex> lock(registry_mu());
+    auto & reg = registry();
+    // the entry may have been stored under a page-floored base when the KMD
+    // required an aligned mapping, so accept any pointer inside the range
+    auto it = find_covering(addr, 1);
+    if (it == reg.end()) {
+        return;
+    }
+    hlthunk_memory_unmap(it->second.fd, it->second.map_va);
+    reg.erase(it);
+}
+
+void gaudi_host_map_clear() {
+    std::lock_guard<std::mutex> lock(registry_mu());
+    for (auto & [base, e] : registry()) {
+        GGML_UNUSED(base);
+        hlthunk_memory_unmap(e.fd, e.map_va);
+    }
+    registry().clear();
+}
+
+size_t gaudi_host_map_count() {
+    std::lock_guard<std::mutex> lock(registry_mu());
+    return registry().size();
+}
+
+}  // namespace ggml::gaudi

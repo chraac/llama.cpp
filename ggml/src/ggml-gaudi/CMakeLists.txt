@@ -16,6 +16,8 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-q8-repack.cpp
     gaudi-ops.h
     gaudi-launch.h
+    gaudi-host-map.h
+    gaudi-host-map.cpp
     gaudi-launch-mock.cpp
     gaudi-kernel-loader.h
     ${GAUDI_CB_SRC}
@@ -87,6 +89,16 @@ if (GGML_GAUDI_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
         target_link_libraries(test-gaudi-shim-cs PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
         add_dependencies(test-gaudi-shim-cs ggml-gaudi-stub)  # the test dlopens it
+
+        # P1a: the host-VA registry (one mapping per buffer, views translate by
+        # offset, unmap by base) against the stub's identity host map
+        add_executable(test-gaudi-host-map tests/test-gaudi-host-map.cpp
+            gaudi-host-map.cpp gaudi-hlthunk-shim.cpp)
+        target_include_directories(test-gaudi-host-map PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-host-map PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
+        add_dependencies(test-gaudi-host-map ggml-gaudi-stub)  # the test dlopens it
 
         # H3 A5: the per-fd session (user-CB alloc/map, submit+wait, LIN_DMA
         # copies) exercised end-to-end against the stub journal; links the

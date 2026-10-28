@@ -152,7 +152,7 @@ if (TPC_ELF_READER_LIB)
     add_executable(gaudi-bringup ../tests/gaudi-bringup.cpp
         ../gaudi-launch-hlthunk.cpp ../gaudi-kernel-loader.cpp ../gaudi-hlthunk-session.cpp
         ../gaudi-sched-arc.cpp ../gaudi-completion.cpp ../gaudi-scal-stream.cpp ../gaudi-scal-init.cpp
-        ../gaudi-scal-sync.cpp ../gaudi-ecb-list.cpp
+        ../gaudi-scal-sync.cpp ../gaudi-ecb-list.cpp ../gaudi-host-map.cpp
         ../gaudi-cb.cpp ../gaudi-hlthunk-shim.cpp ../gaudi-launch-mock.cpp)
     target_include_directories(gaudi-bringup PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../..)

@@ -27,6 +27,8 @@
 
 #include "gaudi-ops.h"
 
+#include "gaudi-host-map.h"
+#include "ggml-backend.h"
 #include "ggml-impl.h"
 
 #include <cstdlib>
@@ -575,12 +577,34 @@ bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uin
 // Defined in gaudi-q8-repack.cpp (device-free, so its unit test links it
 // without the whole launcher stack).
 
+// P1a: the address a descriptor must carry. Device-buffer tensors are already
+// VAs; host tensors (our host buft or, with -nkvo 1, the CPU buft that holds
+// the KV cache) are pinned into the device MMU once and translated by offset.
+// `tensor->data` itself must stay the host pointer. Returns 0 when a host
+// tensor cannot be mapped — the caller must not launch.
+static uint64_t gaudi_tensor_addr(const ggml_tensor * t, int fd) {
+    const uint64_t raw = (uint64_t) t->data;
+    if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer) || fd < 0) {
+        return raw;
+    }
+    if (const uint64_t va = ggml::gaudi::gaudi_host_va(t->data); va != 0) {
+        return va;
+    }
+    const void * base = ggml_backend_buffer_get_base(t->buffer);
+    const size_t size = ggml_backend_buffer_get_size(t->buffer);
+    const uint64_t va = ggml::gaudi::gaudi_host_map(fd, base, size);
+    if (va == 0) {
+        return 0;
+    }
+    return va + (raw - (uint64_t) base);
+}
+
 // The tensor's data pointer IS its buffer's device VA (under the CI stub that
 // VA is a host mmap pointer, which is what makes the whole path testable).
-static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view(const ggml_tensor * t) {
+static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view(const ggml_tensor * t, int fd) {
     ggml::gaudi::gaudi_tensor_view v = {};
 
-    v.device_addr  = (uint64_t) t->data;
+    v.device_addr  = gaudi_tensor_addr(t, fd);
     v.element_size = (uint32_t) ggml_type_size(t->type);
     for (int i = 0; i < GGML_MAX_DIMS && i < GAUDI_MAX_DIMS; i++) {
         v.dims[i] = (uint32_t) t->ne[i];  // ggml ne[] is already FCD-first
@@ -613,8 +637,8 @@ static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view(const ggml_tensor * t) {
 // Elementwise kernels index their operands as flat 1-D arrays: the glue's
 // index space is dim0 = ceil(N/64) work items of 64 lanes, and the tensor
 // descriptors the device gets must use the same flattened extent.
-static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view_flat(const ggml_tensor * t) {
-    ggml::gaudi::gaudi_tensor_view v = gaudi_tensor_view(t);
+static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view_flat(const ggml_tensor * t, int fd) {
+    ggml::gaudi::gaudi_tensor_view v = gaudi_tensor_view(t, fd);
     const uint64_t                 n = (uint64_t) ggml_nelements(t);
     memset(v.dims, 0, sizeof(v.dims));
     v.dims[0] = (uint32_t) n;
@@ -636,6 +660,23 @@ static const char * gemv_kernel_name(uint32_t rows) {
 }
 
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
+    // P1a: every host-resident operand must be mapped before any descriptor
+    // is built. A failed map yields address 0 and would fault the TPC, so
+    // refuse the launch instead of submitting it.
+    {
+        const int fd = l.device_fd();
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (dst->src[i] != nullptr && gaudi_tensor_addr(dst->src[i], fd) == 0) {
+                GGML_LOG_ERROR("ggml-gaudi: %s: host map failed for src[%d]\n", ggml_op_name(dst->op), i);
+                return false;
+            }
+        }
+        if (gaudi_tensor_addr(dst, fd) == 0) {
+            GGML_LOG_ERROR("ggml-gaudi: %s: host map failed for dst\n", ggml_op_name(dst->op));
+            return false;
+        }
+    }
+
     switch (dst->op) {
         case GGML_OP_ADD:
             {
@@ -645,9 +686,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
 
                 d.kernel_name    = "ggml_add_f32";
                 d.index_space[0] = (uint32_t) ((ggml_nelements(dst) + 63) / 64);
-                d.tensors[0]     = gaudi_tensor_view_flat(dst->src[0]);
-                d.tensors[1]     = gaudi_tensor_view_flat(dst->src[1]);
-                d.tensors[2]     = gaudi_tensor_view_flat(dst);
+                d.tensors[0]     = gaudi_tensor_view_flat(dst->src[0], l.device_fd());
+                d.tensors[1]     = gaudi_tensor_view_flat(dst->src[1], l.device_fd());
+                d.tensors[2]     = gaudi_tensor_view_flat(dst, l.device_fd());
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
 
@@ -672,9 +713,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 ggml::gaudi::gaudi_launch_desc d = {};
                 d.kernel_name    = "ggml_mul_f32";
                 d.index_space[0] = rows;
-                d.tensors[0]     = { (uint64_t) a->data, { k, rows, 0, 0, 0 }, 4, {} };
-                d.tensors[1]     = { (uint64_t) b->data, { k, bc ? 0u : rows, 0, 0, 0 }, 4, {} };
-                d.tensors[2]     = { (uint64_t) dst->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[1]     = { gaudi_tensor_addr(b, l.device_fd()), { k, bc ? 0u : rows, 0, 0, 0 }, 4, {} };
+                d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
                 return l.launch(d) == 0;
@@ -696,9 +737,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 ggml::gaudi::gaudi_launch_desc d = {};
                 d.kernel_name    = "ggml_swiglu_f32";
                 d.index_space[0] = rows;
-                d.tensors[0]     = { (uint64_t) a->data, { k, rows, 0, 0, 0 }, 4, {} };
-                d.tensors[1]     = { (uint64_t) b->data, { k, rows, 0, 0, 0 }, 4, {} };
-                d.tensors[2]     = { (uint64_t) dst->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[1]     = { gaudi_tensor_addr(b, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
                 return l.launch(d) == 0;
@@ -724,9 +765,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 ggml::gaudi::gaudi_launch_desc d = {};
                 d.kernel_name    = "ggml_rms_norm_f32";
                 d.index_space[0] = rows;
-                d.tensors[0]     = { (uint64_t) a->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
                 d.tensors[1]     = { eps_va, { 1, 0, 0, 0, 0 }, 4, {} };
-                d.tensors[2]     = { (uint64_t) dst->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
                 return l.launch(d) == 0;
@@ -766,7 +807,6 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     w->type == GGML_TYPE_MXFP4) {
                     const bool     q4    = w->type == GGML_TYPE_Q4_0;
                     const bool     mx    = w->type == GGML_TYPE_MXFP4;
-                    const char *   tag   = mx ? "mxfp4" : (q4 ? "q4" : "q8");
                     const uint32_t nb    = k / 32;
                     const uint32_t n_pad = (n + 255) / 256 * 256;
                     // GGML_GAUDI_Q8_TRACE: step-by-step progress, for card bring-up
@@ -829,7 +869,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     q.kernel_name    = "ggml_quantize_q8_1";
                     q.index_space[0] = nb;
                     q.index_space[1] = n_tok;
-                    q.tensors[0]     = gaudi_tensor_view(x);
+                    q.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
                     q.tensors[1]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
                     q.tensors[2]     = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
                     q.n_inputs       = 1;
@@ -868,10 +908,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     d.tensors[3]     = { w_d, { n_pad, nb, 0, 0, 0 }, mx ? 4u : 2u, {} };
                     if (mx) {
                         d.tensors[4] = { lut, { 256, 0, 0, 0, 0 }, 1, {} };
-                        d.tensors[5] = gaudi_tensor_view(dst);
+                        d.tensors[5] = gaudi_tensor_view(dst, l.device_fd());
                         d.n_inputs   = 5;
                     } else {
-                        d.tensors[4] = gaudi_tensor_view(dst);
+                        d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
                         d.n_inputs   = 4;
                     }
                     d.n_outputs      = 1;
@@ -908,8 +948,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         if (repacked != 0) {
                             d.kernel_name    = "ggml_gemv_lanes";
                             d.index_space[0] = n / 64;
-                            d.tensors[0]     = gaudi_tensor_view(x);
-                            d.tensors[1]     = gaudi_tensor_view(w);
+                            d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
+                            d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
                             d.tensors[1].device_addr = repacked;
                             // {N, K} over the N-fastest copy: dim0 (rows) is
                             // contiguous, so a 64-lane load walks rows
@@ -917,7 +957,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                             d.tensors[1].dims[1]    = k;
                             d.tensors[1].strides[0] = 1;
                             d.tensors[1].strides[1] = n;
-                            d.tensors[2]     = gaudi_tensor_view(dst);
+                            d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
                             d.n_inputs       = 2;
                             d.n_outputs      = 1;
                             return l.launch(d) == 0;
@@ -939,9 +979,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     }
                     d.kernel_name    = w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16";
                     d.index_space[0] = n;
-                    d.tensors[0]     = gaudi_tensor_view(x);
-                    d.tensors[1]     = gaudi_tensor_view(w);
-                    d.tensors[2]     = gaudi_tensor_view(dst);
+                    d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
+                    d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
+                    d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
                     d.n_inputs       = 2;
                     d.n_outputs      = 1;
                     return l.launch(d) == 0;
@@ -962,15 +1002,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.kernel_name    = gemv_kernel_name(rows);
                 d.index_space[0] = (n + rows - 1) / rows;
                 d.index_space[1] = n_tok;
-                d.tensors[0]     = gaudi_tensor_view(x);
-                d.tensors[1]     = gaudi_tensor_view(w);
+                d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
+                d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
                 if (rows > 1) {
                     // the block kernel reads N from the weight descriptor to
                     // bound its tail rows: keep dim1 declared even when N == 1
                     // (the backend otherwise trims a {K,1} weight to 1-D)
                     d.tensors[1].dims[1] = n;
                 }
-                d.tensors[2]     = gaudi_tensor_view(dst);
+                d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
 

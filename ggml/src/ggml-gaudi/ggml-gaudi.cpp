@@ -34,6 +34,7 @@
 
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
+#include "gaudi-host-map.h"
 #include "gaudi-ops.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -56,6 +57,29 @@
 static bool env_on(const char * name) {
     const char * v = getenv(name);
     return v != nullptr && v[0] != '\0';
+}
+
+// Debug: `GGML_GAUDI_CLAIM_OFF=GLU,MUL_MAT,...` (comma list of ggml op names)
+// makes supports_op reject those ops, so one card run per op can bisect a
+// composed-graph numerics problem down to the claim that causes it.
+static bool claim_off(const char * op_name) {
+    const char * v = getenv("GGML_GAUDI_CLAIM_OFF");
+    if (v == nullptr || v[0] == '\0') {
+        return false;
+    }
+    const size_t n = strlen(op_name);
+    for (const char * p = v; *p != '\0';) {
+        const char * e   = strchr(p, ',');
+        const size_t len = e != nullptr ? (size_t) (e - p) : strlen(p);
+        if (len == n && strncmp(p, op_name, n) == 0) {
+            return true;
+        }
+        if (e == nullptr) {
+            break;
+        }
+        p = e + 1;
+    }
+    return false;
 }
 
 // Buffer alignment (design-notes §3): device allocations guarantee 128 bytes,
@@ -169,6 +193,12 @@ struct ggml_backend_gaudi_buffer_impl {
 
     ~ggml_backend_gaudi_buffer_impl() {
         if (host) {
+            // P1a: this buffer may have been pinned into the device MMU on
+            // first use (ggml-gaudi's host map registry). Drop the mapping
+            // before the memory goes away. Foreign host buffers (the CPU buft
+            // holding a -nkvo 1 KV cache) are not ours to unmap; their
+            // mappings live until the fd closes.
+            ggml::gaudi::gaudi_host_unmap((void *) (uintptr_t) base);
             free((void *) (uintptr_t) base);
         } else if (handle) {
             // unmap before free: the driver rejects HL_MEM_FREE on a mapped
@@ -706,6 +736,17 @@ struct ggml_backend_gaudi_device_impl {
             return ggml_backend_gaudi_buffer_type_impl::from_buft(buft)->device == from_dev(dev)->device;
         }
 
+        // P1a: host buffers are device-readable once hlthunk_host_memory_map
+        // pins them (the dispatch translates tensor addresses, `data` stays
+        // the host pointer). This is what keeps a host-resident KV cache —
+        // including the CPU buft that `-nkvo 1` uses — from forcing a
+        // whole-cache copy around every attention node. Off by default: it
+        // changes placement globally, including for tensors no op should read
+        // over PCIe.
+        if (env_on("GGML_GAUDI_HOST_BUFT") && ggml_backend_buft_is_host(buft)) {
+            return true;
+        }
+
         return false;
     }
 
@@ -727,6 +768,11 @@ struct ggml_backend_gaudi_device_impl {
         // not just op nodes; the eager loop never dispatches them
         if (op->op == GGML_OP_NONE) {
             return true;
+        }
+
+        // debug bisect: GGML_GAUDI_CLAIM_OFF=<comma list of op names>
+        if (claim_off(ggml_op_name(op->op))) {
+            return false;
         }
 
         // Claimed ops: ADD (contiguous f32, same shape), MUL_MAT in the GEMV
@@ -758,6 +804,12 @@ struct ggml_backend_gaudi_device_impl {
             const bool weight_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16 ||
                                    w->type == GGML_TYPE_F16 || quant;
             if (op->type != GGML_TYPE_F32 || !weight_ok || x->type != GGML_TYPE_F32) {
+                return false;
+            }
+            // P1a: the quantized repack reads the weight through the device
+            // copy path (it uses w->data as a device VA), so a host-resident
+            // quantized weight is not claimable even when host bufts are.
+            if (quant && w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer)) {
                 return false;
             }
             if (quant && ((w->ne[0] % 32) != 0 || w->ne[0] <= 0 || w->ne[1] <= 0)) {

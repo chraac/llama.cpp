@@ -49,6 +49,7 @@
 
 #include "../gaudi-cb.h"
 #include "../gaudi-ecb-list.h"
+#include "../gaudi-host-map.h"
 #include "../gaudi-hlthunk-shim.h"
 #include "../gaudi-scal-init.h"
 #include "../gaudi-scal-stream.h"
@@ -2056,11 +2057,15 @@ int rung_q8_perf() {
     gaudi_launch_desc d = {};
     d.kernel_name       = "ggml_gemv_q8_0_lanes";
     d.index_space[0]    = (n + 255) / 256;
-    d.tensors[0]        = { xq_va, { k, 0, 0, 0, 0 }, 1, {} };
-    d.tensors[1]        = { xd_va, { nb, 0, 0, 0, 0 }, 4, {} };
+    // K16 gave the kernel a column axis (index-space dim1). A 1-D index space
+    // (dim1 == 0) makes the column loop run zero times, so the kernel stores
+    // nothing — the pre-K16 rung silently became a no-op. Keep one column.
+    d.index_space[1]    = 1;
+    d.tensors[0]        = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+    d.tensors[1]        = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
     d.tensors[2]        = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
     d.tensors[3]        = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
-    d.tensors[4]        = { o_va, { n, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[4]        = { o_va, { n, 1, 0, 0, 0 }, 4, {} };
     d.n_inputs          = 4;
     d.n_outputs         = 1;
 
@@ -4575,8 +4580,224 @@ int rung_fw_bringup() {
     return rc;
 }
 
+// P1a: host memory the TPCs can read. `hlthunk_host_memory_map` pins a host
+// range into the device MMU and returns a VA for descriptors. The rung maps
+// aligned and deliberately unaligned host buffers, runs add_f32 with one and
+// then both operands in host memory, times map/unmap, and streams a large
+// host buffer through the kernel to measure the PCIe read rate — the ceiling
+// for a host-resident KV cache.
+//   GAUDI_HOSTMAP_MB    streamed buffer size (default 4)
+//   GAUDI_HOSTMAP_RUNS  timed launches (default 50)
+int rung_host_map() {
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    if (l == nullptr) {
+        printf("[HOSTMAP FAIL] no hlthunk launcher\n");
+        return 1;
+    }
+    const int fd = l->device_fd();
+    if (fd < 0) {
+        printf("[HOSTMAP FAIL] launcher has no fd\n");
+        return 1;
+    }
+    hlthunk_session & sess = gaudi_session_for_fd(fd);
+    if (!sess.ok()) {
+        printf("[HOSTMAP FAIL] session\n");
+        return 1;
+    }
+
+    static constexpr uint32_t N = 4096;
+    float a[N], b[N], ref[N];
+    for (uint32_t i = 0; i < N; i++) {
+        a[i]   = (float) i * 0.5f;
+        b[i]   = (float) (N - i) * 0.25f;
+        ref[i] = a[i] + b[i];
+    }
+
+    void * a_host = nullptr;
+    void * b_host = nullptr;
+    if (posix_memalign(&a_host, 256, sizeof(a)) != 0 ||
+        posix_memalign(&b_host, 256, sizeof(b)) != 0) {
+        printf("[HOSTMAP FAIL] host alloc\n");
+        return 1;
+    }
+    memcpy(a_host, a, sizeof(a));
+    memcpy(b_host, b, sizeof(b));
+
+    // device side: b (uploaded) and y, one allocation
+    const uint64_t h  = hlthunk_device_memory_alloc(fd, sizeof(b) + sizeof(ref), 0, true, false);
+    const uint64_t va = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+    if (va == 0) {
+        printf("[HOSTMAP FAIL] device alloc\n");
+        return 1;
+    }
+    const uint64_t b_dev = va;
+    const uint64_t y_dev = va + sizeof(b);
+    if (!sess.copy_h2d(b_dev, b, sizeof(b))) {
+        printf("[HOSTMAP FAIL] device upload\n");
+        return 1;
+    }
+
+    const auto map_t0  = std::chrono::steady_clock::now();
+    const uint64_t a_va = gaudi_host_map(fd, a_host, sizeof(a));
+    const auto map_t1  = std::chrono::steady_clock::now();
+    const uint64_t b_va = gaudi_host_map(fd, b_host, sizeof(b));
+    if (a_va == 0 || b_va == 0) {
+        printf("[HOSTMAP FAIL] host map\n");
+        return 1;
+    }
+    printf("[HOSTMAP INFO] map %u B: va 0x%llx (host %p, %s), %.1f us\n", (unsigned) sizeof(a),
+           (unsigned long long) a_va, a_host, a_va == (uint64_t) a_host ? "identity" : "driver VA",
+           std::chrono::duration<double, std::micro>(map_t1 - map_t0).count());
+
+    // 1) one operand in host memory, one on the device
+    gaudi_launch_desc d = {};
+    d.kernel_name     = "ggml_add_f32";
+    d.index_space[0]  = (N + 63) / 64;
+    d.n_inputs        = 2;
+    d.n_outputs       = 1;
+    d.tensors[0]      = { a_va, { N, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[1]      = { b_dev, { N, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[2]      = { y_dev, { N, 0, 0, 0, 0 }, 4, {} };
+    if (l->launch(d) != 0) {
+        printf("[HOSTMAP FAIL] launch (host A)\n");
+        return 1;
+    }
+    if (on_stub()) {
+        printf("[HOSTMAP PASS] (stub: identity mapping, launch journaled)\n");
+        gaudi_host_unmap(a_host);
+        gaudi_host_unmap(b_host);
+        return 0;
+    }
+
+    float    y[N] = {};
+    uint32_t bad  = 0;
+    if (!sess.copy_d2h(y, y_dev, sizeof(y))) {
+        printf("[HOSTMAP FAIL] result download\n");
+        return 1;
+    }
+    for (uint32_t i = 0; i < N; i++) {
+        if (y[i] != ref[i]) {
+            if (bad < 4) {
+                printf("  host-A y[%u]=%f ref=%f\n", i, (double) y[i], (double) ref[i]);
+            }
+            bad++;
+        }
+    }
+    if (bad != 0) {
+        printf("[HOSTMAP FAIL] host A: %u/%u mismatches\n", bad, N);
+        return 1;
+    }
+    printf("[HOSTMAP PASS] add_f32 read a host operand, %u/%u exact\n", N, N);
+
+    // 2) both operands in host memory
+    d.tensors[1] = { b_va, { N, 0, 0, 0, 0 }, 4, {} };
+    if (l->launch(d) != 0) {
+        printf("[HOSTMAP FAIL] launch (host A+B)\n");
+        return 1;
+    }
+    memset(y, 0, sizeof(y));
+    if (!sess.copy_d2h(y, y_dev, sizeof(y))) {
+        printf("[HOSTMAP FAIL] result download (A+B)\n");
+        return 1;
+    }
+    bad = 0;
+    for (uint32_t i = 0; i < N; i++) {
+        if (y[i] != ref[i]) {
+            bad++;
+        }
+    }
+    if (bad != 0) {
+        printf("[HOSTMAP FAIL] host A+B: %u/%u mismatches\n", bad, N);
+        return 1;
+    }
+    printf("[HOSTMAP PASS] add_f32 read both host operands, %u/%u exact\n", N, N);
+
+    // 3) a deliberately unaligned mapping (the KMD may require page granularity)
+    {
+        void * raw = nullptr;
+        if (posix_memalign(&raw, 256, sizeof(a) + 64) == 0) {
+            void *     mis   = (char *) raw + 4;
+            const auto t0    = std::chrono::steady_clock::now();
+            const uint64_t m = gaudi_host_map(fd, mis, sizeof(a));
+            const auto t1    = std::chrono::steady_clock::now();
+            printf("[HOSTMAP %s] unaligned (+4) map: %s, %.1f us\n", m != 0 ? "INFO" : "FAIL",
+                   m != 0 ? "accepted" : "rejected", std::chrono::duration<double, std::micro>(t1 - t0).count());
+            if (m != 0) {
+                gaudi_host_unmap((char *) raw + 4);
+            }
+            free(raw);
+        }
+    }
+
+    // 4) stream rate: both operands host-resident, output device-resident
+    {
+        size_t   bytes = 4u << 20;
+        uint32_t runs  = 50;
+        if (const char * v = getenv("GAUDI_HOSTMAP_MB"); v != nullptr && v[0] != '\0') {
+            bytes = (size_t) strtoul(v, nullptr, 0) << 20;
+        }
+        if (const char * v = getenv("GAUDI_HOSTMAP_RUNS"); v != nullptr && v[0] != '\0') {
+            runs = (uint32_t) strtoul(v, nullptr, 0);
+        }
+        const uint32_t n = (uint32_t) (bytes / sizeof(float));
+        void *         p = nullptr;
+        if (posix_memalign(&p, 256, bytes) != 0) {
+            printf("[HOSTMAP FAIL] stream buffer\n");
+            return 1;
+        }
+        float * fp = (float *) p;
+        for (uint32_t i = 0; i < n; i++) {
+            fp[i] = (float) (i & 0x3ff) * 0.25f;
+        }
+        const uint64_t sh  = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
+        const uint64_t sy  = sh != 0 ? hlthunk_device_memory_map(fd, sh, 0) : 0;
+        const uint64_t sp  = gaudi_host_map(fd, p, bytes);
+        if (sy == 0 || sp == 0) {
+            printf("[HOSTMAP FAIL] stream alloc/map\n");
+            return 1;
+        }
+        gaudi_launch_desc s = {};
+        s.kernel_name     = "ggml_add_f32";
+        s.index_space[0]  = (n + 63) / 64;
+        s.n_inputs        = 2;
+        s.n_outputs       = 1;
+        s.tensors[0]      = { sp, { n, 0, 0, 0, 0 }, 4, {} };
+        s.tensors[1]      = { sp, { n, 0, 0, 0, 0 }, 4, {} };
+        s.tensors[2]      = { sy, { n, 0, 0, 0, 0 }, 4, {} };
+        for (uint32_t i = 0; i < 5 && runs > 0; i++) {
+            l->launch(s);  // warm up
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < runs; i++) {
+            if (l->launch(s) != 0) {
+                printf("[HOSTMAP FAIL] stream launch %u\n", i);
+                return 1;
+            }
+        }
+        l->synchronize();
+        const auto   t1    = std::chrono::steady_clock::now();
+        const double secs  = std::chrono::duration<double>(t1 - t0).count();
+        const double gbps  = runs > 0 ? (2.0 * bytes * runs) / secs / 1e9 : 0.0;
+        printf("[HOSTMAP INFO] stream: %u B x2 operands, %u runs, %.1f us/launch, %.1f GB/s host-read\n",
+               (unsigned) bytes, runs, runs > 0 ? secs * 1e6 / runs : 0.0, gbps);
+        printf("[HOSTMAP PASS] host-mapped operands at %.1f GB/s\n", gbps);
+        gaudi_host_unmap(p);
+        free(p);
+        hlthunk_memory_unmap(fd, sy);
+        hlthunk_device_memory_free(fd, sh);
+    }
+
+    gaudi_host_unmap(a_host);
+    gaudi_host_unmap(b_host);
+    hlthunk_memory_unmap(fd, va);
+    hlthunk_device_memory_free(fd, h);
+    free(a_host);
+    free(b_host);
+    return 0;
+}
+
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -4669,6 +4890,8 @@ int main(int argc, char ** argv) {
         rc = rung_fw_sm_config();
     } else if (rung == "fw_bringup") {
         rc = rung_fw_bringup();
+    } else if (rung == "host_map") {
+        rc = rung_host_map();
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {
