@@ -492,12 +492,10 @@ class hlthunk_launcher final : public launcher {
         mask &= (1u << 24) - 1u;
 
         // GGML_GAUDI_TPC_DCORE_MASK selects dcores; dcore = tpc_index / 6.
-        // Default is dcore0 ONLY: multi-dcore runs are mechanically fine (24
-        // TPCs measured 244 GB/s) but every partition CB increments the same
-        // hardcoded sync object (0xFC1006D8), and sustained multi-partition
-        // traffic overruns that SOB — the SM reports
-        // "calculated SO value overflow/underflow" and resets the device.
-        // Widening past dcore0 needs per-launch sync objects (catalogue S9).
+        // Default is dcore0 only because the launch floor dominates at small N
+        // and 12 TPCs is the measured sweet spot for large N (24 flattens);
+        // multi-dcore is safe since S9/N1 gave every partition its own SOB
+        // slot and each launch resets it (h4-oracle-notes §7/§9/§13).
         uint32_t dcore_mask = 0x1u;
         if (const char * v = getenv("GGML_GAUDI_TPC_DCORE_MASK"); v != nullptr && v[0] != '\0') {
             dcore_mask = (uint32_t) strtoul(v, nullptr, 0) & 0xFu;

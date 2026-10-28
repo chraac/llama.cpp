@@ -6,20 +6,23 @@ Raw command-submission backend for Habana Gaudi 2: mainline-style KMD + `libhlth
 (`ggml-gaudi-plan-hlthunk.md`); the H3 evidence base lives beside them in
 `agent-plans/llama.cpp/gaudi/h3-oracle-notes.md` (planning repo, not this one).
 
-**Status (2026-10-25):** H0–H2 done (scaffold, shim+stub+mock ADD e2e, TPC kernels +
-sim + CB goldens). **H3a done**: full CS/CB shim, v20 ELF decoder, session + real
-LIN_DMA copies, the real `hlthunk` launcher, and the `gaudi-bringup` ladder — all
-CI-green against the stub. **Rung-1 v2 (sched-ARC transport) implemented + card-tested**:
-submissions ride the debug-ioctl ECB envelope + pure-HW SOB/monitor/CQ completion
-(oracle-notes §11), all CI-green. Card verdict (oracle-notes §12): the transport lands
-(SET_MODE, SCHED_SUBMIT_BUF, hw-block DCCM map, sync-manager info all work), but
-production FW never consumes the DCCM queue — it's the pin's *own BFM FW* that polls it.
-**Rung-1 v3 (scal-ccb stream transport, plan §H3c) implemented + CI-green** — its
-card run (oracle-notes §14) found the real blocker: *the driver never loads the
-scheduler/engine ARC firmware*, so with a fresh driver load every transport is
-inert. **H4 (FW bring-up) is now the open milestone**: M1 (halt + `resetQMANs`
-over the plain user-CB path) and M2's parser (vendor FW images) pass on the card;
-next is getting the images onto the cores and configuring them.
+**Status (2026-10-28):** H0–H3 done; **H4 op work is green on the card without
+any FW bring-up.** The compute path is the direct-CS route: a `Gaudi2TpcDesc`
+per TPC, built into an SRAM command buffer, submitted on the TPC queue — no
+scal, no scheduler, no sync-manager init. `test-backend-ops -o ADD` is 12/12 and
+`-o MUL_MAT` is 23/23 on a Gaudi2 (f32, f16, bf16, Q8_0, Q4_0 weights), and a
+Llama-3.2-1B Q8_0 model generates tokens end to end through the backend.
+
+The FW-bring-up half (**H4 M1–M4**) is still open and *not needed for compute*:
+the driver loads no ARC FW, so every scal/FW transport (`GAUDI_SUBMIT=sched |
+stream`) is inert until scal's init is replayed. That port reproduces scal's
+programs byte-for-byte (halt/QMAN reset, SM env, four scheduler RUNs, engine
+config) and the engine FW still dies in its own pre-init — the remaining delta
+is device state at RUN, not our programs (`h3-oracle-notes.md` §20/§21,
+`h4-oracle-notes.md`). All of it is opt-in and off the compute path.
+
+Evidence: `h3-oracle-notes.md` (bring-up) and `h4-oracle-notes.md` (perf, dtype
+ladder, launch path) in the planning repo.
 
 ## Layout
 
@@ -45,13 +48,45 @@ next is getting the images onto the cores and configuring them.
 | `test_stubs/` | CI stub libhlthunk (+ submission journal + mini sync manager + stepped FW model) |
 | `tests/` | host gtests + `gaudi-bringup` |
 
+## Claimed ops
+
+`supports_op` claims only what has a card-verified kernel; everything else stays
+on the CPU backend and the scheduler inserts the boundary copy.
+
+| Op | Claim | Types | Notes |
+| --- | --- | --- | --- |
+| `ADD` | same-shape, contiguous | f32 | flat 1-D index space, one work item per 64 lanes |
+| `MUL_MAT` | **GEMV only** (one activation column, one output row per weight row), contiguous | f32, f16, bf16, Q8_0, Q4_0 → f32 | f16/bf16 upconvert exactly and reuse the f32 MAC; Q8_0/Q4_0 take the int8 MAC over an N-fastest repack (K % 32 == 0, pads rows to 256) |
+
+n > 1 `MUL_MAT` (prefill) is **not claimed**: the loader's weight probe is a
+512-token `MUL_MAT`, so plain `-ngl 99` leaves the weights on the CPU — see the
+card runbook below for the `-ot` workaround. One-time repack memory: Q8_0/Q4_0
+weights materialise an N-padded copy on first use (~1.06x / 0.53x the weight
+bytes), sub-allocated from a bump arena (see *Memory*).
+
 ## Environment knobs
 
 | Knob | Meaning |
-|---|---|
+| --- | --- |
 | `GGML_GAUDI_LAUNCH` | launcher selection: `mock` (default/auto) \| `hlthunk` (real; falls back to mock without a device) |
+| `GAUDI_SUBMIT` | submission transport: `legacy` (default — direct user-CB CS chunks on the TPC queue; no FW needed) \| `sched` (f/w scal scheduler via the ECB envelope) \| `stream` (production scal ccb ring, plan §H3c). `sched`/`stream` need the FW bring-up and fall back with a clear log when it is absent |
+| `GGML_GAUDI_PIPELINE` | `0`: wait for every launch (default on — `graph_compute` submits all nodes and drains once; up to 64 in-flight SRAM launch slots) |
+| `GGML_GAUDI_TPC_PARTS` | TPC partitions per launch (default: the selected dcores' TPC count; 1 = single TPC) |
+| `GGML_GAUDI_TPC_DCORE_MASK` | dcores to launch on, 4 bits (default `0x1`; `0x3` is the measured sweet spot for large N, `0xf` works but flattens) |
+| `GGML_GAUDI_CS_SINGLE` | `0`: one CS + wait per partition instead of one multi-chunk CS (default on) |
+| `GGML_GAUDI_SO_SET` | `0`: do not reset the completion SOB inside each launch CB (default on — makes sustained launches safe) |
+| `GGML_GAUDI_SO_PER_PART` | `0`: share one SOB across partitions instead of one slot per partition (default on; A/B probe) |
+| `GGML_GAUDI_SO_FIXED` | hex: pin the completion SOB offset (probe override) |
+| `GGML_GAUDI_TPC_ROWS` | rows per work item for the f32 GEMV, 2/4/8/16 (default 1 — measured slower, catalogue K1) |
+| `GGML_GAUDI_GEMV_LANES` | `1`: lanes=rows f32 GEMV (K5 prototype; opt-in, measured parity) |
+| `GGML_GAUDI_Q8_TRACE` | `1`: step-by-step log of the quantized GEMV path (repack, quantize, launch) |
+| `GGML_GAUDI_LAUNCH_TIMING` | `1`: per-launch cost buckets (build / stage / submit / wait) to `stderr` |
+| `GGML_GAUDI_DUMP_DESC` | `1`: dump the built `Gaudi2TpcDesc` before each launch |
+| `GGML_GAUDI_LUT_PARTIAL` | `1`: accept a 64 KB (`func32`-only) TPC LUT payload instead of the full `tpc_func_lut.bin` |
+| `GGML_GAUDI_REQUIRE_LUTS` | `1`: fail a launch whose kernel needs LUTs when the payload is missing |
+| `GGML_GAUDI_REPACK_DEBUG` | `1`: log every quantized weight repack |
 | `GGML_GAUDI_KERNEL_PATH` | kernel ELF dir (default `./kernels`; files `<name>_gaudi2.o`, `ggml_` prefix stripped) |
-| `GAUDI_SUBMIT` | submission transport: `sched` (default — f/w scal scheduler via the ECB envelope) \| `stream` (production scal ccb ring + ACP PI doorbell, plan §H3c) \| `legacy` (direct user-CB CS chunks, stock systems) |
+| `GGML_TEST_PRINT_ERR` | test binary: print per-case NMSE for `MUL_MAT` (used for the 5e-4 quantized gate) |
 | `GGML_GAUDI_FAKE` | path to `libggml-gaudi-stub.so` — CI mode (fake device over an mmap pool) |
 | `GGML_GAUDI_STUB_COMPUTE` | `1`: the mock launcher CPU-computes claimed ops over the stub pool |
 | `GGML_GAUDI_LIBRARY` | explicit libhlthunk path (default SONAMEs `libhlthunk.so` / `libhl-thunk.so`) |
@@ -68,6 +103,30 @@ next is getting the images onto the cores and configuring them.
 | `GAUDI_FW_SCHED_MME` | `1`: also load/RUN the two MME-slave schedulers (their two-half DCCM load is still being pinned down) |
 | `GAUDI_FW_SCHED_STRICT` | `1`: a scheduler that cannot be prepared is fatal (default: MME slaves are skipped) |
 | `GAUDI_FW_NOP` / `GAUDI_FW_NOP_FIELD` | load the synthesized TPC NOP kernel / the config dword to patch (default 0x14) |
+
+## Memory: repacks, arena, LUTs
+
+- **768 MiB allocation granularity.** Gaudi2's `device_mem_alloc_default_page_size`
+  is 0x30000000 and `supports_user_set_page_size` is Gaudi3-only, so *every*
+  `hlthunk_device_memory_alloc` is rounded up to 768 MiB. Per-weight allocations
+  therefore cannot work (58 repacked weights exhausted 96 GB); quantized repacks
+  sub-allocate from a per-fd **bump arena** that grabs one 768 MiB chunk at a
+  time. A 1.2 B Q8_0 model fits in about two chunks.
+- **Quantized weight repacks are one-time and cached** per `ggml_tensor`, dropped
+  on `set_tensor` and when the buffer is released. The int8 MAC deinterleaves
+  its operands (lane L takes input positions 2L / 2(L-128)+1), so the repack is a
+  row-interleave permutation (plus N padding to a 256 multiple) that puts row r
+  back in lane r — the accumulator comes out in natural row order. Q8_0's plane
+  is `N_pad*K` bytes + `N_pad*(K/32)` fp16 scales; Q4_0's is half the bytes plus
+  the same scales. f32 / f16 / bf16 weights are read in place, no repack.
+- **TPC LUT payload.** Any kernel that lowers a cross-lane reduce
+  (`v_f32_reduce_add` → `lookup_1c/2c`) reads the four function tables through
+  the `lut_func{32,64,128,256}` base registers, so the launcher programs those
+  bases on every launch from `tpc_func_lut.bin` (0xD4000 B, layout
+  `[func256][func128][func64][func32]`). The file is a runtime artifact under
+  `build_gaudi/kernels/`, never committed. A 64 KB `func32`-only payload makes a
+  reduce silently wrong (it sums 20 lane weights instead of 64);
+  `GGML_GAUDI_LUT_PARTIAL=1` is the explicit escape hatch.
 
 ## Bringing up a card (H3b)
 
@@ -92,14 +151,57 @@ run_device.sh --host <user@host> -- ./gaudi-bringup gemv_perf     # H4 perf: med
 run_device.sh --host <user@host> --env GGML_GAUDI_LAUNCH=hlthunk  # B6: exit criteria
 ```
 
+### Compute runbook (no FW needed)
+
+`GAUDI_SUBMIT=legacy` (the default) submits each launch as direct CS chunks on
+the TPC queue, using the `Gaudi2TpcDesc` + SRAM command buffer path pinned in
+`h3-oracle-notes.md` §24/§25. This is the whole shipped compute path; the FW
+rungs below are a separate, still-open milestone.
+
+```
+run_device.sh --host <h> --ops "ADD MUL_MAT"                       # 12/12 + 23/23
+run_device.sh --host <h> --env TEST_MODE=perf --ops MUL_MAT        # perf suite (gate on the log)
+run_device.sh --host <h> --env GGML_TEST_PRINT_ERR=1 --ops MUL_MAT # per-case NMSE (5e-4 quantized gate)
+run_device.sh --host <h> --env GAUDI_GEMV_RUNS=60000 \
+  -- ./gaudi-bringup gemv_perf                                     # sustained-launch gate
+run_device.sh --host <h> --env GAUDI_GEMV_K=14336 --env GAUDI_GEMV_N=16384 \
+  -- ./gaudi-bringup gemv_perf                                     # the reference shape
+```
+
+`test-backend-ops` prints `Backend GAUDI: OK` and exits 0 even when a perf case
+fails — gate on the log (a `runs -` line per claimed case, no `submit rejected`
+/ `failed to allocate tensors` / graph-compute failure).
+
+End to end (Llama-3.2-1B Q8_0, staged under `build_gaudi/models/`):
+
+```
+run_device.sh --host <h> -- ./llama-bench -m models/<model>.gguf -p 32 -n 16 -ngl 99 \
+  -nkvo 1 -ot 'blk\..*\.weight=GAUDI0;output\.weight=GAUDI0'
+```
+
+Both extra flags are required while `MUL_MAT` is GEMV-only: `-nkvo 1` keeps the
+KV cache on the host (`SET_ROWS` is unclaimed), and `-ot` overrides the loader's
+512-token weight probe, which would otherwise leave every weight on the CPU.
+Measured on a Gaudi2 (one process): pp32 66.2 t/s, tg16 9.00 t/s versus CPU
+314.2 / 39.68 — i.e. the model runs, but partial offload at 1 B is launch- and
+split-bound. Closing that gap is the K16 (n > 1 `MUL_MAT`) + D7 (elementwise
+claims) work in `protential-optimization.md`.
+
+Measured op-level: at K=14336/N=16384, Q8_0 GEMV is 1180 µs against f32's
+2879 µs (2.44x); the perf suite's m=4096/k=14336 case reports f32 751 µs
+(156 GFLOPS), Q8_0 541 µs (217 GFLOPS) and Q4_0 514 µs (228 GFLOPS). The
+steady-state launch floor is ~260 µs, and the aggregate streaming ceiling on
+this part is ~500 GB/s (20 % of 2.45 TB/s) regardless of kernel shape.
+
+### FW bring-up (H4 M1–M4, still open)
+
 **The driver does not load the scheduler/engine ARC firmware** — `scal` does, and
-until it does the ARCs are empty and *no* transport executes (oracle-notes §14).
-The vendor images ship with the habanalabs suite in `/opt/habanalabs/engines_fw/`;
-`run_device.sh` mounts that directory read-only into the device container.
-`qman_reset` proves the substrate (halt the launch core, submit scal's
-`resetQMANs` program over the plain user-CB path) and `fw_image` parses and
-validates the images — the two halves of plan §H4 M1/M2 that need no config
-knowledge yet.
+until it does the ARCs are empty and *no* scal transport executes (`h3-oracle-notes.md`
+§14). The vendor images ship with the habanalabs suite in
+`/opt/habanalabs/engines_fw/`; `run_device.sh` mounts that directory read-only
+into the device container. `qman_reset` proves the substrate (halt the launch
+core, submit scal's `resetQMANs` program over the plain user-CB path) and
+`fw_image` parses and validates the images.
 
 **H4 M4 (`fw_sm_config`, `fw_bringup`)** is the FW bring-up itself. The SM
 environment is verified *actively*: a monitor armed on dcore3's sync manager is
@@ -114,28 +216,13 @@ engine config is scal's captured 252-B blob (our vendored header is 176 B).
 Recovery after a decode error: `echo 1 | sudo tee
 /sys/class/accel/accel0/device/hard_reset` + ~60 s.
 
-Submissions default to the **sched-ARC transport** (rung-1 v2): each CB is dispatched
-to the f/w scal scheduler through the `SCHED_SUBMIT_BUF` debug ioctl as a
-dispatch-static-ECB envelope, and completion rides pure-HW SOB/monitor/CQ —
-`GAUDI_SUBMIT=legacy` (or `--submit legacy`) keeps the v1 direct-queue CS chunks for
-stock systems. **Rung-1 v2 expected pass** = the smoke rung's CQ-counter line moves:
-the envelope executed on production FW. If it hangs silently: (a) check
-dmesg/`hl-smi`, (b) map sched ARC0's DCCM and watch the queue pi/ci + canary, (c) try
-the PDMA copy queue (`--qid 0`), (d) driver reload, then the scal-ccb fallback task
-(oracle-notes §11 risk note).
-
-**`GAUDI_SUBMIT=stream`** is the P1 fallback (plan §H3c): the production scheduler
-polls per-stream cyclic command buffers, so the same CB is launched by writing
-`UPDATE_RECIPE_BASE_V2` + `DISPATCH_COMPUTE_ECB_LIST_V3` into a 64 KB ring that the
-host registered in `sched_registers_t.ccb[31]`, then ringing the ACP PI doorbell.
-Completion is unchanged (SOB → monitor → counter CQ). The `scal_stream` rung walks
-the transport only (DCCM snapshot, heartbeat, ring registration, one NOP); on a card
-start there after a **driver reload**, since the §12 session left junk dwords in
-`ccb[0]`.
-
-`--shell` drops into the device container for debugfs/root probes. Rung 3 fixes
-are data edits (TCL stride/word order in `gaudi-cb`) + a golden regen
-(`GAUDI_CB_GOLDEN_REGEN=1`).
+`GAUDI_SUBMIT=sched` (rung-1 v2) dispatches through the `SCHED_SUBMIT_BUF`
+debug ioctl as a dispatch-static-ECB envelope; `GAUDI_SUBMIT=stream` (P1/§H3c)
+writes `UPDATE_RECIPE_BASE_V2` + `DISPATCH_COMPUTE_ECB_LIST_V3` into the ccb ring
+and rings the ACP PI doorbell. Both are inert without the FW and exist as the
+bring-up surface, not the compute path. `--shell` drops into the device
+container for debugfs/root probes. Rung 3 fixes are data edits (TCL stride/word
+order in `gaudi-cb`) + a golden regen (`GAUDI_CB_GOLDEN_REGEN=1`).
 
 ## Pins
 
