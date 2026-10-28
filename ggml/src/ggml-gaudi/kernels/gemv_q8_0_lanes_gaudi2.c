@@ -45,8 +45,12 @@
 // from the output descriptor, and the last block's stores are predicated on
 // it, so a tail never writes past the caller's buffer.
 
-void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output)
+#include "sync_gaudi2.h"
+
+void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
+    sync_wait(mailbox, dep_idx);  // S11: deps ready
+
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
@@ -184,4 +188,6 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output)
             }
         }
     }
+
+    sync_publish(word);  // S11: announce this partition
 }

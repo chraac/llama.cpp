@@ -31,8 +31,12 @@
 // Index space: dim0 = 128-column chunks (the partitioned axis, one chunk per
 // work point), dim1 = source rows.
 
-void main(tensor src, tensor idx, tensor dst)
+#include "sync_gaudi2.h"
+
+void main(tensor src, tensor idx, tensor dst, tensor mailbox, tensor dep_idx, tensor word)
 {
+    sync_wait(mailbox, dep_idx);  // S11: deps ready
+
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
@@ -63,4 +67,6 @@ void main(tensor src, tensor idx, tensor dst)
             }
         }
     }
+
+    sync_publish(word);  // S11: announce this partition
 }

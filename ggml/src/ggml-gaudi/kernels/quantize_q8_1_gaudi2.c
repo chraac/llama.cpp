@@ -28,8 +28,12 @@
 //
 // Index space: dim0 = K/32, dim1 = n.
 
-void main(tensor x, tensor x_q, tensor x_d)
+#include "sync_gaudi2.h"
+
+void main(tensor x, tensor x_q, tensor x_d, tensor mailbox, tensor dep_idx, tensor word)
 {
+    sync_wait(mailbox, dep_idx);  // S11: deps ready
+
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
@@ -76,4 +80,6 @@ void main(tensor x, tensor x_q, tensor x_d)
             s_f32_st_g(gen_addr(pb, x_d), d);
         }
     }
+
+    sync_publish(word);  // S11: announce this partition
 }

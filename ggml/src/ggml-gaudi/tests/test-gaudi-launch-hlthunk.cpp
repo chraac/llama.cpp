@@ -117,6 +117,11 @@ class HlthunkLauncherTest : public ::testing::Test {
     void SetUp() override {
         setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
         setenv("GGML_GAUDI_KERNEL_PATH", GAUDI_KERNEL_ELF_DIR, 1);
+        // These cases pin the per-op CS path (one submit + wait per launch, one
+        // SB marker per partition, one staging copy per launch). The S11 batch
+        // pass is the launcher's default since 2026-10-28 and defers the submit
+        // to synchronize(), so opt out explicitly here.
+        setenv("GGML_GAUDI_BATCH", "0", 1);
         ASSERT_TRUE(gaudi_hlthunk_load());
 
         if (!journal.count) {

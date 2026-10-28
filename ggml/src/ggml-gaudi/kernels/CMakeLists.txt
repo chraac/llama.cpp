@@ -14,6 +14,11 @@ find_package(Threads REQUIRED)
 
 set(HABANATOOLS_INCLUDE /usr/lib/habanatools/include)
 
+# the in-kernel S11 ordering helpers every dispatched kernel includes; must sit
+# beside the copied .c files in the cross-compile dir
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+               ${CMAKE_CURRENT_BINARY_DIR}/sync_gaudi2.h COPYONLY)
+
 # every kernel cross-compiles to a TPC ELF (+ disasm). gemv_row/gemv_kdim are
 # silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
@@ -25,7 +30,7 @@ foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows
         COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.c
         COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -c ./${k}_gaudi2.c
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
         VERBATIM)
 
     # disassembly (objdump round-trip assertion)

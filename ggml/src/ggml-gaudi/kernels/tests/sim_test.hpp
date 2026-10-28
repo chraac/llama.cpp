@@ -205,7 +205,11 @@ class SimHarness {
     static constexpr size_t ISA_BUF_SIZE = 1024 * 1024;
 
     tpc_lib_api::HabanaKernelParams      in_defs  = {};
-    tpc_lib_api::HabanaKernelInstantiation out_defs = {};
+    // the three S11 ordering tensors every kernel takes last (kernels/sync_gaudi2.h);
+    // bound by run() so a case never mentions them
+    SimTensor sim_mailbox_ = SimTensor({1}, tpc_lib_api::DATA_I32);
+    SimTensor sim_dep_     = SimTensor({1}, tpc_lib_api::DATA_I32);
+    SimTensor sim_word_    = SimTensor({1}, tpc_lib_api::DATA_I32);    tpc_lib_api::HabanaKernelInstantiation out_defs = {};
 
     SimHarness() {
         in_defs.inputTensors  = (tpc_lib_api::Tensor *) calloc(MAX_TENSORS, sizeof(tpc_lib_api::Tensor));
@@ -245,9 +249,27 @@ class SimHarness {
     unsigned int run(std::vector<tpc_tests::TensorDesc2> &            descriptors,
                      tpc_tests::IndexSpaceMappingTest_t               mode =
                          tpc_tests::e_accessPatternDefaultMode) {
+        // Every kernel takes the three S11 ordering tensors last (mailbox,
+        // dep_idx, word). Bind them here so the individual cases stay unaware:
+        // dep_idx[0] = 0 reads as "nothing to wait for", and `word` is a real
+        // 1-element buffer that the publisher must set — asserted below, which
+        // makes every sim case a gate for the in-kernel publish.
+        sim_mailbox_.i32()[0] = 0;
+        sim_dep_.i32()[0]     = 0;
+        sim_word_.i32()[0]    = 0;
+        const uint32_t saved_out = in_defs.outputTensorNr;
+        load_tensor(&in_defs.outputTensors[in_defs.outputTensorNr++], sim_mailbox_);
+        load_tensor(&in_defs.outputTensors[in_defs.outputTensorNr++], sim_dep_);
+        load_tensor(&in_defs.outputTensors[in_defs.outputTensorNr++], sim_word_);
+        descriptors.push_back(sim_mailbox_.descriptor());
+        descriptors.push_back(sim_dep_.descriptor());
+        descriptors.push_back(sim_word_.descriptor());
+
         VPEStats stats = {};
         const unsigned int cycles =
             tpc_tests::RunSimulation(in_defs, out_defs, descriptors, stats, mode);
+        in_defs.outputTensorNr = saved_out;  // a case may run() more than once
+        EXPECT_EQ(sim_word_.i32()[0], 1) << "sync_publish did not run";
         if (getenv("TPC_RUNNER") != nullptr && strcmp(getenv("TPC_RUNNER"), "1") == 0) {
             printf("executed on device\n");
         } else {

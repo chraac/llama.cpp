@@ -21,8 +21,12 @@
 // Tail when K % 128 != 0: OOB lanes clamp to pad (0) on load; the k+64
 // half-load past K converts pad zeros harmlessly.
 
-void main(tensor activation, tensor weight, tensor output)
+#include "sync_gaudi2.h"
+
+void main(tensor activation, tensor weight, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
+    sync_wait(mailbox, dep_idx);  // S11: deps ready
+
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
@@ -46,4 +50,6 @@ void main(tensor activation, tensor weight, tensor output)
         const int5 oc = {row, 0, 0, 0, 0};
         v_f32_st_tnsr_partial(oc, output, v_f32_reduce_add(accumulator), 0, 0);
     }
+
+    sync_publish(word);  // S11: announce this partition
 }

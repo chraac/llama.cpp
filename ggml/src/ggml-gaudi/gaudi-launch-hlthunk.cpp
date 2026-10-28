@@ -101,8 +101,21 @@ class hlthunk_launcher final : public launcher {
             setenv("GAUDI_SUBMIT", "legacy", 1);
         }
         // S11: one CS per graph pass. Needs the legacy group submit and the
-        // ordering chunks, so it supersedes the S8 pipeline knob.
-        batch_ = env_on("GGML_GAUDI_BATCH");
+        // ordering chunks, so it supersedes the S8 pipeline knob. ON by default
+        // (2026-10-28): coherent, op gate 380/380 with and without it, and 12 %
+        // ahead of the per-op path on decode. GGML_GAUDI_BATCH=0 keeps the
+        // per-op CS path.
+        batch_ = true;
+        if (const char * v = getenv("GGML_GAUDI_BATCH"); v != nullptr && v[0] != '\0') {
+            batch_ = strcmp(v, "0") != 0;
+        }
+        // ceiling probe: emit no ordering chunks at all (no publish, no wait).
+        // Incoherent by design — it answers "what would removing every ordering
+        // chunk buy", which is the budget for a kernel-side publish/wait.
+        batch_noorder_ = env_on("GGML_GAUDI_BATCH_NOORDER");
+        if (const char * v = getenv("GGML_GAUDI_BATCH_SYNC"); v != nullptr && v[0] != '\0') {
+            batch_sync_kernel_ = strcmp(v, "chunk") != 0;
+        }
         // measurement knobs (see h4-next-plan §2, S11 open bug):
         //  _FLUSH_EACH   submit+wait after every op, so a pass holds one op.
         //                Splits "the intra-pass chunk form is wrong" from "the
@@ -278,7 +291,12 @@ class hlthunk_launcher final : public launcher {
 
         // ---- S11 batch: this op becomes chunks of the pass, not a CS ----
         if (batch_ && !ensure_batch()) {
-            return -1;
+            // No room for a pass image (the CI stub has 1 MiB of SRAM), or the
+            // signal/wait kernels are missing: fall back to the per-op path for
+            // the rest of the session instead of failing the graph. The reason
+            // is already logged by ensure_batch().
+            batch_ = false;
+            pipeline_ = false;
         }
         // diagnostic: one op per pass (everything else about the chunk form,
         // the publish and the group submit is unchanged)
@@ -302,7 +320,7 @@ class hlthunk_launcher final : public launcher {
         // op is submitted and waited one at a time; in a pass it must be
         // ordered, so an op depends on everyone that read OR wrote its ranges.
         std::vector<uint32_t> deps;
-        if (batch_ && batch_op > 0) {
+        if (batch_ && batch_op > 0 && !batch_noorder_) {
             const uint32_t n_touch = d.n_inputs + d.n_outputs;
             for (uint32_t t = 0; t < n_touch; t++) {
                 const uint64_t lo = d.tensors[t].device_addr;
@@ -393,6 +411,33 @@ class hlthunk_launcher final : public launcher {
             return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
         }();
 
+        // ---- S11 in-kernel ordering (batch mode): the op's chunks carry the
+        // pass's completion ring, the indices of the producer words they must
+        // wait for, and their own publish word as three extra descriptors
+        // (kernels/sync_gaudi2.h). This replaces the per-partition `signal`
+        // chunk and the per-dependency `wait_so` chunks, which measured 38 % of
+        // decode time; with GGML_GAUDI_BATCH_SYNC=chunk the old chunks are used.
+        uint64_t dep_idx_va = 0;
+        uint32_t dep_idx_n  = 0;
+        if (batch_ && batch_sync_kernel_ && !batch_noorder_) {
+            std::vector<uint32_t> idx;
+            for (uint32_t dep : deps) {
+                const batch_op_rec & rec = batch_op_recs_[dep];
+                const uint32_t       base = batch_ring_pos_ * batch_max_ops * batch_max_slots +
+                                           dep * batch_max_slots;
+                for (uint32_t p = 0; p < rec.parts; p++) {
+                    idx.push_back(base + p);  // word index inside the mailbox ring
+                }
+            }
+            if (!idx.empty()) {
+                dep_idx_n  = (uint32_t) idx.size();
+                dep_idx_va = batch_push_data(idx.data(), idx.size() * sizeof(uint32_t));
+                if (dep_idx_va == 0) {
+                    return -1;
+                }
+            }
+        }
+
         std::vector<uint8_t>                fallback_stage;
         std::vector<hlthunk_session::cb_at> chunks;
         uint32_t                            built = 0;  // partitions actually built
@@ -404,7 +449,7 @@ class hlthunk_launcher final : public launcher {
         // chunks here still lands them between the producer's chunk and our
         // wait chunk on every queue. Producers nobody consumes get no signal
         // chunk at all.
-        if (batch_ && batch_pub_tpc_) {
+        if (batch_ && batch_pub_tpc_ && !batch_sync_kernel_ && !batch_noorder_) {
             for (uint32_t dep : deps) {
                 if (!batch_publish_op(dep)) {
                     return -1;
@@ -487,9 +532,22 @@ class hlthunk_launcher final : public launcher {
                                            ? (batch_ ? batch_so_next_[dslot]++ : so_slot[dslot]++)
                                            : 0;
                 pd.so.addr           = so_fixed != 0 ? (uint32_t) so_fixed : gaudi_so_addr(dcore, slot);
-                for (uint32_t dep : deps) {
-                    if (!batch_push_wait(qid, dcore, dep)) {
-                        return -1;  // consumer-side ordering chunk, on this queue
+                // in-kernel ordering: mailbox (indexed by the op), its dep word
+                // indices, and this partition's own publish word
+                if (batch_ && batch_sync_kernel_ && !batch_noorder_) {
+                    const uint64_t words = (uint64_t) batch_ring * batch_max_ops * batch_max_slots;
+                    pd.tensors[n_tensors]     = tpc::make_tensor_1d(mail_va_, words, 4);
+                    pd.tensors[n_tensors + 1] = dep_idx_va != 0
+                                                    ? tpc::make_tensor_1d(dep_idx_va, dep_idx_n, 4)
+                                                    : tpc::tensor_desc{};
+                    pd.tensors[n_tensors + 2] =
+                        tpc::make_tensor_1d(slot_base + (uint64_t) built * sizeof(int32_t), 1, 4);
+                }
+                if (!batch_sync_kernel_) {
+                    for (uint32_t dep : deps) {
+                        if (!batch_push_wait(qid, dcore, dep)) {
+                            return -1;  // consumer-side ordering chunk, on this queue
+                        }
                     }
                 }
                 cb::builder prog;
@@ -743,6 +801,12 @@ class hlthunk_launcher final : public launcher {
     bool     batch_pub_tpc_   = true;    // publish from a TPC chunk (GGML_GAUDI_BATCH_PUB=msg for the old form)
     bool     batch_prevdep_   = true;    // conservative dep; GGML_GAUDI_BATCH_PREVDEP=0 to disable
     bool     batch_war_       = false;   // record inputs as writers too (on in batch)
+    bool     batch_noorder_   = false;   // ceiling probe: no publish/wait chunks at all
+    // S11 ordering carrier: the kernels themselves (kernels/sync_gaudi2.h) or,
+    // with GGML_GAUDI_BATCH_SYNC=chunk, the signal/wait chunks. The two
+    // interoperate — both use the same mailbox words — so a half-migrated pass
+    // is still ordered.
+    bool     batch_sync_kernel_ = true;
     uint64_t batch_sram_va_   = 0;      // SRAM base of the pass image
     uint32_t batch_sram_used_ = 0;      // bytes used in this pass
     uint32_t batch_ops_       = 0;      // ops enqueued in this pass
@@ -906,6 +970,27 @@ class hlthunk_launcher final : public launcher {
             batch_max_cb_ = (uint32_t) cb.size();
         }
         return true;
+    }
+
+    // copy data (not a CB) into the pass image and return its SRAM VA. Used for
+    // the per-op dependency word-index lists the kernels poll; the slot is
+    // rounded to the same 0x1000 granularity as the CB slots.
+    uint64_t batch_push_data(const void * bytes, size_t n) {
+        if (bytes == nullptr || n == 0) {
+            return 0;
+        }
+        const uint32_t slot = (uint32_t) ((n + 0xFFF) & ~(size_t) 0xFFF);
+        if (batch_sram_used_ + slot > batch_sram_max) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: pass image full (%u B) on a dep list\n",
+                           batch_sram_used_);
+            return 0;
+        }
+        uint8_t * dst = static_cast<uint8_t *>(batch_stage_.host) + batch_sram_used_;
+        memset(dst, 0, slot);
+        memcpy(dst, bytes, n);
+        const uint64_t va = batch_sram_va_ + batch_sram_used_;
+        batch_sram_used_ += slot;
+        return va;
     }
 
     // push one op's signal chunks, once. Called from the first consumer's

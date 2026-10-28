@@ -38,8 +38,12 @@
 // reference accumulates V in f16; being more accurate than the reference is
 // fine at the 5e-4 NMSE gate and required for the model's own tolerance.
 
-void main(tensor q, tensor k, tensor v, tensor mask, tensor scale_t, tensor out)
+#include "sync_gaudi2.h"
+
+void main(tensor q, tensor k, tensor v, tensor mask, tensor scale_t, tensor out, tensor mailbox, tensor dep_idx, tensor word)
 {
+    sync_wait(mailbox, dep_idx);  // S11: deps ready
+
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
@@ -96,4 +100,6 @@ void main(tensor q, tensor k, tensor v, tensor mask, tensor scale_t, tensor out)
 
         v_f32_st_tnsr((int5) {0, h, 0, 0, 0}, out, v_f32_mul_b(acc, s_inv));
     }
+
+    sync_publish(word);  // S11: announce this partition
 }

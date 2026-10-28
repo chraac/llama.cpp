@@ -17,8 +17,12 @@
 // Tails: the final chunk is stored predicated so a row's tail never spills into
 // the next row; loads past K are padded with 0 and never stored.
 
-void main(tensor a, tensor b, tensor out)
+#include "sync_gaudi2.h"
+
+void main(tensor a, tensor b, tensor out, tensor mailbox, tensor dep_idx, tensor word)
 {
+    sync_wait(mailbox, dep_idx);  // S11: deps ready
+
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
@@ -45,4 +49,6 @@ void main(tensor a, tensor b, tensor out)
             }
         }
     }
+
+    sync_publish(word);  // S11: announce this partition
 }
