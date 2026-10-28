@@ -46,7 +46,7 @@ foreach(k add_f32 gemv_f32 gemv_bf16 gemv_f16 gemv_q8_0_lanes gemv_q4_0_lanes qu
 endforeach()
 
 # sim-harness kernels additionally wrap into an x86 object for the glue .so
-foreach(k add_f32 gemv_f32 gemv_bf16 quantize_q8_1 gemv_q4_0_lanes)
+foreach(k add_f32 gemv_f32 gemv_bf16 quantize_q8_1 gemv_q4_0_lanes gemv_q8_0_lanes)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null
@@ -110,7 +110,7 @@ target_include_directories(ggml_gaudi_kernels_glue PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/glue ${HABANATOOLS_INCLUDE})
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
-foreach(t add_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 gemv_q4_0)
+foreach(t add_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 gemv_q4_0 gemv_q8_0)
     add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue

@@ -31,6 +31,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_f32_r16_gaudi2_o_start, _binary___gemv_f32_r16_gaudi2_o_end},
     {_binary___quantize_q8_1_gaudi2_o_start, _binary___quantize_q8_1_gaudi2_o_end},
     {_binary___gemv_q4_0_lanes_gaudi2_o_start, _binary___gemv_q4_0_lanes_gaudi2_o_end},
+    {_binary___gemv_q8_0_lanes_gaudi2_o_start, _binary___gemv_q8_0_lanes_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -43,6 +44,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_f32_r16_gaudi2",
     "ggml_quantize_q8_1_gaudi2",
     "ggml_gemv_q4_0_lanes_gaudi2",
+    "ggml_gemv_q8_0_lanes_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -131,24 +133,28 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
         return GLUE_INCOMPATIBLE_DATA_TYPE;
     }
 
-    const uint64_t k = in_defs->inputTensors[1].geometry.maxSizes[0];  // weight dim0
-    const uint64_t n = in_defs->inputTensors[1].geometry.maxSizes[1];  // weight dim1 = rows
+    const uint64_t k  = in_defs->inputTensors[1].geometry.maxSizes[0];  // weight dim0
+    const uint64_t n  = in_defs->inputTensors[1].geometry.maxSizes[1];  // weight dim1 = rows
+    const uint64_t nc = in_defs->outputTensors[0].geometry.maxSizes[1]; // columns (K16)
 
-    // geometry sanity: activation and output must be single K/N vectors
+    // geometry sanity: activation and output are {K,nc} / {N,nc} with the same
+    // column count (K16: index-space dim1 = batch tokens; 1 for decode)
     if (in_defs->inputTensors[0].geometry.maxSizes[0] != k ||
-        in_defs->inputTensors[0].geometry.maxSizes[1] != 1 ||
+        in_defs->inputTensors[0].geometry.maxSizes[1] != nc ||
         in_defs->outputTensors[0].geometry.maxSizes[0] != n ||
-        in_defs->outputTensors[0].geometry.maxSizes[1] != 1) {
+        in_defs->outputTensors[0].geometry.maxSizes[1] != nc) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
     }
 
     out_defs->indexSpaceRank    = 5;
-    out_defs->indexSpaceGeometry[0] = n;  // one work point per output row
-    for (int d = 1; d < 5; d++) {
+    out_defs->indexSpaceGeometry[0] = n;   // one work point per output row
+    out_defs->indexSpaceGeometry[1] = nc;  // ... over every column
+    for (int d = 2; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
     }
 
-    // activation {K,1}: whole K per work point (constant range)
+    // activation {K,nc}: whole K per work point (constant range), column
+    // selected by index-space dim1
     map_dim_const(out_defs->inputTensorAccessPattern[0], 0, k);
     out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
     out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
@@ -162,11 +168,15 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
     out_defs->inputTensorAccessPattern[1].mapping[1].start_b       = 0;
     out_defs->inputTensorAccessPattern[1].mapping[1].end_b         = 0;
 
-    // output {N,1}: one element per work point
+    // output {N,nc}: one element per (row, column)
     out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
     out_defs->outputTensorAccessPattern[0].mapping[0].a             = 1;
     out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
     return copy_elf(blobs[kernel], out_defs);
 }
@@ -238,45 +248,62 @@ tpc_lib_api::GlueCodeReturn instantiate_quantize_q8_1(const tpc_lib_api::HabanaK
 
     const uint64_t k  = in_defs->inputTensors[0].geometry.maxSizes[0];
     const uint64_t nb = k / 32;
+    const uint64_t nc = in_defs->inputTensors[0].geometry.maxSizes[1];  // columns (K16)
     if (nb == 0 || in_defs->outputTensors[0].geometry.maxSizes[0] != k ||
-        in_defs->outputTensors[1].geometry.maxSizes[0] != nb) {
+        in_defs->outputTensors[1].geometry.maxSizes[0] != nb ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != nc ||
+        in_defs->outputTensors[1].geometry.maxSizes[1] != nc) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
     }
 
     out_defs->indexSpaceRank      = 5;
     out_defs->indexSpaceGeometry[0] = nb;
-    for (int d = 1; d < 5; d++) {
+    out_defs->indexSpaceGeometry[1] = nc;  // one work point per column
+    for (int d = 2; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
     }
 
-    // x and x_q: 32 consecutive elements per work point
+    // x and x_q: 32 consecutive elements per work point, column by dim1
     out_defs->inputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
     out_defs->inputTensorAccessPattern[0].mapping[0].a             = 32;
     out_defs->inputTensorAccessPattern[0].mapping[0].start_b       = 0;
     out_defs->inputTensorAccessPattern[0].mapping[0].end_b         = 31;
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
     out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
     out_defs->outputTensorAccessPattern[0].mapping[0].a             = 32;
     out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 31;
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
-    // x_d: one element per work point
+    // x_d: one element per (block, column)
     out_defs->outputTensorAccessPattern[1].mapping[0].indexSpaceDim = 0;
     out_defs->outputTensorAccessPattern[1].mapping[0].a             = 1;
     out_defs->outputTensorAccessPattern[1].mapping[0].start_b       = 0;
     out_defs->outputTensorAccessPattern[1].mapping[0].end_b         = 0;
+    out_defs->outputTensorAccessPattern[1].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[1].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[1].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[1].mapping[1].end_b         = 0;
 
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1], out_defs);
 }
 
-// N2: Q4_0 GEMV over the repacked planes.
-//   in  x_q {K} i8, x_d {K/32} f32, w_q {(K/2)*N_pad} i8 (flat),
+// N2 / K8a: Q4_0 and Q8_0 GEMV over the repacked planes.
+//   in  x_q {K, n} i8, x_d {K/32, n} f32, w_q {(K/2 | K)*N_pad} i8 (flat),
 //       w_d {N_pad, K/32} f16
-//   out out {N} f32
-// One work point per 256-row block; the kernel reads the real N from the
-// output descriptor for its tail store.
-tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+//   out out {N, n} f32
+// One work point per (256-row block, column); the kernel reads the real N from
+// the output descriptor for its tail store.
+tpc_lib_api::GlueCodeReturn instantiate_gemv_quant(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                   tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                   uint32_t kernel, bool q4) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 4 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -293,28 +320,42 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0(const tpc_lib_api::HabanaKerne
     const uint64_t nb    = k / 32;
     const uint64_t n_pad = in_defs->inputTensors[3].geometry.maxSizes[0];
     const uint64_t n     = in_defs->outputTensors[0].geometry.maxSizes[0];
+    const uint64_t nc    = in_defs->outputTensors[0].geometry.maxSizes[1];  // columns (K16)
+    const uint64_t wq_sz = (q4 ? (k / 2) : k) * n_pad;
     if (nb == 0 || k % 32 != 0 || n == 0 || n > n_pad || n_pad % 256 != 0 ||
+        in_defs->inputTensors[0].geometry.maxSizes[1] != nc ||
         in_defs->inputTensors[1].geometry.maxSizes[0] != nb ||
-        in_defs->inputTensors[2].geometry.maxSizes[0] != (k / 2) * n_pad ||
+        in_defs->inputTensors[1].geometry.maxSizes[1] != nc ||
+        in_defs->inputTensors[2].geometry.maxSizes[0] != wq_sz ||
         in_defs->inputTensors[3].geometry.maxSizes[1] != nb) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
     }
 
     out_defs->indexSpaceRank      = 5;
     out_defs->indexSpaceGeometry[0] = n_pad / 256;
-    for (int d = 1; d < 5; d++) {
+    out_defs->indexSpaceGeometry[1] = nc;  // one work point per column
+    for (int d = 2; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
     }
 
-    // x_q {K} and x_d {nb}: whole vectors per work point (scalar loads)
+    // x_q {K,nc} and x_d {nb,nc}: whole vectors per work point (scalar loads),
+    // column selected by index-space dim1
     map_dim_const(out_defs->inputTensorAccessPattern[0], 0, k);
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
     map_dim_const(out_defs->inputTensorAccessPattern[1], 0, nb);
+    out_defs->inputTensorAccessPattern[1].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[1].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[1].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[1].end_b         = 0;
 
     // w_q: flat byte plane, one element per coordinate
     out_defs->inputTensorAccessPattern[2].mapping[0].indexSpaceDim = 0;
     out_defs->inputTensorAccessPattern[2].mapping[0].a             = 0;
     out_defs->inputTensorAccessPattern[2].mapping[0].start_b       = 0;
-    out_defs->inputTensorAccessPattern[2].mapping[0].end_b         = (float) ((k / 2) * n_pad) - 1;
+    out_defs->inputTensorAccessPattern[2].mapping[0].end_b         = (float) wq_sz - 1;
 
     // w_d {N_pad, nb}: whole block axis, 256 rows per work point
     out_defs->inputTensorAccessPattern[3].mapping[0].indexSpaceDim = 0;
@@ -323,13 +364,17 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0(const tpc_lib_api::HabanaKerne
     out_defs->inputTensorAccessPattern[3].mapping[0].end_b         = 255;
     map_dim_const(out_defs->inputTensorAccessPattern[3], 1, nb);
 
-    // out {N}: one row per work point
+    // out {N,nc}: one row per (row-block, column)
     out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
     out_defs->outputTensorAccessPattern[0].mapping[0].a             = 1;
     out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q4_0], out_defs);
+    return copy_elf(blobs[kernel], out_defs);
 }
 
 }  // namespace
@@ -390,7 +435,9 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1:
                     return ggml::gaudi::glue::instantiate_quantize_q8_1(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0:
-                    return ggml::gaudi::glue::instantiate_gemv_q4_0(in_defs, out_defs);
+                    return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ true);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0:
+                    return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ false);
             }
         }
     }

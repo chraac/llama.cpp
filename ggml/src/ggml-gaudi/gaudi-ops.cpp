@@ -56,6 +56,7 @@ static bool env_on(const char * name) {
 #include "gaudi-hlthunk-shim.h"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -534,6 +535,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
 
                 const uint32_t n = (uint32_t) w->ne[1];
                 const uint32_t k = (uint32_t) w->ne[0];
+                // K16: batch axis. n_tok == 1 is the decode GEMV; n_tok > 1 is
+                // prefill (and the loader's 512-token weight probe). The
+                // kernels carry it as index-space dim1 — one launch per op.
+                const uint32_t n_tok = (uint32_t) x->ne[1];
 
                 ggml::gaudi::gaudi_launch_desc d = {};
 
@@ -565,11 +570,34 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     if (!repacked) {
                         return false;
                     }
-                    const uint64_t x_q = l.scratch(k);
-                    const uint64_t x_d = l.scratch((size_t) nb * sizeof(float));
-                    if (x_q == 0 || x_d == 0) {
+                    // K16: the quantizer writes x_q/x_d and the GEMV reads
+                    // them, but they are two launches and a command submission
+                    // is only FIFO *per queue*. The two use different
+                    // partition counts (dim0 = K/32 blocks vs N_pad/256 row
+                    // blocks), so a GEMV partition can start on a TPC while
+                    // another TPC is still writing the activation it reads.
+                    // Card evidence (h4-notes §16): with S8 pipelining on,
+                    // every mid-size n > 1 case failed its NMSE gate
+                    // (1e-3..6e-3 vs 5e-4) and GGML_GAUDI_PIPELINE=0 made the
+                    // whole suite green. Drain after the quantizer.
+                    //
+                    // The scratch is double-buffered for the same reason: with
+                    // pipelining the *next* op's quantizer is submitted while
+                    // this op's GEMV is still in flight, and a single buffer
+                    // would be overwritten underneath it. A buffer is only
+                    // reused two ops later, and every op drains at this point,
+                    // so two slots are enough.
+                    static std::atomic<uint32_t> quant_rot{0};
+                    const bool     use_hi   = (quant_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+                    const size_t   xq_bytes = (size_t) k * n_tok;
+                    const size_t   xd_bytes = (size_t) nb * n_tok * sizeof(float);
+                    const uint64_t xq_base  = l.scratch(2 * xq_bytes);
+                    const uint64_t xd_base  = l.scratch(2 * xd_bytes);
+                    if (xq_base == 0 || xd_base == 0) {
                         return false;
                     }
+                    const uint64_t x_q = use_hi ? xq_base + xq_bytes : xq_base;
+                    const uint64_t x_d = use_hi ? xd_base + xd_bytes : xd_base;
                     if (trace) {
                         GGML_LOG_INFO("ggml-gaudi: %s trace: K %u N %u N_pad %u, w_q 0x%llx w_d 0x%llx "
                                       "scratch 0x%llx/0x%llx\n", q4 ? "q4" : "q8", k, n, n_pad,
@@ -577,13 +605,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                       (unsigned long long) x_q, (unsigned long long) x_d);
                     }
 
-                    // 1) quantize the activation: {K} f32 -> {K} i8 + {K/32} f32
+                    // 1) quantize the activation: {K, n_tok} f32 -> i8 + f32
+                    //    block scales, one launch over all columns
                     ggml::gaudi::gaudi_launch_desc q = {};
                     q.kernel_name    = "ggml_quantize_q8_1";
                     q.index_space[0] = nb;
+                    q.index_space[1] = n_tok;
                     q.tensors[0]     = gaudi_tensor_view(x);
-                    q.tensors[1]     = { x_q, { k, 0, 0, 0, 0 }, 1, {} };
-                    q.tensors[2]     = { x_d, { nb, 0, 0, 0, 0 }, 4, {} };
+                    q.tensors[1]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
+                    q.tensors[2]     = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
                     q.n_inputs       = 1;
                     q.n_outputs      = 2;
                     if (trace) {
@@ -591,6 +621,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     }
                     if (l.launch(q) != 0) {
                         GGML_LOG_ERROR("ggml-gaudi: %s: quantize launch failed\n", q4 ? "q4" : "q8");
+                        return false;
+                    }
+                    // ordering barrier (see the scratch comment above): the
+                    // GEMV must not read x_q/x_d until every quantizer
+                    // partition has retired. No-op when pipelining is off.
+                    if (l.synchronize() != 0) {
+                        GGML_LOG_ERROR("ggml-gaudi: %s: quantize drain failed\n", q4 ? "q4" : "q8");
                         return false;
                     }
                     if (trace) {
@@ -603,8 +640,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     //    the real N, which is what bounds the tail store.
                     d.kernel_name    = q4 ? "ggml_gemv_q4_0_lanes" : "ggml_gemv_q8_0_lanes";
                     d.index_space[0] = n_pad / 256;
-                    d.tensors[0]     = { x_q, { k, 0, 0, 0, 0 }, 1, {} };
-                    d.tensors[1]     = { x_d, { nb, 0, 0, 0, 0 }, 4, {} };
+                    d.index_space[1] = n_tok;
+                    d.tensors[0]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
+                    d.tensors[1]     = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
                     d.tensors[2]     = { w_q, { q4 ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
                     d.tensors[3]     = { w_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
                     d.tensors[4]     = gaudi_tensor_view(dst);
@@ -637,7 +675,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // repack is an f32 copy.
                     const char * v    = getenv("GGML_GAUDI_GEMV_LANES");
                     const bool   want = v != nullptr && strcmp(v, "1") == 0;
-                    if (want && w->type == GGML_TYPE_F32 && n >= 64 && (n % 64) == 0 &&
+                    if (want && n_tok == 1 && w->type == GGML_TYPE_F32 && n >= 64 && (n % 64) == 0 &&
                         l.device_fd() >= 0) {
                         const uint64_t repacked = ggml::gaudi::gaudi_gemv_repack(l.device_fd(), w);
                         if (repacked != 0) {
@@ -667,6 +705,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // weight descriptor's element size (2 B -> element-size type 1)
                 // and the load intrinsic differ.
                 if (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16) {
+                    if (n_tok != 1) {
+                        // the upconvert kernels carry no token axis (supports_op
+                        // rejects this form; keep the dispatcher honest)
+                        return false;
+                    }
                     d.kernel_name    = w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16";
                     d.index_space[0] = n;
                     d.tensors[0]     = gaudi_tensor_view(x);
@@ -677,16 +720,21 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     return l.launch(d) == 0;
                 }
 
+                // R rows per work item is a decode-only form: the block kernel
+                // has no token axis, so a batched launch stays at R = 1.
                 uint32_t rows = 1;
-                if (const char * v = getenv("GGML_GAUDI_TPC_ROWS"); v != nullptr && v[0] != '\0') {
-                    const uint32_t r = (uint32_t) strtoul(v, nullptr, 0);
-                    if (r == 2 || r == 4 || r == 8 || r == 16) {
-                        rows = r;
+                if (n_tok == 1) {
+                    if (const char * v = getenv("GGML_GAUDI_TPC_ROWS"); v != nullptr && v[0] != '\0') {
+                        const uint32_t r = (uint32_t) strtoul(v, nullptr, 0);
+                        if (r == 2 || r == 4 || r == 8 || r == 16) {
+                            rows = r;
+                        }
                     }
                 }
 
                 d.kernel_name    = gemv_kernel_name(rows);
                 d.index_space[0] = (n + rows - 1) / rows;
+                d.index_space[1] = n_tok;
                 d.tensors[0]     = gaudi_tensor_view(x);
                 d.tensors[1]     = gaudi_tensor_view(w);
                 if (rows > 1) {

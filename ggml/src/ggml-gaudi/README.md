@@ -10,8 +10,14 @@ Raw command-submission backend for Habana Gaudi 2: mainline-style KMD + `libhlth
 any FW bring-up.** The compute path is the direct-CS route: a `Gaudi2TpcDesc`
 per TPC, built into an SRAM command buffer, submitted on the TPC queue — no
 scal, no scheduler, no sync-manager init. `test-backend-ops -o ADD` is 12/12 and
-`-o MUL_MAT` is 23/23 on a Gaudi2 (f32, f16, bf16, Q8_0, Q4_0 weights), and a
-Llama-3.2-1B Q8_0 model generates tokens end to end through the backend.
+`-o MUL_MAT` is **225/225** on a Gaudi2 (f32, f16, bf16, Q8_0, Q4_0 weights,
+decode *and* batched prefill).
+
+A Llama-3.2-1B Q8_0 model runs end to end with the weights placed on the device
+automatically (**no `-ot`**): pp32 **298.2 t/s** (CPU 314.9) and tg16
+**12.87 t/s** (CPU 39.7, and 9.00 before batched prefill). `-nkvo 1` is still
+required — `SET_ROWS`/`GET_ROWS` are unclaimed, so the KV cache must stay on the
+host.
 
 The FW-bring-up half (**H4 M1–M4**) is still open and *not needed for compute*:
 the driver loads no ARC FW, so every scal/FW transport (`GAUDI_SUBMIT=sched |
@@ -22,7 +28,7 @@ is device state at RUN, not our programs (`h3-oracle-notes.md` §20/§21,
 `h4-oracle-notes.md`). All of it is opt-in and off the compute path.
 
 Evidence: `h3-oracle-notes.md` (bring-up) and `h4-oracle-notes.md` (perf, dtype
-ladder, launch path) in the planning repo.
+ladder, launch path, batched GEMV) in the planning repo.
 
 ## Layout
 
@@ -56,13 +62,11 @@ on the CPU backend and the scheduler inserts the boundary copy.
 | Op | Claim | Types | Notes |
 | --- | --- | --- | --- |
 | `ADD` | same-shape, contiguous | f32 | flat 1-D index space, one work item per 64 lanes |
-| `MUL_MAT` | **GEMV only** (one activation column, one output row per weight row), contiguous | f32, f16, bf16, Q8_0, Q4_0 → f32 | f16/bf16 upconvert exactly and reuse the f32 MAC; Q8_0/Q4_0 take the int8 MAC over an N-fastest repack (K % 32 == 0, pads rows to 256) |
+| `MUL_MAT` | **GEMV + batched GEMV** — one output row per weight row, activation dim1 = batch tokens; contiguous; no broadcast/repeat dims | f32, Q8_0, Q4_0 → f32 for any n; f16/bf16 decode-only (n = 1) | f16/bf16 upconvert exactly and reuse the f32 MAC; Q8_0/Q4_0 take the int8 MAC over an N-fastest repack (K % 32 == 0, pads rows to 256). n > 1 is index-space dim1 — one launch covers the whole prompt, which also makes the loader's 512-token weight probe pass (catalogue K16) |
 
-n > 1 `MUL_MAT` (prefill) is **not claimed**: the loader's weight probe is a
-512-token `MUL_MAT`, so plain `-ngl 99` leaves the weights on the CPU — see the
-card runbook below for the `-ot` workaround. One-time repack memory: Q8_0/Q4_0
-weights materialise an N-padded copy on first use (~1.06x / 0.53x the weight
-bytes), sub-allocated from a bump arena (see *Memory*).
+One-time repack memory: Q8_0/Q4_0 weights materialise an N-padded copy on first
+use (~1.06x / 0.53x the weight bytes), sub-allocated from a bump arena (see
+*Memory*).
 
 ## Environment knobs
 
@@ -79,7 +83,7 @@ bytes), sub-allocated from a bump arena (see *Memory*).
 | `GGML_GAUDI_SO_FIXED` | hex: pin the completion SOB offset (probe override) |
 | `GGML_GAUDI_TPC_ROWS` | rows per work item for the f32 GEMV, 2/4/8/16 (default 1 — measured slower, catalogue K1) |
 | `GGML_GAUDI_GEMV_LANES` | `1`: lanes=rows f32 GEMV (K5 prototype; opt-in, measured parity) |
-| `GGML_GAUDI_Q8_TRACE` | `1`: step-by-step log of the quantized GEMV path (repack, quantize, launch) |
+| `GGML_GAUDI_Q8_TRACE` | `1`: step-by-step log of the quantized GEMV path (repack, quantize, launch) plus the backend lifecycle (init, buffer allocs, tensor set/get) |
 | `GGML_GAUDI_LAUNCH_TIMING` | `1`: per-launch cost buckets (build / stage / submit / wait) to `stderr` |
 | `GGML_GAUDI_DUMP_DESC` | `1`: dump the built `Gaudi2TpcDesc` before each launch |
 | `GGML_GAUDI_LUT_PARTIAL` | `1`: accept a 64 KB (`func32`-only) TPC LUT payload instead of the full `tpc_func_lut.bin` |
@@ -175,23 +179,29 @@ fails — gate on the log (a `runs -` line per claimed case, no `submit rejected
 End to end (Llama-3.2-1B Q8_0, staged under `build_gaudi/models/`):
 
 ```
-run_device.sh --host <h> -- ./llama-bench -m models/<model>.gguf -p 32 -n 16 -ngl 99 \
-  -nkvo 1 -ot 'blk\..*\.weight=GAUDI0;output\.weight=GAUDI0'
+run_device.sh --host <h> -- ./llama-bench -m models/<model>.gguf -p 32 -n 16 -ngl 99 -nkvo 1
 ```
 
-Both extra flags are required while `MUL_MAT` is GEMV-only: `-nkvo 1` keeps the
-KV cache on the host (`SET_ROWS` is unclaimed), and `-ot` overrides the loader's
-512-token weight probe, which would otherwise leave every weight on the CPU.
-Measured on a Gaudi2 (one process): pp32 66.2 t/s, tg16 9.00 t/s versus CPU
-314.2 / 39.68 — i.e. the model runs, but partial offload at 1 B is launch- and
-split-bound. Closing that gap is the K16 (n > 1 `MUL_MAT`) + D7 (elementwise
-claims) work in `protential-optimization.md`.
+`-nkvo 1` is the only extra flag: `SET_ROWS`/`GET_ROWS` are unclaimed, so the KV
+cache has to stay on the host. Weights now land on the device from plain
+`-ngl 99` — the loader's 512-token weight probe is a batched `MUL_MAT` and is
+claimed (before K16 it silently left every weight on the CPU, and `-ot` was
+needed to force placement).
+
+Measured on a Gaudi2 (one process, `-r 2`): pp32 **298.2 t/s** and tg16
+**12.87 t/s** versus CPU 314.9 / 39.7 — prefill is within 5 % of the CPU,
+decode is still split-bound (~7 synchronous GEMV launches per layer plus the
+unclaimed ops around them). Closing the remaining decode gap is the D7
+elementwise claims + S11/S12 launch work in `protential-optimization.md`.
 
 Measured op-level: at K=14336/N=16384, Q8_0 GEMV is 1180 µs against f32's
 2879 µs (2.44x); the perf suite's m=4096/k=14336 case reports f32 751 µs
-(156 GFLOPS), Q8_0 541 µs (217 GFLOPS) and Q4_0 514 µs (228 GFLOPS). The
-steady-state launch floor is ~260 µs, and the aggregate streaming ceiling on
-this part is ~500 GB/s (20 % of 2.45 TB/s) regardless of kernel shape.
+(156 GFLOPS), Q8_0 541 µs (217 GFLOPS) and Q4_0 514 µs (228 GFLOPS). Batched
+GEMV keeps the same per-token rate (~250 GFLOPS at n = 2..512 for Q8_0/Q4_0, a
+linear n-scaling in time), i.e. one launch covers the prompt but the kernel is
+instruction-bound. The steady-state launch floor is ~260 µs, and the aggregate
+streaming ceiling on this part is ~500 GB/s (20 % of 2.45 TB/s) regardless of
+kernel shape.
 
 ### FW bring-up (H4 M1–M4, still open)
 

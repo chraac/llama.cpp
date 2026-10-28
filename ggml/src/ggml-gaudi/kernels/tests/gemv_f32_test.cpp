@@ -14,15 +14,15 @@ using ggml::gaudi::simtest::SimTensor;
 
 namespace {
 
-void run_gemv_case(uint64_t k, uint64_t n) {
+void run_gemv_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
     SimHarness h;
 
-    SimTensor x({k, 1}, tpc_lib_api::DATA_F32);   // activation
+    SimTensor x({k, nc}, tpc_lib_api::DATA_F32);  // activation, one column per token
     SimTensor w({k, n}, tpc_lib_api::DATA_F32);   // weights, FCD-first
-    SimTensor o({n, 1}, tpc_lib_api::DATA_F32);   // output
+    SimTensor o({n, nc}, tpc_lib_api::DATA_F32);  // output
 
     uint32_t seed = 0x6E11F32u;
-    for (uint64_t i = 0; i < k; i++) {
+    for (uint64_t i = 0; i < k * nc; i++) {
         x.f32()[i] = simtest::lcg_f32(seed);
     }
     for (uint64_t i = 0; i < k * n; i++) {
@@ -30,13 +30,15 @@ void run_gemv_case(uint64_t k, uint64_t n) {
     }
 
     // reference in f64
-    std::vector<double> ref(n);
-    for (uint64_t row = 0; row < n; row++) {
-        double acc = 0.0;
-        for (uint64_t kk = 0; kk < k; kk++) {
-            acc += (double) x.f32()[kk] * (double) w.f32()[kk + row * k];
+    std::vector<double> ref(n * nc);
+    for (uint64_t c = 0; c < nc; c++) {
+        for (uint64_t row = 0; row < n; row++) {
+            double acc = 0.0;
+            for (uint64_t kk = 0; kk < k; kk++) {
+                acc += (double) x.f32()[c * k + kk] * (double) w.f32()[kk + row * k];
+            }
+            ref[c * n + row] = acc;
         }
-        ref[row] = acc;
     }
 
     h.in_defs.inputTensorNr = 2;
@@ -50,9 +52,12 @@ void run_gemv_case(uint64_t k, uint64_t n) {
     std::vector<tpc_tests::TensorDesc2> descs = {x.descriptor(), w.descriptor(), o.descriptor()};
     h.run(descs);
 
-    for (uint64_t row = 0; row < n; row++) {
-        const double got = o.f32()[row];
-        ASSERT_NEAR(got, ref[row], 1e-4 * std::fabs(ref[row]) + 1e-5) << "row " << row;
+    for (uint64_t c = 0; c < nc; c++) {
+        for (uint64_t row = 0; row < n; row++) {
+            const double got = o.f32()[c * n + row];
+            ASSERT_NEAR(got, ref[c * n + row], 1e-4 * std::fabs(ref[c * n + row]) + 1e-5)
+                << "column " << c << " row " << row;
+        }
     }
 }
 
@@ -63,6 +68,9 @@ TEST(GemvF32Gaudi2, K65Tail)   { run_gemv_case(65, 1); }
 TEST(GemvF32Gaudi2, K128N4)    { run_gemv_case(128, 4); }
 TEST(GemvF32Gaudi2, K257Tail)  { run_gemv_case(257, 3); }
 TEST(GemvF32Gaudi2, K1000N8)   { run_gemv_case(1000, 8); }
+// K16: the token axis — distinct activations per column, output {N, n}
+TEST(GemvF32Gaudi2, K128N5T4)  { run_gemv_case(128, 5, 4); }
+TEST(GemvF32Gaudi2, K257N3T7)  { run_gemv_case(257, 3, 7); }
 
 // all-zero and max-magnitude edge rows (design-notes §9.4)
 TEST(GemvF32Gaudi2, EdgeRows) {

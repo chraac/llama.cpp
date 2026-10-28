@@ -1,17 +1,19 @@
 // quantize_q8_1_gaudi2.c — symmetric Q8_1 activation quantization (Q2).
 //
-// x (f32, K) -> x_q (int8, K) + x_d (f32, K/32), one work item per 32-element
-// block:
+// x (f32, {K, n}) -> x_q (int8, {K, n}) + x_d (f32, {K/32, n}), one work item
+// per (32-element block, column):
 //
-// amax = max |x[k]| in the block
+// amax = max |x[k, c]| in the block
 //   d    = amax / 63                 (amax == 0 -> d = 0, q = 0)
-//   q[k] = clamp(round(x[k] / d), -63, 63)
+//   q[k] = clamp(round(x[k,c] / d), -63, 63)
 //
-// The 7-bit range is what lets the Q8_0 GEMV chain eight int16 MACs per lane
-// (8 * 63 * 64 = 32256 <= INT16_MAX) instead of widening every two — see
-// gemv_q8_0_lanes_gaudi2.c. The repacked weights are 7-bit for the same
-// reason. Never widen either operand: at 8 bits only two products fit, and at
-// int8 -128 a single product already costs 16384.
+// The 7-bit range is what sets the Q8_0 GEMV's 4-deep int16 MAC cadence
+// (4 * 127 * 63 = 32004 <= INT16_MAX) — see gemv_q8_0_lanes_gaudi2.c. Never
+// widen either operand: at 8 bits only two products fit, and at int8 -128 a
+// single product already costs 16384.
+//
+// n is the batch/token axis (K16): index-space dim1, so one launch quantizes
+// every column of a prefill batch.
 //
 // Semantics follow ggml's quantize_row_q8_1_ref (d = amax/127, id = 1/d,
 // round to nearest) except that the scale is kept in f32 rather than narrowed
@@ -24,7 +26,7 @@
 // instructions than it saves, and a lookup-based reduce would drag the LUT
 // tables into a kernel that otherwise has no cross-lane operations at all.
 //
-// Index space: dim0 = K/32.
+// Index space: dim0 = K/32, dim1 = n.
 
 void main(tensor x, tensor x_q, tensor x_d)
 {
@@ -35,40 +37,43 @@ void main(tensor x, tensor x_q, tensor x_d)
     {
         const int k0 = b * 32;
 
-        float amax = 0.0f;
-        for (int i = 0; i < 32; ++i)
+        for (int c = start[1]; c < end[1]; ++c)
         {
-            const int5 p = {k0 + i, 0, 0, 0, 0};
-            float      v = s_f32_ld_g(gen_addr(p, x));
-            if (v < 0.0f)
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i)
             {
-                v = -v;
+                const int5 p = {k0 + i, c, 0, 0, 0};
+                float      v = s_f32_ld_g(gen_addr(p, x));
+                if (v < 0.0f)
+                {
+                    v = -v;
+                }
+                if (v > amax)
+                {
+                    amax = v;
+                }
             }
-            if (v > amax)
+
+            const float d  = amax / 63.0f;
+            const float id = amax != 0.0f ? 1.0f / d : 0.0f;
+
+            for (int i = 0; i < 32; ++i)
             {
-                amax = v;
+                const int5 p = {k0 + i, c, 0, 0, 0};
+                float      q = s_f32_ld_g(gen_addr(p, x)) * id;
+                if (q > 63.0f)
+                {
+                    q = 63.0f;
+                }
+                if (q < -63.0f)
+                {
+                    q = -63.0f;
+                }
+                s_i8_st_g(gen_addr(p, x_q), s_convert_f32_to_i8(q, SW_RHNE));
             }
+
+            const int5 pb = {b, c, 0, 0, 0};
+            s_f32_st_g(gen_addr(pb, x_d), d);
         }
-
-        const float d  = amax / 63.0f;
-        const float id = amax != 0.0f ? 1.0f / d : 0.0f;
-
-        for (int i = 0; i < 32; ++i)
-        {
-            const int5 p = {k0 + i, 0, 0, 0, 0};
-            float      q = s_f32_ld_g(gen_addr(p, x)) * id;
-            if (q > 63.0f)
-            {
-                q = 63.0f;
-            }
-            if (q < -63.0f)
-            {
-                q = -63.0f;
-            }
-            s_i8_st_g(gen_addr(p, x_q), s_convert_f32_to_i8(q, SW_RHNE));
-        }
-
-        const int5 pb = {b, 0, 0, 0, 0};
-        s_f32_st_g(gen_addr(pb, x_d), d);
     }
 }

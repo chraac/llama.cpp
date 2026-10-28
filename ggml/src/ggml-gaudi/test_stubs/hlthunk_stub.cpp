@@ -59,7 +59,10 @@
 #    include <sys/mman.h>
 #endif
 
-#define STUB_POOL_SIZE ((uint64_t) 2 << 30)  // 2 GiB
+// 16 GiB of MAP_NORESERVE virtual space: the op-level suites need a few MB,
+// but the e2e smoke (`llama-bench` on a 1.2 GB Q8_0 model + its ~1.3 GB of
+// repacks) does not fit in the old 2 GiB pool.
+#define STUB_POOL_SIZE ((uint64_t) 16 << 30)
 #define STUB_ALIGNMENT ((uint64_t) 256)
 
 struct hlthunk_stub_pool {

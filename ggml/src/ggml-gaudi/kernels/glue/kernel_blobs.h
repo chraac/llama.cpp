@@ -29,4 +29,7 @@ extern unsigned char _binary___quantize_q8_1_gaudi2_o_end[];
 // N2: Q4_0 GEMV
 extern unsigned char _binary___gemv_q4_0_lanes_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q4_0_lanes_gaudi2_o_end[];
+// K8a: Q8_0 GEMV (sim coverage added with K16)
+extern unsigned char _binary___gemv_q8_0_lanes_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q8_0_lanes_gaudi2_o_end[];
 }

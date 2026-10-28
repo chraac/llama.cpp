@@ -38,7 +38,10 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1 = 7,
     // N2: Q4_0 GEMV (packed nibble weights, same int8 MAC machinery)
     GGML_GAUDI2_KERNEL_GEMV_Q4_0 = 8,
-    GGML_GAUDI2_KERNEL_COUNT      = 9,
+    // K8a: Q8_0 GEMV (int8 weights on the same machinery; sim coverage added
+    // with K16, when the kernel gained its token axis)
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0 = 9,
+    GGML_GAUDI2_KERNEL_COUNT     = 10,
 };
 
 }  // namespace ggml::gaudi::glue

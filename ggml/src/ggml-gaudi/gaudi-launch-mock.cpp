@@ -141,21 +141,24 @@ class mock_launcher : public launcher {
             return -1;
         }
 
-        const uint32_t k = w.dims[0];
+        const uint32_t k  = w.dims[0];
         // rank trim (gaudi-ops): an N=1 weight goes out 1-D, so dims[1]==0
         // means a single column
-        const uint32_t n = w.dims[1] == 0 ? 1u : w.dims[1];
+        const uint32_t n  = w.dims[1] == 0 ? 1u : w.dims[1];
+        const uint32_t nt = o.dims[1] == 0 ? 1u : o.dims[1];  // K16: batch columns
 
         const float * px = (const float *) x.device_addr;
         const float * pw = (const float *) w.device_addr;
         float *       po = (float *) o.device_addr;
 
-        for (uint32_t row = 0; row < n; row++) {
-            float acc = 0.0f;
-            for (uint32_t i = 0; i < k; i++) {
-                acc += px[i] * pw[row * k + i];
+        for (uint32_t c = 0; c < nt; c++) {
+            for (uint32_t row = 0; row < n; row++) {
+                float acc = 0.0f;
+                for (uint32_t i = 0; i < k; i++) {
+                    acc += px[c * k + i] * pw[row * k + i];
+                }
+                po[c * n + row] = acc;
             }
-            po[row] = acc;
         }
 
         return 0;
@@ -223,25 +226,28 @@ class mock_launcher : public launcher {
 
         const uint32_t k  = x.dims[0];
         const uint32_t nb = k / 32;
+        const uint32_t nc = x.dims[1] == 0 ? 1u : x.dims[1];  // K16: batch columns
         const float *  px = (const float *) x.device_addr;
         int8_t *       pq = (int8_t *) xq.device_addr;
         float *        pd = (float *) xd.device_addr;
 
-        for (uint32_t b = 0; b < nb; b++) {
-            const uint32_t k0 = b * 32;
-            float          amax = 0.0f;
-            for (uint32_t i = 0; i < 32; i++) {
-                const float v = fabsf(px[k0 + i]);
-                amax          = v > amax ? v : amax;
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t b = 0; b < nb; b++) {
+                const uint32_t k0 = b * 32;
+                float          amax = 0.0f;
+                for (uint32_t i = 0; i < 32; i++) {
+                    const float v = fabsf(px[c * k + k0 + i]);
+                    amax          = v > amax ? v : amax;
+                }
+                const float scale = amax / 63.0f;
+                const float id    = amax != 0.0f ? 1.0f / scale : 0.0f;
+                for (uint32_t i = 0; i < 32; i++) {
+                    float q = px[c * k + k0 + i] * id;
+                    q       = q > 63.0f ? 63.0f : (q < -63.0f ? -63.0f : q);
+                    pq[c * k + k0 + i] = (int8_t) roundf(q);
+                }
+                pd[c * nb + b] = scale;
             }
-            const float scale = amax / 63.0f;
-            const float id    = amax != 0.0f ? 1.0f / scale : 0.0f;
-            for (uint32_t i = 0; i < 32; i++) {
-                float q = px[k0 + i] * id;
-                q       = q > 63.0f ? 63.0f : (q < -63.0f ? -63.0f : q);
-                pq[k0 + i] = (int8_t) roundf(q);
-            }
-            pd[b] = scale;
         }
         return 0;
     }
@@ -271,6 +277,7 @@ class mock_launcher : public launcher {
         const uint32_t nb    = k / 32;
         const uint32_t n_pad = wd.dims[0];  // padded rows (repack multiple of 256)
         const uint32_t n     = o.dims[0];   // real rows: the tail store is predicated on this
+        const uint32_t nc    = o.dims[1] == 0 ? 1u : o.dims[1];  // K16: batch columns
 
         const int8_t *   qx = (const int8_t *) x.device_addr;
         const float *    dx = (const float *) xd.device_addr;
@@ -278,19 +285,22 @@ class mock_launcher : public launcher {
         const uint16_t * dw = (const uint16_t *) wd.device_addr;
         float *          po = (float *) o.device_addr;
 
-        for (uint32_t row = 0; row < n; row++) {
-            const uint32_t blk = row / 256;
-            const uint32_t loc = row % 256;
-            const uint32_t pos = blk * 256 + (loc < 128 ? 2 * loc : 2 * (loc - 128) + 1);
-            float          acc = 0.0f;
-            for (uint32_t b = 0; b < nb; b++) {
-                int32_t isum = 0;
-                for (uint32_t kk = 0; kk < 32; kk++) {
-                    isum += (int32_t) qw[(size_t) (b * 32 + kk) * n_pad + pos] * (int32_t) qx[b * 32 + kk];
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t row = 0; row < n; row++) {
+                const uint32_t blk = row / 256;
+                const uint32_t loc = row % 256;
+                const uint32_t pos = blk * 256 + (loc < 128 ? 2 * loc : 2 * (loc - 128) + 1);
+                float          acc = 0.0f;
+                for (uint32_t b = 0; b < nb; b++) {
+                    int32_t isum = 0;
+                    for (uint32_t kk = 0; kk < 32; kk++) {
+                        isum += (int32_t) qw[(size_t) (b * 32 + kk) * n_pad + pos] *
+                                (int32_t) qx[c * k + b * 32 + kk];
+                    }
+                    acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * dx[c * nb + b];
                 }
-                acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * dx[b];
+                po[c * n + row] = acc;
             }
-            po[row] = acc;
         }
         return 0;
     }
@@ -320,6 +330,7 @@ class mock_launcher : public launcher {
         const uint32_t nb    = k / 32;
         const uint32_t n_pad = wd.dims[0];
         const uint32_t n     = o.dims[0];
+        const uint32_t nc    = o.dims[1] == 0 ? 1u : o.dims[1];  // K16: batch columns
 
         const int8_t *   qx = (const int8_t *) x.device_addr;
         const float *    dx = (const float *) xd.device_addr;
@@ -327,21 +338,23 @@ class mock_launcher : public launcher {
         const uint16_t * dw = (const uint16_t *) wd.device_addr;
         float *          po = (float *) o.device_addr;
 
-        for (uint32_t row = 0; row < n; row++) {
-            const uint32_t blk = row / 256;
-            const uint32_t loc = row % 256;
-            const uint32_t pos = blk * 256 + (loc < 128 ? 2 * loc : 2 * (loc - 128) + 1);
-            float          acc = 0.0f;
-            for (uint32_t b = 0; b < nb; b++) {
-                int32_t isum = 0;
-                for (uint32_t j = 0; j < 16; j++) {
-                    const uint8_t byte = qw[(size_t) (b * 16 + j) * n_pad + pos];
-                    isum += ((int32_t) (byte & 0x0F) - 8) * (int32_t) qx[b * 32 + j];
-                    isum += ((int32_t) (byte >> 4) - 8) * (int32_t) qx[b * 32 + j + 16];
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t row = 0; row < n; row++) {
+                const uint32_t blk = row / 256;
+                const uint32_t loc = row % 256;
+                const uint32_t pos = blk * 256 + (loc < 128 ? 2 * loc : 2 * (loc - 128) + 1);
+                float          acc = 0.0f;
+                for (uint32_t b = 0; b < nb; b++) {
+                    int32_t isum = 0;
+                    for (uint32_t j = 0; j < 16; j++) {
+                        const uint8_t byte = qw[(size_t) (b * 16 + j) * n_pad + pos];
+                        isum += ((int32_t) (byte & 0x0F) - 8) * (int32_t) qx[c * k + b * 32 + j];
+                        isum += ((int32_t) (byte >> 4) - 8) * (int32_t) qx[c * k + b * 32 + j + 16];
+                    }
+                    acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * dx[c * nb + b];
                 }
-                acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * dx[b];
+                po[c * n + row] = acc;
             }
-            po[row] = acc;
         }
         return 0;
     }

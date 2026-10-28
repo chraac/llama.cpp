@@ -21,16 +21,16 @@ using ggml::gaudi::simtest::SimTensor;
 
 namespace {
 
-void run_q8_case(uint64_t k) {
+void run_q8_case(uint64_t k, uint64_t nc = 1) {
     ASSERT_EQ(k % 32, 0u);
 
     SimHarness h;
-    SimTensor  x({k}, tpc_lib_api::DATA_F32);
-    SimTensor  xq({k}, tpc_lib_api::DATA_I8);
-    SimTensor  xd({k / 32}, tpc_lib_api::DATA_F32);
+    SimTensor  x({k, nc}, tpc_lib_api::DATA_F32);
+    SimTensor  xq({k, nc}, tpc_lib_api::DATA_I8);
+    SimTensor  xd({k / 32, nc}, tpc_lib_api::DATA_F32);
 
     uint32_t seed = 0x0801u;
-    for (uint64_t i = 0; i < k; i++) {
+    for (uint64_t i = 0; i < k * nc; i++) {
         x.f32()[i] = simtest::lcg_f32(seed) * 3.0f;
     }
 
@@ -45,26 +45,28 @@ void run_q8_case(uint64_t k) {
     std::vector<tpc_tests::TensorDesc2> descs = { x.descriptor(), xq.descriptor(), xd.descriptor() };
     h.run(descs);
 
-    for (uint64_t b = 0; b < k / 32; b++) {
-        float amax = 0.0f;
-        for (uint64_t i = 0; i < 32; i++) {
-            amax = std::max(amax, std::fabs(x.f32()[b * 32 + i]));
-        }
-        const float d  = amax / 63.0f;
-        const float id = amax != 0.0f ? 1.0f / d : 0.0f;
-        // the TPC lowers the constant division differently from the host
-        // (reciprocal multiply), so allow a 1-ulp scale difference
-        EXPECT_NEAR(xd.f32()[b], d, d * 1e-6f) << "block " << b;
-        for (uint64_t i = 0; i < 32; i++) {
-            float q = x.f32()[b * 32 + i] * id;
-            q       = q > 63.0f ? 63.0f : (q < -63.0f ? -63.0f : q);
-            const int want = (int) std::round(q);
-            ASSERT_LE(std::abs((int) xq.i8()[b * 32 + i] - want), 1)
-                << "block " << b << " element " << i << " got " << (int) xq.i8()[b * 32 + i]
-                << " want " << want;
-            // the 7-bit clamp is what keeps an 8-deep int16 chain in range
-            ASSERT_LE(xq.i8()[b * 32 + i], 63);
-            ASSERT_GE(xq.i8()[b * 32 + i], -63);
+    for (uint64_t c = 0; c < nc; c++) {
+        for (uint64_t b = 0; b < k / 32; b++) {
+            float amax = 0.0f;
+            for (uint64_t i = 0; i < 32; i++) {
+                amax = std::max(amax, std::fabs(x.f32()[c * k + b * 32 + i]));
+            }
+            const float d  = amax / 63.0f;
+            const float id = amax != 0.0f ? 1.0f / d : 0.0f;
+            // the TPC lowers the constant division differently from the host
+            // (reciprocal multiply), so allow a 1-ulp scale difference
+            EXPECT_NEAR(xd.f32()[c * (k / 32) + b], d, d * 1e-6f) << "column " << c << " block " << b;
+            for (uint64_t i = 0; i < 32; i++) {
+                float q = x.f32()[c * k + b * 32 + i] * id;
+                q       = q > 63.0f ? 63.0f : (q < -63.0f ? -63.0f : q);
+                const int want = (int) std::round(q);
+                ASSERT_LE(std::abs((int) xq.i8()[c * k + b * 32 + i] - want), 1)
+                    << "column " << c << " block " << b << " element " << i << " got "
+                    << (int) xq.i8()[c * k + b * 32 + i] << " want " << want;
+                // the 7-bit clamp is what keeps an 8-deep int16 chain in range
+                ASSERT_LE(xq.i8()[c * k + b * 32 + i], 63);
+                ASSERT_GE(xq.i8()[c * k + b * 32 + i], -63);
+            }
         }
     }
 }
@@ -75,6 +77,10 @@ TEST(QuantizeQ8_1Gaudi2, OneBlock32)   { run_q8_case(32); }
 TEST(QuantizeQ8_1Gaudi2, Vector64)     { run_q8_case(64); }
 TEST(QuantizeQ8_1Gaudi2, Odd96)        { run_q8_case(96); }
 TEST(QuantizeQ8_1Gaudi2, Large1024)    { run_q8_case(1024); }
+// K16: the batch axis — every column must get its own scale, and a column
+// count of 3 exercises the odd tail of the token dimension
+TEST(QuantizeQ8_1Gaudi2, Batch3x96)    { run_q8_case(96, 3); }
+TEST(QuantizeQ8_1Gaudi2, Batch5x256)   { run_q8_case(256, 5); }
 
 TEST(QuantizeQ8_1Gaudi2, ZeroBlock) {
     // amax == 0 must produce d = 0 and q = 0 (not NaN from 0 * inf)

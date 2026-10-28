@@ -234,6 +234,10 @@ struct ggml_backend_gaudi_buffer_impl {
             // performs the same copy, so both worlds share one path
             ggml::gaudi::gaudi_session_copy_h2d(from_buffer(buffer)->fd, (uint64_t) tensor->data + offset, data, size);
         }
+        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: set_tensor: %s (%s) host %d offset %zu size %zu\n", tensor->name,
+                          ggml_op_name(tensor->op), (int) from_buffer(buffer)->host, offset, size);
+        }
         // a rewritten tensor invalidates any K5 weight repack made from it
         gaudi_gemv_repack_forget(tensor);
     }
@@ -336,6 +340,10 @@ struct ggml_backend_gaudi_buffer_type_impl {
             hlthunk_device_memory_free(fd, handle);
             return nullptr;
         }
+        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: device buffer alloc: %.2f MiB at 0x%llx\n", size / 1024.0 / 1024.0,
+                          (unsigned long long) base);
+        }
 
         return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_impl::iface,
                                         new ggml_backend_gaudi_buffer_impl(fd, handle, base, false), size);
@@ -386,11 +394,25 @@ struct ggml_backend_gaudi_host_buffer_type {
 
     static ggml_backend_buffer_t alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
         // host staging: plain host memory; hlthunk_host_memory_map (pinning it
-        // into the device MMU) starts mattering when the device reads it (H3+)
-        void * host_ptr = malloc(size);
+        // into the device MMU) starts mattering when the device reads it (H3+).
+        //
+        // The base MUST be aligned to get_alignment(): ggml's tallocr starts
+        // its offset at aligned_offset(base, 0, align), and a malloc'd base
+        // (16-byte aligned) silently eats up to alignment-1 bytes that the
+        // loader's size computation did not account for. Card evidence: a
+        // `-ngl 0` run aborted in ggml_tallocr_alloc on blk.15.ffn_up.weight,
+        // 2240 bytes short, because the CPU-side tensors live in THIS buffer
+        // type once a Gaudi device is present.
+        void * host_ptr = nullptr;
+        if (posix_memalign(&host_ptr, GGML_GAUDI_BUFFER_ALIGNMENT, size) != 0) {
+            host_ptr = nullptr;
+        }
         if (host_ptr == nullptr) {
             GGML_LOG_ERROR("%s: allocating %.2f MiB: malloc failed\n", __func__, size / 1024.0 / 1024.0);
             return nullptr;
+        }
+        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: host buffer alloc: %.2f MiB at %p\n", size / 1024.0 / 1024.0, host_ptr);
         }
 
         return ggml_backend_buffer_init(
@@ -480,9 +502,13 @@ struct ggml_backend_gaudi_context {
                                  size_t               size) {
         GGML_UNUSED(backend);
 
-        // H0: staging buffers are host memory, copies are plain memcpy; the
-        // dedicated copy stream arrives with the hlthunk milestone.
-        memcpy((char *) tensor->data + offset, data, size);
+        // Route through the buffer vtable, not straight memcpy: a tensor in a
+        // GAUDI buffer needs the LIN_DMA copy, only the host buffer is plain
+        // memory. The H0 form memcpy'd unconditionally, which is a host
+        // read/write at a device VA the moment a claimed op leaves a tensor on
+        // the device (card evidence: llama_context::decode's logits read
+        // SIGSEGV'd in memcpy once a batched prefill MUL_MAT ran on GAUDI).
+        ggml_backend_tensor_set(tensor, data, offset, size);
     }
 
     static void get_tensor_async(ggml_backend_t             backend,
@@ -490,15 +516,17 @@ struct ggml_backend_gaudi_context {
                                  void *                     data,
                                  size_t                     offset,
                                  size_t                     size) {
-        GGML_UNUSED(backend);
-
-        memcpy(data, (const char *) tensor->data + offset, size);
+        // the graph drains at the end of graph_compute, but a pipelined launch
+        // may still be in flight when a caller reads mid-flight: drain first
+        synchronize(backend);
+        ggml_backend_tensor_get(tensor, data, offset, size);
     }
 
     static void synchronize(ggml_backend_t backend) {
-        // Nothing is enqueued in H0; a no-op drain of compute + copy streams comes
-        // with the real launcher.
-        GGML_UNUSED(backend);
+        ggml_backend_gaudi_context * ctx = from_backend(backend);
+        if (ctx->launcher != nullptr) {
+            ctx->launcher->synchronize();
+        }
     }
 
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -663,7 +691,14 @@ struct ggml_backend_gaudi_device_impl {
     static ggml_backend_t init_backend(ggml_backend_dev_t dev, const char * params) {
         GGML_UNUSED(params);
 
-        return ggml_backend_gaudi_init(from_dev(dev)->device);
+        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: init_backend: enter\n");
+        }
+        ggml_backend_t b = ggml_backend_gaudi_init(from_dev(dev)->device);
+        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: init_backend: %s\n", b != nullptr ? "ok" : "failed");
+        }
+        return b;
     }
 
     static bool supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -695,8 +730,9 @@ struct ggml_backend_gaudi_device_impl {
         }
 
         // Claimed ops: ADD (contiguous f32, same shape) and MUL_MAT in the
-        // GEMV form (f32 or bf16 weights, single-column f32 activation). The
-        // mock launcher CPU-computes both under the stub
+        // GEMV form (f32/f16/bf16/Q8_0/Q4_0 weights, f32 activation) — decode
+        // (one column) or batched prefill (dim1 = tokens, K16). The mock
+        // launcher CPU-computes both under the stub
         // (GGML_GAUDI_STUB_COMPUTE=1); everything else stays on other backends
         // until its kernel lands.
         if (op->op == GGML_OP_MUL_MAT) {
@@ -725,9 +761,19 @@ struct ggml_backend_gaudi_device_impl {
             if (quant && ((w->ne[0] % 32) != 0 || w->ne[0] <= 0 || w->ne[1] <= 0)) {
                 return false;
             }
-            // GEMV only: one activation column, one output row per weight row
-            if (x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || op->ne[1] != 1 || op->ne[2] != 1 ||
-                op->ne[3] != 1) {
+            // GEMV / batched GEMV: one output row per weight row, dim1 is the
+            // batch (token) axis. n = 1 is decode, n > 1 is prefill — the
+            // kernels carry it as index-space dim1 (K16), so one launch covers
+            // every column. Higher dims (the broadcast/repeat cases) stay
+            // unclaimed. The f16/bf16 upconvert kernels have no token axis
+            // yet, so those weight types remain decode-only.
+            if (x->ne[2] != 1 || x->ne[3] != 1 || op->ne[2] != 1 || op->ne[3] != 1) {
+                return false;
+            }
+            if (op->ne[1] != x->ne[1]) {
+                return false;
+            }
+            if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32)) {
                 return false;
             }
             if (w->ne[0] != x->ne[0] || op->ne[0] != w->ne[1]) {

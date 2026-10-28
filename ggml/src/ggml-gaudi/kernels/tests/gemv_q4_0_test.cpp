@@ -46,23 +46,26 @@ uint16_t f16_bits_for_value(uint32_t i) {
     }
 }
 
-void run_q4_case(uint64_t k, uint64_t n) {
+void run_q4_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
     ASSERT_EQ(k % 32, 0u);
     const uint64_t nb    = k / 32;
     const uint64_t n_pad = (n + 255) / 256 * 256;
 
-    SimTensor xq_t({k}, tpc_lib_api::DATA_I8);
-    SimTensor xd_t({nb}, tpc_lib_api::DATA_F32);
+    SimTensor xq_t({k, nc}, tpc_lib_api::DATA_I8);
+    SimTensor xd_t({nb, nc}, tpc_lib_api::DATA_F32);
     SimTensor wq_t({(k / 2) * n_pad}, tpc_lib_api::DATA_I8);
     SimTensor wd_t({n_pad, nb}, tpc_lib_api::DATA_F16);
-    SimTensor o_t({n}, tpc_lib_api::DATA_F32);
+    SimTensor o_t({n, nc}, tpc_lib_api::DATA_F32);
 
-    // activation: 7-bit signed, varies per element (the int16 chain budget)
-    for (uint64_t kk = 0; kk < k; kk++) {
-        xq_t.i8()[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
-    }
-    for (uint64_t b = 0; b < nb; b++) {
-        xd_t.f32()[b] = f16_value(b + 1);
+    // activation: 7-bit signed, varies per element AND per column (K16 — a
+    // fixture with identical columns would hide an off-by-one column offset)
+    for (uint64_t c = 0; c < nc; c++) {
+        for (uint64_t kk = 0; kk < k; kk++) {
+            xq_t.i8()[c * k + kk] = (int8_t) (((kk * 7 + 11 + c * 5) % 61) - 30);
+        }
+        for (uint64_t b = 0; b < nb; b++) {
+            xd_t.f32()[c * nb + b] = f16_value(b + c + 1);
+        }
     }
 
     // weights per (row, k) in the Q4_0 signed range [-8, 7]; scales exact fp16
@@ -90,17 +93,19 @@ void run_q4_case(uint64_t k, uint64_t n) {
     }
 
     // reference: same integer sums, then the block scales in double
-    std::vector<double> ref(n, 0.0);
-    for (uint64_t row = 0; row < n; row++) {
-        double acc = 0.0;
-        for (uint64_t b = 0; b < nb; b++) {
-            int32_t isum = 0;
-            for (uint64_t kk = 0; kk < 32; kk++) {
-                isum += qw[(size_t) row * k + b * 32 + kk] * (int) xq_t.i8()[b * 32 + kk];
+    std::vector<double> ref(n * nc, 0.0);
+    for (uint64_t c = 0; c < nc; c++) {
+        for (uint64_t row = 0; row < n; row++) {
+            double acc = 0.0;
+            for (uint64_t b = 0; b < nb; b++) {
+                int32_t isum = 0;
+                for (uint64_t kk = 0; kk < 32; kk++) {
+                    isum += qw[(size_t) row * k + b * 32 + kk] * (int) xq_t.i8()[c * k + b * 32 + kk];
+                }
+                acc += (double) isum * (double) f16_value(row + b) * (double) xd_t.f32()[c * nb + b];
             }
-            acc += (double) isum * (double) f16_value(row + b) * (double) xd_t.f32()[b];
+            ref[c * n + row] = acc;
         }
-        ref[row] = acc;
     }
 
     SimHarness h;
@@ -118,8 +123,12 @@ void run_q4_case(uint64_t k, uint64_t n) {
                                                   wd_t.descriptor(), o_t.descriptor() };
     h.run(descs);
 
-    for (uint64_t row = 0; row < n; row++) {
-        EXPECT_NEAR(o_t.f32()[row], ref[row], 1e-5 * std::fabs(ref[row]) + 1e-2) << "row " << row;
+    for (uint64_t c = 0; c < nc; c++) {
+        for (uint64_t row = 0; row < n; row++) {
+            EXPECT_NEAR(o_t.f32()[c * n + row], ref[c * n + row],
+                        1e-5 * std::fabs(ref[c * n + row]) + 1e-2)
+                << "column " << c << " row " << row;
+        }
     }
 }
 
@@ -130,3 +139,6 @@ TEST(GemvQ4_0Gaudi2, K64N256) { run_q4_case(64, 256); }
 TEST(GemvQ4_0Gaudi2, K64N512) { run_q4_case(64, 512); }
 // tail: N is not a 256 multiple, so the last block's stores are predicated
 TEST(GemvQ4_0Gaudi2, K96N300Tail) { run_q4_case(96, 300); }
+// K16: batch axis — distinct activation columns, output {N, n}
+TEST(GemvQ4_0Gaudi2, K64N300T3)   { run_q4_case(64, 300, 3); }
+TEST(GemvQ4_0Gaudi2, K96N512T5)   { run_q4_case(96, 512, 5); }
