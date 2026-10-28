@@ -18,7 +18,7 @@ set(HABANATOOLS_INCLUDE /usr/lib/habanatools/include)
 # silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
 # loop below.
-foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_f16 gemv_q8_0_lanes gemv_q4_0_lanes gemv_mxfp4_lanes quantize_q8_1 imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes)
+foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe flash_attn_ext_f32 wait_so gemv_f32 gemv_bf16 gemv_f16 gemv_q8_0_lanes gemv_q4_0_lanes gemv_mxfp4_lanes quantize_q8_1 imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
