@@ -105,6 +105,12 @@ class launcher {
     // cycles a ring of SRAM slots). The default is the synchronous contract.
     virtual void set_pipeline(bool on) { (void) on; }
 
+    // True when launch() only *queues* the op (S11 batch mode): the launcher
+    // orders dependent ops itself with wait chunks, so a dispatch-time drain
+    // between two launches of the same op (K16's quantize -> GEMV) is
+    // unnecessary — and would split every MUL_MAT into two passes.
+    virtual bool batches() const { return false; }
+
     // mock: dump recorded launches for debugging
     virtual void debug_dump() {}
 };

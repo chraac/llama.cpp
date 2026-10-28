@@ -1134,8 +1134,12 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     }
                     // ordering barrier (see the scratch comment above): the
                     // GEMV must not read x_q/x_d until every quantizer
-                    // partition has retired. No-op when pipelining is off.
-                    if (l.synchronize() != 0) {
+                    // partition has retired. A batching launcher orders it
+                    // itself — the pass's address-range dependencies see the
+                    // quantizer's x_q/x_d outputs — and a drain here would
+                    // split every MUL_MAT into two passes, which at 7 GEMVs per
+                    // layer is most of a decode graph's passes.
+                    if ((!l.batches() || env_on("GGML_GAUDI_BATCH_DRAIN")) && l.synchronize() != 0) {
                         GGML_LOG_ERROR("ggml-gaudi: %s: quantize drain failed\n", q4 ? "q4" : "q8");
                         return false;
                     }

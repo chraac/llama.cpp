@@ -112,6 +112,14 @@ class hlthunk_launcher final : public launcher {
         //                i.e. a gap *between* ops inside the pass (the pass-end
         //                delay knob cannot test producer->consumer visibility).
         batch_flush_each_ = env_on("GGML_GAUDI_BATCH_FLUSH_EACH");
+        // WAR ordering (record inputs as writers too) is ON in batch mode: a
+        // pass queues many ops, so a buffer an earlier op still reads can be
+        // rewritten by a later one, and the shared scratch buffers make that
+        // reachable without any unusual aliasing. =0 restores the old default.
+        batch_war_ = batch_;
+        if (const char * v = getenv("GGML_GAUDI_BATCH_WAR"); v != nullptr && v[0] != '\0') {
+            batch_war_ = strcmp(v, "0") != 0;
+        }
         // default ON (see the fallback in launch()); only an explicit =0 disables
         if (const char * v = getenv("GGML_GAUDI_BATCH_PREVDEP"); v != nullptr && v[0] != '\0') {
             batch_prevdep_ = strcmp(v, "0") != 0;
@@ -544,15 +552,15 @@ class hlthunk_launcher final : public launcher {
                               dl.empty() ? "none" : dl.c_str(), (unsigned long long) slot_base);
             }
             batch_op_recs_.push_back({ built, slot_base, std::move(cur_qids), !batch_pub_tpc_ });
-            // record what this op wrote; GGML_GAUDI_BATCH_WAR=1 also records
-            // its inputs, so a later writer is ordered after an earlier reader.
+            // record what this op wrote; batch_war_ also records its inputs, so
+            // a later writer is ordered after an earlier reader.
             // NB the range is [first listed operand, n_inputs + n_outputs): with
             // the inputs skipped the end must still be the operand count — it
             // was `d.n_outputs` here, which made [n_inputs, n_outputs) empty for
             // every op and left the whole pass ordered by the previous-op
             // fallback alone (2026-10-28).
             const uint32_t t_end = d.n_inputs + d.n_outputs;
-            for (uint32_t t = env_on("GGML_GAUDI_BATCH_WAR") ? 0 : d.n_inputs; t < t_end; t++) {
+            for (uint32_t t = batch_war_ ? 0 : d.n_inputs; t < t_end; t++) {
                 const uint64_t lo = d.tensors[t].device_addr;
                 batch_writers_.push_back({ lo, lo + view_bytes(d.tensors[t]), batch_op });
             }
@@ -665,6 +673,8 @@ class hlthunk_launcher final : public launcher {
     // S8 pipeline ring (which would overlap the batch area) stays off
     void set_pipeline(bool on) override { pipeline_ = on && !batch_; }
 
+    bool batches() const override { return batch_; }
+
     int device_fd() const override { return session_ != nullptr ? session_->fd() : -1; }
 
     // launcher-owned scratch, one allocation per distinct byte size. The
@@ -674,14 +684,18 @@ class hlthunk_launcher final : public launcher {
         if (session_ == nullptr || bytes == 0) {
             return 0;
         }
-        // Batch mode keys scratch by (op, size): two ops in one pass that use
-        // the same intermediate must not share a buffer. Ordering cannot fix
-        // aliasing — a consumer ordered after a later writer still reads the
-        // wrong data — so give each op its own slice. The epoch wraps at 16,
-        // which is more than a pass holds and bounds the allocation set.
+        // Per-op slices (opt-in, GGML_GAUDI_BATCH_SCRATCH_EPOCH=1) would be the
+        // clean fix for a pass that queues several quantizers before their
+        // GEMVs, but each slice is a separate hlthunk_device_memory_alloc and
+        // this driver rounds every allocation to its 768 MiB page (M3) — 32
+        // slices per size fail outright. So batch mode keeps the shared,
+        // size-keyed buffers and gets the WAR edge from the dependency tracker
+        // instead (batch_war_, on by default there): a later quantizer waits
+        // for the earlier GEMV that reads the same half.
         const bool per_op_scratch = batch_ && env_on("GGML_GAUDI_BATCH_SCRATCH_EPOCH");
-        const uint64_t key = per_op_scratch ? (((scratch_epoch_ % 16) << 40) | bytes)
-                                           : (uint64_t) bytes;
+        const uint64_t key = per_op_scratch
+                                 ? (((scratch_epoch_ % batch_scratch_slices) << 40) | bytes)
+                                 : (uint64_t) bytes;
         const auto it = scratch_.find(key);
         if (it != scratch_.end()) {
             return it->second.va;
@@ -699,7 +713,8 @@ class hlthunk_launcher final : public launcher {
         scratch_[key] = scratch_alloc{ handle, va };
         if (per_op_scratch && env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: scratch %zu B -> epoch %llu va 0x%llx\n", bytes,
-                          (unsigned long long) (scratch_epoch_ % 16), (unsigned long long) va);
+                          (unsigned long long) (scratch_epoch_ % batch_scratch_slices),
+                          (unsigned long long) va);
         }
         return va;
     }
@@ -727,6 +742,7 @@ class hlthunk_launcher final : public launcher {
     uint32_t batch_max_cb_    = 0;       // largest chunk CB pushed in this pass
     bool     batch_pub_tpc_   = true;    // publish from a TPC chunk (GGML_GAUDI_BATCH_PUB=msg for the old form)
     bool     batch_prevdep_   = true;    // conservative dep; GGML_GAUDI_BATCH_PREVDEP=0 to disable
+    bool     batch_war_       = false;   // record inputs as writers too (on in batch)
     uint64_t batch_sram_va_   = 0;      // SRAM base of the pass image
     uint32_t batch_sram_used_ = 0;      // bytes used in this pass
     uint32_t batch_ops_       = 0;      // ops enqueued in this pass
@@ -778,9 +794,14 @@ class hlthunk_launcher final : public launcher {
     // that overflows flushes mid-graph, which is still correct).
     static constexpr uint32_t batch_sram_max   = 8u << 20;
     static constexpr uint32_t batch_max_ops    = 512;
-    // the driver rejected a 755-chunk CS outright (EINVAL), so keep a pass well
-    // under whatever that limit is; a flush mid-graph is always correct
+    // The driver's per-CS limit is 512 chunks ("Number of chunks can NOT be
+    // larger than 512", habanalabs dmesg) and it rejects the ioctl with EINVAL
+    // rather than truncating — a 755-chunk pass in a fused test graph did
+    // exactly that. Keep a pass at half the limit; a flush mid-graph is always
+    // correct, it only costs a submit + wait.
     static constexpr uint32_t batch_max_chunks = 256;
+    // per-op scratch slices (see scratch()); 32 covers a whole layer's GEMVs
+    static constexpr uint64_t batch_scratch_slices = 32;
     static constexpr uint32_t batch_max_slots  = 24;
     static constexpr uint32_t batch_ring_max   = 16;
     uint32_t                  batch_ring       = 16;  // GGML_GAUDI_BATCH_RING
