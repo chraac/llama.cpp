@@ -112,6 +112,9 @@ class hlthunk_launcher final : public launcher {
             session_->staging_free(stage_buf_);
             if (batch_ready_) {
                 session_->staging_free(batch_stage_);
+                if (zero_ready_) {
+                    session_->staging_free(zero_buf_);
+                }
                 if (mail_va_ != 0) {
                     hlthunk_memory_unmap(session_->fd(), mail_va_);
                     hlthunk_device_memory_free(session_->fd(), mail_handle_);
@@ -555,6 +558,8 @@ class hlthunk_launcher final : public launcher {
     const loaded_kernel * wait_kernel_ = nullptr;
     std::vector<hlthunk_session::cb_at> batch_chunks_;
     hlthunk_session::staging_buffer     batch_stage_{};
+    hlthunk_session::staging_buffer     zero_buf_{};   // persistent zero page
+    bool                                zero_ready_ = false;
     std::map<uint32_t, uint32_t>        so_qid_slot_;      // batch: SO slot per queue
     uint32_t                            so_slot_by_dcore_[4] = { 0, 0, 0, 0 };
 
@@ -563,7 +568,7 @@ class hlthunk_launcher final : public launcher {
     static constexpr uint32_t batch_sram_max   = 8u << 20;
     static constexpr uint32_t batch_max_ops    = 512;
     static constexpr uint32_t batch_max_slots  = 24;
-    static constexpr uint32_t batch_ring       = 4;
+    static constexpr uint32_t batch_ring       = 16;
 
     // Batch mode keeps one SO slot per *queue* rather than per chunk: chunks on
     // one queue are serial, so a shared slot only ever goes 0 -> 1, while
@@ -620,6 +625,15 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: batch: staging buffer failed (%u KiB)\n", batch_sram_max / 1024);
             return false;
         }
+        // a persistent zero page for the ring-clear DMA: copy_h2d_direct maps
+        // and unmaps its source (~2 x 196 us on this driver), which is exactly
+        // the S4/S5 trap — the fast path must never re-map
+        const uint64_t ring_bytes =
+            (uint64_t) batch_ring * batch_max_ops * batch_max_slots * sizeof(int32_t);
+        zero_ready_ = session_->staging_alloc(zero_buf_, ring_bytes);
+        if (zero_ready_) {
+            memset(zero_buf_.host, 0, ring_bytes);
+        }
         GGML_LOG_INFO("ggml-gaudi: batch mode: pass image at SRAM 0x%llx (%u KiB), mailbox 0x%llx"
                       " (%u passes x %u ops x %u slots)\n",
                       (unsigned long long) batch_sram_va_, batch_sram_max / 1024,
@@ -673,8 +687,7 @@ class hlthunk_launcher final : public launcher {
         }
         {
             scoped_timing t(timing::get().stage);
-            if (!session_->staging_upload(batch_stage_, batch_sram_va_, batch_sram_used_)) {
-                GGML_LOG_ERROR("ggml-gaudi: batch: staging %u B failed\n", batch_sram_used_);
+            if (!session_->staging_upload(batch_stage_, batch_sram_va_, batch_sram_used_)) {                GGML_LOG_ERROR("ggml-gaudi: batch: staging %u B failed\n", batch_sram_used_);
                 return -1;
             }
         }
@@ -695,11 +708,10 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u, %zu chunks)\n",
                            (unsigned long long) seq, st, batch_chunks_.size());
         }
-        if (ok && ++batch_passes_ % batch_ring == 0) {
+        if (ok && zero_ready_ && ++batch_passes_ % batch_ring == 0) {
             const uint64_t ring_bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots *
                                         sizeof(int32_t);
-            std::vector<uint8_t> zeros(ring_bytes, 0);
-            ok = session_->copy_h2d_direct(mail_va_, zeros.data(), ring_bytes);
+            ok = session_->staging_upload(zero_buf_, mail_va_, ring_bytes);
         }
         batch_chunks_.clear();
         batch_sram_used_ = 0;
