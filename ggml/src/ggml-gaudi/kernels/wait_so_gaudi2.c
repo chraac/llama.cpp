@@ -1,30 +1,42 @@
-// wait_so_gaudi2.c — spin until a sync-object reaches a target (S11).
+// wait_so_gaudi2.c — spin on a device-memory completion word (S11).
 //
-//   so     : {1} i32   the SOB word to poll (a sync-manager address)
+//   so     : {1} i32   the completion word to poll — DEVICE MEMORY (DRAM or
+//                      SRAM), not the sync manager
 //   target : {1} i32   the value it must reach
 //
 // A QMAN command stream is FIFO for *dispatch*, not for engine completion: a
 // consumer chunk can start on one TPC while the producer's work is still
 // running on another. The queue layer has no "wait for that semaphore" packet,
 // so S11 orders dependent chunks by putting this kernel in a chunk of its own
-// and relying on the execute packet's engine barrier: the CP holds the next
-// chunk until this one retires, and this one retires only once the producer's
-// partitions have all incremented the SOB.
+// on the consumer's queue: the TPC executes same-queue chunks in order, so the
+// consumer cannot start until this chunk retires, and this chunk retires only
+// once the producer's completion word has been published.
 //
-// The SO lives in the sync manager, which is not cached memory: a plain
-// scalar load observes each increment (the same assumption the completion DB
-// and 1Cat's mailbox spins make). The loop is bounded so a lost increment
-// turns into a slow chunk rather than a wedged TPC.
-
+// Two hardware facts, both measured on the card (2026-10-28):
+//
+//  * The poll address must be device memory. A TPC scalar load of a sync-
+//    manager SOB (0x1000007FFC1xxxxx) is not decodable for TPC traffic and
+//    faults the device (`tpc_hbw_rresp_err`, PSOC RAZWI at the 128-byte-
+//    aligned address). The descriptor's SO is a QMAN/host completion signal,
+//    not a TPC-readable word — the producer side must publish DRAM/SRAM.
+//  * Scalar global loads are cached and the default load does NOT select the
+//    data cache, so a bare reload keeps returning the stale value forever
+//    (measured: a 5 s spin never observed another TPC's store). `cache_
+//    invalidate(SW_D)` before each load is required — the same idiom 1Cat's
+//    peer-receive kernel uses. It also gives the loop a side effect, which is
+//    what keeps the compiler from deleting it (without either this or a
+//    volatile counter, the whole spin compiles away to prologue + halt).
 void main(tensor so, tensor target_t)
 {
-    const int target = s_i32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, target_t));
+    const int         target = s_i32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, target_t));
+    __global__ void * addr   = gen_addr((int5) {0, 0, 0, 0, 0}, so);
 
     // ~2^30 loads: long enough that no real producer takes that long, short
     // enough that a bug cannot spin forever.
-    for (int i = 0; i < (1 << 30); ++i)
+    for (int spin = 0; spin < (1 << 30); ++spin)
     {
-        if (s_i32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, so)) >= target)
+        cache_invalidate(SW_D);
+        if (s_i32_ld_g(addr) >= target)
         {
             break;
         }

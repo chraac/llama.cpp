@@ -193,6 +193,10 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
     if (!ok() || cb_va == 0 || cb_size == 0) {
         return 0;
     }
+    if (const char * t = getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+        fprintf(stderr, "[cs-trace] submit_at cb=0x%llx size=%u qid=%u\n",
+                (unsigned long long) cb_va, cb_size, qid);
+    }
     last_was_sched_ = false;  // wait() must use hlthunk_wait_for_cs for this CS
     hl_cs_chunk chunk{};
     chunk.cb_handle      = cb_va;  // a device VA (SRAM/DRAM CB), not a kernel handle
@@ -232,6 +236,13 @@ uint64_t hlthunk_session::submit_at_group(const cb_at * cbs, uint32_t n) {
         }
     }
     last_was_sched_ = false;  // wait() must use hlthunk_wait_for_cs for this CS
+
+    if (const char * t = getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+        for (uint32_t i = 0; i < n; i++) {
+            fprintf(stderr, "[cs-trace] submit_group[%u/%u] cb=0x%llx size=%u qid=%u\n", i, n,
+                    (unsigned long long) cbs[i].cb_va, cbs[i].cb_size, cbs[i].qid);
+        }
+    }
 
     std::vector<hl_cs_chunk> chunks(n);
     for (uint32_t i = 0; i < n; i++) {
@@ -273,6 +284,10 @@ uint64_t hlthunk_session::submit(cb_buffer & cb, uint32_t payload_bytes, uint32_
     }
 
     const submit_transport transport = gaudi_submit_transport_from_env();
+    if (const char * t = getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+        fprintf(stderr, "[cs-trace] submit cb=0x%llx size=%u qid=%u transport=%d\n",
+                (unsigned long long) cb.device_va, payload_bytes, qid, (int) transport);
+    }
     if (transport != submit_transport::legacy) {
         // completion DB lazily brings up CQ + sync objects on first use (its
         // init CB rides the selected transport too — gaudi_dispatch_ecb routes

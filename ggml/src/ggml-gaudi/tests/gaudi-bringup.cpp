@@ -1093,6 +1093,13 @@ int rung_tpc_launch() {
         return 1;
     }
     printf("[TPC INFO] kernel %s .text %u B\n", tpc.kernel_name.c_str(), tpc.tpc_binary_size);
+    {
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < tpc.tpc_binary_size; i++) {
+            h = (h ^ tpc.tpc_binary[i]) * 1099511628211ull;
+        }
+        printf("[TPC INFO] .text hash 0x%016llx path %s\n", (unsigned long long) h, path);
+    }
 
     uint32_t n = 4096;
     if (const char * v = getenv("GAUDI_TPC_N"); v != nullptr && v[0] != '\0') {
@@ -1333,6 +1340,542 @@ static uint32_t gemv_env_u32(const char * name, uint32_t def) {
         return (uint32_t) strtoul(v, nullptr, 0);
     }
     return def;
+}
+
+// ⓜ s11_order — S11 ordering probe (h4-next-plan §2): does a CS carry more
+// than one chunk, and does the execute packet's engine barrier hold the chunk
+// that follows it on the same queue?
+//
+// The first question is the one that resets the card today: a two-chunk CS of
+// (wait, add) never retired and the TPC's completion write came back with
+// `tpc_lbw_bresp_err` (RAZWI at the sync-manager CFG base, i.e. the SOB write
+// found no object). The launcher runs six chunks per CS, so the probe's chunk
+// form is the suspect: it hand-set the sync object and never reset it, while
+// the launcher emits a QMAN SOB `set` at the top of every chunk and takes SO
+// slots from gaudi_so_addr(). This rung rebuilds the chunks in either form and
+// stays one variant per process — a fault costs a device reset.
+//
+//   GAUDI_S11_CHUNKS  comma list of `add` | `wait` | `chain` (default
+//                     "add,add"); `chain` adds the previous add's output to
+//                     b, so an ordering violation shows up as 1.25 instead of
+//                     6.0
+//   GAUDI_S11_QIDS    comma qids: one applies to every chunk, else one per
+//                     chunk (default 20,24)
+//   GAUDI_S11_SO      slots (default) | shared | none
+//   GAUDI_S11_RESET   1 (default) = launcher form: QMAN SOB set at the top of
+//                     every chunk; 0 = the old raw probe form
+//   GAUDI_S11_POLL    the wait chunk's poll address: `other` (default, the SOB
+//                     of the nearest add chunk), `self`, or an explicit hex
+//                     address
+//   GAUDI_S11_TARGET  value the wait chunk polls for (default 1)
+//   GAUDI_S11_ROUNDS  repeat the CS N times (default 1)
+//   GAUDI_S11_N       elements per add operand (default 4096)
+//   GAUDI_S11_SLEEP   ms after the CS before readback (default 50)
+//   GAUDI_S11_CB_HIGH 1 = put the CBs after the data buffers (the first probe
+//                     layout, which faults); default = sram + 0x1000, the
+//                     launcher's CB area
+//   GAUDI_S11_TEXT / GAUDI_S11_WAIT_TEXT  kernel ELF overrides
+//
+// Reading the result:
+//   add,add                     both outputs 3.75 -> a two-chunk CS retires.
+//   wait,add on ONE qid, poll=other
+//     fast (ms) + add correct   -> chunks are NOT held: the add ran while the
+//                                  wait chunk spun (the barrier does not order
+//                                  chunks -> every kernel needs a prologue).
+//     slow (seconds)            -> the barrier DOES hold the next chunk (S11
+//                                  can use one wait chunk per queue).
+static std::vector<std::string> s11_split(const char * v, char sep) {
+    std::vector<std::string> out;
+    if (v == nullptr) {
+        return out;
+    }
+    std::string cur;
+    for (const char * p = v; *p != '\0'; p++) {
+        if (*p == sep) {
+            if (!cur.empty()) {
+                out.push_back(cur);
+            }
+            cur.clear();
+        } else {
+            cur.push_back(*p);
+        }
+    }
+    if (!cur.empty()) {
+        out.push_back(cur);
+    }
+    return out;
+}
+
+// load_tpc_elf does NOT copy the ELF ("elf is not copied"), so tpc_binary is a
+// view into the caller's buffer: it must outlive the tpc_elf. A local vector
+// here would leave tpc_binary dangling and the rung would stage 896 bytes of
+// freed heap as kernel text (card signature: `tpc_illegal_instruction`, while
+// the CB bytes and a hash taken inside this function both look correct).
+static bool s11_load_elf(const char * path, std::vector<uint8_t> & elf_store, tpc_elf & out) {
+    FILE * f = fopen(path, "rb");
+    if (f == nullptr) {
+        printf("[S11 FAIL] cannot open %s\n", path);
+        return false;
+    }
+    elf_store.clear();
+    uint8_t chunk[4096];
+    size_t  n;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        elf_store.insert(elf_store.end(), chunk, chunk + n);
+    }
+    fclose(f);
+    std::string err;
+    if (!load_tpc_elf(elf_store.data(), elf_store.size(), out, err)) {
+        printf("[S11 FAIL] %s: %s\n", path, err.c_str());
+        return false;
+    }
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < out.tpc_binary_size; i++) {
+        h = (h ^ out.tpc_binary[i]) * 1099511628211ull;
+    }
+    printf("[S11 INFO] kernel %s .text %u B hash 0x%016llx path %s\n", out.kernel_name.c_str(),
+           out.tpc_binary_size, (unsigned long long) h, path);
+    return true;
+}
+
+static void s11_kernel_path(const char * env, const char * name, char * out, size_t cap) {
+    const char * v = getenv(env);
+    if (v != nullptr && v[0] != '\0') {
+        snprintf(out, cap, "%s", v);
+        return;
+    }
+    char def[512];
+    snprintf(def, sizeof(def), "%s/%s", GAUDI_KERNEL_ELF_DIR, name);
+    if (access(def, R_OK) == 0) {
+        snprintf(out, cap, "%s", def);
+    } else {
+        // the device container mounts build_gaudi at the cwd's parent layout:
+        // kernels/ sits beside the binaries (the tpc_launch convention)
+        snprintf(out, cap, "kernels/%s", name);
+    }
+}
+
+int rung_s11_order() {
+    // GAUDI_S11_CALL_TPC=1 runs the known-good rung from this rung's process
+    // and env, to separate "this code" from "this environment" when both build
+    // the same chunk.
+    if (gemv_env_u32("GAUDI_S11_CALL_TPC", 0) != 0) {
+        return rung_tpc_launch();
+    }
+    // PRINT builds the chunk programs and dumps them without a device, so the
+    // bytes can be diffed against a known-good rung (tpc_launch --dump).
+    const char * print_env = getenv("GAUDI_S11_PRINT");
+    const bool   print_only = print_env != nullptr && print_env[0] != '\0' &&
+                              strcmp(print_env, "0") != 0;
+    if (!print_only) {
+        if (const char * fake = getenv("GGML_GAUDI_FAKE"); fake != nullptr && fake[0] != '\0') {
+            printf("[S11 SKIP] card-only probe (the stub has no TPC engine)\n");
+            return 0;
+        }
+    }
+
+    // ---- variant ----
+    std::vector<std::string> kinds = s11_split(getenv("GAUDI_S11_CHUNKS"), ',');
+    if (kinds.empty()) {
+        kinds = { "add", "add" };
+    }
+    std::vector<uint32_t> qids;
+    for (const std::string & t : s11_split(getenv("GAUDI_S11_QIDS"), ',')) {
+        qids.push_back((uint32_t) strtoul(t.c_str(), nullptr, 0));
+    }
+    if (qids.empty()) {
+        qids = { 20u, 24u };
+    }
+    if (qids.size() == 1) {
+        qids.resize(kinds.size(), qids[0]);
+    }
+    if (qids.size() != kinds.size()) {
+        printf("[S11 FAIL] %zu chunks but %zu qids\n", kinds.size(), qids.size());
+        return 1;
+    }
+    for (const std::string & k : kinds) {
+        if (k != "add" && k != "wait" && k != "chain") {
+            printf("[S11 FAIL] unknown chunk '%s' (add | wait | chain)\n", k.c_str());
+            return 1;
+        }
+    }
+    const char * so_env = getenv("GAUDI_S11_SO");
+    const std::string so_mode = (so_env != nullptr && so_env[0] != '\0') ? so_env : "slots";
+    if (so_mode != "slots" && so_mode != "shared" && so_mode != "none") {
+        printf("[S11 FAIL] bad GAUDI_S11_SO '%s'\n", so_mode.c_str());
+        return 1;
+    }
+    const char * reset_env = getenv("GAUDI_S11_RESET");
+    const bool   so_reset = reset_env == nullptr || reset_env[0] == '\0' || strcmp(reset_env, "0") != 0;
+    const uint32_t n      = gemv_env_u32("GAUDI_S11_N", 4096);
+    const uint32_t rounds = gemv_env_u32("GAUDI_S11_ROUNDS", 1);
+    const uint32_t sleep_ms = gemv_env_u32("GAUDI_S11_SLEEP", 50);
+    const int32_t  target = (int32_t) gemv_env_u32("GAUDI_S11_TARGET", 1);
+    // GAUDI_S11_SIGNAL=1 appends a QMAN LIN_DMA tail to every producer chunk
+    // (copying the `target` word = 1 into a mailbox word) and points a
+    // poll=other wait chunk at that mailbox. It tests the production form of
+    // S11's completion: the QMAN publishes the mailbox after the chunk's
+    // execute packet (engine barrier), so no extra TPC signal kernel is needed.
+    const bool signal_mailbox = gemv_env_u32("GAUDI_S11_SIGNAL", 0) != 0;
+
+    // ---- kernels ----
+    const bool has_wait = std::find(kinds.begin(), kinds.end(), "wait") != kinds.end();
+    char add_path[640], wait_path[640];
+    s11_kernel_path("GAUDI_S11_TEXT", "add_f32_gaudi2.o", add_path, sizeof(add_path));
+    s11_kernel_path("GAUDI_S11_WAIT_TEXT", "wait_so_gaudi2.o", wait_path, sizeof(wait_path));
+    tpc_elf              add_k, wait_k;
+    std::vector<uint8_t> add_elf, wait_elf;  // tpc_binary views into these
+    if (!s11_load_elf(add_path, add_elf, add_k)) {
+        return 1;
+    }
+    if (has_wait && !s11_load_elf(wait_path, wait_elf, wait_k)) {
+        return 1;
+    }
+
+    // ---- device ----
+    // PRINT uses the card's SRAM geometry without opening it, so the dump is
+    // identical to what a card run would build.
+    int      fd        = -1;
+    uint64_t sram      = 0x1000fffffd000000ull;
+    uint32_t sram_size = 0x3000000;
+    hlthunk_session s;
+    if (!print_only) {
+        fd = open_device_retry();
+        if (fd < 0) {
+            printf("[S11 FAIL] open\n");
+            return 1;
+        }
+        if (!s.attach(fd)) {
+            printf("[S11 FAIL] session attach\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+        setenv("GAUDI_SUBMIT", "legacy", 1);
+
+        hlthunk_hw_ip_info hw{};
+        if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
+            printf("[S11 FAIL] hw_ip\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+        sram      = hw.sram_base_address;
+        sram_size = hw.sram_size;
+    }
+
+    // ---- SRAM layout: [text][a][b][out*][target], CB at GAUDI_S11_CB_OFF ----
+    // The data offsets copy tpc_launch's working SRAM layout (a at 0x10000,
+    // b 0x20000, out 0x30000) so an address-class difference is the only
+    // variable left when the launch faults. GAUDI_S11_CB_OFF (hex) moves the
+    // CB slot; the launcher's area is sram+0x1000.
+    const uint64_t buf_bytes = (uint64_t) n * sizeof(float);
+    const uint64_t buf_slot  = (buf_bytes + 0xFFFF) & ~(uint64_t) 0xFFFF;
+    size_t         n_add     = 0;
+    for (const std::string & k : kinds) {
+        n_add += (k == "add" || k == "chain") ? 1 : 0;
+    }
+    uint64_t off = 0;
+    const uint64_t k_add_off = off;
+    off += 0x8000;
+    const uint64_t k_wait_off = off;
+    off += 0x8000;
+    const uint64_t a_off = off;
+    off += buf_slot;
+    const uint64_t b_off = off;
+    off += buf_slot;
+    std::vector<uint64_t> out_off(n_add);
+    for (size_t i = 0; i < n_add; i++) {
+        out_off[i] = off;
+        off += buf_slot;
+    }
+    // reserve four output slots so the CB can be placed at 0x40000
+    off = 0x30000 + 4 * buf_slot;
+    const uint64_t target_off = off;
+    off += 0x10000;
+    const uint64_t signal_off = off;  // GAUDI_S11_SIGNAL: QMAN-published word
+    off += 0x10000;
+    const uint64_t data_end = (off + 0xFFF) & ~(uint64_t) 0xFFF;
+    uint64_t       cb_off   = 0x1000;
+    if (const char * v = getenv("GAUDI_S11_CB_OFF"); v != nullptr && v[0] != '\0') {
+        cb_off = strtoull(v, nullptr, 0) & ~(uint64_t) 0x3F;
+    }
+    const uint64_t cb_slot = 0x2000;
+    off = std::max(data_end, cb_off + cb_slot * kinds.size());
+    if (off > sram_size || add_k.tpc_binary_size > 0x10000 ||
+        (has_wait && wait_k.tpc_binary_size > 0x10000)) {
+        printf("[S11 FAIL] layout needs 0x%llx of SRAM (have 0x%x)\n", (unsigned long long) off,
+               sram_size);
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t k_add_va = sram + k_add_off, k_wait_va = sram + k_wait_off;
+    const uint64_t a_va     = sram + a_off,     b_va       = sram + b_off;
+    const uint64_t target_va = sram + target_off;
+    printf("[S11 INFO] sram 0x%llx size 0x%x, %zu chunk(s), N=%u, so=%s reset=%d\n",
+           (unsigned long long) sram, sram_size, kinds.size(), n, so_mode.c_str(),
+           so_reset ? 1 : 0);
+
+    // ---- data ----
+    std::vector<float> a(n, 1.5f), b(n, 2.25f);
+    std::vector<int32_t> tgt(1, target);
+
+    // ---- sync objects, per chunk ----
+    // The 32-bit SM offset the TPC descriptor carries; the poll address the
+    // wait kernel needs is the full 64-bit form (SM window high word).
+    constexpr uint64_t SM_LOW = 0x1000007F00000000ull;
+    std::vector<uint32_t> so_addr(kinds.size(), 0);
+    {
+        uint32_t next_slot[4] = { 0, 0, 0, 0 };
+        for (size_t i = 0; i < kinds.size(); i++) {
+            const uint32_t dcore = gaudi2_qid_dcore(qids[i]);
+            if (so_mode == "none") {
+                so_addr[i] = 0;
+            } else if (so_mode == "shared") {
+                so_addr[i] = 0xFC1006D8u;
+            } else {
+                const uint32_t d = dcore < 4 ? dcore : 0;
+                so_addr[i] = gaudi_so_addr(d, next_slot[d]++);
+            }
+        }
+    }
+    const char * poll_env = getenv("GAUDI_S11_POLL");
+    const std::string poll_mode = (poll_env != nullptr && poll_env[0] != '\0') ? poll_env : "other";
+    uint64_t poll_full = 0;
+    {
+        int other = -1;
+        for (size_t i = 0; i < kinds.size(); i++) {
+            if (kinds[i] == "add") {
+                other = (int) i;
+                break;
+            }
+        }
+        if (poll_mode == "other") {
+            if (other < 0) {
+                printf("[S11 FAIL] poll=other needs an add chunk\n");
+                hlthunk_close(fd);
+                return 1;
+            }
+            if (signal_mailbox) {
+                poll_full = sram + signal_off;
+            } else if (so_mode == "none") {
+                printf("[S11 FAIL] poll=other needs an SO (so=none)\n");
+                hlthunk_close(fd);
+                return 1;
+            } else {
+                poll_full = SM_LOW | so_addr[other];
+            }
+        } else if (poll_mode == "self") {
+            poll_full = SM_LOW | so_addr[0];
+        } else {
+            poll_full = strtoull(poll_mode.c_str(), nullptr, 0);
+        }
+    }
+
+    // ---- chunk programs ----
+    std::vector<std::vector<uint8_t>> cb_images(kinds.size());
+    std::vector<uint32_t>             cb_sizes(kinds.size(), 0);
+    std::vector<float>                want;  // expected output per add/chain chunk
+    size_t                            out_i     = 0;
+    size_t                            last_out  = (size_t) -1;
+    for (size_t i = 0; i < kinds.size(); i++) {
+        tpc::desc d = {};
+        if (kinds[i] == "add" || kinds[i] == "chain") {
+            // "chain" consumes the previous add's output instead of `a`, so a
+            // consumer that ran before its producer produces 1.25 (-1 + 2.25)
+            // instead of 6.0 (3.75 + 2.25): the ordering is visible in the data.
+            const uint64_t src = kinds[i] == "chain" && last_out != (size_t) -1
+                                     ? sram + out_off[last_out]
+                                     : a_va;
+            d.tensors[0] = tpc::make_tensor_1d(src, n, 4);
+            d.tensors[1] = tpc::make_tensor_1d(b_va, n, 4);
+            d.tensors[2] = tpc::make_tensor_1d(sram + out_off[out_i], n, 4);
+            d.k.kernel_base_lo = (uint32_t) (k_add_va & 0xFFFFFFFFu);
+            d.k.kernel_base_hi = (uint32_t) (k_add_va >> 32);
+            d.k.tid[0][0]      = 0;
+            d.k.tid[0][1]      = (n + 63) / 64;
+            want.push_back(kinds[i] == "chain" ? 6.0f : 3.75f);
+            last_out = out_i;
+            out_i++;
+        } else {
+            d.tensors[0] = tpc::make_tensor_1d(poll_full, 1, 4);
+            d.tensors[1] = tpc::make_tensor_1d(target_va, 1, 4);
+            d.k.kernel_base_lo = (uint32_t) (k_wait_va & 0xFFFFFFFFu);
+            d.k.kernel_base_hi = (uint32_t) (k_wait_va >> 32);
+            d.k.tid[0][0]      = 0;
+            d.k.tid[0][1]      = 1;
+        }
+        d.so.message = so_mode == "none" ? 0u : 0x80000001u;
+        d.so.addr    = so_addr[i];
+        d.k.kernel_config = tpc::default_kernel_config(0);
+        d.k.kernel_id     = 0;
+
+        cb::builder prog;
+        if (so_reset && so_mode != "none") {
+            prog.msg_short_sob((uint16_t) (so_addr[i] & 0xFFFFu), 0, cb::sob_op::set,
+                               cb::barrier::none);
+        }
+        // GAUDI_S11_EB=1 puts the engine barrier on the execute packet (the
+        // launcher's form). Default off matches tpc_launch, which the card
+        // accepts (compose hands it GAUDI_TPC_EB="" and atoi("")==0).
+        const bool exec_eb = gemv_env_u32("GAUDI_S11_EB", 0) != 0;
+        tpc::build_program(prog, d, kinds[i] == "wait" ? k_wait_va : k_add_va, nullptr, 0, exec_eb);
+        if (signal_mailbox && kinds[i] != "wait") {
+            // QMAN-published completion: only runs after the execute packet
+            // retires, which (with the engine barrier) is after the TPC work.
+            prog.lin_dma(sram + target_off, sram + signal_off, 4, cb::barrier::none);
+        }
+        prog.align_to(64);
+        cb_images[i].assign(prog.bytes().begin(), prog.bytes().end());
+        cb_sizes[i] = (uint32_t) cb_images[i].size();
+        if (cb_sizes[i] > 0x2000) {
+            printf("[S11 FAIL] chunk %zu CB %u B overflows the 0x2000 slot\n", i, cb_sizes[i]);
+            hlthunk_close(fd);
+            return 1;
+        }
+        printf("[S11 INFO] chunk %zu %-4s qid %-3u dcore %u so 0x%08x cb %u B\n", i,
+               kinds[i].c_str(), qids[i], gaudi2_qid_dcore(qids[i]), so_addr[i], cb_sizes[i]);
+        if (print_only || g_dump) {
+            printf("%s", tpc::desc_dump(d, 3, kinds[i].c_str()).c_str());
+        }
+    }
+    if (has_wait) {
+        printf("[S11 INFO] wait polls 0x%llx for >= %d\n", (unsigned long long) poll_full, target);
+    }
+    if (g_dump) {
+        for (size_t i = 0; i < kinds.size(); i++) {
+            char tag[32];
+            snprintf(tag, sizeof(tag), "s11_cb%zu", i);
+            dump_cb(tag, cb_images[i].data(), cb_sizes[i]);
+        }
+    }
+    if (print_only) {
+        return 0;
+    }
+
+    // ---- stage ----
+    std::vector<float> zero(n, -1.0f);
+    bool ok = sram_write(fd, s, k_add_va, add_k.tpc_binary, add_k.tpc_binary_size, "k_add");
+    if (ok && has_wait) {
+        ok = sram_write(fd, s, k_wait_va, wait_k.tpc_binary, wait_k.tpc_binary_size, "k_wait");
+    }
+    if (ok) {
+        ok = sram_write(fd, s, a_va, a.data(), a.size() * sizeof(float), "a") &&
+             sram_write(fd, s, b_va, b.data(), b.size() * sizeof(float), "b");
+    }
+    if (ok && has_wait) {
+        ok = sram_write(fd, s, target_va, tgt.data(), sizeof(int32_t), "target");
+    }
+    if (ok && signal_mailbox) {
+        const int32_t zero32 = 0;
+        ok = sram_write(fd, s, sram + signal_off, &zero32, sizeof(zero32), "signal");
+        printf("[S11 INFO] QMAN signal word at 0x%llx\n", (unsigned long long) (sram + signal_off));
+    }
+    for (size_t i = 0; i < n_add && ok; i++) {
+        ok = sram_write(fd, s, sram + out_off[i], zero.data(), zero.size() * sizeof(float), "out");
+    }
+    for (size_t i = 0; i < kinds.size() && ok; i++) {
+        ok = sram_write(fd, s, sram + cb_off + (uint64_t) i * cb_slot, cb_images[i].data(),
+                        cb_sizes[i], "cb");
+    }
+    if (!ok) {
+        printf("[S11 FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const char * verify_env = getenv("GAUDI_S11_NO_VERIFY");
+    const bool   verify = verify_env == nullptr || verify_env[0] == '\0' ||
+                          strcmp(verify_env, "0") == 0;
+    // the CB is what the QMAN executes: a zeroed one yields a descriptor with
+    // kernel_base = 0 and the TPC dies in `tpc_illegal_instruction` / ECC at 0
+    if (verify) {
+        std::vector<uint8_t> back(add_k.tpc_binary_size, 0);
+        if (!sram_read(fd, s, k_add_va, back.data(), back.size()) ||
+            memcmp(back.data(), add_k.tpc_binary, back.size()) != 0) {
+            printf("[S11 FAIL] kernel .text at 0x%llx does not read back (%u B)\n",
+                   (unsigned long long) k_add_va, add_k.tpc_binary_size);
+            hlthunk_close(fd);
+            return 1;
+        }
+        printf("[S11 INFO] .text at 0x%llx reads back exact\n", (unsigned long long) k_add_va);
+        for (size_t i = 0; i < kinds.size(); i++) {
+            std::vector<uint8_t> cbk(cb_sizes[i], 0);
+            if (!sram_read(fd, s, sram + cb_off + (uint64_t) i * cb_slot, cbk.data(), cbk.size())) {
+                printf("[S11 FAIL] CB%zu readback\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+            if (memcmp(cbk.data(), cb_images[i].data(), cb_sizes[i]) != 0) {
+                printf("[S11 FAIL] CB%zu at 0x%llx does not read back (staged %u B)\n", i,
+                       (unsigned long long) (sram + cb_off + (uint64_t) i * cb_slot), cb_sizes[i]);
+                hlthunk_close(fd);
+                return 1;
+            }
+            printf("[S11 INFO] CB%zu at 0x%llx reads back exact\n", i,
+                   (unsigned long long) (sram + cb_off + (uint64_t) i * cb_slot));
+        }
+    }
+
+    // ---- one CS, N chunks ----
+    std::vector<hlthunk_session::cb_at> cbs;
+    for (size_t i = 0; i < kinds.size(); i++) {
+        cbs.push_back({ sram + cb_off + (uint64_t) i * cb_slot, cb_sizes[i], qids[i] });
+    }
+    bool     cs_ok = true;
+    uint32_t st    = 0;
+    double   ms    = 0.0;
+    // GAUDI_S11_SUBMIT=single sends a one-chunk CS through submit_at (the
+    // tpc_launch path) instead of submit_at_group, for A/B on the card.
+    const char * submit_env = getenv("GAUDI_S11_SUBMIT");
+    const bool   submit_single = submit_env != nullptr && submit_env[0] != '\0' &&
+                                 strcmp(submit_env, "group") != 0 && cbs.size() == 1;
+    for (uint32_t r = 0; r < rounds && cs_ok; r++) {
+        const auto t0  = std::chrono::steady_clock::now();
+        const uint64_t seq = submit_single
+                                 ? s.submit_at(cbs[0].cb_va, cbs[0].cb_size, cbs[0].qid)
+                                 : s.submit_at_group(cbs.data(), (uint32_t) cbs.size());
+        cs_ok = seq != 0 && s.wait(seq, g_timeout_us, &st);
+        const auto t1 = std::chrono::steady_clock::now();
+        ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        printf("[S11 INFO] round %u: seq %llu status %u %.1f ms\n", r, (unsigned long long) seq, st,
+               ms);
+    }
+    if (!cs_ok) {
+        printf("[S11 FAIL] CS did not complete (status %u) after %.1f ms\n", st, ms);
+        hlthunk_close(fd);
+        return 1;
+    }
+    usleep((useconds_t) sleep_ms * 1000);
+
+    // ---- readback ----
+    uint32_t bad = 0;
+    for (size_t i = 0; i < n_add; i++) {
+        std::vector<float> got(n, 0.0f);
+        if (!sram_read(fd, s, sram + out_off[i], got.data(), got.size() * sizeof(float))) {
+            printf("[S11 FAIL] readback out%zu\n", i);
+            hlthunk_close(fd);
+            return 1;
+        }
+        uint32_t miss = 0;
+        const float expect = i < want.size() ? want[i] : 3.75f;
+        for (uint32_t j = 0; j < n; j++) {
+            if (got[j] != expect) {
+                if (miss < 3) {
+                    printf("[S11 INFO] out%zu[%u] = %.6f (want %.2f)\n", i, j, got[j], expect);
+                }
+                miss++;
+            }
+        }
+        printf("[S11 %s] out%zu: %u mismatches\n", miss == 0 ? "PASS" : "FAIL", i, miss);
+        bad += miss;
+    }
+    char variant[128];
+    snprintf(variant, sizeof(variant), "%zu chunk(s) so=%s reset=%d", kinds.size(), so_mode.c_str(),
+             so_reset ? 1 : 0);
+    printf("[S11 RESULT] %s: %.1f ms last CS, status %u, %u mismatches\n",
+           bad == 0 ? "PASS" : "FAIL", ms, st, bad);
+    printf("[S11 VARIANT] %s\n", variant);
+    hlthunk_close(fd);
+    return bad == 0 ? 0 : 1;
 }
 
 int rung_gemv_probe() {
@@ -4797,7 +5340,7 @@ int rung_host_map() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -4862,6 +5405,8 @@ int main(int argc, char ** argv) {
         rc = rung_sram_cb();
     } else if (rung == "tpc_launch") {
         rc = rung_tpc_launch();
+    } else if (rung == "s11_order") {
+        rc = rung_s11_order();
     } else if (rung == "gemv_probe") {
         rc = rung_gemv_probe();
     } else if (rung == "gemv_perf") {
