@@ -9,15 +9,16 @@ Raw command-submission backend for Habana Gaudi 2: mainline-style KMD + `libhlth
 **Status (2026-10-28):** H0–H3 done; **H4 op work is green on the card without
 any FW bring-up.** The compute path is the direct-CS route: a `Gaudi2TpcDesc`
 per TPC, built into an SRAM command buffer, submitted on the TPC queue — no
-scal, no scheduler, no sync-manager init. `test-backend-ops -o ADD` is 12/12 and
-`-o MUL_MAT` is **275/275** on a Gaudi2 (f32, f16, bf16, Q8_0, Q4_0 and MXFP4
-weights, decode *and* batched prefill).
+scal, no scheduler, no sync-manager init. On a Gaudi2 the claimed ops pass
+**331/331** `test-backend-ops` cases: MUL_MAT (f32, f16, bf16, Q8_0, Q4_0 and
+MXFP4 weights, decode *and* batched prefill), ADD, MUL, RMS_NORM and SWIGLU.
 
 A Llama-3.2-1B Q8_0 model runs end to end with the weights placed on the device
-automatically (**no `-ot`**): pp32 **298.2 t/s** (CPU 314.9) and tg16
-**12.87 t/s** (CPU 39.7, and 9.00 before batched prefill). `-nkvo 1` is still
-required — `SET_ROWS`/`GET_ROWS` are unclaimed, so the KV cache must stay on the
-host.
+automatically (**no `-ot`**): pp32 **820.3 t/s** (CPU 314.9) and tg16
+**31.77 t/s** (CPU 39.7). The decode graph's backend switches dropped 164 -> 68
+once the norm pair and SwiGLU were claimed. `-nkvo 1` is still required — the
+attention tower (`SET_ROWS`, `ROPE`, `FLASH_ATTN`, the attention matmuls) is
+unclaimed and needs the KV cache on the host.
 
 The FW-bring-up half (**H4 M1–M4**) is still open and *not needed for compute*:
 the driver loads no ARC FW, so every scal/FW transport (`GAUDI_SUBMIT=sched |
@@ -62,6 +63,9 @@ on the CPU backend and the scheduler inserts the boundary copy.
 | Op | Claim | Types | Notes |
 | --- | --- | --- | --- |
 | `ADD` | same-shape, contiguous | f32 | flat 1-D index space, one work item per 64 lanes |
+| `MUL` | same-shape, or a rank-1 `{ne0}` weight broadcast over rows | f32 | one work item per row, K is the 64-lane loop; the broadcast form is the model-norm weight |
+| `RMS_NORM` | contiguous, same shape in/out | f32 | per-row sum of squares (`v_f32_reduce_add`), `v_f32_shuffle_b(.., 0x80, ..)` broadcast, `v_rsqrt_f32`; eps is a launcher-cached 4-byte device scalar |
+| `SWIGLU` | `ggml_swiglu_split` (two sources, not swapped) | f32 | `silu(gate) * up` — one op for the FFN's gate/up -> down, which also removes the gate/up panel copy per layer |
 | `MUL_MAT` | **GEMV + batched GEMV** — one output row per weight row, activation dim1 = batch tokens; contiguous; no broadcast/repeat dims | f32, Q8_0, Q4_0, MXFP4 → f32 for any n; f16/bf16 decode-only (n = 1) | f16/bf16 upconvert exactly and reuse the f32 MAC; Q8_0/Q4_0/MXFP4 take the int8 MAC over an N-fastest repack (K % 32 == 0, pads rows to 256). MXFP4 decodes its E2M1 nibbles through a 16-entry `shuffle.i8` LUT and carries an f32 E8M0 scale plane (catalogue K18/K19). n > 1 is index-space dim1 — one launch covers the prompt, which also makes the loader's 512-token weight probe pass (catalogue K16) |
 
 One-time repack memory: quantized weights materialise an N-padded copy on first
@@ -188,11 +192,12 @@ cache has to stay on the host. Weights now land on the device from plain
 claimed (before K16 it silently left every weight on the CPU, and `-ot` was
 needed to force placement).
 
-Measured on a Gaudi2 (one process, `-r 2`): pp32 **298.2 t/s** and tg16
-**12.87 t/s** versus CPU 314.9 / 39.7 — prefill is within 5 % of the CPU,
-decode is still split-bound (~7 synchronous GEMV launches per layer plus the
-unclaimed ops around them). Closing the remaining decode gap is the D7
-elementwise claims + S11/S12 launch work in `protential-optimization.md`.
+Measured on a Gaudi2 (one process, `-r 2`): pp32 **820.3 t/s** and tg16
+**31.77 t/s** versus CPU 314.9 / 39.7 — prefill is 2.6x the CPU and decode is
+at ~80 %. Decode is still split-bound: the remaining 68 backend switches per
+graph are the attention tower (`SET_ROWS`, `ROPE`, `FLASH_ATTN`, the attention
+matmuls), which needs the KV cache to become device-readable. See D7/S11-S14 in
+`protential-optimization.md`.
 
 Measured op-level: at K=14336/N=16384, Q8_0 GEMV is 1180 µs against f32's
 2879 µs (2.44x); the perf suite's m=4096/k=14336 case reports f32 710 µs

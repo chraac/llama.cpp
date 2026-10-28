@@ -729,10 +729,11 @@ struct ggml_backend_gaudi_device_impl {
             return true;
         }
 
-        // Claimed ops: ADD (contiguous f32, same shape) and MUL_MAT in the
-        // GEMV form (f32/f16/bf16/Q8_0/Q4_0 weights, f32 activation) — decode
-        // (one column) or batched prefill (dim1 = tokens, K16). The mock
-        // launcher CPU-computes both under the stub
+        // Claimed ops: ADD (contiguous f32, same shape), MUL_MAT in the GEMV
+        // form (f32/f16/bf16/Q8_0/Q4_0/MXFP4 weights, f32 activation) —
+        // decode (one column) or batched prefill (dim1 = tokens, K16) — and
+        // the D7 decode-critical elementwise pair MUL + RMS_NORM. The mock
+        // launcher CPU-computes all of them under the stub
         // (GGML_GAUDI_STUB_COMPUTE=1); everything else stays on other backends
         // until its kernel lands.
         if (op->op == GGML_OP_MUL_MAT) {
@@ -781,6 +782,74 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             return ggml_is_contiguous(op) && ggml_is_contiguous(w) && ggml_is_contiguous(x);
+        }
+
+        // D7: elementwise multiply. Claimed for f32, contiguous, and either
+        // the same shape on both sides (SWIGLU) or a rank-1 {ne0} weight that
+        // broadcasts over rows (the model-norm weight). Other broadcast forms
+        // (ne1/ne2/ne3) stay on the CPU.
+        if (op->op == GGML_OP_MUL) {
+            const struct ggml_tensor * a = op->src[0];
+            const struct ggml_tensor * b = op->src[1];
+            if (a == nullptr || b == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (ggml_nelements(op) != ggml_nelements(a)) {
+                return false;
+            }
+            const bool same = b->ne[0] == a->ne[0] && b->ne[1] == a->ne[1] && b->ne[2] == a->ne[2] &&
+                              b->ne[3] == a->ne[3];
+            const bool bcast = b->ne[0] == a->ne[0] && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
+            if (!same && !bcast) {
+                return false;
+            }
+            return ggml_is_contiguous(op) && ggml_is_contiguous(a) && ggml_is_contiguous(b);
+        }
+
+        // D7: fused SwiGLU (ggml_swiglu_split: a = gate, b = up). Only the
+        // two-source, non-swapped form is claimed; the stacked (src1 == null)
+        // and swapped variants stay on the CPU.
+        if (op->op == GGML_OP_GLU) {
+            const struct ggml_tensor * a = op->src[0];
+            const struct ggml_tensor * b = op->src[1];
+            // only ggml_swiglu_split: two sources, not swapped, f32
+            if (a == nullptr || b == nullptr || ggml_get_glu_op(op) != GGML_GLU_OP_SWIGLU) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
+                return false;
+            }
+            int32_t swapped = 0;
+            memcpy(&swapped, op->op_params + 4, sizeof(swapped));
+            if (swapped != 0) {
+                return false;
+            }
+            if (a->ne[0] != op->ne[0] || b->ne[0] != op->ne[0] || a->ne[1] != op->ne[1] ||
+                b->ne[1] != op->ne[1] || a->ne[2] != op->ne[2] || b->ne[2] != op->ne[2] ||
+                a->ne[3] != op->ne[3] || b->ne[3] != op->ne[3]) {
+                return false;
+            }
+            return ggml_is_contiguous(op) && ggml_is_contiguous(a) && ggml_is_contiguous(b);
+        }
+
+        // D7: RMS norm, f32, contiguous, same shape in/out. The eps scalar is
+        // uploaded by the dispatch (op_params -> a cached device word).
+        if (op->op == GGML_OP_RMS_NORM) {
+            const struct ggml_tensor * a = op->src[0];
+            if (a == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (op->ne[0] != a->ne[0] || op->ne[1] != a->ne[1] || op->ne[2] != a->ne[2] ||
+                op->ne[3] != a->ne[3]) {
+                return false;
+            }
+            return ggml_is_contiguous(op) && ggml_is_contiguous(a);
         }
 
         if (op->op != GGML_OP_ADD) {

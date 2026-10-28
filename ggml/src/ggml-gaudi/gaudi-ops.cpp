@@ -455,6 +455,32 @@ uint64_t mxfp4_lut_ensure(int fd) {
     return a.va;
 }
 
+// 4-byte immutable scalars keyed by value (eps is the only user today, with
+// one or two distinct values per model). Uploaded into the same arena as the
+// repacks so it costs one 256-byte slot, not a driver allocation.
+uint64_t scalar_f32_ensure(int fd, float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    static std::map<int, std::map<uint32_t, uint64_t>> g_scalars;
+
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    auto & per_fd = g_scalars[fd];
+    if (auto it = per_fd.find(bits); it != per_fd.end()) {
+        return it->second;
+    }
+    repack_alloc a = repack_alloc_device(fd, sizeof(float));
+    if (a.va == 0) {
+        return 0;
+    }
+    if (!ggml::gaudi::gaudi_session_for_fd(fd).copy_h2d(a.va, &v, sizeof(v))) {
+        GGML_LOG_ERROR("ggml-gaudi: scalar upload failed\n");
+        return 0;
+    }
+    per_fd[bits] = a.va;
+    return a.va;
+}
+
 }  // namespace
 
 namespace ggml::gaudi {
@@ -479,6 +505,10 @@ bool gaudi_mxfp4_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, ui
 
 uint64_t gaudi_mxfp4_lut(int fd) {
     return mxfp4_lut_ensure(fd);
+}
+
+uint64_t gaudi_scalar_f32(int fd, float v) {
+    return scalar_f32_ensure(fd, v);
 }
 }  // namespace ggml::gaudi
 
@@ -621,6 +651,84 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
 
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_MUL:
+            {
+                // D7: a * b, same shape (SWIGLU's silu(gate) * up) or b a
+                // rank-1 {K} weight broadcast over rows (the model-norm
+                // weight). Rows flatten to one work item each; K is the
+                // kernel's 64-lane loop. Descriptors stay {K, rows} so the
+                // kernel's {k, row} coordinates are plain k + row*K.
+                const ggml_tensor * a = dst->src[0];
+                const ggml_tensor * b = dst->src[1];
+                if (a == nullptr || b == nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                const uint32_t k    = (uint32_t) a->ne[0];
+                const uint32_t rows = (uint32_t) ggml_nrows(a);
+                const bool     bc   = b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = "ggml_mul_f32";
+                d.index_space[0] = rows;
+                d.tensors[0]     = { (uint64_t) a->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[1]     = { (uint64_t) b->data, { k, bc ? 0u : rows, 0, 0, 0 }, 4, {} };
+                d.tensors[2]     = { (uint64_t) dst->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.n_inputs       = 2;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_GLU:
+            {
+                // D7: ggml_swiglu_split -> silu(gate) * up in one launch. The
+                // FFN is [gate/up MUL_MATs] -> SWIGLU -> [down MUL_MAT], so
+                // claiming it merges two device segments and removes the
+                // gate/up panel copy per layer.
+                const ggml_tensor * a = dst->src[0];
+                const ggml_tensor * b = dst->src[1];
+                if (a == nullptr || b == nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                const uint32_t k    = (uint32_t) dst->ne[0];
+                const uint32_t rows = (uint32_t) ggml_nrows(dst);
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = "ggml_swiglu_f32";
+                d.index_space[0] = rows;
+                d.tensors[0]     = { (uint64_t) a->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[1]     = { (uint64_t) b->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[2]     = { (uint64_t) dst->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.n_inputs       = 2;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_RMS_NORM:
+            {
+                // D7: one work point per row. eps lives in op_params and TPC
+                // kernels only see tensors, so it is uploaded once per value
+                // into the fd's repack arena (ggml-gaudi scalar cache).
+                const ggml_tensor * a = dst->src[0];
+                if (a == nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                float eps = 0.0f;
+                memcpy(&eps, dst->op_params, sizeof(eps));
+                const uint64_t eps_va = ggml::gaudi::gaudi_scalar_f32(l.device_fd(), eps);
+                if (eps_va == 0) {
+                    return false;
+                }
+                const uint32_t k    = (uint32_t) a->ne[0];
+                const uint32_t rows = (uint32_t) ggml_nrows(a);
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = "ggml_rms_norm_f32";
+                d.index_space[0] = rows;
+                d.tensors[0]     = { (uint64_t) a->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.tensors[1]     = { eps_va, { 1, 0, 0, 0, 0 }, 4, {} };
+                d.tensors[2]     = { (uint64_t) dst->data, { k, rows, 0, 0, 0 }, 4, {} };
+                d.n_inputs       = 2;
+                d.n_outputs      = 1;
                 return l.launch(d) == 0;
             }
         case GGML_OP_MUL_MAT:

@@ -35,4 +35,11 @@ extern unsigned char _binary___gemv_q8_0_lanes_gaudi2_o_end[];
 // K19: MXFP4 GEMV (E2M1 LUT gather)
 extern unsigned char _binary___gemv_mxfp4_lanes_gaudi2_o_start[];
 extern unsigned char _binary___gemv_mxfp4_lanes_gaudi2_o_end[];
+// D7: elementwise MUL + RMS_NORM (f32)
+extern unsigned char _binary___mul_f32_gaudi2_o_start[];
+extern unsigned char _binary___mul_f32_gaudi2_o_end[];
+extern unsigned char _binary___rms_norm_f32_gaudi2_o_start[];
+extern unsigned char _binary___rms_norm_f32_gaudi2_o_end[];
+extern unsigned char _binary___swiglu_f32_gaudi2_o_start[];
+extern unsigned char _binary___swiglu_f32_gaudi2_o_end[];
 }

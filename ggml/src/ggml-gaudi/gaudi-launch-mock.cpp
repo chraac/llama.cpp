@@ -414,6 +414,94 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // D7: elementwise multiply over {K, rows} planes; b is {K} (broadcast) or
+    // {K, rows}. Descriptors are {K, rows} so the layout is plain row-major.
+    int compute_mul_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_mul_f32: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & a = d.tensors[0];
+        const gaudi_tensor_view & b = d.tensors[1];
+        const gaudi_tensor_view & o = d.tensors[2];
+        if (a.element_size != 4 || b.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_mul_f32: non-f32 operand%c", 10);
+            return -1;
+        }
+        const uint32_t k    = o.dims[0];
+        const uint32_t rows = o.dims[1] == 0 ? 1u : o.dims[1];
+        const bool     bc   = b.dims[1] == 0;
+
+        const float * pa = (const float *) a.device_addr;
+        const float * pb = (const float *) b.device_addr;
+        float *       po = (float *) o.device_addr;
+        for (uint32_t row = 0; row < rows; row++) {
+            for (uint32_t i = 0; i < k; i++) {
+                po[(size_t) row * k + i] = pa[(size_t) row * k + i] * pb[bc ? i : (size_t) row * k + i];
+            }
+        }
+        return 0;
+    }
+
+    // D7: RMS norm reference — the CPU contract: mean of squares over the row,
+    // then x * 1/sqrt(mean + eps).
+    int compute_rms_norm_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_rms_norm_f32: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x   = d.tensors[0];
+        const gaudi_tensor_view & eps = d.tensors[1];
+        const gaudi_tensor_view & o   = d.tensors[2];
+        if (x.element_size != 4 || eps.element_size != 4 || o.element_size != 4 || eps.dims[0] != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_rms_norm_f32: wrong operand widths%c", 10);
+            return -1;
+        }
+        const uint32_t k    = o.dims[0];
+        const uint32_t rows = o.dims[1] == 0 ? 1u : o.dims[1];
+        const float    e    = ((const float *) eps.device_addr)[0];
+
+        const float * px = (const float *) x.device_addr;
+        float *       po = (float *) o.device_addr;
+        for (uint32_t row = 0; row < rows; row++) {
+            double sum = 0.0;
+            for (uint32_t i = 0; i < k; i++) {
+                const double v = px[(size_t) row * k + i];
+                sum += v * v;
+            }
+            const float scale = (float) (1.0 / std::sqrt(sum / (double) k + (double) e));
+            for (uint32_t i = 0; i < k; i++) {
+                po[(size_t) row * k + i] = px[(size_t) row * k + i] * scale;
+            }
+        }
+        return 0;
+    }
+
+    // D7: fused SwiGLU reference: out = silu(a) * b
+    int compute_swiglu_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_swiglu_f32: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & a = d.tensors[0];
+        const gaudi_tensor_view & b = d.tensors[1];
+        const gaudi_tensor_view & o = d.tensors[2];
+        if (a.element_size != 4 || b.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_swiglu_f32: non-f32 operand%c", 10);
+            return -1;
+        }
+        const uint32_t k    = o.dims[0];
+        const uint32_t rows = o.dims[1] == 0 ? 1u : o.dims[1];
+        const float *  pa   = (const float *) a.device_addr;
+        const float *  pb   = (const float *) b.device_addr;
+        float *        po   = (float *) o.device_addr;
+        for (size_t i = 0; i < (size_t) k * rows; i++) {
+            const float g = pa[i];
+            po[i] = (g / (1.0f + expf(-g))) * pb[i];
+        }
+        return 0;
+    }
+
     int launch(const gaudi_launch_desc & d) override {
         records_.push_back(d);
 
@@ -447,6 +535,18 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_gemv_mxfp4_lanes") == 0) {
             return compute_gemv_mxfp4(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_mul_f32") == 0) {
+            return compute_mul_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_rms_norm_f32") == 0) {
+            return compute_rms_norm_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_swiglu_f32") == 0) {
+            return compute_swiglu_f32(d);
         }
 
         // block-GEMV variants (H4 Phase 2): same CPU math — the blocking is

@@ -43,7 +43,13 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_GEMV_Q8_0 = 9,
     // K19: MXFP4 GEMV (E2M1 nibbles gathered through a 256-byte LUT, E8M0 scale)
     GGML_GAUDI2_KERNEL_GEMV_MXFP4 = 10,
-    GGML_GAUDI2_KERNEL_COUNT      = 11,
+    // D7: f32 elementwise multiply (same-shape or row-broadcast)
+    GGML_GAUDI2_KERNEL_MUL_F32      = 11,
+    // D7: f32 RMS norm (LUT reduce + shuffle broadcast + special-function rsqrt)
+    GGML_GAUDI2_KERNEL_RMS_NORM_F32 = 12,
+    // D7: fused SwiGLU (silu(gate) * up), one op for the FFN's gate/up -> down
+    GGML_GAUDI2_KERNEL_SWIGLU_F32 = 13,
+    GGML_GAUDI2_KERNEL_COUNT      = 14,
 };
 
 }  // namespace ggml::gaudi::glue

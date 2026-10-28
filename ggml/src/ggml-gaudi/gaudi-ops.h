@@ -87,4 +87,9 @@ uint64_t gaudi_mxfp4_lut(int fd);
 // plane, dst_d is the usual N_pad x K/32 plane but f32.
 void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                        float * dst_d);
+
+// a 4-byte immutable scalar on the device (RMS_NORM's eps): uploaded once per
+// distinct bit pattern and cached in the fd's arena, because TPC kernels only
+// see tensors and the launcher has no scalar-parameter form.
+uint64_t gaudi_scalar_f32(int fd, float v);
 }  // namespace ggml::gaudi
