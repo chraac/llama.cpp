@@ -50,6 +50,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <string>
 
 #include <unistd.h>
 
@@ -102,6 +103,22 @@ class hlthunk_launcher final : public launcher {
         // S11: one CS per graph pass. Needs the legacy group submit and the
         // ordering chunks, so it supersedes the S8 pipeline knob.
         batch_ = env_on("GGML_GAUDI_BATCH");
+        // measurement knobs (see h4-next-plan §2, S11 open bug):
+        //  _FLUSH_EACH   submit+wait after every op, so a pass holds one op.
+        //                Splits "the intra-pass chunk form is wrong" from "the
+        //                intra-pass ordering is wrong": everything else (image,
+        //                publish, SO reset, group submit) stays identical.
+        //  _OP_DELAY     QMAN delay cycles before each non-first op's chunks,
+        //                i.e. a gap *between* ops inside the pass (the pass-end
+        //                delay knob cannot test producer->consumer visibility).
+        batch_flush_each_ = env_on("GGML_GAUDI_BATCH_FLUSH_EACH");
+        if (const char * v = getenv("GGML_GAUDI_BATCH_OP_DELAY"); v != nullptr && v[0] != '\0') {
+            batch_op_delay_ = (uint32_t) strtoul(v, nullptr, 0);
+        }
+        if (batch_) {
+            GGML_LOG_INFO("ggml-gaudi: batch: flush_each %d op_delay %u cycles\n",
+                          (int) batch_flush_each_, batch_op_delay_);
+        }
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher ready (copy qid %u, launch qid %u)\n", session_->copy_qid(),
                       session_->launch_qid());
     }
@@ -249,6 +266,11 @@ class hlthunk_launcher final : public launcher {
 
         // ---- S11 batch: this op becomes chunks of the pass, not a CS ----
         if (batch_ && !ensure_batch()) {
+            return -1;
+        }
+        // diagnostic: one op per pass (everything else about the chunk form,
+        // the publish and the group submit is unchanged)
+        if (batch_ && batch_flush_each_ && batch_ops_ > 0 && batch_flush() != 0) {
             return -1;
         }
         if (batch_ && batch_ops_ >= batch_max_ops && batch_flush() != 0) {
@@ -400,14 +422,20 @@ class hlthunk_launcher final : public launcher {
                     prog.msg_short_sob((uint16_t) (pd.so.addr & 0xFFFFu), 0, cb::sob_op::set,
                                        cb::barrier::none);
                 }
+                // diagnostic: a QMAN delay on this queue before the op runs.
+                // MEASURED DEAD END (2026-10-28): the packet is emitted but the
+                // pass time does not move (prompt t/s unchanged at 20k and 200k
+                // cycles), so the QMAN `wait` does not actually delay. Kept only
+                // so nobody re-derives it; do not use it as an inter-op gap.
+                if (batch_ && batch_op > 0 && batch_op_delay_ != 0) {
+                    prog.wait(batch_op_delay_, 0, 0, cb::barrier::none);
+                }
                 tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
                                    /*exec_eng_barrier*/ true);
-                if (batch_) {
-                    // publish this partition's completion to device memory; the
-                    // execute's engine barrier holds the QMAN until the TPC is
-                    // done, so the write lands after the work
-                    // slot index = pushed-partition count (a skipped partition
-                    // would otherwise leave a hole the consumer never polls)
+                if (batch_ && !batch_pub_tpc_) {
+                    // QMAN publish (the pre-2026-10-28 form): a msg_long packet
+                    // after the execute. Kept for A/B only — a queue is FIFO for
+                    // dispatch, not for the *write*: see batch_push_publish().
                     prog.msg_long(slot_base + (uint64_t) built * sizeof(int32_t), 1, cb::barrier::none);
                 }
                 prog.align_to(64);
@@ -420,6 +448,15 @@ class hlthunk_launcher final : public launcher {
                 if (batch_) {
                     const std::vector<uint8_t> bytes(prog.bytes().begin(), prog.bytes().end());
                     if (!batch_push(bytes, qid)) {
+                        return -1;
+                    }
+                    // the completion word this partition announces. It has to
+                    // come from a chunk the TPC cannot start early, because a
+                    // QMAN msg_long tail is NOT ordered after the work (batch
+                    // passes were incoherent with every ordering knob on, and
+                    // coherent with one op per pass — batch_push_publish()).
+                    if (batch_pub_tpc_ &&
+                        !batch_push_publish(qid, dcore, slot_base + (uint64_t) built * sizeof(int32_t))) {
                         return -1;
                     }
                     built++;
@@ -436,9 +473,14 @@ class hlthunk_launcher final : public launcher {
                 return -1;
             }
             if (env_on("GGML_GAUDI_BATCH_TRACE")) {
-                GGML_LOG_INFO("ggml-gaudi: batch op %u: %s parts %u deps %zu slots 0x%llx\n",
-                              batch_op, d.kernel_name, built, deps.size(),
-                              (unsigned long long) slot_base);
+                std::string dl;
+                for (uint32_t dep : deps) {
+                    dl += ' ';
+                    dl += std::to_string(dep);
+                }
+                GGML_LOG_INFO("ggml-gaudi: batch op %u: %s parts %u in %u out %u deps %s slots 0x%llx\n",
+                              batch_op, d.kernel_name, built, d.n_inputs, d.n_outputs,
+                              dl.empty() ? "none" : dl.c_str(), (unsigned long long) slot_base);
             }
             batch_op_recs_.push_back({ built, slot_base });
             // record what this op wrote; GGML_GAUDI_BATCH_WAR=1 also records
@@ -585,7 +627,15 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: scratch: %zu B alloc/map failed\n", bytes);
             return 0;
         }
-        scratch_[bytes] = scratch_alloc{ handle, va };
+        // keyed by `key`, not `bytes`: storing under the plain size made every
+        // epoch miss (key != bytes), so the knob allocated a fresh buffer per
+        // scratch call and leaked it — that is what produced the
+        // "alloc/map failed" the first experiment blamed on the CS.
+        scratch_[key] = scratch_alloc{ handle, va };
+        if (per_op_scratch && env_on("GGML_GAUDI_BATCH_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: scratch %zu B -> epoch %llu va 0x%llx\n", bytes,
+                          (unsigned long long) (scratch_epoch_ % 16), (unsigned long long) va);
+        }
         return va;
     }
 
@@ -607,6 +657,10 @@ class hlthunk_launcher final : public launcher {
     // card-proven with `gaudi-bringup s11_order`.
     bool     batch_           = false;
     bool     batch_ready_     = false;
+    bool     batch_flush_each_ = false;  // GGML_GAUDI_BATCH_FLUSH_EACH (diagnostic)
+    uint32_t batch_op_delay_  = 0;       // GGML_GAUDI_BATCH_OP_DELAY cycles (diagnostic)
+    uint32_t batch_max_cb_    = 0;       // largest chunk CB pushed in this pass
+    bool     batch_pub_tpc_   = true;    // publish from a TPC chunk (GGML_GAUDI_BATCH_PUB=msg for the old form)
     uint64_t batch_sram_va_   = 0;      // SRAM base of the pass image
     uint32_t batch_sram_used_ = 0;      // bytes used in this pass
     uint32_t batch_ops_       = 0;      // ops enqueued in this pass
@@ -619,6 +673,7 @@ class hlthunk_launcher final : public launcher {
     uint64_t one_va_          = 0;      // device word holding 1 (wait target)
     uint64_t one_handle_      = 0;
     const loaded_kernel * wait_kernel_ = nullptr;
+    const loaded_kernel * signal_kernel_ = nullptr;  // TPC-side completion publish
     std::vector<hlthunk_session::cb_at> batch_chunks_;
     hlthunk_session::staging_buffer     batch_stage_{};
     hlthunk_session::staging_buffer     zero_buf_{};   // persistent zero page
@@ -674,6 +729,19 @@ class hlthunk_launcher final : public launcher {
         if (wait_kernel_ == nullptr) {
             GGML_LOG_ERROR("ggml-gaudi: batch: wait_so kernel missing\n");
             return false;
+        }
+        // the producer-side publish; GGML_GAUDI_BATCH_PUB=msg keeps the old
+        // QMAN msg_long form for A/B (see batch_push_publish)
+        if (const char * v = getenv("GGML_GAUDI_BATCH_PUB"); v != nullptr && v[0] != '\0' &&
+            strcmp(v, "msg") == 0) {
+            batch_pub_tpc_ = false;
+        }
+        if (batch_pub_tpc_) {
+            signal_kernel_ = kernels_->get("signal");
+            if (signal_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: signal kernel missing, falling back to msg_long\n");
+                batch_pub_tpc_ = false;
+            }
         }
         if (const char * v = getenv("GGML_GAUDI_BATCH_RING"); v != nullptr && v[0] != '\0') {
             const unsigned long n = strtoul(v, nullptr, 0);
@@ -742,12 +810,48 @@ class hlthunk_launcher final : public launcher {
         memcpy(dst, cb.data(), cb.size());
         batch_chunks_.push_back({ batch_sram_va_ + batch_sram_used_, (uint32_t) cb.size(), qid });
         batch_sram_used_ += 0x1000;
+        if ((uint32_t) cb.size() > batch_max_cb_) {
+            batch_max_cb_ = (uint32_t) cb.size();
+        }
         return true;
     }
 
+    // the producer-side completion publish: a TPC chunk on the producer's own
+    // queue that sets one mailbox word. A TPC runs its queue's chunks one at a
+    // time, so this chunk cannot start before the producer kernel on the same
+    // queue has retired — which is exactly the guarantee a QMAN `msg_long`
+    // packet appended to the producer's CB does not provide (the card showed a
+    // multi-op pass incoherent with that publish and coherent with one op per
+    // pass, independent of every ordering knob). The kernel also flushes its
+    // data cache, so the store that announces the data cannot pass it.
+    bool batch_push_publish(uint32_t qid, uint32_t dcore, uint64_t word_va) {
+        if (signal_kernel_ == nullptr) {
+            return false;
+        }
+        tpc::desc sd   = {};
+        sd.tensors[0]  = tpc::make_tensor_1d(word_va, 1, 4);
+        sd.tensors[1]  = tpc::make_tensor_1d(one_va_, 1, 4);  // unused, keeps the shape
+        sd.so.message  = 0x80000001u;
+        sd.so.addr     = gaudi_so_addr(dcore, batch_so_next_[dcore < 4 ? dcore : 0]++);
+        sd.k.kernel_base_lo = (uint32_t) (signal_kernel_->device_addr & 0xFFFFFFFFu);
+        sd.k.kernel_base_hi = (uint32_t) (signal_kernel_->device_addr >> 32);
+        sd.k.tid[0][1]      = 1;
+        sd.k.kernel_config  = tpc::default_kernel_config(0);
+        cb::builder b;
+        b.msg_short_sob((uint16_t) (sd.so.addr & 0xFFFFu), 0, cb::sob_op::set, cb::barrier::none);
+        tpc::build_program(b, sd, signal_kernel_->device_addr, nullptr, /*pulses*/ 0,
+                           /*exec_eng_barrier*/ true);
+        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: publish chunk qid %u word 0x%llx\n", qid,
+                          (unsigned long long) word_va);
+        }
+        b.align_to(64);
+        const std::vector<uint8_t> bytes(b.bytes().begin(), b.bytes().end());
+        return batch_push(bytes, qid);
+    }
+
     // the consumer-side ordering chunk: spin on one dependency op's words
-    bool batch_push_wait(uint32_t qid, uint32_t dcore, uint32_t dep_op) {
-        if (dep_op >= batch_op_recs_.size() || wait_kernel_ == nullptr) {
+    bool batch_push_wait(uint32_t qid, uint32_t dcore, uint32_t dep_op) {        if (dep_op >= batch_op_recs_.size() || wait_kernel_ == nullptr) {
             return true;
         }
         const batch_op_rec & rec = batch_op_recs_[dep_op];
@@ -806,8 +910,8 @@ class hlthunk_launcher final : public launcher {
         const uint64_t seq = session_->submit_at_group(batch_chunks_.data(),
                                                        (uint32_t) batch_chunks_.size());
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
-            GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks, %u KiB image\n", batch_ops_,
-                          batch_chunks_.size(), batch_sram_used_ / 1024);
+            GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks, %u KiB image, max CB %u B\n",
+                          batch_ops_, batch_chunks_.size(), batch_sram_used_ / 1024, batch_max_cb_);
         }
         // The words this pass published are consumed by this pass's waits, and
         // the slot is only reused after batch_ring more passes. Clearing every
@@ -842,6 +946,7 @@ class hlthunk_launcher final : public launcher {
         batch_chunks_.clear();
         batch_sram_used_ = 0;
         batch_ops_       = 0;
+        batch_max_cb_    = 0;
         batch_prev_parts_ = 0;
         batch_prev_slots_ = 0;
         batch_op_recs_.clear();
