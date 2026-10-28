@@ -243,3 +243,65 @@ TEST(GaudiQ4Repack, TwoBlocksTwoKBlocks) { check_repack_q4(64, 512); }
 TEST(GaudiQ4Repack, DecodeShape) { check_repack_q4(1024, 4096); }
 TEST(GaudiQ4Repack, PaddedTail) { check_repack_q4(64, 300); }
 TEST(GaudiQ4Repack, SingleRow) { check_repack_q4(32, 1); }
+
+// ---- MXFP4 (K19) ----------------------------------------------------------
+
+namespace {
+
+// the E2M1 doubled table, spelled out (ggml kvalues_fp4)
+const int8_t k_e2m1_lut[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+
+void check_repack_mxfp4(uint32_t k, uint32_t n) {
+    const uint32_t nb    = k / 32;
+    const uint32_t n_pad = (n + 255) / 256 * 256;
+
+    std::vector<float> src((size_t) k * n);
+    for (uint32_t row = 0; row < n; row++) {
+        for (uint32_t i = 0; i < k; i++) {
+            src[(size_t) row * k + i] =
+                std::sin(0.021f * (float) (row * 11 + i * 5)) * (0.5f + (float) (i % 7));
+        }
+    }
+
+    // row-contiguous ggml MXFP4: 17-byte blocks {uint8_t e; uint8_t qs[16]}
+    std::vector<uint8_t> blocks((size_t) n * nb * 17);
+    const size_t written = ggml_quantize_chunk(GGML_TYPE_MXFP4, src.data(), blocks.data(), 0, n, k, nullptr);
+    ASSERT_EQ(written, blocks.size());
+
+    std::vector<uint8_t> dst_q((size_t) n_pad * (k / 2), 0);
+    std::vector<float>   dst_d((size_t) n_pad * nb, 0.0f);
+    ggml::gaudi::mxfp4_repack_host(blocks.data(), k, n, n_pad, dst_q.data(), dst_d.data());
+
+    // reference: ggml's own dequantizer for the whole tensor
+    std::vector<float> ref((size_t) k * n);
+    const ggml_type_traits * tr = ggml_get_type_traits(GGML_TYPE_MXFP4);
+    ASSERT_NE(tr, nullptr);
+    ASSERT_NE(tr->to_float, nullptr);
+    tr->to_float(blocks.data(), ref.data(), (int64_t) k * n);
+
+    // rebuild every element from the repacked planes
+    for (uint32_t row = 0; row < n; row++) {
+        const uint32_t blk = row / 256;
+        const uint32_t loc = row % 256;
+        const uint32_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        for (uint32_t b = 0; b < nb; b++) {
+            const float d = dst_d[(size_t) b * n_pad + row];
+            for (uint32_t j = 0; j < 16; j++) {
+                const uint8_t byte = dst_q[(size_t) (b * 16 + j) * n_pad + blk * 256 + pos];
+                const float   lo   = (float) k_e2m1_lut[byte & 0x0F] * d;
+                const float   hi   = (float) k_e2m1_lut[byte >> 4] * d;
+                const size_t  at   = (size_t) row * k + b * 32;
+                ASSERT_EQ(lo, ref[at + j]) << "row " << row << " block " << b << " j " << j;
+                ASSERT_EQ(hi, ref[at + j + 16]) << "row " << row << " block " << b << " j " << j;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+TEST(GaudiMxfp4Repack, OneBlockOneKBlock) { check_repack_mxfp4(32, 256); }
+TEST(GaudiMxfp4Repack, TwoBlocksTwoKBlocks) { check_repack_mxfp4(64, 512); }
+TEST(GaudiMxfp4Repack, DecodeShape) { check_repack_mxfp4(1024, 4096); }
+TEST(GaudiMxfp4Repack, PaddedTail) { check_repack_mxfp4(64, 300); }
+TEST(GaudiMxfp4Repack, SingleRow) { check_repack_mxfp4(32, 1); }

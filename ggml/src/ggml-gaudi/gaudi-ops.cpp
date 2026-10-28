@@ -363,6 +363,98 @@ bool q4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & 
     return true;
 }
 
+// MXFP4 (K19): same cache, row interleave and packed plane as Q4_0. The block
+// scale is E8M0 (2^(e-128), ggml's "half" form because kvalues_fp4 is E2M1
+// doubled), which can leave fp16's range at the top end — and the kernel wants
+// f32 anyway, so w_d is a f32 plane here. 17 B per block: {e; qs[16]}.
+bool mxfp4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
+        w_q = it->second.allocs[0].va;
+        w_d = it->second.allocs[1].va;
+        return true;
+    }
+    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+
+    const uint32_t k  = (uint32_t) w->ne[0];
+    const uint32_t n  = (uint32_t) w->ne[1];
+    const uint32_t nb = k / 32;
+    if (k == 0 || n == 0 || nb == 0) {
+        return false;
+    }
+    const uint32_t n_pad     = (n + 255) / 256 * 256;
+    const size_t   src_bytes = (size_t) n * nb * 17;
+    if (ggml_nbytes(w) != src_bytes) {
+        GGML_LOG_ERROR("ggml-gaudi: MXFP4 repack: unexpected tensor size (%zu vs %zu)\n", ggml_nbytes(w),
+                       src_bytes);
+        return false;
+    }
+
+    ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
+
+    std::vector<uint8_t> host(src_bytes);
+    if (!s.copy_d2h(host.data(), (uint64_t) w->data, src_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: MXFP4 repack: reading the weight back failed\n");
+        return false;
+    }
+
+    const size_t         wq_bytes = (size_t) n_pad * (k / 2);
+    const size_t         wd_bytes = (size_t) n_pad * nb * sizeof(float);
+    std::vector<uint8_t> dst_q(wq_bytes, 0);
+    std::vector<float>   dst_d((size_t) n_pad * nb, 0.0f);
+    ggml::gaudi::mxfp4_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
+    std::vector<uint8_t>().swap(host);
+
+    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    if (aq.va == 0 || ad.va == 0) {
+        GGML_LOG_WARN("ggml-gaudi: MXFP4 repack: %.1f MiB allocation failed — MXFP4 weights unavailable\n",
+                      (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    if (!s.copy_h2d(aq.va, dst_q.data(), wq_bytes) || !s.copy_h2d(ad.va, dst_d.data(), wd_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: MXFP4 repack: upload failed\n");
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    GGML_LOG_INFO("ggml-gaudi: MXFP4 weight %u x %u repacked (%.1f + %.1f MiB)\n", k, n,
+                  wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
+    w_q = aq.va;
+    w_d = ad.va;
+    return true;
+}
+
+// E2M1 doubled (ggml kvalues_fp4), 16 entries; replicated 16x over 256 bytes so
+// v_i8_shuffle_b's byte direction (masked to 0..15) hits the right entry from
+// any lane. Uploaded once per fd (shared by every MXFP4 weight).
+uint64_t mxfp4_lut_ensure(int fd) {
+    static const int8_t            k_e2m1[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    static std::map<int, uint64_t> g_lut;
+
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    if (auto it = g_lut.find(fd); it != g_lut.end()) {
+        return it->second;
+    }
+    uint8_t lut[256];
+    for (int i = 0; i < 256; i++) {
+        lut[i] = (uint8_t) k_e2m1[i & 15];
+    }
+    repack_alloc a = repack_alloc_device(fd, sizeof(lut));
+    if (a.va == 0) {
+        return 0;
+    }
+    if (!ggml::gaudi::gaudi_session_for_fd(fd).copy_h2d(a.va, lut, sizeof(lut))) {
+        GGML_LOG_ERROR("ggml-gaudi: MXFP4 LUT upload failed\n");
+        return 0;
+    }
+    g_lut[fd] = a.va;
+    return a.va;
+}
+
 }  // namespace
 
 namespace ggml::gaudi {
@@ -378,6 +470,15 @@ bool gaudi_q8_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uin
 bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
     w_q = w_d = 0;
     return q4_repack_ensure(fd, w, w_q, w_d);
+}
+
+bool gaudi_mxfp4_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    w_q = w_d = 0;
+    return mxfp4_repack_ensure(fd, w, w_q, w_d);
+}
+
+uint64_t gaudi_mxfp4_lut(int fd) {
+    return mxfp4_lut_ensure(fd);
 }
 }  // namespace ggml::gaudi
 
@@ -553,8 +654,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // packed byte per (row, 2 weights) — half the Q8_0 bytes — and
                 // the kernel unpacks the nibbles, pairing the low with element
                 // j and the high with j+16 (ggml's block order).
-                if (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0) {
+                if (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 ||
+                    w->type == GGML_TYPE_MXFP4) {
                     const bool     q4    = w->type == GGML_TYPE_Q4_0;
+                    const bool     mx    = w->type == GGML_TYPE_MXFP4;
+                    const char *   tag   = mx ? "mxfp4" : (q4 ? "q4" : "q8");
                     const uint32_t nb    = k / 32;
                     const uint32_t n_pad = (n + 255) / 256 * 256;
                     // GGML_GAUDI_Q8_TRACE: step-by-step progress, for card bring-up
@@ -565,9 +669,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     }
                     uint64_t   w_q = 0, w_d = 0;
                     const bool repacked =
-                        q4 ? ggml::gaudi::gaudi_q4_0_repack(l.device_fd(), w, w_q, w_d)
-                           : ggml::gaudi::gaudi_q8_0_repack(l.device_fd(), w, w_q, w_d);
+                        mx ? ggml::gaudi::gaudi_mxfp4_repack(l.device_fd(), w, w_q, w_d)
+                           : (q4 ? ggml::gaudi::gaudi_q4_0_repack(l.device_fd(), w, w_q, w_d)
+                                 : ggml::gaudi::gaudi_q8_0_repack(l.device_fd(), w, w_q, w_d));
                     if (!repacked) {
+                        return false;
+                    }
+                    // K19: the E2M1 decode table, uploaded once per fd
+                    const uint64_t lut = mx ? ggml::gaudi::gaudi_mxfp4_lut(l.device_fd()) : 0;
+                    if (mx && lut == 0) {
                         return false;
                     }
                     // K16: the quantizer writes x_q/x_d and the GEMV reads
@@ -638,15 +748,24 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     //    one per 2 weights for Q4_0), w_d is {N_pad, blocks}
                     //    fp16 in natural row order. The output descriptor keeps
                     //    the real N, which is what bounds the tail store.
-                    d.kernel_name    = q4 ? "ggml_gemv_q4_0_lanes" : "ggml_gemv_q8_0_lanes";
+                    d.kernel_name    = mx ? "ggml_gemv_mxfp4_lanes"
+                                         : (q4 ? "ggml_gemv_q4_0_lanes" : "ggml_gemv_q8_0_lanes");
                     d.index_space[0] = n_pad / 256;
                     d.index_space[1] = n_tok;
                     d.tensors[0]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
                     d.tensors[1]     = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
-                    d.tensors[2]     = { w_q, { q4 ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
-                    d.tensors[3]     = { w_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
-                    d.tensors[4]     = gaudi_tensor_view(dst);
-                    d.n_inputs       = 4;
+                    d.tensors[2]     = { w_q, { (q4 || mx) ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
+                    // MXFP4's block scale is E8M0 (2^(e-128)), which can leave
+                    // fp16's range; the kernel loads it as f32 directly.
+                    d.tensors[3]     = { w_d, { n_pad, nb, 0, 0, 0 }, mx ? 4u : 2u, {} };
+                    if (mx) {
+                        d.tensors[4] = { lut, { 256, 0, 0, 0, 0 }, 1, {} };
+                        d.tensors[5] = gaudi_tensor_view(dst);
+                        d.n_inputs   = 5;
+                    } else {
+                        d.tensors[4] = gaudi_tensor_view(dst);
+                        d.n_inputs   = 4;
+                    }
                     d.n_outputs      = 1;
                     if (trace) {
                         GGML_LOG_INFO("ggml-gaudi: %s trace: launching gemv (items %u)\n", q4 ? "q4" : "q8",

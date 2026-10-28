@@ -10,8 +10,8 @@ Raw command-submission backend for Habana Gaudi 2: mainline-style KMD + `libhlth
 any FW bring-up.** The compute path is the direct-CS route: a `Gaudi2TpcDesc`
 per TPC, built into an SRAM command buffer, submitted on the TPC queue — no
 scal, no scheduler, no sync-manager init. `test-backend-ops -o ADD` is 12/12 and
-`-o MUL_MAT` is **225/225** on a Gaudi2 (f32, f16, bf16, Q8_0, Q4_0 weights,
-decode *and* batched prefill).
+`-o MUL_MAT` is **275/275** on a Gaudi2 (f32, f16, bf16, Q8_0, Q4_0 and MXFP4
+weights, decode *and* batched prefill).
 
 A Llama-3.2-1B Q8_0 model runs end to end with the weights placed on the device
 automatically (**no `-ot`**): pp32 **298.2 t/s** (CPU 314.9) and tg16
@@ -62,11 +62,11 @@ on the CPU backend and the scheduler inserts the boundary copy.
 | Op | Claim | Types | Notes |
 | --- | --- | --- | --- |
 | `ADD` | same-shape, contiguous | f32 | flat 1-D index space, one work item per 64 lanes |
-| `MUL_MAT` | **GEMV + batched GEMV** — one output row per weight row, activation dim1 = batch tokens; contiguous; no broadcast/repeat dims | f32, Q8_0, Q4_0 → f32 for any n; f16/bf16 decode-only (n = 1) | f16/bf16 upconvert exactly and reuse the f32 MAC; Q8_0/Q4_0 take the int8 MAC over an N-fastest repack (K % 32 == 0, pads rows to 256). n > 1 is index-space dim1 — one launch covers the whole prompt, which also makes the loader's 512-token weight probe pass (catalogue K16) |
+| `MUL_MAT` | **GEMV + batched GEMV** — one output row per weight row, activation dim1 = batch tokens; contiguous; no broadcast/repeat dims | f32, Q8_0, Q4_0, MXFP4 → f32 for any n; f16/bf16 decode-only (n = 1) | f16/bf16 upconvert exactly and reuse the f32 MAC; Q8_0/Q4_0/MXFP4 take the int8 MAC over an N-fastest repack (K % 32 == 0, pads rows to 256). MXFP4 decodes its E2M1 nibbles through a 16-entry `shuffle.i8` LUT and carries an f32 E8M0 scale plane (catalogue K18/K19). n > 1 is index-space dim1 — one launch covers the prompt, which also makes the loader's 512-token weight probe pass (catalogue K16) |
 
-One-time repack memory: Q8_0/Q4_0 weights materialise an N-padded copy on first
-use (~1.06x / 0.53x the weight bytes), sub-allocated from a bump arena (see
-*Memory*).
+One-time repack memory: quantized weights materialise an N-padded copy on first
+use (Q8_0 ~1.06x, Q4_0/MXFP4 ~0.53x the weight bytes), sub-allocated from a bump
+arena (see *Memory*).
 
 ## Environment knobs
 
@@ -195,8 +195,9 @@ unclaimed ops around them). Closing the remaining decode gap is the D7
 elementwise claims + S11/S12 launch work in `protential-optimization.md`.
 
 Measured op-level: at K=14336/N=16384, Q8_0 GEMV is 1180 µs against f32's
-2879 µs (2.44x); the perf suite's m=4096/k=14336 case reports f32 751 µs
-(156 GFLOPS), Q8_0 541 µs (217 GFLOPS) and Q4_0 514 µs (228 GFLOPS). Batched
+2879 µs (2.44x); the perf suite's m=4096/k=14336 case reports f32 710 µs
+(166 GFLOPS), Q4_0 459 µs (256 GFLOPS), Q8_0 492 µs (239 GFLOPS) and MXFP4
+495 µs (236 GFLOPS). Batched
 GEMV keeps the same per-token rate (~250 GFLOPS at n = 2..512 for Q8_0/Q4_0, a
 linear n-scaling in time), i.e. one launch covers the prompt but the kernel is
 instruction-bound. The steady-state launch floor is ~260 µs, and the aggregate

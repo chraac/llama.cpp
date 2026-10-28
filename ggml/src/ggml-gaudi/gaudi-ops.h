@@ -70,4 +70,21 @@ bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uin
 // N_pad x K/32 fp16 scale plane in natural row order.
 void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                       uint16_t * dst_d);
+
+// create-or-get the MXFP4 pair the int8 GEMV reads. Same cache and row
+// interleave as Q4_0 (the packed nibbles copy verbatim: low = element k0+j,
+// high = k0+j+16), but the per-block scale plane is f32 and holds
+// 2^(e-128) = ggml's E8M0-to-f32-half (catalogue K19: E2M1 values doubled are
+// the small integers {-12..12}, so the int8 MAC serves the whole 32-block).
+bool gaudi_mxfp4_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d);
+
+// the 256-byte E2M1 decode table (16 entries replicated 16x) the kernel gathers
+// through v_i8_shuffle_b; uploaded once per fd, 0 on failure
+uint64_t gaudi_mxfp4_lut(int fd);
+
+// host-side MXFP4 permutation: `src` is row-contiguous MXFP4 (n rows of K/32
+// 17-byte blocks {uint8_t e; uint8_t qs[16]}); dst_q is byte-for-byte the Q4_0
+// plane, dst_d is the usual N_pad x K/32 plane but f32.
+void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                       float * dst_d);
 }  // namespace ggml::gaudi

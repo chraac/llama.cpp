@@ -752,7 +752,8 @@ struct ggml_backend_gaudi_device_impl {
             // quantized types stay unclaimed until their kernels land.
             const bool q8        = w->type == GGML_TYPE_Q8_0;
             const bool q4        = w->type == GGML_TYPE_Q4_0;
-            const bool quant     = q8 || q4;
+            const bool mxfp4     = w->type == GGML_TYPE_MXFP4;
+            const bool quant     = q8 || q4 || mxfp4;
             const bool weight_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16 ||
                                    w->type == GGML_TYPE_F16 || quant;
             if (op->type != GGML_TYPE_F32 || !weight_ok || x->type != GGML_TYPE_F32) {

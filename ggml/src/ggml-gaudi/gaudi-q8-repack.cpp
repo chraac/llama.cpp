@@ -100,4 +100,41 @@ void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
     }
 }
 
+// MXFP4 (K19): ggml's block is {uint8_t e; uint8_t qs[16]} (17 B, QK=32) and
+// dequantize_row_mxfp4 reads qs[j] as element j (low nibble) and element j+16
+// (high nibble) with value = kvalues_fp4[nibble] * 2^(e-128). kvalues_fp4 is
+// E2M1 *doubled*, i.e. the small integers {0,±1,±2,±3,±4,±6,±8,±12}: the whole
+// 32-element block therefore fits one int16 lane (32*12*63 = 24192 < 32767) and
+// the int8 MAC serves MXFP4 with a 16-entry gather instead of a multiply.
+//
+// The packed plane is byte-identical to Q4_0's, so only the scale plane and
+// the value decode differ; the scale is f32 because 2^(e-128) can exceed fp16's
+// range and the kernel then needs no f16->f32 convert either.
+void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                       float * dst_d) {
+    const uint32_t  nb = k / 32;
+    const uint8_t * s  = (const uint8_t *) src;
+
+    for (uint32_t row = 0; row < n; ++row) {
+        const uint32_t  blk     = row / 256;
+        const uint32_t  loc     = row % 256;
+        const uint32_t  pos     = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        const uint8_t * blk_src = s + (size_t) row * nb * 17;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint8_t * blk_data = blk_src + (size_t) b * 17;
+            // ggml_e8m0_to_fp32_half, spelled out (ggml-impl.h): 0.5 * 2^(e-127)
+            uint32_t bits;
+            if (blk_data[0] < 2) {
+                bits = 0x00200000u << blk_data[0];
+            } else {
+                bits = (uint32_t) (blk_data[0] - 1) << 23;
+            }
+            memcpy(&dst_d[(size_t) b * n_pad + row], &bits, 4);
+            for (uint32_t j = 0; j < 16; ++j) {
+                dst_q[(size_t) (b * 16 + j) * n_pad + blk * 256 + pos] = blk_data[1 + j];
+            }
+        }
+    }
+}
+
 }  // namespace ggml::gaudi

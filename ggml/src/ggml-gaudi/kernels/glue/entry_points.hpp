@@ -41,7 +41,9 @@ enum ggml_gaudi2_kernel : uint32_t {
     // K8a: Q8_0 GEMV (int8 weights on the same machinery; sim coverage added
     // with K16, when the kernel gained its token axis)
     GGML_GAUDI2_KERNEL_GEMV_Q8_0 = 9,
-    GGML_GAUDI2_KERNEL_COUNT     = 10,
+    // K19: MXFP4 GEMV (E2M1 nibbles gathered through a 256-byte LUT, E8M0 scale)
+    GGML_GAUDI2_KERNEL_GEMV_MXFP4 = 10,
+    GGML_GAUDI2_KERNEL_COUNT      = 11,
 };
 
 }  // namespace ggml::gaudi::glue
