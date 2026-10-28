@@ -99,6 +99,9 @@ class hlthunk_launcher final : public launcher {
         if (const char * t = getenv("GAUDI_SUBMIT"); t == nullptr || t[0] == '\0') {
             setenv("GAUDI_SUBMIT", "legacy", 1);
         }
+        // S11: one CS per graph pass. Needs the legacy group submit and the
+        // ordering chunks, so it supersedes the S8 pipeline knob.
+        batch_ = env_on("GGML_GAUDI_BATCH");
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher ready (copy qid %u, launch qid %u)\n", session_->copy_qid(),
                       session_->launch_qid());
     }
@@ -107,6 +110,17 @@ class hlthunk_launcher final : public launcher {
         timing::get().dump("hlthunk launcher");
         if (session_ != nullptr) {
             session_->staging_free(stage_buf_);
+            if (batch_ready_) {
+                session_->staging_free(batch_stage_);
+                if (mail_va_ != 0) {
+                    hlthunk_memory_unmap(session_->fd(), mail_va_);
+                    hlthunk_device_memory_free(session_->fd(), mail_handle_);
+                }
+                if (one_va_ != 0) {
+                    hlthunk_memory_unmap(session_->fd(), one_va_);
+                    hlthunk_device_memory_free(session_->fd(), one_handle_);
+                }
+            }
             for (auto & [bytes, s] : scratch_) {
                 (void) bytes;
                 hlthunk_memory_unmap(session_->fd(), s.va);
@@ -230,6 +244,19 @@ class hlthunk_launcher final : public launcher {
         }
         const uint32_t rows_per = (items + parts - 1) / parts;
 
+        // ---- S11 batch: this op becomes chunks of the pass, not a CS ----
+        if (batch_ && !ensure_batch()) {
+            return -1;
+        }
+        if (batch_ && batch_ops_ >= batch_max_ops && batch_flush() != 0) {
+            return -1;  // soft cap: flushing mid-graph is still correct
+        }
+        const uint32_t batch_op  = batch_ ? batch_ops_++ : 0;
+        const uint64_t slot_base = batch_
+                                       ? mail_va_ + (uint64_t) (batch_ring_pos_ * batch_max_ops + batch_op) *
+                                                        batch_max_slots * sizeof(int32_t)
+                                       : 0;
+
         // ---- one staging image + one CS (H4 Phase 1: S1 + S3) ----
         // Every partition program is built into one contiguous image (slot i
         // at sram_cb_va_ + i*0x2000), staged by ONE DMA, then executed as ONE
@@ -249,6 +276,7 @@ class hlthunk_launcher final : public launcher {
 
         std::vector<uint8_t>                fallback_stage;
         std::vector<hlthunk_session::cb_at> chunks;
+        uint32_t                            built = 0;  // partitions actually built
 
         uint64_t so_fixed = 0;
         if (const char * v = getenv("GGML_GAUDI_SO_FIXED"); v != nullptr && v[0] != '\0') {
@@ -317,10 +345,17 @@ class hlthunk_launcher final : public launcher {
                 }
                 // S9 + N1: the completion SO lives in the submitting QMAN's
                 // own dcore (S9) and in that partition's own slot (N1), so a
-                // launch never writes one SOB from six QMANs.
+                // launch never writes one SOB from six QMANs. Batch mode uses
+                // one slot per queue instead: chunks on a queue are serial, so
+                // a shared slot only ever goes 0 -> 1 within the pass.
                 const uint32_t dslot = dcore < 4 ? dcore : 0;
-                const uint32_t slot  = so_per_part ? so_slot[dslot]++ : 0;
+                const uint32_t slot  = so_per_part
+                                           ? (batch_ ? so_slot_for(qid) : so_slot[dslot]++)
+                                           : 0;
                 pd.so.addr           = so_fixed != 0 ? (uint32_t) so_fixed : gaudi_so_addr(dcore, slot);
+                if (batch_ && !batch_push_wait(qid, dcore)) {
+                    return -1;  // consumer-side ordering chunk, on this queue
+                }
                 cb::builder prog;
                 if (so_set) {
                     prog.msg_short_sob((uint16_t) (pd.so.addr & 0xFFFFu), 0, cb::sob_op::set,
@@ -328,6 +363,12 @@ class hlthunk_launcher final : public launcher {
                 }
                 tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
                                    /*exec_eng_barrier*/ true);
+                if (batch_) {
+                    // publish this partition's completion to device memory; the
+                    // execute's engine barrier holds the QMAN until the TPC is
+                    // done, so the write lands after the work
+                    prog.msg_long(slot_base + (uint64_t) part * sizeof(int32_t), 1, cb::barrier::none);
+                }
                 prog.align_to(64);
                 const uint32_t cb_size = (uint32_t) prog.bytes().size();
                 if (cb_size > 0x2000) {
@@ -335,11 +376,28 @@ class hlthunk_launcher final : public launcher {
                                    d.kernel_name, part, cb_size);
                     return -1;
                 }
-                memcpy(stage_image + (size_t) part * 0x2000, prog.bytes().data(), cb_size);
-                // Phase 3: the partition's qid comes from the enabled-TPC list, so
-                // partitions fan across dcore0-3 instead of looping over dcore0
-                chunks.push_back({ sram_base + (uint64_t) part * 0x2000, cb_size, qid });
+                if (batch_) {
+                    const std::vector<uint8_t> bytes(prog.bytes().begin(), prog.bytes().end());
+                    if (!batch_push(bytes, qid)) {
+                        return -1;
+                    }
+                    built++;
+                } else {
+                    memcpy(stage_image + (size_t) part * 0x2000, prog.bytes().data(), cb_size);
+                    // Phase 3: the partition's qid comes from the enabled-TPC list, so
+                    // partitions fan across dcore0-3 instead of looping over dcore0
+                    chunks.push_back({ sram_base + (uint64_t) part * 0x2000, cb_size, qid });
+                }
             }
+        }
+        if (batch_) {
+            if (built == 0) {
+                return -1;
+            }
+            // the next op's wait chunks poll these words
+            batch_prev_parts_ = built;
+            batch_prev_slots_ = slot_base;
+            return 0;  // synchronize() submits the whole pass
         }
         if (chunks.empty()) {
             return -1;
@@ -423,6 +481,9 @@ class hlthunk_launcher final : public launcher {
     }
 
     int synchronize() override {
+        if (batch_ && batch_flush() != 0) {
+            return -1;
+        }
         bool ok = true;
         for (uint64_t seq : pending_) {
             uint32_t st = 0;
@@ -469,6 +530,190 @@ class hlthunk_launcher final : public launcher {
     }
 
   private:
+    // ---- S11 batch mode state (GGML_GAUDI_BATCH=1) ----
+    // One CS per graph pass. Every op's partition chunks are appended to a
+    // single SRAM image and submitted by synchronize(). Ordering between ops is
+    // explicit, because a CS is FIFO only per queue: each producer chunk
+    // publishes a mailbox word with a msg_long packet appended after its
+    // execute packet (the engine barrier holds the QMAN until the TPC retires),
+    // and each consumer queue gets a wait chunk that spins on the producer's
+    // words before its own chunks (kernels/wait_so_gaudi2.c). Both halves are
+    // card-proven with `gaudi-bringup s11_order`.
+    bool     batch_           = false;
+    bool     batch_ready_     = false;
+    uint64_t batch_sram_va_   = 0;      // SRAM base of the pass image
+    uint32_t batch_sram_used_ = 0;      // bytes used in this pass
+    uint32_t batch_ops_       = 0;      // ops enqueued in this pass
+    uint64_t batch_passes_    = 0;      // passes since init (ring-clear cadence)
+    uint32_t batch_ring_pos_  = 0;      // mailbox ring slot for this pass
+    uint32_t batch_prev_parts_ = 0;     // partitions of the previous op
+    uint64_t batch_prev_slots_ = 0;     // its mailbox slot base
+    uint64_t mail_va_         = 0;      // mailbox ring (device DRAM)
+    uint64_t mail_handle_     = 0;
+    uint64_t one_va_          = 0;      // device word holding 1 (wait target)
+    uint64_t one_handle_      = 0;
+    const loaded_kernel * wait_kernel_ = nullptr;
+    std::vector<hlthunk_session::cb_at> batch_chunks_;
+    hlthunk_session::staging_buffer     batch_stage_{};
+    std::map<uint32_t, uint32_t>        so_qid_slot_;      // batch: SO slot per queue
+    uint32_t                            so_slot_by_dcore_[4] = { 0, 0, 0, 0 };
+
+    // 8 MiB of CB image fits ~1000 chunks; 512 ops/pass is a soft cap (a pass
+    // that overflows flushes mid-graph, which is still correct).
+    static constexpr uint32_t batch_sram_max   = 8u << 20;
+    static constexpr uint32_t batch_max_ops    = 512;
+    static constexpr uint32_t batch_max_slots  = 24;
+    static constexpr uint32_t batch_ring       = 4;
+
+    // Batch mode keeps one SO slot per *queue* rather than per chunk: chunks on
+    // one queue are serial, so a shared slot only ever goes 0 -> 1, while
+    // distinct queues must not share one (N1/S9 overflow hazard).
+    uint32_t so_slot_for(uint32_t qid) {
+        const auto it = so_qid_slot_.find(qid);
+        if (it != so_qid_slot_.end()) {
+            return it->second;
+        }
+        const uint32_t dcore = gaudi2_qid_dcore(qid);
+        uint32_t &     next  = so_slot_by_dcore_[dcore < 4 ? dcore : 0];
+        const uint32_t slot  = next++;
+        so_qid_slot_[qid]   = slot;
+        return slot;
+    }
+
+    bool ensure_batch() {
+        if (batch_ready_) {
+            return true;
+        }
+        const auto & hw = session_->hw_ip();
+        if (hw.sram_base_address == 0 || hw.sram_size < 0x40000 + batch_sram_max) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: no SRAM for the pass image (need %u KiB)\n",
+                           (batch_sram_max + 0x40000) / 1024);
+            return false;
+        }
+        batch_sram_va_ = hw.sram_base_address + 0x40000;  // above the per-launch ring
+        wait_kernel_   = kernels_->get("wait_so");
+        if (wait_kernel_ == nullptr) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: wait_so kernel missing\n");
+            return false;
+        }
+        const uint64_t bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots * sizeof(int32_t);
+        mail_handle_ = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
+        mail_va_     = mail_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), mail_handle_, 0) : 0;
+        if (mail_va_ == 0) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: mailbox alloc failed (%llu B)\n",
+                           (unsigned long long) bytes);
+            return false;
+        }
+        std::vector<uint8_t> zeros(bytes, 0);
+        if (!session_->copy_h2d_direct(mail_va_, zeros.data(), bytes)) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: mailbox init copy failed\n");
+            return false;
+        }
+        one_handle_ = hlthunk_device_memory_alloc(session_->fd(), 64, 0, true, false);
+        one_va_     = one_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), one_handle_, 0) : 0;
+        const int32_t one = 1;
+        if (one_va_ != 0 && !session_->copy_h2d_direct(one_va_, &one, sizeof(one))) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: target word init failed\n");
+            return false;
+        }
+        if (one_va_ == 0 || !session_->staging_alloc(batch_stage_, batch_sram_max)) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: staging buffer failed (%u KiB)\n", batch_sram_max / 1024);
+            return false;
+        }
+        GGML_LOG_INFO("ggml-gaudi: batch mode: pass image at SRAM 0x%llx (%u KiB), mailbox 0x%llx"
+                      " (%u passes x %u ops x %u slots)\n",
+                      (unsigned long long) batch_sram_va_, batch_sram_max / 1024,
+                      (unsigned long long) mail_va_, batch_ring, batch_max_ops, batch_max_slots);
+        batch_ready_ = true;
+        return true;
+    }
+
+    // copy one chunk into the pass image and record it
+    bool batch_push(const std::vector<uint8_t> & cb, uint32_t qid) {
+        if (batch_sram_used_ + 0x2000 > batch_sram_max) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: pass image full (%u B)\n", batch_sram_used_);
+            return false;
+        }
+        uint8_t * dst = static_cast<uint8_t *>(batch_stage_.host) + batch_sram_used_;
+        memset(dst, 0, 0x2000);
+        memcpy(dst, cb.data(), cb.size());
+        batch_chunks_.push_back({ batch_sram_va_ + batch_sram_used_, (uint32_t) cb.size(), qid });
+        batch_sram_used_ += 0x2000;
+        return true;
+    }
+
+    // the consumer-side ordering chunk: spin on the previous op's words
+    bool batch_push_wait(uint32_t qid, uint32_t dcore) {
+        if (batch_prev_parts_ == 0 || wait_kernel_ == nullptr) {
+            return true;
+        }
+        tpc::desc wd   = {};
+        wd.tensors[0]  = tpc::make_tensor_1d(batch_prev_slots_, batch_prev_parts_, 4);
+        wd.tensors[1]  = tpc::make_tensor_1d(one_va_, 1, 4);
+        wd.so.message  = 0x80000001u;
+        wd.so.addr     = gaudi_so_addr(dcore, so_slot_for(qid));
+        wd.k.kernel_base_lo = (uint32_t) (wait_kernel_->device_addr & 0xFFFFFFFFu);
+        wd.k.kernel_base_hi = (uint32_t) (wait_kernel_->device_addr >> 32);
+        wd.k.tid[0][1]      = 1;
+        wd.k.kernel_config  = tpc::default_kernel_config(0);
+        cb::builder b;
+        b.msg_short_sob((uint16_t) (wd.so.addr & 0xFFFFu), 0, cb::sob_op::set, cb::barrier::none);
+        tpc::build_program(b, wd, wait_kernel_->device_addr, nullptr, /*pulses*/ 0,
+                           /*exec_eng_barrier*/ true);
+        b.align_to(64);
+        const std::vector<uint8_t> bytes(b.bytes().begin(), b.bytes().end());
+        return batch_push(bytes, qid);
+    }
+
+    // one CS for the whole pass, then one wait; the ring slot is zeroed for
+    // reuse after the wait, when the device is idle
+    int batch_flush() {
+        if (batch_chunks_.empty()) {
+            return 0;
+        }
+        {
+            scoped_timing t(timing::get().stage);
+            if (!session_->staging_upload(batch_stage_, batch_sram_va_, batch_sram_used_)) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: staging %u B failed\n", batch_sram_used_);
+                return -1;
+            }
+        }
+        uint32_t st = 0;
+        const uint64_t seq = session_->submit_at_group(batch_chunks_.data(),
+                                                       (uint32_t) batch_chunks_.size());
+        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks, %u KiB image\n", batch_ops_,
+                          batch_chunks_.size(), batch_sram_used_ / 1024);
+        }
+        // The words this pass published are consumed by this pass's waits, and
+        // the slot is only reused after batch_ring more passes. Clearing every
+        // pass costs a blocking CS (~ms) for a few KiB — on the card that was
+        // the entire batch win — so clear the whole ring once per cycle,
+        // after the pass, when the device is idle.
+        bool ok = seq != 0 && session_->wait(seq, hlthunk_session::default_timeout_us, &st);
+        if (!ok) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u, %zu chunks)\n",
+                           (unsigned long long) seq, st, batch_chunks_.size());
+        }
+        if (ok && ++batch_passes_ % batch_ring == 0) {
+            const uint64_t ring_bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots *
+                                        sizeof(int32_t);
+            std::vector<uint8_t> zeros(ring_bytes, 0);
+            ok = session_->copy_h2d_direct(mail_va_, zeros.data(), ring_bytes);
+        }
+        batch_chunks_.clear();
+        batch_sram_used_ = 0;
+        batch_ops_       = 0;
+        batch_prev_parts_ = 0;
+        batch_prev_slots_ = 0;
+        so_qid_slot_.clear();
+        so_slot_by_dcore_[0] = so_slot_by_dcore_[1] = so_slot_by_dcore_[2] = so_slot_by_dcore_[3] = 0;
+        batch_ring_pos_ = (batch_ring_pos_ + 1) % batch_ring;
+        launches_++;
+        timing::get().launches++;
+        return ok ? 0 : -1;
+    }
+
     // one SRAM slot for the launch CB (the program is ~2 KB). Launches are
     // synchronous, so reusing the slot across ops is safe.
     bool ensure_sram_cb() {

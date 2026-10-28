@@ -163,9 +163,12 @@ class hlthunk_session {
 
     static constexpr uint64_t default_timeout_us = 5ull * 1000 * 1000;
 
-    // per-CS execute-chunk cap (the KMD's job limit at this driver pin; the
-    // §23 capture used 16 — confirm against /usr/src/habanalabs-*/hl_cs.c)
-    static constexpr uint32_t max_cs_chunks = 32;
+    // per-CS execute-chunk cap. The KMD's command_submission.c only rejects
+    // num_chunks_execute == 0 (it copy_from_user's the array), so this is a
+    // sanity bound for our own bookkeeping, not a hardware limit: S11 batching
+    // puts one chunk per op partition (plus a wait chunk) in a single CS, and
+    // a decode pass is many times the old 32-chunk assumption.
+    static constexpr uint32_t max_cs_chunks = 4096;
 
   private:
     uint64_t submit_legacy(const cb_buffer & cb, uint32_t payload_bytes, uint32_t qid);

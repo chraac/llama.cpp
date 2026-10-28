@@ -1511,12 +1511,35 @@ int rung_s11_order() {
     const uint32_t rounds = gemv_env_u32("GAUDI_S11_ROUNDS", 1);
     const uint32_t sleep_ms = gemv_env_u32("GAUDI_S11_SLEEP", 50);
     const int32_t  target = (int32_t) gemv_env_u32("GAUDI_S11_TARGET", 1);
-    // GAUDI_S11_SIGNAL=1 appends a QMAN LIN_DMA tail to every producer chunk
-    // (copying the `target` word = 1 into a mailbox word) and points a
-    // poll=other wait chunk at that mailbox. It tests the production form of
-    // S11's completion: the QMAN publishes the mailbox after the chunk's
-    // execute packet (engine barrier), so no extra TPC signal kernel is needed.
-    const bool signal_mailbox = gemv_env_u32("GAUDI_S11_SIGNAL", 0) != 0;
+    // GAUDI_S11_SIGNAL=<mode> appends a completion publish to every producer
+    // chunk and points a poll=other wait chunk at that mailbox word.
+    //   1 = QMAN lin_dma tail (an engine packet — measured NOT to execute on a
+    //       TPC queue: a queue is bound to its engine)
+    //   2 = QMAN msg_long to the mailbox word (the message fabric may or may
+    //       not decode device memory)
+    // It tests the production form of S11's completion: the QMAN publishes the
+    // mailbox after the chunk's execute packet (engine barrier), so no extra
+    // TPC signal kernel is needed.
+    const uint32_t signal_mode = gemv_env_u32("GAUDI_S11_SIGNAL", 0);
+    const bool     signal_mailbox = signal_mode != 0;
+    // one slot per producer chunk for mode 3 (msg_long can only set, so N
+    // producers need N words and a consumer that waits on all of them). A
+    // producer is an add/chain chunk on a queue other than the wait chunk's:
+    // that is the cross-queue edge S11 has to order. Chunks on the wait's own
+    // queue after it are the consumer and must not be in the set.
+    uint32_t n_prod  = 0;
+    uint32_t wait_qid = qids.empty() ? 0 : qids[0];
+    for (size_t i = 0; i < kinds.size(); i++) {
+        if (kinds[i] == "wait") {
+            wait_qid = qids[i];
+            break;
+        }
+    }
+    for (size_t i = 0; i < kinds.size(); i++) {
+        if ((kinds[i] == "add" || kinds[i] == "chain") && qids[i] != wait_qid) {
+            n_prod++;
+        }
+    }
 
     // ---- kernels ----
     const bool has_wait = std::find(kinds.begin(), kinds.end(), "wait") != kinds.end();
@@ -1656,8 +1679,7 @@ int rung_s11_order() {
             }
             if (signal_mailbox) {
                 poll_full = sram + signal_off;
-            } else if (so_mode == "none") {
-                printf("[S11 FAIL] poll=other needs an SO (so=none)\n");
+            } else if (so_mode == "none") {                printf("[S11 FAIL] poll=other needs an SO (so=none)\n");
                 hlthunk_close(fd);
                 return 1;
             } else {
@@ -1676,6 +1698,7 @@ int rung_s11_order() {
     std::vector<float>                want;  // expected output per add/chain chunk
     size_t                            out_i     = 0;
     size_t                            last_out  = (size_t) -1;
+    size_t                            prod_i    = 0;  // signal slot index (mode 3)
     for (size_t i = 0; i < kinds.size(); i++) {
         tpc::desc d = {};
         if (kinds[i] == "add" || kinds[i] == "chain") {
@@ -1696,7 +1719,8 @@ int rung_s11_order() {
             last_out = out_i;
             out_i++;
         } else {
-            d.tensors[0] = tpc::make_tensor_1d(poll_full, 1, 4);
+            const uint32_t poll_words = signal_mode == 3 ? (n_prod > 0 ? n_prod : 1) : 1;
+            d.tensors[0] = tpc::make_tensor_1d(poll_full, poll_words, 4);
             d.tensors[1] = tpc::make_tensor_1d(target_va, 1, 4);
             d.k.kernel_base_lo = (uint32_t) (k_wait_va & 0xFFFFFFFFu);
             d.k.kernel_base_hi = (uint32_t) (k_wait_va >> 32);
@@ -1718,10 +1742,18 @@ int rung_s11_order() {
         // accepts (compose hands it GAUDI_TPC_EB="" and atoi("")==0).
         const bool exec_eb = gemv_env_u32("GAUDI_S11_EB", 0) != 0;
         tpc::build_program(prog, d, kinds[i] == "wait" ? k_wait_va : k_add_va, nullptr, 0, exec_eb);
-        if (signal_mailbox && kinds[i] != "wait") {
-            // QMAN-published completion: only runs after the execute packet
-            // retires, which (with the engine barrier) is after the TPC work.
-            prog.lin_dma(sram + target_off, sram + signal_off, 4, cb::barrier::none);
+        if (signal_mailbox && (kinds[i] == "add" || kinds[i] == "chain") && qids[i] != wait_qid) {
+            // Publish after the execute packet retires (the engine barrier on
+            // the execute holds the QMAN until the TPC is done). Mode 3 gives
+            // every producer its own slot; msg_long can only set, so several
+            // producers sharing one word would look like a single completion.
+            const uint64_t slot = sram + signal_off + (signal_mode == 3 ? 4 * prod_i : 0);
+            if (signal_mode >= 2) {
+                prog.msg_long(slot, 1, cb::barrier::none);
+            } else {
+                prog.lin_dma(sram + target_off, slot, 4, cb::barrier::none);
+            }
+            prod_i++;
         }
         prog.align_to(64);
         cb_images[i].assign(prog.bytes().begin(), prog.bytes().end());
