@@ -11713,6 +11713,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
+    // decode-shaped cases for the Gaudi fused-attention kernel (P1c): one
+    // query token, head_dim 64, GQA 4x (Llama-3.2-1B's 32 q over 8 KV heads),
+    // f16 K/V as a view of a larger buffer, mask on, and the same
+    // permute(0,2,1,3) that build_attn_mha applies to the cache - plus the
+    // row-major twin so both descriptor layouts are exercised.
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {4, 1}, 64, 1, true, false, 0, 0, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 0));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {4, 1}, 129, 1, true, false, 0, 0, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {4, 1}, 1, 1, true, false, 0, 0, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 0));
+
     for (int kv : { 1024, 2048, }) {
         for (int hs : { 64, 128, 256, }) {
             for (int nb : { 32, 64, }) {

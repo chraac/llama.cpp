@@ -31,6 +31,7 @@
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -957,6 +958,68 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.tensors[1]     = { gaudi_tensor_addr(idx, l.device_fd()), { 2 * nr, 0, 0, 0, 0 }, 4, {} };
                 d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
                 d.n_inputs       = 2;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_FLASH_ATTN_EXT:
+            {
+                // P1c: the fused decode attention. q/k/v arrive as *views*: llama
+                // permutes the cache to {DK, heads, n_kv} and keeps q as
+                // {DK, 1, n_head}, while test-backend-ops can hand over the
+                // transposed twins. The descriptors therefore carry element
+                // strides from nb[] and the dims are normalized here to
+                // {DK, n_head, 1} / {DK, n_head_kv, n_kv} / {DV, n_head, 1}, so
+                // the kernel has exactly one layout to reason about.
+                const ggml_tensor * q = dst->src[0];
+                const ggml_tensor * k = dst->src[1];
+                const ggml_tensor * v = dst->src[2];
+                const ggml_tensor * m = dst->src[3];
+                const int           fd = l.device_fd();
+                if (q == nullptr || k == nullptr || v == nullptr || m == nullptr || fd < 0) {
+                    return false;
+                }
+                float scale = 0.0f;
+                memcpy(&scale, dst->op_params, sizeof(float));
+                const uint64_t scale_va = ggml::gaudi::gaudi_scalar_f32(fd, scale);
+                if (scale_va == 0) {
+                    return false;
+                }
+
+                // element strides; when `swap` the 1/2 axes are exchanged
+                auto view = [fd](const ggml_tensor * t, bool swap) {
+                    ggml::gaudi::gaudi_tensor_view out = gaudi_tensor_view(t, fd);
+                    const uint32_t es = (uint32_t) ggml_element_size(t);
+                    for (int i = 0; i < GAUDI_MAX_DIMS; i++) {
+                        out.strides[i] = (uint32_t) (t->nb[i] / es);
+                    }
+                    if (swap) {
+                        std::swap(out.dims[1], out.dims[2]);
+                        std::swap(out.strides[1], out.strides[2]);
+                    }
+                    return out;
+                };
+
+                // q/out: the token axis is the degenerate one
+                const bool q_tok1 = q->ne[1] == 1;
+                // k/v: the rows axis is the one whose extent is the mask's
+                // (llama permutes to {DK, heads, n_kv}, the test's kv_view twin
+                // presents {DK, n_kv, heads}); we always hand the kernel
+                // {DK, heads, n_kv}, so swap when rows sit in dim1
+                const bool kv_swap = k->ne[1] == m->ne[0];
+                const bool v_swap  = v->ne[1] == m->ne[0];
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = "ggml_flash_attn_ext_f32";
+                d.index_space[0] = (uint32_t) (q_tok1 ? q->ne[2] : q->ne[1]);
+                d.tensors[0]     = view(q, !q_tok1);
+                d.tensors[1]     = view(k, kv_swap);
+                d.tensors[2]     = view(v, v_swap);
+                d.tensors[3]     = view(m, false);
+                d.tensors[3].dims[1]    = 0;  // the mask is one flat f16 plane
+                d.tensors[3].strides[1] = 0;
+                d.tensors[4]     = { scale_va, { 1, 0, 0, 0, 0 }, 4, {} };
+                d.tensors[5]     = view(dst, !q_tok1);
+                d.n_inputs       = 5;
                 d.n_outputs      = 1;
                 return l.launch(d) == 0;
             }

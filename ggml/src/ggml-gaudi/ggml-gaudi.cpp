@@ -788,6 +788,16 @@ struct ggml_backend_gaudi_device_impl {
             return true;
         }
 
+        // Metadata-only nodes: a view/reshape/transpose/permute computes
+        // nothing (the graph loop skips them), so claiming them is free. They
+        // matter for placement: the scheduler and test-backend-ops ask about
+        // every tensor, and an unclaimed PV node would drag the whole attention
+        // graph off this backend.
+        if (op->op == GGML_OP_VIEW || op->op == GGML_OP_RESHAPE || op->op == GGML_OP_PERMUTE ||
+            op->op == GGML_OP_TRANSPOSE) {
+            return true;
+        }
+
         // debug bisect: GGML_GAUDI_CLAIM_OFF=<comma list of op names>
         if (claim_off(ggml_op_name(op->op))) {
             return false;
@@ -980,6 +990,120 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             return ggml_is_contiguous(a) && ggml_is_contiguous(op);
+        }
+
+        // P1c: fused decode attention. Claimed for the shape llama's decode
+        // graph has once the FA probe keeps the node on this backend: one
+        // query token, f16 K/V, f32 q, a mask, no sinks, no ALiBi, no
+        // softcap, head_dim 64. The token axis is whichever of q's dims 1/2 is
+        // degenerate (llama presents {DK, 1, n_head}, test-backend-ops'
+        // permuted case {DK, n_head, 1}); the dispatcher normalizes both to
+        // {DK, n_head, n_tok} and k/v to {DK, n_head_kv, n_kv}, so the kernel
+        // sees one layout and the descriptors keep the element strides.
+        if (op->op == GGML_OP_FLASH_ATTN_EXT) {
+            auto rej = [](int line) {
+                if (env_on("GGML_GAUDI_CLAIM_TRACE")) {
+                    GGML_LOG_INFO("ggml-gaudi: fattn reject at line %d\n", line);
+                }
+                return false;
+            };
+            if (!host_buft_on()) {
+                // the K/V cache is host memory under -nkvo 1: without host
+                // bufts this is a whole-cache copy, not a win
+                return rej(__LINE__);
+            }
+            // Opt-in until S11: measured on the card (Llama-3.2-1B Q8_0,
+            // -p 32 -n 16 -nkvo 1), the fused path costs one launch per layer
+            // and the kernel itself is ~free (delta 3.85 ms/token / 16 layers
+            // = the 260 us launch floor), so it loses to the CPU tower while
+            // every op still pays a submit+wait: tg16 26.46 -> 23.27 (default
+            // depth) and 24.64 -> 20.79 at -d 512. Enable with
+            // GGML_GAUDI_ATTN=1 once one CS carries a whole graph pass.
+            if (!env_on("GGML_GAUDI_ATTN")) {
+                return false;
+            }
+            const struct ggml_tensor * q = op->src[0];
+            const struct ggml_tensor * k = op->src[1];
+            const struct ggml_tensor * v = op->src[2];
+            const struct ggml_tensor * m = op->src[3];
+            if (q == nullptr || k == nullptr || v == nullptr || m == nullptr || op->src[4] != nullptr) {
+                return rej(__LINE__);
+            }
+            if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 ||
+                k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || m->type != GGML_TYPE_F16) {
+                return rej(__LINE__);
+            }
+            // one query token, one stream: exactly one of q's 1/2 is the
+            // degenerate token axis
+            if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1) {
+                return rej(__LINE__);
+            }
+            const bool tok_is_dim1 = q->ne[1] == 1;
+            if (tok_is_dim1 == (q->ne[2] == 1)) {
+                return rej(__LINE__);
+            }
+            const int64_t n_head  = tok_is_dim1 ? q->ne[2] : q->ne[1];
+            const int64_t n_kv    = m->ne[0];
+            if (n_head <= 1 || n_kv <= 0) {
+                return rej(__LINE__);
+            }
+            if (q->ne[0] != 64 || k->ne[0] != 64 || v->ne[0] != 64) {
+                return rej(__LINE__);
+            }
+            // k/v present {DK, ?, ?} with the KV-row axis and the KV-head axis
+            // in either order (llama permutes to {DK, heads, n_kv}; the test's
+            // kv_view twin lands as {DK, n_kv, heads}). The mask's dim0 is n_kv,
+            // so exactly one of them must equal it and the other must not.
+            const bool k_rows1 = k->ne[1] == n_kv && k->ne[2] != n_kv;
+            const bool k_rows2 = k->ne[2] == n_kv && k->ne[1] != n_kv;
+            const bool v_rows1 = v->ne[1] == n_kv && v->ne[2] != n_kv;
+            const bool v_rows2 = v->ne[2] == n_kv && v->ne[1] != n_kv;
+            if ((!k_rows1 && !k_rows2) || (!v_rows1 && !v_rows2)) {
+                return rej(__LINE__);
+            }
+            if (k->ne[1] * k->ne[2] != v->ne[1] * v->ne[2]) {
+                return rej(__LINE__);
+            }
+            const int64_t n_head_kv = k->ne[1] * k->ne[2] / n_kv;
+            if (n_head_kv <= 0 || n_head % n_head_kv != 0) {
+                return rej(__LINE__);
+            }
+            if (m->ne[1] != 1 || m->ne[2] != 1 || m->ne[3] != 1) {
+                return rej(__LINE__);
+            }
+            float max_bias, softcap;
+            memcpy(&max_bias, op->op_params + 1, sizeof(float));
+            memcpy(&softcap,  op->op_params + 2, sizeof(float));
+            if (env_on("GGML_GAUDI_CLAIM_TRACE")) {
+                GGML_LOG_INFO("ggml-gaudi: fattn cand: q[%lld %lld %lld %lld] k[%lld %lld %lld] v[%lld %lld %lld] "
+                              "m[%lld %lld] out[%lld %lld %lld] tok1 %d nh %lld nkv %lld bias %g cap %g "
+                              "types %d/%d/%d nb0 %zu/%zu\n",
+                              (long long) q->ne[0], (long long) q->ne[1], (long long) q->ne[2], (long long) q->ne[3],
+                              (long long) k->ne[0], (long long) k->ne[1], (long long) k->ne[2],
+                              (long long) v->ne[0], (long long) v->ne[1], (long long) v->ne[2],
+                              (long long) m->ne[0], (long long) m->ne[1],
+                              (long long) op->ne[0], (long long) op->ne[1], (long long) op->ne[2],
+                              (int) (q->ne[1] == 1), (long long) n_head, (long long) n_kv,
+                              max_bias, softcap, (int) q->type, (int) k->type, (int) m->type,
+                              q->nb[0], k->nb[0]);
+            }
+            if (max_bias != 0.0f || softcap != 0.0f) {
+                return rej(__LINE__);
+            }
+            // the kernel walks each row as one 64-lane vector
+            if (q->nb[0] != ggml_element_size(q) || k->nb[0] != ggml_element_size(k) ||
+                v->nb[0] != ggml_element_size(v) || m->nb[0] != ggml_element_size(m)) {
+                return rej(__LINE__);
+            }
+            if (op->ne[0] != 64) {
+                return rej(__LINE__);
+            }
+            // the output's token axis matches q's
+            if (tok_is_dim1 ? (op->ne[2] != 1 || op->ne[1] != n_head)
+                            : (op->ne[1] != 1 || op->ne[2] != n_head)) {
+                return rej(__LINE__);
+            }
+            if (env_on("GGML_GAUDI_CLAIM_TRACE")) { GGML_LOG_INFO("ggml-gaudi: fattn CLAIMED\n"); } return ggml_is_contiguous(op);
         }
 
         // P1b: SET_ROWS, the KV-cache write. src[0] holds the f32 rows,

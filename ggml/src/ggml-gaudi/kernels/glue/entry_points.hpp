@@ -56,7 +56,9 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_SET_ROWS_F32 = 16,
     // probe (not a ggml op): pins the f32 SHUFFLE direction encoding
     GGML_GAUDI2_KERNEL_SHUF_PROBE = 17,
-    GGML_GAUDI2_KERNEL_COUNT      = 18,
+    // P1c: fused decode flash attention (one query token, f16 K/V, mask)
+    GGML_GAUDI2_KERNEL_FATTN_F32 = 18,
+    GGML_GAUDI2_KERNEL_COUNT     = 19,
 };
 
 }  // namespace ggml::gaudi::glue

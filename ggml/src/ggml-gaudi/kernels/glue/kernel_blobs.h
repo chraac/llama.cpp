@@ -52,4 +52,7 @@ extern unsigned char _binary___set_rows_f32_gaudi2_o_end[];
 // probe: f32 SHUFFLE direction encoding
 extern unsigned char _binary___shuf_probe_gaudi2_o_start[];
 extern unsigned char _binary___shuf_probe_gaudi2_o_end[];
+// P1c: fused decode flash attention
+extern unsigned char _binary___flash_attn_ext_f32_gaudi2_o_start[];
+extern unsigned char _binary___flash_attn_ext_f32_gaudi2_o_end[];
 }

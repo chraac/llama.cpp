@@ -572,6 +572,76 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // P1c: fused decode attention reference (same online softmax, same mask
+    // clamping). Operands are read through the descriptor strides, so the mock
+    // services llama's permuted cache views and the row-major test layouts
+    // alike.
+    int compute_flash_attn_ext(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 5 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_flash_attn_ext_f32: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & q = d.tensors[0];
+        const gaudi_tensor_view & k = d.tensors[1];
+        const gaudi_tensor_view & v = d.tensors[2];
+        const gaudi_tensor_view & m = d.tensors[3];
+        const gaudi_tensor_view & o = d.tensors[5];
+
+        const int   dk   = (int) q.dims[0];
+        const int   nq   = q.dims[2] == 0 ? 1 : (int) q.dims[2];
+        const int   nhk  = k.dims[1] == 0 ? 1 : (int) k.dims[1];
+        const int   nkv  = k.dims[2] == 0 ? 1 : (int) k.dims[2];
+        const float scale = *(const float *) d.tensors[4].device_addr;
+        const int   gqa  = nq / nhk;
+
+        auto step = [](const gaudi_tensor_view & t, int dim) -> size_t {
+            if (t.strides[dim] != 0) {
+                return t.strides[dim];
+            }
+            size_t s = 1;
+            for (int i = 0; i < dim; i++) {
+                s *= t.dims[i] == 0 ? 1 : t.dims[i];
+            }
+            return s;
+        };
+        auto ld = [&](const gaudi_tensor_view & t, int a, int b, int c) -> double {
+            const size_t idx = (size_t) a + (size_t) b * step(t, 1) + (size_t) c * step(t, 2);
+            if (t.element_size == 2) {
+                return (double) GGML_FP16_TO_FP32(((const ggml_fp16_t *) t.device_addr)[idx]);
+            }
+            return (double) ((const float *) t.device_addr)[idx];
+        };
+
+        std::vector<double> acc((size_t) dk);
+        for (int h = 0; h < nq; h++) {
+            const int hk = h / gqa;
+            double    M = -1e30, S = 0.0;
+            std::fill(acc.begin(), acc.end(), 0.0);
+            for (int r = 0; r < nkv; r++) {
+                double dot = 0.0;
+                for (int e = 0; e < dk; e++) {
+                    dot += ld(q, e, 0, h) * ld(k, e, hk, r);
+                }
+                const double mv   = ld(m, r, 0, 0);
+                const double s    = dot * (double) scale + mv;
+                const double Mn   = std::max(M, std::max(s, -1e30));
+                const double a    = std::exp(M - Mn);
+                const double p    = std::exp(s - Mn);
+                for (int e = 0; e < dk; e++) {
+                    acc[e] = acc[e] * a + p * ld(v, e, hk, r);
+                }
+                S = S * a + p;
+                M = Mn;
+            }
+            const double s_inv = S > 0.0 ? 1.0 / S : 0.0;
+            for (int e = 0; e < dk; e++) {
+                const size_t idx = (size_t) e + (size_t) h * step(o, 1);
+                ((float *) o.device_addr)[idx] = (float) (acc[e] * s_inv);
+            }
+        }
+        return 0;
+    }
+
     int launch(const gaudi_launch_desc & d) override {
         records_.push_back(d);
 
@@ -621,6 +691,10 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_rope_f32") == 0) {
             return compute_rope_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_flash_attn_ext_f32") == 0) {
+            return compute_flash_attn_ext(d);
         }
 
         if (strcmp(d.kernel_name, "ggml_set_rows_f16") == 0) {

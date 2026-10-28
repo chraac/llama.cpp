@@ -18,46 +18,6 @@ using ggml::gaudi::simtest::SimTensor;
 
 namespace {
 
-// f32 -> f16 with round-to-nearest-even: what SW_RHNE must produce, so the
-// comparison is bit-exact (a different rounding mode shows up immediately).
-uint16_t f32_to_f16(float f) {
-    uint32_t u;
-    memcpy(&u, &f, 4);
-    const uint32_t sign = (u >> 16) & 0x8000u;
-    int32_t        expo = (int32_t) ((u >> 23) & 0xFFu) - 127 + 15;
-    uint32_t       mant = u & 0x7FFFFFu;
-    if (expo <= 0) {
-        if (expo < -10) {
-            return (uint16_t) sign;
-        }
-        mant |= 0x800000u;
-        const int      shift = 14 - expo;
-        uint32_t       m     = mant >> shift;
-        const uint32_t rem   = mant & ((1u << shift) - 1u);
-        const uint32_t half  = 1u << (shift - 1);
-        if (rem > half || (rem == half && (m & 1u))) {
-            m++;
-        }
-        return (uint16_t) (sign | m);
-    }
-    if (expo >= 31) {
-        return (uint16_t) (sign | 0x7C00u);
-    }
-    uint32_t       m   = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
-        m++;
-        if (m == 0x400u) {
-            m    = 0;
-            expo++;
-            if (expo >= 31) {
-                return (uint16_t) (sign | 0x7C00u);
-            }
-        }
-    }
-    return (uint16_t) (sign | ((uint32_t) expo << 10) | m);
-}
-
 void run_set_rows_case(uint64_t nc, uint64_t nr, uint64_t n_kv) {
     SimTensor src({nc, nr}, tpc_lib_api::DATA_F32);
     SimTensor idx({2 * nr}, tpc_lib_api::DATA_I32);  // i64 indices seen as i32 pairs
@@ -98,7 +58,7 @@ void run_set_rows_case(uint64_t nc, uint64_t nr, uint64_t n_kv) {
         for (uint64_t c = 0; c < nc; c++) {
             const uint16_t got = dst.f16()[rows[t] * nc + c];
             const float    want = src.f32()[t * nc + c];
-            ASSERT_EQ(got, f32_to_f16(want)) << "row " << rows[t] << " col " << c;
+            ASSERT_EQ(got, simtest::f32_to_f16_bits(want)) << "row " << rows[t] << " col " << c;
         }
     }
 

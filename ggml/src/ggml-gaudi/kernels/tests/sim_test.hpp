@@ -42,6 +42,72 @@ inline uint16_t f32_to_bf16_bits(float v) {
     return (uint16_t) (u >> 16);
 }
 
+// ---- f16 helpers (round to nearest even), for F16 tensor operands ----
+
+inline uint16_t f32_to_f16_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t        expo = (int32_t) ((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t       mant = u & 0x7FFFFFu;
+    if (expo <= 0) {
+        if (expo < -10) {
+            return (uint16_t) sign;
+        }
+        mant |= 0x800000u;
+        const int      shift = 14 - expo;
+        uint32_t       m     = mant >> shift;
+        const uint32_t rem   = mant & ((1u << shift) - 1u);
+        const uint32_t half  = 1u << (shift - 1);
+        if (rem > half || (rem == half && (m & 1u))) {
+            m++;
+        }
+        return (uint16_t) (sign | m);
+    }
+    if (expo >= 31) {
+        return (uint16_t) (sign | 0x7C00u);
+    }
+    uint32_t       m   = mant >> 13;
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
+        m++;
+        if (m == 0x400u) {
+            m    = 0;
+            expo++;
+            if (expo >= 31) {
+                return (uint16_t) (sign | 0x7C00u);
+            }
+        }
+    }
+    return (uint16_t) (sign | ((uint32_t) expo << 10) | m);
+}
+
+inline float f16_bits_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h >> 15) << 31;
+    const uint32_t expo = (h >> 10) & 0x1Fu;
+    uint32_t       mant = h & 0x3FFu;
+    uint32_t       bits;
+    if (expo == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {  // subnormal
+            int e = -1;
+            do {
+                mant <<= 1;
+                e++;
+            } while ((mant & 0x400u) == 0);
+            bits = sign | ((uint32_t) (127 - 15 - e) << 23) | ((mant & 0x3FFu) << 13);
+        }
+    } else if (expo == 0x1Fu) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((expo - 15u + 127u) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
 inline float bf16_bits_to_f32(uint16_t h) {
     uint32_t u = (uint32_t) h << 16;
     float    v;

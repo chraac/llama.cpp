@@ -14,11 +14,13 @@ scal, no scheduler, no sync-manager init. On a Gaudi2 the claimed ops pass
 MXFP4 weights, decode *and* batched prefill), ADD, MUL, RMS_NORM and SWIGLU.
 
 A Llama-3.2-1B Q8_0 model runs end to end with the weights placed on the device
-automatically (**no `-ot`**): pp32 **820.3 t/s** (CPU 314.9) and tg16
-**31.77 t/s** (CPU 39.7). The decode graph's backend switches dropped 164 -> 68
-once the norm pair and SwiGLU were claimed. `-nkvo 1` is still required — the
-attention tower (`SET_ROWS`, `ROPE`, `FLASH_ATTN`, the attention matmuls) is
-unclaimed and needs the KV cache on the host.
+automatically (**no `-ot`**): pp32 **85.0 t/s** (CPU 314.9) and tg16
+**26.5 t/s** (CPU 39.7), measured with the real launcher. The KV cache stays on
+the host (`-nkvo 1`) but the device writes it: P1a pins host buffers into the
+device MMU, and `ROPE`/`SET_ROWS` run on the device over host-resident memory.
+The fused attention kernel exists and is card-verified, but is opt-in until
+per-op submits get cheap. (An earlier revision of this paragraph quoted
+820.3 / 31.77; those were mock-launcher numbers — see the plan's §0.1.)
 
 The FW-bring-up half (**H4 M1–M4**) is still open and *not needed for compute*:
 the driver loads no ARC FW, so every scal/FW transport (`GAUDI_SUBMIT=sched |
@@ -66,6 +68,9 @@ on the CPU backend and the scheduler inserts the boundary copy.
 | `MUL` | same-shape, or a rank-1 `{ne0}` weight broadcast over rows | f32 | one work item per row, K is the 64-lane loop; the broadcast form is the model-norm weight |
 | `RMS_NORM` | contiguous, same shape in/out | f32 | per-row sum of squares (`v_f32_reduce_add`), `v_f32_shuffle_b(.., 0x80, ..)` broadcast, `v_rsqrt_f32`; eps is a launcher-cached 4-byte device scalar |
 | `SWIGLU` | `ggml_swiglu_split` (two sources, not swapped) | f32 | `silu(gate) * up` — one op for the FFN's gate/up -> down, which also removes the gate/up panel copy per layer |
+| `SET_ROWS` | one 2-D plane, f32 rows, i64 indices | f16 / f32 dst | the KV-cache write: `dst[:, idx[t]] = src[:, t]`, 128 columns per work point for the f16 store (`convert_float128_to_half128` takes the float32 pair) |
+| `ROPE` | `GGML_ROPE_TYPE_NORMAL`, f32, `n_dims == ne0`, `ext_factor == 0`, no offset window | f32 | device cos/sin (`v_cos_f32`/`v_sin_f32`); the host folds `freq_base`, `freq_scale` and the `rope_freqs` factors into a pair-duplicated `inv_freq`; the pair partner is one shuffle |
+| `FLASH_ATTN_EXT` | decode only (`q->ne[token] == 1`), f16 K/V, f32 q, mask on, no sinks / ALiBi / softcap, head_dim 64, GQA | f16 K/V | **opt-in (`GGML_GAUDI_ATTN=1`)**: the fused replacement for CONT→kq→SOFT_MAX→kqv. One work point per q head with a vector online softmax. Loses to the CPU tower until S11 makes per-op submits cheap — see the knob table |
 | `MUL_MAT` | **GEMV + batched GEMV** — one output row per weight row, activation dim1 = batch tokens; contiguous; no broadcast/repeat dims | f32, Q8_0, Q4_0, MXFP4 → f32 for any n; f16/bf16 decode-only (n = 1) | f16/bf16 upconvert exactly and reuse the f32 MAC; Q8_0/Q4_0/MXFP4 take the int8 MAC over an N-fastest repack (K % 32 == 0, pads rows to 256). MXFP4 decodes its E2M1 nibbles through a 16-entry `shuffle.i8` LUT and carries an f32 E8M0 scale plane (catalogue K18/K19). n > 1 is index-space dim1 — one launch covers the prompt, which also makes the loader's 512-token weight probe pass (catalogue K16) |
 
 One-time repack memory: quantized weights materialise an N-padded copy on first
@@ -86,6 +91,8 @@ arena (see *Memory*).
 | `GGML_GAUDI_SO_PER_PART` | `0`: share one SOB across partitions instead of one slot per partition (default on; A/B probe) |
 | `GGML_GAUDI_SO_FIXED` | hex: pin the completion SOB offset (probe override) |
 | `GGML_GAUDI_HOST_BUFT` | `0`: stop claiming host buffers for GAUDI ops (P1a; **on by default**). Host tensors are pinned into the device MMU with `hlthunk_host_memory_map` on first use and descriptors carry the returned VA; `tensor->data` stays the host pointer. This is what lets a host-resident KV cache (including the CPU buft that `-nkvo 1` uses) be read and written by TPCs without a whole-cache copy, and it gates the P1b `ROPE`/`SET_ROWS` claims. Measured (Llama-3.2-1B Q8_0, `-p 32 -n 16 -nkvo 1`): off 82.4 / 17.8 t/s, on 83.5 / 20.8, on + P1b 85.0 / 26.5 |
+| `GGML_GAUDI_ATTN` | `1`: claim the fused `FLASH_ATTN_EXT` node (P1c). Off by default: measured on the card (Llama-3.2-1B Q8_0, `-p 32 -n 16 -nkvo 1`) the fused path costs one launch per layer and the kernel itself is ~free — the 26.46 → 23.27 t/s delta is 3.85 ms/token ÷ 16 layers ≈ the 260 µs launch floor, and 24.64 → 20.79 at `-d 512`. It becomes the faster path once one CS carries a whole graph pass (S11) |
+| `GGML_GAUDI_CLAIM_TRACE` | `1`: log why a candidate `FLASH_ATTN_EXT` node is not claimed |
 | `GGML_GAUDI_TPC_ROWS` | rows per work item for the f32 GEMV, 2/4/8/16 (default 1 — measured slower, catalogue K1) |
 | `GGML_GAUDI_GEMV_LANES` | `1`: lanes=rows f32 GEMV (K5 prototype; opt-in, measured parity) |
 | `GGML_GAUDI_Q8_TRACE` | `1`: step-by-step log of the quantized GEMV path (repack, quantize, launch) plus the backend lifecycle (init, buffer allocs, tensor set/get) |
