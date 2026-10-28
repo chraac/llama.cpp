@@ -260,6 +260,40 @@ class hlthunk_launcher final : public launcher {
                                                         batch_max_slots * sizeof(int32_t)
                                        : 0;
 
+        // Which earlier ops in this pass touched the buffers this op touches?
+        // RAW alone is not enough: the launcher's `scratch()` buffers are
+        // shared by SIZE, so a later writer can clobber one an earlier consumer
+        // has not read yet (WAR). Non-batch mode never sees that because every
+        // op is submitted and waited one at a time; in a pass it must be
+        // ordered, so an op depends on everyone that read OR wrote its ranges.
+        std::vector<uint32_t> deps;
+        if (batch_ && batch_op > 0) {
+            const uint32_t n_touch = d.n_inputs + d.n_outputs;
+            for (uint32_t t = 0; t < n_touch; t++) {
+                const uint64_t lo = d.tensors[t].device_addr;
+                const uint64_t hi = lo + view_bytes(d.tensors[t]);
+                for (const batch_writer & w : batch_writers_) {
+                    if (w.lo < hi && lo < w.hi &&
+                        std::find(deps.begin(), deps.end(), w.op) == deps.end()) {
+                        deps.push_back(w.op);
+                    }
+                }
+            }
+            if (deps.empty()) {
+                // nothing tracked (a buffer produced outside the pass, e.g. a
+                // weight): keep the conservative order after the previous op
+                deps.push_back(batch_op - 1);
+            }
+            if (env_on("GGML_GAUDI_BATCH_ALLDEPS")) {
+                // measurement knob: order against every earlier op in the pass
+                // (the "did we miss a writer?" falsifier)
+                deps.clear();
+                for (uint32_t i = 0; i < batch_op; i++) {
+                    deps.push_back(i);
+                }
+            }
+        }
+
         // ---- one staging image + one CS (H4 Phase 1: S1 + S3) ----
         // Every partition program is built into one contiguous image (slot i
         // at sram_cb_va_ + i*0x2000), staged by ONE DMA, then executed as ONE
@@ -353,11 +387,13 @@ class hlthunk_launcher final : public launcher {
                 // a shared slot only ever goes 0 -> 1 within the pass.
                 const uint32_t dslot = dcore < 4 ? dcore : 0;
                 const uint32_t slot  = so_per_part
-                                           ? (batch_ ? so_slot_for(qid) : so_slot[dslot]++)
+                                           ? (batch_ ? batch_so_next_[dslot]++ : so_slot[dslot]++)
                                            : 0;
                 pd.so.addr           = so_fixed != 0 ? (uint32_t) so_fixed : gaudi_so_addr(dcore, slot);
-                if (batch_ && !batch_push_wait(qid, dcore)) {
-                    return -1;  // consumer-side ordering chunk, on this queue
+                for (uint32_t dep : deps) {
+                    if (!batch_push_wait(qid, dcore, dep)) {
+                        return -1;  // consumer-side ordering chunk, on this queue
+                    }
                 }
                 cb::builder prog;
                 if (so_set) {
@@ -370,7 +406,9 @@ class hlthunk_launcher final : public launcher {
                     // publish this partition's completion to device memory; the
                     // execute's engine barrier holds the QMAN until the TPC is
                     // done, so the write lands after the work
-                    prog.msg_long(slot_base + (uint64_t) part * sizeof(int32_t), 1, cb::barrier::none);
+                    // slot index = pushed-partition count (a skipped partition
+                    // would otherwise leave a hole the consumer never polls)
+                    prog.msg_long(slot_base + (uint64_t) built * sizeof(int32_t), 1, cb::barrier::none);
                 }
                 prog.align_to(64);
                 const uint32_t cb_size = (uint32_t) prog.bytes().size();
@@ -397,9 +435,23 @@ class hlthunk_launcher final : public launcher {
             if (built == 0) {
                 return -1;
             }
-            // the next op's wait chunks poll these words
-            batch_prev_parts_ = built;
+            if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+                GGML_LOG_INFO("ggml-gaudi: batch op %u: %s parts %u deps %zu slots 0x%llx\n",
+                              batch_op, d.kernel_name, built, deps.size(),
+                              (unsigned long long) slot_base);
+            }
+            batch_op_recs_.push_back({ built, slot_base });
+            // record what this op wrote; GGML_GAUDI_BATCH_WAR=1 also records
+            // its inputs, so a later writer is ordered after an earlier reader
+            const uint32_t t_end = env_on("GGML_GAUDI_BATCH_WAR") ? d.n_inputs + d.n_outputs
+                                                                  : d.n_outputs;
+            for (uint32_t t = env_on("GGML_GAUDI_BATCH_WAR") ? 0 : d.n_inputs; t < t_end; t++) {
+                const uint64_t lo = d.tensors[t].device_addr;
+                batch_writers_.push_back({ lo, lo + view_bytes(d.tensors[t]), batch_op });
+            }
+            batch_prev_parts_ = built;  // diagnostics only (see BATCH_TRACE)
             batch_prev_slots_ = slot_base;
+            scratch_epoch_++;  // next op gets its own scratch slice
             return 0;  // synchronize() submits the whole pass
         }
         if (chunks.empty()) {
@@ -480,6 +532,7 @@ class hlthunk_launcher final : public launcher {
         }
         launches_++;
         timing::get().launches++;
+        scratch_epoch_++;
         return 0;
     }
 
@@ -501,7 +554,9 @@ class hlthunk_launcher final : public launcher {
         return ok ? 0 : -1;
     }
 
-    void set_pipeline(bool on) override { pipeline_ = on; }
+    // batch owns the SRAM image and defers submission to synchronize(), so the
+    // S8 pipeline ring (which would overlap the batch area) stays off
+    void set_pipeline(bool on) override { pipeline_ = on && !batch_; }
 
     int device_fd() const override { return session_ != nullptr ? session_->fd() : -1; }
 
@@ -512,7 +567,15 @@ class hlthunk_launcher final : public launcher {
         if (session_ == nullptr || bytes == 0) {
             return 0;
         }
-        const auto it = scratch_.find(bytes);
+        // Batch mode keys scratch by (op, size): two ops in one pass that use
+        // the same intermediate must not share a buffer. Ordering cannot fix
+        // aliasing — a consumer ordered after a later writer still reads the
+        // wrong data — so give each op its own slice. The epoch wraps at 16,
+        // which is more than a pass holds and bounds the allocation set.
+        const bool per_op_scratch = batch_ && env_on("GGML_GAUDI_BATCH_SCRATCH_EPOCH");
+        const uint64_t key = per_op_scratch ? (((scratch_epoch_ % 16) << 40) | bytes)
+                                           : (uint64_t) bytes;
+        const auto it = scratch_.find(key);
         if (it != scratch_.end()) {
             return it->second.va;
         }
@@ -560,30 +623,41 @@ class hlthunk_launcher final : public launcher {
     hlthunk_session::staging_buffer     batch_stage_{};
     hlthunk_session::staging_buffer     zero_buf_{};   // persistent zero page
     bool                                zero_ready_ = false;
-    std::map<uint32_t, uint32_t>        so_qid_slot_;      // batch: SO slot per queue
-    uint32_t                            so_slot_by_dcore_[4] = { 0, 0, 0, 0 };
+    // Dependency tracking for the pass. "Wait for the previous op" is not
+    // enough: inside one split the q/k/v GEMVs all read the norm from several
+    // ops earlier, so each op must wait on its actual writers. The launcher
+    // sees every operand view, so record each op's written ranges and look the
+    // next op's inputs up by range containment (covers views/offsets).
+    struct batch_op_rec {
+        uint32_t parts;  // partitions (= mailbox words) of the op
+        uint64_t slots;  // its mailbox slot base
+    };
+    struct batch_writer {
+        uint64_t lo, hi;  // written byte range
+        uint32_t op;      // pass-local op index
+    };
+    std::vector<batch_op_rec> batch_op_recs_;
+    std::vector<batch_writer> batch_writers_;
+
+    static uint64_t view_bytes(const gaudi_tensor_view & v) {
+        uint64_t n = 1;
+        for (uint32_t i = 0; i < GAUDI_MAX_DIMS; i++) {
+            if (v.dims[i] == 0) {
+                break;
+            }
+            n *= v.dims[i];
+        }
+        return n * (v.element_size != 0 ? v.element_size : 1);
+    }
+    uint32_t                            batch_so_next_[4] = { 0, 0, 0, 0 };  // per-pass SO slots
 
     // 8 MiB of CB image fits ~1000 chunks; 512 ops/pass is a soft cap (a pass
     // that overflows flushes mid-graph, which is still correct).
     static constexpr uint32_t batch_sram_max   = 8u << 20;
     static constexpr uint32_t batch_max_ops    = 512;
     static constexpr uint32_t batch_max_slots  = 24;
-    static constexpr uint32_t batch_ring       = 16;
-
-    // Batch mode keeps one SO slot per *queue* rather than per chunk: chunks on
-    // one queue are serial, so a shared slot only ever goes 0 -> 1, while
-    // distinct queues must not share one (N1/S9 overflow hazard).
-    uint32_t so_slot_for(uint32_t qid) {
-        const auto it = so_qid_slot_.find(qid);
-        if (it != so_qid_slot_.end()) {
-            return it->second;
-        }
-        const uint32_t dcore = gaudi2_qid_dcore(qid);
-        uint32_t &     next  = so_slot_by_dcore_[dcore < 4 ? dcore : 0];
-        const uint32_t slot  = next++;
-        so_qid_slot_[qid]   = slot;
-        return slot;
-    }
+    static constexpr uint32_t batch_ring_max   = 16;
+    uint32_t                  batch_ring       = 16;  // GGML_GAUDI_BATCH_RING
 
     bool ensure_batch() {
         if (batch_ready_) {
@@ -601,6 +675,12 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: batch: wait_so kernel missing\n");
             return false;
         }
+        if (const char * v = getenv("GGML_GAUDI_BATCH_RING"); v != nullptr && v[0] != '\0') {
+            const unsigned long n = strtoul(v, nullptr, 0);
+            if (n >= 1 && n <= batch_ring_max) {
+                batch_ring = (uint32_t) n;
+            }
+        }
         const uint64_t bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots * sizeof(int32_t);
         mail_handle_ = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
         mail_va_     = mail_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), mail_handle_, 0) : 0;
@@ -616,7 +696,12 @@ class hlthunk_launcher final : public launcher {
         }
         one_handle_ = hlthunk_device_memory_alloc(session_->fd(), 64, 0, true, false);
         one_va_     = one_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), one_handle_, 0) : 0;
-        const int32_t one = 1;
+        // the value producers publish AND the value waits require; set them
+        // apart to prove the waits are really gating (GGML_GAUDI_BATCH_TARGET)
+        int32_t one = 1;
+        if (const char * v = getenv("GGML_GAUDI_BATCH_TARGET"); v != nullptr && v[0] != 0) {
+            one = (int32_t) strtoul(v, nullptr, 0);
+        }
         if (one_va_ != 0 && !session_->copy_h2d_direct(one_va_, &one, sizeof(one))) {
             GGML_LOG_ERROR("ggml-gaudi: batch: target word init failed\n");
             return false;
@@ -644,28 +729,36 @@ class hlthunk_launcher final : public launcher {
 
     // copy one chunk into the pass image and record it
     bool batch_push(const std::vector<uint8_t> & cb, uint32_t qid) {
-        if (batch_sram_used_ + 0x2000 > batch_sram_max) {
+        if (cb.size() > 0x1000) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: CB %zu B overflows the 0x1000 slot\n", cb.size());
+            return false;
+        }
+        if (batch_sram_used_ + 0x1000 > batch_sram_max) {
             GGML_LOG_ERROR("ggml-gaudi: batch: pass image full (%u B)\n", batch_sram_used_);
             return false;
         }
         uint8_t * dst = static_cast<uint8_t *>(batch_stage_.host) + batch_sram_used_;
-        memset(dst, 0, 0x2000);
+        memset(dst, 0, 0x1000);
         memcpy(dst, cb.data(), cb.size());
         batch_chunks_.push_back({ batch_sram_va_ + batch_sram_used_, (uint32_t) cb.size(), qid });
-        batch_sram_used_ += 0x2000;
+        batch_sram_used_ += 0x1000;
         return true;
     }
 
-    // the consumer-side ordering chunk: spin on the previous op's words
-    bool batch_push_wait(uint32_t qid, uint32_t dcore) {
-        if (batch_prev_parts_ == 0 || wait_kernel_ == nullptr) {
+    // the consumer-side ordering chunk: spin on one dependency op's words
+    bool batch_push_wait(uint32_t qid, uint32_t dcore, uint32_t dep_op) {
+        if (dep_op >= batch_op_recs_.size() || wait_kernel_ == nullptr) {
+            return true;
+        }
+        const batch_op_rec & rec = batch_op_recs_[dep_op];
+        if (rec.parts == 0) {
             return true;
         }
         tpc::desc wd   = {};
-        wd.tensors[0]  = tpc::make_tensor_1d(batch_prev_slots_, batch_prev_parts_, 4);
+        wd.tensors[0]  = tpc::make_tensor_1d(rec.slots, rec.parts, 4);
         wd.tensors[1]  = tpc::make_tensor_1d(one_va_, 1, 4);
         wd.so.message  = 0x80000001u;
-        wd.so.addr     = gaudi_so_addr(dcore, so_slot_for(qid));
+        wd.so.addr     = gaudi_so_addr(dcore, batch_so_next_[dcore < 4 ? dcore : 0]++);
         wd.k.kernel_base_lo = (uint32_t) (wait_kernel_->device_addr & 0xFFFFFFFFu);
         wd.k.kernel_base_hi = (uint32_t) (wait_kernel_->device_addr >> 32);
         wd.k.tid[0][1]      = 1;
@@ -674,6 +767,24 @@ class hlthunk_launcher final : public launcher {
         b.msg_short_sob((uint16_t) (wd.so.addr & 0xFFFFu), 0, cb::sob_op::set, cb::barrier::none);
         tpc::build_program(b, wd, wait_kernel_->device_addr, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);
+        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: wait chunk qid %u dep %u words %u at 0x%llx target 0x%llx\n",
+                          qid, dep_op, rec.parts, (unsigned long long) rec.slots,
+                          (unsigned long long) one_va_);
+            static bool dumped = false;
+            if (!dumped) {
+                dumped = true;
+                const uint8_t * raw = b.bytes().data();
+                for (size_t off = b.bytes().size() > 96 ? b.bytes().size() - 96 : 0; off < b.bytes().size(); off += 16) {
+                    char line[160];
+                    int  n = snprintf(line, sizeof(line), "%04zx:", off);
+                    for (size_t i = 0; i < 16 && off + i < b.bytes().size(); i++) {
+                        n += snprintf(line + n, sizeof(line) - n, " %02x", raw[off + i]);
+                    }
+                    GGML_LOG_INFO("ggml-gaudi: waitcb %s\n", line);
+                }
+            }
+        }
         b.align_to(64);
         const std::vector<uint8_t> bytes(b.bytes().begin(), b.bytes().end());
         return batch_push(bytes, qid);
@@ -708,18 +819,34 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u, %zu chunks)\n",
                            (unsigned long long) seq, st, batch_chunks_.size());
         }
+        if (ok && env_on("GGML_GAUDI_BATCH_TRACE")) {
+            int32_t probe_words[8] = { 0 };
+            const uint64_t at = mail_va_ + (uint64_t) batch_ring_pos_ * batch_max_ops *
+                                            batch_max_slots * sizeof(int32_t);
+            if (session_->copy_d2h_direct(probe_words, at, sizeof(probe_words))) {
+                GGML_LOG_INFO("ggml-gaudi: batch words after pass: %d %d %d %d %d %d %d %d\n",
+                              probe_words[0], probe_words[1], probe_words[2], probe_words[3],
+                              probe_words[4], probe_words[5], probe_words[6], probe_words[7]);
+            }
+        }
         if (ok && zero_ready_ && ++batch_passes_ % batch_ring == 0) {
             const uint64_t ring_bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots *
                                         sizeof(int32_t);
             ok = session_->staging_upload(zero_buf_, mail_va_, ring_bytes);
+        }
+        // measurement knob: does a device write into host-mapped memory (the
+        // -nkvo 1 KV cache) become visible to the CPU before the CS retires?
+        if (const char * v = getenv("GGML_GAUDI_BATCH_DELAY_US"); v != nullptr && v[0] != '\0') {
+            usleep((useconds_t) strtoul(v, nullptr, 0));
         }
         batch_chunks_.clear();
         batch_sram_used_ = 0;
         batch_ops_       = 0;
         batch_prev_parts_ = 0;
         batch_prev_slots_ = 0;
-        so_qid_slot_.clear();
-        so_slot_by_dcore_[0] = so_slot_by_dcore_[1] = so_slot_by_dcore_[2] = so_slot_by_dcore_[3] = 0;
+        batch_op_recs_.clear();
+        batch_writers_.clear();
+        batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
         batch_ring_pos_ = (batch_ring_pos_ + 1) % batch_ring;
         launches_++;
         timing::get().launches++;
@@ -814,7 +941,8 @@ class hlthunk_launcher final : public launcher {
         uint64_t handle;
         uint64_t va;
     };
-    std::map<size_t, scratch_alloc> scratch_;  // launcher-owned intermediates, by byte size
+    std::map<uint64_t, scratch_alloc> scratch_;  // keyed by (op,size) in batch mode, else size
+    uint64_t                          scratch_epoch_ = 0;
     uint64_t                       sram_cb_va_ = 0;
     uint32_t                       sram_parts_ = 1;  // TPCs used to split the index space
     std::vector<uint32_t>          tpc_ids_;         // linear TPC indices (0..23) in use
