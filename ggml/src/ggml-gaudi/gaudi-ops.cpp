@@ -483,6 +483,115 @@ uint64_t scalar_f32_ensure(int fd, float v) {
     return a.va;
 }
 
+// P1b: the rope frequency factors live in a (usually device-resident) model
+// tensor, but the table that folds them into inv_freq is built on the host.
+// Read them back on every dispatch rather than caching by tensor pointer: the
+// tests reuse addresses for tensors with different contents, and a stale hit
+// there is silent (the upload itself is still deduped by content hash, so the
+// only cost is one small D2H read per rope op — and none at all for a model
+// without rope_freqs, like Llama-3.2).
+bool rope_factors_read(int fd, const ggml_tensor * f, int n_dims, std::vector<float> & out) {
+    if (f == nullptr) {
+        return true;
+    }
+    out.assign((size_t) n_dims / 2, 1.0f);
+    const size_t bytes = std::min<size_t>(out.size() * sizeof(float), ggml_nbytes(f));
+    if (f->buffer != nullptr && ggml_backend_buffer_is_host(f->buffer)) {
+        memcpy(out.data(), f->data, bytes);
+        return true;
+    }
+    if (!ggml::gaudi::gaudi_session_for_fd(fd).copy_d2h(out.data(), (uint64_t) f->data, bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: rope factors read-back failed\n");
+        return false;
+    }
+    return true;
+}
+
+// P1b: the pair-exchange shuffle direction table. The direction operand is
+// indexed by each element's BYTE offset (f32 lane l reads byte 4l) and the
+// hardware resolves source = (l & ~15) | (bit5 ? 8 : 0) | (dir & 7) inside the
+// destination lane's own 16-lane group (measured with sim-shuf_probe). Bits 3,
+// 4 and 6 are ignored; 0x80 enables the shuffle. Constant for every rope op, so
+// it is uploaded once per fd like the MXFP4 LUT.
+uint64_t rope_dir_ensure(int fd) {
+    static std::map<int, uint64_t> g_dirs;
+
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    if (auto it = g_dirs.find(fd); it != g_dirs.end()) {
+        return it->second;
+    }
+    uint8_t dir[256];
+    for (int i = 0; i < 256; i++) {
+        const int lane = i >> 2;  // 4 bytes per f32 element
+        dir[i] = (uint8_t) (((lane & 8) ? 0x20 : 0x00) | ((lane & 7) ^ 1) | 0x80);
+    }
+    repack_alloc a = repack_alloc_device(fd, sizeof(dir));
+    if (a.va == 0) {
+        return 0;
+    }
+    if (!ggml::gaudi::gaudi_session_for_fd(fd).copy_h2d(a.va, dir, sizeof(dir))) {
+        GGML_LOG_ERROR("ggml-gaudi: rope direction upload failed\n");
+        return 0;
+    }
+    g_dirs[fd] = a.va;
+    return a.va;
+}
+
+// P1b: the RoPE tables the device kernel consumes, built once per distinct
+// (freq params, factors) and cached by content hash — they are immutable.
+//
+//   tab[0 .. n_dims)   inv_freq, PAIR-DUPLICATED (entry 2p == entry 2p+1), so
+//                      theta = pos * tab[l] is already the per-lane angle
+//   tab[n_dims .. 2n)  lane sign: -1 on even lanes, +1 on odd
+//                      (y = x*cos + partner*sin*sign)
+//
+// inv_freq[p] folds freq_base, freq_scale and the per-layer rope_freqs factors:
+// ggml's theta for pair p is pos * freq_scale * freq_base^(-2p/n_rot) /
+// factors[p], so nothing transcendental has to run on the device. Built in
+// double here; the CPU oracle's own float iterative multiply differs by ~1e-5
+// rad at ctx-length angles, far below the 5e-4 NMSE gate.
+uint64_t rope_table_ensure(int fd, int n_dims, float freq_base, float freq_scale, const float * factors) {
+    static std::map<std::pair<int, uint64_t>, uint64_t> g_tabs;
+
+    std::vector<float> tab((size_t) 2 * n_dims, 0.0f);
+    for (int p = 0; p < n_dims / 2; p++) {
+        const double ff  = factors != nullptr ? (double) factors[p] : 1.0;
+        const double inv = std::pow((double) freq_base, -2.0 * (double) p / (double) n_dims) *
+                           (double) freq_scale / ff;
+        tab[2 * p]              = (float) inv;
+        tab[2 * p + 1]          = (float) inv;
+        tab[n_dims + 2 * p]     = -1.0f;  // even lane: x*cos - partner*sin
+        tab[n_dims + 2 * p + 1] = 1.0f;   // odd lane:  x*cos + partner*sin
+    }
+
+    // FNV-1a over the table: the key IS the content, so a changed freq_base,
+    // freq_scale or factor set can never hit a stale upload
+    uint64_t h = 1469598103934665603ull;
+    for (float v : tab) {
+        uint32_t bits;
+        memcpy(&bits, &v, sizeof(bits));
+        h = (h ^ bits) * 1099511628211ull;
+    }
+
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    const auto key = std::make_pair(fd, h);
+    if (auto it = g_tabs.find(key); it != g_tabs.end()) {
+        return it->second;
+    }
+    repack_alloc a = repack_alloc_device(fd, tab.size() * sizeof(float));
+    if (a.va == 0) {
+        return 0;
+    }
+    if (!ggml::gaudi::gaudi_session_for_fd(fd).copy_h2d(a.va, tab.data(), tab.size() * sizeof(float))) {
+        GGML_LOG_ERROR("ggml-gaudi: rope table upload failed\n");
+        return 0;
+    }
+    g_tabs[key] = a.va;
+    return a.va;
+}
+
 }  // namespace
 
 namespace ggml::gaudi {
@@ -768,6 +877,85 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
                 d.tensors[1]     = { eps_va, { 1, 0, 0, 0, 0 }, 4, {} };
                 d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
+                d.n_inputs       = 2;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_ROPE:
+            {
+                // P1b: NORMAL-mode f32 rope with the device-side cos/sin. The
+                // per-pair inverse frequency (freq_base, freq_scale and the
+                // rope_freqs factors folded together) is a host-built table
+                // cached by content, so nothing transcendental runs per token.
+                const ggml_tensor * a = dst->src[0];  // {n_rot, n_head, n_tok}
+                const ggml_tensor * b = dst->src[1];  // pos, I32
+                const ggml_tensor * f = dst->src[2];  // optional freq factors
+                const int           fd = l.device_fd();
+                if (a == nullptr || b == nullptr || fd < 0) {
+                    return false;
+                }
+
+                const int32_t * op = (const int32_t *) dst->op_params;
+                const int       n_dims = op[1];
+                float           freq_base, freq_scale, attn_factor;
+                memcpy(&freq_base,   op + 5, sizeof(float));
+                memcpy(&freq_scale,  op + 6, sizeof(float));
+                memcpy(&attn_factor, op + 8, sizeof(float));
+
+                std::vector<float> factors;
+                if (!rope_factors_read(fd, f, n_dims, factors)) {
+                    return false;
+                }
+                const uint64_t tab_va = rope_table_ensure(fd, n_dims, freq_base, freq_scale,
+                                                          f != nullptr ? factors.data() : nullptr);
+                const uint64_t af_va  = ggml::gaudi::gaudi_scalar_f32(fd, attn_factor);
+                const uint64_t dir_va = rope_dir_ensure(fd);
+                if (tab_va == 0 || af_va == 0 || dir_va == 0) {
+                    return false;
+                }
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = "ggml_rope_f32";
+                d.index_space[0] = (uint32_t) a->ne[1];          // heads
+                d.index_space[1] = (uint32_t) a->ne[2];          // tokens
+                d.index_space[2] = (uint32_t) (n_dims / 64);     // 64-lane chunks
+                d.tensors[0]     = gaudi_tensor_view(a, fd);
+                d.tensors[1]     = { gaudi_tensor_addr(b, fd), { (uint32_t) b->ne[0], 0, 0, 0, 0 }, 4, {} };
+                d.tensors[2]     = { tab_va, { (uint32_t) (2 * n_dims), 0, 0, 0, 0 }, 4, {} };
+                d.tensors[3]     = { af_va,  { 1, 0, 0, 0, 0 }, 4, {} };
+                d.tensors[4]     = { dir_va, { 256, 0, 0, 0, 0 }, 1, {} };
+                d.tensors[5]     = gaudi_tensor_view(dst, fd);
+                d.n_inputs       = 5;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_SET_ROWS:
+            {
+                // P1b: the KV-cache write. src[0] = the rows to store (f32),
+                // src[1] = the i64 destination rows, and the op's *result* is
+                // a view of the cache (src[2] == the cache tensor), so dst's
+                // descriptor is the cache plane and the store is in place.
+                // Under `-nkvo 1` that plane is host memory: P1a pins it and
+                // the descriptor carries the driver VA, which is what lets the
+                // write happen on the device without moving the cache.
+                const ggml_tensor * rows = dst->src[0];
+                const ggml_tensor * idx  = dst->src[1];
+                if (rows == nullptr || idx == nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                const uint32_t nc = (uint32_t) dst->ne[0];
+                const uint32_t nr = (uint32_t) rows->ne[1];
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = dst->type == GGML_TYPE_F16 ? "ggml_set_rows_f16" : "ggml_set_rows_f32";
+                // f16 stores are 128 elements wide (one converted f32 pair),
+                // f32 stores are one 64-lane vector
+                d.index_space[0] = dst->type == GGML_TYPE_F16 ? (nc + 127) / 128 : (nc + 63) / 64;
+                d.index_space[1] = nr;              // source rows
+                d.tensors[0]     = gaudi_tensor_view(rows, l.device_fd());
+                // i64 indices seen as i32 pairs: element 2t is the row
+                d.tensors[1]     = { gaudi_tensor_addr(idx, l.device_fd()), { 2 * nr, 0, 0, 0, 0 }, 4, {} };
+                d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
                 return l.launch(d) == 0;

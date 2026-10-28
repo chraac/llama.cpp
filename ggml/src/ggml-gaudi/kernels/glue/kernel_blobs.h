@@ -42,4 +42,14 @@ extern unsigned char _binary___rms_norm_f32_gaudi2_o_start[];
 extern unsigned char _binary___rms_norm_f32_gaudi2_o_end[];
 extern unsigned char _binary___swiglu_f32_gaudi2_o_start[];
 extern unsigned char _binary___swiglu_f32_gaudi2_o_end[];
+// P1b: RoPE (device cos/sin) + the KV-cache row scatter (f16 / f32 cache)
+extern unsigned char _binary___rope_f32_gaudi2_o_start[];
+extern unsigned char _binary___rope_f32_gaudi2_o_end[];
+extern unsigned char _binary___set_rows_f16_gaudi2_o_start[];
+extern unsigned char _binary___set_rows_f16_gaudi2_o_end[];
+extern unsigned char _binary___set_rows_f32_gaudi2_o_start[];
+extern unsigned char _binary___set_rows_f32_gaudi2_o_end[];
+// probe: f32 SHUFFLE direction encoding
+extern unsigned char _binary___shuf_probe_gaudi2_o_start[];
+extern unsigned char _binary___shuf_probe_gaudi2_o_end[];
 }

@@ -85,7 +85,7 @@ arena (see *Memory*).
 | `GGML_GAUDI_SO_SET` | `0`: do not reset the completion SOB inside each launch CB (default on — makes sustained launches safe) |
 | `GGML_GAUDI_SO_PER_PART` | `0`: share one SOB across partitions instead of one slot per partition (default on; A/B probe) |
 | `GGML_GAUDI_SO_FIXED` | hex: pin the completion SOB offset (probe override) |
-| `GGML_GAUDI_HOST_BUFT` | `1`: claim host buffers for GAUDI ops (P1a). Host tensors are pinned into the device MMU with `hlthunk_host_memory_map` on first use and descriptors carry the returned VA; `tensor->data` stays the host pointer. Off by default — it changes scheduler placement globally. This is what lets a host-resident KV cache (including the CPU buft that `-nkvo 1` uses) be read by TPCs without a whole-cache copy |
+| `GGML_GAUDI_HOST_BUFT` | `0`: stop claiming host buffers for GAUDI ops (P1a; **on by default**). Host tensors are pinned into the device MMU with `hlthunk_host_memory_map` on first use and descriptors carry the returned VA; `tensor->data` stays the host pointer. This is what lets a host-resident KV cache (including the CPU buft that `-nkvo 1` uses) be read and written by TPCs without a whole-cache copy, and it gates the P1b `ROPE`/`SET_ROWS` claims. Measured (Llama-3.2-1B Q8_0, `-p 32 -n 16 -nkvo 1`): off 82.4 / 17.8 t/s, on 83.5 / 20.8, on + P1b 85.0 / 26.5 |
 | `GGML_GAUDI_TPC_ROWS` | rows per work item for the f32 GEMV, 2/4/8/16 (default 1 — measured slower, catalogue K1) |
 | `GGML_GAUDI_GEMV_LANES` | `1`: lanes=rows f32 GEMV (K5 prototype; opt-in, measured parity) |
 | `GGML_GAUDI_Q8_TRACE` | `1`: step-by-step log of the quantized GEMV path (repack, quantize, launch) plus the backend lifecycle (init, buffer allocs, tensor set/get) |

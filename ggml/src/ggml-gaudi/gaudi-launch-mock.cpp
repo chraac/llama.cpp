@@ -502,6 +502,76 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // P1b: RoPE reference over the descriptor's tables. The kernel computes
+    // cos/sin on the device with a polynomial, the mock uses libm, so a
+    // card-vs-mock diff of these outputs is at the 1e-6 level, not zero.
+    int compute_rope_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 5 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_rope_f32: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x   = d.tensors[0];
+        const gaudi_tensor_view & tab = d.tensors[2];
+        const gaudi_tensor_view & o   = d.tensors[5];
+        if (x.element_size != 4 || tab.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_rope_f32: non-f32 operand%c", 10);
+            return -1;
+        }
+        const uint32_t nd = x.dims[0];
+        const uint32_t nh = x.dims[1] == 0 ? 1u : x.dims[1];
+        const uint32_t nt = x.dims[2] == 0 ? 1u : x.dims[2];
+
+        const int32_t * pos = (const int32_t *) d.tensors[1].device_addr;
+        const float *   inv = (const float *) tab.device_addr;
+        const float *   sgn = inv + nd;
+        const float     af  = *(const float *) d.tensors[3].device_addr;
+
+        const float * px = (const float *) x.device_addr;
+        float *       po = (float *) o.device_addr;
+
+        for (uint32_t t = 0; t < nt; t++) {
+            for (uint32_t h = 0; h < nh; h++) {
+                const size_t row = ((size_t) t * nh + h) * nd;
+                for (uint32_t l = 0; l < nd; l++) {
+                    const double th = (double) pos[t] * (double) inv[l];
+                    const double c  = std::cos(th) * (double) af;
+                    const double s  = std::sin(th) * (double) af;
+                    po[row + l] = (float) ((double) px[row + l] * c +
+                                           (double) px[row + (l ^ 1)] * s * (double) sgn[l]);
+                }
+            }
+        }
+        return 0;
+    }
+
+    // P1b: the KV-cache scatter. idx is the i64 plane seen as i32 pairs, so
+    // the destination row of source row t is element 2t.
+    int compute_set_rows(const gaudi_launch_desc & d, bool f16) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: set_rows: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & s = d.tensors[0];
+        const gaudi_tensor_view & o = d.tensors[2];
+        const uint32_t            nc = s.dims[0];
+        const uint32_t            nr = s.dims[1] == 0 ? 1u : s.dims[1];
+
+        const int32_t * idx = (const int32_t *) d.tensors[1].device_addr;
+        const float *   ps  = (const float *) s.device_addr;
+        for (uint32_t t = 0; t < nr; t++) {
+            const int32_t row = idx[2 * t];
+            for (uint32_t c = 0; c < nc; c++) {
+                const float v = ps[(size_t) t * nc + c];
+                if (f16) {
+                    ((ggml_fp16_t *) o.device_addr)[(size_t) row * nc + c] = GGML_FP32_TO_FP16(v);
+                } else {
+                    ((float *) o.device_addr)[(size_t) row * nc + c] = v;
+                }
+            }
+        }
+        return 0;
+    }
+
     int launch(const gaudi_launch_desc & d) override {
         records_.push_back(d);
 
@@ -547,6 +617,18 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_swiglu_f32") == 0) {
             return compute_swiglu_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_rope_f32") == 0) {
+            return compute_rope_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_set_rows_f16") == 0) {
+            return compute_set_rows(d, /*f16*/ true);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_set_rows_f32") == 0) {
+            return compute_set_rows(d, /*f16*/ false);
         }
 
         // block-GEMV variants (H4 Phase 2): same CPU math — the blocking is

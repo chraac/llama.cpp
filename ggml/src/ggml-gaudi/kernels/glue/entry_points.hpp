@@ -49,7 +49,14 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_RMS_NORM_F32 = 12,
     // D7: fused SwiGLU (silu(gate) * up), one op for the FFN's gate/up -> down
     GGML_GAUDI2_KERNEL_SWIGLU_F32 = 13,
-    GGML_GAUDI2_KERNEL_COUNT      = 14,
+    // P1b: RoPE (NORMAL, f32) — device-side cos/sin plus the pair exchange
+    GGML_GAUDI2_KERNEL_ROPE_F32 = 14,
+    // P1b: KV-cache row scatter, f32 rows into an f16 / f32 cache
+    GGML_GAUDI2_KERNEL_SET_ROWS_F16 = 15,
+    GGML_GAUDI2_KERNEL_SET_ROWS_F32 = 16,
+    // probe (not a ggml op): pins the f32 SHUFFLE direction encoding
+    GGML_GAUDI2_KERNEL_SHUF_PROBE = 17,
+    GGML_GAUDI2_KERNEL_COUNT      = 18,
 };
 
 }  // namespace ggml::gaudi::glue

@@ -737,6 +737,18 @@ struct ggml_backend_gaudi_device_impl {
         return b;
     }
 
+    // P1a/P1b: host buffers are device-readable once hlthunk_host_memory_map
+    // pins them, and the whole attention-block path depends on it — the KV
+    // cache a `-nkvo 1` run keeps on the host is what SET_ROWS writes and what
+    // the attention tower reads. Measured on the card (Llama-3.2-1B Q8_0,
+    // -p 32 -n 16): host bufts on 83.5 / 20.8 t/s, plus P1b 85.0 / 26.5, versus
+    // 82.4 / 17.8 with them off. On by default; GGML_GAUDI_HOST_BUFT=0 restores
+    // the old placement (it is a global scheduler change, so keep the escape).
+    static bool host_buft_on() {
+        const char * v = getenv("GGML_GAUDI_HOST_BUFT");
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+    }
+
     static bool supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
         if (ggml_backend_gaudi_buffer_type_impl::is_gaudi(buft)) {
             return ggml_backend_gaudi_buffer_type_impl::from_buft(buft)->device == from_dev(dev)->device;
@@ -749,7 +761,7 @@ struct ggml_backend_gaudi_device_impl {
         // whole-cache copy around every attention node. Off by default: it
         // changes placement globally, including for tensors no op should read
         // over PCIe.
-        if (env_on("GGML_GAUDI_HOST_BUFT") && ggml_backend_buft_is_host(buft)) {
+        if (host_buft_on() && ggml_backend_buft_is_host(buft)) {
             return true;
         }
 
@@ -908,6 +920,111 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             return ggml_is_contiguous(op) && ggml_is_contiguous(a);
+        }
+
+        // P1b: ROPE, GGML_ROPE_TYPE_NORMAL only. The kernel rotates adjacent
+        // pairs over a 3-D {n_rot, n_head, n_tok} view, so the claim is
+        // deliberately narrow: f32, n_dims == ne0 (nothing outside the rotated
+        // window to copy through), no offset window, contiguous, and
+        // ext_factor == 0 (YaRN's ramp is not on the device; ggml's default
+        // for this model has it off). Both the with- and without-factors forms
+        // are claimed — the dispatcher folds the factors into inv_freq.
+        if (op->op == GGML_OP_ROPE) {
+            // P1b pays off only together with the cache write: claiming rope
+            // without SET_ROWS adds two launches per layer and removes no
+            // boundary (measured -23% decode). Both are gated on the host-buft
+            // knob so the pair always lands together.
+            if (!host_buft_on()) {
+                return false;
+            }
+            const struct ggml_tensor * a    = op->src[0];
+            const struct ggml_tensor * pos  = op->src[1];
+            const struct ggml_tensor * freq = op->src[2];
+            if (a == nullptr || pos == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || pos->type != GGML_TYPE_I32) {
+                return false;
+            }
+            if (freq != nullptr && freq->type != GGML_TYPE_F32) {
+                return false;
+            }
+
+            // op_params is int32_t[16]: n_dims, mode, ..., ext_factor, ...,
+            // n_offs (ggml_rope_impl's packing)
+            const int32_t n_dims = op->op_params[1];
+            const int32_t mode   = op->op_params[2];
+            const int32_t n_offs = op->op_params[15];
+            float         ext_factor;
+            memcpy(&ext_factor, op->op_params + 7, sizeof(ext_factor));
+
+            if (env_on("GGML_GAUDI_CLAIM_TRACE")) {
+                GGML_LOG_INFO("ggml-gaudi: rope probe: n_dims %d mode %d n_offs %d ext %g type %d ne0 %lld ne2 %lld po0 %lld cont %d/%d\n",
+                              n_dims, mode, n_offs, ext_factor, (int) op->type, (long long) a->ne[0],
+                              (long long) a->ne[2], (long long) pos->ne[0],
+                              (int) ggml_is_contiguous(a), (int) ggml_is_contiguous(op));
+            }
+            if (mode != GGML_ROPE_TYPE_NORMAL || ext_factor != 0.0f || n_offs != 0) {
+                return false;
+            }
+            if (n_dims != a->ne[0] || n_dims <= 0 || (n_dims % 64) != 0) {
+                return false;
+            }
+            if (pos->ne[0] != a->ne[2] || a->ne[3] != 1) {
+                return false;
+            }
+            if (freq != nullptr && freq->ne[0] < n_dims / 2) {
+                return false;
+            }
+            if (op->ne[0] != a->ne[0] || op->ne[1] != a->ne[1] || op->ne[2] != a->ne[2]) {
+                return false;
+            }
+            return ggml_is_contiguous(a) && ggml_is_contiguous(op);
+        }
+
+        // P1b: SET_ROWS, the KV-cache write. src[0] holds the f32 rows,
+        // src[1] the i64 destination rows, src[2] the cache the result views.
+        // Claimed for f16/f32 caches with a 64-multiple row width (the kernel
+        // writes whole 64-lane blocks and predicates only the tail); the
+        // v_trans element-row form (ne0 == 1) stays on the CPU, as does the
+        // i32-index variant. Placement only becomes reachable with
+        // GGML_GAUDI_HOST_BUFT=1, which accepts the host cache buffer.
+        if (op->op == GGML_OP_SET_ROWS) {
+            if (!host_buft_on()) {
+                return false;
+            }
+            const struct ggml_tensor * rows  = op->src[0];
+            const struct ggml_tensor * idx   = op->src[1];
+            const struct ggml_tensor * cache = op->src[2];
+            if (rows == nullptr || idx == nullptr || cache == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (rows->type != GGML_TYPE_F32 || idx->type != GGML_TYPE_I64) {
+                return false;
+            }
+            if (rows->ne[0] != op->ne[0] || rows->ne[2] != op->ne[2] || rows->ne[3] != op->ne[3]) {
+                return false;
+            }
+            if (idx->ne[0] != rows->ne[1] || idx->ne[1] != op->ne[2] || idx->ne[2] != op->ne[3]) {
+                return false;
+            }
+            // one 2-D plane only: the kernel scatters rows into a single
+            // {width, n_kv} cache. The multi-plane form (test-backend-ops'
+            // ne2/ne3 > 1 cases) broadcasts the index list over planes and
+            // stays on the CPU; llama's cache is {n_embd, kv_size, n_stream}
+            // with n_stream == 1, i.e. exactly one plane.
+            if (op->ne[2] != 1 || op->ne[3] != 1 || rows->ne[2] != 1 || rows->ne[3] != 1) {
+                return false;
+            }
+            if (op->ne[0] < 64 || (op->ne[0] % 64) != 0) {
+                return false;
+            }
+            return ggml_is_contiguous_rows(rows) && ggml_is_contiguous_rows(op) &&
+                   ggml_is_contiguous(idx) && rows->nb[0] == ggml_element_size(rows) &&
+                   ggml_row_size(op->type, op->ne[0]) == op->nb[1];
         }
 
         if (op->op != GGML_OP_ADD) {

@@ -63,8 +63,10 @@ struct SimTensor {
             sizes[i++] = d;
         }
         dtype = dt;
-        // 1 B (i8/u8), 2 B (bf16/f16) or 4 B (f32)
-        element_size = (dt == tpc_lib_api::DATA_F32) ? 4
+        // 1 B (i8/u8), 2 B (bf16/f16) or 4 B (f32/i32/u32)
+        element_size = (dt == tpc_lib_api::DATA_F32 || dt == tpc_lib_api::DATA_I32 ||
+                        dt == tpc_lib_api::DATA_U32)
+                           ? 4
                        : (dt == tpc_lib_api::DATA_I8 || dt == tpc_lib_api::DATA_U8) ? 1
                                                                                     : 2;
         size_t n = 1;
@@ -83,6 +85,12 @@ struct SimTensor {
     }
 
     float * f32() { return (float *) data.data(); }
+
+    int32_t * i32() { return (int32_t *) data.data(); }
+
+    uint8_t * u8() { return data.data(); }
+
+    uint16_t * f16() { return (uint16_t *) data.data(); }
 
     uint16_t * bf16() { return (uint16_t *) data.data(); }
 
