@@ -568,11 +568,17 @@ struct ggml_backend_gaudi_context {
 
         // eager loop (design-notes §3): launch node by node, synchronize once.
         // S8/S11-lite pipeline: submit every node without waiting and drain
-        // once at the end, so a decode graph pays one wait instead of one per
-        // op. Default on (`GGML_GAUDI_PIPELINE=0` restores the per-op waits).
+        // once at the end. It is OFF by default: a CS is FIFO only per queue,
+        // and an op's partitions span several queues, so a consumer partition
+        // can read a producer's output before the producer's partition on
+        // another queue has retired whenever the two use different index-space
+        // mappings (the K16 quantizer bug, and the e2e word-salad bug: the
+        // model is coherent only with per-op waits). Enable with
+        // `GGML_GAUDI_PIPELINE=1` for measurement until S11 orders chunks with
+        // SOB dependencies.
         const bool pipeline = [] {
             const char * v = getenv("GGML_GAUDI_PIPELINE");
-            return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+            return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
         }();
         ctx->launcher->set_pipeline(pipeline);
         for (int i = 0; i < cgraph->n_nodes; i++) {

@@ -919,9 +919,31 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         GGML_LOG_INFO("ggml-gaudi: %s trace: launching gemv (items %u)\n", q4 ? "q4" : "q8",
                                       d.index_space[0]);
                     }
+                    if (env_on("GGML_GAUDI_DUMP_GEMV")) {
+                        // canary: if the output still holds this after the
+                        // launch, the kernel's store loop never executed
+                        const float canary[8] = { -777.0f, -777.0f, -777.0f, -777.0f,
+                                                  -777.0f, -777.0f, -777.0f, -777.0f };
+                        ggml_backend_tensor_set(dst, canary, 0, sizeof(canary));
+                    }
                     const int rc = l.launch(d);
                     if (trace) {
                         GGML_LOG_INFO("ggml-gaudi: %s trace: gemv done rc=%d\n", q4 ? "q4" : "q8", rc);
+                    }
+                    if (rc == 0 && env_on("GGML_GAUDI_DUMP_GEMV")) {
+                        // diagnostic oracle: the same dispatch runs under the
+                        // mock (stub) with the same real weights/activations, so
+                        // comparing these lines between card and stub says
+                        // whether the device kernel or the wiring is wrong
+                        l.synchronize();
+                        float v[8] = {};
+                        float xv[4] = {};
+                        ggml_backend_tensor_get(dst, v, 0, sizeof(v));
+                        ggml_backend_tensor_get(dst->src[1], xv, 0, sizeof(xv));
+                        GGML_LOG_INFO("ggml-gaudi: DUMP_GEMV %s [%u x %u, k %u] x: %.6f %.6f %.6f %.6f "
+                                      "| out: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n", dst->name, n,
+                                      n_tok, k, xv[0], xv[1], xv[2], xv[3], v[0], v[1], v[2], v[3], v[4],
+                                      v[5], v[6], v[7]);
                     }
                     return rc == 0;
                 }

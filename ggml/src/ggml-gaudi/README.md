@@ -78,7 +78,7 @@ arena (see *Memory*).
 | --- | --- |
 | `GGML_GAUDI_LAUNCH` | launcher selection: `mock` (default/auto) \| `hlthunk` (real; falls back to mock without a device) |
 | `GAUDI_SUBMIT` | submission transport: `legacy` (default — direct user-CB CS chunks on the TPC queue; no FW needed) \| `sched` (f/w scal scheduler via the ECB envelope) \| `stream` (production scal ccb ring, plan §H3c). `sched`/`stream` need the FW bring-up and fall back with a clear log when it is absent |
-| `GGML_GAUDI_PIPELINE` | `0`: wait for every launch (default on — `graph_compute` submits all nodes and drains once; up to 64 in-flight SRAM launch slots) |
+| `GGML_GAUDI_PIPELINE` | `1`: pipelined submission — every node is submitted without waiting and the graph drains once (up to 64 in-flight SRAM launch slots). **Default off**: a CS is FIFO only per queue, and an op's partitions span several queues, so a consumer partition can read a producer's output before the producer's partition on another queue retired whenever their index-space mappings differ (the K16 quantizer bug and the e2e word-salad bug). Enable only for measurement until S11 adds SOB dependencies |
 | `GGML_GAUDI_TPC_PARTS` | TPC partitions per launch (default: the selected dcores' TPC count; 1 = single TPC) |
 | `GGML_GAUDI_TPC_DCORE_MASK` | dcores to launch on, 4 bits (default `0x1`; `0x3` is the measured sweet spot for large N, `0xf` works but flattens) |
 | `GGML_GAUDI_CS_SINGLE` | `0`: one CS + wait per partition instead of one multi-chunk CS (default on) |
