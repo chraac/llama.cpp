@@ -135,3 +135,53 @@ TEST(GemvQ8_0Gaudi2, K96N300Tail) { run_q8_case(96, 300); }
 // K16: batch axis — distinct activation columns, output {N, n}
 TEST(GemvQ8_0Gaudi2, K64N300T3)   { run_q8_case(64, 300, 3); }
 TEST(GemvQ8_0Gaudi2, K96N512T5)   { run_q8_case(96, 512, 5); }
+
+// K12 canary (a probe, not a gate): print the int8 MAC's lane -> row map.
+// With w(row r, k=0) = r % 128, x_q[0] = 1 and every scale 1, the natural
+// mapping gives out[l] = l % 128 (the repack pre-interleaves rows to invert
+// mac.i8's deinterleave, so the accumulator lanes should be natural order).
+// Anything else prints the source row each lane actually read.
+TEST(GemvQ8_0Gaudi2, LaneMapCanary) {
+    const uint64_t k = 32, n = 256, nb = 1, n_pad = 256;
+    SimTensor xq_t({k, 1}, tpc_lib_api::DATA_I8);
+    SimTensor xd_t({nb, 1}, tpc_lib_api::DATA_F32);
+    SimTensor wq_t({k * n_pad}, tpc_lib_api::DATA_I8);
+    SimTensor wd_t({n_pad, nb}, tpc_lib_api::DATA_F16);
+    SimTensor o_t({n, 1}, tpc_lib_api::DATA_F32);
+
+    xq_t.i8()[0] = 1;  // only k = 0 contributes
+    xd_t.f32()[0] = 1.0f;
+    for (uint64_t r = 0; r < 256; r++) {
+        const uint64_t pos = r < 128 ? 2 * r : 2 * (r - 128) + 1;
+        wq_t.i8()[pos] = (int8_t) (r % 128);
+        wd_t.f16()[r] = f16_bits_1_0();
+    }
+
+    SimHarness h;
+    h.in_defs.inputTensorNr = 4;
+    h.load_tensor(&h.in_defs.inputTensors[0], xq_t);
+    h.load_tensor(&h.in_defs.inputTensors[1], xd_t);
+    h.load_tensor(&h.in_defs.inputTensors[2], wq_t);
+    h.load_tensor(&h.in_defs.inputTensors[3], wd_t);
+    h.in_defs.outputTensorNr = 1;
+    h.load_tensor(&h.in_defs.outputTensors[0], o_t);
+
+    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_GEMV_Q8_0), tpc_lib_api::GLUE_SUCCESS);
+
+    std::vector<tpc_tests::TensorDesc2> descs = { xq_t.descriptor(), xd_t.descriptor(), wq_t.descriptor(),
+                                                  wd_t.descriptor(), o_t.descriptor() };
+    h.run(descs);
+
+    int bad = 0;
+    for (uint64_t l = 0; l < 256; l++) {
+        const double want = (double) (l % 128);
+        if ((double) o_t.f32()[l] != want) {
+            bad++;
+            if (bad <= 40) {
+                printf("[canary] lane %3llu: got %g want %g\n", (unsigned long long) l,
+                       (double) o_t.f32()[l], want);
+            }
+        }
+    }
+    printf("[canary] %d of 256 lanes differ from the natural map\n", bad);
+}
