@@ -112,6 +112,10 @@ class hlthunk_launcher final : public launcher {
         //                i.e. a gap *between* ops inside the pass (the pass-end
         //                delay knob cannot test producer->consumer visibility).
         batch_flush_each_ = env_on("GGML_GAUDI_BATCH_FLUSH_EACH");
+        // default ON (see the fallback in launch()); only an explicit =0 disables
+        if (const char * v = getenv("GGML_GAUDI_BATCH_PREVDEP"); v != nullptr && v[0] != '\0') {
+            batch_prevdep_ = strcmp(v, "0") != 0;
+        }
         if (const char * v = getenv("GGML_GAUDI_BATCH_OP_DELAY"); v != nullptr && v[0] != '\0') {
             batch_op_delay_ = (uint32_t) strtoul(v, nullptr, 0);
         }
@@ -273,7 +277,8 @@ class hlthunk_launcher final : public launcher {
         if (batch_ && batch_flush_each_ && batch_ops_ > 0 && batch_flush() != 0) {
             return -1;
         }
-        if (batch_ && batch_ops_ >= batch_max_ops && batch_flush() != 0) {
+        if (batch_ && (batch_ops_ >= batch_max_ops || batch_chunks_.size() >= batch_max_chunks) &&
+            batch_flush() != 0) {
             return -1;  // soft cap: flushing mid-graph is still correct
         }
         const uint32_t batch_op  = batch_ ? batch_ops_++ : 0;
@@ -294,16 +299,63 @@ class hlthunk_launcher final : public launcher {
             for (uint32_t t = 0; t < n_touch; t++) {
                 const uint64_t lo = d.tensors[t].device_addr;
                 const uint64_t hi = lo + view_bytes(d.tensors[t]);
-                for (const batch_writer & w : batch_writers_) {
-                    if (w.lo < hi && lo < w.hi &&
-                        std::find(deps.begin(), deps.end(), w.op) == deps.end()) {
-                        deps.push_back(w.op);
+                // Newest writer per operand, walking the list backwards. An op
+                // that rewrites a buffer it also read leaves several
+                // overlapping writers; waiting for all of them costs a wait
+                // chunk each (a fused 16-op graph reached 755 chunks and the
+                // driver rejected the CS) and is redundant — the newest writer
+                // already waited for what it depends on. A writer whose every
+                // byte a newer one already covers is skipped; in practice
+                // overlapping writers are in-place ops with identical ranges,
+                // so this collapses to one dep per operand.
+                uint64_t c_lo = 0, c_hi = 0;
+                bool     have = false;
+                for (auto it = batch_writers_.rbegin(); it != batch_writers_.rend(); ++it) {
+                    if (it->lo >= hi || lo >= it->hi) {
+                        continue;  // no overlap with this operand
+                    }
+                    if (have && it->lo >= c_lo && it->hi <= c_hi) {
+                        continue;  // every byte of it is overwritten later
+                    }
+                    if (std::find(deps.begin(), deps.end(), it->op) == deps.end()) {
+                        deps.push_back(it->op);
+                    }
+                    c_lo = have ? std::min(c_lo, it->lo) : it->lo;
+                    c_hi = have ? std::max(c_hi, it->hi) : it->hi;
+                    have = true;
+                }
+            }
+            if (deps.empty() && env_on("GGML_GAUDI_BATCH_TRACE")) {
+                // the range check found no writer for any operand. Print the
+                // operand ranges, and (for the first few) everything the pass
+                // has written, so the missed edge can be read off the log.
+                static int dep_dumps = 0;
+                char       line[512];
+                int        n = snprintf(line, sizeof(line), "ggml-gaudi: no dep for op %u (%s):",
+                                        batch_op, d.kernel_name);
+                for (uint32_t t = 0; t < n_touch && n > 0 && (size_t) n + 40 < sizeof(line); t++) {
+                    n += snprintf(line + n, sizeof(line) - n, " 0x%llx+%llu",
+                                  (unsigned long long) d.tensors[t].device_addr,
+                                  (unsigned long long) view_bytes(d.tensors[t]));
+                }
+                GGML_LOG_INFO("%s\n", line);
+                if (dep_dumps < 4 && batch_op > 0) {
+                    dep_dumps++;
+                    for (const batch_writer & w : batch_writers_) {
+                        GGML_LOG_INFO("ggml-gaudi:   writer op %u 0x%llx..0x%llx\n", w.op,
+                                      (unsigned long long) w.lo, (unsigned long long) w.hi);
                     }
                 }
             }
-            if (deps.empty()) {
-                // nothing tracked (a buffer produced outside the pass, e.g. a
-                // weight): keep the conservative order after the previous op
+            if (deps.empty() && batch_prevdep_) {
+                // Conservative "wait for the previous op". ON by default even
+                // though the range tracking above normally finds every edge:
+                // measured 2026-10-28, disabling it turns the output to salad,
+                // and the ops that lose their dependency are `ggml_add_f32`
+                // and `ggml_quantize_q8_1` in passes whose op 0 wrote their
+                // input — i.e. the range containment misses an edge the
+                // previous-op order happens to cover. Fix the range check
+                // before trusting GGML_GAUDI_BATCH_PREVDEP=0.
                 deps.push_back(batch_op - 1);
             }
             if (env_on("GGML_GAUDI_BATCH_ALLDEPS")) {
@@ -336,6 +388,21 @@ class hlthunk_launcher final : public launcher {
         std::vector<uint8_t>                fallback_stage;
         std::vector<hlthunk_session::cb_at> chunks;
         uint32_t                            built = 0;  // partitions actually built
+        std::vector<uint32_t>               cur_qids;   // this op's partition queues
+
+        // Publish each dependency we are about to wait on. This is the first
+        // moment the pass knows the edge exists, and the producer's chunks are
+        // already in the list while none of ours are, so appending the signal
+        // chunks here still lands them between the producer's chunk and our
+        // wait chunk on every queue. Producers nobody consumes get no signal
+        // chunk at all.
+        if (batch_ && batch_pub_tpc_) {
+            for (uint32_t dep : deps) {
+                if (!batch_publish_op(dep)) {
+                    return -1;
+                }
+            }
+        }
 
         uint64_t so_fixed = 0;
         if (const char * v = getenv("GGML_GAUDI_SO_FIXED"); v != nullptr && v[0] != '\0') {
@@ -404,9 +471,9 @@ class hlthunk_launcher final : public launcher {
                 }
                 // S9 + N1: the completion SO lives in the submitting QMAN's
                 // own dcore (S9) and in that partition's own slot (N1), so a
-                // launch never writes one SOB from six QMANs. Batch mode uses
-                // one slot per queue instead: chunks on a queue are serial, so
-                // a shared slot only ever goes 0 -> 1 within the pass.
+                // launch never writes one SOB from six QMANs. Batch mode draws
+                // from one per-pass counter (one slot per chunk); the value only
+                // ever goes 0 -> 1 because every chunk resets its own slot first.
                 const uint32_t dslot = dcore < 4 ? dcore : 0;
                 const uint32_t slot  = so_per_part
                                            ? (batch_ ? batch_so_next_[dslot]++ : so_slot[dslot]++)
@@ -450,15 +517,9 @@ class hlthunk_launcher final : public launcher {
                     if (!batch_push(bytes, qid)) {
                         return -1;
                     }
-                    // the completion word this partition announces. It has to
-                    // come from a chunk the TPC cannot start early, because a
-                    // QMAN msg_long tail is NOT ordered after the work (batch
-                    // passes were incoherent with every ordering knob on, and
-                    // coherent with one op per pass — batch_push_publish()).
-                    if (batch_pub_tpc_ &&
-                        !batch_push_publish(qid, dcore, slot_base + (uint64_t) built * sizeof(int32_t))) {
-                        return -1;
-                    }
+                    // its publish word is pushed later, when (and only if) an
+                    // op in this pass turns out to wait on it
+                    cur_qids.push_back(qid);
                     built++;
                 } else {
                     memcpy(stage_image + (size_t) part * 0x2000, prog.bytes().data(), cb_size);
@@ -482,11 +543,15 @@ class hlthunk_launcher final : public launcher {
                               batch_op, d.kernel_name, built, d.n_inputs, d.n_outputs,
                               dl.empty() ? "none" : dl.c_str(), (unsigned long long) slot_base);
             }
-            batch_op_recs_.push_back({ built, slot_base });
+            batch_op_recs_.push_back({ built, slot_base, std::move(cur_qids), !batch_pub_tpc_ });
             // record what this op wrote; GGML_GAUDI_BATCH_WAR=1 also records
-            // its inputs, so a later writer is ordered after an earlier reader
-            const uint32_t t_end = env_on("GGML_GAUDI_BATCH_WAR") ? d.n_inputs + d.n_outputs
-                                                                  : d.n_outputs;
+            // its inputs, so a later writer is ordered after an earlier reader.
+            // NB the range is [first listed operand, n_inputs + n_outputs): with
+            // the inputs skipped the end must still be the operand count — it
+            // was `d.n_outputs` here, which made [n_inputs, n_outputs) empty for
+            // every op and left the whole pass ordered by the previous-op
+            // fallback alone (2026-10-28).
+            const uint32_t t_end = d.n_inputs + d.n_outputs;
             for (uint32_t t = env_on("GGML_GAUDI_BATCH_WAR") ? 0 : d.n_inputs; t < t_end; t++) {
                 const uint64_t lo = d.tensors[t].device_addr;
                 batch_writers_.push_back({ lo, lo + view_bytes(d.tensors[t]), batch_op });
@@ -661,6 +726,7 @@ class hlthunk_launcher final : public launcher {
     uint32_t batch_op_delay_  = 0;       // GGML_GAUDI_BATCH_OP_DELAY cycles (diagnostic)
     uint32_t batch_max_cb_    = 0;       // largest chunk CB pushed in this pass
     bool     batch_pub_tpc_   = true;    // publish from a TPC chunk (GGML_GAUDI_BATCH_PUB=msg for the old form)
+    bool     batch_prevdep_   = true;    // conservative dep; GGML_GAUDI_BATCH_PREVDEP=0 to disable
     uint64_t batch_sram_va_   = 0;      // SRAM base of the pass image
     uint32_t batch_sram_used_ = 0;      // bytes used in this pass
     uint32_t batch_ops_       = 0;      // ops enqueued in this pass
@@ -684,8 +750,10 @@ class hlthunk_launcher final : public launcher {
     // sees every operand view, so record each op's written ranges and look the
     // next op's inputs up by range containment (covers views/offsets).
     struct batch_op_rec {
-        uint32_t parts;  // partitions (= mailbox words) of the op
-        uint64_t slots;  // its mailbox slot base
+        uint32_t              parts;      // partitions (= mailbox words) of the op
+        uint64_t              slots;      // its mailbox slot base
+        std::vector<uint32_t> qids;       // each partition's queue (where its signal goes)
+        bool                  published;  // signal chunks pushed (first consumer)
     };
     struct batch_writer {
         uint64_t lo, hi;  // written byte range
@@ -710,6 +778,9 @@ class hlthunk_launcher final : public launcher {
     // that overflows flushes mid-graph, which is still correct).
     static constexpr uint32_t batch_sram_max   = 8u << 20;
     static constexpr uint32_t batch_max_ops    = 512;
+    // the driver rejected a 755-chunk CS outright (EINVAL), so keep a pass well
+    // under whatever that limit is; a flush mid-graph is always correct
+    static constexpr uint32_t batch_max_chunks = 256;
     static constexpr uint32_t batch_max_slots  = 24;
     static constexpr uint32_t batch_ring_max   = 16;
     uint32_t                  batch_ring       = 16;  // GGML_GAUDI_BATCH_RING
@@ -812,6 +883,31 @@ class hlthunk_launcher final : public launcher {
         batch_sram_used_ += 0x1000;
         if ((uint32_t) cb.size() > batch_max_cb_) {
             batch_max_cb_ = (uint32_t) cb.size();
+        }
+        return true;
+    }
+
+    // push one op's signal chunks, once. Called from the first consumer's
+    // launch, i.e. an op that nothing in the pass reads never publishes — the
+    // per-partition chunk and kernel launch is the whole per-op batch cost.
+    bool batch_publish_op(uint32_t op) {
+        if (op >= batch_op_recs_.size() || !batch_pub_tpc_) {
+            return true;
+        }
+        batch_op_rec & rec = batch_op_recs_[op];
+        if (rec.published) {
+            return true;
+        }
+        for (uint32_t p = 0; p < rec.parts && p < rec.qids.size(); p++) {
+            const uint32_t qid   = rec.qids[p];
+            const uint32_t dcore = gaudi2_qid_dcore(qid);
+            if (!batch_push_publish(qid, dcore, rec.slots + (uint64_t) p * sizeof(int32_t))) {
+                return false;
+            }
+        }
+        rec.published = true;
+        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: published op %u (%u part(s))\n", op, rec.parts);
         }
         return true;
     }
