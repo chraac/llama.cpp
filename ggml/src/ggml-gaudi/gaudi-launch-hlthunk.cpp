@@ -1191,12 +1191,12 @@ class hlthunk_launcher final : public launcher {
         //   mask 0x3 (12)      pp32 170.7  tg16 38.71   <- default
         //   mask 0xf (24)      pp32 219.1  tg16 34.15
         //
-        // Prefill scales with TPC count, decode regresses past 12 — and part of
-        // that regression is the SRAM ring below: a launch image is
-        // sram_parts_*8 KiB, so 24 partitions leave ONE slot (no pipelining)
-        // where 12 leave two. 0x3 therefore takes the prefill win without the
-        // decode loss; the full per-phase policy (0xf prefill / small decode)
-        // needs the ring decoupled from the partition count first.
+        // Prefill scales with TPC count; decode is flat from 6 to 12 and falls at
+        // 24 because a partition is a chunk plus its sync/publish and decode is
+        // chunk-bound (§22.2/§22.9), not because anything runs out: user SRAM is
+        // 48 MiB and the launch ring holds its 64-slot cap at every mask. 0xf
+        // therefore waits for the per-launch `parts` policy (prefill all, decode
+        // 6-12), which is where the remaining 219 t/s prefill point comes from.
         // Multi-dcore is safe since S9/N1 gave every partition its own SOB slot
         // and each launch resets it (h4-oracle-notes §7/§9/§13).
         uint32_t dcore_mask = 0x3u;
