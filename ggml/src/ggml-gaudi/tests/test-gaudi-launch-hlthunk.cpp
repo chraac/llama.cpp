@@ -420,14 +420,23 @@ TEST_F(HlthunkLauncherTest, SteadyStateLaunchDoesNoHostRemap) {
     ASSERT_EQ(l->launch(d), 0);
 
     EXPECT_EQ(t.host_map.n, 0u) << "the staging mapping must outlive the launch";
+    // every unmap site, not just the aggregate bucket: a warm launch must take
+    // none of them (h4-notes §25.6 splits the bucket per call site)
     EXPECT_EQ(t.unmap.n, 0u) << "each unmap is ~190 us on the card";
+    EXPECT_EQ(t.unmap_cb.n, 0u) << "no command-buffer lifetime per launch";
+    EXPECT_EQ(t.unmap_stage.n, 0u) << "no staging lifetime per launch";
+    EXPECT_EQ(t.unmap_copy.n, 0u) << "no per-chunk host remap";
+    EXPECT_EQ(t.unmap_d2h.n, 0u) << "no readback per launch";
     EXPECT_EQ(t.build.n, 2u) << "one CB build per launch";
     EXPECT_EQ(t.stage.n, 2u) << "one staging copy per launch";
     EXPECT_EQ(t.compute.n, 2u) << "one compute CS per launch";
 
     // teardown releases the two long-lived mappings the launcher owns
     l.reset();
-    EXPECT_EQ(t.unmap.n, 2u) << "staging image + its LIN_DMA CB, once each";
+    // teardown releases two long-lived mappings: the staging image (unmap_stage)
+    // and the LIN_DMA CB built over it (unmap_cb) — one each
+    EXPECT_EQ(t.unmap_stage.n, 1u) << "the staging image mapping";
+    EXPECT_EQ(t.unmap_cb.n, 1u) << "its LIN_DMA command buffer";
 
     unsetenv("GGML_GAUDI_TPC_PARTS");
 }

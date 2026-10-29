@@ -69,6 +69,11 @@ struct timing {
     bucket unmap;     // hlthunk_memory_unmap
     bucket submit;    // hlthunk_command_submission
     bucket wait;      // hlthunk_wait_for_cs
+    // who actually unmaps (h4-notes §25.6): the three sites that can
+    bucket unmap_cb;    // free_cb: a command-buffer lifetime ended
+    bucket unmap_stage; // staging_free: a staging buffer lifetime ended
+    bucket unmap_copy;  // copy_h2d_direct: per 64 KB chunk
+    bucket unmap_d2h;   // copy_d2h_direct: the host side of a readback
 
     size_t launches = 0;
 
@@ -95,6 +100,10 @@ struct timing {
         line("unmap", unmap, launches);
         line("submit", submit, launches);
         line("wait", wait, launches);
+        line("unmap_cb", unmap_cb, launches);
+        line("unmap_stg", unmap_stage, launches);
+        line("unmap_cpy", unmap_copy, launches);
+        line("unmap_d2h", unmap_d2h, launches);
         fflush(stderr);
     }
 };

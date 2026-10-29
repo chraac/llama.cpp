@@ -61,6 +61,8 @@ submit_transport gaudi_submit_transport_from_env() {
 }
 
 hlthunk_session::~hlthunk_session() {
+    // the persistent copy CB is ours to release (one unmap, at teardown)
+    free_cb(copy_cb_);
     // an attached fd is owned by the device/backend, not the session
     if (fd_ >= 0 && gaudi_sched_arc_debug_mode_active(fd_)) {
         gaudi_sched_arc_debug_mode_release(fd_);
@@ -159,7 +161,7 @@ bool hlthunk_session::alloc_cb(cb_buffer & cb, size_t payload_bytes) {
 
 void hlthunk_session::free_cb(cb_buffer & cb) {
     if (cb.device_va != 0 && ok()) {
-        scoped_timing t(timing::get().unmap);
+        scoped_timing t(timing::get().unmap_cb);
         hlthunk_memory_unmap(fd_, cb.device_va);
     }
     if (cb.host != nullptr) {
@@ -387,20 +389,24 @@ bool hlthunk_session::lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t si
     cb::builder b;
     b.lin_dma(src_va, dst_va, size, cb::barrier::none);
 
-    cb_buffer scratch;
-    if (!alloc_cb(scratch, b.bytes().size())) {
-        return false;
+    // one CB for every copy: a per-copy lifetime costs a ~194 us MMU teardown
+    // on the free, and the tensor paths make tens of copies per decode pass
+    if (!copy_cb_ready_ || copy_cb_.capacity < b.bytes().size()) {
+        free_cb(copy_cb_);
+        copy_cb_ready_ = alloc_cb(copy_cb_, b.bytes().size());
+        if (!copy_cb_ready_) {
+            return false;
+        }
     }
-    memcpy(scratch.host, b.bytes().data(), b.bytes().size());
+    memcpy(copy_cb_.host, b.bytes().data(), b.bytes().size());
 
-    const uint64_t seq = submit(scratch, (uint32_t) b.bytes().size(), copy_qid_);
+    const uint64_t seq = submit(copy_cb_, (uint32_t) b.bytes().size(), copy_qid_);
     uint32_t       cst = 0;
     const bool     okw = wait(seq, default_timeout_us, &cst);
     if (!okw || cst != GAUDI_HL_WAIT_CS_STATUS_COMPLETED) {
         fprintf(stderr, "ggml-gaudi: LIN_DMA copy failed (seq %llu, status %u)%c",
                 (unsigned long long) seq, cst, 10);
     }
-    free_cb(scratch);
     return seq != 0 && okw;
 }
 
@@ -508,7 +514,7 @@ void hlthunk_session::staging_free(staging_buffer & s) {
         free_cb(s.cb);
     }
     if (s.host_va != 0 && ok()) {
-        scoped_timing t(timing::get().unmap);
+        scoped_timing t(timing::get().unmap_stage);
         hlthunk_memory_unmap(fd_, s.host_va);
     }
     if (s.host != nullptr) {
@@ -569,7 +575,7 @@ bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t 
                     off, (unsigned long long) (dst_va + off));
         }
         {
-            scoped_timing t(timing::get().unmap);
+            scoped_timing t(timing::get().unmap_copy);
             hlthunk_memory_unmap(fd_, sva);
         }
     }
@@ -585,7 +591,7 @@ bool hlthunk_session::copy_d2h_direct(void * dst, uint64_t src_va, size_t size) 
         return false;
     }
     const bool ok = lin_dma_once(fd_, *this, src_va, dst_map, (uint32_t) size);
-    hlthunk_memory_unmap(fd_, dst_map);
+    { scoped_timing t(timing::get().unmap_d2h); hlthunk_memory_unmap(fd_, dst_map); }
     return ok;
 }
 

@@ -36,6 +36,7 @@
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-host-map.h"
 #include "gaudi-ops.h"
+#include "gaudi-timing.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 
@@ -546,7 +547,15 @@ struct ggml_backend_gaudi_context {
         return GGML_GAUDI_NAME;
     }
 
-    static void free(ggml_backend_t backend) { delete from_backend(backend); }
+    static void free(ggml_backend_t backend) {
+        // S4/S5 instrumentation, now reachable from the backend path too: with
+        // GGML_GAUDI_LAUNCH_TIMING=1 this prints the per-launch split
+        // (build / stage / compute + the session attributions) at teardown,
+        // which is how the k-independent fixed cost per run gets attributed
+        // (h4-notes §25 consequence 3). dump() self-guards on the env var.
+        ggml::gaudi::timing::get().dump("gaudi backend");
+        delete from_backend(backend);
+    }
 
     static void set_tensor_async(ggml_backend_t       backend,
                                  struct ggml_tensor * tensor,

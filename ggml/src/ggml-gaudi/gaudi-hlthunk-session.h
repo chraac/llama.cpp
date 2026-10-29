@@ -145,6 +145,14 @@ class hlthunk_session {
         size_t    capacity = 0;
         cb_buffer cb;                  // persistent LIN_DMA program
     };
+    // A command buffer for the small host<->device copies (set_tensor /
+    // get_tensor / buffer clears). Allocating one per copy cost a
+    // hlthunk_memory_unmap (~194 us on the card) per call, and a decode pass
+    // makes ~39 of them (h4-notes §25.6) -- the copy path gets the same
+    // treatment S4/S5 gave the launch staging image: allocate once, reuse.
+    cb_buffer copy_cb_;  // persistent LIN_DMA CB for lin_dma_copy
+    bool      copy_cb_ready_ = false;
+
     bool staging_alloc(staging_buffer & s, size_t bytes);
     void staging_free(staging_buffer & s);
     // copy the buffer's first `size` bytes to dst_va: one CS of <=64 KB LinDma
