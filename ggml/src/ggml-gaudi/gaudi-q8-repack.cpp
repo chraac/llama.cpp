@@ -28,22 +28,24 @@
 // Contract:
 //   src   row-contiguous ggml Q8_0: row r, block b -> { fp16 d; int8 qs[32] }
 //         at byte (r*nb + b)*34, nb = K/32
-//   dst_q byte k*N + blk*256 + p holds q_w of row blk*256 + (p>>1) + 128*(p&1)
+//   dst_q byte k*N + blk*256 + p holds q_w of row blk*256 + (p>>2) + 64*((p>>1)&1) + 128*(p&1)
 //   dst_d element b*N + row        holds that row's block-b fp16 scale
 //
-// The row interleave is the inverse of the measured `mac.i8` operand-to-lane
-// map (lane = 128*(p&1) + (p>>1), h4-oracle-notes §11): the MAC deinterleaves
-// its 256-byte operand, so storing row r at position 2r (r < 128) and
-// 2(r-128)+1 (r >= 128) puts the accumulator back in natural row order and one
-// contiguous 256-lane store writes it. w_d is NOT interleaved — the kernel
-// loads the scales at natural row indices and multiplies lanes directly.
-// Getting that backwards produces plausible-but-wrong results everywhere.
+// The interleave is the inverse of the measured `v_i8_mac_x2_b` operand-to-lane
+// map (lane L <- position p = 4*(L&63) + 2*((L>>7)&1) + ((L>>6)&1), pinned by
+// kernels/tests/x2_probe_test.cpp): the x2 MAC deinterleaves its four operand
+// windows, so storing row r at position 4*(r&63) + 2*((r>>7)&1) + ((r>>6)&1)
+// puts the accumulator back in natural row order and one contiguous 256-lane
+// store writes it. This replaced the single-operand `mac.i8` map
+// (2r / 2(r-128)+1) when the Q8_0 kernel moved to the int32 x2 form; Q4_0 and
+// MXFP4 still use that older map, so their repack functions keep the 2-way
+// formula. w_d is NOT interleaved — the kernel loads the scales at natural row
+// indices and multiplies lanes directly. Getting that backwards produces
+// plausible-but-wrong results everywhere.
 //
-// The weights stay at the full 8 bits: the kernel chains four `mac.i8`
-// products in an int16 lane, and 4 * 127 * 63 = 32004 <= INT16_MAX with the
-// 7-bit (63) activation the quantizer produces. Quantizing the weights to
-// 7 bits as well would allow an 8-deep chain but measured NMSE 5.0e-4-6.7e-4
-// against test-backend-ops' 5e-4 gate on the card, i.e. a fail.
+// The weights stay at the full 8 bits: the x2 kernel accumulates a whole
+// 32-element block in int32 (32 * 127 * 63 = 256032), so there is no wrap
+// budget to trade away.
 
 #include "gaudi-ops.h"
 
@@ -59,9 +61,10 @@ void q8_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
     for (uint32_t row = 0; row < n; ++row) {
         const uint32_t blk = row / 256;
         const uint32_t loc = row % 256;
-        // position inside the 256-byte weight window that the MAC deinterleaves
-        // back to lane `row`
-        const uint32_t  pos     = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        // position inside the 256-byte weight window that the x2 MAC
+        // deinterleaves back to lane `row`: lane L <- byte
+        // 4*(L&63) + 2*((L>>7)&1) + ((L>>6)&1)
+        const uint32_t  pos     = 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
         const uint8_t * blk_src = s + (size_t) row * nb * 34;
         for (uint32_t b = 0; b < nb; ++b) {
             const uint8_t * blk_data = blk_src + (size_t) b * 34;

@@ -23,21 +23,29 @@
 // instruction reaches only 16 rows and needs a 16->1 reduce per block, which is
 // break-even with f32 (measured reasoning in h4-oracle-notes §11).
 //
-// Row-interleaved repack: `mac.i8` deinterleaves its operands -- lane L takes
-// input position p = 2L (L < 128) and p = 2(L-128)+1 (L >= 128), measured with
-// `gaudi-bringup imac_probe`. Storing row r at input position 2r (r < 128) and
-// 2(r-128)+1 (r >= 128) puts row r back in lane r, so the accumulator comes out
-// in natural row order and one contiguous 256-lane store writes it. The repack
-// is a permutation, not a copy with padding.
+// Repack: the x2 integer MAC deinterleaves its operands four ways -- lane L
+// takes input position p = 4*(L&63) + 2*((L>>7)&1) + ((L>>6)&1), measured with
+// the sim probe kernels/x2_probe_gaudi2.c (kernels/tests/x2_probe_test.cpp:
+// a[4q+t] -> lane q + 64*t). The single-operand `mac.i8` map is a different
+// one (lane = 128*(p&1) + (p>>1), measured with `gaudi-bringup imac_probe`), so
+// the repack moved when the kernel did. Storing row r at input position
+// 4*(r&63) + 2*((r>>7)&1) + ((r>>6)&1) puts row r back in lane r, so the
+// accumulator comes out in natural row order and one contiguous 256-lane store
+// writes it. The repack is a permutation, not a copy with padding.
 //
-// Accumulator: `mac.i8` accumulates in int16 with ONE product per lane and
-// instruction, so two chained MACs hold 2 * 127 * 127 = 32258 (INT16_MAX is
-// 32767) and three wrap. The kernel therefore widens every TWO MACs, not once
-// per 32-element block: chaining a whole block looks plausible on a fixture
-// with x_q == 1 (products stay small) and is silently wrong on real data --
-// measured on the card, the device summed exactly the int16-wrapped value.
-// The activation quantizer must stay symmetric (no -128) or a single product
-// can be 16384, and 2 * 16384 overflows.
+// Accumulator: `v_i8_mac_x2_b(a, b, c, d, acc)` takes TWO operand pairs and
+// accumulates in int32, one product from each pair per lane (sim-measured:
+// a lane sums a[p]*b[p] + c[p]*d[p] at the same position p). That is what makes
+// the kernel cheap -- a whole 32-element block chains exactly
+// (32 * 127 * 63 = 256032 << INT32_MAX), so it costs ONE
+// `convert_int256_to_float256` per block instead of the eight int16 widenings
+// the single-operand `mac.i8` form needed (~80 of ~220 instructions per
+// 32-block). The two pairs are the same 256-row window at two consecutive k,
+// so the activation needs no duplication: two broadcast scalar loads.
+//
+// The older int16 form chained four products before widening (4 * 127 * 63 =
+// 32004 <= INT16_MAX); Q4_0 and MXFP4 still use it, so the activation
+// quantizer must stay symmetric (no -128): 2 * 16384 overflows an int16 lane.
 //
 // Index space: dim0 = ceil(NP/256) row blocks, dim1 = n columns, NP = the
 // padded row count the repack materialised (the kernel always processes whole
@@ -92,57 +100,28 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 const int5    xb = {b, c, 0, 0, 0};
                 const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
 
-                // Widening cadence is 4 MACs: `mac.i8` accumulates in int16
-                // with ONE product per lane and instruction, so a lane holds
-                // the sum of n products. The weights are full 8-bit
-                // (|q_w| <= 127) and the activation quantizer clamps to +/-63,
-                // so four products peak at 4 * 127 * 63 = 32004 <= INT16_MAX.
-                // Four is what makes the kernel economical:
-                // `convert_short128_to_float128` lowers to unpack.i16 x2 +
-                // mov_dg.unpack x2 + convert.i16 (five instructions per half),
-                // so widening every two 8-bit MACs spent 160 conversion
-                // instructions per 32-block against 32 MACs.
-                //
-                // Measured alternatives (card, K=14336/N=16384): 2-deep 8/8-bit
-                // 1907 us (NMSE ok); 8-deep with 7-bit weights 825 us but NMSE
-                // 5.0e-4-6.7e-4 against test-backend-ops' 5e-4 gate, i.e. a
-                // fail; 4-deep 8-bit-weight / 7-bit-activation (this) is the
-                // point that keeps the weights exact. Do NOT go to 5+ products
-                // with 8-bit weights: it wraps, and a wrapped sum still looks
-                // plausible.
-                float64 b0 = 0.0f;
-                float64 b1 = 0.0f;
-                float64 b2 = 0.0f;
-                float64 b3 = 0.0f;
+                int256 ia = {0, 0, 0, 0};
 
-                for (int j = 0; j < 8; ++j)
+                for (int j = 0; j < 16; ++j)
                 {
-                    short128_pair_t ia = {0};
-                    for (int m = 0; m < 4; ++m)
-                    {
-                        const int kk = j * 4 + m;
-                        const int5  xp = {k0 + kk, c, 0, 0, 0};
-                        // flat 1-D byte address: k*NP + row0, so no 2-D stride walk
-                        const int5  wp = {(k0 + kk) * NP + row0, 0, 0, 0, 0};
-                        const char256 xv = v_i8_ld_g(gen_addr(xp, x_q));  // broadcast q_x[k]
-                        const char256 wv = v_i8_ld_tnsr_b(wp, w_q);       // 256 rows at k
-                        ia = v_i8_mac_acc16_b(xv, wv, ia);                // int16 pair, 4 deep
-                    }
-
-                    const float128 lo = convert_short128_to_float128(ia.v1, SW_LINEAR);
-                    const float128 hi = convert_short128_to_float128(ia.v2, SW_LINEAR);
-
-                    b0 = v_f32_add_b(b0, lo.v1);
-                    b1 = v_f32_add_b(b1, lo.v2);
-                    b2 = v_f32_add_b(b2, hi.v1);
-                    b3 = v_f32_add_b(b3, hi.v2);
+                    const int  ka = k0 + 2 * j;
+                    const int  kb = ka + 1;
+                    const int5 xa = {ka, c, 0, 0, 0};
+                    const int5 xc = {kb, c, 0, 0, 0};
+                    const int5 wa = {ka * NP + row0, 0, 0, 0, 0};
+                    const int5 wc = {kb * NP + row0, 0, 0, 0, 0};
+                    const char256 xv0 = v_i8_ld_g(gen_addr(xa, x_q));
+                    const char256 wv0 = v_i8_ld_tnsr_b(wa, w_q);
+                    const char256 xv1 = v_i8_ld_g(gen_addr(xc, x_q));
+                    const char256 wv1 = v_i8_ld_tnsr_b(wc, w_q);
+                    ia = v_i8_mac_x2_b(xv0, wv0, xv1, wv1, ia);
                 }
 
-                // row scale x activation scale, once per 32-element block
-                acc0 = v_f32_mac_b(v_f32_mul_b(b0, wl.v1), xs, acc0);
-                acc1 = v_f32_mac_b(v_f32_mul_b(b1, wl.v2), xs, acc1);
-                acc2 = v_f32_mac_b(v_f32_mul_b(b2, wh.v1), xs, acc2);
-                acc3 = v_f32_mac_b(v_f32_mul_b(b3, wh.v2), xs, acc3);
+                const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
+                acc0 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl.v1), xs, acc0);
+                acc1 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl.v2), xs, acc1);
+                acc2 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh.v1), xs, acc2);
+                acc3 = v_f32_mac_b(v_f32_mul_b(bs.v4, wh.v2), xs, acc3);
             }
 
             // Tail predicate: the repack pads rows up to a 256 multiple, so the

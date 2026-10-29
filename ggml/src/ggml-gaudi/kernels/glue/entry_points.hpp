@@ -58,7 +58,9 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_SHUF_PROBE = 17,
     // P1c: fused decode flash attention (one query token, f16 K/V, mask)
     GGML_GAUDI2_KERNEL_FATTN_F32 = 18,
-    GGML_GAUDI2_KERNEL_COUNT     = 19,
+    // probe (not a ggml op): pins the int8 MAC x2 operand -> lane map (K12)
+    GGML_GAUDI2_KERNEL_X2_PROBE = 19,
+    GGML_GAUDI2_KERNEL_COUNT     = 20,
 };
 
 }  // namespace ggml::gaudi::glue

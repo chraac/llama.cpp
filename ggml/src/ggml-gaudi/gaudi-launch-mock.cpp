@@ -289,7 +289,7 @@ class mock_launcher : public launcher {
             for (uint32_t row = 0; row < n; row++) {
                 const uint32_t blk = row / 256;
                 const uint32_t loc = row % 256;
-                const uint32_t pos = blk * 256 + (loc < 128 ? 2 * loc : 2 * (loc - 128) + 1);
+                const uint32_t pos = blk * 256 + (4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1));
                 float          acc = 0.0f;
                 for (uint32_t b = 0; b < nb; b++) {
                     int32_t isum = 0;

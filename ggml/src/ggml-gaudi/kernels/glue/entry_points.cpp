@@ -41,6 +41,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___set_rows_f32_gaudi2_o_start, _binary___set_rows_f32_gaudi2_o_end},
     {_binary___shuf_probe_gaudi2_o_start, _binary___shuf_probe_gaudi2_o_end},
     {_binary___flash_attn_ext_f32_gaudi2_o_start, _binary___flash_attn_ext_f32_gaudi2_o_end},
+    {_binary___x2_probe_gaudi2_o_start, _binary___x2_probe_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -63,6 +64,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_set_rows_f32_gaudi2",
     "ggml_shuf_probe_gaudi2",
     "ggml_flash_attn_ext_f32_gaudi2",
+    "ggml_x2_probe_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -766,6 +768,38 @@ tpc_lib_api::GlueCodeReturn instantiate_flash_attn_ext_f32(const tpc_lib_api::Ha
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_FATTN_F32], out_defs);
 }
 
+// probe (K12): one `v_i8_mac_x2_b` on four staged int8 windows; the int32
+// accumulator comes back as f32 so the test can name the operand -> lane map.
+// Shape: a,b,c,d {256} i8 -> out {256} f32, a single work item.
+tpc_lib_api::GlueCodeReturn instantiate_x2_probe(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 4 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (in_defs->inputTensors[i].geometry.dataType != DATA_I8) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+        if (in_defs->inputTensors[i].geometry.maxSizes[0] != 256) {
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        }
+    }
+    if (in_defs->outputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != 256) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    out_defs->indexSpaceRank = 5;
+    for (int d = 0; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+    for (int i = 0; i < 4; i++) {
+        map_dim_const(out_defs->inputTensorAccessPattern[i], 0, 256);
+    }
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 0, 256);
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_X2_PROBE], out_defs);
+}
+
 // probe: out = shuffle(x, dir) over one 64-lane vector.
 tpc_lib_api::GlueCodeReturn instantiate_shuf_probe(const tpc_lib_api::HabanaKernelParams * in_defs,
                                                    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
@@ -933,6 +967,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_shuf_probe(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32:
                     return ggml::gaudi::glue::instantiate_flash_attn_ext_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_X2_PROBE:
+                    return ggml::gaudi::glue::instantiate_x2_probe(in_defs, out_defs);
             }
         }
     }

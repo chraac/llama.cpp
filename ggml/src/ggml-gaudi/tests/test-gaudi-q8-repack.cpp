@@ -55,10 +55,15 @@ const q8_0_block * block_at(const std::vector<uint8_t> & src, uint32_t nb, uint3
     return (const q8_0_block *) (src.data() + ((size_t) row * nb + b) * 34);
 }
 
-// the inverse of the kernel's measured lane map: position p inside a 256-byte
-// weight window carries row p/2 + 128*(p&1)
+// the inverse of the kernel's measured x2 lane map: accumulator lane L reads
+// weight-window byte 4*(L&63) + 2*((L>>7)&1) + ((L>>6)&1)
+uint32_t pos_of_row(uint32_t loc) {
+    return 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
+}
+
+// ... and the row a window byte carries
 uint32_t row_of_position(uint32_t loc) {
-    return (loc >> 1) + 128 * (loc & 1);
+    return (loc >> 2) + 64 * ((loc >> 1) & 1) + 128 * (loc & 1);
 }
 
 void check_repack(uint32_t k, uint32_t n) {
@@ -75,7 +80,7 @@ void check_repack(uint32_t k, uint32_t n) {
     for (uint32_t row = 0; row < n; row++) {
         const uint32_t blk = row / 256;
         const uint32_t loc = row % 256;
-        const uint32_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        const uint32_t pos = pos_of_row(loc);
         for (uint32_t b = 0; b < nb; b++) {
             const q8_0_block * blk_src = block_at(src, nb, row, b);
             for (uint32_t kk = 0; kk < 32; kk++) {
@@ -92,7 +97,7 @@ void check_repack(uint32_t k, uint32_t n) {
     for (uint32_t row = n; row < n_pad; row++) {
         const uint32_t blk = row / 256;
         const uint32_t loc = row % 256;
-        const uint32_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        const uint32_t pos = pos_of_row(loc);
         for (uint32_t kk = 0; kk < k; kk++) {
             ASSERT_EQ(dst_q[(size_t) kk * n_pad + blk * 256 + pos], 0) << "padded row " << row << " k " << kk;
         }
