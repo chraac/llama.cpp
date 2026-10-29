@@ -184,6 +184,27 @@ foreach(pair 4_4 1_16 2_4 4_2)
                 ${CMAKE_CURRENT_BINARY_DIR}/${mx_name}_gaudi2.tpcasm)
 endforeach()
 
+# K14 upper-bound probe on the unrolled Q4_0 kernel (broadcasts hoisted, so its
+# arithmetic is deliberately wrong). GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_xhoist.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.o
+    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_xhoist_gaudi2.c
+            -o ./gemv_q4_0_xhoist_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_xhoist_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_q4_0_xhoist_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_q4_0_xhoist-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.tpcasm)
+
 # K22 probe: split-K variants (one ELF per slice count), rung-only
 foreach(s 2 4 8 16)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_splitk${s}_gaudi2.o
