@@ -2565,7 +2565,9 @@ int rung_q8_perf() {
 
     const uint64_t xq_bytes = k, xd_bytes = (uint64_t) nb * 4;
     const uint64_t wq_bytes = (uint64_t) n * k, wd_bytes = (uint64_t) n * nb * 2;
-    const uint64_t o_bytes  = (uint64_t) n * 4;
+    // K22: split-K writes SPLITK partials per row, so the output plane is n*S
+    const uint32_t splitk = gemv_env_u32("GAUDI_Q8_SPLITK", 0);
+    const uint64_t o_bytes  = (uint64_t) n * 4 * (splitk != 0 ? splitk : 1);
     uint64_t       xq_va = 0, xd_va = 0, wq_va = 0, wd_va = 0, o_va = 0;
     {
         const uint64_t sizes[5] = { xq_bytes, xd_bytes, wq_bytes, wd_bytes, o_bytes };
@@ -2585,7 +2587,7 @@ int rung_q8_perf() {
     std::vector<float>    xd(nb);
     std::vector<int8_t>   wq((size_t) n * k);
     std::vector<uint16_t> wd((size_t) n * nb);
-    std::vector<float>    out(n, -1.0f);
+    std::vector<float>    out((size_t) n * (splitk != 0 ? splitk : 1), -1.0f);
 
     // Realistic magnitudes on purpose: the first version of this fixture used
     // x_q == 1 and w_d == 1, which keeps every lane's product small enough for
@@ -2633,10 +2635,21 @@ int rung_q8_perf() {
     }
     gaudi_launch_desc d = {};
     // GAUDI_Q8_KERNEL selects a variant for the K14 falsifier
-    // (gemv_q8_0_k14_{xhoist,split,both}); the default is the shipped kernel.
+    // (gemv_q8_0_k14_{xhoist,split,both}); GAUDI_Q8_SPLITK=S selects the K22
+    // split-K kernel with S slices (gemv_q8_0_splitk<S>). Default: shipped.
     const char * q8k = getenv("GAUDI_Q8_KERNEL");
-    d.kernel_name       = (q8k != nullptr && q8k[0] != '\0') ? q8k : "ggml_gemv_q8_0_lanes";
-    d.index_space[0]    = (n + 255) / 256;
+    static char  splitk_name[40];
+    if (q8k == nullptr || q8k[0] == '\0') {
+        if (splitk != 0) {
+            snprintf(splitk_name, sizeof(splitk_name), "ggml_gemv_q8_0_splitk%u", splitk);
+            q8k = splitk_name;
+        } else {
+            q8k = "ggml_gemv_q8_0_lanes";
+        }
+    }
+    d.kernel_name       = q8k;
+    // split-K multiplies the item count: (N/256) row blocks x S slices
+    d.index_space[0]    = ((n + 255) / 256) * (splitk != 0 ? splitk : 1);
     // K16 gave the kernel a column axis (index-space dim1). A 1-D index space
     // (dim1 == 0) makes the column loop run zero times, so the kernel stores
     // nothing — the pre-K16 rung silently became a no-op. Keep one column.
@@ -2645,7 +2658,7 @@ int rung_q8_perf() {
     d.tensors[1]        = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
     d.tensors[2]        = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
     d.tensors[3]        = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
-    d.tensors[4]        = { o_va, { n, 1, 0, 0, 0 }, 4, {} };
+    d.tensors[4]        = { o_va, { n, splitk != 0 ? splitk : 1, 0, 0, 0 }, 4, {} };
     d.n_inputs          = 4;
     d.n_outputs         = 1;
 
@@ -2660,7 +2673,9 @@ int rung_q8_perf() {
        // GAUDI_Q8_NOSCHECK=1 skips it for the K14 falsifier's xhoist variant,
        // which reuses one activation broadcast for 32 k on purpose (perf-only).
         uint32_t bad = 0;
-        const bool noscheck = gemv_env_u32("GAUDI_Q8_NOSCHECK", 0) != 0;
+        // split-K writes SPLITK partials (the reduce is a separate pass), so the
+        // sum check does not apply to it either
+        const bool noscheck = gemv_env_u32("GAUDI_Q8_NOSCHECK", 0) != 0 || splitk != 0;
         const uint32_t rows_checked = n < 8 ? n : 8;
         for (uint32_t row = 0; !noscheck && row < rows_checked; row++) {
             double want = 0;

@@ -71,6 +71,18 @@ foreach(v xhoist split both)
     add_custom_target(gemv_q8_0_k14_${v}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k14_${v}_gaudi2.o)
 endforeach()
 
+# K22 probe: split-K variants (one ELF per slice count), rung-only
+foreach(s 2 4 8 16)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_splitk${s}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DSPLITK_S=${s}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_splitk_gaudi2.c
+                -o ./gemv_q8_0_splitk${s}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_splitk_gaudi2.c
+        VERBATIM)
+    add_custom_target(gemv_q8_0_splitk${s}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_splitk${s}_gaudi2.o)
+endforeach()
+
 # sim-harness kernels additionally wrap into an x86 object for the glue .so
 foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 gemv_q4_0_lanes gemv_q8_0_lanes gemv_mxfp4_lanes)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
