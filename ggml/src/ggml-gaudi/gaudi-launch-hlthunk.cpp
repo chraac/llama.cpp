@@ -265,18 +265,33 @@ class hlthunk_launcher final : public launcher {
             return -1;
         }
 
-        // ---- dim0 partitioning across dcore0's TPCs (§27.5) ----
+        // ---- dim0 partitioning across the enabled TPCs (§27.5) ----
         // The HCK test core divides the index space like this (DivideIndexSpace:
         // one CB per TPC, tid0 = rows/n, tid_base = the slice start), and both
         // our kernels honour get_index_space_offset()/size(). Submitting to
         // several TPCs concurrently is what turns a single-TPC GEMV into a
         // bandwidth-bound one. GGML_GAUDI_TPC_PARTS=1 restores single-CTA.
+        //
+        // S7b: the partition count is per *phase*, because the two phases price
+        // a partition differently (h4-notes §22.7/§22.9, e2e on 1B Q8_0):
+        //
+        //   prefill (columns > 1)  24 parts -> pp32 219 t/s   (linear in TPCs)
+        //   decode  (one column)    6 -> 39.10, 12 -> 39.09, 24 -> 34.15 t/s
+        //
+        // Prefill wants every TPC; decode is flat from 6 to 12 and falls past
+        // that, because a partition is a chunk plus its sync/publish and decode
+        // is chunk-bound (§22.2) -- nothing runs out (the launch ring keeps its
+        // 64-slot cap at every mask; user SRAM is 48 MiB). So decode stops at
+        // the middle of the measured flat region.
         const uint32_t items = d.index_space[0];
-        uint32_t       parts = 1;
+        const uint32_t cols  = d.index_space[1];  // token/column axis (>=1)
+        uint32_t       decode_parts = 12;
+        if (const char * v = getenv("GGML_GAUDI_DECODE_PARTS"); v != nullptr && v[0] != '\0') {
+            decode_parts = (uint32_t) strtoul(v, nullptr, 0);
+        }
+        uint32_t parts = cols > 1 ? sram_parts_ : std::min(sram_parts_, decode_parts);
         if (const char * v = getenv("GGML_GAUDI_TPC_PARTS"); v != nullptr && v[0] != '\0') {
-            parts = (uint32_t) strtoul(v, nullptr, 0);
-        } else {
-            parts = sram_parts_;  // dcore0 TPC count, clamped by the work size
+            parts = (uint32_t) strtoul(v, nullptr, 0);  // experiment override
         }
         if (parts > sram_parts_) {
             parts = sram_parts_;
@@ -1184,22 +1199,22 @@ class hlthunk_launcher final : public launcher {
 
         // GGML_GAUDI_TPC_DCORE_MASK selects dcores; dcore = tpc_index / 6.
         //
-        // Default is 0x3 (12 TPCs, two dcores), measured e2e on Llama-3.2-1B Q8_0
+        // Default is 0xf (all 24 TPCs *available*), and how many of them a
+        // launch actually uses is decided per phase in launch() (S7b): prefill
+        // takes every TPC, decode stops at 12. e2e on Llama-3.2-1B Q8_0
         // (`-p 32 -n 16 -ngl 99 -nkvo 1`, h4-oracle-notes §22.7/§22.9):
         //
-        //   mask 0x1 (6 TPCs)  pp32 102.2  tg16 39.10
-        //   mask 0x3 (12)      pp32 170.7  tg16 38.71   <- default
-        //   mask 0xf (24)      pp32 219.1  tg16 34.15
+        //   parts  6 (mask 0x1)  pp32 102.2  tg16 39.10
+        //   parts 12             pp32 170.7  tg16 38.71
+        //   parts 24             pp32 219.1  tg16 34.15
         //
-        // Prefill scales with TPC count; decode is flat from 6 to 12 and falls at
-        // 24 because a partition is a chunk plus its sync/publish and decode is
-        // chunk-bound (§22.2/§22.9), not because anything runs out: user SRAM is
-        // 48 MiB and the launch ring holds its 64-slot cap at every mask. 0xf
-        // therefore waits for the per-launch `parts` policy (prefill all, decode
-        // 6-12), which is where the remaining 219 t/s prefill point comes from.
-        // Multi-dcore is safe since S9/N1 gave every partition its own SOB slot
-        // and each launch resets it (h4-oracle-notes §7/§9/§13).
-        uint32_t dcore_mask = 0x3u;
+        // Prefill scales with the partition count; decode is flat from 6 to 12
+        // and falls past that, because a partition is a chunk plus its
+        // sync/publish and decode is chunk-bound (§22.2/§22.9) -- not because
+        // anything runs out: user SRAM is 48 MiB and the launch ring keeps its
+        // 64-slot cap at every mask. Multi-dcore is safe since S9/N1 gave every
+        // partition its own SOB slot and each launch resets it (§7/§9/§13).
+        uint32_t dcore_mask = 0xFu;
         if (const char * v = getenv("GGML_GAUDI_TPC_DCORE_MASK"); v != nullptr && v[0] != '\0') {
             dcore_mask = (uint32_t) strtoul(v, nullptr, 0) & 0xFu;
         }
