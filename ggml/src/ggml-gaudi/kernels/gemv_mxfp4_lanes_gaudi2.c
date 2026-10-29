@@ -82,32 +82,39 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor lut, tensor out
 
                 int256 ia = {0, 0, 0, 0};
 
-                for (int j = 0; j < 16; ++j)
-                {
-                    // flat 1-D byte address: m*NP + row0, one byte per row
-                    const int5     wp     = {(m0 + j) * NP + row0, 0, 0, 0, 0};
-                    const uchar256 packed = v_u8_ld_tnsr_b(wp, w_q);  // 256 rows at byte m0+j
-
-                    // Direction byte = 0x80 | source index (1Cat's
-                    // `broadcast_lane_zero` is literally 0x80): bit 7 selects
-                    // "absolute gather" mode, the low bits the source byte.
-                    // Without the flag the index is relative to the lane's own
-                    // group and the gather silently reads the wrong entries.
-                    // The high path needs no mask: the shift is `shr.u8`
-                    // (logical, packed is uchar256), so its result is 0..15.
-                    const uchar256 ilo = v_u8_or_b(v_u8_and_b(packed, 0x0F), 0x80);
-                    const uchar256 ihi = v_u8_or_b(v_u8_shr_b(packed, 4), 0x80);
-
-                    const char256 wlo = v_i8_shuffle_b(table, ilo, 0, (char256) 0);
-                    const char256 whi = v_i8_shuffle_b(table, ihi, 0, (char256) 0);
-
-                    const int5    xlo = {k0 + j, c, 0, 0, 0};
-                    const int5    xhi = {k0 + j + 16, c, 0, 0, 0};
-                    const char256 xl  = v_i8_ld_g(gen_addr(xlo, x_q));  // broadcast q_x[k0+j]
-                    const char256 xh  = v_i8_ld_g(gen_addr(xhi, x_q));  // broadcast q_x[k0+j+16]
-
-                    ia = v_i8_mac_x2_b(xl, wlo, xh, whi, ia);
-                }
+                // K2 (h4-notes §25.1): the 16 j iterations are written out, not
+                // rolled — rolled, tpc-clang overlaps nothing across iterations
+                // and 8 of 22 words per j are latency fill. Same change as the
+                // Q4_0 kernel (358.7 -> 265.5 us at m=4096/n=1/k=14336);
+                // `#pragma unroll` is not enough (tpc-clang caps at 8 and that
+                // form is slower), so the sequence is explicit and the macro
+                // only keeps it readable.
+#define MXFP4_J_STEP(jj)                                                      \
+    {                                                                         \
+        /* flat 1-D byte address: m*NP + row0, one byte per row */            \
+        const int5     j_wp     = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};      \
+        const uchar256 j_packed = v_u8_ld_tnsr_b(j_wp, w_q);                  \
+        /* Direction byte = 0x80 | source index (1Cat's `broadcast_lane_zero` \
+           is literally 0x80): bit 7 selects "absolute gather" mode, the low  \
+           bits the source byte. Without the flag the index is relative to    \
+           the lane's own group and the gather silently reads the wrong       \
+           entries. The high path needs no mask: the shift is `shr.u8`        \
+           (logical), so its result is 0..15. */                              \
+        const uchar256 j_ilo = v_u8_or_b(v_u8_and_b(j_packed, 0x0F), 0x80);   \
+        const uchar256 j_ihi = v_u8_or_b(v_u8_shr_b(j_packed, 4), 0x80);      \
+        const char256 j_wlo = v_i8_shuffle_b(table, j_ilo, 0, (char256) 0);   \
+        const char256 j_whi = v_i8_shuffle_b(table, j_ihi, 0, (char256) 0);   \
+        const int5    j_xlo = {k0 + (jj), c, 0, 0, 0};                        \
+        const int5    j_xhi = {k0 + (jj) + 16, c, 0, 0, 0};                   \
+        const char256 j_xl  = v_i8_ld_g(gen_addr(j_xlo, x_q));                \
+        const char256 j_xh  = v_i8_ld_g(gen_addr(j_xhi, x_q));                \
+        ia = v_i8_mac_x2_b(j_xl, j_wlo, j_xh, j_whi, ia);                     \
+    }
+                MXFP4_J_STEP(0)  MXFP4_J_STEP(1)  MXFP4_J_STEP(2)  MXFP4_J_STEP(3)
+                MXFP4_J_STEP(4)  MXFP4_J_STEP(5)  MXFP4_J_STEP(6)  MXFP4_J_STEP(7)
+                MXFP4_J_STEP(8)  MXFP4_J_STEP(9)  MXFP4_J_STEP(10) MXFP4_J_STEP(11)
+                MXFP4_J_STEP(12) MXFP4_J_STEP(13) MXFP4_J_STEP(14) MXFP4_J_STEP(15)
+#undef MXFP4_J_STEP
 
                 const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
 

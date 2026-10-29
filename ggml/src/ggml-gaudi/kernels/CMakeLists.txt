@@ -71,6 +71,53 @@ foreach(v xhoist split both)
     add_custom_target(gemv_q8_0_k14_${v}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k14_${v}_gaudi2.o)
 endforeach()
 
+# K2 probe: Q4_0 with a software-pipelined j loop, one ELF per window depth.
+# Selected through the backend with GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_k2_pipe{N}
+# so the A/B runs on the real dispatch path (test-backend-ops / llama-bench).
+foreach(p 0 1 2 4)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_k2_pipe${p}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_PIPE=${p}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_k2probe_gaudi2.c
+                -o ./gemv_q4_0_k2_pipe${p}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_k2probe_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_k2_pipe${p}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./gemv_q4_0_k2_pipe${p}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_k2_pipe${p}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_k2_pipe${p}_gaudi2.o
+        VERBATIM)
+    add_custom_target(gemv_q4_0_k2_pipe${p}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_k2_pipe${p}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_k2_pipe${p}_gaudi2.tpcasm)
+endforeach()
+
+# K2 unroll-factor probe for Q8_0 (its 16-way form spills). Same A/B seam:
+# GGML_GAUDI_Q8_KERNEL=ggml_gemv_q8_0_k2_u{1,2,4,8,16}.
+foreach(u 1 2 4 8 16)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k2_u${u}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_UQ=${u}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_k2probe_gaudi2.c
+                -o ./gemv_q8_0_k2_u${u}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_k2probe_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k2_u${u}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./gemv_q8_0_k2_u${u}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k2_u${u}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k2_u${u}_gaudi2.o
+        VERBATIM)
+    add_custom_target(gemv_q8_0_k2_u${u}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k2_u${u}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k2_u${u}_gaudi2.tpcasm)
+endforeach()
+
 # K22 probe: split-K variants (one ELF per slice count), rung-only
 foreach(s 2 4 8 16)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_splitk${s}_gaudi2.o

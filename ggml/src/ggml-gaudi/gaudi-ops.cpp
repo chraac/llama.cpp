@@ -1187,10 +1187,23 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         GGML_LOG_WARN("ggml-gaudi: q8: split-K scratch unavailable, using the split-1 kernel\n");
                     }
 
+                    // Probe seam: a Q4_0 kernel variant can be A/B'd through the
+                    // real dispatch path (test-backend-ops / llama-bench) with
+                    // GGML_GAUDI_Q4_KERNEL, without touching the shipped
+                    // default. Same convention as the rung's GAUDI_Q8_KERNEL:
+                    // the loader maps a dispatch name to kernels/<name>.o
+                    // (e.g. ggml_gemv_q4_0_k2_pipe2). Empty/unset = shipped.
+                    const char * q4k = q4 ? getenv("GGML_GAUDI_Q4_KERNEL") : nullptr;
+                    const bool   q4k_on = q4k != nullptr && q4k[0] != '\0';
+                    // same seam for Q8_0; not applied to the split-K path, which
+                    // has its own kernel and its own probe
+                    const char * q8k = (!q4 && !mx && !use_splitk) ? getenv("GGML_GAUDI_Q8_KERNEL") : nullptr;
+                    const bool   q8k_on = q8k != nullptr && q8k[0] != '\0';
+
                     d.kernel_name    = mx ? "ggml_gemv_mxfp4_lanes"
-                                         : (q4 ? "ggml_gemv_q4_0_lanes"
+                                         : (q4 ? (q4k_on ? q4k : "ggml_gemv_q4_0_lanes")
                                                : (use_splitk ? "ggml_gemv_q8_0_lanes_splitk4"
-                                                             : "ggml_gemv_q8_0_lanes"));
+                                                             : (q8k_on ? q8k : "ggml_gemv_q8_0_lanes")));
                     d.index_space[0] = nrb * (use_splitk ? split_s : 1u);
                     d.index_space[1] = n_tok;
                     d.tensors[0]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };

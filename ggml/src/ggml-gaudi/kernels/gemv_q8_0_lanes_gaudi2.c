@@ -102,20 +102,42 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 
                 int256 ia = {0, 0, 0, 0};
 
-                for (int j = 0; j < 16; ++j)
+                // K2 (measured, h4-notes §25.1): four j steps per group instead
+                // of one. Rolled, tpc-clang overlaps nothing across iterations
+                // and spends ~5 of 17 words per j on load->MAC latency fill.
+                // The factor is 4, not the 16 that Q4_0/MXFP4 use: one Q8_0 j
+                // step carries four live vectors (two payload loads + two
+                // broadcasts) against their three, so 16-way spills (336 words
+                // per block, 83 nop) and *regresses* to 359 us. Swept on the card
+                // at m=4096/n=1/k=14336 (GGML_GAUDI_Q8_KERNEL probe):
+                //   1x 328.8 | 2x 294.3 | 4x 284.3 | 8x 284.9 | 16x 359.4 us
+                // 4 and 8 tie; 4 is fewer instructions, so it ships. Emission
+                // goes 272 -> 148 words per 32-element block. This kernel is
+                // the split-1 path, i.e. decode: prefill loads
+                // `gemv_q8_0_lanes_splitk4` instead (K22), which has its own
+                // loop and was *not* re-shaped here.
+#define Q8_0_J_STEP(jj)                                                       \
+    {                                                                         \
+        const int  j_ka = k0 + 2 * (jj);                                      \
+        const int  j_kb = j_ka + 1;                                           \
+        const int5 j_xa = {j_ka, c, 0, 0, 0};                                 \
+        const int5 j_xc = {j_kb, c, 0, 0, 0};                                 \
+        const int5 j_wa = {j_ka * NP + row0, 0, 0, 0, 0};                     \
+        const int5 j_wc = {j_kb * NP + row0, 0, 0, 0, 0};                     \
+        const char256 j_xv0 = v_i8_ld_g(gen_addr(j_xa, x_q));                 \
+        const char256 j_wv0 = v_i8_ld_tnsr_b(j_wa, w_q);                      \
+        const char256 j_xv1 = v_i8_ld_g(gen_addr(j_xc, x_q));                 \
+        const char256 j_wv1 = v_i8_ld_tnsr_b(j_wc, w_q);                      \
+        ia = v_i8_mac_x2_b(j_xv0, j_wv0, j_xv1, j_wv1, ia);                   \
+    }
+                for (int j = 0; j < 16; j += 4)
                 {
-                    const int  ka = k0 + 2 * j;
-                    const int  kb = ka + 1;
-                    const int5 xa = {ka, c, 0, 0, 0};
-                    const int5 xc = {kb, c, 0, 0, 0};
-                    const int5 wa = {ka * NP + row0, 0, 0, 0, 0};
-                    const int5 wc = {kb * NP + row0, 0, 0, 0, 0};
-                    const char256 xv0 = v_i8_ld_g(gen_addr(xa, x_q));
-                    const char256 wv0 = v_i8_ld_tnsr_b(wa, w_q);
-                    const char256 xv1 = v_i8_ld_g(gen_addr(xc, x_q));
-                    const char256 wv1 = v_i8_ld_tnsr_b(wc, w_q);
-                    ia = v_i8_mac_x2_b(xv0, wv0, xv1, wv1, ia);
+                    Q8_0_J_STEP(j + 0)
+                    Q8_0_J_STEP(j + 1)
+                    Q8_0_J_STEP(j + 2)
+                    Q8_0_J_STEP(j + 3)
                 }
+#undef Q8_0_J_STEP
 
                 const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
                 acc0 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl.v1), xs, acc0);

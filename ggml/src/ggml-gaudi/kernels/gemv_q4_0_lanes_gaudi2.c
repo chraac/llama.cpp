@@ -89,24 +89,39 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 
                 int256 ia = {0, 0, 0, 0};
 
-                for (int j = 0; j < 16; ++j)
-                {
-                    // flat 1-D byte address: m*NP + row0, one byte per row
-                    const int5   wp = {(m0 + j) * NP + row0, 0, 0, 0, 0};
-                    const char256 packed = v_i8_ld_tnsr_b(wp, w_q);  // 256 rows at byte m0+j
-
-                    // low nibble = element k0+j, high nibble = element k0+j+16.
-                    // Mask AFTER the shift so an arithmetic shift is harmless.
-                    const char256 wlo = v_i8_sub_b(v_i8_and_b(packed, 0x0F), 8);
-                    const char256 whi = v_i8_sub_b(v_i8_and_b(v_i8_shr_b(packed, 4), 0x0F), 8);
-
-                    const int5    xlo = {k0 + j, c, 0, 0, 0};
-                    const int5    xhi = {k0 + j + 16, c, 0, 0, 0};
-                    const char256 xl  = v_i8_ld_g(gen_addr(xlo, x_q));  // broadcast q_x[k0+j]
-                    const char256 xh  = v_i8_ld_g(gen_addr(xhi, x_q));  // broadcast q_x[k0+j+16]
-
-                    ia = v_i8_mac_x2_b(xl, wlo, xh, whi, ia);
-                }
+                // K2 (measured, h4-notes §25.1): the 16 j iterations are written
+                // out instead of rolled. Rolled, tpc-clang overlaps nothing
+                // across iterations — the emitted j loop is 20 words for 256 B
+                // of payload, 7 of them pure nop latency fill. Fully unrolled
+                // the same 16 iterations emit 140 words in total (8.75/j), the
+                // block goes 348 -> 140 words, and the card measures 358.7 ->
+                // 265.5 us at m=4096/n=1/k=14336 (1.35x), 69.1 -> 45.1 ms at
+                // n=512 (1.53x). `#pragma unroll`/`#pragma unroll 16` only gets
+                // tpc-clang to unroll by 8, which is both 126 words and *slower*
+                // (270 us), so the explicit sequence is what ships. A source
+                // rolling window (1Cat's `pending` registers, §24.1) on top of
+                // this measured nothing extra: depth 1/2/4 = 265.5/265.7/268.4.
+                // The loop body is a macro only to keep the 16 steps readable.
+#define Q4_0_J_STEP(jj)                                                       \
+    {                                                                         \
+        /* flat 1-D byte address: m*NP + row0, one byte per row */            \
+        const int5   j_wp = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};            \
+        const char256 j_packed = v_i8_ld_tnsr_b(j_wp, w_q); /* 256 rows at byte m0+jj */ \
+        /* low nibble = element k0+jj, high nibble = element k0+jj+16.         \
+           Mask AFTER the shift so an arithmetic shift is harmless. */        \
+        const char256 j_wlo = v_i8_sub_b(v_i8_and_b(j_packed, 0x0F), 8);      \
+        const char256 j_whi = v_i8_sub_b(v_i8_and_b(v_i8_shr_b(j_packed, 4), 0x0F), 8); \
+        const int5    j_xlo = {k0 + (jj), c, 0, 0, 0};                        \
+        const int5    j_xhi = {k0 + (jj) + 16, c, 0, 0, 0};                   \
+        const char256 j_xl  = v_i8_ld_g(gen_addr(j_xlo, x_q)); /* q_x[k0+jj] */ \
+        const char256 j_xh  = v_i8_ld_g(gen_addr(j_xhi, x_q)); /* q_x[k0+jj+16] */ \
+        ia = v_i8_mac_x2_b(j_xl, j_wlo, j_xh, j_whi, ia);                     \
+    }
+                Q4_0_J_STEP(0)  Q4_0_J_STEP(1)  Q4_0_J_STEP(2)  Q4_0_J_STEP(3)
+                Q4_0_J_STEP(4)  Q4_0_J_STEP(5)  Q4_0_J_STEP(6)  Q4_0_J_STEP(7)
+                Q4_0_J_STEP(8)  Q4_0_J_STEP(9)  Q4_0_J_STEP(10) Q4_0_J_STEP(11)
+                Q4_0_J_STEP(12) Q4_0_J_STEP(13) Q4_0_J_STEP(14) Q4_0_J_STEP(15)
+#undef Q4_0_J_STEP
 
                 const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
 
