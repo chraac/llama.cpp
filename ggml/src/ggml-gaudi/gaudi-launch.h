@@ -54,6 +54,10 @@ struct gaudi_launch_desc {
     gaudi_tensor_view tensors[GAUDI_MAX_TENSORS];   // inputs then outputs
     uint32_t          n_inputs;
     uint32_t          n_outputs;
+    // K22: a launch may need more partitions than the phase policy would give
+    // it -- split-K multiplies the work-item count, so the decode cap (S7b)
+    // would leave TPCs idle. 0 = use the policy.
+    uint32_t          parts_hint;
 };
 
 // N1/S9: completion sync-object address for one partition of a launch.

@@ -1151,9 +1151,35 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     //    one per 2 weights for Q4_0), w_d is {N_pad, blocks}
                     //    fp16 in natural row order. The output descriptor keeps
                     //    the real N, which is what bounds the tail store.
+                    //
+                    // K22: rows live in the 256 MAC lanes, so a launch has only
+                    // N_pad/256 work items -- 16 at N=4096, against 24 TPCs.
+                    // Below that the kernel is item-starved (311 GB/s at 16
+                    // items vs 576 at 256, h4-notes §23.1), so Q8_0 splits K
+                    // four ways and reduces: 200.2 -> 132.1 us at
+                    // K=14336/N=4096 (§23.2). Q4_0/MXFP4 keep the split-1 path
+                    // until they are measured the same way.
+                    const uint32_t nrb         = n_pad / 256;
+                    // OPT-IN: the split-K path is correct in the sim and in the
+                    // mock (which agree with the reference on every shape) but
+                    // wrong on the card, and the difference is not yet explained
+                    // -- see h4-notes §23.3. Off by default so the shipped path
+                    // stays the numeric one; GGML_GAUDI_SPLITK=1 enables it.
+                    const char * sk_env = getenv("GGML_GAUDI_SPLITK");
+                    const bool   sk_on  = sk_env != nullptr && sk_env[0] != ' ' && strcmp(sk_env, "0") != 0;
+                    const bool   split_k = sk_on && !q4 && !mx && nrb < 32u;  // item-starved shapes only
+                    const uint32_t split_s     = split_k ? 4u : 1u;
+                    const uint64_t partials_va = split_k ? l.scratch((size_t) n * n_tok * split_s * sizeof(float)) : 0;
+                    const bool     use_splitk  = split_k && partials_va != 0;
+                    if (split_k && !use_splitk) {
+                        GGML_LOG_WARN("ggml-gaudi: q8: split-K scratch unavailable, using the split-1 kernel\n");
+                    }
+
                     d.kernel_name    = mx ? "ggml_gemv_mxfp4_lanes"
-                                         : (q4 ? "ggml_gemv_q4_0_lanes" : "ggml_gemv_q8_0_lanes");
-                    d.index_space[0] = n_pad / 256;
+                                         : (q4 ? "ggml_gemv_q4_0_lanes"
+                                               : (use_splitk ? "ggml_gemv_q8_0_lanes_splitk4"
+                                                             : "ggml_gemv_q8_0_lanes"));
+                    d.index_space[0] = nrb * (use_splitk ? split_s : 1u);
                     d.index_space[1] = n_tok;
                     d.tensors[0]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
                     d.tensors[1]     = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
@@ -1165,11 +1191,19 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         d.tensors[4] = { lut, { 256, 0, 0, 0, 0 }, 1, {} };
                         d.tensors[5] = gaudi_tensor_view(dst, l.device_fd());
                         d.n_inputs   = 5;
+                    } else if (use_splitk) {
+                        d.tensors[4] = { partials_va, { n, split_s, n_tok, 0, 0 }, 4, {} };
+                        d.n_inputs   = 4;
                     } else {
                         d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
                         d.n_inputs   = 4;
                     }
                     d.n_outputs      = 1;
+                    if (use_splitk) {
+                        // the items exist now, so every TPC can be filled (the
+                        // S7b decode cap was set from a 16-item shape)
+                        d.parts_hint = 24;  // clamped to the launcher's TPC count
+                    }
                     if (trace) {
                         GGML_LOG_INFO("ggml-gaudi: %s trace: launching gemv (items %u)\n", q4 ? "q4" : "q8",
                                       d.index_space[0]);
@@ -1184,6 +1218,28 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     const int rc = l.launch(d);
                     if (trace) {
                         GGML_LOG_INFO("ggml-gaudi: %s trace: gemv done rc=%d\n", q4 ? "q4" : "q8", rc);
+                    }
+                    if (rc == 0 && use_splitk) {
+                        // K22: sum the S partials into dst. Both launches land in
+                        // the same pass; the pass's address-range dependencies see
+                        // partials as this launch's output and the reduce's input,
+                        // so no drain is needed here.
+                        ggml::gaudi::gaudi_launch_desc r = {};
+                        r.kernel_name    = "ggml_reduce_splitk";
+                        r.index_space[0] = (n + 63) / 64;
+                        r.index_space[1] = n_tok;
+                        r.tensors[0]     = { partials_va, { n, split_s, n_tok, 0, 0 }, 4, {} };
+                        r.tensors[1]     = gaudi_tensor_view(dst, l.device_fd());
+                        r.n_inputs       = 1;
+                        r.n_outputs      = 1;
+                        r.parts_hint     = 24;
+                        if (trace) {
+                            GGML_LOG_INFO("ggml-gaudi: q8 trace: reduce launch (items %u)\n", r.index_space[0]);
+                        }
+                        if (l.launch(r) != 0) {
+                            GGML_LOG_ERROR("ggml-gaudi: q8: split-K reduce launch failed\n");
+                            return false;
+                        }
                     }
                     if (rc == 0 && env_on("GGML_GAUDI_DUMP_GEMV")) {
                         // diagnostic oracle: the same dispatch runs under the

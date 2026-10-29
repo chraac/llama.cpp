@@ -58,4 +58,9 @@ extern unsigned char _binary___flash_attn_ext_f32_gaudi2_o_end[];
 // probe: int8 MAC x2 operand -> lane map (K12)
 extern unsigned char _binary___x2_probe_gaudi2_o_start[];
 extern unsigned char _binary___x2_probe_gaudi2_o_end[];
+// K22: split-K Q8 GEMV + reduce
+extern unsigned char _binary___gemv_q8_0_lanes_splitk_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q8_0_lanes_splitk_gaudi2_o_end[];
+extern unsigned char _binary___reduce_splitk_gaudi2_o_start[];
+extern unsigned char _binary___reduce_splitk_gaudi2_o_end[];
 }

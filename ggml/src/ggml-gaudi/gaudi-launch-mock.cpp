@@ -305,6 +305,87 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // K22 split-K reference: same dot as compute_gemv_q8_0, but each item owns
+    // one K slice and writes a partial into {N, S, n} (dim0 = row, dim1 = slice,
+    // dim2 = column). Honest per-slice accumulation on purpose -- the mock is
+    // what proves the slicing/boundary math, so it must not take a shortcut
+    // that a wrong slice boundary would still pass.
+    int compute_gemv_q8_0_splitk(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 4 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q8_0_lanes_splitk: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];
+        const gaudi_tensor_view & xd = d.tensors[1];
+        const gaudi_tensor_view & wq = d.tensors[2];
+        const gaudi_tensor_view & wd = d.tensors[3];
+        const gaudi_tensor_view & pt = d.tensors[4];
+
+        const uint32_t k  = x.dims[0];
+        const uint32_t nb = k / 32;
+        const uint32_t n  = wd.dims[0];  // padded rows
+        const uint32_t S  = pt.dims[1];  // slices
+        const uint32_t nc = pt.dims[2] == 0 ? 1u : pt.dims[2];
+        const uint32_t rows = pt.dims[0];
+
+        const int8_t *   qx = (const int8_t *) x.device_addr;
+        const float *    dx = (const float *) xd.device_addr;
+        const int8_t *   qw = (const int8_t *) wq.device_addr;
+        const uint16_t * dw = (const uint16_t *) wd.device_addr;
+        float *          po = (float *) pt.device_addr;
+
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t row = 0; row < rows; row++) {
+                const uint32_t blk = row / 256;
+                const uint32_t loc = row % 256;
+                const uint32_t pos = blk * 256 + (4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1));
+                for (uint32_t s = 0; s < S; s++) {
+                    const uint32_t b0 = (s * nb) / S;
+                    const uint32_t b1 = ((s + 1) * nb) / S;
+                    float          acc = 0.0f;
+                    for (uint32_t b = b0; b < b1; b++) {
+                        int32_t isum = 0;
+                        for (uint32_t kk = 0; kk < 32; kk++) {
+                            isum += (int32_t) qw[(size_t) (b * 32 + kk) * n + pos] *
+                                    (int32_t) qx[c * k + b * 32 + kk];
+                        }
+                        acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n + row]) * dx[c * nb + b];
+                    }
+                    po[((size_t) c * S + s) * rows + row] = acc;
+                }
+            }
+        }
+        return 0;
+    }
+
+    // K22 reduce reference: out[row, c] = sum_s partial[row, s, c].
+    int compute_reduce_splitk(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 1 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_reduce_splitk: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & pt = d.tensors[0];
+        const gaudi_tensor_view & o  = d.tensors[1];
+
+        const uint32_t rows = o.dims[0];
+        const uint32_t S    = pt.dims[1];
+        const uint32_t nc   = o.dims[1] == 0 ? 1u : o.dims[1];
+
+        const float * pp = (const float *) pt.device_addr;
+        float *       po = (float *) o.device_addr;
+
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t row = 0; row < rows; row++) {
+                double acc = 0.0;
+                for (uint32_t s = 0; s < S; s++) {
+                    acc += (double) pp[((size_t) c * S + s) * rows + row];
+                }
+                po[c * rows + row] = (float) acc;
+            }
+        }
+        return 0;
+    }
+
     // Q4_0 GEMV reference over the same repacked layout. One packed byte per
     // (row, 2 weights); ggml's block order puts element j in the low nibble
     // and element j+16 in the high nibble, so the two weights a byte carries
@@ -667,6 +748,14 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes") == 0) {
             return compute_gemv_q8_0(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_splitk4") == 0) {
+            return compute_gemv_q8_0_splitk(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_reduce_splitk") == 0) {
+            return compute_reduce_splitk(d);
         }
 
         if (strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes") == 0) {

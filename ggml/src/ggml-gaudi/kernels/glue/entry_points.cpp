@@ -42,6 +42,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___shuf_probe_gaudi2_o_start, _binary___shuf_probe_gaudi2_o_end},
     {_binary___flash_attn_ext_f32_gaudi2_o_start, _binary___flash_attn_ext_f32_gaudi2_o_end},
     {_binary___x2_probe_gaudi2_o_start, _binary___x2_probe_gaudi2_o_end},
+    {_binary___gemv_q8_0_lanes_splitk_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk_gaudi2_o_end},
+    {_binary___reduce_splitk_gaudi2_o_start, _binary___reduce_splitk_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -65,6 +67,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_shuf_probe_gaudi2",
     "ggml_flash_attn_ext_f32_gaudi2",
     "ggml_x2_probe_gaudi2",
+    "ggml_gemv_q8_0_lanes_splitk4",
+    "ggml_reduce_splitk",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -800,6 +804,56 @@ tpc_lib_api::GlueCodeReturn instantiate_x2_probe(const tpc_lib_api::HabanaKernel
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_X2_PROBE], out_defs);
 }
 
+// K22: split-K Q8 GEMV. Same geometry as instantiate_gemv_quant (Q8_0) except
+// the output is the {N, S, n} partial plane and the index space is N_pad/256*S.
+tpc_lib_api::GlueCodeReturn instantiate_q8_splitk(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 4 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    const uint64_t n_pad = in_defs->inputTensors[3].geometry.maxSizes[0];
+    const uint64_t nc    = in_defs->outputTensors[0].geometry.maxSizes[2];
+    out_defs->indexSpaceRank = 5;
+    out_defs->indexSpaceGeometry[0] = (n_pad / 256) * 4;  // SPLITK_S
+    out_defs->indexSpaceGeometry[1] = nc;
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, in_defs->inputTensors[0].geometry.maxSizes[0]);
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, in_defs->inputTensors[1].geometry.maxSizes[0]);
+    map_dim_const(out_defs->inputTensorAccessPattern[2], 0, in_defs->inputTensors[2].geometry.maxSizes[0]);
+    map_dim_const(out_defs->inputTensorAccessPattern[3], 0, n_pad);
+    map_dim_const(out_defs->inputTensorAccessPattern[3], 1, in_defs->inputTensors[3].geometry.maxSizes[1]);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 0, in_defs->outputTensors[0].geometry.maxSizes[0]);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 1, 4);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 2, nc);
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_Q8_SPLITK], out_defs);
+}
+
+// K22 reduce: {N, S, n} partials -> {N, n}.
+tpc_lib_api::GlueCodeReturn instantiate_reduce_splitk(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                      tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 1 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    const uint64_t n  = in_defs->outputTensors[0].geometry.maxSizes[0];
+    const uint64_t nc = in_defs->outputTensors[0].geometry.maxSizes[1];
+    out_defs->indexSpaceRank = 5;
+    out_defs->indexSpaceGeometry[0] = (n + 63) / 64;
+    out_defs->indexSpaceGeometry[1] = nc == 0 ? 1 : nc;
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, n);
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 1, 4);
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 2, nc);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 0, n);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 1, nc);
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_REDUCE_SPLITK], out_defs);
+}
+
 // probe: out = shuffle(x, dir) over one 64-lane vector.
 tpc_lib_api::GlueCodeReturn instantiate_shuf_probe(const tpc_lib_api::HabanaKernelParams * in_defs,
                                                    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
@@ -969,6 +1023,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_flash_attn_ext_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_X2_PROBE:
                     return ggml::gaudi::glue::instantiate_x2_probe(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK:
+                    return ggml::gaudi::glue::instantiate_q8_splitk(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_REDUCE_SPLITK:
+                    return ggml::gaudi::glue::instantiate_reduce_splitk(in_defs, out_defs);
             }
         }
     }

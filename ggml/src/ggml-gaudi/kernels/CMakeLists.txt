@@ -23,7 +23,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 # silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
 # loop below.
-foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe flash_attn_ext_f32 wait_so signal gemv_f32 gemv_bf16 gemv_f16 gemv_q8_0_lanes gemv_q4_0_lanes gemv_mxfp4_lanes quantize_q8_1 imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
+foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe flash_attn_ext_f32 wait_so signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_q8_0_lanes gemv_q4_0_lanes gemv_mxfp4_lanes quantize_q8_1 imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
@@ -83,8 +83,24 @@ foreach(s 2 4 8 16)
     add_custom_target(gemv_q8_0_splitk${s}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_splitk${s}_gaudi2.o)
 endforeach()
 
+# K22 production split-K kernel: one ELF named per the loader's rule so
+# dispatch ("ggml_gemv_q8_0_lanes_splitk4") resolves to
+# gemv_q8_0_lanes_splitk4_gaudi2.o
+foreach(s 4)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DSPLITK_S=${s}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_gaudi2.c
+                -o ./gemv_q8_0_lanes_splitk${s}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_target(gemv_q8_0_lanes_splitk${s}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.o)
+endforeach()
+
 # sim-harness kernels additionally wrap into an x86 object for the glue .so
-foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 gemv_q4_0_lanes gemv_q8_0_lanes gemv_mxfp4_lanes)
+foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 gemv_q4_0_lanes gemv_q8_0_lanes gemv_mxfp4_lanes)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null
@@ -148,7 +164,7 @@ target_include_directories(ggml_gaudi_kernels_glue PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/glue ${HABANATOOLS_INCLUDE})
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
-foreach(t add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 gemv_q4_0 gemv_q8_0 gemv_mxfp4)
+foreach(t add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 gemv_q4_0 gemv_q8_0 gemv_mxfp4 gemv_q8_splitk)
     add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue

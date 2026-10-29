@@ -2673,10 +2673,20 @@ int rung_q8_perf() {
        // GAUDI_Q8_NOSCHECK=1 skips it for the K14 falsifier's xhoist variant,
        // which reuses one activation broadcast for 32 k on purpose (perf-only).
         uint32_t bad = 0;
-        // split-K writes SPLITK partials (the reduce is a separate pass), so the
-        // sum check does not apply to it either
-        const bool noscheck = gemv_env_u32("GAUDI_Q8_NOSCHECK", 0) != 0 || splitk != 0;
+        // split-K writes SPLITK partials: sum them here (the reduce kernel is a
+        // separate launch), so the device kernel is still checked against the
+        // same reference -- the mock passing while every card shape failed is
+        // exactly the gap this closes.
+        const bool noscheck = gemv_env_u32("GAUDI_Q8_NOSCHECK", 0) != 0;
         const uint32_t rows_checked = n < 8 ? n : 8;
+        if (splitk != 0 && gemv_env_u32("GAUDI_Q8_DEBUG", 0) != 0) {
+            // per-slice dump: separates "a slice never ran" from "a slice is wrong"
+            printf("[Q8] row 0 partials:");
+            for (uint32_t sl = 0; sl < splitk; sl++) {
+                printf(" s%u=%.4f", sl, out[(size_t) sl * n]);
+            }
+            printf("\n");
+        }
         for (uint32_t row = 0; !noscheck && row < rows_checked; row++) {
             double want = 0;
             for (uint32_t kk = 0; kk < k; kk++) {
@@ -2684,7 +2694,14 @@ int rung_q8_perf() {
                 want += (double) xq[kk] * xd[blk] * ((row * 3 + kk * 5) & 0x7f) *
                         ggml_fp16_to_fp32(wd[(size_t) blk * n + row]);
             }
-            if (fabs(out[row] - want) > 1e-3 * fabs(want) + 1e-2) {
+            float got_row = out[row];
+            if (splitk != 0) {
+                got_row = 0.0f;
+                for (uint32_t sl = 0; sl < splitk; sl++) {
+                    got_row += out[(size_t) sl * n + row];
+                }
+            }
+            if (fabs(got_row - want) > 1e-3 * fabs(want) + 1e-2) {
                 if (bad == 0) {
                     printf("[Q8] row %u: got %g want %g\n", row, out[row], want);
                 }

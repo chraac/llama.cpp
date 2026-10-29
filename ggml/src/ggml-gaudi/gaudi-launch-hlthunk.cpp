@@ -290,6 +290,9 @@ class hlthunk_launcher final : public launcher {
             decode_parts = (uint32_t) strtoul(v, nullptr, 0);
         }
         uint32_t parts = cols > 1 ? sram_parts_ : std::min(sram_parts_, decode_parts);
+        if (d.parts_hint != 0) {
+            parts = d.parts_hint;  // K22: split-K launches fill every TPC
+        }
         if (const char * v = getenv("GGML_GAUDI_TPC_PARTS"); v != nullptr && v[0] != '\0') {
             parts = (uint32_t) strtoul(v, nullptr, 0);  // experiment override
         }
