@@ -2543,6 +2543,232 @@ int rung_imac_probe() {
 //
 //   GAUDI_Q8_K / GAUDI_Q8_N   shape (default 14336 / 4096)
 //   GAUDI_Q8_RUNS             timed runs (default 30)
+// ⓜ q8_ab — run the shipped Q8 GEMV and the split-K one against the SAME
+// weight planes in the SAME process, and diff their outputs row by row.
+//
+// This exists because the card disagreed with both host oracles on split-K
+// (h4-oracle-notes §23.3) and neither of the obvious tools can localise it:
+// `q8_perf`'s fixture fails on the *shipped* kernel at small shapes (stopwatch,
+// not golden), and `GGML_GAUDI_DUMP_GEMV` compares two runs whose inputs
+// test-backend-ops randomises. So this rung owns its fixture and its reference:
+//
+//   x_q[k]        = (k % 7) - 3          (varies with k, |q| <= 3)
+//   w(row, k)     = ((row + k) % 5) - 2  (varies with row and k, |w| <= 2)
+//   every scale   = 1.0                  (exact in fp16 and f32)
+//   -> ref[row]   = sum_k x_q[k] * w(row, k)
+//
+// Small integers keep the whole thing exact, so a mismatch is arithmetic or
+// layout, never rounding. The split-K partials are summed here (host side), so
+// the reduce kernel is out of the picture as well.
+//
+//   GAUDI_Q8_K / GAUDI_Q8_N   shape (default 256 / 512)
+//   GAUDI_Q8_SPLITK           slices (default 4)
+int rung_q8_ab() {
+    const uint32_t k = gemv_env_u32("GAUDI_Q8_K", 256);
+    const uint32_t n = gemv_env_u32("GAUDI_Q8_N", 512);
+    const uint32_t S = gemv_env_u32("GAUDI_Q8_SPLITK", 4);
+    if (k == 0 || n == 0 || k % 32 != 0 || n % 256 != 0 || S == 0 || S > 16) {
+        printf("[Q8 AB FAIL] bad shape K=%u (%%32) N=%u (%%256) S=%u\n", k, n, S);
+        return 1;
+    }
+    const uint32_t nb = k / 32;
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[Q8 AB FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[Q8 AB FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint64_t xq_bytes = k, xd_bytes = (uint64_t) nb * 4;
+    const uint64_t wq_bytes = (uint64_t) n * k, wd_bytes = (uint64_t) n * nb * 2;
+    const uint64_t o_bytes = (uint64_t) n * 4, p_bytes = (uint64_t) n * S * 4;
+    uint64_t       xq_va = 0, xd_va = 0, wq_va = 0, wd_va = 0, o_va = 0, p_va = 0;
+    {
+        const uint64_t sizes[6] = { xq_bytes, xd_bytes, wq_bytes, wd_bytes, o_bytes, p_bytes };
+        uint64_t *     vas[6]   = { &xq_va, &xd_va, &wq_va, &wd_va, &o_va, &p_va };
+        for (int i = 0; i < 6; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[Q8 AB FAIL] DRAM alloc %d\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+
+    // fixture + repack (the same 4-way permutation the host uses)
+    std::vector<int8_t>   xq(k);
+    std::vector<float>    xd(nb, 1.0f);
+    std::vector<int8_t>   wq((size_t) n * k, 0);
+    std::vector<uint16_t> wd((size_t) n * nb, 0x3C00);  // fp16 1.0
+    std::vector<float>    out(n, 0.0f), part((size_t) n * S, 0.0f);
+    for (uint32_t kk = 0; kk < k; kk++) {
+        xq[kk] = (int8_t) ((kk % 7) - 3);
+    }
+    for (uint32_t row = 0; row < n; row++) {
+        const uint32_t blk = row / 256;
+        const uint32_t pos = 4 * ((row % 256) & 63) + 2 * (((row % 256) >> 7) & 1) + (((row % 256) >> 6) & 1);
+        for (uint32_t kk = 0; kk < k; kk++) {
+            wq[(size_t) kk * n + blk * 256 + pos] = (int8_t) (((row + kk) % 5) - 2);
+        }
+    }
+
+    if (!s.copy_h2d_direct(xq_va, xq.data(), xq_bytes) || !s.copy_h2d_direct(xd_va, xd.data(), xd_bytes) ||
+        !s.copy_h2d_direct(wq_va, wq.data(), wq_bytes) || !s.copy_h2d_direct(wd_va, wd.data(), wd_bytes)) {
+        printf("[Q8 AB FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[Q8 AB FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // 1) shipped kernel -> out
+    gaudi_launch_desc d = {};
+    d.kernel_name    = "ggml_gemv_q8_0_lanes";
+    d.index_space[0] = n / 256;
+    d.index_space[1] = 1;
+    d.tensors[0]     = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+    d.tensors[1]     = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
+    d.tensors[2]     = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };
+    d.tensors[3]     = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
+    d.tensors[4]     = { o_va, { n, 1, 0, 0, 0 }, 4, {} };
+    d.n_inputs       = 4;
+    d.n_outputs      = 1;
+    if (l->launch(d) != 0 || !s.copy_d2h_direct(out.data(), o_va, o_bytes)) {
+        printf("[Q8 AB FAIL] shipped launch/readback\n");
+        delete l;
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // 2) split-K kernel -> partials (same planes)
+    gaudi_launch_desc p = {};
+    static char       pname[40];
+    snprintf(pname, sizeof(pname), "ggml_gemv_q8_0_lanes_splitk%u", S);
+    p.kernel_name    = pname;
+    p.index_space[0] = (n / 256) * S;
+    p.index_space[1] = 1;
+    p.tensors[0]     = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+    p.tensors[1]     = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
+    p.tensors[2]     = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };
+    p.tensors[3]     = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
+    p.tensors[4]     = { p_va, { n, S, 1, 0, 0 }, 4, {} };
+    p.n_inputs       = 4;
+    p.n_outputs      = 1;
+    p.parts_hint     = 24;
+    if (l->launch(p) != 0 || !s.copy_d2h_direct(part.data(), p_va, p_bytes)) {
+        printf("[Q8 AB FAIL] split-K launch/readback\n");
+        delete l;
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // 2b) the reduce kernel on the device (the A/B above sums on the host, so
+    // it cannot see a broken reduce -- which is the remaining suspect)
+    std::vector<float> out2(n, 0.0f);
+    if (!s.copy_h2d_direct(p_va, part.data(), p_bytes)) {
+        printf("[Q8 AB FAIL] restage partials\n");
+        delete l;
+        hlthunk_close(fd);
+        return 1;
+    }
+    gaudi_launch_desc r = {};
+    r.kernel_name    = "ggml_reduce_splitk";
+    r.index_space[0] = (n + 63) / 64;
+    r.index_space[1] = 1;
+    r.tensors[0]     = { p_va, { n, S, 1, 0, 0 }, 4, {} };
+    r.tensors[1]     = { o_va, { n, 1, 0, 0, 0 }, 4, {} };
+    r.n_inputs       = 1;
+    r.n_outputs      = 1;
+    r.parts_hint     = 24;
+    if (l->launch(r) != 0 || !s.copy_d2h_direct(out2.data(), o_va, o_bytes)) {
+        printf("[Q8 AB FAIL] reduce launch/readback\n");
+        delete l;
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // 2c) the dispatch puts the partials in l->scratch(), not a dedicated
+    // allocation -- repeat the split-K + reduce through scratch. If this is the
+    // step that breaks, the difference is the buffer, not the kernels.
+    std::vector<float> out3(n, 0.0f);
+    {
+        const uint64_t p2 = l->scratch((size_t) n * S * sizeof(float));
+        if (p2 == 0) {
+            printf("[Q8 AB] scratch unavailable, skipping the scratch variant\n");
+        } else {
+            p.tensors[4] = { p2, { n, S, 1, 0, 0 }, 4, {} };
+            if (l->launch(p) != 0) {
+                printf("[Q8 AB FAIL] scratch split-K launch\n");
+                delete l;
+                hlthunk_close(fd);
+                return 1;
+            }
+            r.tensors[0] = { p2, { n, S, 1, 0, 0 }, 4, {} };
+            if (l->launch(r) != 0 || !s.copy_d2h_direct(out3.data(), o_va, o_bytes)) {
+                printf("[Q8 AB FAIL] scratch reduce launch/readback\n");
+                delete l;
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+
+    // 3) diff: shipped vs the host sum of the partials, both against ref
+    uint32_t bad_ab = 0, bad_ref = 0, shown = 0;
+    for (uint32_t row = 0; row < n; row++) {
+        double sum = 0.0;
+        for (uint32_t sl = 0; sl < S; sl++) {
+            sum += part[(size_t) sl * n + row];
+        }
+        // reference read from the plane we actually staged (same bytes the
+        // kernel sees), not from the fixture formula -- a formula that drifts
+        // from the packing makes the *reference* wrong, which is exactly what
+        // the first version of this rung did
+        double ref = 0.0;
+        const uint32_t rblk = row / 256;
+        const uint32_t rpos = 4 * ((row % 256) & 63) + 2 * (((row % 256) >> 7) & 1) + (((row % 256) >> 6) & 1);
+        for (uint32_t kk = 0; kk < k; kk++) {
+            ref += (double) xq[kk] * (double) wq[(size_t) kk * n + rblk * 256 + rpos];
+        }
+        const bool bad_a = fabs(out[row] - sum) > 1e-3;
+        const bool bad_r = fabs(out[row] - ref) > 1e-3 || fabs(out2[row] - ref) > 1e-3 ||
+                           fabs(out3[row] - ref) > 1e-3;
+        bad_ab += bad_a;
+        bad_ref += bad_r;
+        if ((bad_a || bad_r) && shown < 6) {
+            printf("[Q8 AB] row %u: shipped %.4f | partials-sum %.4f | reduce %.4f | ref %.4f | slices", row,
+                   out[row], sum, out2[row], ref);
+            for (uint32_t sl = 0; sl < S; sl++) {
+                printf(" %.4f", part[(size_t) sl * n + row]);
+            }
+            printf("\n");
+            shown++;
+        }
+    }
+    printf("[Q8 AB] K=%u N=%u S=%u: shipped-vs-splitK mismatches %u/%u, shipped-vs-ref %u/%u\n", k, n, S,
+           bad_ab, n, bad_ref, n);
+    delete l;
+    hlthunk_close(fd);
+    printf("[Q8 AB %s]\n", (bad_ab == 0 && bad_ref == 0) ? "PASS" : "FAIL");
+    return (bad_ab == 0 && bad_ref == 0) ? 0 : 1;
+}
+
 int rung_q8_perf() {
     const uint32_t k    = gemv_env_u32("GAUDI_Q8_K", 14336);
     const uint32_t n    = gemv_env_u32("GAUDI_Q8_N", 4096);
@@ -5734,6 +5960,8 @@ int main(int argc, char ** argv) {
         rc = rung_stream_probe();
     } else if (rung == "q8_perf") {
         rc = rung_q8_perf();
+    } else if (rung == "q8_ab") {
+        rc = rung_q8_ab();
     } else if (rung == "imac_probe") {
         rc = rung_imac_probe();
     } else if (rung == "pdma_bw") {

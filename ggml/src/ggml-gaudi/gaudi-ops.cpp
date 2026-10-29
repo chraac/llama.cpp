@@ -1165,11 +1165,23 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // wrong on the card, and the difference is not yet explained
                     // -- see h4-notes §23.3. Off by default so the shipped path
                     // stays the numeric one; GGML_GAUDI_SPLITK=1 enables it.
+                    // ON by default for PREFILL only: with split-K the decode
+                    // bench drops 39.1 -> 33.1 t/s (a second launch per GEMV, and
+                    // decode is chunk-bound) while prefill goes 223.9 -> 253.4.
+                    // GGML_GAUDI_SPLITK=0 disables, =1 forces it on for decode too.
                     const char * sk_env = getenv("GGML_GAUDI_SPLITK");
-                    const bool   sk_on  = sk_env != nullptr && sk_env[0] != ' ' && strcmp(sk_env, "0") != 0;
-                    const bool   split_k = sk_on && !q4 && !mx && nrb < 32u;  // item-starved shapes only
+                    const bool   sk_off = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "0") == 0;
+                    const bool   sk_all = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "0") != 0;
+                    const bool   split_k = !sk_off && !q4 && !mx && nrb < 32u && (n_tok > 1 || sk_all);
                     const uint32_t split_s     = split_k ? 4u : 1u;
-                    const uint64_t partials_va = split_k ? l.scratch((size_t) n * n_tok * split_s * sizeof(float)) : 0;
+                    // scratch() is keyed by size and every distinct size costs a full 768 MiB
+                    // page (the driver rounds allocations), so an exact per-shape
+                    // request starves the repack arena across many shapes. Round to
+                    // 1 MiB buckets: a handful of sizes instead of one per shape.
+                    const size_t partials_bytes =
+                        split_k ? (((size_t) n * n_tok * split_s * sizeof(float)) + 0xFFFFF) & ~(size_t) 0xFFFFF
+                                : 0;
+                    const uint64_t partials_va = partials_bytes != 0 ? l.scratch(partials_bytes) : 0;
                     const bool     use_splitk  = split_k && partials_va != 0;
                     if (split_k && !use_splitk) {
                         GGML_LOG_WARN("ggml-gaudi: q8: split-K scratch unavailable, using the split-1 kernel\n");
