@@ -143,15 +143,15 @@ arena (see *Memory*).
   on `set_tensor` and when the buffer is released. The int8 MAC deinterleaves its
   operands and **the map depends on the intrinsic**: the single-operand `mac.i8`
   is 2-way (lane L takes input positions 2L / 2(L-128)+1), the x2 form
-  `v_i8_mac_x2_b` — what Q8_0 ships — is 4-way
+  `v_i8_mac_x2_b` — what all three quantized kernels now ship — is 4-way
   (`lane = 128*(p&1) + 64*((p>>1)&1) + (p>>2)`), measured with the sim probe
   `kernels/tests/x2_probe_test.cpp`. Each repack is the inverse permutation of its
   kernel's map (plus N padding to a 256 multiple) so row r lands back in lane r
-  and the accumulator comes out in natural row order — **Q8_0's permutation
-  therefore differs from Q4_0/MXFP4's**; editing one formula means checking the
-  other. Q8_0's plane is `N_pad*K` bytes + `N_pad*(K/32)` fp16 scales; Q4_0's is
-  half the bytes plus the same scales. f32 / f16 / bf16 weights are read in place,
-  no repack.
+  and the accumulator comes out in natural row order — **Q8_0, Q4_0 and MXFP4 use
+  the same formula**; a kernel still on the single-operand form would need the
+  other one. Q8_0's plane is `N_pad*K` bytes + `N_pad*(K/32)` fp16 scales; Q4_0's
+  is half the bytes plus the same scales. f32 / f16 / bf16 weights are read in
+  place, no repack.
 - **TPC LUT payload.** Any kernel that lowers a cross-lane reduce
   (`v_f32_reduce_add` → `lookup_1c/2c`) reads the four function tables through
   the `lut_func{32,64,128,256}` base registers, so the launcher programs those
