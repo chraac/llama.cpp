@@ -1,49 +1,36 @@
-// gemv_q4_0_tokprobe_gaudi2.c — prefill token-tiling probe for the Q4_0 lanes
-// kernel.
+// gemv_q4_0_lanes_tok_gaudi2.c — Q4_0 lanes GEMV with token tiling (prefill).
 //
-// Same operands, index space and arithmetic as `gemv_q4_0_lanes`; the only
-// change is the *loop nest*. The shipped kernel walks columns outermost:
+// Same operands, index space and arithmetic as `gemv_q4_0_lanes`, but the loop
+// nest is transposed: the shipped kernel walks columns outermost and re-issues
+// the whole weight plane per column (16 `ld_tnsr` + 80 unpack ALU per
+// 32-element block that do not depend on the column), while the launcher
+// partitions only dim0, so one work item covers every column of its 256-row
+// block. At n=512 Q4_0 issues 15 GB of weight loads in 45.3 ms against 29 MB of
+// real DRAM traffic (h4-notes §25.2).
 //
-//     for c in columns:            // one column at a time
-//         for b in blocks:         // re-loads and re-unpacks every weight byte
-//             load w (256 B), unpack, 2 broadcasts, 1 MAC
+// Here K2_TOK columns advance together: one weight load and one nibble unpack
+// feed K2_TOK MACs, each with its own activation broadcasts and its own int32
+// accumulator. The measured constraint is the *product* of the token factor and
+// the number of j steps written out per group (K2_UJ) — the whole unrolled body
+// has to stay in registers (h4-notes §25.2):
 //
-// so each column re-issues the whole weight plane -- 16 loads + 80 unpack ALU
-// ops per 32-element block that do not depend on the column at all. The
-// launcher partitions only dim0 (row blocks), so at n=512 one work item covers
-// all 512 columns and re-reads its 1.8 MB block 512 times; at n=512 Q4_0 moves
-// 15 GB of *issued* weight loads in 45.3 ms (331 GB/s) while the real DRAM
-// traffic is 29 MB. Prefill is therefore instruction/latency-bound on work the
-// columns share, not bandwidth-bound (contrast q8_0's split-K path, which is at
-// ~556 GB/s of true re-reads).
+//   TOK x UJ    n=8        n=512          (m=4096, k=14336; shipped = 1x)
+//   1 x 16      939.6 us   45.29 ms
+//   2 x 16      970.5      54.24   <- spill
+//   2 x 4       832.1      40.59
+//   4 x 2       737.3      39.25
+//   4 x 4       724.4      37.67   <- shipped prefill shape (1.30x / 1.20x)
+//   4 x 8       725.1      37.70
 //
-// This probe tiles K2_TOK columns together: the weight load and the nibble
-// unpack happen once per (block, j) and feed K2_TOK MACs, each with its own
-// broadcasts and its own int32 accumulator. Per-block emitted ops go from
+// Dispatch: only when there are at least K2_TOK columns (`n_tok >= 4`), because
+// the last tile clamps dead lanes onto the last real column, which at n=1 would
+// be 4x the work for one column (decode measured 2.92 -> 2.75 t/s on the 27B).
 //
-//     T=1:  16 ld + 80 alu            + 1*(32 ld_g + 16 mac)  = ~144
-//     T=4:  16 ld + 80 alu (shared)   + 4*(32 ld_g + 16 mac)  = ~288  (72/column)
-//
-// i.e. ~1.9x fewer words per column at T=4, bounded by the Load slot at
-// (16 + 4*32)/288 = 0.5 per word.
-//
-// The last tile of a column range may be partial (n_tok not a multiple of
-// K2_TOK, or a caller that gives the item fewer than K2_TOK columns). Loads for
-// the dead lanes are clamped to the last real column -- recomputing a column
-// into an accumulator that is then not stored -- and the stores are predicated
-// on `c0 + t < end[1]`, so nothing is written out of range. That means this
-// kernel is *wrong for decode* only in the sense that it does up to 4x the work
-// for one column: use it when cols > 1 (the dispatch seam is manual).
-//
-// MEASURED NEGATIVE (h4-notes §25.2): tok2 emits 216 words per column against the
-// rolled kernel's 142 — the 16-way unrolled body plus two int256 and eight
-// float64 accumulators spills — and the card agrees (n=512 54.2 vs 45.3 ms).
-// K2_TOK=4 does not finish compiling in 10 minutes and is left out of the build.
-// The likely-fixable part is the *product* of the token factor and the j-unroll
-// (2x4 / 4x2 rather than 2x16); this file is the starting point for that sweep.
-//
-// Not dispatched by default. Select with
-// GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_tok{K2_TOK}.
+// The last tile may be short (n_tok not a multiple of K2_TOK): loads for the
+// dead lanes are clamped to the last real column — recomputing a column into an
+// accumulator that is then not stored — and stores are predicated on
+// `c0 + t < end[1]`, so nothing is written out of range.
+
 #ifndef K2_TOK
 #define K2_TOK 4
 #endif
@@ -54,6 +41,14 @@
 #error "K2_TOK must be 1, 2 or 4"
 #endif
 
+#ifndef K2_UJ
+#define K2_UJ 16
+#endif
+
+#if K2_UJ != 2 && K2_UJ != 4 && K2_UJ != 8 && K2_UJ != 16
+#error "K2_UJ must be 2, 4, 8 or 16"
+#endif
+
 // Weight load + nibble unpack for iteration jj of a 32-element block: shared by
 // every column in the tile. Declares j_wlo/j_whi that the MACs below consume.
 #define TOK_W_LOAD(jj)                                                        \
@@ -61,6 +56,16 @@
     const char256 j_packed = v_i8_ld_tnsr_b(j_wp, w_q);                       \
     const char256 j_wlo = v_i8_sub_b(v_i8_and_b(j_packed, 0x0F), 8);          \
     const char256 j_whi = v_i8_sub_b(v_i8_and_b(v_i8_shr_b(j_packed, 4), 0x0F), 8);
+
+// Extra MACs for the columns beyond the first, selected once by K2_TOK so the
+// emitted code matches the factor exactly.
+#if K2_TOK == 1
+#define TOK_MAC_1(jj)
+#elif K2_TOK == 2
+#define TOK_MAC_1(jj) TOK_MAC(1, jj)
+#else
+#define TOK_MAC_1(jj) TOK_MAC(1, jj) TOK_MAC(2, jj) TOK_MAC(3, jj)
+#endif
 
 // One column's contribution: two activation broadcasts and one x2 MAC.
 #define TOK_MAC(t, jj)                                                        \
@@ -150,50 +155,39 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 int256 ia3 = {0, 0, 0, 0};
 #endif
 
-                // 16 j steps, each sharing one weight load across the tile
-#define TOK_J(jj)                                                             \
-    {                                                                         \
-        TOK_W_LOAD(jj)                                                        \
-        TOK_MAC(0, jj)                                                        \
-        TOK_MAC(1, jj)                                                        \
-        TOK_MAC(2, jj)                                                        \
-        TOK_MAC(3, jj)                                                        \
-    }
-                // K2_TOK=4 expands all four MACs; the 2/1 variants below only
-                // include the live ones so the emitted code matches the factor.
-#if K2_TOK == 4
-                TOK_J(0)  TOK_J(1)  TOK_J(2)  TOK_J(3)
-                TOK_J(4)  TOK_J(5)  TOK_J(6)  TOK_J(7)
-                TOK_J(8)  TOK_J(9)  TOK_J(10) TOK_J(11)
-                TOK_J(12) TOK_J(13) TOK_J(14) TOK_J(15)
-#else
-#undef TOK_J
-#define TOK_J1(jj)                                                            \
-    {                                                                         \
-        TOK_W_LOAD(jj)                                                        \
-        TOK_MAC(0, jj)                                                        \
-        TOK_MAC(1, jj)                                                        \
-    }
-#define TOK_J2(jj)                                                            \
-    {                                                                         \
-        TOK_W_LOAD(jj)                                                        \
-        TOK_MAC(0, jj)                                                        \
-    }
-#if K2_TOK == 2
-                TOK_J1(0)  TOK_J1(1)  TOK_J1(2)  TOK_J1(3)
-                TOK_J1(4)  TOK_J1(5)  TOK_J1(6)  TOK_J1(7)
-                TOK_J1(8)  TOK_J1(9)  TOK_J1(10) TOK_J1(11)
-                TOK_J1(12) TOK_J1(13) TOK_J1(14) TOK_J1(15)
-#else
-                TOK_J2(0)  TOK_J2(1)  TOK_J2(2)  TOK_J2(3)
-                TOK_J2(4)  TOK_J2(5)  TOK_J2(6)  TOK_J2(7)
-                TOK_J2(8)  TOK_J2(9)  TOK_J2(10) TOK_J2(11)
-                TOK_J2(12) TOK_J2(13) TOK_J2(14) TOK_J2(15)
+                // j steps, each sharing one weight load across the tile. The
+                // *product* K2_TOK x K2_UJ is what has to fit in registers: a
+                // 16-step body already sits near the limit at TOK=1, so the
+                // group loop keeps the written-out depth at K2_UJ.
+#define TOK_ALL(jj)                                                               {                                                                                 TOK_W_LOAD(jj)                                                                TOK_MAC(0, jj)                                                                TOK_MAC_1(jj)                                                             }
+                for (int jg = 0; jg < 16; jg += K2_UJ)
+                {
+                    TOK_ALL(jg + 0)
+#if K2_UJ >= 2
+                    TOK_ALL(jg + 1)
 #endif
-#undef TOK_J1
-#undef TOK_J2
+#if K2_UJ >= 4
+                    TOK_ALL(jg + 2)
+                    TOK_ALL(jg + 3)
 #endif
-#undef TOK_J
+#if K2_UJ >= 8
+                    TOK_ALL(jg + 4)
+                    TOK_ALL(jg + 5)
+                    TOK_ALL(jg + 6)
+                    TOK_ALL(jg + 7)
+#endif
+#if K2_UJ >= 16
+                    TOK_ALL(jg + 8)
+                    TOK_ALL(jg + 9)
+                    TOK_ALL(jg + 10)
+                    TOK_ALL(jg + 11)
+                    TOK_ALL(jg + 12)
+                    TOK_ALL(jg + 13)
+                    TOK_ALL(jg + 14)
+                    TOK_ALL(jg + 15)
+#endif
+                }
+#undef TOK_ALL
 
                 // widen + fold each column's block scale in
                 {

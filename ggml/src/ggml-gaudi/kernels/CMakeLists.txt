@@ -118,29 +118,39 @@ foreach(u 1 2 4 8 16)
                 ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k2_u${u}_gaudi2.tpcasm)
 endforeach()
 
-# Prefill token-tiling probe for Q4_0: share one weight load/unpack across
-# K2_TOK columns. GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_tok{1,2,4}.
-# K2_TOK=4 is left out: tpc-clang does not finish it in 10 min (the 4-wide
-# live set is past what -O2 will schedule) -- do not re-add without a plan.
-foreach(t 1 2)
-    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_tok${t}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${t}
-                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_tokprobe_gaudi2.c
-                -o ./gemv_q4_0_tok${t}_gaudi2.o
+# Prefill token tiling for Q4_0 (h4-notes §25.2). The shipped form is 4x4:
+# 4 columns share one weight load/unpack and 4 j steps are written out per group,
+# which is where the token x unroll product still fits in registers
+# (GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_lanes_tok4, dispatched for n_tok >= 4).
+# The rest of the swept grid stays buildable for re-A/B: 1x16 is the shipped
+# shape, 2x16 is the register-spill case that motivated the product limit.
+foreach(pair 4_4 1_16 2_16 4_8 2_4)
+    string(REPLACE "_" ";" pair_list ${pair})
+    list(GET pair_list 0 k2_tok)
+    list(GET pair_list 1 k2_uj)
+    if(pair STREQUAL "4_4")
+        set(k2_name gemv_q4_0_lanes_tok4)   # production name
+    else()
+        set(k2_name gemv_q4_0_tok${k2_tok}_uj${k2_uj})
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k2_name}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k2_tok} -DK2_UJ=${k2_uj}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_lanes_tok_gaudi2.c
+                -o ./${k2_name}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_tokprobe_gaudi2.c
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_lanes_tok_gaudi2.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
         VERBATIM)
-    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_tok${t}_gaudi2.tpcasm
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k2_name}_gaudi2.tpcasm
         COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
-                --mcpu=gaudi2 ./gemv_q4_0_tok${t}_gaudi2.o
-                > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_tok${t}_gaudi2.tpcasm
+                --mcpu=gaudi2 ./${k2_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${k2_name}_gaudi2.tpcasm
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_tok${t}_gaudi2.o
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k2_name}_gaudi2.o
         VERBATIM)
-    add_custom_target(gemv_q4_0_tok${t}-elf
-        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_tok${t}_gaudi2.o
-                ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_tok${t}_gaudi2.tpcasm)
+    add_custom_target(${k2_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k2_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${k2_name}_gaudi2.tpcasm)
 endforeach()
 
 # K22 probe: split-K variants (one ELF per slice count), rung-only

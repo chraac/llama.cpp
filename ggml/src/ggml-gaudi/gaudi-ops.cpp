@@ -1195,13 +1195,21 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // (e.g. ggml_gemv_q4_0_k2_pipe2). Empty/unset = shipped.
                     const char * q4k = q4 ? getenv("GGML_GAUDI_Q4_KERNEL") : nullptr;
                     const bool   q4k_on = q4k != nullptr && q4k[0] != '\0';
+                    // Prefill (>= 4 columns) uses the token-tiled Q4_0 kernel:
+                    // one weight load/unpack feeds 4 columns, worth 1.30x at n=8
+                    // and 1.20x at n=512 (h4-notes §25.2). Its last tile clamps
+                    // dead columns onto the last real one, so it must not be used
+                    // below 4 columns -- decode would do 4x the work for one.
+                    const bool   q4_tok = q4 && n_tok >= 4;
                     // same seam for Q8_0; not applied to the split-K path, which
                     // has its own kernel and its own probe
                     const char * q8k = (!q4 && !mx && !use_splitk) ? getenv("GGML_GAUDI_Q8_KERNEL") : nullptr;
                     const bool   q8k_on = q8k != nullptr && q8k[0] != '\0';
 
                     d.kernel_name    = mx ? "ggml_gemv_mxfp4_lanes"
-                                         : (q4 ? (q4k_on ? q4k : "ggml_gemv_q4_0_lanes")
+                                         : (q4 ? (q4k_on ? q4k
+                                                         : (q4_tok ? "ggml_gemv_q4_0_lanes_tok4"
+                                                                   : "ggml_gemv_q4_0_lanes"))
                                                : (use_splitk ? "ggml_gemv_q8_0_lanes_splitk4"
                                                              : (q8k_on ? q8k : "ggml_gemv_q8_0_lanes")));
                     d.index_space[0] = nrb * (use_splitk ? split_s : 1u);
