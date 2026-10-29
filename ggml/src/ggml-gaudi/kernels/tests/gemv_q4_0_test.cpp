@@ -79,7 +79,7 @@ void run_q4_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
     for (uint64_t row = 0; row < n; row++) {
         const uint64_t blk = row / 256;
         const uint64_t loc = row % 256;
-        const uint64_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        const uint64_t pos = 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
         for (uint64_t b = 0; b < nb; b++) {
             // w_d: natural row order, block-major
             wd_t.bf16()[b * n_pad + row] = f16_bits_for_value(row + b);

@@ -13,19 +13,26 @@
 // across columns; only the activation and output addresses move.
 //
 // Same machinery as the Q8_0 kernel: rows live in the 256 MAC lanes, K is the
-// software loop, `mac.i8` deinterleaves its operands (lane L takes position
-// 2L / 2(L-128)+1), so the host repack stores row r at that position and the
-// accumulator comes out in natural row order. w_d is NOT interleaved.
+// software loop, and the x2 MAC (`v_i8_mac_x2_b`) deinterleaves its operands
+// four ways -- lane L takes position 4*(L&63) + 2*((L>>7)&1) + ((L>>6)&1)
+// (measured, kernels/tests/x2_probe_test.cpp) -- so the host repack stores row r
+// at that position and the accumulator comes out in natural row order. The
+// single-operand `mac.i8` map (2L / 2(L-128)+1) is a different one: Q8_0, Q4_0
+// and MXFP4 all use the x2 map now, so all three repacks share a formula.
+// w_d is NOT interleaved.
 //
 // The one layout trap: ggml's block_q4_0 qs[j] carries element j in the LOW
 // nibble and element j+16 in the HIGH nibble (dequantize_row_q4_0 order), so
 // the two weights in one byte are 16 apart, NOT adjacent. The repack copies
 // the byte verbatim, and here the low nibble therefore pairs with
-// x_q[k0+j] while the high nibble pairs with x_q[k0+j+16].
+// x_q[k0+j] while the high nibble pairs with x_q[k0+j+16] -- which is exactly
+// the x2 form's two operand pairs: broadcast x[k0+j] against the unpacked low
+// nibbles, then x[k0+j+16] against the high ones, at the same byte position.
 //
 // Accumulator: Q4_0 weights are in [-8, 7] and the activation quantizer emits
-// 7-bit values, so a whole 32-element block chains in one int16 pair:
-// 32 * 8 * 63 = 16128 <= INT16_MAX. One widen per block (Q8_0 needs eight).
+// 7-bit values, so the whole 32-element block chains in int32
+// (32 * 8 * 63 = 16128, and the x2 form has no int16 lane to overflow).
+// One `convert_int256_to_float256` per block, and 16 MACs instead of 32.
 // The nibble unpack costs and/shift/and/sub per loaded byte; if it turns out
 // to be shorter with a zero-point MAC, that is a perf follow-up, not a
 // correctness one.
@@ -80,7 +87,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 const int5    xb = {b, c, 0, 0, 0};
                 const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
 
-                short128_pair_t ia = {0};
+                int256 ia = {0, 0, 0, 0};
 
                 for (int j = 0; j < 16; ++j)
                 {
@@ -98,18 +105,16 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                     const char256 xl  = v_i8_ld_g(gen_addr(xlo, x_q));  // broadcast q_x[k0+j]
                     const char256 xh  = v_i8_ld_g(gen_addr(xhi, x_q));  // broadcast q_x[k0+j+16]
 
-                    ia = v_i8_mac_acc16_b(xl, wlo, ia);
-                    ia = v_i8_mac_acc16_b(xh, whi, ia);
+                    ia = v_i8_mac_x2_b(xl, wlo, xh, whi, ia);
                 }
 
-                const float128 lo = convert_short128_to_float128(ia.v1, SW_LINEAR);
-                const float128 hi = convert_short128_to_float128(ia.v2, SW_LINEAR);
+                const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
 
                 // row scale x activation scale, once per 32-element block
-                acc0 = v_f32_mac_b(v_f32_mul_b(lo.v1, wl.v1), xs, acc0);
-                acc1 = v_f32_mac_b(v_f32_mul_b(lo.v2, wl.v2), xs, acc1);
-                acc2 = v_f32_mac_b(v_f32_mul_b(hi.v1, wh.v1), xs, acc2);
-                acc3 = v_f32_mac_b(v_f32_mul_b(hi.v2, wh.v2), xs, acc3);
+                acc0 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl.v1), xs, acc0);
+                acc1 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl.v2), xs, acc1);
+                acc2 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh.v1), xs, acc2);
+                acc3 = v_f32_mac_b(v_f32_mul_b(bs.v4, wh.v2), xs, acc3);
             }
 
             // Tail predicate: the repack pads rows to a 256 multiple, so the last

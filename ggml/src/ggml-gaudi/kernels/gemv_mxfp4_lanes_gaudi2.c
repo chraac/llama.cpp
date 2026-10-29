@@ -13,9 +13,9 @@
 //   * the packed plane is byte-identical to Q4_0's (low nibble = element k0+j,
 //     high = k0+j+16, verbatim from ggml's block_mxfp4.qs);
 //   * ggml's kvalues_fp4 is E2M1 *doubled*, i.e. the integers {-12..12}, and
-//     the block scale is 2^(e-128) — so a whole 32-element block chains in one
-//     int16 pair: 32 * 12 * 63 = 24192 <= INT16_MAX, and the int8 MAC serves
-//     the format unchanged;
+//     the block scale is 2^(e-128) — so a whole 32-element block chains in the
+//     x2 MAC's int32 accumulator (32 * 12 * 63 = 24192, no int16 lane to
+//     overflow), and the int8 MAC serves the format unchanged;
 //   * the nibble->value map is not affine (0,1,2,3,4,6,8,12), so it is a
 //     16-entry gather: `v_i8_shuffle_b` with the table replicated 16x over its
 //     256-byte source reads one entry per lane in ONE instruction (measured
@@ -23,9 +23,9 @@
 //   * w_d is f32: 2^(e-128) can leave fp16's range, and the kernel then skips
 //     the f16->f32 convert per block that Q4_0 pays.
 //
-// Everything else — row interleave, the single widen per 32-block, the tail
-// predicate, the column axis — is the Q4_0 kernel (see
-// gemv_q4_0_lanes_gaudi2.c and h4-oracle-notes §14/§16).
+// Everything else — the 4-way row interleave (`v_i8_mac_x2_b`'s map), the one
+// int32 widen per 32-block, the tail predicate, the column axis — is the Q4_0
+// kernel (see gemv_q4_0_lanes_gaudi2.c and h4-oracle-notes §14/§16/§21).
 
 #include "sync_gaudi2.h"
 
@@ -80,7 +80,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor lut, tensor out
                 const int5    xb = {b, c, 0, 0, 0};
                 const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
 
-                short128_pair_t ia = {0};
+                int256 ia = {0, 0, 0, 0};
 
                 for (int j = 0; j < 16; ++j)
                 {
@@ -106,18 +106,16 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor lut, tensor out
                     const char256 xl  = v_i8_ld_g(gen_addr(xlo, x_q));  // broadcast q_x[k0+j]
                     const char256 xh  = v_i8_ld_g(gen_addr(xhi, x_q));  // broadcast q_x[k0+j+16]
 
-                    ia = v_i8_mac_acc16_b(xl, wlo, ia);
-                    ia = v_i8_mac_acc16_b(xh, whi, ia);
+                    ia = v_i8_mac_x2_b(xl, wlo, xh, whi, ia);
                 }
 
-                const float128 lo = convert_short128_to_float128(ia.v1, SW_LINEAR);
-                const float128 hi = convert_short128_to_float128(ia.v2, SW_LINEAR);
+                const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
 
                 // row scale x activation scale, once per 32-element block
-                acc0 = v_f32_mac_b(v_f32_mul_b(lo.v1, wl0), xs, acc0);
-                acc1 = v_f32_mac_b(v_f32_mul_b(lo.v2, wl1), xs, acc1);
-                acc2 = v_f32_mac_b(v_f32_mul_b(hi.v1, wh0), xs, acc2);
-                acc3 = v_f32_mac_b(v_f32_mul_b(hi.v2, wh1), xs, acc3);
+                acc0 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl0), xs, acc0);
+                acc1 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl1), xs, acc1);
+                acc2 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh0), xs, acc2);
+                acc3 = v_f32_mac_b(v_f32_mul_b(bs.v4, wh1), xs, acc3);
             }
 
             // Tail predicate: the repack pads rows to a 256 multiple, so the last

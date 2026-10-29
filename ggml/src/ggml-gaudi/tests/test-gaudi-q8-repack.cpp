@@ -184,7 +184,7 @@ void check_repack_q4(uint32_t k, uint32_t n) {
     for (uint32_t row = 0; row < n; row++) {
         const uint32_t blk = row / 256;
         const uint32_t loc = row % 256;
-        const uint32_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        const uint32_t pos = pos_of_row(loc);
         for (uint32_t b = 0; b < nb; b++) {
             const q4_0_block * blk_src = q4_block_at(src, nb, row, b);
             for (uint32_t j = 0; j < 16; j++) {
@@ -198,7 +198,7 @@ void check_repack_q4(uint32_t k, uint32_t n) {
     for (uint32_t row = n; row < n_pad; row++) {
         const uint32_t blk = row / 256;
         const uint32_t loc = row % 256;
-        const uint32_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        const uint32_t pos = pos_of_row(loc);
         for (uint32_t m = 0; m < k / 2; m++) {
             ASSERT_EQ(dst_q[(size_t) m * n_pad + blk * 256 + pos], 0) << "padded row " << row << " m " << m;
         }
@@ -288,7 +288,7 @@ void check_repack_mxfp4(uint32_t k, uint32_t n) {
     for (uint32_t row = 0; row < n; row++) {
         const uint32_t blk = row / 256;
         const uint32_t loc = row % 256;
-        const uint32_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        const uint32_t pos = pos_of_row(loc);
         for (uint32_t b = 0; b < nb; b++) {
             const float d = dst_d[(size_t) b * n_pad + row];
             for (uint32_t j = 0; j < 16; j++) {

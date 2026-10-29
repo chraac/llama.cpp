@@ -36,12 +36,12 @@
 // kernels/tests/x2_probe_test.cpp): the x2 MAC deinterleaves its four operand
 // windows, so storing row r at position 4*(r&63) + 2*((r>>7)&1) + ((r>>6)&1)
 // puts the accumulator back in natural row order and one contiguous 256-lane
-// store writes it. This replaced the single-operand `mac.i8` map
-// (2r / 2(r-128)+1) when the Q8_0 kernel moved to the int32 x2 form; Q4_0 and
-// MXFP4 still use that older map, so their repack functions keep the 2-way
-// formula. w_d is NOT interleaved — the kernel loads the scales at natural row
-// indices and multiplies lanes directly. Getting that backwards produces
-// plausible-but-wrong results everywhere.
+// store writes it. **All three quantized repacks (Q8_0, Q4_0, MXFP4) now use
+// this formula** — they replaced the single-operand `mac.i8` map
+// (2r / 2(r-128)+1) when their kernels moved to the x2 MAC. w_d is NOT
+// interleaved — the kernel loads the scales at natural row indices and
+// multiplies lanes directly. Getting that backwards produces plausible-but-wrong
+// results everywhere.
 //
 // The weights stay at the full 8 bits: the x2 kernel accumulates a whole
 // 32-element block in int32 (32 * 127 * 63 = 256032), so there is no wrap
@@ -77,10 +77,10 @@ void q8_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
     }
 }
 
-// Q4_0 (N2): same row interleave, one packed byte per (row, 2 weights) per
-// 32-element block. ggml's block_q4_0 is {fp16 d; uint8_t qs[16]}, and
-// dequantize_row_q4_0 reads qs[j] as element j (low nibble) and element
-// j+16 (high nibble) — the two weights in one byte are 16 apart, NOT
+// Q4_0 (N2): same 4-way row interleave as Q8_0, one packed byte per (row, 2
+// weights) per 32-element block. ggml's block_q4_0 is {fp16 d; uint8_t
+// qs[16]}, and dequantize_row_q4_0 reads qs[j] as element j (low nibble) and
+// element j+16 (high nibble) — the two weights in one byte are 16 apart, NOT
 // adjacent. The kernel therefore pairs x_q[k0+j] with the low nibble and
 // x_q[k0+j+16] with the high one; this function only copies bytes.
 void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
@@ -91,7 +91,9 @@ void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
     for (uint32_t row = 0; row < n; ++row) {
         const uint32_t blk = row / 256;
         const uint32_t loc = row % 256;
-        const uint32_t pos = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        // same x2 inverse as Q8_0: accumulator lane L <- byte
+        // 4*(L&63) + 2*((L>>7)&1) + ((L>>6)&1)
+        const uint32_t pos = 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
         const uint8_t * blk_src = s + (size_t) row * nb * 18;
         for (uint32_t b = 0; b < nb; ++b) {
             const uint8_t * blk_data = blk_src + (size_t) b * 18;
@@ -107,12 +109,14 @@ void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
 // dequantize_row_mxfp4 reads qs[j] as element j (low nibble) and element j+16
 // (high nibble) with value = kvalues_fp4[nibble] * 2^(e-128). kvalues_fp4 is
 // E2M1 *doubled*, i.e. the small integers {0,±1,±2,±3,±4,±6,±8,±12}: the whole
-// 32-element block therefore fits one int16 lane (32*12*63 = 24192 < 32767) and
-// the int8 MAC serves MXFP4 with a 16-entry gather instead of a multiply.
+// 32-element block therefore chains in the x2 MAC's int32 accumulator
+// (32*12*63 = 24192) and the int8 MAC serves MXFP4 with a 16-entry gather
+// instead of a multiply.
 //
-// The packed plane is byte-identical to Q4_0's, so only the scale plane and
-// the value decode differ; the scale is f32 because 2^(e-128) can exceed fp16's
-// range and the kernel then needs no f16->f32 convert either.
+// The packed plane is byte-identical to Q4_0's (same 4-way interleave), so only
+// the scale plane and the value decode differ; the scale is f32 because
+// 2^(e-128) can exceed fp16's range and the kernel then needs no f16->f32
+// convert either.
 void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                        float * dst_d) {
     const uint32_t  nb = k / 32;
@@ -121,7 +125,8 @@ void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad,
     for (uint32_t row = 0; row < n; ++row) {
         const uint32_t  blk     = row / 256;
         const uint32_t  loc     = row % 256;
-        const uint32_t  pos     = loc < 128 ? 2 * loc : 2 * (loc - 128) + 1;
+        // same x2 inverse as Q8_0/Q4_0
+        const uint32_t  pos     = 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
         const uint8_t * blk_src = s + (size_t) row * nb * 17;
         for (uint32_t b = 0; b < nb; ++b) {
             const uint8_t * blk_data = blk_src + (size_t) b * 17;
