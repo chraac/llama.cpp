@@ -1035,15 +1035,17 @@ struct ggml_backend_gaudi_device_impl {
                 // bufts this is a whole-cache copy, not a win
                 return rej(__LINE__);
             }
-            // Opt-in until S11: measured on the card (Llama-3.2-1B Q8_0,
-            // -p 32 -n 16 -nkvo 1), the fused path costs one launch per layer
-            // and the kernel itself is ~free (delta 3.85 ms/token / 16 layers
-            // = the 260 us launch floor), so it loses to the CPU tower while
-            // every op still pays a submit+wait: tg16 26.46 -> 23.27 (default
-            // depth) and 24.64 -> 20.79 at -d 512. Enable with
-            // GGML_GAUDI_ATTN=1 once one CS carries a whole graph pass.
-            if (!env_on("GGML_GAUDI_ATTN")) {
-                return false;
+            // Default ON since the sound carrier landed (2026-10-29): batch
+            // mode is one CS per pass and the wait/publish chunks order it,
+            // so the fused path is one well-ordered launch per layer instead
+            // of a CPU tower. Card (Llama-3.2-1B Q8_0, -p 32 -n 16, device
+            // cache): pp32 222.5 -> 208.6 (-6 %), tg16 29.6 -> 35.4 (+20 %,
+            // 1.01x the same host's CPU) — decode was the metric this backend
+            // trailed on, so the pair wins as a default. The old opt-in note
+            // (tg16 26.46 -> 23.27 under per-op waits) was the per-op path,
+            // not the fused kernel. GGML_GAUDI_ATTN=0 opts out.
+            if (const char * v = getenv("GGML_GAUDI_ATTN"); v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0) {
+                return rej(__LINE__);
             }
             const struct ggml_tensor * q = op->src[0];
             const struct ggml_tensor * k = op->src[1];

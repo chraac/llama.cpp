@@ -50,6 +50,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 
 #include <unistd.h>
@@ -479,13 +480,18 @@ class hlthunk_launcher final : public launcher {
         // wait chunk on every queue. Producers nobody consumes get no signal
         // chunk at all.
         // Which half of the ordering is broken? The two carriers are all-or-
-        // nothing (SYNC=chunk also drops the word descriptor, so the kernels
-        // stop publishing), which is why a mixed pair cannot be reached by the
-        // existing knobs. GGML_GAUDI_BATCH_PUB_CHUNK=1 forces the chunk publish
-        // on top of the in-kernel wait: deterministic => the in-kernel
-        // sync_publish is the defect, still racy => sync_wait is.
-        const bool pub_chunk_forced = env_on("GGML_GAUDI_BATCH_PUB_CHUNK");
-        if (batch_ && !batch_noorder_ && (pub_chunk_forced || (batch_pub_tpc_ && !batch_sync_kernel_))) {
+        // Publish carrier: per-partition signal chunks by default. The
+        // in-epilogue kernel publish (PUB=kernel) was FALSIFIED on the card
+        // (2026-10-29): with kernel publish + chunk waits the greedy race
+        // script returns a different text on every run, i.e. the completion
+        // word becomes observable before the producer's data is — the
+        // epilogue's flush-before-word is not enough from another TPC's
+        // point of view. The signal chunk is a separate kernel launch that
+        // runs after the producer retires, and that kernel boundary is what
+        // makes the publish safe. (PUB=msg stays the measured-dead-end A/B.)
+        const bool pub_chunk_forced = env_on("GGML_GAUDI_BATCH_PUB_CHUNK");  // old bisector knob
+        const bool pub_kernel       = !batch_pub_signal_ && !pub_chunk_forced && !batch_noorder_;
+        if (batch_ && !batch_sync_kernel_ && !pub_kernel && !batch_noorder_) {
             for (uint32_t dep : deps) {
                 if (!batch_publish_op(dep)) {
                     return -1;
@@ -570,19 +576,62 @@ class hlthunk_launcher final : public launcher {
                 pd.so.addr           = so_fixed != 0 ? (uint32_t) so_fixed : gaudi_so_addr(dcore, slot);
                 // in-kernel ordering: mailbox (indexed by the op), its dep word
                 // indices, and this partition's own publish word
-                if (batch_ && batch_sync_kernel_ && !batch_noorder_) {
+                // in-kernel ordering tensors. Kernel mode gets all three (the
+                // kernel waits and publishes); the hybrid chunk mode binds
+                // only the publish word and leaves dep_idx EMPTY, so the
+                // kernel publishes but does not wait — waits are wait_idx
+                // chunks, the sound half.
+                if (batch_ && !batch_noorder_ &&
+                    (batch_sync_kernel_ || (!batch_pub_signal_ && !pub_chunk_forced))) {
                     const uint64_t words = (uint64_t) batch_ring * batch_max_ops * batch_max_slots;
                     pd.tensors[n_tensors]     = tpc::make_tensor_1d(mail_va_, words, 4);
-                    pd.tensors[n_tensors + 1] = dep_idx_va != 0
+                    pd.tensors[n_tensors + 1] = (batch_sync_kernel_ && dep_idx_va != 0)
                                                     ? tpc::make_tensor_1d(dep_idx_va, dep_idx_n, 4)
                                                     : tpc::tensor_desc{};
                     pd.tensors[n_tensors + 2] =
                         tpc::make_tensor_1d(slot_base + (uint64_t) built * sizeof(int32_t), 1, 4);
                 }
-                if (!batch_sync_kernel_) {
-                    for (uint32_t dep : deps) {
-                        if (!batch_push_wait(qid, dcore, dep)) {
-                            return -1;  // consumer-side ordering chunk, on this queue
+                if (!batch_sync_kernel_ && !deps.empty()) {
+                    // One wait chunk per queue, not one per (partition, dep).
+                    // Three filters, all sound within a pass:
+                    //  1. a dep partition that ran on THIS queue is already
+                    //     ordered — a TPC runs its queue's chunks one at a
+                    //     time and the data cache is per-TPC, so same-queue
+                    //     store->load needs no fence;
+                    //  2. a dep this queue already waited on stays satisfied —
+                    //     words go 0 -> 1 exactly once per pass and the ring is
+                    //     re-zeroed only after the pass retires;
+                    //  3. what survives is merged into ONE wait_idx chunk (the
+                    //     old per-dep wait_so chunks each spanned a contiguous
+                    //     word run, which is what forced one per dep).
+                    // This is the chunk-count diet: a decode pass was 300+
+                    //    chunks and flushed at the 256 cap.
+                    if (wait_idx_kernel_ != nullptr) {
+                        std::vector<uint32_t> widx;
+                        for (uint32_t dep : deps) {
+                            if (batch_waited_.count(qid) != 0 &&
+                                batch_waited_[qid].count(dep) != 0) {
+                                continue;
+                            }
+                            const batch_op_rec & rec = batch_op_recs_[dep];
+                            const uint32_t base = (batch_ring_pos_ * batch_max_ops + dep) *
+                                                 batch_max_slots;
+                            for (uint32_t p = 0; p < rec.parts && p < rec.qids.size(); p++) {
+                                if (rec.qids[p] == qid) {
+                                    continue;  // same queue: FIFO already orders it
+                                }
+                                widx.push_back(base + p);
+                            }
+                            batch_waited_[qid].insert(dep);
+                        }
+                        if (!widx.empty() && !batch_push_wait_idx(qid, dcore, widx)) {
+                            return -1;
+                        }
+                    } else {
+                        for (uint32_t dep : deps) {
+                            if (!batch_push_wait(qid, dcore, dep)) {
+                                return -1;  // consumer-side ordering chunk, on this queue
+                            }
                         }
                     }
                 }
@@ -834,7 +883,8 @@ class hlthunk_launcher final : public launcher {
     bool     batch_flush_each_ = false;  // GGML_GAUDI_BATCH_FLUSH_EACH (diagnostic)
     uint32_t batch_op_delay_  = 0;       // GGML_GAUDI_BATCH_OP_DELAY cycles (diagnostic)
     uint32_t batch_max_cb_    = 0;       // largest chunk CB pushed in this pass
-    bool     batch_pub_tpc_   = true;    // publish from a TPC chunk (GGML_GAUDI_BATCH_PUB=msg for the old form)
+    bool     batch_pub_tpc_    = true;   // publish from a TPC (chunk or kernel epilogue)
+    bool     batch_pub_signal_ = true;   // per-partition signal chunks; PUB=kernel (in-epilogue) is FALSIFIED — see the knob comment
     bool     batch_prevdep_   = true;    // conservative dep; GGML_GAUDI_BATCH_PREVDEP=0 to disable
     bool     batch_war_       = false;   // record inputs as writers too (on in batch)
     bool     batch_noorder_   = false;   // ceiling probe: no publish/wait chunks at all
@@ -860,6 +910,7 @@ class hlthunk_launcher final : public launcher {
     uint64_t one_va_          = 0;      // device word holding 1 (wait target)
     uint64_t one_handle_      = 0;
     const loaded_kernel * wait_kernel_ = nullptr;
+    const loaded_kernel * wait_idx_kernel_ = nullptr;  // merged per-queue waiter
     const loaded_kernel * signal_kernel_ = nullptr;  // TPC-side completion publish
     std::vector<hlthunk_session::cb_at> batch_chunks_;
     hlthunk_session::staging_buffer     batch_stage_{};
@@ -882,6 +933,9 @@ class hlthunk_launcher final : public launcher {
     };
     std::vector<batch_op_rec> batch_op_recs_;
     std::vector<batch_writer> batch_writers_;
+    // deps each queue has already waited on this pass (see the wait emission
+    // in launch(): a satisfied word stays satisfied until the ring re-zero)
+    std::map<uint32_t, std::set<uint32_t>> batch_waited_;
 
     static uint64_t view_bytes(const gaudi_tensor_view & v) {
         uint64_t n = 1;
@@ -927,11 +981,26 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: batch: wait_so kernel missing\n");
             return false;
         }
+        // the merged per-queue waiter (indices, so one chunk covers several
+        // deps); missing is not fatal — falls back to the per-dep wait_so
+        wait_idx_kernel_ = kernels_->get("wait_idx");
         // the producer-side publish; GGML_GAUDI_BATCH_PUB=msg keeps the old
-        // QMAN msg_long form for A/B (see batch_push_publish)
-        if (const char * v = getenv("GGML_GAUDI_BATCH_PUB"); v != nullptr && v[0] != '\0' &&
-            strcmp(v, "msg") == 0) {
-            batch_pub_tpc_ = false;
+        // QMAN msg_long form for A/B (see batch_push_publish), =kernel opts
+        // into the in-epilogue publish. Signal chunks are the DEFAULT: the
+        // epilogue publish was falsified on the card (2026-10-29) — with
+        // kernel publish + chunk waits the greedy race script gives a
+        // different text on every run, i.e. the word becomes observable
+        // before the producer's data is. The signal chunk is a separate
+        // kernel launch after the producer retires, and that kernel boundary
+        // is what makes the publish safe. Both halves of the in-kernel
+        // carrier are therefore unsound, each for its own reason.
+        if (const char * v = getenv("GGML_GAUDI_BATCH_PUB"); v != nullptr && v[0] != '\0') {
+            if (strcmp(v, "msg") == 0) {
+                batch_pub_tpc_    = false;
+                batch_pub_signal_ = true;
+            } else if (strcmp(v, "kernel") == 0) {
+                batch_pub_signal_ = false;
+            }
         }
         if (batch_pub_tpc_) {
             signal_kernel_ = kernels_->get("signal");
@@ -1093,6 +1162,39 @@ class hlthunk_launcher final : public launcher {
         return batch_push(bytes, qid);
     }
 
+    // the merged consumer-side ordering chunk: one launch spinning on the
+    // indexed words of every dep this queue still needs (kernels/wait_idx).
+    bool batch_push_wait_idx(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & widx) {
+        if (wait_idx_kernel_ == nullptr || widx.empty()) {
+            return true;
+        }
+        const uint64_t idx_va = batch_push_data(widx.data(), widx.size() * sizeof(uint32_t));
+        if (idx_va == 0) {
+            return false;
+        }
+        const uint64_t words = (uint64_t) batch_ring * batch_max_ops * batch_max_slots;
+        tpc::desc wd   = {};
+        wd.tensors[0]  = tpc::make_tensor_1d(mail_va_, words, 4);
+        wd.tensors[1]  = tpc::make_tensor_1d(idx_va, (uint32_t) widx.size(), 4);
+        wd.so.message  = 0x80000001u;
+        wd.so.addr     = gaudi_so_addr(dcore, batch_so_next_[dcore < 4 ? dcore : 0]++);
+        wd.k.kernel_base_lo = (uint32_t) (wait_idx_kernel_->device_addr & 0xFFFFFFFFu);
+        wd.k.kernel_base_hi = (uint32_t) (wait_idx_kernel_->device_addr >> 32);
+        wd.k.tid[0][1]      = 1;
+        wd.k.kernel_config  = tpc::default_kernel_config(0);
+        cb::builder b;
+        b.msg_short_sob((uint16_t) (wd.so.addr & 0xFFFFu), 0, cb::sob_op::set, cb::barrier::none);
+        tpc::build_program(b, wd, wait_idx_kernel_->device_addr, nullptr, /*pulses*/ 0,
+                           /*exec_eng_barrier*/ true);
+        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: wait_idx chunk qid %u words %u (idx at 0x%llx)\n",
+                          qid, (uint32_t) widx.size(), (unsigned long long) idx_va);
+        }
+        b.align_to(64);
+        const std::vector<uint8_t> bytes(b.bytes().begin(), b.bytes().end());
+        return batch_push(bytes, qid);
+    }
+
     // the consumer-side ordering chunk: spin on one dependency op's words
     bool batch_push_wait(uint32_t qid, uint32_t dcore, uint32_t dep_op) {        if (dep_op >= batch_op_recs_.size() || wait_kernel_ == nullptr) {
             return true;
@@ -1194,6 +1296,7 @@ class hlthunk_launcher final : public launcher {
         batch_prev_slots_ = 0;
         batch_op_recs_.clear();
         batch_writers_.clear();
+        batch_waited_.clear();
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
         batch_ring_pos_ = (batch_ring_pos_ + 1) % batch_ring;
         launches_++;
