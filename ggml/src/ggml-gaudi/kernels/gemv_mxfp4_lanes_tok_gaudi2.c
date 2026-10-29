@@ -1,0 +1,254 @@
+// gemv_mxfp4_lanes_tok_gaudi2.c — MXFP4 lanes GEMV with token tiling (prefill).
+//
+// The Q4_0 tiled kernel (gemv_q4_0_lanes_tok_gaudi2.c, h4-notes §25.3) with
+// MXFP4's block body. Same operands and index space as `gemv_mxfp4_lanes` plus
+// the `lut` tensor the decode gathers from. Three deltas from the Q4_0 form:
+//
+//   * the nibble decode is the shuffle LUT (`v_u8_ld_tnsr_b` + `0x80 | idx`
+//     direction bytes) instead of and/shr/sub,
+//   * the per-row scale plane is **f32** (E2M1's E8M0 exponent can exceed fp16's
+//     range), so it is four 64-lane loads rather than two f16 loads widened,
+//   * one extra tensor for the table, loaded once before the loops.
+//
+// Everything about the tiling, the TOK x UJ register product and the dispatch
+// rule (n_tok >= 4) is inherited from §25.2/§25.3 unchanged.
+
+#ifndef K2_TOK
+#define K2_TOK 4
+#endif
+
+#include "sync_gaudi2.h"
+
+#if K2_TOK != 1 && K2_TOK != 2 && K2_TOK != 4
+#error "K2_TOK must be 1, 2 or 4"
+#endif
+
+#ifndef K2_UJ
+#define K2_UJ 16
+#endif
+
+#if K2_UJ != 2 && K2_UJ != 4 && K2_UJ != 8 && K2_UJ != 16
+#error "K2_UJ must be 2, 4, 8 or 16"
+#endif
+
+// Weight load + nibble unpack for iteration jj of a 32-element block: shared by
+// every column in the tile. Declares j_wlo/j_whi that the MACs below consume.
+#define TOK_W_LOAD(jj)                                                        \
+    const int5     j_wp = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};              \
+    const uchar256 j_packed = v_u8_ld_tnsr_b(j_wp, w_q);                      \
+    /* direction byte = 0x80 | index (bit 7 selects absolute gather); the      \
+       high path needs no mask because the shift is the logical shr.u8 */      \
+    const uchar256 j_ilo = v_u8_or_b(v_u8_and_b(j_packed, 0x0F), 0x80);       \
+    const uchar256 j_ihi = v_u8_or_b(v_u8_shr_b(j_packed, 4), 0x80);          \
+    const char256 j_wlo = v_i8_shuffle_b(table, j_ilo, 0, (char256) 0);       \
+    const char256 j_whi = v_i8_shuffle_b(table, j_ihi, 0, (char256) 0);
+
+// Extra MACs for the columns beyond the first, selected once by K2_TOK so the
+// emitted code matches the factor exactly.
+#if K2_TOK == 1
+#define TOK_MAC_1(jj)
+#elif K2_TOK == 2
+#define TOK_MAC_1(jj) TOK_MAC(1, jj)
+#else
+#define TOK_MAC_1(jj) TOK_MAC(1, jj) TOK_MAC(2, jj) TOK_MAC(3, jj)
+#endif
+
+// One column's contribution: two activation broadcasts and one x2 MAC.
+#define TOK_MAC(t, jj)                                                        \
+    {                                                                         \
+        const int5 t_xlo = {k0 + (jj), col##t, 0, 0, 0};                      \
+        const int5 t_xhi = {k0 + (jj) + 16, col##t, 0, 0, 0};                 \
+        const char256 t_xl = v_i8_ld_g(gen_addr(t_xlo, x_q));                 \
+        const char256 t_xh = v_i8_ld_g(gen_addr(t_xhi, x_q));                 \
+        ia##t = v_i8_mac_x2_b(t_xl, j_wlo, t_xh, j_whi, ia##t);               \
+    }
+
+void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor lut, tensor output, tensor mailbox, tensor dep_idx, tensor word)
+{
+    sync_wait(mailbox, dep_idx);  // S11: deps ready
+
+    const int5 start = get_index_space_offset();
+    const int5 end   = get_index_space_size() + start;
+
+    const int NP = get_dim_size(w_d, 0);
+    const int N  = get_dim_size(output, 0);
+    const int B  = get_dim_size(w_d, 1);
+
+    // E2M1 decode table, already replicated over all 256 bytes by the host
+    const int5    zp    = {0, 0, 0, 0, 0};
+    const char256 table = v_i8_ld_tnsr_b(zp, lut);
+
+    for (int rb = start[0]; rb < end[0]; ++rb)
+    {
+        const int row0 = rb * 256;
+
+        const int left0 = N - row0;
+        const int left1 = left0 - 64;
+        const int left2 = left1 - 64;
+        const int left3 = left2 - 64;
+
+        const int c_end = end[1];
+
+        for (int c0 = start[1]; c0 < c_end; c0 += K2_TOK)
+        {
+            // Column indices of this tile. Dead lanes re-read the last real
+            // column (in-range) and are masked off at the store instead.
+            const int col0 = c0;
+#if K2_TOK >= 2
+            const int col1 = (c0 + 1 < c_end) ? (c0 + 1) : (c_end - 1);
+#endif
+#if K2_TOK >= 4
+            const int col2 = (c0 + 2 < c_end) ? (c0 + 2) : (c_end - 1);
+            const int col3 = (c0 + 3 < c_end) ? (c0 + 3) : (c_end - 1);
+#endif
+
+            // one float accumulator set per column in the tile, carried across
+            // the block loop (the int32 accumulators are per block, below)
+            float64 a00 = 0.0f, a10 = 0.0f, a20 = 0.0f, a30 = 0.0f;
+#if K2_TOK >= 2
+            float64 a01 = 0.0f, a11 = 0.0f, a21 = 0.0f, a31 = 0.0f;
+#endif
+#if K2_TOK >= 4
+            float64 a02 = 0.0f, a12 = 0.0f, a22 = 0.0f, a32 = 0.0f;
+            float64 a03 = 0.0f, a13 = 0.0f, a23 = 0.0f, a33 = 0.0f;
+#endif
+
+            for (int b = 0; b < B; ++b)
+            {
+                const int k0 = b * 32;
+                const int m0 = b * 16;
+
+                // per-row weight scale: f32, one 64-lane load per acc
+                const int5    sd0 = {row0, b, 0, 0, 0};
+                const int5    sd1 = {row0 + 64, b, 0, 0, 0};
+                const int5    sd2 = {row0 + 128, b, 0, 0, 0};
+                const int5    sd3 = {row0 + 192, b, 0, 0, 0};
+                const float64 wl0 = v_f32_ld_tnsr_b(sd0, w_d);
+                const float64 wl1 = v_f32_ld_tnsr_b(sd1, w_d);
+                const float64 wh0 = v_f32_ld_tnsr_b(sd2, w_d);
+                const float64 wh1 = v_f32_ld_tnsr_b(sd3, w_d);
+
+                const int5    xb0 = {b, col0, 0, 0, 0};
+                const float64 xs0 = v_f32_ld_g(gen_addr(xb0, x_d));
+#if K2_TOK >= 2
+                const int5    xb1 = {b, col1, 0, 0, 0};
+                const float64 xs1 = v_f32_ld_g(gen_addr(xb1, x_d));
+#endif
+#if K2_TOK >= 4
+                const int5    xb2 = {b, col2, 0, 0, 0};
+                const float64 xs2 = v_f32_ld_g(gen_addr(xb2, x_d));
+                const int5    xb3 = {b, col3, 0, 0, 0};
+                const float64 xs3 = v_f32_ld_g(gen_addr(xb3, x_d));
+#endif
+
+                int256 ia0 = {0, 0, 0, 0};
+#if K2_TOK >= 2
+                int256 ia1 = {0, 0, 0, 0};
+#endif
+#if K2_TOK >= 4
+                int256 ia2 = {0, 0, 0, 0};
+                int256 ia3 = {0, 0, 0, 0};
+#endif
+
+                // j steps, each sharing one weight load across the tile. The
+                // *product* K2_TOK x K2_UJ is what has to fit in registers: a
+                // 16-step body already sits near the limit at TOK=1, so the
+                // group loop keeps the written-out depth at K2_UJ.
+#define TOK_ALL(jj)                                                               {                                                                                 TOK_W_LOAD(jj)                                                                TOK_MAC(0, jj)                                                                TOK_MAC_1(jj)                                                             }
+                for (int jg = 0; jg < 16; jg += K2_UJ)
+                {
+                    TOK_ALL(jg + 0)
+#if K2_UJ >= 2
+                    TOK_ALL(jg + 1)
+#endif
+#if K2_UJ >= 4
+                    TOK_ALL(jg + 2)
+                    TOK_ALL(jg + 3)
+#endif
+#if K2_UJ >= 8
+                    TOK_ALL(jg + 4)
+                    TOK_ALL(jg + 5)
+                    TOK_ALL(jg + 6)
+                    TOK_ALL(jg + 7)
+#endif
+#if K2_UJ >= 16
+                    TOK_ALL(jg + 8)
+                    TOK_ALL(jg + 9)
+                    TOK_ALL(jg + 10)
+                    TOK_ALL(jg + 11)
+                    TOK_ALL(jg + 12)
+                    TOK_ALL(jg + 13)
+                    TOK_ALL(jg + 14)
+                    TOK_ALL(jg + 15)
+#endif
+                }
+#undef TOK_ALL
+
+                // widen + fold each column's block scale in
+                {
+                    const float256 bs = convert_int256_to_float256(ia0, SW_LINEAR);
+                    a00 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl0), xs0, a00);
+                    a10 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl1), xs0, a10);
+                    a20 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh0), xs0, a20);
+                    a30 = v_f32_mac_b(v_f32_mul_b(bs.v4, wh1), xs0, a30);
+                }
+#if K2_TOK >= 2
+                {
+                    const float256 bs = convert_int256_to_float256(ia1, SW_LINEAR);
+                    a01 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl0), xs1, a01);
+                    a11 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl1), xs1, a11);
+                    a21 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh0), xs1, a21);
+                    a31 = v_f32_mac_b(v_f32_mul_b(bs.v4, wh1), xs1, a31);
+                }
+#endif
+#if K2_TOK >= 4
+                {
+                    const float256 bs = convert_int256_to_float256(ia2, SW_LINEAR);
+                    a02 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl0), xs2, a02);
+                    a12 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl1), xs2, a12);
+                    a22 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh0), xs2, a22);
+                    a32 = v_f32_mac_b(v_f32_mul_b(bs.v4, wh1), xs2, a32);
+                }
+                {
+                    const float256 bs = convert_int256_to_float256(ia3, SW_LINEAR);
+                    a03 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl0), xs3, a03);
+                    a13 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl1), xs3, a13);
+                    a23 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh0), xs3, a23);
+                    a33 = v_f32_mac_b(v_f32_mul_b(bs.v4, wh1), xs3, a33);
+                }
+#endif
+            }
+
+            // Tail predicate on rows (repack pads to 256) *and* on columns (the
+            // last tile may be short). Store the four 64-lane chunks per column.
+#define TOK_STORE(t, cs, a0, a1, a2, a3)                                      \
+    if (cs < c_end) {                                                        \
+        {                                                                     \
+            const int5 o = {row0, cs, 0, 0, 0};                               \
+            if (left0 >= 64)      { v_f32_st_tnsr(o, output, a0); }           \
+            else if (left0 > 0)   { v_f32_st_tnsr_partial(o, output, a0, left0 - 1, 0); } \
+            const int5 o1m = {row0 + 64, cs, 0, 0, 0};                        \
+            if (left1 >= 64)      { v_f32_st_tnsr(o1m, output, a1); }         \
+            else if (left1 > 0)   { v_f32_st_tnsr_partial(o1m, output, a1, left1 - 1, 0); } \
+            const int5 o2m = {row0 + 128, cs, 0, 0, 0};                       \
+            if (left2 >= 64)      { v_f32_st_tnsr(o2m, output, a2); }         \
+            else if (left2 > 0)   { v_f32_st_tnsr_partial(o2m, output, a2, left2 - 1, 0); } \
+            const int5 o3m = {row0 + 192, cs, 0, 0, 0};                       \
+            if (left3 >= 64)      { v_f32_st_tnsr(o3m, output, a3); }         \
+            else if (left3 > 0)   { v_f32_st_tnsr_partial(o3m, output, a3, left3 - 1, 0); } \
+        }                                                                     \
+    }
+            TOK_STORE(0, col0, a00, a10, a20, a30)
+#if K2_TOK >= 2
+            TOK_STORE(1, col1, a01, a11, a21, a31)
+#endif
+#if K2_TOK >= 4
+            TOK_STORE(2, col2, a02, a12, a22, a32)
+            TOK_STORE(3, col3, a03, a13, a23, a33)
+#endif
+#undef TOK_STORE
+        }
+    }
+
+    sync_publish(word);  // S11: announce this partition
+}

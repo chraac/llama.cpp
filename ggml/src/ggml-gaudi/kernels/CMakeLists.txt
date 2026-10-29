@@ -153,6 +153,37 @@ foreach(pair 4_4 1_16 2_16 4_8 2_4)
                 ${CMAKE_CURRENT_BINARY_DIR}/${k2_name}_gaudi2.tpcasm)
 endforeach()
 
+# MXFP4 token tiling: the Q4_0 tiled kernel's shape (§25.3) with MXFP4's decode.
+# 4x4 is the production point; 1x16 is the untiled control.
+foreach(pair 4_4 1_16 2_4 4_2)
+    string(REPLACE "_" ";" pair_list ${pair})
+    list(GET pair_list 0 k2_tok)
+    list(GET pair_list 1 k2_uj)
+    if(pair STREQUAL "4_4")
+        set(mx_name gemv_mxfp4_lanes_tok4)
+    else()
+        set(mx_name gemv_mxfp4_tok${k2_tok}_uj${k2_uj})
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${mx_name}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k2_tok} -DK2_UJ=${k2_uj}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_lanes_tok_gaudi2.c
+                -o ./${mx_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_lanes_tok_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${mx_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${mx_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${mx_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${mx_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${mx_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${mx_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${mx_name}_gaudi2.tpcasm)
+endforeach()
+
 # K22 probe: split-K variants (one ELF per slice count), rung-only
 foreach(s 2 4 8 16)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_splitk${s}_gaudi2.o

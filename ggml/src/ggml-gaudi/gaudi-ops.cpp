@@ -1201,12 +1201,18 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // dead columns onto the last real one, so it must not be used
                     // below 4 columns -- decode would do 4x the work for one.
                     const bool   q4_tok = q4 && n_tok >= 4;
+                    // MXFP4 has the same loop nest, same tiling, same guard
+                    const bool   mx_tok = mx && n_tok >= 4;
                     // same seam for Q8_0; not applied to the split-K path, which
                     // has its own kernel and its own probe
+                    const char * mxk = mx ? getenv("GGML_GAUDI_MX_KERNEL") : nullptr;
+                    const bool   mxk_on = mxk != nullptr && mxk[0] != ' ';
                     const char * q8k = (!q4 && !mx && !use_splitk) ? getenv("GGML_GAUDI_Q8_KERNEL") : nullptr;
                     const bool   q8k_on = q8k != nullptr && q8k[0] != '\0';
 
-                    d.kernel_name    = mx ? "ggml_gemv_mxfp4_lanes"
+                    d.kernel_name    = mx ? (mxk_on ? mxk
+                                                   : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
+                                                             : "ggml_gemv_mxfp4_lanes"))
                                          : (q4 ? (q4k_on ? q4k
                                                          : (q4_tok ? "ggml_gemv_q4_0_lanes_tok4"
                                                                    : "ggml_gemv_q4_0_lanes"))
