@@ -50,6 +50,27 @@ foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows
     add_custom_target(${k}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o ${EXTRA_ASM})
 endforeach()
 
+# K14 falsifier: one source, three switch combinations, rung-only (no glue, no
+# sim). Output names follow the loader's rule so `q8_perf` can select them with
+# GAUDI_Q8_KERNEL=ggml_gemv_q8_0_k14_{xhoist,split,both}.
+foreach(v xhoist split both)
+    if(v STREQUAL "xhoist")
+        set(K14_DEFS -DK14_XHOIST)
+    elseif(v STREQUAL "split")
+        set(K14_DEFS -DK14_SPLIT)
+    else()
+        set(K14_DEFS -DK14_XHOIST -DK14_SPLIT)
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k14_${v}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 ${K14_DEFS}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_k14probe_gaudi2.c
+                -o ./gemv_q8_0_k14_${v}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_k14probe_gaudi2.c
+        VERBATIM)
+    add_custom_target(gemv_q8_0_k14_${v}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k14_${v}_gaudi2.o)
+endforeach()
+
 # sim-harness kernels additionally wrap into an x86 object for the glue .so
 foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 gemv_q4_0_lanes gemv_q8_0_lanes gemv_mxfp4_lanes)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o

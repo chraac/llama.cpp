@@ -2559,6 +2559,8 @@ int rung_q8_perf() {
         return 1;
     }
     setenv("GAUDI_SUBMIT", "legacy", 1);
+    // rung: one launch per measurement, so no batch passes (h4-notes §23)
+    setenv("GGML_GAUDI_BATCH", "0", 1);
     hlthunk_session & s = gaudi_session_for_fd(fd);
 
     const uint64_t xq_bytes = k, xd_bytes = (uint64_t) nb * 4;
@@ -2630,7 +2632,10 @@ int rung_q8_perf() {
         return 1;
     }
     gaudi_launch_desc d = {};
-    d.kernel_name       = "ggml_gemv_q8_0_lanes";
+    // GAUDI_Q8_KERNEL selects a variant for the K14 falsifier
+    // (gemv_q8_0_k14_{xhoist,split,both}); the default is the shipped kernel.
+    const char * q8k = getenv("GAUDI_Q8_KERNEL");
+    d.kernel_name       = (q8k != nullptr && q8k[0] != '\0') ? q8k : "ggml_gemv_q8_0_lanes";
     d.index_space[0]    = (n + 255) / 256;
     // K16 gave the kernel a column axis (index-space dim1). A 1-D index space
     // (dim1 == 0) makes the column loop run zero times, so the kernel stores
@@ -2651,10 +2656,13 @@ int rung_q8_perf() {
         return 1;
     }
     {  // spot-check from the fixture's own definition, first rows (full-N would
-       // cost N*K host flops — the int16-overflow class shows up in row 0)
+       // cost N*K host flops — the int16-overflow class shows up in row 0).
+       // GAUDI_Q8_NOSCHECK=1 skips it for the K14 falsifier's xhoist variant,
+       // which reuses one activation broadcast for 32 k on purpose (perf-only).
         uint32_t bad = 0;
+        const bool noscheck = gemv_env_u32("GAUDI_Q8_NOSCHECK", 0) != 0;
         const uint32_t rows_checked = n < 8 ? n : 8;
-        for (uint32_t row = 0; row < rows_checked; row++) {
+        for (uint32_t row = 0; !noscheck && row < rows_checked; row++) {
             double want = 0;
             for (uint32_t kk = 0; kk < k; kk++) {
                 const uint32_t blk = kk / 32;
@@ -2672,8 +2680,8 @@ int rung_q8_perf() {
                 printf("[Q8] dev/want row %u: %.6f / %.6f\n", row, out[row], want);
             }
         }
-        printf("[Q8 PERF %s] spot-check (first %u rows checked)\n", bad == 0 ? "PASS" : "FAIL",
-               rows_checked);
+        printf("[Q8 PERF %s] spot-check (%s)\n", bad == 0 ? "PASS" : "FAIL",
+               noscheck ? "skipped by GAUDI_Q8_NOSCHECK" : "first rows checked");
         if (bad != 0) {
             delete l;
             hlthunk_close(fd);
