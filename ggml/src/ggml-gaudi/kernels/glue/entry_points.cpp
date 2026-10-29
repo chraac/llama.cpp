@@ -44,6 +44,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___x2_probe_gaudi2_o_start, _binary___x2_probe_gaudi2_o_end},
     {_binary___gemv_q8_0_lanes_splitk_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk_gaudi2_o_end},
     {_binary___reduce_splitk_gaudi2_o_start, _binary___reduce_splitk_gaudi2_o_end},
+    {_binary___unpack_probe_gaudi2_o_start, _binary___unpack_probe_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -69,6 +70,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_x2_probe_gaudi2",
     "ggml_gemv_q8_0_lanes_splitk4",
     "ggml_reduce_splitk",
+    "ggml_unpack_probe_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -804,6 +806,27 @@ tpc_lib_api::GlueCodeReturn instantiate_x2_probe(const tpc_lib_api::HabanaKernel
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_X2_PROBE], out_defs);
 }
 
+// K17 probe: one 256-lane int8 load with SW_UNPACK|SW_UNPCK_4_TO_8, stored
+// verbatim. in {512} int8 (only the consumed window matters), out {256} int8.
+tpc_lib_api::GlueCodeReturn instantiate_unpack_probe(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                     tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 1 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_I8 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_I8) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    out_defs->indexSpaceRank = 5;
+    for (int d = 0; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, 512);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 0, 256);
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_UNPACK_PROBE], out_defs);
+}
+
 // K22: split-K Q8 GEMV. Same geometry as instantiate_gemv_quant (Q8_0) except
 // the output is the {N, S, n} partial plane and the index space is N_pad/256*S.
 tpc_lib_api::GlueCodeReturn instantiate_q8_splitk(const tpc_lib_api::HabanaKernelParams * in_defs,
@@ -1027,6 +1050,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_q8_splitk(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_REDUCE_SPLITK:
                     return ggml::gaudi::glue::instantiate_reduce_splitk(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_UNPACK_PROBE:
+                    return ggml::gaudi::glue::instantiate_unpack_probe(in_defs, out_defs);
             }
         }
     }

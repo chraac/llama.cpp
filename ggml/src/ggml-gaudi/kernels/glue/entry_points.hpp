@@ -63,7 +63,9 @@ enum ggml_gaudi2_kernel : uint32_t {
     // K22: split-K Q8 GEMV + its partial reduce
     GGML_GAUDI2_KERNEL_Q8_SPLITK = 20,
     GGML_GAUDI2_KERNEL_REDUCE_SPLITK = 21,
-    GGML_GAUDI2_KERNEL_COUNT     = 22,
+    // probe (not a ggml op): what SW_UNPACK | SW_UNPCK_4_TO_8 does on a load (K17)
+    GGML_GAUDI2_KERNEL_UNPACK_PROBE = 22,
+    GGML_GAUDI2_KERNEL_COUNT     = 23,
 };
 
 }  // namespace ggml::gaudi::glue
