@@ -293,8 +293,31 @@ struct ggml_backend_gaudi_buffer_impl {
 
         if (ctx->host) {
             memset((void *) (uintptr_t) ctx->base, value, buffer->size);
-        } else {
-            gaudi_hlthunk_memset_dev(ctx->base, value, buffer->size);
+            return;
+        }
+
+        // Device buffers can only be written through the staged copy path:
+        // gaudi_hlthunk_memset_dev is stub-only, so calling it here left every
+        // device buffer uninitialised on the card. The KV cache is the one
+        // that matters (llama-kv-cache.cpp:293 clears it at context creation)
+        // — uninitialised f16 rows read as Inf/NaN and poison the softmax, so
+        // a `-nkvo 0` run produced word salad.
+        //
+        // Chunked on purpose: lin_dma_copy takes a uint32_t size, and a
+        // context-sized KV buffer is already 4 GiB (131072 cells x 16 layers),
+        // i.e. exactly one truncation-to-zero away.
+        constexpr size_t chunk_max = 8u << 20;
+        const size_t chunk = std::min(buffer->size, chunk_max);
+        if (chunk == 0) {
+            return;
+        }
+        std::vector<uint8_t> staging(chunk, value);
+        for (size_t off = 0; off < buffer->size; off += chunk) {
+            const size_t n = std::min(chunk, buffer->size - off);
+            if (!ggml::gaudi::gaudi_session_copy_h2d(ctx->fd, ctx->base + off, staging.data(), n)) {
+                GGML_LOG_ERROR("ggml-gaudi: device buffer clear failed at +%zu (%zu B)\n", off, n);
+                return;
+            }
         }
     }
 

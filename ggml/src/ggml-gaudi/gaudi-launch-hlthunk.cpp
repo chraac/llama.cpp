@@ -114,7 +114,12 @@ class hlthunk_launcher final : public launcher {
         // chunk buy", which is the budget for a kernel-side publish/wait.
         batch_noorder_ = env_on("GGML_GAUDI_BATCH_NOORDER");
         if (const char * v = getenv("GGML_GAUDI_BATCH_SYNC"); v != nullptr && v[0] != '\0') {
-            batch_sync_kernel_ = strcmp(v, "chunk") != 0;
+            // Default is the chunk carrier: it is the only one that is sound on
+            // this part (card, 2026-10-29 — one TPC is 5/5 CPU-exact, many TPCs
+            // are not with the in-kernel spin, while the chunk carrier is 5/5
+            // either way). "kernel" opts into kernels/sync_gaudi2.h for
+            // measurement only — it is fast and NOT deterministic.
+            batch_sync_kernel_ = strcmp(v, "kernel") == 0;
         }
         // measurement knobs (see h4-next-plan §2, S11 open bug):
         //  _FLUSH_EACH   submit+wait after every op, so a pass holds one op.
@@ -444,7 +449,13 @@ class hlthunk_launcher final : public launcher {
                 const uint32_t       base = batch_ring_pos_ * batch_max_ops * batch_max_slots +
                                            dep * batch_max_slots;
                 for (uint32_t p = 0; p < rec.parts; p++) {
-                    idx.push_back(base + p);  // word index inside the mailbox ring
+                    // 1-based: sync_wait treats 0 as "nothing to wait for"
+                    // (the sim harness binds dep_idx {0}, and a zeroed record
+                    // must stay free). Raw index 0 is a real dependency — op 0
+                    // / partition 0 of ring slot 0 — so storing it raw let
+                    // every pass in ring slot 0 skip that wait, which was the
+                    // batch-mode nondeterminism.
+                    idx.push_back(base + p + 1);
                 }
             }
             if (!idx.empty()) {
@@ -467,7 +478,14 @@ class hlthunk_launcher final : public launcher {
         // chunks here still lands them between the producer's chunk and our
         // wait chunk on every queue. Producers nobody consumes get no signal
         // chunk at all.
-        if (batch_ && batch_pub_tpc_ && !batch_sync_kernel_ && !batch_noorder_) {
+        // Which half of the ordering is broken? The two carriers are all-or-
+        // nothing (SYNC=chunk also drops the word descriptor, so the kernels
+        // stop publishing), which is why a mixed pair cannot be reached by the
+        // existing knobs. GGML_GAUDI_BATCH_PUB_CHUNK=1 forces the chunk publish
+        // on top of the in-kernel wait: deterministic => the in-kernel
+        // sync_publish is the defect, still racy => sync_wait is.
+        const bool pub_chunk_forced = env_on("GGML_GAUDI_BATCH_PUB_CHUNK");
+        if (batch_ && !batch_noorder_ && (pub_chunk_forced || (batch_pub_tpc_ && !batch_sync_kernel_))) {
             for (uint32_t dep : deps) {
                 if (!batch_publish_op(dep)) {
                     return -1;
@@ -824,7 +842,12 @@ class hlthunk_launcher final : public launcher {
     // with GGML_GAUDI_BATCH_SYNC=chunk, the signal/wait chunks. The two
     // interoperate — both use the same mailbox words — so a half-migrated pass
     // is still ordered.
-    bool     batch_sync_kernel_ = true;
+    // S11 ordering carrier: the signal/wait chunks (default, sound) or, with
+    // GGML_GAUDI_BATCH_SYNC=kernel, the kernels themselves (sync_gaudi2.h —
+    // faster and NOT deterministic on this part; see the card result in
+    // h4-next-plan §6). The two interoperate — both use the same mailbox
+    // words — so a half-migrated pass is still ordered.
+    bool     batch_sync_kernel_ = false;
     uint64_t batch_sram_va_   = 0;      // SRAM base of the pass image
     uint32_t batch_sram_used_ = 0;      // bytes used in this pass
     uint32_t batch_ops_       = 0;      // ops enqueued in this pass

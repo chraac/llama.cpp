@@ -75,6 +75,17 @@ if (GGML_GAUDI_TESTS)
     add_executable(test-gaudi-q8-repack tests/test-gaudi-q8-repack.cpp gaudi-q8-repack.cpp)
     target_include_directories(test-gaudi-q8-repack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(test-gaudi-q8-repack PRIVATE GTest::gtest_main ggml)
+    # The `ggml` target PUBLIC-links every backend, so this test also pulls in
+    # libggml-gaudi.so, whose dl_load_library/dl_get_sym/dl_error stay undefined
+    # by design (ggml-backend-dl.h: "exported so backend libraries ... can use
+    # them instead of carrying private dlopen shims"). They are supposed to come
+    # from libggml, and every other gaudi test reaches libggml through a real
+    # symbol. This one is device-free and header-only against ggml, so
+    # --as-needed drops the library that resolves them and the DSO references go
+    # unresolved:
+    #   /usr/bin/ld: bin/libggml-gaudi.so: undefined reference to `dl_error()'
+    # Keep libggml on the link line instead of relying on symbol order.
+    target_link_options(test-gaudi-q8-repack PRIVATE "LINKER:--no-as-needed")
 
     # H3: shim + stub integration for the CS/CB API — dlopens the staged stub
     # module through the shim's own load path ($GGML_GAUDI_FAKE), checks pfn

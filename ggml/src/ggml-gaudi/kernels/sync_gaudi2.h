@@ -12,8 +12,10 @@
 //
 //   mailbox : {W} i32  the pass's completion-word ring, in device DRAM. Only
 //                      its base address is used: the kernel indexes it.
-//   dep_idx  : {N} i32  indices into `mailbox` of the words this op must see
-//                      before it touches its inputs (N = 0 -> no wait)
+//   dep_idx  : {N} i32  1-based indices into `mailbox` of the words this op
+//                      must see before it touches its inputs (N = 0 -> no
+//                      wait; a 0 entry is also skipped, so index 0 of the ring
+//                      is stored as 1 — see sync_wait)
 //   word     : {1} i32  index-0 tensor for this partition's own completion
 //                      word; set to 1 when the partition is done (dims 0 ->
 //                      no publish — that is the per-op path)
@@ -36,11 +38,19 @@ static inline void sync_wait(tensor mailbox, tensor dep_idx)
     for (int i = 0; i < n; ++i)
     {
         const int idx = s_i32_ld_g(gen_addr((int5) {i, 0, 0, 0, 0}, dep_idx));
+        // 0 is the "nothing to wait for" sentinel: the sim harness binds a
+        // dep_idx of {0} (tests/sim_test.hpp) and a zeroed record must stay
+        // free too. The launcher therefore stores mailbox indices 1-based.
+        // Storing them raw made index 0 -- op 0 / partition 0 of ring slot 0,
+        // a perfectly real dependency -- indistinguishable from the sentinel,
+        // so every pass in ring slot 0 skipped that wait. That was the
+        // batch-mode nondeterminism: five greedy runs, five different texts,
+        // while the chunk carrier (addresses, no sentinel) was 5/5 CPU-exact.
         if (idx <= 0)
         {
             continue;
         }
-        __global__ void * word = gen_addr((int5) {idx, 0, 0, 0, 0}, mailbox);
+        __global__ void * word = gen_addr((int5) {idx - 1, 0, 0, 0, 0}, mailbox);
         for (int spin = 0; spin < (1 << 30); ++spin)
         {
             cache_invalidate(SW_D);
