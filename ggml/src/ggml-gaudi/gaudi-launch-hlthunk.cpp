@@ -1183,11 +1183,23 @@ class hlthunk_launcher final : public launcher {
         mask &= (1u << 24) - 1u;
 
         // GGML_GAUDI_TPC_DCORE_MASK selects dcores; dcore = tpc_index / 6.
-        // Default is dcore0 only because the launch floor dominates at small N
-        // and 12 TPCs is the measured sweet spot for large N (24 flattens);
-        // multi-dcore is safe since S9/N1 gave every partition its own SOB
-        // slot and each launch resets it (h4-oracle-notes §7/§9/§13).
-        uint32_t dcore_mask = 0x1u;
+        //
+        // Default is 0x3 (12 TPCs, two dcores), measured e2e on Llama-3.2-1B Q8_0
+        // (`-p 32 -n 16 -ngl 99 -nkvo 1`, h4-oracle-notes §22.7/§22.9):
+        //
+        //   mask 0x1 (6 TPCs)  pp32 102.2  tg16 39.10
+        //   mask 0x3 (12)      pp32 170.7  tg16 38.71   <- default
+        //   mask 0xf (24)      pp32 219.1  tg16 34.15
+        //
+        // Prefill scales with TPC count, decode regresses past 12 — and part of
+        // that regression is the SRAM ring below: a launch image is
+        // sram_parts_*8 KiB, so 24 partitions leave ONE slot (no pipelining)
+        // where 12 leave two. 0x3 therefore takes the prefill win without the
+        // decode loss; the full per-phase policy (0xf prefill / small decode)
+        // needs the ring decoupled from the partition count first.
+        // Multi-dcore is safe since S9/N1 gave every partition its own SOB slot
+        // and each launch resets it (h4-oracle-notes §7/§9/§13).
+        uint32_t dcore_mask = 0x3u;
         if (const char * v = getenv("GGML_GAUDI_TPC_DCORE_MASK"); v != nullptr && v[0] != '\0') {
             dcore_mask = (uint32_t) strtoul(v, nullptr, 0) & 0xFu;
         }
