@@ -2753,6 +2753,11 @@ int rung_gemv_perf() {
         return 1;
     }
     setenv("GAUDI_SUBMIT", "legacy", 1);  // H4 rungs measure the direct-CS path
+    // batch mode is the backend default since S11 (launches queue into passes
+    // and submit at a graph boundary); a rung measures ONE launch, so it must
+    // stay on the per-op path. This is why the rung's spot-check has been
+    // failing since S11 landed (h4-oracle-notes §22.6).
+    setenv("GGML_GAUDI_BATCH", "0", 1);
 
     // the launcher shares this per-fd session (one hlthunk_open per device)
     hlthunk_session & s = gaudi_session_for_fd(fd);
@@ -2931,6 +2936,248 @@ int rung_gemv_perf() {
     delete l;
     hlthunk_close(fd);
     printf("[GEMV PERF PASS]\n");
+    return 0;
+}
+
+// ⓜ stream_probe — T6/T7: the load-pipe ceiling, and the paper's TRIAD replica.
+//
+// Two questions that every bandwidth decision in the catalogue is priced off
+// (h4-oracle-notes §22.1), neither of which our GEMV kernels can answer because
+// they always issue two loads per 256-byte payload:
+//
+//   mode=load   stream_load   ONE load stream  -> is the documented 256 B / 4
+//                                                 cycles pipe (~115 GB/s/TPC at
+//                                                 1.8 GHz) reachable at all?
+//   mode=triad  stream_triad  TWO loads + store -> does our path reproduce the
+//                                                 paper's ~165 GB/s single-TPC
+//                                                 TRIAD and ~2.0 TB/s aggregate
+//                                                 at 11-15 TPCs, or cap near
+//                                                 our ~500 GB/s wall?
+//
+// Both stream a {K, rows} f32 plane row-by-row (>=256 B granularity, no unroll
+// beyond the row loop), so GB/s here is comparable to the paper's numbers.
+// The mask is chosen per invocation (GAUDI_STREAM_DCORE_MASK) and `parts` is
+// pinned to the TPC count so the per-phase policy does not cap the sweep.
+int rung_stream_probe() {
+    const char * mode = getenv("GAUDI_STREAM_MODE");
+    if (mode == nullptr || mode[0] == '\0') {
+        mode = "triad";
+    }
+    const bool     triad = strcmp(mode, "triad") == 0;
+    const bool     load  = strcmp(mode, "load") == 0;
+    const uint32_t k     = gemv_env_u32("GAUDI_STREAM_K", 14336);
+    const uint32_t n     = gemv_env_u32("GAUDI_STREAM_N", 4096);
+    const uint32_t runs  = gemv_env_u32("GAUDI_STREAM_RUNS", 10);
+    const uint32_t warm  = gemv_env_u32("GAUDI_STREAM_WARMUP", 3);
+    if (!triad && !load) {
+        printf("[STREAM FAIL] GAUDI_STREAM_MODE must be load|triad (got '%s')\n", mode);
+        return 1;
+    }
+    if (k == 0 || n == 0 || k % 64 != 0 || runs == 0) {
+        printf("[STREAM FAIL] bad shape K=%u (%%64) N=%u runs=%u\n", k, n, runs);
+        return 1;
+    }
+
+    // the launcher reads the mask at construction; parts is pinned so the
+    // per-phase policy (decode -> 12) cannot cap the sweep
+    const char * mask_env = getenv("GAUDI_STREAM_DCORE_MASK");
+    if (mask_env != nullptr && mask_env[0] != '\0') {
+        setenv("GGML_GAUDI_TPC_DCORE_MASK", mask_env, 1);
+    }
+    char parts_env[16];
+    const uint32_t mask = mask_env != nullptr && mask_env[0] != '\0'
+                              ? (uint32_t) strtoul(mask_env, nullptr, 0) & 0xFu
+                              : gemv_env_u32("GAUDI_STREAM_DCORE_MASK_DEFAULT", 0xFu);
+    uint32_t tpc_count = 0;
+    for (uint32_t b = 0; b < 4; b++) {
+        tpc_count += ((mask >> b) & 1u) * 6u;
+    }
+    const uint32_t parts = gemv_env_u32("GAUDI_STREAM_PARTS", tpc_count);
+    snprintf(parts_env, sizeof(parts_env), "%u", parts);
+    setenv("GGML_GAUDI_TPC_PARTS", parts_env, 1);
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[STREAM FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path the rungs use
+    // batch mode (the backend default since S11) queues launches into passes and
+    // only submits them at a graph boundary, which a bare rung never reaches --
+    // the launch returns, the work has not run, and the readback is garbage.
+    // Rungs measure single launches, so they must stay on the per-op path.
+    setenv("GGML_GAUDI_BATCH", "0", 1);
+
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[STREAM FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint64_t plane_bytes = (uint64_t) k * n * 4;
+    uint64_t       a_va = 0, b_va = 0, c_va = 0;
+    const int      nbuf = triad ? 3 : 2;  // load mode: streamed plane + output
+    {
+        const uint64_t sizes[3] = { plane_bytes, plane_bytes, plane_bytes };
+        uint64_t *     vas[3]   = { &a_va, &b_va, &c_va };
+        for (int i = 0; i < nbuf; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[STREAM FAIL] DRAM alloc %d\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+    const uint64_t c_out_va = triad ? c_va : b_va;
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[STREAM FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // deterministic planes: a = row + k/64, b = 1, so c = a + 1 is exact in f32
+    {
+        std::vector<float> a((size_t) k * n), b((size_t) k * n, 1.0f);
+        for (uint32_t row = 0; row < n; row++) {
+            for (uint32_t kk = 0; kk < k; kk++) {
+                a[(size_t) row * k + kk] = (float) row + (float) (kk / 64);
+            }
+        }
+        if (!s.copy_h2d_direct(a_va, a.data(), a.size() * 4)) {
+            printf("[STREAM FAIL] staging a\n");
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        if (triad && !s.copy_h2d_direct(b_va, b.data(), b.size() * 4)) {
+            printf("[STREAM FAIL] staging b\n");
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    gaudi_launch_desc d = {};
+    const std::string kname = triad ? "ggml_stream_triad" : "ggml_stream_load";
+    d.kernel_name    = kname.c_str();
+    d.index_space[0] = n;  // one work item per row
+    d.tensors[0]     = { a_va, { k, n, 0, 0, 0 }, 4, {} };
+    if (triad) {
+        d.tensors[1] = { b_va, { k, n, 0, 0, 0 }, 4, {} };
+        d.tensors[2] = { c_va, { k, n, 0, 0, 0 }, 4, {} };
+        d.n_inputs   = 2;
+        d.n_outputs  = 1;
+    } else {
+        d.tensors[1] = { c_out_va, { (uint32_t) (n * 64), 0, 0, 0, 0 }, 4, {} };
+        d.n_inputs   = 1;
+        d.n_outputs  = 1;
+    }
+
+    // staging readback (GAUDI_STREAM_DEBUG=1): the probe is worthless if the
+    // planes are not where the descriptor says, and a wrong-address launch looks
+    // exactly like a slow one
+    if (gemv_env_u32("GAUDI_STREAM_DEBUG", 0) != 0) {
+        float probe[4] = { 0, 0, 0, 0 };
+        for (int i = 0; i < nbuf; i++) {
+            const uint64_t vas[3] = { a_va, b_va, c_va };
+            if (!sram_read(fd, s, vas[i], probe, sizeof(probe))) {
+                printf("[STREAM] debug readback buf %d failed\n", i);
+                continue;
+            }
+            printf("[STREAM] debug buf %d @0x%llx: %g %g %g %g\n", i,
+                   (unsigned long long) vas[i], probe[0], probe[1], probe[2], probe[3]);
+        }
+        // ... and deep in the plane: a truncated staging copy (the 32 KB chunk
+        // path) looks exactly like a correct first row and garbage everywhere
+        const uint64_t mid = (uint64_t) (n / 2) * k * 4;
+        for (int i = 0; i < nbuf; i++) {
+            const uint64_t vas[3] = { a_va, b_va, c_va };
+            if (!sram_read(fd, s, vas[i] + mid, probe, sizeof(probe))) {
+                printf("[STREAM] debug readback buf %d (row %u) failed\n", i, n / 2);
+                continue;
+            }
+            printf("[STREAM] debug buf %d row %u: %g %g %g %g\n", i, n / 2, probe[0], probe[1],
+                   probe[2], probe[3]);
+        }
+    }
+
+    const double traffic = triad ? 3.0 * plane_bytes : (double) plane_bytes;
+    printf("[STREAM] mode=%s K=%u N=%u parts=%u mask=0x%x runs=%u warmup=%u"
+           " | payload %.2f MB, traffic %.2f MB/run\n",
+           mode, k, n, parts, mask, runs, warm, plane_bytes / 1e6, traffic / 1e6);
+
+    for (uint32_t i = 0; i < warm; i++) {
+        if (l->launch(d) != 0) {
+            printf("[STREAM FAIL] warmup launch %u\n", i);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    {  // spot-check: a probe that only reports GB/s can stream wrong arithmetic
+        // One 256-byte window per row (4 rows), not 4 whole rows: a single
+        // LIN_DMA above ~192 KB does not complete (h4-oracle-notes §7), so a
+        // 229 KB readback returns garbage and would fail a correct kernel.
+        uint32_t bad = 0;
+        for (uint32_t row = 0; row < 4; row++) {
+            std::vector<float> got(64, 0.0f);
+            if (!sram_read(fd, s, c_out_va + (uint64_t) row * k * 4, got.data(), 64 * sizeof(float))) {
+                printf("[STREAM FAIL] spot-check readback (row %u)\n", row);
+                delete l;
+                hlthunk_close(fd);
+                return 1;
+            }
+            for (uint32_t kk = 0; kk < 64; kk++) {
+                // first 64 lanes of a row: a = row + 0, b = 1
+                const float want = triad ? (float) row + 1.0f : 0.0f;
+                if (triad && fabsf(got[kk] - want) > 1e-3f) {
+                    if (bad < 6) {
+                        printf("  [%u,%u] got=%g want %g\n", row, kk, got[kk], want);
+                    }
+                    bad++;
+                }
+            }
+        }
+        printf("[STREAM %s] spot-check (%s)\n", bad == 0 ? "PASS" : "FAIL",
+               triad ? "first 64 lanes of rows 0-3 vs host sum" : "not applicable in load mode");
+        if (triad && bad != 0) {
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    timing::get().reset();
+    std::vector<double> us(runs);
+    for (uint32_t i = 0; i < runs; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int  rc = l->launch(d);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[STREAM FAIL] timed launch %u\n", i);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        us[i] = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(us.begin(), us.end());
+    const double med   = us[us.size() / 2];
+    const double gbps  = traffic / (med * 1e-6) / 1e9;
+    const double per_t = gbps / (double) (parts == 0 ? 1 : parts);
+    printf("[STREAM] median %.1f us/run (min %.1f max %.1f) | %.1f GB/s total,"
+           " %.1f GB/s/TPC (%u parts) | %.2f GFLOPS\n",
+           med, us.front(), us.back(), gbps, per_t, parts,
+           triad ? 2.0 * k * n / med / 1e3 : 0.0);
+    delete l;
+    hlthunk_close(fd);
+    printf("[STREAM PASS]\n");
     return 0;
 }
 
@@ -5443,6 +5690,8 @@ int main(int argc, char ** argv) {
         rc = rung_gemv_probe();
     } else if (rung == "gemv_perf") {
         rc = rung_gemv_perf();
+    } else if (rung == "stream_probe") {
+        rc = rung_stream_probe();
     } else if (rung == "q8_perf") {
         rc = rung_q8_perf();
     } else if (rung == "imac_probe") {
