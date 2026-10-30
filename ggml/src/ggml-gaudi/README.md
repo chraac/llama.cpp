@@ -108,6 +108,9 @@ arena (see *Memory*).
 | `GGML_GAUDI_GEMV_LANES` | `1`: lanes=rows f32 GEMV (K5 prototype; opt-in, measured parity) |
 | `GGML_GAUDI_Q8_TRACE` | `1`: step-by-step log of the quantized GEMV path (repack, quantize, launch) plus the backend lifecycle (init, buffer allocs, tensor set/get) |
 | `GGML_GAUDI_LAUNCH_TIMING` | `1`: per-launch cost buckets (build / stage / submit / wait) to `stderr` |
+| `GGML_GAUDI_PROFILE` | **profiling builds only** (`-DGGML_GAUDI_PROFILING=on`; off by default so a production binary carries no span code). `1` -> stderr, any other value -> that CSV path. One row per event `kind,name,t0_us,dur_us,a,b,c`: `graph` (a GAUDI graph_compute), `op` (host enqueue per ggml op, with its shape), `pass` (submit..wait = device busy), `stage`, `copy` (h2d/d2h, bytes, bounced) and **`api` for every libhlthunk call** — the shim wraps them all, so nothing host-side hides. t0 makes a timeline: inside graph spans is the backend, between them is host-side llama.cpp. Summarise with `docker-gaudi/tools/ggml_prof.py <csv> --last-graphs N` |
+| `GGML_GAUDI_PERF_LOGGER` | profiling builds only: the per-op table in ggml-Vulkan's shape (`<op sig>: n x us = total (GFLOPS) [dev X / host Y]` + `Total time`), printed per graph_compute; `GGML_GAUDI_PERF_LOGGER_FREQUENCY=N` prints every Nth graph. Device µs per op are exact on the per-op carrier — run with `GGML_GAUDI_BATCH=0` |
+| `GGML_GAUDI_BOUNCE` | `0`: restore the per-copy host map/unmap for the small host<->device copies (A/B). Default bounces them through a session-lifetime 4 MiB staging buffer — the ~200 µs unmap per copy cost the 27B 38 % of its decode |
 | `GGML_GAUDI_DUMP_DESC` | `1`: dump the built `Gaudi2TpcDesc` before each launch |
 | `GGML_GAUDI_LUT_PARTIAL` | `1`: accept a 64 KB (`func32`-only) TPC LUT payload instead of the full `tpc_func_lut.bin` |
 | `GGML_GAUDI_REQUIRE_LUTS` | `1`: fail a launch whose kernel needs LUTs when the payload is missing |
