@@ -102,6 +102,7 @@ arena (see *Memory*).
 | `GGML_GAUDI_BATCH_PREVDEP` | `0`: drop the conservative "wait for the previous op" dependency (diagnostic — a range-tracking gap can bite) |
 | `GGML_GAUDI_BATCH_DRAIN` | `1`: keep the per-MUL_MAT quantize→GEMV drain even in batch mode (debug) |
 | `GGML_GAUDI_BATCH_SCRATCH_EPOCH` | `1`: per-op `scratch()` slices. Off by default — each slice is a separate allocation and this driver rounds every allocation to its 768 MiB page, so 32 slices exhaust the card |
+| `GGML_GAUDI_CS_TIMEOUT_US` / `GGML_GAUDI_BATCH_TIMEOUT_US` | CS wait budgets (defaults **5 s** per launch, **60 s** per batch pass). The wait is a hung-device watchdog, not a latency bound, and the two carriers need different ones: a pass is a chain of up to 256 chunks, and the perf suite's decode-FA loop packs ~129 63-ms kernels into one = 8.1 s of device time. On 2026-10-30 that outlived the then-hard-coded 5 s, the caller gave up and tore the context down under a CS that was still running, and the driver reset the card (`tpc_hbw_rresp_err` + HMMU write-permission faults on the tensors the live kernel was reading). **Symptom to recognise:** the unfiltered `test-backend-ops perf` suite dies at the `kv=65536` FA group and every later allocation fails — a reset, not an allocator bug. `fattn_kv` rung sweeps the KV axis when you need to place the limit |
 | `GGML_GAUDI_BATCH_TRACE` | `1`: per-op parts/operands/deps/slots, publish chunks, pass summaries, mailbox readback |
 | `GGML_GAUDI_BATCH_FLUSH_EACH` | `1`: one op per pass (separates "the chunk form is wrong" from "the ordering is wrong") |
 | `GGML_GAUDI_BATCH_ALLDEPS` / `_TARGET` / `_RING` / `_DELAY_US` | ordering probes: every op waits on every earlier one; the value producers write and waits demand (a target no producer writes proves the waits gate); mailbox ring depth; post-pass sleep |
@@ -189,6 +190,7 @@ run_device.sh --host <user@host> -- ./gaudi-bringup fw_hbm        # §H4 M3a: HB
 run_device.sh --host <user@host> -- ./gaudi-bringup fw_sm_config  # §H4 M4/1: SM env, actively verified
 run_device.sh --host <user@host> -- ./gaudi-bringup fw_bringup    # §H4 M4/2: the whole init (GAUDI_FW_STEPS)
 run_device.sh --host <user@host> -- ./gaudi-bringup gemv_perf     # H4 perf: median us/run + GB/s + GFLOPS
+run_device.sh --host <user@host> -- ./gaudi-bringup fattn_kv      # decode FA at one n_kv (GAUDI_FA_KV), host-checked
 run_device.sh --host <user@host> --env GGML_GAUDI_LAUNCH=hlthunk  # B6: exit criteria
 ```
 
