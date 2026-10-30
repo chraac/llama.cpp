@@ -159,6 +159,12 @@ class hlthunk_session {
     // packets, one submit + one wait (no map/unmap in the timed path)
     bool staging_upload(staging_buffer & s, uint64_t dst_va, size_t size);
 
+    // bounce buffer for the small host<->device copies (see copy_h2d/copy_d2h):
+    // mapped once, so a per-token set/get costs a memcpy and a d2d DMA instead
+    // of a ~35 us map plus a ~200 us unmap.
+    staging_buffer copy_stage_{};
+    bool           copy_stage_failed_ = false;
+
     // the per-LinDma packet cap: larger one-shot copies have failed outright
     // (h4-oracle-notes §7), but consecutive packets in one CS cost nothing extra
     static constexpr size_t staging_chunk = 64 * 1024;

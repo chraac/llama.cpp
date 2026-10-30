@@ -413,13 +413,19 @@ bool hlthunk_session::lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t si
         return false;
     }
 
-    // One LIN_DMA packet on the copy qid, submitted from a scratch user CB.
+    // One CS of <= stage_chunk_ LIN_DMA packets on the copy qid, submitted from
+    // a persistent user CB. Splitting is not about speed (a 16 KiB..4 MiB packet
+    // sweep is flat): a single very large LinDma has failed outright before, and
+    // this path now also carries the multi-MiB bounce copies.
     // No fence and no barriers: on a device whose QMAN fence counters were never
     // initialised (no scal/FW init) the fence never retires, the CS aborts with
     // status 1, and every later device_memory_alloc fails. The bring-up copies
     // (§24) have always used this bare form; the copy path now matches.
     cb::builder b;
-    b.lin_dma(src_va, dst_va, size, cb::barrier::none);
+    for (uint32_t off = 0; off < size; off += (uint32_t) stage_chunk_) {
+        const uint32_t n = (uint32_t) std::min<size_t>(stage_chunk_, size - off);
+        b.lin_dma(src_va + off, dst_va + off, n, cb::barrier::none);
+    }
 
     // one CB for every copy: a per-copy lifetime costs a ~194 us MMU teardown
     // on the free, and the tensor paths make tens of copies per decode pass
@@ -439,9 +445,39 @@ bool hlthunk_session::lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t si
     return seq != 0 && okw;
 }
 
+// Copies small enough to bounce through the copy staging buffer do: a
+// host-mapped copy costs a `hlthunk_host_memory_map` (~35 us) plus a
+// `hlthunk_memory_unmap` (~200 us on this driver -- a device-MMU teardown),
+// and a decode step makes one set_tensor and one get_tensor, i.e. ~470 us per
+// token in map/unmap alone. The staging buffer is mapped once for the
+// session's lifetime, so the copy becomes memcpy -> d2d DMA (+ the reverse)
+// and no ioctl. Larger copies (model weights at load) keep the map path.
+static constexpr size_t copy_stage_max = 4u << 20;
+
+// A/B kill switch for the bounce path (GGML_GAUDI_BOUNCE=0 restores the
+// per-copy host map/unmap), so the effect can be attributed in one build.
+static bool bounce_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_BOUNCE");
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 bool hlthunk_session::copy_h2d(uint64_t dst_va, const void * src, size_t size) {
-    if (!ok()) {
+    if (!ok() || size == 0) {
         return false;
+    }
+    if (bounce_enabled() && size <= copy_stage_max) {
+        if (copy_stage_.host == nullptr && !copy_stage_failed_) {
+            if (!staging_alloc(copy_stage_, copy_stage_max)) {
+                copy_stage_failed_ = true;  // no bounce buffer: fall back below
+            }
+        }
+        if (copy_stage_.host != nullptr) {
+            memcpy(copy_stage_.host, src, size);
+            return lin_dma_copy(copy_stage_.host_va, dst_va, (uint32_t) size);
+        }
     }
     const uint64_t src_va = hlthunk_host_memory_map(fd_, const_cast<void *>(src), 0, size);
     if (src_va == 0) {
@@ -453,8 +489,22 @@ bool hlthunk_session::copy_h2d(uint64_t dst_va, const void * src, size_t size) {
 }
 
 bool hlthunk_session::copy_d2h(void * dst, uint64_t src_va, size_t size) {
-    if (!ok()) {
+    if (!ok() || size == 0) {
         return false;
+    }
+    if (bounce_enabled() && size <= copy_stage_max) {
+        if (copy_stage_.host == nullptr && !copy_stage_failed_) {
+            if (!staging_alloc(copy_stage_, copy_stage_max)) {
+                copy_stage_failed_ = true;
+            }
+        }
+        if (copy_stage_.host != nullptr) {
+            if (!lin_dma_copy(src_va, copy_stage_.host_va, (uint32_t) size)) {
+                return false;
+            }
+            memcpy(dst, copy_stage_.host, size);
+            return true;
+        }
     }
     const uint64_t dst_map = hlthunk_host_memory_map(fd_, dst, 0, size);
     if (dst_map == 0) {

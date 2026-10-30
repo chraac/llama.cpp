@@ -83,7 +83,10 @@ bool kernel_loader::upload(const std::string & name) {
         return false;
     }
 
-    if (!session_.copy_h2d_direct(va, kernel.tpc_binary, kernel.tpc_binary_size)) {
+    // the bounce path (copy_h2d): one d2d DMA out of the session's mapped copy
+    // staging buffer, so the upload costs no hlthunk_host_memory_map/unmap --
+    // that unmap is ~200 us and there is one per kernel here and per LUT arena
+    if (!session_.copy_h2d(va, kernel.tpc_binary, kernel.tpc_binary_size)) {
         GGML_LOG_ERROR("ggml-gaudi: kernel upload failed for %s\n", name.c_str());
         return false;
     }
@@ -175,7 +178,7 @@ std::uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir
         GGML_LOG_ERROR("ggml-gaudi: LUT alloc/map failed (%zu bytes)\n", arena.size());
         return 0;
     }
-    if (!session.copy_h2d_direct(va, arena.data(), (uint32_t) arena.size())) {
+    if (!session.copy_h2d(va, arena.data(), (uint32_t) arena.size())) {
         GGML_LOG_ERROR("ggml-gaudi: LUT upload failed\n");
         return 0;
     }

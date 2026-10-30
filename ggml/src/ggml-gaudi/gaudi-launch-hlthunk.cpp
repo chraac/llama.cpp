@@ -346,7 +346,7 @@ class hlthunk_launcher final : public launcher {
         if (batch_ && batch_flush_each_ && batch_ops_ > 0 && batch_flush() != 0) {
             return -1;
         }
-        if (batch_ && (batch_ops_ >= batch_max_ops || batch_chunks_.size() >= batch_max_chunks) &&
+        if (batch_ && (batch_ops_ >= batch_max_ops || batch_chunks_.size() >= batch_max_chunks_) &&
             batch_flush() != 0) {
             return -1;  // soft cap: flushing mid-graph is still correct
         }
@@ -987,7 +987,7 @@ class hlthunk_launcher final : public launcher {
     // The SM's SO object pool holds 437 objects on this part, and a slot index
     // past it trips its overflow/underflow check, which RESETS the device
     // (`SM1_AXI_ERROR_RESPONSE ... SOB ID 0x1B6`, 2026-10-30). A pass is capped
-    // at batch_max_chunks = 256, so the per-pass counters cannot reach 437 by
+    // at the pass chunk cap (<= 512), so the per-pass counters cannot reach 437 by
     // themselves -- if one ever does, something else is drawing from the same
     // pool and we want its name instead of a reset. Budget below the pool size
     // and refuse the launch rather than corrupt the pool.
@@ -1014,9 +1014,11 @@ class hlthunk_launcher final : public launcher {
     // The driver's per-CS limit is 512 chunks ("Number of chunks can NOT be
     // larger than 512", habanalabs dmesg) and it rejects the ioctl with EINVAL
     // rather than truncating — a 755-chunk pass in a fused test graph did
-    // exactly that. Keep a pass at half the limit; a flush mid-graph is always
-    // correct, it only costs a submit + wait.
-    static constexpr uint32_t batch_max_chunks = 256;
+    // exactly that. A flush mid-graph is always correct, it only costs a
+    // submit + wait; GGML_GAUDI_BATCH_CHUNKS sizes the pass (default half the
+    // limit, which keeps a wide margin against the driver's check).
+    static constexpr uint32_t batch_max_chunks_default = 256;
+    uint32_t                  batch_max_chunks_ = batch_max_chunks_default;
     // per-op scratch slices (see scratch()); 32 covers a whole layer's GEMVs
     static constexpr uint64_t batch_scratch_slices = 32;
     static constexpr uint32_t batch_max_slots  = 24;
@@ -1072,6 +1074,17 @@ class hlthunk_launcher final : public launcher {
             const unsigned long n = strtoul(v, nullptr, 0);
             if (n >= 1 && n <= batch_ring_max) {
                 batch_ring = (uint32_t) n;
+            }
+        }
+        // pass size: a decode token is ~440 ops and each pass costs ~220 us of
+        // host-side build/stage/submit plus a CS round trip, so the chunk cap
+        // is what sets the per-token overhead. The driver rejects > 512.
+        if (const char * v = getenv("GGML_GAUDI_BATCH_CHUNKS"); v != nullptr && v[0] != '\0') {
+            const unsigned long n = strtoul(v, nullptr, 0);
+            // 512 is exactly the driver's per-CS limit and it rejects the ioctl
+            // (EINVAL) rather than truncating, so stop below it
+            if (n >= 16 && n <= 448) {
+                batch_max_chunks_ = (uint32_t) n;
             }
         }
         const uint64_t bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots * sizeof(int32_t);
