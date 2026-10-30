@@ -113,6 +113,18 @@ bool hlthunk_session::attach(int fd) {
     }
     launch_qid_ = gaudi2_tpc_qid(tpc);
 
+    // staging DMA packet size. The 64 KiB default comes from a 2026-10-27
+    // observation that a 192 KiB single LinDma did not retire (§7); the packet
+    // size field is 32-bit, so the cap may be conservative, and the host-mapped
+    // staging image is PCIe-bound — fewer, larger packets may pay. The probe
+    // knob is GGML_GAUDI_STAGE_CHUNK (bytes, 4 KiB..4 MiB).
+    if (const char * v = getenv("GGML_GAUDI_STAGE_CHUNK"); v != nullptr && v[0] != '\0') {
+        const unsigned long n = strtoul(v, nullptr, 0);
+        if (n >= 0x1000 && n <= 0x400000) {
+            stage_chunk_ = n;
+        }
+    }
+
     fd_ = fd;
     return true;
 }
@@ -519,7 +531,7 @@ bool hlthunk_session::staging_alloc(staging_buffer & s, size_t bytes) {
     s.capacity = bytes;
 
     // worst case program: one 24 B LinDma packet per staging_chunk
-    const size_t packets = (bytes + staging_chunk - 1) / staging_chunk;
+    const size_t packets = (bytes + stage_chunk_ - 1) / stage_chunk_;
     if (!alloc_cb(s.cb, packets * 32 + 256)) {
         staging_free(s);
         return false;
@@ -554,8 +566,8 @@ bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t
     }
 
     cb::builder b;
-    for (size_t off = 0; off < size; off += staging_chunk) {
-        const size_t n = std::min(staging_chunk, size - off);
+    for (size_t off = 0; off < size; off += stage_chunk_) {
+        const size_t n = std::min(stage_chunk_, size - off);
         b.lin_dma(s.host_va + off, dst_va + off, (uint32_t) n, cb::barrier::none);
     }
     b.align_to(64);

@@ -162,6 +162,9 @@ class hlthunk_session {
     // the per-LinDma packet cap: larger one-shot copies have failed outright
     // (h4-oracle-notes §7), but consecutive packets in one CS cost nothing extra
     static constexpr size_t staging_chunk = 64 * 1024;
+    // GGML_GAUDI_STAGE_CHUNK (probe): the packet size staging_upload emits.
+    // The staging image is PCIe-bound, so the cap is worth re-measuring.
+    size_t stage_chunk_ = staging_chunk;
 
     // direct-CS variants: always the legacy user-CB + hlthunk_wait_for_cs path,
     // independent of GAUDI_SUBMIT. The TPC launch path stages its CB with these
