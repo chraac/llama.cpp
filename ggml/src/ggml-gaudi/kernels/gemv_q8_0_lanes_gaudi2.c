@@ -72,10 +72,6 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 
         // Remaining real rows in this block (constant over columns): the
         // repack pads to a 256 multiple, so only the last block has a tail.
-        const int left0 = N - row0;
-        const int left1 = left0 - 64;
-        const int left2 = left1 - 64;
-        const int left3 = left2 - 64;
 
         for (int c = start[1]; c < end[1]; ++c)
         {
@@ -155,38 +151,15 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
             const int5 o2 = {row0 + 128, c, 0, 0, 0};
             const int5 o3 = {row0 + 192, c, 0, 0, 0};
 
-            if (left0 >= 64)
-            {
-                v_f32_st_tnsr(o0, output, acc0);
-            }
-            else if (left0 > 0)
-            {
-                v_f32_st_tnsr_partial(o0, output, acc0, left0 - 1, 0);
-            }
-            if (left1 >= 64)
-            {
-                v_f32_st_tnsr(o1, output, acc1);
-            }
-            else if (left1 > 0)
-            {
-                v_f32_st_tnsr_partial(o1, output, acc1, left1 - 1, 0);
-            }
-            if (left2 >= 64)
-            {
-                v_f32_st_tnsr(o2, output, acc2);
-            }
-            else if (left2 > 0)
-            {
-                v_f32_st_tnsr_partial(o2, output, acc2, left2 - 1, 0);
-            }
-            if (left3 >= 64)
-            {
-                v_f32_st_tnsr(o3, output, acc3);
-            }
-            else if (left3 > 0)
-            {
-                v_f32_st_tnsr_partial(o3, output, acc3, left3 - 1, 0);
-            }
+            // K20 (measured, gaudi-bringup pad_probe): the tensor unit *clips*
+            // stores to the descriptor's dims[0], and the output descriptor
+            // always carries the real N. So a full 64-lane store is safe in
+            // every block -- the predicated partial stores this used to need
+            // are gone, and so is the arithmetic that computed `left*`.
+            v_f32_st_tnsr(o0, output, acc0);
+            v_f32_st_tnsr(o1, output, acc1);
+            v_f32_st_tnsr(o2, output, acc2);
+            v_f32_st_tnsr(o3, output, acc3);
         }
     }
 

@@ -223,20 +223,16 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor lut, tensor out
             // last tile may be short). Store the four 64-lane chunks per column.
 #define TOK_STORE(t, cs, a0, a1, a2, a3)                                      \
     if (cs < c_end) {                                                        \
-        {                                                                     \
-            const int5 o = {row0, cs, 0, 0, 0};                               \
-            if (left0 >= 64)      { v_f32_st_tnsr(o, output, a0); }           \
-            else if (left0 > 0)   { v_f32_st_tnsr_partial(o, output, a0, left0 - 1, 0); } \
-            const int5 o1m = {row0 + 64, cs, 0, 0, 0};                        \
-            if (left1 >= 64)      { v_f32_st_tnsr(o1m, output, a1); }         \
-            else if (left1 > 0)   { v_f32_st_tnsr_partial(o1m, output, a1, left1 - 1, 0); } \
-            const int5 o2m = {row0 + 128, cs, 0, 0, 0};                       \
-            if (left2 >= 64)      { v_f32_st_tnsr(o2m, output, a2); }         \
-            else if (left2 > 0)   { v_f32_st_tnsr_partial(o2m, output, a2, left2 - 1, 0); } \
-            const int5 o3m = {row0 + 192, cs, 0, 0, 0};                       \
-            if (left3 >= 64)      { v_f32_st_tnsr(o3m, output, a3); }         \
-            else if (left3 > 0)   { v_f32_st_tnsr_partial(o3m, output, a3, left3 - 1, 0); } \
-        }                                                                     \
+        /* K20: stores are clipped to the output dims[0] (pad_probe), so    \
+           the row tail needs no predicate -- only the column one. */       \
+        const int5 o0 = {row0, cs, 0, 0, 0};                                 \
+        const int5 o1 = {row0 + 64, cs, 0, 0, 0};                            \
+        const int5 o2 = {row0 + 128, cs, 0, 0, 0};                           \
+        const int5 o3 = {row0 + 192, cs, 0, 0, 0};                           \
+        v_f32_st_tnsr(o0, output, a0);                                       \
+        v_f32_st_tnsr(o1, output, a1);                                       \
+        v_f32_st_tnsr(o2, output, a2);                                       \
+        v_f32_st_tnsr(o3, output, a3);                                       \
     }
             TOK_STORE(0, col0, a00, a10, a20, a30)
 #if K2_TOK >= 2

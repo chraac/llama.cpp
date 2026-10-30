@@ -46,6 +46,11 @@ struct gaudi_tensor_view {
     // entry overrides that axis — the K5 lanes=rows probe declares the
     // weight as a transposed view {N, K} with strides {K, 1}.
     uint32_t strides[GAUDI_MAX_DIMS];
+    // K20: the value the tensor unit returns for lanes past `dims[0]`. 0 is
+    // what every shipped descriptor uses (and what the quant kernels' padded
+    // weight planes rely on); a probe sets a distinctive pattern to prove the
+    // behaviour, and a nonzero value would let a kernel skip its tail stores.
+    uint32_t padding_value;  // default-initialised to 0 by the brace-init sites
 };
 
 struct gaudi_launch_desc {

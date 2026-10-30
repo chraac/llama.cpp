@@ -217,7 +217,7 @@ class hlthunk_launcher final : public launcher {
                                  v.strides[3] != 0 || v.strides[4] != 0;
             desc.tensors[i] = strided
                                   ? tpc::make_tensor_strided(v.device_addr, v.dims, v.strides, v.element_size)
-                                  : tpc::make_tensor(v.device_addr, v.dims, v.element_size);
+                                  : tpc::make_tensor(v.device_addr, v.dims, v.element_size, v.padding_value);
         }
         // Completion: the TPC adds 1 to its dcore's SOB when the descriptor
         // retires. The address is the 32-bit SM offset the captured reference

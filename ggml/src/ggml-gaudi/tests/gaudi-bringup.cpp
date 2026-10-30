@@ -2529,6 +2529,124 @@ int rung_imac_probe() {
     return 0;
 }
 
+// pad_probe — K20: what the tensor unit does past dims[0], for reads and for
+// writes (see kernels/pad_probe_gaudi2.c). One launch answers both.
+int rung_pad_probe() {
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[PADPROBE FAIL] open"); putchar(10);
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[PADPROBE FAIL] session attach"); putchar(10);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint64_t bytes = 256 * 4;
+    uint64_t       src_va = 0, rd_va = 0, wr_va = 0;
+    {
+        uint64_t * vas[3] = { &src_va, &rd_va, &wr_va };
+        for (int i = 0; i < 3; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[PADPROBE FAIL] DRAM alloc %d", i); putchar(10);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+
+    // src 2.0 everywhere (a real read is unmistakable), rd zero (the readback),
+    // wr 55.0 canary (a store past the extent shows up as 1.0)
+    const uint32_t     pad = 0x7FC00000u;  // quiet NaN: never produced by a copy
+    std::vector<float> src(256, 2.0f), rd(256, 0.0f), wr(256, 55.0f);
+    if (!s.copy_h2d_direct(src_va, src.data(), bytes) || !s.copy_h2d_direct(rd_va, rd.data(), bytes) ||
+        !s.copy_h2d_direct(wr_va, wr.data(), bytes)) {
+        printf("[PADPROBE FAIL] staging"); putchar(10);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[PADPROBE FAIL] launcher"); putchar(10);
+        hlthunk_close(fd);
+        return 1;
+    }
+    gaudi_launch_desc d = {};
+    d.kernel_name    = "ggml_pad_probe";
+    d.index_space[0] = 1;
+    // src declares 8 real lanes + a NaN pad value, so lanes 8.. of the load are past
+    d.tensors[0] = {};
+    d.tensors[0].device_addr   = src_va;
+    d.tensors[0].dims[0]       = 8;
+    d.tensors[0].element_size  = 4;
+    d.tensors[0].padding_value = pad;
+    d.tensors[1] = {};
+    d.tensors[1].device_addr  = rd_va;
+    d.tensors[1].dims[0]      = 64;
+    d.tensors[1].element_size = 4;
+    // dst_write declares 8 real lanes, so lanes 8..63 of a full store are past
+    d.tensors[2] = {};
+    d.tensors[2].device_addr  = wr_va;
+    d.tensors[2].dims[0]      = 8;
+    d.tensors[2].element_size = 4;
+    d.n_inputs  = 1;
+    d.n_outputs = 2;
+
+    int rc = 0;
+    if (l->launch(d) != 0 || !s.copy_d2h_direct(rd.data(), rd_va, bytes) ||
+        !s.copy_d2h_direct(wr.data(), wr_va, bytes)) {
+        printf("[PADPROBE FAIL] launch/readback"); putchar(10);
+        rc = 1;
+    } else {
+        int pad_lanes = 0, src_lanes = 0, other = 0;
+        for (int i = 0; i < 64; i++) {
+            const uint32_t bits = *(const uint32_t *) &rd[i];
+            if (bits == pad) {
+                pad_lanes++;
+            } else if (rd[i] == 2.0f) {
+                src_lanes++;
+            } else {
+                other++;
+            }
+        }
+        printf("[PADPROBE] read past extent (lanes 0..63 of a load at offset 8): pad %d, real %d, other %d",
+               pad_lanes, src_lanes, other); putchar(10);
+        int wr_past = 0, wr_keep = 0;
+        for (int i = 0; i < 64; i++) {
+            if (i < 8) {
+                if (wr[i] == 1.0f) {
+                    wr_keep++;
+                }
+            } else if (wr[i] == 1.0f) {
+                wr_past++;
+            }
+        }
+        printf("[PADPROBE] write past extent: lanes 0..7 written %d/8, lanes 8..63 written %d/56", wr_keep,
+               wr_past); putchar(10);
+        if (pad_lanes == 56 && src_lanes == 8 && other == 0) {
+            printf("[PADPROBE READ PASS] lanes past dims[0] read as the descriptor pad value"); putchar(10);
+        } else {
+            printf("[PADPROBE READ FAIL] pad %d/56, other %d -- reads do not return the pad value", pad_lanes,
+                   other); putchar(10);
+        }
+        if (wr_past == 0 && wr_keep == 8) {
+            printf("[PADPROBE WRITE PASS] stores are clipped to dims[0] (the tail predicates can go)"); putchar(10);
+        } else {
+            printf("[PADPROBE WRITE FAIL] %d/56 lanes past dims[0] were written (predicates are load-bearing)",
+                   wr_past); putchar(10);
+        }
+    }
+    delete l;
+    hlthunk_close(fd);
+    return rc;
+}
+
 // ⓜ q8_perf — Q8_0 GEMV with the int8 MAC, lanes = rows (K8a).
 //
 // Times `gemv_q8_0_lanes` against the same shapes as gemv_perf so the integer
@@ -5962,6 +6080,8 @@ int main(int argc, char ** argv) {
         rc = rung_q8_perf();
     } else if (rung == "q8_ab") {
         rc = rung_q8_ab();
+    } else if (rung == "pad_probe") {
+        rc = rung_pad_probe();
     } else if (rung == "imac_probe") {
         rc = rung_imac_probe();
     } else if (rung == "pdma_bw") {
