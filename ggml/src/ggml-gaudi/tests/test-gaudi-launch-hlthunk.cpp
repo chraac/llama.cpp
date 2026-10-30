@@ -142,6 +142,29 @@ class HlthunkLauncherTest : public ::testing::Test {
 
 stub_journal_api HlthunkLauncherTest::journal = {};
 
+// The kernel .text upload is the one LIN_DMA a launch path is not allowed to
+// confuse with the CB staging copy; identify it by the ELF's text size so the
+// staging assertion stays exact as the image is packed smaller (GGML_GAUDI_
+// IMG_SLOT, 64 B by default).
+static uint32_t expected_kernel_text_size() {
+    const std::string elf_path = std::string(GAUDI_KERNEL_ELF_DIR) + "/add_f32_gaudi2.o";
+    FILE *            f        = fopen(elf_path.c_str(), "rb");
+    if (f == nullptr) {
+        return 0;
+    }
+    fseek(f, 0, SEEK_END);
+    std::vector<uint8_t> buf((size_t) ftell(f));
+    fseek(f, 0, SEEK_SET);
+    const size_t got = fread(buf.data(), 1, buf.size(), f);
+    fclose(f);
+    if (got != buf.size()) {
+        return 0;
+    }
+    tpc_elf     probe;
+    std::string err;
+    return load_tpc_elf(buf.data(), buf.size(), probe, err) ? probe.tpc_binary_size : 0;
+}
+
 TEST_F(HlthunkLauncherTest, LaunchSequenceJournaledAndUploadHappensOnce) {
     // single-CTA form: one CB per launch(), which the journal contract below
     // asserts. Partitioning is covered by PartitionedLaunchUsesOneCbPerTpc.
@@ -322,6 +345,7 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchIsOneCsOneStagingCopy) {
 
     ASSERT_EQ(l->launch(d), 0);
 
+    const uint32_t text_size = expected_kernel_text_size();
     uint32_t launches = 0, group_stage = 0, other_lin = 0;
     uint64_t seqs[2]  = { 0, 0 };
     for (uint32_t i = 0; i < journal.count(); i++) {
@@ -333,10 +357,15 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchIsOneCsOneStagingCopy) {
             EXPECT_EQ(e->chunk_count, 2u) << "both partitions ride one CS";
             launches++;
         } else if (count_opcodes(e, PACKET_LIN_DMA) == 1) {
-            if (e->lin_dma_size == 2u * 0x2000u) {
-                group_stage++;  // one copy for both SRAM slots (S3)
-            } else {
+            if (text_size != 0 && e->lin_dma_size == text_size) {
                 other_lin++;    // the kernel-.text upload
+            } else {
+                group_stage++;  // one copy for both SRAM slots (S3)
+                // ...and it carries only the packed CB bytes, not one fixed
+                // slot per partition (GGML_GAUDI_IMG_SLOT, see the launcher's
+                // granule comment: the image crosses PCIe at ~4-5 GB/s).
+                EXPECT_LT(e->lin_dma_size, 2u * 0x2000u)
+                    << "the launch image must be packed, not slot-aligned";
             }
         } else {
             ADD_FAILURE() << "unexpected CB in the launch path";
@@ -376,10 +405,12 @@ TEST_F(HlthunkLauncherTest, PipelinedLaunchesUseDistinctSramSlots) {
     ASSERT_EQ(l->synchronize(), 0) << "synchronize must drain both pipelined CSs";
 
     std::vector<uint64_t> stage_dsts;
+    const uint32_t        text_size = expected_kernel_text_size();
     for (uint32_t i = 0; i < journal.count(); i++) {
         const ggml_gaudi_stub_journal_entry * e = journal.get(i);
         ASSERT_NE(e, nullptr);
-        if (count_opcodes(e, PACKET_LIN_DMA) == 1 && e->lin_dma_size == 0x2000) {
+        if (count_opcodes(e, PACKET_LIN_DMA) == 1 &&
+            (text_size == 0 || e->lin_dma_size != text_size)) {
             stage_dsts.push_back(e->lin_dma_dst);
         }
     }

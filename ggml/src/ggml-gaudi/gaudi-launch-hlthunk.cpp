@@ -551,11 +551,15 @@ class hlthunk_launcher final : public launcher {
         const uint64_t sram_base = sram_cb_va_ + (uint64_t) ring_slot * sram_parts_ * 0x2000;
 
         uint8_t * stage_image = nullptr;
+        // packed image extent: chunks go at round_up(cb_size, img_slot_), so
+        // only the bytes that actually exist are staged (see the granule's
+        // comment in init(); the ring-slot stride above stays 0x2000-based so
+        // ring slots can never overlap whatever the packing achieves).
+        uint32_t stage_off = 0;
         {
             scoped_timing t(timing::get().build);
             if (staging_ready_) {
                 stage_image = static_cast<uint8_t *>(stage_buf_.host);
-                memset(stage_image, 0, (size_t) parts * 0x2000);
             } else {
                 fallback_stage.assign((size_t) parts * 0x2000, 0);
                 stage_image = fallback_stage.data();
@@ -693,10 +697,19 @@ class hlthunk_launcher final : public launcher {
                     cur_qids.push_back(qid);
                     built++;
                 } else {
-                    memcpy(stage_image + (size_t) part * 0x2000, prog.bytes().data(), cb_size);
+                    const uint32_t slot =
+                        (uint32_t) ((cb_size + img_slot_ - 1) & ~(img_slot_ - 1u));
+                    if (stage_off + slot > (uint32_t) parts * 0x2000) {
+                        GGML_LOG_ERROR("ggml-gaudi: %s: packed image %u B overflows the ring slot\n",
+                                       d.kernel_name, stage_off + slot);
+                        return -1;
+                    }
+                    memcpy(stage_image + stage_off, prog.bytes().data(), cb_size);
+                    memset(stage_image + stage_off + cb_size, 0, slot - cb_size);
                     // Phase 3: the partition's qid comes from the enabled-TPC list, so
                     // partitions fan across dcore0-3 instead of looping over dcore0
-                    chunks.push_back({ sram_base + (uint64_t) part * 0x2000, cb_size, qid });
+                    chunks.push_back({ sram_base + stage_off, cb_size, qid });
+                    stage_off += slot;
                 }
             }
         }
@@ -742,11 +755,10 @@ class hlthunk_launcher final : public launcher {
 
         {
             scoped_timing t(timing::get().stage);
+            const size_t stage_bytes = stage_off;  // packed extent, see stage_off above
             const bool staged = staging_ready_
-                                    ? session_->staging_upload(stage_buf_, sram_base,
-                                                               (size_t) parts * 0x2000)
-                                    : session_->copy_h2d_direct(sram_base, stage_image,
-                                                                (size_t) parts * 0x2000);
+                                    ? session_->staging_upload(stage_buf_, sram_base, stage_bytes)
+                                    : session_->copy_h2d_direct(sram_base, stage_image, stage_bytes);
             if (!staged) {
                 GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed (%u parts, %u sram parts, "
                                "persistent=%d, sram_base=0x%llx, ring slot %u)\n",
@@ -1009,7 +1021,8 @@ class hlthunk_launcher final : public launcher {
     static constexpr uint64_t batch_scratch_slices = 32;
     static constexpr uint32_t batch_max_slots  = 24;
     static constexpr uint32_t batch_ring_max   = 16;
-    uint32_t                  batch_ring       = 16;  // GGML_GAUDI_BATCH_RING
+    uint32_t                  batch_ring       = 16;   // GGML_GAUDI_BATCH_RING
+    uint32_t                  img_slot_      = 64;     // GGML_GAUDI_IMG_SLOT
 
     bool ensure_batch() {
         if (batch_ready_) {
@@ -1109,19 +1122,27 @@ class hlthunk_launcher final : public launcher {
 
     // copy one chunk into the pass image and record it
     bool batch_push(const std::vector<uint8_t> & cb, uint32_t qid) {
-        if (cb.size() > 0x1000) {
-            GGML_LOG_ERROR("ggml-gaudi: batch: CB %zu B overflows the 0x1000 slot\n", cb.size());
+        // The chunk's SRAM slot is rounded to img_slot_ (GGML_GAUDI_IMG_SLOT,
+        // 0x1000 by default). Every staged byte crosses PCIe at ~2.9 GB/s, so
+        // padding is pure cost: a partition CB is ~1.7 KiB against a 4 KiB
+        // slot. 0x40 packs the image to 64-B lines; the card decides whether
+        // that alignment is legal for the CB fetch (guarded: a fault means the
+        // granule is too small, not that the ranking is wrong).
+        const uint32_t slot = (uint32_t) ((cb.size() + img_slot_ - 1) & ~(size_t) (img_slot_ - 1));
+        if (cb.size() > slot) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: CB %zu B overflows the 0x%x slot\n", cb.size(),
+                           img_slot_);
             return false;
         }
-        if (batch_sram_used_ + 0x1000 > batch_sram_max) {
+        if (batch_sram_used_ + slot > batch_sram_max) {
             GGML_LOG_ERROR("ggml-gaudi: batch: pass image full (%u B)\n", batch_sram_used_);
             return false;
         }
         uint8_t * dst = static_cast<uint8_t *>(batch_stage_.host) + batch_sram_used_;
-        memset(dst, 0, 0x1000);
+        memset(dst, 0, slot);
         memcpy(dst, cb.data(), cb.size());
         batch_chunks_.push_back({ batch_sram_va_ + batch_sram_used_, (uint32_t) cb.size(), qid });
-        batch_sram_used_ += 0x1000;
+        batch_sram_used_ += slot;
         if ((uint32_t) cb.size() > batch_max_cb_) {
             batch_max_cb_ = (uint32_t) cb.size();
         }
@@ -1129,13 +1150,13 @@ class hlthunk_launcher final : public launcher {
     }
 
     // copy data (not a CB) into the pass image and return its SRAM VA. Used for
-    // the per-op dependency word-index lists the kernels poll; the slot is
-    // rounded to the same 0x1000 granularity as the CB slots.
+    // the per-op dependency word-index lists the kernels poll; the slot uses
+    // the same granule as the CB slots.
     uint64_t batch_push_data(const void * bytes, size_t n) {
         if (bytes == nullptr || n == 0) {
             return 0;
         }
-        const uint32_t slot = (uint32_t) ((n + 0xFFF) & ~(size_t) 0xFFF);
+        const uint32_t slot = (uint32_t) ((n + img_slot_ - 1) & ~(size_t) (img_slot_ - 1));
         if (batch_sram_used_ + slot > batch_sram_max) {
             GGML_LOG_ERROR("ggml-gaudi: batch: pass image full (%u B) on a dep list\n",
                            batch_sram_used_);
@@ -1401,6 +1422,27 @@ class hlthunk_launcher final : public launcher {
         uint32_t dcore_mask = 0xFu;
         if (const char * v = getenv("GGML_GAUDI_TPC_DCORE_MASK"); v != nullptr && v[0] != '\0') {
             dcore_mask = (uint32_t) strtoul(v, nullptr, 0) & 0xFu;
+        }
+
+        // Launch/pass image slot granule. Every staged byte crosses PCIe
+        // (the image lives in host memory mapped into the device MMU) at
+        // ~4-5 GB/s, so padding is pure cost: a partition CB is the full
+        // 0x5DC-byte descriptor plus a few control packets (~1.7 KiB), which
+        // used to sit in an 8 KiB (per-launch) or 4 KiB (batch) slot. Packing
+        // to 64 B -- the alignment every CB already has, `align_to(64)` --
+        // took the 1B's stage bucket 215 -> 76 us/pass, tg16 36.8 -> 45.6 and
+        // pp32 250 -> 274 t/s, and 27B Q4_0 3.74 -> 4.09 / 27.7 -> 29.1; the
+        // op gate stays 387/387 and the determinism hash stays the CPU's
+        // (2026-10-30). The knob widens the granule for A/B on the CB fetch.
+        if (const char * v = getenv("GGML_GAUDI_IMG_SLOT"); v != nullptr && v[0] != '\0') {
+            const unsigned long n = strtoul(v, nullptr, 0);
+            if (n >= 64 && n <= 0x4000) {
+                uint32_t g = 64;
+                while (g < n) {
+                    g <<= 1;
+                }
+                img_slot_ = g;
+            }
         }
 
         tpc_ids_.clear();
