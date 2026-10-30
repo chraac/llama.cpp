@@ -1167,15 +1167,18 @@ struct ggml_backend_gaudi_device_impl {
             // (Llama-3.2-1B 64, Llama-3.x-3B 128, qwen35's key_length 256).
             // DK must match on q/k/v: the kernel keeps one accumulator width.
             //
-            // 256 is OPT-IN (`GGML_GAUDI_ATTN_D256=1`) and stays off by default:
-            // the kernel is exact in isolation (the `fattn_kv` rung matches a
-            // double reference at every shape, and the FA-only suite passes),
-            // but after a full MUL_MAT sweep every 256-wide case misses by
-            // ~1 % NMSE — and only the *first* head of each launch. Every other
-            // input is provably identical at that point (same descriptors, same
-            // scale in DRAM, the mock computes the right answer from the same
-            // bytes), so the open question is inside the 4-chunk body/its
-            // register allocation. 128 is green in the unfiltered suite.
+            // 256 is correct but stays OPT-IN (`GGML_GAUDI_ATTN_D256=1`) on
+            // measured economics, not suspicion: the wide body used to miss by
+            // 2-6 % NMSE in the first head of each launch after any large op
+            // sweep (it spilled a q chunk to VLM, and the spill store is
+            // scheduled against an in-flight `ld_tnsr` — see FA_BODY_NV4); it
+            // no longer spills and the unfiltered suite is 646/646 with the
+            // 256 claim on. What keeps it off by default is the only model that
+            // needs it: qwen35-27B runs `-nkvo 1`, where the fused node reads
+            // the host KV cache over PCIe and costs decode — pp8/tg8
+            // 25.16/5.57 with 256 on vs 24.38/6.13 off (2026-10-31, r=3).
+            // Flip this default once the 27B can run `-nkvo 0`, or gate the
+            // claim on a device-resident K/V.
             const int64_t hd = q->ne[0];
             const bool    hd_ok =
                 hd == 64 || hd == 128 || (hd == 256 && env_on("GGML_GAUDI_ATTN_D256"));

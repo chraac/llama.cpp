@@ -157,12 +157,28 @@
     }
 
 // head_dim 256: four named chunks per row, two 128-lane f16 loads per operand.
+//
+// q is re-read from the tensor *per row* rather than held across the KV loop.
+// That is a correctness decision, not a throughput one: the rung measures the
+// same 224.6 ns/row/head either way (a row costs the online-softmax reduction,
+// not its loads). With all four q chunks live across the loop this is the only
+// body that spills (`st_l_v`/`ld_l_v` of one chunk, VLM 256 B), and the shipped
+// compiler schedules the spill store one bundle after the `ld_tnsr` that fills
+// it — a long-latency global load feeding a VLM store with no wait between
+// them. Once VLM holds a previous kernel's spill (any large op sweep), the
+// *first head of each launch* then computes its first chunk from stale data:
+// 2-6 % NMSE, exact in isolation, all shapes. Re-reading q keeps every value in
+// a register (VLM 0 B) and the unfiltered op suite goes green.
+//
+// `r & z0` is what keeps the load inside the loop: z0 is a volatile zero in
+// `main`, so the index is the same `{c, 0, h}` the other bodies use, but the
+// compiler cannot fold it and cannot hoist the load back out of the loop.
 #define FA_BODY_NV4()                                                         \
     {                                                                         \
-        const float64 qv0 = v_f32_ld_tnsr_b((int5) {0,   0, h, 0, 0}, q);     \
-        const float64 qv1 = v_f32_ld_tnsr_b((int5) {64,  0, h, 0, 0}, q);     \
-        const float64 qv2 = v_f32_ld_tnsr_b((int5) {128, 0, h, 0, 0}, q);     \
-        const float64 qv3 = v_f32_ld_tnsr_b((int5) {192, 0, h, 0, 0}, q);     \
+        float64 qv0 = 0.0f;                                                   \
+        float64 qv1 = 0.0f;                                                   \
+        float64 qv2 = 0.0f;                                                   \
+        float64 qv3 = 0.0f;                                                   \
                                                                               \
         float64 M  = -1e30f;                                                  \
         float64 S  = 0.0f;                                                    \
@@ -179,6 +195,11 @@
                 mf = convert_half128_to_float128(                             \
                          v_f16_ld_tnsr_b((int5) {r, 0, 0, 0, 0}, mask), SW_LINEAR).v1; \
             }                                                                 \
+                                                                              \
+            qv0 = v_f32_ld_tnsr_b((int5) {0,   (r & z0), h, 0, 0}, q);        \
+            qv1 = v_f32_ld_tnsr_b((int5) {64,  (r & z0), h, 0, 0}, q);        \
+            qv2 = v_f32_ld_tnsr_b((int5) {128, (r & z0), h, 0, 0}, q);        \
+            qv3 = v_f32_ld_tnsr_b((int5) {192, (r & z0), h, 0, 0}, q);        \
                                                                               \
             const float128 kk0 = convert_half128_to_float128(                 \
                 v_f16_ld_tnsr_b((int5) {0, hk, r, 0, 0}, k), SW_LINEAR);      \
@@ -232,6 +253,12 @@ void main(tensor q, tensor k, tensor v, tensor mask, tensor scale_t, tensor out,
     const int NQH = get_dim_size(q, 2);   // q heads
     const int gqa = NQH / NHK;
     const int hd  = get_dim_size(q, 0);   // head dim: 64, 128 or 256
+    // A runtime zero for the case-256 body's q re-read (see FA_BODY_NV4). It
+    // has to be opaque to the optimiser *and* exact at every descriptor shape
+    // the kernel is driven with — the dispatcher declares the mask dim1 = 0
+    // while the sim harness passes 1, so a descriptor-derived zero is not
+    // portable. A volatile local is: 4 B of SLM, one scalar load per row.
+    volatile int z0 = 0;
 
     const float64 scale = v_f32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, scale_t));
     const uint64  lane  = read_lane_id_4b_b();

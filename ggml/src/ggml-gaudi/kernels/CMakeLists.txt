@@ -50,6 +50,24 @@ foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
     add_custom_target(${k}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o ${EXTRA_ASM})
 endforeach()
 
+# Guard the flash-attention kernel against a VLM spill. A spill in the wide body
+# is invisible to the sim, the mock and an isolated card run; it only breaks
+# head_dim 256 after a large op sweep (2026-10-31 — see check_no_vlm.cmake and
+# FA_BODY_NV4). The disassembly is the only local signal, so
+# `flash_attn_ext_f32-elf` (listed in the builder's BUILD_TARGETS) carries it.
+if (TPC_OBJDUMP)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_gaudi2.vlm-ok
+        COMMAND ${CMAKE_COMMAND}
+                -DASM=${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_gaudi2.tpcasm
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_gaudi2.vlm-ok
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_gaudi2.tpcasm
+                ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        VERBATIM)
+    add_custom_target(flash_attn-no-vlm DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_gaudi2.vlm-ok)
+    add_dependencies(flash_attn_ext_f32-elf flash_attn-no-vlm)
+endif()
+
 # The f32 unary ops the qwen3.5 delta-net tower runs per SSM layer (SILU /
 # SIGMOID / SOFTPLUS). One source, one build per op: the variant is a compile
 # define rather than a mode word, so each ELF is a straight-line loop.
