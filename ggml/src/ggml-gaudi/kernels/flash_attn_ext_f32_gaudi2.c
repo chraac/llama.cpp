@@ -47,7 +47,6 @@ void main(tensor q, tensor k, tensor v, tensor mask, tensor scale_t, tensor out,
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
-    const int DK  = get_dim_size(q, 0);   // head dim (== 64, the claim)
     const int NHK = get_dim_size(k, 1);   // KV heads
     const int NKV = get_dim_size(k, 2);   // KV rows
     const int NQH = get_dim_size(q, 2);   // q heads

@@ -50,7 +50,7 @@ struct gaudi_tensor_view {
     // what every shipped descriptor uses (and what the quant kernels' padded
     // weight planes rely on); a probe sets a distinctive pattern to prove the
     // behaviour, and a nonzero value would let a kernel skip its tail stores.
-    uint32_t padding_value;  // default-initialised to 0 by the brace-init sites
+    uint32_t padding_value = 0;  // K20; the default keeps { addr, dims, size, {} } sites clean
 };
 
 struct gaudi_launch_desc {

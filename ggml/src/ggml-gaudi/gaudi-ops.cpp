@@ -989,7 +989,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 auto view = [fd](const ggml_tensor * t, bool swap) {
                     ggml::gaudi::gaudi_tensor_view out = gaudi_tensor_view(t, fd);
                     const uint32_t es = (uint32_t) ggml_element_size(t);
-                    for (int i = 0; i < GAUDI_MAX_DIMS; i++) {
+                    // ggml tensors carry GGML_MAX_DIMS (4) strides; GAUDI_MAX_DIMS
+                    // is 5, so reading t->nb[4] was one element past the array
+                    for (int i = 0; i < GGML_MAX_DIMS; i++) {
                         out.strides[i] = (uint32_t) (t->nb[i] / es);
                     }
                     if (swap) {
@@ -1206,7 +1208,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // same seam for Q8_0; not applied to the split-K path, which
                     // has its own kernel and its own probe
                     const char * mxk = mx ? getenv("GGML_GAUDI_MX_KERNEL") : nullptr;
-                    const bool   mxk_on = mxk != nullptr && mxk[0] != ' ';
+                    const bool   mxk_on = mxk != nullptr && mxk[0] != '\0';
                     const char * q8k = (!q4 && !mx && !use_splitk) ? getenv("GGML_GAUDI_Q8_KERNEL") : nullptr;
                     const bool   q8k_on = q8k != nullptr && q8k[0] != '\0';
 

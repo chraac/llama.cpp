@@ -71,7 +71,6 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor lut, tensor out
     const int5 end   = get_index_space_size() + start;
 
     const int NP = get_dim_size(w_d, 0);
-    const int N  = get_dim_size(output, 0);
     const int B  = get_dim_size(w_d, 1);
 
     // E2M1 decode table, already replicated over all 256 bytes by the host
@@ -82,10 +81,6 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor lut, tensor out
     {
         const int row0 = rb * 256;
 
-        const int left0 = N - row0;
-        const int left1 = left0 - 64;
-        const int left2 = left1 - 64;
-        const int left3 = left2 - 64;
 
         const int c_end = end[1];
 
