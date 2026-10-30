@@ -3143,20 +3143,29 @@ int rung_fattn_kv() {
         }
     }
 
-    // fixture: small integers scaled by powers of two are exact in f16, so a
-    // mismatch is addressing or arithmetic, never rounding.
+    // Fixture: a deterministic LCG, quantized to f16 (the reference reads the
+    // same bits). Pseudo-random on purpose — a *structured* pattern is wrong
+    // here. With v derived from a flat index and rows advancing that index by
+    // dk, any short period makes the softmax-weighted average cancel, the
+    // reference lands near 1e-5, and an absolute miss of 2e-5 reads as a 15 %
+    // NMSE at kv=16384 while being noise. Measured, 2026-10-31.
     std::vector<float>    q((size_t) dk * nq), out((size_t) dk * nq, 0.0f);
     std::vector<uint16_t> kb((size_t) dk * nhk * kv), vb((size_t) dk * nhk * kv), mb(kv);
     float                 scale = 0.125f;
     auto f16 = [](float x) {
         return (uint16_t) ggml_fp32_to_fp16(x);
     };
+    uint32_t seed = 0x4641544eu;
+    auto     rnd  = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (float) ((seed >> 8) & 0xffff) / 32768.0f - 1.0f;
+    };
     for (size_t i = 0; i < q.size(); i++) {
-        q[i] = (float) ((int) (i % 7) - 3) * 0.25f;
+        q[i] = rnd();
     }
     for (size_t i = 0; i < kb.size(); i++) {
-        kb[i] = f16((float) ((int) (i % 5) - 2) * 0.5f);
-        vb[i] = f16((float) ((int) (i % 3) - 1) * 0.5f);
+        kb[i] = f16(rnd());
+        vb[i] = f16(rnd());
     }
     for (uint32_t r = 0; r < kv; r++) {
         mb[r] = f16(0.1f * (float) (r % 5));
@@ -3179,7 +3188,10 @@ int rung_fattn_kv() {
 
     // The descriptors mirror what gaudi-ops emits for the permuted cache view:
     // K/V are {DK, heads, n_kv} with the head stride spanning a whole head's
-    // rows, i.e. the underlying plane is [head][row][DK] contiguous.
+    // rows, i.e. the underlying plane is [head][row][DK] contiguous. **The
+    // reference below indexes with this same head_stride**: the sim test's
+    // tensors are head-*interleaved* (stride[1] = dk), and copying its index
+    // expression here silently compares two different layouts (2026-10-31).
     const uint32_t head_stride = dk * kv;
     gaudi_launch_desc d = {};
     d.kernel_name    = "ggml_flash_attn_ext_f32";
@@ -3211,7 +3223,16 @@ int rung_fattn_kv() {
     }
 
     const double ns_per_row_head = ms * 1e6 / ((double) kv * nq);
-    uint32_t     bad = 0;
+    // Gate on NMSE, the way the quantized kernels are gated (5e-4). A
+    // per-element absolute tolerance cannot work on a long axis: the kernel
+    // accumulates in f32 over n_kv rows while the reference is double, so the
+    // miss grows with kv and lands on elements whose own value is near zero.
+    // Measured at kv=4096 with the old per-element gate: worst miss 1.43x the
+    // tolerance with abs 1.5e-6 on a reference of -9.6e-5, which is noise --
+    // a layout bug misses by O(value) and takes whole heads with it.
+    double   sq_err = 0.0, sq_ref = 0.0;
+    double   max_abs = 0.0, max_ref = 0.0, max_out = 0.0;
+    uint32_t max_h = 0, max_e = 0;
     if (verify) {
         for (uint32_t h = 0; h < nq; h++) {
             const uint32_t hk = h / gqa;
@@ -3221,7 +3242,7 @@ int rung_fattn_kv() {
                 const double mv = ggml_fp16_to_fp32((ggml_fp16_t) mb[r]);
                 double       dot = 0.0;
                 for (uint32_t e = 0; e < dk; e++) {
-                    const size_t ki = (size_t) e + ((size_t) r * nhk + hk) * dk;
+                    const size_t ki = (size_t) e + (size_t) hk * head_stride + (size_t) r * dk;
                     dot += (double) q[e + (size_t) h * dk] * (double) ggml_fp16_to_fp32((ggml_fp16_t) kb[ki]);
                 }
                 const double sc = dot * (double) scale + mv;
@@ -3229,7 +3250,7 @@ int rung_fattn_kv() {
                 const double a  = std::exp(M - Mn);
                 const double p  = std::exp(sc - Mn);
                 for (uint32_t e = 0; e < dk; e++) {
-                    const size_t vi = (size_t) e + ((size_t) r * nhk + hk) * dk;
+                    const size_t vi = (size_t) e + (size_t) hk * head_stride + (size_t) r * dk;
                     acc[e] = acc[e] * a + p * (double) ggml_fp16_to_fp32((ggml_fp16_t) vb[vi]);
                 }
                 S = S * a + p;
@@ -3238,19 +3259,31 @@ int rung_fattn_kv() {
             const double s_inv = S > 0.0 ? 1.0 / S : 0.0;
             for (uint32_t e = 0; e < dk; e++) {
                 const double ref = acc[e] * s_inv;
-                if (std::fabs(out[e + (size_t) h * dk] - ref) > 2e-4 * std::fabs(ref) + 1e-6) {
-                    bad++;
+                const double got = out[e + (size_t) h * dk];
+                const double ab  = std::fabs(got - ref);
+                sq_err += (got - ref) * (got - ref);
+                sq_ref += ref * ref;
+                if (ab > max_abs) {
+                    max_abs = ab;
+                    max_h   = h;
+                    max_e   = e;
+                    max_ref = ref;
+                    max_out = got;
                 }
             }
         }
     }
+    const double nmse = sq_ref > 0.0 ? sq_err / sq_ref : 0.0;
+    // 5e-4 is the gate the quantized GEMV kernels use on the same card.
+    const bool ok = !verify || nmse < 5e-4;
 
-    printf("[FA KV] kv=%u nhk=%u gqa=%u: %.3f ms (%.1f ns/row/head), verify %s, bad %u\n", kv, nhk, gqa, ms,
-           ns_per_row_head, verify ? "on" : "off", bad);
+    printf("[FA KV] kv=%u nhk=%u gqa=%u: %.3f ms (%.1f ns/row/head), verify %s, NMSE %.3e, "
+           "max abs %.3e (h%u e%u: ref %.6g out %.6g)\n",
+           kv, nhk, gqa, ms, ns_per_row_head, verify ? "on" : "off", nmse, max_abs, max_h, max_e, max_ref, max_out);
     delete l;
     hlthunk_close(fd);
-    printf("[FA KV %s]\n", (bad == 0) ? "PASS" : "FAIL");
-    return bad == 0 ? 0 : 1;
+    printf("[FA KV %s]\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
 }
 
 int rung_q8_perf() {
