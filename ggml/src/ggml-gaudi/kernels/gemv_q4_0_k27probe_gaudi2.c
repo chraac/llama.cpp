@@ -143,6 +143,17 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 // rolling window (1Cat's `pending` registers, §24.1) on top of
                 // this measured nothing extra: depth 1/2/4 = 265.5/265.7/268.4.
                 // The loop body is a macro only to keep the 16 steps readable.
+// The high-nibble mask is only needed because `v_i8_shr_b` is arithmetic;
+// `v_u8_shr_b` is logical, so the mask can go (MXFP4's decoder already does
+// this). -DLOGICAL_SHR builds that form.
+#ifdef LOGICAL_SHR
+#define Q4_0_WLO(p)  v_i8_and_b(p, 0x0F)
+#define Q4_0_WHI(p)  ((char256) v_u8_shr_b((uchar256) (p), 4))
+#else
+#define Q4_0_WLO(p)  v_i8_and_b(p, 0x0F)
+#define Q4_0_WHI(p)  v_i8_and_b(v_i8_shr_b(p, 4), 0x0F)
+#endif
+
 // K27 probe switches, as helper macros: a preprocessor directive cannot live
 // inside the backslash-continued Q4_0_J_STEP body.
 #ifdef USE_SW_PD
@@ -164,8 +175,8 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
         const char256 j_packed = Q4_0_WQ(j_wp); /* 256 rows at byte m0+jj */  \
         /* low nibble = element k0+jj, high nibble = element k0+jj+16.         \
            Mask AFTER the shift so an arithmetic shift is harmless. */        \
-        const char256 j_wlo = v_i8_and_b(j_packed, 0x0F);      \
-        const char256 j_whi = v_i8_and_b(v_i8_shr_b(j_packed, 4), 0x0F); \
+        const char256 j_wlo = Q4_0_WLO(j_packed);                             \
+        const char256 j_whi = Q4_0_WHI(j_packed);                             \
         const char256 j_xl  = v_i8_ld_g(gen_addr(xi_lo, x_q)); /* q_x[k0+jj] */ \
         const char256 j_xh  = v_i8_ld_g(gen_addr(xi_hi, x_q)); /* q_x[k0+jj+16] */ \
         /* K21: walk the activation index instead of rebuilding it per j */      \

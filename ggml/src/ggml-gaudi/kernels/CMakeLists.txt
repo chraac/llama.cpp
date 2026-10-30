@@ -289,9 +289,11 @@ add_custom_target(gemv_q4_0_lanes_tok_zw4-elf
 # K27 latency probes on the shipped Q4_0 decode kernel: SW_PD (prefetch disable)
 # as a hardware-prefetcher diagnostic, and an explicit 4-block-ahead SW_L2
 # prefetch. A/B with GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_{pdpd,pf4}.
-foreach(v pdpd pf4)
+foreach(v pdpd pf4 lshr)
     if(v STREQUAL "pdpd")
         set(K27_DEFS -DUSE_SW_PD)
+    elseif(v STREQUAL "lshr")
+        set(K27_DEFS -DLOGICAL_SHR)
     else()
         set(K27_DEFS -DPF_DIST=4)
     endif()
