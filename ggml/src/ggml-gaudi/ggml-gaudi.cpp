@@ -975,6 +975,76 @@ struct ggml_backend_gaudi_device_impl {
             return ggml_is_contiguous(op) && ggml_is_contiguous(a);
         }
 
+        // qwen3.5 hybrid ladder (delta-net tower): SCALE is a per-layer f32
+        // multiply of q and of the recurrent state. Unclaimed it is a one-op
+        // host split between two device segments — on a 27B decode token the
+        // `CPY+GET_ROWS+SCALE` split costs 246 us x 48 layers.
+        //
+        // Opt-in (GGML_GAUDI_CLAIM_EXTRA=1) because it MEASURED NEGATIVE as a
+        // performance claim: same build, qwen35-27B Q4_0, -p 8 -n 8 -nkvo 1,
+        // claims on 19.00 pp8 / 5.10 tg8 vs claims off 23.19 / 5.61. The
+        // splits do merge, but each claimed op adds device-side launch and
+        // sync work to a stream that is only ~60 % busy, and the CPU version
+        // was running while the device was idle. Keep it for the `-nkvo 0`
+        // route, where SCALE is a prerequisite rather than a perf choice
+        // (an unclaimed op on a device-resident recurrent cache aborts).
+        if (op->op == GGML_OP_SCALE) {
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA")) {
+                return false;
+            }
+            const struct ggml_tensor * a = op->src[0];
+            if (a == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32) {
+                return false;
+            }
+            // op_params is {scale, bias} as two floats, but op_params itself is
+            // an int32 array — index by element, not by byte (op_params + 4 is
+            // 16 bytes in, which silently read zero and claimed the biased
+            // form). The kernel is a plain multiply, so a non-zero bias
+            // (ggml_scale_bias) stays on the CPU; nothing in the delta-net
+            // tower uses one, and the test suite caught this one.
+            float bias = 0.0f;
+            memcpy(&bias, op->op_params + 1, sizeof(bias));
+            if (bias != 0.0f) {
+                return false;
+            }
+            if (op->ne[0] != a->ne[0] || op->ne[1] != a->ne[1] || op->ne[2] != a->ne[2] ||
+                op->ne[3] != a->ne[3]) {
+                return false;
+            }
+            return ggml_is_contiguous(op) && ggml_is_contiguous(a);
+        }
+
+        // qwen3.5 hybrid ladder: the three unary ops the delta-net tower runs
+        // per SSM layer (SILU on the conv output, SIGMOID on the beta gate,
+        // SOFTPLUS on the dt gate). One ELF per op; the rest of GGML_OP_UNARY
+        // (gelu, relu, exp, ...) stays on the CPU until something needs it.
+        // Opt-in for the same measured reason as SCALE above.
+        if (op->op == GGML_OP_UNARY) {
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA")) {
+                return false;
+            }
+            const struct ggml_tensor * a = op->src[0];
+            if (a == nullptr) {
+                return false;
+            }
+            const enum ggml_unary_op uop = ggml_get_unary_op(op);
+            if (uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SIGMOID &&
+                uop != GGML_UNARY_OP_SOFTPLUS) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (op->ne[0] != a->ne[0] || op->ne[1] != a->ne[1] || op->ne[2] != a->ne[2] ||
+                op->ne[3] != a->ne[3]) {
+                return false;
+            }
+            return ggml_is_contiguous(op) && ggml_is_contiguous(a);
+        }
+
         // P1b: ROPE, GGML_ROPE_TYPE_NORMAL only. The kernel rotates adjacent
         // pairs over a 3-D {n_rot, n_head, n_tok} view, so the claim is
         // deliberately narrow: f32, n_dims == ne0 (nothing outside the rotated

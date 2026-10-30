@@ -23,7 +23,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 # silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
 # loop below.
-foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe x2_zp_probe unpack_probe pad_probe flash_attn_ext_f32 wait_so wait_idx signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_q8_0_lanes gemv_q4_0_lanes gemv_mxfp4_lanes quantize_q8_1 imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
+foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe x2_zp_probe unpack_probe pad_probe flash_attn_ext_f32 wait_so wait_idx signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_q8_0_lanes gemv_q4_0_lanes gemv_mxfp4_lanes quantize_q8_1 imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
@@ -48,6 +48,49 @@ foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows
 
     # the raw ELF as a target other builds can depend on
     add_custom_target(${k}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o ${EXTRA_ASM})
+endforeach()
+
+# The f32 unary ops the qwen3.5 delta-net tower runs per SSM layer (SILU /
+# SIGMOID / SOFTPLUS). One source, one build per op: the variant is a compile
+# define rather than a mode word, so each ELF is a straight-line loop.
+# Output names follow the loader's rule, so dispatch name ggml_unary_<op>
+# resolves to unary_<op>_gaudi2.o.
+foreach(u silu sigmoid softplus)
+    string(TOUPPER ${u} u_def)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DUNARY_${u_def}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/unary_f32_gaudi2.c
+                -o ./unary_${u}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/unary_f32_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    if (TPC_OBJDUMP)
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2.tpcasm
+            COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                    --mcpu=gaudi2 ./unary_${u}_gaudi2.o
+                    > ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2.tpcasm
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2.o
+            VERBATIM)
+        set(UNARY_ASM ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2.tpcasm)
+    else()
+        set(UNARY_ASM)
+    endif()
+    add_custom_target(unary_${u}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2.o ${UNARY_ASM})
+
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2_x86.o
+        COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
+                --add-section .note.GNU-stack=/dev/null
+                --set-section-flags .note.GNU-stack=noload,readonly
+                ./unary_${u}_gaudi2.o ./unary_${u}_gaudi2_x86.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2.o
+        VERBATIM)
+    list(APPEND GLUE_OBJECTS ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2_x86.o)
+    if (TPC_OBJDUMP)
+        list(APPEND GLUE_ASM ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2.tpcasm)
+    endif()
 endforeach()
 
 # K14 falsifier: one source, three switch combinations, rung-only (no glue, no
@@ -348,7 +391,7 @@ endforeach()
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
-foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes)
+foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null
@@ -412,7 +455,7 @@ target_include_directories(ggml_gaudi_kernels_glue PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/glue ${HABANATOOLS_INCLUDE})
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
-foreach(t add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 gemv_q4_0 gemv_q8_0 gemv_mxfp4 gemv_q8_splitk)
+foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 gemv_q4_0 gemv_q8_0 gemv_mxfp4 gemv_q8_splitk unary_f32)
     add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue

@@ -89,6 +89,65 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // qwen3.5 hybrid ladder: SCALE, dst = src * s over a flattened {N}; the
+    // factor is a {1} f32 device word (the same one the dispatch caches).
+    int compute_scale_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1 || d.index_space[0] == 0) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_scale_f32: bad descriptor geometry\n");
+            return -1;
+        }
+        const gaudi_tensor_view & x = d.tensors[0];
+        const gaudi_tensor_view & s = d.tensors[1];
+        const gaudi_tensor_view & o = d.tensors[2];
+        if (x.element_size != 4 || s.element_size != 4 || o.element_size != 4 || s.dims[0] != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_scale_f32: wrong operand widths\n");
+            return -1;
+        }
+
+        const uint32_t n  = o.dims[0];
+        const float    f  = ((const float *) s.device_addr)[0];
+        const float *  px = (const float *) x.device_addr;
+        float *        po = (float *) o.device_addr;
+
+        for (uint32_t i = 0; i < n; i++) {
+            po[i] = px[i] * f;
+        }
+        return 0;
+    }
+
+    // qwen3.5 hybrid ladder: the f32 unary ops, selected by kernel name (one
+    // ELF per op on the device). mode: 0 silu, 1 sigmoid, 2 softplus — the
+    // softplus form matches the kernel's (max(x,0) + log(1 + exp(-|x|))), which
+    // agrees with ggml's log1p(exp(x)) to float precision.
+    int compute_unary_f32(const gaudi_launch_desc & d, int mode) {
+        if (d.n_inputs != 1 || d.n_outputs != 1 || d.index_space[0] == 0) {
+            GGML_LOG_ERROR("gaudi-mock: unary: bad descriptor geometry\n");
+            return -1;
+        }
+        const gaudi_tensor_view & x = d.tensors[0];
+        const gaudi_tensor_view & o = d.tensors[1];
+        if (x.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: unary: non-f32 operand\n");
+            return -1;
+        }
+
+        const uint32_t n  = o.dims[0];
+        const float *  px = (const float *) x.device_addr;
+        float *        po = (float *) o.device_addr;
+
+        for (uint32_t i = 0; i < n; i++) {
+            const float v = px[i];
+            switch (mode) {
+                case 0: po[i] = v / (1.0f + std::exp(-v)); break;
+                case 1: po[i] = 1.0f / (1.0f + std::exp(-v)); break;
+                default:
+                    po[i] = v > 20.0f ? v : std::log1p(std::exp(v));
+                    break;
+            }
+        }
+        return 0;
+    }
+
   public:
     explicit mock_launcher(int fd = -1) : compute_(gaudi_mock_env_compute()), fd_(fd) {
         GGML_LOG_INFO("gaudi-mock: launcher up (compute %s, fd %d)\n", compute_ ? "on" : "off", fd_);
@@ -732,6 +791,22 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_add_f32") == 0) {
             return compute_add_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_scale_f32") == 0) {
+            return compute_scale_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_unary_silu") == 0) {
+            return compute_unary_f32(d, 0);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_unary_sigmoid") == 0) {
+            return compute_unary_f32(d, 1);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_unary_softplus") == 0) {
+            return compute_unary_f32(d, 2);
         }
 
         if (strcmp(d.kernel_name, "ggml_gemv_bf16") == 0) {

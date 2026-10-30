@@ -69,4 +69,13 @@ extern unsigned char _binary___unpack_probe_gaudi2_o_end[];
 // K25: token-tiled Q8_0 GEMV (split-1 prefill; 4 columns share each load)
 extern unsigned char _binary___gemv_q8_0_lanes_tok4_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q8_0_lanes_tok4_gaudi2_o_end[];
+// qwen3.5 hybrid ladder: SCALE + the three unary ops the delta-net tower runs
+extern unsigned char _binary___scale_f32_gaudi2_o_start[];
+extern unsigned char _binary___scale_f32_gaudi2_o_end[];
+extern unsigned char _binary___unary_silu_gaudi2_o_start[];
+extern unsigned char _binary___unary_silu_gaudi2_o_end[];
+extern unsigned char _binary___unary_sigmoid_gaudi2_o_start[];
+extern unsigned char _binary___unary_sigmoid_gaudi2_o_end[];
+extern unsigned char _binary___unary_softplus_gaudi2_o_start[];
+extern unsigned char _binary___unary_softplus_gaudi2_o_end[];
 }

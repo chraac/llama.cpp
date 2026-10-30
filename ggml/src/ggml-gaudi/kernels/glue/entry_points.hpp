@@ -67,7 +67,13 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_UNPACK_PROBE = 22,
     // K25: token-tiled Q8_0 GEMV (split-1 prefill, 4 columns share each load)
     GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4 = 23,
-    GGML_GAUDI2_KERNEL_COUNT     = 24,
+    // qwen3.5 hybrid ladder: SCALE (dst = src * scalar) + the unary ops the
+    // delta-net tower runs per SSM layer, one ELF each
+    GGML_GAUDI2_KERNEL_SCALE_F32    = 24,
+    GGML_GAUDI2_KERNEL_UNARY_SILU   = 25,
+    GGML_GAUDI2_KERNEL_UNARY_SIGMOID  = 26,
+    GGML_GAUDI2_KERNEL_UNARY_SOFTPLUS = 27,
+    GGML_GAUDI2_KERNEL_COUNT     = 28,
 };
 
 }  // namespace ggml::gaudi::glue

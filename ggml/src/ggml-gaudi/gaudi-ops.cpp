@@ -902,6 +902,65 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.n_outputs      = 1;
                 return l.launch(d) == 0;
             }
+        case GGML_OP_SCALE:
+            {
+                // qwen3.5 hybrid ladder: dst = src * s over a flattened {N}.
+                // The factor rides op_params and goes through the same
+                // session-cached 4-byte device word as RMS_NORM's eps. One
+                // work item per 64 f32 lanes (add_f32's geometry).
+                const ggml_tensor * a = dst->src[0];
+                if (a == nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                float s = 0.0f;
+                memcpy(&s, dst->op_params, sizeof(s));
+                float bias = 0.0f;
+                memcpy(&bias, dst->op_params + 1, sizeof(bias));  // int32 array: index, not bytes
+                if (bias != 0.0f) {
+                    return false;  // ggml_scale_bias: the kernel has no add
+                }
+                const uint64_t s_va = ggml::gaudi::gaudi_scalar_f32(l.device_fd(), s);
+                if (s_va == 0) {
+                    return false;
+                }
+                const uint64_t n = (uint64_t) ggml_nelements(dst);
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = "ggml_scale_f32";
+                d.index_space[0] = (uint32_t) ((n + 63) / 64);
+                d.tensors[0]     = gaudi_tensor_view_flat(a, l.device_fd());
+                d.tensors[1]     = { s_va, { 1, 0, 0, 0, 0 }, 4, {} };
+                d.tensors[2]     = gaudi_tensor_view_flat(dst, l.device_fd());
+                d.n_inputs       = 2;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_UNARY:
+            {
+                // qwen3.5 hybrid ladder: SILU / SIGMOID / SOFTPLUS, one ELF
+                // per op (compile-time variant, no mode word in the kernel).
+                const ggml_tensor * a = dst->src[0];
+                if (a == nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                const char * kernel = nullptr;
+                switch (ggml_get_unary_op(dst)) {
+                    case GGML_UNARY_OP_SILU:     kernel = "ggml_unary_silu";     break;
+                    case GGML_UNARY_OP_SIGMOID:  kernel = "ggml_unary_sigmoid";  break;
+                    case GGML_UNARY_OP_SOFTPLUS: kernel = "ggml_unary_softplus"; break;
+                    default: return false;
+                }
+                const uint64_t n = (uint64_t) ggml_nelements(dst);
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = kernel;
+                d.index_space[0] = (uint32_t) ((n + 63) / 64);
+                d.tensors[0]     = gaudi_tensor_view_flat(a, l.device_fd());
+                d.tensors[1]     = gaudi_tensor_view_flat(dst, l.device_fd());
+                d.n_inputs       = 1;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
         case GGML_OP_ROPE:
             {
                 // P1b: NORMAL-mode f32 rope with the device-side cos/sin. The

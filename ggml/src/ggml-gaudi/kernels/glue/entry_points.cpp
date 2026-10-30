@@ -46,6 +46,10 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___reduce_splitk_gaudi2_o_start, _binary___reduce_splitk_gaudi2_o_end},
     {_binary___unpack_probe_gaudi2_o_start, _binary___unpack_probe_gaudi2_o_end},
     {_binary___gemv_q8_0_lanes_tok4_gaudi2_o_start, _binary___gemv_q8_0_lanes_tok4_gaudi2_o_end},
+    {_binary___scale_f32_gaudi2_o_start, _binary___scale_f32_gaudi2_o_end},
+    {_binary___unary_silu_gaudi2_o_start, _binary___unary_silu_gaudi2_o_end},
+    {_binary___unary_sigmoid_gaudi2_o_start, _binary___unary_sigmoid_gaudi2_o_end},
+    {_binary___unary_softplus_gaudi2_o_start, _binary___unary_softplus_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -73,6 +77,10 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_reduce_splitk",
     "ggml_unpack_probe_gaudi2",
     "ggml_gemv_q8_0_lanes_tok4",
+    "ggml_scale_f32_gaudi2",
+    "ggml_unary_silu_gaudi2",
+    "ggml_unary_sigmoid_gaudi2",
+    "ggml_unary_softplus_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -150,6 +158,60 @@ tpc_lib_api::GlueCodeReturn instantiate_add_f32(const tpc_lib_api::HabanaKernelP
     map_dim0_vec64(out_defs->outputTensorAccessPattern[0]);
 
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_ADD_F32], out_defs);
+}
+
+// qwen3.5 hybrid ladder: flat 1-D f32 elementwise kernels. SCALE carries a
+// {1} factor as its second input; the unary ops only take the operand. Both
+// are add_f32's geometry — one work point per 64 f32 lanes.
+tpc_lib_api::GlueCodeReturn instantiate_flat_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                 uint32_t kernel, bool has_scalar) {
+    using namespace tpc_lib_api;
+    const uint32_t n_in = has_scalar ? 2u : 1u;
+    if (in_defs->inputTensorNr != n_in || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    for (uint32_t i = 0; i < n_in; i++) {
+        if (in_defs->inputTensors[i].geometry.dataType != DATA_F32) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+    if (in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t n = in_defs->outputTensors[0].geometry.maxSizes[0];
+    if (in_defs->inputTensors[0].geometry.maxSizes[0] != n) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (has_scalar && in_defs->inputTensors[1].geometry.maxSizes[0] != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank      = 5;
+    out_defs->indexSpaceGeometry[0] = (n + 63) / 64;  // 64 f32 lanes per work point
+    for (int d = 1; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    map_dim0_vec64(out_defs->inputTensorAccessPattern[0]);
+    if (has_scalar) {
+        map_dim_const(out_defs->inputTensorAccessPattern[1], 0, 1);
+    }
+    map_dim0_vec64(out_defs->outputTensorAccessPattern[0]);
+
+    return copy_elf(blobs[kernel], out_defs);
+}
+
+tpc_lib_api::GlueCodeReturn instantiate_scale_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_flat_f32(in_defs, out_defs, GGML_GAUDI2_KERNEL_SCALE_F32, /*has_scalar*/ true);
+}
+
+tpc_lib_api::GlueCodeReturn instantiate_unary_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                 uint32_t kernel) {
+    return instantiate_flat_f32(in_defs, out_defs, kernel, /*has_scalar*/ false);
 }
 
 tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelParams * in_defs,
@@ -1058,6 +1120,12 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // same geometry and operands as the untiled Q8_0 kernel;
                     // the tile is internal to the kernel's own loop nest
                     return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ false);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SCALE_F32:
+                    return ggml::gaudi::glue::instantiate_scale_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_UNARY_SILU:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_UNARY_SIGMOID:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_UNARY_SOFTPLUS:
+                    return ggml::gaudi::glue::instantiate_unary_f32(in_defs, out_defs, i);
             }
         }
     }
