@@ -63,7 +63,6 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
     const int5 end   = get_index_space_size() + start;
 
     const int NP = get_dim_size(w_d, 0);    // padded rows (repack multiple of 256)
-    const int N  = get_dim_size(output, 0); // real rows to write
     const int B  = get_dim_size(w_d, 1);    // dim1 = 32-element scale blocks
 
     for (int rb = start[0]; rb < end[0]; ++rb)
@@ -143,9 +142,8 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
             }
 
             // Tail predicate: the repack pads rows up to a 256 multiple, so the
-            // last block can run past the real N. Write whole 64-lane chunks
-            // while they fit and a partial chunk on the tail — never past the
-            // buffer.
+            // last block can run past the real N. The tensor unit clips the store to
+            // the descriptor's dims[0] (K20), so plain full stores are safe.
             const int5 o0 = {row0, c, 0, 0, 0};
             const int5 o1 = {row0 + 64, c, 0, 0, 0};
             const int5 o2 = {row0 + 128, c, 0, 0, 0};

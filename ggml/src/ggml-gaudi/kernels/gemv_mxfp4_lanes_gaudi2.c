@@ -37,7 +37,6 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor lut, tensor out
     const int5 end   = get_index_space_size() + start;
 
     const int NP = get_dim_size(w_d, 0);    // padded rows (repack multiple of 256)
-    const int N  = get_dim_size(output, 0); // real rows to write
     const int B  = get_dim_size(w_d, 1);    // dim1 = 32-element scale blocks
 
     // E2M1 decode table, already replicated over all 256 bytes by the host
