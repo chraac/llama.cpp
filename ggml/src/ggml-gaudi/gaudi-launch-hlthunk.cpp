@@ -617,15 +617,30 @@ class hlthunk_launcher final : public launcher {
             }
             chunks.reserve(parts);
 
+            // Two passes, because a partition's program is not unique but the
+            // work to emit it is: the descriptor, the kernel address and the
+            // packet sequence are identical for every partition of a launch —
+            // only the index space, the SO slot and (in batch mode) the
+            // partition's mailbox word move. Building per partition re-emitted
+            // ~1.7 KiB of identical bytes 12-24 times (5.8 us/op under
+            // GGML_GAUDI_LAUNCH_TIMING, h10 item 0), so the first pass resolves
+            // what differs and the second builds ONE program and re-points it.
+            struct partition {
+                uint32_t qid;
+                uint32_t tid_base;
+                uint32_t tid_size;
+                uint32_t so_addr;
+            };
+            std::vector<partition> part_list;
+            part_list.reserve(parts);
+
             for (uint32_t part = 0; part < parts; part++) {
                 const uint32_t qid   = gaudi2_tpc_qid(tpc_ids_[part], 0);
                 const uint32_t dcore = gaudi2_qid_dcore(qid);
 
-                tpc::desc pd   = desc;
-                pd.k.tid[0][0] = part * rows_per;
-                pd.k.tid[0][1] = part * rows_per >= items ? 0
-                                                         : std::min(rows_per, items - part * rows_per);
-                if (pd.k.tid[0][1] == 0) {
+                const uint32_t tid_base = part * rows_per;
+                const uint32_t tid_size = tid_base >= items ? 0 : std::min(rows_per, items - tid_base);
+                if (tid_size == 0) {
                     continue;
                 }
                 // S9 + N1: the completion SO lives in the submitting QMAN's
@@ -649,24 +664,8 @@ class hlthunk_launcher final : public launcher {
                         }
                     }
                 }
-                pd.so.addr           = so_fixed != 0 ? (uint32_t) so_fixed : gaudi_so_addr(dcore, slot);
-                // in-kernel ordering: mailbox (indexed by the op), its dep word
-                // indices, and this partition's own publish word
-                // in-kernel ordering tensors. Kernel mode gets all three (the
-                // kernel waits and publishes); the hybrid chunk mode binds
-                // only the publish word and leaves dep_idx EMPTY, so the
-                // kernel publishes but does not wait — waits are wait_idx
-                // chunks, the sound half.
-                if (batch_ && !batch_noorder_ &&
-                    (batch_sync_kernel_ || (!batch_pub_signal_ && !pub_chunk_forced))) {
-                    const uint64_t words = (uint64_t) batch_ring * batch_max_ops * batch_max_slots;
-                    pd.tensors[n_tensors]     = tpc::make_tensor_1d(mail_va_, words, 4);
-                    pd.tensors[n_tensors + 1] = (batch_sync_kernel_ && dep_idx_va != 0)
-                                                    ? tpc::make_tensor_1d(dep_idx_va, dep_idx_n, 4)
-                                                    : tpc::tensor_desc{};
-                    pd.tensors[n_tensors + 2] =
-                        tpc::make_tensor_1d(slot_base + (uint64_t) built * sizeof(int32_t), 1, 4);
-                }
+                const uint32_t so_addr = so_fixed != 0 ? (uint32_t) so_fixed
+                                                       : (uint32_t) gaudi_so_addr(dcore, slot);
                 if (!batch_sync_kernel_ && !deps.empty()) {
                     // One wait chunk per queue, not one per (partition, dep).
                     // Three filters, all sound within a pass:
@@ -711,7 +710,37 @@ class hlthunk_launcher final : public launcher {
                         }
                     }
                 }
+                part_list.push_back({ qid, tid_base, tid_size, so_addr });
+            }
+
+            if (!part_list.empty()) {
+                // One program for every partition of this launch. What the
+                // partitions disagree on is the four words program_layout
+                // names, plus the mailbox word (batch) and the publish address
+                // (msg_long A/B carrier); this is partition 0's form of each.
+                const partition & p0 = part_list[0];
+                tpc::desc         pd = desc;
+                pd.k.tid[0][0]       = p0.tid_base;
+                pd.k.tid[0][1]       = p0.tid_size;
+                pd.so.addr           = p0.so_addr;
+                // in-kernel ordering tensors. Kernel mode gets all three (the
+                // kernel waits and publishes); the hybrid chunk mode binds
+                // only the publish word and leaves dep_idx EMPTY, so the
+                // kernel publishes but does not wait — waits are wait_idx
+                // chunks, the sound half.
+                const bool kernel_mail =
+                    batch_ && !batch_noorder_ &&
+                    (batch_sync_kernel_ || (!batch_pub_signal_ && !pub_chunk_forced));
+                if (kernel_mail) {
+                    const uint64_t words = (uint64_t) batch_ring * batch_max_ops * batch_max_slots;
+                    pd.tensors[n_tensors]     = tpc::make_tensor_1d(mail_va_, words, 4);
+                    pd.tensors[n_tensors + 1] = (batch_sync_kernel_ && dep_idx_va != 0)
+                                                    ? tpc::make_tensor_1d(dep_idx_va, dep_idx_n, 4)
+                                                    : tpc::tensor_desc{};
+                    pd.tensors[n_tensors + 2] = tpc::make_tensor_1d(slot_base, 1, 4);
+                }
                 cb::builder prog;
+                prog.reserve(0x2000);
                 // (no SOB reset packet here: the descriptor writes 0, so the
                 // object is never incremented and needs no per-launch reset —
                 // see desc.so.message. The old msg_short "set" was a no-op.)
@@ -723,44 +752,67 @@ class hlthunk_launcher final : public launcher {
                 if (batch_ && batch_op > 0 && batch_op_delay_ != 0) {
                     prog.wait(batch_op_delay_, 0, 0, cb::barrier::none);
                 }
-                tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
-                                   /*exec_eng_barrier*/ true);
+                const tpc::program_layout lay =
+                    tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
+                                       /*exec_eng_barrier*/ true);
+                uint32_t msg_pub_off = 0;
                 if (batch_ && !batch_pub_tpc_) {
                     // QMAN publish (the pre-2026-10-28 form): a msg_long packet
                     // after the execute. Kept for A/B only — a queue is FIFO for
                     // dispatch, not for the *write*: see batch_push_publish().
-                    prog.msg_long(slot_base + (uint64_t) built * sizeof(int32_t), 1, cb::barrier::none);
+                    msg_pub_off = (uint32_t) prog.bytes().size() + tpc::cb_msg_long_addr_off;
+                    prog.msg_long(slot_base, 1, cb::barrier::none);
                 }
                 prog.align_to(64);
-                const uint32_t cb_size = (uint32_t) prog.bytes().size();
+                const uint32_t  cb_size    = (uint32_t) prog.bytes().size();
+                const uint32_t  slot_bytes = (uint32_t) ((cb_size + img_slot_ - 1) & ~(img_slot_ - 1u));
+                const uint32_t  pub_off    = kernel_mail ? tpc::program_layout::tensor_off(n_tensors + 2) : 0;
+                const uint8_t * tmpl       = prog.bytes().data();
                 if (cb_size > 0x2000) {
-                    GGML_LOG_ERROR("ggml-gaudi: %s: partition %u CB %u B overflows the 0x2000 slot\n",
-                                   d.kernel_name, part, cb_size);
+                    GGML_LOG_ERROR("ggml-gaudi: %s: partition CB %u B overflows the 0x2000 slot\n",
+                                   d.kernel_name, cb_size);
                     return -1;
                 }
-                if (batch_) {
-                    const std::vector<uint8_t> bytes(prog.bytes().begin(), prog.bytes().end());
-                    if (!batch_push(bytes, qid)) {
+                for (uint32_t i = 0; i < (uint32_t) part_list.size(); i++) {
+                    const partition & p      = part_list[i];
+                    const uint64_t    pub_va = slot_base + (uint64_t) i * sizeof(int32_t);
+                    uint8_t *         dst    = nullptr;
+                    if (batch_) {
+                        dst = batch_reserve(cb_size, p.qid);
+                    } else if (stage_off + slot_bytes <= (uint32_t) parts * 0x2000) {
+                        dst = stage_image + stage_off;
+                        memset(dst, 0, slot_bytes);
+                        // Phase 3: the partition's qid comes from the enabled-TPC list, so
+                        // partitions fan across dcore0-3 instead of looping over dcore0
+                        chunks.push_back({ sram_base + stage_off, cb_size, p.qid });
+                        stage_off += slot_bytes;
+                    } else {
+                        GGML_LOG_ERROR("ggml-gaudi: %s: packed image %u B overflows the ring slot\n",
+                                       d.kernel_name, stage_off + slot_bytes);
                         return -1;
+                    }
+                    if (dst == nullptr) {
+                        return -1;
+                    }
+                    memcpy(dst, tmpl, cb_size);
+                    const auto put = [dst](uint32_t off, uint32_t v) {
+                        memcpy(dst + off, &v, sizeof(v));
+                    };
+                    put(lay.at(tpc::program_layout::so_addr), p.so_addr);
+                    put(lay.at(tpc::program_layout::tid0_base), p.tid_base);
+                    put(lay.at(tpc::program_layout::tid0_size), p.tid_size);
+                    if (kernel_mail) {
+                        put(lay.at(pub_off), (uint32_t) pub_va);
+                        put(lay.at(pub_off + 4), (uint32_t) (pub_va >> 32));
+                    }
+                    if (msg_pub_off != 0) {
+                        put(msg_pub_off, (uint32_t) pub_va);
+                        put(msg_pub_off + 4, (uint32_t) (pub_va >> 32));
                     }
                     // its publish word is pushed later, when (and only if) an
                     // op in this pass turns out to wait on it
-                    cur_qids.push_back(qid);
+                    cur_qids.push_back(p.qid);
                     built++;
-                } else {
-                    const uint32_t slot =
-                        (uint32_t) ((cb_size + img_slot_ - 1) & ~(img_slot_ - 1u));
-                    if (stage_off + slot > (uint32_t) parts * 0x2000) {
-                        GGML_LOG_ERROR("ggml-gaudi: %s: packed image %u B overflows the ring slot\n",
-                                       d.kernel_name, stage_off + slot);
-                        return -1;
-                    }
-                    memcpy(stage_image + stage_off, prog.bytes().data(), cb_size);
-                    memset(stage_image + stage_off + cb_size, 0, slot - cb_size);
-                    // Phase 3: the partition's qid comes from the enabled-TPC list, so
-                    // partitions fan across dcore0-3 instead of looping over dcore0
-                    chunks.push_back({ sram_base + stage_off, cb_size, qid });
-                    stage_off += slot;
                 }
             }
         }
@@ -1200,32 +1252,44 @@ class hlthunk_launcher final : public launcher {
         return true;
     }
 
-    // copy one chunk into the pass image and record it
-    bool batch_push(const std::vector<uint8_t> & cb, uint32_t qid) {
-        // The chunk's SRAM slot is rounded to img_slot_ (GGML_GAUDI_IMG_SLOT,
-        // 0x1000 by default). Every staged byte crosses PCIe at ~2.9 GB/s, so
-        // padding is pure cost: a partition CB is ~1.7 KiB against a 4 KiB
-        // slot. 0x40 packs the image to 64-B lines; the card decides whether
-        // that alignment is legal for the CB fetch (guarded: a fault means the
-        // granule is too small, not that the ranking is wrong).
-        const uint32_t slot = (uint32_t) ((cb.size() + img_slot_ - 1) & ~(size_t) (img_slot_ - 1));
-        if (cb.size() > slot) {
-            GGML_LOG_ERROR("ggml-gaudi: batch: CB %zu B overflows the 0x%x slot\n", cb.size(),
-                           img_slot_);
-            return false;
+    // Reserve one chunk's slot in the pass image and record it, returning a
+    // writable pointer to `n` bytes (zero-filled to the granule). A finished CB
+    // is batch_push(); a partition's program is one template copied and
+    // re-pointed in place, which is why the reservation is exposed.
+    //
+    // The chunk's SRAM slot is rounded to img_slot_ (GGML_GAUDI_IMG_SLOT,
+    // 0x1000 by default). Every staged byte crosses PCIe at ~2.9 GB/s, so
+    // padding is pure cost: a partition CB is ~1.7 KiB against a 4 KiB
+    // slot. 0x40 packs the image to 64-B lines; the card decides whether
+    // that alignment is legal for the CB fetch (guarded: a fault means the
+    // granule is too small, not that the ranking is wrong).
+    uint8_t * batch_reserve(size_t n, uint32_t qid) {
+        const uint32_t slot = (uint32_t) ((n + img_slot_ - 1) & ~(size_t) (img_slot_ - 1));
+        if (n > slot) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: CB %zu B overflows the 0x%x slot\n", n, img_slot_);
+            return nullptr;
         }
         if (batch_sram_used_ + slot > batch_sram_max) {
             GGML_LOG_ERROR("ggml-gaudi: batch: pass image full (%u B)\n", batch_sram_used_);
-            return false;
+            return nullptr;
         }
         uint8_t * dst = static_cast<uint8_t *>(batch_stage_.host) + batch_sram_used_;
         memset(dst, 0, slot);
-        memcpy(dst, cb.data(), cb.size());
-        batch_chunks_.push_back({ batch_pass_sram_ + batch_sram_used_, (uint32_t) cb.size(), qid });
+        batch_chunks_.push_back({ batch_pass_sram_ + batch_sram_used_, (uint32_t) n, qid });
         batch_sram_used_ += slot;
-        if ((uint32_t) cb.size() > batch_max_cb_) {
-            batch_max_cb_ = (uint32_t) cb.size();
+        if ((uint32_t) n > batch_max_cb_) {
+            batch_max_cb_ = (uint32_t) n;
         }
+        return dst;
+    }
+
+    // copy one finished chunk into the pass image and record it
+    bool batch_push(const void * cb, size_t n, uint32_t qid) {
+        uint8_t * dst = batch_reserve(n, qid);
+        if (dst == nullptr) {
+            return false;
+        }
+        memcpy(dst, cb, n);
         return true;
     }
 
@@ -1308,8 +1372,7 @@ class hlthunk_launcher final : public launcher {
                           (unsigned long long) word_va);
         }
         b.align_to(64);
-        const std::vector<uint8_t> bytes(b.bytes().begin(), b.bytes().end());
-        return batch_push(bytes, qid);
+        return batch_push(b.bytes().data(), b.bytes().size(), qid);
     }
 
     // the merged consumer-side ordering chunk: one launch spinning on the
@@ -1344,8 +1407,7 @@ class hlthunk_launcher final : public launcher {
                           qid, (uint32_t) widx.size(), (unsigned long long) idx_va);
         }
         b.align_to(64);
-        const std::vector<uint8_t> bytes(b.bytes().begin(), b.bytes().end());
-        return batch_push(bytes, qid);
+        return batch_push(b.bytes().data(), b.bytes().size(), qid);
     }
 
     // the consumer-side ordering chunk: spin on one dependency op's words
@@ -1391,8 +1453,7 @@ class hlthunk_launcher final : public launcher {
             }
         }
         b.align_to(64);
-        const std::vector<uint8_t> bytes(b.bytes().begin(), b.bytes().end());
-        return batch_push(bytes, qid);
+        return batch_push(b.bytes().data(), b.bytes().size(), qid);
     }
 
     static double prof_now_us() {

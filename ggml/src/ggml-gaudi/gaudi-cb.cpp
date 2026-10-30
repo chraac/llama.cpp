@@ -42,6 +42,10 @@
 #pragma GCC diagnostic pop
 #endif
 
+// the descriptor layer reports payload offsets into those packets (see the
+// static_asserts below); it includes gaudi-cb.h again, which is a no-op here
+#include "gaudi-tpc-desc.h"
+
 namespace ggml::gaudi::cb {
 
 static_assert(sizeof(packet_wreg32)    == 8,  "uapi layout");
@@ -52,6 +56,18 @@ static_assert(sizeof(packet_msg_long)  == 16, "uapi layout");
 static_assert(sizeof(packet_fence)     == 8,  "uapi layout");
 static_assert(sizeof(packet_nop)       == 8,  "uapi layout");
 static_assert(sizeof(packet_load_and_exe) == 16, "uapi layout");
+
+// the descriptor layer reports payload offsets into these packets so a launcher
+// can build one program per op and re-point it per partition (gaudi-tpc-desc.h
+// program_layout); a uapi change must not move them silently. gaudi-cb.h is
+// already included above, so this is a one-way dependency at compile time —
+// it must stay outside this namespace (it pulls in <string>).
+static_assert(offsetof(packet_wreg32, value) == ggml::gaudi::tpc::cb_wreg32_value_off,
+              "wreg32 value offset");
+static_assert(offsetof(packet_wreg_bulk, values) == ggml::gaudi::tpc::cb_wreg_bulk_data_off,
+              "wreg_bulk data offset");
+static_assert(offsetof(packet_msg_long, addr) == ggml::gaudi::tpc::cb_msg_long_addr_off,
+              "msg_long addr offset");
 
 symbol builder::sym() {
     return symbol{next_sym_++};

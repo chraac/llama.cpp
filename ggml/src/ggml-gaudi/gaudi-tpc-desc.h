@@ -237,6 +237,42 @@ inline std::string desc_dump(const desc & d, uint32_t n_tensors, const char * ke
     return out;
 }
 
+// ---- program layout (build once per op, re-point per partition) ----
+//
+// Every partition of one launch executes the same program: same kernel, same
+// tensors, same packet sequence. Only four descriptor words move — the index
+// space base/size and the completion SO address — plus (in batch mode) the
+// partition's mailbox word and, on the A/B msg_long carrier, its publish
+// address. Building the program per partition therefore re-emitted ~1.7 KiB of
+// identical bytes 12-24 times per op; measured at 5.8 us per op under
+// GGML_GAUDI_LAUNCH_TIMING, which is a copy cost, not a work cost (h10 item 0).
+//
+// The offsets below are packet facts from vendor/gaudi2_packets.h, pinned by
+// static_asserts in gaudi-cb.cpp: a wreg32's value is its first word, a
+// wreg_bulk's payload follows its two-word header.
+inline constexpr uint32_t cb_wreg32_value_off    = 0;
+inline constexpr uint32_t cb_wreg_bulk_data_off  = 8;
+inline constexpr uint32_t cb_msg_long_addr_off   = 8;
+
+struct program_layout {
+    uint32_t bytes = 0;  // stream size after build_program (before align_to)
+    uint32_t t0    = 0;  // CB offset of tensors[0].base_addr_lo (+4 = its high word)
+    uint32_t bulk  = 0;  // CB offset of descriptor byte 4 (every other desc byte)
+
+    // descriptor-relative offsets of the per-partition words
+    static constexpr uint32_t so_addr   = offsetof(desc, so) + offsetof(sync_object, addr);   // 0x504
+    static constexpr uint32_t tid0_base = offsetof(desc, k) + offsetof(non_tensor_desc, tid); // 0x510
+    static constexpr uint32_t tid0_size = tid0_base + 4;                                      // 0x514
+    // a tensor record is 0x50 apart; its base address is the record's first two
+    // words (tensor 0's low word is the standalone wreg32 — see t0)
+    static constexpr uint32_t tensor_off(uint32_t i) { return 0x50u * i; }
+
+    // descriptor offset -> CB offset (offsets 0..3 are the standalone wreg32)
+    uint32_t at(uint32_t desc_off) const {
+        return bulk + (desc_off - 4);
+    }
+};
+
 // ---- launch program ----
 //
 // The packet order copies the captured per-TPC program verbatim (§24) minus the
@@ -260,9 +296,13 @@ inline std::string desc_dump(const desc & d, uint32_t n_tensors, const char * ke
 // does not retire the packet (and therefore the CS) until the TPC's queue is
 // empty. That is what makes `hlthunk_wait_for_cs` a real completion for a TPC
 // launch (card A/B: without it a large kernel is still running at CS time).
-inline void build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,
-                          const uint64_t lut[4] = nullptr, uint32_t pulses = 0,
-                          bool exec_eng_barrier = false) {
+// Returns the CB offsets of the fields a launcher re-points per partition (see
+// program_layout); callers that build a one-off program ignore the result.
+inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,
+                                    const uint64_t lut[4] = nullptr, uint32_t pulses = 0,
+                                    bool exec_eng_barrier = false) {
+    program_layout lay;
+    const size_t   start = b.bytes().size();
     b.wreg32(icache_base_hi, (uint32_t) (kernel_va >> 32), cb::barrier::none);
     if (lut != nullptr) {
         b.wreg32(lut_func256_lo, (uint32_t) lut[3], cb::barrier::none);
@@ -275,7 +315,9 @@ inline void build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_
         b.wreg32(lut_func32_hi, (uint32_t) (lut[0] >> 32), cb::barrier::none);
     }
     b.wreg32(icache_base_lo, (uint32_t) (kernel_va & 0xFFFFFFFFu), cb::barrier::none);
+    lay.t0 = (uint32_t) b.bytes().size() + cb_wreg32_value_off;
     b.wreg32(qm_tensor_0, d.tensors[0].base_addr_lo, cb::barrier::none);
+    lay.bulk = (uint32_t) b.bytes().size() + cb_wreg_bulk_data_off;
     b.wreg_bulk(qm_tensor_0 + 4, reinterpret_cast<const uint32_t *>(&d) + 1,
                 (sizeof(desc) - 4) / sizeof(uint32_t), cb::barrier::none);
     for (uint32_t i = 0; i < pulses; i++) {
@@ -283,6 +325,8 @@ inline void build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_
     }
     b.wreg32(tpc_cmd, 0x1F, cb::barrier::eng);
     b.wreg32(tpc_execute, 1, exec_eng_barrier ? cb::barrier::eng : cb::barrier::none);
+    lay.bytes = (uint32_t) (b.bytes().size() - start);
+    return lay;
 }
 
 } // namespace ggml::gaudi::tpc

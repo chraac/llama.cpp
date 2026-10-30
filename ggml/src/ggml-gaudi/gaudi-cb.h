@@ -80,6 +80,13 @@ class builder {
     // allocate the next patch symbol
     symbol sym();
 
+    // pre-size the byte stream: a launch program is ~1.7 KiB, and growing the
+    // vector from zero costs ten-odd reallocations per build
+    builder & reserve(size_t bytes) {
+        buf_.reserve(bytes);
+        return *this;
+    }
+
     // ---- config writes (reg_offset is 16-bit, TPC-CFG-relative in practice) ----
     builder & wreg32(uint32_t reg_offset, uint32_t value, barrier b = barrier::eng_msg);
     builder & wreg32(uint32_t reg_offset, symbol value, barrier b = barrier::eng_msg);
