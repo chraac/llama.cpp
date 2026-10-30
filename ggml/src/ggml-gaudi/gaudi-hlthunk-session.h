@@ -150,7 +150,7 @@ class hlthunk_session {
     // hlthunk_memory_unmap (~194 us on the card) per call, and a decode pass
     // makes ~39 of them (h4-notes §25.6) -- the copy path gets the same
     // treatment S4/S5 gave the launch staging image: allocate once, reuse.
-    cb_buffer copy_cb_;  // persistent LIN_DMA CB for lin_dma_copy
+    cb_buffer copy_cb_;  // persistent LIN_DMA CB for the copy paths
     bool      copy_cb_ready_ = false;
 
     bool staging_alloc(staging_buffer & s, size_t bytes);
@@ -167,6 +167,10 @@ class hlthunk_session {
     // independent of GAUDI_SUBMIT. The TPC launch path stages its CB with these
     // (device-memory CBs are the only form that works on this driver).
     bool copy_h2d_direct(uint64_t dst_va, const void * src, size_t size);
+    bool copy_h2d_direct_chunked(uint64_t dst_va, const void * src, size_t size);
+    // the one persistent CB every small copy shares; grows on demand, returns a
+    // buffer with device_va == 0 on failure
+    cb_buffer & copy_cb_for(size_t bytes);
     bool copy_d2h_direct(void * dst, uint64_t src_va, size_t size);
 
     static constexpr uint64_t default_timeout_us = 5ull * 1000 * 1000;

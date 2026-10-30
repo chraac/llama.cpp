@@ -376,6 +376,17 @@ bool hlthunk_session::wait(uint64_t seq, uint64_t timeout_us, uint32_t * status)
     return st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
 }
 
+hlthunk_session::cb_buffer & hlthunk_session::copy_cb_for(size_t bytes) {
+    if (!copy_cb_ready_ || copy_cb_.capacity < bytes) {
+        free_cb(copy_cb_);
+        copy_cb_ready_ = alloc_cb(copy_cb_, bytes);
+        if (!copy_cb_ready_) {
+            copy_cb_ = cb_buffer{};
+        }
+    }
+    return copy_cb_;
+}
+
 bool hlthunk_session::lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t size) {
     if (!ok() || size == 0) {
         return false;
@@ -391,16 +402,13 @@ bool hlthunk_session::lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t si
 
     // one CB for every copy: a per-copy lifetime costs a ~194 us MMU teardown
     // on the free, and the tensor paths make tens of copies per decode pass
-    if (!copy_cb_ready_ || copy_cb_.capacity < b.bytes().size()) {
-        free_cb(copy_cb_);
-        copy_cb_ready_ = alloc_cb(copy_cb_, b.bytes().size());
-        if (!copy_cb_ready_) {
-            return false;
-        }
+    cb_buffer & cb = copy_cb_for(b.bytes().size());
+    if (cb.device_va == 0) {
+        return false;
     }
-    memcpy(copy_cb_.host, b.bytes().data(), b.bytes().size());
+    memcpy(cb.host, b.bytes().data(), b.bytes().size());
 
-    const uint64_t seq = submit(copy_cb_, (uint32_t) b.bytes().size(), copy_qid_);
+    const uint64_t seq = submit(cb, (uint32_t) b.bytes().size(), copy_qid_);
     uint32_t       cst = 0;
     const bool     okw = wait(seq, default_timeout_us, &cst);
     if (!okw || cst != GAUDI_HL_WAIT_CS_STATUS_COMPLETED) {
@@ -443,8 +451,10 @@ static bool lin_dma_once(int fd, hlthunk_session & s, uint64_t src_va, uint64_t 
     b.lin_dma(src_va, dst_va, size, cb::barrier::none);
     b.align_to(64);
 
-    hlthunk_session::cb_buffer scratch;
-    if (!s.alloc_cb(scratch, b.bytes().size())) {
+    // the persistent copy CB: a per-call lifetime costs a ~200 us unmap on the
+    // free, and these run once per chunk of every set_tensor/get_tensor
+    hlthunk_session::cb_buffer & scratch = s.copy_cb_for(b.bytes().size());
+    if (scratch.device_va == 0) {
         return false;
     }
     memcpy(scratch.host, b.bytes().data(), b.bytes().size());
@@ -469,8 +479,7 @@ static bool lin_dma_once(int fd, hlthunk_session & s, uint64_t src_va, uint64_t 
         ok = hlthunk_wait_for_cs(fd, out.seq, hlthunk_session::default_timeout_us, &st) == 0 &&
              st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
     }
-    s.free_cb(scratch);
-    return ok;
+    return ok;   // the CB stays mapped for the next copy
 }
 
 // large userptr mappings are not reliable in one shot (the 24-partition
@@ -552,31 +561,59 @@ bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t 
     if (!ok() || size == 0) {
         return false;
     }
-    // one-shot form: the source is mapped only for the copy, and every map is
-    // paired with a ~190 us unmap (h4-oracle-notes §9) — the launch path uses
-    // the persistent staging_buffer instead; this stays for set_tensor uploads,
-    // where one round trip is noise against the bytes moved
-    bool             ok     = true;
+    // Map the whole range ONCE and split only the DMA: a single large LIN_DMA
+    // does not retire (h4-notes §9), but the mapping has no such limit -- the
+    // persistent staging image maps 192 KiB the same way. Mapping per 64 KiB
+    // chunk instead cost a ~190 us unmap per chunk, and a decode pass makes ~78
+    // of them (§25.6). If a large map is refused, fall back to per-chunk.
+    uint64_t sva = 0;
+    {
+        scoped_timing t(timing::get().host_map);
+        sva = hlthunk_host_memory_map(fd_, const_cast<void *>(src), 0, size);
+    }
+    if (sva == 0) {
+        return copy_h2d_direct_chunked(dst_va, src, size);
+    }
+    bool ok = true;
     for (size_t off = 0; off < size && ok; off += kCopyChunk) {
-        const size_t   n   = std::min(kCopyChunk, size - off);
-        uint64_t       sva = 0;
+        const size_t n = std::min(kCopyChunk, size - off);
+        ok             = lin_dma_once(fd_, *this, sva + off, dst_va + off, (uint32_t) n);
+        if (!ok) {
+            fprintf(stderr, "ggml-gaudi: copy_h2d_direct: LIN_DMA failed (%zu B at +%zu -> 0x%llx)\n", n,
+                    off, (unsigned long long) (dst_va + off));
+        }
+    }
+    {
+        scoped_timing t(timing::get().unmap_copy);
+        hlthunk_memory_unmap(fd_, sva);
+    }
+    return ok;
+}
+
+// Fallback for a host range the driver refuses to map in one shot: the old
+// per-chunk map/DMA/unmap (one ~190 us unmap per chunk -- avoid in steady state).
+bool hlthunk_session::copy_h2d_direct_chunked(uint64_t dst_va, const void * src, size_t size) {
+    bool ok = true;
+    for (size_t off = 0; off < size && ok; off += kCopyChunk) {
+        const size_t n     = std::min(kCopyChunk, size - off);
+        uint64_t     chunk = 0;
         {
             scoped_timing t(timing::get().host_map);
-            sva = hlthunk_host_memory_map(fd_, const_cast<char *>((const char *) src + off), 0, n);
+            chunk = hlthunk_host_memory_map(fd_, const_cast<char *>((const char *) src + off), 0, n);
         }
-        if (sva == 0) {
+        if (chunk == 0) {
             fprintf(stderr, "ggml-gaudi: copy_h2d_direct: host map failed (%zu B at +%zu, ptr %p)\n", n,
                     off, src);
             return false;
         }
-        ok = lin_dma_once(fd_, *this, sva, dst_va + off, (uint32_t) n);
+        ok = lin_dma_once(fd_, *this, chunk, dst_va + off, (uint32_t) n);
         if (!ok) {
             fprintf(stderr, "ggml-gaudi: copy_h2d_direct: LIN_DMA failed (%zu B at +%zu -> 0x%llx)\n", n,
                     off, (unsigned long long) (dst_va + off));
         }
         {
             scoped_timing t(timing::get().unmap_copy);
-            hlthunk_memory_unmap(fd_, sva);
+            hlthunk_memory_unmap(fd_, chunk);
         }
     }
     return ok;
