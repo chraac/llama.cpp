@@ -193,6 +193,9 @@ uint64_t hlthunk_session::submit_legacy(const cb_buffer & cb, uint32_t payload_b
 
 uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t qid) {
     if (!ok() || cb_va == 0 || cb_size == 0) {
+        fprintf(stderr, "ggml-gaudi: submit_at refused before the ioctl: ok=%d fd=%d cb=0x%llx "
+                        "size=%u qid=%u\n",
+                (int) ok(), fd_, (unsigned long long) cb_va, cb_size, qid);
         return 0;
     }
     if (const char * t = getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
@@ -217,8 +220,14 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
     {
         scoped_timing t(timing::get().submit);
         if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+            fprintf(stderr, "ggml-gaudi: submit_at: ioctl failed (cb 0x%llx size %u qid %u): %s\n",
+                    (unsigned long long) cb_va, cb_size, qid, strerror(errno));
             return 0;
         }
+    }
+    if (out.seq == 0) {
+        fprintf(stderr, "ggml-gaudi: submit_at: ioctl ok but seq 0 (cb 0x%llx size %u qid %u)\n",
+                (unsigned long long) cb_va, cb_size, qid);
     }
     return out.seq;
 }
@@ -535,6 +544,12 @@ void hlthunk_session::staging_free(staging_buffer & s) {
 bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t size) {
     if (!ok() || s.host == nullptr || s.host_va == 0 || dst_va == 0 || size == 0 ||
         size > s.capacity) {
+        // Name the failing precondition: a bare "staging failed" at the launch
+        // site sent the 2026-10-30 hunt down three wrong paths.
+        fprintf(stderr, "ggml-gaudi: staging_upload refused: ok=%d host=%p host_va=0x%llx dst=0x%llx "
+                       "size=%zu capacity=%zu\n",
+                       (int) ok(), s.host, (unsigned long long) s.host_va,
+                       (unsigned long long) dst_va, size, s.capacity);
         return false;
     }
 
@@ -546,15 +561,23 @@ bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t
     b.align_to(64);
     const uint32_t cb_size = (uint32_t) b.bytes().size();
     if (cb_size > s.cb.capacity) {
+        fprintf(stderr, "ggml-gaudi: staging_upload CB too small: %u > %u\n", cb_size, s.cb.capacity);
         return false;
     }
     memcpy(s.cb.host, b.bytes().data(), cb_size);
 
     const uint64_t seq = submit_at(s.cb.device_va, cb_size, copy_qid());
     if (seq == 0) {
+        fprintf(stderr, "ggml-gaudi: staging_upload submit rejected (%zu B, cb %u B, cb_va=0x%llx)\n",
+                size, cb_size, (unsigned long long) s.cb.device_va);
         return false;
     }
-    return wait(seq, default_timeout_us);
+    if (!wait(seq, default_timeout_us)) {
+        fprintf(stderr, "ggml-gaudi: staging_upload wait failed (seq %llu, %zu B, cb %u B)\n",
+                       (unsigned long long) seq, size, cb_size);
+        return false;
+    }
+    return true;
 }
 
 bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t size) {

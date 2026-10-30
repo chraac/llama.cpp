@@ -740,7 +740,10 @@ class hlthunk_launcher final : public launcher {
                                     : session_->copy_h2d_direct(sram_base, stage_image,
                                                                 (size_t) parts * 0x2000);
             if (!staged) {
-                GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed (%u parts)\n", d.kernel_name, parts);
+                GGML_LOG_ERROR("ggml-gaudi: %s: CB staging failed (%u parts, %u sram parts, "
+                               "persistent=%d, sram_base=0x%llx, ring slot %u)\n",
+                               d.kernel_name, parts, sram_parts_, (int) staging_ready_,
+                               (unsigned long long) sram_base, ring_slot);
                 return -1;
             }
         }
