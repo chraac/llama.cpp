@@ -237,7 +237,26 @@ class hlthunk_launcher final : public launcher {
         // (h4-notes §7). GGML_GAUDI_SO_PER_PART=0 restores the shared address
         // for A/B on the card; GGML_GAUDI_SO_FIXED=<hex> pins one address for
         // probing and overrides both.
-        desc.so.message       = 0x80000001u;
+        // The descriptor's SO write is NOT this launcher's completion signal:
+        // every wait here is a CS wait (per-op) or a memory word (batch), so
+        // the SO object only has to be a valid address. It must not
+        // ACCUMULATE either. The word written into reg_sob_obj is
+        // `val:15 | long@24 | inc@31`; 0x80000001 ("add 1") grows the object
+        // by one per partition per launch, and an SO value is 15 bits
+        // (0x7FFF). Per-op mode reuses slots 0..5 on every launch, so the
+        // object saturates after 32,768 launches — measured 2026-10-30: the
+        // device death lands exactly on launch 32,768, and with
+        // GGML_GAUDI_SO_PER_PART=0 (six partitions sharing one slot) it
+        // lands at 1/6 the launches. The SM then reports
+        // `SM1_AXI_ERROR_RESPONSE: calculated SO value overflow/underflow`
+        // and RESETS the device; the next submit returns EBUSY, which is
+        // what BATCH=0 was dying of. Writing 0 is idempotent under either
+        // update semantic (set-to-0 or add-0), so the value can never grow.
+        //
+        // The QMAN-side `msg_short_sob(.., set)` prefix that used to "reset"
+        // the object did nothing (mode 0 is not set; measured by the same
+        // experiment), so it is gone rather than kept as a false comfort.
+        desc.so.message       = 0u;
         desc.so.addr          = gaudi_so_addr(0, 0);  // default: dcore0 slot 0; per-part below
         desc.k.kernel_base_lo = (uint32_t) (kernel->device_addr & 0xFFFFFFFFu);
         desc.k.kernel_base_hi = (uint32_t) (kernel->device_addr >> 32);
@@ -504,22 +523,12 @@ class hlthunk_launcher final : public launcher {
             so_fixed = strtoull(v, nullptr, 0) & 0xFFFFFFFFu;
         }
 
-        // N1: one SOB slot per partition within its dcore group. The knob is
-        // the A/B probe on the card: =0 reproduces the old shared-address form
-        // (and the perf-suite reset).
+        // N1: one SOB slot per partition within its dcore group. The address
+        // only has to be valid now that the descriptor writes 0 (see
+        // desc.so.message above), but keeping the slots distinct costs
+        // nothing and keeps GGML_GAUDI_SO_FIXED/SO_PER_PART meaningful probes.
         const bool so_per_part = [] {
             const char * v = getenv("GGML_GAUDI_SO_PER_PART");
-            return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
-        }();
-        // N1 (b): reset the SOB to 0 from the QMAN that owns the launch queue,
-        // inside the launch CB itself. The QMAN is on the SOB's own dcore by
-        // construction, and packet order puts the reset before the TPC can
-        // increment it, so the value only ever goes 0 -> 1 and sustained
-        // launches cannot wrap it (h4-notes §13). Same packet form as the
-        // completion DB's reset (gaudi-completion.cpp). Default on;
-        // GGML_GAUDI_SO_SET=0 turns it off for A/B.
-        const bool so_set = [] {
-            const char * v = getenv("GGML_GAUDI_SO_SET");
             return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
         }();
         uint32_t so_slot[4] = { 0, 0, 0, 0 };
@@ -648,10 +657,9 @@ class hlthunk_launcher final : public launcher {
                     }
                 }
                 cb::builder prog;
-                if (so_set) {
-                    prog.msg_short_sob((uint16_t) (pd.so.addr & 0xFFFFu), 0, cb::sob_op::set,
-                                       cb::barrier::none);
-                }
+                // (no SOB reset packet here: the descriptor writes 0, so the
+                // object is never incremented and needs no per-launch reset —
+                // see desc.so.message. The old msg_short "set" was a no-op.)
                 // diagnostic: a QMAN delay on this queue before the op runs.
                 // MEASURED DEAD END (2026-10-28): the packet is emitted but the
                 // pass time does not move (prompt t/s unchanged at 20k and 200k
@@ -1181,7 +1189,7 @@ class hlthunk_launcher final : public launcher {
         tpc::desc sd   = {};
         sd.tensors[0]  = tpc::make_tensor_1d(word_va, 1, 4);
         sd.tensors[1]  = tpc::make_tensor_1d(one_va_, 1, 4);  // unused, keeps the shape
-        sd.so.message  = 0x80000001u;
+        sd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
         if (!next_so_slot(dcore, sslot)) {
             return false;
@@ -1192,7 +1200,6 @@ class hlthunk_launcher final : public launcher {
         sd.k.tid[0][1]      = 1;
         sd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
-        b.msg_short_sob((uint16_t) (sd.so.addr & 0xFFFFu), 0, cb::sob_op::set, cb::barrier::none);
         tpc::build_program(b, sd, signal_kernel_->device_addr, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
@@ -1218,7 +1225,7 @@ class hlthunk_launcher final : public launcher {
         tpc::desc wd   = {};
         wd.tensors[0]  = tpc::make_tensor_1d(mail_va_, words, 4);
         wd.tensors[1]  = tpc::make_tensor_1d(idx_va, (uint32_t) widx.size(), 4);
-        wd.so.message  = 0x80000001u;
+        wd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
         if (!next_so_slot(dcore, sslot)) {
             return false;
@@ -1229,7 +1236,6 @@ class hlthunk_launcher final : public launcher {
         wd.k.tid[0][1]      = 1;
         wd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
-        b.msg_short_sob((uint16_t) (wd.so.addr & 0xFFFFu), 0, cb::sob_op::set, cb::barrier::none);
         tpc::build_program(b, wd, wait_idx_kernel_->device_addr, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
@@ -1252,7 +1258,7 @@ class hlthunk_launcher final : public launcher {
         tpc::desc wd   = {};
         wd.tensors[0]  = tpc::make_tensor_1d(rec.slots, rec.parts, 4);
         wd.tensors[1]  = tpc::make_tensor_1d(one_va_, 1, 4);
-        wd.so.message  = 0x80000001u;
+        wd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
         if (!next_so_slot(dcore, sslot)) {
             return false;
@@ -1263,7 +1269,6 @@ class hlthunk_launcher final : public launcher {
         wd.k.tid[0][1]      = 1;
         wd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
-        b.msg_short_sob((uint16_t) (wd.so.addr & 0xFFFFu), 0, cb::sob_op::set, cb::barrier::none);
         tpc::build_program(b, wd, wait_kernel_->device_addr, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {

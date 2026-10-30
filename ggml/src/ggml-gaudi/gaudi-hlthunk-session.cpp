@@ -561,7 +561,7 @@ bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t
     b.align_to(64);
     const uint32_t cb_size = (uint32_t) b.bytes().size();
     if (cb_size > s.cb.capacity) {
-        fprintf(stderr, "ggml-gaudi: staging_upload CB too small: %u > %u\n", cb_size, s.cb.capacity);
+        fprintf(stderr, "ggml-gaudi: staging_upload CB too small: %u > %zu\n", cb_size, s.cb.capacity);
         return false;
     }
     memcpy(s.cb.host, b.bytes().data(), cb_size);

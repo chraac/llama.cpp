@@ -259,14 +259,17 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchUsesOneCbPerTpc) {
     unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
-// N1 (b): every partition CB starts with an SO set to 0 before the TPC
-// descriptor, so the completion value only ever goes 0 -> 1 and sustained
-// launches cannot wrap it (h4-notes §13). Default on; GGML_GAUDI_SO_SET=0
-// restores the pre-N1 form. The journal sees exactly one MSG_SHORT per launch
-// CB with the knob on, none with it off.
-TEST_F(HlthunkLauncherTest, SoSetPacketPerPartitionByDefault) {
+// A launch CB must carry NO sync-object update at all. The descriptor's SO
+// word is a 15-bit counter; the old "+1" form (0x80000001) grew the object by
+// one per partition per launch, and per-op mode reuses slots 0..5, so at
+// 32,768 launches the SM raised "calculated SO value overflow/underflow" and
+// reset the device (measured 2026-10-30; BATCH=0 died of it). The launcher
+// waits on CS seqs and memory words, never on the SO, so the descriptor now
+// writes 0 and the per-CB "reset" packet — which never reset anything
+// (msg_short mode 0 is not "set") — is gone. Nothing in a launch CB may write
+// a sync object, or the counter comes back.
+TEST_F(HlthunkLauncherTest, LaunchCbWritesNoSyncObject) {
     setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
-    unsetenv("GGML_GAUDI_SO_SET");
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
 
@@ -293,14 +296,8 @@ TEST_F(HlthunkLauncherTest, SoSetPacketPerPartitionByDefault) {
     };
 
     ASSERT_EQ(l->launch(d), 0);
-    EXPECT_EQ(launch_msg_short(), 2u) << "one SO-set per partition CB by default";
+    EXPECT_EQ(launch_msg_short(), 0u) << "a partition CB must not update an SOB";
 
-    journal.reset();
-    setenv("GGML_GAUDI_SO_SET", "0", 1);
-    ASSERT_EQ(l->launch(d), 0);
-    EXPECT_EQ(launch_msg_short(), 0u) << "=0 restores the pre-N1 form";
-
-    unsetenv("GGML_GAUDI_SO_SET");
     unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
