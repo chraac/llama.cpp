@@ -122,6 +122,11 @@ class HlthunkLauncherTest : public ::testing::Test {
         // pass is the launcher's default since 2026-10-28 and defers the submit
         // to synchronize(), so opt out explicitly here.
         setenv("GGML_GAUDI_BATCH", "0", 1);
+        // ... and they pin the partition *mechanism*, so the S13 chunk diet
+        // (which scales the partition count down for elementwise kernels) is
+        // off here: the policy is measured on the card, its mechanics are what
+        // these cases assert.
+        setenv("GGML_GAUDI_MIN_ITEMS_PER_PART", "0", 1);
         ASSERT_TRUE(gaudi_hlthunk_load());
 
         if (!journal.count) {

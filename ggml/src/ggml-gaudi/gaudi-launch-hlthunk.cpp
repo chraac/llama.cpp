@@ -147,6 +147,12 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = getenv("GGML_GAUDI_BATCH_OP_DELAY"); v != nullptr && v[0] != '\0') {
             batch_op_delay_ = (uint32_t) strtoul(v, nullptr, 0);
         }
+        // S13 chunk diet: work items a partition must have before an elementwise
+        // (non-GEMV) decode launch is allowed to take that partition; the cap
+        // never drops below 4 partitions. 0 disables the diet outright.
+        if (const char * v = getenv("GGML_GAUDI_MIN_ITEMS_PER_PART"); v != nullptr && v[0] != '\0') {
+            min_items_per_part_ = (uint32_t) strtoul(v, nullptr, 0);
+        }
         if (batch_) {
             GGML_LOG_INFO("ggml-gaudi: batch: flush_each %d op_delay %u cycles\n",
                           (int) batch_flush_each_, batch_op_delay_);
@@ -181,6 +187,10 @@ class hlthunk_launcher final : public launcher {
         }
         if (owns_fd_ && fd_ >= 0) {
             hlthunk_close(fd_);
+        }
+        if (img_hash_f_ != nullptr) {
+            fclose(img_hash_f_);
+            img_hash_f_ = nullptr;
         }
     }
 
@@ -330,6 +340,33 @@ class hlthunk_launcher final : public launcher {
         }
         if (parts == 0) {
             parts = 1;
+        }
+        // S13 chunk diet: every partition costs a CB (a 0x5DC descriptor plus
+        // packets, ~1.7 KiB) and a chunk in the pass image, and the 27B stages
+        // ~132 KiB per pass over ~80 of them. An elementwise op whose items
+        // divide badly pays that for nothing.
+        //
+        // The rule is "at least GGML_GAUDI_MIN_ITEMS_PER_PART (default 8) work
+        // items per partition" (qwen35-27B and Llama-1B, decode, measured):
+        //   * 27B, min 16: tg8 5.61 -> 5.99 (+6.8 %), pp8 23.19 -> 22.39;
+        //   * 27B, min 8:  tg8 5.75 (+2.5 %), pp8 23.04 (neutral);
+        //   * 1B,  min 16: tg16 47.31 -> 41.08 (-13 %) — its 2048-wide
+        //     activations are 32 items, so the cap left 2 partitions and each
+        //     op's device time grew ~5x;
+        //   * 1B,  min 8:  tg16 47.31 -> 48.09 (+1.6 %).
+        // 8 is the default because it is the only value that helps both (16 is
+        // still there for big-tensor models). A floor of 4 partitions was
+        // tried and is worse: it costs the 1B 1.3 %.
+        //
+        // Decode only: prefill wants every TPC (S7/S22.7 — 24 parts is 2.1x on
+        // pp32) and measured -13 % there. GEMV is exempt on purpose: its items
+        // are long dependent streams and the item-count curve (K22: 16 items
+        // 311 GB/s, 64 -> 467, 256 -> 576) is exactly why a wide fan-out pays.
+        if (min_items_per_part_ > 1 && cols <= 1 && strncmp(d.kernel_name, "ggml_gemv", 9) != 0) {
+            const uint32_t fit = items / min_items_per_part_;
+            if (fit < parts) {
+                parts = fit > 0 ? fit : 1;
+            }
         }
         const uint32_t rows_per = (items + parts - 1) / parts;
 
@@ -1338,6 +1375,59 @@ class hlthunk_launcher final : public launcher {
         if (batch_chunks_.empty()) {
             return 0;
         }
+        // S13 probe: hash the staged pass image so the same pass in two
+        // consecutive tokens can be compared byte for byte. The whole S13
+        // premise ("decode re-runs the same graph, so the image repeats and
+        // the staging DMA is pure waste") is exactly this question, and the
+        // launcher cannot answer it from the outside — the image is rebuilt
+        // from descriptors whose addresses only exist here.
+        // GGML_GAUDI_IMG_HASH=<path> appends "pass,bytes,hash" per flush.
+        if (const char * hpath = getenv("GGML_GAUDI_IMG_HASH"); hpath != nullptr && hpath[0] != '\0') {
+            if (img_hash_f_ == nullptr) {
+                img_hash_f_ = fopen(hpath, "w");
+            }
+            if (img_hash_f_ != nullptr) {
+                const uint8_t * p = static_cast<const uint8_t *>(batch_stage_.host);
+                uint64_t        h = 1469598103934665603ull;  // FNV-1a, 8 bytes at a time
+                uint32_t        i = 0;
+                const uint32_t  n = batch_sram_used_ & ~7u;
+                for (; i < n; i += 8) {
+                    uint64_t w = 0;
+                    memcpy(&w, p + i, 8);
+                    h = (h ^ w) * 1099511628211ull;
+                }
+                for (; i < batch_sram_used_; i++) {
+                    h = (h ^ p[i]) * 1099511628211ull;
+                }
+                fprintf(img_hash_f_, "%llu,%u,%llu\n", (unsigned long long) img_hash_passes_,
+                        batch_sram_used_, (unsigned long long) h);
+                fflush(img_hash_f_);
+                // optional: dump the raw image for a pass range so two passes
+                // a period apart can be diffed byte by byte. This is what says
+                // *which* descriptor fields move in decode (SO slot, mailbox
+                // ring position, tensor addresses), i.e. what S13 has to make
+                // static before any of it can be cached.
+                const char * dr = getenv("GGML_GAUDI_IMG_DUMP");
+                const char * rr = getenv("GGML_GAUDI_IMG_DUMP_RANGE");
+                if (dr != nullptr && dr[0] != '\0') {
+                    unsigned long lo = 0, hi = 0;
+                    if (rr == nullptr || sscanf(rr, "%lu:%lu", &lo, &hi) != 2) {
+                        lo = 0;
+                        hi = ~0ul;
+                    }
+                    if (img_hash_passes_ >= lo && img_hash_passes_ < hi) {
+                        char path[512];
+                        snprintf(path, sizeof(path), "%s/img_%llu.bin", dr,
+                                 (unsigned long long) img_hash_passes_);
+                        if (FILE * df = fopen(path, "wb")) {
+                            fwrite(p, 1, batch_sram_used_, df);
+                            fclose(df);
+                        }
+                    }
+                }
+                img_hash_passes_++;
+            }
+        }
         // profile: constructor at submit, destructor after the wait, so this
         // row is the pass's device time; the nested stage span is its upload.
         GGML_GAUDI_PROF_SPAN(prof_pass, "pass", "batch", batch_ops_,
@@ -1531,6 +1621,13 @@ class hlthunk_launcher final : public launcher {
     hlthunk_session::staging_buffer stage_buf_;      // persistent launch staging image
     bool                           staging_ready_ = false;
     size_t                         launches_   = 0;
+    FILE *                         img_hash_f_ = nullptr;   // S13 probe (GGML_GAUDI_IMG_HASH)
+    uint64_t                       img_hash_passes_ = 0;
+    // S13 chunk diet: minimum work items per partition for non-GEMV decode
+    // launches (GGML_GAUDI_MIN_ITEMS_PER_PART, 0 disables). 8 is the value that
+    // improves BOTH card models; 16 buys the 27B another 4 % but costs the 1B
+    // 1.4 % (below its acceptance gate) — see h9 §10.
+    uint32_t                       min_items_per_part_ = 8;
     // S8/S11-lite pipeline: one SRAM launch image per in-flight launch, oldest
     // CS waited before its slot is reused; synchronize() drains the rest.
     bool                 pipeline_       = false;
