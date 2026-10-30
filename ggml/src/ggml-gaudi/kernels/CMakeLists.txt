@@ -286,6 +286,35 @@ add_custom_target(gemv_q4_0_lanes_tok_zw4-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.tpcasm)
 
+# K27 latency probes on the shipped Q4_0 decode kernel: SW_PD (prefetch disable)
+# as a hardware-prefetcher diagnostic, and an explicit 4-block-ahead SW_L2
+# prefetch. A/B with GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_{pdpd,pf4}.
+foreach(v pdpd pf4)
+    if(v STREQUAL "pdpd")
+        set(K27_DEFS -DUSE_SW_PD)
+    else()
+        set(K27_DEFS -DPF_DIST=4)
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_${v}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 ${K27_DEFS}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_k27probe_gaudi2.c
+                -o ./gemv_q4_0_${v}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_k27probe_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_${v}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./gemv_q4_0_${v}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_${v}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_${v}_gaudi2.o
+        VERBATIM)
+    add_custom_target(gemv_q4_0_${v}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_${v}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_${v}_gaudi2.tpcasm)
+endforeach()
+
 # K22 probe: split-K variants (one ELF per slice count), rung-only
 foreach(s 2 4 8 16)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_splitk${s}_gaudi2.o
