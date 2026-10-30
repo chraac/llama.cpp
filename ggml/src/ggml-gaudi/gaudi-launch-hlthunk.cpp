@@ -570,9 +570,21 @@ class hlthunk_launcher final : public launcher {
                 // from one per-pass counter (one slot per chunk); the value only
                 // ever goes 0 -> 1 because every chunk resets its own slot first.
                 const uint32_t dslot = dcore < 4 ? dcore : 0;
-                const uint32_t slot  = so_per_part
-                                           ? (batch_ ? batch_so_next_[dslot]++ : so_slot[dslot]++)
-                                           : 0;
+                uint32_t       slot  = 0;
+                if (so_per_part) {
+                    if (batch_) {
+                        if (!next_so_slot(dcore, slot)) {
+                            return -1;
+                        }
+                    } else {
+                        slot = so_slot[dslot]++;
+                        if (slot >= so_slots_max) {
+                            GGML_LOG_ERROR("ggml-gaudi: SO slot %u on dcore %u is past the %u-slot "
+                                           "budget; refusing the launch\n", slot, dslot, so_slots_max);
+                            return -1;
+                        }
+                    }
+                }
                 pd.so.addr           = so_fixed != 0 ? (uint32_t) so_fixed : gaudi_so_addr(dcore, slot);
                 // in-kernel ordering: mailbox (indexed by the op), its dep word
                 // indices, and this partition's own publish word
@@ -949,6 +961,29 @@ class hlthunk_launcher final : public launcher {
     }
     uint32_t                            batch_so_next_[4] = { 0, 0, 0, 0 };  // per-pass SO slots
 
+    // The SM's SO object pool holds 437 objects on this part, and a slot index
+    // past it trips its overflow/underflow check, which RESETS the device
+    // (`SM1_AXI_ERROR_RESPONSE ... SOB ID 0x1B6`, 2026-10-30). A pass is capped
+    // at batch_max_chunks = 256, so the per-pass counters cannot reach 437 by
+    // themselves -- if one ever does, something else is drawing from the same
+    // pool and we want its name instead of a reset. Budget below the pool size
+    // and refuse the launch rather than corrupt the pool.
+    static constexpr uint32_t so_slots_max = 384;
+    // Returns the next SO slot for this dcore. False means "budget exceeded":
+    // the caller must abandon the launch (a bad address would reset the card).
+    bool next_so_slot(uint32_t dcore, uint32_t & slot) {
+        uint32_t & counter = batch_so_next_[dcore < 4 ? dcore : 0];
+        slot = counter++;
+        if (slot >= so_slots_max) {
+            GGML_LOG_ERROR("ggml-gaudi: SO slot %u on dcore %u is past the %u-slot budget; "
+                           "refusing the launch instead of corrupting the SM's SO pool\n",
+                           slot, dcore < 4 ? dcore : 0, so_slots_max);
+            return false;
+        }
+        return true;
+    }
+
+
     // 8 MiB of CB image fits ~1000 chunks; 512 ops/pass is a soft cap (a pass
     // that overflows flushes mid-graph, which is still correct).
     static constexpr uint32_t batch_sram_max   = 8u << 20;
@@ -1144,7 +1179,11 @@ class hlthunk_launcher final : public launcher {
         sd.tensors[0]  = tpc::make_tensor_1d(word_va, 1, 4);
         sd.tensors[1]  = tpc::make_tensor_1d(one_va_, 1, 4);  // unused, keeps the shape
         sd.so.message  = 0x80000001u;
-        sd.so.addr     = gaudi_so_addr(dcore, batch_so_next_[dcore < 4 ? dcore : 0]++);
+        uint32_t sslot = 0;
+        if (!next_so_slot(dcore, sslot)) {
+            return false;
+        }
+        sd.so.addr     = gaudi_so_addr(dcore, sslot);
         sd.k.kernel_base_lo = (uint32_t) (signal_kernel_->device_addr & 0xFFFFFFFFu);
         sd.k.kernel_base_hi = (uint32_t) (signal_kernel_->device_addr >> 32);
         sd.k.tid[0][1]      = 1;
@@ -1177,7 +1216,11 @@ class hlthunk_launcher final : public launcher {
         wd.tensors[0]  = tpc::make_tensor_1d(mail_va_, words, 4);
         wd.tensors[1]  = tpc::make_tensor_1d(idx_va, (uint32_t) widx.size(), 4);
         wd.so.message  = 0x80000001u;
-        wd.so.addr     = gaudi_so_addr(dcore, batch_so_next_[dcore < 4 ? dcore : 0]++);
+        uint32_t sslot = 0;
+        if (!next_so_slot(dcore, sslot)) {
+            return false;
+        }
+        wd.so.addr     = gaudi_so_addr(dcore, sslot);
         wd.k.kernel_base_lo = (uint32_t) (wait_idx_kernel_->device_addr & 0xFFFFFFFFu);
         wd.k.kernel_base_hi = (uint32_t) (wait_idx_kernel_->device_addr >> 32);
         wd.k.tid[0][1]      = 1;
@@ -1207,7 +1250,11 @@ class hlthunk_launcher final : public launcher {
         wd.tensors[0]  = tpc::make_tensor_1d(rec.slots, rec.parts, 4);
         wd.tensors[1]  = tpc::make_tensor_1d(one_va_, 1, 4);
         wd.so.message  = 0x80000001u;
-        wd.so.addr     = gaudi_so_addr(dcore, batch_so_next_[dcore < 4 ? dcore : 0]++);
+        uint32_t sslot = 0;
+        if (!next_so_slot(dcore, sslot)) {
+            return false;
+        }
+        wd.so.addr     = gaudi_so_addr(dcore, sslot);
         wd.k.kernel_base_lo = (uint32_t) (wait_kernel_->device_addr & 0xFFFFFFFFu);
         wd.k.kernel_base_hi = (uint32_t) (wait_kernel_->device_addr >> 32);
         wd.k.tid[0][1]      = 1;
