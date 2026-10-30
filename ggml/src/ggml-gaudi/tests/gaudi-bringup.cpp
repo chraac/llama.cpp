@@ -3094,6 +3094,8 @@ int rung_q8_ab() {
 //   GAUDI_FA_KV      KV rows      (default 65536)
 //   GAUDI_FA_NHK     KV heads     (default 8)
 //   GAUDI_FA_GQA     q heads per KV head (default 1)
+//   GAUDI_FA_DK      head dim     (default 64; 128 / 256 exercise the wide
+//                    forms — qwen35's key_length is 256)
 //   GAUDI_FA_VERIFY  1 = compare against the host reference (default: on for
 //                    n_kv <= 16384, off above — the reference is O(n_kv) host
 //                    work per head and a long-axis run only needs "no fault")
@@ -3101,9 +3103,10 @@ int rung_fattn_kv() {
     const uint32_t kv  = gemv_env_u32("GAUDI_FA_KV", 65536);
     const uint32_t nhk = gemv_env_u32("GAUDI_FA_NHK", 8);
     const uint32_t gqa = gemv_env_u32("GAUDI_FA_GQA", 1);
-    const uint32_t dk  = 64;  // the claim admits head_dim 64 only
-    if (kv == 0 || nhk == 0 || gqa == 0 || kv > (1u << 22)) {
-        printf("[FA KV FAIL] bad shape kv=%u nhk=%u gqa=%u\n", kv, nhk, gqa);
+    const uint32_t dk  = gemv_env_u32("GAUDI_FA_DK", 64);
+    if (kv == 0 || nhk == 0 || gqa == 0 || kv > (1u << 22) ||
+        (dk != 64 && dk != 128 && dk != 256)) {
+        printf("[FA KV FAIL] bad shape kv=%u nhk=%u gqa=%u dk=%u\n", kv, nhk, gqa, dk);
         return 1;
     }
     const uint32_t nq     = nhk * gqa;
@@ -3167,8 +3170,13 @@ int rung_fattn_kv() {
         kb[i] = f16(rnd());
         vb[i] = f16(rnd());
     }
+    // GAUDI_FA_SPARSE=S keeps one row in every S unmasked and masks the rest
+    // with -inf — the shape test-backend-ops' `init_tensor_kq_mask_sparse`
+    // creates (kv=4096 with n_kv_max=512 is one row in eight). 0 = dense.
+    const uint32_t sparse = gemv_env_u32("GAUDI_FA_SPARSE", 0);
     for (uint32_t r = 0; r < kv; r++) {
-        mb[r] = f16(0.1f * (float) (r % 5));
+        mb[r] = (sparse != 0 && (r % sparse) != 0) ? f16(-INFINITY)
+                                                   : f16(0.1f * (float) (r % 5));
     }
 
     if (!s.copy_h2d_direct(q_va, q.data(), q_bytes) || !s.copy_h2d_direct(k_va, kb.data(), kv_bytes) ||
@@ -3277,9 +3285,9 @@ int rung_fattn_kv() {
     // 5e-4 is the gate the quantized GEMV kernels use on the same card.
     const bool ok = !verify || nmse < 5e-4;
 
-    printf("[FA KV] kv=%u nhk=%u gqa=%u: %.3f ms (%.1f ns/row/head), verify %s, NMSE %.3e, "
+    printf("[FA KV] kv=%u nhk=%u gqa=%u dk=%u: %.3f ms (%.1f ns/row/head), verify %s, NMSE %.3e, "
            "max abs %.3e (h%u e%u: ref %.6g out %.6g)\n",
-           kv, nhk, gqa, ms, ns_per_row_head, verify ? "on" : "off", nmse, max_abs, max_h, max_e, max_ref, max_out);
+           kv, nhk, gqa, dk, ms, ns_per_row_head, verify ? "on" : "off", nmse, max_abs, max_h, max_e, max_ref, max_out);
     delete l;
     hlthunk_close(fd);
     printf("[FA KV %s]\n", ok ? "PASS" : "FAIL");

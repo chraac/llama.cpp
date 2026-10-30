@@ -1064,7 +1064,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     return false;
                 }
 
-                // element strides; when `swap` the 1/2 axes are exchanged
+                // element strides; when `swap` the 1/2 axes are exchanged.
                 auto view = [fd](const ggml_tensor * t, bool swap) {
                     ggml::gaudi::gaudi_tensor_view out = gaudi_tensor_view(t, fd);
                     const uint32_t es = (uint32_t) ggml_element_size(t);
@@ -1076,6 +1076,19 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     if (swap) {
                         std::swap(out.dims[1], out.dims[2]);
                         std::swap(out.strides[1], out.strides[2]);
+                        // `gaudi_tensor_view` zeroes trailing extent-1 dims, and
+                        // the swap can move such a zero onto an axis the kernel
+                        // reads: a single KV head (nh == 1) presents k as
+                        // {DK, n_kv, 1}, which trims to {DK, n_kv, 0} and swaps
+                        // to {DK, 0, n_kv} — the kernel's NHK came out 0 and it
+                        // divided by it (inf output). A zeroed dim is always an
+                        // extent of 1, so restoring it is exact.
+                        if (out.dims[1] == 0) {
+                            out.dims[1] = 1;
+                        }
+                        if (out.dims[2] == 0) {
+                            out.dims[2] = 1;
+                        }
                     }
                     return out;
                 };

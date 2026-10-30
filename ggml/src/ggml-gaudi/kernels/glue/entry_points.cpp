@@ -791,9 +791,11 @@ tpc_lib_api::GlueCodeReturn instantiate_flash_attn_ext_f32(const tpc_lib_api::Ha
     const uint64_t nq = in_defs->inputTensors[0].geometry.maxSizes[2];
     const uint64_t nkv_heads = in_defs->inputTensors[1].geometry.maxSizes[1];
     const uint64_t n_kv = in_defs->inputTensors[1].geometry.maxSizes[2];
-    if (dk == 0 || dk > 64 || nq == 0 || nkv_heads == 0 || n_kv == 0 ||
+    // the kernel walks the head row in 64-lane chunks: 1, 2 or 4 of them
+    if (dk == 0 || dk % 64 != 0 || dk > 256 || nq == 0 || nkv_heads == 0 || n_kv == 0 ||
         nq % nkv_heads != 0 ||
         in_defs->inputTensors[0].geometry.maxSizes[1] != 1 ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != dk ||
         in_defs->inputTensors[2].geometry.maxSizes[0] != in_defs->outputTensors[0].geometry.maxSizes[0] ||
         in_defs->inputTensors[2].geometry.maxSizes[1] != nkv_heads ||
         in_defs->inputTensors[2].geometry.maxSizes[2] != n_kv ||

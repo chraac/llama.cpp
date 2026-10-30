@@ -1108,11 +1108,12 @@ struct ggml_backend_gaudi_device_impl {
         // P1c: fused decode attention. Claimed for the shape llama's decode
         // graph has once the FA probe keeps the node on this backend: one
         // query token, f16 K/V, f32 q, a mask, no sinks, no ALiBi, no
-        // softcap, head_dim 64. The token axis is whichever of q's dims 1/2 is
-        // degenerate (llama presents {DK, 1, n_head}, test-backend-ops'
-        // permuted case {DK, n_head, 1}); the dispatcher normalizes both to
-        // {DK, n_head, n_tok} and k/v to {DK, n_head_kv, n_kv}, so the kernel
-        // sees one layout and the descriptors keep the element strides.
+        // softcap, head_dim 64 / 128 / 256. The token axis is whichever of q's
+        // dims 1/2 is degenerate (llama presents {DK, 1, n_head},
+        // test-backend-ops' permuted case {DK, n_head, 1}); the dispatcher
+        // normalizes both to {DK, n_head, n_tok} and k/v to
+        // {DK, n_head_kv, n_kv}, so the kernel sees one layout and the
+        // descriptors keep the element strides.
         if (op->op == GGML_OP_FLASH_ATTN_EXT) {
             auto rej = [](int line) {
                 if (env_on("GGML_GAUDI_CLAIM_TRACE")) {
@@ -1162,7 +1163,23 @@ struct ggml_backend_gaudi_device_impl {
             if (n_head <= 1 || n_kv <= 0) {
                 return rej(__LINE__);
             }
-            if (q->ne[0] != 64 || k->ne[0] != 64 || v->ne[0] != 64) {
+            // the kernel walks a head row in 64-lane chunks: 64, 128 or 256
+            // (Llama-3.2-1B 64, Llama-3.x-3B 128, qwen35's key_length 256).
+            // DK must match on q/k/v: the kernel keeps one accumulator width.
+            //
+            // 256 is OPT-IN (`GGML_GAUDI_ATTN_D256=1`) and stays off by default:
+            // the kernel is exact in isolation (the `fattn_kv` rung matches a
+            // double reference at every shape, and the FA-only suite passes),
+            // but after a full MUL_MAT sweep every 256-wide case misses by
+            // ~1 % NMSE — and only the *first* head of each launch. Every other
+            // input is provably identical at that point (same descriptors, same
+            // scale in DRAM, the mock computes the right answer from the same
+            // bytes), so the open question is inside the 4-chunk body/its
+            // register allocation. 128 is green in the unfiltered suite.
+            const int64_t hd = q->ne[0];
+            const bool    hd_ok =
+                hd == 64 || hd == 128 || (hd == 256 && env_on("GGML_GAUDI_ATTN_D256"));
+            if (!hd_ok || k->ne[0] != hd || v->ne[0] != hd) {
                 return rej(__LINE__);
             }
             // k/v present {DK, ?, ?} with the KV-row axis and the KV-head axis
@@ -1242,12 +1259,12 @@ struct ggml_backend_gaudi_device_impl {
             if (max_bias != 0.0f || softcap != 0.0f) {
                 return rej(__LINE__);
             }
-            // the kernel walks each row as one 64-lane vector
+            // the kernel walks each row as hd/64 64-lane vectors
             if (q->nb[0] != ggml_element_size(q) || k->nb[0] != ggml_element_size(k) ||
                 v->nb[0] != ggml_element_size(v) || m->nb[0] != ggml_element_size(m)) {
                 return rej(__LINE__);
             }
-            if (op->ne[0] != 64) {
+            if (op->ne[0] != hd) {
                 return rej(__LINE__);
             }
             // the output's token axis matches q's

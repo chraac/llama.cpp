@@ -22,7 +22,7 @@ using ggml::gaudi::simtest::SimTensor;
 namespace {
 
 struct fa_case {
-    int   dk;        // head dim (<= 64)
+    int   dk;        // head dim (64, 128 or 256)
     int   nhk;       // KV heads
     int   gqa;       // q heads per KV head
     int   nkv;       // KV rows
@@ -129,4 +129,31 @@ TEST(FattnF32Gaudi2, SingleRow) {
 // every row masked: S == 0, the output must be 0 (not NaN)
 TEST(FattnF32Gaudi2, AllMasked) {
     run_fa_case({ 64, 2, 2, 8, 1.0f, 8 });
+}
+
+// head_dim 128 (Llama-3.x-3B class): two 64-lane chunks per row, GQA 4x
+TEST(FattnF32Gaudi2, Gqa128) {
+    run_fa_case({ 128, 4, 4, 96, 0.088f, 16 });
+}
+
+// head_dim 256, odd KV length (qwen35's key_length/value_length 256): four
+// chunks per row and a mask chunk that ends mid-plane
+TEST(FattnF32Gaudi2, Gqa256) {
+    run_fa_case({ 256, 4, 6, 70, 0.0625f, 5 });
+}
+
+// head_dim 256 on a single row
+TEST(FattnF32Gaudi2, SingleRow256) {
+    run_fa_case({ 256, 2, 2, 1, 1.0f, 0 });
+}
+
+// one KV head shared by every q head (test-backend-ops' nh == 1 family: the
+// dispatcher used to trim the head axis away before swapping, so the kernel
+// divided by NHK == 0)
+TEST(FattnF32Gaudi2, SingleKvHead) {
+    run_fa_case({ 64, 1, 8, 70, 0.125f, 5 });
+}
+
+TEST(FattnF32Gaudi2, SingleKvHead256) {
+    run_fa_case({ 256, 1, 8, 70, 0.0625f, 5 });
 }
