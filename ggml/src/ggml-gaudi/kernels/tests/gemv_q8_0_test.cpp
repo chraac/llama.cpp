@@ -10,6 +10,12 @@
 //
 // Scales are exact fp16 values (0.5 / 1.0 / 1.5), so device and reference see
 // identical weights; the only tolerance needed is f32 accumulation over blocks.
+//
+// K25: the same fixture covers gemv_q8_0_lanes_tok4, the token-tiled split-1
+// prefill kernel. Same operands and index space; only the loop nest differs
+// (4 columns share one weight load pair). The cases at nc = 5 and 7 are the
+// point of running it here: they put the last tile in its short form, which is
+// the one part of the kernel the untiled tests cannot exercise.
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +24,7 @@
 
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
@@ -49,7 +56,8 @@ uint64_t pos_of_row(uint64_t loc) {
     return 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
 }
 
-void run_q8_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
+void run_q8_case(uint64_t k, uint64_t n, uint64_t nc = 1,
+                 uint32_t kernel = GGML_GAUDI2_KERNEL_GEMV_Q8_0) {
     ASSERT_EQ(k % 32, 0u);
     const uint64_t nb    = k / 32;
     const uint64_t n_pad = (n + 255) / 256 * 256;
@@ -117,7 +125,7 @@ void run_q8_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
     h.in_defs.outputTensorNr = 1;
     h.load_tensor(&h.in_defs.outputTensors[0], o_t);
 
-    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_GEMV_Q8_0), tpc_lib_api::GLUE_SUCCESS);
+    ASSERT_EQ(h.instantiate(kernel), tpc_lib_api::GLUE_SUCCESS);
 
     std::vector<tpc_tests::TensorDesc2> descs = { xq_t.descriptor(), xd_t.descriptor(), wq_t.descriptor(),
                                                   wd_t.descriptor(), o_t.descriptor() };
@@ -141,6 +149,17 @@ TEST(GemvQ8_0Gaudi2, K96N300Tail) { run_q8_case(96, 300); }
 // K16: batch axis — distinct activation columns, output {N, n}
 TEST(GemvQ8_0Gaudi2, K64N300T3)   { run_q8_case(64, 300, 3); }
 TEST(GemvQ8_0Gaudi2, K96N512T5)   { run_q8_case(96, 512, 5); }
+
+// K25: the token-tiled kernel. It must agree with the untiled one column for
+// column, including the short last tile (nc 5, 7) and the N tail (300).
+TEST(GemvQ8_0Tok4Gaudi2, K32N256T4)  { run_q8_case(32, 256, 4, GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4); }
+TEST(GemvQ8_0Tok4Gaudi2, K64N512T8)  { run_q8_case(64, 512, 8, GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4); }
+TEST(GemvQ8_0Tok4Gaudi2, K64N300T5)  { run_q8_case(64, 300, 5, GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4); }
+TEST(GemvQ8_0Tok4Gaudi2, K96N512T7)  { run_q8_case(96, 512, 7, GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4); }
+TEST(GemvQ8_0Tok4Gaudi2, K96N300T9)  { run_q8_case(96, 300, 9, GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4); }
+// one column is not the shipped dispatch (decode keeps the untiled kernel),
+// but the tile must still be correct at nc=1 so the clamping path is covered
+TEST(GemvQ8_0Tok4Gaudi2, K64N300T1)  { run_q8_case(64, 300, 1, GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4); }
 
 // Lane-map canary: pins the repack permutation against the MAC's own byte ->
 // lane map. With w(row r, k=0) = r % 128, x_q[0] = 1 and every scale 1, the

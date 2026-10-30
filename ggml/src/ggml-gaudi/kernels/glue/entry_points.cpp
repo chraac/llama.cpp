@@ -45,6 +45,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q8_0_lanes_splitk_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk_gaudi2_o_end},
     {_binary___reduce_splitk_gaudi2_o_start, _binary___reduce_splitk_gaudi2_o_end},
     {_binary___unpack_probe_gaudi2_o_start, _binary___unpack_probe_gaudi2_o_end},
+    {_binary___gemv_q8_0_lanes_tok4_gaudi2_o_start, _binary___gemv_q8_0_lanes_tok4_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -71,6 +72,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q8_0_lanes_splitk4",
     "ggml_reduce_splitk",
     "ggml_unpack_probe_gaudi2",
+    "ggml_gemv_q8_0_lanes_tok4",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1052,6 +1054,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_reduce_splitk(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_UNPACK_PROBE:
                     return ggml::gaudi::glue::instantiate_unpack_probe(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4:
+                    // same geometry and operands as the untiled Q8_0 kernel;
+                    // the tile is internal to the kernel's own loop nest
+                    return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ false);
             }
         }
     }

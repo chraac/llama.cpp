@@ -184,6 +184,43 @@ foreach(pair 4_4 1_16 2_4 4_2)
                 ${CMAKE_CURRENT_BINARY_DIR}/${mx_name}_gaudi2.tpcasm)
 endforeach()
 
+# Q8_0 token tiling: the Q4_0 tiled kernel's loop nest with Q8_0's x2-MAC
+# decode. It is the *split-1* prefill kernel, so dispatch selects it only when
+# split-K is off (GGML_GAUDI_SPLITK=0) -- the shipped split-K default, and with
+# it the CPU bit-identity gate, is untouched (h4-notes §25.5). 4x4 is the
+# production point (two payload loads and two broadcasts per column per step
+# mean Q8_0 sits near the register limit at a smaller product than Q4_0); the
+# rest of the grid stays buildable for the card sweep through
+# GGML_GAUDI_Q8_KERNEL=ggml_gemv_q8_0_tok{2,4}_uj{2,4,8}.
+foreach(pair 4_4 4_2 4_8 2_4)
+    string(REPLACE "_" ";" pair_list ${pair})
+    list(GET pair_list 0 k2_tok)
+    list(GET pair_list 1 k2_uj)
+    if(pair STREQUAL "4_4")
+        set(q8_name gemv_q8_0_lanes_tok4)   # production name
+    else()
+        set(q8_name gemv_q8_0_tok${k2_tok}_uj${k2_uj})
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${q8_name}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k2_tok} -DK2_UJ=${k2_uj}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_tok_gaudi2.c
+                -o ./${q8_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_tok_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${q8_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${q8_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${q8_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${q8_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${q8_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${q8_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${q8_name}_gaudi2.tpcasm)
+endforeach()
+
 # K14 upper-bound probe on the unrolled Q4_0 kernel (broadcasts hoisted, so its
 # arithmetic is deliberately wrong). GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_xhoist.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.o
@@ -233,8 +270,10 @@ foreach(s 4)
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.o)
 endforeach()
 
-# sim-harness kernels additionally wrap into an x86 object for the glue .so
-foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 gemv_q4_0_lanes gemv_q8_0_lanes gemv_mxfp4_lanes)
+# sim-harness kernels additionally wrap into an x86 object for the glue .so.
+# The Q8_0 tiled kernel is in here so the simulator can check its column tail
+# (nc not a multiple of 4) -- the card is not the first place it runs.
+foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null

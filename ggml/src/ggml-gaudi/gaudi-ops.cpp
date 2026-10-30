@@ -1211,6 +1211,17 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     const bool   mxk_on = mxk != nullptr && mxk[0] != '\0';
                     const char * q8k = (!q4 && !mx && !use_splitk) ? getenv("GGML_GAUDI_Q8_KERNEL") : nullptr;
                     const bool   q8k_on = q8k != nullptr && q8k[0] != '\0';
+                    // K25: on the split-1 route (i.e. when split-K is off, or
+                    // its scratch is unavailable) prefill tiles 4 columns per
+                    // weight load, exactly like Q4_0/MXFP4. It is *only* the
+                    // split-1 route: split-K stays the shipped prefill default
+                    // because its f32 partial-sum order is what keeps the card
+                    // bit-identical to the CPU (h4-notes §25.5), and tiling a
+                    // path nothing dispatches would just be dead code. Below
+                    // 4 columns the last tile clamps dead lanes onto the last
+                    // real column -- 4x the work for one -- so decode keeps the
+                    // untiled kernel.
+                    const bool   q8_tok = !q4 && !mx && !use_splitk && n_tok >= 4;
 
                     d.kernel_name    = mx ? (mxk_on ? mxk
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
@@ -1219,7 +1230,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                                          : (q4_tok ? "ggml_gemv_q4_0_lanes_tok4"
                                                                    : "ggml_gemv_q4_0_lanes"))
                                                : (use_splitk ? "ggml_gemv_q8_0_lanes_splitk4"
-                                                             : (q8k_on ? q8k : "ggml_gemv_q8_0_lanes")));
+                                                             : (q8k_on ? q8k
+                                                                       : (q8_tok ? "ggml_gemv_q8_0_lanes_tok4"
+                                                                                 : "ggml_gemv_q8_0_lanes"))));
                     d.index_space[0] = nrb * (use_splitk ? split_s : 1u);
                     d.index_space[1] = n_tok;
                     d.tensors[0]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };

@@ -65,7 +65,9 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_REDUCE_SPLITK = 21,
     // probe (not a ggml op): what SW_UNPACK | SW_UNPCK_4_TO_8 does on a load (K17)
     GGML_GAUDI2_KERNEL_UNPACK_PROBE = 22,
-    GGML_GAUDI2_KERNEL_COUNT     = 23,
+    // K25: token-tiled Q8_0 GEMV (split-1 prefill, 4 columns share each load)
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4 = 23,
+    GGML_GAUDI2_KERNEL_COUNT     = 24,
 };
 
 }  // namespace ggml::gaudi::glue
