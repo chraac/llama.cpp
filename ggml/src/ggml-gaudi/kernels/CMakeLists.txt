@@ -23,7 +23,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 # silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
 # loop below.
-foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe pad_probe flash_attn_ext_f32 wait_so wait_idx signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_q8_0_lanes gemv_q4_0_lanes gemv_mxfp4_lanes quantize_q8_1 imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
+foreach(k add_f32 mul_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe x2_zp_probe unpack_probe pad_probe flash_attn_ext_f32 wait_so wait_idx signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_q8_0_lanes gemv_q4_0_lanes gemv_mxfp4_lanes quantize_q8_1 imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
@@ -241,6 +241,50 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.tp
 add_custom_target(gemv_q4_0_xhoist-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.tpcasm)
+
+# Q4_0 zero-point diet: the shipped kernel with `v_i8_mac_x2_zp_b` carrying the
+# Q4_0 zero point instead of two `add.i8` per packed byte. Same repack and same
+# int32 accumulator; GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_zp A/Bs it on the card.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_zp_gaudi2.o
+    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_zp_gaudi2.c
+            -o ./gemv_q4_0_zp_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_zp_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_zp_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_q4_0_zp_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_zp_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_zp_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_q4_0_zp-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_zp_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_zp_gaudi2.tpcasm)
+
+# Q4_0 prefill tile with both 2026-10-30 diets (zero point in the MAC + K21
+# index walk). A/B against the shipped tile with
+# GGML_GAUDI_Q4_TOK_KERNEL=ggml_gemv_q4_0_lanes_tok_zw4.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.o
+    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=4 -DK2_UJ=4
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_lanes_tok_zw_gaudi2.c
+            -o ./gemv_q4_0_lanes_tok_zw4_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_lanes_tok_zw_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_q4_0_lanes_tok_zw4_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_q4_0_lanes_tok_zw4-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.tpcasm)
 
 # K22 probe: split-K variants (one ELF per slice count), rung-only
 foreach(s 2 4 8 16)

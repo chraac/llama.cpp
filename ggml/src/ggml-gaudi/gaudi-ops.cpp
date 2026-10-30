@@ -1203,6 +1203,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // dead columns onto the last real one, so it must not be used
                     // below 4 columns -- decode would do 4x the work for one.
                     const bool   q4_tok = q4 && n_tok >= 4;
+                    // K21/Q4_0 zero-point diet: A/B the tiled prefill kernel
+                    // without touching the shipped default. Only consulted on
+                    // the tiled path (n_tok >= 4); decode uses Q4_KERNEL above.
+                    const char * q4t = q4 ? getenv("GGML_GAUDI_Q4_TOK_KERNEL") : nullptr;
+                    const bool   q4t_on = q4t != nullptr && q4t[0] != '\0';
                     // MXFP4 has the same loop nest, same tiling, same guard
                     const bool   mx_tok = mx && n_tok >= 4;
                     // same seam for Q8_0; not applied to the split-K path, which
@@ -1223,12 +1228,18 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // untiled kernel.
                     const bool   q8_tok = !q4 && !mx && !use_splitk && n_tok >= 4;
 
+                    // 2026-10-30: both Q4_0 defaults are the zero-point + index-walk
+                    // kernels (K26/K21). Decode 266.74 -> 254.83 us (-4.5 %), prefill
+                    // n=512 37.78 -> 35.53 ms (-6.0 %), 296/296, arithmetic exact.
+                    // The pre-diet kernels stay loadable by name for A/B:
+                    // Q4_KERNEL=ggml_gemv_q4_0_lanes, Q4_TOK_KERNEL=ggml_gemv_q4_0_lanes_tok4.
                     d.kernel_name    = mx ? (mxk_on ? mxk
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
                                                              : "ggml_gemv_mxfp4_lanes"))
                                          : (q4 ? (q4k_on ? q4k
-                                                         : (q4_tok ? "ggml_gemv_q4_0_lanes_tok4"
-                                                                   : "ggml_gemv_q4_0_lanes"))
+                                                         : (q4_tok ? (q4t_on ? q4t
+                                                                             : "ggml_gemv_q4_0_lanes_tok_zw4")
+                                                                   : "ggml_gemv_q4_0_zp"))
                                                : (use_splitk ? "ggml_gemv_q8_0_lanes_splitk4"
                                                              : (q8k_on ? q8k
                                                                        : (q8_tok ? "ggml_gemv_q8_0_lanes_tok4"

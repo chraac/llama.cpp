@@ -2647,6 +2647,189 @@ int rung_pad_probe() {
     return rc;
 }
 
+// x2_zp_probe — which operand does `v_i8_mac_x2_zp_b`'s zero point subtract
+// from, and is the x2 lane map unchanged? (kernels/x2_zp_probe_gaudi2.c)
+//
+// The Q4_0 zero-point diet is only correct if zp applies to the weight operand.
+// One instruction, patterns that separate the three possibilities, then a
+// one-hot sweep for the lane map. Print-only: the printed numbers are the spec
+// the kernel is written against.
+int rung_x2_zp_probe() {
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[ZPPROBE FAIL] open"); putchar(10);
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time: the readback must see it
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[ZPPROBE FAIL] session attach"); putchar(10);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint64_t in_bytes  = 256;
+    const uint64_t out_bytes = 256 * 4;
+    uint64_t       va[4] = { 0, 0, 0, 0 };
+    uint64_t       out_va = 0;
+    for (int i = 0; i < 4; i++) {
+        const uint64_t h = hlthunk_device_memory_alloc(fd, in_bytes, 0, true, false);
+        va[i] = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+        if (va[i] == 0) {
+            printf("[ZPPROBE FAIL] DRAM alloc %d", i); putchar(10);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+    {
+        const uint64_t h = hlthunk_device_memory_alloc(fd, out_bytes, 0, true, false);
+        out_va = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+        if (out_va == 0) {
+            printf("[ZPPROBE FAIL] DRAM alloc out"); putchar(10);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[ZPPROBE FAIL] launcher"); putchar(10);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // One run: stage a,b,c,d, launch, read back. Returns the 256 outputs.
+    auto run = [&](int a_val, int b_val, int c_val, int d_val, std::vector<float> & out) {
+        std::vector<int8_t> a(256, (int8_t) a_val), b(256, (int8_t) b_val);
+        std::vector<int8_t> c(256, (int8_t) c_val), d(256, (int8_t) d_val);
+        std::vector<float>  zero(256, 0.0f);
+        if (!s.copy_h2d_direct(va[0], a.data(), in_bytes) || !s.copy_h2d_direct(va[1], b.data(), in_bytes) ||
+            !s.copy_h2d_direct(va[2], c.data(), in_bytes) || !s.copy_h2d_direct(va[3], d.data(), in_bytes) ||
+            !s.copy_h2d_direct(out_va, zero.data(), out_bytes)) {
+            return false;
+        }
+        gaudi_launch_desc desc = {};
+        desc.kernel_name    = "ggml_x2_zp_probe";
+        desc.index_space[0] = 1;
+        for (int i = 0; i < 4; i++) {
+            desc.tensors[i] = {};
+            desc.tensors[i].device_addr  = va[i];
+            desc.tensors[i].dims[0]      = 256;
+            desc.tensors[i].element_size = 1;
+        }
+        desc.tensors[4] = {};
+        desc.tensors[4].device_addr  = out_va;
+        desc.tensors[4].dims[0]      = 256;
+        desc.tensors[4].element_size = 4;
+        desc.n_inputs  = 4;
+        desc.n_outputs = 1;
+        if (l->launch(desc) != 0 || !s.copy_d2h_direct(out.data(), out_va, out_bytes)) {
+            return false;
+        }
+        return true;
+    };
+
+    auto nonzero = [](const std::vector<float> & o) {
+        int n = 0;
+        for (float v : o) n += v != 0.0f;
+        return n;
+    };
+
+    int rc = 0;
+    std::vector<float> o;
+    o.resize(256);
+
+    // a=1,b=9 : no zp -> 9 ; zp on a -> (1-8)*9 = -63 ; zp on b -> 1*(9-8) = 1
+    if (!run(1, 9, 0, 0, o)) {
+        printf("[ZPPROBE FAIL] launch 1"); putchar(10);
+        rc = 1;
+    } else {
+        printf("[ZPPROBE] a=1 b=9 c=0 d=0  -> per-lane %g, nonzero %d/256", (double) o[0], nonzero(o));
+        putchar(10);
+        if (o[0] == 1.0f) {
+            printf("[ZPPROBE] zp applies to the SECOND operand of each pair (b/d = weights): USABLE"); putchar(10);
+        } else if (o[0] == -63.0f) {
+            printf("[ZPPROBE] zp applies to the FIRST operand of each pair (a/c = activations): NOT the diet");
+            putchar(10);
+        } else if (o[0] == 9.0f) {
+            printf("[ZPPROBE] zp had no effect -- the operand is not what the headers suggest"); putchar(10);
+        } else {
+            printf("[ZPPROBE] unexpected value -- something else is going on"); putchar(10);
+        }
+    }
+
+    // a=9,b=1 : no zp -> 9 ; zp on a -> (9-8)*1 = 1 ; zp on b -> 9*(1-8) = -63
+    if (!run(9, 1, 0, 0, o)) {
+        printf("[ZPPROBE FAIL] launch 2"); putchar(10);
+        rc = 1;
+    } else {
+        printf("[ZPPROBE] a=9 b=1 c=0 d=0  -> per-lane %g", (double) o[0]); putchar(10);
+    }
+
+    // both pairs with the same pattern: 2 products per lane
+    if (!run(1, 9, 1, 9, o)) {
+        printf("[ZPPROBE FAIL] launch 3"); putchar(10);
+        rc = 1;
+    } else {
+        printf("[ZPPROBE] a=1 b=9 c=1 d=9  -> per-lane %g (two products if 2x)", (double) o[0]); putchar(10);
+    }
+
+    // lane map: one-hot a[p] with b=1, so the lanes fed by position p light up
+    {
+        std::vector<int8_t> b(256, (int8_t) 1), zero_in(256, (int8_t) 0);
+        std::vector<float>  zero_out(256, 0.0f);
+        int                 printed = 0;
+        for (int p = 0; p < 256 && printed < 8; p++) {
+            std::vector<int8_t> a(256, (int8_t) 0);
+            a[p] = 1;
+            if (!s.copy_h2d_direct(va[0], a.data(), in_bytes) ||
+                !s.copy_h2d_direct(va[1], b.data(), in_bytes) ||
+                !s.copy_h2d_direct(va[2], zero_in.data(), in_bytes) ||
+                !s.copy_h2d_direct(va[3], zero_in.data(), in_bytes) ||
+                !s.copy_h2d_direct(out_va, zero_out.data(), out_bytes)) {
+                printf("[ZPPROBE FAIL] one-hot stage %d", p); putchar(10);
+                rc = 1;
+                break;
+            }
+            gaudi_launch_desc desc = {};
+            desc.kernel_name    = "ggml_x2_zp_probe";
+            desc.index_space[0] = 1;
+            for (int i = 0; i < 4; i++) {
+                desc.tensors[i] = {};
+                desc.tensors[i].device_addr  = va[i];
+                desc.tensors[i].dims[0]      = 256;
+                desc.tensors[i].element_size = 1;
+            }
+            desc.tensors[4] = {};
+            desc.tensors[4].device_addr  = out_va;
+            desc.tensors[4].dims[0]      = 256;
+            desc.tensors[4].element_size = 4;
+            desc.n_inputs  = 4;
+            desc.n_outputs = 1;
+            if (l->launch(desc) != 0 || !s.copy_d2h_direct(o.data(), out_va, out_bytes)) {
+                printf("[ZPPROBE FAIL] one-hot launch %d", p); putchar(10);
+                rc = 1;
+                break;
+            }
+            if (p < 4 || nonzero(o) > 1) {
+                printf("[ZPPROBE] one-hot a[%d] -> lanes:", p);
+                for (int i = 0; i < 256; i++) {
+                    if (o[i] != 0.0f) {
+                        printf(" %d:%g", i, (double) o[i]);
+                    }
+                }
+                putchar(10);
+                printed++;
+            }
+        }
+    }
+
+    delete l;
+    hlthunk_close(fd);
+    return rc;
+}
+
 // ⓜ q8_perf — Q8_0 GEMV with the int8 MAC, lanes = rows (K8a).
 //
 // Times `gemv_q8_0_lanes` against the same shapes as gemv_perf so the integer
@@ -6082,6 +6265,8 @@ int main(int argc, char ** argv) {
         rc = rung_q8_ab();
     } else if (rung == "pad_probe") {
         rc = rung_pad_probe();
+    } else if (rung == "x2_zp_probe") {
+        rc = rung_x2_zp_probe();
     } else if (rung == "imac_probe") {
         rc = rung_imac_probe();
     } else if (rung == "pdma_bw") {
