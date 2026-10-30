@@ -1102,6 +1102,43 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.tensors[5]     = view(dst, !q_tok1);
                 d.n_inputs       = 5;
                 d.n_outputs      = 1;
+
+                if (env_on("GGML_GAUDI_CLAIM_TRACE")) {
+                    // Dispatch-time half of the 2026-10-30 fault trace (h11
+                    // item 0). supports_op runs before allocation, so the
+                    // claim cannot bounds-check; here the buffer exists and
+                    // the VA is resolved, which is the pair of facts that
+                    // separates "the descriptor walks outside a faithful
+                    // tensor" from "the mapping under it is short".
+                    auto where = [](const ggml_tensor * t) {
+                        const bool host = t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer);
+                        return t->buffer == nullptr ? "none" : host ? "host" : "dev";
+                    };
+                    auto dump = [&](const char * tag, const ggml_tensor * t, const ggml::gaudi::gaudi_tensor_view & tv) {
+                        const size_t bsize = t->buffer != nullptr ? ggml_backend_buffer_get_size(t->buffer) : 0;
+                        const size_t off   = t->buffer != nullptr
+                            ? (size_t) ((const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer))
+                            : 0;
+                        const size_t extent = (size_t) (t->ne[1] - 1) * t->nb[1] +
+                                              (size_t) (t->ne[2] - 1) * t->nb[2] + (size_t) t->ne[0] * t->nb[0];
+                        GGML_LOG_INFO("ggml-gaudi: fattn dispatch %s: %s buf %zu off %zu nbytes %zu extent %zu "
+                                      "data %p va 0x%llx view=%d | desc dims %u %u %u strides %u %u %u es %u\n",
+                                      tag, where(t), bsize, off, ggml_nbytes(t), extent, t->data,
+                                      (unsigned long long) tv.device_addr, (int) (t->view_src != nullptr),
+                                      tv.dims[0], tv.dims[1], tv.dims[2],
+                                      tv.strides[0], tv.strides[1], tv.strides[2], tv.element_size);
+                    };
+                    dump("q", q, d.tensors[0]);
+                    dump("k", k, d.tensors[1]);
+                    dump("v", v, d.tensors[2]);
+                    dump("m", m, d.tensors[3]);
+                    dump("out", dst, d.tensors[5]);
+                    GGML_LOG_INFO("ggml-gaudi: fattn dispatch: index_space %u %u tok1 %d kv_swap %d v_swap %d "
+                                  "scale 0x%llx\n",
+                                  d.index_space[0], d.index_space[1], (int) q_tok1, (int) kv_swap, (int) v_swap,
+                                  (unsigned long long) scale_va);
+                }
+
                 return l.launch(d) == 0;
             }
         case GGML_OP_MUL_MAT:
