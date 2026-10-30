@@ -221,7 +221,12 @@ int rung_smoke() {
 
     cb::builder b;
     b.nop();
-    b.fence(0, 1, 1);
+    // NO fence here (removed 2026-10-30): the H3 form carried the test core's
+    // Fence(0,1,1), but on a device whose QMAN fence counters were never
+    // initialised (no scal/FW init) the CS never retires — the rung reports
+    // `wait seq=1 status=1 (busy)` and exiting with the CS live makes the driver
+    // reset the card. The shipped launch path never fences (see the packet-order
+    // note in gaudi-tpc-desc.h), so the rung does not either.
     // real-HW hygiene: the reference suite never submits < 0x1000; pad with
     // NOPs to 4K so the QMAN fetch never sees a short/tail-truncated CB
     b.align_to(4096);
