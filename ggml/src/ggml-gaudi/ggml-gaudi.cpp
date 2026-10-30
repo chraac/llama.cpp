@@ -36,6 +36,7 @@
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-host-map.h"
 #include "gaudi-ops.h"
+#include "gaudi-prof.h"
 #include "gaudi-timing.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -594,6 +595,11 @@ struct ggml_backend_gaudi_context {
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
         ggml_backend_gaudi_context * ctx = from_backend(backend);
         const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
+        // whole-model profile: this span is the backend's share of a token;
+        // everything between two of them is host-side llama.cpp (scheduler,
+        // CPU-side ops, copies between splits, sampler). GGML_GAUDI_PROFILE.
+        GGML_GAUDI_PROF_SPAN(prof_graph, "graph", "gaudi", -1, -1, -1);
+        long                         launched = 0;
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: %d node(s)\n", cgraph->n_nodes);
         }
@@ -633,15 +639,20 @@ struct ggml_backend_gaudi_context {
                 GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 ctx->launcher->set_pipeline(false);
                 ctx->launcher->synchronize();
+                GGML_GAUDI_PROF_SET(prof_graph, launched, -1, -1);
                 return GGML_STATUS_FAILED;
             }
+            launched++;
         }
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: done\n");
         }
 
         ctx->launcher->set_pipeline(false);
-        return ctx->launcher->synchronize() == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        const bool ok = ctx->launcher->synchronize() == 0;
+        GGML_GAUDI_PROF_SET(prof_graph, launched, -1, -1);
+        GGML_GAUDI_PROF_PRINT();  // GGML_GAUDI_PERF_LOGGER per-graph table
+        return ok ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
     static const ggml_backend_i iface;

@@ -40,6 +40,7 @@
 #include "gaudi-launch.h"
 
 #include "gaudi-cb.h"
+#include "gaudi-prof.h"
 #include "gaudi-timing.h"
 #include "gaudi-tpc-desc.h"
 #include "ggml-impl.h"
@@ -754,6 +755,7 @@ class hlthunk_launcher final : public launcher {
         }
 
         {
+            GGML_GAUDI_PROF_SPAN(prof_stage, "stage", d.kernel_name, (long) stage_off, -1, -1);
             scoped_timing t(timing::get().stage);
             const size_t stage_bytes = stage_off;  // packed extent, see stage_off above
             const bool staged = staging_ready_
@@ -768,6 +770,8 @@ class hlthunk_launcher final : public launcher {
             }
         }
 
+        // profile: the compute CS, submit..wait (the per-op path's device time)
+        GGML_GAUDI_PROF_SPAN(prof_pass, "pass", d.kernel_name, (long) chunks.size(), (long) parts, -1);
         scoped_timing compute_t(timing::get().compute);
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: launch trace: %s staged, submitting\n", d.kernel_name);
@@ -1334,7 +1338,12 @@ class hlthunk_launcher final : public launcher {
         if (batch_chunks_.empty()) {
             return 0;
         }
+        // profile: constructor at submit, destructor after the wait, so this
+        // row is the pass's device time; the nested stage span is its upload.
+        GGML_GAUDI_PROF_SPAN(prof_pass, "pass", "batch", batch_ops_,
+                             (long) batch_chunks_.size(), (long) batch_sram_used_);
         {
+            GGML_GAUDI_PROF_SPAN(prof_stage, "stage", "batch", (long) batch_sram_used_, -1, -1);
             scoped_timing t(timing::get().stage);
             if (!session_->staging_upload(batch_stage_, batch_sram_va_, batch_sram_used_)) {                GGML_LOG_ERROR("ggml-gaudi: batch: staging %u B failed\n", batch_sram_used_);
                 return -1;

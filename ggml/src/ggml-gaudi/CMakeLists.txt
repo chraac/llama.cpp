@@ -37,6 +37,10 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-qids.h
     ../../include/ggml-gaudi.h)
 
+if (GGML_GAUDI_PROFILING)
+    target_compile_definitions(ggml-gaudi PRIVATE GGML_GAUDI_PROFILING=1)
+endif()
+
 # dl access goes through ggml-backend-dl (ggml target), so no dl link here.
 
 # CI stand-in for libhlthunk (design-notes §6): one fake device over an mmap
@@ -50,6 +54,14 @@ if (GGML_GAUDI_STUB AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_target_properties(ggml-gaudi-stub PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})  # beside libggml-gaudi, staged by the same globs
 endif()
+
+# Whole-model profiler (gaudi-prof.h). Compile-time on purpose: the spans sit
+# on every op and every hlthunk call, and a profiling build should be a
+# deliberate artifact rather than something a stray env var switches on in a
+# production binary. A profiling build still selects at runtime
+# (GGML_GAUDI_PROFILE / GGML_GAUDI_PERF_LOGGER); a plain build compiles every
+# span to nothing.
+option(GGML_GAUDI_PROFILING "ggml-gaudi: build the execution profiler (GGML_GAUDI_PROFILE/PERF_LOGGER)" OFF)
 
 # Host-side gtests (H2): golden-byte tests for the gaudi-cb packet builder.
 # Off by default so plain GGML_GAUDI builds and non-Linux hosts are untouched;

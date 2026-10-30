@@ -28,6 +28,7 @@
 #include "gaudi-cb.h"
 #include "gaudi-scal-stream.h"
 #include "gaudi-sched-arc.h"
+#include "gaudi-prof.h"
 #include "gaudi-timing.h"
 
 #include <cerrno>
@@ -468,6 +469,7 @@ bool hlthunk_session::copy_h2d(uint64_t dst_va, const void * src, size_t size) {
     if (!ok() || size == 0) {
         return false;
     }
+    GGML_GAUDI_PROF_SPAN(prof_copy, "copy", "h2d", (long) size, 0, bounce_enabled() ? 1 : 0);
     if (bounce_enabled() && size <= copy_stage_max) {
         if (copy_stage_.host == nullptr && !copy_stage_failed_) {
             if (!staging_alloc(copy_stage_, copy_stage_max)) {
@@ -492,6 +494,7 @@ bool hlthunk_session::copy_d2h(void * dst, uint64_t src_va, size_t size) {
     if (!ok() || size == 0) {
         return false;
     }
+    GGML_GAUDI_PROF_SPAN(prof_copy, "copy", "d2h", (long) size, 1, bounce_enabled() ? 1 : 0);
     if (bounce_enabled() && size <= copy_stage_max) {
         if (copy_stage_.host == nullptr && !copy_stage_failed_) {
             if (!staging_alloc(copy_stage_, copy_stage_max)) {

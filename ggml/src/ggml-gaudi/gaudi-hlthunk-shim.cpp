@@ -26,6 +26,8 @@
 
 #include "gaudi-hlthunk-shim.h"
 
+#include "gaudi-prof.h"
+
 #include "ggml-backend-dl.h"
 #include "ggml-impl.h"
 
@@ -92,109 +94,159 @@ static hlthunk_engines_command_pfn_t            hlthunk_engines_command_pfn;
 // (callers gate device creation on it), a null pfn here is a programming error
 
 int hlthunk_open(enum hlthunk_device_name device_name, const char * busid) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_open", -1, -1, -1);
     return hlthunk_open_pfn(device_name, busid);
 }
 
 int hlthunk_close(int fd) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_close", fd, -1, -1);
     return hlthunk_close_pfn(fd);
 }
 
 int hlthunk_get_device_count(enum hlthunk_device_name device_name) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_get_device_count", -1, -1, -1);
     return hlthunk_get_device_count_pfn(device_name);
 }
 
 uint32_t hlthunk_get_device_id_from_fd(int fd) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_get_device_id_from_fd", fd, -1, -1);
     return hlthunk_get_device_id_from_fd_pfn(fd);
 }
 
 int hlthunk_get_hw_ip_info(int fd, struct hlthunk_hw_ip_info * hw_ip) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_get_hw_ip_info", fd, -1, -1);
     return hlthunk_get_hw_ip_info_pfn(fd, hw_ip);
 }
 
 uint64_t hlthunk_device_memory_alloc(int fd, uint64_t size, uint64_t page_size, bool contiguous, bool shared) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_device_memory_alloc", size, (long) page_size, (long) contiguous);
     return hlthunk_device_memory_alloc_pfn(fd, size, page_size, contiguous, shared);
 }
 
 int hlthunk_device_memory_free(int fd, uint64_t handle) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_device_memory_free", -1, -1, -1);
     return hlthunk_device_memory_free_pfn(fd, handle);
 }
 
 uint64_t hlthunk_device_memory_map(int fd, uint64_t handle, uint64_t hint_addr) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_device_memory_map", -1, -1, -1);
     return hlthunk_device_memory_map_pfn(fd, handle, hint_addr);
 }
 
 uint64_t hlthunk_host_memory_map(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_host_memory_map", (long) host_size, -1, -1);
     return hlthunk_host_memory_map_pfn(fd, host_virt_addr, hint_addr, host_size);
 }
 
 int hlthunk_memory_unmap(int fd, uint64_t device_virt_addr) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_memory_unmap", -1, -1, -1);
     return hlthunk_memory_unmap_pfn(fd, device_virt_addr);
 }
 
 int hlthunk_request_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_request_command_buffer", cb_size, -1, -1);
     return hlthunk_request_command_buffer_pfn(fd, cb_size, cb_handle);
 }
 
 int hlthunk_request_mapped_command_buffer(int fd, uint32_t cb_size, uint64_t * cb_handle) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_request_mapped_command_buffer", cb_size, -1, -1);
     return hlthunk_request_mapped_command_buffer_pfn(fd, cb_size, cb_handle);
 }
 
 int hlthunk_destroy_command_buffer(int fd, uint64_t cb_handle) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_destroy_command_buffer", -1, -1, -1);
     return hlthunk_destroy_command_buffer_pfn(fd, cb_handle);
 }
 
 int hlthunk_get_mapped_cb_device_va_by_handle(int fd, uint64_t cb_handle, uint64_t * device_va) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_get_mapped_cb_device_va_by_handle", -1, -1, -1);
     return hlthunk_get_mapped_cb_device_va_by_handle_pfn(fd, cb_handle, device_va);
 }
 
 int hlthunk_command_submission(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_command_submission", in ? (long) in->num_chunks_execute : -1, in && in->chunks_execute ? (long) ((const hl_cs_chunk *) in->chunks_execute)[0].queue_index : -1, -1);
     return hlthunk_command_submission_pfn(fd, in, out);
 }
 
 int hlthunk_command_submission_timeout(int fd, struct hlthunk_cs_in * in, struct hlthunk_cs_out * out,
                                         uint32_t timeout_sec) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_command_submission_timeout", in ? (long) in->num_chunks_execute : -1, in && in->chunks_execute ? (long) ((const hl_cs_chunk *) in->chunks_execute)[0].queue_index : -1, -1);
     return hlthunk_command_submission_timeout_pfn(fd, in, out, timeout_sec);
 }
 
 int hlthunk_wait_for_cs(int fd, uint64_t seq, uint64_t timeout_us, uint32_t * status) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_wait_for_cs", (long) seq, -1, -1);
     return hlthunk_wait_for_cs_pfn(fd, seq, timeout_us, status);
 }
 
 uint64_t hlthunk_host_memory_map_flags(int fd, void * host_virt_addr, uint64_t hint_addr, uint64_t host_size,
                                        uint32_t flags) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_host_memory_map_flags", (long) host_size, -1, -1);
     return hlthunk_host_memory_map_flags_pfn(fd, host_virt_addr, hint_addr, host_size, flags);
 }
 
 char * hlthunk_get_version() {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_get_version", -1, -1, -1);
     return hlthunk_get_version_pfn();
 }
 
 int hlthunk_debug(int fd, struct hl_debug_args * debug) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_debug", -1, -1, -1);
     return hlthunk_debug_pfn(fd, debug);
 }
 
 int hlthunk_get_sync_manager_info(int fd, int dcore_id, struct hlthunk_sync_manager_info * info) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_get_sync_manager_info", dcore_id, -1, -1);
     return hlthunk_get_sync_manager_info_pfn(fd, dcore_id, info);
 }
 
 int hlthunk_engines_command(int fd, const uint32_t * engine_ids, uint32_t num_engines,
                             enum hl_engine_command command) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_engines_command", (long) num_engines, -1, -1);
     return hlthunk_engines_command_pfn(fd, engine_ids, num_engines, command);
 }
 
 int hlthunk_wait_for_interrupt(int fd, void * addr, uint64_t target_value, uint32_t interrupt_id,
                                uint64_t timeout_us, uint32_t * status) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_wait_for_interrupt", (long) target_value, -1, -1);
     return hlthunk_wait_for_interrupt_pfn(fd, addr, target_value, interrupt_id, timeout_us, status);
 }
 
 int hlthunk_wait_for_interrupt_by_handle(int fd, uint64_t cq_counters_handle, uint64_t cq_counters_offset,
                                          uint64_t target_value, uint32_t interrupt_id, uint64_t timeout_us,
                                          uint32_t * status) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_wait_for_interrupt_by_handle", (long) target_value, -1, -1);
     return hlthunk_wait_for_interrupt_by_handle_pfn(fd, cq_counters_handle, cq_counters_offset, target_value,
                                                     interrupt_id, timeout_us, status);
 }
 
 int hlthunk_get_hw_block(int fd, uint64_t block_address, uint32_t * block_size, uint64_t * handle) {
+    // host-API span: every call into libhl-thunk is visible in the profile
+    GGML_GAUDI_PROF_SPAN(_api_span, "api", "hlthunk_get_hw_block", -1, -1, -1);
     return hlthunk_get_hw_block_pfn(fd, block_address, block_size, handle);
 }
 

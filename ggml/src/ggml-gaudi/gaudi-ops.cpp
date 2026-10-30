@@ -57,6 +57,7 @@ static bool env_on(const char * name) {
 #if defined(__GNUC__) || defined(__clang__)
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-hlthunk-shim.h"
+#include "gaudi-prof.h"
 
 #include <algorithm>
 #include <atomic>
@@ -770,6 +771,25 @@ static const char * gemv_kernel_name(uint32_t rows) {
 }
 
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
+    // profile: one row per op, so the summariser can rank ops by host enqueue
+    // cost and compare the total against the device time of the passes.
+    GGML_GAUDI_PROF_SPAN(prof_op, "op", ggml_op_name(dst->op), -1, -1, -1);
+    // per-op table row (GGML_GAUDI_PERF_LOGGER): signature + FLOPs, and the
+    // pass accumulator's delta gives this op's device time on the per-op carrier
+    char        op_sig[96];
+    double      op_flops = 0.0;
+    if (dst->op == GGML_OP_MUL_MAT) {
+        // ggml: src0 = weights [k, m], dst = [m, n]
+        const long long m = (long long) dst->ne[0];
+        const long long n = (long long) dst->ne[1];
+        const long long k = dst->src[0] != nullptr ? (long long) dst->src[0]->ne[0] : 0;
+        snprintf(op_sig, sizeof(op_sig), "MUL_MAT(m=%lld,n=%lld,k=%lld)", m, n, k);
+        op_flops = 2.0 * (double) m * (double) n * (double) k;
+    } else {
+        snprintf(op_sig, sizeof(op_sig), "%s(%lldx%lldx%lld)", ggml_op_name(dst->op),
+                 (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2]);
+    }
+    GGML_GAUDI_PROF_OP_STAT(op_stat, op_sig, op_flops);
     // P1a: every host-resident operand must be mapped before any descriptor
     // is built. A failed map yields address 0 and would fault the TPC, so
     // refuse the launch instead of submitting it.
