@@ -1190,6 +1190,34 @@ struct ggml_backend_gaudi_device_impl {
             memcpy(&max_bias, op->op_params + 1, sizeof(float));
             memcpy(&softcap,  op->op_params + 2, sizeof(float));
             if (env_on("GGML_GAUDI_CLAIM_TRACE")) {
+                // backing sizes: the FA kernel walks K/V by descriptor strides,
+                // so what matters is not ne[] but whether the highest legal
+                // index stays inside the tensor's allocation. The 2026-10-30
+                // perf fault (h11 item 0) is exactly this question: k[64 65536 8]
+                // with nb[2] = 16 MB implies a 128 MB extent against a 64 MB
+                // tensor, and the TPC read faults instead of clamping.
+                auto extent = [](const ggml_tensor * t) {
+                    return (size_t) (t->ne[1] - 1) * t->nb[1] + (size_t) (t->ne[2] - 1) * t->nb[2] +
+                           (size_t) t->ne[0] * ggml_element_size(t);
+                };
+                auto backing = [](const ggml_tensor * t) {
+                    return t->buffer != nullptr ? ggml_backend_buffer_get_size(t->buffer) : 0;
+                };
+                // is this a host-pinned tensor (the -nkvo 1 KV-cache path) and
+                // where does it sit inside its buffer? A host map that does not
+                // cover the whole extent is the other way a TPC read faults.
+                auto kind = [](const ggml_tensor * t) {
+                    if (t->buffer == nullptr) {
+                        return "none";
+                    }
+                    return ggml_backend_buffer_is_host(t->buffer) ? "host" : "dev";
+                };
+                auto off = [](const ggml_tensor * t) {
+                    if (t->buffer == nullptr) {
+                        return (size_t) 0;
+                    }
+                    return (size_t) ((const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer));
+                };
                 GGML_LOG_INFO("ggml-gaudi: fattn cand: q[%lld %lld %lld %lld] k[%lld %lld %lld] v[%lld %lld %lld] "
                               "m[%lld %lld] out[%lld %lld %lld] tok1 %d nh %lld nkv %lld bias %g cap %g "
                               "types %d/%d/%d nb0 %zu/%zu\n",
@@ -1201,6 +1229,15 @@ struct ggml_backend_gaudi_device_impl {
                               (int) (q->ne[1] == 1), (long long) n_head, (long long) n_kv,
                               max_bias, softcap, (int) q->type, (int) k->type, (int) m->type,
                               q->nb[0], k->nb[0]);
+                GGML_LOG_INFO("ggml-gaudi: fattn bytes: k nb[%zu %zu %zu %zu] nbytes %zu extent %zu backing %zu | "
+                              "v nb[%zu %zu %zu %zu] nbytes %zu extent %zu backing %zu | m nb[%zu %zu] nbytes %zu "
+                              "backing %zu\n",
+                              k->nb[0], k->nb[1], k->nb[2], k->nb[3], ggml_nbytes(k), extent(k), backing(k),
+                              v->nb[0], v->nb[1], v->nb[2], v->nb[3], ggml_nbytes(v), extent(v), backing(v),
+                              m->nb[0], m->nb[1], ggml_nbytes(m), backing(m));
+                GGML_LOG_INFO("ggml-gaudi: fattn where: k %s+%zu view %d | v %s+%zu view %d | m %s+%zu view %d\n",
+                              kind(k), off(k), k->view_src != nullptr, kind(v), off(v), v->view_src != nullptr,
+                              kind(m), off(m), m->view_src != nullptr);
             }
             if (max_bias != 0.0f || softcap != 0.0f) {
                 return rej(__LINE__);
