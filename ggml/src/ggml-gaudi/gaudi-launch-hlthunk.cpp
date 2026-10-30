@@ -153,6 +153,12 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = getenv("GGML_GAUDI_MIN_ITEMS_PER_PART"); v != nullptr && v[0] != '\0') {
             min_items_per_part_ = (uint32_t) strtoul(v, nullptr, 0);
         }
+        // S13 item 2: defer each batch pass's wait to the next flush so the
+        // host build and the staging DMA of pass N+1 overlap the device's
+        // execution of pass N. =0 restores "submit then wait" (the A/B).
+        if (const char * v = getenv("GGML_GAUDI_BATCH_PIPE"); v != nullptr && v[0] != '\0') {
+            batch_pipe_ = strcmp(v, "0") != 0;
+        }
         if (batch_) {
             GGML_LOG_INFO("ggml-gaudi: batch: flush_each %d op_delay %u cycles\n",
                           (int) batch_flush_each_, batch_op_delay_);
@@ -387,6 +393,13 @@ class hlthunk_launcher final : public launcher {
         if (batch_ && (batch_ops_ >= batch_max_ops || batch_chunks_.size() >= batch_max_chunks_) &&
             batch_flush() != 0) {
             return -1;  // soft cap: flushing mid-graph is still correct
+        }
+        // A pass starts here: pick its image region. The chunks (and the dep
+        // index blocks) carry absolute VAs, so the region has to be known
+        // before the first byte of the pass is built, not at flush time.
+        if (batch_ && batch_ops_ == 0) {
+            batch_pass_sram_ =
+                batch_sram_va_ + (batch_pipe_ ? (uint64_t) (batch_region_ & 1u) * batch_sram_max : 0);
         }
         const uint32_t batch_op  = batch_ ? batch_ops_++ : 0;
         const uint64_t slot_base = batch_
@@ -875,6 +888,10 @@ class hlthunk_launcher final : public launcher {
             return -1;
         }
         bool ok = true;
+        // S13 item 2: the last batch pass left its wait to us
+        if (batch_ && !batch_wait_inflight()) {
+            ok = false;
+        }
         for (uint64_t seq : pending_) {
             uint32_t st = 0;
             if (!session_->wait(seq, hlthunk_session::default_timeout_us, &st)) {
@@ -1072,10 +1089,19 @@ class hlthunk_launcher final : public launcher {
             return true;
         }
         const auto & hw = session_->hw_ip();
-        if (hw.sram_base_address == 0 || hw.sram_size < 0x40000 + batch_sram_max) {
-            GGML_LOG_ERROR("ggml-gaudi: batch: no SRAM for the pass image (need %u KiB)\n",
-                           (batch_sram_max + 0x40000) / 1024);
-            return false;
+        // S13 item 2 needs two image regions (the resident one keeps executing
+        // while the next pass stages into the other). Fall back to a single
+        // region — i.e. no overlap — rather than refusing batch mode.
+        const uint64_t img_span = batch_pipe_ ? 2ull * batch_sram_max : (uint64_t) batch_sram_max;
+        if (hw.sram_base_address == 0 || hw.sram_size < 0x40000 + img_span) {
+            if (batch_pipe_ && hw.sram_base_address != 0 && hw.sram_size >= 0x40000 + batch_sram_max) {
+                GGML_LOG_INFO("ggml-gaudi: batch: SRAM holds one pass image, not two — overlap off\n");
+                batch_pipe_ = false;
+            } else {
+                GGML_LOG_ERROR("ggml-gaudi: batch: no SRAM for the pass image (need %u KiB)\n",
+                               (uint32_t) ((img_span + 0x40000) / 1024));
+                return false;
+            }
         }
         batch_sram_va_ = hw.sram_base_address + 0x40000;  // above the per-launch ring
         wait_kernel_   = kernels_->get("wait_so");
@@ -1195,7 +1221,7 @@ class hlthunk_launcher final : public launcher {
         uint8_t * dst = static_cast<uint8_t *>(batch_stage_.host) + batch_sram_used_;
         memset(dst, 0, slot);
         memcpy(dst, cb.data(), cb.size());
-        batch_chunks_.push_back({ batch_sram_va_ + batch_sram_used_, (uint32_t) cb.size(), qid });
+        batch_chunks_.push_back({ batch_pass_sram_ + batch_sram_used_, (uint32_t) cb.size(), qid });
         batch_sram_used_ += slot;
         if ((uint32_t) cb.size() > batch_max_cb_) {
             batch_max_cb_ = (uint32_t) cb.size();
@@ -1219,7 +1245,7 @@ class hlthunk_launcher final : public launcher {
         uint8_t * dst = static_cast<uint8_t *>(batch_stage_.host) + batch_sram_used_;
         memset(dst, 0, slot);
         memcpy(dst, bytes, n);
-        const uint64_t va = batch_sram_va_ + batch_sram_used_;
+        const uint64_t va = batch_pass_sram_ + batch_sram_used_;
         batch_sram_used_ += slot;
         return va;
     }
@@ -1369,6 +1395,52 @@ class hlthunk_launcher final : public launcher {
         return batch_push(bytes, qid);
     }
 
+    static double prof_now_us() {
+#if defined(GGML_GAUDI_PROFILING)
+        return ::ggml::gaudi::profiler::get().now_us();
+#else
+        return 0.0;
+#endif
+    }
+
+    // stage this pass's image into its own region. staging_upload() waits for
+    // its DMA, and that wait is the point of the overlap: it runs while the
+    // previous pass is still executing out of the other region.
+    bool batch_flush_stage() {
+        GGML_GAUDI_PROF_SPAN(prof_stage, "stage", "batch", (long) batch_sram_used_, -1, -1);
+        scoped_timing t(timing::get().stage);
+        if (!session_->staging_upload(batch_stage_, batch_pass_sram_, batch_sram_used_)) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: staging %u B failed\n", batch_sram_used_);
+            return false;
+        }
+        return true;
+    }
+
+    // retire the pass that is executing (none = no-op) and close its profiler
+    // row. Both the next flush and synchronize() call this.
+    bool batch_wait_inflight() {
+        if (batch_inflight_ == 0) {
+            return true;
+        }
+        uint32_t   st = 0;
+        const bool ok = session_->wait(batch_inflight_, hlthunk_session::default_timeout_us, &st);
+        if (!ok) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u)\n",
+                           (unsigned long long) batch_inflight_, st);
+        }
+#if defined(GGML_GAUDI_PROFILING)
+        if (::ggml::gaudi::profiler::get().on()) {
+            const double now = ::ggml::gaudi::profiler::get().now_us();
+            const double dur = now - batch_pass_t0_;
+            ::ggml::gaudi::profiler::get().add_pass_us(dur);
+            ::ggml::gaudi::profiler::get().emit("pass", "batch", batch_pass_t0_, dur, batch_pass_ops_,
+                                                batch_pass_chunks_, batch_pass_bytes_);
+        }
+#endif
+        batch_inflight_ = 0;
+        return ok;
+    }
+
     // one CS for the whole pass, then one wait; the ring slot is zeroed for
     // reuse after the wait, when the device is idle
     int batch_flush() {
@@ -1428,33 +1500,48 @@ class hlthunk_launcher final : public launcher {
                 img_hash_passes_++;
             }
         }
-        // profile: constructor at submit, destructor after the wait, so this
-        // row is the pass's device time; the nested stage span is its upload.
-        GGML_GAUDI_PROF_SPAN(prof_pass, "pass", "batch", batch_ops_,
-                             (long) batch_chunks_.size(), (long) batch_sram_used_);
-        {
-            GGML_GAUDI_PROF_SPAN(prof_stage, "stage", "batch", (long) batch_sram_used_, -1, -1);
-            scoped_timing t(timing::get().stage);
-            if (!session_->staging_upload(batch_stage_, batch_sram_va_, batch_sram_used_)) {                GGML_LOG_ERROR("ggml-gaudi: batch: staging %u B failed\n", batch_sram_used_);
-                return -1;
-            }
+        // stage into this pass's region first: the DMA overlaps the pass that
+        // is still executing out of the other region
+        if (!batch_flush_stage()) {
+            return -1;
         }
-        uint32_t st = 0;
-        const uint64_t seq = session_->submit_at_group(batch_chunks_.data(),
-                                                       (uint32_t) batch_chunks_.size());
+        // S13 item 2: retire the previous pass before submitting this one. It
+        // has had this pass's whole host build and staging DMA to run, which is
+        // the overlap; waiting here is what keeps exactly one compute CS in
+        // flight and so needs no cross-pass dependency edge. The ring clear
+        // also belongs here: it rewrites words a running pass may still be
+        // waiting on.
+        if (batch_pipe_ && !batch_wait_inflight()) {
+            return -1;
+        }
+        bool ok = true;
+        if (zero_ready_ && batch_pipe_ && batch_passes_ % batch_ring == 0) {
+            const uint64_t ring_bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots *
+                                        sizeof(int32_t);
+            ok = session_->staging_upload(zero_buf_, mail_va_, ring_bytes);
+        }
+        const uint64_t seq = ok ? session_->submit_at_group(batch_chunks_.data(),
+                                                            (uint32_t) batch_chunks_.size())
+                                : 0;
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks, %u KiB image, max CB %u B\n",
                           batch_ops_, batch_chunks_.size(), batch_sram_used_ / 1024, batch_max_cb_);
         }
-        // The words this pass published are consumed by this pass's waits, and
-        // the slot is only reused after batch_ring more passes. Clearing every
-        // pass costs a blocking CS (~ms) for a few KiB — on the card that was
-        // the entire batch win — so clear the whole ring once per cycle,
-        // after the pass, when the device is idle.
-        bool ok = seq != 0 && session_->wait(seq, hlthunk_session::default_timeout_us, &st);
-        if (!ok) {
-            GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u, %zu chunks)\n",
-                           (unsigned long long) seq, st, batch_chunks_.size());
+        if (seq == 0) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: CS submit rejected (%zu chunks)\n",
+                           batch_chunks_.size());
+            ok = false;
+        } else {
+            // profile: the pass row is submit..wait, i.e. device time. With the
+            // overlap on, the wait lands in the next flush (or synchronize()).
+            batch_inflight_    = seq;
+            batch_pass_t0_     = prof_now_us();
+            batch_pass_ops_    = (long) batch_ops_;
+            batch_pass_chunks_ = (long) batch_chunks_.size();
+            batch_pass_bytes_  = (long) batch_sram_used_;
+            if (!batch_pipe_) {
+                ok = batch_wait_inflight();
+            }
         }
         if (ok && env_on("GGML_GAUDI_BATCH_TRACE")) {
             int32_t probe_words[8] = { 0 };
@@ -1466,11 +1553,21 @@ class hlthunk_launcher final : public launcher {
                               probe_words[4], probe_words[5], probe_words[6], probe_words[7]);
             }
         }
-        if (ok && zero_ready_ && ++batch_passes_ % batch_ring == 0) {
+        // The words this pass published are consumed by this pass's waits, and
+        // a ring slot is only reused batch_ring passes later, so the whole ring
+        // is re-zeroed once per cycle. Clearing every pass costs a blocking CS
+        // (~ms) for a few KiB — on the card that was the entire batch win — so
+        // it happens on the pass that opens a cycle, when nothing is running:
+        // for the per-pass form that is right after this pass retired (below),
+        // with the overlap it is the deferred wait above, before this pass is
+        // submitted.
+        if (ok && !batch_pipe_ && zero_ready_ && batch_passes_ % batch_ring == 0) {
             const uint64_t ring_bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots *
                                         sizeof(int32_t);
             ok = session_->staging_upload(zero_buf_, mail_va_, ring_bytes);
         }
+        batch_passes_++;
+        batch_region_++;  // next pass takes the other image region
         // measurement knob: does a device write into host-mapped memory (the
         // -nkvo 1 KV cache) become visible to the CPU before the CS retires?
         if (const char * v = getenv("GGML_GAUDI_BATCH_DELAY_US"); v != nullptr && v[0] != '\0') {
@@ -1634,6 +1731,28 @@ class hlthunk_launcher final : public launcher {
     uint32_t             sram_ring_      = 1;
     uint32_t             sram_ring_next_ = 0;
     std::deque<uint64_t> pending_;  // submitted, not yet waited
+
+    // S13 item 2 (host/device overlap inside one graph_compute): batch_flush()
+    // stages the pass image and submits the compute CS, but leaves the wait to
+    // the next flush, so this pass's host build and staging DMA run while the
+    // device executes the previous one. Exactly one compute CS is in flight at
+    // a time, so nothing needs a cross-pass dependency edge: the next pass is
+    // submitted only after the previous one retired.
+    //
+    // Two SRAM image regions are required because the chunks carry absolute
+    // VAs: pass N stages into region N&1 while pass N-1 executes from the
+    // other. The region is picked when the pass starts (its first op), so the
+    // dep-index blocks batch_push_data() hands to the kernels land in the same
+    // region as the chunks that reference them.
+    bool     batch_pipe_        = true;   // GGML_GAUDI_BATCH_PIPE=0 disables
+    uint32_t batch_region_      = 0;      // region the *next* pass will use
+    uint64_t batch_inflight_    = 0;      // submitted, not yet waited compute CS
+    uint64_t batch_pass_sram_   = 0;      // this pass's image base (region-selected)
+    // profiler bookkeeping for a pass span that closes at the deferred wait
+    double   batch_pass_t0_     = 0.0;
+    long     batch_pass_ops_    = 0;
+    long     batch_pass_chunks_ = 0;
+    long     batch_pass_bytes_  = 0;
 };
 
 launcher * create_hlthunk_launcher(int fd) {
