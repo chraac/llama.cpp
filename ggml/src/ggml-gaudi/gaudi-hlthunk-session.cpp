@@ -42,6 +42,31 @@
 
 namespace ggml::gaudi {
 
+// CS wait timeout (see the header): read once — a pass either fits or it does
+// not, and expiring is already the anomalous path.
+static uint64_t timeout_from_env(const char * name, uint64_t fallback_us) {
+    if (const char * s = getenv(name); s != nullptr && s[0] != '\0') {
+        const unsigned long long us = strtoull(s, nullptr, 0);
+        if (us != 0) {
+            return (uint64_t) us;
+        }
+    }
+    return fallback_us;
+}
+
+uint64_t hlthunk_session::default_timeout_us() {
+    static const uint64_t v = timeout_from_env("GGML_GAUDI_CS_TIMEOUT_US", (uint64_t) 5 * 1000 * 1000);
+    return v;
+}
+
+uint64_t hlthunk_session::batch_timeout_us() {
+    // a max-size batch pass is a chain of up to 256 chunks; 60 s is three
+    // orders of magnitude over a decode pass and still 7x the 8 s pass that
+    // tripped the generic timeout on 2026-10-30.
+    static const uint64_t v = timeout_from_env("GGML_GAUDI_BATCH_TIMEOUT_US", (uint64_t) 60 * 1000 * 1000);
+    return v;
+}
+
 // read per call so tests/scripts can flip it without restarting the process
 submit_transport gaudi_submit_transport_from_env() {
     const char * t = getenv("GAUDI_SUBMIT");
@@ -438,7 +463,7 @@ bool hlthunk_session::lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t si
 
     const uint64_t seq = submit(cb, (uint32_t) b.bytes().size(), copy_qid_);
     uint32_t       cst = 0;
-    const bool     okw = wait(seq, default_timeout_us, &cst);
+    const bool     okw = wait(seq, default_timeout_us(), &cst);
     if (!okw || cst != GAUDI_HL_WAIT_CS_STATUS_COMPLETED) {
         fprintf(stderr, "ggml-gaudi: LIN_DMA copy failed (seq %llu, status %u)%c",
                 (unsigned long long) seq, cst, 10);
@@ -550,7 +575,7 @@ static bool lin_dma_once(int fd, hlthunk_session & s, uint64_t src_va, uint64_t 
     if (ok) {
         uint32_t st = 0;
         scoped_timing t(timing::get().wait);
-        ok = hlthunk_wait_for_cs(fd, out.seq, hlthunk_session::default_timeout_us, &st) == 0 &&
+        ok = hlthunk_wait_for_cs(fd, out.seq, hlthunk_session::default_timeout_us(), &st) == 0 &&
              st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
     }
     return ok;   // the CB stays mapped for the next copy
@@ -637,7 +662,7 @@ bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t
                 size, cb_size, (unsigned long long) s.cb.device_va);
         return false;
     }
-    if (!wait(seq, default_timeout_us)) {
+    if (!wait(seq, default_timeout_us())) {
         fprintf(stderr, "ggml-gaudi: staging_upload wait failed (seq %llu, %zu B, cb %u B)\n",
                        (unsigned long long) seq, size, cb_size);
         return false;

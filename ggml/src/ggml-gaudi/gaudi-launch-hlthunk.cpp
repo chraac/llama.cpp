@@ -590,7 +590,7 @@ class hlthunk_launcher final : public launcher {
         if (pipeline_) {
             while (pending_.size() >= sram_ring_) {
                 uint32_t st = 0;
-                if (!session_->wait(pending_.front(), hlthunk_session::default_timeout_us, &st)) {
+                if (!session_->wait(pending_.front(), hlthunk_session::default_timeout_us(), &st)) {
                     GGML_LOG_ERROR("ggml-gaudi: pipelined CS %llu not completed (status %u)\n",
                                    (unsigned long long) pending_.front(), st);
                     return -1;
@@ -891,7 +891,7 @@ class hlthunk_launcher final : public launcher {
                 return 0;
             }
             uint32_t st = 0;
-            if (!session_->wait(seq, hlthunk_session::default_timeout_us, &st)) {
+            if (!session_->wait(seq, hlthunk_session::default_timeout_us(), &st)) {
                 GGML_LOG_ERROR("ggml-gaudi: group launch of %s: CS %llu not completed (status %u,"
                                " %u chunks)\n", d.kernel_name, (unsigned long long) seq, st,
                                (uint32_t) chunks.size());
@@ -919,7 +919,7 @@ class hlthunk_launcher final : public launcher {
                 return -1;
             }
             for (uint32_t i = 0; i < chunks.size() && ok; i++) {
-                ok = session_->wait(seqs[i], hlthunk_session::default_timeout_us);
+                ok = session_->wait(seqs[i], hlthunk_session::default_timeout_us());
                 if (!ok) {
                     GGML_LOG_ERROR("ggml-gaudi: launch of %s failed (part %u, seq %llu)\n", d.kernel_name,
                                    i, (unsigned long long) seqs[i]);
@@ -946,7 +946,7 @@ class hlthunk_launcher final : public launcher {
         }
         for (uint64_t seq : pending_) {
             uint32_t st = 0;
-            if (!session_->wait(seq, hlthunk_session::default_timeout_us, &st)) {
+            if (!session_->wait(seq, hlthunk_session::default_timeout_us(), &st)) {
                 GGML_LOG_ERROR("ggml-gaudi: pipelined CS %llu not completed (status %u)\n",
                                (unsigned long long) seq, st);
                 ok = false;
@@ -1484,7 +1484,9 @@ class hlthunk_launcher final : public launcher {
             return true;
         }
         uint32_t   st = 0;
-        const bool ok = session_->wait(batch_inflight_, hlthunk_session::default_timeout_us, &st);
+        // a pass is a chain of up to BATCH_CHUNKS chunks, so it gets the batch
+        // budget rather than the per-launch watchdog (h11 item 0)
+        const bool ok = session_->wait(batch_inflight_, hlthunk_session::batch_timeout_us(), &st);
         if (!ok) {
             GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u)\n",
                            (unsigned long long) batch_inflight_, st);

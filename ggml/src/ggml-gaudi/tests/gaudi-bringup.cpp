@@ -791,7 +791,7 @@ int rung_eml_probe() {
             memcpy(ccb.host, c.bytes().data(), c.bytes().size());
             const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
             uint32_t       st  = 0;
-            ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+            ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
             printf("[EML %s] LIN_DMA probe (seq %llu, status %u)\n", ok ? "PASS" : "FAIL",
                    (unsigned long long) seq, st);
             s.free_cb(ccb);
@@ -853,7 +853,7 @@ int rung_eml_probe() {
         memcpy(ccb.host, c.bytes().data(), c.bytes().size());
         const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
         uint32_t       st  = 0;
-        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
         printf("[EML %s] stage CB -> SRAM 0x%llx (seq %llu, status %u)\n", ok ? "PASS" : "FAIL",
                (unsigned long long) sram_va, (unsigned long long) seq, st);
         s.free_cb(ccb);
@@ -865,7 +865,7 @@ int rung_eml_probe() {
     if (ok) {
         seq = s.submit_at(sram_va, cb_size, g_qid_override ? g_qid_override : 20u);
         uint32_t st = 0;
-        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
         printf("[EML %s] WRegBulk offset 0x%x on qid %u (seq %llu, status %u)\n",
                ok ? "PASS" : "FAIL", off, g_qid_override ? g_qid_override : 20u,
                (unsigned long long) seq, st);
@@ -944,7 +944,7 @@ int rung_sram_cb() {
     memcpy(ccb.host, c.bytes().data(), c.bytes().size());
     uint64_t seq    = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
     uint32_t status = 0;
-    bool     ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &status);
+    bool     ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &status);
     printf("[SRAM %s] stage copy qid %u -> SRAM 0x%llx (seq %llu, status %u)\n", ok ? "PASS" : "FAIL",
            s.copy_qid(), (unsigned long long) sram_va, (unsigned long long) seq, status);
     s.free_cb(ccb);
@@ -959,7 +959,7 @@ int rung_sram_cb() {
     // the launch form under test: the chunk names the SRAM CB, flags 0
     seq    = s.submit_at(sram_va, cb_size, qid);
     status = 0;
-    ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &status);
+    ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &status);
     printf("[SRAM %s] TPC qid %u SRAM CB (seq %llu, status %u)\n", ok ? "PASS" : "FAIL", qid,
            (unsigned long long) seq, status);
     hlthunk_close(fd);
@@ -1003,7 +1003,7 @@ static bool sram_write(int fd, hlthunk_session & s, uint64_t dst, const void * s
         memcpy(ccb.host, c.bytes().data(), c.bytes().size());
         const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
         uint32_t       st  = 0;
-        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
         printf("[TPC %s] stage %zu B -> 0x%llx (seq %llu, status %u)\n", ok ? "PASS" : "FAIL", bytes,
                (unsigned long long) dst, (unsigned long long) seq, st);
         s.free_cb(ccb);
@@ -1034,7 +1034,7 @@ static bool sram_read(int fd, hlthunk_session & s, uint64_t src, void * dst, siz
         memcpy(ccb.host, c.bytes().data(), c.bytes().size());
         const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
         uint32_t       st  = 0;
-        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
         if (ok) {
             memcpy(dst, stage, bytes);
         }
@@ -1293,7 +1293,7 @@ int rung_tpc_launch() {
     const uint32_t qid = g_qid_override ? g_qid_override : 20u;  // dcore0/TPC0
     const uint64_t seq = s.submit_at(sram_cb, cb_size, qid);
     uint32_t       st  = 0;
-    ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+    ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
     printf("[TPC %s] launch qid %u (seq %llu, status %u, %u pulses)\n", ok ? "PASS" : "FAIL", qid,
            (unsigned long long) seq, st, pulses);
     if (!ok) {
@@ -2202,7 +2202,7 @@ int rung_gemv_probe() {
         const uint32_t q = (g_qid_override ? g_qid_override : 20u) + part * 4u;  // TPC0,1,2,...
         const uint64_t seq = s.submit_at(slot, cb_sz, q);
         uint32_t       st  = 0;
-        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
         printf("[GEMV %s] launch qid %u tid0=(%u,%u) (seq %llu, status %u)\n", ok ? "PASS" : "FAIL", q,
                base, size, (unsigned long long) seq, st);
     }
@@ -2409,7 +2409,7 @@ int rung_pdma_bw() {
         const auto t0 = std::chrono::steady_clock::now();
         const uint64_t seq = s.submit_at_group(chunks.data(), (uint32_t) chunks.size());
         uint32_t       st  = 0;
-        const bool     ok  = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+        const bool     ok  = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
         const auto     t1  = std::chrono::steady_clock::now();
         const double   t   = std::chrono::duration<double, std::micro>(t1 - t0).count();
         if (!ok) {
@@ -3073,6 +3073,184 @@ int rung_q8_ab() {
     hlthunk_close(fd);
     printf("[Q8 AB %s]\n", (bad_ab == 0 && bad_ref == 0) ? "PASS" : "FAIL");
     return (bad_ab == 0 && bad_ref == 0) ? 0 : 1;
+}
+
+// ⓜ fattn_kv — how long a KV axis can the decode FA kernel survive?
+//
+// The 2026-10-30 perf-suite fault (h11 item 0) is `DCORE0_TPC0_AXI_ERR_RSP:
+// tpc_hbw_rresp_err` inside flash_attn_ext_f32. The claim trace and the
+// dispatch trace together close the two easy explanations: at claim time there
+// is no buffer at all (`supports_op` runs before allocation), and at dispatch
+// the descriptor is faithful (k dims {64, 8, n_kv}, strides {1, 64*n_kv, 64},
+// highest legal index exactly `ggml_nbytes`) inside a 256 MB device buffer that
+// starts at the descriptor's own base. So the fault is the kernel or the
+// hardware on a long KV axis — and the perf suite's fixed shapes (8192 / 16384 /
+// 32768 / 65536) cannot bisect it.
+//
+// This rung owns its fixture and its reference. One n_kv per process on
+// purpose: a fault resets the device, so a sweep has to be driven from the
+// shell (`for kv in ...; do GAUDI_FA_KV=$kv ./gaudi-bringup fattn_kv; done`).
+//
+//   GAUDI_FA_KV      KV rows      (default 65536)
+//   GAUDI_FA_NHK     KV heads     (default 8)
+//   GAUDI_FA_GQA     q heads per KV head (default 1)
+//   GAUDI_FA_VERIFY  1 = compare against the host reference (default: on for
+//                    n_kv <= 16384, off above — the reference is O(n_kv) host
+//                    work per head and a long-axis run only needs "no fault")
+int rung_fattn_kv() {
+    const uint32_t kv  = gemv_env_u32("GAUDI_FA_KV", 65536);
+    const uint32_t nhk = gemv_env_u32("GAUDI_FA_NHK", 8);
+    const uint32_t gqa = gemv_env_u32("GAUDI_FA_GQA", 1);
+    const uint32_t dk  = 64;  // the claim admits head_dim 64 only
+    if (kv == 0 || nhk == 0 || gqa == 0 || kv > (1u << 22)) {
+        printf("[FA KV FAIL] bad shape kv=%u nhk=%u gqa=%u\n", kv, nhk, gqa);
+        return 1;
+    }
+    const uint32_t nq     = nhk * gqa;
+    const bool     verify = gemv_env_u32("GAUDI_FA_VERIFY", kv <= 16384 ? 1 : 0) != 0;
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[FA KV FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[FA KV FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint64_t q_bytes  = (uint64_t) dk * nq * 4;
+    const uint64_t kv_bytes = (uint64_t) dk * nhk * kv * 2;  // one of K / V
+    const uint64_t m_bytes  = (uint64_t) kv * 2;
+    const uint64_t o_bytes  = q_bytes;
+    uint64_t       q_va = 0, k_va = 0, v_va = 0, m_va = 0, sc_va = 0, o_va = 0;
+    {
+        const uint64_t sizes[6] = { q_bytes, kv_bytes, kv_bytes, m_bytes, 4, o_bytes };
+        uint64_t *     vas[6]   = { &q_va, &k_va, &v_va, &m_va, &sc_va, &o_va };
+        for (int i = 0; i < 6; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[FA KV FAIL] DRAM alloc %d (%llu B)\n", i, (unsigned long long) sizes[i]);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+
+    // fixture: small integers scaled by powers of two are exact in f16, so a
+    // mismatch is addressing or arithmetic, never rounding.
+    std::vector<float>    q((size_t) dk * nq), out((size_t) dk * nq, 0.0f);
+    std::vector<uint16_t> kb((size_t) dk * nhk * kv), vb((size_t) dk * nhk * kv), mb(kv);
+    float                 scale = 0.125f;
+    auto f16 = [](float x) {
+        return (uint16_t) ggml_fp32_to_fp16(x);
+    };
+    for (size_t i = 0; i < q.size(); i++) {
+        q[i] = (float) ((int) (i % 7) - 3) * 0.25f;
+    }
+    for (size_t i = 0; i < kb.size(); i++) {
+        kb[i] = f16((float) ((int) (i % 5) - 2) * 0.5f);
+        vb[i] = f16((float) ((int) (i % 3) - 1) * 0.5f);
+    }
+    for (uint32_t r = 0; r < kv; r++) {
+        mb[r] = f16(0.1f * (float) (r % 5));
+    }
+
+    if (!s.copy_h2d_direct(q_va, q.data(), q_bytes) || !s.copy_h2d_direct(k_va, kb.data(), kv_bytes) ||
+        !s.copy_h2d_direct(v_va, vb.data(), kv_bytes) || !s.copy_h2d_direct(m_va, mb.data(), m_bytes) ||
+        !s.copy_h2d_direct(sc_va, &scale, 4)) {
+        printf("[FA KV FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[FA KV FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // The descriptors mirror what gaudi-ops emits for the permuted cache view:
+    // K/V are {DK, heads, n_kv} with the head stride spanning a whole head's
+    // rows, i.e. the underlying plane is [head][row][DK] contiguous.
+    const uint32_t head_stride = dk * kv;
+    gaudi_launch_desc d = {};
+    d.kernel_name    = "ggml_flash_attn_ext_f32";
+    d.index_space[0] = nq;
+    d.tensors[0]     = { q_va, { dk, 1, nq, 0, 0 }, 4, { 1, dk, dk, 0, 0 } };
+    d.tensors[1]     = { k_va, { dk, nhk, kv, 0, 0 }, 2, { 1, head_stride, dk, 0, 0 } };
+    d.tensors[2]     = { v_va, { dk, nhk, kv, 0, 0 }, 2, { 1, head_stride, dk, 0, 0 } };
+    d.tensors[3]     = { m_va, { kv, 0, 0, 0, 0 }, 2, { 1, 0, 0, 0, 0 } };
+    d.tensors[4]     = { sc_va, { 1, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[5]     = { o_va, { dk, nq, 0, 0, 0 }, 4, { 1, dk, 0, 0, 0 } };
+    d.n_inputs       = 5;
+    d.n_outputs      = 1;
+
+    const auto   t0 = std::chrono::steady_clock::now();
+    const int    rc = l->launch(d);
+    const auto   t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (rc != 0) {
+        printf("[FA KV FAIL] launch kv=%u nhk=%u gqa=%u (%.3f ms)\n", kv, nhk, gqa, ms);
+        delete l;
+        hlthunk_close(fd);
+        return 1;
+    }
+    if (!s.copy_d2h_direct(out.data(), o_va, o_bytes)) {
+        printf("[FA KV FAIL] readback\n");
+        delete l;
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const double ns_per_row_head = ms * 1e6 / ((double) kv * nq);
+    uint32_t     bad = 0;
+    if (verify) {
+        for (uint32_t h = 0; h < nq; h++) {
+            const uint32_t hk = h / gqa;
+            double         M = -1e30, S = 0.0;
+            std::vector<double> acc(dk, 0.0);
+            for (uint32_t r = 0; r < kv; r++) {
+                const double mv = ggml_fp16_to_fp32((ggml_fp16_t) mb[r]);
+                double       dot = 0.0;
+                for (uint32_t e = 0; e < dk; e++) {
+                    const size_t ki = (size_t) e + ((size_t) r * nhk + hk) * dk;
+                    dot += (double) q[e + (size_t) h * dk] * (double) ggml_fp16_to_fp32((ggml_fp16_t) kb[ki]);
+                }
+                const double sc = dot * (double) scale + mv;
+                const double Mn = std::max(M, std::max(sc, -1e30));
+                const double a  = std::exp(M - Mn);
+                const double p  = std::exp(sc - Mn);
+                for (uint32_t e = 0; e < dk; e++) {
+                    const size_t vi = (size_t) e + ((size_t) r * nhk + hk) * dk;
+                    acc[e] = acc[e] * a + p * (double) ggml_fp16_to_fp32((ggml_fp16_t) vb[vi]);
+                }
+                S = S * a + p;
+                M = Mn;
+            }
+            const double s_inv = S > 0.0 ? 1.0 / S : 0.0;
+            for (uint32_t e = 0; e < dk; e++) {
+                const double ref = acc[e] * s_inv;
+                if (std::fabs(out[e + (size_t) h * dk] - ref) > 2e-4 * std::fabs(ref) + 1e-6) {
+                    bad++;
+                }
+            }
+        }
+    }
+
+    printf("[FA KV] kv=%u nhk=%u gqa=%u: %.3f ms (%.1f ns/row/head), verify %s, bad %u\n", kv, nhk, gqa, ms,
+           ns_per_row_head, verify ? "on" : "off", bad);
+    delete l;
+    hlthunk_close(fd);
+    printf("[FA KV %s]\n", (bad == 0) ? "PASS" : "FAIL");
+    return bad == 0 ? 0 : 1;
 }
 
 int rung_q8_perf() {
@@ -3985,7 +4163,7 @@ int rung_tpc_replay() {
     const uint32_t qid   = g_qid_override ? g_qid_override : 20u;
     const uint64_t seq   = s.submit_at(cb_va, cb_size, qid);
     uint32_t       st    = 0;
-    const bool     cs_ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
+    const bool     cs_ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
     printf("[RPL %s] replay qid %u (seq %llu, status %u)\n", cs_ok ? "PASS" : "FAIL", qid,
            (unsigned long long) seq, st);
 
@@ -6268,6 +6446,8 @@ int main(int argc, char ** argv) {
         rc = rung_q8_perf();
     } else if (rung == "q8_ab") {
         rc = rung_q8_ab();
+    } else if (rung == "fattn_kv") {
+        rc = rung_fattn_kv();
     } else if (rung == "pad_probe") {
         rc = rung_pad_probe();
     } else if (rung == "x2_zp_probe") {

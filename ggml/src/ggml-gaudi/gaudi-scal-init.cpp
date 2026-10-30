@@ -542,7 +542,7 @@ bool submit_qman_program(hlthunk_session & s, const std::vector<uint8_t> & bytes
     }
     const uint64_t seq    = s.submit(cb, submit_bytes, qid);
     uint32_t       status = 0xFFFF;
-    const bool     ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &status);
+    const bool     ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &status);
     s.free_cb(cb);
     if (!ok && err != nullptr) {
         *err = "mme dccm load: program did not complete (status " + std::to_string(status) + ")";
@@ -822,7 +822,7 @@ bool scal_init_write_hbm(int fd, const hbm_pool & pool, uint32_t core_id, const 
     if (s.alloc_cb(cb, b.bytes().size())) {
         memcpy(cb.host, b.bytes().data(), b.bytes().size());
         const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.copy_qid());
-        ok                 = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us);
+        ok                 = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us());
         s.free_cb(cb);
     }
     hlthunk_memory_unmap(fd, src_va);
@@ -859,7 +859,7 @@ bool scal_init_read_back(int fd, void * dst, uint64_t device_va, uint32_t size, 
     if (s.alloc_cb(cb, b.bytes().size())) {
         memcpy(cb.host, b.bytes().data(), b.bytes().size());
         const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.copy_qid());
-        ok                 = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us);
+        ok                 = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us());
         s.free_cb(cb);
     }
     hlthunk_memory_unmap(fd, dst_va);
