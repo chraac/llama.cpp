@@ -2652,6 +2652,141 @@ int rung_pad_probe() {
     return rc;
 }
 
+// s4_probe — the i8 SHUFFLE's direction encoding on real silicon
+// (kernels/s4_probe_gaudi2.c). K28's "64-row work items" shape rests on one
+// question: can a byte SHUFFLE move data across the 256-lane register's 64-lane
+// groups? The simulator says the gather is group-relative (source =
+// 64*(lane>>6) + (dir & 0x7f)), which makes a per-group broadcast of four
+// different activation bytes impossible in one instruction. The card is the
+// authority, so this rung stages x[i] = i and a handful of direction tables and
+// prints, per group, the source offset each lane actually read.
+//
+//   lane L reads src[?]  with dir = 0x80|i for every lane
+//   -> i (absolute)      => a split-item GEMV is buildable as designed
+//   -> 64*(L>>6)+i       => group-relative: the shape needs a re-laid-out
+//                           activation plane (the K28' form in the handover)
+int rung_s4_probe() {
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[S4PROBE FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[S4PROBE FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint64_t bytes = 256;
+    uint64_t       x_va = 0, dir_va = 0, od_va = 0, ol_va = 0, oa_va = 0;
+    {
+        uint64_t * vas[5] = { &x_va, &dir_va, &od_va, &ol_va, &oa_va };
+        for (int i = 0; i < 5; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[S4PROBE FAIL] DRAM alloc %d\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[S4PROBE FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    std::vector<uint8_t> x(bytes), dir(bytes), zero(bytes, 0);
+    for (int i = 0; i < 256; i++) {
+        x[i] = (uint8_t) i;
+    }
+
+    // per_element=false: every lane gets 0x80|dir_index (a constant table).
+    // per_element=true : dir[i] = 0x80|(i>>6), the table a split-4 kernel would
+    // build from LANE_ID -- this is what the kernel's own build is compared to.
+    auto run = [&](bool per_element, uint8_t dir_index, std::vector<uint8_t> & odef,
+                   std::vector<uint8_t> & olid, std::vector<uint8_t> & oauto) {
+        for (int i = 0; i < 256; i++) {
+            dir[i] = (uint8_t) (0x80 | (per_element ? (i >> 6) : dir_index));
+        }
+        if (!s.copy_h2d_direct(x_va, x.data(), bytes) || !s.copy_h2d_direct(dir_va, dir.data(), bytes) ||
+            !s.copy_h2d_direct(od_va, zero.data(), bytes) || !s.copy_h2d_direct(ol_va, zero.data(), bytes) ||
+            !s.copy_h2d_direct(oa_va, zero.data(), bytes)) {
+            return false;
+        }
+        gaudi_launch_desc desc = {};
+        desc.kernel_name    = "ggml_s4_probe";
+        desc.index_space[0] = 1;
+        for (int i = 0; i < 2; i++) {
+            desc.tensors[i]              = {};
+            desc.tensors[i].device_addr  = i == 0 ? x_va : dir_va;
+            desc.tensors[i].dims[0]      = 256;
+            desc.tensors[i].element_size = 1;
+        }
+        const uint64_t outs[3] = { od_va, ol_va, oa_va };
+        for (int i = 0; i < 3; i++) {
+            desc.tensors[2 + i]              = {};
+            desc.tensors[2 + i].device_addr  = outs[i];
+            desc.tensors[2 + i].dims[0]      = 256;
+            desc.tensors[2 + i].element_size = 1;
+        }
+        desc.n_inputs  = 2;
+        desc.n_outputs = 3;
+        if (l->launch(desc) != 0 || !s.copy_d2h_direct(odef.data(), od_va, bytes) ||
+            !s.copy_d2h_direct(olid.data(), ol_va, bytes) || !s.copy_d2h_direct(oauto.data(), oa_va, bytes)) {
+            return false;
+        }
+        return true;
+    };
+
+    std::vector<uint8_t> odef(256), olid(256), oauto(256);
+    int                  rc = 0;
+
+    if (!run(false, 0, odef, olid, oauto)) {
+        printf("[S4PROBE FAIL] launch dir=0\n");
+        rc = 1;
+    } else {
+        printf("[S4PROBE] dir 0x80 (every lane), source offset read per group:");
+        const int probe_lanes[] = { 0, 63, 64, 127, 128, 191, 192, 255 };
+        for (int lane : probe_lanes) {
+            printf(" L%d=%u", lane, (unsigned) odef[lane]);
+        }
+        putchar(10);
+        printf("[S4PROBE] lane id: L0=%u L64=%u L128=%u L255=%u\n", (unsigned) olid[0], (unsigned) olid[64],
+               (unsigned) olid[128], (unsigned) olid[255]);
+        const bool absolute = odef[64] == 0 && odef[128] == 0;
+        const bool relative = odef[64] == 64 && odef[128] == 128;
+        if (relative) {
+            printf("[S4PROBE] GROUP-RELATIVE gather (source = 64*(lane>>6) + idx): a per-group "
+                   "broadcast of 4 different bytes is NOT one instruction\n");
+        } else if (absolute) {
+            printf("[S4PROBE] ABSOLUTE gather: the split-4 shape is buildable as designed\n");
+        } else {
+            printf("[S4PROBE] UNEXPECTED map — record the numbers above\n");
+        }
+    }
+
+    // the direction a kernel builds from LANE_ID must match a host table with
+    // the same per-element values (dir[i] = 0x80|(i>>6))
+    if (!run(true, 0, odef, olid, oauto)) {
+        printf("[S4PROBE FAIL] launch per-element dir\n");
+        rc = 1;
+    } else {
+        printf("[S4PROBE] lane-id-built direction == host-built per-element table: %s\n",
+               memcmp(oauto.data(), odef.data(), 256) == 0 ? "yes" : "no");
+    }
+
+    delete l;
+    hlthunk_close(fd);
+    return rc;
+}
+
 // x2_zp_probe — which operand does `v_i8_mac_x2_zp_b`'s zero point subtract
 // from, and is the x2 lane map unchanged? (kernels/x2_zp_probe_gaudi2.c)
 //
@@ -6517,6 +6652,8 @@ int main(int argc, char ** argv) {
         rc = rung_fattn_kv();
     } else if (rung == "pad_probe") {
         rc = rung_pad_probe();
+    } else if (rung == "s4_probe") {
+        rc = rung_s4_probe();
     } else if (rung == "x2_zp_probe") {
         rc = rung_x2_zp_probe();
     } else if (rung == "imac_probe") {

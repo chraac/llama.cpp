@@ -82,4 +82,8 @@ extern unsigned char _binary___unary_softplus_gaudi2_o_end[];
 // 128-lane load past dims[0] (K29-M0)
 extern unsigned char _binary___bf16_probe_gaudi2_o_start[];
 extern unsigned char _binary___bf16_probe_gaudi2_o_end[];
+// K28: Q4_0 decode GEMV with 64-row work items / four k-partitions per row
+// probe: LANE_ID_1b + i8 SHUFFLE with an absolute (0x80|idx) direction
+extern unsigned char _binary___s4_probe_gaudi2_o_start[];
+extern unsigned char _binary___s4_probe_gaudi2_o_end[];
 }

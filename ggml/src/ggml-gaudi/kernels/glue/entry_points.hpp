@@ -76,7 +76,10 @@ enum ggml_gaudi2_kernel : uint32_t {
     // probe (not a ggml op): the 128-lane bf16 MAC, its income, the f32->bf16
     // rounding and a 128-lane load past dims[0] (K29-M0)
     GGML_GAUDI2_KERNEL_BF16_PROBE = 28,
-    GGML_GAUDI2_KERNEL_COUNT     = 29,
+    // probe (not a ggml op): LANE_ID_1b, and the i8 SHUFFLE's direction
+    // encoding (it gathers inside the lane's own 64-lane group)
+    GGML_GAUDI2_KERNEL_S4_PROBE = 29,
+    GGML_GAUDI2_KERNEL_COUNT    = 30,
 };
 
 }  // namespace ggml::gaudi::glue

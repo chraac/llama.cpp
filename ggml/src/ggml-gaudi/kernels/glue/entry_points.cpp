@@ -51,6 +51,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___unary_sigmoid_gaudi2_o_start, _binary___unary_sigmoid_gaudi2_o_end},
     {_binary___unary_softplus_gaudi2_o_start, _binary___unary_softplus_gaudi2_o_end},
     {_binary___bf16_probe_gaudi2_o_start, _binary___bf16_probe_gaudi2_o_end},
+    {_binary___s4_probe_gaudi2_o_start, _binary___s4_probe_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -83,6 +84,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_unary_sigmoid_gaudi2",
     "ggml_unary_softplus_gaudi2",
     "ggml_bf16_probe_gaudi2",
+    "ggml_s4_probe",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1090,6 +1092,42 @@ tpc_lib_api::GlueCodeReturn instantiate_set_rows(const tpc_lib_api::HabanaKernel
     return copy_elf(blobs[kernel], out_defs);
 }
 
+// K28 probe: LANE_ID_1b and the per-lane-group i8 SHUFFLE direction.
+tpc_lib_api::GlueCodeReturn instantiate_s4_probe(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 2 || in_defs->outputTensorNr != 3) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_I8 ||
+        in_defs->inputTensors[1].geometry.dataType != DATA_U8 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_I8 ||
+        in_defs->outputTensors[1].geometry.dataType != DATA_I8 ||
+        in_defs->outputTensors[2].geometry.dataType != DATA_I8) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    for (int t = 0; t < 2; t++) {
+        if (in_defs->inputTensors[t].geometry.maxSizes[0] != 256) {
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        }
+    }
+    for (int t = 0; t < 3; t++) {
+        if (in_defs->outputTensors[t].geometry.maxSizes[0] != 256) {
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        }
+    }
+    out_defs->indexSpaceRank = 5;
+    for (int d = 0; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, 256);
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, 256);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 0, 256);
+    map_dim_const(out_defs->outputTensorAccessPattern[1], 0, 256);
+    map_dim_const(out_defs->outputTensorAccessPattern[2], 0, 256);
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_S4_PROBE], out_defs);
+}
+
 }  // namespace
 
 }  // namespace ggml::gaudi::glue
@@ -1189,6 +1227,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_unary_f32(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_BF16_PROBE:
                     return ggml::gaudi::glue::instantiate_bf16_probe(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_S4_PROBE:
+                    return ggml::gaudi::glue::instantiate_s4_probe(in_defs, out_defs);
             }
         }
     }
