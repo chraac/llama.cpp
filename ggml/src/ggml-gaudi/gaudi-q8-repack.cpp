@@ -237,6 +237,84 @@ void q6_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
     }
 }
 
+// Q4_K (D1): the first *affine* type the backend carries. ggml's block is
+// {ggml_half d; ggml_half dmin; uint8_t scales[12]; uint8_t qs[128]} = 144 B
+// for QK_K = 256 — d and dmin LEAD the block (Q6_K's d is last). Each of the 8
+// 32-element sub-blocks owns a 6-bit scale and a 6-bit min, packed
+// interleaved across the 12 bytes (get_scale_min_k4's layout, spelled out
+// below because the reference is a static inline in ggml-quants.c), and the
+// dequant is `d*sc*q - dmin*m` with q unsigned in [0,15].
+//
+// Two planes come out of the host decode: `d * sc6` and `dmin * m6`, both fp16
+// per (row, 32-element sub-block). The kernel multiplies the int8 dot by the
+// first and **subtracts the second times the activation's own block sum** —
+// the min is per row and per block, so it cannot ride in the MAC's immediate
+// bias (the Q4_0/Q6_K form), and the sum is why Q4_K has a quantizer variant
+// that emits one f32 per block.
+//
+// The nibble plane is Q4_0's byte layout: byte `s*16 + j` carries element
+// `32s + j` in the low nibble and `32s + j + 16` in the high one, so the x2
+// MAC's two products are two elements of the SAME sub-block and one int32
+// accumulator covers it. ggml stores the pair (j, j+32) — two *different*
+// sub-blocks — so this function re-pairs them; copying the byte verbatim
+// would put two sub-blocks under one scale.
+namespace {
+// get_scale_min_k4 (ggml-quants.c): 12 bytes hold 8 scales then 8 mins, with
+// the high 4 bits of scales[4..7] living in the high 2 bits of scales[0..3].
+void q4_k_scale_min(uint32_t j, const uint8_t * q, uint8_t & sc, uint8_t & m) {
+    if (j < 4) {
+        sc = q[j] & 63;
+        m  = q[j + 4] & 63;
+    } else {
+        sc = (uint8_t) ((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
+        m  = (uint8_t) ((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+}  // namespace
+
+void q4_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                      uint16_t * dst_d, uint16_t * dst_m) {
+    const uint32_t  nsuper = k / 256;  // QK_K super-blocks
+    const uint8_t * s      = (const uint8_t *) src;
+
+    for (uint32_t row = 0; row < n; ++row) {
+        const uint32_t  blk     = row / 256;
+        const uint32_t  loc     = row % 256;
+        const uint32_t  pos     = 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
+        const uint8_t * blk_src = s + (size_t) row * nsuper * 144;
+        for (uint32_t b = 0; b < nsuper; ++b) {
+            const uint8_t * blk_data = blk_src + (size_t) b * 144;
+            uint16_t        d_bits, dmin_bits;
+            memcpy(&d_bits, blk_data, 2);
+            memcpy(&dmin_bits, blk_data + 2, 2);
+            const float     d      = f16_to_f32(d_bits);
+            const float     dmin   = f16_to_f32(dmin_bits);
+            const uint8_t * scales = blk_data + 4;
+            const uint8_t * qs     = blk_data + 16;
+
+            for (uint32_t sb = 0; sb < 8; ++sb) {
+                uint8_t sc6, m6;
+                q4_k_scale_min(sb, scales, sc6, m6);
+                const uint32_t s_abs = b * 8 + sb;
+                dst_d[(size_t) s_abs * n_pad + row] = f32_to_f16(d * (float) sc6);
+                dst_m[(size_t) s_abs * n_pad + row] = f32_to_f16(dmin * (float) m6);
+
+                // sub-block pair t owns qs bytes [32t, 32t+32); the even
+                // sub-block is the LOW nibble of each byte, the odd one the
+                // HIGH nibble, and byte l is element 32*sb + l
+                const uint32_t t     = sb / 2;
+                const uint32_t shift = (sb & 1) ? 4u : 0u;
+                for (uint32_t j = 0; j < 16; ++j) {
+                    const uint8_t lo = (uint8_t) ((qs[32 * t + j] >> shift) & 0x0F);
+                    const uint8_t hi = (uint8_t) ((qs[32 * t + j + 16] >> shift) & 0x0F);
+                    dst_q[(size_t) (s_abs * 16 + j) * n_pad + blk * 256 + pos] =
+                        (uint8_t) (lo | (hi << 4));
+                }
+            }
+        }
+    }
+}
+
 void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                        float * dst_d) {
     const uint32_t  nb = k / 32;

@@ -91,7 +91,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32 = 33,
     // D1: Q6_K GEMV (6-bit super-block decoded on the host, per-16 sub-scale)
     GGML_GAUDI2_KERNEL_GEMV_Q6_K = 34,
-    GGML_GAUDI2_KERNEL_COUNT    = 35,
+    // D1: Q4_K GEMV (affine: d*sc*q - dmin*m, min term via the block sums) and
+    // its activation quantizer variant that emits those sums
+    GGML_GAUDI2_KERNEL_GEMV_Q4_K      = 35,
+    GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1S = 36,
+    GGML_GAUDI2_KERNEL_COUNT    = 37,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

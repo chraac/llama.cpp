@@ -91,6 +91,22 @@ void q6_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
 // the small integers {-12..12}, so the int8 MAC serves the whole 32-block).
 bool gaudi_mxfp4_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d);
 
+// create-or-get the Q4_K triple the int8 GEMV reads (D1). Three planes: the
+// packed nibble bytes (Q4_0's layout, re-paired to (j, j+16) inside a 32-element
+// sub-block), fp16 `d * sc6` per (row, sub-block) and fp16 `dmin * m6` per
+// (row, sub-block). Q4_K is affine with a per-sub-block minimum, so the kernel
+// needs both scales and a per-block activation sum. K must be a 256 multiple.
+bool gaudi_q4_k_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
+                       uint64_t & w_m);
+
+// host-side Q4_K decode + permutation: `src` is row-contiguous Q4_K (n rows of
+// K/256 144-byte super-blocks {fp16 d; fp16 dmin; uint8_t scales[12];
+// uint8_t qs[128]}). dst_q byte (s*16 + j)*n_pad + blk*256 + pos holds elements
+// 32s+j (low nibble) and 32s+j+16 (high); dst_d / dst_m element
+// (b*8 + s)*n_pad + row hold d*sc6 and dmin*m6 for that sub-block.
+void q4_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                      uint16_t * dst_d, uint16_t * dst_m);
+
 // the 256-byte E2M1 decode table (16 entries replicated 16x) the kernel gathers
 // through v_i8_shuffle_b; uploaded once per fd, 0 on failure
 uint64_t gaudi_mxfp4_lut(int fd);

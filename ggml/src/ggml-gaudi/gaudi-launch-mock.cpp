@@ -311,7 +311,58 @@ class mock_launcher : public launcher {
         return 0;
     }
 
-    // Q8_0 GEMV reference over the REPACKED layout — this is the executable
+    // D1: the quantizer variant that also emits the per-block sum of the
+    // quantized values (Q4_K's affine min term). Same q/d arithmetic as above;
+    // the sum is over the int8 counts, so it is exact.
+    int compute_quantize_q8_1s(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 1 || d.n_outputs != 3) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_quantize_q8_1s: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];
+        const gaudi_tensor_view & xq = d.tensors[1];
+        const gaudi_tensor_view & xd = d.tensors[2];
+        const gaudi_tensor_view & xs = d.tensors[3];
+        if (x.element_size != 4 || xq.element_size != 1 || xd.element_size != 4 ||
+            xs.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_quantize_q8_1s: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        const uint32_t k  = x.dims[0];
+        const uint32_t nb = k / 32;
+        const uint32_t nc = x.dims[1] == 0 ? 1u : x.dims[1];  // K16: batch columns
+        const float *  px = (const float *) x.device_addr;
+        int8_t *       pq = (int8_t *) xq.device_addr;
+        float *        pd = (float *) xd.device_addr;
+        float *        ps = (float *) xs.device_addr;
+
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t b = 0; b < nb; b++) {
+                const uint32_t k0 = b * 32;
+                float          amax = 0.0f;
+                for (uint32_t i = 0; i < 32; i++) {
+                    const float v = fabsf(px[c * k + k0 + i]);
+                    amax          = v > amax ? v : amax;
+                }
+                const float scale = amax / 63.0f;
+                const float id    = amax != 0.0f ? 1.0f / scale : 0.0f;
+                int         sum   = 0;
+                for (uint32_t i = 0; i < 32; i++) {
+                    float q = px[c * k + k0 + i] * id;
+                    q       = q > 63.0f ? 63.0f : (q < -63.0f ? -63.0f : q);
+                    const int8_t qi    = (int8_t) roundf(q);
+                    pq[c * k + k0 + i] = qi;
+                    sum += qi;
+                }
+                pd[c * nb + b] = scale;
+                ps[c * nb + b] = (float) sum;
+            }
+        }
+        return 0;
+    }
+
+
     // statement of the kernel's data contract (q8_0-plan.md §3): within each
     // 256-row block, byte position p carries row (p>>1) + 128*(p&1), and the
     // weight scales stay in natural row order.
@@ -550,6 +601,69 @@ class mock_launcher : public launcher {
                     }
                     acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) sb * n_pad + row]) *
                            dx[c * nb + sb / 2];
+                }
+                po[c * n + row] = acc;
+            }
+        }
+        return 0;
+    }
+
+    // Q4_K (D1) reference over the repacked planes. Q4_K is affine —
+    // `d*sc*q - dmin*m` — so per 32-element sub-block the dot is
+    // `(int dot * w_d - w_m * block_sum) * activation_scale`. The packed byte
+    // carries element 32s+j in its LOW nibble and 32s+j+16 in its HIGH one
+    // (the repack re-pairs ggml's (j, j+32) so both belong to one sub-block).
+    int compute_gemv_q4_k(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 6 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_k_lanes: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K, n}
+        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32, n}
+        const gaudi_tensor_view & xs = d.tensors[2];  // x_s {K/32, n}
+        const gaudi_tensor_view & wq = d.tensors[3];  // w_q flat {(K/2)*N_pad}
+        const gaudi_tensor_view & wd = d.tensors[4];  // w_d {N_pad, K/32}
+        const gaudi_tensor_view & wm = d.tensors[5];  // w_m {N_pad, K/32}
+        const gaudi_tensor_view & o  = d.tensors[6];
+
+        if (x.element_size != 1 || xd.element_size != 4 || xs.element_size != 4 ||
+            wq.element_size != 1 || wd.element_size != 2 || wm.element_size != 2 ||
+            o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_k_lanes: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        const uint32_t k      = x.dims[0];
+        const uint32_t nb     = k / 32;
+        const uint32_t n_pad  = wd.dims[0];
+        const uint32_t n      = o.dims[0];
+        const uint32_t nc     = o.dims[1] == 0 ? 1u : o.dims[1];  // K16: batch columns
+
+        const int8_t *   qx = (const int8_t *) x.device_addr;
+        const float *    dx = (const float *) xd.device_addr;
+        const float *    sx = (const float *) xs.device_addr;
+        const uint8_t *  qw = (const uint8_t *) wq.device_addr;
+        const uint16_t * dw = (const uint16_t *) wd.device_addr;
+        const uint16_t * mw = (const uint16_t *) wm.device_addr;
+        float *          po = (float *) o.device_addr;
+
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t row = 0; row < n; row++) {
+                const uint32_t blk = row / 256;
+                const uint32_t loc = row % 256;
+                const uint32_t pos =
+                    blk * 256 + (4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1));
+                float acc = 0.0f;
+                for (uint32_t s = 0; s < nb; s++) {
+                    int32_t isum = 0;
+                    for (uint32_t j = 0; j < 16; j++) {
+                        const uint8_t byte = qw[(size_t) (s * 16 + j) * n_pad + pos];
+                        isum += (int32_t) (byte & 0x0F) * (int32_t) qx[c * k + s * 32 + j];
+                        isum += (int32_t) (byte >> 4) * (int32_t) qx[c * k + s * 32 + j + 16];
+                    }
+                    const float scale = GGML_FP16_TO_FP32(dw[(size_t) s * n_pad + row]);
+                    const float mn    = GGML_FP16_TO_FP32(mw[(size_t) s * n_pad + row]);
+                    acc += ((float) isum * scale - mn * sx[c * nb + s]) * dx[c * nb + s];
                 }
                 po[c * n + row] = acc;
             }
@@ -1013,6 +1127,10 @@ class mock_launcher : public launcher {
             return compute_quantize_q8_1(d);
         }
 
+        if (strcmp(d.kernel_name, "ggml_quantize_q8_1s") == 0) {
+            return compute_quantize_q8_1s(d);
+        }
+
         if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes") == 0 ||
             strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_tok4") == 0) {
             return compute_gemv_q8_0(d);
@@ -1039,6 +1157,10 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_gemv_q6_k_lanes") == 0) {
             return compute_gemv_q6_k(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_k_lanes") == 0) {
+            return compute_gemv_q4_k(d);
         }
 
         if (strcmp(d.kernel_name, "ggml_gemv_mxfp4_lanes") == 0 ||
