@@ -100,7 +100,15 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_K35_PROBE = 37,
     // K36: token-tiled Q4_K GEMV (prefill, 4 columns share each weight load)
     GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4 = 38,
-    GGML_GAUDI2_KERNEL_COUNT    = 39,
+    // K37: Q5_K GEMV (Q4_K's affine split with 5-bit codes in a byte plane)
+    // and its prefill tile
+    GGML_GAUDI2_KERNEL_GEMV_Q5_K      = 39,
+    GGML_GAUDI2_KERNEL_GEMV_Q5_K_TOK4 = 40,
+    // K38: IQ4_XS GEMV (kvalues_iq4nl through the shuffle LUT, signed f32
+    // scale plane) and its prefill tile
+    GGML_GAUDI2_KERNEL_GEMV_IQ4_XS      = 41,
+    GGML_GAUDI2_KERNEL_GEMV_IQ4_XS_TOK4 = 42,
+    GGML_GAUDI2_KERNEL_COUNT    = 43,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

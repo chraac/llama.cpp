@@ -671,6 +671,66 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // Q5_K (K37) reference over the repacked planes. Q4_K's affine arithmetic
+    // with a one-byte-per-element code plane: dst = (dot * w_d - w_m * sum) *
+    // activation_scale per 32-element sub-block.
+    int compute_gemv_q5_k(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 6 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q5_k_lanes: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K, n}
+        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32, n}
+        const gaudi_tensor_view & xs = d.tensors[2];  // x_s {K/32, n}
+        const gaudi_tensor_view & wq = d.tensors[3];  // w_q flat {K*N_pad}
+        const gaudi_tensor_view & wd = d.tensors[4];  // w_d {N_pad, K/32}
+        const gaudi_tensor_view & wm = d.tensors[5];  // w_m {N_pad, K/32}
+        const gaudi_tensor_view & o  = d.tensors[6];
+
+        if (x.element_size != 1 || xd.element_size != 4 || xs.element_size != 4 ||
+            wq.element_size != 1 || wd.element_size != 2 || wm.element_size != 2 ||
+            o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q5_k_lanes: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        const uint32_t k     = x.dims[0];
+        const uint32_t nb    = k / 32;
+        const uint32_t n_pad = wd.dims[0];
+        const uint32_t n     = o.dims[0];
+        const uint32_t nc    = o.dims[1] == 0 ? 1u : o.dims[1];  // K16: batch columns
+
+        const int8_t *   qx = (const int8_t *) x.device_addr;
+        const float *    dx = (const float *) xd.device_addr;
+        const float *    sx = (const float *) xs.device_addr;
+        const uint8_t *  qw = (const uint8_t *) wq.device_addr;
+        const uint16_t * dw = (const uint16_t *) wd.device_addr;
+        const uint16_t * mw = (const uint16_t *) wm.device_addr;
+        float *          po = (float *) o.device_addr;
+
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t row = 0; row < n; row++) {
+                const uint32_t blk = row / 256;
+                const uint32_t loc = row % 256;
+                const uint32_t pos =
+                    blk * 256 + (4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1));
+                float acc = 0.0f;
+                for (uint32_t s = 0; s < nb; s++) {
+                    int32_t isum = 0;
+                    for (uint32_t m = 0; m < 32; m++) {
+                        const uint8_t code = qw[(size_t) (s * 32 + m) * n_pad + pos];
+                        isum += (int32_t) code * (int32_t) qx[c * k + s * 32 + m];
+                    }
+                    const float scale = GGML_FP16_TO_FP32(dw[(size_t) s * n_pad + row]);
+                    const float mn    = GGML_FP16_TO_FP32(mw[(size_t) s * n_pad + row]);
+                    acc += ((float) isum * scale - mn * sx[c * nb + s]) * dx[c * nb + s];
+                }
+                po[c * n + row] = acc;
+            }
+        }
+        return 0;
+    }
+
     // MXFP4 (K19) reference over the repacked planes: the packed byte is Q4_0's,
     // the nibble decodes through ggml's E2M1-doubled table (kvalues_fp4), and
     // the block scale is f32 = 2^(e-128).
@@ -1169,6 +1229,20 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_gemv_mxfp4_lanes") == 0 ||
             strcmp(d.kernel_name, "ggml_gemv_mxfp4_lanes_tok4") == 0) {
+            return compute_gemv_mxfp4(d);
+        }
+
+        // K37: Q5_K — same operand set as Q4_K, one code per byte
+        if (strcmp(d.kernel_name, "ggml_gemv_q5_k_lanes") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_q5_k_lanes_tok4") == 0 ||
+            strncmp(d.kernel_name, "ggml_gemv_q5_k_tok", 18) == 0) {
+            return compute_gemv_q5_k(d);
+        }
+
+        // K38: IQ4_XS is MXFP4's arithmetic with the kvalues_iq4nl LUT
+        if (strcmp(d.kernel_name, "ggml_gemv_iq4_xs_lanes") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_iq4_xs_lanes_tok4") == 0 ||
+            strncmp(d.kernel_name, "ggml_gemv_iq4_xs_tok", 20) == 0) {
             return compute_gemv_mxfp4(d);
         }
 

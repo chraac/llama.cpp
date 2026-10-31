@@ -883,10 +883,15 @@ struct ggml_backend_gaudi_device_impl {
             // a whole super-block. Q4_K (h23) is the first AFFINE type —
             // d*sc*q - dmin*m per 32-element sub-block — so it carries a
             // scale+min pair and its own quantizer variant that also emits the
-            // activation block sums; K must be a 256 multiple (QK_K).
+            // activation block sums; K must be a 256 multiple (QK_K). Q5_K
+            // (K37) is the same affine split with 5-bit codes in a byte plane;
+            // IQ4_XS (K38) is MXFP4's machinery with the kvalues_iq4nl table
+            // and a signed f32 scale, also a 256 multiple.
             const bool q6k       = w->type == GGML_TYPE_Q6_K && !env_off("GGML_GAUDI_Q6_K");
             const bool q4k       = w->type == GGML_TYPE_Q4_K && !env_off("GGML_GAUDI_Q4_K");
-            const bool quant     = q8 || q4 || mxfp4 || q6k || q4k;
+            const bool q5k       = w->type == GGML_TYPE_Q5_K && !env_off("GGML_GAUDI_Q5_K");
+            const bool iqx       = w->type == GGML_TYPE_IQ4_XS && !env_off("GGML_GAUDI_IQ4_XS");
+            const bool quant     = q8 || q4 || mxfp4 || q6k || q4k || q5k || iqx;
             const bool weight_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16 ||
                                    w->type == GGML_TYPE_F16 || quant;
             if (op->type != GGML_TYPE_F32 || !weight_ok || x->type != GGML_TYPE_F32) {
@@ -901,10 +906,7 @@ struct ggml_backend_gaudi_device_impl {
             if (quant && ((w->ne[0] % 32) != 0 || w->ne[0] <= 0 || w->ne[1] <= 0)) {
                 return false;
             }
-            if (q6k && (w->ne[0] % 256) != 0) {
-                return false;
-            }
-            if (q4k && (w->ne[0] % 256) != 0) {
+            if ((q6k || q4k || q5k || iqx) && (w->ne[0] % 256) != 0) {
                 return false;
             }
             // GEMV / batched GEMV: one output row per weight row, dim1 is the

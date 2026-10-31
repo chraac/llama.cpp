@@ -117,6 +117,39 @@ uint64_t gaudi_mxfp4_lut(int fd);
 void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                        float * dst_d);
 
+// create-or-get the Q5_K triple the int8 GEMV reads (K37). Q4_K's affine split
+// (`d*sc*q - dmin*m`, same 12-byte 6-bit scale/min packing) with 5-bit codes in
+// a one-byte-per-element plane: the 5th bit is folded into the byte, so the
+// kernel does no unpack. Planes: w_q (N_pad*K bytes, x2-interleaved), fp16
+// `d*sc6` and fp16 `dmin*m6` per (row, 32-element sub-block). K must be a 256
+// multiple.
+bool gaudi_q5_k_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
+                       uint64_t & w_m);
+
+// host-side Q5_K decode + permutation: `src` is row-contiguous Q5_K (n rows of
+// K/256 176-byte super-blocks {fp16 d; fp16 dmin; uint8_t scales[12];
+// uint8_t qh[32]; uint8_t qs[128]}). dst_q byte (b*256 + 32s + m)*n_pad +
+// blk*256 + pos holds the 5-bit code (nibble | qh bit << 4); dst_d / dst_m are
+// the Q4_K planes.
+void q5_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                      uint16_t * dst_d, uint16_t * dst_m);
+
+// create-or-get the IQ4_XS pair (K38): the Q4_0 nibble plane verbatim plus a
+// f32 scale plane holding the *signed* d*(ls-32) per (row, 32-element block).
+// The values come from kvalues_iq4nl, gathered through the shared LUT path.
+bool gaudi_iq4_xs_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d);
+
+// host-side IQ4_XS decode + permutation: `src` is row-contiguous IQ4_XS (n rows
+// of K/256 136-byte super-blocks {fp16 d; uint16_t scales_h; uint8_t
+// scales_l[4]; uint8_t qs[128]}); dst_q is byte-for-byte the Q4_0 plane, dst_d
+// is the N_pad x K/32 plane but f32 and signed.
+void iq4_xs_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                        float * dst_d);
+
+// the 256-byte kvalues_iq4nl table (16 signed entries replicated 16x) the IQ4_XS
+// kernel gathers; uploaded once per fd, 0 on failure
+uint64_t gaudi_iq4_xs_lut(int fd);
+
 // a 4-byte immutable scalar on the device (RMS_NORM's eps): uploaded once per
 // distinct bit pattern and cached in the fd's arena, because TPC kernels only
 // see tensors and the launcher has no scalar-parameter form.

@@ -315,6 +315,115 @@ void q4_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
     }
 }
 
+// Q5_K (K37): Q4_K's affine split with 5-bit codes. ggml's block is
+// {ggml_half d; ggml_half dmin; uint8_t scales[12]; uint8_t qh[32];
+//  uint8_t qs[128]} = 176 B for QK_K = 256, i.e. the same 6-bit scale/min
+// packing (get_scale_min_k4) and the same 32-element sub-blocks; the code is
+// `nibble | (qh bit << 4)` with q unsigned in [0,31], so the device arithmetic
+// is Q4_K's `d*sc*q - dmin*m` unchanged.
+//
+// Where the fifth bit lives: qh has one bit per element, but not in element
+// order. For the 64-element group g (g = 0..3 per super-block), dequant reads
+//   element 64g + l      (l < 32)  = qs[32g + l] low  nibble | qh[l] bit 2g
+//   element 64g + 32 + l          = qs[32g + l] high nibble | qh[l] bit 2g+1
+// so sub-block s = 2g + p reads nibble plane p of qs bytes [32g, 32g+32) and
+// qh bit (2g+p). ggml pairs (element, element+32) in one qs byte -- two
+// *different* sub-blocks -- so this function re-pairs to (j, j+16) exactly as
+// Q4_K does, through a one-byte-per-element plane: the codes are 5 bits and a
+// packed plane (nibbles + a bit plane) would need the bit folded in the kernel.
+// The byte plane is 1 B/elt = 1.45x the GGUF (the Q6_K precedent), paid for by
+// one load and zero unpack ALU per element.
+void q5_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                      uint16_t * dst_d, uint16_t * dst_m) {
+    const uint32_t  nsuper = k / 256;  // QK_K super-blocks
+    const uint8_t * s      = (const uint8_t *) src;
+
+    for (uint32_t row = 0; row < n; ++row) {
+        const uint32_t  blk     = row / 256;
+        const uint32_t  loc     = row % 256;
+        const uint32_t  pos     = 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
+        const uint8_t * blk_src = s + (size_t) row * nsuper * 176;
+        for (uint32_t b = 0; b < nsuper; ++b) {
+            const uint8_t * blk_data = blk_src + (size_t) b * 176;
+            uint16_t        d_bits, dmin_bits;
+            memcpy(&d_bits, blk_data, 2);
+            memcpy(&dmin_bits, blk_data + 2, 2);
+            const float     d      = f16_to_f32(d_bits);
+            const float     dmin   = f16_to_f32(dmin_bits);
+            const uint8_t * scales = blk_data + 4;
+            const uint8_t * qh     = blk_data + 16;
+            const uint8_t * qs     = blk_data + 48;
+
+            for (uint32_t sb = 0; sb < 8; ++sb) {
+                uint8_t sc6, m6;
+                q4_k_scale_min(sb, scales, sc6, m6);
+                const uint32_t s_abs = b * 8 + sb;
+                dst_d[(size_t) s_abs * n_pad + row] = f32_to_f16(d * (float) sc6);
+                dst_m[(size_t) s_abs * n_pad + row] = f32_to_f16(dmin * (float) m6);
+
+                // sub-block 2g reads the low nibble plane, 2g+1 the high one;
+                // both read qh bit 2g+p, one bit per element
+                const uint32_t g     = sb / 2;
+                const uint32_t shift = (sb & 1) ? 4u : 0u;
+                const uint32_t bit   = 2 * g + (sb & 1);
+                for (uint32_t m = 0; m < 32; ++m) {
+                    const uint8_t nib = (uint8_t) ((qs[32 * g + m] >> shift) & 0x0F);
+                    const uint8_t hi  = (uint8_t) ((qh[m] >> bit) & 1);
+                    // element 32*sb + m, one byte per element, x2-interleaved
+                    dst_q[(size_t) (s_abs * 32 + m) * n_pad + blk * 256 + pos] =
+                        (uint8_t) (nib | (hi << 4));
+                }
+            }
+        }
+    }
+}
+
+// IQ4_XS (K38): a *non-affine* 4-bit code book. ggml's block is
+// {ggml_half d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]} =
+// 136 B per 256 elements; per 32-element sub-block ib the 6-bit scale is
+//   ls = (scales_l[ib/2] >> 4*(ib%2) & 0xf) | ((scales_h >> 2*ib) & 3) << 4
+// and the weight scale is `d * (ls - 32)` -- SIGNED, a negative dl is legal and
+// must not be clamped.
+//
+// The nibble pairing is already the kernel's: qs byte 16*ib + j holds element
+// 32*ib + j in the low nibble and 32*ib + j + 16 in the high one, verbatim
+// Q4_0. So the packed plane is byte-for-byte Q4_0's repack layout and only the
+// scale plane differs (f32, because dl is an arbitrary signed product and the
+// kernel wants f32 anyway -- the MXFP4 form). The values themselves come from
+// the 16-entry kvalues_iq4nl table, uploaded once per fd as a 256-byte
+// replicated LUT and gathered by the i8 SHUFFLE, exactly like MXFP4's E2M1.
+void iq4_xs_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                        float * dst_d) {
+    const uint32_t  nsuper = k / 256;
+    const uint8_t * s      = (const uint8_t *) src;
+
+    for (uint32_t row = 0; row < n; ++row) {
+        const uint32_t  blk     = row / 256;
+        const uint32_t  loc     = row % 256;
+        const uint32_t  pos     = 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
+        const uint8_t * blk_src = s + (size_t) row * nsuper * 136;
+        for (uint32_t b = 0; b < nsuper; ++b) {
+            const uint8_t * blk_data = blk_src + (size_t) b * 136;
+            uint16_t        d_bits, sh;
+            memcpy(&d_bits, blk_data, 2);
+            memcpy(&sh, blk_data + 2, 2);
+            const float     d  = f16_to_f32(d_bits);
+            const uint8_t * sl = blk_data + 4;
+            const uint8_t * qs = blk_data + 8;
+
+            for (uint32_t ib = 0; ib < 8; ++ib) {
+                const uint32_t ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 0x0F) |
+                                    (((sh >> (2 * ib)) & 0x3) << 4);
+                dst_d[(size_t) (b * 8 + ib) * n_pad + row] = d * (float) ((int) ls - 32);
+                for (uint32_t j = 0; j < 16; ++j) {
+                    dst_q[(size_t) ((b * 8 + ib) * 16 + j) * n_pad + blk * 256 + pos] =
+                        qs[16 * ib + j];
+                }
+            }
+        }
+    }
+}
+
 void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                        float * dst_d) {
     const uint32_t  nb = k / 32;

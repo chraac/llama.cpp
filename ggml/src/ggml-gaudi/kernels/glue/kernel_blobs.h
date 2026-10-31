@@ -112,4 +112,14 @@ extern unsigned char _binary___gemv_q4_k_lanes_tok4_gaudi2_o_end[];
 // probe: REDUCE_MAX scope, MOV_DUAL_GROUP groups, vector convert order (K35)
 extern unsigned char _binary___k35_probe_gaudi2_o_start[];
 extern unsigned char _binary___k35_probe_gaudi2_o_end[];
+// K37: Q5_K GEMV (one 5-bit code per byte) and its prefill tile
+extern unsigned char _binary___gemv_q5_k_lanes_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q5_k_lanes_gaudi2_o_end[];
+extern unsigned char _binary___gemv_q5_k_lanes_tok4_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q5_k_lanes_tok4_gaudi2_o_end[];
+// K38: IQ4_XS GEMV (kvalues_iq4nl through the shared LUT path) and its tile
+extern unsigned char _binary___gemv_iq4_xs_lanes_gaudi2_o_start[];
+extern unsigned char _binary___gemv_iq4_xs_lanes_gaudi2_o_end[];
+extern unsigned char _binary___gemv_iq4_xs_lanes_tok4_gaudi2_o_start[];
+extern unsigned char _binary___gemv_iq4_xs_lanes_tok4_gaudi2_o_end[];
 }

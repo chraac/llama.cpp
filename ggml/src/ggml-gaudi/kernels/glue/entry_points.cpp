@@ -61,6 +61,10 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___quantize_q8_1s_gaudi2_o_start, _binary___quantize_q8_1s_gaudi2_o_end},
     {_binary___k35_probe_gaudi2_o_start, _binary___k35_probe_gaudi2_o_end},
     {_binary___gemv_q4_k_lanes_tok4_gaudi2_o_start, _binary___gemv_q4_k_lanes_tok4_gaudi2_o_end},
+    {_binary___gemv_q5_k_lanes_gaudi2_o_start, _binary___gemv_q5_k_lanes_gaudi2_o_end},
+    {_binary___gemv_q5_k_lanes_tok4_gaudi2_o_start, _binary___gemv_q5_k_lanes_tok4_gaudi2_o_end},
+    {_binary___gemv_iq4_xs_lanes_gaudi2_o_start, _binary___gemv_iq4_xs_lanes_gaudi2_o_end},
+    {_binary___gemv_iq4_xs_lanes_tok4_gaudi2_o_start, _binary___gemv_iq4_xs_lanes_tok4_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -103,6 +107,10 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_quantize_q8_1s",
     "ggml_k35_probe",
     "ggml_gemv_q4_k_lanes_tok4",
+    "ggml_gemv_q5_k_lanes",
+    "ggml_gemv_q5_k_lanes_tok4",
+    "ggml_gemv_iq4_xs_lanes",
+    "ggml_gemv_iq4_xs_lanes_tok4",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -349,8 +357,13 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_block(const tpc_lib_api::HabanaKern
 //       w_d {N_pad, K/32} f32, lut {256} u8
 //   out out {N, n} f32
 // One work point per (256-row block, column).
+//
+// K38 rides the same geometry: IQ4_XS has the same packed plane and a f32
+// (signed) scale plane, and its table is just the LUT operand's contents. Only
+// the blob differs, so the caller picks the ELF.
 tpc_lib_api::GlueCodeReturn instantiate_gemv_mxfp4(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                   tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+                                                   tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                   uint32_t blob_idx = GGML_GAUDI2_KERNEL_GEMV_MXFP4) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 5 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -426,7 +439,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_mxfp4(const tpc_lib_api::HabanaKern
     out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_MXFP4], out_defs);
+    return copy_elf(blobs[blob_idx], out_defs);
 }
 
 // D1: Q6_K GEMV. Same operand form and geometry as the Q8_0 kernel (one byte
@@ -515,8 +528,15 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q6_k(const tpc_lib_api::HabanaKerne
 //       w_q {(K/2)*N_pad} i8 (flat), w_d {N_pad, K/32} f16, w_m {N_pad, K/32} f16
 //   out out {N, n} f32
 // One work point per (256-row block, column).
+//
+// K37 rides the same operand list: Q5_K is Q4_K's affine arithmetic with 5-bit
+// codes, so x_q/x_d/x_s, the w_d/w_m scale+min planes and the output are
+// identical. Only w_q widens from one packed byte per two elements to one byte
+// per element, which is what `q5` selects.
 tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_k(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                  bool     q5       = false,
+                                                  uint32_t blob_idx = GGML_GAUDI2_KERNEL_GEMV_Q4_K) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 6 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -542,7 +562,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_k(const tpc_lib_api::HabanaKerne
         in_defs->inputTensors[1].geometry.maxSizes[1] != nc ||
         in_defs->inputTensors[2].geometry.maxSizes[0] != nb ||
         in_defs->inputTensors[2].geometry.maxSizes[1] != nc ||
-        in_defs->inputTensors[3].geometry.maxSizes[0] != (k / 2) * n_pad ||
+        in_defs->inputTensors[3].geometry.maxSizes[0] != (q5 ? k * n_pad : (k / 2) * n_pad) ||
         in_defs->inputTensors[4].geometry.maxSizes[1] != nb ||
         in_defs->inputTensors[5].geometry.maxSizes[0] != n_pad ||
         in_defs->inputTensors[5].geometry.maxSizes[1] != nb) {
@@ -592,7 +612,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_k(const tpc_lib_api::HabanaKerne
     out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q4_K], out_defs);
+    return copy_elf(blobs[blob_idx], out_defs);
 }
 
 // Q2/D1: the Q8_1 quantizer WITH the per-block sum (Q4_K's companion).
@@ -1686,7 +1706,20 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4:
                     // same operands and index space as the untiled kernel;
                     // the tile is internal to the loop nest
-                    return ggml::gaudi::glue::instantiate_gemv_q4_k(in_defs, out_defs);
+                    return ggml::gaudi::glue::instantiate_gemv_q4_k(in_defs, out_defs, false,
+                                                                    ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q5_K:
+                    return ggml::gaudi::glue::instantiate_gemv_q4_k(in_defs, out_defs, true,
+                                                                    ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q5_K);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q5_K_TOK4:
+                    return ggml::gaudi::glue::instantiate_gemv_q4_k(in_defs, out_defs, true,
+                                                                    ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q5_K_TOK4);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_IQ4_XS:
+                    return ggml::gaudi::glue::instantiate_gemv_mxfp4(in_defs, out_defs,
+                                                                     ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_IQ4_XS);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_IQ4_XS_TOK4:
+                    return ggml::gaudi::glue::instantiate_gemv_mxfp4(in_defs, out_defs,
+                                                                     ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_IQ4_XS_TOK4);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_MUL_F32:
                     return ggml::gaudi::glue::instantiate_mul_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_RMS_NORM_F32:

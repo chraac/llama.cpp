@@ -23,7 +23,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 # silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
 # loop below.
-foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 cast_f32_to_bf16 cast_f32_to_f16 gated_delta_net_f32 flash_attn_ext_f32 wait_so wait_idx signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemv_q8_0_lanes gemv_q4_0_lanes gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
+foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 cast_f32_to_bf16 cast_f32_to_f16 gated_delta_net_f32 flash_attn_ext_f32 wait_so wait_idx signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemv_q8_0_lanes gemv_q4_0_lanes gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q5_k_lanes gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
@@ -317,6 +317,72 @@ foreach(pair 4_4 4_2 2_4 4_8 2_2)
                 ${CMAKE_CURRENT_BINARY_DIR}/${k36_name}_gaudi2.tpcasm)
 endforeach()
 
+# K37: Q5_K prefill token tiling — Q4_0's tiled nest with the affine post-MAC
+# line and two weight byte planes per step (one code per element, no unpack).
+# It is cheaper per step than Q4_K's tile (2 shared vectors against 3), so the
+# 4x4 production point is inherited. A/B with
+# GGML_GAUDI_Q5K_KERNEL=ggml_gemv_q5_k_tok{T}_uj{U}.
+foreach(pair 4_4 4_2 2_4 4_8)
+    string(REPLACE "_" ";" pair_list ${pair})
+    list(GET pair_list 0 k37_tok)
+    list(GET pair_list 1 k37_uj)
+    if(pair STREQUAL "4_4")
+        set(k37_name gemv_q5_k_lanes_tok4)   # production name
+    else()
+        set(k37_name gemv_q5_k_tok${k37_tok}_uj${k37_uj})
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k37_name}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k37_tok} -DK2_UJ=${k37_uj}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q5_k_lanes_tok_gaudi2.c
+                -o ./${k37_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q5_k_lanes_tok_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k37_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${k37_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${k37_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k37_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${k37_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k37_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${k37_name}_gaudi2.tpcasm)
+endforeach()
+
+# K38: IQ4_XS prefill token tiling — the MXFP4 tile with kvalues_iq4nl and the
+# signed f32 scale plane. 4x4 is the production point (the same one MXFP4 and
+# Q4_0 chose); GGML_GAUDI_IQX_KERNEL=ggml_gemv_iq4_xs_tok2_uj4 A/Bs it.
+foreach(pair 4_4 2_4)
+    string(REPLACE "_" ";" pair_list ${pair})
+    list(GET pair_list 0 k38_tok)
+    list(GET pair_list 1 k38_uj)
+    if(pair STREQUAL "4_4")
+        set(k38_name gemv_iq4_xs_lanes_tok4)   # production name
+    else()
+        set(k38_name gemv_iq4_xs_tok${k38_tok}_uj${k38_uj})
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k38_name}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k38_tok} -DK2_UJ=${k38_uj}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_iq4_xs_lanes_tok_gaudi2.c
+                -o ./${k38_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_iq4_xs_lanes_tok_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k38_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${k38_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${k38_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k38_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${k38_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k38_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${k38_name}_gaudi2.tpcasm)
+endforeach()
+
 # K14 upper-bound probe on the unrolled Q4_0 kernel (broadcasts hoisted, so its
 # arithmetic is deliberately wrong). GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_xhoist.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.o
@@ -444,7 +510,7 @@ endforeach()
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
-foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q4_k_lanes_tok4)
+foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null
@@ -508,7 +574,7 @@ target_include_directories(ggml_gaudi_kernels_glue PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/glue ${HABANATOOLS_INCLUDE})
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
-foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 gated_delta_net_f32 flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q8_0 gemv_mxfp4 gemv_q6_k gemv_q4_k gemv_q8_splitk unary_f32)
+foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 gated_delta_net_f32 flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q8_0 gemv_mxfp4 gemv_q6_k gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32)
     add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue
