@@ -52,6 +52,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___unary_softplus_gaudi2_o_start, _binary___unary_softplus_gaudi2_o_end},
     {_binary___bf16_probe_gaudi2_o_start, _binary___bf16_probe_gaudi2_o_end},
     {_binary___s4_probe_gaudi2_o_start, _binary___s4_probe_gaudi2_o_end},
+    {_binary___ld_probe_gaudi2_o_start, _binary___ld_probe_gaudi2_o_end},
+    {_binary___get_rows_f32_gaudi2_o_start, _binary___get_rows_f32_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -85,6 +87,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_unary_softplus_gaudi2",
     "ggml_bf16_probe_gaudi2",
     "ggml_s4_probe",
+    "ggml_ld_probe",
+    "ggml_get_rows_f32",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1128,6 +1132,94 @@ tpc_lib_api::GlueCodeReturn instantiate_s4_probe(const tpc_lib_api::HabanaKernel
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_S4_PROBE], out_defs);
 }
 
+// K28' probe: one work point. x {256} i8 in; the 32-bit / 16-bit / 8-bit
+// global scalar broadcasts and the byte-cast of the 32-bit one out, stored with
+// their own widths so nothing is truncated by a cast.
+tpc_lib_api::GlueCodeReturn instantiate_ld_probe(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 1 || in_defs->outputTensorNr != 4) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_I8 ||
+        in_defs->inputTensors[0].geometry.maxSizes[0] != 256) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    const TensorDataType dt[4]  = { DATA_I32, DATA_I16, DATA_I8, DATA_I8 };
+    const uint64_t        sz[4] = { 64, 128, 256, 256 };
+    for (int i = 0; i < 4; i++) {
+        if (in_defs->outputTensors[i].geometry.dataType != dt[i] ||
+            in_defs->outputTensors[i].geometry.maxSizes[0] != sz[i]) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+    out_defs->indexSpaceRank = 5;
+    for (int d = 0; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, 256);
+    for (int i = 0; i < 4; i++) {
+        map_dim_const(out_defs->outputTensorAccessPattern[i], 0, sz[i]);
+    }
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_LD_PROBE], out_defs);
+}
+
+// h20: GET_ROWS gather, f32 table + i32 indices -> f32 rows.
+//   in  table {NC, nrows} f32, idx {nr} i32
+//   out dst {NC, nr} f32
+// Index space: dim0 = 64-lane column blocks, dim1 = output rows. The source row
+// is data-dependent, so the table's row axis is a whole-plane range (the kernel
+// resolves it from the index) and only its width is a per-work-point bound.
+tpc_lib_api::GlueCodeReturn instantiate_get_rows_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                     tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 2 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->inputTensors[1].geometry.dataType != DATA_I32 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t nc = in_defs->outputTensors[0].geometry.maxSizes[0];
+    const uint64_t nr = in_defs->outputTensors[0].geometry.maxSizes[1];
+    if (nc == 0 || nr == 0 || in_defs->inputTensors[0].geometry.maxSizes[0] != nc ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != nr) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank      = 5;
+    out_defs->indexSpaceGeometry[0] = (nc + 63) / 64;
+    out_defs->indexSpaceGeometry[1] = nr;
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // table: width per work point, rows whole (the row comes from the index)
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, nc);
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 1,
+                  in_defs->inputTensors[0].geometry.maxSizes[1]);
+
+    // idx: one element per output row
+    out_defs->inputTensorAccessPattern[1].mapping[0].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[1].mapping[0].a             = 1;
+    out_defs->inputTensorAccessPattern[1].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[0].end_b         = 0;
+
+    // dst: a 64-lane column block per work point, row by index-space dim1
+    out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 64;
+    out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 63;
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GET_ROWS_F32], out_defs);
+}
+
 }  // namespace
 
 }  // namespace ggml::gaudi::glue
@@ -1229,6 +1321,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_bf16_probe(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_S4_PROBE:
                     return ggml::gaudi::glue::instantiate_s4_probe(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_LD_PROBE:
+                    return ggml::gaudi::glue::instantiate_ld_probe(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GET_ROWS_F32:
+                    return ggml::gaudi::glue::instantiate_get_rows_f32(in_defs, out_defs);
             }
         }
     }

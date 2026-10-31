@@ -1322,6 +1322,34 @@ struct ggml_backend_gaudi_device_impl {
         }
 
         // P1b: SET_ROWS, the KV-cache write. src[0] holds the f32 rows,
+        // h20: GET_ROWS gather — dst[r, t] = table[r, idx[t]]. Claimed for an
+        // f32 table and i32 indices (ggml_get_rows' own contract), one 2-D
+        // plane. The quantized-table form (the token embedding, Q4_0 here)
+        // dequantizes rows and stays on the CPU: 2 nodes, 20 KB. The gathers
+        // this targets are the delta-net's recurrent/conv state slices, which
+        // are the 27B decode graph's largest CPU-side byte mover (~224 MB of
+        // gathered rows per token over 144 nodes).
+        if (op->op == GGML_OP_GET_ROWS) {
+            const struct ggml_tensor * table = op->src[0];
+            const struct ggml_tensor * idx   = op->src[1];
+            if (table == nullptr || idx == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || table->type != GGML_TYPE_F32 || idx->type != GGML_TYPE_I32) {
+                return false;
+            }
+            if (op->ne[2] != 1 || op->ne[3] != 1 || table->ne[2] != 1 || table->ne[3] != 1) {
+                return false;
+            }
+            if (op->ne[0] != table->ne[0] || op->ne[1] != idx->ne[0] || idx->ne[1] != 1 ||
+                idx->ne[2] != 1 || idx->ne[3] != 1) {
+                return false;
+            }
+            return ggml_is_contiguous_rows(table) && ggml_is_contiguous_rows(op) &&
+                   ggml_is_contiguous(idx) && table->nb[0] == ggml_element_size(table) &&
+                   ggml_row_size(op->type, op->ne[0]) == op->nb[1];
+        }
+
         // src[1] the i64 destination rows, src[2] the cache the result views.
         // Claimed for f16/f32 caches with a 64-multiple row width (the kernel
         // writes whole 64-lane blocks and predicates only the tail); the

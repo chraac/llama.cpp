@@ -86,4 +86,10 @@ extern unsigned char _binary___bf16_probe_gaudi2_o_end[];
 // probe: LANE_ID_1b + i8 SHUFFLE with an absolute (0x80|idx) direction
 extern unsigned char _binary___s4_probe_gaudi2_o_start[];
 extern unsigned char _binary___s4_probe_gaudi2_o_end[];
+// probe (K28'): scalar-load broadcast granularity + vector-cast semantics
+extern unsigned char _binary___ld_probe_gaudi2_o_start[];
+extern unsigned char _binary___ld_probe_gaudi2_o_end[];
+// h20: GET_ROWS gather (f32 table, i32 indices)
+extern unsigned char _binary___get_rows_f32_gaudi2_o_start[];
+extern unsigned char _binary___get_rows_f32_gaudi2_o_end[];
 }

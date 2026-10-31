@@ -79,7 +79,13 @@ enum ggml_gaudi2_kernel : uint32_t {
     // probe (not a ggml op): LANE_ID_1b, and the i8 SHUFFLE's direction
     // encoding (it gathers inside the lane's own 64-lane group)
     GGML_GAUDI2_KERNEL_S4_PROBE = 29,
-    GGML_GAUDI2_KERNEL_COUNT    = 30,
+    // probe (not a ggml op): global scalar-load broadcast granularity, and what
+    // a wide->byte vector cast does (K28' operand assembly, h19)
+    GGML_GAUDI2_KERNEL_LD_PROBE = 30,
+    // h20: GET_ROWS gather (f32 table, i32 indices) — the 27B delta-net
+    // tower's largest CPU-side byte mover
+    GGML_GAUDI2_KERNEL_GET_ROWS_F32 = 31,
+    GGML_GAUDI2_KERNEL_COUNT    = 32,
 };
 
 }  // namespace ggml::gaudi::glue

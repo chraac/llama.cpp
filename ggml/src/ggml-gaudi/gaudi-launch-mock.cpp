@@ -684,6 +684,29 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // h20: GET_ROWS gather — the mirror of set_rows, with the index naming the
+    // *read* row. The index is i32 (ggml_get_rows' contract).
+    int compute_get_rows(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: get_rows: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & table = d.tensors[0];
+        const gaudi_tensor_view & o     = d.tensors[2];
+        const uint32_t            nc    = o.dims[0];
+        const uint32_t            nr    = o.dims[1] == 0 ? 1u : o.dims[1];
+
+        const int32_t * idx = (const int32_t *) d.tensors[1].device_addr;
+        const float *   pt  = (const float *) table.device_addr;
+        for (uint32_t t = 0; t < nr; t++) {
+            const int32_t row = idx[t];
+            for (uint32_t c = 0; c < nc; c++) {
+                ((float *) o.device_addr)[(size_t) t * nc + c] = pt[(size_t) row * nc + c];
+            }
+        }
+        return 0;
+    }
+
     // P1b: the KV-cache scatter. idx is the i64 plane seen as i32 pairs, so
     // the destination row of source row t is element 2t.
     int compute_set_rows(const gaudi_launch_desc & d, bool f16) {
@@ -867,6 +890,10 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_set_rows_f16") == 0) {
             return compute_set_rows(d, /*f16*/ true);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_get_rows_f32") == 0) {
+            return compute_get_rows(d);
         }
 
         if (strcmp(d.kernel_name, "ggml_set_rows_f32") == 0) {

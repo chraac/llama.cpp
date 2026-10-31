@@ -1009,6 +1009,40 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.n_outputs      = 1;
                 return l.launch(d) == 0;
             }
+        case GGML_OP_GET_ROWS:
+            {
+                // h20: the delta-net tower's gather — dst[r, t] = table[r, idx[t]].
+                // src[0] is the table (device-resident), src[1] the i32 row
+                // indices, which llama keeps on the host: P1a pins that buffer
+                // and the descriptor carries the driver VA, so the kernel reads
+                // it in place. The row is data-dependent, so the table
+                // descriptor's row axis is the whole plane.
+                const ggml_tensor * table = dst->src[0];
+                const ggml_tensor * idx   = dst->src[1];
+                if (table == nullptr || idx == nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                const uint32_t nc = (uint32_t) dst->ne[0];
+                const uint32_t nr = (uint32_t) idx->ne[0];
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = "ggml_get_rows_f32";
+                d.index_space[0] = (nc + 63) / 64;
+                d.index_space[1] = nr;              // output rows
+                d.tensors[0]     = gaudi_tensor_view(table, l.device_fd());
+                // the table may be a view with a padded row stride (the op-gate
+                // `vs0` cases): the descriptor's dim1 stride must then carry
+                // it, or the gather reads the wrong rows
+                const uint32_t es = (uint32_t) ggml_element_size(table);
+                if (table->nb[1] != (size_t) nc * es) {
+                    d.tensors[0].strides[1] = (uint32_t) (table->nb[1] / es);
+                }
+                d.tensors[1]     = { gaudi_tensor_addr(idx, l.device_fd()), { nr, 0, 0, 0, 0 }, 4, {} };
+                d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
+                d.n_inputs       = 2;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
         case GGML_OP_SET_ROWS:
             {
                 // P1b: the KV-cache write. src[0] = the rows to store (f32),
