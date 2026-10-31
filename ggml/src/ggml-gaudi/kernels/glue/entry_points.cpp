@@ -50,6 +50,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___unary_silu_gaudi2_o_start, _binary___unary_silu_gaudi2_o_end},
     {_binary___unary_sigmoid_gaudi2_o_start, _binary___unary_sigmoid_gaudi2_o_end},
     {_binary___unary_softplus_gaudi2_o_start, _binary___unary_softplus_gaudi2_o_end},
+    {_binary___bf16_probe_gaudi2_o_start, _binary___bf16_probe_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -81,6 +82,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_unary_silu_gaudi2",
     "ggml_unary_sigmoid_gaudi2",
     "ggml_unary_softplus_gaudi2",
+    "ggml_bf16_probe_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -912,6 +914,44 @@ tpc_lib_api::GlueCodeReturn instantiate_unpack_probe(const tpc_lib_api::HabanaKe
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_UNPACK_PROBE], out_defs);
 }
 
+// K29 probe: the 128-lane bf16 path. in {128} f16 x3 + {64,2} f16, out
+// {128} f32 x5. One work point; every arm reads whole tensors.
+tpc_lib_api::GlueCodeReturn instantiate_bf16_probe(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                   tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 4 || in_defs->outputTensorNr != 5) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (in_defs->inputTensors[i].geometry.dataType != DATA_F16) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+        if (in_defs->inputTensors[i].geometry.maxSizes[0] != (i == 3 ? 64u : 128u)) {
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        }
+    }
+    for (int i = 0; i < 5; i++) {
+        if (in_defs->outputTensors[i].geometry.dataType != DATA_F32 ||
+            in_defs->outputTensors[i].geometry.maxSizes[0] != 128) {
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        }
+    }
+    out_defs->indexSpaceRank = 5;
+    for (int d = 0; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+    for (int i = 0; i < 3; i++) {
+        map_dim_const(out_defs->inputTensorAccessPattern[i], 0, 128);
+    }
+    // the load-past-dim0 probe: a genuinely two-row tensor, 64 wide
+    map_dim_const(out_defs->inputTensorAccessPattern[3], 0, 64);
+    map_dim_const(out_defs->inputTensorAccessPattern[3], 1, 2);
+    for (int i = 0; i < 5; i++) {
+        map_dim_const(out_defs->outputTensorAccessPattern[i], 0, 128);
+    }
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_BF16_PROBE], out_defs);
+}
+
 // K22: split-K Q8 GEMV. Same geometry as instantiate_gemv_quant (Q8_0) except
 // the output is the {N, S, n} partial plane and the index space is N_pad/256*S.
 tpc_lib_api::GlueCodeReturn instantiate_q8_splitk(const tpc_lib_api::HabanaKernelParams * in_defs,
@@ -1147,6 +1187,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_UNARY_SIGMOID:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_UNARY_SOFTPLUS:
                     return ggml::gaudi::glue::instantiate_unary_f32(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_BF16_PROBE:
+                    return ggml::gaudi::glue::instantiate_bf16_probe(in_defs, out_defs);
             }
         }
     }

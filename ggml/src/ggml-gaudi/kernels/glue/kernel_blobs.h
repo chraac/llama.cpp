@@ -78,4 +78,8 @@ extern unsigned char _binary___unary_sigmoid_gaudi2_o_start[];
 extern unsigned char _binary___unary_sigmoid_gaudi2_o_end[];
 extern unsigned char _binary___unary_softplus_gaudi2_o_start[];
 extern unsigned char _binary___unary_softplus_gaudi2_o_end[];
+// probe: the 128-lane bf16 MAC, its income, the f32->bf16 rounding, and a
+// 128-lane load past dims[0] (K29-M0)
+extern unsigned char _binary___bf16_probe_gaudi2_o_start[];
+extern unsigned char _binary___bf16_probe_gaudi2_o_end[];
 }
