@@ -28,6 +28,16 @@
 //     so both reductions are independent and the per-row chain has one reduce
 //     in it rather than two. k.q is a per-(head, token) constant.
 //
+// The row loop is written out two rows per iteration. That is where the
+// register file ends: four rows is 16 % faster in the simulator but spills six
+// vectors to VLM, and the spill store is scheduled in the same bundle as the
+// load that fills it (the h14 stale-spill trap). The compiler's
+// `#pragma unroll 8` on a one-row loop is better still (327,810 vs 371,206
+// cycles, no spills) but cannot live inside the token macro -- `_Pragma` there
+// breaks the expansion and tpc-clang dies -- so it needs the body written out
+// for s_in and s_out separately. Not worth it while the launch, not this
+// kernel, is the cost (plans/h21-delta-handover.md).
+//
 // Index space: dim0 = H * GDN_ROW_BLOCKS. Keep GDN_ROW_BLOCKS in sync with the
 // dispatch (gaudi-ops.cpp) and the glue (entry_points.cpp).
 
