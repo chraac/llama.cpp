@@ -95,6 +95,12 @@ class launcher {
     // alloc/copy path (the K5 lanes=rows kernel needs N-fastest weights).
     virtual int device_fd() const { return -1; }
 
+    // true only for a real TPC device: the mock CPU-computes the claimed ops
+    // and knows a fixed kernel set, so a dispatch that introduces a new kernel
+    // (the K3/K15 cast + wide GEMV) must stay off it. device_fd() is not the
+    // discriminator -- the mock returns the fake device's fd.
+    virtual bool real_device() const { return false; }
+
     // launcher-owned device scratch, cached by byte size: intermediate
     // buffers an op needs for one launch (the Q8_1 activation quantizer's
     // x_q/x_d). Launches are synchronous, so reuse across ops is safe, and

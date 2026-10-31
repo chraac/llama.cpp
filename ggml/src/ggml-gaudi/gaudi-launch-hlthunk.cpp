@@ -964,6 +964,7 @@ class hlthunk_launcher final : public launcher {
     bool batches() const override { return batch_; }
 
     int device_fd() const override { return session_ != nullptr ? session_->fd() : -1; }
+    bool real_device() const override { return true; }
 
     // launcher-owned scratch, one allocation per distinct byte size. The
     // Q8_0 dispatch asks for x_q (K B) and x_d (K/32 * 4 B) once per launch;

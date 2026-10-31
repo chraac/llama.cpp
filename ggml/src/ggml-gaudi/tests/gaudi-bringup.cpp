@@ -3677,6 +3677,15 @@ int rung_gemv_perf() {
     }
     const bool stream = strcmp(kernel, "gemv_stream") == 0;
     const bool lanes  = strcmp(kernel, "gemv_lanes") == 0;  // K5: output in lanes
+    // K3/K15: 16-bit weights AND a 16-bit activation, so the dot runs on
+    // v_bf16_mac_acc32_b / v_f16_mac_acc32_b (128 MACs, f32 accumulate) with
+    // no upconvert. Per 128 k that is 2 loads + 1 MAC against the upconvert
+    // kernels' 3 loads + 1 convert + 2 f32 MACs. halfw is the current
+    // upconvert kernel (f32 activation, 16-bit weights) -- the A/B baseline in
+    // the same rung and at the same shape.
+    const bool wide  = strcmp(kernel, "gemv_bf16a") == 0 || strcmp(kernel, "gemv_f16a") == 0;
+    const bool halfw = strcmp(kernel, "gemv_bf16") == 0 || strcmp(kernel, "gemv_f16") == 0;
+    const bool f16k  = strcmp(kernel, "gemv_f16") == 0 || strcmp(kernel, "gemv_f16a") == 0;
     uint32_t   rows   = 1;
     if (strncmp(kernel, "gemv_f32_r", 10) == 0) {
         rows = (uint32_t) strtoul(kernel + 10, nullptr, 10);
@@ -3684,7 +3693,7 @@ int rung_gemv_perf() {
             printf("[GEMV PERF FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", kernel);
             return 1;
         }
-    } else if (!stream && !lanes && strcmp(kernel, "gemv_f32") != 0) {
+    } else if (!stream && !lanes && !wide && !halfw && strcmp(kernel, "gemv_f32") != 0) {
         printf("[GEMV PERF FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", kernel);
         return 1;
     }
@@ -3698,6 +3707,8 @@ int rung_gemv_perf() {
         return 1;
     }
     const uint64_t o_elems = stream ? (uint64_t) n * 64 : n;
+    const uint32_t xesz    = wide ? 2u : 4u;            // activation element size
+    const uint32_t wesz    = (wide || halfw) ? 2u : 4u; // weight element size
 
     const int fd = open_device_retry();
     if (fd < 0) {
@@ -3721,7 +3732,7 @@ int rung_gemv_perf() {
 
     uint64_t x_va = 0, w_va = 0, o_va = 0;
     {
-        const uint64_t sizes[3] = { (uint64_t) k * 4, (uint64_t) k * n * 4, o_elems * 4 };
+        const uint64_t sizes[3] = { (uint64_t) k * xesz, (uint64_t) k * n * wesz, o_elems * 4 };
         uint64_t *    vas[3]    = { &x_va, &w_va, &o_va };
         for (int i = 0; i < 3; i++) {
             const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
@@ -3744,7 +3755,7 @@ int rung_gemv_perf() {
     const bool act_sram = gemv_env_u32("GAUDI_GEMV_ACT_SRAM", 0) != 0;
     const uint64_t act_va = act_sram ? s.hw_ip().sram_base_address + 0x200000 : x_va;
     if (act_sram && (s.hw_ip().sram_base_address == 0 ||
-                     s.hw_ip().sram_size < 0x200000 + (uint64_t) k * 4)) {
+                     s.hw_ip().sram_size < 0x200000 + (uint64_t) k * xesz)) {
         printf("[GEMV PERF FAIL] GAUDI_GEMV_ACT_SRAM: SRAM too small (%llu B)\n",
                (unsigned long long) s.hw_ip().sram_size);
         hlthunk_close(fd);
@@ -3755,6 +3766,22 @@ int rung_gemv_perf() {
     std::vector<float> x(k, 1.0f), w((size_t) k * n), o((size_t) o_elems, -12345.0f);
     for (size_t i = 0; i < w.size(); i++) {
         w[i] = (float) (i / k);  // element (k,row) sits at row*K + k
+    }
+    // 16-bit staging for the wide probes. The fixture stays integer and the
+    // reference below rounds through the same function, so the check is exact:
+    // the kernel sums k copies of q16(row).
+    std::vector<uint16_t> x16, w16;
+    auto                  q16 = [&](float v) -> uint16_t {
+        return f16k ? (uint16_t) ggml_fp32_to_fp16(v) : ggml_fp32_to_bf16(v).bits;
+    };
+    if (wide || halfw) {
+        if (wide) {
+            x16.assign(k, q16(1.0f));
+        }
+        w16.resize((size_t) k * n);
+        for (size_t i = 0; i < w16.size(); i++) {
+            w16[i] = q16((float) (i / k));
+        }
     }
     if (lanes) {
         // K5: the tensor unit will not walk dim0 by a non-unit stride (h4-notes
@@ -3771,8 +3798,12 @@ int rung_gemv_perf() {
         }
         w.swap(wt);
     }
-    if (!(sram_write(fd, s, act_va, x.data(), x.size() * sizeof(float), "x") &&
-          sram_write(fd, s, w_va, w.data(), w.size() * sizeof(float), "w") &&
+    const void * xp     = wide ? (const void *) x16.data() : (const void *) x.data();
+    const size_t xbytes = wide ? x16.size() * 2 : x.size() * sizeof(float);
+    const void * wp     = (wide || halfw) ? (const void *) w16.data() : (const void *) w.data();
+    const size_t wbytes = (wide || halfw) ? w16.size() * 2 : w.size() * sizeof(float);
+    if (!(sram_write(fd, s, act_va, xp, xbytes, "x") &&
+          sram_write(fd, s, w_va, wp, wbytes, "w") &&
           sram_write(fd, s, o_va, o.data(), o.size() * sizeof(float), "o"))) {
         printf("[GEMV PERF FAIL] staging\n");
         hlthunk_close(fd);
@@ -3791,8 +3822,13 @@ int rung_gemv_perf() {
     gaudi_launch_desc   d   = {};
     d.kernel_name    = kname.c_str();
     d.index_space[0] = lanes ? (n + 63) / 64 : (n + rows - 1) / rows;
-    d.tensors[0]     = { act_va, { k, 0, 0, 0, 0 }, 4, {} };
-    d.tensors[1]     = { w_va, { k, n, 0, 0, 0 }, 4, {} };  // stays 2-D: block kernels read N
+    // dim1 = columns. The kernels loop `for (c = start[1]; c < end[1]; ++c)`,
+    // so an unset dim1 (the launcher maps index_space[i] straight to tid[i])
+    // makes that loop empty and the CS retire having computed nothing. The
+    // backend always sends n_tok here; a single-launch rung must too.
+    d.index_space[1] = 1;
+    d.tensors[0]     = { act_va, { k, 0, 0, 0, 0 }, xesz, {} };
+    d.tensors[1]     = { w_va, { k, n, 0, 0, 0 }, wesz, {} };  // stays 2-D: block kernels read N
     if (lanes) {
         // K5: weights staged N-fastest ({N,K}, dim0 contiguous), so a 64-lane
         // load walks rows and lane j = row row0+j at a fixed k
@@ -3829,9 +3865,21 @@ int rung_gemv_perf() {
         }
         const float    mul        = stream ? (float) (k / 64) : (float) k;  // per-lane ref
         const uint32_t lane_group = stream ? 64 : 1;
+        // wide probes stage q16(row) as the weight, so the reference rounds
+        // through the same conversion (raw integer would differ by up to half
+        // a bf16 ulp, past the relative tolerance below)
+        auto ref_of = [&](size_t i) -> float {
+            const float r = (float) (i / lane_group);
+            if (!(wide || halfw)) {
+                return mul * r;
+            }
+            const uint16_t q = q16(r);
+            return mul * (f16k ? ggml_fp16_to_fp32((ggml_fp16_t) q)
+                               : ggml_bf16_to_fp32(ggml_bf16_t{ q }));
+        };
         uint32_t       bad        = 0;
         for (size_t i = 0; i < got.size(); i++) {
-            const float ref = mul * (float) (i / lane_group);
+            const float ref = ref_of(i);
             // relative tolerance: the accumulators are f32 and the reference
             // products reach K*row (5.9e7 at K=14336, row=4095 — past 2^24), so
             // exact equality would reject a correct kernel on rounding alone
@@ -3843,7 +3891,7 @@ int rung_gemv_perf() {
         if (bad != 0) {
             size_t shown = 0;
             for (size_t i = 0; i < got.size() && shown < 6; i++) {
-                const float ref = mul * (float) (i / lane_group);
+                const float ref = ref_of(i);
                 const float tol = 1e-3f * fabsf(ref) + 1e-2f;
                 if (fabsf(got[i] - ref) > tol) {
                     printf("  [%zu] got=%g want %g\n", i, got[i], ref);
@@ -3878,7 +3926,7 @@ int rung_gemv_perf() {
     }
     std::sort(us.begin(), us.end());
     const double med    = us[us.size() / 2];
-    const double bytes  = (double) k * n * 4;
+    const double bytes  = (double) k * n * wesz;
     const double gbps   = bytes / (med * 1e-6) / 1e9;
     const double gflops = 2.0 * k * n / med / 1e3;
     printf("[GEMV PERF] median %.1f us/run (min %.1f max %.1f) | weights %.2f MB -> %.1f GB/s"

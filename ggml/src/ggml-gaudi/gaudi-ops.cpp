@@ -1737,6 +1737,61 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         // rejects this form; keep the dispatcher honest)
                         return false;
                     }
+                    // K3/K15 (measured 2026-10-31): a 16-bit ACTIVATION turns
+                    // the per-row upconvert + 2 f32 MACs into one
+                    // v_bf16/f16_mac_acc32_b (128 MACs, f32 accumulate) and 3
+                    // loads into 2 -- 699.4 -> 404.5 us at m=4096/k=14336/6
+                    // parts, 416.7 -> 250.8 at 12 parts (1.66-1.73x). The
+                    // activation is cast once into scratch (K/128 work items
+                    // against the GEMV's N rows), so the GEMV never re-pays it.
+                    // Numerics: bf16 activation NMSE 3.2e-6 / f16 3.0e-8 at
+                    // k=14336 against the MUL_MAT gate's 5e-4.
+                    // GGML_GAUDI_WIDE_ACT=0 restores the upconvert kernels (the
+                    // A/B). Default on for a real TPC device only: the mock
+                    // launcher CPU-computes a fixed kernel set and has neither
+                    // the cast nor the wide bodies, and its device_fd() is the
+                    // fake device's, so the discriminator is real_device().
+                    const bool f16w     = w->type == GGML_TYPE_F16;
+                    bool       wide_act = l.real_device();
+                    if (const char * v = getenv("GGML_GAUDI_WIDE_ACT"); v != nullptr && v[0] != '\0') {
+                        wide_act = strcmp(v, "0") != 0 && l.real_device();
+                    }
+                    if (wide_act) {
+                        // double-buffered like the quantizer: with S18's pass
+                        // overlap the next op's cast can be in flight while this
+                        // GEMV still reads the previous slot.
+                        static std::atomic<uint32_t> wide_rot{0};
+                        const size_t x16_bytes = (size_t) k * n_tok * 2;
+                        const size_t x16_alloc = (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF;
+                        const uint64_t x16_base  = l.scratch(2 * x16_alloc);
+                        const bool     use_hi =
+                            (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+                        const uint64_t x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
+                        if (x16_va == 0) {
+                            wide_act = false;  // no scratch: fall back to upconvert
+                        } else {
+                            ggml::gaudi::gaudi_launch_desc c = {};
+                            c.kernel_name    = f16w ? "ggml_cast_f32_to_f16" : "ggml_cast_f32_to_bf16";
+                            c.index_space[0] = (k + 127) / 128;
+                            c.index_space[1] = n_tok;
+                            c.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
+                            c.tensors[1]     = { x16_va, { k, n_tok, 0, 0, 0 }, 2, {} };
+                            c.n_inputs       = 1;
+                            c.n_outputs      = 1;
+                            if (l.launch(c) != 0) {
+                                GGML_LOG_ERROR("ggml-gaudi: cast: launch failed\n");
+                                return false;
+                            }
+                            d.kernel_name    = f16w ? "ggml_gemv_f16a" : "ggml_gemv_bf16a";
+                            d.index_space[0] = n;
+                            d.tensors[0]     = { x16_va, { k, n_tok, 0, 0, 0 }, 2, {} };
+                            d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
+                            d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
+                            d.n_inputs       = 2;
+                            d.n_outputs      = 1;
+                            return l.launch(d) == 0;
+                        }
+                    }
                     d.kernel_name    = w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16";
                     d.index_space[0] = n;
                     d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
