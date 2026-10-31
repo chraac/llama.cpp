@@ -106,4 +106,10 @@ extern unsigned char _binary___gemv_q4_k_lanes_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q4_k_lanes_gaudi2_o_end[];
 extern unsigned char _binary___quantize_q8_1s_gaudi2_o_start[];
 extern unsigned char _binary___quantize_q8_1s_gaudi2_o_end[];
+// K36: token-tiled Q4_K GEMV (4 columns share each weight load, prefill)
+extern unsigned char _binary___gemv_q4_k_lanes_tok4_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q4_k_lanes_tok4_gaudi2_o_end[];
+// probe: REDUCE_MAX scope, MOV_DUAL_GROUP groups, vector convert order (K35)
+extern unsigned char _binary___k35_probe_gaudi2_o_start[];
+extern unsigned char _binary___k35_probe_gaudi2_o_end[];
 }

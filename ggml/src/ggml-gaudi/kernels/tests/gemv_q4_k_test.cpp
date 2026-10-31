@@ -25,6 +25,7 @@
 
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_K;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
@@ -56,7 +57,8 @@ uint64_t pos_of_row(uint64_t loc) {
     return 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
 }
 
-void run_q4_k_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
+void run_q4_k_case(uint64_t k, uint64_t n, uint64_t nc = 1,
+                   uint32_t kernel = GGML_GAUDI2_KERNEL_GEMV_Q4_K) {
     ASSERT_EQ(k % 256, 0u);
     const uint64_t nsb   = k / 32;
     const uint64_t n_pad = (n + 255) / 256 * 256;
@@ -140,7 +142,7 @@ void run_q4_k_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
     h.in_defs.outputTensorNr = 1;
     h.load_tensor(&h.in_defs.outputTensors[0], o_t);
 
-    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_GEMV_Q4_K), tpc_lib_api::GLUE_SUCCESS);
+    ASSERT_EQ(h.instantiate(kernel), tpc_lib_api::GLUE_SUCCESS);
 
     std::vector<tpc_tests::TensorDesc2> descs = { xq_t.descriptor(), xd_t.descriptor(), xs_t.descriptor(),
                                                   wq_t.descriptor(), wd_t.descriptor(), wm_t.descriptor(),
@@ -167,3 +169,10 @@ TEST(GemvQ4_KGaudi2, K256N300T3)   { run_q4_k_case(256, 300, 3); }
 TEST(GemvQ4_KGaudi2, K512N512T5)   { run_q4_k_case(512, 512, 5); }
 // several super-blocks, so the sub-block index crosses 8 and 16
 TEST(GemvQ4_KGaudi2, K1024N256T2)  { run_q4_k_case(1024, 256, 2); }
+// K36: the token-tiled kernel (4 columns per tile). A 4-column case is the
+// full tile; 5 and 7 exercise the short tail tile (dead lanes clamp onto the
+// last real column and must not be stored).
+TEST(GemvQ4_KGaudi2, Tok4K256N300T4)  { run_q4_k_case(256, 300, 4, GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4); }
+TEST(GemvQ4_KGaudi2, Tok4K512N512T5)  { run_q4_k_case(512, 512, 5, GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4); }
+TEST(GemvQ4_KGaudi2, Tok4K512N512T7)  { run_q4_k_case(512, 512, 7, GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4); }
+TEST(GemvQ4_KGaudi2, Tok4K1024N256T8) { run_q4_k_case(1024, 256, 8, GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4); }

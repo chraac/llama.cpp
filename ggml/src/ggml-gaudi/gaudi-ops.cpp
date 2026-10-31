@@ -1571,7 +1571,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     //    block scales, one launch over all columns
                     ggml::gaudi::gaudi_launch_desc q = {};
                     q.kernel_name    = q4k ? "ggml_quantize_q8_1s" : "ggml_quantize_q8_1";
-                    q.index_space[0] = nb;
+                    // K35: both vector quantizers own 8 blocks (256 elements)
+                    // per work item (keep in sync with K35_BLOCKS_PER_ITEM in
+                    // the kernels).
+                    q.index_space[0] = (nb + 7) / 8;
                     q.index_space[1] = n_tok;
                     q.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
                     q.tensors[1]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
@@ -1685,12 +1688,23 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // untiled kernel.
                     const bool   q8_tok = !q4 && !mx && !q6k && !use_splitk && n_tok >= 4;
 
+                    // K36: Q4_K gets the same token tile at prefill (>= 4
+                    // columns; the tile clamps dead columns onto the last real
+                    // one, so below that it would do 4x the work). Q4_K stays
+                    // out of split-K. The seam selects a grid variant by name
+                    // (e.g. ggml_gemv_q4_k_tok2_uj4) for the card sweep.
+                    const char * q4kk    = q4k ? getenv("GGML_GAUDI_Q4K_KERNEL") : nullptr;
+                    const bool   q4kk_on = q4kk != nullptr && q4kk[0] != '\0';
+                    const bool   q4k_tok = q4k && n_tok >= 4;
+
                     // 2026-10-30: both Q4_0 defaults are the zero-point + index-walk
                     // kernels (K26/K21). Decode 266.74 -> 254.83 us (-4.5 %), prefill
                     // n=512 37.78 -> 35.53 ms (-6.0 %), 296/296, arithmetic exact.
                     // The pre-diet kernels stay loadable by name for A/B:
                     // Q4_KERNEL=ggml_gemv_q4_0_lanes, Q4_TOK_KERNEL=ggml_gemv_q4_0_lanes_tok4.
-                    d.kernel_name    = q4k ? "ggml_gemv_q4_k_lanes"
+                    d.kernel_name    = q4k ? (q4kk_on ? q4kk
+                                                   : (q4k_tok ? "ggml_gemv_q4_k_lanes_tok4"
+                                                              : "ggml_gemv_q4_k_lanes"))
                                          : q6k ? "ggml_gemv_q6_k_lanes"
                                          : mx ? (mxk_on ? mxk
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"

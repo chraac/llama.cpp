@@ -95,7 +95,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // its activation quantizer variant that emits those sums
     GGML_GAUDI2_KERNEL_GEMV_Q4_K      = 35,
     GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1S = 36,
-    GGML_GAUDI2_KERNEL_COUNT    = 37,
+    // probe (not a ggml op): REDUCE_MAX/ADD scope, MOV_DUAL_GROUP src/dest
+    // group semantics, and convert_float256_to_char256's order + rounding (K35)
+    GGML_GAUDI2_KERNEL_K35_PROBE = 37,
+    // K36: token-tiled Q4_K GEMV (prefill, 4 columns share each weight load)
+    GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4 = 38,
+    GGML_GAUDI2_KERNEL_COUNT    = 39,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

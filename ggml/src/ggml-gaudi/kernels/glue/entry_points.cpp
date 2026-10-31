@@ -59,6 +59,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q6_k_lanes_gaudi2_o_start, _binary___gemv_q6_k_lanes_gaudi2_o_end},
     {_binary___gemv_q4_k_lanes_gaudi2_o_start, _binary___gemv_q4_k_lanes_gaudi2_o_end},
     {_binary___quantize_q8_1s_gaudi2_o_start, _binary___quantize_q8_1s_gaudi2_o_end},
+    {_binary___k35_probe_gaudi2_o_start, _binary___k35_probe_gaudi2_o_end},
+    {_binary___gemv_q4_k_lanes_tok4_gaudi2_o_start, _binary___gemv_q4_k_lanes_tok4_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -99,6 +101,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q6_k_lanes",
     "ggml_gemv_q4_k_lanes",
     "ggml_quantize_q8_1s",
+    "ggml_k35_probe",
+    "ggml_gemv_q4_k_lanes_tok4",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -622,32 +626,33 @@ tpc_lib_api::GlueCodeReturn instantiate_quantize_q8_1s(const tpc_lib_api::Habana
     }
 
     out_defs->indexSpaceRank      = 5;
-    out_defs->indexSpaceGeometry[0] = nb;
+    // K35: one work point per 256 elements (8 blocks) of a column
+    out_defs->indexSpaceGeometry[0] = (nb + 7) / 8;
     out_defs->indexSpaceGeometry[1] = nc;  // one work point per column
     for (int d = 2; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
     }
 
-    // x and x_q: 32 consecutive elements per work point, column by dim1
+    // x and x_q: 256 consecutive elements per work point, column by dim1
     for (int t = 0; t < 2; t++) {
         TensorAccessPattern & p = t == 0 ? out_defs->inputTensorAccessPattern[0]
                                          : out_defs->outputTensorAccessPattern[0];
         p.mapping[0].indexSpaceDim = 0;
-        p.mapping[0].a             = 32;
+        p.mapping[0].a             = 256;
         p.mapping[0].start_b       = 0;
-        p.mapping[0].end_b         = 31;
+        p.mapping[0].end_b         = 255;
         p.mapping[1].indexSpaceDim = 1;
         p.mapping[1].a             = 1;
         p.mapping[1].start_b       = 0;
         p.mapping[1].end_b         = 0;
     }
 
-    // x_d / x_s: one element per (block, column)
+    // x_d / x_s: 8 elements (one per block of the work point)
     for (int t = 1; t <= 2; t++) {
         out_defs->outputTensorAccessPattern[t].mapping[0].indexSpaceDim = 0;
-        out_defs->outputTensorAccessPattern[t].mapping[0].a             = 1;
+        out_defs->outputTensorAccessPattern[t].mapping[0].a             = 8;
         out_defs->outputTensorAccessPattern[t].mapping[0].start_b       = 0;
-        out_defs->outputTensorAccessPattern[t].mapping[0].end_b         = 0;
+        out_defs->outputTensorAccessPattern[t].mapping[0].end_b         = 7;
         out_defs->outputTensorAccessPattern[t].mapping[1].indexSpaceDim = 1;
         out_defs->outputTensorAccessPattern[t].mapping[1].a             = 1;
         out_defs->outputTensorAccessPattern[t].mapping[1].start_b       = 0;
@@ -684,36 +689,37 @@ tpc_lib_api::GlueCodeReturn instantiate_quantize_q8_1(const tpc_lib_api::HabanaK
     }
 
     out_defs->indexSpaceRank      = 5;
-    out_defs->indexSpaceGeometry[0] = nb;
+    // K35: one work point per 256 elements (8 blocks) of a column
+    out_defs->indexSpaceGeometry[0] = (nb + 7) / 8;
     out_defs->indexSpaceGeometry[1] = nc;  // one work point per column
     for (int d = 2; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
     }
 
-    // x and x_q: 32 consecutive elements per work point, column by dim1
+    // x and x_q: 256 consecutive elements per work point, column by dim1
     out_defs->inputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
-    out_defs->inputTensorAccessPattern[0].mapping[0].a             = 32;
+    out_defs->inputTensorAccessPattern[0].mapping[0].a             = 256;
     out_defs->inputTensorAccessPattern[0].mapping[0].start_b       = 0;
-    out_defs->inputTensorAccessPattern[0].mapping[0].end_b         = 31;
+    out_defs->inputTensorAccessPattern[0].mapping[0].end_b         = 255;
     out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
     out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
     out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
     out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
-    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 32;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 256;
     out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
-    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 31;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 255;
     out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
     out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
     out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
-    // x_d: one element per (block, column)
+    // x_d: 8 elements (one per block of the work point)
     out_defs->outputTensorAccessPattern[1].mapping[0].indexSpaceDim = 0;
-    out_defs->outputTensorAccessPattern[1].mapping[0].a             = 1;
+    out_defs->outputTensorAccessPattern[1].mapping[0].a             = 8;
     out_defs->outputTensorAccessPattern[1].mapping[0].start_b       = 0;
-    out_defs->outputTensorAccessPattern[1].mapping[0].end_b         = 0;
+    out_defs->outputTensorAccessPattern[1].mapping[0].end_b         = 7;
     out_defs->outputTensorAccessPattern[1].mapping[1].indexSpaceDim = 1;
     out_defs->outputTensorAccessPattern[1].mapping[1].a             = 1;
     out_defs->outputTensorAccessPattern[1].mapping[1].start_b       = 0;
@@ -1277,6 +1283,42 @@ tpc_lib_api::GlueCodeReturn instantiate_shuf_probe(const tpc_lib_api::HabanaKern
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_SHUF_PROBE], out_defs);
 }
 
+// K35 probe: one work point. x {64} f32 + t {256} f32 in; reduce scope,
+// MOV_DUAL_GROUP layouts, and the 256-lane vector convert out.
+tpc_lib_api::GlueCodeReturn instantiate_k35_probe(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 2 || in_defs->outputTensorNr != 5) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->inputTensors[1].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    if (in_defs->inputTensors[0].geometry.maxSizes[0] != 64 ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != 256) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    const TensorDataType dt[5]  = { DATA_F32, DATA_F32, DATA_F32, DATA_I8, DATA_F32 };
+    const uint64_t        sz[5] = { 128, 256, 128, 256, 192 };
+    for (int i = 0; i < 5; i++) {
+        if (in_defs->outputTensors[i].geometry.dataType != dt[i] ||
+            in_defs->outputTensors[i].geometry.maxSizes[0] != sz[i]) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+    out_defs->indexSpaceRank = 5;
+    for (int d = 0; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, 64);
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, 256);
+    for (int i = 0; i < 5; i++) {
+        map_dim_const(out_defs->outputTensorAccessPattern[i], 0, sz[i]);
+    }
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_K35_PROBE], out_defs);
+}
+
 // P1b: KV-cache row scatter.
 //   in  src {NC, nr} f32, idx {2*nr} i32 (the low word of each i64 index)
 //   out dst {NC, n_kv} f16 or f32
@@ -1641,6 +1683,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_gemv_q4_k(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1S:
                     return ggml::gaudi::glue::instantiate_quantize_q8_1s(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4:
+                    // same operands and index space as the untiled kernel;
+                    // the tile is internal to the loop nest
+                    return ggml::gaudi::glue::instantiate_gemv_q4_k(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_MUL_F32:
                     return ggml::gaudi::glue::instantiate_mul_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_RMS_NORM_F32:
@@ -1655,6 +1701,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_set_rows(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SHUF_PROBE:
                     return ggml::gaudi::glue::instantiate_shuf_probe(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_K35_PROBE:
+                    return ggml::gaudi::glue::instantiate_k35_probe(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32:
                     return ggml::gaudi::glue::instantiate_flash_attn_ext_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_X2_PROBE:

@@ -1159,7 +1159,11 @@ class mock_launcher : public launcher {
             return compute_gemv_q6_k(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_q4_k_lanes") == 0) {
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_k_lanes") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_q4_k_lanes_tok4") == 0 ||
+            strncmp(d.kernel_name, "ggml_gemv_q4_k_tok", 18) == 0) {
+            // K36: the token tile shares the operand set and arithmetic; the
+            // tiling is internal to the kernel's loop nest
             return compute_gemv_q4_k(d);
         }
 
