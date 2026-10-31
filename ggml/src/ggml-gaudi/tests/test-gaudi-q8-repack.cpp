@@ -310,3 +310,77 @@ TEST(GaudiMxfp4Repack, TwoBlocksTwoKBlocks) { check_repack_mxfp4(64, 512); }
 TEST(GaudiMxfp4Repack, DecodeShape) { check_repack_mxfp4(1024, 4096); }
 TEST(GaudiMxfp4Repack, PaddedTail) { check_repack_mxfp4(64, 300); }
 TEST(GaudiMxfp4Repack, SingleRow) { check_repack_mxfp4(32, 1); }
+
+// ---- Q6_K (D1) ------------------------------------------------------------
+
+namespace {
+
+// rebuild every element from the repacked planes and compare with ggml's own
+// dequantizer. The one numeric difference is that the repack stores d * scale
+// rounded to fp16 (2^-11 relative per 16-element sub-block), so the comparison
+// is a relative-tolerance one rather than the exact equality Q8_0 gets.
+void check_repack_q6_k(uint32_t k, uint32_t n) {
+    ASSERT_EQ(k % 256, 0u);
+    const uint32_t nsb   = k / 16;
+    const uint32_t n_pad = (n + 255) / 256 * 256;
+
+    std::vector<float> src((size_t) k * n);
+    for (uint32_t row = 0; row < n; row++) {
+        for (uint32_t i = 0; i < k; i++) {
+            src[(size_t) row * k + i] =
+                std::sin(0.013f * (float) (row * 17 + i * 11)) * (0.5f + (float) (i % 9));
+        }
+    }
+
+    // row-contiguous ggml Q6_K: 210-byte blocks (QK_K = 256 elements)
+    std::vector<uint8_t> blocks((size_t) n * (k / 256) * 210);
+    const size_t written = ggml_quantize_chunk(GGML_TYPE_Q6_K, src.data(), blocks.data(), 0, n, k, nullptr);
+    ASSERT_EQ(written, blocks.size());
+
+    std::vector<int8_t>   dst_q((size_t) n_pad * k, 0);
+    std::vector<uint16_t> dst_d((size_t) n_pad * nsb, 0);
+    ggml::gaudi::q6_k_repack_host(blocks.data(), k, n, n_pad, dst_q.data(), dst_d.data());
+
+    std::vector<float> ref((size_t) k * n);
+    const ggml_type_traits * tr = ggml_get_type_traits(GGML_TYPE_Q6_K);
+    ASSERT_NE(tr, nullptr);
+    ASSERT_NE(tr->to_float, nullptr);
+    tr->to_float(blocks.data(), ref.data(), (int64_t) k * n);
+
+    for (uint32_t row = 0; row < n; row++) {
+        const uint32_t blk = row / 256;
+        const uint32_t loc = row % 256;
+        const uint32_t pos = pos_of_row(loc);
+        for (uint32_t sb = 0; sb < nsb; sb++) {
+            const float d = ggml_fp16_to_fp32((ggml_fp16_t) dst_d[(size_t) sb * n_pad + row]);
+            for (uint32_t kk = 0; kk < 16; kk++) {
+                const int8_t  q    = dst_q[(size_t) (sb * 16 + kk) * n_pad + blk * 256 + pos];
+                const size_t  at   = (size_t) row * k + sb * 16 + kk;
+                const float   want = ref[at];
+                ASSERT_LE(std::fabs((float) ((int) q - 32) * d - want), 1e-3f * std::fabs(want) + 1e-6f)
+                    << "row " << row << " sub-block " << sb << " kk " << kk;
+            }
+        }
+    }
+
+    // padded rows carry nothing: zero weights, zero scales
+    for (uint32_t row = n; row < n_pad; row++) {
+        const uint32_t blk = row / 256;
+        const uint32_t loc = row % 256;
+        const uint32_t pos = pos_of_row(loc);
+        for (uint32_t m = 0; m < k; m++) {
+            ASSERT_EQ(dst_q[(size_t) m * n_pad + blk * 256 + pos], 0) << "padded row " << row;
+        }
+        for (uint32_t sb = 0; sb < nsb; sb++) {
+            ASSERT_EQ(dst_d[(size_t) sb * n_pad + row], 0) << "padded row " << row << " sub-block " << sb;
+        }
+    }
+}
+
+}  // namespace
+
+TEST(GaudiQ6KRepack, OneBlockOneSuperBlock) { check_repack_q6_k(256, 256); }
+TEST(GaudiQ6KRepack, TwoBlocksTwoSuperBlocks) { check_repack_q6_k(512, 512); }
+TEST(GaudiQ6KRepack, DecodeShape) { check_repack_q6_k(1024, 4096); }
+TEST(GaudiQ6KRepack, PaddedTail) { check_repack_q6_k(256, 300); }
+TEST(GaudiQ6KRepack, SingleRow) { check_repack_q6_k(256, 1); }

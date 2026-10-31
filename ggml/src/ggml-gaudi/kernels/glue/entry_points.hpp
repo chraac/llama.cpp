@@ -89,7 +89,9 @@ enum ggml_gaudi2_kernel : uint32_t {
     // rule, the consumer that keeps the recurrent state device-resident
     GGML_GAUDI2_KERNEL_COPY_F32 = 32,
     GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32 = 33,
-    GGML_GAUDI2_KERNEL_COUNT    = 34,
+    // D1: Q6_K GEMV (6-bit super-block decoded on the host, per-16 sub-scale)
+    GGML_GAUDI2_KERNEL_GEMV_Q6_K = 34,
+    GGML_GAUDI2_KERNEL_COUNT    = 35,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

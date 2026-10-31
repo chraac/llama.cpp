@@ -117,6 +117,126 @@ void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
 // the scale plane and the value decode differ; the scale is f32 because
 // 2^(e-128) can exceed fp16's range and the kernel then needs no f16->f32
 // convert either.
+namespace {
+// f16 <-> f32 without ggml-impl.h: this file is the byte-layout contract and
+// the unit test links it alone (only ggml.h is visible).
+float f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t       man  = h & 0x03FFu;
+    uint32_t       bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {
+            uint32_t e = 127 - 15 + 1;
+            while ((man & 0x0400u) == 0) {
+                man <<= 1;
+                --e;
+            }
+            man &= 0x03FFu;
+            bits = sign | (e << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (man << 13);
+    } else {
+        bits = sign | ((exp + 112) << 23) | (man << 13);
+    }
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+uint16_t f32_to_f16(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, 4);
+    const uint16_t sign = (uint16_t) ((bits >> 16) & 0x8000u);
+    int32_t        exp  = (int32_t) ((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t       man  = bits & 0x7FFFFFu;
+
+    if (exp <= 0) {
+        if (exp < -10) {
+            return sign;
+        }
+        man |= 0x800000u;
+        const uint32_t shift = (uint32_t) (14 - exp);
+        uint32_t       half  = man >> shift;
+        const uint32_t rem   = man & ((1u << shift) - 1u);
+        const uint32_t mid   = 1u << (shift - 1);
+        if (rem > mid || (rem == mid && (half & 1u) != 0)) {
+            half++;
+        }
+        return (uint16_t) (sign | half);
+    }
+    if (exp >= 31) {
+        return (uint16_t) (sign | 0x7C00u);  // Q6_K scales are finite; saturate
+    }
+    man += 0x1000u + ((man >> 13) & 1u);  // round to nearest even
+    if ((man & 0x800000u) != 0) {
+        man = 0;
+        if (++exp >= 31) {
+            return (uint16_t) (sign | 0x7C00u);
+        }
+    }
+    return (uint16_t) (sign | ((uint16_t) exp << 10) | (uint16_t) (man >> 13));
+}
+}  // namespace
+
+// Q6_K (D1): the packed plane is one byte per element, the same 4-way row
+// interleave as Q8_0 -- ggml's 256-element super-block is decoded here, not by
+// the kernel. dequantize_row_q6_K's order: within each 128-element half, byte l
+// of ql carries element l (low nibble) and l+64 (high nibble), ql[l+32] carries
+// l+32 / l+96, and qh[l]'s four 2-bit fields are the high bits of those four.
+// The byte written is the RAW 6-bit code (0..63): the -32 zero point rides in
+// the kernel's `v_i8_mac_x2_zp_b`, exactly as Q4_0's -8 does. The int8 sub-scale
+// is one per 16 *consecutive* elements, so this function folds the super-block
+// half d into the scale plane and the kernel multiplies each 16-element int32
+// dot by one fp16. That f16 round of d * sc is the one numeric cost (2^-11
+// relative per sub-block, ~1e-7 NMSE against the f32 reference), paid once per
+// weight load.
+void q6_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, int8_t * dst_q,
+                      uint16_t * dst_d) {
+    const uint32_t  nb = k / 256;  // 256-element super-blocks
+    const uint8_t * s  = (const uint8_t *) src;
+
+    for (uint32_t row = 0; row < n; ++row) {
+        const uint32_t blk = row / 256;
+        const uint32_t loc = row % 256;
+        const uint32_t pos = 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
+        const uint8_t * blk_src = s + (size_t) row * nb * 210;  // sizeof(block_q6_K)
+        for (uint32_t b = 0; b < nb; ++b) {
+            // block_q6_K is {ql[128]; qh[64]; scales[16]; d} -- d is LAST,
+            // unlike Q4_0/Q8_0 where it leads the block.
+            const uint8_t * blk_data = blk_src + (size_t) b * 210;
+            const uint8_t * ql       = blk_data;
+            const uint8_t * qh       = ql + 128;
+            const int8_t  * sc       = (const int8_t *) (qh + 64);
+
+            uint16_t d_bits;
+            memcpy(&d_bits, blk_data + 208, 2);
+            const float d = f16_to_f32(d_bits);
+
+            for (uint32_t half = 0; half < 2; ++half) {
+                for (uint32_t l = 0; l < 32; ++l) {
+                    const uint8_t high = qh[half * 32 + l];
+                    for (uint32_t q = 0; q < 4; ++q) {
+                        const uint32_t ql_idx = half * 64 + l + ((q & 1) ? 32u : 0u);
+                        const uint32_t nib    = (q >= 2) ? (ql[ql_idx] >> 4) : (ql[ql_idx] & 0x0F);
+                        const uint32_t hi2    = (high >> (2 * q)) & 3;
+                        const uint32_t kk     = half * 128 + q * 32 + l;
+                        dst_q[(size_t) (b * 256 + kk) * n_pad + blk * 256 + pos] =
+                            (int8_t) (nib | (hi2 << 4));
+                    }
+                }
+            }
+
+            for (uint32_t sb = 0; sb < 16; ++sb) {
+                dst_d[(size_t) (b * 16 + sb) * n_pad + row] = f32_to_f16(d * (float) sc[sb]);
+            }
+        }
+    }
+}
+
 void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                        float * dst_d) {
     const uint32_t  nb = k / 32;

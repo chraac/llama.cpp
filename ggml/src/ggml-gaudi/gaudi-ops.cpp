@@ -367,6 +367,73 @@ bool q4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & 
     return true;
 }
 
+// Q6_K (D1): the packed plane is Q8_0's (one byte per element, same row
+// interleave) after the host decodes the 6-bit super-block; the scale plane's
+// block is 16 elements instead of 32, because that is ggml's Q6_K sub-scale
+// granularity. Both planes are made once per weight, like the other three.
+bool q6_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
+        w_q = it->second.allocs[0].va;
+        w_d = it->second.allocs[1].va;
+        return true;
+    }
+    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+
+    const uint32_t k  = (uint32_t) w->ne[0];
+    const uint32_t n  = (uint32_t) w->ne[1];
+    const uint32_t nb = k / 256;  // QK_K super-blocks
+    if (k == 0 || n == 0 || nb == 0 || k % 256 != 0) {
+        return false;
+    }
+    const uint32_t n_pad     = (n + 255) / 256 * 256;
+    const size_t   src_bytes = (size_t) n * nb * 210;  // sizeof(block_q6_K)
+    if (ggml_nbytes(w) != src_bytes) {
+        GGML_LOG_ERROR("ggml-gaudi: Q6_K repack: unexpected tensor size (%zu vs %zu)\n", ggml_nbytes(w),
+                       src_bytes);
+        return false;
+    }
+
+    ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
+
+    std::vector<uint8_t> host(src_bytes);
+    if (!s.copy_d2h(host.data(), (uint64_t) w->data, src_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: Q6_K repack: reading the weight back failed\n");
+        return false;
+    }
+
+    // w_q: N_pad*K int8 (raw 6-bit codes), row-permuted inside 256-row blocks;
+    // w_d: N_pad*(K/16) fp16 sub-block scales in natural row order. 1.125x the
+    // original tensor's bytes (0.82 -> 1.0 + 0.125 per element).
+    const size_t         wq_bytes = (size_t) n_pad * k;
+    const size_t         wd_bytes = (size_t) n_pad * (k / 16) * 2;
+    std::vector<int8_t>  dst_q(wq_bytes, 0);
+    std::vector<uint16_t> dst_d((size_t) n_pad * (k / 16), 0);
+    ggml::gaudi::q6_k_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
+    std::vector<uint8_t>().swap(host);
+
+    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    if (aq.va == 0 || ad.va == 0) {
+        GGML_LOG_WARN("ggml-gaudi: Q6_K repack: %.1f MiB allocation failed — Q6_K weights unavailable\n",
+                      (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    if (!s.copy_h2d(aq.va, dst_q.data(), wq_bytes) || !s.copy_h2d(ad.va, dst_d.data(), wd_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: Q6_K repack: upload failed\n");
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    GGML_LOG_INFO("ggml-gaudi: Q6_K weight %u x %u repacked (%.1f + %.1f MiB)\n", k, n,
+                  wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
+    w_q = aq.va;
+    w_d = ad.va;
+    return true;
+}
+
 // MXFP4 (K19): same cache, row interleave and packed plane as Q4_0. The block
 // scale is E8M0 (2^(e-128), ggml's "half" form because kvalues_fp4 is E2M1
 // doubled), which can leave fp16's range at the top end — and the kernel wants
@@ -614,6 +681,11 @@ bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uin
 bool gaudi_mxfp4_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
     w_q = w_d = 0;
     return mxfp4_repack_ensure(fd, w, w_q, w_d);
+}
+
+bool gaudi_q6_k_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    w_q = w_d = 0;
+    return q6_k_repack_ensure(fd, w, w_q, w_d);
 }
 
 uint64_t gaudi_mxfp4_lut(int fd) {
@@ -1342,22 +1414,24 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // the kernel unpacks the nibbles, pairing the low with element
                 // j and the high with j+16 (ggml's block order).
                 if (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 ||
-                    w->type == GGML_TYPE_MXFP4) {
+                    w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_Q6_K) {
                     const bool     q4    = w->type == GGML_TYPE_Q4_0;
                     const bool     mx    = w->type == GGML_TYPE_MXFP4;
+                    const bool     q6k   = w->type == GGML_TYPE_Q6_K;
                     const uint32_t nb    = k / 32;
                     const uint32_t n_pad = (n + 255) / 256 * 256;
                     // GGML_GAUDI_Q8_TRACE: step-by-step progress, for card bring-up
                     const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
-                    if (nb == 0 || x->type != GGML_TYPE_F32 || (uint64_t) n_pad * k > 0x7FFFFFFFu ||
-                        l.device_fd() < 0) {
+                    if (nb == 0 || x->type != GGML_TYPE_F32 || (q6k && (k % 256) != 0) ||
+                        (uint64_t) n_pad * k > 0x7FFFFFFFu || l.device_fd() < 0) {
                         return false;
                     }
                     uint64_t   w_q = 0, w_d = 0;
                     const bool repacked =
                         mx ? ggml::gaudi::gaudi_mxfp4_repack(l.device_fd(), w, w_q, w_d)
                            : (q4 ? ggml::gaudi::gaudi_q4_0_repack(l.device_fd(), w, w_q, w_d)
-                                 : ggml::gaudi::gaudi_q8_0_repack(l.device_fd(), w, w_q, w_d));
+                                 : (q6k ? ggml::gaudi::gaudi_q6_k_repack(l.device_fd(), w, w_q, w_d)
+                                        : ggml::gaudi::gaudi_q8_0_repack(l.device_fd(), w, w_q, w_d)));
                     if (!repacked) {
                         return false;
                     }
@@ -1459,7 +1533,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     const char * sk_env = getenv("GGML_GAUDI_SPLITK");
                     const bool   sk_off = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "0") == 0;
                     const bool   sk_all = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "0") != 0;
-                    const bool   split_k = !sk_off && !q4 && !mx && nrb < 32u && (n_tok > 1 || sk_all);
+                    const bool   split_k = !sk_off && !q4 && !mx && !q6k && nrb < 32u && (n_tok > 1 || sk_all);
                     const uint32_t split_s     = split_k ? 4u : 1u;
                     // scratch() is keyed by size and every distinct size costs a full 768 MiB
                     // page (the driver rounds allocations), so an exact per-shape
@@ -1499,7 +1573,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // has its own kernel and its own probe
                     const char * mxk = mx ? getenv("GGML_GAUDI_MX_KERNEL") : nullptr;
                     const bool   mxk_on = mxk != nullptr && mxk[0] != '\0';
-                    const char * q8k = (!q4 && !mx && !use_splitk) ? getenv("GGML_GAUDI_Q8_KERNEL") : nullptr;
+                    const char * q8k = (!q4 && !mx && !q6k && !use_splitk) ? getenv("GGML_GAUDI_Q8_KERNEL") : nullptr;
                     const bool   q8k_on = q8k != nullptr && q8k[0] != '\0';
                     // K25: on the split-1 route (i.e. when split-K is off, or
                     // its scratch is unavailable) prefill tiles 4 columns per
@@ -1511,14 +1585,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // 4 columns the last tile clamps dead lanes onto the last
                     // real column -- 4x the work for one -- so decode keeps the
                     // untiled kernel.
-                    const bool   q8_tok = !q4 && !mx && !use_splitk && n_tok >= 4;
+                    const bool   q8_tok = !q4 && !mx && !q6k && !use_splitk && n_tok >= 4;
 
                     // 2026-10-30: both Q4_0 defaults are the zero-point + index-walk
                     // kernels (K26/K21). Decode 266.74 -> 254.83 us (-4.5 %), prefill
                     // n=512 37.78 -> 35.53 ms (-6.0 %), 296/296, arithmetic exact.
                     // The pre-diet kernels stay loadable by name for A/B:
                     // Q4_KERNEL=ggml_gemv_q4_0_lanes, Q4_TOK_KERNEL=ggml_gemv_q4_0_lanes_tok4.
-                    d.kernel_name    = mx ? (mxk_on ? mxk
+                    d.kernel_name    = q6k ? "ggml_gemv_q6_k_lanes"
+                                         : mx ? (mxk_on ? mxk
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
                                                              : "ggml_gemv_mxfp4_lanes"))
                                          : (q4 ? (q4k_on ? q4k
@@ -1535,8 +1610,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     d.tensors[1]     = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
                     d.tensors[2]     = { w_q, { (q4 || mx) ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
                     // MXFP4's block scale is E8M0 (2^(e-128)), which can leave
-                    // fp16's range; the kernel loads it as f32 directly.
-                    d.tensors[3]     = { w_d, { n_pad, nb, 0, 0, 0 }, mx ? 4u : 2u, {} };
+                    // fp16's range; the kernel loads it as f32 directly. Q6_K's
+                    // scale block is 16 elements (ggml's sub-scale granularity),
+                    // not the activation quantizer's 32.
+                    d.tensors[3]     = { w_d, { n_pad, q6k ? k / 16 : nb, 0, 0, 0 }, mx ? 4u : 2u, {} };
                     if (mx) {
                         d.tensors[4] = { lut, { 256, 0, 0, 0, 0 }, 1, {} };
                         d.tensors[5] = gaudi_tensor_view(dst, l.device_fd());

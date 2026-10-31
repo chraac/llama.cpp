@@ -61,6 +61,13 @@ static bool env_on(const char * name) {
     return v != nullptr && v[0] != '\0';
 }
 
+// Default-on knob: set to an explicit "0" to turn it off. An empty string is
+// what compose forwards for an unset variable, so it counts as ON.
+static bool env_off(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
+}
+
 // Debug: `GGML_GAUDI_CLAIM_OFF=GLU,MUL_MAT,...` (comma list of ggml op names)
 // makes supports_op reject those ops, so one card run per op can bisect a
 // composed-graph numerics problem down to the claim that causes it.
@@ -847,7 +854,7 @@ struct ggml_backend_gaudi_device_impl {
         }
 
         // Claimed ops: ADD (contiguous f32, same shape), MUL_MAT in the GEMV
-        // form (f32/f16/bf16/Q8_0/Q4_0/MXFP4 weights, f32 activation) —
+        // form (f32/f16/bf16/Q8_0/Q4_0/MXFP4/Q6_K weights, f32 activation) —
         // decode (one column) or batched prefill (dim1 = tokens, K16) — and
         // the D7 decode-critical elementwise pair MUL + RMS_NORM. The mock
         // launcher CPU-computes all of them under the stub
@@ -871,7 +878,11 @@ struct ggml_backend_gaudi_device_impl {
             const bool q8        = w->type == GGML_TYPE_Q8_0;
             const bool q4        = w->type == GGML_TYPE_Q4_0;
             const bool mxfp4     = w->type == GGML_TYPE_MXFP4;
-            const bool quant     = q8 || q4 || mxfp4;
+            // D1: Q6_K decodes to a raw 6-bit byte plane on the host and rides
+            // the same int8 MAC; its sub-scale is per 16 elements, so K must be
+            // a whole super-block.
+            const bool q6k       = w->type == GGML_TYPE_Q6_K && !env_off("GGML_GAUDI_Q6_K");
+            const bool quant     = q8 || q4 || mxfp4 || q6k;
             const bool weight_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16 ||
                                    w->type == GGML_TYPE_F16 || quant;
             if (op->type != GGML_TYPE_F32 || !weight_ok || x->type != GGML_TYPE_F32) {
@@ -884,6 +895,9 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             if (quant && ((w->ne[0] % 32) != 0 || w->ne[0] <= 0 || w->ne[1] <= 0)) {
+                return false;
+            }
+            if (q6k && (w->ne[0] % 256) != 0) {
                 return false;
             }
             // GEMV / batched GEMV: one output row per weight row, dim1 is the

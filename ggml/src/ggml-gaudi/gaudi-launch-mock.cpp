@@ -499,6 +499,64 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // Q6_K (D1) reference over the repacked layout. The weight byte is the raw
+    // 6-bit code (the MAC adds -32); the scale plane is one fp16 per (row,
+    // 16-element sub-block), already
+    // holding d * scales[s], so the dot is 16 products per scale. The activation
+    // scale stays on the quantizer's 32-element grid, which is two sub-blocks.
+    int compute_gemv_q6_k(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 4 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q6_k_lanes: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K, n}
+        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32, n}
+        const gaudi_tensor_view & wq = d.tensors[2];  // w_q flat {K*N_pad}
+        const gaudi_tensor_view & wd = d.tensors[3];  // w_d {N_pad, K/16}
+        const gaudi_tensor_view & o  = d.tensors[4];
+
+        if (x.element_size != 1 || xd.element_size != 4 || wq.element_size != 1 || wd.element_size != 2 ||
+            o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q6_k_lanes: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        const uint32_t k     = x.dims[0];
+        const uint32_t nb    = k / 32;
+        const uint32_t nsb   = k / 16;
+        const uint32_t n_pad = wd.dims[0];
+        const uint32_t n     = o.dims[0];
+        const uint32_t nc    = o.dims[1] == 0 ? 1u : o.dims[1];  // K16: batch columns
+
+        const int8_t *   qx = (const int8_t *) x.device_addr;
+        const float *    dx = (const float *) xd.device_addr;
+        const int8_t *   qw = (const int8_t *) wq.device_addr;
+        const uint16_t * dw = (const uint16_t *) wd.device_addr;
+        float *          po = (float *) o.device_addr;
+
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t row = 0; row < n; row++) {
+                const uint32_t blk = row / 256;
+                const uint32_t loc = row % 256;
+                const uint32_t pos = blk * 256 + (4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1));
+                float          acc = 0.0f;
+                for (uint32_t sb = 0; sb < nsb; sb++) {
+                    int32_t isum = 0;
+                    for (uint32_t kk = 0; kk < 16; kk++) {
+                        // the plane holds the raw 6-bit code; -32 is the Q6_K
+                        // zero point, which the device MAC adds
+                        isum += ((int32_t) qw[(size_t) (sb * 16 + kk) * n_pad + pos] - 32) *
+                                (int32_t) qx[c * k + sb * 16 + kk];
+                    }
+                    acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) sb * n_pad + row]) *
+                           dx[c * nb + sb / 2];
+                }
+                po[c * n + row] = acc;
+            }
+        }
+        return 0;
+    }
+
     // MXFP4 (K19) reference over the repacked planes: the packed byte is Q4_0's,
     // the nibble decodes through ggml's E2M1-doubled table (kvalues_fp4), and
     // the block scale is f32 = 2^(e-128).
@@ -955,7 +1013,8 @@ class mock_launcher : public launcher {
             return compute_quantize_q8_1(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes") == 0) {
+        if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_tok4") == 0) {
             return compute_gemv_q8_0(d);
         }
 
@@ -967,11 +1026,23 @@ class mock_launcher : public launcher {
             return compute_reduce_splitk(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes") == 0) {
+        // the shipped Q4_0 kernels (K24 token tile, K26 zero-point form) are
+        // the same arithmetic as `_lanes`: tiling and the MAC bias are
+        // device-side choices, not semantic ones
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_q4_0_zp") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_q4_0_xhoist") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok4") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_zw4") == 0) {
             return compute_gemv_q4_0(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_mxfp4_lanes") == 0) {
+        if (strcmp(d.kernel_name, "ggml_gemv_q6_k_lanes") == 0) {
+            return compute_gemv_q6_k(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gemv_mxfp4_lanes") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_mxfp4_lanes_tok4") == 0) {
             return compute_gemv_mxfp4(d);
         }
 
