@@ -85,8 +85,17 @@ enum ggml_gaudi2_kernel : uint32_t {
     // h20: GET_ROWS gather (f32 table, i32 indices) — the 27B delta-net
     // tower's largest CPU-side byte mover
     GGML_GAUDI2_KERNEL_GET_ROWS_F32 = 31,
-    GGML_GAUDI2_KERNEL_COUNT    = 32,
+    // h21 delta-net consumer set: flat f32 copy (CPY) and the gated delta
+    // rule, the consumer that keeps the recurrent state device-resident
+    GGML_GAUDI2_KERNEL_COPY_F32 = 32,
+    GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32 = 33,
+    GGML_GAUDI2_KERNEL_COUNT    = 34,
 };
+
+// gated_delta_net row ranges per head: the launch's index-space dim0 is
+// heads * this. Keep in sync with GDN_ROW_BLOCKS in the kernel and the
+// dispatch (gaudi-ops.cpp).
+constexpr uint32_t GGML_GAUDI_GDN_ROW_BLOCKS = 8;
 
 }  // namespace ggml::gaudi::glue
 

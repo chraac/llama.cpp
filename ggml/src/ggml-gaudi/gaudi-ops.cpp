@@ -1043,6 +1043,95 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.n_outputs      = 1;
                 return l.launch(d) == 0;
             }
+        case GGML_OP_CPY:
+            {
+                // h21: flat f32 copy. The claim admits only operands that are
+                // dense over the same element count (the delta-net's 3 MB state
+                // write-back), so the copy is one 64-lane stream whatever the
+                // tensors' ranks.
+                const ggml_tensor * a = dst->src[0];
+                if (a == nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                const uint64_t n = (uint64_t) ggml_nelements(dst);
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = "ggml_copy_f32";
+                d.index_space[0] = (uint32_t) ((n + 63) / 64);
+                d.tensors[0]     = gaudi_tensor_view_flat(a, l.device_fd());
+                d.tensors[1]     = gaudi_tensor_view_flat(dst, l.device_fd());
+                d.n_inputs       = 1;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_GATED_DELTA_NET:
+            {
+                // h21: the delta-net recurrence. src[0..5] are q, k, v, g,
+                // beta, state; the op's output packs the per-token attn scores
+                // first and the K state snapshots after them, so the two output
+                // descriptors point into dst at the two offsets. q/k/v are
+                // views of the conv output with padded rows: their head/token
+                // strides are passed through, dim0 is dense.
+                const ggml_tensor * q    = dst->src[0];
+                const ggml_tensor * kk   = dst->src[1];
+                const ggml_tensor * v    = dst->src[2];
+                const ggml_tensor * g    = dst->src[3];
+                const ggml_tensor * beta = dst->src[4];
+                const ggml_tensor * st   = dst->src[5];
+                const int           fd   = l.device_fd();
+                if (q == nullptr || kk == nullptr || v == nullptr || g == nullptr || beta == nullptr ||
+                    st == nullptr || fd < 0) {
+                    return false;
+                }
+                int32_t snapshots = 1;
+                memcpy(&snapshots, dst->op_params, sizeof(snapshots));
+                if (snapshots != 1) {
+                    return false;  // the kernel writes the final snapshot only
+                }
+
+                const uint32_t sv = (uint32_t) st->ne[0];
+                const uint32_t hv = (uint32_t) v->ne[1];
+                const uint32_t nt = (uint32_t) v->ne[2];
+                const uint32_t es = 4;
+
+                auto strided = [fd, es](const ggml_tensor * t, uint32_t d0, uint32_t d1, uint32_t d2) {
+                    ggml::gaudi::gaudi_tensor_view view = {};
+                    view.device_addr   = gaudi_tensor_addr(t, fd);
+                    view.element_size  = es;
+                    view.dims[0]       = d0;
+                    view.dims[1]       = d1;
+                    view.dims[2]       = d2 > 1 ? d2 : 0;
+                    view.strides[0]    = 1;
+                    view.strides[1]    = (uint32_t) (t->nb[1] / es);
+                    view.strides[2]    = (uint32_t) (t->nb[2] / es);
+                    return view;
+                };
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = "ggml_gated_delta_net_f32";
+                // one item per (head, row block): the item-count curve is the
+                // measured lever on this part (K27). Keep in sync with
+                // GDN_ROW_BLOCKS in the kernel and GGML_GAUDI_GDN_ROW_BLOCKS
+                // in the glue.
+                d.index_space[0] = hv * 8;
+                d.tensors[0]     = strided(q, sv, (uint32_t) q->ne[1], nt);
+                d.tensors[1]     = strided(kk, sv, (uint32_t) kk->ne[1], nt);
+                d.tensors[2]     = strided(v, sv, hv, nt);
+                d.tensors[3]     = strided(g, 1, hv, nt);
+                d.tensors[4]     = strided(beta, 1, hv, nt);
+                d.tensors[5]     = gaudi_tensor_view(st, fd);
+                // attn {sv, hv, nt} at dst + 0; state {sv, sv, hv} at dst + attn
+                const uint64_t dst_va  = gaudi_tensor_addr(dst, fd);
+                const uint64_t attn_sz = (uint64_t) sv * hv * nt * es;
+                d.tensors[6]           = { dst_va, { sv, hv, nt > 1 ? nt : 0u, 0, 0 }, es, {} };
+                d.tensors[7]           = { dst_va + attn_sz, { sv, sv, hv, 0, 0 }, es, {} };
+                for (int i = 0; i < 5; i++) {
+                    d.tensors[i].device_addr = gaudi_tensor_addr(dst->src[i], fd);
+                }
+                d.n_inputs  = 6;
+                d.n_outputs = 2;
+                return l.launch(d) == 0;
+            }
         case GGML_OP_SET_ROWS:
             {
                 // P1b: the KV-cache write. src[0] = the rows to store (f32),

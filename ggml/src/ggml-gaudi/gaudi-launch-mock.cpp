@@ -707,6 +707,113 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // h21: flat f32 copy (the delta-net state write-back). Both operands are
+    // dense over the same element count, so the mock is one memcpy.
+    int compute_copy_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 1 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: copy: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & a = d.tensors[0];
+        const gaudi_tensor_view & o = d.tensors[1];
+        if (a.element_size != 4 || o.element_size != 4 || a.dims[0] != o.dims[0]) {
+            GGML_LOG_ERROR("gaudi-mock: copy: wrong operand widths%c", 10);
+            return -1;
+        }
+        memcpy((void *) o.device_addr, (const void *) a.device_addr, (size_t) a.dims[0] * 4);
+        return 0;
+    }
+
+    // h21: the delta-net recurrence (GDA gate form, K = 1), taken from ggml's
+    // own CPU reference so the stub computes what the card computes.
+    int compute_gated_delta_net_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 6 || d.n_outputs != 2) {
+            GGML_LOG_ERROR("gaudi-mock: gated_delta_net: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & q  = d.tensors[0];
+        const gaudi_tensor_view & k  = d.tensors[1];
+        const gaudi_tensor_view & v  = d.tensors[2];
+        const gaudi_tensor_view & g  = d.tensors[3];
+        const gaudi_tensor_view & b  = d.tensors[4];
+        const gaudi_tensor_view & s  = d.tensors[5];
+        const gaudi_tensor_view & ao = d.tensors[6];
+        const gaudi_tensor_view & so = d.tensors[7];
+
+        const uint32_t sv = s.dims[0];
+        const uint32_t hv = v.dims[1] == 0 ? 1u : v.dims[1];
+        const uint32_t nt = v.dims[2] == 0 ? 1u : v.dims[2];
+        const uint32_t hq = q.dims[1] == 0 ? 1u : q.dims[1];
+        const uint32_t hk = k.dims[1] == 0 ? 1u : k.dims[1];
+
+        // element strides: explicit when the dispatch set them, FCD otherwise
+        auto stride = [](const gaudi_tensor_view & t, int i) -> uint32_t {
+            if (t.strides[i] != 0) {
+                return t.strides[i];
+            }
+            uint32_t s = 1;
+            for (int j = 0; j < i; j++) {
+                s *= t.dims[j] == 0 ? 1u : t.dims[j];
+            }
+            return s;
+        };
+        auto at = [](const gaudi_tensor_view & t, uint32_t o) -> float * {
+            return (float *) t.device_addr + o;
+        };
+        std::vector<double> st((size_t) sv * sv * hv);
+        for (uint32_t h = 0; h < hv; h++) {
+            for (uint32_t j = 0; j < sv; j++) {
+                for (uint32_t i = 0; i < sv; i++) {
+                    st[((size_t) h * sv + j) * sv + i] =
+                        at(s, i * stride(s, 0) + j * stride(s, 1) + h * stride(s, 2))[0];
+                }
+            }
+        }
+        const double inv_sqrt = 1.0 / std::sqrt((double) sv);
+        for (uint32_t h = 0; h < hv; h++) {
+            const uint32_t qh = h % hq;
+            const uint32_t kh = h % hk;
+            for (uint32_t t = 0; t < nt; t++) {
+                const double eg = std::exp((double) at(g, h * stride(g, 1) + t * stride(g, 2))[0]);
+                const double bt = at(b, h * stride(b, 1) + t * stride(b, 2))[0];
+                for (size_t i = 0; i < (size_t) sv * sv; i++) {
+                    st[(size_t) h * sv * sv + i] *= eg;
+                }
+                for (uint32_t j = 0; j < sv; j++) {
+                    double dot = 0.0;
+                    for (uint32_t i = 0; i < sv; i++) {
+                        dot += st[((size_t) h * sv + j) * sv + i] *
+                               at(k, i * stride(k, 0) + kh * stride(k, 1) + t * stride(k, 2))[0];
+                    }
+                    const double vj = at(v, j * stride(v, 0) + h * stride(v, 1) + t * stride(v, 2))[0];
+                    const double dj = (vj - dot) * bt;
+                    for (uint32_t i = 0; i < sv; i++) {
+                        st[((size_t) h * sv + j) * sv + i] +=
+                            at(k, i * stride(k, 0) + kh * stride(k, 1) + t * stride(k, 2))[0] * dj;
+                    }
+                }
+                for (uint32_t j = 0; j < sv; j++) {
+                    double dot = 0.0;
+                    for (uint32_t i = 0; i < sv; i++) {
+                        dot += st[((size_t) h * sv + j) * sv + i] *
+                               at(q, i * stride(q, 0) + qh * stride(q, 1) + t * stride(q, 2))[0];
+                    }
+                    at(ao, j * stride(ao, 0) + h * stride(ao, 1) + t * stride(ao, 2))[0] =
+                        (float) (dot * inv_sqrt);
+                }
+            }
+        }
+        for (uint32_t h = 0; h < hv; h++) {
+            for (uint32_t j = 0; j < sv; j++) {
+                for (uint32_t i = 0; i < sv; i++) {
+                    at(so, i * stride(so, 0) + j * stride(so, 1) + h * stride(so, 2))[0] =
+                        (float) st[((size_t) h * sv + j) * sv + i];
+                }
+            }
+        }
+        return 0;
+    }
+
     // P1b: the KV-cache scatter. idx is the i64 plane seen as i32 pairs, so
     // the destination row of source row t is element 2t.
     int compute_set_rows(const gaudi_launch_desc & d, bool f16) {
@@ -894,6 +1001,14 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_get_rows_f32") == 0) {
             return compute_get_rows(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_copy_f32") == 0) {
+            return compute_copy_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gated_delta_net_f32") == 0) {
+            return compute_gated_delta_net_f32(d);
         }
 
         if (strcmp(d.kernel_name, "ggml_set_rows_f32") == 0) {

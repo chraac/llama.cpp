@@ -92,4 +92,9 @@ extern unsigned char _binary___ld_probe_gaudi2_o_end[];
 // h20: GET_ROWS gather (f32 table, i32 indices)
 extern unsigned char _binary___get_rows_f32_gaudi2_o_start[];
 extern unsigned char _binary___get_rows_f32_gaudi2_o_end[];
+// h21 delta-net consumer set: flat f32 copy + the gated delta rule
+extern unsigned char _binary___copy_f32_gaudi2_o_start[];
+extern unsigned char _binary___copy_f32_gaudi2_o_end[];
+extern unsigned char _binary___gated_delta_net_f32_gaudi2_o_start[];
+extern unsigned char _binary___gated_delta_net_f32_gaudi2_o_end[];
 }

@@ -980,14 +980,20 @@ struct ggml_backend_gaudi_device_impl {
         // host split between two device segments — on a 27B decode token the
         // `CPY+GET_ROWS+SCALE` split costs 246 us x 48 layers.
         //
-        // Opt-in (GGML_GAUDI_CLAIM_EXTRA=1) because it MEASURED NEGATIVE as a
-        // performance claim: same build, qwen35-27B Q4_0, -p 8 -n 8 -nkvo 1,
-        // claims on 19.00 pp8 / 5.10 tg8 vs claims off 23.19 / 5.61. The
-        // splits do merge, but each claimed op adds device-side launch and
-        // sync work to a stream that is only ~60 % busy, and the CPU version
-        // was running while the device was idle. Keep it for the `-nkvo 0`
-        // route, where SCALE is a prerequisite rather than a perf choice
-        // (an unclaimed op on a device-resident recurrent cache aborts).
+        // Opt-in for the token-scaling instances (GGML_GAUDI_CLAIM_EXTRA=1)
+        // because they MEASURED NEGATIVE as a performance claim: same build,
+        // qwen35-27B Q4_0, -p 8 -n 8 -nkvo 1, claims on 19.00 pp8 / 5.10 tg8
+        // vs claims off 23.19 / 5.61. The splits do merge, but each claimed op
+        // adds device-side launch and sync work to a stream that is only ~60 %
+        // busy, and the CPU version was running while the device was idle.
+        // h21 tried a per-op gate here (single-row / <= 4096 elements) so the
+        // 3 MB state planes could be claimed in both phases: tg8 5.93, i.e.
+        // worse than off (6.14) and than the whole set behind this switch
+        // (4.49 on the same build) -- the rule bought the state plane and paid
+        // for it in launches. Back to the h19 switch; the set A/B lives in
+        // GGML_GAUDI_CLAIM_DELTA below.
+        // SCALE is also a prerequisite for the `-nkvo 0` route, where the
+        // recurrent cache is device-resident and an unclaimed op aborts.
         if (op->op == GGML_OP_SCALE) {
             if (!env_on("GGML_GAUDI_CLAIM_EXTRA")) {
                 return false;
@@ -1021,7 +1027,7 @@ struct ggml_backend_gaudi_device_impl {
         // per SSM layer (SILU on the conv output, SIGMOID on the beta gate,
         // SOFTPLUS on the dt gate). One ELF per op; the rest of GGML_OP_UNARY
         // (gelu, relu, exp, ...) stays on the CPU until something needs it.
-        // Opt-in for the same measured reason as SCALE above.
+        // Opt-in for the same measured reason as SCALE above (h19's switch).
         if (op->op == GGML_OP_UNARY) {
             if (!env_on("GGML_GAUDI_CLAIM_EXTRA")) {
                 return false;
@@ -1348,6 +1354,102 @@ struct ggml_backend_gaudi_device_impl {
             return ggml_is_contiguous_rows(table) && ggml_is_contiguous_rows(op) &&
                    ggml_is_contiguous(idx) && table->nb[0] == ggml_element_size(table) &&
                    ggml_row_size(op->type, op->ne[0]) == op->nb[1];
+        }
+
+        // h21: CPY — the delta-net's recurrent-state write-back. Claimed only
+        // for the form both sides share: f32, dense over the same element count
+        // (a flat copy), which is what `ggml_cpy(new_state, cache_view)` builds.
+        // Views with a padded row stride (the conv-state update, dim0 = 3) stay
+        // on the CPU: 120 KB per layer, six orders below the state plane.
+        //
+        // Opt-in (GGML_GAUDI_CLAIM_DELTA=1) on measurement: see the GDN note.
+        if (op->op == GGML_OP_CPY) {
+            if (!env_on("GGML_GAUDI_CLAIM_DELTA")) {
+                return false;
+            }
+            const struct ggml_tensor * a = op->src[0];
+            if (a == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (ggml_nelements(op) == 0 || ggml_nelements(op) != ggml_nelements(a)) {
+                return false;
+            }
+            return ggml_is_contiguous(a) && ggml_is_contiguous(op) &&
+                   a->nb[0] == ggml_element_size(a) && op->nb[0] == ggml_element_size(op);
+        }
+
+        // h21: the delta-net recurrence itself (gate form, one state snapshot).
+        // Shapes are the ones build_delta_net_fused emits: state {S_v,S_v,H},
+        // v {S_v,H,T}, q/k {S_v,H_q/k,T} with H_q/k dividing H, g and beta a
+        // scalar per (head, token). The state plane is the whole point — with
+        // this claimed, GET_ROWS/SCALE/CPY around it can stay on the device.
+        //
+        // Opt-in (GGML_GAUDI_CLAIM_DELTA=1) because the whole delta-net claim
+        // set MEASURED NEGATIVE on the 27B (h21, -p 8 -n 8 -nkvo 1, r=3):
+        //   all off            6.10-6.13 tg8   24.4 pp8
+        //   GDN only           5.10            19.6
+        //   GDN+CPY            5.36            22.0
+        //   GDN+CPY+GET_ROWS   5.40            18.5
+        //   the full set       4.71            18.7
+        //   GDN, body EMPTY    4.72            20.1   <- kernel is not the cost
+        // The kernel itself is free (an empty body runs the full set within
+        // noise of the real one); the cost is one device launch plus the state
+        // plane's crossing per claimed op, ~0.5 ms per layer over 49 layers.
+        // Kept because it is the prerequisite for any fused delta-net body
+        // (D4): the win has to come from fewer launches, not from the claim.
+        if (op->op == GGML_OP_GATED_DELTA_NET) {
+            if (!env_on("GGML_GAUDI_CLAIM_DELTA")) {
+                return false;
+            }
+            const struct ggml_tensor * q    = op->src[0];
+            const struct ggml_tensor * k    = op->src[1];
+            const struct ggml_tensor * v    = op->src[2];
+            const struct ggml_tensor * g    = op->src[3];
+            const struct ggml_tensor * beta = op->src[4];
+            const struct ggml_tensor * st   = op->src[5];
+            if (q == nullptr || k == nullptr || v == nullptr || g == nullptr || beta == nullptr ||
+                st == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 ||
+                v->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 ||
+                st->type != GGML_TYPE_F32) {
+                return false;
+            }
+            int32_t snapshots = 1;
+            memcpy(&snapshots, op->op_params, sizeof(snapshots));
+            if (snapshots != 1) {
+                return false;  // the kernel writes the final snapshot only
+            }
+            const int64_t sv = st->ne[0];
+            const int64_t hv = v->ne[1];
+            const int64_t nt = v->ne[2];
+            if (sv <= 0 || (sv % 64) != 0 || sv > 128 || hv <= 0 || nt <= 0) {
+                return false;
+            }
+            if (v->ne[0] != sv || v->ne[3] != 1 || v->ne[1] % q->ne[1] != 0 || v->ne[1] % k->ne[1] != 0) {
+                return false;
+            }
+            if (q->ne[0] != sv || k->ne[0] != sv || q->ne[2] != nt || k->ne[2] != nt ||
+                q->ne[3] != 1 || k->ne[3] != 1) {
+                return false;
+            }
+            if (g->ne[0] != 1 || g->ne[1] != hv || g->ne[2] != nt || g->ne[3] != 1) {
+                return false;
+            }
+            if (beta->ne[0] != 1 || beta->ne[1] != hv || beta->ne[2] != nt || beta->ne[3] != 1) {
+                return false;
+            }
+            if (st->ne[1] != sv || st->ne[2] != hv || st->ne[3] != 1) {
+                return false;
+            }
+            // q/k/v are views of the conv output: dense rows, padded row stride
+            return ggml_is_contiguous_rows(q) && ggml_is_contiguous_rows(k) &&
+                   ggml_is_contiguous_rows(v) && ggml_is_contiguous(g) && ggml_is_contiguous(beta) &&
+                   ggml_is_contiguous(st) && ggml_is_contiguous(op);
         }
 
         // src[1] the i64 destination rows, src[2] the cache the result views.
