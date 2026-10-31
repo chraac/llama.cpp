@@ -767,11 +767,12 @@ tpc_lib_api::GlueCodeReturn instantiate_rope_f32(const tpc_lib_api::HabanaKernel
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_ROPE_F32], out_defs);
 }
 
-// P1c: fused decode flash attention.
-//   in  q {DK, 1, n_head_q} f32, k {DK, n_head_kv, n_kv} f16,
-//       v {DV, n_head_kv, n_kv} f16, mask {n_kv} f16, scale {1} f32
-//   out {DV, n_head_q, 1} f32
-// Index space: dim0 = q heads (the partitioned axis).
+// P1c / D8: fused flash attention.
+//   in  q {DK, n_tok, n_head_q} f32, k {DK, n_head_kv, n_kv} f16,
+//       v {DV, n_head_kv, n_kv} f16, mask {n_kv, n_tok or 1} f16, scale {1} f32
+//   out {DV, n_tok, n_head_q} f32
+// Index space: dim0 = q heads × tokens, flat (item = h * n_tok + t), so a
+// prefill launch partitions evenly over heads and tokens alike.
 tpc_lib_api::GlueCodeReturn instantiate_flash_attn_ext_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
                                                            tpc_lib_api::HabanaKernelInstantiation * out_defs) {
     using namespace tpc_lib_api;
@@ -788,34 +789,43 @@ tpc_lib_api::GlueCodeReturn instantiate_flash_attn_ext_f32(const tpc_lib_api::Ha
     }
 
     const uint64_t dk = in_defs->inputTensors[0].geometry.maxSizes[0];
+    const uint64_t ntok = in_defs->inputTensors[0].geometry.maxSizes[1];
     const uint64_t nq = in_defs->inputTensors[0].geometry.maxSizes[2];
     const uint64_t nkv_heads = in_defs->inputTensors[1].geometry.maxSizes[1];
     const uint64_t n_kv = in_defs->inputTensors[1].geometry.maxSizes[2];
+    // the mask carries one row per q token (the dispatcher never declares a
+    // broadcast token axis)
+    const uint64_t mrows = in_defs->inputTensors[3].geometry.maxSizes[1];
     // the kernel walks the head row in 64-lane chunks: 1, 2 or 4 of them
     if (dk == 0 || dk % 64 != 0 || dk > 256 || nq == 0 || nkv_heads == 0 || n_kv == 0 ||
+        ntok == 0 || mrows != ntok ||
         nq % nkv_heads != 0 ||
-        in_defs->inputTensors[0].geometry.maxSizes[1] != 1 ||
         in_defs->inputTensors[1].geometry.maxSizes[0] != dk ||
         in_defs->inputTensors[2].geometry.maxSizes[0] != in_defs->outputTensors[0].geometry.maxSizes[0] ||
         in_defs->inputTensors[2].geometry.maxSizes[1] != nkv_heads ||
         in_defs->inputTensors[2].geometry.maxSizes[2] != n_kv ||
         in_defs->inputTensors[3].geometry.maxSizes[0] != n_kv ||
         in_defs->inputTensors[4].geometry.maxSizes[0] != 1 ||
-        in_defs->outputTensors[0].geometry.maxSizes[1] != nq ||
-        in_defs->outputTensors[0].geometry.maxSizes[2] != 1) {
+        in_defs->outputTensors[0].geometry.maxSizes[1] != ntok ||
+        in_defs->outputTensors[0].geometry.maxSizes[2] != nq) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
     }
 
     out_defs->indexSpaceRank      = 5;
-    out_defs->indexSpaceGeometry[0] = nq;
+    out_defs->indexSpaceGeometry[0] = nq * ntok;  // item = h * ntok + t
     for (int d = 1; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
     }
 
-    // q: whole row per work point; the head is the index space
+    // q {DK, ntok, nq}: whole head row per work point; the token advances with
+    // the item, the head every ntok items
     map_dim_const(out_defs->inputTensorAccessPattern[0], 0, dk);
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
     out_defs->inputTensorAccessPattern[0].mapping[2].indexSpaceDim = 0;
-    out_defs->inputTensorAccessPattern[0].mapping[2].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[2].a             = ntok;
     out_defs->inputTensorAccessPattern[0].mapping[2].start_b       = 0;
     out_defs->inputTensorAccessPattern[0].mapping[2].end_b         = 0;
 
@@ -825,17 +835,26 @@ tpc_lib_api::GlueCodeReturn instantiate_flash_attn_ext_f32(const tpc_lib_api::Ha
                       in_defs->inputTensors[i].geometry.maxSizes[0]);
     }
 
-    // mask: whole plane (the kernel walks it)
+    // mask {n_kv, mrows}: the row plane is walked whole; the token row follows
+    // the item unless the mask is broadcast (mrows == 1)
     map_dim_const(out_defs->inputTensorAccessPattern[3], 0, n_kv);
+    out_defs->inputTensorAccessPattern[3].mapping[1].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[3].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[3].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[3].mapping[1].end_b         = 0;
     map_dim_const(out_defs->inputTensorAccessPattern[4], 0, 1);
 
-    // out: whole row, head by index space
+    // out {DV, ntok, nq}: whole row, token by item, head every ntok items
     map_dim_const(out_defs->outputTensorAccessPattern[0], 0,
                   in_defs->outputTensors[0].geometry.maxSizes[0]);
     out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 0;
     out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
     out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[2].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[2].a             = ntok;
+    out_defs->outputTensorAccessPattern[0].mapping[2].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[2].end_b         = 0;
 
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_FATTN_F32], out_defs);
 }

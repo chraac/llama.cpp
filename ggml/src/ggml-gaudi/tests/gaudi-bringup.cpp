@@ -3096,17 +3096,25 @@ int rung_q8_ab() {
 //   GAUDI_FA_GQA     q heads per KV head (default 1)
 //   GAUDI_FA_DK      head dim     (default 64; 128 / 256 exercise the wide
 //                    forms — qwen35's key_length is 256)
+//   GAUDI_FA_NT      q tokens     (default 1; > 1 is the prefill path, with a
+//                    causal frontier per token and a per-token mask row)
+//   GAUDI_FA_MROWS   1 = broadcast one mask row over every token
 //   GAUDI_FA_VERIFY  1 = compare against the host reference (default: on for
 //                    n_kv <= 16384, off above — the reference is O(n_kv) host
-//                    work per head and a long-axis run only needs "no fault")
+//                    work per (head, token) and a long-axis run only needs
+//                    "no fault")
 int rung_fattn_kv() {
     const uint32_t kv  = gemv_env_u32("GAUDI_FA_KV", 65536);
     const uint32_t nhk = gemv_env_u32("GAUDI_FA_NHK", 8);
     const uint32_t gqa = gemv_env_u32("GAUDI_FA_GQA", 1);
     const uint32_t dk  = gemv_env_u32("GAUDI_FA_DK", 64);
-    if (kv == 0 || nhk == 0 || gqa == 0 || kv > (1u << 22) ||
+    const uint32_t nt  = gemv_env_u32("GAUDI_FA_NT", 1);
+    const uint32_t mrows = gemv_env_u32("GAUDI_FA_MROWS", nt);
+    if (kv == 0 || nhk == 0 || gqa == 0 || kv > (1u << 22) || nt == 0 || nt > kv ||
+        (mrows != 1 && mrows != nt) ||
         (dk != 64 && dk != 128 && dk != 256)) {
-        printf("[FA KV FAIL] bad shape kv=%u nhk=%u gqa=%u dk=%u\n", kv, nhk, gqa, dk);
+        printf("[FA KV FAIL] bad shape kv=%u nhk=%u gqa=%u dk=%u nt=%u mrows=%u\n", kv, nhk, gqa, dk, nt,
+               mrows);
         return 1;
     }
     const uint32_t nq     = nhk * gqa;
@@ -3127,9 +3135,9 @@ int rung_fattn_kv() {
         return 1;
     }
 
-    const uint64_t q_bytes  = (uint64_t) dk * nq * 4;
+    const uint64_t q_bytes  = (uint64_t) dk * nt * nq * 4;
     const uint64_t kv_bytes = (uint64_t) dk * nhk * kv * 2;  // one of K / V
-    const uint64_t m_bytes  = (uint64_t) kv * 2;
+    const uint64_t m_bytes  = (uint64_t) kv * mrows * 2;
     const uint64_t o_bytes  = q_bytes;
     uint64_t       q_va = 0, k_va = 0, v_va = 0, m_va = 0, sc_va = 0, o_va = 0;
     {
@@ -3152,8 +3160,8 @@ int rung_fattn_kv() {
     // dk, any short period makes the softmax-weighted average cancel, the
     // reference lands near 1e-5, and an absolute miss of 2e-5 reads as a 15 %
     // NMSE at kv=16384 while being noise. Measured, 2026-10-31.
-    std::vector<float>    q((size_t) dk * nq), out((size_t) dk * nq, 0.0f);
-    std::vector<uint16_t> kb((size_t) dk * nhk * kv), vb((size_t) dk * nhk * kv), mb(kv);
+    std::vector<float>    q((size_t) dk * nt * nq), out((size_t) dk * nt * nq, 0.0f);
+    std::vector<uint16_t> kb((size_t) dk * nhk * kv), vb((size_t) dk * nhk * kv), mb((size_t) kv * mrows);
     float                 scale = 0.125f;
     auto f16 = [](float x) {
         return (uint16_t) ggml_fp32_to_fp16(x);
@@ -3173,10 +3181,21 @@ int rung_fattn_kv() {
     // GAUDI_FA_SPARSE=S keeps one row in every S unmasked and masks the rest
     // with -inf — the shape test-backend-ops' `init_tensor_kq_mask_sparse`
     // creates (kv=4096 with n_kv_max=512 is one row in eight). 0 = dense.
+    // With nt > 1 the last nt KV rows are the token batch, so a causal
+    // frontier (token t sees up to kv - nt + t) is layered on top — the shape
+    // llama's prefill mask has.
     const uint32_t sparse = gemv_env_u32("GAUDI_FA_SPARSE", 0);
-    for (uint32_t r = 0; r < kv; r++) {
-        mb[r] = (sparse != 0 && (r % sparse) != 0) ? f16(-INFINITY)
-                                                   : f16(0.1f * (float) (r % 5));
+    auto mask_val = [&](uint32_t r, uint32_t t) -> float {
+        const bool future = nt > 1 && r > kv - nt + t;
+        if ((sparse != 0 && (r % sparse) != 0) || future) {
+            return -INFINITY;
+        }
+        return 0.1f * (float) (r % 5);
+    };
+    for (uint32_t t = 0; t < mrows; t++) {
+        for (uint32_t r = 0; r < kv; r++) {
+            mb[(size_t) t * kv + r] = f16(mask_val(r, mrows > 1 ? t : 0));
+        }
     }
 
     if (!s.copy_h2d_direct(q_va, q.data(), q_bytes) || !s.copy_h2d_direct(k_va, kb.data(), kv_bytes) ||
@@ -3203,13 +3222,14 @@ int rung_fattn_kv() {
     const uint32_t head_stride = dk * kv;
     gaudi_launch_desc d = {};
     d.kernel_name    = "ggml_flash_attn_ext_f32";
-    d.index_space[0] = nq;
-    d.tensors[0]     = { q_va, { dk, 1, nq, 0, 0 }, 4, { 1, dk, dk, 0, 0 } };
+    d.index_space[0] = nq * nt;   // flat (head, token) items, D8
+    d.index_space[1] = nt;
+    d.tensors[0]     = { q_va, { dk, nt, nq, 0, 0 }, 4, { 1, dk, (uint32_t) (dk * nt), 0, 0 } };
     d.tensors[1]     = { k_va, { dk, nhk, kv, 0, 0 }, 2, { 1, head_stride, dk, 0, 0 } };
     d.tensors[2]     = { v_va, { dk, nhk, kv, 0, 0 }, 2, { 1, head_stride, dk, 0, 0 } };
-    d.tensors[3]     = { m_va, { kv, 0, 0, 0, 0 }, 2, { 1, 0, 0, 0, 0 } };
+    d.tensors[3]     = { m_va, { kv, mrows, 0, 0, 0 }, 2, { 1, mrows > 1 ? kv : 0u, 0, 0, 0 } };
     d.tensors[4]     = { sc_va, { 1, 0, 0, 0, 0 }, 4, {} };
-    d.tensors[5]     = { o_va, { dk, nq, 0, 0, 0 }, 4, { 1, dk, 0, 0, 0 } };
+    d.tensors[5]     = { o_va, { dk, nt, nq, 0, 0 }, 4, { 1, dk, (uint32_t) (dk * nt), 0, 0 } };
     d.n_inputs       = 5;
     d.n_outputs      = 1;
 
@@ -3218,7 +3238,7 @@ int rung_fattn_kv() {
     const auto   t1 = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (rc != 0) {
-        printf("[FA KV FAIL] launch kv=%u nhk=%u gqa=%u (%.3f ms)\n", kv, nhk, gqa, ms);
+        printf("[FA KV FAIL] launch kv=%u nhk=%u gqa=%u nt=%u (%.3f ms)\n", kv, nhk, gqa, nt, ms);
         delete l;
         hlthunk_close(fd);
         return 1;
@@ -3230,7 +3250,7 @@ int rung_fattn_kv() {
         return 1;
     }
 
-    const double ns_per_row_head = ms * 1e6 / ((double) kv * nq);
+    const double ns_per_row_head = ms * 1e6 / ((double) kv * nq * nt);
     // Gate on NMSE, the way the quantized kernels are gated (5e-4). A
     // per-element absolute tolerance cannot work on a long axis: the kernel
     // accumulates in f32 over n_kv rows while the reference is double, so the
@@ -3244,39 +3264,44 @@ int rung_fattn_kv() {
     if (verify) {
         for (uint32_t h = 0; h < nq; h++) {
             const uint32_t hk = h / gqa;
-            double         M = -1e30, S = 0.0;
-            std::vector<double> acc(dk, 0.0);
-            for (uint32_t r = 0; r < kv; r++) {
-                const double mv = ggml_fp16_to_fp32((ggml_fp16_t) mb[r]);
-                double       dot = 0.0;
-                for (uint32_t e = 0; e < dk; e++) {
-                    const size_t ki = (size_t) e + (size_t) hk * head_stride + (size_t) r * dk;
-                    dot += (double) q[e + (size_t) h * dk] * (double) ggml_fp16_to_fp32((ggml_fp16_t) kb[ki]);
+            for (uint32_t t = 0; t < nt; t++) {
+                double M = -1e30, S = 0.0;
+                std::vector<double> acc(dk, 0.0);
+                const size_t        mrow = (size_t) (mrows > 1 ? t : 0) * kv;
+                for (uint32_t r = 0; r < kv; r++) {
+                    const double mv = ggml_fp16_to_fp32((ggml_fp16_t) mb[mrow + r]);
+                    double       dot = 0.0;
+                    for (uint32_t e = 0; e < dk; e++) {
+                        const size_t ki = (size_t) e + (size_t) hk * head_stride + (size_t) r * dk;
+                        dot += (double) q[e + (size_t) t * dk + (size_t) h * dk * nt] *
+                               (double) ggml_fp16_to_fp32((ggml_fp16_t) kb[ki]);
+                    }
+                    const double sc = dot * (double) scale + mv;
+                    const double Mn = std::max(M, std::max(sc, -1e30));
+                    const double a  = std::exp(M - Mn);
+                    const double p  = std::exp(sc - Mn);
+                    for (uint32_t e = 0; e < dk; e++) {
+                        const size_t vi = (size_t) e + (size_t) hk * head_stride + (size_t) r * dk;
+                        acc[e] = acc[e] * a + p * (double) ggml_fp16_to_fp32((ggml_fp16_t) vb[vi]);
+                    }
+                    S = S * a + p;
+                    M = Mn;
                 }
-                const double sc = dot * (double) scale + mv;
-                const double Mn = std::max(M, std::max(sc, -1e30));
-                const double a  = std::exp(M - Mn);
-                const double p  = std::exp(sc - Mn);
+                const double s_inv = S > 0.0 ? 1.0 / S : 0.0;
                 for (uint32_t e = 0; e < dk; e++) {
-                    const size_t vi = (size_t) e + (size_t) hk * head_stride + (size_t) r * dk;
-                    acc[e] = acc[e] * a + p * (double) ggml_fp16_to_fp32((ggml_fp16_t) vb[vi]);
-                }
-                S = S * a + p;
-                M = Mn;
-            }
-            const double s_inv = S > 0.0 ? 1.0 / S : 0.0;
-            for (uint32_t e = 0; e < dk; e++) {
-                const double ref = acc[e] * s_inv;
-                const double got = out[e + (size_t) h * dk];
-                const double ab  = std::fabs(got - ref);
-                sq_err += (got - ref) * (got - ref);
-                sq_ref += ref * ref;
-                if (ab > max_abs) {
-                    max_abs = ab;
-                    max_h   = h;
-                    max_e   = e;
-                    max_ref = ref;
-                    max_out = got;
+                    const size_t oi  = (size_t) e + (size_t) t * dk + (size_t) h * dk * nt;
+                    const double ref = acc[e] * s_inv;
+                    const double got = out[oi];
+                    const double ab  = std::fabs(got - ref);
+                    sq_err += (got - ref) * (got - ref);
+                    sq_ref += ref * ref;
+                    if (ab > max_abs) {
+                        max_abs = ab;
+                        max_h   = h;
+                        max_e   = e;
+                        max_ref = ref;
+                        max_out = got;
+                    }
                 }
             }
         }
@@ -3285,9 +3310,10 @@ int rung_fattn_kv() {
     // 5e-4 is the gate the quantized GEMV kernels use on the same card.
     const bool ok = !verify || nmse < 5e-4;
 
-    printf("[FA KV] kv=%u nhk=%u gqa=%u dk=%u: %.3f ms (%.1f ns/row/head), verify %s, NMSE %.3e, "
-           "max abs %.3e (h%u e%u: ref %.6g out %.6g)\n",
-           kv, nhk, gqa, dk, ms, ns_per_row_head, verify ? "on" : "off", nmse, max_abs, max_h, max_e, max_ref, max_out);
+    printf("[FA KV] kv=%u nhk=%u gqa=%u dk=%u nt=%u mrows=%u: %.3f ms (%.1f ns/row/head), verify %s, "
+           "NMSE %.3e, max abs %.3e (h%u e%u: ref %.6g out %.6g)\n",
+           kv, nhk, gqa, dk, nt, mrows, ms, ns_per_row_head, verify ? "on" : "off", nmse, max_abs, max_h, max_e,
+           max_ref, max_out);
     delete l;
     hlthunk_close(fd);
     printf("[FA KV %s]\n", ok ? "PASS" : "FAIL");

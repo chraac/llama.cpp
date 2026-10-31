@@ -712,10 +712,11 @@ class mock_launcher : public launcher {
         return 0;
     }
 
-    // P1c: fused decode attention reference (same online softmax, same mask
+    // P1c / D8: fused attention reference (same online softmax, same mask
     // clamping). Operands are read through the descriptor strides, so the mock
     // services llama's permuted cache views and the row-major test layouts
-    // alike.
+    // alike. q and out are normalized by the dispatcher to {D, n_tok, n_head},
+    // so one work item per (head, token) is exactly the kernel's loop.
     int compute_flash_attn_ext(const gaudi_launch_desc & d) {
         if (d.n_inputs != 5 || d.n_outputs != 1) {
             GGML_LOG_ERROR("gaudi-mock: ggml_flash_attn_ext_f32: bad descriptor geometry%c", 10);
@@ -728,6 +729,7 @@ class mock_launcher : public launcher {
         const gaudi_tensor_view & o = d.tensors[5];
 
         const int   dk   = (int) q.dims[0];
+        const int   ntok = q.dims[1] == 0 ? 1 : (int) q.dims[1];
         const int   nq   = q.dims[2] == 0 ? 1 : (int) q.dims[2];
         const int   nhk  = k.dims[1] == 0 ? 1 : (int) k.dims[1];
         const int   nkv  = k.dims[2] == 0 ? 1 : (int) k.dims[2];
@@ -755,28 +757,30 @@ class mock_launcher : public launcher {
         std::vector<double> acc((size_t) dk);
         for (int h = 0; h < nq; h++) {
             const int hk = h / gqa;
-            double    M = -1e30, S = 0.0;
-            std::fill(acc.begin(), acc.end(), 0.0);
-            for (int r = 0; r < nkv; r++) {
-                double dot = 0.0;
-                for (int e = 0; e < dk; e++) {
-                    dot += ld(q, e, 0, h) * ld(k, e, hk, r);
+            for (int t = 0; t < ntok; t++) {
+                double M = -1e30, S = 0.0;
+                std::fill(acc.begin(), acc.end(), 0.0);
+                for (int r = 0; r < nkv; r++) {
+                    double dot = 0.0;
+                    for (int e = 0; e < dk; e++) {
+                        dot += ld(q, e, t, h) * ld(k, e, hk, r);
+                    }
+                    const double mv   = ld(m, r, t, 0);
+                    const double s    = dot * (double) scale + mv;
+                    const double Mn   = std::max(M, std::max(s, -1e30));
+                    const double a    = std::exp(M - Mn);
+                    const double p    = std::exp(s - Mn);
+                    for (int e = 0; e < dk; e++) {
+                        acc[e] = acc[e] * a + p * ld(v, e, hk, r);
+                    }
+                    S = S * a + p;
+                    M = Mn;
                 }
-                const double mv   = ld(m, r, 0, 0);
-                const double s    = dot * (double) scale + mv;
-                const double Mn   = std::max(M, std::max(s, -1e30));
-                const double a    = std::exp(M - Mn);
-                const double p    = std::exp(s - Mn);
+                const double s_inv = S > 0.0 ? 1.0 / S : 0.0;
                 for (int e = 0; e < dk; e++) {
-                    acc[e] = acc[e] * a + p * ld(v, e, hk, r);
+                    const size_t idx = (size_t) e + (size_t) t * step(o, 1) + (size_t) h * step(o, 2);
+                    ((float *) o.device_addr)[idx] = (float) (acc[e] * s_inv);
                 }
-                S = S * a + p;
-                M = Mn;
-            }
-            const double s_inv = S > 0.0 ? 1.0 / S : 0.0;
-            for (int e = 0; e < dk; e++) {
-                const size_t idx = (size_t) e + (size_t) h * step(o, 1);
-                ((float *) o.device_addr)[idx] = (float) (acc[e] * s_inv);
             }
         }
         return 0;

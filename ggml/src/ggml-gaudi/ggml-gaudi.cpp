@@ -1105,15 +1105,18 @@ struct ggml_backend_gaudi_device_impl {
             return ggml_is_contiguous(a) && ggml_is_contiguous(op);
         }
 
-        // P1c: fused decode attention. Claimed for the shape llama's decode
-        // graph has once the FA probe keeps the node on this backend: one
-        // query token, f16 K/V, f32 q, a mask, no sinks, no ALiBi, no
-        // softcap, head_dim 64 / 128 / 256. The token axis is whichever of q's
-        // dims 1/2 is degenerate (llama presents {DK, 1, n_head},
-        // test-backend-ops' permuted case {DK, n_head, 1}); the dispatcher
-        // normalizes both to {DK, n_head, n_tok} and k/v to
-        // {DK, n_head_kv, n_kv}, so the kernel sees one layout and the
-        // descriptors keep the element strides.
+        // P1c / D8: fused attention. Claimed for the shapes llama's graphs
+        // produce: f16 K/V, f32 q, a mask, no sinks, no ALiBi, no softcap,
+        // head_dim 64 / 128 / 256, any token count. The token axis is the
+        // *only* axis of q's 1/2 pair that is not the head axis, and the two
+        // layouts in the tree present them in opposite order — llama.cpp and
+        // test-backend-ops both build q as {DK, n_tok, n_head}, while the
+        // twin some harnesses hand over is {DK, n_head, n_tok}. The mask
+        // disambiguates when it carries more than one row (llama's prefill
+        // mask is {n_kv, n_tok}); a single-row mask leaves the layout to the
+        // remaining clues, see below. The dispatcher normalizes q and out to
+        // {D, n_tok, n_head} and k/v to {DK, n_head_kv, n_kv}, so the kernel
+        // sees one layout and the descriptors keep the element strides.
         if (op->op == GGML_OP_FLASH_ATTN_EXT) {
             auto rej = [](int line) {
                 if (env_on("GGML_GAUDI_CLAIM_TRACE")) {
@@ -1149,18 +1152,57 @@ struct ggml_backend_gaudi_device_impl {
                 k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || m->type != GGML_TYPE_F16) {
                 return rej(__LINE__);
             }
-            // one query token, one stream: exactly one of q's 1/2 is the
-            // degenerate token axis
+            // one stream; the token axis is one of q's dims 1/2 and the head
+            // axis the other. D8: n_tok may be any value (prefill), so the
+            // degenerate-dimension trick no longer identifies it — the mask's
+            // row count does when it is > 1, and llama's own layout
+            // ({DK, n_tok, n_head}, which test-backend-ops shares) otherwise.
             if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1) {
                 return rej(__LINE__);
             }
-            const bool tok_is_dim1 = q->ne[1] == 1;
-            if (tok_is_dim1 == (q->ne[2] == 1)) {
+            const int64_t n_kv = m->ne[0];
+            bool          tok_dim1;
+            if (m->ne[1] > 1) {
+                if (q->ne[1] == m->ne[1]) {
+                    tok_dim1 = true;
+                } else if (q->ne[2] == m->ne[1]) {
+                    tok_dim1 = false;
+                } else {
+                    return rej(__LINE__);
+                }
+            } else if (q->ne[1] == 1) {
+                tok_dim1 = true;
+            } else if (q->ne[2] == 1) {
+                tok_dim1 = false;
+            } else {
+                tok_dim1 = true;  // single-row mask: assume llama's layout
+            }
+            const int64_t n_head = tok_dim1 ? q->ne[2] : q->ne[1];
+            const int64_t n_tok  = tok_dim1 ? q->ne[1] : q->ne[2];
+            if (n_head <= 1 || n_kv <= 0 || n_tok <= 0) {
                 return rej(__LINE__);
             }
-            const int64_t n_head  = tok_is_dim1 ? q->ne[2] : q->ne[1];
-            const int64_t n_kv    = m->ne[0];
-            if (n_head <= 1 || n_kv <= 0) {
+            // the mask carries one row per q token (llama builds
+            // {n_kv, n_tokens}); a single-row mask with a token batch would
+            // need a stride-0 token axis, which the card does not honour
+            // (GAUDI_FA_MROWS=1 run, 2026-10-31: NMSE 3.4e-2) — do not claim it
+            if (m->ne[1] != n_tok) {
+                return rej(__LINE__);
+            }
+            // D8: the token axis is correct on the card at every width
+            // (fattn_kv: NMSE 2e-12 at nt 8/16/32, 5.5e-7 at dk 256/kv 16384)
+            // but it is SLOWER than the CPU tower it replaces, because one
+            // work item per (head, token) leaves the online-softmax chain
+            // fully serial per TPC. Measured against the same build with the
+            // claim off (1B Q8_0 -nkvo 0, 2026-10-31):
+            //   pp32   310.0 vs 328.6 (-5.7 %)   pp128 351.7 vs 403.7 (-12.9 %)
+            //   pp512  297.3 vs 386.5 (-23 %)    3B pp32 172.5 vs 165.5 (+4.2 %)
+            //   3B pp512 178.1 vs 199.0 (-10.5 %)   27B pp8 (D256) 18.0 vs 24.1
+            // so prefill stays on the CPU unless asked for. What pays here is
+            // a body that runs several independent chains per work item (the
+            // FA tiling item): this shape cannot be fixed by masking tricks,
+            // the plain body is ~2.6x the CPU at pp512 even on real work.
+            if (n_tok > 1 && !env_on("GGML_GAUDI_ATTN_PREFILL")) {
                 return rej(__LINE__);
             }
             // the kernel walks a head row in 64-lane chunks: 64, 128 or 256
@@ -1203,7 +1245,7 @@ struct ggml_backend_gaudi_device_impl {
             if (n_head_kv <= 0 || n_head % n_head_kv != 0) {
                 return rej(__LINE__);
             }
-            if (m->ne[1] != 1 || m->ne[2] != 1 || m->ne[3] != 1) {
+            if (m->ne[2] != 1 || m->ne[3] != 1) {
                 return rej(__LINE__);
             }
             float max_bias, softcap;
@@ -1239,14 +1281,14 @@ struct ggml_backend_gaudi_device_impl {
                     return (size_t) ((const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer));
                 };
                 GGML_LOG_INFO("ggml-gaudi: fattn cand: q[%lld %lld %lld %lld] k[%lld %lld %lld] v[%lld %lld %lld] "
-                              "m[%lld %lld] out[%lld %lld %lld] tok1 %d nh %lld nkv %lld bias %g cap %g "
+                              "m[%lld %lld] out[%lld %lld %lld] ntok %lld nh %lld nkv %lld bias %g cap %g "
                               "types %d/%d/%d nb0 %zu/%zu\n",
                               (long long) q->ne[0], (long long) q->ne[1], (long long) q->ne[2], (long long) q->ne[3],
                               (long long) k->ne[0], (long long) k->ne[1], (long long) k->ne[2],
                               (long long) v->ne[0], (long long) v->ne[1], (long long) v->ne[2],
                               (long long) m->ne[0], (long long) m->ne[1],
                               (long long) op->ne[0], (long long) op->ne[1], (long long) op->ne[2],
-                              (int) (q->ne[1] == 1), (long long) n_head, (long long) n_kv,
+                              (long long) n_tok, (long long) n_head, (long long) n_kv,
                               max_bias, softcap, (int) q->type, (int) k->type, (int) m->type,
                               q->nb[0], k->nb[0]);
                 GGML_LOG_INFO("ggml-gaudi: fattn bytes: k nb[%zu %zu %zu %zu] nbytes %zu extent %zu backing %zu | "
@@ -1270,9 +1312,10 @@ struct ggml_backend_gaudi_device_impl {
             if (op->ne[0] != hd) {
                 return rej(__LINE__);
             }
-            // the output's token axis matches q's
-            if (tok_is_dim1 ? (op->ne[2] != 1 || op->ne[1] != n_head)
-                            : (op->ne[1] != 1 || op->ne[2] != n_head)) {
+            // ggml_flash_attn_ext's result is {DV, q->ne[2], q->ne[1]} — q's
+            // head and token axes in the opposite order. Checking that exact
+            // relation keeps the claim layout-agnostic.
+            if (op->ne[1] != q->ne[2] || op->ne[2] != q->ne[1]) {
                 return rej(__LINE__);
             }
             if (env_on("GGML_GAUDI_CLAIM_TRACE")) { GGML_LOG_INFO("ggml-gaudi: fattn CLAIMED\n"); } return ggml_is_contiguous(op);

@@ -1082,7 +1082,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         // {DK, n_kv, 1}, which trims to {DK, n_kv, 0} and swaps
                         // to {DK, 0, n_kv} — the kernel's NHK came out 0 and it
                         // divided by it (inf output). A zeroed dim is always an
-                        // extent of 1, so restoring it is exact.
+                        // extent of 1, so restoring it is exact. (The caller
+                        // then pins the axes it knows explicitly.)
                         if (out.dims[1] == 0) {
                             out.dims[1] = 1;
                         }
@@ -1093,26 +1094,58 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     return out;
                 };
 
-                // q/out: the token axis is the degenerate one
-                const bool q_tok1 = q->ne[1] == 1;
+                // D8: which of q's dims 1/2 is the token axis. Mirrors the
+                // claim in ggml-gaudi.cpp: the mask's row count when it is > 1,
+                // else q's degenerate axis, else llama's {DK, n_tok, n_head}.
+                const bool    q_tok1 = m->ne[1] > 1 ? (q->ne[1] == m->ne[1])
+                                     : q->ne[1] == 1 ? true
+                                                     : q->ne[2] != 1;
+                const int64_t n_tok  = q_tok1 ? q->ne[1] : q->ne[2];
+                const int64_t n_head = q_tok1 ? q->ne[2] : q->ne[1];
+                const int64_t n_kv   = m->ne[0];
+
                 // k/v: the rows axis is the one whose extent is the mask's
                 // (llama permutes to {DK, heads, n_kv}, the test's kv_view twin
                 // presents {DK, n_kv, heads}); we always hand the kernel
                 // {DK, heads, n_kv}, so swap when rows sit in dim1
-                const bool kv_swap = k->ne[1] == m->ne[0];
-                const bool v_swap  = v->ne[1] == m->ne[0];
+                const bool kv_swap = k->ne[1] == n_kv;
+                const bool v_swap  = v->ne[1] == n_kv;
 
                 ggml::gaudi::gaudi_launch_desc d = {};
                 d.kernel_name    = "ggml_flash_attn_ext_f32";
-                d.index_space[0] = (uint32_t) (q_tok1 ? q->ne[2] : q->ne[1]);
+                // one work item per (q head, q token), flat (D8). The second
+                // dim carries the token count: it is the launcher's prefill
+                // hint (columns > 1 -> every TPC) even though the kernel walks
+                // the flat item range.
+                d.index_space[0] = (uint32_t) (n_head * n_tok);
+                d.index_space[1] = (uint32_t) n_tok;
+                // q / out normalized to {D, n_tok, n_head}; out is ggml's
+                // {DV, q->ne[2], q->ne[1]}, so its axes are swapped exactly
+                // when q's are not.
                 d.tensors[0]     = view(q, !q_tok1);
+                d.tensors[0].dims[0] = (uint32_t) q->ne[0];
+                d.tensors[0].dims[1] = (uint32_t) n_tok;
+                d.tensors[0].dims[2] = (uint32_t) n_head;
                 d.tensors[1]     = view(k, kv_swap);
+                d.tensors[1].dims[1] = (uint32_t) (k->ne[1] * k->ne[2] / n_kv);
+                d.tensors[1].dims[2] = (uint32_t) n_kv;
                 d.tensors[2]     = view(v, v_swap);
+                d.tensors[2].dims[1] = (uint32_t) (v->ne[1] * v->ne[2] / n_kv);
+                d.tensors[2].dims[2] = (uint32_t) n_kv;
                 d.tensors[3]     = view(m, false);
-                d.tensors[3].dims[1]    = 0;  // the mask is one flat f16 plane
-                d.tensors[3].strides[1] = 0;
+                // the mask is {n_kv, n_tok}: one row per q token (the claim
+                // rejects a broadcast mask on a token batch), so the token
+                // stride is the tensor's own
+                d.tensors[3].dims[0]    = (uint32_t) n_kv;
+                d.tensors[3].dims[1]    = (uint32_t) n_tok;
+                d.tensors[3].strides[1] = n_tok > 1 ? d.tensors[3].strides[1] : 0u;
+                d.tensors[3].dims[2]    = 0;
+                d.tensors[3].strides[2] = 0;
                 d.tensors[4]     = { scale_va, { 1, 0, 0, 0, 0 }, 4, {} };
-                d.tensors[5]     = view(dst, !q_tok1);
+                d.tensors[5]     = view(dst, q_tok1);
+                d.tensors[5].dims[0] = (uint32_t) dst->ne[0];
+                d.tensors[5].dims[1] = (uint32_t) n_tok;
+                d.tensors[5].dims[2] = (uint32_t) n_head;
                 d.n_inputs       = 5;
                 d.n_outputs      = 1;
 
@@ -1146,10 +1179,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     dump("v", v, d.tensors[2]);
                     dump("m", m, d.tensors[3]);
                     dump("out", dst, d.tensors[5]);
-                    GGML_LOG_INFO("ggml-gaudi: fattn dispatch: index_space %u %u tok1 %d kv_swap %d v_swap %d "
-                                  "scale 0x%llx\n",
-                                  d.index_space[0], d.index_space[1], (int) q_tok1, (int) kv_swap, (int) v_swap,
-                                  (unsigned long long) scale_va);
+                    GGML_LOG_INFO("ggml-gaudi: fattn dispatch: index_space %u %u ntok %lld tok_dim1 %d "
+                                  "kv_swap %d v_swap %d scale 0x%llx\n",
+                                  d.index_space[0], d.index_space[1], (long long) n_tok, (int) q_tok1,
+                                  (int) kv_swap, (int) v_swap, (unsigned long long) scale_va);
                 }
 
                 return l.launch(d) == 0;
