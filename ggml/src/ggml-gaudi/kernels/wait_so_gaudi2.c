@@ -37,6 +37,10 @@
 // (`lin_dma`) on a TPC queue does not run — the queue is bound to its engine.
 void main(tensor so, tensor target_t)
 {
+    // the target is the pass's sequence (S13-B) and changes every pass; this
+    // TPC may hold the previous pass's copy in its data cache, so refresh it
+    // before the single read (the pre-S13-B form passed a constant 1)
+    cache_invalidate(SW_D);
     const int target = s_i32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, target_t));
     const int words  = get_dim_size(so, 0);
 

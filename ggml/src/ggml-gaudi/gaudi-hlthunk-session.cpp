@@ -632,21 +632,26 @@ void hlthunk_session::staging_free(staging_buffer & s) {
 }
 
 bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t size) {
+    return staging_upload_at(s, 0, dst_va, size);
+}
+
+bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint64_t dst_va,
+                                        size_t size) {
     if (!ok() || s.host == nullptr || s.host_va == 0 || dst_va == 0 || size == 0 ||
-        size > s.capacity) {
+        src_off + size > s.capacity) {
         // Name the failing precondition: a bare "staging failed" at the launch
         // site sent the 2026-10-30 hunt down three wrong paths.
         fprintf(stderr, "ggml-gaudi: staging_upload refused: ok=%d host=%p host_va=0x%llx dst=0x%llx "
-                       "size=%zu capacity=%zu\n",
+                       "src_off=%zu size=%zu capacity=%zu\n",
                        (int) ok(), s.host, (unsigned long long) s.host_va,
-                       (unsigned long long) dst_va, size, s.capacity);
+                       (unsigned long long) dst_va, src_off, size, s.capacity);
         return false;
     }
 
     cb::builder b;
     for (size_t off = 0; off < size; off += stage_chunk_) {
         const size_t n = std::min(stage_chunk_, size - off);
-        b.lin_dma(s.host_va + off, dst_va + off, (uint32_t) n, cb::barrier::none);
+        b.lin_dma(s.host_va + src_off + off, dst_va + off, (uint32_t) n, cb::barrier::none);
     }
     b.align_to(64);
     const uint32_t cb_size = (uint32_t) b.bytes().size();

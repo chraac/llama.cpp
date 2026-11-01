@@ -27,6 +27,10 @@
 // Keep in sync with `kernels/CMakeLists.txt` (this header is copied into the
 // cross-compile dir) and with the three extra records in
 // `gaudi-launch-hlthunk.cpp`.
+//
+// NOT compatible with S13-B's arena (GGML_GAUDI_IMG_ARENA, the default): the
+// arena's completion words carry a per-pass sequence and this form hard-codes
+// 1 on both halves, so the launcher forces the chunk carrier there.
 #pragma once
 
 // Wait until every word named in `dep_idx` reads >= 1. The invalidate is

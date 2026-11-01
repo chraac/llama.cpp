@@ -158,6 +158,10 @@ class hlthunk_session {
     // copy the buffer's first `size` bytes to dst_va: one CS of <=64 KB LinDma
     // packets, one submit + one wait (no map/unmap in the timed path)
     bool staging_upload(staging_buffer & s, uint64_t dst_va, size_t size);
+    // same, but starting `src_off` bytes into the buffer. S13-B's CB arena
+    // grows monotonically, so a pass uploads only the bytes appended since the
+    // last flush — a suffix of the host mirror, not its first `size` bytes.
+    bool staging_upload_at(staging_buffer & s, size_t src_off, uint64_t dst_va, size_t size);
 
     // bounce buffer for the small host<->device copies (see copy_h2d/copy_d2h):
     // mapped once, so a per-token set/get costs a memcpy and a d2d DMA instead

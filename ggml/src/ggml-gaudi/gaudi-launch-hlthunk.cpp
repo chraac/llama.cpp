@@ -53,6 +53,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 
 #include <unistd.h>
 
@@ -110,6 +111,16 @@ class hlthunk_launcher final : public launcher {
         batch_ = true;
         if (const char * v = getenv("GGML_GAUDI_BATCH"); v != nullptr && v[0] != '\0') {
             batch_ = strcmp(v, "0") != 0;
+        }
+        // S13-B/S21: keep the pass image durable. The completion mailbox loses
+        // its ring (a per-pass sequence value replaces it) and the command
+        // buffers live in a session-resident, content-addressed SRAM arena, so
+        // a pass stages only the bytes it has never built before. =0 restores
+        // the pre-S13-B per-pass image (ring, constant target 1, every byte
+        // re-staged each pass) — the same-binary A/B.
+        img_arena_ = true;
+        if (const char * v = getenv("GGML_GAUDI_IMG_ARENA"); v != nullptr && v[0] != '\0') {
+            img_arena_ = strcmp(v, "0") != 0;
         }
         // ceiling probe: emit no ordering chunks at all (no publish, no wait).
         // Incoherent by design — it answers "what would removing every ordering
@@ -173,6 +184,10 @@ class hlthunk_launcher final : public launcher {
             session_->staging_free(stage_buf_);
             if (batch_ready_) {
                 session_->staging_free(batch_stage_);
+                if (args_ready_) {
+                    session_->staging_free(args_page_);
+                    args_ready_ = false;
+                }
                 if (zero_ready_) {
                     session_->staging_free(zero_buf_);
                 }
@@ -390,20 +405,34 @@ class hlthunk_launcher final : public launcher {
         if (batch_ && batch_flush_each_ && batch_ops_ > 0 && batch_flush() != 0) {
             return -1;
         }
-        if (batch_ && (batch_ops_ >= batch_max_ops || batch_chunks_.size() >= batch_max_chunks_) &&
+        // S13-B: the arena is append-only, so a pass that would not fit must be
+        // flushed (a pass boundary is a full barrier) and the arena reset while
+        // the device is idle. Reset costs one cold pass; the resident CBs are
+        // rebuilt as they recur, which is exactly the pre-S13-B behaviour.
+        const bool arena_full =
+            batch_ && img_arena_ && arena_used_ + arena_op_bytes(parts) > arena_bytes_;
+        if (batch_ && (batch_ops_ >= batch_max_ops || batch_chunks_.size() >= batch_max_chunks_ ||
+                       (arena_full && batch_ops_ > 0)) &&
             batch_flush() != 0) {
             return -1;  // soft cap: flushing mid-graph is still correct
+        }
+        if (arena_full && !arena_reset()) {
+            return -1;
         }
         // A pass starts here: pick its image region. The chunks (and the dep
         // index blocks) carry absolute VAs, so the region has to be known
         // before the first byte of the pass is built, not at flush time.
         if (batch_ && batch_ops_ == 0) {
-            batch_pass_sram_ =
-                batch_sram_va_ + (batch_pipe_ ? (uint64_t) (batch_region_ & 1u) * batch_sram_max : 0);
+            batch_pass_sram_ = img_arena_ ? arena_sram_va_
+                                          : batch_sram_va_ + (batch_pipe_ ? (uint64_t) (batch_region_ & 1u) *
+                                                                                batch_sram_max
+                                                                          : 0);
+            arena_pass0_ = arena_used_;
         }
         const uint32_t batch_op  = batch_ ? batch_ops_++ : 0;
         const uint64_t slot_base = batch_
-                                       ? mail_va_ + (uint64_t) (batch_ring_pos_ * batch_max_ops + batch_op) *
+                                       ? mail_va_ + (uint64_t) ((img_arena_ ? 0u : batch_ring_pos_ * batch_max_ops) +
+                                                                batch_op) *
                                                         batch_max_slots * sizeof(int32_t)
                                        : 0;
 
@@ -651,11 +680,11 @@ class hlthunk_launcher final : public launcher {
                 const uint32_t dslot = dcore < 4 ? dcore : 0;
                 uint32_t       slot  = 0;
                 if (so_per_part) {
-                    if (batch_) {
+                    if (batch_ && !img_arena_) {
                         if (!next_so_slot(dcore, slot)) {
                             return -1;
                         }
-                    } else {
+                    } else if (!batch_) {
                         slot = so_slot[dslot]++;
                         if (slot >= so_slots_max) {
                             GGML_LOG_ERROR("ggml-gaudi: SO slot %u on dcore %u is past the %u-slot "
@@ -663,6 +692,11 @@ class hlthunk_launcher final : public launcher {
                             return -1;
                         }
                     }
+                    // S13-B: batch mode with the arena keeps slot 0. The
+                    // descriptor writes 0 (it never increments the SO), so a
+                    // fixed slot per dcore is safe, and the per-pass slot
+                    // counter was one of the words that made every pass image
+                    // different — dropping it is what lets a CB be reused.
                 }
                 const uint32_t so_addr = so_fixed != 0 ? (uint32_t) so_fixed
                                                        : (uint32_t) gaudi_so_addr(dcore, slot);
@@ -689,8 +723,9 @@ class hlthunk_launcher final : public launcher {
                                 continue;
                             }
                             const batch_op_rec & rec = batch_op_recs_[dep];
-                            const uint32_t base = (batch_ring_pos_ * batch_max_ops + dep) *
-                                                 batch_max_slots;
+                            const uint32_t base =
+                                (uint32_t) (((img_arena_ ? 0u : batch_ring_pos_ * batch_max_ops) + dep) *
+                                           batch_max_slots);
                             for (uint32_t p = 0; p < rec.parts && p < rec.qids.size(); p++) {
                                 if (rec.qids[p] == qid) {
                                     continue;  // same queue: FIFO already orders it
@@ -732,7 +767,9 @@ class hlthunk_launcher final : public launcher {
                     batch_ && !batch_noorder_ &&
                     (batch_sync_kernel_ || (!batch_pub_signal_ && !pub_chunk_forced));
                 if (kernel_mail) {
-                    const uint64_t words = (uint64_t) batch_ring * batch_max_ops * batch_max_slots;
+                    const uint64_t words = img_arena_ ? batch_mail_words_
+                                                      : (uint64_t) batch_ring * batch_max_ops *
+                                                            batch_max_slots;
                     pd.tensors[n_tensors]     = tpc::make_tensor_1d(mail_va_, words, 4);
                     pd.tensors[n_tensors + 1] = (batch_sync_kernel_ && dep_idx_va != 0)
                                                     ? tpc::make_tensor_1d(dep_idx_va, dep_idx_n, 4)
@@ -773,12 +810,19 @@ class hlthunk_launcher final : public launcher {
                                    d.kernel_name, cb_size);
                     return -1;
                 }
+                uint8_t part_cb[0x2000];
+                // one hash of the op's template; a partition's CB differs from
+                // it only in the three padded words below, so folding those in
+                // is O(1) instead of hashing ~1.7 KiB per partition again
+                const uint64_t tmpl_key = img_arena_ ? arena_hash(tmpl, cb_size) : 0;
                 for (uint32_t i = 0; i < (uint32_t) part_list.size(); i++) {
                     const partition & p      = part_list[i];
                     const uint64_t    pub_va = slot_base + (uint64_t) i * sizeof(int32_t);
                     uint8_t *         dst    = nullptr;
                     if (batch_) {
-                        dst = batch_reserve(cb_size, p.qid);
+                        // build into scratch so the bytes can be hashed for the
+                        // arena before they are placed (a hit stages nothing)
+                        dst = part_cb;
                     } else if (stage_off + slot_bytes <= (uint32_t) parts * 0x2000) {
                         dst = stage_image + stage_off;
                         memset(dst, 0, slot_bytes);
@@ -808,6 +852,18 @@ class hlthunk_launcher final : public launcher {
                     if (msg_pub_off != 0) {
                         put(msg_pub_off, (uint32_t) pub_va);
                         put(msg_pub_off + 4, (uint32_t) (pub_va >> 32));
+                    }
+                    if (batch_) {
+                        uint64_t pkey = tmpl_key;
+                        if (img_arena_) {
+                            pkey = arena_mix(pkey, p.so_addr);
+                            pkey = arena_mix(pkey, p.tid_base);
+                            pkey = arena_mix(pkey, p.tid_size);
+                            pkey = arena_mix(pkey, pub_va);
+                        }
+                        if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
+                            return -1;
+                        }
                     }
                     // its publish word is pushed later, when (and only if) an
                     // op in this pass turns out to wait on it
@@ -1011,6 +1067,13 @@ class hlthunk_launcher final : public launcher {
     void debug_dump() override {
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher: %zu launches, %zu kernels cached (%zu uploads)\n", launches_,
                       kernels_ ? kernels_->cache_size() : 0, kernels_ ? kernels_->upload_count() : 0);
+        if (img_arena_ && arena_ready_) {
+            GGML_LOG_INFO("ggml-gaudi: CB arena: %llu hits, %llu misses, %llu resets, %llu B staged,"
+                          " %u/%u B resident\n",
+                          (unsigned long long) arena_hits_, (unsigned long long) arena_misses_,
+                          (unsigned long long) arena_resets_, (unsigned long long) arena_staged_b_,
+                          arena_used_, arena_bytes_);
+        }
         timing::get().dump("hlthunk launcher");
     }
 
@@ -1053,6 +1116,7 @@ class hlthunk_launcher final : public launcher {
     uint64_t batch_prev_slots_ = 0;     // its mailbox slot base
     uint64_t mail_va_         = 0;      // mailbox ring (device DRAM)
     uint64_t mail_handle_     = 0;
+    uint64_t batch_mail_words_ = 0;     // its word count (ring x ops x slots, or flat x ops x slots)
     uint64_t one_va_          = 0;      // device word holding 1 (wait target)
     uint64_t one_handle_      = 0;
     const loaded_kernel * wait_kernel_ = nullptr;
@@ -1137,15 +1201,141 @@ class hlthunk_launcher final : public launcher {
     uint32_t                  batch_ring       = 16;   // GGML_GAUDI_BATCH_RING
     uint32_t                  img_slot_      = 64;     // GGML_GAUDI_IMG_SLOT
 
+    // ---- S13-B/S21: durable, content-addressed CB arena (GGML_GAUDI_IMG_ARENA) ----
+    //
+    // The pass image is byte-identical across passes except for a handful of
+    // words (the mailbox ring position, the SO slot counter, and — on the 1B —
+    // nothing else), so re-staging ~420 KB/pass is pure waste: the card pays
+    // ~80-90 us/pass for it (h26 probe: 256x the bytes costs 31 % of 1B decode).
+    // Two changes make the bytes durable:
+    //
+    //   * ring-free completion: the mailbox is indexed by (op-in-pass,
+    //     partition) with no ring position, and "done" becomes a per-pass
+    //     SEQUENCE (producers write `seq`, consumers wait for `>= seq`). Words
+    //     are never cleared, so the 16-pass ring-clear DMA is gone too, and the
+    //     mailbox address in every CB is a session constant.
+    //   * an append-only SRAM arena: every CB/data block is written once, keyed
+    //     by a hash of its bytes. A pass reuses the resident copy when the same
+    //     bytes recur and stages only the suffix appended since the last flush.
+    //
+    // Ordering is the S11 lesson: the arena never rewrites a resident slot
+    // while a pass can still read it. A full arena is reset only when the
+    // device is idle (after the deferred wait), which is the same point the
+    // old image was free to overwrite.
+    bool     img_arena_     = true;   // GGML_GAUDI_IMG_ARENA=0 -> the per-pass image
+    bool     arena_ready_   = false;
+    uint64_t arena_sram_va_ = 0;      // SRAM base of the arena
+    uint32_t arena_bytes_   = 0;      // its size
+    uint32_t arena_used_    = 0;      // host mirror high-water mark == bytes in SRAM
+    uint32_t arena_staged_  = 0;      // bytes already uploaded
+    uint32_t arena_pass0_   = 0;      // arena_used_ when this pass started
+    struct arena_slot {
+        uint32_t off;  // byte offset in the arena
+        uint32_t len;  // block length (pad to 64 B between blocks)
+    };
+    std::unordered_map<uint64_t, arena_slot> arena_;  // content key -> resident block
+    uint64_t arena_hits_    = 0;
+    uint64_t arena_misses_  = 0;
+    uint64_t arena_resets_  = 0;
+    uint64_t arena_staged_b_ = 0;     // total bytes staged through the arena
+    // the per-pass sequence word: host memory mapped into the device MMU once,
+    // so the host updates it with a plain store (no DMA per pass)
+    hlthunk_session::staging_buffer args_page_{};
+    bool      args_ready_   = false;
+    int32_t   batch_seq_    = 0;      // sequence of the last submitted pass
+    // what producers publish and consumers wait on: the args page (arena) or
+    // the constant-1 word (the pre-S13-B ring image)
+    uint64_t  batch_wait_va_ = 0;
+
+    // 4-lane multiply-mix over 32 B per step: ~4x the byte rate of the
+    // one-chain form, which matters because a pass hashes ~400 KB of CBs.
+    static uint64_t arena_hash(const void * p, size_t n) {
+        const uint8_t * b  = static_cast<const uint8_t *>(p);
+        const uint64_t  k1 = 0x9E3779B97F4A7C15ull;
+        const uint64_t  k2 = 0xC2B2AE3D27D4EB4Full;
+        uint64_t        h0 = k1 ^ n, h1 = k2 ^ n, h2 = k1, h3 = k2;
+        size_t          i  = 0;
+        for (; i + 32 <= n; i += 32) {
+            uint64_t a, c, d, e;
+            memcpy(&a, b + i, 8);
+            memcpy(&c, b + i + 8, 8);
+            memcpy(&d, b + i + 16, 8);
+            memcpy(&e, b + i + 24, 8);
+            h0 = (h0 + a) * k1;
+            h1 = (h1 + c) * k2;
+            h2 = (h2 + d) * k1;
+            h3 = (h3 + e) * k2;
+        }
+        for (; i + 8 <= n; i += 8) {
+            uint64_t w = 0;
+            memcpy(&w, b + i, 8);
+            h0 = (h0 + w) * k1;
+        }
+        for (; i < n; i++) {
+            h0 = (h0 + b[i]) * k1;
+        }
+        h0 ^= h1 + (h2 << 13) + (h3 >> 7);
+        return h0 ^ (h0 >> 31) ^ ((uint64_t) n * k1);
+    }
+
+    // fold one more word into a key (the per-partition patch values)
+    static uint64_t arena_mix(uint64_t h, uint64_t v) {
+        h ^= v * 0x9E3779B97F4A7C15ull;
+        h *= 0xff51afd7ed558ccdull;
+        return h ^ (h >> 29);
+    }
+
+    // worst case an op can append to the arena: one CB per partition, one
+    // signal chunk per partition and one wait chunk per queue, plus the
+    // dependency index blocks (all bounded by the pass caps)
+    static uint32_t arena_op_bytes(uint32_t parts) {
+        return parts * 0x2000u + 8u * 0x2000u + (64u << 10);
+    }
+
+    // Forget the arena's contents. The only moment a resident CB may be
+    // overwritten is when no pass can still read it: S18 keeps at most one
+    // compute CS in flight, and draining that is what this does (the same
+    // point at which the old per-pass image was free to be overwritten).
+    bool arena_reset() {
+        if (!batch_wait_inflight()) {
+            return false;
+        }
+        arena_.clear();
+        arena_used_   = 0;
+        arena_staged_ = 0;
+        arena_pass0_  = 0;
+        arena_resets_++;
+        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: arena reset %llu (device idle), %llu hits / %llu misses so far\n",
+                          (unsigned long long) arena_resets_, (unsigned long long) arena_hits_,
+                          (unsigned long long) arena_misses_);
+        }
+        return true;
+    }
+
     bool ensure_batch() {
         if (batch_ready_) {
             return true;
         }
         const auto & hw = session_->hw_ip();
         // S13 item 2 needs two image regions (the resident one keeps executing
-        // while the next pass stages into the other). Fall back to a single
-        // region — i.e. no overlap — rather than refusing batch mode.
-        const uint64_t img_span = batch_pipe_ ? 2ull * batch_sram_max : (uint64_t) batch_sram_max;
+        // while the next pass stages into the other). S13-B's arena is
+        // append-only and needs no second region at all: a pass stages only
+        // bytes it has never built, which cannot be what the in-flight pass is
+        // executing. Fall back to a single region — i.e. no overlap — rather
+        // than refusing batch mode.
+        if (img_arena_ && hw.sram_base_address != 0) {
+            const uint64_t avail = hw.sram_size > 0x40000 ? hw.sram_size - 0x40000 : 0;
+            if (avail < (2ull << 20)) {
+                GGML_LOG_INFO("ggml-gaudi: batch: SRAM too small for the CB arena (%llu KiB) — "
+                              "per-pass image\n", (unsigned long long) (avail / 1024));
+                img_arena_ = false;
+            }
+        } else if (hw.sram_base_address == 0) {
+            img_arena_ = false;
+        }
+        const uint64_t img_span = img_arena_ ? 0 : (batch_pipe_ ? 2ull * batch_sram_max
+                                                                : (uint64_t) batch_sram_max);
         if (hw.sram_base_address == 0 || hw.sram_size < 0x40000 + img_span) {
             if (batch_pipe_ && hw.sram_base_address != 0 && hw.sram_size >= 0x40000 + batch_sram_max) {
                 GGML_LOG_INFO("ggml-gaudi: batch: SRAM holds one pass image, not two — overlap off\n");
@@ -1190,6 +1380,26 @@ class hlthunk_launcher final : public launcher {
                 batch_pub_tpc_ = false;
             }
         }
+        // S13-B publishes a pass sequence, not a constant 1. The in-kernel
+        // carrier (sync_gaudi2.h) hard-codes 1 on both halves and is a
+        // measurement-only A/B anyway, and a QMAN msg_long is not ordered
+        // after the engine retires — so the arena requires the signal chunk.
+        if (img_arena_ && batch_sync_kernel_) {
+            GGML_LOG_INFO("ggml-gaudi: batch: IMG_ARENA needs the chunk ordering carrier — "
+                          "ignoring BATCH_SYNC=kernel\n");
+            batch_sync_kernel_ = false;
+        }
+        if (img_arena_ && !batch_pub_tpc_) {
+            GGML_LOG_INFO("ggml-gaudi: batch: IMG_ARENA needs the signal-chunk publish — "
+                          "ignoring BATCH_PUB=msg\n");
+            batch_pub_tpc_    = true;
+            batch_pub_signal_ = true;
+            signal_kernel_    = kernels_->get("signal");
+            if (signal_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: signal kernel missing (IMG_ARENA)\n");
+                return false;
+            }
+        }
         if (const char * v = getenv("GGML_GAUDI_BATCH_RING"); v != nullptr && v[0] != '\0') {
             const unsigned long n = strtoul(v, nullptr, 0);
             if (n >= 1 && n <= batch_ring_max) {
@@ -1207,7 +1417,15 @@ class hlthunk_launcher final : public launcher {
                 batch_max_chunks_ = (uint32_t) n;
             }
         }
-        const uint64_t bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots * sizeof(int32_t);
+        // S13-B: no ring. Words are indexed by (op in pass, partition) and the
+        // pass sequence is the "done" value, so a word left at `seq - 1` by an
+        // earlier pass cannot satisfy this pass's wait — the same words are
+        // reused without ever being cleared (and the 16-pass ring-clear DMA
+        // disappears with the ring).
+        const uint64_t mail_words =
+            (uint64_t) (img_arena_ ? 1u : batch_ring) * batch_max_ops * batch_max_slots;
+        const uint64_t bytes = mail_words * sizeof(int32_t);
+        batch_mail_words_    = mail_words;
         mail_handle_ = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
         mail_va_     = mail_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), mail_handle_, 0) : 0;
         if (mail_va_ == 0) {
@@ -1232,23 +1450,55 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: batch: target word init failed\n");
             return false;
         }
-        if (one_va_ == 0 || !session_->staging_alloc(batch_stage_, batch_sram_max)) {
-            GGML_LOG_ERROR("ggml-gaudi: batch: staging buffer failed (%u KiB)\n", batch_sram_max / 1024);
-            return false;
+        if (img_arena_) {
+            // the arena *is* the staging buffer: CBs are written into its host
+            // mirror and a pass uploads only the suffix appended since the last
+            // flush, so no copy between a build buffer and a staging buffer.
+            arena_bytes_   = (uint32_t) ((hw.sram_size - 0x40000) & ~(uint64_t) 63);
+            arena_sram_va_ = batch_sram_va_;
+            if (!session_->staging_alloc(batch_stage_, arena_bytes_)) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: CB arena staging failed (%u KiB)\n",
+                               arena_bytes_ / 1024);
+                return false;
+            }
+            if (!session_->staging_alloc(args_page_, 4096)) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: args page (host-mapped) failed\n");
+                return false;
+            }
+            memset(args_page_.host, 0, 4096);
+            args_ready_    = true;
+            batch_wait_va_ = args_page_.host_va;  // [0] = the pass sequence
+            arena_ready_   = true;
+            GGML_LOG_INFO("ggml-gaudi: batch: CB arena at SRAM 0x%llx (%u KiB), args page 0x%llx"
+                          " (host %p)\n",
+                          (unsigned long long) arena_sram_va_, arena_bytes_ / 1024,
+                          (unsigned long long) batch_wait_va_, args_page_.host);
+        } else {
+            if (one_va_ == 0 || !session_->staging_alloc(batch_stage_, batch_sram_max)) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: staging buffer failed (%u KiB)\n",
+                               batch_sram_max / 1024);
+                return false;
+            }
+            batch_wait_va_ = one_va_;
         }
         // a persistent zero page for the ring-clear DMA: copy_h2d_direct maps
         // and unmaps its source (~2 x 196 us on this driver), which is exactly
-        // the S4/S5 trap — the fast path must never re-map
-        const uint64_t ring_bytes =
-            (uint64_t) batch_ring * batch_max_ops * batch_max_slots * sizeof(int32_t);
-        zero_ready_ = session_->staging_alloc(zero_buf_, ring_bytes);
-        if (zero_ready_) {
-            memset(zero_buf_.host, 0, ring_bytes);
+        // the S4/S5 trap — the fast path must never re-map. The arena has no
+        // ring to clear, so this is only allocated for the per-pass image.
+        if (!img_arena_) {
+            const uint64_t ring_bytes =
+                (uint64_t) batch_ring * batch_max_ops * batch_max_slots * sizeof(int32_t);
+            zero_ready_ = session_->staging_alloc(zero_buf_, ring_bytes);
+            if (zero_ready_) {
+                memset(zero_buf_.host, 0, ring_bytes);
+            }
         }
         GGML_LOG_INFO("ggml-gaudi: batch mode: pass image at SRAM 0x%llx (%u KiB), mailbox 0x%llx"
-                      " (%u passes x %u ops x %u slots)\n",
-                      (unsigned long long) batch_sram_va_, batch_sram_max / 1024,
-                      (unsigned long long) mail_va_, batch_ring, batch_max_ops, batch_max_slots);
+                      " (%u passes x %u ops x %u slots), arena %d\n",
+                      (unsigned long long) batch_sram_va_,
+                      (img_arena_ ? arena_bytes_ : batch_sram_max) / 1024,
+                      (unsigned long long) mail_va_, img_arena_ ? 1u : batch_ring, batch_max_ops,
+                      batch_max_slots, (int) img_arena_);
         batch_ready_ = true;
         return true;
     }
@@ -1286,6 +1536,9 @@ class hlthunk_launcher final : public launcher {
 
     // copy one finished chunk into the pass image and record it
     bool batch_push(const void * cb, size_t n, uint32_t qid) {
+        if (img_arena_) {
+            return arena_push(cb, n, qid) != 0;
+        }
         uint8_t * dst = batch_reserve(n, qid);
         if (dst == nullptr) {
             return false;
@@ -1294,12 +1547,85 @@ class hlthunk_launcher final : public launcher {
         return true;
     }
 
+    // the same with the arena key supplied (a partition CB = the op's template
+    // plus patch words; see arena_push_keyed). Ignored by the image path, which
+    // has no cache.
+    bool batch_push_keyed(uint64_t key, const void * cb, size_t n, uint32_t qid) {
+        if (img_arena_) {
+            return arena_push_keyed(key, cb, n, qid) != 0;
+        }
+        return batch_push(cb, n, qid);
+    }
+
+    // S13-B: place one CB (or data block) in the durable arena and record its
+    // chunk. Bytes that recur — the same op at the same position with the same
+    // tensors — are already resident, so nothing is appended and the flush has
+    // nothing to stage for them. Returns the SRAM VA, or 0 on failure.
+    uint64_t arena_push(const void * bytes, size_t n, uint32_t qid) {
+        if (bytes == nullptr || n == 0 || !arena_ready_) {
+            return 0;
+        }
+        return arena_push_keyed(arena_hash(bytes, n), bytes, n, qid);
+    }
+
+    // the same, with the content key already known: a partition's CB is the
+    // op's template plus three patch words, so the caller hashes the template
+    // once per op and folds in the words here instead of re-hashing every
+    // partition's ~1.7 KiB (which was the whole build-bucket cost).
+    uint64_t arena_push_keyed(uint64_t key, const void * bytes, size_t n, uint32_t qid) {
+        if (bytes == nullptr || n == 0 || !arena_ready_) {
+            return 0;
+        }
+        const auto it = arena_.find(key);
+        if (it != arena_.end() && it->second.len == n) {
+            const uint64_t va = arena_sram_va_ + it->second.off;
+            if (qid != UINT32_MAX) {
+                batch_chunks_.push_back({ va, (uint32_t) n, qid });
+            }
+            arena_hits_++;
+            if ((uint32_t) n > batch_max_cb_) {
+                batch_max_cb_ = (uint32_t) n;
+            }
+            return va;
+        }
+        // 64 B is the granule the CB fetch is aligned to (the launch path's
+        // align_to(64)); blocks are packed on it so two resident blocks can
+        // never overlap.
+        const uint32_t slot = (uint32_t) ((n + 63u) & ~(size_t) 63u);
+        if (arena_used_ + slot > arena_bytes_) {
+            GGML_LOG_ERROR("ggml-gaudi: arena full (%u + %u > %u B)\n", arena_used_, slot,
+                           arena_bytes_);
+            return 0;
+        }
+        uint8_t * dst = static_cast<uint8_t *>(batch_stage_.host) + arena_used_;
+        memset(dst, 0, slot);
+        memcpy(dst, bytes, n);
+        const uint64_t va = arena_sram_va_ + arena_used_;
+        if (qid != UINT32_MAX) {
+            batch_chunks_.push_back({ va, (uint32_t) n, qid });
+        }
+        arena_[key] = arena_slot{ arena_used_, (uint32_t) n };
+        arena_used_ += slot;
+        arena_misses_++;
+        if ((uint32_t) n > batch_max_cb_) {
+            batch_max_cb_ = (uint32_t) n;
+        }
+        return va;
+    }
+
     // copy data (not a CB) into the pass image and return its SRAM VA. Used for
     // the per-op dependency word-index lists the kernels poll; the slot uses
     // the same granule as the CB slots.
     uint64_t batch_push_data(const void * bytes, size_t n) {
         if (bytes == nullptr || n == 0) {
             return 0;
+        }
+        if (img_arena_) {
+            // same content-addressed placement as a CB: the index list is read
+            // by the wait chunk, so it lives in the arena and is staged only
+            // when these exact words have never been seen (UINT32_MAX = data,
+            // not a chunk of its own)
+            return arena_push(bytes, n, UINT32_MAX);
         }
         const uint32_t slot = (uint32_t) ((n + img_slot_ - 1) & ~(size_t) (img_slot_ - 1));
         if (batch_sram_used_ + slot > batch_sram_max) {
@@ -1354,11 +1680,11 @@ class hlthunk_launcher final : public launcher {
         }
         tpc::desc sd   = {};
         sd.tensors[0]  = tpc::make_tensor_1d(word_va, 1, 4);
-        sd.tensors[1]  = tpc::make_tensor_1d(one_va_, 1, 4);  // unused, keeps the shape
+        sd.tensors[1]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the value to publish
         sd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
-        if (!next_so_slot(dcore, sslot)) {
-            return false;
+        if (!img_arena_ && !next_so_slot(dcore, sslot)) {
+            return false;  // arena: slot 0, a constant (see the main loop)
         }
         sd.so.addr     = gaudi_so_addr(dcore, sslot);
         sd.k.kernel_base_lo = (uint32_t) (signal_kernel_->device_addr & 0xFFFFFFFFu);
@@ -1388,12 +1714,13 @@ class hlthunk_launcher final : public launcher {
         }
         const uint64_t words = (uint64_t) batch_ring * batch_max_ops * batch_max_slots;
         tpc::desc wd   = {};
-        wd.tensors[0]  = tpc::make_tensor_1d(mail_va_, words, 4);
+        wd.tensors[0]  = tpc::make_tensor_1d(mail_va_, img_arena_ ? (uint32_t) batch_mail_words_ : words, 4);
         wd.tensors[1]  = tpc::make_tensor_1d(idx_va, (uint32_t) widx.size(), 4);
+        wd.tensors[2]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the pass sequence to reach
         wd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
-        if (!next_so_slot(dcore, sslot)) {
-            return false;
+        if (!img_arena_ && !next_so_slot(dcore, sslot)) {
+            return false;  // arena: slot 0, a constant (see the main loop)
         }
         wd.so.addr     = gaudi_so_addr(dcore, sslot);
         wd.k.kernel_base_lo = (uint32_t) (wait_idx_kernel_->device_addr & 0xFFFFFFFFu);
@@ -1421,11 +1748,11 @@ class hlthunk_launcher final : public launcher {
         }
         tpc::desc wd   = {};
         wd.tensors[0]  = tpc::make_tensor_1d(rec.slots, rec.parts, 4);
-        wd.tensors[1]  = tpc::make_tensor_1d(one_va_, 1, 4);
+        wd.tensors[1]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the pass sequence to reach
         wd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
-        if (!next_so_slot(dcore, sslot)) {
-            return false;
+        if (!img_arena_ && !next_so_slot(dcore, sslot)) {
+            return false;  // arena: slot 0, a constant (see the main loop)
         }
         wd.so.addr     = gaudi_so_addr(dcore, sslot);
         wd.k.kernel_base_lo = (uint32_t) (wait_kernel_->device_addr & 0xFFFFFFFFu);
@@ -1438,7 +1765,7 @@ class hlthunk_launcher final : public launcher {
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: wait chunk qid %u dep %u words %u at 0x%llx target 0x%llx\n",
                           qid, dep_op, rec.parts, (unsigned long long) rec.slots,
-                          (unsigned long long) one_va_);
+                          (unsigned long long) batch_wait_va_);
             static bool dumped = false;
             if (!dumped) {
                 dumped = true;
@@ -1468,7 +1795,28 @@ class hlthunk_launcher final : public launcher {
     // stage this pass's image into its own region. staging_upload() waits for
     // its DMA, and that wait is the point of the overlap: it runs while the
     // previous pass is still executing out of the other region.
+    //
+    // S13-B: an arena pass stages only the suffix appended since the last
+    // flush — nothing at all when the whole pass was resident, which is the
+    // steady state of a repeated graph.
     bool batch_flush_stage() {
+        if (img_arena_) {
+            if (arena_used_ == arena_staged_) {
+                return true;  // everything this pass uses is already in SRAM
+            }
+            const uint32_t bytes = arena_used_ - arena_staged_;
+            GGML_GAUDI_PROF_SPAN(prof_stage, "stage", "batch", (long) bytes, -1, -1);
+            scoped_timing t(timing::get().stage);
+            if (!session_->staging_upload_at(batch_stage_, arena_staged_,
+                                             arena_sram_va_ + arena_staged_, bytes)) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: arena staging %u B at 0x%llx failed\n", bytes,
+                               (unsigned long long) (arena_sram_va_ + arena_staged_));
+                return false;
+            }
+            arena_staged_ = arena_used_;
+            arena_staged_b_ += bytes;
+            return true;
+        }
         GGML_GAUDI_PROF_SPAN(prof_stage, "stage", "batch", (long) batch_sram_used_, -1, -1);
         scoped_timing t(timing::get().stage);
         if (!session_->staging_upload(batch_stage_, batch_pass_sram_, batch_sram_used_)) {
@@ -1524,19 +1872,24 @@ class hlthunk_launcher final : public launcher {
             }
             if (img_hash_f_ != nullptr) {
                 const uint8_t * p = static_cast<const uint8_t *>(batch_stage_.host);
+                // arena mode has no whole image to hash: the row is this pass's
+                // newly appended bytes, which is the S13-B metric (0 on a
+                // repeated graph). The per-pass image keeps the old meaning.
+                const uint32_t  lo_off = img_arena_ ? arena_pass0_ : 0;
+                const uint32_t  nbytes = img_arena_ ? arena_used_ - arena_pass0_ : batch_sram_used_;
                 uint64_t        h = 1469598103934665603ull;  // FNV-1a, 8 bytes at a time
                 uint32_t        i = 0;
-                const uint32_t  n = batch_sram_used_ & ~7u;
+                const uint32_t  n = nbytes & ~7u;
                 for (; i < n; i += 8) {
                     uint64_t w = 0;
-                    memcpy(&w, p + i, 8);
+                    memcpy(&w, p + lo_off + i, 8);
                     h = (h ^ w) * 1099511628211ull;
                 }
-                for (; i < batch_sram_used_; i++) {
-                    h = (h ^ p[i]) * 1099511628211ull;
+                for (; i < nbytes; i++) {
+                    h = (h ^ p[lo_off + i]) * 1099511628211ull;
                 }
-                fprintf(img_hash_f_, "%llu,%u,%llu\n", (unsigned long long) img_hash_passes_,
-                        batch_sram_used_, (unsigned long long) h);
+                fprintf(img_hash_f_, "%llu,%u,%llu\n", (unsigned long long) img_hash_passes_, nbytes,
+                        (unsigned long long) h);
                 fflush(img_hash_f_);
                 // optional: dump the raw image for a pass range so two passes
                 // a period apart can be diffed byte by byte. This is what says
@@ -1556,7 +1909,7 @@ class hlthunk_launcher final : public launcher {
                         snprintf(path, sizeof(path), "%s/img_%llu.bin", dr,
                                  (unsigned long long) img_hash_passes_);
                         if (FILE * df = fopen(path, "wb")) {
-                            fwrite(p, 1, batch_sram_used_, df);
+                            fwrite(p + lo_off, 1, nbytes, df);
                             fclose(df);
                         }
                     }
@@ -1584,12 +1937,23 @@ class hlthunk_launcher final : public launcher {
                                         sizeof(int32_t);
             ok = session_->staging_upload(zero_buf_, mail_va_, ring_bytes);
         }
+        // S13-B: publish this pass's sequence *here* — after the deferred wait
+        // retired the previous pass (no chunk of it can still be polling the
+        // target word) and before this pass is submitted (every producer reads
+        // it when its signal chunk runs, every consumer when its wait chunk
+        // does). A plain host store into mapped memory: no DMA, no CS.
+        if (img_arena_ && ok) {
+            batch_seq_++;
+            memcpy(args_page_.host, &batch_seq_, sizeof(batch_seq_));
+        }
         const uint64_t seq = ok ? session_->submit_at_group(batch_chunks_.data(),
                                                             (uint32_t) batch_chunks_.size())
                                 : 0;
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
-            GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks, %u KiB image, max CB %u B\n",
-                          batch_ops_, batch_chunks_.size(), batch_sram_used_ / 1024, batch_max_cb_);
+            GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks, %u KiB %s, max CB %u B\n",
+                          batch_ops_, batch_chunks_.size(),
+                          (img_arena_ ? arena_used_ - arena_pass0_ : batch_sram_used_) / 1024,
+                          img_arena_ ? "new" : "image", batch_max_cb_);
         }
         if (seq == 0) {
             GGML_LOG_ERROR("ggml-gaudi: batch: CS submit rejected (%zu chunks)\n",
@@ -1602,14 +1966,14 @@ class hlthunk_launcher final : public launcher {
             batch_pass_t0_     = prof_now_us();
             batch_pass_ops_    = (long) batch_ops_;
             batch_pass_chunks_ = (long) batch_chunks_.size();
-            batch_pass_bytes_  = (long) batch_sram_used_;
+            batch_pass_bytes_  = (long) (img_arena_ ? arena_used_ - arena_pass0_ : batch_sram_used_);
             if (!batch_pipe_) {
                 ok = batch_wait_inflight();
             }
         }
         if (ok && env_on("GGML_GAUDI_BATCH_TRACE")) {
             int32_t probe_words[8] = { 0 };
-            const uint64_t at = mail_va_ + (uint64_t) batch_ring_pos_ * batch_max_ops *
+            const uint64_t at = mail_va_ + (uint64_t) (img_arena_ ? 0 : batch_ring_pos_ * batch_max_ops) *
                                             batch_max_slots * sizeof(int32_t);
             if (session_->copy_d2h_direct(probe_words, at, sizeof(probe_words))) {
                 GGML_LOG_INFO("ggml-gaudi: batch words after pass: %d %d %d %d %d %d %d %d\n",
