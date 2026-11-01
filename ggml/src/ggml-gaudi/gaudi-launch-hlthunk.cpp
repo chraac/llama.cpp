@@ -126,6 +126,12 @@ class hlthunk_launcher final : public launcher {
         // Incoherent by design — it answers "what would removing every ordering
         // chunk buy", which is the budget for a kernel-side publish/wait.
         batch_noorder_ = env_on("GGML_GAUDI_BATCH_NOORDER");
+        // h28 probe A: the wait chunk's dispatch cost without its dependency.
+        // Explicit "0" must be an OFF arm here (env_on treats "0" as ON), and
+        // docker compose forwards unset knobs as an empty string.
+        if (const char * v = getenv("GGML_GAUDI_ORDER_NOSPIN"); v != nullptr && v[0] != '\0') {
+            order_nospin_ = strcmp(v, "0") != 0;
+        }
         if (const char * v = getenv("GGML_GAUDI_BATCH_SYNC"); v != nullptr && v[0] != '\0') {
             // Default is the chunk carrier: it is the only one that is sound on
             // this part (card, 2026-10-29 — one TPC is 5/5 CPU-exact, many TPCs
@@ -1161,6 +1167,12 @@ class hlthunk_launcher final : public launcher {
     bool     batch_prevdep_   = true;    // conservative dep; GGML_GAUDI_BATCH_PREVDEP=0 to disable
     bool     batch_war_       = false;   // record inputs as writers too (on in batch)
     bool     batch_noorder_   = false;   // ceiling probe: no publish/wait chunks at all
+    // h28 probe A: emit every ordering chunk exactly as shipped (publish
+    // included) but run the wait chunk as an empty kernel, so the chunk costs
+    // its launch and barrier and imposes no dependency. shipped - NOSPIN is
+    // the price of the serialization, NOSPIN - NOORDER the price of the
+    // chunks. Incoherent by construction — a probe, not a mode.
+    bool     order_nospin_    = false;
     // S11 ordering carrier: the kernels themselves (kernels/sync_gaudi2.h) or,
     // with GGML_GAUDI_BATCH_SYNC=chunk, the signal/wait chunks. The two
     // interoperate — both use the same mailbox words — so a half-migrated pass
@@ -1185,6 +1197,7 @@ class hlthunk_launcher final : public launcher {
     uint64_t one_handle_      = 0;
     const loaded_kernel * wait_kernel_ = nullptr;
     const loaded_kernel * wait_idx_kernel_ = nullptr;  // merged per-queue waiter
+    const loaded_kernel * wait_nop_kernel_ = nullptr;  // h28 probe A: a wait chunk that does not wait
     const loaded_kernel * signal_kernel_ = nullptr;  // TPC-side completion publish
     std::vector<hlthunk_session::cb_at> batch_chunks_;
     hlthunk_session::staging_buffer     batch_stage_{};
@@ -1419,6 +1432,18 @@ class hlthunk_launcher final : public launcher {
         // the merged per-queue waiter (indices, so one chunk covers several
         // deps); missing is not fatal — falls back to the per-dep wait_so
         wait_idx_kernel_ = kernels_->get("wait_idx");
+        // h28 probe A: the empty-bodied twin of wait_idx, selected by the
+        // launcher. Only the body differs — descriptor, queue and barrier are
+        // the same shape, so the chunk's cost is identical and only the
+        // dependency goes. Missing while the knob is on is fatal: a silent
+        // fallback would turn the probe back into the shipped carrier.
+        if (order_nospin_) {
+            wait_nop_kernel_ = kernels_->get("wait_nop");
+            if (wait_nop_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_ORDER_NOSPIN needs the wait_nop kernel\n");
+                return false;
+            }
+        }
         // the producer-side publish; GGML_GAUDI_BATCH_PUB=msg keeps the old
         // QMAN msg_long form for A/B (see batch_push_publish), =kernel opts
         // into the in-epilogue publish. Signal chunks are the DEFAULT: the
@@ -1769,7 +1794,11 @@ class hlthunk_launcher final : public launcher {
     // the merged consumer-side ordering chunk: one launch spinning on the
     // indexed words of every dep this queue still needs (kernels/wait_idx).
     bool batch_push_wait_idx(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & widx) {
-        if (wait_idx_kernel_ == nullptr || widx.empty()) {
+        // h28 probe A swaps only the kernel; the index list, the target word
+        // and the chunk shape stay exactly as shipped, so the difference
+        // between the two arms is the dependency and nothing else.
+        const loaded_kernel * wk = order_nospin_ ? wait_nop_kernel_ : wait_idx_kernel_;
+        if (wk == nullptr || widx.empty()) {
             return true;
         }
         const uint64_t idx_va = batch_push_data(widx.data(), widx.size() * sizeof(uint32_t));
@@ -1787,15 +1816,16 @@ class hlthunk_launcher final : public launcher {
             return false;  // arena: slot 0, a constant (see the main loop)
         }
         wd.so.addr     = gaudi_so_addr(dcore, sslot);
-        wd.k.kernel_base_lo = (uint32_t) (wait_idx_kernel_->device_addr & 0xFFFFFFFFu);
-        wd.k.kernel_base_hi = (uint32_t) (wait_idx_kernel_->device_addr >> 32);
+        wd.k.kernel_base_lo = (uint32_t) (wk->device_addr & 0xFFFFFFFFu);
+        wd.k.kernel_base_hi = (uint32_t) (wk->device_addr >> 32);
         wd.k.tid[0][1]      = 1;
         wd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
         tpc::build_program(b, wd, wait_idx_kernel_->device_addr, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
-            GGML_LOG_INFO("ggml-gaudi: wait_idx chunk qid %u words %u (idx at 0x%llx)\n",
+            GGML_LOG_INFO("ggml-gaudi: %s chunk qid %u words %u (idx at 0x%llx)\n",
+                          order_nospin_ ? "wait_nop" : "wait_idx",
                           qid, (uint32_t) widx.size(), (unsigned long long) idx_va);
         }
         b.align_to(64);
