@@ -1237,7 +1237,8 @@ namespace {
 
 struct d4_pending {
     bool                           armed = false;
-    ggml::gaudi::gaudi_launch_desc d     = {};  // the held up-projection launch
+    int                            half  = 0;  // 1 = up, 2 = gate
+    ggml::gaudi::gaudi_launch_desc d     = {};  // the held projection launch
     const ggml_tensor *            x     = nullptr;
     const ggml_tensor *            w     = nullptr;
     uint32_t                       n = 0, k = 0, n_tok = 0;
@@ -1254,15 +1255,29 @@ bool d4_named(const ggml_tensor * t, const char * name) {
     return t != nullptr && t->name[0] != '\0' && strstr(t->name, name) != nullptr;
 }
 
-// Is dst the gate half of the held up projection? Cheap on purpose: it runs for
-// every dispatch while an op is held.
+// Which half of the pair is this? 0 = neither. `ffn_out` must not match.
+int d4_half(const ggml_tensor * t) {
+    if (d4_named(t, "ffn_up")) {
+        return 1;
+    }
+    if (d4_named(t, "ffn_gate")) {
+        return 2;
+    }
+    return 0;
+}
+
+// Is dst the other half of the held projection, on the same activation? Cheap
+// on purpose: it runs for every dispatch while an op is held. The cgraph order
+// is gate-before-up (the DFS reaches silu(gate) before up through SWIGLU's
+// src0/src1), but the pair is recognised in either order.
 bool d4_pairs(const ggml_tensor * dst) {
     if (!d4_state.armed || dst->op != GGML_OP_MUL_MAT || dst->src[0] == nullptr || dst->src[1] == nullptr) {
         return false;
     }
-    return d4_named(dst, "ffn_gate") && dst->src[1] == d4_state.x && dst->src[0]->type == d4_state.w->type &&
-           (uint32_t) dst->src[0]->ne[0] == d4_state.k && (uint32_t) dst->src[0]->ne[1] == d4_state.n &&
-           (uint32_t) dst->src[1]->ne[1] == d4_state.n_tok;
+    const int half = d4_half(dst);
+    return half != 0 && half != d4_state.half && dst->src[1] == d4_state.x &&
+           dst->src[0]->type == d4_state.w->type && (uint32_t) dst->src[0]->ne[0] == d4_state.k &&
+           (uint32_t) dst->src[0]->ne[1] == d4_state.n && (uint32_t) dst->src[1]->ne[1] == d4_state.n_tok;
 }
 
 }  // namespace
@@ -1280,26 +1295,32 @@ namespace {
 // The fused descriptor: the gate dispatch's activation planes (identical bytes
 // to the held up dispatch's — same tensor, same quantizer) + the held op's repack
 // of the up weight + this op's repack of the gate weight + both output views.
-bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * gate_dst, uint64_t x_q, uint64_t x_d,
-                     uint64_t gate_q, uint64_t gate_d, uint32_t k, uint32_t n_tok, uint32_t nb,
+bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int cur_half, uint64_t x_q,
+                     uint64_t x_d, uint64_t cur_q, uint64_t cur_d, uint32_t k, uint32_t n_tok, uint32_t nb,
                      uint32_t n_pad, uint32_t nrb) {
     // the held descriptor is the plain q8 GEMV: { x_q, x_d, w_q, w_d, out }
-    const ggml::gaudi::gaudi_launch_desc & up = d4_state.d;
-    if (up.n_inputs != 4 || up.n_outputs != 1) {
+    const ggml::gaudi::gaudi_launch_desc & held = d4_state.d;
+    if (held.n_inputs != 4 || held.n_outputs != 1) {
         return false;
     }
-    ggml::gaudi::gaudi_launch_desc f = {};
+    // the kernel slots are a = up, b = gate; `held` and `cur` fill them in
+    // whichever order the graph visited them
+    const bool                           cur_is_up = cur_half == 1;
+    const ggml::gaudi::gaudi_tensor_view cur_wq    = { cur_q, { n_pad * k, 0, 0, 0, 0 }, 1, {} };
+    const ggml::gaudi::gaudi_tensor_view cur_wd    = { cur_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
+    const ggml::gaudi::gaudi_tensor_view cur_out   = gaudi_tensor_view(cur_dst, l.device_fd());
+    ggml::gaudi::gaudi_launch_desc       f         = {};
     f.kernel_name    = "ggml_gemv_q8_0_lanes_gu";
     f.index_space[0] = 2 * nrb;  // [0, nrb) = up, [nrb, 2*nrb) = gate
     f.index_space[1] = n_tok;
     f.tensors[0]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
     f.tensors[1]     = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
-    f.tensors[2]     = up.tensors[2];  // w_q, up   (same {NP*K} flat view)
-    f.tensors[3]     = up.tensors[3];  // w_d, up
-    f.tensors[4]     = { gate_q, { n_pad * k, 0, 0, 0, 0 }, 1, {} };
-    f.tensors[5]     = { gate_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
-    f.tensors[6]     = up.tensors[4];  // output, up
-    f.tensors[7]     = gaudi_tensor_view(gate_dst, l.device_fd());
+    f.tensors[2]     = cur_is_up ? cur_wq : held.tensors[2];   // w_q, up
+    f.tensors[3]     = cur_is_up ? cur_wd : held.tensors[3];   // w_d, up
+    f.tensors[4]     = cur_is_up ? held.tensors[2] : cur_wq;   // w_q, gate
+    f.tensors[5]     = cur_is_up ? held.tensors[3] : cur_wd;   // w_d, gate
+    f.tensors[6]     = cur_is_up ? cur_out : held.tensors[4];  // out, up
+    f.tensors[7]     = cur_is_up ? held.tensors[4] : cur_out;  // out, gate
     f.n_inputs       = 6;
     f.n_outputs      = 2;
     if (env_on("GGML_GAUDI_OP_TRACE")) {
@@ -2275,16 +2296,20 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         fprintf(stderr, "[gaudi-d4] cand %s ok %d pairs %d held %d\n", dst->name, (int) d4_ok,
                                 (int) d4_pairs(dst), (int) d4_state.armed);
                     }
-                    if (d4_ok && d4_pairs(dst)) {
-                        const bool fused = d4_launch_fused(l, dst, x_q, x_d, w_q, w_d, k, n_tok, nb, n_pad, nrb);
+                    const int d4_h = d4_ok ? d4_half(dst) : 0;
+                    if (d4_h != 0 && d4_pairs(dst)) {
+                        const bool fused =
+                            d4_launch_fused(l, dst, d4_h, x_q, x_d, w_q, w_d, k, n_tok, nb, n_pad, nrb);
                         d4_state.armed = false;
                         return fused;
                     }
-                    if (d4_ok && d4_named(dst, "ffn_up")) {
+                    if (d4_h != 0) {
                         // hold this launch for one dispatch; the next node is
-                        // either the gate (fuse) or something else (flush first)
+                        // either the other half (fuse) or something else (flush
+                        // first, at the dispatch entry)
                         d4_state           = d4_pending{};
                         d4_state.armed     = true;
+                        d4_state.half      = d4_h;
                         d4_state.d         = d;
                         d4_state.x         = x;
                         d4_state.w         = w;
