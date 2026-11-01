@@ -33,6 +33,8 @@
 #include <map>
 #include <mutex>
 
+#include <sys/mman.h>
+
 namespace ggml::gaudi {
 
 namespace {
@@ -97,6 +99,21 @@ uint64_t gaudi_host_map(int fd, const void * ptr, size_t size, const void * owne
     // the host_map rung runs on a card), retry with the range rounded down —
     // never up, the tail page may not be backed. The entry always keeps the
     // caller's base; only the VA carries the alignment delta.
+    //
+    // h31: under -nkvo 1 the KV cache is a host buffer the TPC streams over
+    // PCIe, and its host-page backing moves 1B decode by 28 % with the device
+    // VA held fixed — the 4 KiB-page hypothesis. GGML_GAUDI_HOST_HUGEPAGE=1
+    // asks the kernel for 2 MiB pages (COLLAPSE folds already-faulted ranges;
+    // kernels before 6.1 lack it and only HUGEPAGE applies).
+    if (const char * hv = getenv("GGML_GAUDI_HOST_HUGEPAGE");
+        hv != nullptr && hv[0] != '\0' && hv[0] != '0') {
+        const uint64_t lo = addr & ~(kPage - 1);
+        const size_t   sz = size + (size_t) (addr - lo);
+        madvise(reinterpret_cast<void *>(lo), sz, MADV_HUGEPAGE);
+#ifdef MADV_COLLAPSE
+        madvise(reinterpret_cast<void *>(lo), sz, MADV_COLLAPSE);
+#endif
+    }
     uint64_t map_va = hlthunk_host_memory_map(fd, const_cast<void *>(ptr), /*hint*/ 0, size);
     uint64_t va     = map_va;
     if (map_va == 0) {
