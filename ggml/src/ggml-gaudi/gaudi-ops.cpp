@@ -1253,10 +1253,12 @@ d4_pending d4_state;
 
 bool d4_on() {
     // read once: this runs for every quantized GEMV dispatch, and a per-dispatch
-    // getenv measured ~1 % on prefill (3584 dispatches per pp32 iteration)
+    // getenv measured ~1 % on prefill (3584 dispatches per pp32 iteration).
+    // Shipped ON (h31: 1B Q8_0 tg16 86.8 -> 89.1, prefill +0.5 %, bit-exact);
+    // "0" is the same-binary A/B.
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_D4");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }
