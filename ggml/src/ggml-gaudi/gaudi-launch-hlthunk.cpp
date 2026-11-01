@@ -1646,17 +1646,23 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: batch: target word init failed\n");
             return false;
         }
-        // h29: the publish-on-behalf scratch word (see pub_dummy_va_).
-        if (pub_behalf_) {
+        // h29: the publish-on-behalf scratch word (see pub_dummy_va_). Allocated
+        // for EVERY batch carrier: a wait chunk built by the signal carrier has
+        // no publish to carry, and binding it a zero base address made the
+        // kernel store to NULL (the card wedged with "Device or resource busy"
+        // on the first wait chunk).
+        if (batch_) {
             pub_dummy_handle_ = hlthunk_device_memory_alloc(session_->fd(), 64, 0, true, false);
             pub_dummy_va_     = pub_dummy_handle_ != 0
                                     ? hlthunk_device_memory_map(session_->fd(), pub_dummy_handle_, 0)
                                     : 0;
             int32_t zero = 0;
             if (pub_dummy_va_ == 0 || !session_->copy_h2d_direct(pub_dummy_va_, &zero, sizeof(zero))) {
-                GGML_LOG_INFO("ggml-gaudi: batch: no scratch word for publish-on-behalf — "
-                              "signal chunks\n");
-                pub_behalf_ = false;
+                if (pub_behalf_) {
+                    GGML_LOG_INFO("ggml-gaudi: batch: no scratch word for publish-on-behalf — "
+                                  "signal chunks\n");
+                    pub_behalf_ = false;
+                }
             }
         }
         if (img_arena_) {
@@ -1996,8 +2002,10 @@ class hlthunk_launcher final : public launcher {
         wd.tensors[2]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the pass sequence to reach
         // h29: what this chunk publishes (the previous chunk on this queue); a
         // chunk with nothing to publish stores into the scratch word instead
-        // (no null-address skip exists on this ISA — see sync_gaudi2.h)
-        wd.tensors[3]  = tpc::make_tensor_1d(carry != 0 ? carry : pub_dummy_va_, 1, 4);
+        // (no null-address skip exists on this ISA — see sync_gaudi2.h). With
+        // no scratch word at all the descriptor stays empty, so the kernel skips.
+        const uint64_t pub_va = carry != 0 ? carry : pub_dummy_va_;
+        wd.tensors[3]  = pub_va != 0 ? tpc::make_tensor_1d(pub_va, 1, 4) : tpc::tensor_desc{};
         wd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
         if (!img_arena_ && !next_so_slot(dcore, sslot)) {
