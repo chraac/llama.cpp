@@ -1652,7 +1652,14 @@ class hlthunk_launcher final : public launcher {
     // has no cache.
     bool batch_push_keyed(uint64_t key, const void * cb, size_t n, uint32_t qid) {
         if (img_arena_) {
-            return arena_push_keyed(key, cb, n, qid) != 0;
+            // the arena path does not go through batch_push, so the census
+            // counter has to count here too (the first version missed every
+            // op chunk and reported "0 op")
+            const bool ok = arena_push_keyed(key, cb, n, qid) != 0;
+            if (ok) {
+                chunks_all_++;
+            }
+            return ok;
         }
         return batch_push(cb, n, qid);
     }
