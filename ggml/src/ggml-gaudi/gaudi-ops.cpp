@@ -1247,12 +1247,25 @@ struct d4_pending {
 d4_pending d4_state;
 
 bool d4_on() {
-    const char * v = getenv("GGML_GAUDI_D4");
-    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    // read once: this runs for every quantized GEMV dispatch, and a per-dispatch
+    // getenv measured ~1 % on prefill (3584 dispatches per pp32 iteration)
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_D4");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
 }
 
 bool d4_named(const ggml_tensor * t, const char * name) {
     return t != nullptr && t->name[0] != '\0' && strstr(t->name, name) != nullptr;
+}
+
+bool d4_trace_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_OP_TRACE");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return on;
 }
 
 // Which half of the pair is this? 0 = neither. `ffn_out` must not match.
@@ -2290,9 +2303,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // D4: gate and up as one launch. Only the plain Q8_0
                     // untitled path (decode and small batches) is fused: split-K
                     // and the >= 4-column token tile have their own kernels.
-                    const bool d4_ok =
-                        d4_on() && !q4 && !mx && !q6k && !affine && !iqx && !use_splitk && !q8_tok;
-                    if (d4_on() && env_on("GGML_GAUDI_OP_TRACE") && strstr(dst->name, "ffn") != nullptr) {
+                    const bool d4_ok = d4_on() && l.real_device() && !q4 && !mx && !q6k && !affine && !iqx &&
+                                       !use_splitk && !q8_tok;
+                    if (d4_trace_on() && strstr(dst->name, "ffn") != nullptr) {
                         fprintf(stderr, "[gaudi-d4] cand %s ok %d pairs %d held %d\n", dst->name, (int) d4_ok,
                                 (int) d4_pairs(dst), (int) d4_state.armed);
                     }
