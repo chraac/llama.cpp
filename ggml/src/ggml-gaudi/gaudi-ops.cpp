@@ -1144,6 +1144,27 @@ bool quant_cache_matches(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool
     return c.x == x && c.k == k && c.n_tok == n_tok && c.affine == affine && c.x_q != 0;
 }
 
+// h31 item 0: h30's hanging form, as a probe. GGML_GAUDI_D6_SLOT=1 gives the
+// cached planes their own launcher allocation (the exact code that hung under
+// -nkvo 1) instead of scratch()'s low half.
+bool quant_cache_slot_on() {
+    const char * v = getenv("GGML_GAUDI_D6_SLOT");
+    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+// The slot: [x_q | x_d | x_s] with 64 B aligned planes, rounded up to 1 MiB so
+// a model's two activation shapes share one driver allocation instead of
+// minting a 768 MiB page each (the repack arena's lesson, M3).
+uint64_t quant_cache_slot(ggml::gaudi::launcher & l, size_t xq_bytes, size_t xd_bytes, bool affine) {
+    const size_t xd_off = (xq_bytes + 63) & ~(size_t) 63;
+    const size_t need   = (xd_off + xd_bytes + (affine ? xd_bytes : 0) + 0xFFFFF) & ~(size_t) 0xFFFFF;
+    const uint64_t slot = l.scratch_slot(0xD6u, need);
+    if (slot == 0) {
+        return 0;
+    }
+    return slot;
+}
+
 void quant_cache_store(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool affine, uint64_t x_q,
                        uint64_t x_d, uint64_t x_s) {
     quant_cache_state.x      = x;
@@ -1195,6 +1216,9 @@ static const char * gemv_kernel_name(uint32_t rows) {
 }
 
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
+    // h31 item 0: the extra-allocation probe (GGML_GAUDI_ALLOC_PROBE), fired by
+    // op name so the same build can price construct / first / matmul / norm.
+    l.probe_alloc(ggml_op_name(dst->op));
     if (env_on("GGML_GAUDI_OP_TRACE")) {
         const int fdt = l.device_fd();
         fprintf(stderr, "[gaudi-op] %s dst %p va 0x%llx ne %lld %lld src0 0x%llx src1 0x%llx\n",
@@ -1856,24 +1880,37 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         x_s = quant_cache_state.x_s;
                         ggml::gaudi::timing::get().quant_hits++;
                     } else {
-                        const uint64_t xq_base = l.scratch(2 * xq_bytes);
+                        // h31 item 0 probe: h30's own-allocation form behind a
+                        // knob (it hangs under -nkvo 1; the shipped path below
+                        // uses scratch()'s low half instead).
+                        const uint64_t slot = (quant_cache_on() && quant_cache_slot_on())
+                                                  ? quant_cache_slot(l, xq_bytes, xd_bytes, affine)
+                                                  : 0;
+                        const uint64_t xq_base = slot != 0 ? slot : l.scratch(2 * xq_bytes);
                         // Q4_K/Q5_K also need the per-block activation sums, one
                         // f32 per (block, column) — the same size as x_d, and
                         // double-buffered for the same reason. One allocation
                         // split in four keeps a single distinct scratch size per
                         // shape.
-                        const uint64_t xd_base = l.scratch(affine ? 4 * xd_bytes : 2 * xd_bytes);
+                        const uint64_t xd_base =
+                            slot != 0 ? slot + ((xq_bytes + 63) & ~(size_t) 63)
+                                      : l.scratch(affine ? 4 * xd_bytes : 2 * xd_bytes);
                         if (xq_base == 0 || xd_base == 0) {
                             return false;
                         }
                         // D6 pins the cached planes to the low half: the cache
                         // outlives the op, so it must not ride the rotation.
                         // batch_war_ orders a later same-size quantizer behind
-                        // the GEMV that reads this half.
-                        const bool lo = quant_cache_on();
+                        // the GEMV that reads this half. The slot form has no
+                        // rotation either: it is a dedicated buffer.
+                        const bool lo = quant_cache_on() || slot != 0;
                         x_q = (use_hi && !lo) ? xq_base + xq_bytes : xq_base;
                         x_d = (use_hi && !lo) ? xd_base + xd_bytes : xd_base;
-                        x_s = affine ? ((use_hi && !lo) ? xd_base + 3 * xd_bytes : xd_base + 2 * xd_bytes) : 0;
+                        // scratch(): lo x_d | hi x_d | lo x_s | hi x_s
+                        // slot:     x_d | x_s
+                        x_s = !affine ? 0
+                              : slot != 0 ? xd_base + xd_bytes
+                                          : ((use_hi && !lo) ? xd_base + 3 * xd_bytes : xd_base + 2 * xd_bytes);
                     }
                     if (x_q == 0 || x_d == 0) {
                         return false;

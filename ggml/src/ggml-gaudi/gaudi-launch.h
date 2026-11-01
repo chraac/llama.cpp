@@ -114,6 +114,20 @@ class launcher {
         return 0;
     }
 
+    // h31 item 0: a buffer that outlives one op, keyed by a caller-chosen slot
+    // tag instead of its size. Only the probe uses it (GGML_GAUDI_D6_SLOT=1
+    // restores h30's hanging form); the default keeps the plain contract.
+    virtual uint64_t scratch_slot(uint32_t slot, size_t bytes) {
+        (void) slot;
+        return scratch(bytes);
+    }
+
+    // h31 item 0 probe: allocate ONE extra launcher buffer of `bytes` and never
+    // use it, at the point named by GGML_GAUDI_ALLOC_PROBE. Prices the -nkvo 1
+    // trap: is any extra device allocation fatal, or only one made while a pass
+    // is in flight? The default does nothing (the mock has no device buffers).
+    virtual void probe_alloc(const char * op_name) { (void) op_name; }
+
     // Pipeline mode (S8/S11-lite): when on, launch() submits without waiting
     // and synchronize() drains everything submitted so far. The backend's
     // graph_compute enables this per graph and synchronizes at the end, so a

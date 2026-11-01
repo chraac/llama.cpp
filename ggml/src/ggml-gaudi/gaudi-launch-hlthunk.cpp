@@ -206,6 +206,16 @@ class hlthunk_launcher final : public launcher {
                     hw.sram_size / 1024, (unsigned long long) hw.tpc_enabled_mask_ext);
         }
         launcher_register(this);
+        // h31 item 0: the earliest possible extra allocation — before any
+        // graph exists, so nothing can be in flight. If THIS hangs under
+        // -nkvo 1, then the trap is the allocation itself, not its timing.
+        if (const char * v = getenv("GGML_GAUDI_ALLOC_PROBE");
+            v != nullptr && strncmp(v, "construct", 9) == 0) {
+            const uint64_t va = probe_scratch();
+            fprintf(stderr, "[gaudi-probe] extra 1 MiB alloc at construct: va 0x%llx\n",
+                    (unsigned long long) va);
+            probe_done_ = true;
+        }
     }
 
     ~hlthunk_launcher() override {
@@ -1242,6 +1252,57 @@ class hlthunk_launcher final : public launcher {
                           (unsigned long long) key, (unsigned long long) va);
         }
         return va;
+    }
+
+    // h31 item 0: h30's hanging slot form, behind a knob. Same key scheme as
+    // the D6 commit (tag 0xD6 above the per-op epochs).
+    uint64_t scratch_slot(uint32_t slot, size_t bytes) override {
+        if (session_ == nullptr || bytes == 0) {
+            return 0;
+        }
+        return scratch_keyed(((uint64_t) slot << 40) | bytes, bytes);
+    }
+
+    // The probe buffer: 1 MiB, a distinct key, allocated once and never used.
+    uint64_t probe_scratch() {
+        return scratch_keyed(((uint64_t) 0xA110C << 40) | (1u << 20), 1u << 20);
+    }
+
+    // GGML_GAUDI_ALLOC_PROBE = construct | first | matmul | norm, optional
+    // "_drain" suffix (synchronize() before allocating). See the launcher
+    // interface; the point is to separate "any extra allocation" from "one made
+    // while a pass is in flight" and "only from a GEMV".
+    void probe_alloc(const char * op_name) override {
+        if (probe_done_) {
+            return;
+        }
+        const char * v = getenv("GGML_GAUDI_ALLOC_PROBE");
+        if (v == nullptr || v[0] == '\0') {
+            probe_done_ = true;
+            return;
+        }
+        std::string what(v);
+        bool        drain = false;
+        if (what.size() > 6 && what.compare(what.size() - 6, 6, "_drain") == 0) {
+            what.resize(what.size() - 6);
+            drain = true;
+        }
+        if (what == "construct") {  // already done in the ctor
+            probe_done_ = true;
+            return;
+        }
+        const bool match = what == "first" || (what == "matmul" && strcmp(op_name, "MUL_MAT") == 0) ||
+                           (what == "norm" && strcmp(op_name, "RMS_NORM") == 0);
+        if (!match) {
+            return;
+        }
+        probe_done_ = true;
+        if (drain) {
+            synchronize();
+        }
+        const uint64_t va = probe_scratch();
+        fprintf(stderr, "[gaudi-probe] extra 1 MiB alloc at %s%s: va 0x%llx\n", op_name,
+                drain ? " (drained)" : "", (unsigned long long) va);
     }
 
     void debug_dump() override {
@@ -2535,6 +2596,7 @@ class hlthunk_launcher final : public launcher {
         uint64_t lo, hi;
     };
     bool                            cross_graph_  = true;  // GGML_GAUDI_CROSS_GRAPH=0 -> drain every graph
+    bool                            probe_done_   = false;  // GGML_GAUDI_ALLOC_PROBE fired
     std::vector<byte_range>         batch_ranges_;         // this pass's operand ranges
     std::vector<byte_range>         inflight_ranges_;      // ... of the pass in flight
     uint64_t                        defer_graphs_  = 0;    // end_graph() calls that deferred
