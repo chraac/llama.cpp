@@ -195,6 +195,11 @@ class hlthunk_launcher final : public launcher {
             batch_wait_inflight();
         }
         timing::get().dump("hlthunk launcher");
+        if (timing::enabled()) {
+            fprintf(stderr, "[gaudi-timing] --- S20: %llu graphs deferred, host copies %llu, drains %llu ---\n",
+                    (unsigned long long) defer_graphs_, (unsigned long long) drain_queries_,
+                    (unsigned long long) drain_hits_);
+        }
         if (session_ != nullptr) {
             session_->staging_free(stage_buf_);
             if (batch_ready_) {
@@ -1051,6 +1056,7 @@ class hlthunk_launcher final : public launcher {
         if (!batch_ || !cross_graph_) {
             return synchronize();  // the synchronous contract
         }
+        defer_graphs_++;
         return batch_flush();
     }
 
@@ -1058,12 +1064,17 @@ class hlthunk_launcher final : public launcher {
     // The launcher records every operand range of the pass at submit time;
     // copies between splits are the only host operation that can race it.
     bool inflight_touches(uint64_t addr, uint64_t bytes) const override {
-        if (!cross_graph_ || batch_inflight_ == 0 || bytes == 0) {
+        if (!cross_graph_) {
+            return false;
+        }
+        drain_queries_++;
+        if (batch_inflight_ == 0 || bytes == 0) {
             return false;
         }
         const uint64_t hi = addr + bytes;
         for (const auto & r : inflight_ranges_) {
             if (r.lo < hi && addr < r.hi) {
+                drain_hits_++;
                 return true;
             }
         }
@@ -2246,6 +2257,9 @@ class hlthunk_launcher final : public launcher {
     bool                            cross_graph_  = true;  // GGML_GAUDI_CROSS_GRAPH=0 -> drain every graph
     std::vector<byte_range>         batch_ranges_;         // this pass's operand ranges
     std::vector<byte_range>         inflight_ranges_;      // ... of the pass in flight
+    uint64_t                        defer_graphs_  = 0;    // end_graph() calls that deferred
+    mutable uint64_t                drain_queries_ = 0;    // host copies that asked
+    mutable uint64_t                drain_hits_    = 0;    // ... and had to drain
     uint64_t                        drains_       = 0;     // host copies that had to drain (debug_dump)
     // profiler bookkeeping for a pass span that closes at the deferred wait
     double   batch_pass_t0_     = 0.0;
