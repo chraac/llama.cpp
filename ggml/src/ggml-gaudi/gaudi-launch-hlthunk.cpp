@@ -217,6 +217,17 @@ class hlthunk_launcher final : public launcher {
             fprintf(stderr, "[gaudi-timing] --- publish-on-behalf: %d%s, %llu carried, %llu tail signals ---\n",
                     (int) pub_behalf_, pub_op_ ? "+op" : " (wait chunks only)",
                     (unsigned long long) behalf_chunks_, (unsigned long long) sig_tail_chunks_);
+            // h29 item 2: the dependency graph's shape. An EDGE is one (op ->
+            // producer op) dependency; a WORD is one completion word a queue
+            // actually spins on (edges x partitions, minus the same-queue and
+            // already-waited ones). Edges/pass and words/pass are what a
+            // "fewer dependent steps" or a "cheaper wait" change has to move.
+            fprintf(stderr, "[gaudi-timing] --- deps: %llu edges, %llu wait words over %llu passes"
+                            " (%.1f edges/pass, %.1f words/pass) ---\n",
+                    (unsigned long long) dep_edges_, (unsigned long long) dep_wait_words_,
+                    (unsigned long long) batch_passes_,
+                    batch_passes_ != 0 ? (double) dep_edges_ / (double) batch_passes_ : 0.0,
+                    batch_passes_ != 0 ? (double) dep_wait_words_ / (double) batch_passes_ : 0.0);
         }
         if (session_ != nullptr) {
             session_->staging_free(stage_buf_);
@@ -553,6 +564,9 @@ class hlthunk_launcher final : public launcher {
                     deps.push_back(i);
                 }
             }
+            // h29 item 2 census: the pass's dependency graph, as the launcher
+            // orders it (see the teardown line)
+            dep_edges_ += deps.size();
         }
 
         // ---- one staging image + one CS (H4 Phase 1: S1 + S3) ----
@@ -781,6 +795,7 @@ class hlthunk_launcher final : public launcher {
                         // predecessor, so publish-on-behalf can never form a
                         // wait cycle.
                         const uint64_t carry = pub_behalf_ ? pub_take(qid) : 0;
+                        dep_wait_words_ += widx.size();  // h29 item 2 census
                         if ((!widx.empty() || (pub_behalf_ && carry != 0)) &&
                             !batch_push_wait_idx(qid, dcore, widx, carry)) {
                             return -1;
@@ -1242,6 +1257,9 @@ class hlthunk_launcher final : public launcher {
     std::map<uint32_t, uint64_t> batch_pub_pending_;
     uint64_t behalf_chunks_    = 0;      // census: chunks that carried a publish
     uint64_t sig_tail_chunks_  = 0;      // census: tail signal chunks (pub_chunks_ counts them too)
+    // h29 item 2 census: the dependency graph's shape (see the teardown line)
+    uint64_t dep_edges_        = 0;      // (op -> producer op) edges the pass ordered
+    uint64_t dep_wait_words_   = 0;      // completion words a wait chunk actually spun on
     bool     batch_prevdep_   = true;    // conservative dep; GGML_GAUDI_BATCH_PREVDEP=0 to disable
     bool     batch_war_       = false;   // record inputs as writers too (on in batch)
     bool     batch_noorder_   = false;   // ceiling probe: no publish/wait chunks at all
