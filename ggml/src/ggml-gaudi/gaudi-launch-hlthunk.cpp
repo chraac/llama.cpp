@@ -209,11 +209,15 @@ class hlthunk_launcher final : public launcher {
         // h31 item 0: the earliest possible extra allocation — before any
         // graph exists, so nothing can be in flight. If THIS hangs under
         // -nkvo 1, then the trap is the allocation itself, not its timing.
+        // "construct2" allocates two pages, etc. (the placement sweep).
         if (const char * v = getenv("GGML_GAUDI_ALLOC_PROBE");
             v != nullptr && strncmp(v, "construct", 9) == 0) {
-            const uint64_t va = probe_scratch();
-            fprintf(stderr, "[gaudi-probe] extra 1 MiB alloc at construct: va 0x%llx\n",
-                    (unsigned long long) va);
+            const int n = v[9] != '\0' ? atoi(v + 9) : 1;
+            for (int i = 0; i < (n > 0 ? n : 1); i++) {
+                const uint64_t va = probe_scratch((uint32_t) i);
+                fprintf(stderr, "[gaudi-probe] extra 1 MiB alloc #%d at construct: va 0x%llx\n", i,
+                        (unsigned long long) va);
+            }
             probe_done_ = true;
         }
     }
@@ -1264,8 +1268,8 @@ class hlthunk_launcher final : public launcher {
     }
 
     // The probe buffer: 1 MiB, a distinct key, allocated once and never used.
-    uint64_t probe_scratch() {
-        return scratch_keyed(((uint64_t) 0xA110C << 40) | (1u << 20), 1u << 20);
+    uint64_t probe_scratch(uint32_t idx = 0) {
+        return scratch_keyed(((uint64_t) (0xA110C + idx) << 40) | (1u << 20), 1u << 20);
     }
 
     // GGML_GAUDI_ALLOC_PROBE = construct | first | matmul | norm, optional
