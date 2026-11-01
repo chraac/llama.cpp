@@ -205,6 +205,12 @@ class hlthunk_launcher final : public launcher {
             fprintf(stderr, "[gaudi-timing] --- S20: %llu graphs deferred, host copies %llu, drains %llu ---\n",
                     (unsigned long long) defer_graphs_, (unsigned long long) drain_queries_,
                     (unsigned long long) drain_hits_);
+            // h28 chunk census: op chunks are the remainder, so this is the
+            // direct measure of what a carrier redesign can remove
+            fprintf(stderr, "[gaudi-timing] --- chunks: %llu total, %llu publish, %llu wait, %llu op ---\n",
+                    (unsigned long long) chunks_all_, (unsigned long long) pub_chunks_,
+                    (unsigned long long) wait_chunks_,
+                    (unsigned long long) (chunks_all_ - pub_chunks_ - wait_chunks_));
         }
         if (session_ != nullptr) {
             session_->staging_free(stage_buf_);
@@ -1625,15 +1631,20 @@ class hlthunk_launcher final : public launcher {
 
     // copy one finished chunk into the pass image and record it
     bool batch_push(const void * cb, size_t n, uint32_t qid) {
-        if (img_arena_) {
-            return arena_push(cb, n, qid) != 0;
+        // h28: count every chunk, and the two ordering kinds separately, so the
+        // S23 / carrier redesign can be priced (op chunks = total - pub - wait)
+        const bool ok = img_arena_ ? (arena_push(cb, n, qid) != 0) : [&] {
+            uint8_t * dst = batch_reserve(n, qid);
+            if (dst == nullptr) {
+                return false;
+            }
+            memcpy(dst, cb, n);
+            return true;
+        }();
+        if (ok) {
+            chunks_all_++;
         }
-        uint8_t * dst = batch_reserve(n, qid);
-        if (dst == nullptr) {
-            return false;
-        }
-        memcpy(dst, cb, n);
-        return true;
+        return ok;
     }
 
     // the same with the arena key supplied (a partition CB = the op's template
@@ -1788,7 +1799,11 @@ class hlthunk_launcher final : public launcher {
                           (unsigned long long) word_va);
         }
         b.align_to(64);
-        return batch_push(b.bytes().data(), b.bytes().size(), qid);
+        const bool pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
+        if (pushed) {
+            pub_chunks_++;
+        }
+        return pushed;
     }
 
     // the merged consumer-side ordering chunk: one launch spinning on the
@@ -1829,7 +1844,11 @@ class hlthunk_launcher final : public launcher {
                           qid, (uint32_t) widx.size(), (unsigned long long) idx_va);
         }
         b.align_to(64);
-        return batch_push(b.bytes().data(), b.bytes().size(), qid);
+        const bool pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
+        if (pushed) {
+            wait_chunks_++;
+        }
+        return pushed;
     }
 
     // the consumer-side ordering chunk: spin on one dependency op's words
@@ -2295,6 +2314,11 @@ class hlthunk_launcher final : public launcher {
     double   batch_pass_t0_     = 0.0;
     long     batch_pass_ops_    = 0;
     long     batch_pass_chunks_ = 0;
+    // h28: chunk census for the S23 carrier work — every chunk pushed, and the
+    // publish/wait halves of the ordering carrier. The remainder is op chunks.
+    uint64_t chunks_all_   = 0;
+    uint64_t pub_chunks_   = 0;
+    uint64_t wait_chunks_  = 0;
     long     batch_pass_bytes_  = 0;
 };
 
