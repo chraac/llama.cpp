@@ -45,6 +45,12 @@ void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi);
 // across tokens), and the backend keys the cache on nothing else.
 void gaudi_quant_cache_reset();
 
+// D4: gate and up as one GEMV launch. The up projection is held for exactly one
+// dispatch; if the next node is the gate on the same activation, one launch
+// writes both outputs. This launches any still-held op (a graph must never end
+// with one held) and is a no-op when GGML_GAUDI_D4 is off.
+bool gaudi_d4_flush(ggml::gaudi::launcher & l);
+
 namespace ggml::gaudi {
 // create-or-get the N-fastest device copy of a GEMV weight (0 on failure)
 uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w);

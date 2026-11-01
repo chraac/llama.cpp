@@ -1214,6 +1214,103 @@ void gaudi_quant_cache_reset() {
     quant_cache_state.x_s    = 0;
 }
 
+// ---------------------------------------------------------------------------
+// D4 — gate and up as one GEMV launch
+//
+// build_ffn hands ffn_up and ffn_gate the same activation, in that order
+// (llama-graph.cpp: build_lora_mm(up, cur), then build_lora_mm(gate, cur)), so
+// after D6 they already share one quantize — but they are still two launches
+// on the same work-item axis: two descriptor builds, two cross-queue fan-outs
+// and two dependency edges per layer. One launch over 2 * nrb work items
+// (index-space dim0: [0, nrb) is up, [nrb, 2*nrb) is gate) removes one of
+// each. The kernel is kernels/gemv_q8_0_lanes_gu_gaudi2.c, its own ELF.
+//
+// The pairing defers exactly one dispatch: the up GEMV is held, and the very
+// next node either fuses (it is the gate) or flushes the held launch first, so
+// no op can consume the up output in between. gaudi_d4_flush() covers the
+// graph boundary; the graph never ends with a held op.
+//
+// Opt-in (GGML_GAUDI_D4=1) until it is measured: the mock launcher has no CPU
+// implementation for the fused kernel, so the stub's text reference must not
+// take this path.
+namespace {
+
+struct d4_pending {
+    bool                           armed = false;
+    ggml::gaudi::gaudi_launch_desc d     = {};  // the held up-projection launch
+    const ggml_tensor *            x     = nullptr;
+    const ggml_tensor *            w     = nullptr;
+    uint32_t                       n = 0, k = 0, n_tok = 0;
+};
+
+d4_pending d4_state;
+
+bool d4_on() {
+    const char * v = getenv("GGML_GAUDI_D4");
+    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+bool d4_named(const ggml_tensor * t, const char * name) {
+    return t != nullptr && t->name[0] != '\0' && strstr(t->name, name) != nullptr;
+}
+
+// Is dst the gate half of the held up projection? Cheap on purpose: it runs for
+// every dispatch while an op is held.
+bool d4_pairs(const ggml_tensor * dst) {
+    if (!d4_state.armed || dst->op != GGML_OP_MUL_MAT || dst->src[0] == nullptr || dst->src[1] == nullptr) {
+        return false;
+    }
+    return d4_named(dst, "ffn_gate") && dst->src[1] == d4_state.x && dst->src[0]->type == d4_state.w->type &&
+           (uint32_t) dst->src[0]->ne[0] == d4_state.k && (uint32_t) dst->src[0]->ne[1] == d4_state.n &&
+           (uint32_t) dst->src[1]->ne[1] == d4_state.n_tok;
+}
+
+}  // namespace
+
+bool gaudi_d4_flush(ggml::gaudi::launcher & l) {
+    if (!d4_state.armed) {
+        return true;
+    }
+    d4_state.armed = false;
+    return l.launch(d4_state.d) == 0;
+}
+
+namespace {
+
+// The fused descriptor: the gate dispatch's activation planes (identical bytes
+// to the held up dispatch's — same tensor, same quantizer) + the held op's repack
+// of the up weight + this op's repack of the gate weight + both output views.
+bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * gate_dst, uint64_t x_q, uint64_t x_d,
+                     uint64_t gate_q, uint64_t gate_d, uint32_t k, uint32_t n_tok, uint32_t nb,
+                     uint32_t n_pad, uint32_t nrb) {
+    // the held descriptor is the plain q8 GEMV: { x_q, x_d, w_q, w_d, out }
+    const ggml::gaudi::gaudi_launch_desc & up = d4_state.d;
+    if (up.n_inputs != 4 || up.n_outputs != 1) {
+        return false;
+    }
+    ggml::gaudi::gaudi_launch_desc f = {};
+    f.kernel_name    = "ggml_gemv_q8_0_lanes_gu";
+    f.index_space[0] = 2 * nrb;  // [0, nrb) = up, [nrb, 2*nrb) = gate
+    f.index_space[1] = n_tok;
+    f.tensors[0]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
+    f.tensors[1]     = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
+    f.tensors[2]     = up.tensors[2];  // w_q, up   (same {NP*K} flat view)
+    f.tensors[3]     = up.tensors[3];  // w_d, up
+    f.tensors[4]     = { gate_q, { n_pad * k, 0, 0, 0, 0 }, 1, {} };
+    f.tensors[5]     = { gate_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
+    f.tensors[6]     = up.tensors[4];  // output, up
+    f.tensors[7]     = gaudi_tensor_view(gate_dst, l.device_fd());
+    f.n_inputs       = 6;
+    f.n_outputs      = 2;
+    if (env_on("GGML_GAUDI_OP_TRACE")) {
+        fprintf(stderr, "[gaudi-d4] fused up+gate K %u n_tok %u nrb %u x_q 0x%llx\n", k, n_tok, nrb,
+                (unsigned long long) x_q);
+    }
+    return l.launch(f) == 0;
+}
+
+}  // namespace
+
 // GEMV dispatch names: gemv_f32 is one output row per work item; the block
 // variants (H4 Phase 2 / K1) give each work item R rows so R accumulator
 // chains cover the latency-bound single-stream load path. String literals on
@@ -1232,6 +1329,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     // h31 item 0: the extra-allocation probe (GGML_GAUDI_ALLOC_PROBE), fired by
     // op name so the same build can price construct / first / matmul / norm.
     l.probe_alloc(ggml_op_name(dst->op));
+    // D4: a held up-projection is released here unless this dispatch is the
+    // gate it pairs with. That keeps the hold window to exactly one node.
+    if (d4_state.armed && !d4_pairs(dst) && !gaudi_d4_flush(l)) {
+        return false;
+    }
     if (env_on("GGML_GAUDI_OP_TRACE")) {
         const int fdt = l.device_fd();
         fprintf(stderr, "[gaudi-op] %s dst %p va 0x%llx ne %lld %lld src0 0x%llx src1 0x%llx\n",
@@ -2162,6 +2264,29 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     if (trace) {
                         GGML_LOG_INFO("ggml-gaudi: %s trace: launching gemv (items %u)\n", q4 ? "q4" : "q8",
                                       d.index_space[0]);
+                    }
+                    // D4: gate and up as one launch. Only the plain Q8_0
+                    // untitled path (decode and small batches) is fused: split-K
+                    // and the >= 4-column token tile have their own kernels.
+                    const bool d4_ok =
+                        d4_on() && !q4 && !mx && !q6k && !affine && !iqx && !use_splitk && !q8_tok;
+                    if (d4_ok && d4_pairs(dst)) {
+                        const bool fused = d4_launch_fused(l, dst, x_q, x_d, w_q, w_d, k, n_tok, nb, n_pad, nrb);
+                        d4_state.armed = false;
+                        return fused;
+                    }
+                    if (d4_ok && d4_named(dst, "ffn_up")) {
+                        // hold this launch for one dispatch; the next node is
+                        // either the gate (fuse) or something else (flush first)
+                        d4_state           = d4_pending{};
+                        d4_state.armed     = true;
+                        d4_state.d         = d;
+                        d4_state.x         = x;
+                        d4_state.w         = w;
+                        d4_state.n         = n;
+                        d4_state.k         = k;
+                        d4_state.n_tok     = n_tok;
+                        return true;
                     }
                     if (env_on("GGML_GAUDI_DUMP_GEMV")) {
                         // canary: if the output still holds this after the

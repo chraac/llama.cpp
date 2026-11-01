@@ -670,6 +670,16 @@ struct ggml_backend_gaudi_context {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: done\n");
         }
 
+        // D4: a graph must never end with a held up-projection (the last node
+        // is not an ffn_up in any llama.cpp graph, but the hold is one node and
+        // this is the backstop). No-op with GGML_GAUDI_D4 off.
+        if (!gaudi_d4_flush(*ctx->launcher)) {
+            GGML_LOG_ERROR("%s: D4 held launch failed\n", __func__);
+            ctx->launcher->set_pipeline(false);
+            ctx->launcher->synchronize();
+            return GGML_STATUS_FAILED;
+        }
+
         ctx->launcher->set_pipeline(false);
         // S20: close the graph without retiring its last pass. The host then
         // builds and runs the next graph's splits (the 27B's CPU-side delta
