@@ -43,11 +43,17 @@ namespace ggml::gaudi {
 
 // Map [ptr, ptr + size) on `fd`, or return the VA of a covering range already
 // mapped. Returns the device VA for `ptr`, or 0 on failure.
-uint64_t gaudi_host_map(int fd, const void * ptr, size_t size);
+// `owner` is the ggml_backend_buffer the range belongs to. It is only an
+// identity: a buffer freed and reallocated at the same host address must not
+// inherit the old mapping (the old VA covers the old size, which may be
+// smaller — the device would read past the mapped pages), so a lookup whose
+// owner differs re-maps and drops the stale entry.
+uint64_t gaudi_host_map(int fd, const void * ptr, size_t size, const void * owner);
 
-// Device VA for a pointer inside a mapped range, or 0 when it is not mapped.
-// This is the descriptor-path lookup: it never performs an ioctl.
-uint64_t gaudi_host_va(const void * ptr);
+// Device VA for [ptr, ptr + size) inside a range mapped for `owner`, or 0 when
+// it is not mapped (or not covered). This is the descriptor-path lookup: it
+// never performs an ioctl.
+uint64_t gaudi_host_va(const void * ptr, size_t size, const void * owner);
 
 // Drop the mapping whose base is `ptr` (buffer free). No-op when unmapped.
 void gaudi_host_unmap(const void * ptr);
@@ -55,7 +61,8 @@ void gaudi_host_unmap(const void * ptr);
 // Drop every mapping (tests, fd teardown). Unmaps before forgetting.
 void gaudi_host_map_clear();
 
-// Number of live mappings (tests/diagnostics).
-size_t gaudi_host_map_count();
+// Number of live mappings and the bytes they pin (tests/diagnostics).
+size_t   gaudi_host_map_count();
+uint64_t gaudi_host_map_bytes();
 
 }  // namespace ggml::gaudi

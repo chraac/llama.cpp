@@ -36,6 +36,7 @@
 // other toolchains. The launcher owns its device fd (a second hlthunk_open —
 // clean isolation from the buffer path; hlthunk handles multi-fd clients).
 
+#include "gaudi-host-map.h"
 #include "gaudi-kernel-loader.h"
 #include "gaudi-launch.h"
 
@@ -228,6 +229,13 @@ class hlthunk_launcher final : public launcher {
                     (unsigned long long) batch_passes_,
                     batch_passes_ != 0 ? (double) dep_edges_ / (double) batch_passes_ : 0.0,
                     batch_passes_ != 0 ? (double) dep_wait_words_ / (double) batch_passes_ : 0.0);
+            // P1a: the host ranges pinned into the device MMU. A foreign
+            // buffer (-nkvo 1's KV cache) is unmapped only when its host
+            // address is re-mapped for a different buffer, so this line is how
+            // a host-side leak becomes visible instead of a wedged 16 GB box.
+            fprintf(stderr, "[gaudi-timing] --- host maps: %zu ranges, %.1f MiB pinned ---\n",
+                    ::ggml::gaudi::gaudi_host_map_count(),
+                    (double) ::ggml::gaudi::gaudi_host_map_bytes() / (1024.0 * 1024.0));
         }
         if (env_on("GGML_GAUDI_OP_TRACE")) {
             for (const auto & [k, s] : scratch_) {

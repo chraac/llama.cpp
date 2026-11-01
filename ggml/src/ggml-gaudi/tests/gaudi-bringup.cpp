@@ -6460,9 +6460,9 @@ int rung_host_map() {
     }
 
     const auto map_t0  = std::chrono::steady_clock::now();
-    const uint64_t a_va = gaudi_host_map(fd, a_host, sizeof(a));
+    const uint64_t a_va = gaudi_host_map(fd, a_host, sizeof(a), a_host);
     const auto map_t1  = std::chrono::steady_clock::now();
-    const uint64_t b_va = gaudi_host_map(fd, b_host, sizeof(b));
+    const uint64_t b_va = gaudi_host_map(fd, b_host, sizeof(b), b_host);
     if (a_va == 0 || b_va == 0) {
         printf("[HOSTMAP FAIL] host map\n");
         return 1;
@@ -6540,7 +6540,7 @@ int rung_host_map() {
         if (posix_memalign(&raw, 256, sizeof(a) + 64) == 0) {
             void *     mis   = (char *) raw + 4;
             const auto t0    = std::chrono::steady_clock::now();
-            const uint64_t m = gaudi_host_map(fd, mis, sizeof(a));
+            const uint64_t m = gaudi_host_map(fd, mis, sizeof(a), mis);
             const auto t1    = std::chrono::steady_clock::now();
             printf("[HOSTMAP %s] unaligned (+4) map: %s, %.1f us\n", m != 0 ? "INFO" : "FAIL",
                    m != 0 ? "accepted" : "rejected", std::chrono::duration<double, std::micro>(t1 - t0).count());
@@ -6573,7 +6573,7 @@ int rung_host_map() {
         }
         const uint64_t sh  = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
         const uint64_t sy  = sh != 0 ? hlthunk_device_memory_map(fd, sh, 0) : 0;
-        const uint64_t sp  = gaudi_host_map(fd, p, bytes);
+        const uint64_t sp  = gaudi_host_map(fd, p, bytes, p);
         if (sy == 0 || sp == 0) {
             printf("[HOSTMAP FAIL] stream alloc/map\n");
             return 1;

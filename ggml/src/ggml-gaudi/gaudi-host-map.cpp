@@ -36,11 +36,12 @@ namespace ggml::gaudi {
 namespace {
 
 struct host_map_entry {
-    int      fd     = -1;
-    uint64_t base   = 0;  // host address `va` refers to
-    uint64_t va     = 0;  // device VA for `base`
-    uint64_t size   = 0;  // bytes covered from `base`
-    uint64_t map_va = 0;  // VA hlthunk returned (may be below `base`)
+    int          fd     = -1;
+    uint64_t     base   = 0;  // host address `va` refers to
+    uint64_t     va     = 0;  // device VA for `base`
+    uint64_t     size   = 0;  // bytes covered from `base`
+    uint64_t     map_va = 0;  // VA hlthunk returned (may be below `base`)
+    const void * owner  = nullptr;  // the ggml_backend_buffer it was made for
 };
 
 // keyed by host base; one entry per buffer
@@ -72,7 +73,7 @@ constexpr uint64_t kPage = 4096;
 
 }  // namespace
 
-uint64_t gaudi_host_map(int fd, const void * ptr, size_t size) {
+uint64_t gaudi_host_map(int fd, const void * ptr, size_t size, const void * owner) {
     if (fd < 0 || ptr == nullptr || size == 0) {
         return 0;
     }
@@ -81,7 +82,7 @@ uint64_t gaudi_host_map(int fd, const void * ptr, size_t size) {
     std::lock_guard<std::mutex> lock(registry_mu());
     auto & reg = registry();
 
-    if (auto it = find_covering(addr, size); it != reg.end()) {
+    if (auto it = find_covering(addr, size); it != reg.end() && it->second.owner == owner) {
         if (it->second.fd == fd) {
             return it->second.va + (addr - it->second.base);
         }
@@ -110,27 +111,29 @@ uint64_t gaudi_host_map(int fd, const void * ptr, size_t size) {
         return 0;
     }
 
-    // a shorter mapping with the same base can only come from a caller that
-    // mapped a sub-range before the buffer was known; replace it rather than
-    // overwriting the entry and leaking the old mapping
+    // A mapping with the same base is either a shorter sub-range from before
+    // the buffer was known, or a freed buffer whose host address was reused.
+    // Either way replace it rather than overwriting the entry: the old
+    // mapping would otherwise pin host memory nobody owns any more (and its VA
+    // covers the old, possibly shorter size).
     if (auto old = reg.find(addr); old != reg.end()) {
         hlthunk_memory_unmap(old->second.fd, old->second.map_va);
         reg.erase(old);
     }
 
-    reg[addr] = host_map_entry{ fd, addr, va, size, map_va };
+    reg[addr] = host_map_entry{ fd, addr, va, size, map_va, owner };
     return va;
 }
 
-uint64_t gaudi_host_va(const void * ptr) {
+uint64_t gaudi_host_va(const void * ptr, size_t size, const void * owner) {
     if (ptr == nullptr) {
         return 0;
     }
     const uint64_t addr = (uint64_t) ptr;
 
     std::lock_guard<std::mutex> lock(registry_mu());
-    auto it = find_covering(addr, 1);
-    if (it == registry().end()) {
+    auto it = find_covering(addr, size != 0 ? size : 1);
+    if (it == registry().end() || it->second.owner != owner) {
         return 0;
     }
     return it->second.va + (addr - it->second.base);
@@ -166,6 +169,16 @@ void gaudi_host_map_clear() {
 size_t gaudi_host_map_count() {
     std::lock_guard<std::mutex> lock(registry_mu());
     return registry().size();
+}
+
+uint64_t gaudi_host_map_bytes() {
+    std::lock_guard<std::mutex> lock(registry_mu());
+    uint64_t bytes = 0;
+    for (const auto & [base, e] : registry()) {
+        GGML_UNUSED(base);
+        bytes += e.size;
+    }
+    return bytes;
 }
 
 }  // namespace ggml::gaudi

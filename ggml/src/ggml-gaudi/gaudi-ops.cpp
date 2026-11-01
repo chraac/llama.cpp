@@ -1040,12 +1040,16 @@ static uint64_t gaudi_tensor_addr(const ggml_tensor * t, int fd) {
     if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer) || fd < 0) {
         return raw;
     }
-    if (const uint64_t va = ggml::gaudi::gaudi_host_va(t->data); va != 0) {
+    // The buffer is the mapping's identity and the tensor's extent is what
+    // the descriptor reads: a host address that was reused by a new, larger
+    // buffer must not inherit the old (shorter) mapping.
+    const void * owner = t->buffer;
+    if (const uint64_t va = ggml::gaudi::gaudi_host_va(t->data, (size_t) ggml_nbytes(t), owner); va != 0) {
         return va;
     }
     const void * base = ggml_backend_buffer_get_base(t->buffer);
     const size_t size = ggml_backend_buffer_get_size(t->buffer);
-    const uint64_t va = ggml::gaudi::gaudi_host_map(fd, base, size);
+    const uint64_t va = ggml::gaudi::gaudi_host_map(fd, base, size, owner);
     if (va == 0) {
         return 0;
     }
