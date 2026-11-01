@@ -1134,9 +1134,14 @@ struct quant_cache_entry {
 quant_cache_entry quant_cache_state;
 
 bool quant_cache_on() {
-    // default ON; "0" is the same-binary A/B (env_on() would treat "0" as on)
-    const char * v = getenv("GGML_GAUDI_D6");
-    return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+    // default ON; "0" is the same-binary A/B (env_on() would treat "0" as on).
+    // Read once: getenv walks the environment (~1 us here) and this is on the
+    // per-MUL_MAT path -- h31 measured the same cache on D4 at ~1 % of decode.
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_D6");
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+    }();
+    return on;
 }
 
 bool quant_cache_matches(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool affine) {
@@ -1260,14 +1265,6 @@ bool d4_named(const ggml_tensor * t, const char * name) {
     return t != nullptr && t->name[0] != '\0' && strstr(t->name, name) != nullptr;
 }
 
-bool d4_trace_on() {
-    static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_OP_TRACE");
-        return v != nullptr && v[0] != '\0';
-    }();
-    return on;
-}
-
 // Which half of the pair is this? 0 = neither. `ffn_out` must not match.
 int d4_half(const ggml_tensor * t) {
     if (d4_named(t, "ffn_up")) {
@@ -1345,6 +1342,28 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
 
 }  // namespace
 
+namespace {
+
+// The two traces the dispatch path asks about on every node. Same rationale as
+// quant_cache_on(): a process-lifetime knob read once, not ~440 times a token.
+bool op_trace_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_OP_TRACE");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return on;
+}
+
+bool q8_trace_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_Q8_TRACE");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return on;
+}
+
+}  // namespace
+
 // GEMV dispatch names: gemv_f32 is one output row per work item; the block
 // variants (H4 Phase 2 / K1) give each work item R rows so R accumulator
 // chains cover the latency-bound single-stream load path. String literals on
@@ -1368,7 +1387,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     if (d4_state.armed && !d4_pairs(dst) && !gaudi_d4_flush(l)) {
         return false;
     }
-    if (env_on("GGML_GAUDI_OP_TRACE")) {
+    if (op_trace_on()) {
         const int fdt = l.device_fd();
         fprintf(stderr, "[gaudi-op] %s %s dst %p va 0x%llx ne %lld %lld src0 0x%llx src1 0x%llx\n",
                 ggml_op_name(dst->op), dst->name, (void *) dst,
@@ -1964,7 +1983,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     const uint32_t nb    = k / 32;
                     const uint32_t n_pad = (n + 255) / 256 * 256;
                     // GGML_GAUDI_Q8_TRACE: step-by-step progress, for card bring-up
-                    const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
+                    const bool trace = q8_trace_on();
                     if (nb == 0 || x->type != GGML_TYPE_F32 ||
                         (super && (k % 256) != 0) ||
                         (uint64_t) n_pad * k > 0x7FFFFFFFu || l.device_fd() < 0) {
@@ -2305,7 +2324,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // and the >= 4-column token tile have their own kernels.
                     const bool d4_ok = d4_on() && l.real_device() && !q4 && !mx && !q6k && !affine && !iqx &&
                                        !use_splitk && !q8_tok;
-                    if (d4_trace_on() && strstr(dst->name, "ffn") != nullptr) {
+                    if (op_trace_on() && strstr(dst->name, "ffn") != nullptr) {
                         fprintf(stderr, "[gaudi-d4] cand %s ok %d pairs %d held %d\n", dst->name, (int) d4_ok,
                                 (int) d4_pairs(dst), (int) d4_state.armed);
                     }
