@@ -1114,9 +1114,7 @@ static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view_flat(const ggml_tensor *
 // tensor *object* cannot). The backend therefore resets this entry at
 // graph_compute entry (gaudi_quant_cache_reset) and keys on nothing else.
 //
-// The planes live in the launcher's scratch_slot(), not scratch(): scratch()
-// halves are reused by the next op's quantizer, which would overwrite a cached
-// activation underneath its consumer.
+// The planes ride scratch()'s low half (see quant_cache_slot's note below).
 namespace {
 
 struct quant_cache_entry {
@@ -1127,15 +1125,9 @@ struct quant_cache_entry {
     uint64_t            x_q    = 0;
     uint64_t            x_d    = 0;
     uint64_t            x_s    = 0;  // block sums (affine types only)
-    uint64_t            slot   = 0;  // launcher buffer the planes live in
-    uint64_t            bytes  = 0;  // ... and its granted size
 };
 
 quant_cache_entry quant_cache_state;
-
-// the slot tag: bits 40+ keep it clear of both the plain size keys and the
-// rotated per-op epoch keys in the launcher's scratch map
-constexpr uint32_t kQuantCacheSlot = 0xD6u;
 
 bool quant_cache_on() {
     // default ON; "0" is the same-binary A/B (env_on() would treat "0" as on)
@@ -1159,28 +1151,25 @@ void quant_cache_store(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool a
     quant_cache_state.x_s    = x_s;
 }
 
-// The slot: [x_q | x_d | x_s] with 64 B aligned planes, rounded up to 1 MiB so
-// a model's two activation shapes (hidden, ffn) share one driver allocation
-// instead of minting a 768 MiB page each (the repack arena's lesson, M3).
-uint64_t quant_cache_slot(ggml::gaudi::launcher & l, size_t xq_bytes, size_t xd_bytes, bool affine) {
-    const size_t xd_off = (xq_bytes + 63) & ~(size_t) 63;
-    const size_t need   = (xd_off + xd_bytes + (affine ? xd_bytes : 0) + 0xFFFFF) & ~(size_t) 0xFFFFF;
-    if (quant_cache_state.slot != 0 && quant_cache_state.bytes >= need) {
-        return quant_cache_state.slot;
-    }
-    const uint64_t slot = l.scratch_slot(kQuantCacheSlot, need);
-    if (slot == 0) {
-        return 0;
-    }
-    quant_cache_state.slot  = slot;
-    quant_cache_state.bytes = need;
-    return slot;
-}
+// The planes ride the quantizer's existing size-keyed scratch() buffer, low
+// half.
+//
+// They must not ride the rotation (use_hi): the cache outlives the op, and the
+// other half is where the next same-size quantizer writes. batch_war_ already
+// orders a later same-size writer behind the GEMV reading this half in batch
+// mode, and the non-batch path is synchronous.
+//
+// Why not a dedicated allocation (h30 measured, do not retry blind): a separate
+// `scratch_slot` buffer for the planes -- 1 MiB, 64 KiB, or split per plane --
+// hangs the device on a CS timeout under `-nkvo 1` (1B Q8_0 tg16 and 27B Q4_0
+// both, first decode graph), while the identical code on the size-keyed
+// scratch buffers runs. The extra 768 MiB allocation is the only difference.
+// h31 should find out why before reintroducing one.
 
 }  // namespace
 
 void gaudi_quant_cache_reset() {
-    // the slot and its size survive: only the key is per-graph
+    // the key is per-graph; the buffers are the launcher's and survive
     quant_cache_state.x      = nullptr;
     quant_cache_state.x_q    = 0;
     quant_cache_state.x_d    = 0;
@@ -1202,6 +1191,14 @@ static const char * gemv_kernel_name(uint32_t rows) {
 }
 
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
+    if (env_on("GGML_GAUDI_OP_TRACE")) {
+        const int fdt = l.device_fd();
+        fprintf(stderr, "[gaudi-op] %s dst %p va 0x%llx ne %lld %lld src0 0x%llx src1 0x%llx\n",
+                ggml_op_name(dst->op), (void *) dst, (unsigned long long) gaudi_tensor_addr(dst, fdt),
+                (long long) dst->ne[0], (long long) dst->ne[1],
+                dst->src[0] != nullptr ? (unsigned long long) gaudi_tensor_addr(dst->src[0], fdt) : 0ull,
+                dst->src[1] != nullptr ? (unsigned long long) gaudi_tensor_addr(dst->src[1], fdt) : 0ull);
+    }
     // profile: one row per op, so the summariser can rank ops by host enqueue
     // cost and compare the total against the device time of the passes.
     GGML_GAUDI_PROF_SPAN(prof_op, "op", ggml_op_name(dst->op), -1, -1, -1);
@@ -1855,33 +1852,24 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         x_s = quant_cache_state.x_s;
                         ggml::gaudi::timing::get().quant_hits++;
                     } else {
-                        // D6 gives the cached activation its own launcher buffer:
-                        // the plain scratch() halves are reused by the next
-                        // op's quantizer, so a cached plane there would be
-                        // overwritten underneath its consumer.
-                        const uint64_t slot = quant_cache_on()
-                                                  ? quant_cache_slot(l, xq_bytes, xd_bytes, affine)
-                                                  : 0;
-                        if (slot != 0) {
-                            const size_t xd_off = (xq_bytes + 63) & ~(size_t) 63;
-                            x_q = slot;
-                            x_d = slot + xd_off;
-                            x_s = affine ? slot + xd_off + xd_bytes : 0;
-                        } else {
-                            const uint64_t xq_base = l.scratch(2 * xq_bytes);
-                            // Q4_K/Q5_K also need the per-block activation sums,
-                            // one f32 per (block, column) — the same size as x_d,
-                            // and double-buffered for the same reason. One
-                            // allocation split in four keeps a single distinct
-                            // scratch size per shape.
-                            const uint64_t xd_base = l.scratch(affine ? 4 * xd_bytes : 2 * xd_bytes);
-                            if (xq_base == 0 || xd_base == 0) {
-                                return false;
-                            }
-                            x_q = use_hi ? xq_base + xq_bytes : xq_base;
-                            x_d = use_hi ? xd_base + xd_bytes : xd_base;
-                            x_s = affine ? (use_hi ? xd_base + 3 * xd_bytes : xd_base + 2 * xd_bytes) : 0;
+                        const uint64_t xq_base = l.scratch(2 * xq_bytes);
+                        // Q4_K/Q5_K also need the per-block activation sums, one
+                        // f32 per (block, column) — the same size as x_d, and
+                        // double-buffered for the same reason. One allocation
+                        // split in four keeps a single distinct scratch size per
+                        // shape.
+                        const uint64_t xd_base = l.scratch(affine ? 4 * xd_bytes : 2 * xd_bytes);
+                        if (xq_base == 0 || xd_base == 0) {
+                            return false;
                         }
+                        // D6 pins the cached planes to the low half: the cache
+                        // outlives the op, so it must not ride the rotation.
+                        // batch_war_ orders a later same-size quantizer behind
+                        // the GEMV that reads this half.
+                        const bool lo = quant_cache_on();
+                        x_q = (use_hi && !lo) ? xq_base + xq_bytes : xq_base;
+                        x_d = (use_hi && !lo) ? xd_base + xd_bytes : xd_base;
+                        x_s = affine ? ((use_hi && !lo) ? xd_base + 3 * xd_bytes : xd_base + 2 * xd_bytes) : 0;
                     }
                     if (x_q == 0 || x_d == 0) {
                         return false;
@@ -1892,6 +1880,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                       (unsigned long long) w_q, (unsigned long long) w_d,
                                       (unsigned long long) x_q, (unsigned long long) x_d,
                                       d6_hit ? "hit" : "miss");
+                    }
+                    if (env_on("GGML_GAUDI_OP_TRACE")) {
+                        fprintf(stderr, "[gaudi-d6] %s K %u n_tok %u x %p d6 %s "
+                                        "x_q 0x%llx x_d 0x%llx x_s 0x%llx\n",
+                                q4 ? "q4" : "q8", k, n_tok, (const void *) x, d6_hit ? "hit" : "miss",
+                                (unsigned long long) x_q, (unsigned long long) x_d,
+                                (unsigned long long) x_s);
                     }
 
                     // 1) quantize the activation: {K, n_tok} f32 -> i8 + f32

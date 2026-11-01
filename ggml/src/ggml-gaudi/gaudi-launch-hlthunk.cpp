@@ -229,6 +229,13 @@ class hlthunk_launcher final : public launcher {
                     batch_passes_ != 0 ? (double) dep_edges_ / (double) batch_passes_ : 0.0,
                     batch_passes_ != 0 ? (double) dep_wait_words_ / (double) batch_passes_ : 0.0);
         }
+        if (env_on("GGML_GAUDI_OP_TRACE")) {
+            for (const auto & [k, s] : scratch_) {
+                fprintf(stderr, "[gaudi-scratch] key 0x%llx bytes %llu va 0x%llx\n",
+                        (unsigned long long) k, (unsigned long long) (k & 0xFFFFFFFFFFull),
+                        (unsigned long long) s.va);
+            }
+        }
         if (session_ != nullptr) {
             session_->staging_free(stage_buf_);
             if (batch_ready_) {
@@ -1187,16 +1194,6 @@ class hlthunk_launcher final : public launcher {
                                  ? (((scratch_epoch_ % batch_scratch_slices) << 40) | bytes)
                                  : (uint64_t) bytes;
         return scratch_keyed(key, bytes);
-    }
-
-    // D6: a buffer that survives the ops that share it. The tag sits above the
-    // per-op epochs (bits 40+), so a slot key can never collide with a plain
-    // size key or with a rotated per-op slice.
-    uint64_t scratch_slot(uint32_t slot, size_t bytes) override {
-        if (session_ == nullptr || bytes == 0) {
-            return 0;
-        }
-        return scratch_keyed(((uint64_t) slot << 40) | bytes, bytes);
     }
 
     uint64_t scratch_keyed(uint64_t key, size_t bytes) {
@@ -2276,6 +2273,10 @@ class hlthunk_launcher final : public launcher {
                           batch_ops_, batch_chunks_.size(),
                           (img_arena_ ? arena_used_ - arena_pass0_ : batch_sram_used_) / 1024,
                           img_arena_ ? "new" : "image", batch_max_cb_);
+        }
+        if (env_on("GGML_GAUDI_OP_TRACE")) {
+            fprintf(stderr, "[gaudi-pass] %u ops, %zu chunks, %llu edges\n", batch_ops_,
+                    batch_chunks_.size(), (unsigned long long) dep_edges_);
         }
         if (seq == 0) {
             GGML_LOG_ERROR("ggml-gaudi: batch: CS submit rejected (%zu chunks)\n",

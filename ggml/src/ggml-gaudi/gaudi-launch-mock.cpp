@@ -173,14 +173,6 @@ class mock_launcher : public launcher {
         return scratch_keyed((uint64_t) bytes, bytes);
     }
 
-    // D6: same contract as the hlthunk launcher's slot buffer (see there).
-    uint64_t scratch_slot(uint32_t slot, size_t bytes) override {
-        if (fd_ < 0 || bytes == 0) {
-            return 0;
-        }
-        return scratch_keyed(((uint64_t) slot << 40) | bytes, bytes);
-    }
-
     uint64_t scratch_keyed(uint64_t key, size_t bytes) {
         const auto it = scratch_.find(key);
         if (it != scratch_.end()) {
