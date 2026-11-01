@@ -1146,10 +1146,18 @@ bool quant_cache_matches(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool
 
 // h31 item 0: h30's hanging form, as a probe. GGML_GAUDI_D6_SLOT=1 gives the
 // cached planes their own launcher allocation (the exact code that hung under
-// -nkvo 1) instead of scratch()'s low half.
+// -nkvo 1) instead of scratch()'s low half; =2 keys that allocation by the
+// exact plane size, so the hidden and ffn activation shapes get distinct
+// buffers (h31: the shared 1 MiB slot aliases them and the dependency tracker
+// then serializes the two shapes' quantizers against each other's GEMVs).
 bool quant_cache_slot_on() {
     const char * v = getenv("GGML_GAUDI_D6_SLOT");
     return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+bool quant_cache_slot_per_shape() {
+    const char * v = getenv("GGML_GAUDI_D6_SLOT");
+    return v != nullptr && strcmp(v, "2") == 0;
 }
 
 // The slot: [x_q | x_d | x_s] with 64 B aligned planes, rounded up to 1 MiB so
@@ -1157,8 +1165,13 @@ bool quant_cache_slot_on() {
 // minting a 768 MiB page each (the repack arena's lesson, M3).
 uint64_t quant_cache_slot(ggml::gaudi::launcher & l, size_t xq_bytes, size_t xd_bytes, bool affine) {
     const size_t xd_off = (xq_bytes + 63) & ~(size_t) 63;
-    const size_t need   = (xd_off + xd_bytes + (affine ? xd_bytes : 0) + 0xFFFFF) & ~(size_t) 0xFFFFF;
-    const uint64_t slot = l.scratch_slot(0xD6u, need);
+    const size_t exact  = xd_off + xd_bytes + (affine ? xd_bytes : 0);
+    const size_t need   = (exact + 0xFFFFF) & ~(size_t) 0xFFFFF;
+    // per-shape: the slot tag carries the exact size, so each shape gets its
+    // own driver allocation
+    const uint32_t tag =
+        quant_cache_slot_per_shape() ? (uint32_t) (0xD60000u + ((exact >> 6) & 0xFFFu)) : 0xD6u;
+    const uint64_t slot = l.scratch_slot(tag, need);
     if (slot == 0) {
         return 0;
     }
