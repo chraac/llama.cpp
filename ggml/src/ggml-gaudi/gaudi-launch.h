@@ -28,8 +28,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #define GAUDI_MAX_TENSORS 8
 #define GAUDI_MAX_DIMS    5
@@ -126,9 +128,75 @@ class launcher {
     // unnecessary — and would split every MUL_MAT into two passes.
     virtual bool batches() const { return false; }
 
+    // S20 — cross-graph pass overlap. graph_compute() drains at its end in the
+    // synchronous contract, so a graph whose work is one pass is
+    // build -> stage -> submit -> wait with nothing to overlap. The 27B's
+    // decode is exactly that (median 1 pass per graph_compute, ~430 graphs a
+    // token, 24 % of the token outside graph_compute), so every microsecond of
+    // host work is exposed twice over: the pass's own build/stage/submit, and
+    // the host-side splits and copies that run between two graphs.
+    //
+    // end_graph() closes the graph's last pass *without* draining it, so the
+    // host runs the next graph's splits (CPU ops included) while the device
+    // executes this one. `synchronize()` keeps its contract — the scheduler
+    // calls it exactly when it is about to touch a buffer on the host.
+    virtual int end_graph() { return synchronize(); }
+
+    // Does a pass that has been submitted but not yet drained still read or
+    // write any byte of [addr, addr + bytes)? A host-mediated access to that
+    // range must drain first (launcher_drain_for_range below); anything else
+    // may proceed while the pass is in flight.
+    virtual bool inflight_touches(uint64_t addr, uint64_t bytes) const {
+        (void) addr;
+        (void) bytes;
+        return false;
+    }
+
     // mock: dump recorded launches for debugging
     virtual void debug_dump() {}
 };
+
+// S20: the buffer vtable carries no backend pointer (set_tensor/get_tensor are
+// static methods over an opaque buffer context), so a host access to a device
+// or host-buft range asks the registry which launchers have work in flight.
+// Copies between splits are the one host operation that can race a deferred
+// pass; everything else the host does between graphs is CPU-only.
+//
+// Single-threaded by construction: launches, drains and the copies between them
+// all come from the calling thread (the ggml scheduler's), and the backend opens
+// one device per process.
+inline std::vector<launcher *> & launcher_registry() {
+    static std::vector<launcher *> registry;
+    return registry;
+}
+
+inline void launcher_register(launcher * l) {
+    if (l == nullptr) {
+        return;
+    }
+    auto & r = launcher_registry();
+    if (std::find(r.begin(), r.end(), l) == r.end()) {
+        r.push_back(l);
+    }
+}
+
+inline void launcher_unregister(launcher * l) {
+    auto & r = launcher_registry();
+    r.erase(std::remove(r.begin(), r.end(), l), r.end());
+}
+
+// Drain every registered launcher whose in-flight pass touches the range.
+// Returns the number of drains performed (0 = nothing was at risk).
+inline size_t launcher_drain_for_range(uint64_t addr, uint64_t bytes) {
+    size_t drained = 0;
+    for (launcher * l : launcher_registry()) {
+        if (l->inflight_touches(addr, bytes)) {
+            l->synchronize();
+            drained++;
+        }
+    }
+    return drained;
+}
 
 enum class launch_mode {
     MOCK,

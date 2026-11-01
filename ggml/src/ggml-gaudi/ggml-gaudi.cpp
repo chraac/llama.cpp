@@ -247,6 +247,8 @@ struct ggml_backend_gaudi_buffer_impl {
                               uint8_t               value,
                               size_t                offset,
                               size_t                size) {
+        // S20: a deferred pass may still be reading or writing this range
+        ggml::gaudi::launcher_drain_for_range((uint64_t) tensor->data + offset, size);
         if (from_buffer(buffer)->host) {
             memset((char *) tensor->data + offset, value, size);
         } else {
@@ -265,6 +267,9 @@ struct ggml_backend_gaudi_buffer_impl {
                            const void *          data,
                            size_t                offset,
                            size_t                size) {
+        // S20: the host is about to overwrite this range; a deferred pass that
+        // still touches it must finish first (see launcher_drain_for_range).
+        ggml::gaudi::launcher_drain_for_range((uint64_t) tensor->data + offset, size);
         if (from_buffer(buffer)->host) {
             memcpy((char *) tensor->data + offset, data, size);
         } else {
@@ -290,6 +295,9 @@ struct ggml_backend_gaudi_buffer_impl {
             GGML_LOG_INFO("ggml-gaudi: get_tensor: %s (%s) offset %zu size %zu\n", tensor->name,
                           ggml_op_name(tensor->op), offset, size);
         }
+        // S20: reading a range a deferred pass still writes would return stale
+        // or half-written bytes; drain it first.
+        ggml::gaudi::launcher_drain_for_range((uint64_t) tensor->data + offset, size);
         if (from_buffer(buffer)->host) {
             memcpy(data, (const char *) tensor->data + offset, size);
         } else {
@@ -299,6 +307,8 @@ struct ggml_backend_gaudi_buffer_impl {
 
     static void clear(ggml_backend_buffer_t buffer, uint8_t value) {
         ggml_backend_gaudi_buffer_impl * ctx = from_buffer(buffer);
+        // S20: the whole buffer is about to be rewritten on the host
+        ggml::gaudi::launcher_drain_for_range(ctx->base, buffer->size);
 
         if (ctx->host) {
             memset((void *) (uintptr_t) ctx->base, value, buffer->size);
@@ -656,7 +666,12 @@ struct ggml_backend_gaudi_context {
         }
 
         ctx->launcher->set_pipeline(false);
-        const bool ok = ctx->launcher->synchronize() == 0;
+        // S20: close the graph without retiring its last pass. The host then
+        // builds and runs the next graph's splits (the 27B's CPU-side delta
+        // tower included) while the device executes this one; the next flush
+        // waits for it before submitting, and any host copy that touches the
+        // in-flight pass drains it first (launcher_drain_for_range).
+        const bool ok = ctx->launcher->end_graph() == 0;
         GGML_GAUDI_PROF_SET(prof_graph, launched, -1, -1);
         GGML_GAUDI_PROF_PRINT();  // GGML_GAUDI_PERF_LOGGER per-graph table
         return ok ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;

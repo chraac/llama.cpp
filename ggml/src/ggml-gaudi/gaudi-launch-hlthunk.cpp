@@ -170,15 +170,30 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = getenv("GGML_GAUDI_BATCH_PIPE"); v != nullptr && v[0] != '\0') {
             batch_pipe_ = strcmp(v, "0") != 0;
         }
+        // S20: the graph boundary is not a barrier. graph_compute() ends with
+        // end_graph(), which closes the pass without draining it, so the host
+        // runs the next graph's splits while this one executes. =0 restores the
+        // drain-at-every-graph contract (the same-binary A/B).
+        cross_graph_ = true;
+        if (const char * v = getenv("GGML_GAUDI_CROSS_GRAPH"); v != nullptr && v[0] != '\0') {
+            cross_graph_ = strcmp(v, "0") != 0;
+        }
         if (batch_) {
             GGML_LOG_INFO("ggml-gaudi: batch: flush_each %d op_delay %u cycles\n",
                           (int) batch_flush_each_, batch_op_delay_);
         }
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher ready (copy qid %u, launch qid %u)\n", session_->copy_qid(),
                       session_->launch_qid());
+        launcher_register(this);
     }
 
     ~hlthunk_launcher() override {
+        launcher_unregister(this);
+        // S20: a deferred pass may still be executing out of SRAM/DRAM that the
+        // teardown below frees. Drain before the buffers go away.
+        if (batch_ready_) {
+            batch_wait_inflight();
+        }
         timing::get().dump("hlthunk launcher");
         if (session_ != nullptr) {
             session_->staging_free(stage_buf_);
@@ -899,6 +914,15 @@ class hlthunk_launcher final : public launcher {
                 const uint64_t lo = d.tensors[t].device_addr;
                 batch_writers_.push_back({ lo, lo + view_bytes(d.tensors[t]), batch_op });
             }
+            // S20: every operand this pass touches, so a host copy into or out
+            // of one of these ranges can tell that it has to drain the pass
+            // first (the graph boundary no longer does it for free).
+            for (uint32_t t = 0; t < t_end; t++) {
+                const uint64_t lo = d.tensors[t].device_addr;
+                if (lo != 0) {
+                    batch_ranges_.push_back({ lo, lo + view_bytes(d.tensors[t]) });
+                }
+            }
             batch_prev_parts_ = built;  // diagnostics only (see BATCH_TRACE)
             batch_prev_slots_ = slot_base;
             scratch_epoch_++;  // next op gets its own scratch slice
@@ -1016,6 +1040,35 @@ class hlthunk_launcher final : public launcher {
     // batch owns the SRAM image and defers submission to synchronize(), so the
     // S8 pipeline ring (which would overlap the batch area) stays off
     void set_pipeline(bool on) override { pipeline_ = on && !batch_; }
+
+    // S20: close the graph's last pass without retiring it. The next graph's
+    // ops then build into the arena while this pass executes; its own flush
+    // waits for it first (S18's deferred wait, now spanning the graph
+    // boundary). Any host access to a range the pass touches drains it first
+    // (inflight_touches / launcher_drain_for_range), so the deferral is only
+    // ever concurrent with host-side work that cannot see device memory.
+    int end_graph() override {
+        if (!batch_ || !cross_graph_) {
+            return synchronize();  // the synchronous contract
+        }
+        return batch_flush();
+    }
+
+    // Does a submitted-but-not-retired pass still read or write this range?
+    // The launcher records every operand range of the pass at submit time;
+    // copies between splits are the only host operation that can race it.
+    bool inflight_touches(uint64_t addr, uint64_t bytes) const override {
+        if (!cross_graph_ || batch_inflight_ == 0 || bytes == 0) {
+            return false;
+        }
+        const uint64_t hi = addr + bytes;
+        for (const auto & r : inflight_ranges_) {
+            if (r.lo < hi && addr < r.hi) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     bool batches() const override { return batch_; }
 
@@ -1850,6 +1903,8 @@ class hlthunk_launcher final : public launcher {
         }
 #endif
         batch_inflight_ = 0;
+        // S20: nothing is in flight any more, so no host copy can race it
+        inflight_ranges_.clear();
         return ok;
     }
 
@@ -1967,6 +2022,9 @@ class hlthunk_launcher final : public launcher {
             batch_pass_ops_    = (long) batch_ops_;
             batch_pass_chunks_ = (long) batch_chunks_.size();
             batch_pass_bytes_  = (long) (img_arena_ ? arena_used_ - arena_pass0_ : batch_sram_used_);
+            // S20: the ranges this pass still owns once it is submitted
+            inflight_ranges_.swap(batch_ranges_);
+            batch_ranges_.clear();
             if (!batch_pipe_) {
                 ok = batch_wait_inflight();
             }
@@ -2010,6 +2068,7 @@ class hlthunk_launcher final : public launcher {
         batch_op_recs_.clear();
         batch_writers_.clear();
         batch_waited_.clear();
+        batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
         batch_ring_pos_ = (batch_ring_pos_ + 1) % batch_ring;
         launches_++;
@@ -2176,6 +2235,18 @@ class hlthunk_launcher final : public launcher {
     uint32_t batch_region_      = 0;      // region the *next* pass will use
     uint64_t batch_inflight_    = 0;      // submitted, not yet waited compute CS
     uint64_t batch_pass_sram_   = 0;      // this pass's image base (region-selected)
+
+    // S20 — the graph boundary is not a barrier (see end_graph). The only new
+    // state a deferred pass needs is the set of byte ranges it still touches:
+    // a host copy into or out of one of them has to drain first, everything
+    // else the host does between graphs is CPU-only.
+    struct byte_range {
+        uint64_t lo, hi;
+    };
+    bool                            cross_graph_  = true;  // GGML_GAUDI_CROSS_GRAPH=0 -> drain every graph
+    std::vector<byte_range>         batch_ranges_;         // this pass's operand ranges
+    std::vector<byte_range>         inflight_ranges_;      // ... of the pass in flight
+    uint64_t                        drains_       = 0;     // host copies that had to drain (debug_dump)
     // profiler bookkeeping for a pass span that closes at the deferred wait
     double   batch_pass_t0_     = 0.0;
     long     batch_pass_ops_    = 0;
