@@ -237,10 +237,6 @@ class hlthunk_launcher final : public launcher {
                     hlthunk_memory_unmap(session_->fd(), one_va_);
                     hlthunk_device_memory_free(session_->fd(), one_handle_);
                 }
-                if (pub_dummy_va_ != 0) {
-                    hlthunk_memory_unmap(session_->fd(), pub_dummy_va_);
-                    hlthunk_device_memory_free(session_->fd(), pub_dummy_handle_);
-                }
             }
             for (auto & [bytes, s] : scratch_) {
                 (void) bytes;
@@ -826,10 +822,13 @@ class hlthunk_launcher final : public launcher {
                     pd.tensors[n_tensors] = tpc::make_tensor_1d(mail_va_, words, 4);
                     if (pub_behalf_) {
                         pd.tensors[n_tensors + 1] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);
-                        // base address 0 = "this chunk carries no publish"; the
-                        // prologue helper skips on it, so the first chunk on a
-                        // queue in a pass costs one compare
-                        pd.tensors[n_tensors + 2] = tpc::make_tensor_1d(0, 1, 4);
+                        // EMPTY record = "this chunk carries no publish"; the
+                        // prologue helper returns after one get_dim_size, which
+                        // is the same skip the per-op path takes. (Binding a
+                        // scratch address instead measured a 1.7 % decode LOSS:
+                        // 46 % of chunks carry nothing and each paid two
+                        // cache_flush()es.)
+                        pd.tensors[n_tensors + 2] = tpc::tensor_desc{};
                     } else {
                         pd.tensors[n_tensors + 1] = (batch_sync_kernel_ && dep_idx_va != 0)
                                                         ? tpc::make_tensor_1d(dep_idx_va, dep_idx_n, 4)
@@ -913,10 +912,14 @@ class hlthunk_launcher final : public launcher {
                     put(lay.at(tpc::program_layout::tid0_size), p.tid_size);
                     if (kernel_mail) {
                         if (pub_behalf_) {
-                            const uint64_t word_va = carry != 0 ? carry : pub_dummy_va_;
-                            put(lay.at(pub_off), (uint32_t) word_va);
-                            put(lay.at(pub_off + 4), (uint32_t) (word_va >> 32));
+                            // patch the whole 1-word descriptor only when this
+                            // chunk actually publishes; otherwise the empty
+                            // record from the template stands and the kernel
+                            // returns on get_dim_size
                             if (carry != 0) {
+                                const tpc::tensor_desc td = tpc::make_tensor_1d(carry, 1, 4);
+                                memcpy(dst + lay.at(tpc::program_layout::tensor_off(n_tensors + 2)),
+                                       &td, sizeof(td));
                                 behalf_chunks_++;
                             }
                         } else {
@@ -1270,12 +1273,6 @@ class hlthunk_launcher final : public launcher {
     uint64_t batch_mail_words_ = 0;     // its word count (ring x ops x slots, or flat x ops x slots)
     uint64_t one_va_          = 0;      // device word holding 1 (wait target)
     uint64_t one_handle_      = 0;
-    // h29: the word a chunk stores into when it carries no publish. tpc-clang
-    // refuses any comparison on a global pointer, so "nothing to publish" is a
-    // scratch address rather than a null one (the store is wasted work on the
-    // first chunk of each queue, ~12 per pass).
-    uint64_t pub_dummy_va_     = 0;
-    uint64_t pub_dummy_handle_ = 0;
     const loaded_kernel * wait_kernel_ = nullptr;
     const loaded_kernel * wait_idx_kernel_ = nullptr;  // merged per-queue waiter
     const loaded_kernel * wait_nop_kernel_ = nullptr;  // h28 probe A: a wait chunk that does not wait
@@ -1646,25 +1643,12 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: batch: target word init failed\n");
             return false;
         }
-        // h29: the publish-on-behalf scratch word (see pub_dummy_va_). Allocated
-        // for EVERY batch carrier: a wait chunk built by the signal carrier has
-        // no publish to carry, and binding it a zero base address made the
-        // kernel store to NULL (the card wedged with "Device or resource busy"
-        // on the first wait chunk).
-        if (batch_) {
-            pub_dummy_handle_ = hlthunk_device_memory_alloc(session_->fd(), 64, 0, true, false);
-            pub_dummy_va_     = pub_dummy_handle_ != 0
-                                    ? hlthunk_device_memory_map(session_->fd(), pub_dummy_handle_, 0)
-                                    : 0;
-            int32_t zero = 0;
-            if (pub_dummy_va_ == 0 || !session_->copy_h2d_direct(pub_dummy_va_, &zero, sizeof(zero))) {
-                if (pub_behalf_) {
-                    GGML_LOG_INFO("ggml-gaudi: batch: no scratch word for publish-on-behalf — "
-                                  "signal chunks\n");
-                    pub_behalf_ = false;
-                }
-            }
-        }
+        // h29 removed the scratch word this block used to allocate: "nothing to
+        // publish" is an EMPTY tensor record, not a dummy address. (A dummy
+        // address works — the first h29 build wedged only because the signal
+        // carrier left the record zero-based instead of empty — but it costs
+        // two cache_flush()es on every chunk that carries nothing, which
+        // measured a 1.7 % decode loss.)
         if (img_arena_) {
             // the arena *is* the staging buffer: CBs are written into its host
             // mirror and a pass uploads only the suffix appended since the last
@@ -2000,12 +1984,10 @@ class hlthunk_launcher final : public launcher {
         wd.tensors[0]  = tpc::make_tensor_1d(mail_va_, img_arena_ ? (uint32_t) batch_mail_words_ : words, 4);
         wd.tensors[1]  = widx.empty() ? tpc::tensor_desc{} : tpc::make_tensor_1d(idx_va, (uint32_t) widx.size(), 4);
         wd.tensors[2]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the pass sequence to reach
-        // h29: what this chunk publishes (the previous chunk on this queue); a
-        // chunk with nothing to publish stores into the scratch word instead
-        // (no null-address skip exists on this ISA — see sync_gaudi2.h). With
-        // no scratch word at all the descriptor stays empty, so the kernel skips.
-        const uint64_t pub_va = carry != 0 ? carry : pub_dummy_va_;
-        wd.tensors[3]  = pub_va != 0 ? tpc::make_tensor_1d(pub_va, 1, 4) : tpc::tensor_desc{};
+        // h29: what this chunk publishes (the previous chunk on this queue). An
+        // empty record = nothing to publish, which is the cheap skip (the same
+        // one the per-op path takes); a chunk that does carry pays the store.
+        wd.tensors[3]  = carry != 0 ? tpc::make_tensor_1d(carry, 1, 4) : tpc::tensor_desc{};
         wd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
         if (!img_arena_ && !next_so_slot(dcore, sslot)) {

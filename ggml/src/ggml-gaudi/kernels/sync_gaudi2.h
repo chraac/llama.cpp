@@ -63,9 +63,8 @@ static inline void sync_publish_behalf(tensor value_t, tensor word)
     }
     // NB the card's tpc-clang rejects any comparison on a global pointer
     // ("unsupported operation on global pointer"), so there is no null-address
-    // skip here: a chunk that carries no publish is bound to a scratch word the
-    // launcher owns (see pub_dummy_va_ in gaudi-launch-hlthunk.cpp), and the
-    // store below is harmless.
+    // skip here: a chunk that carries no publish is bound an EMPTY record
+    // (dims 0, the same one the per-op path binds) and returns above.
     __global__ void * addr = gen_addr((int5) {0, 0, 0, 0, 0}, word);
     cache_invalidate(SW_D);
     const int value = s_i32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, value_t));
