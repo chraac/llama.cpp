@@ -28,6 +28,8 @@
 #include "gaudi-hlthunk-shim.h"
 #include "ggml-impl.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 
@@ -122,6 +124,12 @@ uint64_t gaudi_host_map(int fd, const void * ptr, size_t size, const void * owne
     }
 
     reg[addr] = host_map_entry{ fd, addr, va, size, map_va, owner };
+    // h31: the -nkvo 1 decode speed depends on where this mapping lands (and on
+    // the host address, which argv/env size shifts). Trace both under OP_TRACE.
+    if (const char * t = getenv("GGML_GAUDI_OP_TRACE"); t != nullptr && t[0] != '\0') {
+        fprintf(stderr, "[gaudi-hostmap] host %p %zu B -> va 0x%llx (map 0x%llx) owner %p\n", ptr,
+                size, (unsigned long long) va, (unsigned long long) map_va, owner);
+    }
     return va;
 }
 
