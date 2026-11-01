@@ -1161,6 +1161,11 @@ class hlthunk_launcher final : public launcher {
     bool     batch_prevdep_   = true;    // conservative dep; GGML_GAUDI_BATCH_PREVDEP=0 to disable
     bool     batch_war_       = false;   // record inputs as writers too (on in batch)
     bool     batch_noorder_   = false;   // ceiling probe: no publish/wait chunks at all
+    // h28 probe: emit every ordering chunk exactly as shipped but point the
+    // wait at a word that already reads 0, so the chunk still costs a launch
+    // and its spin is gone. Separates the carrier's dispatch cost from the
+    // dependency serialization it imposes (NOORDER removes both).
+    bool     order_nospin_    = env_on("GGML_GAUDI_ORDER_NOSPIN");
     // S11 ordering carrier: the kernels themselves (kernels/sync_gaudi2.h) or,
     // with GGML_GAUDI_BATCH_SYNC=chunk, the signal/wait chunks. The two
     // interoperate — both use the same mailbox words — so a half-migrated pass
@@ -1780,7 +1785,9 @@ class hlthunk_launcher final : public launcher {
         tpc::desc wd   = {};
         wd.tensors[0]  = tpc::make_tensor_1d(mail_va_, img_arena_ ? (uint32_t) batch_mail_words_ : words, 4);
         wd.tensors[1]  = tpc::make_tensor_1d(idx_va, (uint32_t) widx.size(), 4);
-        wd.tensors[2]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the pass sequence to reach
+        // h28 NOSPIN: the zero twin of the sequence word makes the same chunk
+        // return at once -- dispatch cost without the dependency.
+        wd.tensors[2]  = tpc::make_tensor_1d(order_nospin_ ? one_va_ + 4 : batch_wait_va_, 1, 4);
         wd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
         if (!img_arena_ && !next_so_slot(dcore, sslot)) {
@@ -1812,7 +1819,7 @@ class hlthunk_launcher final : public launcher {
         }
         tpc::desc wd   = {};
         wd.tensors[0]  = tpc::make_tensor_1d(rec.slots, rec.parts, 4);
-        wd.tensors[1]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the pass sequence to reach
+        wd.tensors[1]  = tpc::make_tensor_1d(order_nospin_ ? one_va_ + 4 : batch_wait_va_, 1, 4);
         wd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
         if (!img_arena_ && !next_so_slot(dcore, sslot)) {
