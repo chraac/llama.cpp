@@ -191,6 +191,20 @@ class hlthunk_launcher final : public launcher {
         }
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher ready (copy qid %u, launch qid %u)\n", session_->copy_qid(),
                       session_->launch_qid());
+        // Device attestation, on stderr and unconditionally: a correctness gate
+        // must be able to prove the numbers came from the Gaudi2 and not from
+        // the mock's CPU path (which produces *identical* text — the h30 text
+        // gate would pass on a silent fallback). See GGML_GAUDI_REQUIRE_DEVICE.
+        {
+            const auto & hw    = session_->hw_ip();
+            std::string  name(reinterpret_cast<const char *>(hw.card_name), strnlen(
+                                 reinterpret_cast<const char *>(hw.card_name), GAUDI_HL_INFO_CARD_NAME_MAX_LEN));
+            fprintf(stderr,
+                    "[gaudi-device] hlthunk launcher: card \"%s\", device_id 0x%x, fd %d, %.1f GiB HBM, "
+                    "SRAM %u KiB, TPC mask 0x%llx\n",
+                    name.c_str(), hw.device_id, session_->fd(), (double) hw.dram_size / (1024.0 * 1024 * 1024),
+                    hw.sram_size / 1024, (unsigned long long) hw.tpc_enabled_mask_ext);
+        }
         launcher_register(this);
     }
 

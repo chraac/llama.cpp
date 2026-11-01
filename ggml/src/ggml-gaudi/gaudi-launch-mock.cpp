@@ -151,6 +151,11 @@ class mock_launcher : public launcher {
   public:
     explicit mock_launcher(int fd = -1) : compute_(gaudi_mock_env_compute()), fd_(fd) {
         GGML_LOG_INFO("gaudi-mock: launcher up (compute %s, fd %d)\n", compute_ ? "on" : "off", fd_);
+        // Device attestation: a correctness gate greps for the hlthunk line and
+        // fails on this one. The mock's CPU compute produces the *same text* as
+        // the device, so text equality alone cannot tell the two apart.
+        fprintf(stderr, "[gaudi-device] MOCK launcher: no Gaudi device — every op is CPU-computed "
+                        "(compute %s)\n", compute_ ? "on" : "off");
     }
 
     ~mock_launcher() override {
@@ -1332,6 +1337,16 @@ launcher * create_launcher(launch_mode mode, int fd) {
     if (m == launch_mode::HLTHUNK) {
         if (launcher * l = create_hlthunk_launcher(fd)) {
             return l;
+        }
+        // A verifier run must never silently measure the CPU: the mock computes
+        // the same numbers, so a fallback is invisible in the output. Opt-in
+        // hard failure instead of a warning.
+        if (getenv("GGML_GAUDI_REQUIRE_DEVICE") != nullptr &&
+            getenv("GGML_GAUDI_REQUIRE_DEVICE")[0] != '\0' &&
+            strcmp(getenv("GGML_GAUDI_REQUIRE_DEVICE"), "0") != 0) {
+            fprintf(stderr, "[gaudi-device] REQUIRE_DEVICE: no usable Gaudi device — refusing the CPU mock "
+                            "fallback (GGML_GAUDI_REQUIRE_DEVICE)\n");
+            exit(2);
         }
         GGML_LOG_WARN("gaudi-launch: hlthunk launcher unavailable — falling back to mock\n");
         return new mock_launcher(fd);
