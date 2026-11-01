@@ -616,6 +616,11 @@ struct ggml_backend_gaudi_context {
         // everything between two of them is host-side llama.cpp (scheduler,
         // CPU-side ops, copies between splits, sampler). GGML_GAUDI_PROFILE.
         GGML_GAUDI_PROF_SPAN(prof_graph, "graph", "gaudi", -1, -1, -1);
+        // D6: tensor pointers identify values only inside one graph (the
+        // llama.cpp build context and the graph allocator reuse tensor
+        // objects between tokens), so the cross-op quantized-activation cache
+        // is dropped here and nowhere else.
+        gaudi_quant_cache_reset();
         long                         launched = 0;
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: %d node(s)\n", cgraph->n_nodes);

@@ -114,6 +114,16 @@ class launcher {
         return 0;
     }
 
+    // D6: a scratch buffer that outlives one op, keyed by a caller-chosen slot
+    // tag instead of its size. The quantized activations of a layer are shared
+    // by several GEMVs (q/k/v, gate/up) and must survive from the quantizer
+    // until the last consumer, which scratch() cannot do: its buffers are
+    // reused by the next op's quantizer. The default keeps the plain contract.
+    virtual uint64_t scratch_slot(uint32_t slot, size_t bytes) {
+        (void) slot;
+        return scratch(bytes);
+    }
+
     // Pipeline mode (S8/S11-lite): when on, launch() submits without waiting
     // and synchronize() drains everything submitted so far. The backend's
     // graph_compute enables this per graph and synchronizes at the end, so a

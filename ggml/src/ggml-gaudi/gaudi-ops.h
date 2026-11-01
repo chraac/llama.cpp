@@ -39,6 +39,12 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, struct ggml_tensor * 
 void gaudi_gemv_repack_forget(const struct ggml_tensor * t);
 void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi);
 
+// D6: drop the cross-op quantized-activation cache. Must be called at
+// graph_compute entry — a tensor's *pointer* identifies its value only inside
+// one graph (the graph allocator and the llama.cpp context reuse tensor objects
+// across tokens), and the backend keys the cache on nothing else.
+void gaudi_quant_cache_reset();
+
 namespace ggml::gaudi {
 // create-or-get the N-fastest device copy of a GEMV weight (0 on failure)
 uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w);

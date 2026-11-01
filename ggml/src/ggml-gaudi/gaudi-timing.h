@@ -76,6 +76,11 @@ struct timing {
     bucket unmap_d2h;   // copy_d2h_direct: the host side of a readback
 
     size_t launches = 0;
+    // D6 census: activation quantizers issued, and GEMVs that reused a cached
+    // quantized activation instead. 112 -> 64 launches/token is the item's
+    // headline; a hit that is not followed by a launch is the whole saving.
+    size_t quant_launches = 0;
+    size_t quant_hits     = 0;
 
     // a bring-up rung sizes its tensors through the same session (hundreds of
     // MB of setup copies), so drop the setup counts before timing launches
@@ -104,6 +109,9 @@ struct timing {
         line("unmap_stg", unmap_stage, launches);
         line("unmap_cpy", unmap_copy, launches);
         line("unmap_d2h", unmap_d2h, launches);
+        // D6 census: quantizer launches, and the GEMVs that skipped one
+        fprintf(stderr, "[gaudi-timing] --- quantize: %zu launches, %zu hits ---\n", quant_launches,
+                quant_hits);
         fflush(stderr);
     }
 };

@@ -1186,6 +1186,23 @@ class hlthunk_launcher final : public launcher {
         const uint64_t key = per_op_scratch
                                  ? (((scratch_epoch_ % batch_scratch_slices) << 40) | bytes)
                                  : (uint64_t) bytes;
+        return scratch_keyed(key, bytes);
+    }
+
+    // D6: a buffer that survives the ops that share it. The tag sits above the
+    // per-op epochs (bits 40+), so a slot key can never collide with a plain
+    // size key or with a rotated per-op slice.
+    uint64_t scratch_slot(uint32_t slot, size_t bytes) override {
+        if (session_ == nullptr || bytes == 0) {
+            return 0;
+        }
+        return scratch_keyed(((uint64_t) slot << 40) | bytes, bytes);
+    }
+
+    uint64_t scratch_keyed(uint64_t key, size_t bytes) {
+        if (session_ == nullptr || bytes == 0) {
+            return 0;
+        }
         const auto it = scratch_.find(key);
         if (it != scratch_.end()) {
             return it->second.va;
@@ -1196,15 +1213,14 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: scratch: %zu B alloc/map failed\n", bytes);
             return 0;
         }
-        // keyed by `key`, not `bytes`: storing under the plain size made every
-        // epoch miss (key != bytes), so the knob allocated a fresh buffer per
-        // scratch call and leaked it — that is what produced the
-        // "alloc/map failed" the first experiment blamed on the CS.
+        // keyed, not by size: storing under the plain size made every epoch
+        // miss (key != bytes), so the knob allocated a fresh buffer per scratch
+        // call and leaked it — that is what produced the "alloc/map failed" the
+        // first experiment blamed on the CS.
         scratch_[key] = scratch_alloc{ handle, va };
-        if (per_op_scratch && env_on("GGML_GAUDI_BATCH_TRACE")) {
-            GGML_LOG_INFO("ggml-gaudi: scratch %zu B -> epoch %llu va 0x%llx\n", bytes,
-                          (unsigned long long) (scratch_epoch_ % batch_scratch_slices),
-                          (unsigned long long) va);
+        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+            GGML_LOG_INFO("ggml-gaudi: scratch %zu B -> key 0x%llx va 0x%llx\n", bytes,
+                          (unsigned long long) key, (unsigned long long) va);
         }
         return va;
     }

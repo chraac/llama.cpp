@@ -170,7 +170,19 @@ class mock_launcher : public launcher {
         if (fd_ < 0 || bytes == 0) {
             return 0;
         }
-        const auto it = scratch_.find(bytes);
+        return scratch_keyed((uint64_t) bytes, bytes);
+    }
+
+    // D6: same contract as the hlthunk launcher's slot buffer (see there).
+    uint64_t scratch_slot(uint32_t slot, size_t bytes) override {
+        if (fd_ < 0 || bytes == 0) {
+            return 0;
+        }
+        return scratch_keyed(((uint64_t) slot << 40) | bytes, bytes);
+    }
+
+    uint64_t scratch_keyed(uint64_t key, size_t bytes) {
+        const auto it = scratch_.find(key);
         if (it != scratch_.end()) {
             return it->second.va;
         }
@@ -180,7 +192,7 @@ class mock_launcher : public launcher {
             GGML_LOG_ERROR("gaudi-mock: scratch: %zu B alloc/map failed%c", bytes, 10);
             return 0;
         }
-        scratch_[bytes] = scratch_alloc{ handle, va };
+        scratch_[key] = scratch_alloc{ handle, va };
         return va;
     }
 
