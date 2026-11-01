@@ -206,11 +206,17 @@ class hlthunk_launcher final : public launcher {
                     (unsigned long long) defer_graphs_, (unsigned long long) drain_queries_,
                     (unsigned long long) drain_hits_);
             // h28 chunk census: op chunks are the remainder, so this is the
-            // direct measure of what a carrier redesign can remove
+            // direct measure of what a carrier redesign can remove.
+            // h29 adds the two halves of publish-on-behalf: `carried` counts
+            // chunks that published a predecessor's word (they cost nothing),
+            // and publish chunks are then only the per-queue tail signals.
             fprintf(stderr, "[gaudi-timing] --- chunks: %llu total, %llu publish, %llu wait, %llu op ---\n",
                     (unsigned long long) chunks_all_, (unsigned long long) pub_chunks_,
                     (unsigned long long) wait_chunks_,
                     (unsigned long long) (chunks_all_ - pub_chunks_ - wait_chunks_));
+            fprintf(stderr, "[gaudi-timing] --- publish-on-behalf: %d%s, %llu carried, %llu tail signals ---\n",
+                    (int) pub_behalf_, pub_op_ ? "+op" : " (wait chunks only)",
+                    (unsigned long long) behalf_chunks_, (unsigned long long) sig_tail_chunks_);
         }
         if (session_ != nullptr) {
             session_->staging_free(stage_buf_);
@@ -230,6 +236,10 @@ class hlthunk_launcher final : public launcher {
                 if (one_va_ != 0) {
                     hlthunk_memory_unmap(session_->fd(), one_va_);
                     hlthunk_device_memory_free(session_->fd(), one_handle_);
+                }
+                if (pub_dummy_va_ != 0) {
+                    hlthunk_memory_unmap(session_->fd(), pub_dummy_va_);
+                    hlthunk_device_memory_free(session_->fd(), pub_dummy_handle_);
                 }
             }
             for (auto & [bytes, s] : scratch_) {
@@ -622,7 +632,10 @@ class hlthunk_launcher final : public launcher {
         // makes the publish safe. (PUB=msg stays the measured-dead-end A/B.)
         const bool pub_chunk_forced = env_on("GGML_GAUDI_BATCH_PUB_CHUNK");  // old bisector knob
         const bool pub_kernel       = !batch_pub_signal_ && !pub_chunk_forced && !batch_noorder_;
-        if (batch_ && !batch_sync_kernel_ && !pub_kernel && !batch_noorder_) {
+        // h29 publish-on-behalf replaces this whole loop: a producer's word is
+        // carried by the next chunk on its own queue, so an op nobody consumes
+        // still costs nothing and a consumed one costs no chunk of its own.
+        if (batch_ && !batch_sync_kernel_ && !pub_kernel && !pub_behalf_ && !batch_noorder_) {
             for (uint32_t dep : deps) {
                 if (!batch_publish_op(dep)) {
                     return -1;
@@ -766,7 +779,14 @@ class hlthunk_launcher final : public launcher {
                             }
                             batch_waited_[qid].insert(dep);
                         }
-                        if (!widx.empty() && !batch_push_wait_idx(qid, dcore, widx)) {
+                        // h29: this chunk publishes whatever the last chunk on
+                        // this queue left pending, BEFORE it spins — a queue
+                        // that blocks here has already published its
+                        // predecessor, so publish-on-behalf can never form a
+                        // wait cycle.
+                        const uint64_t carry = pub_behalf_ ? pub_take(qid) : 0;
+                        if ((!widx.empty() || (pub_behalf_ && carry != 0)) &&
+                            !batch_push_wait_idx(qid, dcore, widx, carry)) {
                             return -1;
                         }
                     } else {
@@ -790,23 +810,32 @@ class hlthunk_launcher final : public launcher {
                 pd.k.tid[0][0]       = p0.tid_base;
                 pd.k.tid[0][1]       = p0.tid_size;
                 pd.so.addr           = p0.so_addr;
-                // in-kernel ordering tensors. Kernel mode gets all three (the
-                // kernel waits and publishes); the hybrid chunk mode binds
-                // only the publish word and leaves dep_idx EMPTY, so the
-                // kernel publishes but does not wait — waits are wait_idx
-                // chunks, the sound half.
+                // in-kernel ordering tensors. h29 publish-on-behalf binds all
+                // three: dep_idx carries the pass SEQUENCE to publish and word
+                // the previous chunk's completion word (patched per partition
+                // below). The retired in-kernel wait bound dep_idx to an index
+                // list; the in-epilogue publish bound word to the op's own word.
+                // The chunk carrier (GGML_GAUDI_BATCH_PUB=signal) binds none.
                 const bool kernel_mail =
                     batch_ && !batch_noorder_ &&
-                    (batch_sync_kernel_ || (!batch_pub_signal_ && !pub_chunk_forced));
+                    (pub_behalf_ || batch_sync_kernel_ || (!batch_pub_signal_ && !pub_chunk_forced));
                 if (kernel_mail) {
                     const uint64_t words = img_arena_ ? batch_mail_words_
                                                       : (uint64_t) batch_ring * batch_max_ops *
                                                             batch_max_slots;
-                    pd.tensors[n_tensors]     = tpc::make_tensor_1d(mail_va_, words, 4);
-                    pd.tensors[n_tensors + 1] = (batch_sync_kernel_ && dep_idx_va != 0)
-                                                    ? tpc::make_tensor_1d(dep_idx_va, dep_idx_n, 4)
-                                                    : tpc::tensor_desc{};
-                    pd.tensors[n_tensors + 2] = tpc::make_tensor_1d(slot_base, 1, 4);
+                    pd.tensors[n_tensors] = tpc::make_tensor_1d(mail_va_, words, 4);
+                    if (pub_behalf_) {
+                        pd.tensors[n_tensors + 1] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);
+                        // base address 0 = "this chunk carries no publish"; the
+                        // prologue helper skips on it, so the first chunk on a
+                        // queue in a pass costs one compare
+                        pd.tensors[n_tensors + 2] = tpc::make_tensor_1d(0, 1, 4);
+                    } else {
+                        pd.tensors[n_tensors + 1] = (batch_sync_kernel_ && dep_idx_va != 0)
+                                                        ? tpc::make_tensor_1d(dep_idx_va, dep_idx_n, 4)
+                                                        : tpc::tensor_desc{};
+                        pd.tensors[n_tensors + 2] = tpc::make_tensor_1d(slot_base, 1, 4);
+                    }
                 }
                 cb::builder prog;
                 prog.reserve(0x2000);
@@ -850,6 +879,11 @@ class hlthunk_launcher final : public launcher {
                 for (uint32_t i = 0; i < (uint32_t) part_list.size(); i++) {
                     const partition & p      = part_list[i];
                     const uint64_t    pub_va = slot_base + (uint64_t) i * sizeof(int32_t);
+                    // h29: what this op chunk publishes — the completion word of
+                    // the previous chunk on THIS partition's queue, 0 if none
+                    // (the first chunk on the queue in this pass). Taken before
+                    // the push so the per-queue order is the chunk order.
+                    const uint64_t carry = (pub_behalf_ && pub_op_) ? pub_take(p.qid) : 0;
                     uint8_t *         dst    = nullptr;
                     if (batch_) {
                         // build into scratch so the bytes can be hashed for the
@@ -878,8 +912,17 @@ class hlthunk_launcher final : public launcher {
                     put(lay.at(tpc::program_layout::tid0_base), p.tid_base);
                     put(lay.at(tpc::program_layout::tid0_size), p.tid_size);
                     if (kernel_mail) {
-                        put(lay.at(pub_off), (uint32_t) pub_va);
-                        put(lay.at(pub_off + 4), (uint32_t) (pub_va >> 32));
+                        if (pub_behalf_) {
+                            const uint64_t word_va = carry != 0 ? carry : pub_dummy_va_;
+                            put(lay.at(pub_off), (uint32_t) word_va);
+                            put(lay.at(pub_off + 4), (uint32_t) (word_va >> 32));
+                            if (carry != 0) {
+                                behalf_chunks_++;
+                            }
+                        } else {
+                            put(lay.at(pub_off), (uint32_t) pub_va);
+                            put(lay.at(pub_off + 4), (uint32_t) (pub_va >> 32));
+                        }
                     }
                     if (msg_pub_off != 0) {
                         put(msg_pub_off, (uint32_t) pub_va);
@@ -891,14 +934,22 @@ class hlthunk_launcher final : public launcher {
                             pkey = arena_mix(pkey, p.so_addr);
                             pkey = arena_mix(pkey, p.tid_base);
                             pkey = arena_mix(pkey, p.tid_size);
-                            pkey = arena_mix(pkey, pub_va);
+                            // the CB embeds what it publishes (the carry), not
+                            // its own word — fold the bytes that are in it
+                            pkey = arena_mix(pkey, pub_behalf_ ? carry : pub_va);
                         }
                         if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
                             return -1;
                         }
                     }
-                    // its publish word is pushed later, when (and only if) an
-                    // op in this pass turns out to wait on it
+                    // h29: this partition's own word is now pending on its
+                    // queue; the next chunk pushed there publishes it (or the
+                    // pass's tail signal chunk does).
+                    if (pub_behalf_ && pub_op_) {
+                        pub_put(p.qid, pub_va);
+                    }
+                    // (chunk carrier: the publish word is pushed later, when and
+                    // only if an op in this pass turns out to wait on it)
                     cur_qids.push_back(p.qid);
                     built++;
                 }
@@ -1170,6 +1221,24 @@ class hlthunk_launcher final : public launcher {
     uint32_t batch_max_cb_    = 0;       // largest chunk CB pushed in this pass
     bool     batch_pub_tpc_    = true;   // publish from a TPC (chunk or kernel epilogue)
     bool     batch_pub_signal_ = true;   // per-partition signal chunks; PUB=kernel (in-epilogue) is FALSIFIED — see the knob comment
+    // h29 publish-on-behalf: the previous chunk on a producer's queue publishes
+    // its completion word in its PROLOGUE, and a real `signal` chunk is only
+    // emitted for the last chunk on each queue in a pass. Same ordering
+    // guarantee as the signal chunk (a TPC runs its queue's chunks in order, so
+    // a kernel boundary separates the producer's stores from the word), with
+    // one chunk instead of one chunk per producer PARTITION — the h28 census
+    // has publish chunks at ~35 % of every chunk the model pushes.
+    // GGML_GAUDI_BATCH_PUB=signal restores the per-partition signal chunks.
+    bool     pub_behalf_       = true;
+    // the op-kernel half of the above. =0 keeps the wait-chunk carrier only
+    // (a publish falls back to a signal chunk when the next chunk on the queue
+    // is an op chunk), so one binary can price the two halves separately.
+    bool     pub_op_           = true;
+    // per queue: the completion word of the last chunk pushed on it that no
+    // later chunk has published yet. 0 = nothing pending.
+    std::map<uint32_t, uint64_t> batch_pub_pending_;
+    uint64_t behalf_chunks_    = 0;      // census: chunks that carried a publish
+    uint64_t sig_tail_chunks_  = 0;      // census: tail signal chunks (pub_chunks_ counts them too)
     bool     batch_prevdep_   = true;    // conservative dep; GGML_GAUDI_BATCH_PREVDEP=0 to disable
     bool     batch_war_       = false;   // record inputs as writers too (on in batch)
     bool     batch_noorder_   = false;   // ceiling probe: no publish/wait chunks at all
@@ -1201,6 +1270,12 @@ class hlthunk_launcher final : public launcher {
     uint64_t batch_mail_words_ = 0;     // its word count (ring x ops x slots, or flat x ops x slots)
     uint64_t one_va_          = 0;      // device word holding 1 (wait target)
     uint64_t one_handle_      = 0;
+    // h29: the word a chunk stores into when it carries no publish. tpc-clang
+    // refuses any comparison on a global pointer, so "nothing to publish" is a
+    // scratch address rather than a null one (the store is wasted work on the
+    // first chunk of each queue, ~12 per pass).
+    uint64_t pub_dummy_va_     = 0;
+    uint64_t pub_dummy_handle_ = 0;
     const loaded_kernel * wait_kernel_ = nullptr;
     const loaded_kernel * wait_idx_kernel_ = nullptr;  // merged per-queue waiter
     const loaded_kernel * wait_nop_kernel_ = nullptr;  // h28 probe A: a wait chunk that does not wait
@@ -1461,11 +1536,37 @@ class hlthunk_launcher final : public launcher {
         // is what makes the publish safe. Both halves of the in-kernel
         // carrier are therefore unsound, each for its own reason.
         if (const char * v = getenv("GGML_GAUDI_BATCH_PUB"); v != nullptr && v[0] != '\0') {
+            // h29: "behalf" (the default, see below) or "signal" for the old
+            // per-partition signal chunks; "msg"/"kernel" are the falsified A/Bs.
             if (strcmp(v, "msg") == 0) {
                 batch_pub_tpc_    = false;
                 batch_pub_signal_ = true;
+                pub_behalf_       = false;
             } else if (strcmp(v, "kernel") == 0) {
                 batch_pub_signal_ = false;
+                pub_behalf_       = false;
+            } else if (strcmp(v, "signal") == 0) {
+                pub_behalf_       = false;
+            }
+        }
+        if (batch_ && !batch_noorder_ && pub_behalf_) {
+            // the op-kernel half of the carrier; =0 leaves only the wait chunks
+            if (const char * v = getenv("GGML_GAUDI_PUB_OP"); v != nullptr && v[0] != '\0') {
+                pub_op_ = strcmp(v, "0") != 0;
+            }
+            // the carrier needs the merged wait chunk (it is what a publish can
+            // ride when no op chunk follows on the queue), and it replaces the
+            // retired in-kernel pair, so the two are exclusive
+            if (wait_idx_kernel_ == nullptr) {
+                GGML_LOG_INFO("ggml-gaudi: batch: no wait_idx kernel, keeping signal-chunk publishes\n");
+                pub_behalf_ = false;
+            }
+            if (batch_sync_kernel_ || !batch_pub_signal_) {
+                GGML_LOG_INFO("ggml-gaudi: batch: publish-on-behalf replaces the %s carrier\n",
+                              batch_sync_kernel_ ? "in-kernel" : "in-epilogue");
+                batch_sync_kernel_ = false;
+                batch_pub_signal_  = true;
+                batch_pub_tpc_     = true;
             }
         }
         if (batch_pub_tpc_) {
@@ -1544,6 +1645,19 @@ class hlthunk_launcher final : public launcher {
         if (one_va_ != 0 && !session_->copy_h2d_direct(one_va_, &one, sizeof(one))) {
             GGML_LOG_ERROR("ggml-gaudi: batch: target word init failed\n");
             return false;
+        }
+        // h29: the publish-on-behalf scratch word (see pub_dummy_va_).
+        if (pub_behalf_) {
+            pub_dummy_handle_ = hlthunk_device_memory_alloc(session_->fd(), 64, 0, true, false);
+            pub_dummy_va_     = pub_dummy_handle_ != 0
+                                    ? hlthunk_device_memory_map(session_->fd(), pub_dummy_handle_, 0)
+                                    : 0;
+            int32_t zero = 0;
+            if (pub_dummy_va_ == 0 || !session_->copy_h2d_direct(pub_dummy_va_, &zero, sizeof(zero))) {
+                GGML_LOG_INFO("ggml-gaudi: batch: no scratch word for publish-on-behalf — "
+                              "signal chunks\n");
+                pub_behalf_ = false;
+            }
         }
         if (img_arena_) {
             // the arena *is* the staging buffer: CBs are written into its host
@@ -1751,6 +1865,7 @@ class hlthunk_launcher final : public launcher {
     // push one op's signal chunks, once. Called from the first consumer's
     // launch, i.e. an op that nothing in the pass reads never publishes — the
     // per-partition chunk and kernel launch is the whole per-op batch cost.
+    // (h29: unused when publish-on-behalf is on — the carries replace it.)
     bool batch_publish_op(uint32_t op) {
         if (op >= batch_op_recs_.size() || !batch_pub_tpc_) {
             return true;
@@ -1813,25 +1928,76 @@ class hlthunk_launcher final : public launcher {
         return pushed;
     }
 
+    // ---- h29 publish-on-behalf bookkeeping -------------------------------
+    //
+    // One entry per queue: the completion word of the last chunk pushed on it
+    // that no later chunk has published yet. Every chunk that is pushed while a
+    // word is pending takes it as its `carry` and publishes it in its prologue;
+    // op chunks then leave their own word pending. Whatever is still pending
+    // when the pass is closed becomes one real `signal` chunk per queue — the
+    // only publish chunks the pass pays for.
+    uint64_t pub_take(uint32_t qid) {
+        const auto it = batch_pub_pending_.find(qid);
+        if (it == batch_pub_pending_.end()) {
+            return 0;
+        }
+        const uint64_t w = it->second;
+        it->second = 0;
+        return w;
+    }
+    void pub_put(uint32_t qid, uint64_t word) {
+        batch_pub_pending_[qid] = word;
+    }
+
+    // Close the pass's publish bookkeeping: at most one signal chunk per queue
+    // that still owns an unpublished word. Must run before the staging upload so
+    // the CBs land in the same pass image.
+    bool batch_publish_tails() {
+        if (!pub_behalf_) {
+            return true;
+        }
+        for (const auto & kv : batch_pub_pending_) {
+            if (kv.second == 0) {
+                continue;
+            }
+            if (!batch_push_publish(kv.first, gaudi2_qid_dcore(kv.first), kv.second)) {
+                return false;
+            }
+            sig_tail_chunks_++;
+        }
+        batch_pub_pending_.clear();
+        return true;
+    }
+
     // the merged consumer-side ordering chunk: one launch spinning on the
     // indexed words of every dep this queue still needs (kernels/wait_idx).
-    bool batch_push_wait_idx(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & widx) {
+    // `carry` (h29) is the completion word of the previous chunk on this queue;
+    // the kernel publishes it before it spins. 0 = nothing to publish.
+    bool batch_push_wait_idx(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & widx,
+                            uint64_t carry = 0) {
         // h28 probe A swaps only the kernel; the index list, the target word
         // and the chunk shape stay exactly as shipped, so the difference
         // between the two arms is the dependency and nothing else.
         const loaded_kernel * wk = order_nospin_ ? wait_nop_kernel_ : wait_idx_kernel_;
-        if (wk == nullptr || widx.empty()) {
+        if (wk == nullptr || (widx.empty() && carry == 0)) {
             return true;
         }
-        const uint64_t idx_va = batch_push_data(widx.data(), widx.size() * sizeof(uint32_t));
-        if (idx_va == 0) {
+        // an empty index list is legal: the chunk exists only to publish (the
+        // case where nothing downstream needs a wait on this queue)
+        const uint64_t idx_va = widx.empty() ? 0
+                                             : batch_push_data(widx.data(), widx.size() * sizeof(uint32_t));
+        if (!widx.empty() && idx_va == 0) {
             return false;
         }
         const uint64_t words = (uint64_t) batch_ring * batch_max_ops * batch_max_slots;
         tpc::desc wd   = {};
         wd.tensors[0]  = tpc::make_tensor_1d(mail_va_, img_arena_ ? (uint32_t) batch_mail_words_ : words, 4);
-        wd.tensors[1]  = tpc::make_tensor_1d(idx_va, (uint32_t) widx.size(), 4);
+        wd.tensors[1]  = widx.empty() ? tpc::tensor_desc{} : tpc::make_tensor_1d(idx_va, (uint32_t) widx.size(), 4);
         wd.tensors[2]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the pass sequence to reach
+        // h29: what this chunk publishes (the previous chunk on this queue); a
+        // chunk with nothing to publish stores into the scratch word instead
+        // (no null-address skip exists on this ISA — see sync_gaudi2.h)
+        wd.tensors[3]  = tpc::make_tensor_1d(carry != 0 ? carry : pub_dummy_va_, 1, 4);
         wd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
         if (!img_arena_ && !next_so_slot(dcore, sslot)) {
@@ -1846,14 +2012,18 @@ class hlthunk_launcher final : public launcher {
         tpc::build_program(b, wd, wait_idx_kernel_->device_addr, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
-            GGML_LOG_INFO("ggml-gaudi: %s chunk qid %u words %u (idx at 0x%llx)\n",
+            GGML_LOG_INFO("ggml-gaudi: %s chunk qid %u words %u (idx at 0x%llx) publishes 0x%llx\n",
                           order_nospin_ ? "wait_nop" : "wait_idx",
-                          qid, (uint32_t) widx.size(), (unsigned long long) idx_va);
+                          qid, (uint32_t) widx.size(), (unsigned long long) idx_va,
+                          (unsigned long long) carry);
         }
         b.align_to(64);
         const bool pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
         if (pushed) {
             wait_chunks_++;
+            if (carry != 0) {
+                behalf_chunks_++;
+            }
         }
         return pushed;
     }
@@ -1980,6 +2150,12 @@ class hlthunk_launcher final : public launcher {
     int batch_flush() {
         if (batch_chunks_.empty()) {
             return 0;
+        }
+        // h29: the pass is closed, so nothing else will carry a pending word —
+        // one signal chunk per queue that still owns one. Before the staging
+        // upload below, so its CB joins this pass's image.
+        if (!batch_publish_tails()) {
+            return -1;
         }
         // S13 probe: hash the staged pass image so the same pass in two
         // consecutive tokens can be compared byte for byte. The whole S13
@@ -2135,6 +2311,7 @@ class hlthunk_launcher final : public launcher {
         batch_op_recs_.clear();
         batch_writers_.clear();
         batch_waited_.clear();
+        batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
         batch_ring_pos_ = (batch_ring_pos_ + 1) % batch_ring;

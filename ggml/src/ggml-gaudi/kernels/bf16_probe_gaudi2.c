@@ -37,7 +37,7 @@ void main(tensor a, tensor b, tensor c, tensor kv,
           tensor o_prod, tensor o_acc, tensor o_rnd, tensor o_rnd2, tensor o_kv,
           tensor mailbox, tensor dep_idx, tensor word)
 {
-    sync_wait(mailbox, dep_idx);  // S11: deps ready
+    sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
 
     const int5 z = {0, 0, 0, 0, 0};
 
@@ -84,5 +84,4 @@ void main(tensor a, tensor b, tensor c, tensor kv,
     v_f32_st_tnsr((int5) { 0, 0, 0, 0, 0}, o_kv, kvf.v1);
     v_f32_st_tnsr((int5) {64, 0, 0, 0, 0}, o_kv, kvf.v2);
 
-    sync_publish(word);  // S11: announce this partition
 }

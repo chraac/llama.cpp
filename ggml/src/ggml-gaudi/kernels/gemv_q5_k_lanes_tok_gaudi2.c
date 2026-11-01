@@ -98,7 +98,7 @@
 void main(tensor x_q, tensor x_d, tensor x_s, tensor w_q, tensor w_d, tensor w_m, tensor output,
           tensor mailbox, tensor dep_idx, tensor word)
 {
-    sync_wait(mailbox, dep_idx);  // S11: deps ready
+    sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
 
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
@@ -237,5 +237,4 @@ void main(tensor x_q, tensor x_d, tensor x_s, tensor w_q, tensor w_d, tensor w_m
         }
     }
 
-    sync_publish(word);  // S11: announce this partition
 }

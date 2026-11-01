@@ -29,7 +29,7 @@
 
 void main(tensor in, tensor out, tensor mailbox, tensor dep_idx, tensor word)
 {
-    sync_wait(mailbox, dep_idx);  // S11: deps ready
+    sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
 
     const int5 z = {0, 0, 0, 0, 0};
 
@@ -41,5 +41,4 @@ void main(tensor in, tensor out, tensor mailbox, tensor dep_idx, tensor word)
 
     v_i8_st_tnsr(z, out, v);
 
-    sync_publish(word);  // S11: announce this partition
 }

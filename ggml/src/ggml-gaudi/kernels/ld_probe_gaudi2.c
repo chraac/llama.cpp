@@ -36,7 +36,7 @@
 void main(tensor x, tensor o32, tensor o16, tensor o8, tensor o32c,
           tensor mailbox, tensor dep_idx, tensor word)
 {
-    sync_wait(mailbox, dep_idx);  // S11: deps ready
+    sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
 
     const int5 z  = {0, 0, 0, 0, 0};
     const int5 p8 = {8, 0, 0, 0, 0};
@@ -49,5 +49,4 @@ void main(tensor x, tensor o32, tensor o16, tensor o8, tensor o32c,
     v_i8_st_tnsr(z, o8,  v_i8_ld_g(gen_addr(p8, x)));
     v_i8_st_tnsr(z, o32c, (char256) w32);
 
-    sync_publish(word);  // S11: announce this partition
 }

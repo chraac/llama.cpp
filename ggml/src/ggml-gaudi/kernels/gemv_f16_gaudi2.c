@@ -25,7 +25,7 @@
 
 void main(tensor activation, tensor weight, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
-    sync_wait(mailbox, dep_idx);  // S11: deps ready
+    sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
 
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
@@ -51,5 +51,4 @@ void main(tensor activation, tensor weight, tensor output, tensor mailbox, tenso
         v_f32_st_tnsr_partial(oc, output, v_f32_reduce_add(accumulator), 0, 0);
     }
 
-    sync_publish(word);  // S11: announce this partition
 }

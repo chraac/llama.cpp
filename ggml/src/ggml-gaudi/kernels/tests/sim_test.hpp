@@ -249,13 +249,14 @@ class SimHarness {
     unsigned int run(std::vector<tpc_tests::TensorDesc2> &            descriptors,
                      tpc_tests::IndexSpaceMappingTest_t               mode =
                          tpc_tests::e_accessPatternDefaultMode) {
-        // Every kernel takes the three S11 ordering tensors last (mailbox,
+        // Every kernel takes the three S11/h29 ordering tensors last (mailbox,
         // dep_idx, word). Bind them here so the individual cases stay unaware:
-        // dep_idx[0] = 0 reads as "nothing to wait for", and `word` is a real
-        // 1-element buffer that the publisher must set — asserted below, which
-        // makes every sim case a gate for the in-kernel publish.
+        // h29 turned dep_idx into the publish VALUE (the pass sequence) and
+        // `word` into the previous chunk's completion word, so the kernel
+        // copies 1 into `word` — asserted below, which makes every sim case a
+        // gate for publish-on-behalf.
         sim_mailbox_.i32()[0] = 0;
-        sim_dep_.i32()[0]     = 0;
+        sim_dep_.i32()[0]     = 1;  // the pass sequence to publish
         sim_word_.i32()[0]    = 0;
         const uint32_t saved_out = in_defs.outputTensorNr;
         load_tensor(&in_defs.outputTensors[in_defs.outputTensorNr++], sim_mailbox_);

@@ -15,12 +15,11 @@
 
 void main(tensor x, tensor dir, tensor out, tensor mailbox, tensor dep_idx, tensor word)
 {
-    sync_wait(mailbox, dep_idx);  // S11: deps ready
+    sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
     const float64  a = v_f32_ld_tnsr_b((int5) {0, 0, 0, 0, 0}, x);
     const uchar256 d = v_u8_ld_tnsr_b((int5) {0, 0, 0, 0, 0}, dir);
     const float64  r = v_f32_shuffle_b(a, d, 0, (float64) 0);
 
     v_f32_st_tnsr((int5) {0, 0, 0, 0, 0}, out, r);
 
-    sync_publish(word);  // S11: announce this partition
 }

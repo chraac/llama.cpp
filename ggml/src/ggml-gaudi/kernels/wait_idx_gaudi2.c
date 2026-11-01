@@ -16,6 +16,14 @@
 //                      wait). Read once, after an invalidate: the value changes
 //                      every pass, and this TPC's data cache may still hold the
 //                      previous pass's copy of that word.
+//   pub_word: {1} i32  h29 publish-on-behalf: the completion word of the
+//                      PREVIOUS chunk on this queue. This kernel runs only
+//                      after that chunk retired (its queue is FIFO), so the
+//                      store below is the same guarantee a `signal` chunk
+//                      bought — and it is done BEFORE the spin, so a queue that
+//                      blocks here has already published its predecessor.
+//                      Base address 0 (or dims 0) = nothing to publish, which
+//                      is the first chunk on a queue in a pass.
 //
 // Same contract and same card-proven poll idiom as wait_so (a bare ld_g
 // serves stale values forever, so cache_invalidate(SW_D) before every poll is
@@ -27,10 +35,23 @@
 // such chunk per queue: a producer partition on this very queue is already
 // ordered (a TPC runs its queue's chunks one at a time), and a word that has
 // reached the pass's sequence stays there (nothing re-zeroes the array).
-void main(tensor mailbox, tensor idx, tensor target_t)
+void main(tensor mailbox, tensor idx, tensor target_t, tensor pub_word)
 {
     cache_invalidate(SW_D);
     const int target = s_i32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, target_t));
+
+    // h29: publish the chunk that just retired on this queue (sync_gaudi2.h
+    // explains why a kernel boundary is enough and the epilogue form is not).
+    // A chunk with nothing to publish is bound to the launcher's scratch word
+    // (tpc-clang rejects a global-pointer null check).
+    if (get_dim_size(pub_word, 0) != 0)
+    {
+        __global__ void * pub_addr = gen_addr((int5) {0, 0, 0, 0, 0}, pub_word);
+        cache_flush();
+        s_i32_st_g(pub_addr, target);
+        cache_flush();
+    }
+
     const int n      = get_dim_size(idx, 0);
 
     for (int i = 0; i < n; ++i)
