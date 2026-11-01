@@ -1323,6 +1323,27 @@ class mock_launcher : public launcher {
 
 }  // namespace
 
+namespace {
+
+// GGML_GAUDI_REQUIRE_DEVICE=1: refuse to run on the CPU mock. Skipped when the
+// CI stub is named explicitly (GGML_GAUDI_FAKE), which is how a correctness
+// gate's reference arms compute on purpose.
+void require_device_or_die(const char * why) {
+    const char * v = getenv("GGML_GAUDI_REQUIRE_DEVICE");
+    if (v == nullptr || v[0] == '\0' || strcmp(v, "0") == 0) {
+        return;
+    }
+    const char * fake = getenv("GGML_GAUDI_FAKE");
+    if (fake != nullptr && fake[0] != '\0') {
+        return;
+    }
+    fprintf(stderr, "[gaudi-device] REQUIRE_DEVICE: %s — refusing the CPU mock "
+                    "(GGML_GAUDI_REQUIRE_DEVICE=1)\n", why);
+    exit(2);
+}
+
+}  // namespace
+
 launcher * create_launcher(launch_mode mode, int fd) {
     // $GGML_GAUDI_LAUNCH dispatch (design-notes §8)
     launch_mode m = mode;
@@ -1338,18 +1359,7 @@ launcher * create_launcher(launch_mode mode, int fd) {
         if (launcher * l = create_hlthunk_launcher(fd)) {
             return l;
         }
-        // A verifier run must never silently measure the CPU: the mock computes
-        // the same numbers, so a fallback is invisible in the output. Opt-in
-        // hard failure instead of a warning.
-        if (getenv("GGML_GAUDI_REQUIRE_DEVICE") != nullptr &&
-            getenv("GGML_GAUDI_REQUIRE_DEVICE")[0] != '\0' &&
-            strcmp(getenv("GGML_GAUDI_REQUIRE_DEVICE"), "0") != 0) {
-            fprintf(stderr, "[gaudi-device] REQUIRE_DEVICE: no usable Gaudi device — refusing the CPU mock "
-                            "fallback (GGML_GAUDI_REQUIRE_DEVICE)\n");
-            exit(2);
-        }
         GGML_LOG_WARN("gaudi-launch: hlthunk launcher unavailable — falling back to mock\n");
-        return new mock_launcher(fd);
     }
 #else
     if (m == launch_mode::HLTHUNK) {
@@ -1357,6 +1367,12 @@ launcher * create_launcher(launch_mode mode, int fd) {
     }
 #endif
 
+    // A verifier run must never silently measure the CPU: the mock computes the
+    // same numbers as the device, so a fallback is invisible in every output
+    // (text, hashes, timings). The check covers EVERY route to the mock — an
+    // explicit `GGML_GAUDI_LAUNCH=auto` with no device is the easy way here by
+    // accident. The CI stub is the one deliberate exception (GGML_GAUDI_FAKE).
+    require_device_or_die("no usable Gaudi device");
     return new mock_launcher(fd);
 }
 
