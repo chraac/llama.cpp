@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
 // Debug knobs arrive through docker compose, which forwards unset variables as
 // EMPTY STRINGS — a presence check is not an "is enabled" check. Every
@@ -92,7 +93,10 @@ struct repack_arena {
     uint64_t                  used = 0;  // bytes used in the last chunk
 };
 
-std::map<const ggml_tensor *, repack_entry> g_repack;
+// Keyed by the tensor pointer, which is an identity hash — one probe instead of
+// a log(n) pointer chase on every dispatch. Ordering is never used (find /
+// insert / erase only; the drop-range sweep is order-independent).
+std::unordered_map<const ggml_tensor *, repack_entry> g_repack;
 std::map<int, repack_arena>                 g_arenas;  // keyed by fd
 std::mutex                                  g_repack_mu;
 
