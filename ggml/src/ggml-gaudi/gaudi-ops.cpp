@@ -1336,8 +1336,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     }
     if (env_on("GGML_GAUDI_OP_TRACE")) {
         const int fdt = l.device_fd();
-        fprintf(stderr, "[gaudi-op] %s dst %p va 0x%llx ne %lld %lld src0 0x%llx src1 0x%llx\n",
-                ggml_op_name(dst->op), (void *) dst, (unsigned long long) gaudi_tensor_addr(dst, fdt),
+        fprintf(stderr, "[gaudi-op] %s %s dst %p va 0x%llx ne %lld %lld src0 0x%llx src1 0x%llx\n",
+                ggml_op_name(dst->op), dst->name, (void *) dst,
+                (unsigned long long) gaudi_tensor_addr(dst, fdt),
                 (long long) dst->ne[0], (long long) dst->ne[1],
                 dst->src[0] != nullptr ? (unsigned long long) gaudi_tensor_addr(dst->src[0], fdt) : 0ull,
                 dst->src[1] != nullptr ? (unsigned long long) gaudi_tensor_addr(dst->src[1], fdt) : 0ull);
@@ -2270,6 +2271,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // and the >= 4-column token tile have their own kernels.
                     const bool d4_ok =
                         d4_on() && !q4 && !mx && !q6k && !affine && !iqx && !use_splitk && !q8_tok;
+                    if (d4_on() && env_on("GGML_GAUDI_OP_TRACE") && strstr(dst->name, "ffn") != nullptr) {
+                        fprintf(stderr, "[gaudi-d4] cand %s ok %d pairs %d held %d\n", dst->name, (int) d4_ok,
+                                (int) d4_pairs(dst), (int) d4_state.armed);
+                    }
                     if (d4_ok && d4_pairs(dst)) {
                         const bool fused = d4_launch_fused(l, dst, x_q, x_d, w_q, w_d, k, n_tok, nb, n_pad, nrb);
                         d4_state.armed = false;
