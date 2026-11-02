@@ -1,0 +1,3 @@
+# Golden byte vectors (test-gaudi-cb) are compared byte-for-byte against the
+# emitted command buffers; a CRLF checkout must not change them.
+ggml/src/ggml-gaudi/tests/cb_golden/** -text

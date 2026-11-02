@@ -38,6 +38,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -171,6 +172,15 @@ std::string to_hex(const std::vector<uint8_t> & bytes) {
     return os.str();
 }
 
+// A Windows checkout can hand the vectors back with CRLF even though the
+// emitter only ever writes LF (see .gitattributes: cb_golden is -text). The
+// comparison is byte-for-byte, so normalize before comparing rather than
+// making the gate depend on every developer's autocrlf setting.
+std::string strip_cr(std::string s) {
+    s.erase(std::remove(s.begin(), s.end(), ''), s.end());
+    return s;
+}
+
 std::string to_meta(const builder & b) {
     std::ostringstream os;
     os << "# packets: " << (b.bytes().size() / 8) << ", patches: " << b.patches().size() << "\n";
@@ -211,9 +221,9 @@ TEST_P(GoldenCbTest, BytesMatchGoldenVector) {
     std::stringstream meta_ss;
     meta_ss << meta.rdbuf();
 
-    EXPECT_EQ(hex_ss.str(), to_hex(b.bytes()))
+    EXPECT_EQ(strip_cr(hex_ss.str()), to_hex(b.bytes()))
         << CASE_NAMES[idx] << ": golden bytes diverged — if intentional, regenerate and commit";
-    EXPECT_EQ(meta_ss.str(), to_meta(b)) << CASE_NAMES[idx] << ": patch table diverged";
+    EXPECT_EQ(strip_cr(meta_ss.str()), to_meta(b)) << CASE_NAMES[idx] << ": patch table diverged";
 }
 
 INSTANTIATE_TEST_SUITE_P(CbGoldenCases, GoldenCbTest, ::testing::Range<size_t>(0, 7));
