@@ -79,7 +79,6 @@
 // spills that the two compile flags had already removed).
 #define GDN_TOKEN(SRC, T)                                                                    \
     {                                                                                        \
-        cache_invalidate(SW_D);                                                              \
         const float64 eg = v_exp_f32(gt);                                                    \
         const float64 kq = v_f32_reduce_add(v_f32_mac_b(                                     \
             v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  kh, T, 0, 0}, k), sk),                   \
@@ -118,11 +117,14 @@
             v_f32_st_tnsr_partial((int5) {j, h, T, 0, 0}, attn, oa, 0, 0);                  \
             v_f32_st_tnsr_partial((int5) {j + 1, h, T, 0, 0}, attn, ob, 0, 0);              \
         }                                                                                    \
-        /* h39: token t+1 re-reads the rows this item just stored, and the TPC */            \
-        /* data cache is not coherent with its own store queue for that pattern */           \
-        /* (the sim models coherent memory and cannot see it). Flush the stores; */          \
-        /* the next token's GDN_TOKEN start invalidates before it loads.          */          \
-        cache_flush();                                                                       \
+        /* h39: token t+1 re-reads the rows this item just stored. Push the */            \
+        /* stores out at the end of every token. h40 probe A: the leading  */            \
+        /* cache_invalidate(SW_D) is REMOVED -- gated_delta_net_f32 does the */           \
+        /* same read-back with no cache op at all and is card-exact, so the */            \
+        /* invalidate may be what drops this TPC's own dirty lines (the     */            \
+        /* damage is exactly the second 8 KiB of every 16 KiB window, i.e. */            \
+        /* two cache banks). Compare the row mask with h39's.              */            \
+        cache_flush();                                                                   \
     }
 
 // the two gates for one (head, token), read from the tower's own launches.
