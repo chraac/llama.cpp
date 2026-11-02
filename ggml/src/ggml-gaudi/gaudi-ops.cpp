@@ -2175,6 +2175,17 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
     fprintf(stderr, "[gaudi-gdnblk]   inv_n %.6g attn %.6g %.6g %.6g %.6g | ref %.6g %.6g %.6g %.6g\n",
             (double) gdn_blk.inv_n, (double) ra[0], (double) ra[1], (double) ra[2], (double) ra[3],
             (double) rb[0], (double) rb[1], (double) rb[2], (double) rb[3]);
+    {
+        size_t fi = ra.size();
+        for (size_t i = 0; i < ra.size(); i++) {
+            if (memcmp(&ra[i], &rb[i], sizeof(float)) != 0) { fi = i; break; }
+        }
+        if (fi < ra.size()) {
+            const size_t j = fi % sv, h2 = (fi / sv) % hv, t2 = fi / ((size_t) sv * hv);
+            fprintf(stderr, "[gaudi-gdnblk]   first attn mismatch i %zu (j %zu h %zu t %zu): blk %.6g ref %.6g\n",
+                    fi, j, h2, t2, (double) ra[fi], (double) rb[fi]);
+        }
+    }
     fprintf(stderr, "[gaudi-gdnblk]   state %.6g %.6g %.6g %.6g | ref %.6g %.6g %.6g %.6g\n",
             (double) sblk[0], (double) sblk[1], (double) sblk[2], (double) sblk[3],
             (double) sref[0], (double) sref[1], (double) sref[2], (double) sref[3]);
