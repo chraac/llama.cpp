@@ -1246,6 +1246,7 @@ struct d4_pending {
     ggml::gaudi::gaudi_launch_desc d     = {};  // the held projection launch
     const ggml_tensor *            x     = nullptr;
     const ggml_tensor *            w     = nullptr;
+    const ggml_tensor *            dst   = nullptr;  // the held output (h33 dump oracle)
     uint32_t                       n = 0, k = 0, n_tok = 0;
 };
 
@@ -1354,7 +1355,30 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
         fprintf(stderr, "[gaudi-d4] fused up+gate K %u n_tok %u nrb %u x_q 0x%llx\n", k, n_tok, nrb,
                 (unsigned long long) x_q);
     }
-    return l.launch(f) == 0;
+    const bool ok = l.launch(f) == 0;
+    if (ok && env_on("GGML_GAUDI_DUMP_GEMV") && d4_state.dst != nullptr) {
+        // h33 diagnostic: read the same first-8-float oracle the single-op
+        // path prints, for BOTH projections, so a fused-vs-two-launch diff
+        // separates a kernel arithmetic change from a downstream one.
+        l.synchronize();
+        float va[8] = {}, vb[8] = {}, xv[4] = {};
+        ggml_backend_tensor_get(cur_dst, va, 0, sizeof(va));
+        ggml_backend_tensor_get(d4_state.dst, vb, 0, sizeof(vb));
+        ggml_backend_tensor_get(cur_dst->src[1], xv, 0, sizeof(xv));
+        const ggml_tensor * up_t   = cur_is_up ? cur_dst : d4_state.dst;
+        const ggml_tensor * gate_t = cur_is_up ? d4_state.dst : cur_dst;
+        const float * up_v         = cur_is_up ? va : vb;
+        const float * gate_v       = cur_is_up ? vb : va;
+        GGML_LOG_INFO("ggml-gaudi: DUMP_GEMV %s [%u x %u, k %u] x: %.6f %.6f %.6f %.6f "
+                      "| out: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n",
+                      up_t->name, n_pad, n_tok, k, xv[0], xv[1], xv[2], xv[3], up_v[0], up_v[1],
+                      up_v[2], up_v[3], up_v[4], up_v[5], up_v[6], up_v[7]);
+        GGML_LOG_INFO("ggml-gaudi: DUMP_GEMV %s [%u x %u, k %u] x: %.6f %.6f %.6f %.6f "
+                      "| out: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n",
+                      gate_t->name, n_pad, n_tok, k, xv[0], xv[1], xv[2], xv[3], gate_v[0], gate_v[1],
+                      gate_v[2], gate_v[3], gate_v[4], gate_v[5], gate_v[6], gate_v[7]);
+    }
+    return ok;
 }
 
 }  // namespace
@@ -2395,6 +2419,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         d4_state.d         = d;
                         d4_state.x         = x;
                         d4_state.w         = w;
+                        d4_state.dst       = dst;
                         d4_state.n         = n;
                         d4_state.k         = k;
                         d4_state.n_tok     = n_tok;
