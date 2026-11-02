@@ -86,26 +86,36 @@
             v_f32_mul_b(v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, kh, T, 0, 0}, k), sk),       \
                         v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, qh, T, 0, 0}, q), sq))));    \
                                                                                              \
-        for (int j = r0; j < r1; ++j)                                                        \
+        for (int j = r0; j < r1; j += 2)                                                     \
         {                                                                                    \
-            const float64 a0 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  j, h, 0, 0}, SRC), eg); \
-            const float64 a1 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, j, h, 0, 0}, SRC), eg); \
             const float64 k0 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  kh, T, 0, 0}, k), sk);  \
             const float64 k1 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, kh, T, 0, 0}, k), sk);  \
             const float64 q0 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  qh, T, 0, 0}, q), sq);  \
             const float64 q1 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, qh, T, 0, 0}, q), sq);  \
+            const float64 a0 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  j, h, 0, 0}, SRC), eg); \
+            const float64 a1 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, j, h, 0, 0}, SRC), eg); \
+            const float64 b0 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  j + 1, h, 0, 0}, SRC), eg); \
+            const float64 b1 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, j + 1, h, 0, 0}, SRC), eg); \
                                                                                              \
             const float64 mka = v_f32_reduce_add(v_f32_mac_b(a0, k0, v_f32_mul_b(a1, k1)));  \
             const float64 mqa = v_f32_reduce_add(v_f32_mac_b(a0, q0, v_f32_mul_b(a1, q1)));  \
+            const float64 mkb = v_f32_reduce_add(v_f32_mac_b(b0, k0, v_f32_mul_b(b1, k1)));  \
+            const float64 mqb = v_f32_reduce_add(v_f32_mac_b(b0, q0, v_f32_mul_b(b1, q1)));  \
                                                                                              \
-            const float64 vj = s_f32_ld_g(gen_addr((int5) {j, h, T, 0, 0}, v));              \
-            const float64 d  = v_f32_mul_b(v_f32_sub_b(vj, mka), bet);                       \
+            const float64 vja = s_f32_ld_g(gen_addr((int5) {j, h, T, 0, 0}, v));             \
+            const float64 vjb = s_f32_ld_g(gen_addr((int5) {j + 1, h, T, 0, 0}, v));         \
+            const float64 da  = v_f32_mul_b(v_f32_sub_b(vja, mka), bet);                     \
+            const float64 db  = v_f32_mul_b(v_f32_sub_b(vjb, mkb), bet);                     \
                                                                                              \
-            v_f32_st_tnsr((int5) {0,  j, h, 0, 0}, s_out, v_f32_mac_b(k0, d, a0));           \
-            v_f32_st_tnsr((int5) {64, j, h, 0, 0}, s_out, v_f32_mac_b(k1, d, a1));           \
+            v_f32_st_tnsr((int5) {0,  j, h, 0, 0}, s_out, v_f32_mac_b(k0, da, a0));          \
+            v_f32_st_tnsr((int5) {64, j, h, 0, 0}, s_out, v_f32_mac_b(k1, da, a1));          \
+            v_f32_st_tnsr((int5) {0,  j + 1, h, 0, 0}, s_out, v_f32_mac_b(k0, db, b0));      \
+            v_f32_st_tnsr((int5) {64, j + 1, h, 0, 0}, s_out, v_f32_mac_b(k1, db, b1));      \
                                                                                              \
-            const float64 oa = v_f32_mul_b(v_f32_mac_b(d, kq, mqa), inv_sqrt);               \
-            v_f32_st_tnsr_partial((int5) {j, h, T, 0, 0}, attn, oa, 0, 0);                   \
+            const float64 oa = v_f32_mul_b(v_f32_mac_b(da, kq, mqa), inv_sqrt);              \
+            const float64 ob = v_f32_mul_b(v_f32_mac_b(db, kq, mqb), inv_sqrt);              \
+            v_f32_st_tnsr_partial((int5) {j, h, T, 0, 0}, attn, oa, 0, 0);                  \
+            v_f32_st_tnsr_partial((int5) {j + 1, h, T, 0, 0}, attn, ob, 0, 0);              \
         }                                                                                    \
         /* h39: token t+1 re-reads the rows this item just stored, and the TPC */            \
         /* data cache is not coherent with its own store queue for that pattern */           \
