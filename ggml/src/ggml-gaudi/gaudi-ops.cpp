@@ -1398,7 +1398,11 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
     // dispatch's operands, into separate buffers, and compare bitwise. The
     // log-order oracles cannot answer it: the two arms schedule different
     // graph splits, so dump occurrence k is not the same graph in both.
-    if (ok && env_on("GGML_GAUDI_D4_Q4_CHECK") && d4_state.dst != nullptr) {
+    static const bool d4_check_on = [] {
+        const char * v = getenv("GGML_GAUDI_D4_Q4_CHECK");
+        return v != nullptr && v[0] != ' ';
+    }();
+    if (ok && d4_check_on && d4_state.dst != nullptr) {
         const ggml_tensor * up_t   = cur_is_up ? cur_dst : d4_state.dst;
         const ggml_tensor * gate_t = cur_is_up ? d4_state.dst : cur_dst;
         const size_t        bytes  = (size_t) ggml_nbytes(up_t);

@@ -1929,7 +1929,11 @@ class hlthunk_launcher final : public launcher {
             // h34 item 0: is a hit really byte-identical? The key is a template
             // hash plus four mixed words; a collision would silently run
             // another launch's CB. Verify under the seam (and count it).
-            if (env_on("GGML_GAUDI_ARENA_VERIFY")) {
+            static const bool arena_verify_on = [] {
+                const char * v = getenv("GGML_GAUDI_ARENA_VERIFY");
+                return v != nullptr && v[0] != ' ';
+            }();
+            if (arena_verify_on) {
                 const uint8_t * res = static_cast<const uint8_t *>(batch_stage_.host) + it->second.off;
                 if (memcmp(res, bytes, n) != 0) {
                     arena_verify_bad_++;
