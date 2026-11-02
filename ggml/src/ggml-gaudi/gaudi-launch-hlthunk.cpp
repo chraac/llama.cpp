@@ -123,6 +123,12 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = getenv("GGML_GAUDI_IMG_ARENA"); v != nullptr && v[0] != '\0') {
             img_arena_ = strcmp(v, "0") != 0;
         }
+        // h34 item 0: a collision probe for the arena's content key — a
+        // different seed cannot reproduce a specific 64-bit key, so a defect
+        // that moves or disappears with the seed is a key collision.
+        if (const char * v = getenv("GGML_GAUDI_ARENA_SEED"); v != nullptr && v[0] != '\0') {
+            arena_seed_ = strtoull(v, nullptr, 0);
+        }
         // ceiling probe: emit no ordering chunks at all (no publish, no wait).
         // Incoherent by design — it answers "what would removing every ordering
         // chunk buy", which is the budget for a kernel-side publish/wait.
@@ -999,6 +1005,8 @@ class hlthunk_launcher final : public launcher {
                             // its own word — fold the bytes that are in it
                             pkey = arena_mix(pkey, pub_behalf_ ? carry : pub_va);
                         }
+                        // h34: perturb the key (collision probe)
+                        pkey = arena_mix(pkey, arena_seed_);
                         if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
                             return -1;
                         }
@@ -1313,6 +1321,11 @@ class hlthunk_launcher final : public launcher {
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher: %zu launches, %zu kernels cached (%zu uploads)\n", launches_,
                       kernels_ ? kernels_->cache_size() : 0, kernels_ ? kernels_->upload_count() : 0);
         if (img_arena_ && arena_ready_) {
+            if (arena_verify_bad_ != 0 || arena_seed_ != 0) {
+                GGML_LOG_INFO("ggml-gaudi: CB arena verify: %llu bad hits, seed 0x%llx\n",
+                              (unsigned long long) arena_verify_bad_,
+                              (unsigned long long) arena_seed_);
+            }
             GGML_LOG_INFO("ggml-gaudi: CB arena: %llu hits, %llu misses, %llu resets, %llu B staged,"
                           " %u/%u B resident\n",
                           (unsigned long long) arena_hits_, (unsigned long long) arena_misses_,
@@ -1507,6 +1520,8 @@ class hlthunk_launcher final : public launcher {
         uint32_t len;  // block length (pad to 64 B between blocks)
     };
     std::unordered_map<uint64_t, arena_slot> arena_;  // content key -> resident block
+    uint64_t arena_verify_bad_ = 0;   // h34: hits whose bytes differed
+    uint64_t arena_seed_       = 0;   // h34: GGML_GAUDI_ARENA_SEED (collision probe)
     uint64_t arena_hits_    = 0;
     uint64_t arena_misses_  = 0;
     uint64_t arena_resets_  = 0;
@@ -1907,6 +1922,19 @@ class hlthunk_launcher final : public launcher {
         }
         const auto it = arena_.find(key);
         if (it != arena_.end() && it->second.len == n) {
+            // h34 item 0: is a hit really byte-identical? The key is a template
+            // hash plus four mixed words; a collision would silently run
+            // another launch's CB. Verify under the seam (and count it).
+            if (env_on("GGML_GAUDI_ARENA_VERIFY")) {
+                const uint8_t * res = static_cast<const uint8_t *>(batch_stage_.host) + it->second.off;
+                if (memcmp(res, bytes, n) != 0) {
+                    arena_verify_bad_++;
+                    if (arena_verify_bad_ <= 8) {
+                        GGML_LOG_ERROR("ggml-gaudi: arena key 0x%llx HIT MISMATCH (%zu B)\n",
+                                       (unsigned long long) key, n);
+                    }
+                }
+            }
             const uint64_t va = arena_sram_va_ + it->second.off;
             if (qid != UINT32_MAX) {
                 batch_chunks_.push_back({ va, (uint32_t) n, qid });
