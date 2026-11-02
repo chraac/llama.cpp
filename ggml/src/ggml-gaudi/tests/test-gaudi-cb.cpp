@@ -177,7 +177,7 @@ std::string to_hex(const std::vector<uint8_t> & bytes) {
 // comparison is byte-for-byte, so normalize before comparing rather than
 // making the gate depend on every developer's autocrlf setting.
 std::string strip_cr(std::string s) {
-    s.erase(std::remove(s.begin(), s.end(), ''), s.end());
+    s.erase(std::remove(s.begin(), s.end(), (char) 13), s.end());
     return s;
 }
 
