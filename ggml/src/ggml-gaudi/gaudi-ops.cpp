@@ -2050,10 +2050,12 @@ ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t 
     d.tensors[5]     = gdn_blk_strided(gdn_blk.dt, hv, 1, 1, fd);
     d.tensors[6]     = gdn_blk_strided(gdn_blk.amul, hv, 1, 1, fd);
     d.tensors[7]     = gaudi_tensor_view(gdn_blk.s_in, fd);
-    d.tensors[8]     = { attn_va, { sv, hv, nt > 1 ? nt : 0u, 0, 0 }, 4, {} };
-    d.tensors[9]     = { state_va, { sv, sv, hv, 0, 0 }, 4, {} };
-    d.tensors[10]    = { ggml::gaudi::gaudi_scalar_f32(fd, -1.0f), { 1, 0, 0, 0, 0 }, 4, {} };
-    d.tensors[11]    = { ggml::gaudi::gaudi_scalar_f32(fd, gdn_blk.inv_n), { 1, 0, 0, 0, 0 }, 4, {} };
+    // scalar words are inputs and the outputs come last: the launcher's
+    // dependency tracker reads [n_inputs, n_inputs+n_outputs) as the writes.
+    d.tensors[8]     = { ggml::gaudi::gaudi_scalar_f32(fd, -1.0f), { 1, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[9]     = { ggml::gaudi::gaudi_scalar_f32(fd, gdn_blk.inv_n), { 1, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[10]    = { attn_va, { sv, hv, nt > 1 ? nt : 0u, 0, 0 }, 4, {} };
+    d.tensors[11]    = { state_va, { sv, sv, hv, 0, 0 }, 4, {} };
     d.n_inputs       = 10;
     d.n_outputs      = 2;
     return d;
@@ -2152,6 +2154,12 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
             "[gaudi-gdnblk] %s nt %u: attn bad %zu/%zu max %.3g | state bad %zu/%zu max %.3g\n",
             gdn_name(gdn_dst), nt, ca.first, ra.size(), (double) ca.second, cs.first, sblk.size(),
             (double) cs.second);
+    fprintf(stderr, "[gaudi-gdnblk]   inv_n %.6g attn %.6g %.6g %.6g %.6g | ref %.6g %.6g %.6g %.6g\n",
+            (double) gdn_blk.inv_n, (double) ra[0], (double) ra[1], (double) ra[2], (double) ra[3],
+            (double) rb[0], (double) rb[1], (double) rb[2], (double) rb[3]);
+    fprintf(stderr, "[gaudi-gdnblk]   state %.6g %.6g %.6g %.6g | ref %.6g %.6g %.6g %.6g\n",
+            (double) sblk[0], (double) sblk[1], (double) sblk[2], (double) sblk[3],
+            (double) sref[0], (double) sref[1], (double) sref[2], (double) sref[3]);
     gdn_blk = gdn_blk_state{};
     return false;  // the unfused chain wrote the real outputs
 }

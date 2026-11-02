@@ -118,8 +118,10 @@
     const float64 gt  = v_f32_mul_b(sp, amh);                                                 \
     const float64 bet = v_sigmoid_f32(bt);
 
+// inputs first, then outputs: the launcher's dependency registration keys on
+// that split, so the two scalar words must not sit after the outputs.
 void main(tensor q, tensor k, tensor v, tensor beta, tensor alpha, tensor dt, tensor amul,
-          tensor s_in, tensor attn, tensor s_out, tensor epsn, tensor invn,
+          tensor s_in, tensor epsn, tensor invn, tensor attn, tensor s_out,
           tensor mailbox, tensor dep_idx, tensor word)
 {
     sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
