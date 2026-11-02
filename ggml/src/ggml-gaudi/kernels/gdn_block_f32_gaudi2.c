@@ -72,10 +72,11 @@
 //
 // Register budget: this kernel must not spill (see check_no_vlm.cmake and the
 // h14 stale-spill trap -- at -O2 the allocator emitted 15 st_l_v pairs, the
-// simulator still passed and the card computed garbage). Live across the row
-// loop is therefore only the per-token scalars, k.q and 1/sqrt(S_v); the q/k
-// rows are loaded per row exactly as the recurrence kernel loads them. That
-// form allocates with zero spills at -O2.
+// simulator still passed and the card computed garbage). The row loop is the
+// card-proven gated_delta_net_f32's form -- two rows, four state stores per
+// iteration -- with this kernel's sq/sk factors on the loaded rows; it
+// allocates with zero spills at -O2 (h37's one-row form was a workaround for
+// spills that the two compile flags had already removed).
 #define GDN_TOKEN(SRC, T)                                                                    \
     {                                                                                        \
         cache_invalidate(SW_D);                                                              \
