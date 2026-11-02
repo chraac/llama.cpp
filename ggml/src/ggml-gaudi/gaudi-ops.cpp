@@ -2214,6 +2214,68 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
             fprintf(stderr, "[gaudi-gdnblk]   first state mismatch i %zu (dim0 %zu row %zu h %zu): blk %.6g ref %.6g\n",
                     fs, i0, j0, h0, (double) sblk[fs], (double) sref[fs]);
         }
+        // h39: which HEADS and which ROW BLOCKS are damaged. A count alone
+        // (e.g. always 24 of 48 heads) says nothing about the shape; these
+        // masks do, and they are what turned "the block is wrong" into "the
+        // block reads back what it wrote".
+        if (ca.first != 0 || cs.first != 0) {
+            static int masks_shown = 0;
+            if (masks_shown < 3) {
+                masks_shown++;
+                std::vector<uint32_t> mh(hv > 64 ? 64 : ((size_t) hv) + 1, 0), mrow((sv + 31) / 32, 0);
+                size_t nb_head = 0, nb_row = 0;
+                for (size_t i = 0; i < ra.size(); i++) {
+                    if (memcmp(&ra[i], &rb[i], sizeof(float)) == 0) {
+                        continue;
+                    }
+                    const size_t hh = (i / sv) % hv;
+                    if (hh < mh.size() * 32) {
+                        if ((mh[hh >> 5] & (1u << (hh & 31))) == 0) {
+                            nb_head++;
+                        }
+                        mh[hh >> 5] |= 1u << (hh & 31);
+                    }
+                }
+                for (size_t i = 0; i < sblk.size(); i++) {
+                    if (memcmp(&sblk[i], &sref[i], sizeof(float)) != 0) {
+                        const size_t row = (i / sv) % sv;
+                        mrow[row >> 5] |= 1u << (row & 31);
+                    }
+                }
+                for (uint32_t w : mrow) {
+                    nb_row += (size_t) __builtin_popcount(w);
+                }
+                fprintf(stderr, "[gaudi-gdnblk]   damage nt %u: %zu/%u heads, %zu/%u state rows\n",
+                        (unsigned) nt, nb_head, (unsigned) hv, nb_row, (unsigned) sv);
+                fprintf(stderr, "[gaudi-gdnblk]   state row mask:");
+                for (size_t w = 0; w < mrow.size(); w++) {
+                    fprintf(stderr, "%s%08x", w ? " " : " ", mrow[w]);
+                }
+                fprintf(stderr, "\n[gaudi-gdnblk]   head mask:");
+                for (size_t w = 0; w < mh.size() && w < 4; w++) {
+                    fprintf(stderr, "%s%08x", w ? " " : " ", mh[w]);
+                }
+                fprintf(stderr, "\n");
+                // Is a mismatched state element the INPUT state (a store that
+                // never landed) or a value the kernel actually computed? That
+                // separates "the write is lost" from "the arithmetic is wrong".
+                std::vector<float> sin0(sblk.size());
+                l.read_bytes(gaudi_tensor_addr(gdn_blk.s_in, fd), sin0.data(), state_b);
+                size_t n_in = 0, n_other = 0;
+                for (size_t i = 0; i < sblk.size(); i++) {
+                    if (memcmp(&sblk[i], &sref[i], sizeof(float)) == 0) {
+                        continue;
+                    }
+                    if (memcmp(&sblk[i], &sin0[i], sizeof(float)) == 0) {
+                        n_in++;
+                    } else {
+                        n_other++;
+                    }
+                }
+                fprintf(stderr, "[gaudi-gdnblk]   mismatched state: %zu still equal the INPUT state, %zu computed\n",
+                        n_in, n_other);
+            }
+        }
     }
     fprintf(stderr, "[gaudi-gdnblk]   state %.6g %.6g %.6g %.6g | ref %.6g %.6g %.6g %.6g\n",
             (double) sblk[0], (double) sblk[1], (double) sblk[2], (double) sblk[3],
