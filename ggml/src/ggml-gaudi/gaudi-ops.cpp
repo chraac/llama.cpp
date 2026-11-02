@@ -1550,6 +1550,110 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                     cmp(r0, ra, b0, mu2);   // proj-0 code, up data   vs single up
                     cmp(r1, rb, b1, mg2);   // proj-0 code, gate data vs single gate
                     cmp(r2, ra, b2, mu2);   // proj-1 code, up data   vs single up
+                    // h35: ONE host search, for the first failing pair of the
+                    // process. It recomputes the kernel's exact arithmetic on
+                    // every row of both weight planes from the ORIGINAL Q4_0
+                    // tensors and the quantized activation, then reports which
+                    // row of which plane produced the fused output's first
+                    // element. The 4-row reference already proved the single
+                    // kernel right and the fused one wrong; this says what the
+                    // fused kernel actually read.
+                    // h35: the descriptor the launcher was handed, slot by
+                    // slot, beside the single reference's. Three structurally
+                    // different pair ELFs compute the SAME wrong output, and
+                    // the single kernel is bit-exact on the very operands the
+                    // pair carries, so the question is now what the pair's
+                    // 8-tensor descriptor encodes. Printed once, for the first
+                    // failing pair.
+                    static bool d4_desc_done = false;
+                    if (bu != 0 && !d4_desc_done) {
+                        d4_desc_done = true;
+                        fprintf(stderr, "[gaudi-d4desc] fused %u+%u: "
+                                        "0 %llx {%u,%u,%u} e%u | 1 %llx {%u,%u,%u} e%u | "
+                                        "2 %llx {%u,%u,%u} e%u | 3 %llx {%u,%u,%u} e%u | "
+                                        "4 %llx {%u,%u,%u} e%u | 5 %llx {%u,%u,%u} e%u | "
+                                        "6 %llx {%u,%u,%u} e%u | 7 %llx {%u,%u,%u} e%u\n",
+                                f.n_inputs, f.n_outputs,
+                                (unsigned long long) f.tensors[0].device_addr, f.tensors[0].dims[0], f.tensors[0].dims[1], f.tensors[0].dims[2], f.tensors[0].element_size,
+                                (unsigned long long) f.tensors[1].device_addr, f.tensors[1].dims[0], f.tensors[1].dims[1], f.tensors[1].dims[2], f.tensors[1].element_size,
+                                (unsigned long long) f.tensors[2].device_addr, f.tensors[2].dims[0], f.tensors[2].dims[1], f.tensors[2].dims[2], f.tensors[2].element_size,
+                                (unsigned long long) f.tensors[3].device_addr, f.tensors[3].dims[0], f.tensors[3].dims[1], f.tensors[3].dims[2], f.tensors[3].element_size,
+                                (unsigned long long) f.tensors[4].device_addr, f.tensors[4].dims[0], f.tensors[4].dims[1], f.tensors[4].dims[2], f.tensors[4].element_size,
+                                (unsigned long long) f.tensors[5].device_addr, f.tensors[5].dims[0], f.tensors[5].dims[1], f.tensors[5].dims[2], f.tensors[5].element_size,
+                                (unsigned long long) f.tensors[6].device_addr, f.tensors[6].dims[0], f.tensors[6].dims[1], f.tensors[6].dims[2], f.tensors[6].element_size,
+                                (unsigned long long) f.tensors[7].device_addr, f.tensors[7].dims[0], f.tensors[7].dims[1], f.tensors[7].dims[2], f.tensors[7].element_size);
+                        fprintf(stderr, "[gaudi-d4desc] single 4+1: "
+                                        "0 %llx {%u,%u,%u} e%u | 1 %llx {%u,%u,%u} e%u | "
+                                        "2 %llx {%u,%u,%u} e%u | 3 %llx {%u,%u,%u} e%u | "
+                                        "4 %llx {%u,%u,%u} e%u\n",
+                                (unsigned long long) a.tensors[0].device_addr, a.tensors[0].dims[0], a.tensors[0].dims[1], a.tensors[0].dims[2], a.tensors[0].element_size,
+                                (unsigned long long) a.tensors[1].device_addr, a.tensors[1].dims[0], a.tensors[1].dims[1], a.tensors[1].dims[2], a.tensors[1].element_size,
+                                (unsigned long long) a.tensors[2].device_addr, a.tensors[2].dims[0], a.tensors[2].dims[1], a.tensors[2].dims[2], a.tensors[2].element_size,
+                                (unsigned long long) a.tensors[3].device_addr, a.tensors[3].dims[0], a.tensors[3].dims[1], a.tensors[3].dims[2], a.tensors[3].element_size,
+                                (unsigned long long) a.tensors[4].device_addr, a.tensors[4].dims[0], a.tensors[4].dims[1], a.tensors[4].dims[2], a.tensors[4].element_size);
+                    }
+                    static bool d4_ref_done = false;
+                    if (bu != 0 && !d4_ref_done && up_t->src[0] != nullptr && gate_t->src[0] != nullptr &&
+                        up_t->src[0]->type == GGML_TYPE_Q4_0 && gate_t->src[0]->type == GGML_TYPE_Q4_0) {
+                        d4_ref_done = true;
+                        const int kk  = (int) up_t->src[0]->ne[0];
+                        const int nbb = kk / 32;
+                        if (kk == (int) k && nbb > 0) {
+                            std::vector<int8_t> xq((size_t) kk * n_tok);
+                            std::vector<float>  xd((size_t) nbb * n_tok);
+                            const bool okx = l.read_bytes(f.tensors[0].device_addr, xq.data(), xq.size()) &&
+                                             l.read_bytes(f.tensors[1].device_addr, xd.data(),
+                                                          xd.size() * sizeof(float));
+                            if (okx) {
+                                const ggml_tensor * wp[2] = { up_t->src[0], gate_t->src[0] };
+                                const float        tgt[2] = { vf[0], vg[0] };
+                                for (int pi = 0; pi < 2; pi++) {
+                                    const int  nn = (int) wp[pi]->ne[1];
+                                    std::vector<uint8_t> plane((size_t) ggml_nbytes(wp[pi]));
+                                    ggml_backend_tensor_get(wp[pi], plane.data(), 0, plane.size());
+                                    std::vector<float> acc((size_t) nn);
+                                    for (int r = 0; r < nn; r++) {
+                                        double a = 0;
+                                        for (int b = 0; b < nbb; b++) {
+                                            const uint8_t * blk = &plane[((size_t) r * nbb + b) * 18];
+                                            const float     dw  = ggml_fp16_to_fp32(*(const ggml_fp16_t *) blk);
+                                            int             bs  = 0;
+                                            for (int j = 0; j < 16; j++) {
+                                                const uint8_t q = blk[2 + j];
+                                                bs += ((int) (q & 0x0F) - 8) * (int) xq[b * 32 + j];
+                                                bs += ((int) (q >> 4) - 8) * (int) xq[b * 32 + j + 16];
+                                            }
+                                            a += ((double) bs * (double) dw) * (double) xd[b];
+                                        }
+                                        acc[r] = (float) a;
+                                    }
+                                    // which row is closest to each arm's first element?
+                                    size_t best_u = 0, best_g = 0;
+                                    float  du_min = 1e30f, dg_min = 1e30f;
+                                    for (int r = 0; r < nn; r++) {
+                                        const float du = fabsf(acc[r] - vf[0]);
+                                        const float dg = fabsf(acc[r] - vg[0]);
+                                        if (du < du_min) { du_min = du; best_u = (size_t) r; }
+                                        if (dg < dg_min) { dg_min = dg; best_g = (size_t) r; }
+                                    }
+                                    // a row shift is only real if the NEXT elements follow it
+                                    const size_t nu = best_u + 2 < (size_t) nn ? best_u : 0;
+                                    const size_t ng = best_g + 2 < (size_t) nn ? best_g : 0;
+                                    fprintf(stderr, "[gaudi-d4ref] %s plane%d: up %.6g -> row %zu "
+                                                    "(d %.3g, next %.3g %.3g | wrong-row %.3g) | gate %.6g -> row %zu "
+                                                    "(d %.3g, next %.3g %.3g | wrong-row %.3g)\n",
+                                            up_t->name, pi, (double) vf[0], best_u, (double) du_min,
+                                            (double) fabsf(acc[nu + 1] - vf[1]),
+                                            (double) fabsf(acc[nu + 2] - vf[2]),
+                                            (double) fabsf(acc[1] - vf[1]),
+                                            (double) vg[0], best_g, (double) dg_min,
+                                            (double) fabsf(acc[ng + 1] - vg[1]),
+                                            (double) fabsf(acc[ng + 2] - vg[2]),
+                                            (double) fabsf(acc[1] - vg[1]));
+                                }
+                            }
+                        }
+                    }
                     // the first mismatching element of each pair, as raw bits:
                     // a 1-ulp difference, a scale factor and a stale buffer all
                     // read differently here, and %.3g cannot tell them apart.

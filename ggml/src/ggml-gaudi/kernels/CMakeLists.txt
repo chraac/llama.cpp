@@ -23,7 +23,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 # silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
 # loop below.
-foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 cast_f32_to_bf16 cast_f32_to_f16 gated_delta_net_f32 flash_attn_ext_f32 wait_so wait_idx wait_nop signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemv_q8_0_lanes gemv_q8_0_lanes_gu gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_gu1 gemv_q4_0_lanes_guw gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q5_k_lanes gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
+foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 cast_f32_to_bf16 cast_f32_to_f16 gated_delta_net_f32 flash_attn_ext_f32 wait_so wait_idx wait_nop signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemv_q8_0_lanes gemv_q8_0_lanes_gu gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_gu1 gemv_q4_0_lanes_guw gemv_q4_0_lanes_gu4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q5_k_lanes gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
@@ -73,7 +73,7 @@ endif()
 # a wide-vector spill here would make the diagnostic lie about the kernel it is
 # bisecting, so it carries the same guard.
 if (TPC_OBJDUMP)
-    foreach(k gu1 lanes_guw)
+    foreach(k gu1 lanes_guw lanes_gu4)
         add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_${k}_gaudi2.vlm-ok
             COMMAND ${CMAKE_COMMAND}
                     -DASM=${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_${k}_gaudi2.tpcasm
