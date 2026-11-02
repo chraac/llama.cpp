@@ -1447,9 +1447,10 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                     float  mu = 0.0f, mg = 0.0f;
                     cmp(vf, va, bu, mu);
                     cmp(vg, vb, bg, mg);
-                    fprintf(stderr, "[gaudi-d4chk] n %u nt %u: up bad %zu/%zu max %.3g | "
+                    fprintf(stderr, "[gaudi-d4chk] %s/%s n %u nt %u: up bad %zu/%zu max %.3g | "
                                     "gate bad %zu max %.3g\n",
-                            (uint32_t) up_t->ne[0], n_tok, bu, nf, (double) mu, bg, (double) mg);
+                            up_t->name, gate_t->name, (uint32_t) up_t->ne[0], n_tok, bu, nf,
+                            (double) mu, bg, (double) mg);
                 }
             }
         }
