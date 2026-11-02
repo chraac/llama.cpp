@@ -1770,6 +1770,362 @@ bool q8_trace_on() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// h36 item 1 — the qwen3.5 delta-net block: hold the tower, fire one launch
+//
+// The per-SSM-layer device chain is a run of small ops on the same
+// {S_v, H, T} planes: the two gates, the two L2 norms, the recurrence and the
+// state write-back. Each is a descriptor build, a cross-queue fan-out and a
+// dependency edge (~10 launches per layer), and half of them are unclaimed by
+// default, so they also split the graph into host segments.
+//
+// This is the D4 hold generalized. The backend claims the tower's ops narrowly
+// (UNARY/SIGMOID/SOFTPLUS and SCALE join the claim set while the block is on),
+// records their launch descriptors instead of launching them, and at the state
+// CPY fires ONE kernel that owns the whole block from the raw projections:
+// conv-output views + the beta/alpha projections + dt/a + the state. The held
+// launches and the CPY are then skipped.
+//
+// Operand resolution is by tensor identity (SSA inside one graph), and
+// fallback is unconditional: any unexpected node that consumes a held output
+// replays the held launches in order and the graph continues on the shipped
+// path. Correctness never depends on the pattern being found.
+// ---------------------------------------------------------------------------
+namespace {
+
+bool gdn_block_on() {
+    // opt-in until validated on the card (the h34 rule: no fused op ships on
+    // a plausibility argument). "1" enables.
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_GDN_BLOCK");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+int gdn_block_check() {
+    // 0 = fused launch only; 1 = also run the unfused chain and compare
+    // in-run; 2 = like 1 but drain before the fused launch (the h35 staleness
+    // control).
+    static const int mode = [] {
+        const char * v = getenv("GGML_GAUDI_GDN_BLOCK_CHECK");
+        const int    m = v != nullptr && v[0] >= '0' && v[0] <= '2' ? v[0] - '0' : 0;
+        return m;
+    }();
+    return mode;
+}
+
+struct gdn_blk_state {
+    bool armed = false;
+    // resolved raw operands
+    const ggml_tensor * q_raw     = nullptr;
+    const ggml_tensor * k_raw     = nullptr;
+    const ggml_tensor * v         = nullptr;
+    const ggml_tensor * beta_raw  = nullptr;
+    const ggml_tensor * alpha_raw = nullptr;
+    const ggml_tensor * dt        = nullptr;
+    const ggml_tensor * amul      = nullptr;
+    const ggml_tensor * s_in      = nullptr;
+    float               eps_n     = 0.0f;
+    float               inv_n     = 0.0f;
+    bool                got_beta  = false;
+    bool                got_sp    = false;
+    bool                got_gate  = false;
+    bool                got_norm[2]  = { false, false };
+    bool                got_scale[2] = { false, false };
+    const ggml_tensor * sp_out   = nullptr;
+    const ggml_tensor * rms_out[2] = { nullptr, nullptr };
+    // the GDN launch, held for the CPY to fire
+    bool                           got_gdn = false;
+    ggml::gaudi::gaudi_launch_desc gdn_d   = {};
+    const ggml_tensor *            gdn_dst = nullptr;
+    // held launches in order (replayed on abort and by the check)
+    ggml::gaudi::gaudi_launch_desc held[8];
+    const ggml_tensor *            held_out[8];
+    int                            n_held = 0;
+};
+
+gdn_blk_state gdn_blk;
+
+const char * gdn_name(const ggml_tensor * t) {
+    return t != nullptr ? t->name : "";
+}
+
+bool gdn_blk_view_of(const ggml_tensor * t, const ggml_tensor * base) {
+    for (const ggml_tensor * b = t; b != nullptr; b = b->view_src) {
+        if (b == base) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// does this node read anything the block held (or the held GDN's output)?
+bool gdn_blk_reads_held(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return false;
+    }
+    for (int i = 0; i < gdn_blk.n_held; i++) {
+        if (gdn_blk_view_of(t, gdn_blk.held_out[i])) {
+            return true;
+        }
+    }
+    return gdn_blk.got_gdn && gdn_blk_view_of(t, gdn_blk.gdn_dst);
+}
+
+bool gdn_blk_hold(const ggml_tensor * out, const ggml::gaudi::gaudi_launch_desc & d) {
+    if (gdn_blk.n_held >= (int) (sizeof(gdn_blk.held) / sizeof(gdn_blk.held[0]))) {
+        return false;
+    }
+    gdn_blk.held[gdn_blk.n_held]     = d;
+    gdn_blk.held_out[gdn_blk.n_held] = out;
+    gdn_blk.n_held++;
+    return true;
+}
+
+// launch everything the block deferred, in graph order, and forget the block
+void gdn_blk_replay(ggml::gaudi::launcher & l) {
+    for (int i = 0; i < gdn_blk.n_held; i++) {
+        l.launch(gdn_blk.held[i]);
+    }
+    if (gdn_blk.got_gdn) {
+        l.launch(gdn_blk.gdn_d);
+    }
+    gdn_blk = gdn_blk_state{};
+}
+
+// the per-op hook: called from each tower op's case AFTER its descriptor is
+// built. Returns true when the launch was held instead of issued.
+bool gdn_blk_try_hold(ggml::gaudi::launcher & l, const ggml_tensor * dst,
+                      const ggml::gaudi::gaudi_launch_desc & d) {
+    if (!gdn_block_on() || dst->src[0] == nullptr) {
+        return false;
+    }
+    switch (dst->op) {
+        case GGML_OP_UNARY:
+            {
+                const ggml_unary_op uop = ggml_get_unary_op(dst);
+                if (uop == GGML_UNARY_OP_SIGMOID) {
+                    // the arm: beta's sigmoid starts a fresh layer record
+                    if (strstr(gdn_name(dst->src[0]), "beta") == nullptr) {
+                        return false;
+                    }
+                    gdn_blk        = gdn_blk_state{};
+                    gdn_blk.armed  = true;
+                    gdn_blk.beta_raw = dst->src[0];
+                    gdn_blk.got_beta = true;
+                    return gdn_blk_hold(dst, d);
+                }
+                if (uop == GGML_UNARY_OP_SOFTPLUS && gdn_blk.armed && !gdn_blk.got_sp &&
+                    dst->src[0]->op == GGML_OP_ADD && dst->src[0]->src[0] != nullptr &&
+                    dst->src[0]->src[1] != nullptr) {
+                    gdn_blk.alpha_raw = dst->src[0]->src[0];
+                    gdn_blk.dt        = dst->src[0]->src[1];
+                    gdn_blk.sp_out    = dst;
+                    gdn_blk.got_sp    = true;
+                    return gdn_blk_hold(dst, d);
+                }
+                return false;
+            }
+        case GGML_OP_MUL:
+            if (gdn_blk.armed && gdn_blk.got_sp && !gdn_blk.got_gate && dst->src[0] == gdn_blk.sp_out &&
+                dst->src[1] != nullptr) {
+                gdn_blk.amul     = dst->src[1];
+                gdn_blk.got_gate = true;
+                return gdn_blk_hold(dst, d);
+            }
+            return false;
+        case GGML_OP_RMS_NORM:
+            if (!gdn_blk.armed) {
+                return false;
+            }
+            for (int i = 0; i < 2; i++) {
+                const char * tag = i == 0 ? "q_conv" : "k_conv";
+                if (!gdn_blk.got_norm[i] && strstr(gdn_name(dst->src[0]), tag) != nullptr) {
+                    float eps = 0.0f;
+                    memcpy(&eps, dst->op_params, sizeof(eps));
+                    (i == 0 ? gdn_blk.q_raw : gdn_blk.k_raw) = dst->src[0];
+                    gdn_blk.eps_n        = eps;
+                    gdn_blk.rms_out[i]   = dst;
+                    gdn_blk.got_norm[i]  = true;
+                    return gdn_blk_hold(dst, d);
+                }
+            }
+            return false;
+        case GGML_OP_SCALE:
+            if (!gdn_blk.armed) {
+                return false;
+            }
+            for (int i = 0; i < 2; i++) {
+                if (gdn_blk.got_norm[i] && !gdn_blk.got_scale[i] && dst->src[0] == gdn_blk.rms_out[i]) {
+                    float s = 0.0f;
+                    memcpy(&s, dst->op_params, sizeof(s));
+                    gdn_blk.inv_n        = s;
+                    gdn_blk.got_scale[i] = true;
+                    return gdn_blk_hold(dst, d);
+                }
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+// Is this CPY the state write-back of the held GDN? (its src is a view of the
+// GDN's dst)
+bool gdn_blk_is_state_cpy(const ggml_tensor * dst) {
+    return gdn_blk.got_gdn && dst->op == GGML_OP_CPY && dst->src[0] != nullptr &&
+           gdn_blk_view_of(dst->src[0], gdn_blk.gdn_dst);
+}
+
+// the strided operand view the GDN dispatch already uses (padded q/k/v rows)
+ggml::gaudi::gaudi_tensor_view gdn_blk_strided(const ggml_tensor * t, uint32_t d0, uint32_t d1,
+                                               uint32_t d2, int fd) {
+    ggml::gaudi::gaudi_tensor_view view = {};
+    view.device_addr                   = gaudi_tensor_addr(t, fd);
+    view.element_size                  = 4;
+    view.dims[0]                       = d0;
+    view.dims[1]                       = d1;
+    view.dims[2]                       = d2 > 1 ? d2 : 0;
+    view.strides[0]                    = 1;
+    view.strides[1]                    = (uint32_t) (t->nb[1] / 4);
+    view.strides[2]                    = (uint32_t) (t->nb[2] / 4);
+    return view;
+}
+
+// Build the block descriptor. attn_va/state_va decide where the two outputs
+// land (real tensors for the fused path, scratch for the check).
+ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t attn_va,
+                                            uint64_t state_va, uint32_t sv, uint32_t hv,
+                                            uint32_t nt) {
+    const int fd = l.device_fd();
+    ggml::gaudi::gaudi_launch_desc d = {};
+    d.kernel_name    = "ggml_gdn_block_f32";
+    d.index_space[0] = hv * 8;  // GDN_ROW_BLOCKS
+    d.tensors[0]     = gdn_blk_strided(gdn_blk.q_raw, sv, (uint32_t) gdn_blk.q_raw->ne[1], nt, fd);
+    d.tensors[1]     = gdn_blk_strided(gdn_blk.k_raw, sv, (uint32_t) gdn_blk.k_raw->ne[1], nt, fd);
+    d.tensors[2]     = gdn_blk_strided(gdn_blk.v, sv, hv, nt, fd);
+    d.tensors[3]     = gdn_blk_strided(gdn_blk.beta_raw, 1, hv, nt, fd);
+    d.tensors[4]     = gdn_blk_strided(gdn_blk.alpha_raw, hv, nt, 1, fd);
+    d.tensors[5]     = gdn_blk_strided(gdn_blk.dt, hv, 1, 1, fd);
+    d.tensors[6]     = gdn_blk_strided(gdn_blk.amul, hv, 1, 1, fd);
+    d.tensors[7]     = gaudi_tensor_view(gdn_blk.s_in, fd);
+    d.tensors[8]     = { attn_va, { sv, hv, nt > 1 ? nt : 0u, 0, 0 }, 4, {} };
+    d.tensors[9]     = { state_va, { sv, sv, hv, 0, 0 }, 4, {} };
+    d.tensors[10]    = { ggml::gaudi::gaudi_scalar_f32(fd, gdn_blk.eps_n), { 1, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[11]    = { ggml::gaudi::gaudi_scalar_f32(fd, gdn_blk.inv_n), { 1, 0, 0, 0, 0 }, 4, {} };
+    d.n_inputs       = 10;
+    d.n_outputs      = 2;
+    return d;
+}
+
+// Fire the block at the state CPY. Returns true when the block replaced the
+// CPY (fused), false when the shipped path must run (check mode or fallback).
+bool gdn_blk_fire(ggml::gaudi::launcher & l, ggml_tensor * cpy_dst) {
+    if (!gdn_blk.got_beta || !gdn_blk.got_sp || !gdn_blk.got_gate || !gdn_blk.got_norm[0] ||
+        !gdn_blk.got_norm[1] || !gdn_blk.got_scale[0] || !gdn_blk.got_scale[1] ||
+        gdn_blk.q_raw == nullptr || gdn_blk.k_raw == nullptr || gdn_blk.v == nullptr ||
+        gdn_blk.alpha_raw == nullptr || gdn_blk.dt == nullptr || gdn_blk.amul == nullptr ||
+        gdn_blk.s_in == nullptr) {
+        return false;
+    }
+    const uint32_t sv = (uint32_t) gdn_blk.s_in->ne[0];
+    const uint32_t hv = (uint32_t) gdn_blk.v->ne[1];
+    const uint32_t nt = (uint32_t) gdn_blk.v->ne[2];
+    if ((sv != 64 && sv != 128) || hv == 0 || nt == 0 || gdn_blk.v->ne[3] != 1 ||
+        cpy_dst->ne[1] != 1) {
+        return false;  // the kernel's shape contract (single sequence)
+    }
+    const int fd = l.device_fd();
+    if (fd < 0) {
+        return false;
+    }
+
+    const uint64_t attn_va  = gaudi_tensor_addr(gdn_blk.gdn_dst, fd);
+    const uint64_t state_va = gaudi_tensor_addr(cpy_dst, fd);
+    const size_t   attn_b   = (size_t) sv * hv * nt * 4;
+    const size_t   state_b  = (size_t) sv * sv * hv * 4;
+
+    const int check = gdn_block_check();
+    if (check == 0) {
+        if (gdn_block_on() && !l.real_device()) {
+            return false;  // the mock has no block body
+        }
+        if (l.launch(gdn_blk_desc(l, attn_va, state_va, sv, hv, nt)) != 0) {
+            return false;
+        }
+        gdn_blk = gdn_blk_state{};
+        return true;  // the CPY is skipped: the block wrote the cache directly
+    }
+
+    // ---- the in-run comparison (the d4chk pattern) -------------------------
+    // Both arms run on the same bytes in the same pass: the block into one
+    // scratch pool, the unfused chain (the held launches + the GDN) into its
+    // real tensors. Then compare bitwise and let the shipped path produce the
+    // graph's result.
+    const uint64_t pool = l.scratch(attn_b + state_b + 0x10000);
+    if (pool == 0) {
+        return false;
+    }
+    const uint64_t sa = pool;
+    const uint64_t ss = pool + ((attn_b + 63) & ~(size_t) 63);
+    const ggml::gaudi::gaudi_launch_desc blk = gdn_blk_desc(l, sa, ss, sv, hv, nt);
+    if (check == 2) {
+        l.synchronize();
+    }
+    const bool ok_blk = l.launch(blk) == 0;
+    for (int i = 0; i < gdn_blk.n_held; i++) {
+        l.launch(gdn_blk.held[i]);
+    }
+    const bool ok_ref = l.launch(gdn_blk.gdn_d) == 0;
+    if (!ok_blk || !ok_ref || l.synchronize() != 0) {
+        gdn_blk = gdn_blk_state{};
+        return false;
+    }
+
+    std::vector<float> ra(attn_b / 4), rb(attn_b / 4), sblk(state_b / 4), sref(state_b / 4);
+    l.read_bytes(sa, ra.data(), attn_b);
+    ggml_backend_tensor_get(gdn_blk.gdn_dst, rb.data(), 0, attn_b);
+    l.read_bytes(ss, sblk.data(), state_b);
+    ggml_backend_tensor_get(gdn_blk.gdn_dst, sref.data(), attn_b, state_b);  // state sits after attn
+
+    auto cmp = [](const std::vector<float> & x, const std::vector<float> & y) {
+        size_t bad = 0;
+        float  mx  = 0.0f;
+        for (size_t i = 0; i < x.size(); i++) {
+            if (memcmp(&x[i], &y[i], sizeof(float)) != 0) {
+                bad++;
+                const float dd = fabsf(x[i] - y[i]);
+                if (dd > mx) {
+                    mx = dd;
+                }
+            }
+        }
+        return std::make_pair(bad, mx);
+    };
+    const auto ca = cmp(ra, rb);
+    const auto cs = cmp(sblk, sref);
+    fprintf(stderr, "[gaudi-gdnblk] %s nt %u: attn bad %zu/%zu max %.3g | state bad %zu/%zu max %.3g\n",
+            gdn_name(gdn_blk.gdn_dst), nt, ca.first, ra.size(), (double) ca.second, cs.first,
+            sblk.size(), (double) cs.second);
+    gdn_blk = gdn_blk_state{};
+    return false;  // the unfused chain wrote the real outputs; the CPY still runs
+}
+
+}  // namespace
+
+bool gaudi_gdn_block_flush(ggml::gaudi::launcher & l) {
+    if (!gdn_blk.armed) {
+        return true;
+    }
+    gdn_blk_replay(l);  // the graph ended with a held tower: ship it whole
+    return true;
+}
+
+bool gaudi_gdn_block_enabled() {
+    return gdn_block_on();
+}
+
 // GEMV dispatch names: gemv_f32 is one output row per work item; the block
 // variants (H4 Phase 2 / K1) give each work item R rows so R accumulator
 // chains cover the latency-bound single-stream load path. String literals on
@@ -1792,6 +2148,18 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     // gate it pairs with. That keeps the hold window to exactly one node.
     if (d4_state.armed && !d4_pairs(dst) && !gaudi_d4_flush(l)) {
         return false;
+    }
+    // h36 item 1: while the delta block is armed, a node that consumes a held
+    // output (and is not the state CPY that fires the block) forces the held
+    // launches out first. Same rule as D4: the fallback is unconditional.
+    if (gdn_blk.armed && !gdn_blk_is_state_cpy(dst)) {
+        bool reads_held = false;
+        for (int i = 0; i < GGML_MAX_SRC && !reads_held; i++) {
+            reads_held = gdn_blk_reads_held(dst->src[i]);
+        }
+        if (reads_held) {
+            gdn_blk_replay(l);
+        }
     }
     if (op_trace_on()) {
         const int fdt = l.device_fd();
@@ -1879,6 +2247,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
+                if (gdn_blk_try_hold(l, dst, d)) {
+                    return true;
+                }
                 return l.launch(d) == 0;
             }
         case GGML_OP_GLU:
@@ -1931,6 +2302,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
+                if (gdn_blk_try_hold(l, dst, d)) {
+                    return true;
+                }
                 return l.launch(d) == 0;
             }
         case GGML_OP_SCALE:
@@ -1964,6 +2338,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.tensors[2]     = gaudi_tensor_view_flat(dst, l.device_fd());
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
+                if (gdn_blk_try_hold(l, dst, d)) {
+                    return true;
+                }
                 return l.launch(d) == 0;
             }
         case GGML_OP_UNARY:
@@ -1990,6 +2367,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.tensors[1]     = gaudi_tensor_view_flat(dst, l.device_fd());
                 d.n_inputs       = 1;
                 d.n_outputs      = 1;
+                if (gdn_blk_try_hold(l, dst, d)) {
+                    return true;
+                }
                 return l.launch(d) == 0;
             }
         case GGML_OP_ROPE:
@@ -2086,6 +2466,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 }
                 const uint64_t n = (uint64_t) ggml_nelements(dst);
 
+                // h36 item 1: the state write-back is where the block fires.
+                // The kernel writes the cache directly, so the copy is skipped
+                // when the block replaced it; in check mode the copy still runs.
+                if (gdn_blk_is_state_cpy(dst) && gdn_blk_fire(l, dst)) {
+                    return true;
+                }
+
                 ggml::gaudi::gaudi_launch_desc d = {};
                 d.kernel_name    = "ggml_copy_f32";
                 d.index_space[0] = (uint32_t) ((n + 63) / 64);
@@ -2161,6 +2548,20 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 }
                 d.n_inputs  = 6;
                 d.n_outputs = 2;
+                // h36 item 1: hold the recurrence when the block resolved every
+                // operand; the state CPY (the next node) fires the block. If
+                // the resolution is incomplete the held launches are replayed
+                // and this dispatch runs on the shipped path.
+                if (gdn_block_on() && gdn_blk.armed && gdn_blk.got_beta && gdn_blk.got_sp &&
+                    gdn_blk.got_gate && gdn_blk.got_norm[0] && gdn_blk.got_norm[1] &&
+                    gdn_blk.got_scale[0] && gdn_blk.got_scale[1] && !gdn_blk.got_gdn) {
+                    gdn_blk.got_gdn = true;
+                    gdn_blk.gdn_d   = d;
+                    gdn_blk.gdn_dst = dst;
+                    gdn_blk.s_in    = st;
+                    gdn_blk.v       = v;
+                    return true;
+                }
                 return l.launch(d) == 0;
             }
         case GGML_OP_SET_ROWS:

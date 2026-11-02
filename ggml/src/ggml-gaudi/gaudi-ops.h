@@ -51,6 +51,13 @@ void gaudi_quant_cache_reset();
 // with one held) and is a no-op when GGML_GAUDI_D4 is off.
 bool gaudi_d4_flush(ggml::gaudi::launcher & l);
 
+// h36 item 1: the qwen3.5 delta-net block holds the tower's ops between the
+// beta sigmoid and the state CPY, then fires one kernel. Flush ships any
+// still-held tower at a graph boundary; enabled() is the claim gate (the block
+// needs the unary/scale ops claimed, and the mock has neither).
+bool gaudi_gdn_block_flush(ggml::gaudi::launcher & l);
+bool gaudi_gdn_block_enabled();
+
 namespace ggml::gaudi {
 // create-or-get the N-fastest device copy of a GEMV weight (0 on failure)
 uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w);

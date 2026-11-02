@@ -680,6 +680,15 @@ struct ggml_backend_gaudi_context {
             return GGML_STATUS_FAILED;
         }
 
+        // h36 item 1: same backstop for the delta block (the state CPY is the
+        // normal trigger; a graph that ends inside the tower ships it whole).
+        if (!gaudi_gdn_block_flush(*ctx->launcher)) {
+            GGML_LOG_ERROR("%s: GDN block held launch failed\n", __func__);
+            ctx->launcher->set_pipeline(false);
+            ctx->launcher->synchronize();
+            return GGML_STATUS_FAILED;
+        }
+
         ctx->launcher->set_pipeline(false);
         // S20: close the graph without retiring its last pass. The host then
         // builds and runs the next graph's splits (the 27B's CPU-side delta
@@ -1048,7 +1057,7 @@ struct ggml_backend_gaudi_device_impl {
         // SCALE is also a prerequisite for the `-nkvo 0` route, where the
         // recurrent cache is device-resident and an unclaimed op aborts.
         if (op->op == GGML_OP_SCALE) {
-            if (!env_on("GGML_GAUDI_CLAIM_EXTRA")) {
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled()) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];
@@ -1082,7 +1091,7 @@ struct ggml_backend_gaudi_device_impl {
         // (gelu, relu, exp, ...) stays on the CPU until something needs it.
         // Opt-in for the same measured reason as SCALE above (h19's switch).
         if (op->op == GGML_OP_UNARY) {
-            if (!env_on("GGML_GAUDI_CLAIM_EXTRA")) {
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled()) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];
