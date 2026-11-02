@@ -2023,7 +2023,7 @@ ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t 
     const int fd = l.device_fd();
     ggml::gaudi::gaudi_launch_desc d = {};
     d.kernel_name    = "ggml_gdn_block_f32";
-    d.index_space[0] = hv * 8;  // GDN_ROW_BLOCKS
+    d.index_space[0] = hv * 4;  // GDN_ROW_BLOCKS (h40 probe 2: see the kernel)
     d.tensors[0]     = gdn_blk_strided(gdn_blk.q_pre, sv, (uint32_t) gdn_blk.q_pre->ne[1], nt, fd);
     d.tensors[1]     = gdn_blk_strided(gdn_blk.k_pre, sv, (uint32_t) gdn_blk.k_pre->ne[1], nt, fd);
     d.tensors[2]     = gdn_blk_strided(gdn_blk.v, sv, hv, nt, fd);

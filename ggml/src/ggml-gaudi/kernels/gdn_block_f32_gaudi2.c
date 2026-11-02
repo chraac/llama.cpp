@@ -43,7 +43,14 @@
 
 #include "sync_gaudi2.h"
 
-#define GDN_ROW_BLOCKS 8
+// h40 probe 2: the block's OWN row split -- 4 blocks of 32 rows per head where
+// the GDN keeps 8 of 16. The damage follows the row range, not the item index
+// (h39 probes 1 and 2a), so this is the discriminator: odd items now own rows
+// 32-63 / 96-127 instead of 16-31 / 48-63 / .... If the mask moves to the odd
+// item ranges it follows the item/row-block boundary; if it stays on rows
+// 16-31 / 48-63 / ... it is a property of the address range itself.
+// Keep in sync with gdn_blk_desc() in gaudi-ops.cpp (probe: hv * 4).
+#define GDN_ROW_BLOCKS 4
 
 // l2norm(x) for one (head, token) row: the graph's rms_norm has already run
 // (it stays on the CPU for a strided conv-output view), so this is only the
