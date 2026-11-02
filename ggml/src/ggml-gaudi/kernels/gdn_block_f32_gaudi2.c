@@ -62,14 +62,23 @@
 // one token's pass over this item's row range; SRC is s_in on the first token
 // and s_out after it (the recurrence is sequential in t)
 //
+// h39: the t > 0 iterations read the rows this same item stored at t-1, and
+// `st_tnsr -> ld_tnsr` is not ordered on this part -- the data cache is
+// per-TPC and its own stores do not invalidate resident lines. Measured on the
+// card: at nt=2 every block was EXACT at token 0 and diverged at token 1 in
+// half the row blocks (the lines that had been evicted read correct data, the
+// resident ones stale). The simulator models coherent memory and cannot see
+// this. Hence the invalidate before the loads and the flush after the stores.
+//
 // Register budget: this kernel must not spill (see check_no_vlm.cmake and the
 // h14 stale-spill trap -- at -O2 the allocator emitted 15 st_l_v pairs, the
 // simulator still passed and the card computed garbage). Live across the row
-// loop is therefore only the two per-token scales, exp(g), sigmoid(beta),
-// k.q and 1/sqrt(S_v); the q/k rows are loaded per row exactly as the
-// recurrence kernel loads them. That form allocates with zero spills at -O2.
+// loop is therefore only the per-token scalars, k.q and 1/sqrt(S_v); the q/k
+// rows are loaded per row exactly as the recurrence kernel loads them. That
+// form allocates with zero spills at -O2.
 #define GDN_TOKEN(SRC, T)                                                                    \
     {                                                                                        \
+        cache_invalidate(SW_D);                                                              \
         const float64 eg = v_exp_f32(gt);                                                    \
         const float64 kq = v_f32_reduce_add(v_f32_mac_b(                                     \
             v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  kh, T, 0, 0}, k), sk),                   \
@@ -98,6 +107,11 @@
             const float64 oa = v_f32_mul_b(v_f32_mac_b(d, kq, mqa), inv_sqrt);               \
             v_f32_st_tnsr_partial((int5) {j, h, T, 0, 0}, attn, oa, 0, 0);                   \
         }                                                                                    \
+        /* h39: token t+1 re-reads the rows this item just stored, and the TPC */            \
+        /* data cache is not coherent with its own store queue for that pattern */           \
+        /* (the sim models coherent memory and cannot see it). Flush the stores; */          \
+        /* the next token's GDN_TOKEN start invalidates before it loads.          */          \
+        cache_flush();                                                                       \
     }
 
 // the two gates for one (head, token), read from the tower's own launches.
