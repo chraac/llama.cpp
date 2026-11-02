@@ -33,7 +33,12 @@
 #include <cstdint>
 #include <vector>
 
-#define GAUDI_MAX_TENSORS 8
+// h32: 8 -> 12. A fused delta block (q,k,v, conv state in/out, conv kernel,
+// gate/beta raw, recurrent state in/out, output) needs 11 operands, and an
+// affine Q4_K gate/up pair needs 11. The hardware descriptor has 16 tensor
+// slots (3 are the sync words) and gaudi-cb.cpp emits one TCL write per
+// ACTUAL operand, so a larger array changes no existing kernel's image.
+#define GAUDI_MAX_TENSORS 12
 #define GAUDI_MAX_DIMS    5
 
 namespace ggml::gaudi {
