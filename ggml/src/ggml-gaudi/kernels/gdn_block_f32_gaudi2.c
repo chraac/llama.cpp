@@ -45,77 +45,84 @@
 // stays on the CPU for a strided conv-output view), so the input here is the
 // RMS-normed tensor and only the SCALE factor is applied -- the same single
 // multiply scale_f32 does. Otherwise the block owns the whole l2 norm.
-#define GDN_L2NORM(X, T, HX, XN0, XN1)                                                \
-    {                                                                                 \
-        float64 sc = 1.0f;                                                            \
-        if (eps_s >= 0.0f)                                                            \
-        {                                                                             \
-            float64 ssq = 0.0f;                                                       \
-            for (int kk = 0; kk < SV; kk += 64)                                       \
-            {                                                                         \
-                const float64 xk = v_f32_ld_tnsr_b((int5) {kk, HX, T, 0, 0}, X);       \
-                ssq = v_f32_mac_b(xk, xk, ssq);                                       \
-            }                                                                         \
-            const float64 red  = v_f32_reduce_add(ssq);                               \
-            const float64 ssum = v_f32_shuffle_b(red, (uchar256) 0x80, 0, red);       \
+//
+// Only the resulting per-(head, token) scale is kept: the operand rows are
+// re-loaded inside the row loop, which is what keeps this kernel out of VLM
+// (see GDN_TOKEN).
+#define GDN_L2NORM(X, T, HX, SC)                                                     \
+    {                                                                                \
+        float64 sc = 1.0f;                                                           \
+        if (eps_s >= 0.0f)                                                           \
+        {                                                                            \
+            float64 ssq = 0.0f;                                                      \
+            for (int kk = 0; kk < SV; kk += 64)                                      \
+            {                                                                        \
+                const float64 xk = v_f32_ld_tnsr_b((int5) {kk, HX, T, 0, 0}, X);      \
+                ssq = v_f32_mac_b(xk, xk, ssq);                                      \
+            }                                                                        \
+            const float64 red  = v_f32_reduce_add(ssq);                              \
+            const float64 ssum = v_f32_shuffle_b(red, (uchar256) 0x80, 0, red);      \
             const float64 mean = v_f32_add_b(v_f32_mul_b(ssum, 1.0f / (float) SV), eps_n); \
-            sc = v_rsqrt_f32(mean);                                                   \
-        }                                                                             \
-        const float64 x0 = v_f32_ld_tnsr_b((int5) {0, HX, T, 0, 0}, X);               \
-        XN0 = v_f32_mul_b(v_f32_mul_b(x0, sc), inv_n);                                \
-        XN1 = 0.0f;                                                                   \
-        if (SV > 64)                                                                  \
-        {                                                                             \
-            const float64 x1 = v_f32_ld_tnsr_b((int5) {64, HX, T, 0, 0}, X);           \
-            XN1 = v_f32_mul_b(v_f32_mul_b(x1, sc), inv_n);                            \
-        }                                                                             \
+            sc = v_rsqrt_f32(mean);                                                  \
+        }                                                                            \
+        SC = v_f32_mul_b(sc, inv_n);                                                 \
     }
 
 // one token's pass over this item's row range; SRC is s_in on the first token
 // and s_out after it (the recurrence is sequential in t)
-#define GDN_TOKEN(SRC, T)                                                                     \
-    {                                                                                         \
-        const float64 eg = v_exp_f32(gt);                                                     \
-        const float64 kq = v_f32_reduce_add(v_f32_mac_b(kn0, qn0, v_f32_mul_b(kn1, qn1)));    \
-                                                                                              \
-        for (int j = r0; j < r1; j += 2)                                                      \
-        {                                                                                     \
-            const float64 a0 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  j, h, 0, 0}, SRC), eg);\
-            const float64 a1 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, j, h, 0, 0}, SRC), eg);\
-            const float64 b0 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  j + 1, h, 0, 0}, SRC), eg);\
-            const float64 b1 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, j + 1, h, 0, 0}, SRC), eg);\
-                                                                                              \
-            const float64 mka = v_f32_reduce_add(v_f32_mac_b(a0, kn0, v_f32_mul_b(a1, kn1))); \
-            const float64 mqa = v_f32_reduce_add(v_f32_mac_b(a0, qn0, v_f32_mul_b(a1, qn1))); \
-            const float64 mkb = v_f32_reduce_add(v_f32_mac_b(b0, kn0, v_f32_mul_b(b1, kn1))); \
-            const float64 mqb = v_f32_reduce_add(v_f32_mac_b(b0, qn0, v_f32_mul_b(b1, qn1))); \
-                                                                                              \
-            const float64 vja = s_f32_ld_g(gen_addr((int5) {j, h, T, 0, 0}, v));              \
-            const float64 vjb = s_f32_ld_g(gen_addr((int5) {j + 1, h, T, 0, 0}, v));          \
-            const float64 da  = v_f32_mul_b(v_f32_sub_b(vja, mka), bet);                      \
-            const float64 db  = v_f32_mul_b(v_f32_sub_b(vjb, mkb), bet);                      \
-                                                                                              \
-            v_f32_st_tnsr((int5) {0,  j, h, 0, 0}, s_out, v_f32_mac_b(kn0, da, a0));          \
-            v_f32_st_tnsr((int5) {64, j, h, 0, 0}, s_out, v_f32_mac_b(kn1, da, a1));          \
-            v_f32_st_tnsr((int5) {0,  j + 1, h, 0, 0}, s_out, v_f32_mac_b(kn0, db, b0));      \
-            v_f32_st_tnsr((int5) {64, j + 1, h, 0, 0}, s_out, v_f32_mac_b(kn1, db, b1));      \
-                                                                                              \
-            const float64 oa = v_f32_mul_b(v_f32_mac_b(da, kq, mqa), inv_sqrt);               \
-            const float64 ob = v_f32_mul_b(v_f32_mac_b(db, kq, mqb), inv_sqrt);               \
-            v_f32_st_tnsr_partial((int5) {j, h, T, 0, 0}, attn, oa, 0, 0);                    \
-            v_f32_st_tnsr_partial((int5) {j + 1, h, T, 0, 0}, attn, ob, 0, 0);                \
-        }                                                                                     \
+//
+// Register budget: this kernel must not spill (see check_no_vlm.cmake and the
+// h14 stale-spill trap -- at -O2 the allocator emitted 15 st_l_v pairs, the
+// simulator still passed and the card computed garbage). Live across the row
+// loop is therefore only the two per-token scales, exp(g), sigmoid(beta),
+// k.q and 1/sqrt(S_v); the q/k rows are loaded per row exactly as the
+// recurrence kernel loads them. That form allocates with zero spills at -O2.
+#define GDN_TOKEN(SRC, T)                                                                    \
+    {                                                                                        \
+        const float64 eg = v_exp_f32(gt);                                                    \
+        const float64 kq = v_f32_reduce_add(v_f32_mac_b(                                     \
+            v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  kh, T, 0, 0}, k), sk),                   \
+            v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  qh, T, 0, 0}, q), sq),                   \
+            v_f32_mul_b(v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, kh, T, 0, 0}, k), sk),       \
+                        v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, qh, T, 0, 0}, q), sq))));    \
+                                                                                             \
+        for (int j = r0; j < r1; ++j)                                                        \
+        {                                                                                    \
+            const float64 a0 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  j, h, 0, 0}, SRC), eg); \
+            const float64 a1 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, j, h, 0, 0}, SRC), eg); \
+            const float64 k0 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  kh, T, 0, 0}, k), sk);  \
+            const float64 k1 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, kh, T, 0, 0}, k), sk);  \
+            const float64 q0 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {0,  qh, T, 0, 0}, q), sq);  \
+            const float64 q1 = v_f32_mul_b(v_f32_ld_tnsr_b((int5) {64, qh, T, 0, 0}, q), sq);  \
+                                                                                             \
+            const float64 mka = v_f32_reduce_add(v_f32_mac_b(a0, k0, v_f32_mul_b(a1, k1)));  \
+            const float64 mqa = v_f32_reduce_add(v_f32_mac_b(a0, q0, v_f32_mul_b(a1, q1)));  \
+                                                                                             \
+            const float64 vj = s_f32_ld_g(gen_addr((int5) {j, h, T, 0, 0}, v));              \
+            const float64 d  = v_f32_mul_b(v_f32_sub_b(vj, mka), bet);                       \
+                                                                                             \
+            v_f32_st_tnsr((int5) {0,  j, h, 0, 0}, s_out, v_f32_mac_b(k0, d, a0));           \
+            v_f32_st_tnsr((int5) {64, j, h, 0, 0}, s_out, v_f32_mac_b(k1, d, a1));           \
+                                                                                             \
+            const float64 oa = v_f32_mul_b(v_f32_mac_b(d, kq, mqa), inv_sqrt);               \
+            v_f32_st_tnsr_partial((int5) {j, h, T, 0, 0}, attn, oa, 0, 0);                   \
+        }                                                                                    \
     }
 
-// the two gates for one (head, token), as unary_f32 + add + mul compute them
-#define GDN_GATES(T)                                                                          \
+// the two gates for one (head, token), as unary_f32 + add + mul compute them.
+// dt/amul are re-loaded per token rather than kept live across the row loop:
+// two more scalar loads are free next to an 8-row pass, and they buy back two
+// VRF entries (see GDN_TOKEN).
+#define GDN_GATES(T)                                                                         \
+    const float64 dth = s_f32_ld_g(gen_addr((int5) {h, 0, 0, 0, 0}, dt));                    \
+    const float64 amh = s_f32_ld_g(gen_addr((int5) {h, 0, 0, 0, 0}, amul));                  \
     const float64 bt  = s_f32_ld_g(gen_addr((int5) {0, h, T, 0, 0}, beta));                  \
     const float64 al  = s_f32_ld_g(gen_addr((int5) {h, T, 0, 0, 0}, alpha));                 \
-    const float64 alb = v_f32_add_b(al, dth);                                                 \
-    const float64 sp  = v_f32_add_b(v_f32_max_b(alb, 0.0f),                                   \
-                                    v_log_f32(v_f32_add_b(1.0f,                               \
-                                        v_exp_f32(v_f32_mul_b(v_f32_abs_b(alb), -1.0f)))));   \
-    const float64 gt  = v_f32_mul_b(sp, amh);                                                 \
+    const float64 alb = v_f32_add_b(al, dth);                                                \
+    const float64 sp  = v_f32_add_b(v_f32_max_b(alb, 0.0f),                                  \
+                                    v_log_f32(v_f32_add_b(1.0f,                              \
+                                        v_exp_f32(v_f32_mul_b(v_f32_abs_b(alb), -1.0f)))));  \
+    const float64 gt  = v_f32_mul_b(sp, amh);                                                \
     const float64 bet = v_sigmoid_f32(bt);
 
 // inputs first, then outputs: the launcher's dependency registration keys on
@@ -151,23 +158,20 @@ void main(tensor q, tensor k, tensor v, tensor beta, tensor alpha, tensor dt, te
         const int r0 = b * RP;
         const int r1 = r0 + RP;
 
-        const float64 dth = s_f32_ld_g(gen_addr((int5) {h, 0, 0, 0, 0}, dt));
-        const float64 amh = s_f32_ld_g(gen_addr((int5) {h, 0, 0, 0, 0}, amul));
-
         if (NT > 0)
         {
             GDN_GATES(0)
-            float64 qn0, qn1, kn0, kn1;
-            GDN_L2NORM(q, 0, qh, qn0, qn1)
-            GDN_L2NORM(k, 0, kh, kn0, kn1)
+            float64 sq, sk;
+            GDN_L2NORM(q, 0, qh, sq)
+            GDN_L2NORM(k, 0, kh, sk)
             GDN_TOKEN(s_in, 0)
         }
         for (int t = 1; t < NT; ++t)
         {
             GDN_GATES(t)
-            float64 qn0, qn1, kn0, kn1;
-            GDN_L2NORM(q, t, qh, qn0, qn1)
-            GDN_L2NORM(k, t, kh, kn0, kn1)
+            float64 sq, sk;
+            GDN_L2NORM(q, t, qh, sq)
+            GDN_L2NORM(k, t, kh, sk)
             GDN_TOKEN(s_out, t)
         }
     }

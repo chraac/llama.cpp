@@ -555,7 +555,7 @@ endforeach()
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
-foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4)
+foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null
@@ -619,7 +619,7 @@ target_include_directories(ggml_gaudi_kernels_glue PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/glue ${HABANATOOLS_INCLUDE})
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
-foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 gated_delta_net_f32 flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q8_0 gemv_mxfp4 gemv_q6_k gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32)
+foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 gated_delta_net_f32 flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q8_0 gemv_mxfp4 gemv_q6_k gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32 gdn_block_f32)
     add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue

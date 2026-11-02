@@ -201,7 +201,7 @@ struct SimTensor {
 
 class SimHarness {
   public:
-    static constexpr size_t MAX_TENSORS  = 8;
+    static constexpr size_t MAX_TENSORS  = 16;  // gdn_block: 12 operands + 3 ordering
     static constexpr size_t ISA_BUF_SIZE = 1024 * 1024;
 
     tpc_lib_api::HabanaKernelParams      in_defs  = {};

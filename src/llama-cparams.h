@@ -42,6 +42,12 @@ struct llama_cparams {
     bool fused_gdn_ar;       // use fused gated delta net (autoregressive)
     bool fused_gdn_ch;       // use fused gated delta net (chunked)
     bool auto_fgdn;
+    // h37: the backend fuses the delta-net tower into the GDN launch and reads
+    // the tower's raw projections (pre-SCALE q/k, the beta/alpha projections)
+    // at the GDN. ggml's allocator frees a tensor at its last consumer, so the
+    // graph must carry them as extra srcs of the GDN to keep them live. Only a
+    // backend that advertises the block sets this; every other path is untouched.
+    bool fused_gdn_block;
     bool fused_lid;          // use fused lightning indexer
     bool auto_flid;
     bool fused_dsv4_hc_pre;

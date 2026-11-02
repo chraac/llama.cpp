@@ -1440,18 +1440,28 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
         const char * v = getenv("GGML_GAUDI_D4_Q4_CHECK");
         return v != nullptr && v[0] != '\0';
     }();
+    // h37 item 0 is its own arm: an 8-record descriptor for the single kernel
+    // leaves its mail parameters unbound, so the kernel cannot publish and a
+    // batch pass waiting on that op's word would time out. CHECK=3 runs it and
+    // is expected to be paired with GGML_GAUDI_BATCH=0; the default check
+    // (CHECK=1) does not issue it at all.
+    static const bool d4_check_s8 = [] {
+        const char * v = getenv("GGML_GAUDI_D4_Q4_CHECK");
+        return v != nullptr && v[0] == '3' && v[1] == '\0';
+    }();
     if (ok && d4_check_on && d4_state.dst != nullptr) {
         const ggml_tensor * up_t   = cur_is_up ? cur_dst : d4_state.dst;
         const ggml_tensor * gate_t = cur_is_up ? d4_state.dst : cur_dst;
         const size_t        bytes  = (size_t) ggml_nbytes(up_t);
         if (bytes != 0 && ggml_nbytes(gate_t) == bytes) {
-            const uint64_t pool = l.scratch(11 * bytes + 0x10000);
+            const uint64_t pool = l.scratch((d4_check_s8 ? 12 : 11) * bytes + 0x10000);
             if (pool != 0) {
                 // [0] single up ref   [1] single gate ref   [2] single up again
                 // [3] fused re-run up [4] fused re-run gate  [5] proj-0 + up data
                 // [6] proj-0 + gate data                     [7] proj-1 + up data
                 // [8] proj-0 + up data written by the p1u probe (ignored)
                 // [9] dup operands out_a  [10] dup operands out_b (h36 control)
+                // [11] the single kernel under an 8-record descriptor (h37)
                 const uint64_t va = pool;
                 const uint64_t vb = pool + bytes;
                 const uint64_t vc = pool + 2 * bytes;
@@ -1463,6 +1473,7 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                 const uint64_t f3 = pool + 8 * bytes;
                 const uint64_t da = pool + 9 * bytes;
                 const uint64_t db = pool + 10 * bytes;
+                const uint64_t s8a = pool + 11 * bytes;
                 const bool     q4 = strstr(kernel_name, "q4_0") != nullptr;
                 auto out_view = [](const ggml_tensor * t, uint64_t addr) {
                     return ggml::gaudi::gaudi_tensor_view{
@@ -1520,9 +1531,27 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                 dup.tensors[5] = f.tensors[3];
                 dup.tensors[6] = out_view(up_t, da);
                 dup.tensors[7] = out_view(up_t, db);
+                // h37 item 0: the single kernel under an 8-record descriptor.
+                // Its ELF has 8 tensor parameters -- the 5 data records plus
+                // three mail/publish records at 5-7 -- while the launcher
+                // normally binds only the 5 data records. Declaring 7 inputs +
+                // 1 output makes the launch form carry eight records, the same
+                // total the pair's 6+2 has, with the same operand records in
+                // 0-4. The trailing records are empty: in per-op mode that is
+                // exactly what the single's own mail parameters hold, so this
+                // arm is run with GGML_GAUDI_BATCH=0 (a bound mailbox would
+                // make the single kernel publish from the pair's layout).
+                ggml::gaudi::gaudi_launch_desc s8 = a;
+                s8.tensors[4] = out_view(up_t, s8a);
+                s8.tensors[5] = {};
+                s8.tensors[6] = {};
+                s8.tensors[7] = {};
+                s8.n_inputs   = 7;
+                s8.n_outputs  = 1;
+                const bool ok_s8 = !d4_check_s8 || l.launch(s8) == 0;
                 if (l.launch(a) == 0 && l.launch(b) == 0 && l.launch(a2) == 0 && l.launch(fr) == 0 &&
                     l.launch(p0u) == 0 && l.launch(p0g) == 0 && l.launch(p1u) == 0 && l.launch(dup) == 0 &&
-                    l.synchronize() == 0) {
+                    ok_s8 && l.synchronize() == 0) {
                     const size_t       nf = bytes / sizeof(float);
                     std::vector<float> vf(nf), vg(nf);
                     std::vector<float> ra(nf), rb(nf), rc(nf), rd(nf), re(nf), r0(nf), r1(nf), r2(nf);
@@ -1539,6 +1568,10 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                     l.read_bytes(f2, r2.data(), bytes);
                     l.read_bytes(da, rda.data(), bytes);
                     l.read_bytes(db, rdb.data(), bytes);
+                    std::vector<float> r8(nf);
+                    if (d4_check_s8) {
+                        l.read_bytes(s8a, r8.data(), bytes);
+                    }
                     auto cmp = [nf](const std::vector<float> & x, const std::vector<float> & y,
                                     size_t & bad, float & mx) {
                         bad = 0;
@@ -1574,6 +1607,11 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                     float  mdup = 0.0f;
                     cmp(rda, rdb, bdup, mdup);  // the two halves on the same plane
                     cmp(rda, ra, bdupr, mdup);  // dup half vs the single reference
+                    size_t b8 = 0;
+                    float  m8 = 0.0f;
+                    if (d4_check_s8) {
+                        cmp(r8, ra, b8, m8);  // h37: single under 8 records vs its 5-record ref
+                    }
                     // h35: ONE host search, for the first failing pair of the
                     // process. It recomputes the kernel's exact arithmetic on
                     // every row of both weight planes from the ORIGINAL Q4_0
@@ -1702,9 +1740,10 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                     fprintf(stderr, "[gaudi-d4chk] %s/%s n %u nt %u: up bad %zu/%zu max %.3g | "
                                     "gate bad %zu max %.3g | ctl bad %zu | frun bad %zu | "
                                     "swap %zu | p0u %zu | p0g %zu | p1u %zu | dup bad %zu ref %zu | "
+                                    "s8 bad %zu | "
                                     "up0 %08x/%08x | gate0 %08x/%08x | xq %llx wq %llx/%llx out %llx\n",
                             up_t->name, gate_t->name, (uint32_t) up_t->ne[0], n_tok, bu, nf,
-                            (double) mu, bg, (double) mg, bc, br, bs, b0, b1, b2, bdup, bdupr, ub, ur,
+                            (double) mu, bg, (double) mg, bc, br, bs, b0, b1, b2, bdup, bdupr, b8, ub, ur,
                             gb, gr, (unsigned long long) f.tensors[0].device_addr,
                             (unsigned long long) f.tensors[2].device_addr,
                             (unsigned long long) f.tensors[4].device_addr,
@@ -2104,6 +2143,17 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
                     "[gaudi-gdnblk] ops q %.4g %.4g | k %.4g %.4g | v %.4g %.4g | beta %.4g | alpha %.4g | dt %.4g | a %.4g\n",
                     (double) rq[0], (double) rq[1], (double) rk[0], (double) rk[1], (double) rv[0],
                     (double) rv[1], (double) rb[0], (double) ra2[0], (double) rd[0], (double) rm[0]);
+            // h37: is the graph carrying the tower's raw projections as the
+            // GDN's own srcs (the liveness fix), and are they the very tensors
+            // the held ops resolved?
+            fprintf(stderr,
+                    "[gaudi-gdnblk] liveness: gdn src6..9 %p %p %p %p | q_pre %p k_pre %p beta_raw %p alpha_raw %p | "
+                    "match %d%d%d%d\n",
+                    (void *) gdn_dst->src[6], (void *) gdn_dst->src[7], (void *) gdn_dst->src[8],
+                    (void *) gdn_dst->src[9], (void *) gdn_blk.q_pre, (void *) gdn_blk.k_pre,
+                    (void *) gdn_blk.beta_raw, (void *) gdn_blk.alpha_raw,
+                    (int) (gdn_dst->src[6] == gdn_blk.q_pre), (int) (gdn_dst->src[7] == gdn_blk.k_pre),
+                    (int) (gdn_dst->src[8] == gdn_blk.beta_raw), (int) (gdn_dst->src[9] == gdn_blk.alpha_raw));
         }
     }
     const uint64_t attn_va  = gaudi_tensor_addr(gdn_dst, fd);
@@ -2133,6 +2183,23 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
     const uint64_t sa = pool;
     const uint64_t ss = pool + ((attn_b + 63) & ~(size_t) 63);
     const ggml::gaudi::gaudi_launch_desc blk = gdn_blk_desc(l, sa, ss, sv, hv, nt);
+    {
+        static bool once = false;
+        if (!once) {
+            once = true;
+            for (int i = 0; i < 12; i++) {
+                const ggml::gaudi::gaudi_tensor_view & v = blk.tensors[i];
+                fprintf(stderr,
+                        "[gaudi-gdnblk] desc %d: addr 0x%llx dims {%u,%u,%u,%u} es %u "
+                        "strides {%u,%u,%u} %s\n",
+                        i, (unsigned long long) v.device_addr, v.dims[0], v.dims[1], v.dims[2],
+                        v.dims[3], v.element_size, v.strides[0], v.strides[1], v.strides[2],
+                        i < (int) blk.n_inputs ? "in" : "out");
+            }
+            fprintf(stderr, "[gaudi-gdnblk] desc index_space %u  sv %u hv %u nt %u\n",
+                    blk.index_space[0], sv, hv, nt);
+        }
+    }
     if (check == 2) {
         l.synchronize();
     }
@@ -2184,6 +2251,15 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
             const size_t j = fi % sv, h2 = (fi / sv) % hv, t2 = fi / ((size_t) sv * hv);
             fprintf(stderr, "[gaudi-gdnblk]   first attn mismatch i %zu (j %zu h %zu t %zu): blk %.6g ref %.6g\n",
                     fi, j, h2, t2, (double) ra[fi], (double) rb[fi]);
+        }
+        size_t fs = sblk.size();
+        for (size_t i = 0; i < sblk.size(); i++) {
+            if (memcmp(&sblk[i], &sref[i], sizeof(float)) != 0) { fs = i; break; }
+        }
+        if (fs < sblk.size()) {
+            const size_t i0 = fs % sv, j0 = (fs / sv) % sv, h0 = fs / ((size_t) sv * sv);
+            fprintf(stderr, "[gaudi-gdnblk]   first state mismatch i %zu (dim0 %zu row %zu h %zu): blk %.6g ref %.6g\n",
+                    fs, i0, j0, h0, (double) sblk[fs], (double) sref[fs]);
         }
     }
     fprintf(stderr, "[gaudi-gdnblk]   state %.6g %.6g %.6g %.6g | ref %.6g %.6g %.6g %.6g\n",

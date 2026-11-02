@@ -65,6 +65,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q5_k_lanes_tok4_gaudi2_o_start, _binary___gemv_q5_k_lanes_tok4_gaudi2_o_end},
     {_binary___gemv_iq4_xs_lanes_gaudi2_o_start, _binary___gemv_iq4_xs_lanes_gaudi2_o_end},
     {_binary___gemv_iq4_xs_lanes_tok4_gaudi2_o_start, _binary___gemv_iq4_xs_lanes_tok4_gaudi2_o_end},
+    {_binary___gdn_block_f32_gaudi2_o_start, _binary___gdn_block_f32_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -111,6 +112,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q5_k_lanes_tok4",
     "ggml_gemv_iq4_xs_lanes",
     "ggml_gemv_iq4_xs_lanes_tok4",
+    "ggml_gdn_block_f32_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1634,6 +1636,76 @@ tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32(const tpc_lib_api::H
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32], out_defs);
 }
 
+// h37: the whole delta-net tower as one launch.
+//   in  q {S_v,H_q,T}, k {S_v,H_k,T}, v {S_v,H,T}, beta {1,H,T},
+//       alpha {H,T}, dt {H}, amul {H}, s_in {S_v,S_v,H}, epsn {1}, invn {1}
+//   out attn {S_v,H,T}, s_out {S_v,S_v,H}
+// Same index-space contract as gated_delta_net_f32: dim0 = H * ROW_BLOCKS.
+tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                      tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 10 || in_defs->outputTensorNr != 2) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    for (int i = 0; i < 10; i++) {
+        if (in_defs->inputTensors[i].geometry.dataType != DATA_F32) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (in_defs->outputTensors[i].geometry.dataType != DATA_F32) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+
+    const uint64_t sv = in_defs->inputTensors[7].geometry.maxSizes[0];  // state dim0
+    const uint64_t h  = in_defs->inputTensors[2].geometry.maxSizes[1];  // v heads
+    const uint64_t nt = in_defs->inputTensors[2].geometry.maxSizes[2];  // tokens
+    if (sv == 0 || h == 0 || nt == 0 || (sv % 64) != 0 || sv > 128) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[2].geometry.maxSizes[0] != sv ||
+        in_defs->inputTensors[7].geometry.maxSizes[1] != sv ||
+        in_defs->inputTensors[7].geometry.maxSizes[2] != h ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != sv ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != h ||
+        in_defs->outputTensors[0].geometry.maxSizes[2] != nt ||
+        in_defs->outputTensors[1].geometry.maxSizes[0] != sv ||
+        in_defs->outputTensors[1].geometry.maxSizes[1] != sv ||
+        in_defs->outputTensors[1].geometry.maxSizes[2] != h) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank        = 5;
+    out_defs->indexSpaceGeometry[0] = h * GGML_GAUDI_GDN_ROW_BLOCKS;
+    for (int d = 1; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    for (int i = 0; i < 10; i++) {
+        const uint64_t d0 = in_defs->inputTensors[i].geometry.maxSizes[0];
+        const uint64_t d1 = in_defs->inputTensors[i].geometry.maxSizes[1];
+        const uint64_t d2 = in_defs->inputTensors[i].geometry.maxSizes[2];
+        map_dim_const(out_defs->inputTensorAccessPattern[i], 0, d0);
+        map_dim_const(out_defs->inputTensorAccessPattern[i], 1, d1);
+        if (d2 > 1) {
+            map_dim_const(out_defs->inputTensorAccessPattern[i], 2, d2);
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        const uint64_t d0 = in_defs->outputTensors[i].geometry.maxSizes[0];
+        const uint64_t d1 = in_defs->outputTensors[i].geometry.maxSizes[1];
+        const uint64_t d2 = in_defs->outputTensors[i].geometry.maxSizes[2];
+        map_dim_const(out_defs->outputTensorAccessPattern[i], 0, d0);
+        map_dim_const(out_defs->outputTensorAccessPattern[i], 1, d1);
+        if (d2 > 1) {
+            map_dim_const(out_defs->outputTensorAccessPattern[i], 2, d2);
+        }
+    }
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GDN_BLOCK_F32], out_defs);
+}
+
 }  // namespace
 
 }  // namespace ggml::gaudi::glue
@@ -1768,6 +1840,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_copy_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32:
                     return ggml::gaudi::glue::instantiate_gated_delta_net_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GDN_BLOCK_F32:
+                    return ggml::gaudi::glue::instantiate_gdn_block_f32(in_defs, out_defs);
             }
         }
     }

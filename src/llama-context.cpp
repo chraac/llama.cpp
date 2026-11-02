@@ -326,6 +326,23 @@ llama_context::llama_context(
     cparams.fused_gdn_ch = true;
     cparams.auto_fgdn    = false;
 
+    // h37: the fused-delta block reads the tower's raw projections at the GDN,
+    // so the graph must keep them alive as extra srcs (ggml frees a tensor at
+    // its last consumer). Only a backend that advertises the block opts in;
+    // on every other backend the graph is byte-identical to before.
+    cparams.fused_gdn_block = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        auto * gdn_block_fn = (bool (*)()) ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev), "ggml_backend_gdn_block_supported");
+        if (gdn_block_fn != nullptr && gdn_block_fn()) {
+            cparams.fused_gdn_block = true;
+            LLAMA_LOG_INFO("%s: fused delta-net block advertised by %s (gdn extra srcs on)\n",
+                    __func__, ggml_backend_dev_name(dev));
+            break;
+        }
+    }
+
     cparams.fused_lid = true;
     cparams.auto_flid = false;
 

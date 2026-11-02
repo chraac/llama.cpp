@@ -1667,7 +1667,13 @@ struct ggml_backend_gaudi_reg_context {
 
     static void * get_proc_address(ggml_backend_reg_t reg, const char * name) {
         GGML_UNUSED(reg);
-        GGML_UNUSED(name);
+        // h37: the fused delta-net block reads the tower's raw projections at
+        // the GDN. Keeping them live is a graph-level job (extra srcs on the
+        // GDN), which only llama.cpp can do, so the backend advertises the
+        // feature and core opts in. It follows the same switch as the claim.
+        if (strcmp(name, "ggml_backend_gdn_block_supported") == 0) {
+            return (void *) gaudi_gdn_block_enabled;
+        }
 
         // reserved for future use
         return nullptr;

@@ -108,7 +108,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // scale plane) and its prefill tile
     GGML_GAUDI2_KERNEL_GEMV_IQ4_XS      = 41,
     GGML_GAUDI2_KERNEL_GEMV_IQ4_XS_TOK4 = 42,
-    GGML_GAUDI2_KERNEL_COUNT    = 43,
+    // h36/h37: the whole qwen3.5 delta-net tower as one launch (both gates,
+    // both L2 norms, the recurrence, both writes). Its 12 operands + 3
+    // ordering tensors are why the sim harness' tensor cap is 16, not 8.
+    GGML_GAUDI2_KERNEL_GDN_BLOCK_F32 = 43,
+    GGML_GAUDI2_KERNEL_COUNT    = 44,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
