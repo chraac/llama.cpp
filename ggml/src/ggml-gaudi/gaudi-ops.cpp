@@ -2174,7 +2174,35 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // bench drops 39.1 -> 33.1 t/s (a second launch per GEMV, and
                     // decode is chunk-bound) while prefill goes 223.9 -> 253.4.
                     // GGML_GAUDI_SPLITK=0 disables, =1 forces it on for decode too.
-                    const char * sk_env = getenv("GGML_GAUDI_SPLITK");
+                    // h32 item 0: the kernel-name and split-K seams are
+                    // process-lifetime constants, but getenv walks the
+                    // environment (~1 us on the card host) and this block runs
+                    // for every quantized GEMV (3584 dispatches per pp32
+                    // iteration). h31 cached D6/D4/OP_TRACE for the same reason
+                    // and gained ~1 %; one read here covers all eight seams.
+                    struct gemv_seams_t {
+                        const char * splitk;
+                        const char * q4;
+                        const char * q4_tok;
+                        const char * mx;
+                        const char * q8;
+                        const char * q4k;
+                        const char * q5k;
+                        const char * iqx;
+                    };
+                    static const gemv_seams_t seams = [] {
+                        gemv_seams_t e{};
+                        e.splitk = getenv("GGML_GAUDI_SPLITK");
+                        e.q4     = getenv("GGML_GAUDI_Q4_KERNEL");
+                        e.q4_tok = getenv("GGML_GAUDI_Q4_TOK_KERNEL");
+                        e.mx     = getenv("GGML_GAUDI_MX_KERNEL");
+                        e.q8     = getenv("GGML_GAUDI_Q8_KERNEL");
+                        e.q4k    = getenv("GGML_GAUDI_Q4K_KERNEL");
+                        e.q5k    = getenv("GGML_GAUDI_Q5K_KERNEL");
+                        e.iqx    = getenv("GGML_GAUDI_IQX_KERNEL");
+                        return e;
+                    }();
+                    const char * sk_env = seams.splitk;
                     const bool   sk_off = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "0") == 0;
                     const bool   sk_all = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "0") != 0;
                     const bool   split_k = !sk_off && !q4 && !mx && !q6k && !affine && !iqx &&
@@ -2200,7 +2228,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // the loader maps a dispatch name to kernels/<name>.o
                     // (e.g. ggml_gemv_q4_0_k2_pipe2). Empty/unset = shipped.
                     // (`q4kern`, not `q4k`: the latter is the Q4_K type flag.)
-                    const char * q4kern = q4 ? getenv("GGML_GAUDI_Q4_KERNEL") : nullptr;
+                    const char * q4kern = q4 ? seams.q4 : nullptr;
                     const bool   q4kern_on = q4kern != nullptr && q4kern[0] != '\0';
                     // Prefill (>= 4 columns) uses the token-tiled Q4_0 kernel:
                     // one weight load/unpack feeds 4 columns, worth 1.30x at n=8
@@ -2211,15 +2239,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // K21/Q4_0 zero-point diet: A/B the tiled prefill kernel
                     // without touching the shipped default. Only consulted on
                     // the tiled path (n_tok >= 4); decode uses Q4_KERNEL above.
-                    const char * q4t = q4 ? getenv("GGML_GAUDI_Q4_TOK_KERNEL") : nullptr;
+                    const char * q4t = q4 ? seams.q4_tok : nullptr;
                     const bool   q4t_on = q4t != nullptr && q4t[0] != '\0';
                     // MXFP4 has the same loop nest, same tiling, same guard
                     const bool   mx_tok = mx && n_tok >= 4;
                     // same seam for Q8_0; not applied to the split-K path, which
                     // has its own kernel and its own probe
-                    const char * mxk = mx ? getenv("GGML_GAUDI_MX_KERNEL") : nullptr;
+                    const char * mxk = mx ? seams.mx : nullptr;
                     const bool   mxk_on = mxk != nullptr && mxk[0] != '\0';
-                    const char * q8k = (!q4 && !mx && !q6k && !affine && !iqx && !use_splitk) ? getenv("GGML_GAUDI_Q8_KERNEL") : nullptr;
+                    const char * q8k = (!q4 && !mx && !q6k && !affine && !iqx && !use_splitk) ? seams.q8 : nullptr;
                     const bool   q8k_on = q8k != nullptr && q8k[0] != '\0';
                     // K25: on the split-1 route (i.e. when split-K is off, or
                     // its scratch is unavailable) prefill tiles 4 columns per
@@ -2238,14 +2266,14 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // the last real one, so below that it would do 4x the work).
                     // They stay out of split-K. Each seam selects a grid variant
                     // by name (e.g. ggml_gemv_q4_k_tok2_uj4) for the card sweep.
-                    const char * q4kk    = q4k ? getenv("GGML_GAUDI_Q4K_KERNEL") : nullptr;
+                    const char * q4kk    = q4k ? seams.q4k : nullptr;
                     const bool   q4kk_on = q4kk != nullptr && q4kk[0] != '\0';
                     const bool   q4k_tok = q4k && n_tok >= 4;
-                    const char * q5kk    = q5k ? getenv("GGML_GAUDI_Q5K_KERNEL") : nullptr;
+                    const char * q5kk    = q5k ? seams.q5k : nullptr;
                     const bool   q5kk_on = q5kk != nullptr && q5kk[0] != '\0';
                     const bool   q5k_tok = q5k && n_tok >= 4;
                     // K38: IQ4_XS ships untiled and tiled like MXFP4
-                    const char * iqxk    = iqx ? getenv("GGML_GAUDI_IQX_KERNEL") : nullptr;
+                    const char * iqxk    = iqx ? seams.iqx : nullptr;
                     const bool   iqxk_on = iqxk != nullptr && iqxk[0] != '\0';
                     const bool   iqx_tok = iqx && n_tok >= 4;
 
