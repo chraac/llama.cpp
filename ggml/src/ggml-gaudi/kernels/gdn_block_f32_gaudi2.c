@@ -40,19 +40,28 @@
 
 // l2norm(x) for one (head, token) row, as the two-op graph computes it.
 // S_v is 64 or 128 (the recurrence kernel's existing assumption).
+//
+// eps_n < 0 selects the PRE-NORMED form: the graph's rms_norm already ran (it
+// stays on the CPU for a strided conv-output view), so the input here is the
+// RMS-normed tensor and only the SCALE factor is applied -- the same single
+// multiply scale_f32 does. Otherwise the block owns the whole l2 norm.
 #define GDN_L2NORM(X, T, HX, XN0, XN1)                                                \
     {                                                                                 \
-        float64 ssq = 0.0f;                                                           \
-        for (int kk = 0; kk < SV; kk += 64)                                           \
+        float64 sc = 1.0f;                                                            \
+        if (eps_n >= 0.0f)                                                            \
         {                                                                             \
-            const float64 xk = v_f32_ld_tnsr_b((int5) {kk, HX, T, 0, 0}, X);           \
-            ssq = v_f32_mac_b(xk, xk, ssq);                                           \
+            float64 ssq = 0.0f;                                                       \
+            for (int kk = 0; kk < SV; kk += 64)                                       \
+            {                                                                         \
+                const float64 xk = v_f32_ld_tnsr_b((int5) {kk, HX, T, 0, 0}, X);       \
+                ssq = v_f32_mac_b(xk, xk, ssq);                                       \
+            }                                                                         \
+            const float64 red  = v_f32_reduce_add(ssq);                               \
+            const float64 ssum = v_f32_shuffle_b(red, (uchar256) 0x80, 0, red);       \
+            const float64 mean = v_f32_add_b(v_f32_mul_b(ssum, 1.0f / (float) SV), eps_n); \
+            sc = v_rsqrt_f32(mean);                                                   \
         }                                                                             \
-        const float64 red  = v_f32_reduce_add(ssq);                                   \
-        const float64 ssum = v_f32_shuffle_b(red, (uchar256) 0x80, 0, red);           \
-        const float64 mean = v_f32_add_b(v_f32_mul_b(ssum, 1.0f / (float) SV), eps_n);\
-        const float64 sc   = v_rsqrt_f32(mean);                                       \
-        const float64 x0   = v_f32_ld_tnsr_b((int5) {0, HX, T, 0, 0}, X);              \
+        const float64 x0 = v_f32_ld_tnsr_b((int5) {0, HX, T, 0, 0}, X);               \
         XN0 = v_f32_mul_b(v_f32_mul_b(x0, sc), inv_n);                                \
         XN1 = 0.0f;                                                                   \
         if (SV > 64)                                                                  \

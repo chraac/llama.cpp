@@ -1463,7 +1463,10 @@ struct ggml_backend_gaudi_device_impl {
         // Kept because it is the prerequisite for any fused delta-net body
         // (D4): the win has to come from fewer launches, not from the claim.
         if (op->op == GGML_OP_GATED_DELTA_NET) {
-            if (!env_on("GGML_GAUDI_CLAIM_DELTA")) {
+            // h36 item 1: the block needs the op on the device -- llama.cpp's
+            // fused-op resolver disables the fused GDN when this claim is off
+            // (the decomposed path emits no GATED_DELTA_NET at all).
+            if (!env_on("GGML_GAUDI_CLAIM_DELTA") && !gaudi_gdn_block_enabled()) {
                 return false;
             }
             const struct ggml_tensor * q    = op->src[0];

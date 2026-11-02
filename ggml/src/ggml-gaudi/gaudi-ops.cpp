@@ -1961,33 +1961,33 @@ bool gdn_blk_try_hold(ggml::gaudi::launcher & l, const ggml_tensor * dst,
                 return gdn_blk_hold(dst, d);
             }
             return false;
-        case GGML_OP_RMS_NORM:
-            if (!gdn_blk.armed) {
-                return false;
-            }
-            for (int i = 0; i < 2; i++) {
-                const char * tag = i == 0 ? "q_conv" : "k_conv";
-                if (!gdn_blk.got_norm[i] && strstr(gdn_name(dst->src[0]), tag) != nullptr) {
-                    float eps = 0.0f;
-                    memcpy(&eps, dst->op_params, sizeof(eps));
-                    (i == 0 ? gdn_blk.q_raw : gdn_blk.k_raw) = dst->src[0];
-                    gdn_blk.eps_n        = eps;
-                    gdn_blk.rms_out[i]   = dst;
-                    gdn_blk.got_norm[i]  = true;
-                    return gdn_blk_hold(dst, d);
-                }
-            }
-            return false;
         case GGML_OP_SCALE:
+            // The L2 norm is rms_norm(x, eps/n) followed by scale(1/sqrt(n)).
+            // The RMS_NORM's src is a non-contiguous conv-output view, so it
+            // stays on the CPU (the claim requires contiguity) and its result
+            // is copied to the device for the SCALE. The block therefore takes
+            // the RMS-normed tensor (the SCALE's src) and applies only the
+            // factor -- the same single multiply the scale kernel does (the
+            // kernel's eps_n < 0 form).
             if (!gdn_blk.armed) {
                 return false;
             }
             for (int i = 0; i < 2; i++) {
-                if (gdn_blk.got_norm[i] && !gdn_blk.got_scale[i] && dst->src[0] == gdn_blk.rms_out[i]) {
+                const char *        tag = i == 0 ? "q_conv" : "k_conv";
+                const ggml_tensor * pre = dst->src[0];
+                // identify by the SCALE's own name: cb() names q_conv_predelta /
+                // k_conv_predelta on the tensor build_gdn_l2_norm returns, i.e.
+                // this node's dst. The src is the RMS-normed tensor (or the
+                // scheduler's device copy of it), which is what the block wants.
+                if (!gdn_blk.got_norm[i] && pre != nullptr && strstr(gdn_name(dst), tag) != nullptr) {
                     float s = 0.0f;
                     memcpy(&s, dst->op_params, sizeof(s));
-                    gdn_blk.inv_n        = s;
-                    gdn_blk.got_scale[i] = true;
+                    (i == 0 ? gdn_blk.q_raw : gdn_blk.k_raw) = pre;
+                    gdn_blk.eps_n                           = -1.0f;  // "already RMS-normed"
+                    gdn_blk.inv_n                           = s;
+                    gdn_blk.rms_out[i]                      = dst;
+                    gdn_blk.got_norm[i]                     = true;
+                    gdn_blk.got_scale[i]                    = true;
                     return gdn_blk_hold(dst, d);
                 }
             }
