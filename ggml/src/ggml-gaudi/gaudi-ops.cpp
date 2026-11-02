@@ -2065,8 +2065,6 @@ ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t 
 // areas exactly where the recurrence kernel would, so the state CPY runs
 // unchanged. Returns true when the block replaced the launch; on false the
 // caller replays the held chain and dispatches the GDN normally.
-uint64_t attn_va_dbg(uint64_t v) { return v; }
-
 bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
                   const ggml::gaudi::gaudi_launch_desc & gdn_d) {
     GDN_BLK_TRACE("FIRE attempt beta%d sp%d gate%d nq%d nk%d\n", (int) gdn_blk.got_beta,
@@ -2092,16 +2090,6 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
 
     if (gdn_block_check() != 0) {
         static bool once = false;
-        if (!once) {
-            const ggml::gaudi::gaudi_launch_desc dd = gdn_blk_desc(l, attn_va_dbg(0), 0, sv, hv, nt);
-            for (int i = 0; i < 12; i++) {
-                fprintf(stderr,
-                        "[gaudi-gdnblk] t%d a=0x%llx dims %u %u %u st %u %u %u\n", i,
-                        (unsigned long long) dd.tensors[i].device_addr, dd.tensors[i].dims[0],
-                        dd.tensors[i].dims[1], dd.tensors[i].dims[2], dd.tensors[i].strides[0],
-                        dd.tensors[i].strides[1], dd.tensors[i].strides[2]);
-            }
-        }
         if (!once) {
             once = true;
             float rq[4] = {}, rk[4] = {}, rv[4] = {}, rb[4] = {}, ra2[4] = {}, rd[4] = {}, rm[4] = {};
