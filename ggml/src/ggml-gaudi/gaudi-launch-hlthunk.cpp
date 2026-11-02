@@ -113,6 +113,18 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = getenv("GGML_GAUDI_BATCH"); v != nullptr && v[0] != '\0') {
             batch_ = strcmp(v, "0") != 0;
         }
+        // h38 item 0: opt-in CB dump. Read once here, not per partition: this
+        // sits on the build path every op takes, and three getenv scans per
+        // partition CB would show up in the host term.
+        if (const char * v = getenv("GGML_GAUDI_CB_DUMP"); v != nullptr && v[0] != '\0') {
+            cb_dump_dir_ = v;
+        }
+        if (const char * v = getenv("GGML_GAUDI_CB_DUMP_KERNEL"); v != nullptr && v[0] != '\0') {
+            cb_dump_filter_ = v;
+        }
+        if (const char * v = getenv("GGML_GAUDI_CB_DUMP_MAX"); v != nullptr && v[0] != '\0') {
+            cb_dump_max_ = (uint64_t) strtoull(v, nullptr, 0);
+        }
         // S13-B/S21: keep the pass image durable. The completion mailbox loses
         // its ring (a per-pass sequence value replaces it) and the command
         // buffers live in a session-resident, content-addressed SRAM arena, so
@@ -995,6 +1007,11 @@ class hlthunk_launcher final : public launcher {
                         put(msg_pub_off, (uint32_t) pub_va);
                         put(msg_pub_off + 4, (uint32_t) (pub_va >> 32));
                     }
+                    // h38 item 0: this CB is final now (every per-partition word
+                    // is in it) -- the per-op vs batch diff target.
+                    cb_dump(d.kernel_name, i, (uint32_t) part_list.size(), p.qid, dst, cb_size, pd,
+                            kernel_mail ? n_tensors + 3 : n_tensors, d.n_inputs, d.n_outputs, lay,
+                            pub_va, carry);
                     if (batch_) {
                         uint64_t pkey = tmpl_key;
                         if (img_arena_) {
@@ -1325,9 +1342,9 @@ class hlthunk_launcher final : public launcher {
         GGML_LOG_INFO("ggml-gaudi: hlthunk launcher: %zu launches, %zu kernels cached (%zu uploads)\n", launches_,
                       kernels_ ? kernels_->cache_size() : 0, kernels_ ? kernels_->upload_count() : 0);
         if (img_arena_ && arena_ready_) {
-            if (arena_verify_bad_ != 0 || arena_seed_ != 0) {
-                GGML_LOG_INFO("ggml-gaudi: CB arena verify: %llu bad hits, seed 0x%llx\n",
-                              (unsigned long long) arena_verify_bad_,
+            if (arena_key_collisions_ != 0 || arena_seed_ != 0) {
+                GGML_LOG_INFO("ggml-gaudi: CB arena: %llu key collisions (appended), seed 0x%llx\n",
+                              (unsigned long long) arena_key_collisions_,
                               (unsigned long long) arena_seed_);
             }
             GGML_LOG_INFO("ggml-gaudi: CB arena: %llu hits, %llu misses, %llu resets, %llu B staged,"
@@ -1447,7 +1464,76 @@ class hlthunk_launcher final : public launcher {
         }
         return n * (v.element_size != 0 ? v.element_size : 1);
     }
+
+    // h38 item 0: dump every built partition CB, in BOTH carriers, so the
+    // per-op and batch images of the same launch can be diffed byte for byte.
+    // The pass-image dump (GGML_GAUDI_IMG_DUMP) only exists in batch mode and
+    // only carries what the arena appended, which cannot answer "is the pair's
+    // CB different per-op vs batch" -- the question that decides whether the
+    // shipped Q8_0 pair is exposed too.
+    //
+    //   GGML_GAUDI_CB_DUMP=<dir>            write <seq>_<kernel>_p<part>.{bin,txt}
+    //   GGML_GAUDI_CB_DUMP_KERNEL=<substr>  only kernels whose name contains it
+    //   GGML_GAUDI_CB_DUMP_MAX=<n>          stop after n CBs (default 2048)
+    //
+    // The .txt sidecar is the classification key: every differing word in the
+    // .bin is (i) mailbox, (ii) SO slot, (iii) publish/carry, or (iv) anything
+    // else -- the plan's item-0 gate.
+    void cb_dump(const char * kernel, uint32_t part, uint32_t parts, uint32_t qid, const uint8_t * cb,
+                 uint32_t cb_size, const tpc::desc & pd, uint32_t records, uint32_t n_inputs,
+                 uint32_t n_outputs, const tpc::program_layout & lay, uint64_t pub_va, uint64_t carry) {
+        const char * dir = cb_dump_dir_;
+        if (dir == nullptr) {
+            return;
+        }
+        if (cb_dump_filter_ != nullptr && strstr(kernel, cb_dump_filter_) == nullptr) {
+            return;
+        }
+        if (cb_dump_n_ >= cb_dump_max_) {
+            return;
+        }
+        const uint64_t seq = cb_dump_n_++;
+        char           path[768];
+        snprintf(path, sizeof(path), "%s/%06llu_%s_p%u.bin", dir, (unsigned long long) seq, kernel, part);
+        if (FILE * f = fopen(path, "wb")) {
+            fwrite(cb, 1, cb_size, f);
+            fclose(f);
+        }
+        snprintf(path, sizeof(path), "%s/%06llu_%s_p%u.txt", dir, (unsigned long long) seq, kernel, part);
+        if (FILE * m = fopen(path, "w")) {
+            fprintf(m, "seq %llu\nmode %s\nkernel %s\npart %u parts %u qid %u\ncb_size %u\n",
+                    (unsigned long long) seq, batch_ ? "batch" : "perop", kernel, part, parts, qid,
+                    cb_size);
+            fprintf(m, "records %u n_inputs %u n_outputs %u\n", records, n_inputs, n_outputs);
+            fprintf(m, "so_addr 0x%x tid_base %u tid_size %u\n", pd.so.addr, pd.k.tid[0][0],
+                    pd.k.tid[0][1]);
+            fprintf(m, "pub_va 0x%llx carry 0x%llx\n", (unsigned long long) pub_va,
+                    (unsigned long long) carry);
+            // where those words and each tensor record sit in THIS cb
+            fprintf(m, "off_so %u off_tid_base %u off_tid_size %u off_pub %u\n",
+                    lay.at(tpc::program_layout::so_addr), lay.at(tpc::program_layout::tid0_base),
+                    lay.at(tpc::program_layout::tid0_size),
+                    records > n_inputs + n_outputs
+                        ? lay.at(tpc::program_layout::tensor_off(n_inputs + n_outputs + 2))
+                        : 0u);
+            for (uint32_t t = 0; t < records; t++) {
+                const tpc::tensor_desc & td = pd.tensors[t];
+                fprintf(m, "t%u %016llx config 0x%05x dims %u %u %u %u %u\n", t,
+                        (unsigned long long) td.base_addr_lo |
+                            ((unsigned long long) td.base_addr_hi << 32),
+                        td.config, td.dim[0][0], td.dim[1][0], td.dim[2][0], td.dim[3][0],
+                        td.dim[4][0]);
+            }
+            fclose(m);
+        }
+    }
     uint32_t                            batch_so_next_[4] = { 0, 0, 0, 0 };  // per-pass SO slots
+    // h38 item 0: per-CB dump (both carriers). Pointers into the environment,
+    // which outlives the launcher.
+    const char * cb_dump_dir_    = nullptr;  // GGML_GAUDI_CB_DUMP
+    const char * cb_dump_filter_ = nullptr;  // GGML_GAUDI_CB_DUMP_KERNEL
+    uint64_t     cb_dump_max_    = 2048;     // GGML_GAUDI_CB_DUMP_MAX
+    uint64_t     cb_dump_n_      = 0;
 
     // The SM's SO object pool holds 437 objects on this part, and a slot index
     // past it trips its overflow/underflow check, which RESETS the device
@@ -1524,7 +1610,7 @@ class hlthunk_launcher final : public launcher {
         uint32_t len;  // block length (pad to 64 B between blocks)
     };
     std::unordered_map<uint64_t, arena_slot> arena_;  // content key -> resident block
-    uint64_t arena_verify_bad_ = 0;   // h34: hits whose bytes differed
+    uint64_t arena_key_collisions_ = 0;  // h38: key hits whose bytes differed (appended instead)
     uint64_t arena_seed_       = 0;   // h34: GGML_GAUDI_ARENA_SEED (collision probe)
     uint64_t arena_hits_    = 0;
     uint64_t arena_misses_  = 0;
@@ -1541,6 +1627,24 @@ class hlthunk_launcher final : public launcher {
 
     // 4-lane multiply-mix over 32 B per step: ~4x the byte rate of the
     // one-chain form, which matters because a pass hashes ~400 KB of CBs.
+    //
+    // h38: the final fold USED to be `h0 ^= h1 + (h2 << 13) + (h3 >> 7)`, which
+    // drops the top 13 bits of h2 and the low 7 of h3 — and that is enough for
+    // two real templates to collide. The D4-Q4_0 pair's CBs differ only in the
+    // four weight-plane address words (t2..t5, deltas of 0x90000000 from the
+    // allocation layout); those land in the h2/h3 lanes and their shifted
+    // contributions cancelled exactly, so one layer silently executed another
+    // layer's command buffer (22/129 failing pairs, set moving with the
+    // layout). Each lane now goes through a full avalanche finalizer and the
+    // lanes are chained, not added; the hit path also compares bytes (see
+    // arena_push_keyed), so a future weakness can only cost a cache miss.
+    static uint64_t arena_fmix(uint64_t x) {
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdull;
+        x ^= x >> 33;
+        x *= 0xc4ceb9fe1a85ec53ull;
+        return x ^ (x >> 33);
+    }
     static uint64_t arena_hash(const void * p, size_t n) {
         const uint8_t * b  = static_cast<const uint8_t *>(p);
         const uint64_t  k1 = 0x9E3779B97F4A7C15ull;
@@ -1566,8 +1670,11 @@ class hlthunk_launcher final : public launcher {
         for (; i < n; i++) {
             h0 = (h0 + b[i]) * k1;
         }
-        h0 ^= h1 + (h2 << 13) + (h3 >> 7);
-        return h0 ^ (h0 >> 31) ^ ((uint64_t) n * k1);
+        uint64_t r = arena_fmix(h0);
+        r = arena_fmix(r ^ h1);
+        r = arena_fmix(r ^ h2);
+        r = arena_fmix(r ^ h3);
+        return arena_fmix(r ^ ((uint64_t) n * k1));
     }
 
     // fold one more word into a key (the per-partition patch values)
@@ -1926,32 +2033,31 @@ class hlthunk_launcher final : public launcher {
         }
         const auto it = arena_.find(key);
         if (it != arena_.end() && it->second.len == n) {
-            // h34 item 0: is a hit really byte-identical? The key is a template
-            // hash plus four mixed words; a collision would silently run
-            // another launch's CB. Verify under the seam (and count it).
-            static const bool arena_verify_on = [] {
-                const char * v = getenv("GGML_GAUDI_ARENA_VERIFY");
-                return v != nullptr && v[0] != ' ';
-            }();
-            if (arena_verify_on) {
-                const uint8_t * res = static_cast<const uint8_t *>(batch_stage_.host) + it->second.off;
-                if (memcmp(res, bytes, n) != 0) {
-                    arena_verify_bad_++;
-                    if (arena_verify_bad_ <= 8) {
-                        GGML_LOG_ERROR("ggml-gaudi: arena key 0x%llx HIT MISMATCH (%zu B)\n",
-                                       (unsigned long long) key, n);
-                    }
+            // S25 / h38 item 2: a key hit is only a CANDIDATE — the resident
+            // bytes decide. A 64-bit key is not injective, and h38 measured a
+            // systematic collision (see arena_hash): two Q4_0 pair CBs from
+            // different layers hashed equal, so the pair ran another layer's
+            // weights. Correctness therefore must not depend on the key: a
+            // mismatch falls through to the append path and the wrong resident
+            // block is simply orphaned. Collisions then cost a cache miss.
+            const uint8_t * res = static_cast<const uint8_t *>(batch_stage_.host) + it->second.off;
+            if (memcmp(res, bytes, n) != 0) {
+                arena_key_collisions_++;
+                if (arena_key_collisions_ <= 8) {
+                    GGML_LOG_ERROR("ggml-gaudi: arena key 0x%llx COLLISION (%zu B) — appending\n",
+                                   (unsigned long long) key, n);
                 }
+            } else {
+                const uint64_t va = arena_sram_va_ + it->second.off;
+                if (qid != UINT32_MAX) {
+                    batch_chunks_.push_back({ va, (uint32_t) n, qid });
+                }
+                arena_hits_++;
+                if ((uint32_t) n > batch_max_cb_) {
+                    batch_max_cb_ = (uint32_t) n;
+                }
+                return va;
             }
-            const uint64_t va = arena_sram_va_ + it->second.off;
-            if (qid != UINT32_MAX) {
-                batch_chunks_.push_back({ va, (uint32_t) n, qid });
-            }
-            arena_hits_++;
-            if ((uint32_t) n > batch_max_cb_) {
-                batch_max_cb_ = (uint32_t) n;
-            }
-            return va;
         }
         // 64 B is the granule the CB fetch is aligned to (the launch path's
         // align_to(64)); blocks are packed on it so two resident blocks can

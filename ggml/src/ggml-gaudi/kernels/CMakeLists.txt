@@ -26,9 +26,23 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 cast_f32_to_bf16 cast_f32_to_f16 gated_delta_net_f32 gdn_block_f32 flash_attn_ext_f32 wait_so wait_idx wait_nop signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemv_q8_0_lanes gemv_q8_0_lanes_gu gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_lanes_gu2 gemv_q4_0_lanes_gu1p gemv_q4_0_gu1 gemv_q4_0_lanes_guw gemv_q4_0_lanes_gu4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q5_k_lanes gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
+    #
+    # h38: the delta-block kernel needs two passes disabled. Its vector lookup
+    # results (exp/log/sigmoid/rsqrt LUT bases) are loop-invariant, and the TPC
+    # lookup-LICM pass hoists them; combined with loop unrolling the token loop
+    # then keeps 8-11 VRF values live across it and spills to VLM at -O2. A VLM
+    # spill is SIM-INVISIBLE and computes garbage on the card (the h14 trap;
+    # h37 measured 11-15 st_l_v with sim 6/6 green). With both passes off the
+    # same source emits 0 spills and 39 VRF; the arithmetic is unchanged (a pure
+    # CSE/unroll schedule difference), verified by sim-gdn_block_f32 and by the
+    # card's bitwise block-vs-unfused check at nt=1/2/4/7/42.
+    set(k_extra_flags)
+    if(k STREQUAL "gdn_block_f32")
+        set(k_extra_flags -mllvm -tpc-lookup-licm=false -fno-unroll-loops)
+    endif()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
         COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.c
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -c ./${k}_gaudi2.c
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 ${k_extra_flags} -c ./${k}_gaudi2.c
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
         VERBATIM)
@@ -49,6 +63,25 @@ foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
     # the raw ELF as a target other builds can depend on
     add_custom_target(${k}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o ${EXTRA_ASM})
 endforeach()
+
+# h38: the delta block must stay spill-free at -O2 — the same trap as FA, and
+# the exact defect h37 found (11-15 st_l_v, sim 6/6 green, garbage on the card).
+# The compile line above disables the two lowering passes that created the
+# pressure; this gate is what stops a future source change from reintroducing it.
+if (TPC_OBJDUMP)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.vlm-ok
+        COMMAND ${CMAKE_COMMAND}
+                -DASM=${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.tpcasm
+                -DKERNEL=gdn_block_f32_gaudi2
+                "-DWHY=this kernel computed garbage on the card while the sim passed 6/6 (h37); keep the token loop's live set small"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.vlm-ok
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.tpcasm
+                ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        VERBATIM)
+    add_custom_target(gdn_block_f32-no-vlm DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.vlm-ok)
+    add_dependencies(gdn_block_f32-elf gdn_block_f32-no-vlm)
+endif()
 
 # Guard the flash-attention kernel against a VLM spill. A spill in the wide body
 # is invisible to the sim, the mock and an isolated card run; it only breaks
