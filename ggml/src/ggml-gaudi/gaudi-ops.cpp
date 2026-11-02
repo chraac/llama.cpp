@@ -2156,6 +2156,8 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
     return false;  // the unfused chain wrote the real outputs
 }
 
+}  // namespace
+
 // h36 item 1: DELIBERATELY a no-op. The backend's graph_compute runs once per
 // scheduler SEGMENT, not per llama.cpp graph, and the delta tower spans
 // several segments (the CPU conv/concat between them). Flushing here replayed
