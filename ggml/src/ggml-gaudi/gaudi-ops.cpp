@@ -2088,6 +2088,24 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
         return false;  // the mock has no block body
     }
 
+    if (gdn_block_check() != 0) {
+        static bool once = false;
+        if (!once) {
+            once = true;
+            float rq[4] = {}, rk[4] = {}, rv[4] = {}, rb[4] = {}, ra2[4] = {}, rd[4] = {}, rm[4] = {};
+            l.read_bytes(gaudi_tensor_addr(gdn_blk.q_pre, fd), rq, sizeof(rq));
+            l.read_bytes(gaudi_tensor_addr(gdn_blk.k_pre, fd), rk, sizeof(rk));
+            l.read_bytes(gaudi_tensor_addr(gdn_blk.v, fd), rv, sizeof(rv));
+            l.read_bytes(gaudi_tensor_addr(gdn_blk.beta_raw, fd), rb, sizeof(rb));
+            l.read_bytes(gaudi_tensor_addr(gdn_blk.alpha_raw, fd), ra2, sizeof(ra2));
+            l.read_bytes(gaudi_tensor_addr(gdn_blk.dt, fd), rd, sizeof(rd));
+            l.read_bytes(gaudi_tensor_addr(gdn_blk.amul, fd), rm, sizeof(rm));
+            fprintf(stderr,
+                    "[gaudi-gdnblk] ops q %.4g %.4g | k %.4g %.4g | v %.4g %.4g | beta %.4g | alpha %.4g | dt %.4g | a %.4g\n",
+                    (double) rq[0], (double) rq[1], (double) rk[0], (double) rk[1], (double) rv[0],
+                    (double) rv[1], (double) rb[0], (double) ra2[0], (double) rd[0], (double) rm[0]);
+        }
+    }
     const uint64_t attn_va  = gaudi_tensor_addr(gdn_dst, fd);
     const size_t   attn_b   = (size_t) sv * hv * nt * 4;
     const uint64_t state_va = attn_va + attn_b;  // where the GDN's state sits
