@@ -2152,11 +2152,21 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, ggml_tensor * cpy_dst) {
 
 }  // namespace
 
+// h36 item 1: DELIBERATELY a no-op. The backend's graph_compute runs once per
+// scheduler SEGMENT, not per llama.cpp graph, and the delta tower spans
+// several segments (the CPU conv/concat between them). Flushing here replayed
+// the tower at the first segment boundary -- measured: the arm never survived
+// to the GDN. Holding across segments of one llama.cpp graph is safe (the
+// graph allocator keeps every tensor live for the whole graph), and the two
+// real boundaries are covered elsewhere: a node that consumes a held output
+// replays (the fallback rule), and the next layer's q SCALE replays an
+// unfinished tower before arming. A llama.cpp graph therefore cannot end with
+// a held tower in this model -- the state CPY is the trigger and the ffn
+// follows it -- but if one ever did, the held launches are dropped rather than
+// launched into a reused buffer: the next arm replays them inside the graph
+// that owns them.
 bool gaudi_gdn_block_flush(ggml::gaudi::launcher & l) {
-    if (!gdn_blk.armed) {
-        return true;
-    }
-    gdn_blk_replay(l);  // the graph ended with a held tower: ship it whole
+    (void) l;
     return true;
 }
 
