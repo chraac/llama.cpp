@@ -2179,6 +2179,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
             reads_held = gdn_blk_reads_held(dst->src[i]);
         }
         if (reads_held) {
+            GDN_BLK_TRACE("ABORT at %s %s
+", ggml_op_name(dst->op), gdn_name(dst));
             gdn_blk_replay(l);
         }
     }
