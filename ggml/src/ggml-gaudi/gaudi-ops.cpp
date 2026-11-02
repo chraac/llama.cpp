@@ -1265,14 +1265,23 @@ bool d4_on() {
 }
 
 // h33: the Q4_0 half of D4 (the 27B's ffn gate+up pair). Same pairing, same
-// hold, kernel gemv_q4_0_lanes_gu (the K26 zero-point body). Its own seam so
-// the Q8_0 arm stays independently attributable; read once for the same
-// getenv-on-the-GEMV-path reason as d4_on(). Shipped ON once measured; "0" is
-// the same-binary A/B.
+// hold, kernel gemv_q4_0_lanes_gu (the K26 zero-point body).
+//
+// DEFAULT OFF, and the reason is measured, not caution. With the batch carrier
+// off (GGML_GAUDI_BATCH=0) the fused and two-launch paths are byte-identical
+// on the 27B: the same 16-token text at DECODE_PARTS 6/12/24, and the same
+// GEMV outputs bit-for-bit. With the carrier on, the 27B text diverges
+// deterministically (fused: 'The user has just typed...', two-launch: 'The
+// user has simply typed...'), and none of ALLDEPS, BATCH_WAR, BATCH_PIPE=0,
+// CROSS_GRAPH=0, BATCH_PUB=signal or IMG_ARENA=0 changes that. So the kernel's
+// arithmetic is not the variable; the batch carrier is, and the defect is
+// still open (plans/h33-delta-block-handover.md). Enable with
+// GGML_GAUDI_D4_Q4=1; the measured decode gain is +3.3 % (27B Q4_0 tg16
+// 9.16 -> 9.46, pp32 flat) once the carrier question is settled.
 bool d4_q4_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_D4_Q4");
-        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
 }
@@ -2425,9 +2434,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                       d.index_space[0]);
                     }
                     // D4: gate and up as one launch. h33 extends it to Q4_0
-                    // (the 27B's ffn pair) through GGML_GAUDI_D4_Q4; the Q8_0
-                    // form keeps its old gate. Split-K and the >= 4-column
-                    // token tile have their own kernels and stay two-launch.
+                    // (the 27B's ffn pair) through GGML_GAUDI_D4_Q4, which is
+                    // DEFAULT OFF on the measured batch-carrier divergence —
+                    // see d4_q4_on(). Split-K and the >= 4-column token tile
+                    // have their own kernels and stay two-launch.
                     const bool d4_q4_ok = q4 && !q4_tok && d4_q4_on();
                     const bool d4_ok = d4_on() && l.real_device() && !mx && !q6k && !affine && !iqx &&
                                        !use_splitk && !q8_tok && (!q4 || d4_q4_ok);
