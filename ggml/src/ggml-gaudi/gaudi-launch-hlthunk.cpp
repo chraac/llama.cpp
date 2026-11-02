@@ -1042,6 +1042,9 @@ class hlthunk_launcher final : public launcher {
                         }
                         // h34: perturb the key (collision probe)
                         pkey = arena_mix(pkey, arena_seed_);
+                        if (arena_key_bits < 64) {  // forced-collision probe
+                            pkey &= (1ull << arena_key_bits) - 1;
+                        }
                         if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
                             return -1;
                         }
@@ -1707,6 +1710,16 @@ class hlthunk_launcher final : public launcher {
     inline static const bool arena_key_desc_on = [] {
         const char * v = getenv("GGML_GAUDI_ARENA_KEY");
         return v == nullptr || v[0] == '\0' || strcmp(v, "cb") != 0;
+    }();
+
+    // S25(a) safety falsifier: GGML_GAUDI_ARENA_KEY_BITS=8 truncates every key
+    // to 8 bits, so hits become common and almost all of them WRONG. Output
+    // must stay bit-identical (arena_push_keyed's byte compare rejects the bad
+    // hits and appends), which is what proves the memcmp is really on the path.
+    inline static const uint32_t arena_key_bits = [] {
+        const char * v = getenv("GGML_GAUDI_ARENA_KEY_BITS");
+        const long   n = v != nullptr && v[0] != '\0' ? strtol(v, nullptr, 0) : 64;
+        return (uint32_t) (n <= 0 ? 64 : (n > 64 ? 64 : n));
     }();
 
     // S25(a): the pre-build content key. Everything build_program emits comes
