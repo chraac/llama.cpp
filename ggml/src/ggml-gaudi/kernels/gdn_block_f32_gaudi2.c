@@ -48,7 +48,7 @@
 #define GDN_L2NORM(X, T, HX, XN0, XN1)                                                \
     {                                                                                 \
         float64 sc = 1.0f;                                                            \
-        if (eps_n >= 0.0f)                                                            \
+        if (eps_s >= 0.0f)                                                            \
         {                                                                             \
             float64 ssq = 0.0f;                                                       \
             for (int kk = 0; kk < SV; kk += 64)                                       \
@@ -133,7 +133,9 @@ void main(tensor q, tensor k, tensor v, tensor beta, tensor alpha, tensor dt, te
     const int HK = get_dim_size(k, 1);
     const int RP = SV / GDN_ROW_BLOCKS;     // rows per item
 
-    const float64 eps_n = v_f32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, epsn));
+    // scalar form for the branch below (a float64 compare would be a vector)
+    const float   eps_s = s_f32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, epsn));
+    const float64 eps_n = (float64) eps_s;
     const float64 inv_n = v_f32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, invn));
 
     const float64 inv_sqrt = v_rsqrt_f32((float) SV);
