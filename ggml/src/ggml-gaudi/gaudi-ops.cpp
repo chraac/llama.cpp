@@ -1286,6 +1286,19 @@ bool d4_q4_on() {
     return on;
 }
 
+// h35 item 0: which ELF the Q4_0 pair launches. The shipped kernel is the
+// precomputed-offset body; the walk variant (gemv_q4_0_lanes_guw) is the A/B
+// for the local-memory spill that makes the pair wrong on a layer set which
+// moves with the allocation layout. Read once: this is on the per-dispatch
+// path, and an env read here measured ~1 % of prefill.
+const char * d4_q4_kernel_name() {
+    static const char * name = [] {
+        const char * v = getenv("GGML_GAUDI_D4_Q4_KERNEL");
+        return v != nullptr && v[0] != 0 ? v : "ggml_gemv_q4_0_lanes_gu";
+    }();
+    return name;
+}
+
 bool d4_named(const ggml_tensor * t, const char * name) {
     return t != nullptr && t->name[0] != '\0' && strstr(t->name, name) != nullptr;
 }
@@ -1432,13 +1445,21 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
         const ggml_tensor * gate_t = cur_is_up ? d4_state.dst : cur_dst;
         const size_t        bytes  = (size_t) ggml_nbytes(up_t);
         if (bytes != 0 && ggml_nbytes(gate_t) == bytes) {
-            const uint64_t pool = l.scratch(5 * bytes + 0x10000);
+            const uint64_t pool = l.scratch(9 * bytes + 0x10000);
             if (pool != 0) {
-                const uint64_t va = pool;               // single, up       (ref)
-                const uint64_t vb = pool + bytes;       // single, gate     (ref)
-                const uint64_t vc = pool + 2 * bytes;   // single, up again (ctl)
-                const uint64_t vd = pool + 3 * bytes;   // fused, up again  (frun)
-                const uint64_t ve = pool + 4 * bytes;   // fused, gate again
+                // [0] single up ref   [1] single gate ref   [2] single up again
+                // [3] fused re-run up [4] fused re-run gate  [5] proj-0 + up data
+                // [6] proj-0 + gate data                     [7] proj-1 + up data
+                // [8] proj-0 + up data written by the p1u probe (ignored)
+                const uint64_t va = pool;
+                const uint64_t vb = pool + bytes;
+                const uint64_t vc = pool + 2 * bytes;
+                const uint64_t vd = pool + 3 * bytes;
+                const uint64_t ve = pool + 4 * bytes;
+                const uint64_t f0 = pool + 5 * bytes;
+                const uint64_t f1 = pool + 6 * bytes;
+                const uint64_t f2 = pool + 7 * bytes;
+                const uint64_t f3 = pool + 8 * bytes;
                 const bool     q4 = strstr(kernel_name, "q4_0") != nullptr;
                 auto out_view = [](const ggml_tensor * t, uint64_t addr) {
                     return ggml::gaudi::gaudi_tensor_view{
@@ -1463,13 +1484,31 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                 const ggml::gaudi::gaudi_launch_desc b  = single(gate_t, 4, 5, vb);
                 const ggml::gaudi::gaudi_launch_desc a2 = single(up_t, 2, 3, vc);
                 // the fused re-run: slot 6 is "up", slot 7 is "gate"
-                ggml::gaudi::gaudi_launch_desc f2 = f;
-                f2.tensors[6] = out_view(up_t, vd);
-                f2.tensors[7] = out_view(gate_t, ve);
-                if (l.launch(a) == 0 && l.launch(b) == 0 && l.launch(a2) == 0 && l.launch(f2) == 0 &&
-                    l.synchronize() == 0) {
+                ggml::gaudi::gaudi_launch_desc fr = f;
+                fr.tensors[6] = out_view(up_t, vd);
+                fr.tensors[7] = out_view(gate_t, ve);
+                // projection 0 alone, up data (index space [0, nrb))
+                ggml::gaudi::gaudi_launch_desc p0u = f;
+                p0u.index_space[0] = nrb;
+                p0u.tensors[6]     = out_view(up_t, f0);
+                // projection 0 alone, GATE data in the proj-0 slots
+                ggml::gaudi::gaudi_launch_desc p0g = p0u;
+                p0g.tensors[2] = f.tensors[4];
+                p0g.tensors[3] = f.tensors[5];
+                p0g.tensors[6] = out_view(gate_t, f1);
+                // projection 1 alone: UP data in the proj-1 slots. Projection
+                // 0 still runs (it owns the low half of the index space) and
+                // writes into an ignored slice.
+                ggml::gaudi::gaudi_launch_desc p1u = f;
+                p1u.tensors[4] = f.tensors[2];
+                p1u.tensors[5] = f.tensors[3];
+                p1u.tensors[6] = out_view(up_t, f3);
+                p1u.tensors[7] = out_view(up_t, f2);
+                if (l.launch(a) == 0 && l.launch(b) == 0 && l.launch(a2) == 0 && l.launch(fr) == 0 &&
+                    l.launch(p0u) == 0 && l.launch(p0g) == 0 && l.launch(p1u) == 0 && l.synchronize() == 0) {
                     const size_t       nf = bytes / sizeof(float);
-                    std::vector<float> vf(nf), vg(nf), ra(nf), rb(nf), rc(nf), rd(nf), re(nf);
+                    std::vector<float> vf(nf), vg(nf);
+                    std::vector<float> ra(nf), rb(nf), rc(nf), rd(nf), re(nf), r0(nf), r1(nf), r2(nf);
                     ggml_backend_tensor_get(up_t, vf.data(), 0, bytes);
                     ggml_backend_tensor_get(gate_t, vg.data(), 0, bytes);
                     l.read_bytes(va, ra.data(), bytes);
@@ -1477,6 +1516,9 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                     l.read_bytes(vc, rc.data(), bytes);
                     l.read_bytes(vd, rd.data(), bytes);
                     l.read_bytes(ve, re.data(), bytes);
+                    l.read_bytes(f0, r0.data(), bytes);
+                    l.read_bytes(f1, r1.data(), bytes);
+                    l.read_bytes(f2, r2.data(), bytes);
                     auto cmp = [nf](const std::vector<float> & x, const std::vector<float> & y,
                                     size_t & bad, float & mx) {
                         bad = 0;
@@ -1491,16 +1533,23 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                             }
                         }
                     };
-                    size_t bu = 0, bg = 0, bc = 0;
+                    size_t bu = 0, bg = 0, bc = 0, br = 0, bs = 0;
                     float  mu = 0.0f, mg = 0.0f, mc = 0.0f;
-                    cmp(vf, ra, bu, mu);
-                    cmp(vg, rb, bg, mg);
-                    cmp(ra, rc, bc, mc);  // single vs single (the comparator's own control)
-                    size_t bu2 = 0, bg2 = 0, br = 0;
+                    cmp(vf, ra, bu, mu);   // fused up   vs single up
+                    cmp(vg, rb, bg, mg);   // fused gate vs single gate
+                    cmp(ra, rc, bc, mc);   // single up  vs single up again (control)
+                    size_t bu2 = 0, bg2 = 0, br2 = 0, bs2 = 0;
                     float  mu2 = 0.0f, mg2 = 0.0f;
                     cmp(vf, rd, bu2, mu2);  // fused re-run vs the real fused (up)
-                    cmp(vg, re, bg2, mg2);  // ... and gate
+                    cmp(vg, re, bg2, mg2);  // ... gate
                     br = bu2 > bg2 ? bu2 : bg2;
+                    cmp(vf, rb, bs2, mu2);  // fused up vs the GATE ref (slot swap?)
+                    cmp(vg, ra, br2, mg2);  // fused gate vs the UP ref
+                    bs = bs2 < br2 ? bs2 : br2;  // both halves swapped
+                    size_t b0 = 0, b1 = 0, b2 = 0;
+                    cmp(r0, ra, b0, mu2);   // proj-0 code, up data   vs single up
+                    cmp(r1, rb, b1, mg2);   // proj-0 code, gate data vs single gate
+                    cmp(r2, ra, b2, mu2);   // proj-1 code, up data   vs single up
                     // the first mismatching element of each pair, as raw bits:
                     // a 1-ulp difference, a scale factor and a stale buffer all
                     // read differently here, and %.3g cannot tell them apart.
@@ -1523,14 +1572,19 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                         memcpy(&gr, &rb[ig], sizeof(float));
                     }
                     fprintf(stderr, "[gaudi-d4chk] %s/%s n %u nt %u: up bad %zu/%zu max %.3g | "
-                                    "gate bad %zu max %.3g | ctl bad %zu | frun bad %zu | up0 %08x/%08x | gate0 %08x/%08x\n",
+                                    "gate bad %zu max %.3g | ctl bad %zu | frun bad %zu | "
+                                    "swap %zu | p0u %zu | p0g %zu | p1u %zu | "
+                                    "up0 %08x/%08x | gate0 %08x/%08x | xq %llx wq %llx/%llx out %llx\n",
                             up_t->name, gate_t->name, (uint32_t) up_t->ne[0], n_tok, bu, nf,
-                            (double) mu, bg, (double) mg, bc, br, ub, ur, gb, gr);
+                            (double) mu, bg, (double) mg, bc, br, bs, b0, b1, b2, ub, ur, gb, gr,
+                            (unsigned long long) f.tensors[0].device_addr,
+                            (unsigned long long) f.tensors[2].device_addr,
+                            (unsigned long long) f.tensors[4].device_addr,
+                            (unsigned long long) f.tensors[6].device_addr);
                 }
             }
         }
     }
-
     if (ok && env_on("GGML_GAUDI_DUMP_GEMV") && d4_state.dst != nullptr) {
         // h33 diagnostic: read the same first-8-float oracle the single-op
         // path prints, for BOTH projections, so a fused-vs-two-launch diff
@@ -2588,7 +2642,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         const uint32_t wq_n = q4 ? n_pad * (k / 2) : n_pad * k;
                         const bool fused = d4_launch_fused(l, dst, d4_h, x_q, x_d, w_q, w_d, k, n_tok, nb,
                                                            n_pad, nrb, wq_n,
-                                                           q4 ? "ggml_gemv_q4_0_lanes_gu"
+                                                           q4 ? d4_q4_kernel_name()
                                                               : "ggml_gemv_q8_0_lanes_gu");
                         d4_state.armed = false;
                         return fused;
