@@ -146,6 +146,7 @@ void main(tensor q, tensor k, tensor v, tensor beta, tensor gate, tensor s_in,
 
     const int SV = get_dim_size(s_in, 0);   // 64 or 128
     const int NT = get_dim_size(v, 2);      // tokens
+    const int HV = get_dim_size(v, 1);      // v heads (the item space is HV*8)
     const int HQ = get_dim_size(q, 1);
     const int HK = get_dim_size(k, 1);
     const int RP = SV / GDN_ROW_BLOCKS;     // rows per item
@@ -156,8 +157,13 @@ void main(tensor q, tensor k, tensor v, tensor beta, tensor gate, tensor s_in,
 
     for (int item = start[0]; item < end[0]; ++item)
     {
-        const int h  = item / GDN_ROW_BLOCKS;
-        const int b  = item - h * GDN_ROW_BLOCKS;
+        // h39 probe 2a: HEAD-MAJOR item order (was `item / GDN_ROW_BLOCKS` /
+        // `item - h*8`, the GDN kernel's block-major order). Same index space,
+        // same work, different item -> (head, row block) mapping. If the
+        // odd-16-row-block damage moves to odd HEADS, it follows the item
+        // index; if it stays on rows 16-31/48-63/..., it follows the row range.
+        const int h  = item % HV;
+        const int b  = item / HV;
         const int qh = h % HQ;
         const int kh = h % HK;
         const int r0 = b * RP;
