@@ -1213,6 +1213,10 @@ class hlthunk_launcher final : public launcher {
         return false;
     }
 
+    bool read_bytes(uint64_t va, void * host, size_t n) override {
+        return session_ != nullptr && n != 0 && session_->copy_d2h_direct(host, va, n);
+    }
+
     bool batches() const override { return batch_; }
 
     int device_fd() const override { return session_ != nullptr ? session_->fd() : -1; }

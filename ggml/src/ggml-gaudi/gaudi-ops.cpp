@@ -1393,6 +1393,67 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                 (unsigned long long) x_q);
     }
     const bool ok = l.launch(f) == 0;
+    // h34 item 0: the only alignment-free way to ask "is the fused kernel the
+    // same arithmetic as the two shipped kernels?" — run all three on this
+    // dispatch's operands, into separate buffers, and compare bitwise. The
+    // log-order oracles cannot answer it: the two arms schedule different
+    // graph splits, so dump occurrence k is not the same graph in both.
+    if (ok && env_on("GGML_GAUDI_D4_Q4_CHECK") && d4_state.dst != nullptr) {
+        const ggml_tensor * up_t   = cur_is_up ? cur_dst : d4_state.dst;
+        const ggml_tensor * gate_t = cur_is_up ? d4_state.dst : cur_dst;
+        const size_t        bytes  = (size_t) ggml_nbytes(up_t);
+        if (bytes != 0 && ggml_nbytes(gate_t) == bytes) {
+            const uint64_t sa = l.scratch(bytes + 0x10000);
+            const uint64_t sb = l.scratch(bytes + 0x20000);
+            if (sa != 0 && sb != 0) {
+                const bool q4 = strstr(kernel_name, "q4_0") != nullptr;
+                ggml::gaudi::gaudi_launch_desc a = {};
+                a.kernel_name    = q4 ? "ggml_gemv_q4_0_zp" : "ggml_gemv_q8_0_lanes";
+                a.index_space[0] = nrb;
+                a.index_space[1] = n_tok;
+                a.tensors[0]     = f.tensors[0];
+                a.tensors[1]     = f.tensors[1];
+                a.tensors[2]     = f.tensors[2];  // wq_a (up)
+                a.tensors[3]     = f.tensors[3];  // wd_a (up)
+                a.tensors[4]     = { sa, { (uint32_t) up_t->ne[0], (uint32_t) up_t->ne[1], 0, 0, 0 }, 4, {} };
+                a.n_inputs       = 4;
+                a.n_outputs      = 1;
+                ggml::gaudi::gaudi_launch_desc b = a;
+                b.tensors[2] = f.tensors[4];
+                b.tensors[3] = f.tensors[5];
+                b.tensors[4] = { sb, { (uint32_t) gate_t->ne[0], (uint32_t) gate_t->ne[1], 0, 0, 0 }, 4, {} };
+                if (l.launch(a) == 0 && l.launch(b) == 0 && l.synchronize() == 0) {
+                    const size_t       nf = bytes / sizeof(float);
+                    std::vector<float> vf(nf), va(nf), vb(nf), vg(nf);
+                    ggml_backend_tensor_get(up_t, vf.data(), 0, bytes);
+                    ggml_backend_tensor_get(gate_t, vg.data(), 0, bytes);
+                    l.read_bytes(sa, va.data(), bytes);
+                    l.read_bytes(sb, vb.data(), bytes);
+                    auto cmp = [nf](const std::vector<float> & x, const std::vector<float> & y,
+                                    size_t & bad, float & mx) {
+                        bad = 0;
+                        mx  = 0.0f;
+                        for (size_t i = 0; i < nf; i++) {
+                            if (memcmp(&x[i], &y[i], sizeof(float)) != 0) {
+                                bad++;
+                                const float d = fabsf(x[i] - y[i]);
+                                if (d > mx) {
+                                    mx = d;
+                                }
+                            }
+                        }
+                    };
+                    size_t bu = 0, bg = 0;
+                    float  mu = 0.0f, mg = 0.0f;
+                    cmp(vf, va, bu, mu);
+                    cmp(vg, vb, bg, mg);
+                    fprintf(stderr, "[gaudi-d4chk] n %u nt %u: up bad %zu/%zu max %.3g | "
+                                    "gate bad %zu max %.3g\n",
+                            (uint32_t) up_t->ne[0], n_tok, bu, nf, (double) mu, bg, (double) mg);
+                }
+            }
+        }
+    }
     if (ok && env_on("GGML_GAUDI_DUMP_GEMV") && d4_state.dst != nullptr) {
         // h33 diagnostic: read the same first-8-float oracle the single-op
         // path prints, for BOTH projections, so a fused-vs-two-launch diff

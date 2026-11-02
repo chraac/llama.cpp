@@ -171,6 +171,14 @@ class launcher {
         return false;
     }
 
+    // h34 item 0: read a raw device VA back to the host (the D4 self-check
+    // compares the fused launch against the two single-op launches on the
+    // same operands, and the scratch outputs have no ggml_tensor to read).
+    virtual bool read_bytes(uint64_t va, void * host, size_t n) {
+        (void) va; (void) host; (void) n;
+        return false;
+    }
+
     // mock: dump recorded launches for debugging
     virtual void debug_dump() {}
 };
