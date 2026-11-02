@@ -1318,6 +1318,17 @@ bool gaudi_d4_flush(ggml::gaudi::launcher & l) {
 
 namespace {
 
+// h33 diagnostic: the same first words as DUMP_GEMV, as raw bits, so a
+// fused-vs-two-launch A/B can see a 1-ulp difference (%.6f cannot).
+void dump_gemv_hex(const ggml_tensor * out, const float * v, const float * xv) {
+    uint32_t b[8] = {}, xb[4] = {};
+    memcpy(b, v, sizeof(b));
+    memcpy(xb, xv, sizeof(xb));
+    GGML_LOG_INFO("ggml-gaudi: DUMP_GEMV_HEX %s x %08x %08x %08x %08x | "
+                  "out %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                  out->name, xb[0], xb[1], xb[2], xb[3], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+}
+
 // The fused descriptor: the gate dispatch's activation planes (identical bytes
 // to the held up dispatch's — same tensor, same quantizer) + the held op's repack
 // of the up weight + this op's repack of the gate weight + both output views.
@@ -1377,6 +1388,10 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                       "| out: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n",
                       gate_t->name, n_pad, n_tok, k, xv[0], xv[1], xv[2], xv[3], gate_v[0], gate_v[1],
                       gate_v[2], gate_v[3], gate_v[4], gate_v[5], gate_v[6], gate_v[7]);
+        if (env_on("GGML_GAUDI_DUMP_GEMV_HEX")) {
+            dump_gemv_hex(up_t, up_v, xv);
+            dump_gemv_hex(gate_t, gate_v, xv);
+        }
     }
     return ok;
 }
@@ -2472,6 +2487,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                       "| out: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n", dst->name, n,
                                       n_tok, k, xv[0], xv[1], xv[2], xv[3], v[0], v[1], v[2], v[3], v[4],
                                       v[5], v[6], v[7]);
+                        if (env_on("GGML_GAUDI_DUMP_GEMV_HEX")) {
+                            dump_gemv_hex(dst, v, xv);
+                        }
                     }
                     return rc == 0;
                 }
