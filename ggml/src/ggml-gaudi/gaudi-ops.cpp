@@ -2005,6 +2005,38 @@ bool gdn_blk_try_hold(ggml::gaudi::launcher & l, const ggml_tensor * dst,
     }
 }
 
+// Could this node be held by the block (so a held input is expected)? The
+// abort rule must not fire on the hold set itself; it is for everything else.
+bool gdn_blk_candidate(const ggml_tensor * dst) {
+    if (!gdn_blk.armed) {
+        return false;
+    }
+    switch (dst->op) {
+        case GGML_OP_GATED_DELTA_NET:
+            return true;
+        case GGML_OP_UNARY:
+            {
+                const ggml_unary_op uop = ggml_get_unary_op(dst);
+                if (uop == GGML_UNARY_OP_SIGMOID) {
+                    return !gdn_blk.got_beta && strstr(gdn_name(dst->src[0]), "beta") != nullptr;
+                }
+                return uop == GGML_UNARY_OP_SOFTPLUS && !gdn_blk.got_sp && dst->src[0] != nullptr &&
+                       dst->src[0]->op == GGML_OP_ADD;
+            }
+        case GGML_OP_ADD:
+            return !gdn_blk.got_sp && dst->src[0] != nullptr &&
+                   strstr(gdn_name(dst->src[0]), "alpha") != nullptr;
+        case GGML_OP_MUL:
+            return gdn_blk.got_sp && !gdn_blk.got_gate && dst->src[0] == gdn_blk.sp_out;
+        case GGML_OP_SCALE:
+            return gdn_name(dst)[0] != ' ' &&
+                   (strstr(gdn_name(dst), "q_conv") != nullptr ||
+                    strstr(gdn_name(dst), "k_conv") != nullptr);
+        default:
+            return false;
+    }
+}
+
 // Is this CPY the state write-back of the held GDN? (its src is a view of the
 // GDN's dst)
 bool gdn_blk_is_state_cpy(const ggml_tensor * dst) {
@@ -2203,7 +2235,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     // The GDN itself reads the held chain's outputs by design (the block takes
     // its raw projections instead), and the state CPY is the trigger; every
     // other consumer of a held output forces the held launches out first.
-    if (gdn_blk.armed && dst->op != GGML_OP_GATED_DELTA_NET && !gdn_blk_is_state_cpy(dst)) {
+    if (gdn_blk.armed && !gdn_blk_candidate(dst) && !gdn_blk_is_state_cpy(dst)) {
         bool reads_held = false;
         for (int i = 0; i < GGML_MAX_SRC && !reads_held; i++) {
             reads_held = gdn_blk_reads_held(dst->src[i]);
