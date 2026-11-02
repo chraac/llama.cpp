@@ -131,6 +131,31 @@ foreach(u silu sigmoid softplus)
     endif()
 endforeach()
 
+# h36 item 1: the broadcast ADD the delta tower alpha gate needs, as a
+# compile variant of mul_f32 (same shape, one float op swapped). It is the
+# fallback when the block does not fire, so the claim can be unconditional.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/add_bcast_f32_gaudi2.o
+    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DMUL_OP_ADD
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/mul_f32_gaudi2.c
+            -o ./add_bcast_f32_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/mul_f32_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+if (TPC_OBJDUMP)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/add_bcast_f32_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./add_bcast_f32_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/add_bcast_f32_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/add_bcast_f32_gaudi2.o
+        VERBATIM)
+    set(ADD_BCAST_ASM ${CMAKE_CURRENT_BINARY_DIR}/add_bcast_f32_gaudi2.tpcasm)
+else()
+    set(ADD_BCAST_ASM)
+endif()
+add_custom_target(add_bcast_f32-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/add_bcast_f32_gaudi2.o ${ADD_BCAST_ASM})
+
 # K14 falsifier: one source, three switch combinations, rung-only (no glue, no
 # sim). Output names follow the loader's rule so `q8_perf` can select them with
 # GAUDI_Q8_KERNEL=ggml_gemv_q8_0_k14_{xhoist,split,both}.

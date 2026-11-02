@@ -1572,14 +1572,23 @@ struct ggml_backend_gaudi_device_impl {
             return false;
         }
 
-        // same-shape only for now: broadcast ADD (ggml's repeated-src form)
-        // needs kernel-side index math, which arrives with the real TPC
-        // kernels; the mock computes a plain elementwise loop
-        if (ggml_nelements(op) != ggml_nelements(a) || ggml_nelements(op) != ggml_nelements(b)) {
+        // same-shape, or (h36 item 1) the delta tower's rank-1 broadcast form
+        // when the GDN block is on -- the broadcast ADD is one op inside a
+        // fused tower there, and ggml_add_bcast_f32 is its fallback.
+        if (ggml_nelements(op) != ggml_nelements(a)) {
+            return false;
+        }
+        const bool bc = b->ne[0] == a->ne[0] && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
+        if (!bc) {
+            if (ggml_nelements(op) != ggml_nelements(b)) {
+                return false;
+            }
+        } else if (!gaudi_gdn_block_enabled()) {
             return false;
         }
 
-        return ggml_is_contiguous(op) && ggml_is_contiguous(a) && ggml_is_contiguous(b);
+        return ggml_is_contiguous(op) && ggml_is_contiguous(a) &&
+               (bc || ggml_is_contiguous(b));
     }
 
     static const ggml_backend_device_i iface;

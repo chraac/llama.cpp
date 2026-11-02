@@ -1934,16 +1934,25 @@ bool gdn_blk_try_hold(ggml::gaudi::launcher & l, const ggml_tensor * dst,
                     return gdn_blk_hold(dst, d);
                 }
                 if (uop == GGML_UNARY_OP_SOFTPLUS && gdn_blk.armed && !gdn_blk.got_sp &&
-                    dst->src[0]->op == GGML_OP_ADD && dst->src[0]->src[0] != nullptr &&
-                    dst->src[0]->src[1] != nullptr) {
-                    gdn_blk.alpha_raw = dst->src[0]->src[0];
-                    gdn_blk.dt        = dst->src[0]->src[1];
+                    gdn_blk.alpha_raw != nullptr && dst->src[0] != nullptr &&
+                    dst->src[0]->op == GGML_OP_ADD) {
                     gdn_blk.sp_out    = dst;
                     gdn_blk.got_sp    = true;
                     return gdn_blk_hold(dst, d);
                 }
                 return false;
             }
+        case GGML_OP_ADD:
+            // the alpha gate: alpha + dt, rank-1 broadcast. Held here so the
+            // block computes it from the raw projections (the softplus below
+            // is held too, so nothing else reads it).
+            if (gdn_blk.armed && !gdn_blk.got_sp && dst->src[0] != nullptr &&
+                dst->src[1] != nullptr && strstr(gdn_name(dst->src[0]), "alpha") != nullptr) {
+                gdn_blk.alpha_raw = dst->src[0];
+                gdn_blk.dt        = dst->src[1];
+                return gdn_blk_hold(dst, d);
+            }
+            return false;
         case GGML_OP_MUL:
             if (gdn_blk.armed && gdn_blk.got_sp && !gdn_blk.got_gate && dst->src[0] == gdn_blk.sp_out &&
                 dst->src[1] != nullptr) {
@@ -2234,6 +2243,31 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // elementwise: 1-D index space, one work item per 64-lane
                 // vector (matches the kernel + the glue's index-space geometry)
                 ggml::gaudi::gaudi_launch_desc d = {};
+
+                // h36 item 1: the delta tower's alpha gate is a rank-1
+                // broadcast ADD (alpha {H,T} + dt {H}). Claimed only for the
+                // block (it is one op inside a fused tower otherwise); the
+                // bcast kernel is the unconditional fallback.
+                const ggml_tensor * a = dst->src[0];
+                const ggml_tensor * b = dst->src[1];
+                if (gdn_block_on() && a != nullptr && b != nullptr && a->type == GGML_TYPE_F32 &&
+                    b->type == GGML_TYPE_F32 && b->ne[0] == a->ne[0] && b->ne[1] == 1 &&
+                    b->ne[2] == 1 && b->ne[3] == 1 && ggml_nelements(dst) == ggml_nelements(a) &&
+                    ggml_nelements(a) != ggml_nelements(b)) {
+                    const uint32_t k    = (uint32_t) a->ne[0];
+                    const uint32_t rows = (uint32_t) ggml_nrows(a);
+                    d.kernel_name    = "ggml_add_bcast_f32";
+                    d.index_space[0] = rows;
+                    d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
+                    d.tensors[1]     = { gaudi_tensor_addr(b, l.device_fd()), { k, 0, 0, 0, 0 }, 4, {} };
+                    d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
+                    d.n_inputs       = 2;
+                    d.n_outputs      = 1;
+                    if (gdn_blk_try_hold(l, dst, d)) {
+                        return true;
+                    }
+                    return l.launch(d) == 0;
+                }
 
                 d.kernel_name    = "ggml_add_f32";
                 d.index_space[0] = (uint32_t) ((ggml_nelements(dst) + 63) / 64);

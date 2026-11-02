@@ -32,7 +32,11 @@ void main(tensor a, tensor b, tensor out, tensor mailbox, tensor dep_idx, tensor
         {
             const int5    pa = {k, row, 0, 0, 0};
             const int5    pb = {k, bc1 <= 1 ? 0 : row, 0, 0, 0};
+#if defined(MUL_OP_ADD)
+            const float64 y  = v_f32_add_b(v_f32_ld_tnsr_b(pa, a), v_f32_ld_tnsr_b(pb, b));
+#else
             const float64 y  = v_f32_mul_b(v_f32_ld_tnsr_b(pa, a), v_f32_ld_tnsr_b(pb, b));
+#endif
 
             const int left = K - k;
             if (left >= 64)
