@@ -6,30 +6,37 @@
 // descriptor build + a cross-queue fan-out + a dependency edge. This kernel
 // owns all of it from the raw projections:
 //
-//   beta           = sigmoid(beta_raw)
-//   gate           = softplus(alpha_raw + dt) * a_mul
 //   q' / k'        = l2norm(q_raw) / l2norm(k_raw)     (rms_norm(eps/n) * 1/sqrt(n))
 //   recurrence     = the gated delta rule (gated_delta_net_f32's body)
 //   state write    = straight into the cache view (the CPY is skipped)
+//
+// The two gates are NOT computed here (h39). They are the backend's own
+// SIGMOID / ADD-broadcast / SOFTPLUS / MUL launches, left on the device, and
+// the block reads their results exactly as gated_delta_net_f32 does. That is a
+// correctness requirement, not a simplification: sigmoid + exp + log + rsqrt
+// together exceed the TPC's LUT cache (the compile warns "number of requested
+// special function IDs exceeds LUT cache capacity"; a miss returns garbage and
+// the simulator cannot see it). The norm is not computed here either -- the
+// graph's rms_norm has already run and this kernel applies only the SCALE
+// factor. What remains is the recurrence, whose special-function set is a
+// subset of the card-proven gated_delta_net_f32's.
+// See check_no_lut_overflow.cmake.
 //
 // Operand order (positional, the launcher's descriptor):
 //   q     {S_v, H_q, T}   f32  raw conv output view (strided)
 //   k     {S_v, H_k, T}   f32  raw conv output view
 //   v     {S_v, H_v, T}   f32  raw conv output view
-//   beta  {1,  H_v, T}    f32  the beta projection (pre-sigmoid)
-//   alpha {H_v, T}        f32  the alpha projection (pre-add/softplus)
-//   dt    {H_v}           f32  ssm_dt bias
-//   amul  {H_v}           f32  ssm_a (-A_log.exp())
+//   beta  {1,  H_v, T}    f32  sigmoid(beta projection)   -- already gated
+//   gate  {1,  H_v, T}    f32  softplus(alpha + dt) * a   -- already gated
 //   s_in  {S_v, S_v, H_v} f32  recurrent state, transposed (M[j][i] = S[i][j])
+//   invn  {1}             f32  1/sqrt(n) (the SCALE op's factor)
 //   attn  {S_v, H_v, T}   f32  out (the GDN op's dst)
 //   s_out {S_v, S_v, H_v} f32  out (the state CPY's destination, written direct)
-//   epsn  {1}             f32  eps/n (the RMS_NORM op's eps)
-//   invn  {1}             f32  1/sqrt(n) (the following SCALE op's factor)
 //
-// The norm is written to match rms_norm_f32 + scale_f32 operand for operand
-// (mean = sum * (1/K) + eps; y = x * rsqrt(mean); y *= 1/sqrt(n)) so the block
-// and the unfused launches are bit-identical on the same bytes -- the in-run
-// check (GGML_GAUDI_GDN_BLOCK_CHECK) compares exactly that.
+// Bit-exactness with the unfused launches: the q/k the block reads are the
+// RMS-normed tensors, and its one multiply is the SCALE's factor, so the
+// products are bit-identical on the same bytes -- the in-run check
+// (GGML_GAUDI_GDN_BLOCK_CHECK) compares exactly that.
 //
 // Index space: dim0 = H_v * GDN_ROW_BLOCKS (same as the recurrence kernel);
 // rows are independent, so the split does not change the recurrence.
@@ -38,34 +45,18 @@
 
 #define GDN_ROW_BLOCKS 8
 
-// l2norm(x) for one (head, token) row, as the two-op graph computes it.
-// S_v is 64 or 128 (the recurrence kernel's existing assumption).
-//
-// eps_n < 0 selects the PRE-NORMED form: the graph's rms_norm already ran (it
-// stays on the CPU for a strided conv-output view), so the input here is the
-// RMS-normed tensor and only the SCALE factor is applied -- the same single
-// multiply scale_f32 does. Otherwise the block owns the whole l2 norm.
-//
-// Only the resulting per-(head, token) scale is kept: the operand rows are
-// re-loaded inside the row loop, which is what keeps this kernel out of VLM
-// (see GDN_TOKEN).
+// l2norm(x) for one (head, token) row: the graph's rms_norm has already run
+// (it stays on the CPU for a strided conv-output view), so this is only the
+// SCALE factor -- the same single multiply scale_f32 does. The kernel does NOT
+// compute a norm: h39 removed the `eps_n >= 0` branch that would have, because
+// it was dead (the dispatch always passes the pre-normed form) and its
+// rsqrt+shuffle+reduce requests were what tipped the kernel over the TPC LUT
+// cache. Keep it that way: this file's special-function budget is the
+// recurrence's alone (check_no_lut_overflow.cmake).
 #define GDN_L2NORM(X, T, HX, SC)                                                     \
     {                                                                                \
-        float64 sc = 1.0f;                                                           \
-        if (eps_s >= 0.0f)                                                           \
-        {                                                                            \
-            float64 ssq = 0.0f;                                                      \
-            for (int kk = 0; kk < SV; kk += 64)                                      \
-            {                                                                        \
-                const float64 xk = v_f32_ld_tnsr_b((int5) {kk, HX, T, 0, 0}, X);      \
-                ssq = v_f32_mac_b(xk, xk, ssq);                                      \
-            }                                                                        \
-            const float64 red  = v_f32_reduce_add(ssq);                              \
-            const float64 ssum = v_f32_shuffle_b(red, (uchar256) 0x80, 0, red);      \
-            const float64 mean = v_f32_add_b(v_f32_mul_b(ssum, 1.0f / (float) SV), eps_n); \
-            sc = v_rsqrt_f32(mean);                                                  \
-        }                                                                            \
-        SC = v_f32_mul_b(sc, inv_n);                                                 \
+        (void) X; (void) T; (void) HX;                                               \
+        SC = inv_n;                                                                  \
     }
 
 // one token's pass over this item's row range; SRC is s_in on the first token
@@ -109,26 +100,18 @@
         }                                                                                    \
     }
 
-// the two gates for one (head, token), as unary_f32 + add + mul compute them.
-// dt/amul are re-loaded per token rather than kept live across the row loop:
-// two more scalar loads are free next to an 8-row pass, and they buy back two
-// VRF entries (see GDN_TOKEN).
+// the two gates for one (head, token), read from the tower's own launches.
+// They are scalar loads from {1, H, T} operands, exactly like gated_delta_net's
+// g/beta loads; keeping sigmoid/exp/log out of this kernel is what keeps its
+// special-function request inside the LUT cache (h39).
 #define GDN_GATES(T)                                                                         \
-    const float64 dth = s_f32_ld_g(gen_addr((int5) {h, 0, 0, 0, 0}, dt));                    \
-    const float64 amh = s_f32_ld_g(gen_addr((int5) {h, 0, 0, 0, 0}, amul));                  \
-    const float64 bt  = s_f32_ld_g(gen_addr((int5) {0, h, T, 0, 0}, beta));                  \
-    const float64 al  = s_f32_ld_g(gen_addr((int5) {h, T, 0, 0, 0}, alpha));                 \
-    const float64 alb = v_f32_add_b(al, dth);                                                \
-    const float64 sp  = v_f32_add_b(v_f32_max_b(alb, 0.0f),                                  \
-                                    v_log_f32(v_f32_add_b(1.0f,                              \
-                                        v_exp_f32(v_f32_mul_b(v_f32_abs_b(alb), -1.0f)))));  \
-    const float64 gt  = v_f32_mul_b(sp, amh);                                                \
-    const float64 bet = v_sigmoid_f32(bt);
+    const float64 gt  = s_f32_ld_g(gen_addr((int5) {0, h, T, 0, 0}, gate));                  \
+    const float64 bet = s_f32_ld_g(gen_addr((int5) {0, h, T, 0, 0}, beta));
 
 // inputs first, then outputs: the launcher's dependency registration keys on
-// that split, so the two scalar words must not sit after the outputs.
-void main(tensor q, tensor k, tensor v, tensor beta, tensor alpha, tensor dt, tensor amul,
-          tensor s_in, tensor epsn, tensor invn, tensor attn, tensor s_out,
+// that split, so the scalar word must not sit after the outputs.
+void main(tensor q, tensor k, tensor v, tensor beta, tensor gate, tensor s_in,
+          tensor invn, tensor attn, tensor s_out,
           tensor mailbox, tensor dep_idx, tensor word)
 {
     sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
@@ -142,9 +125,6 @@ void main(tensor q, tensor k, tensor v, tensor beta, tensor alpha, tensor dt, te
     const int HK = get_dim_size(k, 1);
     const int RP = SV / GDN_ROW_BLOCKS;     // rows per item
 
-    // scalar form for the branch below (a float64 compare would be a vector)
-    const float   eps_s = s_f32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, epsn));
-    const float64 eps_n = (float64) eps_s;
     const float64 inv_n = v_f32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, invn));
 
     const float64 inv_sqrt = v_rsqrt_f32((float) SV);

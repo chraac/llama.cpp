@@ -400,36 +400,20 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
 
     // h37 item 1: a backend that fuses the delta-net tower into this GDN reads
     // the tower's raw projections at the GDN. ggml's graph allocator frees a
-    // tensor's buffer at its last consumer in the plan -- and the tower's gate
+    // tensor's buffer at its last consumer in the plan -- and the tower's SCALE
     // ops are held by the fusion, so "its last consumer" is long before the
     // GDN. Listing them as the GDN's own srcs is what makes the allocator keep
     // them live. Every other backend leaves these null and is unchanged.
+    //
+    // h39: only the two pre-SCALE norms need this. The gates are computed by
+    // their own (now unheld) launches and reach the GDN as its src[3]/src[4],
+    // so the allocator keeps them for the ordinary reason.
     if (cparams.fused_gdn_block && result != nullptr) {
-        ggml_tensor * q_pre    = q->op == GGML_OP_SCALE ? q->src[0] : nullptr;  // SCALE(RMS_NORM(x))
-        ggml_tensor * k_pre    = k->op == GGML_OP_SCALE ? k->src[0] : nullptr;
-        ggml_tensor * beta_raw = b->op == GGML_OP_UNARY && ggml_get_unary_op(b) == GGML_UNARY_OP_SIGMOID
-                                     ? b->src[0]
-                                     : nullptr;
-        // gate = [RESHAPE/VIEW*] MUL(SOFTPLUS(ADD(alpha, dt)), a): the model
-        // reshapes the gate to the GDN's operand shape before the op, so peel
-        // the view chain first.
-        ggml_tensor * gate_mul = g;
-        while (gate_mul != nullptr && (gate_mul->op == GGML_OP_RESHAPE || gate_mul->op == GGML_OP_VIEW ||
-                                       gate_mul->op == GGML_OP_PERMUTE || gate_mul->op == GGML_OP_TRANSPOSE)) {
-            gate_mul = gate_mul->src[0];
-        }
-        ggml_tensor * alpha_raw = nullptr;
-        if (gate_mul != nullptr && gate_mul->op == GGML_OP_MUL && gate_mul->src[0] != nullptr &&
-            gate_mul->src[0]->op == GGML_OP_UNARY &&
-            ggml_get_unary_op(gate_mul->src[0]) == GGML_UNARY_OP_SOFTPLUS &&
-            gate_mul->src[0]->src[0] != nullptr && gate_mul->src[0]->src[0]->op == GGML_OP_ADD) {
-            alpha_raw = gate_mul->src[0]->src[0]->src[0];
-        }
-        if (q_pre != nullptr && k_pre != nullptr && beta_raw != nullptr && alpha_raw != nullptr) {
+        ggml_tensor * q_pre = q->op == GGML_OP_SCALE ? q->src[0] : nullptr;  // SCALE(RMS_NORM(x))
+        ggml_tensor * k_pre = k->op == GGML_OP_SCALE ? k->src[0] : nullptr;
+        if (q_pre != nullptr && k_pre != nullptr) {
             result->src[6] = q_pre;
             result->src[7] = k_pre;
-            result->src[8] = beta_raw;
-            result->src[9] = alpha_raw;
         }
     }
     if (n_tokens == 1) {

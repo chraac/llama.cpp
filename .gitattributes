@@ -1,3 +1,8 @@
 # Golden byte vectors (test-gaudi-cb) are compared byte-for-byte against the
 # emitted command buffers; a CRLF checkout must not change them.
 ggml/src/ggml-gaudi/tests/cb_golden/** -text
+
+# The kernel build runs this script through `sh` inside the Linux builder
+# container, straight off the (possibly Windows) working tree: a CRLF checkout
+# would give every line a trailing \r and break it.
+ggml/src/ggml-gaudi/kernels/*.sh -text

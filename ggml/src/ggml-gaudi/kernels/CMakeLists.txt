@@ -37,12 +37,23 @@ foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
     # CSE/unroll schedule difference), verified by sim-gdn_block_f32 and by the
     # card's bitwise block-vs-unfused check at nt=1/2/4/7/42.
     set(k_extra_flags)
+    set(k_compile_outputs ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o)
     if(k STREQUAL "gdn_block_f32")
         set(k_extra_flags -mllvm -tpc-lookup-licm=false -fno-unroll-loops)
     endif()
-    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
+    set(k_compile_cmd ${TPC_CLANG} -Wall -march=gaudi2 -O2 ${k_extra_flags} -c ./${k}_gaudi2.c)
+    if(k STREQUAL "gdn_block_f32")
+        # h39: this kernel's compile output is a build artifact, because the
+        # LUT-cache overflow it used to trip is otherwise invisible (see
+        # check_no_lut_overflow.cmake below).
+        set(k_compile_cmd sh ${CMAKE_CURRENT_SOURCE_DIR}/compile_capture.sh
+            ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.compile.txt ${k_compile_cmd})
+        set(k_compile_outputs ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.compile.txt)
+    endif()
+    add_custom_command(OUTPUT ${k_compile_outputs}
         COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.c
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 ${k_extra_flags} -c ./${k}_gaudi2.c
+        COMMAND ${k_compile_cmd}
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
         VERBATIM)
@@ -82,6 +93,25 @@ if (TPC_OBJDUMP)
     add_custom_target(gdn_block_f32-no-vlm DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.vlm-ok)
     add_dependencies(gdn_block_f32-elf gdn_block_f32-no-vlm)
 endif()
+
+# h39: guard the delta block against a TPC LUT-cache overflow. Same shape as the
+# VLM trap above and just as invisible: the simulator models LUT lookups as
+# exact and the card returns garbage for the missed arguments, so the compile
+# warning is the only local signal. It fired for this kernel in h38 (in-kernel
+# sigmoid+exp+log+rsqrt); the gates now run as their own launches, so the block
+# asks for rsqrt only.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.lut-ok
+    COMMAND ${CMAKE_COMMAND}
+            -DLOG=${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.compile.txt
+            -DKERNEL=gdn_block_f32_gaudi2
+            "-DWHY=an in-kernel sigmoid/exp/log set costs one LUT table more than the cache holds (h38: 240/240 mismatched on the card, sim 6/6 green); the gates are separate launches by design"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_lut_overflow.cmake
+    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.lut-ok
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.compile.txt
+            ${CMAKE_CURRENT_SOURCE_DIR}/check_no_lut_overflow.cmake
+    VERBATIM)
+add_custom_target(gdn_block_f32-no-lut DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.lut-ok)
+add_dependencies(gdn_block_f32-elf gdn_block_f32-no-lut)
 
 # Guard the flash-attention kernel against a VLM spill. A spill in the wide body
 # is invisible to the sim, the mock and an isolated card run; it only breaks

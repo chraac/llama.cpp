@@ -1,12 +1,13 @@
 // kernels/tests/gdn_block_f32_test.cpp — sim golden-value test for
 // gdn_block_f32_gaudi2.
 //
-// The block is the whole qwen3.5 delta-net tower in one launch: it reads the
-// tower's RAW projections and computes sigmoid(beta), softplus(alpha+dt)*a,
-// the q/k L2 factor, the gated delta recurrence and both writes. The shipped
-// dispatch feeds it the PRE-NORMED q/k (the RMS_NORM stays on the CPU for the
-// strided conv view) with epsn < 0, so the kernel applies only the SCALE
-// factor -- that is the form tested here.
+// The block is the delta-net recurrence plus the state write, in one launch: it
+// reads the tower's gate outputs and the already-RMS-normed q/k, applies the
+// SCALE factor, and runs the gated delta recurrence. h39 moved sigmoid/exp/log
+// out of the kernel (they overflowed the TPC LUT cache and returned garbage on
+// the card), so beta and gate arrive already gated -- exactly as
+// gated_delta_net_f32 reads them -- and the norm is not computed at all: the
+// kernel applies only the SCALE factor, which is the form tested here.
 //
 // Reference in double; the kernel reduces in f32 lanes, so tolerance is
 // rel 1e-4 / abs 1e-5.
@@ -36,12 +37,9 @@ void run_block_case(uint64_t sv, uint64_t hq, uint64_t hk, uint64_t h, uint64_t 
     SimTensor q_raw({qstride, hq, nt, 1}, tpc_lib_api::DATA_F32);
     SimTensor k_raw({qstride, hk, nt, 1}, tpc_lib_api::DATA_F32);
     SimTensor v({qstride, h, nt, 1}, tpc_lib_api::DATA_F32);
-    SimTensor beta_raw({1, h, nt, 1}, tpc_lib_api::DATA_F32);
-    SimTensor alpha({h, nt, 1, 1}, tpc_lib_api::DATA_F32);
-    SimTensor dt({h, 1, 1, 1}, tpc_lib_api::DATA_F32);
-    SimTensor amul({h, 1, 1, 1}, tpc_lib_api::DATA_F32);
+    SimTensor beta({1, h, nt, 1}, tpc_lib_api::DATA_F32);   // sigmoid already applied
+    SimTensor gate({1, h, nt, 1}, tpc_lib_api::DATA_F32);   // softplus(alpha+dt)*a already applied
     SimTensor s_in({sv, sv, h, 1}, tpc_lib_api::DATA_F32);
-    SimTensor epsn({1}, tpc_lib_api::DATA_F32);
     SimTensor invn({1}, tpc_lib_api::DATA_F32);
     SimTensor attn({sv, h, nt, 1}, tpc_lib_api::DATA_F32);
     SimTensor s_out({sv, sv, h, 1}, tpc_lib_api::DATA_F32);
@@ -57,12 +55,9 @@ void run_block_case(uint64_t sv, uint64_t hq, uint64_t hk, uint64_t h, uint64_t 
         v.f32()[i] = 2.0f * simtest::lcg_f32(seed);
     }
     for (uint64_t i = 0; i < h * nt; i++) {
-        beta_raw.f32()[i] = 2.0f * simtest::lcg_f32(seed);
-        alpha.f32()[i]    = 1.0f * simtest::lcg_f32(seed);
-    }
-    for (uint64_t i = 0; i < h; i++) {
-        dt.f32()[i]   = -1.0f - 0.25f * (float) (i % 3);
-        amul.f32()[i] = -0.5f - 0.1f * (float) i;
+        // the tower's gated outputs: sigmoid in (0,1), exp(gate) in a sane range
+        beta.f32()[i] = 0.5f + 0.5f * simtest::lcg_f32(seed);
+        gate.f32()[i] = -0.25f * (float) (i % 5);
     }
     for (uint64_t i = 0; i < sv * sv * h; i++) {
         s_in.f32()[i] = 1.5f * simtest::lcg_f32(seed);
@@ -91,8 +86,7 @@ void run_block_case(uint64_t sv, uint64_t hq, uint64_t hk, uint64_t h, uint64_t 
     build_pre(q_raw, hq, q_pre);
     build_pre(k_raw, hk, k_pre);
 
-    epsn.f32()[0] = -1.0f;          // pre-normed form: no norm inside the block
-    invn.f32()[0] = (float) inv_n;  // the SCALE factor it still applies
+    invn.f32()[0] = (float) inv_n;  // the SCALE factor the block applies itself
 
     // ---- reference -----------------------------------------------------
     std::vector<double> st(sv * sv * h);
@@ -105,11 +99,8 @@ void run_block_case(uint64_t sv, uint64_t hq, uint64_t hk, uint64_t h, uint64_t 
         const uint64_t qh = head % hq;
         const uint64_t kh = head % hk;
         for (uint64_t t = 0; t < nt; t++) {
-            const double alb = (double) alpha.f32()[head + t * h] + (double) dt.f32()[head];
-            const double sp  = alb > 0 ? alb + std::log1p(std::exp(-alb))
-                                       : std::log1p(std::exp(alb));
-            const double eg  = std::exp(sp * (double) amul.f32()[head]);
-            const double bt  = 1.0 / (1.0 + std::exp(-(double) beta_raw.f32()[head + t * h]));
+            const double eg = std::exp((double) gate.f32()[head + t * h]);
+            const double bt = (double) beta.f32()[head + t * h];
 
             for (uint64_t i = 0; i < sv * sv; i++) {
                 st[head * sv * sv + i] *= eg;
@@ -141,17 +132,14 @@ void run_block_case(uint64_t sv, uint64_t hq, uint64_t hk, uint64_t h, uint64_t 
     }
 
     SimHarness harness;
-    harness.in_defs.inputTensorNr = 10;
+    harness.in_defs.inputTensorNr = 7;
     harness.load_tensor(&harness.in_defs.inputTensors[0], q_pre);
     harness.load_tensor(&harness.in_defs.inputTensors[1], k_pre);
     harness.load_tensor(&harness.in_defs.inputTensors[2], v);
-    harness.load_tensor(&harness.in_defs.inputTensors[3], beta_raw);
-    harness.load_tensor(&harness.in_defs.inputTensors[4], alpha);
-    harness.load_tensor(&harness.in_defs.inputTensors[5], dt);
-    harness.load_tensor(&harness.in_defs.inputTensors[6], amul);
-    harness.load_tensor(&harness.in_defs.inputTensors[7], s_in);
-    harness.load_tensor(&harness.in_defs.inputTensors[8], epsn);
-    harness.load_tensor(&harness.in_defs.inputTensors[9], invn);
+    harness.load_tensor(&harness.in_defs.inputTensors[3], beta);
+    harness.load_tensor(&harness.in_defs.inputTensors[4], gate);
+    harness.load_tensor(&harness.in_defs.inputTensors[5], s_in);
+    harness.load_tensor(&harness.in_defs.inputTensors[6], invn);
     harness.in_defs.outputTensorNr = 2;
     harness.load_tensor(&harness.in_defs.outputTensors[0], attn);
     harness.load_tensor(&harness.in_defs.outputTensors[1], s_out);
@@ -164,9 +152,9 @@ void run_block_case(uint64_t sv, uint64_t hq, uint64_t hk, uint64_t h, uint64_t 
     ASSERT_EQ(harness.instantiate(GGML_GAUDI2_KERNEL_GDN_BLOCK_F32), tpc_lib_api::GLUE_SUCCESS);
 
     std::vector<tpc_tests::TensorDesc2> descs = {
-        q_pre.descriptor(), k_pre.descriptor(), v.descriptor(),  beta_raw.descriptor(),
-        alpha.descriptor(), dt.descriptor(),    amul.descriptor(), s_in.descriptor(),
-        epsn.descriptor(),  invn.descriptor(),  attn.descriptor(), s_out.descriptor(),
+        q_pre.descriptor(), k_pre.descriptor(), v.descriptor(),  beta.descriptor(),
+        gate.descriptor(),  s_in.descriptor(),  invn.descriptor(),
+        attn.descriptor(),  s_out.descriptor(),
     };
     descs[0].dimDescriptors[0].size = (uint32_t) sv;
     descs[1].dimDescriptors[0].size = (uint32_t) sv;

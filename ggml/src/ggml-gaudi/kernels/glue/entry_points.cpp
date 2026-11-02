@@ -1637,17 +1637,21 @@ tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32(const tpc_lib_api::H
 }
 
 // h37: the whole delta-net tower as one launch.
-//   in  q {S_v,H_q,T}, k {S_v,H_k,T}, v {S_v,H,T}, beta {1,H,T},
-//       alpha {H,T}, dt {H}, amul {H}, s_in {S_v,S_v,H}, epsn {1}, invn {1}
+//   in  q {S_v,H_q,T}, k {S_v,H_k,T}, v {S_v,H,T}, beta {1,H,T}, gate {1,H,T},
+//       s_in {S_v,S_v,H}, invn {1}
 //   out attn {S_v,H,T}, s_out {S_v,S_v,H}
+// h39: beta/gate are the tower's own SIGMOID and MUL(SOFTPLUS(ADD)), already
+// computed by their own device launches -- the block evaluates no special
+// function beyond the recurrence's rsqrt (the LUT-cache overflow that made the
+// in-kernel gates compute garbage on the card; see check_no_lut_overflow.cmake).
 // Same index-space contract as gated_delta_net_f32: dim0 = H * ROW_BLOCKS.
 tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
                                                       tpc_lib_api::HabanaKernelInstantiation * out_defs) {
     using namespace tpc_lib_api;
-    if (in_defs->inputTensorNr != 10 || in_defs->outputTensorNr != 2) {
+    if (in_defs->inputTensorNr != 7 || in_defs->outputTensorNr != 2) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
     }
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 7; i++) {
         if (in_defs->inputTensors[i].geometry.dataType != DATA_F32) {
             return GLUE_INCOMPATIBLE_DATA_TYPE;
         }
@@ -1658,15 +1662,15 @@ tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaK
         }
     }
 
-    const uint64_t sv = in_defs->inputTensors[7].geometry.maxSizes[0];  // state dim0
+    const uint64_t sv = in_defs->inputTensors[5].geometry.maxSizes[0];  // state dim0
     const uint64_t h  = in_defs->inputTensors[2].geometry.maxSizes[1];  // v heads
     const uint64_t nt = in_defs->inputTensors[2].geometry.maxSizes[2];  // tokens
     if (sv == 0 || h == 0 || nt == 0 || (sv % 64) != 0 || sv > 128) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
     }
     if (in_defs->inputTensors[2].geometry.maxSizes[0] != sv ||
-        in_defs->inputTensors[7].geometry.maxSizes[1] != sv ||
-        in_defs->inputTensors[7].geometry.maxSizes[2] != h ||
+        in_defs->inputTensors[5].geometry.maxSizes[1] != sv ||
+        in_defs->inputTensors[5].geometry.maxSizes[2] != h ||
         in_defs->outputTensors[0].geometry.maxSizes[0] != sv ||
         in_defs->outputTensors[0].geometry.maxSizes[1] != h ||
         in_defs->outputTensors[0].geometry.maxSizes[2] != nt ||
@@ -1682,7 +1686,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaK
         out_defs->indexSpaceGeometry[d] = 1;
     }
 
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 7; i++) {
         const uint64_t d0 = in_defs->inputTensors[i].geometry.maxSizes[0];
         const uint64_t d1 = in_defs->inputTensors[i].geometry.maxSizes[1];
         const uint64_t d2 = in_defs->inputTensors[i].geometry.maxSizes[2];

@@ -1267,21 +1267,19 @@ bool d4_on() {
 // h33: the Q4_0 half of D4 (the 27B's ffn gate+up pair). Same pairing, same
 // hold, kernel gemv_q4_0_lanes_gu (the K26 zero-point body).
 //
-// DEFAULT OFF, and the reason is measured, not caution. With the batch carrier
-// off (GGML_GAUDI_BATCH=0) the fused and two-launch paths are byte-identical
-// on the 27B: the same 16-token text at DECODE_PARTS 6/12/24, and the same
-// GEMV outputs bit-for-bit. With the carrier on, the 27B text diverges
-// deterministically (fused: 'The user has just typed...', two-launch: 'The
-// user has simply typed...'), and none of ALLDEPS, BATCH_WAR, BATCH_PIPE=0,
-// CROSS_GRAPH=0, BATCH_PUB=signal or IMG_ARENA=0 changes that. So the kernel's
-// arithmetic is not the variable; the batch carrier is, and the defect is
-// still open (plans/h33-delta-block-handover.md). Enable with
-// GGML_GAUDI_D4_Q4=1; the measured decode gain is +3.3 % (27B Q4_0 tg16
-// 9.16 -> 9.46, pp32 flat) once the carrier question is settled.
+// Shipped ON (h39). The h33 blocker was the arena's hash collision, not this
+// pair: the batch carrier ran one layer's command buffer for another, which is
+// why the same binary produced two different 16-token texts and no carrier
+// knob changed it. With the arena fixed in h38 (every lane through a full
+// avalanche finalizer + a byte comparison on every hit) the pair is exact in
+// both carriers: d4chk 0/129, the 1B Q8_0 pair 49/49, an in-run byte-identical
+// text gate, and 27B determinism 8/8 with it enabled. Measured worth on the
+// 27B Q4_0: pp32 65.18 -> 66.65 (+2.5 %), tg16 9.09 -> 9.28 (+1.2 %).
+// "GGML_GAUDI_D4_Q4=0" is the same-binary A/B.
 bool d4_q4_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_D4_Q4");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }
@@ -1860,20 +1858,22 @@ struct gdn_blk_state {
     // SCALEs' srcs): the RMS_NORM itself stays on the CPU for a strided conv
     // view, so the block applies only the SCALE factor (the kernel's eps_n < 0
     // form) -- bit-identical to the unfused chain's single multiply.
-    const ggml_tensor * q_pre     = nullptr;
-    const ggml_tensor * k_pre     = nullptr;
-    const ggml_tensor * v         = nullptr;
-    const ggml_tensor * beta_raw  = nullptr;
-    const ggml_tensor * alpha_raw = nullptr;
-    const ggml_tensor * dt        = nullptr;
-    const ggml_tensor * amul      = nullptr;
-    const ggml_tensor * s_in      = nullptr;
-    float               inv_n     = 0.0f;
-    bool                got_beta  = false;
-    bool                got_sp    = false;
-    bool                got_gate  = false;
+    //
+    // h39: beta/gate are the tower's OWN gate outputs (the GDN's src[4]/src[3]),
+    // i.e. the already-launched SIGMOID and MUL(SOFTPLUS(ADD(alpha,dt)), a).
+    // The block used to compute them in-kernel, which made it request one more
+    // TPC LUT table than the cache holds (sigmoid+exp+log+rsqrt) and returned
+    // garbage on the card without failing the sim. The gates stay on the device
+    // as their own small launches; the block owns the two norms, the recurrence
+    // and the state write.
+    const ggml_tensor * q_pre = nullptr;
+    const ggml_tensor * k_pre = nullptr;
+    const ggml_tensor * v     = nullptr;
+    const ggml_tensor * beta  = nullptr;
+    const ggml_tensor * gate  = nullptr;
+    const ggml_tensor * s_in  = nullptr;
+    float               inv_n = 0.0f;
     bool                got_norm[2] = { false, false };
-    const ggml_tensor * sp_out    = nullptr;
     // held launches in order (replayed on abort)
     ggml::gaudi::gaudi_launch_desc held[8];
     const ggml_tensor *            held_out[8];
@@ -1945,116 +1945,59 @@ void gdn_blk_replay(ggml::gaudi::launcher & l) {
 
 // Could this node be held by the block (so a held input is expected)? The
 // abort rule must not fire on the hold set itself; it is for everything else.
+// h39: only the GDN and the two q/k SCALEs are held -- the gates are ordinary
+// device launches now, so they are not candidates.
 bool gdn_blk_candidate(const ggml_tensor * dst) {
     if (!gdn_blk.armed) {
         return false;
     }
-    switch (dst->op) {
-        case GGML_OP_GATED_DELTA_NET:
-            return true;
-        case GGML_OP_UNARY:
-            {
-                const ggml_unary_op uop = ggml_get_unary_op(dst);
-                if (uop == GGML_UNARY_OP_SIGMOID) {
-                    return !gdn_blk.got_beta && strstr(gdn_name(dst->src[0]), "beta") != nullptr;
-                }
-                return uop == GGML_UNARY_OP_SOFTPLUS && !gdn_blk.got_sp && dst->src[0] != nullptr &&
-                       dst->src[0]->op == GGML_OP_ADD;
-            }
-        case GGML_OP_ADD:
-            return !gdn_blk.got_sp && dst->src[0] != nullptr &&
-                   strstr(gdn_name(dst->src[0]), "alpha") != nullptr;
-        case GGML_OP_MUL:
-            return gdn_blk.got_sp && !gdn_blk.got_gate && dst->src[0] == gdn_blk.sp_out;
-        case GGML_OP_SCALE:
-            return gdn_name(dst)[0] != '\0' &&
-                   (strstr(gdn_name(dst), "q_conv") != nullptr ||
-                    strstr(gdn_name(dst), "k_conv") != nullptr);
-        default:
-            return false;
+    if (dst->op == GGML_OP_GATED_DELTA_NET) {
+        return true;
     }
+    if (dst->op == GGML_OP_SCALE) {
+        return gdn_name(dst)[0] != '\0' &&
+               (strstr(gdn_name(dst), "q_conv") != nullptr ||
+                strstr(gdn_name(dst), "k_conv") != nullptr);
+    }
+    return false;
 }
 
 // the per-op hook: called from each tower op's case AFTER its descriptor is
 // built. Returns true when the launch was held instead of issued.
 bool gdn_blk_try_hold(ggml::gaudi::launcher & l, const ggml_tensor * dst,
                       const ggml::gaudi::gaudi_launch_desc & d) {
-    if (!gdn_block_on() || dst->src[0] == nullptr) {
+    (void) l;
+    if (!gdn_block_on() || dst->op != GGML_OP_SCALE || dst->src[0] == nullptr) {
         return false;
     }
-    switch (dst->op) {
-        case GGML_OP_UNARY:
-            {
-                const ggml_unary_op uop = ggml_get_unary_op(dst);
-                if (uop == GGML_UNARY_OP_SIGMOID) {
-                    // beta's sigmoid: recorded, not the arm (the graph evaluates
-                    // the gates before it -- see the SCALE arm below).
-                    if (!gdn_blk.armed || gdn_blk.got_beta ||
-                        strstr(gdn_name(dst->src[0]), "beta") == nullptr) {
-                        return false;
-                    }
-                    gdn_blk.beta_raw = dst->src[0];
-                    gdn_blk.got_beta = true;
-                    return gdn_blk_hold(dst, d);
-                }
-                if (uop == GGML_UNARY_OP_SOFTPLUS && gdn_blk.armed && !gdn_blk.got_sp &&
-                    gdn_blk.alpha_raw != nullptr && dst->src[0]->op == GGML_OP_ADD) {
-                    gdn_blk.sp_out = dst;
-                    gdn_blk.got_sp = true;
-                    return gdn_blk_hold(dst, d);
-                }
-                return false;
+    // The q SCALE is the ARM: it is the first tower op in graph order, and
+    // cb() names its dst q_conv_predelta, so the identity is the name, not the
+    // src chain. The k SCALE joins the held set; both are the norm's final
+    // multiply and the block applies the same factor itself.
+    for (int i = 0; i < 2; i++) {
+        const char *        tag = i == 0 ? "q_conv" : "k_conv";
+        const ggml_tensor * pre = dst->src[0];
+        if (pre == nullptr || strstr(gdn_name(dst), tag) == nullptr) {
+            continue;
+        }
+        if (!gdn_blk.armed) {
+            if (i != 0) {
+                return false;  // a k scale without a q arm: not a tower
             }
-        case GGML_OP_ADD:
-            // the alpha gate: alpha + dt, rank-1 broadcast. Held here so the
-            // block computes it from the raw projections (the softplus below
-            // is held too, so nothing else reads it).
-            if (gdn_blk.armed && !gdn_blk.got_sp && dst->src[1] != nullptr &&
-                strstr(gdn_name(dst->src[0]), "alpha") != nullptr) {
-                gdn_blk.alpha_raw = dst->src[0];
-                gdn_blk.dt        = dst->src[1];
-                return gdn_blk_hold(dst, d);
-            }
+            gdn_blk       = gdn_blk_state{};
+            gdn_blk.armed = true;
+            GDN_BLK_TRACE("ARM %s\n", gdn_name(dst));
+        } else if (gdn_blk.got_norm[i]) {
             return false;
-        case GGML_OP_MUL:
-            if (gdn_blk.armed && gdn_blk.got_sp && !gdn_blk.got_gate && dst->src[0] == gdn_blk.sp_out &&
-                dst->src[1] != nullptr) {
-                gdn_blk.amul     = dst->src[1];
-                gdn_blk.got_gate = true;
-                return gdn_blk_hold(dst, d);
-            }
-            return false;
-        case GGML_OP_SCALE:
-            // The q SCALE is the ARM: it is the first tower op in graph order
-            // (the gates are evaluated later), and cb() names its dst
-            // q_conv_predelta, so the identity is the name, not the src chain.
-            for (int i = 0; i < 2; i++) {
-                const char *        tag = i == 0 ? "q_conv" : "k_conv";
-                const ggml_tensor * pre = dst->src[0];
-                if (pre == nullptr || strstr(gdn_name(dst), tag) == nullptr) {
-                    continue;
-                }
-                if (!gdn_blk.armed) {
-                    if (i != 0) {
-                        return false;  // a k scale without a q arm: not a tower
-                    }
-                    gdn_blk       = gdn_blk_state{};
-                    gdn_blk.armed = true;
-                    GDN_BLK_TRACE("ARM %s\n", gdn_name(dst));
-                } else if (gdn_blk.got_norm[i]) {
-                    return false;
-                }
-                float s = 0.0f;
-                memcpy(&s, dst->op_params, sizeof(s));
-                (i == 0 ? gdn_blk.q_pre : gdn_blk.k_pre) = pre;
-                gdn_blk.inv_n                            = s;
-                gdn_blk.got_norm[i]                      = true;
-                return gdn_blk_hold(dst, d);
-            }
-            return false;
-        default:
-            return false;
+        }
+        float s = 0.0f;
+        memcpy(&s, dst->op_params, sizeof(s));
+        (i == 0 ? gdn_blk.q_pre : gdn_blk.k_pre) = pre;
+        gdn_blk.inv_n                            = s;
+        gdn_blk.got_norm[i]                      = true;
+        return gdn_blk_hold(dst, d);
     }
+    return false;
 }
 
 // the strided operand view the GDN dispatch already uses (padded q/k/v rows)
@@ -2084,18 +2027,18 @@ ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t 
     d.tensors[0]     = gdn_blk_strided(gdn_blk.q_pre, sv, (uint32_t) gdn_blk.q_pre->ne[1], nt, fd);
     d.tensors[1]     = gdn_blk_strided(gdn_blk.k_pre, sv, (uint32_t) gdn_blk.k_pre->ne[1], nt, fd);
     d.tensors[2]     = gdn_blk_strided(gdn_blk.v, sv, hv, nt, fd);
-    d.tensors[3]     = gdn_blk_strided(gdn_blk.beta_raw, 1, hv, nt, fd);
-    d.tensors[4]     = gdn_blk_strided(gdn_blk.alpha_raw, hv, nt, 1, fd);
-    d.tensors[5]     = gdn_blk_strided(gdn_blk.dt, hv, 1, 1, fd);
-    d.tensors[6]     = gdn_blk_strided(gdn_blk.amul, hv, 1, 1, fd);
-    d.tensors[7]     = gaudi_tensor_view(gdn_blk.s_in, fd);
-    // scalar words are inputs and the outputs come last: the launcher's
-    // dependency tracker reads [n_inputs, n_inputs+n_outputs) as the writes.
-    d.tensors[8]     = { ggml::gaudi::gaudi_scalar_f32(fd, -1.0f), { 1, 0, 0, 0, 0 }, 4, {} };
-    d.tensors[9]     = { ggml::gaudi::gaudi_scalar_f32(fd, gdn_blk.inv_n), { 1, 0, 0, 0, 0 }, 4, {} };
-    d.tensors[10]    = { attn_va, { sv, hv, nt > 1 ? nt : 0u, 0, 0 }, 4, {} };
-    d.tensors[11]    = { state_va, { sv, sv, hv, 0, 0 }, 4, {} };
-    d.n_inputs       = 10;
+    // h39: the gates are already computed by the tower's own launches; the
+    // block reads them exactly as gated_delta_net_f32 does ({1, H, T}).
+    d.tensors[3]     = gdn_blk_strided(gdn_blk.beta, 1, hv, nt, fd);
+    d.tensors[4]     = gdn_blk_strided(gdn_blk.gate, 1, hv, nt, fd);
+    d.tensors[5]     = gaudi_tensor_view(gdn_blk.s_in, fd);
+    // the SCALE factor the block applies itself; the outputs come last because
+    // the launcher's dependency tracker reads [n_inputs, n_inputs+n_outputs) as
+    // the writes.
+    d.tensors[6]     = { ggml::gaudi::gaudi_scalar_f32(fd, gdn_blk.inv_n), { 1, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[7]     = { attn_va, { sv, hv, nt > 1 ? nt : 0u, 0, 0 }, 4, {} };
+    d.tensors[8]     = { state_va, { sv, sv, hv, 0, 0 }, 4, {} };
+    d.n_inputs       = 7;
     d.n_outputs      = 2;
     return d;
 }
@@ -2106,18 +2049,30 @@ ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t 
 // caller replays the held chain and dispatches the GDN normally.
 bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
                   const ggml::gaudi::gaudi_launch_desc & gdn_d) {
-    GDN_BLK_TRACE("FIRE attempt beta%d sp%d gate%d nq%d nk%d\n", (int) gdn_blk.got_beta,
-                  (int) gdn_blk.got_sp, (int) gdn_blk.got_gate, (int) gdn_blk.got_norm[0],
-                  (int) gdn_blk.got_norm[1]);
-    if (!gdn_blk.armed || !gdn_blk.got_beta || !gdn_blk.got_sp || !gdn_blk.got_gate ||
-        !gdn_blk.got_norm[0] || !gdn_blk.got_norm[1] || gdn_blk.q_pre == nullptr ||
-        gdn_blk.k_pre == nullptr || gdn_blk.alpha_raw == nullptr || gdn_blk.dt == nullptr ||
-        gdn_blk.amul == nullptr) {
+    GDN_BLK_TRACE("FIRE attempt nq%d nk%d beta%d gate%d\n", (int) gdn_blk.got_norm[0],
+                  (int) gdn_blk.got_norm[1], (int) (gdn_dst->src[4] != nullptr),
+                  (int) (gdn_dst->src[3] != nullptr));
+    if (!gdn_blk.armed || !gdn_blk.got_norm[0] || !gdn_blk.got_norm[1] ||
+        gdn_blk.q_pre == nullptr || gdn_blk.k_pre == nullptr ||
+        gdn_dst->src[3] == nullptr || gdn_dst->src[4] == nullptr) {
         return false;
     }
-    const uint32_t sv = (uint32_t) gdn_blk.s_in->ne[0];
-    const uint32_t hv = (uint32_t) gdn_blk.v->ne[1];
-    const uint32_t nt = (uint32_t) gdn_blk.v->ne[2];
+    // h39: the block reads the tower's own gate outputs, so their layout is
+    // the GDN's contract: {1, H_v, T}. A per-dimension gate (KDA) is not a
+    // scalar and is not this kernel. Both must be plain contiguous planes --
+    // the descriptor strides are the tensor's own nb[].
+    const ggml_tensor * g    = gdn_dst->src[3];
+    const ggml_tensor * b    = gdn_dst->src[4];
+    const uint32_t      sv   = (uint32_t) gdn_blk.s_in->ne[0];
+    const uint32_t      hv   = (uint32_t) gdn_blk.v->ne[1];
+    const uint32_t      nt   = (uint32_t) gdn_blk.v->ne[2];
+    if (g->ne[0] != 1 || b->ne[0] != 1 || g->ne[1] != hv || b->ne[1] != hv ||
+        g->ne[2] != nt || b->ne[2] != nt || g->ne[3] != 1 || b->ne[3] != 1 ||
+        !ggml_is_contiguous(g) || !ggml_is_contiguous(b)) {
+        return false;
+    }
+    gdn_blk.beta = b;
+    gdn_blk.gate = g;
     if ((sv != 64 && sv != 128) || hv == 0 || nt == 0 || gdn_blk.v->ne[3] != 1 ||
         gdn_dst->ne[3] != 1) {
         return false;  // the kernel's shape contract (single sequence)
@@ -2131,29 +2086,27 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
         static bool once = false;
         if (!once) {
             once = true;
-            float rq[4] = {}, rk[4] = {}, rv[4] = {}, rb[4] = {}, ra2[4] = {}, rd[4] = {}, rm[4] = {};
+            float rq[4] = {}, rk[4] = {}, rv[4] = {}, rb[4] = {}, rg[4] = {};
             l.read_bytes(gaudi_tensor_addr(gdn_blk.q_pre, fd), rq, sizeof(rq));
             l.read_bytes(gaudi_tensor_addr(gdn_blk.k_pre, fd), rk, sizeof(rk));
             l.read_bytes(gaudi_tensor_addr(gdn_blk.v, fd), rv, sizeof(rv));
-            l.read_bytes(gaudi_tensor_addr(gdn_blk.beta_raw, fd), rb, sizeof(rb));
-            l.read_bytes(gaudi_tensor_addr(gdn_blk.alpha_raw, fd), ra2, sizeof(ra2));
-            l.read_bytes(gaudi_tensor_addr(gdn_blk.dt, fd), rd, sizeof(rd));
-            l.read_bytes(gaudi_tensor_addr(gdn_blk.amul, fd), rm, sizeof(rm));
+            l.read_bytes(gaudi_tensor_addr(gdn_blk.beta, fd), rb, sizeof(rb));
+            l.read_bytes(gaudi_tensor_addr(gdn_blk.gate, fd), rg, sizeof(rg));
             fprintf(stderr,
-                    "[gaudi-gdnblk] ops q %.4g %.4g | k %.4g %.4g | v %.4g %.4g | beta %.4g | alpha %.4g | dt %.4g | a %.4g\n",
+                    "[gaudi-gdnblk] ops q %.4g %.4g | k %.4g %.4g | v %.4g %.4g | beta %.4g | gate %.4g\n",
                     (double) rq[0], (double) rq[1], (double) rk[0], (double) rk[1], (double) rv[0],
-                    (double) rv[1], (double) rb[0], (double) ra2[0], (double) rd[0], (double) rm[0]);
+                    (double) rv[1], (double) rb[0], (double) rg[0]);
             // h37: is the graph carrying the tower's raw projections as the
             // GDN's own srcs (the liveness fix), and are they the very tensors
-            // the held ops resolved?
+            // the held ops resolved? h39 keeps only src6/7 (the pre-SCALE
+            // norms); the gates are the GDN's own src3/4.
             fprintf(stderr,
-                    "[gaudi-gdnblk] liveness: gdn src6..9 %p %p %p %p | q_pre %p k_pre %p beta_raw %p alpha_raw %p | "
-                    "match %d%d%d%d\n",
-                    (void *) gdn_dst->src[6], (void *) gdn_dst->src[7], (void *) gdn_dst->src[8],
-                    (void *) gdn_dst->src[9], (void *) gdn_blk.q_pre, (void *) gdn_blk.k_pre,
-                    (void *) gdn_blk.beta_raw, (void *) gdn_blk.alpha_raw,
-                    (int) (gdn_dst->src[6] == gdn_blk.q_pre), (int) (gdn_dst->src[7] == gdn_blk.k_pre),
-                    (int) (gdn_dst->src[8] == gdn_blk.beta_raw), (int) (gdn_dst->src[9] == gdn_blk.alpha_raw));
+                    "[gaudi-gdnblk] liveness: gdn src6..7 %p %p | q_pre %p k_pre %p | match %d%d | "
+                    "gates gdn src3/4 beta %d gate %d\n",
+                    (void *) gdn_dst->src[6], (void *) gdn_dst->src[7], (void *) gdn_blk.q_pre,
+                    (void *) gdn_blk.k_pre, (int) (gdn_dst->src[6] == gdn_blk.q_pre),
+                    (int) (gdn_dst->src[7] == gdn_blk.k_pre),
+                    (int) (gdn_dst->src[4] == gdn_blk.beta), (int) (gdn_dst->src[3] == gdn_blk.gate));
         }
     }
     const uint64_t attn_va  = gaudi_tensor_addr(gdn_dst, fd);
@@ -2187,7 +2140,7 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
         static bool once = false;
         if (!once) {
             once = true;
-            for (int i = 0; i < 12; i++) {
+            for (int i = 0; i < 10; i++) {
                 const ggml::gaudi::gaudi_tensor_view & v = blk.tensors[i];
                 fprintf(stderr,
                         "[gaudi-gdnblk] desc %d: addr 0x%llx dims {%u,%u,%u,%u} es %u "
