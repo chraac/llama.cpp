@@ -1492,19 +1492,40 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                         }
                     };
                     size_t bu = 0, bg = 0, bc = 0;
-                    float  mu = 0.0f, mg = 0.0f;
+                    float  mu = 0.0f, mg = 0.0f, mc = 0.0f;
                     cmp(vf, ra, bu, mu);
                     cmp(vg, rb, bg, mg);
-                    cmp(ra, rc, bc, mu);  // single vs single (the comparator's own control)
+                    cmp(ra, rc, bc, mc);  // single vs single (the comparator's own control)
                     size_t bu2 = 0, bg2 = 0, br = 0;
                     float  mu2 = 0.0f, mg2 = 0.0f;
                     cmp(vf, rd, bu2, mu2);  // fused re-run vs the real fused (up)
                     cmp(vg, re, bg2, mg2);  // ... and gate
                     br = bu2 > bg2 ? bu2 : bg2;
+                    // the first mismatching element of each pair, as raw bits:
+                    // a 1-ulp difference, a scale factor and a stale buffer all
+                    // read differently here, and %.3g cannot tell them apart.
+                    size_t iu = nf, ig = nf;
+                    for (size_t i = 0; i < nf && (iu == nf || ig == nf); i++) {
+                        if (iu == nf && memcmp(&vf[i], &ra[i], sizeof(float)) != 0) {
+                            iu = i;
+                        }
+                        if (ig == nf && memcmp(&vg[i], &rb[i], sizeof(float)) != 0) {
+                            ig = i;
+                        }
+                    }
+                    uint32_t ub = 0, ur = 0, gb = 0, gr = 0;
+                    if (iu < nf) {
+                        memcpy(&ub, &vf[iu], sizeof(float));
+                        memcpy(&ur, &ra[iu], sizeof(float));
+                    }
+                    if (ig < nf) {
+                        memcpy(&gb, &vg[ig], sizeof(float));
+                        memcpy(&gr, &rb[ig], sizeof(float));
+                    }
                     fprintf(stderr, "[gaudi-d4chk] %s/%s n %u nt %u: up bad %zu/%zu max %.3g | "
-                                    "gate bad %zu max %.3g | ctl bad %zu | frun bad %zu\n",
+                                    "gate bad %zu max %.3g | ctl bad %zu | frun bad %zu | up0 %08x/%08x | gate0 %08x/%08x\n",
                             up_t->name, gate_t->name, (uint32_t) up_t->ne[0], n_tok, bu, nf,
-                            (double) mu, bg, (double) mg, bc, br);
+                            (double) mu, bg, (double) mg, bc, br, ub, ur, gb, gr);
                 }
             }
         }
