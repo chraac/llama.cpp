@@ -1859,8 +1859,12 @@ bool gdn_blk_trace_on() {
     return on;
 }
 
-#define GDN_BLK_TRACE(...)                                         do {                                                               if (gdn_blk_trace_on()) {                                          fprintf(stderr, "[gaudi-gdnblk] " __VA_ARGS__);            }                                                          } while (0)
-
+#define GDN_BLK_TRACE(...)                                     \
+    do {                                                       \
+        if (gdn_blk_trace_on()) {                              \
+            fprintf(stderr, "[gaudi-gdnblk] " __VA_ARGS__);    \
+        }                                                      \
+    } while (0)
 bool gdn_blk_view_of(const ggml_tensor * t, const ggml_tensor * base) {
     for (const ggml_tensor * b = t; b != nullptr; b = b->view_src) {
         if (b == base) {
@@ -1887,8 +1891,7 @@ bool gdn_blk_hold(const ggml_tensor * out, const ggml::gaudi::gaudi_launch_desc 
     if (gdn_blk.n_held >= (int) (sizeof(gdn_blk.held) / sizeof(gdn_blk.held[0]))) {
         return false;
     }
-    GDN_BLK_TRACE("HOLD %s <%s>
-", d.kernel_name, gdn_name(out));
+    GDN_BLK_TRACE("HOLD %s <%s>\n", d.kernel_name, gdn_name(out));
     gdn_blk.held[gdn_blk.n_held]     = d;
     gdn_blk.held_out[gdn_blk.n_held] = out;
     gdn_blk.n_held++;
@@ -1897,8 +1900,7 @@ bool gdn_blk_hold(const ggml_tensor * out, const ggml::gaudi::gaudi_launch_desc 
 
 // launch everything the block deferred, in graph order, and forget the block
 void gdn_blk_replay(ggml::gaudi::launcher & l) {
-    GDN_BLK_TRACE("REPLAY %d held (gdn %d)
-", gdn_blk.n_held, (int) gdn_blk.got_gdn);
+    GDN_BLK_TRACE("REPLAY %d held (gdn %d)\n", gdn_blk.n_held, (int) gdn_blk.got_gdn);
     for (int i = 0; i < gdn_blk.n_held; i++) {
         l.launch(gdn_blk.held[i]);
     }
@@ -1928,8 +1930,7 @@ bool gdn_blk_try_hold(ggml::gaudi::launcher & l, const ggml_tensor * dst,
                     gdn_blk.armed  = true;
                     gdn_blk.beta_raw = dst->src[0];
                     gdn_blk.got_beta = true;
-                    GDN_BLK_TRACE("ARM beta %s
-", gdn_name(dst->src[0]));
+                    GDN_BLK_TRACE("ARM beta %s\n", gdn_name(dst->src[0]));
                     return gdn_blk_hold(dst, d);
                 }
                 if (uop == GGML_UNARY_OP_SOFTPLUS && gdn_blk.armed && !gdn_blk.got_sp &&
@@ -2038,8 +2039,7 @@ ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t 
 // Fire the block at the state CPY. Returns true when the block replaced the
 // CPY (fused), false when the shipped path must run (check mode or fallback).
 bool gdn_blk_fire(ggml::gaudi::launcher & l, ggml_tensor * cpy_dst) {
-    GDN_BLK_TRACE("FIRE attempt beta%d sp%d gate%d nq%d nk%d sq%d sk%d
-",
+    GDN_BLK_TRACE("FIRE attempt beta%d sp%d gate%d nq%d nk%d sq%d sk%d\n",
                   (int) gdn_blk.got_beta, (int) gdn_blk.got_sp, (int) gdn_blk.got_gate,
                   (int) gdn_blk.got_norm[0], (int) gdn_blk.got_norm[1],
                   (int) gdn_blk.got_scale[0], (int) gdn_blk.got_scale[1]);
@@ -2581,8 +2581,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     gdn_blk.gdn_dst = dst;
                     gdn_blk.s_in    = st;
                     gdn_blk.v       = v;
-                    GDN_BLK_TRACE("HOLD gdn %s
-", gdn_name(dst));
+                    GDN_BLK_TRACE("HOLD gdn %s\n", gdn_name(dst));
                     return true;
                 }
                 return l.launch(d) == 0;
