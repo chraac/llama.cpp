@@ -1263,6 +1263,19 @@ bool d4_on() {
     return on;
 }
 
+// h33: the Q4_0 half of D4 (the 27B's ffn gate+up pair). Same pairing, same
+// hold, kernel gemv_q4_0_lanes_gu (the K26 zero-point body). Its own seam so
+// the Q8_0 arm stays independently attributable; read once for the same
+// getenv-on-the-GEMV-path reason as d4_on(). Shipped ON once measured; "0" is
+// the same-binary A/B.
+bool d4_q4_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_D4_Q4");
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 bool d4_named(const ggml_tensor * t, const char * name) {
     return t != nullptr && t->name[0] != '\0' && strstr(t->name, name) != nullptr;
 }
@@ -1307,10 +1320,12 @@ namespace {
 // The fused descriptor: the gate dispatch's activation planes (identical bytes
 // to the held up dispatch's — same tensor, same quantizer) + the held op's repack
 // of the up weight + this op's repack of the gate weight + both output views.
+// h33: `wq_n` is the weight plane's element count (n_pad*k for Q8_0,
+// n_pad*k/2 for Q4_0) and `kernel_name` selects the matching gu ELF.
 bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int cur_half, uint64_t x_q,
                      uint64_t x_d, uint64_t cur_q, uint64_t cur_d, uint32_t k, uint32_t n_tok, uint32_t nb,
-                     uint32_t n_pad, uint32_t nrb) {
-    // the held descriptor is the plain q8 GEMV: { x_q, x_d, w_q, w_d, out }
+                     uint32_t n_pad, uint32_t nrb, uint32_t wq_n, const char * kernel_name) {
+    // the held descriptor is the plain GEMV: { x_q, x_d, w_q, w_d, out }
     const ggml::gaudi::gaudi_launch_desc & held = d4_state.d;
     if (held.n_inputs != 4 || held.n_outputs != 1) {
         return false;
@@ -1318,11 +1333,11 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
     // the kernel slots are a = up, b = gate; `held` and `cur` fill them in
     // whichever order the graph visited them
     const bool                           cur_is_up = cur_half == 1;
-    const ggml::gaudi::gaudi_tensor_view cur_wq    = { cur_q, { n_pad * k, 0, 0, 0, 0 }, 1, {} };
+    const ggml::gaudi::gaudi_tensor_view cur_wq    = { cur_q, { wq_n, 0, 0, 0, 0 }, 1, {} };
     const ggml::gaudi::gaudi_tensor_view cur_wd    = { cur_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
     const ggml::gaudi::gaudi_tensor_view cur_out   = gaudi_tensor_view(cur_dst, l.device_fd());
     ggml::gaudi::gaudi_launch_desc       f         = {};
-    f.kernel_name    = "ggml_gemv_q8_0_lanes_gu";
+    f.kernel_name    = kernel_name;
     f.index_space[0] = 2 * nrb;  // [0, nrb) = up, [nrb, 2*nrb) = gate
     f.index_space[1] = n_tok;
     f.tensors[0]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
@@ -2349,19 +2364,24 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         GGML_LOG_INFO("ggml-gaudi: %s trace: launching gemv (items %u)\n", q4 ? "q4" : "q8",
                                       d.index_space[0]);
                     }
-                    // D4: gate and up as one launch. Only the plain Q8_0
-                    // untitled path (decode and small batches) is fused: split-K
-                    // and the >= 4-column token tile have their own kernels.
-                    const bool d4_ok = d4_on() && l.real_device() && !q4 && !mx && !q6k && !affine && !iqx &&
-                                       !use_splitk && !q8_tok;
+                    // D4: gate and up as one launch. h33 extends it to Q4_0
+                    // (the 27B's ffn pair) through GGML_GAUDI_D4_Q4; the Q8_0
+                    // form keeps its old gate. Split-K and the >= 4-column
+                    // token tile have their own kernels and stay two-launch.
+                    const bool d4_q4_ok = q4 && !q4_tok && d4_q4_on();
+                    const bool d4_ok = d4_on() && l.real_device() && !mx && !q6k && !affine && !iqx &&
+                                       !use_splitk && !q8_tok && (!q4 || d4_q4_ok);
                     if (op_trace_on() && strstr(dst->name, "ffn") != nullptr) {
                         fprintf(stderr, "[gaudi-d4] cand %s ok %d pairs %d held %d\n", dst->name, (int) d4_ok,
                                 (int) d4_pairs(dst), (int) d4_state.armed);
                     }
                     const int d4_h = d4_ok ? d4_half(dst) : 0;
                     if (d4_h != 0 && d4_pairs(dst)) {
-                        const bool fused =
-                            d4_launch_fused(l, dst, d4_h, x_q, x_d, w_q, w_d, k, n_tok, nb, n_pad, nrb);
+                        const uint32_t wq_n = q4 ? n_pad * (k / 2) : n_pad * k;
+                        const bool fused = d4_launch_fused(l, dst, d4_h, x_q, x_d, w_q, w_d, k, n_tok, nb,
+                                                           n_pad, nrb, wq_n,
+                                                           q4 ? "ggml_gemv_q4_0_lanes_gu"
+                                                              : "ggml_gemv_q8_0_lanes_gu");
                         d4_state.armed = false;
                         return fused;
                     }
