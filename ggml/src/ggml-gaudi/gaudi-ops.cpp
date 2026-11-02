@@ -1445,12 +1445,13 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
         const ggml_tensor * gate_t = cur_is_up ? d4_state.dst : cur_dst;
         const size_t        bytes  = (size_t) ggml_nbytes(up_t);
         if (bytes != 0 && ggml_nbytes(gate_t) == bytes) {
-            const uint64_t pool = l.scratch(9 * bytes + 0x10000);
+            const uint64_t pool = l.scratch(11 * bytes + 0x10000);
             if (pool != 0) {
                 // [0] single up ref   [1] single gate ref   [2] single up again
                 // [3] fused re-run up [4] fused re-run gate  [5] proj-0 + up data
                 // [6] proj-0 + gate data                     [7] proj-1 + up data
                 // [8] proj-0 + up data written by the p1u probe (ignored)
+                // [9] dup operands out_a  [10] dup operands out_b (h36 control)
                 const uint64_t va = pool;
                 const uint64_t vb = pool + bytes;
                 const uint64_t vc = pool + 2 * bytes;
@@ -1460,6 +1461,8 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                 const uint64_t f1 = pool + 6 * bytes;
                 const uint64_t f2 = pool + 7 * bytes;
                 const uint64_t f3 = pool + 8 * bytes;
+                const uint64_t da = pool + 9 * bytes;
+                const uint64_t db = pool + 10 * bytes;
                 const bool     q4 = strstr(kernel_name, "q4_0") != nullptr;
                 auto out_view = [](const ggml_tensor * t, uint64_t addr) {
                     return ggml::gaudi::gaudi_tensor_view{
@@ -1504,11 +1507,26 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                 p1u.tensors[5] = f.tensors[3];
                 p1u.tensors[6] = out_view(up_t, f3);
                 p1u.tensors[7] = out_view(up_t, f2);
+                // h36 item 0 step 0: the duplicate-operand control. Both
+                // projections point at the SAME (up) weight plane and both
+                // write scratch, so a correct launch returns two bit-identical
+                // outputs. The single kernel never exercises the second-half
+                // binding, so a nonzero `dup bad` names the launcher's pair
+                // slot mapping rather than the kernel's arithmetic. Its first
+                // half is also compared against the single up reference: with
+                // both halves on the up plane the pair must reproduce it.
+                ggml::gaudi::gaudi_launch_desc dup = f;
+                dup.tensors[4] = f.tensors[2];
+                dup.tensors[5] = f.tensors[3];
+                dup.tensors[6] = out_view(up_t, da);
+                dup.tensors[7] = out_view(up_t, db);
                 if (l.launch(a) == 0 && l.launch(b) == 0 && l.launch(a2) == 0 && l.launch(fr) == 0 &&
-                    l.launch(p0u) == 0 && l.launch(p0g) == 0 && l.launch(p1u) == 0 && l.synchronize() == 0) {
+                    l.launch(p0u) == 0 && l.launch(p0g) == 0 && l.launch(p1u) == 0 && l.launch(dup) == 0 &&
+                    l.synchronize() == 0) {
                     const size_t       nf = bytes / sizeof(float);
                     std::vector<float> vf(nf), vg(nf);
                     std::vector<float> ra(nf), rb(nf), rc(nf), rd(nf), re(nf), r0(nf), r1(nf), r2(nf);
+                    std::vector<float> rda(nf), rdb(nf);
                     ggml_backend_tensor_get(up_t, vf.data(), 0, bytes);
                     ggml_backend_tensor_get(gate_t, vg.data(), 0, bytes);
                     l.read_bytes(va, ra.data(), bytes);
@@ -1519,6 +1537,8 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                     l.read_bytes(f0, r0.data(), bytes);
                     l.read_bytes(f1, r1.data(), bytes);
                     l.read_bytes(f2, r2.data(), bytes);
+                    l.read_bytes(da, rda.data(), bytes);
+                    l.read_bytes(db, rdb.data(), bytes);
                     auto cmp = [nf](const std::vector<float> & x, const std::vector<float> & y,
                                     size_t & bad, float & mx) {
                         bad = 0;
@@ -1550,6 +1570,10 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                     cmp(r0, ra, b0, mu2);   // proj-0 code, up data   vs single up
                     cmp(r1, rb, b1, mg2);   // proj-0 code, gate data vs single gate
                     cmp(r2, ra, b2, mu2);   // proj-1 code, up data   vs single up
+                    size_t bdup = 0, bdupr = 0;
+                    float  mdup = 0.0f;
+                    cmp(rda, rdb, bdup, mdup);  // the two halves on the same plane
+                    cmp(rda, ra, bdupr, mdup);  // dup half vs the single reference
                     // h35: ONE host search, for the first failing pair of the
                     // process. It recomputes the kernel's exact arithmetic on
                     // every row of both weight planes from the ORIGINAL Q4_0
@@ -1677,11 +1701,11 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
                     }
                     fprintf(stderr, "[gaudi-d4chk] %s/%s n %u nt %u: up bad %zu/%zu max %.3g | "
                                     "gate bad %zu max %.3g | ctl bad %zu | frun bad %zu | "
-                                    "swap %zu | p0u %zu | p0g %zu | p1u %zu | "
+                                    "swap %zu | p0u %zu | p0g %zu | p1u %zu | dup bad %zu ref %zu | "
                                     "up0 %08x/%08x | gate0 %08x/%08x | xq %llx wq %llx/%llx out %llx\n",
                             up_t->name, gate_t->name, (uint32_t) up_t->ne[0], n_tok, bu, nf,
-                            (double) mu, bg, (double) mg, bc, br, bs, b0, b1, b2, ub, ur, gb, gr,
-                            (unsigned long long) f.tensors[0].device_addr,
+                            (double) mu, bg, (double) mg, bc, br, bs, b0, b1, b2, bdup, bdupr, ub, ur,
+                            gb, gr, (unsigned long long) f.tensors[0].device_addr,
                             (unsigned long long) f.tensors[2].device_addr,
                             (unsigned long long) f.tensors[4].device_addr,
                             (unsigned long long) f.tensors[6].device_addr);
