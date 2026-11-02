@@ -1922,15 +1922,15 @@ bool gdn_blk_try_hold(ggml::gaudi::launcher & l, const ggml_tensor * dst,
             {
                 const ggml_unary_op uop = ggml_get_unary_op(dst);
                 if (uop == GGML_UNARY_OP_SIGMOID) {
-                    // the arm: beta's sigmoid starts a fresh layer record
-                    if (strstr(gdn_name(dst->src[0]), "beta") == nullptr) {
+                    // beta's sigmoid: recorded, not the arm (the graph evaluates
+                    // the gates before it -- see the SCALE arm below).
+                    if (!gdn_blk.armed || gdn_blk.got_beta ||
+                        strstr(gdn_name(dst->src[0]), "beta") == nullptr) {
                         return false;
                     }
-                    gdn_blk        = gdn_blk_state{};
-                    gdn_blk.armed  = true;
                     gdn_blk.beta_raw = dst->src[0];
                     gdn_blk.got_beta = true;
-                    GDN_BLK_TRACE("ARM beta %s\n", gdn_name(dst->src[0]));
+                    GDN_BLK_TRACE("HOLD beta_sigmoid %s\n", gdn_name(dst->src[0]));
                     return gdn_blk_hold(dst, d);
                 }
                 if (uop == GGML_UNARY_OP_SOFTPLUS && gdn_blk.armed && !gdn_blk.got_sp &&
@@ -1969,27 +1969,35 @@ bool gdn_blk_try_hold(ggml::gaudi::launcher & l, const ggml_tensor * dst,
             // the RMS-normed tensor (the SCALE's src) and applies only the
             // factor -- the same single multiply the scale kernel does (the
             // kernel's eps_n < 0 form).
-            if (!gdn_blk.armed) {
-                return false;
-            }
+            //
+            // The q SCALE is also the ARM: it is the first tower op in graph
+            // order (the gates come later), and cb() names its dst
+            // q_conv_predelta, so the identity is the name, not the src chain.
             for (int i = 0; i < 2; i++) {
                 const char *        tag = i == 0 ? "q_conv" : "k_conv";
                 const ggml_tensor * pre = dst->src[0];
-                // identify by the SCALE's own name: cb() names q_conv_predelta /
-                // k_conv_predelta on the tensor build_gdn_l2_norm returns, i.e.
-                // this node's dst. The src is the RMS-normed tensor (or the
-                // scheduler's device copy of it), which is what the block wants.
-                if (!gdn_blk.got_norm[i] && pre != nullptr && strstr(gdn_name(dst), tag) != nullptr) {
-                    float s = 0.0f;
-                    memcpy(&s, dst->op_params, sizeof(s));
-                    (i == 0 ? gdn_blk.q_raw : gdn_blk.k_raw) = pre;
-                    gdn_blk.eps_n                           = -1.0f;  // "already RMS-normed"
-                    gdn_blk.inv_n                           = s;
-                    gdn_blk.rms_out[i]                      = dst;
-                    gdn_blk.got_norm[i]                     = true;
-                    gdn_blk.got_scale[i]                    = true;
-                    return gdn_blk_hold(dst, d);
+                if (pre == nullptr || strstr(gdn_name(dst), tag) == nullptr) {
+                    continue;
                 }
+                if (!gdn_blk.armed) {
+                    if (i != 0) {
+                        return false;  // a k scale without a q arm: not a tower
+                    }
+                    gdn_blk       = gdn_blk_state{};
+                    gdn_blk.armed = true;
+                    GDN_BLK_TRACE("ARM %s\n", gdn_name(dst));
+                } else if (gdn_blk.got_norm[i]) {
+                    return false;
+                }
+                float s = 0.0f;
+                memcpy(&s, dst->op_params, sizeof(s));
+                (i == 0 ? gdn_blk.q_raw : gdn_blk.k_raw) = pre;
+                gdn_blk.eps_n                           = -1.0f;  // "already RMS-normed"
+                gdn_blk.inv_n                           = s;
+                gdn_blk.rms_out[i]                      = dst;
+                gdn_blk.got_norm[i]                     = true;
+                gdn_blk.got_scale[i]                    = true;
+                return gdn_blk_hold(dst, d);
             }
             return false;
         default:
@@ -2182,7 +2190,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     // h36 item 1: while the delta block is armed, a node that consumes a held
     // output (and is not the state CPY that fires the block) forces the held
     // launches out first. Same rule as D4: the fallback is unconditional.
-    if (gdn_blk.armed && !gdn_blk_is_state_cpy(dst)) {
+    // The GDN itself reads the held chain's outputs by design (the block takes
+    // its raw projections instead), and the state CPY is the trigger; every
+    // other consumer of a held output forces the held launches out first.
+    if (gdn_blk.armed && dst->op != GGML_OP_GATED_DELTA_NET && !gdn_blk_is_state_cpy(dst)) {
         bool reads_held = false;
         for (int i = 0; i < GGML_MAX_SRC && !reads_held; i++) {
             reads_held = gdn_blk_reads_held(dst->src[i]);
