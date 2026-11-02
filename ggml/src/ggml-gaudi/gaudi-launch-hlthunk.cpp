@@ -912,6 +912,22 @@ class hlthunk_launcher final : public launcher {
                         pd.tensors[n_tensors + 2] = tpc::make_tensor_1d(slot_base, 1, 4);
                     }
                 }
+                // S25(a): key the command buffer BEFORE emitting it. Hashing the
+                // finished CB was the last per-op cost left in the build bucket
+                // (~400 KB per 27B pass, once per op). The emitted bytes are a
+                // pure function of the kernel VA, the LUT bases, the packet
+                // flags and this descriptor, so keying on those discriminates
+                // exactly as well for ~1/10th the bytes. It is deliberately not
+                // injective: arena_push_keyed compares the resident bytes on
+                // every hit and appends on a mismatch, so a weak key costs a
+                // cache miss, never a wrong CB (the h38 rule).
+                // GGML_GAUDI_ARENA_KEY=cb selects the old post-build byte hash
+                // (the same-binary A/B for the build bucket).
+                const uint32_t key_nt = kernel_mail ? n_tensors + 3 : n_tensors;
+                uint64_t       tmpl_key =
+                    img_arena_ && arena_key_desc_on
+                        ? arena_key_desc(pd, key_nt, kernel->device_addr, luts, batch_op_delay_ != 0)
+                        : 0;
                 cb::builder prog;
                 prog.reserve(0x2000);
                 // (no SOB reset packet here: the descriptor writes 0, so the
@@ -947,10 +963,12 @@ class hlthunk_launcher final : public launcher {
                     return -1;
                 }
                 uint8_t part_cb[0x2000];
-                // one hash of the op's template; a partition's CB differs from
-                // it only in the three padded words below, so folding those in
-                // is O(1) instead of hashing ~1.7 KiB per partition again
-                const uint64_t tmpl_key = img_arena_ ? arena_hash(tmpl, cb_size) : 0;
+                // the per-op key was computed from the descriptor above, before
+                // the build; a partition's CB differs from the template only in
+                // the three padded words below, so folding those in is O(1).
+                if (img_arena_ && !arena_key_desc_on) {
+                    tmpl_key = arena_hash(tmpl, cb_size);  // the pre-h39 form (A/B)
+                }
                 for (uint32_t i = 0; i < (uint32_t) part_list.size(); i++) {
                     const partition & p      = part_list[i];
                     const uint64_t    pub_va = slot_base + (uint64_t) i * sizeof(int32_t);
@@ -1682,6 +1700,46 @@ class hlthunk_launcher final : public launcher {
         h ^= v * 0x9E3779B97F4A7C15ull;
         h *= 0xff51afd7ed558ccdull;
         return h ^ (h >> 29);
+    }
+
+    // S25(a) shipped on; GGML_GAUDI_ARENA_KEY=cb restores the pre-h39 key (the
+    // finished CB's bytes) so the build bucket has a same-binary A/B.
+    inline static const bool arena_key_desc_on = [] {
+        const char * v = getenv("GGML_GAUDI_ARENA_KEY");
+        return v == nullptr || v[0] == '\0' || strcmp(v, "cb") != 0;
+    }();
+
+    // S25(a): the pre-build content key. Everything build_program emits comes
+    // from (kernel VA, LUT bases, the two packet flags, the descriptor), so
+    // this covers the CB without hashing its ~1.5-1.9 KiB. Per tensor record it
+    // takes the address, the declared size and stride of every dimension, the
+    // element/valid-dim config and the padding stride; stride-only differences
+    // between two otherwise identical ops are what it would under-discriminate,
+    // and those cost a miss (arena_push_keyed's byte compare), not a bad CB.
+    static uint64_t arena_key_desc(const tpc::desc & d, uint32_t nt_used, uint64_t kernel_va,
+                                   const uint64_t * lut, bool op_delay) {
+        uint64_t h = arena_mix(0x9E3779B97F4A7C15ull, kernel_va);
+        h          = arena_mix(h, op_delay ? 1u : 0u);
+        if (lut != nullptr) {
+            for (int i = 0; i < 4; i++) {
+                h = arena_mix(h, lut[i]);
+            }
+        }
+        h = arena_mix(h, ((uint64_t) d.k.kernel_config << 32) | d.k.kernel_id);
+        for (int i = 0; i < 5; i++) {
+            h = arena_mix(h, ((uint64_t) d.k.tid[i][0] << 32) | d.k.tid[i][1]);
+        }
+        h = arena_mix(h, ((uint64_t) d.so.message << 32) | d.so.addr);
+        for (uint32_t i = 0; i < nt_used && i < 16; i++) {
+            const tpc::tensor_desc & t = d.tensors[i];
+            h = arena_mix(h, (uint64_t) t.base_addr_lo | ((uint64_t) t.base_addr_hi << 32));
+            for (int k = 0; k < 5; k++) {
+                h = arena_mix(h, ((uint64_t) t.dim[k][0] << 32) | t.dim[k][1]);
+            }
+            h = arena_mix(h, ((uint64_t) t.config << 32) | t.pref_stride);
+            h = arena_mix(h, (uint64_t) t.padding_value);
+        }
+        return h;
     }
 
     // worst case an op can append to the arena: one CB per partition, one
