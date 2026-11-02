@@ -1329,6 +1329,23 @@ void dump_gemv_hex(const ggml_tensor * out, const float * v, const float * xv) {
                   out->name, xb[0], xb[1], xb[2], xb[3], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
 }
 
+// h33 diagnostic: a full-tensor FNV-1a hash of an op's output, so a
+// fused-vs-two-launch A/B can locate the FIRST differing op bit-exactly.
+const char * dump_gemv_hash(const ggml_tensor * out) {
+    static thread_local std::vector<uint8_t> buf;
+    const size_t n = ggml_nbytes(out);
+    buf.resize(n);
+    ggml_backend_tensor_get(out, buf.data(), 0, n);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ buf[i]) * 1099511628211ull;
+    }
+    static thread_local char line[96];
+    snprintf(line, sizeof(line), "ggml-gaudi: DUMP_GEMV_HASH %s %016llx\n", out->name,
+             (unsigned long long) h);
+    return line;
+}
+
 // The fused descriptor: the gate dispatch's activation planes (identical bytes
 // to the held up dispatch's — same tensor, same quantizer) + the held op's repack
 // of the up weight + this op's repack of the gate weight + both output views.
@@ -1391,6 +1408,10 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
         if (env_on("GGML_GAUDI_DUMP_GEMV_HEX")) {
             dump_gemv_hex(up_t, up_v, xv);
             dump_gemv_hex(gate_t, gate_v, xv);
+        }
+        if (env_on("GGML_GAUDI_DUMP_GEMV_HASH")) {
+            GGML_LOG_INFO("%s", dump_gemv_hash(up_t));
+            GGML_LOG_INFO("%s", dump_gemv_hash(gate_t));
         }
     }
     return ok;
@@ -2489,6 +2510,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                       v[5], v[6], v[7]);
                         if (env_on("GGML_GAUDI_DUMP_GEMV_HEX")) {
                             dump_gemv_hex(dst, v, xv);
+                        }
+                        if (env_on("GGML_GAUDI_DUMP_GEMV_HASH")) {
+                            GGML_LOG_INFO("%s", dump_gemv_hash(dst));
                         }
                     }
                     return rc == 0;
