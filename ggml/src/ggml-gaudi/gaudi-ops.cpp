@@ -2192,6 +2192,16 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
             "[gaudi-gdnblk] %s nt %u: attn bad %zu/%zu max %.3g | state bad %zu/%zu max %.3g\n",
             gdn_name(gdn_dst), nt, ca.first, ra.size(), (double) ca.second, cs.first, sblk.size(),
             (double) cs.second);
+    // h40: one compact line per block. The two VAs rule out the only way an
+    // "exact" block can be an artifact (the scratch aliasing the reference's
+    // own state area, which would make the comparison compare a buffer with
+    // itself); the exact flag makes the per-nt statistics greppable.
+    fprintf(stderr,
+            "[gaudi-gdnblk] blk nt %u scratch 0x%llx refstate 0x%llx s_in 0x%llx attn_b %zu "
+            "exact %d %d\n",
+            nt, (unsigned long long) ss, (unsigned long long) state_va,
+            (unsigned long long) gaudi_tensor_addr(gdn_blk.s_in, fd), attn_b,
+            (int) (ca.first == 0), (int) (cs.first == 0));
     fprintf(stderr, "[gaudi-gdnblk]   inv_n %.6g attn %.6g %.6g %.6g %.6g | ref %.6g %.6g %.6g %.6g\n",
             (double) gdn_blk.inv_n, (double) ra[0], (double) ra[1], (double) ra[2], (double) ra[3],
             (double) rb[0], (double) rb[1], (double) rb[2], (double) rb[3]);
@@ -2274,6 +2284,54 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
                 }
                 fprintf(stderr, "[gaudi-gdnblk]   mismatched state: %zu still equal the INPUT state, %zu computed\n",
                         n_in, n_other);
+                // h40: an address-shaped mask (every odd 16-row block, invariant
+                // to the row split) has exactly one mechanical reading -- the
+                // damaged row's bytes came from, or went to, a DIFFERENT row.
+                // Search the reference plane for the row that best matches a
+                // damaged row of the first damaged head. A full match to row
+                // j+-16 / j+-32 names the aliasing stride; no match at all
+                // means the row was computed from wrong inputs instead.
+                if (fs < sblk.size()) {
+                    const size_t hb  = fs / ((size_t) sv * sv);
+                    const float * br = &sblk[hb * sv * sv];
+                    const float * rr = &sref[hb * sv * sv];
+                    size_t n_alias = 0, n_bad_row = 0, first_row = 0, first_k = 0, first_eq = 0;
+                    for (size_t j = 0; j < sv; j++) {
+                        if (memcmp(&br[j * sv], &rr[j * sv], (size_t) sv * sizeof(float)) == 0) {
+                            continue;
+                        }
+                        n_bad_row++;
+                        size_t best_k = sv, best_eq = 0;
+                        for (size_t k = 0; k < sv; k++) {
+                            const float * rk = &rr[k * sv];
+                            size_t        eq = 0;
+                            for (size_t i = 0; i < sv; i++) {
+                                if (memcmp(&br[j * sv + i], &rk[i], sizeof(float)) == 0) {
+                                    eq++;
+                                }
+                            }
+                            if (eq > best_eq) {
+                                best_eq = eq;
+                                best_k  = k;
+                            }
+                        }
+                        if (best_eq == (size_t) sv) {
+                            n_alias++;
+                            if (first_eq == 0) {
+                                first_row = j;
+                                first_k   = best_k;
+                                first_eq  = best_eq;
+                            }
+                        }
+                    }
+                    fprintf(stderr,
+                            "[gaudi-gdnblk]   h %zu: %zu damaged rows, %zu are bit-identical to another ref row",
+                            hb, n_bad_row, n_alias);
+                    if (first_eq != 0) {
+                        fprintf(stderr, " (row %zu == ref row %zu)", first_row, first_k);
+                    }
+                    fprintf(stderr, "\n");
+                }
             }
         }
     }
