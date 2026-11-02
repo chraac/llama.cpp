@@ -2191,6 +2191,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
             GDN_BLK_TRACE("ABORT at %s %s\n", ggml_op_name(dst->op), gdn_name(dst));
             gdn_blk_replay(l);
         }
+        GDN_BLK_TRACE("SEEN %s %s\n", ggml_op_name(dst->op), gdn_name(dst));
     }
     if (op_trace_on()) {
         const int fdt = l.device_fd();
