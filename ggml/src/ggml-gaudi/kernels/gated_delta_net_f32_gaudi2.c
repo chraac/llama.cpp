@@ -49,13 +49,6 @@
 // and s_out after it (the recurrence is sequential in t)
 #define GDN_TOKEN(SRC)                                                                        \
     {                                                                                         \
-        /* h40: the state plane, `g` and `beta` are host-mapped under -nkvo 1 and  */          \
-        /* the token reads back the rows it stored last iteration; a consumer of   */          \
-        /* another agent's stores must invalidate before it loads and flush after  */          \
-        /* it stores (sync_gaudi2.h's publish contract). Without these the kernel  */          \
-        /* is card-wrong on the odd 16-row blocks (h40: CLAIM_DELTA=1 emits         */          \
-        /* garbage where the CPU tower is coherent, with the CPY isolated).        */          \
-        cache_invalidate(SW_D);                                                               \
         const float gt = s_f32_ld_g(gen_addr((int5) {0, h, t, 0, 0}, g));                     \
         const float bt = s_f32_ld_g(gen_addr((int5) {0, h, t, 0, 0}, beta));                  \
         const float64 eg  = v_exp_f32((float64) gt);                                          \
@@ -94,7 +87,6 @@
             v_f32_st_tnsr_partial((int5) {j, h, t, 0, 0}, attn, oa, 0, 0);                    \
             v_f32_st_tnsr_partial((int5) {j + 1, h, t, 0, 0}, attn, ob, 0, 0);                \
         }                                                                                     \
-        cache_flush();                                                                        \
     }
 
 void main(tensor q, tensor k, tensor v, tensor g, tensor beta,
