@@ -79,6 +79,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/mman.h>
@@ -539,6 +540,445 @@ int rung_sob_chain() {
     }
     printf("[RUNG 5 PASS] SOB/monitor chain completed\n");
     return 0;
+}
+
+// ⑥ sob_monitor_gate (h46 Item 0): is there a CP-side arm -> stall -> launch
+// form? The S24 dependency half assumes one. The packet set does not have an
+// SOB-conditional stall: PACKET_FENCE retires on the QMAN's own
+// CP_FENCE<id>_CNT (vendor/gaudi2_packets.h:210-232) and the only packet that
+// moves that counter, PACKET_WAIT, adds its inc_val unconditionally after a
+// fixed cycle delay (vendor/gaudi2_packets.h:299-314). msg_short_monitor_arm
+// writes the SM's reg_mon_arm word (gaudi-cb.cpp:282-293,
+// sob_objs_regs.h:63-75); the monitor's only output is its payload write.
+//
+// This rung measures the consequence, not the encoding. Two armed monitors,
+// each watching its own SOB for SOB_EQUAL==1 and each writing a distinct magic
+// word into a host-mapped buffer (non-CQ monitor, full-address payload — the
+// encoder sm_env_check's card-proven master monitor uses):
+//   fire_mon   watches SOB_FIRE   -> FIRE_MAGIC   in fire_word
+//   launch_mon watches SOB_LAUNCH -> LAUNCH_MAGIC in launch_word
+//
+// The launch is a CP_DMA of a one-packet program that increments SOB_LAUNCH —
+// the same MsgLong SOB increment sm_env_check card-proves, executed by the
+// same CpDma-on-a-TPC-qid shape every rung uses. No LIN_DMA travels on a TPC
+// queue (that form is measured not to execute, GAUDI_S11_SIGNAL note).
+//
+//   stage BEFORE: arm both -> increment SOB_FIRE -> launch.
+//                 Positive control: fire_word and launch_word must BOTH land
+//                 before anything in stage AFTER is interpretable.
+//   stage AFTER : [re-arm][re-arm][CP_DMA] in one CB on q0, submitted async,
+//                 then increment SOB_FIRE from the second queue. If
+//                 launch_word lands while SOB_FIRE is still 0, the launch
+//                 dispatched with the gate armed and unsatisfied: no CP-side
+//                 gate exists. Repeated with the increment from a host thread.
+//
+//   stage BEFORE: arm -> increment (second queue, same dcore) -> launch.
+//                 A monitor that has already fired must not hold the launch.
+//   stage AFTER : arm+launch in ONE CB on q0, submitted async -> increment
+//                 from the second queue. If launch_word lands while the
+//                 watched SOB is still 0, the launch dispatched with the
+//                 monitor armed and unsatisfied: no CP-side gate exists.
+//                 Repeated with the increment submitted by a host thread.
+//
+// Guards: every wait is bounded (`wto`); there is no Fence(0,1,1) (rung 1's
+// fence never retired, h11); the monitor is disarmed and the SOB zeroed
+// before any buffer is unmapped (an armed monitor firing into a dead mapping
+// resets the card). Distinct [SOBGATE MARK] lines bracket each stage so a
+// wedge is attributable. Scope is one dcore (S9: a QMAN messages its own
+// dcore's SM only), which is exactly S24's scope.
+//
+// The submission helpers live with the later rungs; this rung precedes them.
+bool submit_program(hlthunk_session & s, const bringup_program & prog, uint32_t qid, const char * tag,
+                    bool cpdma);
+bool wrap_program(const cb::builder & b, bringup_program & out, const char * tag);
+
+int rung_sob_monitor_gate() {
+    constexpr uint32_t FIRE_MAGIC   = 0x600D600Du;
+    constexpr uint32_t LAUNCH_MAGIC = 0xA5A5A5A5u;
+    const uint64_t     wto          = 2ull * 1000 * 1000;  // per-stage bound
+
+    printf("[SOBGATE MARK] start\n");
+    // the S24 question is about the QMAN packet set, so submit the CBs
+    // directly (rung_sm_env_check's transport for the same reason)
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    hlthunk_session s;
+    if (fd < 0 || !s.attach(fd)) {
+        printf("[SOBGATE FAIL] no session\n");
+        return 1;
+    }
+
+    const uint32_t q0 = g_qid_override ? g_qid_override : s.launch_qid();
+    // the second queue must be on q0's dcore: an SM write only retires from a
+    // QMAN of the same dcore (S9, gaudi-launch-hlthunk.cpp:364-374). Search
+    // rather than assume a stride (the 25th TPC sits at qid 44 on dcore0).
+    uint32_t q1 = q0;
+    for (uint32_t i = 0; i < GAUDI2_NUM_TPCS; i++) {
+        const uint32_t q = gaudi2_tpc_qid(i);
+        if (q != q0 && gaudi2_qid_dcore(q) == gaudi2_qid_dcore(q0)) {
+            q1 = q;
+            break;
+        }
+    }
+    const uint32_t dcore = gaudi2_qid_dcore(q0);
+    printf("[SOBGATE MARK] q0 %u q1 %u dcore %u transport %s\n", q0, q1, dcore,
+           gaudi_submit_transport_from_env() == submit_transport::sched_arc ? "sched-arc" : "legacy");
+    if (q1 == q0 || dcore > 3) {
+        printf("[SOBGATE FAIL] no second queue on q0's dcore\n");
+        return 1;
+    }
+
+    smsync::sm_ids & ids_pool = smsync::sm_ids::instance();
+    if (!ids_pool.ensure(fd, dcore, &s.hw_ip())) {
+        printf("[SOBGATE FAIL] sm id pools dcore %u\n", dcore);
+        return 1;
+    }
+    // two consecutive SOBs and two consecutive monitors, all ours
+    const smsync::sm_id_range ids = ids_pool.acquire(dcore, 2);
+    const uint32_t fire_sob   = ids.sob;
+    const uint32_t launch_sob = ids.sob + 1;
+    const uint32_t fire_mon   = ids.mon;
+    const uint32_t launch_mon = ids.mon + 1;
+    printf("[SOBGATE MARK] sob %u/%u mon %u/%u cq %u\n", fire_sob, launch_sob, fire_mon, launch_mon,
+           ids.cq);
+
+    hlthunk_session::cb_buffer fire_cb, launch_cb, inner_cb;
+    bool      monitor_setup = false;
+    bool      wedged        = false;
+
+    // Quiesce before anything is unmapped. Run on q1: if q0 is the wedged
+    // queue, q1 is still a same-dcore QMAN that can reach the SM.
+    auto cleanup = [&]() {
+        if (monitor_setup && !wedged) {
+            printf("[SOBGATE MARK] cleanup: disarm monitors + zero sobs\n");
+            // config=0 disables a monitor (the arm register alone is not the
+            // disarm); both SOBs we touched go back to 0
+            cb::builder c;
+            c.msg_long(smsync::mon_addr(dcore, fire_mon, smsync::mon_reg::config), 0,
+                       cb::barrier::none);
+            c.msg_long(smsync::mon_addr(dcore, launch_mon, smsync::mon_reg::config), 0,
+                       cb::barrier::none);
+            c.msg_long(smsync::sob_addr(dcore, fire_sob), 0, cb::barrier::none);
+            c.msg_long(smsync::sob_addr(dcore, launch_sob), 0, cb::barrier::none);
+            hlthunk_session::cb_buffer cb;
+            if (s.alloc_cb(cb, c.bytes().size())) {
+                memcpy(cb.host, c.bytes().data(), c.bytes().size());
+                const uint64_t seq = s.submit(cb, (uint32_t) c.bytes().size(), q1);
+                if (seq == 0 || !s.wait(seq, wto)) {
+                    printf("[SOBGATE WARN] disarm did not complete; a monitor may still be armed "
+                           "(firing into an unmapped buffer resets the card)\n");
+                }
+                s.free_cb(cb);
+            }
+        }
+        if (wedged) {
+            // Do not unmap anything under a live CS (the h12 page-fault
+            // signature). Leak these buffers; process exit reclaims them.
+            printf("[SOBGATE WARN] wedged: leaving buffers mapped, no reset can be avoided\n");
+            return;
+        }
+        if (fire_cb.host) {
+            s.free_cb(fire_cb);
+        }
+        if (launch_cb.host) {
+            s.free_cb(launch_cb);
+        }
+        if (inner_cb.host) {
+            s.free_cb(inner_cb);
+        }
+    };
+
+    if (!s.alloc_cb(fire_cb, 64) || !s.alloc_cb(launch_cb, 64)) {
+        printf("[SOBGATE FAIL] out-buffer alloc\n");
+        cleanup();
+        return 1;
+    }
+    volatile uint32_t * fire_word   = (volatile uint32_t *) fire_cb.host;
+    volatile uint32_t * launch_word = (volatile uint32_t *) launch_cb.host;
+    *fire_word = 0;
+    *launch_word = 0;
+
+    // the launched program: one MsgLong that increments SOB_LAUNCH. Fetched
+    // and executed by the CP_DMA below; the same SOB-increment write
+    // sm_env_check uses for its active check.
+    cb::builder inner;
+    inner.msg_long(smsync::sob_addr(dcore, launch_sob), sm_objs::sob_obj_word(1, false, true),
+                   cb::barrier::none);
+    inner.align_to(64);
+    const uint32_t inner_len = (uint32_t) inner.bytes().size();
+    if (!s.alloc_cb(inner_cb, inner_len)) {
+        printf("[SOBGATE FAIL] inner alloc\n");
+        cleanup();
+        return 1;
+    }
+    memcpy(inner_cb.host, inner.bytes().data(), inner_len);
+
+    auto submit_sync = [&](cb::builder & b, uint32_t qid, const char * tag) -> bool {
+        hlthunk_session::cb_buffer cb;
+        if (!s.alloc_cb(cb, b.bytes().size())) {
+            printf("[SOBGATE FAIL] %s alloc\n", tag);
+            return false;
+        }
+        memcpy(cb.host, b.bytes().data(), b.bytes().size());
+        const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), qid);
+        const bool     ok  = seq != 0 && s.wait(seq, wto, nullptr);
+        printf("[SOBGATE MARK] %s qid %u -> %s\n", tag, qid, ok ? "completed" : "TIMEOUT");
+        s.free_cb(cb);
+        return ok;
+    };
+    // reset both watch SOBs from q0: drop the long-SO bit, then a plain 0
+    // (the two-word shape sm_env_check card-proves). q0 (not q1) so this is
+    // ordered before the arms on the same queue: an arm that landed while a
+    // previous stage's SOB was still 1 would fire the monitor immediately and
+    // fake a launch
+    auto reset_sobs = [&](const char * tag) -> bool {
+        cb::builder b;
+        for (uint32_t so : { fire_sob, launch_sob }) {
+            b.msg_long(smsync::sob_addr(dcore, so), sm_objs::SOB_LONG_RESET, cb::barrier::none);
+            b.msg_long(smsync::sob_addr(dcore, so), 0, cb::barrier::none);
+        }
+        return submit_sync(b, q0, tag);
+    };
+    // increment SOB_FIRE from q1 (never q0: the increment must not be ordered
+    // behind the gate CB being measured)
+    auto inc_fire = [&](const char * tag) -> bool {
+        cb::builder b;
+        b.msg_long(smsync::sob_addr(dcore, fire_sob), sm_objs::sob_obj_word(1, false, true),
+                   cb::barrier::none);
+        return submit_sync(b, q1, tag);
+    };
+    // one monitor: config, payload address hi/lo, payload data (no arm)
+    auto mon_set = [&](cb::builder & b, uint32_t mon, uint64_t payload_va, uint32_t data) {
+        smsync::monitor_desc md{};
+        md.dcore        = dcore;
+        md.mon_id       = mon;
+        md.config       = sm_objs::mon_config_word(/*long_sob*/ false, /*cq_en*/ false,
+                                                   /*wr_num_minus_1*/ 0, /*lbw_en*/ false);
+        md.payload_addr = payload_va;
+        md.payload_data = data;
+        smsync::emit_monitor(b, md);
+    };
+    // arm a monitor for SOB_EQUAL == 1 (the absolute MsgLong form sm_env_check
+    // reads back and card-proves). barrier none: the arm must not stall
+    auto mon_arm = [&](cb::builder & b, uint32_t mon, uint32_t sob) {
+        b.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::arm),
+                   sm_objs::mon_arm_for_sob(sob, 1, /*equal*/ true), cb::barrier::none);
+    };
+    auto arm_pair = [&](const char * tag) -> bool {
+        cb::builder b;
+        mon_arm(b, fire_mon, fire_sob);
+        mon_arm(b, launch_mon, launch_sob);
+        b.align_to(64);
+        return submit_sync(b, q0, tag);
+    };
+    auto poll_word = [](volatile uint32_t * w, uint32_t want, uint64_t timeout_us) -> uint64_t {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            if (*w == want) {
+                return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                    .count();
+            }
+            if ((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count() >= timeout_us) {
+                return ~0ull;
+            }
+            usleep(50);
+        }
+    };
+
+    // ---- monitor program: config, payload, arm ---------------------------------
+    printf("[SOBGATE MARK] setup: monitor config + payload + arm begin\n");
+    cb::builder setup;
+    setup.msg_long(smsync::sob_addr(dcore, fire_sob), sm_objs::SOB_LONG_RESET, cb::barrier::none);
+    setup.msg_long(smsync::sob_addr(dcore, fire_sob), 0, cb::barrier::none);
+    setup.msg_long(smsync::sob_addr(dcore, launch_sob), sm_objs::SOB_LONG_RESET, cb::barrier::none);
+    setup.msg_long(smsync::sob_addr(dcore, launch_sob), 0, cb::barrier::none);
+    mon_set(setup, fire_mon, fire_cb.device_va, FIRE_MAGIC);
+    mon_set(setup, launch_mon, launch_cb.device_va, LAUNCH_MAGIC);
+    mon_arm(setup, fire_mon, fire_sob);
+    mon_arm(setup, launch_mon, launch_sob);
+    setup.align_to(64);
+    {
+        bringup_program prog;
+        if (!wrap_program(setup, prog, "SOBGATE") ||
+            !submit_program(s, prog, q0, "SOBGATE", /*cpdma*/ true)) {
+            printf("[SOBGATE FAIL] monitor setup submit\n");
+            cleanup();
+            return 1;
+        }
+    }
+    monitor_setup = true;
+    printf("[SOBGATE MARK] setup: done\n");
+
+    if (on_stub()) {
+        // the stub journals packets but models neither QMAN nor SM
+        const journal_api j = journal();
+        const auto *      e = (j.get != nullptr && j.count != nullptr) ? j.get(j.count() - 1) : nullptr;
+        const bool        ok = e != nullptr && count_op(e, PACKET_MSG_LONG) >= 10;
+        printf("[SOBGATE %s] (stub: structure only)\n", ok ? "PASS" : "FAIL");
+        cleanup();
+        return ok ? 0 : 1;
+    }
+
+    int  rc             = 0;
+    bool fire_ok        = false;
+    bool launch_path_ok = false;
+
+    // ---- stage BEFORE: arm -> increment -> launch (positive control) ----------
+    printf("[SOBGATE MARK] stage=before begin\n");
+    *fire_word   = 0;
+    *launch_word = 0;
+    if (!reset_sobs("before:reset")) {
+        rc = 1;
+    }
+    if (!arm_pair("before:arm")) {
+        rc = 1;
+    }
+    usleep(1000);  // let the arm writes post before the increment races them
+    if (!inc_fire("before:increment")) {
+        rc = 1;
+    }
+    const uint64_t fire_us = poll_word(fire_word, FIRE_MAGIC, 20000);
+    fire_ok            = fire_us != ~0ull;
+    printf("[SOBGATE MARK] before: monitor %s (word %08x)\n", fire_ok ? "FIRED" : "did NOT fire",
+           *fire_word);
+    {
+        cb::builder b;
+        b.cp_dma(inner_cb.device_va, inner_len);
+        b.align_to(64);
+        if (!submit_sync(b, q0, "before:launch")) {
+            rc = 1;
+        }
+    }
+    const uint64_t launch_us_before = poll_word(launch_word, LAUNCH_MAGIC, 20000);
+    const bool     launched_before  = launch_us_before != ~0ull;
+    launch_path_ok                  = launched_before;
+    printf("[SOBGATE RESULT] stage=before monitor_fired=%d launch_ran=%d\n", fire_ok ? 1 : 0,
+           launched_before ? 1 : 0);
+    if (!launched_before) {
+        rc = 1;
+    }
+    printf("[SOBGATE MARK] stage=before end\n");
+
+    // ---- stage AFTER: one CB [arm][launch], then the increment -----------------
+    struct after_res {
+        bool launch_pre  = false;  // launch word landed while the SOB was still 0
+        bool launch_ran  = false;
+        bool monitor_fired = false;
+        bool completed   = false;
+    };
+    auto run_after = [&](bool from_thread, after_res & r) {
+        const char * tag = from_thread ? "after-thread" : "after-queue";
+        printf("[SOBGATE MARK] stage=%s begin\n", tag);
+        *fire_word   = 0;
+        *launch_word = 0;
+        if (!reset_sobs("after:reset")) {
+            rc = 1;
+        }
+        // pre-arm in its own CB, then let it land: the gate CB re-arms below,
+        // but a monitor whose arm write had not yet reached the SM would make
+        // a missed launch indistinguishable from a stall
+        if (!arm_pair("after:pre-arm")) {
+            rc = 1;
+        }
+        usleep(1000);
+
+        // ONE CB: the two arms, then THE launch packet
+        cb::builder gate;
+        mon_arm(gate, fire_mon, fire_sob);
+        mon_arm(gate, launch_mon, launch_sob);
+        gate.cp_dma(inner_cb.device_va, inner_len);
+        gate.align_to(64);
+        hlthunk_session::cb_buffer gcb;
+        if (!s.alloc_cb(gcb, gate.bytes().size())) {
+            printf("[SOBGATE FAIL] %s gate alloc\n", tag);
+            rc = 1;
+            return;
+        }
+        memcpy(gcb.host, gate.bytes().data(), gate.bytes().size());
+        printf("[SOBGATE MARK] %s: submit arms+launch async on qid %u\n", tag, q0);
+        const uint64_t seq = s.submit(gcb, (uint32_t) gate.bytes().size(), q0);
+        if (seq == 0) {
+            printf("[SOBGATE FAIL] %s: async submit failed\n", tag);
+            s.free_cb(gcb);
+            rc = 1;
+            return;
+        }
+
+        // Sample with SOB_FIRE still 0 (the increment is not submitted until
+        // after this poll). 2 ms is ~100x the 15-19 us launch term (h43).
+        const uint64_t land_us = poll_word(launch_word, LAUNCH_MAGIC, 2000);
+        r.launch_pre = (land_us != ~0ull);
+        printf("[SOBGATE MARK] %s: pre-increment launch word %08x fire word %08x (%s)\n", tag,
+               *launch_word, *fire_word, r.launch_pre ? "LANDED" : "not yet");
+
+        if (from_thread) {
+            std::thread th([&]() {
+                usleep(3000);  // trail the launch: the increment is the gate's only release
+                if (!inc_fire("after-thread:increment")) {
+                    rc = 1;
+                }
+            });
+            th.join();
+        } else {
+            if (!inc_fire("after-queue:increment")) {
+                rc = 1;
+            }
+        }
+
+        r.monitor_fired = poll_word(fire_word, FIRE_MAGIC, 20000) != ~0ull;
+        r.completed     = s.wait(seq, wto, nullptr);
+        r.launch_ran    = poll_word(launch_word, LAUNCH_MAGIC, 20000) != ~0ull;
+        if (!r.completed) {
+            wedged = true;  // a live CS must not be unmapped under
+        }
+        printf("[SOBGATE RESULT] stage=%s launch_pre_inc=%d launch_ran=%d monitor_fired=%d "
+               "cb_completed=%d land_us=%s\n",
+               tag, r.launch_pre ? 1 : 0, r.launch_ran ? 1 : 0, r.monitor_fired ? 1 : 0,
+               r.completed ? 1 : 0, land_us == ~0ull ? ">2000" : "observed");
+        s.free_cb(gcb);
+        printf("[SOBGATE MARK] stage=%s end\n", tag);
+    };
+
+    after_res rq, rt;
+    run_after(false, rq);
+    if (wedged) {
+        printf("[SOBGATE MARK] q0 wedged: skipping the host-thread arm\n");
+    } else {
+        run_after(true, rt);
+    }
+
+    if (wedged) {
+        printf("[SOBGATE VERDICT] INCONCLUSIVE: the gate CB did not complete (wedge); no ordering "
+               "conclusion can be drawn\n");
+        rc = 1;
+    } else if (!fire_ok) {
+        printf("[SOBGATE VERDICT] INCONCLUSIVE: the monitor fire path was not proven "
+               "(arm/payload), so the launch observation cannot be attributed\n");
+        rc = 1;
+    } else if (!launch_path_ok) {
+        printf("[SOBGATE VERDICT] INCONCLUSIVE: the launch observable was not proven in stage "
+               "BEFORE (CP_DMA -> SOB_LAUNCH -> monitor), so a missed launch in stage AFTER "
+               "cannot be read as a stall\n");
+        rc = 1;
+    } else if (rq.launch_pre && rt.launch_pre) {
+        printf("[SOBGATE VERDICT] NO CP-SIDE STALL: the launch dispatched with the monitor armed "
+               "and the watch SOB still 0 (queue=%d thread=%d) -> S24's dependency half is dead\n",
+               rq.launch_pre ? 1 : 0, rt.launch_pre ? 1 : 0);
+    } else if (!rq.launch_pre && !rt.launch_pre) {
+        printf("[SOBGATE VERDICT] POSSIBLE CP-SIDE STALL: the launch did not land until the "
+               "increment in either arm -- a gate form may exist, investigate before closing S24\n");
+    } else {
+        printf("[SOBGATE VERDICT] INCONCLUSIVE: the two arms disagree (queue=%d thread=%d)\n",
+               rq.launch_pre ? 1 : 0, rt.launch_pre ? 1 : 0);
+        rc = 1;
+    }
+
+    cleanup();
+    printf("[SOBGATE MARK] end rc=%d\n", rc);
+    return rc;
 }
 
 // ⑥ sched-ARC DCCM probe: map sched ARC0's DCCM0 (the user-mappable block —
@@ -6951,7 +7391,7 @@ int rung_host_map() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -7008,6 +7448,8 @@ int main(int argc, char ** argv) {
         rc = rung_add_launch();
     } else if (rung == "sob_chain") {
         rc = rung_sob_chain();
+    } else if (rung == "sob_monitor_gate") {
+        rc = rung_sob_monitor_gate();
     } else if (rung == "arc_queue") {
         rc = rung_arc_queue();
     } else if (rung == "scal_stream") {
