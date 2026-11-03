@@ -145,7 +145,11 @@ void main(tensor q, tensor k, tensor v, tensor beta, tensor gate, tensor s_in,
     const int5 end   = get_index_space_size() + start;
 
     const int SV = get_dim_size(s_in, 0);   // 64 or 128
-    const int NT = get_dim_size(v, 2);      // tokens
+    // h41: same guard as gated_delta_net_f32 -- dims[2] is 0 for a one-token
+    // launch, and get_dim_size reads the field literally, so the block body
+    // was skipped at nt=1 (h40's 336 nt=1 blocks, 0 exact).
+    const int NTw = get_dim_size(v, 2);
+    const int NT = NTw > 0 ? NTw : 1;       // tokens
     const int HQ = get_dim_size(q, 1);
     const int HK = get_dim_size(k, 1);
     const int RP = SV / GDN_ROW_BLOCKS;     // rows per item

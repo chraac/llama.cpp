@@ -99,7 +99,13 @@ void main(tensor q, tensor k, tensor v, tensor g, tensor beta,
     const int5 end   = get_index_space_size() + start;
 
     const int SV = get_dim_size(s_in, 0);   // 64 or 128
-    const int NT = get_dim_size(v, 2);      // tokens
+    // h41: the dispatch zeroes trailing extent-1 dims (gaudi_tensor_view), so a
+    // one-token launch declares dims[2] == 0 and get_dim_size reads it
+    // literally -- without this guard the whole kernel body is skipped at
+    // nt=1 and every decode step writes nothing. flash_attn_ext has the same
+    // guard for the same reason.
+    const int NTw = get_dim_size(v, 2);
+    const int NT = NTw > 0 ? NTw : 1;       // tokens
     const int HQ = get_dim_size(q, 1);
     const int HK = get_dim_size(k, 1);
     const int RP = SV / GDN_ROW_BLOCKS;     // rows per item

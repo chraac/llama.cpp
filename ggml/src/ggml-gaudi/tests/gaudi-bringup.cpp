@@ -3753,6 +3753,21 @@ int rung_gdn() {
                sv, hv, hq, hk, nt, pad, st + 1, steps, na, maxa, ns, maxs, bad_rows, sv * hv * nt,
                (unsigned long long) unwritten_attn, (unsigned long long) attn.size(),
                (unsigned long long) unwritten_state, (unsigned long long) out.size());
+        // which rows of attn[h=0, t=0] actually received a value: a partial
+        // store shows up as a sparse mask, not as a count
+        uint64_t m0 = 0, m1 = 0;
+        for (uint32_t j = 0; j < sv; j++) {
+            if (attn[j] == sentinel_attn) {
+                continue;
+            }
+            if (j < 64) {
+                m0 |= 1ull << j;
+            } else {
+                m1 |= 1ull << (j - 64);
+            }
+        }
+        printf("[GDN] attn write mask h0t0: 0x%016llx 0x%016llx\n", (unsigned long long) m0,
+               (unsigned long long) m1);
         if (!(na < 5e-4 && ns < 5e-4)) {
             ok_all = false;
         }
