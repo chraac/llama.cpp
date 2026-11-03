@@ -49,6 +49,13 @@
 // and s_out after it (the recurrence is sequential in t)
 #define GDN_TOKEN(SRC)                                                                        \
     {                                                                                         \
+        /* h41: token t re-reads the rows token t-1 stored, and the TPC data */               \
+        /* cache is not coherent with its own store queue for that pattern (the */            \
+        /* sim models coherent memory and cannot see it). Same pair the block  */             \
+        /* has carried since h39: invalidate before the loads, flush the       */              \
+        /* stores so the next token's loads miss to memory. Measured: nt=2    */              \
+        /* read the sentinel the fixture left in s_out (max miss ~7.8e3).      */              \
+        cache_invalidate(SW_D);                                                               \
         const float gt = s_f32_ld_g(gen_addr((int5) {0, h, t, 0, 0}, g));                     \
         const float bt = s_f32_ld_g(gen_addr((int5) {0, h, t, 0, 0}, beta));                  \
         const float64 eg  = v_exp_f32((float64) gt);                                          \
@@ -92,6 +99,7 @@
             v_f32_st_tnsr_partial((int5) {j + 1 + SV * h + SV * HV * t, 0, 0, 0, 0},           \
                                   attn, ob, 0, 0);                                            \
         }                                                                                     \
+        cache_flush();                                                                        \
     }
 
 void main(tensor q, tensor k, tensor v, tensor g, tensor beta,
