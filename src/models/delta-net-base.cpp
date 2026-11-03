@@ -397,25 +397,6 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
 
     // K=1: output carries the final state only. state s is 4D [S_v, S_v, H_v, n_seqs].
     ggml_tensor * result = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, /*K=*/1);
-
-    // h37 item 1: a backend that fuses the delta-net tower into this GDN reads
-    // the tower's raw projections at the GDN. ggml's graph allocator frees a
-    // tensor's buffer at its last consumer in the plan -- and the tower's SCALE
-    // ops are held by the fusion, so "its last consumer" is long before the
-    // GDN. Listing them as the GDN's own srcs is what makes the allocator keep
-    // them live. Every other backend leaves these null and is unchanged.
-    //
-    // h39: only the two pre-SCALE norms need this. The gates are computed by
-    // their own (now unheld) launches and reach the GDN as its src[3]/src[4],
-    // so the allocator keeps them for the ordinary reason.
-    if (cparams.fused_gdn_block && result != nullptr) {
-        ggml_tensor * q_pre = q->op == GGML_OP_SCALE ? q->src[0] : nullptr;  // SCALE(RMS_NORM(x))
-        ggml_tensor * k_pre = k->op == GGML_OP_SCALE ? k->src[0] : nullptr;
-        if (q_pre != nullptr && k_pre != nullptr) {
-            result->src[6] = q_pre;
-            result->src[7] = k_pre;
-        }
-    }
     if (n_tokens == 1) {
         res->add_fused_node({LLM_FUSED_OP_GDN_AR, result, il});
     } else {

@@ -2057,6 +2057,15 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
         gdn_dst->src[3] == nullptr || gdn_dst->src[4] == nullptr) {
         return false;
     }
+    // h41: the delta-net builder is the only thing that lists the pre-SCALE
+    // norms as the GDN's src[6]/src[7], which is what keeps their buffers
+    // alive past the held SCALE launches (ggml frees a tensor at its last
+    // consumer). That gaudi-specific hook was reverted to keep framework
+    // source clean, so the block must refuse unless the liveness contract is
+    // actually present -- otherwise it reads buffers ggml already freed.
+    if (gdn_dst->src[6] != gdn_blk.q_pre || gdn_dst->src[7] != gdn_blk.k_pre) {
+        return false;
+    }
     // h39: the block reads the tower's own gate outputs, so their layout is
     // the GDN's contract: {1, H_v, T}. A per-dimension gate (KDA) is not a
     // scalar and is not this kernel. Both must be plain contiguous planes --
