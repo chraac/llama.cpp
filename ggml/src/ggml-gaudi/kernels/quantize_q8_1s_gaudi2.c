@@ -84,23 +84,16 @@ void main(tensor x, tensor x_q, tensor x_d, tensor x_s, tensor mailbox, tensor d
         const float64 pu  = v_f32_max_b(v_f32_mul_b(xv, idv), -63.0f);            \
         const float64 pv  = v_f32_min_b(pu, 63.0f);                             \
         qv.v##Q = pv;                                                            \
-        /* the block sums of the QUANTIZED values (exact: p is integral) */      \
-        const float64 s_lo = v_f32_reduce_add(                                   \
-            v_f32_sel_less_u32_b(lane, m32, pv, (float64) 0));                    \
-        const float64 s_hi = v_f32_reduce_add(                                   \
-            v_f32_sel_less_u32_b(lane, m32, (float64) 0, pv));                    \
         {                                                                        \
             const int5 pa = {b0 + 2 * ((Q) - 1), c, 0, 0, 0};                     \
             const int5 pb = {b0 + 2 * ((Q) - 1) + 1, c, 0, 0, 0};                 \
             if (b0 + 2 * ((Q) - 1) < nb)                                          \
             {                                                                     \
                 v_f32_st_tnsr_partial(pa, x_d, d_lo, 0, 0);                       \
-                v_f32_st_tnsr_partial(pa, x_s, s_lo, 0, 0);                       \
             }                                                                     \
             if (b0 + 2 * ((Q) - 1) + 1 < nb)                                      \
             {                                                                     \
                 v_f32_st_tnsr_partial(pb, x_d, d_hi, 0, 0);                       \
-                v_f32_st_tnsr_partial(pb, x_s, s_hi, 0, 0);                       \
             }                                                                     \
         }                                                                         \
     }
