@@ -1526,9 +1526,11 @@ tpc_lib_api::GlueCodeReturn instantiate_get_rows_f32(const tpc_lib_api::HabanaKe
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_GET_ROWS_F32], out_defs);
 }
 
-// h21: flat f32 copy (GGML_OP_CPY's delta-net state write-back).
-//   in {N} f32, out {N} f32, both dense over the same element count.
-// Index space: dim0 = 64-lane blocks (add_f32's geometry).
+// h21/h42: f32 copy (GGML_OP_CPY's delta-net state write-back and the conv
+// state update).
+//   in {N0,N1,N2} f32, out {N0,N1,N2} f32 (dense or explicit element strides).
+// Index space: dim0 = 64-lane blocks, dim1/dim2 = the remaining axes (flat
+// copies leave them at 1).
 tpc_lib_api::GlueCodeReturn instantiate_copy_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs) {
     using namespace tpc_lib_api;
@@ -1539,18 +1541,29 @@ tpc_lib_api::GlueCodeReturn instantiate_copy_f32(const tpc_lib_api::HabanaKernel
         in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
         return GLUE_INCOMPATIBLE_DATA_TYPE;
     }
-    const uint64_t n = in_defs->outputTensors[0].geometry.maxSizes[0];
+    const uint64_t n  = in_defs->outputTensors[0].geometry.maxSizes[0];
+    const uint64_t n1 = in_defs->outputTensors[0].geometry.maxSizes[1];
+    const uint64_t n2 = in_defs->outputTensors[0].geometry.maxSizes[2];
     if (n == 0 || in_defs->inputTensors[0].geometry.maxSizes[0] != n) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
     }
 
     out_defs->indexSpaceRank      = 5;
     out_defs->indexSpaceGeometry[0] = (n + 63) / 64;
-    for (int d = 1; d < 5; d++) {
+    out_defs->indexSpaceGeometry[1] = n1 == 0 ? 1 : n1;
+    out_defs->indexSpaceGeometry[2] = n2 == 0 ? 1 : n2;
+    for (int d = 3; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
     }
     map_dim0_vec64(out_defs->inputTensorAccessPattern[0]);
     map_dim0_vec64(out_defs->outputTensorAccessPattern[0]);
+    // dims 1/2 advance one element per index-space step (flat: both are 1)
+    for (int d = 1; d < 3; d++) {
+        out_defs->inputTensorAccessPattern[0].mapping[d].indexSpaceDim  = d;
+        out_defs->inputTensorAccessPattern[0].mapping[d].a              = 1;
+        out_defs->outputTensorAccessPattern[0].mapping[d].indexSpaceDim = d;
+        out_defs->outputTensorAccessPattern[0].mapping[d].a              = 1;
+    }
 
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_COPY_F32], out_defs);
 }

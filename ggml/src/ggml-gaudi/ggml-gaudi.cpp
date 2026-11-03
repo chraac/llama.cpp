@@ -1421,17 +1421,29 @@ struct ggml_backend_gaudi_device_impl {
         // h21: CPY — the delta-net's recurrent-state write-back. Claimed only
         // for the form both sides share: f32, dense over the same element count
         // (a flat copy), which is what `ggml_cpy(new_state, cache_view)` builds.
-        // Views with a padded row stride (the conv-state update, dim0 = 3) stay
-        // on the CPU: 120 KB per layer, six orders below the state plane.
         //
-        // h41: OFF by default even inside the delta claim set. With the GDN
-        // kernel fixed, the claimed CPY measures *worse* (pp16 37.40 / tg8
-        // 6.43 vs 37.13 / 6.06 with it on the CPU) and it is the one
-        // nondeterministic piece: two identical claim runs give different text,
-        // while the same runs with CPY on the CPU are byte-identical to the CPU
-        // tower. Opt in with GGML_GAUDI_CLAIM_DELTA_CPY=1.
+        // h41: OFF by default within the delta claim set. With the GDN kernel
+        // fixed, the claimed CPY measured *worse* (pp16 37.40 / tg8 6.43 vs
+        // 37.13 / 6.06 with it on the CPU) and it is the one nondeterministic
+        // piece: two identical claim runs give different text, while the same
+        // runs with CPY on the CPU are byte-identical to the CPU tower.
+        //
+        // h42: CPY now follows GGML_GAUDI_CLAIM_EXTRA as well (below). At
+        // `-nkvo 0` the recurrent cache is device-resident, so the delta
+        // tower's state CPY cannot fall back to the host: unclaimed it aborts
+        // graph reserve. The comparator arm (EXTRA on, DELTA off) is exactly
+        // the case the old delta-only gate made unloadable; DELTA_CPY is now
+        // only meaningful for a DELTA-only arm. The h42 conv-state form is
+        // also claimed (it has no dense flat equivalent).
         if (op->op == GGML_OP_CPY) {
-            if (!env_on("GGML_GAUDI_CLAIM_DELTA") || !env_on("GGML_GAUDI_CLAIM_DELTA_CPY")) {
+            // h42: follow GGML_GAUDI_CLAIM_EXTRA as well. At `-nkvo 0` the
+            // recurrent cache is device-resident, so the delta tower's state
+            // CPY cannot fall back to the host: unclaimed it aborts graph
+            // reserve. The comparator arm (EXTRA on, DELTA off) is exactly the
+            // case the old delta-only gate made unloadable. When only DELTA is
+            // set, the DELTA_CPY opt-in keeps its old meaning.
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") &&
+                !(env_on("GGML_GAUDI_CLAIM_DELTA") && env_on("GGML_GAUDI_CLAIM_DELTA_CPY"))) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];
@@ -1441,11 +1453,72 @@ struct ggml_backend_gaudi_device_impl {
             if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32) {
                 return false;
             }
-            if (ggml_nelements(op) == 0 || ggml_nelements(op) != ggml_nelements(a)) {
+            // h42: the claim exists to keep a *device-resident* copy on the
+            // device. If either side is host-mapped (the `-nkvo 1` case) the
+            // CPU copy is legal -- and it is the deterministic one: h41
+            // measured the claimed CPY nondeterministic there. So the gate is
+            // residency as well as the env, and an EXTRA arm at `-nkvo 1` is
+            // unchanged by this claim.
+            //
+            // h42: resolve through the view chain -- at supports_op time a
+            // view's own `buffer` is still NULL even though its root is
+            // allocated, so a null here means "not yet placed", not "on the
+            // host". The decision is made on the root: host root -> leave the
+            // copy on the CPU (deterministic, the -nkvo 1 case), device root ->
+            // claim, unallocated root -> claim (the pre-h42 behaviour).
+            const auto root_of = [](const struct ggml_tensor * t) {
+                while (t->view_src != nullptr) { t = t->view_src; }
+                return t;
+            };
+            const auto host_side = [&](const struct ggml_tensor * t) {
+                const struct ggml_tensor * r = root_of(t);
+                return r->buffer != nullptr && ggml_backend_buffer_is_host(r->buffer);
+            };
+            if (host_side(a) || host_side(op)) {
                 return false;
             }
-            return ggml_is_contiguous(a) && ggml_is_contiguous(op) &&
-                   a->nb[0] == ggml_element_size(a) && op->nb[0] == ggml_element_size(op);
+            // h42: a zero-element CPY is legal and must be claimable. A
+            // single-sequence decode emits one for `states_extra`
+            // ({state_size, 0}) and at `-nkvo 0` its destination is on the
+            // device. graph_compute skips empty nodes and the dispatcher
+            // returns before building a descriptor, so no kernel ever sees a
+            // zero index space.
+            if (ggml_nelements(op) != ggml_nelements(a)) {
+                return false;
+            }
+            const size_t es = ggml_element_size(op);
+            // h21 form: a flat copy, dense on both sides over the same count
+            // (the delta-net recurrent-state write-back).
+            if (ggml_is_contiguous(a) && ggml_is_contiguous(op) &&
+                a->nb[0] == es && op->nb[0] == es) {
+                return true;
+            }
+            // h42 form: the conv-state update `ggml_cpy(conv_state_last,
+            // conv_state_update)`. The source is a view of the concat output
+            // with a padded row stride ({K1, C, S}, nb1 = (K1 + T) * 4), the
+            // destination is a dense {K1*C, S} view of the conv-state cache.
+            // Both live on the device at `-nkvo 0`, so this copy cannot fall
+            // back to the host. The copy kernel walks it as
+            // {K1, C, S} -> {K1, C, S} with explicit element strides.
+            if (a->ne[3] == 1 && op->ne[3] == 1 && op->ne[2] == 1 &&
+                a->ne[0] > 0 && a->ne[1] > 0 && a->ne[2] > 0 &&
+                op->ne[0] == a->ne[0] * a->ne[1] && op->ne[1] == a->ne[2]) {
+                if (a->nb[0] != es || op->nb[0] != es) {
+                    return false;
+                }
+                // the destination must be dense over the flattened row so it
+                // can be read back as {K1, C, S} with strides {1, K1, K1*C}
+                if (op->nb[1] != (size_t) op->ne[0] * es) {
+                    return false;
+                }
+                // and the source strides must describe a real {K1, C, S} view
+                if (a->nb[1] < (size_t) a->ne[0] * es ||
+                    a->nb[2] < (size_t) a->ne[1] * a->nb[1]) {
+                    return false;
+                }
+                return true;
+            }
+            return false;
         }
 
         // h21: the delta-net recurrence itself (gate form, one state snapshot).

@@ -2744,14 +2744,63 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 if (a == nullptr || l.device_fd() < 0) {
                     return false;
                 }
-                const uint64_t n = (uint64_t) ggml_nelements(dst);
+                const int      fd = l.device_fd();
+                const uint64_t n  = (uint64_t) ggml_nelements(dst);
 
+                // h42: the claim now admits the zero-element state CPY that a
+                // single-sequence decode emits. graph_compute skips empty
+                // nodes, but keep the dispatcher a no-op as well: dim0 would
+                // be ceil(0/64) = 0, and a zero index space has bitten this
+                // project before.
+                if (n == 0) {
+                    return true;
+                }
+
+                const uint32_t es = (uint32_t) ggml_element_size(a);
+
+                // h42: the conv-state update. Source {K1, C, S} with a padded
+                // row stride, destination the dense {K1*C, S} cache view; the
+                // kernel walks both as 3-D tensors with explicit strides, one
+                // 64-lane block along dim0 per work item (dim0 = K1 is short,
+                // so the descriptor clips the load and the store is partial).
+                if (!(ggml_is_contiguous(a) && ggml_is_contiguous(dst) &&
+                      a->nb[0] == es && dst->nb[0] == es)) {
+                    const uint32_t k1 = (uint32_t) a->ne[0];
+                    const uint32_t c  = (uint32_t) a->ne[1];
+                    const uint32_t s  = (uint32_t) a->ne[2];
+
+                    ggml::gaudi::gaudi_launch_desc d = {};
+                    d.kernel_name    = "ggml_copy_f32";
+                    d.index_space[0] = (k1 + 63) / 64;
+                    d.index_space[1] = c;
+                    d.index_space[2] = s;
+
+                    d.tensors[0] = gaudi_tensor_view(a, fd);
+                    d.tensors[1] = gaudi_tensor_view(dst, fd);
+                    for (int i = 0; i < 2; i++) {
+                        d.tensors[i].dims[0]    = k1;
+                        d.tensors[i].dims[1]    = c;
+                        d.tensors[i].dims[2]    = s > 1 ? s : 0;
+                        d.tensors[i].strides[0] = 1;
+                    }
+                    d.tensors[0].strides[1] = (uint32_t) (a->nb[1] / es);
+                    d.tensors[1].strides[1] = k1;
+                    if (s > 1) {
+                        d.tensors[0].strides[2] = (uint32_t) (a->nb[2] / es);
+                        d.tensors[1].strides[2] = k1 * c;
+                    }
+                    d.n_inputs  = 1;
+                    d.n_outputs = 1;
+                    return l.launch(d) == 0;
+                }
 
                 ggml::gaudi::gaudi_launch_desc d = {};
                 d.kernel_name    = "ggml_copy_f32";
                 d.index_space[0] = (uint32_t) ((n + 63) / 64);
-                d.tensors[0]     = gaudi_tensor_view_flat(a, l.device_fd());
-                d.tensors[1]     = gaudi_tensor_view_flat(dst, l.device_fd());
+                d.index_space[1] = 1;  // the 3-D kernel loop always runs once
+                d.index_space[2] = 1;
+                d.tensors[0]     = gaudi_tensor_view_flat(a, fd);
+                d.tensors[1]     = gaudi_tensor_view_flat(dst, fd);
                 d.n_inputs       = 1;
                 d.n_outputs      = 1;
                 return l.launch(d) == 0;

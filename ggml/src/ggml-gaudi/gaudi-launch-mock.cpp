@@ -948,8 +948,9 @@ class mock_launcher : public launcher {
         return 0;
     }
 
-    // h21: flat f32 copy (the delta-net state write-back). Both operands are
-    // dense over the same element count, so the mock is one memcpy.
+    // h21/h42: f32 copy. Both operands are declared with the same {N0, N1, N2}
+    // extents; dense tensors leave strides zero (FCD-derived), the conv-state
+    // update passes explicit element strides on both sides.
     int compute_copy_f32(const gaudi_launch_desc & d) {
         if (d.n_inputs != 1 || d.n_outputs != 1) {
             GGML_LOG_ERROR("gaudi-mock: copy: bad descriptor geometry%c", 10);
@@ -957,11 +958,41 @@ class mock_launcher : public launcher {
         }
         const gaudi_tensor_view & a = d.tensors[0];
         const gaudi_tensor_view & o = d.tensors[1];
-        if (a.element_size != 4 || o.element_size != 4 || a.dims[0] != o.dims[0]) {
+        if (a.element_size != 4 || o.element_size != 4) {
             GGML_LOG_ERROR("gaudi-mock: copy: wrong operand widths%c", 10);
             return -1;
         }
-        memcpy((void *) o.device_addr, (const void *) a.device_addr, (size_t) a.dims[0] * 4);
+        const uint32_t n0 = o.dims[0];
+        const uint32_t n1 = o.dims[1] == 0 ? 1u : o.dims[1];
+        const uint32_t n2 = o.dims[2] == 0 ? 1u : o.dims[2];
+        if (a.dims[0] != n0 || (a.dims[1] == 0 ? 1u : a.dims[1]) != n1 ||
+            (a.dims[2] == 0 ? 1u : a.dims[2]) != n2) {
+            GGML_LOG_ERROR("gaudi-mock: copy: operand extents differ%c", 10);
+            return -1;
+        }
+        auto stride = [](const gaudi_tensor_view & t, int i) -> uint32_t {
+            if (t.strides[i] != 0) {
+                return t.strides[i];
+            }
+            uint32_t s = 1;
+            for (int j = 0; j < i; j++) {
+                s *= t.dims[j] == 0 ? 1u : t.dims[j];
+            }
+            return s;
+        };
+        const float * ps = (const float *) a.device_addr;
+        float *       po = (float *) o.device_addr;
+        for (uint32_t i2 = 0; i2 < n2; i2++) {
+            for (uint32_t i1 = 0; i1 < n1; i1++) {
+                for (uint32_t i0 = 0; i0 < n0; i0++) {
+                    const size_t si = (size_t) i0 * stride(a, 0) + (size_t) i1 * stride(a, 1) +
+                                      (size_t) i2 * stride(a, 2);
+                    const size_t di = (size_t) i0 * stride(o, 0) + (size_t) i1 * stride(o, 1) +
+                                      (size_t) i2 * stride(o, 2);
+                    po[di] = ps[si];
+                }
+            }
+        }
         return 0;
     }
 
