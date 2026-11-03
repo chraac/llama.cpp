@@ -115,8 +115,12 @@
                                                                                              \
             const float64 oa = v_f32_mul_b(v_f32_mac_b(da, kq, mqa), inv_sqrt);              \
             const float64 ob = v_f32_mul_b(v_f32_mac_b(db, kq, mqb), inv_sqrt);              \
-            v_f32_st_tnsr_partial((int5) {j, h, T, 0, 0}, attn, oa, 0, 0);                  \
-            v_f32_st_tnsr_partial((int5) {j + 1, h, T, 0, 0}, attn, ob, 0, 0);              \
+            /* h41: attn is declared flat -- the partial store honours only dim0 of */        \
+            /* its address (every (h,t) collapsed onto h=0,t=0 otherwise).        */          \
+            v_f32_st_tnsr_partial((int5) {j + SV * h + SV * HV * T, 0, 0, 0, 0},              \
+                                  attn, oa, 0, 0);                                           \
+            v_f32_st_tnsr_partial((int5) {j + 1 + SV * h + SV * HV * T, 0, 0, 0, 0},          \
+                                  attn, ob, 0, 0);                                           \
         }                                                                                    \
         /* h39: token t+1 re-reads the rows this item just stored, and the TPC */            \
         /* data cache is not coherent with its own store queue for that pattern */           \
@@ -152,6 +156,7 @@ void main(tensor q, tensor k, tensor v, tensor beta, tensor gate, tensor s_in,
     const int NT = NTw > 0 ? NTw : 1;       // tokens
     const int HQ = get_dim_size(q, 1);
     const int HK = get_dim_size(k, 1);
+    const int HV = get_dim_size(v, 1);      // heads (attn's flat stride)
     const int RP = SV / GDN_ROW_BLOCKS;     // rows per item
 
     const float64 inv_n = v_f32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, invn));

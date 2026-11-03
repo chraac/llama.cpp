@@ -3645,7 +3645,10 @@ int rung_gdn() {
         d.tensors[3]     = strided(g_va, 1, hv, nt, 1, hv);
         d.tensors[4]     = strided(b_va, 1, hv, nt, 1, hv);
         d.tensors[5]     = state_view(in_va, sv, hv);
-        d.tensors[6]     = strided(a_va, sv, hv, nt, 0, 0);
+        // attn is FLAT: the kernel's scalar store honours only dim0 of its
+        // address (measured -- a 3-D descriptor collapsed every (h,t) onto
+        // h=0,t=0). Same memory element, flat index j + sv*h + sv*hv*t.
+        d.tensors[6]     = { a_va, { sv * hv * nt, 0, 0, 0, 0 }, 4, {} };
         d.tensors[7]     = state_view(out_va, sv, hv);
         d.n_inputs       = 6;
         d.n_outputs      = 2;

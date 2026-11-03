@@ -84,8 +84,13 @@
                                                                                               \
             const float64 oa = v_f32_mul_b(v_f32_mac_b(da, kq, mqa), inv_sqrt);               \
             const float64 ob = v_f32_mul_b(v_f32_mac_b(db, kq, mqb), inv_sqrt);               \
-            v_f32_st_tnsr_partial((int5) {j, h, t, 0, 0}, attn, oa, 0, 0);                    \
-            v_f32_st_tnsr_partial((int5) {j + 1, h, t, 0, 0}, attn, ob, 0, 0);                \
+            /* h41: the partial store honours only dim0 of its address (measured: */          \
+            /* every (h,t) collapsed onto h=0,t=0), so attn is declared flat and */           \
+            /* indexed flat -- j + SV*h + SV*HV*t is the same memory element.    */           \
+            v_f32_st_tnsr_partial((int5) {j + SV * h + SV * HV * t, 0, 0, 0, 0},               \
+                                  attn, oa, 0, 0);                                            \
+            v_f32_st_tnsr_partial((int5) {j + 1 + SV * h + SV * HV * t, 0, 0, 0, 0},           \
+                                  attn, ob, 0, 0);                                            \
         }                                                                                     \
     }
 
@@ -108,6 +113,7 @@ void main(tensor q, tensor k, tensor v, tensor g, tensor beta,
     const int NT = NTw > 0 ? NTw : 1;       // tokens
     const int HQ = get_dim_size(q, 1);
     const int HK = get_dim_size(k, 1);
+    const int HV = get_dim_size(v, 1);      // heads (attn's flat stride)
     const int RP = SV / GDN_ROW_BLOCKS;     // rows per item
 
     // out[j,h,t] = (M[j] . q) / sqrt(S_v); rsqrt is the compiler's LUT form

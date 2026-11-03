@@ -2036,7 +2036,8 @@ ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t 
     // the launcher's dependency tracker reads [n_inputs, n_inputs+n_outputs) as
     // the writes.
     d.tensors[6]     = { ggml::gaudi::gaudi_scalar_f32(fd, gdn_blk.inv_n), { 1, 0, 0, 0, 0 }, 4, {} };
-    d.tensors[7]     = { attn_va, { sv, hv, nt > 1 ? nt : 0u, 0, 0 }, 4, {} };
+    // flat attn, same reason as the GDN case (partial store honours dim0 only)
+    d.tensors[7]     = { attn_va, { sv * hv * nt, 0, 0, 0, 0 }, 4, {} };
     d.tensors[8]     = { state_va, { sv, sv, hv, 0, 0 }, 4, {} };
     d.n_inputs       = 7;
     d.n_outputs      = 2;
@@ -2811,10 +2812,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.tensors[3]     = strided(g, 1, hv, nt);
                 d.tensors[4]     = strided(beta, 1, hv, nt);
                 d.tensors[5]     = gaudi_tensor_view(st, fd);
-                // attn {sv, hv, nt} at dst + 0; state {sv, sv, hv} at dst + attn
+                // attn is declared FLAT {sv*hv*nt}: the kernel's scalar store
+                // (v_f32_st_tnsr_partial) honours only dim0 of its address --
+                // measured h41, every (h,t) collapsed onto h=0,t=0 with a 3-D
+                // descriptor. Flat indexing is the same memory element.
                 const uint64_t dst_va  = gaudi_tensor_addr(dst, fd);
                 const uint64_t attn_sz = (uint64_t) sv * hv * nt * es;
-                d.tensors[6]           = { dst_va, { sv, hv, nt > 1 ? nt : 0u, 0, 0 }, es, {} };
+                d.tensors[6]           = { dst_va, { sv * hv * nt, 0, 0, 0, 0 }, es, {} };
                 d.tensors[7]           = { dst_va + attn_sz, { sv, sv, hv, 0, 0 }, es, {} };
                 for (int i = 0; i < 5; i++) {
                     d.tensors[i].device_addr = gaudi_tensor_addr(dst->src[i], fd);
