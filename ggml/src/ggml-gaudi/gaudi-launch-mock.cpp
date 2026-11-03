@@ -1236,7 +1236,11 @@ class mock_launcher : public launcher {
             return compute_gemv_q8_0(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_splitk4") == 0) {
+        // K44: the split-K column tile shares the operand set, partial plane
+        // and arithmetic; the tiling is internal to the kernel's loop nest
+        // (same precedent as the q4_k/q5_k token tiles below).
+        if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_splitk4") == 0 ||
+            strncmp(d.kernel_name, "ggml_gemv_q8_0_lanes_splitk4_tok", 32) == 0) {
             return compute_gemv_q8_0_splitk(d);
         }
 

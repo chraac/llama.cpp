@@ -125,4 +125,10 @@ extern unsigned char _binary___gemv_iq4_xs_lanes_gaudi2_o_start[];
 extern unsigned char _binary___gemv_iq4_xs_lanes_gaudi2_o_end[];
 extern unsigned char _binary___gemv_iq4_xs_lanes_tok4_gaudi2_o_start[];
 extern unsigned char _binary___gemv_iq4_xs_lanes_tok4_gaudi2_o_end[];
+// K44: split-K GEMV with a K2_TOK-column tile (tok1 = control, tok2 = ship
+// candidate; tok4 is not built -- it spills to VLM, see kernels/CMakeLists.txt)
+extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok1_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok1_gaudi2_o_end[];
+extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_end[];
 }

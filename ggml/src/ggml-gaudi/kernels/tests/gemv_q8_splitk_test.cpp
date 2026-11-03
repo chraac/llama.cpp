@@ -16,6 +16,10 @@
 
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK;
+// K44: the column-tiled split-K bodies. tok1 is the control (the shipped K2
+// body plus the tile scaffolding), tok2 the shipping candidate.
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK1;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_REDUCE_SPLITK;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
@@ -42,7 +46,10 @@ uint64_t pos_of_row(uint64_t loc) {
     return 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
 }
 
-void run_splitk_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
+// `splitk_kernel` selects the body under test; K44's tile shares the geometry
+// and partial plane, so only the ELF differs.
+void run_splitk_case(uint64_t k, uint64_t n, uint64_t nc = 1,
+                     uint32_t splitk_kernel = GGML_GAUDI2_KERNEL_Q8_SPLITK) {
     const uint64_t S     = 4;
     const uint64_t nb    = k / 32;
     const uint64_t n_pad = (n + 255) / 256 * 256;
@@ -107,7 +114,7 @@ void run_splitk_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
         h.in_defs.outputTensorNr = 1;
         h.load_tensor(&h.in_defs.outputTensors[0], pt_t);
 
-        ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_Q8_SPLITK), tpc_lib_api::GLUE_SUCCESS);
+        ASSERT_EQ(h.instantiate(splitk_kernel), tpc_lib_api::GLUE_SUCCESS);
 
         std::vector<tpc_tests::TensorDesc2> descs = { xq_t.descriptor(), xd_t.descriptor(),
                                                       wq_t.descriptor(), wd_t.descriptor(),
@@ -148,3 +155,13 @@ TEST(GemvQ8SplitkGaudi2, K96N300Tail) { run_splitk_case(96, 300); }
 TEST(GemvQ8SplitkGaudi2, K64N300T3)   { run_splitk_case(64, 300, 3); }
 // the decode shape: one row block
 TEST(GemvQ8SplitkGaudi2, K256N16)     { run_splitk_case(256, 16); }
+
+// K44: the split-K column tile. Same partials as K2 (the tile is internal to
+// the nest), and the last tile is short whenever nc % K2_TOK != 0 -- nc=3 with
+// T=2, nc=5 with T=2 and nc=1 with T=2 are the clamp/predicate cases.
+TEST(GemvQ8SplitkGaudi2, Tok1K64N300T3) { run_splitk_case(64, 300, 3, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK1); }
+TEST(GemvQ8SplitkGaudi2, Tok1K64N512T1) { run_splitk_case(64, 512, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK1); }
+TEST(GemvQ8SplitkGaudi2, Tok2K64N300T3) { run_splitk_case(64, 300, 3, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2); }
+TEST(GemvQ8SplitkGaudi2, Tok2K64N300T5) { run_splitk_case(64, 300, 5, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2); }
+TEST(GemvQ8SplitkGaudi2, Tok2K64N512T1) { run_splitk_case(64, 512, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2); }
+TEST(GemvQ8SplitkGaudi2, Tok2K32N256T2) { run_splitk_case(32, 256, 2, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2); }

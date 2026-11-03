@@ -66,6 +66,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_iq4_xs_lanes_gaudi2_o_start, _binary___gemv_iq4_xs_lanes_gaudi2_o_end},
     {_binary___gemv_iq4_xs_lanes_tok4_gaudi2_o_start, _binary___gemv_iq4_xs_lanes_tok4_gaudi2_o_end},
     {_binary___gdn_block_f32_gaudi2_o_start, _binary___gdn_block_f32_gaudi2_o_end},
+    {_binary___gemv_q8_0_lanes_splitk4_tok1_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk4_tok1_gaudi2_o_end},
+    {_binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -113,6 +115,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_iq4_xs_lanes",
     "ggml_gemv_iq4_xs_lanes_tok4",
     "ggml_gdn_block_f32_gaudi2",
+    "ggml_gemv_q8_0_lanes_splitk4_tok1",
+    "ggml_gemv_q8_0_lanes_splitk4_tok2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1230,8 +1234,11 @@ tpc_lib_api::GlueCodeReturn instantiate_bf16_probe(const tpc_lib_api::HabanaKern
 
 // K22: split-K Q8 GEMV. Same geometry as instantiate_gemv_quant (Q8_0) except
 // the output is the {N, S, n} partial plane and the index space is N_pad/256*S.
+// K44: the column tile shares this geometry exactly (the tile is internal to
+// the kernel's own loop nest), so the blob index is the only difference.
 tpc_lib_api::GlueCodeReturn instantiate_q8_splitk(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                  uint32_t blob_idx = GGML_GAUDI2_KERNEL_Q8_SPLITK) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 4 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -1252,7 +1259,7 @@ tpc_lib_api::GlueCodeReturn instantiate_q8_splitk(const tpc_lib_api::HabanaKerne
     map_dim_const(out_defs->outputTensorAccessPattern[0], 0, in_defs->outputTensors[0].geometry.maxSizes[0]);
     map_dim_const(out_defs->outputTensorAccessPattern[0], 1, 4);
     map_dim_const(out_defs->outputTensorAccessPattern[0], 2, nc);
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_Q8_SPLITK], out_defs);
+    return copy_elf(blobs[blob_idx], out_defs);
 }
 
 // K22 reduce: {N, S, n} partials -> {N, n}.
@@ -1832,6 +1839,12 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_x2_probe(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK:
                     return ggml::gaudi::glue::instantiate_q8_splitk(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK1:
+                    return ggml::gaudi::glue::instantiate_q8_splitk(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK1);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2:
+                    return ggml::gaudi::glue::instantiate_q8_splitk(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_REDUCE_SPLITK:
                     return ggml::gaudi::glue::instantiate_reduce_splitk(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_UNPACK_PROBE:

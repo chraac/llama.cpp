@@ -614,8 +614,24 @@ foreach(s 4)
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_gaudi2.c
                 ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
         VERBATIM)
+    # h44 side task: the shipped body had no disassembly, so K42's body and
+    # K44's tile had no words/MAC number to compare against. Same rule the
+    # other GEMV targets carry; the -elf target depends on it so a
+    # BUILD_TARGETS build emits it.
+    if (TPC_OBJDUMP)
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.tpcasm
+            COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                    --mcpu=gaudi2 ./gemv_q8_0_lanes_splitk${s}_gaudi2.o
+                    > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.tpcasm
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.o
+            VERBATIM)
+        set(SPLITK_SHIP_ASM ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.tpcasm)
+    else()
+        set(SPLITK_SHIP_ASM)
+    endif()
     add_custom_target(gemv_q8_0_lanes_splitk${s}-elf
-        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.o)
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.o ${SPLITK_SHIP_ASM})
 endforeach()
 
 # K42 A/B: the pre-K42 rolled body, kept as its own ELF (one function per
@@ -629,8 +645,70 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_ro
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_gaudi2.c
             ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
     VERBATIM)
+# h44 side task: the rolled control gets its disassembly too, so K44's
+# tok1-vs-shipped-vs-rolled comparison is three `.tpcasm` files from one build.
+if (TPC_OBJDUMP)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_rolled_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./gemv_q8_0_lanes_splitk4_rolled_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_rolled_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_rolled_gaudi2.o
+        VERBATIM)
+    set(SPLITK_ROLLED_ASM ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_rolled_gaudi2.tpcasm)
+else()
+    set(SPLITK_ROLLED_ASM)
+endif()
 add_custom_target(gemv_q8_0_lanes_splitk4_rolled-elf
-    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_rolled_gaudi2.o)
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_rolled_gaudi2.o ${SPLITK_ROLLED_ASM})
+
+# K44 (h44): the K22/K42 split-K body with a K2_TOK-column tile -- one source,
+# one -D per point. tok1 is the control (the shipped K2 body plus the tile
+# scaffolding), tok2 is the first shipping candidate. Names follow the loader's
+# rule: ggml_gemv_q8_0_lanes_splitk4_tokT -> gemv_q8_0_lanes_splitk4_tokT_gaudi2.o.
+#
+# tok4 is deliberately NOT a target: measured 2026-11-03 at -O2 it needs
+# 40 VRF and spills 2048 B to VLM (16 st_l_v, invisible to the sim); UJ=2
+# does not help because the pressure is the 16 accumulator + 16 ia live set.
+foreach(t 1 2)
+    set(k44_name gemv_q8_0_lanes_splitk4_tok${t})
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.o
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${t} -DSPLITK_S=4
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_tok_gaudi2.c
+                -o ./${k44_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_tok_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    if (TPC_OBJDUMP)
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.tpcasm
+            COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                    --mcpu=gaudi2 ./${k44_name}_gaudi2.o
+                    > ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.tpcasm
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.o
+            VERBATIM)
+        # the K44 pre-card gate: a VLM spill is sim-invisible (the K41 class).
+        # Both registered points measured 0 spill; regressing the live set must
+        # fail the build, not the card.
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.vlm-ok
+            COMMAND ${CMAKE_COMMAND}
+                    -DASM=${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.tpcasm
+                    -DKERNEL=${k44_name}_gaudi2
+                    "-DWHY=the K44 tile is VRF-bound; T=4 already spills 2048 B (16 st_l_v, h44) and a VLM spill is invisible to the sim and the mock"
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+            COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.vlm-ok
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.tpcasm
+                    ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+            VERBATIM)
+        set(K44_ASM ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.tpcasm
+                    ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.vlm-ok)
+    else()
+        set(K44_ASM)
+    endif()
+    add_custom_target(${k44_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.o ${K44_ASM})
+endforeach()
 
 # K43 item 1 A/B: the pre-K21 q6_K body, same source with Q6K_K21=0, as its own
 # ELF (one function per allocation). Dispatch selects it by name through
@@ -660,7 +738,7 @@ add_custom_target(gemv_q6_k_lanes_pre_k21-elf
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
-foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32)
+foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null

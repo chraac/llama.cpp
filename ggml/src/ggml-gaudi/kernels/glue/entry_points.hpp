@@ -112,7 +112,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // both L2 norms, the recurrence, both writes). Its 12 operands + 3
     // ordering tensors are why the sim harness' tensor cap is 16, not 8.
     GGML_GAUDI2_KERNEL_GDN_BLOCK_F32 = 43,
-    GGML_GAUDI2_KERNEL_COUNT    = 44,
+    // K44: split-K Q8 GEMV with a column tile (prefill; tok1 is the control,
+    // tok2 the ship candidate). Appended at the end so the h45/h46 plans do not
+    // renumber each other; tok4 is deliberately absent (VLM spill).
+    GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK1 = 44,
+    GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2 = 45,
+    GGML_GAUDI2_KERNEL_COUNT    = 46,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
