@@ -151,17 +151,6 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = getenv("GGML_GAUDI_ORDER_NOSPIN"); v != nullptr && v[0] != '\0') {
             order_nospin_ = strcmp(v, "0") != 0;
         }
-        // h50 item 1: fold the consumer-side wait program and that queue's next
-        // op program into ONE CB. Every program's tpc_execute carries an engine
-        // barrier (gaudi-tpc-desc.h:326-327), so the op's execute cannot
-        // dispatch until the wait kernel retires — the two are already ordered
-        // by queue FIFO, and the fold removes the wait chunk's own dispatch.
-        // Default off; only a wait with a non-empty index list is folded (a
-        // publish-only chunk keeps its own CB). Same strcmp("0") off-arm
-        // convention as ORDER_NOSPIN / IMG_ARENA.
-        if (const char * v = getenv("GGML_GAUDI_WAIT_FOLD"); v != nullptr && v[0] != '\0') {
-            wait_fold_ = strcmp(v, "0") != 0;
-        }
         if (const char * v = getenv("GGML_GAUDI_BATCH_SYNC"); v != nullptr && v[0] != '\0') {
             // Default is the chunk carrier: it is the only one that is sound on
             // this part (card, 2026-10-29 — one TPC is 5/5 CPU-exact, many TPCs
@@ -268,10 +257,9 @@ class hlthunk_launcher final : public launcher {
             // h29 adds the two halves of publish-on-behalf: `carried` counts
             // chunks that published a predecessor's word (they cost nothing),
             // and publish chunks are then only the per-queue tail signals.
-            fprintf(stderr, "[gaudi-timing] --- chunks: %llu total, %llu publish, %llu wait"
-                            " (%llu folded into op chunks), %llu op ---\n",
+            fprintf(stderr, "[gaudi-timing] --- chunks: %llu total, %llu publish, %llu wait, %llu op ---\n",
                     (unsigned long long) chunks_all_, (unsigned long long) pub_chunks_,
-                    (unsigned long long) wait_chunks_, (unsigned long long) wait_folded_,
+                    (unsigned long long) wait_chunks_,
                     (unsigned long long) (chunks_all_ - pub_chunks_ - wait_chunks_));
             fprintf(stderr, "[gaudi-timing] --- publish-on-behalf: %d%s, %llu carried, %llu tail signals ---\n",
                     (int) pub_behalf_, pub_op_ ? "+op" : " (wait chunks only)",
@@ -869,22 +857,9 @@ class hlthunk_launcher final : public launcher {
                         // wait cycle.
                         const uint64_t carry = pub_behalf_ ? pub_take(qid) : 0;
                         dep_wait_words_ += widx.size();  // h29 item 2 census
-                        // h50 item 1: a wait with a non-empty index list is
-                        // folded in front of this queue's own op chunk (emitted
-                        // below on this same qid). Publish-only chunks keep
-                        // their own CB.
-                        std::vector<uint8_t> wcb;
-                        std::vector<uint8_t> * fold_out =
-                            (wait_fold_ && !widx.empty()) ? &wcb : nullptr;
                         if ((!widx.empty() || (pub_behalf_ && carry != 0)) &&
-                            !batch_push_wait_idx(qid, dcore, widx, carry, fold_out)) {
+                            !batch_push_wait_idx(qid, dcore, widx, carry)) {
                             return -1;
-                        }
-                        if (fold_out != nullptr && !wcb.empty()) {
-                            fold_wait fw;
-                            fw.hash = arena_hash(wcb.data(), wcb.size());
-                            fw.cb   = std::move(wcb);
-                            fold_pending_[qid] = std::move(fw);
                         }
                     } else {
                         for (uint32_t dep : deps) {
@@ -1070,23 +1045,7 @@ class hlthunk_launcher final : public launcher {
                         if (arena_key_bits < 64) {  // forced-collision probe
                             pkey &= (1ull << arena_key_bits) - 1;
                         }
-                        // h50 item 1: this partition's queue may carry a folded
-                        // wait — put it in front of the op program. Both halves
-                        // are built at 64 B alignment (the arena granule), so
-                        // the concatenation stays legal and the merged block is
-                        // keyed by the op template plus the wait's content.
-                        const auto fit = wait_fold_ ? fold_pending_.find(p.qid)
-                                                    : fold_pending_.end();
-                        if (fit != fold_pending_.end()) {
-                            fold_cb_.assign(fit->second.cb.begin(), fit->second.cb.end());
-                            fold_cb_.insert(fold_cb_.end(), part_cb, part_cb + cb_size);
-                            const uint64_t fkey = arena_mix(pkey, fit->second.hash);
-                            if (!batch_push_keyed(fkey, fold_cb_.data(), fold_cb_.size(), p.qid)) {
-                                return -1;
-                            }
-                            fold_pending_.erase(fit);
-                            wait_folded_++;
-                        } else if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
+                        if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
                             return -1;
                         }
                     }
@@ -1465,18 +1424,6 @@ class hlthunk_launcher final : public launcher {
     // the price of the serialization, NOSPIN - NOORDER the price of the
     // chunks. Incoherent by construction — a probe, not a mode.
     bool     order_nospin_    = false;
-    // h50 item 1: fold the wait program into the next op chunk on the same
-    // queue (GGML_GAUDI_WAIT_FOLD). Keyed by qid and valid for the current op
-    // only: the wait is built in the loop that decides the deps and consumed by
-    // the partition emission of the SAME op, so the map never spans an op.
-    bool     wait_fold_       = false;
-    struct fold_wait {
-        std::vector<uint8_t> cb;    // the wait program's bytes
-        uint64_t             hash = 0;  // content hash, folded into the chunk key
-    };
-    std::map<uint32_t, fold_wait> fold_pending_;
-    std::vector<uint8_t>          fold_cb_;  // scratch for the merged chunk
-    uint64_t wait_folded_     = 0;           // census: waits that rode an op chunk
     // S11 ordering carrier: the kernels themselves (kernels/sync_gaudi2.h) or,
     // with GGML_GAUDI_BATCH_SYNC=chunk, the signal/wait chunks. The two
     // interoperate — both use the same mailbox words — so a half-migrated pass
@@ -2348,7 +2295,7 @@ class hlthunk_launcher final : public launcher {
     // `carry` (h29) is the completion word of the previous chunk on this queue;
     // the kernel publishes it before it spins. 0 = nothing to publish.
     bool batch_push_wait_idx(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & widx,
-                            uint64_t carry = 0, std::vector<uint8_t> * fold_out = nullptr) {
+                            uint64_t carry = 0) {
         // h28 probe A swaps only the kernel; the index list, the target word
         // and the chunk shape stay exactly as shipped, so the difference
         // between the two arms is the dependency and nothing else.
@@ -2392,18 +2339,6 @@ class hlthunk_launcher final : public launcher {
                           (unsigned long long) carry);
         }
         b.align_to(64);
-        // h50 item 1: hand the program back instead of pushing it. The caller
-        // merges it in front of this queue's next op chunk — one CB holding two
-        // tpc_execute programs, ordered by the engine barrier on each. The wait
-        // remains a kernel launch in its own right; only its dispatch packet
-        // stops costing a separate CB fetch.
-        if (fold_out != nullptr) {
-            fold_out->assign(b.bytes().begin(), b.bytes().end());
-            if (carry != 0) {
-                behalf_chunks_++;  // the carry is still published, just not in its own chunk
-            }
-            return true;
-        }
         const bool pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
         if (pushed) {
             wait_chunks_++;
@@ -2701,7 +2636,6 @@ class hlthunk_launcher final : public launcher {
         batch_op_recs_.clear();
         batch_writers_.clear();
         batch_waited_.clear();
-        fold_pending_.clear();  // h50: a wait no op chunk consumed (defensive)
         batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
