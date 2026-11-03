@@ -1255,7 +1255,9 @@ class mock_launcher : public launcher {
             return compute_gemv_q4_0(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_q6_k_lanes") == 0) {
+        // Prefix match so the A/B body (ggml_gemv_q6_k_lanes_pre_k21) and
+        // the token tile (ggml_gemv_q6_k_lanes_tok4) still compute in --stub.
+        if (strncmp(d.kernel_name, "ggml_gemv_q6_k_lanes", 20) == 0) {
             return compute_gemv_q6_k(d);
         }
 

@@ -42,6 +42,14 @@
 
 #include "sync_gaudi2.h"
 
+// K43 route A: 1 = the K21 int5 walkers (hoisted to the h level and advanced
+// per step); 0 = the pre-K21 body that rebuilds j_ka/j_kb and their four int5s
+// from scratch every step. The pre-K21 body is built as its own ELF
+// (gemv_q6_k_lanes_pre_k21) with -DQ6K_K21=0 for the same-binary A/B.
+#ifndef Q6K_K21
+#define Q6K_K21 1
+#endif
+
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
     sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
@@ -88,6 +96,34 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                     // 8 MAC steps, each pairing two adjacent k. The two pairs of
                     // one x2 MAC are the same 256-row window at k and k+1, so a
                     // whole 16-element sub-block chains in int32.
+#if Q6K_K21
+                    // K43 route A: the K21 int5 walkers, as the q4_0/q5_K tiles
+                    // ship them. kb is the only value that changes between the
+                    // two h iterations, so the walkers are re-initialized twice
+                    // per 32-block, not per step. The two k of one step are
+                    // consecutive, so each walker advances by 2 per step (the
+                    // weight walker by 2*NP). xa/xc follow the q5_K tile's names
+                    // (the enclosing `xb` is the x_d scale broadcast).
+                    int5 xa = {kb,     c, 0, 0, 0};
+                    int5 xc = {kb + 1, c, 0, 0, 0};
+                    int5 wa = {kb * NP + row0, 0, 0, 0, 0};
+                    int5 wb = {(kb + 1) * NP + row0, 0, 0, 0, 0};
+
+#define Q6_K_J_STEP(t)                                                        \
+    {                                                                         \
+        const char256 j_xv0 = v_i8_ld_g(gen_addr(xa, x_q));                   \
+        const char256 j_wv0 = v_i8_ld_tnsr_b(wa, w_q);                        \
+        const char256 j_xv1 = v_i8_ld_g(gen_addr(xc, x_q));                   \
+        const char256 j_wv1 = v_i8_ld_tnsr_b(wb, w_q);                        \
+        xa[0] += 2;                                                           \
+        xc[0] += 2;                                                           \
+        wa[0] += 2 * NP;                                                      \
+        wb[0] += 2 * NP;                                                      \
+        ia = v_i8_mac_x2_zp_b(j_xv0, j_wv0, j_xv1, j_wv1, -32, ia);           \
+    }
+#else
+                    // pre-K21 body (the A/B reference): rebuild j_ka/j_kb and
+                    // their four int5s from kb every step.
 #define Q6_K_J_STEP(t)                                                        \
     {                                                                         \
         const int j_ka = kb + 2 * (t);                                        \
@@ -102,6 +138,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
         const char256 j_wv1 = v_i8_ld_tnsr_b(j_wb, w_q);                      \
         ia = v_i8_mac_x2_zp_b(j_xv0, j_wv0, j_xv1, j_wv1, -32, ia);           \
     }
+#endif
                     Q6_K_J_STEP(0) Q6_K_J_STEP(1) Q6_K_J_STEP(2) Q6_K_J_STEP(3)
                     Q6_K_J_STEP(4) Q6_K_J_STEP(5) Q6_K_J_STEP(6) Q6_K_J_STEP(7)
 #undef Q6_K_J_STEP

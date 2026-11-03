@@ -632,6 +632,31 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_ro
 add_custom_target(gemv_q8_0_lanes_splitk4_rolled-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_rolled_gaudi2.o)
 
+# K43 item 1 A/B: the pre-K21 q6_K body, same source with Q6K_K21=0, as its own
+# ELF (one function per allocation). Dispatch selects it by name through
+# GGML_GAUDI_Q6K_KERNEL=ggml_gemv_q6_k_lanes_pre_k21.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_lanes_pre_k21_gaudi2.o
+    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DQ6K_K21=0
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q6_k_lanes_gaudi2.c
+            -o ./gemv_q6_k_lanes_pre_k21_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q6_k_lanes_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+set(q6k_pre_k21_asm "")
+if (TPC_OBJDUMP)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_lanes_pre_k21_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./gemv_q6_k_lanes_pre_k21_gaudi2.o > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_lanes_pre_k21_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_lanes_pre_k21_gaudi2.o
+        VERBATIM)
+    set(q6k_pre_k21_asm ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_lanes_pre_k21_gaudi2.tpcasm)
+endif()
+add_custom_target(gemv_q6_k_lanes_pre_k21-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_lanes_pre_k21_gaudi2.o
+            ${q6k_pre_k21_asm})
+
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
