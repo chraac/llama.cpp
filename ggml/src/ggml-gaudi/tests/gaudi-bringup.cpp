@@ -3650,6 +3650,193 @@ int rung_q8_ab() {
     return (bad_ab == 0 && bad_ref == 0) ? 0 : 1;
 }
 
+// quant_probe — K46 item 0: the affine activation quantizer's output planes from
+// two ELFs. The same descriptor is launched through two kernel directories
+// ($GGML_GAUDI_KERNEL_PATH is read by the loader at each upload), and x_q / x_d /
+// x_s are memcmp'd byte for byte. The fixture is deterministic plus adversarial
+// — zero blocks, huge and denormal magnitudes, RHNE .5 ties, +-equal maxima and
+// a max-position sweep — so a change in which lane carries the broadcast shows
+// up in the bytes, not just in NMSE.
+//
+//   GAUDI_QUANT_K         K (default 1024; a multiple of 32; 288 exercises the
+//                         short last item)
+//   GAUDI_QUANT_N         columns (default 1)
+//   GAUDI_QUANT_BASE_DIR  dir holding quantize_q8_1s_gaudi2.o (the parent kernel)
+//   GAUDI_QUANT_NEW_DIR   dir holding quantize_q8_1s_gaudi2.o (the new kernel)
+// Both dirs also need tpc_func_lut32.bin: the kernel's v_reciprocal_f32 lowers
+// to lookup_1c/2c, so the launch must stage the function LUTs.
+int rung_quant_probe() {
+    const uint32_t k        = gemv_env_u32("GAUDI_QUANT_K", 1024);
+    const uint32_t n        = gemv_env_u32("GAUDI_QUANT_N", 1);
+    const char *   base_dir = getenv("GAUDI_QUANT_BASE_DIR");
+    const char *   new_dir  = getenv("GAUDI_QUANT_NEW_DIR");
+    if (k == 0 || n == 0 || k % 32 != 0 || base_dir == nullptr || new_dir == nullptr) {
+        printf("[QUANT PROBE FAIL] need K%%32==0, N>0, GAUDI_QUANT_BASE_DIR, GAUDI_QUANT_NEW_DIR\n");
+        return 1;
+    }
+    const uint32_t nb       = k / 32;
+    const uint64_t x_bytes  = (uint64_t) k * n * 4;
+    const uint64_t xq_bytes = (uint64_t) k * n;
+    const uint64_t xd_bytes = (uint64_t) nb * n * 4;
+    const uint64_t xs_bytes = xd_bytes;
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[QUANT PROBE FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[QUANT PROBE FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    uint64_t x_va = 0, xq_va = 0, xd_va = 0, xs_va = 0;
+    {
+        const uint64_t sizes[4] = { x_bytes, xq_bytes, xd_bytes, xs_bytes };
+        uint64_t *     vas[4]   = { &x_va, &xq_va, &xd_va, &xs_va };
+        for (int i = 0; i < 4; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[QUANT PROBE FAIL] DRAM alloc %d\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+
+    // fixture: element (kk,c) is at c*K + kk (dim0 = K is the contiguous axis)
+    std::vector<float> x((size_t) k * n);
+    uint32_t           rng = 0x12345678u;
+    for (auto & v : x) {
+        rng = rng * 1664525u + 1013904223u;
+        v   = ((float) (int32_t) (rng >> 9) - (float) (1 << 22)) / (float) (1 << 18);
+    }
+    for (uint32_t c = 0; c < n; c++) {
+        for (uint32_t b = 0; b < nb; b++) {
+            float * blk = &x[(size_t) c * k + (size_t) b * 32];
+            switch (b % 8) {
+                case 0:  // amax 0 -> d 0, q 0
+                    for (int i = 0; i < 32; i++) blk[i] = 0.0f;
+                    break;
+                case 1:  // huge amax against a tiny floor
+                    for (int i = 0; i < 32; i++) blk[i] = 1e-30f;
+                    blk[7] = 1e30f;
+                    break;
+                case 2:  // x/63 = exactly .5 (RHNE tie)
+                    for (int i = 0; i < 32; i++) blk[i] = 31.5f;
+                    break;
+                case 3:  // denormals
+                    for (int i = 0; i < 32; i++) blk[i] = 1e-40f;
+                    blk[19] = -1e-38f;
+                    break;
+                case 4:  // +- equal magnitudes in |x|
+                    for (int i = 0; i < 32; i++) blk[i] = (i % 2) ? 7.0f : -7.0f;
+                    break;
+                case 5:  // max position sweep, low half
+                    for (int i = 0; i < 32; i++) blk[i] = 1.0f;
+                    blk[(b * 7) % 32] = 100.0f;
+                    break;
+                case 6:  // max position sweep, high half, negative
+                    for (int i = 0; i < 32; i++) blk[i] = 2.0f;
+                    blk[16 + (b % 16)] = -50.0f;
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    if (!s.copy_h2d_direct(x_va, x.data(), x_bytes)) {
+        printf("[QUANT PROBE FAIL] staging x\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    auto fnv = [](const void * p, size_t len) {
+        const uint8_t * b = (const uint8_t *) p;
+        uint64_t        h = 1469598103934665603ull;
+        for (size_t i = 0; i < len; i++) {
+            h ^= b[i];
+            h *= 1099511628211ull;
+        }
+        return h;
+    };
+
+    std::vector<int8_t> q0(xq_bytes), q1(xq_bytes);
+    std::vector<float>  d0((size_t) nb * n), d1((size_t) nb * n);
+    std::vector<float>  s0((size_t) nb * n), s1((size_t) nb * n);
+
+    auto run = [&](const char * dir, std::vector<int8_t> & q, std::vector<float> & d,
+                   std::vector<float> & sm) -> bool {
+        setenv("GGML_GAUDI_KERNEL_PATH", dir, 1);
+        launcher * l = create_hlthunk_launcher(fd);
+        if (l == nullptr) {
+            printf("[QUANT PROBE FAIL] launcher for %s\n", dir);
+            return false;
+        }
+        gaudi_launch_desc dsc = {};
+        dsc.kernel_name    = "ggml_quantize_q8_1s";
+        dsc.index_space[0] = (nb + 7) / 8;
+        dsc.index_space[1] = n;
+        dsc.tensors[0]     = { x_va, { k, n, 0, 0, 0 }, 4, {} };
+        dsc.tensors[1]     = { xq_va, { k, n, 0, 0, 0 }, 1, {} };
+        dsc.tensors[2]     = { xd_va, { nb, n, 0, 0, 0 }, 4, {} };
+        dsc.tensors[3]     = { xs_va, { nb, n, 0, 0, 0 }, 4, {} };
+        dsc.n_inputs       = 1;
+        dsc.n_outputs      = 3;
+        const bool ok = l->launch(dsc) == 0 && s.copy_d2h_direct(q.data(), xq_va, xq_bytes) &&
+                        s.copy_d2h_direct(d.data(), xd_va, xd_bytes) &&
+                        s.copy_d2h_direct(sm.data(), xs_va, xs_bytes);
+        delete l;
+        return ok;
+    };
+
+    if (!run(base_dir, q0, d0, s0)) {
+        printf("[QUANT PROBE FAIL] parent launch (%s)\n", base_dir);
+        hlthunk_close(fd);
+        return 1;
+    }
+    if (!run(new_dir, q1, d1, s1)) {
+        printf("[QUANT PROBE FAIL] new launch (%s)\n", new_dir);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    size_t bad_q = 0, bad_d = 0, bad_s = 0, first = (size_t) -1;
+    for (size_t i = 0; i < (size_t) xq_bytes; i++) {
+        if (q0[i] != q1[i]) {
+            bad_q++;
+            if (first == (size_t) -1) {
+                first = i;
+            }
+        }
+    }
+    for (size_t i = 0; i < (size_t) nb * n; i++) {
+        if (memcmp(&d0[i], &d1[i], 4) != 0) bad_d++;
+        if (memcmp(&s0[i], &s1[i], 4) != 0) bad_s++;
+    }
+    printf("[QUANT PROBE] K=%u N=%u nb=%u items=%u: x_q %llu/%llu differ, x_d %llu/%llu, x_s %llu/%llu\n", k, n,
+           nb, (nb + 7) / 8, (unsigned long long) bad_q, (unsigned long long) xq_bytes,
+           (unsigned long long) bad_d, (unsigned long long) nb * n, (unsigned long long) bad_s,
+           (unsigned long long) nb * n);
+    printf("[QUANT PROBE] hashes parent q=%016llx d=%016llx s=%016llx | new q=%016llx d=%016llx s=%016llx\n",
+           (unsigned long long) fnv(q0.data(), xq_bytes), (unsigned long long) fnv(d0.data(), d0.size() * 4),
+           (unsigned long long) fnv(s0.data(), s0.size() * 4), (unsigned long long) fnv(q1.data(), xq_bytes),
+           (unsigned long long) fnv(d1.data(), d1.size() * 4), (unsigned long long) fnv(s1.data(), s1.size() * 4));
+    if (first != (size_t) -1) {
+        printf("[QUANT PROBE] first x_q diff at %llu: parent %d new %d\n", (unsigned long long) first,
+               (int) q0[first], (int) q1[first]);
+    }
+    hlthunk_close(fd);
+    const bool pass = bad_q == 0 && bad_d == 0 && bad_s == 0;
+    printf("[QUANT PROBE %s]\n", pass ? "PASS — planes byte-identical" : "FAIL — planes differ");
+    return pass ? 0 : 1;
+}
+
 // ⓜ fattn_kv — how long a KV axis can the decode FA kernel survive?
 //
 // The 2026-10-30 perf-suite fault (h11 item 0) is `DCORE0_TPC0_AXI_ERR_RSP:
@@ -8069,6 +8256,8 @@ int main(int argc, char ** argv) {
         rc = rung_q8_perf();
     } else if (rung == "q8_ab") {
         rc = rung_q8_ab();
+    } else if (rung == "quant_probe") {
+        rc = rung_quant_probe();
     } else if (rung == "fattn_kv") {
         rc = rung_fattn_kv();
     } else if (rung == "gdn_probe") {
