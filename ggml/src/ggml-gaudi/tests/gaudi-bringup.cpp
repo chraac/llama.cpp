@@ -3455,6 +3455,320 @@ int rung_fattn_kv() {
     return ok ? 0 : 1;
 }
 
+// ⓝ gdn_probe — GATED_DELTA_NET against a double-precision CPU recurrence.
+//
+// The op ships behind GGML_GAUDI_CLAIM_DELTA, was measured negative on perf
+// (h21) and only found broken on text in h40. Neither oracle covers it:
+// test-backend-ops' case graph carries L2_NORM (not implemented here, so the
+// whole case is "not supported"), and the block's in-run check compares two
+// device kernels, which says "they differ", never "which one is wrong".
+//
+// This rung owns its fixture, its descriptor and its reference. The descriptor
+// is built exactly as gaudi-ops.cpp's GDN case builds it -- including the
+// trailing-dim zeroing that `gaudi_tensor_view` applies, i.e. a one-token
+// launch declares dims[2] == 0, not 1. That is the convention under test:
+// `get_dim_size` reads the field literally (the FA dispatch has to restore
+// extent-1 dims, flash_attn checks `> 0`), so a kernel that reads the token
+// count from dim 2 must treat 0 as one.
+//
+// Output planes are seeded with a sentinel first: the rung's first question is
+// "did the kernel write anything at all", which a value-only NMSE hides.
+//
+//   GAUDI_GDN_SV     head/state dim (64 or 128; default 128)
+//   GAUDI_GDN_HV     v heads (default 32)
+//   GAUDI_GDN_HQ     q heads (default = HV; may differ, h % 4 repeat contract)
+//   GAUDI_GDN_HK     k heads (default = HQ)
+//   GAUDI_GDN_NT     tokens per launch (default 1)
+//   GAUDI_GDN_STEPS  consecutive launches, each state written by the previous
+//                    launch is the next launch's s_in (default 1)
+//   GAUDI_GDN_PAD    extra f32 elements per q/k/v row -- the padded row stride
+//                    the conv output views carry in the model (default 0)
+int rung_gdn() {
+    const uint32_t sv    = gemv_env_u32("GAUDI_GDN_SV", 128);
+    const uint32_t hv    = gemv_env_u32("GAUDI_GDN_HV", 32);
+    const uint32_t hq    = gemv_env_u32("GAUDI_GDN_HQ", hv);
+    const uint32_t hk    = gemv_env_u32("GAUDI_GDN_HK", hq);
+    const uint32_t nt    = gemv_env_u32("GAUDI_GDN_NT", 1);
+    const uint32_t steps = gemv_env_u32("GAUDI_GDN_STEPS", 1);
+    const uint32_t pad   = gemv_env_u32("GAUDI_GDN_PAD", 0);
+    if ((sv != 64 && sv != 128) || hv == 0 || hq == 0 || hk == 0 || hv % hq != 0 || hv % hk != 0 ||
+        nt == 0 || nt > 4096 || steps == 0 || steps > 64) {
+        printf("[GDN FAIL] bad shape sv=%u hv=%u hq=%u hk=%u nt=%u steps=%u\n", sv, hv, hq, hk, nt, steps);
+        return 1;
+    }
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[GDN FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[GDN FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // row stride in elements; the model's q/k/v are views of the conv output
+    // with a padded row stride, so the fixture can carry the same gap
+    const uint32_t rstride = sv + pad;
+
+    const uint64_t q_bytes = (uint64_t) rstride * hq * nt * 4;
+    const uint64_t k_bytes = (uint64_t) rstride * hk * nt * 4;
+    const uint64_t v_bytes = (uint64_t) rstride * hv * nt * 4;
+    const uint64_t g_bytes = (uint64_t) hv * nt * 4;  // g and beta
+    const uint64_t st_bytes = (uint64_t) sv * sv * hv * 4;
+    const uint64_t o_bytes  = (uint64_t) sv * hv * nt * 4;  // attn
+    uint64_t q_va = 0, k_va = 0, v_va = 0, g_va = 0, b_va = 0;
+    uint64_t s_in_va = 0, s_out_va = 0, s_tmp_va = 0, a_va = 0;
+    {
+        const uint64_t sizes[9] = { q_bytes, k_bytes, v_bytes, g_bytes, g_bytes, st_bytes, st_bytes, st_bytes, o_bytes };
+        uint64_t *     vas[9]   = { &q_va, &k_va, &v_va, &g_va, &b_va, &s_in_va, &s_out_va, &s_tmp_va, &a_va };
+        for (int i = 0; i < 9; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[GDN FAIL] DRAM alloc %d (%llu B)\n", i, (unsigned long long) sizes[i]);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+
+    // Fixture values in the range the upstream op test uses (g in [-20,-1e-4]
+    // keeps the decay well-conditioned; beta in (0,1); v shifted positive).
+    std::vector<float> q((size_t) rstride * hq * nt), k((size_t) rstride * hk * nt),
+        v((size_t) rstride * hv * nt), g((size_t) hv * nt), b((size_t) hv * nt);
+    std::vector<float> s0((size_t) sv * sv * hv);
+    uint32_t           seed = 0x47444e31u;  // "GDN1"
+    auto               rnd  = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (float) ((seed >> 8) & 0xffff) / 32768.0f - 1.0f;
+    };
+    auto rowpos = [rstride](uint32_t i, uint32_t h, uint32_t t, uint32_t heads) {
+        return (size_t) i + (size_t) rstride * h + (size_t) rstride * heads * t;
+    };
+    for (uint32_t t = 0; t < nt; t++) {
+        for (uint32_t h = 0; h < hq; h++) {
+            for (uint32_t i = 0; i < sv; i++) {
+                q[rowpos(i, h, t, hq)] = rnd();
+            }
+        }
+        for (uint32_t h = 0; h < hk; h++) {
+            for (uint32_t i = 0; i < sv; i++) {
+                k[rowpos(i, h, t, hk)] = rnd();
+            }
+        }
+        for (uint32_t h = 0; h < hv; h++) {
+            for (uint32_t i = 0; i < sv; i++) {
+                v[rowpos(i, h, t, hv)] = rnd() * 2.0f + 1.0f;
+            }
+            g[(size_t) h + (size_t) hv * t] = -20.0f + 19.9999f * (0.5f + 0.5f * rnd());
+            b[(size_t) h + (size_t) hv * t] = 0.5f + 0.5f * rnd();
+        }
+    }
+    for (size_t i = 0; i < s0.size(); i++) {
+        s0[i] = rnd();
+    }
+
+    const float sentinel_attn  = -12345.0f;
+    const float sentinel_state = -7777.0f;
+    std::vector<float> attn((size_t) sv * hv * nt, sentinel_attn);
+    std::vector<float> out((size_t) sv * sv * hv, sentinel_state);
+
+    // the sentinel must be ON the device: seeding only the host vector made
+    // the first sweep report uninitialised DRAM (1e38 / NaN) as if it were
+    // kernel output, and the "unwritten" counters always read 0
+    if (!s.copy_h2d_direct(q_va, q.data(), q_bytes) || !s.copy_h2d_direct(k_va, k.data(), k_bytes) ||
+        !s.copy_h2d_direct(v_va, v.data(), v_bytes) || !s.copy_h2d_direct(g_va, g.data(), g_bytes) ||
+        !s.copy_h2d_direct(b_va, b.data(), g_bytes) || !s.copy_h2d_direct(s_in_va, s0.data(), st_bytes) ||
+        !s.copy_h2d_direct(a_va, attn.data(), o_bytes) ||
+        !s.copy_h2d_direct(s_out_va, out.data(), st_bytes) ||
+        !s.copy_h2d_direct(s_tmp_va, out.data(), st_bytes)) {
+        printf("[GDN FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[GDN FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // the dispatch's descriptor helper, verbatim: trailing extent-1 dims are 0
+    auto strided = [](uint64_t va, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t s1, uint32_t s2) {
+        ggml::gaudi::gaudi_tensor_view view = {};
+        view.device_addr                   = va;
+        view.element_size                  = 4;
+        view.dims[0]                       = d0;
+        view.dims[1]                       = d1;
+        view.dims[2]                       = d2 > 1 ? d2 : 0;
+        view.strides[0]                    = 1;
+        view.strides[1]                    = s1;
+        view.strides[2]                    = s2;
+        return view;
+    };
+    auto state_view = [](uint64_t va, uint32_t sv, uint32_t hv) {
+        ggml::gaudi::gaudi_tensor_view view = {};
+        view.device_addr                   = va;
+        view.element_size                  = 4;
+        view.dims[0]                       = sv;
+        view.dims[1]                       = sv;
+        view.dims[2]                       = hv;
+        return view;  // FCD strides: i + sv*j + sv*sv*h
+    };
+
+    // reference: M[h][j][i] = s[i + sv*j + sv*sv*h], double precision
+    std::vector<double> M((size_t) sv * sv * hv);
+    for (uint32_t h = 0; h < hv; h++) {
+        for (uint32_t j = 0; j < sv; j++) {
+            for (uint32_t i = 0; i < sv; i++) {
+                M[((size_t) h * sv + j) * sv + i] = (double) s0[(size_t) i + (size_t) sv * j + (size_t) sv * sv * h];
+            }
+        }
+    }
+    std::vector<double> attn_ref((size_t) sv * hv * nt);
+
+    // run one launch with s_in -> s_out, then read both outputs back
+    auto one_step = [&](uint64_t in_va, uint64_t out_va, uint32_t t0) -> bool {
+        ggml::gaudi::gaudi_launch_desc d = {};
+        d.kernel_name    = "ggml_gated_delta_net_f32";
+        d.index_space[0] = hv * 8;
+        d.tensors[0]     = strided(q_va, sv, hq, nt, rstride, rstride * hq);
+        d.tensors[1]     = strided(k_va, sv, hk, nt, rstride, rstride * hk);
+        d.tensors[2]     = strided(v_va, sv, hv, nt, rstride, rstride * hv);
+        d.tensors[3]     = strided(g_va, 1, hv, nt, 1, hv);
+        d.tensors[4]     = strided(b_va, 1, hv, nt, 1, hv);
+        d.tensors[5]     = state_view(in_va, sv, hv);
+        d.tensors[6]     = strided(a_va, sv, hv, nt, 0, 0);
+        d.tensors[7]     = state_view(out_va, sv, hv);
+        d.n_inputs       = 6;
+        d.n_outputs      = 2;
+        const int rc     = l->launch(d);
+        if (rc != 0) {
+            printf("[GDN FAIL] launch step (t0=%u) rc=%d\n", t0, rc);
+            return false;
+        }
+        return true;
+    };
+
+    // the token chain: launch k consumes the state launch k-1 wrote. With
+    // GAUDI_GDN_STEPS > 1 this is the cross-launch carrier, which the device
+    // text path exercises once per decode token (state -> CPY -> next read).
+    bool   ok_all = true;
+    double nmse_attn_all = 0.0, nmse_state_all = 0.0;
+    uint64_t unwritten_attn = 0, unwritten_state = 0;
+    const auto t_start = std::chrono::steady_clock::now();
+    for (uint32_t st = 0; st < steps; st++) {
+        const uint64_t in_va  = (st == 0) ? s_in_va : (st % 2 == 1 ? s_out_va : s_tmp_va);
+        const uint64_t out_va = (st == 0) ? s_out_va : (st % 2 == 1 ? s_tmp_va : s_out_va);
+        if (!one_step(in_va, out_va, st * nt)) {
+            ok_all = false;
+            break;
+        }
+        if (!s.copy_d2h_direct(attn.data(), a_va, o_bytes) || !s.copy_d2h_direct(out.data(), out_va, st_bytes)) {
+            printf("[GDN FAIL] readback step %u\n", st);
+            ok_all = false;
+            break;
+        }
+
+        for (uint32_t t = 0; t < nt; t++) {
+            for (uint32_t h = 0; h < hv; h++) {
+                const uint32_t qh = h % hq;
+                const uint32_t kh = h % hk;
+                const double   eg  = std::exp((double) g[(size_t) h + (size_t) hv * t]);
+                const double   bet = (double) b[(size_t) h + (size_t) hv * t];
+                double *       Mh  = &M[(size_t) h * sv * sv];
+                for (uint32_t j = 0; j < sv; j++) {
+                    for (uint32_t i = 0; i < sv; i++) {
+                        Mh[(size_t) j * sv + i] *= eg;
+                    }
+                }
+                double kq = 0.0;
+                for (uint32_t i = 0; i < sv; i++) {
+                    kq += (double) k[rowpos(i, kh, t, hk)] * (double) q[rowpos(i, qh, t, hq)];
+                }
+                for (uint32_t j = 0; j < sv; j++) {
+                    double mka = 0.0, mqa = 0.0;
+                    for (uint32_t i = 0; i < sv; i++) {
+                        mka += Mh[(size_t) j * sv + i] * (double) k[rowpos(i, kh, t, hk)];
+                        mqa += Mh[(size_t) j * sv + i] * (double) q[rowpos(i, qh, t, hq)];
+                    }
+                    const double vj = (double) v[rowpos(j, h, t, hv)];
+                    const double dj = (vj - mka) * bet;
+                    for (uint32_t i = 0; i < sv; i++) {
+                        Mh[(size_t) j * sv + i] += dj * (double) k[rowpos(i, kh, t, hk)];
+                    }
+                    attn_ref[(size_t) j + (size_t) sv * h + (size_t) sv * hv * t] =
+                        (mqa + dj * kq) / std::sqrt((double) sv);
+                }
+            }
+        }
+
+        double  sqe = 0.0, sqr = 0.0, maxa = 0.0, sqes = 0.0, sqrs = 0.0, maxs = 0.0;
+        uint32_t bad_rows = 0;
+        for (uint32_t t = 0; t < nt; t++) {
+            for (uint32_t h = 0; h < hv; h++) {
+                for (uint32_t j = 0; j < sv; j++) {
+                    const size_t oi = (size_t) j + (size_t) sv * h + (size_t) sv * hv * t;
+                    const double ref = attn_ref[oi];
+                    const double got = (double) attn[oi];
+                    sqe += (got - ref) * (got - ref);
+                    sqr += ref * ref;
+                    maxa = std::max(maxa, std::fabs(got - ref));
+                    bool row_bad = false;
+                    for (uint32_t i = 0; i < sv; i++) {
+                        const double rs = M[((size_t) h * sv + j) * sv + i];
+                        const double gs = (double) out[(size_t) i + (size_t) sv * j + (size_t) sv * sv * h];
+                        sqes += (gs - rs) * (gs - rs);
+                        sqrs += rs * rs;
+                        maxs = std::max(maxs, std::fabs(gs - rs));
+                        if (std::fabs(gs - rs) > 1e-3) {
+                            row_bad = true;
+                        }
+                    }
+                    bad_rows += row_bad ? 1 : 0;
+                }
+            }
+        }
+        unwritten_attn  = 0;
+        unwritten_state = 0;
+        for (size_t i = 0; i < attn.size(); i++) {
+            unwritten_attn += attn[i] == sentinel_attn ? 1 : 0;
+        }
+        for (size_t i = 0; i < out.size(); i++) {
+            unwritten_state += out[i] == sentinel_state ? 1 : 0;
+        }
+        const double na = sqr > 0.0 ? sqe / sqr : 0.0;
+        const double ns = sqrs > 0.0 ? sqes / sqrs : 0.0;
+        nmse_attn_all  = na;
+        nmse_state_all = ns;
+        printf("[GDN] sv=%u hv=%u hq=%u hk=%u nt=%u pad=%u step %u/%u: attn NMSE %.3e max %.3e, "
+               "state NMSE %.3e max %.3e, bad rows %u/%u, unwritten attn %llu/%llu state %llu/%llu\n",
+               sv, hv, hq, hk, nt, pad, st + 1, steps, na, maxa, ns, maxs, bad_rows, sv * hv * nt,
+               (unsigned long long) unwritten_attn, (unsigned long long) attn.size(),
+               (unsigned long long) unwritten_state, (unsigned long long) out.size());
+        if (!(na < 5e-4 && ns < 5e-4)) {
+            ok_all = false;
+        }
+    }
+    const auto   t_end = std::chrono::steady_clock::now();
+    const double ms    = std::chrono::duration<double, std::milli>(t_end - t_start).count() / (double) steps;
+    printf("[GDN] %.3f ms/launch (one CS per launch, nt=%u)\n", ms, nt);
+    (void) nmse_attn_all;
+    (void) nmse_state_all;
+
+    delete l;
+    hlthunk_close(fd);
+    printf("[GDN %s]\n", ok_all ? "PASS" : "FAIL");
+    return ok_all ? 0 : 1;
+}
+
 int rung_q8_perf() {
     const uint32_t k    = gemv_env_u32("GAUDI_Q8_K", 14336);
     const uint32_t n    = gemv_env_u32("GAUDI_Q8_N", 4096);
@@ -6619,7 +6933,7 @@ int rung_host_map() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -6698,6 +7012,8 @@ int main(int argc, char ** argv) {
         rc = rung_q8_ab();
     } else if (rung == "fattn_kv") {
         rc = rung_fattn_kv();
+    } else if (rung == "gdn_probe") {
+        rc = rung_gdn();
     } else if (rung == "pad_probe") {
         rc = rung_pad_probe();
     } else if (rung == "s4_probe") {
