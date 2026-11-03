@@ -1424,9 +1424,14 @@ struct ggml_backend_gaudi_device_impl {
         // Views with a padded row stride (the conv-state update, dim0 = 3) stay
         // on the CPU: 120 KB per layer, six orders below the state plane.
         //
-        // Opt-in (GGML_GAUDI_CLAIM_DELTA=1) on measurement: see the GDN note.
+        // h41: OFF by default even inside the delta claim set. With the GDN
+        // kernel fixed, the claimed CPY measures *worse* (pp16 37.40 / tg8
+        // 6.43 vs 37.13 / 6.06 with it on the CPU) and it is the one
+        // nondeterministic piece: two identical claim runs give different text,
+        // while the same runs with CPY on the CPU are byte-identical to the CPU
+        // tower. Opt in with GGML_GAUDI_CLAIM_DELTA_CPY=1.
         if (op->op == GGML_OP_CPY) {
-            if (!env_on("GGML_GAUDI_CLAIM_DELTA")) {
+            if (!env_on("GGML_GAUDI_CLAIM_DELTA") || !env_on("GGML_GAUDI_CLAIM_DELTA_CPY")) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];
