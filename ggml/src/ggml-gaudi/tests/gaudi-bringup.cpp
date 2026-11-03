@@ -7390,8 +7390,607 @@ int rung_host_map() {
     return 0;
 }
 
+// mme_hello_mul — M6 item 0: one MME descriptor + command pair on
+// DCORE0_MME_0_0 (qid 16), with the engine ARC FW absent.
+//
+// Question (h48): M7 proved the *queue* (a NOP CB on qid 16 retires status 0).
+// This rung asks whether the *engine* executes a descriptor + command pair and
+// produces the right numbers.
+//
+// Placement — pinned from source, not guessed:
+//   * MME_CTRL_LO block base 0x1000007FFC0CB000 (gaudi2_blocks.h,
+//     mmDCORE0_MME_CTRL_LO_BASE). The QMAN engine-cfg window addresses the
+//     block by the low 16 bits of that absolute address — the same convention
+//     gaudi-tpc-desc.h documents for the TPC (0xB000 + offsetof(block_tpc, f)),
+//     and the one the vendor's own G2 client applies to the MME:
+//     addTclSeq((cmd.reg_offset + getMmeCtrlBase()) & 0xFFFF, ...)
+//     (mme_verification/common/mme_user.cpp:684; getMmeCtrlBase() is
+//     mmDCORE0_MME_CTRL_LO_BASE in gaudi2_mme_user.cpp).
+//   * MmeDescWrapper = { uint32 status; MmeCmd cmd; Desc desc; } (specs/gaudi2/
+//     mme.h) → status +0x000 (0xB000), command +0x004 (0xB004), descriptor
+//     +0x008 (0xB008). The plan's "+0x300 command / 656 B descriptor" is the
+//     G3 placement; G2 is 728 B (0x2D8) with the command at +0x004.
+//   * The descriptor is Gaudi2::Mme::Desc field for field (same header,
+//     pack(push,4), so the byte offsets are exact): base addresses 0x000/0x008/
+//     0x010/0x018, brains 0x020, header 0x028, EU routing 0x030, tensor A/B/
+//     Cout at 0x038/0x090/0x0E8 (88 B each), sync object 0x140, aguIn 0x154
+//     (10 x 20 B), spatial 0x21C/0x220, aguOut 0x224 (4 x 20 B), spatial 0x274,
+//     conv 0x278, outer loop 0x284, rate limiter 0x294, wkldID 0x2D4.
+//
+// Shape: the plan's literal 4x4x4 cannot satisfy the AGU port geometry
+// (spatialSizeMinus1A = dimW/aPortsNr - 1 underflows for aPortsNr = 8), so the
+// rung runs the vendor's hard-coded G2 GEMM template (dimK 256 x dimC 256 x
+// dimW 512, mme/src/gaudi2/mme_descriptor_generator.cpp:createHardcodedDesc)
+// and makes the reference hand-checkable instead of the shape tiny:
+//   A = 3.0 everywhere, B = 2.0 everywhere  ⇒  every C[w][k] = sum of 256
+//   products of 3*2 = 1536.0 exactly (fp16/bf16 both hold small integers
+//   exactly, and 1536 < 2048). The 4x4 tile C[0..3][0..3] is printed against
+//   that number and the whole Cout buffer is counted against it.
+//
+// Two steps, so a wrong descriptor cannot masquerade as an absent engine:
+//   step 1  a nullDesc command (MmeCmd.nullDesc — "MME will only send syncObject
+//           to signal"): only the sync object is programmed. Does a command
+//           retire at all?
+//   step 2  the real descriptor + a normal command (0x3FF). Does a multiply land?
+// Step 2 runs only if step 1 fired: one diagnostic state per card run.
+//
+// Completion: the descriptor's sync object is a dcore0 SOB (low 32 bits,
+// 0xFC100000 + sob*4); an armed monitor on the same dcore (S9 — qid 16 and the
+// arming qid are both dcore0) writes a payload word the host polls. The monitor
+// is disarmed and the SOB zeroed before anything is unmapped: an armed monitor
+// firing into an unmapped buffer resets the card.
+//
+// Knobs: GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS (per-step SOB budget,
+//        default 200 / 1000), GAUDI_MME_DT (8 = fp16 default, 9 = bf16).
+int rung_mme_hello_mul() {
+    constexpr uint32_t MME_CTRL   = 0xB000u;  // mmDCORE0_MME_CTRL_LO_BASE & 0xFFFF
+    constexpr uint32_t MME_CMD    = MME_CTRL + 0x004u;
+    constexpr uint32_t MME_DESC   = MME_CTRL + 0x008u;
+    constexpr uint32_t DIM_K      = 256u;  // output rows (dense)
+    constexpr uint32_t DIM_C      = 256u;  // contraction depth
+    constexpr uint32_t DIM_W      = 512u;  // output columns (spatial)
+    constexpr uint32_t DESC_DW    = 182u;  // 728 B
+    constexpr uint32_t CMD_NORMAL = 0x3FFu;    // aguIn|eu|ap|aguOut|copyAndInc
+    constexpr uint32_t CMD_NULL   = 0x83FFu;   // + nullDesc (bit 15)
+    constexpr uint32_t FIRE_MAGIC = 0x4D4D4531u;  // "MME1"
+    constexpr size_t   A_BYTES    = 1u << 20;  // 4x the template's A (512x256 f16)
+    constexpr size_t   B_BYTES    = 1u << 20;  // 8x the template's B (256x256 f16)
+    constexpr size_t   C_BYTES    = 1u << 19;  // 2x the template's Cout
+
+    printf("[MME MARK] start\n");
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    hlthunk_session s;
+    if (fd < 0 || !s.attach(fd)) {
+        printf("[MME FAIL] no session (fd %d)\n", fd);
+        if (fd >= 0) {
+            hlthunk_close(fd);
+        }
+        return 1;
+    }
+
+    hlthunk_hw_ip_info hw{};
+    if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
+        printf("[MME FAIL] hw_ip / no user SRAM\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint32_t qid   = g_qid_override ? g_qid_override : 16u;  // DCORE0_MME_0_0
+    const uint32_t dcore = gaudi2_qid_dcore(qid);
+    printf("[MME INFO] qid %u dcore %u; MME_CTRL_LO low16 0x%x -> status 0x%x cmd 0x%x "
+           "desc 0x%x; descriptor %u B\n",
+           qid, dcore, MME_CTRL, MME_CTRL, MME_CMD, MME_DESC, DESC_DW * 4);
+    if (dcore > 3) {
+        printf("[MME FAIL] qid %u is not an engine queue\n", qid);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // ---- descriptor builders -------------------------------------------------
+    // 88 B tensor record (Gaudi2::Mme::MmeTensorDesc)
+    struct mme_tensor {
+        uint32_t valid[5];
+        int32_t  loop[5];
+        int32_t  roi[4];
+        uint32_t spatial[4];
+        int32_t  start[4];
+    };
+    static_assert(sizeof(mme_tensor) == 88, "Gaudi2::Mme::MmeTensorDesc is 88 B");
+
+    // the vendor's G2 sync-object word for a single-MME signal: signalMask0 =
+    // outer_loop (0x3F) + signalEn0, signalMask1 = outer_loop, color 1 off,
+    // masterWaitForSlaveFence + slaveSendFence2Master. so0Val/so1Val =
+    // 0x80000001 (soValue 1, soOp = increment) — mme_code_generation.cpp
+    // asserts these are the only supported values, and a 0 message cannot be
+    // observed by any monitor (0 is the post-reset value). The descriptor runs
+    // once, so the SOB makes a single 0 -> 1 transition; the monitor is armed
+    // for >= 1 (not ==) so it cannot miss that edge, and the SOB is zeroed
+    // again before step 2 and at teardown, so nothing can wrap.
+    auto put_sync = [](uint32_t * d, uint32_t sob_addr, bool null_desc) {
+        d[0x140 / 4 + 0] = null_desc ? 0x40u : 0x1BF7Fu;
+        d[0x140 / 4 + 1] = sob_addr;  // lower 32 bits of the SOB address
+        d[0x140 / 4 + 2] = 0x80000001u;
+        d[0x140 / 4 + 3] = 0;
+        d[0x140 / 4 + 4] = 0x80000001u;
+    };
+
+    auto build_null_desc = [&](uint32_t * d, uint32_t sob_addr) {
+        memset(d, 0, DESC_DW * 4);
+        // the vendor's nullDesc shape: dw[0] zeroed, then signalEn0 set
+        put_sync(d, sob_addr, /*null_desc*/ true);
+    };
+
+    auto build_mul_desc = [&](uint32_t * d, uint64_t a_va, uint64_t b_va, uint64_t c_va,
+                              uint32_t sob_addr, uint32_t dtype) {
+        memset(d, 0, DESC_DW * 4);
+        const auto put64 = [&](uint32_t off, uint64_t v) {
+            d[off / 4]     = (uint32_t) (v & 0xFFFFFFFFu);
+            d[off / 4 + 1] = (uint32_t) (v >> 32);
+        };
+        put64(0x000, c_va);  // baseAddrCOut1 (storeEn1 = 0, unused)
+        put64(0x008, c_va);  // baseAddrCOut0
+        put64(0x010, a_va);  // baseAddrA
+        put64(0x018, b_va);  // baseAddrB
+
+        // brains 0x020: aguA/aguB loopMask 0, aguOut0/1 = conv_loop_2, all
+        // master+slave enabled; 0x024: eu/ap enabled, shuffleA = 2 ports
+        d[0x020 / 4] = 0xC7C7C0C0u;
+        d[0x024 / 4] = 0x0002C7C0u;
+
+        // header 0x028: transA, advanceA, advanceC, aguReadsA = SB0|SB4,
+        // aguReadsB = SB2|SB3, doubleAccums, storeEn0, dtype in/out (bits 24-31);
+        // 0x02C: swapBaseAndOffset A/Out, partialHeight A = tetris (16),
+        // B = conv_loop_3 (8)
+        d[0x028 / 4] = (dtype << 24) | (dtype << 28) | 0x006C8815u;
+        d[0x02C / 4] = 0x08100005u;
+
+        // EU routing 0x030 master / 0x034 slave (SB0/2/3/4 + in0/in1, sb2/3 out)
+        d[0x030 / 4] = 0x6F8D807Du;
+        d[0x034 / 4] = 0x6B0FC07Du;
+
+        mme_tensor ta{};
+        ta.valid[0] = DIM_C;
+        ta.valid[1] = DIM_W * DIM_C;
+        for (int i = 2; i < 5; i++) {
+            ta.valid[i] = ta.valid[i - 1];
+        }
+        ta.loop[0]    = 0;
+        ta.loop[1]    = (int32_t) DIM_C;
+        ta.loop[2]    = (int32_t) (DIM_C * DIM_W);
+        ta.loop[3]    = ta.loop[2];
+        ta.loop[4]    = 0;
+        ta.roi[0]     = (int32_t) ta.valid[0];
+        ta.roi[1]     = (int32_t) ta.valid[1];
+        ta.roi[2]     = ta.roi[1];
+        ta.roi[3]     = ta.roi[2];
+        ta.spatial[0] = 8 * DIM_C;  // aPortsNr * dimC
+        ta.spatial[1] = DIM_C * DIM_W;
+        ta.spatial[2] = ta.spatial[1];
+        ta.spatial[3] = ta.spatial[1];
+        memcpy(&d[0x038 / 4], &ta, sizeof(ta));
+
+        mme_tensor tb{};
+        tb.valid[0] = DIM_K;
+        tb.valid[1] = DIM_C * DIM_K;
+        for (int i = 2; i < 5; i++) {
+            tb.valid[i] = tb.valid[i - 1];
+        }
+        tb.loop[0]    = (int32_t) DIM_K;
+        tb.loop[1]    = 0;
+        tb.loop[2]    = (int32_t) (DIM_C * DIM_K);
+        tb.loop[3]    = tb.loop[2];
+        tb.loop[4]    = tb.loop[2];
+        tb.roi[0]     = (int32_t) DIM_K;
+        tb.roi[1]     = (int32_t) (DIM_C * DIM_K);
+        tb.roi[2]     = 1;
+        tb.roi[3]     = 1;
+        tb.spatial[0] = DIM_K;
+        tb.spatial[1] = 1;
+        tb.spatial[2] = 1;
+        tb.spatial[3] = 1;
+        memcpy(&d[0x090 / 4], &tb, sizeof(tb));
+
+        mme_tensor tc{};
+        tc.valid[0] = DIM_K;
+        tc.valid[1] = DIM_W * DIM_K;
+        for (int i = 2; i < 5; i++) {
+            tc.valid[i] = tc.valid[1];
+        }
+        tc.loop[0] = (int32_t) DIM_K;
+        tc.loop[1] = 0;
+        tc.loop[2] = 0;
+        tc.loop[3] = 0;
+        for (int i = 0; i < 4; i++) {
+            tc.roi[i] = (int32_t) tc.valid[i];
+        }
+        tc.spatial[0] = 4 * DIM_K;  // cSpatialPortsNr * dimK
+        tc.spatial[1] = DIM_K * DIM_W;
+        tc.spatial[2] = tc.spatial[1];
+        tc.spatial[3] = tc.spatial[1];
+        memcpy(&d[0x0E8 / 4], &tc, sizeof(tc));
+
+        put_sync(d, sob_addr, /*null_desc*/ false);
+
+        // AGU walk bases: 10 input cores (SB0..SB4 x master/slave), then the 4
+        // output cores; 20 B each (5 int32 roiBaseOffset)
+        const auto agu_in = [](uint32_t sb, uint32_t core) {
+            return 0x154u + (sb * 2u + core) * 20u;
+        };
+        const auto set_agu = [&](uint32_t off, int32_t r0, int32_t r1) {
+            d[off / 4 + 0] = (uint32_t) r0;
+            d[off / 4 + 1] = (uint32_t) r1;
+        };
+        set_agu(agu_in(0, 0), 0, 0);                              // SB0 master: A base
+        set_agu(agu_in(0, 1), 0, 2 * (int32_t) DIM_C);            // SB0 slave
+        set_agu(agu_in(4, 0), 0, 4 * (int32_t) DIM_C);            // SB4 master
+        set_agu(agu_in(4, 1), 0, 6 * (int32_t) DIM_C);            // SB4 slave
+        set_agu(agu_in(2, 0), 0, 0);                              // SB2 master
+        set_agu(agu_in(3, 0), (int32_t) (DIM_K / 4), 0);          // SB3 master
+        set_agu(agu_in(2, 1), (int32_t) (2 * DIM_K / 4), 0);      // SB2 slave
+        set_agu(agu_in(3, 1), (int32_t) (3 * DIM_K / 4), 0);      // SB3 slave
+
+        d[0x21C / 4] = DIM_W / 8 - 1;  // spatialSizeMinus1A (aPortsNr 8)
+        d[0x220 / 4] = DIM_C - 1;      // spatialSizeMinus1B
+
+        const auto agu_out = [](uint32_t wb, uint32_t core) {
+            return 0x224u + (wb * 2u + core) * 20u;
+        };
+        set_agu(agu_out(0, 0), 0, 0);
+        set_agu(agu_out(1, 0), (int32_t) (DIM_K / 2), 0);
+        set_agu(agu_out(0, 1), 0, 2 * (int32_t) DIM_K);
+        set_agu(agu_out(1, 1), (int32_t) (DIM_K / 2), 2 * (int32_t) DIM_K);
+
+        d[0x274 / 4] = DIM_W / 4 - 1;  // spatialSizeMinus1Cout (cSpatialPortsNr 4)
+        d[0x278 / 4] = 0;              // conv.kernelSizeMinus1
+        d[0x27C / 4] = 0x015A0151u;    // associatedDims 0 (1,2,5) / 1 (2,3,5)
+        d[0x280 / 4] = 0x00050163u;    // associatedDims 2 (3,4,5) / 3 (5,0,0)
+        d[0x284 / 4] = 0x0000016Du;    // outerLoop: dims (5,5,5), sizeMinus1 0
+        d[0x288 / 4] = 0;              // numIterationsMinus1
+        d[0x294 / 4] = 0x00040404u;    // rateLimiter aguA/B/aguOut = 4
+    };
+
+    const uint32_t dtype = [&]() {
+        const char * v = getenv("GAUDI_MME_DT");
+        return (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 8u;
+    }();
+    printf("[MME INFO] data type in/out 0x%02x (%s)\n", dtype,
+           dtype == 9u ? "bf16" : (dtype == 8u ? "fp16" : "other"));
+
+    // step 1 needs no addresses: a nullDesc command only signals the sync object
+    uint32_t d_null[DESC_DW];
+    build_null_desc(d_null, (uint32_t) (smsync::sob_addr(dcore, 0) & 0xFFFFFFFFu));
+
+    cb::builder null_cb;
+    null_cb.wreg_bulk(MME_DESC, d_null, DESC_DW, cb::barrier::none);
+    null_cb.wreg32(MME_CMD, CMD_NULL, cb::barrier::eng);
+    null_cb.align_to(64);
+
+    if (on_stub()) {
+        // the stub journals packets but models no MME engine
+        hlthunk_session::cb_buffer scb;
+        bool                       ok = s.alloc_cb(scb, null_cb.bytes().size());
+        if (ok) {
+            memcpy(scb.host, null_cb.bytes().data(), null_cb.bytes().size());
+            s.submit(scb, (uint32_t) null_cb.bytes().size(), qid);
+            s.free_cb(scb);
+            const journal_api j = journal();
+            const uint64_t    n = (j.count != nullptr) ? j.count() : 0;
+            const auto *      e = (j.get != nullptr && n > 0) ? j.get(n - 1) : nullptr;
+            ok = e != nullptr && count_op(e, PACKET_WREG_BULK) >= 1 &&
+                 count_op(e, PACKET_WREG_32) >= 1;
+        }
+        printf("[MME %s] (stub: structure only, CB %zu B, desc @0x%x cmd @0x%x)\n",
+               ok ? "PASS" : "FAIL", null_cb.bytes().size(), MME_DESC, MME_CMD);
+        hlthunk_close(fd);
+        return ok ? 0 : 1;
+    }
+
+    // ---- the SM environment: one SOB + one monitor on qid's dcore ------------
+    smsync::sm_ids & ids_pool = smsync::sm_ids::instance();
+    if (!ids_pool.ensure(fd, dcore, &s.hw_ip())) {
+        printf("[MME FAIL] sm id pools dcore %u\n", dcore);
+        hlthunk_close(fd);
+        return 1;
+    }
+    const smsync::sm_id_range ids    = ids_pool.acquire(dcore, 1);
+    const uint32_t            sob_id = ids.sob;
+    const uint32_t            mon_id = ids.mon;
+    const uint32_t            sob32  = (uint32_t) (smsync::sob_addr(dcore, sob_id) & 0xFFFFFFFFu);
+    printf("[MME INFO] sob %u (0x%08x) mon %u\n", sob_id, sob32, mon_id);
+
+    hlthunk_session::cb_buffer pay_cb;
+    if (!s.alloc_cb(pay_cb, 64)) {
+        printf("[MME FAIL] monitor payload alloc\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    volatile uint32_t * pay_word = (volatile uint32_t *) pay_cb.host;
+    *pay_word = 0;
+
+    // ---- operands: A = 3.0, B = 2.0, Cout = sentinel -------------------------
+    struct dev_buf {
+        uint64_t handle = 0;
+        uint64_t va     = 0;
+        size_t   bytes  = 0;
+    };
+    dev_buf A, B, C;
+    void *  a_host   = nullptr;
+    void *  b_host   = nullptr;
+    void *  c_host   = nullptr;
+    void *  cb_stage = nullptr;
+    bool    wedged   = false;
+
+    auto alloc_dev = [&](dev_buf & b, size_t bytes) -> bool {
+        b.handle = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
+        b.va     = b.handle != 0 ? hlthunk_device_memory_map(fd, b.handle, 0) : 0;
+        b.bytes  = bytes;
+        return b.va != 0;
+    };
+    auto cleanup = [&]() {
+        if (wedged) {
+            // do not unmap anything under a live engine (the h12 page-fault
+            // signature): leak, process exit reclaims
+            printf("[MME WARN] wedged: leaving buffers mapped, no reset can be avoided\n");
+            return;
+        }
+        for (dev_buf * d : { &A, &B, &C }) {
+            if (d->va != 0) {
+                hlthunk_memory_unmap(fd, d->va);
+                d->va = 0;
+            }
+            if (d->handle != 0) {
+                hlthunk_device_memory_free(fd, d->handle);
+                d->handle = 0;
+            }
+        }
+        free(a_host);
+        free(b_host);
+        free(c_host);
+        free(cb_stage);
+        if (pay_cb.host != nullptr) {
+            s.free_cb(pay_cb);
+            pay_cb.host = nullptr;
+        }
+        hlthunk_close(fd);
+    };
+
+    if (posix_memalign(&a_host, 4096, A_BYTES) != 0 ||
+        posix_memalign(&b_host, 4096, B_BYTES) != 0 ||
+        posix_memalign(&c_host, 4096, C_BYTES) != 0 ||
+        posix_memalign(&cb_stage, 4096, 8192) != 0 || a_host == nullptr || b_host == nullptr ||
+        c_host == nullptr || cb_stage == nullptr) {
+        printf("[MME FAIL] host staging alloc\n");
+        cleanup();
+        return 1;
+    }
+    const uint16_t a_half = ggml_fp32_to_fp16(3.0f);
+    const uint16_t b_half = ggml_fp32_to_fp16(2.0f);
+    const uint16_t c_sent = ggml_fp32_to_fp16(-1.0f);
+    for (size_t i = 0; i < A_BYTES / 2; i++) {
+        ((uint16_t *) a_host)[i] = a_half;
+    }
+    for (size_t i = 0; i < B_BYTES / 2; i++) {
+        ((uint16_t *) b_host)[i] = b_half;
+    }
+    for (size_t i = 0; i < C_BYTES / 2; i++) {
+        ((uint16_t *) c_host)[i] = c_sent;
+    }
+
+    if (!alloc_dev(A, A_BYTES) || !alloc_dev(B, B_BYTES) || !alloc_dev(C, C_BYTES)) {
+        printf("[MME FAIL] device malloc A/B/C\n");
+        cleanup();
+        return 1;
+    }
+    printf("[MME INFO] A 0x%llx B 0x%llx C 0x%llx (%zu/%zu/%zu bytes)\n",
+           (unsigned long long) A.va, (unsigned long long) B.va, (unsigned long long) C.va, A.bytes,
+           B.bytes, C.bytes);
+    if (!s.copy_h2d_direct(A.va, a_host, A_BYTES) || !s.copy_h2d_direct(B.va, b_host, B_BYTES) ||
+        !s.copy_h2d_direct(C.va, c_host, C_BYTES)) {
+        printf("[MME FAIL] operand upload\n");
+        cleanup();
+        return 1;
+    }
+    printf("[MME INFO] operands staged (A all %u, B all %u, C sentinel %u)\n", a_half, b_half, c_sent);
+
+    // ---- monitor arm / step runner ------------------------------------------
+    auto submit_wait = [&](cb::builder & b, uint32_t on_qid, const char * tag, uint64_t to_us,
+                           uint32_t * status) -> bool {
+        hlthunk_session::cb_buffer cb;
+        if (!s.alloc_cb(cb, b.bytes().size())) {
+            printf("[MME FAIL] %s alloc\n", tag);
+            return false;
+        }
+        memcpy(cb.host, b.bytes().data(), b.bytes().size());
+        const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), on_qid);
+        const bool     ok  = seq != 0 && s.wait(seq, to_us, status);
+        s.free_cb(cb);
+        return ok;
+    };
+
+    auto arm_monitor = [&](const char * tag) -> bool {
+        *pay_word = 0;
+        cb::builder b;
+        b.msg_long(smsync::sob_addr(dcore, sob_id), sm_objs::SOB_LONG_RESET, cb::barrier::none);
+        b.msg_long(smsync::sob_addr(dcore, sob_id), 0, cb::barrier::none);
+        smsync::monitor_desc md{};
+        md.dcore        = dcore;
+        md.mon_id       = mon_id;
+        md.config       = sm_objs::mon_config_word(/*long_sob*/ false, /*cq_en*/ false,
+                                                   /*wr_num_minus_1*/ 0, /*lbw_en*/ false);
+        md.payload_addr = pay_cb.device_va;
+        md.payload_data = FIRE_MAGIC;
+        smsync::emit_monitor(b, md);
+        b.msg_long(smsync::mon_addr(dcore, mon_id, smsync::mon_reg::arm),
+                   sm_objs::mon_arm_for_sob(sob_id, 1, /*equal*/ false), cb::barrier::none);
+        b.align_to(64);
+        const bool ok = submit_wait(b, s.launch_qid(), tag, 2ull * 1000 * 1000, nullptr);
+        printf("[MME] %s arm+reset on qid %u -> %s\n", tag, s.launch_qid(),
+               ok ? "posted" : "TIMEOUT");
+        return ok;
+    };
+
+    auto poll_word = [](volatile uint32_t * w, uint32_t want, uint64_t timeout_us) -> uint64_t {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            if (*w == want) {
+                return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                    .count();
+            }
+            if ((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count() >= timeout_us) {
+                return ~0ull;
+            }
+            usleep(50);
+        }
+    };
+
+    const uint64_t sram_va = hw.sram_base_address + 0x10000;  // scratch past the base
+    auto run_step = [&](const char * tag, const uint32_t * desc, uint32_t cmd, uint64_t poll_us,
+                        bool & retired) -> bool {
+        cb::builder p;
+        p.wreg_bulk(MME_DESC, desc, DESC_DW, cb::barrier::none);
+        p.wreg32(MME_CMD, cmd, cb::barrier::eng);
+        p.align_to(64);
+        const uint32_t cb_size = (uint32_t) p.bytes().size();
+        dump_cb(tag, p.bytes().data(), cb_size);
+        memcpy(cb_stage, p.bytes().data(), cb_size);
+        if (!s.copy_h2d_direct(sram_va, cb_stage, cb_size)) {
+            printf("[MME FAIL] %s CB stage to SRAM 0x%llx\n", tag, (unsigned long long) sram_va);
+            return false;
+        }
+        if (!arm_monitor(tag)) {
+            return false;
+        }
+        usleep(1000);  // let the arm post before the command can fire
+        const uint64_t seq = s.submit_at(sram_va, cb_size, qid);
+        uint32_t       st  = 0;
+        retired            = seq != 0 && s.wait(seq, g_timeout_us, &st);
+        printf("[MME] %s CB qid %u cmd 0x%03x seq %llu status %u -> %s\n", tag, qid, cmd,
+               (unsigned long long) seq, st, retired ? "retired" : "TIMEOUT");
+        const uint64_t fire_us = poll_word(pay_word, FIRE_MAGIC, poll_us);
+        const bool     fired   = fire_us != ~0ull;
+        if (fired) {
+            printf("[MME] %s SOB %u FIRED (payload 0x%08x, %llu us)\n", tag, sob_id, *pay_word,
+                   (unsigned long long) fire_us);
+        } else {
+            printf("[MME] %s SOB %u did NOT fire within %llu us (payload 0x%08x)\n", tag, sob_id,
+                   (unsigned long long) poll_us, *pay_word);
+        }
+        return fired;
+    };
+
+    // ---- step 1: nullDesc → does a command retire at all? -------------------
+    const uint64_t wait1_us = [&]() {
+        const char * v = getenv("GAUDI_MME_WAIT1_MS");
+        return (v != nullptr && v[0] != '\0') ? strtoull(v, nullptr, 0) * 1000ull : 200ull * 1000ull;
+    }();
+    const uint64_t wait2_us = [&]() {
+        const char * v = getenv("GAUDI_MME_WAIT2_MS");
+        return (v != nullptr && v[0] != '\0') ? strtoull(v, nullptr, 0) * 1000ull
+                                              : 1000ull * 1000ull;
+    }();
+
+    bool s1_retired = false;
+    printf("[MME MARK] step1 nullDesc begin\n");
+    const bool s1_fired = run_step("step1-null", d_null, CMD_NULL, wait1_us, s1_retired);
+    printf("[MME RESULT] step1 nullDesc retired=%d fired=%d\n", s1_retired ? 1 : 0,
+           s1_fired ? 1 : 0);
+    if (!s1_fired) {
+        // the two halves are separate facts: a status-0 CB is the QMAN half
+        // (M7), the SOB is the engine half. No SOB means the engine did not
+        // complete the command; check journalctl -k for the MME AXI error.
+        printf("[MME RESULT] step1: CB retired=%d (queue half) but the descriptor SOB never "
+               "signalled (engine half) -> step2 skipped, M6 falsifier 1\n",
+               s1_retired ? 1 : 0);
+    }
+
+    // ---- step 2: the real descriptor + a normal command --------------------
+    int rc = 1;
+    if (s1_fired) {
+        uint32_t d_mul[DESC_DW];
+        build_mul_desc(d_mul, A.va, B.va, C.va, sob32, dtype);
+        bool s2_retired = false;
+        printf("[MME MARK] step2 multiply begin (A all 3.0 x B all 2.0, expected 1536.0)\n");
+        const bool s2_fired = run_step("step2-mul", d_mul, CMD_NORMAL, wait2_us, s2_retired);
+        printf("[MME RESULT] step2 multiply retired=%d fired=%d\n", s2_retired ? 1 : 0,
+               s2_fired ? 1 : 0);
+
+        if (s2_fired) {
+            // d2h the whole Cout buffer in <=64 KB LIN_DMA packets
+            bool ok = true;
+            for (size_t off = 0; off < C_BYTES && ok; off += 0x10000) {
+                const size_t n = std::min<size_t>(0x10000, C_BYTES - off);
+                ok             = s.copy_d2h_direct((uint8_t *) c_host + off, C.va + off, n);
+            }
+            if (!ok) {
+                printf("[MME FAIL] Cout readback\n");
+            } else {
+                const uint16_t * c    = (const uint16_t *) c_host;
+                const uint16_t   want = (dtype == 9u) ? ggml_fp32_to_bf16(1536.0f).bits
+                                                      : ggml_fp32_to_fp16(1536.0f);
+                const size_t     c_n = C_BYTES / 2;
+                size_t           n_want = 0, n_sent = 0, n_other = 0;
+                for (size_t i = 0; i < c_n; i++) {
+                    if (c[i] == want) {
+                        n_want++;
+                    } else if (c[i] == c_sent) {
+                        n_sent++;
+                    } else {
+                        n_other++;
+                    }
+                }
+                // hand reference: C[w][k] = sum of 256 products of 3*2 = 1536.0
+                printf("[MME] hand ref C[w][k] = 1536.0 for w,k < 4 (256 MACs of 3*2):\n");
+                for (uint32_t w = 0; w < 4; w++) {
+                    printf("[MME]   w%u:", w);
+                    for (uint32_t k = 0; k < 4; k++) {
+                        const size_t idx = (size_t) w * DIM_K + k;
+                        const float  f   = (dtype == 9u)
+                                             ? ggml_bf16_to_fp32(ggml_bf16_t{ c[idx] })
+                                             : ggml_fp16_to_fp32((ggml_fp16_t) c[idx]);
+                        printf(" %.1f(0x%04x)", f, c[idx]);
+                    }
+                    printf("\n");
+                }
+                printf("[MME RESULT] Cout %zu elems: %u=1536.0 x%zu, sentinel x%zu, other x%zu\n", c_n,
+                       want, n_want, n_sent, n_other);
+                const bool match = n_want == (size_t) DIM_W * DIM_K && n_other == 0;
+                printf("[MME %s] multiply output %s hand reference %u x %zu\n",
+                       match ? "PASS" : "FAIL", match ? "matches" : "differs from", want,
+                       (size_t) DIM_W * DIM_K);
+                rc = match ? 0 : 1;
+            }
+        }
+    }
+
+    // ---- teardown: disarm the monitor and zero the SOB before unmapping -----
+    printf("[MME MARK] teardown begin\n");
+    {
+        cb::builder c;
+        c.msg_long(smsync::mon_addr(dcore, mon_id, smsync::mon_reg::config), 0, cb::barrier::none);
+        c.msg_long(smsync::sob_addr(dcore, sob_id), 0, cb::barrier::none);
+        c.align_to(64);
+        if (!submit_wait(c, s.launch_qid(), "disarm", 2ull * 1000 * 1000, nullptr)) {
+            // the SM no longer answers: either the engine wedged or the driver
+            // reset the device under us. Unmapping under a live CS is the h12
+            // page-fault signature, so leak the buffers and let exit reclaim.
+            wedged = true;
+        }
+        printf("[MME] monitor %u %s, sob %u %s\n", mon_id, wedged ? "NOT disarmed" : "disarmed",
+               sob_id, wedged ? "NOT zeroed (device gone, buffers leaked)" : "zeroed");
+    }
+    *pay_word = 0;
+    cleanup();
+
+    printf("[MME MARK] end\n");
+    return rc;
+}
+
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -7504,6 +8103,8 @@ int main(int argc, char ** argv) {
         rc = rung_fw_bringup();
     } else if (rung == "host_map") {
         rc = rung_host_map();
+    } else if (rung == "mme_hello_mul") {
+        rc = rung_mme_hello_mul();
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {
