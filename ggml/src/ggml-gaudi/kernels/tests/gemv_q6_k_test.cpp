@@ -23,6 +23,7 @@
 
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
@@ -54,7 +55,13 @@ uint64_t pos_of_row(uint64_t loc) {
     return 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
 }
 
-void run_q6_k_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
+// K43 item 2: the same fixture covers gemv_q6_k_lanes_tok2, the token-tiled
+// prefill kernel. Same operands and index space; only the loop nest differs
+// (2 columns share one weight load pair). The odd-nc cases put the last tile
+// in its short form (one dead lane clamped onto c_end-1), which is the part
+// the untiled cases cannot exercise.
+void run_q6_k_case(uint64_t k, uint64_t n, uint64_t nc = 1,
+                   uint32_t kernel = GGML_GAUDI2_KERNEL_GEMV_Q6_K) {
     ASSERT_EQ(k % 256, 0u);
     const uint64_t nb    = k / 32;
     const uint64_t nsb   = k / 16;
@@ -126,7 +133,7 @@ void run_q6_k_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
     h.in_defs.outputTensorNr = 1;
     h.load_tensor(&h.in_defs.outputTensors[0], o_t);
 
-    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_GEMV_Q6_K), tpc_lib_api::GLUE_SUCCESS);
+    ASSERT_EQ(h.instantiate(kernel), tpc_lib_api::GLUE_SUCCESS);
 
     std::vector<tpc_tests::TensorDesc2> descs = { xq_t.descriptor(), xd_t.descriptor(), wq_t.descriptor(),
                                                   wd_t.descriptor(), o_t.descriptor() };
@@ -152,3 +159,10 @@ TEST(GemvQ6_KGaudi2, K256N300T3)   { run_q6_k_case(256, 300, 3); }
 TEST(GemvQ6_KGaudi2, K512N512T5)   { run_q6_k_case(512, 512, 5); }
 // several super-blocks, so the sub-block index crosses 16
 TEST(GemvQ6_KGaudi2, K1024N256T2)  { run_q6_k_case(1024, 256, 2); }
+// K43 item 2: the 2-column tile, odd nc so the last tile is short
+TEST(GemvQ6_KGaudi2, Tok2K256N300T5) {
+    run_q6_k_case(256, 300, 5, GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2);
+}
+TEST(GemvQ6_KGaudi2, Tok2K512N512T7) {
+    run_q6_k_case(512, 512, 7, GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2);
+}

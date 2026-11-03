@@ -3409,10 +3409,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     const bool   q5kk_on = q5kk != nullptr && q5kk[0] != '\0';
                     const bool   q5k_tok = q5k && n_tok >= 4;
                     // K43: q6_K body/tile A/B by name. Empty = the shipped
-                    // untiled body; ggml_gemv_q6_k_lanes_pre_k21 is the
-                    // pre-K21 control, ggml_gemv_q6_k_lanes_tok4 the tile.
+                    // tiled body; ggml_gemv_q6_k_lanes_pre_k21 is the pre-K21
+                    // control and ggml_gemv_q6_k_lanes the untiled control.
+                    // The production tile is two columns wide (4 columns spill
+                    // to VLM), so its dispatch threshold is 2, not 4.
                     const char * q6kk    = q6k ? seams.q6k : nullptr;
                     const bool   q6kk_on = q6kk != nullptr && q6kk[0] != '\0';
+                    const bool   q6k_tok = q6k && n_tok >= 2;
                     // K38: IQ4_XS ships untiled and tiled like MXFP4
                     const char * iqxk    = iqx ? seams.iqx : nullptr;
                     const bool   iqxk_on = iqxk != nullptr && iqxk[0] != '\0';
@@ -3432,7 +3435,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                          : iqx ? (iqxk_on ? iqxk
                                                    : (iqx_tok ? "ggml_gemv_iq4_xs_lanes_tok4"
                                                               : "ggml_gemv_iq4_xs_lanes"))
-                                         : q6k ? (q6kk_on ? q6kk : "ggml_gemv_q6_k_lanes")
+                                         : q6k ? (q6kk_on ? q6kk
+                                                          : (q6k_tok ? "ggml_gemv_q6_k_lanes_tok2"
+                                                                     : "ggml_gemv_q6_k_lanes"))
                                          : mx ? (mxk_on ? mxk
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
                                                              : "ggml_gemv_mxfp4_lanes"))

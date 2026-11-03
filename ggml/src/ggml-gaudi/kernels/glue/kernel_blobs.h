@@ -131,4 +131,8 @@ extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok1_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok1_gaudi2_o_end[];
 extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_end[];
+// K43 item 2: Q6_K with a 2-column token tile (the 4-column points spill to
+// VLM; see kernels/CMakeLists.txt)
+extern unsigned char _binary___gemv_q6_k_lanes_tok2_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q6_k_lanes_tok2_gaudi2_o_end[];
 }

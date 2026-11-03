@@ -68,6 +68,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gdn_block_f32_gaudi2_o_start, _binary___gdn_block_f32_gaudi2_o_end},
     {_binary___gemv_q8_0_lanes_splitk4_tok1_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk4_tok1_gaudi2_o_end},
     {_binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_end},
+    {_binary___gemv_q6_k_lanes_tok2_gaudi2_o_start, _binary___gemv_q6_k_lanes_tok2_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -117,6 +118,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gdn_block_f32_gaudi2",
     "ggml_gemv_q8_0_lanes_splitk4_tok1",
     "ggml_gemv_q8_0_lanes_splitk4_tok2",
+    "ggml_gemv_q6_k_lanes_tok2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1795,6 +1797,9 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_MXFP4:
                     return ggml::gaudi::glue::instantiate_gemv_mxfp4(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2:
+                    // same operands and index space as the untiled kernel;
+                    // the tile is internal to the loop nest
                     return ggml::gaudi::glue::instantiate_gemv_q6_k(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_K:
                     return ggml::gaudi::glue::instantiate_gemv_q4_k(in_defs, out_defs);

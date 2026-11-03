@@ -117,7 +117,10 @@ enum ggml_gaudi2_kernel : uint32_t {
     // renumber each other; tok4 is deliberately absent (VLM spill).
     GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK1 = 44,
     GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2 = 45,
-    GGML_GAUDI2_KERNEL_COUNT    = 46,
+    // K43 item 2: token-tiled Q6_K GEMV. Two columns share each weight load
+    // (the 4-column grid points spill to VLM; the production point is 2x4).
+    GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2 = 46,
+    GGML_GAUDI2_KERNEL_COUNT    = 47,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
