@@ -1558,7 +1558,7 @@ tpc_lib_api::GlueCodeReturn instantiate_copy_f32(const tpc_lib_api::HabanaKernel
 // h21: gated delta net (GDA gate form, K = 1).
 //   in  q {S_v,H_q,T}, k {S_v,H_k,T}, v {S_v,H,T}, g {1,H,T}, beta {1,H,T},
 //       s_in {S_v,S_v,H}
-//   out attn {S_v,H,T}, s_out {S_v,S_v,H}
+//   out attn {S_v*H*T} FLAT (the scalar store honours dim0 only), s_out {S_v,S_v,H}
 // Index space: dim0 = heads. Every operand is declared whole-plane: a work
 // point reads its head's full state plane and the q/k rows the head group maps
 // to, so the access pattern is a range, not a slice (the h19 trap).
@@ -1598,8 +1598,9 @@ tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32(const tpc_lib_api::H
         in_defs->inputTensors[4].geometry.maxSizes[1] != h ||
         in_defs->inputTensors[5].geometry.maxSizes[1] != sv ||
         in_defs->inputTensors[5].geometry.maxSizes[2] != h ||
-        in_defs->outputTensors[0].geometry.maxSizes[0] != sv ||
-        in_defs->outputTensors[0].geometry.maxSizes[1] != h ||
+        // h41: attn is declared flat -- the scalar store honours dim0 only
+        in_defs->outputTensors[0].geometry.maxSizes[0] != sv * h * nt ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != 1 ||
         in_defs->outputTensors[1].geometry.maxSizes[0] != sv ||
         in_defs->outputTensors[1].geometry.maxSizes[1] != sv ||
         in_defs->outputTensors[1].geometry.maxSizes[2] != h) {
@@ -1639,7 +1640,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32(const tpc_lib_api::H
 // h37: the whole delta-net tower as one launch.
 //   in  q {S_v,H_q,T}, k {S_v,H_k,T}, v {S_v,H,T}, beta {1,H,T}, gate {1,H,T},
 //       s_in {S_v,S_v,H}, invn {1}
-//   out attn {S_v,H,T}, s_out {S_v,S_v,H}
+//   out attn {S_v*H*T} FLAT (the scalar store honours dim0 only), s_out {S_v,S_v,H}
 // h39: beta/gate are the tower's own SIGMOID and MUL(SOFTPLUS(ADD)), already
 // computed by their own device launches -- the block evaluates no special
 // function beyond the recurrence's rsqrt (the LUT-cache overflow that made the
@@ -1671,9 +1672,9 @@ tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaK
     if (in_defs->inputTensors[2].geometry.maxSizes[0] != sv ||
         in_defs->inputTensors[5].geometry.maxSizes[1] != sv ||
         in_defs->inputTensors[5].geometry.maxSizes[2] != h ||
-        in_defs->outputTensors[0].geometry.maxSizes[0] != sv ||
-        in_defs->outputTensors[0].geometry.maxSizes[1] != h ||
-        in_defs->outputTensors[0].geometry.maxSizes[2] != nt ||
+        // h41: flat attn, same convention as gated_delta_net_f32
+        in_defs->outputTensors[0].geometry.maxSizes[0] != sv * h * nt ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != 1 ||
         in_defs->outputTensors[1].geometry.maxSizes[0] != sv ||
         in_defs->outputTensors[1].geometry.maxSizes[1] != sv ||
         in_defs->outputTensors[1].geometry.maxSizes[2] != h) {

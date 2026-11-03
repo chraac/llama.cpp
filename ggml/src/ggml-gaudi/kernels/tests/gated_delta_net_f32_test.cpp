@@ -35,7 +35,9 @@ void run_gdn_case(uint64_t sv, uint64_t hq, uint64_t hk, uint64_t h, uint64_t nt
     SimTensor g({1, h, nt, 1}, tpc_lib_api::DATA_F32);
     SimTensor beta({1, h, nt, 1}, tpc_lib_api::DATA_F32);
     SimTensor s_in({sv, sv, h, 1}, tpc_lib_api::DATA_F32);
-    SimTensor attn({sv, h, nt, 1}, tpc_lib_api::DATA_F32);
+    // h41: attn is a flat plane -- the kernel's scalar store honours only dim0
+    // of its address, so the descriptor production builds is {sv*h*nt}
+    SimTensor attn({sv * h * nt, 1, 1, 1}, tpc_lib_api::DATA_F32);
     SimTensor s_out({sv, sv, h, 1}, tpc_lib_api::DATA_F32);
 
     uint32_t seed = 0x47444E31u;
