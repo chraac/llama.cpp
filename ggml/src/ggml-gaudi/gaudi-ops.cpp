@@ -3445,7 +3445,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                                          : (q4_tok ? (q4t_on ? q4t
                                                                              : "ggml_gemv_q4_0_lanes_tok_zw4")
                                                                    : "ggml_gemv_q4_0_zp"))
-                                               : (use_splitk ? (sk_named ? sk_env : "ggml_gemv_q8_0_lanes_splitk4")
+                                               : (use_splitk ? (sk_named ? sk_env
+                                                                         : (n_tok >= 2 ? "ggml_gemv_q8_0_lanes_splitk4_tok2"
+                                                                                       : "ggml_gemv_q8_0_lanes_splitk4"))
                                                              : (q8k_on ? q8k
                                                                        : (q8_tok ? "ggml_gemv_q8_0_lanes_tok4"
                                                                                  : "ggml_gemv_q8_0_lanes"))));
