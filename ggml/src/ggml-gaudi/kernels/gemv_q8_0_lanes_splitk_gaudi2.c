@@ -29,6 +29,15 @@
 #define SPLITK_S 4
 #endif
 
+// K42 (h43 item 1): the K2 step-4 body, the same unroll the split-1 kernel
+// got in K2 (gemv_q8_0_lanes_gaudi2.c). Rolled, tpc-clang overlaps nothing
+// across iterations; four j steps per group give it the window. Factor 4 and
+// not 16 for the same reason as there: a Q8_0 j step carries four live
+// vectors, and 16-way spills. Compiles to the shipped bytes when unset.
+#ifndef SPLITK_K2
+#define SPLITK_K2 0
+#endif
+
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
     sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
@@ -77,6 +86,17 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 
                 int256 ia = {0, 0, 0, 0};
 
+#if SPLITK_K2
+#define Q8_0_J_STEP(jj)                                                           {                                                                                 const int  j_ka = k0 + 2 * (jj);                                              const int  j_kb = j_ka + 1;                                                   const int5 j_xa = {j_ka, c, 0, 0, 0};                                         const int5 j_xc = {j_kb, c, 0, 0, 0};                                         const int5 j_wa = {j_ka * NP + row0, 0, 0, 0, 0};                             const int5 j_wc = {j_kb * NP + row0, 0, 0, 0, 0};                             const char256 j_xv0 = v_i8_ld_g(gen_addr(j_xa, x_q));                         const char256 j_wv0 = v_i8_ld_tnsr_b(j_wa, w_q);                              const char256 j_xv1 = v_i8_ld_g(gen_addr(j_xc, x_q));                         const char256 j_wv1 = v_i8_ld_tnsr_b(j_wc, w_q);                              ia = v_i8_mac_x2_b(j_xv0, j_wv0, j_xv1, j_wv1, ia);                       }
+                for (int j = 0; j < 16; j += 4)
+                {
+                    Q8_0_J_STEP(j + 0)
+                    Q8_0_J_STEP(j + 1)
+                    Q8_0_J_STEP(j + 2)
+                    Q8_0_J_STEP(j + 3)
+                }
+#undef Q8_0_J_STEP
+#else
                 for (int j = 0; j < 16; ++j)
                 {
                     const int  ka = k0 + 2 * j;
@@ -91,6 +111,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                     const char256 wv1 = v_i8_ld_tnsr_b(wc, w_q);
                     ia = v_i8_mac_x2_b(xv0, wv0, xv1, wv1, ia);
                 }
+#endif
 
                 const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
                 acc0 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl.v1), xs, acc0);

@@ -601,10 +601,13 @@ endforeach()
 
 # K22 production split-K kernel: one ELF named per the loader's rule so
 # dispatch ("ggml_gemv_q8_0_lanes_splitk4") resolves to
-# gemv_q8_0_lanes_splitk4_gaudi2.o
+# gemv_q8_0_lanes_splitk4_gaudi2.o.
+# K42 (h43 item 1): the production body is the K2 step-4 form -- n=8 497.96 ->
+# 392.22 us, n=512 27 617.66 -> 17 849.93 us (-21 % / -35 %), n=1 untouched.
+# The rolled body survives as ..._splitk4_rolled for the same-binary A/B.
 foreach(s 4)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DSPLITK_S=${s}
+        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DSPLITK_S=${s} -DSPLITK_K2=1
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_gaudi2.c
                 -o ./gemv_q8_0_lanes_splitk${s}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -614,6 +617,20 @@ foreach(s 4)
     add_custom_target(gemv_q8_0_lanes_splitk${s}-elf
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.o)
 endforeach()
+
+# K42 A/B: the pre-K42 rolled body, kept as its own ELF (one function per
+# allocation) so the diet can be re-measured on any future build with
+# GGML_GAUDI_SPLITK=ggml_gemv_q8_0_lanes_splitk4_rolled.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_rolled_gaudi2.o
+    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DSPLITK_S=4 -DSPLITK_K2=0
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_gaudi2.c
+            -o ./gemv_q8_0_lanes_splitk4_rolled_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_target(gemv_q8_0_lanes_splitk4_rolled-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_rolled_gaudi2.o)
 
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
