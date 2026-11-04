@@ -293,9 +293,15 @@ builder & builder::msg_short_monitor_arm(uint16_t addr_offset, uint8_t sync_grou
 }
 
 builder & builder::fence(uint8_t fence_id, uint8_t dec_val, uint8_t target_val, barrier b) {
+    // packet_fence.cfg: dec_val bits 0-3, target_val bits 16-23, id bits 30-31
+    // (vendor/gaudi2_packets.h; specs/gaudi2/gaudi2_packets.h verbatim). The id
+    // used to be shifted to bit 28, which lands in the reserved gap between
+    // target_val and id, so every wait compared CP_FENCE0 whatever the caller
+    // asked for. Harmless while every call site passed 0 — until S26 tried
+    // fence 1 on 2026-11-04 and the CB hung waiting on fence 0.
     packet_fence pkt = {};
-    pkt.cfg       = ((uint32_t) dec_val) | ((uint32_t) target_val << 16) |
-                ((uint32_t) (fence_id & 0x3) << 28);
+    pkt.cfg       = ((uint32_t) (dec_val & 0x0F)) | ((uint32_t) target_val << 16) |
+                ((uint32_t) (fence_id & 0x3) << 30);
     pkt.ctl       = make_ctl(PACKET_FENCE, b);
     append(&pkt, sizeof(pkt));
     return *this;

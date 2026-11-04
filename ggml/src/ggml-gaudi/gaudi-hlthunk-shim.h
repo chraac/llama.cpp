@@ -167,6 +167,21 @@ struct hlthunk_cs_out {
 // debug mode first (SET_MODE enable=1), else EPERM).
 #define GAUDI_HL_DEBUG_OP_SET_MODE          7
 #define GAUDI_HL_DEBUG_OP_SCHED_SUBMIT_BUF  1031
+// cfg-space dword read (habanalabs_accel.h @ 1.24.1-482: HL_DEBUG_OP_READBLOCK
+// = 1032). The driver routes it to hl_read_memory_block, which reads a cfg
+// address through hl_access_cfg_region and *skips* any register whose
+// GLBL_PRIV bit is clear, returning 0x12345 in its place — so a host read of a
+// QMAN register can never wedge the device, and 0x12345 means "privileged",
+// not "zero". Requires debug mode (SET_MODE enable=1) first.
+#define GAUDI_HL_DEBUG_OP_READBLOCK        1032
+
+// struct hl_debug_params_read_block (habanalabs_accel.h @ 1.24.1-482)
+struct hl_debug_params_read_block {
+    uint64_t cfg_address;
+    uint64_t user_address;
+    uint32_t size;   // 4-byte aligned, <= HL_DEBUG_MAX_READ_BLOCK_SIZE (16 KB)
+    uint32_t flags;
+};
 
 // full copy of struct hl_debug_params_scheduler (habanalabs_accel.h @ pin)
 struct hl_debug_params_scheduler {
@@ -201,6 +216,7 @@ static_assert(sizeof(hl_cs_chunk) == 64, "hl_cs_chunk drifted from the pinned UA
 static_assert(sizeof(hlthunk_cs_in) == 32, "hlthunk_cs_in drifted from the pin (64-bit)");
 static_assert(sizeof(hlthunk_cs_out) == 16, "hlthunk_cs_out drifted from the pin (64-bit)");
 static_assert(sizeof(hl_debug_params_scheduler) == 32, "hl_debug_params_scheduler drifted from the pinned UAPI");
+static_assert(sizeof(hl_debug_params_read_block) == 24, "hl_debug_params_read_block drifted from the pinned UAPI");
 static_assert(sizeof(hl_debug_args) == 40, "hl_debug_args drifted from the pinned UAPI");
 static_assert(sizeof(hlthunk_sync_manager_info) == 16, "hlthunk_sync_manager_info drifted from the pin");
 

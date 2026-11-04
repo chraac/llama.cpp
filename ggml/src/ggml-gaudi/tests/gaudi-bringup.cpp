@@ -558,11 +558,25 @@ int rung_sob_chain() {
 // and the producer is a plain `msg_short_sob(..., inc)` on a second queue, so
 // the CS can only retire if the cross-queue SOB reached the arm threshold.
 //
-//   GAUDI_S26_FENCE_ADDR  payload target (default 0x400A290 + 0x14*fence, the
-//                         mm address of CP_FENCE<f>_RDATA_0)
-//   GAUDI_S26_MON/SOB/FENCE  monitor id / SOB id / fence id (0 / 4 / 0)
+//   GAUDI_S26_QID_X/Y     consumer / producer queue (default 132/136 — one
+//                         dcore3 TPC QMAN, two of its streams). The fence id,
+//                         the QMAN and the SM all derive from QID_X.
+//   GAUDI_S26_FENCE_ADDR  payload target. Default is the vendor's
+//                         getCPFenceOffset(QID_X, fence): the consumer QMAN's
+//                         DCCM window (dcore*0x200000 + tpc*0x10000) + 0xA000
+//                         (QMAN_DCCM_WINDOW) + 0x290 + 0x14*fence + 4*stream.
+//   GAUDI_S26_MON/SOB     SM ids (default: the process-wide pools)
 //   GAUDI_S26_NOINC=1     control: drop the producer chunk (the fence must NOT
 //                         retire -> the CS stays busy -> one reset per arm)
+//   GAUDI_S26_LBWPROBE=1  the positive control, no packet_fence: monitor A's
+//                         action writes 1 to GAUDI_S26_TARGET=fence | an SOB,
+//                         monitor B observes. A fence target is then read back
+//                         from the host (HL_DEBUG_OP_READBLOCK; 0x12345 means
+//                         the driver denied a GLBL_PRIV register) — the only
+//                         form that measures the LBW-to-register hop without
+//                         risking a wedge.
+//   Card-proven 2026-11-04: `lbw=1 before=0x00000000 after=0x00000001` at
+//   0x1000007FFC60A290 — the monitor's action reaches the QMAN fence counter.
 int rung_sob_fence0() {
     // env_u32/env_flag are defined further down (the fw_* rungs); this rung
     // sits with the H3 ladder, so forward-declare them and read u64 locally.
@@ -580,17 +594,71 @@ int rung_sob_fence0() {
         return 1;
     }
 
-    const uint32_t mon   = env_u32("GAUDI_S26_MON", 0) & 0x7FF;
-    const uint32_t sob   = env_u32("GAUDI_S26_SOB", 4) & 0x1FFF;
     const uint32_t fence = env_u32("GAUDI_S26_FENCE", 0) & 0x3;
-    const uint32_t dcore0 = env_u32("GAUDI_S26_DCORE", 3);
-    // CP_FENCE<f>_RDATA_0 lives in the queue's QMAN ARC DCCM window
-    // (gaudi2_blocks.h: DCOREn_TPC0_QM_DCCM + dcore*0x200000), at DCCM
-    // 0xA290 + 0x14*f — the same 0xA000 QMAN block qman_reset writes.
-    const uint64_t faddr = env_u64("GAUDI_S26_FENCE_ADDR",
-                                   0x1000007FFC000000ull + 0x200000ull * dcore0 + 0xA290ull +
-                                       0x14ull * fence);
-    const bool     noinc = env_flag("GAUDI_S26_NOINC");
+
+    // The fence counter is per QMAN *and per stream*, and the wait is the
+    // consumer CB's own: packet_fence{id=f} compares CP_FENCE<f>_RDATA_<stream>
+    // of the QMAN that runs the CB. So the monitor's payload address (and the
+    // SM it is programmed on) must come from the consumer's qid, never from a
+    // dcore picked independently — arms 2/3/5 wrote dcore3's QMAN while the CB
+    // ran on dcore2's (qid 96 is dcore2/tpc0, not dcore3), which on its own
+    // explains those negatives without the LBW hop being wrong.
+    //   vendor getCPFenceOffset(queueId, waitID) =
+    //       getQMANBase(type, deviceID) + offsetof(block_qman, cp_fence<f>_rdata)
+    //       + 4 * streamID                       (gaudi2/utils.cpp, isForceStreamId)
+    //   getQMANBase(dcoreN tpcM) = DCOREN_TPCM_QM_DCCM + QMAN_DCCM_WINDOW
+    //   offsetof: 0x290 + 0x14 * fenceId (five dwords per fence)
+    const uint32_t qx        = env_u32("GAUDI_S26_QID_X",
+                                       g_qid_override ? g_qid_override : gaudi2_tpc_qid(18));  // dcore3/tpc0
+    const uint32_t qy        = env_u32("GAUDI_S26_QID_Y", qx + 4);
+    const uint32_t q_stream  = qx % GAUDI2_PQ_PER_QMAN;
+    const uint64_t qm_dccm   = scal_init_dccm_block(gaudi2_queue_to_arc_cpu(qx));
+    const uint64_t qm_base   = qm_dccm + QMAN_DCCM_WINDOW;  // vendor mm*_QM_BASE
+    const uint64_t fence_auto = qm_base + 0x290ull + 0x14ull * fence + 4ull * q_stream;
+    const uint64_t faddr      = env_u64("GAUDI_S26_FENCE_ADDR", fence_auto);
+    const uint32_t dcore0     = env_u32("GAUDI_S26_DCORE", gaudi2_qid_dcore(qx));
+    const bool     noinc      = env_flag("GAUDI_S26_NOINC");
+
+    // mon/sob come from the process-wide SM pools unless overridden: a raw id
+    // may belong to the driver's own completion machinery, and the pools are
+    // device-global (a stale pick corrupts the next run, not just this one).
+    smsync::sm_ids & id_pool = smsync::sm_ids::instance();
+    if (!id_pool.ensure(fd, dcore0, &s.hw_ip())) {
+        printf("[S26 FAIL] sm id pools dcore %u\n", dcore0);
+        return 1;
+    }
+    const smsync::sm_id_range own = id_pool.acquire(dcore0, 1);
+    const uint32_t mon = env_u32("GAUDI_S26_MON", own.mon) & 0x7FF;
+    const uint32_t sob = env_u32("GAUDI_S26_SOB", own.sob) & 0x1FFF;
+
+    printf("[S26 ADDR] qid %u/%u -> ARC %u, dcore %u, stream %u; QMAN dccm 0x%llx base 0x%llx; "
+           "fence %u -> 0x%llx (%s)\n",
+           qx, qy, gaudi2_queue_to_arc_cpu(qx), dcore0, q_stream, (unsigned long long) qm_dccm,
+           (unsigned long long) qm_base, fence, (unsigned long long) faddr,
+           getenv("GAUDI_S26_FENCE_ADDR") != nullptr ? "override" : "derived from qid");
+
+    // Host readback of a cfg-space dword: HL_DEBUG_OP_READBLOCK ->
+    // hl_read_memory_block -> hl_access_cfg_region. The driver skips a register
+    // whose GLBL_PRIV bit is clear (returning 0x12345) instead of touching it,
+    // so this instrument cannot wedge the device. 0x12345 = privileged, not 0.
+    const auto read_cfg = [&](uint64_t addr, uint32_t * out) -> bool {
+        hl_debug_args mode{};
+        mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+        mode.enable = 1;
+        if (hlthunk_debug(fd, &mode) != 0) {
+            return false;
+        }
+        hl_debug_params_read_block rb{};
+        rb.cfg_address  = addr;
+        rb.user_address = (uint64_t) (uintptr_t) out;
+        rb.size         = sizeof(*out);
+        rb.flags        = 0;
+        hl_debug_args rd{};
+        rd.op         = GAUDI_HL_DEBUG_OP_READBLOCK;
+        rd.input_ptr  = (uint64_t) (uintptr_t) &rb;
+        rd.input_size = sizeof(rb);
+        return hlthunk_debug(fd, &rd) == 0;
+    };
 
     // scal's configureOneMonitor order, with msg_long at the absolute OBJS
     // addresses (the card-proven form in gaudi-scal-sync.cpp:emit_monitor):
@@ -619,8 +687,8 @@ int rung_sob_fence0() {
         const uint32_t watch_sob = ids.sob, probe_sob = ids.sob + 1;
         const uint32_t mon_a = ids.mon, mon_b = ids.mon + 1;
         constexpr uint32_t MAGIC = 0x600D600Du;
-        const uint32_t qxa = env_u32("GAUDI_S26_QID_X", 96);
-        const uint32_t qya = env_u32("GAUDI_S26_QID_Y", qxa + 4);
+        const uint32_t qxa = qx;
+        const uint32_t qya = qy;
 
         hlthunk_session::cb_buffer obs_cb{};
         if (!s.alloc_cb(obs_cb, 64)) {
@@ -635,26 +703,15 @@ int rung_sob_fence0() {
             setup.msg_long(smsync::sob_addr(dcore, so), sm_objs::SOB_LONG_RESET, cb::barrier::none);
             setup.msg_long(smsync::sob_addr(dcore, so), 0, cb::barrier::none);
         }
-        // GAUDI_S26_TARGET=fence aims the ACTION at CP_FENCE<f>_RDATA_0 and
-        // reads that DCCM word back from the host before/after — the write is
+        // GAUDI_S26_TARGET=fence aims the ACTION at CP_FENCE<f>_RDATA_<stream>
+        // and reads that cfg word back from the host before/after — the write is
         // measured without any packet_fence, so a negative costs no reset.
-        const char * tgt         = getenv("GAUDI_S26_TARGET");
-        const bool   t_fence     = tgt != nullptr && strcmp(tgt, "fence") == 0;
-        const uint32_t qman_core = gaudi2_queue_to_arc_cpu(qxa);
+        const char * tgt     = getenv("GAUDI_S26_TARGET");
+        const bool   t_fence = tgt != nullptr && strcmp(tgt, "fence") == 0;
         uint32_t    before = 0, after = 0;
-        std::string derr;
-        auto dccm_read = [&](uint32_t & w) {
-            if (!gaudi_sched_arc_debug_mode_enter(fd)) {
-                return false;
-            }
-            const bool ok = scal_init_read_dccm(fd, qman_core,
-                                                (uint32_t) (0xA290u + 0x14u * fence), &w, sizeof(w),
-                                                &derr);
-            gaudi_sched_arc_debug_mode_release(fd);
-            return ok;
-        };
+        bool        rb_before = false, rb_after = false;
         if (t_fence) {
-            dccm_read(before);
+            rb_before = read_cfg(faddr, &before);
         }
 
         smsync::monitor_desc a{};
@@ -729,11 +786,12 @@ int rung_sob_fence0() {
         s.free_cb(inc_cb);
         s.free_cb(obs_cb);
         if (t_fence) {
-            dccm_read(after);
-            printf("[S26 LBWPROBE fence] lbw=%d dccm[0x%x] before=0x%08x after=0x%08x core %u (%s)\n",
-                   (int) lbw, (uint32_t) (0xA290u + 0x14u * fence), before, after, qman_core,
-                   derr.c_str());
-            return after == 1 ? 0 : 1;
+            rb_after = read_cfg(faddr, &after);
+            printf("[S26 LBWPROBE fence] lbw=%d fence %u @0x%llx before=0x%08x%s after=0x%08x%s "
+                   "(0x12345 = GLBL_PRIV denied)\n",
+                   (int) lbw, fence, (unsigned long long) faddr, before,
+                   rb_before ? "" : " [read failed]", after, rb_after ? "" : " [read failed]");
+            return (rb_before && rb_after && after == 1) ? 0 : 1;
         }
         printf("[S26 LBWPROBE %s] lbw=%d word=0x%08x land_us=%lld (dcore %u qid %u/%u mon %u/%u sob %u/%u)\n",
                land != ~0ull ? "FIRED" : "silent", (int) lbw, *obs, (long long) land, dcore, qxa, qya,
@@ -741,26 +799,44 @@ int rung_sob_fence0() {
         return land != ~0ull ? 0 : 1;
     }
 
-    cb::builder cons;
+    // The arm and the wait are SEPARATE submissions, and the arm is waited on
+    // before the wait is even submitted: a monitor compares on a write edge, so
+    // an SOB increment that lands before the arm would be missed and the fence
+    // would never move — indistinguishable from "the LBW cannot reach the QMAN".
+    //
+    // GAUDI_S26_FENCE_DEC=0 turns the retire itself into the measurement: the
+    // packet does not decrement, so after retirement the counter must still
+    // read 1 — a value that can only have come from the monitor's write, since
+    // the counter was read as 0 before submission. (The vendor's Fence ctor
+    // defaults dec to 0 too: Fence(WaitID, target, dec = 0).)
+    const uint32_t fence_dec = env_u32("GAUDI_S26_FENCE_DEC", 1) & 0xF;
+    uint32_t       f_before = 0, f_after = 0;
+    const bool     rb_ok_b = read_cfg(faddr, &f_before);
+
+    cb::builder arm;
     // the watch SOB must be 0 before the arm: the compare is `== 1`, and a
     // stale SOB (any previous test may have left it non-zero) never equals 1.
     // This is the two-word reset the card-proven gate uses (drop the long-SO
     // bit, then a plain 0), on the consumer's own queue so it is ordered
     // before the arm.
-    cons.msg_long(smsync::sob_addr(dcore, sob), sm_objs::SOB_LONG_RESET, cb::barrier::none);
-    cons.msg_long(smsync::sob_addr(dcore, sob), 0, cb::barrier::none);
-    cons.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::config),
-                  sm_objs::mon_config_word(/*long_sob*/ false, /*cq_en*/ false, (uint8_t) wrn,
-                                           /*lbw_en*/ lbw),
-                  cb::barrier::none);
-    cons.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_addrh), (uint32_t) (faddr >> 32),
-                  cb::barrier::none);
-    cons.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_addrl), (uint32_t) faddr,
-                  cb::barrier::none);
-    cons.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_data), 1, cb::barrier::none);
-    cons.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::arm),
-                  sm_objs::mon_arm_for_sob(sob, 1, /*equal*/ true), cb::barrier::none);
-    cons.fence((uint8_t) fence, 1, 1);
+    arm.msg_long(smsync::sob_addr(dcore, sob), sm_objs::SOB_LONG_RESET, cb::barrier::none);
+    arm.msg_long(smsync::sob_addr(dcore, sob), 0, cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::config),
+                 sm_objs::mon_config_word(/*long_sob*/ false, /*cq_en*/ false, (uint8_t) wrn,
+                                          /*lbw_en*/ lbw),
+                 cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_addrh), (uint32_t) (faddr >> 32),
+                 cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_addrl), (uint32_t) faddr,
+                 cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_data), 1, cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::arm),
+                 sm_objs::mon_arm_for_sob(sob, 1, /*equal*/ true), cb::barrier::none);
+    arm.nop();
+
+    // the stall: everything after this packet in the CB waits for the fence
+    cb::builder cons;
+    cons.fence((uint8_t) fence, (uint8_t) fence_dec, 1);
     cons.nop();
 
     cb::builder prod;
@@ -768,49 +844,88 @@ int rung_sob_fence0() {
                   cb::barrier::none);
     prod.nop();
 
-    hlthunk_session::cb_buffer cbs[2] = {};
-    const uint32_t n_chunks = noinc ? 1u : 2u;
-    if (!s.alloc_cb(cbs[0], (uint32_t) cons.bytes().size()) ||
-        (n_chunks == 2 && !s.alloc_cb(cbs[1], (uint32_t) prod.bytes().size()))) {
+    hlthunk_session::cb_buffer cbs[3] = {};
+    const uint32_t n_chunks = noinc ? 2u : 3u;  // arm, wait, [producer]
+    const bool alloc_ok = s.alloc_cb(cbs[0], (uint32_t) arm.bytes().size()) &&
+                          s.alloc_cb(cbs[1], (uint32_t) cons.bytes().size()) &&
+                          (n_chunks == 2 || s.alloc_cb(cbs[2], (uint32_t) prod.bytes().size()));
+    if (!alloc_ok) {
         printf("[S26 FAIL] CB alloc\n");
         return 1;
     }
-    memcpy(cbs[0].host, cons.bytes().data(), cons.bytes().size());
-    if (n_chunks == 2) {
-        memcpy(cbs[1].host, prod.bytes().data(), prod.bytes().size());
+    memcpy(cbs[0].host, arm.bytes().data(), arm.bytes().size());
+    memcpy(cbs[1].host, cons.bytes().data(), cons.bytes().size());
+    if (n_chunks == 3) {
+        memcpy(cbs[2].host, prod.bytes().data(), prod.bytes().size());
     }
-    dump_cb("s26 consumer", cbs[0].host, (uint32_t) cons.bytes().size());
-    if (n_chunks == 2) {
-        dump_cb("s26 producer", cbs[1].host, (uint32_t) prod.bytes().size());
+    dump_cb("s26 arm", cbs[0].host, (uint32_t) arm.bytes().size());
+    dump_cb("s26 wait", cbs[1].host, (uint32_t) cons.bytes().size());
+    if (n_chunks == 3) {
+        dump_cb("s26 producer", cbs[2].host, (uint32_t) prod.bytes().size());
     }
 
-    const uint32_t qx = env_u32("GAUDI_S26_QID_X", s.launch_qid());
-    const uint32_t qy = env_u32("GAUDI_S26_QID_Y", qx + 4);
+    const uint32_t pay_a = (uint32_t) arm.bytes().size();
     const uint32_t pay_c = (uint32_t) cons.bytes().size();
     const uint32_t pay_p = (uint32_t) prod.bytes().size();
 
-    // Two CSs, one queue each (a CS cannot span queues): the consumer is
-    // submitted FIRST and must stay busy in its QMAN until the producer's SOB
-    // increment lands. If the fence is a no-op it retires immediately.
-    const uint64_t seq_cons = s.submit_group(&cbs[0], &pay_c, 1, qx);
-    const uint64_t seq_prod = (n_chunks == 2) ? s.submit_group(&cbs[1], &pay_p, 1, qy) : 0;
+    // CS1 (arm) on the consumer's queue, waited on: after it the monitor is
+    // live. CS2 (wait) on the same queue, submitted asynchronously; CS3
+    // (producer SOB increment) on the other queue. CS1 and CS2 are separate
+    // submissions only so the arm's retirement is observed before the wait
+    // exists at all.
+    uint32_t status_arm = 0xFFFF;
+    const uint64_t seq_arm = s.submit_group(&cbs[0], &pay_a, 1, qx);
+    const bool ok_arm = seq_arm != 0 && s.wait(seq_arm, g_timeout_us, &status_arm);
+    if (!ok_arm) {
+        printf("  diag: arm seq=%llu status=%u\n", (unsigned long long) seq_arm, status_arm);
+        printf("[S26 FAIL] arm never retired\n");
+        s.free_cb(cbs[0]);
+        return 1;
+    }
+    // The falsifier that costs no reset: hold the producer back for
+    // GAUDI_S26_PROD_DELAY_US and time the wait CB's retirement. A real gate
+    // makes the retire time track the delay; a no-op fence retires at once no
+    // matter how late the producer is. (NOINC still exists for the harder
+    // "must never retire" arm — that one wedges the device by design.)
+    const uint32_t prod_delay_us = env_u32("GAUDI_S26_PROD_DELAY_US", 0);
+    const auto     t_submit      = std::chrono::steady_clock::now();
+    const uint64_t seq_cons = s.submit_group(&cbs[1], &pay_c, 1, qx);
+    if (prod_delay_us != 0) {
+        usleep(prod_delay_us);
+    }
+    const uint64_t seq_prod = (n_chunks == 3) ? s.submit_group(&cbs[2], &pay_p, 1, qy) : 0;
     uint32_t status = 0xFFFF;
-    const bool ok = seq_cons != 0 && (n_chunks == 1 || seq_prod != 0) &&
+    const bool ok = seq_cons != 0 && (n_chunks == 2 || seq_prod != 0) &&
                     s.wait(seq_cons, g_timeout_us, &status);
+    const long long retire_us = (long long) std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - t_submit)
+                                    .count();
     s.free_cb(cbs[0]);
-    if (n_chunks == 2) {
-        s.free_cb(cbs[1]);
+    s.free_cb(cbs[1]);
+    if (n_chunks == 3) {
+        s.free_cb(cbs[2]);
     }
     if (!ok) {
         printf("  diag: consumer seq=%llu status=%u (0=completed) producer seq=%llu\n",
                (unsigned long long) seq_cons, status, (unsigned long long) seq_prod);
     }
     if (!ok) {
-        printf("[S26 FAIL] submit\n");
+        printf("[S26 FAIL] fence never retired (mon %u, sob %u, fence %u @0x%llx, rdata before=0x%08x%s)\n",
+               mon, sob, fence, (unsigned long long) faddr, f_before,
+               rb_ok_b ? "" : " [read failed]");
         return 1;
     }
-    printf("[S26 %s] CS retired (fence addr 0x%llx, mon %u, sob %u, fence %u, chunks %u)\n",
-           noinc ? "FAIL" : "PASS", (unsigned long long) faddr, mon, sob, fence, n_chunks);
+    const bool rb_ok_a = read_cfg(faddr, &f_after);
+    printf("[S26 %s] CS retired (fence addr 0x%llx, mon %u, sob %u, fence %u, dec %u, chunks %u); "
+           "CP_FENCE%u_RDATA_%u 0x%08x -> 0x%08x%s; retire_us=%lld (producer held back %u us)\n",
+           noinc ? "FAIL" : "PASS", (unsigned long long) faddr, mon, sob, fence, fence_dec, n_chunks,
+           fence, q_stream, f_before, f_after, rb_ok_a ? "" : " [read failed]", retire_us,
+           prod_delay_us);
+    // dec=0: the counter has to be standing at the monitor's value afterwards.
+    if (fence_dec == 0 && rb_ok_b && rb_ok_a && f_after != 1) {
+        printf("[S26 FAIL] dec=0 but the counter does not hold the monitor's write\n");
+        return 1;
+    }
     return noinc ? 1 : 0;
 }
 
