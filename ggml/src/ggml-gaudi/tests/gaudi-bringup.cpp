@@ -8066,7 +8066,13 @@ int rung_mme_hello_mul() {
                         bool & retired) -> bool {
         cb::builder p;
         p.wreg_bulk(MME_DESC, desc, DESC_DW, cb::barrier::none);
-        p.wreg32(MME_CMD, cmd, cb::barrier::eng);
+        // h55 one-variable probe: drop the engine barrier from the MME command.
+        // cb::barrier::eng sets the packet ctl word's eng_barrier bit (the
+        // "engine idle" indication the TPC path arms via exec_eng_barrier in
+        // tpc::build_program, gaudi-tpc-desc.h:295-303). The MME is not a QMAN
+        // engine with that idle handshake, so the CS never retires; everything
+        // else (descriptor, storeEn1, so0Addr, fence) is the h54 build.
+        p.wreg32(MME_CMD, cmd, cb::barrier::none);
         p.align_to(64);
         const uint32_t cb_size = (uint32_t) p.bytes().size();
         dump_cb(tag, p.bytes().data(), cb_size);
