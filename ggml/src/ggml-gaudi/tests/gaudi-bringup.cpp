@@ -542,6 +542,279 @@ int rung_sob_chain() {
     return 0;
 }
 
+// ⑤b sob_fence0 (S26, 2026-11-04): the arm needs its CONFIG. Rung 5 arms a
+// monitor on an SOB and fences on CP fence 0, but never writes the monitor's
+// config word — the monitor then has no action and nothing increments the
+// fence counter (measured today: CS stays BUSY, h46's negative). The vendor's
+// WaitForSemaphore is MonitorSetup + MonitorArm + Fence, and its action table
+// (MonitorArm::Print) names exactly one: "then write 1 to fence0".
+//
+// This rung emits that action with the register layouts vendored in
+// vendor/asic_reg/gaudi2/{sob_objs_regs.h,dcore0_tpc0_qm_regs.h}:
+//   payload addr/data -> MON_PAY_ADDRL/H/DATA_0 + 4*mon   (the LBW the monitor does)
+//   config            -> MON_CONFIG_0 + 4*mon, lbw_en=1, wr_num_minus_1=0
+//   arm               -> MON_ARM_0 + 4*mon, sid/mask for SOB, sop=1 (==)
+//   stall             -> packet_fence{id=f, dec=1, target=1}
+// and the producer is a plain `msg_short_sob(..., inc)` on a second queue, so
+// the CS can only retire if the cross-queue SOB reached the arm threshold.
+//
+//   GAUDI_S26_FENCE_ADDR  payload target (default 0x400A290 + 0x14*fence, the
+//                         mm address of CP_FENCE<f>_RDATA_0)
+//   GAUDI_S26_MON/SOB/FENCE  monitor id / SOB id / fence id (0 / 4 / 0)
+//   GAUDI_S26_NOINC=1     control: drop the producer chunk (the fence must NOT
+//                         retire -> the CS stays busy -> one reset per arm)
+int rung_sob_fence0() {
+    // env_u32/env_flag are defined further down (the fw_* rungs); this rung
+    // sits with the H3 ladder, so forward-declare them and read u64 locally.
+    uint32_t env_u32(const char * name, uint32_t dflt);
+    bool     env_flag(const char * name);
+    const auto env_u64 = [](const char * n, uint64_t d) -> uint64_t {
+        const char * v = getenv(n);
+        return (v != nullptr && *v != '\0') ? strtoull(v, nullptr, 0) : d;
+    };
+
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    hlthunk_session s;
+    if (fd < 0 || !s.attach(fd)) {
+        printf("[S26 FAIL] no session\n");
+        return 1;
+    }
+
+    const uint32_t mon   = env_u32("GAUDI_S26_MON", 0) & 0x7FF;
+    const uint32_t sob   = env_u32("GAUDI_S26_SOB", 4) & 0x1FFF;
+    const uint32_t fence = env_u32("GAUDI_S26_FENCE", 0) & 0x3;
+    const uint32_t dcore0 = env_u32("GAUDI_S26_DCORE", 3);
+    // CP_FENCE<f>_RDATA_0 lives in the queue's QMAN ARC DCCM window
+    // (gaudi2_blocks.h: DCOREn_TPC0_QM_DCCM + dcore*0x200000), at DCCM
+    // 0xA290 + 0x14*f — the same 0xA000 QMAN block qman_reset writes.
+    const uint64_t faddr = env_u64("GAUDI_S26_FENCE_ADDR",
+                                   0x1000007FFC000000ull + 0x200000ull * dcore0 + 0xA290ull +
+                                       0x14ull * fence);
+    const bool     noinc = env_flag("GAUDI_S26_NOINC");
+
+    // scal's configureOneMonitor order, with msg_long at the absolute OBJS
+    // addresses (the card-proven form in gaudi-scal-sync.cpp:emit_monitor):
+    // config, payload hi, payload lo, data, then the arm. A msg_short would
+    // truncate the 0x10000 config offset to 16 bits.
+    const uint32_t dcore = dcore0;
+    const uint32_t wrn   = env_u32("GAUDI_S26_WRNUM", 0) & 0x3;   // wr_num_minus_1
+    const char *   lbw_s = getenv("GAUDI_S26_LBW");
+    const bool     lbw   = lbw_s == nullptr || atoi(lbw_s) != 0;
+
+    if (env_flag("GAUDI_S26_LBWPROBE")) {
+        // Two-monitor chain, **no packet_fence** (a negative costs no reset):
+        //   monitor A performs the ACTION  (write an SOB = 1, lbw_en from
+        //                                  GAUDI_S26_LBW, default on)
+        //   monitor B — the card-proven memory-payload form — watches that SOB
+        //             and writes a magic word into a CB's host-mapped buffer.
+        // Fires => the monitor's write reaches the SM register space, and only
+        // the fence register address is in question; silent => LBW is not the
+        // register-write selector.
+        smsync::sm_ids & pool = smsync::sm_ids::instance();
+        if (!pool.ensure(fd, dcore, &s.hw_ip())) {
+            printf("[S26 FAIL] sm id pools dcore %u\n", dcore);
+            return 1;
+        }
+        const smsync::sm_id_range ids = pool.acquire(dcore, 2);
+        const uint32_t watch_sob = ids.sob, probe_sob = ids.sob + 1;
+        const uint32_t mon_a = ids.mon, mon_b = ids.mon + 1;
+        constexpr uint32_t MAGIC = 0x600D600Du;
+        const uint32_t qxa = env_u32("GAUDI_S26_QID_X", 96);
+        const uint32_t qya = env_u32("GAUDI_S26_QID_Y", qxa + 4);
+
+        hlthunk_session::cb_buffer obs_cb{};
+        if (!s.alloc_cb(obs_cb, 64)) {
+            printf("[S26 FAIL] observer buffer\n");
+            return 1;
+        }
+        memset(obs_cb.host, 0, 64);
+        volatile uint32_t * obs = (volatile uint32_t *) obs_cb.host;
+
+        cb::builder setup;
+        for (uint32_t so : { watch_sob, probe_sob }) {
+            setup.msg_long(smsync::sob_addr(dcore, so), sm_objs::SOB_LONG_RESET, cb::barrier::none);
+            setup.msg_long(smsync::sob_addr(dcore, so), 0, cb::barrier::none);
+        }
+        // GAUDI_S26_TARGET=fence aims the ACTION at CP_FENCE<f>_RDATA_0 and
+        // reads that DCCM word back from the host before/after — the write is
+        // measured without any packet_fence, so a negative costs no reset.
+        const char * tgt         = getenv("GAUDI_S26_TARGET");
+        const bool   t_fence     = tgt != nullptr && strcmp(tgt, "fence") == 0;
+        const uint32_t qman_core = gaudi2_queue_to_arc_cpu(qxa);
+        uint32_t    before = 0, after = 0;
+        std::string derr;
+        auto dccm_read = [&](uint32_t & w) {
+            if (!gaudi_sched_arc_debug_mode_enter(fd)) {
+                return false;
+            }
+            const bool ok = scal_init_read_dccm(fd, qman_core,
+                                                (uint32_t) (0xA290u + 0x14u * fence), &w, sizeof(w),
+                                                &derr);
+            gaudi_sched_arc_debug_mode_release(fd);
+            return ok;
+        };
+        if (t_fence) {
+            dccm_read(before);
+        }
+
+        smsync::monitor_desc a{};
+        a.dcore        = dcore;
+        a.mon_id       = mon_a;
+        a.config       = sm_objs::mon_config_word(false, false, (uint8_t) wrn, lbw);
+        a.payload_addr = t_fence ? faddr : smsync::sob_addr(dcore, probe_sob);
+        a.payload_data = 1;
+        smsync::emit_monitor(setup, a);
+        smsync::monitor_desc b{};
+        b.dcore        = dcore;
+        b.mon_id       = mon_b;
+        b.config       = sm_objs::mon_config_word(false, false, 0, false);
+        b.payload_addr = obs_cb.device_va;
+        b.payload_data = MAGIC;
+        smsync::emit_monitor(setup, b);
+        setup.msg_long(smsync::mon_addr(dcore, mon_a, smsync::mon_reg::arm),
+                       sm_objs::mon_arm_for_sob(watch_sob, 1, true), cb::barrier::none);
+        setup.msg_long(smsync::mon_addr(dcore, mon_b, smsync::mon_reg::arm),
+                       sm_objs::mon_arm_for_sob(probe_sob, 1, true), cb::barrier::none);
+
+        cb::builder inc;
+        inc.msg_long(smsync::sob_addr(dcore, watch_sob), sm_objs::sob_obj_word(1, false, true),
+                     cb::barrier::none);
+
+        hlthunk_session::cb_buffer setup_cb{}, inc_cb{};
+        const uint32_t pay_s = (uint32_t) setup.bytes().size();
+        const uint32_t pay_i = (uint32_t) inc.bytes().size();
+        const bool     alloc_ok = s.alloc_cb(setup_cb, pay_s) && s.alloc_cb(inc_cb, pay_i);
+        if (!alloc_ok) {
+            printf("[S26 FAIL] cb alloc\n");
+            return 1;
+        }
+        memcpy(setup_cb.host, setup.bytes().data(), pay_s);
+        memcpy(inc_cb.host, inc.bytes().data(), pay_i);
+        const uint64_t seq_s = s.submit_group(&setup_cb, &pay_s, 1, qxa);
+        const uint64_t seq_i = s.submit_group(&inc_cb, &pay_i, 1, qya);
+        uint32_t       st    = 0xFFFF;
+        const bool     ok_s  = seq_s != 0 && s.wait(seq_s, g_timeout_us, &st);
+        const bool     ok_i  = seq_i != 0 && s.wait(seq_i, g_timeout_us, &st);
+        uint64_t       land  = ~0ull;
+        if (ok_s && ok_i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (;;) {
+                if (*obs == MAGIC) {
+                    land = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+                    break;
+                }
+                if ((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count() > 2000000ull) {
+                    break;
+                }
+                usleep(50);
+            }
+        }
+        // disarm both monitors (an armed monitor firing into a released buffer
+        // resets the card)
+        cb::builder dis;
+        dis.msg_long(smsync::mon_addr(dcore, mon_a, smsync::mon_reg::config), 0, cb::barrier::none);
+        dis.msg_long(smsync::mon_addr(dcore, mon_b, smsync::mon_reg::config), 0, cb::barrier::none);
+        hlthunk_session::cb_buffer dis_cb{};
+        const uint32_t pay_d = (uint32_t) dis.bytes().size();
+        if (s.alloc_cb(dis_cb, pay_d)) {
+            memcpy(dis_cb.host, dis.bytes().data(), pay_d);
+            s.submit_group(&dis_cb, &pay_d, 1, qxa);
+            s.free_cb(dis_cb);
+        }
+        s.free_cb(setup_cb);
+        s.free_cb(inc_cb);
+        s.free_cb(obs_cb);
+        if (t_fence) {
+            dccm_read(after);
+            printf("[S26 LBWPROBE fence] lbw=%d dccm[0x%x] before=0x%08x after=0x%08x core %u (%s)\n",
+                   (int) lbw, (uint32_t) (0xA290u + 0x14u * fence), before, after, qman_core,
+                   derr.c_str());
+            return after == 1 ? 0 : 1;
+        }
+        printf("[S26 LBWPROBE %s] lbw=%d word=0x%08x land_us=%lld (dcore %u qid %u/%u mon %u/%u sob %u/%u)\n",
+               land != ~0ull ? "FIRED" : "silent", (int) lbw, *obs, (long long) land, dcore, qxa, qya,
+               mon_a, mon_b, watch_sob, probe_sob);
+        return land != ~0ull ? 0 : 1;
+    }
+
+    cb::builder cons;
+    // the watch SOB must be 0 before the arm: the compare is `== 1`, and a
+    // stale SOB (any previous test may have left it non-zero) never equals 1.
+    // This is the two-word reset the card-proven gate uses (drop the long-SO
+    // bit, then a plain 0), on the consumer's own queue so it is ordered
+    // before the arm.
+    cons.msg_long(smsync::sob_addr(dcore, sob), sm_objs::SOB_LONG_RESET, cb::barrier::none);
+    cons.msg_long(smsync::sob_addr(dcore, sob), 0, cb::barrier::none);
+    cons.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::config),
+                  sm_objs::mon_config_word(/*long_sob*/ false, /*cq_en*/ false, (uint8_t) wrn,
+                                           /*lbw_en*/ lbw),
+                  cb::barrier::none);
+    cons.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_addrh), (uint32_t) (faddr >> 32),
+                  cb::barrier::none);
+    cons.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_addrl), (uint32_t) faddr,
+                  cb::barrier::none);
+    cons.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_data), 1, cb::barrier::none);
+    cons.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::arm),
+                  sm_objs::mon_arm_for_sob(sob, 1, /*equal*/ true), cb::barrier::none);
+    cons.fence((uint8_t) fence, 1, 1);
+    cons.nop();
+
+    cb::builder prod;
+    prod.msg_long(smsync::sob_addr(dcore, sob), sm_objs::sob_obj_word(1, false, true),
+                  cb::barrier::none);
+    prod.nop();
+
+    hlthunk_session::cb_buffer cbs[2] = {};
+    const uint32_t n_chunks = noinc ? 1u : 2u;
+    if (!s.alloc_cb(cbs[0], (uint32_t) cons.bytes().size()) ||
+        (n_chunks == 2 && !s.alloc_cb(cbs[1], (uint32_t) prod.bytes().size()))) {
+        printf("[S26 FAIL] CB alloc\n");
+        return 1;
+    }
+    memcpy(cbs[0].host, cons.bytes().data(), cons.bytes().size());
+    if (n_chunks == 2) {
+        memcpy(cbs[1].host, prod.bytes().data(), prod.bytes().size());
+    }
+    dump_cb("s26 consumer", cbs[0].host, (uint32_t) cons.bytes().size());
+    if (n_chunks == 2) {
+        dump_cb("s26 producer", cbs[1].host, (uint32_t) prod.bytes().size());
+    }
+
+    const uint32_t qx = env_u32("GAUDI_S26_QID_X", s.launch_qid());
+    const uint32_t qy = env_u32("GAUDI_S26_QID_Y", qx + 4);
+    const uint32_t pay_c = (uint32_t) cons.bytes().size();
+    const uint32_t pay_p = (uint32_t) prod.bytes().size();
+
+    // Two CSs, one queue each (a CS cannot span queues): the consumer is
+    // submitted FIRST and must stay busy in its QMAN until the producer's SOB
+    // increment lands. If the fence is a no-op it retires immediately.
+    const uint64_t seq_cons = s.submit_group(&cbs[0], &pay_c, 1, qx);
+    const uint64_t seq_prod = (n_chunks == 2) ? s.submit_group(&cbs[1], &pay_p, 1, qy) : 0;
+    uint32_t status = 0xFFFF;
+    const bool ok = seq_cons != 0 && (n_chunks == 1 || seq_prod != 0) &&
+                    s.wait(seq_cons, g_timeout_us, &status);
+    s.free_cb(cbs[0]);
+    if (n_chunks == 2) {
+        s.free_cb(cbs[1]);
+    }
+    if (!ok) {
+        printf("  diag: consumer seq=%llu status=%u (0=completed) producer seq=%llu\n",
+               (unsigned long long) seq_cons, status, (unsigned long long) seq_prod);
+    }
+    if (!ok) {
+        printf("[S26 FAIL] submit\n");
+        return 1;
+    }
+    printf("[S26 %s] CS retired (fence addr 0x%llx, mon %u, sob %u, fence %u, chunks %u)\n",
+           noinc ? "FAIL" : "PASS", (unsigned long long) faddr, mon, sob, fence, n_chunks);
+    return noinc ? 1 : 0;
+}
+
+
 // ⑥ sob_monitor_gate (h46 Item 0): is there a CP-side arm -> stall -> launch
 // form? The S24 dependency half assumes one. The packet set does not have an
 // SOB-conditional stall: PACKET_FENCE retires on the QMAN's own
@@ -8665,7 +8938,7 @@ int rung_mme_hello_mul() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference;\n                  GAUDI_MME_ARM=1 runs M8 arm 1: step 2's CB plus one fence-0\n                  increment immediate (PACKET_WAIT cycles=0 inc=1), no barrier\n                  and no PACKET_FENCE (retires / fence / output in one run);\n                  GAUDI_MME_ARM=2 runs M8 arm 2: the same CB as a scheduler\n                  ECB list through the scal CCB stream (qid 16 -> ARC31 ->\n                  SCHED_GROUP_MME_COMPUTE); prints the FW state and the\n                  28-byte ring program; inert without an in-process scal init.\n                  GAUDI_MME_CHAIN=1 runs that scal init on the same fd and\n                  process first (arm 2 forced), submits unchanged, and tears it\n                  down after the submit\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_MME_ARM     0 = step 2 as built (default); 1 = M8 arm 1: append the\n                    QMAN fence-0 increment packet (PACKET_WAIT cycles=0 inc=1);\n                    2 = M8 arm 2: the same CB as a scal-CCB ECB list\n  GAUDI_MME_CHAIN   1 = run the scal init on this fd before the arm-2 submit\n                    (forces arm 2; an explicit GAUDI_MME_ARM other than 2 is\n                    rejected), print the FW state before/after init and after\n                    the submit, and run the init teardown after the submit;\n                    default off (the rung is then byte-identical to before)\n  GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS  mme_hello_mul per-step SOB poll\n                    budget (default 200 / 1000)\n  GAUDI_MME_DT      8 = fp16 (default), 9 = bf16 (mme_hello_mul operands)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_fence0       S26: monitor payload+config+arm (action = write 1 to fence0)\n                  + packet_fence, with a cross-queue SOB as the producer;\n                  GAUDI_S26_NOINC=1 drops the producer as the control\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference;\n                  GAUDI_MME_ARM=1 runs M8 arm 1: step 2's CB plus one fence-0\n                  increment immediate (PACKET_WAIT cycles=0 inc=1), no barrier\n                  and no PACKET_FENCE (retires / fence / output in one run);\n                  GAUDI_MME_ARM=2 runs M8 arm 2: the same CB as a scheduler\n                  ECB list through the scal CCB stream (qid 16 -> ARC31 ->\n                  SCHED_GROUP_MME_COMPUTE); prints the FW state and the\n                  28-byte ring program; inert without an in-process scal init.\n                  GAUDI_MME_CHAIN=1 runs that scal init on the same fd and\n                  process first (arm 2 forced), submits unchanged, and tears it\n                  down after the submit\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_MME_ARM     0 = step 2 as built (default); 1 = M8 arm 1: append the\n                    QMAN fence-0 increment packet (PACKET_WAIT cycles=0 inc=1);\n                    2 = M8 arm 2: the same CB as a scal-CCB ECB list\n  GAUDI_MME_CHAIN   1 = run the scal init on this fd before the arm-2 submit\n                    (forces arm 2; an explicit GAUDI_MME_ARM other than 2 is\n                    rejected), print the FW state before/after init and after\n                    the submit, and run the init teardown after the submit;\n                    default off (the rung is then byte-identical to before)\n  GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS  mme_hello_mul per-step SOB poll\n                    budget (default 200 / 1000)\n  GAUDI_MME_DT      8 = fp16 (default), 9 = bf16 (mme_hello_mul operands)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -8722,6 +8995,8 @@ int main(int argc, char ** argv) {
         rc = rung_add_launch();
     } else if (rung == "sob_chain") {
         rc = rung_sob_chain();
+    } else if (rung == "sob_fence0") {
+        rc = rung_sob_fence0();
     } else if (rung == "sob_monitor_gate") {
         rc = rung_sob_monitor_gate();
     } else if (rung == "arc_queue") {
