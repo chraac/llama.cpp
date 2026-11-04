@@ -7707,6 +7707,10 @@ int rung_mme_hello_mul() {
     // for >= 1 (not ==) so it cannot miss that edge, and the SOB is zeroed
     // again before step 2 and at teardown, so nothing can wrap.
     auto put_sync = [](uint32_t * d, uint32_t sob_addr, bool null_desc) {
+        // h53 measured clearing byte 0x141 bit 7 (dword bit 15) =
+        // masterWaitForSlaveFence (0x1BF7F -> 0x13F7F): NOTHING changed — same
+        // BUSY CB, same one-output-half store, same SOB. The fence is ruled out
+        // as the sole blocker, so the template's value is restored here.
         d[0x140 / 4 + 0] = null_desc ? 0x40u : 0x1BF7Fu;
         d[0x140 / 4 + 1] = sob_addr;  // lower 32 bits of the SOB address
         d[0x140 / 4 + 2] = 0x80000001u;
