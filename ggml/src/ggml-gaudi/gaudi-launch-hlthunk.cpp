@@ -164,6 +164,12 @@ class hlthunk_launcher final : public launcher {
         // CP_FENCE<i>_RDATA_<stream>, then packet_fence. Only same-dcore
         // dependencies qualify: an SM monitor watches its own dcore's SOBs.
         order_fence_ = env_on("GGML_GAUDI_ORDER_FENCE");
+        // one-variable probe (§16): move ONLY the descriptor's SO address and
+        // keep so.message = 0, i.e. no ordering signal at all. If the plain path
+        // stays coherent the address is free and the carrier's breakage is the
+        // value it writes; if it corrupts, the SO address is the launcher's CS
+        // completion signal and the carrier cannot borrow the field.
+        order_so_move_ = env_on("GGML_GAUDI_ORDER_SO_ADDR");
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_SO_BASE"); v != nullptr && v[0] != '\0') {
             order_so_base_ = (uint32_t) strtoul(v, nullptr, 0) & 0x1FFF;
         }
@@ -839,7 +845,7 @@ class hlthunk_launcher final : public launcher {
                     // counter was one of the words that made every pass image
                     // different — dropping it is what lets a CB be reused.
                 }
-                const uint32_t so_addr = order_fence_
+                const uint32_t so_addr = (order_fence_ || order_so_move_)
                                              ? order_so_off(dcore, qid)
                                              : (so_fixed != 0 ? (uint32_t) so_fixed
                                                               : (uint32_t) gaudi_so_addr(dcore, slot));
@@ -1506,6 +1512,7 @@ class hlthunk_launcher final : public launcher {
     const loaded_kernel * wait_nop_kernel_ = nullptr;  // h28 probe A: a wait chunk that does not wait
     const loaded_kernel * signal_kernel_ = nullptr;  // TPC-side completion publish
     bool                              order_fence_    = false;  // S26: fence gate instead of the wait chunk
+    bool                              order_so_move_  = false;  // S26 §16 probe: move only so.addr
     uint32_t                          order_so_base_  = 0x200;  // SOB index offset for the ordering counters
     uint32_t                          order_mon_base_ = 1024;   // monitor id base (per dcore SM)
     uint64_t                          fence_arms_     = 0;      // arm CBs pushed
@@ -2412,6 +2419,14 @@ class hlthunk_launcher final : public launcher {
             // keep h29's bookkeeping honest: the carry word is published by the
             // kernel prologue of the next chunk, not here
             pub_put(qid, carry);
+        }
+        if (env_on("GGML_GAUDI_ORDER_FENCE_TRACE")) {
+            fprintf(stderr, "[s26-arm] qid %u dcore %u seq %u mon %u fence0 0x%llx producers %zu",
+                    qid, dcore, oseq, mon0, (unsigned long long) order_fence_addr(qid, 0), pq.size());
+            for (uint32_t q : pq) {
+                fprintf(stderr, " (qid %u sob %u)", q, order_so_idx(q));
+            }
+            fprintf(stderr, "\n");
         }
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: arm qid %u dcore %u seq %u: %zu monitor(s), fence 0..%zu\n", qid,

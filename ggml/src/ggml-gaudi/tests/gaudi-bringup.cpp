@@ -3028,6 +3028,37 @@ int rung_so_signal() {
     return (so_inc_ok && level_ok) ? 0 : 1;
 }
 
+// ⑧ so_read — print cfg words, nothing else. Used to look at what a previous
+// process left in an SM register (e.g. the ordering SOBs a failed carrier pass
+// wrote, or did not write), without re-running it.
+int rung_so_read() {
+    const char * a = getenv("GAUDI_SO_READ_ADDR");
+    if (a == nullptr || a[0] == '\0') {
+        printf("[SOREAD FAIL] GAUDI_SO_READ_ADDR=<hex> [GAUDI_SO_READ_WORDS=n]\n");
+        return 1;
+    }
+    const uint64_t addr = strtoull(a, nullptr, 0);
+    uint32_t       words = 1;
+    if (const char * w = getenv("GAUDI_SO_READ_WORDS"); w != nullptr && w[0] != '\0') {
+        words = (uint32_t) strtoul(w, nullptr, 0);
+    }
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    if (fd < 0) {
+        printf("[SOREAD FAIL] open\n");
+        return 1;
+    }
+    int rc = 0;
+    for (uint32_t i = 0; i < words; i++) {
+        uint32_t   v  = 0;
+        const bool ok = gaudi_cfg_read(fd, addr + 4ull * i, &v);
+        printf("[SOREAD] 0x%llx = 0x%08x%s\n", (unsigned long long) (addr + 4ull * i), ok ? v : 0,
+               ok ? "" : " [read failed]");
+        rc |= ok ? 0 : 1;
+    }
+    hlthunk_close(fd);
+    return rc;
+}
+
 int rung_gemv_probe() {
     const uint32_t k = gemv_env_u32("GAUDI_GEMV_K", 256);
     const uint32_t n = gemv_env_u32("GAUDI_GEMV_N", 16);
@@ -9397,6 +9428,8 @@ int main(int argc, char ** argv) {
         rc = rung_sob_chain();
     } else if (rung == "sob_fence0") {
         rc = rung_sob_fence0();
+    } else if (rung == "so_read") {
+        rc = rung_so_read();
     } else if (rung == "so_signal") {
         rc = rung_so_signal();
     } else if (rung == "sob_monitor_gate") {
