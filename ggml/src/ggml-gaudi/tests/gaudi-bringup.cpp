@@ -8257,10 +8257,17 @@ int rung_mme_hello_mul() {
                ecb_list_size_word(ECB_CHUNK_SIZE, true, true), stat_w0, stat_w0 & 0xFu);
         if (!ss->submit_packet(program, sizeof(program), &err)) {
             printf("[MME ARM2] submit_packet: %s\n", err.c_str());
+            scal_stream::release(fd);
             return false;
         }
         printf("[MME ARM2] PI %u rung on stream %u (no CS on this path)\n", ss->pi(),
                ss->stream_id());
+        // Release like rung_scal_stream does. acquire() registers an atexit
+        // handler that clears the registry; without this release the registry's
+        // static destructor tears the map down first and the handler then frees
+        // it again ("double free detected in tcache 2", seen 2026-11-04 on rev
+        // e441f121e, after the probe had already printed its verdict).
+        scal_stream::release(fd);
         return true;
     };
 
