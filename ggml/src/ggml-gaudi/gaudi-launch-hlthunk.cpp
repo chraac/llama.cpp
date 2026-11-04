@@ -2865,11 +2865,12 @@ class hlthunk_launcher final : public launcher {
                 // fence counter the CB is waiting on.
                 const order_dbg_arm & a = order_dbg_last_;
                 for (int k = 0; k < 20; k++) {
-                    uint32_t sob = 0, armv = 0, sts = 0, fen = 0;
+                    uint32_t sob = 0, armv = 0, sts = 0, fen = 0, cfg = 0;
                     const uint32_t p0 = a.pq[0];
                     const uint64_t sob_abs = 0x1000007F00000000ull | order_so_off(gaudi2_qid_dcore(p0), p0);
                     const uint64_t arm_abs = smsync::mon_addr(a.dcore, a.mon0, smsync::mon_reg::arm);
                     const uint64_t sts_abs = sm_glbl::objs_base(a.dcore) + sm_objs::MON_STATUS_REG + (uint64_t) a.mon0 * 4;
+                    const uint64_t cfg_abs = smsync::mon_addr(a.dcore, a.mon0, smsync::mon_reg::config);
                     const uint64_t fen_abs = order_fence_addr(a.cqid, 0);
                     hl_debug_args mode{};
                     mode.op = GAUDI_HL_DEBUG_OP_SET_MODE; mode.enable = 1;
@@ -2884,10 +2885,10 @@ class hlthunk_launcher final : public launcher {
                         return hlthunk_debug(session_->fd(), &d) == 0;
                     };
                     const bool ok_all = rd(sob_abs, &sob) && rd(arm_abs, &armv) && rd(sts_abs, &sts) &&
-                                        rd(fen_abs, &fen);
-                    fprintf(stderr, "[s26-poll %2d] sob(pq%u)=0x%08x arm(mon%u)=0x%08x status=0x%08x "
-                            "fence(cq%u,f0)=0x%08x%s\n", k, p0, sob, a.mon0, armv, sts, a.cqid, fen,
-                            ok_all ? "" : " [read failed]");
+                                        rd(fen_abs, &fen) && rd(cfg_abs, &cfg);
+                    fprintf(stderr, "[s26-poll %2d] sob(pq%u)=0x%08x mon%u: cfg=0x%08x arm=0x%08x "
+                            "status=0x%08x fence(cq%u,f0)=0x%08x%s\n", k, p0, sob, a.mon0, cfg, armv,
+                            sts, a.cqid, fen, ok_all ? "" : " [read failed]");
                     usleep((useconds_t) (order_poll_ms_ * 1000));
                 }
             }

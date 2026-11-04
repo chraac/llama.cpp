@@ -3036,12 +3036,23 @@ int rung_so_signal() {
                            sm_objs::mon_arm_for_sob(sob_idx, 7, /*equal*/ true), cb::barrier::none);
             if (submit_cb(setup, "arm on the engine's SO (zeroed)") &&
                 launch(c_va, 7u, "control to SRAM (SO = 7)")) {
-                if (submit_cb(setup, "re-arm (level) after the engine write")) {
+                // EDGE ONLY: no re-arm. If this is silent while the next
+                // (level) arm fires, an engine SO write does not wake the
+                // comparator — only an LBW write does — and the carrier needs
+                // its publisher to be an LBW action, not the descriptor.
+                for (int i = 0; i < 200 && *obs != MAGIC; i++) {
+                    usleep(50);
+                }
+                engine_fired = *obs == MAGIC;
+                bool level_after = false;
+                if (!engine_fired && submit_cb(setup, "level re-arm after the engine write")) {
                     for (int i = 0; i < 200 && *obs != MAGIC; i++) {
                         usleep(50);
                     }
+                    level_after = *obs == MAGIC;
                 }
-                engine_fired = *obs == MAGIC;
+                printf("[SOSIG VERDICT] engine write as an EDGE: %s; as a LEVEL: %s\n",
+                       engine_fired ? "fires" : "silent", level_after ? "fires" : "silent");
             }
             cb::builder dis;
             dis.msg_long(smsync::mon_addr(dcore, ids.mon, smsync::mon_reg::config), 0,
