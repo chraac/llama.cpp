@@ -1,19 +1,23 @@
 // concat_f32_gaudi2.c — GGML_OP_CONCAT along dim 0, f32 (h54).
 //
-//   in  : a {N0, N1, N2, N3} f32, b {N1b, N1, N2, N3} f32 (arbitrary element
-//         strides on every axis; N1..N3 must agree)
+//   in  : a {N0, N1, N2, N3} f32, b {N1b, N1, N2, N3} f32 (dim0 contiguous;
+//         explicit element strides on dims 1..3 only)
 //   out : {N0 + N1b, N1, N2, N3} f32, freshly allocated and contiguous
 //
 // dst[d, i1, i2, i3] = a[d, ...]              for d < N0
 //                      b[d - N0, ...]         otherwise
 //
-// The 27B's delta tower feeds `ggml_transpose(qkv_mixed)` as `b`: its dim0
-// stride is the whole 10 240-wide row (40 960 B), and its dim1 stride is one
-// element. ggml calls that tensor contiguous at n_tok == 1 only because
-// ggml_is_contiguous_m_n skips the nb[0] check when ne0 == blck_size; a flat
-// copy kernel would pass decode and silently mis-read prefill. Both operands
-// are therefore declared with explicit element strides and the copy is a
-// strided dim-0 row interleave, never a flat stream.
+// Scope: the claim admits only dim0-contiguous sources (nb[0] == 4). The
+// tensor unit does not walk a non-unit dim0 stride (card-measured "63 of 64
+// k-terms read back 0", kernels/gemv_lanes_gaudi2.c:11-15; the K5 repack rule
+// in gaudi-ops.cpp:50-52), so the delta tower's `ggml_transpose(qkv_mixed)`
+// source — dim0 stride = the whole 10 240-wide row (40 960 B) — cannot be read
+// by a 64-lane run along tokens and is deliberately NOT claimed (h54 sim: it
+// read dense garbage). That form stays on the CPU until a shuffle-based
+// transpose kernel exists (h54 Option 3).
+//
+// Dims 1..3 keep explicit element strides so a padded row stride (the
+// conv-state view) copies correctly.
 //
 // Index space: dim0 = N1, dim1 = N2, dim2 = N3 — one work item per row. The
 // kernel walks each row as two independent 64-lane runs (a then b), so a block

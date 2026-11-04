@@ -3739,11 +3739,14 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
             }
         case GGML_OP_CONCAT:
             {
-                // h54: dim-0 row interleave (the delta tower's conv state +
-                // transposed qkv concat). Both sources keep their own element
-                // strides: at prefill the transpose's dim0 stride is the whole
-                // 10 240-wide row (40 960 B), and the ne0 == blck_size
-                // contiguity loophole at n_tok == 1 must never be relied on.
+                // h54: dim-0 row interleave, dense dim0 only. The claim admits
+                // nb[0] == 4 on both sources: the tensor unit does not walk a
+                // non-unit dim0 stride (gaudi-ops.cpp:50-52,
+                // kernels/gemv_lanes_gaudi2.c:11-15), so the delta tower's
+                // transposed qkv (dim0 stride = the whole 10 240-wide row at
+                // prefill) is not claimable and stays on the CPU. Dims 1..4
+                // keep explicit element strides so a padded row stride (the
+                // conv-state view) still copies correctly.
                 const ggml_tensor * a = dst->src[0];
                 const ggml_tensor * b = dst->src[1];
                 if (a == nullptr || b == nullptr || l.device_fd() < 0) {
@@ -3776,41 +3779,6 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 d.tensors[2]     = gaudi_tensor_view(dst, fd);
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
-                return l.launch(d) == 0;
-            }
-        case GGML_OP_SSM_CONV:
-            {
-                // h54: depthwise d_conv-tap sliding dot. The 64 lanes are
-                // channels, so conv_x and the weight are described as
-                // transposed views (element strides explicit) and each tap is
-                // one FMA into a 64-channel accumulator.
-                const ggml_tensor * sx = dst->src[0];
-                const ggml_tensor * c  = dst->src[1];
-                if (sx == nullptr || c == nullptr || l.device_fd() < 0) {
-                    return false;
-                }
-                const int      fd = l.device_fd();
-                const uint32_t es = 4;
-                const uint32_t dh = (uint32_t) c->ne[1];   // d_inner
-                const uint32_t dc = (uint32_t) c->ne[0];   // d_conv, generic
-                const uint32_t ncs = (uint32_t) sx->ne[0]; // d_conv - 1 + n_t
-                const uint32_t nt = (uint32_t) dst->ne[1];
-                const uint32_t ns = (uint32_t) dst->ne[2];
-
-                ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = "ggml_ssm_conv_f32";
-                d.index_space[0] = (dh + 63) / 64;
-                d.index_space[1] = nt;
-                d.index_space[2] = ns;
-                // conv_x as {DH, NCS, NS} strides {NCS, 1, NCS*DH}
-                d.tensors[0] = { gaudi_tensor_addr(sx, fd), { dh, ncs, ns > 1 ? ns : 0u, 0, 0 }, es,
-                                 { ncs, 1, ncs * dh, 0, 0 } };
-                // weight as {DH, DC} strides {DC, 1}
-                d.tensors[1] = { gaudi_tensor_addr(c, fd), { dh, dc, 0, 0, 0 }, es,
-                                 { dc, 1, 0, 0, 0 } };
-                d.tensors[2] = gaudi_tensor_view(dst, fd);
-                d.n_inputs   = 2;
-                d.n_outputs  = 1;
                 return l.launch(d) == 0;
             }
         default:

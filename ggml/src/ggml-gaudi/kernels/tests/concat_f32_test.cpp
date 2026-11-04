@@ -1,12 +1,19 @@
 // kernels/tests/concat_f32_test.cpp — sim golden-value test for
 // concat_f32_gaudi2 (h54).
 //
-// The dim-0 interleave must reproduce both sources exactly, and the load-
-// bearing case is the delta tower's transposed source 1: its logical dims are
-// {n_tok, channels} while every element of a logical row sits `d1` elements
-// apart. A kernel that assumed contiguous rows would pass a decode-shaped
-// (n_tok == 1) case and corrupt prefill, so the transposed form is tested with
-// n_tok == 1 and n_tok > 1, plus a padded-stride source 0 and a 64-lane tail.
+// The dim-0 interleave must reproduce both sources exactly for the forms the
+// claim admits: both sources contiguous along dim0 (nb[0] == 4), any padding
+// on the higher axis strides, and a 64-lane tail.
+//
+// NOT tested because the claim rejects it: the delta tower's
+// `ggml_transpose(qkv)` source (logical {n_tok, channels} with dim0 stride =
+// the whole channel row). The TPC tensor unit does not walk a non-unit dim0
+// stride — card-measured "63 of 64 k-terms read back 0"
+// (kernels/gemv_lanes_gaudi2.c:11-15), the K5 repack rule in
+// gaudi-ops.cpp:50-52 — and the h54 sim reproduced it byte-for-byte: a 64-lane
+// token run read dense garbage (element 0 right, element 1 wrong). That form
+// stays on the CPU until a shuffle-based transpose kernel exists (h54
+// Option 3); the transposed cases here were removed together with the claim.
 
 #include <vector>
 
@@ -20,27 +27,21 @@ using ggml::gaudi::simtest::SimTensor;
 namespace {
 
 // n0/n1: dim-0 extents of the two sources; d1/d2: the higher axes.
-// transposed_b: b is the delta tower's ggml_transpose(qkv) view (logical
-//               {n1, d1, d2}, element strides {d1, 1, d1*n1}).
-// pad_a:        extra elements per source-0 row (the op gate's padded views).
-void run_concat_case(uint64_t n0, uint64_t n1, uint64_t d1, uint64_t d2, bool transposed_b,
-                     uint64_t pad_a) {
+// pad_a: extra elements per source-0 row (the op gate's padded views).
+void run_concat_case(uint64_t n0, uint64_t n1, uint64_t d1, uint64_t d2, uint64_t pad_a) {
     const uint64_t nd       = n0 + n1;
     const uint64_t stride_a = n0 + pad_a;
 
     SimTensor a({stride_a, d1, d2}, tpc_lib_api::DATA_F32);
-    SimTensor b({n1, d1, d2}, tpc_lib_api::DATA_F32);  // see the stride override below
+    SimTensor b({n1, d1, d2}, tpc_lib_api::DATA_F32);
     SimTensor out({nd, d1, d2}, tpc_lib_api::DATA_F32);
 
     // a[logical i0, i1, i2] = i0 + i1*stride_a + i2*stride_a*d1
     auto a_at = [&](uint64_t i0, uint64_t i1, uint64_t i2) -> size_t {
         return (size_t) i0 + (size_t) i1 * stride_a + (size_t) i2 * stride_a * d1;
     };
-    // b: transposed logical {n1, d1, d2}: element (i0, i1, i2) at
-    // i0*d1 + i1 + i2*d1*n1 (the delta tower's ggml_transpose(qkv) view)
     auto b_at = [&](uint64_t i0, uint64_t i1, uint64_t i2) -> size_t {
-        return transposed_b ? (size_t) i0 * d1 + (size_t) i1 + (size_t) i2 * d1 * n1
-                            : (size_t) i0 + (size_t) i1 * n1 + (size_t) i2 * n1 * d1;
+        return (size_t) i0 + (size_t) i1 * n1 + (size_t) i2 * n1 * d1;
     };
     auto o_at = [&](uint64_t i0, uint64_t i1, uint64_t i2) -> size_t {
         return (size_t) i0 + (size_t) i1 * nd + (size_t) i2 * nd * d1;
@@ -68,21 +69,15 @@ void run_concat_case(uint64_t n0, uint64_t n1, uint64_t d1, uint64_t d2, bool tr
     h.load_tensor(&h.in_defs.inputTensors[1], b);
     h.in_defs.outputTensorNr = 1;
     h.load_tensor(&h.in_defs.outputTensors[0], out);
-    // logical dims: a {n0, d1, d2} (a's buffer may have a padded row stride);
-    // b and out are already declared with their logical extents
+    // logical dims: a {n0, d1, d2} — its buffer may have a padded row stride
     h.in_defs.inputTensors[0].geometry.maxSizes[0] = n0;
 
     ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_CONCAT_F32), tpc_lib_api::GLUE_SUCCESS);
 
     std::vector<tpc_tests::TensorDesc2> descs = { a.descriptor(), b.descriptor(), out.descriptor() };
-    // a: logical width n0, row stride stride_a
+    // a: logical width n0, row stride stride_a (dim0 stays contiguous)
     descs[0].dimDescriptors[0].size   = (uint32_t) n0;
     descs[0].dimDescriptors[1].stride = (uint32_t) stride_a;
-    if (transposed_b) {
-        // b: swap the logical dims 0/1 so a lane block walks tokens at stride d1
-        descs[1].dimDescriptors[0].stride = (uint32_t) d1;
-        descs[1].dimDescriptors[1].stride = 1;
-    }
     h.run(descs);
 
     for (uint64_t i2 = 0; i2 < d2; i2++) {
@@ -101,17 +96,9 @@ void run_concat_case(uint64_t n0, uint64_t n1, uint64_t d1, uint64_t d2, bool tr
 
 }  // namespace
 
-// model-shaped decode: conv_kernel-1 = 3, one token, transposed qkv source
-TEST(ConcatF32Gaudi2, TransposedSrc1OneToken) { run_concat_case(3, 1, 8, 1, true, 0); }
-// same tensor at prefill: n_tok > 1 is the case the contiguity loophole hides
-TEST(ConcatF32Gaudi2, TransposedSrc1Prefill) { run_concat_case(3, 5, 8, 1, true, 0); }
-// transposed source with two sequences (3-D)
-TEST(ConcatF32Gaudi2, TransposedSrc1MultiPlane) { run_concat_case(3, 7, 10, 2, true, 0); }
-// transposed source long enough to need a second (partial) 64-lane block
-TEST(ConcatF32Gaudi2, TransposedSrc1Wide) { run_concat_case(3, 70, 8, 1, true, 0); }
 // dense source 1 (the MTP concat's form)
-TEST(ConcatF32Gaudi2, DenseDim0) { run_concat_case(3, 5, 8, 1, false, 0); }
+TEST(ConcatF32Gaudi2, DenseDim0) { run_concat_case(3, 5, 8, 1, 0); }
 // padded source-0 row stride (the op gate's `v & 1` views)
-TEST(ConcatF32Gaudi2, PaddedSrc0) { run_concat_case(5, 4, 6, 1, false, 3); }
+TEST(ConcatF32Gaudi2, PaddedSrc0) { run_concat_case(5, 4, 6, 1, 3); }
 // both runs wider than one 64-lane block and a non-64-aligned boundary
-TEST(ConcatF32Gaudi2, WideRows) { run_concat_case(100, 70, 8, 1, false, 0); }
+TEST(ConcatF32Gaudi2, WideRows) { run_concat_case(100, 70, 8, 1, 0); }
