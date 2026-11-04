@@ -2940,6 +2940,72 @@ int rung_so_signal() {
                    : (so_inc_ok ? "THE ENGINE INCREMENTS AN SOB ON RETIREMENT"
                                 : "NO COMPLETION SIGNAL"));
 
+    // (c) the message encoding. 0x80000001 adds 1; if the low bits are a VALUE
+    // and bit 31 selects add-vs-write, then `so.message = seq` writes the
+    // pass sequence — which is the carrier's ideal: no per-pass reset, no
+    // counting, no arm-versus-reset race, and a stale value is always < seq.
+    // Arm A writes 0x1234; arm B then adds 1 (0x1235) if both semantics hold.
+    uint32_t so_w = 0, so_w1 = 0;
+    reset.msg_long(so_abs, sm_objs::SOB_LONG_RESET, cb::barrier::none);
+    reset.msg_long(so_abs, 0, cb::barrier::none);
+    const bool w_ok = submit_cb(reset, "SO reset for the write arm") &&
+                      launch(c_va, 0x00001234u, "control to SRAM (SO = 0x1234)") &&
+                      gaudi_cfg_read(fd, so_abs, &so_w);
+    const bool w1_ok = w_ok && launch(c_va, 0x80000001u, "control to SRAM (SO +1 after write)") &&
+                       gaudi_cfg_read(fd, so_abs, &so_w1);
+    printf("[SOSIG VERDICT] SO message encoding: write(0x1234) -> 0x%08x%s; then add-1 -> 0x%08x%s :: %s\n",
+           w_ok ? so_w : 0, w_ok ? "" : " [failed]", w1_ok ? so_w1 : 0, w1_ok ? "" : " [failed]",
+           (w_ok && w1_ok && so_w == 0x1234u) ? "WRITE-VALUE WORKS (bit31 = add)"
+           : (w_ok && so_w == 1u)              ? "message IS ONLY an add counter (0x1234 read as 1)"
+                                               : "INCONCLUSIVE");
+
+    // (d) level or edge at ARM time? The carrier arms monitors while producer
+    // chunks are already in flight, so a monitor that only fires on a *later*
+    // write would miss a producer that retired first. Arm on an SOB that
+    // already satisfies the threshold and watch a memory payload: fire =>
+    // arming compares the current value, and the carrier keeps the existing
+    // submission order; silent => it is edge-triggered and every arm must
+    // precede every producer chunk (a pass-wide pre-pass).
+    bool level_ok = false;
+    {
+        const uint32_t sob_idx = (uint32_t) (0x6D8 / 4) + so_slot;
+        smsync::sm_ids & pool  = smsync::sm_ids::instance();
+        hlthunk_session::cb_buffer obs_cb{};
+        if (pool.ensure(fd, dcore, &s.hw_ip()) && s.alloc_cb(obs_cb, 64)) {
+            memset(obs_cb.host, 0, 64);
+            volatile uint32_t * obs = (volatile uint32_t *) obs_cb.host;
+            constexpr uint32_t MAGIC = 0x4C56454Cu;  // 'LEVEL'
+            const smsync::sm_id_range ids = pool.acquire(dcore, 1);
+            cb::builder setup;
+            setup.msg_long(so_abs, sm_objs::SOB_LONG_RESET, cb::barrier::none);
+            setup.msg_long(so_abs, 5, cb::barrier::none);  // already past the threshold
+            smsync::monitor_desc m{};
+            m.dcore        = dcore;
+            m.mon_id       = ids.mon;
+            m.config       = sm_objs::mon_config_word(false, false, 0, true);
+            m.payload_addr = obs_cb.device_va;
+            m.payload_data = MAGIC;
+            smsync::emit_monitor(setup, m);
+            setup.msg_long(smsync::mon_addr(dcore, ids.mon, smsync::mon_reg::arm),
+                           sm_objs::mon_arm_for_sob(sob_idx, 3, /*equal*/ false), cb::barrier::none);
+            if (submit_cb(setup, "level-trigger arm (SOB=5, arm >=3)")) {
+                for (int i = 0; i < 400 && *obs != MAGIC; i++) {
+                    usleep(50);
+                }
+                level_ok = *obs == MAGIC;
+            }
+            cb::builder dis;
+            dis.msg_long(smsync::mon_addr(dcore, ids.mon, smsync::mon_reg::config), 0,
+                         cb::barrier::none);
+            submit_cb(dis, "disarm");
+            s.free_cb(obs_cb);
+        }
+        printf("[SOSIG VERDICT] arm on an already-satisfied SOB: %s :: %s\n",
+               level_ok ? "FIRED" : "silent",
+               level_ok ? "LEVEL-TRIGGERED (order-tolerant arming)"
+                        : "EDGE-TRIGGERED (arms must precede every producer chunk)");
+    }
+
     // (a) the kernel-store route, kept because it was measured first and its
     // negative is the reason (b) matters: a TPC global store to the SM window
     // is dropped without a fault, so the h29 prologue cannot publish there.
@@ -2956,7 +3022,10 @@ int rung_so_signal() {
                store_ok ? "REACHES THE SM" : "DROPPED (no fault)");
     }
     hlthunk_close(fd);
-    return so_inc_ok ? 0 : 1;
+    // the decisive arms: the engine signals on retirement, and a monitor armed
+    // past the threshold still fires (which is what lets the carrier keep the
+    // existing submission order).
+    return (so_inc_ok && level_ok) ? 0 : 1;
 }
 
 int rung_gemv_probe() {
