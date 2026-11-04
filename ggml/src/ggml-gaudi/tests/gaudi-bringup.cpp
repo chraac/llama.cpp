@@ -7731,8 +7731,18 @@ int rung_mme_hello_mul() {
             d[off / 4]     = (uint32_t) (v & 0xFFFFFFFFu);
             d[off / 4 + 1] = (uint32_t) (v >> 32);
         };
-        put64(0x000, c_va);  // baseAddrCOut1 (storeEn1 = 0, unused)
-        put64(0x008, c_va);  // baseAddrCOut0
+        // h54 one-variable probe: the second output store. The engine writes
+        // only the even spatial rows from COut0 (w0, w2, ...: 65 536 of
+        // 131 072 elements); `createHardcodedDesc`'s second-core offset
+        // `cCoreOffset = dimK` (mme_descriptor_generator.cpp:229) is exactly
+        // one spatial row, and the AGU walk converts element offsets to bytes
+        // with `<< logElementSize` (mme_agu_simulator.cpp:402-406), so COut1
+        // names the odd-row half at +DIM_K elements = +512 B (fp16 and bf16
+        // are both 2 B). MmeAddress.addr is a byte VA: the generator does
+        // `baseAddr += addr` with the tensor's device VA
+        // (mme_descriptor_generator_base.cpp:555).
+        put64(0x000, c_va + 2ull * DIM_K);  // baseAddrCOut1: odd spatial rows
+        put64(0x008, c_va);                 // baseAddrCOut0: even spatial rows
         put64(0x010, a_va);  // baseAddrA
         put64(0x018, b_va);  // baseAddrB
 
@@ -7744,8 +7754,9 @@ int rung_mme_hello_mul() {
         // header 0x028: transA, advanceA, advanceC, aguReadsA = SB0|SB4,
         // aguReadsB = SB2|SB3, doubleAccums, storeEn0, dtype in/out (bits 24-31);
         // 0x02C: swapBaseAndOffset A/Out, partialHeight A = tetris (16),
-        // B = conv_loop_3 (8)
-        d[0x028 / 4] = (dtype << 24) | (dtype << 28) | 0x006C8815u;
+        // B = conv_loop_3 (8). h54: storeEn1 = header bit 23 (byte 2 bit 7 of
+        // _MmeHeader, specs/gaudi2/mme.h:111-112) turns on the COut1 store.
+        d[0x028 / 4] = (dtype << 24) | (dtype << 28) | 0x00EC8815u;
         d[0x02C / 4] = 0x08100005u;
 
         // EU routing 0x030 master / 0x034 slave (SB0/2/3/4 + in0/in1, sb2/3 out)
