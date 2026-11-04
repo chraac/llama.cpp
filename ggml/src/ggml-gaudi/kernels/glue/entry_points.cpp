@@ -70,6 +70,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_end},
     {_binary___gemv_q6_k_lanes_tok2_gaudi2_o_start, _binary___gemv_q6_k_lanes_tok2_gaudi2_o_end},
     {_binary___concat_f32_gaudi2_o_start, _binary___concat_f32_gaudi2_o_end},
+    {_binary___shuffle_transpose_f32_gaudi2_o_start, _binary___shuffle_transpose_f32_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -121,6 +122,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q8_0_lanes_splitk4_tok2",
     "ggml_gemv_q6_k_lanes_tok2",
     "ggml_concat_f32_gaudi2",
+    "ggml_shuffle_transpose_f32_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1640,6 +1642,45 @@ tpc_lib_api::GlueCodeReturn instantiate_concat_f32(const tpc_lib_api::HabanaKern
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_CONCAT_F32], out_defs);
 }
 
+// h57 item 0: f32 transpose, 16x16 register tiles.
+//   in  src {N, M} f32   (dim0 = N source columns)
+//   out dst {M, N} f32   (dim0 = M destination columns)
+// dst[c][r] = src[r][c].
+// Index space: ONE work item (all geometry 1) — the kernel walks the whole tile
+// grid itself, so there is no per-work-item coordinate to map. Both tensors are
+// declared whole-plane (a == 0) because the kernel's lane loads/stores cover
+// dim0 ranges rather than slices; the m/M guard is inside the kernel.
+tpc_lib_api::GlueCodeReturn instantiate_shuffle_transpose_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                             tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 1 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t n = in_defs->inputTensors[0].geometry.maxSizes[0];   // source columns
+    const uint64_t m = in_defs->inputTensors[0].geometry.maxSizes[1];   // source rows
+    if (n == 0 || m == 0 ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != m ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != n) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank = 5;
+    for (int d = 0; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, n);
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 1, m);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 0, m);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 1, n);
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_SHUFFLE_TRANSPOSE_F32], out_defs);
+}
+
 // h21: gated delta net (GDA gate form, K = 1).
 //   in  q {S_v,H_q,T}, k {S_v,H_k,T}, v {S_v,H,T}, g {1,H,T}, beta {1,H,T},
 //       s_in {S_v,S_v,H}
@@ -1943,6 +1984,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_gdn_block_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CONCAT_F32:
                     return ggml::gaudi::glue::instantiate_concat_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SHUFFLE_TRANSPOSE_F32:
+                    return ggml::gaudi::glue::instantiate_shuffle_transpose_f32(in_defs, out_defs);
             }
         }
     }

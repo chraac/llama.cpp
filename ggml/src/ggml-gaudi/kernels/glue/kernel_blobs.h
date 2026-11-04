@@ -138,4 +138,7 @@ extern unsigned char _binary___gemv_q6_k_lanes_tok2_gaudi2_o_end[];
 // h54: dim-0 CONCAT (dense dim0, padded higher-axis strides)
 extern unsigned char _binary___concat_f32_gaudi2_o_start[];
 extern unsigned char _binary___concat_f32_gaudi2_o_end[];
+// h57 item 0: 16x16 register-tile f32 transpose (SHUFFLE + sel)
+extern unsigned char _binary___shuffle_transpose_f32_gaudi2_o_start[];
+extern unsigned char _binary___shuffle_transpose_f32_gaudi2_o_end[];
 }

@@ -124,7 +124,10 @@ enum ggml_gaudi2_kernel : uint32_t {
     // form is not claimable -- the tensor unit does not walk a non-unit dim0
     // stride; see gaudi-ops.cpp:50-52)
     GGML_GAUDI2_KERNEL_CONCAT_F32    = 47,
-    GGML_GAUDI2_KERNEL_COUNT    = 48,
+    // h57 item 0: f32 16x16 register-tile transpose (SHUFFLE broadcast + sel).
+    // Not claimed by a ggml op yet -- item 1 wires it into the CONCAT src1 form.
+    GGML_GAUDI2_KERNEL_SHUFFLE_TRANSPOSE_F32 = 48,
+    GGML_GAUDI2_KERNEL_COUNT    = 49,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
