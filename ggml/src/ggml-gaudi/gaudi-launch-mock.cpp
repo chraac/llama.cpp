@@ -996,6 +996,118 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // h54: GGML_OP_CONCAT along dim 0. a and b carry explicit element strides
+    // (the delta tower's b is the transposed qkv view), the output is dense.
+    int compute_concat_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: concat: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & a = d.tensors[0];
+        const gaudi_tensor_view & b = d.tensors[1];
+        const gaudi_tensor_view & o = d.tensors[2];
+        if (a.element_size != 4 || b.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: concat: non-f32 operand%c", 10);
+            return -1;
+        }
+        const uint32_t n0 = a.dims[0];
+        const uint32_t n1 = b.dims[0];
+        const uint32_t d1 = o.dims[1] == 0 ? 1u : o.dims[1];
+        const uint32_t d2 = o.dims[2] == 0 ? 1u : o.dims[2];
+        const uint32_t d3 = o.dims[3] == 0 ? 1u : o.dims[3];
+        if (n0 == 0 || n1 == 0 || o.dims[0] != n0 + n1) {
+            GGML_LOG_ERROR("gaudi-mock: concat: extent mismatch%c", 10);
+            return -1;
+        }
+        // element strides: explicit when the dispatch set them, FCD otherwise
+        auto stride = [](const gaudi_tensor_view & t, int i) -> uint32_t {
+            if (t.strides[i] != 0) {
+                return t.strides[i];
+            }
+            uint32_t s = 1;
+            for (int j = 0; j < i; j++) {
+                s *= t.dims[j] == 0 ? 1u : t.dims[j];
+            }
+            return s;
+        };
+        for (uint32_t i3 = 0; i3 < d3; i3++) {
+            for (uint32_t i2 = 0; i2 < d2; i2++) {
+                for (uint32_t i1 = 0; i1 < d1; i1++) {
+                    for (uint32_t i0 = 0; i0 < n0; i0++) {
+                        const size_t si = (size_t) i0 * stride(a, 0) + (size_t) i1 * stride(a, 1) +
+                                          (size_t) i2 * stride(a, 2) + (size_t) i3 * stride(a, 3);
+                        const size_t di = (size_t) i0 * stride(o, 0) + (size_t) i1 * stride(o, 1) +
+                                          (size_t) i2 * stride(o, 2) + (size_t) i3 * stride(o, 3);
+                        ((float *) o.device_addr)[di] = ((const float *) a.device_addr)[si];
+                    }
+                    for (uint32_t i0 = 0; i0 < n1; i0++) {
+                        const size_t si = (size_t) i0 * stride(b, 0) + (size_t) i1 * stride(b, 1) +
+                                          (size_t) i2 * stride(b, 2) + (size_t) i3 * stride(b, 3);
+                        const size_t di = (size_t) (n0 + i0) * stride(o, 0) + (size_t) i1 * stride(o, 1) +
+                                          (size_t) i2 * stride(o, 2) + (size_t) i3 * stride(o, 3);
+                        ((float *) o.device_addr)[di] = ((const float *) b.device_addr)[si];
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    // h54: GGML_OP_SSM_CONV, the CPU reference's arithmetic (ascending taps,
+    // float accumulator). conv_x and the weight arrive as transposed views.
+    int compute_ssm_conv_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ssm_conv: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x = d.tensors[0];  // conv_x as {DH, NCS, NS}
+        const gaudi_tensor_view & w = d.tensors[1];  // weight as {DH, DC}
+        const gaudi_tensor_view & o = d.tensors[2];  // {DH, n_t, NS}
+        if (x.element_size != 4 || w.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ssm_conv: non-f32 operand%c", 10);
+            return -1;
+        }
+        const uint32_t dh  = x.dims[0];
+        const uint32_t ncs = x.dims[1] == 0 ? 1u : x.dims[1];
+        const uint32_t ns  = x.dims[2] == 0 ? 1u : x.dims[2];
+        const uint32_t dc  = w.dims[1] == 0 ? 1u : w.dims[1];
+        const uint32_t nt  = o.dims[1] == 0 ? 1u : o.dims[1];
+        if (dh == 0 || dc == 0 || ncs != dc - 1 + nt || o.dims[0] != dh) {
+            GGML_LOG_ERROR("gaudi-mock: ssm_conv: extent mismatch%c", 10);
+            return -1;
+        }
+        auto stride = [](const gaudi_tensor_view & t, int i) -> uint32_t {
+            if (t.strides[i] != 0) {
+                return t.strides[i];
+            }
+            uint32_t s = 1;
+            for (int j = 0; j < i; j++) {
+                s *= t.dims[j] == 0 ? 1u : t.dims[j];
+            }
+            return s;
+        };
+        const float * px = (const float *) x.device_addr;
+        const float * pw = (const float *) w.device_addr;
+        float *       po = (float *) o.device_addr;
+        for (uint32_t i3 = 0; i3 < ns; i3++) {
+            for (uint32_t i2 = 0; i2 < nt; i2++) {
+                for (uint32_t i1 = 0; i1 < dh; i1++) {
+                    float sumf = 0.0f;
+                    for (uint32_t k = 0; k < dc; k++) {
+                        const size_t xi = (size_t) i1 * stride(x, 0) + (size_t) (k + i2) * stride(x, 1) +
+                                          (size_t) i3 * stride(x, 2);
+                        const size_t wi = (size_t) i1 * stride(w, 0) + (size_t) k * stride(w, 1);
+                        sumf += px[xi] * pw[wi];
+                    }
+                    const size_t oi = (size_t) i1 * stride(o, 0) + (size_t) i2 * stride(o, 1) +
+                                      (size_t) i3 * stride(o, 2);
+                    po[oi] = sumf;
+                }
+            }
+        }
+        return 0;
+    }
+
     // h21: the delta-net recurrence (GDA gate form, K = 1), taken from ggml's
     // own CPU reference so the stub computes what the card computes.
     int compute_gated_delta_net_f32(const gaudi_launch_desc & d) {
@@ -1322,6 +1434,14 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_copy_f32") == 0) {
             return compute_copy_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_concat_f32") == 0) {
+            return compute_concat_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_ssm_conv_f32") == 0) {
+            return compute_ssm_conv_f32(d);
         }
 
         if (strcmp(d.kernel_name, "ggml_gated_delta_net_f32") == 0) {

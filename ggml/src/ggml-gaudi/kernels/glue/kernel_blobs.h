@@ -135,4 +135,9 @@ extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_end[];
 // VLM; see kernels/CMakeLists.txt)
 extern unsigned char _binary___gemv_q6_k_lanes_tok2_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q6_k_lanes_tok2_gaudi2_o_end[];
+// h54: dim-0 CONCAT (strided row interleave) + SSM_CONV (depthwise d_conv-tap)
+extern unsigned char _binary___concat_f32_gaudi2_o_start[];
+extern unsigned char _binary___concat_f32_gaudi2_o_end[];
+extern unsigned char _binary___ssm_conv_f32_gaudi2_o_start[];
+extern unsigned char _binary___ssm_conv_f32_gaudi2_o_end[];
 }

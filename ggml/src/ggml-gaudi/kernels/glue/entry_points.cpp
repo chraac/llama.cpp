@@ -69,6 +69,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q8_0_lanes_splitk4_tok1_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk4_tok1_gaudi2_o_end},
     {_binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk4_tok2_gaudi2_o_end},
     {_binary___gemv_q6_k_lanes_tok2_gaudi2_o_start, _binary___gemv_q6_k_lanes_tok2_gaudi2_o_end},
+    {_binary___concat_f32_gaudi2_o_start, _binary___concat_f32_gaudi2_o_end},
+    {_binary___ssm_conv_f32_gaudi2_o_start, _binary___ssm_conv_f32_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -119,6 +121,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q8_0_lanes_splitk4_tok1",
     "ggml_gemv_q8_0_lanes_splitk4_tok2",
     "ggml_gemv_q6_k_lanes_tok2",
+    "ggml_concat_f32_gaudi2",
+    "ggml_ssm_conv_f32_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1577,6 +1581,130 @@ tpc_lib_api::GlueCodeReturn instantiate_copy_f32(const tpc_lib_api::HabanaKernel
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_COPY_F32], out_defs);
 }
 
+// h54: dim-0 CONCAT with explicit source strides.
+//   in  a {N0, D1, D2, D3} f32, b {N1, D1, D2, D3} f32
+//   out {N0+N1, D1, D2, D3} f32
+// Index space: dim0 = D1, dim1 = D2, dim2 = D3 — one work item per row. The
+// kernel walks each row as two 64-lane runs, so every operand's dim0 is a
+// whole-range access (a == 0) and the strides arrive from the descriptors.
+tpc_lib_api::GlueCodeReturn instantiate_concat_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                   tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 2 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (in_defs->inputTensors[i].geometry.dataType != DATA_F32) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+    if (in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t n0 = in_defs->inputTensors[0].geometry.maxSizes[0];
+    const uint64_t n1 = in_defs->inputTensors[1].geometry.maxSizes[0];
+    const uint64_t nd = in_defs->outputTensors[0].geometry.maxSizes[0];
+    if (n0 == 0 || n1 == 0 || nd != n0 + n1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    for (int d = 1; d < 4; d++) {
+        if (in_defs->inputTensors[0].geometry.maxSizes[d] != in_defs->inputTensors[1].geometry.maxSizes[d] ||
+            in_defs->outputTensors[0].geometry.maxSizes[d] != in_defs->inputTensors[0].geometry.maxSizes[d]) {
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        }
+    }
+
+    out_defs->indexSpaceRank = 5;
+    for (int d = 0; d < 3; d++) {
+        const uint64_t g = in_defs->outputTensors[0].geometry.maxSizes[d + 1];
+        out_defs->indexSpaceGeometry[d] = (uint32_t) (g == 0 ? 1 : g);
+    }
+    for (int d = 3; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, n0);
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, n1);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 0, nd);
+    for (int d = 1; d < 4; d++) {
+        tpc_lib_api::TensorAccessPattern * p[3] = { &out_defs->inputTensorAccessPattern[0],
+                                                    &out_defs->inputTensorAccessPattern[1],
+                                                    &out_defs->outputTensorAccessPattern[0] };
+        for (int t = 0; t < 3; t++) {
+            p[t]->mapping[d].indexSpaceDim = d - 1;
+            p[t]->mapping[d].a             = 1;
+            p[t]->mapping[d].start_b       = 0;
+            p[t]->mapping[d].end_b         = 0;
+        }
+    }
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_CONCAT_F32], out_defs);
+}
+
+// h54: SSM_CONV, contiguous f32.
+//   in  conv_x {DH, NCS, NS} (transposed view: element strides {NCS,1,NCS*DH})
+//       weight {DH, DC}     (transposed view: element strides {DC,1})
+//   out {DH, n_t, NS}
+// Index space: dim0 = 64-lane channel blocks, dim1 = n_t, dim2 = NS. conv_x's
+// window axis and the weight's tap axis are whole ranges (the kernel reads
+// k + t inside one work item).
+tpc_lib_api::GlueCodeReturn instantiate_ssm_conv_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                      tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 2 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (in_defs->inputTensors[i].geometry.dataType != DATA_F32) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+    if (in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t dh  = in_defs->inputTensors[0].geometry.maxSizes[0];
+    const uint64_t ncs = in_defs->inputTensors[0].geometry.maxSizes[1];
+    const uint64_t ns  = in_defs->inputTensors[0].geometry.maxSizes[2];
+    const uint64_t dc  = in_defs->inputTensors[1].geometry.maxSizes[1];
+    const uint64_t nt  = in_defs->outputTensors[0].geometry.maxSizes[1];
+    if (dh == 0 || dc == 0 || nt == 0 || ncs != dc - 1 + nt) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[1].geometry.maxSizes[0] != dh ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != dh) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank = 5;
+    out_defs->indexSpaceGeometry[0] = (uint32_t) ((dh + 63) / 64);
+    out_defs->indexSpaceGeometry[1] = (uint32_t) nt;
+    out_defs->indexSpaceGeometry[2] = (uint32_t) (ns == 0 ? 1 : ns);
+    out_defs->indexSpaceGeometry[3] = 1;
+    out_defs->indexSpaceGeometry[4] = 1;
+
+    // conv_x: a 64-lane channel block per work item; the window axis is walked
+    // whole, NS steps with index-space dim2
+    map_dim0_vec64(out_defs->inputTensorAccessPattern[0]);
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 1, ncs);
+    out_defs->inputTensorAccessPattern[0].mapping[2].indexSpaceDim = 2;
+    out_defs->inputTensorAccessPattern[0].mapping[2].a             = 1;
+
+    // weight: the same 64-lane channel block; the taps are a whole range
+    map_dim0_vec64(out_defs->inputTensorAccessPattern[1]);
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 1, dc);
+
+    // output: a 64-lane channel block per work item, n_t / NS stepped
+    map_dim0_vec64(out_defs->outputTensorAccessPattern[0]);
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[2].indexSpaceDim = 2;
+    out_defs->outputTensorAccessPattern[0].mapping[2].a             = 1;
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_SSM_CONV_F32], out_defs);
+}
+
 // h21: gated delta net (GDA gate form, K = 1).
 //   in  q {S_v,H_q,T}, k {S_v,H_k,T}, v {S_v,H,T}, g {1,H,T}, beta {1,H,T},
 //       s_in {S_v,S_v,H}
@@ -1878,6 +2006,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_gated_delta_net_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GDN_BLOCK_F32:
                     return ggml::gaudi::glue::instantiate_gdn_block_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CONCAT_F32:
+                    return ggml::gaudi::glue::instantiate_concat_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SSM_CONV_F32:
+                    return ggml::gaudi::glue::instantiate_ssm_conv_f32(in_defs, out_defs);
             }
         }
     }

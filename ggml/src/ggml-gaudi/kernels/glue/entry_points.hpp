@@ -120,7 +120,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // K43 item 2: token-tiled Q6_K GEMV. Two columns share each weight load
     // (the 4-column grid points spill to VLM; the production point is 2x4).
     GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2 = 46,
-    GGML_GAUDI2_KERNEL_COUNT    = 47,
+    // h54: the two ops that keep the delta tower's device-resident route
+    // legal -- dim-0 CONCAT (strided row interleave) and SSM_CONV
+    GGML_GAUDI2_KERNEL_CONCAT_F32    = 47,
+    GGML_GAUDI2_KERNEL_SSM_CONV_F32  = 48,
+    GGML_GAUDI2_KERNEL_COUNT    = 49,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

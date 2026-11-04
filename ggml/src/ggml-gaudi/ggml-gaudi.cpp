@@ -1639,6 +1639,76 @@ struct ggml_backend_gaudi_device_impl {
                    ggml_row_size(op->type, op->ne[0]) == op->nb[1];
         }
 
+        // h54: GGML_OP_CONCAT along dim 0 — the delta tower's conv-state +
+        // transposed-qkv interleave. The copy is strided on every axis (src1's
+        // dim0 stride is the full 10 240-wide row at prefill), so contiguity is
+        // neither required nor sufficient; only f32, dim 0 and integral element
+        // strides are gated here. Opt-in with the same switch as SCALE/UNARY:
+        // `-nkvo 0` needs it and the shipped default keeps the CPU op.
+        if (op->op == GGML_OP_CONCAT) {
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled()) {
+                return false;
+            }
+            const struct ggml_tensor * a = op->src[0];
+            const struct ggml_tensor * b = op->src[1];
+            if (a == nullptr || b == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
+                return false;
+            }
+            int32_t dim = -1;
+            memcpy(&dim, op->op_params, sizeof(dim));
+            if (dim != 0) {
+                return false;
+            }
+            // the kernel writes the freshly allocated dst as a dense tensor
+            if (!ggml_is_contiguous(op)) {
+                return false;
+            }
+            // every axis stride is carried as an element count; a byte stride
+            // that is not a whole number of f32s cannot be described
+            for (int i = 0; i < GGML_MAX_DIMS; i++) {
+                if ((a->nb[i] % 4) != 0 || (b->nb[i] % 4) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // h54: GGML_OP_SSM_CONV — the delta tower's depthwise d_conv-tap
+        // sliding dot. Same opt-in switch; the kernel is contiguous f32 and
+        // derives d_conv from the weight, never hard-coding the model's 4.
+        if (op->op == GGML_OP_SSM_CONV) {
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled()) {
+                return false;
+            }
+            const struct ggml_tensor * sx = op->src[0];
+            const struct ggml_tensor * c  = op->src[1];
+            if (sx == nullptr || c == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || sx->type != GGML_TYPE_F32 || c->type != GGML_TYPE_F32) {
+                return false;
+            }
+            const int64_t dc  = c->ne[0];
+            const int64_t dh  = c->ne[1];
+            const int64_t n_t = sx->ne[0] - dc + 1;
+            if (dc <= 0 || dh <= 0 || n_t <= 0) {
+                return false;
+            }
+            if (c->ne[2] != 1 || c->ne[3] != 1 || sx->ne[3] != 1 || op->ne[3] != 1) {
+                return false;
+            }
+            if (sx->ne[1] != dh || sx->ne[2] != op->ne[2]) {
+                return false;
+            }
+            if (op->ne[0] != dh || op->ne[1] != n_t) {
+                return false;
+            }
+            return ggml_is_contiguous(sx) && ggml_is_contiguous(c) && ggml_is_contiguous(op);
+        }
+
         if (op->op != GGML_OP_ADD) {
             return false;
         }
