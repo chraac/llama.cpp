@@ -174,6 +174,12 @@ class hlthunk_launcher final : public launcher {
         // arm-only probe: emit the monitors but no packet_fence, so the pass
         // retires (unordered) and the SOBs can be read back afterwards
         order_fence_nowait_ = env_on("GGML_GAUDI_ORDER_FENCE_NOWAIT");
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_ARM"); v != nullptr && v[0] != ' ') {
+            order_arm_vendor_ = strcmp(v, "spec") != 0;  // "spec" = the group form
+        }
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != ' ') {
+            order_poll_ms_ = (long) strtol(v, nullptr, 0);
+        }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_READ_QID"); v != nullptr && v[0] != ' ') {
             order_dbg_qid_ = (uint32_t) strtoul(v, nullptr, 0);
         }
@@ -1528,13 +1534,18 @@ class hlthunk_launcher final : public launcher {
     bool                              order_fence_    = false;  // S26: fence gate instead of the wait chunk
     bool                              order_so_move_  = false;  // S26 §16 probe: move only so.addr
     bool                              order_fence_nowait_ = false;  // S26 probe: arm but do not wait
+    bool                              order_arm_vendor_  = true;   // S26: arm word in the vendor's runtime packing
     uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
+    // what the last arm CB programmed, for the in-flight poll
+    struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4]; };
+    order_dbg_arm                     order_dbg_last_ = {};
+    long                              order_poll_ms_  = 0;  // GGML_GAUDI_ORDER_FENCE_POLL
     // S26: 24 monitor ids (6 queues x 4 producers) taken ONCE per dcore from
     // the process-wide pool. A raw base at 1024 never fired (out of range) and
     // a low one collided with the completion DB (LIN_DMA failure), so the ids
     // have to come from the pool that the rest of the backend draws on.
     uint32_t                          order_mon_base_dcore_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
-    uint32_t                          order_so_base_  = 0;      // SOB index offset for the ordering counters
+    uint32_t                          order_so_base_  = 32;     // ordering SOB object id base (<256)
     uint32_t                          order_mon_base_ = 1024;   // monitor id base (per dcore SM)
     uint64_t                          fence_arms_     = 0;      // arm CBs pushed
     uint64_t                          fence_skips_    = 0;      // dependencies left to the spin (cross-dcore / >4)
@@ -2378,13 +2389,16 @@ class hlthunk_launcher final : public launcher {
         // streams of one queue share it (this path only submits stream 0)
         return (qid / GAUDI2_PQ_PER_QMAN) % GAUDI2_TPC_PER_DCORE;
     }
-    // the 32-bit SO offset the descriptor carries (gaudi_so_addr + our base)
-    uint32_t order_so_off(uint32_t dcore, uint32_t qid) const {
-        return gaudi_so_addr(dcore, order_so_slot(qid)) + order_so_base_ * 4u;
-    }
-    // the same object as an SM SOB index (what the monitor arm names)
+    // the ordering SOB's object id. It has to stay under 256 because the arm
+    // register's `sid` is EIGHT bits (vendor DeviceInfo::getMonitorArmRegister-
+    // Value packs the raw object id there; s26/FINDINGS §21).
     uint32_t order_so_idx(uint32_t qid) const {
-        return (uint32_t) (0x6D8 / 4) + 2u * order_so_slot(qid) + order_so_base_;
+        return (order_so_base_ + order_so_slot(qid)) & 0xFFu;
+    }
+    // the 32-bit SO offset the descriptor carries: the dcore's OBJS block base
+    // plus the object's byte offset
+    uint32_t order_so_off(uint32_t dcore, uint32_t qid) const {
+        return 0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + order_so_idx(qid) * 4u;
     }
     // the arming QMAN's fence counter: getQMANBase + 0x290 + 0x14*fence +
     // 4*stream (vendor getCPFenceOffset; the card readback in §13)
@@ -2445,8 +2459,18 @@ class hlthunk_launcher final : public launcher {
             // an older pass can only match an older value, and arming compares
             // the current SOB (level-triggered, card-proven), so a producer
             // that retired first still fires.
-            b.msg_long(smsync::mon_addr(dcore, mon0 + i, smsync::mon_reg::arm),
-                       sm_objs::mon_arm_for_sob(order_so_idx(pq[i]), oseq, /*equal*/ true),
+            // The arm word: the vendored spec struct (sid:8@0 | mask:8@8 |
+            // sop@16 | sod:15@17) packs a GROUP in sid, but the vendor's own
+            // runtime helper (DeviceInfo::getMonitorArmRegisterValue) packs the
+            // RAW object id at 0, isEqual at bit 8, a mask BIT at 16 and the
+            // target from bit 17:
+            //   ((target * 2) | mask) << 16 | (isEqual << 8) | sobj_id
+            // (disassembled at 0x17865f0; s26/FINDINGS §21). Arm with the
+            // runtime form — the spec's group form is what never fired.
+            const uint32_t arm_word = order_arm_vendor_
+                                          ? ((((uint32_t) oseq * 2u) << 16) | (1u << 8) | order_so_idx(pq[i]))
+                                          : sm_objs::mon_arm_for_sob(order_so_idx(pq[i]), oseq, true);
+            b.msg_long(smsync::mon_addr(dcore, mon0 + i, smsync::mon_reg::arm), arm_word,
                        cb::barrier::none);
         }
         for (uint32_t i = 0; i < pq.size() && !order_fence_nowait_; i++) {
@@ -2479,6 +2503,13 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         fence_arms_++;
+        order_dbg_last_.cqid  = qid;
+        order_dbg_last_.dcore = dcore;
+        order_dbg_last_.mon0  = mon0;
+        order_dbg_last_.npq   = (uint32_t) std::min<size_t>(pq.size(), 4);
+        for (uint32_t i = 0; i < order_dbg_last_.npq; i++) {
+            order_dbg_last_.pq[i] = pq[i];
+        }
         return true;
     }
 
