@@ -260,6 +260,7 @@ struct program_layout {
     uint32_t bulk  = 0;  // CB offset of descriptor byte 4 (every other desc byte)
 
     // descriptor-relative offsets of the per-partition words
+    static constexpr uint32_t so_msg    = offsetof(desc, so);                                 // 0x500
     static constexpr uint32_t so_addr   = offsetof(desc, so) + offsetof(sync_object, addr);   // 0x504
     static constexpr uint32_t tid0_base = offsetof(desc, k) + offsetof(non_tensor_desc, tid); // 0x510
     static constexpr uint32_t tid0_size = tid0_base + 4;                                      // 0x514

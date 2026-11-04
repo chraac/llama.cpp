@@ -824,6 +824,7 @@ class hlthunk_launcher final : public launcher {
                 uint32_t tid_base;
                 uint32_t tid_size;
                 uint32_t so_addr;
+                uint32_t so_msg;   // S26: this partition's completion value
             };
             std::vector<partition> part_list;
             part_list.reserve(parts);
@@ -948,7 +949,15 @@ class hlthunk_launcher final : public launcher {
                         }
                     }
                 }
-                part_list.push_back({ qid, tid_base, tid_size, so_addr });
+                // S26: the completion value must distinguish partitions, or a
+                // consumer's fence opens on the FIRST retirement instead of the
+                // last (measured: coherent text only with one partition per
+                // queue). Value = (pass generation << 8) | index-on-queue, which
+                // also rises across passes, so a stale object can never satisfy a
+                // newer target.
+                const uint32_t lidx = order_fence_ ? order_launch_idx_[qid]++ : 0u;
+                const uint32_t lmsg = order_fence_ ? (((uint32_t) oseq << 8) | (lidx & 0xFFu)) : 0u;
+                part_list.push_back({ qid, tid_base, tid_size, so_addr, lmsg });
             }
 
             if (!part_list.empty()) {
@@ -1088,6 +1097,9 @@ class hlthunk_launcher final : public launcher {
                         memcpy(dst + off, &v, sizeof(v));
                     };
                     put(lay.at(tpc::program_layout::so_addr), p.so_addr);
+                    if (order_fence_) {
+                        put(lay.at(tpc::program_layout::so_msg), p.so_msg);
+                    }
                     put(lay.at(tpc::program_layout::tid0_base), p.tid_base);
                     put(lay.at(tpc::program_layout::tid0_size), p.tid_size);
                     if (kernel_mail) {
@@ -1553,6 +1565,7 @@ class hlthunk_launcher final : public launcher {
     uint32_t                          order_mon_base_dcore_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
     uint32_t                          order_so_base_dcore_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
     uint32_t                          order_so_base_  = 32;     // ordering SOB object id base (<256)
+    std::unordered_map<uint32_t, uint32_t> order_launch_idx_;   // per-queue launch index this pass
     uint32_t                          order_mon_base_ = 1024;   // monitor id base (per dcore SM)
     uint64_t                          fence_arms_     = 0;      // arm CBs pushed
     uint64_t                          fence_skips_    = 0;      // dependencies left to the spin (cross-dcore / >4)
@@ -2496,9 +2509,14 @@ class hlthunk_launcher final : public launcher {
             //   ((target * 2) | mask) << 16 | (isEqual << 8) | sobj_id
             // (disassembled at 0x17865f0; s26/FINDINGS §21). Arm with the
             // runtime form — the spec's group form is what never fired.
+            // the target is the producer queue's LAST partition this pass: each
+            // partition writes (oseq<<8)|index, so `>=` waits for all of them
+            const auto     it_idx  = order_launch_idx_.find(pq[i]);
+            const uint32_t n_done  = it_idx != order_launch_idx_.end() ? it_idx->second : 1u;
+            const uint16_t arm_val = (uint16_t) ((((uint32_t) oseq << 8) | ((n_done - 1u) & 0xFFu)) & 0x7FFFu);
             const uint32_t arm_word = order_arm_vendor_
-                                          ? ((((uint32_t) oseq * 2u) << 16) | (1u << 8) | order_so_idx(pq[i], dcore))
-                                          : sm_objs::mon_arm_for_sob(order_so_idx(pq[i], dcore), oseq, true);
+                                          ? ((((uint32_t) arm_val * 2u) << 16) | (1u << 8) | order_so_idx(pq[i], dcore))
+                                          : sm_objs::mon_arm_for_sob(order_so_idx(pq[i], dcore), arm_val, false);
             b.msg_long(smsync::mon_addr(dcore, mon0 + i, smsync::mon_reg::arm), arm_word,
                        cb::barrier::none);
         }
@@ -2967,6 +2985,7 @@ class hlthunk_launcher final : public launcher {
         batch_op_recs_.clear();
         batch_writers_.clear();
         batch_waited_.clear();
+        order_launch_idx_.clear();
         batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
