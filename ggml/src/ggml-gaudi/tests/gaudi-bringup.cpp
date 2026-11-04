@@ -7648,9 +7648,36 @@ int rung_host_map() {
 // CS abort, so a BUSY arm leaks its CS and FD close resets the device (~40 s);
 // that cost is budgeted, and the rung's teardown still runs first.
 //
+// h56 / M8 arm 2 (GAUDI_MME_ARM=2): step 2's descriptor + command CB, byte for
+// byte, submitted as a scheduler ECB list through the scal CCB stream instead
+// of as a direct-CS chunk on qid 16. That is the stock launcher's shape
+// (DispatchComputeEcbListPkt, libscal.so@0x1e7310) and the one variable h55
+// left untested. The submit sequence is a local copy of
+// gaudi-scal-stream.cpp:gaudi_dispatch_ecb()'s stream branch (that file is
+// outside this probe's edit scope), with the engine ARC cpu/group derived from
+// the queue (qid 16 -> CPU_ID_MME_QMAN_ARC0 = 31 -> SCHED_GROUP_MME_COMPUTE =
+// 0) and a print of the 28-byte ring program so the card log is checkable
+// against predicted bytes. The static-desc command carries cmd_type 4
+// (`ECB_CMD_STATIC_DESC_V2`), the vendored firmware header's value and our
+// encoder's; the shipped libscal.so build writes 5 (`or $0x5,%esi`,
+// synapse-launch/disasm/engStaticDescPkt_build.txt:15). Deliberately not a
+// runtime switch — the arm must carry the list format we intend.
+//
+// FW prerequisite: the driver loads no ARC FW, so every scal transport is
+// inert until scal's init is replayed; a fresh front-end has the scheduler
+// DCCM zeroed and the heartbeat frozen (h3-oracle-notes §14.1). Arm 2
+// therefore prints the FW canary/heartbeat/assert before it rings the PI, and
+// on a fresh load the expected record is "PI rung, nothing consumed": the arm
+// exercises the dispatch surface and the encoder bytes, not the engine. The
+// scal-init replay lives in rung_fw_bringup() — a different rung with its own
+// fd — so it is NOT reachable from one `gaudi-bringup mme_hello_mul`
+// invocation. The card log must say so; do not call activate_fw() here (it
+// only writes SCAL_INIT_COMPLETED and is valid only on a configured FW).
+//
 // Knobs: GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS (per-step SOB budget,
 //        default 200 / 1000), GAUDI_MME_DT (8 = fp16 default, 9 = bf16),
-//        GAUDI_MME_ARM (0 = step 2 as built, 1 = M8 arm 1's packet CB).
+//        GAUDI_MME_ARM (0 = step 2 as built, 1 = M8 arm 1's packet CB,
+//        2 = M8 arm 2: the same CB as a scheduler ECB list).
 int rung_mme_hello_mul() {
     constexpr uint32_t MME_CTRL   = 0xB000u;  // mmDCORE0_MME_CTRL_LO_BASE & 0xFFFF
     constexpr uint32_t MME_CMD    = MME_CTRL + 0x004u;
@@ -7889,22 +7916,31 @@ int rung_mme_hello_mul() {
     printf("[MME INFO] data type in/out 0x%02x (%s)\n", dtype,
            dtype == 9u ? "bf16" : (dtype == 8u ? "fp16" : "other"));
 
-    // h56 / M8 arm 1 selection: one variable per run. Arm 0 is step 2 exactly
+    // h56 / M8 arm selection: one variable per run. Arm 0 is step 2 exactly
     // as built; arm 1 is step 2's descriptor + command CB with the fence-0
-    // increment immediate appended. The descriptor, monitor, wait budgets and
-    // teardown are shared, so a difference between arms is the CB composition.
+    // increment immediate appended; arm 2 is the same CB submitted as a
+    // scheduler ECB list through the scal CCB stream (dispatch layer only).
+    // The descriptor, monitor, wait budgets and teardown are shared, so a
+    // difference between arms is the CB composition or the dispatch layer.
     const uint32_t arm = [&]() {
         const char * v = getenv("GAUDI_MME_ARM");
         return (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 0u;
     }();
-    if (arm > 1u) {
-        printf("[MME FAIL] GAUDI_MME_ARM=%u unknown (0 = step 2, 1 = M8 arm 1)\n", arm);
+    if (arm > 2u) {
+        printf("[MME FAIL] GAUDI_MME_ARM=%u unknown (0 = step 2, 1 = M8 arm 1, "
+               "2 = M8 arm 2)\n", arm);
         hlthunk_close(fd);
         return 1;
     }
-    printf("[MME INFO] arm %u (%s)\n", arm,
-           arm == 1u ? "M8 arm1: desc LBW + execute cmd + fence-0 increment immediate"
-                     : "h55 baseline: desc LBW + execute cmd, no fence packet");
+    if (arm == 2u) {
+        printf("[MME INFO] arm 2 (M8 arm2: the same desc+cmd CB as a scheduler ECB list "
+               "through the scal CCB stream)\n");
+    } else if (arm == 1u) {
+        printf("[MME INFO] arm 1 (M8 arm1: desc LBW + execute cmd + fence-0 increment "
+               "immediate)\n");
+    } else {
+        printf("[MME INFO] arm 0 (h55 baseline: desc LBW + execute cmd, no fence packet)\n");
+    }
 
     // step 1 needs no addresses: a nullDesc command only signals the sync object
     uint32_t d_null[DESC_DW];
@@ -7916,6 +7952,14 @@ int rung_mme_hello_mul() {
     null_cb.align_to(64);
 
     if (on_stub()) {
+        if (arm == 2u) {
+            // no stub consumer exists for the scal ccb ring (the stub models
+            // its scheduler only when ggml_gaudi_stub_scal_step() is driven,
+            // which is the scal_stream rung's job); arm 2 is card-only
+            printf("[MME SKIP] (stub: GAUDI_MME_ARM=2 needs a card; no ccb consumer)\n");
+            hlthunk_close(fd);
+            return 0;
+        }
         // the stub journals packets but models no MME engine
         hlthunk_session::cb_buffer scb;
         bool                       ok = s.alloc_cb(scb, null_cb.bytes().size());
@@ -8097,8 +8141,131 @@ int rung_mme_hello_mul() {
     };
 
     const uint64_t sram_va = hw.sram_base_address + 0x10000;  // scratch past the base
+
+    // ---- h56 / M8 arm 2: the scal CCB stream submit (local copy) -------------
+    // Local copy of gaudi-scal-stream.cpp:gaudi_dispatch_ecb()'s stream branch:
+    // the same ECB pair, the same 28-byte ring program, the same PI doorbell.
+    // Two deltas, both required here: (a) the engine ARC cpu/group is derived
+    // from the queue instead of being pinned to TPC (qid 16 -> ARC31 ->
+    // SCHED_GROUP_MME_COMPUTE = 0), (b) the FW state and every program dword
+    // are printed so the card log is checkable against the predicted bytes.
+    // The copy lives here because gaudi-scal-stream.cpp is outside this
+    // probe's edit scope; production dispatch is untouched.
+    //
+    // Static-desc opcode: gaudi-ecb-list.cpp emits ECB_CMD_STATIC_DESC_V2 = 4,
+    // the vendored firmware header's value (gaudi2_arc_eng_packets.h,
+    // eng_pkts.cpp) and our golden unit test's. The shipped libscal.so's
+    // EngStaticDescPkt instead writes cmd_type 5
+    // (synapse-launch/disasm/engStaticDescPkt_build.txt:15: `or $0x5,%esi`).
+    // We emit the header's 4 — the FW this arm points at implements the
+    // header — and this is deliberately NOT a runtime switch: the arm must
+    // carry the list format we intend.
+    //
+    // Do not call ss->activate_fw() here: it only writes SCAL_INIT_COMPLETED
+    // into the sched canary and is valid only once the FW config scratchpads
+    // are set up (a full scal-init replay, rung_fw_bringup). Writing it on a
+    // fresh front-end would claim an init that never ran.
+    auto submit_ecb_list = [&](uint64_t cb_va, uint32_t cb_size) -> bool {
+        const uint32_t cpu   = gaudi2_queue_to_arc_cpu(qid);
+        const uint32_t group = gaudi2_arc_cpu_to_eng_group(cpu);
+        if (cpu == GAUDI2_ARC_CPU_INVALID || group == ENG_GROUP_INVALID) {
+            printf("[MME ARM2] qid %u has no engine ARC group (cpu 0x%x)\n", qid, cpu);
+            return false;
+        }
+        // ENG_GROUP_* (BFM/ARC numbering) and SCHED_GROUP_* (scal numbering)
+        // agree for MME (0) and TPC (1) but not for PDMA; this probe targets
+        // the MME queue only and must not guess a translated group.
+        if (group != ENG_GROUP_MME_COMPUTE && group != ENG_GROUP_TPC_COMPUTE) {
+            printf("[MME ARM2] qid %u maps to engine group %u; arm 2 supports MME/TPC only\n",
+                   qid, group);
+            return false;
+        }
+        std::string   err;
+        scal_stream * ss = scal_stream::acquire(fd, &err);
+        if (ss == nullptr) {
+            printf("[MME ARM2] scal_stream::acquire: %s\n", err.c_str());
+            return false;
+        }
+        ss->refresh_fw();
+        const scal_fw_state & fw = ss->fw();
+        printf("[MME ARM2] fw canary=0x%08x hb=%u sched_type=%u assert=0x%x exc=0x%x "
+               "init_complete=%d -> %s\n",
+               fw.canary, fw.heartbeat, fw.sched_type, fw.assert_code, fw.exception_code,
+               fw.init_complete() ? 1 : 0,
+               fw.init_complete() ? "init replayed, ring may be served"
+                                  : "no scal init in this process, expect no consumption");
+        if (!ss->registered() && !ss->register_ring(CCB_DEFAULT_STREAM_ID, &err)) {
+            printf("[MME ARM2] register_ring: %s\n", err.c_str());
+            return false;
+        }
+        const uint32_t dyn_core  = ss->ecb_area_core_addr();
+        const uint32_t stat_core = dyn_core + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+        uint8_t *      area      = ss->ecb_area();
+        if (ecb::build_dynamic_ecb_list(area, ss->ecb_area_size()) == 0) {
+            printf("[MME ARM2] build_dynamic_ecb_list failed\n");
+            return false;
+        }
+        // STATIC_DESC_V2: push `cb_size` bytes fetched from recipe_base[0] into
+        // engine ARC `cpu`'s CQ. The size field is 13 bits; the CB is far under.
+        const ecb::static_desc sdesc = { cb_size, RECIPE_IDX_PATCHING, /*addr_offset=*/0, cpu };
+        if (ecb::build_static_ecb_list(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                       ss->ecb_area_size() - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                       &sdesc, 1) == 0) {
+            printf("[MME ARM2] build_static_ecb_list failed\n");
+            return false;
+        }
+        ecb::compute_launch launch = {};
+        launch.recipe_base            = cb_va;
+        launch.recipe_base_index      = RECIPE_IDX_PATCHING;
+        launch.engine_group           = group;
+        launch.dynamic_list_core_addr = dyn_core;
+        launch.static_list_core_addr  = stat_core;
+        launch.static_list_bytes      = ECB_CHUNK_SIZE;
+        launch.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
+
+        uint8_t program[ecb::LAUNCH_PROGRAM_SIZE] = {};
+        if (ecb::build_compute_launch(program, sizeof(program), launch) != sizeof(program)) {
+            printf("[MME ARM2] build_compute_launch failed\n");
+            return false;
+        }
+        // prediction for the card log (index 0 = RECIPE_IDX_PATCHING, group
+        // MME = 0, static and dynamic lists one 128-byte chunk each):
+        //   w0 = 0x00000129  UPDATE_RECIPE_BASE_V2: opcode 9, 1 addr, 1 group,
+        //                    index 0 (test-gaudi-ecb-list's golden form)
+        //   w1 = 0x00000000  engine_group_type[0] = MME (TPC would be 0x1)
+        //   w2/w3            recipe base = the CB's device VA (runtime)
+        //   w4 = 0x0000C007  DISPATCH_COMPUTE_ECB_LIST_V3: opcode 7, group 0,
+        //                    single static + single dynamic chunk
+        //   w5 = 0x00000001  static_list_offset = 0x100 >> 8
+        //   w6               dynamic_list_core_addr >> 8 (runtime)
+        const uint32_t * w = (const uint32_t *) program;
+        printf("[MME ARM2] program (%u B):", (uint32_t) sizeof(program));
+        for (uint32_t i = 0; i < ecb::LAUNCH_PROGRAM_SIZE / 4; i++) {
+            printf(" %08x", w[i]);
+        }
+        printf("\n[MME ARM2] ECB cb=0x%llx (%u B) dyn core=0x%08x stat core=0x%08x "
+               "grp %u cpu %u\n",
+               (unsigned long long) cb_va, cb_size, dyn_core, stat_core, group, cpu);
+        // The engine-side list chunk is the vendored firmware's STATIC_DESC_V2
+        // with cmd_type 4 (the shipped libscal.so build writes 5). Print its
+        // first words so the card log carries both the ring program above and
+        // the command bytes the engine ARC consumes.
+        const uint32_t stat_w0 = ecb_static_desc_word0(cpu, cb_size & 0x1FFF,
+                                                       RECIPE_IDX_PATCHING, false);
+        printf("[MME ARM2] static list: list_size word 0x%08x, STATIC_DESC_V2 w0 0x%08x "
+               "(cmd_type %u), w1 offset 0\n",
+               ecb_list_size_word(ECB_CHUNK_SIZE, true, true), stat_w0, stat_w0 & 0xFu);
+        if (!ss->submit_packet(program, sizeof(program), &err)) {
+            printf("[MME ARM2] submit_packet: %s\n", err.c_str());
+            return false;
+        }
+        printf("[MME ARM2] PI %u rung on stream %u (no CS on this path)\n", ss->pi(),
+               ss->stream_id());
+        return true;
+    };
+
     auto run_step = [&](const char * tag, const uint32_t * desc, uint32_t cmd, uint64_t poll_us,
-                        bool & retired, bool fence_inc, uint32_t * cb_status) -> bool {
+                        bool & retired, bool fence_inc, bool ecb, uint32_t * cb_status) -> bool {
         cb::builder p;
         p.wreg_bulk(MME_DESC, desc, DESC_DW, cb::barrier::none);
         // h55 one-variable probe: drop the engine barrier from the MME command.
@@ -8130,14 +8297,30 @@ int rung_mme_hello_mul() {
             return false;
         }
         usleep(1000);  // let the arm post before the command can fire
-        const uint64_t seq = s.submit_at(sram_va, cb_size, qid);
-        uint32_t       st  = 0;
-        retired            = seq != 0 && s.wait(seq, g_timeout_us, &st);
+        uint32_t st = 0;
+        if (ecb) {
+            // arm 2: there is no direct CS on the ECB-list path, so a CS status
+            // is not measurable. If the scheduler FW consumes the ring, the
+            // engine ARC pushes the same CB into the MME QMAN's CQ that the
+            // legacy chunk addressed; the descriptor SOB and the output are
+            // this arm's witnesses, and the FW state above says whether a
+            // consumer exists at all.
+            retired = false;
+            if (!submit_ecb_list(sram_va, cb_size)) {
+                printf("[MME ARM2] %s ECB dispatch failed at the submission step\n", tag);
+                return false;
+            }
+            printf("[MME ARM2] %s dispatched as an ECB list; CS retirement n/a "
+                   "(completion witness = SOB + output)\n", tag);
+        } else {
+            const uint64_t seq = s.submit_at(sram_va, cb_size, qid);
+            retired            = seq != 0 && s.wait(seq, g_timeout_us, &st);
+            printf("[MME] %s CB qid %u cmd 0x%03x seq %llu status %u -> %s\n", tag, qid, cmd,
+                   (unsigned long long) seq, st, retired ? "retired" : "TIMEOUT");
+        }
         if (cb_status != nullptr) {
             *cb_status = st;
         }
-        printf("[MME] %s CB qid %u cmd 0x%03x seq %llu status %u -> %s\n", tag, qid, cmd,
-               (unsigned long long) seq, st, retired ? "retired" : "TIMEOUT");
         const uint64_t fire_us = poll_word(pay_word, FIRE_MAGIC, poll_us);
         const bool     fired   = fire_us != ~0ull;
         if (fired) {
@@ -8164,7 +8347,7 @@ int rung_mme_hello_mul() {
     bool s1_retired = false;
     printf("[MME MARK] step1 nullDesc begin\n");
     const bool s1_fired = run_step("step1-null", d_null, CMD_NULL, wait1_us, s1_retired,
-                                   /*fence_inc*/ false, nullptr);
+                                   /*fence_inc*/ false, /*ecb*/ false, nullptr);
     printf("[MME RESULT] step1 nullDesc retired=%d fired=%d\n", s1_retired ? 1 : 0,
            s1_fired ? 1 : 0);
     if (!s1_fired) {
@@ -8203,9 +8386,13 @@ int rung_mme_hello_mul() {
         uint32_t s2_status  = 0xFFFF;
         // arm 0 is step 2 verbatim (h55's barrier-less command); arm 1 appends
         // the fence-0 increment immediate — the CB packet composition is the
-        // single variable, and the descriptor is built by the same call above.
+        // single variable; arm 2 keeps the arm-0 CB bytes and changes only the
+        // dispatch layer (ECB list through the scal CCB stream). The descriptor
+        // is built by the same call above in every arm.
         const bool  fence_inc = arm == 1u;
-        const char * mul_tag  = fence_inc ? "step2-mul-arm1-pkt" : "step2-mul";
+        const bool  ecb       = arm == 2u;
+        const char * mul_tag  = fence_inc ? "step2-mul-arm1-pkt"
+                                          : (ecb ? "step2-mul-arm2-ecb" : "step2-mul");
         printf("[MME MARK] step2 multiply begin (A all 3.0 x B all 2.0, expected 1536.0)\n");
         if (fence_inc) {
             printf("[MME ARM1] CB = WREG_BULK(desc %u dwords @0x%x) + WREG_32(exec @0x%x = 0x%03x) + "
@@ -8213,10 +8400,28 @@ int rung_mme_hello_mul() {
                    "no PACKET_FENCE, no eng_barrier, no msg_barrier\n",
                    DESC_DW, MME_DESC, MME_CMD, CMD_NORMAL);
         }
+        if (ecb) {
+            printf("[MME ARM2] CB unchanged from step 2 (WREG_BULK desc %u dwords @0x%x + "
+                   "WREG_32 exec @0x%x = 0x%03x, 64-B aligned); one variable = dispatch: "
+                   "static ECB list (STATIC_DESC_V2 cmd_type 4) + dynamic list + ring program "
+                   "(UPDATE_RECIPE_BASE_V2 + DISPATCH_COMPUTE_ECB_LIST_V3)\n",
+                   DESC_DW, MME_DESC, MME_CMD, CMD_NORMAL);
+        }
         const bool s2_fired =
-            run_step(mul_tag, d_mul, CMD_NORMAL, wait2_us, s2_retired, fence_inc, &s2_status);
+            run_step(mul_tag, d_mul, CMD_NORMAL, wait2_us, s2_retired, fence_inc, ecb, &s2_status);
         printf("[MME RESULT] step2 multiply retired=%d fired=%d%s\n", s2_retired ? 1 : 0,
-               s2_fired ? 1 : 0, fence_inc ? " (M8 arm1 packet CB)" : "");
+               s2_fired ? 1 : 0,
+               fence_inc ? " (M8 arm1 packet CB)" : (ecb ? " (M8 arm2 ECB list)" : ""));
+        if (ecb) {
+            // No CS exists on this path, so "retired" is not the witness. The
+            // question the arm answers is three-part and the log names the
+            // step: PI submission (printed above), scheduler consumption (the
+            // FW state above; with init_complete=0 nothing consumes the ring),
+            // engine execution (the descriptor SOB below plus the output).
+            printf("[MME ARM2] steps: PI submission printed above; scheduler consumption => "
+                   "fw init_complete above; engine SOB %s (output check below)\n",
+                   s2_fired ? "fired" : "not fired");
+        }
         if (fence_inc) {
             // The fence counter lives in the MME QMAN's local window and is not
             // host-mapped on this queue, so movement is witnessed by the stream
@@ -8232,13 +8437,15 @@ int rung_mme_hello_mul() {
                    sob_id, s2_fired ? 1u : 0u);
         }
 
-        // h56: arm 1 reads the output back even when the CB is still BUSY —
-        // the engine computes and stores independently of the CS drain (h52-h55
-        // measured the full output under a BUSY CB), and the arm's whole point
-        // is to answer retires / fence / output in one run.
-        if (s2_fired || fence_inc) {
+        // h56: arms 1 and 2 read the output back even when the CB is still BUSY
+        // — the engine computes and stores independently of the CS drain
+        // (h52-h55 measured the full output under a BUSY CB), and the arms'
+        // whole point is to answer retires / fence / output in one run. Arm 2
+        // has no CS at all, so its readback is unconditional.
+        if (s2_fired || fence_inc || ecb) {
             if (!s2_fired) {
-                printf("[MME ARM1] SOB did not fire; reading Cout anyway (arm 1 output check)\n");
+                printf("[MME ARM%d] SOB did not fire; reading Cout anyway (output check)\n",
+                       ecb ? 2 : 1);
             }
             // d2h the whole Cout buffer in <=64 KB LIN_DMA packets
             bool ok = true;
@@ -8299,6 +8506,16 @@ int rung_mme_hello_mul() {
                     printf("[MME ARM1] verdict: retire=%d so0>=1=%d output=%d\n",
                            s2_retired ? 1 : 0, s2_fired ? 1 : 0, match ? 1 : 0);
                     rc = (match && s2_retired) ? 0 : 1;
+                } else if (ecb) {
+                    // arm 2 has no CS status: the positive outcome is the ECB
+                    // dispatch being consumed and the engine executing it, i.e.
+                    // the descriptor SOB fired and the output matches. The
+                    // negative outcome names the step in the lines above
+                    // (submission / scheduler consumption / engine SOB).
+                    printf("[MME ARM2] verdict: dispatch=ecb-list so0>=1=%d output=%d "
+                           "(no CS on this path; scheduler consumption = fw init_complete)\n",
+                           s2_fired ? 1 : 0, match ? 1 : 0);
+                    rc = (match && s2_fired) ? 0 : 1;
                 } else {
                     rc = match ? 0 : 1;
                 }
@@ -8330,7 +8547,7 @@ int rung_mme_hello_mul() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference;\n                  GAUDI_MME_ARM=1 runs M8 arm 1: step 2's CB plus one fence-0\n                  increment immediate (PACKET_WAIT cycles=0 inc=1), no barrier\n                  and no PACKET_FENCE (retires / fence / output in one run)\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_MME_ARM     0 = step 2 as built (default); 1 = M8 arm 1: append the\n                    QMAN fence-0 increment packet (PACKET_WAIT cycles=0 inc=1)\n  GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS  mme_hello_mul per-step SOB poll\n                    budget (default 200 / 1000)\n  GAUDI_MME_DT      8 = fp16 (default), 9 = bf16 (mme_hello_mul operands)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference;\n                  GAUDI_MME_ARM=1 runs M8 arm 1: step 2's CB plus one fence-0\n                  increment immediate (PACKET_WAIT cycles=0 inc=1), no barrier\n                  and no PACKET_FENCE (retires / fence / output in one run);\n                  GAUDI_MME_ARM=2 runs M8 arm 2: the same CB as a scheduler\n                  ECB list through the scal CCB stream (qid 16 -> ARC31 ->\n                  SCHED_GROUP_MME_COMPUTE); prints the FW state and the\n                  28-byte ring program; inert without an in-process scal init\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_MME_ARM     0 = step 2 as built (default); 1 = M8 arm 1: append the\n                    QMAN fence-0 increment packet (PACKET_WAIT cycles=0 inc=1);\n                    2 = M8 arm 2: the same CB as a scal-CCB ECB list\n  GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS  mme_hello_mul per-step SOB poll\n                    budget (default 200 / 1000)\n  GAUDI_MME_DT      8 = fp16 (default), 9 = bf16 (mme_hello_mul operands)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
