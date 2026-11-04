@@ -174,20 +174,25 @@ class hlthunk_launcher final : public launcher {
         // arm-only probe: emit the monitors but no packet_fence, so the pass
         // retires (unordered) and the SOBs can be read back afterwards
         order_fence_nowait_ = env_on("GGML_GAUDI_ORDER_FENCE_NOWAIT");
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_ARM"); v != nullptr && v[0] != ' ') {
+        if (order_fence_) {
+            fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm_vendor=%d\n", (int) order_fence_,
+                    (int) order_fence_nowait_, (int) order_arm_vendor_);
+        }
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_ARM"); v != nullptr && v[0] != 0) {
             order_arm_vendor_ = strcmp(v, "spec") != 0;  // "spec" = the group form
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != ' ') {
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != 0) {
             order_poll_ms_ = (long) strtol(v, nullptr, 0);
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_READ_QID"); v != nullptr && v[0] != ' ') {
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_READ_QID"); v != nullptr && v[0] != 0) {
             order_dbg_qid_ = (uint32_t) strtoul(v, nullptr, 0);
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_SO_BASE"); v != nullptr && v[0] != '\0') {
             order_so_base_ = (uint32_t) strtoul(v, nullptr, 0) & 0x1FFF;
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_MON_BASE"); v != nullptr && v[0] != '\0') {
-            order_mon_base_ = (uint32_t) strtoul(v, nullptr, 0) & 0x7FF;
+            order_mon_base_   = (uint32_t) strtoul(v, nullptr, 0) & 0x7FF;
+            order_mon_forced_ = true;  // an explicit base wins over the pool
         }
         if (const char * v = getenv("GGML_GAUDI_BATCH_SYNC"); v != nullptr && v[0] != '\0') {
             // Default is the chunk carrier: it is the only one that is sound on
@@ -1544,7 +1549,9 @@ class hlthunk_launcher final : public launcher {
     // the process-wide pool. A raw base at 1024 never fired (out of range) and
     // a low one collided with the completion DB (LIN_DMA failure), so the ids
     // have to come from the pool that the rest of the backend draws on.
+    bool                              order_mon_forced_ = false;
     uint32_t                          order_mon_base_dcore_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+    uint32_t                          order_so_base_dcore_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
     uint32_t                          order_so_base_  = 32;     // ordering SOB object id base (<256)
     uint32_t                          order_mon_base_ = 1024;   // monitor id base (per dcore SM)
     uint64_t                          fence_arms_     = 0;      // arm CBs pushed
@@ -2391,14 +2398,35 @@ class hlthunk_launcher final : public launcher {
     }
     // the ordering SOB's object id. It has to stay under 256 because the arm
     // register's `sid` is EIGHT bits (vendor DeviceInfo::getMonitorArmRegister-
-    // Value packs the raw object id there; s26/FINDINGS §21).
-    uint32_t order_so_idx(uint32_t qid) const {
-        return (order_so_base_ + order_so_slot(qid)) & 0xFFu;
+    // Value packs the raw object id there; s26/FINDINGS §21). The ids come
+    // from the process-wide SO pool, one range of six per dcore, taken once:
+    // the rung's proven case uses pool objects, and a hand-picked base either
+    // collides with the completion DB or lands where the monitor never sees it.
+    uint32_t order_so_base_of(uint32_t dcore) {
+        if (dcore < 4 && order_so_base_dcore_[dcore] != UINT32_MAX) {
+            return order_so_base_dcore_[dcore];
+        }
+        uint32_t base = order_so_base_;
+        smsync::sm_ids & pool = smsync::sm_ids::instance();
+        if (session_ != nullptr && pool.ensure(session_->fd(), dcore, &session_->hw_ip())) {
+            base = pool.acquire(dcore, 6).sob;
+        }
+        base &= 0xFFu;
+        if (dcore < 4) {
+            order_so_base_dcore_[dcore] = base;
+        }
+        return base;
+    }
+    uint32_t order_so_idx(uint32_t qid, uint32_t dcore) const {
+        const uint32_t b = (dcore < 4 && order_so_base_dcore_[dcore] != UINT32_MAX)
+                               ? order_so_base_dcore_[dcore]
+                               : order_so_base_;
+        return (b + order_so_slot(qid)) & 0xFFu;
     }
     // the 32-bit SO offset the descriptor carries: the dcore's OBJS block base
     // plus the object's byte offset
     uint32_t order_so_off(uint32_t dcore, uint32_t qid) const {
-        return 0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + order_so_idx(qid) * 4u;
+        return 0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + order_so_idx(qid, dcore) * 4u;
     }
     // the arming QMAN's fence counter: getQMANBase + 0x290 + 0x14*fence +
     // 4*stream (vendor getCPFenceOffset; the card readback in §13)
@@ -2413,7 +2441,8 @@ class hlthunk_launcher final : public launcher {
         }
         uint32_t base = order_mon_base_;
         smsync::sm_ids & pool = smsync::sm_ids::instance();
-        if (session_ != nullptr && pool.ensure(session_->fd(), dcore, &session_->hw_ip())) {
+        if (!order_mon_forced_ && session_ != nullptr &&
+            pool.ensure(session_->fd(), dcore, &session_->hw_ip())) {
             base = pool.acquire(dcore, 24).mon;
         }
         if (dcore < 4) {
@@ -2468,8 +2497,8 @@ class hlthunk_launcher final : public launcher {
             // (disassembled at 0x17865f0; s26/FINDINGS §21). Arm with the
             // runtime form — the spec's group form is what never fired.
             const uint32_t arm_word = order_arm_vendor_
-                                          ? ((((uint32_t) oseq * 2u) << 16) | (1u << 8) | order_so_idx(pq[i]))
-                                          : sm_objs::mon_arm_for_sob(order_so_idx(pq[i]), oseq, true);
+                                          ? ((((uint32_t) oseq * 2u) << 16) | (1u << 8) | order_so_idx(pq[i], dcore))
+                                          : sm_objs::mon_arm_for_sob(order_so_idx(pq[i], dcore), oseq, true);
             b.msg_long(smsync::mon_addr(dcore, mon0 + i, smsync::mon_reg::arm), arm_word,
                        cb::barrier::none);
         }
@@ -2490,7 +2519,7 @@ class hlthunk_launcher final : public launcher {
             fprintf(stderr, "[s26-arm] qid %u dcore %u seq %u mon %u fence0 0x%llx producers %zu",
                     qid, dcore, oseq, mon0, (unsigned long long) order_fence_addr(qid, 0), pq.size());
             for (uint32_t q : pq) {
-                fprintf(stderr, " (qid %u sob %u)", q, order_so_idx(q));
+                fprintf(stderr, " (qid %u sob %u)", q, order_so_idx(q, dcore));
             }
             fprintf(stderr, "\n");
         }
@@ -2829,6 +2858,39 @@ class hlthunk_launcher final : public launcher {
             // profile: the pass row is submit..wait, i.e. device time. With the
             // overlap on, the wait lands in the next flush (or synchronize()).
             batch_inflight_    = seq;
+            if (order_poll_ms_ > 0 && order_dbg_last_.npq > 0) {
+                // S26: sample the SO state while the pass is in flight. This is
+                // the only way to see which hop is dead when the CS stalls: the
+                // producer's object, the monitor's arm word and status, and the
+                // fence counter the CB is waiting on.
+                const order_dbg_arm & a = order_dbg_last_;
+                for (int k = 0; k < 20; k++) {
+                    uint32_t sob = 0, armv = 0, sts = 0, fen = 0;
+                    const uint32_t p0 = a.pq[0];
+                    const uint64_t sob_abs = 0x1000007F00000000ull | order_so_off(gaudi2_qid_dcore(p0), p0);
+                    const uint64_t arm_abs = smsync::mon_addr(a.dcore, a.mon0, smsync::mon_reg::arm);
+                    const uint64_t sts_abs = sm_glbl::objs_base(a.dcore) + sm_objs::MON_STATUS_REG + (uint64_t) a.mon0 * 4;
+                    const uint64_t fen_abs = order_fence_addr(a.cqid, 0);
+                    hl_debug_args mode{};
+                    mode.op = GAUDI_HL_DEBUG_OP_SET_MODE; mode.enable = 1;
+                    hlthunk_debug(session_->fd(), &mode);
+                    const auto rd = [&](uint64_t addr, uint32_t * out) {
+                        hl_debug_params_read_block rb{};
+                        rb.cfg_address = addr; rb.user_address = (uint64_t) (uintptr_t) out;
+                        rb.size = 4; rb.flags = 0;
+                        hl_debug_args d{};
+                        d.op = GAUDI_HL_DEBUG_OP_READBLOCK;
+                        d.input_ptr = (uint64_t) (uintptr_t) &rb; d.input_size = sizeof(rb);
+                        return hlthunk_debug(session_->fd(), &d) == 0;
+                    };
+                    const bool ok_all = rd(sob_abs, &sob) && rd(arm_abs, &armv) && rd(sts_abs, &sts) &&
+                                        rd(fen_abs, &fen);
+                    fprintf(stderr, "[s26-poll %2d] sob(pq%u)=0x%08x arm(mon%u)=0x%08x status=0x%08x "
+                            "fence(cq%u,f0)=0x%08x%s\n", k, p0, sob, a.mon0, armv, sts, a.cqid, fen,
+                            ok_all ? "" : " [read failed]");
+                    usleep((useconds_t) (order_poll_ms_ * 1000));
+                }
+            }
             batch_pass_t0_     = prof_now_us();
             batch_pass_ops_    = (long) batch_ops_;
             batch_pass_chunks_ = (long) batch_chunks_.size();

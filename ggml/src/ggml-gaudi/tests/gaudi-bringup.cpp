@@ -3006,6 +3006,55 @@ int rung_so_signal() {
                         : "EDGE-TRIGGERED (arms must precede every producer chunk)");
     }
 
+    // (e) THE UNTESTED COMBINATION: does a monitor fire on an ENGINE-written
+    // SOB? Every monitor proof so far observed either another monitor's LBW
+    // write or a msg_long write; the carrier's producer is the TPC descriptor's
+    // completion write, which may land in the object (host reads see it) without
+    // feeding the monitor comparator. Arm on a zeroed SO, then let a launch
+    // write it, and watch the monitor's memory payload.
+    {
+        const uint32_t sob_idx = (uint32_t) (0x6D8 / 4) + 2u * so_slot;
+        smsync::sm_ids & pool  = smsync::sm_ids::instance();
+        hlthunk_session::cb_buffer obs_cb{};
+        bool engine_fired = false;
+        if (pool.ensure(fd, dcore, &s.hw_ip()) && s.alloc_cb(obs_cb, 64)) {
+            memset(obs_cb.host, 0, 64);
+            volatile uint32_t * obs = (volatile uint32_t *) obs_cb.host;
+            constexpr uint32_t MAGIC = 0x454E4749u;  // 'ENGI'
+            const smsync::sm_id_range ids = pool.acquire(dcore, 1);
+            reset.msg_long(so_abs, sm_objs::SOB_LONG_RESET, cb::barrier::none);
+            reset.msg_long(so_abs, 0, cb::barrier::none);
+            cb::builder setup = reset;
+            smsync::monitor_desc m{};
+            m.dcore        = dcore;
+            m.mon_id       = ids.mon;
+            m.config       = sm_objs::mon_config_word(false, false, 0, true);
+            m.payload_addr = obs_cb.device_va;
+            m.payload_data = MAGIC;
+            smsync::emit_monitor(setup, m);
+            setup.msg_long(smsync::mon_addr(dcore, ids.mon, smsync::mon_reg::arm),
+                           sm_objs::mon_arm_for_sob(sob_idx, 7, /*equal*/ true), cb::barrier::none);
+            if (submit_cb(setup, "arm on the engine's SO (zeroed)") &&
+                launch(c_va, 7u, "control to SRAM (SO = 7)")) {
+                if (submit_cb(setup, "re-arm (level) after the engine write")) {
+                    for (int i = 0; i < 200 && *obs != MAGIC; i++) {
+                        usleep(50);
+                    }
+                }
+                engine_fired = *obs == MAGIC;
+            }
+            cb::builder dis;
+            dis.msg_long(smsync::mon_addr(dcore, ids.mon, smsync::mon_reg::config), 0,
+                         cb::barrier::none);
+            submit_cb(dis, "disarm");
+            s.free_cb(obs_cb);
+        }
+        printf("[SOSIG VERDICT] monitor on an ENGINE-written SO: %s :: %s\n",
+               engine_fired ? "FIRED" : "silent",
+               engine_fired ? "engine writes feed the comparator"
+                            : "ENGINE WRITES ARE INVISIBLE TO MONITORS");
+    }
+
     // (a) the kernel-store route, kept because it was measured first and its
     // negative is the reason (b) matters: a TPC global store to the SM window
     // is dropped without a fault, so the h29 prologue cannot publish there.
