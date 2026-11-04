@@ -2427,6 +2427,12 @@ class hlthunk_launcher final : public launcher {
         cb::builder b;
         const uint32_t mon0 = order_mon0(dcore) + order_so_slot(qid) * 4u;  // 4 per queue
         for (uint32_t i = 0; i < pq.size(); i++) {
+            // A monitor that already fired keeps a status bit, and the launcher
+            // re-arms the same 24 ids every pass (the vendor's
+            // MonitorStateMachine clears MON_STATUS between uses). One extra
+            // msg_long; probe S26, FINDINGS §19.
+            b.msg_long(sm_glbl::objs_base(dcore) + sm_objs::MON_STATUS_REG + (uint64_t) (mon0 + i) * 4, 0,
+                       cb::barrier::none);
             smsync::monitor_desc m{};
             m.dcore        = dcore;
             m.mon_id       = mon0 + i;
