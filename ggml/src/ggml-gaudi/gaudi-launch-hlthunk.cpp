@@ -43,6 +43,7 @@
 #include "gaudi-cb.h"
 #include "gaudi-arc-cmds.h"    // S26: qid -> QMAN ARC (the fence's DCCM window)
 #include "gaudi-prof.h"
+#include "gaudi-hlthunk-shim.h"
 #include "gaudi-scal-init.h"   // S26: the QMAN DCCM window the fence lives in
 #include "gaudi-scal-sync.h"   // S26: monitor programming (msg_long at absolute OBJS)
 #include "gaudi-timing.h"
@@ -170,6 +171,12 @@ class hlthunk_launcher final : public launcher {
         // value it writes; if it corrupts, the SO address is the launcher's CS
         // completion signal and the carrier cannot borrow the field.
         order_so_move_ = env_on("GGML_GAUDI_ORDER_SO_ADDR");
+        // arm-only probe: emit the monitors but no packet_fence, so the pass
+        // retires (unordered) and the SOBs can be read back afterwards
+        order_fence_nowait_ = env_on("GGML_GAUDI_ORDER_FENCE_NOWAIT");
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_READ_QID"); v != nullptr && v[0] != ' ') {
+            order_dbg_qid_ = (uint32_t) strtoul(v, nullptr, 0);
+        }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_SO_BASE"); v != nullptr && v[0] != '\0') {
             order_so_base_ = (uint32_t) strtoul(v, nullptr, 0) & 0x1FFF;
         }
@@ -827,7 +834,14 @@ class hlthunk_launcher final : public launcher {
                 const uint32_t dslot = dcore < 4 ? dcore : 0;
                 uint32_t       slot  = 0;
                 if (so_per_part) {
-                    if (batch_ && !img_arena_) {
+                    if (order_fence_) {
+                        // S26: the ordering SOB is per QUEUE, not per partition,
+                        // and it lives in the launcher's slot space (see
+                        // next_so_slot's pool comment — an object id outside it
+                        // is silently dropped by the SM). No per-partition slot
+                        // is drawn at all, so a pass never walks the budget.
+                        slot = 0;
+                    } else if (batch_ && !img_arena_) {
                         if (!next_so_slot(dcore, slot)) {
                             return -1;
                         }
@@ -1513,7 +1527,14 @@ class hlthunk_launcher final : public launcher {
     const loaded_kernel * signal_kernel_ = nullptr;  // TPC-side completion publish
     bool                              order_fence_    = false;  // S26: fence gate instead of the wait chunk
     bool                              order_so_move_  = false;  // S26 §16 probe: move only so.addr
-    uint32_t                          order_so_base_  = 0x200;  // SOB index offset for the ordering counters
+    bool                              order_fence_nowait_ = false;  // S26 probe: arm but do not wait
+    uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
+    // S26: 24 monitor ids (6 queues x 4 producers) taken ONCE per dcore from
+    // the process-wide pool. A raw base at 1024 never fired (out of range) and
+    // a low one collided with the completion DB (LIN_DMA failure), so the ids
+    // have to come from the pool that the rest of the backend draws on.
+    uint32_t                          order_mon_base_dcore_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+    uint32_t                          order_so_base_  = 0;      // SOB index offset for the ordering counters
     uint32_t                          order_mon_base_ = 1024;   // monitor id base (per dcore SM)
     uint64_t                          fence_arms_     = 0;      // arm CBs pushed
     uint64_t                          fence_skips_    = 0;      // dependencies left to the spin (cross-dcore / >4)
@@ -2372,6 +2393,21 @@ class hlthunk_launcher final : public launcher {
                0x14ull * fence_id + 4ull * (qid % GAUDI2_PQ_PER_QMAN);
     }
 
+    uint32_t order_mon0(uint32_t dcore) {
+        if (dcore < 4 && order_mon_base_dcore_[dcore] != UINT32_MAX) {
+            return order_mon_base_dcore_[dcore];
+        }
+        uint32_t base = order_mon_base_;
+        smsync::sm_ids & pool = smsync::sm_ids::instance();
+        if (session_ != nullptr && pool.ensure(session_->fd(), dcore, &session_->hw_ip())) {
+            base = pool.acquire(dcore, 24).mon;
+        }
+        if (dcore < 4) {
+            order_mon_base_dcore_[dcore] = base;
+        }
+        return base;
+    }
+
     // the consumer-side gate: one monitor per producer queue, armed on that
     // queue's SOB at this pass's sequence, writing this QMAN's fence; then one
     // packet_fence per monitor. Replaces batch_push_wait_idx entirely.
@@ -2389,7 +2425,7 @@ class hlthunk_launcher final : public launcher {
     bool batch_push_arm_fence(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & pq,
                               uint32_t oseq, uint64_t carry) {
         cb::builder b;
-        const uint32_t mon0 = order_mon_base_ + order_so_slot(qid) * 4u;  // 4 per queue
+        const uint32_t mon0 = order_mon0(dcore) + order_so_slot(qid) * 4u;  // 4 per queue
         for (uint32_t i = 0; i < pq.size(); i++) {
             smsync::monitor_desc m{};
             m.dcore        = dcore;
@@ -2407,7 +2443,7 @@ class hlthunk_launcher final : public launcher {
                        sm_objs::mon_arm_for_sob(order_so_idx(pq[i]), oseq, /*equal*/ true),
                        cb::barrier::none);
         }
-        for (uint32_t i = 0; i < pq.size(); i++) {
+        for (uint32_t i = 0; i < pq.size() && !order_fence_nowait_; i++) {
             // dec = 1: the wait returns the counter to 0, so the next pass's
             // `>= 1` starts unsatisfied without any explicit reset (a WREG_32 to
             // CP_FENCE0_RDATA measured as a no-op — the register is writable by
@@ -2766,6 +2802,31 @@ class hlthunk_launcher final : public launcher {
             if (!batch_pipe_) {
                 ok = batch_wait_inflight();
             }
+        }
+        if (ok && order_dbg_qid_ != UINT32_MAX) {
+            // S26: SM objects do not survive the process (FINDINGS §18), so this
+            // is the only place an ordering SOB can be observed after the pass
+            // retired. Prints what the object holds next to the generation the
+            // engines were told to write.
+            const uint32_t dcore = gaudi2_qid_dcore(order_dbg_qid_);
+            const uint32_t off   = order_so_off(dcore, order_dbg_qid_);
+            uint32_t       val   = 0;
+            hl_debug_args  rd{};
+            hl_debug_params_read_block rb{};
+            rb.cfg_address  = 0x1000007F00000000ull | off;
+            rb.user_address = (uint64_t) (uintptr_t) &val;
+            rb.size         = sizeof(val);
+            hl_debug_args mode{};
+            mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+            mode.enable = 1;
+            hlthunk_debug(session_->fd(), &mode);
+            rd.op         = GAUDI_HL_DEBUG_OP_READBLOCK;
+            rd.input_ptr  = (uint64_t) (uintptr_t) &rb;
+            rd.input_size = sizeof(rb);
+            const bool got = hlthunk_debug(session_->fd(), &rd) == 0;
+            fprintf(stderr, "[s26-sob] qid %u off 0x%08x -> 0x%08x%s (pass %llu, expected %u)\n",
+                    order_dbg_qid_, off, got ? val : 0, got ? "" : " [read failed]",
+                    (unsigned long long) batch_passes_, (uint32_t) (batch_passes_ % 127u) + 1u);
         }
         if (ok && env_on("GGML_GAUDI_BATCH_TRACE")) {
             int32_t probe_words[8] = { 0 };
