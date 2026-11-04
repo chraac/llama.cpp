@@ -7619,7 +7619,11 @@ int rung_host_map() {
 //           to signal"): only the sync object is programmed. Does a command
 //           retire at all?
 //   step 2  the real descriptor + a normal command (0x3FF). Does a multiply land?
-// Step 2 runs only if step 1 fired: one diagnostic state per card run.
+// h52 changes one descriptor field: the sync object's so0Addr (+0x144) now
+// names an index inside the MME HAL's [0x28D, 0x2000) range (SOB_ID below), and
+// both steps plus the host monitor watch that same word. Step 2 is gated on
+// step 1 having retired and the device still answering, because the null arm's
+// signalMask0 = 0 cannot signal by construction. One diagnostic state per run.
 //
 // Completion: the descriptor's sync object is a dcore0 SOB (low 32 bits,
 // 0xFC100000 + sob*4); an armed monitor on the same dcore (S9 — qid 16 and the
@@ -7640,6 +7644,14 @@ int rung_mme_hello_mul() {
     constexpr uint32_t CMD_NORMAL = 0x3FFu;    // aguIn|eu|ap|aguOut|copyAndInc
     constexpr uint32_t CMD_NULL   = 0x83FFu;   // + nullDesc (bit 15)
     constexpr uint32_t FIRE_MAGIC = 0x4D4D4531u;  // "MME1"
+    // h52 one-variable probe: libSynapseMme.so's Gaudi2 MmeHalReader declares
+    // getMinSoIdx = 0x28D and getMaxSoIdx = 0x2000, i.e. the sync objects an
+    // MME may signal start above the driver's user pool (hlthunk
+    // first_available_sync_object = 437 on this card). Hard-coded because the
+    // allocator only hands out that low range. 0x400 (1024) is in range, clear
+    // of the backend's low-range SOB allocations, and below 2048 so the
+    // monitor's 8-bit sid field (sob_id / 8) cannot wrap.
+    constexpr uint32_t SOB_ID     = 0x400u;
     constexpr size_t   A_BYTES    = 1u << 20;  // 4x the template's A (512x256 f16)
     constexpr size_t   B_BYTES    = 1u << 20;  // 8x the template's B (256x256 f16)
     constexpr size_t   C_BYTES    = 1u << 19;  // 2x the template's Cout
@@ -7846,7 +7858,7 @@ int rung_mme_hello_mul() {
 
     // step 1 needs no addresses: a nullDesc command only signals the sync object
     uint32_t d_null[DESC_DW];
-    build_null_desc(d_null, (uint32_t) (smsync::sob_addr(dcore, 0) & 0xFFFFFFFFu));
+    build_null_desc(d_null, (uint32_t) (smsync::sob_addr(dcore, SOB_ID) & 0xFFFFFFFFu));
 
     cb::builder null_cb;
     null_cb.wreg_bulk(MME_DESC, d_null, DESC_DW, cb::barrier::none);
@@ -7881,7 +7893,7 @@ int rung_mme_hello_mul() {
         return 1;
     }
     const smsync::sm_id_range ids    = ids_pool.acquire(dcore, 1);
-    const uint32_t            sob_id = ids.sob;
+    const uint32_t            sob_id = SOB_ID;  // h52: MME-range index, not ids.sob
     const uint32_t            mon_id = ids.mon;
     const uint32_t            sob32  = (uint32_t) (smsync::sob_addr(dcore, sob_id) & 0xFFFFFFFFu);
     printf("[MME INFO] sob %u (0x%08x) mon %u\n", sob_id, sob32, mon_id);
@@ -8087,16 +8099,34 @@ int rung_mme_hello_mul() {
            s1_fired ? 1 : 0);
     if (!s1_fired) {
         // the two halves are separate facts: a status-0 CB is the QMAN half
-        // (M7), the SOB is the engine half. No SOB means the engine did not
-        // complete the command; check journalctl -k for the MME AXI error.
-        printf("[MME RESULT] step1: CB retired=%d (queue half) but the descriptor SOB never "
-               "signalled (engine half) -> step2 skipped, M6 falsifier 1\n",
+        // (M7), the SOB is the engine half. The null arm's signalMask0 is 0
+        // (put_sync's null branch), which selects no loop, so it cannot signal
+        // by construction (mme-code-research §11.4) — its SOB is not a usable
+        // gate. Step2 is gated below on step1 having retired and on the device
+        // still answering a fresh allocation.
+        printf("[MME RESULT] step1: CB retired=%d (queue half), descriptor SOB fired=0 "
+               "(null arm mask0=0 selects no loop)\n",
                s1_retired ? 1 : 0);
     }
 
+    // probe liveness after step1 without touching mapped buffers: a fresh 4 KB
+    // allocation is the same driver path h48 saw fail once the AXI fault had
+    // started the reset. If it fails, stop here rather than launch step2 into
+    // a resetting device.
+    auto device_alive = [&]() -> bool {
+        const uint64_t h = hlthunk_device_memory_alloc(fd, 4096, 0, true, false);
+        if (h == 0) {
+            return false;
+        }
+        hlthunk_device_memory_free(fd, h);
+        return true;
+    };
+
     // ---- step 2: the real descriptor + a normal command --------------------
     int rc = 1;
-    if (s1_fired) {
+    const bool alive = device_alive();
+    printf("[MME RESULT] device alive after step1: %d\n", alive ? 1 : 0);
+    if (s1_retired && alive) {
         uint32_t d_mul[DESC_DW];
         build_mul_desc(d_mul, A.va, B.va, C.va, sob32, dtype);
         bool s2_retired = false;
