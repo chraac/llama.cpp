@@ -175,11 +175,8 @@ class hlthunk_launcher final : public launcher {
         // retires (unordered) and the SOBs can be read back afterwards
         order_fence_nowait_ = env_on("GGML_GAUDI_ORDER_FENCE_NOWAIT");
         if (order_fence_) {
-            fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm_vendor=%d\n", (int) order_fence_,
-                    (int) order_fence_nowait_, (int) order_arm_vendor_);
-        }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_ARM"); v != nullptr && v[0] != 0) {
-            order_arm_vendor_ = strcmp(v, "spec") != 0;  // "spec" = the group form
+            fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm=spec\n", (int) order_fence_,
+                    (int) order_fence_nowait_);
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != 0) {
             order_poll_ms_ = (long) strtol(v, nullptr, 0);
@@ -334,6 +331,7 @@ class hlthunk_launcher final : public launcher {
             }
         }
         if (session_ != nullptr) {
+            session_->free_cb(order_reset_cb_);  // item 0: only allocated on a wrap
             session_->staging_free(stage_buf_);
             if (batch_ready_) {
                 session_->staging_free(batch_stage_);
@@ -675,9 +673,11 @@ class hlthunk_launcher final : public launcher {
 
         // S26: this pass's generation in the SOB write (1..127, one step per
         // pass). It is a property of the pass, not of the op, so every chunk
-        // agrees; 7 bits keep it inside packet_fence's 8-bit target and give the
-        // arm CB's fence reset a wrap to cover.
-        const uint32_t oseq = (uint32_t) (batch_passes_ % 127u) + 1u;
+        // agrees; 7 bits keep it inside packet_fence's 8-bit target, and the
+        // wrap at 127 is covered by item 0's ordering-SOB reset.
+        // smsync::fence_generation is the same expression the host test pins
+        // (gaudi-scal-sync.h).
+        const uint32_t oseq = smsync::fence_generation(batch_passes_);
 
         // ---- one staging image + one CS (H4 Phase 1: S1 + S3) ----
         // Every partition program is built into one contiguous image (slot i
@@ -927,14 +927,21 @@ class hlthunk_launcher final : public launcher {
                         // wait cycle.
                         const uint64_t carry = pub_behalf_ ? pub_take(qid) : 0;
                         dep_wait_words_ += widx.size();  // h29 item 2 census
-                        if (order_fence_ && !widx.empty() && !cross && pq.size() <= 4) {
+                        // item 0: the arm target is `(generation << 8) | (last
+                        // launch index)`, and the index is 8 bits — a producer
+                        // queue that pushed more than 256 launches wraps its
+                        // index inside the same generation, so an earlier
+                        // launch would satisfy the consumer. Fall back to the
+                        // spin (never clamp: a clamp aliases).
+                        if (order_fence_ && !widx.empty() && !cross && pq.size() <= 4 &&
+                            order_fence_index_ok(pq)) {
                             // S26: the gate. No launch, no spin, no cache traffic.
                             if (!batch_push_arm_fence(qid, dcore, pq, oseq, carry)) {
                                 return -1;
                             }
                         } else {
                             if (order_fence_ && !widx.empty()) {
-                                fence_skips_++;  // cross-dcore or >4 producers
+                                fence_skips_++;  // cross-dcore / >4 producers / index overflow
                             }
                             if ((!widx.empty() || (pub_behalf_ && carry != 0)) &&
                                 !batch_push_wait_idx(qid, dcore, widx, carry)) {
@@ -952,11 +959,12 @@ class hlthunk_launcher final : public launcher {
                 // S26: the completion value must distinguish partitions, or a
                 // consumer's fence opens on the FIRST retirement instead of the
                 // last (measured: coherent text only with one partition per
-                // queue). Value = (pass generation << 8) | index-on-queue, which
-                // also rises across passes, so a stale object can never satisfy a
-                // newer target.
+                // queue). Value = (pass generation << 8) | index-on-queue. It
+                // rises across passes *within* a generation; across the 127-pass
+                // wrap the previous cycle's value is larger, so the ordering
+                // SOBs are reset before the cycle's first pass (item 0).
                 const uint32_t lidx = order_fence_ ? order_launch_idx_[qid]++ : 0u;
-                const uint32_t lmsg = order_fence_ ? (((uint32_t) oseq << 8) | (lidx & 0xFFu)) : 0u;
+                const uint32_t lmsg = order_fence_ ? smsync::fence_so_value(oseq, lidx) : 0u;
                 part_list.push_back({ qid, tid_base, tid_size, so_addr, lmsg });
             }
 
@@ -970,12 +978,12 @@ class hlthunk_launcher final : public launcher {
                 pd.k.tid[0][0]       = p0.tid_base;
                 pd.k.tid[0][1]       = p0.tid_size;
                 pd.so.addr           = p0.so_addr;
-                // S26: the engine WRITES this pass's sequence into the queue's
+                // S26: the engine WRITES this launch's value into the queue's
                 // SOB when the launch retires (card: so.message = a value writes
-                // it; bit 31 turns the same word into add-1). Every launch of
-                // the pass writes the same value, so the object needs no reset
-                // and cannot overflow — the §13 monitor compares `==` against
-                // it, and a stale value from an older pass is never equal.
+                // it; bit 31 turns the same word into add-1). Every partition
+                // writes (generation << 8) | its own index, so the arm can wait
+                // for the LAST partition with a `>=` compare; the wrap from
+                // generation 127 back to 1 is handled by the SOB reset (item 0).
                 pd.so.message = order_fence_ ? oseq : 0u;
                 // in-kernel ordering tensors. h29 publish-on-behalf binds all
                 // three: dep_idx carries the pass SEQUENCE to publish and word
@@ -1551,7 +1559,6 @@ class hlthunk_launcher final : public launcher {
     bool                              order_fence_    = false;  // S26: fence gate instead of the wait chunk
     bool                              order_so_move_  = false;  // S26 §16 probe: move only so.addr
     bool                              order_fence_nowait_ = false;  // S26 probe: arm but do not wait
-    bool                              order_arm_vendor_  = true;   // S26: arm word in the vendor's runtime packing
     uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
     // what the last arm CB programmed, for the in-flight poll
     struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4]; };
@@ -1569,6 +1576,14 @@ class hlthunk_launcher final : public launcher {
     uint32_t                          order_mon_base_ = 1024;   // monitor id base (per dcore SM)
     uint64_t                          fence_arms_     = 0;      // arm CBs pushed
     uint64_t                          fence_skips_    = 0;      // dependencies left to the spin (cross-dcore / >4)
+    // item 0: the 8-bit completion index and the 7-bit generation wrap. The
+    // guard is silent corruption otherwise, so the overflow arm is logged once.
+    bool                              order_idx_warned_ = false;
+    // item 0 (wrap): one QMAN per dcore that has ever armed a monitor, so the
+    // reset CS can reach that dcore's SM (a QMAN messages only its own dcore).
+    uint32_t                          order_reset_qid_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+    uint64_t                          order_reset_sweeps_ = 0;
+    hlthunk_session::cb_buffer        order_reset_cb_{};       // the reset CS's device-resident CBs
     std::vector<hlthunk_session::cb_at> batch_chunks_;
     hlthunk_session::staging_buffer     batch_stage_{};
     hlthunk_session::staging_buffer     zero_buf_{};   // persistent zero page
@@ -2441,6 +2456,31 @@ class hlthunk_launcher final : public launcher {
     uint32_t order_so_off(uint32_t dcore, uint32_t qid) const {
         return 0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + order_so_idx(qid, dcore) * 4u;
     }
+    // the absolute SM address of ordering object `obj` on `dcore` (the
+    // descriptor's 32-bit offset | the OBJS window, as the rung reads it)
+    static uint64_t order_so_abs(uint32_t dcore, uint32_t obj) {
+        return 0x1000007F00000000ull |
+               (uint64_t) (0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + (obj & 0xFFu) * 4u);
+    }
+    // item 0: every producer queue's launch index must still fit the 8-bit
+    // field. Evaluated in the arm predicate (an arm that cannot be encoded
+    // falls back to the spin chunk); the arithmetic is the host-tested
+    // smsync::fence_index_fits.
+    bool order_fence_index_ok(const std::vector<uint32_t> & pq) {
+        for (uint32_t q : pq) {
+            const auto     it = order_launch_idx_.find(q);
+            const uint32_t n  = it != order_launch_idx_.end() ? it->second : 1u;
+            if (!smsync::fence_index_fits(n)) {
+                if (!order_idx_warned_) {
+                    order_idx_warned_ = true;
+                    GGML_LOG_ERROR("ggml-gaudi: S26: queue %u pushed %u launches this pass — the "
+                                   "completion index is 8 bits; using the spin chunk\n", q, n);
+                }
+                return false;
+            }
+        }
+        return true;
+    }
     // the arming QMAN's fence counter: getQMANBase + 0x290 + 0x14*fence +
     // 4*stream (vendor getCPFenceOffset; the card readback in §13)
     static uint64_t order_fence_addr(uint32_t qid, uint32_t fence_id) {
@@ -2469,15 +2509,18 @@ class hlthunk_launcher final : public launcher {
     // packet_fence per monitor. Replaces batch_push_wait_idx entirely.
     //
     // The fence value is the pass generation, not a constant: the register
-    // keeps its last written value (dec = 0), so a sticky 1 would let every
-    // later pass retire without waiting (measured — the first A/B produced
-    // garbage). Generation semantics, all that is needed:
-    //   * the arm CB zeroes the fence first (one msg_long) — this is what makes
-    //     the 7-bit generation wrap safe (gen restarts at 1 after 127 passes);
-    //   * the monitor writes `oseq` when the producer's SOB reaches it;
-    //   * packet_fence waits for `>= oseq`, so a *stale* (older, smaller) value
-    //     can never satisfy a newer target — only the wrap case needs the reset,
-    //     and the reset is free.
+    // keeps its last written value until packet_fence retires, and a sticky 1
+    // would let every later pass open without waiting (measured — the first
+    // A/B produced garbage). Generation semantics:
+    //   * the monitor writes the arm target (`(generation << 8) | index`) into
+    //     the fence counter when the producer's SOB reaches it;
+    //   * packet_fence waits for `>= target`; its dec = 1 returns the counter
+    //     to 0 between passes (FINDINGS §16 variant 3), so nothing resets the
+    //     fence per pass;
+    //   * this CB does NOT zero the ordering SOB. Within a generation every
+    //     stale value is smaller than the target, but across the 127-pass wrap
+    //     the previous cycle's 127 satisfies the new cycle's `>= 1`, so a
+    //     separate reset CS zeroes the objects first (item 0).
     bool batch_push_arm_fence(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & pq,
                               uint32_t oseq, uint64_t carry) {
         cb::builder b;
@@ -2497,26 +2540,21 @@ class hlthunk_launcher final : public launcher {
             m.payload_addr = order_fence_addr(qid, i);
             m.payload_data = 1;  // the card-proven action: "then write 1 to fence0"
             smsync::emit_monitor(b, m);
-            // `==` on a generation that rises every pass: an arm left over from
-            // an older pass can only match an older value, and arming compares
-            // the current SOB (level-triggered, card-proven), so a producer
-            // that retired first still fires.
-            // The arm word: the vendored spec struct (sid:8@0 | mask:8@8 |
-            // sop@16 | sod:15@17) packs a GROUP in sid, but the vendor's own
-            // runtime helper (DeviceInfo::getMonitorArmRegisterValue) packs the
-            // RAW object id at 0, isEqual at bit 8, a mask BIT at 16 and the
-            // target from bit 17:
-            //   ((target * 2) | mask) << 16 | (isEqual << 8) | sobj_id
-            // (disassembled at 0x17865f0; s26/FINDINGS §21). Arm with the
-            // runtime form — the spec's group form is what never fired.
-            // the target is the producer queue's LAST partition this pass: each
-            // partition writes (oseq<<8)|index, so `>=` waits for all of them
+            // The arm compares `>=` on a generation that rises every pass, and
+            // arming is level-triggered (card-proven, §23), so a producer that
+            // retired before the arm still fires it. The one case a stale value
+            // must not satisfy — the generation wrap — is handled by the reset.
+            // The arm word is the vendored SPEC form (sid:8@0 | mask:8@8 |
+            // sop:1@16 | sod:15@17, mon_arm_for_sob packs the SOB's group and
+            // mask). That is the form the card fires; the vendor runtime
+            // helper's packing (((target*2)|mask)<<16 | isEqual<<8 | sobj_id)
+            // never fired (§24). The target is the producer queue's LAST
+            // partition this pass: each partition writes (generation<<8)|index.
             const auto     it_idx  = order_launch_idx_.find(pq[i]);
             const uint32_t n_done  = it_idx != order_launch_idx_.end() ? it_idx->second : 1u;
-            const uint16_t arm_val = (uint16_t) ((((uint32_t) oseq << 8) | ((n_done - 1u) & 0xFFu)) & 0x7FFFu);
-            const uint32_t arm_word = order_arm_vendor_
-                                          ? ((((uint32_t) arm_val * 2u) << 16) | (1u << 8) | order_so_idx(pq[i], dcore))
-                                          : sm_objs::mon_arm_for_sob(order_so_idx(pq[i], dcore), arm_val, false);
+            const uint16_t arm_val = (uint16_t) smsync::fence_so_value(oseq, n_done - 1u);
+            const uint32_t arm_word =
+                sm_objs::mon_arm_for_sob(order_so_idx(pq[i], dcore), arm_val, /*equal*/ false);
             b.msg_long(smsync::mon_addr(dcore, mon0 + i, smsync::mon_reg::arm), arm_word,
                        cb::barrier::none);
         }
@@ -2550,6 +2588,11 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         fence_arms_++;
+        if (dcore < 4 && order_reset_qid_[dcore] == UINT32_MAX) {
+            // item 0: a QMAN that has run an arm CB can reach its own dcore's
+            // SM, so it is the one the generation-wrap reset is submitted on.
+            order_reset_qid_[dcore] = qid;
+        }
         order_dbg_last_.cqid  = qid;
         order_dbg_last_.dcore = dcore;
         order_dbg_last_.mon0  = mon0;
@@ -2691,6 +2734,66 @@ class hlthunk_launcher final : public launcher {
 #else
         return 0.0;
 #endif
+    }
+
+    // item 0 (generation wrap): zero the ordering SOBs before the pass that
+    // restarts the 7-bit generation at 1. The arm compares `>=`, so the
+    // previous cycle's 127 would satisfy every arm of the new one. The form is
+    // the one the rung proves (tests/gaudi-bringup.cpp rung_so_signal):
+    // SOB_LONG_RESET then a plain 0 on the same address, in a CB of its own,
+    // submitted and waited. One chunk per dcore that has ever armed a monitor
+    // (a QMAN messages only its own dcore's SM); at most four chunks, one CS,
+    // once per 127 passes. The CBs are device-resident (`submit_at_group`
+    // carries a device VA), like every other chunk the batch path submits.
+    bool batch_reset_order_sobs() {
+        hlthunk_session::cb_at cs[4];
+        uint32_t               ncs = 0;
+        for (uint32_t d = 0; d < 4; d++) {
+            const uint32_t qid = order_reset_qid_[d];
+            if (qid == UINT32_MAX) {
+                continue;
+            }
+            const uint32_t base =
+                order_so_base_dcore_[d] != UINT32_MAX ? order_so_base_dcore_[d] : order_so_base_;
+            cb::builder b;
+            for (uint32_t slot = 0; slot < GAUDI2_TPC_PER_DCORE; slot++) {
+                const uint64_t abs = order_so_abs(d, (base + slot) & 0xFFu);
+                b.msg_long(abs, sm_objs::SOB_LONG_RESET, cb::barrier::none);
+                b.msg_long(abs, 0, cb::barrier::none);
+            }
+            b.nop();
+            if (order_reset_cb_.host == nullptr && !session_->alloc_cb(order_reset_cb_, 4 * 1024)) {
+                GGML_LOG_ERROR("ggml-gaudi: S26: ordering-SOB reset CB alloc failed\n");
+                return false;
+            }
+            const size_t off   = (size_t) d * 1024u;
+            const size_t bytes = b.bytes().size();
+            if (bytes > 1024) {
+                GGML_LOG_ERROR("ggml-gaudi: S26: ordering-SOB reset CB overflows (%zu B)\n", bytes);
+                return false;
+            }
+            uint8_t * dst = static_cast<uint8_t *>(order_reset_cb_.host) + off;
+            memset(dst, 0, 1024);
+            memcpy(dst, b.bytes().data(), bytes);
+            cs[ncs++] = { order_reset_cb_.device_va + (uint64_t) off,
+                          (uint32_t) ((bytes + 63u) & ~(size_t) 63u), qid };
+        }
+        if (ncs == 0) {
+            return true;  // no arm has ever run: nothing can hold a stale value
+        }
+        const uint64_t seq = session_->submit_at_group(cs, ncs);
+        if (seq == 0) {
+            GGML_LOG_ERROR("ggml-gaudi: S26: ordering-SOB reset submit failed (%u chunks)\n", ncs);
+            return false;
+        }
+        uint32_t st = 0;
+        if (!session_->wait(seq, hlthunk_session::batch_timeout_us(), &st)) {
+            GGML_LOG_ERROR("ggml-gaudi: S26: ordering-SOB reset CS %llu not completed (status %u)\n",
+                           (unsigned long long) seq, st);
+            return false;
+        }
+        order_reset_sweeps_++;
+        return true;
     }
 
     // stage this pass's image into its own region. staging_upload() waits for
@@ -2840,6 +2943,16 @@ class hlthunk_launcher final : public launcher {
         if (batch_pipe_ && !batch_wait_inflight()) {
             return -1;
         }
+        // item 0: this pass restarts the 7-bit generation at 1, so the previous
+        // cycle's generation-127 values must not survive in the ordering SOBs.
+        // The previous pass is retired at this point under either pipe mode
+        // (above, or synchronously at the end of the previous flush), so the
+        // reset CS cannot race a producer that is still writing the object.
+        if (order_fence_ && smsync::fence_generation_wrap(batch_passes_)) {
+            if (!batch_reset_order_sobs()) {
+                return -1;
+            }
+        }
         bool ok = true;
         if (zero_ready_ && batch_pipe_ && batch_passes_ % batch_ring == 0) {
             const uint64_t ring_bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots *
@@ -2942,9 +3055,9 @@ class hlthunk_launcher final : public launcher {
             rd.input_ptr  = (uint64_t) (uintptr_t) &rb;
             rd.input_size = sizeof(rb);
             const bool got = hlthunk_debug(session_->fd(), &rd) == 0;
-            fprintf(stderr, "[s26-sob] qid %u off 0x%08x -> 0x%08x%s (pass %llu, expected %u)\n",
+            fprintf(stderr, "[s26-sob] qid %u off 0x%08x -> 0x%08x%s (pass %llu, expected generation %u)\n",
                     order_dbg_qid_, off, got ? val : 0, got ? "" : " [read failed]",
-                    (unsigned long long) batch_passes_, (uint32_t) (batch_passes_ % 127u) + 1u);
+                    (unsigned long long) batch_passes_, smsync::fence_generation(batch_passes_));
         }
         if (ok && env_on("GGML_GAUDI_BATCH_TRACE")) {
             int32_t probe_words[8] = { 0 };

@@ -192,6 +192,41 @@ inline uint64_t sched_notify_addr(uint64_t sched_dccm) {
 }
 
 // ---------------------------------------------------------------------------
+// the completion value an S26 launch writes into its queue's ordering SOB
+// ---------------------------------------------------------------------------
+//
+// A launch's descriptor carries `desc.so.message = (generation << 8) | index`,
+// where index counts the launches pushed on that queue this pass and the
+// consumer's arm targets the *last* index, so `>=` means "every partition of
+// the producer retired". Both fields are exactly as wide as the hardware:
+//   * index: 8 bits, so a queue may push at most 256 launches (indices 0..255)
+//     before `(n - 1) & 0xFF` aliases an earlier launch of the same pass;
+//   * generation: 7 bits, 1..127 (0 is never written), so the arm's `>=`
+//     compare would be satisfied by the previous cycle's 127 as soon as the
+//     counter returns to 1 unless the SOB is reset at the wrap.
+// These are pure arithmetic on purpose: the host launcher test pins them
+// without a device (tests/test-gaudi-launch-hlthunk.cpp).
+constexpr uint32_t FENCE_GENERATIONS     = 127;   // 7-bit field, values 1..127
+constexpr uint32_t FENCE_SO_INDEX_LIMIT  = 256;   // 8-bit field: indices 0..255
+
+// the generation a pass with this (0-based) index writes; the wrap is when a
+// pass's generation restarts at 1 after a non-zero pass count
+inline uint32_t fence_generation(uint64_t pass) { return (uint32_t) (pass % FENCE_GENERATIONS) + 1u; }
+inline bool fence_generation_wrap(uint64_t pass) {
+    return pass != 0 && pass % FENCE_GENERATIONS == 0;
+}
+
+// `launches` is the number of launches a producer queue pushed this pass; the
+// arm target is launches - 1, which must fit the 8-bit index.
+inline bool fence_index_fits(uint32_t launches) {
+    return launches >= 1 && launches <= FENCE_SO_INDEX_LIMIT;
+}
+
+inline uint32_t fence_so_value(uint32_t generation, uint32_t index) {
+    return ((generation & 0x7Fu) << 8) | (index & 0xFFu);
+}
+
+// ---------------------------------------------------------------------------
 // the captured sync-manager monitor environment (configureMonitors)
 // ---------------------------------------------------------------------------
 

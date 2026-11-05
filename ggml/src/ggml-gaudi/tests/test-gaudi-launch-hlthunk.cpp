@@ -29,6 +29,7 @@
 
 #include "../gaudi-hlthunk-shim.h"
 #include "../gaudi-qids.h"
+#include "../gaudi-scal-sync.h"  // S26 item 0: the fence-value predicates
 #include "../gaudi-timing.h"
 #include "../gaudi-tpc-elf.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
@@ -472,6 +473,43 @@ TEST_F(HlthunkLauncherTest, SteadyStateLaunchDoesNoHostRemap) {
     EXPECT_EQ(t.unmap_cb.n, 1u) << "its LIN_DMA command buffer";
 
     unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
+// S26 item 0: a launch's completion value is (generation << 8) | index, and
+// both fields are exactly as wide as the hardware. These are the predicates
+// the launcher's arm path evaluates, so the two silent-corruption cases — an
+// 8-bit index wrap inside one pass and a 7-bit generation wrap across 127
+// passes — are pinned on the host, no device needed.
+TEST(OrderFenceValue, IndexFitsTheEightBitField) {
+    using namespace ggml::gaudi::smsync;
+    EXPECT_TRUE(fence_index_fits(1));
+    EXPECT_TRUE(fence_index_fits(255));
+    EXPECT_TRUE(fence_index_fits(256));   // indices 0..255: 256 launches is the max
+    EXPECT_FALSE(fence_index_fits(257));  // (257 - 1) & 0xFF == 0 aliases launch 0
+    EXPECT_FALSE(fence_index_fits(0));    // the arm has no target without a launch
+    EXPECT_EQ(fence_so_value(1, 0), 0x100u);
+    EXPECT_EQ(fence_so_value(127, 255), 0x7FFFu);
+    // the largest legal count encodes index 255, i.e. exactly the 15-bit field
+    EXPECT_EQ(fence_so_value(127, 256 - 1), 0x7FFFu);
+    // what the guard exists to prevent: index 256 wraps to the first launch
+    EXPECT_EQ(fence_so_value(1, 257 - 1) & 0xFFu, 0u);
+}
+
+TEST(OrderFenceValue, GenerationWrapsAt127) {
+    using namespace ggml::gaudi::smsync;
+    EXPECT_EQ(fence_generation(0), 1u);
+    EXPECT_EQ(fence_generation(126), 127u);
+    EXPECT_EQ(fence_generation(127), 1u);
+    EXPECT_FALSE(fence_generation_wrap(0));  // a fresh process starts from zeroed SOBs
+    EXPECT_FALSE(fence_generation_wrap(1));
+    EXPECT_FALSE(fence_generation_wrap(126));
+    EXPECT_TRUE(fence_generation_wrap(127));
+    EXPECT_TRUE(fence_generation_wrap(254));
+    EXPECT_FALSE(fence_generation_wrap(255));
+    // why the wrap needs the reset: cycle 1's last pass leaves (127 << 8) | 255,
+    // which is >= every target of cycle 2 (generation 1 is 0x1xx)
+    EXPECT_GT(fence_so_value(fence_generation(126), 255),
+              fence_so_value(fence_generation(127), 255));
 }
 
 } // namespace
