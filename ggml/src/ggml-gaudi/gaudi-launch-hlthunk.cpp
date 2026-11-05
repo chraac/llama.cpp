@@ -2746,7 +2746,7 @@ class hlthunk_launcher final : public launcher {
             // not retire the signal chunk until the TPC work is done.
             for (uint32_t i = 0; i < pq.size(); i++) {
                 cb::builder s;
-                s.msg_long(order_fence_addr(qid, i), edge_val, cb::barrier::eng);
+                s.msg_long(order_fence_addr(qid, i), edge_val, cb::barrier::eng_msg);
                 s.nop();
                 s.align_to(64);
                 if (!batch_push(s.bytes().data(), s.bytes().size(), pq[i])) {
