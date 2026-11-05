@@ -208,11 +208,18 @@ class hlthunk_launcher final : public launcher {
             }
         }
         order_vendor_arm_ = env_on("GGML_GAUDI_ORDER_VENDOR_ARM");
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_MAXPROD"); v != nullptr && v[0] != '\0') {
+            order_max_prod_ = (uint32_t) strtoul(v, nullptr, 0) & 0x7u;
+            if (order_max_prod_ == 0) {
+                order_max_prod_ = 4;
+            }
+        }
         if (order_fence_) {
             fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm=spec bar=%d so_write=%d so_base=%u "
-                            "vendor_arm=%d\n",
+                            "vendor_arm=%d maxprod=%u\n",
                     (int) order_fence_, (int) order_fence_nowait_, (int) order_bar_,
-                    (int) order_so_write_, order_so_slot_base, (int) order_vendor_arm_);
+                    (int) order_so_write_, order_so_slot_base, (int) order_vendor_arm_,
+                    order_max_prod_);
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != 0) {
             order_poll_ms_ = (long) strtol(v, nullptr, 0);
@@ -997,8 +1004,17 @@ class hlthunk_launcher final : public launcher {
                         // index inside the same generation, so an earlier
                         // launch would satisfy the consumer. Fall back to the
                         // spin (never clamp: a clamp aliases).
-                        if (order_fence_ && !widx.empty() && !cross && pq.size() <= 4 &&
-                            order_fence_index_ok(pq) && order_pass_edge_ < 250u) {
+                        //
+                        // h68: a dependency is signalled as "queue q has reached
+                        // launch k", which is queue-GRANULAR — it cannot say
+                        // "op D is done". With more than one producer per
+                        // consumer the waits overlap into a cycle (q20's gate
+                        // holds back launches q24's gate counts, and vice
+                        // versa: FINDINGS §27.28). ORDER_FENCE_MAXPROD=1 keeps
+                        // only the fan-out shape, where no such overlap exists.
+                        if (order_fence_ && !widx.empty() && !cross &&
+                            pq.size() <= order_max_prod_ && order_fence_index_ok(pq) &&
+                            order_pass_edge_ < 250u) {
                             // S26: the gate. No launch, no spin, no cache traffic.
                             if (!batch_push_arm_fence(qid, dcore, pq, pq_end, oseq, carry)) {
                                 return -1;
@@ -1662,6 +1678,10 @@ class hlthunk_launcher final : public launcher {
     // the last packet-level difference between our arm CB and a card-released
     // one. GGML_GAUDI_ORDER_VENDOR_ARM=1.
     bool                              order_vendor_arm_ = false;
+    // h68: how many producer queues a fence gate may cover. 4 is the fence-id
+    // range; 1 restricts the carrier to fan-out edges, where the queue-granular
+    // "queue q reached launch k" signal cannot overlap into a cycle.
+    uint32_t                          order_max_prod_ = 4;   // GGML_GAUDI_ORDER_FENCE_MAXPROD
     uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
     // what the last arm CB programmed, for the in-flight poll
     struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4], edge, armw; };
