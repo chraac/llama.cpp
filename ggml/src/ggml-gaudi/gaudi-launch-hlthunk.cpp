@@ -181,7 +181,7 @@ class hlthunk_launcher final : public launcher {
             order_lbw_ = strcmp(v, "0") != 0;
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_PROBE"); v != nullptr && v[0] != '\0') {
-            order_fence_probe_ = (uint32_t) strtoul(v, nullptr, 0) & 0x3u;
+            order_fence_probe_ = (uint32_t) strtoul(v, nullptr, 0) & 0x7u;
         }
         // item 1 note / item 2 knob: the vendor's fence CB carries
         // REGISTER|MESSAGE on every packet (eng_msg); ours are `none` on the
@@ -2812,12 +2812,30 @@ class hlthunk_launcher final : public launcher {
         if (!order_fence_nowait_ && order_so_write_) {
             cb::builder f;
             if (order_fence_probe_) {
-                // h68: the decisive test of the transport, not the design. One
-                // fence that is satisfied by construction (dec 0, target 0:
-                // "counter >= 0"). If the pass wedges with only this in it,
-                // packet_fence cannot be used from this submission shape at all
-                // and no encoding work will ever help.
-                f.fence(0, 0, 0, cb::barrier::eng);
+                // h68: probes of the transport, not the design.
+                //   1 = fence{dec 0, target 0}: satisfied by construction.
+                //   2 = the QMAN writes 1 to the address we would arm a monitor
+                //       at, then the gate waits for 1 — separates "wrong
+                //       address" from "the CP does not see the SM's write".
+                //   3 = as 2 but the write is a chunk on the PRODUCER queue,
+                //       behind its launches (which carry an engine barrier), so
+                //       a QMAN signal can be ordered after the TPC work. If this
+                //       retires, the carrier needs no monitors at all.
+                if (order_fence_probe_ == 3) {
+                    cb::builder s;
+                    s.msg_long(order_fence_addr(qid, 0), 1, cb::barrier::eng);
+                    s.nop();
+                    s.align_to(64);
+                    if (!batch_push(s.bytes().data(), s.bytes().size(), pq[0])) {
+                        return false;
+                    }
+                    f.fence(0, 0, 1, cb::barrier::none);
+                } else if (order_fence_probe_ == 2) {
+                    f.msg_long(order_fence_addr(qid, 0), 1, cb::barrier::eng);
+                    f.fence(0, 0, 1, cb::barrier::none);
+                } else {
+                    f.fence(0, 0, 0, cb::barrier::eng);
+                }
                 f.nop();
                 f.align_to(64);
                 if (!batch_push(f.bytes().data(), f.bytes().size(), qid)) {
