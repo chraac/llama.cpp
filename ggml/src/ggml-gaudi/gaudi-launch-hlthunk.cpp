@@ -932,6 +932,10 @@ class hlthunk_launcher final : public launcher {
                         // sees only its own dcore's SOBs, so anything off this
                         // dcore keeps the spin.
                         std::vector<uint32_t> pq;
+                        // h68: the target count for each producer queue — the
+                        // MAX over the deps that reference it, because a
+                        // consumer needs every dep done and the values only rise
+                        std::vector<uint32_t> pq_end;
                         bool                  cross = false;
                         for (uint32_t dep : deps) {
                             if (batch_waited_.count(qid) != 0 &&
@@ -949,8 +953,19 @@ class hlthunk_launcher final : public launcher {
                                 widx.push_back(base + p);
                                 if (gaudi2_qid_dcore(rec.qids[p]) != dcore) {
                                     cross = true;
-                                } else if (std::find(pq.begin(), pq.end(), rec.qids[p]) == pq.end()) {
-                                    pq.push_back(rec.qids[p]);
+                                } else {
+                                    const uint32_t q   = rec.qids[p];
+                                    const uint32_t end = order_op_end_count(dep, q) != 0
+                                                             ? order_op_end_count(dep, q)
+                                                             : (order_launch_idx_.count(q) ? order_launch_idx_[q] : 1u);
+                                    const auto     it = std::find(pq.begin(), pq.end(), q);
+                                    if (it == pq.end()) {
+                                        pq.push_back(q);
+                                        pq_end.push_back(end);
+                                    } else {
+                                        const size_t k = (size_t) (it - pq.begin());
+                                        pq_end[k]      = std::max(pq_end[k], end);
+                                    }
                                 }
                             }
                             batch_waited_[qid].insert(dep);
@@ -971,7 +986,7 @@ class hlthunk_launcher final : public launcher {
                         if (order_fence_ && !widx.empty() && !cross && pq.size() <= 4 &&
                             order_fence_index_ok(pq) && order_pass_edge_ < 250u) {
                             // S26: the gate. No launch, no spin, no cache traffic.
-                            if (!batch_push_arm_fence(qid, dcore, pq, oseq, carry)) {
+                            if (!batch_push_arm_fence(qid, dcore, pq, pq_end, oseq, carry)) {
                                 return -1;
                             }
                         } else {
@@ -1216,6 +1231,15 @@ class hlthunk_launcher final : public launcher {
                 GGML_LOG_INFO("ggml-gaudi: batch op %u: %s parts %u in %u out %u deps %s slots 0x%llx\n",
                               batch_op, d.kernel_name, built, d.n_inputs, d.n_outputs,
                               dl.empty() ? "none" : dl.c_str(), (unsigned long long) slot_base);
+            }
+            if (order_fence_) {
+                // h68: snapshot this op's completion counts BEFORE cur_qids is
+                // moved into the record — the consumer of `op` arms against
+                // these, not against the queue's live counter.
+                const uint32_t op_index = (uint32_t) batch_op_recs_.size();
+                for (uint32_t q : cur_qids) {
+                    order_op_end_[order_op_key(op_index, q)] = order_launch_idx_[q];
+                }
             }
             batch_op_recs_.push_back({ built, slot_base, std::move(cur_qids), !batch_pub_tpc_ });
             // record what this op wrote; batch_war_ also records its inputs, so
@@ -1635,6 +1659,19 @@ class hlthunk_launcher final : public launcher {
     // h68: the per-pass edge-value cursor (8-bit, the fence target's width) and
     // the per-dcore CB that zeroes every fence counter before the pass runs.
     uint32_t                      order_pass_edge_ = 0;
+    // h68: per (op, queue) — that queue's launch count right after this op's
+    // partitions were pushed. A consumer must wait for ITS dependency's
+    // completion, not for whatever that queue does later in the pass; arming on
+    // the live counter made every consumer wait for the producer queue's whole
+    // pass and closed cycles (FINDINGS §27.13).
+    std::unordered_map<uint64_t, uint32_t> order_op_end_;
+    static constexpr uint64_t     order_op_key(uint32_t op, uint32_t q) {
+        return ((uint64_t) op << 32) | (uint64_t) q;
+    }
+    uint32_t order_op_end_count(uint32_t op, uint32_t q) const {
+        const auto it = order_op_end_.find(order_op_key(op, q));
+        return it != order_op_end_.end() ? it->second : 0u;
+    }
     static constexpr uint32_t     order_reset_mon_off = 1100;  // monitor ids for the reset action
     hlthunk_session::cb_buffer    order_rst_cb_{};
     // item 1: the chunk index of every arm CB pushed this pass. The pass image
@@ -2591,7 +2628,7 @@ class hlthunk_launcher final : public launcher {
     //     the previous cycle's 127 satisfies the new cycle's `>= 1`, so a
     //     separate reset CS zeroes the objects first (item 0).
     bool batch_push_arm_fence(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & pq,
-                              uint32_t oseq, uint64_t carry) {
+                              const std::vector<uint32_t> & pq_end, uint32_t oseq, uint64_t carry) {
         // h68: one monitor SET per arm, not per queue. Two consumers on one
         // queue need their own thresholds to coexist (re-arming a shared set
         // would leave only the last threshold armed, and a consumer would then
@@ -2667,7 +2704,9 @@ class hlthunk_launcher final : public launcher {
             // producer partition of the dependency is already in the chunk list
             // (graph order), and later launches only push the value higher.
             const auto     it_idx  = order_launch_idx_.find(pq[i]);
-            const uint32_t n_done  = it_idx != order_launch_idx_.end() ? it_idx->second : 1u;
+            const uint32_t n_done  = i < pq_end.size() && pq_end[i] != 0
+                                         ? pq_end[i]
+                                         : (it_idx != order_launch_idx_.end() ? it_idx->second : 1u);
             const uint16_t arm_val = (uint16_t) smsync::fence_so_value(oseq, n_done - 1u);
             const uint32_t arm_word =
                 sm_objs::mon_arm_for_sob(order_so_idx(pq[i], dcore), arm_val, /*equal*/ false);
@@ -3468,6 +3507,7 @@ class hlthunk_launcher final : public launcher {
         fence_arm_at_.clear();  // item 1: this pass's arm boundaries are consumed
         order_arms_.clear();    // h66: its arm CB slots are free once this pass is submitted
         order_pass_edge_ = 0;   // h68: the 8-bit edge values restart every pass (registers are zeroed)
+        order_op_end_.clear();
         order_dbg_all_.clear();
         batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
