@@ -3175,6 +3175,216 @@ int rung_fence_multi() {
 // A negative may cost a device reset: an undecodable TPC store is an AXI error
 // and the driver resets on FD close. That is the price of the one measurement
 // that decides whether the ordering carrier can lose its spin.
+// ⑥¾ fence_cycle (S26, h68, 2026-11-06): a PLACEMENT-induced cycle.
+//
+// Two queues on one dcore, two independent launches, two gates. Nothing in the
+// dependency graph is cyclic — A depends only on L1, B only on L0, and L0/L1
+// are leaves — but the per-queue order interleaves them:
+//
+//   q0:  [gate A: waits S1]  [launch L0 -> writes S0]
+//   q1:  [gate B: waits S0]  [launch L1 -> writes S1]
+//
+// Each launch sits behind the other's gate, so the pass can never progress.
+// The launcher's passes have exactly this shape whenever an op's gate is
+// followed on its queue by launches that another queue's gate counts
+// (FINDINGS §27.28/§27.29), and no arm-target formula can see across it.
+//
+// PASS  = both gates retire  -> the placement is safe, the launcher's stall is
+//                               something else
+// FAIL  = neither retires    -> a gate may not share a queue with unrelated
+//                               later work; the carrier needs a dedicated gate
+//                               queue or per-op tokens
+int rung_fence_cycle() {
+    uint32_t env_u32(const char * name, uint32_t dflt);
+
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    hlthunk_session s;
+    if (fd < 0 || !s.attach(fd)) {
+        printf("[FCYCLE FAIL] no session\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+
+    const uint32_t q0      = g_qid_override ? g_qid_override : gaudi2_tpc_qid(18);
+    const uint32_t q1      = q0 + 4;
+    const uint32_t dcore   = gaudi2_qid_dcore(q0);
+    const uint32_t wait_us = env_u32("GAUDI_FCYCLE_WAIT_US", 5000000);
+
+    const auto fence_addr = [](uint32_t qid) -> uint64_t {
+        return scal_init_dccm_block(gaudi2_queue_to_arc_cpu(qid)) + QMAN_DCCM_WINDOW + 0x290ull +
+               4ull * (qid % GAUDI2_PQ_PER_QMAN);
+    };
+
+    smsync::sm_ids & id_pool = smsync::sm_ids::instance();
+    if (!id_pool.ensure(fd, dcore, &s.hw_ip())) {
+        printf("[FCYCLE FAIL] sm id pool dcore %u\n", dcore);
+        return 1;
+    }
+    id_pool.acquire(dcore, 1);  // id 0 belongs to the FW
+    const smsync::sm_id_range a = id_pool.acquire(dcore, 1);
+    const smsync::sm_id_range b = id_pool.acquire(dcore, 1);
+    const uint64_t fa = fence_addr(q0), fb = fence_addr(q1);
+    printf("[FCYCLE ADDR] q0 %u q1 %u dcore %u | mon %u sob %u -> 0x%llx | mon %u sob %u -> 0x%llx\n",
+           q0, q1, dcore, a.mon, a.sob, (unsigned long long) fa, b.mon, b.sob,
+           (unsigned long long) fb);
+
+    // --- the two monitors ----------------------------------------------------
+    // A: gate on q0, released by S1 (written by L1 on q1)
+    // B: gate on q1, released by S0 (written by L0 on q0)
+    cb::builder arm;
+    for (int k = 0; k < 2; k++) {
+        const smsync::sm_id_range & m  = k == 0 ? a : b;
+        const uint64_t              fa_ = k == 0 ? fa : fb;
+        arm.msg_long(smsync::mon_addr(dcore, m.mon, smsync::mon_reg::config),
+                     sm_objs::mon_config_word(false, false, 0, true), cb::barrier::none);
+        arm.msg_long(smsync::mon_addr(dcore, m.mon, smsync::mon_reg::pay_addrh),
+                     (uint32_t) (fa_ >> 32), cb::barrier::none);
+        arm.msg_long(smsync::mon_addr(dcore, m.mon, smsync::mon_reg::pay_addrl), (uint32_t) fa_,
+                     cb::barrier::none);
+        arm.msg_long(smsync::mon_addr(dcore, m.mon, smsync::mon_reg::pay_data), 1, cb::barrier::none);
+    }
+    arm.msg_long(smsync::mon_addr(dcore, a.mon, smsync::mon_reg::arm),
+                 sm_objs::mon_arm_for_sob(b.sob, 1, /*equal*/ true), cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, b.mon, smsync::mon_reg::arm),
+                 sm_objs::mon_arm_for_sob(a.sob, 1, /*equal*/ true), cb::barrier::none);
+    arm.nop();
+
+    std::vector<hlthunk_session::cb_buffer> held;  // keep every unwaited CB alive
+    std::vector<uint64_t>                   seqs;
+    const auto push = [&](const cb::builder & cb, uint32_t qid) -> bool {
+        hlthunk_session::cb_buffer cbs{};
+        uint32_t                   pay = (uint32_t) cb.bytes().size();
+        if (!s.alloc_cb(cbs, pay)) {
+            printf("[FCYCLE FAIL] CB alloc\n");
+            return false;
+        }
+        memcpy(cbs.host, cb.bytes().data(), pay);
+        const uint64_t seq = s.submit_group(&cbs, &pay, 1, qid);
+        held.push_back(cbs);
+        seqs.push_back(seq);
+        return seq != 0;
+    };
+    const auto wait_seq = [&](size_t i, const char * what) -> bool {
+        uint32_t st = 0xFFFF;
+        const bool ok = seqs[i] != 0 && s.wait(seqs[i], wait_us, &st);
+        printf("[FCYCLE %s] %s (seq %llu, status 0x%x)\n", what, ok ? "RETIRED" : "STALLED",
+               (unsigned long long) seqs[i], st);
+        return ok;
+    };
+
+    if (!push(arm, q0) || !wait_seq(seqs.size() - 1, "arm")) {
+        printf("[FCYCLE FAIL] arm CB\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // --- the kernel, staged once -------------------------------------------
+    char def_path[512];
+    snprintf(def_path, sizeof(def_path), "%s/signal_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
+    const char * path = getenv("GAUDI_SIGNAL_TEXT");
+    if (path == nullptr || path[0] == '\0') {
+        path = access(def_path, R_OK) == 0 ? def_path : "kernels/signal_gaudi2.o";
+    }
+    FILE * f = path != nullptr ? fopen(path, "rb") : nullptr;
+    if (f == nullptr) {
+        printf("[FCYCLE FAIL] no kernel at %s\n", path != nullptr ? path : "(null)");
+        hlthunk_close(fd);
+        return 1;
+    }
+    std::vector<uint8_t> elf;
+    {
+        uint8_t chunk[4096];
+        size_t  got;
+        while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+            elf.insert(elf.end(), chunk, chunk + got);
+        }
+        fclose(f);
+    }
+    tpc_elf     tpc;
+    std::string err;
+    if (!load_tpc_elf(elf.data(), elf.size(), tpc, err)) {
+        printf("[FCYCLE FAIL] %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    hlthunk_hw_ip_info hw{};
+    if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
+        printf("[FCYCLE FAIL] hw_ip\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t        sram = hw.sram_base_address;
+    const uint64_t        k_va = sram + 0x00000, v_va = sram + 0x10000, c_va = sram + 0x20000;
+    std::vector<uint32_t> val(1, 0x1234u), ctl(1, 0);
+    if (!sram_write(fd, s, k_va, tpc.tpc_binary, tpc.tpc_binary_size, "kernel") ||
+        !sram_write(fd, s, v_va, val.data(), sizeof(uint32_t), "value") ||
+        !sram_write(fd, s, c_va, ctl.data(), sizeof(uint32_t), "control")) {
+        printf("[FCYCLE FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const auto launch = [&](const smsync::sm_id_range & so) -> cb::builder {
+        tpc::desc d        = {};
+        d.tensors[0]       = tpc::make_tensor_1d(v_va, 1, 4);
+        d.tensors[1]       = tpc::make_tensor_1d(c_va, 1, 4);
+        d.so.message       = 1;  // the engine writes this on retirement
+        d.so.addr          = 0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + so.sob * 4u;
+        d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
+        d.k.kernel_base_hi = (uint32_t) (k_va >> 32);
+        d.k.tid[0][1]      = 1;
+        d.k.kernel_config  = tpc::default_kernel_config(0);
+        cb::builder t;
+        tpc::build_program(t, d, k_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true);
+        return t;
+    };
+
+    // --- the cycle: each gate, then the OTHER gate's producer behind it -----
+    cb::builder ga;
+    ga.fence(0, /*dec*/ 0, /*target*/ 1);
+    ga.nop();
+    const bool ok_ga = push(ga, q0);
+
+    cb::builder gb;
+    gb.fence(0, /*dec*/ 0, /*target*/ 1);
+    gb.nop();
+    const bool ok_gb = push(gb, q1);
+
+    // q1: L1 (writes S1, which releases gate A) goes behind gate B
+    const bool ok_l1 = push(launch(b), q1);
+    // q0: L0 (writes S0, which releases gate B) goes behind gate A
+    const bool ok_l0 = push(launch(a), q0);
+    printf("[FCYCLE] gates and launches submitted: A(q0) waits S1, B(q1) waits S0; "
+           "L1 behind B, L0 behind A; no dependency edge is cyclic\n");
+    if (!ok_ga || !ok_gb || !ok_l1 || !ok_l0) {
+        printf("[FCYCLE FAIL] submit\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const size_t i_a = seqs.size() - 4, i_b = seqs.size() - 3;
+    const bool   ok_a = wait_seq(i_a, "gate A");
+    const bool   ok_b = wait_seq(i_b, "gate B");
+    uint32_t     sa = 0, sb = 0, ra = 0, rb = 0;
+    gaudi_cfg_read(fd, smsync::sob_addr(dcore, a.sob), &sa);
+    gaudi_cfg_read(fd, smsync::sob_addr(dcore, b.sob), &sb);
+    gaudi_cfg_read(fd, fa, &ra);
+    gaudi_cfg_read(fd, fb, &rb);
+    printf("[FCYCLE] sob S0 0x%08x S1 0x%08x | fence(q0) 0x%08x fence(q1) 0x%08x\n", sa, sb, ra, rb);
+
+    // disarm: an armed monitor firing into a released context resets the card
+    cb::builder dis;
+    dis.msg_long(smsync::mon_addr(dcore, a.mon, smsync::mon_reg::config), 0, cb::barrier::none);
+    dis.msg_long(smsync::mon_addr(dcore, b.mon, smsync::mon_reg::config), 0, cb::barrier::none);
+    dis.nop();
+    push(dis, q0);
+    hlthunk_close(fd);
+    printf("[FCYCLE %s] a gate and an unrelated launch on one queue: %s\n",
+           (ok_a && ok_b) ? "PASS" : "FAIL",
+           (ok_a && ok_b) ? "no cycle (the placement is safe)"
+                          : "the placement alone deadlocks");
+    return (ok_a && ok_b) ? 0 : 1;
+}
+
 int rung_so_signal() {
     char def_path[512];
     snprintf(def_path, sizeof(def_path), "%s/signal_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
@@ -9884,6 +10094,8 @@ int main(int argc, char ** argv) {
         rc = rung_sob_chain();
     } else if (rung == "sob_fence0") {
         rc = rung_sob_fence0();
+    } else if (rung == "fence_cycle") {
+        rc = rung_fence_cycle();
     } else if (rung == "fence_multi") {
         rc = rung_fence_multi();
     } else if (rung == "so_read") {
