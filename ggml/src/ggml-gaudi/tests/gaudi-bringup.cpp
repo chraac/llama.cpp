@@ -2780,6 +2780,10 @@ int rung_fence_multi() {
         printf("[FMULTI FAIL] no session\n");
         return 1;
     }
+    // the default transport is the sched-ARC envelope; every rung that submits
+    // a raw CB forces the legacy route (submitting the envelope with these
+    // monitor/SOB addresses faults the QMAN: "CQ AXI HBW error" + PMMU).
+    setenv("GAUDI_SUBMIT", "legacy", 1);
 
     // qid 20 (dcore0/tpc0) with monitor id 361 and SOB 1206 — the exact id set
     // the launcher's shipped carrier proved on the card on 2026-11-05 (its arm
