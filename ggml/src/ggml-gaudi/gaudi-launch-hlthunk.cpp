@@ -177,6 +177,9 @@ class hlthunk_launcher final : public launcher {
         order_reset_pass_   = env_on("GGML_GAUDI_ORDER_RESET");
         order_arm_early_    = env_on("GGML_GAUDI_ORDER_ARM_EARLY");
         order_signal_qman_  = env_on("GGML_GAUDI_ORDER_SIGNAL");
+        if (const char * v = getenv("GGML_GAUDI_ORDER_LBW"); v != nullptr && v[0] != '\0') {
+            order_lbw_ = strcmp(v, "0") != 0;
+        }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_PROBE"); v != nullptr && v[0] != '\0') {
             order_fence_probe_ = (uint32_t) strtoul(v, nullptr, 0) & 0x3u;
         }
@@ -1699,6 +1702,10 @@ class hlthunk_launcher final : public launcher {
     bool                          order_signal_qman_ = false;  // GGML_GAUDI_ORDER_SIGNAL
     uint32_t                      order_fence_probe_ = 0;  // GGML_GAUDI_ORDER_FENCE_PROBE=1|2
     uint32_t                      order_arm_seq_ = 0;  // arms this pass (monitor set index)
+    // h68: the monitor's action path. The vendor source never sets lbw_en; ours
+    // did (the rung's SOB write worked either way, but a stalled CP may only
+    // observe one of the two paths).
+    bool                          order_lbw_ = true;  // GGML_GAUDI_ORDER_LBW=0
     // h68: the largest arm threshold armed against each producer queue this pass
     std::unordered_map<uint32_t, uint32_t> order_arm_max_sod_;
     // h68: chunk positions — every launch's chunk index per queue, and every
@@ -2735,7 +2742,7 @@ class hlthunk_launcher final : public launcher {
             m.dcore        = dcore;
             m.mon_id       = mon0 + i;
             m.config       = sm_objs::mon_config_word(/*long_sob*/ false, /*cq_en*/ false,
-                                                      /*wr_num_minus_1*/ 0, /*lbw_en*/ true);
+                                                      /*wr_num_minus_1*/ 0, order_lbw_);
             m.payload_addr = order_fence_addr(qid, i);
             // The vendor's exact action (Synapse
             // CommandBufferPktGenerator::generateWaitCommand): the monitor writes
