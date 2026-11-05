@@ -2807,6 +2807,9 @@ int rung_fence_multi() {
         return 1;
     }
     const smsync::sm_id_range own = id_pool.acquire(dcore, 1);
+    const smsync::sm_id_range first = id_pool.first(dcore);
+    printf("[FMULTI POOL] dcore %u first sob %u mon %u cq %u | own sob %u mon %u\n", dcore,
+           first.sob, first.mon, first.cq, own.sob, own.mon);
     const uint32_t mon = env_u32("GAUDI_FENCE_MULTI_MON", own.mon) & 0x7FF;
     const uint32_t sob = env_u32("GAUDI_FENCE_MULTI_SOB", own.sob) & 0x1FFF;
 
@@ -2849,8 +2852,9 @@ int rung_fence_multi() {
     const bool     ok_a  = seq_a != 0 && s.wait(seq_a, g_timeout_us, &st);
     uint32_t       f0 = 0, f1 = 0, f2 = 0;
     const bool     rb0 = read_cfg(faddr, &f0);
-    printf("[FMULTI arm] %s; fence before the producer 0x%08x%s\n", ok_a ? "PASS" : "FAIL",
-           rb0 ? f0 : 0, rb0 ? "" : " [read failed]");
+    printf("[FMULTI arm] %s (seq %llu status %u); fence before the producer 0x%08x%s\n",
+           ok_a ? "PASS" : "FAIL", (unsigned long long) seq_a, st, rb0 ? f0 : 0,
+           rb0 ? "" : " [read failed]");
     if (!ok_a) {
         hlthunk_close(fd);
         return 1;
