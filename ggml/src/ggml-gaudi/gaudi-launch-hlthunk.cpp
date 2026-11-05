@@ -969,7 +969,7 @@ class hlthunk_launcher final : public launcher {
                         // launch would satisfy the consumer. Fall back to the
                         // spin (never clamp: a clamp aliases).
                         if (order_fence_ && !widx.empty() && !cross && pq.size() <= 4 &&
-                            order_fence_index_ok(pq)) {
+                            order_fence_index_ok(pq) && order_pass_edge_ < 250u) {
                             // S26: the gate. No launch, no spin, no cache traffic.
                             if (!batch_push_arm_fence(qid, dcore, pq, oseq, carry)) {
                                 return -1;
@@ -1631,6 +1631,11 @@ class hlthunk_launcher final : public launcher {
     static constexpr uint32_t     order_arm_slot_bytes = 512;
     std::vector<order_arm_ent>    order_arms_;
     hlthunk_session::cb_buffer    order_arm_cb_{};
+    // h68: the per-pass edge-value cursor (8-bit, the fence target's width) and
+    // the per-dcore CB that zeroes every fence counter before the pass runs.
+    uint32_t                      order_pass_edge_ = 0;
+    static constexpr uint32_t     order_reset_mon_off = 1100;  // monitor ids for the reset action
+    hlthunk_session::cb_buffer    order_rst_cb_{};
     // item 1: the chunk index of every arm CB pushed this pass. The pass image
     // is staged once and submitted at flush, so the split points are recorded
     // here and turned into CS ranges at submit time (an arm must be in a CS
@@ -2482,6 +2487,9 @@ class hlthunk_launcher final : public launcher {
         // streams of one queue share it (this path only submits stream 0)
         return (qid / GAUDI2_PQ_PER_QMAN) % GAUDI2_TPC_PER_DCORE;
     }
+    // the per-dcore reset SOB: one object that, when it takes an edge, fires
+    // every reset monitor at once and zeroes all of that dcore's fence counters
+    static constexpr uint32_t order_so_reset_slot = GAUDI2_TPC_PER_DCORE;  // slot 390 of the band
     // ---- h66: WHY THE CARRIER FAULTED, AND WHERE ITS SOBs MUST LIVE --------
     //
     // An SOB object's address is `objs_base + id*4` (smsync::sob_addr), and the
@@ -2583,7 +2591,12 @@ class hlthunk_launcher final : public launcher {
     //     separate reset CS zeroes the objects first (item 0).
     bool batch_push_arm_fence(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & pq,
                               uint32_t oseq, uint64_t carry) {
-        const uint32_t mon0 = order_mon0(dcore) + order_so_slot(qid) * 4u;  // 4 per queue
+        // h68: one monitor SET per arm, not per queue. Two consumers on one
+        // queue need their own thresholds to coexist (re-arming a shared set
+        // would leave only the last threshold armed, and a consumer would then
+        // wait for the producer's final count, which can deadlock a DAG).
+        // 256 arm slots x 4 monitors = 1024 ids, inside the 2048 window.
+        const uint32_t mon0 = order_mon0(dcore) + (uint32_t) order_arms_.size() * 4u;
         // h66: print the ACTUAL addresses once per dcore. The h65 record could
         // not say which SOB objects a descriptor wrote, which is why the
         // address never got ruled in or out.
@@ -2606,6 +2619,14 @@ class hlthunk_launcher final : public launcher {
         if (pq.empty()) {
             return true;
         }
+        // h68: the value this edge's monitor writes into the fence counter, and
+        // the target its wait compares `>=` against. It must fit the fence's
+        // 8-bit target and be unique within the pass (the registers are zeroed
+        // at the start of every pass, so a stale value cannot satisfy it).
+        if (order_pass_edge_ >= 250u) {
+            return false;  // the pass is out of 8-bit edge values: keep the spin
+        }
+        const uint32_t edge_val = ++order_pass_edge_;
 
         // ---- (1) the ARM: monitors only, device-resident, submitted as the
         // pass's FIRST CS, before any producer can run -----------------------
@@ -2629,7 +2650,11 @@ class hlthunk_launcher final : public launcher {
             m.config       = sm_objs::mon_config_word(/*long_sob*/ false, /*cq_en*/ false,
                                                       /*wr_num_minus_1*/ 0, /*lbw_en*/ true);
             m.payload_addr = order_fence_addr(qid, i);
-            m.payload_data = 1;  // the card-proven action: "then write 1 to fence0"
+            // h68: the card-proven action is "write a value to fence0"; that
+            // value is this edge's id, so the wait can compare `>=` and the
+            // register can serve every consumer of the producer queue as long
+            // as it only rises (FINDINGS §27.9).
+            m.payload_data = edge_val;
             smsync::emit_monitor(b, m, order_bar_);
             // The arm compares `>=` on a generation that rises every pass. The
             // arm word is the vendored SPEC form (sid:8@0 | mask:8@8 | sop:1@16
@@ -2680,11 +2705,12 @@ class hlthunk_launcher final : public launcher {
         if (!order_fence_nowait_ && order_so_write_) {
             cb::builder f;
             for (uint32_t i = 0; i < pq.size(); i++) {
-                // dec = 1: the wait returns the counter to 0, so the next pass's
-                // `>= 1` starts unsatisfied without any explicit reset (a WREG_32
-                // to CP_FENCE0_RDATA measured as a no-op — the register is
-                // writable by the monitor's LBW action, not by the CP's path).
-                f.fence((uint8_t) i, 1, 1,
+                // h68: dec = 0 and target = this edge's value. Rung `fence_multi`
+                // (FINDINGS §27.7, §27.9) measures why: a dec=1 retirement spends
+                // the fire, so a second wait on the same register never opens,
+                // while a dec=0 wait passes on the standing value AND a wait
+                // already stalled is released by a later write to that register.
+                f.fence((uint8_t) i, 0, (uint8_t) edge_val,
                         order_bar_ != cb::barrier::none ? order_bar_ : cb::barrier::eng);
             }
             f.nop();
@@ -2705,6 +2731,59 @@ class hlthunk_launcher final : public launcher {
         for (uint32_t i = 0; i < order_dbg_last_.npq; i++) {
             order_dbg_last_.pq[i] = pq[i];
         }
+        return true;
+    }
+
+    // h68: zero every fence counter of `dcore` at the start of a pass. A
+    // CP_FENCE register has no register write path (a WREG_32 is a no-op), so the
+    // only writer is a monitor action — 24 payload-0 monitors (6 TPC queues x 4
+    // fence ids) armed on ONE dedicated SOB, which then takes a single edge.
+    // Card-proven at FINDINGS §27.11 ("a payload-0 fire zeroed the register").
+    bool order_push_reset(uint32_t dcore, std::vector<hlthunk_session::cb_at> & out) {
+        const uint32_t sobj   = order_so_obj(order_so_slot_base + order_so_reset_slot);
+        const uint64_t so_abs = order_so_abs(dcore, order_so_reset_slot);
+        const uint32_t monb   = order_mon0(dcore) + order_reset_mon_off;
+        cb::builder    b;
+        for (uint32_t k = 0; k < GAUDI2_TPC_PER_DCORE; k++) {
+            const uint32_t q = gaudi2_tpc_qid(dcore * GAUDI2_TPC_PER_DCORE + k);
+            for (uint32_t f = 0; f < GAUDI2_PQ_PER_QMAN; f++) {
+                const uint32_t mid = monb + k * GAUDI2_PQ_PER_QMAN + f;
+                b.msg_long(sm_glbl::objs_base(dcore) + sm_objs::MON_STATUS_REG + (uint64_t) mid * 4, 0,
+                           cb::barrier::none);
+                smsync::monitor_desc m{};
+                m.dcore        = dcore;
+                m.mon_id       = mid;
+                m.config       = sm_objs::mon_config_word(false, false, 0, true);
+                m.payload_addr = order_fence_addr(q, f);
+                m.payload_data = 0;
+                smsync::emit_monitor(b, m, cb::barrier::none);
+                b.msg_long(smsync::mon_addr(dcore, mid, smsync::mon_reg::arm),
+                           sm_objs::mon_arm_for_sob(sobj, 1, /*equal*/ false), cb::barrier::none);
+            }
+        }
+        // a fresh edge on the reset SOB fires all 24 at once
+        b.msg_long(so_abs, sm_objs::SOB_LONG_RESET, cb::barrier::none);
+        b.msg_long(so_abs, 0, cb::barrier::none);
+        b.msg_long(so_abs, sm_objs::sob_obj_word(1, false, true), cb::barrier::none);
+        b.nop();
+        b.align_to(64);
+        constexpr uint32_t slot_bytes = 4096;
+        if (order_rst_cb_.host == nullptr &&
+            !session_->alloc_cb(order_rst_cb_, 4ull * slot_bytes)) {
+            GGML_LOG_ERROR("ggml-gaudi: S26: reset CB alloc failed (%u B)\n", 4u * slot_bytes);
+            return false;
+        }
+        const size_t bytes = b.bytes().size();
+        if (bytes > slot_bytes) {
+            GGML_LOG_ERROR("ggml-gaudi: S26: reset CB overflows (%zu B)\n", bytes);
+            return false;
+        }
+        uint8_t * dst = static_cast<uint8_t *>(order_rst_cb_.host) + (size_t) dcore * slot_bytes;
+        memset(dst, 0, slot_bytes);
+        memcpy(dst, b.bytes().data(), bytes);
+        out.push_back({ order_rst_cb_.device_va + (uint64_t) dcore * slot_bytes,
+                        (uint32_t) ((bytes + 63u) & ~(size_t) 63u),
+                        gaudi2_tpc_qid(dcore * GAUDI2_TPC_PER_DCORE) });
         return true;
     }
 
@@ -3120,7 +3199,25 @@ class hlthunk_launcher final : public launcher {
         // completes without waiting for anything.
         if (ok && !order_arms_.empty()) {
             std::vector<hlthunk_session::cb_at> arm_cs;
-            arm_cs.reserve(order_arms_.size());
+            arm_cs.reserve(order_arms_.size() + 4);
+            // h68: zero this dcore's fence counters FIRST — the pass's edge
+            // values start at 1, so a value left by the previous pass would
+            // otherwise satisfy them.
+            for (uint32_t d = 0; d < 4 && ok; d++) {
+                bool used = false;
+                for (const auto & a : order_arms_) {
+                    if (gaudi2_qid_dcore(a.qid) == d) {
+                        used = true;
+                        break;
+                    }
+                }
+                if (used && !order_push_reset(d, arm_cs)) {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                GGML_LOG_ERROR("ggml-gaudi: S26: fence-counter reset CB failed\n");
+            }
             for (const auto & a : order_arms_) {
                 arm_cs.push_back({ a.dev_va, a.size, a.qid });
             }
@@ -3321,6 +3418,7 @@ class hlthunk_launcher final : public launcher {
         order_launch_idx_.clear();
         fence_arm_at_.clear();  // item 1: this pass's arm boundaries are consumed
         order_arms_.clear();    // h66: its arm CB slots are free once this pass is submitted
+        order_pass_edge_ = 0;   // h68: the 8-bit edge values restart every pass (registers are zeroed)
         batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
