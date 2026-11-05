@@ -175,6 +175,7 @@ class hlthunk_launcher final : public launcher {
         // retires (unordered) and the SOBs can be read back afterwards
         order_fence_nowait_ = env_on("GGML_GAUDI_ORDER_FENCE_NOWAIT");
         order_reset_pass_   = env_on("GGML_GAUDI_ORDER_RESET");
+        order_arm_early_    = env_on("GGML_GAUDI_ORDER_ARM_EARLY");
         // item 1 note / item 2 knob: the vendor's fence CB carries
         // REGISTER|MESSAGE on every packet (eng_msg); ours are `none` on the
         // msg_longs and `eng` on the packet_fence. =1 switches the arm CB to
@@ -1669,6 +1670,9 @@ class hlthunk_launcher final : public launcher {
     // registers end each wait at 0 and nothing has to be zeroed per pass. The
     // reset stays behind a knob for the dec=0 experiments of §27.7-§27.11.
     bool                          order_reset_pass_ = false;  // GGML_GAUDI_ORDER_RESET=1
+    // false = the vendor's shape (monitors in the gate's own CB); true = arm in
+    // a leading CS that is waited for (probes only)
+    bool                          order_arm_early_  = false;  // GGML_GAUDI_ORDER_ARM_EARLY
     // h68: the largest arm threshold armed against each producer queue this pass
     std::unordered_map<uint32_t, uint32_t> order_arm_max_sod_;
     // h68: chunk positions — every launch's chunk index per queue, and every
@@ -2743,7 +2747,7 @@ class hlthunk_launcher final : public launcher {
         }
         b.nop();
         b.align_to(64);
-        if (!order_arm_push(qid, b)) {
+        if (order_arm_early_ && !order_arm_push(qid, b)) {
             return false;
         }
 
@@ -2773,6 +2777,15 @@ class hlthunk_launcher final : public launcher {
         // consumer's own work.
         if (!order_fence_nowait_ && order_so_write_) {
             cb::builder f;
+            if (!order_arm_early_) {
+                // VENDOR SHAPE (Synapse CommandBufferPktGenerator::
+                // generateWaitCommand): the monitor's config/payload/arm packets
+                // sit in the SAME command buffer as the gate, immediately before
+                // it. The producer is on another queue and has not finished, so
+                // the edge still arrives after the arm; no leading arm CS is
+                // needed, and none is submitted.
+                f.raw_bytes(b.bytes().data(), b.bytes().size());
+            }
             for (uint32_t i = 0; i < pq.size(); i++) {
                 // vendor form: GenFence::generatePacket(target=1, dec=1, id).
                 // The retirements consume the monitor's write, so nothing has to
@@ -2786,6 +2799,7 @@ class hlthunk_launcher final : public launcher {
             if (!batch_push(f.bytes().data(), f.bytes().size(), qid)) {
                 return false;
             }
+            fence_arms_++;
             {
                 order_fence_pos fp{};
                 fp.chunk = fence_at;
