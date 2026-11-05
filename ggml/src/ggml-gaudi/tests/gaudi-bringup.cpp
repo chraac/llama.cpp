@@ -2933,15 +2933,38 @@ int rung_fence_multi() {
         const bool ok_wc = submit_wait(wc, qx, nullptr);
         printf("[FMULTI edge C] wait(target %u, dec 0) on the standing value: %s\n", arm_thr,
                ok_wc ? "RETIRED" : "STALLED");
+
+        // the reset action: a fence register has no register write path (a WREG_32
+        // to CP_FENCE0_RDATA is a no-op), so zeroing it at a wrap must be a
+        // monitor action too. The register holds `pay_data` from edge A, so a
+        // readback of 0 after a payload-0 fire is what proves it.
+        cb::builder ra;
+        ra.msg_long(sm_glbl::objs_base(dcore) + sm_objs::MON_STATUS_REG + (uint64_t) mon * 4, 0,
+                    cb::barrier::none);  // a fired monitor keeps its status; clear it to re-arm
+        ra.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_data), 0, cb::barrier::none);
+        ra.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::arm),
+                    sm_objs::mon_arm_for_sob(sob, (uint16_t) (arm_thr + 1), /*equal*/ true),
+                    cb::barrier::none);
+        ra.nop();
+        const bool ok_ra = submit_wait(ra, qx, nullptr);
+        cb::builder p3;
+        p3.msg_long(smsync::sob_addr(dcore, sob), sm_objs::sob_obj_word(1, false, true),
+                    cb::barrier::none);
+        p3.nop();
+        const bool ok_p3 = submit_wait(p3, qy, nullptr);
+        uint32_t   f_zero = 0xDEADBEEF;
+        read_cfg(faddr, &f_zero);
+        printf("[FMULTI reset-monitor] fence 0x%08x after a payload-0 fire (held %u) -> %s\n", f_zero,
+               pay_data, f_zero == 0 ? "ZEROED" : "NOT ZEROED");
         cb::builder dis2;
         dis2.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::config), 0, cb::barrier::none);
         dis2.nop();
         submit_wait(dis2, qx, nullptr);
         hlthunk_close(fd);
-        const bool all_ok = ok_p2 && ok_wa && ok_wc;
+        const bool all_ok = ok_p2 && ok_wa && ok_wc && ok_ra && ok_p3 && f_zero == 0;
         printf("[FMULTI SEQ %s] late fire released a stalled wait: %s; standing value served a "
-               "later wait: %s\n", all_ok ? "PASS" : "FAIL", ok_wa ? "yes" : "no",
-               ok_wc ? "yes" : "no");
+               "later wait: %s; a payload-0 fire zeroed the register: %s\n", all_ok ? "PASS" : "FAIL",
+               ok_wa ? "yes" : "no", ok_wc ? "yes" : "no", f_zero == 0 ? "yes" : "no");
         return all_ok ? 0 : 1;
     }
 
