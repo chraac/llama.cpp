@@ -2880,6 +2880,111 @@ int rung_fence_multi() {
         return 1;
     }
 
+    if (env_u32("GAUDI_FENCE_MULTI_TPC", 0) != 0) {
+        // ---- the decisive variant: the producer is a TPC DESCRIPTOR's SO write
+        // (the engine writes the SOB on retirement, §15) and the gate is
+        // submitted FIRST, so it is stalled when the signal arrives. This is the
+        // launcher's exact shape; a QMAN msg_long producer already passes
+        // (§27.9), so only the producer's identity differs.
+        char def_path[512];
+        snprintf(def_path, sizeof(def_path), "%s/signal_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
+        const char * path = getenv("GAUDI_SIGNAL_TEXT");
+        if (path == nullptr || path[0] == '\0') {
+            path = access(def_path, R_OK) == 0 ? def_path : "kernels/signal_gaudi2.o";
+        }
+        FILE * f = path != nullptr ? fopen(path, "rb") : nullptr;
+        if (f == nullptr) {
+            printf("[FMULTI FAIL] no kernel at %s\n", path != nullptr ? path : "(null)");
+            hlthunk_close(fd);
+            return 1;
+        }
+        std::vector<uint8_t> elf;
+        {
+            uint8_t chunk[4096];
+            size_t  got;
+            while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+                elf.insert(elf.end(), chunk, chunk + got);
+            }
+            fclose(f);
+        }
+        tpc_elf     tpc;
+        std::string err;
+        if (!load_tpc_elf(elf.data(), elf.size(), tpc, err)) {
+            printf("[FMULTI FAIL] %s\n", err.c_str());
+            hlthunk_close(fd);
+            return 1;
+        }
+        hlthunk_hw_ip_info hw{};
+        if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
+            printf("[FMULTI FAIL] hw_ip\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+        const uint64_t sram = hw.sram_base_address;
+        const uint64_t k_va = sram + 0x00000;
+        const uint64_t v_va = sram + 0x10000;
+        const uint64_t c_va = sram + 0x20000;
+        std::vector<uint32_t> val(1, 0x1234u), ctl(1, 0);
+        if (!sram_write(fd, s, k_va, tpc.tpc_binary, tpc.tpc_binary_size, "kernel") ||
+            !sram_write(fd, s, v_va, val.data(), sizeof(uint32_t), "value") ||
+            !sram_write(fd, s, c_va, ctl.data(), sizeof(uint32_t), "control")) {
+            printf("[FMULTI FAIL] staging\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+        // the descriptor's 32-bit SO offset for this object
+        const uint32_t so_off = 0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + sob * 4u;
+
+        // the gate first: it must be stalled when the signal lands
+        cb::builder wg;
+        wg.fence((uint8_t) fence_id, (uint8_t) dec, (uint8_t) target);
+        wg.nop();
+        wg.align_to(64);
+        hlthunk_session::cb_buffer gcb{};
+        uint32_t                   gpay = (uint32_t) wg.bytes().size();
+        if (!s.alloc_cb(gcb, gpay)) {
+            printf("[FMULTI FAIL] gate cb\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+        memcpy(gcb.host, wg.bytes().data(), gpay);
+        const uint64_t seq_g = s.submit_group(&gcb, &gpay, 1, qx);
+        usleep(2000);
+        uint32_t f_mid = 0;
+        read_cfg(faddr, &f_mid);
+        printf("[FMULTI tpc] gate(target %u) submitted and stalled? fence 0x%08x; now launching the "
+               "TPC that writes the SOB\n", target, f_mid);
+
+        tpc::desc d        = {};
+        d.tensors[0]       = tpc::make_tensor_1d(v_va, 1, 4);
+        d.tensors[1]       = tpc::make_tensor_1d(c_va, 1, 4);
+        d.so.message       = arm_thr;  // the engine writes this on retirement
+        d.so.addr          = so_off;
+        d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
+        d.k.kernel_base_hi = (uint32_t) (k_va >> 32);
+        d.k.tid[0][1]      = 1;
+        d.k.kernel_config  = tpc::default_kernel_config(0);
+        cb::builder t;
+        tpc::build_program(t, d, k_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true);
+        const bool ok_t = submit_wait(t, qx, nullptr);
+        uint32_t   st_g = 0xFFFF;
+        const bool ok_g = seq_g != 0 && s.wait(seq_g, g_timeout_us, &st_g);
+        s.free_cb(gcb);
+        uint32_t sob_now = 0, f_end = 0;
+        read_cfg(smsync::sob_addr(dcore, sob), &sob_now);
+        read_cfg(faddr, &f_end);
+        printf("[FMULTI tpc] launch %s; sob 0x%08x; stalled gate %s (fence 0x%08x)\n",
+               ok_t ? "PASS" : "FAIL", sob_now, ok_g ? "RELEASED" : "STILL STALLED", f_end);
+        cb::builder dis2;
+        dis2.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::config), 0, cb::barrier::none);
+        dis2.nop();
+        submit_wait(dis2, qx, nullptr);
+        hlthunk_close(fd);
+        printf("[FMULTI TPCPROD %s] an engine's SO write %s a stalled gate\n",
+               (ok_t && ok_g) ? "PASS" : "FAIL", ok_g ? "releases" : "does NOT release");
+        return (ok_t && ok_g) ? 0 : 1;
+    }
+
     cb::builder prod;
     prod.msg_long(smsync::sob_addr(dcore, sob), sm_objs::sob_obj_word(1, false, true),
                   cb::barrier::none);
