@@ -3339,31 +3339,43 @@ int rung_fence_cycle() {
     };
 
     // --- the cycle: each gate, then the OTHER gate's producer behind it -----
+    // GAUDI_FCYCLE_ORDER=1 is the control: the same two gates and the same two
+    // launches, submitted launches-first, so no wait points forward. It must
+    // PASS, or the rung is broken rather than the placement.
+    const bool    launch_first = env_u32("GAUDI_FCYCLE_ORDER", 0) != 0;
     cb::builder ga;
     ga.fence(0, /*dec*/ 0, /*target*/ 1);
     ga.nop();
-    const bool ok_ga = push(ga, q0);
-
     cb::builder gb;
     gb.fence(0, /*dec*/ 0, /*target*/ 1);
     gb.nop();
-    const bool ok_gb = push(gb, q1);
 
-    // q1: L1 (writes S1, which releases gate A) goes behind gate B
-    const bool ok_l1 = push(launch(b), q1);
-    // q0: L0 (writes S0, which releases gate B) goes behind gate A
-    const bool ok_l0 = push(launch(a), q0);
-    printf("[FCYCLE] gates and launches submitted: A(q0) waits S1, B(q1) waits S0; "
-           "L1 behind B, L0 behind A; no dependency edge is cyclic\n");
-    if (!ok_ga || !ok_gb || !ok_l1 || !ok_l0) {
+    size_t i_a = 0, i_b = 0;
+    bool   ok_sub = true;
+    if (launch_first) {
+        ok_sub = push(launch(b), q1) && push(launch(a), q0);
+        ok_sub = ok_sub && push(ga, q0) && push(gb, q1);
+        i_a = seqs.size() - 2;
+        i_b = seqs.size() - 1;
+        printf("[FCYCLE] control: launches submitted BEFORE the gates (no forward wait)\n");
+    } else {
+        ok_sub = push(ga, q0) && push(gb, q1);
+        // q1: L1 (writes S1, which releases gate A) goes behind gate B
+        // q0: L0 (writes S0, which releases gate B) goes behind gate A
+        ok_sub = ok_sub && push(launch(b), q1) && push(launch(a), q0);
+        i_a = seqs.size() - 4;
+        i_b = seqs.size() - 3;
+        printf("[FCYCLE] gates and launches submitted: A(q0) waits S1, B(q1) waits S0; "
+               "L1 behind B, L0 behind A; no dependency edge is cyclic\n");
+    }
+    if (!ok_sub) {
         printf("[FCYCLE FAIL] submit\n");
         hlthunk_close(fd);
         return 1;
     }
 
-    const size_t i_a = seqs.size() - 4, i_b = seqs.size() - 3;
-    const bool   ok_a = wait_seq(i_a, "gate A");
-    const bool   ok_b = wait_seq(i_b, "gate B");
+    const bool ok_a = wait_seq(i_a, "gate A");
+    const bool ok_b = wait_seq(i_b, "gate B");
     uint32_t     sa = 0, sb = 0, ra = 0, rb = 0;
     gaudi_cfg_read(fd, smsync::sob_addr(dcore, a.sob), &sa);
     gaudi_cfg_read(fd, smsync::sob_addr(dcore, b.sob), &sb);
