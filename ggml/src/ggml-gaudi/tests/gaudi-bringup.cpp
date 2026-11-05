@@ -2752,8 +2752,149 @@ int rung_s11_order() {
     return bad == 0 ? 0 : 1;
 }
 
-// ⑦ so_signal (S26 carrier pivot, 2026-11-04): can a TPC kernel's store reach an
-// SM sync object?
+// ⑥½ fence_multi (S26, h67, 2026-11-05): can ONE monitor fire serve TWO waits?
+//
+// The carrier's remaining deadlock is a spent fire. A monitor fires once when
+// the producer's SOB crosses its arm threshold; the first consumer's
+// `packet_fence{dec=1}` consumes that write and returns the counter to 0; every
+// later consumer on the same queue and fence id then waits for a write that can
+// never come again (FINDINGS §27.5). This rung asks the two questions that
+// decide the redesign with no model run and no launcher code:
+//
+//   GAUDI_FENCE_MULTI_N=1  control: one wait after one producer write (must pass)
+//   GAUDI_FENCE_MULTI_N=2  two waits, SAME fence id, same target
+//   GAUDI_FENCE_MULTI_DEC  the dec both waits carry (default 1)
+//   GAUDI_FENCE_MULTI_ID / _TARGET  fence id (0-3) and 8-bit target (default 1)
+//
+// n=2 dec=1 is the negative — the second wait must stall (one reset, the
+// budget). n=2 dec=0 asks whether a STANDING value satisfies every later wait,
+// which is the vendor's semaphore shape (their `Fence(WaitID, target, dec=0)`
+// defaults dec to zero). The rung waits for the producer to retire before the
+// first wait is submitted, so "the fire was spent" is not a race.
+int rung_fence_multi() {
+    uint32_t env_u32(const char * name, uint32_t dflt);
+
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    hlthunk_session s;
+    if (fd < 0 || !s.attach(fd)) {
+        printf("[FMULTI FAIL] no session\n");
+        return 1;
+    }
+
+    const uint32_t qx       = g_qid_override ? g_qid_override : gaudi2_tpc_qid(18);  // dcore3/tpc0
+    const uint32_t qy       = qx + 4;
+    const uint32_t dcore    = gaudi2_qid_dcore(qx);
+    const uint32_t q_stream = qx % GAUDI2_PQ_PER_QMAN;
+    const uint32_t fence_id = env_u32("GAUDI_FENCE_MULTI_ID", 0) & 0x3;
+    const uint32_t n        = std::max<uint32_t>(1, env_u32("GAUDI_FENCE_MULTI_N", 1) & 0xF);
+    const uint32_t dec      = env_u32("GAUDI_FENCE_MULTI_DEC", 1) & 0xF;
+    const uint32_t target   = env_u32("GAUDI_FENCE_MULTI_TARGET", 1) & 0xFF;
+
+    const uint64_t faddr = scal_init_dccm_block(gaudi2_queue_to_arc_cpu(qx)) + QMAN_DCCM_WINDOW +
+                           0x290ull + 0x14ull * fence_id + 4ull * q_stream;
+
+    smsync::sm_ids & id_pool = smsync::sm_ids::instance();
+    if (!id_pool.ensure(fd, dcore, &s.hw_ip())) {
+        printf("[FMULTI FAIL] sm id pool dcore %u\n", dcore);
+        return 1;
+    }
+    const smsync::sm_id_range own = id_pool.acquire(dcore, 1);
+    const uint32_t mon = env_u32("GAUDI_FENCE_MULTI_MON", own.mon) & 0x7FF;
+    const uint32_t sob = env_u32("GAUDI_FENCE_MULTI_SOB", own.sob) & 0x1FFF;
+
+    const auto read_cfg = [&](uint64_t a, uint32_t * o) -> bool { return gaudi_cfg_read(fd, a, o); };
+    printf("[FMULTI ADDR] qid %u/%u dcore %u stream %u; fence %u -> 0x%llx; mon %u sob %u; n=%u dec=%u "
+           "target=%u\n", qx, qy, dcore, q_stream, fence_id, (unsigned long long) faddr, mon, sob, n,
+           dec, target);
+
+    const auto submit_cb = [&](const cb::builder & b, const char * tag) -> uint64_t {
+        hlthunk_session::cb_buffer cbs{};
+        uint32_t                      pay = (uint32_t) b.bytes().size();
+        if (!s.alloc_cb(cbs, pay)) {
+            printf("[FMULTI FAIL] %s: CB alloc\n", tag);
+            return 0;
+        }
+        memcpy(cbs.host, b.bytes().data(), pay);
+        const uint64_t seq = s.submit_group(&cbs, &pay, 1, tag[0] == 'P' ? qy : qx);
+        s.free_cb(cbs);
+        return seq;
+    };
+
+    // the arm: SOB to 0, monitor watches it (== 1) and writes 1 into the consumer
+    // QMAN's fence register. Submitted and WAITED for before the producer runs —
+    // a monitor compares on a write edge, so a late arm misses it entirely.
+    cb::builder arm;
+    arm.msg_long(smsync::sob_addr(dcore, sob), sm_objs::SOB_LONG_RESET, cb::barrier::none);
+    arm.msg_long(smsync::sob_addr(dcore, sob), 0, cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::config),
+                 sm_objs::mon_config_word(false, false, 0, true), cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_addrh), (uint32_t) (faddr >> 32),
+                 cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_addrl), (uint32_t) faddr,
+                 cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_data), 1, cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::arm),
+                 sm_objs::mon_arm_for_sob(sob, 1, /*equal*/ true), cb::barrier::none);
+    arm.nop();
+    uint64_t       seq_a = submit_cb(arm, "arm");
+    uint32_t       st    = 0xFFFF;
+    const bool     ok_a  = seq_a != 0 && s.wait(seq_a, g_timeout_us, &st);
+    uint32_t       f0 = 0, f1 = 0, f2 = 0;
+    const bool     rb0 = read_cfg(faddr, &f0);
+    printf("[FMULTI arm] %s; fence before the producer 0x%08x%s\n", ok_a ? "PASS" : "FAIL",
+           rb0 ? f0 : 0, rb0 ? "" : " [read failed]");
+    if (!ok_a) {
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    cb::builder prod;
+    prod.msg_long(smsync::sob_addr(dcore, sob), sm_objs::sob_obj_word(1, false, true),
+                  cb::barrier::none);
+    prod.nop();
+    uint64_t   seq_p = submit_cb(prod, "Producer");
+    const bool ok_p  = seq_p != 0 && s.wait(seq_p, g_timeout_us, &st);
+    const bool rb1   = read_cfg(faddr, &f1);
+    uint32_t   sob_v = 0;
+    read_cfg(smsync::sob_addr(dcore, sob), &sob_v);
+    printf("[FMULTI prod] %s; sob 0x%08x; fence after the producer 0x%08x%s | payload_data was 1, "
+           "target %u\n", ok_p ? "PASS" : "FAIL", sob_v, rb1 ? f1 : 0, rb1 ? "" : " [read failed]",
+           target);
+
+    // the waits, one CS each, in FIFO order on the consumer queue, and each
+    // waited for before the next is submitted
+    uint32_t passed = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        cb::builder c;
+        c.fence((uint8_t) fence_id, (uint8_t) dec, (uint8_t) target);
+        c.nop();
+        const uint64_t seq = submit_cb(c, "arm");  // 'a' -> qx
+        const bool     ok  = seq != 0 && s.wait(seq, g_timeout_us, &st);
+        read_cfg(faddr, &f2);
+        printf("[FMULTI wait %u] %s (dec %u target %u) fence after 0x%08x\n", i, ok ? "RETIRED" : "STALLED",
+               dec, target, f2);
+        if (!ok) {
+            break;
+        }
+        passed++;
+    }
+
+    // disarm: an armed monitor firing into a released context resets the card
+    cb::builder dis;
+    dis.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::config), 0, cb::barrier::none);
+    dis.nop();
+    const uint64_t seq_d = submit_cb(dis, "arm");
+    if (seq_d != 0) {
+        s.wait(seq_d, g_timeout_us, &st);
+    }
+    hlthunk_close(fd);
+
+    printf("[FMULTI %s] %u/%u waits retired with dec=%u target=%u (one monitor fire)\n",
+           passed == n ? "PASS" : "FAIL", passed, n, dec, target);
+    return passed == n ? 0 : 1;
+}
+
+
 //
 // The fence gate is card-proven (`sob_fence0`), but its producer side still
 // needs an event the CP cannot fake: a QMAN msg_long in the producer's CB — or
@@ -9488,6 +9629,8 @@ int main(int argc, char ** argv) {
         rc = rung_sob_chain();
     } else if (rung == "sob_fence0") {
         rc = rung_sob_fence0();
+    } else if (rung == "fence_multi") {
+        rc = rung_fence_multi();
     } else if (rung == "so_read") {
         rc = rung_so_read();
     } else if (rung == "so_signal") {
