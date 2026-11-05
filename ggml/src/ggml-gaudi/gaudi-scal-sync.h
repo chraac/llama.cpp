@@ -163,8 +163,13 @@ struct monitor_desc {
     uint64_t payload_addr = 0; // full address, or the CQ id when cq-targeted
     uint32_t payload_data = 0;
 };
+// `vendor_order` reproduces Synapse CommandBufferPktGenerator::generateWaitCommand
+// byte for byte: payload LOW then HIGH, then data, and NO config write at all
+// (the vendor never programs mon_config on the wait path — the register keeps
+// whatever the previous user left, i.e. 0). The default is scal's
+// Monitor::configure order.
 void emit_monitor(cb::builder & b, const monitor_desc & m,
-                  cb::barrier bar = cb::barrier::none);
+                  cb::barrier bar = cb::barrier::none, bool vendor_order = false);
 
 // one completion-group monitor set — scal's configureMonitors for the
 // 4-monitor shape the capture shows (master + CQ + in-order + scheduler

@@ -211,9 +211,23 @@ bringup_program build_cq_program_scal(uint32_t dcore, uint64_t counter_buffer_va
 // configureMonitors
 // ---------------------------------------------------------------------------
 
-void emit_monitor(cb::builder & b, const monitor_desc & m, cb::barrier bar) {
+void emit_monitor(cb::builder & b, const monitor_desc & m, cb::barrier bar, bool vendor_order) {
     // scal Monitor::configure order: config, payload addr hi, payload addr lo,
-    // payload data (the arm is written separately, after the whole set)
+    // payload data (the arm is written separately, after the whole set).
+    //
+    // vendor_order = Synapse CommandBufferPktGenerator::generateWaitCommand
+    // (runtime/qman/gaudi/command_buffer_packet_generator.cpp:271-384): lo, hi,
+    // data, then the arm — and *no* config packet. This is the only packet
+    // sequence the released runtime actually emits on a wait, so it is the A/B
+    // against scal's long form.
+    if (vendor_order) {
+        b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::pay_addrl),
+                   (uint32_t) (m.payload_addr & 0xFFFFFFFFull), bar);
+        b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::pay_addrh),
+                   (uint32_t) (m.payload_addr >> 32), bar);
+        b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::pay_data), m.payload_data, bar);
+        return;
+    }
     b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::config), m.config, bar);
     b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::pay_addrh), (uint32_t) (m.payload_addr >> 32), bar);
     b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::pay_addrl), (uint32_t) (m.payload_addr & 0xFFFFFFFFull),

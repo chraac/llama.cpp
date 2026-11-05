@@ -207,10 +207,12 @@ class hlthunk_launcher final : public launcher {
                 order_fence_nowait_ = true;  // a fence with no producer write only stalls
             }
         }
+        order_vendor_arm_ = env_on("GGML_GAUDI_ORDER_VENDOR_ARM");
         if (order_fence_) {
-            fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm=spec bar=%d so_write=%d so_base=%u\n",
+            fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm=spec bar=%d so_write=%d so_base=%u "
+                            "vendor_arm=%d\n",
                     (int) order_fence_, (int) order_fence_nowait_, (int) order_bar_,
-                    (int) order_so_write_, order_so_slot_base);
+                    (int) order_so_write_, order_so_slot_base, (int) order_vendor_arm_);
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != 0) {
             order_poll_ms_ = (long) strtol(v, nullptr, 0);
@@ -1654,6 +1656,12 @@ class hlthunk_launcher final : public launcher {
     // write into its own dcore's SM is the only TPC-side access the carrier
     // adds, and it is the one variable `ORDER_FENCE_NOWAIT` cannot remove.
     bool                              order_so_write_  = true;   // GGML_GAUDI_ORDER_FENCE_SO_WRITE=0
+    // S26 (h68): emit the arm CB as the vendor runtime does — no MON_STATUS
+    // clear, no mon_config write, payload lo before hi. Everything else about
+    // the carrier is byte-identical to Synapse's generateWaitCommand, so this is
+    // the last packet-level difference between our arm CB and a card-released
+    // one. GGML_GAUDI_ORDER_VENDOR_ARM=1.
+    bool                              order_vendor_arm_ = false;
     uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
     // what the last arm CB programmed, for the in-flight poll
     struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4], edge, armw; };
@@ -2784,9 +2792,12 @@ class hlthunk_launcher final : public launcher {
             // A monitor that already fired keeps a status bit, and the launcher
             // re-arms the same 24 ids every pass (the vendor's
             // MonitorStateMachine clears MON_STATUS between uses). One extra
-            // msg_long; probe S26, FINDINGS §19.
-            b.msg_long(sm_glbl::objs_base(dcore) + sm_objs::MON_STATUS_REG + (uint64_t) (mon0 + i) * 4, 0,
-                       order_bar_);
+            // msg_long; probe S26, FINDINGS §19. `ORDER_VENDOR_ARM` drops it:
+            // generateWaitCommand emits no status write and no mon_config.
+            if (!order_vendor_arm_) {
+                b.msg_long(sm_glbl::objs_base(dcore) + sm_objs::MON_STATUS_REG + (uint64_t) (mon0 + i) * 4,
+                           0, order_bar_);
+            }
             smsync::monitor_desc m{};
             m.dcore        = dcore;
             m.mon_id       = mon0 + i;
@@ -2802,7 +2813,7 @@ class hlthunk_launcher final : public launcher {
             // alternatives: FINDINGS §27.7 (dec=1 with a SHARED monitor spends
             // the fire and the next wait stalls) and §27.9.
             m.payload_data = 1;
-            smsync::emit_monitor(b, m, order_bar_);
+            smsync::emit_monitor(b, m, order_bar_, order_vendor_arm_);
             // The arm compares `>=` on a generation that rises every pass. The
             // arm word is the vendored SPEC form (sid:8@0 | mask:8@8 | sop:1@16
             // | sod:15@17, mon_arm_for_sob packs the SOB's group and mask). The
