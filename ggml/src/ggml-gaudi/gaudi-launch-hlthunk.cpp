@@ -174,6 +174,7 @@ class hlthunk_launcher final : public launcher {
         // arm-only probe: emit the monitors but no packet_fence, so the pass
         // retires (unordered) and the SOBs can be read back afterwards
         order_fence_nowait_ = env_on("GGML_GAUDI_ORDER_FENCE_NOWAIT");
+        order_reset_pass_   = env_on("GGML_GAUDI_ORDER_RESET");
         // item 1 note / item 2 knob: the vendor's fence CB carries
         // REGISTER|MESSAGE on every packet (eng_msg); ours are `none` on the
         // msg_longs and `eng` on the packet_fence. =1 switches the arm CB to
@@ -1664,6 +1665,10 @@ class hlthunk_launcher final : public launcher {
     // h68: the per-pass edge-value cursor (8-bit, the fence target's width) and
     // the per-dcore CB that zeroes every fence counter before the pass runs.
     uint32_t                      order_pass_edge_ = 0;
+    // The vendor's wait consumes what it waited for (dec = target = 1), so the
+    // registers end each wait at 0 and nothing has to be zeroed per pass. The
+    // reset stays behind a knob for the dec=0 experiments of §27.7-§27.11.
+    bool                          order_reset_pass_ = false;  // GGML_GAUDI_ORDER_RESET=1
     // h68: the largest arm threshold armed against each producer queue this pass
     std::unordered_map<uint32_t, uint32_t> order_arm_max_sod_;
     // h68: chunk positions — every launch's chunk index per queue, and every
@@ -2701,11 +2706,15 @@ class hlthunk_launcher final : public launcher {
             m.config       = sm_objs::mon_config_word(/*long_sob*/ false, /*cq_en*/ false,
                                                       /*wr_num_minus_1*/ 0, /*lbw_en*/ true);
             m.payload_addr = order_fence_addr(qid, i);
-            // h68: the card-proven action is "write a value to fence0"; that
-            // value is this edge's id, so the wait can compare `>=` and the
-            // register can serve every consumer of the producer queue as long
-            // as it only rises (FINDINGS §27.9).
-            m.payload_data = edge_val;
+            // The vendor's exact action (Synapse
+            // CommandBufferPktGenerator::generateWaitCommand): the monitor writes
+            // the constant 1 and the wait is Fence(target=1, dec=1), so each
+            // wait CONSUMES what it waited for. That is only sound because each
+            // wait carries its own monitor — which is what this arm CB does now
+            // (one monitor set per arm, not per queue). Measured against the
+            // alternatives: FINDINGS §27.7 (dec=1 with a SHARED monitor spends
+            // the fire and the next wait stalls) and §27.9.
+            m.payload_data = 1;
             smsync::emit_monitor(b, m, order_bar_);
             // The arm compares `>=` on a generation that rises every pass. The
             // arm word is the vendored SPEC form (sid:8@0 | mask:8@8 | sop:1@16
@@ -2765,12 +2774,10 @@ class hlthunk_launcher final : public launcher {
         if (!order_fence_nowait_ && order_so_write_) {
             cb::builder f;
             for (uint32_t i = 0; i < pq.size(); i++) {
-                // h68: dec = 0 and target = this edge's value. Rung `fence_multi`
-                // (FINDINGS §27.7, §27.9) measures why: a dec=1 retirement spends
-                // the fire, so a second wait on the same register never opens,
-                // while a dec=0 wait passes on the standing value AND a wait
-                // already stalled is released by a later write to that register.
-                f.fence((uint8_t) i, 0, (uint8_t) edge_val,
+                // vendor form: GenFence::generatePacket(target=1, dec=1, id).
+                // The retirements consume the monitor's write, so nothing has to
+                // be zeroed between passes and no value has to fit 8 bits.
+                f.fence((uint8_t) i, 1, 1,
                         order_bar_ != cb::barrier::none ? order_bar_ : cb::barrier::eng);
             }
             f.nop();
@@ -3288,7 +3295,7 @@ class hlthunk_launcher final : public launcher {
                         break;
                     }
                 }
-                if (used && !order_push_reset(d, arm_cs)) {
+                if (order_reset_pass_ && used && !order_push_reset(d, arm_cs)) {
                     ok = false;
                 }
             }
