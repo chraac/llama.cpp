@@ -177,7 +177,9 @@ class hlthunk_launcher final : public launcher {
         order_reset_pass_   = env_on("GGML_GAUDI_ORDER_RESET");
         order_arm_early_    = env_on("GGML_GAUDI_ORDER_ARM_EARLY");
         order_signal_qman_  = env_on("GGML_GAUDI_ORDER_SIGNAL");
-        order_fence_probe_  = env_on("GGML_GAUDI_ORDER_FENCE_PROBE");
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_PROBE"); v != nullptr && v[0] != '\0') {
+            order_fence_probe_ = (uint32_t) strtoul(v, nullptr, 0) & 0x3u;
+        }
         // item 1 note / item 2 knob: the vendor's fence CB carries
         // REGISTER|MESSAGE on every packet (eng_msg); ours are `none` on the
         // msg_longs and `eng` on the packet_fence. =1 switches the arm CB to
@@ -1695,7 +1697,7 @@ class hlthunk_launcher final : public launcher {
     // vendor's generateSignalCommand). The last untested difference from
     // Synapse: FINDINGS §27.18.
     bool                          order_signal_qman_ = false;  // GGML_GAUDI_ORDER_SIGNAL
-    bool                          order_fence_probe_ = false;  // GGML_GAUDI_ORDER_FENCE_PROBE
+    uint32_t                      order_fence_probe_ = 0;  // GGML_GAUDI_ORDER_FENCE_PROBE=1|2
     uint32_t                      order_arm_seq_ = 0;  // arms this pass (monitor set index)
     // h68: the largest arm threshold armed against each producer queue this pass
     std::unordered_map<uint32_t, uint32_t> order_arm_max_sod_;
