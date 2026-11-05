@@ -2797,6 +2797,12 @@ int rung_fence_multi() {
     const uint32_t n        = std::max<uint32_t>(1, env_u32("GAUDI_FENCE_MULTI_N", 1) & 0xF);
     const uint32_t dec      = env_u32("GAUDI_FENCE_MULTI_DEC", 1) & 0xF;
     const uint32_t target   = env_u32("GAUDI_FENCE_MULTI_TARGET", 1) & 0xFF;
+    // the arm threshold and the value the monitor's action writes; they differ
+    // from `target` only in the two-edge sequence, where one monitor fires late
+    // and must release a wait that is already stalled.
+    const uint32_t arm_thr  = env_u32("GAUDI_FENCE_MULTI_ARM", 1) & 0x7FFF;
+    const uint32_t pay_data = env_u32("GAUDI_FENCE_MULTI_DATA", 1) & 0xFFFFFFFFu;
+    const bool     seq_mode = env_u32("GAUDI_FENCE_MULTI_SEQ", 0) != 0;
 
     const uint64_t faddr = scal_init_dccm_block(gaudi2_queue_to_arc_cpu(qx)) + QMAN_DCCM_WINDOW +
                            0x290ull + 0x14ull * fence_id + 4ull * q_stream;
@@ -2856,9 +2862,9 @@ int rung_fence_multi() {
                  cb::barrier::none);
     arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_addrl), (uint32_t) faddr,
                  cb::barrier::none);
-    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_data), 1, cb::barrier::none);
+    arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::pay_data), pay_data, cb::barrier::none);
     arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::arm),
-                 sm_objs::mon_arm_for_sob(sob, 1, /*equal*/ true), cb::barrier::none);
+                 sm_objs::mon_arm_for_sob(sob, (uint16_t) arm_thr, /*equal*/ true), cb::barrier::none);
     arm.nop();
     uint64_t       seq_a = 0;
     const bool     ok_a  = submit_wait(arm, qx, &seq_a);
@@ -2884,6 +2890,60 @@ int rung_fence_multi() {
     printf("[FMULTI prod] %s; sob 0x%08x; fence after the producer 0x%08x%s | payload_data was 1, "
            "target %u\n", ok_p ? "PASS" : "FAIL", sob_v, rb1 ? f1 : 0, rb1 ? "" : " [read failed]",
            target);
+
+    if (seq_mode) {
+        // ---- two edges on ONE fence id and ONE late monitor fire -----------
+        // A wait is submitted while the producer is still at 1 and the monitor
+        // is armed at 2, so nothing has fired yet. Then the producer advances to
+        // 2 and the monitor writes 2 into the register that wait is watching.
+        // The questions: does the stalled wait retire on that later write (i.e.
+        // is a shared register safe when the value only rises), and does a
+        // following wait still see the standing value?
+        cb::builder wa;
+        wa.fence((uint8_t) fence_id, 0 /*dec*/, (uint8_t) target);
+        wa.nop();
+        hlthunk_session::cb_buffer wa_cb{};
+        uint32_t                   wa_pay = (uint32_t) wa.bytes().size();
+        if (!s.alloc_cb(wa_cb, wa_pay)) {
+            printf("[FMULTI FAIL] CB alloc\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+        memcpy(wa_cb.host, wa.bytes().data(), wa_pay);
+        const uint64_t seq_wa = s.submit_group(&wa_cb, &wa_pay, 1, qx);
+        printf("[FMULTI edge A] wait(target %u, dec 0) submitted while the SOB is 1 and the arm is %u\n",
+               target, arm_thr);
+        usleep(2000);  // let it be dispatched and stall before the producer moves
+        cb::builder prod2;
+        prod2.msg_long(smsync::sob_addr(dcore, sob), sm_objs::sob_obj_word(1, false, true),
+                       cb::barrier::none);
+        prod2.nop();
+        const bool ok_p2 = submit_wait(prod2, qy, nullptr);
+        uint32_t   st2   = 0xFFFF;
+        const bool ok_wa = seq_wa != 0 && s.wait(seq_wa, g_timeout_us, &st2);
+        s.free_cb(wa_cb);
+        uint32_t sob_now = 0, f_now = 0;
+        read_cfg(smsync::sob_addr(dcore, sob), &sob_now);
+        read_cfg(faddr, &f_now);
+        printf("[FMULTI edge A] %s after the producer reached %u (fence 0x%08x)\n",
+               ok_wa ? "RETIRED" : "STALLED", sob_now, f_now);
+        cb::builder wc;
+        wc.fence((uint8_t) fence_id, 0, (uint8_t) arm_thr);
+        wc.nop();
+        const bool ok_wc = submit_wait(wc, qx, nullptr);
+        printf("[FMULTI edge C] wait(target %u, dec 0) on the standing value: %s\n", arm_thr,
+               ok_wc ? "RETIRED" : "STALLED");
+        cb::builder dis2;
+        dis2.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::config), 0, cb::barrier::none);
+        dis2.nop();
+        submit_wait(dis2, qx, nullptr);
+        hlthunk_close(fd);
+        const bool all_ok = ok_p2 && ok_wa && ok_wc;
+        printf("[FMULTI SEQ %s] late fire released a stalled wait: %s; standing value served a "
+               "later wait: %s\n", all_ok ? "PASS" : "FAIL", ok_wa ? "yes" : "no",
+               ok_wc ? "yes" : "no");
+        return all_ok ? 0 : 1;
+    }
 
     // the waits, one CS each, in FIFO order on the consumer queue, and each
     // waited for before the next is submitted
