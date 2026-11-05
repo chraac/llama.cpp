@@ -211,15 +211,14 @@ bringup_program build_cq_program_scal(uint32_t dcore, uint64_t counter_buffer_va
 // configureMonitors
 // ---------------------------------------------------------------------------
 
-void emit_monitor(cb::builder & b, const monitor_desc & m) {
+void emit_monitor(cb::builder & b, const monitor_desc & m, cb::barrier bar) {
     // scal Monitor::configure order: config, payload addr hi, payload addr lo,
     // payload data (the arm is written separately, after the whole set)
-    b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::config), m.config, cb::barrier::none);
-    b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::pay_addrh), (uint32_t) (m.payload_addr >> 32),
-               cb::barrier::none);
+    b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::config), m.config, bar);
+    b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::pay_addrh), (uint32_t) (m.payload_addr >> 32), bar);
     b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::pay_addrl), (uint32_t) (m.payload_addr & 0xFFFFFFFFull),
-               cb::barrier::none);
-    b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::pay_data), m.payload_data, cb::barrier::none);
+               bar);
+    b.msg_long(mon_addr(m.dcore, m.mon_id, mon_reg::pay_data), m.payload_data, bar);
 }
 
 void emit_comp_group_monitors(cb::builder & b, const comp_group & g) {

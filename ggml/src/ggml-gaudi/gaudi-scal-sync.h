@@ -153,7 +153,9 @@ inline uint64_t mon_addr(uint32_t dcore, uint32_t mon_id, mon_reg r) {
 }
 
 // one monitor, scal's configureOneMonitor order: config, payload addr hi, lo,
-// data (Monitor::configure — the arm is separate)
+// data (Monitor::configure — the arm is separate). `bar` is the packet barrier
+// for the four writes: scal emits none, the vendor's runtime wait CB carries
+// REGISTER|MESSAGE (eng_msg) — the S26 fence carrier exposes it as an A/B.
 struct monitor_desc {
     uint32_t dcore       = 0;
     uint32_t mon_id      = 0;
@@ -161,7 +163,8 @@ struct monitor_desc {
     uint64_t payload_addr = 0; // full address, or the CQ id when cq-targeted
     uint32_t payload_data = 0;
 };
-void emit_monitor(cb::builder & b, const monitor_desc & m);
+void emit_monitor(cb::builder & b, const monitor_desc & m,
+                  cb::barrier bar = cb::barrier::none);
 
 // one completion-group monitor set — scal's configureMonitors for the
 // 4-monitor shape the capture shows (master + CQ + in-order + scheduler

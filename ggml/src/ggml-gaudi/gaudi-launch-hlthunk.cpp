@@ -174,9 +174,16 @@ class hlthunk_launcher final : public launcher {
         // arm-only probe: emit the monitors but no packet_fence, so the pass
         // retires (unordered) and the SOBs can be read back afterwards
         order_fence_nowait_ = env_on("GGML_GAUDI_ORDER_FENCE_NOWAIT");
+        // item 1 note / item 2 knob: the vendor's fence CB carries
+        // REGISTER|MESSAGE on every packet (eng_msg); ours are `none` on the
+        // msg_longs and `eng` on the packet_fence. =1 switches the arm CB to
+        // the vendor's barrier, so a regression can be attributed to it.
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_BARRIERS"); v != nullptr && v[0] != '\0') {
+            order_bar_ = strcmp(v, "0") != 0 ? cb::barrier::eng_msg : cb::barrier::none;
+        }
         if (order_fence_) {
-            fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm=spec\n", (int) order_fence_,
-                    (int) order_fence_nowait_);
+            fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm=spec bar=%d\n", (int) order_fence_,
+                    (int) order_fence_nowait_, (int) order_bar_);
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != 0) {
             order_poll_ms_ = (long) strtol(v, nullptr, 0);
@@ -315,6 +322,19 @@ class hlthunk_launcher final : public launcher {
                     (unsigned long long) batch_passes_,
                     batch_passes_ != 0 ? (double) dep_edges_ / (double) batch_passes_ : 0.0,
                     batch_passes_ != 0 ? (double) dep_wait_words_ / (double) batch_passes_ : 0.0);
+            // S26 item 1 (L3): arms/pass is what the split's price scales with
+            // (segments are ~2*arms+1, not one CS), and CSs/pass is what the
+            // split actually submitted (1.0 on the unsplit pass). The sweep
+            // count is item 0's generation-wrap reset (one CS per 127 passes).
+            if (order_fence_ || fence_arms_ != 0) {
+                fprintf(stderr, "[gaudi-timing] --- S26 fence: %llu arms, %llu skips, %llu CS,"
+                                " %llu reset sweeps over %llu passes (%.1f arms/pass, %.2f CS/pass) ---\n",
+                        (unsigned long long) fence_arms_, (unsigned long long) fence_skips_,
+                        (unsigned long long) fence_splits_, (unsigned long long) order_reset_sweeps_,
+                        (unsigned long long) batch_passes_,
+                        batch_passes_ != 0 ? (double) fence_arms_ / (double) batch_passes_ : 0.0,
+                        batch_passes_ != 0 ? (double) fence_splits_ / (double) batch_passes_ : 0.0);
+            }
             // P1a: the host ranges pinned into the device MMU. A foreign
             // buffer (-nkvo 1's KV cache) is unmapped only when its host
             // address is re-mapped for a different buffer, so this line is how
@@ -1344,7 +1364,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         drain_queries_++;
-        if (batch_inflight_ == 0 || bytes == 0) {
+        if (batch_inflight_.empty() || bytes == 0) {
             return false;
         }
         const uint64_t hi = addr + bytes;
@@ -1584,6 +1604,17 @@ class hlthunk_launcher final : public launcher {
     uint32_t                          order_reset_qid_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
     uint64_t                          order_reset_sweeps_ = 0;
     hlthunk_session::cb_buffer        order_reset_cb_{};       // the reset CS's device-resident CBs
+    // item 1: the chunk index of every arm CB pushed this pass. The pass image
+    // is staged once and submitted at flush, so the split points are recorded
+    // here and turned into CS ranges at submit time (an arm must be in a CS
+    // after its producers, or its packet_fence blocks them on the same queue).
+    std::vector<uint32_t>             fence_arm_at_;
+    uint64_t                          fence_splits_   = 0;      // compute CSs submitted (1/pass before item 1)
+    // item 1 note / item 2 knob: the vendor waits with REGISTER|MESSAGE on
+    // every packet of its fence CB; ours are `none` on the msg_longs and `eng`
+    // on the fence. ORDER_FENCE_BARRIERS=1 uses eng_msg throughout so a
+    // regression can be attributed to the barrier choice.
+    cb::barrier                       order_bar_      = cb::barrier::none;
     std::vector<hlthunk_session::cb_at> batch_chunks_;
     hlthunk_session::staging_buffer     batch_stage_{};
     hlthunk_session::staging_buffer     zero_buf_{};   // persistent zero page
@@ -2531,7 +2562,7 @@ class hlthunk_launcher final : public launcher {
             // MonitorStateMachine clears MON_STATUS between uses). One extra
             // msg_long; probe S26, FINDINGS §19.
             b.msg_long(sm_glbl::objs_base(dcore) + sm_objs::MON_STATUS_REG + (uint64_t) (mon0 + i) * 4, 0,
-                       cb::barrier::none);
+                       order_bar_);
             smsync::monitor_desc m{};
             m.dcore        = dcore;
             m.mon_id       = mon0 + i;
@@ -2539,7 +2570,7 @@ class hlthunk_launcher final : public launcher {
                                                       /*wr_num_minus_1*/ 0, /*lbw_en*/ true);
             m.payload_addr = order_fence_addr(qid, i);
             m.payload_data = 1;  // the card-proven action: "then write 1 to fence0"
-            smsync::emit_monitor(b, m);
+            smsync::emit_monitor(b, m, order_bar_);
             // The arm compares `>=` on a generation that rises every pass, and
             // arming is level-triggered (card-proven, §23), so a producer that
             // retired before the arm still fires it. The one case a stale value
@@ -2556,14 +2587,14 @@ class hlthunk_launcher final : public launcher {
             const uint32_t arm_word =
                 sm_objs::mon_arm_for_sob(order_so_idx(pq[i], dcore), arm_val, /*equal*/ false);
             b.msg_long(smsync::mon_addr(dcore, mon0 + i, smsync::mon_reg::arm), arm_word,
-                       cb::barrier::none);
+                       order_bar_);
         }
         for (uint32_t i = 0; i < pq.size() && !order_fence_nowait_; i++) {
             // dec = 1: the wait returns the counter to 0, so the next pass's
             // `>= 1` starts unsatisfied without any explicit reset (a WREG_32 to
             // CP_FENCE0_RDATA measured as a no-op — the register is writable by
             // the monitor's LBW action, not by the CP's register path).
-            b.fence((uint8_t) i, 1, 1);
+            b.fence((uint8_t) i, 1, 1, order_bar_ != cb::barrier::none ? order_bar_ : cb::barrier::eng);
         }
         b.nop();
         if (carry != 0) {
@@ -2584,9 +2615,14 @@ class hlthunk_launcher final : public launcher {
                           dcore, oseq, pq.size(), pq.size() - 1);
         }
         b.align_to(64);
+        // item 1: remember where this arm lands in the pass's chunk list. The
+        // image is staged once, later, so this is the only place the boundary
+        // can be recorded; batch_flush turns it into a CS range.
+        const uint32_t arm_at = (uint32_t) batch_chunks_.size();
         if (!batch_push(b.bytes().data(), b.bytes().size(), qid)) {
             return false;
         }
+        fence_arm_at_.push_back(arm_at);
         fence_arms_++;
         if (dcore < 4 && order_reset_qid_[dcore] == UINT32_MAX) {
             // item 0: a QMAN that has run an arm CB can reach its own dcore's
@@ -2762,6 +2798,7 @@ class hlthunk_launcher final : public launcher {
                 b.msg_long(abs, 0, cb::barrier::none);
             }
             b.nop();
+            b.align_to(64);  // NOP-pad: cb_size must end on a packet, not zero bytes
             if (order_reset_cb_.host == nullptr && !session_->alloc_cb(order_reset_cb_, 4 * 1024)) {
                 GGML_LOG_ERROR("ggml-gaudi: S26: ordering-SOB reset CB alloc failed\n");
                 return false;
@@ -2833,16 +2870,21 @@ class hlthunk_launcher final : public launcher {
     // retire the pass that is executing (none = no-op) and close its profiler
     // row. Both the next flush and synchronize() call this.
     bool batch_wait_inflight() {
-        if (batch_inflight_ == 0) {
+        if (batch_inflight_.empty()) {
             return true;
         }
-        uint32_t   st = 0;
-        // a pass is a chain of up to BATCH_CHUNKS chunks, so it gets the batch
-        // budget rather than the per-launch watchdog (h11 item 0)
-        const bool ok = session_->wait(batch_inflight_, hlthunk_session::batch_timeout_us(), &st);
-        if (!ok) {
-            GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u)\n",
-                           (unsigned long long) batch_inflight_, st);
+        bool ok = true;
+        // a pass is a chain of up to BATCH_CHUNKS chunks, so every CS of it gets
+        // the batch budget rather than the per-launch watchdog (h11 item 0).
+        // item 1: a split pass is several CSs on independent queues, each of
+        // which retires on its own, so every seq must be waited.
+        for (uint64_t seq : batch_inflight_) {
+            uint32_t st = 0;
+            if (!session_->wait(seq, hlthunk_session::batch_timeout_us(), &st)) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u)\n",
+                               (unsigned long long) seq, st);
+                ok = false;
+            }
         }
 #if defined(GGML_GAUDI_PROFILING)
         if (::ggml::gaudi::profiler::get().on()) {
@@ -2853,7 +2895,7 @@ class hlthunk_launcher final : public launcher {
                                                 batch_pass_chunks_, batch_pass_bytes_);
         }
 #endif
-        batch_inflight_ = 0;
+        batch_inflight_.clear();
         // S20: nothing is in flight any more, so no host copy can race it
         inflight_ranges_.clear();
         return ok;
@@ -2968,12 +3010,57 @@ class hlthunk_launcher final : public launcher {
             batch_seq_++;
             memcpy(args_page_.host, &batch_seq_, sizeof(batch_seq_));
         }
-        const uint64_t seq = ok ? session_->submit_at_group(batch_chunks_.data(),
-                                                            (uint32_t) batch_chunks_.size())
-                                : 0;
+        // item 1: submit the pass as ranges, split at the arm chunks. An arm's
+        // packet_fence waits on its producers' SOBs, so it must not share a CS
+        // with a producer on the same queue — the fence would gate the producer
+        // behind it (§24's deadlock). Cut only where the chunk kind changes: a
+        // maximal run of arm chunks is ONE CS (back-to-back arms have no
+        // producer in it), and so is each maximal run of the other chunks
+        // between two arm runs (their producers). Op chunks, publish/tail
+        // signals and the wait_idx spin keep their build order and are never
+        // split on their own.
+        std::vector<uint64_t> pass_seqs;
+        if (ok) {
+            const uint32_t        n_chunks = (uint32_t) batch_chunks_.size();
+            std::vector<uint32_t> arm_at   = fence_arm_at_;
+            std::sort(arm_at.begin(), arm_at.end());
+            std::vector<uint32_t> cuts;
+            cuts.reserve(arm_at.size() * 2 + 2);
+            cuts.push_back(0);
+            cuts.push_back(n_chunks);
+            for (size_t i = 0; i < arm_at.size();) {
+                size_t j = i + 1;
+                while (j < arm_at.size() && arm_at[j] == arm_at[j - 1] + 1) {
+                    j++;
+                }
+                cuts.push_back(arm_at[i]);
+                cuts.push_back(arm_at[j - 1] + 1);
+                i = j;
+            }
+            std::sort(cuts.begin(), cuts.end());
+            cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+            for (size_t i = 0; i + 1 < cuts.size() && ok; i++) {
+                const uint32_t lo = cuts[i];
+                const uint32_t hi = cuts[i + 1];
+                if (lo >= hi || hi > n_chunks) {
+                    continue;  // empty range: an arm at the very start or end
+                }
+                const uint64_t s = session_->submit_at_group(batch_chunks_.data() + lo, hi - lo);
+                if (s == 0) {
+                    GGML_LOG_ERROR("ggml-gaudi: batch: CS submit rejected (chunks %u..%u of %u)\n",
+                                   lo, hi, n_chunks);
+                    ok = false;
+                } else {
+                    pass_seqs.push_back(s);
+                }
+            }
+            if (ok) {
+                fence_splits_ += pass_seqs.size();
+            }
+        }
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
-            GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks, %u KiB %s, max CB %u B\n",
-                          batch_ops_, batch_chunks_.size(),
+            GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks in %zu CS, %u KiB %s, max CB %u B\n",
+                          batch_ops_, batch_chunks_.size(), pass_seqs.size(),
                           (img_arena_ ? arena_used_ - arena_pass0_ : batch_sram_used_) / 1024,
                           img_arena_ ? "new" : "image", batch_max_cb_);
         }
@@ -2981,14 +3068,21 @@ class hlthunk_launcher final : public launcher {
             fprintf(stderr, "[gaudi-pass] %u ops, %zu chunks, %llu edges\n", batch_ops_,
                     batch_chunks_.size(), (unsigned long long) dep_edges_);
         }
-        if (seq == 0) {
-            GGML_LOG_ERROR("ggml-gaudi: batch: CS submit rejected (%zu chunks)\n",
-                           batch_chunks_.size());
-            ok = false;
+        if (!ok) {
+            // a later range failed after earlier ones were submitted: retire
+            // them, so the pass image this build references cannot be reused
+            // under a live CS. Nothing in flight means the next flush is clean.
+            for (uint64_t s : pass_seqs) {
+                uint32_t st = 0;
+                session_->wait(s, hlthunk_session::batch_timeout_us(), &st);
+            }
+            pass_seqs.clear();
         } else {
             // profile: the pass row is submit..wait, i.e. device time. With the
             // overlap on, the wait lands in the next flush (or synchronize()).
-            batch_inflight_    = seq;
+            // Every compute CS of the pass is tracked: a multi-queue group
+            // completes independently, so the last seq is not a pass barrier.
+            batch_inflight_ = std::move(pass_seqs);
             if (order_poll_ms_ > 0 && order_dbg_last_.npq > 0) {
                 // S26: sample the SO state while the pass is in flight. This is
                 // the only way to see which hop is dead when the CS stalls: the
@@ -3099,6 +3193,7 @@ class hlthunk_launcher final : public launcher {
         batch_writers_.clear();
         batch_waited_.clear();
         order_launch_idx_.clear();
+        fence_arm_at_.clear();  // item 1: this pass's arm boundaries are consumed
         batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
@@ -3265,7 +3360,7 @@ class hlthunk_launcher final : public launcher {
     // region as the chunks that reference them.
     bool     batch_pipe_        = true;   // GGML_GAUDI_BATCH_PIPE=0 disables
     uint32_t batch_region_      = 0;      // region the *next* pass will use
-    uint64_t batch_inflight_    = 0;      // submitted, not yet waited compute CS
+    std::vector<uint64_t> batch_inflight_;  // submitted, not yet waited compute CSs (item 1: N)
     uint64_t batch_pass_sram_   = 0;      // this pass's image base (region-selected)
 
     // S20 — the graph boundary is not a barrier (see end_graph). The only new
