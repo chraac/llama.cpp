@@ -177,6 +177,9 @@ class hlthunk_launcher final : public launcher {
         order_reset_pass_   = env_on("GGML_GAUDI_ORDER_RESET");
         order_arm_early_    = env_on("GGML_GAUDI_ORDER_ARM_EARLY");
         order_signal_qman_  = env_on("GGML_GAUDI_ORDER_SIGNAL");
+        if (getenv("GGML_GAUDI_ORDER_MON") != nullptr && getenv("GGML_GAUDI_ORDER_MON")[0] != '\0') {
+            order_sig_ = strcmp(getenv("GGML_GAUDI_ORDER_MON"), "1") != 0;
+        }
         if (const char * v = getenv("GGML_GAUDI_ORDER_LBW"); v != nullptr && v[0] != '\0') {
             order_lbw_ = strcmp(v, "0") != 0;
         }
@@ -1706,6 +1709,9 @@ class hlthunk_launcher final : public launcher {
     // did (the rung's SOB write worked either way, but a stalled CP may only
     // observe one of the two paths).
     bool                          order_lbw_ = true;  // GGML_GAUDI_ORDER_LBW=0
+    // h68 V2: signal chunks write the consumer's fence register directly, so no
+    // monitor is involved at all (FINDINGS §27.21).
+    bool                          order_sig_ = true;   // GGML_GAUDI_ORDER_MON=1 keeps the monitor path
     // h68: the largest arm threshold armed against each producer queue this pass
     std::unordered_map<uint32_t, uint32_t> order_arm_max_sod_;
     // h68: chunk positions — every launch's chunk index per queue, and every
@@ -2731,6 +2737,49 @@ class hlthunk_launcher final : public launcher {
         // chunk used to be.
         cb::builder b;
         uint32_t     dbg_armw = 0;
+        if (order_sig_ && pq_end.size() == pq.size()) {
+            // ---- h68 V2: no monitors at all -----------------------------------
+            // Card-proven (FINDINGS §27.21): a QMAN msg_long can write a CP
+            // fence register (probe 2) and a write emitted as a chunk on the
+            // PRODUCER queue satisfies a gate on the CONSUMER queue (probe 3).
+            // The producer's launches carry an engine barrier, so the QMAN does
+            // not retire the signal chunk until the TPC work is done.
+            for (uint32_t i = 0; i < pq.size(); i++) {
+                cb::builder s;
+                s.msg_long(order_fence_addr(qid, i), edge_val, cb::barrier::eng);
+                s.nop();
+                s.align_to(64);
+                if (!batch_push(s.bytes().data(), s.bytes().size(), pq[i])) {
+                    return false;
+                }
+            }
+            if (!order_fence_nowait_) {
+                cb::builder g;
+                for (uint32_t i = 0; i < pq.size(); i++) {
+                    // dec 0: the value stands, and the per-pass reset below
+                    // zeroes the registers before the next pass can reuse them.
+                    g.fence((uint8_t) i, 0, (uint8_t) edge_val, order_bar_);
+                }
+                g.nop();
+                g.align_to(64);
+                if (!batch_push(g.bytes().data(), g.bytes().size(), qid)) {
+                    return false;
+                }
+            }
+            fence_arms_++;
+            order_dbg_last_.cqid  = qid;
+            order_dbg_last_.dcore = dcore;
+            order_dbg_last_.mon0  = 0;
+            order_dbg_last_.edge  = edge_val;
+            order_dbg_last_.npq   = (uint32_t) std::min<size_t>(pq.size(), 4);
+            for (uint32_t i = 0; i < order_dbg_last_.npq; i++) {
+                order_dbg_last_.pq[i] = pq[i];
+            }
+            if (dcore < 4 && order_reset_qid_[dcore] == UINT32_MAX) {
+                order_reset_qid_[dcore] = qid;
+            }
+            return true;
+        }
         for (uint32_t i = 0; i < pq.size(); i++) {
             // A monitor that already fired keeps a status bit, and the launcher
             // re-arms the same 24 ids every pass (the vendor's
@@ -2915,6 +2964,37 @@ class hlthunk_launcher final : public launcher {
     // fence ids) armed on ONE dedicated SOB, which then takes a single edge.
     // Card-proven at FINDINGS §27.11 ("a payload-0 fire zeroed the register").
     bool order_push_reset(uint32_t dcore, std::vector<hlthunk_session::cb_at> & out) {
+        if (order_sig_) {
+            // V2: a QMAN msg_long can write a CP fence register (probe 2), so
+            // zeroing them needs no monitor at all.
+            cb::builder q;
+            for (uint32_t k = 0; k < GAUDI2_TPC_PER_DCORE; k++) {
+                const uint32_t qid = gaudi2_tpc_qid(dcore * GAUDI2_TPC_PER_DCORE + k);
+                for (uint32_t f = 0; f < GAUDI2_PQ_PER_QMAN; f++) {
+                    q.msg_long(order_fence_addr(qid, f), 0, cb::barrier::none);
+                }
+            }
+            q.nop();
+            q.align_to(64);
+            constexpr uint32_t slot_bytes = 4096;
+            if (order_rst_cb_.host == nullptr &&
+                !session_->alloc_cb(order_rst_cb_, 4ull * slot_bytes)) {
+                GGML_LOG_ERROR("ggml-gaudi: S26: reset CB alloc failed\n");
+                return false;
+            }
+            const size_t bytes = q.bytes().size();
+            if (bytes > slot_bytes) {
+                GGML_LOG_ERROR("ggml-gaudi: S26: reset CB overflows (%zu B)\n", bytes);
+                return false;
+            }
+            uint8_t * dst = static_cast<uint8_t *>(order_rst_cb_.host) + (size_t) dcore * slot_bytes;
+            memset(dst, 0, slot_bytes);
+            memcpy(dst, q.bytes().data(), bytes);
+            out.push_back({ order_rst_cb_.device_va + (uint64_t) dcore * slot_bytes,
+                            (uint32_t) ((bytes + 63u) & ~(size_t) 63u),
+                            gaudi2_tpc_qid(dcore * GAUDI2_TPC_PER_DCORE) });
+            return true;
+        }
         const uint32_t sobj   = order_so_obj(order_so_slot_base + order_so_reset_slot);
         const uint64_t so_abs = order_so_abs(dcore, order_so_reset_slot);
         const uint32_t monb   = order_mon0(dcore) + order_reset_mon_off;
@@ -3398,7 +3478,7 @@ class hlthunk_launcher final : public launcher {
                         break;
                     }
                 }
-                if (order_reset_pass_ && used && !order_push_reset(d, arm_cs)) {
+                if ((order_reset_pass_ || order_sig_) && used && !order_push_reset(d, arm_cs)) {
                     ok = false;
                 }
             }
