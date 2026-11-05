@@ -3129,7 +3129,21 @@ class hlthunk_launcher final : public launcher {
                 GGML_LOG_ERROR("ggml-gaudi: S26: arm CS submit failed (%zu chunks)\n", arm_cs.size());
                 ok = false;
             } else {
-                pass_seqs.push_back(s);
+                // ...and WAIT for it. Command submissions are concurrent, so an
+                // unwatched arm CS can lose the race: a producer may retire
+                // before its monitor is programmed, and the edge is gone (the
+                // monitor then sits armed forever and the consumer stalls —
+                // measured, CS "not finished in 30 seconds"). The arm CS is a
+                // handful of SM writes and retires immediately; this is the
+                // price of an edge-triggered arm.
+                uint32_t st = 0;
+                if (!session_->wait(s, hlthunk_session::batch_timeout_us(), &st)) {
+                    GGML_LOG_ERROR("ggml-gaudi: S26: arm CS %llu not completed (status %u)\n",
+                                   (unsigned long long) s, st);
+                    ok = false;
+                } else {
+                    pass_seqs.push_back(s);
+                }
             }
         }
         if (ok) {
