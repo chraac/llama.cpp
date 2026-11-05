@@ -2781,11 +2781,11 @@ int rung_fence_multi() {
         return 1;
     }
 
-    // qid 132 — the queue whose derived fence address 0x1000007FFC60A290 is the
-    // one card-proven by `sob_fence0 --lbwprobe` and §13 ("before=0, after=1").
-    // qid 96 derives 0x1000007FFC40A290, which the card rejects on the monitor's
-    // payload write as PMMU0_PAGE_FAULT_WR_PERM / "CQ AXI HBW error".
-    const uint32_t qx       = g_qid_override ? g_qid_override : gaudi2_tpc_qid(18);  // qid 132
+    // qid 20 (dcore0/tpc0) with monitor id 361 and SOB 1206 — the exact id set
+    // the launcher's shipped carrier proved on the card on 2026-11-05 (its arm
+    // fired: fence(cq40,f0) 0 -> 1). qid 132 fails on the monitor programming
+    // step and qid 96's derived fence address is PMMU write-permission denied.
+    const uint32_t qx       = g_qid_override ? g_qid_override : gaudi2_tpc_qid(0);  // qid 20
     const uint32_t qy       = qx + 4;
     const uint32_t dcore    = gaudi2_qid_dcore(qx);
     const uint32_t q_stream = qx % GAUDI2_PQ_PER_QMAN;
