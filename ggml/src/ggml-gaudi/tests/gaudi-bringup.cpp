@@ -2806,6 +2806,10 @@ int rung_fence_multi() {
         printf("[FMULTI FAIL] sm id pool dcore %u\n", dcore);
         return 1;
     }
+    // id 0 is the FW's: `sob_fence0` burns one acquisition before it takes its
+    // ids, and its card-proven run used mon 1/2 sob 1/2. Taking id 0 here faults
+    // the QMAN on the very first arm CB.
+    id_pool.acquire(dcore, 1);
     const smsync::sm_id_range own = id_pool.acquire(dcore, 1);
     const smsync::sm_id_range first = id_pool.first(dcore);
     printf("[FMULTI POOL] dcore %u first sob %u mon %u cq %u | own sob %u mon %u\n", dcore,
