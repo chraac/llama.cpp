@@ -2785,11 +2785,11 @@ int rung_fence_multi() {
     // monitor/SOB addresses faults the QMAN: "CQ AXI HBW error" + PMMU).
     setenv("GAUDI_SUBMIT", "legacy", 1);
 
-    // qid 20 (dcore0/tpc0) with monitor id 361 and SOB 1206 — the exact id set
-    // the launcher's shipped carrier proved on the card on 2026-11-05 (its arm
-    // fired: fence(cq40,f0) 0 -> 1). qid 132 fails on the monitor programming
-    // step and qid 96's derived fence address is PMMU write-permission denied.
-    const uint32_t qx       = g_qid_override ? g_qid_override : gaudi2_tpc_qid(0);  // qid 20
+    // qid 132, pool monitor/SOB ids — byte-for-byte the setup the card-proven
+    // `sob_fence0 --lbwprobe` uses (monitor 1 fires, fence 0x1000007FFC60A290
+    // reads 0 -> 1 on 2026-11-05). Hardcoded monitor ids (100/361/400) and long
+    // SOB ids fault the QMAN here; the pool hands out 1/1 in a fresh process.
+    const uint32_t qx       = g_qid_override ? g_qid_override : gaudi2_tpc_qid(18);  // qid 132
     const uint32_t qy       = qx + 4;
     const uint32_t dcore    = gaudi2_qid_dcore(qx);
     const uint32_t q_stream = qx % GAUDI2_PQ_PER_QMAN;
