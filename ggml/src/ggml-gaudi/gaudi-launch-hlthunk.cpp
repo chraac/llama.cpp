@@ -1600,7 +1600,7 @@ class hlthunk_launcher final : public launcher {
     bool                              order_so_write_  = true;   // GGML_GAUDI_ORDER_FENCE_SO_WRITE=0
     uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
     // what the last arm CB programmed, for the in-flight poll
-    struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4], edge; };
+    struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4], edge, armw; };
     order_dbg_arm                     order_dbg_last_ = {};
     std::vector<order_dbg_arm>        order_dbg_all_;   // h68: this pass's arms, for the poll
     long                              order_poll_ms_  = 0;  // GGML_GAUDI_ORDER_FENCE_POLL
@@ -2638,6 +2638,7 @@ class hlthunk_launcher final : public launcher {
         // FINDINGS §23 recorded, and the reason this cannot stay where the wait
         // chunk used to be.
         cb::builder b;
+        uint32_t     dbg_armw = 0;
         for (uint32_t i = 0; i < pq.size(); i++) {
             // A monitor that already fired keeps a status bit, and the launcher
             // re-arms the same 24 ids every pass (the vendor's
@@ -2672,6 +2673,9 @@ class hlthunk_launcher final : public launcher {
                 sm_objs::mon_arm_for_sob(order_so_idx(pq[i], dcore), arm_val, /*equal*/ false);
             b.msg_long(smsync::mon_addr(dcore, mon0 + i, smsync::mon_reg::arm), arm_word,
                        order_bar_);
+            if (i == 0) {
+                dbg_armw = arm_word;
+            }
         }
         b.nop();
         b.align_to(64);
@@ -2730,6 +2734,7 @@ class hlthunk_launcher final : public launcher {
         order_dbg_last_.mon0  = mon0;
         order_dbg_last_.npq   = (uint32_t) std::min<size_t>(pq.size(), 4);
         order_dbg_last_.edge  = edge_val;
+        order_dbg_last_.armw  = dbg_armw;  // pq[0]'s arm word, recorded below
         if (order_dbg_all_.size() < 64) {
             order_dbg_all_.push_back(order_dbg_last_);
         }
@@ -3376,9 +3381,9 @@ class hlthunk_launcher final : public launcher {
                                 strncat(ps, one, sizeof(ps) - strlen(ps) - 1);
                             }
                             fprintf(stderr,
-                                    "[s26-arm] cq%u mon%u edge=%u prod%s f0=0x%x f1=0x%x f2=0x%x "
-                                    "f3=0x%x\n", ad.cqid, ad.mon0, ad.edge, ps, fs[0], fs[1], fs[2],
-                                    fs[3]);
+                                    "[s26-arm] cq%u mon%u edge=%u armw=0x%08x sod=0x%x prod%s "
+                                    "f0=0x%x f1=0x%x f2=0x%x f3=0x%x\n", ad.cqid, ad.mon0, ad.edge,
+                                    ad.armw, ad.armw >> 17, ps, fs[0], fs[1], fs[2], fs[3]);
                         }
                     }
                     usleep((useconds_t) (order_poll_ms_ * 1000));
