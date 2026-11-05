@@ -2966,7 +2966,7 @@ int rung_fence_multi() {
         d.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder t;
         tpc::build_program(t, d, k_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true);
-        const bool ok_t = submit_wait(t, qx, nullptr);
+        const bool ok_t = submit_wait(t, qy, nullptr);  // producer on ANOTHER queue
         uint32_t   st_g = 0xFFFF;
         const bool ok_g = seq_g != 0 && s.wait(seq_g, g_timeout_us, &st_g);
         s.free_cb(gcb);
