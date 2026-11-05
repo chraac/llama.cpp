@@ -1600,7 +1600,7 @@ class hlthunk_launcher final : public launcher {
     bool                              order_so_write_  = true;   // GGML_GAUDI_ORDER_FENCE_SO_WRITE=0
     uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
     // what the last arm CB programmed, for the in-flight poll
-    struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4]; };
+    struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4], edge; };
     order_dbg_arm                     order_dbg_last_ = {};
     long                              order_poll_ms_  = 0;  // GGML_GAUDI_ORDER_FENCE_POLL
     // S26: 24 monitor ids (6 queues x 4 producers) taken ONCE per dcore from
@@ -2728,6 +2728,7 @@ class hlthunk_launcher final : public launcher {
         order_dbg_last_.dcore = dcore;
         order_dbg_last_.mon0  = mon0;
         order_dbg_last_.npq   = (uint32_t) std::min<size_t>(pq.size(), 4);
+        order_dbg_last_.edge  = edge_val;
         for (uint32_t i = 0; i < order_dbg_last_.npq; i++) {
             order_dbg_last_.pq[i] = pq[i];
         }
@@ -3334,9 +3335,24 @@ class hlthunk_launcher final : public launcher {
                     };
                     const bool ok_all = rd(sob_abs, &sob) && rd(arm_abs, &armv) && rd(sts_abs, &sts) &&
                                         rd(fen_abs, &fen) && rd(cfg_abs, &cfg);
-                    fprintf(stderr, "[s26-poll %2d] sob(pq%u)=0x%08x mon%u: cfg=0x%08x arm=0x%08x "
-                            "status=0x%08x fence(cq%u,f0)=0x%08x%s\n", k, p0, sob, a.mon0, cfg, armv,
-                            sts, a.cqid, fen, ok_all ? "" : " [read failed]");
+                    char sobs[128] = {0};
+                    for (uint32_t j = 0; j < a.npq; j++) {
+                        const uint32_t q = a.pq[j];
+                        uint32_t       v = 0;
+                        rd(0x1000007F00000000ull | order_so_off(gaudi2_qid_dcore(q), q), &v);
+                        char one[32];
+                        snprintf(one, sizeof(one), " q%u:0x%x", q, v);
+                        strncat(sobs, one, sizeof(sobs) - strlen(sobs) - 1);
+                    }
+                    uint32_t fens[4] = { 0, 0, 0, 0 };
+                    for (uint32_t j = 0; j < 4; j++) {
+                        rd(order_fence_addr(a.cqid, j), &fens[j]);
+                    }
+                    fprintf(stderr,
+                            "[s26-poll %2d] cq%u mon%u edge=%u arm=0x%08x sts=0x%08x sob%s | "
+                            "f0=0x%x f1=0x%x f2=0x%x f3=0x%x%s\n",
+                            k, a.cqid, a.mon0, a.edge, armv, sts, sobs, fens[0], fens[1], fens[2],
+                            fens[3], ok_all ? "" : " [read failed]");
                     usleep((useconds_t) (order_poll_ms_ * 1000));
                 }
             }
