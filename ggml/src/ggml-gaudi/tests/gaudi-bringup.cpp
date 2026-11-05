@@ -2822,17 +2822,26 @@ int rung_fence_multi() {
            "target=%u\n", qx, qy, dcore, q_stream, fence_id, (unsigned long long) faddr, mon, sob, n,
            dec, target);
 
-    const auto submit_cb = [&](const cb::builder & b, const char * tag) -> uint64_t {
+    // submit one CB and wait for its CS, holding the buffer for the whole time:
+    // freeing it right after submit_group destroys a buffer the device may still
+    // be executing, and the CS then never retires (measured: seq 1, status 0xFFFF
+    // on every arm until this was fixed).
+    const auto submit_wait = [&](const cb::builder & b, uint32_t qid, uint64_t * seq_out) -> bool {
         hlthunk_session::cb_buffer cbs{};
         uint32_t                      pay = (uint32_t) b.bytes().size();
         if (!s.alloc_cb(cbs, pay)) {
-            printf("[FMULTI FAIL] %s: CB alloc\n", tag);
-            return 0;
+            printf("[FMULTI FAIL] CB alloc\n");
+            return false;
         }
         memcpy(cbs.host, b.bytes().data(), pay);
-        const uint64_t seq = s.submit_group(&cbs, &pay, 1, tag[0] == 'P' ? qy : qx);
+        const uint64_t seq = s.submit_group(&cbs, &pay, 1, qid);
+        uint32_t       st  = 0xFFFF;
+        const bool     ok  = seq != 0 && s.wait(seq, g_timeout_us, &st);
         s.free_cb(cbs);
-        return seq;
+        if (seq_out != nullptr) {
+            *seq_out = seq;
+        }
+        return ok;
     };
 
     // the arm: SOB to 0, monitor watches it (== 1) and writes 1 into the consumer
@@ -2851,13 +2860,12 @@ int rung_fence_multi() {
     arm.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::arm),
                  sm_objs::mon_arm_for_sob(sob, 1, /*equal*/ true), cb::barrier::none);
     arm.nop();
-    uint64_t       seq_a = submit_cb(arm, "arm");
-    uint32_t       st    = 0xFFFF;
-    const bool     ok_a  = seq_a != 0 && s.wait(seq_a, g_timeout_us, &st);
+    uint64_t       seq_a = 0;
+    const bool     ok_a  = submit_wait(arm, qx, &seq_a);
     uint32_t       f0 = 0, f1 = 0, f2 = 0;
     const bool     rb0 = read_cfg(faddr, &f0);
-    printf("[FMULTI arm] %s (seq %llu status %u); fence before the producer 0x%08x%s\n",
-           ok_a ? "PASS" : "FAIL", (unsigned long long) seq_a, st, rb0 ? f0 : 0,
+    printf("[FMULTI arm] %s (seq %llu); fence before the producer 0x%08x%s\n",
+           ok_a ? "PASS" : "FAIL", (unsigned long long) seq_a, rb0 ? f0 : 0,
            rb0 ? "" : " [read failed]");
     if (!ok_a) {
         hlthunk_close(fd);
@@ -2868,8 +2876,8 @@ int rung_fence_multi() {
     prod.msg_long(smsync::sob_addr(dcore, sob), sm_objs::sob_obj_word(1, false, true),
                   cb::barrier::none);
     prod.nop();
-    uint64_t   seq_p = submit_cb(prod, "Producer");
-    const bool ok_p  = seq_p != 0 && s.wait(seq_p, g_timeout_us, &st);
+    uint64_t   seq_p = 0;
+    const bool ok_p  = submit_wait(prod, qy, &seq_p);
     const bool rb1   = read_cfg(faddr, &f1);
     uint32_t   sob_v = 0;
     read_cfg(smsync::sob_addr(dcore, sob), &sob_v);
@@ -2884,8 +2892,7 @@ int rung_fence_multi() {
         cb::builder c;
         c.fence((uint8_t) fence_id, (uint8_t) dec, (uint8_t) target);
         c.nop();
-        const uint64_t seq = submit_cb(c, "arm");  // 'a' -> qx
-        const bool     ok  = seq != 0 && s.wait(seq, g_timeout_us, &st);
+        const bool     ok  = submit_wait(c, qx, nullptr);
         read_cfg(faddr, &f2);
         printf("[FMULTI wait %u] %s (dec %u target %u) fence after 0x%08x\n", i, ok ? "RETIRED" : "STALLED",
                dec, target, f2);
@@ -2899,10 +2906,8 @@ int rung_fence_multi() {
     cb::builder dis;
     dis.msg_long(smsync::mon_addr(dcore, mon, smsync::mon_reg::config), 0, cb::barrier::none);
     dis.nop();
-    const uint64_t seq_d = submit_cb(dis, "arm");
-    if (seq_d != 0) {
-        s.wait(seq_d, g_timeout_us, &st);
-    }
+    const bool     dis_ok = submit_wait(dis, qx, nullptr);
+    (void) dis_ok;
     hlthunk_close(fd);
 
     printf("[FMULTI %s] %u/%u waits retired with dec=%u target=%u (one monitor fire)\n",
