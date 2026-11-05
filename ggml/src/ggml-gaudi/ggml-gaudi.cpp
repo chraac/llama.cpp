@@ -1643,31 +1643,20 @@ struct ggml_backend_gaudi_device_impl {
         //
         // The delta tower feeds `ggml_transpose(qkv)` as src1 (logical
         // {n_tok, channels}, dim0 stride = the full 10 240-wide row at
-        // prefill). The TPC tensor unit does not walk a non-unit dim0 stride —
-        // card-measured "63 of 64 k-terms read back 0"
-        // (kernels/gemv_lanes_gaudi2.c:11-15, the K5 repack rule in
-        // gaudi-ops.cpp:50-52) — so a 64-lane run along tokens would read
-        // dense garbage (h54's sim reproduced it: element 0 right, element 1
-        // wrong). Only dims 1..4 are readable with an explicit stride; dim0
-        // must be the element size, which is what the gate below requires.
-        //
-        // h62: that transposed VIEW is still admitted, because the dispatch
-        // MATERIALIZES it first — the shuffle-transpose kernel writes a dense
-        // {n_tok, channels} buffer and the concat reads that (h57's kernel,
-        // sim-exact at the delta shapes). The admitted form is exact: a 2-D
-        // src1 whose dim0 stride is one whole source row and whose dim1 stride
-        // is one element, i.e. `ggml_transpose` of a dense f32 {channels,
-        // n_tok}. GGML_GAUDI_CONCAT=0 turns the whole CONCAT claim off (the
-        // item-1 A/B): the seam is OPT-OUT, so an unset knob (compose forwards
-        // "") keeps it on.
+        // prefill), and that form is NOT claimable: the TPC tensor unit does
+        // not walk a non-unit dim0 stride — card-measured "63 of 64 k-terms
+        // read back 0" (kernels/gemv_lanes_gaudi2.c:11-15, the K5 repack rule
+        // in gaudi-ops.cpp:50-52) — so a 64-lane run along tokens would read
+        // dense garbage. h54's sim reproduced it exactly (element 0 right,
+        // element 1 wrong). Only dims 1..4 are readable with an explicit
+        // stride; dim0 must be the element size, which is what the gate below
+        // requires. The model's conv-state concat therefore falls back to the
+        // CPU until a shuffle-based transpose kernel exists (h54 Option 3).
         //
         // Opt-in with the same switch as SCALE/UNARY: `-nkvo 0` needs it and
         // the shipped default keeps the CPU op.
         if (op->op == GGML_OP_CONCAT) {
             if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled()) {
-                return false;
-            }
-            if (env_off("GGML_GAUDI_CONCAT")) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];
@@ -1688,25 +1677,9 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             // dim0 is the only axis the tensor unit cannot walk with a stride,
-            // so src0 must be contiguous along it (f32 element size). src1 may
-            // instead be the transposed dense 2-D form (h62), which the
-            // dispatch materializes before the concat reads it.
-            if (a->nb[0] != 4) {
+            // so both sources must be contiguous along it (f32 element size)
+            if (a->nb[0] != 4 || b->nb[0] != 4) {
                 return false;
-            }
-            const bool b_dense = b->nb[0] == 4;
-            const bool b_transposed =
-                !b_dense && b->ne[2] == 1 && b->ne[3] == 1 && b->nb[1] == 4 &&
-                b->nb[0] == 4 * b->ne[1] && b->src[0] != nullptr &&
-                b->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(b->src[0]) &&
-                b->src[0]->ne[0] == b->ne[1] && b->src[0]->ne[1] == b->ne[0] &&
-                b->src[0]->ne[2] == 1 && b->src[0]->ne[3] == 1;
-            if (!b_dense && !b_transposed) {
-                return false;
-            }
-            if (b_transposed && env_on("GGML_GAUDI_CLAIM_TRACE")) {
-                GGML_LOG_INFO("ggml-gaudi: CONCAT CLAIMED (transposed src1 %lldx%lld)\n",
-                              (long long) b->ne[0], (long long) b->ne[1]);
             }
             // dims 1..4 are carried as explicit element strides; a byte stride
             // that is not a whole number of f32s cannot be described
