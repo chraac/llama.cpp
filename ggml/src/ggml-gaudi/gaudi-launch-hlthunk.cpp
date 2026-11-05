@@ -177,6 +177,7 @@ class hlthunk_launcher final : public launcher {
         order_reset_pass_   = env_on("GGML_GAUDI_ORDER_RESET");
         order_arm_early_    = env_on("GGML_GAUDI_ORDER_ARM_EARLY");
         order_signal_qman_  = env_on("GGML_GAUDI_ORDER_SIGNAL");
+        order_fence_probe_  = env_on("GGML_GAUDI_ORDER_FENCE_PROBE");
         // item 1 note / item 2 knob: the vendor's fence CB carries
         // REGISTER|MESSAGE on every packet (eng_msg); ours are `none` on the
         // msg_longs and `eng` on the packet_fence. =1 switches the arm CB to
@@ -1694,6 +1695,7 @@ class hlthunk_launcher final : public launcher {
     // vendor's generateSignalCommand). The last untested difference from
     // Synapse: FINDINGS §27.18.
     bool                          order_signal_qman_ = false;  // GGML_GAUDI_ORDER_SIGNAL
+    bool                          order_fence_probe_ = false;  // GGML_GAUDI_ORDER_FENCE_PROBE
     // h68: the largest arm threshold armed against each producer queue this pass
     std::unordered_map<uint32_t, uint32_t> order_arm_max_sod_;
     // h68: chunk positions — every launch's chunk index per queue, and every
@@ -2798,6 +2800,21 @@ class hlthunk_launcher final : public launcher {
         // consumer's own work.
         if (!order_fence_nowait_ && order_so_write_) {
             cb::builder f;
+            if (order_fence_probe_) {
+                // h68: the decisive test of the transport, not the design. One
+                // fence that is satisfied by construction (dec 0, target 0:
+                // "counter >= 0"). If the pass wedges with only this in it,
+                // packet_fence cannot be used from this submission shape at all
+                // and no encoding work will ever help.
+                f.fence(0, 0, 0, cb::barrier::eng);
+                f.nop();
+                f.align_to(64);
+                if (!batch_push(f.bytes().data(), f.bytes().size(), qid)) {
+                    return false;
+                }
+                fence_arms_++;
+                return true;
+            }
             if (!order_arm_early_) {
                 // VENDOR SHAPE (Synapse CommandBufferPktGenerator::
                 // generateWaitCommand): the monitor's config/payload/arm packets
