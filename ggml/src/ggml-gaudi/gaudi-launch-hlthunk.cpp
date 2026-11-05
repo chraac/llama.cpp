@@ -1659,13 +1659,14 @@ class hlthunk_launcher final : public launcher {
     // h68: the per-pass edge-value cursor (8-bit, the fence target's width) and
     // the per-dcore CB that zeroes every fence counter before the pass runs.
     uint32_t                      order_pass_edge_ = 0;
+    // h68: the largest arm threshold armed against each producer queue this pass
+    std::unordered_map<uint32_t, uint32_t> order_arm_max_sod_;
     // h68: per (op, queue) — that queue's launch count right after this op's
     // partitions were pushed. A consumer must wait for ITS dependency's
     // completion, not for whatever that queue does later in the pass; arming on
     // the live counter made every consumer wait for the producer queue's whole
     // pass and closed cycles (FINDINGS §27.13).
-    std::unordered_map<uint64_t, uint32_t> order_op_end_;
-    static constexpr uint64_t     order_op_key(uint32_t op, uint32_t q) {
+    std::unordered_map<uint64_t, uint32_t> order_op_end_;    static constexpr uint64_t     order_op_key(uint32_t op, uint32_t q) {
         return ((uint64_t) op << 32) | (uint64_t) q;
     }
     uint32_t order_op_end_count(uint32_t op, uint32_t q) const {
@@ -2715,6 +2716,10 @@ class hlthunk_launcher final : public launcher {
             if (i == 0) {
                 dbg_armw = arm_word;
             }
+            {
+                uint32_t & mx = order_arm_max_sod_[pq[i]];
+                mx            = std::max(mx, (uint32_t) (arm_word >> 17));
+            }
         }
         b.nop();
         b.align_to(64);
@@ -3330,6 +3335,18 @@ class hlthunk_launcher final : public launcher {
                 fence_splits_ += pass_seqs.size();
             }
         }
+        if (ok && env_on("GGML_GAUDI_ORDER_FENCE_TRACE")) {
+            // h68: the one question left — can the producer queue REACH every
+            // threshold armed against it? total = launches pushed this pass,
+            // max_sod = the highest completion any consumer waits for.
+            for (const auto & kv : order_arm_max_sod_) {
+                const uint32_t q     = kv.first;
+                const uint32_t total = order_launch_idx_.count(q) ? order_launch_idx_[q] : 0u;
+                const uint32_t armed = kv.second & 0xFFu;
+                fprintf(stderr, "[s26-reach] q%u launches=%u max_sod=0x%x (%u) -> %s\n", q, total,
+                        kv.second, armed, (total >= armed + 1u) ? "reachable" : "UNREACHABLE");
+            }
+        }
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks in %zu CS, %u KiB %s, max CB %u B\n",
                           batch_ops_, batch_chunks_.size(), pass_seqs.size(),
@@ -3508,6 +3525,7 @@ class hlthunk_launcher final : public launcher {
         order_arms_.clear();    // h66: its arm CB slots are free once this pass is submitted
         order_pass_edge_ = 0;   // h68: the 8-bit edge values restart every pass (registers are zeroed)
         order_op_end_.clear();
+        order_arm_max_sod_.clear();
         order_dbg_all_.clear();
         batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
