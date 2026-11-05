@@ -1602,6 +1602,7 @@ class hlthunk_launcher final : public launcher {
     // what the last arm CB programmed, for the in-flight poll
     struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4], edge; };
     order_dbg_arm                     order_dbg_last_ = {};
+    std::vector<order_dbg_arm>        order_dbg_all_;   // h68: this pass's arms, for the poll
     long                              order_poll_ms_  = 0;  // GGML_GAUDI_ORDER_FENCE_POLL
     // S26: 24 monitor ids (6 queues x 4 producers) taken ONCE per dcore from
     // the process-wide pool. A raw base at 1024 never fired (out of range) and
@@ -2729,6 +2730,9 @@ class hlthunk_launcher final : public launcher {
         order_dbg_last_.mon0  = mon0;
         order_dbg_last_.npq   = (uint32_t) std::min<size_t>(pq.size(), 4);
         order_dbg_last_.edge  = edge_val;
+        if (order_dbg_all_.size() < 64) {
+            order_dbg_all_.push_back(order_dbg_last_);
+        }
         for (uint32_t i = 0; i < order_dbg_last_.npq; i++) {
             order_dbg_last_.pq[i] = pq[i];
         }
@@ -3353,6 +3357,30 @@ class hlthunk_launcher final : public launcher {
                             "f0=0x%x f1=0x%x f2=0x%x f3=0x%x%s\n",
                             k, a.cqid, a.mon0, a.edge, armv, sts, sobs, fens[0], fens[1], fens[2],
                             fens[3], ok_all ? "" : " [read failed]");
+                    if (k == 0) {
+                        // every arm of the pass with its producers and registers:
+                        // the one whose f<i> is below its edge is the wait that
+                        // never opened
+                        for (const auto & ad : order_dbg_all_) {
+                            uint32_t fs[4] = { 0, 0, 0, 0 };
+                            for (uint32_t j = 0; j < 4; j++) {
+                                rd(order_fence_addr(ad.cqid, j), &fs[j]);
+                            }
+                            char ps[96] = {0};
+                            for (uint32_t j = 0; j < ad.npq; j++) {
+                                uint32_t v = 0;
+                                rd(0x1000007F00000000ull |
+                                       order_so_off(gaudi2_qid_dcore(ad.pq[j]), ad.pq[j]), &v);
+                                char one[32];
+                                snprintf(one, sizeof(one), " q%u:0x%x", ad.pq[j], v);
+                                strncat(ps, one, sizeof(ps) - strlen(ps) - 1);
+                            }
+                            fprintf(stderr,
+                                    "[s26-arm] cq%u mon%u edge=%u prod%s f0=0x%x f1=0x%x f2=0x%x "
+                                    "f3=0x%x\n", ad.cqid, ad.mon0, ad.edge, ps, fs[0], fs[1], fs[2],
+                                    fs[3]);
+                        }
+                    }
                     usleep((useconds_t) (order_poll_ms_ * 1000));
                 }
             }
@@ -3435,6 +3463,7 @@ class hlthunk_launcher final : public launcher {
         fence_arm_at_.clear();  // item 1: this pass's arm boundaries are consumed
         order_arms_.clear();    // h66: its arm CB slots are free once this pass is submitted
         order_pass_edge_ = 0;   // h68: the 8-bit edge values restart every pass (registers are zeroed)
+        order_dbg_all_.clear();
         batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
