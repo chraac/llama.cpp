@@ -2935,7 +2935,43 @@ int rung_fence_multi() {
         // the descriptor's 32-bit SO offset for this object
         const uint32_t so_off = 0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + sob * 4u;
 
-        // the gate first: it must be stalled when the signal lands
+        // h68 item 1: does a gate retire when it is submitted BEHIND an
+        // `exec_eng_barrier`ed TPC launch on its OWN queue? Every rung so far
+        // has put the gate first on a queue that runs only QMAN packets, or
+        // moved the launch to another queue — while the launcher's gate chunk
+        // always lands behind that queue's launches. `GAUDI_FENCE_MULTI_GATE_AFTER=1`
+        // launches the same kernel on qx first (so.message = 0: no signal, it
+        // must not fire the monitor) and does NOT wait for it, so the gate is
+        // physically queued behind a live engine launch. The producer on qy is
+        // unchanged.
+        const bool gate_after = env_u32("GAUDI_FENCE_MULTI_GATE_AFTER", 0) != 0;
+        uint64_t   seq_warm   = 0;
+        hlthunk_session::cb_buffer warm_cb{};
+        if (gate_after) {
+            tpc::desc dw          = {};
+            dw.tensors[0]         = tpc::make_tensor_1d(v_va, 1, 4);
+            dw.tensors[1]         = tpc::make_tensor_1d(c_va, 1, 4);
+            dw.so.message         = 0;  // no completion write: this launch is only "company"
+            dw.so.addr            = so_off;
+            dw.k.kernel_base_lo   = (uint32_t) (k_va & 0xFFFFFFFFu);
+            dw.k.kernel_base_hi   = (uint32_t) (k_va >> 32);
+            dw.k.tid[0][1]        = 1;
+            dw.k.kernel_config    = tpc::default_kernel_config(0);
+            cb::builder tw;
+            tpc::build_program(tw, dw, k_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true);
+            uint32_t wpay = (uint32_t) tw.bytes().size();
+            if (!s.alloc_cb(warm_cb, wpay)) {
+                printf("[FMULTI FAIL] warm cb\n");
+                hlthunk_close(fd);
+                return 1;
+            }
+            memcpy(warm_cb.host, tw.bytes().data(), wpay);
+            seq_warm = s.submit_group(&warm_cb, &wpay, 1, qx);  // NOT waited
+            printf("[FMULTI tpc] warm launch on the GATE queue qid %u (seq %llu); the gate goes "
+                   "behind it\n", qx, (unsigned long long) seq_warm);
+        }
+
+        // the gate: it must be stalled when the signal lands
         cb::builder wg;
         wg.fence((uint8_t) fence_id, (uint8_t) dec, (uint8_t) target);
         wg.nop();
@@ -2970,6 +3006,12 @@ int rung_fence_multi() {
         uint32_t   st_g = 0xFFFF;
         const bool ok_g = seq_g != 0 && s.wait(seq_g, g_timeout_us, &st_g);
         s.free_cb(gcb);
+        if (gate_after) {
+            uint32_t st_w = 0xFFFF;
+            const bool ok_w = seq_warm != 0 && s.wait(seq_warm, g_timeout_us, &st_w);
+            s.free_cb(warm_cb);
+            printf("[FMULTI tpc] warm launch on the gate queue: %s\n", ok_w ? "RETIRED" : "DID NOT RETIRE");
+        }
         uint32_t sob_now = 0, f_end = 0;
         read_cfg(smsync::sob_addr(dcore, sob), &sob_now);
         read_cfg(faddr, &f_end);
@@ -2980,8 +3022,10 @@ int rung_fence_multi() {
         dis2.nop();
         submit_wait(dis2, qx, nullptr);
         hlthunk_close(fd);
-        printf("[FMULTI TPCPROD %s] an engine's SO write %s a stalled gate\n",
-               (ok_t && ok_g) ? "PASS" : "FAIL", ok_g ? "releases" : "does NOT release");
+        printf("[FMULTI %s %s] %san engine's SO write %s the gate\n",
+               gate_after ? "tpcafter" : "TPCPROD", (ok_t && ok_g) ? "PASS" : "FAIL",
+               gate_after ? "with a TPC launch ahead of the gate on the same queue, " : "",
+               ok_g ? "releases" : "does NOT release");
         return (ok_t && ok_g) ? 0 : 1;
     }
 
