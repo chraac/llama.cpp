@@ -1201,6 +1201,11 @@ class hlthunk_launcher final : public launcher {
                         if (arena_key_bits < 64) {  // forced-collision probe
                             pkey &= (1ull << arena_key_bits) - 1;
                         }
+                        if (order_fence_) {
+                            // h68: where this launch lands in the pass, so the
+                            // flush trace can compare it with the fence chunks
+                            order_launch_chunk_[p.qid].push_back((uint32_t) batch_chunks_.size());
+                        }
                         if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
                             return -1;
                         }
@@ -1661,6 +1666,12 @@ class hlthunk_launcher final : public launcher {
     uint32_t                      order_pass_edge_ = 0;
     // h68: the largest arm threshold armed against each producer queue this pass
     std::unordered_map<uint32_t, uint32_t> order_arm_max_sod_;
+    // h68: chunk positions — every launch's chunk index per queue, and every
+    // fence chunk with what it waits for. A fence whose producer's needed
+    // launch sits at a HIGHER index is a scheduling cycle.
+    std::unordered_map<uint32_t, std::vector<uint32_t>> order_launch_chunk_;
+    struct order_fence_pos { uint32_t chunk, cqid, n, pq[4], target[4]; };
+    std::vector<order_fence_pos> order_fence_pos_;
     // h68: per (op, queue) — that queue's launch count right after this op's
     // partitions were pushed. A consumer must wait for ITS dependency's
     // completion, not for whatever that queue does later in the pass; arming on
@@ -2764,8 +2775,20 @@ class hlthunk_launcher final : public launcher {
             }
             f.nop();
             f.align_to(64);
+            const uint32_t fence_at = (uint32_t) batch_chunks_.size();
             if (!batch_push(f.bytes().data(), f.bytes().size(), qid)) {
                 return false;
+            }
+            {
+                order_fence_pos fp{};
+                fp.chunk = fence_at;
+                fp.cqid  = qid;
+                fp.n     = (uint32_t) std::min<size_t>(pq.size(), 4);
+                for (uint32_t i = 0; i < fp.n; i++) {
+                    fp.pq[i]     = pq[i];
+                    fp.target[i] = i < pq_end.size() ? pq_end[i] : 0u;
+                }
+                order_fence_pos_.push_back(fp);
             }
         }
         if (dcore < 4 && order_reset_qid_[dcore] == UINT32_MAX) {
@@ -3346,6 +3369,26 @@ class hlthunk_launcher final : public launcher {
                 fprintf(stderr, "[s26-reach] q%u launches=%u max_sod=0x%x (%u) -> %s\n", q, total,
                         kv.second, armed, (total >= armed + 1u) ? "reachable" : "UNREACHABLE");
             }
+            // h68: the scheduling question — does each fence chunk sit AFTER the
+            // producer launch it needs? A fence at a lower chunk index than the
+            // launch it waits for is one half of a wait cycle.
+            for (const auto & fp : order_fence_pos_) {
+                for (uint32_t i = 0; i < fp.n; i++) {
+                    const auto it = order_launch_chunk_.find(fp.pq[i]);
+                    if (it == order_launch_chunk_.end() || fp.target[i] == 0 ||
+                        fp.target[i] > it->second.size()) {
+                        fprintf(stderr,
+                                "[s26-order] fence@%u cq%u -> q%u target=%u: NO SUCH LAUNCH (%zu)\n",
+                                fp.chunk, fp.cqid, fp.pq[i], fp.target[i],
+                                it == order_launch_chunk_.end() ? 0 : it->second.size());
+                        continue;
+                    }
+                    const uint32_t need = it->second[fp.target[i] - 1u];
+                    fprintf(stderr, "[s26-order] fence@%u cq%u -> q%u target=%u launch@%u %s\n",
+                            fp.chunk, fp.cqid, fp.pq[i], fp.target[i], need,
+                            need > fp.chunk ? "CYCLE (launch after fence)" : "ok");
+                }
+            }
         }
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks in %zu CS, %u KiB %s, max CB %u B\n",
@@ -3526,6 +3569,8 @@ class hlthunk_launcher final : public launcher {
         order_pass_edge_ = 0;   // h68: the 8-bit edge values restart every pass (registers are zeroed)
         order_op_end_.clear();
         order_arm_max_sod_.clear();
+        order_launch_chunk_.clear();
+        order_fence_pos_.clear();
         order_dbg_all_.clear();
         batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
