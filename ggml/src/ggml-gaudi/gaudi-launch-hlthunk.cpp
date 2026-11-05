@@ -181,9 +181,24 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_BARRIERS"); v != nullptr && v[0] != '\0') {
             order_bar_ = strcmp(v, "0") != 0 ? cb::barrier::eng_msg : cb::barrier::none;
         }
+        // S26 isolation (h66): drop the descriptor's completion SO WRITE and
+        // nothing else. The TPC's LBW write into its dcore's SM is the only
+        // TPC-side memory access this carrier adds, and `tpc_lbw_bresp_err` on
+        // DCORE0_TPC0 is a fault on exactly that path — but it cannot be
+        // isolated by NOWAIT, because NOWAIT keeps the write (it only omits the
+        // packet_fence). With the write off the fences can never open, so this
+        // knob implies NOWAIT; every arm is still emitted, the monitors still
+        // arm, and the pass retires unordered.
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_SO_WRITE"); v != nullptr && v[0] != '\0') {
+            order_so_write_ = strcmp(v, "0") != 0;
+            if (!order_so_write_) {
+                order_fence_nowait_ = true;  // a fence with no producer write only stalls
+            }
+        }
         if (order_fence_) {
-            fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm=spec bar=%d\n", (int) order_fence_,
-                    (int) order_fence_nowait_, (int) order_bar_);
+            fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm=spec bar=%d so_write=%d so_base=%u\n",
+                    (int) order_fence_, (int) order_fence_nowait_, (int) order_bar_,
+                    (int) order_so_write_, order_so_base_);
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != 0) {
             order_poll_ms_ = (long) strtol(v, nullptr, 0);
@@ -1004,7 +1019,7 @@ class hlthunk_launcher final : public launcher {
                 // writes (generation << 8) | its own index, so the arm can wait
                 // for the LAST partition with a `>=` compare; the wrap from
                 // generation 127 back to 1 is handled by the SOB reset (item 0).
-                pd.so.message = order_fence_ ? oseq : 0u;
+                pd.so.message = (order_fence_ && order_so_write_) ? oseq : 0u;
                 // in-kernel ordering tensors. h29 publish-on-behalf binds all
                 // three: dep_idx carries the pass SEQUENCE to publish and word
                 // the previous chunk's completion word (patched per partition
@@ -1125,7 +1140,7 @@ class hlthunk_launcher final : public launcher {
                         memcpy(dst + off, &v, sizeof(v));
                     };
                     put(lay.at(tpc::program_layout::so_addr), p.so_addr);
-                    if (order_fence_) {
+                    if (order_fence_ && order_so_write_) {
                         put(lay.at(tpc::program_layout::so_msg), p.so_msg);
                     }
                     put(lay.at(tpc::program_layout::tid0_base), p.tid_base);
@@ -1579,6 +1594,10 @@ class hlthunk_launcher final : public launcher {
     bool                              order_fence_    = false;  // S26: fence gate instead of the wait chunk
     bool                              order_so_move_  = false;  // S26 §16 probe: move only so.addr
     bool                              order_fence_nowait_ = false;  // S26 probe: arm but do not wait
+    // S26 isolation (h66): the descriptor's completion SO write. The TPC LBW
+    // write into its own dcore's SM is the only TPC-side access the carrier
+    // adds, and it is the one variable `ORDER_FENCE_NOWAIT` cannot remove.
+    bool                              order_so_write_  = true;   // GGML_GAUDI_ORDER_FENCE_SO_WRITE=0
     uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
     // what the last arm CB programmed, for the in-flight poll
     struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4]; };
@@ -1592,6 +1611,7 @@ class hlthunk_launcher final : public launcher {
     uint32_t                          order_mon_base_dcore_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
     uint32_t                          order_so_base_dcore_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
     uint32_t                          order_so_base_  = 32;     // ordering SOB object id base (<256)
+    bool                              order_cfg_logged_[4] = { false, false, false, false };  // h66 one-shot address print
     std::unordered_map<uint32_t, uint32_t> order_launch_idx_;   // per-queue launch index this pass
     uint32_t                          order_mon_base_ = 1024;   // monitor id base (per dcore SM)
     uint64_t                          fence_arms_     = 0;      // arm CBs pushed
@@ -2457,24 +2477,18 @@ class hlthunk_launcher final : public launcher {
     }
     // the ordering SOB's object id. It has to stay under 256 because the arm
     // register's `sid` is EIGHT bits (vendor DeviceInfo::getMonitorArmRegister-
-    // Value packs the raw object id there; s26/FINDINGS §21). The ids come
-    // from the process-wide SO pool, one range of six per dcore, taken once:
-    // the rung's proven case uses pool objects, and a hand-picked base either
-    // collides with the completion DB or lands where the monitor never sees it.
+    // Value packs the raw object id there; s26/FINDINGS §21).
+    //
+    // h66: the base is a CONSTANT (32), overridable by
+    // GGML_GAUDI_ORDER_FENCE_SO_BASE. It used to try `sm_ids::acquire` first,
+    // but that helper had no caller — every fence run to date (including the
+    // h65 fault) used objects 32..37 — so "a pool id collided with the
+    // completion DB" is not the explanation, and an unexercised second source
+    // of truth only made the address look unknowable. The real ids are printed
+    // once per dcore.
     uint32_t order_so_base_of(uint32_t dcore) {
-        if (dcore < 4 && order_so_base_dcore_[dcore] != UINT32_MAX) {
-            return order_so_base_dcore_[dcore];
-        }
-        uint32_t base = order_so_base_;
-        smsync::sm_ids & pool = smsync::sm_ids::instance();
-        if (session_ != nullptr && pool.ensure(session_->fd(), dcore, &session_->hw_ip())) {
-            base = pool.acquire(dcore, 6).sob;
-        }
-        base &= 0xFFu;
-        if (dcore < 4) {
-            order_so_base_dcore_[dcore] = base;
-        }
-        return base;
+        (void) dcore;
+        return order_so_base_ & 0xFFu;
     }
     uint32_t order_so_idx(uint32_t qid, uint32_t dcore) const {
         const uint32_t b = (dcore < 4 && order_so_base_dcore_[dcore] != UINT32_MAX)
@@ -2556,6 +2570,18 @@ class hlthunk_launcher final : public launcher {
                               uint32_t oseq, uint64_t carry) {
         cb::builder b;
         const uint32_t mon0 = order_mon0(dcore) + order_so_slot(qid) * 4u;  // 4 per queue
+        // h66: print the ACTUAL addresses once per dcore. The h65 record could
+        // not say which SOB objects a descriptor wrote, which is why the
+        // address never got ruled in or out.
+        if (dcore < 4 && !order_cfg_logged_[dcore]) {
+            order_cfg_logged_[dcore] = true;
+            fprintf(stderr,
+                    "[s26-so] dcore %u: descriptors write SO objects %u..%u "
+                    "(addr 0x%llx), monitors %u..%u, so_write=%d\n",
+                    dcore, order_so_base_of(dcore), order_so_base_of(dcore) + GAUDI2_TPC_PER_DCORE - 1u,
+                    (unsigned long long) order_so_abs(dcore, order_so_base_of(dcore)), mon0,
+                    mon0 + (uint32_t) pq.size() * 4u - 1u, (int) order_so_write_);
+        }
         for (uint32_t i = 0; i < pq.size(); i++) {
             // A monitor that already fired keeps a status bit, and the launcher
             // re-arms the same 24 ids every pass (the vendor's
@@ -2589,7 +2615,7 @@ class hlthunk_launcher final : public launcher {
             b.msg_long(smsync::mon_addr(dcore, mon0 + i, smsync::mon_reg::arm), arm_word,
                        order_bar_);
         }
-        for (uint32_t i = 0; i < pq.size() && !order_fence_nowait_; i++) {
+        for (uint32_t i = 0; i < pq.size() && !order_fence_nowait_ && order_so_write_; i++) {
             // dec = 1: the wait returns the counter to 0, so the next pass's
             // `>= 1` starts unsatisfied without any explicit reset (a WREG_32 to
             // CP_FENCE0_RDATA measured as a no-op — the register is writable by
