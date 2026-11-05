@@ -176,6 +176,7 @@ class hlthunk_launcher final : public launcher {
         order_fence_nowait_ = env_on("GGML_GAUDI_ORDER_FENCE_NOWAIT");
         order_reset_pass_   = env_on("GGML_GAUDI_ORDER_RESET");
         order_arm_early_    = env_on("GGML_GAUDI_ORDER_ARM_EARLY");
+        order_signal_qman_  = env_on("GGML_GAUDI_ORDER_SIGNAL");
         // item 1 note / item 2 knob: the vendor's fence CB carries
         // REGISTER|MESSAGE on every packet (eng_msg); ours are `none` on the
         // msg_longs and `eng` on the packet_fence. =1 switches the arm CB to
@@ -1036,7 +1037,7 @@ class hlthunk_launcher final : public launcher {
                 // writes (generation << 8) | its own index, so the arm can wait
                 // for the LAST partition with a `>=` compare; the wrap from
                 // generation 127 back to 1 is handled by the SOB reset (item 0).
-                pd.so.message = (order_fence_ && order_so_write_) ? oseq : 0u;
+                pd.so.message = (order_fence_ && order_so_write_ && !order_signal_qman_) ? oseq : 0u;
                 // in-kernel ordering tensors. h29 publish-on-behalf binds all
                 // three: dep_idx carries the pass SEQUENCE to publish and word
                 // the previous chunk's completion word (patched per partition
@@ -1157,7 +1158,7 @@ class hlthunk_launcher final : public launcher {
                         memcpy(dst + off, &v, sizeof(v));
                     };
                     put(lay.at(tpc::program_layout::so_addr), p.so_addr);
-                    if (order_fence_ && order_so_write_) {
+                    if (order_fence_ && order_so_write_ && !order_signal_qman_) {
                         put(lay.at(tpc::program_layout::so_msg), p.so_msg);
                     }
                     put(lay.at(tpc::program_layout::tid0_base), p.tid_base);
@@ -1246,6 +1247,21 @@ class hlthunk_launcher final : public launcher {
                 const uint32_t op_index = (uint32_t) batch_op_recs_.size();
                 for (uint32_t q : cur_qids) {
                     order_op_end_[order_op_key(op_index, q)] = order_launch_idx_[q];
+                }
+                if (order_signal_qman_) {
+                    // One producer signal per (op, queue): a QMAN msg_long that
+                    // writes this op's LAST value into that queue's ordering
+                    // SOB, emitted right after the op's chunks on the same
+                    // queue. This is the vendor's generateSignalCommand path,
+                    // and it replaces the TPC descriptor's completion write —
+                    // the one difference left against Synech (FINDINGS §27.18).
+                    for (uint32_t q : cur_qids) {
+                        const uint32_t n = order_launch_idx_.count(q) ? order_launch_idx_[q] : 0u;
+                        if (n != 0 && !order_push_signal(q, gaudi2_qid_dcore(q),
+                                                         (oseq << 8) | ((n - 1u) & 0xFFu))) {
+                            return -1;
+                        }
+                    }
                 }
             }
             batch_op_recs_.push_back({ built, slot_base, std::move(cur_qids), !batch_pub_tpc_ });
@@ -1673,6 +1689,11 @@ class hlthunk_launcher final : public launcher {
     // false = the vendor's shape (monitors in the gate's own CB); true = arm in
     // a leading CS that is waited for (probes only)
     bool                          order_arm_early_  = false;  // GGML_GAUDI_ORDER_ARM_EARLY
+    // h68: producer signal source. false = the TPC descriptor's completion SO
+    // write; true = a QMAN message packet after the producer's chunks (the
+    // vendor's generateSignalCommand). The last untested difference from
+    // Synapse: FINDINGS §27.18.
+    bool                          order_signal_qman_ = false;  // GGML_GAUDI_ORDER_SIGNAL
     // h68: the largest arm threshold armed against each producer queue this pass
     std::unordered_map<uint32_t, uint32_t> order_arm_max_sod_;
     // h68: chunk positions — every launch's chunk index per queue, and every
@@ -2883,6 +2904,18 @@ class hlthunk_launcher final : public launcher {
                         (uint32_t) ((bytes + 63u) & ~(size_t) 63u),
                         gaudi2_tpc_qid(dcore * GAUDI2_TPC_PER_DCORE) });
         return true;
+    }
+
+    // h68: a QMAN producer signal — one message packet writing `value` into the
+    // queue's ordering SOB, pushed on that queue right after its chunks.
+    bool order_push_signal(uint32_t qid, uint32_t dcore, uint32_t value) {
+        cb::builder b;
+        b.msg_long(order_so_abs(dcore, order_so_slot(qid)),
+                   sm_objs::sob_obj_word((uint16_t) (value & 0x7FFFu), false, false),
+                   cb::barrier::eng);
+        b.nop();
+        b.align_to(64);
+        return batch_push(b.bytes().data(), b.bytes().size(), qid);
     }
 
     // Copy an arm CB into the pass's device-resident arm buffer. One slot per
