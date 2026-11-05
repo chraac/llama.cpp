@@ -1696,6 +1696,7 @@ class hlthunk_launcher final : public launcher {
     // Synapse: FINDINGS §27.18.
     bool                          order_signal_qman_ = false;  // GGML_GAUDI_ORDER_SIGNAL
     bool                          order_fence_probe_ = false;  // GGML_GAUDI_ORDER_FENCE_PROBE
+    uint32_t                      order_arm_seq_ = 0;  // arms this pass (monitor set index)
     // h68: the largest arm threshold armed against each producer queue this pass
     std::unordered_map<uint32_t, uint32_t> order_arm_max_sod_;
     // h68: chunk positions — every launch's chunk index per queue, and every
@@ -2673,12 +2674,13 @@ class hlthunk_launcher final : public launcher {
     //     separate reset CS zeroes the objects first (item 0).
     bool batch_push_arm_fence(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & pq,
                               const std::vector<uint32_t> & pq_end, uint32_t oseq, uint64_t carry) {
-        // h68: one monitor SET per arm, not per queue. Two consumers on one
-        // queue need their own thresholds to coexist (re-arming a shared set
-        // would leave only the last threshold armed, and a consumer would then
-        // wait for the producer's final count, which can deadlock a DAG).
-        // 256 arm slots x 4 monitors = 1024 ids, inside the 2048 window.
-        const uint32_t mon0 = order_mon0(dcore) + (uint32_t) order_arms_.size() * 4u;
+        // h68: one monitor SET per arm, not per queue — and the slot must be
+        // counted independently of order_arms_, which only the leading-CS form
+        // populates. Using order_arms_.size() here gave EVERY arm in the vendor
+        // shape mon361, so each arm overwrote the previous arm's monitor and
+        // only the last fence could ever open (poll dump, FINDINGS §27.20).
+        const uint32_t mon0 = order_mon0(dcore) + order_arm_seq_ * 4u;
+        order_arm_seq_++;
         // h66: print the ACTUAL addresses once per dcore. The h65 record could
         // not say which SOB objects a descriptor wrote, which is why the
         // address never got ruled in or out.
@@ -3648,6 +3650,7 @@ class hlthunk_launcher final : public launcher {
         order_arm_max_sod_.clear();
         order_launch_chunk_.clear();
         order_fence_pos_.clear();
+        order_arm_seq_ = 0;
         order_dbg_all_.clear();
         batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
