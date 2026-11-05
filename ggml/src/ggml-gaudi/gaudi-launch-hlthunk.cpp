@@ -208,6 +208,9 @@ class hlthunk_launcher final : public launcher {
             }
         }
         order_vendor_arm_ = env_on("GGML_GAUDI_ORDER_VENDOR_ARM");
+        if (const char * v = getenv("GGML_GAUDI_ORDER_TARGET"); v != nullptr && v[0] != '\0') {
+            order_target_live_ = strcmp(v, "live") == 0;
+        }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_MAXPROD"); v != nullptr && v[0] != '\0') {
             order_max_prod_ = (uint32_t) strtoul(v, nullptr, 0) & 0x7u;
             if (order_max_prod_ == 0) {
@@ -1682,6 +1685,9 @@ class hlthunk_launcher final : public launcher {
     // range; 1 restricts the carrier to fan-out edges, where the queue-granular
     // "queue q reached launch k" signal cannot overlap into a cycle.
     uint32_t                          order_max_prod_ = 4;   // GGML_GAUDI_ORDER_FENCE_MAXPROD
+    // h68: arm target form. false = the dependency op's end (well-founded);
+    // true = the producer queue's live count at this consumer (A/B, cycles).
+    bool                              order_target_live_ = false;  // GGML_GAUDI_ORDER_TARGET=live
     uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
     // what the last arm CB programmed, for the in-flight poll
     struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4], edge, armw; };
@@ -2840,19 +2846,21 @@ class hlthunk_launcher final : public launcher {
             // vendor runtime helper's packing (((target*2)|mask)<<16 | isEqual<<8
             // | sobj_id) never fired (§24).
             //
-            // h68: the target is the producer queue's launch index **at this
-            // consumer's own build position** — i.e. exactly the launches already
-            // appended before us, never one that comes after. The previous form
-            // used `order_op_end_count(dep, q)`, the producer's count at the END
-            // of the dependency op; when the dependency had partitions placed
-            // after this consumer that named a launch which could not dispatch
-            // (the gated CS is ahead of it), and the gate waited for it forever:
-            // measured `sod=0x502` against `prod 0x500`, static for the whole
-            // poll (FINDINGS §27.27).
+            // h68: the target is the producer queue's launch index at the END
+            // of the dependency op — a launch that provably precedes this
+            // consumer AND this queue's own earlier gates, which is what makes
+            // the wait well-founded. The build-position form (the queue's live
+            // count) names launches that can sit behind the producer queue's
+            // own gate, and pointer-then-goes-forward is exactly the cycle;
+            // measured 0x503 against `prod 0x500` for a whole poll (FINDINGS
+            // §27.28). ORDER_FENCE_TARGET=live restores that form for A/B.
             const auto     it_idx  = order_launch_idx_.find(pq[i]);
-            const uint32_t n_done  = it_idx != order_launch_idx_.end() && it_idx->second != 0
-                                         ? it_idx->second
-                                         : 1u;
+            const uint32_t live    = it_idx != order_launch_idx_.end() ? it_idx->second : 1u;
+            const uint32_t n_done  = order_target_live_
+                                         ? std::max(1u, live)
+                                         : (i < pq_end.size() && pq_end[i] != 0
+                                                ? pq_end[i]
+                                                : std::max(1u, live));
             const uint16_t arm_val = (uint16_t) smsync::fence_so_value(oseq, n_done - 1u);
             const uint32_t arm_word =
                 sm_objs::mon_arm_for_sob(order_so_idx(pq[i], dcore), arm_val, /*equal*/ false);
