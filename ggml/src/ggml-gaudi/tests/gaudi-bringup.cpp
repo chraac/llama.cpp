@@ -2781,7 +2781,12 @@ int rung_fence_multi() {
         return 1;
     }
 
-    const uint32_t qx       = g_qid_override ? g_qid_override : gaudi2_tpc_qid(18);  // dcore3/tpc0
+    // dcore2/tpc0 — the pairing every card-proven fence measurement used
+    // (`sob_monitor_gate --qid 96`, `sob_fence0`). qid 132 (dcore3/tpc0) derives
+    // a fence address inside dcore2's QMAN DCCM here, and a monitor on dcore3's
+    // SM writing that is a cross-dcore access: the card faults it as
+    // DCORE3_TPC0_AXI_ERR_RSP / tpc_hbw_rresp_err / "qman sei intr".
+    const uint32_t qx       = g_qid_override ? g_qid_override : gaudi2_tpc_qid(12);  // dcore2/tpc0
     const uint32_t qy       = qx + 4;
     const uint32_t dcore    = gaudi2_qid_dcore(qx);
     const uint32_t q_stream = qx % GAUDI2_PQ_PER_QMAN;
