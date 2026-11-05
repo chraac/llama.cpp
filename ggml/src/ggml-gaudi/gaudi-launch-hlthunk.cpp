@@ -198,7 +198,7 @@ class hlthunk_launcher final : public launcher {
         if (order_fence_) {
             fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm=spec bar=%d so_write=%d so_base=%u\n",
                     (int) order_fence_, (int) order_fence_nowait_, (int) order_bar_,
-                    (int) order_so_write_, order_so_base_);
+                    (int) order_so_write_, order_so_slot_base);
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != 0) {
             order_poll_ms_ = (long) strtol(v, nullptr, 0);
@@ -206,8 +206,8 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_READ_QID"); v != nullptr && v[0] != 0) {
             order_dbg_qid_ = (uint32_t) strtoul(v, nullptr, 0);
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_SO_BASE"); v != nullptr && v[0] != '\0') {
-            order_so_base_ = (uint32_t) strtoul(v, nullptr, 0) & 0x1FFF;
+        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_SO_SLOT"); v != nullptr && v[0] != '\0') {
+            order_so_slot_base = (uint32_t) strtoul(v, nullptr, 0) & 0x3FFu;
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_MON_BASE"); v != nullptr && v[0] != '\0') {
             order_mon_base_   = (uint32_t) strtoul(v, nullptr, 0) & 0x7FF;
@@ -1609,8 +1609,7 @@ class hlthunk_launcher final : public launcher {
     // have to come from the pool that the rest of the backend draws on.
     bool                              order_mon_forced_ = false;
     uint32_t                          order_mon_base_dcore_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
-    uint32_t                          order_so_base_dcore_[4] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
-    uint32_t                          order_so_base_  = 32;     // ordering SOB object id base (<256)
+    uint32_t                          order_so_slot_base = 384;  // h66: first SO slot the ordering SOBs own
     bool                              order_cfg_logged_[4] = { false, false, false, false };  // h66 one-shot address print
     std::unordered_map<uint32_t, uint32_t> order_launch_idx_;   // per-queue launch index this pass
     uint32_t                          order_mon_base_ = 1024;   // monitor id base (per dcore SM)
@@ -2475,37 +2474,45 @@ class hlthunk_launcher final : public launcher {
         // streams of one queue share it (this path only submits stream 0)
         return (qid / GAUDI2_PQ_PER_QMAN) % GAUDI2_TPC_PER_DCORE;
     }
-    // the ordering SOB's object id. It has to stay under 256 because the arm
-    // register's `sid` is EIGHT bits (vendor DeviceInfo::getMonitorArmRegister-
-    // Value packs the raw object id there; s26/FINDINGS §21).
+    // ---- h66: WHY THE CARRIER FAULTED, AND WHERE ITS SOBs MUST LIVE --------
     //
-    // h66: the base is a CONSTANT (32), overridable by
-    // GGML_GAUDI_ORDER_FENCE_SO_BASE. It used to try `sm_ids::acquire` first,
-    // but that helper had no caller — every fence run to date (including the
-    // h65 fault) used objects 32..37 — so "a pool id collided with the
-    // completion DB" is not the explanation, and an unexercised second source
-    // of truth only made the address look unknowable. The real ids are printed
-    // once per dcore.
-    uint32_t order_so_base_of(uint32_t dcore) {
-        (void) dcore;
-        return order_so_base_ & 0xFFu;
+    // An SOB object's address is `objs_base + id*4` (smsync::sob_addr), and the
+    // driver's `first_available_sync_object` is 437 on this card: every id
+    // BELOW it belongs to the KMD. The carrier put its ordering objects at ids
+    // 32..37 — objects the TPC does not own — so the SM refused the TPC's
+    // completion write and raised `tpc_lbw_bresp_err`
+    // (DCORE0_TPC0_AXI_ERR_RSP, 4/4 across h65 and h66). Isolating it needed
+    // GGML_GAUDI_ORDER_FENCE_SO_WRITE=0: `so.message = 0` is still a WRITE of 0
+    // at `so.addr`, so dropping the value does not drop the faulting access.
+    //
+    // The arm register is NOT the limit: mon_arm_for_sob packs `sob_id >> 3`
+    // into the 8-bit `sid` field (the one-hot-CLEAR `mask` picks the object
+    // inside the group), so any id up to 2047 is addressable — the earlier
+    // "stay under 256" note confused the group index with the object id.
+    //
+    // The six ordering objects therefore come from the LAUNCHER'S OWN SO slot
+    // space (`gaudi_so_addr`: ids 438 + 2*slot, every one >=
+    // first_available_sync_object), taken from a band just past the per-pass
+    // slot budget so the pass counter (0..so_slots_max-1) can never collide.
+    static constexpr uint32_t order_so_slot_count = GAUDI2_TPC_PER_DCORE;
+    uint32_t order_so_obj(uint32_t slot) const {
+        // gaudi_so_addr's byte offset over the 4-byte SOB stride
+        return (0x6D8u + slot * 8u) / 4u;
     }
+    // the ordering SOB object id for the queue that owns slot k of the band;
+    // the id is the same number in every dcore's OBJS block
     uint32_t order_so_idx(uint32_t qid, uint32_t dcore) const {
-        const uint32_t b = (dcore < 4 && order_so_base_dcore_[dcore] != UINT32_MAX)
-                               ? order_so_base_dcore_[dcore]
-                               : order_so_base_;
-        return (b + order_so_slot(qid)) & 0xFFu;
+        (void) dcore;
+        return order_so_obj(order_so_slot_base + order_so_slot(qid));
     }
-    // the 32-bit SO offset the descriptor carries: the dcore's OBJS block base
-    // plus the object's byte offset
+    // the 32-bit SO offset the descriptor carries (identical to gaudi_so_addr,
+    // which is the card-proven form the rest of the launcher submits)
     uint32_t order_so_off(uint32_t dcore, uint32_t qid) const {
-        return 0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + order_so_idx(qid, dcore) * 4u;
+        return gaudi_so_addr(dcore, order_so_slot_base + order_so_slot(qid));
     }
-    // the absolute SM address of ordering object `obj` on `dcore` (the
-    // descriptor's 32-bit offset | the OBJS window, as the rung reads it)
-    static uint64_t order_so_abs(uint32_t dcore, uint32_t obj) {
-        return 0x1000007F00000000ull |
-               (uint64_t) (0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + (obj & 0xFFu) * 4u);
+    // the absolute SM address of ordering slot k on `dcore`
+    uint64_t order_so_abs(uint32_t dcore, uint32_t k) const {
+        return 0x1000007F00000000ull | gaudi_so_addr(dcore, order_so_slot_base + k);
     }
     // item 0: every producer queue's launch index must still fit the 8-bit
     // field. Evaluated in the arm predicate (an arm that cannot be encoded
@@ -2577,9 +2584,11 @@ class hlthunk_launcher final : public launcher {
             order_cfg_logged_[dcore] = true;
             fprintf(stderr,
                     "[s26-so] dcore %u: descriptors write SO objects %u..%u "
-                    "(addr 0x%llx), monitors %u..%u, so_write=%d\n",
-                    dcore, order_so_base_of(dcore), order_so_base_of(dcore) + GAUDI2_TPC_PER_DCORE - 1u,
-                    (unsigned long long) order_so_abs(dcore, order_so_base_of(dcore)), mon0,
+                    "(slots %u..%u, addr 0x%llx), monitors %u..%u, so_write=%d\n",
+                    dcore, order_so_idx(qid, dcore),
+                    order_so_obj(order_so_slot_base + order_so_slot_count - 1u), order_so_slot_base,
+                    order_so_slot_base + order_so_slot_count - 1u,
+                    (unsigned long long) order_so_abs(dcore, 0), mon0,
                     mon0 + (uint32_t) pq.size() * 4u - 1u, (int) order_so_write_);
         }
         for (uint32_t i = 0; i < pq.size(); i++) {
@@ -2815,11 +2824,9 @@ class hlthunk_launcher final : public launcher {
             if (qid == UINT32_MAX) {
                 continue;
             }
-            const uint32_t base =
-                order_so_base_dcore_[d] != UINT32_MAX ? order_so_base_dcore_[d] : order_so_base_;
             cb::builder b;
-            for (uint32_t slot = 0; slot < GAUDI2_TPC_PER_DCORE; slot++) {
-                const uint64_t abs = order_so_abs(d, (base + slot) & 0xFFu);
+            for (uint32_t slot = 0; slot < order_so_slot_count; slot++) {
+                const uint64_t abs = order_so_abs(d, slot);
                 b.msg_long(abs, sm_objs::SOB_LONG_RESET, cb::barrier::none);
                 b.msg_long(abs, 0, cb::barrier::none);
             }
