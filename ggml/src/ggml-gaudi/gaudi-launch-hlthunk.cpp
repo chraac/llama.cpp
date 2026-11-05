@@ -2815,6 +2815,12 @@ class hlthunk_launcher final : public launcher {
                         order_bar_ != cb::barrier::none ? order_bar_ : cb::barrier::eng);
             }
             f.nop();
+            // h68: the vendor's wait CB is [wait][signal] — a real packet behind
+            // the gate, never a NOP ("we can't submit just the setup without
+            // execution"). Ours ends on the gate; append a harmless message
+            // packet with REGISTER|MESSAGE behind it.
+            f.msg_long(order_so_abs(dcore, order_so_reset_slot),
+                       sm_objs::sob_obj_word(1, false, false), cb::barrier::eng_msg);
             f.align_to(64);
             const uint32_t fence_at = (uint32_t) batch_chunks_.size();
             if (!batch_push(f.bytes().data(), f.bytes().size(), qid)) {
