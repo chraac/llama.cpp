@@ -2818,14 +2818,21 @@ class hlthunk_launcher final : public launcher {
             // arm word is the vendored SPEC form (sid:8@0 | mask:8@8 | sop:1@16
             // | sod:15@17, mon_arm_for_sob packs the SOB's group and mask). The
             // vendor runtime helper's packing (((target*2)|mask)<<16 | isEqual<<8
-            // | sobj_id) never fired (§24). The target is the producer queue's
-            // launch index AS OF THIS CONSUMER, which is final for it: every
-            // producer partition of the dependency is already in the chunk list
-            // (graph order), and later launches only push the value higher.
+            // | sobj_id) never fired (§24).
+            //
+            // h68: the target is the producer queue's launch index **at this
+            // consumer's own build position** — i.e. exactly the launches already
+            // appended before us, never one that comes after. The previous form
+            // used `order_op_end_count(dep, q)`, the producer's count at the END
+            // of the dependency op; when the dependency had partitions placed
+            // after this consumer that named a launch which could not dispatch
+            // (the gated CS is ahead of it), and the gate waited for it forever:
+            // measured `sod=0x502` against `prod 0x500`, static for the whole
+            // poll (FINDINGS §27.27).
             const auto     it_idx  = order_launch_idx_.find(pq[i]);
-            const uint32_t n_done  = i < pq_end.size() && pq_end[i] != 0
-                                         ? pq_end[i]
-                                         : (it_idx != order_launch_idx_.end() ? it_idx->second : 1u);
+            const uint32_t n_done  = it_idx != order_launch_idx_.end() && it_idx->second != 0
+                                         ? it_idx->second
+                                         : 1u;
             const uint16_t arm_val = (uint16_t) smsync::fence_so_value(oseq, n_done - 1u);
             const uint32_t arm_word =
                 sm_objs::mon_arm_for_sob(order_so_idx(pq[i], dcore), arm_val, /*equal*/ false);
@@ -3489,7 +3496,13 @@ class hlthunk_launcher final : public launcher {
                         break;
                     }
                 }
-                if ((order_reset_pass_ || order_sig_) && used && !order_push_reset(d, arm_cs)) {
+                // h68: the reset used to run only on the V2 path
+                // (`order_sig_`). The monitor path needs it just as much: a gate
+                // whose arm missed leaves a `1` standing in the fence register,
+                // and a LATER pass's gate retires on it (silent unordered
+                // execution); it also makes every fence readback unreadable as
+                // evidence (FINDINGS §27.27).
+                if (used && !order_push_reset(d, arm_cs)) {
                     ok = false;
                 }
             }
