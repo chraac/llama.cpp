@@ -21,10 +21,18 @@
 //     assumption would show up here);
 //   * 1x1, the degenerate tile.
 //
-// NOT yet buildable: the glue enum/array/CMake rows are the registration lane's
-// append (`GGML_GAUDI2_KERNEL_SHUFFLE_TRANSPOSE_F32`, the last enum entry and the
-// per-kernel access-pattern block in glue/entry_points.cpp). This test is
-// authored now and wired with that grant.
+// h62 item 0 adds the delta tower's TWO-LAUNCH pipeline at the real shapes:
+// the transpose materializes the dense {n_tok, conv_dim} buffer that the
+// shipped dim-0 CONCAT then reads (the dispatch's exact sequence). conv_dim =
+// 2*ssm_d_state*ssm_n_group + ssm_d_inner = 2*128*16 + 6144 = 10240, and
+// n_embd = 5120 is the model's second dim-0 size; ssm_d_conv = 4 leaves 3
+// state rows. The decode shape has source dim0 = 1 (the degenerate tile
+// direction) and must not be dropped.
+//
+// Registration landed with h57 (`GGML_GAUDI2_KERNEL_SHUFFLE_TRANSPOSE_F32`,
+// the glue row in glue/entry_points.cpp and the three CMake lists); the delta
+// cases below only consume it. They also instantiate
+// `GGML_GAUDI2_KERNEL_CONCAT_F32`, which has been registered since h54.
 
 #include <cstdint>
 #include <cstring>
@@ -33,6 +41,7 @@
 #include "sim_test.hpp"
 
 using namespace ggml::gaudi;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CONCAT_F32;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SHUFFLE_TRANSPOSE_F32;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
@@ -102,6 +111,101 @@ void run_case(uint64_t rows, uint64_t cols, uint64_t off) {
     }
 }
 
+// h62 item 0: the delta tower's two-launch pipeline at the real shapes.
+//   launch 1  shuffle transpose qkv {conv_dim, n_tok} -> dense {n_tok, conv_dim}
+//   launch 2  the shipped dim0 CONCAT: conv_states {conv_dim, 3} ++ dense
+//             -> {conv_dim, 3 + n_tok}
+// which is exactly the dispatch's sequence. Two SimHarness instances share the
+// host vectors (the padded destination carriers). Both destinations carry a
+// sentinel past their declared extent so a padded-lane store is caught.
+void run_delta_concat_case(uint64_t conv_dim, uint64_t n_tok) {
+    const uint64_t nd       = 3 + n_tok;  // ssm_d_conv - 1 state rows + tokens
+    const uint64_t n_tr     = conv_dim * n_tok;
+    const uint64_t n_out    = nd * conv_dim;
+    const float    sentinel = -777.0f;
+
+    // dense sources, owning their storage
+    SimTensor qkv({conv_dim, n_tok}, tpc_lib_api::DATA_F32);      // qkv_mixed as produced
+    SimTensor states({3, conv_dim}, tpc_lib_api::DATA_F32);       // conv_states
+
+    uint32_t seed = 0x44454C54u;  // "DELT"
+    for (uint64_t i = 0; i < n_tr; i++) {
+        qkv.f32()[i] = 8.0f * simtest::lcg_f32(seed);
+    }
+    for (uint64_t i = 0; i < 3 * conv_dim; i++) {
+        states.f32()[i] = 8.0f * simtest::lcg_f32(seed);
+    }
+
+    // destinations: 64 elements of slack past the declared extent
+    std::vector<float> dbuf(n_tr + 64, sentinel);
+    std::vector<float> obuf(n_out + 64, sentinel);
+
+    // geometry carriers only: the storage is the padded vectors above
+    SimTensor dense_geom({n_tok, conv_dim}, tpc_lib_api::DATA_F32);
+    SimTensor out_geom({nd, conv_dim}, tpc_lib_api::DATA_F32);
+
+    // ---- launch 1: transpose into the dense {n_tok, conv_dim} buffer ----
+    {
+        SimHarness h;
+        h.in_defs.inputTensorNr = 1;
+        h.load_tensor(&h.in_defs.inputTensors[0], qkv);
+        h.in_defs.outputTensorNr = 1;
+        h.load_tensor(&h.in_defs.outputTensors[0], dense_geom);
+        ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_SHUFFLE_TRANSPOSE_F32), tpc_lib_api::GLUE_SUCCESS);
+
+        tpc_tests::TensorDesc2 sd = qkv.descriptor();
+        tpc_tests::TensorDesc2 dd = dense_geom.descriptor();
+        dd.baseAddrUnion.baseAddr = (uint64_t) dbuf.data();
+        std::vector<tpc_tests::TensorDesc2> descs = { sd, dd };
+        h.run(descs);
+    }
+
+    // the dense buffer is exactly dense[t][c] = qkv[c][t]
+    for (uint64_t c = 0; c < conv_dim; c++) {
+        for (uint64_t t = 0; t < n_tok; t++) {
+            ASSERT_EQ(f32_bits(dbuf[c * n_tok + t]), f32_bits(qkv.f32()[t * conv_dim + c]))
+                << "transpose: qkv(t=" << t << ", c=" << c << ")";
+        }
+    }
+    for (uint64_t i = n_tr; i < n_tr + 64; i++) {
+        ASSERT_EQ(f32_bits(dbuf[i]), f32_bits(sentinel)) << "transpose slack elem " << i;
+    }
+
+    // ---- launch 2: the shipped dim0 CONCAT reads the dense buffer ----
+    {
+        SimHarness h;
+        h.in_defs.inputTensorNr = 2;
+        h.load_tensor(&h.in_defs.inputTensors[0], states);
+        h.load_tensor(&h.in_defs.inputTensors[1], dense_geom);
+        h.in_defs.outputTensorNr = 1;
+        h.load_tensor(&h.in_defs.outputTensors[0], out_geom);
+        ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_CONCAT_F32), tpc_lib_api::GLUE_SUCCESS);
+
+        tpc_tests::TensorDesc2 ad = states.descriptor();
+        tpc_tests::TensorDesc2 bd = dense_geom.descriptor();
+        bd.baseAddrUnion.baseAddr = (uint64_t) dbuf.data();
+        tpc_tests::TensorDesc2 od = out_geom.descriptor();
+        od.baseAddrUnion.baseAddr = (uint64_t) obuf.data();
+        std::vector<tpc_tests::TensorDesc2> descs = { ad, bd, od };
+        h.run(descs);
+    }
+
+    // CPU conv_input: the 3 state rows, then the transposed tokens, along dim0
+    for (uint64_t c = 0; c < conv_dim; c++) {
+        for (uint64_t r = 0; r < 3; r++) {
+            ASSERT_EQ(f32_bits(obuf[r + c * nd]), f32_bits(states.f32()[r + c * 3]))
+                << "concat: state row r=" << r << " c=" << c;
+        }
+        for (uint64_t t = 0; t < n_tok; t++) {
+            ASSERT_EQ(f32_bits(obuf[(3 + t) + c * nd]), f32_bits(qkv.f32()[c + t * conv_dim]))
+                << "concat: token t=" << t << " c=" << c;
+        }
+    }
+    for (uint64_t i = n_out; i < n_out + 64; i++) {
+        ASSERT_EQ(f32_bits(obuf[i]), f32_bits(sentinel)) << "concat slack elem " << i;
+    }
+}
+
 }  // namespace
 
 TEST(ShuffleTransposeF32Gaudi2, Full16x16) { run_case(16, 16, 0); }
@@ -110,3 +214,10 @@ TEST(ShuffleTransposeF32Gaudi2, Partial40x24) { run_case(40, 24, 0); }
 // non-zero base offset in both buffers, on the partial shape
 TEST(ShuffleTransposeF32Gaudi2, Offset40x24) { run_case(40, 24, 64); }
 TEST(ShuffleTransposeF32Gaudi2, Degenerate1x1) { run_case(1, 1, 0); }
+
+// h62 item 0: transpose -> dense -> the shipped CONCAT, at the delta tower's
+// shapes. 10240 = 2*128*16 + 6144 (640 x 16), 5120 = n_embd (320 x 16).
+TEST(ShuffleTransposeF32Gaudi2, DeltaTowerConcatNTok1) { run_delta_concat_case(10240, 1); }
+TEST(ShuffleTransposeF32Gaudi2, DeltaTowerConcatNTok32) { run_delta_concat_case(10240, 32); }
+TEST(ShuffleTransposeF32Gaudi2, DeltaTowerConcatHidden1) { run_delta_concat_case(5120, 1); }
+TEST(ShuffleTransposeF32Gaudi2, DeltaTowerConcatHidden32) { run_delta_concat_case(5120, 32); }

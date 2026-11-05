@@ -3744,9 +3744,19 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // non-unit dim0 stride (gaudi-ops.cpp:50-52,
                 // kernels/gemv_lanes_gaudi2.c:11-15), so the delta tower's
                 // transposed qkv (dim0 stride = the whole 10 240-wide row at
-                // prefill) is not claimable and stays on the CPU. Dims 1..4
-                // keep explicit element strides so a padded row stride (the
-                // conv-state view) still copies correctly.
+                // prefill) is not readable directly. Dims 1..4 keep explicit
+                // element strides so a padded row stride (the conv-state view)
+                // still copies correctly.
+                //
+                // h62: when src1 is that transposed VIEW (2-D, dim1 stride =
+                // one element, dim0 stride = one whole source row) the claim
+                // admits it, and this block MATERIALIZES it first: the
+                // shuffle-transpose kernel writes the dense {ne[0], ne[1]}
+                // buffer and the concat reads that buffer like any dense src1.
+                // One extra launch per concat, into a 1 MiB-rounded scratch
+                // slot — the driver rounds every allocation to a 768 MiB page,
+                // so the tower's four raw sizes must collapse to one bucket
+                // (the split-K precedent).
                 const ggml_tensor * a = dst->src[0];
                 const ggml_tensor * b = dst->src[1];
                 if (a == nullptr || b == nullptr || l.device_fd() < 0) {
@@ -3769,13 +3779,64 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     return view;
                 };
 
+                ggml::gaudi::gaudi_tensor_view b_view = strided(b);
+                // must match the claim's predicate exactly (ggml-gaudi.cpp)
+                const bool b_transposed = b->nb[0] != 4 && b->nb[1] == 4 && b->nb[0] == 4 * b->ne[1] &&
+                                          b->ne[2] == 1 && b->ne[3] == 1;
+                if (b_transposed && l.real_device()) {
+                    // The permuted view's source is the dense {channels, n_tok}
+                    // tensor the transpose reads. n_tok == 1 (decode) must
+                    // still declare dim1: a trimmed rank-1 descriptor makes the
+                    // kernel's get_dim_size(., 1) return 0 and the whole grid
+                    // is skipped (the GEMV {K,1} trap below).
+                    //
+                    // double-buffered like the wide-activation cast above: S18
+                    // overlaps passes, and the launcher's WAR tracking is
+                    // per-pass (batch_writers_ is cleared per pass), so
+                    // transpose_{i+1} has no WAR edge against concat_i still
+                    // reading the slot. Rotate a half per call.
+                    const uint64_t bytes     = (uint64_t) b->ne[0] * b->ne[1] * 4;
+                    const uint64_t alloc     = (bytes + 0xFFFFF) & ~(uint64_t) 0xFFFFF;
+                    static std::atomic<uint32_t> concat_rot{0};
+                    const uint64_t dense_base = l.scratch((size_t) (2 * alloc));
+                    const bool     use_hi =
+                        (concat_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+                    const uint64_t dense_va = dense_base == 0 ? 0 : dense_base + (use_hi ? alloc : 0);
+                    if (dense_va == 0) {
+                        // No CPU fallback exists here: the op was already
+                        // placed on this backend, so a false return fails the
+                        // graph (ggml-gaudi.cpp graph_compute). Room for a few
+                        // MiB of scratch is the contract this claim assumes.
+                        GGML_LOG_ERROR("ggml-gaudi: concat: %llu B transpose scratch unavailable\n",
+                                       (unsigned long long) alloc);
+                        return false;
+                    }
+                    ggml::gaudi::gaudi_launch_desc t = {};
+                    t.kernel_name    = "ggml_shuffle_transpose_f32";
+                    t.index_space[0] = 1;  // the kernel walks its own tile grid
+                    t.tensors[0].device_addr  = gaudi_tensor_addr(b->src[0], fd);
+                    t.tensors[0].element_size = es;
+                    t.tensors[0].dims[0]      = (uint32_t) b->ne[1];  // channels
+                    t.tensors[0].dims[1]      = (uint32_t) b->ne[0];  // tokens, declared even at 1
+                    t.tensors[1]     = { dense_va,
+                                         { (uint32_t) b->ne[0], (uint32_t) b->ne[1], 0, 0, 0 }, es, {} };
+                    t.n_inputs       = 1;
+                    t.n_outputs      = 1;
+                    if (l.launch(t) != 0) {
+                        GGML_LOG_ERROR("ggml-gaudi: concat: transpose launch failed\n");
+                        return false;
+                    }
+                    b_view = { dense_va,
+                               { (uint32_t) b->ne[0], (uint32_t) b->ne[1], 0, 0, 0 }, es, {} };
+                }
+
                 ggml::gaudi::gaudi_launch_desc d = {};
                 d.kernel_name    = "ggml_concat_f32";
                 d.index_space[0] = (uint32_t) dst->ne[1];
                 d.index_space[1] = (uint32_t) dst->ne[2];
                 d.index_space[2] = (uint32_t) dst->ne[3];
                 d.tensors[0]     = strided(a);
-                d.tensors[1]     = strided(b);
+                d.tensors[1]     = b_view;
                 d.tensors[2]     = gaudi_tensor_view(dst, fd);
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
