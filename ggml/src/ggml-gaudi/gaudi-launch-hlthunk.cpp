@@ -2832,8 +2832,12 @@ class hlthunk_launcher final : public launcher {
                 // vendor form: GenFence::generatePacket(target=1, dec=1, id).
                 // The retirements consume the monitor's write, so nothing has to
                 // be zeroed between passes and no value has to fit 8 bits.
-                f.fence((uint8_t) i, 1, 1,
-                        order_bar_ != cb::barrier::none ? order_bar_ : cb::barrier::eng);
+                // h68: NO barrier by default. The launcher used to force an
+                // engine barrier here while the card-proven rung
+                // (`fence_multi`, qid 24 and qid 132) submits the fence with
+                // none — and an engine barrier on the gate is a plausible reason
+                // the QMAN never evaluates it.
+                f.fence((uint8_t) i, 1, 1, order_bar_);
             }
             f.nop();
             // h68: the vendor's wait CB is [wait][signal] — a real packet behind
