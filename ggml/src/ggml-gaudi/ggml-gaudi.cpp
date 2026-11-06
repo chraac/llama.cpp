@@ -1712,16 +1712,30 @@ struct ggml_backend_gaudi_device_impl {
             return false;
         }
         const bool bc = b->ne[0] == a->ne[0] && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
-        if (!bc) {
+        // h70: a broadcast operand is strictly smaller than the result. At
+        // ne[1] == 1 a same-shape residual ADD ({5120,1,1,1} + {5120,1,1,1},
+        // 5120 = 80 * 64) also satisfied `bc`, which is why the decode graph
+        // kept 128 of them on the CPU.
+        const bool strict_bcast = bc && ggml_nelements(b) < ggml_nelements(a);
+        if (strict_bcast) {
+            if (!gaudi_gdn_block_enabled()) {
+                return false; // the delta tower's true rank-1 broadcast
+            }
+        } else {
             if (ggml_nelements(op) != ggml_nelements(b)) {
+                return false; // neither broadcast nor same-shape
+            }
+            // h70: the dense add_f32 dispatch stores whole 64-lane groups
+            // (index_space[0] = (nelements + 63) / 64), so an odd-sized
+            // same-shape ADD would write past its output: the 48-element
+            // alpha + ssm_dt.bias form stays on the CPU.
+            if (ggml_nelements(op) % 64 != 0) {
                 return false;
             }
-        } else if (!gaudi_gdn_block_enabled()) {
-            return false;
         }
 
         return ggml_is_contiguous(op) && ggml_is_contiguous(a) &&
-               (bc || ggml_is_contiguous(b));
+               (strict_bcast || ggml_is_contiguous(b));
     }
 
     static const ggml_backend_device_i iface;
