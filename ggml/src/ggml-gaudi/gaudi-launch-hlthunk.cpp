@@ -211,7 +211,14 @@ class hlthunk_launcher final : public launcher {
             }
         }
         order_vendor_arm_ = env_on("GGML_GAUDI_ORDER_VENDOR_ARM");
-        order_drv_wait_   = env_on("GGML_GAUDI_ORDER_DRVWAIT");
+        if (const char * v = getenv("GGML_GAUDI_ORDER_DRVWAIT"); v != nullptr && v[0] != '\0') {
+            // "cross" puts the driver wait only where the spin is ALREADY the
+            // fallback (a producer on another dcore, which a monitor cannot
+            // see). There the driver cost replaces an existing one instead of
+            // adding to a fast path — the only shape the A/B left open.
+            order_drv_cross_only_ = strcmp(v, "cross") == 0;
+            order_drv_wait_       = strcmp(v, "0") != 0;
+        }
         if (const char * v = getenv("GGML_GAUDI_ORDER_TARGET"); v != nullptr && v[0] != '\0') {
             order_target_live_ = strcmp(v, "live") == 0;
         }
@@ -1059,7 +1066,8 @@ class hlthunk_launcher final : public launcher {
                                         "gate; using the spin\n", qid);
                             }
                         }
-                        if (order_drv_wait_ && !widx.empty()) {
+                        if (order_drv_wait_ && !widx.empty() &&
+                            (!order_drv_cross_only_ || cross)) {
                             // h73: the DRIVER carrier. A wait is its own command
                             // submission, so no chunk is pushed: the pass is cut
                             // here and the submit path emits
@@ -1751,6 +1759,7 @@ class hlthunk_launcher final : public launcher {
     };
     std::vector<order_drv_wait>       order_drv_waits_;
     bool                              order_drv_wait_ = false;
+    bool                              order_drv_cross_only_ = false;  // DRVWAIT=cross
     uint64_t                          drv_wait_points_ = 0;
     uint64_t                          drv_waits_       = 0;
     uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
