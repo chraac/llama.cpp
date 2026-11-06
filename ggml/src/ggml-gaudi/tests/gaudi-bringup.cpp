@@ -70,6 +70,7 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -6836,6 +6837,516 @@ int rung_stream_probe() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// h86 / T20 — read the hardware's own performance interface (BMON / SPMU).
+//
+// Both are coresight components behind the *same* debug ioctl as SET_MODE /
+// SCHED_SUBMIT_BUF / READBLOCK, and the shim's hlthunk_debug is a plain
+// pass-through (gaudi-hlthunk-shim.cpp), so this probe needed header constants
+// and a caller, not a shim change. What the card's own driver does with each
+// op was read off the DKMS source the deb ships (habanalabs-dkms 1.24.1-482:
+// gaudi2/gaudi2_coresight.c + common/habanalabs_ioctl.c) — the parts that decide
+// whether a measurement is even possible:
+//
+//   * both ops are EPERM unless the device is in debug mode
+//     (hl_debug_op_requires_debug -> hdev->in_debug), so SET_MODE {enable=1}
+//     must come first, exactly as gaudi_cfg_read does;
+//   * `enable` selects the phase: 1 = configure from the input struct,
+//     0 = stop/read;
+//   * BMON's handler (gaudi2_config_bmon) never touches params->output.
+//     enable=1 programs start/mask (regions 0-1), start/end (regions 2-3),
+//     bw_win, win_capture, id and control, then starts the monitor; enable=0
+//     clears it. The counters leave the chip only through the coresight trace
+//     sink (ETF/ETR + HL_DEBUG_OP_FETCH_TRACE), which is out of scope here. So
+//     rc=0 proves the window was accepted, not a byte count — the rung says
+//     that instead of printing a zero it cannot interpret;
+//   * SPMU's enable=0 branch really does copy counters back: output_size/8 u64
+//     words = [event counters...][PMOVSSET overflow][64-bit cycle count], with
+//     events_num = N-2 <= 6 (SPMU_MAX_COUNTERS). That one is a measurement.
+//
+// The reg_idx that selects the component instance comes from the driver's own
+// table (include/gaudi2/gaudi2_coresight.h @ 1.24.1-482). dcore0 exposes 7
+// TPCs and dcore1-3 expose 6 each, so the per-dcore bases are not uniform:
+//   BMON: DCORE0_TPC0_EML_0 = 0, DCORE1 = 28, DCORE2 = 52, DCORE3 = 76
+//         (+ 4*tpc + bmon, bmon 0..3; the NIC DBG bmons start at 313)
+//   SPMU: DCORE0_TPC0_EML   = 0, DCORE1 =  7, DCORE2 = 13, DCORE3 = 19
+//         (+ tpc); HBM0_MC0_CS = 101, one per memory controller (HBM0..5,
+//         MC0/1) — the only blocks that see HBM traffic rather than one EML.
+//
+// One window / one event set per invocation; every knob is an env var so an arm
+// is a command line, never a source change.
+// ---------------------------------------------------------------------------
+
+static uint32_t bmon_reg_for_dcore(uint32_t dcore) {
+    static const uint32_t base[4] = { 0, 28, 52, 76 };
+    return base[dcore & 3u];
+}
+
+static uint32_t spmu_reg_for_dcore(uint32_t dcore) {
+    static const uint32_t base[4] = { 0, 7, 13, 19 };
+    return base[dcore & 3u];
+}
+
+static uint64_t counters_env_u64(const char * name, uint64_t def) {
+    if (const char * v = getenv(name); v != nullptr && v[0] != '\0') {
+        return strtoull(v, nullptr, 0);
+    }
+    return def;
+}
+
+// named outcome of a failed debug ioctl: hlthunk_debug is a straight
+// DRM_IOCTL_HL_DEBUG pass-through, so errno is the driver's
+static const char * counters_errno_name(int e) {
+    switch (e) {
+        case 0:     return "ok";
+        case EPERM: return "EPERM: not in debug mode, or the driver refused the op";
+        case EINVAL: return "EINVAL: op/reg_idx not implemented on this device+driver";
+        case ENOTTY: return "ENOTTY: ioctl not routed to the debug handler";
+        case EBUSY: return "EBUSY: device not operational, or a debug session is busy";
+        case EFAULT: return "EFAULT: input/output buffer not readable";
+#ifdef EOPNOTSUPP
+        case EOPNOTSUPP: return "EOPNOTSUPP: not supported on this device+driver";
+#endif
+        default:    return "unexpected errno";
+    }
+}
+
+// BMON and SPMU share one stimulus: the shipped stream_load over a known plane,
+// staged and launched exactly as rung_stream_probe does, so the counters and
+// the wall-time byte rate come out of the same invocation.
+struct counters_fixture {
+    int               fd         = -1;
+    launcher *        l          = nullptr;
+    std::string       kname      = "ggml_stream_load";
+    gaudi_launch_desc d          = {};
+    uint64_t          plane_bytes = 0;
+    uint64_t          window_va  = 0;  // the staged weight plane (the BMON window)
+    uint64_t          output_va  = 0;
+    uint32_t          mask       = 0;
+    uint32_t          parts      = 0;
+    uint32_t          dcore      = 0;
+    uint32_t          warm       = 0;
+};
+
+static void counters_fixture_close(counters_fixture & f) {
+    delete f.l;
+    f.l = nullptr;
+    if (f.fd >= 0) {
+        hlthunk_close(f.fd);
+        f.fd = -1;
+    }
+}
+
+static bool counters_fixture_open(counters_fixture & f, const char * tag) {
+    const uint32_t k = gemv_env_u32("GAUDI_STREAM_K", 14336);
+    const uint32_t n = gemv_env_u32("GAUDI_STREAM_N", 4096);
+    f.warm           = gemv_env_u32("GAUDI_STREAM_WARMUP", 3);
+    if (k == 0 || n == 0 || k % 64 != 0) {
+        printf("[%s FAIL] bad shape K=%u (%%64) N=%u\n", tag, k, n);
+        return false;
+    }
+
+    // the launcher reads the mask at construction; parts is pinned so the
+    // per-phase policy (decode -> 12) cannot cap the arm
+    const char * mask_env = getenv("GAUDI_STREAM_DCORE_MASK");
+    if (mask_env != nullptr && mask_env[0] != '\0') {
+        setenv("GGML_GAUDI_TPC_DCORE_MASK", mask_env, 1);
+    }
+    f.mask = mask_env != nullptr && mask_env[0] != '\0'
+                 ? (uint32_t) strtoul(mask_env, nullptr, 0) & 0xFu
+                 : 0xFu;
+    uint32_t tpc_count = 0;
+    for (uint32_t b = 0; b < 4; b++) {
+        tpc_count += ((f.mask >> b) & 1u) * 6u;
+    }
+    f.parts = gemv_env_u32("GAUDI_STREAM_PARTS", tpc_count);
+    char parts_env[16];
+    snprintf(parts_env, sizeof(parts_env), "%u", f.parts);
+    setenv("GGML_GAUDI_TPC_PARTS", parts_env, 1);
+    for (uint32_t b = 0; b < 4; b++) {
+        if ((f.mask >> b) & 1u) {
+            f.dcore = b;
+            break;
+        }
+    }
+
+    f.fd = open_device_retry();
+    if (f.fd < 0) {
+        printf("[%s FAIL] open\n", tag);
+        return false;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path the rungs use
+    setenv("GGML_GAUDI_BATCH", "0", 1);   // rungs measure single launches
+
+    hlthunk_session & s = gaudi_session_for_fd(f.fd);
+    if (!s.ok()) {
+        printf("[%s FAIL] session attach\n", tag);
+        counters_fixture_close(f);
+        return false;
+    }
+
+    f.plane_bytes = (uint64_t) k * n * 4;
+    const uint64_t ha = hlthunk_device_memory_alloc(f.fd, f.plane_bytes, 0, true, false);
+    f.window_va       = ha != 0 ? hlthunk_device_memory_map(f.fd, ha, 0) : 0;
+    const uint64_t ho = hlthunk_device_memory_alloc(f.fd, f.plane_bytes, 0, true, false);
+    f.output_va       = ho != 0 ? hlthunk_device_memory_map(f.fd, ho, 0) : 0;
+    if (f.window_va == 0 || f.output_va == 0) {
+        printf("[%s FAIL] DRAM alloc\n", tag);
+        counters_fixture_close(f);
+        return false;
+    }
+
+    f.l = create_hlthunk_launcher(f.fd);
+    if (f.l == nullptr) {
+        printf("[%s FAIL] launcher\n", tag);
+        counters_fixture_close(f);
+        return false;
+    }
+
+    // deterministic plane, as rung_stream_probe stages it
+    std::vector<float> a((size_t) k * n);
+    for (uint32_t row = 0; row < n; row++) {
+        for (uint32_t kk = 0; kk < k; kk++) {
+            a[(size_t) row * k + kk] = (float) row + (float) (kk / 64);
+        }
+    }
+    if (!s.copy_h2d_direct(f.window_va, a.data(), a.size() * 4)) {
+        printf("[%s FAIL] staging\n", tag);
+        counters_fixture_close(f);
+        return false;
+    }
+
+    f.d.kernel_name    = f.kname.c_str();
+    f.d.index_space[0] = n;  // one work item per row
+    f.d.tensors[0]     = { f.window_va, { k, n, 0, 0, 0 }, 4, {} };
+    f.d.tensors[1]     = { f.output_va, { (uint32_t) (n * 64), 0, 0, 0, 0 }, 4, {} };
+    f.d.n_inputs       = 1;
+    f.d.n_outputs      = 1;
+    return true;
+}
+
+// launch n times; median/min/max wall us. False on a launch error. n == 0 is
+// the warmup call (no statistics requested).
+static bool counters_fixture_run(counters_fixture & f, uint32_t n, const char * tag,
+                                 double * med, double * lo, double * hi) {
+    if (n == 0) {
+        return true;
+    }
+    std::vector<double> us(n);
+    for (uint32_t i = 0; i < n; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int  rc = f.l->launch(f.d);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[%s FAIL] launch %u\n", tag, i);
+            return false;
+        }
+        us[i] = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(us.begin(), us.end());
+    if (med != nullptr) {
+        *med = us[us.size() / 2];
+    }
+    if (lo != nullptr) {
+        *lo = us.front();
+    }
+    if (hi != nullptr) {
+        *hi = us.back();
+    }
+    return true;
+}
+
+// ⑧ bmon_probe (h86 / T20) — the address-range bus monitor.
+//
+// Encoding, one window per invocation:
+//   region 0  start_addr0 = GAUDI_BMON_WIN  (default: the staged plane's VA)
+//             addr_mask0  = GAUDI_BMON_MASK (default: ~0, whole address space —
+//                           the block's mask/compare semantics are not
+//                           documented in the KMD, so this is the arm to sweep)
+//   regions 1-3 zeroed (start == end == 0: disabled)
+//   bw_win / win_capture / id / control from GAUDI_BMON_BWWIN / _WINCAP / _ID /
+//   _CTRL (default 0 — the vendor profiler's starting point is not in the source)
+//
+// Reads back through the ioctl are structurally impossible on this driver (see
+// the block comment); the rung therefore prints the wall-time rate and the
+// counter as n/a, and GAUDI_BMON_CFG_BASE=<cfg addr> opts into a READBLOCK dump
+// of the BMON block's own registers (0x12345 = privileged) as the only other
+// observation path this shim has.
+int rung_bmon_probe() {
+    const uint32_t runs = gemv_env_u32("GAUDI_BMON_RUNS", 100);
+    if (runs == 0) {
+        printf("[BMON FAIL] GAUDI_BMON_RUNS=0\n");
+        return 1;
+    }
+
+    counters_fixture f;
+    if (!counters_fixture_open(f, "BMON")) {
+        return 1;
+    }
+
+    const uint32_t reg     = gemv_env_u32("GAUDI_BMON_REG", bmon_reg_for_dcore(f.dcore));
+    const uint64_t win     = counters_env_u64("GAUDI_BMON_WIN", f.window_va);
+    const uint64_t wmask   = counters_env_u64("GAUDI_BMON_MASK", ~0ull);
+    const uint32_t bwwin   = gemv_env_u32("GAUDI_BMON_BWWIN", 0);
+    const uint32_t wincap  = gemv_env_u32("GAUDI_BMON_WINCAP", 0);
+    const uint32_t src_id  = gemv_env_u32("GAUDI_BMON_ID", 0);
+    const uint32_t ctrl    = gemv_env_u32("GAUDI_BMON_CTRL", 0);
+    const uint64_t cfgbase = counters_env_u64("GAUDI_BMON_CFG_BASE", 0);
+    const uint32_t cfgwords = gemv_env_u32("GAUDI_BMON_CFG_WORDS", 8);
+
+    printf("[BMON] reg_idx %u (dcore %u, TPC EML bus monitor), window 0x%llx mask 0x%llx,"
+           " bw_win 0x%x win_capture 0x%x id %u control 0x%x | plane %.2f MB, %u launches,"
+           " parts %u mask 0x%x\n",
+           reg, f.dcore, (unsigned long long) win, (unsigned long long) wmask, bwwin, wincap,
+           src_id, ctrl, f.plane_bytes / 1e6, runs, f.parts, f.mask);
+
+    // 1. debug mode first, or the op is rejected with EPERM
+    hl_debug_args mode{};
+    mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+    mode.enable = 1;
+    errno       = 0;
+    int rc      = hlthunk_debug(f.fd, &mode);
+    const int mode_errno = rc == 0 ? 0 : errno;
+    printf("[BMON] SET_MODE enable=1 rc %d errno %d %s\n", rc, mode_errno,
+           counters_errno_name(mode_errno));
+    if (rc != 0) {
+        printf("[BMON FAIL] no debug mode: %s\n", counters_errno_name(mode_errno));
+        counters_fixture_close(f);
+        return 1;
+    }
+
+    // 2. configure and start the monitor
+    hl_debug_params_bmon bp{};
+    bp.start_addr0 = win;
+    bp.addr_mask0  = wmask;
+    bp.bw_win      = bwwin;
+    bp.win_capture = wincap;
+    bp.id          = src_id;
+    bp.control     = ctrl;
+    hl_debug_args a{};
+    a.op         = GAUDI_HL_DEBUG_OP_BMON;
+    a.input_ptr  = (uint64_t) (uintptr_t) &bp;
+    a.input_size = sizeof(bp);
+    a.reg_idx    = reg;
+    a.enable     = 1;
+    errno        = 0;
+    rc           = hlthunk_debug(f.fd, &a);
+    const int cfg_errno = rc == 0 ? 0 : errno;
+    printf("[BMON] config rc %d errno %d %s\n", rc, cfg_errno, counters_errno_name(cfg_errno));
+    if (rc != 0) {
+        // a nonzero rc here is the named outcome, not a retry: EINVAL means the
+        // op/instance is not implemented on this device+driver
+        printf("[BMON FAIL] BMON config rejected — T20 closes on this device with: %s\n",
+               counters_errno_name(cfg_errno));
+        counters_fixture_close(f);
+        return 1;
+    }
+
+    // 3. the stimulus: warmup, then the timed launches the counter covers
+    if (!counters_fixture_run(f, f.warm, "BMON", nullptr, nullptr, nullptr)) {
+        counters_fixture_close(f);
+        return 1;
+    }
+    double med = 0.0, lo = 0.0, hi = 0.0;
+    if (!counters_fixture_run(f, runs, "BMON", &med, &lo, &hi)) {
+        counters_fixture_close(f);
+        return 1;
+    }
+    const uint64_t probe_bytes = (uint64_t) runs * f.plane_bytes;
+    const double   gbps        = (double) probe_bytes / (med * 1e-6) / 1e9;
+
+    // 4. "read": on this driver enable=0 clears the block and writes no output
+    uint64_t out[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hl_debug_args rd{};
+    rd.op          = GAUDI_HL_DEBUG_OP_BMON;
+    rd.output_ptr  = (uint64_t) (uintptr_t) out;
+    rd.output_size = sizeof(out);
+    rd.reg_idx     = reg;
+    rd.enable      = 0;
+    errno          = 0;
+    rc             = hlthunk_debug(f.fd, &rd);
+    const int rd_errno = rc == 0 ? 0 : errno;
+    printf("[BMON] stop rc %d errno %d %s | output [", rc, rd_errno, counters_errno_name(rd_errno));
+    for (int i = 0; i < 8; i++) {
+        printf("%s0x%llx", i == 0 ? "" : " ", (unsigned long long) out[i]);
+    }
+    printf("]\n");
+
+    // 5. optional: the BMON block's own registers through READBLOCK
+    if (cfgbase != 0) {
+        printf("[BMON] cfg dump @0x%llx:", (unsigned long long) cfgbase);
+        for (uint32_t i = 0; i < cfgwords && i < 64u; i++) {
+            uint32_t w = 0;
+            if (gaudi_cfg_read(f.fd, cfgbase + 4ull * i, &w)) {
+                printf(" %s%08x", w == 0x12345u ? "*" : "", w);
+            } else {
+                printf(" ----");
+            }
+        }
+        printf("  (* = 0x12345, the driver's privileged-register marker)\n");
+    }
+
+    bool any = false;
+    for (int i = 0; i < 8; i++) {
+        any = any || out[i] != 0;
+    }
+    printf("[BMON] wall %.1f us/run median (min %.1f max %.1f) -> %.1f GB/s |"
+           " N x plane = %.2f MB\n",
+           med, lo, hi, gbps, probe_bytes / 1e6);
+    if (any) {
+        const double ratio = out[0] != 0 ? (double) out[0] / (double) probe_bytes : 0.0;
+        printf("[BMON] counter word0 %llu vs probe traffic %llu bytes -> ratio %.4f\n",
+               (unsigned long long) out[0], (unsigned long long) probe_bytes, ratio);
+    } else {
+        printf("[BMON] counter: n/a — the driver's BMON handler has no output path"
+               " (enable=0 clears the block). A zero here is NOT a measurement.\n");
+    }
+    printf("[BMON PASS] window accepted (config rc 0); counters reach userspace only through"
+           " the coresight trace sink (ETF/ETR + HL_DEBUG_OP_FETCH_TRACE)\n");
+    counters_fixture_close(f);
+    return 0;
+}
+
+// ⑨ spmu_probe (h86 / T20) — the event-type statistical profiler.
+//
+// Phase shape (per gaudi2_config_spmu): enable=1 programs event_types[0..n-1]
+// and starts the counters; enable=0 stops them and copies back
+//   output[0..N-3] events, output[N-2] PMOVSSET, output[N-1] 64-bit cycles
+// with N = output_size/8 and events_num = N-2 <= 6.
+//
+// Falsifier from the plan: an event set that is nonzero while the kernel runs
+// and (near) zero in an idle window. The rung takes the idle sample first
+// (enable -> read with no launches), then the running sample (enable -> N
+// launches -> read), so both live in one invocation and one debug session.
+//
+// Event numbers default to the first three the driver's own source documents
+// (gaudi2_coresight.c gaudi2_nic1_spmu_stats_event_types[] = {5, 6, 8, 9}); the
+// EML/TPC blocks may decode them differently, which is exactly what the card
+// answers. GAUDI_SPMU_EV0/_EV1/_EV2 (or _EVENTS_N up to 6) override.
+int rung_spmu_probe() {
+    const uint32_t runs = gemv_env_u32("GAUDI_SPMU_RUNS", 100);
+    if (runs == 0) {
+        printf("[SPMU FAIL] GAUDI_SPMU_RUNS=0\n");
+        return 1;
+    }
+
+    counters_fixture f;
+    if (!counters_fixture_open(f, "SPMU")) {
+        return 1;
+    }
+
+    const uint32_t reg = gemv_env_u32("GAUDI_SPMU_REG", spmu_reg_for_dcore(f.dcore));
+    uint32_t       nevents = gemv_env_u32("GAUDI_SPMU_EVENTS_N", 3);
+    if (nevents > 6) {
+        printf("[SPMU] GAUDI_SPMU_EVENTS_N=%u > 6 (SPMU_MAX_COUNTERS), clamped\n", nevents);
+        nevents = 6;
+    }
+    hl_debug_params_spmu sp{};
+    const uint64_t ev_default[3] = { 5, 6, 8 };
+    for (uint32_t i = 0; i < nevents; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "GAUDI_SPMU_EV%u", i);
+        sp.event_types[i] = counters_env_u64(nm, i < 3 ? ev_default[i] : 0);
+    }
+    sp.event_types_num   = nevents;
+    sp.pmtrc_val         = gemv_env_u32("GAUDI_SPMU_PMTRC", 0);
+    sp.trc_ctrl_host_val = gemv_env_u32("GAUDI_SPMU_TRC_CTRL", 0);
+    sp.trc_en_host_val   = gemv_env_u32("GAUDI_SPMU_TRC_EN", 0);
+
+    const uint32_t nwords = nevents + 2;  // events + overflow + cycles
+    printf("[SPMU] reg_idx %u (dcore %u, TPC EML), events [%llu %llu %llu] n=%u, %u launches,"
+           " parts %u mask 0x%x\n",
+           reg, f.dcore, (unsigned long long) sp.event_types[0],
+           (unsigned long long) sp.event_types[1], (unsigned long long) sp.event_types[2], nevents,
+           runs, f.parts, f.mask);
+
+    hl_debug_args mode{};
+    mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+    mode.enable = 1;
+    errno       = 0;
+    int rc      = hlthunk_debug(f.fd, &mode);
+    const int mode_errno = rc == 0 ? 0 : errno;
+    printf("[SPMU] SET_MODE enable=1 rc %d errno %d %s\n", rc, mode_errno,
+           counters_errno_name(mode_errno));
+    if (rc != 0) {
+        printf("[SPMU FAIL] no debug mode: %s\n", counters_errno_name(mode_errno));
+        counters_fixture_close(f);
+        return 1;
+    }
+
+    // one issue/read pair; prints rc and errno, returns rc
+    const auto spmu_issue = [&](uint32_t enable, void * out, uint32_t out_size) -> int {
+        hl_debug_args a{};
+        a.op          = GAUDI_HL_DEBUG_OP_SPMU;
+        a.input_ptr   = (uint64_t) (uintptr_t) &sp;
+        a.input_size  = sizeof(sp);
+        a.output_ptr  = (uint64_t) (uintptr_t) out;
+        a.output_size = out_size;
+        a.reg_idx     = reg;
+        a.enable      = enable;
+        errno         = 0;
+        const int r   = hlthunk_debug(f.fd, &a);
+        const int e   = r == 0 ? 0 : errno;
+        printf("[SPMU] %s rc %d errno %d %s\n", enable != 0 ? "config" : "read ", r, e,
+               counters_errno_name(e));
+        return r;
+    };
+
+    // idle sample: configure, read immediately (the negative control)
+    uint64_t idle[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (spmu_issue(1, nullptr, 0) != 0 || spmu_issue(0, idle, nwords * 8) != 0) {
+        printf("[SPMU FAIL] idle arm: SPMU is not usable on this device+driver (see errno)\n");
+        counters_fixture_close(f);
+        return 1;
+    }
+
+    // running sample: configure, launch, read
+    if (spmu_issue(1, nullptr, 0) != 0) {
+        printf("[SPMU FAIL] running arm: re-enable rejected\n");
+        counters_fixture_close(f);
+        return 1;
+    }
+    if (!counters_fixture_run(f, f.warm, "SPMU", nullptr, nullptr, nullptr)) {
+        counters_fixture_close(f);
+        return 1;
+    }
+    double med = 0.0, lo = 0.0, hi = 0.0;
+    if (!counters_fixture_run(f, runs, "SPMU", &med, &lo, &hi)) {
+        counters_fixture_close(f);
+        return 1;
+    }
+    uint64_t run[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (spmu_issue(0, run, nwords * 8) != 0) {
+        printf("[SPMU FAIL] running arm: read rejected\n");
+        counters_fixture_close(f);
+        return 1;
+    }
+
+    for (uint32_t i = 0; i < nevents; i++) {
+        printf("[SPMU] event[%u] type %llu: idle %llu -> running %llu (delta %lld)\n", i,
+               (unsigned long long) sp.event_types[i], (unsigned long long) idle[i],
+               (unsigned long long) run[i], (long long) (run[i] - idle[i]));
+    }
+    printf("[SPMU] overflow idle %llu running %llu | cycles idle %llu running %llu\n",
+           (unsigned long long) idle[nevents], (unsigned long long) run[nevents],
+           (unsigned long long) idle[nevents + 1], (unsigned long long) run[nevents + 1]);
+    printf("[SPMU] wall %.1f us/run median (min %.1f max %.1f) | N x plane = %.2f MB\n", med, lo,
+           hi, (double) runs * f.plane_bytes / 1e6);
+
+    bool any_run = false;
+    for (uint32_t i = 0; i < nevents; i++) {
+        any_run = any_run || run[i] != 0;
+    }
+    counters_fixture_close(f);
+    if (!any_run) {
+        printf("[SPMU FAIL] no event type produced a nonzero count while the kernel ran —"
+               " SPMU closes on this card for this event set (try GAUDI_SPMU_EV0..2 / _REG)\n");
+        return 1;
+    }
+    printf("[SPMU PASS] event counters moved while the kernel ran\n");
+    return 0;
+}
+
 // ⓛ tpc_replay — run the captured HCK program verbatim, on its own memory image.
 //
 // The oracle captured *every* SRAM staging copy of a real HCK run, each named
@@ -10512,7 +11023,7 @@ int rung_mme_hello_mul() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_fence0       S26: monitor payload+config+arm (action = write 1 to fence0)\n                  + packet_fence, with a cross-queue SOB as the producer;\n                  GAUDI_S26_NOINC=1 drops the producer as the control;\n                  GAUDI_S26_QID_X/Y pick the waiting queue (the fence id, the\n                  QMAN and the SM all derive from it), GAUDI_S26_FENCE_DEC=0\n                  leaves the counter standing as the proof, and\n                  GAUDI_S26_PROD_DELAY_US holds the producer back (the gate\n                  tracks it). GAUDI_S26_LBWPROBE=1 is the no-fence control:\n                  monitor A's action writes GAUDI_S26_TARGET (fence | an SOB),\n                  monitor B observes, and a fence target is read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK\n  so_signal        S26 carrier publish: does the engine add 1 to its descriptor\n                  sync object when a launch retires? (control launch with\n                  desc.so.message = 0, then 0x80000001, SOB read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK). GAUDI_SOSIG_STORE=1 adds the\n                  kernel-store arm, which is measured not to reach the SM\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference;\n                  GAUDI_MME_ARM=1 runs M8 arm 1: step 2's CB plus one fence-0\n                  increment immediate (PACKET_WAIT cycles=0 inc=1), no barrier\n                  and no PACKET_FENCE (retires / fence / output in one run);\n                  GAUDI_MME_ARM=2 runs M8 arm 2: the same CB as a scheduler\n                  ECB list through the scal CCB stream (qid 16 -> ARC31 ->\n                  SCHED_GROUP_MME_COMPUTE); prints the FW state and the\n                  28-byte ring program; inert without an in-process scal init.\n                  GAUDI_MME_CHAIN=1 runs that scal init on the same fd and\n                  process first (arm 2 forced), submits unchanged, and tears it\n                  down after the submit\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_MME_ARM     0 = step 2 as built (default); 1 = M8 arm 1: append the\n                    QMAN fence-0 increment packet (PACKET_WAIT cycles=0 inc=1);\n                    2 = M8 arm 2: the same CB as a scal-CCB ECB list\n  GAUDI_MME_CHAIN   1 = run the scal init on this fd before the arm-2 submit\n                    (forces arm 2; an explicit GAUDI_MME_ARM other than 2 is\n                    rejected), print the FW state before/after init and after\n                    the submit, and run the init teardown after the submit;\n                    default off (the rung is then byte-identical to before)\n  GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS  mme_hello_mul per-step SOB poll\n                    budget (default 200 / 1000)\n  GAUDI_MME_DT      8 = fp16 (default), 9 = bf16 (mme_hello_mul operands)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_fence0       S26: monitor payload+config+arm (action = write 1 to fence0)\n                  + packet_fence, with a cross-queue SOB as the producer;\n                  GAUDI_S26_NOINC=1 drops the producer as the control;\n                  GAUDI_S26_QID_X/Y pick the waiting queue (the fence id, the\n                  QMAN and the SM all derive from it), GAUDI_S26_FENCE_DEC=0\n                  leaves the counter standing as the proof, and\n                  GAUDI_S26_PROD_DELAY_US holds the producer back (the gate\n                  tracks it). GAUDI_S26_LBWPROBE=1 is the no-fence control:\n                  monitor A's action writes GAUDI_S26_TARGET (fence | an SOB),\n                  monitor B observes, and a fence target is read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK\n  so_signal        S26 carrier publish: does the engine add 1 to its descriptor\n                  sync object when a launch retires? (control launch with\n                  desc.so.message = 0, then 0x80000001, SOB read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK). GAUDI_SOSIG_STORE=1 adds the\n                  kernel-store arm, which is measured not to reach the SM\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  bmon_probe      h86/T20: HL_DEBUG_OP_BMON on a TPC EML bus monitor over the\n                  stream_load plane. GAUDI_BMON_WIN/_MASK are the window and\n                  mask (default: the plane's VA / ~0), GAUDI_BMON_REG the\n                  instance, GAUDI_BMON_BWWIN/_WINCAP/_ID/_CTRL the rest,\n                  GAUDI_BMON_RUNS the launches (default 100); GAUDI_BMON_CFG_BASE\n                  opts into a READBLOCK dump of the block's registers. Prints the\n                  wall-time byte rate; the ioctl has no counter readback on 1.24.x\n  spmu_probe      h86/T20: HL_DEBUG_OP_SPMU on the same stimulus — an idle\n                  sample then a running sample of up to 6 event counters plus\n                  the overflow flag and the 64-bit cycle count.\n                  GAUDI_SPMU_REG/_EV0.._EV2/_EVENTS_N/_PMTRC/_TRC_CTRL/_TRC_EN,\n                  GAUDI_SPMU_RUNS (default 100)\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference;\n                  GAUDI_MME_ARM=1 runs M8 arm 1: step 2's CB plus one fence-0\n                  increment immediate (PACKET_WAIT cycles=0 inc=1), no barrier\n                  and no PACKET_FENCE (retires / fence / output in one run);\n                  GAUDI_MME_ARM=2 runs M8 arm 2: the same CB as a scheduler\n                  ECB list through the scal CCB stream (qid 16 -> ARC31 ->\n                  SCHED_GROUP_MME_COMPUTE); prints the FW state and the\n                  28-byte ring program; inert without an in-process scal init.\n                  GAUDI_MME_CHAIN=1 runs that scal init on the same fd and\n                  process first (arm 2 forced), submits unchanged, and tears it\n                  down after the submit\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0) or 41 (PDMA0)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_MME_ARM     0 = step 2 as built (default); 1 = M8 arm 1: append the\n                    QMAN fence-0 increment packet (PACKET_WAIT cycles=0 inc=1);\n                    2 = M8 arm 2: the same CB as a scal-CCB ECB list\n  GAUDI_MME_CHAIN   1 = run the scal init on this fd before the arm-2 submit\n                    (forces arm 2; an explicit GAUDI_MME_ARM other than 2 is\n                    rejected), print the FW state before/after init and after\n                    the submit, and run the init teardown after the submit;\n                    default off (the rung is then byte-identical to before)\n  GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS  mme_hello_mul per-step SOB poll\n                    budget (default 200 / 1000)\n  GAUDI_MME_DT      8 = fp16 (default), 9 = bf16 (mme_hello_mul operands)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -10599,6 +11110,10 @@ int main(int argc, char ** argv) {
         rc = rung_gemv_perf();
     } else if (rung == "stream_probe") {
         rc = rung_stream_probe();
+    } else if (rung == "bmon_probe") {
+        rc = rung_bmon_probe();
+    } else if (rung == "spmu_probe") {
+        rc = rung_spmu_probe();
     } else if (rung == "q8_perf") {
         rc = rung_q8_perf();
     } else if (rung == "q8_ab") {

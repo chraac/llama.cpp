@@ -183,6 +183,60 @@ struct hl_debug_params_read_block {
     uint32_t flags;
 };
 
+// performance interface (h86 / T20). Op codes are coresight component ids in
+// habanalabs_accel.h @ 1.24.1-482 (and in the image's /usr/include/drm copy);
+// `reg_idx` selects the component instance from the driver's own table
+// (gaudi2_coresight.c: debug_bmon_regs[] / debug_spmu_regs[]) and `enable`
+// selects the phase. Both ops are rejected with EPERM until the device is in
+// debug mode (SET_MODE enable=1).
+//
+// BMON (HL_DEBUG_OP_BMON -> gaudi2_config_bmon): enable=1 *configures* the
+// bus monitor from the input struct and starts it; enable=0 *clears/stops* it.
+// The driver never copies anything back to output for this op — the counters
+// live in the BMON block and reach userspace only through the coresight trace
+// sink (ETF/ETR + HL_DEBUG_OP_FETCH_TRACE), which this shim does not wire.
+// So a successful BMON ioctl proves the block accepted the window, not a byte
+// count (see the h86 bmon_probe rung).
+//
+// SPMU (HL_DEBUG_OP_SPMU -> gaudi2_config_spmu): enable=1 configures
+// event_types[0..event_types_num-1] (<= 6); enable=0 stops the counters and
+// copies output_size/8 u64 words back:
+//   output[0 .. N-3]  one 32-bit PMEVCNTR per event (zero-extended to u64)
+//   output[N-2]       PMOVSSET overflow status
+//   output[N-1]       (PMCCNTR_H << 32) | PMCCNTR_L   cycle count
+// with N = output_size/8 and events_num = N-2 <= 6.
+#define GAUDI_HL_DEBUG_OP_BMON                 4
+#define GAUDI_HL_DEBUG_OP_SPMU                 5
+#define GAUDI_HL_DEBUG_MAX_AUX_VALUES          10
+
+// full copy of struct hl_debug_params_bmon (habanalabs_accel.h @ 1.24.1-482)
+// 80 B. Regions 0/1 are start+mask, regions 2/3 are start+end (the driver
+// writes them to S/E register pairs unchanged, so the masking is the block's).
+struct hl_debug_params_bmon {
+    uint64_t start_addr0;
+    uint64_t addr_mask0;
+    uint64_t start_addr1;
+    uint64_t addr_mask1;
+    uint32_t bw_win;
+    uint32_t win_capture;
+    uint32_t id;        // trace source id (written into STM_TRC)
+    uint32_t control;   // BMON CR register
+    uint64_t start_addr2;
+    uint64_t end_addr2;
+    uint64_t start_addr3;
+    uint64_t end_addr3;
+};
+
+// full copy of struct hl_debug_params_spmu (habanalabs_accel.h @ 1.24.1-482)
+// 96 B (80 B of event types + 12 B, padded to the u64 alignment).
+struct hl_debug_params_spmu {
+    uint64_t event_types[GAUDI_HL_DEBUG_MAX_AUX_VALUES];
+    uint32_t event_types_num;    // <= 6 (SPMU_MAX_COUNTERS)
+    uint32_t pmtrc_val;
+    uint32_t trc_ctrl_host_val;
+    uint32_t trc_en_host_val;
+};
+
 // full copy of struct hl_debug_params_scheduler (habanalabs_accel.h @ pin)
 struct hl_debug_params_scheduler {
     uint64_t cpu_id;    // scheduler ARC cpu (always 0 here)
@@ -217,6 +271,8 @@ static_assert(sizeof(hlthunk_cs_in) == 32, "hlthunk_cs_in drifted from the pin (
 static_assert(sizeof(hlthunk_cs_out) == 16, "hlthunk_cs_out drifted from the pin (64-bit)");
 static_assert(sizeof(hl_debug_params_scheduler) == 32, "hl_debug_params_scheduler drifted from the pinned UAPI");
 static_assert(sizeof(hl_debug_params_read_block) == 24, "hl_debug_params_read_block drifted from the pinned UAPI");
+static_assert(sizeof(hl_debug_params_bmon) == 80, "hl_debug_params_bmon drifted from the pinned UAPI");
+static_assert(sizeof(hl_debug_params_spmu) == 96, "hl_debug_params_spmu drifted from the pinned UAPI");
 static_assert(sizeof(hl_debug_args) == 40, "hl_debug_args drifted from the pinned UAPI");
 static_assert(sizeof(hlthunk_sync_manager_info) == 16, "hlthunk_sync_manager_info drifted from the pin");
 
