@@ -54,6 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <dlfcn.h>
 #include <map>
 #include <memory>
 #include <set>
@@ -210,6 +211,7 @@ class hlthunk_launcher final : public launcher {
             }
         }
         order_vendor_arm_ = env_on("GGML_GAUDI_ORDER_VENDOR_ARM");
+        order_drv_wait_   = env_on("GGML_GAUDI_ORDER_DRVWAIT");
         if (const char * v = getenv("GGML_GAUDI_ORDER_TARGET"); v != nullptr && v[0] != '\0') {
             order_target_live_ = strcmp(v, "live") == 0;
         }
@@ -221,10 +223,10 @@ class hlthunk_launcher final : public launcher {
         }
         if (order_fence_) {
             fprintf(stderr, "[s26-cfg] fence=%d nowait=%d arm=spec bar=%d so_write=%d so_base=%u "
-                            "vendor_arm=%d maxprod=%u\n",
+                            "vendor_arm=%d maxprod=%u drvwait=%d\n",
                     (int) order_fence_, (int) order_fence_nowait_, (int) order_bar_,
                     (int) order_so_write_, order_so_slot_base, (int) order_vendor_arm_,
-                    order_max_prod_);
+                    order_max_prod_, (int) order_drv_wait_);
         }
         if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != 0) {
             order_poll_ms_ = (long) strtol(v, nullptr, 0);
@@ -962,6 +964,10 @@ class hlthunk_launcher final : public launcher {
                         // MAX over the deps that reference it, because a
                         // consumer needs every dep done and the values only rise
                         std::vector<uint32_t> pq_end;
+                        // h73: the DRIVER-wait carrier needs EVERY producer queue,
+                        // cross-dcore included — the driver owns the sequencing, so
+                        // the monitor's one-dcore restriction does not apply.
+                        std::vector<uint32_t> pq_all;
                         bool                  cross = false;
                         for (uint32_t dep : deps) {
                             if (batch_waited_.count(qid) != 0 &&
@@ -977,6 +983,12 @@ class hlthunk_launcher final : public launcher {
                                     continue;  // same queue: FIFO already orders it
                                 }
                                 widx.push_back(base + p);
+                                {
+                                    const uint32_t qa = rec.qids[p];
+                                    if (std::find(pq_all.begin(), pq_all.end(), qa) == pq_all.end()) {
+                                        pq_all.push_back(qa);
+                                    }
+                                }
                                 if (gaudi2_qid_dcore(rec.qids[p]) != dcore) {
                                     cross = true;
                                 } else {
@@ -1047,7 +1059,15 @@ class hlthunk_launcher final : public launcher {
                                         "gate; using the spin\n", qid);
                             }
                         }
-                        if (gate_ok && !forward) {
+                        if (order_drv_wait_ && !widx.empty()) {
+                            // h73: the DRIVER carrier. A wait is its own command
+                            // submission, so no chunk is pushed: the pass is cut
+                            // here and the submit path emits
+                            // signal(producer) + wait(consumer) between the
+                            // segments (FINDINGS §27.39).
+                            order_drv_waits_.push_back({ (uint32_t) batch_chunks_.size(), qid, pq_all });
+                            drv_wait_points_++;
+                        } else if (gate_ok && !forward) {
                             // S26: the gate. No launch, no spin, no cache traffic.
                             if (!batch_push_arm_fence(qid, dcore, pq, pq_end, oseq, carry, deps)) {
                                 return -1;
@@ -1720,6 +1740,19 @@ class hlthunk_launcher final : public launcher {
     // h68: arm target form. false = the dependency op's end (well-founded);
     // true = the producer queue's live count at this consumer (A/B, cycles).
     bool                              order_target_live_ = false;  // GGML_GAUDI_ORDER_TARGET=live
+    // h73: the DRIVER carrier. A wait is its own command submission, so a
+    // dependency becomes a cut in the pass list plus signal(producer) and
+    // wait(consumer) between the segments — no monitor, no fence register, no
+    // mailbox (FINDINGS §27.38/§27.39). GGML_GAUDI_ORDER_DRVWAIT=1.
+    struct order_drv_wait {
+        uint32_t              at;    // chunk index the wait belongs at
+        uint32_t              cqid;  // consumer queue
+        std::vector<uint32_t> pq;    // producer queues
+    };
+    std::vector<order_drv_wait>       order_drv_waits_;
+    bool                              order_drv_wait_ = false;
+    uint64_t                          drv_wait_points_ = 0;
+    uint64_t                          drv_waits_       = 0;
     uint32_t                          order_dbg_qid_   = UINT32_MAX;  // S26 probe: read this queue's SO after the pass
     // what the last arm CB programmed, for the in-flight poll
     struct order_dbg_arm { uint32_t cqid, dcore, mon0, npq, pq[4], edge, armw; };
@@ -2751,6 +2784,94 @@ class hlthunk_launcher final : public launcher {
         }
         return true;
     }
+    // h73: the driver's wait/signal pair, resolved once. Struct layouts are the
+    // image's (hlthunk.h:246-258 and :278-301); using dlopen keeps the shim and
+    // the CI stub untouched until the carrier is proven.
+    struct drv_api {
+        bool       ok = false;
+        int (*signal)(int, void *, void *) = nullptr;
+        int (*wait)(int, void *, void *)   = nullptr;
+    };
+    static const drv_api & order_drv_api() {
+        static const drv_api a = [] {
+            drv_api r{};
+            void *  lib = dlopen("libhl-thunk.so", RTLD_NOW);
+            if (lib == nullptr) {
+                return r;
+            }
+            r.signal = (int (*)(int, void *, void *)) dlsym(lib, "hlthunk_signal_submission");
+            r.wait   = (int (*)(int, void *, void *)) dlsym(lib, "hlthunk_wait_for_signal");
+            r.ok     = r.signal != nullptr && r.wait != nullptr;
+            return r;
+        }();
+        return a;
+    }
+    // signal on every producer queue, then one wait CS per signal on the consumer
+    bool order_drv_emit(const order_drv_wait & w) {
+        const drv_api & api = order_drv_api();
+        if (!api.ok) {
+            GGML_LOG_ERROR("ggml-gaudi: S26: driver wait/signal unavailable\n");
+            return false;
+        }
+        struct sig_in {
+            void *   chunks_restore;
+            uint32_t num_chunks_restore;
+            uint32_t queue_index;
+            uint32_t flags;
+        };
+        struct sig_out {
+            uint64_t seq;
+            uint32_t status;
+            uint32_t sob_base_addr_offset;
+            uint16_t sob_count_before_submission;
+        };
+        struct wait_data {
+            union {
+                uint64_t * signal_seq_arr;
+                uint64_t   encaps_signal_seq;
+            };
+            uint32_t signal_seq_nr;
+            uint32_t queue_index;
+            uint32_t flags;
+            uint32_t collective_engine_id;
+            uint32_t encaps_signal_offset;
+        };
+        struct wait_in {
+            void *    chunks_restore;
+            uint32_t  num_chunks_restore;
+            uint64_t *hlthunk_wait_for_signal;
+            uint32_t  num_wait_for_signal;
+            uint32_t  flags;
+        };
+        struct wait_out {
+            uint64_t seq;
+            uint32_t status;
+        };
+        for (uint32_t p : w.pq) {
+            sig_in  si{};
+            sig_out so{};
+            si.queue_index = p;
+            if (api.signal(session_->fd(), &si, &so) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: S26: signal on qid %u failed\n", p);
+                return false;
+            }
+            wait_data wd{};
+            wait_in   wi{};
+            wait_out  wo{};
+            wd.signal_seq_arr           = &so.seq;
+            wd.signal_seq_nr            = 1;
+            wd.queue_index              = w.cqid;
+            wi.hlthunk_wait_for_signal  = (uint64_t *) &wd;
+            wi.num_wait_for_signal      = 1;
+            if (api.wait(session_->fd(), &wi, &wo) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: S26: wait on qid %u for qid %u failed\n", w.cqid, p);
+                return false;
+            }
+            drv_waits_++;
+        }
+        return true;
+    }
+
     // h68: would this arm wait on a producer launch that sits BEHIND that
     // producer queue's own gate? A packet_fence blocks its queue, so such a
     // launch can never run and the wait can never be satisfied — rung
@@ -3869,11 +3990,30 @@ class hlthunk_launcher final : public launcher {
                 cuts.push_back(arm_at[j - 1] + 1);
                 i = j;
             }
+            // h73: every driver-wait point is a cut — the segment before it holds
+            // the producers, and signal+wait are emitted between the segments.
+            for (const auto & w : order_drv_waits_) {
+                cuts.push_back(w.at);
+            }
             std::sort(cuts.begin(), cuts.end());
             cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+            size_t dw_cursor = 0;
             for (size_t i = 0; i + 1 < cuts.size() && ok; i++) {
                 const uint32_t lo = cuts[i];
                 const uint32_t hi = cuts[i + 1];
+                // h73: the producers of every marker at <= lo are submitted by
+                // now, so signal them and submit the consumer's wait CS before
+                // this segment runs. A wait is a submission, not a chunk — which
+                // is why the pass can no longer be one CS.
+                while (ok && dw_cursor < order_drv_waits_.size() && order_drv_waits_[dw_cursor].at <= lo) {
+                    if (!order_drv_emit(order_drv_waits_[dw_cursor])) {
+                        ok = false;
+                    }
+                    dw_cursor++;
+                }
+                if (!ok) {
+                    break;
+                }
                 if (lo >= hi || hi > n_chunks) {
                     continue;  // empty range: an arm at the very start or end
                 }
@@ -4113,6 +4253,7 @@ class hlthunk_launcher final : public launcher {
         batch_waited_.clear();
         order_launch_idx_.clear();
         order_q_gate_live_.clear();
+        order_drv_waits_.clear();
         fence_arm_at_.clear();  // item 1: this pass's arm boundaries are consumed
         order_arms_.clear();    // h66: its arm CB slots are free once this pass is submitted
         order_pass_edge_ = 0;   // h68: the 8-bit edge values restart every pass (registers are zeroed)
