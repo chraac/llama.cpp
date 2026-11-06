@@ -963,6 +963,39 @@ foreach(t 2 4)
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${h73_name}_gaudi2.o ${H73_ASM})
 endforeach()
 
+# h83: counted check_no_vlm allowances for the six shipped prefill ELFs that
+# carried no gate at all. The count is every VLM instruction in this session's
+# own dump (`st_l_v` + `ld_l_v`, the family check_no_vlm.cmake matches) at the
+# h83 build rev; a gate with the exact count fails only when the spill GROWS,
+# which is the h76 policy. Before this, a future diet/grid edit could grow a
+# spill with no build signal -- the same class as the h37 GDN defect (sim
+# green, card garbage). The q6_K `4_2` prefill point already carries its own
+# ALLOW_VLM=22 call site in the K43 block, so it is not repeated here.
+if (TPC_OBJDUMP)
+    foreach(entry "gemv_q4_k_lanes_tok4:60" "gemv_q5_k_lanes_tok4:36"
+                  "gemv_q8_0_lanes_tok4:16" "gemv_q4_0_lanes_tok_zw4:36"
+                  "gemv_mxfp4_lanes_tok4:34" "gemv_iq4_xs_lanes_tok4:34")
+        string(REPLACE ":" ";" vlm_pair "${entry}")
+        list(GET vlm_pair 0 vlm_kernel)
+        list(GET vlm_pair 1 vlm_allow)
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${vlm_kernel}_gaudi2.vlm-ok
+            COMMAND ${CMAKE_COMMAND}
+                    -DASM=${CMAKE_CURRENT_BINARY_DIR}/${vlm_kernel}_gaudi2.tpcasm
+                    -DKERNEL=${vlm_kernel}_gaudi2
+                    -DALLOW_VLM=${vlm_allow}
+                    "-DWHY=h83: a shipped 4-column prefill body with a measured, counted spill; the gate fails only if it grows, because a VLM spill is invisible to the sim and the mock (the K41 class)"
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+            COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/${vlm_kernel}_gaudi2.vlm-ok
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${vlm_kernel}_gaudi2.tpcasm
+                    ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+            VERBATIM)
+        # add_dependencies takes a TARGET, not a custom-command output, so the
+        # gate file gets a wrapper target and the ELF target depends on that.
+        add_custom_target(${vlm_kernel}_vlm_check DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${vlm_kernel}_gaudi2.vlm-ok)
+        add_dependencies(${vlm_kernel}-elf ${vlm_kernel}_vlm_check)
+    endforeach()
+endif()
+
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
