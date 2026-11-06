@@ -1003,6 +1003,24 @@ class hlthunk_launcher final : public launcher {
                         // wait cycle.
                         const uint64_t carry = pub_behalf_ ? pub_take(qid) : 0;
                         dep_wait_words_ += widx.size();  // h29 item 2 census
+                        // h73: the last live question (§27.34/§27.35) — does a W
+                        // chunk depend on a launch placed AFTER it, or on a
+                        // *publish* a later chunk carries? Host-side data: print
+                        // the W's position and each producer queue's last launch
+                        // chunk, so the reading needs no card state.
+                        if (env_on("GGML_GAUDI_ORDER_WDUMP")) {
+                            fprintf(stderr, "[s26-w] W@%u cq%u n=%zu",
+                                    (uint32_t) batch_chunks_.size(), qid, pq.size());
+                            for (size_t k = 0; k < pq.size(); k++) {
+                                const auto lc = order_launch_chunk_.find(pq[k]);
+                                fprintf(stderr, " (q%u end@%u n=%zu)", pq[k],
+                                        lc == order_launch_chunk_.end() || lc->second.empty()
+                                            ? 0u
+                                            : lc->second.back(),
+                                        lc == order_launch_chunk_.end() ? 0u : lc->second.size());
+                            }
+                            fprintf(stderr, " carry=%d\n", carry != 0 ? 1 : 0);
+                        }
                         // item 0: the arm target is `(generation << 8) | (last
                         // launch index)`, and the index is 8 bits — a producer
                         // queue that pushed more than 256 launches wraps its
