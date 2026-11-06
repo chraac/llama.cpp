@@ -1016,10 +1016,23 @@ endforeach()
 # spill with no build signal -- the same class as the h37 GDN defect (sim
 # green, card garbage). The q6_K `4_2` prefill point already carries its own
 # ALLOW_VLM=22 call site in the K43 block, so it is not repeated here.
+#
+# h87: the same counted treatment for every other GEMV dispatch default the
+# audit found ungated (gaudi-ops.cpp:3435-3460 plus the split-K reduce and the
+# D4 fused pair). Each measured 0 VLM in its build_gaudi dump at the h87 rev,
+# so the allowance is 0 and the gate fires on the first spill. gemv_f32 and
+# reduce_splitk are not in the builder's BUILD_TARGETS; the glue .so embeds
+# their .o/.tpcasm, so their gate targets ride on it (below).
 if (TPC_OBJDUMP)
     foreach(entry "gemv_q4_k_lanes_tok4:60" "gemv_q5_k_lanes_tok4:36"
                   "gemv_q8_0_lanes_tok4:16" "gemv_q4_0_lanes_tok_zw4:36"
-                  "gemv_mxfp4_lanes_tok4:34" "gemv_iq4_xs_lanes_tok4:34")
+                  "gemv_mxfp4_lanes_tok4:34" "gemv_iq4_xs_lanes_tok4:34"
+                  "gemv_q5_k_lanes:0" "gemv_q4_k_lanes:0" "gemv_iq4_xs_lanes:0"
+                  "gemv_q6_k_lanes:0" "gemv_mxfp4_lanes:0" "gemv_q4_0_zp:0"
+                  "gemv_q8_0_lanes:0" "gemv_q8_0_lanes_splitk4:0"
+                  "gemv_q4_0_lanes_gu:0" "gemv_q8_0_lanes_gu:0"
+                  "gemv_f32:0" "gemv_bf16a:0" "gemv_f16a:0"
+                  "cast_f32_to_bf16:0" "cast_f32_to_f16:0" "reduce_splitk:0")
         string(REPLACE ":" ";" vlm_pair "${entry}")
         list(GET vlm_pair 0 vlm_kernel)
         list(GET vlm_pair 1 vlm_allow)
@@ -1028,7 +1041,7 @@ if (TPC_OBJDUMP)
                     -DASM=${CMAKE_CURRENT_BINARY_DIR}/${vlm_kernel}_gaudi2.tpcasm
                     -DKERNEL=${vlm_kernel}_gaudi2
                     -DALLOW_VLM=${vlm_allow}
-                    "-DWHY=h83: a shipped 4-column prefill body with a measured, counted spill; the gate fails only if it grows, because a VLM spill is invisible to the sim and the mock (the K41 class)"
+                    "-DWHY=h83/h87: a shipped dispatch default with a measured, counted VLM allowance; the gate fails only if it grows, because a VLM spill is invisible to the sim and the mock (the K41 class)"
                     -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
             COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/${vlm_kernel}_gaudi2.vlm-ok
             DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${vlm_kernel}_gaudi2.tpcasm
@@ -1040,6 +1053,24 @@ if (TPC_OBJDUMP)
         add_dependencies(${vlm_kernel}-elf ${vlm_kernel}_vlm_check)
     endforeach()
 endif()
+
+# h87: the gate must be able to BITE. check_no_vlm.cmake is run twice on the
+# same synthetic dump that carries exactly two VLM instructions (one st_l_v and
+# one ld_l_v): the positive arm at the measured count (ALLOW_VLM=2) must pass,
+# the count-1 arm (ALLOW_VLM=1) must fail. No card, no kernel build, one cmake
+# invocation. Run with: ctest -R vlm_gate_selftest
+# (or: cmake -DCHECK=<check_no_vlm.cmake> -DWORK=<dir> -P vlm_gate_selftest.cmake)
+#
+# The ggml subtree is added (root CMakeLists.txt:225) before the top-level
+# include(CTest) (:246), so a top-level `ctest` does not descend here. Enable
+# testing for this directory so the entry exists:
+#   ctest --test-dir <build>/ggml/src/ggml-gaudi/kernels -R vlm_gate_selftest
+enable_testing()
+add_test(NAME vlm_gate_selftest
+    COMMAND ${CMAKE_COMMAND}
+            -DCHECK=${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+            -DWORK=${CMAKE_CURRENT_BINARY_DIR}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/vlm_gate_selftest.cmake)
 
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
@@ -1106,6 +1137,15 @@ add_library(ggml_gaudi_kernels_glue SHARED
 set_target_properties(ggml_gaudi_kernels_glue PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(ggml_gaudi_kernels_glue PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/glue ${HABANATOOLS_INCLUDE})
+
+# h87: gemv_f32 (the f32 GEMV dispatch default) and reduce_splitk (launched
+# after every split-K GEMV) are the two gated defaults whose -elf targets are
+# not in the builder's BUILD_TARGETS. The glue .so embeds their .o and .tpcasm,
+# so hanging the gates here makes them run in a BUILD_TARGETS build instead of
+# adding two more targets to the builder.
+if (TPC_OBJDUMP)
+    add_dependencies(ggml_gaudi_kernels_glue gemv_f32_vlm_check reduce_splitk_vlm_check)
+endif()
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
 foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q8_0 gemv_mxfp4 gemv_q6_k gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32)

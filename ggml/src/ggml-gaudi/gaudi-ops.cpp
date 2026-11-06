@@ -3335,12 +3335,12 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     }();
                     const char * sk_env = seams.splitk;
                     const bool   sk_off = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "0") == 0;
-                    const bool   sk_all = sk_env != nullptr && sk_env[0] != ' ' && strcmp(sk_env, "1") == 0;
+                    const bool   sk_all = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "1") == 0;
                     // "1" forces split-K for decode as well (the old meaning of
                     // any non-"0" value); any other non-empty value is a kernel
                     // name for the prefill path -- the same-binary A/B seam (K42:
                     // "ggml_gemv_q8_0_lanes_splitk4_k2").
-                    const bool   sk_named = sk_env != nullptr && sk_env[0] != ' ' && !sk_off && !sk_all;
+                    const bool   sk_named = sk_env != nullptr && sk_env[0] != '\0' && !sk_off && !sk_all;
                     const bool   split_k = !sk_off && !q4 && !mx && !q6k && !affine && !iqx &&
                                            nrb < 32u && (n_tok > 1 || sk_all);
                     const uint32_t split_s     = split_k ? 4u : 1u;
