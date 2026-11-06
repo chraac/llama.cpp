@@ -3708,6 +3708,37 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     return l.launch(d) == 0;
                 }
 
+                // h73 item 0: f32 token tile. The shipped body runs its k loop
+                // inside the column loop and the launcher partitions only dim0,
+                // so every work item re-reads the whole weight plane per token
+                // prefill. GGML_GAUDI_F32_KERNEL names a variant through this
+                // same dispatch path (the loader maps the name to
+                // kernels/<name>.o): ggml_gemv_f32_tok4 (the shipping shape, four
+                // columns share each weight load) or ggml_gemv_f32_tok2 (the
+                // low-pressure control). Empty/unset = the shipped untiled call,
+                // byte-identical. Below 2 columns a tile would re-read the one
+                // real column K2_TOK times, so decode never takes it. The mock
+                // launcher CPU-computes a fixed kernel set and knows neither
+                // body, so the discriminator is real_device().
+                if (l.real_device() && w->type == GGML_TYPE_F32 && n_tok >= 2) {
+                    // magic static: one getenv for the process (h31's seam cache)
+                    static const char * const f32k_env = getenv("GGML_GAUDI_F32_KERNEL");
+                    if (f32k_env != nullptr && f32k_env[0] != '\0' && strcmp(f32k_env, "0") != 0) {
+                        d.kernel_name    = strcmp(f32k_env, "1") == 0 ? "ggml_gemv_f32_tok4" : f32k_env;
+                        d.index_space[0] = n;
+                        // dim1 is COLUMNS, not tiles: dispatch and simulation use
+                        // the same index space as the shipped f32 GEMV, and the
+                        // kernel advances its own c0 loop by K2_TOK.
+                        d.index_space[1] = n_tok;
+                        d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
+                        d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
+                        d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
+                        d.n_inputs       = 2;
+                        d.n_outputs      = 1;
+                        return l.launch(d) == 0;
+                    }
+                }
+
                 // R rows per work item is a decode-only form: the block kernel
                 // has no token axis, so a batched launch stays at R = 1.
                 uint32_t rows = 1;

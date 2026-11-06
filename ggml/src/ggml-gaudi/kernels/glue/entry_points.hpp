@@ -127,7 +127,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // h57 item 0: f32 16x16 register-tile transpose (SHUFFLE broadcast + sel).
     // Not claimed by a ggml op yet -- item 1 wires it into the CONCAT src1 form.
     GGML_GAUDI2_KERNEL_SHUFFLE_TRANSPOSE_F32 = 48,
-    GGML_GAUDI2_KERNEL_COUNT    = 49,
+    // h73 item 0: f32 prefill token tile — K2_TOK output columns share one
+    // weight load (the shipped body re-issues the plane per column). T=4 is the
+    // shipping shape, T=2 the low-pressure control.
+    GGML_GAUDI2_KERNEL_GEMV_F32_TOK2 = 49,
+    GGML_GAUDI2_KERNEL_GEMV_F32_TOK4 = 50,
+    GGML_GAUDI2_KERNEL_COUNT    = 51,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

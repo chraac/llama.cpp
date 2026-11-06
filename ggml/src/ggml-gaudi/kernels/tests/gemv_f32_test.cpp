@@ -9,12 +9,15 @@
 
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_TOK2;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_TOK4;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
 namespace {
 
-void run_gemv_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
+void run_gemv_case(uint64_t k, uint64_t n, uint64_t nc = 1,
+                   uint32_t kernel = GGML_GAUDI2_KERNEL_GEMV_F32) {
     SimHarness h;
 
     SimTensor x({k, nc}, tpc_lib_api::DATA_F32);  // activation, one column per token
@@ -47,7 +50,7 @@ void run_gemv_case(uint64_t k, uint64_t n, uint64_t nc = 1) {
     h.in_defs.outputTensorNr = 1;
     h.load_tensor(&h.in_defs.outputTensors[0], o);
 
-    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_GEMV_F32), tpc_lib_api::GLUE_SUCCESS);
+    ASSERT_EQ(h.instantiate(kernel), tpc_lib_api::GLUE_SUCCESS);
 
     std::vector<tpc_tests::TensorDesc2> descs = {x.descriptor(), w.descriptor(), o.descriptor()};
     h.run(descs);
@@ -71,6 +74,23 @@ TEST(GemvF32Gaudi2, K1000N8)   { run_gemv_case(1000, 8); }
 // K16: the token axis — distinct activations per column, output {N, n}
 TEST(GemvF32Gaudi2, K128N5T4)  { run_gemv_case(128, 5, 4); }
 TEST(GemvF32Gaudi2, K257N3T7)  { run_gemv_case(257, 3, 7); }
+
+// h73 item 0: the token tile (K2_TOK output columns share one weight load).
+// The index space stays in column units ({N rows, n columns}); the kernel only
+// changes its own c0 step. nc set covers a short last tile for every residue
+// class at T=4 ({1,3,4,5}: 1 = single short tile, 3 = exactly one short tile,
+// 4 = one full tile, 5 = one full + one short) and T=2 ({1,2,3}).
+TEST(GemvF32Gaudi2, Tok4N5T1)   { run_gemv_case(128, 5, 1, GGML_GAUDI2_KERNEL_GEMV_F32_TOK4); }
+TEST(GemvF32Gaudi2, Tok4N5T3)   { run_gemv_case(128, 5, 3, GGML_GAUDI2_KERNEL_GEMV_F32_TOK4); }
+TEST(GemvF32Gaudi2, Tok4N5T4)   { run_gemv_case(128, 5, 4, GGML_GAUDI2_KERNEL_GEMV_F32_TOK4); }
+TEST(GemvF32Gaudi2, Tok4N5T5)   { run_gemv_case(128, 5, 5, GGML_GAUDI2_KERNEL_GEMV_F32_TOK4); }
+// K tail under the tile: 257 % 64 != 0, and the column tail at the same time
+TEST(GemvF32Gaudi2, Tok4N3T7Tail) { run_gemv_case(257, 3, 7, GGML_GAUDI2_KERNEL_GEMV_F32_TOK4); }
+// production shape class: k = 4096 / width 1, four columns
+TEST(GemvF32Gaudi2, Tok4K4096N1T4) { run_gemv_case(4096, 1, 4, GGML_GAUDI2_KERNEL_GEMV_F32_TOK4); }
+TEST(GemvF32Gaudi2, Tok2N5T1)   { run_gemv_case(128, 5, 1, GGML_GAUDI2_KERNEL_GEMV_F32_TOK2); }
+TEST(GemvF32Gaudi2, Tok2N5T2)   { run_gemv_case(128, 5, 2, GGML_GAUDI2_KERNEL_GEMV_F32_TOK2); }
+TEST(GemvF32Gaudi2, Tok2N5T3)   { run_gemv_case(128, 5, 3, GGML_GAUDI2_KERNEL_GEMV_F32_TOK2); }
 
 // all-zero and max-magnitude edge rows (design-notes §9.4)
 TEST(GemvF32Gaudi2, EdgeRows) {

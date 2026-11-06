@@ -71,6 +71,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q6_k_lanes_tok2_gaudi2_o_start, _binary___gemv_q6_k_lanes_tok2_gaudi2_o_end},
     {_binary___concat_f32_gaudi2_o_start, _binary___concat_f32_gaudi2_o_end},
     {_binary___shuffle_transpose_f32_gaudi2_o_start, _binary___shuffle_transpose_f32_gaudi2_o_end},
+    {_binary___gemv_f32_tok2_gaudi2_o_start, _binary___gemv_f32_tok2_gaudi2_o_end},
+    {_binary___gemv_f32_tok4_gaudi2_o_start, _binary___gemv_f32_tok4_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -123,6 +125,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q6_k_lanes_tok2",
     "ggml_concat_f32_gaudi2",
     "ggml_shuffle_transpose_f32_gaudi2",
+    "ggml_gemv_f32_tok2_gaudi2",
+    "ggml_gemv_f32_tok4_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1986,6 +1990,12 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_concat_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SHUFFLE_TRANSPOSE_F32:
                     return ggml::gaudi::glue::instantiate_shuffle_transpose_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_TOK2:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_TOK4:
+                    // same operands and index space as the shipped f32 GEMV
+                    // ({N rows, n columns}); the token tile is internal to the
+                    // kernel's own loop nest (its c0 step is K2_TOK).
+                    return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
             }
         }
     }

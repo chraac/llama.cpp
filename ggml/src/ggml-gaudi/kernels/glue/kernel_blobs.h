@@ -141,4 +141,10 @@ extern unsigned char _binary___concat_f32_gaudi2_o_end[];
 // h57 item 0: 16x16 register-tile f32 transpose (SHUFFLE + sel)
 extern unsigned char _binary___shuffle_transpose_f32_gaudi2_o_start[];
 extern unsigned char _binary___shuffle_transpose_f32_gaudi2_o_end[];
+// h73 item 0: f32 prefill token tile (T output columns share one weight load).
+// Two compile-time points of one source (gemv_f32_tok_gaudi2.c).
+extern unsigned char _binary___gemv_f32_tok2_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f32_tok2_gaudi2_o_end[];
+extern unsigned char _binary___gemv_f32_tok4_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f32_tok4_gaudi2_o_end[];
 }
