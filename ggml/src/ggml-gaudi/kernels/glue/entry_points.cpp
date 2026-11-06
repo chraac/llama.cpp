@@ -75,6 +75,9 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_f32_tok4_gaudi2_o_start, _binary___gemv_f32_tok4_gaudi2_o_end},
     {_binary___gemv_q6_k_lanes_hoist_gaudi2_o_start, _binary___gemv_q6_k_lanes_hoist_gaudi2_o_end},
     {_binary___gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2_o_end},
+    // h85: the 4-column q6_K prefill body and its weight-index-walker diet
+    {_binary___gemv_q6_k_tok4_uj2_gaudi2_o_start, _binary___gemv_q6_k_tok4_uj2_gaudi2_o_end},
+    {_binary___gemv_q6_k_tok4_uj2_diet_gaudi2_o_start, _binary___gemv_q6_k_tok4_uj2_diet_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -131,6 +134,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_f32_tok4_gaudi2",
     "ggml_gemv_q6_k_lanes_hoist",
     "ggml_gemv_q8_0_lanes_splitk4_tok2_diet",
+    "ggml_gemv_q6_k_tok4_uj2",
+    "ggml_gemv_q6_k_tok4_uj2_diet",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1927,6 +1932,19 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // hoisted body, not the shipped one
                     return ggml::gaudi::glue::instantiate_gemv_q6_k(
                         in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4:
+                    // h85: the shipped 4-column prefill body (n_tok >= 4). It
+                    // had no sim oracle before; same operands and index space
+                    // as the decode body, only the loop nest differs.
+                    return ggml::gaudi::glue::instantiate_gemv_q6_k(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4_DIET:
+                    // h85: the K21 weight-index walker on the 4-column body.
+                    // Pass its OWN blob id explicitly -- h83's tok2 case fell
+                    // through and instantiated the shipped decode ELF, so its
+                    // sim cases proved nothing about the tok2 body.
+                    return ggml::gaudi::glue::instantiate_gemv_q6_k(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4_DIET);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_K:
                     return ggml::gaudi::glue::instantiate_gemv_q4_k(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1S:

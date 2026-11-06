@@ -916,6 +916,51 @@ foreach(pair 2_4 4_4 4_2 4_8)
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k43_name}_gaudi2.o ${K43_ASM})
 endforeach()
 
+# h85: the K43 4-column prefill body with the K21 weight-index walker on the
+# weight plane (-DK2_IDXWALK=1). A pure index diet: same operands, index space
+# and arithmetic; single-file measured 29 -> 27 words, binding slot bound
+# 26 (SPU) -> 22 (Load), VLM 22 -> 20. Its own ELF (one function per
+# allocation) keeps the shipped gemv_q6_k_tok4_uj2 loadable as the card A/B
+# control; the loader's name rule gives gemv_q6_k_tok4_uj2_diet_gaudi2.o.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.o
+    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=4 -DK2_UJ=2 -DK2_IDXWALK=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q6_k_lanes_tok_gaudi2.c
+            -o ./gemv_q6_k_tok4_uj2_diet_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q6_k_lanes_tok_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+set(H85_DIET_ASM "")
+if (TPC_OBJDUMP)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./gemv_q6_k_tok4_uj2_diet_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.o
+        VERBATIM)
+    set(H85_DIET_ASM ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.tpcasm)
+    # The diet must stay below the shipped 4-column body's counted spill (22):
+    # walking the weight index frees the two set_indx/mov chains the shipped body
+    # materialised, so the VLM count FALLS to 20. The exact count is the gate —
+    # any growth fails the build, because a VLM spill is invisible to the sim
+    # and the mock (the K41 class).
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.vlm-ok
+        COMMAND ${CMAKE_COMMAND}
+                -DASM=${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.tpcasm
+                -DKERNEL=gemv_q6_k_tok4_uj2_diet_gaudi2
+                -DALLOW_VLM=20
+                "-DWHY=h85: the K21 weight-index walker on the K43 4-column body frees the two set_indx/mov chains the shipped body materialised, so its spill FALLS 22 -> 20; the allowance is counted so any growth fails, and a VLM spill is invisible to the sim (the K41 class)"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.vlm-ok
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.tpcasm
+                ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        VERBATIM)
+    list(APPEND H85_DIET_ASM ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.vlm-ok)
+endif()
+add_custom_target(gemv_q6_k_tok4_uj2_diet-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.o ${H85_DIET_ASM})
+
 # h73 item 0: f32 prefill token tiling — one source, two compile-time points.
 # The shipped body re-issues the weight plane per column (its wc = {k,row} does
 # not depend on c, but the launcher partitions only dim0), so at n=512 the
@@ -999,7 +1044,7 @@ endif()
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
-foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_tok2 gemv_q4_k_lanes gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2 gemv_q8_0_lanes_splitk4_tok2_diet gemv_f32_tok2 gemv_f32_tok4 gemv_q6_k_lanes_hoist)
+foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_tok2 gemv_q4_k_lanes gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2 gemv_q8_0_lanes_splitk4_tok2_diet gemv_f32_tok2 gemv_f32_tok4 gemv_q6_k_lanes_hoist gemv_q6_k_tok4_uj2 gemv_q6_k_tok4_uj2_diet)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null

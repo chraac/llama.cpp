@@ -25,6 +25,8 @@ using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4_DIET;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
@@ -175,4 +177,23 @@ TEST(GemvQ6_KGaudi2, HoistK256N300T5) {
 }
 TEST(GemvQ6_KGaudi2, HoistK512N512T7) {
     run_q6_k_case(512, 512, 7, GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST);
+}
+// h85: the 4-column prefill body (the shipped n_tok >= 4 default) had NO sim
+// oracle before this. Running it against the CPU reference gives the diet a
+// control and proves the tile body itself; odd nc=5 and nc=7 land a short last
+// tile (the dead-lane clamp the untiled cases cannot exercise).
+TEST(GemvQ6_KGaudi2, Tok4K256N300T5) {
+    run_q6_k_case(256, 300, 5, GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4);
+}
+TEST(GemvQ6_KGaudi2, Tok4K512N512T7) {
+    run_q6_k_case(512, 512, 7, GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4);
+}
+// h85: the same 4-column body with the K21 weight-index walker
+// (-DK2_IDXWALK=1). A pure index diet, so the cases are exactness checks
+// against the CPU reference -- any mismatch is a walker bug, not numeric noise.
+TEST(GemvQ6_KGaudi2, Tok4DietK256N300T5) {
+    run_q6_k_case(256, 300, 5, GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4_DIET);
+}
+TEST(GemvQ6_KGaudi2, Tok4DietK512N512T7) {
+    run_q6_k_case(512, 512, 7, GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4_DIET);
 }

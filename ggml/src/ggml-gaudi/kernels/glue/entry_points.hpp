@@ -140,7 +140,14 @@ enum ggml_gaudi2_kernel : uint32_t {
     // weight index. Same operands/index space; own ELF so the shipped body is
     // still the A/B control and the sim can prove the diet exact.
     GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET = 52,
-    GGML_GAUDI2_KERNEL_COUNT    = 53,
+    // h85: the K43 4-column prefill body (the shipped n_tok >= 4 default) and
+    // the same body with the K21 weight-index walker (-DK2_IDXWALK=1). The
+    // 4-column body never had a sim oracle; registering both gives the diet a
+    // control and lets the sim prove the walker exact against the CPU
+    // reference. The two blobs must be distinct ELFs (h83's fall-through bug).
+    GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4      = 53,
+    GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4_DIET = 54,
+    GGML_GAUDI2_KERNEL_COUNT    = 55,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

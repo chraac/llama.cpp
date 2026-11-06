@@ -155,4 +155,12 @@ extern unsigned char _binary___gemv_f32_tok4_gaudi2_o_end[];
 // (-DQ6K_HOIST=1), its own ELF so the shipped body stays the sim/A-B control
 extern unsigned char _binary___gemv_q6_k_lanes_hoist_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q6_k_lanes_hoist_gaudi2_o_end[];
+// h85: the K43 4-column q6_K prefill body (shipped n_tok >= 4 default) and the
+// same body with the K21 weight-index walker (-DK2_IDXWALK=1). The shipped body
+// had no sim oracle; both are registered so the diet has a control and the two
+// blobs are provably distinct ELFs.
+extern unsigned char _binary___gemv_q6_k_tok4_uj2_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q6_k_tok4_uj2_gaudi2_o_end[];
+extern unsigned char _binary___gemv_q6_k_tok4_uj2_diet_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q6_k_tok4_uj2_diet_gaudi2_o_end[];
 }

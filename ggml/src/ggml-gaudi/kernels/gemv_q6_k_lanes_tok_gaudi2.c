@@ -53,6 +53,16 @@
 // Two weight byte planes for iteration jj of a 16-element sub-block (elements
 // kb+2jj, kb+2jj+1), shared by every column in the tile. Q6_K codes are raw
 // 0..63: no unpack, the -32 zero point is in the MAC.
+#ifndef K2_IDXWALK
+#define K2_IDXWALK 0
+#endif
+#if K2_IDXWALK
+#define TOK_W_LOAD(jj)                                                        \
+    const char256 j_wv0 = v_i8_ld_tnsr_b(wai, w_q);                           \
+    wai[0] += 2 * NP;                                                         \
+    const char256 j_wv1 = v_i8_ld_tnsr_b(wbi, w_q);                           \
+    wbi[0] += 2 * NP;
+#else
 #define TOK_W_LOAD(jj)                                                        \
     const int  j_ka = kb + 2 * (jj);                                          \
     const int  j_kb = j_ka + 1;                                               \
@@ -60,6 +70,7 @@
     const int5 j_wb = {j_kb * NP + row0, 0, 0, 0, 0};                         \
     const char256 j_wv0 = v_i8_ld_tnsr_b(j_wa, w_q);                          \
     const char256 j_wv1 = v_i8_ld_tnsr_b(j_wb, w_q);
+#endif
 
 // Extra MACs for the columns beyond the first.
 #if K2_TOK == 2
@@ -146,6 +157,10 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 {
                     const int sb = 2 * b + h;   // 16-element sub-block index
                     const int kb = k0 + 16 * h; // its first k
+#if K2_IDXWALK
+                    int5 wai = {kb * NP + row0, 0, 0, 0, 0};
+                    int5 wbi = {(kb + 1) * NP + row0, 0, 0, 0, 0};
+#endif
 
                     // per-row weight scale for this sub-block: two 128-lane f16
                     // loads, already d * scales[s] from the repack, shared by
