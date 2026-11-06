@@ -75,6 +75,37 @@ foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
     add_custom_target(${k}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o ${EXTRA_ASM})
 endforeach()
 
+# h84 (T19): the STRIDED form of the stream_load probe. One source, two bodies:
+# the `stream_load-elf` target above compiles the sequential body
+# (STREAM_STRIDE defaults to 0), and this block compiles the same file with
+# -DSTREAM_STRIDE=1 so one ELF sweeps every k-step (GAUDI_STREAM_STRIDE, f32
+# elements). Probe ELF loaded by name through `gaudi-bringup stream_probe` --
+# not a ggml op, so it is deliberately absent from the glue/x86 blob loop.
+# The loader strips a `ggml_` prefix and appends `_gaudi2.o`, so kernel name
+# `ggml_stream_stride` resolves to ./stream_stride_gaudi2.o.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/stream_stride_gaudi2.o
+    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DSTREAM_STRIDE=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/stream_load_gaudi2.c
+            -o ./stream_stride_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/stream_load_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+if (TPC_OBJDUMP)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/stream_stride_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./stream_stride_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/stream_stride_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/stream_stride_gaudi2.o
+        VERBATIM)
+    set(STREAM_STRIDE_ASM ${CMAKE_CURRENT_BINARY_DIR}/stream_stride_gaudi2.tpcasm)
+else()
+    set(STREAM_STRIDE_ASM)
+endif()
+add_custom_target(stream_load_stride-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/stream_stride_gaudi2.o ${STREAM_STRIDE_ASM})
+
 # h38: the delta block must stay spill-free at -O2 — the same trap as FA, and
 # the exact defect h37 found (11-15 st_l_v, sim 6/6 green, garbage on the card).
 # The compile line above disables the two lowering passes that created the

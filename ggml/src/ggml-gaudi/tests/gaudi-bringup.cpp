@@ -6540,9 +6540,31 @@ int rung_stream_probe() {
     const uint32_t n     = gemv_env_u32("GAUDI_STREAM_N", 4096);
     const uint32_t runs  = gemv_env_u32("GAUDI_STREAM_RUNS", 10);
     const uint32_t warm  = gemv_env_u32("GAUDI_STREAM_WARMUP", 3);
+    // h84 (T19): 0 = the shipped dense stream_load body; > 0 = the strided
+    // probe, whose payload spacing is that many f32 elements (mode=load only).
+    const uint32_t stride = gemv_env_u32("GAUDI_STREAM_STRIDE", 0);
     if (!triad && !load) {
         printf("[STREAM FAIL] GAUDI_STREAM_MODE must be load|triad (got '%s')\n", mode);
         return 1;
+    }
+    const bool stride_arm = stride != 0;
+    if (stride_arm) {
+        if (!load) {
+            printf("[STREAM FAIL] GAUDI_STREAM_STRIDE=%u applies to mode=load only (got '%s')\n",
+                   stride, mode);
+            return 1;
+        }
+        if (stride % 64 != 0) {
+            printf("[STREAM FAIL] GAUDI_STREAM_STRIDE=%u must be a multiple of 64 (f32 elements)\n",
+                   stride);
+            return 1;
+        }
+        // the eight-payload block needs 8*stride <= K; compare in 64 bits so a
+        // huge stride cannot wrap
+        if ((uint64_t) stride * 8u > (uint64_t) k) {
+            printf("[STREAM FAIL] GAUDI_STREAM_STRIDE=%u needs 8*stride <= K (K=%u)\n", stride, k);
+            return 1;
+        }
     }
     if (k == 0 || n == 0 || k % 64 != 0 || runs == 0) {
         printf("[STREAM FAIL] bad shape K=%u (%%64) N=%u runs=%u\n", k, n, runs);
@@ -6604,6 +6626,19 @@ int rung_stream_probe() {
     }
     const uint64_t c_out_va = triad ? c_va : b_va;
 
+    // stride arm (h84): the k-step is a one-element f32 plane the kernel reads
+    // once per work item, so one ELF sweeps every stride on the card
+    uint64_t sparam_va = 0;
+    if (stride_arm) {
+        const uint64_t h = hlthunk_device_memory_alloc(fd, 4, 0, true, false);
+        sparam_va        = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+        if (sparam_va == 0) {
+            printf("[STREAM FAIL] DRAM alloc sparam\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
     launcher * l = create_hlthunk_launcher(fd);
     if (l == nullptr) {
         printf("[STREAM FAIL] launcher\n");
@@ -6631,16 +6666,33 @@ int rung_stream_probe() {
             hlthunk_close(fd);
             return 1;
         }
+        if (stride_arm) {
+            const float sval = (float) stride;
+            if (!s.copy_h2d_direct(sparam_va, &sval, sizeof(sval))) {
+                printf("[STREAM FAIL] staging sparam\n");
+                delete l;
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
     }
 
     gaudi_launch_desc d = {};
-    const std::string kname = triad ? "ggml_stream_triad" : "ggml_stream_load";
+    const std::string kname = triad ? "ggml_stream_triad"
+                                    : (stride_arm ? "ggml_stream_stride" : "ggml_stream_load");
     d.kernel_name    = kname.c_str();
     d.index_space[0] = n;  // one work item per row
     d.tensors[0]     = { a_va, { k, n, 0, 0, 0 }, 4, {} };
     if (triad) {
         d.tensors[1] = { b_va, { k, n, 0, 0, 0 }, 4, {} };
         d.tensors[2] = { c_va, { k, n, 0, 0, 0 }, 4, {} };
+        d.n_inputs   = 2;
+        d.n_outputs  = 1;
+    } else if (stride_arm) {
+        // weight {K,n} + the k-step scalar, one output; the loader resolves
+        // ggml_stream_stride to stream_stride_gaudi2.o
+        d.tensors[1] = { sparam_va, { 1, 0, 0, 0, 0 }, 4, {} };
+        d.tensors[2] = { c_out_va, { (uint32_t) (n * 64), 0, 0, 0, 0 }, 4, {} };
         d.n_inputs   = 2;
         d.n_outputs  = 1;
     } else {
@@ -6677,10 +6729,26 @@ int rung_stream_probe() {
         }
     }
 
-    const double traffic = triad ? 3.0 * plane_bytes : (double) plane_bytes;
-    printf("[STREAM] mode=%s K=%u N=%u parts=%u mask=0x%x runs=%u warmup=%u"
-           " | payload %.2f MB, traffic %.2f MB/run\n",
-           mode, k, n, parts, mask, runs, warm, plane_bytes / 1e6, traffic / 1e6);
+    // stride arm (h84): bytes actually read per row are the payloads the dense
+    // eight-stream block touches plus the tail, so GB/s stays comparable across
+    // arms instead of charging the sequential formula for a sparse walk
+    uint64_t payloads_per_row = 0;
+    if (stride_arm) {
+        const uint64_t block = (uint64_t) 8u * stride;
+        payloads_per_row = (k / block) * 8u + ((k % block) + 63u) / 64u;
+    }
+    const double traffic = stride_arm ? (double) n * (double) payloads_per_row * 256.0
+                                      : triad ? 3.0 * plane_bytes : (double) plane_bytes;
+    if (stride_arm) {
+        printf("[STREAM] mode=%s stride=%u K=%u N=%u parts=%u mask=0x%x runs=%u warmup=%u"
+               " | payload %.2f MB, traffic %.2f MB/run, payloads/row %llu\n",
+               mode, stride, k, n, parts, mask, runs, warm, plane_bytes / 1e6, traffic / 1e6,
+               (unsigned long long) payloads_per_row);
+    } else {
+        printf("[STREAM] mode=%s K=%u N=%u parts=%u mask=0x%x runs=%u warmup=%u"
+               " | payload %.2f MB, traffic %.2f MB/run\n",
+               mode, k, n, parts, mask, runs, warm, plane_bytes / 1e6, traffic / 1e6);
+    }
 
     for (uint32_t i = 0; i < warm; i++) {
         if (l->launch(d) != 0) {
