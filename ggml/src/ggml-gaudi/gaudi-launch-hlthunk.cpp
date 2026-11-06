@@ -2851,6 +2851,10 @@ class hlthunk_launcher final : public launcher {
             sig_in  si{};
             sig_out so{};
             si.queue_index = p;
+            if (drv_waits_ == 0) {
+                fprintf(stderr, "[s26-drv] first wait: cq %u <- %zu producer(s) q%u\n", w.cqid,
+                        w.pq.size(), p);
+            }
             if (api.signal(session_->fd(), &si, &so) != 0) {
                 GGML_LOG_ERROR("ggml-gaudi: S26: signal on qid %u failed\n", p);
                 return false;
