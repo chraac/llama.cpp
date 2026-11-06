@@ -2800,8 +2800,10 @@ class hlthunk_launcher final : public launcher {
         }
         const uint32_t edge_val = ++order_pass_edge_;
         // this queue's launches numbered from here on sit behind the gate
-        // emitted below and cannot run until it opens (FINDINGS §27.30)
-        order_q_gate_live_[qid] = order_launch_idx_.count(qid) ? order_launch_idx_[qid] : 0u;
+        // emitted below and cannot run until it opens (FINDINGS §27.30). A queue
+        // is FIFO, so the FIRST gate of the pass binds every later launch —
+        // keep it, never overwrite with a later gate's higher count.
+        order_q_gate_live_.emplace(qid, order_launch_idx_.count(qid) ? order_launch_idx_[qid] : 0u);
 
         // ---- (1) the ARM: monitors only, device-resident, submitted as the
         // pass's FIRST CS, before any producer can run -----------------------
