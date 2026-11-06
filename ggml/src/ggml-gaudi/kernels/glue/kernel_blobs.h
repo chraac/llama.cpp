@@ -147,4 +147,8 @@ extern unsigned char _binary___gemv_f32_tok2_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f32_tok2_gaudi2_o_end[];
 extern unsigned char _binary___gemv_f32_tok4_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f32_tok4_gaudi2_o_end[];
+// h79: the q6_K decode body with the K21 walkers hoisted out of the `h` loop
+// (-DQ6K_HOIST=1), its own ELF so the shipped body stays the sim/A-B control
+extern unsigned char _binary___gemv_q6_k_lanes_hoist_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q6_k_lanes_hoist_gaudi2_o_end[];
 }

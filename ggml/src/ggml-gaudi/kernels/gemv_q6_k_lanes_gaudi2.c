@@ -50,6 +50,16 @@
 #define Q6K_K21 1
 #endif
 
+// h79: 1 = lift the four K21 int5 walkers out of the `h` loop to the `b` level
+// (a pure reorder: they advance 16 over one h iteration, exactly the kb step,
+// so h=1 continues them). Measured 71 -> 58 hot-loop words / 15 -> 8 empty /
+// slot bound 42 -> 37 (1.69x -> 1.57x), load-use min 4 held, VLM 0. It ships
+// as its own ELF (gemv_q6_k_lanes_hoist) with -DQ6K_HOIST=1 so the default
+// body here stays token-identical.
+#ifndef Q6K_HOIST
+#define Q6K_HOIST 0
+#endif
+
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
     sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
@@ -79,6 +89,16 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 const int5    xb = {b, c, 0, 0, 0};
                 const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
 
+#if Q6K_HOIST && Q6K_K21
+                // h79: the K21 walkers hoisted to the `b` level. One `h`
+                // iteration advances kb by 16, which is exactly what the 8
+                // j steps of a sub-block do, so h=1 picks up where h=0 stopped.
+                int5 xa = {k0,     c, 0, 0, 0};
+                int5 xc = {k0 + 1, c, 0, 0, 0};
+                int5 wa = {k0 * NP + row0, 0, 0, 0, 0};
+                int5 wb = {(k0 + 1) * NP + row0, 0, 0, 0, 0};
+#endif
+
                 for (int h = 0; h < 2; ++h)
                 {
                     const int sb = 2 * b + h;  // 16-element sub-block index
@@ -104,10 +124,12 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                     // consecutive, so each walker advances by 2 per step (the
                     // weight walker by 2*NP). xa/xc follow the q5_K tile's names
                     // (the enclosing `xb` is the x_d scale broadcast).
+#if !Q6K_HOIST
                     int5 xa = {kb,     c, 0, 0, 0};
                     int5 xc = {kb + 1, c, 0, 0, 0};
                     int5 wa = {kb * NP + row0, 0, 0, 0, 0};
                     int5 wb = {(kb + 1) * NP + row0, 0, 0, 0, 0};
+#endif
 
 #define Q6_K_J_STEP(t)                                                        \
     {                                                                         \

@@ -132,7 +132,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // shipping shape, T=2 the low-pressure control.
     GGML_GAUDI2_KERNEL_GEMV_F32_TOK2 = 49,
     GGML_GAUDI2_KERNEL_GEMV_F32_TOK4 = 50,
-    GGML_GAUDI2_KERNEL_COUNT    = 51,
+    // h79: q6_K decode body with the K21 int5 walkers hoisted to the b level
+    // (same operands and index space as GEMV_Q6_K; only the loop nest differs).
+    // Own ELF so the shipped body stays loadable as the A/B control.
+    GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST = 51,
+    GGML_GAUDI2_KERNEL_COUNT    = 52,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

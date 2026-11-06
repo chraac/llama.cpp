@@ -73,6 +73,7 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___shuffle_transpose_f32_gaudi2_o_start, _binary___shuffle_transpose_f32_gaudi2_o_end},
     {_binary___gemv_f32_tok2_gaudi2_o_start, _binary___gemv_f32_tok2_gaudi2_o_end},
     {_binary___gemv_f32_tok4_gaudi2_o_start, _binary___gemv_f32_tok4_gaudi2_o_end},
+    {_binary___gemv_q6_k_lanes_hoist_gaudi2_o_start, _binary___gemv_q6_k_lanes_hoist_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -127,6 +128,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_shuffle_transpose_f32_gaudi2",
     "ggml_gemv_f32_tok2_gaudi2",
     "ggml_gemv_f32_tok4_gaudi2",
+    "ggml_gemv_q6_k_lanes_hoist",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -462,8 +464,11 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_mxfp4(const tpc_lib_api::HabanaKern
 // per element, 256-row blocks, one work point per (block, column)); the only
 // difference is the weight scale plane's block size -- 16 elements, ggml's
 // Q6_K sub-scale granularity, so w_d is {N_pad, K/16} fp16 and holds d * scale.
+// `kernel` selects the embedded ELF; the h79 hoist body has the identical
+// operand geometry, so the same instantiation serves it with its own blob.
 tpc_lib_api::GlueCodeReturn instantiate_gemv_q6_k(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                  uint32_t kernel = GGML_GAUDI2_KERNEL_GEMV_Q6_K) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 4 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -534,7 +539,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q6_k(const tpc_lib_api::HabanaKerne
     out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q6_K], out_defs);
+    return copy_elf(blobs[kernel], out_defs);
 }
 
 // D1: Q4_K GEMV — the affine type. Operand form is Q4_0's (packed nibbles, one
@@ -1909,6 +1914,12 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // same operands and index space as the untiled kernel;
                     // the tile is internal to the loop nest
                     return ggml::gaudi::glue::instantiate_gemv_q6_k(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST:
+                    // h79: same operands and index space, only the loop nest
+                    // differs; the blob is its own ELF so the check runs the
+                    // hoisted body, not the shipped one
+                    return ggml::gaudi::glue::instantiate_gemv_q6_k(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_K:
                     return ggml::gaudi::glue::instantiate_gemv_q4_k(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1S:

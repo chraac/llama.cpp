@@ -24,6 +24,7 @@
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
@@ -165,4 +166,13 @@ TEST(GemvQ6_KGaudi2, Tok2K256N300T5) {
 }
 TEST(GemvQ6_KGaudi2, Tok2K512N512T7) {
     run_q6_k_case(512, 512, 7, GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2);
+}
+// h79: the decode body with the K21 walkers hoisted out of the `h` loop. A pure
+// reorder, so these are an exactness check, not a tolerance: any mismatch is a
+// bug in the hoist, not numeric noise.
+TEST(GemvQ6_KGaudi2, HoistK256N300T5) {
+    run_q6_k_case(256, 300, 5, GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST);
+}
+TEST(GemvQ6_KGaudi2, HoistK512N512T7) {
+    run_q6_k_case(512, 512, 7, GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST);
 }
