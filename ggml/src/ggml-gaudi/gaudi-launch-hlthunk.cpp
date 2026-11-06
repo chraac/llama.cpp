@@ -1010,14 +1010,24 @@ class hlthunk_launcher final : public launcher {
                         //
                         // h68: a dependency is signalled as "queue q has reached
                         // launch k", which is queue-GRANULAR — it cannot say
-                        // "op D is done". With more than one producer per
-                        // consumer the waits overlap into a cycle (q20's gate
-                        // holds back launches q24's gate counts, and vice
-                        // versa: FINDINGS §27.28). ORDER_FENCE_MAXPROD=1 keeps
-                        // only the fan-out shape, where no such overlap exists.
-                        if (order_fence_ && !widx.empty() && !cross &&
-                            pq.size() <= order_max_prod_ && order_fence_index_ok(pq) &&
-                            order_pass_edge_ < 250u) {
+                        // "op D is done". That is only sound when the wait does
+                        // not point FORWARD: a producer launch sitting behind
+                        // its own queue's gate can never run, and the gate would
+                        // never open (rung `fence_cycle` deadlocks on exactly
+                        // that shape with an acyclic graph, FINDINGS §27.30).
+                        const bool gate_ok = order_fence_ && !widx.empty() && !cross &&
+                                             pq.size() <= order_max_prod_ && order_fence_index_ok(pq) &&
+                                             order_pass_edge_ < 250u;
+                        const bool forward = gate_ok && order_forward_arm(pq, pq_end);
+                        if (forward) {
+                            order_fwd_skips_++;
+                            if (order_fwd_skips_ == 1) {
+                                fprintf(stderr,
+                                        "[s26-fwd] qid %u: a producer launch sits behind its queue's "
+                                        "gate; using the spin\n", qid);
+                            }
+                        }
+                        if (gate_ok && !forward) {
                             // S26: the gate. No launch, no spin, no cache traffic.
                             if (!batch_push_arm_fence(qid, dcore, pq, pq_end, oseq, carry)) {
                                 return -1;
@@ -1703,6 +1713,11 @@ class hlthunk_launcher final : public launcher {
     uint32_t                          order_so_slot_base = 384;  // h66: first SO slot the ordering SOBs own
     bool                              order_cfg_logged_[4] = { false, false, false, false };  // h66 one-shot address print
     std::unordered_map<uint32_t, uint32_t> order_launch_idx_;   // per-queue launch index this pass
+    // h68: per producer queue, the launch count when its last gate was emitted.
+    // Launches at or above it sit behind that gate and can never run; an arm
+    // that waits on one is the `fence_cycle` deadlock (FINDINGS §27.30).
+    std::unordered_map<uint32_t, uint32_t> order_q_gate_live_;
+    uint64_t                          order_fwd_skips_ = 0;
     uint32_t                          order_mon_base_ = 1024;   // monitor id base (per dcore SM)
     uint64_t                          fence_arms_     = 0;      // arm CBs pushed
     uint64_t                          fence_skips_    = 0;      // dependencies left to the spin (cross-dcore / >4)
@@ -2681,6 +2696,30 @@ class hlthunk_launcher final : public launcher {
         }
         return true;
     }
+    // h68: would this arm wait on a producer launch that sits BEHIND that
+    // producer queue's own gate? A packet_fence blocks its queue, so such a
+    // launch can never run and the wait can never be satisfied — rung
+    // `fence_cycle` is exactly that shape and deadlocks with an acyclic
+    // dependency graph (FINDINGS §27.30). `order_q_gate_live_` records, per
+    // queue, the launch count at the moment its last gate was emitted; launches
+    // numbered at or above that live behind it. A consumer with a forward
+    // dependency keeps the spin chunk.
+    bool order_forward_arm(const std::vector<uint32_t> & pq, const std::vector<uint32_t> & pq_end) {
+        for (size_t i = 0; i < pq.size(); i++) {
+            const auto g = order_q_gate_live_.find(pq[i]);
+            if (g == order_q_gate_live_.end()) {
+                continue;  // this producer queue has no gate yet: nothing blocks it
+            }
+            const auto     it     = order_launch_idx_.find(pq[i]);
+            const uint32_t live   = it != order_launch_idx_.end() ? it->second : 1u;
+            const uint32_t n_done = (i < pq_end.size() && pq_end[i] != 0) ? pq_end[i] : live;
+            if (n_done - 1u >= g->second) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // the arming QMAN's fence counter: getQMANBase + 0x290 + 0x14*fence +
     // 4*stream (vendor getCPFenceOffset; the card readback in §13)
     static uint64_t order_fence_addr(uint32_t qid, uint32_t fence_id) {
@@ -2760,6 +2799,9 @@ class hlthunk_launcher final : public launcher {
             return false;  // the pass is out of 8-bit edge values: keep the spin
         }
         const uint32_t edge_val = ++order_pass_edge_;
+        // this queue's launches numbered from here on sit behind the gate
+        // emitted below and cannot run until it opens (FINDINGS §27.30)
+        order_q_gate_live_[qid] = order_launch_idx_.count(qid) ? order_launch_idx_[qid] : 0u;
 
         // ---- (1) the ARM: monitors only, device-resident, submitted as the
         // pass's FIRST CS, before any producer can run -----------------------
@@ -3806,6 +3848,7 @@ class hlthunk_launcher final : public launcher {
         batch_writers_.clear();
         batch_waited_.clear();
         order_launch_idx_.clear();
+        order_q_gate_live_.clear();
         fence_arm_at_.clear();  // item 1: this pass's arm boundaries are consumed
         order_arms_.clear();    // h66: its arm CB slots are free once this pass is submitted
         order_pass_edge_ = 0;   // h68: the 8-bit edge values restart every pass (registers are zeroed)
