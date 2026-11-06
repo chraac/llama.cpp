@@ -95,6 +95,14 @@ uint32_t g_qid_override = 0;
 bool     g_dump         = false;
 std::string g_fw_dir;  // --fw-dir (default /opt/habanalabs/engines_fw)
 
+// The env helpers are defined far below (they serve every rung), but rungs
+// declared above them use them too; rung_sob_fence0 carried a local forward
+// declaration for that reason and rung_arc_queue had none, which broke the
+// build when it gained GAUDI_ARCQ_NOPUSH. One declaration here serves all.
+uint32_t env_u32(const char * name, uint32_t dflt);
+bool     env_flag(const char * name);
+bool     env_flag_default_on(const char * name);
+
 // ---- stub journal (null when running against the real library) -------------
 
 struct journal_api {
