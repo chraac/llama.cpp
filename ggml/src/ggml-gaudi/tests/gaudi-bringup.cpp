@@ -10066,7 +10066,7 @@ int rung_mme_hello_mul() {
     };
 
     auto run_step = [&](const char * tag, const uint32_t * desc, uint32_t cmd, uint64_t poll_us,
-                        bool & retired, bool fence_inc, bool ecb, bool abs_msg,
+                        bool & retired, bool fence_inc, bool ecb, bool abs_msg, bool post_null,
                         uint32_t * cb_status) -> bool {
         cb::builder p;
         if (abs_msg) {
@@ -10088,6 +10088,24 @@ int rung_mme_hello_mul() {
             // engine with that idle handshake, so the CS never retires; everything
             // else (descriptor, storeEn1, so0Addr, fence) is the h54 build.
             p.wreg32(MME_CMD, cmd, cb::barrier::none);
+        }
+        // The `qm_idle` probe (arch_status bit 30) shows the engine finishing its
+        // work while the idle line to the QMAN stays low. A nullDesc command is
+        // "MME will only send syncObject to signal", i.e. a command that does no
+        // work but goes through the same descriptor pipeline; the vendor harness
+        // has a `nullDescBeforeTest` knob for exactly this kind of priming. One
+        // variable: append it after the real command and see whether the
+        // pipeline - and with it qm_idle - is released.
+        if (post_null) {
+            p.wreg32(MME_CMD, CMD_NULL, cb::barrier::none);
+        }
+        // The descriptor shadow is memory-mapped and readable (GAUDI_MME_DUMP):
+        // after a real command it still holds the descriptor, after nullDesc it
+        // is empty. If the idle line tracks slot ownership, clearing the shadow
+        // after the work has been issued should release it.
+        if (env_flag("GAUDI_MME_POST_DESC_CLR")) {
+            static const uint32_t zero_desc[DESC_DW] = {};
+            p.wreg_bulk(MME_DESC, zero_desc, DESC_DW, cb::barrier::none);
         }
         // h56 / M8 arm 1: the only packet step 2 does not have. PACKET_WAIT
         // with cycles=0 and inc_val=1 adds 1 to this queue's CP_FENCE0_CNT
@@ -10147,6 +10165,44 @@ int rung_mme_hello_mul() {
             printf("[MME] %s SOB %u did NOT fire within %llu us (payload 0x%08x)\n", tag, sob_id,
                    (unsigned long long) poll_us, *pay_word);
         }
+        // The blocker instrument: MME arch_status (+0x000) carries the per-unit
+        // done bits and the QM handshake lines -- qm_idle (bit 30) and qm_rdy
+        // (bit 31) -- per specs/gaudi2/asic_reg_structs/mme_ctrl_lo_regs.h.
+        // Read it while the CS is stuck: it says what the engine still holds,
+        // and whether the QM believes the engine is ready.
+        {
+            uint32_t st     = 0;
+            uint32_t cmd_rd = 0;
+            const bool ok_st  = gaudi_cfg_read(fd, MME_BASE + 0x000u, &st);
+            const bool ok_cmd = gaudi_cfg_read(fd, MME_BASE + 0x004u, &cmd_rd);
+            if (ok_st && st != 0x12345u) {
+                printf("[MME STATUS] %s arch_status 0x%08x: agu_in 0x%02x eu %u ap %u agu_cout 0x%x "
+                       "sb_in_empty 0x%02x | accum_free 0x%x qm_idle %u qm_rdy %u\n",
+                       tag, st, (unsigned)(st & 0x1f), (unsigned)((st >> 5) & 1),
+                       (unsigned)((st >> 6) & 1), (unsigned)((st >> 7) & 3),
+                       (unsigned)((st >> 9) & 0x1f), (unsigned)((st >> 23) & 7),
+                       (unsigned)((st >> 30) & 1), (unsigned)((st >> 31) & 1));
+            } else {
+                printf("[MME STATUS] %s arch_status unreadable (privileged 0x12345 or ioctl failed; "
+                       "raw 0x%08x ok=%d)\n", tag, st, ok_st ? 1 : 0);
+            }
+            if (ok_cmd && cmd_rd != 0x12345u) {
+                printf("[MME STATUS] %s cmd shadow 0x%08x (we wrote 0x%03x)\n", tag, cmd_rd, cmd);
+            }
+            // Block dump: the status of a *working* step (nullDesc, qm_idle 1)
+            // against a hung one (real command, qm_idle 0) is the cheapest way
+            // to find what holds the idle line, since only some control-block
+            // fields have named offsets anywhere on disk.
+            if (env_flag("GAUDI_MME_DUMP")) {
+                for (uint32_t off = 0; off < 0x100u; off += 4u) {
+                    uint32_t w = 0;
+                    if (!gaudi_cfg_read(fd, MME_BASE + off, &w) || w == 0 || w == 0x12345u) {
+                        continue;
+                    }
+                    printf("[MME DUMP] %s ctrl+0x%03x = 0x%08x\n", tag, off, w);
+                }
+            }
+        }
         return fired;
     };
 
@@ -10164,7 +10220,8 @@ int rung_mme_hello_mul() {
     bool s1_retired = false;
     printf("[MME MARK] step1 nullDesc begin\n");
     const bool s1_fired = run_step("step1-null", d_null, CMD_NULL, wait1_us, s1_retired,
-                                   /*fence_inc*/ false, /*ecb*/ false, /*abs_msg*/ false, nullptr);
+                                   /*fence_inc*/ false, /*ecb*/ false, /*abs_msg*/ false,
+                                   /*post_null*/ false, nullptr);
     printf("[MME RESULT] step1 nullDesc retired=%d fired=%d\n", s1_retired ? 1 : 0,
            s1_fired ? 1 : 0);
     if (!s1_fired) {
@@ -10220,6 +10277,12 @@ int rung_mme_hello_mul() {
             printf("[MME MASKIDLE] command 0x%03x -> 0x%03x (MmeCmd.maskIdleIndication set)\n",
                    CMD_NORMAL, cmd_mul);
         }
+        // Direct command-word override, for one-variable probes of the MmeCmd
+        // fields (copyAndInc @9, descSel @10, maskIdleIndication @12).
+        if (const char * cv = getenv("GAUDI_MME_CMD"); cv != nullptr && cv[0] != '\0') {
+            cmd_mul = (uint32_t) strtoul(cv, nullptr, 0);
+            printf("[MME CMD] command word overridden: 0x%03x -> 0x%03x\n", CMD_NORMAL, cmd_mul);
+        }
         const char * mul_tag  = fence_inc ? "step2-mul-arm1-pkt"
                                           : (ecb ? "step2-mul-arm2-ecb"
                                                  : (abs_msg ? "step2-mul-arm3-msgabs" : "step2-mul"));
@@ -10246,7 +10309,7 @@ int rung_mme_hello_mul() {
         }
         const bool s2_fired =
             run_step(mul_tag, d_mul, cmd_mul, wait2_us, s2_retired, fence_inc, ecb, abs_msg,
-                     &s2_status);
+                     env_flag("GAUDI_MME_POST_NULL"), &s2_status);
         printf("[MME RESULT] step2 multiply retired=%d fired=%d%s\n", s2_retired ? 1 : 0,
                s2_fired ? 1 : 0,
                fence_inc ? " (M8 arm1 packet CB)"
