@@ -739,9 +739,15 @@ add_custom_target(gemv_q6_k_lanes_pre_k21-elf
 # per-16 scale plane and no min term. Measured 2026-11-03 (single-file -O2,
 # -mllvm -spill-count): 2 columns x 4 j is 0 spill / 35 VRF; the 4-column
 # points spill (tok4_uj4 4352 B / 17 st_l_v, tok4_uj2 2816 B / 11) and 4x8
-# spills 18432 B + 80 B SLM, so the production point is 2_4 and the 4-column
-# points stay card-by-name alternates, deliberately ungated. Names follow the
-# loader's rule: gemv_q6_k_lanes_tok2 -> gemv_q6_k_lanes_tok2_gaudi2.o.
+# spills 18432 B + 80 B SLM.
+# h76 (2026-11-06): the 4-column uj2 point is now the PREFILL DEFAULT
+# (n_tok >= 4, gaudi-ops.cpp): 1.63x n=8 / 1.51x n=512, exact 532/532, and
+# 1B Q4_K_M pp32 +5.27 % e2e; it spills 2816 B / 11 st_l_v, fewer than every
+# other shipped 4-column default, so it ships under an owner-approved COUNTED
+# check_no_vlm exception (ALLOW_VLM=22 — the gate fails if the spill grows).
+# `2_4` stays the n_tok < 4 body and remains a zero-spill gate; 4_4/4_8 stay
+# ungated card-by-name alternates. Names follow the loader's rule:
+# gemv_q6_k_lanes_tok2 -> gemv_q6_k_lanes_tok2_gaudi2.o.
 foreach(pair 2_4 4_4 4_2 4_8)
     string(REPLACE "_" ";" pair_list ${pair})
     list(GET pair_list 0 k43_tok)
@@ -769,15 +775,28 @@ foreach(pair 2_4 4_4 4_2 4_8)
             DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k43_name}_gaudi2.o
             VERBATIM)
         set(K43_ASM ${CMAKE_CURRENT_BINARY_DIR}/${k43_name}_gaudi2.tpcasm)
-        if(pair STREQUAL "2_4")
-            # the production point's pre-card gate: a VLM spill is
-            # sim-invisible (the K41 class). 4 columns regress it, so only the
-            # shipping point is gated; the alternates are card A/Bs by name.
+        if(pair STREQUAL "2_4" OR pair STREQUAL "4_2")
+            # The two shipping points' pre-card gate: a VLM spill is
+            # sim-invisible (the K41 class). `2_4` (n_tok < 4) must be clean;
+            # `4_2` is the h76 prefill default and carries an owner-approved,
+            # COUNTED exception — 2816 B / 11 st_l_v measured on the card,
+            # fewer than every other shipped 4-column default (q4_K 30, q5_K 18,
+            # q4_0 18, mxfp4/iq4_xs 17, q8_0 8). Passing the exact count makes
+            # the exception a record, not a pass: any growth fails the build.
+            if(pair STREQUAL "2_4")
+                set(k43_vlm_allow 0)
+                set(k43_vlm_why "the K43 q6_K tile is VRF-bound: 4 columns spill 2816/4352 B (h45); the 2-column production point measured 0 B, and a VLM spill is invisible to the sim and the mock")
+            else()
+                # 11 st_l_v + 11 ld_l_v = 22 VLM instructions in the dump
+                set(k43_vlm_allow 22)
+                set(k43_vlm_why "h76 promoted the 4-column q6_K prefill point on card measurements: 1.63x n=8 / 1.51x n=512 exact (532/532), 1B Q4_K_M pp32 +5.27 %; it spills 2816 B / 11 st_l_v + 11 ld_l_v, below every other shipped 4-column default (q4_K 30, q5_K 18, q4_0 18, mxfp4/iq4_xs 17, q8_0 8) — owner-approved 2026-11-06. The allowance is recorded so a larger spill fails the build")
+            endif()
             add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k43_name}_gaudi2.vlm-ok
                 COMMAND ${CMAKE_COMMAND}
                         -DASM=${CMAKE_CURRENT_BINARY_DIR}/${k43_name}_gaudi2.tpcasm
                         -DKERNEL=${k43_name}_gaudi2
-                        "-DWHY=the K43 q6_K tile is VRF-bound: 4 columns spill 2816/4352 B (h45); the 2-column production point measured 0 B, and a VLM spill is invisible to the sim and the mock"
+                        -DALLOW_VLM=${k43_vlm_allow}
+                        "-DWHY=${k43_vlm_why}"
                         -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
                 COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/${k43_name}_gaudi2.vlm-ok
                 DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k43_name}_gaudi2.tpcasm

@@ -3411,11 +3411,17 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // K43: q6_K body/tile A/B by name. Empty = the shipped
                     // tiled body; ggml_gemv_q6_k_lanes_pre_k21 is the pre-K21
                     // control and ggml_gemv_q6_k_lanes the untiled control.
-                    // The production tile is two columns wide (4 columns spill
-                    // to VLM), so its dispatch threshold is 2, not 4.
+                    // h76: the 4-column prefill point is the n_tok >= 4 body.
+                    // h75/h76 card: 1.63x n=8 / 1.51x n=512, exact 532/532, and
+                    // 1B Q4_K_M pp32 735.89 -> 774.64 t/s (+5.27 %); it spills
+                    // 2816 B / 11 st_l_v (fewer than every other shipped
+                    // 4-column default) and ships under the counted
+                    // check_no_vlm exception in kernels/CMakeLists.txt. Decode
+                    // and short tiles keep the 2-column/untiled bodies.
                     const char * q6kk    = q6k ? seams.q6k : nullptr;
                     const bool   q6kk_on = q6kk != nullptr && q6kk[0] != '\0';
                     const bool   q6k_tok = q6k && n_tok >= 2;
+                    const bool   q6k_tok4 = q6k && n_tok >= 4;
                     // K38: IQ4_XS ships untiled and tiled like MXFP4
                     const char * iqxk    = iqx ? seams.iqx : nullptr;
                     const bool   iqxk_on = iqxk != nullptr && iqxk[0] != '\0';
@@ -3436,8 +3442,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                                    : (iqx_tok ? "ggml_gemv_iq4_xs_lanes_tok4"
                                                               : "ggml_gemv_iq4_xs_lanes"))
                                          : q6k ? (q6kk_on ? q6kk
-                                                          : (q6k_tok ? "ggml_gemv_q6_k_lanes_tok2"
-                                                                     : "ggml_gemv_q6_k_lanes"))
+                                                          : (q6k_tok4 ? "ggml_gemv_q6_k_tok4_uj2"
+                                                                      : (q6k_tok ? "ggml_gemv_q6_k_lanes_tok2"
+                                                                                 : "ggml_gemv_q6_k_lanes")))
                                          : mx ? (mxk_on ? mxk
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
                                                              : "ggml_gemv_mxfp4_lanes"))
