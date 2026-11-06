@@ -3397,6 +3397,236 @@ int rung_fence_cycle() {
     return (ok_a && ok_b) ? 0 : 1;
 }
 
+// ⑥⅞ signal_wait (S26, h73, 2026-11-06): is a DRIVER signal CS ordered after
+// the engine?
+//
+// The vendor's dependency primitive is not a CB packet at all: Synapse calls
+// hlthunk_signal_submission on the producing queue and hlthunk_wait_for_signal
+// on the consuming one (physical_queues_manager.cpp:583 and :757; KMD flags
+// HL_CS_FLAGS_SIGNAL 0x2 / HL_CS_FLAGS_WAIT 0x4). If that pair is engine-ordered
+// it replaces the whole monitor/fence/publish carrier; if it is not, it is the
+// V2 failure again (FINDINGS §27.23) and the route dies before a rewrite.
+//
+// Test: K launches on q0, each adding 1 to an SOB (desc.so.message 0x80000001),
+// then signal on q0, wait on q1, then read the SOB. Ordered => exactly K.
+// K=0 is the control (must still retire). No monitors, no fence, no CB wait.
+int rung_signal_wait() {
+    uint32_t env_u32(const char * name, uint32_t dflt);
+
+    struct sw_wait_data {
+        union {
+            uint64_t * signal_seq_arr;
+            uint64_t   encaps_signal_seq;
+        };
+        uint32_t signal_seq_nr;
+        uint32_t queue_index;
+        uint32_t flags;
+        uint32_t collective_engine_id;
+        uint32_t encaps_signal_offset;
+    };
+    struct sw_wait_in {
+        void *    chunks_restore;
+        uint32_t  num_chunks_restore;
+        uint64_t *hlthunk_wait_for_signal;
+        uint32_t  num_wait_for_signal;
+        uint32_t  flags;
+    };
+    struct sw_wait_out {
+        uint64_t seq;
+        uint32_t status;
+    };
+    struct sw_signal_in {
+        void *   chunks_restore;
+        uint32_t num_chunks_restore;
+        uint32_t queue_index;
+        uint32_t flags;
+    };
+    struct sw_signal_out {
+        uint64_t seq;
+        uint32_t status;
+        uint32_t sob_base_addr_offset;
+        uint16_t sob_count_before_submission;
+    };
+    using signal_pfn = int (*)(int, sw_signal_in *, sw_signal_out *);
+    using wait_pfn   = int (*)(int, sw_wait_in *, sw_wait_out *);
+
+    void * lib = dlopen("libhl-thunk.so", RTLD_NOW);
+    if (lib == nullptr) {
+        printf("[SW FAIL] dlopen libhl-thunk.so: %s\n", dlerror());
+        return 1;
+    }
+    auto fp_signal = (signal_pfn) dlsym(lib, "hlthunk_signal_submission");
+    auto fp_wait   = (wait_pfn) dlsym(lib, "hlthunk_wait_for_signal");
+    if (fp_signal == nullptr || fp_wait == nullptr) {
+        printf("[SW FAIL] dlsym: signal=%p wait=%p\n", (void *) fp_signal, (void *) fp_wait);
+        return 1;
+    }
+    printf("[SW API] hlthunk_signal_submission %p, hlthunk_wait_for_signal %p\n", (void *) fp_signal,
+           (void *) fp_wait);
+
+    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    hlthunk_session s;
+    if (fd < 0 || !s.attach(fd)) {
+        printf("[SW FAIL] no session\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+
+    const uint32_t q0    = g_qid_override ? g_qid_override : gaudi2_tpc_qid(18);
+    const uint32_t q1    = q0 + 4;
+    const uint32_t dcore = gaudi2_qid_dcore(q0);
+    const uint32_t k     = env_u32("GAUDI_SW_K", 200);
+
+    smsync::sm_ids & id_pool = smsync::sm_ids::instance();
+    if (!id_pool.ensure(fd, dcore, &s.hw_ip())) {
+        printf("[SW FAIL] sm id pool dcore %u\n", dcore);
+        return 1;
+    }
+    id_pool.acquire(dcore, 1);  // id 0 is the FW's
+    const smsync::sm_id_range own = id_pool.acquire(dcore, 1);
+    const uint32_t            sob = own.sob;
+
+    const auto submit_wait = [&](const cb::builder & b, uint32_t qid) -> bool {
+        hlthunk_session::cb_buffer cbs{};
+        uint32_t                   pay = (uint32_t) b.bytes().size();
+        if (!s.alloc_cb(cbs, pay)) {
+            return false;
+        }
+        memcpy(cbs.host, b.bytes().data(), pay);
+        const uint64_t seq = s.submit_group(&cbs, &pay, 1, qid);
+        uint32_t       st  = 0xFFFF;
+        const bool     ok  = seq != 0 && s.wait(seq, g_timeout_us, &st);
+        s.free_cb(cbs);
+        return ok;
+    };
+
+    cb::builder z;
+    z.msg_long(smsync::sob_addr(dcore, sob), sm_objs::SOB_LONG_RESET, cb::barrier::none);
+    z.msg_long(smsync::sob_addr(dcore, sob), 0, cb::barrier::none);
+    z.nop();
+    if (!submit_wait(z, q0)) {
+        printf("[SW FAIL] SOB reset\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // stage the signal kernel and build ONE launch CB that adds 1 to the SOB
+    char def_path[512];
+    snprintf(def_path, sizeof(def_path), "%s/signal_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
+    const char * path = getenv("GAUDI_SIGNAL_TEXT");
+    if (path == nullptr || path[0] == '\0') {
+        path = access(def_path, R_OK) == 0 ? def_path : "kernels/signal_gaudi2.o";
+    }
+    FILE * f = path != nullptr ? fopen(path, "rb") : nullptr;
+    if (f == nullptr) {
+        printf("[SW FAIL] no kernel at %s\n", path != nullptr ? path : "(null)");
+        hlthunk_close(fd);
+        return 1;
+    }
+    std::vector<uint8_t> elf;
+    {
+        uint8_t chunk[4096];
+        size_t  got;
+        while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+            elf.insert(elf.end(), chunk, chunk + got);
+        }
+        fclose(f);
+    }
+    tpc_elf     tpc;
+    std::string err;
+    if (!load_tpc_elf(elf.data(), elf.size(), tpc, err)) {
+        printf("[SW FAIL] %s\n", err.c_str());
+        hlthunk_close(fd);
+        return 1;
+    }
+    hlthunk_hw_ip_info hw{};
+    if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
+        printf("[SW FAIL] hw_ip\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t        sram = hw.sram_base_address;
+    const uint64_t        k_va = sram, v_va = sram + 0x10000, c_va = sram + 0x20000;
+    std::vector<uint32_t> val(1, 0x1234u), ctl(1, 0);
+    if (!sram_write(fd, s, k_va, tpc.tpc_binary, tpc.tpc_binary_size, "kernel") ||
+        !sram_write(fd, s, v_va, val.data(), sizeof(uint32_t), "value") ||
+        !sram_write(fd, s, c_va, ctl.data(), sizeof(uint32_t), "control")) {
+        printf("[SW FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    tpc::desc d        = {};
+    d.tensors[0]       = tpc::make_tensor_1d(v_va, 1, 4);
+    d.tensors[1]       = tpc::make_tensor_1d(c_va, 1, 4);
+    d.so.message       = 0x80000001u;  // add 1 on retirement (proven, §15)
+    d.so.addr          = 0xFC100000u + (dcore < 4 ? dcore : 0u) * 0x200000u + sob * 4u;
+    d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
+    d.k.kernel_base_hi = (uint32_t) (k_va >> 32);
+    d.k.tid[0][1]      = 1;
+    d.k.kernel_config  = tpc::default_kernel_config(0);
+    cb::builder launch;
+    tpc::build_program(launch, d, k_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true);
+
+    std::vector<hlthunk_session::cb_buffer> held;
+    std::vector<uint64_t>                   seqs;
+    for (uint32_t i = 0; i < k; i++) {
+        hlthunk_session::cb_buffer cbs{};
+        uint32_t                   pay = (uint32_t) launch.bytes().size();
+        if (!s.alloc_cb(cbs, pay)) {
+            printf("[SW FAIL] launch cb %u\n", i);
+            hlthunk_close(fd);
+            return 1;
+        }
+        memcpy(cbs.host, launch.bytes().data(), pay);
+        held.push_back(cbs);
+        seqs.push_back(s.submit_group(&cbs, &pay, 1, q0));
+        if (seqs.back() == 0) {
+            printf("[SW FAIL] submit %u\n", i);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    // the two driver calls under test
+    sw_signal_in  sin{};
+    sw_signal_out sout{};
+    sin.queue_index = q0;
+    const int rc_sig = fp_signal(fd, &sin, &sout);
+
+    sw_wait_data wd{};
+    sw_wait_in   win{};
+    sw_wait_out  wout{};
+    wd.signal_seq_arr = &sout.seq;
+    wd.signal_seq_nr  = 1;
+    wd.queue_index    = q1;
+    win.hlthunk_wait_for_signal = (uint64_t *) &wd;
+    win.num_wait_for_signal     = 1;
+    const int rc_wait = rc_sig == 0 ? fp_wait(fd, &win, &wout) : -1;
+
+    uint32_t st   = 0xFFFF;
+    bool     ok_w = false;
+    if (rc_wait == 0) {
+        ok_w = s.wait(wout.seq, g_timeout_us, &st);
+    }
+
+    uint32_t sob_now = 0;
+    gaudi_cfg_read(fd, smsync::sob_addr(dcore, sob), &sob_now);
+    printf("[SW] K=%u signal rc=%d (seq %llu) wait rc=%d (seq %llu, %s, status 0x%x) -> sob %u\n", k,
+           rc_sig, (unsigned long long) sout.seq, rc_wait, (unsigned long long) wout.seq,
+           ok_w ? "retired" : "STALLED", st, sob_now);
+
+    for (auto & c : held) {
+        s.free_cb(c);
+    }
+    hlthunk_close(fd);
+    const bool pass = (rc_sig == 0) && (rc_wait == 0) && ok_w && sob_now == k;
+    printf("[SW %s] %s\n", pass ? "PASS" : "FAIL",
+           pass ? "signal CS retires after the engine: ordered"
+                : (sob_now < k ? "signal did NOT wait for the engine (V2 failure, §27.23)"
+                               : "unexpected"));
+    return pass ? 0 : 1;
+}
+
 int rung_so_signal() {
     char def_path[512];
     snprintf(def_path, sizeof(def_path), "%s/signal_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
@@ -10106,6 +10336,8 @@ int main(int argc, char ** argv) {
         rc = rung_sob_chain();
     } else if (rung == "sob_fence0") {
         rc = rung_sob_fence0();
+    } else if (rung == "signal_wait") {
+        rc = rung_signal_wait();
     } else if (rung == "fence_cycle") {
         rc = rung_fence_cycle();
     } else if (rung == "fence_multi") {
