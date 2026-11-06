@@ -1029,7 +1029,7 @@ class hlthunk_launcher final : public launcher {
                         }
                         if (gate_ok && !forward) {
                             // S26: the gate. No launch, no spin, no cache traffic.
-                            if (!batch_push_arm_fence(qid, dcore, pq, pq_end, oseq, carry)) {
+                            if (!batch_push_arm_fence(qid, dcore, pq, pq_end, oseq, carry, deps)) {
                                 return -1;
                             }
                         } else {
@@ -2761,7 +2761,8 @@ class hlthunk_launcher final : public launcher {
     //     the previous cycle's 127 satisfies the new cycle's `>= 1`, so a
     //     separate reset CS zeroes the objects first (item 0).
     bool batch_push_arm_fence(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & pq,
-                              const std::vector<uint32_t> & pq_end, uint32_t oseq, uint64_t carry) {
+                              const std::vector<uint32_t> & pq_end, uint32_t oseq, uint64_t carry,
+                              const std::vector<uint32_t> & deps) {
         // h68: one monitor SET per arm, not per queue — and the slot must be
         // counted independently of order_arms_, which only the leading-CS form
         // populates. Using order_arms_.size() here gave EVERY arm in the vendor
@@ -2857,6 +2858,70 @@ class hlthunk_launcher final : public launcher {
                 order_reset_qid_[dcore] = qid;
             }
             return true;
+        }
+        // h69 §27.32: print the fence bookkeeping as VALUES, per emitted arm,
+        // as of the arm's own build position. §27.31's `[s26-fwd]` boolean hid
+        // them, and a stale `order_op_end_count` reads as a small "safe" number.
+        //   arm@      this gate chunk's index in the flattened pass chunk list;
+        //   dep/q     the dependency op and the producer queue it runs on;
+        //   op_end    order_op_end_count(dep, q) — the map lookup the target
+        //             came from;
+        //   target    the launch count the monitor fires at (n_done, 1-based);
+        //   live      order_launch_idx_[q] at THIS arm's build position;
+        //   chunks    order_launch_chunk_[q].size() — launches with a real
+        //             chunk in the pass image (a live > chunks split is
+        //             hypothesis 2: the index advanced for a launch that is
+        //             not in the list);
+        //   need@     the chunk index of launch (target-1), the one the monitor
+        //             needs, or "none" when that launch has no chunk yet;
+        //   gate_live order_q_gate_live_[q] — the FIRST gate's launch count on
+        //             q, i.e. the launches behind that gate;
+        //   safe      target <= live at this build position (the pre-registered
+        //             falsifier's condition).
+        if (env_on("GGML_GAUDI_ORDER_FENCE_TRACE")) {
+            const uint32_t arm_chunk = (uint32_t) batch_chunks_.size();
+            for (uint32_t dep : deps) {
+                const batch_op_rec & rec = batch_op_recs_[dep];
+                for (uint32_t p = 0; p < rec.parts && p < rec.qids.size(); p++) {
+                    const uint32_t q = rec.qids[p];
+                    if (q == qid) {
+                        continue;  // same-queue: ordered by FIFO, not by an arm
+                    }
+                    const auto pit = std::find(pq.begin(), pq.end(), q);
+                    if (pit == pq.end()) {
+                        continue;  // cross-dcore or over the producer cap: spin path
+                    }
+                    const size_t   k      = (size_t) (pit - pq.begin());
+                    const auto     lit    = order_launch_idx_.find(q);
+                    const uint32_t live   = lit != order_launch_idx_.end() ? lit->second : 1u;
+                    const uint32_t target = (order_target_live_ || pq_end[k] == 0)
+                                                ? std::max(1u, live)
+                                                : pq_end[k];
+                    const auto     cit    = order_launch_chunk_.find(q);
+                    const uint32_t chunks = cit == order_launch_chunk_.end()
+                                                ? 0u
+                                                : (uint32_t) cit->second.size();
+                    char need[24];
+                    if (cit != order_launch_chunk_.end() && target >= 1u &&
+                        target <= cit->second.size()) {
+                        snprintf(need, sizeof(need), "%u", cit->second[target - 1u]);
+                    } else {
+                        snprintf(need, sizeof(need), "none");
+                    }
+                    const auto git = order_q_gate_live_.find(q);
+                    char       gl[16];
+                    if (git == order_q_gate_live_.end()) {
+                        snprintf(gl, sizeof(gl), "none");
+                    } else {
+                        snprintf(gl, sizeof(gl), "%u", git->second);
+                    }
+                    fprintf(stderr,
+                            "[s26-bk] arm@%u cq%u dc%u edge=%u dep%u q%u op_end=%u target=%u "
+                            "live=%u chunks=%u need@=%s gate_live=%s safe=%d\n",
+                            arm_chunk, qid, dcore, edge_val, dep, q, order_op_end_count(dep, q),
+                            target, live, chunks, need, gl, (target <= live) ? 1 : 0);
+                }
+            }
         }
         for (uint32_t i = 0; i < pq.size(); i++) {
             // A monitor that already fired keeps a status bit, and the launcher
