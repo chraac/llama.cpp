@@ -165,6 +165,8 @@ class hlthunk_launcher final : public launcher {
         // CP_FENCE<i>_RDATA_<stream>, then packet_fence. Only same-dcore
         // dependencies qualify: an SM monitor watches its own dcore's SOBs.
         order_fence_ = env_on("GGML_GAUDI_ORDER_FENCE");
+        // h69: cached, because the per-chunk kind census asks once per chunk
+        order_trace_ = env_on("GGML_GAUDI_ORDER_FENCE_TRACE");
         // one-variable probe (§16): move ONLY the descriptor's SO address and
         // keep so.message = 0, i.e. no ordering signal at all. If the plain path
         // stays coherent the address is free and the carrier's breakage is the
@@ -1252,6 +1254,8 @@ class hlthunk_launcher final : public launcher {
                         if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
                             return -1;
                         }
+                        // p.so_msg is fence_so_value(gen, lidx) = (gen<<8)|lidx
+                        order_tag('L', p.so_msg & 0xFFu);
                     }
                     // h29: this partition's own word is now pending on its
                     // queue; the next chunk pushed there publishes it (or the
@@ -1704,6 +1708,7 @@ class hlthunk_launcher final : public launcher {
     order_dbg_arm                     order_dbg_last_ = {};
     std::vector<order_dbg_arm>        order_dbg_all_;   // h68: this pass's arms, for the poll
     long                              order_poll_ms_  = 0;  // GGML_GAUDI_ORDER_FENCE_POLL
+    bool                              order_trace_    = false;  // cached GGML_GAUDI_ORDER_FENCE_TRACE
     // S26: 24 monitor ids (6 queues x 4 producers) taken ONCE per dcore from
     // the process-wide pool. A raw base at 1024 never fired (out of range) and
     // a low one collided with the completion DB (LIN_DMA failure), so the ids
@@ -1783,6 +1788,37 @@ class hlthunk_launcher final : public launcher {
     }
     static constexpr uint32_t     order_reset_mon_off = 1100;  // monitor ids for the reset action
     hlthunk_session::cb_buffer    order_rst_cb_{};
+    // h69 §27.34: the pass structure, kept for the stall dump. The chunk list
+    // and its maps are cleared right after submission, so the only way to see
+    // what physically preceded a launch at the stall is a snapshot taken then.
+    // `kind` is 'L' launch, 'G' gate, 'W' wait_idx, 'P' publish/signal, '?'
+    // anything else; `arg` carries the launch index for 'L'.
+    std::vector<char>                 order_chunk_kind_;
+    std::vector<uint32_t>             order_chunk_arg_;
+    struct order_stall_snap {
+        bool                                                valid = false;
+        uint32_t                                            pass  = 0;
+        uint32_t                                            gen   = 0;
+        std::vector<hlthunk_session::cb_at>                 chunks;
+        std::vector<char>                                   kind;
+        std::vector<uint32_t>                               arg;
+        std::vector<uint32_t>                               cuts;
+        std::unordered_map<uint32_t, std::vector<uint32_t>> launch;
+        std::vector<order_fence_pos>                        fence;
+        std::vector<order_dbg_arm>                          arms;
+        std::vector<uint64_t>                               seqs;
+    } order_stall_snap_;
+    void order_tag(char k, uint32_t a) {
+        if (!order_trace_) {
+            return;
+        }
+        while (order_chunk_kind_.size() + 1u < batch_chunks_.size()) {
+            order_chunk_kind_.push_back('?');  // a chunk pushed without a tag
+            order_chunk_arg_.push_back(0);
+        }
+        order_chunk_kind_.push_back(k);
+        order_chunk_arg_.push_back(a);
+    }
     // item 1: the chunk index of every arm CB pushed this pass. The pass image
     // is staged once and submitted at flush, so the split points are recorded
     // here and turned into CS ranges at submit time (an arm must be in a CS
@@ -2588,6 +2624,7 @@ class hlthunk_launcher final : public launcher {
         b.align_to(64);
         const bool pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
         if (pushed) {
+            order_tag('P', qid);  // publish: signals the queue's next word
             pub_chunks_++;
         }
         return pushed;
@@ -2831,6 +2868,7 @@ class hlthunk_launcher final : public launcher {
                 if (!batch_push(s.bytes().data(), s.bytes().size(), pq[i])) {
                     return false;
                 }
+                order_tag('P', edge_val);  // producer-side fence-register write
             }
             if (!order_fence_nowait_) {
                 cb::builder g;
@@ -2844,6 +2882,7 @@ class hlthunk_launcher final : public launcher {
                 if (!batch_push(g.bytes().data(), g.bytes().size(), qid)) {
                     return false;
                 }
+                order_tag('G', edge_val);
             }
             fence_arms_++;
             order_dbg_last_.cqid  = qid;
@@ -3033,6 +3072,7 @@ class hlthunk_launcher final : public launcher {
                     if (!batch_push(s.bytes().data(), s.bytes().size(), pq[0])) {
                         return false;
                     }
+                    order_tag('P', 1);
                     f.fence(0, 0, 1, cb::barrier::none);
                 } else if (order_fence_probe_ == 2) {
                     f.msg_long(order_fence_addr(qid, 0), 1, cb::barrier::eng);
@@ -3045,6 +3085,7 @@ class hlthunk_launcher final : public launcher {
                 if (!batch_push(f.bytes().data(), f.bytes().size(), qid)) {
                     return false;
                 }
+                order_tag('G', (uint32_t) order_fence_probe_);
                 fence_arms_++;
                 return true;
             }
@@ -3080,6 +3121,7 @@ class hlthunk_launcher final : public launcher {
             if (!batch_push(f.bytes().data(), f.bytes().size(), qid)) {
                 return false;
             }
+            order_tag('G', edge_val);
             fence_arms_++;
             {
                 order_fence_pos fp{};
@@ -3206,7 +3248,11 @@ class hlthunk_launcher final : public launcher {
                    cb::barrier::eng);
         b.nop();
         b.align_to(64);
-        return batch_push(b.bytes().data(), b.bytes().size(), qid);
+        if (!batch_push(b.bytes().data(), b.bytes().size(), qid)) {
+            return false;
+        }
+        order_tag('S', value);  // ordering-SO signal (completion value)
+        return true;
     }
 
     // Copy an arm CB into the pass's device-resident arm buffer. One slot per
@@ -3307,6 +3353,7 @@ class hlthunk_launcher final : public launcher {
         b.align_to(64);
         const bool pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
         if (pushed) {
+            order_tag('W', qid);  // wait_idx: spins on the indexed dep words
             wait_chunks_++;
             if (carry != 0) {
                 behalf_chunks_++;
@@ -3358,7 +3405,11 @@ class hlthunk_launcher final : public launcher {
             }
         }
         b.align_to(64);
-        return batch_push(b.bytes().data(), b.bytes().size(), qid);
+        if (!batch_push(b.bytes().data(), b.bytes().size(), qid)) {
+            return false;
+        }
+        order_tag('W', dep_op);  // spin on one dep op's words
+        return true;
     }
 
     static double prof_now_us() {
@@ -3464,6 +3515,117 @@ class hlthunk_launcher final : public launcher {
 
     // retire the pass that is executing (none = no-op) and close its profiler
     // row. Both the next flush and synchronize() call this.
+    // h69 §27.34: at a stalled CS, dump the pass that built it instead of
+    // inferring it — per queue, every chunk in global order with its kind, the
+    // gates with what they wait for, the arm words decoded from the encoder
+    // (sm_objs::mon_arm_word: sid:8@0 | mask:8@8 | sop:1@16 | sod:15@17), the
+    // producers' SOBs and the consumer queues' fence registers.
+    bool order_dbg_read(uint64_t addr, uint32_t * out) {
+        hl_debug_args mode{};
+        mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+        mode.enable = 1;
+        hlthunk_debug(session_->fd(), &mode);
+        hl_debug_params_read_block rb{};
+        rb.cfg_address = addr;
+        rb.user_address = (uint64_t) (uintptr_t) out;
+        rb.size         = 4;
+        hl_debug_args d{};
+        d.op        = GAUDI_HL_DEBUG_OP_READBLOCK;
+        d.input_ptr = (uint64_t) (uintptr_t) &rb;
+        d.input_size = sizeof(rb);
+        return hlthunk_debug(session_->fd(), &d) == 0;
+    }
+    static const char * order_kind_name(char k) {
+        switch (k) {
+            case 'L': return "launch";
+            case 'G': return "gate";
+            case 'W': return "wait_idx";
+            case 'P': return "publish";
+            default:  return "other";
+        }
+    }
+    void order_dump_stall(uint64_t seq) {
+        const order_stall_snap & s = order_stall_snap_;
+        if (!s.valid) {
+            fprintf(stderr, "[s26-stall] CS %llu: no pass snapshot\n", (unsigned long long) seq);
+            return;
+        }
+        fprintf(stderr, "[s26-stall] CS %llu: pass %u gen %u, %zu chunks in %zu CS",
+                (unsigned long long) seq, s.pass, s.gen, s.chunks.size(), s.seqs.size());
+        for (size_t i = 0; i + 1 < s.cuts.size(); i++) {
+            fprintf(stderr, "%s%u..%u", i == 0 ? " | chunks " : ",", s.cuts[i], s.cuts[i + 1] - 1u);
+        }
+        fprintf(stderr, "\n");
+        // the arm words, decoded from the encoder (not from a guessed layout)
+        for (const auto & a : s.arms) {
+            const uint32_t sid  = a.armw & 0xFFu;
+            const uint32_t mask = (a.armw >> 8) & 0xFFu;
+            const uint32_t sop  = (a.armw >> 16) & 1u;
+            const uint32_t sod  = (a.armw >> 17) & 0x7FFFu;
+            uint32_t       bit  = 0;
+            while (bit < 8u && ((mask >> bit) & 1u) != 0) {  // mask is one-hot CLEAR
+                bit++;
+            }
+            fprintf(stderr,
+                    "[s26-stall] arm cq%u dc%u mon%u edge=%u word=0x%08x sid=%u mask=0x%02x "
+                    "sop=%u(0:>=,1:==) sod=0x%x sob_id=%u prods=",
+                    a.cqid, a.dcore, a.mon0, a.edge, a.armw, sid, mask, sop, sod,
+                    (uint32_t) ((sid << 3) | bit));
+            for (uint32_t j = 0; j < a.npq && j < 4; j++) {
+                fprintf(stderr, "%s%u", j == 0 ? "" : ",", a.pq[j]);
+            }
+            fprintf(stderr, "\n");
+        }
+        // every queue's chunk list, in the pass's global chunk order
+        std::vector<uint32_t> qs;
+        for (const auto & c : s.chunks) {
+            if (std::find(qs.begin(), qs.end(), c.qid) == qs.end()) {
+                qs.push_back(c.qid);
+            }
+        }
+        for (uint32_t q : qs) {
+            fprintf(stderr, "[s26-stall] q%u:", q);
+            for (size_t i = 0; i < s.chunks.size(); i++) {
+                if (s.chunks[i].qid != q) {
+                    continue;
+                }
+                const char     k = i < s.kind.size() ? s.kind[i] : '?';
+                const uint32_t a = i < s.arg.size() ? s.arg[i] : 0u;
+                if (k == 'L') {
+                    fprintf(stderr, " %zu:L#%u", i, a);
+                } else {
+                    fprintf(stderr, " %zu:%c", i, k);
+                }
+            }
+            fprintf(stderr, "\n");
+        }
+        // gates: their arm threshold (the fence packet itself is target=1, dec=1)
+        for (const auto & fp : s.fence) {
+            fprintf(stderr, "[s26-stall] gate@%u cq%u wait:", fp.chunk, fp.cqid);
+            for (uint32_t i = 0; i < fp.n; i++) {
+                fprintf(stderr, " q%u>=%u", fp.pq[i], fp.target[i]);
+            }
+            fprintf(stderr, " (fence target=1 dec=1)\n");
+        }
+        // producers' SOBs and every consumer queue's four fence registers
+        fprintf(stderr, "[s26-stall] sob:");
+        for (uint32_t q : qs) {
+            uint32_t v = 0;
+            const bool r = order_dbg_read(0x1000007F00000000ull | order_so_off(gaudi2_qid_dcore(q), q), &v);
+            fprintf(stderr, " q%u=0x%x%s", q, v, r ? "" : "!");
+        }
+        fprintf(stderr, "\n[s26-stall] fence:");
+        for (uint32_t q : qs) {
+            fprintf(stderr, " cq%u=", q);
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t v = 0;
+                const bool r = order_dbg_read(order_fence_addr(q, i), &v);
+                fprintf(stderr, "%s0x%x%s", i == 0 ? "" : ",", v, r ? "" : "!");
+            }
+        }
+        fprintf(stderr, "\n");
+    }
+
     bool batch_wait_inflight() {
         if (batch_inflight_.empty()) {
             return true;
@@ -3478,6 +3640,7 @@ class hlthunk_launcher final : public launcher {
             if (!session_->wait(seq, hlthunk_session::batch_timeout_us(), &st)) {
                 GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u)\n",
                                (unsigned long long) seq, st);
+                order_dump_stall(seq);
                 ok = false;
             }
         }
@@ -3707,6 +3870,22 @@ class hlthunk_launcher final : public launcher {
             }
             if (ok) {
                 fence_splits_ += pass_seqs.size();
+                // h69 §27.34: keep the pass that was just submitted. The chunk
+                // list and its maps are cleared before the deferred wait runs,
+                // so a stalled CS could otherwise not be explained at all.
+                if (order_trace_) {
+                    order_stall_snap_.valid  = true;
+                    order_stall_snap_.pass   = batch_passes_;
+                    order_stall_snap_.gen    = smsync::fence_generation(batch_passes_);
+                    order_stall_snap_.chunks = batch_chunks_;
+                    order_stall_snap_.kind   = order_chunk_kind_;
+                    order_stall_snap_.arg    = order_chunk_arg_;
+                    order_stall_snap_.cuts   = cuts;
+                    order_stall_snap_.launch = order_launch_chunk_;
+                    order_stall_snap_.fence  = order_fence_pos_;
+                    order_stall_snap_.arms   = order_dbg_all_;
+                    order_stall_snap_.seqs   = pass_seqs;
+                }
             }
         }
         if (ok && env_on("GGML_GAUDI_ORDER_FENCE_TRACE")) {
@@ -3925,6 +4104,8 @@ class hlthunk_launcher final : public launcher {
         order_fence_pos_.clear();
         order_arm_seq_ = 0;
         order_dbg_all_.clear();
+        order_chunk_kind_.clear();  // §27.34: the stall dump owns its own copy
+        order_chunk_arg_.clear();
         batch_pub_pending_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
