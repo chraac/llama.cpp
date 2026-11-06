@@ -7153,7 +7153,8 @@ int rung_bmon_probe() {
         return 1;
     }
     const uint64_t probe_bytes = (uint64_t) runs * f.plane_bytes;
-    const double   gbps        = (double) probe_bytes / (med * 1e-6) / 1e9;
+    // med is the PER-LAUNCH median, so the rate uses one plane, not runs x plane
+    const double   gbps        = (double) f.plane_bytes / (med * 1e-6) / 1e9;
 
     // 4. "read": on this driver enable=0 clears the block and writes no output
     uint64_t out[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -7190,8 +7191,8 @@ int rung_bmon_probe() {
     for (int i = 0; i < 8; i++) {
         any = any || out[i] != 0;
     }
-    printf("[BMON] wall %.1f us/run median (min %.1f max %.1f) -> %.1f GB/s |"
-           " N x plane = %.2f MB\n",
+    printf("[BMON] wall %.1f us/run median (min %.1f max %.1f) -> %.1f GB/s per launch |"
+           " N x plane = %.2f MB total\n",
            med, lo, hi, gbps, probe_bytes / 1e6);
     if (any) {
         const double ratio = out[0] != 0 ? (double) out[0] / (double) probe_bytes : 0.0;
