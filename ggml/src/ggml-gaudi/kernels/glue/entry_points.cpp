@@ -1912,10 +1912,15 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_MXFP4:
                     return ggml::gaudi::glue::instantiate_gemv_mxfp4(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K:
-                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2:
-                    // same operands and index space as the untiled kernel;
-                    // the tile is internal to the loop nest
                     return ggml::gaudi::glue::instantiate_gemv_q6_k(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2:
+                    // h83: this fell through to the Q6_K case and so
+                    // instantiated the SHIPPED decode blob -- the Tok2* sim
+                    // cases were proving nothing about the tok2 body. Same
+                    // operands and index space as the untiled kernel; the tile
+                    // is internal to the loop nest, so only the blob differs.
+                    return ggml::gaudi::glue::instantiate_gemv_q6_k(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST:
                     // h79: same operands and index space, only the loop nest
                     // differs; the blob is its own ELF so the check runs the

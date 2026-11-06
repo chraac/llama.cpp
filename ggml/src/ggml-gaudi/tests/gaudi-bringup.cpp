@@ -6734,8 +6734,13 @@ int rung_stream_probe() {
     // arms instead of charging the sequential formula for a sparse walk
     uint64_t payloads_per_row = 0;
     if (stride_arm) {
+        // the hot loop reads eight payloads per 8*s block; the tail loop in the
+        // kernel steps by `s` (not 64) and runs while k + 64 <= K, so it issues
+        // (rem-64)/s + 1 payloads and none when rem < 64 -- charging rem/64
+        // would over-count traffic (and inflate GB/s) at every stride > 64.
         const uint64_t block = (uint64_t) 8u * stride;
-        payloads_per_row = (k / block) * 8u + ((k % block) + 63u) / 64u;
+        const uint64_t rem   = k % block;
+        payloads_per_row = (k / block) * 8u + (rem >= 64u ? (rem - 64u) / stride + 1u : 0u);
     }
     const double traffic = stride_arm ? (double) n * (double) payloads_per_row * 256.0
                                       : triad ? 3.0 * plane_bytes : (double) plane_bytes;
