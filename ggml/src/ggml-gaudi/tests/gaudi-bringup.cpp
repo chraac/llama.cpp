@@ -1438,9 +1438,12 @@ int rung_arc_queue() {
     dump_regs("1s later");  // checkpoint_idx / log_buf_ci movement = FW alive
     dump_q("idle    ");
 
-    // push a NOP envelope (8 bytes: opcode 1, pad 0) x3 and watch the queue
+    // push a NOP envelope (8 bytes: opcode 1, pad 0) x3 and watch the queue.
+    // GAUDI_ARCQ_NOPUSH=1 is the control: same wall-clock, no push, so a canary
+    // that still goes 0 -> 1 is the FW's own (slow) init, not our consumption.
+    const bool push = !env_flag("GAUDI_ARCQ_NOPUSH");
     uint32_t nop_cmd[2] = { 1 /* SCHED_ARC_CMD_NOP */, 0 };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < (push ? 3 : 0); i++) {
         hl_debug_params_scheduler sched{};
         sched.cpu_id   = 0;
         sched.queue_id = 0;
