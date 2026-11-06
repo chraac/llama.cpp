@@ -136,7 +136,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // (same operands and index space as GEMV_Q6_K; only the loop nest differs).
     // Own ELF so the shipped body stays loadable as the A/B control.
     GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST = 51,
-    GGML_GAUDI2_KERNEL_COUNT    = 52,
+    // h82: the q8_0 split-K tok2 prefill body with the K21 int5 walker on the
+    // weight index. Same operands/index space; own ELF so the shipped body is
+    // still the A/B control and the sim can prove the diet exact.
+    GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET = 52,
+    GGML_GAUDI2_KERNEL_COUNT    = 53,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

@@ -20,6 +20,8 @@ using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK;
 // body plus the tile scaffolding), tok2 the shipping candidate.
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK1;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2;
+// h82: the tok2 body with the K21 walker on the weight index (own ELF).
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_REDUCE_SPLITK;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
@@ -165,3 +167,12 @@ TEST(GemvQ8SplitkGaudi2, Tok2K64N300T3) { run_splitk_case(64, 300, 3, GGML_GAUDI
 TEST(GemvQ8SplitkGaudi2, Tok2K64N300T5) { run_splitk_case(64, 300, 5, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2); }
 TEST(GemvQ8SplitkGaudi2, Tok2K64N512T1) { run_splitk_case(64, 512, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2); }
 TEST(GemvQ8SplitkGaudi2, Tok2K32N256T2) { run_splitk_case(32, 256, 2, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2); }
+
+// h82: the same geometry with the walked weight index. The walker only changes
+// how each load's coordinate is formed, so the partials must be exact against
+// the same reference -- and the multi-block cases (K64/K96, nb=2/3) are what
+// prove the walker re-initializes per b block instead of running off the row.
+TEST(GemvQ8SplitkGaudi2, DietK64N300T3)   { run_splitk_case(64, 300, 3, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET); }
+TEST(GemvQ8SplitkGaudi2, DietK64N512T1)   { run_splitk_case(64, 512, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET); }
+TEST(GemvQ8SplitkGaudi2, DietK96N300Tail) { run_splitk_case(96, 300, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET); }
+TEST(GemvQ8SplitkGaudi2, DietK256N16)     { run_splitk_case(256, 16, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET); }

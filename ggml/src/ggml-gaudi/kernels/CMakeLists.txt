@@ -710,6 +710,53 @@ foreach(t 1 2)
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.o ${K44_ASM})
 endforeach()
 
+# h82: the tok2 split-K body with the K21 walker on the weight index
+# (K2_IDXWALK=1) as its own ELF, so the shipped body stays loadable as the A/B
+# control and this one is selectable by name through
+# GGML_GAUDI_SPLITK=ggml_gemv_q8_0_lanes_splitk4_tok2_diet.
+# Measured pre-card 2026-11-06 (single-file -O2 + objdump): innermost loop
+# 48 -> 44 cycle-words, SPU 47 -> 36, Load 43 -> 39, binding bound 47 -> 39,
+# VLM 0. The first build used one walker advanced between the x2 pair and was
+# numerically wrong (the pair is k, k+1); sim-gemv_q8_splitk caught it, and the
+# pair is now two walkers offset by one NP. The dispatch string changes only if
+# the card A/B clears its 5 % bar.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.o
+    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=2 -DSPLITK_S=4 -DK2_IDXWALK=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_tok_gaudi2.c
+            -o ./gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_tok_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+if (TPC_OBJDUMP)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.o
+        VERBATIM)
+    # the diet must stay spill-free: the shipped tok2 body is 0 VLM and the
+    # walker trades index plumbing for a live coordinate register, so any
+    # growth here is a real register-pressure regression (sim-invisible).
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.vlm-ok
+        COMMAND ${CMAKE_COMMAND}
+                -DASM=${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.tpcasm
+                -DKERNEL=gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2
+                "-DWHY=the h82 split-K diet adds one live int5 walker to a body that ships at 0 VLM; a spill is sim-invisible (the K41 class) and would compute garbage on the card"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.vlm-ok
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.tpcasm
+                ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        VERBATIM)
+    set(H82_DIET_ASM ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.tpcasm
+                     ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.vlm-ok)
+else()
+    set(H82_DIET_ASM)
+endif()
+add_custom_target(gemv_q8_0_lanes_splitk4_tok2_diet-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.o ${H82_DIET_ASM})
+
 # K43 item 1 A/B: the pre-K21 q6_K body, same source with Q6K_K21=0, as its own
 # ELF (one function per allocation). Dispatch selects it by name through
 # GGML_GAUDI_Q6K_KERNEL=ggml_gemv_q6_k_lanes_pre_k21.
@@ -888,7 +935,7 @@ endforeach()
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
-foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_tok2 gemv_q4_k_lanes gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2 gemv_f32_tok2 gemv_f32_tok4 gemv_q6_k_lanes_hoist)
+foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_tok2 gemv_q4_k_lanes gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2 gemv_q8_0_lanes_splitk4_tok2_diet gemv_f32_tok2 gemv_f32_tok4 gemv_q6_k_lanes_hoist)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null

@@ -72,6 +72,31 @@
 #error "the split-K tile is written against the shipped S=4 slice count"
 #endif
 
+// h82: the K21 int5 walker on the *weight* side. Each x2 step consumes two
+// k planes 2*NP apart and the 16 steps of a block walk that index upward, so a
+// single register advanced by 2*NP replaces a fresh {k*NP + row0} per load.
+// Kept behind K2_IDXWALK so the shipped compile emits the byte-identical body
+// (the diet is a separate ELF; it becomes the dispatch name only if the card
+// A/B clears the 5 % bar). Measured 2026-11-06 at a66bc26ad: the innermost
+// loop 48 -> 42 cycle-words, SPU 47 -> 35, Load 43 -> 38, binding bound 47 -> 38
+// (SPU-bound -> Load-bound), VLM 0 unchanged.
+#ifndef K2_IDXWALK
+#define K2_IDXWALK 0
+#endif
+
+#if K2_IDXWALK
+// Weight pair for step jj of a 32-element block: two walked coordinate
+// registers, advanced in place. The x2 MAC's two planes are CONSECUTIVE k
+// (k, k+1), so the pair is two walkers offset by one NP and each advancing
+// 2*NP per step -- a single walker advanced between the pair reads k+2 and the
+// sim rejects it (5118 vs 88.5 at K64N300, the first build of this diet).
+// Declares j_w0/j_w1.
+#define K44_W_LOAD(jj)                                                        \
+    const char256 j_w0 = v_i8_ld_tnsr_b(wai, w_q);                            \
+    wai[0] += 2 * NP;                                                         \
+    const char256 j_w1 = v_i8_ld_tnsr_b(wbi, w_q);                            \
+    wbi[0] += 2 * NP;
+#else
 // Weight pair for step jj of a 32-element block: the two k planes the x2 MAC
 // consumes at once, shared by every column in the tile. Declares j_w0/j_w1.
 #define K44_W_LOAD(jj)                                                        \
@@ -79,6 +104,7 @@
     const char256 j_w0 = v_i8_ld_tnsr_b(j_wa, w_q);                           \
     const int5    j_wb = {(k0 + 2 * (jj) + 1) * NP + row0, 0, 0, 0, 0};       \
     const char256 j_w1 = v_i8_ld_tnsr_b(j_wb, w_q);
+#endif
 
 // One column's contribution: the two activation loads and one x2 MAC over the
 // shared weight pair. Same operand order as the shipped split-K kernel.
@@ -220,6 +246,12 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
             for (int b = b0; b < b1; ++b)
             {
                 const int k0 = b * 32;
+#if K2_IDXWALK
+                // h82: two weight coordinate registers for the block's 16
+                // steps -- the x2 pair is (k, k+1), each walks by 2*NP
+                int5 wai = {k0 * NP + row0, 0, 0, 0, 0};
+                int5 wbi = {(k0 + 1) * NP + row0, 0, 0, 0, 0};
+#endif
 
                 // shared by every column of the tile, once per block
                 const int5 sd0 = {row0, b, 0, 0, 0};
