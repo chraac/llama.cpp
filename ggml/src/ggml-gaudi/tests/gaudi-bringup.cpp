@@ -10175,6 +10175,45 @@ int rung_mme_hello_mul() {
             uint32_t cmd_rd = 0;
             const bool ok_st  = gaudi_cfg_read(fd, MME_BASE + 0x000u, &st);
             const bool ok_cmd = gaudi_cfg_read(fd, MME_BASE + 0x004u, &cmd_rd);
+            // The three cheap reads left on the blocker, in one pass:
+            //  * qm_stall (+0x400) and early_release_status (+0x4B4) in the MME
+            //    control block (offsets from gaudi2::block_mme_ctrl_lo);
+            //  * where the QMAN's command processor is parked - CURRENT_INST
+            //    per CP - plus its barrier config and debug words, all in the
+            //    MME QMAN block (mmDCORE0_MME_QM_*, 0x1000 below CTRL_LO).
+            // If the CP is parked inside the WREG to the MME the hang is
+            // back-pressure; if it is elsewhere, the write completed and the
+            // QMAN is waiting on its own accounting.
+            if (!retired) {
+                const uint64_t qm = MME_BASE - 0x1000u;  // MME_QM is 0x1000 under MME_CTRL_LO
+                uint32_t qm_stall = 0, early_rel = 0, barrier = 0, cpcfg = 0;
+                uint32_t inst[5] = {}, dbg[3] = {};
+                const bool ok_qs = gaudi_cfg_read(fd, MME_BASE + 0x400u, &qm_stall);
+                const bool ok_er = gaudi_cfg_read(fd, MME_BASE + 0x4B4u, &early_rel);
+                const bool ok_bc = gaudi_cfg_read(fd, qm + 0x330u, &barrier);
+                const bool ok_cf = gaudi_cfg_read(fd, qm + 0x890u, &cpcfg);
+                for (uint32_t i = 0; i < 5; i++) {
+                    gaudi_cfg_read(fd, qm + 0x37Cu + i * 4u, &inst[i]);
+                }
+                for (uint32_t i = 0; i < 3; i++) {
+                    gaudi_cfg_read(fd, qm + 0x3CCu + i * 4u, &dbg[i]);
+                }
+                printf("[MME QM] %s qm_stall 0x%08x (ok=%d) early_release 0x%08x barrier_cfg 0x%08x "
+                       "cp_cfg 0x%08x | current_inst %u:0x%08x %u:0x%08x %u:0x%08x %u:0x%08x %u:0x%08x "
+                       "| dbg 0x%08x 0x%08x 0x%08x\n",
+                       tag, qm_stall, ok_qs ? 1 : 0, early_rel, barrier, cpcfg,
+                       0u, inst[0], 1u, inst[1], 2u, inst[2], 3u, inst[3], 4u, inst[4],
+                       dbg[0], dbg[1], dbg[2]);
+                (void) ok_er; (void) ok_bc; (void) ok_cf;
+                // gaudi_cfg_read enables the driver's debug mode on every call;
+                // leaving it on across a submit changes the next step's CS
+                // behaviour (measured: status 0 + every later read fails), so
+                // close it once the reads are done.
+                hl_debug_args off{};
+                off.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+                off.enable = 0;
+                hlthunk_debug(fd, &off);
+            }
             if (ok_st && st != 0x12345u) {
                 printf("[MME STATUS] %s arch_status 0x%08x: agu_in 0x%02x eu %u ap %u agu_cout 0x%x "
                        "sb_in_empty 0x%02x | accum_free 0x%x qm_idle %u qm_rdy %u\n",
