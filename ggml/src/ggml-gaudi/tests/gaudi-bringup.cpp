@@ -9436,6 +9436,15 @@ int rung_mme_hello_mul() {
         return 1;
     }
 
+    // The block's device-side address (gaudi2_blocks.h: mmDCORE0_MME_CTRL_LO_BASE
+    // = 0x1000007FFC0CB000). A WREG packet carries only the low 16 bits of it,
+    // so the upper half comes from the issuing QMAN's window -- which is why the
+    // same 0xB000 offset from a TPC queue reaches that queue's own block. A
+    // MSG_LONG carries all 64 bits, so it reaches this block from any queue.
+    // Per-dcore regions are 0x200000 apart (gaudi2_blocks.h MME_QM_ARC_DCCM).
+    const uint64_t MME_BASE = 0x1000007FFC0C0000ull + (uint64_t) dcore * 0x200000ull +
+                              (uint64_t) MME_CTRL;
+
     // ---- descriptor builders -------------------------------------------------
     // 88 B tensor record (Gaudi2::Mme::MmeTensorDesc)
     struct mme_tensor {
@@ -9633,13 +9642,18 @@ int rung_mme_hello_mul() {
         const char * v = getenv("GAUDI_MME_ARM");
         return (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 0u;
     }();
-    if (arm > 2u) {
+    if (arm > 3u) {
         printf("[MME FAIL] GAUDI_MME_ARM=%u unknown (0 = step 2, 1 = M8 arm 1, "
-               "2 = M8 arm 2)\n", arm);
+               "2 = M8 arm 2, 3 = full-address msg_long writes)\n", arm);
         hlthunk_close(fd);
         return 1;
     }
-    if (arm == 2u) {
+    if (arm == 3u) {
+        printf("[MME INFO] arm 3 (MME probe: the same descriptor + command as full-address "
+               "msg_long writes at 0x%llx -- the message path carries 64 bits, so a "
+               "QMAN whose 16-bit WREG window points at another block can still reach "
+               "the MME)\n", (unsigned long long) MME_BASE);
+    } else if (arm == 2u) {
         printf("[MME INFO] arm 2 (M8 arm2: the same desc+cmd CB as a scheduler ECB list "
                "through the scal CCB stream)\n");
     } else if (arm == 1u) {
@@ -9979,16 +9993,29 @@ int rung_mme_hello_mul() {
     };
 
     auto run_step = [&](const char * tag, const uint32_t * desc, uint32_t cmd, uint64_t poll_us,
-                        bool & retired, bool fence_inc, bool ecb, uint32_t * cb_status) -> bool {
+                        bool & retired, bool fence_inc, bool ecb, bool abs_msg,
+                        uint32_t * cb_status) -> bool {
         cb::builder p;
-        p.wreg_bulk(MME_DESC, desc, DESC_DW, cb::barrier::none);
-        // h55 one-variable probe: drop the engine barrier from the MME command.
-        // cb::barrier::eng sets the packet ctl word's eng_barrier bit (the
-        // "engine idle" indication the TPC path arms via exec_eng_barrier in
-        // tpc::build_program, gaudi-tpc-desc.h:295-303). The MME is not a QMAN
-        // engine with that idle handshake, so the CS never retires; everything
-        // else (descriptor, storeEn1, so0Addr, fence) is the h54 build.
-        p.wreg32(MME_CMD, cmd, cb::barrier::none);
+        if (abs_msg) {
+            // MME-probe arm 3: the identical descriptor + command, written with
+            // MSG_LONG to the block's device-side address instead of WREG to a
+            // 16-bit offset. The message path carries all 64 bits, so the
+            // issuing queue's register window is irrelevant -- a TPC QMAN can
+            // drive the MME, and its CS then retires normally.
+            for (uint32_t i = 0; i < DESC_DW; i++) {
+                p.msg_long(MME_BASE + 0x008u + (uint64_t) i * 4u, desc[i], cb::barrier::none);
+            }
+            p.msg_long(MME_BASE + 0x004u, cmd, cb::barrier::none);
+        } else {
+            p.wreg_bulk(MME_DESC, desc, DESC_DW, cb::barrier::none);
+            // h55 one-variable probe: drop the engine barrier from the MME command.
+            // cb::barrier::eng sets the packet ctl word's eng_barrier bit (the
+            // "engine idle" indication the TPC path arms via exec_eng_barrier in
+            // tpc::build_program, gaudi-tpc-desc.h:295-303). The MME is not a QMAN
+            // engine with that idle handshake, so the CS never retires; everything
+            // else (descriptor, storeEn1, so0Addr, fence) is the h54 build.
+            p.wreg32(MME_CMD, cmd, cb::barrier::none);
+        }
         // h56 / M8 arm 1: the only packet step 2 does not have. PACKET_WAIT
         // with cycles=0 and inc_val=1 adds 1 to this queue's CP_FENCE0_CNT
         // immediately (no delay, no engine job): the QMAN form of scal's
@@ -10064,7 +10091,7 @@ int rung_mme_hello_mul() {
     bool s1_retired = false;
     printf("[MME MARK] step1 nullDesc begin\n");
     const bool s1_fired = run_step("step1-null", d_null, CMD_NULL, wait1_us, s1_retired,
-                                   /*fence_inc*/ false, /*ecb*/ false, nullptr);
+                                   /*fence_inc*/ false, /*ecb*/ false, /*abs_msg*/ false, nullptr);
     printf("[MME RESULT] step1 nullDesc retired=%d fired=%d\n", s1_retired ? 1 : 0,
            s1_fired ? 1 : 0);
     if (!s1_fired) {
@@ -10108,9 +10135,29 @@ int rung_mme_hello_mul() {
         // is built by the same call above in every arm.
         const bool  fence_inc = arm == 1u;
         const bool  ecb       = arm == 2u;
+        const bool  abs_msg   = arm == 3u;
+        // MME probe: MmeCmd.maskIdleIndication (bit 12). The spec says "the idle
+        // indication to the QMAN is masked", and the QMAN's CS completion is
+        // exactly what never arrives when the MME does real work (h55/h56 and
+        // the probe's own controls: nullDesc retires, the multiply does not). One bit
+        // against arm 0.
+        uint32_t    cmd_mul   = CMD_NORMAL;
+        if (env_flag("GAUDI_MME_MASK_IDLE")) {
+            cmd_mul |= 0x1000u;
+            printf("[MME MASKIDLE] command 0x%03x -> 0x%03x (MmeCmd.maskIdleIndication set)\n",
+                   CMD_NORMAL, cmd_mul);
+        }
         const char * mul_tag  = fence_inc ? "step2-mul-arm1-pkt"
-                                          : (ecb ? "step2-mul-arm2-ecb" : "step2-mul");
+                                          : (ecb ? "step2-mul-arm2-ecb"
+                                                 : (abs_msg ? "step2-mul-arm3-msgabs" : "step2-mul"));
         printf("[MME MARK] step2 multiply begin (A all 3.0 x B all 2.0, expected 1536.0)\n");
+        if (abs_msg) {
+            printf("[MME ARM3] CB = %u x MSG_LONG(desc dword @0x%llx) + MSG_LONG(exec @0x%llx = "
+                   "0x%03x) on qid %u; one variable against arm 0 = the address form "
+                   "(MSG_LONG is window-less, WREG is not)\n",
+                   DESC_DW, (unsigned long long) (MME_BASE + 0x008u),
+                   (unsigned long long) (MME_BASE + 0x004u), CMD_NORMAL, qid);
+        }
         if (fence_inc) {
             printf("[MME ARM1] CB = WREG_BULK(desc %u dwords @0x%x) + WREG_32(exec @0x%x = 0x%03x) + "
                    "PACKET_WAIT(cycles=0, inc_val=1, id=0) [fence-0 increment immediate]; "
@@ -10125,10 +10172,12 @@ int rung_mme_hello_mul() {
                    DESC_DW, MME_DESC, MME_CMD, CMD_NORMAL);
         }
         const bool s2_fired =
-            run_step(mul_tag, d_mul, CMD_NORMAL, wait2_us, s2_retired, fence_inc, ecb, &s2_status);
+            run_step(mul_tag, d_mul, cmd_mul, wait2_us, s2_retired, fence_inc, ecb, abs_msg,
+                     &s2_status);
         printf("[MME RESULT] step2 multiply retired=%d fired=%d%s\n", s2_retired ? 1 : 0,
                s2_fired ? 1 : 0,
-               fence_inc ? " (M8 arm1 packet CB)" : (ecb ? " (M8 arm2 ECB list)" : ""));
+               fence_inc ? " (M8 arm1 packet CB)"
+                         : (ecb ? " (M8 arm2 ECB list)" : (abs_msg ? " (MME-probe arm3 msg_long)" : "")));
         if (ecb) {
             // No CS exists on this path, so "retired" is not the witness. The
             // question the arm answers is three-part and the log names the
@@ -10159,7 +10208,7 @@ int rung_mme_hello_mul() {
         // (h52-h55 measured the full output under a BUSY CB), and the arms'
         // whole point is to answer retires / fence / output in one run. Arm 2
         // has no CS at all, so its readback is unconditional.
-        if (s2_fired || fence_inc || ecb) {
+        if (s2_fired || fence_inc || ecb || abs_msg) {
             if (!s2_fired) {
                 printf("[MME ARM%d] SOB did not fire; reading Cout anyway (output check)\n",
                        ecb ? 2 : 1);
