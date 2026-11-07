@@ -14,6 +14,22 @@ find_package(Threads REQUIRED)
 
 set(HABANATOOLS_INCLUDE /usr/lib/habanatools/include)
 
+# h90 (T13): capture tpc-clang's own register/spill report for EVERY kernel
+# object and gate it (check_spill_counts.cmake). The wrapper adds
+# -mllvm -spill-count and writes <object>.compile.txt beside the object.
+#
+# The flag is codegen-neutral -- .text and .llvmbc are byte-identical with and
+# without it (measured on all 132 objects, tpc-clang 2.7.33, 2026-11-07) -- but
+# it is NOT md5-neutral: it lands in .tpc_compiler as part of the embedded cc1
+# command line (+16 bytes), so the object's md5 always moves. The object can
+# never be the A/B control here; the report is what is gated.
+option(GGML_GAUDI_SPILL_GATE "ggml-gaudi: capture + gate tpc-clang -spill-count per kernel" ON)
+if (GGML_GAUDI_SPILL_GATE)
+    set(TPC_CLANG_SPILL sh ${CMAKE_CURRENT_SOURCE_DIR}/tpc_clang_spill.sh ${TPC_CLANG})
+else()
+    set(TPC_CLANG_SPILL ${TPC_CLANG})
+endif()
+
 # the in-kernel S11 ordering helpers every dispatched kernel includes; must sit
 # beside the copied .c files in the cross-compile dir
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
@@ -41,7 +57,7 @@ foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
     if(k STREQUAL "gdn_block_f32")
         set(k_extra_flags -mllvm -tpc-lookup-licm=false -fno-unroll-loops)
     endif()
-    set(k_compile_cmd ${TPC_CLANG} -Wall -march=gaudi2 -O2 ${k_extra_flags} -c ./${k}_gaudi2.c)
+    set(k_compile_cmd ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 ${k_extra_flags} -c ./${k}_gaudi2.c)
     if(k STREQUAL "gdn_block_f32")
         # h39: this kernel's compile output is a build artifact, because the
         # LUT-cache overflow it used to trip is otherwise invisible (see
@@ -84,7 +100,7 @@ endforeach()
 # The loader strips a `ggml_` prefix and appends `_gaudi2.o`, so kernel name
 # `ggml_stream_stride` resolves to ./stream_stride_gaudi2.o.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/stream_stride_gaudi2.o
-    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DSTREAM_STRIDE=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DSTREAM_STRIDE=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/stream_load_gaudi2.c
             -o ./stream_stride_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -190,7 +206,7 @@ endif()
 foreach(u silu sigmoid softplus)
     string(TOUPPER ${u} u_def)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/unary_${u}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DUNARY_${u_def}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DUNARY_${u_def}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/unary_f32_gaudi2.c
                 -o ./unary_${u}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -229,7 +245,7 @@ endforeach()
 # compile variant of mul_f32 (same shape, one float op swapped). It is the
 # fallback when the block does not fire, so the claim can be unconditional.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/add_bcast_f32_gaudi2.o
-    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DMUL_OP_ADD
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DMUL_OP_ADD
             -c ${CMAKE_CURRENT_SOURCE_DIR}/mul_f32_gaudi2.c
             -o ./add_bcast_f32_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -262,7 +278,7 @@ foreach(v xhoist split both)
         set(K14_DEFS -DK14_XHOIST -DK14_SPLIT)
     endif()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k14_${v}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 ${K14_DEFS}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 ${K14_DEFS}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_k14probe_gaudi2.c
                 -o ./gemv_q8_0_k14_${v}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -276,7 +292,7 @@ endforeach()
 # so the A/B runs on the real dispatch path (test-backend-ops / llama-bench).
 foreach(p 0 1 2 4)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_k2_pipe${p}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_PIPE=${p}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_PIPE=${p}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_k2probe_gaudi2.c
                 -o ./gemv_q4_0_k2_pipe${p}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -299,7 +315,7 @@ endforeach()
 # GGML_GAUDI_Q8_KERNEL=ggml_gemv_q8_0_k2_u{1,2,4,8,16}.
 foreach(u 1 2 4 8 16)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k2_u${u}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_UQ=${u}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_UQ=${u}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_k2probe_gaudi2.c
                 -o ./gemv_q8_0_k2_u${u}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -334,7 +350,7 @@ foreach(pair 4_4 1_16 2_16 4_8 2_4)
         set(k2_name gemv_q4_0_tok${k2_tok}_uj${k2_uj})
     endif()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k2_name}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k2_tok} -DK2_UJ=${k2_uj}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=${k2_tok} -DK2_UJ=${k2_uj}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_lanes_tok_gaudi2.c
                 -o ./${k2_name}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -365,7 +381,7 @@ foreach(pair 4_4 1_16 2_4 4_2)
         set(mx_name gemv_mxfp4_tok${k2_tok}_uj${k2_uj})
     endif()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${mx_name}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k2_tok} -DK2_UJ=${k2_uj}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=${k2_tok} -DK2_UJ=${k2_uj}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_lanes_tok_gaudi2.c
                 -o ./${mx_name}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -402,7 +418,7 @@ foreach(pair 4_4 4_2 4_8 2_4)
         set(q8_name gemv_q8_0_tok${k2_tok}_uj${k2_uj})
     endif()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${q8_name}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k2_tok} -DK2_UJ=${k2_uj}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=${k2_tok} -DK2_UJ=${k2_uj}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_tok_gaudi2.c
                 -o ./${q8_name}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -437,7 +453,7 @@ foreach(pair 4_4 4_2 2_4 4_8 2_2)
         set(k36_name gemv_q4_k_tok${k36_tok}_uj${k36_uj})
     endif()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k36_name}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k36_tok} -DK2_UJ=${k36_uj}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=${k36_tok} -DK2_UJ=${k36_uj}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_k_lanes_tok_gaudi2.c
                 -o ./${k36_name}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -471,7 +487,7 @@ foreach(pair 4_4 4_2 2_4 4_8)
         set(k37_name gemv_q5_k_tok${k37_tok}_uj${k37_uj})
     endif()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k37_name}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k37_tok} -DK2_UJ=${k37_uj}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=${k37_tok} -DK2_UJ=${k37_uj}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q5_k_lanes_tok_gaudi2.c
                 -o ./${k37_name}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -503,7 +519,7 @@ foreach(pair 4_4 2_4)
         set(k38_name gemv_iq4_xs_tok${k38_tok}_uj${k38_uj})
     endif()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k38_name}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k38_tok} -DK2_UJ=${k38_uj}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=${k38_tok} -DK2_UJ=${k38_uj}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_iq4_xs_lanes_tok_gaudi2.c
                 -o ./${k38_name}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -525,7 +541,7 @@ endforeach()
 # K14 upper-bound probe on the unrolled Q4_0 kernel (broadcasts hoisted, so its
 # arithmetic is deliberately wrong). GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_xhoist.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_xhoist_gaudi2.o
-    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_xhoist_gaudi2.c
             -o ./gemv_q4_0_xhoist_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -547,7 +563,7 @@ add_custom_target(gemv_q4_0_xhoist-elf
 # Q4_0 zero point instead of two `add.i8` per packed byte. Same repack and same
 # int32 accumulator; GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_zp A/Bs it on the card.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_zp_gaudi2.o
-    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_zp_gaudi2.c
             -o ./gemv_q4_0_zp_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -569,7 +585,7 @@ add_custom_target(gemv_q4_0_zp-elf
 # index walk). A/B against the shipped tile with
 # GGML_GAUDI_Q4_TOK_KERNEL=ggml_gemv_q4_0_lanes_tok_zw4.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.o
-    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=4 -DK2_UJ=4
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=4 -DK2_UJ=4
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_lanes_tok_zw_gaudi2.c
             -o ./gemv_q4_0_lanes_tok_zw4_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -599,7 +615,7 @@ foreach(v pdpd pf4 lshr)
         set(K27_DEFS -DPF_DIST=4)
     endif()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_${v}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 ${K27_DEFS}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 ${K27_DEFS}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_k27probe_gaudi2.c
                 -o ./gemv_q4_0_${v}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -621,7 +637,7 @@ endforeach()
 # K22 probe: split-K variants (one ELF per slice count), rung-only
 foreach(s 2 4 8 16)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_splitk${s}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DSPLITK_S=${s}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DSPLITK_S=${s}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_splitk_gaudi2.c
                 -o ./gemv_q8_0_splitk${s}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -638,7 +654,7 @@ endforeach()
 # The rolled body survives as ..._splitk4_rolled for the same-binary A/B.
 foreach(s 4)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk${s}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DSPLITK_S=${s} -DSPLITK_K2=1
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DSPLITK_S=${s} -DSPLITK_K2=1
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_gaudi2.c
                 -o ./gemv_q8_0_lanes_splitk${s}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -669,7 +685,7 @@ endforeach()
 # allocation) so the diet can be re-measured on any future build with
 # GGML_GAUDI_SPLITK=ggml_gemv_q8_0_lanes_splitk4_rolled.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_rolled_gaudi2.o
-    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DSPLITK_S=4 -DSPLITK_K2=0
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DSPLITK_S=4 -DSPLITK_K2=0
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_gaudi2.c
             -o ./gemv_q8_0_lanes_splitk4_rolled_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -704,7 +720,7 @@ add_custom_target(gemv_q8_0_lanes_splitk4_rolled-elf
 foreach(t 1 2)
     set(k44_name gemv_q8_0_lanes_splitk4_tok${t})
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k44_name}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${t} -DSPLITK_S=4
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=${t} -DSPLITK_S=4
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_tok_gaudi2.c
                 -o ./${k44_name}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -752,7 +768,7 @@ endforeach()
 # pair is now two walkers offset by one NP. The dispatch string changes only if
 # the card A/B clears its 5 % bar.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.o
-    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=2 -DSPLITK_S=4 -DK2_IDXWALK=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=2 -DSPLITK_S=4 -DK2_IDXWALK=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_lanes_splitk_tok_gaudi2.c
             -o ./gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -792,7 +808,7 @@ add_custom_target(gemv_q8_0_lanes_splitk4_tok2_diet-elf
 # ELF (one function per allocation). Dispatch selects it by name through
 # GGML_GAUDI_Q6K_KERNEL=ggml_gemv_q6_k_lanes_pre_k21.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_lanes_pre_k21_gaudi2.o
-    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DQ6K_K21=0
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DQ6K_K21=0
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q6_k_lanes_gaudi2.c
             -o ./gemv_q6_k_lanes_pre_k21_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -821,7 +837,7 @@ add_custom_target(gemv_q6_k_lanes_pre_k21-elf
 # by name through GGML_GAUDI_Q6K_KERNEL=ggml_gemv_q6_k_lanes_hoist, so
 # promotion is a one-line change in gaudi-ops.cpp after the card measures it.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_lanes_hoist_gaudi2.o
-    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DQ6K_HOIST=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DQ6K_HOIST=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q6_k_lanes_gaudi2.c
             -o ./gemv_q6_k_lanes_hoist_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -865,7 +881,7 @@ foreach(pair 2_4 4_4 4_2 4_8)
         set(k43_name gemv_q6_k_tok${k43_tok}_uj${k43_uj})
     endif()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k43_name}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${k43_tok} -DK2_UJ=${k43_uj}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=${k43_tok} -DK2_UJ=${k43_uj}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q6_k_lanes_tok_gaudi2.c
                 -o ./${k43_name}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -923,7 +939,7 @@ endforeach()
 # allocation) keeps the shipped gemv_q6_k_tok4_uj2 loadable as the card A/B
 # control; the loader's name rule gives gemv_q6_k_tok4_uj2_diet_gaudi2.o.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q6_k_tok4_uj2_diet_gaudi2.o
-    COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=4 -DK2_UJ=2 -DK2_IDXWALK=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=4 -DK2_UJ=2 -DK2_IDXWALK=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q6_k_lanes_tok_gaudi2.c
             -o ./gemv_q6_k_tok4_uj2_diet_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -972,7 +988,7 @@ add_custom_target(gemv_q6_k_tok4_uj2_diet-elf
 foreach(t 2 4)
     set(h73_name gemv_f32_tok${t})
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${h73_name}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DK2_TOK=${t}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=${t}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_f32_tok_gaudi2.c
                 -o ./${h73_name}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1095,7 +1111,7 @@ endforeach()
 # so dispatch ("ggml_gemv_f32_r4") resolves through the loader's naming rule.
 foreach(r 2 4 8 16)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o
-        COMMAND ${TPC_CLANG} -Wall -march=gaudi2 -O2 -DGEMV_BLOCK_R=${r}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DGEMV_BLOCK_R=${r}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_block_f32_gaudi2.c -o ./gemv_f32_r${r}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_block_f32_gaudi2.c
@@ -1199,4 +1215,31 @@ if (TPC_ELF_READER_LIB)
         GAUDI_KERNEL_ELF_DIR="${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(gaudi-bringup PRIVATE ggml ${CMAKE_DL_LIBS})
     add_dependencies(gaudi-bringup add_f32-elf ggml-gaudi-stub)
+endif()
+
+# h90 (T13): the spill gate. POST_BUILD on the glue library, because that target
+# depends on every kernel object the default configuration ships, and because a
+# plain `add_custom_target(... ALL)` is skipped by an explicit
+# `cmake --build --target llama-cli ...` (which is how this tree is built).
+# Objects the default build does not compile (env-only grid alternates) have no
+# report and are not checked.
+if (GGML_GAUDI_SPILL_GATE)
+    add_custom_command(TARGET ggml_gaudi_kernels_glue POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+                -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                -DBUDGETS=${CMAKE_CURRENT_SOURCE_DIR}/spill_budgets.cmake
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_spill_counts.cmake
+        COMMENT "h90: gating tpc-clang -spill-count against kernels/spill_budgets.cmake"
+        VERBATIM)
+
+    # the gate must bite: every recorded row is re-run at budget-1 and must fail
+    add_custom_target(ggml_gaudi_spill_selftest
+        COMMAND ${CMAKE_COMMAND}
+                -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                -DBUDGETS=${CMAKE_CURRENT_SOURCE_DIR}/spill_budgets.cmake
+                -DSELFTEST=1
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_spill_counts.cmake
+        COMMENT "h90: selftest -- the spill gate must reject every recorded row at budget-1"
+        VERBATIM)
+    add_dependencies(ggml_gaudi_spill_selftest ggml_gaudi_kernels_glue)
 endif()

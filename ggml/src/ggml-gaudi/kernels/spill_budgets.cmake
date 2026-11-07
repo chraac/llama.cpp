@@ -1,0 +1,55 @@
+# spill_budgets.cmake — the per-object register budget table for h90 (T13).
+#
+# One row per object that the build's OWN counted gates already accept with a
+# non-zero spill: `object VRF spillVLM spillSLM`. Every other object's budget is
+# the default 40 / 0 / 0, so a new spill fails the build.
+#
+# The VLM byte figures are independent of the same numbers the CMake VLM gates
+# count in instructions: one VLM instruction is 128 B, and
+#   q4_K 7680 = 60  q5_K 4608 = 36  q4_0 zw4 4608 = 36  q8_0 2048 = 16
+#   mxfp4 / iq4_xs 4352 = 34  q6_K 2816 = 22  q6_K diet 2560 = 20
+# matches `ALLOW_VLM` exactly (see the foreach at the top of CMakeLists.txt and
+# check_no_vlm.cmake). Measured 2026-11-07 with tpc-clang 2.7.33 at the exact
+# per-target -D set the build uses.
+#
+# Rows are the objects whose spill is a KNOWN, accepted cost. A row here is not
+# an endorsement: it is the number the build already ships.
+
+set(SPILL_BUDGETS
+    # ---- VLM spills --------------------------------------------------------
+    "gemv_q8_0_k2_u16            40  2048  240"   # probe, K2_UQ=16
+    "gemv_q4_0_lanes_tok4        40  4096    0"   # K24 shipped 4-column tile
+    "gemv_q4_0_tok2_uj16         40 20224  196"
+    "gemv_q4_0_tok4_uj8          40  4608    0"
+    "gemv_mxfp4_lanes_tok4       40  4352    0"
+    "gemv_mxfp4_tok2_uj4         40   512    0"
+    "gemv_mxfp4_tok4_uj2         40  3072    0"
+    "gemv_q8_0_lanes_tok4        40  2048    0"
+    "gemv_q8_0_tok4_uj2          40  2048    0"
+    "gemv_q8_0_tok4_uj8          40  2560    0"
+    "gemv_q4_k_lanes_tok4        40  7680    0"
+    "gemv_q4_k_tok4_uj2          40  5888    0"
+    "gemv_q4_k_tok2_uj4          40  1024    0"
+    "gemv_q4_k_tok4_uj8          40  6656    0"
+    "gemv_q5_k_lanes_tok4        40  4608    0"
+    "gemv_q5_k_tok4_uj2          40  4352    0"
+    "gemv_q5_k_tok4_uj8          40  5888    0"
+    "gemv_iq4_xs_lanes_tok4      40  4352    0"
+    "gemv_iq4_xs_tok2_uj4        40   512    0"
+    "gemv_q4_0_lanes_tok_zw4     40  4608    0"
+    "gemv_q4_0_pf4               40  1792   52"
+    "gemv_q6_k_tok4_uj4          40  4352    0"
+    "gemv_q6_k_tok4_uj2          40  2816    0"
+    "gemv_q6_k_tok4_uj8          40 18432   80"
+    "gemv_q6_k_tok4_uj2_diet     40  2560    0"
+    # ---- SLM-only spills ---------------------------------------------------
+    "gemv_q8_0_lanes_gu          20     0   28"
+    "gemv_q4_0_lanes_gu          27     0   40"
+    "gemv_q4_0_lanes_guw         27     0   40"
+    "gemv_q4_0_k2_pipe1          26     0    4"
+    "gemv_q4_0_k2_pipe2          26     0    4"
+    "gemv_q4_0_k2_pipe4          26     0    4"
+    "gemv_q8_0_lanes_splitk4     19     0   60"
+    "gemv_q8_0_lanes_splitk4_tok1 18    0   56"
+    "gemv_q8_0_lanes_splitk4_tok2 28    0   64"
+)
