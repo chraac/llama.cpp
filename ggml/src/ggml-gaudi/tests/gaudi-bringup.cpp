@@ -7831,6 +7831,73 @@ int rung_spmu_probe() {
         return r;
     };
 
+    // T21 sweep: GAUDI_SPMU_SWEEP=<exclusive max event id> decodes the event
+    // vocabulary by differential probing. Programs batches of up to 6
+    // consecutive event ids, takes an idle and a running sample per batch, and
+    // prints delta, delta/launch and delta/cycle per event id -- so a column
+    // that tracks the stimulus's static slot occupancy (Load/VPU/SPU, the
+    // tables in protential-optimization.md §2) names itself. One invocation
+    // covers the whole id space for one stimulus; run it once per stimulus
+    // (stream | gemv | q8) and join the columns. The default path below (no
+    // GAUDI_SPMU_SWEEP) is unchanged, so the calibration arms stay comparable.
+    // See agent-plans/llama.cpp/gaudi/gaudi-runtime-profiling.md §3.
+    const uint32_t sweep_max = gemv_env_u32("GAUDI_SPMU_SWEEP", 0);
+    if (sweep_max > 0) {
+        printf("[SPMU] sweep: event ids [0, %u) in batches of 6, %u launches each, stimulus %s\n",
+               sweep_max, launches, stim);
+        printf("[SPMU] sweep columns: event | idle | running | delta | delta/launch | delta/cycle"
+               " | med_us\n");
+        for (uint32_t base = 0; base < sweep_max; base += 6) {
+            const uint32_t batch = (sweep_max - base < 6) ? sweep_max - base : 6;
+            sp.event_types_num   = batch;
+            for (uint32_t i = 0; i < batch; i++) {
+                sp.event_types[i] = base + i;
+            }
+            uint64_t sidle[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            if (spmu_issue(1, nullptr, 0) != 0 || spmu_issue(0, sidle, (batch + 2) * 8) != 0) {
+                printf("[SPMU FAIL] sweep batch %u: arm rejected\n", base);
+                stim_close();
+                return 1;
+            }
+            if (!stim_stream && !stim_run(stim_warm, nullptr, nullptr, nullptr)) {
+                stim_close();
+                return 1;
+            }
+            if (spmu_issue(1, nullptr, 0) != 0) {
+                printf("[SPMU FAIL] sweep batch %u: re-enable rejected\n", base);
+                stim_close();
+                return 1;
+            }
+            if (stim_stream && !stim_run(stim_warm, nullptr, nullptr, nullptr)) {
+                stim_close();
+                return 1;
+            }
+            double smed = 0.0, slo = 0.0, shi = 0.0;
+            if (!stim_run(launches, &smed, &slo, &shi)) {
+                stim_close();
+                return 1;
+            }
+            uint64_t srun[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            if (spmu_issue(0, srun, (batch + 2) * 8) != 0) {
+                printf("[SPMU FAIL] sweep batch %u: read rejected\n", base);
+                stim_close();
+                return 1;
+            }
+            const uint64_t scyc = srun[batch + 1] - sidle[batch + 1];
+            for (uint32_t i = 0; i < batch; i++) {
+                const long long delta = (long long) (srun[i] - sidle[i]);
+                printf("[SPMU] sweep %3u | %10llu | %12llu | %12lld | %12.1f | %8.4f | %8.2f\n",
+                       base + i, (unsigned long long) sidle[i], (unsigned long long) srun[i], delta,
+                       (double) delta / (double) launches,
+                       scyc > 0 ? (double) delta / (double) scyc : 0.0, smed);
+            }
+        }
+        printf("[SPMU] sweep done -- join this column with the other stimuli and the static slot"
+               " table (gaudi-runtime-profiling.md §3)\n");
+        stim_close();
+        return 0;
+    }
+
     // idle sample: configure, read immediately (the negative control)
     uint64_t idle[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     if (spmu_issue(1, nullptr, 0) != 0 || spmu_issue(0, idle, nwords * 8) != 0) {
