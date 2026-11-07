@@ -7698,6 +7698,226 @@ static bool spmu_q8_fixture_run(spmu_q8_fixture & f, uint32_t n, const char * ta
     return true;
 }
 
+// h111: the q6_K body pair -- the clean same-source A/B for the event-22 slack
+// hypothesis. `gemv_q6_k_lanes` (71 hot-loop words / 15 empty) and
+// `gemv_q6_k_lanes_hoist` (58 / 8) do the same arithmetic over the same bytes
+// on two schedules (h79/h105 measured 133.89 vs 133.30 us), so if e22 counts
+// empty slots then e22(hoist)/e22(lanes) should track 8/15 = 0.53, while a
+// body-class fingerprint gives ~1.0.
+//
+// GAUDI_SPMU_Q6K_BODY = lanes | hoist (default lanes) selects the ELF by name;
+// the stimulus line prints the name it launched, so an A/A (one body twice) is
+// visible rather than plausible.
+//
+// The planes are the q8 fixture's -- gemv_q6_k_lanes_gaudi2.c documents that
+// the x2 lane map is Q8_0's and only the scale block differs: w_d is per 16
+// elements (K/16), not per 32, because the host repack folds d * sub-scale into
+// the f16 plane. The activation side stays {K/32} (the x_d block), which is
+// what the kernel reads for its b loop count.
+struct spmu_q6k_fixture {
+    int               fd = -1;
+    launcher *        l  = nullptr;
+    gaudi_launch_desc d  = {};
+    std::string       kname;
+    uint64_t          xq_bytes = 0;
+    uint64_t          xd_bytes = 0;
+    uint64_t          wq_bytes = 0;
+    uint64_t          wd_bytes = 0;
+    uint64_t          o_bytes  = 0;
+    uint32_t          k     = 0;
+    uint32_t          n     = 0;
+    uint32_t          nb    = 0;  // K/32: activation scale blocks (x_d dim0)
+    uint32_t          sb    = 0;  // K/16: weight scale sub-blocks (w_d dim1)
+    uint32_t          parts = 1;
+    uint32_t          mask  = 0x1;
+    uint32_t          dcore = 0;
+    uint32_t          warm  = 0;
+};
+
+static void spmu_q6k_fixture_close(spmu_q6k_fixture & f) {
+    delete f.l;
+    f.l = nullptr;
+    if (f.fd >= 0) {
+        hlthunk_close(f.fd);
+        f.fd = -1;
+    }
+}
+
+static bool spmu_q6k_fixture_open(spmu_q6k_fixture & f, const char * tag) {
+    const uint32_t k = gemv_env_u32("GAUDI_Q6K_K", 14336);
+    const uint32_t n = gemv_env_u32("GAUDI_Q6K_N", 4096);
+    f.warm           = gemv_env_u32("GAUDI_SPMU_WARMUP", 3);
+    if (k == 0 || n == 0 || k % 32 != 0 || n % 256 != 0) {
+        printf("[%s FAIL] bad q6k shape (K %u must be %%32, N %u must be %%256)\n", tag, k, n);
+        return false;
+    }
+    const uint32_t nb = k / 32;
+    const uint32_t sb = k / 16;
+    f.k  = k;
+    f.n  = n;
+    f.nb = nb;
+    f.sb = sb;
+
+    // a single-TPC launch is the only attributable form (see
+    // spmu_q8_fixture_open): the counter is dcore0/TPC0's EML.
+    f.parts = 1;
+    f.mask  = 0x1;
+    f.dcore = 0;
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+
+    f.fd = open_device_retry();
+    if (f.fd < 0) {
+        printf("[%s FAIL] open\n", tag);
+        return false;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);
+    hlthunk_session & s = gaudi_session_for_fd(f.fd);
+    if (!s.ok()) {
+        printf("[%s FAIL] session attach\n", tag);
+        spmu_q6k_fixture_close(f);
+        return false;
+    }
+
+    f.xq_bytes = k;
+    f.xd_bytes = (uint64_t) nb * 4;
+    f.wq_bytes = (uint64_t) n * k;
+    f.wd_bytes = (uint64_t) n * sb * 2;
+    f.o_bytes  = (uint64_t) n * 4;
+    uint64_t xq_va = 0, xd_va = 0, wq_va = 0, wd_va = 0, o_va = 0;
+    {
+        const uint64_t sizes[5] = { f.xq_bytes, f.xd_bytes, f.wq_bytes, f.wd_bytes, f.o_bytes };
+        uint64_t *     vas[5]   = { &xq_va, &xd_va, &wq_va, &wd_va, &o_va };
+        for (int i = 0; i < 5; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(f.fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(f.fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[%s FAIL] DRAM alloc %d\n", tag, i);
+                spmu_q6k_fixture_close(f);
+                return false;
+            }
+        }
+    }
+
+    std::vector<int8_t>   xq(k);
+    std::vector<float>    xd(nb);
+    std::vector<int8_t>   wq((size_t) n * k);
+    std::vector<uint16_t> wd((size_t) n * sb);
+    std::vector<float>    out((size_t) n, -1.0f);
+    // Same magnitude discipline as the q8 fixture. Activation codes stay in
+    // [-30, 30] (|q| <= 63); weight codes are the raw 6-bit form 0..63, which
+    // the kernel's MAC turns into (q - 32) in [-32, 31]. w_d holds d*scale and
+    // must be finite/small; its dim1 is K/16, so index sb_i * n + row.
+    for (uint32_t kk = 0; kk < k; kk++) {
+        xq[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
+    }
+    for (uint32_t b = 0; b < nb; b++) {
+        xd[b] = 0.5f + (float) (b % 5) * 0.25f;
+    }
+    for (uint32_t r = 0; r < n; r++) {
+        for (uint32_t kk = 0; kk < k; kk++) {
+            wq[(size_t) kk * n + r] = (int8_t) ((r * 3 + kk * 5) & 63);
+        }
+        for (uint32_t bi = 0; bi < sb; bi++) {
+            wd[(size_t) bi * n + r] = ggml_fp32_to_fp16(0.25f + (float) ((r * 13 + bi * 7) % 9) * 0.125f);
+        }
+    }
+    if (!(s.copy_h2d_direct(xq_va, xq.data(), f.xq_bytes) &&
+          s.copy_h2d_direct(xd_va, xd.data(), f.xd_bytes) &&
+          s.copy_h2d_direct(wq_va, wq.data(), f.wq_bytes) &&
+          s.copy_h2d_direct(wd_va, wd.data(), f.wd_bytes) &&
+          s.copy_h2d_direct(o_va, out.data(), f.o_bytes))) {
+        printf("[%s FAIL] staging\n", tag);
+        spmu_q6k_fixture_close(f);
+        return false;
+    }
+
+    f.l = create_hlthunk_launcher(f.fd);
+    if (f.l == nullptr) {
+        printf("[%s FAIL] launcher\n", tag);
+        spmu_q6k_fixture_close(f);
+        return false;
+    }
+    const char * body = getenv("GAUDI_SPMU_Q6K_BODY");
+    const bool   hoist = body != nullptr && strcmp(body, "hoist") == 0;
+    if (body != nullptr && body[0] != '\0' && !hoist && strcmp(body, "lanes") != 0) {
+        printf("[%s FAIL] unknown GAUDI_SPMU_Q6K_BODY '%s' (lanes | hoist)\n", tag, body);
+        spmu_q6k_fixture_close(f);
+        return false;
+    }
+    f.kname = hoist ? "ggml_gemv_q6_k_lanes_hoist" : "ggml_gemv_q6_k_lanes";
+
+    f.d = {};
+    f.d.kernel_name    = f.kname.c_str();
+    f.d.index_space[0] = (n + 255) / 256;
+    f.d.index_space[1] = 1;  // an unset dim1 empties the column loop (K16)
+    f.d.tensors[0]     = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+    f.d.tensors[1]     = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
+    f.d.tensors[2]     = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
+    f.d.tensors[3]     = { wd_va, { n, sb, 0, 0, 0 }, 2, {} };
+    f.d.tensors[4]     = { o_va, { n, 1, 0, 0, 0 }, 4, {} };
+    f.d.n_inputs       = 4;
+    f.d.n_outputs      = 1;
+
+    if (f.l->launch(f.d) != 0 || !s.copy_d2h_direct(out.data(), o_va, f.o_bytes)) {
+        printf("[%s FAIL] launch/readback\n", tag);
+        spmu_q6k_fixture_close(f);
+        return false;
+    }
+    {  // delivery/sanity only -- rung_q6k* owns numerics; SPMU needs the body
+       // to run, not to be exact.
+        double acc = 0.0;
+        bool   bad = false;
+        for (size_t i = 0; i < out.size(); i++) {
+            if (!std::isfinite(out[i])) {
+                bad = true;
+                break;
+            }
+            acc += fabs(out[i]);
+        }
+        printf("[%s q6k %s] sanity (finite, mean |out| %.4f)\n", tag, (!bad && acc > 0.0) ? "PASS" : "FAIL",
+               acc / (double) out.size());
+        if (bad || acc == 0.0) {
+            spmu_q6k_fixture_close(f);
+            return false;
+        }
+    }
+
+    printf("[%s] q6k stimulus: kernel=%s K=%u N=%u parts=%u mask=0x%x (dcore %u) warmup %u\n",
+           tag, f.kname.c_str(), k, n, f.parts, f.mask, f.dcore, f.warm);
+    return true;
+}
+
+static bool spmu_q6k_fixture_run(spmu_q6k_fixture & f, uint32_t n, const char * tag, double * med,
+                                 double * lo, double * hi) {
+    if (n == 0) {
+        return true;
+    }
+    std::vector<double> us(n);
+    for (uint32_t i = 0; i < n; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int  rc = f.l->launch(f.d);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[%s FAIL] launch %u\n", tag, i);
+            return false;
+        }
+        us[i] = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(us.begin(), us.end());
+    if (med != nullptr) {
+        *med = us[us.size() / 2];
+    }
+    if (lo != nullptr) {
+        *lo = us.front();
+    }
+    if (hi != nullptr) {
+        *hi = us.back();
+    }
+    return true;
+}
+
 // T21: the mxfp4 decode stimulus -- the static table's most VPU-bound body
 // (mxfp4/iq4_xs lanes: VPU 131 of 144 words, 91 % occupancy). Same shape,
 // plane structure and row interleave as the q8 fixture (the kernels share the
@@ -8142,13 +8362,14 @@ int rung_spmu_probe() {
     const bool   stim_q8   = strcmp(stim, "q8") == 0 || stim_q8s;
     const bool   stim_mx   = strcmp(stim, "mx") == 0;
     const bool   stim_fa   = strcmp(stim, "fa") == 0;
-    if (!stim_gemv && !stim_q8 && !stim_mx && !stim_fa && strcmp(stim, "stream") != 0) {
-        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv | q8 | q8s | mx | fa)\n", stim);
+    const bool   stim_q6k  = strcmp(stim, "q6k") == 0;
+    if (!stim_gemv && !stim_q8 && !stim_mx && !stim_fa && !stim_q6k && strcmp(stim, "stream") != 0) {
+        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv | q8 | q8s | mx | fa | q6k)\n", stim);
         return 1;
     }
     // only the stream control warms up inside the counted window (h86/h88);
-    // gemv, q8, mx and fa warm up before the counter is enabled
-    const bool stim_stream = !stim_gemv && !stim_q8 && !stim_mx && !stim_fa;
+    // gemv, q8, mx, fa and q6k warm up before the counter is enabled
+    const bool stim_stream = !stim_gemv && !stim_q8 && !stim_mx && !stim_fa && !stim_q6k;
     // the launch count is GAUDI_GEMV_RUNS for the gemv stimulus when set, else
     // GAUDI_SPMU_RUNS, so one counter arm still has one sample count
     const uint32_t launches = stim_gemv ? gemv_env_u32("GAUDI_GEMV_RUNS", runs) : runs;
@@ -8162,6 +8383,7 @@ int rung_spmu_probe() {
     spmu_q8_fixture   q;
     spmu_mx_fixture   mx;
     spmu_fa_fixture   fa;
+    spmu_q6k_fixture  q6k;
     bool              opened = false;
     if (stim_gemv) {
         opened = spmu_gemv_fixture_open(g, "SPMU");
@@ -8171,6 +8393,8 @@ int rung_spmu_probe() {
         opened = spmu_mx_fixture_open(mx, "SPMU");
     } else if (stim_fa) {
         opened = spmu_fa_fixture_open(fa, "SPMU");
+    } else if (stim_q6k) {
+        opened = spmu_q6k_fixture_open(q6k, "SPMU");
     } else {
         opened = counters_fixture_open(f, "SPMU");
     }
@@ -8180,23 +8404,28 @@ int rung_spmu_probe() {
     const int      stim_fd    = stim_gemv ? g.fd
                                     : (stim_q8 ? q.fd
                                     : (stim_mx ? mx.fd
-                                    : (stim_fa ? fa.fd : f.fd)));
+                                    : (stim_fa ? fa.fd
+                                    : (stim_q6k ? q6k.fd : f.fd))));
     const uint32_t stim_parts = stim_gemv ? g.parts
                                     : (stim_q8 ? q.parts
                                     : (stim_mx ? mx.parts
-                                    : (stim_fa ? fa.parts : f.parts)));
+                                    : (stim_fa ? fa.parts
+                                    : (stim_q6k ? q6k.parts : f.parts))));
     const uint32_t stim_mask  = stim_gemv ? g.mask
                                     : (stim_q8 ? q.mask
                                     : (stim_mx ? mx.mask
-                                    : (stim_fa ? fa.mask : f.mask)));
+                                    : (stim_fa ? fa.mask
+                                    : (stim_q6k ? q6k.mask : f.mask))));
     const uint32_t stim_dcore = stim_gemv ? g.dcore
                                     : (stim_q8 ? q.dcore
                                     : (stim_mx ? mx.dcore
-                                    : (stim_fa ? fa.dcore : f.dcore)));
+                                    : (stim_fa ? fa.dcore
+                                    : (stim_q6k ? q6k.dcore : f.dcore))));
     const uint32_t stim_warm  = stim_gemv ? g.warm
                                     : (stim_q8 ? q.warm
                                     : (stim_mx ? mx.warm
-                                    : (stim_fa ? fa.warm : f.warm)));
+                                    : (stim_fa ? fa.warm
+                                    : (stim_q6k ? q6k.warm : f.warm))));
     const auto     stim_close = [&] {
         if (stim_gemv) {
             spmu_gemv_fixture_close(g);
@@ -8206,6 +8435,8 @@ int rung_spmu_probe() {
             spmu_mx_fixture_close(mx);
         } else if (stim_fa) {
             spmu_fa_fixture_close(fa);
+        } else if (stim_q6k) {
+            spmu_q6k_fixture_close(q6k);
         } else {
             counters_fixture_close(f);
         }
@@ -8222,6 +8453,9 @@ int rung_spmu_probe() {
         }
         if (stim_fa) {
             return spmu_fa_fixture_run(fa, cnt, "SPMU", med, lo, hi);
+        }
+        if (stim_q6k) {
+            return spmu_q6k_fixture_run(q6k, cnt, "SPMU", med, lo, hi);
         }
         return counters_fixture_run(f, cnt, "SPMU", med, lo, hi);
     };
@@ -8291,7 +8525,7 @@ int rung_spmu_probe() {
     // that tracks the stimulus's static slot occupancy (Load/VPU/SPU, the
     // tables in protential-optimization.md §2) names itself. One invocation
     // covers the whole id space for one stimulus; run it once per stimulus
-    // (stream | gemv | q8 | q8s | mx | fa) and join the columns. The default
+    // (stream | gemv | q8 | q8s | mx | fa | q6k) and join the columns. The default
     // path below (no GAUDI_SPMU_SWEEP) is unchanged, so the calibration arms
     // stay comparable.
     // See agent-plans/llama.cpp/gaudi/gaudi-runtime-profiling.md §3.
