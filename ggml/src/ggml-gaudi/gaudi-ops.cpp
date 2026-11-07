@@ -1286,13 +1286,21 @@ bool d4_q4_on() {
 
 // h104 item 2: the affine Q4_K gate/up pair (gemv_q4_k_lanes_gu). Q4_K is the
 // only affine type with a decode GEMV, so the >= 4-column prefill tile
-// (gemv_q4_k_lanes_tok4) and Q5_K stay two-launch. DEFAULT OFF: the seam
-// exists so the card A/B is same-binary; every value except unset/empty/"0"
-// turns it on. Read once — this sits on the per-dispatch path.
+// (gemv_q4_k_lanes_tok4) and Q5_K stay two-launch.
+//
+// Shipped ON (h104's card A/B, dev build 79a6b5eb2): 1B Q4_K_M tg16
+// 83.10 -> 84.69 (+1.91 %), repeated +1.29 % and, in the reversed arm order,
+// +1.64 % — the prefill cells are flat once the arm order is reversed
+// (pp32 +2.75 % with shipped-first collapses to +0.63 % with pair-first, so
+// prefill was an order artifact, and the mechanism excludes it anyway: only
+// n_tok < 4 fuses). The pair is bit-identical to two launches: determinism 8/8
+// with the same hash on both arms, sim 15/15 including five pair cases.
+// "GGML_GAUDI_D4_Q4K=0" is the same-binary A/B. Read once — this sits on the
+// per-dispatch path.
 bool d4_q4k_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_D4_Q4K");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }
