@@ -7208,6 +7208,235 @@ int rung_bmon_probe() {
     return 0;
 }
 
+// h92: the GEMV stimulus for spmu_probe. Built exactly as rung_gemv_perf builds
+// it — same knobs, same descriptor, same staging — so the counter and the wall
+// time describe the shipped launch rather than a model of it. Two knobs exist
+// only here: GAUDI_GEMV_SPLIT (parts, default 1) and GAUDI_GEMV_DCORE_MASK
+// (default 0x1). The SPMU counter is TPC0's EML only, so at parts=1 the launch
+// runs on dcore0/TPC0 and the counted bytes are the launch's bytes; at parts>1
+// it reports roughly one partition's share and "aggregate" is a derived number.
+struct spmu_gemv_fixture {
+    int               fd      = -1;
+    launcher *        l       = nullptr;
+    gaudi_launch_desc d       = {};
+    std::string       kname;
+    uint64_t          x_bytes = 0;  // staged activation plane (one pass)
+    uint64_t          w_bytes = 0;  // staged weight plane (read once = the claim)
+    uint64_t          out_n   = 0;  // output elements per launch (n, or n*64 for stream)
+    uint32_t          k       = 0;
+    uint32_t          n       = 0;
+    uint32_t          xesz    = 4;
+    uint32_t          wesz    = 4;
+    uint32_t          parts   = 1;
+    uint32_t          mask    = 0x1;
+    uint32_t          dcore   = 0;
+    uint32_t          warm    = 0;
+};
+
+static void spmu_gemv_fixture_close(spmu_gemv_fixture & f) {
+    delete f.l;
+    f.l = nullptr;
+    if (f.fd >= 0) {
+        hlthunk_close(f.fd);
+        f.fd = -1;
+    }
+}
+
+static bool spmu_gemv_fixture_open(spmu_gemv_fixture & f, const char * tag) {
+    const uint32_t k = gemv_env_u32("GAUDI_GEMV_K", 14336);
+    const uint32_t n = gemv_env_u32("GAUDI_GEMV_N", 4096);
+    f.warm           = gemv_env_u32("GAUDI_GEMV_WARMUP", 5);
+    const char * kernel = getenv("GAUDI_GEMV_KERNEL");
+    if (kernel == nullptr || kernel[0] == '\0') {
+        kernel = "gemv_f32";
+        // same sweep convenience as gemv_perf: variant from GGML_GAUDI_TPC_ROWS
+        const uint32_t rr = gemv_env_u32("GGML_GAUDI_TPC_ROWS", 1);
+        if (rr == 2 || rr == 4 || rr == 8 || rr == 16) {
+            static char rk[24];
+            snprintf(rk, sizeof(rk), "gemv_f32_r%u", rr);
+            kernel = rk;
+        }
+    }
+    const bool stream = strcmp(kernel, "gemv_stream") == 0;
+    const bool lanes  = strcmp(kernel, "gemv_lanes") == 0;
+    const bool wide   = strcmp(kernel, "gemv_bf16a") == 0 || strcmp(kernel, "gemv_f16a") == 0;
+    const bool halfw  = strcmp(kernel, "gemv_bf16") == 0 || strcmp(kernel, "gemv_f16") == 0;
+    const bool f16k   = strcmp(kernel, "gemv_f16") == 0 || strcmp(kernel, "gemv_f16a") == 0;
+    uint32_t   rows   = 1;
+    if (strncmp(kernel, "gemv_f32_r", 10) == 0) {
+        rows = (uint32_t) strtoul(kernel + 10, nullptr, 10);
+        if (rows != 2 && rows != 4 && rows != 8 && rows != 16) {
+            printf("[%s FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", tag, kernel);
+            return false;
+        }
+    } else if (!stream && !lanes && !wide && !halfw && strcmp(kernel, "gemv_f32") != 0) {
+        printf("[%s FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", tag, kernel);
+        return false;
+    }
+    if (k == 0 || n == 0 || k % 64 != 0 || k > (1u << 22) || n > (1u << 22)) {
+        printf("[%s FAIL] bad GAUDI_GEMV_K %u / GAUDI_GEMV_N %u (K must be a multiple of 64)\n",
+               tag, k, n);
+        return false;
+    }
+    if (lanes && n % 64 != 0) {
+        printf("[%s FAIL] gemv_lanes needs N %% 64 == 0, N=%u\n", tag, n);
+        return false;
+    }
+    f.k      = k;
+    f.n      = n;
+    f.xesz   = wide ? 2u : 4u;
+    f.wesz   = (wide || halfw) ? 2u : 4u;
+    f.out_n  = stream ? (uint64_t) n * 64 : n;
+
+    // a single-TPC launch is the only attributable form: parts=1
+    // (GGML_GAUDI_TPC_PARTS) keeps the whole index space on dcore0/TPC0, where
+    // event 5 is read from. GAUDI_GEMV_SPLIT names the same count here as in
+    // gemv_probe, but this fixture applies it through the launcher's partition
+    // policy, so the descriptor stays gemv_perf's.
+    f.parts = gemv_env_u32("GAUDI_GEMV_SPLIT", 1);
+    if (f.parts == 0) {
+        f.parts = 1;
+    }
+    f.mask = gemv_env_u32("GAUDI_GEMV_DCORE_MASK", 0x1) & 0xFu;
+    if (f.mask == 0) {
+        f.mask = 0x1;
+    }
+    for (f.dcore = 0; f.dcore < 4 && ((f.mask >> f.dcore) & 1u) == 0; f.dcore++) {
+    }
+    if (f.dcore >= 4) {
+        f.dcore = 0;
+    }
+    char env_buf[24];
+    snprintf(env_buf, sizeof(env_buf), "%u", f.parts);
+    setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
+    snprintf(env_buf, sizeof(env_buf), "0x%x", f.mask);
+    setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
+
+    f.fd = open_device_retry();
+    if (f.fd < 0) {
+        printf("[%s FAIL] open\n", tag);
+        return false;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path gemv_perf uses
+    setenv("GGML_GAUDI_BATCH", "0", 1);   // rungs measure single launches
+    hlthunk_session & s = gaudi_session_for_fd(f.fd);
+    if (!s.ok()) {
+        printf("[%s FAIL] session attach\n", tag);
+        spmu_gemv_fixture_close(f);
+        return false;
+    }
+
+    uint64_t x_va = 0, w_va = 0, o_va = 0;
+    f.x_bytes = (uint64_t) k * f.xesz;
+    f.w_bytes = (uint64_t) k * n * f.wesz;
+    {
+        const uint64_t sizes[3] = { f.x_bytes, f.w_bytes, f.out_n * 4 };
+        uint64_t *     vas[3]   = { &x_va, &w_va, &o_va };
+        for (int i = 0; i < 3; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(f.fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(f.fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[%s FAIL] DRAM alloc %d\n", tag, i);
+                spmu_gemv_fixture_close(f);
+                return false;
+            }
+        }  // handles leak with the process (bring-up rung)
+    }
+
+    // deterministic data, gemv_perf's fixture: x = 1, w[k,row] = row, {K,N} FCD-first
+    std::vector<float> x(k, 1.0f), w((size_t) k * n), o((size_t) f.out_n, -12345.0f);
+    for (size_t i = 0; i < w.size(); i++) {
+        w[i] = (float) (i / k);
+    }
+    std::vector<uint16_t> x16, w16;
+    auto                  q16 = [&](float v) -> uint16_t {
+        return f16k ? (uint16_t) ggml_fp32_to_fp16(v) : ggml_fp32_to_bf16(v).bits;
+    };
+    if (wide || halfw) {
+        if (wide) {
+            x16.assign(k, q16(1.0f));
+        }
+        w16.resize((size_t) k * n);
+        for (size_t i = 0; i < w16.size(); i++) {
+            w16[i] = q16((float) (i / k));
+        }
+    }
+    if (lanes) {
+        // K5: stage N-fastest so the descriptor's dim0 (rows) is contiguous
+        std::vector<float> wt((size_t) k * n);
+        for (uint32_t row = 0; row < n; row++) {
+            for (uint32_t kk = 0; kk < k; kk++) {
+                wt[(size_t) kk * n + row] = w[(size_t) row * k + kk];
+            }
+        }
+        w.swap(wt);
+    }
+    const void * xp = wide ? (const void *) x16.data() : (const void *) x.data();
+    const void * wp = (wide || halfw) ? (const void *) w16.data() : (const void *) w.data();
+    if (!(sram_write(f.fd, s, x_va, xp, (size_t) f.x_bytes, "x") &&
+          sram_write(f.fd, s, w_va, wp, (size_t) f.w_bytes, "w") &&
+          sram_write(f.fd, s, o_va, o.data(), o.size() * sizeof(float), "o"))) {
+        printf("[%s FAIL] staging\n", tag);
+        spmu_gemv_fixture_close(f);
+        return false;
+    }
+
+    f.l = create_hlthunk_launcher(f.fd);
+    if (f.l == nullptr) {
+        printf("[%s FAIL] launcher\n", tag);
+        spmu_gemv_fixture_close(f);
+        return false;
+    }
+    f.kname         = std::string("ggml_") + kernel;
+    f.d             = {};
+    f.d.kernel_name = f.kname.c_str();
+    f.d.index_space[0] = lanes ? (n + 63) / 64 : (n + rows - 1) / rows;
+    f.d.index_space[1] = 1;  // one column: an unset dim1 empties the kernel's loop
+    f.d.tensors[0]     = { x_va, { k, 0, 0, 0, 0 }, f.xesz, {} };
+    f.d.tensors[1]     = { w_va, { k, n, 0, 0, 0 }, f.wesz, {} };
+    if (lanes) {
+        f.d.tensors[1].dims[0]    = n;
+        f.d.tensors[1].dims[1]    = k;
+        f.d.tensors[1].strides[0] = 1;
+        f.d.tensors[1].strides[1] = n;
+    }
+    f.d.tensors[2] = { o_va, { (uint32_t) f.out_n, 0, 0, 0, 0 }, 4, {} };
+    f.d.n_inputs   = 2;
+    f.d.n_outputs  = 1;
+    printf("[%s] gemv stimulus: kernel=%s K=%u N=%u parts=%u mask=0x%x (dcore %u) warmup %u\n",
+           tag, kernel, k, n, f.parts, f.mask, f.dcore, f.warm);
+    return true;
+}
+
+static bool spmu_gemv_fixture_run(spmu_gemv_fixture & f, uint32_t n, const char * tag, double * med,
+                                  double * lo, double * hi) {
+    if (n == 0) {
+        return true;
+    }
+    std::vector<double> us(n);
+    for (uint32_t i = 0; i < n; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int  rc = f.l->launch(f.d);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[%s FAIL] launch %u\n", tag, i);
+            return false;
+        }
+        us[i] = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(us.begin(), us.end());
+    if (med != nullptr) {
+        *med = us[us.size() / 2];
+    }
+    if (lo != nullptr) {
+        *lo = us.front();
+    }
+    if (hi != nullptr) {
+        *hi = us.back();
+    }
+    return true;
+}
+
 // ⑨ spmu_probe (h86 / T20) — the event-type statistical profiler.
 //
 // Phase shape (per gaudi2_config_spmu): enable=1 programs event_types[0..n-1]
@@ -7231,12 +7460,49 @@ int rung_spmu_probe() {
         return 1;
     }
 
-    counters_fixture f;
-    if (!counters_fixture_open(f, "SPMU")) {
+    // h92: which stimulus runs between the two counter samples. `stream` is
+    // h86/h88's stream_load plane and stays the default, unchanged, so its
+    // numbers remain the calibration control; `gemv` launches the shipped GEMV
+    // descriptor built exactly as rung_gemv_perf builds it.
+    const char * stim_env  = getenv("GAUDI_SPMU_STIM");
+    const char * stim      = (stim_env != nullptr && stim_env[0] != '\0') ? stim_env : "stream";
+    const bool   stim_gemv = strcmp(stim, "gemv") == 0;
+    if (!stim_gemv && strcmp(stim, "stream") != 0) {
+        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv)\n", stim);
+        return 1;
+    }
+    // the launch count is GAUDI_GEMV_RUNS for the gemv stimulus when set, else
+    // GAUDI_SPMU_RUNS, so one counter arm still has one sample count
+    const uint32_t launches = stim_gemv ? gemv_env_u32("GAUDI_GEMV_RUNS", runs) : runs;
+    if (launches == 0) {
+        printf("[SPMU FAIL] 0 launches (GAUDI_GEMV_RUNS/GAUDI_SPMU_RUNS)\n");
         return 1;
     }
 
-    const uint32_t reg = gemv_env_u32("GAUDI_SPMU_REG", spmu_reg_for_dcore(f.dcore));
+    counters_fixture  f;
+    spmu_gemv_fixture g;
+    if (stim_gemv ? !spmu_gemv_fixture_open(g, "SPMU") : !counters_fixture_open(f, "SPMU")) {
+        return 1;
+    }
+    const int      stim_fd    = stim_gemv ? g.fd : f.fd;
+    const uint32_t stim_parts = stim_gemv ? g.parts : f.parts;
+    const uint32_t stim_mask  = stim_gemv ? g.mask : f.mask;
+    const uint32_t stim_dcore = stim_gemv ? g.dcore : f.dcore;
+    const uint32_t stim_warm  = stim_gemv ? g.warm : f.warm;
+    const auto     stim_close = [&] {
+        if (stim_gemv) {
+            spmu_gemv_fixture_close(g);
+        } else {
+            counters_fixture_close(f);
+        }
+    };
+    const auto stim_run = [&](uint32_t cnt, double * med, double * lo, double * hi) -> bool {
+        return stim_gemv ? spmu_gemv_fixture_run(g, cnt, "SPMU", med, lo, hi)
+                         : counters_fixture_run(f, cnt, "SPMU", med, lo, hi);
+    };
+    printf("[SPMU] stimulus %s\n", stim);
+
+    const uint32_t reg = gemv_env_u32("GAUDI_SPMU_REG", spmu_reg_for_dcore(stim_dcore));
     uint32_t       nevents = gemv_env_u32("GAUDI_SPMU_EVENTS_N", 3);
     if (nevents > 6) {
         printf("[SPMU] GAUDI_SPMU_EVENTS_N=%u > 6 (SPMU_MAX_COUNTERS), clamped\n", nevents);
@@ -7257,21 +7523,21 @@ int rung_spmu_probe() {
     const uint32_t nwords = nevents + 2;  // events + overflow + cycles
     printf("[SPMU] reg_idx %u (dcore %u, TPC EML), events [%llu %llu %llu] n=%u, %u launches,"
            " parts %u mask 0x%x\n",
-           reg, f.dcore, (unsigned long long) sp.event_types[0],
+           reg, stim_dcore, (unsigned long long) sp.event_types[0],
            (unsigned long long) sp.event_types[1], (unsigned long long) sp.event_types[2], nevents,
-           runs, f.parts, f.mask);
+           launches, stim_parts, stim_mask);
 
     hl_debug_args mode{};
     mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
     mode.enable = 1;
     errno       = 0;
-    int rc      = hlthunk_debug(f.fd, &mode);
+    int rc      = hlthunk_debug(stim_fd, &mode);
     const int mode_errno = rc == 0 ? 0 : errno;
     printf("[SPMU] SET_MODE enable=1 rc %d errno %d %s\n", rc, mode_errno,
            counters_errno_name(mode_errno));
     if (rc != 0) {
         printf("[SPMU FAIL] no debug mode: %s\n", counters_errno_name(mode_errno));
-        counters_fixture_close(f);
+        stim_close();
         return 1;
     }
 
@@ -7286,7 +7552,7 @@ int rung_spmu_probe() {
         a.reg_idx     = reg;
         a.enable      = enable;
         errno         = 0;
-        const int r   = hlthunk_debug(f.fd, &a);
+        const int r   = hlthunk_debug(stim_fd, &a);
         const int e   = r == 0 ? 0 : errno;
         printf("[SPMU] %s rc %d errno %d %s\n", enable != 0 ? "config" : "read ", r, e,
                counters_errno_name(e));
@@ -7297,29 +7563,37 @@ int rung_spmu_probe() {
     uint64_t idle[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     if (spmu_issue(1, nullptr, 0) != 0 || spmu_issue(0, idle, nwords * 8) != 0) {
         printf("[SPMU FAIL] idle arm: SPMU is not usable on this device+driver (see errno)\n");
-        counters_fixture_close(f);
+        stim_close();
+        return 1;
+    }
+
+    // gemv warmup runs BEFORE the counter is enabled, so the counted delta
+    // covers exactly `launches`; the stream arm keeps h86/h88's order (warmup
+    // inside the window) so its numbers stay byte-identical.
+    if (stim_gemv && !stim_run(stim_warm, nullptr, nullptr, nullptr)) {
+        stim_close();
         return 1;
     }
 
     // running sample: configure, launch, read
     if (spmu_issue(1, nullptr, 0) != 0) {
         printf("[SPMU FAIL] running arm: re-enable rejected\n");
-        counters_fixture_close(f);
+        stim_close();
         return 1;
     }
-    if (!counters_fixture_run(f, f.warm, "SPMU", nullptr, nullptr, nullptr)) {
-        counters_fixture_close(f);
+    if (!stim_gemv && !stim_run(stim_warm, nullptr, nullptr, nullptr)) {
+        stim_close();
         return 1;
     }
     double med = 0.0, lo = 0.0, hi = 0.0;
-    if (!counters_fixture_run(f, runs, "SPMU", &med, &lo, &hi)) {
-        counters_fixture_close(f);
+    if (!stim_run(launches, &med, &lo, &hi)) {
+        stim_close();
         return 1;
     }
     uint64_t run[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     if (spmu_issue(0, run, nwords * 8) != 0) {
         printf("[SPMU FAIL] running arm: read rejected\n");
-        counters_fixture_close(f);
+        stim_close();
         return 1;
     }
 
@@ -7331,14 +7605,38 @@ int rung_spmu_probe() {
     printf("[SPMU] overflow idle %llu running %llu | cycles idle %llu running %llu\n",
            (unsigned long long) idle[nevents], (unsigned long long) run[nevents],
            (unsigned long long) idle[nevents + 1], (unsigned long long) run[nevents + 1]);
-    printf("[SPMU] wall %.1f us/run median (min %.1f max %.1f) | N x plane = %.2f MB\n", med, lo,
-           hi, (double) runs * f.plane_bytes / 1e6);
+    if (stim_gemv) {
+        // the falsifier's numbers: weights once (the claim), activation once,
+        // output. The f32-family kernels read the whole K activation per output
+        // row, so the "re-read" column is the same plane re-read N times; the
+        // measured ratio names which regime the launch is in.
+        const uint64_t w_bytes    = g.w_bytes;
+        const uint64_t x_once     = g.x_bytes;
+        const uint64_t o_bytes    = g.out_n * 4;
+        const uint64_t exp_once   = w_bytes + x_once + o_bytes;
+        const uint64_t exp_reread = w_bytes + (uint64_t) g.n * g.k * g.xesz + o_bytes;
+        const long long counted   = (long long) (run[0] - idle[0]);
+        const double per_launch   = (double) counted / (double) launches;
+        const double gbps         = med > 0.0 ? per_launch / (med * 1e-6) / 1e9 : 0.0;
+        printf("[SPMU] expected/launch: weights %.3f MB + activation-once %.4f MB + out %.6f MB"
+               " = %.4f MB (activation re-read per row would add %.3f MB -> %.4f MB)\n",
+               (double) w_bytes / 1e6, (double) x_once / 1e6, (double) o_bytes / 1e6,
+               (double) exp_once / 1e6, (double) (exp_reread - exp_once) / 1e6,
+               (double) exp_reread / 1e6);
+        printf("[SPMU] counted event[0] type %llu: %lld B over %u launches = %.1f B/launch"
+               " | ratio %.4f vs once, %.4f vs re-read | %.1f GB/s at %.1f us/launch\n",
+               (unsigned long long) sp.event_types[0], counted, launches, per_launch,
+               per_launch / (double) exp_once, per_launch / (double) exp_reread, gbps, med);
+    } else {
+        printf("[SPMU] wall %.1f us/run median (min %.1f max %.1f) | N x plane = %.2f MB\n", med, lo,
+               hi, (double) runs * f.plane_bytes / 1e6);
+    }
 
     bool any_run = false;
     for (uint32_t i = 0; i < nevents; i++) {
         any_run = any_run || run[i] != 0;
     }
-    counters_fixture_close(f);
+    stim_close();
     if (!any_run) {
         printf("[SPMU FAIL] no event type produced a nonzero count while the kernel ran —"
                " SPMU closes on this card for this event set (try GAUDI_SPMU_EV0..2 / _REG)\n");
