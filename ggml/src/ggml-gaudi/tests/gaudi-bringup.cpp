@@ -7688,6 +7688,412 @@ static bool spmu_q8_fixture_run(spmu_q8_fixture & f, uint32_t n, const char * ta
     return true;
 }
 
+// T21: the mxfp4 decode stimulus -- the static table's most VPU-bound body
+// (mxfp4/iq4_xs lanes: VPU 131 of 144 words, 91 % occupancy). Same shape,
+// plane structure and row interleave as the q8 fixture (the kernels share the
+// x2 MAC map; gemv_mxfp4_lanes_gaudi2.c documents the planes). Differences:
+// the code plane is packed E2M1 nibbles (low = element k0+j, high = k0+j+16),
+// the decode runs through the 256-byte LUT (E2M1 doubled kvalues x16), and
+// both scale planes are f32 (x_d per 32-block, w_d = 2^(e-128) per row/block).
+struct spmu_mx_fixture {
+    int               fd   = -1;
+    launcher *        l    = nullptr;
+    gaudi_launch_desc d    = {};
+    std::string       kname;
+    uint32_t          k    = 0;
+    uint32_t          n    = 0;
+    uint32_t          nb   = 0;
+    uint32_t          parts = 1;
+    uint32_t          mask  = 0x1;
+    uint32_t          dcore = 0;
+    uint32_t          warm  = 0;
+};
+
+static void spmu_mx_fixture_close(spmu_mx_fixture & f) {
+    delete f.l;
+    f.l = nullptr;
+    if (f.fd >= 0) {
+        hlthunk_close(f.fd);
+        f.fd = -1;
+    }
+}
+
+static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
+    const uint32_t k = gemv_env_u32("GAUDI_MX_K", 14336);
+    const uint32_t n = gemv_env_u32("GAUDI_MX_N", 4096);
+    f.warm           = gemv_env_u32("GAUDI_SPMU_WARMUP", 3);
+    if (k == 0 || n == 0 || k % 32 != 0 || n % 256 != 0) {
+        printf("[%s FAIL] bad mx shape (K %u must be %%32, N %u must be %%256)\n", tag, k, n);
+        return false;
+    }
+    const uint32_t nb = k / 32;
+    f.k = k;
+    f.n = n;
+    f.nb = nb;
+
+    // single-TPC launch: the counter is dcore0/TPC0's EML (see spmu_q8_fixture_open)
+    f.parts = 1;
+    f.mask  = 0x1;
+    f.dcore = 0;
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+
+    f.fd = open_device_retry();
+    if (f.fd < 0) {
+        printf("[%s FAIL] open\n", tag);
+        return false;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);
+    hlthunk_session & s = gaudi_session_for_fd(f.fd);
+    if (!s.ok()) {
+        printf("[%s FAIL] session attach\n", tag);
+        spmu_mx_fixture_close(f);
+        return false;
+    }
+
+    const uint64_t xq_bytes = k;
+    const uint64_t xd_bytes = (uint64_t) nb * 4;         // f32 per 32-block
+    const uint64_t wq_bytes = (uint64_t) (k / 2) * n;    // packed nibbles, flat
+    const uint64_t wd_bytes = (uint64_t) n * nb * 4;     // f32 per (row, block)
+    const uint64_t lut_bytes = 256;
+    const uint64_t o_bytes  = (uint64_t) n * 4;
+    uint64_t xq_va = 0, xd_va = 0, wq_va = 0, wd_va = 0, lut_va = 0, o_va = 0;
+    {
+        const uint64_t sizes[6] = { xq_bytes, xd_bytes, wq_bytes, wd_bytes, lut_bytes, o_bytes };
+        uint64_t *     vas[6]   = { &xq_va, &xd_va, &wq_va, &wd_va, &lut_va, &o_va };
+        for (int i = 0; i < 6; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(f.fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(f.fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[%s FAIL] DRAM alloc %d\n", tag, i);
+                spmu_mx_fixture_close(f);
+                return false;
+            }
+        }  // handles leak with the process (bring-up rung)
+    }
+
+    // E2M1 doubled decode values (gemv_mxfp4_lanes_gaudi2.c header / ggml
+    // kvalues_fp4), replicated 16x over the 256-byte LUT exactly as the host
+    // repack leaves it.
+    static const int8_t kvals[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    std::vector<int8_t> xq(k);
+    std::vector<float>  xd(nb);
+    std::vector<uint8_t> wq((size_t) (k / 2) * n);
+    std::vector<float>  wd((size_t) n * nb);
+    std::vector<uint8_t> lut(256);
+    std::vector<float>  out(n, -1.0f);
+    for (uint32_t kk = 0; kk < k; kk++) {
+        xq[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
+    }
+    for (uint32_t b = 0; b < nb; b++) {
+        xd[b] = 0.5f + (float) (b % 5) * 0.25f;
+    }
+    for (uint32_t i = 0; i < 256; i++) {
+        lut[i] = (uint8_t) kvals[i & 15];
+    }
+    // the q8 fixture's row interleave verbatim: plane position r holds logical
+    // row row(r); the packed byte (m0+j)*NP + r carries that logical row's two
+    // nibble codes (elements k0+j and k0+j+16).
+    for (uint32_t r = 0; r < n; r++) {
+        const uint32_t blk = r / 256, loc = r % 256;
+        const uint32_t row = blk * 256 + (loc >> 2) + 64 * (loc & 3);
+        for (uint32_t b = 0; b < nb; b++) {
+            const uint32_t k0 = b * 32, m0 = b * 16;
+            for (uint32_t j = 0; j < 16; j++) {
+                const uint8_t lo = (uint8_t) ((row * 3 + (k0 + j) * 5) & 0xF);
+                const uint8_t hi = (uint8_t) ((row * 3 + (k0 + j + 16) * 5) & 0xF);
+                wq[(size_t) (m0 + j) * n + r] = (uint8_t) (lo | (hi << 4));
+            }
+            wd[(size_t) b * n + row] = (float) (1 << (b % 3));  // 2^(e-128), e = 128..130
+        }
+    }
+    if (!(s.copy_h2d_direct(xq_va, xq.data(), xq_bytes) &&
+          s.copy_h2d_direct(xd_va, xd.data(), xd_bytes) &&
+          s.copy_h2d_direct(wq_va, wq.data(), wq_bytes) &&
+          s.copy_h2d_direct(wd_va, wd.data(), wd_bytes) &&
+          s.copy_h2d_direct(lut_va, lut.data(), lut_bytes) &&
+          s.copy_h2d_direct(o_va, out.data(), o_bytes))) {
+        printf("[%s FAIL] staging\n", tag);
+        spmu_mx_fixture_close(f);
+        return false;
+    }
+
+    f.l = create_hlthunk_launcher(f.fd);
+    if (f.l == nullptr) {
+        printf("[%s FAIL] launcher\n", tag);
+        spmu_mx_fixture_close(f);
+        return false;
+    }
+    f.kname           = "ggml_gemv_mxfp4_lanes";
+    f.d               = {};
+    f.d.kernel_name   = f.kname.c_str();
+    f.d.index_space[0] = (n + 255) / 256;
+    f.d.index_space[1] = 1;  // an unset dim1 empties the column loop (K16)
+    f.d.tensors[0]     = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+    f.d.tensors[1]     = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
+    f.d.tensors[2]     = { wq_va, { (uint32_t) ((uint64_t) (k / 2) * n), 0, 0, 0, 0 }, 1, {} };  // flat bytes
+    f.d.tensors[3]     = { wd_va, { n, nb, 0, 0, 0 }, 4, {} };
+    f.d.tensors[4]     = { lut_va, { 256, 0, 0, 0, 0 }, 1, {} };
+    f.d.tensors[5]     = { o_va, { n, 1, 0, 0, 0 }, 4, {} };
+    f.d.n_inputs       = 5;
+    f.d.n_outputs      = 1;
+
+    if (f.l->launch(f.d) != 0 || !s.copy_d2h_direct(out.data(), o_va, o_bytes)) {
+        printf("[%s FAIL] launch/readback\n", tag);
+        spmu_mx_fixture_close(f);
+        return false;
+    }
+    {  // first-rows spot-check against a double reference (the q8 form)
+        uint32_t       bad          = 0;
+        const uint32_t rows_checked = n < 8 ? n : 8;
+        for (uint32_t row = 0; row < rows_checked; row++) {
+            double want = 0;
+            for (uint32_t kk = 0; kk < k; kk++) {
+                const uint32_t b  = kk / 32;
+                const int8_t    kv = kvals[(row * 3 + kk * 5) & 0xF];
+                want += (double) xq[kk] * xd[b] * kv * wd[(size_t) b * n + row];
+            }
+            if (fabs(out[row] - want) > 1e-3 * fabs(want) + 1e-2) {
+                printf("[%s mx] row %u: got %g want %g\n", tag, row, out[row], want);
+                bad++;
+            }
+        }
+        printf("[%s mx %s] spot-check (first rows checked)\n", tag, bad == 0 ? "PASS" : "FAIL");
+        if (bad != 0) {
+            spmu_mx_fixture_close(f);
+            return false;
+        }
+    }
+
+    printf("[%s] mx stimulus: kernel=%s K=%u N=%u parts=%u mask=0x%x (dcore %u) warmup %u\n",
+           tag, f.kname.c_str(), k, n, f.parts, f.mask, f.dcore, f.warm);
+    return true;
+}
+
+static bool spmu_mx_fixture_run(spmu_mx_fixture & f, uint32_t n, const char * tag, double * med,
+                                double * lo, double * hi) {
+    if (n == 0) {
+        return true;
+    }
+    std::vector<double> us(n);
+    for (uint32_t i = 0; i < n; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int  rc = f.l->launch(f.d);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[%s FAIL] launch %u\n", tag, i);
+            return false;
+        }
+        us[i] = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(us.begin(), us.end());
+    if (med != nullptr) {
+        *med = us[us.size() / 2];
+    }
+    if (lo != nullptr) {
+        *lo = us.front();
+    }
+    if (hi != nullptr) {
+        *hi = us.back();
+    }
+    return true;
+}
+
+// T21: the FA decode stimulus -- the LUT-exp + serial-chain body the static
+// audit found at 1.59x its slot bound (K50's target). Setup lifted verbatim
+// from rung_fattn_kv (same descriptor, same LCG fixture), pinned to one TPC
+// for counter attribution; defaults are the h12 shape (kv 4096, dk 64) so a
+// single-TPC launch stays in the milliseconds.
+struct spmu_fa_fixture {
+    int               fd   = -1;
+    launcher *        l    = nullptr;
+    gaudi_launch_desc d    = {};
+    uint32_t          kv   = 0;
+    uint32_t          nq   = 0;
+    uint32_t          parts = 1;
+    uint32_t          mask  = 0x1;
+    uint32_t          dcore = 0;
+    uint32_t          warm  = 0;
+};
+
+static void spmu_fa_fixture_close(spmu_fa_fixture & f) {
+    delete f.l;
+    f.l = nullptr;
+    if (f.fd >= 0) {
+        hlthunk_close(f.fd);
+        f.fd = -1;
+    }
+}
+
+static bool spmu_fa_fixture_open(spmu_fa_fixture & f, const char * tag) {
+    const uint32_t kv  = gemv_env_u32("GAUDI_FA_KV", 4096);
+    const uint32_t nhk = gemv_env_u32("GAUDI_FA_NHK", 8);
+    const uint32_t gqa = gemv_env_u32("GAUDI_FA_GQA", 1);
+    const uint32_t dk  = gemv_env_u32("GAUDI_FA_DK", 64);
+    const uint32_t nt  = gemv_env_u32("GAUDI_FA_NT", 1);
+    if (kv == 0 || nhk == 0 || gqa == 0 || nt == 0 || nt > kv ||
+        (dk != 64 && dk != 128 && dk != 256)) {
+        printf("[%s FAIL] bad fa shape kv=%u nhk=%u gqa=%u dk=%u nt=%u\n", tag, kv, nhk, gqa, dk, nt);
+        return false;
+    }
+    const uint32_t nq = nhk * gqa;
+    f.kv   = kv;
+    f.nq   = nq;
+    f.warm = gemv_env_u32("GAUDI_SPMU_WARMUP", 3);
+
+    f.parts = 1;
+    f.mask  = 0x1;
+    f.dcore = 0;
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+
+    f.fd = open_device_retry();
+    if (f.fd < 0) {
+        printf("[%s FAIL] open\n", tag);
+        return false;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);
+    hlthunk_session & s = gaudi_session_for_fd(f.fd);
+    if (!s.ok()) {
+        printf("[%s FAIL] session attach\n", tag);
+        spmu_fa_fixture_close(f);
+        return false;
+    }
+
+    const uint64_t q_bytes  = (uint64_t) dk * nt * nq * 4;
+    const uint64_t kvb_bytes = (uint64_t) dk * nhk * kv * 2;
+    const uint64_t m_bytes  = (uint64_t) kv * nt * 2;
+    const uint64_t o_bytes  = q_bytes;
+    uint64_t q_va = 0, k_va = 0, v_va = 0, m_va = 0, sc_va = 0, o_va = 0;
+    {
+        const uint64_t sizes[6] = { q_bytes, kvb_bytes, kvb_bytes, m_bytes, 4, o_bytes };
+        uint64_t *     vas[6]   = { &q_va, &k_va, &v_va, &m_va, &sc_va, &o_va };
+        for (int i = 0; i < 6; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(f.fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(f.fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[%s FAIL] DRAM alloc %d\n", tag, i);
+                spmu_fa_fixture_close(f);
+                return false;
+            }
+        }
+    }
+
+    // rung_fattn_kv's LCG fixture, verbatim (pseudo-random on purpose)
+    std::vector<float>    q((size_t) dk * nt * nq), out((size_t) dk * nt * nq, 0.0f);
+    std::vector<uint16_t> kb((size_t) dk * nhk * kv), vb((size_t) dk * nhk * kv), mb((size_t) kv * nt);
+    float                 scale = 0.125f;
+    auto f16 = [](float x) {
+        return (uint16_t) ggml_fp32_to_fp16(x);
+    };
+    uint32_t seed = 0x4641544eu;
+    auto     rnd  = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (float) ((seed >> 8) & 0xffff) / 32768.0f - 1.0f;
+    };
+    for (size_t i = 0; i < q.size(); i++) {
+        q[i] = rnd();
+    }
+    for (size_t i = 0; i < kb.size(); i++) {
+        kb[i] = f16(rnd());
+        vb[i] = f16(rnd());
+    }
+    for (size_t i = 0; i < mb.size(); i++) {
+        mb[i] = f16(0.1f * (float) ((i % 5)));  // dense mask
+    }
+
+    if (!s.copy_h2d_direct(q_va, q.data(), q_bytes) || !s.copy_h2d_direct(k_va, kb.data(), kvb_bytes) ||
+        !s.copy_h2d_direct(v_va, vb.data(), kvb_bytes) || !s.copy_h2d_direct(m_va, mb.data(), m_bytes) ||
+        !s.copy_h2d_direct(sc_va, &scale, 4)) {
+        printf("[%s FAIL] staging\n", tag);
+        spmu_fa_fixture_close(f);
+        return false;
+    }
+
+    f.l = create_hlthunk_launcher(f.fd);
+    if (f.l == nullptr) {
+        printf("[%s FAIL] launcher\n", tag);
+        spmu_fa_fixture_close(f);
+        return false;
+    }
+
+    // rung_fattn_kv's descriptor verbatim: K/V {DK, heads, n_kv}, head stride
+    // spanning a whole head's rows
+    const uint32_t head_stride = dk * kv;
+    f.d               = {};
+    f.d.kernel_name   = "ggml_flash_attn_ext_f32";
+    f.d.index_space[0] = nq * nt;
+    f.d.index_space[1] = nt;
+    f.d.tensors[0]     = { q_va, { dk, nt, nq, 0, 0 }, 4, { 1, dk, (uint32_t) (dk * nt), 0, 0 } };
+    f.d.tensors[1]     = { k_va, { dk, nhk, kv, 0, 0 }, 2, { 1, head_stride, dk, 0, 0 } };
+    f.d.tensors[2]     = { v_va, { dk, nhk, kv, 0, 0 }, 2, { 1, head_stride, dk, 0, 0 } };
+    f.d.tensors[3]     = { m_va, { kv, nt, 0, 0, 0 }, 2, { 1, nt > 1 ? kv : 0u, 0, 0, 0 } };
+    f.d.tensors[4]     = { sc_va, { 1, 0, 0, 0, 0 }, 4, {} };
+    f.d.tensors[5]     = { o_va, { dk, nt, nq, 0, 0 }, 4, { 1, dk, (uint32_t) (dk * nt), 0, 0 } };
+    f.d.n_inputs       = 5;
+    f.d.n_outputs      = 1;
+
+    if (f.l->launch(f.d) != 0 || !s.copy_d2h_direct(out.data(), o_va, o_bytes)) {
+        printf("[%s FAIL] launch/readback\n", tag);
+        spmu_fa_fixture_close(f);
+        return false;
+    }
+    {  // sanity: finite and non-trivial (the body is card-verified; this is a
+        // delivery check, not the NMSE gate -- rung_fattn_kv owns that)
+        double acc = 0.0;
+        bool   bad = false;
+        for (size_t i = 0; i < out.size(); i++) {
+            if (!std::isfinite(out[i])) {
+                bad = true;
+                break;
+            }
+            acc += fabs(out[i]);
+        }
+        printf("[%s fa %s] sanity (finite, mean |out| %.4f)\n", tag, (!bad && acc > 0.0) ? "PASS" : "FAIL",
+               acc / (double) out.size());
+        if (bad || acc == 0.0) {
+            spmu_fa_fixture_close(f);
+            return false;
+        }
+    }
+
+    printf("[%s] fa stimulus: kernel=ggml_flash_attn_ext_f32 kv=%u nhk=%u gqa=%u dk=%u nt=%u parts=%u"
+           " mask=0x%x (dcore %u) warmup %u\n",
+           tag, kv, nhk, gqa, dk, nt, f.parts, f.mask, f.dcore, f.warm);
+    return true;
+}
+
+static bool spmu_fa_fixture_run(spmu_fa_fixture & f, uint32_t n, const char * tag, double * med,
+                                double * lo, double * hi) {
+    if (n == 0) {
+        return true;
+    }
+    std::vector<double> us(n);
+    for (uint32_t i = 0; i < n; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int  rc = f.l->launch(f.d);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[%s FAIL] launch %u\n", tag, i);
+            return false;
+        }
+        us[i] = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(us.begin(), us.end());
+    if (med != nullptr) {
+        *med = us[us.size() / 2];
+    }
+    if (lo != nullptr) {
+        *lo = us.front();
+    }
+    if (hi != nullptr) {
+        *hi = us.back();
+    }
+    return true;
+}
+
 // ⑨ spmu_probe (h86 / T20) — the event-type statistical profiler.
 //
 // Phase shape (per gaudi2_config_spmu): enable=1 programs event_types[0..n-1]
@@ -7720,13 +8126,15 @@ int rung_spmu_probe() {
     const char * stim      = (stim_env != nullptr && stim_env[0] != '\0') ? stim_env : "stream";
     const bool   stim_gemv = strcmp(stim, "gemv") == 0;
     const bool   stim_q8   = strcmp(stim, "q8") == 0;
-    if (!stim_gemv && !stim_q8 && strcmp(stim, "stream") != 0) {
-        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv | q8)\n", stim);
+    const bool   stim_mx   = strcmp(stim, "mx") == 0;
+    const bool   stim_fa   = strcmp(stim, "fa") == 0;
+    if (!stim_gemv && !stim_q8 && !stim_mx && !stim_fa && strcmp(stim, "stream") != 0) {
+        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv | q8 | mx | fa)\n", stim);
         return 1;
     }
     // only the stream control warms up inside the counted window (h86/h88);
-    // gemv and q8 warm up before the counter is enabled
-    const bool stim_stream = !stim_gemv && !stim_q8;
+    // gemv, q8, mx and fa warm up before the counter is enabled
+    const bool stim_stream = !stim_gemv && !stim_q8 && !stim_mx && !stim_fa;
     // the launch count is GAUDI_GEMV_RUNS for the gemv stimulus when set, else
     // GAUDI_SPMU_RUNS, so one counter arm still has one sample count
     const uint32_t launches = stim_gemv ? gemv_env_u32("GAUDI_GEMV_RUNS", runs) : runs;
@@ -7738,27 +8146,52 @@ int rung_spmu_probe() {
     counters_fixture  f;
     spmu_gemv_fixture g;
     spmu_q8_fixture   q;
+    spmu_mx_fixture   mx;
+    spmu_fa_fixture   fa;
     bool              opened = false;
     if (stim_gemv) {
         opened = spmu_gemv_fixture_open(g, "SPMU");
     } else if (stim_q8) {
         opened = spmu_q8_fixture_open(q, "SPMU");
+    } else if (stim_mx) {
+        opened = spmu_mx_fixture_open(mx, "SPMU");
+    } else if (stim_fa) {
+        opened = spmu_fa_fixture_open(fa, "SPMU");
     } else {
         opened = counters_fixture_open(f, "SPMU");
     }
     if (!opened) {
         return 1;
     }
-    const int      stim_fd    = stim_gemv ? g.fd : (stim_q8 ? q.fd : f.fd);
-    const uint32_t stim_parts = stim_gemv ? g.parts : (stim_q8 ? q.parts : f.parts);
-    const uint32_t stim_mask  = stim_gemv ? g.mask : (stim_q8 ? q.mask : f.mask);
-    const uint32_t stim_dcore = stim_gemv ? g.dcore : (stim_q8 ? q.dcore : f.dcore);
-    const uint32_t stim_warm  = stim_gemv ? g.warm : (stim_q8 ? q.warm : f.warm);
+    const int      stim_fd    = stim_gemv ? g.fd
+                                    : (stim_q8 ? q.fd
+                                    : (stim_mx ? mx.fd
+                                    : (stim_fa ? fa.fd : f.fd)));
+    const uint32_t stim_parts = stim_gemv ? g.parts
+                                    : (stim_q8 ? q.parts
+                                    : (stim_mx ? mx.parts
+                                    : (stim_fa ? fa.parts : f.parts)));
+    const uint32_t stim_mask  = stim_gemv ? g.mask
+                                    : (stim_q8 ? q.mask
+                                    : (stim_mx ? mx.mask
+                                    : (stim_fa ? fa.mask : f.mask)));
+    const uint32_t stim_dcore = stim_gemv ? g.dcore
+                                    : (stim_q8 ? q.dcore
+                                    : (stim_mx ? mx.dcore
+                                    : (stim_fa ? fa.dcore : f.dcore)));
+    const uint32_t stim_warm  = stim_gemv ? g.warm
+                                    : (stim_q8 ? q.warm
+                                    : (stim_mx ? mx.warm
+                                    : (stim_fa ? fa.warm : f.warm)));
     const auto     stim_close = [&] {
         if (stim_gemv) {
             spmu_gemv_fixture_close(g);
         } else if (stim_q8) {
             spmu_q8_fixture_close(q);
+        } else if (stim_mx) {
+            spmu_mx_fixture_close(mx);
+        } else if (stim_fa) {
+            spmu_fa_fixture_close(fa);
         } else {
             counters_fixture_close(f);
         }
@@ -7769,6 +8202,12 @@ int rung_spmu_probe() {
         }
         if (stim_q8) {
             return spmu_q8_fixture_run(q, cnt, "SPMU", med, lo, hi);
+        }
+        if (stim_mx) {
+            return spmu_mx_fixture_run(mx, cnt, "SPMU", med, lo, hi);
+        }
+        if (stim_fa) {
+            return spmu_fa_fixture_run(fa, cnt, "SPMU", med, lo, hi);
         }
         return counters_fixture_run(f, cnt, "SPMU", med, lo, hi);
     };
