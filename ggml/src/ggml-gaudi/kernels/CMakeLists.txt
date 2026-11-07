@@ -1042,6 +1042,12 @@ endforeach()
 if (TPC_OBJDUMP)
     foreach(entry "gemv_q4_k_lanes_tok4:60" "gemv_q5_k_lanes_tok4:36"
                   "gemv_q8_0_lanes_tok4:16" "gemv_q4_0_lanes_tok_zw4:36"
+                  # h93: the K24 production-named 4-column Q4_0 tile. It is reached
+                  # by GGML_GAUDI_Q4_TOK_KERNEL (the shipped prefill default is the
+                  # zero-point diet tok_zw4 above), so it is an alternate -- but it
+                  # is the production name of the K24 tile and the only 4-column
+                  # Q4_0 body without an instruction-count gate. 4096 B / 32 st_l_v.
+                  "gemv_q4_0_lanes_tok4:32"
                   "gemv_mxfp4_lanes_tok4:34" "gemv_iq4_xs_lanes_tok4:34"
                   "gemv_q5_k_lanes:0" "gemv_q4_k_lanes:0" "gemv_iq4_xs_lanes:0"
                   "gemv_q6_k_lanes:0" "gemv_mxfp4_lanes:0" "gemv_q4_0_zp:0"
@@ -1242,4 +1248,17 @@ if (GGML_GAUDI_SPILL_GATE)
         COMMENT "h90: selftest -- the spill gate must reject every recorded row at budget-1"
         VERBATIM)
     add_dependencies(ggml_gaudi_spill_selftest ggml_gaudi_kernels_glue)
+
+    # h93: a gate that is added but unreachable is not a gate. The VLM gate's
+    # selftest is already a ctest (vlm_gate_selftest above); the spill selftest
+    # was a bare target that CI never runs. Register it here so
+    #   ctest --test-dir <build>/ggml/src/ggml-gaudi/kernels -R spill_gate_selftest
+    # runs it (top-level `ctest` does not descend into this subdirectory -- the
+    # ggml subtree is added before the root include(CTest)).
+    add_test(NAME spill_gate_selftest
+        COMMAND ${CMAKE_COMMAND}
+                -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                -DBUDGETS=${CMAKE_CURRENT_SOURCE_DIR}/spill_budgets.cmake
+                -DSELFTEST=1
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_spill_counts.cmake)
 endif()
