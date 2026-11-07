@@ -156,7 +156,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // launch. 11 operands (3 activation, 6 weight, 2 output); half 0 is up,
     // half 1 gate. Own ELF so the single body stays the A/B control.
     GGML_GAUDI2_KERNEL_GEMV_Q4_K_GU = 56,
-    GGML_GAUDI2_KERNEL_COUNT    = 57,
+    // h109/K50 stage (a): the FA single-chain bodies with one Cephes exp + the
+    // decay select instead of two LUT exps. Same operands/index space as
+    // FATTN_F32; own ELF so the shipped body stays the A/B control and the sim
+    // can prove the swap exact. The prefill tile body is unchanged in this ELF.
+    GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES = 57,
+    GGML_GAUDI2_KERNEL_COUNT    = 58,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

@@ -55,6 +55,9 @@ extern unsigned char _binary___shuf_probe_gaudi2_o_end[];
 // P1c: fused decode flash attention
 extern unsigned char _binary___flash_attn_ext_f32_gaudi2_o_start[];
 extern unsigned char _binary___flash_attn_ext_f32_gaudi2_o_end[];
+// h109/K50(a): the single-chain bodies' Cephes exp + decay select (own ELF)
+extern unsigned char _binary___flash_attn_ext_f32_cephes_gaudi2_o_start[];
+extern unsigned char _binary___flash_attn_ext_f32_cephes_gaudi2_o_end[];
 // probe: int8 MAC x2 operand -> lane map (K12)
 extern unsigned char _binary___x2_probe_gaudi2_o_start[];
 extern unsigned char _binary___x2_probe_gaudi2_o_end[];

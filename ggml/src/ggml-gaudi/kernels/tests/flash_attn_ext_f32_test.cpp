@@ -17,6 +17,7 @@
 
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
@@ -33,7 +34,7 @@ struct fa_case {
     bool  causal;    // prefill: token t also masks rows past its own position
 };
 
-void run_fa_case(const fa_case & c) {
+void run_fa_case(const fa_case & c, uint32_t kernel = GGML_GAUDI2_KERNEL_FATTN_F32) {
     const int nq  = c.nhk * c.gqa;
     SimTensor q({(uint64_t) c.dk, (uint64_t) c.ntok, (uint64_t) nq}, tpc_lib_api::DATA_F32);
     SimTensor k({(uint64_t) c.dk, (uint64_t) c.nhk, (uint64_t) c.nkv}, tpc_lib_api::DATA_F16);
@@ -112,7 +113,7 @@ void run_fa_case(const fa_case & c) {
     h.in_defs.outputTensorNr = 1;
     h.load_tensor(&h.in_defs.outputTensors[0], o);
 
-    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_FATTN_F32), tpc_lib_api::GLUE_SUCCESS);
+    ASSERT_EQ(h.instantiate(kernel), tpc_lib_api::GLUE_SUCCESS);
 
     std::vector<tpc_tests::TensorDesc2> descs = { q.descriptor(), k.descriptor(), v.descriptor(),
                                                   m.descriptor(), sc.descriptor(), o.descriptor() };
@@ -207,4 +208,48 @@ TEST(FattnF32Gaudi2, Prefill256) {
 // every token fully masked: S == 0 for the whole prefill
 TEST(FattnF32Gaudi2, PrefillAllMasked) {
     run_fa_case({ 64, 2, 2, 8, 4, 1.0f, 8, false });
+}
+
+// ---- h109 / K50 stage (a): the Cephes exp + decay-select body -------------
+//
+// Same cases, its own blob. The instantiate path is parameterized, so this
+// cannot silently prove the shipped body (the h83 fall-through lesson). The
+// dk64 `ntok > 1` cases exercise the UNCHANGED prefill tile body, which is the
+// A/A control: this ELF must keep computing them exactly.
+TEST(FattnF32Cephes, GqaCausal) {
+    run_fa_case(decode(64, 8, 4, 48, 0.125f, 16), GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
+}
+
+TEST(FattnF32Cephes, GqaFull) {
+    run_fa_case(decode(64, 8, 4, 128, 0.125f, 0), GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
+}
+
+// every row masked: the Cephes underflow select must keep exp(-inf) == 0 so
+// S stays 0 and the store guard writes 0 (not NaN)
+TEST(FattnF32Cephes, AllMasked) {
+    run_fa_case(decode(64, 2, 2, 8, 1.0f, 8), GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
+}
+
+TEST(FattnF32Cephes, Gqa128) {
+    run_fa_case(decode(128, 4, 4, 96, 0.088f, 16), GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
+}
+
+TEST(FattnF32Cephes, Gqa256) {
+    run_fa_case(decode(256, 4, 6, 70, 0.0625f, 5), GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
+}
+
+TEST(FattnF32Cephes, PrefillGqa) {
+    run_fa_case({ 64, 8, 4, 48, 16, 0.125f, 0, true }, GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
+}
+
+TEST(FattnF32Cephes, Prefill128) {
+    run_fa_case({ 128, 2, 2, 40, 13, 0.088f, 0, true }, GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
+}
+
+TEST(FattnF32Cephes, Prefill256) {
+    run_fa_case({ 256, 2, 3, 70, 9, 0.0625f, 5, true }, GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
+}
+
+TEST(FattnF32Cephes, PrefillAllMasked) {
+    run_fa_case({ 64, 2, 2, 8, 4, 1.0f, 8, false }, GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
 }

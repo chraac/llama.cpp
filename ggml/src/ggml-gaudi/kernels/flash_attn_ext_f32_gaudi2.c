@@ -91,6 +91,40 @@
 
 #include "sync_gaudi2.h"
 
+// K50 stage (a), h109: one Cephes exp + the decay select instead of the two LUT
+// exps in the single-chain bodies. Built as its own ELF
+// (flash_attn_ext_f32_cephes, -DFA_CEPHES=1) so the shipped body stays the
+// card A/B control by name (GGML_GAUDI_FA_KERNEL); the default compile is
+// token-identical to the shipped source.
+//
+// decay = exp(-|s - M|); the side that was exp(0) becomes a select:
+//   s <= M  ->  p = decay, alpha = 1     (Mn = M)
+//   s >  M  ->  p = 1,     alpha = decay (Mn = s)
+// which is exactly exp(s-Mn) / exp(M-Mn) because at equality Cephes(0) is
+// exactly 1.0. -inf and the first-unmasked-row jump from -1e30 stay 0 through
+// Cephes' own underflow select (-87.336 -> 0), the same value the LUT exp's
+// underflow select gives; the S > 0 store guard then turns an all-masked chain
+// into out == 0 unchanged.
+//
+// NOT applied to the prefill tile body: its two chains share ONE running max,
+// so alpha is shared and is not either chain's decay. That body keeps its
+// clamped fast exp and acts as an A/A control at n_tok > 1.
+#ifndef FA_CEPHES
+#define FA_CEPHES 0
+#endif
+
+#if FA_CEPHES
+#define FA_ALPHA_P(s, M, Mn)                                                  \
+            const float64 decay = v_exp_cephes_f32(                          \
+                v_f32_min_b(v_f32_sub_b((s), (M)), v_f32_sub_b((M), (s))));   \
+            const float64 alpha = v_f32_sel_leq_f32_b((s), (M), 1.0f, decay); \
+            const float64 p     = v_f32_sel_leq_f32_b((s), (M), decay, 1.0f);
+#else
+#define FA_ALPHA_P(s, M, Mn)                                                  \
+            const float64 alpha = v_exp_f32(v_f32_sub_b((M), (Mn)));          \
+            const float64 p     = v_exp_f32(v_f32_sub_b((s), (Mn)));
+#endif
+
 // One q head over the whole KV axis when the head row is a single 64-lane
 // chunk: the original P1c body, unchanged, so the 64 path keeps the schedule
 // every measurement since P1c was taken on.
@@ -120,8 +154,7 @@
                                                                               \
             const float64 s     = v_f32_mac_b(dot, scale, mv);                \
             const float64 Mn    = v_f32_max_b(M, v_f32_max_b(s, -1e30f));     \
-            const float64 alpha = v_exp_f32(v_f32_sub_b(M, Mn));              \
-            const float64 p     = v_exp_f32(v_f32_sub_b(s, Mn));              \
+            FA_ALPHA_P(s, M, Mn)                                              \
                                                                               \
             const float64 vv = convert_half128_to_float128(                   \
                                    v_f16_ld_tnsr_b((int5) {0, hk, r, 0, 0}, v), SW_LINEAR).v1; \
@@ -168,8 +201,7 @@
                                                                               \
             const float64 s     = v_f32_mac_b(dot, scale, mv);                \
             const float64 Mn    = v_f32_max_b(M, v_f32_max_b(s, -1e30f));     \
-            const float64 alpha = v_exp_f32(v_f32_sub_b(M, Mn));              \
-            const float64 p     = v_exp_f32(v_f32_sub_b(s, Mn));              \
+            FA_ALPHA_P(s, M, Mn)                                              \
                                                                               \
             const float128 vv = convert_half128_to_float128(                  \
                 v_f16_ld_tnsr_b((int5) {0, hk, r, 0, 0}, v), SW_LINEAR);      \
@@ -247,8 +279,7 @@
                                                                               \
             const float64 s     = v_f32_mac_b(dot, scale, mv);                \
             const float64 Mn    = v_f32_max_b(M, v_f32_max_b(s, -1e30f));     \
-            const float64 alpha = v_exp_f32(v_f32_sub_b(M, Mn));              \
-            const float64 p     = v_exp_f32(v_f32_sub_b(s, Mn));              \
+            FA_ALPHA_P(s, M, Mn)                                              \
                                                                               \
             const float128 vv0 = convert_half128_to_float128(                 \
                 v_f16_ld_tnsr_b((int5) {0, hk, r, 0, 0}, v), SW_LINEAR);      \

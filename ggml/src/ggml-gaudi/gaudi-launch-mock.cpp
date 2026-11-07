@@ -1365,7 +1365,8 @@ class mock_launcher : public launcher {
             return compute_rope_f32(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_flash_attn_ext_f32") == 0) {
+        if (strcmp(d.kernel_name, "ggml_flash_attn_ext_f32") == 0 ||
+            strcmp(d.kernel_name, "ggml_flash_attn_ext_f32_cephes") == 0) {
             return compute_flash_attn_ext(d);
         }
 

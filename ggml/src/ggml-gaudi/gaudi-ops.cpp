@@ -3119,7 +3119,16 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 const bool v_swap  = v->ne[1] == n_kv;
 
                 ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = "ggml_flash_attn_ext_f32";
+                // h109 (K50 stage (a)): the FA body seam. Empty/unset = the
+                // shipped LUT-exp body; a name selects that ELF (the Cephes
+                // exp + decay-select body is
+                // "ggml_flash_attn_ext_f32_cephes"). Read once — this sits on
+                // the per-dispatch path.
+                static const char * fa_kernel_name = [] {
+                    const char * v = getenv("GGML_GAUDI_FA_KERNEL");
+                    return (v != nullptr && v[0] != '\0') ? v : "ggml_flash_attn_ext_f32";
+                }();
+                d.kernel_name    = fa_kernel_name;
                 // one work item per (q head, q token), flat (D8). The second
                 // dim carries the token count: it is the launcher's prefill
                 // hint (columns > 1 -> every TPC) even though the kernel walks

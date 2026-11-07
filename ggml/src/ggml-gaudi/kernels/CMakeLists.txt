@@ -178,6 +178,52 @@ if (TPC_OBJDUMP)
     add_dependencies(flash_attn_ext_f32-elf flash_attn-no-vlm)
 endif()
 
+# h109 (K50 stage (a)): the same source with the single-chain bodies' two LUT
+# exps replaced by one Cephes exp + the decay select (-DFA_CEPHES=1). Own ELF
+# so the shipped body stays the card A/B control by name
+# (GGML_GAUDI_FA_KERNEL=ggml_flash_attn_ext_f32_cephes). Measured pre-card
+# (tpc-clang 2.7.33, 2026-11-08): dk64 decode 107 -> 69 VPU-bound, dk128
+# 103 -> 64, dk256 116 -> 77; VLM 0 B; 36 VRF; the shipped body's .tpcasm is
+# line-identical and the prefill tile body is byte-identical (it keeps its
+# clamped fast exp). The wide body needs the same spill gate as the shipped one.
+if (TPC_CLANG)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.o
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DFA_CEPHES=1
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/flash_attn_ext_f32_gaudi2.c
+                -o ./flash_attn_ext_f32_cephes_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/flash_attn_ext_f32_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    set(fa_cephes_asm "")
+    if (TPC_OBJDUMP)
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.tpcasm
+            COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                    --mcpu=gaudi2 ./flash_attn_ext_f32_cephes_gaudi2.o
+                    > ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.tpcasm
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.o
+            VERBATIM)
+        set(fa_cephes_asm ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.tpcasm)
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.vlm-ok
+            COMMAND ${CMAKE_COMMAND}
+                    -DASM=${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.tpcasm
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+            COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.vlm-ok
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.tpcasm
+                    ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+            VERBATIM)
+        add_custom_target(flash_attn_cephes-no-vlm
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.vlm-ok)
+    endif()
+    add_custom_target(flash_attn_ext_f32_cephes-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_cephes_gaudi2.o
+                ${fa_cephes_asm})
+    if (TPC_OBJDUMP)
+        add_dependencies(flash_attn_ext_f32_cephes-elf flash_attn_cephes-no-vlm)
+    endif()
+endif()
+
 # h35 item 0: the one-projection D4-Q4_0 bisector. It is the zp body compiled
 # as its own ELF, so the only way its schedule can differ is the compiler's;
 # a wide-vector spill here would make the diagnostic lie about the kernel it is
@@ -1141,7 +1187,7 @@ add_test(NAME vlm_gate_selftest
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
-foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_tok2 gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2 gemv_q8_0_lanes_splitk4_tok2_diet gemv_q8_0_lanes_splitk4_tok2_adiet gemv_f32_tok2 gemv_f32_tok4 gemv_q6_k_lanes_hoist gemv_q6_k_tok4_uj2 gemv_q6_k_tok4_uj2_diet)
+foreach(k add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 flash_attn_ext_f32_cephes gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_tok2 gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2 gemv_q8_0_lanes_splitk4_tok2_diet gemv_q8_0_lanes_splitk4_tok2_adiet gemv_f32_tok2 gemv_f32_tok4 gemv_q6_k_lanes_hoist gemv_q6_k_tok4_uj2 gemv_q6_k_tok4_uj2_diet)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null

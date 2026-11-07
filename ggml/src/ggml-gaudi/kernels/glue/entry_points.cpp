@@ -82,6 +82,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_end},
     // h104: the affine Q4_K gate/up pair (11 operands, 2*nrb work items)
     {_binary___gemv_q4_k_lanes_gu_gaudi2_o_start, _binary___gemv_q4_k_lanes_gu_gaudi2_o_end},
+    // h109/K50(a): the Cephes exp + decay select FA body
+    {_binary___flash_attn_ext_f32_cephes_gaudi2_o_start, _binary___flash_attn_ext_f32_cephes_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -142,6 +144,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q6_k_tok4_uj2_diet",
     "ggml_gemv_q8_0_lanes_splitk4_tok2_adiet",
     "ggml_gemv_q4_k_lanes_gu",
+    "ggml_flash_attn_ext_f32_cephes",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1188,7 +1191,8 @@ tpc_lib_api::GlueCodeReturn instantiate_rope_f32(const tpc_lib_api::HabanaKernel
 // Index space: dim0 = q heads × tokens, flat (item = h * n_tok + t), so a
 // prefill launch partitions evenly over heads and tokens alike.
 tpc_lib_api::GlueCodeReturn instantiate_flash_attn_ext_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                           tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+                                                           tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                           uint32_t kernel = GGML_GAUDI2_KERNEL_FATTN_F32) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 5 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -1270,7 +1274,7 @@ tpc_lib_api::GlueCodeReturn instantiate_flash_attn_ext_f32(const tpc_lib_api::Ha
     out_defs->outputTensorAccessPattern[0].mapping[2].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[2].end_b         = 0;
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_FATTN_F32], out_defs);
+    return copy_elf(blobs[kernel], out_defs);
 }
 
 // probe (K12): one `v_i8_mac_x2_b` on four staged int8 windows; the int32
@@ -2097,6 +2101,13 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_k35_probe(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32:
                     return ggml::gaudi::glue::instantiate_flash_attn_ext_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES:
+                    // h109: same operands/index space; only the blob differs
+                    // (the decay-select body). Pass the index explicitly — the
+                    // FA instantiate used to hard-code the shipped blob (h83's
+                    // fall-through lesson).
+                    return ggml::gaudi::glue::instantiate_flash_attn_ext_f32(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_X2_PROBE:
                     return ggml::gaudi::glue::instantiate_x2_probe(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK:
