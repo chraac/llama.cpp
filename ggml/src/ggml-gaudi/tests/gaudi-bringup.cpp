@@ -7479,7 +7479,15 @@ static void spmu_q8_fixture_close(spmu_q8_fixture & f) {
     }
 }
 
-static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag) {
+// h108: `shipped_splitk` launches the SHIPPED split-K body
+// (ggml_gemv_q8_0_lanes_splitk4, static SPU 37/38 = the binding slot, 1.03x) as
+// a separate stimulus. The rung's own split-K arm has always launched the K22
+// probe body (ggml_gemv_q8_0_splitk4: 17 words, 5 empty, Load 9/17, 1.89x =
+// latency-bound), which is why the T21 `q8 SPLITK=4` column cannot stand in for
+// an SPU-bound point. GAUDI_Q8_SPLITK keeps its meaning, so the old columns
+// stay comparable.
+static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
+                                 const bool shipped_splitk = false) {
     // rung_q8_perf lets GAUDI_Q8_KERNEL win over GAUDI_Q8_SPLITK; an inherited
     // value would pin one body and the S=2 vs S=4 A/B would launch the same
     // kernel twice. Refuse rather than clear it, so an A/A cannot masquerade
@@ -7493,7 +7501,7 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag) {
     const uint32_t k = gemv_env_u32("GAUDI_Q8_K", 14336);
     const uint32_t n = gemv_env_u32("GAUDI_Q8_N", 4096);
     f.warm           = gemv_env_u32("GAUDI_SPMU_WARMUP", 3);
-    f.splitk         = gemv_env_u32("GAUDI_Q8_SPLITK", 0);
+    f.splitk         = shipped_splitk ? 4u : gemv_env_u32("GAUDI_Q8_SPLITK", 0);
     if (k == 0 || n == 0 || k % 32 != 0 || n % 256 != 0) {
         printf("[%s FAIL] bad q8 shape (K %u must be %%32, N %u must be %%256)\n", tag, k, n);
         return false;
@@ -7593,7 +7601,9 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag) {
         return false;
     }
     char kb[40];
-    if (f.splitk != 0) {
+    if (shipped_splitk) {
+        f.kname = "ggml_gemv_q8_0_lanes_splitk4";
+    } else if (f.splitk != 0) {
         snprintf(kb, sizeof(kb), "ggml_gemv_q8_0_splitk%u", f.splitk);
         f.kname = kb;
     } else {
@@ -8121,15 +8131,19 @@ int rung_spmu_probe() {
     // h86/h88's stream_load plane and stays the default, unchanged, so its
     // numbers remain the calibration control; `gemv` launches the shipped GEMV
     // descriptor built exactly as rung_gemv_perf builds it. h94: `q8` launches
-    // the q8_0 decode descriptor built as rung_q8_perf builds it.
+    // the q8_0 decode descriptor built as rung_q8_perf builds it. h108: `q8s`
+    // launches the SHIPPED split-K body (static SPU 37/38 = the only body that
+    // binds on the SPU slot); `q8` with GAUDI_Q8_SPLITK keeps its meaning (the
+    // K22 probe body), so the T21 split-K column stays comparable.
     const char * stim_env  = getenv("GAUDI_SPMU_STIM");
     const char * stim      = (stim_env != nullptr && stim_env[0] != '\0') ? stim_env : "stream";
     const bool   stim_gemv = strcmp(stim, "gemv") == 0;
-    const bool   stim_q8   = strcmp(stim, "q8") == 0;
+    const bool   stim_q8s  = strcmp(stim, "q8s") == 0;
+    const bool   stim_q8   = strcmp(stim, "q8") == 0 || stim_q8s;
     const bool   stim_mx   = strcmp(stim, "mx") == 0;
     const bool   stim_fa   = strcmp(stim, "fa") == 0;
     if (!stim_gemv && !stim_q8 && !stim_mx && !stim_fa && strcmp(stim, "stream") != 0) {
-        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv | q8 | mx | fa)\n", stim);
+        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv | q8 | q8s | mx | fa)\n", stim);
         return 1;
     }
     // only the stream control warms up inside the counted window (h86/h88);
@@ -8152,7 +8166,7 @@ int rung_spmu_probe() {
     if (stim_gemv) {
         opened = spmu_gemv_fixture_open(g, "SPMU");
     } else if (stim_q8) {
-        opened = spmu_q8_fixture_open(q, "SPMU");
+        opened = spmu_q8_fixture_open(q, "SPMU", stim_q8s);
     } else if (stim_mx) {
         opened = spmu_mx_fixture_open(mx, "SPMU");
     } else if (stim_fa) {
@@ -8277,8 +8291,9 @@ int rung_spmu_probe() {
     // that tracks the stimulus's static slot occupancy (Load/VPU/SPU, the
     // tables in protential-optimization.md §2) names itself. One invocation
     // covers the whole id space for one stimulus; run it once per stimulus
-    // (stream | gemv | q8) and join the columns. The default path below (no
-    // GAUDI_SPMU_SWEEP) is unchanged, so the calibration arms stay comparable.
+    // (stream | gemv | q8 | q8s | mx | fa) and join the columns. The default
+    // path below (no GAUDI_SPMU_SWEEP) is unchanged, so the calibration arms
+    // stay comparable.
     // See agent-plans/llama.cpp/gaudi/gaudi-runtime-profiling.md §3.
     const uint32_t sweep_max = gemv_env_u32("GAUDI_SPMU_SWEEP", 0);
     if (sweep_max > 0) {
