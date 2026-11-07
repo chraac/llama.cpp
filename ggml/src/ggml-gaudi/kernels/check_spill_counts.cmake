@@ -122,7 +122,15 @@ foreach (_log IN LISTS _logs)
         if (NOT _is_budgeted EQUAL -1)
             math(EXPR _budgeted_failed "${_budgeted_failed} + 1")
         endif()
-        message(SEND_ERROR "check_spill_counts: ${_obj}: ${_why}")
+        if (DEFINED SELFTEST)
+            # h93: in SELFTEST mode these rejections are the EXPECTED outcome.
+            # SEND_ERROR poisons the process exit code, so a selftest that
+            # correctly rejects every row still "failed" as a ctest. The
+            # pass/fail decision is the FINAL check below, not this loop.
+            message(STATUS "check_spill_counts[selftest]: ${_obj}: ${_why}")
+        else()
+            message(SEND_ERROR "check_spill_counts: ${_obj}: ${_why}")
+        endif()
     endif()
 endforeach()
 
