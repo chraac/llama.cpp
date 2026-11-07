@@ -679,6 +679,13 @@ struct ggml_backend_gaudi_context {
             ctx->launcher->synchronize();
             return GGML_STATUS_FAILED;
         }
+        // h89: same backstop for the V+K pair.
+        if (!gaudi_vk_flush(*ctx->launcher)) {
+            GGML_LOG_ERROR("%s: V+K held launch failed\n", __func__);
+            ctx->launcher->set_pipeline(false);
+            ctx->launcher->synchronize();
+            return GGML_STATUS_FAILED;
+        }
 
         // h36 item 1: same backstop for the delta block (the state CPY is the
         // normal trigger; a graph that ends inside the tower ships it whole).

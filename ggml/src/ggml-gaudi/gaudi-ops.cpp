@@ -1326,7 +1326,57 @@ bool d4_pairs(const ggml_tensor * dst) {
            (uint32_t) dst->src[0]->ne[1] == d4_state.n && (uint32_t) dst->src[1]->ne[1] == d4_state.n_tok;
 }
 
+// h89: V and K are the same GEMV on the same activation and they are ADJACENT
+// in the graph (Q, ROPE(Q), V, K, ROPE(K)). The three-output q/k/v form from
+// the h89 plan is NOT expressible with a one-node hold: ROPE(Q) consumes Q's
+// own output between Q and V, so a held Q would have to survive a consumer.
+// V+K is the form that fits, and the shipped D4 pair kernel is already generic
+// over "two projections of one activation" (proj = rb >= nrb, one row0, one
+// b-loop), so the pair reuses ggml_gemv_q8_0_lanes_gu with NO new ELF: slot a
+// = V, slot b = K. Its VLM is the shipped, bit-exact one (h34 49/49), so no
+// new gate is needed.
+//
+// Opt-in (GGML_GAUDI_D4_VK=1) until the card prices it; the plan's bar
+// (1B Q8_0 tg16 >= 92) is pre-registered in the h89 record.
+d4_pending vk_state;
+
+bool vk_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_D4_VK");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+int vk_half(const ggml_tensor * t) {
+    if (d4_named(t, "Vcur")) {
+        return 1;
+    }
+    if (d4_named(t, "Kcur")) {
+        return 2;
+    }
+    return 0;
+}
+
+bool vk_pairs(const ggml_tensor * dst) {
+    if (!vk_state.armed || dst->op != GGML_OP_MUL_MAT || dst->src[0] == nullptr || dst->src[1] == nullptr) {
+        return false;
+    }
+    const int half = vk_half(dst);
+    return half != 0 && half != vk_state.half && dst->src[1] == vk_state.x &&
+           dst->src[0]->type == vk_state.w->type && (uint32_t) dst->src[0]->ne[0] == vk_state.k &&
+           (uint32_t) dst->src[0]->ne[1] == vk_state.n && (uint32_t) dst->src[1]->ne[1] == vk_state.n_tok;
+}
+
 }  // namespace
+
+bool gaudi_vk_flush(ggml::gaudi::launcher & l) {
+    if (!vk_state.armed) {
+        return true;
+    }
+    vk_state.armed = false;
+    return l.launch(vk_state.d) == 0;
+}
 
 bool gaudi_d4_flush(ggml::gaudi::launcher & l) {
     if (!d4_state.armed) {
@@ -1371,11 +1421,12 @@ const char * dump_gemv_hash(const ggml_tensor * out) {
 // of the up weight + this op's repack of the gate weight + both output views.
 // h33: `wq_n` is the weight plane's element count (n_pad*k for Q8_0,
 // n_pad*k/2 for Q4_0) and `kernel_name` selects the matching gu ELF.
-bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int cur_half, uint64_t x_q,
-                     uint64_t x_d, uint64_t cur_q, uint64_t cur_d, uint32_t k, uint32_t n_tok, uint32_t nb,
-                     uint32_t n_pad, uint32_t nrb, uint32_t wq_n, const char * kernel_name) {
+bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, const ggml_tensor * cur_dst,
+                     int cur_half, uint64_t x_q, uint64_t x_d, uint64_t cur_q, uint64_t cur_d, uint32_t k,
+                     uint32_t n_tok, uint32_t nb, uint32_t n_pad, uint32_t nrb, uint32_t wq_n,
+                     const char * kernel_name, const char * tag) {
     // the held descriptor is the plain GEMV: { x_q, x_d, w_q, w_d, out }
-    const ggml::gaudi::gaudi_launch_desc & held = d4_state.d;
+    const ggml::gaudi::gaudi_launch_desc & held = held_state.d;
     if (held.n_inputs != 4 || held.n_outputs != 1) {
         return false;
     }
@@ -1400,7 +1451,7 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
     f.n_inputs       = 6;
     f.n_outputs      = 2;
     if (env_on("GGML_GAUDI_OP_TRACE")) {
-        fprintf(stderr, "[gaudi-d4] fused up+gate K %u n_tok %u nrb %u x_q 0x%llx\n", k, n_tok, nrb,
+        fprintf(stderr, "[gaudi-d4] fused %s K %u n_tok %u nrb %u x_q 0x%llx\n", tag, k, n_tok, nrb,
                 (unsigned long long) x_q);
     }
     // h35 item 0: GGML_GAUDI_D4_Q4_CHECK=2 drains everything launched so far
@@ -1750,17 +1801,17 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const ggml_tensor * cur_dst, int
             }
         }
     }
-    if (ok && env_on("GGML_GAUDI_DUMP_GEMV") && d4_state.dst != nullptr) {
+    if (ok && env_on("GGML_GAUDI_DUMP_GEMV") && held_state.dst != nullptr) {
         // h33 diagnostic: read the same first-8-float oracle the single-op
         // path prints, for BOTH projections, so a fused-vs-two-launch diff
         // separates a kernel arithmetic change from a downstream one.
         l.synchronize();
         float va[8] = {}, vb[8] = {}, xv[4] = {};
         ggml_backend_tensor_get(cur_dst, va, 0, sizeof(va));
-        ggml_backend_tensor_get(d4_state.dst, vb, 0, sizeof(vb));
+        ggml_backend_tensor_get(held_state.dst, vb, 0, sizeof(vb));
         ggml_backend_tensor_get(cur_dst->src[1], xv, 0, sizeof(xv));
-        const ggml_tensor * up_t   = cur_is_up ? cur_dst : d4_state.dst;
-        const ggml_tensor * gate_t = cur_is_up ? d4_state.dst : cur_dst;
+        const ggml_tensor * up_t   = cur_is_up ? cur_dst : held_state.dst;
+        const ggml_tensor * gate_t = cur_is_up ? held_state.dst : cur_dst;
         const float * up_v         = cur_is_up ? va : vb;
         const float * gate_v       = cur_is_up ? vb : va;
         GGML_LOG_INFO("ggml-gaudi: DUMP_GEMV %s [%u x %u, k %u] x: %.6f %.6f %.6f %.6f "
@@ -2397,6 +2448,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     // D4: a held up-projection is released here unless this dispatch is the
     // gate it pairs with. That keeps the hold window to exactly one node.
     if (d4_state.armed && !d4_pairs(dst) && !gaudi_d4_flush(l)) {
+        return false;
+    }
+    // h89: the same one-node rule for the V+K pair.
+    if (vk_state.armed && !vk_pairs(dst) && !gaudi_vk_flush(l)) {
         return false;
     }
     // h36 item 1: while the delta block is armed, a node that consumes a held
@@ -3519,10 +3574,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     const int d4_h = d4_ok ? d4_half(dst) : 0;
                     if (d4_h != 0 && d4_pairs(dst)) {
                         const uint32_t wq_n = q4 ? n_pad * (k / 2) : n_pad * k;
-                        const bool fused = d4_launch_fused(l, dst, d4_h, x_q, x_d, w_q, w_d, k, n_tok, nb,
-                                                           n_pad, nrb, wq_n,
+                        const bool fused = d4_launch_fused(l, d4_state, dst, d4_h, x_q, x_d, w_q, w_d, k, n_tok,
+                                                           nb, n_pad, nrb, wq_n,
                                                            q4 ? d4_q4_kernel_name()
-                                                              : "ggml_gemv_q8_0_lanes_gu");
+                                                              : "ggml_gemv_q8_0_lanes_gu",
+                                                           "up+gate");
                         d4_state.armed = false;
                         return fused;
                     }
@@ -3540,6 +3596,35 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         d4_state.n         = n;
                         d4_state.k         = k;
                         d4_state.n_tok     = n_tok;
+                        return true;
+                    }
+                    // h89: V+K as one launch. Same one-node hold rule; the
+                    // shipped pair kernel is valid here because V and K share
+                    // the activation, K and the padded row count (the kernel
+                    // derives nrb from wd_a and uses one row0 for both slots).
+                    // Q8_0 plain lanes only: the Q4_0 half is the 27B's, whose
+                    // own fused path has separate guards.
+                    const bool vk_ok = vk_on() && l.real_device() && !q4 && !mx && !q6k && !affine &&
+                                       !iqx && !use_splitk && !q8_tok;
+                    const int vk_h = vk_ok ? vk_half(dst) : 0;
+                    if (vk_h != 0 && vk_pairs(dst)) {
+                        const bool fused = d4_launch_fused(l, vk_state, dst, vk_h, x_q, x_d, w_q, w_d, k, n_tok,
+                                                           nb, n_pad, nrb, n_pad * k,
+                                                           "ggml_gemv_q8_0_lanes_gu", "v+k");
+                        vk_state.armed = false;
+                        return fused;
+                    }
+                    if (vk_h != 0) {
+                        vk_state           = d4_pending{};
+                        vk_state.armed     = true;
+                        vk_state.half      = vk_h;
+                        vk_state.d         = d;
+                        vk_state.x         = x;
+                        vk_state.w         = w;
+                        vk_state.dst       = dst;
+                        vk_state.n         = n;
+                        vk_state.k         = k;
+                        vk_state.n_tok     = n_tok;
                         return true;
                     }
                     if (env_on("GGML_GAUDI_DUMP_GEMV")) {
