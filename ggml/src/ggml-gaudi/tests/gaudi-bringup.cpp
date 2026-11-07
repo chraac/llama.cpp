@@ -6096,13 +6096,17 @@ int rung_q8_perf() {
         xd[b] = 0.5f + (float) (b % 5) * 0.25f;
     }
 
-    // row-interleaved: w_q position r carries row (r>>1)+128*(r&1) within each
-    // 256-row block (the inverse of the measured mac.i8 lane map). Weights are
+    // row-interleaved: w_q position r carries row (r>>2)+64*(r&3) within each
+    // 256-row block -- the inverse of the shipped x2 MAC map (lane L reads
+    // position 4*(L&63) + 2*((L>>7)&1) + ((L>>6)&1)), the same formula the host
+    // repack uses (gaudi-q8-repack.cpp) and the Q8 A/B rung uses below. h98
+    // repaired this from the old single-operand mac.i8 inverse
+    // ((r>>1)+128*(r&1)), which no longer matched the body. Weights are
     // full 8-bit: the kernel chains four products against the 7-bit (63)
     // activation, which is the int16-safe point (4 * 127 * 63 = 32004).
     for (uint32_t r = 0; r < n; r++) {
         const uint32_t blk   = r / 256, loc = r % 256;
-        const uint32_t row   = blk * 256 + (loc >> 1) + 128 * (loc & 1);
+        const uint32_t row   = blk * 256 + (loc >> 2) + 64 * (loc & 3);
         for (uint32_t kk = 0; kk < k; kk++) {
             // the kernel reads the weight plane as flat bytes: k*N + row
             wq[(size_t) kk * n + r] = (int8_t) ((row * 3 + kk * 5) & 0x7f);
@@ -7553,7 +7557,8 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag) {
     std::vector<float>    out((size_t) n * (f.splitk != 0 ? f.splitk : 1), -1.0f);
     // rung_q8_perf's fill, verbatim: realistic magnitudes (32 chained products
     // wrap an int16 accumulator, and a 1x1 fixture hid the wrap) and the
-    // row-interleaved weight plane (the inverse of the measured mac.i8 map).
+    // row-interleaved weight plane (the inverse of the shipped x2 MAC map;
+    // h98 repaired it from the stale single-operand mac.i8 inverse).
     for (uint32_t kk = 0; kk < k; kk++) {
         xq[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
     }
@@ -7562,7 +7567,7 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag) {
     }
     for (uint32_t r = 0; r < n; r++) {
         const uint32_t blk = r / 256, loc = r % 256;
-        const uint32_t row = blk * 256 + (loc >> 1) + 128 * (loc & 1);
+        const uint32_t row = blk * 256 + (loc >> 2) + 64 * (loc & 3);
         for (uint32_t kk = 0; kk < k; kk++) {
             wq[(size_t) kk * n + r] = (int8_t) ((row * 3 + kk * 5) & 0x7f);
         }
@@ -7613,11 +7618,11 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag) {
         return false;
     }
     {  // rung_q8_perf's first-rows spot-check (split-K partials summed here).
-       // h94: the reference encodes the old row-interleaved mac.i8 map and no
-       // longer matches the shipped lanes body at this rev, so
-       // GAUDI_Q8_NOSCHECK mirrors rung_q8_perf's escape exactly: skip the loop
-       // and label the arm. Numerics are then NOT checked — the traffic
-       // argument does not depend on the values.
+       // h94 added the GAUDI_Q8_NOSCHECK escape when the reference still carried
+       // the old mac.i8 row map; h98 repaired the fill to the shipped x2
+       // inverse, so the reference now matches the lanes body. The escape stays
+       // as a perf-only convention (label it; never claim numerics from an arm
+       // that used it) -- the traffic argument does not depend on the values.
         const bool     noscheck     = gemv_env_u32("GAUDI_Q8_NOSCHECK", 0) != 0;
         uint32_t       bad          = 0;
         const uint32_t rows_checked = n < 8 ? n : 8;
