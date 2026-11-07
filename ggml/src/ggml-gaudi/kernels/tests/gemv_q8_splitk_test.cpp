@@ -10,10 +10,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <dlfcn.h>
 #include <vector>
 
 #include "sim_test.hpp"
-#include "../glue/kernel_blobs.h"
 
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK;
@@ -222,17 +223,32 @@ TEST(GemvQ8SplitkGaudi2, AdietK64N512T1) { run_splitk_case(64, 512, 1, GGML_GAUD
 // is the whole `.<k>.o` file (the objcopy -I binary wrap), so these three
 // comparisons pin the registration: adiet == its own .o, diet == its own .o,
 // and adiet != diet.
+// h100 (h79 blob-identity proof): the new cases above are only meaningful if the
+// ADIET id resolves to the activation-walker ELF and not to the shipped diet.
+// The objcopy symbols are reached through dlsym, NOT a direct extern: a direct
+// reference from this executable turns them into size-0 copy relocations that
+// interpose on the glue .so's own definitions, which zeroes blobs[52]/[55] and
+// makes every Diet/Adiet sim case abort with "march parameter doesn't match"
+// (the linker warns "type and size of dynamic symbol ... are not defined").
 TEST(GemvQ8SplitkGaudi2, AdietBlobIdentity) {
     const std::vector<unsigned char> adiet = glue_blob(GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET);
     const std::vector<unsigned char> diet  = glue_blob(GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET);
 
-    const unsigned char * adiet_start = _binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_start;
-    const size_t adiet_len = (size_t) (_binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_end - adiet_start);
+    auto sym = [](const char * n) { return (const unsigned char *) dlsym(RTLD_DEFAULT, n); };
+
+    const unsigned char * adiet_start = sym("_binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_start");
+    const unsigned char * adiet_end   = sym("_binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_end");
+    ASSERT_NE(adiet_start, nullptr) << "adiet .o symbols not found in the glue .so";
+    ASSERT_NE(adiet_end, nullptr);
+    const size_t adiet_len = (size_t) (adiet_end - adiet_start);
     ASSERT_EQ(adiet.size(), adiet_len) << "ADIET id did not resolve to adiet's .o";
     EXPECT_EQ(memcmp(adiet.data(), adiet_start, adiet_len), 0);
 
-    const unsigned char * diet_start = _binary___gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2_o_start;
-    const size_t diet_len = (size_t) (_binary___gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2_o_end - diet_start);
+    const unsigned char * diet_start = sym("_binary___gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2_o_start");
+    const unsigned char * diet_end   = sym("_binary___gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2_o_end");
+    ASSERT_NE(diet_start, nullptr) << "diet .o symbols not found in the glue .so";
+    ASSERT_NE(diet_end, nullptr);
+    const size_t diet_len = (size_t) (diet_end - diet_start);
     ASSERT_EQ(diet.size(), diet_len) << "DIET id did not resolve to diet's .o";
     EXPECT_EQ(memcmp(diet.data(), diet_start, diet_len), 0);
 
