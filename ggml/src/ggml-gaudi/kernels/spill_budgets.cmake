@@ -46,6 +46,7 @@ set(SPILL_BUDGETS
     "gemv_q8_0_lanes_gu          20     0   28"
     "gemv_q4_0_lanes_gu          27     0   40"
     "gemv_q4_0_lanes_guw         27     0   40"
+    "gemv_q4_k_lanes_gu          35     0   40"
     "gemv_q4_0_k2_pipe1          26     0    4"
     "gemv_q4_0_k2_pipe2          26     0    4"
     "gemv_q4_0_k2_pipe4          26     0    4"

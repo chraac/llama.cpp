@@ -152,7 +152,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // loads walk their coordinates); own ELF so the shipped diet stays the A/B
     // control and the sim can prove the walker exact.
     GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET = 55,
-    GGML_GAUDI2_KERNEL_COUNT    = 56,
+    // h104: the affine Q4_K gate/up pair — two 256-row projections in one
+    // launch. 11 operands (3 activation, 6 weight, 2 output); half 0 is up,
+    // half 1 gate. Own ELF so the single body stays the A/B control.
+    GGML_GAUDI2_KERNEL_GEMV_Q4_K_GU = 56,
+    GGML_GAUDI2_KERNEL_COUNT    = 57,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
