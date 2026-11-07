@@ -7437,6 +7437,245 @@ static bool spmu_gemv_fixture_run(spmu_gemv_fixture & f, uint32_t n, const char 
     return true;
 }
 
+// h94: the q8_0 stimulus for spmu_probe. Clones rung_q8_perf's fixture — the
+// same five planes, the same row-interleaved weight fill and realistic
+// magnitudes (which keep the int16 MAC accumulator honest), the same
+// first-rows spot-check, and the same descriptor — so event 5 and the wall
+// time describe the shipped q8 decode launch. Parts/mask are pinned to 1/0x1:
+// the counter reads dcore0/TPC0's EML, so only a single-partition launch is
+// attributable. GAUDI_Q8_SPLITK (default 0 = the shipped body) selects the K22
+// split-K ELF; GAUDI_Q8_KERNEL would silently override it and is refused.
+struct spmu_q8_fixture {
+    int               fd      = -1;
+    launcher *        l       = nullptr;
+    gaudi_launch_desc d       = {};
+    std::string       kname;
+    uint64_t          xq_bytes = 0;
+    uint64_t          xd_bytes = 0;
+    uint64_t          wq_bytes = 0;
+    uint64_t          wd_bytes = 0;
+    uint64_t          o_bytes  = 0;
+    uint64_t          x_bytes  = 0;  // xq + xd (the activation, one pass)
+    uint32_t          k        = 0;
+    uint32_t          n        = 0;
+    uint32_t          nb       = 0;
+    uint32_t          splitk   = 0;
+    uint32_t          parts    = 1;
+    uint32_t          mask     = 0x1;
+    uint32_t          dcore    = 0;
+    uint32_t          warm     = 0;
+};
+
+static void spmu_q8_fixture_close(spmu_q8_fixture & f) {
+    delete f.l;
+    f.l = nullptr;
+    if (f.fd >= 0) {
+        hlthunk_close(f.fd);
+        f.fd = -1;
+    }
+}
+
+static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag) {
+    // rung_q8_perf lets GAUDI_Q8_KERNEL win over GAUDI_Q8_SPLITK; an inherited
+    // value would pin one body and the S=2 vs S=4 A/B would launch the same
+    // kernel twice. Refuse rather than clear it, so an A/A cannot masquerade
+    // as a measurement.
+    const char * q8k = getenv("GAUDI_Q8_KERNEL");
+    if (q8k != nullptr && q8k[0] != '\0') {
+        printf("[%s FAIL] GAUDI_Q8_KERNEL='%s' is set and would silently override GAUDI_Q8_SPLITK;"
+               " unset it so the split-K A/B runs two bodies\n", tag, q8k);
+        return false;
+    }
+    const uint32_t k = gemv_env_u32("GAUDI_Q8_K", 14336);
+    const uint32_t n = gemv_env_u32("GAUDI_Q8_N", 4096);
+    f.warm           = gemv_env_u32("GAUDI_SPMU_WARMUP", 3);
+    f.splitk         = gemv_env_u32("GAUDI_Q8_SPLITK", 0);
+    if (k == 0 || n == 0 || k % 32 != 0 || n % 256 != 0) {
+        printf("[%s FAIL] bad q8 shape (K %u must be %%32, N %u must be %%256)\n", tag, k, n);
+        return false;
+    }
+    if (f.splitk == 1) {
+        printf("[%s FAIL] there is no splitk1 kernel; GAUDI_Q8_SPLITK=0 is the shipped body\n", tag);
+        return false;
+    }
+    const uint32_t nb = k / 32;
+    f.k  = k;
+    f.n  = n;
+    f.nb = nb;
+
+    // a single-TPC launch is the only attributable form (see
+    // spmu_gemv_fixture_open): the counter is dcore0/TPC0's EML.
+    f.parts = 1;
+    f.mask  = 0x1;
+    f.dcore = 0;
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+
+    f.fd = open_device_retry();
+    if (f.fd < 0) {
+        printf("[%s FAIL] open\n", tag);
+        return false;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path rung_q8_perf uses
+    setenv("GGML_GAUDI_BATCH", "0", 1);   // rungs measure single launches
+    hlthunk_session & s = gaudi_session_for_fd(f.fd);
+    if (!s.ok()) {
+        printf("[%s FAIL] session attach\n", tag);
+        spmu_q8_fixture_close(f);
+        return false;
+    }
+
+    f.xq_bytes = k;
+    f.xd_bytes = (uint64_t) nb * 4;
+    f.wq_bytes = (uint64_t) n * k;
+    f.wd_bytes = (uint64_t) n * nb * 2;
+    f.o_bytes  = (uint64_t) n * 4 * (f.splitk != 0 ? f.splitk : 1);
+    f.x_bytes  = f.xq_bytes + f.xd_bytes;
+    uint64_t xq_va = 0, xd_va = 0, wq_va = 0, wd_va = 0, o_va = 0;
+    {
+        const uint64_t sizes[5] = { f.xq_bytes, f.xd_bytes, f.wq_bytes, f.wd_bytes, f.o_bytes };
+        uint64_t *     vas[5]   = { &xq_va, &xd_va, &wq_va, &wd_va, &o_va };
+        for (int i = 0; i < 5; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(f.fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(f.fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[%s FAIL] DRAM alloc %d\n", tag, i);
+                spmu_q8_fixture_close(f);
+                return false;
+            }
+        }  // handles leak with the process (bring-up rung)
+    }
+
+    std::vector<int8_t>   xq(k);
+    std::vector<float>    xd(nb);
+    std::vector<int8_t>   wq((size_t) n * k);
+    std::vector<uint16_t> wd((size_t) n * nb);
+    std::vector<float>    out((size_t) n * (f.splitk != 0 ? f.splitk : 1), -1.0f);
+    // rung_q8_perf's fill, verbatim: realistic magnitudes (32 chained products
+    // wrap an int16 accumulator, and a 1x1 fixture hid the wrap) and the
+    // row-interleaved weight plane (the inverse of the measured mac.i8 map).
+    for (uint32_t kk = 0; kk < k; kk++) {
+        xq[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
+    }
+    for (uint32_t b = 0; b < nb; b++) {
+        xd[b] = 0.5f + (float) (b % 5) * 0.25f;
+    }
+    for (uint32_t r = 0; r < n; r++) {
+        const uint32_t blk = r / 256, loc = r % 256;
+        const uint32_t row = blk * 256 + (loc >> 1) + 128 * (loc & 1);
+        for (uint32_t kk = 0; kk < k; kk++) {
+            wq[(size_t) kk * n + r] = (int8_t) ((row * 3 + kk * 5) & 0x7f);
+        }
+        for (uint32_t b = 0; b < nb; b++) {
+            wd[(size_t) b * n + row] =
+                ggml_fp32_to_fp16(0.25f + (float) ((row * 13 + b * 7) % 9) * 0.125f);
+        }
+    }
+    if (!(s.copy_h2d_direct(xq_va, xq.data(), f.xq_bytes) &&
+          s.copy_h2d_direct(xd_va, xd.data(), f.xd_bytes) &&
+          s.copy_h2d_direct(wq_va, wq.data(), f.wq_bytes) &&
+          s.copy_h2d_direct(wd_va, wd.data(), f.wd_bytes) &&
+          s.copy_h2d_direct(o_va, out.data(), f.o_bytes))) {
+        printf("[%s FAIL] staging\n", tag);
+        spmu_q8_fixture_close(f);
+        return false;
+    }
+
+    f.l = create_hlthunk_launcher(f.fd);
+    if (f.l == nullptr) {
+        printf("[%s FAIL] launcher\n", tag);
+        spmu_q8_fixture_close(f);
+        return false;
+    }
+    char kb[40];
+    if (f.splitk != 0) {
+        snprintf(kb, sizeof(kb), "ggml_gemv_q8_0_splitk%u", f.splitk);
+        f.kname = kb;
+    } else {
+        f.kname = "ggml_gemv_q8_0_lanes";
+    }
+    f.d = {};
+    f.d.kernel_name    = f.kname.c_str();
+    // split-K multiplies the item count: (N/256) row blocks x S slices
+    f.d.index_space[0] = ((n + 255) / 256) * (f.splitk != 0 ? f.splitk : 1);
+    f.d.index_space[1] = 1;  // an unset dim1 empties the column loop (K16)
+    f.d.tensors[0]     = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+    f.d.tensors[1]     = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
+    f.d.tensors[2]     = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
+    f.d.tensors[3]     = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
+    f.d.tensors[4]     = { o_va, { n, f.splitk != 0 ? f.splitk : 1, 0, 0, 0 }, 4, {} };
+    f.d.n_inputs       = 4;
+    f.d.n_outputs      = 1;
+
+    if (f.l->launch(f.d) != 0 || !s.copy_d2h_direct(out.data(), o_va, f.o_bytes)) {
+        printf("[%s FAIL] launch/readback\n", tag);
+        spmu_q8_fixture_close(f);
+        return false;
+    }
+    {  // rung_q8_perf's first-rows spot-check (split-K partials summed here)
+        uint32_t       bad          = 0;
+        const uint32_t rows_checked = n < 8 ? n : 8;
+        for (uint32_t row = 0; row < rows_checked; row++) {
+            double want = 0;
+            for (uint32_t kk = 0; kk < k; kk++) {
+                const uint32_t blk = kk / 32;
+                want += (double) xq[kk] * xd[blk] * ((row * 3 + kk * 5) & 0x7f) *
+                        ggml_fp16_to_fp32(wd[(size_t) blk * n + row]);
+            }
+            float got_row = out[row];
+            if (f.splitk != 0) {
+                got_row = 0.0f;
+                for (uint32_t sl = 0; sl < f.splitk; sl++) {
+                    got_row += out[(size_t) sl * n + row];
+                }
+            }
+            if (fabs(got_row - want) > 1e-3 * fabs(want) + 1e-2) {
+                printf("[%s q8] row %u: got %g want %g\n", tag, row, got_row, want);
+                bad++;
+            }
+        }
+        printf("[%s q8 %s] spot-check (first rows checked)\n", tag, bad == 0 ? "PASS" : "FAIL");
+        if (bad != 0) {
+            spmu_q8_fixture_close(f);
+            return false;
+        }
+    }
+
+    printf("[%s] q8 stimulus: kernel=%s K=%u N=%u splitk=%u parts=%u mask=0x%x (dcore %u)"
+           " warmup %u (GAUDI_SPMU_WARMUP)\n",
+           tag, f.kname.c_str(), k, n, f.splitk, f.parts, f.mask, f.dcore, f.warm);
+    return true;
+}
+
+static bool spmu_q8_fixture_run(spmu_q8_fixture & f, uint32_t n, const char * tag, double * med,
+                                double * lo, double * hi) {
+    if (n == 0) {
+        return true;
+    }
+    std::vector<double> us(n);
+    for (uint32_t i = 0; i < n; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int  rc = f.l->launch(f.d);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[%s FAIL] launch %u\n", tag, i);
+            return false;
+        }
+        us[i] = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(us.begin(), us.end());
+    if (med != nullptr) {
+        *med = us[us.size() / 2];
+    }
+    if (lo != nullptr) {
+        *lo = us.front();
+    }
+    if (hi != nullptr) {
+        *hi = us.back();
+    }
+    return true;
+}
+
 // ⑨ spmu_probe (h86 / T20) — the event-type statistical profiler.
 //
 // Phase shape (per gaudi2_config_spmu): enable=1 programs event_types[0..n-1]
@@ -7463,14 +7702,19 @@ int rung_spmu_probe() {
     // h92: which stimulus runs between the two counter samples. `stream` is
     // h86/h88's stream_load plane and stays the default, unchanged, so its
     // numbers remain the calibration control; `gemv` launches the shipped GEMV
-    // descriptor built exactly as rung_gemv_perf builds it.
+    // descriptor built exactly as rung_gemv_perf builds it. h94: `q8` launches
+    // the q8_0 decode descriptor built as rung_q8_perf builds it.
     const char * stim_env  = getenv("GAUDI_SPMU_STIM");
     const char * stim      = (stim_env != nullptr && stim_env[0] != '\0') ? stim_env : "stream";
     const bool   stim_gemv = strcmp(stim, "gemv") == 0;
-    if (!stim_gemv && strcmp(stim, "stream") != 0) {
-        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv)\n", stim);
+    const bool   stim_q8   = strcmp(stim, "q8") == 0;
+    if (!stim_gemv && !stim_q8 && strcmp(stim, "stream") != 0) {
+        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv | q8)\n", stim);
         return 1;
     }
+    // only the stream control warms up inside the counted window (h86/h88);
+    // gemv and q8 warm up before the counter is enabled
+    const bool stim_stream = !stim_gemv && !stim_q8;
     // the launch count is GAUDI_GEMV_RUNS for the gemv stimulus when set, else
     // GAUDI_SPMU_RUNS, so one counter arm still has one sample count
     const uint32_t launches = stim_gemv ? gemv_env_u32("GAUDI_GEMV_RUNS", runs) : runs;
@@ -7481,24 +7725,40 @@ int rung_spmu_probe() {
 
     counters_fixture  f;
     spmu_gemv_fixture g;
-    if (stim_gemv ? !spmu_gemv_fixture_open(g, "SPMU") : !counters_fixture_open(f, "SPMU")) {
+    spmu_q8_fixture   q;
+    bool              opened = false;
+    if (stim_gemv) {
+        opened = spmu_gemv_fixture_open(g, "SPMU");
+    } else if (stim_q8) {
+        opened = spmu_q8_fixture_open(q, "SPMU");
+    } else {
+        opened = counters_fixture_open(f, "SPMU");
+    }
+    if (!opened) {
         return 1;
     }
-    const int      stim_fd    = stim_gemv ? g.fd : f.fd;
-    const uint32_t stim_parts = stim_gemv ? g.parts : f.parts;
-    const uint32_t stim_mask  = stim_gemv ? g.mask : f.mask;
-    const uint32_t stim_dcore = stim_gemv ? g.dcore : f.dcore;
-    const uint32_t stim_warm  = stim_gemv ? g.warm : f.warm;
+    const int      stim_fd    = stim_gemv ? g.fd : (stim_q8 ? q.fd : f.fd);
+    const uint32_t stim_parts = stim_gemv ? g.parts : (stim_q8 ? q.parts : f.parts);
+    const uint32_t stim_mask  = stim_gemv ? g.mask : (stim_q8 ? q.mask : f.mask);
+    const uint32_t stim_dcore = stim_gemv ? g.dcore : (stim_q8 ? q.dcore : f.dcore);
+    const uint32_t stim_warm  = stim_gemv ? g.warm : (stim_q8 ? q.warm : f.warm);
     const auto     stim_close = [&] {
         if (stim_gemv) {
             spmu_gemv_fixture_close(g);
+        } else if (stim_q8) {
+            spmu_q8_fixture_close(q);
         } else {
             counters_fixture_close(f);
         }
     };
     const auto stim_run = [&](uint32_t cnt, double * med, double * lo, double * hi) -> bool {
-        return stim_gemv ? spmu_gemv_fixture_run(g, cnt, "SPMU", med, lo, hi)
-                         : counters_fixture_run(f, cnt, "SPMU", med, lo, hi);
+        if (stim_gemv) {
+            return spmu_gemv_fixture_run(g, cnt, "SPMU", med, lo, hi);
+        }
+        if (stim_q8) {
+            return spmu_q8_fixture_run(q, cnt, "SPMU", med, lo, hi);
+        }
+        return counters_fixture_run(f, cnt, "SPMU", med, lo, hi);
     };
     printf("[SPMU] stimulus %s\n", stim);
 
@@ -7567,10 +7827,10 @@ int rung_spmu_probe() {
         return 1;
     }
 
-    // gemv warmup runs BEFORE the counter is enabled, so the counted delta
+    // gemv/q8 warmup runs BEFORE the counter is enabled, so the counted delta
     // covers exactly `launches`; the stream arm keeps h86/h88's order (warmup
     // inside the window) so its numbers stay byte-identical.
-    if (stim_gemv && !stim_run(stim_warm, nullptr, nullptr, nullptr)) {
+    if (!stim_stream && !stim_run(stim_warm, nullptr, nullptr, nullptr)) {
         stim_close();
         return 1;
     }
@@ -7581,7 +7841,7 @@ int rung_spmu_probe() {
         stim_close();
         return 1;
     }
-    if (!stim_gemv && !stim_run(stim_warm, nullptr, nullptr, nullptr)) {
+    if (stim_stream && !stim_run(stim_warm, nullptr, nullptr, nullptr)) {
         stim_close();
         return 1;
     }
@@ -7627,6 +7887,37 @@ int rung_spmu_probe() {
                " | ratio %.4f vs once, %.4f vs re-read | %.1f GB/s at %.1f us/launch\n",
                (unsigned long long) sp.event_types[0], counted, launches, per_launch,
                per_launch / (double) exp_once, per_launch / (double) exp_reread, gbps, med);
+    } else if (stim_q8) {
+        // the q8_0 byte planes (rung_q8_perf's totals): weights are
+        // wq = n*k plus wd = n*(k/32)*2, the activation is xq = k plus
+        // xd = (k/32)*4, the output is n*4*(splitk ?: 1). "Re-read" is the
+        // activation plane re-read once per output row — the regime the f32
+        // arm contrasts; split-K adds only the partials already in o_bytes.
+        const uint64_t w_bytes    = q.wq_bytes + q.wd_bytes;
+        const uint64_t x_once     = q.x_bytes;
+        const uint64_t o_bytes    = q.o_bytes;
+        const uint64_t exp_once   = w_bytes + x_once + o_bytes;
+        const uint64_t exp_reread = w_bytes + (uint64_t) q.n * x_once + o_bytes;
+        const long long counted   = (long long) (run[0] - idle[0]);
+        const double per_launch   = (double) counted / (double) launches;
+        // GB/s from the *expected* bytes at the measured median. Event 5 is a
+        // relative meter (h92), so no counter-derived GB/s is printed at all.
+        const double gbps         = med > 0.0 ? (double) exp_once / (med * 1e-6) / 1e9 : 0.0;
+        printf("[SPMU q8] planes/launch: weights %llu B (wq %llu + wd %llu) + activation-once"
+               " %llu B (xq %llu + xd %llu) + out %llu B = %llu B once\n",
+               (unsigned long long) w_bytes, (unsigned long long) q.wq_bytes,
+               (unsigned long long) q.wd_bytes, (unsigned long long) x_once,
+               (unsigned long long) q.xq_bytes, (unsigned long long) q.xd_bytes,
+               (unsigned long long) o_bytes, (unsigned long long) exp_once);
+        printf("[SPMU q8] activation re-read per row would add %llu B -> %llu B"
+               " (kernel %s splitk %u)\n", (unsigned long long) (exp_reread - exp_once),
+               (unsigned long long) exp_reread, q.kname.c_str(), q.splitk);
+        printf("[SPMU q8] counted event[0] type %llu: %lld over %u launches = %.1f B/launch"
+               " | ratio %.6f vs once, %.6f vs re-read (relative meter, NOT a byte count)\n",
+               (unsigned long long) sp.event_types[0], counted, launches, per_launch,
+               per_launch / (double) exp_once, per_launch / (double) exp_reread);
+        printf("[SPMU q8] %.1f GB/s at %.1f us/launch median (from the %llu B once expectation,"
+               " not from event[0])\n", gbps, med, (unsigned long long) exp_once);
     } else {
         printf("[SPMU] wall %.1f us/run median (min %.1f max %.1f) | N x plane = %.2f MB\n", med, lo,
                hi, (double) runs * f.plane_bytes / 1e6);
