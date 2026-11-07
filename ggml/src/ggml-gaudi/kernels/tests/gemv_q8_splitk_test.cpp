@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "sim_test.hpp"
+#include "../glue/kernel_blobs.h"
 
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK;
@@ -22,6 +23,8 @@ using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK1;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2;
 // h82: the tok2 body with the K21 walker on the weight index (own ELF).
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET;
+// h100: the tok2 diet body with the K21 walker on the activation index (own ELF).
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_REDUCE_SPLITK;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
@@ -147,6 +150,31 @@ void run_splitk_case(uint64_t k, uint64_t n, uint64_t nc = 1,
     }
 }
 
+// h100 (h79 rule): the blob a glue id actually carries. instantiate() runs the
+// glue's own copy_elf(), so the returned bytes are exactly what RunSimulation
+// would execute for that id -- the registration is what is under test, not the
+// source file on disk.
+std::vector<unsigned char> glue_blob(uint32_t kernel) {
+    SimTensor xq_t({32, 1}, tpc_lib_api::DATA_I8);
+    SimTensor xd_t({1, 1}, tpc_lib_api::DATA_F32);
+    SimTensor wq_t({32 * 256}, tpc_lib_api::DATA_I8);
+    SimTensor wd_t({256, 1}, tpc_lib_api::DATA_F16);
+    SimTensor pt_t({256, 4, 1}, tpc_lib_api::DATA_F32);
+
+    SimHarness h;
+    h.in_defs.inputTensorNr = 4;
+    h.load_tensor(&h.in_defs.inputTensors[0], xq_t);
+    h.load_tensor(&h.in_defs.inputTensors[1], xd_t);
+    h.load_tensor(&h.in_defs.inputTensors[2], wq_t);
+    h.load_tensor(&h.in_defs.inputTensors[3], wd_t);
+    h.in_defs.outputTensorNr = 1;
+    h.load_tensor(&h.in_defs.outputTensors[0], pt_t);
+
+    EXPECT_EQ(h.instantiate(kernel), tpc_lib_api::GLUE_SUCCESS);
+    const unsigned char * p = (const unsigned char *) h.out_defs.kernel.kernelElf;
+    return std::vector<unsigned char>(p, p + h.out_defs.kernel.elfSize);
+}
+
 }  // namespace
 
 TEST(GemvQ8SplitkGaudi2, K32N256)     { run_splitk_case(32, 256); }
@@ -176,3 +204,38 @@ TEST(GemvQ8SplitkGaudi2, DietK64N300T3)   { run_splitk_case(64, 300, 3, GGML_GAU
 TEST(GemvQ8SplitkGaudi2, DietK64N512T1)   { run_splitk_case(64, 512, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET); }
 TEST(GemvQ8SplitkGaudi2, DietK96N300Tail) { run_splitk_case(96, 300, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET); }
 TEST(GemvQ8SplitkGaudi2, DietK256N16)     { run_splitk_case(256, 16, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET); }
+
+// h100: the activation-side K21 walker (h99's variant, own ELF). It advances
+// dim0 by 2 per j step inside each 32-element block, so the load-bearing shape
+// is several blocks (K=256 -> nb=8, the full 32-element chain walked 8 times)
+// with more than one column and a non-256-multiple N (masked tail store).
+// Any mismatch here is a walker bug, not numeric noise: the reorder is exact.
+TEST(GemvQ8SplitkGaudi2, AdietK256N300T3) { run_splitk_case(256, 300, 3, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET); }
+// same shape as the shipped diet's tail control (nb=2, N not a 256 multiple)
+TEST(GemvQ8SplitkGaudi2, AdietK64N300Tail) { run_splitk_case(64, 300, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET); }
+// the exact geometry of the existing DietK64N512T1 case, so the pair is direct
+TEST(GemvQ8SplitkGaudi2, AdietK64N512T1) { run_splitk_case(64, 512, 1, GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET); }
+
+// h100 (h79 blob-identity proof): the new cases above are only meaningful if the
+// ADIET id resolves to the activation-walker ELF and not to the shipped diet.
+// copy_elf() copies the registered blob verbatim, and `_binary___<k>_o_start/end`
+// is the whole `.<k>.o` file (the objcopy -I binary wrap), so these three
+// comparisons pin the registration: adiet == its own .o, diet == its own .o,
+// and adiet != diet.
+TEST(GemvQ8SplitkGaudi2, AdietBlobIdentity) {
+    const std::vector<unsigned char> adiet = glue_blob(GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET);
+    const std::vector<unsigned char> diet  = glue_blob(GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET);
+
+    const unsigned char * adiet_start = _binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_start;
+    const size_t adiet_len = (size_t) (_binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_end - adiet_start);
+    ASSERT_EQ(adiet.size(), adiet_len) << "ADIET id did not resolve to adiet's .o";
+    EXPECT_EQ(memcmp(adiet.data(), adiet_start, adiet_len), 0);
+
+    const unsigned char * diet_start = _binary___gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2_o_start;
+    const size_t diet_len = (size_t) (_binary___gemv_q8_0_lanes_splitk4_tok2_diet_gaudi2_o_end - diet_start);
+    ASSERT_EQ(diet.size(), diet_len) << "DIET id did not resolve to diet's .o";
+    EXPECT_EQ(memcmp(diet.data(), diet_start, diet_len), 0);
+
+    EXPECT_TRUE(adiet.size() != diet.size() || memcmp(adiet.data(), diet.data(), adiet.size()) != 0)
+        << "adiet and diet are the same blob -- the new cases would run the old body";
+}

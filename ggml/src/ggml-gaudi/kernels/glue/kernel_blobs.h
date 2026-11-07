@@ -163,4 +163,8 @@ extern unsigned char _binary___gemv_q6_k_tok4_uj2_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q6_k_tok4_uj2_gaudi2_o_end[];
 extern unsigned char _binary___gemv_q6_k_tok4_uj2_diet_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q6_k_tok4_uj2_diet_gaudi2_o_end[];
+// h100: the q8 split-K tok2 body with the activation-side K21 walker (h99's
+// variant); same recipe as the h82 weight-side diet, its own ELF
+extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_end[];
 }

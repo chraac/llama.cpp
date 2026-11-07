@@ -78,6 +78,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // h85: the 4-column q6_K prefill body and its weight-index-walker diet
     {_binary___gemv_q6_k_tok4_uj2_gaudi2_o_start, _binary___gemv_q6_k_tok4_uj2_gaudi2_o_end},
     {_binary___gemv_q6_k_tok4_uj2_diet_gaudi2_o_start, _binary___gemv_q6_k_tok4_uj2_diet_gaudi2_o_end},
+    // h100: the q8 split-K tok2 body with the activation-side K21 walker
+    {_binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_start, _binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -136,6 +138,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q8_0_lanes_splitk4_tok2_diet",
     "ggml_gemv_q6_k_tok4_uj2",
     "ggml_gemv_q6_k_tok4_uj2_diet",
+    "ggml_gemv_q8_0_lanes_splitk4_tok2_adiet",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -2000,6 +2003,12 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // ELF so the sim checks the diet body, not the shipped one
                     return ggml::gaudi::glue::instantiate_q8_splitk(
                         in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET:
+                    // h100: same geometry/partial plane as the diet; the
+                    // activation loads walk their coordinates instead of
+                    // rebuilding them per j step. Own ELF -> own blob.
+                    return ggml::gaudi::glue::instantiate_q8_splitk(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_REDUCE_SPLITK:
                     return ggml::gaudi::glue::instantiate_reduce_splitk(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_UNPACK_PROBE:

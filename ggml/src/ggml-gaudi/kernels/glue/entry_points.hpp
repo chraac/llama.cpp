@@ -147,7 +147,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // reference. The two blobs must be distinct ELFs (h83's fall-through bug).
     GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4      = 53,
     GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4_DIET = 54,
-    GGML_GAUDI2_KERNEL_COUNT    = 55,
+    // h100: the h99 activation-side K21 walker on the q8 split-K tok2 body.
+    // Same operands/index space as Q8_SPLITK_TOK2_DIET (only the activation
+    // loads walk their coordinates); own ELF so the shipped diet stays the A/B
+    // control and the sim can prove the walker exact.
+    GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET = 55,
+    GGML_GAUDI2_KERNEL_COUNT    = 56,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
