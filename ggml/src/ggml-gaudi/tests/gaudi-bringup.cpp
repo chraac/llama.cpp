@@ -6224,6 +6224,23 @@ int rung_q8_perf() {
 
     const uint64_t xq_bytes = k, xd_bytes = (uint64_t) nb * 4;
     const uint64_t wq_bytes = (uint64_t) n * k, wd_bytes = (uint64_t) n * nb * 2;
+    // GAUDI_Q8_W_SRAM=1: both weight planes live in SRAM (the P3 gate on the
+    // deployed q8 body). +0x200000 avoids the launcher's CB ring at +0x1000.
+    const bool     w_sram    = gemv_env_u32("GAUDI_Q8_W_SRAM", 0) != 0;
+    const uint64_t sram_base = s.hw_ip().sram_base_address;
+    uint64_t       wq_dst    = 0, wd_dst = 0;
+    if (w_sram) {
+        const uint64_t off = 0x200000;
+        if (sram_base == 0 || s.hw_ip().sram_size < off + wq_bytes + wd_bytes + 64) {
+            printf("[Q8 FAIL] GAUDI_Q8_W_SRAM: weights %llu+%llu B do not fit SRAM (%llu B)\n",
+                   (unsigned long long) wq_bytes, (unsigned long long) wd_bytes,
+                   (unsigned long long) s.hw_ip().sram_size);
+            hlthunk_close(fd);
+            return 1;
+        }
+        wq_dst = sram_base + off;
+        wd_dst = sram_base + off + ((wq_bytes + 63) & ~(uint64_t) 63);
+    }
     // K22: split-K writes SPLITK partials per row, so the output plane is n*S
     const uint32_t splitk = gemv_env_u32("GAUDI_Q8_SPLITK", 0);
     const uint64_t o_bytes  = (uint64_t) n * 4 * (splitk != 0 ? splitk : 1);
@@ -6282,13 +6299,16 @@ int rung_q8_perf() {
     }
     if (!(s.copy_h2d_direct(xq_va, xq.data(), xq_bytes) &&
           s.copy_h2d_direct(xd_va, xd.data(), xd_bytes) &&
-          s.copy_h2d_direct(wq_va, wq.data(), wq_bytes) &&
-          s.copy_h2d_direct(wd_va, wd.data(), wd_bytes) &&
+          s.copy_h2d_direct(w_sram ? wq_dst : wq_va, wq.data(), wq_bytes) &&
+          s.copy_h2d_direct(w_sram ? wd_dst : wd_va, wd.data(), wd_bytes) &&
           s.copy_h2d_direct(o_va, out.data(), o_bytes))) {
         printf("[Q8 FAIL] staging\n");
         hlthunk_close(fd);
         return 1;
     }
+    printf("[Q8] weights %s (0x%llx/0x%llx)\n", w_sram ? "in SRAM" : "in DRAM",
+           (unsigned long long) (w_sram ? wq_dst : wq_va),
+           (unsigned long long) (w_sram ? wd_dst : wd_va));
 
     launcher * l = create_hlthunk_launcher(fd);
     if (l == nullptr) {
@@ -6319,8 +6339,8 @@ int rung_q8_perf() {
     d.index_space[1]    = 1;
     d.tensors[0]        = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
     d.tensors[1]        = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
-    d.tensors[2]        = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
-    d.tensors[3]        = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
+    d.tensors[2]        = { w_sram ? wq_dst : wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
+    d.tensors[3]        = { w_sram ? wd_dst : wd_va, { n, nb, 0, 0, 0 }, 2, {} };
     d.tensors[4]        = { o_va, { n, splitk != 0 ? splitk : 1, 0, 0, 0 }, 4, {} };
     d.n_inputs          = 4;
     d.n_outputs         = 1;
@@ -6504,11 +6524,40 @@ int rung_gemv_perf() {
     // staging copy per launch buys 235 MB of reads back). No kernel change:
     // the descriptor base is just a different device VA.
     const bool act_sram = gemv_env_u32("GAUDI_GEMV_ACT_SRAM", 0) != 0;
-    const uint64_t act_va = act_sram ? s.hw_ip().sram_base_address + 0x200000 : x_va;
-    if (act_sram && (s.hw_ip().sram_base_address == 0 ||
-                     s.hw_ip().sram_size < 0x200000 + (uint64_t) k * xesz)) {
+    // GAUDI_GEMV_W_SRAM=1: stage the WEIGHT plane in SRAM and point its
+    // descriptor there. This is M2's P3 gate: the deployed GEMV is
+    // latency-starved per TPC (45-55 GB/s against a 97 GB/s load pipe), so
+    // the same body reading the same bytes from SRAM should move if DRAM
+    // latency is the binding term. It is also the test of whether the tensor
+    // unit accepts an SRAM base at all. The whole plane must fit (f32:
+    // k*N*4 <= ~47 MiB, e.g. K=14336/N=512 = 29.4 MiB).
+    const bool     w_sram    = gemv_env_u32("GAUDI_GEMV_W_SRAM", 0) != 0;
+    const uint64_t sram_base = s.hw_ip().sram_base_address;
+    const uint64_t sram_size = s.hw_ip().sram_size;
+    const uint64_t w_bytes_need = (uint64_t) k * n * wesz;
+    uint64_t       w_dst_va     = w_va;
+    uint64_t       act_va       = act_sram ? sram_base + 0x200000 : x_va;
+    if (w_sram) {
+        // +0x200000, same as ACT_SRAM: the launcher owns sram_base+0x1000
+        // upward for its per-launch TPC CB ring (64 slots), so anything below
+        // ~1 MiB is overwritten by the first launch (measured: weights at
+        // +0x1000 turn the output into -1e38 garbage, not a fault).
+        const uint64_t w_off = 0x200000;
+        if (sram_base == 0 || sram_size < w_off + w_bytes_need) {
+            printf("[GEMV PERF FAIL] GAUDI_GEMV_W_SRAM: weight %llu B does not fit "
+                   "SRAM (%llu B)\n", (unsigned long long) w_bytes_need,
+                   (unsigned long long) sram_size);
+            hlthunk_close(fd);
+            return 1;
+        }
+        w_dst_va = sram_base + w_off;
+        if (act_sram) {  // keep the activation above the weights
+            act_va = sram_base + ((w_off + w_bytes_need + 63) & ~(uint64_t) 63);
+        }
+    }
+    if (act_sram && (sram_base == 0 || sram_size < (act_va - sram_base) + (uint64_t) k * xesz)) {
         printf("[GEMV PERF FAIL] GAUDI_GEMV_ACT_SRAM: SRAM too small (%llu B)\n",
-               (unsigned long long) s.hw_ip().sram_size);
+               (unsigned long long) sram_size);
         hlthunk_close(fd);
         return 1;
     }
@@ -6553,15 +6602,20 @@ int rung_gemv_perf() {
     const size_t xbytes = wide ? x16.size() * 2 : x.size() * sizeof(float);
     const void * wp     = (wide || halfw) ? (const void *) w16.data() : (const void *) w.data();
     const size_t wbytes = (wide || halfw) ? w16.size() * 2 : w.size() * sizeof(float);
-    if (!(sram_write(fd, s, act_va, xp, xbytes, "x") &&
-          sram_write(fd, s, w_va, wp, wbytes, "w") &&
-          sram_write(fd, s, o_va, o.data(), o.size() * sizeof(float), "o"))) {
+    // sram_write emits ONE LIN_DMA packet; a weight-sized staging (tens of MB)
+    // needs the chunked copy path (the direct path chunks at ~32-64 KiB).
+    const bool x_ok = sram_write(fd, s, act_va, xp, xbytes, "x");
+    const bool w_ok = w_sram ? s.copy_h2d_direct_chunked(w_dst_va, wp, wbytes)
+                             : sram_write(fd, s, w_dst_va, wp, wbytes, "w");
+    const bool o_ok = sram_write(fd, s, o_va, o.data(), o.size() * sizeof(float), "o");
+    if (!(x_ok && w_ok && o_ok)) {
         printf("[GEMV PERF FAIL] staging\n");
         hlthunk_close(fd);
         return 1;
     }
-    printf("[GEMV PERF] activation %s (0x%llx)\n", act_sram ? "in SRAM" : "in DRAM",
-           (unsigned long long) act_va);
+    printf("[GEMV PERF] activation %s (0x%llx), weights %s (0x%llx)\n",
+           act_sram ? "in SRAM" : "in DRAM", (unsigned long long) act_va,
+           w_sram ? "in SRAM" : "in DRAM", (unsigned long long) w_dst_va);
 
     launcher * l = create_hlthunk_launcher(fd);
     if (l == nullptr) {
@@ -6579,7 +6633,7 @@ int rung_gemv_perf() {
     // backend always sends n_tok here; a single-launch rung must too.
     d.index_space[1] = 1;
     d.tensors[0]     = { act_va, { k, 0, 0, 0, 0 }, xesz, {} };
-    d.tensors[1]     = { w_va, { k, n, 0, 0, 0 }, wesz, {} };  // stays 2-D: block kernels read N
+    d.tensors[1]     = { w_dst_va, { k, n, 0, 0, 0 }, wesz, {} };  // stays 2-D: block kernels read N
     if (lanes) {
         // K5: weights staged N-fastest ({N,K}, dim0 contiguous), so a 64-lane
         // load walks rows and lane j = row row0+j at a fixed k
