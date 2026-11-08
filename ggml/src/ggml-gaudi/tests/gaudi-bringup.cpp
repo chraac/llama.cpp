@@ -9691,6 +9691,22 @@ int rung_fw_config_eng() {
     }
     const uint32_t qid  = tgt->qid;
     const uint32_t core = tgt->core;
+
+    // GAUDI_M3B_AUX_PROBE=1: can we map the core's AUX block? RUN_HALT_ACK
+    // lives at AUX+0x104 (gaudi2_regs.h:266) and is the one register that says
+    // whether the ARC ever acknowledged CORE_RUN - hlthunk_engines_command
+    // returning 0 does not prove it (gaudi2.c:5306 only clears the request on
+    // timeout). The AUX sits 0x8000 above the DCCM, outside the 32 KB DCCM
+    // block, so it needs its own map.
+    if (env_flag("GAUDI_M3B_AUX_PROBE")) {
+        const uint64_t aux = scal_init_dccm_block(core) + 0x8000;
+        uint32_t asz = 0, dsz = 0;
+        uint64_t ah = 0, dh = 0;
+        const int arc0 = hlthunk_get_hw_block(fd, scal_init_dccm_block(core), &dsz, &dh);
+        const int arc1 = hlthunk_get_hw_block(fd, aux, &asz, &ah);
+        printf("[FWC AUX] core %u dccm dsz=0x%x rc=%d | aux 0x%llx rc=%d size=0x%x handle=0x%llx\n",
+               core, dsz, arc0, (unsigned long long) aux, arc1, asz, (unsigned long long) ah);
+    }
     if (!bringup_reset_qman(s, qid, "FWC")) {
         hlthunk_close(fd);
         return 1;

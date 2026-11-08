@@ -1237,6 +1237,16 @@ bringup_program scal_init_build_config_program(const core_config & c) {
         aux_write(AUX_REG_SCRATCHPAD + 0, scal_init_fence_sp_value(c));
         aux_write(AUX_REG_SCRATCHPAD + 4, c.config_addr);
         aux_write(AUX_REG_SCRATCHPAD + 8, c.config_size);
+        // SP3 is SCHED_SOB_LBU_VALUE: what the ARC writes to the address in SP0
+        // when run-init completes (hl-thunk-open gaudi2_arc_host_packets.h:31,
+        // hlthunk_tests_gaudi2.c:2630 -> SOB_OBJ_INC_MASK | 1 = 0x80000001).
+        // We never wrote it, so SP3 stayed 0 and the ARC had nothing to write -
+        // which is why every post-RUN fence never retired.
+        // GAUDI_SCAL_SP3=<value> probes it; 0x80000001 is the vendor's value.
+        if (const char * v = getenv("GAUDI_SCAL_SP3"); v != nullptr && v[0] != '\0') {
+            const unsigned long sp3 = strtoul(v, nullptr, 0);
+            aux_write(AUX_REG_SCRATCHPAD + 12, (uint32_t) sp3);
+        }
     }
 
     return wrap_program(b);
