@@ -661,13 +661,14 @@ bool scal_init_load_dccm_scal(int fd, uint32_t core_id, uint32_t qid, const fw_i
     w.wreg32(qman_msg_base3_hi(cp), (uint32_t) (dccm >> 32), cb::barrier::none);
     w.wait(32, 1, 0, cb::barrier::none);
     w.fence(0, 1, 1, cb::barrier::none);
-    w.cp_dma(cb.device_va + kCopyOff, (uint32_t) copy0.size(), cb::barrier::none);
+    w.cp_dma(cb.device_va + kCopyOff, (uint32_t) copy0.size(), cb::barrier::none, /*upper_cp=*/true);
     w.fence(0, 1, 1, cb::barrier::msg);  // scal: Fence(0,1,1,mb=true)
     if (n_halves == 2) {
         w.msg_long(aux + qman_arc_aux::MME_ARC_UPPER_DCCM_EN, 1, cb::barrier::none);
         w.wait(32, 1, 0, cb::barrier::none);
         w.fence(0, 1, 1, cb::barrier::none);
-        w.cp_dma(cb.device_va + kCopyOff + copy0.size(), (uint32_t) copy1.size(), cb::barrier::none);
+        w.cp_dma(cb.device_va + kCopyOff + copy0.size(), (uint32_t) copy1.size(), cb::barrier::none,
+                 /*upper_cp=*/true);
         w.fence(0, 1, 1, cb::barrier::msg);
         w.msg_long(aux + qman_arc_aux::MME_ARC_UPPER_DCCM_EN, 0, cb::barrier::none);
     }

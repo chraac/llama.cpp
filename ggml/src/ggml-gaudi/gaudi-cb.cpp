@@ -182,9 +182,16 @@ builder & builder::lin_dma(symbol src, symbol dst, uint32_t size, barrier b) {
 }
 
 builder & builder::cp_dma(uint64_t src, uint32_t size, barrier b) {
+    return cp_dma(src, size, b, /*upper_cp=*/false);
+}
+
+builder & builder::cp_dma(uint64_t src, uint32_t size, barrier b, bool upper_cp) {
     packet_cp_dma pkt = {};
     pkt.tsize   = size;
     pkt.ctl     = make_ctl(PACKET_CP_DMA, b);
+    if (upper_cp) {
+        pkt.ctl |= 1u << 5;  // specs/gaudi2/gaudi2_packets.h:353
+    }
     pkt.src_addr = src;
     append(&pkt, sizeof(pkt));
     return *this;

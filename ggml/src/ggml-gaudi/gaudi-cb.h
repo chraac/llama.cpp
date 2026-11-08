@@ -104,6 +104,9 @@ class builder {
     builder & lin_dma(symbol src, symbol dst, uint32_t size, barrier b = barrier::eng);
     // THE launch: TPC fetches the program at src_addr and runs it
     builder & cp_dma(uint64_t src, uint32_t size, barrier b = barrier::eng_msg);
+    // upper_cp is bit 5 of the CpDma ctl (specs/gaudi2/gaudi2_packets.h:353);
+    // scal sets it on the CpDma that fetches a LoadFWDccm copy program
+    builder & cp_dma(uint64_t src, uint32_t size, barrier b, bool upper_cp);
     builder & cp_dma(symbol src, uint32_t size, barrier b = barrier::eng_msg);
     // LOAD_AND_EXE (rung-2 primitive): the QMAN loads a mini-CB / predicate
     // map from src_addr and optionally executes it. cfg bits per the uapi:
