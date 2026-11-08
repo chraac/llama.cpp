@@ -6206,8 +6206,15 @@ int rung_q8_perf() {
     const uint32_t k    = gemv_env_u32("GAUDI_Q8_K", 14336);
     const uint32_t n    = gemv_env_u32("GAUDI_Q8_N", 4096);
     const uint32_t runs = gemv_env_u32("GAUDI_Q8_RUNS", 30);
-    if (k == 0 || n == 0 || k % 32 != 0 || n % 256 != 0 || runs == 0) {
-        printf("[Q8 FAIL] bad shape (K %u must be %%32, N %u must be %%256)\n", k, n);
+    // GAUDI_Q8_TOK: the column count (M9 / h118). The deployed prefill route
+    // sends index_space[1] = n_tok, and the launcher partitions only dim0, so
+    // one work item iterates every column. At TOK=1 this rung is the decode
+    // arm it always was; at TOK>=2 it reproduces the prefill body's column
+    // re-read, which is the only shape M9 can be priced on. The activation and
+    // partial planes are n_tok-major, exactly as the dispatch builds them.
+    const uint32_t tok  = gemv_env_u32("GAUDI_Q8_TOK", 1);
+    if (k == 0 || n == 0 || k % 32 != 0 || n % 256 != 0 || runs == 0 || tok == 0) {
+        printf("[Q8 FAIL] bad shape (K %u must be %%32, N %u must be %%256, TOK %u)\n", k, n, tok);
         return 1;
     }
     const uint32_t nb = k / 32;
@@ -6222,7 +6229,7 @@ int rung_q8_perf() {
     setenv("GGML_GAUDI_BATCH", "0", 1);
     hlthunk_session & s = gaudi_session_for_fd(fd);
 
-    const uint64_t xq_bytes = k, xd_bytes = (uint64_t) nb * 4;
+    const uint64_t xq_bytes = (uint64_t) k * tok, xd_bytes = (uint64_t) nb * 4 * tok;
     const uint64_t wq_bytes = (uint64_t) n * k, wd_bytes = (uint64_t) n * nb * 2;
     // GAUDI_Q8_W_SRAM=1: both weight planes live in SRAM (the P3 gate on the
     // deployed q8 body). +0x200000 avoids the launcher's CB ring at +0x1000.
@@ -6243,7 +6250,7 @@ int rung_q8_perf() {
     }
     // K22: split-K writes SPLITK partials per row, so the output plane is n*S
     const uint32_t splitk = gemv_env_u32("GAUDI_Q8_SPLITK", 0);
-    const uint64_t o_bytes  = (uint64_t) n * 4 * (splitk != 0 ? splitk : 1);
+    const uint64_t o_bytes  = (uint64_t) n * 4 * (splitk != 0 ? splitk : 1) * tok;
     uint64_t       xq_va = 0, xd_va = 0, wq_va = 0, wd_va = 0, o_va = 0;
     {
         const uint64_t sizes[5] = { xq_bytes, xd_bytes, wq_bytes, wd_bytes, o_bytes };
@@ -6259,22 +6266,27 @@ int rung_q8_perf() {
         }
     }
 
-    std::vector<int8_t>   xq(k);
-    std::vector<float>    xd(nb);
+    std::vector<int8_t>   xq((size_t) k * tok);
+    std::vector<float>    xd((size_t) nb * tok);
     std::vector<int8_t>   wq((size_t) n * k);
     std::vector<uint16_t> wd((size_t) n * nb);
-    std::vector<float>    out((size_t) n * (splitk != 0 ? splitk : 1), -1.0f);
+    std::vector<float>    out((size_t) n * (splitk != 0 ? splitk : 1) * tok, -1.0f);
 
     // Realistic magnitudes on purpose: the first version of this fixture used
     // x_q == 1 and w_d == 1, which keeps every lane's product small enough for
     // the int16 MAC accumulator to survive a whole 32-element chain. With real
     // data 32 chained products wrap, and the wrapped sum still looks plausible
     // — that is exactly how the overflow hid (h4-oracle-notes §11.1).
-    for (uint32_t kk = 0; kk < k; kk++) {
-        xq[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
-    }
-    for (uint32_t b = 0; b < nb; b++) {
-        xd[b] = 0.5f + (float) (b % 5) * 0.25f;
+    // Each column carries the same activation, so any column-dependent
+    // behaviour (a column that never ran, a lane crossing into its neighbour)
+    // shows up as a column that differs from column 0.
+    for (uint32_t c = 0; c < tok; c++) {
+        for (uint32_t kk = 0; kk < k; kk++) {
+            xq[(size_t) c * k + kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
+        }
+        for (uint32_t b = 0; b < nb; b++) {
+            xd[(size_t) c * nb + b] = 0.5f + (float) (b % 5) * 0.25f;
+        }
     }
 
     // row-interleaved: w_q position r carries row (r>>2)+64*(r&3) within each
@@ -6306,8 +6318,8 @@ int rung_q8_perf() {
         hlthunk_close(fd);
         return 1;
     }
-    printf("[Q8] weights %s (0x%llx/0x%llx)\n", w_sram ? "in SRAM" : "in DRAM",
-           (unsigned long long) (w_sram ? wq_dst : wq_va),
+    printf("[Q8] K=%u N=%u TOK=%u splitk=%u | weights %s (0x%llx/0x%llx)\n", k, n, tok, splitk,
+           w_sram ? "in SRAM" : "in DRAM", (unsigned long long) (w_sram ? wq_dst : wq_va),
            (unsigned long long) (w_sram ? wd_dst : wd_va));
 
     launcher * l = create_hlthunk_launcher(fd);
@@ -6335,13 +6347,14 @@ int rung_q8_perf() {
     d.index_space[0]    = ((n + 255) / 256) * (splitk != 0 ? splitk : 1);
     // K16 gave the kernel a column axis (index-space dim1). A 1-D index space
     // (dim1 == 0) makes the column loop run zero times, so the kernel stores
-    // nothing — the pre-K16 rung silently became a no-op. Keep one column.
-    d.index_space[1]    = 1;
-    d.tensors[0]        = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
-    d.tensors[1]        = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
+    // nothing — the pre-K16 rung silently became a no-op. Keep one column
+    // unless GAUDI_Q8_TOK asks for the prefill column count.
+    d.index_space[1]    = tok;
+    d.tensors[0]        = { xq_va, { k, tok, 0, 0, 0 }, 1, {} };
+    d.tensors[1]        = { xd_va, { nb, tok, 0, 0, 0 }, 4, {} };
     d.tensors[2]        = { w_sram ? wq_dst : wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
     d.tensors[3]        = { w_sram ? wd_dst : wd_va, { n, nb, 0, 0, 0 }, 2, {} };
-    d.tensors[4]        = { o_va, { n, splitk != 0 ? splitk : 1, 0, 0, 0 }, 4, {} };
+    d.tensors[4]        = { o_va, { n, splitk != 0 ? splitk : 1, tok, 0, 0 }, 4, {} };
     d.n_inputs          = 4;
     d.n_outputs         = 1;
 
@@ -6402,6 +6415,34 @@ int rung_q8_perf() {
             hlthunk_close(fd);
             return 1;
         }
+        // M9 (h118): every column carries the same activation and the same
+        // weights, so every column's result must equal column 0's. A column
+        // that never ran, or a tile that read its neighbour's column, shows
+        // up here and nowhere else -- the row check above only looks at
+        // column 0.
+        if (!noscheck && tok > 1) {
+            const size_t col_stride = (size_t) n * (splitk != 0 ? splitk : 1);
+            uint32_t     col_bad    = 0;
+            for (uint32_t c = 1; c < tok; c++) {
+                for (uint32_t row = 0; row < rows_checked; row++) {
+                    const float a = out[row];
+                    const float b = out[col_stride * c + row];
+                    if (fabsf(a - b) > 1e-3f * fabsf(a) + 1e-2f) {
+                        if (col_bad == 0) {
+                            printf("[Q8] column %u row %u: %g vs column0 %g\n", c, row, b, a);
+                        }
+                        col_bad++;
+                    }
+                }
+            }
+            printf("[Q8 PERF %s] column check: %u x %u outputs vs column 0\n",
+                   col_bad == 0 ? "PASS" : "FAIL", tok, rows_checked);
+            if (col_bad != 0) {
+                delete l;
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
     }
 
     std::vector<double> us;
@@ -6423,9 +6464,19 @@ int rung_q8_perf() {
     std::sort(us.begin(), us.end());
     const double   med   = us[us.size() / 2];
     const uint64_t wbytes = wq_bytes + wd_bytes;
-    printf("[Q8 PERF] median %.1f us/run | weights %.1f MB -> %.1f GB/s | %.1f GFLOPS\n", med,
-           (double) wbytes / 1e6, (double) wbytes / med / 1e3,
-           2.0 * (double) k * n / med / 1e3);
+    // M9 (h118): the weight plane is ISSUED once per column tile, not once per
+    // launch. GAUDI_Q8_TILE names the body's tile width (2 = the shipped
+    // splitk4_tok2 body, 4 = the tok4 bodies); at TOK=1 the factor is 1 and
+    // this is the P3/decode arm. The issued rate is the number that says
+    // whether the body is bandwidth-bound at all.
+    const uint32_t tile   = gemv_env_u32("GAUDI_Q8_TILE", 2) == 0 ? 2u
+                                                                  : gemv_env_u32("GAUDI_Q8_TILE", 2);
+    const double   factor = tok > 1 ? (double) ((tok + tile - 1) / tile) : 1.0;
+    const double   issued = (double) wbytes * factor;
+    printf("[Q8 PERF] median %.1f us/run | K=%u N=%u TOK=%u tile=%u | plane %.1f MB -> %.1f GB/s"
+           " | issued %.1f MB (x%.0f) -> %.1f GB/s | %.1f GFLOPS\n",
+           med, k, n, tok, tile, (double) wbytes / 1e6, (double) wbytes / med / 1e3, issued / 1e6,
+           factor, issued / med / 1e3, 2.0 * (double) k * n * tok / med / 1e3);
     hlthunk_close(fd);
     return 0;
 }
