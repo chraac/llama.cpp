@@ -5607,7 +5607,12 @@ int rung_fattn_kv() {
     // expression here silently compares two different layouts (2026-10-31).
     const uint32_t head_stride = dk * kv;
     gaudi_launch_desc d = {};
-    d.kernel_name    = "ggml_flash_attn_ext_f32";
+    // h113: honour the dispatch's kernel-name seam, so this rung can price an
+    // alternate FA ELF (the shipped body stays the default when unset). The
+    // h109 record's shipped-vs-cephes rows were taken without this, so a
+    // recipe that names GGML_GAUDI_FA_KERNEL on this rung used to be an A/A.
+    const char * fa_name = getenv("GGML_GAUDI_FA_KERNEL");
+    d.kernel_name    = fa_name != nullptr && fa_name[0] != '\0' ? fa_name : "ggml_flash_attn_ext_f32";
     d.index_space[0] = nq * nt;   // flat (head, token) items, D8
     d.index_space[1] = nt;
     d.tensors[0]     = { q_va, { dk, nt, nq, 0, 0 }, 4, { 1, dk, (uint32_t) (dk * nt), 0, 0 } };
