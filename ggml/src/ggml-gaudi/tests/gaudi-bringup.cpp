@@ -9912,7 +9912,7 @@ int rung_fw_config_eng() {
     cc.hbm_base_va   = pool.device_va;
     cc.hbm_offset    = core * HBM_SLOT_BYTES;
     cc.qman_dccm     = QMAN_LOCAL_ADDRESS;  // co-located QMAN
-    cc.local         = true;
+    cc.local         = !env_flag("GAUDI_FW_NOLOCAL");
     uint64_t host_aperture = 0;
     if (!scal_init_host_aperture_for(fd, &host_aperture, &err)) {
         printf("[FWC FAIL] %s\n", err.c_str());
@@ -10824,6 +10824,17 @@ fw_bringup_init_result fw_bringup_init(int fd, fw_bringup_state & st) {
         targets[0] = { sched_arc, sched_qid, sched_arc, sched_arc >= 4, "selected" };
         n_targets  = 1;
     }
+    // GAUDI_FW_NOLOCAL=1 forces local=false everywhere. `local` is the one flag
+    // that selects QMAN_LOCAL_ADDRESS (gaudi-scal-init.cpp:1012) as the config
+    // program's c_local_address, and the card splits exactly along it: arcs 0-3
+    // (local=false) pass, arcs 4/5 and every engine core (local=true) die
+    // post-RUN with a PMMU write fault on 0xfca00000. If the local form is the
+    // fault, physical addressing makes them behave like the arcs that work.
+    if (env_flag("GAUDI_FW_NOLOCAL")) {
+        for (uint32_t i = 0; i < n_targets; i++) {
+            targets[i].local = false;
+        }
+    }
     const uint32_t sched_dcore = gaudi2_qid_dcore(targets[0].qid);
     const uint32_t eng_dcore   = eng_sm_dcore;
     printf("[FWB INFO] steps 0x%x: %u scheduler(s) (%s), engine core %u (qid %u, dcore %u)\n", steps,
@@ -11259,7 +11270,7 @@ fw_bringup_init_result fw_bringup_init(int fd, fw_bringup_state & st) {
         cc.hbm_base_va = pool.device_va;
         cc.hbm_offset  = eng->core * HBM_SLOT_BYTES;
         cc.qman_dccm   = scal_init_dccm_block(gaudi2_queue_to_arc_cpu(eng->qid));
-        cc.local       = true;
+        cc.local       = !env_flag("GAUDI_FW_NOLOCAL");
         cc.pci_region_va = host_aperture;  // our host aperture, not scal's
         cc.stages      = CFG_STAGE_ALL;
         const bringup_program prog = scal_init_build_config_program(cc);
