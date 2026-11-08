@@ -9767,13 +9767,39 @@ int rung_fw_config_eng() {
     // no-verify arm separates those without a second mechanism.
     const bool is_mme_core = (core == CPU_ID_MME_QMAN_ARC0 || core == CPU_ID_MME_QMAN_ARC1);
     const bool verify_dccm = !env_flag("GAUDI_M3B_NOVERIFY");
-    if (!scal_init_halt_cores(fd, cores, 1, &err) ||
-        !((is_mme_core && !env_flag("GAUDI_M3B_GENERIC_DCCM"))
-              ? scal_init_load_dccm_mme(fd, core, qid, eng, &err)
-              : scal_init_load_dccm(fd, core, eng, verify_dccm, &err))) {
+    // GAUDI_M3B_CFG_ONLY=1: submit the config program to an engine core the
+    // driver already runs, with no halt, no DCCM load and no host RUN.
+    // libSynapse.so does not reference hlthunk_engines_command at all (0 symbol
+    // hits; hlthunk_command_submission and hlthunk_debug are both there), so
+    // scal never starts an engine core the way this rung does - it only submits
+    // work. The FW images are loaded by the driver at boot from
+    // /opt/habanalabs/engines_fw, which is the same directory we reload them
+    // from. If that is right, the halt+reload+RUN sequence is what kills them.
+    const bool cfg_only = env_flag("GAUDI_M3B_CFG_ONLY");
+    if (!cfg_only &&
+        (!scal_init_halt_cores(fd, cores, 1, &err) ||
+         !((is_mme_core && !env_flag("GAUDI_M3B_GENERIC_DCCM"))
+               ? scal_init_load_dccm_mme(fd, core, qid, eng, &err)
+               : scal_init_load_dccm(fd, core, eng, verify_dccm, &err)))) {
         printf("[FWC FAIL] dccm: %s\n", err.c_str());
         hlthunk_close(fd);
         return 1;
+    }
+    if (cfg_only) {
+        printf("[FWC INFO] cfg-only: core %u left as the driver runs it (no halt, no DCCM load, no RUN)\n",
+               core);
+        // If the driver already runs these engines, the ARC register window is
+        // readable and eng_type/heartbeat are live. That is the whole claim:
+        // the FW images come from the same /opt/habanalabs/engines_fw the
+        // driver booted them from.
+        uint32_t regs[12] = {};
+        if (scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
+            printf("[FWC LIVE] core %u as-found: canary=0x%08x hb=%u eng_type=%u assert=0x%x "
+                   "exc=0x%x\n",
+                   core, regs[0], regs[1], regs[2], regs[4], regs[5]);
+        } else {
+            printf("[FWC LIVE] core %u DCCM not readable as-found: %s\n", core, err.c_str());
+        }
     }
     if (const char * dp = getenv("GAUDI_DUMP_DCCM"); dp != nullptr && dp[0] != '\0') {
         // diagnostics: dump the loaded DCCM so it can be diffed byte-for-byte
@@ -10020,7 +10046,19 @@ int rung_fw_config_eng() {
                            getenv("GAUDI_M3B_FORCE_RUN")[0] != '\0' &&
                            strcmp(getenv("GAUDI_M3B_FORCE_RUN"), "0") != 0;
     bool ran_cores = false;
-    if (rc == 0 && cc.stages != CFG_STAGE_ALL && !force_run) {
+    if (rc == 0 && cfg_only) {
+        printf("[FWC INFO] cfg-only: config program submitted, no host RUN\n");
+        // the boot has to happen somewhere; if the config CS is what starts the
+        // ARC, this read is non-zero where the as-found one was zero
+        uint32_t regs[12] = {};
+        if (scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
+            printf("[FWC LIVE2] core %u after config CS: canary=0x%08x hb=%u eng_type=%u "
+                   "assert=0x%x exc=0x%x\n",
+                   core, regs[0], regs[1], regs[2], regs[4], regs[5]);
+        } else {
+            printf("[FWC LIVE2] core %u DCCM unreadable after config CS: %s\n", core, err.c_str());
+        }
+    } else if (rc == 0 && cc.stages != CFG_STAGE_ALL && !force_run) {
         printf("[FWC INFO] partial stage 0x%x: core left halted\n", cc.stages);
     } else if (rc == 0) {
         if (!scal_init_run_cores(fd, cores, 1, &err)) {
