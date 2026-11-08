@@ -3141,14 +3141,18 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 const bool v_swap  = v->ne[1] == n_kv;
 
                 ggml::gaudi::gaudi_launch_desc d = {};
-                // h109 (K50 stage (a)): the FA body seam. Empty/unset = the
-                // shipped LUT-exp body; a name selects that ELF (the Cephes
-                // exp + decay-select body is
-                // "ggml_flash_attn_ext_f32_cephes"). Read once — this sits on
-                // the per-dispatch path.
+                // h109/h113: the FA body seam. The default is the stage-(b)
+                // 2-chain ELF (h113's card A/B at dev d75670174: 1B Q8_0
+                // -nkvo 0 tg16 87.69 -> 105.94 (+20.8 %) and reversed
+                // 87.72 -> 105.69 (+20.5 %); 1B Q5_K_M +18.7 %; pp32 flat to
+                // -2.4 % (arm-order bias); kv4096 dk64 107.8 -> 77.9 ns/row/head
+                // and dk128/256 faster, FLASH_ATTN_EXT 26/26, determinism 8/8).
+                // "ggml_flash_attn_ext_f32" selects the shipped LUT-exp body
+                // and "..._cephes" the stage-(a) body, both kept as A/B
+                // controls. Read once — this sits on the per-dispatch path.
                 static const char * fa_kernel_name = [] {
                     const char * v = getenv("GGML_GAUDI_FA_KERNEL");
-                    return (v != nullptr && v[0] != '\0') ? v : "ggml_flash_attn_ext_f32";
+                    return (v != nullptr && v[0] != '\0') ? v : "ggml_flash_attn_ext_f32_chains2";
                 }();
                 d.kernel_name    = fa_kernel_name;
                 // one work item per (q head, q token), flat (D8). The second
