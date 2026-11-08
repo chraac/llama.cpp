@@ -9661,6 +9661,47 @@ int rung_fw_config_eng() {
     }
 
     const std::string dir = g_fw_dir.empty() ? "/opt/habanalabs/engines_fw" : g_fw_dir;
+
+    // GAUDI_M3B_DCCM_WALK=1: write a walking pattern across the whole mapped DCCM
+    // window and read it back bank by bank. The generic loader verifies a full 32 KB
+    // on a TPC QMAN ARC but reads zero past byte 8264 on the MME QMAN ARC, so the
+    // question is whether 8 KB is a hard window boundary or the write stopped.
+    if (env_flag("GAUDI_M3B_DCCM_WALK")) {
+        const uint64_t blk = scal_init_dccm_block(core);
+        uint32_t       size = 0;
+        uint64_t       handle = 0;
+        if (hlthunk_get_hw_block(fd, blk, &size, &handle) == 0 && handle != 0) {
+            void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) handle);
+            if (p != MAP_FAILED) {
+                uint8_t * b = static_cast<uint8_t *>(p);
+                std::string werr;
+                scal_init_halt_cores(fd, &core, 1, &werr);  // don't let the FW scribble back
+                for (uint32_t off = 0; off + 4 <= size; off += 4) {
+                    const uint32_t v = 0xA5A50000u | (off & 0xFFFFu);
+                    memcpy(b + off, &v, 4);
+                }
+                uint32_t first_bad = ~0u;
+                for (uint32_t bank = 0; bank < size; bank += 0x1000u) {
+                    uint32_t ok = 0, n = 0;
+                    for (uint32_t off = bank; off < bank + 0x1000u && off + 4 <= size; off += 4) {
+                        uint32_t v = 0;
+                        memcpy(&v, b + off, 4);
+                        n++;
+                        if (v == (0xA5A50000u | (off & 0xFFFFu))) {
+                            ok++;
+                        } else if (first_bad == ~0u) {
+                            first_bad = off;
+                        }
+                    }
+                    printf("[FWC WALK] core %u bank 0x%04x: %u/%u match\n", core, bank, ok, n);
+                }
+                if (first_bad != ~0u) {
+                    printf("[FWC WALK] first mismatch at 0x%x\n", first_bad);
+                }
+                munmap(p, size);
+            }
+        }
+    }
     fw_image          eng;
     std::string       err;
     if (!scal_init_load_fw_image(dir + "/" + tgt->image, eng, &err)) {
@@ -9682,8 +9723,9 @@ int rung_fw_config_eng() {
     const bool is_mme_core = (core == CPU_ID_MME_QMAN_ARC0 || core == CPU_ID_MME_QMAN_ARC1);
     const bool verify_dccm = !env_flag("GAUDI_M3B_NOVERIFY");
     if (!scal_init_halt_cores(fd, cores, 1, &err) ||
-        !(is_mme_core ? scal_init_load_dccm_mme(fd, core, qid, eng, &err)
-                      : scal_init_load_dccm(fd, core, eng, verify_dccm, &err))) {
+        !((is_mme_core && !env_flag("GAUDI_M3B_GENERIC_DCCM"))
+              ? scal_init_load_dccm_mme(fd, core, qid, eng, &err)
+              : scal_init_load_dccm(fd, core, eng, verify_dccm, &err))) {
         printf("[FWC FAIL] dccm: %s\n", err.c_str());
         hlthunk_close(fd);
         return 1;
