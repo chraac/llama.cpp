@@ -181,6 +181,17 @@ builder & builder::lin_dma(symbol src, symbol dst, uint32_t size, barrier b) {
     return *this;
 }
 
+builder & builder::lin_dma_memset(uint64_t dst, uint32_t size, barrier b) {
+    packet_lin_dma pkt = {};
+    pkt.tsize    = size;
+    pkt.ctl      = make_ctl(PACKET_LIN_DMA, b);
+    pkt.memset   = 1;
+    pkt.src_addr = 0;
+    pkt.dst_addr = dst;
+    append(&pkt, sizeof(pkt));
+    return *this;
+}
+
 builder & builder::cp_dma(uint64_t src, uint32_t size, barrier b) {
     return cp_dma(src, size, b, /*upper_cp=*/false);
 }

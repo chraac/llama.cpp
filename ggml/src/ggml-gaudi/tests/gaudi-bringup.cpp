@@ -9829,6 +9829,40 @@ int rung_fw_config_eng() {
         hlthunk_close(fd);
         return 1;
     }
+    // scal's warmupHbmTlb (scal_init_gaudi2.cpp:414, default ON before
+    // loadFWImage): a device-side memset DMA so pages the host wrote through
+    // the BAR window carry committed/warm device-side TLB entries before an
+    // ARC fetches code from them. scal walks the whole HBM in 2 GB chunks on
+    // PDMA_1_0; the pool (12 MB) is the part our cores fetch from. Must run
+    // BEFORE the images are written - it zeros what it touches.
+    if (!env_flag("GAUDI_FW_NO_TLB_WARMUP")) {
+        const uint32_t warm_qid = gaudi2_pdma_qid(1);  // GAUDI2_QUEUE_ID_PDMA_1_0
+        if (!bringup_reset_qman(s, warm_qid, "FWC-WARM")) {
+            scal_init_release_hbm(fd, pool);
+            hlthunk_close(fd);
+            return 1;
+        }
+        hlthunk_session::cb_buffer wcb;
+        cb::builder               w;
+        w.lin_dma_memset(pool.device_va, HBM_POOL_SLOTS * HBM_SLOT_BYTES, cb::barrier::eng);
+        uint32_t    wstatus = 0xFFFF;
+        const bool  wok     = w.bytes().size() > 0 && s.alloc_cb(wcb, (uint32_t) w.bytes().size());
+        const uint64_t wseq = wok ? (memcpy(wcb.host, w.bytes().data(), w.bytes().size()),
+                                      s.submit(wcb, (uint32_t) w.bytes().size(), warm_qid)) : 0;
+        const bool wdone = wseq != 0 && s.wait(wseq, g_timeout_us, &wstatus);
+        if (wok) {
+            s.free_cb(wcb);
+        }
+        printf("[FWC %s] hbm tlb warmup: memset %u B at 0x%llx on qid %u %s (status %u)\n",
+               wdone ? "INFO" : "FAIL", HBM_POOL_SLOTS * HBM_SLOT_BYTES,
+               (unsigned long long) pool.device_va, warm_qid, wdone ? "completed" : "did NOT complete",
+               wstatus);
+        if (!wdone) {
+            scal_init_release_hbm(fd, pool);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
     if (!scal_init_write_hbm(fd, pool, core, eng, &err)) {
         printf("[FWC FAIL] hbm write: %s\n", err.c_str());
         scal_init_release_hbm(fd, pool);
@@ -10055,6 +10089,18 @@ int rung_fw_config_eng() {
     const bool force_run = getenv("GAUDI_M3B_FORCE_RUN") != nullptr &&
                            getenv("GAUDI_M3B_FORCE_RUN")[0] != '\0' &&
                            strcmp(getenv("GAUDI_M3B_FORCE_RUN"), "0") != 0;
+    // GAUDI_M3B_HOLD=<sec>: park with the fd open after the config program so
+    // host-side debugfs reads (addr/data32 on the AUX block) can verify the
+    // AUX writes landed - the posted msg_shorts are otherwise never verified,
+    // and the device resets once this process exits (measured).
+    if (rc == 0) {
+        if (const char * h = getenv("GAUDI_M3B_HOLD"); h != nullptr && h[0] != '\0') {
+            const int hold_s = (int) strtol(h, nullptr, 0);
+            printf("[FWC INFO] holding %d s for host-side AUX reads\n", hold_s);
+            fflush(stdout);
+            sleep(hold_s);
+        }
+    }
     bool ran_cores = false;
     if (rc == 0 && cfg_only) {
         printf("[FWC INFO] cfg-only: config program submitted, no host RUN\n");
@@ -10878,9 +10924,12 @@ fw_bringup_init_result fw_bringup_init(int fd, fw_bringup_state & st) {
     static const eng_target k_engines[] = {
         { CPU_ID_TPC_QMAN_ARC0, 20, "eng_tpc_cmpt.bin", true },
         { 41,                   0,  "eng_pdma_rx.bin",  false },
-        // Same dcore0-vs-rest pair as the M3b table: a plain dcore1 TPC and the
-        // dcore2 MME, the last of which is the actual target.
+        // Same dcore0-vs-rest pair as the M3b table: a plain dcore1 TPC and
+        // the dcore2 MME. NOTE (§11.26): bfe_mme_mask=0x3 stubs dcore2/3 MME
+        // on this part, so ARC1/qid 92 is a stub block - core 31/qid 16 is
+        // the card's only real MME and is kept reachable here for A/B.
         { 12,                   60, "eng_tpc_cmpt.bin", true },
+        { CPU_ID_MME_QMAN_ARC0, 16, "eng_mme_cmpt.bin", true },
         { CPU_ID_MME_QMAN_ARC1, 92, "eng_mme_cmpt.bin", true },
     };
     const eng_target * eng = nullptr;
@@ -10890,7 +10939,7 @@ fw_bringup_init_result fw_bringup_init(int fd, fw_bringup_state & st) {
         }
     }
     if (eng == nullptr) {
-        printf("[FWB FAIL] unsupported engine core %u (6, 41, 12, 32)\n", eng_core);
+        printf("[FWB FAIL] unsupported engine core %u (6, 41, 12, 31, 32)\n", eng_core);
         return { steps, 1, true };
     }
     // The engine-side SM environment goes on the SM the engine configs *name*

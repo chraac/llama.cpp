@@ -102,6 +102,10 @@ class builder {
     // ---- engine data movement / launch ----
     builder & lin_dma(uint64_t src, uint64_t dst, uint32_t size, barrier b = barrier::eng);
     builder & lin_dma(symbol src, symbol dst, uint32_t size, barrier b = barrier::eng);
+    // memset form of LIN_DMA (ctl memset bit, src 0): scal's warmupHbmTlb uses it
+    // to commit/warm device-side TLB entries for pages the host wrote through the
+    // BAR window (scal_init_gaudi2.cpp:414).
+    builder & lin_dma_memset(uint64_t dst, uint32_t size, barrier b = barrier::eng);
     // THE launch: TPC fetches the program at src_addr and runs it
     builder & cp_dma(uint64_t src, uint32_t size, barrier b = barrier::eng_msg);
     // upper_cp is bit 5 of the CpDma ctl (specs/gaudi2/gaudi2_packets.h:353);
