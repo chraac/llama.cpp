@@ -4341,21 +4341,47 @@ int rung_gemv_probe() {
 //                      N*64 floats, one accumulator vector per row)
 //   GGML_GAUDI_TPC_PARTS  launcher fan-out (default 6 = dcore0)
 
-// ⓜ pdma_bw — M1 precondition probe (h4-oracle-notes §10). The TPC→HBM read
-// path plateaus at ~500 GB/s (20 % of 2.45 TB/s) for every kernel shape and
-// TPC count, so tiling the weights through per-TPC SRAM (catalogue M1) only
-// pays if the DMA engines stream faster than the TPCs can read. This measures
-// exactly that: device→device LIN_DMA over a weight-sized payload, so both the
-// read and the write land in HBM.
+// ⓜ pdma_bw — M1/M2 precondition probe (h4-oracle-notes §10,
+// gaudi-dma-exploration.md). The TPC→HBM read path plateaus at ~500 GB/s
+// (20 % of 2.45 TB/s) for every kernel shape and TPC count, so tiling the
+// weights through per-TPC SRAM (catalogue M1/M2) only pays if the DMA engines
+// stream faster than the TPCs can read. This measures exactly that: LIN_DMA
+// over a weight-sized payload, one CS carrying the whole stream (one submit,
+// one wait), one warm copy paying first-touch page faults.
 //
-// One CS carries the whole stream (one submit, one wait), and one warm copy
-// pays first-touch page faults. Reported per run: payload / time, plus the
-// DRAM-traffic figure (a copy reads and writes, so 2× the payload).
+// Gaudi2 topology (driver gaudi2.c:1866, uapi enum, and the vendor hl-thunk
+// tests' own `gaudi2_pdma_get_max_ch_id` which returns 0 "Gaudi2's PDMA
+// supports streams rather than channels"): TWO PDMA QMANs, one per DMA core,
+// four streams each. UAPI qids 0-3 = PDMA_0_0..3 (QMAN ARC0) and 4-7 =
+// PDMA_1_0..3 (ARC1); qids >= 8 are the EDMA block, and a PDMA-format CB
+// submitted there faults the device. `pdma_user_owned_ch_mask` is a G3-only
+// property (the G2 driver never writes it) — printed for information, NEVER
+// used to clamp here.
 //
 //   GAUDI_PDMA_MB        payload MiB (default 235 ≈ a k=14336 weight matrix)
 //   GAUDI_PDMA_CHUNK_KB  LIN_DMA packet KiB (default 64 — the proven-safe size)
-//   GAUDI_PDMA_CHANNELS  DMA engines to spread the payload over (default 1;
-//                        clamped to hw.pdma_user_owned_ch_mask)
+//   GAUDI_PDMA_QIDS      comma list of PDMA qids 0-7 to spread the payload
+//                        over (default: the legacy stream path below).
+//                        qids >= 8 are refused: 8/12 are EDMA, not PDMA.
+//                        With GAUDI_PDMA_ENGINE=edma this knob instead selects
+//                        among the 8 EDMA qids (8/12/48/52/84/88/120/124).
+//   GAUDI_PDMA_ENGINES   N > 0 = one stream per PDMA QMAN (qids 0, 4, ...) —
+//                        the only genuine scaling axis in the hardware
+//   GAUDI_PDMA_STREAMS   N = the first N PDMA streams (qids 0..N-1): tests
+//                        whether streams inside one QMAN scale at all
+//   GAUDI_PDMA_CHANNELS  legacy alias for GAUDI_PDMA_STREAMS (default 1)
+//   GAUDI_PDMA_DST       dram (default) | sram: copy into the SRAM window
+//                        instead of a second DRAM buffer. This is the M2
+//                        transport number — a DRAM→SRAM copy has half the
+//                        D2D DRAM traffic and is the only direction a tiling
+//                        design would use. Requires MB <= sram_size - 0x1000;
+//                        first 4 KiB read back and compared.
+//   GAUDI_PDMA_CB        mapped (default) | dram: stage the CB into device
+//                        DRAM (via the PDMA host→device path) instead of the
+//                        host-mapped CB `alloc_cb` returns. This is the P5a
+//                        explanation test for h4's EDMA RAZWI (host-map window
+//                        0xfff0000100200e00). Each DRAM CB costs one 768 MiB
+//                        page (M3), so keep the stream count small.
 //   GAUDI_PDMA_ENGINE    pdma (default) | edma
 //                        WARNING: edma FAULTS THE DEVICE on this card. The
 //                        submission is accepted (seq != 0) but the engine never
@@ -4391,54 +4417,147 @@ int rung_pdma_bw() {
         return 1;
     }
 
+    // destination: a second DRAM buffer (the historical D2D number) or the
+    // SRAM window (the M2 transport number). SRAM is a flat device address,
+    // so the same LIN_DMA packets work; the rung is standalone, so nothing
+    // else owns it during this process.
+    const bool sram_dst = [] {
+        const char * v = getenv("GAUDI_PDMA_DST");
+        return v != nullptr && strcmp(v, "sram") == 0;
+    }();
+
     uint64_t src_va = 0, dst_va = 0;
     {
         const uint64_t sh = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
-        const uint64_t dh = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
         src_va = sh != 0 ? hlthunk_device_memory_map(fd, sh, 0) : 0;
-        dst_va = dh != 0 ? hlthunk_device_memory_map(fd, dh, 0) : 0;
+        if (sram_dst) {
+            const uint64_t off = 0x1000;  // launcher CB ring lives at +0x1000; rung is standalone
+            const uint64_t base = s.hw_ip().sram_base_address;
+            const uint64_t size = s.hw_ip().sram_size;
+            if (base == 0 || size <= off || bytes > size - off) {
+                printf("[PDMA FAIL] SRAM dst: %u MiB does not fit (sram_size 0x%llx @ 0x%llx); "
+                       "set GAUDI_PDMA_MB <= %llu\n", mb,
+                       (unsigned long long) size, (unsigned long long) base,
+                       base == 0 || size <= off ? 0ull : (unsigned long long) ((size - off) >> 20));
+                hlthunk_close(fd);
+                return 1;
+            }
+            dst_va = base + off;
+        } else {
+            const uint64_t dh = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
+            dst_va = dh != 0 ? hlthunk_device_memory_map(fd, dh, 0) : 0;
+        }
         if (src_va == 0 || dst_va == 0) {  // handles leak with the process (rung)
-            printf("[PDMA FAIL] DRAM alloc (%u MiB x2)\n", mb);
+            printf("[PDMA FAIL] %s alloc (%u MiB)\n", sram_dst ? "SRAM dst / DRAM src"
+                                                               : "DRAM x2", mb);
             hlthunk_close(fd);
             return 1;
         }
     }
 
-    // channels: one DMA engine per chunk of ONE CS, so the measured number is
-    // the aggregate a tiling design could actually reach (a single QMAN PDMA
-    // stream is ~62 GB/s — h4-notes §10). Clamped to the user-owned channel
-    // mask. GAUDI_PDMA_ENGINE=edma switches to the device↔device engine class
-    // (one per dcore, qids pinned in gaudi-qids.h) — the plan's §6.3 nominates
-    // EDMA for exactly this direction, and this card advertises 8 of them
-    // while pdma_user_owned_ch_mask is 0.
+    // qids: one DMA stream per chunk of ONE CS, so the measured number is the
+    // aggregate a tiling design could actually reach. On Gaudi2 the PDMA block
+    // is two QMANs x four streams (see the header); qid 0-3 share QMAN ARC0
+    // and one DMA core, qid 4-7 share ARC1 and the second core. Explicit qids
+    // are the escape hatch because pdma_user_owned_ch_mask (a G3-only field)
+    // is 0 on this part and would clamp every selection to one stream.
     const bool edma = [] {
         const char * v = getenv("GAUDI_PDMA_ENGINE");
         return v != nullptr && strcmp(v, "edma") == 0;
     }();
-    uint32_t              chans = gemv_env_u32("GAUDI_PDMA_CHANNELS", 1);
     std::vector<uint32_t> qids;
     if (edma) {
-        const uint32_t all[4] = { GAUDI2_QID_DCORE0_EDMA_0_0, GAUDI2_QID_DCORE1_EDMA_0_0,
-                                  GAUDI2_QID_DCORE2_EDMA_0_0, GAUDI2_QID_DCORE3_EDMA_0_0 };
-        for (uint32_t i = 0; i < 4 && qids.size() < chans; i++) {
-            qids.push_back(all[i]);
-        }
-        if (qids.empty()) {
-            qids.push_back(GAUDI2_QID_DCORE0_EDMA_0_0);
-        }
-    } else {
-        const uint64_t mask = s.hw_ip().pdma_user_owned_ch_mask;
-        for (uint32_t ch = 0; ch < 32 && qids.size() < chans; ch++) {
-            if ((mask & (1ull << ch)) != 0) {
-                qids.push_back(gaudi2_pdma_qid(ch));
+        // the vendor's 8 EDMA channels (gaudi2_get_ddma_qid): two instances
+        // per dcore, four streams each. Instance 1 starts 4 qids after
+        // instance 0 in every dcore block.
+        const uint32_t all[8] = {
+            GAUDI2_QID_DCORE0_EDMA_0_0, GAUDI2_QID_DCORE0_EDMA_0_0 + 4,
+            GAUDI2_QID_DCORE1_EDMA_0_0, GAUDI2_QID_DCORE1_EDMA_0_0 + 4,
+            GAUDI2_QID_DCORE2_EDMA_0_0, GAUDI2_QID_DCORE2_EDMA_0_0 + 4,
+            GAUDI2_QID_DCORE3_EDMA_0_0, GAUDI2_QID_DCORE3_EDMA_0_0 + 4,
+        };
+        if (const char * qid_env = getenv("GAUDI_PDMA_QIDS"); qid_env != nullptr && qid_env[0] != '\0') {
+            // explicit EDMA qids (diagnostic: one dcore at a time)
+            for (const std::string & tok : s11_split(qid_env, ',')) {
+                const unsigned long q = strtoul(tok.c_str(), nullptr, 0);
+                bool ok = false;
+                for (uint32_t c = 0; c < 8; c++) {
+                    ok = ok || (all[c] == q);
+                }
+                if (!ok) {
+                    printf("[PDMA FAIL] qid %lu is not one of the 8 EDMA channels "
+                           "(8/12/48/52/84/88/120/124)\n", q);
+                    hlthunk_close(fd);
+                    return 1;
+                }
+                qids.push_back((uint32_t) q);
+            }
+            if (qids.empty()) {
+                printf("[PDMA FAIL] GAUDI_PDMA_QIDS is empty\n");
+                hlthunk_close(fd);
+                return 1;
+            }
+        } else {
+            const uint32_t chans = gemv_env_u32("GAUDI_PDMA_CHANNELS", 1);
+            for (uint32_t i = 0; i < 8 && qids.size() < chans; i++) {
+                qids.push_back(all[i]);
+            }
+            if (qids.empty()) {
+                qids.push_back(all[0]);
             }
         }
+    } else if (const char * qid_env = getenv("GAUDI_PDMA_QIDS"); qid_env != nullptr && qid_env[0] != '\0') {
+        // NB: the compose stack forwards an unset knob as an EMPTY string, so
+        // getenv() alone is not "set" (an empty list would otherwise select
+        // nothing and fail every arm).
+        for (const std::string & tok : s11_split(qid_env, ',')) {
+            const unsigned long q = strtoul(tok.c_str(), nullptr, 0);
+            if (q >= GAUDI2_QID_DCORE0_EDMA_0_0) {
+                // 8.. are EDMA/MME/TPC blocks: a PDMA CB there faults the device
+                // (h4: `EDMA0_QM: CQ AXI HBW error` + RAZWI + reset). Refuse.
+                printf("[PDMA FAIL] qid %lu is not a PDMA stream (PDMA qids are 0-7; "
+                       "8+ are the EDMA block -- use GAUDI_PDMA_ENGINE=edma for that "
+                       "probe, on purpose)\n", q);
+                hlthunk_close(fd);
+                return 1;
+            }
+            qids.push_back((uint32_t) q);
+        }
         if (qids.empty()) {
-            qids.push_back(s.copy_qid());  // mask empty on the CI stub
+            printf("[PDMA FAIL] GAUDI_PDMA_QIDS is empty\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+    } else if (uint32_t engines = gemv_env_u32("GAUDI_PDMA_ENGINES", 0)) {
+        // one stream per QMAN: the only axis on which the hardware can scale
+        for (uint32_t e = 0; e < engines && e < 2; e++) {
+            qids.push_back(gaudi2_pdma_qid(e));
+        }
+    } else {
+        // streams inside one QMAN (0..N-1). N=1 is the historical single-stream
+        // arm and the default, so the default CB layout is unchanged.
+        uint32_t chans = gemv_env_u32("GAUDI_PDMA_STREAMS",
+                                      gemv_env_u32("GAUDI_PDMA_CHANNELS", 1));
+        if (chans > GAUDI2_PQ_PER_QMAN * 2) {
+            chans = GAUDI2_PQ_PER_QMAN * 2;  // 8 streams = both QMANs
+        }
+        for (uint32_t ch = 0; ch < chans; ch++) {
+            qids.push_back(gaudi2_pdma_qid(ch / GAUDI2_PQ_PER_QMAN, ch % GAUDI2_PQ_PER_QMAN));
         }
     }
-    chans = (uint32_t) qids.size();
+    const uint32_t chans = (uint32_t) qids.size();
     const uint64_t slice = ((bytes / chans) / chunk) * chunk;  // whole packets per engine
+
+    // CB residency. `alloc_cb` maps host memory into the device MMU, which the
+    // PDMA engine (host-facing) fetches fine — but that is the leading
+    // explanation for h4's EDMA RAZWI at 0xfff0000100200e00, the host-map
+    // window: a device-side engine cannot fetch a host CB. GAUDI_PDMA_CB=dram
+    // stages every CB into device DRAM with the PDMA host->device copy first,
+    // which is the vendor's own step (dma_perf.c, indirect_perf_test).
+    const bool cb_in_dram = [] {
+        const char * v = getenv("GAUDI_PDMA_CB");
+        return v != nullptr && strcmp(v, "dram") == 0;
+    }();
 
     std::vector<hlthunk_session::cb_buffer> cbs(chans);
     std::vector<hlthunk_session::cb_at>     chunks;
@@ -4452,20 +4571,46 @@ int rung_pdma_bw() {
             b.lin_dma(src_va + off, dst_va + off, n, cb::barrier::none);
         }
         b.align_to(64);
-        if (!s.alloc_cb(cbs[i], b.bytes().size())) {
-            printf("[PDMA FAIL] CB alloc (engine %u)\n", i);
-            hlthunk_close(fd);
-            return 1;
+        const uint32_t cb_bytes = (uint32_t) b.bytes().size();
+        uint64_t       chunk_va = 0;
+        if (cb_in_dram) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, cb_bytes, 0, true, false);
+            chunk_va = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (chunk_va == 0 || !s.copy_h2d(chunk_va, b.bytes().data(), cb_bytes)) {
+                printf("[PDMA FAIL] DRAM CB staging (stream %u, %u bytes)\n", i, cb_bytes);
+                hlthunk_close(fd);
+                return 1;
+            }
+        } else {
+            if (!s.alloc_cb(cbs[i], cb_bytes)) {
+                printf("[PDMA FAIL] CB alloc (stream %u)\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+            memcpy(cbs[i].host, b.bytes().data(), cb_bytes);
+            chunk_va = cbs[i].device_va;
         }
-        memcpy(cbs[i].host, b.bytes().data(), b.bytes().size());
-        chunks.push_back({ cbs[i].device_va, (uint32_t) b.bytes().size(), qids[i] });
+        chunks.push_back({ chunk_va, cb_bytes, qids[i] });
     }
-    printf("[PDMA] %u MiB per copy, %u KiB packets, %u engine(s) (qids", mb, chunk_kb, chans);
+    printf("[PDMA] %u MiB per copy, %u KiB packets, %u stream(s) (qids", mb, chunk_kb, chans);
     for (uint32_t i = 0; i < chans; i++) {
         printf(" %u", qids[i]);
     }
-    printf("), %u runs; user-owned ch mask 0x%llx, edma mask 0x%x\n", runs,
+    printf("), dst=%s, cb=%s, %u runs; user-owned ch mask 0x%llx (G3-only field, informational), "
+           "edma mask 0x%x\n", sram_dst ? "sram" : "dram", cb_in_dram ? "dram" : "mapped", runs,
            (unsigned long long) s.hw_ip().pdma_user_owned_ch_mask, s.hw_ip().edma_enabled_mask);
+
+    if (sram_dst) {
+        // Sentinel so the post-run readback cannot "match" merely because
+        // fresh DRAM and untouched SRAM both read as zero.
+        std::vector<uint8_t> pat(4096);
+        for (size_t i = 0; i < pat.size(); i++) {
+            pat[i] = (uint8_t) (i * 7 + 3);
+        }
+        if (!s.copy_h2d(src_va, pat.data(), pat.size())) {
+            printf("[PDMA] SRAM verify: sentinel upload FAILED (numbers still valid)\n");
+        }
+    }
 
     std::vector<double> us;
     us.reserve(runs);
@@ -4487,13 +4632,27 @@ int rung_pdma_bw() {
         if (i > 0) {
             us.push_back(t);
         }
+        // A copy reads the source and writes the destination: 2x payload of
+        // DRAM traffic for DRAM->DRAM, but only 1x for DRAM->SRAM (the SRAM
+        // write does not touch HBM).
+        const double dram = (sram_dst ? 1.0 : 2.0) * (double) bytes / t / 1e3;
         printf("[PDMA] run %u%s: %.1f us -> %.1f GB/s payload (%.1f GB/s DRAM traffic)\n", i,
-               i == 0 ? " (warm)" : "", t, (double) bytes / t / 1e3, 2.0 * (double) bytes / t / 1e3);
+               i == 0 ? " (warm)" : "", t, (double) bytes / t / 1e3, dram);
     }
     std::sort(us.begin(), us.end());
     const double med = us[us.size() / 2];
+    const double med_dram = (sram_dst ? 1.0 : 2.0) * (double) bytes / med / 1e3;
     printf("[PDMA RESULT] median %.1f us | %.1f GB/s payload | %.1f GB/s DRAM\n", med,
-           (double) bytes / med / 1e3, 2.0 * (double) bytes / med / 1e3);
+           (double) bytes / med / 1e3, med_dram);
+
+    if (sram_dst) {
+        std::vector<uint8_t> a(4096), b(4096);
+        const bool ok = s.copy_d2h(a.data(), src_va, a.size()) &&
+                        s.copy_d2h(b.data(), dst_va, b.size());
+        printf("[PDMA] SRAM write verify: readback %s, first 4 KiB %s\n",
+               ok ? "ok" : "FAILED",
+               ok ? (memcmp(a.data(), b.data(), a.size()) == 0 ? "match" : "MISMATCH") : "n/a");
+    }
 
     for (auto & cb : cbs) {
         s.free_cb(cb);
