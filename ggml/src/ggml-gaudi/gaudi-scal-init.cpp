@@ -532,6 +532,10 @@ bool submit_qman_program(hlthunk_session & s, const std::vector<uint8_t> & bytes
         cb::builder w;
         w.cp_dma(cb.device_va + 128, (uint32_t) bytes.size(), cb::barrier::none);
         if (fence_after) {
+            // a bare fence can never retire: PACKET_FENCE waits on CP_FENCE0_CNT and
+            // only PACKET_WAIT increments it (the pairing gaudi-cb.h documents). Without
+            // the wait this CB stalls forever and the load is reported as failed.
+            w.wait(0, 1, 0, cb::barrier::none);
             w.fence(0, 1, 1, cb::barrier::none);
         }
         memcpy(cb.host, w.bytes().data(), w.bytes().size());

@@ -9605,6 +9605,21 @@ int rung_fw_config_eng() {
     }
     setenv("GAUDI_SUBMIT", "legacy", 1);
 
+    // GAUDI_M3B_DCCM_PROBE=1: the DCCM lookup itself. Core 31 (the MME QMAN
+    // ARC) fails hlthunk_get_hw_block in the real path while the driver does
+    // whitelist it, so compare it against cores that work.
+    if (env_flag("GAUDI_M3B_DCCM_PROBE")) {
+        static const uint32_t probe_cores[] = { 6, 31, 32, 4, 5, 41 };  // 6 = dcore0/TPC0 (works)
+        for (uint32_t c : probe_cores) {
+            const uint64_t blk = scal_init_dccm_block(c);
+            uint32_t       size   = 0;
+            uint64_t       handle = 0;
+            const int      rc     = hlthunk_get_hw_block(fd, blk, &size, &handle);
+            printf("[FWC DCCM] core %2u block 0x%llx rc=%d size=0x%x handle=0x%llx\n", c,
+                   (unsigned long long) blk, rc, size, (unsigned long long) handle);
+        }
+    }
+
     // M3b targets: each core's own qman and its own FW image
     // (scal_data_gaudi2.h + configs/gaudi2/default.json). GAUDI_M3B_CORE picks
     // one; 41 is the non-compute control (no TPC NOP kernel involved).
@@ -9667,7 +9682,8 @@ int rung_fw_config_eng() {
     const bool is_mme_core = (core == CPU_ID_MME_QMAN_ARC0 || core == CPU_ID_MME_QMAN_ARC1);
     const bool verify_dccm = !env_flag("GAUDI_M3B_NOVERIFY");
     if (!scal_init_halt_cores(fd, cores, 1, &err) ||
-        !scal_init_load_dccm(fd, core, eng, verify_dccm, &err)) {
+        !(is_mme_core ? scal_init_load_dccm_mme(fd, core, qid, eng, &err)
+                      : scal_init_load_dccm(fd, core, eng, verify_dccm, &err))) {
         printf("[FWC FAIL] dccm: %s\n", err.c_str());
         hlthunk_close(fd);
         return 1;
@@ -9962,6 +9978,9 @@ int rung_fw_config_eng() {
     bool pre_init = false;
     if (rc == 0 && ran_cores) {
         // phase 1 — pre-init: the FW sets eng_type (1 = TPC) before any handshake
+        // the MME core's DCCM cannot be read back on this driver, so the poll is
+        // skippable - without it rc stays 1 and the fence probe never runs.
+        if (!env_flag("GAUDI_M3B_SKIP_DCCM_POLL")) {
         for (unsigned i = 0; rc == 0 && i < 400; i++) {  // 2 s
             usleep(5 * 1000);
             if (!scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
@@ -9980,7 +9999,8 @@ int rung_fw_config_eng() {
                 break;
             }
         }
-        if (rc == 0 && !pre_init) {
+        }
+        if (rc == 0 && !pre_init && !env_flag("GAUDI_M3B_SKIP_DCCM_POLL")) {
             printf("[FWC FAIL] FW never reached pre-init (eng_type still 0 after 2 s)\n");
             rc = 1;
         }
