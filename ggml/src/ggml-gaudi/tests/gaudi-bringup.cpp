@@ -94,12 +94,14 @@ namespace {
 uint64_t g_timeout_us = 5ull * 1000 * 1000;
 uint32_t g_qid_override = 0;
 bool     g_dump         = false;
+int      g_fd_override = 0;  // set by a rung that already holds the device (fw_config_eng chain)
 std::string g_fw_dir;  // --fw-dir (default /opt/habanalabs/engines_fw)
 
 // The env helpers are defined far below (they serve every rung), but rungs
 // declared above them use them too; rung_sob_fence0 carried a local forward
 // declaration for that reason and rung_arc_queue had none, which broke the
 // build when it gained GAUDI_ARCQ_NOPUSH. One declaration here serves all.
+int rung_mme_hello_mul();  // defined below; chained from fw_config_eng to test the MME completion FW in the process that loaded it
 uint32_t env_u32(const char * name, uint32_t dflt);
 bool     env_flag(const char * name);
 bool     env_flag_default_on(const char * name);
@@ -9614,6 +9616,11 @@ int rung_fw_config_eng() {
     static const m3b_target k_targets[] = {
         { CPU_ID_TPC_QMAN_ARC0, 20, "eng_tpc_cmpt.bin" },  // DCORE0_TPC0, compute
         { 41,                   0,  "eng_pdma_rx.bin"  },   // DCORE0_PDMA0, non-compute
+        // DCORE0_MME_0: the MME's own completion firmware (scal configs
+        // gaudi2/default.json: "mme" -> eng_mme_cmpt on DCORE0_MME_0/DCORE2_MME_0).
+        // No rung has ever loaded it, which is the shape of the qm_idle result:
+        // nullDesc retires, real engine work leaves qm_idle low forever.
+        { CPU_ID_MME_QMAN_ARC0, 16, "eng_mme_cmpt.bin" },   // DCORE0_MME_0
     };
     uint32_t want = CPU_ID_TPC_QMAN_ARC0;
     if (const char * cv = getenv("GAUDI_M3B_CORE"); cv != nullptr && cv[0] != '\0') {
@@ -9627,7 +9634,7 @@ int rung_fw_config_eng() {
         }
     }
     if (tgt == nullptr) {
-        printf("[FWC FAIL] unsupported core %u (targets: 6, 41)\n", want);
+        printf("[FWC FAIL] unsupported core %u (targets: 6, 41, 31)\n", want);
         hlthunk_close(fd);
         return 1;
     }
@@ -9649,8 +9656,18 @@ int rung_fw_config_eng() {
 
     // halt + DCCM image + HBM slot + config struct in the pool
     const uint32_t cores[1] = { core };
+    // The MME QMAN ARCs expose DCCM as two 32 KB halves behind a window
+    // select; the generic loader writes through the first half only and its
+    // readback fails just past 8 KB on core 31 (measured). Use the MME loader,
+    // which drives MME_ARC_UPPER_DCCM_EN the way scal's LoadFWDccm does.
+    // GAUDI_M3B_NOVERIFY=1 loads without the readback: on the MME QMAN ARC the
+    // generic write path verifies through the first 8 KB and then reads zero,
+    // which is either a write failure or only a read/window artifact - the
+    // no-verify arm separates those without a second mechanism.
+    const bool is_mme_core = (core == CPU_ID_MME_QMAN_ARC0 || core == CPU_ID_MME_QMAN_ARC1);
+    const bool verify_dccm = !env_flag("GAUDI_M3B_NOVERIFY");
     if (!scal_init_halt_cores(fd, cores, 1, &err) ||
-        !scal_init_load_dccm(fd, core, eng, true, &err)) {
+        !scal_init_load_dccm(fd, core, eng, verify_dccm, &err)) {
         printf("[FWC FAIL] dccm: %s\n", err.c_str());
         hlthunk_close(fd);
         return 1;
@@ -9754,7 +9771,10 @@ int rung_fw_config_eng() {
     // of the *same dcore* (its configureCQs programs run on dcore1 qids for
     // dcore1's SM), so this rides qid 20 rather than the target's own qid —
     // from qid 0 (PDMA, a global QMAN) the same program never retired.
-    {
+    //
+    // GAUDI_M3B_SKIP_CQ=1 skips it: on the MME QMAN target this program does not
+    // complete (measured, status 65535) and it otherwise gates the RUN.
+    if (!env_flag("GAUDI_M3B_SKIP_CQ")) {
         // Which SM global block and which QMAN submits it are both knobs: the
         // capture only ever shows scal writing dcore1-3's SM globals, and always
         // from a QMAN of the same dcore, so the two axes have to be separated.
@@ -9888,6 +9908,14 @@ int rung_fw_config_eng() {
         } else {
             printf("[FWC INFO] core %u out of halt\n", core);
             ran_cores = true;
+            // The completion FW only matters while it runs, so test it in THIS
+            // process: chain straight into the multiply instead of tearing the
+            // bring-up down first.
+            if (ran_cores && env_flag("GAUDI_M3B_MME_MUL")) {
+                printf("[FWC INFO] chaining the MME multiply on core %u (completion FW running)\n", core);
+                g_fd_override = fd;  // same process, same context: the multiply must not reopen
+                return rung_mme_hello_mul();
+            }
         }
     }
 
@@ -11602,7 +11630,7 @@ int rung_mme_hello_mul() {
 
     printf("[MME MARK] start\n");
     setenv("GAUDI_SUBMIT", "legacy", 1);
-    const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
+    const int fd = g_fd_override != 0 ? g_fd_override : hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
     hlthunk_session s;
     if (fd < 0 || !s.attach(fd)) {
         printf("[MME FAIL] no session (fd %d)\n", fd);
