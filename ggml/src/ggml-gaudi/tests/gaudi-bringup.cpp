@@ -10067,6 +10067,26 @@ int rung_fw_config_eng() {
         } else {
             printf("[FWC INFO] core %u out of halt\n", core);
             ran_cores = true;
+            // scal's runCores does CORE_RUN and then, on each core's own QMAN,
+            // submits a bare Fence(0,1,1) (scal_rt.cpp:528-545,
+            // addFencePacket). The packet waits for the ARC to raise the
+            // counter, so it doubles as the boot handshake. We never did this
+            // half. GAUDI_M3B_NO_RUN_FENCE=1 keeps it off as the control.
+            if (!env_flag("GAUDI_M3B_NO_RUN_FENCE")) {
+                hlthunk_session::cb_buffer fcb;
+                cb::builder               fw;
+                fw.fence(0, 1, 1, cb::barrier::none);
+                if (s.alloc_cb(fcb, (uint32_t) fw.bytes().size())) {
+                    memcpy(fcb.host, fw.bytes().data(), fw.bytes().size());
+                    const uint64_t fseq   = s.submit(fcb, (uint32_t) fw.bytes().size(), qid);
+                    uint32_t       fstat  = 0xFFFF;
+                    const bool     fok    = fseq != 0 && s.wait(fseq, g_timeout_us, &fstat);
+                    printf("[FWC %s] post-RUN fence(0,1,1) on qid %u %s (status %u)\n",
+                           fok ? "INFO" : "FAIL", qid, fok ? "retired (ARC raised fence0)" : "did NOT retire",
+                           fstat);
+                    s.free_cb(fcb);
+                }
+            }
             // The completion FW only matters while it runs, so test it in THIS
             // process: chain straight into the multiply instead of tearing the
             // bring-up down first.
