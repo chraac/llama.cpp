@@ -113,6 +113,31 @@
 #define FA_CEPHES 0
 #endif
 
+// K50 stage (b), h113: two interleaved softmax chains per decode work item, on
+// the Cephes-exp base. Its own ELF (-DFA_CEPHES=1 -DFA_CHAIN2=1) so the shipped
+// and stage-(a) bodies stay the A/B controls by name (GGML_GAUDI_FA_KERNEL).
+//
+// The 2-chain body is the EXISTING prefill tile body (FA_BODY_NV1_T2), selected
+// at decode too. A dedicated per-chain-maximum Cephes body was written first
+// and spent the register file: 41 VRF and a 768 B VLM spill, both with the
+// chains sharing one V vector and with them finished one at a time (the two
+// live decay/select triples are the pressure). The tile's form is the plan's
+// pre-registered fallback — ONE running max shared by the chains, and the
+// clamped fast exp instead of the per-chain decay select — and it fits in the
+// cephes ELF's 36 VRF with VLM 0. Sharing the max makes alpha common, so the
+// decay select (which is per-chain by construction) cannot be used; the tile's
+// exactness argument for the clamp and its 1e-20 all-masked threshold carry
+// over unchanged, and the sim proves the all-masked case.
+//
+// What it buys at decode: the tile body's schedule is 232 words for TWO chains
+// (116/chain) against the single cephes body's 195 for one, and its empty
+// fraction is 32 % against that body's 60 %. That is the stage-(b) mechanism —
+// fill the issue slots — even though the per-row slot bound is 146 (73/chain)
+// against the single body's 69.
+#ifndef FA_CHAIN2
+#define FA_CHAIN2 0
+#endif
+
 #if FA_CEPHES
 #define FA_ALPHA_P(s, M, Mn)                                                  \
             const float64 decay = v_exp_cephes_f32(                          \
@@ -434,7 +459,13 @@ void main(tensor q, tensor k, tensor v, tensor mask, tensor scale_t, tensor out,
     // one-item-per-(head, token) — the dispatcher, the glue index space and the
     // `fattn_kv` rung are untouched by the tile, and a skipped item costs an
     // integer divide against a tile's ~NKV x 300 cycles.
+#if FA_CHAIN2
+    // Stage (b): the tile body is selected on `gqa` alone at decode too (n_tok
+    // == 1). At n_tok > 1 the same body is the prefill tile.
+    const bool tile2 = (gqa & 1) == 0;
+#else
     const bool tile2 = NT > 1 && (gqa & 1) == 0;
+#endif
 
     if (hd == 64)
     {

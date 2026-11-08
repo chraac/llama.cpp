@@ -165,7 +165,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // one-byte q5_K code plane (no unpack). Own ELF so the two-launch path and
     // the Q4_K pair's ELF stay the A/B controls.
     GGML_GAUDI2_KERNEL_GEMV_Q5_K_GU = 58,
-    GGML_GAUDI2_KERNEL_COUNT    = 59,
+    // h113/K50 stage (b): the Cephes base with the 2-chain tile body selected
+    // at decode (even gqa). Own ELF so the shipped and stage-(a) bodies stay
+    // the card A/B controls by name.
+    GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2 = 59,
+    GGML_GAUDI2_KERNEL_COUNT    = 60,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

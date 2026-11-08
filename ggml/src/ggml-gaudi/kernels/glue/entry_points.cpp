@@ -86,6 +86,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___flash_attn_ext_f32_cephes_gaudi2_o_start, _binary___flash_attn_ext_f32_cephes_gaudi2_o_end},
     // h112: the affine Q5_K gate/up pair (same 11 operands, one-byte w_q)
     {_binary___gemv_q5_k_lanes_gu_gaudi2_o_start, _binary___gemv_q5_k_lanes_gu_gaudi2_o_end},
+    // h113/K50(b): the Cephes base with the 2-chain tile body at decode
+    {_binary___flash_attn_ext_f32_chains2_gaudi2_o_start, _binary___flash_attn_ext_f32_chains2_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -148,6 +150,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q4_k_lanes_gu",
     "ggml_flash_attn_ext_f32_cephes",
     "ggml_gemv_q5_k_lanes_gu",
+    "ggml_flash_attn_ext_f32_chains2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -2121,6 +2124,11 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // fall-through lesson).
                     return ggml::gaudi::glue::instantiate_flash_attn_ext_f32(
                         in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2:
+                    // h113: same operands/index space; the tile body is
+                    // selected at decode inside the kernel. Pass its own id.
+                    return ggml::gaudi::glue::instantiate_flash_attn_ext_f32(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_X2_PROBE:
                     return ggml::gaudi::glue::instantiate_x2_probe(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_Q8_SPLITK:

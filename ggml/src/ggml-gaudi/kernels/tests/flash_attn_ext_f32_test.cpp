@@ -18,6 +18,7 @@
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
@@ -252,4 +253,57 @@ TEST(FattnF32Cephes, Prefill256) {
 
 TEST(FattnF32Cephes, PrefillAllMasked) {
     run_fa_case({ 64, 2, 2, 8, 4, 1.0f, 8, false }, GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES);
+}
+
+// ---- h113 / K50 stage (b): the 2-chain tile body at decode ------------------
+//
+// The dk64 decode cases with an even gqa run the TILE body (two q heads of one
+// KV group per work item, shared max, clamped fast exp, S > 1e-20 store guard);
+// an odd gqa must fall back to the single-chain Cephes body inside the same
+// ELF. dk128/256 and prefill use the bodies they always did. Every case is
+// checked against the same double reference, so a body swap cannot pass.
+TEST(FattnF32Chains2, GqaCausal) {
+    run_fa_case(decode(64, 8, 4, 48, 0.125f, 16), GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
+}
+
+TEST(FattnF32Chains2, GqaFull) {
+    run_fa_case(decode(64, 8, 4, 128, 0.125f, 0), GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
+}
+
+// 27B-style gqa 6 (also even): the 2-chain body
+TEST(FattnF32Chains2, Gqa6) {
+    run_fa_case(decode(64, 4, 6, 50, 0.125f, 3), GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
+}
+
+// 3B-style gqa 3: the tile is not selectable and must fall back to the
+// single-chain body in the same ELF
+TEST(FattnF32Chains2, Gqa3Fallback) {
+    run_fa_case(decode(64, 4, 3, 50, 0.125f, 0), GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
+}
+
+// 144 q heads over 24 KV heads (gqa 6) at one token: the main e2e shape
+TEST(FattnF32Chains2, Gqa6Wide) {
+    run_fa_case(decode(64, 4, 6, 33, 0.088f, 5), GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
+}
+
+// every row masked: the tile's S > 1e-20 guard must still write 0
+TEST(FattnF32Chains2, AllMasked) {
+    run_fa_case(decode(64, 2, 4, 8, 1.0f, 8), GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
+}
+
+TEST(FattnF32Chains2, Gqa128) {
+    run_fa_case(decode(128, 4, 4, 96, 0.088f, 16), GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
+}
+
+TEST(FattnF32Chains2, Gqa256) {
+    run_fa_case(decode(256, 4, 6, 70, 0.0625f, 5), GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
+}
+
+// prefill: the same tile body, and the A/A control that it still computes
+TEST(FattnF32Chains2, PrefillGqa) {
+    run_fa_case({ 64, 8, 4, 48, 16, 0.125f, 0, true }, GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
+}
+
+TEST(FattnF32Chains2, PrefillAllMasked) {
+    run_fa_case({ 64, 2, 2, 8, 4, 1.0f, 8, false }, GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2);
 }
