@@ -683,16 +683,26 @@ bool scal_init_load_dccm_scal(int fd, uint32_t core_id, uint32_t qid, const fw_i
     w.wreg32(qman_msg_base3_hi(base3_idx), (uint32_t) (base3 >> 32), cb::barrier::none);
     w.wait(32, 1, 0, cb::barrier::none);
     w.fence(0, 1, 1, cb::barrier::none);
-    w.cp_dma(cb.device_va + kCopyOff, (uint32_t) copy0.size(), cb::barrier::none, /*upper_cp=*/true);
+    // GAUDI_SCAL_DCCM_STRUCT=1 stops here: fence reset + base3 + Wait/Fence only,
+    // no CpDma and no trailing Fence. It separates the two readings of the stall
+    // - if this retires, the fence pair on the upper CP is sound and the CpDma
+    // path is at fault; if it stalls, the pair itself is.
+    const bool struct_only = [] {
+        const char * v = getenv("GAUDI_SCAL_DCCM_STRUCT");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    if (!struct_only) {
+    w.cp_dma(cb.device_va + kCopyOff, (uint32_t) copy0.size(), cb::barrier::none, /*upper_cp=*/false);
     w.fence(0, 1, 1, cb::barrier::msg);  // scal: Fence(0,1,1,mb=true)
     if (n_halves == 2) {
         w.msg_long(aux + qman_arc_aux::MME_ARC_UPPER_DCCM_EN, 1, cb::barrier::none);
         w.wait(32, 1, 0, cb::barrier::none);
         w.fence(0, 1, 1, cb::barrier::none);
         w.cp_dma(cb.device_va + kCopyOff + copy0.size(), (uint32_t) copy1.size(), cb::barrier::none,
-                 /*upper_cp=*/true);
+                 /*upper_cp=*/false);
         w.fence(0, 1, 1, cb::barrier::msg);
         w.msg_long(aux + qman_arc_aux::MME_ARC_UPPER_DCCM_EN, 0, cb::barrier::none);
+    }
     }
     const uint32_t outer = (uint32_t) w.bytes().size();
     if (outer + 64 > kCopyOff) {
