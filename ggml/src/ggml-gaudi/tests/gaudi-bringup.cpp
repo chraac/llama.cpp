@@ -11322,7 +11322,10 @@ fw_bringup_init_result fw_bringup_init(int fd, fw_bringup_state & st) {
         }
         const uint32_t cores[1] = { eng->core };
         if (rc == 0 && (!scal_init_halt_cores(fd, cores, 1, &err) ||
-                        !scal_init_load_dccm(fd, eng->core, eng_img, true, &err) ||
+                        !(env_flag("GAUDI_M3B_SCAL_DCCM")
+                              ? scal_init_load_dccm_scal(fd, eng->core, eng->qid, eng_img,
+                                                          /*upper_cp=*/true, &err)
+                              : scal_init_load_dccm(fd, eng->core, eng_img, true, &err)) ||
                         !scal_init_write_hbm(fd, pool, eng->core, eng_img, &err))) {
             printf("[FWB-ENG FAIL] image load: %s\n", err.c_str());
             rc = 1;
