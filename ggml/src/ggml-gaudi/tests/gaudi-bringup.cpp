@@ -9692,21 +9692,11 @@ int rung_fw_config_eng() {
     const uint32_t qid  = tgt->qid;
     const uint32_t core = tgt->core;
 
-    // GAUDI_M3B_AUX_PROBE=1: can we map the core's AUX block? RUN_HALT_ACK
-    // lives at AUX+0x104 (gaudi2_regs.h:266) and is the one register that says
-    // whether the ARC ever acknowledged CORE_RUN - hlthunk_engines_command
-    // returning 0 does not prove it (gaudi2.c:5306 only clears the request on
-    // timeout). The AUX sits 0x8000 above the DCCM, outside the 32 KB DCCM
-    // block, so it needs its own map.
-    if (env_flag("GAUDI_M3B_AUX_PROBE")) {
-        const uint64_t aux = scal_init_dccm_block(core) + 0x8000;
-        uint32_t asz = 0, dsz = 0;
-        uint64_t ah = 0, dh = 0;
-        const int arc0 = hlthunk_get_hw_block(fd, scal_init_dccm_block(core), &dsz, &dh);
-        const int arc1 = hlthunk_get_hw_block(fd, aux, &asz, &ah);
-        printf("[FWC AUX] core %u dccm dsz=0x%x rc=%d | aux 0x%llx rc=%d size=0x%x handle=0x%llx\n",
-               core, dsz, arc0, (unsigned long long) aux, arc1, asz, (unsigned long long) ah);
-    }
+    // The core AUX block is NOT probeable: hlthunk_get_hw_block on
+    // 0x1000007ffc208000 returns -22 AND faults the device
+    // ('Invalid block address' + PCIE_ADDR_DEC_ERR + reset, 2026-11-08).
+    // Do not add an AUX probe here. RUN_HALT_ACK (AUX+0x104) is only
+    // reachable through HL_DEBUG_OP_READBLOCK.
     if (!bringup_reset_qman(s, qid, "FWC")) {
         hlthunk_close(fd);
         return 1;
