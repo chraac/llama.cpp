@@ -4,8 +4,8 @@
 // ffn_up and ffn_gate the same activation, and they are two launches on the
 // same work-item axis (two descriptor builds, two cross-queue fan-outs, two
 // dependency edges per layer). One launch over 2 * nrb work items removes one
-// of each. Q4_K is the only affine type with a decode GEMV, so it is the last
-// open D4 case (Q5_K has no pair kernel yet).
+// of each. Q4_K was the first affine type with a decode GEMV pair; Q5_K's is
+// gemv_q5_k_lanes_gu_gaudi2.c (h112) and differs only in the unpack.
 //
 // Operand order (the launcher's descriptor is positional; 11 operands <= the
 // GAUDI_MAX_TENSORS cap of 12):

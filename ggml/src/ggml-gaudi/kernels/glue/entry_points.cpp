@@ -84,6 +84,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q4_k_lanes_gu_gaudi2_o_start, _binary___gemv_q4_k_lanes_gu_gaudi2_o_end},
     // h109/K50(a): the Cephes exp + decay select FA body
     {_binary___flash_attn_ext_f32_cephes_gaudi2_o_start, _binary___flash_attn_ext_f32_cephes_gaudi2_o_end},
+    // h112: the affine Q5_K gate/up pair (same 11 operands, one-byte w_q)
+    {_binary___gemv_q5_k_lanes_gu_gaudi2_o_start, _binary___gemv_q5_k_lanes_gu_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -145,6 +147,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q8_0_lanes_splitk4_tok2_adiet",
     "ggml_gemv_q4_k_lanes_gu",
     "ggml_flash_attn_ext_f32_cephes",
+    "ggml_gemv_q5_k_lanes_gu",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -655,18 +658,23 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_k(const tpc_lib_api::HabanaKerne
 // h104: the affine Q4_K gate/up pair (h104 item 1) — both FFN halves in one
 // launch. Same per-projection arithmetic as instantiate_gemv_q4_k; only the
 // operand list doubles and the index space's dim0 doubles with it.
+// h112: the SAME descriptor with `q5k=true` — Q5_K's w_q plane is one byte per
+// element ({K, NP}) instead of two nibbles ({K/2, NP}); pass its own blob id,
+// never the Q4_K one (h83's fall-through lesson).
 //   in  x_q  {K, n}      i8    (shared activation)
 //   in  x_d  {K/32, n}   f32   (shared activation scale)
 //   in  x_s  {K/32, n}   f32   (shared activation block sums)
-//   in  wq_a {K/2, NP}  i8  \   wd_a {NP, K/32} f16  |  wm_a {NP, K/32} f16
-//   in  wq_b {K/2, NP}  i8  |   wd_b {NP, K/32} f16  |  wm_b {NP, K/32} f16
+//   in  wq_a {K/2|K, NP} i8  \  wd_a {NP, K/32} f16  |  wm_a {NP, K/32} f16
+//   in  wq_b {K/2|K, NP} i8  |  wd_b {NP, K/32} f16  |  wm_b {NP, K/32} f16
 //   out out_a {N, n} f32  /     out_b {N, n} f32
 // Index space dim0 = 2 * (NP/256): work items [0, nrb) run projection 0 (up)
 // into out_a, [nrb, 2*nrb) projection 1 (gate) into out_b. The kernel derives
 // the half and the within-half row block from rb itself, so every tensor keeps
 // the single-projection access pattern (all kernel coordinates are absolute).
 tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_k_gu(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                     tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+                                                     tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                     bool     q5k    = false,
+                                                     uint32_t blob_idx = GGML_GAUDI2_KERNEL_GEMV_Q4_K_GU) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 9 || in_defs->outputTensorNr != 2) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -699,7 +707,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_k_gu(const tpc_lib_api::HabanaKe
     }
     for (int t = 0; t < 2; t++) {
         const int base = 3 + 3 * t;
-        if (in_defs->inputTensors[base + 0].geometry.maxSizes[0] != (k / 2) * n_pad ||
+        if (in_defs->inputTensors[base + 0].geometry.maxSizes[0] != (q5k ? k : k / 2) * n_pad ||
             in_defs->inputTensors[base + 1].geometry.maxSizes[0] != n_pad ||
             in_defs->inputTensors[base + 1].geometry.maxSizes[1] != nb ||
             in_defs->inputTensors[base + 2].geometry.maxSizes[0] != n_pad ||
@@ -737,7 +745,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_k_gu(const tpc_lib_api::HabanaKe
         out_defs->inputTensorAccessPattern[t].mapping[0].a             = 0;
         out_defs->inputTensorAccessPattern[t].mapping[0].start_b       = 0;
         out_defs->inputTensorAccessPattern[t].mapping[0].end_b         =
-            (float) (flat ? (k / 2) * n_pad : n_pad * nb) - 1;
+            (float) (flat ? (q5k ? k : k / 2) * n_pad : n_pad * nb) - 1;
         map_dim_const(out_defs->inputTensorAccessPattern[t], 1, nb);
     }
 
@@ -753,7 +761,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_k_gu(const tpc_lib_api::HabanaKe
         out_defs->outputTensorAccessPattern[t].mapping[1].end_b         = 0;
     }
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q4_K_GU], out_defs);
+    return copy_elf(blobs[blob_idx], out_defs);
 }
 
 // Q2/D1: the Q8_1 quantizer WITH the per-block sum (Q4_K's companion).
@@ -2064,6 +2072,11 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_K_GU:
                     // h104: both FFN halves in one launch (9 in / 2 out)
                     return ggml::gaudi::glue::instantiate_gemv_q4_k_gu(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q5_K_GU:
+                    // h112: the same pair for Q5_K; pass its OWN blob id (the
+                    // h83 fall-through trap)
+                    return ggml::gaudi::glue::instantiate_gemv_q4_k_gu(
+                        in_defs, out_defs, true, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q5_K_GU);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1S:
                     return ggml::gaudi::glue::instantiate_quantize_q8_1s(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4:

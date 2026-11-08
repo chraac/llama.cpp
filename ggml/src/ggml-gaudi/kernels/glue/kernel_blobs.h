@@ -174,4 +174,7 @@ extern unsigned char _binary___gemv_q8_0_lanes_splitk4_tok2_adiet_gaudi2_o_end[]
 // (index-space dim0 = 2*nrb: half 0 = up, half 1 = gate); 11 operands.
 extern unsigned char _binary___gemv_q4_k_lanes_gu_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q4_k_lanes_gu_gaudi2_o_end[];
+// h112: the same pair for Q5_K (one byte per element in w_q, no unpack)
+extern unsigned char _binary___gemv_q5_k_lanes_gu_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q5_k_lanes_gu_gaudi2_o_end[];
 }

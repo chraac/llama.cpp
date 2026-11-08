@@ -161,7 +161,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // FATTN_F32; own ELF so the shipped body stays the A/B control and the sim
     // can prove the swap exact. The prefill tile body is unchanged in this ELF.
     GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES = 57,
-    GGML_GAUDI2_KERNEL_COUNT    = 58,
+    // h112: the affine Q5_K gate/up pair — Q4_K's 11-operand pair with the
+    // one-byte q5_K code plane (no unpack). Own ELF so the two-launch path and
+    // the Q4_K pair's ELF stay the A/B controls.
+    GGML_GAUDI2_KERNEL_GEMV_Q5_K_GU = 58,
+    GGML_GAUDI2_KERNEL_COUNT    = 59,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

@@ -1285,8 +1285,8 @@ bool d4_q4_on() {
 }
 
 // h104 item 2: the affine Q4_K gate/up pair (gemv_q4_k_lanes_gu). Q4_K is the
-// only affine type with a decode GEMV, so the >= 4-column prefill tile
-// (gemv_q4_k_lanes_tok4) and Q5_K stay two-launch.
+// first affine type with a decode GEMV pair; Q5_K's pair is h112's
+// (gemv_q5_k_lanes_gu) and the >= 4-column prefill tile stays two-launch.
 //
 // Shipped ON (h104's card A/B, dev build 79a6b5eb2): 1B Q4_K_M tg16
 // 83.10 -> 84.69 (+1.91 %), repeated +1.29 % and, in the reversed arm order,
@@ -1301,6 +1301,18 @@ bool d4_q4k_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_D4_Q4K");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+// h112: the affine Q5_K gate/up pair (gemv_q5_k_lanes_gu). Opt-in until the
+// card prices it: "GGML_GAUDI_D4_Q5K=1" enables, and the default stays the
+// shipped two-launch path (the h104 rule — no fused op ships on a plausibility
+// argument). The ship flip is its own commit after the card gate.
+bool d4_q5k_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_D4_Q5K");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
 }
@@ -1855,12 +1867,15 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, c
     return ok;
 }
 
-// h104 item 2: the AFFINE gate/up pair. d4_launch_fused() hard-requires the
-// non-affine held form (4 inputs / 1 output), so the affine pair needs its own
-// launcher: the held Q4_K descriptor carries SIX inputs (x_q, x_d, x_s, w_q,
-// w_d, w_m) and the pair kernel takes three weight planes per half.
+// h104 item 2 / h112: the AFFINE gate/up pair. d4_launch_fused() hard-requires
+// the non-affine held form (4 inputs / 1 output), so the affine pair needs its
+// own launcher: the held affine descriptor carries SIX inputs (x_q, x_d, x_s,
+// w_q, w_d, w_m) and the pair kernel takes three weight planes per half.
+// `q5k` selects the type-specific ELF and the w_q plane extent: Q4_K packs two
+// nibbles per byte (n_pad*k/2), Q5_K is one byte per element (n_pad*k).
 //
-// Operand order (positional, fixed by gemv_q4_k_lanes_gu_gaudi2.c):
+// Operand order (positional, fixed by gemv_q4_k_lanes_gu_gaudi2.c and
+// gemv_q5_k_lanes_gu_gaudi2.c):
 //   [0] x_q  [1] x_d  [2] x_s
 //   [3..5] up   w_q/w_d/w_m      [6..8] gate w_q/w_d/w_m
 //   [9] out up                   [10] out gate
@@ -1869,7 +1884,8 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, c
 bool d4_launch_fused_q4k(ggml::gaudi::launcher & l, const d4_pending & held_state,
                          const ggml_tensor * cur_dst, int cur_half, uint64_t x_q, uint64_t x_d,
                          uint64_t x_s, uint64_t cur_q, uint64_t cur_d, uint64_t cur_m, uint32_t k,
-                         uint32_t n_tok, uint32_t nb, uint32_t n_pad, uint32_t nrb, const char * tag) {
+                         uint32_t n_tok, uint32_t nb, uint32_t n_pad, uint32_t nrb, bool q5k,
+                         const char * tag) {
     const ggml::gaudi::gaudi_launch_desc & held = held_state.d;
     if (held.n_inputs != 6 || held.n_outputs != 1) {
         return false;
@@ -1877,12 +1893,12 @@ bool d4_launch_fused_q4k(ggml::gaudi::launcher & l, const d4_pending & held_stat
     // the kernel slots are a = up, b = gate; `held` and `cur` fill them in
     // whichever order the graph visited them
     const bool                           cur_is_up = cur_half == 1;
-    const ggml::gaudi::gaudi_tensor_view cur_wq    = { cur_q, { n_pad * (k / 2), 0, 0, 0, 0 }, 1, {} };
+    const ggml::gaudi::gaudi_tensor_view cur_wq    = { cur_q, { n_pad * (q5k ? k : k / 2), 0, 0, 0, 0 }, 1, {} };
     const ggml::gaudi::gaudi_tensor_view cur_wd    = { cur_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
     const ggml::gaudi::gaudi_tensor_view cur_wm    = { cur_m, { n_pad, nb, 0, 0, 0 }, 2, {} };
     const ggml::gaudi::gaudi_tensor_view cur_out   = gaudi_tensor_view(cur_dst, l.device_fd());
     ggml::gaudi::gaudi_launch_desc       f         = {};
-    f.kernel_name    = "ggml_gemv_q4_k_lanes_gu";
+    f.kernel_name    = q5k ? "ggml_gemv_q5_k_lanes_gu" : "ggml_gemv_q4_k_lanes_gu";
     f.index_space[0] = 2 * nrb;  // [0, nrb) = up, [nrb, 2*nrb) = gate
     f.index_space[1] = n_tok;
     f.tensors[0]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
@@ -3647,24 +3663,25 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // see d4_q4_on(). Split-K and the >= 4-column token tile
                     // have their own kernels and stay two-launch.
                     const bool d4_q4_ok = q4 && !q4_tok && d4_q4_on();
-                    // h104: the affine Q4_K pair. Q5_K has no pair kernel, so
-                    // it stays excluded by `!q5k`; the >= 4-column prefill tile
-                    // keeps its own two-launch kernel (`!q4k_tok`).
+                    // h104: the affine Q4_K pair. h112 adds the same pair for
+                    // Q5_K (opt-in until its card gate): the >= 4-column
+                    // prefill tile keeps its own two-launch kernel (`*_tok`).
                     const bool d4_q4k_ok = q4k && !q4k_tok && d4_q4k_on();
+                    const bool d4_q5k_ok = q5k && !q5k_tok && d4_q5k_on();
                     const bool d4_ok = d4_on() && l.real_device() && !mx && !q6k && !iqx &&
-                                       !use_splitk && !q8_tok && !q5k && (!q4k || d4_q4k_ok) &&
-                                       (!q4 || d4_q4_ok);
+                                       !use_splitk && !q8_tok && (!q5k || d4_q5k_ok) &&
+                                       (!q4k || d4_q4k_ok) && (!q4 || d4_q4_ok);
                     if (op_trace_on() && strstr(dst->name, "ffn") != nullptr) {
                         fprintf(stderr, "[gaudi-d4] cand %s ok %d pairs %d held %d\n", dst->name, (int) d4_ok,
                                 (int) d4_pairs(dst), (int) d4_state.armed);
                     }
                     const int d4_h = d4_ok ? d4_half(dst) : 0;
                     if (d4_h != 0 && d4_pairs(dst)) {
-                        if (q4k) {
+                        if (affine) {
                             // affine pair: 11 operands (see d4_launch_fused_q4k)
                             const bool fused = d4_launch_fused_q4k(l, d4_state, dst, d4_h, x_q, x_d, x_s,
                                                                    w_q, w_d, w_m, k, n_tok, nb, n_pad, nrb,
-                                                                   "up+gate");
+                                                                   q5k, "up+gate");
                             d4_state.armed = false;
                             return fused;
                         }
