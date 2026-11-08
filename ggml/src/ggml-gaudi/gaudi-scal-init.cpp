@@ -517,7 +517,7 @@ namespace {
 bool submit_qman_program(hlthunk_session & s, const std::vector<uint8_t> & bytes, uint32_t qid,
                          bool fence_after, std::string * err) {
     hlthunk_session::cb_buffer cb;
-    if (!s.alloc_cb(cb, 128 + bytes.size())) {
+    if (!s.alloc_cb(cb, 128 + bytes.size() + 64)) {  // inline form appends wait+fence
         if (err != nullptr) {
             *err = "mme dccm load: cb alloc";
         }
@@ -527,8 +527,16 @@ bool submit_qman_program(hlthunk_session & s, const std::vector<uint8_t> & bytes
     // at cb+128); the CI stub does not execute CpDma, so it gets the bytes
     // inline
     uint32_t submit_bytes = (uint32_t) bytes.size();
-    memset(cb.host, 0, 128 + bytes.size());
-    if (!gaudi_hlthunk_is_stub()) {
+    memset(cb.host, 0, 128 + bytes.size() + 64);
+    // GAUDI_DCCM_SUBMIT=inline submits the program straight from the CB
+    // instead of fetching it with CpDma; the config program needed the same
+    // escape on this card, and the MME loader's CB never completes on the
+    // fetched form.
+    static const bool inline_submit = []{
+        const char * v = getenv("GAUDI_DCCM_SUBMIT");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "inline") == 0;
+    }();
+    if (!gaudi_hlthunk_is_stub() && !inline_submit) {
         cb::builder w;
         w.cp_dma(cb.device_va + 128, (uint32_t) bytes.size(), cb::barrier::none);
         if (fence_after) {
@@ -541,7 +549,15 @@ bool submit_qman_program(hlthunk_session & s, const std::vector<uint8_t> & bytes
         memcpy(cb.host, w.bytes().data(), w.bytes().size());
         memcpy((uint8_t *) cb.host + 128, bytes.data(), bytes.size());
         submit_bytes = (uint32_t) w.bytes().size();
-    } else {
+    } else if (inline_submit && !gaudi_hlthunk_is_stub()) {
+        cb::builder w;
+        w.raw_bytes(bytes.data(), (uint32_t) bytes.size());
+        if (fence_after) {
+            w.wait(0, 1, 0, cb::barrier::none);
+            w.fence(0, 1, 1, cb::barrier::none);
+        }
+        memcpy(cb.host, w.bytes().data(), w.bytes().size());
+        submit_bytes = (uint32_t) w.bytes().size();
         memcpy(cb.host, bytes.data(), bytes.size());
     }
     const uint64_t seq    = s.submit(cb, submit_bytes, qid);
