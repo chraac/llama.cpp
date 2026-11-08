@@ -727,6 +727,33 @@ bool scal_init_load_dccm_scal(int fd, uint32_t core_id, uint32_t qid, const fw_i
     if (ok) {
         GGML_LOG_DEBUG("ggml-gaudi: scal dccm: core %u (%u halves, cp %u, qid %u) loaded, outer %u B\n",
                        core_id, n_halves, fence_idx, qid, outer);
+        // "the program retired" only proves the QMAN executed it: the fence is
+        // raised by the copy program's final WReg32, so the MsgShort writes could
+        // all be dropped and the program would still complete. Verify the bytes
+        // actually landed before letting the core RUN on them.
+        std::vector<uint8_t> rb(img.dccm.size());
+        std::string          rerr;
+        if (scal_init_read_dccm(fd, core_id, 0, rb.data(), (uint32_t) rb.size(), &rerr)) {
+            const size_t n = std::min(img.dccm.size(), rb.size());
+            size_t       first_bad = n;
+            for (size_t i = 0; i < n; i++) {
+                if (rb[i] != img.dccm[i]) {
+                    first_bad = i;
+                    break;
+                }
+            }
+            if (first_bad != n) {
+                GGML_LOG_ERROR("ggml-gaudi: scal dccm: core %u readback MISMATCH at byte %zu "
+                               "(read 0x%02x, image 0x%02x) — the copy program retired without "
+                               "writing\n",
+                               core_id, first_bad, rb[first_bad], img.dccm[first_bad]);
+            } else {
+                GGML_LOG_DEBUG("ggml-gaudi: scal dccm: core %u readback verified (%zu B)\n", core_id, n);
+            }
+        } else {
+            GGML_LOG_DEBUG("ggml-gaudi: scal dccm: core %u readback unavailable: %s\n", core_id,
+                           rerr.c_str());
+        }
     }
     return ok;
 }
