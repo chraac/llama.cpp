@@ -9605,7 +9605,23 @@ int rung_fw_config_eng() {
     }
     setenv("GAUDI_SUBMIT", "legacy", 1);
 
-    // GAUDI_M3B_DCCM_PROBE=1: the DCCM lookup itself. Core 31 (the MME QMAN
+    // scal's context block set — the same prerequisite fw_bringup learned in
+    // oracle-notes §22 and never shared with this rung. Device-side writes the
+    // FW makes in pre-init (its dcore's SM OBJS/GLBL) resolve in *this* user
+    // context, so without these mappings the first one is a decode error:
+    // PCIE_ADDR_DEC_ERR ~5 ms after RUN, on every engine of every dcore, which
+    // is exactly the wall §17.1 recorded as "every engine FW needs something we
+    // do not provide". GAUDI_FW_CTX_MAP=0 skips it as the control.
+    if (env_flag_default_on("GAUDI_FW_CTX_MAP")) {
+        std::string ctx_err;
+        if (!scal_init_map_context(fd, &ctx_err)) {
+            printf("[FWC-CTX FAIL] %s\n", ctx_err.c_str());
+            hlthunk_close(fd);
+            return 1;
+        }
+        printf("[FWC-CTX PASS] scheduler DCCM+AUX, SM OBJS/GLBL mapped (scal's set)\n");
+    }
+
     // ARC) fails hlthunk_get_hw_block in the real path while the driver does
     // whitelist it, so compare it against cores that work.
     if (env_flag("GAUDI_M3B_DCCM_PROBE")) {
@@ -9636,6 +9652,14 @@ int rung_fw_config_eng() {
         // No rung has ever loaded it, which is the shape of the qm_idle result:
         // nullDesc retires, real engine work leaves qm_idle low forever.
         { CPU_ID_MME_QMAN_ARC0, 16, "eng_mme_cmpt.bin" },   // DCORE0_MME_0
+        // dcore1-3 controls. Every target above is dcore0, and the driver's
+        // user_mapped_blocks_init exposes only dcored 1-3's sync manager
+        // (`for (i = 1; i < NUM_OF_DCORES; ++i)`, gaudi2.c:3969), which is why
+        // every dcore0 engine FW has died in pre-init since oracle-notes §17.1.
+        // A plain dcore1 TPC is the cheapest test of "the wall is the dcore,
+        // not the engine".
+        { 12,                   60, "eng_tpc_cmpt.bin" },   // DCORE1_TPC0
+        { CPU_ID_MME_QMAN_ARC1, 92, "eng_mme_cmpt.bin" },   // DCORE2_MME_0
     };
     uint32_t want = CPU_ID_TPC_QMAN_ARC0;
     if (const char * cv = getenv("GAUDI_M3B_CORE"); cv != nullptr && cv[0] != '\0') {
@@ -9649,7 +9673,7 @@ int rung_fw_config_eng() {
         }
     }
     if (tgt == nullptr) {
-        printf("[FWC FAIL] unsupported core %u (targets: 6, 41, 31)\n", want);
+        printf("[FWC FAIL] unsupported core %u (targets: 6, 41, 31, 12, 32)\n", want);
         hlthunk_close(fd);
         return 1;
     }
@@ -10748,6 +10772,10 @@ fw_bringup_init_result fw_bringup_init(int fd, fw_bringup_state & st) {
     static const eng_target k_engines[] = {
         { CPU_ID_TPC_QMAN_ARC0, 20, "eng_tpc_cmpt.bin", true },
         { 41,                   0,  "eng_pdma_rx.bin",  false },
+        // Same dcore0-vs-rest pair as the M3b table: a plain dcore1 TPC and the
+        // dcore2 MME, the last of which is the actual target.
+        { 12,                   60, "eng_tpc_cmpt.bin", true },
+        { CPU_ID_MME_QMAN_ARC1, 92, "eng_mme_cmpt.bin", true },
     };
     const eng_target * eng = nullptr;
     for (const auto & t : k_engines) {
@@ -10756,7 +10784,7 @@ fw_bringup_init_result fw_bringup_init(int fd, fw_bringup_state & st) {
         }
     }
     if (eng == nullptr) {
-        printf("[FWB FAIL] unsupported engine core %u (6 or 41)\n", eng_core);
+        printf("[FWB FAIL] unsupported engine core %u (6, 41, 12, 32)\n", eng_core);
         return { steps, 1, true };
     }
     // The engine-side SM environment goes on the SM the engine configs *name*

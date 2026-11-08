@@ -705,7 +705,23 @@ bool scal_init_load_dccm_mme_direct(int fd, uint32_t core_id, const fw_image & i
     bool            ok        = true;
     for (uint32_t h = 0; h < 2 && ok; h++) {
         *sel = h;  // 0 = low half in the 32 KB window, 1 = high half
-        memcpy(dccm_p, halves[h], half);
+        // Dword stores, not a bulk memcpy: the same defect the generic loader
+        // hit (ba452bfd2) — a 32 KB memcpy into this BAR window lands only its
+        // first ~8 KB, while the same bytes written as dword stores read back
+        // byte-exact through the very same mapping. Keep the tail byte-safe.
+        {
+            const size_t n_dw = half / 4;
+            volatile uint32_t * dst = reinterpret_cast<volatile uint32_t *>(dccm_p);
+            const uint8_t * src = halves[h];
+            for (size_t i = 0; i < n_dw; i++) {
+                uint32_t w = 0;
+                memcpy(&w, src + 4 * i, 4);
+                dst[i] = w;
+            }
+            for (size_t i = 4 * n_dw; i < half; i++) {
+                dccm_p[i] = src[i];
+            }
+        }
         if (verify && memcmp(dccm_p, halves[h], half) != 0) {
             ok = false;
         }
