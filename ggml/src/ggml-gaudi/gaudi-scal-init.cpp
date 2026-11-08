@@ -595,6 +595,109 @@ bool submit_qman_program(hlthunk_session & s, const std::vector<uint8_t> & bytes
 
 }  // namespace
 
+// scal's LoadFWDccm, transcribed (scal/src/platform/gaudi2/scal_init_gaudi2.cpp
+// :1705-1880 and :1679 genLowerCpFWLoad). Differences from
+// scal_init_load_dccm_mme, each taken from that source:
+//   * the copy program is serialized into a buffer and CpDma'd, never inlined
+//     into the submitting CB;
+//   * it is submitted from the UPPER CP on Gaudi2, so every cp index in the
+//     program is 0 (scal: `cpIdx = upperCP ? 0 : 4`), not 4;
+//   * the per-core program is one program: fence-count reset, base3, a
+//     Wait(32,1,0)/Fence(0,1,1) pair, the CpDma, then a Fence with the message
+//     barrier;
+//   * genLowerCpFWLoad ends by writing cp_fence0_rdata[cp], which is what the
+//     outer Fence retires against.
+bool scal_init_load_dccm_scal(int fd, uint32_t core_id, uint32_t qid, const fw_image & img,
+                              bool upper_cp, std::string * err) {
+    const uint64_t dccm = scal_init_dccm_block(core_id);
+    const uint32_t half = 0x8000;
+    if (fd < 0 || dccm == 0 || img.dccm.empty() || qid == 0) {
+        if (err != nullptr) {
+            *err = "scal dccm: unsupported core, image or qid";
+        }
+        return false;
+    }
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        if (err != nullptr) {
+            *err = "scal dccm: no session for fd";
+        }
+        return false;
+    }
+    const uint8_t  cp       = upper_cp ? 0 : 4;
+    const uint32_t n_halves = img.dccm.size() > half ? 2 : 1;
+    const uint64_t aux      = dccm + 0x8000;
+
+    auto build_copy = [&](const uint8_t * src) {
+        cb::builder b;
+        for (uint32_t i = 0; i < half / 4; i++) {
+            uint32_t w = 0;
+            memcpy(&w, src + 4 * i, 4);
+            b.msg_short_raw(AUX_MSG_BASE_INDEX, (uint16_t) (4 * i), w, cb::barrier::none);
+        }
+        b.wreg32(qman_fence0_rdata(cp), 1, cb::barrier::msg);  // scal: setMb = true
+        return b.bytes();
+    };
+    const std::vector<uint8_t> copy0 = build_copy(img.dccm.data());
+    const std::vector<uint8_t> copy1 =
+        n_halves == 2 ? build_copy(img.dccm.data() + half) : std::vector<uint8_t>{};
+
+    // the copy programs ride at a fixed offset in the same buffer (scal keeps
+    // them in HBM; the CpDma form is the same either way)
+    constexpr uint32_t kCopyOff = 4096;
+    const uint32_t     total    = kCopyOff + (uint32_t) copy0.size() + (uint32_t) copy1.size();
+    hlthunk_session::cb_buffer cb;
+    if (!s.alloc_cb(cb, total)) {
+        if (err != nullptr) {
+            *err = "scal dccm: cb alloc";
+        }
+        return false;
+    }
+    memset(cb.host, 0, total);
+
+    cb::builder w;
+    w.wreg32(qman_fence0_cnt(cp), 0, cb::barrier::none);  // CSMR protocol: reset before the wait
+    w.wreg32(qman_msg_base3_lo(cp), (uint32_t) (dccm & 0xFFFFFFFFull), cb::barrier::none);
+    w.wreg32(qman_msg_base3_hi(cp), (uint32_t) (dccm >> 32), cb::barrier::none);
+    w.wait(32, 1, 0, cb::barrier::none);
+    w.fence(0, 1, 1, cb::barrier::none);
+    w.cp_dma(cb.device_va + kCopyOff, (uint32_t) copy0.size(), cb::barrier::none);
+    w.fence(0, 1, 1, cb::barrier::msg);  // scal: Fence(0,1,1,mb=true)
+    if (n_halves == 2) {
+        w.msg_long(aux + qman_arc_aux::MME_ARC_UPPER_DCCM_EN, 1, cb::barrier::none);
+        w.wait(32, 1, 0, cb::barrier::none);
+        w.fence(0, 1, 1, cb::barrier::none);
+        w.cp_dma(cb.device_va + kCopyOff + copy0.size(), (uint32_t) copy1.size(), cb::barrier::none);
+        w.fence(0, 1, 1, cb::barrier::msg);
+        w.msg_long(aux + qman_arc_aux::MME_ARC_UPPER_DCCM_EN, 0, cb::barrier::none);
+    }
+    const uint32_t outer = (uint32_t) w.bytes().size();
+    if (outer + 64 > kCopyOff) {
+        if (err != nullptr) {
+            *err = "scal dccm: outer program overruns the copy offset";
+        }
+        s.free_cb(cb);
+        return false;
+    }
+    memcpy(cb.host, w.bytes().data(), outer);
+    memcpy((uint8_t *) cb.host + kCopyOff, copy0.data(), copy0.size());
+    if (n_halves == 2) {
+        memcpy((uint8_t *) cb.host + kCopyOff + copy0.size(), copy1.data(), copy1.size());
+    }
+    const uint64_t seq    = s.submit(cb, outer, qid);
+    uint32_t       status = 0xFFFF;
+    const bool     ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &status);
+    s.free_cb(cb);
+    if (!ok && err != nullptr) {
+        *err = "scal dccm: program did not complete (status " + std::to_string(status) + ")";
+    }
+    if (ok) {
+        GGML_LOG_DEBUG("ggml-gaudi: scal dccm: core %u (%u halves, cp %u, qid %u) loaded, outer %u B\n",
+                       core_id, n_halves, cp, qid, outer);
+    }
+    return ok;
+}
+
 bool scal_init_load_dccm_mme(int fd, uint32_t core_id, uint32_t qid, const fw_image & img,
                              std::string * err) {
     const uint64_t dccm = scal_init_dccm_block(core_id);

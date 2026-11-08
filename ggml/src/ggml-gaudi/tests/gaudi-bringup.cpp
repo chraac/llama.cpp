@@ -9776,11 +9776,15 @@ int rung_fw_config_eng() {
     // /opt/habanalabs/engines_fw, which is the same directory we reload them
     // from. If that is right, the halt+reload+RUN sequence is what kills them.
     const bool cfg_only = env_flag("GAUDI_M3B_CFG_ONLY");
+    // GAUDI_M3B_SCAL_DCCM=1 takes scal's LoadFWDccm transcription instead of
+    // either of our loaders (see scal_init_load_dccm_scal).
+    const bool scal_dccm = env_flag("GAUDI_M3B_SCAL_DCCM");
     if (!cfg_only &&
         (!scal_init_halt_cores(fd, cores, 1, &err) ||
-         !((is_mme_core && !env_flag("GAUDI_M3B_GENERIC_DCCM"))
-               ? scal_init_load_dccm_mme(fd, core, qid, eng, &err)
-               : scal_init_load_dccm(fd, core, eng, verify_dccm, &err)))) {
+         !(scal_dccm ? scal_init_load_dccm_scal(fd, core, qid, eng, /*upper_cp=*/true, &err)
+                     : (is_mme_core && !env_flag("GAUDI_M3B_GENERIC_DCCM"))
+                           ? scal_init_load_dccm_mme(fd, core, qid, eng, &err)
+                           : scal_init_load_dccm(fd, core, eng, verify_dccm, &err)))) {
         printf("[FWC FAIL] dccm: %s\n", err.c_str());
         hlthunk_close(fd);
         return 1;

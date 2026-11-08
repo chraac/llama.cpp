@@ -130,6 +130,14 @@ bool scal_init_load_dccm(int fd, uint32_t core_id, const fw_image & img, bool ve
 bool scal_init_load_dccm_mme(int fd, uint32_t core_id, uint32_t qid, const fw_image & img,
                              std::string * err = nullptr);
 
+// scal's LoadFWDccm transcribed: the copy program is CpDma'd from a buffer
+// rather than inlined, and it is submitted from the UPPER CP on Gaudi2, so
+// every cp index is 0 (`cpIdx = upperCP ? 0 : 4`). Builds scal's one-program
+// shape: fence reset, base3, Wait(32,1,0)+Fence(0,1,1), CpDma, Fence with the
+// message barrier, and for a two-chunk image the MME upper-DCCM switch.
+bool scal_init_load_dccm_scal(int fd, uint32_t core_id, uint32_t qid, const fw_image & img,
+                              bool upper_cp, std::string * err = nullptr);
+
 // The same 64 KB load with plain host writes: the AUX window is mappable at
 // DCCM+0xF000 (notes §22), so the half-select bit can be written directly
 // instead of through a QMAN MsgLong — the QMAN copy path stalls on this KMD.
