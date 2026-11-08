@@ -624,18 +624,36 @@ bool scal_init_load_dccm_scal(int fd, uint32_t core_id, uint32_t qid, const fw_i
         }
         return false;
     }
-    const uint8_t  cp       = upper_cp ? 0 : 4;
+    // scal uses TWO different indices here, not one:
+    //   cp_fence0_cnt / cp_fence0_rdata -> [0] when submitted from the upper CP
+    //     (scal_init_gaudi2.cpp:1798, genLowerCpFWLoad :1688);
+    //   cp_msg_base3_addr -> [4] ALWAYS, hardcoded at :1801-1804
+    //     ("config base3 of the lower CP"), whatever the submission form.
+    // Applying one index to both is what made this program stall.
+    const uint8_t fence_idx = upper_cp ? 0 : 4;
+    const uint8_t base3_idx = 4;
     const uint32_t n_halves = img.dccm.size() > half ? 2 : 1;
     const uint64_t aux      = dccm + 0x8000;
 
     auto build_copy = [&](const uint8_t * src) {
         cb::builder b;
-        for (uint32_t i = 0; i < half / 4; i++) {
+        // GAUDI_SCAL_DCCM_N copies only the first N dwords (default: the whole
+        // half). It bisects a stall: a 1-dword copy that completes means the
+        // program structure is right and the stall is execution length or LBW
+        // throughput; if even 1 stalls, the structure is still wrong.
+        uint32_t n = half / 4;
+        if (const char * v = getenv("GAUDI_SCAL_DCCM_N"); v != nullptr && v[0] != '\0') {
+            const unsigned long want = strtoul(v, nullptr, 0);
+            if (want >= 1 && want <= n) {
+                n = (uint32_t) want;
+            }
+        }
+        for (uint32_t i = 0; i < n; i++) {
             uint32_t w = 0;
             memcpy(&w, src + 4 * i, 4);
             b.msg_short_raw(AUX_MSG_BASE_INDEX, (uint16_t) (4 * i), w, cb::barrier::none);
         }
-        b.wreg32(qman_fence0_rdata(cp), 1, cb::barrier::msg);  // scal: setMb = true
+        b.wreg32(qman_fence0_rdata(fence_idx), 1, cb::barrier::msg);  // scal: setMb = true
         return b.bytes();
     };
     const std::vector<uint8_t> copy0 = build_copy(img.dccm.data());
@@ -656,9 +674,13 @@ bool scal_init_load_dccm_scal(int fd, uint32_t core_id, uint32_t qid, const fw_i
     memset(cb.host, 0, total);
 
     cb::builder w;
-    w.wreg32(qman_fence0_cnt(cp), 0, cb::barrier::none);  // CSMR protocol: reset before the wait
-    w.wreg32(qman_msg_base3_lo(cp), (uint32_t) (dccm & 0xFFFFFFFFull), cb::barrier::none);
-    w.wreg32(qman_msg_base3_hi(cp), (uint32_t) (dccm >> 32), cb::barrier::none);
+    w.wreg32(qman_fence0_cnt(fence_idx), 0, cb::barrier::none);  // CSMR protocol: reset before the wait
+    // scal: `dccmAddress = localMode ? c_local_address : core->dccmDevAddress`.
+    // A core driven by its own co-located QMAN is local, and base3 must then be
+    // the local 64 KB aperture, not the DCCM block address.
+    const uint64_t base3 = upper_cp ? QMAN_LOCAL_ADDRESS : dccm;
+    w.wreg32(qman_msg_base3_lo(base3_idx), (uint32_t) (base3 & 0xFFFFFFFFull), cb::barrier::none);
+    w.wreg32(qman_msg_base3_hi(base3_idx), (uint32_t) (base3 >> 32), cb::barrier::none);
     w.wait(32, 1, 0, cb::barrier::none);
     w.fence(0, 1, 1, cb::barrier::none);
     w.cp_dma(cb.device_va + kCopyOff, (uint32_t) copy0.size(), cb::barrier::none, /*upper_cp=*/true);
@@ -694,7 +716,7 @@ bool scal_init_load_dccm_scal(int fd, uint32_t core_id, uint32_t qid, const fw_i
     }
     if (ok) {
         GGML_LOG_DEBUG("ggml-gaudi: scal dccm: core %u (%u halves, cp %u, qid %u) loaded, outer %u B\n",
-                       core_id, n_halves, cp, qid, outer);
+                       core_id, n_halves, fence_idx, qid, outer);
     }
     return ok;
 }
