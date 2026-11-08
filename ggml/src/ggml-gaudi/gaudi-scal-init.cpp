@@ -373,6 +373,13 @@ bool scal_init_map_context(int fd, std::string * err) {
         { 0x1000007ffc7d0000ull, 32768 },
         { 0x1000007ffcc80000ull, 32768 },
         { 0x1000007ffcc90000ull, 32768 },
+        // NOT mapped: 0x1000007ffca00000 is the local 64 KB QMAN window every
+        // engine config program names as c_local_address (cp_msg_base2[4], AUX
+        // at +0x8000). A 2026-11-08 capture of scal shows it is the SAME
+        // constant for dcore0-3 and every TPC/PDMA/MME, so it is not per-QMAN -
+        // and scal never calls get_hw_block on it. hlthunk_get_hw_block refuses
+        // it here even in debug mode, so it cannot be added to this set; the
+        // engine FW's write to it stays the open question (§11.12a).
         { 0x1000007ffce00000ull, 32768 },
         { 0x1000007ffce10000ull, 32768 },
         { 0x1000007ffce8f000ull, 4096 },

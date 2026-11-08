@@ -9605,6 +9605,18 @@ int rung_fw_config_eng() {
     }
     setenv("GAUDI_SUBMIT", "legacy", 1);
 
+    // fw_bringup and fw_sm_config both enter debug mode before touching the
+    // device; this rung never did. scal's API trace (2026-11-08 capture) is
+    // dominated by open_control() calls - it drives the privileged control
+    // node - and the engine FW's local-window write (0x1000007ffca00000) is
+    // refused by our context. GAUDI_M3B_NO_DEBUG=1 keeps it off as the control.
+    const bool dbg = !env_flag("GAUDI_M3B_NO_DEBUG");
+    if (dbg && !gaudi_sched_arc_debug_mode_enter(fd)) {
+        printf("[FWC FAIL] debug mode enter\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
     // scal's context block set — the same prerequisite fw_bringup learned in
     // oracle-notes §22 and never shared with this rung. Device-side writes the
     // FW makes in pre-init (its dcore's SM OBJS/GLBL) resolve in *this* user
@@ -9921,6 +9933,15 @@ int rung_fw_config_eng() {
         return 1;
     }
     cc.pci_region_va = host_aperture;  // our host aperture, not scal's
+    // GAUDI_M3B_PCI_SCAL=1 keeps scal's captured PCI region (0xfff07800/9)
+    // instead. Our program is byte-identical to scal's captured qid-92 program
+    // except this field and two allocation-dependent ones, and the engine fault
+    // is a host-access error, so this is the one difference worth A/B.
+    if (env_flag("GAUDI_M3B_PCI_SCAL")) {
+        cc.pci_region_va = AUX_PCI_REGION_DEFAULT;
+        printf("[FWC INFO] PCI region: scal's constant 0x%llx (probe)\n",
+               (unsigned long long) cc.pci_region_va);
+    }
     if (const char * st = getenv("GAUDI_SCAL_CFG_STAGES"); st != nullptr && st[0] != '\0') {
         // bisect knob; compose forwards the var even when unset, so an empty
         // value must not mean "no stages at all" (strtoul("") == 0)
@@ -9928,6 +9949,15 @@ int rung_fw_config_eng() {
     }
 
     const bringup_program prog = scal_init_build_config_program(cc);
+    if (const char * cp = getenv("GAUDI_M3B_DUMP_CFG"); cp != nullptr && cp[0] != '\0') {
+        // byte-for-byte comparison against scal's captured program for the same
+        // queue (hl_dump_submit.c capture, 2026-11-08)
+        if (FILE * f = fopen(cp, "wb")) {
+            fwrite(prog.bytes, 1, prog.size, f);
+            fclose(f);
+            printf("[FWC INFO] config program dumped to %s (%u B)\n", cp, prog.size);
+        }
+    }
     printf("[FWC INFO] config program %u B (aux 0x%llx, SP0 0x%08x)\n", prog.size,
            (unsigned long long) scal_init_aux_addr(cc), scal_init_fence_sp_value(cc));
 
