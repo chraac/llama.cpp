@@ -9680,6 +9680,14 @@ int rung_fw_config_eng() {
                     const uint32_t v = 0xA5A50000u | (off & 0xFFFFu);
                     memcpy(b + off, &v, 4);
                 }
+                // re-map before reading back: a same-mapping read can be served by the
+                // CPU's write-combining buffers, which would fake a pass
+                munmap(p, size);
+                p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) handle);
+                if (p == MAP_FAILED) {
+                    printf("[FWC WALK] re-map failed\n");
+                } else {
+                b = static_cast<uint8_t *>(p);
                 uint32_t first_bad = ~0u;
                 for (uint32_t bank = 0; bank < size; bank += 0x1000u) {
                     uint32_t ok = 0, n = 0;
@@ -9699,6 +9707,7 @@ int rung_fw_config_eng() {
                     printf("[FWC WALK] first mismatch at 0x%x\n", first_bad);
                 }
                 munmap(p, size);
+                }
             }
         }
     }

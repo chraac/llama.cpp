@@ -483,7 +483,23 @@ bool scal_init_load_dccm(int fd, uint32_t core_id, const fw_image & img, bool ve
         mapped = true;
     }
 
-    memcpy(base, img.dccm.data(), img.dccm.size());
+    // Dword stores, not a bulk memcpy: on this card a 32 KB memcpy into a
+    // device BAR window lands only its first ~8 KB (measured on the MME QMAN
+    // ARC, byte 8264), while the same bytes written as dword stores read back
+    // byte-exact through a fresh mapping. Keep the tail byte-safe.
+    {
+        const size_t n_dw = img.dccm.size() / 4;
+        volatile uint32_t * dst = reinterpret_cast<volatile uint32_t *>(base);
+        const uint8_t * src = img.dccm.data();
+        for (size_t i = 0; i < n_dw; i++) {
+            uint32_t w = 0;
+            memcpy(&w, src + 4 * i, 4);
+            dst[i] = w;
+        }
+        for (size_t i = 4 * n_dw; i < img.dccm.size(); i++) {
+            base[i] = src[i];
+        }
+    }
     bool ok = true;
     if (verify) {
         const int cmp = memcmp(base, img.dccm.data(), img.dccm.size());
