@@ -10131,12 +10131,12 @@ int rung_fw_config_eng() {
 
     uint32_t regs[12] = {};
     uint32_t last[6]  = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
-    auto     log_state = [&](const char * tag, unsigned ms) {
+    auto     log_state = [&](const char * tag, unsigned us) {
         const uint32_t cur[6] = { regs[0], regs[1], regs[2], regs[3], regs[ENGINE_ARC_REG_ASSERT / 4],
                                   regs[ENGINE_ARC_REG_EXCEPTION / 4] };
         if (memcmp(cur, last, sizeof(cur)) != 0) {
-            printf("[FWC INFO] %s t+%ums: canary=0x%08x hb=%u eng_type=%u assert=0x%x exc=0x%x\n", tag,
-                   ms, cur[0], cur[1], cur[2], cur[4], cur[5]);
+            printf("[FWC INFO] %s t+%u.%03ums: canary=0x%08x hb=%u eng_type=%u assert=0x%x exc=0x%x\n", tag,
+                   us / 1000, us % 1000, cur[0], cur[1], cur[2], cur[4], cur[5]);
             memcpy(last, cur, sizeof(cur));
         }
     };
@@ -10148,14 +10148,22 @@ int rung_fw_config_eng() {
         // the MME core's DCCM cannot be read back on this driver, so the poll is
         // skippable - without it rc stays 1 and the fence probe never runs.
         if (!env_flag("GAUDI_M3B_SKIP_DCCM_POLL")) {
-        for (unsigned i = 0; rc == 0 && i < 400; i++) {  // 2 s
-            usleep(5 * 1000);
+        // The device disappears within a few ms of RUN, so 5 ms polls never saw
+        // the FW's own diagnosis. Read immediately, then at 200 us for the first
+        // 5 ms, then at 5 ms. assert/exception is the firmware telling us why.
+        unsigned elapsed_us = 0;
+        for (unsigned i = 0; rc == 0 && i < 400; i++) {  // ~2 s
+            if (i > 0) {
+                const unsigned step_us = elapsed_us < 5000 ? 200u : 5000u;
+                usleep(step_us);
+                elapsed_us += step_us;
+            }
             if (!scal_init_read_dccm(fd, core, 0, regs, sizeof(regs), &err)) {
                 printf("[FWC FAIL] dccm read: %s\n", err.c_str());
                 rc = 1;
                 break;
             }
-            log_state("pre-init", (i + 1) * 5);
+            log_state("pre-init", elapsed_us);
             if (regs[ENGINE_ARC_REG_ASSERT / 4] != 0 || regs[ENGINE_ARC_REG_EXCEPTION / 4] != 0) {
                 printf("[FWC FAIL] FW faulted during pre-init (assert/exception set)\n");
                 rc = 1;
@@ -10199,7 +10207,7 @@ int rung_fw_config_eng() {
             rc = 1;
             break;
         }
-        log_state("post-init", (i + 1) * 5);
+        log_state("post-init", (i + 1) * 5000);
         if (regs[ENGINE_ARC_REG_HEARTBEAT / 4] != 0) {
             fw_alive = true;
         } else if (regs[ENGINE_ARC_REG_ASSERT / 4] != 0 || regs[ENGINE_ARC_REG_EXCEPTION / 4] != 0) {
