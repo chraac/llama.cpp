@@ -1305,14 +1305,20 @@ bool d4_q4k_on() {
     return on;
 }
 
-// h112: the affine Q5_K gate/up pair (gemv_q5_k_lanes_gu). Opt-in until the
-// card prices it: "GGML_GAUDI_D4_Q5K=1" enables, and the default stays the
-// shipped two-launch path (the h104 rule — no fused op ships on a plausibility
-// argument). The ship flip is its own commit after the card gate.
+// h112: the affine Q5_K gate/up pair (gemv_q5_k_lanes_gu).
+//
+// Shipped ON (h112's card A/B, dev build b78104d81): 1B Q5_K_M -nkvo 0
+// tg16 81.18 -> 83.11 t/s (+2.38 %) and, in the reversed arm order,
+// 81.52 -> 83.11 (+1.95 %); pp32 +0.52 % / +0.43 % (flat within the known
+// ~2 % prefill arm-order bias). Engagement: 290 ggml_gemv_q5_k_lanes_gu
+// launches under GGML_GAUDI_Q8_TRACE. Text bit-identical to two launches,
+// MUL_MAT 532/532, determinism 8/8 re-baselined in session.
+// "GGML_GAUDI_D4_Q5K=0" is the same-binary A/B. Read once — this sits on the
+// per-dispatch path.
 bool d4_q5k_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_D4_Q5K");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }
