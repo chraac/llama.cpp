@@ -2522,6 +2522,18 @@ bool gaudi_gdn_block_enabled() {
     return gdn_block_on();
 }
 
+// h115/D16: the tail-predicated ADD body. Opt-in (GGML_GAUDI_ADD_TAIL=1), so
+// the dense path keeps the whole-vector store and its `% 64` predicate until
+// the card A/B says the tail form ships. env_on() would read "0" as ON, so the
+// check is explicit. Read once: this sits on the per-dispatch path.
+bool gaudi_add_tail_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_ADD_TAIL");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 // GEMV dispatch names: gemv_f32 is one output row per work item; the block
 // variants (H4 Phase 2 / K1) give each work item R rows so R accumulator
 // chains cover the latency-bound single-stream load path. String literals on
@@ -2643,7 +2655,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     return l.launch(d) == 0;
                 }
 
-                d.kernel_name    = "ggml_add_f32";
+                // h115/D16: a non-multiple-of-64 same-shape ADD reaches here
+                // only when the tail body is selected (supports_op keeps the
+                // `% 64` predicate otherwise). The geometry is unchanged --
+                // ceil(N/64) whole groups; the tail body predicates its last
+                // group's store instead of writing past the output.
+                const bool tail = (ggml_nelements(dst) % 64) != 0 && gaudi_add_tail_enabled();
+                d.kernel_name    = tail ? "ggml_add_f32_tail" : "ggml_add_f32";
                 d.index_space[0] = (uint32_t) ((ggml_nelements(dst) + 63) / 64);
                 d.tensors[0]     = gaudi_tensor_view_flat(dst->src[0], l.device_fd());
                 d.tensors[1]     = gaudi_tensor_view_flat(dst->src[1], l.device_fd());

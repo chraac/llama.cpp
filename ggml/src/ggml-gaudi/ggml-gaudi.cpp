@@ -1736,7 +1736,9 @@ struct ggml_backend_gaudi_device_impl {
             // (index_space[0] = (nelements + 63) / 64), so an odd-sized
             // same-shape ADD would write past its output: the 48-element
             // alpha + ssm_dt.bias form stays on the CPU.
-            if (ggml_nelements(op) % 64 != 0) {
+            // h115/D16: unless the tail body is selected -- it predicates the
+            // last group's store, so the same op is offered to the device.
+            if (ggml_nelements(op) % 64 != 0 && !gaudi_add_tail_enabled()) {
                 return false;
             }
         }

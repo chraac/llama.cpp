@@ -1252,7 +1252,12 @@ class mock_launcher : public launcher {
             return 0;
         }
 
-        if (strcmp(d.kernel_name, "ggml_add_f32") == 0) {
+        // h115/D16: the tail body is the same elementwise ADD with a predicated
+        // last group -- the mock computes the full vector, which is what the
+        // graph needs (the tail's extra lanes are padding in the mock's host
+        // allocation and are never read by a consumer).
+        if (strcmp(d.kernel_name, "ggml_add_f32") == 0 ||
+            strcmp(d.kernel_name, "ggml_add_f32_tail") == 0) {
             return compute_add_f32(d);
         }
 

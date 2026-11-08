@@ -88,6 +88,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q5_k_lanes_gu_gaudi2_o_start, _binary___gemv_q5_k_lanes_gu_gaudi2_o_end},
     // h113/K50(b): the Cephes base with the 2-chain tile body at decode
     {_binary___flash_attn_ext_f32_chains2_gaudi2_o_start, _binary___flash_attn_ext_f32_chains2_gaudi2_o_end},
+    // h115/D16: the dense ADD with the tail group predicated
+    {_binary___add_f32_tail_gaudi2_o_start, _binary___add_f32_tail_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -151,6 +153,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_flash_attn_ext_f32_cephes",
     "ggml_gemv_q5_k_lanes_gu",
     "ggml_flash_attn_ext_f32_chains2",
+    "ggml_add_f32_tail",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -205,7 +208,8 @@ tpc_lib_api::GlueCodeReturn copy_elf(const blob &                     b,
 // ---- per-kernel instantiation --------------------------------------------
 
 tpc_lib_api::GlueCodeReturn instantiate_add_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+                                                tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                uint32_t                                 kernel) {
     using namespace tpc_lib_api;
     if (!validate_2in_1out(in_defs, DATA_F32, DATA_F32, DATA_F32)) {
         return GLUE_INCOMPATIBLE_DATA_TYPE;
@@ -227,7 +231,7 @@ tpc_lib_api::GlueCodeReturn instantiate_add_f32(const tpc_lib_api::HabanaKernelP
     map_dim0_vec64(out_defs->inputTensorAccessPattern[1]);
     map_dim0_vec64(out_defs->outputTensorAccessPattern[0]);
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_ADD_F32], out_defs);
+    return copy_elf(blobs[kernel], out_defs);
 }
 
 // qwen3.5 hybrid ladder: flat 1-D f32 elementwise kernels. SCALE carries a
@@ -2020,7 +2024,9 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
         if (strcmp(in_defs->guid.name, ggml::gaudi::glue::kernel_names[i]) == 0) {
             switch (i) {
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_ADD_F32:
-                    return ggml::gaudi::glue::instantiate_add_f32(in_defs, out_defs);
+                    return ggml::gaudi::glue::instantiate_add_f32(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_ADD_F32_TAIL:
+                    return ggml::gaudi::glue::instantiate_add_f32(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32:
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16:

@@ -169,7 +169,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // at decode (even gqa). Own ELF so the shipped and stage-(a) bodies stay
     // the card A/B controls by name.
     GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2 = 59,
-    GGML_GAUDI2_KERNEL_COUNT    = 60,
+    // h115/D16: the dense ADD with the tail group stored through
+    // v_f32_st_tnsr_partial. Own ELF so the dense body and its dispatch prefix
+    // stay the A/B control; selected by name only when nelements % 64 != 0.
+    GGML_GAUDI2_KERNEL_ADD_F32_TAIL = 60,
+    GGML_GAUDI2_KERNEL_COUNT    = 61,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

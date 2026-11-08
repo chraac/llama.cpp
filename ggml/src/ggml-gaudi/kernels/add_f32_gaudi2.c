@@ -1,9 +1,11 @@
 // add_f32_gaudi2.c — elementwise ADD, f32 (H2 walking skeleton).
 //
 // Index space: dim0 = ceil(N / 64) instances, one float64 (64-lane) vector
-// each — matching the glue's indexSpaceGeometry. OOB lanes on the tail
-// instance are clamped by the tensor unit (same contract the official
-// Habana_Custom_Kernel add kernel relies on), so no tail special-casing.
+// each — matching the glue's indexSpaceGeometry. The tensor unit does NOT
+// clamp out-of-bounds lanes: h64 measured this body writing 48 * 192 B past a
+// 48-element output, which is why the dispatch refuses
+// `nelements % 64 != 0` (ggml-gaudi.cpp). The non-multiple-of-64 form runs
+// through add_f32_tail_gaudi2.c, which predicates its last group (h115/D16).
 //
 // Structure follows kernels/include/add_f32.h from
 // github.com/HabanaAI/Habana_Custom_Kernel (Apache-2.0), simplified for our

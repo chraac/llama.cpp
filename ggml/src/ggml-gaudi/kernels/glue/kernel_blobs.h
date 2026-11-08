@@ -10,6 +10,10 @@
 extern "C" {
 extern unsigned char _binary___add_f32_gaudi2_o_start[];
 extern unsigned char _binary___add_f32_gaudi2_o_end[];
+// h115/D16: the dense ADD with the last group through a partial store, so a
+// non-multiple-of-64 same-shape ADD stops running as CPU splits.
+extern unsigned char _binary___add_f32_tail_gaudi2_o_start[];
+extern unsigned char _binary___add_f32_tail_gaudi2_o_end[];
 extern unsigned char _binary___gemv_f32_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f32_gaudi2_o_end[];
 extern unsigned char _binary___gemv_bf16_gaudi2_o_start[];

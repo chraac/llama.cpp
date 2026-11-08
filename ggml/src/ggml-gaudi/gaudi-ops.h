@@ -62,6 +62,11 @@ bool gaudi_vk_flush(ggml::gaudi::launcher & l);
 bool gaudi_gdn_block_flush(ggml::gaudi::launcher & l);
 bool gaudi_gdn_block_enabled();
 
+// h115/D16: the tail-predicated ADD body (own ELF, partial store on the last
+// 64-lane group). Opt-in until the card A/B: GGML_GAUDI_ADD_TAIL=1 enables;
+// unset or "0" keeps the dense body's `nelements % 64 == 0` predicate.
+bool gaudi_add_tail_enabled();
+
 namespace ggml::gaudi {
 // create-or-get the N-fastest device copy of a GEMV weight (0 on failure)
 uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w);
