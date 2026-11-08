@@ -8470,8 +8470,15 @@ static bool spmu_fa_fixture_open(spmu_fa_fixture & f, const char * tag) {
     // rung_fattn_kv's descriptor verbatim: K/V {DK, heads, n_kv}, head stride
     // spanning a whole head's rows
     const uint32_t head_stride = dk * kv;
+    // h115: body seam. The bare name is the original LUT-exp ELF; h113 shipped
+    // ..._chains2 as the dispatch default, so the fingerprint table needs a way
+    // to point this fixture at each ELF. Default unchanged.
+    const char * fa_kernel = getenv("GAUDI_SPMU_FA_KERNEL");
+    if (fa_kernel == nullptr || fa_kernel[0] == '\0') {
+        fa_kernel = "ggml_flash_attn_ext_f32";
+    }
     f.d               = {};
-    f.d.kernel_name   = "ggml_flash_attn_ext_f32";
+    f.d.kernel_name   = fa_kernel;
     f.d.index_space[0] = nq * nt;
     f.d.index_space[1] = nt;
     f.d.tensors[0]     = { q_va, { dk, nt, nq, 0, 0 }, 4, { 1, dk, (uint32_t) (dk * nt), 0, 0 } };
@@ -8507,9 +8514,9 @@ static bool spmu_fa_fixture_open(spmu_fa_fixture & f, const char * tag) {
         }
     }
 
-    printf("[%s] fa stimulus: kernel=ggml_flash_attn_ext_f32 kv=%u nhk=%u gqa=%u dk=%u nt=%u parts=%u"
+    printf("[%s] fa stimulus: kernel=%s kv=%u nhk=%u gqa=%u dk=%u nt=%u parts=%u"
            " mask=0x%x (dcore %u) warmup %u\n",
-           tag, kv, nhk, gqa, dk, nt, f.parts, f.mask, f.dcore, f.warm);
+           tag, fa_kernel, kv, nhk, gqa, dk, nt, f.parts, f.mask, f.dcore, f.warm);
     return true;
 }
 
