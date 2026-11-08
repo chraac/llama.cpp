@@ -2522,14 +2522,18 @@ bool gaudi_gdn_block_enabled() {
     return gdn_block_on();
 }
 
-// h115/D16: the tail-predicated ADD body. Opt-in (GGML_GAUDI_ADD_TAIL=1), so
-// the dense path keeps the whole-vector store and its `% 64` predicate until
-// the card A/B says the tail form ships. env_on() would read "0" as ON, so the
-// check is explicit. Read once: this sits on the per-dispatch path.
+// h115/D16: the tail-predicated ADD body. SHIPPED ON (h115's card A/B, dev
+// build 74b781699): 27B Q4_0 -nkvo 0 tg16 8.28 -> 8.54 t/s (+3.14 %) and, in
+// the reversed arm order, 8.35 -> 8.63 (+3.35 %); pp32 47.95 -> 47.86 /
+// 47.89 -> 47.77 (flat, -0.19 % / -0.25 %). Engagement: 144
+// ggml_add_f32_tail launches in the ON descriptor dump; greedy text
+// bit-identical (f32 add is exact); MUL_MAT 533/533; determinism 8/8.
+// "GGML_GAUDI_ADD_TAIL=0" is the same-binary A/B (the dense body + the % 64
+// predicate). Read once: this sits on the per-dispatch path.
 bool gaudi_add_tail_enabled() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_ADD_TAIL");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }

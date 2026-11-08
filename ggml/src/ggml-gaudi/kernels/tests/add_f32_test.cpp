@@ -96,9 +96,11 @@ static void run_tail_case(uint64_t n, uint64_t alloc) {
 
     SimTensor a({n}, tpc_lib_api::DATA_F32);
     SimTensor b({n}, tpc_lib_api::DATA_F32);
-    // the output allocation is larger than the op, so the lanes the store must
-    // not touch hold a sentinel the check can see
-    SimTensor o({alloc}, tpc_lib_api::DATA_F32);
+    // the declared output is n elements; the BACKING allocation is larger, so
+    // the lanes past n hold a sentinel a full 64-lane store would overwrite.
+    // (A {alloc}-element descriptor would fail the glue's equal-extent check.)
+    SimTensor o({n}, tpc_lib_api::DATA_F32);
+    o.data.resize((size_t) alloc * 4, 0);
 
     const float sentinel = -1.0f / 3.0f;
     for (uint64_t i = n; i < alloc; i++) {
@@ -119,11 +121,7 @@ static void run_tail_case(uint64_t n, uint64_t alloc) {
 
     ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_ADD_F32_TAIL), tpc_lib_api::GLUE_SUCCESS);
 
-    // the glue validates equal dim0 extents; the output descriptor therefore
-    // declares n even though its host allocation is `alloc`
-    tpc_tests::TensorDesc2 od = o.descriptor();
-    od.dimDescriptors[0].size = (uint32_t) n;
-    std::vector<tpc_tests::TensorDesc2> descs = {a.descriptor(), b.descriptor(), od};
+    std::vector<tpc_tests::TensorDesc2> descs = {a.descriptor(), b.descriptor(), o.descriptor()};
     h.run(descs);
 
     for (uint64_t i = 0; i < n; i++) {

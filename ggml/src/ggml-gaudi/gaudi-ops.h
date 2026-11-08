@@ -63,8 +63,8 @@ bool gaudi_gdn_block_flush(ggml::gaudi::launcher & l);
 bool gaudi_gdn_block_enabled();
 
 // h115/D16: the tail-predicated ADD body (own ELF, partial store on the last
-// 64-lane group). Opt-in until the card A/B: GGML_GAUDI_ADD_TAIL=1 enables;
-// unset or "0" keeps the dense body's `nelements % 64 == 0` predicate.
+// 64-lane group). Shipped as the default for a non-multiple-of-64 same-shape
+// ADD; "GGML_GAUDI_ADD_TAIL=0" restores the dense body's `% 64` predicate.
 bool gaudi_add_tail_enabled();
 
 namespace ggml::gaudi {
