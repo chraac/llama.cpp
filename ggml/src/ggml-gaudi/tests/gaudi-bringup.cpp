@@ -8207,6 +8207,7 @@ struct spmu_q4x_fixture {
     launcher *        l    = nullptr;
     gaudi_launch_desc d    = {};
     std::string       kname;
+    std::string       kname_override;  // set by a body alias (q4_0_zp)
     int               kind = 0;  // 0 = q4_0, 1 = q4_K, 2 = q5_K
     uint32_t          k    = 0;
     uint32_t          n    = 0;
@@ -8234,8 +8235,13 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
         f.kind = 1;
     } else if (strcmp(body, "q5_k") == 0) {
         f.kind = 2;
+    } else if (strcmp(body, "q4_0_zp") == 0) {
+        f.kind = 0;
+        f.kname_override = "ggml_gemv_q4_0_zp";  // the SHIPPED decode default; bare q4_0 is the legacy sub-form control
+        // fall through with kind 0: same planes, same descriptor, same reference
+        // (the zp is the MAC's -8 immediate; the arithmetic is identical)
     } else {
-        printf("[%s FAIL] unknown GAUDI_SPMU_Q4X_BODY '%s' (q4_0 | q4_k | q5_k)\n", tag, body);
+        printf("[%s FAIL] unknown GAUDI_SPMU_Q4X_BODY '%s' (q4_0 | q4_0_zp | q4_k | q5_k)\n", tag, body);
         return false;
     }
     const uint32_t k = gemv_env_u32("GAUDI_Q4X_K", 14336);
@@ -8362,7 +8368,7 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
         return false;
     }
     static const char * kname_for[3] = { "ggml_gemv_q4_0_lanes", "ggml_gemv_q4_k_lanes", "ggml_gemv_q5_k_lanes" };
-    f.kname = kname_for[f.kind];
+    f.kname = f.kname_override.empty() ? kname_for[f.kind] : f.kname_override;
 
     f.d = {};
     f.d.kernel_name   = f.kname.c_str();
