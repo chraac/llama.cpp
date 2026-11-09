@@ -7872,7 +7872,19 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
         return false;
     }
     char kb[40];
-    if (shipped_splitk) {
+    // 2026-11-09: the K2 unroll sweep re-run. GAUDI_SPMU_Q8_KERNEL points this
+    // fixture at a split-1 probe body (ggml_gemv_q8_0_k2_u{1,2,4,8,16}); the
+    // k2 bodies take the same planes and descriptor as the lanes body and are
+    // bit-identical in arithmetic. Only legal on the split-1 path.
+    const char * q8name = getenv("GAUDI_SPMU_Q8_KERNEL");
+    if (q8name != nullptr && q8name[0] != '\0') {
+        if (shipped_splitk || f.splitk != 0) {
+            printf("[%s FAIL] GAUDI_SPMU_Q8_KERNEL is a split-1-only knob (shipped_splitk=%d splitk=%u)\n",
+                   tag, (int) shipped_splitk, f.splitk);
+            return false;
+        }
+        f.kname = q8name;
+    } else if (shipped_splitk) {
         f.kname = "ggml_gemv_q8_0_lanes_splitk4";
     } else if (f.splitk != 0) {
         snprintf(kb, sizeof(kb), "ggml_gemv_q8_0_splitk%u", f.splitk);
