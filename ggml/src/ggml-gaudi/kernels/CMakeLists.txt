@@ -39,7 +39,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 # silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
 # loop below.
-foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 cast_f32_to_bf16 cast_f32_to_f16 gated_delta_net_f32 gdn_block_f32 flash_attn_ext_f32 wait_so wait_idx wait_nop signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemm_f16_wide_tok gemv_q8_0_lanes gemv_q8_0_lanes_gu gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_lanes_gu2 gemv_q4_0_lanes_gu1p gemv_q4_0_gu1 gemv_q4_0_lanes_guw gemv_q4_0_lanes_gu4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes gemv_q5_k_lanes_gu gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
+foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 cast_f32_to_bf16 cast_f32_to_f16 gated_delta_net_f32 gated_delta_net_f32_uj8 gdn_block_f32 flash_attn_ext_f32 wait_so wait_idx wait_nop signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemm_f16_wide_tok gemv_q8_0_lanes gemv_q8_0_lanes_gu gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_lanes_gu2 gemv_q4_0_lanes_gu1p gemv_q4_0_gu1 gemv_q4_0_lanes_guw gemv_q4_0_lanes_gu4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes gemv_q5_k_lanes_gu gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     #
@@ -139,6 +139,27 @@ if (TPC_OBJDUMP)
         VERBATIM)
     add_custom_target(gdn_block_f32-no-vlm DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gdn_block_f32_gaudi2.vlm-ok)
     add_dependencies(gdn_block_f32-elf gdn_block_f32-no-vlm)
+endif()
+
+# h139: the GDN unroll-8 body (h21/h131 candidate). Own ELF so the shipped 2-row
+# body stays the card A/B control by name (GGML_GAUDI_GDN_KERNEL). The
+# single-file -spill-count gate measured 0 VLM / 200 B SLM (the SLM is the
+# per-token scalar/descriptor setup, none inside either row loop; recorded in
+# spill_budgets.cmake). A VLM spill here is sim-invisible and computes garbage
+# on the card (the h14/h37 trap), so the built artefact is gated.
+if (TPC_OBJDUMP)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gated_delta_net_f32_uj8_gaudi2.vlm-ok
+        COMMAND ${CMAKE_COMMAND}
+                -DASM=${CMAKE_CURRENT_BINARY_DIR}/gated_delta_net_f32_uj8_gaudi2.tpcasm
+                -DKERNEL=gated_delta_net_f32_uj8_gaudi2
+                "-DWHY=h139: the unroll-8 body measured 0 VLM / 200 B SLM setup-only spill on the single-file gate; a VLM spill is sim-invisible and computes garbage on the card. Keep the row loop spill-free."
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/gated_delta_net_f32_uj8_gaudi2.vlm-ok
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gated_delta_net_f32_uj8_gaudi2.tpcasm
+                ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        VERBATIM)
+    add_custom_target(gated_delta_net_f32_uj8-no-vlm
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gated_delta_net_f32_uj8_gaudi2.vlm-ok)
 endif()
 
 # h39: guard the delta block against a TPC LUT-cache overflow. Same shape as the
@@ -1282,7 +1303,7 @@ add_test(NAME vlm_gate_selftest
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
-foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 flash_attn_ext_f32_cephes flash_attn_ext_f32_chains2 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_tok2 gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes_gu gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2 gemv_q8_0_lanes_splitk4_tok2_diet gemv_q8_0_lanes_splitk4_tok2_adiet gemv_f32_tok2 gemv_f32_tok4 gemv_q6_k_lanes_hoist gemv_q6_k_tok4_uj2 gemv_q6_k_tok4_uj2_diet gemm_f16_wide_tok)
+foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 flash_attn_ext_f32_cephes flash_attn_ext_f32_chains2 gemv_f32 gemv_bf16 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q8_0_lanes gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_tok2 gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes_gu gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2 gemv_q8_0_lanes_splitk4_tok2_diet gemv_q8_0_lanes_splitk4_tok2_adiet gemv_f32_tok2 gemv_f32_tok4 gemv_q6_k_lanes_hoist gemv_q6_k_tok4_uj2 gemv_q6_k_tok4_uj2_diet gemm_f16_wide_tok)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null
@@ -1351,11 +1372,11 @@ target_include_directories(ggml_gaudi_kernels_glue PRIVATE
 # so hanging the gates here makes them run in a BUILD_TARGETS build instead of
 # adding two more targets to the builder.
 if (TPC_OBJDUMP)
-    add_dependencies(ggml_gaudi_kernels_glue gemv_f32_vlm_check reduce_splitk_vlm_check)
+    add_dependencies(ggml_gaudi_kernels_glue gemv_f32_vlm_check reduce_splitk_vlm_check gated_delta_net_f32_uj8-no-vlm)
 endif()
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
-foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q8_0 gemv_mxfp4 gemv_q6_k gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32 gemm_f16_wide_tok)
+foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q8_0 gemv_mxfp4 gemv_q6_k gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32 gemm_f16_wide_tok)
     add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue

@@ -92,6 +92,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___add_f32_tail_gaudi2_o_start, _binary___add_f32_tail_gaudi2_o_end},
     // h133: the f16 token-tile prefill GEMM (K2_N=8, rows in lanes)
     {_binary___gemm_f16_wide_tok_gaudi2_o_start, _binary___gemm_f16_wide_tok_gaudi2_o_end},
+    // h139: the GDN unroll-8 body (own ELF; the shipped body stays the A/B control)
+    {_binary___gated_delta_net_f32_uj8_gaudi2_o_start, _binary___gated_delta_net_f32_uj8_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -157,6 +159,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_flash_attn_ext_f32_chains2",
     "ggml_add_f32_tail",
     "ggml_gemm_f16_wide_tok_gaudi2",
+    "ggml_gated_delta_net_f32_uj8_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1900,8 +1903,14 @@ tpc_lib_api::GlueCodeReturn instantiate_shuffle_transpose_f32(const tpc_lib_api:
 // Index space: dim0 = heads. Every operand is declared whole-plane: a work
 // point reads its head's full state plane and the q/k rows the head group maps
 // to, so the access pattern is a range, not a slice (the h19 trap).
-tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                            tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+//
+// h139: `blob_idx` selects the embedded ELF (the shipped 2-row body or the
+// unroll-8 body). The shape validation and index space are identical -- the two
+// sources differ only in the row-loop structure -- so they share this body.
+static tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32_impl(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs,
+    uint32_t                                 blob_idx) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 6 || in_defs->outputTensorNr != 2) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -1972,7 +1981,24 @@ tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32(const tpc_lib_api::H
         }
     }
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32], out_defs);
+    return copy_elf(blobs[blob_idx], out_defs);
+}
+
+// h139: the shipped body stays the default; the unroll-8 body is selectable by
+// name (GGML_GAUDI_GDN_KERNEL) and by the sim's own enum. Both run the same
+// arithmetic and the same descriptors.
+tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_gated_delta_net_f32_impl(
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32);
+}
+
+tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32_uj8(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_gated_delta_net_f32_impl(
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_UJ8);
 }
 
 // h37: the whole delta-net tower as one launch.
@@ -2250,6 +2276,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_copy_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32:
                     return ggml::gaudi::glue::instantiate_gated_delta_net_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_UJ8:
+                    return ggml::gaudi::glue::instantiate_gated_delta_net_f32_uj8(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GDN_BLOCK_F32:
                     return ggml::gaudi::glue::instantiate_gdn_block_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CONCAT_F32:

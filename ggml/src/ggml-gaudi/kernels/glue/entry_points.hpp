@@ -177,7 +177,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // one f16 weight load, K2_N=8 column accumulators (f16 MAC, f32 acc).
     // Own ELF; the decode GEMV stays the control by name.
     GGML_GAUDI2_KERNEL_GEMM_F16_WIDE_TOK = 61,
-    GGML_GAUDI2_KERNEL_COUNT    = 62,
+    // h139: the gated-delta body with the token pass written out for s_in/s_out
+    // and a one-row `#pragma unroll 8` loop (h21/h131 candidate: 327,810 vs
+    // 371,206 sim cycles). Own ELF so the shipped 2-row body stays the A/B
+    // control by name (GGML_GAUDI_GDN_KERNEL).
+    GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_UJ8 = 62,
+    GGML_GAUDI2_KERNEL_COUNT    = 63,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

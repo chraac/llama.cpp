@@ -3091,7 +3091,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 };
 
                 ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = "ggml_gated_delta_net_f32";
+                // h139: A/B seam -- empty/unset selects the shipped 2-row body;
+                // "ggml_gated_delta_net_f32_uj8" selects the unroll-8 ELF (the
+                // loader strips the ggml_ prefix and appends _gaudi2.o, so this
+                // resolves to kernels/gated_delta_net_f32_uj8_gaudi2.o). Magic
+                // static: one getenv for the process; this sits on the
+                // per-dispatch path.
+                static const char * const gdn_env = getenv("GGML_GAUDI_GDN_KERNEL");
+                d.kernel_name = (gdn_env != nullptr && gdn_env[0] != '\0')
+                                    ? gdn_env : "ggml_gated_delta_net_f32";
                 // one item per (head, row block): the item-count curve is the
                 // measured lever on this part (K27). Keep in sync with
                 // GDN_ROW_BLOCKS in the kernel and GGML_GAUDI_GDN_ROW_BLOCKS

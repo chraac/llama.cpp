@@ -107,6 +107,10 @@ extern unsigned char _binary___copy_f32_gaudi2_o_start[];
 extern unsigned char _binary___copy_f32_gaudi2_o_end[];
 extern unsigned char _binary___gated_delta_net_f32_gaudi2_o_start[];
 extern unsigned char _binary___gated_delta_net_f32_gaudi2_o_end[];
+// h139: the same op with the token pass written out for s_in/s_out and a one-row
+// `#pragma unroll 8` loop. Own ELF so the shipped body stays the A/B control.
+extern unsigned char _binary___gated_delta_net_f32_uj8_gaudi2_o_start[];
+extern unsigned char _binary___gated_delta_net_f32_uj8_gaudi2_o_end[];
 // h37: the whole delta-net tower in one launch (gates + norms + recurrence)
 extern unsigned char _binary___gdn_block_f32_gaudi2_o_start[];
 extern unsigned char _binary___gdn_block_f32_gaudi2_o_end[];

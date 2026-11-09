@@ -47,6 +47,13 @@ set(SPILL_BUDGETS
     "gemv_q6_k_tok4_uj8          40 18432   80"
     "gemv_q6_k_tok4_uj2_diet     40  2560    0"
     # ---- SLM-only spills ---------------------------------------------------
+    # h139: the GDN unroll-8 body -- 0 VLM; the 200 B SLM is the per-token
+    # scalar/descriptor setup materialized once per token pass, with zero plain
+    # SLM instructions inside either binding row loop (single-file -spill-count
+    # at the shipping -O2 flags, 2026-11-09). 41 VRF (default 40) is the same
+    # allocator pressure; recorded so the counted gate accepts the measured body
+    # instead of failing on the setup spill.
+    "gated_delta_net_f32_uj8    41     0  200"
     "gemv_q8_0_lanes_gu          20     0   28"
     "gemv_q4_0_lanes_gu          27     0   40"
     "gemv_q4_0_lanes_guw         27     0   40"
