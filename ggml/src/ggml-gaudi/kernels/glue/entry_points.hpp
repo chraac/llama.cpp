@@ -182,7 +182,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // 371,206 sim cycles). Own ELF so the shipped 2-row body stays the A/B
     // control by name (GGML_GAUDI_GDN_KERNEL).
     GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_UJ8 = 62,
-    GGML_GAUDI2_KERNEL_COUNT    = 63,
+    // h140: the narrow f16 GEMV body (f16 weights, f32 activation) — the
+    // GGML_GAUDI_WIDE_ACT=0 A/B arm. h133 measured the 128-lane f16 tensor
+    // load de-interleaves; this body may not compensate for it.
+    GGML_GAUDI2_KERNEL_GEMV_F16 = 63,
+    GGML_GAUDI2_KERNEL_COUNT    = 64,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

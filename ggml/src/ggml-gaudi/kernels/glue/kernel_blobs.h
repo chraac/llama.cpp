@@ -18,6 +18,10 @@ extern unsigned char _binary___gemv_f32_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f32_gaudi2_o_end[];
 extern unsigned char _binary___gemv_bf16_gaudi2_o_start[];
 extern unsigned char _binary___gemv_bf16_gaudi2_o_end[];
+// h140: the narrow f16 GEMV body (f16 weights, f32 activation; the
+// GGML_GAUDI_WIDE_ACT=0 A/B arm)
+extern unsigned char _binary___gemv_f16_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f16_gaudi2_o_end[];
 // H4 Phase 2 (K1): block GEMV variants (one source, -DGEMV_BLOCK_R)
 extern unsigned char _binary___gemv_f32_r2_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f32_r2_gaudi2_o_end[];

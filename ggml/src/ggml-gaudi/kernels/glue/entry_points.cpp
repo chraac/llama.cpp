@@ -94,6 +94,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemm_f16_wide_tok_gaudi2_o_start, _binary___gemm_f16_wide_tok_gaudi2_o_end},
     // h139: the GDN unroll-8 body (own ELF; the shipped body stays the A/B control)
     {_binary___gated_delta_net_f32_uj8_gaudi2_o_start, _binary___gated_delta_net_f32_uj8_gaudi2_o_end},
+    // h140: the narrow f16 GEMV body (f16 weights, f32 activation)
+    {_binary___gemv_f16_gaudi2_o_start, _binary___gemv_f16_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -160,6 +162,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_add_f32_tail",
     "ggml_gemm_f16_wide_tok_gaudi2",
     "ggml_gated_delta_net_f32_uj8_gaudi2",
+    "ggml_gemv_f16",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -299,7 +302,8 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
                                              uint32_t                               kernel) {
     using namespace tpc_lib_api;
     const bool bf16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16);
-    if (!validate_2in_1out(in_defs, DATA_F32, bf16 ? DATA_BF16 : DATA_F32, DATA_F32)) {
+    const bool f16  = (kernel == GGML_GAUDI2_KERNEL_GEMV_F16);
+    if (!validate_2in_1out(in_defs, DATA_F32, bf16 ? DATA_BF16 : (f16 ? DATA_F16 : DATA_F32), DATA_F32)) {
         return GLUE_INCOMPATIBLE_DATA_TYPE;
     }
 
@@ -2123,6 +2127,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32:
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16:
+                    return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16:
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R2:
                     return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 2);
