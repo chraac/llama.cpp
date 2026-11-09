@@ -29,8 +29,25 @@
 #error "K2_UQ must be 1, 2, 4, 8 or 16"
 #endif
 
+// 2026-11-09 chain probe: K2_NC=2 splits the block's 16 j steps across TWO
+// int256 accumulators (even steps -> ia0, odd -> ia1) and merges them with an
+// exact int add before the convert. Every product still lands in int32 (each
+// chain covers 16 MACs of <= 32*63*127), and int32 addition is associative,
+// so the result is BIT-IDENTICAL to the single-chain form. The u8 A/B
+// (2026-11-09) showed per-item LOAD pipelining buys ~0.5 % deployed; this
+// tests whether per-item ACCUMULATOR chains are the deployed binder (the
+// FA 2-chain precedent). K2_NC defaults to 1, which leaves the k2_u*
+// objects byte-identical.
+#ifndef K2_NC
+#define K2_NC 1
+#endif
+#if K2_NC != 1 && K2_NC != 2
+#error "K2_NC must be 1 or 2"
+#endif
+
 // One j step: two consecutive k of the 32-element block, one int8 x2 MAC.
-#define Q8_0_STEP(jj)                                                          \
+// `iac` is the accumulator register the step folds into (K2_NC's chain).
+#define Q8_0_STEP_A(jj, iac)                                                   \
     {                                                                          \
         const int  s_ka = k0 + 2 * (jj);                                       \
         const int  s_kb = s_ka + 1;                                            \
@@ -42,8 +59,16 @@
         const char256 s_wv0 = v_i8_ld_tnsr_b(s_wa, w_q);                       \
         const char256 s_xv1 = v_i8_ld_g(gen_addr(s_xc, x_q));                  \
         const char256 s_wv1 = v_i8_ld_tnsr_b(s_wc, w_q);                       \
-        ia = v_i8_mac_x2_b(s_xv0, s_wv0, s_xv1, s_wv1, ia);                    \
+        iac = v_i8_mac_x2_b(s_xv0, s_wv0, s_xv1, s_wv1, iac);                  \
     }
+
+#if K2_NC == 2
+#define Q8_0_STEP_EVEN(jj) Q8_0_STEP_A(jj, ia0)
+#define Q8_0_STEP_ODD(jj)  Q8_0_STEP_A(jj, ia1)
+#else
+#define Q8_0_STEP_EVEN(jj) Q8_0_STEP_A(jj, ia)
+#define Q8_0_STEP_ODD(jj)  Q8_0_STEP_A(jj, ia)
+#endif
 
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
@@ -84,37 +109,52 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 const int5    xb = {b, c, 0, 0, 0};
                 const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
 
+#if K2_NC == 2
+                int256 ia0 = {0, 0, 0, 0};
+                int256 ia1 = {0, 0, 0, 0};
+#else
                 int256 ia = {0, 0, 0, 0};
+#endif
 
                 for (int jg = 0; jg < 16; jg += K2_UQ)
                 {
-                    Q8_0_STEP(jg + 0)
+                    Q8_0_STEP_EVEN(jg + 0)
 #if K2_UQ >= 2
-                    Q8_0_STEP(jg + 1)
+                    Q8_0_STEP_ODD(jg + 1)
 #endif
 #if K2_UQ >= 4
-                    Q8_0_STEP(jg + 2)
-                    Q8_0_STEP(jg + 3)
+                    Q8_0_STEP_EVEN(jg + 2)
+                    Q8_0_STEP_ODD(jg + 3)
 #endif
 #if K2_UQ >= 8
-                    Q8_0_STEP(jg + 4)
-                    Q8_0_STEP(jg + 5)
-                    Q8_0_STEP(jg + 6)
-                    Q8_0_STEP(jg + 7)
+                    Q8_0_STEP_EVEN(jg + 4)
+                    Q8_0_STEP_ODD(jg + 5)
+                    Q8_0_STEP_EVEN(jg + 6)
+                    Q8_0_STEP_ODD(jg + 7)
 #endif
 #if K2_UQ >= 16
-                    Q8_0_STEP(jg + 8)
-                    Q8_0_STEP(jg + 9)
-                    Q8_0_STEP(jg + 10)
-                    Q8_0_STEP(jg + 11)
-                    Q8_0_STEP(jg + 12)
-                    Q8_0_STEP(jg + 13)
-                    Q8_0_STEP(jg + 14)
-                    Q8_0_STEP(jg + 15)
+                    Q8_0_STEP_EVEN(jg + 8)
+                    Q8_0_STEP_ODD(jg + 9)
+                    Q8_0_STEP_EVEN(jg + 10)
+                    Q8_0_STEP_ODD(jg + 11)
+                    Q8_0_STEP_EVEN(jg + 12)
+                    Q8_0_STEP_ODD(jg + 13)
+                    Q8_0_STEP_EVEN(jg + 14)
+                    Q8_0_STEP_ODD(jg + 15)
 #endif
                 }
 
+#if K2_NC == 2
+                // exact merge: each chain covers 16 MACs of <= 32*63*127
+                // (~516k) and int->f32 is exact to 2^24, so convert+add
+                // reproduces the single-chain convert bit-for-bit
+                const float256 b0 = convert_int256_to_float256(ia0, SW_LINEAR);
+                const float256 b1 = convert_int256_to_float256(ia1, SW_LINEAR);
+                const float256 bs = { v_f32_add_b(b0.v1, b1.v1), v_f32_add_b(b0.v2, b1.v2),
+                                      v_f32_add_b(b0.v3, b1.v3), v_f32_add_b(b0.v4, b1.v4) };
+#else
                 const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
+#endif
                 acc0 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl.v1), xs, acc0);
                 acc1 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl.v2), xs, acc1);
                 acc2 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh.v1), xs, acc2);
