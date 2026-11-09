@@ -3713,8 +3713,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                                              : (q8k_on ? q8k
                                                                        : (q8_tok ? "ggml_gemv_q8_0_lanes_tok4"
                                                                                  : "ggml_gemv_q8_0_lanes"))));
-                    d.index_space[0] = nrb * (use_splitk ? split_s : 1u);
-                    d.index_space[1] = n_tok;
+                    // h138: the column-split Q4_0 prefill body folds the column
+                    // tile into dim0 (one item per row block x column tile), so
+                    // it needs a flat index space instead of dim1 = n_tok.
+                    const bool q4t_csplit = q4 && q4_tok && q4t_on &&
+                        strcmp(q4t, "ggml_gemv_q4_0_lanes_tok_zw4_csplit") == 0;
+                    d.index_space[0] = q4t_csplit
+                                           ? nrb * ((n_tok + 3) / 4)
+                                           : nrb * (use_splitk ? split_s : 1u);
+                    d.index_space[1] = q4t_csplit ? 1u : n_tok;
                     if (affine) {
                         // six operands: activation (q, scale, block sum) then
                         // weight (codes, scale, min), output last. Q4_K packs

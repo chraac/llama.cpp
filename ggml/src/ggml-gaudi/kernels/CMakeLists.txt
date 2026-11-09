@@ -717,6 +717,29 @@ add_custom_target(gemv_q4_0_lanes_tok_zw4-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_gaudi2.tpcasm)
 
+# h138: the same tile with one work item per (row block, column tile), i.e. the
+# column tile folded into the launcher's dim0 index space. A/B against the
+# shipped tile with
+# GGML_GAUDI_Q4_TOK_KERNEL=ggml_gemv_q4_0_lanes_tok_zw4_csplit.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_csplit_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_TOK=4 -DK2_UJ=4
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_lanes_tok_zw4_csplit_gaudi2.c
+            -o ./gemv_q4_0_lanes_tok_zw4_csplit_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_lanes_tok_zw4_csplit_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_csplit_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_q4_0_lanes_tok_zw4_csplit_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_csplit_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_csplit_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_q4_0_lanes_tok_zw4_csplit-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_csplit_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_zw4_csplit_gaudi2.tpcasm)
+
 # K27 latency probes on the shipped Q4_0 decode kernel: SW_PD (prefetch disable)
 # as a hardware-prefetcher diagnostic, and an explicit 4-block-ahead SW_L2
 # prefetch. A/B with GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_{pdpd,pf4}.
