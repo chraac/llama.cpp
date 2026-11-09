@@ -132,3 +132,39 @@ TEST(GemmF16WideTokGaudi2, ExactWeights) {
         }
     }
 }
+
+// Lane-map diagnostic: x = 1, w(row, kk) = row. out(row, c) = K * row, so the
+// printed vector is the weight load's lane -> row map (any permutation shows).
+TEST(GemmF16WideTokGaudi2, LaneMap) {
+    SimHarness h;
+    const uint64_t k = 64, n = 128, nc = 8;
+    SimTensor x({k, nc}, tpc_lib_api::DATA_F16);
+    SimTensor w({n, k}, tpc_lib_api::DATA_F16);
+    SimTensor o({n, nc}, tpc_lib_api::DATA_F32);
+
+    for (uint64_t i = 0; i < k * nc; i++) {
+        x.f16()[i] = simtest::f32_to_f16_bits(1.0f);
+    }
+    for (uint64_t row = 0; row < n; row++) {
+        for (uint64_t kk = 0; kk < k; kk++) {
+            w.f16()[(size_t) row + (size_t) kk * n] = simtest::f32_to_f16_bits((float) row);
+        }
+    }
+
+    h.in_defs.inputTensorNr = 2;
+    h.load_tensor(&h.in_defs.inputTensors[0], x);
+    h.load_tensor(&h.in_defs.inputTensors[1], w);
+    h.in_defs.outputTensorNr = 1;
+    h.load_tensor(&h.in_defs.outputTensors[0], o);
+    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_GEMM_F16_WIDE_TOK), tpc_lib_api::GLUE_SUCCESS);
+    std::vector<tpc_tests::TensorDesc2> descs = {x.descriptor(), w.descriptor(), o.descriptor()};
+    h.run(descs);
+
+    printf("[h133] lane map lo:");
+    for (uint64_t r = 0; r < 8; r++) printf(" %g", (double) (o.f32()[r] / 64.0f));
+    printf("\n[h133] lane map hi:");
+    for (uint64_t r = 64; r < 72; r++) printf(" %g", (double) (o.f32()[r] / 64.0f));
+    printf("\n[h133] col1 lo:");
+    for (uint64_t r = 0; r < 8; r++) printf(" %g", (double) (o.f32()[r + n] / 64.0f));
+    printf("\n");
+}
