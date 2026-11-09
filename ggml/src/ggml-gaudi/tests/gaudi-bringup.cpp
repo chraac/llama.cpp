@@ -10019,6 +10019,53 @@ int rung_fw_config_eng() {
     }
 
     const bringup_program prog = scal_init_build_config_program(cc);
+    // GAUDI_SCAL_AUX_VIA=1: deliver the AUX writes (ARC_NUM, the HBM0 window,
+    // SP0-SP2) as msg_longs from a PDMA qid to the GLOBAL AUX address - the
+    // vendor's own bring-up shape (hlthunk_tests_gaudi2.c gaudi2_arc_set_config
+    // submits exactly this from hltests_get_dma_down_qid). Rationale: our
+    // msg_short path through the engine QMAN completes but has never been
+    // verifiable, and msg_long to the global AUX *from the MME QMAN itself*
+    // faults with a CP AXI LBW error - the initiator is the difference.
+    if (getenv("GAUDI_SCAL_AUX_VIA") != nullptr &&
+        strcmp(getenv("GAUDI_SCAL_AUX_VIA"), "1") == 0) {
+        const uint64_t aux_glob = scal_init_dccm_block(core) + 0x8000;
+        uint64_t       hbm0     = cc.hbm_base_va;
+        if (const char * v = getenv("GAUDI_SCAL_HBM0_BASE"); v != nullptr && v[0] != '\0') {
+            hbm0 = strtoull(v, nullptr, 0);
+        }
+        const uint32_t aux_qid = gaudi2_pdma_qid(0);
+        cb::builder   ab;
+        ab.msg_long(aux_glob + 0x114, cc.core_id, cb::barrier::msg);                 // ARC_NUM
+        ab.msg_long(aux_glob + 0x154, (uint32_t) (hbm0 >> 32), cb::barrier::msg);    // HBM0_MSB
+        ab.msg_long(aux_glob + 0x150, (uint32_t) ((hbm0 & 0xFFFFFFFFull) >> 28),
+                    cb::barrier::msg);                                               // HBM0_LSB
+        ab.msg_long(aux_glob + 0x170, cc.hbm_offset, cb::barrier::msg);              // HBM0_OFFSET
+        ab.msg_long(aux_glob + 0x300, scal_init_fence_sp_value(cc), cb::barrier::msg);  // SP0
+        ab.msg_long(aux_glob + 0x304, cc.config_addr, cb::barrier::msg);             // SP1
+        ab.msg_long(aux_glob + 0x308, cc.config_size, cb::barrier::msg);             // SP2
+        if (!bringup_reset_qman(s, aux_qid, "FWC-AUX")) {
+            scal_init_release_hbm(fd, pool);
+            hlthunk_close(fd);
+            return 1;
+        }
+        hlthunk_session::cb_buffer acb;
+        uint32_t                   astatus = 0xFFFF;
+        const bool                 aok     = ab.bytes().size() > 0 && s.alloc_cb(acb, (uint32_t) ab.bytes().size());
+        const uint64_t             aseq    = aok ? (memcpy(acb.host, ab.bytes().data(), ab.bytes().size()),
+                                         s.submit(acb, (uint32_t) ab.bytes().size(), aux_qid)) : 0;
+        const bool adone = aseq != 0 && s.wait(aseq, g_timeout_us, &astatus);
+        if (aok) {
+            s.free_cb(acb);
+        }
+        printf("[FWC %s] aux-via-pdma: %u B of msg_long to 0x%llx on qid %u %s (status %u)\n",
+               adone ? "INFO" : "FAIL", (uint32_t) ab.bytes().size(), (unsigned long long) aux_glob, aux_qid,
+               adone ? "completed" : "did NOT complete", astatus);
+        if (!adone) {
+            scal_init_release_hbm(fd, pool);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
     if (const char * cp = getenv("GAUDI_M3B_DUMP_CFG"); cp != nullptr && cp[0] != '\0') {
         // byte-for-byte comparison against scal's captured program for the same
         // queue (hl_dump_submit.c capture, 2026-11-08)
@@ -10089,6 +10136,49 @@ int rung_fw_config_eng() {
     const bool force_run = getenv("GAUDI_M3B_FORCE_RUN") != nullptr &&
                            getenv("GAUDI_M3B_FORCE_RUN")[0] != '\0' &&
                            strcmp(getenv("GAUDI_M3B_FORCE_RUN"), "0") != 0;
+    // GAUDI_M3B_AUX_READBACK=1: verify the config program's AUX writes actually
+    // landed, through the same BAR-window mapping read_dccm uses (AUX =
+    // DCCM+0x8000). Every other verification path faults the device on this
+    // build: msg_long to the global AUX address and debugfs reads of internal
+    // addresses both raise PCIE_ADDR_DEC_ERR (event 412).
+    if (rc == 0 && env_flag("GAUDI_M3B_AUX_READBACK")) {
+        // The DCCM block mapping stops at 32 KB (AUX at +0x8000 is out of
+        // bounds - measured). Try the AUX block directly: map_context proves
+        // the MME-slave AUX blocks map fine via get_hw_block, so the engine
+        // ARC's AUX (same class) may too - the TPC ARC AUX refusal does not
+        // generalise.
+        const uint64_t aux_blk = scal_init_dccm_block(core) + 0x8000;
+        uint32_t      blk_size = 0;
+        uint64_t      handle   = 0;
+        if (hlthunk_get_hw_block(fd, aux_blk, &blk_size, &handle) != 0 || handle == 0 || blk_size == 0) {
+            printf("[FWC AUX] core %u: get_hw_block(0x%llx) refused (size %u)\n", core,
+                   (unsigned long long) aux_blk, blk_size);
+        } else {
+            void * p = mmap(nullptr, blk_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) handle);
+            if (p == MAP_FAILED) {
+                printf("[FWC AUX] core %u: aux mmap failed (size 0x%x)\n", core, blk_size);
+            } else {
+                struct aux_reg {
+                    const char * name;
+                    uint32_t     off;
+                };
+                static const aux_reg k_aux[] = {
+                    { "RUN_HALT_REQ", 0x100 }, { "RUN_HALT_ACK", 0x104 },
+                    { "HBM0_LSB", 0x150 },     { "HBM0_MSB", 0x154 },
+                    { "HBM0_OFFSET", 0x170 },  { "ARC_NUM", 0x114 },
+                    { "SP0", 0x300 },          { "SP1", 0x304 },
+                    { "SP2", 0x308 },          { "SP3", 0x30c },
+                };
+                for (const auto & r : k_aux) {
+                    if (r.off + 4 <= blk_size) {
+                        printf("[FWC AUX] core %u %-14s = 0x%08x\n", core, r.name,
+                               *(volatile uint32_t *) ((uint8_t *) p + r.off));
+                    }
+                }
+                munmap(p, blk_size);
+            }
+        }
+    }
     // GAUDI_M3B_HOLD=<sec>: park with the fd open after the config program so
     // host-side debugfs reads (addr/data32 on the AUX block) can verify the
     // AUX writes landed - the posted msg_shorts are otherwise never verified,

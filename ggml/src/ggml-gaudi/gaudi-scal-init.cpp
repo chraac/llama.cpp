@@ -1206,8 +1206,17 @@ bringup_program scal_init_build_config_program(const core_config & c) {
     // (2) HBM0 region: msb = high 32 bits of the pool VA, lsb = low 32 / 256MB,
     // offset = the image slot inside the pool
     if ((c.stages & CFG_STAGE_HBM0) != 0) {
-        aux_write(AUX_REG_HBM0_MSB, (uint32_t) (c.hbm_base_va >> 32));
-        aux_write(AUX_REG_HBM0_LSB, (uint32_t) ((c.hbm_base_va & 0xFFFFFFFFull) >> 28));
+        // scal writes m_coresBinaryDeviceAddress (a 0x1001... reserved-va) here;
+        // the reserved range is an ARC-on-HBM alias whose low word equals the HBM
+        // physical offset (pool.core_addr is that low word). GAUDI_SCAL_HBM0_BASE
+        // overrides the base to probe whether this build's ARC fetch path wants
+        // the physical form (0x50000000) rather than the reserved-va form.
+        uint64_t hbm0_base = c.hbm_base_va;
+        if (const char * v = getenv("GAUDI_SCAL_HBM0_BASE"); v != nullptr && v[0] != '\0') {
+            hbm0_base = strtoull(v, nullptr, 0);
+        }
+        aux_write(AUX_REG_HBM0_MSB, (uint32_t) (hbm0_base >> 32));
+        aux_write(AUX_REG_HBM0_LSB, (uint32_t) ((hbm0_base & 0xFFFFFFFFull) >> 28));
         aux_write(AUX_REG_HBM0_OFFSET, c.hbm_offset);
     }
 
