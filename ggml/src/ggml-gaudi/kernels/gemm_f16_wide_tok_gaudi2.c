@@ -8,7 +8,10 @@
 // weight load, no per-column upconvert (the MAC accumulates into f32).
 //
 //   activation : {K, n} f16   (f16 broadcast load: one scalar, all lanes)
-//   weight     : {N, K} f16   (N-fastest repack, dim0 = rows contiguous)
+//   weight     : {N, K} f16   (N-fastest repack in the 16-bit LD_TNSR unpack
+//                              order: element 2j = row j, 2j+1 = row 64+j of
+//                              each 128-row block, so the two 64-lane halves
+//                              land on contiguous output rows)
 //   output     : {N, n} f32
 //
 // Index space: dim0 = ceil(N/128) row blocks, dim1 = ceil(n/K2_N) column tiles.

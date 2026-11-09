@@ -1,4 +1,4 @@
-// kernels/tests/gemm_f16_wide_tok_test.cpp ¡ª h133 sim golden-value test for
+// kernels/tests/gemm_f16_wide_tok_test.cpp - h133 sim golden-value test for
 // gemm_f16_wide_tok_gaudi2 (the f16 token-tile prefill GEMM).
 //
 //   activation {K, nc} f16, weight {N, K} f16 N-fastest (the host repack
@@ -21,6 +21,17 @@ using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
 namespace {
+
+// The 16-bit LD_TNSR "unpack" order (measured by the LaneMap case): within each
+// 128-row block, low lane j reads element 2j and high lane j reads 2j+1. The
+// host repack writes logical row j at element 2j and row 64+j at element 2j+1,
+// so the kernel's two 64-lane stores land on contiguous output rows. Stage the
+// fixture through the same permutation.
+uint64_t elem_of_row(uint64_t row) {
+    const uint64_t rb = (row / 128) * 128;
+    const uint64_t j  = row % 128;
+    return (j < 64) ? (rb + 2 * j) : (rb + 2 * (j - 64) + 1);
+}
 
 void run_gemm_case(uint64_t k, uint64_t n, uint64_t nc) {
     SimHarness h;
@@ -45,9 +56,9 @@ void run_gemm_case(uint64_t k, uint64_t n, uint64_t nc) {
         for (uint64_t kk = 0; kk < k; kk++) {
             const float v = 0.5f * simtest::lcg_f32(seed) + (float) ((row + kk) % 7) * 0.125f;
             // SimTensor is FCD-first: element (row, kk) lives at row + kk*n
-            w.f16()[(size_t) row + (size_t) kk * n] = simtest::f32_to_f16_bits(v);
-            wv[(size_t) row + (size_t) kk * n]      =
-                (double) simtest::f16_bits_to_f32(w.f16()[(size_t) row + (size_t) kk * n]);
+            w.f16()[(size_t) elem_of_row(row) + (size_t) kk * n] = simtest::f32_to_f16_bits(v);
+            wv[(size_t) row + (size_t) kk * n]                  =
+                (double) simtest::f16_bits_to_f32(w.f16()[(size_t) elem_of_row(row) + (size_t) kk * n]);
         }
     }
 
@@ -110,7 +121,7 @@ TEST(GemmF16WideTokGaudi2, ExactWeights) {
     for (uint64_t row = 0; row < n; row++) {
         const float v = (row % 2 == 0) ? 0.5f : -2.0f;
         for (uint64_t kk = 0; kk < k; kk++) {
-            w.f16()[(size_t) row + (size_t) kk * n] = simtest::f32_to_f16_bits(v);
+            w.f16()[(size_t) elem_of_row(row) + (size_t) kk * n] = simtest::f32_to_f16_bits(v);
         }
     }
 
@@ -147,7 +158,7 @@ TEST(GemmF16WideTokGaudi2, LaneMap) {
     }
     for (uint64_t row = 0; row < n; row++) {
         for (uint64_t kk = 0; kk < k; kk++) {
-            w.f16()[(size_t) row + (size_t) kk * n] = simtest::f32_to_f16_bits((float) row);
+            w.f16()[(size_t) elem_of_row(row) + (size_t) kk * n] = simtest::f32_to_f16_bits((float) row);
         }
     }
 

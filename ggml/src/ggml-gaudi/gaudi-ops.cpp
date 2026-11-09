@@ -243,6 +243,14 @@ uint64_t repack_ensure(int fd, const ggml_tensor * w) {
 // to {N, K} exactly as the f32 K5 repack does (same one-time cache entry, same
 // bump arena). Two bytes per element, so a 1B model's largest plane is ~1 GiB
 // of host traffic once per process.
+//
+// The 16-bit tensor load is the LD_TNSR "unpack" form (gemv_f16's comment):
+// the two 64-lane halves of a half128 are the element's EVEN and ODD dim0
+// offsets, not its two contiguous halves -- low lane j = element 2j, high lane
+// j = element 2j+1 (measured by the sim's LaneMap case: 0 2 4 ... / 1 3 5 ...).
+// The GEMM wants low lane j = row j and high lane j = row 64+j of each 128-row
+// block so its two 64-lane stores land on contiguous output rows, so the
+// repack writes row j at element 2j and row 64+j at element 2j+1.
 uint64_t f16_repack_ensure(int fd, const ggml_tensor * w) {
     std::lock_guard<std::mutex> lock(g_repack_mu);
 
@@ -255,9 +263,9 @@ uint64_t f16_repack_ensure(int fd, const ggml_tensor * w) {
     const uint32_t n     = (uint32_t) w->ne[1];
     const size_t   count = (size_t) k * n;
     const size_t   bytes = count * sizeof(uint16_t);
-    if (ggml_nbytes(w) != bytes) {
-        GGML_LOG_ERROR("ggml-gaudi: f16 repack: unexpected tensor size (%zu vs %zu)\n", ggml_nbytes(w),
-                       bytes);
+    if (ggml_nbytes(w) != bytes || (n % 128) != 0) {
+        GGML_LOG_ERROR("ggml-gaudi: f16 repack: unexpected tensor size (%zu vs %zu) or N % 128 != 0 (%u)\n",
+                       ggml_nbytes(w), bytes, n);
         return 0;
     }
 
@@ -269,9 +277,16 @@ uint64_t f16_repack_ensure(int fd, const ggml_tensor * w) {
         return 0;
     }
     std::vector<uint16_t> dst(count);
-    for (uint32_t row = 0; row < n; row++) {
-        for (uint32_t kk = 0; kk < k; kk++) {
-            dst[(size_t) kk * n + row] = src[(size_t) row * k + kk];
+    for (uint32_t rb = 0; rb < n; rb += 128) {
+        for (uint32_t j = 0; j < 64; j++) {
+            const uint32_t lo_row = rb + j;        // low lane j  -> output row rb+j
+            const uint32_t hi_row = rb + 64 + j;   // high lane j -> output row rb+64+j
+            const uint32_t lo_dst = rb + 2 * j;    // element the low lane reads
+            const uint32_t hi_dst = rb + 2 * j + 1;  // element the high lane reads
+            for (uint32_t kk = 0; kk < k; kk++) {
+                dst[(size_t) lo_dst + (size_t) kk * n] = src[(size_t) lo_row * k + kk];
+                dst[(size_t) hi_dst + (size_t) kk * n] = src[(size_t) hi_row * k + kk];
+            }
         }
     }
     std::vector<uint16_t>().swap(src);
