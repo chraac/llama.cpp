@@ -1223,6 +1223,9 @@ endforeach()
 if (TPC_OBJDUMP)
     foreach(entry "gemv_q4_k_lanes_tok4:60" "gemv_q5_k_lanes_tok4:36"
                   "gemv_q8_0_lanes_tok4:16" "gemv_q4_0_lanes_tok_zw4:36"
+                  # h138: the column-split body copies the zw4 tile unchanged and
+                  # measures the same 36 st_l_v; the grid change adds no pressure.
+                  "gemv_q4_0_lanes_tok_zw4_csplit:36"
                   # h93: the K24 production-named 4-column Q4_0 tile. It is reached
                   # by GGML_GAUDI_Q4_TOK_KERNEL (the shipped prefill default is the
                   # zero-point diet tok_zw4 above), so it is an alternate -- but it
