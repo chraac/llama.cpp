@@ -1,4 +1,4 @@
-// kernels/tests/gemm_f16_wide_tok_test.cpp â€” h133 sim golden-value test for
+// kernels/tests/gemm_f16_wide_tok_test.cpp ¡ª h133 sim golden-value test for
 // gemm_f16_wide_tok_gaudi2 (the f16 token-tile prefill GEMM).
 //
 //   activation {K, nc} f16, weight {N, K} f16 N-fastest (the host repack
@@ -44,8 +44,10 @@ void run_gemm_case(uint64_t k, uint64_t n, uint64_t nc) {
     for (uint64_t row = 0; row < n; row++) {
         for (uint64_t kk = 0; kk < k; kk++) {
             const float v = 0.5f * simtest::lcg_f32(seed) + (float) ((row + kk) % 7) * 0.125f;
-            w.f16()[(size_t) row * k + kk] = simtest::f32_to_f16_bits(v);
-            wv[(size_t) row * k + kk]      = (double) simtest::f16_bits_to_f32(w.f16()[(size_t) row * k + kk]);
+            // SimTensor is FCD-first: element (row, kk) lives at row + kk*n
+            w.f16()[(size_t) row + (size_t) kk * n] = simtest::f32_to_f16_bits(v);
+            wv[(size_t) row + (size_t) kk * n]      =
+                (double) simtest::f16_bits_to_f32(w.f16()[(size_t) row + (size_t) kk * n]);
         }
     }
 
@@ -54,9 +56,9 @@ void run_gemm_case(uint64_t k, uint64_t n, uint64_t nc) {
         for (uint64_t c = 0; c < nc; c++) {
             double acc = 0.0;
             for (uint64_t kk = 0; kk < k; kk++) {
-                acc += wv[(size_t) row * k + kk] * xv[c * k + kk];
+                acc += wv[(size_t) row + (size_t) kk * n] * xv[c * k + kk];
             }
-            ref[(size_t) row * nc + c] = acc;
+            ref[(size_t) row + (size_t) c * n] = acc;
         }
     }
 
@@ -73,8 +75,9 @@ void run_gemm_case(uint64_t k, uint64_t n, uint64_t nc) {
 
     for (uint64_t row = 0; row < n; row++) {
         for (uint64_t c = 0; c < nc; c++) {
-            const double got = o.f32()[(size_t) row * nc + c];
-            ASSERT_NEAR(got, ref[(size_t) row * nc + c], 1e-3 * std::fabs(ref[(size_t) row * nc + c]) + 1e-4)
+            const double got = o.f32()[(size_t) row + (size_t) c * n];
+            ASSERT_NEAR(got, ref[(size_t) row + (size_t) c * n],
+                        1e-3 * std::fabs(ref[(size_t) row + (size_t) c * n]) + 1e-4)
                 << "row " << row << " col " << c;
         }
     }
@@ -107,7 +110,7 @@ TEST(GemmF16WideTokGaudi2, ExactWeights) {
     for (uint64_t row = 0; row < n; row++) {
         const float v = (row % 2 == 0) ? 0.5f : -2.0f;
         for (uint64_t kk = 0; kk < k; kk++) {
-            w.f16()[(size_t) row * k + kk] = simtest::f32_to_f16_bits(v);
+            w.f16()[(size_t) row + (size_t) kk * n] = simtest::f32_to_f16_bits(v);
         }
     }
 
@@ -125,7 +128,7 @@ TEST(GemmF16WideTokGaudi2, ExactWeights) {
     for (uint64_t row = 0; row < n; row++) {
         const float want = (row % 2 == 0) ? 32.0f : -128.0f;  // 64 * 1.0 * v
         for (uint64_t c = 0; c < nc; c++) {
-            EXPECT_EQ(o.f32()[(size_t) row * nc + c], want) << "row " << row << " col " << c;
+            EXPECT_EQ(o.f32()[(size_t) row + (size_t) c * n], want) << "row " << row << " col " << c;
         }
     }
 }
