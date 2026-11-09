@@ -37,6 +37,10 @@ set(SPILL_BUDGETS
     "gemv_iq4_xs_lanes_tok4      40  4352    0"
     "gemv_iq4_xs_tok2_uj4        40   512    0"
     "gemv_q4_0_lanes_tok_zw4     40  4608    0"
+    # h138: the same tile body with the column tile folded into dim0; measured
+    # at the same 4608 B / 36 st_l_v as its control (the grid change does not
+    # touch the inner loop's register pressure).
+    "gemv_q4_0_lanes_tok_zw4_csplit 40 4608  0"
     "gemv_q4_0_pf4               40  1792   52"
     "gemv_q6_k_tok4_uj4          40  4352    0"
     "gemv_q6_k_tok4_uj2          40  2816    0"
