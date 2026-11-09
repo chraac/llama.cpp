@@ -968,11 +968,18 @@ struct ggml_backend_gaudi_device_impl {
             // It needs an f16 weight (the cast activation is built at dispatch),
             // a 128-aligned N (full lane stores) and an 8-aligned n_tok (full
             // column tiles); the CI stub's mock launcher has no arm for it, so
-            // the stub keeps the CPU fallback. GGML_GAUDI_F16_GEMM=0 is the
-            // A/B control (the pre-change CPU path).
-            const bool f16_gemm = w->type == GGML_TYPE_F16 && x->ne[1] >= 8 &&
+            // the stub keeps the CPU fallback.
+            //
+            // OPT-IN: the card A/B at ce59a1e00 measured it SLOWER than the CPU
+            // fallback (1B F16 pp512 363.53 vs 389.77 t/s, -6.75 %), so the
+            // shipped default stays the CPU path. GGML_GAUDI_F16_GEMM=1 enables
+            // it (coverage/MME experiments); the ELF and claim stay loadable.
+            static const char * const f16g = getenv("GGML_GAUDI_F16_GEMM");
+            const bool f16g_on = f16g != nullptr && f16g[0] != '\0' &&
+                                 !(f16g[0] == '0' && f16g[1] == '\0');
+            const bool f16_gemm = f16g_on && w->type == GGML_TYPE_F16 && x->ne[1] >= 8 &&
                                   (x->ne[1] % 8) == 0 && (w->ne[1] % 128) == 0 &&
-                                  !gaudi_hlthunk_is_stub() && !env_off("GGML_GAUDI_F16_GEMM");
+                                  !gaudi_hlthunk_is_stub();
             if (x->ne[2] != 1 || x->ne[3] != 1 || op->ne[2] != 1 || op->ne[3] != 1) {
                 return false;
             }

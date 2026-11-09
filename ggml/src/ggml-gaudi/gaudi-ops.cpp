@@ -3953,13 +3953,16 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         // tiles, 8 MACs per weight load. The shape gates match
                         // supports_op: N % 128 == 0 (full 128-lane stores),
                         // n_tok % 8 == 0 (full column tiles).
-                        // GGML_GAUDI_F16_GEMM=0 restores the CPU fallback (the
-                        // A/B control). bf16 keeps the old decode-only path
-                        // until its own twin lands. Mock/stub runs never take
-                        // this (real_device()).
+                        // GGML_GAUDI_F16_GEMM=1 enables it: the card A/B at
+                        // ce59a1e00 measured the GEMM SLOWER than the CPU
+                        // fallback (1B F16 pp512 363.53 vs 389.77 t/s, -6.75 %),
+                        // so the shipped default is the CPU path. bf16 keeps
+                        // the old decode-only path until its own twin lands.
+                        // Mock/stub runs never take this (real_device()).
                         static const char * const f16g_env = getenv("GGML_GAUDI_F16_GEMM");
-                        const bool f16_gemm = l.real_device() && w->type == GGML_TYPE_F16 &&
-                                              !(f16g_env != nullptr && f16g_env[0] == '0' && f16g_env[1] == '\0') &&
+                        const bool f16g_on = f16g_env != nullptr && f16g_env[0] != '\0' &&
+                                             !(f16g_env[0] == '0' && f16g_env[1] == '\0');
+                        const bool f16_gemm = f16g_on && l.real_device() && w->type == GGML_TYPE_F16 &&
                                               n_tok >= 8 && (n_tok % 8) == 0 && (n % 128) == 0;
                         if (!f16_gemm) {
                             // the upconvert kernels carry no token axis
