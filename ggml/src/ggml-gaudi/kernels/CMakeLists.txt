@@ -178,6 +178,28 @@ if (TPC_OBJDUMP)
     add_dependencies(flash_attn_ext_f32-elf flash_attn-no-vlm)
 endif()
 
+# h122: the D16 tail-predicated ADD body had no static VLM gate -- only the h90
+# spill-budget default covered it, and a VLM column of 0 is not a `.tpcasm`
+# scan. h115 measured the body at 80 words / VLM 0 / 2 VRF, so this should pass
+# immediately: it is insurance, not a fix. A spill here is sim-invisible and
+# only breaks on the card, which is why every other shipped ELF carries this
+# check. `add_f32_tail-elf` is already in the builder's BUILD_TARGETS, so the
+# gate runs in a normal build; the kernel is NOT added to BUILD_TARGETS.
+if (TPC_OBJDUMP)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/add_f32_tail_gaudi2.vlm-ok
+        COMMAND ${CMAKE_COMMAND}
+                -DASM=${CMAKE_CURRENT_BINARY_DIR}/add_f32_tail_gaudi2.tpcasm
+                -DKERNEL=add_f32_tail_gaudi2
+                "-DWHY=h115 measured this body at 80 words / VLM 0 / 2 VRF; a VLM spill here is invisible to the sim, the mock and an isolated card run and only breaks on the card. Keep every value in a register (see check_no_vlm.cmake)."
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/add_f32_tail_gaudi2.vlm-ok
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/add_f32_tail_gaudi2.tpcasm
+                ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+        VERBATIM)
+    add_custom_target(add_f32_tail-no-vlm DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/add_f32_tail_gaudi2.vlm-ok)
+    add_dependencies(add_f32_tail-elf add_f32_tail-no-vlm)
+endif()
+
 # h109 (K50 stage (a)): the same source with the single-chain bodies' two LUT
 # exps replaced by one Cephes exp + the decay select (-DFA_CEPHES=1). Own ELF
 # so the shipped body stays the card A/B control by name
