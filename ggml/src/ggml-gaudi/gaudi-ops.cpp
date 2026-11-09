@@ -238,6 +238,61 @@ uint64_t repack_ensure(int fd, const ggml_tensor * w) {
     return a.va;
 }
 
+// h133: f16 N-fastest repack for the token-tile prefill GEMM. The kernel's
+// 128-lane weight load walks dim0, so the ggml {K, N} f16 tensor is transposed
+// to {N, K} exactly as the f32 K5 repack does (same one-time cache entry, same
+// bump arena). Two bytes per element, so a 1B model's largest plane is ~1 GiB
+// of host traffic once per process.
+uint64_t f16_repack_ensure(int fd, const ggml_tensor * w) {
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
+        return it->second.allocs[0].va;
+    }
+    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+
+    const uint32_t k     = (uint32_t) w->ne[0];
+    const uint32_t n     = (uint32_t) w->ne[1];
+    const size_t   count = (size_t) k * n;
+    const size_t   bytes = count * sizeof(uint16_t);
+    if (ggml_nbytes(w) != bytes) {
+        GGML_LOG_ERROR("ggml-gaudi: f16 repack: unexpected tensor size (%zu vs %zu)\n", ggml_nbytes(w),
+                       bytes);
+        return 0;
+    }
+
+    ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
+
+    std::vector<uint16_t> src(count);
+    if (!s.copy_d2h(src.data(), (uint64_t) w->data, bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: f16 repack: reading the weight back failed\n");
+        return 0;
+    }
+    std::vector<uint16_t> dst(count);
+    for (uint32_t row = 0; row < n; row++) {
+        for (uint32_t kk = 0; kk < k; kk++) {
+            dst[(size_t) kk * n + row] = src[(size_t) row * k + kk];
+        }
+    }
+    std::vector<uint16_t>().swap(src);
+
+    repack_alloc a = repack_alloc_device(fd, bytes);
+    if (a.va == 0) {
+        GGML_LOG_WARN("ggml-gaudi: f16 repack: %.1f MiB allocation failed — using the CPU path\n",
+                      bytes / 1024.0 / 1024.0);
+        return 0;
+    }
+    if (!s.copy_h2d(a.va, dst.data(), bytes)) {
+        GGML_LOG_WARN("ggml-gaudi: f16 repack: upload failed — using the CPU path\n");
+        repack_release_allocs(fd, { a });
+        return 0;
+    }
+    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { a } };
+    GGML_LOG_INFO("ggml-gaudi: f16 weight %u x %u repacked N-fastest (%.1f MiB)\n", k, n,
+                  bytes / 1024.0 / 1024.0);
+    return a.va;
+}
+
 // Q8_0: read the row-contiguous ggml blocks back, permute on the host, upload
 // the two device planes the int8 GEMV reads (q8_0-plan.md §3).
 bool q8_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
@@ -3875,9 +3930,64 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // and the load intrinsic differ.
                 if (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16) {
                     if (n_tok != 1) {
-                        // the upconvert kernels carry no token axis (supports_op
-                        // rejects this form; keep the dispatcher honest)
-                        return false;
+                        // h133: the f16 token-tile prefill GEMM. The f32
+                        // activation is cast once into scratch (exactly like
+                        // the K3/K15 wide-activation GEMV path), the weight is
+                        // repacked N-fastest once per tensor, and one launch
+                        // covers ceil(N/128) row blocks x ceil(n_tok/8) column
+                        // tiles, 8 MACs per weight load. The shape gates match
+                        // supports_op: N % 128 == 0 (full 128-lane stores),
+                        // n_tok % 8 == 0 (full column tiles).
+                        // GGML_GAUDI_F16_GEMM=0 restores the CPU fallback (the
+                        // A/B control). bf16 keeps the old decode-only path
+                        // until its own twin lands. Mock/stub runs never take
+                        // this (real_device()).
+                        static const char * const f16g_env = getenv("GGML_GAUDI_F16_GEMM");
+                        const bool f16_gemm = l.real_device() && w->type == GGML_TYPE_F16 &&
+                                              !(f16g_env != nullptr && f16g_env[0] == '0' && f16g_env[1] == '\0') &&
+                                              n_tok >= 8 && (n_tok % 8) == 0 && (n % 128) == 0;
+                        if (!f16_gemm) {
+                            // the upconvert kernels carry no token axis
+                            // (supports_op rejects this form; keep the
+                            // dispatcher honest)
+                            return false;
+                        }
+                        static std::atomic<uint32_t> wide_rot{0};
+                        const size_t x16_bytes = (size_t) k * n_tok * 2;
+                        const size_t x16_alloc = (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF;
+                        const uint64_t x16_base = l.scratch(2 * x16_alloc);
+                        const bool      use_hi =
+                            (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+                        const uint64_t x16_va =
+                            x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
+                        if (x16_va == 0) {
+                            return false;
+                        }
+                        ggml::gaudi::gaudi_launch_desc c = {};
+                        c.kernel_name    = "ggml_cast_f32_to_f16";
+                        c.index_space[0] = (k + 127) / 128;
+                        c.index_space[1] = n_tok;
+                        c.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
+                        c.tensors[1]     = { x16_va, { k, n_tok, 0, 0, 0 }, 2, {} };
+                        c.n_inputs       = 1;
+                        c.n_outputs      = 1;
+                        if (l.launch(c) != 0) {
+                            GGML_LOG_ERROR("ggml-gaudi: f16 GEMM: cast launch failed\n");
+                            return false;
+                        }
+                        const uint64_t w16_va = f16_repack_ensure(l.device_fd(), w);
+                        if (w16_va == 0) {
+                            return false;
+                        }
+                        d.kernel_name    = "ggml_gemm_f16_wide_tok";
+                        d.index_space[0] = n / 128;      // 128 output rows per item
+                        d.index_space[1] = n_tok / 8;    // K2_N = 8 columns per item
+                        d.tensors[0]     = { x16_va, { k, n_tok, 0, 0, 0 }, 2, {} };
+                        d.tensors[1]     = { w16_va, { n, k, 0, 0, 0 }, 2, {} };
+                        d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
+                        d.n_inputs       = 2;
+                        d.n_outputs      = 1;
+                        return l.launch(d) == 0;
                     }
                     // K3/K15 (measured 2026-10-31): a 16-bit ACTIVATION turns
                     // the per-row upconvert + 2 f32 MACs into one

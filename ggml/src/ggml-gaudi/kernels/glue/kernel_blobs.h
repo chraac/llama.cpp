@@ -184,4 +184,7 @@ extern unsigned char _binary___gemv_q4_k_lanes_gu_gaudi2_o_end[];
 // h112: the same pair for Q5_K (one byte per element in w_q, no unpack)
 extern unsigned char _binary___gemv_q5_k_lanes_gu_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q5_k_lanes_gu_gaudi2_o_end[];
+// h133: the f16 tokens-in-lanes prefill GEMM (K2_N=8 f16 MAC, {N,K} weight)
+extern unsigned char _binary___gemm_f16_wide_tok_gaudi2_o_start[];
+extern unsigned char _binary___gemm_f16_wide_tok_gaudi2_o_end[];
 }

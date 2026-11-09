@@ -960,14 +960,26 @@ struct ggml_backend_gaudi_device_impl {
             // kernels carry it as index-space dim1 (K16), so one launch covers
             // every column. Higher dims (the broadcast/repeat cases) stay
             // unclaimed. The f16/bf16 upconvert kernels have no token axis
-            // yet, so those weight types remain decode-only.
+            // yet, so those weight types remain decode-only, with one
+            // exception: h133's f16 token-tile GEMM.
+            //
+            // h133: the f16 prefill GEMM puts 128 output rows in the lanes of
+            // one f16 weight load and runs K2_N=8 column accumulators over it.
+            // It needs an f16 weight (the cast activation is built at dispatch),
+            // a 128-aligned N (full lane stores) and an 8-aligned n_tok (full
+            // column tiles); the CI stub's mock launcher has no arm for it, so
+            // the stub keeps the CPU fallback. GGML_GAUDI_F16_GEMM=0 is the
+            // A/B control (the pre-change CPU path).
+            const bool f16_gemm = w->type == GGML_TYPE_F16 && x->ne[1] >= 8 &&
+                                  (x->ne[1] % 8) == 0 && (w->ne[1] % 128) == 0 &&
+                                  !gaudi_hlthunk_is_stub() && !env_off("GGML_GAUDI_F16_GEMM");
             if (x->ne[2] != 1 || x->ne[3] != 1 || op->ne[2] != 1 || op->ne[3] != 1) {
                 return false;
             }
             if (op->ne[1] != x->ne[1]) {
                 return false;
             }
-            if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32)) {
+            if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32 || f16_gemm)) {
                 return false;
             }
             if (w->ne[0] != x->ne[0] || op->ne[0] != w->ne[1]) {

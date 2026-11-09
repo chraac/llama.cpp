@@ -90,6 +90,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___flash_attn_ext_f32_chains2_gaudi2_o_start, _binary___flash_attn_ext_f32_chains2_gaudi2_o_end},
     // h115/D16: the dense ADD with the tail group predicated
     {_binary___add_f32_tail_gaudi2_o_start, _binary___add_f32_tail_gaudi2_o_end},
+    // h133: the f16 token-tile prefill GEMM (K2_N=8, rows in lanes)
+    {_binary___gemm_f16_wide_tok_gaudi2_o_start, _binary___gemm_f16_wide_tok_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -154,6 +156,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q5_k_lanes_gu",
     "ggml_flash_attn_ext_f32_chains2",
     "ggml_add_f32_tail",
+    "ggml_gemm_f16_wide_tok_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -341,6 +344,70 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
     out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
     out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
+
+    return copy_elf(blobs[kernel], out_defs);
+}
+
+// h133: f16 token-tile prefill GEMM. Operands (the dispatch's tensor order):
+//   activation {K, nc} f16   (the f32 activation cast once into scratch)
+//   weight     {N, K} f16    (N-fastest repack, dim0 = rows contiguous)
+//   output     {N, nc} f32
+// Index space: dim0 = ceil(N/128) row blocks, dim1 = ceil(nc/K2_N) column
+// tiles, K2_N = 8. The kernel loops k inside each (row block, column tile).
+// The dispatch gates N % 128 == 0 and nc % 8 == 0, so no tail predicate exists.
+tpc_lib_api::GlueCodeReturn instantiate_gemm_f16(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                 uint32_t                                 kernel) {
+    using namespace tpc_lib_api;
+    if (!validate_2in_1out(in_defs, DATA_F16, DATA_F16, DATA_F32)) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t n  = in_defs->inputTensors[1].geometry.maxSizes[0];  // weight dim0 = rows
+    const uint64_t k  = in_defs->inputTensors[1].geometry.maxSizes[1];  // weight dim1 = K
+    const uint64_t nc = in_defs->inputTensors[0].geometry.maxSizes[1];  // columns
+
+    // geometry sanity: activation {K,nc}, weight {N,K}, output {N,nc}
+    if (in_defs->inputTensors[0].geometry.maxSizes[0] != k ||
+        in_defs->inputTensors[0].geometry.maxSizes[1] != nc ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != n ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != nc) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    constexpr uint64_t row_block = 128;
+    constexpr uint64_t k2_n      = 8;
+
+    out_defs->indexSpaceRank       = 5;
+    out_defs->indexSpaceGeometry[0] = (n + row_block - 1) / row_block;
+    out_defs->indexSpaceGeometry[1] = (nc + k2_n - 1) / k2_n;
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // activation {K,nc}: whole K per work point; column tile = index dim1
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, k);
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = k2_n;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = (float) k2_n - 1;
+
+    // weight {N,K}: 128 rows per work point, whole K
+    out_defs->inputTensorAccessPattern[1].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[0].a             = row_block;
+    out_defs->inputTensorAccessPattern[1].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[0].end_b         = (float) row_block - 1;
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 1, k);
+
+    // output {N,nc}: 128 rows x K2_N columns per work point
+    out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = row_block;
+    out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = (float) row_block - 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = k2_n;
+    out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = (float) k2_n - 1;
 
     return copy_elf(blobs[kernel], out_defs);
 }
@@ -2195,6 +2262,12 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // ({N rows, n columns}); the token tile is internal to the
                     // kernel's own loop nest (its c0 step is K2_TOK).
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMM_F16_WIDE_TOK:
+                    // h133: its own geometry (128-row blocks x K2_N column
+                    // tiles) and a DATA_F16 activation, so it takes its own
+                    // instantiate. Own ELF -> own blob.
+                    return ggml::gaudi::glue::instantiate_gemm_f16(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMM_F16_WIDE_TOK);
             }
         }
     }

@@ -173,7 +173,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // v_f32_st_tnsr_partial. Own ELF so the dense body and its dispatch prefix
     // stay the A/B control; selected by name only when nelements % 64 != 0.
     GGML_GAUDI2_KERNEL_ADD_F32_TAIL = 60,
-    GGML_GAUDI2_KERNEL_COUNT    = 61,
+    // h133: the f16 token-tile prefill GEMM — 128 output rows in the lanes of
+    // one f16 weight load, K2_N=8 column accumulators (f16 MAC, f32 acc).
+    // Own ELF; the decode GEMV stays the control by name.
+    GGML_GAUDI2_KERNEL_GEMM_F16_WIDE_TOK = 61,
+    GGML_GAUDI2_KERNEL_COUNT    = 62,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
