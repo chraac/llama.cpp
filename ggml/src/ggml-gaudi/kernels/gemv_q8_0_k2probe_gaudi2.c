@@ -41,11 +41,11 @@
 #ifndef K2_NC
 #define K2_NC 1
 #endif
-#if K2_NC != 1 && K2_NC != 2 && K2_NC != 4
-#error "K2_NC must be 1, 2 or 4"
+#if K2_NC != 1 && K2_NC != 2 && K2_NC != 4 && K2_NC != 8
+#error "K2_NC must be 1, 2, 4 or 8"
 #endif
-#if K2_NC == 4 && K2_UQ != 4
-#error "K2_NC=4 is only built at K2_UQ=4 (one chain per written-out step)"
+#if (K2_NC == 4 || K2_NC == 8) && K2_UQ != 4
+#error "K2_NC=4/8 are only built at K2_UQ=4 (one chain per written-out step)"
 #endif
 
 // One j step: two consecutive k of the 32-element block, one int8 x2 MAC.
@@ -116,7 +116,16 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 const int5    xb = {b, c, 0, 0, 0};
                 const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
 
-#if K2_NC == 4
+#if K2_NC == 8
+                int256 ia0 = {0, 0, 0, 0};
+                int256 ia1 = {0, 0, 0, 0};
+                int256 ia2 = {0, 0, 0, 0};
+                int256 ia3 = {0, 0, 0, 0};
+                int256 ia4 = {0, 0, 0, 0};
+                int256 ia5 = {0, 0, 0, 0};
+                int256 ia6 = {0, 0, 0, 0};
+                int256 ia7 = {0, 0, 0, 0};
+#elif K2_NC == 4
                 int256 ia0 = {0, 0, 0, 0};
                 int256 ia1 = {0, 0, 0, 0};
                 int256 ia2 = {0, 0, 0, 0};
@@ -128,7 +137,26 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 int256 ia = {0, 0, 0, 0};
 #endif
 
-#if K2_NC == 4
+#if K2_NC == 8
+                // 8 chains: the whole 16-step block written out statically,
+                // steps 0-7 -> ia0..ia7, steps 8-15 -> ia0..ia7 again
+                Q8_0_STEP_A(0, ia0)
+                Q8_0_STEP_A(1, ia1)
+                Q8_0_STEP_A(2, ia2)
+                Q8_0_STEP_A(3, ia3)
+                Q8_0_STEP_A(4, ia4)
+                Q8_0_STEP_A(5, ia5)
+                Q8_0_STEP_A(6, ia6)
+                Q8_0_STEP_A(7, ia7)
+                Q8_0_STEP_A(8, ia0)
+                Q8_0_STEP_A(9, ia1)
+                Q8_0_STEP_A(10, ia2)
+                Q8_0_STEP_A(11, ia3)
+                Q8_0_STEP_A(12, ia4)
+                Q8_0_STEP_A(13, ia5)
+                Q8_0_STEP_A(14, ia6)
+                Q8_0_STEP_A(15, ia7)
+#elif K2_NC == 4
                 for (int jg = 0; jg < 16; jg += K2_UQ)
                 {
                     Q8_0_STEP_A(jg + 0, ia0)
@@ -166,8 +194,26 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 }
 #endif  // K2_NC == 4
 
-#if K2_NC == 4
-                // exact add-tree merge (same bounds argument as NC=2)
+#if K2_NC == 8
+                // exact pairwise add-tree merge (same bounds argument)
+                const float256 e0 = convert_int256_to_float256(ia0, SW_LINEAR);
+                const float256 e1 = convert_int256_to_float256(ia1, SW_LINEAR);
+                const float256 e2 = convert_int256_to_float256(ia2, SW_LINEAR);
+                const float256 e3 = convert_int256_to_float256(ia3, SW_LINEAR);
+                const float256 e4 = convert_int256_to_float256(ia4, SW_LINEAR);
+                const float256 e5 = convert_int256_to_float256(ia5, SW_LINEAR);
+                const float256 e6 = convert_int256_to_float256(ia6, SW_LINEAR);
+                const float256 e7 = convert_int256_to_float256(ia7, SW_LINEAR);
+                const float256 bs = {
+                    v_f32_add_b(v_f32_add_b(v_f32_add_b(e0.v1, e1.v1), v_f32_add_b(e2.v1, e3.v1)),
+                                v_f32_add_b(v_f32_add_b(e4.v1, e5.v1), v_f32_add_b(e6.v1, e7.v1))),
+                    v_f32_add_b(v_f32_add_b(v_f32_add_b(e0.v2, e1.v2), v_f32_add_b(e2.v2, e3.v2)),
+                                v_f32_add_b(v_f32_add_b(e4.v2, e5.v2), v_f32_add_b(e6.v2, e7.v2))),
+                    v_f32_add_b(v_f32_add_b(v_f32_add_b(e0.v3, e1.v3), v_f32_add_b(e2.v3, e3.v3)),
+                                v_f32_add_b(v_f32_add_b(e4.v3, e5.v3), v_f32_add_b(e6.v3, e7.v3))),
+                    v_f32_add_b(v_f32_add_b(v_f32_add_b(e0.v4, e1.v4), v_f32_add_b(e2.v4, e3.v4)),
+                                v_f32_add_b(v_f32_add_b(e4.v4, e5.v4), v_f32_add_b(e6.v4, e7.v4))) };
+#elif K2_NC == 4
                 const float256 c0 = convert_int256_to_float256(ia0, SW_LINEAR);
                 const float256 c1 = convert_int256_to_float256(ia1, SW_LINEAR);
                 const float256 c2 = convert_int256_to_float256(ia2, SW_LINEAR);
