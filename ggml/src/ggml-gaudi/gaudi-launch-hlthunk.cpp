@@ -273,6 +273,14 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = getenv("GGML_GAUDI_BATCH_WAR"); v != nullptr && v[0] != '\0') {
             batch_war_ = strcmp(v, "0") != 0;
         }
+        // h150: a consumer's INPUT waits only on producers that actually WROTE
+        // the range (RAW). The default; =0 is the old rule (every overlapping
+        // record, which ordered reader->reader pairs such as ffn gate->up for
+        // nothing). Kept as the same-binary A/B control.
+        batch_input_raw_ = true;
+        if (const char * v = getenv("GGML_GAUDI_BATCH_RAWIN"); v != nullptr && v[0] != '\0') {
+            batch_input_raw_ = strcmp(v, "0") != 0;
+        }
         // default ON (see the fallback in launch()); only an explicit =0 disables
         if (const char * v = getenv("GGML_GAUDI_BATCH_PREVDEP"); v != nullptr && v[0] != '\0') {
             batch_prevdep_ = strcmp(v, "0") != 0;
@@ -669,6 +677,13 @@ class hlthunk_launcher final : public launcher {
             for (uint32_t t = 0; t < n_touch; t++) {
                 const uint64_t lo = d.tensors[t].device_addr;
                 const uint64_t hi = lo + view_bytes(d.tensors[t]);
+                // h150: an INPUT only needs a true RAW edge (the producer
+                // actually wrote the range). The batch_war_ input records
+                // exist for WAR ordering of later WRITERS; letting them order
+                // a later READER made q->k / gate->up wait on each other for
+                // nothing. An OUTPUT keeps the old rule: WAR/WAW against every
+                // earlier reader or writer (shared scratch by size).
+                const bool consumer_writes = t >= d.n_inputs;
                 // Newest writer per operand, walking the list backwards. An op
                 // that rewrites a buffer it also read leaves several
                 // overlapping writers; waiting for all of them costs a wait
@@ -683,6 +698,9 @@ class hlthunk_launcher final : public launcher {
                 for (auto it = batch_writers_.rbegin(); it != batch_writers_.rend(); ++it) {
                     if (it->lo >= hi || lo >= it->hi) {
                         continue;  // no overlap with this operand
+                    }
+                    if (batch_input_raw_ && !consumer_writes && !it->wrote) {
+                        continue;  // h150: a read-only record is not a RAW producer
                     }
                     if (have && it->lo >= c_lo && it->hi <= c_hi) {
                         continue;  // every byte of it is overwritten later
@@ -1365,7 +1383,7 @@ class hlthunk_launcher final : public launcher {
             const uint32_t t_end = d.n_inputs + d.n_outputs;
             for (uint32_t t = batch_war_ ? 0 : d.n_inputs; t < t_end; t++) {
                 const uint64_t lo = d.tensors[t].device_addr;
-                batch_writers_.push_back({ lo, lo + view_bytes(d.tensors[t]), batch_op });
+                batch_writers_.push_back({ lo, lo + view_bytes(d.tensors[t]), batch_op, t >= d.n_inputs });
             }
             // S20: every operand this pass touches, so a host copy into or out
             // of one of these ranges can tell that it has to drain the pass
@@ -1695,6 +1713,7 @@ class hlthunk_launcher final : public launcher {
     uint64_t dep_wait_words_   = 0;      // completion words a wait chunk actually spun on
     bool     batch_prevdep_   = true;    // conservative dep; GGML_GAUDI_BATCH_PREVDEP=0 to disable
     bool     batch_war_       = false;   // record inputs as writers too (on in batch)
+    bool     batch_input_raw_ = true;    // h150: consumer INPUT waits on true writers only
     bool     batch_noorder_   = false;   // ceiling probe: no publish/wait chunks at all
     // h28 probe A: emit every ordering chunk exactly as shipped (publish
     // included) but run the wait chunk as an empty kernel, so the chunk costs
@@ -1908,6 +1927,10 @@ class hlthunk_launcher final : public launcher {
     struct batch_writer {
         uint64_t lo, hi;  // written byte range
         uint32_t op;      // pass-local op index
+        // h150: false for the input ranges batch_war_ records. A later
+        // consumer's *input* needs a RAW edge to actual writers only; a
+        // consumer's *output* still needs WAR/WAW against readers too.
+        bool     wrote;
     };
     std::vector<batch_op_rec> batch_op_recs_;
     std::vector<batch_writer> batch_writers_;
