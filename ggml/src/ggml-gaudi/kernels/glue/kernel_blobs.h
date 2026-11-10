@@ -202,4 +202,8 @@ extern unsigned char _binary___gemm_f16_wide_tok_gaudi2_o_end[];
 // a {K/4, n} i32 view; own ELF so the shipped lanes body is the control)
 extern unsigned char _binary___gemv_q8_0_lanes_bc_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q8_0_lanes_bc_gaudi2_o_end[];
+// h156/W-D: the 4-column prefill tile with the packed activation broadcast
+// (x_q is a {K/4, n} i32 view; own ELF so the shipped tile is the control)
+extern unsigned char _binary___gemv_q8_0_lanes_tok4_bc_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q8_0_lanes_tok4_bc_gaudi2_o_end[];
 }

@@ -28,6 +28,7 @@
 #include "gaudi-ops.h"
 
 #include "gaudi-host-map.h"
+#include "gaudi-q8-kernel-name.h"
 #include "gaudi-timing.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
@@ -3668,7 +3669,6 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     const char * mxk = mx ? seams.mx : nullptr;
                     const bool   mxk_on = mxk != nullptr && mxk[0] != '\0';
                     const char * q8k = (!q4 && !mx && !q6k && !affine && !iqx && !use_splitk) ? seams.q8 : nullptr;
-                    const bool   q8k_on = q8k != nullptr && q8k[0] != '\0';
                     // K25: on the split-1 route (i.e. when split-K is off, or
                     // its scratch is unavailable) prefill tiles 4 columns per
                     // weight load, exactly like Q4_0/MXFP4. It is *only* the
@@ -3680,6 +3680,30 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // real column -- 4x the work for one -- so decode keeps the
                     // untiled kernel.
                     const bool   q8_tok = !q4 && !mx && !q6k && !affine && !iqx && !use_splitk && n_tok >= 4;
+                    // h157: the q8 kernel-name choice is a pure function
+                    // (gaudi-q8-kernel-name.h) so its seam guard has a
+                    // card-free test. The split-K route keeps its own kernel;
+                    // decode (< 4 columns) may name any body; prefill may only
+                    // be overridden by a name that is itself a tile variant
+                    // (`_tok`), because any other named body silently replaced
+                    // the tok4 tile and invalidated h155's pp rows.
+                    const char * q8_splitk_name =
+                        use_splitk ? (sk_named ? sk_env
+                                               : (n_tok >= 2 ? "ggml_gemv_q8_0_lanes_splitk4_tok2_adiet"
+                                                             : "ggml_gemv_q8_0_lanes_splitk4"))
+                                   : nullptr;
+                    const ggml::gaudi::q8_kernel_choice q8_choice =
+                        ggml::gaudi::q8_gemv_kernel_name(q8_splitk_name, q8_tok, q8k);
+                    if (q8_choice.refused) {
+                        // once per process: this block runs per quantized GEMV
+                        static const bool logged = [] {
+                            GGML_LOG_WARN("ggml-gaudi: q8: GGML_GAUDI_Q8_KERNEL names a non-tile "
+                                          "body; prefill selects the tok4 tile, refusing the seam "
+                                          "(a tile variant must contain \"_tok\")\n");
+                            return true;
+                        }();
+                        (void) logged;
+                    }
 
                     // K36/K37: the affine types get the same token tile at
                     // prefill (>= 4 columns; the tile clamps dead columns onto
@@ -3737,12 +3761,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                                                              : (q4t_split ? "ggml_gemv_q4_0_lanes_tok_zw4_csplit"
                                                                                           : "ggml_gemv_q4_0_lanes_tok_zw4"))
                                                                    : "ggml_gemv_q4_0_zp"))
-                                               : (use_splitk ? (sk_named ? sk_env
-                                                                         : (n_tok >= 2 ? "ggml_gemv_q8_0_lanes_splitk4_tok2_adiet"
-                                                                                       : "ggml_gemv_q8_0_lanes_splitk4"))
-                                                             : (q8k_on ? q8k
-                                                                       : (q8_tok ? "ggml_gemv_q8_0_lanes_tok4"
-                                                                                 : "ggml_gemv_q8_0_lanes"))));
+                                               : q8_choice.name);
                     // h138/h142: the column-split Q4_0 prefill body folds the
                     // column tile into dim0 (one item per row block x column
                     // tile), so it needs a flat index space instead of

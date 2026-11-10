@@ -100,6 +100,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___bc_probe_gaudi2_o_start, _binary___bc_probe_gaudi2_o_end},
     // h155/W-B: the q8_0 decode GEMV with the packed activation broadcast
     {_binary___gemv_q8_0_lanes_bc_gaudi2_o_start, _binary___gemv_q8_0_lanes_bc_gaudi2_o_end},
+    // h156/W-D: the 4-column prefill tile with the same packed broadcast
+    {_binary___gemv_q8_0_lanes_tok4_bc_gaudi2_o_start, _binary___gemv_q8_0_lanes_tok4_bc_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -169,6 +171,7 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_f16",
     "ggml_bc_probe_gaudi2",
     "ggml_gemv_q8_0_lanes_bc",
+    "ggml_gemv_q8_0_lanes_tok4_bc",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1076,7 +1079,8 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_quant(const tpc_lib_api::HabanaKern
 //   out out {N, n} f32
 tpc_lib_api::GlueCodeReturn instantiate_gemv_q8_0_lanes_bc(
     const tpc_lib_api::HabanaKernelParams *  in_defs,
-    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    tpc_lib_api::HabanaKernelInstantiation * out_defs,
+    uint32_t                                 blob_idx = GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_BC) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 4 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -1150,7 +1154,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q8_0_lanes_bc(
     out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_BC], out_defs);
+    return copy_elf(blobs[blob_idx], out_defs);
 }
 
 // D7: f32 elementwise multiply. dim0 = K (the 64-lane axis), dim1 = rows;
@@ -2281,6 +2285,13 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // Q8_0 body; x_q is a {K/4, n} i32 view so one packed load
                     // feeds four broadcasts through the W-A shuffle chain.
                     return ggml::gaudi::glue::instantiate_gemv_q8_0_lanes_bc(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4_BC:
+                    // h156/W-D: the 4-column prefill tile with the same packed
+                    // broadcast. Same operand geometry as the decode bc body
+                    // (the tile lives inside the loop nest); pass its OWN blob
+                    // id -- a fall-through would run the decode ELF (h83).
+                    return ggml::gaudi::glue::instantiate_gemv_q8_0_lanes_bc(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4_BC);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_MXFP4:
                     return ggml::gaudi::glue::instantiate_gemv_mxfp4(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K:

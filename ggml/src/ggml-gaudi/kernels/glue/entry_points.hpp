@@ -196,7 +196,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // byte. Same operands/arithmetic; x_q is a {K/4, n} i32 view. Own ELF so
     // the shipped lanes body stays the A/B control by name.
     GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_BC = 65,
-    GGML_GAUDI2_KERNEL_COUNT    = 66,
+    // h156/W-D: the 4-column q8_0 prefill tile with the h155 packed activation
+    // broadcast (own ELF; the shipped tile stays the A/B control by name). Same
+    // operands/index space as the shipped tile, except x_q is the {K/4, n} i32
+    // view (the `_bc` descriptor seam in gaudi-ops.cpp).
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4_BC = 66,
+    GGML_GAUDI2_KERNEL_COUNT    = 67,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
