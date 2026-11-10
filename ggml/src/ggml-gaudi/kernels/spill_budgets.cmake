@@ -19,6 +19,7 @@ set(SPILL_BUDGETS
     # ---- VLM spills --------------------------------------------------------
     "gemv_q8_0_k2_u16            40  2048  240"   # probe, K2_UQ=16
     "gemv_q8_0_k2_c8             40  7168  272"   # probe, K2_NC=8 - the chain axis VRF wall (u16's mirror); spills by design, not for dispatch
+    "gemv_q8_0_k2_noact_c8       40  4608  128"   # probe, NOACT+c8 interaction; spills by design, not for dispatch
     "gemv_q4_0_lanes_tok4        40  4096    0"   # K24 shipped 4-column tile
     "gemv_q4_0_tok2_uj16         40 20224  196"
     "gemv_q4_0_tok4_uj8          40  4608    0"
