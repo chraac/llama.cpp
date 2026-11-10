@@ -7662,7 +7662,11 @@ static bool spmu_gemv_fixture_open(spmu_gemv_fixture & f, const char * tag) {
         spmu_gemv_fixture_close(f);
         return false;
     }
-    f.kname         = std::string("ggml_") + kernel;
+    // 2026-11-11: raw-name override for the f32-family ablation probes (same planes)
+    {
+        const char * v = getenv("GAUDI_SPMU_GEMV_KERNEL");
+        f.kname         = (v != nullptr && v[0] != '\0') ? std::string(v) : std::string("ggml_") + kernel;
+    }
     f.d             = {};
     f.d.kernel_name = f.kname.c_str();
     f.d.index_space[0] = lanes ? (n + 63) / 64 : (n + rows - 1) / rows;
@@ -8390,6 +8394,19 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
         return false;
     }
     static const char * kname_for[3] = { "ggml_gemv_q4_0_lanes", "ggml_gemv_q4_k_lanes", "ggml_gemv_q5_k_lanes" };
+    // 2026-11-11: raw-name override for the q4_0-family ablation probes (the
+    // q4_0 planes/descriptor; refuses the affine bodies whose signatures differ)
+    {
+        const char * v = getenv("GAUDI_SPMU_Q4X_KERNEL");
+        if (v != nullptr && v[0] != '\0') {
+            if (f.kind != 0) {
+                printf("[%s FAIL] GAUDI_SPMU_Q4X_KERNEL is q4_0-family only (kind %d)\n", tag, f.kind);
+                spmu_q4x_fixture_close(f);
+                return false;
+            }
+            f.kname_override = v;
+        }
+    }
     f.kname = f.kname_override.empty() ? kname_for[f.kind] : f.kname_override;
 
     f.d = {};
@@ -8445,6 +8462,12 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
         }
         printf("[%s q4x %s] spot-check %s (%u bad of %u)\n", tag, f.kname.c_str(),
                bad == 0 ? "PASS" : "FAIL", bad, rows_checked);
+        // 2026-11-11: the ablation arms are wrong-arithmetic BY DESIGN; the
+        // escape is explicit so a real body can never hide behind it.
+        if (bad != 0 && gemv_env_u32("GAUDI_Q4X_NOSCHECK", 0) != 0) {
+            printf("[%s q4x] spot-check skipped by GAUDI_Q4X_NOSCHECK (ablation arm)\n", tag);
+            bad = 0;
+        }
         if (bad != 0) {
             spmu_q4x_fixture_close(f);
             return false;  // a wrong plane must not become a fingerprint
