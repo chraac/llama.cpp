@@ -1615,9 +1615,9 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, c
         const char * v = getenv("GGML_GAUDI_D4_Q4_CHECK");
         return v != nullptr && v[0] == '3' && v[1] == '\0';
     }();
-    if (ok && d4_check_on && d4_state.dst != nullptr) {
-        const ggml_tensor * up_t   = cur_is_up ? cur_dst : d4_state.dst;
-        const ggml_tensor * gate_t = cur_is_up ? d4_state.dst : cur_dst;
+    if (ok && d4_check_on && held_state.dst != nullptr) {
+        const ggml_tensor * up_t   = cur_is_up ? cur_dst : held_state.dst;
+        const ggml_tensor * gate_t = cur_is_up ? held_state.dst : cur_dst;
         const size_t        bytes  = (size_t) ggml_nbytes(up_t);
         if (bytes != 0 && ggml_nbytes(gate_t) == bytes) {
             const uint64_t pool = l.scratch((d4_check_s8 ? 12 : 11) * bytes + 0x10000);
