@@ -7897,7 +7897,17 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
     // split-K multiplies the item count: (N/256) row blocks x S slices
     f.d.index_space[0] = ((n + 255) / 256) * (f.splitk != 0 ? f.splitk : 1);
     f.d.index_space[1] = 1;  // an unset dim1 empties the column loop (K16)
-    f.d.tensors[0]     = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+    // h155/W-B: the `_bc` body reads x_q through a 4-byte-element i32 view
+    // {K/4, n} (one packed load feeds four broadcasts); every other q8 body
+    // takes one byte per element. The raw bytes and the spot-check below are
+    // unchanged -- the arithmetic is identical.
+    const bool q8_bc = f.kname.size() > 3 &&
+                       f.kname.compare(f.kname.size() - 3, 3, "_bc") == 0;
+    if (q8_bc) {
+        f.d.tensors[0] = { xq_va, { k / 4, 1, 0, 0, 0 }, 4, {} };
+    } else {
+        f.d.tensors[0] = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+    }
     f.d.tensors[1]     = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
     f.d.tensors[2]     = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
     f.d.tensors[3]     = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };

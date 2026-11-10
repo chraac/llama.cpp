@@ -186,7 +186,17 @@ enum ggml_gaudi2_kernel : uint32_t {
     // GGML_GAUDI_WIDE_ACT=0 A/B arm. h133 measured the 128-lane f16 tensor
     // load de-interleaves; this body may not compensate for it.
     GGML_GAUDI2_KERNEL_GEMV_F16 = 63,
-    GGML_GAUDI2_KERNEL_COUNT    = 64,
+    // h155/W-A: what a global scalar load broadcasts when the descriptor's
+    // element size is 4 B (h19 only ever declared the input i8 — the runtime
+    // element-size field was the one untested degree of freedom), and the
+    // SHUFFLE mint chain that would turn one packed load into 4 broadcasts.
+    GGML_GAUDI2_KERNEL_BC_PROBE = 64,
+    // h155/W-B: the q8_0 decode GEMV whose activation broadcasts are minted
+    // from packed 4-byte loads (W-A's chain) instead of one scalar load per
+    // byte. Same operands/arithmetic; x_q is a {K/4, n} i32 view. Own ELF so
+    // the shipped lanes body stays the A/B control by name.
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_BC = 65,
+    GGML_GAUDI2_KERNEL_COUNT    = 66,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

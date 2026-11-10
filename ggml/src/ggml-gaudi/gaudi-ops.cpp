@@ -3765,7 +3765,17 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         d.tensors[6] = gaudi_tensor_view(dst, l.device_fd());
                         d.n_inputs   = 6;
                     } else {
-                        d.tensors[0] = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
+                        // h155/W-B: the `_bc` seam body reads x_q through a
+                        // 4-byte-element i32 view {K/4, n} (one packed load
+                        // feeds four broadcasts); every other body takes one
+                        // byte per element. Arithmetic is identical.
+                        const size_t qkl   = strlen(d.kernel_name);
+                        const bool   q8_bc = qkl > 3 && strcmp(d.kernel_name + qkl - 3, "_bc") == 0;
+                        if (q8_bc) {
+                            d.tensors[0] = { x_q, { k / 4, n_tok, 0, 0, 0 }, 4, {} };
+                        } else {
+                            d.tensors[0] = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
+                        }
                         d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
                         d.tensors[2] = { w_q, { (q4 || mx || iqx) ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
                         // MXFP4's block scale is E8M0 (2^(e-128)) and IQ4_XS's
@@ -3793,8 +3803,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         d.parts_hint = 24;  // clamped to the launcher's TPC count
                     }
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: %s trace: launching gemv (items %u)\n", q4 ? "q4" : "q8",
-                                      d.index_space[0]);
+                        GGML_LOG_INFO("ggml-gaudi: %s trace: launching gemv (items %u, kernel %s)\n",
+                                      q4 ? "q4" : "q8", d.index_space[0], d.kernel_name);
                     }
                     // D4: gate and up as one launch. h33 extends it to Q4_0
                     // (the 27B's ffn pair) through GGML_GAUDI_D4_Q4, which is

@@ -72,6 +72,9 @@ extern unsigned char _binary___flash_attn_ext_f32_chains2_gaudi2_o_end[];
 // probe: int8 MAC x2 operand -> lane map (K12)
 extern unsigned char _binary___x2_probe_gaudi2_o_start[];
 extern unsigned char _binary___x2_probe_gaudi2_o_end[];
+// h155/W-A: wide-descriptor scalar-load broadcast + SHUFFLE mint chain
+extern unsigned char _binary___bc_probe_gaudi2_o_start[];
+extern unsigned char _binary___bc_probe_gaudi2_o_end[];
 // K22: split-K Q8 GEMV + reduce
 extern unsigned char _binary___gemv_q8_0_lanes_splitk_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q8_0_lanes_splitk_gaudi2_o_end[];
@@ -195,4 +198,8 @@ extern unsigned char _binary___gemv_q5_k_lanes_gu_gaudi2_o_end[];
 // h133: the f16 tokens-in-lanes prefill GEMM (K2_N=8 f16 MAC, {N,K} weight)
 extern unsigned char _binary___gemm_f16_wide_tok_gaudi2_o_start[];
 extern unsigned char _binary___gemm_f16_wide_tok_gaudi2_o_end[];
+// h155/W-B: the q8_0 decode GEMV with the packed activation broadcast (x_q is
+// a {K/4, n} i32 view; own ELF so the shipped lanes body is the control)
+extern unsigned char _binary___gemv_q8_0_lanes_bc_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q8_0_lanes_bc_gaudi2_o_end[];
 }
