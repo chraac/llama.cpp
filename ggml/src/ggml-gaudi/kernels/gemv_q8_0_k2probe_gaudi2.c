@@ -41,8 +41,11 @@
 #ifndef K2_NC
 #define K2_NC 1
 #endif
-#if K2_NC != 1 && K2_NC != 2
-#error "K2_NC must be 1 or 2"
+#if K2_NC != 1 && K2_NC != 2 && K2_NC != 4
+#error "K2_NC must be 1, 2 or 4"
+#endif
+#if K2_NC == 4 && K2_UQ != 4
+#error "K2_NC=4 is only built at K2_UQ=4 (one chain per written-out step)"
 #endif
 
 // One j step: two consecutive k of the 32-element block, one int8 x2 MAC.
@@ -69,6 +72,10 @@
 #define Q8_0_STEP_EVEN(jj) Q8_0_STEP_A(jj, ia)
 #define Q8_0_STEP_ODD(jj)  Q8_0_STEP_A(jj, ia)
 #endif
+
+// K2_NC=4 (2026-11-10): one accumulator per step of the u4 group. The c2 A/B
+// measured 2 chains flat (+0.5 % op, e2e unchanged); this is the 4-point of
+// the same axis - compiled first, card only if the artifact is clean.
 
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
@@ -109,13 +116,27 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 const int5    xb = {b, c, 0, 0, 0};
                 const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
 
-#if K2_NC == 2
+#if K2_NC == 4
+                int256 ia0 = {0, 0, 0, 0};
+                int256 ia1 = {0, 0, 0, 0};
+                int256 ia2 = {0, 0, 0, 0};
+                int256 ia3 = {0, 0, 0, 0};
+#elif K2_NC == 2
                 int256 ia0 = {0, 0, 0, 0};
                 int256 ia1 = {0, 0, 0, 0};
 #else
                 int256 ia = {0, 0, 0, 0};
 #endif
 
+#if K2_NC == 4
+                for (int jg = 0; jg < 16; jg += K2_UQ)
+                {
+                    Q8_0_STEP_A(jg + 0, ia0)
+                    Q8_0_STEP_A(jg + 1, ia1)
+                    Q8_0_STEP_A(jg + 2, ia2)
+                    Q8_0_STEP_A(jg + 3, ia3)
+                }
+#else
                 for (int jg = 0; jg < 16; jg += K2_UQ)
                 {
                     Q8_0_STEP_EVEN(jg + 0)
@@ -143,8 +164,20 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                     Q8_0_STEP_ODD(jg + 15)
 #endif
                 }
+#endif  // K2_NC == 4
 
-#if K2_NC == 2
+#if K2_NC == 4
+                // exact add-tree merge (same bounds argument as NC=2)
+                const float256 c0 = convert_int256_to_float256(ia0, SW_LINEAR);
+                const float256 c1 = convert_int256_to_float256(ia1, SW_LINEAR);
+                const float256 c2 = convert_int256_to_float256(ia2, SW_LINEAR);
+                const float256 c3 = convert_int256_to_float256(ia3, SW_LINEAR);
+                const float256 bs = {
+                    v_f32_add_b(v_f32_add_b(c0.v1, c1.v1), v_f32_add_b(c2.v1, c3.v1)),
+                    v_f32_add_b(v_f32_add_b(c0.v2, c1.v2), v_f32_add_b(c2.v2, c3.v2)),
+                    v_f32_add_b(v_f32_add_b(c0.v3, c1.v3), v_f32_add_b(c2.v3, c3.v3)),
+                    v_f32_add_b(v_f32_add_b(c0.v4, c1.v4), v_f32_add_b(c2.v4, c3.v4)) };
+#elif K2_NC == 2
                 // exact merge: each chain covers 16 MACs of <= 32*63*127
                 // (~516k) and int->f32 is exact to 2^24, so convert+add
                 // reproduces the single-chain convert bit-for-bit
