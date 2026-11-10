@@ -21,6 +21,11 @@ set(SPILL_BUDGETS
     "gemv_q8_0_k2_c8             40  7168  272"   # probe, K2_NC=8 - the chain axis VRF wall (u16's mirror); spills by design, not for dispatch
     "gemv_q8_0_k2_noact_c8       40  4608  128"   # probe, NOACT+c8 interaction; spills by design, not for dispatch
     "gemv_q8_0_k2_noact_u16      40     0   56"   # probe, NOACT u16 depth point; SLM-only overflow, not for dispatch
+    # h156: the tiled packed-broadcast form -- SIM-EXACT (6/6 shapes) but 3.25x the
+    # shipped tile's 2048 B allowance, which is the item closing. Recorded so the
+    # negative probe stays buildable, NOT for dispatch; it is never selected by
+    # default and the seam guard refuses a non-"_tok" name at the tile anyway.
+    "gemv_q8_0_lanes_tok4_bc    40  6656    0"
     "gemv_q4_0_lanes_tok4        40  4096    0"   # K24 shipped 4-column tile
     "gemv_q4_0_tok2_uj16         40 20224  196"
     "gemv_q4_0_tok4_uj8          40  4608    0"
