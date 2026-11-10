@@ -1451,8 +1451,15 @@ d4_pending vk_state;
 
 bool vk_on() {
     static const bool on = [] {
+        // h149: default ON on the q8_0 carrier (h145: 1B Q8_0 tg16
+        // +3.19-3.70 % with BATCH=0, +1.20-2.42 % on the shipped batch
+        // carrier; pp32 flat, text identical, 112 fused trace lines vs 0).
+        // The off arm is "=0". An EMPTY assignment is ON too: docker-compose
+        // always sets the variable (${GGML_GAUDI_D4_VK:-}), so "unset" is
+        // unreachable inside the container and an empty value is the default.
+        // This matches the shipped default-on precedent (d4_q5k_on).
         const char * v = getenv("GGML_GAUDI_D4_VK");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }
