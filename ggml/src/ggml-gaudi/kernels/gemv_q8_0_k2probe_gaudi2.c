@@ -48,6 +48,25 @@
 #error "K2_NC=4/8 are only built at K2_UQ=4 (one chain per written-out step)"
 #endif
 
+// 2026-11-10 blocker probe: K2_NOACT=1 loads the activation ONCE per block
+// (one broadcast reused by every step) instead of twice per step - it removes
+// 31 of the 32 scalar load transactions and 8 of 16 broadcast issues per u4
+// group, leaving the weight stream untouched. The arithmetic is wrong on
+// purpose (same x for every k); run the fixture with GAUDI_Q8_NOSCHECK=1.
+// Pre-registered: rate >= 93 GB/s => the scalar transactions are the blocker;
+// <= 85 => payload bytes bind; between => mixed.
+#ifndef K2_NOACT
+#define K2_NOACT 0
+#endif
+
+// NOACT collapses the per-step activation broadcasts to one register held per
+// block (the loads disappear; the weight stream is untouched).
+#if K2_NOACT
+#define Q8_ACT_BC(a) s_xv_bc
+#else
+#define Q8_ACT_BC(a) v_i8_ld_g(gen_addr(a, x_q))
+#endif
+
 // One j step: two consecutive k of the 32-element block, one int8 x2 MAC.
 // `iac` is the accumulator register the step folds into (K2_NC's chain).
 #define Q8_0_STEP_A(jj, iac)                                                   \
@@ -58,10 +77,10 @@
         const int5 s_xc = {s_kb, c, 0, 0, 0};                                  \
         const int5 s_wa = {s_ka * NP + row0, 0, 0, 0, 0};                      \
         const int5 s_wc = {s_kb * NP + row0, 0, 0, 0, 0};                      \
-        const char256 s_xv0 = v_i8_ld_g(gen_addr(s_xa, x_q));                  \
         const char256 s_wv0 = v_i8_ld_tnsr_b(s_wa, w_q);                       \
-        const char256 s_xv1 = v_i8_ld_g(gen_addr(s_xc, x_q));                  \
         const char256 s_wv1 = v_i8_ld_tnsr_b(s_wc, w_q);                       \
+        const char256 s_xv0 = Q8_ACT_BC(s_xa);                                 \
+        const char256 s_xv1 = Q8_ACT_BC(s_xc);                                 \
         iac = v_i8_mac_x2_b(s_xv0, s_wv0, s_xv1, s_wv1, iac);                  \
     }
 
@@ -115,6 +134,12 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 
                 const int5    xb = {b, c, 0, 0, 0};
                 const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
+
+#if K2_NOACT
+                // one broadcast per block, reused by every step (the probe)
+                const int5    xa0 = {k0, c, 0, 0, 0};
+                const char256 s_xv_bc = v_i8_ld_g(gen_addr(xa0, x_q));
+#endif
 
 #if K2_NC == 8
                 int256 ia0 = {0, 0, 0, 0};
