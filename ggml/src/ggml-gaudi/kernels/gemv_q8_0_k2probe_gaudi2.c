@@ -58,17 +58,42 @@
 #ifndef K2_NOACT
 #define K2_NOACT 0
 #endif
+#ifndef K2_NOWTS
+#define K2_NOWTS 0
+#endif
+#ifndef K2_NOMAC
+#define K2_NOMAC 0
+#endif
 
 // NOACT collapses the per-step activation broadcasts to one register held per
 // block (the loads disappear; the weight stream is untouched).
+#if K2_NOWTS
+#define Q8_WTS_LD(a) s_wv_bc0
+#else
+#define Q8_WTS_LD(a) v_i8_ld_tnsr_b(a, w_q)
+#endif
+
 #if K2_NOACT
 #define Q8_ACT_BC(a) s_xv_bc
 #else
 #define Q8_ACT_BC(a) v_i8_ld_g(gen_addr(a, x_q))
 #endif
 
+// 2026-11-11 ablation ladder: K2_NOMAC replaces the x2 MAC with a 3-op xor
+// placeholder that uses all four operands (no load dies to DCE); if THAT is
+// flat, the MAC class is free and +2 VPU ops are too.
+#if K2_NOMAC
+// placeholder: one single-product MAC + 2 ands (all four operands live, no
+// DCE); if flat vs baseline, the x2 MAC's second product AND +2 VPU ops are free
+#define Q8_MAC_OP(a, b, c, d, acc) v_i8_mac_b(v_i8_and_b(a, c), v_i8_and_b(b, d), acc)
+#else
+#define Q8_MAC_OP(a, b, c, d, acc) v_i8_mac_x2_b(a, b, c, d, acc)
+#endif
+
 // One j step: two consecutive k of the 32-element block, one int8 x2 MAC.
 // `iac` is the accumulator register the step folds into (K2_NC's chain).
+// K2_NOWTS (ablation): the weight tensor loads collapse to two per-block
+// registers - the load-path class's marginal cost.
 #define Q8_0_STEP_A(jj, iac)                                                   \
     {                                                                          \
         const int  s_ka = k0 + 2 * (jj);                                       \
@@ -77,11 +102,11 @@
         const int5 s_xc = {s_kb, c, 0, 0, 0};                                  \
         const int5 s_wa = {s_ka * NP + row0, 0, 0, 0, 0};                      \
         const int5 s_wc = {s_kb * NP + row0, 0, 0, 0, 0};                      \
-        const char256 s_wv0 = v_i8_ld_tnsr_b(s_wa, w_q);                       \
-        const char256 s_wv1 = v_i8_ld_tnsr_b(s_wc, w_q);                       \
+        const char256 s_wv0 = Q8_WTS_LD(s_wa);                                 \
+        const char256 s_wv1 = Q8_WTS_LD(s_wc);                                 \
         const char256 s_xv0 = Q8_ACT_BC(s_xa);                                 \
         const char256 s_xv1 = Q8_ACT_BC(s_xc);                                 \
-        iac = v_i8_mac_x2_b(s_xv0, s_wv0, s_xv1, s_wv1, iac);                  \
+        iac = Q8_MAC_OP(s_xv0, s_wv0, s_xv1, s_wv1, iac);                      \
     }
 
 #if K2_NC == 2
@@ -139,6 +164,14 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 // one broadcast per block, reused by every step (the probe)
                 const int5    xa0 = {k0, c, 0, 0, 0};
                 const char256 s_xv_bc = v_i8_ld_g(gen_addr(xa0, x_q));
+#endif
+#if K2_NOWTS
+                // two weight broadcasts per block, reused by every step (the
+                // load-path ablation; the s_wa/s_wc machinery goes unused)
+                const int5    wa0 = {k0 * NP + row0, 0, 0, 0, 0};
+                const int5    wa1 = {(k0 + 1) * NP + row0, 0, 0, 0, 0};
+                const char256 s_wv_bc0 = v_i8_ld_tnsr_b(wa0, w_q);
+                const char256 s_wv_bc1 = v_i8_ld_tnsr_b(wa1, w_q);
 #endif
 
 #if K2_NC == 8
