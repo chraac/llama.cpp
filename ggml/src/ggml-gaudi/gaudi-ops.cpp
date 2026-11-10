@@ -3853,20 +3853,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // shipped pair kernel is valid here because V and K share
                     // the activation, K and the padded row count (the kernel
                     // derives nrb from wd_a and uses one row0 for both slots).
-                    // h149: q4_0 is the 27B's attn V/K pair. The D4 gate/up
-                    // q4 kernel (ggml_gemv_q4_0_lanes_gu) has the same pair
-                    // contract, so it is reused; the weight row pitch is
-                    // k/2 bytes for q4 (the D4 q4 path passes the same).
-                    const bool vk_ok = vk_on() && l.real_device() && !mx && !q6k && !affine &&
+                    // Q8_0 plain lanes only: the Q4_0 half is the 27B's, whose
+                    // own fused path has separate guards.
+                    const bool vk_ok = vk_on() && l.real_device() && !q4 && !mx && !q6k && !affine &&
                                        !iqx && !use_splitk && !q8_tok;
                     const int vk_h = vk_ok ? vk_half(dst) : 0;
                     if (vk_h != 0 && vk_pairs(dst)) {
-                        const uint32_t vk_wq_n = q4 ? n_pad * (k / 2) : n_pad * k;
                         const bool fused = d4_launch_fused(l, vk_state, dst, vk_h, x_q, x_d, w_q, w_d, k, n_tok,
-                                                           nb, n_pad, nrb, vk_wq_n,
-                                                           q4 ? d4_q4_kernel_name()
-                                                              : "ggml_gemv_q8_0_lanes_gu",
-                                                           "v+k");
+                                                           nb, n_pad, nrb, n_pad * k,
+                                                           "ggml_gemv_q8_0_lanes_gu", "v+k");
                         vk_state.armed = false;
                         return fused;
                     }
