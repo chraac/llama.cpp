@@ -85,3 +85,58 @@ TEST(q8_seam, tile_rule_is_the_tok_substring) {
     EXPECT_EQ(nullptr, std::strstr(SEAM_BC, "_tok"));
     EXPECT_EQ(nullptr, std::strstr(SEAM_LANES, "_tok"));
 }
+
+// ---------------------------------------------------------------------------
+// h158: the decode shape gate for the packed-broadcast body.
+//
+// The five rows h157 measured at the 1B's deployed matrices must map exactly;
+// the rule is `n_tok == 1 && (items <= 2 || k >= 4096)`.
+// ---------------------------------------------------------------------------
+
+using ggml::gaudi::Q8_KERNEL_BC;
+using ggml::gaudi::q8_prefers_bc_body;
+
+TEST(q8_gate, h157_five_deployed_cells) {
+    EXPECT_FALSE(q8_prefers_bc_body(1,   8, 2048));  // attn_q/o      8 items, k=2048  tie (-0.34 %)
+    EXPECT_TRUE (q8_prefers_bc_body(1,   2, 2048));  // attn_k/v      2 items, k=2048  win (-6.52 %)
+    EXPECT_FALSE(q8_prefers_bc_body(1,  32, 2048));  // ffn_gate/up  32 items, k=2048  loss (+5.57 %)
+    EXPECT_TRUE (q8_prefers_bc_body(1,   8, 8192));  // ffn_down      8 items, k=8192  win (-4.56 %)
+    EXPECT_FALSE(q8_prefers_bc_body(1, 501, 2048));  // output      501 items, k=2048  loss (+9.77 %)
+}
+
+TEST(q8_gate, rule_boundaries) {
+    // the two axes are independent: items <= 2 at any k, or k >= 4096 at any
+    // item count.
+    EXPECT_TRUE (q8_prefers_bc_body(1,   1, 2048));
+    EXPECT_TRUE (q8_prefers_bc_body(1,   2, 2048));
+    EXPECT_FALSE(q8_prefers_bc_body(1,   3, 2048));
+    EXPECT_FALSE(q8_prefers_bc_body(1, 128, 2048));
+    EXPECT_TRUE (q8_prefers_bc_body(1, 128, 4096));
+    EXPECT_TRUE (q8_prefers_bc_body(1, 128, 14336));
+    EXPECT_FALSE(q8_prefers_bc_body(1, 128, 4095));  // k boundary is exactly 4096
+}
+
+TEST(q8_gate, decode_only) {
+    // Above one column the >= 4-column tok4 tile owns prefill; the gate must
+    // never fire there (not even for a short item count or a long k).
+    for (uint32_t n_tok : {2u, 3u, 4u, 512u}) {
+        EXPECT_FALSE(q8_prefers_bc_body(n_tok, 2, 14336));
+        EXPECT_FALSE(q8_prefers_bc_body(n_tok, 8, 14336));
+    }
+}
+
+TEST(q8_gate, composes_with_the_name_seam) {
+    // A gate-selected seam reaches the `_bc` name on the decode path ...
+    const char * seam = q8_prefers_bc_body(1, 2, 2048) ? Q8_KERNEL_BC : nullptr;
+    expect_choice(nullptr, false, seam, Q8_KERNEL_BC, false);
+    // ... and at prefill the gate cannot produce a name, so a non-tile name is
+    // still refused by the h157 guard.
+    expect_choice(nullptr, true, Q8_KERNEL_BC, Q8_KERNEL_TILE, true);
+}
+
+TEST(q8_gate, explicit_seam_outranks_the_gate) {
+    // The dispatch consults the gate only when GGML_GAUDI_Q8_KERNEL is unset;
+    // these are the two arms of the h158 e2e A/B.
+    expect_choice(nullptr, false, Q8_KERNEL_LANES, Q8_KERNEL_LANES, false);  // control
+    expect_choice(nullptr, false, Q8_KERNEL_BC,    Q8_KERNEL_BC,    false);  // diet
+}
