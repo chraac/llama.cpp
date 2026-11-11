@@ -3140,8 +3140,21 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     if (gdn_env == nullptr || gdn_env[0] == '\0' ||
                         strcmp(gdn_env, "ggml_gated_delta_net_f32") == 0 ||
                         strcmp(gdn_env, "ggml_gated_delta_net_f32_rb4") == 0 ||
-                        strcmp(gdn_env, "ggml_gdn_red_x2q_rb4") == 0) {
+                        strcmp(gdn_env, "ggml_gdn_red_x2q_rb4") == 0 ||
+                        strcmp(gdn_env, "ggml_gdn_red_x2q8r") == 0) {
                         return 4;
+                    }
+                    // h173: the block-count curve below 4. rb2/x2q_rb2 are the
+                    // 2-block bodies; rb1/x2q_rb1 are the 1-block bodies. Each
+                    // of the four is the same row-decomposition body with only
+                    // its GDN_ROW_BLOCKS changed, so the item count is hv*N.
+                    if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb2") == 0 ||
+                        strcmp(gdn_env, "ggml_gdn_red_x2q_rb2") == 0) {
+                        return 2;
+                    }
+                    if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb1") == 0 ||
+                        strcmp(gdn_env, "ggml_gdn_red_x2q_rb1") == 0) {
+                        return 1;
                     }
                     if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb16") == 0) {
                         return 16;
