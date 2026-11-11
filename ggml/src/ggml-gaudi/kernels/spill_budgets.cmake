@@ -74,6 +74,12 @@ set(SPILL_BUDGETS
     # instead of failing on the setup spill.
     "gated_delta_net_f32_uj8    41     0  200"
     "gemv_q8_0_lanes_gu          20     0   28"
+    # h161: the pair body's activation-index walker (keep the 4-step j loop,
+    # hoist xi_lo/xi_hi). 0 VLM is the item's hard gate and holds; the 4 B SLM
+    # is one scalar outside the two binding loops (the literal 16-step unroll
+    # instead spilled 5 632 B VLM and is not built). Probe body: measured here,
+    # shipped only if the h161 card A/B clears its bar.
+    "gemv_q8_0_lanes_gu_hoist    21     0    4"
     "gemv_q4_0_lanes_gu          27     0   40"
     "gemv_q4_0_lanes_guw         27     0   40"
     "gemv_q4_k_lanes_gu          35     0   40"
