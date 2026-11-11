@@ -3127,31 +3127,33 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // GDN_ROW_BLOCKS in the kernel and GGML_GAUDI_GDN_ROW_BLOCKS
                 // in the glue.
                 //
-                // h171/h170: the SHIPPED body is GDN_ROW_BLOCKS 4 (the
-                // 4-row x2-reduce body), so the unset/empty default and the
-                // shipped name take hv * 4. The probe bodies that are still
-                // compiled at 8 (the h139 uj8 body, the h164 daddr body, the
-                // h167 ablations, the x2q body at the old block count) fall
-                // through to 8; rb16 is the one 16-block probe. A new 4-block
-                // probe must be named here. Magic static: one lookup for the
-                // process, no per-dispatch allocation (this is the
-                // per-dispatch path).
+                // h173: the SHIPPED body is GDN_ROW_BLOCKS 2 (the 4-row
+                // x2-reduce body at two row blocks), so the unset/empty default
+                // and the shipped name take hv * 2. The h171 4-block body is
+                // still loadable by name as the A/B control (rb4 / x2q_rb4).
+                // The probe bodies that are still compiled at 8 (the h139 uj8
+                // body, the h164 daddr body, the h167 ablations, the x2q body at
+                // the old block count) fall through to 8; rb16 is the one
+                // 16-block probe. A new block count must be named here. Magic
+                // static: one lookup for the process, no per-dispatch
+                // allocation (this is the per-dispatch path).
                 static const uint32_t gdn_row_blocks = []() -> uint32_t {
                     if (gdn_env == nullptr || gdn_env[0] == '\0' ||
                         strcmp(gdn_env, "ggml_gated_delta_net_f32") == 0 ||
-                        strcmp(gdn_env, "ggml_gated_delta_net_f32_rb4") == 0 ||
-                        strcmp(gdn_env, "ggml_gdn_red_x2q_rb4") == 0) {
-                        return 4;
-                    }
-                    // h173: the block-count curve below 4. rb2/x2q_rb2 are the
-                    // 2-block bodies; rb1/x2q_rb1 are the 1-block bodies. Each
-                    // of the four is the same row-decomposition body with only
-                    // its GDN_ROW_BLOCKS changed, so the item count is hv*N.
-                    // The 8-row x2 form (x2q8r) is NOT mapped: it spilled 3328 B
-                    // of VLM and is not built (kept in tests/ as the record).
-                    if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb2") == 0 ||
+                        strcmp(gdn_env, "ggml_gated_delta_net_f32_rb2") == 0 ||
                         strcmp(gdn_env, "ggml_gdn_red_x2q_rb2") == 0) {
                         return 2;
+                    }
+                    // h173: the block-count curve below 4. rb1/x2q_rb1 are the
+                    // 1-block bodies; rb4/x2q_rb4 are the h171 4-block control
+                    // (the previous shipped body). Each body is the same
+                    // row-decomposition form with only its GDN_ROW_BLOCKS
+                    // changed, so the item count is hv*N. The 8-row x2 form
+                    // (x2q8r) is NOT mapped: it spilled 3328 B of VLM and is
+                    // not built (kept in tests/ as the record).
+                    if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb4") == 0 ||
+                        strcmp(gdn_env, "ggml_gdn_red_x2q_rb4") == 0) {
+                        return 4;
                     }
                     if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb1") == 0 ||
                         strcmp(gdn_env, "ggml_gdn_red_x2q_rb1") == 0) {

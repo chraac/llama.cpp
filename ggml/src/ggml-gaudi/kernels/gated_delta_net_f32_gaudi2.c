@@ -38,13 +38,22 @@
 // body (build-independent hash f5aecf77...), MUL_MAT 532/532, D4 oracle
 // 0 bad fields, 1B determinism 8/8.
 //
+// h173 (2026-11-11): the curve continues below 4 and bottoms at TWO blocks.
+// Only GDN_ROW_BLOCKS changed from the h171 ship. 27B Q4_0 reversed pairs at
+// rev 842f03aba against the 4-block body: pp32 66.02/63.45 and 66.25/63.72
+// (+4.26 % pooled, x2 4-row form; the 2-row old lowering at 2 blocks is
+// +4.01 %, so the reduce body still wins), pp512 95.28/87.47 and
+// 95.55/87.69 (+8.94 % pooled). One block loses in both directions
+// (x2q_rb1 -3.89 % pp32, rb1 -7.02 %): H*1 items underfill 24 TPCs. The
+// 8-row x2 form at 4 blocks spilled 3328 B of VLM and is not built.
+//
 // Index space: dim0 = H * GDN_ROW_BLOCKS. Keep GDN_ROW_BLOCKS in sync with
 // the dispatch (gaudi-ops.cpp) and the glue (entry_points.hpp); probe bodies
 // under tests/ that still use 8 are mapped explicitly in the dispatch.
 
 #include "sync_gaudi2.h"
 
-#define GDN_ROW_BLOCKS 4
+#define GDN_ROW_BLOCKS 2
 
 #define GDN_TOKEN(SRC)                                                                        \
     {                                                                                         \

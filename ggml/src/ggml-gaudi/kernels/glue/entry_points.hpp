@@ -206,10 +206,10 @@ enum ggml_gaudi2_kernel : uint32_t {
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
 // heads * this. Keep in sync with GDN_ROW_BLOCKS in the kernel and the
-// dispatch (gaudi-ops.cpp). The shipped body is 4 blocks since h171; the
+// dispatch (gaudi-ops.cpp). The shipped body is 2 blocks since h173; the
 // uj8 probe body and the fused block kernel are still compiled at 8, so
 // they carry their own constants.
-constexpr uint32_t GGML_GAUDI_GDN_ROW_BLOCKS = 4;
+constexpr uint32_t GGML_GAUDI_GDN_ROW_BLOCKS = 2;
 constexpr uint32_t GGML_GAUDI_GDN_UJ8_ROW_BLOCKS = 8;
 constexpr uint32_t GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS = 8;
 
