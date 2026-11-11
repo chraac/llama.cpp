@@ -17,8 +17,14 @@
 
 namespace ggml::gaudi {
 
-// the two shipped q8_0 GEMV bodies (split-1 route) plus the h155
-// packed-broadcast diet body, which h158 gates by shape.
+// A seam value is "set" only when it is non-null AND non-empty. In the device
+// container docker-compose always assigns the variable (`${VAR:-}`), so an
+// unset knob arrives as "" — a null check alone silently disables a gate that
+// reads the seam. h158 measured exactly that: 0 `_bc` launches until this was
+// factored out. Use this everywhere a seam's presence is tested.
+inline bool q8_seam_set(const char * seam) {
+    return seam != nullptr && seam[0] != '\0';
+}
 inline constexpr const char * Q8_KERNEL_LANES = "ggml_gemv_q8_0_lanes";
 inline constexpr const char * Q8_KERNEL_TILE  = "ggml_gemv_q8_0_lanes_tok4";
 inline constexpr const char * Q8_KERNEL_BC    = "ggml_gemv_q8_0_lanes_bc";
@@ -60,7 +66,7 @@ inline q8_kernel_choice q8_gemv_kernel_name(const char * splitk_name, bool tile,
     if (splitk_name != nullptr) {
         return { splitk_name, false };
     }
-    const bool seam_on = seam != nullptr && seam[0] != '\0';
+    const bool seam_on = q8_seam_set(seam);
     if (tile) {
         if (seam_on && std::strstr(seam, "_tok") != nullptr) {
             return { seam, false };  // a tile variant may override the tile

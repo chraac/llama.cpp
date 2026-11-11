@@ -140,3 +140,13 @@ TEST(q8_gate, explicit_seam_outranks_the_gate) {
     expect_choice(nullptr, false, Q8_KERNEL_LANES, Q8_KERNEL_LANES, false);  // control
     expect_choice(nullptr, false, Q8_KERNEL_BC,    Q8_KERNEL_BC,    false);  // diet
 }
+
+TEST(q8_gate, seam_presence_is_empty_aware) {
+    // docker-compose always assigns the knob (${VAR:-}), so an unset seam
+    // arrives as "" inside the container. h158's first wiring checked only
+    // nullptr and the trace measured 0 `_bc` launches; the dispatch must use
+    // this predicate.
+    EXPECT_FALSE(ggml::gaudi::q8_seam_set(nullptr));
+    EXPECT_FALSE(ggml::gaudi::q8_seam_set(""));
+    EXPECT_TRUE (ggml::gaudi::q8_seam_set(Q8_KERNEL_BC));
+}

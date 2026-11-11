@@ -3697,8 +3697,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     // h157's five deployed-shape rows; it never overrides an
                     // explicit seam (the control/arms name their body), and it
                     // never runs on the split-K route or above 1 column.
+                    // q8_seam_set: compose always assigns the knob, so "unset"
+                    // arrives as "" -- the h158 trace caught a null-only check
+                    // that silently selected nothing (0 `_bc` launches).
                     const char * q8_seam = q8k;
-                    if (q8_seam == nullptr && !use_splitk &&
+                    if (!ggml::gaudi::q8_seam_set(q8_seam) && !use_splitk &&
                         !q4 && !mx && !q6k && !affine && !iqx && !q8_tok &&
                         ggml::gaudi::q8_prefers_bc_body(n_tok, nrb, k)) {
                         q8_seam = ggml::gaudi::Q8_KERNEL_BC;
