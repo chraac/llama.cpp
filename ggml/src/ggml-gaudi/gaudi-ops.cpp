@@ -1407,6 +1407,18 @@ const char * d4_q4_kernel_name() {
     return name;
 }
 
+// h161: which ELF the Q8_0 pair (V+K and up+gate) launches. The shipped kernel
+// rebuilds the activation coordinate every j step; the hoist variant
+// (gemv_q8_0_lanes_gu_hoist) walks it, 38 -> 30 cycle-words on the same binder.
+// Read once, for the same reason as the q4 knob above.
+const char * d4_q8_kernel_name() {
+    static const char * name = [] {
+        const char * v = getenv("GGML_GAUDI_D4_Q8_KERNEL");
+        return v != nullptr && v[0] != 0 ? v : "ggml_gemv_q8_0_lanes_gu";
+    }();
+    return name;
+}
+
 bool d4_named(const ggml_tensor * t, const char * name) {
     return t != nullptr && t->name[0] != '\0' && strstr(t->name, name) != nullptr;
 }
@@ -3871,7 +3883,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         const bool fused = d4_launch_fused(l, d4_state, dst, d4_h, x_q, x_d, w_q, w_d, k, n_tok,
                                                            nb, n_pad, nrb, wq_n,
                                                            q4 ? d4_q4_kernel_name()
-                                                              : "ggml_gemv_q8_0_lanes_gu",
+                                                              : d4_q8_kernel_name(),
                                                            "up+gate");
                         d4_state.armed = false;
                         return fused;
@@ -3904,7 +3916,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     if (vk_h != 0 && vk_pairs(dst)) {
                         const bool fused = d4_launch_fused(l, vk_state, dst, vk_h, x_q, x_d, w_q, w_d, k, n_tok,
                                                            nb, n_pad, nrb, n_pad * k,
-                                                           "ggml_gemv_q8_0_lanes_gu", "v+k");
+                                                           d4_q8_kernel_name(), "v+k");
                         vk_state.armed = false;
                         return fused;
                     }
