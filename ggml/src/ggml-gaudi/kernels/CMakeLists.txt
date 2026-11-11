@@ -53,6 +53,12 @@ foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f3
     # CSE/unroll schedule difference), verified by sim-gdn_block_f32 and by the
     # card's bitwise block-vs-unfused check at nt=1/2/4/7/42.
     set(k_extra_flags)
+    # h167: probe-only bodies (timing ablations) live under tests/, not beside
+    # the shipped kernels; everything else compiles from this directory.
+    set(k_src_dir ${CMAKE_CURRENT_SOURCE_DIR})
+    if(k MATCHES "^gdn_abl_")
+        set(k_src_dir ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    endif()
     set(k_compile_outputs ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o)
     if(k STREQUAL "gdn_block_f32")
         set(k_extra_flags -mllvm -tpc-lookup-licm=false -fno-unroll-loops)
@@ -68,10 +74,10 @@ foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f3
             ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.compile.txt)
     endif()
     add_custom_command(OUTPUT ${k_compile_outputs}
-        COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.c
+        COMMAND ${CMAKE_COMMAND} -E copy ${k_src_dir}/${k}_gaudi2.c ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.c
         COMMAND ${k_compile_cmd}
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${k}_gaudi2.c ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        DEPENDS ${k_src_dir}/${k}_gaudi2.c ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
         VERBATIM)
 
     # disassembly (objdump round-trip assertion)
