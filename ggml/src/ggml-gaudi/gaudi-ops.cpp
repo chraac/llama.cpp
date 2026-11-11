@@ -3692,8 +3692,19 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                                                : (n_tok >= 2 ? "ggml_gemv_q8_0_lanes_splitk4_tok2_adiet"
                                                              : "ggml_gemv_q8_0_lanes_splitk4"))
                                    : nullptr;
+                    // h158: shape-gated `_bc` selection at decode. The gate is
+                    // a pure shape predicate (gaudi-q8-kernel-name.h) built from
+                    // h157's five deployed-shape rows; it never overrides an
+                    // explicit seam (the control/arms name their body), and it
+                    // never runs on the split-K route or above 1 column.
+                    const char * q8_seam = q8k;
+                    if (q8_seam == nullptr && !use_splitk &&
+                        !q4 && !mx && !q6k && !affine && !iqx && !q8_tok &&
+                        ggml::gaudi::q8_prefers_bc_body(n_tok, nrb, k)) {
+                        q8_seam = ggml::gaudi::Q8_KERNEL_BC;
+                    }
                     const ggml::gaudi::q8_kernel_choice q8_choice =
-                        ggml::gaudi::q8_gemv_kernel_name(q8_splitk_name, q8_tok, q8k);
+                        ggml::gaudi::q8_gemv_kernel_name(q8_splitk_name, q8_tok, q8_seam);
                     if (q8_choice.refused) {
                         // once per process: this block runs per quantized GEMV
                         static const bool logged = [] {
