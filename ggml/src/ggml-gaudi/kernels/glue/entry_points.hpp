@@ -206,8 +206,8 @@ enum ggml_gaudi2_kernel : uint32_t {
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
 // heads * this. Keep in sync with GDN_ROW_BLOCKS in the kernel and the
-// dispatch (gaudi-ops.cpp).
-constexpr uint32_t GGML_GAUDI_GDN_ROW_BLOCKS = 8;
+// dispatch (gaudi-ops.cpp). The shipped body is 4 blocks since h171.
+constexpr uint32_t GGML_GAUDI_GDN_ROW_BLOCKS = 4;
 
 }  // namespace ggml::gaudi::glue
 

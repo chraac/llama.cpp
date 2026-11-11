@@ -3127,23 +3127,24 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // GDN_ROW_BLOCKS in the kernel and GGML_GAUDI_GDN_ROW_BLOCKS
                 // in the glue.
                 //
-                // h171: PROBE-only row-block seam. The rb4/rb16 bodies are
-                // copies of the shipped body whose only change is
-                // GDN_ROW_BLOCKS (4/16), so the index space must follow the
-                // selected ELF. Exact-name match; any other name (the shipped
-                // body and the h139 uj8 body are both GDN_ROW_BLOCKS 8) and
-                // the unset/empty default keep hv * 8, byte-identical to the
-                // shipped launch. Magic static: one lookup for the process, no
-                // per-dispatch allocation (this is the per-dispatch path).
+                // h171/h170: the SHIPPED body is GDN_ROW_BLOCKS 4 (the
+                // 4-row x2-reduce body), so the unset/empty default and the
+                // shipped name take hv * 4. The probe bodies that are still
+                // compiled at 8 (the h139 uj8 body, the h164 daddr body, the
+                // h167 ablations, the x2q body at the old block count) fall
+                // through to 8; rb16 is the one 16-block probe. A new 4-block
+                // probe must be named here. Magic static: one lookup for the
+                // process, no per-dispatch allocation (this is the
+                // per-dispatch path).
                 static const uint32_t gdn_row_blocks = []() -> uint32_t {
-                    if (gdn_env != nullptr) {
-                        if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb4") == 0 ||
-                            strcmp(gdn_env, "ggml_gdn_red_x2q_rb4") == 0) {
-                            return 4;
-                        }
-                        if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb16") == 0) {
-                            return 16;
-                        }
+                    if (gdn_env == nullptr || gdn_env[0] == '\0' ||
+                        strcmp(gdn_env, "ggml_gated_delta_net_f32") == 0 ||
+                        strcmp(gdn_env, "ggml_gated_delta_net_f32_rb4") == 0 ||
+                        strcmp(gdn_env, "ggml_gdn_red_x2q_rb4") == 0) {
+                        return 4;
+                    }
+                    if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb16") == 0) {
+                        return 16;
                     }
                     return 8;
                 }();
