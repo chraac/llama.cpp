@@ -1458,8 +1458,10 @@ bool d4_pairs(const ggml_tensor * dst) {
 // = V, slot b = K. Its VLM is the shipped, bit-exact one (h34 49/49), so no
 // new gate is needed.
 //
-// Opt-in (GGML_GAUDI_D4_VK=1) until the card prices it; the plan's bar
-// (1B Q8_0 tg16 >= 92) is pre-registered in the h89 record.
+// Shipped default ON since h149 (h145 measured 1B Q8_0 tg16 +3.19-3.70 % at
+// BATCH=0, +1.20-2.42 % on the batch carrier). The h89 gate (1B Q8_0 tg16
+// >= 92) is what the opt-in form was waiting on; h149's record is the current
+// one. "=0" is the same-binary A/B.
 d4_pending vk_state;
 
 bool vk_on() {
