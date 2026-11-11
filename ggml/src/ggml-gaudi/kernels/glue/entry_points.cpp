@@ -2050,7 +2050,8 @@ tpc_lib_api::GlueCodeReturn instantiate_shuffle_transpose_f32(const tpc_lib_api:
 static tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32_impl(
     const tpc_lib_api::HabanaKernelParams *  in_defs,
     tpc_lib_api::HabanaKernelInstantiation * out_defs,
-    uint32_t                                 blob_idx) {
+    uint32_t                                 blob_idx,
+    uint32_t                                 row_blocks) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 6 || in_defs->outputTensorNr != 2) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -2095,7 +2096,7 @@ static tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32_impl(
     }
 
     out_defs->indexSpaceRank      = 5;
-    out_defs->indexSpaceGeometry[0] = h * GGML_GAUDI_GDN_ROW_BLOCKS;
+    out_defs->indexSpaceGeometry[0] = h * row_blocks;
     for (int d = 1; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
     }
@@ -2131,14 +2132,16 @@ tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32(
     const tpc_lib_api::HabanaKernelParams *  in_defs,
     tpc_lib_api::HabanaKernelInstantiation * out_defs) {
     return instantiate_gated_delta_net_f32_impl(
-        in_defs, out_defs, GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32);
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32,
+        GGML_GAUDI_GDN_ROW_BLOCKS);
 }
 
 tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32_uj8(
     const tpc_lib_api::HabanaKernelParams *  in_defs,
     tpc_lib_api::HabanaKernelInstantiation * out_defs) {
     return instantiate_gated_delta_net_f32_impl(
-        in_defs, out_defs, GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_UJ8);
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_UJ8,
+        GGML_GAUDI_GDN_UJ8_ROW_BLOCKS);
 }
 
 // h37: the whole delta-net tower as one launch.
@@ -2186,7 +2189,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaK
     }
 
     out_defs->indexSpaceRank        = 5;
-    out_defs->indexSpaceGeometry[0] = h * GGML_GAUDI_GDN_ROW_BLOCKS;
+    out_defs->indexSpaceGeometry[0] = h * GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS;
     for (int d = 1; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
     }
