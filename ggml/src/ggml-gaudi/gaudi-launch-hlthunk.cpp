@@ -1218,6 +1218,14 @@ class hlthunk_launcher final : public launcher {
                 }
                 tpc::program_layout lay;
                 uint32_t            msg_pub_off = 0;
+                if (cache_on) {
+                    const uint64_t lookups = build_cache_hits_ + build_cache_misses_;
+                    if (lookups != 0 && (lookups & 1023) == 0) {
+                        fprintf(stderr, "[gaudi-build-cache] %llu lookups: %llu hits, %llu misses\n",
+                                (unsigned long long) lookups, (unsigned long long) build_cache_hits_,
+                                (unsigned long long) build_cache_misses_);
+                    }
+                }
                 if (hit != nullptr) {
                     lay         = hit->lay;
                     msg_pub_off = hit->msg_pub_off;
