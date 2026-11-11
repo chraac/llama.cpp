@@ -3137,7 +3137,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // per-dispatch allocation (this is the per-dispatch path).
                 static const uint32_t gdn_row_blocks = []() -> uint32_t {
                     if (gdn_env != nullptr) {
-                        if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb4") == 0) {
+                        if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb4") == 0 ||
+                            strcmp(gdn_env, "ggml_gdn_red_x2q_rb4") == 0) {
                             return 4;
                         }
                         if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb16") == 0) {
