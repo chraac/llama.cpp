@@ -8638,7 +8638,11 @@ static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
         spmu_mx_fixture_close(f);
         return false;
     }
-    f.kname           = "ggml_gemv_mxfp4_lanes";
+    // 2026-11-12: raw-name override for the mx ablation probes (same planes + LUT)
+    {
+        const char * v = getenv("GAUDI_SPMU_MX_KERNEL");
+        f.kname           = (v != nullptr && v[0] != '\0') ? v : "ggml_gemv_mxfp4_lanes";
+    }
     f.d               = {};
     f.d.kernel_name   = f.kname.c_str();
     f.d.index_space[0] = (n + 255) / 256;
@@ -8673,6 +8677,11 @@ static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
             }
         }
         printf("[%s mx %s] spot-check (first rows checked)\n", tag, bad == 0 ? "PASS" : "FAIL");
+        // 2026-11-12: the mx ablation arms are wrong-arithmetic BY DESIGN
+        if (bad != 0 && gemv_env_u32("GAUDI_MX_NOSCHECK", 0) != 0) {
+            printf("[%s mx] spot-check skipped by GAUDI_MX_NOSCHECK (ablation arm)\n", tag);
+            bad = 0;
+        }
         if (bad != 0) {
             spmu_mx_fixture_close(f);
             return false;

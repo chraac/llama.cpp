@@ -39,7 +39,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 # silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
 # loop below.
-foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 cast_f32_to_bf16 cast_f32_to_f16 gated_delta_net_f32 gated_delta_net_f32_uj8 gdn_block_f32 flash_attn_ext_f32 wait_so wait_idx wait_nop signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemm_f16_wide_tok gemv_q8_0_lanes gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_q8_0_lanes_gu gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_lanes_gu2 gemv_q4_0_lanes_gu1p gemv_q4_0_gu1 gemv_q4_0_lanes_guw gemv_q4_0_lanes_gu4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes gemv_q5_k_lanes_gu gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
+foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 concat_f32 shuffle_transpose_f32 cast_f32_to_bf16 cast_f32_to_f16 gated_delta_net_f32 gated_delta_net_f32_uj8 gdn_block_f32 flash_attn_ext_f32 wait_so wait_idx wait_nop signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemm_f16_wide_tok gemv_q8_0_lanes gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_q8_0_lanes_gu gemv_q8_0_lanes_gu_hoist gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_lanes_gu2 gemv_q4_0_lanes_gu1p gemv_q4_0_gu1 gemv_q4_0_lanes_guw gemv_q4_0_lanes_gu4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes gemv_q5_k_lanes_gu gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     #
@@ -897,6 +897,106 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_mac_gaudi2.tp
 add_custom_target(gemv_f32_abl_mac-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_mac_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_mac_gaudi2.tpcasm)
+
+# 2026-11-12 mx ablation ladder: wts. WRONG ARITHMETIC, perf-only.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_wts_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_WTS=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+            -o ./gemv_mxfp4_abl_wts_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_wts_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_mxfp4_abl_wts_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_wts_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_wts_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_mxfp4_abl_wts-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_wts_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_wts_gaudi2.tpcasm)
+
+# 2026-11-12 mx ablation ladder: act. WRONG ARITHMETIC, perf-only.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_act_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_ACT=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+            -o ./gemv_mxfp4_abl_act_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_act_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_mxfp4_abl_act_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_act_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_act_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_mxfp4_abl_act-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_act_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_act_gaudi2.tpcasm)
+
+# 2026-11-12 mx ablation ladder: idx. WRONG ARITHMETIC, perf-only.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_idx_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_IDX=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+            -o ./gemv_mxfp4_abl_idx_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_idx_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_mxfp4_abl_idx_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_idx_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_idx_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_mxfp4_abl_idx-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_idx_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_idx_gaudi2.tpcasm)
+
+# 2026-11-12 mx ablation ladder: lut. WRONG ARITHMETIC, perf-only.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_lut_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_LUT=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+            -o ./gemv_mxfp4_abl_lut_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_lut_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_mxfp4_abl_lut_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_lut_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_lut_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_mxfp4_abl_lut-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_lut_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_lut_gaudi2.tpcasm)
+
+# 2026-11-12 mx ablation ladder: mac. WRONG ARITHMETIC, perf-only.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_MAC=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+            -o ./gemv_mxfp4_abl_mac_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_mxfp4_abl_mac_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_mxfp4_abl_mac-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.tpcasm)
 
 # 2026-11-11 h160: both load classes collapsed -> the MEASURED f32 skeleton.
 # Wrong arithmetic, perf-only.
