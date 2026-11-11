@@ -1222,6 +1222,14 @@ class hlthunk_launcher final : public launcher {
                     lay         = hit->lay;
                     msg_pub_off = hit->msg_pub_off;
                     build_cache_hits_++;
+                    // the launcher's free-path report is not reached in every
+                    // front-end, so the first hit announces itself: an A/B with
+                    // zero hits measured the control twice.
+                    if (!build_cache_announced_) {
+                        build_cache_announced_ = true;
+                        fprintf(stderr, "[gaudi-build-cache] first hit: %u B CB, descriptor %zu B\n",
+                                (unsigned) hit->bytes.size(), hit->material.size());
+                    }
                 } else {
                     build_cache_misses_++;
                     // (no SOB reset packet here: the descriptor writes 0, so the
@@ -2162,6 +2170,7 @@ class hlthunk_launcher final : public launcher {
     std::unordered_map<uint64_t, std::vector<built_cb>> build_cache_;
     uint64_t build_cache_hits_   = 0;
     uint64_t build_cache_misses_ = 0;
+    bool     build_cache_announced_ = false;
 
     uint64_t arena_seed_       = 0;   // h34: GGML_GAUDI_ARENA_SEED (collision probe)
     uint64_t arena_hits_    = 0;
