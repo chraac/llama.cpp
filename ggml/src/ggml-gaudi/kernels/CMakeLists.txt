@@ -1070,6 +1070,28 @@ add_custom_target(flash_attn_ext_f32_abl_soft-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_soft_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_soft_gaudi2.tpcasm)
 
+# 2026-11-12: the acc16+c2 chain split (the register-wall crack). short256
+# accumulators (2 VRF each), plain x2 MAC with explicit zp subs, exact int16
+# merge. Correct arithmetic - the fixture spot-check gates it.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
+            -o ./gemv_q4_0_acc16c2_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_q4_0_acc16c2_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_q4_0_acc16c2-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_gaudi2.tpcasm)
+
 # 2026-11-11 h160: both load classes collapsed -> the MEASURED f32 skeleton.
 # Wrong arithmetic, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_gone_gaudi2.o

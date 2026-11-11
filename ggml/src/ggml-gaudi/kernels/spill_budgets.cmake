@@ -21,7 +21,8 @@ set(SPILL_BUDGETS
     "gemv_q8_0_k2_c8             40  7168  272"   # probe, K2_NC=8 - the chain axis VRF wall (u16's mirror); spills by design, not for dispatch
     "gemv_q8_0_k2_noact_c8       40  4608  128"   # probe, NOACT+c8 interaction; spills by design, not for dispatch
     "gemv_q8_0_k2_noact_u16      40     0   56"   # probe, NOACT u16 depth point; SLM-only overflow, not for dispatch
-    "gemv_mxfp4_abl_act          40  1024    0"   # probe, mx ablation (ACT collapse adds a live vector); not for dispatch
+    "gemv_mxfp4_abl_act          40  1024    0"
+    "gemv_q4_0_acc16c2          40  9472    0"   # probe, acc16+c2 first form - the explicit zp subs + f32 merge temps eat the accumulator savings; not for dispatch   # probe, mx ablation (ACT collapse adds a live vector); not for dispatch
     "gemv_mxfp4_abl_mac          40   768   28"   # probe, mx ablation; not for dispatch
     # h156: the tiled packed-broadcast form -- SIM-EXACT (6/6 shapes) but 3.25x the
     # shipped tile's 2048 B allowance, which is the item closing. Recorded so the
