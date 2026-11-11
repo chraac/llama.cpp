@@ -3141,7 +3141,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                     if (gdn_env == nullptr || gdn_env[0] == '\0' ||
                         strcmp(gdn_env, "ggml_gated_delta_net_f32") == 0 ||
                         strcmp(gdn_env, "ggml_gated_delta_net_f32_rb2") == 0 ||
-                        strcmp(gdn_env, "ggml_gdn_red_x2q_rb2") == 0) {
+                        strcmp(gdn_env, "ggml_gdn_red_x2q_rb2") == 0 ||
+                        // h180: 2-block timing ablations (skeleton / flushless).
+                        strcmp(gdn_env, "ggml_gated_delta_net_f32_skel2") == 0 ||
+                        strcmp(gdn_env, "ggml_gated_delta_net_f32_noflush2") == 0) {
                         return 2;
                     }
                     // h173: the block-count curve below 4. rb1/x2q_rb1 are the
