@@ -3126,7 +3126,27 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // measured lever on this part (K27). Keep in sync with
                 // GDN_ROW_BLOCKS in the kernel and GGML_GAUDI_GDN_ROW_BLOCKS
                 // in the glue.
-                d.index_space[0] = hv * 8;
+                //
+                // h171: PROBE-only row-block seam. The rb4/rb16 bodies are
+                // copies of the shipped body whose only change is
+                // GDN_ROW_BLOCKS (4/16), so the index space must follow the
+                // selected ELF. Exact-name match; any other name (the shipped
+                // body and the h139 uj8 body are both GDN_ROW_BLOCKS 8) and
+                // the unset/empty default keep hv * 8, byte-identical to the
+                // shipped launch. Magic static: one lookup for the process, no
+                // per-dispatch allocation (this is the per-dispatch path).
+                static const uint32_t gdn_row_blocks = []() -> uint32_t {
+                    if (gdn_env != nullptr) {
+                        if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb4") == 0) {
+                            return 4;
+                        }
+                        if (strcmp(gdn_env, "ggml_gated_delta_net_f32_rb16") == 0) {
+                            return 16;
+                        }
+                    }
+                    return 8;
+                }();
+                d.index_space[0] = hv * gdn_row_blocks;
                 d.tensors[0]     = strided(q, sv, (uint32_t) q->ne[1], nt);
                 d.tensors[1]     = strided(kk, sv, (uint32_t) kk->ne[1], nt);
                 d.tensors[2]     = strided(v, sv, hv, nt);
