@@ -726,7 +726,7 @@ add_custom_target(gemv_q8_0_k2_nomac-elf
 
 # 2026-11-11 ablation ladder: gemv_q4_0_abl_wts. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_wts_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_WTS=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_WTS=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_ablprobe_gaudi2.c
             -o ./gemv_q4_0_abl_wts_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -746,7 +746,7 @@ add_custom_target(gemv_q4_0_abl_wts-elf
 
 # 2026-11-11 ablation ladder: gemv_q4_0_abl_act. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_act_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_ACT=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_ACT=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_ablprobe_gaudi2.c
             -o ./gemv_q4_0_abl_act_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -766,7 +766,7 @@ add_custom_target(gemv_q4_0_abl_act-elf
 
 # 2026-11-11 ablation ladder: gemv_q4_0_abl_unp. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_unp_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_UNP=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_UNP=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_ablprobe_gaudi2.c
             -o ./gemv_q4_0_abl_unp_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -786,7 +786,7 @@ add_custom_target(gemv_q4_0_abl_unp-elf
 
 # 2026-11-11 ablation ladder: gemv_q4_0_abl_mac. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_mac_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_MAC=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_MAC=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_ablprobe_gaudi2.c
             -o ./gemv_q4_0_abl_mac_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -809,7 +809,7 @@ add_custom_target(gemv_q4_0_abl_mac-elf
 # the gone arm is wrong arithmetic and is perf-only like the other abl arms.
 foreach(_n 2 4)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_c${_n}_gaudi2.o
-        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_CHAINS=${_n}
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_CHAINS=${_n}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_ablprobe_gaudi2.c
                 -o ./gemv_q4_0_abl_c${_n}_gaudi2.o
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -830,7 +830,7 @@ endforeach()
 # 2026-11-11 h160: both load classes collapsed -> the MEASURED q4_0 skeleton
 # (the ladder's 92 % was inferred as 100 - sum of classes). Wrong arithmetic.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_gone_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_WTS=1 -DABL_ACT=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_WTS=1 -DABL_ACT=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_ablprobe_gaudi2.c
             -o ./gemv_q4_0_abl_gone_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -850,7 +850,7 @@ add_custom_target(gemv_q4_0_abl_gone-elf
 
 # 2026-11-11 ablation ladder: gemv_f32_abl_wts. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_wts_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_WTS=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_WTS=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_f32_ablprobe_gaudi2.c
             -o ./gemv_f32_abl_wts_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -870,7 +870,7 @@ add_custom_target(gemv_f32_abl_wts-elf
 
 # 2026-11-11 ablation ladder: gemv_f32_abl_act. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_act_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_ACT=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_ACT=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_f32_ablprobe_gaudi2.c
             -o ./gemv_f32_abl_act_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -890,7 +890,7 @@ add_custom_target(gemv_f32_abl_act-elf
 
 # 2026-11-11 ablation ladder: gemv_f32_abl_mac. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_mac_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_MAC=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_MAC=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_f32_ablprobe_gaudi2.c
             -o ./gemv_f32_abl_mac_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -910,11 +910,11 @@ add_custom_target(gemv_f32_abl_mac-elf
 
 # 2026-11-12 mx ablation ladder: wts. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_wts_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_WTS=1
-            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_WTS=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             -o ./gemv_mxfp4_abl_wts_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
     VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_wts_gaudi2.tpcasm
@@ -930,11 +930,11 @@ add_custom_target(gemv_mxfp4_abl_wts-elf
 
 # 2026-11-12 mx ablation ladder: act. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_act_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_ACT=1
-            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_ACT=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             -o ./gemv_mxfp4_abl_act_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
     VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_act_gaudi2.tpcasm
@@ -950,11 +950,11 @@ add_custom_target(gemv_mxfp4_abl_act-elf
 
 # 2026-11-12 mx ablation ladder: idx. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_idx_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_IDX=1
-            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_IDX=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             -o ./gemv_mxfp4_abl_idx_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
     VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_idx_gaudi2.tpcasm
@@ -970,11 +970,11 @@ add_custom_target(gemv_mxfp4_abl_idx-elf
 
 # 2026-11-12 mx ablation ladder: lut. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_lut_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_LUT=1
-            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_LUT=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             -o ./gemv_mxfp4_abl_lut_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
     VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_lut_gaudi2.tpcasm
@@ -990,11 +990,11 @@ add_custom_target(gemv_mxfp4_abl_lut-elf
 
 # 2026-11-12 mx ablation ladder: mac. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_MAC=1
-            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_MAC=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             -o ./gemv_mxfp4_abl_mac_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_mxfp4_ablprobe_gaudi2.c
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
     VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.tpcasm
@@ -1011,7 +1011,7 @@ add_custom_target(gemv_mxfp4_abl_mac-elf
 # 2026-11-11 h160: both load classes collapsed -> the MEASURED f32 skeleton.
 # Wrong arithmetic, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_gone_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DABL_WTS=1 -DABL_ACT=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_WTS=1 -DABL_ACT=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_f32_ablprobe_gaudi2.c
             -o ./gemv_f32_abl_gone_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
