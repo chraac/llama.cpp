@@ -1192,33 +1192,78 @@ class hlthunk_launcher final : public launcher {
                         : 0;
                 cb::builder prog;
                 prog.reserve(0x2000);
-                // (no SOB reset packet here: the descriptor writes 0, so the
-                // object is never incremented and needs no per-launch reset —
-                // see desc.so.message. The old msg_short "set" was a no-op.)
-                // diagnostic: a QMAN delay on this queue before the op runs.
-                // MEASURED DEAD END (2026-10-28): the packet is emitted but the
-                // pass time does not move (prompt t/s unchanged at 20k and 200k
-                // cycles), so the QMAN `wait` does not actually delay. Kept only
-                // so nobody re-derives it; do not use it as an inter-op gap.
-                if (batch_ && batch_op > 0 && batch_op_delay_ != 0) {
-                    prog.wait(batch_op_delay_, 0, 0, cb::barrier::none);
+                const bool msg_long = batch_ && !batch_pub_tpc_;
+                // h162 item 1: skip the emission when this exact descriptor
+                // already produced a CB. The build is 9.5 us/call and 342 calls
+                // per decode token, and decode descriptors repeat byte-for-byte
+                // across tokens (h162 item 0), so the cache pays the emission
+                // once per distinct descriptor. batch_op_delay_ is a diagnostic
+                // that emits a leading wait packet, so it opts out.
+                const bool cache_on = build_cache_on && batch_op_delay_ == 0;
+                std::vector<uint8_t> material;
+                uint64_t             material_key = 0;
+                const built_cb *     hit          = nullptr;
+                if (cache_on) {
+                    build_cache_material(material, pd, key_nt, kernel->device_addr, luts, msg_long);
+                    material_key = arena_hash(material.data(), material.size());
+                    const auto it = build_cache_.find(material_key);
+                    if (it != build_cache_.end()) {
+                        for (const built_cb & c : it->second) {
+                            if (c.material == material) {
+                                hit = &c;
+                                break;
+                            }
+                        }
+                    }
                 }
-                const tpc::program_layout lay =
-                    tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
-                                       /*exec_eng_barrier*/ true);
-                uint32_t msg_pub_off = 0;
-                if (batch_ && !batch_pub_tpc_) {
-                    // QMAN publish (the pre-2026-10-28 form): a msg_long packet
-                    // after the execute. Kept for A/B only — a queue is FIFO for
-                    // dispatch, not for the *write*: see batch_push_publish().
-                    msg_pub_off = (uint32_t) prog.bytes().size() + tpc::cb_msg_long_addr_off;
-                    prog.msg_long(slot_base, 1, cb::barrier::none);
+                tpc::program_layout lay;
+                uint32_t            msg_pub_off = 0;
+                if (hit != nullptr) {
+                    lay         = hit->lay;
+                    msg_pub_off = hit->msg_pub_off;
+                    build_cache_hits_++;
+                } else {
+                    build_cache_misses_++;
+                    // (no SOB reset packet here: the descriptor writes 0, so the
+                    // object is never incremented and needs no per-launch reset —
+                    // see desc.so.message. The old msg_short "set" was a no-op.)
+                    // diagnostic: a QMAN delay on this queue before the op runs.
+                    // MEASURED DEAD END (2026-10-28): the packet is emitted but the
+                    // pass time does not move (prompt t/s unchanged at 20k and 200k
+                    // cycles), so the QMAN `wait` does not actually delay. Kept only
+                    // so nobody re-derives it; do not use it as an inter-op gap.
+                    if (batch_ && batch_op > 0 && batch_op_delay_ != 0) {
+                        prog.wait(batch_op_delay_, 0, 0, cb::barrier::none);
+                    }
+                    lay = tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
+                                             /*exec_eng_barrier*/ true);
+                    if (msg_long) {
+                        // QMAN publish (the pre-2026-10-28 form): a msg_long packet
+                        // after the execute. Kept for A/B only — a queue is FIFO for
+                        // dispatch, not for the *write*: see batch_push_publish().
+                        msg_pub_off = (uint32_t) prog.bytes().size() + tpc::cb_msg_long_addr_off;
+                        prog.msg_long(slot_base, 1, cb::barrier::none);
+                    }
+                    prog.align_to(64);
+                    if (cache_on) {
+                        // bounded: a long session sees a fixed descriptor set, but
+                        // a mis-keyed client could grow it without limit
+                        if (build_cache_.size() > 4096) {
+                            build_cache_.clear();
+                        }
+                        built_cb c;
+                        c.material.assign(material.begin(), material.end());
+                        c.bytes.assign(prog.bytes().begin(), prog.bytes().end());
+                        c.lay         = lay;
+                        c.msg_pub_off = msg_pub_off;
+                        build_cache_[material_key].push_back(std::move(c));
+                    }
                 }
-                prog.align_to(64);
-                const uint32_t  cb_size    = (uint32_t) prog.bytes().size();
+                const uint32_t  cb_size    = hit != nullptr ? (uint32_t) hit->bytes.size()
+                                                            : (uint32_t) prog.bytes().size();
                 const uint32_t  slot_bytes = (uint32_t) ((cb_size + img_slot_ - 1) & ~(img_slot_ - 1u));
                 const uint32_t  pub_off    = kernel_mail ? tpc::program_layout::tensor_off(n_tensors + 2) : 0;
-                const uint8_t * tmpl       = prog.bytes().data();
+                const uint8_t * tmpl       = hit != nullptr ? hit->bytes.data() : prog.bytes().data();
                 if (cb_size > 0x2000) {
                     GGML_LOG_ERROR("ggml-gaudi: %s: partition CB %u B overflows the 0x2000 slot\n",
                                    d.kernel_name, cb_size);
@@ -1670,6 +1715,11 @@ class hlthunk_launcher final : public launcher {
                           (unsigned long long) arena_resets_, (unsigned long long) arena_staged_b_,
                           arena_used_, arena_bytes_);
         }
+        if (build_cache_on) {
+            GGML_LOG_INFO("ggml-gaudi: build cache: %llu hits, %llu misses, %zu distinct keys\n",
+                          (unsigned long long) build_cache_hits_, (unsigned long long) build_cache_misses_,
+                          build_cache_.size());
+        }
         timing::get().dump("hlthunk launcher");
     }
 
@@ -2095,6 +2145,24 @@ class hlthunk_launcher final : public launcher {
     };
     std::unordered_map<uint64_t, arena_slot> arena_;  // content key -> resident block
     uint64_t arena_key_collisions_ = 0;  // h38: key hits whose bytes differed (appended instead)
+
+    // h162 item 1: the build-skip cache. build_program() is emitted per launch
+    // (~9.5 us/call, 342 calls per decode token), and across decode tokens the
+    // descriptor is byte-identical, so the emitted CB is the same bytes every
+    // time. Keyed on the FULL descriptor record (not the arena's weak key),
+    // with the material byte-compared on every hit: a collision is a miss, never
+    // a wrong CB (the h38 rule). Stores the post-align bytes, the layout and
+    // the publish offset. Opt-in via GGML_GAUDI_BUILD_CACHE.
+    struct built_cb {
+        std::vector<uint8_t>    material;
+        std::vector<uint8_t>    bytes;
+        tpc::program_layout     lay;
+        uint32_t                msg_pub_off;
+    };
+    std::unordered_map<uint64_t, std::vector<built_cb>> build_cache_;
+    uint64_t build_cache_hits_   = 0;
+    uint64_t build_cache_misses_ = 0;
+
     uint64_t arena_seed_       = 0;   // h34: GGML_GAUDI_ARENA_SEED (collision probe)
     uint64_t arena_hits_    = 0;
     uint64_t arena_misses_  = 0;
@@ -2174,6 +2242,53 @@ class hlthunk_launcher final : public launcher {
         const char * v = getenv("GGML_GAUDI_ARENA_KEY");
         return v == nullptr || v[0] == '\0' || strcmp(v, "cb") != 0;
     }();
+
+    // h162 item 1: the build-skip cache is opt-in (empty/absent/0 = off), so the
+    // shipped path is unchanged until the A/B names it.
+    inline static const bool build_cache_on = [] {
+        const char * v = getenv("GGML_GAUDI_BUILD_CACHE");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+
+    // h162 item 1: the descriptor record build_program() is a function of. The
+    // arena key above folds the same fields into 64 bits and is deliberately
+    // NOT injective (a hit may be rejected by a byte compare). A build-skip
+    // cache cannot re-emit to compare, so it stores the fields themselves and
+    // compares them: a collision is a miss, never a wrong CB (the h38 rule).
+    // Only the tensors this launch binds are serialized -- the rest of the
+    // array is stale from a previous op, and including it would only cost hits.
+    static void build_cache_material(std::vector<uint8_t> & m, const tpc::desc & d, uint32_t nt_used,
+                                     uint64_t kernel_va, const uint64_t * lut, bool msg_long) {
+        m.clear();
+        auto put32 = [&m](uint32_t v) {
+            m.push_back((uint8_t) v);
+            m.push_back((uint8_t) (v >> 8));
+            m.push_back((uint8_t) (v >> 16));
+            m.push_back((uint8_t) (v >> 24));
+        };
+        auto put64 = [&m, put32](uint64_t v) {
+            put32((uint32_t) v);
+            put32((uint32_t) (v >> 32));
+        };
+        put64(kernel_va);
+        put64(msg_long ? 1u : 0u);
+        for (int i = 0; i < 4; i++) {
+            put64(lut != nullptr ? lut[i] : 0);
+        }
+        put32(d.so.message);
+        put32(d.so.addr);
+        const uint32_t * kw = reinterpret_cast<const uint32_t *>(&d.k);
+        for (size_t i = 0; i < sizeof(d.k) / sizeof(uint32_t); i++) {
+            put32(kw[i]);
+        }
+        for (uint32_t i = 0; i < nt_used && i < 16; i++) {
+            const uint32_t * tw = reinterpret_cast<const uint32_t *>(&d.tensors[i]);
+            for (size_t j = 0; j < sizeof(tpc::tensor_desc) / sizeof(uint32_t); j++) {
+                put32(tw[j]);
+            }
+        }
+    }
+
 
     // S25(a) safety falsifier: GGML_GAUDI_ARENA_KEY_BITS=8 truncates every key
     // to 8 bits, so hits become common and almost all of them WRONG. Output
