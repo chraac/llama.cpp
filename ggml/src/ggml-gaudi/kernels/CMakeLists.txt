@@ -1008,6 +1008,66 @@ add_custom_target(gemv_mxfp4_abl_mac-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.tpcasm)
 
+# 2026-11-12 FA ablation ladder: kv. WRONG ARITHMETIC, perf-only.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_kv_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DFA_CEPHES=1 -DFA_CHAIN2=1 -DABL_KV=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_ablprobe_gaudi2.c
+            -o ./flash_attn_ext_f32_abl_kv_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_ablprobe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_kv_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./flash_attn_ext_f32_abl_kv_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_kv_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_kv_gaudi2.o
+    VERBATIM)
+add_custom_target(flash_attn_ext_f32_abl_kv-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_kv_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_kv_gaudi2.tpcasm)
+
+# 2026-11-12 FA ablation ladder: red. WRONG ARITHMETIC, perf-only.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_red_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DFA_CEPHES=1 -DFA_CHAIN2=1 -DABL_REDUCE=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_ablprobe_gaudi2.c
+            -o ./flash_attn_ext_f32_abl_red_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_ablprobe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_red_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./flash_attn_ext_f32_abl_red_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_red_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_red_gaudi2.o
+    VERBATIM)
+add_custom_target(flash_attn_ext_f32_abl_red-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_red_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_red_gaudi2.tpcasm)
+
+# 2026-11-12 FA ablation ladder: soft. WRONG ARITHMETIC, perf-only.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_soft_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DFA_CEPHES=1 -DFA_CHAIN2=1 -DABL_SOFT=1
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_ablprobe_gaudi2.c
+            -o ./flash_attn_ext_f32_abl_soft_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_ablprobe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_soft_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./flash_attn_ext_f32_abl_soft_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_soft_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_soft_gaudi2.o
+    VERBATIM)
+add_custom_target(flash_attn_ext_f32_abl_soft-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_soft_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_soft_gaudi2.tpcasm)
+
 # 2026-11-11 h160: both load classes collapsed -> the MEASURED f32 skeleton.
 # Wrong arithmetic, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_gone_gaudi2.o
