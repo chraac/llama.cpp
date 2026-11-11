@@ -59,16 +59,23 @@ void main(tensor activation, tensor weight, tensor output, tensor mailbox, tenso
                 const int5 ac = {k, c, 0, 0, 0};
                 const int5 wc = {k, row, 0, 0, 0};
 #if ABL_MAC
-                accumulator = v_f32_add_b(
+                // h160: this arm used to be `acc = add(w, a)` -- NON-accumulating,
+                // so tpc-clang deleted the whole k loop and the arm read
+                // e7 = 16 vs 385 M (a dead body, not a fast one). Keep the add
+                // on the accumulator so the loop and both loads stay live; the
+                // marginal is one extra add, which makes the arm an upper bound
+                // on the MAC's cost.
+                accumulator = v_f32_add_b(accumulator,
+                    v_f32_add_b(
 #if ABL_WTS
-                    wv,
+                        wv,
 #else
-                    v_f32_ld_tnsr_b(wc, weight),
+                        v_f32_ld_tnsr_b(wc, weight),
 #endif
 #if ABL_ACT
-                    av);
+                        av));
 #else
-                    v_f32_ld_tnsr_b(ac, activation));
+                        v_f32_ld_tnsr_b(ac, activation)));
 #endif
 #else
                 accumulator = v_f32_mac_b(

@@ -110,7 +110,17 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 const int5    xb = {b, c, 0, 0, 0};
                 const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
 
+#if ABL_CHAINS == 4
+                int256 ia0 = {0, 0, 0, 0};
+                int256 ia1 = {0, 0, 0, 0};
+                int256 ia2 = {0, 0, 0, 0};
+                int256 ia3 = {0, 0, 0, 0};
+#elif ABL_CHAINS == 2
+                int256 ia0 = {0, 0, 0, 0};
+                int256 ia1 = {0, 0, 0, 0};
+#else
                 int256 ia = {0, 0, 0, 0};
+#endif
 #if ABL_WTS
                 const int5    pk_a = {m0 * NP + row0, 0, 0, 0, 0};
                 const char256 s_pk = v_i8_ld_tnsr_b(pk_a, w_q);
@@ -153,6 +163,19 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 #ifndef ABL_MAC
 #define ABL_MAC 0
 #endif
+// h160: accumulator-chain splits (the K2_NC pattern, ported to the zp body).
+// ABL_CHAINS=2/4 interleave the 16 unrolled j steps across 2/4 int256
+// accumulators and merge them with exact adds before the convert. Each chain
+// covers <= 16 MACs of <= 32*8*63 = 4032 per lane, and int->f32 is exact to
+// 2^24, so the merge is bit-identical to the single chain (same argument as
+// gemv_q8_0_k2probe_gaudi2.c's K2_NC). This is a CORRECT body, unlike the
+// ABL_WTS/ACT/UNP/MAC arms.
+#ifndef ABL_CHAINS
+#define ABL_CHAINS 1
+#endif
+#if ABL_CHAINS != 1 && ABL_CHAINS != 2 && ABL_CHAINS != 4
+#error "ABL_CHAINS must be 1, 2 or 4"
+#endif
 
 #if ABL_WTS
 #define ABL_WTS_LD s_pk
@@ -177,7 +200,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 #define ABL_MAC(xl, lo, xh, hi, acc) v_i8_mac_x2_zp_b(xl, lo, xh, hi, -8, acc)
 #endif
 
-#define Q4_0_J_STEP(jj)                                                       \
+#define Q4_0_J_STEP(jj, iac)                                                  \
     {                                                                         \
         /* flat 1-D byte address: m*NP + row0, one byte per row */            \
         const int5   j_wp = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};            \
@@ -189,15 +212,48 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
         /* K21: walk the activation index instead of rebuilding it per j */      \
         xi_lo[0] += 1;                                                        \
         xi_hi[0] += 1;                                                        \
-        ia = ABL_MAC(j_xl, j_wlo, j_xh, j_whi, ia);                     \
+        iac = ABL_MAC(j_xl, j_wlo, j_xh, j_whi, iac);                         \
     }
-                Q4_0_J_STEP(0)  Q4_0_J_STEP(1)  Q4_0_J_STEP(2)  Q4_0_J_STEP(3)
-                Q4_0_J_STEP(4)  Q4_0_J_STEP(5)  Q4_0_J_STEP(6)  Q4_0_J_STEP(7)
-                Q4_0_J_STEP(8)  Q4_0_J_STEP(9)  Q4_0_J_STEP(10) Q4_0_J_STEP(11)
-                Q4_0_J_STEP(12) Q4_0_J_STEP(13) Q4_0_J_STEP(14) Q4_0_J_STEP(15)
+#if ABL_CHAINS == 4
+                Q4_0_J_STEP(0,  ia0) Q4_0_J_STEP(1,  ia1) Q4_0_J_STEP(2,  ia2) Q4_0_J_STEP(3,  ia3)
+                Q4_0_J_STEP(4,  ia0) Q4_0_J_STEP(5,  ia1) Q4_0_J_STEP(6,  ia2) Q4_0_J_STEP(7,  ia3)
+                Q4_0_J_STEP(8,  ia0) Q4_0_J_STEP(9,  ia1) Q4_0_J_STEP(10, ia2) Q4_0_J_STEP(11, ia3)
+                Q4_0_J_STEP(12, ia0) Q4_0_J_STEP(13, ia1) Q4_0_J_STEP(14, ia2) Q4_0_J_STEP(15, ia3)
+#elif ABL_CHAINS == 2
+                Q4_0_J_STEP(0,  ia0) Q4_0_J_STEP(1,  ia1) Q4_0_J_STEP(2,  ia0) Q4_0_J_STEP(3,  ia1)
+                Q4_0_J_STEP(4,  ia0) Q4_0_J_STEP(5,  ia1) Q4_0_J_STEP(6,  ia0) Q4_0_J_STEP(7,  ia1)
+                Q4_0_J_STEP(8,  ia0) Q4_0_J_STEP(9,  ia1) Q4_0_J_STEP(10, ia0) Q4_0_J_STEP(11, ia1)
+                Q4_0_J_STEP(12, ia0) Q4_0_J_STEP(13, ia1) Q4_0_J_STEP(14, ia0) Q4_0_J_STEP(15, ia1)
+#else
+                Q4_0_J_STEP(0,  ia)  Q4_0_J_STEP(1,  ia)  Q4_0_J_STEP(2,  ia)  Q4_0_J_STEP(3,  ia)
+                Q4_0_J_STEP(4,  ia)  Q4_0_J_STEP(5,  ia)  Q4_0_J_STEP(6,  ia)  Q4_0_J_STEP(7,  ia)
+                Q4_0_J_STEP(8,  ia)  Q4_0_J_STEP(9,  ia)  Q4_0_J_STEP(10, ia)  Q4_0_J_STEP(11, ia)
+                Q4_0_J_STEP(12, ia)  Q4_0_J_STEP(13, ia)  Q4_0_J_STEP(14, ia)  Q4_0_J_STEP(15, ia)
+#endif
 #undef Q4_0_J_STEP
 
+#if ABL_CHAINS == 4
+                // exact 4-way merge (each chain <= 4 MACs of <= 32*8*63)
+                const float256 c0 = convert_int256_to_float256(ia0, SW_LINEAR);
+                const float256 c1 = convert_int256_to_float256(ia1, SW_LINEAR);
+                const float256 c2 = convert_int256_to_float256(ia2, SW_LINEAR);
+                const float256 c3 = convert_int256_to_float256(ia3, SW_LINEAR);
+                const float256 bs = {
+                    v_f32_add_b(v_f32_add_b(c0.v1, c1.v1), v_f32_add_b(c2.v1, c3.v1)),
+                    v_f32_add_b(v_f32_add_b(c0.v2, c1.v2), v_f32_add_b(c2.v2, c3.v2)),
+                    v_f32_add_b(v_f32_add_b(c0.v3, c1.v3), v_f32_add_b(c2.v3, c3.v3)),
+                    v_f32_add_b(v_f32_add_b(c0.v4, c1.v4), v_f32_add_b(c2.v4, c3.v4)) };
+#elif ABL_CHAINS == 2
+                // exact 2-way merge (each chain <= 8 MACs of <= 32*8*63 =
+                // 16128; int->f32 is exact to 2^24, so the add reproduces the
+                // single-chain convert bit-for-bit)
+                const float256 b0 = convert_int256_to_float256(ia0, SW_LINEAR);
+                const float256 b1 = convert_int256_to_float256(ia1, SW_LINEAR);
+                const float256 bs = { v_f32_add_b(b0.v1, b1.v1), v_f32_add_b(b0.v2, b1.v2),
+                                      v_f32_add_b(b0.v3, b1.v3), v_f32_add_b(b0.v4, b1.v4) };
+#else
                 const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
+#endif
 
                 // row scale x activation scale, once per 32-element block
                 acc0 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl.v1), xs, acc0);
