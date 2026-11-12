@@ -180,8 +180,8 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 // swapped vs the int256 convert, so the quarters merge as 3,4,1,2.
                 const float256 b0 = convert_short256_to_float256(ia0, SW_LINEAR);
                 const float256 b1 = convert_short256_to_float256(ia1, SW_LINEAR);
-                const float256 bs = { v_f32_add_b(b0.v3, b1.v3), v_f32_add_b(b0.v4, b1.v4),
-                                      v_f32_add_b(b0.v1, b1.v1), v_f32_add_b(b0.v2, b1.v2) };
+                const float256 bs = { v_f32_add_b(b0.v1, b1.v1), v_f32_add_b(b0.v3, b1.v3),
+                                      v_f32_add_b(b0.v2, b1.v2), v_f32_add_b(b0.v4, b1.v4) };
 
                 // row scale x activation scale, once per 32-element block
                 acc0 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl.v1), xs, acc0);
