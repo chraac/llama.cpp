@@ -227,9 +227,33 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 acc1 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl.v2), xs, acc1);
                 acc2 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh.v1), xs, acc2);
                 acc3 = v_f32_mac_b(v_f32_mul_b(bs.v4, wh.v2), xs, acc3);
+#elif ACC16_ABL == 1
+                // Timing-only: keep the MAC chains live on the last block (the
+                // accumulators are block-local, so the stores must sit here).
+                if (b == B - 1) {
+                    const int5 oa = {row0, c, 0, 0, 0};
+                    const int5 ob = {row0 + 128, c, 0, 0, 0};
+                    v_i16_st_tnsr(oa, output, ia0.v1);
+                    v_i16_st_tnsr(ob, output, ia0.v2);
+                    v_i16_st_tnsr(oa, output, ia1.v1);
+                    v_i16_st_tnsr(ob, output, ia1.v2);
+                }
+#elif ACC16_ABL == 2
+                // Timing-only: keep the load/nibble skeleton live on the last block.
+                if (b == B - 1) {
+                    const int5 oa = {row0, c, 0, 0, 0};
+                    const int5 ob = {row0 + 64, c, 0, 0, 0};
+                    const int5 oc = {row0 + 128, c, 0, 0, 0};
+                    const int5 od = {row0 + 192, c, 0, 0, 0};
+                    v_i8_st_tnsr(oa, output, qacc);
+                    v_i8_st_tnsr(ob, output, qacc);
+                    v_i8_st_tnsr(oc, output, qacc);
+                    v_i8_st_tnsr(od, output, qacc);
+                }
 #endif
             }
 
+#if ACC16_ABL == 0
             // Tail predicate: the repack pads rows to a 256 multiple, so the last
             // block can run past the real N. Whole 64-lane chunks while they fit,
             // a partial chunk on the tail — never past the buffer.
@@ -243,19 +267,6 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
             // always carries the real N. So a full 64-lane store is safe in
             // every block -- the predicated partial stores this used to need
             // are gone, and so is the arithmetic that computed `left*`.
-#if ACC16_ABL == 1
-            // h208 ablation: the MAC chains, no widen/merge/scale. Raw stores.
-            v_i16_st_tnsr(o0, output, ia0.v1);
-            v_i16_st_tnsr(o2, output, ia0.v2);
-            v_i16_st_tnsr(o0, output, ia1.v1);
-            v_i16_st_tnsr(o2, output, ia1.v2);
-#elif ACC16_ABL == 2
-            // h208 ablation: the load/nibble skeleton, no MAC. Raw stores.
-            v_i8_st_tnsr(o0, output, qacc);
-            v_i8_st_tnsr(o1, output, qacc);
-            v_i8_st_tnsr(o2, output, qacc);
-            v_i8_st_tnsr(o3, output, qacc);
-#else
             v_f32_st_tnsr(o0, output, acc0);
             v_f32_st_tnsr(o1, output, acc1);
             v_f32_st_tnsr(o2, output, acc2);
