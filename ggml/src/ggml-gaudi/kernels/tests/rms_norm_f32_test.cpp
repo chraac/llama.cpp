@@ -140,6 +140,13 @@ void run_rms_strided_case(uint64_t k, uint64_t ne1, uint64_t ne2, uint64_t s1, u
                 memcmp(strided_elf.data(), h.out_defs.kernel.kernelElf, cmp_bytes) != 0)
         << "strided and dense instantiates handed back the same ELF (h79 trap)";
 
+    // copy_elf treats `elfSize` as the CALLER'S BUFFER CAPACITY and then sets
+    // it to the copied ELF's size (entry_points.cpp); the dense instantiate
+    // above shrank it to the dense ELF. Restore the harness buffer's capacity
+    // before re-instantiating, or the strided ELF (larger) returns
+    // GLUE_INSUFFICIENT_ELF_BUFFER (18) -- a test-sequencing issue, not a
+    // kernel/glue defect. SimHarness::instantiate does not reset it.
+    h.out_defs.kernel.elfSize = (unsigned) SimHarness::ISA_BUF_SIZE;
     ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_RMS_NORM_F32_STRIDED), tpc_lib_api::GLUE_SUCCESS);
 
     std::vector<tpc_tests::TensorDesc2> descs = { x.descriptor(), e.descriptor(), o.descriptor() };
