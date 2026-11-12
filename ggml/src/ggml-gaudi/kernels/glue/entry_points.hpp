@@ -201,7 +201,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // operands/index space as the shipped tile, except x_q is the {K/4, n} i32
     // view (the `_bc` descriptor seam in gaudi-ops.cpp).
     GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4_BC = 66,
-    GGML_GAUDI2_KERNEL_COUNT    = 67,
+    // h192: the strided RMS norm (a 2-axis {ne1, ne2} index space and explicit
+    // element strides on dims 1-2). Own ELF so the shipped one-axis body and
+    // its five dense sim cases stay the control, and the sim can prove the
+    // strided body is a different ELF (h79's hard-coded-blob lesson).
+    GGML_GAUDI2_KERNEL_RMS_NORM_F32_STRIDED = 67,
+    GGML_GAUDI2_KERNEL_COUNT    = 68,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

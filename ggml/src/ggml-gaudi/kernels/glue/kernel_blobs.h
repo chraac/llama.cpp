@@ -48,6 +48,11 @@ extern unsigned char _binary___mul_f32_gaudi2_o_start[];
 extern unsigned char _binary___mul_f32_gaudi2_o_end[];
 extern unsigned char _binary___rms_norm_f32_gaudi2_o_start[];
 extern unsigned char _binary___rms_norm_f32_gaudi2_o_end[];
+// h192: the same norm with a 2-axis index space {ne1, ne2} and explicit
+// element strides on dims 1-2 (the delta q/k conv views, the attn Q view).
+// Own ELF so the shipped one-axis body and its five sim cases stay the control.
+extern unsigned char _binary___rms_norm_f32_strided_gaudi2_o_start[];
+extern unsigned char _binary___rms_norm_f32_strided_gaudi2_o_end[];
 extern unsigned char _binary___swiglu_f32_gaudi2_o_start[];
 extern unsigned char _binary___swiglu_f32_gaudi2_o_end[];
 // P1b: RoPE (device cos/sin) + the KV-cache row scatter (f16 / f32 cache)

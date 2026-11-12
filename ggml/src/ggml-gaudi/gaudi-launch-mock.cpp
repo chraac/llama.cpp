@@ -858,6 +858,53 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // h192: RMS norm over an explicitly strided input view. The op gate only
+    // admits dim0-unit f32 with dims 1-2 strided, and the dispatch passes
+    // ELEMENT strides; the output is dense {k, ne1, ne2}. Same CPU contract.
+    int compute_rms_norm_f32_strided(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_rms_norm_f32_strided: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x   = d.tensors[0];
+        const gaudi_tensor_view & eps = d.tensors[1];
+        const gaudi_tensor_view & o   = d.tensors[2];
+        if (x.element_size != 4 || eps.element_size != 4 || o.element_size != 4 || eps.dims[0] != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_rms_norm_f32_strided: wrong operand widths%c", 10);
+            return -1;
+        }
+        const uint32_t k   = o.dims[0];
+        const uint32_t ne1 = o.dims[1] == 0 ? 1u : o.dims[1];
+        const uint32_t ne2 = o.dims[2] == 0 ? 1u : o.dims[2];
+        const uint32_t s0  = x.strides[0] != 0 ? x.strides[0] : 1u;
+        const uint32_t s1  = x.strides[1] != 0 ? x.strides[1] : k;
+        const uint32_t s2  = x.strides[2] != 0 ? x.strides[2] : k * ne1;
+        if (s0 != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_rms_norm_f32_strided: non-unit dim0 stride%c", 10);
+            return -1;
+        }
+        const float e = ((const float *) eps.device_addr)[0];
+
+        const float * px = (const float *) x.device_addr;
+        float *       po = (float *) o.device_addr;
+        for (uint32_t h = 0; h < ne1; h++) {
+            for (uint32_t t = 0; t < ne2; t++) {
+                const float * row = px + (size_t) h * s1 + (size_t) t * s2;
+                double        sum = 0.0;
+                for (uint32_t i = 0; i < k; i++) {
+                    const double v = row[i];
+                    sum += v * v;
+                }
+                const float  scale = (float) (1.0 / std::sqrt(sum / (double) k + (double) e));
+                float *      out   = po + ((size_t) t * ne1 + h) * k;
+                for (uint32_t i = 0; i < k; i++) {
+                    out[i] = row[i] * scale;
+                }
+            }
+        }
+        return 0;
+    }
+
     // D7: fused SwiGLU reference: out = silu(a) * b
     int compute_swiglu_f32(const gaudi_launch_desc & d) {
         if (d.n_inputs != 2 || d.n_outputs != 1) {
@@ -1360,6 +1407,10 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_rms_norm_f32") == 0) {
             return compute_rms_norm_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_rms_norm_f32_strided") == 0) {
+            return compute_rms_norm_f32_strided(d);
         }
 
         if (strcmp(d.kernel_name, "ggml_swiglu_f32") == 0) {

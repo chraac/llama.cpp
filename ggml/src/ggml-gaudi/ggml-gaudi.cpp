@@ -68,6 +68,15 @@ static bool env_off(const char * name) {
     return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
 
+// h192: STRICT opt-in knob for the strided RMS_NORM claim. Unlike env_on(),
+// the literal "0" is the OFF arm: compose always sets a listed knob, and the
+// pre-card A/B needs a host-set value that rejects the claim (h194 reads it).
+// OFF when unset, empty, or exactly "0"; ON otherwise. Default OFF.
+static bool rms_strided_enabled() {
+    const char * v = getenv("GGML_GAUDI_RMS_STRIDED");
+    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
 // Debug: `GGML_GAUDI_CLAIM_OFF=GLU,MUL_MAT,...` (comma list of ggml op names)
 // makes supports_op reject those ops, so one card run per op can bisect a
 // composed-graph numerics problem down to the claim that causes it.
@@ -1046,7 +1055,7 @@ struct ggml_backend_gaudi_device_impl {
             return ggml_is_contiguous(op) && ggml_is_contiguous(a) && ggml_is_contiguous(b);
         }
 
-        // D7: RMS norm, f32, contiguous, same shape in/out. The eps scalar is
+        // D7: RMS norm, f32, same shape in/out. The eps scalar is
         // uploaded by the dispatch (op_params -> a cached device word).
         if (op->op == GGML_OP_RMS_NORM) {
             const struct ggml_tensor * a = op->src[0];
@@ -1060,7 +1069,17 @@ struct ggml_backend_gaudi_device_impl {
                 op->ne[3] != a->ne[3]) {
                 return false;
             }
-            return ggml_is_contiguous(op) && ggml_is_contiguous(a);
+            // h192: contiguous inputs keep the shipped one-axis body. A strided
+            // input is claimable only under the strict knob, and only in the
+            // form the tensor unit can walk: dim0 unit (hard limit, h54), dims
+            // 1-2 the only strided axes (the body carries those two) and both
+            // strides a whole number of f32 elements (the descriptor carries
+            // ELEMENT strides). Dense output is already required by the shape
+            // equality above plus ggml_is_contiguous(op).
+            return ggml_is_contiguous(op) &&
+                   (ggml_is_contiguous(a) ||
+                    (rms_strided_enabled() && a->nb[0] == ggml_element_size(a) && a->ne[3] == 1 &&
+                     a->nb[1] % 4 == 0 && a->nb[2] % 4 == 0));
         }
 
         // qwen3.5 hybrid ladder (delta-net tower): SCALE is a per-layer f32

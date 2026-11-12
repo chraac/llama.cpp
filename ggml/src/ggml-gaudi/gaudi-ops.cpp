@@ -2835,17 +2835,45 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 if (eps_va == 0) {
                     return false;
                 }
-                const uint32_t k    = (uint32_t) a->ne[0];
-                const uint32_t rows = (uint32_t) ggml_nrows(a);
 
                 ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = "ggml_rms_norm_f32";
-                d.index_space[0] = rows;
-                d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
-                d.tensors[1]     = { eps_va, { 1, 0, 0, 0, 0 }, 4, {} };
-                d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
-                d.n_inputs       = 2;
-                d.n_outputs      = 1;
+                d.tensors[1] = { eps_va, { 1, 0, 0, 0, 0 }, 4, {} };
+                d.n_inputs   = 2;
+                d.n_outputs  = 1;
+
+                if (ggml_is_contiguous(a)) {
+                    // shipped one-axis body: descriptor bytes unchanged
+                    const uint32_t k    = (uint32_t) a->ne[0];
+                    const uint32_t rows = (uint32_t) ggml_nrows(a);
+
+                    d.kernel_name    = "ggml_rms_norm_f32";
+                    d.index_space[0] = rows;
+                    d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
+                    d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
+                } else {
+                    // h192: the strided prefill views (delta q/k conv, attn Q).
+                    // The op gate admits only dim0-unit f32 with dims 1-2 the
+                    // only strided axes; the body carries index space
+                    // {ne1, ne2} and walks the tensor unit through ELEMENT
+                    // strides {1, nb1/4, nb2/4}. The output is dense (the gate
+                    // requires ggml_is_contiguous(dst)), so its strides stay 0
+                    // and the launcher takes the FCD-derived make_tensor.
+                    const uint32_t k   = (uint32_t) a->ne[0];
+                    const uint32_t ne1 = (uint32_t) a->ne[1];
+                    const uint32_t ne2 = (uint32_t) a->ne[2];
+
+                    ggml::gaudi::gaudi_tensor_view in = gaudi_tensor_view(a, l.device_fd());
+                    in.strides[0] = 1;
+                    in.strides[1] = (uint32_t) (a->nb[1] / 4);
+                    in.strides[2] = (uint32_t) (a->nb[2] / 4);
+
+                    d.kernel_name    = "ggml_rms_norm_f32_strided";
+                    d.index_space[0] = ne1;
+                    d.index_space[1] = ne2;
+                    d.index_space[2] = 1;
+                    d.tensors[0]     = in;
+                    d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, ne1, ne2, 0, 0 }, 4, {} };
+                }
                 if (gdn_blk_try_hold(l, dst, d)) {
                     return true;
                 }

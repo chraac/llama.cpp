@@ -102,6 +102,10 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q8_0_lanes_bc_gaudi2_o_start, _binary___gemv_q8_0_lanes_bc_gaudi2_o_end},
     // h156/W-D: the 4-column prefill tile with the same packed broadcast
     {_binary___gemv_q8_0_lanes_tok4_bc_gaudi2_o_start, _binary___gemv_q8_0_lanes_tok4_bc_gaudi2_o_end},
+    // h192: the strided RMS norm (2-axis {ne1, ne2} index space). Own ELF so
+    // the shipped one-axis body stays the A/B control and the two blobs are
+    // provably distinct (h79's hard-coded-blob lesson).
+    {_binary___rms_norm_f32_strided_gaudi2_o_start, _binary___rms_norm_f32_strided_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -172,6 +176,9 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_bc_probe_gaudi2",
     "ggml_gemv_q8_0_lanes_bc",
     "ggml_gemv_q8_0_lanes_tok4_bc",
+    // h192: the strided RMS norm (2-axis {ne1, ne2} index space, element
+    // strides on dims 1-2; the shipped one-axis ELF stays the control)
+    "ggml_rms_norm_f32_strided_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1249,6 +1256,66 @@ tpc_lib_api::GlueCodeReturn instantiate_rms_norm_f32(const tpc_lib_api::HabanaKe
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_RMS_NORM_F32], out_defs);
+}
+
+// h192: the strided RMS norm. dim0 = ne1 (heads), dim1 = ne2 (tokens); every
+// work point owns one {K, h, t} row. The operand is the same {K, ne1, ne2}
+// view the dispatch describes with explicit element strides on dims 1-2; the
+// output is dense. Index-space dim0 is the only one the launcher partitions.
+//   in  x {K, ne1, ne2} f32 (strided view), eps {1} f32
+//   out out {K, ne1, ne2} f32 (dense)
+tpc_lib_api::GlueCodeReturn instantiate_rms_norm_f32_strided(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                             tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 2 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->inputTensors[1].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    const uint64_t k   = in_defs->outputTensors[0].geometry.maxSizes[0];
+    const uint64_t ne1 = in_defs->outputTensors[0].geometry.maxSizes[1];
+    const uint64_t ne2 = in_defs->outputTensors[0].geometry.maxSizes[2];
+    if (in_defs->inputTensors[0].geometry.maxSizes[0] != k ||
+        in_defs->inputTensors[0].geometry.maxSizes[1] != ne1 ||
+        in_defs->inputTensors[0].geometry.maxSizes[2] != ne2 ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank     = 5;
+    out_defs->indexSpaceGeometry[0] = ne1;
+    out_defs->indexSpaceGeometry[1] = ne2;
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // Each work point touches the whole K range of one (h, t) row: dim0 is the
+    // constant k range; dim1 walks index-space dim0 (heads); dim2 walks
+    // index-space dim1 (tokens). The same mapping on the dense output.
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, k);
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[2].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[2].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[2].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[2].end_b         = 0;
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, 1);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 0, k);
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[2].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[2].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[2].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[2].end_b         = 0;
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_RMS_NORM_F32_STRIDED], out_defs);
 }
 
 // D7: fused SwiGLU for ggml_swiglu_split (a = gate, b = up). dim0 = K,
@@ -2359,6 +2426,11 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_mul_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_RMS_NORM_F32:
                     return ggml::gaudi::glue::instantiate_rms_norm_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_RMS_NORM_F32_STRIDED:
+                    // h192: its own 2-axis index space and its own ELF. Pass the
+                    // strided instantiate explicitly so the sim cannot be handed
+                    // the shipped blob (h79's hard-coded-blob lesson).
+                    return ggml::gaudi::glue::instantiate_rms_norm_f32_strided(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SWIGLU_F32:
                     return ggml::gaudi::glue::instantiate_swiglu_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_ROPE_F32:
