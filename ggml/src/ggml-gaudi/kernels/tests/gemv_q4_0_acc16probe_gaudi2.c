@@ -77,6 +77,16 @@
 #define ACC16_UQ 16
 #endif
 
+// h208: the FAIR accumulator-width A/B. ACC16_ZP=1 folds the Q4_0 zero point
+// into the int16 MAC (v_i8_mac_x2_zp_acc16_b, the same operand the shipped
+// int32 zp body passes as -8) and keeps the nibbles raw, removing the
+// 2 * add.i8 per j-step the h204 probe paid for explicit subs. Default 0
+// keeps the h204 body byte-identical (the control). No u16: the zp shifts
+// the weight operand from [-8,7] to [0,15], ~2x the product magnitude.
+#ifndef ACC16_ZP
+#define ACC16_ZP 0
+#endif
+
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
     sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
@@ -133,6 +143,26 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 // rolling window (1Cat's `pending` registers, §24.1) on top of
                 // this measured nothing extra: depth 1/2/4 = 265.5/265.7/268.4.
                 // The loop body is a macro only to keep the 16 steps readable.
+                // h208: the macro is defined twice because a preprocessor
+                // directive cannot live inside a backslash-continued macro.
+#if ACC16_ZP
+#define Q4_0_J_STEP(jj, iac)                                                       \
+    {                                                                         \
+        /* flat 1-D byte address: m*NP + row0, one byte per row */            \
+        const int5   j_wp = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};            \
+        const char256 j_packed = v_i8_ld_tnsr_b(j_wp, w_q); /* 256 rows at byte m0+jj */ \
+        /* RAW nibbles: the zp MAC subtracts 8 (the shipped int32 form's -8). \
+           Mask AFTER the shift so an arithmetic shift is harmless. */         \
+        const char256 j_wlo = v_i8_and_b(j_packed, 0x0F);                      \
+        const char256 j_whi = v_i8_and_b(v_i8_shr_b(j_packed, 4), 0x0F);       \
+        const char256 j_xl  = v_i8_ld_g(gen_addr(xi_lo, x_q)); /* q_x[k0+jj] */ \
+        const char256 j_xh  = v_i8_ld_g(gen_addr(xi_hi, x_q)); /* q_x[k0+jj+16] */ \
+        /* K21: walk the activation index instead of rebuilding it per j */      \
+        xi_lo[0] += 1;                                                        \
+        xi_hi[0] += 1;                                                        \
+        iac = v_i8_mac_x2_zp_acc16_b(j_xl, j_wlo, j_xh, j_whi, -8, iac);      \
+    }
+#else
 #define Q4_0_J_STEP(jj, iac)                                                       \
     {                                                                         \
         /* flat 1-D byte address: m*NP + row0, one byte per row */            \
@@ -149,6 +179,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
         xi_hi[0] += 1;                                                        \
         iac = v_i8_mac_x2_acc16_b(j_xl, j_wlo, j_xh, j_whi, iac);                     \
     }
+#endif
                 for (int jg = 0; jg < 16; jg += ACC16_UQ)
                 {
                     Q4_0_J_STEP(jg + 0, ia0)
