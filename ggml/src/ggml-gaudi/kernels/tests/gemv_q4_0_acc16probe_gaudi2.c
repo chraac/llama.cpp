@@ -73,6 +73,10 @@
 
 #include "sync_gaudi2.h"
 
+#ifndef ACC16_UQ
+#define ACC16_UQ 16
+#endif
+
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
     sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word (on behalf)
@@ -145,10 +149,31 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
         xi_hi[0] += 1;                                                        \
         iac = v_i8_mac_x2_acc16_b(j_xl, j_wlo, j_xh, j_whi, iac);                     \
     }
-                Q4_0_J_STEP(0, ia0)  Q4_0_J_STEP(1, ia1)  Q4_0_J_STEP(2, ia0)  Q4_0_J_STEP(3, ia1)
-                Q4_0_J_STEP(4, ia0)  Q4_0_J_STEP(5, ia1)  Q4_0_J_STEP(6, ia0)  Q4_0_J_STEP(7, ia1)
-                Q4_0_J_STEP(8, ia0)  Q4_0_J_STEP(9, ia1)  Q4_0_J_STEP(10, ia0) Q4_0_J_STEP(11, ia1)
-                Q4_0_J_STEP(12, ia0) Q4_0_J_STEP(13, ia1) Q4_0_J_STEP(14, ia0) Q4_0_J_STEP(15, ia1)
+                for (int jg = 0; jg < 16; jg += ACC16_UQ)
+                {
+                    Q4_0_J_STEP(jg + 0, ia0)
+                    Q4_0_J_STEP(jg + 1, ia1)
+#if ACC16_UQ >= 4
+                    Q4_0_J_STEP(jg + 2, ia0)
+                    Q4_0_J_STEP(jg + 3, ia1)
+#endif
+#if ACC16_UQ >= 8
+                    Q4_0_J_STEP(jg + 4, ia0)
+                    Q4_0_J_STEP(jg + 5, ia1)
+                    Q4_0_J_STEP(jg + 6, ia0)
+                    Q4_0_J_STEP(jg + 7, ia1)
+#endif
+#if ACC16_UQ >= 16
+                    Q4_0_J_STEP(jg + 8, ia0)
+                    Q4_0_J_STEP(jg + 9, ia1)
+                    Q4_0_J_STEP(jg + 10, ia0)
+                    Q4_0_J_STEP(jg + 11, ia1)
+                    Q4_0_J_STEP(jg + 12, ia0)
+                    Q4_0_J_STEP(jg + 13, ia1)
+                    Q4_0_J_STEP(jg + 14, ia0)
+                    Q4_0_J_STEP(jg + 15, ia1)
+#endif
+                }
 #undef Q4_0_J_STEP
 
                 const float256 b0 = convert_short256_to_float256(ia0, SW_LINEAR);

@@ -1096,6 +1096,66 @@ add_custom_target(gemv_q4_0_acc16c2-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_gaudi2.tpcasm)
 
+# acc16+c2 at unroll 2: the register-pressure sweep (card-free gates first).
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u2_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=2
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
+            -o ./gemv_q4_0_acc16c2_u2_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u2_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_q4_0_acc16c2_u2_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u2_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u2_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_q4_0_acc16c2_u2-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u2_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u2_gaudi2.tpcasm)
+
+# acc16+c2 at unroll 4: the register-pressure sweep (card-free gates first).
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u4_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=4
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
+            -o ./gemv_q4_0_acc16c2_u4_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u4_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_q4_0_acc16c2_u4_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u4_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u4_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_q4_0_acc16c2_u4-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u4_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u4_gaudi2.tpcasm)
+
+# acc16+c2 at unroll 8: the register-pressure sweep (card-free gates first).
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u8_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=8
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
+            -o ./gemv_q4_0_acc16c2_u8_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u8_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_q4_0_acc16c2_u8_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u8_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u8_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_q4_0_acc16c2_u8-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u8_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u8_gaudi2.tpcasm)
+
 # 2026-11-11 h160: both load classes collapsed -> the MEASURED f32 skeleton.
 # Wrong arithmetic, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_gone_gaudi2.o
