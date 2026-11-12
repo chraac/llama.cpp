@@ -2630,15 +2630,16 @@ bool gaudi_add_tail_enabled() {
     return on;
 }
 
-// h198: STRICT opt-in knob for the prefill strict-broadcast ADD claim
-// (alpha {48,T} + ssm_dt.bias {48}). Off by default: unset, empty, or exactly
-// "0" is the CPU off arm (compose always sets a listed knob, so the A/B needs
-// a host value that rejects the claim); any other value becomes claimable.
-// The body (ggml_add_bcast_f32) already exists as the block's fallback.
+// h201: DEFAULT-ON knob for the prefill strict-broadcast ADD claim
+// (alpha {48,T} + ssm_dt.bias {48}). The claim measured +1.39 % forward /
+// +2.20 % reverse pp32 at dev 68c82ca60 with bit-identical text (an f32
+// elementwise ADD is exact). Empty is ON because compose always sets a listed
+// knob; the literal "0" is the same-binary CPU A/B arm. The body
+// (ggml_add_bcast_f32) is the existing block fallback.
 bool add_bcast_enabled() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_ADD_BCAST");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }
