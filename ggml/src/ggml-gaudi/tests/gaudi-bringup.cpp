@@ -5908,9 +5908,16 @@ int rung_gdn() {
     const uint32_t nt    = gemv_env_u32("GAUDI_GDN_NT", 1);
     const uint32_t steps = gemv_env_u32("GAUDI_GDN_STEPS", 1);
     const uint32_t pad   = gemv_env_u32("GAUDI_GDN_PAD", 0);
+    // h202: the body under test and its GDN_ROW_BLOCKS. The shipped body is 2
+    // blocks since h173; the h41-era fixture hard-coded hv*8, which was the
+    // 8-block body's geometry and now over-runs the head dim.
+    const char * const kn_env = getenv("GAUDI_GDN_KERNEL");
+    const char * const kn     = (kn_env != nullptr && kn_env[0] != '\0') ? kn_env : "ggml_gated_delta_net_f32";
+    const uint32_t row_blocks = gemv_env_u32("GAUDI_GDN_ROW_BLOCKS", 2);
     if ((sv != 64 && sv != 128) || hv == 0 || hq == 0 || hk == 0 || hv % hq != 0 || hv % hk != 0 ||
-        nt == 0 || nt > 4096 || steps == 0 || steps > 64) {
-        printf("[GDN FAIL] bad shape sv=%u hv=%u hq=%u hk=%u nt=%u steps=%u\n", sv, hv, hq, hk, nt, steps);
+        nt == 0 || nt > 4096 || steps == 0 || steps > 64 || row_blocks == 0 || sv % row_blocks != 0) {
+        printf("[GDN FAIL] bad shape sv=%u hv=%u hq=%u hk=%u nt=%u steps=%u blocks=%u\n", sv, hv, hq, hk,
+               nt, steps, row_blocks);
         return 1;
     }
 
@@ -6054,8 +6061,9 @@ int rung_gdn() {
     // run one launch with s_in -> s_out, then read both outputs back
     auto one_step = [&](uint64_t in_va, uint64_t out_va, uint32_t t0) -> bool {
         ggml::gaudi::gaudi_launch_desc d = {};
-        d.kernel_name    = "ggml_gated_delta_net_f32";
-        d.index_space[0] = hv * 8;
+        // h202: the body is selectable so the same fixture can A/B two ELFs.
+        d.kernel_name    = kn;
+        d.index_space[0] = hv * row_blocks;
         d.tensors[0]     = strided(q_va, sv, hq, nt, rstride, rstride * hq);
         d.tensors[1]     = strided(k_va, sv, hk, nt, rstride, rstride * hk);
         d.tensors[2]     = strided(v_va, sv, hv, nt, rstride, rstride * hv);
@@ -6195,6 +6203,29 @@ int rung_gdn() {
     const auto   t_end = std::chrono::steady_clock::now();
     const double ms    = std::chrono::duration<double, std::milli>(t_end - t_start).count() / (double) steps;
     printf("[GDN] %.3f ms/launch (one CS per launch, nt=%u)\n", ms, nt);
+    // h202: dump the final state and attn so two bodies can be compared
+    // element-wise on the host (the dense-vs-LUT numeric gate).
+    const char * const dump = getenv("GAUDI_GDN_DUMP");
+    if (ok_all && dump != nullptr && dump[0] != '\0') {
+        FILE * f = fopen(dump, "wb");
+        if (f == nullptr) {
+            printf("[GDN FAIL] cannot open dump %s\n", dump);
+            ok_all = false;
+        } else {
+            const uint32_t hdr[3] = { sv, hv, nt };
+            const size_t   nw  = fwrite(hdr, sizeof(hdr), 1, f);
+            const size_t   ns  = fwrite(out.data(), sizeof(float), out.size(), f);
+            const size_t   na  = fwrite(attn.data(), sizeof(float), attn.size(), f);
+            fclose(f);
+            if (nw != 1 || ns != out.size() || na != attn.size()) {
+                printf("[GDN FAIL] short dump %s\n", dump);
+                ok_all = false;
+            } else {
+                printf("[GDN] dump %s: sv=%u hv=%u nt=%u state=%zu attn=%zu floats (kernel %s)\n", dump, sv,
+                       hv, nt, out.size(), attn.size(), kn);
+            }
+        }
+    }
     (void) nmse_attn_all;
     (void) nmse_state_all;
 

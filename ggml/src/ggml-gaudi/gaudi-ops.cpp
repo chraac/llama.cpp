@@ -3198,7 +3198,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                         // h195: the scalar-prologue class-price body (2 blocks, timing-only).
                         strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_pro") == 0 ||
                         // h190: the cross-token q/k load-pipeline body (2 blocks).
-                        strcmp(gdn_env, "ggml_gated_delta_net_f32_pipe") == 0) {
+                        strcmp(gdn_env, "ggml_gated_delta_net_f32_pipe") == 0 ||
+                        // h202: the cephes-exp prologue body (2 blocks, opt-in).
+                        strcmp(gdn_env, "ggml_gated_delta_net_f32_cephes") == 0) {
                         return 2;
                     }
                     // h173: the block-count curve below 4. rb1/x2q_rb1 are the
