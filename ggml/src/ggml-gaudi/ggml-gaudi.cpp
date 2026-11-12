@@ -1763,7 +1763,9 @@ struct ggml_backend_gaudi_device_impl {
         // kept 128 of them on the CPU.
         const bool strict_bcast = bc && ggml_nelements(b) < ggml_nelements(a);
         if (strict_bcast) {
-            if (!gaudi_gdn_block_enabled()) {
+            // h198: the bcast body is the block's fallback, so the claim is
+            // legal outside the block behind the strict A/B knob.
+            if (!gaudi_gdn_block_enabled() && !add_bcast_enabled()) {
                 return false; // the delta tower's true rank-1 broadcast
             }
         } else {

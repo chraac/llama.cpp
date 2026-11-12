@@ -2630,6 +2630,19 @@ bool gaudi_add_tail_enabled() {
     return on;
 }
 
+// h198: STRICT opt-in knob for the prefill strict-broadcast ADD claim
+// (alpha {48,T} + ssm_dt.bias {48}). Off by default: unset, empty, or exactly
+// "0" is the CPU off arm (compose always sets a listed knob, so the A/B needs
+// a host value that rejects the claim); any other value becomes claimable.
+// The body (ggml_add_bcast_f32) already exists as the block's fallback.
+bool add_bcast_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_ADD_BCAST");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 // GEMV dispatch names: gemv_f32 is one output row per work item; the block
 // variants (H4 Phase 2 / K1) give each work item R rows so R accumulator
 // chains cover the latency-bound single-stream load path. String literals on
@@ -2732,7 +2745,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 // bcast kernel is the unconditional fallback.
                 const ggml_tensor * a = dst->src[0];
                 const ggml_tensor * b = dst->src[1];
-                if (gdn_block_on() && a != nullptr && b != nullptr && a->type == GGML_TYPE_F32 &&
+                if ((gdn_block_on() || add_bcast_enabled()) && a != nullptr && b != nullptr && a->type == GGML_TYPE_F32 &&
                     b->type == GGML_TYPE_F32 && b->ne[0] == a->ne[0] && b->ne[1] == 1 &&
                     b->ne[2] == 1 && b->ne[3] == 1 && ggml_nelements(dst) == ggml_nelements(a) &&
                     ggml_nelements(a) != ggml_nelements(b)) {

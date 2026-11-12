@@ -67,6 +67,11 @@ bool gaudi_gdn_block_enabled();
 // ADD; "GGML_GAUDI_ADD_TAIL=0" restores the dense body's `% 64` predicate.
 bool gaudi_add_tail_enabled();
 
+// h198: claim the prefill strict rank-1 broadcast ADD (alpha + ssm_dt.bias).
+// "GGML_GAUDI_ADD_BCAST" is a STRICT A/B seam: unset/empty/"0" = the op stays
+// on the CPU; any other value = claim. Default OFF.
+bool add_bcast_enabled();
+
 namespace ggml::gaudi {
 // create-or-get the N-fastest device copy of a GEMV weight (0 on failure)
 uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w);
