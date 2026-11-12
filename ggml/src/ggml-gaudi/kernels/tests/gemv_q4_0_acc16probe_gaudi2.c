@@ -176,12 +176,16 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 }
 #undef Q4_0_J_STEP
 
-                // the convert emits D0<-V1, D2<-V0 (disasm): the halves come out
-                // swapped vs the int256 convert, so the quarters merge as 3,4,1,2.
+                // h204: the acc16 x2 MAC's accumulator lanes are already in
+                // natural row order -- lane = 128*(p&1) + (p>>1) over the
+                // operand byte p (h4-notes §11, measured on silicon) -- so the
+                // WEIGHT REPACK carries the map and the two j-half
+                // accumulators add lane-wise. The float256 quarters are rows
+                // 0-63 / 64-127 / 128-191 / 192-255: merge as the identity.
                 const float256 b0 = convert_short256_to_float256(ia0, SW_LINEAR);
                 const float256 b1 = convert_short256_to_float256(ia1, SW_LINEAR);
-                const float256 bs = { v_f32_add_b(b0.v1, b1.v1), v_f32_add_b(b0.v3, b1.v3),
-                                      v_f32_add_b(b0.v2, b1.v2), v_f32_add_b(b0.v4, b1.v4) };
+                const float256 bs = { v_f32_add_b(b0.v1, b1.v1), v_f32_add_b(b0.v2, b1.v2),
+                                      v_f32_add_b(b0.v3, b1.v3), v_f32_add_b(b0.v4, b1.v4) };
 
                 // row scale x activation scale, once per 32-element block
                 acc0 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl.v1), xs, acc0);

@@ -8353,9 +8353,21 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
     // code(k, row): q4_0's weight is code-8; q4_K/q5_K use the raw code
     // (affine d*sc*q - dmin*m). Same LCG family as the mx fixture.
     const int      cw   = f.kind == 2 ? 31 : 15;
+    // h204: the acc16 x2 MAC's operand map is lane = 128*(p&1) + (p>>1) over
+    // the 256-byte operand (measured on silicon, h4-notes §11), unlike the
+    // int32 x2 form's 4*(L&63) + 2*((L>>7)&1) + ((L>>6)&1). The repack (this
+    // loop) carries the map, so it is selected by the kernel under test; the
+    // shipped arms keep the int32 map byte-identically.
+    const char * const q4x_kernel = getenv("GAUDI_SPMU_Q4X_KERNEL");
+    const char * const row_map    = getenv("GAUDI_Q4X_ROW_MAP");
+    const bool         acc16_map  =
+        (q4x_kernel != nullptr && strncmp(q4x_kernel, "ggml_gemv_q4_0_acc16c2", 22) == 0) ||
+        (row_map != nullptr && strcmp(row_map, "acc16") == 0);
     for (uint32_t r = 0; r < n; r++) {
         const uint32_t blk = r / 256, loc = r % 256;
-        const uint32_t row = blk * 256 + (loc >> 2) + 64 * (loc & 3);
+        const uint32_t row = acc16_map
+            ? blk * 256 + (loc >> 1) + 128 * (loc & 1)   // acc16 operand map
+            : blk * 256 + (loc >> 2) + 64 * (loc & 3);   // int32 x2 map (shipped)
         for (uint32_t b = 0; b < nb; b++) {
             const uint32_t k0 = b * 32, m0 = b * 16;
             if (bytewise) {  // q5_K: one code byte per element
