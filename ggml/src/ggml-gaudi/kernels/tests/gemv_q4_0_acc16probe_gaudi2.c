@@ -86,6 +86,10 @@
 #ifndef ACC16_ZP
 #define ACC16_ZP 0
 #endif
+// h208 ablation: 0 full, 1 mac-only, 2 skeleton (see the step helpers).
+#ifndef ACC16_ABL
+#define ACC16_ABL 0
+#endif
 
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
@@ -126,6 +130,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 
                 short256 ia0 = {0, 0};
                 short256 ia1 = {0, 0};
+                char256  qacc = {0};  // h208 ABL=2 skeleton accumulator
 
                 int5 xi_lo = {k0,      c, 0, 0, 0};
                 int5 xi_hi = {k0 + 16, c, 0, 0, 0};
@@ -141,45 +146,43 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 // tpc-clang to unroll by 8, which is both 126 words and *slower*
                 // (270 us), so the explicit sequence is what ships. A source
                 // rolling window (1Cat's `pending` registers, §24.1) on top of
-                // this measured nothing extra: depth 1/2/4 = 265.5/265.7/268.4.
-                // The loop body is a macro only to keep the 16 steps readable.
-                // h208: the macro is defined twice because a preprocessor
-                // directive cannot live inside a backslash-continued macro.
+                // h208: shared step helpers. A preprocessor directive cannot
+                // live inside a backslash-continued macro, so each knob is a
+                // small helper macro and Q4_0_J_STEP is defined once.
+                // ACC16_ABL: 0 = full, 1 = mac-only (no widen/merge/scale),
+                // 2 = skeleton (no MAC: a cheap char accumulate). 1/2 are
+                // wrong-arithmetic timing arms by design; the driver sets
+                // GAUDI_Q4X_NOSCHECK for them.
 #if ACC16_ZP
-#define Q4_0_J_STEP(jj, iac)                                                       \
-    {                                                                         \
-        /* flat 1-D byte address: m*NP + row0, one byte per row */            \
-        const int5   j_wp = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};            \
-        const char256 j_packed = v_i8_ld_tnsr_b(j_wp, w_q); /* 256 rows at byte m0+jj */ \
-        /* RAW nibbles: the zp MAC subtracts 8 (the shipped int32 form's -8). \
-           Mask AFTER the shift so an arithmetic shift is harmless. */         \
-        const char256 j_wlo = v_i8_and_b(j_packed, 0x0F);                      \
-        const char256 j_whi = v_i8_and_b(v_i8_shr_b(j_packed, 4), 0x0F);       \
-        const char256 j_xl  = v_i8_ld_g(gen_addr(xi_lo, x_q)); /* q_x[k0+jj] */ \
-        const char256 j_xh  = v_i8_ld_g(gen_addr(xi_hi, x_q)); /* q_x[k0+jj+16] */ \
-        /* K21: walk the activation index instead of rebuilding it per j */      \
-        xi_lo[0] += 1;                                                        \
-        xi_hi[0] += 1;                                                        \
-        iac = v_i8_mac_x2_zp_acc16_b(j_xl, j_wlo, j_xh, j_whi, -8, iac);      \
-    }
+#define ACC16_PREP(packed, lo, hi)                                             \
+        const char256 lo = v_i8_and_b(packed, 0x0F);                           \
+        const char256 hi = v_i8_and_b(v_i8_shr_b(packed, 4), 0x0F);
+#define ACC16_MAC(xl, lo, xh, hi, acc) v_i8_mac_x2_zp_acc16_b(xl, lo, xh, hi, -8, acc)
 #else
-#define Q4_0_J_STEP(jj, iac)                                                       \
+#define ACC16_PREP(packed, lo, hi)                                             \
+        const char256 lo = v_i8_sub_b(v_i8_and_b(packed, 0x0F), 8);            \
+        const char256 hi = v_i8_sub_b(v_i8_and_b(v_i8_shr_b(packed, 4), 0x0F), 8);
+#define ACC16_MAC(xl, lo, xh, hi, acc) v_i8_mac_x2_acc16_b(xl, lo, xh, hi, acc)
+#endif
+#if ACC16_ABL == 2
+#define ACC16_ACC(xl, lo, xh, hi, acc)                                         \
+        ((void) (acc), (qacc = v_i8_add_b(qacc, v_i8_add_b(v_i8_add_b(lo, hi), v_i8_add_b(xl, xh)))))
+#else
+#define ACC16_ACC(xl, lo, xh, hi, acc) ((acc) = ACC16_MAC(xl, lo, xh, hi, acc))
+#endif
+#define Q4_0_J_STEP(jj, iac)                                                   \
     {                                                                         \
         /* flat 1-D byte address: m*NP + row0, one byte per row */            \
         const int5   j_wp = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};            \
         const char256 j_packed = v_i8_ld_tnsr_b(j_wp, w_q); /* 256 rows at byte m0+jj */ \
-        /* low nibble = element k0+jj, high nibble = element k0+jj+16.         \
-           Mask AFTER the shift so an arithmetic shift is harmless. */        \
-        const char256 j_wlo = v_i8_sub_b(v_i8_and_b(j_packed, 0x0F), 8);      \
-        const char256 j_whi = v_i8_sub_b(v_i8_and_b(v_i8_shr_b(j_packed, 4), 0x0F), 8); \
-        const char256 j_xl  = v_i8_ld_g(gen_addr(xi_lo, x_q)); /* q_x[k0+jj] */ \
-        const char256 j_xh  = v_i8_ld_g(gen_addr(xi_hi, x_q)); /* q_x[k0+jj+16] */ \
+        ACC16_PREP(j_packed, j_wlo, j_whi)                                    \
+        const char256 j_xl = v_i8_ld_g(gen_addr(xi_lo, x_q)); /* q_x[k0+jj] */ \
+        const char256 j_xh = v_i8_ld_g(gen_addr(xi_hi, x_q)); /* q_x[k0+jj+16] */ \
         /* K21: walk the activation index instead of rebuilding it per j */      \
         xi_lo[0] += 1;                                                        \
         xi_hi[0] += 1;                                                        \
-        iac = v_i8_mac_x2_acc16_b(j_xl, j_wlo, j_xh, j_whi, iac);                     \
+        ACC16_ACC(j_xl, j_wlo, j_xh, j_whi, iac);                             \
     }
-#endif
                 for (int jg = 0; jg < 16; jg += ACC16_UQ)
                 {
                     Q4_0_J_STEP(jg + 0, ia0)
@@ -207,6 +210,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 }
 #undef Q4_0_J_STEP
 
+#if ACC16_ABL == 0
                 // h204: the acc16 x2 MAC's accumulator lanes are already in
                 // natural row order -- lane = 128*(p&1) + (p>>1) over the
                 // operand byte p (h4-notes §11, measured on silicon) -- so the
@@ -223,6 +227,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 acc1 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl.v2), xs, acc1);
                 acc2 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh.v1), xs, acc2);
                 acc3 = v_f32_mac_b(v_f32_mul_b(bs.v4, wh.v2), xs, acc3);
+#endif
             }
 
             // Tail predicate: the repack pads rows to a 256 multiple, so the last
@@ -238,10 +243,24 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
             // always carries the real N. So a full 64-lane store is safe in
             // every block -- the predicated partial stores this used to need
             // are gone, and so is the arithmetic that computed `left*`.
+#if ACC16_ABL == 1
+            // h208 ablation: the MAC chains, no widen/merge/scale. Raw stores.
+            v_i16_st_tnsr(o0, output, ia0.v1);
+            v_i16_st_tnsr(o2, output, ia0.v2);
+            v_i16_st_tnsr(o0, output, ia1.v1);
+            v_i16_st_tnsr(o2, output, ia1.v2);
+#elif ACC16_ABL == 2
+            // h208 ablation: the load/nibble skeleton, no MAC. Raw stores.
+            v_i8_st_tnsr(o0, output, qacc);
+            v_i8_st_tnsr(o1, output, qacc);
+            v_i8_st_tnsr(o2, output, qacc);
+            v_i8_st_tnsr(o3, output, qacc);
+#else
             v_f32_st_tnsr(o0, output, acc0);
             v_f32_st_tnsr(o1, output, acc1);
             v_f32_st_tnsr(o2, output, acc2);
             v_f32_st_tnsr(o3, output, acc3);
+#endif
         }
     }
 

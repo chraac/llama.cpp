@@ -1198,6 +1198,37 @@ add_custom_target(gemv_q4_0_acc16c2zp_u4-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u4_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u4_gaudi2.tpcasm)
 
+# 2026-11-12 h208 ablation ladder: the same fair body with (a) no
+# widen/merge/scale (mac-only, raw short stores) and (b) no MAC (the
+# load/nibble skeleton, raw char stores). Wrong arithmetic by design;
+# timing-only, the driver sets GAUDI_Q4X_NOSCHECK.
+foreach(abl mac skel)
+    if("${abl}" STREQUAL "mac")
+        set(abl_def 1)
+    else()
+        set(abl_def 2)
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u8_abl_${abl}_gaudi2.o
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
+                -DACC16_UQ=8 -DACC16_ZP=1 -DACC16_ABL=${abl_def}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
+                -o ./gemv_q4_0_acc16c2zp_u8_abl_${abl}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u8_abl_${abl}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./gemv_q4_0_acc16c2zp_u8_abl_${abl}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u8_abl_${abl}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u8_abl_${abl}_gaudi2.o
+        VERBATIM)
+    add_custom_target(gemv_q4_0_acc16c2zp_u8_abl_${abl}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u8_abl_${abl}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u8_abl_${abl}_gaudi2.tpcasm)
+endforeach()
+
 # 2026-11-11 h160: both load classes collapsed -> the MEASURED f32 skeleton.
 # Wrong arithmetic, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_gone_gaudi2.o
