@@ -66,10 +66,9 @@ void main(tensor x_q, tensor x_d, tensor x_s, tensor w_q, tensor w_d, tensor w_m
 
         for (int c = start[1]; c < end[1]; ++c)
         {
-            float64 acc0 = 0.0f;  // rows row0 +   0 ..  63
-            float64 acc1 = 0.0f;  // rows row0 +  64 .. 127
-            float64 acc2 = 0.0f;  // rows row0 + 128 .. 191
-            float64 acc3 = 0.0f;  // rows row0 + 192 .. 255
+            // register pairs: {rows 0..63, 64..127} and {128..191, 192..255}
+            float128 acc_lo; acc_lo.v1 = 0.0f; acc_lo.v2 = 0.0f;
+            float128 acc_hi; acc_hi.v1 = 0.0f; acc_hi.v2 = 0.0f;
 
             for (int b = 0; b < B; ++b)
             {
@@ -101,8 +100,9 @@ void main(tensor x_q, tensor x_d, tensor x_s, tensor w_q, tensor w_d, tensor w_m
     {                                                                         \
         const int5   j_wp = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};            \
         const char256 j_packed = v_i8_ld_tnsr_b(j_wp, w_q);                   \
-        const char256 j_wlo = v_i8_and_b(j_packed, 0x0F);                     \
-        const char256 j_whi = v_i8_and_b(v_i8_shr_b(j_packed, 4), 0x0F);      \
+        const uchar512 j_wlo_u4 = v_convert_u4_to_u8_all_b((uchar256) (j_packed), 0, (uchar512) {0}, 1, 0); \
+        const char256 j_wlo = (char256) j_wlo_u4.v1;                          \
+        const char256 j_whi = (char256) j_wlo_u4.v2;                          \
         const char256 j_xl  = v_i8_ld_g(gen_addr(xi_lo, x_q));                \
         const char256 j_xh  = v_i8_ld_g(gen_addr(xi_hi, x_q));                \
         xi_lo[0] += 1;                                                        \
@@ -117,19 +117,20 @@ void main(tensor x_q, tensor x_d, tensor x_s, tensor w_q, tensor w_d, tensor w_m
 
                 const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
 
-                // (int dot * scale - min * block sum) * activation scale, once
-                // per sub-block; the min term is the affine half of Q4_K.
-                // v_f32_mac_b(a, b, c) = a*b + c (the accumulator is LAST — the
-                // Q4_0/Q6_K order, not the `mac(acc, x, y)` reading the FA body
-                // uses for its online-softmax update).
-                acc0 = v_f32_mac_b(
-                    v_f32_sub_b(v_f32_mul_b(bs.v1, wl.v1), v_f32_mul_b(ml.v1, sx)), xs, acc0);
-                acc1 = v_f32_mac_b(
-                    v_f32_sub_b(v_f32_mul_b(bs.v2, wl.v2), v_f32_mul_b(ml.v2, sx)), xs, acc1);
-                acc2 = v_f32_mac_b(
-                    v_f32_sub_b(v_f32_mul_b(bs.v3, wh.v1), v_f32_mul_b(mh.v1, sx)), xs, acc2);
-                acc3 = v_f32_mac_b(
-                    v_f32_sub_b(v_f32_mul_b(bs.v4, wh.v2), v_f32_mul_b(mh.v2, sx)), xs, acc3);
+                // (int dot * scale - min * block sum) * activation scale.
+                // v_f32_mac_b(a, b, c) = a*b + c (accumulator LAST).
+                float128 bs_lo; bs_lo.v1 = bs.v1; bs_lo.v2 = bs.v2;
+                float128 bs_hi; bs_hi.v1 = bs.v3; bs_hi.v2 = bs.v4;
+                // the min term as a 128-lane pair: ml*sx (both halves share
+                // sx) -- 2 mul + 2 sub + 2 mac replace 4 + 4 + 4.
+                const float128 mls = v_f32_mul_x2_b(ml, sx, sx);
+                const float128 mhs = v_f32_mul_x2_b(mh, sx, sx);
+                acc_lo = v_f32_mac_x2_b(
+                    v_f32_sub_x2_b(v_f32_mul_x2_b(bs_lo, wl.v1, wl.v2),
+                                   mls.v1, mls.v2), xs, xs, acc_lo);
+                acc_hi = v_f32_mac_x2_b(
+                    v_f32_sub_x2_b(v_f32_mul_x2_b(bs_hi, wh.v1, wh.v2),
+                                   mhs.v1, mhs.v2), xs, xs, acc_hi);
             }
 
             const int5 o0 = {row0, c, 0, 0, 0};
@@ -137,10 +138,10 @@ void main(tensor x_q, tensor x_d, tensor x_s, tensor w_q, tensor w_d, tensor w_m
             const int5 o2 = {row0 + 128, c, 0, 0, 0};
             const int5 o3 = {row0 + 192, c, 0, 0, 0};
 
-            v_f32_st_tnsr(o0, output, acc0);
-            v_f32_st_tnsr(o1, output, acc1);
-            v_f32_st_tnsr(o2, output, acc2);
-            v_f32_st_tnsr(o3, output, acc3);
+            v_f32_st_tnsr(o0, output, acc_lo.v1);
+            v_f32_st_tnsr(o1, output, acc_lo.v2);
+            v_f32_st_tnsr(o2, output, acc_hi.v1);
+            v_f32_st_tnsr(o3, output, acc_hi.v2);
         }
     }
 
