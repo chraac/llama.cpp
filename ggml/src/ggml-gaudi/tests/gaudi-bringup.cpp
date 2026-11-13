@@ -13565,7 +13565,40 @@ void mme_print_fw_state(const char * tag, int fd) {
 //        GAUDI_MME_ARM (0 = step 2 as built, 1 = M8 arm 1's packet CB,
 //        2 = M8 arm 2: the same CB as a scheduler ECB list),
 //        GAUDI_MME_CHAIN (1 = run the scal init on this fd first and force
-//        arm 2; default off).
+//        arm 2; default off), GAUDI_MME_SCAN (1 = sample the MME QMAN window
+//        around the arm-2 submit; h244).
+//
+// h244: the dcore0/2 MME QMAN register window is the same `+0xA000` window
+// rung_m6_dccm now scans (ARC31/32 DCCM base 0x1000007FFC0C0000/0x1000007FFC4C0000)
+// and it also carries the MME control block at `+0xB000`. This sampler reads
+// the named dwords only — the full-window read is
+// `gaudi-bringup m6_dccm` with GAUDI_M6_BLOCK=mme — so an arm-2 run can show
+// what the QMAN's CP and CQ actually did with the dispatch.
+static void mme_qman_sample(int fd, const char * tag, uint32_t dcore) {
+    static const struct {
+        uint32_t     off;
+        const char * name;
+    } regs[] = {
+        { 0xB000, "MME_CTRL" },         { 0xB004, "MME_CMD" },
+        { 0xA080, "PQ_PI_0" },          { 0xA090, "PQ_CI_0" },
+        { 0xA1B0, "CQ_TSIZE_STS_4" },   { 0xA1C4, "CQ_PTR_LO_STS_4" },
+        { 0xA368, "CP_STS_0" },         { 0xA378, "CP_STS_4" },
+        { 0xA38C, "CP_CUR_INST_LO_4" }, { 0xA3A0, "CP_CUR_INST_HI_4" },
+        { 0xA404, "CP_IN_DATA_LO_4" },  { 0xA418, "CP_IN_DATA_HI_4" },
+        { 0xA860, "CQ_IFIFO_CI_0" },    { 0xA870, "CQ_IFIFO_CI_4" },
+        { 0xA878, "CQ_CTL_CI_0" },      { 0xA888, "CQ_CTL_CI_4" },
+    };
+    const uint64_t base = 0x1000007FFC0C0000ull + (uint64_t) dcore * 0x200000ull;
+    printf("[MME QMAN] %s (dcore%u base 0x%llx):", tag, dcore, (unsigned long long) base);
+    for (const auto & r : regs) {
+        uint32_t   v  = 0;
+        const bool ok = gaudi_cfg_read(fd, base + r.off, &v);
+        printf(" %s=0x%08x%s", r.name, v, ok ? "" : "!");
+    }
+    printf("\n");
+    fflush(stdout);
+}
+
 int rung_mme_hello_mul() {
     constexpr uint32_t MME_CTRL   = 0xB000u;  // mmDCORE0_MME_CTRL_LO_BASE & 0xFFFF
     constexpr uint32_t MME_CMD    = MME_CTRL + 0x004u;
@@ -14282,12 +14315,21 @@ int rung_mme_hello_mul() {
             // this arm's witnesses, and the FW state above says whether a
             // consumer exists at all.
             retired = false;
+            const bool scan = env_flag("GAUDI_MME_SCAN");
+            if (scan) {
+                mme_qman_sample(fd, "before submit", dcore);
+            }
             if (!submit_ecb_list(sram_va, cb_size)) {
                 printf("[MME ARM2] %s ECB dispatch failed at the submission step\n", tag);
                 return false;
             }
             printf("[MME ARM2] %s dispatched as an ECB list; CS retirement n/a "
                    "(completion witness = SOB + output)\n", tag);
+            if (scan) {
+                mme_qman_sample(fd, "after submit", dcore);
+                usleep(200000);
+                mme_qman_sample(fd, "after 200ms", dcore);
+            }
             if (chain) {
                 mme_print_fw_state("[MME CHAIN] fw after submit", fd);
             }
