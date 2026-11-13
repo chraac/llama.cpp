@@ -90,10 +90,11 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 
         for (int c = start[1]; c < end[1]; ++c)
         {
-            float64 acc0 = 0.0f;  // rows row0 +   0 ..  63
-            float64 acc1 = 0.0f;  // rows row0 +  64 .. 127
-            float64 acc2 = 0.0f;  // rows row0 + 128 .. 191
-            float64 acc3 = 0.0f;  // rows row0 + 192 .. 255
+            // The accumulators as register pairs: rows 0..63 / 64..127 and
+            // 128..191 / 192..255. h209: mul.f32 x2 / mac.f32 x2 (next block)
+            // work on a pair, so the epilogue is 4 ops per block, not 8.
+            float128 acc_lo; acc_lo.v1 = 0.0f; acc_lo.v2 = 0.0f;
+            float128 acc_hi; acc_hi.v1 = 0.0f; acc_hi.v2 = 0.0f;
 
             for (int b = 0; b < B; ++b)
             {
@@ -151,11 +152,16 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 
                 const float256 bs = convert_int256_to_float256(ia, SW_LINEAR);
 
-                // row scale x activation scale, once per 32-element block
-                acc0 = v_f32_mac_b(v_f32_mul_b(bs.v1, wl.v1), xs, acc0);
-                acc1 = v_f32_mac_b(v_f32_mul_b(bs.v2, wl.v2), xs, acc1);
-                acc2 = v_f32_mac_b(v_f32_mul_b(bs.v3, wh.v1), xs, acc2);
-                acc3 = v_f32_mac_b(v_f32_mul_b(bs.v4, wh.v2), xs, acc3);
+                // row scale x activation scale, once per 32-element block.
+                // h209 (measured: 431.36 -> 424.54 us, -1.58 %, spot-check
+                // 0/8): the x2 forms take a scalar PAIR, one per 64-lane half,
+                // so 2 mul.f32 x2 + 2 mac.f32 x2 replace 4 mul.f32 + 4
+                // mac.f32 -- same arithmetic, no reassociation, no repack
+                // movs. The loop goes 100 -> 98 cycle-words (VPU 81 -> 78).
+                float128 bs_lo; bs_lo.v1 = bs.v1; bs_lo.v2 = bs.v2;
+                float128 bs_hi; bs_hi.v1 = bs.v3; bs_hi.v2 = bs.v4;
+                acc_lo = v_f32_mac_x2_b(v_f32_mul_x2_b(bs_lo, wl.v1, wl.v2), xs, xs, acc_lo);
+                acc_hi = v_f32_mac_x2_b(v_f32_mul_x2_b(bs_hi, wh.v1, wh.v2), xs, xs, acc_hi);
             }
 
             // Tail predicate: the repack pads rows to a 256 multiple, so the last
@@ -171,10 +177,10 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
             // always carries the real N. So a full 64-lane store is safe in
             // every block -- the predicated partial stores this used to need
             // are gone, and so is the arithmetic that computed `left*`.
-            v_f32_st_tnsr(o0, output, acc0);
-            v_f32_st_tnsr(o1, output, acc1);
-            v_f32_st_tnsr(o2, output, acc2);
-            v_f32_st_tnsr(o3, output, acc3);
+            v_f32_st_tnsr(o0, output, acc_lo.v1);
+            v_f32_st_tnsr(o1, output, acc_lo.v2);
+            v_f32_st_tnsr(o2, output, acc_hi.v1);
+            v_f32_st_tnsr(o3, output, acc_hi.v2);
         }
     }
 

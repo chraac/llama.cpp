@@ -1198,6 +1198,37 @@ add_custom_target(gemv_q4_0_acc16c2zp_u4-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u4_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u4_gaudi2.tpcasm)
 
+# 2026-11-13 h209: the epilogue in the x2 f32 form (wright's syn_qmm.c uses
+# v_f32_mul_x2_b / v_f32_mac_x2_b: one instruction scales 128 lanes by a
+# scalar PAIR, one MACs them). EPI_X2=0 is the shipped body (the control,
+# 100 cw / 16 j, VPU 81); EPI_X2=1 emits mul.f32 x2 / mac.f32 x2: 98 cw, VPU 78.
+# Correct arithmetic -- the fixture spot-check gates it (no NOSCHECK).
+foreach(epi_x2 0 1)
+    if(epi_x2)
+        set(epi_name gemv_q4_0_epix2)
+    else()
+        set(epi_name gemv_q4_0_epix2_base)
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${epi_name}_gaudi2.o
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DEPI_X2=${epi_x2}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_epix2probe_gaudi2.c
+                -o ./${epi_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_epix2probe_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${epi_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${epi_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${epi_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${epi_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${epi_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${epi_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${epi_name}_gaudi2.tpcasm)
+endforeach()
+
 # 2026-11-12 h208 ablation ladder: the same fair body with (a) no
 # widen/merge/scale (mac-only, raw short stores) and (b) no MAC (the
 # load/nibble skeleton, raw char stores). Wrong arithmetic by design;
