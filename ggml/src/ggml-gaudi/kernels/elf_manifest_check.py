@@ -19,7 +19,10 @@ Places:
    7  kernels/glue/kernel_blobs.h externs
    8  docker-gaudi/build_in_container.sh BUILD_TARGETS      (needs --builder)
    9  env allowlists: ggml-gaudi.cpp reads <-> docker-compose-run.yml
-      forwarding (compose half needs --builder)
+      forwarding (compose half needs --builder); every read knob must be
+      forwarded or listed in ENV_UNFORWARDED_OK (elf_manifest.cmake)
+   9b dispatch names: every ggml_* literal in gaudi-ops.cpp resolves to a
+      manifest ELF base (or DISPATCH_CARD_ONLY)
   10  kernels/CMakeLists.txt sim-target foreach
   11  kernels/spill_budgets.cmake budget rows
 
@@ -43,8 +46,10 @@ FIELDS = ("NAME", "LIST_A", "SIM_GLUE", "GLUE_LOOP", "SIM_TEST",
 # silently assumed to alias something.
 TARGET_ALIASES = {"stream_load_stride": "stream_stride"}
 
-# env knobs that are read in ggml-gaudi.cpp but are set by the launch stack,
-# not by docker-compose-run.yml. They are not compose seams.
+# Names that end in _KERNEL but are not ELF selectors, so the kernel-selector
+# rule does not apply: a kernel-NAME filter (CB_DUMP_KERNEL, now forwarded) and
+# the launch-stack ELF dir (KERNEL_PATH, classified in ENV_UNFORWARDED_OK). The
+# total rule is unaffected; only the selector half consults this set.
 ENV_INTERNAL = {"GGML_GAUDI_CB_DUMP_KERNEL", "GGML_GAUDI_KERNEL_PATH"}
 
 
@@ -445,8 +450,13 @@ def check_build_targets(c, rows, builder):
 # --------------------------------------------------------------------------
 # env allowlists
 # --------------------------------------------------------------------------
-def check_env(c, backend, builder):
-    place = "P9  env allowlists"
+def collect_env(backend, builder):
+    """Return (read_names, forwarded) using the checker's own parsers.
+
+    read_names: every GGML_GAUDI_* identifier in the backend's C/C++ sources.
+    forwarded:  every GGML_GAUDI_* key set in docker-compose-run.yml, or None
+                when the builder repo was not given.
+    """
     read_names = set()
     for root, dirs, files in os.walk(backend):
         dirs[:] = [d for d in dirs if d not in (".git", "build")]
@@ -459,14 +469,52 @@ def check_env(c, backend, builder):
     path = os.path.join(builder, "docker-gaudi", "docker-compose-run.yml") \
         if builder else None
     if not path or not os.path.isfile(path):
-        forwarded = None
+        return read_names, None
+    forwarded = set(re.findall(
+        r"^\s*(GGML_GAUDI_[A-Z0-9_]+):\s*\$\{",
+        read(path), re.M))
+    return read_names, forwarded
+
+
+def parse_unforwarded_ok(path):
+    """Return {name: reason} from set(ENV_UNFORWARDED_OK ...) in the manifest.
+
+    Each row is "NAME | reason" (the reason may contain '|'). This is the
+    manifest's truth: a read knob that compose does not forward is allowed
+    only if it is listed here with a reason.
+    """
+    text = read(path)
+    m = re.search(r"set\(\s*ENV_UNFORWARDED_OK\b(.*?)\n\)", text, re.S)
+    if not m:
+        return {}
+    body = "\n".join(ln.split("#", 1)[0] for ln in m.group(1).splitlines())
+    out = {}
+    for raw in re.findall(r'"([^"]*)"', body):
+        name, sep, reason = raw.partition("|")
+        name = name.strip()
+        if not sep or not reason.strip():
+            raise CheckError("manifest: ENV_UNFORWARDED_OK row %r is not "
+                             "'NAME | reason'" % raw)
+        out[name] = reason.strip()
+    return out
+
+
+def check_env(c, backend, builder, manifest_path):
+    place = "P9  env allowlists"
+    read_names, forwarded = collect_env(backend, builder)
+    classified = parse_unforwarded_ok(manifest_path)
+
+    # a classification that names something compose forwards, or that nothing
+    # reads, is stale / contradictory: the allowlist would grow silently
+    for n in sorted(set(classified) & set(forwarded or ())):
+        c.err(place, "classified as unforwarded but compose forwards it: %s"
+              % n)
+    for n in sorted(set(classified) - read_names):
+        c.err(place, "classified but never read (stale entry): %s" % n)
+
+    if forwarded is None:
         c.skip(place + " (compose)", "builder repo not given (--builder)")
     else:
-        forwarded = set(re.findall(
-            r"^\s*(GGML_GAUDI_[A-Z0-9_]+):\s*\$\{",
-            read(path), re.M))
-
-    if forwarded is not None:
         # a forwarded knob that nothing reads is dead
         for n in sorted(forwarded - read_names):
             c.err(place, "forwarded by compose but never read (dead knob): %s"
@@ -483,8 +531,57 @@ def check_env(c, backend, builder):
                      if n.endswith("_KERNEL")} - ENV_INTERNAL
         for n in sorted(selectors - forwarded):
             c.err(place, "kernel-selector knob read but not forwarded: %s" % n)
-        c.ok(place, "%d read / %d forwarded"
-             % (len(read_names), len(forwarded)))
+        # THE TOTAL RULE: every read knob is forwarded or explicitly classified
+        unclassified = read_names - forwarded - set(classified)
+        for n in sorted(unclassified):
+            c.err(place, "read but neither forwarded by compose nor listed in "
+                         "ENV_UNFORWARDED_OK: %s" % n)
+        c.ok(place, "%d read / %d forwarded / %d classified / %d unclassified"
+             % (len(read_names), len(forwarded), len(classified),
+                len(unclassified)))
+
+
+# --------------------------------------------------------------------------
+# dispatch names
+# --------------------------------------------------------------------------
+# Dispatch names in gaudi-ops.cpp carry a `ggml_` prefix the ELF base name does
+# not (gaudi-kernel-loader.cpp strips it before appending `_gaudi2.o`); a few
+# literals also spell the `_gaudi2` suffix. A name a card-only rung loads from
+# outside this manifest goes in this explicit set.
+DISPATCH_CARD_ONLY = set()
+
+
+def dispatch_base(name):
+    if name.startswith("ggml_"):
+        name = name[5:]
+    if name.endswith("_gaudi2"):
+        name = name[:-len("_gaudi2")]
+    return name
+
+
+def check_dispatch_names(c, rows, backend):
+    """Tie the dispatch literals in gaudi-ops.cpp to the manifest ELF set.
+
+    This is the id-20 follow-on: kernel_names[] is checked against the manifest
+    (P5), but a rename in a dispatch literal in gaudi-ops.cpp would still load
+    a nonexistent `<base>_gaudi2.o` and only fail on the card. Env-selected
+    names are runtime strings and are not statically checkable.
+    """
+    place = "P9b dispatch names (gaudi-ops.cpp)"
+    path = os.path.join(backend, "gaudi-ops.cpp")
+    if not os.path.isfile(path):
+        c.skip(place, "gaudi-ops.cpp not found")
+        return
+    text = strip_c_comments(read(path))
+    names = {r["NAME"] for r in rows}
+    lits = sorted(set(re.findall(r'"(ggml_[a-z0-9_]+)"', text)))
+    bad = [l for l in lits
+           if dispatch_base(l) not in names and l not in DISPATCH_CARD_ONLY]
+    for l in bad:
+        c.err(place, "dispatch literal '%s' has no manifest row (ELF base "
+                     "'%s')" % (l, dispatch_base(l)))
+    if not bad:
+        c.ok(place, "%d dispatch literals resolve" % len(lits))
 
 
 # --------------------------------------------------------------------------
@@ -591,7 +688,8 @@ def main(argv):
                                os.path.join(kernels, "glue",
                                             "entry_points.hpp"))})
         check_build_targets(c, rows, builder)
-        check_env(c, backend, builder)
+        check_env(c, backend, builder, manifest)
+        check_dispatch_names(c, rows, backend)
         check_spill_budgets(c, rows, kernels)
     except CheckError as e:
         print("elf_manifest_check: %s" % e)

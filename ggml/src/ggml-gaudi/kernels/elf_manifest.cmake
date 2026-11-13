@@ -265,3 +265,36 @@ set(ELF_MANIFEST_ROWS
     "x2_probe|1|1|generic|x2_probe|19|ggml_x2_probe_gaudi2|instantiate_x2_probe||1"
     "x2_zp_probe|1|0|-||-1||||1"
 )
+
+# ENV_UNFORWARDED_OK -- the classification half of place 9 (P9), h231.
+#
+# elf_manifest_check.py scans the backend for every GGML_GAUDI_* identifier
+# ("read") and docker-compose-run.yml for every knob it forwards. Every read
+# knob must be one or the other; a read knob that compose does not forward is
+# allowed ONLY if it is listed here with a reason. This section is the truth
+# (not a checker-generated allowlist): add a row, with a reason, deliberately.
+#
+# Rows are sorted by NAME. Do NOT list a knob that compose forwards (the
+# checker rejects the contradiction) or that nothing reads (stale entry).
+# Runtime card-experiment seams belong in docker-compose-run.yml instead.
+set(ENV_UNFORWARDED_OK
+    "GGML_GAUDI_BUFFER_ALIGNMENT | compile-time 256-byte define (ggml-gaudi.cpp:106); not an env read"
+    "GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:219); not an env read"
+    "GGML_GAUDI_GDN_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:217); not an env read"
+    "GGML_GAUDI_GDN_UJ8_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:218); not an env read"
+    "GGML_GAUDI_KERNEL_PATH | launch-stack ELF dir, set in-container by the probe scripts (gaudi-kernel-loader.cpp:60); not a compose seam"
+    "GGML_GAUDI_LIBRARY | vendor libhlthunk path override (gaudi-hlthunk-shim.cpp:278); set by the launch wrapper, not compose"
+    "GGML_GAUDI_MAX_DEVICES | compile-time define 16 (ggml/include/ggml-gaudi.h:35); not an env read"
+    "GGML_GAUDI_NAME | compile-time device-name string (ggml-gaudi.cpp:55); not an env read"
+    "GGML_GAUDI_PROFILING | compile-time build macro, if-defined (gaudi-launch-hlthunk.cpp:3725); not an env read"
+    "GGML_GAUDI_PROF_OP_STAT | compile-time perf-logger macro (gaudi-prof.h:280); not an env read"
+    "GGML_GAUDI_PROF_PRINT | compile-time perf-logger macro (gaudi-prof.h:281); not an env read"
+    "GGML_GAUDI_PROF_SET | compile-time perf-logger macro (gaudi-prof.h:279); not an env read"
+    "GGML_GAUDI_PROF_SPAN | compile-time perf-logger macro (gaudi-prof.h:277); not an env read"
+    "GGML_GAUDI_REQUIRE_DEVICE | mock/CI no-fallback guard (gaudi-launch-mock.cpp:1515); exported in-container by the probe scripts"
+    "GGML_GAUDI_SM_DCORE | DEAD: comment-only (gaudi-hlthunk-session.h:80); the real knob is GAUDI_SM_DCORE (gaudi-hlthunk-session.cpp:320)"
+    "GGML_GAUDI_STRICT_VERSION | presence-only getenv read (gaudi-hlthunk-session.cpp:106); forwarding ${VAR:-} would make it always-on, so it is not a compose seam"
+    "GGML_GAUDI_STUB_JOURNAL_MAX_PACKETS | test-stub journal depth define (test_stubs/hlthunk_stub_journal.h:32); not an env read"
+    "GGML_GAUDI_STUB_SO | test-only stub .so path (tests/test-gaudi-launch-hlthunk.cpp:63); never a compose seam"
+    "GGML_GAUDI_TESTS | DEAD: comment-only (tests/test-gaudi-shim-cs.cpp:29); no getenv in the tree"
+)
