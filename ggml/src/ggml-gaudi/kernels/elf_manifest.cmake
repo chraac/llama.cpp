@@ -65,6 +65,7 @@ set(ELF_MANIFEST_ROWS
     "flash_attn_ext_f32_abl_soft|0|0|-||-1||||1"
     "flash_attn_ext_f32_cephes|0|1|generic|flash_attn_ext_f32|57|ggml_flash_attn_ext_f32_cephes|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES|1"
     "flash_attn_ext_f32_chains2|0|1|generic|flash_attn_ext_f32|59|ggml_flash_attn_ext_f32_chains2|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2|1"
+    "flash_attn_ext_f32_chains2_accx2|0|0|-||-1||||1"
     "flash_attn_ext_f32_maskscalar|0|0|-||-1||||1"
     "flash_attn_ext_f32_maskscalar_base|0|0|-||-1||||1"
     "flash_attn_ext_f32_x2dot|0|0|-||-1||||1"

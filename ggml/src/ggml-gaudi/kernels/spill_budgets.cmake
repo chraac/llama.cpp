@@ -100,4 +100,10 @@ set(SPILL_BUDGETS
     "gemv_q8_0_lanes_splitk4     19     0   60"
     "gemv_q8_0_lanes_splitk4_tok1 18    0   56"
     "gemv_q8_0_lanes_splitk4_tok2 28    0   64"
+    # h256: the FA head_dim 256 accumulator PAIR (chains2_accx2). Measured
+    # 2026-11-14 with tpc-clang 2.7.33 at the target's exact -D set: 36 VRF,
+    # 0 VLM, 0 spill SLM -- the same register picture as the chains2 control
+    # (36 VRF / 0 / 0). The row pins the measured value so a regression in the
+    # new two-float128 accumulator cannot slide under the default 40.
+    "flash_attn_ext_f32_chains2_accx2 36  0  0"
 )

@@ -138,6 +138,75 @@
 #define FA_CHAIN2 0
 #endif
 
+// h256: the head_dim 256 V accumulator as one x2 pair per 128-lane V load.
+//
+// The shipped 256 body keeps four 64-lane accumulators and pays 4 VPU ops per
+// row on them (4 mul + 4 mac over two 128-lane V chunks, i.e. 8 ops). The pairs
+// are the two halves of the same lane mapping, so they can be one float128
+// each: acc01 = {rows 0..63, rows 64..127}, acc23 = {rows 128..191, 192..255}.
+// Two v_f32_mul_x2_b + two v_f32_mac_x2_b is 4 VPU ops per row -- half.
+//
+// The arithmetic is the SHIPPED per-lane order, not a reassociation: p*v is
+// formed before the MAC and the MAC is acc*alpha + (p*v), exactly
+// v_f32_mac_b(acc, alpha, v_f32_mul_b(p, v)). Only the 64-lane operands are
+// paired into a 128-lane register, so each lane sees the same mul then mac as
+// the control. (`pa = p*alpha` would be wrong: it drops the accumulator
+// rescale, giving (acc + p*v)*... instead of acc*alpha + p*v.)
+//
+// The pv temp is declared after the previous mac so only one 128-lane temp is
+// live at a time. Own ELF (-DFA_CEPHES=1 -DFA_CHAIN2=1 -DFA_ACCX2=1) so the
+// chains2 control stays the A/B by name.
+#ifndef FA_ACCX2
+#define FA_ACCX2 0
+#endif
+
+#if FA_ACCX2
+// The 256 body's accumulator, selected at compile time (see the block above).
+// The names stay in the body's block scope so the loop and the stores below
+// see them exactly where acc0..acc3 sit in the control.
+#define FA_ACC_DECL_256()                                                     \
+        float128 acc01;                                                       \
+        acc01.v1 = 0.0f;                                                      \
+        acc01.v2 = 0.0f;                                                      \
+        float128 acc23;                                                       \
+        acc23.v1 = 0.0f;                                                      \
+        acc23.v2 = 0.0f;
+#define FA_ACC_ROW_256(vv0, vv1)                                              \
+            const float128 pv0 = v_f32_mul_x2_b((vv0), p, p);                 \
+            acc01 = v_f32_mac_x2_b(acc01, alpha, alpha, pv0);                 \
+            const float128 pv1 = v_f32_mul_x2_b((vv1), p, p);                 \
+            acc23 = v_f32_mac_x2_b(acc23, alpha, alpha, pv1);
+#define FA_ACC_STORE_256(s_inv)                                               \
+        v_f32_st_tnsr((int5) {0,   t, h, 0, 0}, out,                          \
+                      v_f32_mul_b(acc01.v1, (s_inv)));                        \
+        v_f32_st_tnsr((int5) {64,  t, h, 0, 0}, out,                          \
+                      v_f32_mul_b(acc01.v2, (s_inv)));                        \
+        v_f32_st_tnsr((int5) {128, t, h, 0, 0}, out,                          \
+                      v_f32_mul_b(acc23.v1, (s_inv)));                        \
+        v_f32_st_tnsr((int5) {192, t, h, 0, 0}, out,                          \
+                      v_f32_mul_b(acc23.v2, (s_inv)));
+#else
+#define FA_ACC_DECL_256()                                                     \
+        float64 acc0 = 0.0f;                                                  \
+        float64 acc1 = 0.0f;                                                  \
+        float64 acc2 = 0.0f;                                                  \
+        float64 acc3 = 0.0f;
+#define FA_ACC_ROW_256(vv0, vv1)                                              \
+            acc0 = v_f32_mac_b(acc0, alpha, v_f32_mul_b(p, (vv0).v1));        \
+            acc1 = v_f32_mac_b(acc1, alpha, v_f32_mul_b(p, (vv0).v2));        \
+            acc2 = v_f32_mac_b(acc2, alpha, v_f32_mul_b(p, (vv1).v1));        \
+            acc3 = v_f32_mac_b(acc3, alpha, v_f32_mul_b(p, (vv1).v2));
+#define FA_ACC_STORE_256(s_inv)                                               \
+        v_f32_st_tnsr((int5) {0,   t, h, 0, 0}, out,                          \
+                      v_f32_mul_b(acc0, (s_inv)));                            \
+        v_f32_st_tnsr((int5) {64,  t, h, 0, 0}, out,                          \
+                      v_f32_mul_b(acc1, (s_inv)));                            \
+        v_f32_st_tnsr((int5) {128, t, h, 0, 0}, out,                          \
+                      v_f32_mul_b(acc2, (s_inv)));                            \
+        v_f32_st_tnsr((int5) {192, t, h, 0, 0}, out,                          \
+                      v_f32_mul_b(acc3, (s_inv)));
+#endif
+
 #if FA_CEPHES
 #define FA_ALPHA_P(s, M, Mn)                                                  \
             const float64 decay = v_exp_cephes_f32(                          \
@@ -271,10 +340,7 @@
         float64 M  = -1e30f;                                                  \
         float64 S  = 0.0f;                                                    \
         float64 mf = 0.0f;                                                    \
-        float64 acc0 = 0.0f;                                                  \
-        float64 acc1 = 0.0f;                                                  \
-        float64 acc2 = 0.0f;                                                  \
-        float64 acc3 = 0.0f;                                                  \
+        FA_ACC_DECL_256()                                                     \
                                                                               \
         for (int r = 0; r < NKV; ++r)                                         \
         {                                                                     \
@@ -311,10 +377,7 @@
             const float128 vv1 = convert_half128_to_float128(                 \
                 v_f16_ld_tnsr_b((int5) {128, hk, r, 0, 0}, v), SW_LINEAR);    \
                                                                               \
-            acc0 = v_f32_mac_b(acc0, alpha, v_f32_mul_b(p, vv0.v1));          \
-            acc1 = v_f32_mac_b(acc1, alpha, v_f32_mul_b(p, vv0.v2));          \
-            acc2 = v_f32_mac_b(acc2, alpha, v_f32_mul_b(p, vv1.v1));          \
-            acc3 = v_f32_mac_b(acc3, alpha, v_f32_mul_b(p, vv1.v2));          \
+            FA_ACC_ROW_256(vv0, vv1)                                          \
             S    = v_f32_mac_b(S, alpha, p);                                  \
             M    = Mn;                                                        \
         }                                                                     \
@@ -322,10 +385,7 @@
         const float64 s_inv =                                                 \
             v_f32_sel_grt_f32_b(S, 0.0f, v_reciprocal_f32(S), 0.0f);          \
                                                                               \
-        v_f32_st_tnsr((int5) {0,   t, h, 0, 0}, out, v_f32_mul_b(acc0, s_inv)); \
-        v_f32_st_tnsr((int5) {64,  t, h, 0, 0}, out, v_f32_mul_b(acc1, s_inv)); \
-        v_f32_st_tnsr((int5) {128, t, h, 0, 0}, out, v_f32_mul_b(acc2, s_inv)); \
-        v_f32_st_tnsr((int5) {192, t, h, 0, 0}, out, v_f32_mul_b(acc3, s_inv)); \
+        FA_ACC_STORE_256(s_inv)                                               \
     }
 
 // ---- the tile body (D8/K29) ---------------------------------------------

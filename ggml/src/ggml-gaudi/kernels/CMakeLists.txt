@@ -351,6 +351,50 @@ if (TPC_CLANG)
     endif()
 endif()
 
+# h256: the chains2 base with the head_dim 256 V accumulator as one x2 pair per
+# 128-lane V load (-DFA_CEPHES=1 -DFA_CHAIN2=1 -DFA_ACCX2=1). Two float128
+# accumulators (acc01/acc23) replace acc0..acc3: two v_f32_mul_x2_b + two
+# v_f32_mac_x2_b per row against the control's four mul + four mac, with the
+# shipped p*v-before-MAC per-lane order preserved. Own ELF so the deployed
+# chains2 body stays the A/B control by name.
+if (TPC_CLANG)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.o
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DFA_CEPHES=1 -DFA_CHAIN2=1 -DFA_ACCX2=1
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/flash_attn_ext_f32_gaudi2.c
+                -o ./flash_attn_ext_f32_chains2_accx2_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/flash_attn_ext_f32_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    set(fa_chains2_accx2_asm "")
+    if (TPC_OBJDUMP)
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.tpcasm
+            COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                    --mcpu=gaudi2 ./flash_attn_ext_f32_chains2_accx2_gaudi2.o
+                    > ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.tpcasm
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.o
+            VERBATIM)
+        set(fa_chains2_accx2_asm ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.tpcasm)
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.vlm-ok
+            COMMAND ${CMAKE_COMMAND}
+                    -DASM=${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.tpcasm
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+            COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.vlm-ok
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.tpcasm
+                    ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
+            VERBATIM)
+        add_custom_target(flash_attn_chains2_accx2-no-vlm
+            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.vlm-ok)
+    endif()
+    add_custom_target(flash_attn_ext_f32_chains2_accx2-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_chains2_accx2_gaudi2.o
+                ${fa_chains2_accx2_asm})
+    if (TPC_OBJDUMP)
+        add_dependencies(flash_attn_ext_f32_chains2_accx2-elf flash_attn_chains2_accx2-no-vlm)
+    endif()
+endif()
+
 # h35 item 0: the one-projection D4-Q4_0 bisector. It is the zp body compiled
 # as its own ELF, so the only way its schedule can differ is the compiler's;
 # a wide-vector spill here would make the diagnostic lie about the kernel it is
