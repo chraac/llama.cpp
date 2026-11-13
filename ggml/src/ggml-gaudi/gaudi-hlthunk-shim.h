@@ -168,11 +168,18 @@ struct hlthunk_cs_out {
 #define GAUDI_HL_DEBUG_OP_SET_MODE          7
 #define GAUDI_HL_DEBUG_OP_SCHED_SUBMIT_BUF  1031
 // cfg-space dword read (habanalabs_accel.h @ 1.24.1-482: HL_DEBUG_OP_READBLOCK
-// = 1032). The driver routes it to hl_read_memory_block, which reads a cfg
-// address through hl_access_cfg_region and *skips* any register whose
-// GLBL_PRIV bit is clear, returning 0x12345 in its place — so a host read of a
-// QMAN register can never wedge the device, and 0x12345 means "privileged",
-// not "zero". Requires debug mode (SET_MODE enable=1) first.
+// = 1032). The driver routes it to hl_read_memory_block. The GLBL_PRIV skip
+// that returns 0x12345 for a privileged register (common/device.c:2821-2823)
+// cannot fire on silicon: hl_read_memory_block calls check_access_privileges
+// (common/device.c:2731) only while `support_glbl_priv_fetch` is set, and only
+// the simulators set that flag (gaudi2/gaudi2_simulator.c:1050,
+// gaudi3/gaudi3_simulator.c:940). On the card the read takes the else arm:
+// hl_access_cfg_region (common/device.c:2833) does a bare
+// RREG32(addr - cfg_region->region_base) (common/device.c:400), so a
+// privileged register reads its real value — never 0x12345. h233's M6 DCCM
+// sweep is the evidence: 68/68 cfg reads rc=0 with every dword 0x00000000 and
+// no 0x12345 (run_logs/gaudi/device/._gaudi-bringup_m6_dccm.138a676e2.log).
+// Requires debug mode (SET_MODE enable=1) first.
 #define GAUDI_HL_DEBUG_OP_READBLOCK        1032
 
 // struct hl_debug_params_read_block (habanalabs_accel.h @ 1.24.1-482)

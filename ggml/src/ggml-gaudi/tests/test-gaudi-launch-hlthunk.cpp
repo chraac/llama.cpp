@@ -27,6 +27,11 @@
 
 #include "../gaudi-launch.h"
 
+// h237: gaudi_build() is a header template over real ggml_tensor operands;
+// the descriptor fold (type/ne -> gaudi_tensor_view) is the only thing this
+// file needs from ggml, and the target already links it.
+#include "ggml.h"
+
 #include "../gaudi-hlthunk-shim.h"
 #include "../gaudi-qids.h"
 #include "../gaudi-scal-sync.h"  // S26 item 0: the fence-value predicates
@@ -147,6 +152,106 @@ class HlthunkLauncherTest : public ::testing::Test {
 };
 
 stub_journal_api HlthunkLauncherTest::journal = {};
+
+// h237: the h234 sync(...) tag is a *fold* input, not an operand. It must set
+// gaudi_launch_desc::sync and leave n_inputs/n_outputs/parts_hint/tensors
+// untouched. This launcher has no device (device_fd() == -1), so gaudi_build()
+// takes the raw-address path and never reaches the shim; launch()/synchronize()
+// are inert because the descriptor alone is what the test asserts.
+class inert_launcher : public launcher {
+  public:
+    int launch(const gaudi_launch_desc &) override { return 0; }
+    int synchronize() override { return 0; }
+    int device_fd() const override { return -1; }
+};
+
+// gaudi_build()'s own compile-time guard (gaudi-launch.h) is
+//   static_assert(((desc_is_sync<Ts>::value ? 1 : 0) + ... + 0) <= 1,
+//                 "gaudi_build: at most one sync tag");
+// A failing static_assert cannot be exercised from a passing test, so pin the
+// fold it is written against instead. If sync ever started consuming a tensor
+// slot (desc_is_in/out), or stopped being counted as sync, this stops compiling.
+template <typename... Ts>
+constexpr uint32_t sync_tags_in_pack = ((desc_is_sync<Ts>::value ? 1u : 0u) + ... + 0u);
+// The header's predicate, spelled the same way:
+template <typename... Ts>
+constexpr bool at_most_one_sync_tag = sync_tags_in_pack<Ts...> <= 1;
+static_assert(at_most_one_sync_tag<sync_operand>, "one sync tag is legal");
+static_assert(!at_most_one_sync_tag<sync_operand, sync_operand>,
+              "a two-sync-tag pack must fail gaudi_build's <= 1 guard");
+static_assert(sync_tags_in_pack<in_operand<trim_src>, hint_operand, sync_operand> == 1,
+              "in()/hint() must not be counted as sync tags");
+
+TEST(GaudiLaunchBuild, SyncTagFoldsWithoutChangingTheOperandPack) {
+    inert_launcher l;
+
+    // Two host tensors. With fd == -1 gaudi_tensor_addr() returns tensor->data
+    // verbatim, so no ggml context, allocator or device is needed.
+    float       in_data[8]  = {};
+    float       out_data[4] = {};
+    ggml_tensor t = {};
+    t.type        = GGML_TYPE_F32;
+    t.ne[0] = 8;
+    t.ne[1] = t.ne[2] = t.ne[3] = 1;
+    t.data  = in_data;
+    ggml_tensor t2 = {};
+    t2.type        = GGML_TYPE_F32;
+    t2.ne[0] = 4;
+    t2.ne[1] = t2.ne[2] = t2.ne[3] = 1;
+    t2.data  = out_data;
+
+    const launch_space space = { { 64, 0, 0, 0, 0 } };
+
+    const gaudi_launch_desc desc_a = gaudi_build(l, "k", space, in(&t), out(&t2), hint(3));
+
+    gaudi_sync_cfg cfg = {};
+    cfg.mode           = 1;
+    cfg.n_records      = 2;
+    cfg.patch_carry    = 1;
+    cfg.rec[0]         = { 0xA0000000ull, 64, 4 };
+    cfg.rec[1]         = { 0xA0001000ull, 128, 2 };
+    const gaudi_launch_desc desc_b =
+        gaudi_build(l, "k", space, in(&t), out(&t2), hint(3), sync(cfg));
+
+    // The operand pack is identical: the tag consumes no slot and changes no
+    // count. Pin the values as well, so a pair of all-zero descriptors cannot
+    // make the comparison vacuous.
+    EXPECT_EQ(desc_a.n_inputs, 1u);
+    EXPECT_EQ(desc_a.n_outputs, 1u);
+    EXPECT_EQ(desc_a.parts_hint, 3u);
+    EXPECT_EQ(desc_b.n_inputs, 1u);
+    EXPECT_EQ(desc_b.n_outputs, 1u);
+    EXPECT_EQ(desc_b.parts_hint, 3u);
+    EXPECT_EQ(desc_a.n_inputs, desc_b.n_inputs);
+    EXPECT_EQ(desc_a.n_outputs, desc_b.n_outputs);
+    EXPECT_EQ(desc_a.parts_hint, desc_b.parts_hint);
+    for (int i = 0; i < GAUDI_MAX_TENSORS; i++) {
+        ASSERT_EQ(0, memcmp(&desc_a.tensors[i], &desc_b.tensors[i], sizeof(gaudi_tensor_view)))
+            << "sync() changed tensor slot " << i;
+    }
+    EXPECT_EQ(desc_a.tensors[0].device_addr, (uint64_t) in_data);
+    EXPECT_EQ(desc_a.tensors[0].element_size, 4u);
+    EXPECT_EQ(desc_a.tensors[0].dims[0], 8u);
+    EXPECT_EQ(desc_a.tensors[1].device_addr, (uint64_t) out_data);
+    EXPECT_EQ(desc_a.tensors[1].dims[0], 4u);
+    EXPECT_EQ(desc_a.tensors[2].device_addr, 0u) << "hint() must not consume a slot";
+
+    // Only the sync record moves: desc_a keeps the launcher's own policy
+    // (all-zero = mode 0), desc_b carries every field the caller set.
+    EXPECT_EQ(desc_a.sync.mode, 0u) << "all-zero sync means the launcher's records";
+    EXPECT_EQ(desc_a.sync.n_records, 0u);
+    EXPECT_EQ(desc_a.sync.patch_carry, 0u);
+    EXPECT_EQ(desc_a.sync.rec[0].va, 0u);
+
+    EXPECT_EQ(desc_b.sync.mode, cfg.mode);
+    EXPECT_EQ(desc_b.sync.n_records, cfg.n_records);
+    EXPECT_EQ(desc_b.sync.patch_carry, cfg.patch_carry);
+    for (int i = 0; i < 3; i++) {
+        EXPECT_EQ(desc_b.sync.rec[i].va, cfg.rec[i].va) << "rec[" << i << "].va";
+        EXPECT_EQ(desc_b.sync.rec[i].elems, cfg.rec[i].elems) << "rec[" << i << "].elems";
+        EXPECT_EQ(desc_b.sync.rec[i].es, cfg.rec[i].es) << "rec[" << i << "].es";
+    }
+}
 
 // The kernel .text upload is the one LIN_DMA a launch path is not allowed to
 // confuse with the CB staging copy; identify it by the ELF's text size so the
