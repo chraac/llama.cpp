@@ -47,6 +47,28 @@ bool gaudi_mock_env_compute() {
     return v != nullptr && v[0] == '1';
 }
 
+// h224 2b: the logical descriptor dump (dump-only). test-backend-ops never
+// calls debug_dump(), so launch() emits this when GGML_GAUDI_DUMP_DESC is set.
+static void gaudi_mock_dump_desc(const gaudi_launch_desc & d) {
+    GGML_LOG_INFO("[gaudi-desc] mock hdr kernel=%s is=(%u,%u,%u,%u,%u) "
+                  "n_in=%u n_out=%u parts=%u\n",
+                  d.kernel_name,
+                  d.index_space[0], d.index_space[1], d.index_space[2],
+                  d.index_space[3], d.index_space[4],
+                  d.n_inputs, d.n_outputs, d.parts_hint);
+    const uint32_t nt = d.n_inputs + d.n_outputs;
+    for (uint32_t i = 0; i < GAUDI_MAX_TENSORS; i++) {
+        const gaudi_tensor_view & v = d.tensors[i];
+        GGML_LOG_INFO("[gaudi-desc] mock t%02u state=%s addr=0x%016llx es=%u "
+                      "dims=(%u,%u,%u,%u,%u) strides=(%u,%u,%u,%u,%u) pad=%u\n",
+                      i, i < nt ? "used" : "unused",
+                      (unsigned long long) v.device_addr, v.element_size,
+                      v.dims[0], v.dims[1], v.dims[2], v.dims[3], v.dims[4],
+                      v.strides[0], v.strides[1], v.strides[2], v.strides[3], v.strides[4],
+                      v.padding_value);
+    }
+}
+
 class mock_launcher : public launcher {
     std::vector<gaudi_launch_desc> records_;
     bool                           compute_ = false;
@@ -1295,6 +1317,10 @@ class mock_launcher : public launcher {
     int launch(const gaudi_launch_desc & d) override {
         records_.push_back(d);
 
+        if (const char * dump = getenv("GGML_GAUDI_DUMP_DESC"); dump != nullptr && dump[0] != '\0') {
+            gaudi_mock_dump_desc(d);
+        }
+
         if (!compute_) {
             return 0;
         }
@@ -1473,6 +1499,7 @@ class mock_launcher : public launcher {
             GGML_LOG_INFO("gaudi-mock:   %s index_space={%u,%u,%u,%u,%u} in=%u out=%u\n", r.kernel_name,
                           r.index_space[0], r.index_space[1], r.index_space[2], r.index_space[3], r.index_space[4],
                           r.n_inputs, r.n_outputs);
+            gaudi_mock_dump_desc(r);
         }
     }
 };

@@ -532,6 +532,8 @@ class hlthunk_launcher final : public launcher {
         // the reference conventions so field-level diffs are possible in logs.
         // Empty-string check: compose forwards unset knobs as "" (§16 gotcha).
         if (const char * dump = getenv("GGML_GAUDI_DUMP_DESC"); dump != nullptr && dump[0] != '\0') {
+            GGML_LOG_INFO("[gaudi-desc] hdr kernel=%s n_in=%u n_out=%u parts=%u\n",
+                          d.kernel_name, d.n_inputs, d.n_outputs, d.parts_hint);
             GGML_LOG_INFO("%s", tpc::desc_dump(desc, n_tensors, d.kernel_name).c_str());
         }
 
