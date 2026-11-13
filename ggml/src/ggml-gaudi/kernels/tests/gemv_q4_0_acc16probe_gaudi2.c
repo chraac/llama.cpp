@@ -217,6 +217,15 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 // WEIGHT REPACK carries the map and the two j-half
                 // accumulators add lane-wise. The float256 quarters are rows
                 // 0-63 / 64-127 / 128-191 / 192-255: merge as the identity.
+                //
+                // h223 CORRECTION (2026-11-13): this 2-way map did NOT
+                // reproduce on the 512-row blk128 body. An emulator fit against
+                // two card runs places logical row r at operand positions
+                // 4r, 4r+1 (stride 4; a 256-position chunk covers 64 rows), the
+                // int32 x2 family, and the 2-way form failed the spot-check
+                // 7/8. This body's own repack is built for the 2-way map, so it
+                // is evidence only for that plane. Before reusing this comment
+                // for a new geometry, re-derive the map on the fixture.
                 const float256 b0 = convert_short256_to_float256(ia0, SW_LINEAR);
                 const float256 b1 = convert_short256_to_float256(ia1, SW_LINEAR);
                 const float256 bs = { v_f32_add_b(b0.v1, b1.v1), v_f32_add_b(b0.v2, b1.v2),
