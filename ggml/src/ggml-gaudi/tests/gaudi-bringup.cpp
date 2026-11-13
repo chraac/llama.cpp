@@ -4016,6 +4016,112 @@ int rung_so_read() {
     return rc;
 }
 
+// ── h247: the probe body registry ─────────────────────────────────────────
+// probe_bodies.def is the single source of truth for body alias -> kernel
+// name -> fixture -> attributes. The dispatch below reads this table instead
+// of hand-written alias branches, and
+// docker-gaudi/tools/probe_registry_check.py parses the same file. Add a body
+// by adding a row there, not by extending an if-chain.
+enum probe_fixture {
+    PF_GEMV_PROBE = 0,  // rung_gemv_probe: ELF basename == alias
+    PF_GEMV,            // rung_gemv_perf + spmu_gemv_fixture_open
+    PF_SPMU_Q4X,
+    PF_Q4X_VARIANT,     // kernel-name variants: the plane attributes only
+    PF_SPMU_Q6K,
+    PF_Q8_PERF,
+    PF_SPMU_Q8,
+    PF_SPMU_MX,
+    PF_FA_KV,
+    PF_SPMU_FA,
+    PF_GDN,
+    PF_STREAM,
+};
+enum probe_flag {
+    PB_STREAM       = 1u << 0,
+    PB_LANES        = 1u << 1,
+    PB_WIDE         = 1u << 2,
+    PB_HALFW        = 1u << 3,
+    PB_F16          = 1u << 4,
+    PB_ACC16        = 1u << 5,
+    PB_BLK128       = 1u << 6,
+    PB_SPLIT1       = 1u << 7,
+    PB_NAMED_KERNEL = 1u << 8,
+};
+enum probe_ref { PR_NONE = 0, PR_KROW, PR_ROW, PR_KDIM, PR_WSEL, PR_LDDUMP, PR_FLAT };
+struct probe_body_row {
+    const char * alias;
+    const char * kernel;
+    int          fixture;
+    unsigned     flags;
+    int          ref;
+    int          kind;
+    unsigned     rows;
+};
+struct probe_knob_row {
+    const char * name;
+    unsigned     flags;
+};
+#define PROBE_BODY(a, k, f, fl, r, ki, rw) { #a, k, f, fl, r, ki, rw },
+#define PROBE_KNOB(n, fl)
+static const probe_body_row k_probe_bodies[] = {
+#include "probe_bodies.def"
+};
+#undef PROBE_BODY
+#undef PROBE_KNOB
+#define PROBE_BODY(a, k, f, fl, r, ki, rw)
+#define PROBE_KNOB(n, fl) { #n, fl },
+static const probe_knob_row k_probe_knobs[] = {
+#include "probe_bodies.def"
+};
+#undef PROBE_BODY
+#undef PROBE_KNOB
+
+static const probe_body_row * probe_body_by_alias(int fixture, const char * alias) {
+    for (const auto & r : k_probe_bodies) {
+        if (r.fixture == fixture && strcmp(r.alias, alias) == 0) {
+            return &r;
+        }
+    }
+    return nullptr;
+}
+
+static const probe_body_row * probe_body_by_kernel(const char * kernel) {
+    for (const auto & r : k_probe_bodies) {
+        if (strcmp(r.kernel, kernel) == 0) {
+            return &r;
+        }
+    }
+    return nullptr;
+}
+
+// named default of a fixture (the "lanes" row, else the "f32" row)
+static const char * probe_body_default(int fixture) {
+    const probe_body_row * r = probe_body_by_alias(fixture, "lanes");
+    if (r == nullptr) {
+        r = probe_body_by_alias(fixture, "f32");
+    }
+    return r != nullptr ? r->kernel : nullptr;
+}
+
+// the default kernel of a q4_K family (kind 0 = q4_0 lanes, 1 = q4_K, 2 = q5_K)
+static const char * probe_q4x_default_kernel(int kind) {
+    for (const auto & r : k_probe_bodies) {
+        if (r.fixture == PF_SPMU_Q4X && r.kind == kind && (r.flags & PB_NAMED_KERNEL) == 0) {
+            return r.kernel;
+        }
+    }
+    return nullptr;
+}
+
+static bool probe_knob_has_flag(const char * name, unsigned flag) {
+    for (const auto & k : k_probe_knobs) {
+        if (strcmp(k.name, name) == 0) {
+            return (k.flags & flag) != 0;
+        }
+    }
+    return false;
+}
+
 int rung_gemv_probe() {
     const uint32_t k = gemv_env_u32("GAUDI_GEMV_K", 256);
     const uint32_t n = gemv_env_u32("GAUDI_GEMV_N", 16);
@@ -4028,22 +4134,24 @@ int rung_gemv_probe() {
         return 1;
     }
     // expected value per row for each probe kernel (all integer-exact in f32:
-    // gemv_row/gemv_kdim store ints; gemv_f32 sums k ones * row)
-    float (*want)(uint32_t, uint32_t) = [](uint32_t kk, uint32_t row) { return (float) (kk * row); };
-    if (strcmp(kernel, "gemv_row") == 0) {
-        want = [](uint32_t, uint32_t row) { return (float) row; };
-    } else if (strcmp(kernel, "gemv_kdim") == 0) {
-        want = [](uint32_t kk, uint32_t) { return (float) kk; };
-    } else if (strcmp(kernel, "gemv_wsel") == 0) {
-        // single 64-lane load at {0,row}: w[k,row]=row for all k => 64*row
-        want = [](uint32_t, uint32_t row) { return (float) (64 * row); };
-    } else if (strcmp(kernel, "gemv_lddump") == 0) {
-        // lane dump: checked element-wise against the staged weight below
-    } else if (strcmp(kernel, "gemv_flat") == 0) {
-        // flat weight view: same reference math as gemv_f32
-    } else if (strcmp(kernel, "gemv_f32") != 0) {
+    // gemv_row/gemv_kdim store ints; gemv_f32 sums k ones * row). The accepted
+    // aliases and their reference are the registry's PF_GEMV_PROBE rows.
+    const probe_body_row * body = probe_body_by_alias(PF_GEMV_PROBE, kernel);
+    if (body == nullptr) {
         printf("[GEMV FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", kernel);
         return 1;
+    }
+    float (*want)(uint32_t, uint32_t) = [](uint32_t kk, uint32_t row) { return (float) (kk * row); };
+    switch (body->ref) {
+        case PR_ROW:    want = [](uint32_t, uint32_t row) { return (float) row; }; break;
+        case PR_KDIM:   want = [](uint32_t kk, uint32_t) { return (float) kk; }; break;
+        case PR_WSEL:
+            // single 64-lane load at {0,row}: w[k,row]=row for all k => 64*row
+            want = [](uint32_t, uint32_t row) { return (float) (64 * row); };
+            break;
+        case PR_LDDUMP: break;  // lane dump: checked element-wise against the staged weight below
+        case PR_FLAT:   break;  // flat weight view: same reference math as gemv_f32
+        default:        break;  // PR_KROW
     }
 
     // kernel ELF: GAUDI_TPC_TEXT wins, then the build tree, then ./kernels/
@@ -4110,7 +4218,7 @@ int rung_gemv_probe() {
     // HCK test core's known-good launch uses (a tile-addressing difference
     // between the two is the last open variable, §27).
     uint64_t              k_va = 0, x_va = 0, w_va = 0, o_va = 0;
-    const bool     lddump  = strcmp(kernel, "gemv_lddump") == 0;
+    const bool     lddump  = body->ref == PR_LDDUMP;
     const uint64_t o_elems = lddump ? (uint64_t) n * 64 : n;
     const uint64_t        sizes[4] = { tpc.tpc_binary_size, (uint64_t) k * 4,
                                 (uint64_t) k * n * 4, o_elems * 4 };
@@ -4175,7 +4283,7 @@ int rung_gemv_probe() {
         for (int i = rank; i < 5; i++) {
             w_dims[i] = 0;
         }
-        if (strcmp(kernel, "gemv_flat") == 0) {
+        if (body->ref == PR_FLAT) {
             d.tensors[1] = tpc::make_tensor_1d(w_va, (uint64_t) k * n, 4);
         } else {
             d.tensors[1] = tpc::make_tensor(w_va, w_dims, 4);
@@ -6395,7 +6503,7 @@ int rung_fattn_kv() {
     // h109 record's shipped-vs-cephes rows were taken without this, so a
     // recipe that names GGML_GAUDI_FA_KERNEL on this rung used to be an A/A.
     const char * fa_name = getenv("GGML_GAUDI_FA_KERNEL");
-    d.kernel_name    = fa_name != nullptr && fa_name[0] != '\0' ? fa_name : "ggml_flash_attn_ext_f32";
+    d.kernel_name    = fa_name != nullptr && fa_name[0] != '\0' ? fa_name : probe_body_default(PF_FA_KV);
     d.index_space[0] = nq * nt;   // flat (head, token) items, D8
     d.index_space[1] = nt;
     d.tensors[0]     = { q_va, { dk, nt, nq, 0, 0 }, 4, { 1, dk, (uint32_t) (dk * nt), 0, 0 } };
@@ -6543,7 +6651,7 @@ int rung_gdn() {
     // blocks since h173; the h41-era fixture hard-coded hv*8, which was the
     // 8-block body's geometry and now over-runs the head dim.
     const char * const kn_env = getenv("GAUDI_GDN_KERNEL");
-    const char * const kn     = (kn_env != nullptr && kn_env[0] != '\0') ? kn_env : "ggml_gated_delta_net_f32";
+    const char * const kn     = (kn_env != nullptr && kn_env[0] != '\0') ? kn_env : probe_body_default(PF_GDN);
     const uint32_t row_blocks = gemv_env_u32("GAUDI_GDN_ROW_BLOCKS", 2);
     if ((sv != 64 && sv != 128) || hv == 0 || hq == 0 || hk == 0 || hv % hq != 0 || hv % hk != 0 ||
         nt == 0 || nt > 4096 || steps == 0 || steps > 64 || row_blocks == 0 || sv % row_blocks != 0) {
@@ -7168,28 +7276,23 @@ int rung_gemv_perf() {
             kernel = rk;
         }
     }
-    const bool stream = strcmp(kernel, "gemv_stream") == 0;
-    const bool lanes  = strcmp(kernel, "gemv_lanes") == 0;  // K5: output in lanes
+    const probe_body_row * body = probe_body_by_alias(PF_GEMV, kernel);
+    if (body == nullptr) {
+        printf("[GEMV PERF FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", kernel);
+        return 1;
+    }
+    const bool stream = (body->flags & PB_STREAM) != 0;
+    const bool lanes  = (body->flags & PB_LANES) != 0;  // K5: output in lanes
     // K3/K15: 16-bit weights AND a 16-bit activation, so the dot runs on
     // v_bf16_mac_acc32_b / v_f16_mac_acc32_b (128 MACs, f32 accumulate) with
     // no upconvert. Per 128 k that is 2 loads + 1 MAC against the upconvert
     // kernels' 3 loads + 1 convert + 2 f32 MACs. halfw is the current
     // upconvert kernel (f32 activation, 16-bit weights) -- the A/B baseline in
     // the same rung and at the same shape.
-    const bool wide  = strcmp(kernel, "gemv_bf16a") == 0 || strcmp(kernel, "gemv_f16a") == 0;
-    const bool halfw = strcmp(kernel, "gemv_bf16") == 0 || strcmp(kernel, "gemv_f16") == 0;
-    const bool f16k  = strcmp(kernel, "gemv_f16") == 0 || strcmp(kernel, "gemv_f16a") == 0;
-    uint32_t   rows   = 1;
-    if (strncmp(kernel, "gemv_f32_r", 10) == 0) {
-        rows = (uint32_t) strtoul(kernel + 10, nullptr, 10);
-        if (rows != 2 && rows != 4 && rows != 8 && rows != 16) {
-            printf("[GEMV PERF FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", kernel);
-            return 1;
-        }
-    } else if (!stream && !lanes && !wide && !halfw && strcmp(kernel, "gemv_f32") != 0) {
-        printf("[GEMV PERF FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", kernel);
-        return 1;
-    }
+    const bool wide  = (body->flags & PB_WIDE) != 0;
+    const bool halfw = (body->flags & PB_HALFW) != 0;
+    const bool f16k  = (body->flags & PB_F16) != 0;
+    uint32_t   rows   = body->rows != 0 ? body->rows : 1;
     if (k == 0 || n == 0 || k % 64 != 0 || k > (1u << 22) || n > (1u << 22) || runs == 0) {
         printf("[GEMV PERF FAIL] bad GAUDI_GEMV_K %u / GAUDI_GEMV_N %u / RUNS %u"
                " (K must be a multiple of 64)\n", k, n, runs);
@@ -7634,8 +7737,8 @@ int rung_stream_probe() {
     }
 
     gaudi_launch_desc d = {};
-    const std::string kname = triad ? "ggml_stream_triad"
-                                    : (stride_arm ? "ggml_stream_stride" : "ggml_stream_load");
+    const char * const   stream_alias = triad ? "triad" : (stride_arm ? "stride" : "load");
+    const std::string kname = probe_body_by_alias(PF_STREAM, stream_alias)->kernel;
     d.kernel_name    = kname.c_str();
     d.index_space[0] = n;  // one work item per row
     d.tensors[0]     = { a_va, { k, n, 0, 0, 0 }, 4, {} };
@@ -8201,22 +8304,17 @@ static bool spmu_gemv_fixture_open(spmu_gemv_fixture & f, const char * tag) {
             kernel = rk;
         }
     }
-    const bool stream = strcmp(kernel, "gemv_stream") == 0;
-    const bool lanes  = strcmp(kernel, "gemv_lanes") == 0;
-    const bool wide   = strcmp(kernel, "gemv_bf16a") == 0 || strcmp(kernel, "gemv_f16a") == 0;
-    const bool halfw  = strcmp(kernel, "gemv_bf16") == 0 || strcmp(kernel, "gemv_f16") == 0;
-    const bool f16k   = strcmp(kernel, "gemv_f16") == 0 || strcmp(kernel, "gemv_f16a") == 0;
-    uint32_t   rows   = 1;
-    if (strncmp(kernel, "gemv_f32_r", 10) == 0) {
-        rows = (uint32_t) strtoul(kernel + 10, nullptr, 10);
-        if (rows != 2 && rows != 4 && rows != 8 && rows != 16) {
-            printf("[%s FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", tag, kernel);
-            return false;
-        }
-    } else if (!stream && !lanes && !wide && !halfw && strcmp(kernel, "gemv_f32") != 0) {
+    const probe_body_row * body = probe_body_by_alias(PF_GEMV, kernel);
+    if (body == nullptr) {
         printf("[%s FAIL] unknown GAUDI_GEMV_KERNEL '%s'\n", tag, kernel);
         return false;
     }
+    const bool stream = (body->flags & PB_STREAM) != 0;
+    const bool lanes  = (body->flags & PB_LANES) != 0;
+    const bool wide   = (body->flags & PB_WIDE) != 0;
+    const bool halfw  = (body->flags & PB_HALFW) != 0;
+    const bool f16k   = (body->flags & PB_F16) != 0;
+    uint32_t   rows   = body->rows != 0 ? body->rows : 1;
     if (k == 0 || n == 0 || k % 64 != 0 || k > (1u << 22) || n > (1u << 22)) {
         printf("[%s FAIL] bad GAUDI_GEMV_K %u / GAUDI_GEMV_N %u (K must be a multiple of 64)\n",
                tag, k, n);
@@ -8551,19 +8649,23 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
     // bit-identical in arithmetic. Only legal on the split-1 path.
     const char * q8name = getenv("GAUDI_SPMU_Q8_KERNEL");
     if (q8name != nullptr && q8name[0] != '\0') {
-        if (shipped_splitk || f.splitk != 0) {
+        // PB_SPLIT1 is the registry's statement that this knob selects split-1
+        // bodies. The guard reads the attribute, so the classification is the
+        // table's, not a second hand-written rule.
+        if ((shipped_splitk || f.splitk != 0) &&
+            probe_knob_has_flag("GAUDI_SPMU_Q8_KERNEL", PB_SPLIT1)) {
             printf("[%s FAIL] GAUDI_SPMU_Q8_KERNEL is a split-1-only knob (shipped_splitk=%d splitk=%u)\n",
                    tag, (int) shipped_splitk, f.splitk);
             return false;
         }
         f.kname = q8name;
     } else if (shipped_splitk) {
-        f.kname = "ggml_gemv_q8_0_lanes_splitk4";
+        f.kname = probe_body_by_alias(PF_SPMU_Q8, "splitk4")->kernel;
     } else if (f.splitk != 0) {
         snprintf(kb, sizeof(kb), "ggml_gemv_q8_0_splitk%u", f.splitk);
         f.kname = kb;
     } else {
-        f.kname = "ggml_gemv_q8_0_lanes";
+        f.kname = probe_body_default(PF_SPMU_Q8);
     }
     f.d = {};
     f.d.kernel_name    = f.kname.c_str();
@@ -8806,13 +8908,14 @@ static bool spmu_q6k_fixture_open(spmu_q6k_fixture & f, const char * tag) {
         return false;
     }
     const char * body = getenv("GAUDI_SPMU_Q6K_BODY");
-    const bool   hoist = body != nullptr && strcmp(body, "hoist") == 0;
-    if (body != nullptr && body[0] != '\0' && !hoist && strcmp(body, "lanes") != 0) {
+    const char * body_alias = (body != nullptr && body[0] != '\0') ? body : "lanes";
+    const probe_body_row * brow = probe_body_by_alias(PF_SPMU_Q6K, body_alias);
+    if (brow == nullptr) {
         printf("[%s FAIL] unknown GAUDI_SPMU_Q6K_BODY '%s' (lanes | hoist)\n", tag, body);
         spmu_q6k_fixture_close(f);
         return false;
     }
-    f.kname = hoist ? "ggml_gemv_q6_k_lanes_hoist" : "ggml_gemv_q6_k_lanes";
+    f.kname = brow->kernel;
 
     f.d = {};
     f.d.kernel_name    = f.kname.c_str();
@@ -8924,27 +9027,28 @@ static void spmu_q4x_fixture_close(spmu_q4x_fixture & f) {
 
 static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
     const char *   body = getenv("GAUDI_SPMU_Q4X_BODY");
-    if (body == nullptr || body[0] == '\0' || strcmp(body, "q4_0") == 0) {
-        f.kind = 0;
-    } else if (strcmp(body, "q4_k") == 0) {
-        f.kind = 1;
-    } else if (strcmp(body, "q5_k") == 0) {
-        f.kind = 2;
-    } else if (strcmp(body, "q4_0_zp") == 0) {
-        f.kind = 0;
-        f.kname_override = "ggml_gemv_q4_0_zp";  // the SHIPPED decode default; bare q4_0 is the legacy sub-form control
-        // fall through with kind 0: same planes, same descriptor, same reference
-        // (the zp is the MAC's -8 immediate; the arithmetic is identical)
-    } else {
+    const char *   body_alias = (body != nullptr && body[0] != '\0') ? body : "q4_0";
+    const probe_body_row * brow = probe_body_by_alias(PF_SPMU_Q4X, body_alias);
+    if (brow == nullptr) {
         printf("[%s FAIL] unknown GAUDI_SPMU_Q4X_BODY '%s' (q4_0 | q4_0_zp | q4_k | q5_k)\n", tag, body);
         return false;
     }
+    f.kind = brow->kind;
+    if ((brow->flags & PB_NAMED_KERNEL) != 0) {
+        // q4_0_zp pins its own kernel name: the SHIPPED decode default; bare
+        // q4_0 is the legacy sub-form control. Same planes, same descriptor,
+        // same reference (the zp is the MAC's -8 immediate; the arithmetic is
+        // identical).
+        f.kname_override = brow->kernel;
+    }
     // h223: the 128-row-block / 512-row-item body lives on a different weight
     // plane (4 consecutive k per chunk, [bi][cc][256 B]) and a packed activation
-    // plane; selected by kernel-name prefix, like the h204 acc16 arm.
+    // plane; the registry marks that kernel variant PB_BLK128, like the h204
+    // acc16 arm below.
     const char * const q4x_kernel_early = getenv("GAUDI_SPMU_Q4X_KERNEL");
-    const bool         blk128 =
-        q4x_kernel_early != nullptr && strncmp(q4x_kernel_early, "ggml_gemv_q4_0_blk128", 21) == 0;
+    const probe_body_row * krow_early =
+        q4x_kernel_early != nullptr ? probe_body_by_kernel(q4x_kernel_early) : nullptr;
+    const bool blk128 = krow_early != nullptr && (krow_early->flags & PB_BLK128) != 0;
     if (blk128 && f.kind != 0) {
         printf("[%s FAIL] blk128 is q4_0-family only (kind %d)\n", tag, f.kind);
         return false;
@@ -9054,8 +9158,10 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
     // shipped arms keep the int32 map byte-identically.
     const char * const q4x_kernel = getenv("GAUDI_SPMU_Q4X_KERNEL");
     const char * const row_map    = getenv("GAUDI_Q4X_ROW_MAP");
+    const probe_body_row * krow =
+        q4x_kernel != nullptr ? probe_body_by_kernel(q4x_kernel) : nullptr;
     const bool         acc16_map  =
-        (q4x_kernel != nullptr && strncmp(q4x_kernel, "ggml_gemv_q4_0_acc16c2", 22) == 0) ||
+        (krow != nullptr && (krow->flags & PB_ACC16) != 0) ||
         (row_map != nullptr && strcmp(row_map, "acc16") == 0);
     if (blk128) {
         // 4 CONSECUTIVE k per chunk: per (512-row item, 32-k block) 8192 B =
@@ -9125,7 +9231,6 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
         spmu_q4x_fixture_close(f);
         return false;
     }
-    static const char * kname_for[3] = { "ggml_gemv_q4_0_lanes", "ggml_gemv_q4_k_lanes", "ggml_gemv_q5_k_lanes" };
     // 2026-11-11: raw-name override for the q4_0-family ablation probes (the
     // q4_0 planes/descriptor; refuses the affine bodies whose signatures differ)
     {
@@ -9139,7 +9244,7 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
             f.kname_override = v;
         }
     }
-    f.kname = f.kname_override.empty() ? kname_for[f.kind] : f.kname_override;
+    f.kname = f.kname_override.empty() ? probe_q4x_default_kernel(f.kind) : f.kname_override;
 
     f.d = {};
     f.d.kernel_name   = f.kname.c_str();
@@ -9373,7 +9478,7 @@ static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
     // 2026-11-12: raw-name override for the mx ablation probes (same planes + LUT)
     {
         const char * v = getenv("GAUDI_SPMU_MX_KERNEL");
-        f.kname           = (v != nullptr && v[0] != '\0') ? v : "ggml_gemv_mxfp4_lanes";
+        f.kname           = (v != nullptr && v[0] != '\0') ? v : probe_body_default(PF_SPMU_MX);
     }
     f.d               = {};
     f.d.kernel_name   = f.kname.c_str();
@@ -9581,7 +9686,7 @@ static bool spmu_fa_fixture_open(spmu_fa_fixture & f, const char * tag) {
     // to point this fixture at each ELF. Default unchanged.
     const char * fa_kernel = getenv("GAUDI_SPMU_FA_KERNEL");
     if (fa_kernel == nullptr || fa_kernel[0] == '\0') {
-        fa_kernel = "ggml_flash_attn_ext_f32";
+        fa_kernel = probe_body_default(PF_SPMU_FA);
     }
     f.d               = {};
     f.d.kernel_name   = fa_kernel;

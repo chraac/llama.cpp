@@ -1,0 +1,90 @@
+/* probe_bodies.def -- h247: the single source of truth for gaudi-bringup's
+ * probe-launchable bodies.
+ *
+ * One PROBE_BODY row per (fixture, alias) the probe dispatch accepts:
+ *
+ *   PROBE_BODY(alias, kernel, fixture, flags, ref, kind, rows)
+ *
+ *     alias    the body name a GAUDI_*_BODY / GAUDI_*_KERNEL knob spells
+ *     kernel   the descriptor kernel_name / ELF base the row resolves to
+ *     fixture  PF_* -- which probe fixture consumes the row
+ *     flags    PB_* attribute bits (plane layout / split-1 legality / shape)
+ *     ref      PR_* -- the CPU reference the gemv_probe rung checks against
+ *     kind     q4_K family: 0 = q4_0, 1 = q4_K, 2 = q5_K
+ *     rows     gemv block rows for the gemv_f32_rN forms (0 = not applicable)
+ *
+ * PROBE_KNOB rows carry a knob's non-semantic attribute:
+ *
+ *   PROBE_KNOB(NAME, flags)
+ *
+ * This file is X-macro-included by tests/gaudi-bringup.cpp and parsed by
+ * llama-cpp-qnn-builder/docker-gaudi/tools/probe_registry_check.py, which
+ * validates every `kernel` against kernels/elf_manifest.cmake and every
+ * probe-read GAUDI_* knob against docker-compose-run.yml forwarding.
+ *
+ * The two non-semantic attributes the dispatch reads from this table:
+ *   PB_BLK128   packed 4-consecutive-k weight plane + packed activation plane
+ *   PB_ACC16    the acc16 x2 MAC operand map in the staged weight plane
+ *   PB_NAMED_KERNEL  the body alias pins its own kernel name (q4_0_zp)
+ *   PB_SPLIT1   the body/the knob is legal only on the split-1 q8 path
+ */
+
+/* ---- gemv_probe: ELF basename == alias; the ref column is the CPU oracle ---- */
+PROBE_BODY(gemv_f32,    "gemv_f32",    PF_GEMV_PROBE, 0,      PR_KROW,   0, 0)
+PROBE_BODY(gemv_row,    "gemv_row",    PF_GEMV_PROBE, 0,      PR_ROW,    0, 0)
+PROBE_BODY(gemv_kdim,   "gemv_kdim",   PF_GEMV_PROBE, 0,      PR_KDIM,   0, 0)
+PROBE_BODY(gemv_wsel,   "gemv_wsel",   PF_GEMV_PROBE, 0,      PR_WSEL,   0, 0)
+PROBE_BODY(gemv_lddump, "gemv_lddump", PF_GEMV_PROBE, 0,      PR_LDDUMP, 0, 0)
+PROBE_BODY(gemv_flat,   "gemv_flat",   PF_GEMV_PROBE, 0,      PR_FLAT,   0, 0)
+
+/* ---- gemv_perf / spmu gemv stimulus (shared alias set) ---- */
+PROBE_BODY(gemv_f32,     "ggml_gemv_f32",      PF_GEMV, 0,               PR_NONE, 0, 0)
+PROBE_BODY(gemv_stream,  "ggml_gemv_stream",   PF_GEMV, PB_STREAM,       PR_NONE, 0, 0)
+PROBE_BODY(gemv_lanes,   "ggml_gemv_lanes",    PF_GEMV, PB_LANES,        PR_NONE, 0, 0)
+PROBE_BODY(gemv_bf16,    "ggml_gemv_bf16",     PF_GEMV, PB_HALFW,        PR_NONE, 0, 0)
+PROBE_BODY(gemv_bf16a,   "ggml_gemv_bf16a",    PF_GEMV, PB_WIDE,         PR_NONE, 0, 0)
+PROBE_BODY(gemv_f16,     "ggml_gemv_f16",      PF_GEMV, PB_HALFW|PB_F16, PR_NONE, 0, 0)
+PROBE_BODY(gemv_f16a,    "ggml_gemv_f16a",     PF_GEMV, PB_WIDE|PB_F16,  PR_NONE, 0, 0)
+PROBE_BODY(gemv_f32_r2,  "ggml_gemv_f32_r2",   PF_GEMV, 0,               PR_NONE, 0, 2)
+PROBE_BODY(gemv_f32_r4,  "ggml_gemv_f32_r4",   PF_GEMV, 0,               PR_NONE, 0, 4)
+PROBE_BODY(gemv_f32_r8,  "ggml_gemv_f32_r8",   PF_GEMV, 0,               PR_NONE, 0, 8)
+PROBE_BODY(gemv_f32_r16, "ggml_gemv_f32_r16",  PF_GEMV, 0,               PR_NONE, 0, 16)
+
+/* ---- spmu q4_K family: the GAUDI_SPMU_Q4X_BODY aliases ---- */
+PROBE_BODY(q4_0,    "ggml_gemv_q4_0_lanes", PF_SPMU_Q4X, 0,                  PR_NONE, 0, 0)
+PROBE_BODY(q4_0_zp, "ggml_gemv_q4_0_zp",    PF_SPMU_Q4X, PB_NAMED_KERNEL,    PR_NONE, 0, 0)
+PROBE_BODY(q4_k,    "ggml_gemv_q4_k_lanes", PF_SPMU_Q4X, 0,                  PR_NONE, 1, 0)
+PROBE_BODY(q5_k,    "ggml_gemv_q5_k_lanes", PF_SPMU_Q4X, 0,                  PR_NONE, 2, 0)
+
+/* ---- q4_0-family kernel-name variants: the non-semantic plane attributes ---- */
+PROBE_BODY(q4_0_blk128shuf,              "ggml_gemv_q4_0_blk128shuf",              PF_Q4X_VARIANT, PB_BLK128, PR_NONE, 0, 0)
+PROBE_BODY(q4_0_acc16c2,                 "ggml_gemv_q4_0_acc16c2",                 PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)
+PROBE_BODY(q4_0_acc16c2_u2,              "ggml_gemv_q4_0_acc16c2_u2",              PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)
+PROBE_BODY(q4_0_acc16c2_u4,              "ggml_gemv_q4_0_acc16c2_u4",              PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)
+PROBE_BODY(q4_0_acc16c2_u8,              "ggml_gemv_q4_0_acc16c2_u8",              PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)
+PROBE_BODY(q4_0_acc16c2zp_u4,            "ggml_gemv_q4_0_acc16c2zp_u4",            PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)
+PROBE_BODY(q4_0_acc16c2zp_u8,            "ggml_gemv_q4_0_acc16c2zp_u8",            PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)
+PROBE_BODY(q4_0_acc16c2zp_u8_abl_mac,    "ggml_gemv_q4_0_acc16c2zp_u8_abl_mac",    PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)
+PROBE_BODY(q4_0_acc16c2zp_u8_abl_skel,   "ggml_gemv_q4_0_acc16c2zp_u8_abl_skel",   PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)
+
+/* ---- spmu q6_K body alias ---- */
+PROBE_BODY(lanes, "ggml_gemv_q6_k_lanes",       PF_SPMU_Q6K, 0, PR_NONE, 0, 0)
+PROBE_BODY(hoist, "ggml_gemv_q6_k_lanes_hoist", PF_SPMU_Q6K, 0, PR_NONE, 0, 0)
+
+/* ---- q8_0 bodies: PB_SPLIT1 marks the split-1-only (GAUDI_SPMU_Q8_KERNEL) path ---- */
+PROBE_BODY(lanes,    "ggml_gemv_q8_0_lanes",         PF_Q8_PERF,  PB_SPLIT1, PR_NONE, 0, 0)
+PROBE_BODY(splitk4,  "ggml_gemv_q8_0_lanes_splitk4", PF_Q8_PERF,  0,         PR_NONE, 0, 0)
+PROBE_BODY(lanes,    "ggml_gemv_q8_0_lanes",         PF_SPMU_Q8,  PB_SPLIT1, PR_NONE, 0, 0)
+PROBE_BODY(splitk4,  "ggml_gemv_q8_0_lanes_splitk4", PF_SPMU_Q8,  0,         PR_NONE, 0, 0)
+
+/* ---- mx / flash-attn / gated-delta-net / stream defaults ---- */
+PROBE_BODY(lanes, "ggml_gemv_mxfp4_lanes",      PF_SPMU_MX, 0, PR_NONE, 0, 0)
+PROBE_BODY(f32,   "ggml_flash_attn_ext_f32",    PF_FA_KV,   0, PR_NONE, 0, 0)
+PROBE_BODY(f32,   "ggml_flash_attn_ext_f32",    PF_SPMU_FA, 0, PR_NONE, 0, 0)
+PROBE_BODY(f32,   "ggml_gated_delta_net_f32",   PF_GDN,     0, PR_NONE, 0, 0)
+PROBE_BODY(load,  "ggml_stream_load",           PF_STREAM,  0, PR_NONE, 0, 0)
+PROBE_BODY(triad, "ggml_stream_triad",          PF_STREAM,  0, PR_NONE, 0, 0)
+PROBE_BODY(stride, "ggml_stream_stride",        PF_STREAM,  0, PR_NONE, 0, 0)
+
+/* ---- knob-level attributes (the dispatch reads PB_SPLIT1 through the table) ---- */
+PROBE_KNOB(GAUDI_SPMU_Q8_KERNEL, PB_SPLIT1)
