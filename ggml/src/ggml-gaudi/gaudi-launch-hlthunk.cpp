@@ -1152,10 +1152,23 @@ class hlthunk_launcher final : public launcher {
                 // below). The retired in-kernel wait bound dep_idx to an index
                 // list; the in-epilogue publish bound word to the op's own word.
                 // The chunk carrier (GGML_GAUDI_BATCH_PUB=signal) binds none.
-                const bool kernel_mail =
-                    batch_ && !batch_noorder_ &&
-                    (pub_behalf_ || batch_sync_kernel_ || (!batch_pub_signal_ && !pub_chunk_forced));
-                if (kernel_mail) {
+                // h234: an explicit sync() tag replaces the policy outright
+                // (mode 0 is the launcher default, today's expression verbatim).
+                const bool tag_sync    = d.sync.mode != 0;
+                const bool kernel_mail = tag_sync ? d.sync.n_records != 0
+                                                  : (batch_ && !batch_noorder_ &&
+                                                     (pub_behalf_ || batch_sync_kernel_ ||
+                                                      (!batch_pub_signal_ && !pub_chunk_forced)));
+                if (kernel_mail && tag_sync) {
+                    for (uint32_t r = 0; r < 3; r++) {
+                        const gaudi_sync_rec & s = d.sync.rec[r];
+                        pd.tensors[n_tensors + r] =
+                            (r < d.sync.n_records && s.va != 0)
+                                ? tpc::make_tensor_1d(s.va, s.elems, s.es)
+                                : tpc::tensor_desc{};
+                    }
+                }
+                if (kernel_mail && !tag_sync) {
                     const uint64_t words = img_arena_ ? batch_mail_words_
                                                       : (uint64_t) batch_ring * batch_max_ops *
                                                             batch_max_slots;
@@ -1332,7 +1345,9 @@ class hlthunk_launcher final : public launcher {
                     }
                     put(lay.at(tpc::program_layout::tid0_base), p.tid_base);
                     put(lay.at(tpc::program_layout::tid0_size), p.tid_size);
-                    if (kernel_mail) {
+                    // h234: an explicit sync tag keeps the carry patch only on
+                    // request (patch_carry); the launcher default keeps it.
+                    if (kernel_mail && (!tag_sync || d.sync.patch_carry)) {
                         if (pub_behalf_) {
                             // patch the whole 1-word descriptor only when this
                             // chunk actually publishes; otherwise the empty

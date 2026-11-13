@@ -63,6 +63,18 @@ struct gaudi_tensor_view {
     uint32_t padding_value = 0;  // K20; the default keeps { addr, dims, size, {} } sites clean
 };
 
+// h234: the three sync records a launcher appends past n_tensors (mailbox,
+// wait/dep-index, publish/carry). A call site can set them explicitly with the
+// slotless sync() tag; the all-zero default reproduces the launcher's own
+// policy byte-for-byte.
+struct gaudi_sync_rec { uint64_t va = 0; uint32_t elems = 0; uint32_t es = 4; };
+struct gaudi_sync_cfg {
+    uint32_t mode = 0;         // 0 = launcher default (today); 1 = explicit
+    uint32_t n_records = 0;    // 0..3
+    uint32_t patch_carry = 0;  // 0 = keep the pub_behalf_ carry patch
+    gaudi_sync_rec rec[3];
+};
+
 struct gaudi_launch_desc {
     const char *      kernel_name;                  // e.g. "ggml_add_f32"; resolved by the launcher
     uint32_t          index_space[GAUDI_MAX_DIMS];  // dim0 = instances, 0 = unused
@@ -73,6 +85,7 @@ struct gaudi_launch_desc {
     // it -- split-K multiplies the work-item count, so the decode cap (S7b)
     // would leave TPCs idle. 0 = use the policy.
     uint32_t          parts_hint;
+    gaudi_sync_cfg    sync;  // h234: all-zero (mode 0) = the launcher's records
 };
 
 // N1/S9: completion sync-object address for one partition of a launch.
@@ -226,6 +239,7 @@ struct va_src    { uint64_t va; dims_vec dims; uint32_t es; };      // launcher 
 template <typename V> struct in_operand  { V v; };
 template <typename V> struct out_operand { V v; };
 struct hint_operand { uint32_t parts; };
+struct sync_operand { gaudi_sync_cfg cfg; };  // h234: slotless launcher records
 
 // source -> gaudi_tensor_view. These are the ONLY places a descriptor record
 // is formed, so in()/raw() byte-behaviour is auditable in one screen.
@@ -294,12 +308,15 @@ inline va_src raw_va(uint64_t va, dims_vec d, uint32_t es) { return { va, d, es 
 inline in_operand<va_src>    in (va_src v) { return { v }; }
 inline out_operand<va_src>   out(va_src v) { return { v }; }
 inline hint_operand hint(uint32_t parts) { return { parts }; }
+inline sync_operand sync(gaudi_sync_cfg c) { return { c }; }
 
 // direction traits: the exact split the hand-written n_inputs/n_outputs uses
 template <typename T> struct desc_is_in  : std::false_type {};
 template <typename T> struct desc_is_out : std::false_type {};
+template <typename T> struct desc_is_sync : std::false_type {};
 template <typename V> struct desc_is_in <in_operand<V>>  : std::true_type {};
 template <typename V> struct desc_is_out<out_operand<V>> : std::true_type {};
+template <> struct desc_is_sync<sync_operand> : std::true_type {};
 
 // one slot store per operand type; hint consumes no tensor slot
 template <typename V>
@@ -311,6 +328,8 @@ inline void desc_store(gaudi_launch_desc & d, uint32_t & slot, const out_operand
     d.tensors[slot++] = desc_emit(o.v, fd);
 }
 inline void desc_store(gaudi_launch_desc &, uint32_t &, const hint_operand &, int) {}
+// h234: consumes no slot; n_inputs/n_outputs/desc_hint ignore it by tag type
+inline void desc_store(gaudi_launch_desc & d, uint32_t &, const sync_operand & s, int) { d.sync = s.cfg; }
 
 inline uint32_t desc_hint(const hint_operand & h) { return h.parts; }
 template <typename T> inline uint32_t desc_hint(const T &) { return 0; }
@@ -327,6 +346,8 @@ gaudi_launch_desc gaudi_build(launcher & l, const char * kernel, launch_space sp
     static_assert((((desc_is_in<Ts>::value || desc_is_out<Ts>::value) ? 1 : 0) + ... + 0)
                       <= GAUDI_MAX_TENSORS,
                   "gaudi_build: tensor operand count exceeds GAUDI_MAX_TENSORS");
+    static_assert(((desc_is_sync<Ts>::value ? 1 : 0) + ... + 0) <= 1,
+                  "gaudi_build: at most one sync tag");
 
     const uint32_t n_inputs  = (uint32_t) ((desc_is_in<Ts>::value  ? 1u : 0u) + ... + 0u);
     const uint32_t n_outputs = (uint32_t) ((desc_is_out<Ts>::value ? 1u : 0u) + ... + 0u);
