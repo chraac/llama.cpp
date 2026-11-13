@@ -1176,6 +1176,24 @@ static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view_flat(const ggml_tensor *
     return v;
 }
 
+// h224: the three resolver hooks gaudi-launch.h declares (Section B). The
+// header is ggml-header-free, so the descriptor semantics that depend on a
+// ggml_tensor stay here, in exactly one place: these are thin forwarders, not
+// a second implementation. The `::` qualification is load-bearing — inside
+// namespace ggml::gaudi the unqualified name `gaudi_tensor_view` resolves to
+// the view *struct*, which would hide the file-static factory above.
+namespace ggml::gaudi {
+gaudi_tensor_view gaudi_desc_view(const ggml_tensor * t, int fd) {
+    return ::gaudi_tensor_view(t, fd);
+}
+gaudi_tensor_view gaudi_desc_view_flat(const ggml_tensor * t, int fd) {
+    return ::gaudi_tensor_view_flat(t, fd);
+}
+uint64_t gaudi_desc_addr(const ggml_tensor * t, int fd) {
+    return ::gaudi_tensor_addr(t, fd);
+}
+}  // namespace ggml::gaudi
+
 // ---------------------------------------------------------------------------
 // D6 — one quantize per distinct activation
 //
@@ -2241,6 +2259,214 @@ bool gdn_blk_try_hold(ggml::gaudi::launcher & l, const ggml_tensor * dst,
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// h224 / D12: the per-op wrappers (Section C1). Every uniform dispatch site
+// below calls exactly one of these; the operand order is the ABI and the
+// compiler cannot see a swap, which is why the op body never calls the core
+// itself. `raw()`/`raw_va()` reproduce the hand-built { addr, dims, 4, {} }
+// records byte for byte; `in()`/`out()` on a bare tensor keep
+// gaudi_tensor_view()'s rank trim; `flat()` is gaudi_tensor_view_flat().
+//
+// Sites that run code between building and launching do it here: the five
+// gdn_blk_try_hold() seams (only SCALE can hold today; the others keep the
+// call so a future hold predicate needs no call-site change) and the q8
+// split-K trace, which reads index_space[0] before the launch.
+// ---------------------------------------------------------------------------
+
+// h36 item 1: the rank-1 broadcast alpha gate (delta tower). Hold-eligible.
+bool desc_add_bcast(ggml::gaudi::launcher & l, const ggml_tensor * a, const ggml_tensor * b,
+                    const ggml_tensor * dst, uint32_t k, uint32_t rows) {
+    const auto d = ggml::gaudi::gaudi_build(
+        l, "ggml_add_bcast_f32", { rows },
+        ggml::gaudi::raw(a, { k, rows, 0, 0, 0 }),
+        ggml::gaudi::raw(b, { k, 0, 0, 0, 0 }),
+        ggml::gaudi::out(dst, { k, rows, 0, 0, 0 }));
+    if (gdn_blk_try_hold(l, dst, d)) {
+        return true;
+    }
+    return l.launch(d) == 0;
+}
+
+// h115/D16: the flat elementwise ADD (tail body selected by the caller).
+bool desc_add_flat(ggml::gaudi::launcher & l, const char * kernel, const ggml_tensor * a,
+                   const ggml_tensor * b, const ggml_tensor * dst, uint64_t n) {
+    return ggml::gaudi::gaudi_launch(
+        l, kernel, { (uint32_t) ((n + 63) / 64) },
+        ggml::gaudi::in(ggml::gaudi::flat(a)),
+        ggml::gaudi::in(ggml::gaudi::flat(b)),
+        ggml::gaudi::out(ggml::gaudi::flat(dst)));
+}
+
+// D7: a * b over rows, b optionally a rank-1 {K} broadcast. Hold-eligible.
+bool desc_mul(ggml::gaudi::launcher & l, const ggml_tensor * a, const ggml_tensor * b,
+              const ggml_tensor * dst, uint32_t k, uint32_t rows, bool bc) {
+    const auto d = ggml::gaudi::gaudi_build(
+        l, "ggml_mul_f32", { rows },
+        ggml::gaudi::raw(a, { k, rows, 0, 0, 0 }),
+        ggml::gaudi::raw(b, { k, bc ? 0u : rows, 0, 0, 0 }),
+        ggml::gaudi::out(dst, { k, rows, 0, 0, 0 }));
+    if (gdn_blk_try_hold(l, dst, d)) {
+        return true;
+    }
+    return l.launch(d) == 0;
+}
+
+// D7: silu(gate) * up in one launch.
+bool desc_swiglu(ggml::gaudi::launcher & l, const ggml_tensor * gate, const ggml_tensor * up,
+                 const ggml_tensor * dst, uint32_t k, uint32_t rows) {
+    return ggml::gaudi::gaudi_launch(
+        l, "ggml_swiglu_f32", { rows },
+        ggml::gaudi::raw(gate, { k, rows, 0, 0, 0 }),
+        ggml::gaudi::raw(up,   { k, rows, 0, 0, 0 }),
+        ggml::gaudi::out(dst,  { k, rows, 0, 0, 0 }));
+}
+
+// D7: the contiguous one-axis RMS_NORM. Returns the descriptor because the
+// strided twin in the same case shares the hold/launch tail.
+ggml::gaudi::gaudi_launch_desc desc_rms_norm(ggml::gaudi::launcher & l, const ggml_tensor * a,
+                                             const ggml_tensor * dst, uint64_t eps_va,
+                                             uint32_t k, uint32_t rows) {
+    return ggml::gaudi::gaudi_build(
+        l, "ggml_rms_norm_f32", { rows },
+        ggml::gaudi::raw(a, { k, rows, 0, 0, 0 }),
+        ggml::gaudi::in(ggml::gaudi::raw_va(eps_va, { 1, 0, 0, 0, 0 }, 4)),
+        ggml::gaudi::out(dst, { k, rows, 0, 0, 0 }));
+}
+
+// qwen3.5 hybrid ladder: dst = src * s over a flattened {N}. Hold-eligible.
+bool desc_scale(ggml::gaudi::launcher & l, const ggml_tensor * dst, const ggml_tensor * a,
+                uint64_t s_va, uint64_t n) {
+    const auto d = ggml::gaudi::gaudi_build(
+        l, "ggml_scale_f32", { (uint32_t) ((n + 63) / 64) },
+        ggml::gaudi::in(ggml::gaudi::flat(a)),
+        ggml::gaudi::in(ggml::gaudi::raw_va(s_va, { 1, 0, 0, 0, 0 }, 4)),
+        ggml::gaudi::out(ggml::gaudi::flat(dst)));
+    if (gdn_blk_try_hold(l, dst, d)) {
+        return true;
+    }
+    return l.launch(d) == 0;
+}
+
+// qwen3.5 hybrid ladder: SILU / SIGMOID / SOFTPLUS (one ELF per op). Hold-eligible.
+bool desc_unary(ggml::gaudi::launcher & l, const char * kernel, const ggml_tensor * a,
+                const ggml_tensor * dst, uint64_t n) {
+    const auto d = ggml::gaudi::gaudi_build(
+        l, kernel, { (uint32_t) ((n + 63) / 64) },
+        ggml::gaudi::in(ggml::gaudi::flat(a)),
+        ggml::gaudi::out(ggml::gaudi::flat(dst)));
+    if (gdn_blk_try_hold(l, dst, d)) {
+        return true;
+    }
+    return l.launch(d) == 0;
+}
+
+// P1b: NORMAL-mode f32 rope with the device-side cos/sin table.
+bool desc_rope(ggml::gaudi::launcher & l, const ggml_tensor * a, const ggml_tensor * b,
+               const ggml_tensor * dst, uint64_t tab_va, uint64_t af_va, uint64_t dir_va,
+               int n_dims) {
+    return ggml::gaudi::gaudi_launch(
+        l, "ggml_rope_f32",
+        { (uint32_t) a->ne[1], (uint32_t) a->ne[2], (uint32_t) (n_dims / 64) },
+        ggml::gaudi::in(a),
+        ggml::gaudi::raw(b, { (uint32_t) b->ne[0], 0, 0, 0, 0 }),
+        ggml::gaudi::in(ggml::gaudi::raw_va(tab_va, { (uint32_t) (2 * n_dims), 0, 0, 0, 0 }, 4)),
+        ggml::gaudi::in(ggml::gaudi::raw_va(af_va,  { 1, 0, 0, 0, 0 }, 4)),
+        ggml::gaudi::in(ggml::gaudi::raw_va(dir_va, { 256, 0, 0, 0, 0 }, 1)),
+        ggml::gaudi::out(dst));
+}
+
+// h21/h42: the dense flat f32 copy (the 3-D strided form stays explicit).
+bool desc_copy_flat(ggml::gaudi::launcher & l, const ggml_tensor * a, const ggml_tensor * dst,
+                    uint64_t n) {
+    return ggml::gaudi::gaudi_launch(
+        l, "ggml_copy_f32", { (uint32_t) ((n + 63) / 64), 1, 1 },
+        ggml::gaudi::in(ggml::gaudi::flat(a)),
+        ggml::gaudi::out(ggml::gaudi::flat(dst)));
+}
+
+// P1b: the KV-cache write. dst's descriptor is the cache plane itself.
+bool desc_set_rows(ggml::gaudi::launcher & l, const ggml_tensor * dst, const ggml_tensor * rows,
+                   const ggml_tensor * idx, uint32_t nc, uint32_t nr) {
+    return ggml::gaudi::gaudi_launch(
+        l, dst->type == GGML_TYPE_F16 ? "ggml_set_rows_f16" : "ggml_set_rows_f32",
+        { dst->type == GGML_TYPE_F16 ? (nc + 127) / 128 : (nc + 63) / 64, nr },
+        ggml::gaudi::in(rows),
+        ggml::gaudi::raw(idx, { 2 * nr, 0, 0, 0, 0 }),  // i64 indices as i32 pairs
+        ggml::gaudi::out(dst));
+}
+
+// K22: the split-K partial sum. Returns the descriptor: the caller logs
+// index_space[0] before it launches.
+ggml::gaudi::gaudi_launch_desc desc_reduce_splitk(ggml::gaudi::launcher & l, uint64_t partials_va,
+                                                  uint32_t n, uint32_t split_s, uint32_t n_tok,
+                                                  const ggml_tensor * dst) {
+    return ggml::gaudi::gaudi_build(
+        l, "ggml_reduce_splitk", { (uint32_t) ((n + 63) / 64), n_tok },
+        ggml::gaudi::in(ggml::gaudi::raw_va(partials_va, { n, split_s, n_tok, 0, 0 }, 4)),
+        ggml::gaudi::out(dst),
+        ggml::gaudi::hint(24));
+}
+
+// h133: the f16 prefill GEMM's activation cast.
+bool desc_cast_f32_f16(ggml::gaudi::launcher & l, const ggml_tensor * x, uint64_t x16_va,
+                       uint32_t k, uint32_t n_tok) {
+    return ggml::gaudi::gaudi_launch(
+        l, "ggml_cast_f32_to_f16", { (k + 127) / 128, n_tok },
+        ggml::gaudi::in(x),
+        ggml::gaudi::out(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)));
+}
+
+// h133: the f16 prefill GEMM proper (repacked N-fastest weight).
+bool desc_gemm_f16_wide_tok(ggml::gaudi::launcher & l, uint64_t x16_va, uint64_t w16_va,
+                            const ggml_tensor * dst, uint32_t k, uint32_t n_tok, uint32_t n) {
+    return ggml::gaudi::gaudi_launch(
+        l, "ggml_gemm_f16_wide_tok", { n / 128, n_tok / 8 },
+        ggml::gaudi::in(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)),
+        ggml::gaudi::in(ggml::gaudi::raw_va(w16_va, { n, k, 0, 0, 0 }, 2)),
+        ggml::gaudi::out(dst));
+}
+
+// K3/K15: cast the f32 activation once into scratch (f16 or bf16 body).
+bool desc_cast_wide_act(ggml::gaudi::launcher & l, const char * kernel, const ggml_tensor * x,
+                        uint64_t x16_va, uint32_t k, uint32_t n_tok) {
+    return ggml::gaudi::gaudi_launch(
+        l, kernel, { (k + 127) / 128, n_tok },
+        ggml::gaudi::in(x),
+        ggml::gaudi::out(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)));
+}
+
+// K3/K15: the 16-bit-activation GEMV (2 loads per MAC group).
+bool desc_gemv_wide_act(ggml::gaudi::launcher & l, const char * kernel, uint64_t x16_va,
+                        const ggml_tensor * w, const ggml_tensor * dst, uint32_t k,
+                        uint32_t n_tok, uint32_t n) {
+    return ggml::gaudi::gaudi_launch(
+        l, kernel, { n },
+        ggml::gaudi::in(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)),
+        ggml::gaudi::in(w),
+        ggml::gaudi::out(dst));
+}
+
+// H4 Phase 4 / D1: the 16-bit-weight upconvert GEMV.
+bool desc_gemv_upconvert(ggml::gaudi::launcher & l, const char * kernel, const ggml_tensor * x,
+                         const ggml_tensor * w, const ggml_tensor * dst, uint32_t n) {
+    return ggml::gaudi::gaudi_launch(
+        l, kernel, { n },
+        ggml::gaudi::in(x),
+        ggml::gaudi::in(w),
+        ggml::gaudi::out(dst));
+}
+
+// h73 item 0: the f32 token-tile GEMV (kernel chosen by the caller's env seam).
+bool desc_gemv_f32_tok(ggml::gaudi::launcher & l, const char * kernel, const ggml_tensor * x,
+                       const ggml_tensor * w, const ggml_tensor * dst, uint32_t n,
+                       uint32_t n_tok) {
+    return ggml::gaudi::gaudi_launch(
+        l, kernel, { n, n_tok },
+        ggml::gaudi::in(x),
+        ggml::gaudi::in(w),
+        ggml::gaudi::out(dst));
+}
+
 // the strided operand view the GDN dispatch already uses (padded q/k/v rows)
 ggml::gaudi::gaudi_tensor_view gdn_blk_strided(const ggml_tensor * t, uint32_t d0, uint32_t d1,
                                                uint32_t d2, int fd) {
@@ -2743,8 +2969,6 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
             {
                 // elementwise: 1-D index space, one work item per 64-lane
                 // vector (matches the kernel + the glue's index-space geometry)
-                ggml::gaudi::gaudi_launch_desc d = {};
-
                 // h36 item 1: the delta tower's alpha gate is a rank-1
                 // broadcast ADD (alpha {H,T} + dt {H}). Claimed only for the
                 // block (it is one op inside a fused tower otherwise); the
@@ -2757,17 +2981,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     ggml_nelements(a) != ggml_nelements(b)) {
                     const uint32_t k    = (uint32_t) a->ne[0];
                     const uint32_t rows = (uint32_t) ggml_nrows(a);
-                    d.kernel_name    = "ggml_add_bcast_f32";
-                    d.index_space[0] = rows;
-                    d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
-                    d.tensors[1]     = { gaudi_tensor_addr(b, l.device_fd()), { k, 0, 0, 0, 0 }, 4, {} };
-                    d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
-                    d.n_inputs       = 2;
-                    d.n_outputs      = 1;
-                    if (gdn_blk_try_hold(l, dst, d)) {
-                        return true;
-                    }
-                    return l.launch(d) == 0;
+                    return desc_add_bcast(l, a, b, dst, k, rows);
                 }
 
                 // h115/D16: a non-multiple-of-64 same-shape ADD reaches here
@@ -2776,15 +2990,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 // ceil(N/64) whole groups; the tail body predicates its last
                 // group's store instead of writing past the output.
                 const bool tail = (ggml_nelements(dst) % 64) != 0 && gaudi_add_tail_enabled();
-                d.kernel_name    = tail ? "ggml_add_f32_tail" : "ggml_add_f32";
-                d.index_space[0] = (uint32_t) ((ggml_nelements(dst) + 63) / 64);
-                d.tensors[0]     = gaudi_tensor_view_flat(dst->src[0], l.device_fd());
-                d.tensors[1]     = gaudi_tensor_view_flat(dst->src[1], l.device_fd());
-                d.tensors[2]     = gaudi_tensor_view_flat(dst, l.device_fd());
-                d.n_inputs       = 2;
-                d.n_outputs      = 1;
-
-                return l.launch(d) == 0;
+                return desc_add_flat(l, tail ? "ggml_add_f32_tail" : "ggml_add_f32",
+                                     dst->src[0], dst->src[1], dst, (uint64_t) ggml_nelements(dst));
             }
         case GGML_OP_MUL:
             {
@@ -2802,18 +3009,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 const uint32_t rows = (uint32_t) ggml_nrows(a);
                 const bool     bc   = b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
 
-                ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = "ggml_mul_f32";
-                d.index_space[0] = rows;
-                d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
-                d.tensors[1]     = { gaudi_tensor_addr(b, l.device_fd()), { k, bc ? 0u : rows, 0, 0, 0 }, 4, {} };
-                d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
-                d.n_inputs       = 2;
-                d.n_outputs      = 1;
-                if (gdn_blk_try_hold(l, dst, d)) {
-                    return true;
-                }
-                return l.launch(d) == 0;
+                return desc_mul(l, a, b, dst, k, rows, bc);
             }
         case GGML_OP_GLU:
             {
@@ -2829,15 +3025,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 const uint32_t k    = (uint32_t) dst->ne[0];
                 const uint32_t rows = (uint32_t) ggml_nrows(dst);
 
-                ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = "ggml_swiglu_f32";
-                d.index_space[0] = rows;
-                d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
-                d.tensors[1]     = { gaudi_tensor_addr(b, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
-                d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
-                d.n_inputs       = 2;
-                d.n_outputs      = 1;
-                return l.launch(d) == 0;
+                return desc_swiglu(l, a, b, dst, k, rows);
             }
         case GGML_OP_RMS_NORM:
             {
@@ -2856,20 +3044,17 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 }
 
                 ggml::gaudi::gaudi_launch_desc d = {};
-                d.tensors[1] = { eps_va, { 1, 0, 0, 0, 0 }, 4, {} };
-                d.n_inputs   = 2;
-                d.n_outputs  = 1;
 
                 if (ggml_is_contiguous(a)) {
                     // shipped one-axis body: descriptor bytes unchanged
                     const uint32_t k    = (uint32_t) a->ne[0];
                     const uint32_t rows = (uint32_t) ggml_nrows(a);
 
-                    d.kernel_name    = "ggml_rms_norm_f32";
-                    d.index_space[0] = rows;
-                    d.tensors[0]     = { gaudi_tensor_addr(a, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
-                    d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, rows, 0, 0, 0 }, 4, {} };
+                    d = desc_rms_norm(l, a, dst, eps_va, k, rows);
                 } else {
+                    d.tensors[1] = { eps_va, { 1, 0, 0, 0, 0 }, 4, {} };
+                    d.n_inputs   = 2;
+                    d.n_outputs  = 1;
                     // h192: the strided prefill views (delta q/k conv, attn Q).
                     // The op gate admits only dim0-unit f32 with dims 1-2 the
                     // only strided axes; the body carries index space
@@ -2921,18 +3106,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 }
                 const uint64_t n = (uint64_t) ggml_nelements(dst);
 
-                ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = "ggml_scale_f32";
-                d.index_space[0] = (uint32_t) ((n + 63) / 64);
-                d.tensors[0]     = gaudi_tensor_view_flat(a, l.device_fd());
-                d.tensors[1]     = { s_va, { 1, 0, 0, 0, 0 }, 4, {} };
-                d.tensors[2]     = gaudi_tensor_view_flat(dst, l.device_fd());
-                d.n_inputs       = 2;
-                d.n_outputs      = 1;
-                if (gdn_blk_try_hold(l, dst, d)) {
-                    return true;
-                }
-                return l.launch(d) == 0;
+                return desc_scale(l, dst, a, s_va, n);
             }
         case GGML_OP_UNARY:
             {
@@ -2951,17 +3125,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 }
                 const uint64_t n = (uint64_t) ggml_nelements(dst);
 
-                ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = kernel;
-                d.index_space[0] = (uint32_t) ((n + 63) / 64);
-                d.tensors[0]     = gaudi_tensor_view_flat(a, l.device_fd());
-                d.tensors[1]     = gaudi_tensor_view_flat(dst, l.device_fd());
-                d.n_inputs       = 1;
-                d.n_outputs      = 1;
-                if (gdn_blk_try_hold(l, dst, d)) {
-                    return true;
-                }
-                return l.launch(d) == 0;
+                return desc_unary(l, kernel, a, dst, n);
             }
         case GGML_OP_ROPE:
             {
@@ -2996,20 +3160,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     return false;
                 }
 
-                ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = "ggml_rope_f32";
-                d.index_space[0] = (uint32_t) a->ne[1];          // heads
-                d.index_space[1] = (uint32_t) a->ne[2];          // tokens
-                d.index_space[2] = (uint32_t) (n_dims / 64);     // 64-lane chunks
-                d.tensors[0]     = gaudi_tensor_view(a, fd);
-                d.tensors[1]     = { gaudi_tensor_addr(b, fd), { (uint32_t) b->ne[0], 0, 0, 0, 0 }, 4, {} };
-                d.tensors[2]     = { tab_va, { (uint32_t) (2 * n_dims), 0, 0, 0, 0 }, 4, {} };
-                d.tensors[3]     = { af_va,  { 1, 0, 0, 0, 0 }, 4, {} };
-                d.tensors[4]     = { dir_va, { 256, 0, 0, 0, 0 }, 1, {} };
-                d.tensors[5]     = gaudi_tensor_view(dst, fd);
-                d.n_inputs       = 5;
-                d.n_outputs      = 1;
-                return l.launch(d) == 0;
+                return desc_rope(l, a, b, dst, tab_va, af_va, dir_va, n_dims);
             }
         case GGML_OP_GET_ROWS:
             {
@@ -3105,16 +3256,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     return l.launch(d) == 0;
                 }
 
-                ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = "ggml_copy_f32";
-                d.index_space[0] = (uint32_t) ((n + 63) / 64);
-                d.index_space[1] = 1;  // the 3-D kernel loop always runs once
-                d.index_space[2] = 1;
-                d.tensors[0]     = gaudi_tensor_view_flat(a, fd);
-                d.tensors[1]     = gaudi_tensor_view_flat(dst, fd);
-                d.n_inputs       = 1;
-                d.n_outputs      = 1;
-                return l.launch(d) == 0;
+                return desc_copy_flat(l, a, dst, n);
             }
         case GGML_OP_GATED_DELTA_NET:
             {
@@ -3279,19 +3421,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 const uint32_t nc = (uint32_t) dst->ne[0];
                 const uint32_t nr = (uint32_t) rows->ne[1];
 
-                ggml::gaudi::gaudi_launch_desc d = {};
-                d.kernel_name    = dst->type == GGML_TYPE_F16 ? "ggml_set_rows_f16" : "ggml_set_rows_f32";
                 // f16 stores are 128 elements wide (one converted f32 pair),
                 // f32 stores are one 64-lane vector
-                d.index_space[0] = dst->type == GGML_TYPE_F16 ? (nc + 127) / 128 : (nc + 63) / 64;
-                d.index_space[1] = nr;              // source rows
-                d.tensors[0]     = gaudi_tensor_view(rows, l.device_fd());
-                // i64 indices seen as i32 pairs: element 2t is the row
-                d.tensors[1]     = { gaudi_tensor_addr(idx, l.device_fd()), { 2 * nr, 0, 0, 0, 0 }, 4, {} };
-                d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
-                d.n_inputs       = 2;
-                d.n_outputs      = 1;
-                return l.launch(d) == 0;
+                return desc_set_rows(l, dst, rows, idx, nc, nr);
             }
         case GGML_OP_FLASH_ATTN_EXT:
             {
@@ -4053,15 +4185,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         // the same pass; the pass's address-range dependencies see
                         // partials as this launch's output and the reduce's input,
                         // so no drain is needed here.
-                        ggml::gaudi::gaudi_launch_desc r = {};
-                        r.kernel_name    = "ggml_reduce_splitk";
-                        r.index_space[0] = (n + 63) / 64;
-                        r.index_space[1] = n_tok;
-                        r.tensors[0]     = { partials_va, { n, split_s, n_tok, 0, 0 }, 4, {} };
-                        r.tensors[1]     = gaudi_tensor_view(dst, l.device_fd());
-                        r.n_inputs       = 1;
-                        r.n_outputs      = 1;
-                        r.parts_hint     = 24;
+                        const ggml::gaudi::gaudi_launch_desc r =
+                            desc_reduce_splitk(l, partials_va, n, split_s, n_tok, dst);
                         if (trace) {
                             GGML_LOG_INFO("ggml-gaudi: q8 trace: reduce launch (items %u)\n", r.index_space[0]);
                         }
@@ -4177,15 +4302,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         if (x16_va == 0) {
                             return false;
                         }
-                        ggml::gaudi::gaudi_launch_desc c = {};
-                        c.kernel_name    = "ggml_cast_f32_to_f16";
-                        c.index_space[0] = (k + 127) / 128;
-                        c.index_space[1] = n_tok;
-                        c.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
-                        c.tensors[1]     = { x16_va, { k, n_tok, 0, 0, 0 }, 2, {} };
-                        c.n_inputs       = 1;
-                        c.n_outputs      = 1;
-                        if (l.launch(c) != 0) {
+                        if (!desc_cast_f32_f16(l, x, x16_va, k, n_tok)) {
                             GGML_LOG_ERROR("ggml-gaudi: f16 GEMM: cast launch failed\n");
                             return false;
                         }
@@ -4193,15 +4310,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         if (w16_va == 0) {
                             return false;
                         }
-                        d.kernel_name    = "ggml_gemm_f16_wide_tok";
-                        d.index_space[0] = n / 128;      // 128 output rows per item
-                        d.index_space[1] = n_tok / 8;    // K2_N = 8 columns per item
-                        d.tensors[0]     = { x16_va, { k, n_tok, 0, 0, 0 }, 2, {} };
-                        d.tensors[1]     = { w16_va, { n, k, 0, 0, 0 }, 2, {} };
-                        d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
-                        d.n_inputs       = 2;
-                        d.n_outputs      = 1;
-                        return l.launch(d) == 0;
+                        // 128 output rows per item, K2_N = 8 columns per item
+                        return desc_gemm_f16_wide_tok(l, x16_va, w16_va, dst, k, n_tok, n);
                     }
                     // K3/K15 (measured 2026-10-31): a 16-bit ACTIVATION turns
                     // the per-row upconvert + 2 f32 MACs into one
@@ -4236,36 +4346,17 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         if (x16_va == 0) {
                             wide_act = false;  // no scratch: fall back to upconvert
                         } else {
-                            ggml::gaudi::gaudi_launch_desc c = {};
-                            c.kernel_name    = f16w ? "ggml_cast_f32_to_f16" : "ggml_cast_f32_to_bf16";
-                            c.index_space[0] = (k + 127) / 128;
-                            c.index_space[1] = n_tok;
-                            c.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
-                            c.tensors[1]     = { x16_va, { k, n_tok, 0, 0, 0 }, 2, {} };
-                            c.n_inputs       = 1;
-                            c.n_outputs      = 1;
-                            if (l.launch(c) != 0) {
+                            if (!desc_cast_wide_act(l, f16w ? "ggml_cast_f32_to_f16" : "ggml_cast_f32_to_bf16",
+                                                    x, x16_va, k, n_tok)) {
                                 GGML_LOG_ERROR("ggml-gaudi: cast: launch failed\n");
                                 return false;
                             }
-                            d.kernel_name    = f16w ? "ggml_gemv_f16a" : "ggml_gemv_bf16a";
-                            d.index_space[0] = n;
-                            d.tensors[0]     = { x16_va, { k, n_tok, 0, 0, 0 }, 2, {} };
-                            d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
-                            d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
-                            d.n_inputs       = 2;
-                            d.n_outputs      = 1;
-                            return l.launch(d) == 0;
+                            return desc_gemv_wide_act(l, f16w ? "ggml_gemv_f16a" : "ggml_gemv_bf16a",
+                                                      x16_va, w, dst, k, n_tok, n);
                         }
                     }
-                    d.kernel_name    = w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16";
-                    d.index_space[0] = n;
-                    d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
-                    d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
-                    d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
-                    d.n_inputs       = 2;
-                    d.n_outputs      = 1;
-                    return l.launch(d) == 0;
+                    return desc_gemv_upconvert(l, w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16",
+                                               x, w, dst, n);
                 }
 
                 // h73 item 0: f32 token tile. The shipped body runs its k loop
@@ -4284,18 +4375,12 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // magic static: one getenv for the process (h31's seam cache)
                     static const char * const f32k_env = getenv("GGML_GAUDI_F32_KERNEL");
                     if (f32k_env != nullptr && f32k_env[0] != '\0' && strcmp(f32k_env, "0") != 0) {
-                        d.kernel_name    = strcmp(f32k_env, "1") == 0 ? "ggml_gemv_f32_tok4" : f32k_env;
-                        d.index_space[0] = n;
                         // dim1 is COLUMNS, not tiles: dispatch and simulation use
                         // the same index space as the shipped f32 GEMV, and the
                         // kernel advances its own c0 loop by K2_TOK.
-                        d.index_space[1] = n_tok;
-                        d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
-                        d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
-                        d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
-                        d.n_inputs       = 2;
-                        d.n_outputs      = 1;
-                        return l.launch(d) == 0;
+                        return desc_gemv_f32_tok(
+                            l, strcmp(f32k_env, "1") == 0 ? "ggml_gemv_f32_tok4" : f32k_env,
+                            x, w, dst, n, n_tok);
                     }
                 }
 

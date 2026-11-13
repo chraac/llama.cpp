@@ -31,7 +31,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
+
+struct ggml_tensor;  // global forward decl; keep this header ggml-header-free
 
 // h32: 8 -> 12. A fused delta block (q,k,v, conv state in/out, conv kernel,
 // gate/beta raw, recurrent state in/out, output) needs 11 operands, and an
@@ -182,6 +185,171 @@ class launcher {
     // mock: dump recorded launches for debugging
     virtual void debug_dump() {}
 };
+
+// ---------------------------------------------------------------------------
+// h224 / D12 — the variadic launch core
+//
+// A descriptor is a fixed array whose positions are known at compile time, so
+// an operand pack expands to the same straight-line stores the hand-written
+// dispatch emits. The direction lives in the tag *type*, which makes the
+// n_inputs/n_outputs split a compile-time constant; escape hatches are operand
+// types (bcast / raw / raw_va / hint), so a call site never forks on layout.
+//
+// The helper declarations below are implemented by the backend dispatcher
+// (gaudi-ops.cpp, Section B) so this header stays free of ggml headers:
+//   gaudi_desc_view(t, fd) == gaudi_tensor_view(t, fd)   (rank-trimmed, typed)
+//   gaudi_desc_view_flat(t, fd) == gaudi_tensor_view_flat(t, fd)
+//   gaudi_desc_addr(t, fd) == gaudi_tensor_addr(t, fd)   (raw device address)
+//
+// NOTE: this insertion point is already inside `namespace ggml::gaudi {`
+// (opened at line 44, closed at 253), so the block opens no namespace.
+// ---------------------------------------------------------------------------
+
+gaudi_tensor_view gaudi_desc_view(const ggml_tensor * t, int fd);
+gaudi_tensor_view gaudi_desc_view_flat(const ggml_tensor * t, int fd);
+uint64_t          gaudi_desc_addr(const ggml_tensor * t, int fd);
+
+// aggregate argument carriers: `{ rows, n_tok }`, `{ k, rows, 0, 0, 0 }`
+struct dims_vec     { uint32_t d[GAUDI_MAX_DIMS] = {}; };
+struct launch_space { uint32_t d[GAUDI_MAX_DIMS] = {}; };
+
+// operand sources (what to write into one tensor slot). `trim_src` is named
+// away from ggml_tensor::view_src on purpose (no shadowing confusion).
+struct trim_src  { const ggml_tensor * t; };                        // trimmed, typed
+struct flat_src  { const ggml_tensor * t; };                        // gaudi_tensor_view_flat
+struct bcast_src { const ggml_tensor * t; uint32_t k; };            // { k, 0, 0, 0, 0 }
+struct raw_src   { const ggml_tensor * t; dims_vec dims; dims_vec strides; };
+struct va_src    { uint64_t va; dims_vec dims; uint32_t es; };      // launcher scratch
+
+// direction tags. bcast()/raw() are input-only shorthands; raw_va() is a
+// payload whose direction comes from the in()/out() wrapper around it.
+template <typename V> struct in_operand  { V v; };
+template <typename V> struct out_operand { V v; };
+struct hint_operand { uint32_t parts; };
+
+// source -> gaudi_tensor_view. These are the ONLY places a descriptor record
+// is formed, so in()/raw() byte-behaviour is auditable in one screen.
+inline gaudi_tensor_view desc_emit(const trim_src & s, int fd) {
+    return gaudi_desc_view(s.t, fd);  // gaudi_tensor_view(): trims trailing 1s
+}
+inline gaudi_tensor_view desc_emit(const flat_src & s, int fd) {
+    return gaudi_desc_view_flat(s.t, fd);  // dims[0]=nelements, rest zeroed
+}
+inline gaudi_tensor_view desc_emit(const bcast_src & s, int fd) {
+    gaudi_tensor_view v = {};
+    v.device_addr  = gaudi_desc_addr(s.t, fd);
+    v.dims[0]      = s.k;
+    v.element_size = 4;
+    return v;  // the hand-built { addr, { k, 0, 0, 0, 0 }, 4, {} } record
+}
+inline gaudi_tensor_view desc_emit(const raw_src & s, int fd) {
+    gaudi_tensor_view v = {};
+    v.device_addr  = gaudi_desc_addr(s.t, fd);
+    v.element_size = 4;
+    for (int i = 0; i < GAUDI_MAX_DIMS; i++) {
+        v.dims[i]    = s.dims.d[i];
+        v.strides[i] = s.strides.d[i];
+    }
+    return v;  // the hand-built { gaudi_tensor_addr(...), {dims}, 4, {} } record
+}
+inline gaudi_tensor_view desc_emit(const va_src & s, int fd) {
+    (void) fd;
+    gaudi_tensor_view v = {};
+    v.device_addr  = s.va;
+    v.element_size = s.es;
+    for (int i = 0; i < GAUDI_MAX_DIMS; i++) {
+        v.dims[i] = s.dims.d[i];
+    }
+    return v;  // the hand-built { va, {dims}, es, {} } scratch record
+}
+
+// tag factories
+inline in_operand<trim_src>  in (const ggml_tensor * t) { return { { t } }; }
+inline out_operand<trim_src> out(const ggml_tensor * t) { return { { t } }; }
+inline flat_src              flat(const ggml_tensor * t) { return { t }; }
+inline in_operand<flat_src>  in (flat_src v) { return { v }; }
+inline out_operand<flat_src> out(flat_src v) { return { v }; }
+inline in_operand<raw_src>   in (const ggml_tensor * t, dims_vec d) {
+    return { { t, d, {} } };
+}
+inline in_operand<raw_src>   in (const ggml_tensor * t, dims_vec d, dims_vec s) {
+    return { { t, d, s } };
+}
+inline out_operand<raw_src>  out(const ggml_tensor * t, dims_vec d) {
+    return { { t, d, {} } };
+}
+inline out_operand<raw_src>  out(const ggml_tensor * t, dims_vec d, dims_vec s) {
+    return { { t, d, s } };
+}
+inline in_operand<bcast_src> bcast(const ggml_tensor * t, uint32_t k) {
+    return { { t, k } };
+}
+inline in_operand<raw_src>   raw(const ggml_tensor * t, dims_vec d) {
+    return { { t, d, {} } };
+}
+inline in_operand<raw_src>   raw(const ggml_tensor * t, dims_vec d, dims_vec s) {
+    return { { t, d, s } };
+}
+inline va_src raw_va(uint64_t va, dims_vec d, uint32_t es) { return { va, d, es }; }
+inline in_operand<va_src>    in (va_src v) { return { v }; }
+inline out_operand<va_src>   out(va_src v) { return { v }; }
+inline hint_operand hint(uint32_t parts) { return { parts }; }
+
+// direction traits: the exact split the hand-written n_inputs/n_outputs uses
+template <typename T> struct desc_is_in  : std::false_type {};
+template <typename T> struct desc_is_out : std::false_type {};
+template <typename V> struct desc_is_in <in_operand<V>>  : std::true_type {};
+template <typename V> struct desc_is_out<out_operand<V>> : std::true_type {};
+
+// one slot store per operand type; hint consumes no tensor slot
+template <typename V>
+inline void desc_store(gaudi_launch_desc & d, uint32_t & slot, const in_operand<V> & o, int fd) {
+    d.tensors[slot++] = desc_emit(o.v, fd);
+}
+template <typename V>
+inline void desc_store(gaudi_launch_desc & d, uint32_t & slot, const out_operand<V> & o, int fd) {
+    d.tensors[slot++] = desc_emit(o.v, fd);
+}
+inline void desc_store(gaudi_launch_desc &, uint32_t &, const hint_operand &, int) {}
+
+inline uint32_t desc_hint(const hint_operand & h) { return h.parts; }
+template <typename T> inline uint32_t desc_hint(const T &) { return 0; }
+
+// gaudi_build(): the primitive. Slot i is assigned in pack order (comma-fold
+// is left-to-right); n_inputs/n_outputs are constant folds over the tag types.
+template <typename... Ts>
+gaudi_launch_desc gaudi_build(launcher & l, const char * kernel, launch_space space,
+                              const Ts & ... ops) {
+    // pack bound. A hint consumes no tensor slot, so a 12-tensor + hint pack
+    // is the one case this strict assert rejects; no site has it today.
+    static_assert(sizeof...(Ts) <= GAUDI_MAX_TENSORS,
+                  "gaudi_build: operand pack exceeds GAUDI_MAX_TENSORS");
+    static_assert((((desc_is_in<Ts>::value || desc_is_out<Ts>::value) ? 1 : 0) + ... + 0)
+                      <= GAUDI_MAX_TENSORS,
+                  "gaudi_build: tensor operand count exceeds GAUDI_MAX_TENSORS");
+
+    const uint32_t n_inputs  = (uint32_t) ((desc_is_in<Ts>::value  ? 1u : 0u) + ... + 0u);
+    const uint32_t n_outputs = (uint32_t) ((desc_is_out<Ts>::value ? 1u : 0u) + ... + 0u);
+
+    gaudi_launch_desc d = {};
+    d.kernel_name = kernel;
+    for (int i = 0; i < GAUDI_MAX_DIMS; i++) {
+        d.index_space[i] = space.d[i];
+    }
+    const int fd = l.device_fd();          // the call site no longer reads it
+    uint32_t  slot = 0;
+    (desc_store(d, slot, ops, fd), ...);   // straight-line stores, pack order
+    d.n_inputs   = n_inputs;
+    d.n_outputs  = n_outputs;
+    d.parts_hint = (desc_hint(ops) + ... + 0u);
+    return d;
+}
+
+// the convenience the per-op wrappers use when nothing holds the descriptor
+template <typename... Ts>
+bool gaudi_launch(launcher & l, const char * kernel, launch_space space, const Ts & ... ops) {
+    return l.launch(gaudi_build(l, kernel, space, ops...)) == 0;
+}
 
 // S20: the buffer vtable carries no backend pointer (set_tensor/get_tensor are
 // static methods over an opaque buffer context), so a host access to a device
