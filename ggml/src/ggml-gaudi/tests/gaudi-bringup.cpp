@@ -5633,6 +5633,12 @@ static launcher * m6_launcher_arm_init(int fd) {
 //             the same positive control and the same four-block 0x8000 scan
 // One fd/context per process by design: the arms are two sequential
 // invocations of the container, not two open contexts in one process.
+//
+// h241 window selector (GAUDI_M6_WINDOW):
+//   low   (default) the h239 scan, unchanged: +0x0..+0x7FFC per block
+//   qman  +0xA000..+0xFFFC, the QMAN register window (QMAN_DCCM_WINDOW)
+//   both  low first, then qman
+// The 17-dword +0x1480..+0x14c0 arm is unchanged and runs in every arm.
 int rung_m6_dccm() {
     const char * ctx_env      = getenv("GAUDI_M6_CONTEXT");
     const char * ctx          = ctx_env != nullptr && ctx_env[0] != '\0' ? ctx_env : "raw";
@@ -5641,7 +5647,16 @@ int rung_m6_dccm() {
         printf("[M6DCCM FAIL] unknown GAUDI_M6_CONTEXT '%s' (raw | launcher)\n", ctx);
         return 1;
     }
-    printf("[M6DCCM] context %s\n", ctx);
+    const char * win_env  = getenv("GAUDI_M6_WINDOW");
+    const char * win      = win_env != nullptr && win_env[0] != '\0' ? win_env : "low";
+    const bool   win_low  = strcmp(win, "low") == 0;
+    const bool   win_qman = strcmp(win, "qman") == 0;
+    const bool   win_both = strcmp(win, "both") == 0;
+    if (!win_low && !win_qman && !win_both) {
+        printf("[M6DCCM FAIL] unknown GAUDI_M6_WINDOW '%s' (low | qman | both)\n", win);
+        return 1;
+    }
+    printf("[M6DCCM] context %s window %s\n", ctx, win);
     const int fd = open_device_retry();
     if (fd < 0) {
         printf("[M6DCCM FAIL] open\n");
@@ -5691,44 +5706,83 @@ int rung_m6_dccm() {
     // non-zero count. An all-zero block is a result, not a failure — only a
     // failed read (rc != 0) or the positive control fails the rung.
     constexpr uint32_t SCAN_CHUNK = 4 * 1024;  // 4 KB = 1024 dwords, aligned
-    constexpr uint32_t SCAN_BYTES = 0x8000;    // the whole DCCM block
     static_assert(SCAN_CHUNK <= 16 * 1024, "READBLOCK ceiling");
-    static_assert(SCAN_BYTES % SCAN_CHUNK == 0, "8 chunks per block");
-    uint32_t scan_nonzero[4] = { 0, 0, 0, 0 };
-    bool     scan_rc_ok      = gaudi_cfg_set_mode(fd);
-    printf("[M6DCCM SCAN] full 0x8000 per block in %u B chunks (%u READBLOCK ioctls/block)\n",
-           SCAN_CHUNK, SCAN_BYTES / SCAN_CHUNK);
-    for (int b = 0; b < 4; b++) {
-        uint32_t ioctls = 0, bad = 0;
-        for (uint32_t off = 0; off < SCAN_BYTES; off += SCAN_CHUNK) {
-            uint32_t       buf[SCAN_CHUNK / 4];
-            const uint64_t addr = cfg_base + dccm_base[b] + off;
-            if (!gaudi_cfg_read_block(fd, addr, buf, SCAN_CHUNK)) {
-                printf("[M6DCCM SCAN] tpc%d +0x%llx READBLOCK rc!=0\n", b, (unsigned long long) off);
-                bad++;
-                scan_rc_ok = false;
-                continue;
-            }
-            ioctls++;
-            for (uint32_t i = 0; i < SCAN_CHUNK / 4; i++) {
-                if (buf[i] != 0) {
-                    printf("[M6DCCM SCAN] tpc%d +0x%llx = 0x%08x\n", b,
-                           (unsigned long long) (off + 4 * i), buf[i]);
-                    scan_nonzero[b]++;
+
+    // h241: the h239 scan covered only the low DCCM window; the QMAN register
+    // window starts at QMAN_DCCM_WINDOW and runs to the end of the 16-bit DCCM
+    // offset space. Every address below is `base + offset` inside one block.
+    constexpr uint32_t LOW_SCAN_BASE  = 0x0;
+    constexpr uint32_t LOW_SCAN_BYTES = 0x8000;
+    constexpr uint32_t QMAN_SCAN_BASE  = QMAN_DCCM_WINDOW;
+    constexpr uint32_t QMAN_SCAN_BYTES = 0x10000u - QMAN_DCCM_WINDOW;  // 0x6000
+    static_assert(LOW_SCAN_BASE + LOW_SCAN_BYTES <= 0x10000u, "low window inside the DCCM space");
+    static_assert(QMAN_SCAN_BASE + QMAN_SCAN_BYTES == 0x10000u,
+                  "qman window ends at the end of the 16-bit DCCM offset space");
+    static_assert(LOW_SCAN_BYTES % SCAN_CHUNK == 0, "eight 4 KB chunks per block (low)");
+    static_assert(QMAN_SCAN_BYTES % SCAN_CHUNK == 0, "six 4 KB chunks per block (qman)");
+
+    struct scan_window {
+        const char * name;
+        uint32_t     base;
+        uint32_t     bytes;
+    };
+    scan_window windows[2];
+    int         num_windows = 0;
+    if (win_low || win_both) {
+        windows[num_windows++] = { "low", LOW_SCAN_BASE, LOW_SCAN_BYTES };
+    }
+    if (win_qman || win_both) {
+        windows[num_windows++] = { "qman", QMAN_SCAN_BASE, QMAN_SCAN_BYTES };
+    }
+
+    // one non-zero counter per (window, block), as the h241 plan requires
+    uint32_t scan_nonzero[2][4] = {};
+    bool     scan_rc_ok         = gaudi_cfg_set_mode(fd);
+    for (int w = 0; w < num_windows; w++) {
+        const scan_window & sw = windows[w];
+        printf("[M6DCCM SCAN] window %s: +0x%llx..+0x%llx per block in %u B chunks "
+               "(%u READBLOCK ioctls/block)\n",
+               sw.name, (unsigned long long) sw.base, (unsigned long long) (sw.base + sw.bytes - 4),
+               SCAN_CHUNK, sw.bytes / SCAN_CHUNK);
+        for (int b = 0; b < 4; b++) {
+            uint32_t ioctls = 0, bad = 0;
+            for (uint32_t off = 0; off < sw.bytes; off += SCAN_CHUNK) {
+                uint32_t       buf[SCAN_CHUNK / 4];
+                const uint64_t addr = cfg_base + dccm_base[b] + sw.base + off;
+                if (!gaudi_cfg_read_block(fd, addr, buf, SCAN_CHUNK)) {
+                    printf("[M6DCCM SCAN] window %s tpc%d +0x%llx READBLOCK rc!=0\n", sw.name, b,
+                           (unsigned long long) (sw.base + off));
+                    bad++;
+                    scan_rc_ok = false;
+                    continue;
+                }
+                ioctls++;
+                for (uint32_t i = 0; i < SCAN_CHUNK / 4; i++) {
+                    if (buf[i] != 0) {
+                        printf("[M6DCCM SCAN] window %s tpc%d +0x%llx = 0x%08x\n", sw.name, b,
+                               (unsigned long long) (sw.base + off + 4 * i), buf[i]);
+                        scan_nonzero[w][b]++;
+                    }
                 }
             }
+            printf("[M6DCCM SCAN] window %s tpc%d (+0x%llx..+0x%llx): %u non-zero dwords, "
+                   "%u/%u chunks rc=0%s\n",
+                   sw.name, b, (unsigned long long) sw.base,
+                   (unsigned long long) (sw.base + sw.bytes - 4), scan_nonzero[w][b], ioctls,
+                   sw.bytes / SCAN_CHUNK, bad ? " [read errors]" : "");
         }
-        printf("[M6DCCM SCAN] tpc%d (+0x0..+0x%llx): %u non-zero dwords, %u/%u chunks rc=0%s\n", b,
-               (unsigned long long) (SCAN_BYTES - 4), scan_nonzero[b], ioctls,
-               SCAN_BYTES / SCAN_CHUNK, bad ? " [read errors]" : "");
     }
 
     delete l;
     hlthunk_close(fd);
-    printf("[M6DCCM SUMMARY] context %s: positive control %s; non-zero per block %u/%u/%u/%u; "
-           "read errors %s\n",
-           ctx, pos_ok ? "PASS" : "FAIL", scan_nonzero[0], scan_nonzero[1], scan_nonzero[2],
-           scan_nonzero[3], scan_rc_ok ? "none" : "present");
+    printf("[M6DCCM SUMMARY] context %s window %s: positive control %s; read errors %s\n", ctx, win,
+           pos_ok ? "PASS" : "FAIL", scan_rc_ok ? "none" : "present");
+    for (int w = 0; w < num_windows; w++) {
+        for (int b = 0; b < 4; b++) {
+            printf("[M6DCCM SUMMARY] window %s tpc%d: %u non-zero dwords\n", windows[w].name, b,
+                   scan_nonzero[w][b]);
+        }
+    }
     return (pos_ok && scan_rc_ok) ? 0 : 1;
 }
 
