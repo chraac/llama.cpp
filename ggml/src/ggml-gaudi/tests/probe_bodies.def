@@ -56,6 +56,13 @@ PROBE_BODY(q4_0_zp, "ggml_gemv_q4_0_zp",    PF_SPMU_Q4X, PB_NAMED_KERNEL,    PR_
 PROBE_BODY(q4_k,    "ggml_gemv_q4_k_lanes", PF_SPMU_Q4X, 0,                  PR_NONE, 1, 0)
 PROBE_BODY(q5_k,    "ggml_gemv_q5_k_lanes", PF_SPMU_Q4X, 0,                  PR_NONE, 2, 0)
 
+/* ---- h248 q4_K A/B probes: PB_NAMED_KERNEL pins each probe ELF so the
+ * q4_K default body (`q4_k`) and its fixture planes are unchanged ---- */
+PROBE_BODY(q4_k_u4cvt_base,  "ggml_gemv_q4_k_u4cvt_base",  PF_SPMU_Q4X, PB_NAMED_KERNEL, PR_NONE, 1, 0)
+PROBE_BODY(q4_k_u4cvt,       "ggml_gemv_q4_k_u4cvt",       PF_SPMU_Q4X, PB_NAMED_KERNEL, PR_NONE, 1, 0)
+PROBE_BODY(q4_k_u4cvt_epix2, "ggml_gemv_q4_k_u4cvt_epix2", PF_SPMU_Q4X, PB_NAMED_KERNEL, PR_NONE, 1, 0)
+PROBE_BODY(q4_k_epix2,       "ggml_gemv_q4_k_epix2",       PF_SPMU_Q4X, PB_NAMED_KERNEL, PR_NONE, 1, 0)
+
 /* ---- q4_0-family kernel-name variants: the non-semantic plane attributes ---- */
 PROBE_BODY(q4_0_blk128shuf,              "ggml_gemv_q4_0_blk128shuf",              PF_Q4X_VARIANT, PB_BLK128, PR_NONE, 0, 0)
 PROBE_BODY(q4_0_acc16c2,                 "ggml_gemv_q4_0_acc16c2",                 PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)

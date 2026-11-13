@@ -9030,7 +9030,7 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
     const char *   body_alias = (body != nullptr && body[0] != '\0') ? body : "q4_0";
     const probe_body_row * brow = probe_body_by_alias(PF_SPMU_Q4X, body_alias);
     if (brow == nullptr) {
-        printf("[%s FAIL] unknown GAUDI_SPMU_Q4X_BODY '%s' (q4_0 | q4_0_zp | q4_k | q5_k)\n", tag, body);
+        printf("[%s FAIL] unknown GAUDI_SPMU_Q4X_BODY '%s' (q4_0 | q4_0_zp | q4_k | q5_k | q4_k_u4cvt{,_base,_epix2} | q4_k_epix2)\n", tag, body);
         return false;
     }
     f.kind = brow->kind;

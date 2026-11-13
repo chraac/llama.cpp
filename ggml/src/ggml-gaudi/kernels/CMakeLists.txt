@@ -1260,6 +1260,40 @@ foreach(u4cvt 0 1)
                 ${CMAKE_CURRENT_BINARY_DIR}/${u4_name}_gaudi2.tpcasm)
 endforeach()
 
+# 2026-11-13 h248: the SAME two seams on the q4_K decode body (single
+# projection -- the one the spmu q4x fixture launches for
+# GAUDI_SPMU_Q4X_BODY=q4_k). Four ELFs so each item is attributable on its
+# own: U4CVT=0/EPI_X2=0 is the shipped body (the control that proves the probe
+# reproduces it, 208 words / 107 cw / Load 74 / SPU 71 / VPU 89), (1,0) is the
+# convert.u4 unpack (202 words / 101 cw / VPU 57), (1,1) adds the wide
+# f32 epilogue (204 words / 98 cw / VPU 50), (0,1) isolates Item 2
+# (210 words / 104 cw / VPU 82). All four 0 VLM / 0 SLM.
+foreach(_h248 "gemv_q4_k_u4cvt_base;0;0" "gemv_q4_k_u4cvt;1;0"
+              "gemv_q4_k_u4cvt_epix2;1;1" "gemv_q4_k_epix2;0;1")
+    list(GET _h248 0 _h248_name)
+    list(GET _h248 1 _h248_u4)
+    list(GET _h248 2 _h248_epi)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${_h248_name}_gaudi2.o
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
+                -DU4CVT=${_h248_u4} -DEPI_X2=${_h248_epi}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_k_u4cvtprobe_gaudi2.c
+                -o ./${_h248_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_k_u4cvtprobe_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${_h248_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${_h248_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${_h248_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${_h248_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${_h248_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${_h248_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${_h248_name}_gaudi2.tpcasm)
+endforeach()
+
 # 2026-11-13 h223: the q4_0 decode body on 512-row items (RB=4 x 128 rows), 4
 # consecutive k per chunk, packed activation plane + the REAL shuffle indices +
 # the acc16 zp MAC (v_i8_mac_x2_zp_acc16_b, -8). Opt-in by name
@@ -2361,3 +2395,34 @@ if (Python3_Interpreter_FOUND)
 else()
     message(STATUS "h227: Python3 not found -- elf_manifest_drift not registered")
 endif()
+
+# 2026-11-14 h248 ablation: the per-row mask pick in the FA body. The shipped
+# body turns mask[r] into a vector with sel_eq + a full 64-lane reduce, PER KEY
+# ROW -- a second serial reduction beside the dot's. MASK_SCALAR=0 is the
+# shipped body (the control, must reproduce 1504 words / 6 loops);
+# MASK_SCALAR=1 reads the same element with one broadcast scalar load.
+foreach(mask_scalar 0 1)
+    if(mask_scalar)
+        set(ms_name flash_attn_ext_f32_maskscalar)
+    else()
+        set(ms_name flash_attn_ext_f32_maskscalar_base)
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${ms_name}_gaudi2.o
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DMASK_SCALAR=${mask_scalar}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_maskscalar_gaudi2.c
+                -o ./${ms_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_maskscalar_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${ms_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${ms_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${ms_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${ms_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${ms_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${ms_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${ms_name}_gaudi2.tpcasm)
+endforeach()
