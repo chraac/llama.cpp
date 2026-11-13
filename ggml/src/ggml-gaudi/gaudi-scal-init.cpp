@@ -1027,9 +1027,24 @@ bool scal_init_write_hbm(int fd, const hbm_pool & pool, uint32_t core_id, const 
         return true;
     }
 
-    const uint64_t src_va =
-        hlthunk_host_memory_map(fd, const_cast<uint8_t *>(img.hbm.data()), 0, img.hbm.size());
+    // h244: map a page-aligned staging copy, not the image vector. A
+    // std::vector block is only 16-byte aligned, and the 256 KB
+    // eng_mme_cmpt.bin HBM section is the first source large enough for
+    // hlthunk_host_memory_map to reject it ("host map of the source failed"
+    // on core 31); smaller TPC images have always worked.
+    constexpr size_t kPage = 4096;
+    const size_t     padded = (img.hbm.size() + kPage - 1) & ~(kPage - 1);
+    void *           aligned = nullptr;
+    if (posix_memalign(&aligned, kPage, padded) != 0 || aligned == nullptr) {
+        if (err != nullptr) {
+            *err = "hbm write: aligned staging alloc failed";
+        }
+        return false;
+    }
+    memcpy(aligned, img.hbm.data(), img.hbm.size());
+    const uint64_t src_va = hlthunk_host_memory_map(fd, aligned, 0, padded);
     if (src_va == 0) {
+        free(aligned);
         if (err != nullptr) {
             *err = "hbm write: host map of the source failed";
         }
@@ -1048,6 +1063,7 @@ bool scal_init_write_hbm(int fd, const hbm_pool & pool, uint32_t core_id, const 
         s.free_cb(cb);
     }
     hlthunk_memory_unmap(fd, src_va);
+    free(aligned);
     if (!ok && err != nullptr) {
         *err = "hbm write: LIN_DMA failed";
     }
