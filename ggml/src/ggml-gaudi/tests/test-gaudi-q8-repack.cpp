@@ -210,6 +210,72 @@ void check_repack_q4(uint32_t k, uint32_t n) {
 
 }  // namespace
 
+// h223: the 128-row-block plane. Rebuild every logical k of every row from the
+// packed plane through the kernel's own path -- position 2r / 2r+1 -> lanes
+// r / 128+r, folded -- and compare with ggml's dequantizer. This is the byte
+// contract the blk128 body reads; a layout bug here is what the card spot-check
+// would otherwise report as a lane-map bug (h204).
+void check_repack_q4_blk128(uint32_t k, uint32_t n) {
+    const uint32_t nb    = k / 32;
+    const uint32_t n_pad = (n + 511) / 512 * 512;
+
+    const std::vector<uint8_t> src = make_q4_0(k, n);
+
+    std::vector<uint8_t>  dst_q((size_t) n_pad * (k / 2), 0);
+    std::vector<uint16_t> dst_d((size_t) n_pad * nb, 0);
+    ggml::gaudi::q4_0_blk128_repack_host(src.data(), k, n, n_pad, dst_q.data(), dst_d.data());
+
+    std::vector<float> ref(k);
+    const ggml_type_traits * tr = ggml_get_type_traits(GGML_TYPE_Q4_0);
+    ASSERT_NE(tr, nullptr);
+    ASSERT_NE(tr->to_float, nullptr);
+
+    for (uint32_t row = 0; row < n; row++) {
+        const uint32_t item = row / 512;
+        const uint32_t loc  = row % 512;
+        const uint32_t bi   = loc / 128;
+        const uint32_t r    = loc % 128;
+
+        tr->to_float(src.data() + (size_t) row * nb * 18, ref.data(), k);
+
+        for (uint32_t b = 0; b < nb; b++) {
+            const float d = ggml_fp16_to_fp32((ggml_fp16_t) dst_d[(size_t) b * n_pad + row]);
+            ASSERT_EQ(d, ggml_fp16_to_fp32(q4_block_at(src, nb, row, b)->d))
+                << "row " << row << " block " << b;
+            const size_t base = (size_t) item * (nb * 8192) + (size_t) b * 8192 + (size_t) bi * 2048;
+            for (uint32_t cc = 0; cc < 8; cc++) {
+                const size_t  off = base + (size_t) cc * 256 + 2 * r;
+                const uint8_t ev  = dst_q[off];      // position 2r   (lane r)
+                const uint8_t od  = dst_q[off + 1];  // position 2r+1  (lane 128+r)
+                EXPECT_FLOAT_EQ((float) ((int) (ev & 0x0F) - 8) * d, ref[b * 32 + 4 * cc + 0]);
+                EXPECT_FLOAT_EQ((float) ((int) (ev >> 4) - 8) * d, ref[b * 32 + 4 * cc + 1]);
+                EXPECT_FLOAT_EQ((float) ((int) (od & 0x0F) - 8) * d, ref[b * 32 + 4 * cc + 2]);
+                EXPECT_FLOAT_EQ((float) ((int) (od >> 4) - 8) * d, ref[b * 32 + 4 * cc + 3]);
+            }
+        }
+    }
+
+    // rows [n, n_pad) must stay zero (the caller zero-fills the padded tail).
+    // The plane's flat layout is item-based, so the padded rows' slots must be
+    // addressed through it -- not as row-major m*n_pad+row, which would alias
+    // slots already written for rows < n and report a false failure.
+    for (uint32_t row = n; row < n_pad; row++) {
+        const uint32_t item = row / 512;
+        const uint32_t loc  = row % 512;
+        const uint32_t bi   = loc / 128;
+        const uint32_t r    = loc % 128;
+        for (uint32_t b = 0; b < nb; b++) {
+            const size_t base = (size_t) item * (nb * 8192) + (size_t) b * 8192 + (size_t) bi * 2048;
+            for (uint32_t cc = 0; cc < 8; cc++) {
+                const size_t off = base + (size_t) cc * 256 + 2 * r;
+                ASSERT_EQ(dst_q[off], 0) << "padded row " << row << " block " << b << " cc " << cc;
+                ASSERT_EQ(dst_q[off + 1], 0) << "padded row " << row << " block " << b << " cc " << cc;
+            }
+            ASSERT_EQ(dst_d[(size_t) b * n_pad + row], 0) << "padded row " << row << " block " << b;
+        }
+    }
+}
+
 // The kernel pairs the LOW nibble with element j and the HIGH nibble with
 // element j+16. Rebuild row 0 from the packed plane and compare with ggml's
 // own dequantizer: reading a byte as adjacent elements (the "even/odd"
@@ -248,6 +314,13 @@ TEST(GaudiQ4Repack, TwoBlocksTwoKBlocks) { check_repack_q4(64, 512); }
 TEST(GaudiQ4Repack, DecodeShape) { check_repack_q4(1024, 4096); }
 TEST(GaudiQ4Repack, PaddedTail) { check_repack_q4(64, 300); }
 TEST(GaudiQ4Repack, SingleRow) { check_repack_q4(32, 1); }
+
+// h223: the 128-row-block plane round-trips every logical k against ggml.
+TEST(GaudiQ4Blk128Repack, OneItemOneKBlock) { check_repack_q4_blk128(32, 512); }
+TEST(GaudiQ4Blk128Repack, TwoItemsTwoKBlocks) { check_repack_q4_blk128(64, 1024); }
+TEST(GaudiQ4Blk128Repack, DecodeShape) { check_repack_q4_blk128(1024, 4096); }
+TEST(GaudiQ4Blk128Repack, PaddedTail) { check_repack_q4_blk128(64, 600); }
+TEST(GaudiQ4Blk128Repack, SingleRowWideItem) { check_repack_q4_blk128(32, 1); }
 
 // ---- MXFP4 (K19) ----------------------------------------------------------
 

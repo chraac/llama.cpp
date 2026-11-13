@@ -8317,11 +8317,22 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
         printf("[%s FAIL] unknown GAUDI_SPMU_Q4X_BODY '%s' (q4_0 | q4_0_zp | q4_k | q5_k)\n", tag, body);
         return false;
     }
+    // h223: the 128-row-block / 512-row-item body lives on a different weight
+    // plane (4 consecutive k per chunk, [bi][cc][256 B]) and a packed activation
+    // plane; selected by kernel-name prefix, like the h204 acc16 arm.
+    const char * const q4x_kernel_early = getenv("GAUDI_SPMU_Q4X_KERNEL");
+    const bool         blk128 =
+        q4x_kernel_early != nullptr && strncmp(q4x_kernel_early, "ggml_gemv_q4_0_blk128", 21) == 0;
+    if (blk128 && f.kind != 0) {
+        printf("[%s FAIL] blk128 is q4_0-family only (kind %d)\n", tag, f.kind);
+        return false;
+    }
     const uint32_t k = gemv_env_u32("GAUDI_Q4X_K", 14336);
     const uint32_t n = gemv_env_u32("GAUDI_Q4X_N", 4096);
     f.warm           = gemv_env_u32("GAUDI_SPMU_WARMUP", 3);
-    if (k == 0 || n == 0 || k % 32 != 0 || n % 256 != 0) {
-        printf("[%s FAIL] bad q4x shape (K %u must be %%32, N %u must be %%256)\n", tag, k, n);
+    if (k == 0 || n == 0 || k % 32 != 0 || n % 256 != 0 || (blk128 && n % 512 != 0)) {
+        printf("[%s FAIL] bad q4x shape (K %u must be %%32, N %u must be %%256%s)\n", tag, k, n,
+               blk128 ? " and %%512" : "");
         return false;
     }
     const uint32_t nb = k / 32;
@@ -8352,7 +8363,7 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
 
     const bool     affine  = f.kind != 0;              // q4_K / q5_K carry x_s + w_m
     const bool     bytewise = f.kind == 2;             // q5_K: one byte per element
-    const uint64_t xq_bytes = k;
+    const uint64_t xq_bytes = blk128 ? (uint64_t) nb * 1024 : k;  // packed: 4 x 256 B per 32-k block
     const uint64_t xd_bytes = (uint64_t) nb * 4;       // f32 per 32-block
     const uint64_t xs_bytes = affine ? (uint64_t) nb * 4 : 0;
     const uint64_t wq_bytes = (uint64_t) (bytewise ? k : k / 2) * n;
@@ -8377,7 +8388,8 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
         }  // handles leak with the process (bring-up rung)
     }
 
-    std::vector<int8_t>    xq(k);
+    std::vector<int8_t>    act(k);                     // logical activation (reference)
+    std::vector<int8_t>    xq((size_t) xq_bytes);      // upload plane (packed for blk128)
     std::vector<float>     xd(nb);
     std::vector<float>     xs(affine ? nb : 0, 0.0f);
     std::vector<uint8_t>   wq((size_t) wq_bytes);
@@ -8385,14 +8397,27 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
     std::vector<uint16_t>  wm(affine ? (size_t) n * nb : 0);
     std::vector<float>     out(n, -1.0f);
     for (uint32_t kk = 0; kk < k; kk++) {
-        xq[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
+        act[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
+    }
+    if (blk128) {
+        // packed plane: per 32-k block 4 x 256 B, byte l of vector j holds
+        // act[8j + (l&7)] (each k replicated 32x within a 256-B vector).
+        for (uint32_t jj = 0; jj < nb * 4; jj++) {
+            for (uint32_t l = 0; l < 256; l++) {
+                xq[(size_t) jj * 256 + l] = act[8 * jj + (l & 7)];
+            }
+        }
+    } else {
+        for (uint32_t kk = 0; kk < k; kk++) {
+            xq[kk] = act[kk];
+        }
     }
     for (uint32_t b = 0; b < nb; b++) {
         xd[b] = 0.5f + (float) (b % 5) * 0.25f;
         if (affine) {  // the quantized block SUM, exact against the MAC operand
             int sum = 0;
             for (uint32_t j = 0; j < 32; j++) {
-                sum += xq[b * 32 + j];
+                sum += act[b * 32 + j];
             }
             xs[b] = (float) sum;
         }
@@ -8410,6 +8435,32 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
     const bool         acc16_map  =
         (q4x_kernel != nullptr && strncmp(q4x_kernel, "ggml_gemv_q4_0_acc16c2", 22) == 0) ||
         (row_map != nullptr && strcmp(row_map, "acc16") == 0);
+    if (blk128) {
+        // 4 CONSECUTIVE k per chunk: per (512-row item, 32-k block) 8192 B =
+        // [bi][cc][256 B]; position 2rr = row (128*bi+rr) byte 2cc, position
+        // 2rr+1 = byte 2cc+1 (k 4cc..4cc+3). The permutation lives entirely in
+        // this plane: d and the output stay in natural row order, and the body's
+        // fold (lane rr + lane 128+rr) sums all four k of row r.
+        for (uint32_t r = 0; r < n; r++) {
+            const uint32_t item = r / 512, loc = r % 512;
+            const uint32_t bi = loc / 128, rr = loc % 128;
+            for (uint32_t b = 0; b < nb; b++) {
+                const uint32_t k0 = b * 32;
+                const size_t   base = (size_t) item * (nb * 8192) + (size_t) b * 8192 + (size_t) bi * 2048;
+                for (uint32_t cc = 0; cc < 8; cc++) {
+                    const uint32_t e  = k0 + 4 * cc;
+                    const uint8_t  c0 = (uint8_t) ((r * 3 + (e + 0) * 5) & cw);
+                    const uint8_t  c1 = (uint8_t) ((r * 3 + (e + 1) * 5) & cw);
+                    const uint8_t  c2 = (uint8_t) ((r * 3 + (e + 2) * 5) & cw);
+                    const uint8_t  c3 = (uint8_t) ((r * 3 + (e + 3) * 5) & cw);
+                    const size_t   off = base + (size_t) cc * 256 + 2 * rr;
+                    wq[off]     = (uint8_t) (c0 | (c1 << 4));
+                    wq[off + 1] = (uint8_t) (c2 | (c3 << 4));
+                }
+                wd[(size_t) b * n + r] = ggml_fp32_to_fp16(0.25f + (float) ((r * 13 + b * 7) % 9) * 0.125f);
+            }
+        }
+    } else
     for (uint32_t r = 0; r < n; r++) {
         const uint32_t blk = r / 256, loc = r % 256;
         const uint32_t row = acc16_map
@@ -8470,9 +8521,9 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
 
     f.d = {};
     f.d.kernel_name   = f.kname.c_str();
-    f.d.index_space[0] = (n + 255) / 256;
+    f.d.index_space[0] = blk128 ? (n + 511) / 512 : (n + 255) / 256;
     f.d.index_space[1] = 1;  // an unset dim1 empties the column loop (K16)
-    f.d.tensors[0]     = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+    f.d.tensors[0]     = { xq_va, { blk128 ? (uint32_t) ((uint64_t) nb * 1024) : k, 1, 0, 0, 0 }, 1, {} };
     f.d.tensors[1]     = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
     uint32_t           ti = 2;
     if (affine) {
@@ -8502,7 +8553,7 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
                 for (uint32_t j = 0; j < 32; j++) {
                     const uint32_t kk = b * 32 + j;
                     const int      code = (row * 3 + kk * 5) & cw;
-                    blk_sum += (double) xq[kk] * (f.kind == 0 ? (code - 8) : code);
+                    blk_sum += (double) act[kk] * (f.kind == 0 ? (code - 8) : code);
                 }
                 const float wdv = ggml_fp16_to_fp32(wd[(size_t) b * n + row]);
                 if (affine) {

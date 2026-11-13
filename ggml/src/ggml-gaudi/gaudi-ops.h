@@ -130,6 +130,14 @@ bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uin
 void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                       uint16_t * dst_d);
 
+// host-side Q4_0 permutation for the 128-row-block body (h223): 4 CONSECUTIVE
+// k per chunk, [bi 0..3][cc 0..7][256 B] per (512-row item, 32-k block),
+// position 2r = row (128*bi + r) byte 2cc, position 2r+1 = byte 2cc+1. Same
+// byte volume as q4_0_repack_host. n_pad must be a 512-row multiple; rows
+// [n, n_pad) are the caller's zero fill.
+void q4_0_blk128_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                             uint16_t * dst_d);
+
 // create-or-get the Q6_K pair the int8 GEMV reads (D1). Same cache and row
 // interleave as Q8_0; the packed plane is one byte per element holding the raw
 // 6-bit code (the -32 zero point rides in the kernel's MAC) and the scale plane

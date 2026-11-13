@@ -105,6 +105,58 @@ void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
     }
 }
 
+// Q4_0 blk128 (h223): the plane for the 128-row-block / 512-row-item body
+// (gemv_q4_0_blk128shufprobe). Same byte volume as q4_0_repack_host, a
+// different permutation. The k layout changes to 4 CONSECUTIVE k per chunk
+// (h222 §"Plan corrections" 1), so the two nibbles of a byte are adjacent k,
+// not k / k+16 — that is what lets one packed activation vector feed four
+// row blocks through v_i8_shuffle_b.
+//
+// Per (512-row item, 32-k block) the chunk is 8192 B = [bi 0..3][cc 0..7][256 B];
+// each 256-B chunk holds 128 rows x 2 packed bytes:
+//   position 2r      = row (128*bi + r) byte 2cc      (k 4cc,   4cc+1)
+//   position 2r + 1  = row (128*bi + r) byte 2cc + 1  (k 4cc+2, 4cc+3)
+// The acc16 operand map is lane = 128*(p&1) + (p>>1), so position 2r folds to
+// accumulator lane r and position 2r+1 to lane 128+r; the body's fold
+// (ia.v1 + ia.v2 = lane r + lane 128+r) then sums all four consecutive k of
+// row r. So byte 2cc = code(4cc) | code(4cc+1) << 4 and
+// byte 2cc+1 = code(4cc+2) | code(4cc+3) << 4, where code(e) is ggml's raw
+// q4_0 code (dequant = (code - 8) * d; the -8 is the kernel's zp immediate).
+// Flat q index: item*(nb*8192) + b*8192 + bi*2048 + cc*256 + 2r (+1).
+// n_pad must be a 512-row multiple (RB=4); rows [n, n_pad) stay zero.
+void q4_0_blk128_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
+                             uint16_t * dst_d) {
+    const uint32_t  nb = k / 32;
+    const uint8_t * s  = (const uint8_t *) src;
+
+    for (uint32_t row = 0; row < n; ++row) {
+        const uint32_t item = row / 512;  // 512-row item (kernel rb)
+        const uint32_t loc  = row % 512;
+        const uint32_t bi   = loc / 128;  // row block within the item
+        const uint32_t r    = loc % 128;  // row within the block
+        const uint8_t * blk_src = s + (size_t) row * nb * 18;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint8_t * blk_data = blk_src + (size_t) b * 18;
+            memcpy(&dst_d[(size_t) b * n_pad + row], blk_data, 2);  // fp16 scale, verbatim
+            const uint8_t * qs = blk_data + 2;
+            const size_t base = (size_t) item * (nb * 8192) + (size_t) b * 8192 + (size_t) bi * 2048;
+            for (uint32_t cc = 0; cc < 8; ++cc) {
+                // element e = 4cc..4cc+3; ggml keeps e<16 in the low nibble of
+                // qs[e] and e>=16 in the high nibble of qs[e-16].
+                const uint8_t * q = (cc < 4) ? (qs + 4 * cc) : (qs + 4 * cc - 16);
+                const int       sh = (cc < 4) ? 0 : 4;
+                const uint8_t c0 = (uint8_t) ((q[0] >> sh) & 0x0F);  // element 4cc
+                const uint8_t c1 = (uint8_t) ((q[1] >> sh) & 0x0F);  // element 4cc+1
+                const uint8_t c2 = (uint8_t) ((q[2] >> sh) & 0x0F);  // element 4cc+2
+                const uint8_t c3 = (uint8_t) ((q[3] >> sh) & 0x0F);  // element 4cc+3
+                const size_t  off = base + (size_t) cc * 256 + 2 * r;
+                dst_q[off]     = (uint8_t) (c0 | (c1 << 4));
+                dst_q[off + 1] = (uint8_t) (c2 | (c3 << 4));
+            }
+        }
+    }
+}
+
 // MXFP4 (K19): ggml's block is {uint8_t e; uint8_t qs[16]} (17 B, QK=32) and
 // dequantize_row_mxfp4 reads qs[j] as element j (low nibble) and element j+16
 // (high nibble) with value = kvalues_fp4[nibble] * 2^(e-128). kvalues_fp4 is

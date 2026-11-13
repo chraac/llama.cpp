@@ -1260,6 +1260,30 @@ foreach(u4cvt 0 1)
                 ${CMAKE_CURRENT_BINARY_DIR}/${u4_name}_gaudi2.tpcasm)
 endforeach()
 
+# 2026-11-13 h223: the q4_0 decode body on 512-row items (RB=4 x 128 rows), 4
+# consecutive k per chunk, packed activation plane + the REAL shuffle indices +
+# the acc16 zp MAC (v_i8_mac_x2_zp_acc16_b, -8). Opt-in by name
+# (GGML_SPMU_Q4X_KERNEL=ggml_gemv_q4_0_blk128shuf); nothing ships. The fixture
+# (gaudi-bringup spmu_probe) builds the matching plane keyed on this prefix.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128shuf_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_blk128shufprobe_gaudi2.c
+            -o ./gemv_q4_0_blk128shuf_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_blk128shufprobe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128shuf_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_q4_0_blk128shuf_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128shuf_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128shuf_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_q4_0_blk128shuf-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128shuf_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128shuf_gaudi2.tpcasm)
+
 # 2026-11-12 h208 ablation ladder: the same fair body with (a) no
 # widen/merge/scale (mac-only, raw short stores) and (b) no MAC (the
 # load/nibble skeleton, raw char stores). Wrong arithmetic by design;
