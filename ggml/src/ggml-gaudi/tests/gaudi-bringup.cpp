@@ -12241,6 +12241,530 @@ int rung_host_map() {
     return 0;
 }
 
+// poll_gate (h216) — the S12 host→TPC mailbox wake probe: does a TPC's cached
+// scalar load observe a host-mapped write, and what does the wake cost?
+//
+// The rungs split the two halves: host_map maps a host page but runs add_f32
+// through the production launcher; tpc_launch loads a path ELF but has no
+// host-mapped operand. This rung does both with the h213 scratch kernel
+// (dev/tmp_h213/s12_poll_exit_gaudi2.c, kept as a PATH ELF — no registration):
+//
+//   main(tensor flag, tensor out)      flag = the host page, out = a device word
+//     repeat: cache_invalidate(SW_D); v = s_i32_ld_g(flag); if (v == 1) break
+//     (cap 1<<30) -> s_i32_st_g(out, v)
+//
+// Descriptor: tensors[0] = flag (the hlthunk-mapped host VA, 1 x i32),
+// tensors[1] = out (device memory, 1 x i32); the sync object adds 1 to the
+// dcore's SM SOB when the descriptor retires — so_signal card-proved that the
+// engine's retire write lands there, and READBLOCK is the only host read path
+// for SM space, so that SOB is the completion observable.
+//
+//   control arm  flag = 1 before the launch (a normal launch): proves the path
+//                (ELF, descriptor, host-aperture read, SOB increment) and
+//                gives the launch-cost floor with the same instrument
+//   wake arm     flag = 0; the host sleeps a measured interval, stores 1, and
+//                the time to SOB == 1 is the wake. `out`, read back after the
+//                CS retires, must be 1: the exit store carries the host's
+//                value, which is falsifier A's gate (h216 plan)
+//
+// The instrument's resolution is one READBLOCK sample; the rung measures that
+// cadence on an idle device first, so a wake below it is reported as
+// unresolvable rather than as a small number.
+//
+// A poll that never exits is the risk: the host wall-clock timeout fires, the
+// rung stores 1 to release it and waits a bounded time. If the CS still does
+// not retire the mapping and the fd are deliberately NOT torn down (an unmap
+// under a live TPC load faults the card; an fd close resets the device, ~40 s
+// recovery) — falsifier C.
+//
+//   GAUDI_TPC_TEXT        poll ELF (the tpc_launch/s11_kernel_path override;
+//                         default kernels/s12_poll_exit_gaudi2.o)
+//   GAUDI_POLL_ARM        both (default) | control | wake
+//   GAUDI_POLL_DELAY_US   host sleep between the async submit and the store
+//                         (default 2000)
+//   GAUDI_POLL_TIMEOUT_US wall-clock budget for the SOB to move after the
+//                         store (default 2000000)
+//   GAUDI_POLL_RELEASE_US after a timeout: store 1, then wait this long for the
+//                         CS to retire (default 3000000)
+//   GAUDI_POLL_REPS       launches per arm (default 3)
+//   GAUDI_POLL_OUT_DRAM   1 = allocate `out` in device HBM instead of SRAM
+//   GAUDI_POLL_SOB        SOB slot override (default: the process SM pool)
+static double poll_median(std::vector<double> v) {
+    if (v.empty()) {
+        return -1.0;
+    }
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+int rung_poll_gate() {
+    if (on_stub()) {
+        // the stub journals packets and models no TPC scalar path, so there is
+        // nothing here to assert about device state
+        printf("[POLL SKIP] card-only probe (the stub has no TPC engine); run on the card\n");
+        return 0;
+    }
+
+    char                 path[640];
+    tpc_elf              poll_k;
+    std::vector<uint8_t> poll_elf;  // tpc_binary views into this: keep it alive
+    s11_kernel_path("GAUDI_TPC_TEXT", "s12_poll_exit_gaudi2.o", path, sizeof(path));
+    if (!s11_load_elf(path, poll_elf, poll_k)) {
+        return 1;
+    }
+    if (poll_k.tpc_binary_size == 0 || poll_k.tpc_binary_size > 0x8000) {
+        printf("[POLL FAIL] .text %u B does not fit the 0x8000 kernel slot\n", poll_k.tpc_binary_size);
+        return 1;
+    }
+
+    const char * arm_env = getenv("GAUDI_POLL_ARM");
+    const std::string arm = (arm_env != nullptr && arm_env[0] != '\0') ? arm_env : "both";
+    if (arm != "both" && arm != "control" && arm != "wake") {
+        printf("[POLL FAIL] bad GAUDI_POLL_ARM '%s' (both | control | wake)\n", arm.c_str());
+        return 1;
+    }
+    const uint32_t reps       = gemv_env_u32("GAUDI_POLL_REPS", 3);
+    const uint32_t delay_us   = gemv_env_u32("GAUDI_POLL_DELAY_US", 2000);
+    const uint64_t timeout_us = gemv_env_u32("GAUDI_POLL_TIMEOUT_US", 2000000);
+    const uint64_t release_us = gemv_env_u32("GAUDI_POLL_RELEASE_US", 3000000);
+    const bool     out_dram   = gemv_env_u32("GAUDI_POLL_OUT_DRAM", 0) != 0;
+
+    const uint32_t qid   = g_qid_override ? g_qid_override : 20u;  // dcore0/TPC0 (tpc_launch's)
+    const uint32_t dcore = gaudi2_qid_dcore(qid);
+    if (dcore > 3) {
+        printf("[POLL FAIL] qid %u has no dcore SM\n", qid);
+        return 1;
+    }
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[POLL FAIL] open\n");
+        return 1;
+    }
+    hlthunk_session s;
+    if (!s.attach(fd)) {
+        printf("[POLL FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    // raw CBs on a device whose FW is absent: the sched-ARC envelope faults
+    // with these SM addresses (fence_multi/so_signal convention)
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+
+    hlthunk_hw_ip_info hw{};
+    if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
+        printf("[POLL FAIL] hw_ip\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t sram = hw.sram_base_address;
+
+    // One host page, mapped into the device MMU by hlthunk_host_memory_map
+    // through the shared helper (which also carries the page-alignment retry
+    // that host_map's unaligned arm proved the KMD needs).
+    void * page = nullptr;
+    if (posix_memalign(&page, 4096, 4096) != 0 || page == nullptr) {
+        printf("[POLL FAIL] host page\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    memset(page, 0, 4096);
+    const uint64_t flag_va = gaudi_host_map(fd, page, 4096, page);
+    if (flag_va == 0) {
+        printf("[POLL FAIL] host map\n");
+        free(page);
+        hlthunk_close(fd);
+        return 1;
+    }
+    printf("[POLL INFO] host page %p -> va 0x%llx (%s)\n", page, (unsigned long long) flag_va,
+           flag_va == (uint64_t) (uintptr_t) page ? "identity" : "driver VA");
+
+    // device `out` word: SRAM by default (so_signal's store target), HBM opt-in
+    uint64_t out_va = sram + 0x10000;
+    uint64_t out_h  = 0;
+    if (out_dram) {
+        out_h  = hlthunk_device_memory_alloc(fd, 64, 0, true, false);
+        out_va = out_h != 0 ? hlthunk_device_memory_map(fd, out_h, 0) : 0;
+        if (out_va == 0) {
+            printf("[POLL FAIL] HBM alloc for out\n");
+            gaudi_host_unmap(page);
+            free(page);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+    const uint64_t k_va      = sram + 0x00000;
+    const uint64_t cb_reset  = sram + 0x20000;
+    const uint64_t cb_launch = sram + 0x24000;
+
+    // completion SOB: a slot from the process SM pool (a raw id may belong to
+    // the driver's own completion machinery)
+    uint32_t so_slot = 0;
+    const char * so_env = getenv("GAUDI_POLL_SOB");
+    if (so_env != nullptr && so_env[0] != '\0') {
+        so_slot = (uint32_t) strtoul(so_env, nullptr, 0) & 0x1FF;
+    } else {
+        smsync::sm_ids & pool = smsync::sm_ids::instance();
+        if (!pool.ensure(fd, dcore, &hw)) {
+            printf("[POLL FAIL] SM id pool dcore %u\n", dcore);
+            gaudi_host_unmap(page);
+            free(page);
+            hlthunk_close(fd);
+            return 1;
+        }
+        so_slot = pool.acquire(dcore, 1).sob;
+    }
+    // desc.so.addr is the 32-bit QMAN SO offset; the absolute SM window it
+    // names is 0x1000007F | that offset (so_signal/README §S26 addr notes)
+    constexpr uint64_t SM_LOW = 0x1000007F00000000ull;
+    const uint32_t     so_off = gaudi_so_addr(dcore, so_slot);
+    const uint64_t     so_abs = SM_LOW | (uint64_t) so_off;
+    printf("[POLL INFO] qid %u dcore %u; SO slot %u off 0x%08x -> 0x%llx; kernel %s .text %u B\n",
+           qid, dcore, so_slot, so_off, (unsigned long long) so_abs, poll_k.kernel_name.c_str(),
+           poll_k.tpc_binary_size);
+
+    // ---- descriptors and CBs ----
+    tpc::desc d = {};
+    d.tensors[0] = tpc::make_tensor_1d(flag_va, 1, 4);  // flag: the HOST page
+    d.tensors[1] = tpc::make_tensor_1d(out_va, 1, 4);   // out: the device word
+    d.so.message = 0x80000001u;  // add 1 on retire (so_signal's card-proven form)
+    d.so.addr    = so_off;
+    d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
+    d.k.kernel_base_hi = (uint32_t) (k_va >> 32);
+    d.k.tid[0][0]      = 0;
+    d.k.tid[0][1]      = 1;  // ONE work item: one TPC thread polls
+    d.k.kernel_config  = tpc::default_kernel_config(0);
+    d.k.kernel_id      = 0;
+
+    cb::builder launch_cb;
+    tpc::build_program(launch_cb, d, k_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true);
+    launch_cb.align_to(64);
+
+    // SOB reset: two msg_long writes, submitted and WAITED separately so a
+    // stale value from the previous arm cannot be read as this arm's completion
+    cb::builder reset_cb;
+    reset_cb.msg_long(so_abs, sm_objs::SOB_LONG_RESET, cb::barrier::none);
+    reset_cb.msg_long(so_abs, 0, cb::barrier::none);
+    reset_cb.align_to(4096);  // smoke's rule: the QMAN never fetches a short CB
+
+    if (g_dump) {
+        printf("%s", tpc::desc_dump(d, 2, "s12_poll_exit").c_str());
+        dump_cb("poll_launch", launch_cb.bytes().data(), launch_cb.bytes().size());
+        dump_cb("poll_reset", reset_cb.bytes().data(), reset_cb.bytes().size());
+    }
+
+    const int32_t zero_word = 0;
+    bool ok = sram_write(fd, s, k_va, poll_k.tpc_binary, poll_k.tpc_binary_size, "kernel") &&
+              sram_write(fd, s, out_va, &zero_word, sizeof(zero_word), "out") &&
+              sram_write(fd, s, cb_reset, reset_cb.bytes().data(), reset_cb.bytes().size(), "cb_reset") &&
+              sram_write(fd, s, cb_launch, launch_cb.bytes().data(), launch_cb.bytes().size(), "cb_launch");
+    if (!ok) {
+        printf("[POLL FAIL] staging\n");
+        gaudi_host_unmap(page);
+        free(page);
+        if (out_dram) {
+            hlthunk_memory_unmap(fd, out_va);
+            hlthunk_device_memory_free(fd, out_h);
+        }
+        hlthunk_close(fd);
+        return 1;
+    }
+    // the CB is what the QMAN executes: a zeroed one yields kernel_base = 0 and
+    // the TPC dies in tpc_illegal_instruction / ECC at 0 (s11's readback gate)
+    {
+        std::vector<uint8_t> back(poll_k.tpc_binary_size, 0);
+        if (!sram_read(fd, s, k_va, back.data(), back.size()) ||
+            memcmp(back.data(), poll_k.tpc_binary, back.size()) != 0) {
+            printf("[POLL FAIL] kernel .text at 0x%llx does not read back\n", (unsigned long long) k_va);
+            gaudi_host_unmap(page);
+            free(page);
+            if (out_dram) {
+                hlthunk_memory_unmap(fd, out_va);
+                hlthunk_device_memory_free(fd, out_h);
+            }
+            hlthunk_close(fd);
+            return 1;
+        }
+        std::vector<uint8_t> cbk(launch_cb.bytes().size(), 0);
+        if (!sram_read(fd, s, cb_launch, cbk.data(), cbk.size()) ||
+            memcmp(cbk.data(), launch_cb.bytes().data(), cbk.size()) != 0) {
+            printf("[POLL FAIL] launch CB at 0x%llx does not read back\n", (unsigned long long) cb_launch);
+            gaudi_host_unmap(page);
+            free(page);
+            if (out_dram) {
+                hlthunk_memory_unmap(fd, out_va);
+                hlthunk_device_memory_free(fd, out_h);
+            }
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    const uint32_t reset_size  = (uint32_t) reset_cb.bytes().size();
+    const uint32_t launch_size = (uint32_t) launch_cb.bytes().size();
+
+    // ---- instrument cadence: the SOB is only readable through READBLOCK, so
+    // the wake's resolution is one sample. Measure it on the idle device. ----
+    double so_cadence = 0.0;
+    {
+        constexpr uint32_t CAL_N = 200;
+        uint32_t           warm  = 0;
+        const auto         tc0   = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < CAL_N; i++) {
+            gaudi_cfg_read(fd, so_abs, &warm);
+        }
+        so_cadence = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0)
+                         .count() /
+                     CAL_N;
+        printf("[POLL INFO] SOB read cadence %.2f us/sample (n=%u, SET_MODE+READBLOCK); initial "
+               "0x%08x\n", so_cadence, CAL_N, warm);
+    }
+
+    const auto so_reset = [&]() -> bool {
+        const uint64_t seq  = s.submit_at(cb_reset, reset_size, qid);
+        uint32_t       st   = 0;
+        const bool     done = seq != 0 && s.wait(seq, g_timeout_us, &st);
+        uint32_t       v    = 0xFFFFFFFFu;
+        const bool     rb   = gaudi_cfg_read(fd, so_abs, &v);
+        const bool     zero = done && rb && v == 0;
+        printf("[POLL INFO] SO reset: seq %llu status %u, SO 0x%llx reads 0x%08x%s\n",
+               (unsigned long long) seq, st, (unsigned long long) so_abs, rb ? v : 0,
+               !done ? " [CS not retired]" : (!rb ? " [read failed]" : ""));
+        return zero;
+    };
+
+    // time from t0 to SOB >= 1; -1 = the budget expired
+    const auto poll_so = [&](std::chrono::steady_clock::time_point t0, uint64_t budget_us,
+                             uint64_t * samples) -> double {
+        for (;;) {
+            uint32_t v = 0;
+            if (samples != nullptr) {
+                (*samples)++;
+            }
+            if (gaudi_cfg_read(fd, so_abs, &v) && v >= 1u) {
+                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0)
+                    .count();
+            }
+            if ((uint64_t) std::chrono::duration<double, std::micro>(
+                    std::chrono::steady_clock::now() - t0).count() >= budget_us) {
+                return -1.0;
+            }
+        }
+    };
+
+    struct arm_result {
+        double   launch_us = -1.0;  // control: submit -> SOB == 1
+        double   wake_us   = -1.0;  // wake: store -> SOB == 1 (-1 = never)
+        double   delay_us  = -1.0;  // wake: submit -> store (measured sleep)
+        uint32_t out       = 0xFFFFFFFFu;
+        bool     released  = false;  // the timeout path stored 1 to release the poll
+        bool     observed  = false;  // the exit store carried the host's 1
+        bool     completed = false;  // the CS retired
+        bool     timeout   = false;  // the SOB did not move inside the budget
+    };
+
+    bool wedged = false;
+    const auto run_arm = [&](bool preset, uint64_t * samples) -> arm_result {
+        arm_result r;
+        memset(page, 0, 4096);
+        if (preset) {
+            ((volatile int32_t *) page)[0] = 1;  // a normal launch: the kernel exits at once
+        }
+        if (!so_reset()) {
+            r.timeout = true;
+            return r;
+        }
+        if (!sram_write(fd, s, out_va, &zero_word, sizeof(zero_word), "out")) {
+            r.timeout = true;
+            return r;
+        }
+
+        const auto     t_submit = std::chrono::steady_clock::now();
+        const uint64_t seq      = s.submit_at(cb_launch, launch_size, qid);
+        if (seq == 0) {
+            printf("[POLL FAIL] launch submit (%s arm)\n", preset ? "control" : "wake");
+            r.timeout = true;
+            return r;
+        }
+
+        double elapsed = -1.0;
+        if (preset) {
+            elapsed       = poll_so(t_submit, timeout_us, samples);
+            r.launch_us   = elapsed;
+            r.timeout     = elapsed < 0.0;
+        } else {
+            usleep((useconds_t) delay_us);
+            const auto t_store = std::chrono::steady_clock::now();
+            r.delay_us         = std::chrono::duration<double, std::micro>(t_store - t_submit).count();
+            ((volatile int32_t *) page)[0] = 1;  // THE WAKE
+            elapsed   = poll_so(t_store, timeout_us, samples);
+            r.wake_us = elapsed;
+            if (elapsed < 0.0) {
+                // release the poll so a coherence failure cannot wedge the queue
+                // for the kernel's whole 1<<30 cap
+                r.timeout  = true;
+                r.released = true;
+                printf("[POLL WARN] wake: SO did not move within %llu us; storing 1 to release the "
+                       "poll and waiting %llu us\n", (unsigned long long) timeout_us,
+                       (unsigned long long) release_us);
+                ((volatile int32_t *) page)[0] = 1;
+                const double after = poll_so(std::chrono::steady_clock::now(), release_us, samples);
+                // the second store's latency is NOT the wake: keep the budget as a
+                // LOWER BOUND so a released rep can never read as a small number
+                r.wake_us = after >= 0.0 ? (double) timeout_us : -1.0;
+                printf("[POLL INFO] release poll: SO moved after %.2f us of the release store%s\n",
+                       after, after >= 0.0 ? "" : " (never)");
+            }
+        }
+
+        if (!preset && r.wake_us < 0.0) {
+            // still no completion: leave everything armed (see the header)
+            wedged = true;
+            printf("[POLL RESULT] arm=wake out=unknown completed=0 (the CS never retired)\n");
+            return r;
+        }
+
+        uint32_t       st = 0;
+        r.completed       = s.wait(seq, g_timeout_us, &st);
+        uint32_t v        = 0xFFFFFFFFu;
+        if (sram_read(fd, s, out_va, &v, sizeof(v))) {
+            r.out = v;
+        }
+        r.observed = r.out == 1u;  // the gate: the exit store carries the host's 1
+        printf("[POLL RESULT] arm=%s out=%d so=1 status=%u completed=%d observed=%d\n",
+               preset ? "control" : "wake", r.out == 0xFFFFFFFFu ? -1 : (int) r.out, st,
+               r.completed ? 1 : 0, r.observed ? 1 : 0);
+        return r;
+    };
+
+    // ---- arms: control first (an unproven launch never gets to write the SM) ----
+    std::vector<arm_result> ctrl, wake;
+    int                     rc = 0;
+    if (arm == "both" || arm == "control") {
+        for (uint32_t i = 0; i < reps; i++) {
+            arm_result r = run_arm(true, nullptr);
+            ctrl.push_back(r);
+            printf("[POLL RESULT] arm=control rep=%u launch_us=%.2f out=%d\n", i, r.launch_us,
+                   r.out == 0xFFFFFFFFu ? -1 : (int) r.out);
+            if (!r.observed) {
+                rc = 1;
+            }
+            if (wedged || r.timeout) {
+                break;
+            }
+        }
+    }
+
+    bool ctrl_ok   = true;
+    bool wake_ran  = false;
+    bool wake_ok   = true;
+    bool wake_timed_out = false;
+    for (const auto & r : ctrl) {
+        ctrl_ok = ctrl_ok && r.observed;
+    }
+
+    if (arm == "wake" || (arm == "both" && ctrl_ok && !wedged)) {
+        for (uint32_t i = 0; i < reps; i++) {
+            arm_result r = run_arm(false, nullptr);
+            wake.push_back(r);
+            wake_ran = true;
+            printf("[POLL RESULT] arm=wake rep=%u delay_us=%.2f wake_us=%.2f released=%d out=%d "
+                   "observed=%d\n", i, r.delay_us, r.wake_us, r.released ? 1 : 0,
+                   r.out == 0xFFFFFFFFu ? -1 : (int) r.out, r.observed ? 1 : 0);
+            if (!r.observed) {
+                wake_ok = false;
+            }
+            if (r.timeout) {
+                wake_timed_out = true;
+            }
+            if (wedged || r.timeout) {
+                break;
+            }
+        }
+        if (ctrl.empty()) {
+            printf("[POLL WARN] no control launch in this process: the wake is not attributable "
+                   "(the plan's control is the same kernel with the flag pre-set)\n");
+        }
+    } else if (arm == "both") {
+        printf("[POLL WARN] control arm failed: the wake arm is skipped (an unattributed result is "
+               "a rumour)\n");
+        wake_ok = false;
+    }
+
+    // ---- verdict ----
+    std::vector<double> launch_v, wake_v, delay_v;
+    for (const auto & r : ctrl) {
+        if (r.launch_us >= 0.0) {
+            launch_v.push_back(r.launch_us);
+        }
+    }
+    for (const auto & r : wake) {
+        if (r.wake_us >= 0.0) {
+            wake_v.push_back(r.wake_us);
+        }
+        if (r.delay_us >= 0.0) {
+            delay_v.push_back(r.delay_us);
+        }
+    }
+    const double launch_med = poll_median(launch_v);
+    const double wake_med   = poll_median(wake_v);
+    const double delay_med  = poll_median(delay_v);
+    printf("[POLL SUMMARY] control launch median %.2f us (n=%zu); wake median %.2f us (n=%zu), "
+           "host sleep before the store %.2f us; control_ok=%d wake_ok=%d\n", launch_med,
+           launch_v.size(), wake_med, wake_v.size(), delay_med, ctrl_ok ? 1 : 0, wake_ok ? 1 : 0);
+
+    if (wedged) {
+        printf("[POLL VERDICT] FALSIFIER C (safety): the poll did not exit inside its host budget "
+               "even after a release store — the queue is armed, one reset is expected\n");
+        rc = 1;
+    } else if (!ctrl_ok) {
+        printf("[POLL VERDICT] INCONCLUSIVE: the control launch did not retire with out == 1, so the "
+               "launch path (descriptor or host-aperture operand) is unproven\n");
+        rc = 1;
+    } else if (!wake_ran) {
+        printf("[POLL VERDICT] CONTROL ONLY: the launch path is proven (out == 1, SOB moved); the "
+               "wake arm did not run (GAUDI_POLL_ARM=control)\n");
+    } else if (!wake_ok) {
+        printf("[POLL VERDICT] FALSIFIER A (coherence): the TPC never observed the host write (the "
+               "exit store did not carry 1); S12 is not expressible through this path\n");
+        rc = 1;
+    } else {
+        // the plan's cost bar: the per-chunk dispatch the persistent form replaces (0.15 us, h29)
+        const bool below_bar = wake_med >= 0.0 && wake_med < 0.15;
+        printf("[POLL VERDICT] COHERENT%s: the host write was observed (out == 1 on every wake "
+               "rep); wake %.2f us vs control launch %.2f us -> %s\n", ctrl.empty() ? " (UNATTRIBUTED)" : "",
+               wake_med, launch_med,
+               below_bar ? "below the 0.15 us/chunk bar"
+                         : "FALSIFIER B (cost): not below the 0.15 us/chunk dispatch it replaces");
+        if (wake_timed_out) {
+            printf("[POLL INFO] at least one wake rep needed the release store: the write landed "
+                   "after the host budget, so that wake_us is a lower bound, not the latency\n");
+        }
+        printf("[POLL INFO] instrument: SOB sample cadence %.2f us; %s\n", so_cadence,
+               (wake_med >= 0.0 && wake_med < so_cadence)
+                   ? "the wake is BELOW one sample -- that number is a cadence bound, not a "
+                     "resolution; a host-store observable is the sharper next step"
+                   : "the wake is above one sample");
+    }
+
+    // ---- teardown ----
+    if (!wedged) {
+        so_reset();  // leave the SM word at 0 for the next process
+        gaudi_host_unmap(page);
+        free(page);
+        if (out_dram) {
+            hlthunk_memory_unmap(fd, out_va);
+            hlthunk_device_memory_free(fd, out_h);
+        }
+        hlthunk_close(fd);
+    } else {
+        printf("[POLL WARN] the poll is still armed: the host mapping, the SRAM kernel and the fd "
+               "are deliberately NOT torn down (an unmap under a live TPC load faults the card; an "
+               "fd close resets the device, ~40 s recovery)\n");
+    }
+    return rc;
+}
+
 // h60: the FW fields arm 2 reads from the scal stream (gaudi-scal-stream.cpp
 // refresh_fw), read straight from scheduler ARC0's DCCM — the core whose
 // DCCM0 + ACP carry the stream ring. Core 0 is scal's compute_media scheduler
@@ -13720,7 +14244,16 @@ int rung_rms_strided_probe() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_fence0       S26: monitor payload+config+arm (action = write 1 to fence0)\n                  + packet_fence, with a cross-queue SOB as the producer;\n                  GAUDI_S26_NOINC=1 drops the producer as the control;\n                  GAUDI_S26_QID_X/Y pick the waiting queue (the fence id, the\n                  QMAN and the SM all derive from it), GAUDI_S26_FENCE_DEC=0\n                  leaves the counter standing as the proof, and\n                  GAUDI_S26_PROD_DELAY_US holds the producer back (the gate\n                  tracks it). GAUDI_S26_LBWPROBE=1 is the no-fence control:\n                  monitor A's action writes GAUDI_S26_TARGET (fence | an SOB),\n                  monitor B observes, and a fence target is read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK\n  so_signal        S26 carrier publish: does the engine add 1 to its descriptor\n                  sync object when a launch retires? (control launch with\n                  desc.so.message = 0, then 0x80000001, SOB read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK). GAUDI_SOSIG_STORE=1 adds the\n                  kernel-store arm, which is measured not to reach the SM\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  bmon_probe      h86/T20: HL_DEBUG_OP_BMON on a TPC EML bus monitor over the\n                  stream_load plane. GAUDI_BMON_WIN/_MASK are the window and\n                  mask (default: the plane's VA / ~0), GAUDI_BMON_REG the\n                  instance, GAUDI_BMON_BWWIN/_WINCAP/_ID/_CTRL the rest,\n                  GAUDI_BMON_RUNS the launches (default 100); GAUDI_BMON_CFG_BASE\n                  opts into a READBLOCK dump of the block's registers. Prints the\n                  wall-time byte rate; the ioctl has no counter readback on 1.24.x\n  spmu_probe      h86/T20: HL_DEBUG_OP_SPMU on the same stimulus — an idle\n                  sample then a running sample of up to 6 event counters plus\n                  the overflow flag and the 64-bit cycle count.\n                  GAUDI_SPMU_REG/_EV0.._EV2/_EVENTS_N/_PMTRC/_TRC_CTRL/_TRC_EN,\n                  GAUDI_SPMU_RUNS (default 100)\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier);\n                  a multi-token recurrence is GAUDI_GDN_NT=<tokens>\n                  GAUDI_GDN_STEPS=1 (h206: STEPS>1 with NT==1 reuses the\n                  per-(head,token) gates and the reference diverges)\n  rms_strided_probe  h196: the strided RMS_NORM descriptor ({ne1, ne2} index\n                  space + element strides {1, nb1/4, nb2/4}) against its dense\n                  twin on the same logical data, over the sim's three views\n                  (delta q/k conv, attn Q, both-gapped alias). PASS = 3/3\n                  bitwise equal, 0 sentinel-derived cells, fp64 rel err <= 1e-6.\n                  Card-only (fails on the stub/mock; a CPU twin proves nothing)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference;\n                  GAUDI_MME_ARM=1 runs M8 arm 1: step 2's CB plus one fence-0\n                  increment immediate (PACKET_WAIT cycles=0 inc=1), no barrier\n                  and no PACKET_FENCE (retires / fence / output in one run);\n                  GAUDI_MME_ARM=2 runs M8 arm 2: the same CB as a scheduler\n                  ECB list through the scal CCB stream (qid 16 -> ARC31 ->\n                  SCHED_GROUP_MME_COMPUTE); prints the FW state and the\n                  28-byte ring program; inert without an in-process scal init.\n                  GAUDI_MME_CHAIN=1 runs that scal init on the same fd and\n                  process first (arm 2 forced), submits unchanged, and tears it\n                  down after the submit\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0), 12 (TPC dcore1), 41 (PDMA0),\n                    31/32 (the MME QMAN ARCs; 31 is the only real MME here)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_MME_ARM     0 = step 2 as built (default); 1 = M8 arm 1: append the\n                    QMAN fence-0 increment packet (PACKET_WAIT cycles=0 inc=1);\n                    2 = M8 arm 2: the same CB as a scal-CCB ECB list\n  GAUDI_MME_CHAIN   1 = run the scal init on this fd before the arm-2 submit\n                    (forces arm 2; an explicit GAUDI_MME_ARM other than 2 is\n                    rejected), print the FW state before/after init and after\n                    the submit, and run the init teardown after the submit;\n                    default off (the rung is then byte-identical to before)\n  GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS  mme_hello_mul per-step SOB poll\n                    budget (default 200 / 1000)\n  GAUDI_MME_DT      8 = fp16 (default), 9 = bf16 (mme_hello_mul operands)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_fence0       S26: monitor payload+config+arm (action = write 1 to fence0)\n                  + packet_fence, with a cross-queue SOB as the producer;\n                  GAUDI_S26_NOINC=1 drops the producer as the control;\n                  GAUDI_S26_QID_X/Y pick the waiting queue (the fence id, the\n                  QMAN and the SM all derive from it), GAUDI_S26_FENCE_DEC=0\n                  leaves the counter standing as the proof, and\n                  GAUDI_S26_PROD_DELAY_US holds the producer back (the gate\n                  tracks it). GAUDI_S26_LBWPROBE=1 is the no-fence control:\n                  monitor A's action writes GAUDI_S26_TARGET (fence | an SOB),\n                  monitor B observes, and a fence target is read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK\n  so_signal        S26 carrier publish: does the engine add 1 to its descriptor\n                  sync object when a launch retires? (control launch with\n                  desc.so.message = 0, then 0x80000001, SOB read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK). GAUDI_SOSIG_STORE=1 adds the\n                  kernel-store arm, which is measured not to reach the SM\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  bmon_probe      h86/T20: HL_DEBUG_OP_BMON on a TPC EML bus monitor over the\n                  stream_load plane. GAUDI_BMON_WIN/_MASK are the window and\n                  mask (default: the plane's VA / ~0), GAUDI_BMON_REG the\n                  instance, GAUDI_BMON_BWWIN/_WINCAP/_ID/_CTRL the rest,\n                  GAUDI_BMON_RUNS the launches (default 100); GAUDI_BMON_CFG_BASE\n                  opts into a READBLOCK dump of the block's registers. Prints the\n                  wall-time byte rate; the ioctl has no counter readback on 1.24.x\n  spmu_probe      h86/T20: HL_DEBUG_OP_SPMU on the same stimulus — an idle\n                  sample then a running sample of up to 6 event counters plus\n                  the overflow flag and the 64-bit cycle count.\n                  GAUDI_SPMU_REG/_EV0.._EV2/_EVENTS_N/_PMTRC/_TRC_CTRL/_TRC_EN,\n                  GAUDI_SPMU_RUNS (default 100)\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate
+  poll_gate       h216/S12: host->TPC mailbox wake probe. One host page is
+                  hlthunk-mapped and the poll ELF's `flag` operand points at it;
+                  the descriptor's sync object is a dcore SM SOB (the engine's
+                  retire signal, so_signal). The control arm launches with the
+                  flag pre-set (the launch-cost floor); the wake arm stores 1
+                  from the host and times the SOB. GAUDI_TPC_TEXT is the ELF
+                  path; GAUDI_POLL_ARM=both|control|wake, GAUDI_POLL_DELAY_US,
+                  GAUDI_POLL_TIMEOUT_US, GAUDI_POLL_RELEASE_US, GAUDI_POLL_REPS,
+                  GAUDI_POLL_OUT_DRAM, GAUDI_POLL_SOB. Card-only.\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier);\n                  a multi-token recurrence is GAUDI_GDN_NT=<tokens>\n                  GAUDI_GDN_STEPS=1 (h206: STEPS>1 with NT==1 reuses the\n                  per-(head,token) gates and the reference diverges)\n  rms_strided_probe  h196: the strided RMS_NORM descriptor ({ne1, ne2} index\n                  space + element strides {1, nb1/4, nb2/4}) against its dense\n                  twin on the same logical data, over the sim's three views\n                  (delta q/k conv, attn Q, both-gapped alias). PASS = 3/3\n                  bitwise equal, 0 sentinel-derived cells, fp64 rel err <= 1e-6.\n                  Card-only (fails on the stub/mock; a CPU twin proves nothing)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference;\n                  GAUDI_MME_ARM=1 runs M8 arm 1: step 2's CB plus one fence-0\n                  increment immediate (PACKET_WAIT cycles=0 inc=1), no barrier\n                  and no PACKET_FENCE (retires / fence / output in one run);\n                  GAUDI_MME_ARM=2 runs M8 arm 2: the same CB as a scheduler\n                  ECB list through the scal CCB stream (qid 16 -> ARC31 ->\n                  SCHED_GROUP_MME_COMPUTE); prints the FW state and the\n                  28-byte ring program; inert without an in-process scal init.\n                  GAUDI_MME_CHAIN=1 runs that scal init on the same fd and\n                  process first (arm 2 forced), submits unchanged, and tears it\n                  down after the submit\n\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0), 12 (TPC dcore1), 41 (PDMA0),\n                    31/32 (the MME QMAN ARCs; 31 is the only real MME here)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_MME_ARM     0 = step 2 as built (default); 1 = M8 arm 1: append the\n                    QMAN fence-0 increment packet (PACKET_WAIT cycles=0 inc=1);\n                    2 = M8 arm 2: the same CB as a scal-CCB ECB list\n  GAUDI_MME_CHAIN   1 = run the scal init on this fd before the arm-2 submit\n                    (forces arm 2; an explicit GAUDI_MME_ARM other than 2 is\n                    rejected), print the FW state before/after init and after\n                    the submit, and run the init teardown after the submit;\n                    default off (the rung is then byte-identical to before)\n  GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS  mme_hello_mul per-step SOB poll\n                    budget (default 200 / 1000)\n  GAUDI_MME_DT      8 = fp16 (default), 9 = bf16 (mme_hello_mul operands)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -13853,6 +14386,8 @@ int main(int argc, char ** argv) {
         rc = rung_fw_bringup();
     } else if (rung == "host_map") {
         rc = rung_host_map();
+    } else if (rung == "poll_gate") {
+        rc = rung_poll_gate();
     } else if (rung == "mme_hello_mul") {
         rc = rung_mme_hello_mul();
     } else if (rung == "full") {
