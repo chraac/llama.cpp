@@ -1,0 +1,267 @@
+# elf_manifest.cmake -- the single source of truth for TPC ELF registration.
+#
+# One row per compiled TPC ELF. Every registration table is CHECKED against this
+# file by elf_manifest_check.py (registered as the CTest "elf_manifest_drift"),
+# which parses this file and the 11 places:
+#
+#   1  kernels/CMakeLists.txt list A (the foreach whose body creates
+#      add_custom_target(${k}-elf))
+#   2  kernels/CMakeLists.txt list B (the foreach whose body appends
+#      ${k}_gaudi2_x86.o to GLUE_OBJECTS)
+#   3  kernels/glue/entry_points.hpp enum (GGML_GAUDI2_KERNEL_* = id)
+#   4  kernels/glue/entry_points.cpp blob array (ordered)
+#   5  kernels/glue/entry_points.cpp kernel_names[] (ordered strings)
+#   6  kernels/glue/entry_points.cpp instantiate switch (case -> call)
+#   7  kernels/glue/kernel_blobs.h externs (_binary___<name>_gaudi2_o_*)
+#   8  docker-gaudi/build_in_container.sh BUILD_TARGETS (-elf tokens)
+#   9  env allowlists: ggml-gaudi.cpp reads <-> docker-compose-run.yml
+#      forwarding (checker --builder), plus the claim / kernel-selector seams
+#  10  kernels/CMakeLists.txt sim-target foreach (tests/<t>_test.cpp)
+#  11  kernels/spill_budgets.cmake per-object budget rows
+#
+# Rows are sorted by NAME and carry no timestamps: a diff is always meaningful.
+#
+# Schema (10 pipe-separated fields, in this order):
+#   NAME          ELF / object base name: build/<NAME>_gaudi2.o
+#   LIST_A        1 = in the cross-compile list (place 1)
+#   SIM_GLUE      1 = wrapped into the sim glue .so (places 2, 3-7)
+#   GLUE_LOOP     generic (list B) | unary | block_r | - (not glue)
+#   SIM_TEST      the kernels/tests/<t>_test.cpp that instantiates it, or
+#                 empty (only gdn_block_f32 has none)
+#   ENUM_ID       the glue enum id, or -1
+#   GLUE_NAME     the kernel_names[] string, or empty. STORED EXPLICITLY:
+#                 it is NOT templated. 30 strings omit the _gaudi2 suffix, and
+#                 id 20's blob is gemv_q8_0_lanes_splitk but its name string is
+#                 ggml_gemv_q8_0_lanes_splitk4 (the K44 dispatch name).
+#   INSTANTIATE   the instantiate_* function the switch calls, or empty
+#   ARGS          the switch's arguments after in_defs,out_defs (namespace
+#                 stripped, comma-joined), or empty
+#   BUILD_TARGET  1 = named by a BUILD_TARGETS -elf token (place 8). 0 for the
+#                 5 glue ELFs built only through the ggml_gaudi_kernels_glue
+#                 target: add_f32, gemv_f32, gemv_q8_0_lanes_splitk,
+#                 reduce_splitk, bc_probe
+#
+# CARD_ONLY is not a field: it is 1 - SIM_GLUE. VLM_GATE is not a field: the
+# :359 foreach is a check_no_vlm.cmake gate over names already in list A and
+# contributes no ELF (plan h227 Item 0, correction 4).
+#
+# The 13 names in a build_gaudi/kernels/ directory that are not rows here are
+# stale artifacts from older trees (rsync does not delete); they are not built
+# by this tree and must not be registered.
+
+set(ELF_MANIFEST_ROWS
+    "add_bcast_f32|0|0|-||-1||||1"
+    "add_f32|1|1|generic|add_f32|0|ggml_add_f32_gaudi2|instantiate_add_f32|i|0"
+    "add_f32_tail|1|1|generic|add_f32|60|ggml_add_f32_tail|instantiate_add_f32|i|1"
+    "bc_probe|1|1|generic|bc_probe|64|ggml_bc_probe_gaudi2|instantiate_bc_probe||0"
+    "bf16_probe|1|1|generic|bf16_probe|28|ggml_bf16_probe_gaudi2|instantiate_bf16_probe||1"
+    "cast_f32_to_bf16|1|0|-||-1||||1"
+    "cast_f32_to_f16|1|0|-||-1||||1"
+    "concat_f32|1|1|generic|concat_f32|47|ggml_concat_f32_gaudi2|instantiate_concat_f32||1"
+    "copy_f32|1|1|generic|copy_f32|32|ggml_copy_f32_gaudi2|instantiate_copy_f32||1"
+    "flash_attn_ext_f32|1|1|generic|flash_attn_ext_f32|18|ggml_flash_attn_ext_f32_gaudi2|instantiate_flash_attn_ext_f32||1"
+    "flash_attn_ext_f32_abl_kv|0|0|-||-1||||1"
+    "flash_attn_ext_f32_abl_red|0|0|-||-1||||1"
+    "flash_attn_ext_f32_abl_soft|0|0|-||-1||||1"
+    "flash_attn_ext_f32_cephes|0|1|generic|flash_attn_ext_f32|57|ggml_flash_attn_ext_f32_cephes|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES|1"
+    "flash_attn_ext_f32_chains2|0|1|generic|flash_attn_ext_f32|59|ggml_flash_attn_ext_f32_chains2|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2|1"
+    "gated_delta_net_f32|1|1|generic|gated_delta_net_f32|33|ggml_gated_delta_net_f32_gaudi2|instantiate_gated_delta_net_f32||1"
+    "gated_delta_net_f32_abl2_attn|1|0|-||-1||||1"
+    "gated_delta_net_f32_abl2_kq|1|0|-||-1||||1"
+    "gated_delta_net_f32_abl2_load|1|0|-||-1||||1"
+    "gated_delta_net_f32_abl2_pro|1|0|-||-1||||1"
+    "gated_delta_net_f32_abl2_qk|1|0|-||-1||||1"
+    "gated_delta_net_f32_abl2_reduce|1|0|-||-1||||1"
+    "gated_delta_net_f32_abl2_state|1|0|-||-1||||1"
+    "gated_delta_net_f32_cephes|1|0|-||-1||||1"
+    "gated_delta_net_f32_daddr|1|0|-||-1||||1"
+    "gated_delta_net_f32_noflush2|1|0|-||-1||||1"
+    "gated_delta_net_f32_pipe|1|0|-||-1||||1"
+    "gated_delta_net_f32_rb1|1|0|-||-1||||1"
+    "gated_delta_net_f32_rb16|1|0|-||-1||||1"
+    "gated_delta_net_f32_rb2|1|0|-||-1||||1"
+    "gated_delta_net_f32_rb4|1|0|-||-1||||1"
+    "gated_delta_net_f32_skel2|1|0|-||-1||||1"
+    "gated_delta_net_f32_uj8|1|1|generic|gated_delta_net_f32_uj8|62|ggml_gated_delta_net_f32_uj8_gaudi2|instantiate_gated_delta_net_f32_uj8||1"
+    "gdn_abl_attn|1|0|-||-1||||1"
+    "gdn_abl_load|1|0|-||-1||||1"
+    "gdn_abl_reduce|1|0|-||-1||||1"
+    "gdn_abl_skeleton|1|0|-||-1||||1"
+    "gdn_abl_state|1|0|-||-1||||1"
+    "gdn_block_f32|1|1|generic||43|ggml_gdn_block_f32_gaudi2|instantiate_gdn_block_f32||1"
+    "gdn_red_x2q|1|0|-||-1||||1"
+    "gdn_red_x2q_rb1|1|0|-||-1||||1"
+    "gdn_red_x2q_rb2|1|0|-||-1||||1"
+    "gdn_red_x2q_rb4|1|0|-||-1||||1"
+    "gemm_f16_wide_tok|1|1|generic|gemm_f16_wide_tok|61|ggml_gemm_f16_wide_tok_gaudi2|instantiate_gemm_f16|GGML_GAUDI2_KERNEL_GEMM_F16_WIDE_TOK|1"
+    "gemv_bf16|1|1|generic|gemv_bf16|2|ggml_gemv_bf16_gaudi2|instantiate_gemv|i|1"
+    "gemv_bf16a|1|0|-||-1||||1"
+    "gemv_f16|1|1|generic|gemv_f16|63|ggml_gemv_f16|instantiate_gemv|i|1"
+    "gemv_f16a|1|0|-||-1||||1"
+    "gemv_f32|1|1|generic|gemv_f32|1|ggml_gemv_f32_gaudi2|instantiate_gemv|i|0"
+    "gemv_f32_abl_act|0|0|-||-1||||1"
+    "gemv_f32_abl_gone|0|0|-||-1||||1"
+    "gemv_f32_abl_mac|0|0|-||-1||||1"
+    "gemv_f32_abl_wts|0|0|-||-1||||1"
+    "gemv_f32_r16|0|1|block_r|gemv_block_f32|6|ggml_gemv_f32_r16_gaudi2|instantiate_gemv_block|i,16|1"
+    "gemv_f32_r2|0|1|block_r|gemv_block_f32|3|ggml_gemv_f32_r2_gaudi2|instantiate_gemv_block|i,2|1"
+    "gemv_f32_r4|0|1|block_r|gemv_block_f32|4|ggml_gemv_f32_r4_gaudi2|instantiate_gemv_block|i,4|1"
+    "gemv_f32_r8|0|1|block_r|gemv_block_f32|5|ggml_gemv_f32_r8_gaudi2|instantiate_gemv_block|i,8|1"
+    "gemv_f32_tok2|0|1|generic|gemv_f32|49|ggml_gemv_f32_tok2_gaudi2|instantiate_gemv|i|1"
+    "gemv_f32_tok4|0|1|generic|gemv_f32|50|ggml_gemv_f32_tok4_gaudi2|instantiate_gemv|i|1"
+    "gemv_flat|1|0|-||-1||||1"
+    "gemv_iq4_xs_lanes|1|1|generic|gemv_iq4_xs|41|ggml_gemv_iq4_xs_lanes|instantiate_gemv_mxfp4|GGML_GAUDI2_KERNEL_GEMV_IQ4_XS|1"
+    "gemv_iq4_xs_lanes_tok4|0|1|generic|gemv_iq4_xs|42|ggml_gemv_iq4_xs_lanes_tok4|instantiate_gemv_mxfp4|GGML_GAUDI2_KERNEL_GEMV_IQ4_XS_TOK4|1"
+    "gemv_iq4_xs_tok2_uj4|0|0|-||-1||||1"
+    "gemv_kdim|1|0|-||-1||||1"
+    "gemv_lanes|1|0|-||-1||||1"
+    "gemv_lddump|1|0|-||-1||||1"
+    "gemv_mxfp4_abl_act|0|0|-||-1||||1"
+    "gemv_mxfp4_abl_idx|0|0|-||-1||||1"
+    "gemv_mxfp4_abl_lut|0|0|-||-1||||1"
+    "gemv_mxfp4_abl_mac|0|0|-||-1||||1"
+    "gemv_mxfp4_abl_wts|0|0|-||-1||||1"
+    "gemv_mxfp4_lanes|1|1|generic|gemv_mxfp4|10|ggml_gemv_mxfp4_lanes_gaudi2|instantiate_gemv_mxfp4||1"
+    "gemv_mxfp4_lanes_tok4|0|0|-||-1||||1"
+    "gemv_mxfp4_tok1_uj16|0|0|-||-1||||1"
+    "gemv_mxfp4_tok2_uj4|0|0|-||-1||||1"
+    "gemv_mxfp4_tok4_uj2|0|0|-||-1||||1"
+    "gemv_q4_0_abl_act|0|0|-||-1||||1"
+    "gemv_q4_0_abl_c2|0|0|-||-1||||1"
+    "gemv_q4_0_abl_c4|0|0|-||-1||||1"
+    "gemv_q4_0_abl_gone|0|0|-||-1||||1"
+    "gemv_q4_0_abl_mac|0|0|-||-1||||1"
+    "gemv_q4_0_abl_unp|0|0|-||-1||||1"
+    "gemv_q4_0_abl_wts|0|0|-||-1||||1"
+    "gemv_q4_0_acc16c2|0|0|-||-1||||1"
+    "gemv_q4_0_acc16c2_u2|0|0|-||-1||||1"
+    "gemv_q4_0_acc16c2_u4|0|0|-||-1||||1"
+    "gemv_q4_0_acc16c2_u8|0|0|-||-1||||1"
+    "gemv_q4_0_acc16c2zp_u4|0|0|-||-1||||1"
+    "gemv_q4_0_acc16c2zp_u8|0|0|-||-1||||1"
+    "gemv_q4_0_acc16c2zp_u8_abl_mac|0|0|-||-1||||1"
+    "gemv_q4_0_acc16c2zp_u8_abl_skel|0|0|-||-1||||1"
+    "gemv_q4_0_blk128shuf|0|0|-||-1||||1"
+    "gemv_q4_0_epix2|0|0|-||-1||||1"
+    "gemv_q4_0_epix2_base|0|0|-||-1||||1"
+    "gemv_q4_0_gu1|1|0|-||-1||||1"
+    "gemv_q4_0_k2_pipe0|0|0|-||-1||||1"
+    "gemv_q4_0_k2_pipe1|0|0|-||-1||||1"
+    "gemv_q4_0_k2_pipe2|0|0|-||-1||||1"
+    "gemv_q4_0_k2_pipe4|0|0|-||-1||||1"
+    "gemv_q4_0_lanes|1|1|generic|gemv_q4_0|8|ggml_gemv_q4_0_lanes_gaudi2|instantiate_gemv_quant|i,true|1"
+    "gemv_q4_0_lanes_gu|1|0|-||-1||||1"
+    "gemv_q4_0_lanes_gu1p|1|0|-||-1||||1"
+    "gemv_q4_0_lanes_gu2|1|0|-||-1||||1"
+    "gemv_q4_0_lanes_gu4|1|0|-||-1||||1"
+    "gemv_q4_0_lanes_guw|1|0|-||-1||||1"
+    "gemv_q4_0_lanes_tok4|0|0|-||-1||||1"
+    "gemv_q4_0_lanes_tok_zw4|0|0|-||-1||||1"
+    "gemv_q4_0_lanes_tok_zw4_csplit|0|0|-||-1||||1"
+    "gemv_q4_0_lshr|0|0|-||-1||||1"
+    "gemv_q4_0_pdpd|0|0|-||-1||||1"
+    "gemv_q4_0_pf4|0|0|-||-1||||1"
+    "gemv_q4_0_tok1_uj16|0|0|-||-1||||1"
+    "gemv_q4_0_tok2_uj16|0|0|-||-1||||1"
+    "gemv_q4_0_tok2_uj4|0|0|-||-1||||1"
+    "gemv_q4_0_tok4_uj8|0|0|-||-1||||1"
+    "gemv_q4_0_u4cvt|0|0|-||-1||||1"
+    "gemv_q4_0_u4cvt_base|0|0|-||-1||||1"
+    "gemv_q4_0_xhoist|0|0|-||-1||||1"
+    "gemv_q4_0_zp|0|0|-||-1||||1"
+    "gemv_q4_k_lanes|1|1|generic|gemv_q4_k|35|ggml_gemv_q4_k_lanes|instantiate_gemv_q4_k||1"
+    "gemv_q4_k_lanes_gu|1|1|generic|gemv_q4_k|56|ggml_gemv_q4_k_lanes_gu|instantiate_gemv_q4_k_gu||1"
+    "gemv_q4_k_lanes_tok4|0|1|generic|gemv_q4_k|38|ggml_gemv_q4_k_lanes_tok4|instantiate_gemv_q4_k|false,GGML_GAUDI2_KERNEL_GEMV_Q4_K_TOK4|1"
+    "gemv_q4_k_tok2_uj2|0|0|-||-1||||1"
+    "gemv_q4_k_tok2_uj4|0|0|-||-1||||1"
+    "gemv_q4_k_tok4_uj2|0|0|-||-1||||1"
+    "gemv_q4_k_tok4_uj8|0|0|-||-1||||1"
+    "gemv_q5_k_lanes|1|1|generic|gemv_q5_k|39|ggml_gemv_q5_k_lanes|instantiate_gemv_q4_k|true,GGML_GAUDI2_KERNEL_GEMV_Q5_K|1"
+    "gemv_q5_k_lanes_gu|1|1|generic|gemv_q5_k|58|ggml_gemv_q5_k_lanes_gu|instantiate_gemv_q4_k_gu|true,GGML_GAUDI2_KERNEL_GEMV_Q5_K_GU|1"
+    "gemv_q5_k_lanes_tok4|0|1|generic|gemv_q5_k|40|ggml_gemv_q5_k_lanes_tok4|instantiate_gemv_q4_k|true,GGML_GAUDI2_KERNEL_GEMV_Q5_K_TOK4|1"
+    "gemv_q5_k_tok2_uj4|0|0|-||-1||||1"
+    "gemv_q5_k_tok4_uj2|0|0|-||-1||||1"
+    "gemv_q5_k_tok4_uj8|0|0|-||-1||||1"
+    "gemv_q6_k_lanes|1|1|generic|gemv_q6_k|34|ggml_gemv_q6_k_lanes|instantiate_gemv_q6_k||1"
+    "gemv_q6_k_lanes_hoist|0|1|generic|gemv_q6_k|51|ggml_gemv_q6_k_lanes_hoist|instantiate_gemv_q6_k|GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST|1"
+    "gemv_q6_k_lanes_pre_k21|0|0|-||-1||||1"
+    "gemv_q6_k_lanes_tok2|0|1|generic|gemv_q6_k|46|ggml_gemv_q6_k_lanes_tok2|instantiate_gemv_q6_k|GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2|1"
+    "gemv_q6_k_tok4_uj2|0|1|generic|gemv_q6_k|53|ggml_gemv_q6_k_tok4_uj2|instantiate_gemv_q6_k|GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4|1"
+    "gemv_q6_k_tok4_uj2_diet|0|1|generic|gemv_q6_k|54|ggml_gemv_q6_k_tok4_uj2_diet|instantiate_gemv_q6_k|GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4_DIET|1"
+    "gemv_q6_k_tok4_uj4|0|0|-||-1||||1"
+    "gemv_q6_k_tok4_uj8|0|0|-||-1||||1"
+    "gemv_q8_0_k14_both|0|0|-||-1||||1"
+    "gemv_q8_0_k14_split|0|0|-||-1||||1"
+    "gemv_q8_0_k14_xhoist|0|0|-||-1||||1"
+    "gemv_q8_0_k2_c2|0|0|-||-1||||1"
+    "gemv_q8_0_k2_c4|0|0|-||-1||||1"
+    "gemv_q8_0_k2_c8|0|0|-||-1||||1"
+    "gemv_q8_0_k2_noact|0|0|-||-1||||1"
+    "gemv_q8_0_k2_noact_c4|0|0|-||-1||||1"
+    "gemv_q8_0_k2_noact_c8|0|0|-||-1||||1"
+    "gemv_q8_0_k2_noact_nowts|0|0|-||-1||||1"
+    "gemv_q8_0_k2_noact_u16|0|0|-||-1||||1"
+    "gemv_q8_0_k2_noact_u8|0|0|-||-1||||1"
+    "gemv_q8_0_k2_nomac|0|0|-||-1||||1"
+    "gemv_q8_0_k2_nowts|0|0|-||-1||||1"
+    "gemv_q8_0_k2_u1|0|0|-||-1||||1"
+    "gemv_q8_0_k2_u16|0|0|-||-1||||1"
+    "gemv_q8_0_k2_u2|0|0|-||-1||||1"
+    "gemv_q8_0_k2_u4|0|0|-||-1||||1"
+    "gemv_q8_0_k2_u8|0|0|-||-1||||1"
+    "gemv_q8_0_lanes|1|1|generic|gemv_q8_0|9|ggml_gemv_q8_0_lanes_gaudi2|instantiate_gemv_quant|i,false|1"
+    "gemv_q8_0_lanes_bc|1|1|generic|gemv_q8_0_lanes_bc|65|ggml_gemv_q8_0_lanes_bc|instantiate_gemv_q8_0_lanes_bc||1"
+    "gemv_q8_0_lanes_gu|1|0|-||-1||||1"
+    "gemv_q8_0_lanes_gu_hoist|1|0|-||-1||||1"
+    "gemv_q8_0_lanes_splitk|1|1|generic|gemv_q8_splitk|20|ggml_gemv_q8_0_lanes_splitk4|instantiate_q8_splitk||0"
+    "gemv_q8_0_lanes_splitk4|0|0|-||-1||||1"
+    "gemv_q8_0_lanes_splitk4_rolled|0|0|-||-1||||1"
+    "gemv_q8_0_lanes_splitk4_tok1|0|1|generic|gemv_q8_splitk|44|ggml_gemv_q8_0_lanes_splitk4_tok1|instantiate_q8_splitk|GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK1|1"
+    "gemv_q8_0_lanes_splitk4_tok2|0|1|generic|gemv_q8_splitk|45|ggml_gemv_q8_0_lanes_splitk4_tok2|instantiate_q8_splitk|GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2|1"
+    "gemv_q8_0_lanes_splitk4_tok2_adiet|0|1|generic|gemv_q8_splitk|55|ggml_gemv_q8_0_lanes_splitk4_tok2_adiet|instantiate_q8_splitk|GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_ADIET|1"
+    "gemv_q8_0_lanes_splitk4_tok2_diet|0|1|generic|gemv_q8_splitk|52|ggml_gemv_q8_0_lanes_splitk4_tok2_diet|instantiate_q8_splitk|GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET|1"
+    "gemv_q8_0_lanes_tok4|0|1|generic|gemv_q8_0|23|ggml_gemv_q8_0_lanes_tok4|instantiate_gemv_quant|i,false|1"
+    "gemv_q8_0_lanes_tok4_bc|1|1|generic|gemv_q8_0_lanes_tok4_bc|66|ggml_gemv_q8_0_lanes_tok4_bc|instantiate_gemv_q8_0_lanes_bc|GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4_BC|1"
+    "gemv_q8_0_splitk16|0|0|-||-1||||1"
+    "gemv_q8_0_splitk2|0|0|-||-1||||1"
+    "gemv_q8_0_splitk4|0|0|-||-1||||1"
+    "gemv_q8_0_splitk8|0|0|-||-1||||1"
+    "gemv_q8_0_tok2_uj4|0|0|-||-1||||1"
+    "gemv_q8_0_tok4_uj2|0|0|-||-1||||1"
+    "gemv_q8_0_tok4_uj8|0|0|-||-1||||1"
+    "gemv_row|1|0|-||-1||||1"
+    "gemv_stream|1|0|-||-1||||1"
+    "gemv_wsel|1|0|-||-1||||1"
+    "get_rows_f32|1|1|generic|get_rows_f32|31|ggml_get_rows_f32|instantiate_get_rows_f32||1"
+    "imac_probe|1|0|-||-1||||1"
+    "k35_probe|1|1|generic|k35_probe|37|ggml_k35_probe|instantiate_k35_probe||1"
+    "ld_probe|1|1|generic|ld_probe|30|ggml_ld_probe|instantiate_ld_probe||1"
+    "mul_f32|1|1|generic|mul_f32|11|ggml_mul_f32_gaudi2|instantiate_mul_f32||1"
+    "pad_probe|1|0|-||-1||||1"
+    "quantize_q8_1|1|1|generic|quantize_q8_1|7|ggml_quantize_q8_1_gaudi2|instantiate_quantize_q8_1||1"
+    "quantize_q8_1s|1|1|generic|quantize_q8_1s|36|ggml_quantize_q8_1s|instantiate_quantize_q8_1s||1"
+    "reduce_splitk|1|1|generic|gemv_q8_splitk|21|ggml_reduce_splitk|instantiate_reduce_splitk||0"
+    "rms_norm_f32|1|1|generic|rms_norm_f32|12|ggml_rms_norm_f32_gaudi2|instantiate_rms_norm_f32||1"
+    "rms_norm_f32_strided|1|1|generic|rms_norm_f32|67|ggml_rms_norm_f32_strided_gaudi2|instantiate_rms_norm_f32_strided||1"
+    "rope_f32|1|1|generic|rope_f32|14|ggml_rope_f32_gaudi2|instantiate_rope_f32||1"
+    "s4_probe|1|1|generic|s4_probe|29|ggml_s4_probe|instantiate_s4_probe||1"
+    "scale_f32|1|1|generic|scale_f32|24|ggml_scale_f32_gaudi2|instantiate_scale_f32||1"
+    "set_rows_f16|1|1|generic|set_rows_f16|15|ggml_set_rows_f16_gaudi2|instantiate_set_rows|i|1"
+    "set_rows_f32|1|1|generic|set_rows_f32|16|ggml_set_rows_f32_gaudi2|instantiate_set_rows|i|1"
+    "shuf_probe|1|1|generic|shuf_probe|17|ggml_shuf_probe_gaudi2|instantiate_shuf_probe||1"
+    "shuffle_transpose_f32|1|1|generic|shuffle_transpose_f32|48|ggml_shuffle_transpose_f32_gaudi2|instantiate_shuffle_transpose_f32||1"
+    "signal|1|0|-||-1||||1"
+    "stream_load|1|0|-||-1||||1"
+    "stream_stride|0|0|-||-1||||1"
+    "stream_triad|1|0|-||-1||||1"
+    "swiglu_f32|1|1|generic|swiglu_f32|13|ggml_swiglu_f32_gaudi2|instantiate_swiglu_f32||1"
+    "unary_sigmoid|0|1|unary|unary_f32|26|ggml_unary_sigmoid_gaudi2|instantiate_unary_f32|i|1"
+    "unary_silu|0|1|unary|unary_f32|25|ggml_unary_silu_gaudi2|instantiate_unary_f32|i|1"
+    "unary_softplus|0|1|unary|unary_f32|27|ggml_unary_softplus_gaudi2|instantiate_unary_f32|i|1"
+    "unpack_probe|1|1|generic|unpack_probe|22|ggml_unpack_probe_gaudi2|instantiate_unpack_probe||1"
+    "wait_idx|1|0|-||-1||||1"
+    "wait_nop|1|0|-||-1||||1"
+    "wait_so|1|0|-||-1||||1"
+    "x2_probe|1|1|generic|x2_probe|19|ggml_x2_probe_gaudi2|instantiate_x2_probe||1"
+    "x2_zp_probe|1|0|-||-1||||1"
+)

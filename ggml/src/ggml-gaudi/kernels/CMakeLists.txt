@@ -2335,3 +2335,29 @@ if (GGML_GAUDI_SPILL_GATE)
                 -DSELFTEST=1
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_spill_counts.cmake)
 endif()
+
+# h227: the registration-set drift check. One manifest (elf_manifest.cmake) is
+# the source of truth for TPC ELF registration; elf_manifest_check.py compares
+# it to the 11 places and exits non-zero naming every missing/extra entry.
+#   ctest --test-dir <build>/ggml/src/ggml-gaudi/kernels -R elf_manifest_drift
+# Places 8 and the compose half of 9 live in the builder repo, which is not
+# mounted into the compile container; set GAUDI_BUILDER_DIR to check them too
+# (a dev-box run with --builder covers all 11).
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if (Python3_Interpreter_FOUND)
+    set(GAUDI_BUILDER_DIR "" CACHE PATH
+        "llama-cpp-qnn-builder root for the elf_manifest drift check (places 8-9)")
+    set(_elf_manifest_args)
+    if (GAUDI_BUILDER_DIR)
+        list(APPEND _elf_manifest_args --builder "${GAUDI_BUILDER_DIR}")
+    endif()
+    add_test(NAME elf_manifest_drift
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/elf_manifest_check.py
+                --kernels ${CMAKE_CURRENT_SOURCE_DIR}
+                --backend ${CMAKE_CURRENT_SOURCE_DIR}/..
+                ${_elf_manifest_args})
+    set_tests_properties(elf_manifest_drift PROPERTIES TIMEOUT 120)
+else()
+    message(STATUS "h227: Python3 not found -- elf_manifest_drift not registered")
+endif()
