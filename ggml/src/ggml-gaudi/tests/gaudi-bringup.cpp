@@ -5133,9 +5133,14 @@ int rung_x2_zp_probe() {
 
     // Stage the four operands + mode + zp, launch, read back, decode into `o`.
     // zp is 8 for the int32 arm and -8 for the acc16 arm (each arm's own value).
-    auto stage_and_run = [&](int mode, const std::vector<int8_t> in[4]) {
+    // h232: zp_override lets a caller stage an explicit zero point. The acc16
+    // B/D sweeps use zp = 0 so a one-hot weight position reads exactly 1 in the
+    // lane(s) that consume it (with the shipped -8 every lane reads -8 and the
+    // position lane reads -7, which hides the map). INT32_MIN = "use the arm's
+    // own value", so every pre-h232 call is byte-identical.
+    auto stage_and_run = [&](int mode, const std::vector<int8_t> in[4], int32_t zp_override = INT32_MIN) {
         const int32_t mv = mode;
-        const int32_t zv = (mode & 1) ? -8 : 8;
+        const int32_t zv = (zp_override != INT32_MIN) ? zp_override : ((mode & 1) ? -8 : 8);
         std::vector<uint8_t> zero(out_bytes, 0);
         if (!s.copy_h2d_direct(va[0], in[0].data(), in_bytes) || !s.copy_h2d_direct(va[1], in[1].data(), in_bytes) ||
             !s.copy_h2d_direct(va[2], in[2].data(), in_bytes) || !s.copy_h2d_direct(va[3], in[3].data(), in_bytes) ||
@@ -5158,14 +5163,16 @@ int rung_x2_zp_probe() {
         return stage_and_run(mode, in);
     };
 
-    // One-hot in operand `which` (0 = a, 2 = c) with its pair partner (b / d)
-    // all ones, so only the accumulator lane(s) that read position p light.
-    auto run_onehot = [&](int mode, int which, int p) {
+    // One-hot in operand `which` (0 = a, 1 = b, 2 = c, 3 = d) with its pair
+    // partner (b / d) all ones, so only the accumulator lane(s) that read
+    // position p light. h232: zp_override is forwarded to stage_and_run so the
+    // B/D sweeps can use zp = 0; the existing calls keep the arm default.
+    auto run_onehot = [&](int mode, int which, int p, int32_t zp_override = INT32_MIN) {
         std::vector<int8_t> in[4] = { std::vector<int8_t>(256, 0), std::vector<int8_t>(256, 0),
                                       std::vector<int8_t>(256, 0), std::vector<int8_t>(256, 0) };
         in[which][p]  = 1;
         in[which ^ 1] = std::vector<int8_t>(256, 1);  // partner: b (0^1) or d (2^1)
-        return stage_and_run(mode, in);
+        return stage_and_run(mode, in, zp_override);
     };
 
     auto nonzero = [&]() { int n = 0; for (int64_t v : o) n += v != 0; return n; };
@@ -5232,6 +5239,14 @@ int rung_x2_zp_probe() {
         printf("[ZPPROBE a16] all ones -> lane0 %lld (two products if the pairs add into one lane)\n", (long long) o[0]);
     }
 
+    // h232 pre-registered predictions for the acc16 x2 B/D port maps, p = 0..7.
+    //   P2 = the h226 A map, L2(p) = (p>>1) + 128*(p&1)                 (2-way)
+    //   P4 = the h229 weight-port map, L4(p) = (p>>2) + 64*((p>>1)&1) + 128*(p&1) (4-way)
+    // The two agree only at p = 0, 1, 254, 255 and first differ at p = 2.
+    // Printed into the card log so the run carries its own falsification bar.
+    printf("[ZPPROBE a16] prediction p=0..7: P2 0,128,1,129,2,130,3,131 | "
+           "P4 0,128,64,192,1,129,65,193\n");
+
     // full one-hot sweep: operand a (b=1), then operand c (d=1)
     int lane_of_a[256], lane_of_c[256];
     for (int p = 0; p < 256; p++) lane_of_a[p] = lane_of_c[p] = -1;
@@ -5275,6 +5290,80 @@ int rung_x2_zp_probe() {
             printf("%s%3d:%4d", (p % 8 == 0) ? "  mapA " : "", p, lane_of_a[p]);
             if (p % 8 == 7) putchar(10);
         }
+    }
+
+    // ===== h232: the acc16 x2 B (weight) and D port maps, one-hot, zp = 0 =====
+    // The A/C sweeps above stay the controls. A B one-hot at p with A all ones
+    // reads a*(b+0) = 1 in exactly the lane(s) that consume weight position p,
+    // so the map is the lit lane. D is the second pair, with C as its partner.
+    int lane_of_b[256], lane_of_d[256];
+    for (int p = 0; p < 256; p++) lane_of_b[p] = lane_of_d[p] = -1;
+    printf("[ZPPROBE a16] B/D one-hot sweep: zp=0, weight position p -> acc lane(s) "
+           "(int16: 0..127 = v1 low half, 128..255 = v2 high half)\n");
+    for (int p = 0; p < 256 && rc == 0; p++) {
+        if (!run_onehot(1, 1, p, 0)) { printf("[ZPPROBE FAIL] a16 b-onehot %d\n", p); rc = 1; break; }
+        const std::vector<int> ls = lit_lanes();
+        if (ls.size() == 1) lane_of_b[p] = ls[0];
+        printf("[ZPPROBE a16 B] p=%3d ->", p);
+        if (ls.empty()) printf(" (none)");
+        for (int i : ls) printf(" %d:%lld", i, (long long) o[i]);
+        putchar(10);
+    }
+    for (int p = 0; p < 256 && rc == 0; p++) {
+        if (!run_onehot(1, 3, p, 0)) { printf("[ZPPROBE FAIL] a16 d-onehot %d\n", p); rc = 1; break; }
+        const std::vector<int> ls = lit_lanes();
+        if (ls.size() == 1) lane_of_d[p] = ls[0];
+        printf("[ZPPROBE a16 D] p=%3d ->", p);
+        if (ls.empty()) printf(" (none)");
+        for (int i : ls) printf(" %d:%lld", i, (long long) o[i]);
+        putchar(10);
+    }
+
+    // pairing arm: A[p] = 1, B[q] = 1, C = D = 0, zp = 0. A lane lights only if
+    // ONE lane reads both A position p and B position q, so this separates
+    // "different port maps" (diagonal only) from "a fixed index offset" (a
+    // shifted diagonal) and from "shared positions" (a whole row/column).
+    {
+        const int pairs[][2] = { { 0, 0 }, { 0, 1 }, { 0, 2 }, { 0, 3 }, { 1, 0 }, { 1, 1 }, { 1, 2 }, { 1, 3 },
+                                 { 2, 0 }, { 2, 1 }, { 2, 2 }, { 2, 3 }, { 3, 0 }, { 3, 1 }, { 3, 2 }, { 3, 3 },
+                                 { 1, 7 }, { 7, 1 } };
+        printf("[ZPPROBE a16] pairing arm: a[p]=1 b[q]=1 c=d=0 zp=0\n");
+        for (const auto & pr : pairs) {
+            if (rc != 0) break;
+            std::vector<int8_t> in[4] = { std::vector<int8_t>(256, 0), std::vector<int8_t>(256, 0),
+                                          std::vector<int8_t>(256, 0), std::vector<int8_t>(256, 0) };
+            in[0][pr[0]] = 1;
+            in[1][pr[1]] = 1;
+            if (!stage_and_run(1, in, 0)) { printf("[ZPPROBE FAIL] a16 pair %d,%d\n", pr[0], pr[1]); rc = 1; break; }
+            const std::vector<int> ls = lit_lanes();
+            printf("[ZPPROBE a16 PAIR] a[%d] b[%d] ->", pr[0], pr[1]);
+            if (ls.empty()) printf(" (none)");
+            for (int i : ls) printf(" %d:%lld", i, (long long) o[i]);
+            putchar(10);
+        }
+    }
+
+    // match the measured B and D maps against the two pre-registered candidates
+    if (rc == 0) {
+        auto L2 = [](int p) { return (p >> 1) + 128 * (p & 1); };
+        auto L4 = [](int p) { return (p >> 2) + 64 * ((p >> 1) & 1) + 128 * (p & 1); };
+        int b2 = 0, b4 = 0, d2 = 0, d4 = 0;
+        int b_first2 = -1, b_first4 = -1, d_first2 = -1, d_first4 = -1;
+        for (int p = 0; p < 256; p++) {
+            const int mb = lane_of_b[p], md = lane_of_d[p];
+            if (mb == L2(p)) b2++;
+            if (mb == L4(p)) b4++;
+            if (md == L2(p)) d2++;
+            if (md == L4(p)) d4++;
+            if (b_first2 < 0 && mb != L2(p)) b_first2 = p;
+            if (b_first4 < 0 && mb != L4(p)) b_first4 = p;
+            if (d_first2 < 0 && md != L2(p)) d_first2 = p;
+            if (d_first4 < 0 && md != L4(p)) d_first4 = p;
+        }
+        printf("[ZPPROBE a16 B] 2-way %d/256 4-way %d/256 (first diff p=%d vs P2, p=%d vs P4)\n",
+               b2, b4, b_first2, b_first4);
+        printf("[ZPPROBE a16 D] 2-way %d/256 4-way %d/256 (first diff p=%d vs P2, p=%d vs P4)\n",
+               d2, d4, d_first2, d_first4);
     }
 
     delete l;
