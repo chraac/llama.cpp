@@ -634,11 +634,17 @@ TEST(OrderFenceValue, GenerationWrapsAt127) {
 // descriptor (pd); the .bin is the final per-partition CB, i.e. after the
 // patch_carry write.
 //
-// Guard: n_inputs + n_outputs must stay <= 13 in these hand-built descriptors.
-// launch() rejects > 16 (gaudi-launch-hlthunk.cpp:470), but the tag branch
-// writes tensors[n_tensors + 2] (:1165) and the dump walks n_tensors + 3
-// records (:2086-2087), past the 16-entry tpc::desc::tensors array at
-// n_tensors >= 14. gaudi_build() caps a real operand pack at 12.
+// Guard: n_inputs + n_outputs must stay <= 12 (GAUDI_MAX_TENSORS,
+// gaudi-launch.h:44) in these hand-built descriptors. Two bounds meet here:
+// the launcher copies d.tensors[0..n_tensors) (:473-474) from a 12-entry
+// gaudi_launch_desc array, so n_tensors >= 13 already reads past the caller's
+// struct; and the tag branch writes tpc::desc::tensors[n_tensors + 2] (:1165),
+// the legacy mail branch writes the same index (:1189), and the dump walks
+// n_tensors + 3 records (:2086-2087), past the 16-entry tpc::desc array at
+// n_tensors >= 14. launch()'s `n_tensors > 16` check (:470) is therefore dead
+// for this struct: it admits 13..16, which are out of bounds on the caller
+// side. gaudi_build() caps a real operand pack at 12, so production never
+// reaches it; these cases stay at 3. h243 owns the guard decision.
 // ---------------------------------------------------------------------------
 
 struct cb_dump_txt {
