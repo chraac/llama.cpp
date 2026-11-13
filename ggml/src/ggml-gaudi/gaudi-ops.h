@@ -28,9 +28,36 @@
 #include "gaudi-launch.h"
 #include "ggml.h"
 
+#include <cstdint>
+#include <map>
+
+namespace ggml::gaudi {
+
+// D10: per-backend dispatch state. The backend context owns one instance and
+// it dies with the context (`ggml_backend_gaudi_context` in ggml-gaudi.cpp);
+// the descriptor builders take a reference instead of reaching a file-scope
+// singleton. This is the first extraction of the §"Process-global state"
+// inventory — the fd-keyed caches move here one at a time.
+//
+// Every device VA these caches hand out comes from the per-fd repack arena,
+// whose chunks live until the fd closes, so destroying this struct only
+// forgets the keys — it must not free device memory.
+struct gaudi_dispatch_state {
+    // scalar-f32 broadcast cache (inventory row: "scalar-f32 broadcast
+    // cache"): RMS_NORM's eps, SCALE's factor and the attention scale are
+    // 4-byte immutable operands; TPC kernels only see tensors, so each
+    // distinct bit pattern is uploaded once per fd and reused. Still guarded
+    // by g_repack_mu: the upload sub-allocates from the shared arena.
+    std::map<int, std::map<uint32_t, uint64_t>> scalar_f32;
+};
+
+}  // namespace ggml::gaudi
+
 // Build a launch descriptor for dst's op and enqueue it on the launcher.
-// Returns false when the op is not implemented.
-bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, struct ggml_tensor * dst);
+// Returns false when the op is not implemented. `state` is the owning
+// backend's dispatch state (see gaudi_dispatch_state above).
+bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, struct ggml_tensor * dst,
+                                ggml::gaudi::gaudi_dispatch_state & state);
 
 // K5 weight repack cache (gaudi-ops.cpp): the lanes=rows GEMV needs the
 // weights N-fastest, so the first GEMV on a tensor allocates a transposed
@@ -185,6 +212,7 @@ uint64_t gaudi_iq4_xs_lut(int fd);
 
 // a 4-byte immutable scalar on the device (RMS_NORM's eps): uploaded once per
 // distinct bit pattern and cached in the fd's arena, because TPC kernels only
-// see tensors and the launcher has no scalar-parameter form.
-uint64_t gaudi_scalar_f32(int fd, float v);
+// see tensors and the launcher has no scalar-parameter form. `state` is the
+// owning backend's dispatch state (gaudi_dispatch_state above).
+uint64_t gaudi_scalar_f32(ggml::gaudi::gaudi_dispatch_state & state, int fd, float v);
 }  // namespace ggml::gaudi

@@ -849,14 +849,17 @@ uint64_t iq4_xs_lut_ensure(int fd) {
 // 4-byte immutable scalars keyed by value (eps is the only user today, with
 // one or two distinct values per model). Uploaded into the same arena as the
 // repacks so it costs one 256-byte slot, not a driver allocation.
-uint64_t scalar_f32_ensure(int fd, float v) {
+//
+// D10: the cache itself lives in the owning backend's gaudi_dispatch_state
+// (gaudi-ops.h) and dies with it; the lock stays file-scope because the
+// upload sub-allocates from g_arenas, which the repack cache still guards.
+uint64_t scalar_f32_ensure(int fd, float v, ggml::gaudi::gaudi_dispatch_state & state) {
     uint32_t bits;
     memcpy(&bits, &v, sizeof(bits));
-    static std::map<int, std::map<uint32_t, uint64_t>> g_scalars;
 
     std::lock_guard<std::mutex> lock(g_repack_mu);
 
-    auto & per_fd = g_scalars[fd];
+    auto & per_fd = state.scalar_f32[fd];
     if (auto it = per_fd.find(bits); it != per_fd.end()) {
         return it->second;
     }
@@ -1033,8 +1036,8 @@ uint64_t gaudi_mxfp4_lut(int fd) {
     return mxfp4_lut_ensure(fd);
 }
 
-uint64_t gaudi_scalar_f32(int fd, float v) {
-    return scalar_f32_ensure(fd, v);
+uint64_t gaudi_scalar_f32(ggml::gaudi::gaudi_dispatch_state & state, int fd, float v) {
+    return scalar_f32_ensure(fd, v, state);
 }
 }  // namespace ggml::gaudi
 
@@ -2257,7 +2260,7 @@ ggml::gaudi::gaudi_tensor_view gdn_blk_strided(const ggml_tensor * t, uint32_t d
 // land (the GDN's own dst areas, or scratch for the check).
 ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t attn_va,
                                             uint64_t state_va, uint32_t sv, uint32_t hv,
-                                            uint32_t nt) {
+                                            uint32_t nt, ggml::gaudi::gaudi_dispatch_state & state) {
     const int fd = l.device_fd();
     ggml::gaudi::gaudi_launch_desc d = {};
     d.kernel_name    = "ggml_gdn_block_f32";
@@ -2273,7 +2276,7 @@ ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t 
     // the SCALE factor the block applies itself; the outputs come last because
     // the launcher's dependency tracker reads [n_inputs, n_inputs+n_outputs) as
     // the writes.
-    d.tensors[6]     = { ggml::gaudi::gaudi_scalar_f32(fd, gdn_blk.inv_n), { 1, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[6]     = { ggml::gaudi::gaudi_scalar_f32(state, fd, gdn_blk.inv_n), { 1, 0, 0, 0, 0 }, 4, {} };
     // flat attn, same reason as the GDN case (partial store honours dim0 only)
     d.tensors[7]     = { attn_va, { sv * hv * nt, 0, 0, 0, 0 }, 4, {} };
     d.tensors[8]     = { state_va, { sv, sv, hv, 0, 0 }, 4, {} };
@@ -2287,7 +2290,8 @@ ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t 
 // unchanged. Returns true when the block replaced the launch; on false the
 // caller replays the held chain and dispatches the GDN normally.
 bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
-                  const ggml::gaudi::gaudi_launch_desc & gdn_d) {
+                  const ggml::gaudi::gaudi_launch_desc & gdn_d,
+                  ggml::gaudi::gaudi_dispatch_state & state) {
     GDN_BLK_TRACE("FIRE attempt nq%d nk%d beta%d gate%d\n", (int) gdn_blk.got_norm[0],
                   (int) gdn_blk.got_norm[1], (int) (gdn_dst->src[4] != nullptr),
                   (int) (gdn_dst->src[3] != nullptr));
@@ -2364,7 +2368,7 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
 
     const int check = gdn_block_check();
     if (check == 0) {
-        if (l.launch(gdn_blk_desc(l, attn_va, state_va, sv, hv, nt)) != 0) {
+        if (l.launch(gdn_blk_desc(l, attn_va, state_va, sv, hv, nt, state)) != 0) {
             return false;
         }
         GDN_BLK_TRACE("FIRED %s\n", gdn_name(gdn_dst));
@@ -2383,7 +2387,7 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
     }
     const uint64_t sa = pool;
     const uint64_t ss = pool + ((attn_b + 63) & ~(size_t) 63);
-    const ggml::gaudi::gaudi_launch_desc blk = gdn_blk_desc(l, sa, ss, sv, hv, nt);
+    const ggml::gaudi::gaudi_launch_desc blk = gdn_blk_desc(l, sa, ss, sv, hv, nt, state);
     {
         static bool once = false;
         if (!once) {
@@ -2658,7 +2662,8 @@ static const char * gemv_kernel_name(uint32_t rows) {
     }
 }
 
-bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
+bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
+                                ggml::gaudi::gaudi_dispatch_state & state) {
     // h31 item 0: the extra-allocation probe (GGML_GAUDI_ALLOC_PROBE), fired by
     // op name so the same build can price construct / first / matmul / norm.
     l.probe_alloc(ggml_op_name(dst->op));
@@ -2845,7 +2850,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 }
                 float eps = 0.0f;
                 memcpy(&eps, dst->op_params, sizeof(eps));
-                const uint64_t eps_va = ggml::gaudi::gaudi_scalar_f32(l.device_fd(), eps);
+                const uint64_t eps_va = ggml::gaudi::gaudi_scalar_f32(state, l.device_fd(), eps);
                 if (eps_va == 0) {
                     return false;
                 }
@@ -2910,7 +2915,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 if (bias != 0.0f) {
                     return false;  // ggml_scale_bias: the kernel has no add
                 }
-                const uint64_t s_va = ggml::gaudi::gaudi_scalar_f32(l.device_fd(), s);
+                const uint64_t s_va = ggml::gaudi::gaudi_scalar_f32(state, l.device_fd(), s);
                 if (s_va == 0) {
                     return false;
                 }
@@ -2985,7 +2990,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 }
                 const uint64_t tab_va = rope_table_ensure(fd, n_dims, freq_base, freq_scale,
                                                           f != nullptr ? factors.data() : nullptr);
-                const uint64_t af_va  = ggml::gaudi::gaudi_scalar_f32(fd, attn_factor);
+                const uint64_t af_va  = ggml::gaudi::gaudi_scalar_f32(state, fd, attn_factor);
                 const uint64_t dir_va = rope_dir_ensure(fd);
                 if (tab_va == 0 || af_va == 0 || dir_va == 0) {
                     return false;
@@ -3250,7 +3255,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 if (gdn_block_on() && gdn_blk.armed) {
                     gdn_blk.s_in = st;
                     gdn_blk.v    = v;
-                    if (gdn_blk_fire(l, dst, d)) {
+                    if (gdn_blk_fire(l, dst, d, state)) {
                         return true;
                     }
                     gdn_blk_replay(l);
@@ -3307,7 +3312,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst) {
                 }
                 float scale = 0.0f;
                 memcpy(&scale, dst->op_params, sizeof(float));
-                const uint64_t scale_va = ggml::gaudi::gaudi_scalar_f32(fd, scale);
+                const uint64_t scale_va = ggml::gaudi::gaudi_scalar_f32(state, fd, scale);
                 if (scale_va == 0) {
                     return false;
                 }

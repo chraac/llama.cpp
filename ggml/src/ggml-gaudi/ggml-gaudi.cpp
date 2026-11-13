@@ -554,11 +554,17 @@ static ggml_guid_t ggml_backend_gaudi_guid() {
 struct ggml_backend_gaudi_context {
     const int32_t                                device;
     const std::unique_ptr<ggml::gaudi::launcher> launcher;
+    // D10: dispatch state this backend owns. It used to be file-scope statics
+    // in gaudi-ops.cpp keyed by fd; the first extraction (the scalar-f32 cache)
+    // lives here now, dies with the context, and reaches the descriptor
+    // builders by reference. See §"Process-global state" in the plans doc.
+    ggml::gaudi::gaudi_dispatch_state            dispatch;
     ggml_backend                                 backend;  // handed out as a non-const handle, so not const
 
     explicit ggml_backend_gaudi_context(int32_t device) :
         device(device),
         launcher(ggml::gaudi::create_launcher(ggml::gaudi::launch_mode::AUTO, ggml_gaudi_device_fd(device))),
+        dispatch(),
         backend(ggml_backend{ /* .guid      = */ ggml_backend_gaudi_guid(),
                               /* .interface = */ iface,
                               /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device),
@@ -666,7 +672,7 @@ struct ggml_backend_gaudi_context {
                 GGML_LOG_INFO("ggml-gaudi: graph_compute: node %d %s (%s)\n", i, node->name,
                               ggml_op_name(node->op));
             }
-            if (!ggml_gaudi_compute_forward(*ctx->launcher, node)) {
+            if (!ggml_gaudi_compute_forward(*ctx->launcher, node, ctx->dispatch)) {
                 GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 ctx->launcher->set_pipeline(false);
                 ctx->launcher->synchronize();
