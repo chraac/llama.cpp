@@ -67,6 +67,8 @@ set(ELF_MANIFEST_ROWS
     "flash_attn_ext_f32_chains2|0|1|generic|flash_attn_ext_f32|59|ggml_flash_attn_ext_f32_chains2|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2|1"
     "flash_attn_ext_f32_maskscalar|0|0|-||-1||||1"
     "flash_attn_ext_f32_maskscalar_base|0|0|-||-1||||1"
+    "flash_attn_ext_f32_x2dot|0|0|-||-1||||1"
+    "flash_attn_ext_f32_x2dot_base|0|0|-||-1||||1"
     "gated_delta_net_f32|1|1|generic|gated_delta_net_f32|33|ggml_gated_delta_net_f32_gaudi2|instantiate_gated_delta_net_f32||1"
     "gated_delta_net_f32_abl2_attn|1|0|-||-1||||1"
     "gated_delta_net_f32_abl2_kq|1|0|-||-1||||1"

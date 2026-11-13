@@ -2426,3 +2426,38 @@ foreach(mask_scalar 0 1)
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${ms_name}_gaudi2.o
                 ${CMAKE_CURRENT_BINARY_DIR}/${ms_name}_gaudi2.tpcasm)
 endforeach()
+
+# 2026-11-14 h249: the FA head_dim 256 dot chain as the x2 form. The shipped
+# chain is v_f32_mul_b + three dependent v_f32_mac_b, then one reduce_add; the
+# candidate pairs the four q chunks and the two K chunks into 128-lane
+# registers and folds each half with one x2 op (v_f32_mul_x2_b /
+# v_f32_mac_x2_b) plus one 64-lane v_f32_add_b join before the reduce.
+# X2DOT=0 is token-identical to flash_attn_ext_f32_gaudi2.c (the control, must
+# reproduce 1504 words / 6 loops); X2DOT=1 is the candidate (1502 words, dot
+# chain 4 -> 2, 0 VLM / 0 SLM in the card-free /tmp census). Probe-only ELFs:
+# the loader resolves their names by filename, nothing dispatches them.
+foreach(x2dot 0 1)
+    if(x2dot)
+        set(x2d_name flash_attn_ext_f32_x2dot)
+    else()
+        set(x2d_name flash_attn_ext_f32_x2dot_base)
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${x2d_name}_gaudi2.o
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DX2DOT=${x2dot}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_x2dotprobe_gaudi2.c
+                -o ./${x2d_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_x2dotprobe_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${x2d_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${x2d_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${x2d_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${x2d_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${x2d_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${x2d_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${x2d_name}_gaudi2.tpcasm)
+endforeach()
