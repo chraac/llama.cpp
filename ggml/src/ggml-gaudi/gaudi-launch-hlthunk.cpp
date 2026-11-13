@@ -467,8 +467,19 @@ class hlthunk_launcher final : public launcher {
         // ---- descriptor: operand buffers, kernel entry, index space ----
         tpc::desc      desc      = {};
         const uint32_t n_tensors = d.n_inputs + d.n_outputs;
-        if (n_tensors == 0 || n_tensors > 16) {
-            GGML_LOG_ERROR("ggml-gaudi: %s: %u tensors (max 16)\n", d.kernel_name, n_tensors);
+        // h243: the cap is the CALLER's array, not the hardware's. The copy
+        // below reads d.tensors[0..n_tensors) from a GAUDI_MAX_TENSORS (12)
+        // entry gaudi_launch_desc array, so 13..16 are an out-of-bounds read
+        // on the caller's struct; and the mail/tag path writes
+        // pd.tensors[n_tensors + 2] while the dump walks n_tensors + 3
+        // records -- past the 16-entry tpc::desc at n_tensors >= 14. The old
+        // `> 16` check admitted all of that. gaudi_build()'s static_assert
+        // caps a variadic pack at 12 and the largest hand-built production
+        // descriptor is 11 operands (d4_launch_fused_q4k, gaudi-ops.cpp), so
+        // this rejects nothing legitimate.
+        if (n_tensors == 0 || n_tensors > GAUDI_MAX_TENSORS) {
+            GGML_LOG_ERROR("ggml-gaudi: %s: %u tensors (max %d)\n", d.kernel_name, n_tensors,
+                           (int) GAUDI_MAX_TENSORS);
             return -1;
         }
         for (uint32_t i = 0; i < n_tensors; i++) {

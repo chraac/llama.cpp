@@ -636,15 +636,17 @@ TEST(OrderFenceValue, GenerationWrapsAt127) {
 //
 // Guard: n_inputs + n_outputs must stay <= 12 (GAUDI_MAX_TENSORS,
 // gaudi-launch.h:44) in these hand-built descriptors. Two bounds meet here:
-// the launcher copies d.tensors[0..n_tensors) (:473-474) from a 12-entry
-// gaudi_launch_desc array, so n_tensors >= 13 already reads past the caller's
-// struct; and the tag branch writes tpc::desc::tensors[n_tensors + 2] (:1165),
-// the legacy mail branch writes the same index (:1189), and the dump walks
-// n_tensors + 3 records (:2086-2087), past the 16-entry tpc::desc array at
-// n_tensors >= 14. launch()'s `n_tensors > 16` check (:470) is therefore dead
-// for this struct: it admits 13..16, which are out of bounds on the caller
+// the launcher copies d.tensors[0..n_tensors) (the entry copy below the
+// guard) from a 12-entry gaudi_launch_desc array, so n_tensors >= 13 already
+// reads past the caller's struct; and the tag branch writes
+// tpc::desc::tensors[n_tensors + 2] (:1165), the legacy mail branch writes
+// the same index (:1189), and the dump walks n_tensors + 3 records
+// (:2086-2087), past the 16-entry tpc::desc array at n_tensors >= 14.
+// launch()'s `n_tensors > 16` check was therefore dead
+// for this struct: it admitted 13..16, which are out of bounds on the caller
 // side. gaudi_build() caps a real operand pack at 12, so production never
-// reaches it; these cases stay at 3. h243 owns the guard decision.
+// reaches it; these cases stay at 3. h243 closed the gap: launch() now rejects
+// n_tensors > GAUDI_MAX_TENSORS at entry (LaunchRejectsOperandsPastTheCallerArray).
 // ---------------------------------------------------------------------------
 
 struct cb_dump_txt {
@@ -998,6 +1000,65 @@ TEST_F(HlthunkLauncherTest, SyncTagCbDiscriminatesOnARecord) {
     ASSERT_EQ(cb0.size(), cb2.size());
     EXPECT_NE(0, memcmp(cb0.data(), cb2.data(), cb0.size()))
         << "a single record change must move the CB bytes (the key input)";
+    unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
+// h243 Item 1: the operand cap is the caller's array, not the hardware's 16.
+// The census of every production descriptor site (gaudi-ops.cpp) found none
+// above 11 operands -- gaudi_build()'s static_assert caps the variadic path at
+// GAUDI_MAX_TENSORS, and the largest hand-built descriptor is
+// d4_launch_fused_q4k's 11 (asserted there) -- so Falsifier B (a legitimate
+// 13+ operand launch) does not fire and launch() rejects at the array bound.
+//
+// GUARD PROOF: the second block's EXPECT_EQ(l->launch(d), -1) is the
+// assertion that dies if the reject is removed or widened back to 16 -- a
+// 13-operand descriptor would fall through the check, read past the caller's
+// 12-entry tensors[] in the entry copy, and return 0.
+TEST_F(HlthunkLauncherTest, LaunchRejectsOperandsPastTheCallerArray) {
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    // The boundary itself stays launchable: n_tensors == GAUDI_MAX_TENSORS
+    // reads exactly the 12-entry array, and even the widest mail form
+    // (an explicit tag, n_records = 3) keeps tpc::desc in bounds
+    // (12 + 3 records = 15 <= 16).
+    {
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_add_f32";
+        d.index_space[0]    = 8;
+        d.n_inputs          = GAUDI_MAX_TENSORS - 1;
+        d.n_outputs         = 1;
+        for (int i = 0; i < GAUDI_MAX_TENSORS; i++) {
+            d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+            d.tensors[i].dims[0]      = 512;
+            d.tensors[i].element_size = 4;
+        }
+        d.sync.mode      = 1;
+        d.sync.n_records = 3;
+        for (int r = 0; r < 3; r++) {
+            d.sync.rec[r] = { 0xB0000000ull + (uint64_t) r * 0x1000, 8, 4 };
+        }
+        EXPECT_EQ(l->launch(d), 0) << GAUDI_MAX_TENSORS << " operands must stay launchable";
+    }
+
+    // One past the array: n_tensors == GAUDI_MAX_TENSORS + 1 makes the entry
+    // copy read d.tensors[12], past the caller's struct member. This is the
+    // reject the h243 guard adds.
+    {
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_add_f32";
+        d.index_space[0]    = 8;
+        d.n_inputs          = GAUDI_MAX_TENSORS;  // 12 inputs + 1 output = 13
+        d.n_outputs         = 1;
+        for (int i = 0; i < GAUDI_MAX_TENSORS; i++) {
+            d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+            d.tensors[i].dims[0]      = 512;
+            d.tensors[i].element_size = 4;
+        }
+        EXPECT_EQ(l->launch(d), -1)
+            << (GAUDI_MAX_TENSORS + 1) << " operands read past the caller's tensors[] array";
+    }
     unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
