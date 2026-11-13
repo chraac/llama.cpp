@@ -1294,6 +1294,39 @@ foreach(_h248 "gemv_q4_k_u4cvt_base;0;0" "gemv_q4_k_u4cvt;1;0"
                 ${CMAKE_CURRENT_BINARY_DIR}/${_h248_name}_gaudi2.tpcasm)
 endforeach()
 
+# 2026-11-14 h251: the SAME two seams applied to the PRODUCTION gate+up PAIR
+# body (gemv_q4_k_lanes_gu). The pair's two projection loops are EACH 111 cw
+# (Load 68 / SPU 88 / VPU 89 / bound 89 -- SPU is the co-binder), and both must
+# fall for a pass. Four ELFs so each item is attributable: base (0,0) is the
+# shipped body verbatim and must reproduce 111/68/88/89 on both loops; u4
+# (1,0) is the convert.u4 unpack (104 cw); u4_epi (1,1) adds the wide f32
+# epilogue (102 cw, VPU 49); epi (0,1) isolates the epilogue (107 cw).
+foreach(_h251 "gemv_q4_k_lanes_gu_u4cvt_base;0;0" "gemv_q4_k_lanes_gu_u4cvt;1;0"
+              "gemv_q4_k_lanes_gu_u4cvt_epix2;1;1" "gemv_q4_k_lanes_gu_epix2;0;1")
+    list(GET _h251 0 _h251_name)
+    list(GET _h251 1 _h251_u4)
+    list(GET _h251 2 _h251_epi)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${_h251_name}_gaudi2.o
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
+                -DU4CVT=${_h251_u4} -DEPI_X2=${_h251_epi}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_k_lanes_gu_u4cvtprobe_gaudi2.c
+                -o ./${_h251_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_k_lanes_gu_u4cvtprobe_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${_h251_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${_h251_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${_h251_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${_h251_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${_h251_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${_h251_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${_h251_name}_gaudi2.tpcasm)
+endforeach()
+
 # 2026-11-13 h223: the q4_0 decode body on 512-row items (RB=4 x 128 rows), 4
 # consecutive k per chunk, packed activation plane + the REAL shuffle indices +
 # the acc16 zp MAC (v_i8_mac_x2_zp_acc16_b, -8). Opt-in by name

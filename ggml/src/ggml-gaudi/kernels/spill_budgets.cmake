@@ -84,6 +84,16 @@ set(SPILL_BUDGETS
     "gemv_q4_0_lanes_gu          27     0   40"
     "gemv_q4_0_lanes_guw         27     0   40"
     "gemv_q4_k_lanes_gu          35     0   40"
+    # h251: the four gate+up PAIR probe arms (the h251 U4CVT/EPI_X2 A/B) carry
+    # the SHIPPED pair's exact SLM baseline above -- 40 B, 0 VLM -- on every
+    # arm, so neither knob adds a spill (base 35 VRF, u4 29, u4_epi 29, epi 34;
+    # the 40 B is the second projection branch's setup, not a loop spill).
+    # Recorded so the counted gate accepts the measured probes; the shipped
+    # gemv_q4_k_lanes_gu row is unchanged.
+    "gemv_q4_k_lanes_gu_u4cvt_base   35  0  40"
+    "gemv_q4_k_lanes_gu_u4cvt        29  0  40"
+    "gemv_q4_k_lanes_gu_u4cvt_epix2  29  0  40"
+    "gemv_q4_k_lanes_gu_epix2        34  0  40"
     "gemv_q4_0_k2_pipe1          26     0    4"
     "gemv_q4_0_k2_pipe2          26     0    4"
     "gemv_q4_0_k2_pipe4          26     0    4"
