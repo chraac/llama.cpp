@@ -5035,9 +5035,9 @@ int rung_x2_zp_probe() {
     }
 
     const uint64_t in_bytes  = 256;
-    const uint64_t out_bytes = 256 * 4;
+    const uint64_t out_bytes = 256 * 4;   // 256 int32 (mode 0); 256 int16 = 512 B (mode 1)
     uint64_t       va[4] = { 0, 0, 0, 0 };
-    uint64_t       out_va = 0;
+    uint64_t       out_va = 0, mode_va = 0, zp_va = 0;
     for (int i = 0; i < 4; i++) {
         const uint64_t h = hlthunk_device_memory_alloc(fd, in_bytes, 0, true, false);
         va[i] = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
@@ -5056,6 +5056,28 @@ int rung_x2_zp_probe() {
             return 1;
         }
     }
+    // h226: the runtime arm selector (i32) — 0 = int32-zp arm, 1 = acc16-zp arm.
+    {
+        const uint64_t h = hlthunk_device_memory_alloc(fd, 4, 0, true, false);
+        mode_va = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+        if (mode_va == 0) {
+            printf("[ZPPROBE FAIL] DRAM alloc mode"); putchar(10);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+    // h226: the ONE runtime zero point both MACs read (stage 8 for int32, -8 for
+    // acc16). A runtime value is what lets the two literal-zp MACs share one
+    // function (see the kernel header): one live %ZP_REG instead of two.
+    {
+        const uint64_t h = hlthunk_device_memory_alloc(fd, 4, 0, true, false);
+        zp_va = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+        if (zp_va == 0) {
+            printf("[ZPPROBE FAIL] DRAM alloc zp"); putchar(10);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
 
     launcher * l = create_hlthunk_launcher(fd);
     if (l == nullptr) {
@@ -5064,16 +5086,11 @@ int rung_x2_zp_probe() {
         return 1;
     }
 
-    // One run: stage a,b,c,d, launch, read back. Returns the 256 outputs.
-    auto run = [&](int a_val, int b_val, int c_val, int d_val, std::vector<float> & out) {
-        std::vector<int8_t> a(256, (int8_t) a_val), b(256, (int8_t) b_val);
-        std::vector<int8_t> c(256, (int8_t) c_val), d(256, (int8_t) d_val);
-        std::vector<float>  zero(256, 0.0f);
-        if (!s.copy_h2d_direct(va[0], a.data(), in_bytes) || !s.copy_h2d_direct(va[1], b.data(), in_bytes) ||
-            !s.copy_h2d_direct(va[2], c.data(), in_bytes) || !s.copy_h2d_direct(va[3], d.data(), in_bytes) ||
-            !s.copy_h2d_direct(out_va, zero.data(), out_bytes)) {
-            return false;
-        }
+    // One launch of the staged device buffers. mode selects the arm inside the
+    // body; the out tensor's element width follows the stored type so each
+    // arm's 256 lanes read back contiguously (int32 x4 quarters, or int16 x2
+    // halves).
+    auto launch = [&](int mode) {
         gaudi_launch_desc desc = {};
         desc.kernel_name    = "ggml_x2_zp_probe";
         desc.index_space[0] = 1;
@@ -5084,109 +5101,179 @@ int rung_x2_zp_probe() {
             desc.tensors[i].element_size = 1;
         }
         desc.tensors[4] = {};
-        desc.tensors[4].device_addr  = out_va;
-        desc.tensors[4].dims[0]      = 256;
+        desc.tensors[4].device_addr  = mode_va;
+        desc.tensors[4].dims[0]      = 1;
         desc.tensors[4].element_size = 4;
-        desc.n_inputs  = 4;
+        desc.tensors[5] = {};
+        desc.tensors[5].device_addr  = zp_va;
+        desc.tensors[5].dims[0]      = 1;
+        desc.tensors[5].element_size = 4;
+        desc.tensors[6] = {};
+        desc.tensors[6].device_addr  = out_va;
+        desc.tensors[6].dims[0]      = 256;
+        desc.tensors[6].element_size = (mode & 1) ? 2 : 4;
+        desc.n_inputs  = 6;
         desc.n_outputs = 1;
-        if (l->launch(desc) != 0 || !s.copy_d2h_direct(out.data(), out_va, out_bytes)) {
+        return l->launch(desc) == 0;
+    };
+
+    std::vector<uint8_t> raw(out_bytes);
+    std::vector<int64_t> o(256, 0);
+
+    auto decode = [&](int mode) {
+        o.assign(256, 0);
+        if (mode & 1) {
+            const int16_t * p = reinterpret_cast<const int16_t *>(raw.data());
+            for (int i = 0; i < 256; i++) o[i] = p[i];
+        } else {
+            const int32_t * p = reinterpret_cast<const int32_t *>(raw.data());
+            for (int i = 0; i < 256; i++) o[i] = p[i];
+        }
+    };
+
+    // Stage the four operands + mode + zp, launch, read back, decode into `o`.
+    // zp is 8 for the int32 arm and -8 for the acc16 arm (each arm's own value).
+    auto stage_and_run = [&](int mode, const std::vector<int8_t> in[4]) {
+        const int32_t mv = mode;
+        const int32_t zv = (mode & 1) ? -8 : 8;
+        std::vector<uint8_t> zero(out_bytes, 0);
+        if (!s.copy_h2d_direct(va[0], in[0].data(), in_bytes) || !s.copy_h2d_direct(va[1], in[1].data(), in_bytes) ||
+            !s.copy_h2d_direct(va[2], in[2].data(), in_bytes) || !s.copy_h2d_direct(va[3], in[3].data(), in_bytes) ||
+            !s.copy_h2d_direct(mode_va, &mv, sizeof(mv)) || !s.copy_h2d_direct(zp_va, &zv, sizeof(zv)) ||
+            !s.copy_h2d_direct(out_va, zero.data(), out_bytes)) {
             return false;
         }
+        if (!launch(mode)) return false;
+        if (!s.copy_d2h_direct(raw.data(), out_va, out_bytes)) return false;
+        decode(mode);
         return true;
     };
 
-    auto nonzero = [](const std::vector<float> & o) {
-        int n = 0;
-        for (float v : o) n += v != 0.0f;
-        return n;
+    // Four uniform 256-byte operands.
+    auto run = [&](int mode, int a_val, int b_val, int c_val, int d_val) {
+        const std::vector<int8_t> in[4] = { std::vector<int8_t>(256, (int8_t) a_val),
+                                            std::vector<int8_t>(256, (int8_t) b_val),
+                                            std::vector<int8_t>(256, (int8_t) c_val),
+                                            std::vector<int8_t>(256, (int8_t) d_val) };
+        return stage_and_run(mode, in);
     };
 
-    int rc = 0;
-    std::vector<float> o;
-    o.resize(256);
+    // One-hot in operand `which` (0 = a, 2 = c) with its pair partner (b / d)
+    // all ones, so only the accumulator lane(s) that read position p light.
+    auto run_onehot = [&](int mode, int which, int p) {
+        std::vector<int8_t> in[4] = { std::vector<int8_t>(256, 0), std::vector<int8_t>(256, 0),
+                                      std::vector<int8_t>(256, 0), std::vector<int8_t>(256, 0) };
+        in[which][p]  = 1;
+        in[which ^ 1] = std::vector<int8_t>(256, 1);  // partner: b (0^1) or d (2^1)
+        return stage_and_run(mode, in);
+    };
 
-    // a=1,b=9 : no zp -> 9 ; zp on a -> (1-8)*9 = -63 ; zp on b -> 1*(9-8) = 1
-    if (!run(1, 9, 0, 0, o)) {
-        printf("[ZPPROBE FAIL] launch 1"); putchar(10);
+    auto nonzero = [&]() { int n = 0; for (int64_t v : o) n += v != 0; return n; };
+    auto lit_lanes = [&]() { std::vector<int> ls; for (int i = 0; i < 256; i++) if (o[i] != 0) ls.push_back(i); return ls; };
+
+    int rc = 0;
+
+    // ===== mode 0: the ORIGINAL int32-zp arm — must reproduce 2026-10-30 =====
+    // zp staged 8, so the zero point is an ADD on the weight operand: a*(b+8).
+    if (!run(0, 1, 9, 0, 0)) {
+        printf("[ZPPROBE FAIL] i32 launch 1"); putchar(10);
         rc = 1;
     } else {
-        printf("[ZPPROBE] a=1 b=9 c=0 d=0  -> per-lane %g, nonzero %d/256", (double) o[0], nonzero(o));
-        putchar(10);
-        if (o[0] == 1.0f) {
-            printf("[ZPPROBE] zp applies to the SECOND operand of each pair (b/d = weights): USABLE"); putchar(10);
-        } else if (o[0] == -63.0f) {
-            printf("[ZPPROBE] zp applies to the FIRST operand of each pair (a/c = activations): NOT the diet");
-            putchar(10);
-        } else if (o[0] == 9.0f) {
-            printf("[ZPPROBE] zp had no effect -- the operand is not what the headers suggest"); putchar(10);
+        printf("[ZPPROBE i32] a=1 b=9 c=0 d=0 -> lane0 %lld, nonzero %d/256 (expect 17)\n",
+               (long long) o[0], nonzero());
+        if (o[0] == 17) {
+            printf("[ZPPROBE i32] zp applies to the SECOND operand of each pair (b/d = weights) as an ADD: reproduces 2026-10-30\n");
+        } else if (o[0] == 1) {
+            printf("[ZPPROBE i32] zp applied as a SUBTRACT on b -- the int32 arm shifted; check the staged zp\n");
         } else {
-            printf("[ZPPROBE] unexpected value -- something else is going on"); putchar(10);
+            printf("[ZPPROBE i32] UNEXPECTED -- the int32 arm does not reproduce 2026-10-30\n");
         }
     }
-
-    // a=9,b=1 : no zp -> 9 ; zp on a -> (9-8)*1 = 1 ; zp on b -> 9*(1-8) = -63
-    if (!run(9, 1, 0, 0, o)) {
-        printf("[ZPPROBE FAIL] launch 2"); putchar(10);
+    if (!run(0, 9, 1, 0, 0)) {
+        printf("[ZPPROBE FAIL] i32 launch 2"); putchar(10);
         rc = 1;
     } else {
-        printf("[ZPPROBE] a=9 b=1 c=0 d=0  -> per-lane %g", (double) o[0]); putchar(10);
+        printf("[ZPPROBE i32] a=9 b=1 c=0 d=0 -> lane0 %lld (expect 81)\n", (long long) o[0]);
     }
-
-    // both pairs with the same pattern: 2 products per lane
-    if (!run(1, 9, 1, 9, o)) {
-        printf("[ZPPROBE FAIL] launch 3"); putchar(10);
+    if (!run(0, 1, 9, 1, 9)) {
+        printf("[ZPPROBE FAIL] i32 launch 3"); putchar(10);
         rc = 1;
     } else {
-        printf("[ZPPROBE] a=1 b=9 c=1 d=9  -> per-lane %g (two products if 2x)", (double) o[0]); putchar(10);
+        printf("[ZPPROBE i32] a=1 b=9 c=1 d=9 -> lane0 %lld (expect 34, two pairs)\n", (long long) o[0]);
+    }
+    // int32 lane-map cross-check (known: one-hot a[0..3] -> lanes 0/64/128/192)
+    for (int p = 0; p < 4; p++) {
+        if (!run_onehot(0, 0, p)) { printf("[ZPPROBE FAIL] i32 one-hot %d\n", p); rc = 1; break; }
+        printf("[ZPPROBE i32] one-hot a[%d] -> lanes:", p);
+        for (int i : lit_lanes()) printf(" %d:%lld", i, (long long) o[i]);
+        putchar(10);
     }
 
-    // lane map: one-hot a[p] with b=1, so the lanes fed by position p light up
-    {
-        std::vector<int8_t> b(256, (int8_t) 1), zero_in(256, (int8_t) 0);
-        std::vector<float>  zero_out(256, 0.0f);
-        int                 printed = 0;
-        for (int p = 0; p < 256 && printed < 8; p++) {
-            std::vector<int8_t> a(256, (int8_t) 0);
-            a[p] = 1;
-            if (!s.copy_h2d_direct(va[0], a.data(), in_bytes) ||
-                !s.copy_h2d_direct(va[1], b.data(), in_bytes) ||
-                !s.copy_h2d_direct(va[2], zero_in.data(), in_bytes) ||
-                !s.copy_h2d_direct(va[3], zero_in.data(), in_bytes) ||
-                !s.copy_h2d_direct(out_va, zero_out.data(), out_bytes)) {
-                printf("[ZPPROBE FAIL] one-hot stage %d", p); putchar(10);
-                rc = 1;
-                break;
-            }
-            gaudi_launch_desc desc = {};
-            desc.kernel_name    = "ggml_x2_zp_probe";
-            desc.index_space[0] = 1;
-            for (int i = 0; i < 4; i++) {
-                desc.tensors[i] = {};
-                desc.tensors[i].device_addr  = va[i];
-                desc.tensors[i].dims[0]      = 256;
-                desc.tensors[i].element_size = 1;
-            }
-            desc.tensors[4] = {};
-            desc.tensors[4].device_addr  = out_va;
-            desc.tensors[4].dims[0]      = 256;
-            desc.tensors[4].element_size = 4;
-            desc.n_inputs  = 4;
-            desc.n_outputs = 1;
-            if (l->launch(desc) != 0 || !s.copy_d2h_direct(o.data(), out_va, out_bytes)) {
-                printf("[ZPPROBE FAIL] one-hot launch %d", p); putchar(10);
-                rc = 1;
-                break;
-            }
-            if (p < 4 || nonzero(o) > 1) {
-                printf("[ZPPROBE] one-hot a[%d] -> lanes:", p);
-                for (int i = 0; i < 256; i++) {
-                    if (o[i] != 0.0f) {
-                        printf(" %d:%g", i, (double) o[i]);
-                    }
-                }
-                putchar(10);
-                printed++;
-            }
+    // ===== mode 1: the h226 acc16-zp arm (zp staged -8) ======================
+    // control — a all-zero, b=1: no operand lights (zp is on b as measured for
+    // int32, so an all-zero activation keeps every lane zero).
+    if (!run(1, 0, 1, 0, 0)) {
+        printf("[ZPPROBE FAIL] a16 control"); putchar(10); rc = 1;
+    } else {
+        printf("[ZPPROBE a16] control a=0 b=1 -> nonzero %d/256, lane0 %lld\n", nonzero(), (long long) o[0]);
+    }
+    // one position product
+    if (!run(1, 1, 1, 0, 0)) {
+        printf("[ZPPROBE FAIL] a16 p0"); putchar(10); rc = 1;
+    } else {
+        printf("[ZPPROBE a16] a=1 b=1 c=0 d=0 -> lanes:");
+        for (int i : lit_lanes()) printf(" %d:%lld", i, (long long) o[i]);
+        putchar(10);
+    }
+    // both pairs, all ones: products per lane
+    if (!run(1, 1, 1, 1, 1)) {
+        printf("[ZPPROBE FAIL] a16 all-ones"); putchar(10); rc = 1;
+    } else {
+        printf("[ZPPROBE a16] all ones -> lane0 %lld (two products if the pairs add into one lane)\n", (long long) o[0]);
+    }
+
+    // full one-hot sweep: operand a (b=1), then operand c (d=1)
+    int lane_of_a[256], lane_of_c[256];
+    for (int p = 0; p < 256; p++) lane_of_a[p] = lane_of_c[p] = -1;
+    printf("[ZPPROBE a16] one-hot sweep  p -> acc lane(s) "
+           "(int16: 0..127 = v1 low half, 128..255 = v2 high half)\n");
+    for (int p = 0; p < 256 && rc == 0; p++) {
+        if (!run_onehot(1, 0, p)) { printf("[ZPPROBE FAIL] a16 a-onehot %d\n", p); rc = 1; break; }
+        const std::vector<int> ls = lit_lanes();
+        if (ls.size() == 1) lane_of_a[p] = ls[0];
+        printf("[ZPPROBE a16 A] p=%3d ->", p);
+        if (ls.empty()) printf(" (none)");
+        for (int i : ls) printf(" %d:%lld", i, (long long) o[i]);
+        putchar(10);
+    }
+    for (int p = 0; p < 256 && rc == 0; p++) {
+        if (!run_onehot(1, 2, p)) { printf("[ZPPROBE FAIL] a16 c-onehot %d\n", p); rc = 1; break; }
+        const std::vector<int> ls = lit_lanes();
+        if (ls.size() == 1) lane_of_c[p] = ls[0];
+        printf("[ZPPROBE a16 C] p=%3d ->", p);
+        if (ls.empty()) printf(" (none)");
+        for (int i : ls) printf(" %d:%lld", i, (long long) o[i]);
+        putchar(10);
+    }
+
+    // derived-map check: which candidate formula reproduces the measured map?
+    if (rc == 0) {
+        int m2 = 0, m4 = 0;
+        for (int p = 0; p < 256; p++) {
+            const int two  = 128 * (p & 1) + (p >> 1);                            // h208 2-way
+            const int four = 4 * (p & 63) + 2 * ((p >> 7) & 1) + ((p >> 6) & 1);  // int32 x2 4-way
+            if (lane_of_a[p] == two)  m2++;
+            if (lane_of_a[p] == four) m4++;
+        }
+        printf("[ZPPROBE a16] A-onehot matches: h208-2way %d/256 ; int32-4way %d/256\n", m2, m4);
+        int same = 0;
+        for (int p = 0; p < 256; p++) if (lane_of_c[p] == lane_of_a[p]) same++;
+        printf("[ZPPROBE a16] C-onehot lane == A-onehot lane on %d/256 positions "
+               "(2x: C/D adds into the same lane)\n", same);
+        // compact A map for the record, 8 entries per line
+        for (int p = 0; p < 256; p++) {
+            printf("%s%3d:%4d", (p % 8 == 0) ? "  mapA " : "", p, lane_of_a[p]);
+            if (p % 8 == 7) putchar(10);
         }
     }
 
