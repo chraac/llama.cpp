@@ -133,10 +133,15 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
         /* flat 1-D byte address: m*NP + row0, one byte per row */            \
         const int5   j_wp = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};            \
         const char256 j_packed = v_i8_ld_tnsr_b(j_wp, w_q); /* 256 rows at byte m0+jj */ \
-        /* low nibble = element k0+jj, high nibble = element k0+jj+16.         \
-           Mask AFTER the shift so an arithmetic shift is harmless. */        \
-        const char256 j_wlo = v_i8_and_b(j_packed, 0x0F);      \
-        const char256 j_whi = v_i8_and_b(v_i8_shr_b(j_packed, 4), 0x0F); \
+        /* h221 (measured: 424.48 -> 416.81 us, -1.81 %, spot-check 0/8): one \
+           `convert.u4 all_lanes target_type=uint8` splits the register into \
+           all-low-nibbles (.v1) and all-high-nibbles (.v2) -- exactly this    \
+           body's two planes, and layout-preserving (no repack change).        \
+           Replaces and+shr+and: 3 VPU ops -> 1, 32 fewer per block, so the    \
+           loop goes 98 -> 96 cycle-words and VPU 78 -> 45 (SPU now binds).*/  \
+        const uchar512 j_u4 = v_convert_u4_to_u8_all_b((uchar256) j_packed, 0, (uchar512) {0}, 1, 0); \
+        const char256 j_wlo = (char256) j_u4.v1;  /* element k0+jj     */     \
+        const char256 j_whi = (char256) j_u4.v2;  /* element k0+jj+16  */     \
         const char256 j_xl  = v_i8_ld_g(gen_addr(xi_lo, x_q)); /* q_x[k0+jj] */ \
         const char256 j_xh  = v_i8_ld_g(gen_addr(xi_hi, x_q)); /* q_x[k0+jj+16] */ \
         /* K21: walk the activation index instead of rebuilding it per j */      \

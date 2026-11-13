@@ -1229,6 +1229,37 @@ foreach(epi_x2 0 1)
                 ${CMAKE_CURRENT_BINARY_DIR}/${epi_name}_gaudi2.tpcasm)
 endforeach()
 
+# 2026-11-13 h221: the 4-bit unpack as ONE convert.u4 (wright's CHUNK_P4).
+# Layout-preserving: convert.u4's .v1/.v2 are all-low / all-high nibbles, which
+# is exactly this body's two weight planes, so no repack or row map changes.
+# U4CVT=0 is the shipped and+shr+and (the control); U4CVT=1 removes 32 VPU ops
+# per 32-element block and moves the binding slot from VPU to SPU.
+foreach(u4cvt 0 1)
+    if(u4cvt)
+        set(u4_name gemv_q4_0_u4cvt)
+    else()
+        set(u4_name gemv_q4_0_u4cvt_base)
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${u4_name}_gaudi2.o
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DU4CVT=${u4cvt}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_u4cvtprobe_gaudi2.c
+                -o ./${u4_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_u4cvtprobe_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${u4_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${u4_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${u4_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${u4_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${u4_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${u4_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${u4_name}_gaudi2.tpcasm)
+endforeach()
+
 # 2026-11-12 h208 ablation ladder: the same fair body with (a) no
 # widen/merge/scale (mac-only, raw short stores) and (b) no MAC (the
 # load/nibble skeleton, raw char stores). Wrong arithmetic by design;
