@@ -159,10 +159,11 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 
                 // row scale x activation scale, once per 32-element block.
                 // h209 (measured: 431.36 -> 424.54 us, -1.58 %, spot-check
-                // 0/8): the x2 forms take a scalar PAIR, one per 64-lane half,
-                // so 2 mul.f32 x2 + 2 mac.f32 x2 replace 4 mul.f32 + 4
-                // mac.f32 -- same arithmetic, no reassociation, no repack
-                // movs. The loop goes 100 -> 98 cycle-words (VPU 81 -> 78).
+                // 0/8): v_f32_*_x2_b is the wide form of the elementwise op --
+                // a 128-lane operand plus a PAIR of 64-lane ones -- so 2
+                // mul.f32 x2 + 2 mac.f32 x2 replace 4 mul.f32 + 4 mac.f32:
+                // same arithmetic, no reassociation, no repack movs. The loop
+                // goes 100 -> 98 cycle-words (VPU 81 -> 78).
                 float128 bs_lo; bs_lo.v1 = bs.v1; bs_lo.v2 = bs.v2;
                 float128 bs_hi; bs_hi.v1 = bs.v3; bs_hi.v2 = bs.v4;
                 acc_lo = v_f32_mac_x2_b(v_f32_mul_x2_b(bs_lo, wl.v1, wl.v2), xs, xs, acc_lo);

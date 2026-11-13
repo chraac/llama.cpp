@@ -74,8 +74,9 @@
 #include "sync_gaudi2.h"
 
 // h209 probe: the block epilogue in the x2 f32 form. wright (syn_qmm.c) uses
-// v_f32_mul_x2_b / v_f32_mac_x2_b, which take a 128-lane vector and a PAIR of
-// scalars -- one per 64-lane half -- so one instruction scales both halves
+// v_f32_mul_x2_b / v_f32_mac_x2_b, which take a 128-lane vector plus a PAIR of
+// 64-lane vectors (lanes 0..63 and 64..127) -- so one instruction does the
+// elementwise work of two 64-lane calls
 // and one MACs them: 4 ops per 32-element block instead of 8, with identical
 // arithmetic. EPI_X2=0 is the shipped body (the control); EPI_X2=1 (default)
 // is the candidate. Emitted: mul.f32 x2 / mac.f32 x2 (one each per 128 lanes).
