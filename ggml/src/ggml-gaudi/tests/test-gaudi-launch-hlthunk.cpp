@@ -54,6 +54,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <memory>
 #include <string>
@@ -615,6 +616,383 @@ TEST(OrderFenceValue, GenerationWrapsAt127) {
     // which is >= every target of cycle 2 (generation 1 is 0x1xx)
     EXPECT_GT(fence_so_value(fence_generation(126), 255),
               fence_so_value(fence_generation(127), 255));
+}
+
+// ---------------------------------------------------------------------------
+// h240: the sync(...) tag's RUNTIME branch (gaudi-launch-hlthunk.cpp:1157-1190)
+//
+// Once a descriptor carries mode 1, the launcher replaces its policy records
+// with the caller's: the loop at :1162-1170 writes `d.sync.rec[r]` into the
+// descriptor slots past n_tensors (r < n_records && va != 0, else an empty
+// tensor_desc), and tpc::build_program() emits the whole descriptor (all 16
+// tensor records) as one WRegBulk, so the records reach the CB payload. The
+// stub journal records opcodes, not payload bytes, so the observable surface
+// is the launcher's own CB dump (GGML_GAUDI_CB_DUMP:
+// <seq>_<kernel>_p<part>.{bin,txt}). The launcher snapshots that env var in
+// its constructor (gaudi-launch-hlthunk.cpp:124), so every case below sets it
+// before create_launcher(). The .txt `t<i>` lines come from the template
+// descriptor (pd); the .bin is the final per-partition CB, i.e. after the
+// patch_carry write.
+//
+// Guard: n_inputs + n_outputs must stay <= 13 in these hand-built descriptors.
+// launch() rejects > 16 (gaudi-launch-hlthunk.cpp:470), but the tag branch
+// writes tensors[n_tensors + 2] (:1165) and the dump walks n_tensors + 3
+// records (:2086-2087), past the 16-entry tpc::desc::tensors array at
+// n_tensors >= 14. gaudi_build() caps a real operand pack at 12.
+// ---------------------------------------------------------------------------
+
+struct cb_dump_txt {
+    uint32_t records   = 0;
+    uint32_t part      = 0;
+    uint32_t n_inputs  = 0;
+    uint32_t n_outputs = 0;
+    uint32_t off_pub   = 0;
+    uint64_t pub_va    = 0;
+    uint64_t carry     = 0;
+    struct record {
+        uint64_t base   = 0;
+        uint32_t config = 0;
+        uint32_t dim0   = 0;
+    };
+    std::vector<record> t;
+};
+
+// Parses one <seq>_<kernel>_p<part>.txt sidecar (cb_dump, launcher :2069-2094).
+static bool parse_cb_dump_txt(const std::string & path, cb_dump_txt & out) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    char     line[512];
+    unsigned a = 0, b = 0, c = 0;
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        if (sscanf(line, "part %u parts %u qid %u", &out.part, &a, &b) == 3) {
+            continue;
+        }
+        if (sscanf(line, "records %u n_inputs %u n_outputs %u", &out.records, &out.n_inputs,
+                   &out.n_outputs) == 3) {
+            continue;
+        }
+        unsigned long long pv = 0, cv = 0;
+        if (sscanf(line, "pub_va 0x%llx carry 0x%llx", &pv, &cv) == 2) {
+            out.pub_va = pv;
+            out.carry  = cv;
+            continue;
+        }
+        if (sscanf(line, "off_so %u off_tid_base %u off_tid_size %u off_pub %u", &a, &b, &c,
+                   &out.off_pub) == 4) {
+            continue;
+        }
+        if (line[0] == 't' && line[1] >= '0' && line[1] <= '9') {
+            unsigned           ti = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, cfg = 0;
+            unsigned long long base = 0;
+            if (sscanf(line, "t%u %llx config 0x%x dims %u %u %u %u %u", &ti, &base, &cfg, &d0,
+                       &d1, &d2, &d3, &d4) == 8) {
+                if (out.t.size() <= ti) {
+                    out.t.resize(ti + 1);
+                }
+                out.t[ti].base   = base;
+                out.t[ti].config = cfg;
+                out.t[ti].dim0   = d0;
+            }
+        }
+    }
+    fclose(f);
+    return true;
+}
+
+static std::string cb_dump_path(const std::string & dir, uint32_t seq, uint32_t part,
+                                const char * ext) {
+    char name[64];
+    snprintf(name, sizeof(name), "%06u_%s_p%u.%s", seq, "ggml_add_f32", part, ext);
+    return dir + "/" + name;
+}
+
+static bool read_file_bytes(const std::string & path, std::vector<uint8_t> & out) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0) {
+        fclose(f);
+        return false;
+    }
+    out.resize((size_t) n);
+    const size_t got = fread(out.data(), 1, out.size(), f);
+    fclose(f);
+    return got == out.size();
+}
+
+static uint64_t bin_u64(const std::vector<uint8_t> & b, uint32_t off) {
+    uint64_t v = 0;
+    memcpy(&v, b.data() + off, sizeof(v));
+    return v;
+}
+
+// One private CB-dump directory per case (the cb_dump seq counter is per
+// launcher, so the directories keep cases from colliding). Restores the two
+// env vars on scope exit, including gtest's ASSERT return.
+struct cb_dump_env {
+    std::string dir;
+    explicit cb_dump_env(const char * tag) {
+        char tmpl[64];
+        snprintf(tmpl, sizeof(tmpl), "/tmp/gaudi-synctag-%s-XXXXXX", tag);
+        if (char * p = mkdtemp(tmpl)) {
+            dir = p;
+        }
+        if (!dir.empty()) {
+            setenv("GGML_GAUDI_CB_DUMP", dir.c_str(), 1);
+            setenv("GGML_GAUDI_CB_DUMP_MAX", "16", 1);  // <= 4 dumps per case
+        }
+    }
+    ~cb_dump_env() {
+        unsetenv("GGML_GAUDI_CB_DUMP");
+        unsetenv("GGML_GAUDI_CB_DUMP_MAX");
+        if (dir.empty()) {
+            return;
+        }
+        if (DIR * d = opendir(dir.c_str())) {
+            while (struct dirent * e = readdir(d)) {
+                if (e->d_name[0] == '.') {
+                    continue;
+                }
+                remove((dir + "/" + e->d_name).c_str());
+            }
+            closedir(d);
+        }
+        rmdir(dir.c_str());
+    }
+};
+
+// 3 operands, 8 work items: the same add_f32 descriptor the other cases in
+// this file use, plus room for the three record slots (n_tensors = 3 <= 13).
+static gaudi_launch_desc add_desc_u32() {
+    gaudi_launch_desc d = {};
+    d.kernel_name       = "ggml_add_f32";
+    d.index_space[0]    = 8;
+    d.n_inputs          = 2;
+    d.n_outputs         = 1;
+    for (int i = 0; i < 3; i++) {
+        d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+        d.tensors[i].dims[0]      = 512;
+        d.tensors[i].element_size = 4;
+    }
+    return d;
+}
+
+// ENGAGEMENT PROOF: this case fails if the record loop at :1162-1170 is
+// stubbed to a no-op (or if tag_sync/kernel_mail stops recognizing the tag):
+// the t<n..n+2> lines would then carry tensor_desc{} -- base/config/dim0 all
+// zero -- instead of the caller's records.
+TEST_F(HlthunkLauncherTest, SyncTagRecordsLandInTheCb) {
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    cb_dump_env dump("land");
+    ASSERT_FALSE(dump.dir.empty()) << "mkdtemp failed";
+
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    gaudi_launch_desc d = add_desc_u32();
+    d.sync.mode         = 1;
+    d.sync.n_records    = 3;
+    d.sync.rec[0]       = { 0xB0000000ull, 64, 4 };
+    d.sync.rec[1]       = { 0xB0001000ull, 128, 2 };
+    d.sync.rec[2]       = { 0xB0002000ull, 32, 1 };
+    ASSERT_EQ(l->launch(d), 0);
+
+    cb_dump_txt t;
+    ASSERT_TRUE(parse_cb_dump_txt(cb_dump_path(dump.dir, 0, 0, "txt"), t));
+    // records = n_tensors + 3 when the launcher binds the tag (:1203, :1374)
+    ASSERT_EQ(t.records, 6u) << "n_tensors + the three sync records";
+    ASSERT_EQ(t.t.size(), 6u);
+
+    // make_tensor_1d(va, elems, es) sets base = va, dim0 = elems and
+    // config = element_size_type(es) | mask<<8 | last<<16 (gaudi-tpc-desc.h:162)
+    // with element_size_type(1/2/4) = 0/1/2 (:128-136), so config = es_type |
+    // 0x100 for a 1-D record.
+    EXPECT_EQ(t.t[3].base, 0xB0000000ull) << "rec[0].va";
+    EXPECT_EQ(t.t[3].dim0, 64u) << "rec[0].elems";
+    EXPECT_EQ(t.t[3].config, 0x102u) << "rec[0].es = 4";
+    EXPECT_EQ(t.t[4].base, 0xB0001000ull) << "rec[1].va";
+    EXPECT_EQ(t.t[4].dim0, 128u) << "rec[1].elems";
+    EXPECT_EQ(t.t[4].config, 0x101u) << "rec[1].es = 2";
+    EXPECT_EQ(t.t[5].base, 0xB0002000ull) << "rec[2].va";
+    EXPECT_EQ(t.t[5].dim0, 32u) << "rec[2].elems";
+    EXPECT_EQ(t.t[5].config, 0x100u) << "rec[2].es = 1";
+    unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
+TEST_F(HlthunkLauncherTest, SyncTagEmptyRecordsStayEmpty) {
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    cb_dump_env dump("empty");
+    ASSERT_FALSE(dump.dir.empty()) << "mkdtemp failed";
+
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    gaudi_launch_desc d = add_desc_u32();
+    d.sync.mode         = 1;
+    d.sync.n_records    = 2;                      // rec[2] is past n_records
+    d.sync.rec[0]       = { 0xB0000000ull, 64, 4 };
+    d.sync.rec[1]       = { 0ull, 0, 4 };         // inside n_records, va == 0
+    d.sync.rec[2]       = { 0xB0003000ull, 8, 4 };  // r >= n_records
+    ASSERT_EQ(l->launch(d), 0);
+
+    cb_dump_txt t;
+    ASSERT_TRUE(parse_cb_dump_txt(cb_dump_path(dump.dir, 0, 0, "txt"), t));
+    ASSERT_EQ(t.records, 6u) << "n_records only gates va assignment, not the dump";
+    ASSERT_EQ(t.t.size(), 6u);
+    EXPECT_EQ(t.t[3].base, 0xB0000000ull) << "non-vacuity: rec[0] is bound";
+    EXPECT_EQ(t.t[4].base, 0u) << "a va == 0 record stays tensor_desc{}";
+    EXPECT_EQ(t.t[4].config, 0u);
+    EXPECT_EQ(t.t[4].dim0, 0u);
+    EXPECT_EQ(t.t[5].base, 0u) << "r >= n_records stays tensor_desc{}";
+    EXPECT_EQ(t.t[5].config, 0u);
+    EXPECT_EQ(t.t[5].dim0, 0u);
+    unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
+// h234's contract: mode 0 is the launcher's own policy, whatever the other
+// sync fields say. The CB must stay byte-identical to a no-tag launch and the
+// dump must not bind the three records.
+TEST_F(HlthunkLauncherTest, SyncTagModeZeroKeepsTheCbByteIdentical) {
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    cb_dump_env dump("identity");
+    ASSERT_FALSE(dump.dir.empty()) << "mkdtemp failed";
+
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    const gaudi_launch_desc plain = add_desc_u32();
+    ASSERT_EQ(l->launch(plain), 0);  // seq 0
+
+    gaudi_launch_desc tagged = add_desc_u32();
+    tagged.sync.mode         = 0;  // launcher default, despite the fields below
+    tagged.sync.n_records    = 3;
+    tagged.sync.patch_carry  = 1;
+    tagged.sync.rec[0]       = { 0xB0000000ull, 64, 4 };
+    tagged.sync.rec[1]       = { 0xB0001000ull, 128, 2 };
+    tagged.sync.rec[2]       = { 0xB0002000ull, 32, 1 };
+    ASSERT_EQ(l->launch(tagged), 0);  // seq 1
+
+    std::vector<uint8_t> a, b;
+    ASSERT_TRUE(read_file_bytes(cb_dump_path(dump.dir, 0, 0, "bin"), a));
+    ASSERT_TRUE(read_file_bytes(cb_dump_path(dump.dir, 1, 0, "bin"), b));
+    ASSERT_EQ(a.size(), b.size());
+    EXPECT_EQ(0, memcmp(a.data(), b.data(), a.size()))
+        << "mode 0 must reproduce the launcher's CB byte-for-byte";
+
+    cb_dump_txt t;
+    ASSERT_TRUE(parse_cb_dump_txt(cb_dump_path(dump.dir, 1, 0, "txt"), t));
+    EXPECT_EQ(t.records, 3u) << "mode 0 never appends the three records";
+    EXPECT_EQ(t.off_pub, 0u) << "off_pub is only set when the records are bound";
+    unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
+// patch_carry 0/1. The carry is the word the SAME partition published on its
+// previous launch:
+//   pub_va = slot_base + i*sizeof(int32_t)          (:1312); slot_base == 0 in
+//                                                     the per-op path (:664-668)
+//   carry  = (pub_behalf_ && pub_op_) ? pub_take(p.qid) : 0   (:1317)
+//   pub_put(qid, pub_va)                             (:1405-1406, outside if(batch_))
+// With 2 partitions, partition 1 has pub_va = 4, so its second launch's carry
+// is 4. patch_carry=1 writes make_tensor_1d(carry,1,4) at tensor_off(n_tensors
+// + 2) (:1350-1359); patch_carry=0 leaves the tag's rec[2] (0xB0002000).
+TEST_F(HlthunkLauncherTest, SyncTagPatchCarryFollowsTheFlag) {
+    setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
+
+    {
+        cb_dump_env dump("carry1");
+        ASSERT_FALSE(dump.dir.empty()) << "mkdtemp failed";
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+
+        gaudi_launch_desc d = add_desc_u32();
+        d.sync.mode         = 1;
+        d.sync.n_records    = 3;
+        d.sync.patch_carry  = 1;
+        d.sync.rec[2]       = { 0xB0002000ull, 32, 1 };
+        ASSERT_EQ(l->launch(d), 0);  // seq 0 p0, seq 1 p1
+        ASSERT_EQ(l->launch(d), 0);  // seq 2 p0, seq 3 p1
+
+        cb_dump_txt t;
+        ASSERT_TRUE(parse_cb_dump_txt(cb_dump_path(dump.dir, 3, 1, "txt"), t));
+        EXPECT_EQ(t.pub_va, 4u) << "partition 1's pub word (slot_base + 1*4)";
+        EXPECT_EQ(t.carry, 4u) << "= partition 1's pub word from launch 1";
+        ASSERT_NE(t.off_pub, 0u);
+        std::vector<uint8_t> cb;
+        ASSERT_TRUE(read_file_bytes(cb_dump_path(dump.dir, 3, 1, "bin"), cb));
+        ASSERT_LE((size_t) t.off_pub + 8, cb.size());
+        EXPECT_EQ(bin_u64(cb, t.off_pub), 4ull)
+            << "patch_carry=1 must write the carried word into tensor n_tensors+2";
+    }
+
+    {
+        cb_dump_env dump("carry0");
+        ASSERT_FALSE(dump.dir.empty()) << "mkdtemp failed";
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+
+        gaudi_launch_desc d = add_desc_u32();
+        d.sync.mode         = 1;
+        d.sync.n_records    = 3;
+        d.sync.patch_carry  = 0;  // keep the tag's record
+        d.sync.rec[2]       = { 0xB0002000ull, 32, 1 };
+        ASSERT_EQ(l->launch(d), 0);
+        ASSERT_EQ(l->launch(d), 0);
+
+        cb_dump_txt t;
+        ASSERT_TRUE(parse_cb_dump_txt(cb_dump_path(dump.dir, 3, 1, "txt"), t));
+        EXPECT_EQ(t.carry, 4u) << "the carry is still computed, just not applied";
+        ASSERT_NE(t.off_pub, 0u);
+        std::vector<uint8_t> cb;
+        ASSERT_TRUE(read_file_bytes(cb_dump_path(dump.dir, 3, 1, "bin"), cb));
+        ASSERT_LE((size_t) t.off_pub + 8, cb.size());
+        EXPECT_EQ(bin_u64(cb, t.off_pub), 0xB0002000ull)
+            << "patch_carry=0 must leave the caller's rec[2] in the CB";
+    }
+    unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
+// The CB bytes are the build key's proxy: key_nt = n_tensors + 3 when the tag
+// is bound (:1203) feeds both arena_key_desc (:1206/:2344) and
+// build_cache_material (:1222/:2294), so a record change must move the CB and
+// an identical descriptor must reproduce it. (The key VALUE is not exposed.)
+TEST_F(HlthunkLauncherTest, SyncTagCbDiscriminatesOnARecord) {
+    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    cb_dump_env dump("key");
+    ASSERT_FALSE(dump.dir.empty()) << "mkdtemp failed";
+
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    gaudi_launch_desc d = add_desc_u32();
+    d.sync.mode         = 1;
+    d.sync.n_records    = 3;
+    d.sync.rec[0]       = { 0xB0000000ull, 64, 4 };
+    d.sync.rec[1]       = { 0xB0001000ull, 128, 2 };
+    d.sync.rec[2]       = { 0xB0002000ull, 32, 1 };
+    ASSERT_EQ(l->launch(d), 0);  // seq 0
+    ASSERT_EQ(l->launch(d), 0);  // seq 1: same cfg
+
+    gaudi_launch_desc d2 = d;
+    d2.sync.rec[0]       = { 0xB0004000ull, 64, 4 };  // only rec[0].va moves
+    ASSERT_EQ(l->launch(d2), 0);  // seq 2
+
+    std::vector<uint8_t> cb0, cb1, cb2;
+    ASSERT_TRUE(read_file_bytes(cb_dump_path(dump.dir, 0, 0, "bin"), cb0));
+    ASSERT_TRUE(read_file_bytes(cb_dump_path(dump.dir, 1, 0, "bin"), cb1));
+    ASSERT_TRUE(read_file_bytes(cb_dump_path(dump.dir, 2, 0, "bin"), cb2));
+    ASSERT_EQ(cb0.size(), cb1.size());
+    EXPECT_EQ(0, memcmp(cb0.data(), cb1.data(), cb0.size()))
+        << "the same tag cfg must reproduce the CB";
+    ASSERT_EQ(cb0.size(), cb2.size());
+    EXPECT_NE(0, memcmp(cb0.data(), cb2.data(), cb0.size()))
+        << "a single record change must move the CB bytes (the key input)";
+    unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 } // namespace
