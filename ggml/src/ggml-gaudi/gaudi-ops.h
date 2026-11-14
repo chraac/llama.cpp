@@ -95,8 +95,8 @@ bool gaudi_gdn_block_enabled();
 bool gaudi_add_tail_enabled();
 
 // h198: claim the prefill strict rank-1 broadcast ADD (alpha + ssm_dt.bias).
-// "GGML_GAUDI_ADD_BCAST" is a STRICT A/B seam: unset/empty/"0" = the op stays
-// on the CPU; any other value = claim. Default OFF.
+// "GGML_GAUDI_ADD_BCAST" is a STRICT A/B seam: unset and empty are ON, only the
+// literal "0" selects the CPU A/B arm; any other value = claim. Default ON.
 bool add_bcast_enabled();
 
 namespace ggml::gaudi {
