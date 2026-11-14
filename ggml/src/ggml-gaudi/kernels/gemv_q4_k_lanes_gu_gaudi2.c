@@ -42,9 +42,14 @@
 // One j step of the K2 sixteen-step unroll. The nibbles pair with x[k0+jj]
 // (low) and x[k0+jj+16] (high), both inside the same 32-element sub-block, so
 // the x2 MAC's int32 accumulator is per sub-block. zp = 0 (raw 4-bit codes).
-#define GEMV_Q4_K_J_STEP(jj, WQ)                                               \
+// h259 candidate: the weight index is a mutable int5 advanced by NP per j step
+// (mirrors the shipped x path's `xi_lo[0] += 1` lowering) instead of a
+// per-step constant (m0+jj)*NP + row0, which the scheduler strength-reduces
+// into 16 scalar offset chains + 10 descriptor copies + 14 set_indx +
+// 16 masked int5 adds. Hoisted above the b loop: 16 steps of NP per block
+// lands exactly on the next block base, so no per-block rebase is needed.
+#define GEMV_Q4_K_J_STEP(WQ)                                               \
     {                                                                          \
-        const int5   j_wp = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};             \
         const char256 j_packed = v_i8_ld_tnsr_b(j_wp, WQ);                      \
         const uchar512 j_wlo_u4 = v_convert_u4_to_u8_all_b((uchar256) (j_packed), 0, (uchar512) {0}, 1, 0); \
         const char256 j_wlo = (char256) j_wlo_u4.v1;                           \
@@ -53,6 +58,7 @@
         const char256 j_xh  = v_i8_ld_g(gen_addr(xi_hi, x_q));                  \
         xi_lo[0] += 1;                                                         \
         xi_hi[0] += 1;                                                         \
+        j_wp[0] += NP;                                                         \
         ia = v_i8_mac_x2_b(j_xl, j_wlo, j_xh, j_whi, ia);                      \
     }
 
@@ -63,6 +69,7 @@
             /* register pairs: {rows 0..63, 64..127} and {128..191, 192..255} */ \
             float128 acc_lo; acc_lo.v1 = 0.0f; acc_lo.v2 = 0.0f;               \
             float128 acc_hi; acc_hi.v1 = 0.0f; acc_hi.v2 = 0.0f;               \
+            int5 j_wp = {row0, 0, 0, 0, 0};  /* h259: mutable weight index */  \
                                                                                \
             for (int b = 0; b < B; ++b)                                       \
             {                                                                  \
@@ -87,14 +94,14 @@
                 int5 xi_lo = {k0,      c, 0, 0, 0};                            \
                 int5 xi_hi = {k0 + 16, c, 0, 0, 0};                            \
                                                                                \
-                GEMV_Q4_K_J_STEP(0,  WQ) GEMV_Q4_K_J_STEP(1,  WQ)              \
-                GEMV_Q4_K_J_STEP(2,  WQ) GEMV_Q4_K_J_STEP(3,  WQ)              \
-                GEMV_Q4_K_J_STEP(4,  WQ) GEMV_Q4_K_J_STEP(5,  WQ)              \
-                GEMV_Q4_K_J_STEP(6,  WQ) GEMV_Q4_K_J_STEP(7,  WQ)              \
-                GEMV_Q4_K_J_STEP(8,  WQ) GEMV_Q4_K_J_STEP(9,  WQ)              \
-                GEMV_Q4_K_J_STEP(10, WQ) GEMV_Q4_K_J_STEP(11, WQ)              \
-                GEMV_Q4_K_J_STEP(12, WQ) GEMV_Q4_K_J_STEP(13, WQ)              \
-                GEMV_Q4_K_J_STEP(14, WQ) GEMV_Q4_K_J_STEP(15, WQ)              \
+                GEMV_Q4_K_J_STEP(WQ) GEMV_Q4_K_J_STEP(WQ)              \
+                GEMV_Q4_K_J_STEP(WQ) GEMV_Q4_K_J_STEP(WQ)              \
+                GEMV_Q4_K_J_STEP(WQ) GEMV_Q4_K_J_STEP(WQ)              \
+                GEMV_Q4_K_J_STEP(WQ) GEMV_Q4_K_J_STEP(WQ)              \
+                GEMV_Q4_K_J_STEP(WQ) GEMV_Q4_K_J_STEP(WQ)              \
+                GEMV_Q4_K_J_STEP(WQ) GEMV_Q4_K_J_STEP(WQ)              \
+                GEMV_Q4_K_J_STEP(WQ) GEMV_Q4_K_J_STEP(WQ)              \
+                GEMV_Q4_K_J_STEP(WQ) GEMV_Q4_K_J_STEP(WQ)              \
                                                                                \
                 const float256 bs = convert_int256_to_float256(ia, SW_LINEAR); \
                                                                                \
