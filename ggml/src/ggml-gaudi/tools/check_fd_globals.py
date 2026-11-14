@@ -37,8 +37,6 @@ TYPEDEF_RE = re.compile(r"\btypedef\s+([^;]+?)\s+([A-Za-z_]\w*)\s*;")
 # (file name, declaring variable name) -> one-line reason. The two debts are
 # flagged by name on purpose: they are the same bug class, deferred not denied.
 ALLOWLIST = [
-    (("gaudi-ops.cpp", "g_arenas"),
-     "the per-fd repack arena itself; release_fd_arena owns its lifetime"),
     (("gaudi-hlthunk-session.cpp", "sessions"),
      "deferred debt: never erased; safe only while the device fd is process-lifetime"),
     (("gaudi-scal-stream.cpp", "reg"),

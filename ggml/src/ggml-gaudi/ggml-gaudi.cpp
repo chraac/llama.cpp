@@ -196,18 +196,28 @@ static const ggml_gaudi_device_info & ggml_gaudi_info() {
 
 // defined after the device impl; buffer allocation needs the device's fd
 static int ggml_gaudi_device_fd(int32_t device);
+// D17: the device object's repack arena (defined after the device impl; the
+// buffer impl and the backend context borrow it).
+static ggml::gaudi::gaudi_arena * ggml_gaudi_device_repack(int32_t device);
 
 struct ggml_backend_gaudi_buffer_impl {
     const int      fd;
     const uint64_t handle;  // hlthunk allocation handle (device buffers)
     const uint64_t base;    // device VA (device buffers) or host pointer (host buffers)
     const bool     host;
+    // D17: the owning device's repack arena (nullptr for host buffers, whose
+    // tensors are never repacked), and the per-tensor extras this buffer
+    // created in init_tensor and owns until free_buffer.
+    ggml::gaudi::gaudi_arena * arena;
+    std::vector<std::unique_ptr<ggml::gaudi::gaudi_tensor_extra>> extras;
 
-    ggml_backend_gaudi_buffer_impl(int fd, uint64_t handle, uint64_t base, bool host) :
+    ggml_backend_gaudi_buffer_impl(int fd, uint64_t handle, uint64_t base, bool host,
+                                   ggml::gaudi::gaudi_arena * arena = nullptr) :
         fd(fd),
         handle(handle),
         base(base),
-        host(host) {}
+        host(host),
+        arena(arena) {}
 
     ~ggml_backend_gaudi_buffer_impl() {
         if (host) {
@@ -233,11 +243,18 @@ struct ggml_backend_gaudi_buffer_impl {
     }
 
     static void free_buffer(ggml_backend_buffer_t buffer) {
-        // the K5 repack cache holds device copies keyed by tensor; drop the
-        // ones that lived in this buffer before it goes away
-        const auto * impl = from_buffer(buffer);
-        if (!impl->host) {
-            gaudi_gemv_repack_drop_range(impl->base, impl->base + buffer->size);
+        // D17: release the repack planes this buffer's tensors own, then retry
+        // the arena release — the model buffers are usually freed after the
+        // backend context, so this is the point where the arena's last
+        // references go. The extras are owned by this buffer (init_tensor), so
+        // every entry here belongs to this buffer's tensors.
+        auto * impl = from_buffer(buffer);
+        if (!impl->host && impl->arena != nullptr) {
+            for (auto & ex : impl->extras) {
+                gaudi_repack_extra_clear(*impl->arena, *ex);
+            }
+            impl->extras.clear();
+            release_fd_arena(*impl->arena, impl->fd);
         }
         delete impl;
     }
@@ -245,9 +262,28 @@ struct ggml_backend_gaudi_buffer_impl {
     static void * get_base(ggml_backend_buffer_t buffer) { return (void *) (uintptr_t) from_buffer(buffer)->base; }
 
     static enum ggml_status init_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor) {
-        GGML_UNUSED(buffer);
-        GGML_UNUSED(tensor);
-
+        // D17: every tensor in a DEVICE buffer gets one owned repack slot; the
+        // buffer impl's extras vector owns it and tensor->extra points at it.
+        //
+        // The COMPUTE-usage gate is the same distinction ggml-cuda's
+        // init_tensor makes (quantized weights vs. activations). It is load
+        // bearing here: compute buffers are re-initialised for every graph —
+        // llama.cpp re-creates the tensor objects each token — so a slot there
+        // would leak one entry per tensor per token. Weights live in ANY/WEIGHTS
+        // buffers that are allocated once, and only they are repacked. Host
+        // buffers are never repacked (no arena) and are skipped.
+        ggml_backend_gaudi_buffer_impl * impl = from_buffer(buffer);
+        if (impl->host || impl->arena == nullptr ||
+            ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return GGML_STATUS_SUCCESS;
+        }
+        // init_tensor can run twice for an already-initialised tensor (it is
+        // idempotent in ggml); never wrap the same tensor twice.
+        if (tensor->extra == nullptr) {
+            auto ex = std::make_unique<ggml::gaudi::gaudi_tensor_extra>();
+            tensor->extra = ex.get();
+            impl->extras.push_back(std::move(ex));
+        }
         return GGML_STATUS_SUCCESS;
     }
 
@@ -292,7 +328,9 @@ struct ggml_backend_gaudi_buffer_impl {
                           ggml_op_name(tensor->op), (int) from_buffer(buffer)->host, offset, size);
         }
         // a rewritten tensor invalidates any K5 weight repack made from it
-        gaudi_gemv_repack_forget(tensor);
+        if (!from_buffer(buffer)->host && from_buffer(buffer)->arena != nullptr) {
+            gaudi_gemv_repack_forget(*from_buffer(buffer)->arena, tensor);
+        }
     }
 
     static void get_tensor(ggml_backend_buffer_t      buffer,
@@ -427,7 +465,9 @@ struct ggml_backend_gaudi_buffer_type_impl {
         }
 
         return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_impl::iface,
-                                        new ggml_backend_gaudi_buffer_impl(fd, handle, base, false), size);
+                                        new ggml_backend_gaudi_buffer_impl(
+                                            fd, handle, base, false, ggml_gaudi_device_repack(type->device)),
+                                        size);
     }
 
     static const ggml_backend_buffer_type_i iface;
@@ -559,19 +599,28 @@ struct ggml_backend_gaudi_context {
     // lives here now, dies with the context, and reaches the descriptor
     // builders by reference. See §"Process-global state" in the plans doc.
     ggml::gaudi::gaudi_dispatch_state            dispatch;
+    // D17: the owning device's repack arena (borrowed; the device object is
+    // process-lifetime). `dispatch.arena` below points at the same object for
+    // the descriptor builders.
+    ggml::gaudi::gaudi_arena *                   arena;
     ggml_backend                                 backend;  // handed out as a non-const handle, so not const
 
     explicit ggml_backend_gaudi_context(int32_t device) :
         device(device),
         launcher(ggml::gaudi::create_launcher(ggml::gaudi::launch_mode::AUTO, ggml_gaudi_device_fd(device))),
         dispatch(),
+        arena(ggml_gaudi_device_repack(device)),
         backend(ggml_backend{ /* .guid      = */ ggml_backend_gaudi_guid(),
                               /* .interface = */ iface,
                               /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device),
                               /* .context   = */ this }) {
-        // h272: the fd is shared by every context on the device, so the arena
-        // may not be released while any of them is alive.
-        gaudi_context_acquire(ggml_gaudi_device_fd(device));
+        // D17: the arena lives on the device object and is shared by every
+        // context on the device, so it may not be released while any of them is
+        // alive. The descriptor builders reach it through the dispatch state.
+        dispatch.arena = arena;
+        if (arena != nullptr) {
+            gaudi_context_acquire(*arena);
+        }
     }
 
     static ggml_backend_gaudi_context * from_backend(ggml_backend_t backend) {
@@ -612,11 +661,13 @@ struct ggml_backend_gaudi_context {
         ctx->dispatch.rope_dirs.clear();
         ctx->dispatch.rope_tabs.clear();
 
-        // Drop this context's claim on the shared fd first; the arena is freed
-        // only when it was the last context and no weight repack still points
-        // into it.
-        gaudi_context_release(fd);
-        release_fd_arena(fd);
+        // Drop this context's claim on the shared arena first; the arena is
+        // only freed when it was the last context and no weight repack still
+        // points into it.
+        if (ctx->arena != nullptr) {
+            gaudi_context_release(*ctx->arena);
+            release_fd_arena(*ctx->arena, fd);
+        }
 
         delete ctx;
     }
@@ -672,7 +723,7 @@ struct ggml_backend_gaudi_context {
         // Generation window. Every graph is walked: the warmup split carries only
         // 3 of the 112 Q4_0 weights. The repack cache makes repeats free, and
         // the walker is a no-op unless the opt-in seam and a real device arm it.
-        ggml::gaudi::gaudi_q4_0_blk128_prewarm(*ctx->launcher, cgraph);
+        ggml::gaudi::gaudi_q4_0_blk128_prewarm(*ctx->arena, *ctx->launcher, cgraph);
         long                         launched = 0;
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: %d node(s)\n", cgraph->n_nodes);
@@ -796,6 +847,10 @@ struct ggml_backend_gaudi_device_impl {
     const uint64_t      memory_total;  // usable DRAM
     const std::string   name;
     const std::string   description;
+    // D17: the device's repack arena and the one lock guarding it (and the
+    // per-tensor repack entries, whose release mutates its counters). Replaces
+    // the old file-scope map<int, repack_arena> + mutex.
+    ggml::gaudi::gaudi_arena repack;
     ggml_backend_device dev;  // handed out as a non-const handle, so not const
 
     // constructor helpers (static: no members touched)
@@ -1858,12 +1913,29 @@ static int ggml_gaudi_device_fd(int32_t device) {
     return ggml_backend_gaudi_device_impl::from_dev(dev)->fd;
 }
 
+// D17: the device object's repack arena (forward-declared above). One per
+// device; the fd is opened once by the device object, so this replaces the old
+// map keyed by fd.
+static ggml::gaudi::gaudi_arena * ggml_gaudi_device_repack(int32_t device) {
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device);
+
+    return dev != nullptr ? &ggml_backend_gaudi_device_impl::from_dev(dev)->repack : nullptr;
+}
+
 // h272: proc-address form of the device fd, for the recreate driver. The fd is
 // process-lifetime (owned by the device impl above), so it is stable across
 // context create/destroy cycles.
 static int gaudi_device_fd_proc(int32_t device) {
     return ggml_gaudi_device_fd(device);
 }
+
+// h272/D17: the arena diagnostics the recreate driver reads through proc
+// addresses. Defined after the registry (they walk the device objects, each of
+// which now owns its arena).
+static void     gaudi_proc_arena_stats(int * fds, int * chunks);
+static uint64_t gaudi_proc_arena_chunks(int fd);
+static int      gaudi_proc_arena_contexts(int fd);
+static uint64_t gaudi_proc_arena_touch(int fd);
 
 // backend reg
 //
@@ -1918,17 +1990,20 @@ struct ggml_backend_gaudi_reg_context {
             return (void *) gaudi_gdn_block_enabled;
         }
 
-        // h272: arena diagnostics for the recreate driver. These are
+        // h272/D17: arena diagnostics for the recreate driver. These are
         // function pointers obtained through the public registry surface, like
         // the GDN probe above; the driver calls them after init / before free.
         if (strcmp(name, "ggml_backend_gaudi_arena_stats") == 0) {
-            return (void *) ggml::gaudi::gaudi_arena_stats;
+            return (void *) gaudi_proc_arena_stats;
         }
         if (strcmp(name, "ggml_backend_gaudi_arena_chunks") == 0) {
-            return (void *) ggml::gaudi::gaudi_arena_chunks_for_fd;
+            return (void *) gaudi_proc_arena_chunks;
+        }
+        if (strcmp(name, "ggml_backend_gaudi_arena_contexts") == 0) {
+            return (void *) gaudi_proc_arena_contexts;
         }
         if (strcmp(name, "ggml_backend_gaudi_arena_touch") == 0) {
-            return (void *) ggml::gaudi::gaudi_arena_touch;
+            return (void *) gaudi_proc_arena_touch;
         }
         if (strcmp(name, "ggml_backend_gaudi_device_fd") == 0) {
             return (void *) gaudi_device_fd_proc;
@@ -1947,6 +2022,73 @@ const ggml_backend_reg_i ggml_backend_gaudi_reg_context::iface = {
     /* .get_device        = */ ggml_backend_gaudi_reg_context::get_device,
     /* .get_proc_address  = */ ggml_backend_gaudi_reg_context::get_proc_address,
 };
+
+// D17: arena diagnostics over the device objects (each owns its arena). The
+// recreate driver receives the fd and looks the device up by it; the number of
+// devices is tiny, so a linear scan is not a container of its own.
+static ggml_backend_gaudi_device_impl * gaudi_device_for_fd(int fd) {
+    auto * r = ggml_backend_gaudi_reg_context::from_reg(ggml_backend_gaudi_reg());
+    if (r == nullptr || fd < 0) {
+        return nullptr;
+    }
+    for (auto & d : r->devices) {
+        if (d != nullptr && d->fd == fd) {
+            return d.get();
+        }
+    }
+    return nullptr;
+}
+
+static void gaudi_proc_arena_stats(int * fds, int * chunks) {
+    int    nf = 0;
+    int    nc = 0;
+    auto * r  = ggml_backend_gaudi_reg_context::from_reg(ggml_backend_gaudi_reg());
+    if (r != nullptr) {
+        for (auto & d : r->devices) {
+            if (d == nullptr) {
+                continue;
+            }
+            std::lock_guard<std::mutex> lock(d->repack.mu);
+            if (!d->repack.arena.chunks.empty()) {
+                ++nf;
+                nc += (int) d->repack.arena.chunks.size();
+            }
+        }
+    }
+    if (fds != nullptr) {
+        *fds = nf;
+    }
+    if (chunks != nullptr) {
+        *chunks = nc;
+    }
+}
+
+static uint64_t gaudi_proc_arena_chunks(int fd) {
+    ggml_backend_gaudi_device_impl * d = gaudi_device_for_fd(fd);
+    if (d == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(d->repack.mu);
+    return (uint64_t) d->repack.arena.chunks.size();
+}
+
+static int gaudi_proc_arena_contexts(int fd) {
+    ggml_backend_gaudi_device_impl * d = gaudi_device_for_fd(fd);
+    if (d == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(d->repack.mu);
+    return d->repack.arena.live_contexts;
+}
+
+static uint64_t gaudi_proc_arena_touch(int fd) {
+    ggml_backend_gaudi_device_impl * d = gaudi_device_for_fd(fd);
+    if (d == nullptr) {
+        return 0;
+    }
+    // no lock held here: gaudi_arena_touch takes the arena lock itself
+    return ggml::gaudi::gaudi_arena_touch(d->repack, fd);
+}
 
 // backend registry, called only once for the gaudi backend
 ggml_backend_reg_t ggml_backend_gaudi_reg() {

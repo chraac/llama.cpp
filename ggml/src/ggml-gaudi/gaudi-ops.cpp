@@ -37,7 +37,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <tuple>
-#include <unordered_map>
 
 // Debug knobs arrive through docker compose, which forwards unset variables as
 // EMPTY STRINGS — a presence check is not an "is enabled" check. Every
@@ -65,54 +64,37 @@ static bool env_on(const char * name) {
 
 #include <algorithm>
 #include <atomic>
-#include <map>
 #include <mutex>
 #include <vector>
 
 namespace {
 
-struct repack_alloc {
-    uint64_t handle = 0;
-    uint64_t va     = 0;
-    uint64_t size   = 0;      // chunk size (arena chunks only)
-    bool     arena  = false;  // sub-allocated; never unmapped individually
-};
-
-struct repack_entry {
-    int                       fd = -1;
-    uint64_t                  src = 0;  // the tensor's device VA when copied
-    std::vector<repack_alloc> allocs;
-};
+// D17: the plane/arena types are public (gaudi-ops.h) — the buffer impl owns
+// the per-tensor extras and the device object owns the arena.
+using ggml::gaudi::gaudi_arena;
+using ggml::gaudi::gaudi_tensor_extra;
+using ggml::gaudi::repack_alloc;
+using ggml::gaudi::repack_arena;
+using ggml::gaudi::repack_entry;
 
 // Gaudi2 rounds EVERY hlthunk_device_memory_alloc up to the DRAM page size
 // (768 MiB: `supports_user_set_page_size` is Gaudi3-only, so passing a page
 // size is ignored). One device buffer per repacked weight therefore costs
 // 768 MiB each — the first e2e run exhausted the 96 GiB card after 58 weights
-// (h4-notes §15). Repacks sub-allocate from a bump arena instead: one 768 MiB
-// chunk at a time, entries never individually unmapped, and the arena lives
-// until the fd closes. That bounds a 1.2B Q8 model's repacks to ~2 chunks.
-struct repack_arena {
-    std::vector<repack_alloc> chunks;
-    uint64_t                  used = 0;  // bytes used in the last chunk
-    // h272: contexts currently bound to this fd. The fd is per-device and
-    // process-lifetime, so two backends on one device share one arena; the
-    // arena may only be freed when the last of them goes AND no weight repack
-    // entry survives, or one context's teardown unmaps another's live VAs.
-    int                       live_contexts = 0;
-};
+// (h4-notes §15). Repacks sub-allocate from a bump arena instead (repack_arena,
+// gaudi-ops.h): one 768 MiB chunk at a time, entries never individually
+// unmapped. D17: the arena lives on the per-device object, not in a file-scope
+// map.
 
-// Keyed by the tensor pointer, which is an identity hash — one probe instead of
-// a log(n) pointer chase on every dispatch. Ordering is never used (find /
-// insert / erase only; the drop-range sweep is order-independent).
-std::unordered_map<const ggml_tensor *, repack_entry> g_repack;
-// h266: the Q4_0 block-128 plane is a SECOND plane for the SAME weight tensor.
-// The natural plane serves the >= 4-column prefill tile and the D4 gate/up
-// pair; the decode MUL_MAT reads this one. Two pointer-keyed maps (rather than
-// one map with a format-keyed key) leave the natural path's lifetime and drop
-// sites provably unchanged: every stale check, per-tensor forget and range
-// sweep is applied to both below.
-std::unordered_map<const ggml_tensor *, repack_entry> g_repack_blk128;
-std::map<int, repack_arena>                 g_arenas;  // keyed by fd
+// D17: the repack planes live on the tensor itself (gaudi_tensor_extra on
+// tensor->extra), created by the buffer's init_tensor and owned by the buffer
+// impl. No file-scope map keys on the tensor pointer any more — the pointer is
+// the identity, so the entry rides with it. h266: the Q4_0 block-128 plane is a
+// SECOND plane for the SAME weight tensor (the natural plane serves the >= 4
+// column prefill tile and the D4 gate/up pair; decode reads blk128), so one
+// extra carries both, and every stale check / forget touches both.
+// h271: the packed activation-plane cache is NOT here — it is context-scoped on
+// gaudi_dispatch_state (below), because its key is (fd, bytes, activation).
 // h271: persistent device buffers for the packed activation plane, keyed by
 // (fd, byte size, activation tensor). The plane is 32x the int8 codes (one
 // 256-B vector per 8 k, each byte replicated 32x), so a decode shape asks for
@@ -145,7 +127,6 @@ std::map<int, repack_arena>                 g_arenas;  // keyed by fd
 // process-wide to the cap. The alias and cap stay here.
 using blk128_act_key = std::tuple<int, size_t, const ggml_tensor *>;
 constexpr size_t kBlk128ActPlaneMax = 4096;
-std::mutex                                  g_repack_mu;
 
 // the driver's device-allocation granularity, or 0 when it does not round
 // (the CI stub and older drivers report no default page size)
@@ -176,9 +157,9 @@ void repack_release(int fd, repack_entry & e) {
     e = repack_entry{};
 }
 
-// device allocation + mapping for a repack copy, sub-allocated from the fd's
-// bump arena; empty on failure
-repack_alloc repack_alloc_device(int fd, size_t bytes) {
+// device allocation + mapping for a repack copy, sub-allocated from the
+// device's bump arena; empty on failure. Caller holds ar.mu.
+repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes) {
     // 256 B alignment keeps the tensor-unit address math and the bulk-store
     // offsets happy for every plane the kernels read
     bytes = (bytes + 255) & ~(size_t) 255;
@@ -187,7 +168,7 @@ repack_alloc repack_alloc_device(int fd, size_t bytes) {
     }
 
     const uint64_t granule = device_alloc_granule(fd);
-    repack_arena & arena   = g_arenas[fd];
+    repack_arena & arena   = ar.arena;
 
     // a chunk is one driver allocation: a whole page when the device rounds,
     // otherwise just enough to amortize the ioctl
@@ -219,25 +200,81 @@ repack_alloc repack_alloc_device(int fd, size_t bytes) {
     return out;
 }
 
-// drop (and free) whatever the cache holds for w — a stale entry if the
-// tensor was rewritten, or the entry being replaced (caller holds the lock)
-void repack_drop(int fd, const ggml_tensor * w) {
-    const auto it = g_repack.find(w);
-    if (it != g_repack.end()) {
-        repack_release(it->second.fd >= 0 ? it->second.fd : fd, it->second);
-        g_repack.erase(it);
+// D17: the per-tensor repack planes. `extra` is a raw ggml slot the buffer's
+// init_tensor fills for every tensor it owns (device buffers only); a null here
+// means the tensor is not in a device buffer this backend manages (a host
+// weight, a CPU-buffer test tensor), and the caller takes its fallback path.
+gaudi_tensor_extra * tensor_extra(const ggml_tensor * t) {
+    return static_cast<gaudi_tensor_extra *>(t->extra);
+}
+
+// A hit needs the entry AND the same source VA: a rewritten tensor is stale.
+bool natural_hit(const gaudi_tensor_extra * ex, const ggml_tensor * w) {
+    return ex != nullptr && ex->has_natural && ex->natural.src == (uint64_t) w->data;
+}
+
+bool blk128_hit(const gaudi_tensor_extra * ex, const ggml_tensor * w) {
+    return ex != nullptr && ex->has_blk128 && ex->blk128.src == (uint64_t) w->data;
+}
+
+// release and clear one plane (caller holds ar.mu). A null extra / absent plane
+// is a no-op. The arena's live_entries is the release guard: every weight
+// plane that points into the arena is counted while it exists.
+void entry_clear(gaudi_arena & ar, repack_entry & e, bool & has, int fallback_fd) {
+    if (!has) {
+        return;
     }
+    repack_release(e.fd >= 0 ? e.fd : fallback_fd, e);
+    e   = repack_entry{};
+    has = false;
+    if (ar.arena.live_entries > 0) {
+        --ar.arena.live_entries;
+    }
+}
+
+// install a freshly built plane (caller holds ar.mu and has cleared the old one)
+void entry_set(gaudi_arena & ar, repack_entry & e, bool & has, repack_entry ne) {
+    e   = std::move(ne);
+    has = true;
+    ++ar.arena.live_entries;
+}
+
+// one warning per process when a weight arrives without a repack slot: the
+// caller falls back, so this is informational, not fatal.
+void no_repack_slot(const ggml_tensor * w) {
+    static bool warned = false;
+    if (!warned) {
+        warned = true;
+        GGML_LOG_WARN("ggml-gaudi: weight %s has no repack slot (not in a device buffer) — "
+                      "using the fallback path\n",
+                      w != nullptr ? w->name : "(null)");
+    }
+}
+
+// drop (and free) the natural plane for w — a stale entry if the tensor was
+// rewritten, or the entry being replaced (caller holds ar.mu)
+void repack_drop(gaudi_arena & ar, int fd, const ggml_tensor * w) {
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        return;
+    }
+    entry_clear(ar, ex->natural, ex->has_natural, fd);
 }
 
 // returns the N-fastest device VA for w, materialising it on first use (0 on
 // any failure — the caller falls back to the row-per-item kernel)
-uint64_t repack_ensure(int fd, const ggml_tensor * w) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+uint64_t repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
-    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
-        return it->second.allocs[0].va;
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        no_repack_slot(w);
+        return 0;
     }
-    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+    if (natural_hit(ex, w)) {
+        return ex->natural.allocs[0].va;
+    }
+    repack_drop(ar, fd, w);  // stale copy of a rewritten tensor, if any
 
     const uint32_t k     = (uint32_t) w->ne[0];
     const uint32_t n     = (uint32_t) w->ne[1];
@@ -259,7 +296,7 @@ uint64_t repack_ensure(int fd, const ggml_tensor * w) {
     }
     std::vector<float>().swap(src);
 
-    repack_alloc a = repack_alloc_device(fd, bytes);
+    repack_alloc a = repack_alloc_device(ar, fd, bytes);
     if (a.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: K5 repack: %.1f MiB allocation failed — using the row kernel\n",
                       bytes / 1024.0 / 1024.0);
@@ -270,7 +307,7 @@ uint64_t repack_ensure(int fd, const ggml_tensor * w) {
         repack_release_allocs(fd, { a });
         return 0;
     }
-    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { a } };
+    entry_set(ar, ex->natural, ex->has_natural, repack_entry{ fd, (uint64_t) w->data, { a } });
     if (env_on("GGML_GAUDI_REPACK_DEBUG")) {
         float want[4] = { 0, 0, 0, 0 };  // w[0,0], w[0,1], w[0,2], w[0,3]
         float got[4]  = { 0, 0, 0, 0 };
@@ -297,13 +334,18 @@ uint64_t repack_ensure(int fd, const ggml_tensor * w) {
 // The GEMM wants low lane j = row j and high lane j = row 64+j of each 128-row
 // block so its two 64-lane stores land on contiguous output rows, so the
 // repack writes row j at element 2j and row 64+j at element 2j+1.
-uint64_t f16_repack_ensure(int fd, const ggml_tensor * w) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+uint64_t f16_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
-    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
-        return it->second.allocs[0].va;
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        no_repack_slot(w);
+        return 0;
     }
-    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+    if (natural_hit(ex, w)) {
+        return ex->natural.allocs[0].va;
+    }
+    repack_drop(ar, fd, w);  // stale copy of a rewritten tensor, if any
 
     const uint32_t k     = (uint32_t) w->ne[0];
     const uint32_t n     = (uint32_t) w->ne[1];
@@ -337,7 +379,7 @@ uint64_t f16_repack_ensure(int fd, const ggml_tensor * w) {
     }
     std::vector<uint16_t>().swap(src);
 
-    repack_alloc a = repack_alloc_device(fd, bytes);
+    repack_alloc a = repack_alloc_device(ar, fd, bytes);
     if (a.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: f16 repack: %.1f MiB allocation failed — using the CPU path\n",
                       bytes / 1024.0 / 1024.0);
@@ -348,7 +390,7 @@ uint64_t f16_repack_ensure(int fd, const ggml_tensor * w) {
         repack_release_allocs(fd, { a });
         return 0;
     }
-    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { a } };
+    entry_set(ar, ex->natural, ex->has_natural, repack_entry{ fd, (uint64_t) w->data, { a } });
     GGML_LOG_INFO("ggml-gaudi: f16 weight %u x %u repacked N-fastest (%.1f MiB)\n", k, n,
                   bytes / 1024.0 / 1024.0);
     return a.va;
@@ -356,15 +398,20 @@ uint64_t f16_repack_ensure(int fd, const ggml_tensor * w) {
 
 // Q8_0: read the row-contiguous ggml blocks back, permute on the host, upload
 // the two device planes the int8 GEMV reads (q8_0-plan.md §3).
-bool q8_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+bool q8_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
-    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
-        w_q = it->second.allocs[0].va;
-        w_d = it->second.allocs[1].va;
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        no_repack_slot(w);
+        return false;
+    }
+    if (natural_hit(ex, w)) {
+        w_q = ex->natural.allocs[0].va;
+        w_d = ex->natural.allocs[1].va;
         return true;
     }
-    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+    repack_drop(ar, fd, w);  // stale copy of a rewritten tensor, if any
 
     const uint32_t k  = (uint32_t) w->ne[0];
     const uint32_t n  = (uint32_t) w->ne[1];
@@ -402,8 +449,8 @@ bool q8_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & 
     ggml::gaudi::q8_0_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
     std::vector<uint8_t>().swap(host);
 
-    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
-    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    repack_alloc aq = repack_alloc_device(ar, fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(ar, fd, wd_bytes);
     if (aq.va == 0 || ad.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: Q8_0 repack: %.1f MiB allocation failed — Q8_0 weights unavailable\n",
                       (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
@@ -415,7 +462,7 @@ bool q8_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & 
         repack_release_allocs(fd, { aq, ad });
         return false;
     }
-    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    entry_set(ar, ex->natural, ex->has_natural, repack_entry{ fd, (uint64_t) w->data, { aq, ad } });
     GGML_LOG_INFO("ggml-gaudi: Q8_0 weight %u x %u repacked (%.1f + %.1f MiB)\n", k, n,
                   wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
     w_q = aq.va;
@@ -428,15 +475,20 @@ bool q8_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & 
 // packed plane is one byte per (row, 2 weights) — (K/2) x N_pad. The byte is
 // copied verbatim; the kernel knows that its low nibble is element j and its
 // high nibble element j+16 (ggml's q4_0 block order).
-bool q4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+bool q4_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
-    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
-        w_q = it->second.allocs[0].va;
-        w_d = it->second.allocs[1].va;
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        no_repack_slot(w);
+        return false;
+    }
+    if (natural_hit(ex, w)) {
+        w_q = ex->natural.allocs[0].va;
+        w_d = ex->natural.allocs[1].va;
         return true;
     }
-    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+    repack_drop(ar, fd, w);  // stale copy of a rewritten tensor, if any
 
     const uint32_t k  = (uint32_t) w->ne[0];
     const uint32_t n  = (uint32_t) w->ne[1];
@@ -467,8 +519,8 @@ bool q4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & 
     ggml::gaudi::q4_0_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
     std::vector<uint8_t>().swap(host);
 
-    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
-    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    repack_alloc aq = repack_alloc_device(ar, fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(ar, fd, wd_bytes);
     if (aq.va == 0 || ad.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: Q4_0 repack: %.1f MiB allocation failed — Q4_0 weights unavailable\n",
                       (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
@@ -480,7 +532,7 @@ bool q4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & 
         repack_release_allocs(fd, { aq, ad });
         return false;
     }
-    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    entry_set(ar, ex->natural, ex->has_natural, repack_entry{ fd, (uint64_t) w->data, { aq, ad } });
     GGML_LOG_INFO("ggml-gaudi: Q4_0 weight %u x %u repacked (%.1f + %.1f MiB)\n", k, n,
                   wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
     w_q = aq.va;
@@ -495,23 +547,24 @@ bool q4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & 
 // puts it in the descriptors and the index space. It lives in its OWN map so
 // the natural plane (the reader the prefill tile and the D4 pair share) keeps
 // its lifetime and drop sites untouched.
-bool q4_0_blk128_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
-                               uint32_t & n_pad) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+bool q4_0_blk128_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w, uint64_t & w_q,
+                               uint64_t & w_d, uint32_t & n_pad) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
     const uint32_t n = (uint32_t) w->ne[1];
     n_pad            = (n + 511) / 512 * 512;
-    if (auto it = g_repack_blk128.find(w);
-        it != g_repack_blk128.end() && it->second.src == (uint64_t) w->data) {
-        w_q = it->second.allocs[0].va;
-        w_d = it->second.allocs[1].va;
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        no_repack_slot(w);
+        return false;
+    }
+    if (blk128_hit(ex, w)) {
+        w_q = ex->blk128.allocs[0].va;
+        w_d = ex->blk128.allocs[1].va;
         return true;
     }
-    // stale copy of a rewritten tensor, if any (the natural map's twin)
-    if (auto it = g_repack_blk128.find(w); it != g_repack_blk128.end()) {
-        repack_release(it->second.fd >= 0 ? it->second.fd : fd, it->second);
-        g_repack_blk128.erase(it);
-    }
+    // stale copy of a rewritten tensor, if any (the natural plane's twin)
+    entry_clear(ar, ex->blk128, ex->has_blk128, fd);
 
     const uint32_t k  = (uint32_t) w->ne[0];
     const uint32_t nb = k / 32;
@@ -540,8 +593,8 @@ bool q4_0_blk128_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, ui
     ggml::gaudi::q4_0_blk128_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
     std::vector<uint8_t>().swap(host);
 
-    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
-    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    repack_alloc aq = repack_alloc_device(ar, fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(ar, fd, wd_bytes);
     if (aq.va == 0 || ad.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: Q4_0 blk128 repack: %.1f MiB allocation failed — blk128 "
                       "weights unavailable\n", (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
@@ -553,7 +606,7 @@ bool q4_0_blk128_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, ui
         repack_release_allocs(fd, { aq, ad });
         return false;
     }
-    g_repack_blk128[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    entry_set(ar, ex->blk128, ex->has_blk128, repack_entry{ fd, (uint64_t) w->data, { aq, ad } });
     GGML_LOG_INFO("ggml-gaudi: Q4_0 blk128 weight %u x %u repacked (%.1f + %.1f MiB, pad %u)\n", k, n,
                   wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0, n_pad);
     w_q = aq.va;
@@ -582,7 +635,11 @@ uint64_t q4_0_blk128_plane_ensure(ggml::gaudi::gaudi_dispatch_state & state, int
     const uint32_t nb    = k / 32;
     const size_t   bytes = (size_t) nb * 1024;
 
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+    if (state.arena == nullptr) {
+        return 0;  // bare dispatch state (no device); fall back
+    }
+    std::lock_guard<std::mutex> lock(state.arena->mu);
+    gaudi_arena &               ar = *state.arena;
     const blk128_act_key        key = std::make_tuple(fd, bytes, act);
     auto                        it  = state.blk128_act.find(key);
     if (it == state.blk128_act.end()) {
@@ -598,7 +655,7 @@ uint64_t q4_0_blk128_plane_ensure(ggml::gaudi::gaudi_dispatch_state & state, int
             }
             return 0;
         }
-        repack_alloc a = repack_alloc_device(fd, bytes);
+        repack_alloc a = repack_alloc_device(ar, fd, bytes);
         if (a.va == 0) {
             GGML_LOG_WARN("ggml-gaudi: Q4_0 blk128 activation plane: %zu B allocation failed\n",
                           bytes);
@@ -613,15 +670,20 @@ uint64_t q4_0_blk128_plane_ensure(ggml::gaudi::gaudi_dispatch_state & state, int
 // interleave) after the host decodes the 6-bit super-block; the scale plane's
 // block is 16 elements instead of 32, because that is ggml's Q6_K sub-scale
 // granularity. Both planes are made once per weight, like the other three.
-bool q6_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+bool q6_k_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
-    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
-        w_q = it->second.allocs[0].va;
-        w_d = it->second.allocs[1].va;
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        no_repack_slot(w);
+        return false;
+    }
+    if (natural_hit(ex, w)) {
+        w_q = ex->natural.allocs[0].va;
+        w_d = ex->natural.allocs[1].va;
         return true;
     }
-    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+    repack_drop(ar, fd, w);  // stale copy of a rewritten tensor, if any
 
     const uint32_t k  = (uint32_t) w->ne[0];
     const uint32_t n  = (uint32_t) w->ne[1];
@@ -655,8 +717,8 @@ bool q6_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t 
     ggml::gaudi::q6_k_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
     std::vector<uint8_t>().swap(host);
 
-    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
-    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    repack_alloc aq = repack_alloc_device(ar, fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(ar, fd, wd_bytes);
     if (aq.va == 0 || ad.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: Q6_K repack: %.1f MiB allocation failed — Q6_K weights unavailable\n",
                       (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
@@ -668,7 +730,7 @@ bool q6_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t 
         repack_release_allocs(fd, { aq, ad });
         return false;
     }
-    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    entry_set(ar, ex->natural, ex->has_natural, repack_entry{ fd, (uint64_t) w->data, { aq, ad } });
     GGML_LOG_INFO("ggml-gaudi: Q6_K weight %u x %u repacked (%.1f + %.1f MiB)\n", k, n,
                   wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
     w_q = aq.va;
@@ -683,17 +745,22 @@ bool q6_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t 
 // multiplies the int8 dot by the first and subtracts the second times the
 // activation's block sum, which is why Q4_K has its own quantizer variant.
 // 0.625 B/elt in device memory against the GGUF's 0.5 (1.25x, the Q4_0 ratio).
-bool q4_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
-                        uint64_t & w_m) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+bool q4_k_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w, uint64_t & w_q,
+                        uint64_t & w_d, uint64_t & w_m) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
-    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
-        w_q = it->second.allocs[0].va;
-        w_d = it->second.allocs[1].va;
-        w_m = it->second.allocs[2].va;
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        no_repack_slot(w);
+        return false;
+    }
+    if (natural_hit(ex, w)) {
+        w_q = ex->natural.allocs[0].va;
+        w_d = ex->natural.allocs[1].va;
+        w_m = ex->natural.allocs[2].va;
         return true;
     }
-    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+    repack_drop(ar, fd, w);  // stale copy of a rewritten tensor, if any
 
     const uint32_t k      = (uint32_t) w->ne[0];
     const uint32_t n      = (uint32_t) w->ne[1];
@@ -727,9 +794,9 @@ bool q4_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t 
                                   dst_m.data());
     std::vector<uint8_t>().swap(host);
 
-    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
-    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
-    repack_alloc am = repack_alloc_device(fd, wd_bytes);
+    repack_alloc aq = repack_alloc_device(ar, fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(ar, fd, wd_bytes);
+    repack_alloc am = repack_alloc_device(ar, fd, wd_bytes);
     if (aq.va == 0 || ad.va == 0 || am.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: Q4_K repack: %.1f MiB allocation failed — Q4_K weights unavailable\n",
                       (wq_bytes + 2 * wd_bytes) / 1024.0 / 1024.0);
@@ -742,7 +809,7 @@ bool q4_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t 
         repack_release_allocs(fd, { aq, ad, am });
         return false;
     }
-    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad, am } };
+    entry_set(ar, ex->natural, ex->has_natural, repack_entry{ fd, (uint64_t) w->data, { aq, ad, am } });
     GGML_LOG_INFO("ggml-gaudi: Q4_K weight %u x %u repacked (%.1f + %.1f + %.1f MiB)\n", k, n,
                   wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
     w_q = aq.va;
@@ -757,17 +824,22 @@ bool q4_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t 
 // precedent); a packed nibble + bit-plane form would be 0.625 B/elt if the
 // arena ever becomes the constraint, at the cost of the unpack the byte plane
 // removes. Cache, row interleave and the two fp16 scale/min planes are Q4_K's.
-bool q5_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
-                        uint64_t & w_m) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+bool q5_k_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w, uint64_t & w_q,
+                        uint64_t & w_d, uint64_t & w_m) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
-    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
-        w_q = it->second.allocs[0].va;
-        w_d = it->second.allocs[1].va;
-        w_m = it->second.allocs[2].va;
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        no_repack_slot(w);
+        return false;
+    }
+    if (natural_hit(ex, w)) {
+        w_q = ex->natural.allocs[0].va;
+        w_d = ex->natural.allocs[1].va;
+        w_m = ex->natural.allocs[2].va;
         return true;
     }
-    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+    repack_drop(ar, fd, w);  // stale copy of a rewritten tensor, if any
 
     const uint32_t k      = (uint32_t) w->ne[0];
     const uint32_t n      = (uint32_t) w->ne[1];
@@ -801,9 +873,9 @@ bool q5_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t 
                                   dst_m.data());
     std::vector<uint8_t>().swap(host);
 
-    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
-    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
-    repack_alloc am = repack_alloc_device(fd, wd_bytes);
+    repack_alloc aq = repack_alloc_device(ar, fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(ar, fd, wd_bytes);
+    repack_alloc am = repack_alloc_device(ar, fd, wd_bytes);
     if (aq.va == 0 || ad.va == 0 || am.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: Q5_K repack: %.1f MiB allocation failed — Q5_K weights unavailable\n",
                       (wq_bytes + 2 * wd_bytes) / 1024.0 / 1024.0);
@@ -816,7 +888,7 @@ bool q5_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t 
         repack_release_allocs(fd, { aq, ad, am });
         return false;
     }
-    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad, am } };
+    entry_set(ar, ex->natural, ex->has_natural, repack_entry{ fd, (uint64_t) w->data, { aq, ad, am } });
     GGML_LOG_INFO("ggml-gaudi: Q5_K weight %u x %u repacked (%.1f + %.1f + %.1f MiB)\n", k, n,
                   wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
     w_q = aq.va;
@@ -829,15 +901,20 @@ bool q5_k_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t 
 // f32 scale plane — with the signed f32 scale `d * (ls - 32)` already folded in
 // by the host. The values come from kvalues_iq4nl, which is uploaded once per
 // fd like the E2M1 table, so no per-weight decode plane is needed.
-bool iq4_xs_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+bool iq4_xs_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
-    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
-        w_q = it->second.allocs[0].va;
-        w_d = it->second.allocs[1].va;
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        no_repack_slot(w);
+        return false;
+    }
+    if (natural_hit(ex, w)) {
+        w_q = ex->natural.allocs[0].va;
+        w_d = ex->natural.allocs[1].va;
         return true;
     }
-    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+    repack_drop(ar, fd, w);  // stale copy of a rewritten tensor, if any
 
     const uint32_t k      = (uint32_t) w->ne[0];
     const uint32_t n      = (uint32_t) w->ne[1];
@@ -869,8 +946,8 @@ bool iq4_xs_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_
     ggml::gaudi::iq4_xs_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
     std::vector<uint8_t>().swap(host);
 
-    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
-    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    repack_alloc aq = repack_alloc_device(ar, fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(ar, fd, wd_bytes);
     if (aq.va == 0 || ad.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: IQ4_XS repack: %.1f MiB allocation failed — IQ4_XS weights unavailable\n",
                       (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
@@ -882,7 +959,7 @@ bool iq4_xs_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_
         repack_release_allocs(fd, { aq, ad });
         return false;
     }
-    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    entry_set(ar, ex->natural, ex->has_natural, repack_entry{ fd, (uint64_t) w->data, { aq, ad } });
     GGML_LOG_INFO("ggml-gaudi: IQ4_XS weight %u x %u repacked (%.1f + %.1f MiB)\n", k, n,
                   wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
     w_q = aq.va;
@@ -894,15 +971,20 @@ bool iq4_xs_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_
 // scale is E8M0 (2^(e-128), ggml's "half" form because kvalues_fp4 is E2M1
 // doubled), which can leave fp16's range at the top end — and the kernel wants
 // f32 anyway, so w_d is a f32 plane here. 17 B per block: {e; qs[16]}.
-bool mxfp4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+bool mxfp4_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
-    if (auto it = g_repack.find(w); it != g_repack.end() && it->second.src == (uint64_t) w->data) {
-        w_q = it->second.allocs[0].va;
-        w_d = it->second.allocs[1].va;
+    gaudi_tensor_extra * ex = tensor_extra(w);
+    if (ex == nullptr) {
+        no_repack_slot(w);
+        return false;
+    }
+    if (natural_hit(ex, w)) {
+        w_q = ex->natural.allocs[0].va;
+        w_d = ex->natural.allocs[1].va;
         return true;
     }
-    repack_drop(fd, w);  // stale copy of a rewritten tensor, if any
+    repack_drop(ar, fd, w);  // stale copy of a rewritten tensor, if any
 
     const uint32_t k  = (uint32_t) w->ne[0];
     const uint32_t n  = (uint32_t) w->ne[1];
@@ -933,8 +1015,8 @@ bool mxfp4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t
     ggml::gaudi::mxfp4_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
     std::vector<uint8_t>().swap(host);
 
-    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
-    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    repack_alloc aq = repack_alloc_device(ar, fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(ar, fd, wd_bytes);
     if (aq.va == 0 || ad.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: MXFP4 repack: %.1f MiB allocation failed — MXFP4 weights unavailable\n",
                       (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
@@ -946,7 +1028,7 @@ bool mxfp4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t
         repack_release_allocs(fd, { aq, ad });
         return false;
     }
-    g_repack[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    entry_set(ar, ex->natural, ex->has_natural, repack_entry{ fd, (uint64_t) w->data, { aq, ad } });
     GGML_LOG_INFO("ggml-gaudi: MXFP4 weight %u x %u repacked (%.1f + %.1f MiB)\n", k, n,
                   wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0);
     w_q = aq.va;
@@ -960,7 +1042,11 @@ bool mxfp4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t
 uint64_t mxfp4_lut_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
     static const int8_t k_e2m1[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
 
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+    if (state.arena == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(state.arena->mu);
+    gaudi_arena &               ar = *state.arena;
 
     if (auto it = state.mxfp4_lut.find(fd); it != state.mxfp4_lut.end()) {
         return it->second;
@@ -969,7 +1055,7 @@ uint64_t mxfp4_lut_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
     for (int i = 0; i < 256; i++) {
         lut[i] = (uint8_t) k_e2m1[i & 15];
     }
-    repack_alloc a = repack_alloc_device(fd, sizeof(lut));
+    repack_alloc a = repack_alloc_device(ar, fd, sizeof(lut));
     if (a.va == 0) {
         return 0;
     }
@@ -989,7 +1075,11 @@ uint64_t iq4_xs_lut_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
     static const int8_t k_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
                                         1,    13,   25,   38,  53,  69,  89,  113 };
 
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+    if (state.arena == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(state.arena->mu);
+    gaudi_arena &               ar = *state.arena;
 
     if (auto it = state.iq4_xs_lut.find(fd); it != state.iq4_xs_lut.end()) {
         return it->second;
@@ -998,7 +1088,7 @@ uint64_t iq4_xs_lut_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
     for (int i = 0; i < 256; i++) {
         lut[i] = (uint8_t) k_iq4nl[i & 15];
     }
-    repack_alloc a = repack_alloc_device(fd, sizeof(lut));
+    repack_alloc a = repack_alloc_device(ar, fd, sizeof(lut));
     if (a.va == 0) {
         return 0;
     }
@@ -1016,18 +1106,22 @@ uint64_t iq4_xs_lut_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
 //
 // D10: the cache itself lives in the owning backend's gaudi_dispatch_state
 // (gaudi-ops.h) and dies with it; the lock stays file-scope because the
-// upload sub-allocates from g_arenas, which the repack cache still guards.
+// upload sub-allocates from the device arena, which the repack cache still guards.
 uint64_t scalar_f32_ensure(int fd, float v, ggml::gaudi::gaudi_dispatch_state & state) {
     uint32_t bits;
     memcpy(&bits, &v, sizeof(bits));
 
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+    if (state.arena == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(state.arena->mu);
+    gaudi_arena &               ar = *state.arena;
 
     auto & per_fd = state.scalar_f32[fd];
     if (auto it = per_fd.find(bits); it != per_fd.end()) {
         return it->second;
     }
-    repack_alloc a = repack_alloc_device(fd, sizeof(float));
+    repack_alloc a = repack_alloc_device(ar, fd, sizeof(float));
     if (a.va == 0) {
         return 0;
     }
@@ -1070,7 +1164,11 @@ bool rope_factors_read(int fd, const ggml_tensor * f, int n_dims, std::vector<fl
 // 4 and 6 are ignored; 0x80 enables the shuffle. Constant for every rope op, so
 // it is uploaded once per fd like the MXFP4 LUT.
 uint64_t rope_dir_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+    if (state.arena == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(state.arena->mu);
+    gaudi_arena &               ar = *state.arena;
 
     if (auto it = state.rope_dirs.find(fd); it != state.rope_dirs.end()) {
         return it->second;
@@ -1080,7 +1178,7 @@ uint64_t rope_dir_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
         const int lane = i >> 2;  // 4 bytes per f32 element
         dir[i] = (uint8_t) (((lane & 8) ? 0x20 : 0x00) | ((lane & 7) ^ 1) | 0x80);
     }
-    repack_alloc a = repack_alloc_device(fd, sizeof(dir));
+    repack_alloc a = repack_alloc_device(ar, fd, sizeof(dir));
     if (a.va == 0) {
         return 0;
     }
@@ -1127,13 +1225,17 @@ uint64_t rope_table_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd, in
         h = (h ^ bits) * 1099511628211ull;
     }
 
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+    if (state.arena == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(state.arena->mu);
+    gaudi_arena &               ar = *state.arena;
 
     const auto key = std::make_pair(fd, h);
     if (auto it = state.rope_tabs.find(key); it != state.rope_tabs.end()) {
         return it->second;
     }
-    repack_alloc a = repack_alloc_device(fd, tab.size() * sizeof(float));
+    repack_alloc a = repack_alloc_device(ar, fd, tab.size() * sizeof(float));
     if (a.va == 0) {
         return 0;
     }
@@ -1148,28 +1250,30 @@ uint64_t rope_table_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd, in
 }  // namespace
 
 namespace ggml::gaudi {
-uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w) {
-    return repack_ensure(fd, w);
+uint64_t gaudi_gemv_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w) {
+    return repack_ensure(ar, fd, w);
 }
 
-bool gaudi_q8_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+bool gaudi_q8_0_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d) {
     w_q = w_d = 0;
-    return q8_repack_ensure(fd, w, w_q, w_d);
+    return q8_repack_ensure(ar, fd, w, w_q, w_d);
 }
 
-bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+bool gaudi_q4_0_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d) {
     w_q = w_d = 0;
-    return q4_repack_ensure(fd, w, w_q, w_d);
+    return q4_repack_ensure(ar, fd, w, w_q, w_d);
 }
 
 // h266: the decode MUL_MAT's block-128 weight plane (a second plane for the
 // same tensor; the natural one above is kept for the prefill tile and the D4
 // pair). n_pad is a 512-row multiple.
-bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
-                              uint32_t & n_pad) {
+bool gaudi_q4_0_blk128_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                              uint64_t & w_d, uint32_t & n_pad) {
     w_q = w_d = 0;
     n_pad      = 0;
-    return q4_0_blk128_repack_ensure(fd, w, w_q, w_d, n_pad);
+    return q4_0_blk128_repack_ensure(ar, fd, w, w_q, w_d, n_pad);
 }
 
 // h275: build the block-128 weight planes at graph entry instead of lazily on
@@ -1183,7 +1287,8 @@ bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w
 // It mirrors the dispatch's own guards and builds no dispatch state: the lazy
 // path still decides whether the blk128 body launches. `dst` is the MUL_MAT
 // node because the D4-half gate reads the output tensor's name.
-void gaudi_q4_0_blk128_prewarm(ggml::gaudi::launcher & l, const struct ggml_cgraph * cgraph) {
+void gaudi_q4_0_blk128_prewarm(ggml::gaudi::gaudi_arena & ar, ggml::gaudi::launcher & l,
+                               const struct ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr ||
@@ -1211,7 +1316,7 @@ void gaudi_q4_0_blk128_prewarm(ggml::gaudi::launcher & l, const struct ggml_cgra
         uint32_t w_pad = 0;
         // the lazy path still decides dispatch: a failed prewarm just leaves it
         // to repack (and log) there
-        (void) gaudi_q4_0_blk128_repack(l.device_fd(), w, w_q, w_d, w_pad);
+        (void) gaudi_q4_0_blk128_repack(ar, l.device_fd(), w, w_q, w_d, w_pad);
     }
 }
 
@@ -1223,31 +1328,34 @@ uint64_t gaudi_q4_0_blk128_plane(ggml::gaudi::gaudi_dispatch_state & state, int 
     return q4_0_blk128_plane_ensure(state, fd, k, n_tok, act);
 }
 
-bool gaudi_mxfp4_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+bool gaudi_mxfp4_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                        uint64_t & w_d) {
     w_q = w_d = 0;
-    return mxfp4_repack_ensure(fd, w, w_q, w_d);
+    return mxfp4_repack_ensure(ar, fd, w, w_q, w_d);
 }
 
-bool gaudi_q6_k_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+bool gaudi_q6_k_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d) {
     w_q = w_d = 0;
-    return q6_k_repack_ensure(fd, w, w_q, w_d);
+    return q6_k_repack_ensure(ar, fd, w, w_q, w_d);
 }
 
-bool gaudi_q4_k_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
-                       uint64_t & w_m) {
+bool gaudi_q4_k_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d, uint64_t & w_m) {
     w_q = w_d = w_m = 0;
-    return q4_k_repack_ensure(fd, w, w_q, w_d, w_m);
+    return q4_k_repack_ensure(ar, fd, w, w_q, w_d, w_m);
 }
 
-bool gaudi_q5_k_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
-                       uint64_t & w_m) {
+bool gaudi_q5_k_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d, uint64_t & w_m) {
     w_q = w_d = w_m = 0;
-    return q5_k_repack_ensure(fd, w, w_q, w_d, w_m);
+    return q5_k_repack_ensure(ar, fd, w, w_q, w_d, w_m);
 }
 
-bool gaudi_iq4_xs_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+bool gaudi_iq4_xs_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                         uint64_t & w_d) {
     w_q = w_d = 0;
-    return iq4_xs_repack_ensure(fd, w, w_q, w_d);
+    return iq4_xs_repack_ensure(ar, fd, w, w_q, w_d);
 }
 
 uint64_t gaudi_iq4_xs_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
@@ -1262,148 +1370,82 @@ uint64_t gaudi_scalar_f32(ggml::gaudi::gaudi_dispatch_state & state, int fd, flo
     return scalar_f32_ensure(fd, v, state);
 }
 
-// h272: arena diagnostics for the recreate driver (exposed as backend proc
-// addresses). Both read the global arena under g_repack_mu.
-void gaudi_arena_stats(int * fds, int * chunks) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
-    int nf = 0;
-    int nc = 0;
-    for (const auto & kv : g_arenas) {
-        if (!kv.second.chunks.empty()) {
-            ++nf;
-            nc += (int) kv.second.chunks.size();
-        }
-    }
-    if (fds != nullptr) {
-        *fds = nf;
-    }
-    if (chunks != nullptr) {
-        *chunks = nc;
-    }
-}
-
-uint64_t gaudi_arena_chunks_for_fd(int fd) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
-    const auto it = g_arenas.find(fd);
-    return it == g_arenas.end() ? 0 : (uint64_t) it->second.chunks.size();
-}
-
-// h272: test-only arena touch for the recreate driver. Allocates one 256-byte
-// table in fd's arena through a throwaway dispatch state, so the driver can
-// exercise release_fd_arena without loading a model. No op path calls this.
-uint64_t gaudi_arena_touch(int fd) {
+// h272/D17: test-only arena touch for the recreate driver. Allocates one
+// 256-byte table in the device's arena through a throwaway dispatch state, so
+// the driver can exercise release_fd_arena without loading a model. No op path
+// calls this.
+uint64_t gaudi_arena_touch(gaudi_arena & ar, int fd) {
     gaudi_dispatch_state tmp;
+    tmp.arena = &ar;
     return mxfp4_lut_ensure(tmp, fd);
 }
 }  // namespace ggml::gaudi
 
-void gaudi_gemv_repack_forget(const struct ggml_tensor * t) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
-    auto                        it = g_repack.find(t);
-    if (it != g_repack.end()) {
-        repack_release(it->second.fd, it->second);
-        g_repack.erase(it);
-    }
-    // h266: the block-128 plane is a second entry for the same tensor and has
-    // its own drop site (the natural map's key type never changed).
-    auto itb = g_repack_blk128.find(t);
-    if (itb != g_repack_blk128.end()) {
-        repack_release(itb->second.fd, itb->second);
-        g_repack_blk128.erase(itb);
-    }
-}
-
-void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
-    for (auto it = g_repack.begin(); it != g_repack.end();) {
-        if (it->second.src >= lo && it->second.src < hi) {
-            repack_release(it->second.fd, it->second);
-            it = g_repack.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (auto it = g_repack_blk128.begin(); it != g_repack_blk128.end();) {
-        if (it->second.src >= lo && it->second.src < hi) {
-            repack_release(it->second.fd, it->second);
-            it = g_repack_blk128.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-// h272: bind/unbind a backend context to the per-fd arena. The fd is
-// process-lifetime and shared by every context on the device, so the arena
-// cannot be freed while any other context still holds VAs into it.
-void gaudi_context_acquire(int fd) {
-    if (fd < 0) {
-        return;  // no usable device; nothing can be allocated from its arena
-    }
-    std::lock_guard<std::mutex> lock(g_repack_mu);
-    g_arenas[fd].live_contexts++;
-}
-
-void gaudi_context_release(int fd) {
-    if (fd < 0) {
+void gaudi_gemv_repack_forget(ggml::gaudi::gaudi_arena & ar, const struct ggml_tensor * t) {
+    std::lock_guard<std::mutex> lock(ar.mu);
+    gaudi_tensor_extra * ex = tensor_extra(t);
+    if (ex == nullptr) {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_repack_mu);
-    const auto it = g_arenas.find(fd);
-    if (it != g_arenas.end() && it->second.live_contexts > 0) {
-        --it->second.live_contexts;
+    entry_clear(ar, ex->natural, ex->has_natural, -1);
+    // h266: the block-128 plane is a second plane for the same tensor; both
+    // must go (a rewritten tensor invalidates both).
+    entry_clear(ar, ex->blk128, ex->has_blk128, -1);
+}
+
+// D17: free_buffer releases everything its tensors' extras own (the buffer's
+// free point), then release_fd_arena decides whether the arena can go.
+void gaudi_repack_extra_clear(ggml::gaudi::gaudi_arena & ar, ggml::gaudi::gaudi_tensor_extra & ex) {
+    std::lock_guard<std::mutex> lock(ar.mu);
+    entry_clear(ar, ex.natural, ex.has_natural, -1);
+    entry_clear(ar, ex.blk128, ex.has_blk128, -1);
+}
+
+// h272: bind/unbind a backend context to the device arena. The arena is shared
+// by every context on the device, so it cannot be freed while any other context
+// still holds VAs into it.
+void gaudi_context_acquire(ggml::gaudi::gaudi_arena & ar) {
+    std::lock_guard<std::mutex> lock(ar.mu);
+    ar.arena.live_contexts++;
+}
+
+void gaudi_context_release(ggml::gaudi::gaudi_arena & ar) {
+    std::lock_guard<std::mutex> lock(ar.mu);
+    if (ar.arena.live_contexts > 0) {
+        --ar.arena.live_contexts;
     }
 }
 
-// h272/D17: release the per-fd repack arena at backend-context teardown. Two
-// preconditions, both counted, not documented promises: (1) no other context
-// is still bound to the fd — its dispatch-state VAs are live but invisible to
-// the weight maps — and (2) no live g_repack / g_repack_blk128 entry for the fd
-// survives, since a weight's planes are arena sub-allocations. A nonzero
-// live_contexts is normal (two backends on one device) and silent; a surviving
-// weight entry is an anomaly and logged once. The per-context caches that also
-// hold arena VAs (scalar_f32, blk128_act and the four table caches) live on
-// gaudi_dispatch_state and die with the context, so they need no clearing here.
+// h272/D17: release the device's repack arena once it is no longer referenced.
+// Two preconditions, both counted, not documented promises: (1) no context is
+// still bound to the device — its dispatch-state VAs are live but invisible to
+// the arena — and (2) no live weight repack entry survives (live_entries), since
+// a weight's planes are arena sub-allocations. Both a live context and a live
+// entry are normal and silent: the model's buffers are usually freed after the
+// backend context, and free_buffer re-runs this check when the last entry goes.
+// The per-context caches that also hold arena VAs (scalar_f32, blk128_act and the
+// four table caches) live on gaudi_dispatch_state and die with the context, so
+// they need no clearing here.
 //
 // The gaudi_session_for_fd map is deliberately process-lifetime: the device impl
 // opens the fd once and never closes it (ggml-gaudi.cpp), so the number is not
 // recycled within a process, and the session caches only the copy CB / scheduler
 // state — never an arena VA. Erasing it here would race another context on the
 // same device for no benefit.
-bool release_fd_arena(int fd) {
-    std::lock_guard<std::mutex> lock(g_repack_mu);
+bool release_fd_arena(ggml::gaudi::gaudi_arena & ar, int fd) {
+    std::lock_guard<std::mutex> lock(ar.mu);
 
-    const auto it = g_arenas.find(fd);
-    if (it == g_arenas.end()) {
-        return true;  // nothing was allocated for this fd
+    if (ar.arena.chunks.empty()) {
+        return true;  // nothing is allocated for this device
     }
-    if (it->second.live_contexts != 0) {
+    if (ar.arena.live_contexts != 0) {
         return false;  // another context on this device still owns the arena
     }
-
-    size_t live = 0;
-    for (const auto & kv : g_repack) {
-        if (kv.second.fd == fd) {
-            ++live;
-        }
-    }
-    for (const auto & kv : g_repack_blk128) {
-        if (kv.second.fd == fd) {
-            ++live;
-        }
-    }
-    if (live != 0) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            GGML_LOG_WARN("ggml-gaudi: arena release for fd %d skipped: %zu weight repack "
-                          "entries still point into it\n",
-                          fd, live);
-        }
-        return false;
+    if (ar.arena.live_entries != 0) {
+        return false;  // a weight's planes still point into the arena
     }
 
-    for (const repack_alloc & c : it->second.chunks) {
+    for (const repack_alloc & c : ar.arena.chunks) {
         if (c.va != 0) {
             hlthunk_memory_unmap(fd, c.va);
         }
@@ -1411,56 +1453,65 @@ bool release_fd_arena(int fd) {
             hlthunk_device_memory_free(fd, c.handle);
         }
     }
-    g_arenas.erase(it);
+    ar.arena.chunks.clear();
+    ar.arena.used = 0;
     return true;
 }
 
 #else
 // non-GNU toolchains never reach the hlthunk launcher, so nothing to drop
-void gaudi_gemv_repack_forget(const struct ggml_tensor * t) {
+void gaudi_gemv_repack_forget(ggml::gaudi::gaudi_arena & ar, const struct ggml_tensor * t) {
+    GGML_UNUSED(ar);
     GGML_UNUSED(t);
 }
-void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi) {
-    GGML_UNUSED(lo);
-    GGML_UNUSED(hi);
+void gaudi_repack_extra_clear(ggml::gaudi::gaudi_arena & ar, ggml::gaudi::gaudi_tensor_extra & ex) {
+    GGML_UNUSED(ar);
+    GGML_UNUSED(ex);
 }
 
-bool release_fd_arena(int fd) {
+bool release_fd_arena(ggml::gaudi::gaudi_arena & ar, int fd) {
+    GGML_UNUSED(ar);
     GGML_UNUSED(fd);
     return false;  // nothing was ever allocated without the launcher stack
 }
 
-void gaudi_context_acquire(int fd) {
-    GGML_UNUSED(fd);
+void gaudi_context_acquire(ggml::gaudi::gaudi_arena & ar) {
+    GGML_UNUSED(ar);
 }
 
-void gaudi_context_release(int fd) {
-    GGML_UNUSED(fd);
+void gaudi_context_release(ggml::gaudi::gaudi_arena & ar) {
+    GGML_UNUSED(ar);
 }
 
 namespace ggml::gaudi {
-uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w) {
+uint64_t gaudi_gemv_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w) {
+    GGML_UNUSED(ar);
     GGML_UNUSED(fd);
     GGML_UNUSED(w);
     return 0;
 }
 
-bool gaudi_q8_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+bool gaudi_q8_0_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d) {
+    GGML_UNUSED(ar);
     GGML_UNUSED(fd);
     GGML_UNUSED(w);
     w_q = w_d = 0;
     return false;
 }
 
-bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
+bool gaudi_q4_0_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d) {
+    GGML_UNUSED(ar);
     GGML_UNUSED(fd);
     GGML_UNUSED(w);
     w_q = w_d = 0;
     return false;
 }
 
-bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
-                              uint32_t & n_pad) {
+bool gaudi_q4_0_blk128_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                              uint64_t & w_d, uint32_t & n_pad) {
+    GGML_UNUSED(ar);
     GGML_UNUSED(fd);
     GGML_UNUSED(w);
     w_q = w_d = 0;
@@ -1470,7 +1521,9 @@ bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w
 
 // h275: the graph-entry walk is a no-op without the launcher stack (the stub
 // q4_blk128 repack above cannot allocate a plane anyway).
-void gaudi_q4_0_blk128_prewarm(ggml::gaudi::launcher & l, const struct ggml_cgraph * cgraph) {
+void gaudi_q4_0_blk128_prewarm(ggml::gaudi::gaudi_arena & ar, ggml::gaudi::launcher & l,
+                               const struct ggml_cgraph * cgraph) {
+    GGML_UNUSED(ar);
     GGML_UNUSED(l);
     GGML_UNUSED(cgraph);
 }
@@ -1497,21 +1550,8 @@ uint64_t gaudi_mxfp4_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
     return 0;
 }
 
-void gaudi_arena_stats(int * fds, int * chunks) {
-    if (fds != nullptr) {
-        *fds = 0;
-    }
-    if (chunks != nullptr) {
-        *chunks = 0;
-    }
-}
-
-uint64_t gaudi_arena_chunks_for_fd(int fd) {
-    GGML_UNUSED(fd);
-    return 0;
-}
-
-uint64_t gaudi_arena_touch(int fd) {
+uint64_t gaudi_arena_touch(ggml::gaudi::gaudi_arena & ar, int fd) {
+    GGML_UNUSED(ar);
     GGML_UNUSED(fd);
     return 0;
 }
@@ -3364,6 +3404,12 @@ static const char * gemv_kernel_name(uint32_t rows) {
 
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                 ggml::gaudi::gaudi_dispatch_state & state) {
+    // D17: the arena lives on the owning device object; a state without one is
+    // not attached to a backend and cannot allocate from it. The context sets
+    // this in its constructor (ggml-gaudi.cpp).
+    if (state.arena == nullptr) {
+        return false;
+    }
     // h31 item 0: the extra-allocation probe (GGML_GAUDI_ALLOC_PROBE), fired by
     // op name so the same build can price construct / first / matmul / norm.
     l.probe_alloc(ggml_op_name(dst->op));
@@ -4126,16 +4172,16 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     bool     q4_blk128 = q4 && q4_blk128_selected(n_tok, dst, l.real_device());
                     uint32_t w_pad     = n_pad;
                     const bool repacked =
-                        q5k ? ggml::gaudi::gaudi_q5_k_repack(l.device_fd(), w, w_q, w_d, w_m)
-                        : q4k ? ggml::gaudi::gaudi_q4_k_repack(l.device_fd(), w, w_q, w_d, w_m)
-                        : iqx ? ggml::gaudi::gaudi_iq4_xs_repack(l.device_fd(), w, w_q, w_d)
-                        : mx ? ggml::gaudi::gaudi_mxfp4_repack(l.device_fd(), w, w_q, w_d)
+                        q5k ? ggml::gaudi::gaudi_q5_k_repack(*state.arena, l.device_fd(), w, w_q, w_d, w_m)
+                        : q4k ? ggml::gaudi::gaudi_q4_k_repack(*state.arena, l.device_fd(), w, w_q, w_d, w_m)
+                        : iqx ? ggml::gaudi::gaudi_iq4_xs_repack(*state.arena, l.device_fd(), w, w_q, w_d)
+                        : mx ? ggml::gaudi::gaudi_mxfp4_repack(*state.arena, l.device_fd(), w, w_q, w_d)
                              : (q4 ? (q4_blk128
-                                          ? ggml::gaudi::gaudi_q4_0_blk128_repack(l.device_fd(), w, w_q,
+                                          ? ggml::gaudi::gaudi_q4_0_blk128_repack(*state.arena, l.device_fd(), w, w_q,
                                                                                   w_d, w_pad)
-                                          : ggml::gaudi::gaudi_q4_0_repack(l.device_fd(), w, w_q, w_d))
-                                   : (q6k ? ggml::gaudi::gaudi_q6_k_repack(l.device_fd(), w, w_q, w_d)
-                                          : ggml::gaudi::gaudi_q8_0_repack(l.device_fd(), w, w_q, w_d)));
+                                          : ggml::gaudi::gaudi_q4_0_repack(*state.arena, l.device_fd(), w, w_q, w_d))
+                                   : (q6k ? ggml::gaudi::gaudi_q6_k_repack(*state.arena, l.device_fd(), w, w_q, w_d)
+                                          : ggml::gaudi::gaudi_q8_0_repack(*state.arena, l.device_fd(), w, w_q, w_d)));
                     if (!repacked) {
                         return false;
                     }
@@ -4320,7 +4366,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     if (q4_blk128 && x_q_blk == 0) {
                         q4_blk128 = false;
                         w_pad     = n_pad;
-                        if (!ggml::gaudi::gaudi_q4_0_repack(l.device_fd(), w, w_q, w_d)) {
+                        if (!ggml::gaudi::gaudi_q4_0_repack(*state.arena, l.device_fd(), w, w_q, w_d)) {
                             return false;
                         }
                     }
@@ -4790,7 +4836,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     const bool   want = v != nullptr && strcmp(v, "1") == 0;
                     if (want && n_tok == 1 && w->type == GGML_TYPE_F32 && n >= 64 && (n % 64) == 0 &&
                         l.device_fd() >= 0) {
-                        const uint64_t repacked = ggml::gaudi::gaudi_gemv_repack(l.device_fd(), w);
+                        const uint64_t repacked = ggml::gaudi::gaudi_gemv_repack(*state.arena, l.device_fd(), w);
                         if (repacked != 0) {
                             d.kernel_name    = "ggml_gemv_lanes";
                             d.index_space[0] = n / 64;
@@ -4859,7 +4905,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                             GGML_LOG_ERROR("ggml-gaudi: f16 GEMM: cast launch failed\n");
                             return false;
                         }
-                        const uint64_t w16_va = f16_repack_ensure(l.device_fd(), w);
+                        const uint64_t w16_va = f16_repack_ensure(*state.arena, l.device_fd(), w);
                         if (w16_va == 0) {
                             return false;
                         }

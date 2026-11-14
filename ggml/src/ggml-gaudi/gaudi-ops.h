@@ -31,10 +31,68 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace ggml::gaudi {
+
+// D10/D17: the weight-repack planes.
+//
+// A repack is one or more device sub-allocations for a single weight tensor
+// (Q8_0 needs w_q and w_d). `src` is the tensor's device VA at copy time, so a
+// rewritten tensor is detected and its stale planes dropped. Entries that came
+// from the bump arena (`arena == true`) are never unmapped individually — the
+// arena owns them until the arena is released.
+struct repack_alloc {
+    uint64_t handle = 0;
+    uint64_t va     = 0;
+    uint64_t size   = 0;      // chunk size (arena chunks only)
+    bool     arena  = false;  // sub-allocated; never unmapped individually
+};
+
+struct repack_entry {
+    int                       fd = -1;
+    uint64_t                  src = 0;  // the tensor's device VA when copied
+    std::vector<repack_alloc> allocs;
+};
+
+// D17: the two repack planes for ONE weight tensor. One instance per tensor,
+// created by the buffer's init_tensor and owned by the buffer impl's extras
+// vector; tensor->extra points at it (ggml never frees or reads extra). The
+// natural plane serves the >= 4-column prefill tile and the D4 gate/up pair;
+// the block-128 plane serves the decode Q4_0 MUL_MAT (h266). `src` inside each
+// entry is the stale check; `has_*` says which planes exist.
+struct gaudi_tensor_extra {
+    repack_entry natural;
+    repack_entry blk128;
+    bool         has_natural = false;
+    bool         has_blk128  = false;
+};
+
+// Gaudi2 rounds EVERY hlthunk_device_memory_alloc up to the DRAM page size
+// (768 MiB). Repacks sub-allocate from a bump arena instead: one 768 MiB chunk
+// at a time, entries never individually unmapped, and the arena lives until the
+// device is done with it (released when no context and no entry survives).
+//
+// D17: ONE arena per device object (the fd is opened once per device and is
+// process-lifetime), replacing the old file-scope map<int, repack_arena>.
+// live_contexts counts contexts bound to the device; live_entries counts
+// surviving weight repack entries (natural + blk128) that point into it.
+struct repack_arena {
+    std::vector<repack_alloc> chunks;
+    uint64_t                  used          = 0;  // bytes used in the last chunk
+    int                       live_contexts = 0;
+    int                       live_entries  = 0;
+};
+
+// D17: the device object owns the arena and the single lock that guards it
+// (and the per-tensor entries, whose release mutates live_entries).
+struct gaudi_arena {
+    std::mutex   mu;
+    repack_arena arena;
+};
 
 // D10: per-backend dispatch state. The backend context owns one instance and
 // it dies with the context (`ggml_backend_gaudi_context` in ggml-gaudi.cpp);
@@ -75,6 +133,13 @@ struct gaudi_dispatch_state {
     std::map<int, uint64_t>                    iq4_xs_lut;
     std::map<int, uint64_t>                    rope_dirs;
     std::map<std::pair<int, uint64_t>, uint64_t> rope_tabs;
+
+    // D17: the owning device's arena (arena + lock + per-device counters). The
+    // context sets this once in its constructor from the device object; it is
+    // a borrowed pointer — the device object outlives every context, and this
+    // struct must not free device memory. Null in tests that build a bare
+    // state (the repack paths then fall back).
+    gaudi_arena * arena = nullptr;
 };
 
 }  // namespace ggml::gaudi
@@ -88,30 +153,35 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, struct ggml_tensor * 
 // K5 weight repack cache (gaudi-ops.cpp): the lanes=rows GEMV needs the
 // weights N-fastest, so the first GEMV on a tensor allocates a transposed
 // device copy. These drop it when the tensor is rewritten or its buffer dies.
-// The Q8_0 repack shares the same cache and hooks.
-void gaudi_gemv_repack_forget(const struct ggml_tensor * t);
-void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi);
+// The Q8_0 repack shares the same cache and hooks. D17: the entries live on
+// the tensor's `extra` (gaudi_tensor_extra); these take the owning device's
+// arena so the entry count and the non-arena allocations are released under its
+// lock.
+void gaudi_gemv_repack_forget(ggml::gaudi::gaudi_arena & ar, const struct ggml_tensor * t);
+// D17: free_buffer releases everything its buffer's extras own, then retries
+// the arena release (the last model buffer is often freed after the context).
+void gaudi_repack_extra_clear(ggml::gaudi::gaudi_arena & ar, ggml::gaudi::gaudi_tensor_extra & ex);
 
-// h272: release the per-fd repack arena at context teardown. Under g_repack_mu
-// this unmaps and frees every chunk in g_arenas[fd] and erases the arena entry,
-// but only when no other context is bound to the fd (its state VAs are live but
-// invisible to the weight maps) and no live weight repack entry (g_repack /
-// g_repack_blk128) has .fd == fd. Returns true when the arena was released (or
-// did not exist), false when a live context/weight blocked it (the weight case
-// is logged once; a live context is normal and silent). The fd-keyed table
-// caches (LUTs, rope tables) are context-scoped on gaudi_dispatch_state and die
-// with the context, so they need no clearing here. The per-fd copy session in
-// gaudi_session_for_fd is deliberately NOT dropped: the device fd is opened by
-// the process-lifetime device impl and never closed, so it is not recycled, and
-// the session holds only the copy CB / scheduler state — never an arena VA.
-bool release_fd_arena(int fd);
+// h272/D17: release the per-device repack arena once the device is done with
+// it. Under `ar.mu` this unmaps and frees every chunk and clears the arena, but
+// only when no context is bound to the device (its state VAs are live but
+// invisible to the arena) and no live weight repack entry survives. Returns
+// true when the arena was released (or was already empty), false when a live
+// context/entry deferred it — both are normal and silent; free_buffer retries
+// after the last entry is dropped. The fd-keyed table caches (LUTs, rope
+// tables) are context-scoped on gaudi_dispatch_state and die with the context,
+// so they need no clearing here. The per-fd copy session in gaudi_session_for_fd
+// is deliberately NOT dropped: the device fd is opened by the process-lifetime
+// device impl and never closed, so it is not recycled, and the session holds
+// only the copy CB / scheduler state — never an arena VA.
+bool release_fd_arena(ggml::gaudi::gaudi_arena & ar, int fd);
 
-// h272: bind/unbind a backend context to the per-fd arena. Every context on a
-// device shares the fd (and therefore the arena), so release_fd_arena refuses
-// while live_contexts != 0. acquire runs at the end of the context constructor;
-// release runs in free() before release_fd_arena.
-void gaudi_context_acquire(int fd);
-void gaudi_context_release(int fd);
+// h272: bind/unbind a backend context to the device arena. Every context on a
+// device shares the arena, so release_fd_arena refuses while live_contexts != 0.
+// acquire runs at the end of the context constructor; release runs in free()
+// before release_fd_arena.
+void gaudi_context_acquire(ggml::gaudi::gaudi_arena & ar);
+void gaudi_context_release(ggml::gaudi::gaudi_arena & ar);
 
 // D6: drop the cross-op quantized-activation cache. Must be called at
 // graph_compute entry — a tensor's *pointer* identifies its value only inside
@@ -147,13 +217,16 @@ bool gaudi_add_tail_enabled();
 bool add_bcast_enabled();
 
 namespace ggml::gaudi {
-// create-or-get the N-fastest device copy of a GEMV weight (0 on failure)
-uint64_t gaudi_gemv_repack(int fd, const struct ggml_tensor * w);
+// create-or-get the N-fastest device copy of a GEMV weight (0 on failure).
+// `ar` is the owning device's arena (the repack sub-allocates from it and the
+// entry lives on the tensor's `extra` under its lock).
+uint64_t gaudi_gemv_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w);
 
 // create-or-get the Q8_0 pair the int8 GEMV reads: w_q (N*K int8, rows
 // interleaved inside each 256-row block) and w_d (N*(K/32) fp16, natural row
 // order). False on failure; the caller must not launch.
-bool gaudi_q8_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d);
+bool gaudi_q8_0_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d);
 
 // host-side permutation, no device involved — the executable statement of the
 // kernel's layout contract (q8_0-plan.md §3), unit-testable without a card.
@@ -167,7 +240,8 @@ void q8_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
 // create-or-get the Q4_0 pair the int8 GEMV reads. Same cache and row
 // interleave as Q8_0; the weight plane is the packed nibble bytes, one byte
 // per (row, 2 weights), copied verbatim from ggml's block (h4-next-plan N2).
-bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d);
+bool gaudi_q4_0_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d);
 // host-side Q4_0 permutation: `src` is row-contiguous Q4_0 (n rows of K/32
 // 18-byte blocks {fp16 d; uint8_t qs[16]}). dst_q byte (b*16 + j)*n_pad +
 // blk*256 + pos is a verbatim copy of that row's qs[j], which carries element
@@ -198,14 +272,16 @@ bool q4_blk128_eligible(const struct ggml_tensor * dst, bool real_device);
 // carry — and the repack cache makes repeated walks free. The lazy path still
 // decides dispatch; under the mock/stub real_device() is false and no plane is
 // built.
-void gaudi_q4_0_blk128_prewarm(launcher & l, const struct ggml_cgraph * cgraph);
+void gaudi_q4_0_blk128_prewarm(ggml::gaudi::gaudi_arena & ar, launcher & l,
+                               const struct ggml_cgraph * cgraph);
 
 // create-or-get the Q6_K pair the int8 GEMV reads (D1). Same cache and row
 // interleave as Q8_0; the packed plane is one byte per element holding the raw
 // 6-bit code (the -32 zero point rides in the kernel's MAC) and the scale plane
 // is fp16 per (row, 16-element sub-block), holding d * scales[s] (the
 // super-block half times the int8 sub-scale). K must be a 256 multiple (QK_K).
-bool gaudi_q6_k_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d);
+bool gaudi_q6_k_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d);
 
 // host-side Q6_K decode + permutation: `src` is row-contiguous Q6_K (n rows of
 // K/256 210-byte super-blocks); dst_q byte (b*256 + kk)*n_pad + blk*256 + pos
@@ -219,15 +295,16 @@ void q6_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
 // high = k0+j+16), but the per-block scale plane is f32 and holds
 // 2^(e-128) = ggml's E8M0-to-f32-half (catalogue K19: E2M1 values doubled are
 // the small integers {-12..12}, so the int8 MAC serves the whole 32-block).
-bool gaudi_mxfp4_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d);
+bool gaudi_mxfp4_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                        uint64_t & w_d);
 
 // create-or-get the Q4_K triple the int8 GEMV reads (D1). Three planes: the
 // packed nibble bytes (Q4_0's layout, re-paired to (j, j+16) inside a 32-element
 // sub-block), fp16 `d * sc6` per (row, sub-block) and fp16 `dmin * m6` per
 // (row, sub-block). Q4_K is affine with a per-sub-block minimum, so the kernel
 // needs both scales and a per-block activation sum. K must be a 256 multiple.
-bool gaudi_q4_k_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
-                       uint64_t & w_m);
+bool gaudi_q4_k_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d, uint64_t & w_m);
 
 // host-side Q4_K decode + permutation: `src` is row-contiguous Q4_K (n rows of
 // K/256 144-byte super-blocks {fp16 d; fp16 dmin; uint8_t scales[12];
@@ -253,8 +330,8 @@ void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad,
 // kernel does no unpack. Planes: w_q (N_pad*K bytes, x2-interleaved), fp16
 // `d*sc6` and fp16 `dmin*m6` per (row, 32-element sub-block). K must be a 256
 // multiple.
-bool gaudi_q5_k_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
-                       uint64_t & w_m);
+bool gaudi_q5_k_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                       uint64_t & w_d, uint64_t & w_m);
 
 // host-side Q5_K decode + permutation: `src` is row-contiguous Q5_K (n rows of
 // K/256 176-byte super-blocks {fp16 d; fp16 dmin; uint8_t scales[12];
@@ -267,7 +344,8 @@ void q5_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
 // create-or-get the IQ4_XS pair (K38): the Q4_0 nibble plane verbatim plus a
 // f32 scale plane holding the *signed* d*(ls-32) per (row, 32-element block).
 // The values come from kvalues_iq4nl, gathered through the shared LUT path.
-bool gaudi_iq4_xs_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d);
+bool gaudi_iq4_xs_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, uint64_t & w_q,
+                         uint64_t & w_d);
 
 // host-side IQ4_XS decode + permutation: `src` is row-contiguous IQ4_XS (n rows
 // of K/256 136-byte super-blocks {fp16 d; uint16_t scales_h; uint8_t
@@ -286,14 +364,14 @@ uint64_t gaudi_iq4_xs_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd);
 // owning backend's dispatch state (gaudi_dispatch_state above).
 uint64_t gaudi_scalar_f32(ggml::gaudi::gaudi_dispatch_state & state, int fd, float v);
 
-// h272: arena diagnostics for the recreate driver. Registered by the backend
-// registry as proc addresses ("ggml_backend_gaudi_arena_stats",
-// "ggml_backend_gaudi_arena_chunks"); both read global arena state under
-// g_repack_mu. `gaudi_arena_stats` reports the number of fds holding an arena
-// and the total number of live chunks across them.
-void gaudi_arena_stats(int * fds, int * chunks);
-uint64_t gaudi_arena_chunks_for_fd(int fd);
-// test-only: allocate one 256-B table in fd's arena through a throwaway state,
-// so the recreate driver can exercise release_fd_arena without a model.
-uint64_t gaudi_arena_touch(int fd);
+// h272/D17: arena diagnostics for the recreate driver. Registered by the
+// backend registry as proc addresses ("ggml_backend_gaudi_arena_stats",
+// "ggml_backend_gaudi_arena_chunks", "ggml_backend_gaudi_arena_contexts").
+// The implementations live in ggml-gaudi.cpp next to the device registry (they
+// walk the device objects, each of which owns its arena).
+//
+// test-only: allocate one 256-B table in the device's arena through a throwaway
+// dispatch state, so the recreate driver can exercise release_fd_arena without a
+// model.
+uint64_t gaudi_arena_touch(ggml::gaudi::gaudi_arena & ar, int fd);
 }  // namespace ggml::gaudi
