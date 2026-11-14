@@ -253,6 +253,8 @@ set(ELF_MANIFEST_ROWS
     "mul_f32|1|1|generic|mul_f32|11|ggml_mul_f32_gaudi2|instantiate_mul_f32||1"
     "pad_probe|1|0|-||-1||||1"
     "quantize_q8_1|1|1|generic|quantize_q8_1|7|ggml_quantize_q8_1_gaudi2|instantiate_quantize_q8_1||1"
+    "quantize_q8_1_pack|0|0|-||-1||||1"
+    "quantize_q8_1_pack_base|0|0|-||-1||||1"
     "quantize_q8_1s|1|1|generic|quantize_q8_1s|36|ggml_quantize_q8_1s|instantiate_quantize_q8_1s||1"
     "reduce_splitk|1|1|generic|gemv_q8_splitk|21|ggml_reduce_splitk|instantiate_reduce_splitk||0"
     "rms_norm_f32|1|1|generic|rms_norm_f32|12|ggml_rms_norm_f32_gaudi2|instantiate_rms_norm_f32||1"

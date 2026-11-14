@@ -2566,3 +2566,35 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/i8_pack_blk128_gaudi2.tpca
 add_custom_target(i8_pack_blk128-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/i8_pack_blk128_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/i8_pack_blk128_gaudi2.tpcasm)
+
+# h270: the Q4_0 blk128 GEMV's carrier was two launches; PACK=1 folds the
+# packed activation plane into the quantizer, making it one. PACK=0 is the
+# shipped quantize_q8_1 body (must reproduce 762 words / 2 loops) and the A/B
+# control; PACK=1 appends, per 32-k block, four 256-B plane vectors to x_pack.
+# PACK=1 is dispatched by gaudi-ops only when the blk128 seam names
+# ggml_gemv_q4_0_blk128shuf; PACK=0 is probe-only.
+foreach(pack 0 1)
+    if(pack)
+        set(pack_name quantize_q8_1_pack)
+    else()
+        set(pack_name quantize_q8_1_pack_base)
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${pack_name}_gaudi2.o
+        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DPACK=${pack}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/quantize_q8_1_packprobe_gaudi2.c
+                -o ./${pack_name}_gaudi2.o
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/quantize_q8_1_packprobe_gaudi2.c
+                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        VERBATIM)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${pack_name}_gaudi2.tpcasm
+        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+                --mcpu=gaudi2 ./${pack_name}_gaudi2.o
+                > ${CMAKE_CURRENT_BINARY_DIR}/${pack_name}_gaudi2.tpcasm
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${pack_name}_gaudi2.o
+        VERBATIM)
+    add_custom_target(${pack_name}-elf
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${pack_name}_gaudi2.o
+                ${CMAKE_CURRENT_BINARY_DIR}/${pack_name}_gaudi2.tpcasm)
+endforeach()

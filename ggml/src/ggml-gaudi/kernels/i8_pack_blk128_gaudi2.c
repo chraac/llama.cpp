@@ -36,8 +36,9 @@
 // its bytes against the host loop it replaces (0 mismatches over every shape,
 // K=2048 and K=8192, on HL225).
 //
-// Dispatched from gaudi-ops (q4_0_blk128_act_ensure) only when the blk128
-// GEMV is selected by name (GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_blk128shuf).
+// h270: production moved INTO the quantizer (quantize_q8_1_pack), so this
+// ELF is kept as the card-side oracle the PACK=1 plane was verified against
+// (0 mismatches at nb=64/65/256, HL225). Nothing dispatches it.
 
 #include "sync_gaudi2.h"
 
