@@ -528,52 +528,53 @@ bool q4_0_blk128_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, ui
     return true;
 }
 
-// h266: host producer for the packed activation plane the blk128 body reads.
+// h269: device producer for the packed activation plane the blk128 body reads.
 // The quantizer writes the natural int8 codes on the device; the plane is a
 // per-32-k-block permutation plus a 32x replication (byte l of vector j holds
-// code[8j + (l & 7)]), which no device producer exists for. Read the codes back
-// (k bytes), expand, upload (32*k bytes). The caller must synchronize first:
-// the quantizer may still be queued in the batch carrier. The body has no
-// per-column stride, so this covers the single-column decode shape only.
+// code[8j + (l & 7)]), which `ggml_i8_pack_blk128` now emits on the device.
+// The plane lives in a persistent per-(fd,size) arena buffer; the pack launch
+// is queued on the same launcher as the quantizer and the GEMV, so the
+// launcher's address-range dependencies order it behind the quantizer (x_q is
+// its input) and the consuming GEMV behind it (the plane is its output). No
+// synchronize here: the old host path's drain was the cost this removes.
 // Returns the plane's device VA, or 0 on any failure (the caller falls back to
 // the natural plane and the shipped body).
-uint64_t q4_0_blk128_act_ensure(int fd, uint64_t x_q, uint32_t k, uint32_t n_tok) {
+uint64_t q4_0_blk128_act_ensure(ggml::gaudi::launcher & l, int fd, uint64_t x_q, uint32_t k,
+                                uint32_t n_tok) {
     if (k == 0 || (k % 32) != 0 || n_tok != 1 || x_q == 0) {
         return 0;
     }
-    const uint32_t nb = k / 32;
+    const uint32_t nb    = k / 32;
     const size_t   bytes = (size_t) nb * 1024;
 
-    ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
-    std::vector<uint8_t>           codes(k);
-    if (!s.copy_d2h(codes.data(), x_q, k)) {
-        return 0;
-    }
-    std::vector<uint8_t> plane(bytes);
-    // the fixture's map verbatim (tests/gaudi-bringup.cpp, spmu_q4x fixture)
-    for (uint32_t j = 0; j < nb * 4; ++j) {
-        for (uint32_t l = 0; l < 256; ++l) {
-            plane[(size_t) j * 256 + l] = codes[8 * j + (l & 7)];
+    uint64_t plane_va = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_repack_mu);
+        const auto                  key = std::make_pair(fd, bytes);
+        auto                        it  = g_blk128_act.find(key);
+        if (it == g_blk128_act.end()) {
+            repack_alloc a = repack_alloc_device(fd, bytes);
+            if (a.va == 0) {
+                GGML_LOG_WARN("ggml-gaudi: Q4_0 blk128 activation plane: %zu B allocation failed\n",
+                              bytes);
+                return 0;
+            }
+            it = g_blk128_act.emplace(key, a).first;
         }
+        plane_va = it->second.va;
     }
 
-    std::lock_guard<std::mutex> lock(g_repack_mu);
-    const auto                  key = std::make_pair(fd, bytes);
-    auto                        it  = g_blk128_act.find(key);
-    if (it == g_blk128_act.end()) {
-        repack_alloc a = repack_alloc_device(fd, bytes);
-        if (a.va == 0) {
-            GGML_LOG_WARN("ggml-gaudi: Q4_0 blk128 activation plane: %zu B allocation failed\n",
-                          bytes);
-            return 0;
-        }
-        it = g_blk128_act.emplace(key, a).first;
-    }
-    if (!s.copy_h2d(it->second.va, plane.data(), bytes)) {
-        GGML_LOG_ERROR("ggml-gaudi: Q4_0 blk128 activation plane: upload failed\n");
+    // one work item per 32-k block; dim1 is pinned to 1 by the caller.
+    if (!ggml::gaudi::gaudi_launch(
+            l, "ggml_i8_pack_blk128", { nb, n_tok },
+            ggml::gaudi::in(ggml::gaudi::raw_va(x_q, { k, n_tok, 0, 0, 0 }, 1)),
+            ggml::gaudi::out(
+                ggml::gaudi::raw_va(plane_va, { nb * 1024, n_tok, 0, 0, 0 }, 1)))) {
+        GGML_LOG_ERROR("ggml-gaudi: Q4_0 blk128 activation plane: pack launch failed\n");
         return 0;
     }
-    return it->second.va;
+
+    return plane_va;
 }
 
 // Q6_K (D1): the packed plane is Q8_0's (one byte per element, same row
@@ -1144,10 +1145,11 @@ bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w
     return q4_0_blk128_repack_ensure(fd, w, w_q, w_d, n_pad);
 }
 
-// h266: the packed activation plane the blk128 body reads, produced on the
-// host from the quantizer's natural int8 output. 0 = fall back to natural.
-uint64_t gaudi_q4_0_blk128_act(int fd, uint64_t x_q, uint32_t k, uint32_t n_tok) {
-    return q4_0_blk128_act_ensure(fd, x_q, k, n_tok);
+// h266/h269: the packed activation plane the blk128 body reads. The device
+// producer is queued on `l`; 0 = fall back to the natural plane.
+uint64_t gaudi_q4_0_blk128_act(ggml::gaudi::launcher & l, int fd, uint64_t x_q, uint32_t k,
+                               uint32_t n_tok) {
+    return q4_0_blk128_act_ensure(l, fd, x_q, k, n_tok);
 }
 
 bool gaudi_mxfp4_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
@@ -1266,7 +1268,9 @@ bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w
     return false;
 }
 
-uint64_t gaudi_q4_0_blk128_act(int fd, uint64_t x_q, uint32_t k, uint32_t n_tok) {
+uint64_t gaudi_q4_0_blk128_act(ggml::gaudi::launcher & l, int fd, uint64_t x_q, uint32_t k,
+                               uint32_t n_tok) {
+    GGML_UNUSED(l);
     GGML_UNUSED(fd);
     GGML_UNUSED(x_q);
     GGML_UNUSED(k);
@@ -4026,26 +4030,22 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     }
                     }
 
-                    // h266: the packed activation plane the blk128 body reads.
-                    // No device kernel emits it (it is a 32x replication of the
-                    // natural codes), so a host producer builds it: read the
-                    // codes back after a drain, expand, upload into a
-                    // per-(fd,size) arena buffer. On a D6 hit the cached packed
-                    // copy is reused, so the q/k/v trio (one activation) expands
-                    // once. Any failure drops back to the natural plane and the
-                    // shipped body.
+                    // h266/h269: the packed activation plane the blk128 body
+                    // reads. The device producer `ggml_i8_pack_blk128` is
+                    // queued on this launcher after the quantizer and before
+                    // the GEMV; the batching launcher's address-range
+                    // dependencies order it (x_q in, plane out), so no drain
+                    // here. On a D6 hit the cached packed copy is reused, so
+                    // the q/k/v trio (one activation) expands once. Any failure
+                    // drops back to the natural plane and the shipped body.
                     uint64_t x_q_blk = 0;
                     if (q4_blk128) {
                         if (d6_hit) {
                             x_q_blk = quant_cache_state.x_q_blk;
                         }
                         if (x_q_blk == 0) {
-                            // the quantizer may still be queued in the batch
-                            if (l.synchronize() != 0) {
-                                GGML_LOG_ERROR("ggml-gaudi: q4: blk128 activation drain failed\n");
-                                return false;
-                            }
-                            x_q_blk = ggml::gaudi::gaudi_q4_0_blk128_act(l.device_fd(), x_q, k, n_tok);
+                            x_q_blk = ggml::gaudi::gaudi_q4_0_blk128_act(l, l.device_fd(), x_q, k,
+                                                                         n_tok);
                             if (x_q_blk != 0 && quant_cache_on()) {
                                 quant_cache_state.x_q_blk = x_q_blk;
                             }

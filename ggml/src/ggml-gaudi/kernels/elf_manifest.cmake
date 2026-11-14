@@ -246,6 +246,7 @@ set(ELF_MANIFEST_ROWS
     "gemv_stream|1|0|-||-1||||1"
     "gemv_wsel|1|0|-||-1||||1"
     "get_rows_f32|1|1|generic|get_rows_f32|31|ggml_get_rows_f32|instantiate_get_rows_f32||1"
+    "i8_pack_blk128|0|0|-||-1||||1"
     "imac_probe|1|0|-||-1||||1"
     "k35_probe|1|1|generic|k35_probe|37|ggml_k35_probe|instantiate_k35_probe||1"
     "ld_probe|1|1|generic|ld_probe|30|ggml_ld_probe|instantiate_ld_probe||1"

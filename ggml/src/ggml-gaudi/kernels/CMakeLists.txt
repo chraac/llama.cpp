@@ -2538,3 +2538,31 @@ foreach(x2dot 0 1)
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${x2d_name}_gaudi2.o
                 ${CMAKE_CURRENT_BINARY_DIR}/${x2d_name}_gaudi2.tpcasm)
 endforeach()
+
+# h269: the device producer for the blk128 GEMV's packed activation plane.
+# One work item per 32-k block: 32 natural int8 codes -> 4 x 256 B vectors
+# (byte l of vector j = code[8j + (l&7)]). The host loop this replaces read
+# the codes back and re-uploaded 32*K bytes after a synchronize() per dispatch;
+# here the launcher's address-range dependencies order it behind the quantizer
+# (x_q is its input) and the blk128 GEMV behind it (the plane is its output).
+# Registered like the card-only probe ELFs (not in list A / the glue blob):
+# nothing else dispatches it, and the dispatch path is opt-in by
+# GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_blk128shuf.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/i8_pack_blk128_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/i8_pack_blk128_gaudi2.c
+            -o ./i8_pack_blk128_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/i8_pack_blk128_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/i8_pack_blk128_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./i8_pack_blk128_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/i8_pack_blk128_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/i8_pack_blk128_gaudi2.o
+    VERBATIM)
+add_custom_target(i8_pack_blk128-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/i8_pack_blk128_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/i8_pack_blk128_gaudi2.tpcasm)
