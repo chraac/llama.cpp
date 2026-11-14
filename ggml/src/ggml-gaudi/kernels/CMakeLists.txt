@@ -2469,6 +2469,16 @@ if (Python3_Interpreter_FOUND)
                 --backend ${CMAKE_CURRENT_SOURCE_DIR}/..
                 ${_elf_manifest_args})
     set_tests_properties(elf_manifest_drift PROPERTIES TIMEOUT 120)
+    # h272/D17: file-lifetime fd-keyed containers are illegal (the hlthunk fd is
+    # process-lifetime; such a container outlives a context and hands a re-created
+    # context a dead device VA). h276 wires the h272 checker into the same gate
+    # block so every ctest run re-checks the rule:
+    #   ctest --test-dir <build>/ggml/src/ggml-gaudi/kernels -R fd_globals_gate
+    add_test(NAME fd_globals_gate
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_fd_globals.py
+                --root ${CMAKE_CURRENT_SOURCE_DIR}/..)
+    set_tests_properties(fd_globals_gate PROPERTIES TIMEOUT 120)
 else()
     message(STATUS "h227: Python3 not found -- elf_manifest_drift not registered")
 endif()

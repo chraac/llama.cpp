@@ -45,6 +45,20 @@ ALLOWLIST = [
      "deferred debt: torn down by an atexit handler, not on context free"),
 ]
 
+PREPROCESSOR_RE = re.compile(r"^[ \t]*#[^\n]*", re.MULTILINE)
+
+
+def blank_preprocessor(text: str) -> str:
+    """Blank preprocessor directive lines, preserving offsets and newlines.
+
+    A directive carries no `;`, so without this the leading `#include` lines
+    merge with the file's first declaration into one "statement" and
+    parse_decl (correctly) rejects a prefix that is not just storage
+    qualifiers -- silently hiding a file-scope fd-keyed container written
+    directly under the includes. Blanking keeps line numbers intact.
+    """
+    return PREPROCESSOR_RE.sub(lambda m: " " * len(m.group(0)), text)
+
 
 def strip_comments(text: str) -> str:
     """Blank out // and /* */ comments, preserving newlines and string bytes."""
@@ -141,7 +155,7 @@ def is_scope_header(header: str) -> bool:
 
 
 def statements(code: str):
-    """Return (line, scope tuple at statement start, statement text) rows."""
+    """Return (start offset, scope tuple at statement start, statement text) rows."""
     out = []
     stack = []
     init_depth = 0
@@ -165,7 +179,7 @@ def statements(code: str):
             continue
         if c == ";":
             if init_depth == 0:
-                out.append((line_of(code, stmt_start), scope_at_start, code[stmt_start:i + 1]))
+                out.append((stmt_start, scope_at_start, code[stmt_start:i + 1]))
                 stmt_start = i + 1
                 scope_at_start = tuple(stack)
         elif c == "{":
@@ -239,7 +253,7 @@ def resolve_alias(text: str, aliases, depth=0) -> str:
 
 
 def parse_decl(stmt: str):
-    """Return (container kind, key type, variable name) for a declaration, else None."""
+    """Return (kind, key type, variable name, declaration offset) else None."""
     m = CONTAINER_RE.search(stmt)
     if not m:
         return None
@@ -265,19 +279,20 @@ def parse_decl(stmt: str):
         parts = split_top_level(inner)
         if parts:
             key = parts[0]
-    return m.group(1), key, name
+    return m.group(1), key, name, m.start()
 
 
 def scan_file(path: Path):
-    code = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
+    code = blank_preprocessor(strip_comments(path.read_text(encoding="utf-8", errors="replace")))
     aliases = collect_aliases(code)
     findings = []
     candidates = 0
-    for line, scope, stmt in statements(code):
+    for start, scope, stmt in statements(code):
         decl = parse_decl(stmt)
         if decl is None:
             continue
-        kind, key, name = decl
+        kind, key, name, off = decl
+        line = line_of(code, start + off)
         file_lifetime = STATIC_RE.search(stmt) is not None or all(s == "namespace" for s in scope)
         if not file_lifetime:
             continue
