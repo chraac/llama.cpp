@@ -28,8 +28,11 @@
 #include "gaudi-launch.h"
 #include "ggml.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
+#include <tuple>
+#include <utility>
 
 namespace ggml::gaudi {
 
@@ -49,6 +52,29 @@ struct gaudi_dispatch_state {
     // distinct bit pattern is uploaded once per fd and reused. Still guarded
     // by g_repack_mu: the upload sub-allocates from the shared arena.
     std::map<int, std::map<uint32_t, uint64_t>> scalar_f32;
+
+    // h272: the blk128 packed activation-plane cache, moved off file scope.
+    // Key = (fd, plane bytes, activation tensor); value = the plane's arena
+    // VA. The key is the graph-arena ggml_tensor pointer, which outlives any
+    // context, so a file-scope map accumulated to its 4096-entry cap and an fd
+    // could hand a new context a dead plane. Owning the map here ties both to
+    // the context. The value is an arena sub-allocation: like scalar_f32, this
+    // struct must NOT free device memory on destruction (see above); the
+    // context teardown drops the keys and release_fd_arena frees the chunks.
+    std::map<std::tuple<int, size_t, const struct ggml_tensor *>, uint64_t> blk128_act;
+
+    // h272/D17: the four immutable-table caches (256-byte LUTs and RoPE
+    // direction/table planes). They were function-local fd-keyed statics, i.e.
+    // file-scope mutable state for device resources — the pattern D17 bars and
+    // the fd-globals checker rejects. Each is a tiny 256-B (or few-K) upload,
+    // so re-uploading per context is negligible; owning them here means they
+    // die with the context and a released fd arena can never leave a stale VA
+    // behind for a re-created context. All are arena VAs, so this struct still
+    // must not free device memory.
+    std::map<int, uint64_t>                    mxfp4_lut;
+    std::map<int, uint64_t>                    iq4_xs_lut;
+    std::map<int, uint64_t>                    rope_dirs;
+    std::map<std::pair<int, uint64_t>, uint64_t> rope_tabs;
 };
 
 }  // namespace ggml::gaudi
@@ -65,6 +91,27 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, struct ggml_tensor * 
 // The Q8_0 repack shares the same cache and hooks.
 void gaudi_gemv_repack_forget(const struct ggml_tensor * t);
 void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi);
+
+// h272: release the per-fd repack arena at context teardown. Under g_repack_mu
+// this unmaps and frees every chunk in g_arenas[fd] and erases the arena entry,
+// but only when no other context is bound to the fd (its state VAs are live but
+// invisible to the weight maps) and no live weight repack entry (g_repack /
+// g_repack_blk128) has .fd == fd. Returns true when the arena was released (or
+// did not exist), false when a live context/weight blocked it (the weight case
+// is logged once; a live context is normal and silent). The fd-keyed table
+// caches (LUTs, rope tables) are context-scoped on gaudi_dispatch_state and die
+// with the context, so they need no clearing here. The per-fd copy session in
+// gaudi_session_for_fd is deliberately NOT dropped: the device fd is opened by
+// the process-lifetime device impl and never closed, so it is not recycled, and
+// the session holds only the copy CB / scheduler state — never an arena VA.
+bool release_fd_arena(int fd);
+
+// h272: bind/unbind a backend context to the per-fd arena. Every context on a
+// device shares the fd (and therefore the arena), so release_fd_arena refuses
+// while live_contexts != 0. acquire runs at the end of the context constructor;
+// release runs in free() before release_fd_arena.
+void gaudi_context_acquire(int fd);
+void gaudi_context_release(int fd);
 
 // D6: drop the cross-op quantized-activation cache. Must be called at
 // graph_compute entry — a tensor's *pointer* identifies its value only inside
@@ -176,8 +223,8 @@ void q4_k_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
                       uint16_t * dst_d, uint16_t * dst_m);
 
 // the 256-byte E2M1 decode table (16 entries replicated 16x) the kernel gathers
-// through v_i8_shuffle_b; uploaded once per fd, 0 on failure
-uint64_t gaudi_mxfp4_lut(int fd);
+// through v_i8_shuffle_b; uploaded once per context/fd, 0 on failure
+uint64_t gaudi_mxfp4_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd);
 
 // host-side MXFP4 permutation: `src` is row-contiguous MXFP4 (n rows of K/32
 // 17-byte blocks {uint8_t e; uint8_t qs[16]}); dst_q is byte-for-byte the Q4_0
@@ -215,12 +262,23 @@ void iq4_xs_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad
                         float * dst_d);
 
 // the 256-byte kvalues_iq4nl table (16 signed entries replicated 16x) the IQ4_XS
-// kernel gathers; uploaded once per fd, 0 on failure
-uint64_t gaudi_iq4_xs_lut(int fd);
+// kernel gathers; uploaded once per context/fd, 0 on failure
+uint64_t gaudi_iq4_xs_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd);
 
 // a 4-byte immutable scalar on the device (RMS_NORM's eps): uploaded once per
 // distinct bit pattern and cached in the fd's arena, because TPC kernels only
 // see tensors and the launcher has no scalar-parameter form. `state` is the
 // owning backend's dispatch state (gaudi_dispatch_state above).
 uint64_t gaudi_scalar_f32(ggml::gaudi::gaudi_dispatch_state & state, int fd, float v);
+
+// h272: arena diagnostics for the recreate driver. Registered by the backend
+// registry as proc addresses ("ggml_backend_gaudi_arena_stats",
+// "ggml_backend_gaudi_arena_chunks"); both read global arena state under
+// g_repack_mu. `gaudi_arena_stats` reports the number of fds holding an arena
+// and the total number of live chunks across them.
+void gaudi_arena_stats(int * fds, int * chunks);
+uint64_t gaudi_arena_chunks_for_fd(int fd);
+// test-only: allocate one 256-B table in fd's arena through a throwaway state,
+// so the recreate driver can exercise release_fd_arena without a model.
+uint64_t gaudi_arena_touch(int fd);
 }  // namespace ggml::gaudi

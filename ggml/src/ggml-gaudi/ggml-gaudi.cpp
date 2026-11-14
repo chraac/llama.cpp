@@ -568,7 +568,11 @@ struct ggml_backend_gaudi_context {
         backend(ggml_backend{ /* .guid      = */ ggml_backend_gaudi_guid(),
                               /* .interface = */ iface,
                               /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device),
-                              /* .context   = */ this }) {}
+                              /* .context   = */ this }) {
+        // h272: the fd is shared by every context on the device, so the arena
+        // may not be released while any of them is alive.
+        gaudi_context_acquire(ggml_gaudi_device_fd(device));
+    }
 
     static ggml_backend_gaudi_context * from_backend(ggml_backend_t backend) {
         return (ggml_backend_gaudi_context *) backend->context;
@@ -587,7 +591,34 @@ struct ggml_backend_gaudi_context {
         // which is how the k-independent fixed cost per run gets attributed
         // (h4-notes §25 consequence 3). dump() self-guards on the env var.
         ggml::gaudi::timing::get().dump("gaudi backend");
-        delete from_backend(backend);
+
+        // h272/D17: the context's dispatch caches hold VAs into the per-fd
+        // repack arena. Forget them before the arena they point into is freed
+        // (scalar_f32 and blk128 planes used to be file-scope / function-local
+        // and outlived the context; they now live on the dispatch state).
+        ggml_backend_gaudi_context * ctx = from_backend(backend);
+        const int                    fd  = ggml_gaudi_device_fd(ctx->device);
+
+        // h272: end_graph() is not a guaranteed drain, so drain explicitly
+        // before any arena VA is dropped.
+        if (ctx->launcher) {
+            ctx->launcher->synchronize();
+        }
+
+        ctx->dispatch.blk128_act.clear();
+        ctx->dispatch.scalar_f32.clear();
+        ctx->dispatch.mxfp4_lut.clear();
+        ctx->dispatch.iq4_xs_lut.clear();
+        ctx->dispatch.rope_dirs.clear();
+        ctx->dispatch.rope_tabs.clear();
+
+        // Drop this context's claim on the shared fd first; the arena is freed
+        // only when it was the last context and no weight repack still points
+        // into it.
+        gaudi_context_release(fd);
+        release_fd_arena(fd);
+
+        delete ctx;
     }
 
     static void set_tensor_async(ggml_backend_t       backend,
@@ -1821,6 +1852,13 @@ static int ggml_gaudi_device_fd(int32_t device) {
     return ggml_backend_gaudi_device_impl::from_dev(dev)->fd;
 }
 
+// h272: proc-address form of the device fd, for the recreate driver. The fd is
+// process-lifetime (owned by the device impl above), so it is stable across
+// context create/destroy cycles.
+static int gaudi_device_fd_proc(int32_t device) {
+    return ggml_gaudi_device_fd(device);
+}
+
 // backend reg
 //
 // One-time registry initialization runs in the constructor; the function-local
@@ -1872,6 +1910,22 @@ struct ggml_backend_gaudi_reg_context {
         // feature and core opts in. It follows the same switch as the claim.
         if (strcmp(name, "ggml_backend_gdn_block_supported") == 0) {
             return (void *) gaudi_gdn_block_enabled;
+        }
+
+        // h272: arena diagnostics for the recreate driver. These are
+        // function pointers obtained through the public registry surface, like
+        // the GDN probe above; the driver calls them after init / before free.
+        if (strcmp(name, "ggml_backend_gaudi_arena_stats") == 0) {
+            return (void *) ggml::gaudi::gaudi_arena_stats;
+        }
+        if (strcmp(name, "ggml_backend_gaudi_arena_chunks") == 0) {
+            return (void *) ggml::gaudi::gaudi_arena_chunks_for_fd;
+        }
+        if (strcmp(name, "ggml_backend_gaudi_arena_touch") == 0) {
+            return (void *) ggml::gaudi::gaudi_arena_touch;
+        }
+        if (strcmp(name, "ggml_backend_gaudi_device_fd") == 0) {
+            return (void *) gaudi_device_fd_proc;
         }
 
         // reserved for future use

@@ -94,6 +94,11 @@ struct repack_entry {
 struct repack_arena {
     std::vector<repack_alloc> chunks;
     uint64_t                  used = 0;  // bytes used in the last chunk
+    // h272: contexts currently bound to this fd. The fd is per-device and
+    // process-lifetime, so two backends on one device share one arena; the
+    // arena may only be freed when the last of them goes AND no weight repack
+    // entry survives, or one context's teardown unmaps another's live VAs.
+    int                       live_contexts = 0;
 };
 
 // Keyed by the tensor pointer, which is an identity hash — one probe instead of
@@ -134,9 +139,12 @@ std::map<int, repack_arena>                 g_arenas;  // keyed by fd
 // generated tokens (0 shape / cap / alloc failures, 0 call-site fallbacks).
 // The cap is a safety net against a pathological allocator: at the cap this
 // returns 0, the existing "natural plane + shipped body" fallback.
+//
+// h272/D17: the map itself lives on gaudi_dispatch_state (gaudi-ops.h), so its
+// keys and the arena VAs die with the owning context instead of accumulating
+// process-wide to the cap. The alias and cap stay here.
 using blk128_act_key = std::tuple<int, size_t, const ggml_tensor *>;
 constexpr size_t kBlk128ActPlaneMax = 4096;
-std::map<blk128_act_key, repack_alloc> g_blk128_act;
 std::mutex                                  g_repack_mu;
 
 // the driver's device-allocation granularity, or 0 when it does not round
@@ -566,8 +574,8 @@ bool q4_0_blk128_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, ui
 // old host path's drain was the cost this removes.
 // Returns the plane's device VA, or 0 (the caller then keeps the shipped
 // quantizer, the natural plane and the shipped body).
-uint64_t q4_0_blk128_plane_ensure(int fd, uint32_t k, uint32_t n_tok,
-                                  const ggml_tensor * act) {
+uint64_t q4_0_blk128_plane_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd, uint32_t k,
+                                  uint32_t n_tok, const ggml_tensor * act) {
     if (k == 0 || (k % 32) != 0 || n_tok != 1 || act == nullptr) {
         return 0;
     }
@@ -575,10 +583,10 @@ uint64_t q4_0_blk128_plane_ensure(int fd, uint32_t k, uint32_t n_tok,
     const size_t   bytes = (size_t) nb * 1024;
 
     std::lock_guard<std::mutex> lock(g_repack_mu);
-    const auto                  key = std::make_tuple(fd, bytes, act);
-    auto                        it  = g_blk128_act.find(key);
-    if (it == g_blk128_act.end()) {
-        if (g_blk128_act.size() >= kBlk128ActPlaneMax) {
+    const blk128_act_key        key = std::make_tuple(fd, bytes, act);
+    auto                        it  = state.blk128_act.find(key);
+    if (it == state.blk128_act.end()) {
+        if (state.blk128_act.size() >= kBlk128ActPlaneMax) {
             // pathological activation-identity churn: keep the arena bounded
             // and take the shipped fallback rather than growing it forever
             static bool warned = false;
@@ -596,9 +604,9 @@ uint64_t q4_0_blk128_plane_ensure(int fd, uint32_t k, uint32_t n_tok,
                           bytes);
             return 0;
         }
-        it = g_blk128_act.emplace(key, a).first;
+        it = state.blk128_act.emplace(key, a.va).first;
     }
-    return it->second.va;
+    return it->second;
 }
 
 // Q6_K (D1): the packed plane is Q8_0's (one byte per element, same row
@@ -949,13 +957,12 @@ bool mxfp4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t
 // E2M1 doubled (ggml kvalues_fp4), 16 entries; replicated 16x over 256 bytes so
 // v_i8_shuffle_b's byte direction (masked to 0..15) hits the right entry from
 // any lane. Uploaded once per fd (shared by every MXFP4 weight).
-uint64_t mxfp4_lut_ensure(int fd) {
-    static const int8_t            k_e2m1[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
-    static std::map<int, uint64_t> g_lut;
+uint64_t mxfp4_lut_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
+    static const int8_t k_e2m1[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
 
     std::lock_guard<std::mutex> lock(g_repack_mu);
 
-    if (auto it = g_lut.find(fd); it != g_lut.end()) {
+    if (auto it = state.mxfp4_lut.find(fd); it != state.mxfp4_lut.end()) {
         return it->second;
     }
     uint8_t lut[256];
@@ -970,7 +977,7 @@ uint64_t mxfp4_lut_ensure(int fd) {
         GGML_LOG_ERROR("ggml-gaudi: MXFP4 LUT upload failed\n");
         return 0;
     }
-    g_lut[fd] = a.va;
+    state.mxfp4_lut[fd] = a.va;
     return a.va;
 }
 
@@ -978,14 +985,13 @@ uint64_t mxfp4_lut_ensure(int fd) {
 // bytes for the same reason as E2M1: the i8 SHUFFLE is group-relative, so the
 // table has to repeat inside every 64-lane group window (h18). Uploaded once per
 // fd and shared by every IQ4_XS weight.
-uint64_t iq4_xs_lut_ensure(int fd) {
-    static const int8_t            k_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
-                                                    1,    13,   25,   38,  53,  69,  89,  113 };
-    static std::map<int, uint64_t> g_lut;
+uint64_t iq4_xs_lut_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
+    static const int8_t k_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
+                                        1,    13,   25,   38,  53,  69,  89,  113 };
 
     std::lock_guard<std::mutex> lock(g_repack_mu);
 
-    if (auto it = g_lut.find(fd); it != g_lut.end()) {
+    if (auto it = state.iq4_xs_lut.find(fd); it != state.iq4_xs_lut.end()) {
         return it->second;
     }
     uint8_t lut[256];
@@ -1000,7 +1006,7 @@ uint64_t iq4_xs_lut_ensure(int fd) {
         GGML_LOG_ERROR("ggml-gaudi: IQ4_XS LUT upload failed\n");
         return 0;
     }
-    g_lut[fd] = a.va;
+    state.iq4_xs_lut[fd] = a.va;
     return a.va;
 }
 
@@ -1063,12 +1069,10 @@ bool rope_factors_read(int fd, const ggml_tensor * f, int n_dims, std::vector<fl
 // destination lane's own 16-lane group (measured with sim-shuf_probe). Bits 3,
 // 4 and 6 are ignored; 0x80 enables the shuffle. Constant for every rope op, so
 // it is uploaded once per fd like the MXFP4 LUT.
-uint64_t rope_dir_ensure(int fd) {
-    static std::map<int, uint64_t> g_dirs;
-
+uint64_t rope_dir_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
     std::lock_guard<std::mutex> lock(g_repack_mu);
 
-    if (auto it = g_dirs.find(fd); it != g_dirs.end()) {
+    if (auto it = state.rope_dirs.find(fd); it != state.rope_dirs.end()) {
         return it->second;
     }
     uint8_t dir[256];
@@ -1084,7 +1088,7 @@ uint64_t rope_dir_ensure(int fd) {
         GGML_LOG_ERROR("ggml-gaudi: rope direction upload failed\n");
         return 0;
     }
-    g_dirs[fd] = a.va;
+    state.rope_dirs[fd] = a.va;
     return a.va;
 }
 
@@ -1101,9 +1105,8 @@ uint64_t rope_dir_ensure(int fd) {
 // factors[p], so nothing transcendental has to run on the device. Built in
 // double here; the CPU oracle's own float iterative multiply differs by ~1e-5
 // rad at ctx-length angles, far below the 5e-4 NMSE gate.
-uint64_t rope_table_ensure(int fd, int n_dims, float freq_base, float freq_scale, const float * factors) {
-    static std::map<std::pair<int, uint64_t>, uint64_t> g_tabs;
-
+uint64_t rope_table_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd, int n_dims, float freq_base,
+                           float freq_scale, const float * factors) {
     std::vector<float> tab((size_t) 2 * n_dims, 0.0f);
     for (int p = 0; p < n_dims / 2; p++) {
         const double ff  = factors != nullptr ? (double) factors[p] : 1.0;
@@ -1127,7 +1130,7 @@ uint64_t rope_table_ensure(int fd, int n_dims, float freq_base, float freq_scale
     std::lock_guard<std::mutex> lock(g_repack_mu);
 
     const auto key = std::make_pair(fd, h);
-    if (auto it = g_tabs.find(key); it != g_tabs.end()) {
+    if (auto it = state.rope_tabs.find(key); it != state.rope_tabs.end()) {
         return it->second;
     }
     repack_alloc a = repack_alloc_device(fd, tab.size() * sizeof(float));
@@ -1138,7 +1141,7 @@ uint64_t rope_table_ensure(int fd, int n_dims, float freq_base, float freq_scale
         GGML_LOG_ERROR("ggml-gaudi: rope table upload failed\n");
         return 0;
     }
-    g_tabs[key] = a.va;
+    state.rope_tabs[key] = a.va;
     return a.va;
 }
 
@@ -1172,9 +1175,9 @@ bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w
 // h266/h269/h270/h271: the packed activation plane the blk128 body reads. The
 // PACK=1 quantizer writes it; this only hands out the per-activation arena.
 // 0 = fall back to the natural plane and the shipped body.
-uint64_t gaudi_q4_0_blk128_plane(int fd, uint32_t k, uint32_t n_tok,
-                                 const struct ggml_tensor * act) {
-    return q4_0_blk128_plane_ensure(fd, k, n_tok, act);
+uint64_t gaudi_q4_0_blk128_plane(ggml::gaudi::gaudi_dispatch_state & state, int fd, uint32_t k,
+                                 uint32_t n_tok, const struct ggml_tensor * act) {
+    return q4_0_blk128_plane_ensure(state, fd, k, n_tok, act);
 }
 
 bool gaudi_mxfp4_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
@@ -1204,16 +1207,50 @@ bool gaudi_iq4_xs_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, u
     return iq4_xs_repack_ensure(fd, w, w_q, w_d);
 }
 
-uint64_t gaudi_iq4_xs_lut(int fd) {
-    return iq4_xs_lut_ensure(fd);
+uint64_t gaudi_iq4_xs_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
+    return iq4_xs_lut_ensure(state, fd);
 }
 
-uint64_t gaudi_mxfp4_lut(int fd) {
-    return mxfp4_lut_ensure(fd);
+uint64_t gaudi_mxfp4_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
+    return mxfp4_lut_ensure(state, fd);
 }
 
 uint64_t gaudi_scalar_f32(ggml::gaudi::gaudi_dispatch_state & state, int fd, float v) {
     return scalar_f32_ensure(fd, v, state);
+}
+
+// h272: arena diagnostics for the recreate driver (exposed as backend proc
+// addresses). Both read the global arena under g_repack_mu.
+void gaudi_arena_stats(int * fds, int * chunks) {
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+    int nf = 0;
+    int nc = 0;
+    for (const auto & kv : g_arenas) {
+        if (!kv.second.chunks.empty()) {
+            ++nf;
+            nc += (int) kv.second.chunks.size();
+        }
+    }
+    if (fds != nullptr) {
+        *fds = nf;
+    }
+    if (chunks != nullptr) {
+        *chunks = nc;
+    }
+}
+
+uint64_t gaudi_arena_chunks_for_fd(int fd) {
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+    const auto it = g_arenas.find(fd);
+    return it == g_arenas.end() ? 0 : (uint64_t) it->second.chunks.size();
+}
+
+// h272: test-only arena touch for the recreate driver. Allocates one 256-byte
+// table in fd's arena through a throwaway dispatch state, so the driver can
+// exercise release_fd_arena without loading a model. No op path calls this.
+uint64_t gaudi_arena_touch(int fd) {
+    gaudi_dispatch_state tmp;
+    return mxfp4_lut_ensure(tmp, fd);
 }
 }  // namespace ggml::gaudi
 
@@ -1253,6 +1290,88 @@ void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi) {
     }
 }
 
+// h272: bind/unbind a backend context to the per-fd arena. The fd is
+// process-lifetime and shared by every context on the device, so the arena
+// cannot be freed while any other context still holds VAs into it.
+void gaudi_context_acquire(int fd) {
+    if (fd < 0) {
+        return;  // no usable device; nothing can be allocated from its arena
+    }
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+    g_arenas[fd].live_contexts++;
+}
+
+void gaudi_context_release(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+    const auto it = g_arenas.find(fd);
+    if (it != g_arenas.end() && it->second.live_contexts > 0) {
+        --it->second.live_contexts;
+    }
+}
+
+// h272/D17: release the per-fd repack arena at backend-context teardown. Two
+// preconditions, both counted, not documented promises: (1) no other context
+// is still bound to the fd — its dispatch-state VAs are live but invisible to
+// the weight maps — and (2) no live g_repack / g_repack_blk128 entry for the fd
+// survives, since a weight's planes are arena sub-allocations. A nonzero
+// live_contexts is normal (two backends on one device) and silent; a surviving
+// weight entry is an anomaly and logged once. The per-context caches that also
+// hold arena VAs (scalar_f32, blk128_act and the four table caches) live on
+// gaudi_dispatch_state and die with the context, so they need no clearing here.
+//
+// The gaudi_session_for_fd map is deliberately process-lifetime: the device impl
+// opens the fd once and never closes it (ggml-gaudi.cpp), so the number is not
+// recycled within a process, and the session caches only the copy CB / scheduler
+// state — never an arena VA. Erasing it here would race another context on the
+// same device for no benefit.
+bool release_fd_arena(int fd) {
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    const auto it = g_arenas.find(fd);
+    if (it == g_arenas.end()) {
+        return true;  // nothing was allocated for this fd
+    }
+    if (it->second.live_contexts != 0) {
+        return false;  // another context on this device still owns the arena
+    }
+
+    size_t live = 0;
+    for (const auto & kv : g_repack) {
+        if (kv.second.fd == fd) {
+            ++live;
+        }
+    }
+    for (const auto & kv : g_repack_blk128) {
+        if (kv.second.fd == fd) {
+            ++live;
+        }
+    }
+    if (live != 0) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            GGML_LOG_WARN("ggml-gaudi: arena release for fd %d skipped: %zu weight repack "
+                          "entries still point into it\n",
+                          fd, live);
+        }
+        return false;
+    }
+
+    for (const repack_alloc & c : it->second.chunks) {
+        if (c.va != 0) {
+            hlthunk_memory_unmap(fd, c.va);
+        }
+        if (c.handle != 0) {
+            hlthunk_device_memory_free(fd, c.handle);
+        }
+    }
+    g_arenas.erase(it);
+    return true;
+}
+
 #else
 // non-GNU toolchains never reach the hlthunk launcher, so nothing to drop
 void gaudi_gemv_repack_forget(const struct ggml_tensor * t) {
@@ -1261,6 +1380,19 @@ void gaudi_gemv_repack_forget(const struct ggml_tensor * t) {
 void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi) {
     GGML_UNUSED(lo);
     GGML_UNUSED(hi);
+}
+
+bool release_fd_arena(int fd) {
+    GGML_UNUSED(fd);
+    return false;  // nothing was ever allocated without the launcher stack
+}
+
+void gaudi_context_acquire(int fd) {
+    GGML_UNUSED(fd);
+}
+
+void gaudi_context_release(int fd) {
+    GGML_UNUSED(fd);
 }
 
 namespace ggml::gaudi {
@@ -1293,12 +1425,44 @@ bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w
     return false;
 }
 
-uint64_t gaudi_q4_0_blk128_plane(int fd, uint32_t k, uint32_t n_tok,
-                                 const struct ggml_tensor * act) {
+uint64_t gaudi_q4_0_blk128_plane(ggml::gaudi::gaudi_dispatch_state & state, int fd, uint32_t k,
+                                 uint32_t n_tok, const struct ggml_tensor * act) {
+    GGML_UNUSED(state);
     GGML_UNUSED(fd);
     GGML_UNUSED(k);
     GGML_UNUSED(n_tok);
     GGML_UNUSED(act);
+    return 0;
+}
+
+uint64_t gaudi_iq4_xs_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
+    GGML_UNUSED(state);
+    GGML_UNUSED(fd);
+    return 0;
+}
+
+uint64_t gaudi_mxfp4_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
+    GGML_UNUSED(state);
+    GGML_UNUSED(fd);
+    return 0;
+}
+
+void gaudi_arena_stats(int * fds, int * chunks) {
+    if (fds != nullptr) {
+        *fds = 0;
+    }
+    if (chunks != nullptr) {
+        *chunks = 0;
+    }
+}
+
+uint64_t gaudi_arena_chunks_for_fd(int fd) {
+    GGML_UNUSED(fd);
+    return 0;
+}
+
+uint64_t gaudi_arena_touch(int fd) {
+    GGML_UNUSED(fd);
     return 0;
 }
 }  // namespace ggml::gaudi
@@ -3396,10 +3560,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 if (!rope_factors_read(fd, f, n_dims, factors)) {
                     return false;
                 }
-                const uint64_t tab_va = rope_table_ensure(fd, n_dims, freq_base, freq_scale,
+                const uint64_t tab_va = rope_table_ensure(state, fd, n_dims, freq_base, freq_scale,
                                                           f != nullptr ? factors.data() : nullptr);
                 const uint64_t af_va  = ggml::gaudi::gaudi_scalar_f32(state, fd, attn_factor);
-                const uint64_t dir_va = rope_dir_ensure(fd);
+                const uint64_t dir_va = rope_dir_ensure(state, fd);
                 if (tab_va == 0 || af_va == 0 || dir_va == 0) {
                     return false;
                 }
@@ -3911,8 +4075,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     }
                     // K19/K38: the 16-entry decode table, replicated over 256 B
                     // and uploaded once per fd
-                    const uint64_t lut = mx   ? ggml::gaudi::gaudi_mxfp4_lut(l.device_fd())
-                                         : iqx ? ggml::gaudi::gaudi_iq4_xs_lut(l.device_fd())
+                    const uint64_t lut = mx   ? ggml::gaudi::gaudi_mxfp4_lut(state, l.device_fd())
+                                         : iqx ? ggml::gaudi::gaudi_iq4_xs_lut(state, l.device_fd())
                                                : 0;
                     if ((mx || iqx) && lut == 0) {
                         return false;
@@ -4020,7 +4184,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     uint64_t x_q_blk = 0;
                     if (q4_blk128) {
                         x_q_blk = d6_hit ? quant_cache_state.x_q_blk
-                                         : ggml::gaudi::gaudi_q4_0_blk128_plane(l.device_fd(), k,
+                                         : ggml::gaudi::gaudi_q4_0_blk128_plane(state,
+                                                                                l.device_fd(), k,
                                                                                 n_tok, x);
                     }
                     if (!d6_hit) {
