@@ -4146,6 +4146,14 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // (`q4kern`, not `q4k`: the latter is the Q4_K type flag.)
                     const char * q4kern = q4 ? seams.q4 : nullptr;
                     const bool   q4kern_on = q4kern != nullptr && q4kern[0] != '\0';
+                    // h266: the blk128 body is shape-gated (n_tok == 1) and its
+                    // plane is 512-row. A seam naming it must NOT force it at
+                    // prefill: the natural plane and a 256-row index space would
+                    // be launched with the blk body (OOB). It is a gate
+                    // selector, not a kernel-name force.
+                    const bool q4kern_blk =
+                        q4kern_on && strcmp(q4kern, "ggml_gemv_q4_0_blk128shuf") == 0;
+                    const bool q4kern_force = q4kern_on && !q4kern_blk;
                     // Prefill (>= 4 columns) uses the token-tiled Q4_0 kernel:
                     // one weight load/unpack feeds 4 columns, worth 1.30x at n=8
                     // and 1.20x at n=512 (h4-notes §25.2). Its last tile clamps
@@ -4166,9 +4174,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // zw4/tok4/csplit controls. This is ONE predicate consumed
                     // by both the kernel name and the index space: splitting
                     // either one alone is h138's silent-mismatch trap.
-                    // `!q4kern_on`: the decode seam's named body keeps its
-                    // unsplit index space.
-                    const bool q4t_split = q4 && q4_tok && !q4kern_on &&
+                    // `!q4kern_force`: the decode seam's named body keeps its
+                    // unsplit index space. (The blk128 seam name is a gate
+                    // selector, not a force, so it does not disable the split.)
+                    const bool q4t_split = q4 && q4_tok && !q4kern_force &&
                         (q4t_on ? strcmp(q4t, "ggml_gemv_q4_0_lanes_tok_zw4_csplit") == 0
                                 : nrb == 1);
                     // MXFP4 has the same loop nest, same tiling, same guard
@@ -4281,7 +4290,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                                              : "ggml_gemv_mxfp4_lanes"))
                                          : (q4 ? (q4_blk128
                                                           ? "ggml_gemv_q4_0_blk128shuf"
-                                                          : (q4kern_on
+                                                          : (q4kern_force
                                                                  ? q4kern
                                                                  : (q4_tok
                                                                         ? (q4t_on
