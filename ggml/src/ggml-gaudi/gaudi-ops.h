@@ -185,6 +185,21 @@ void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
 void q4_0_blk128_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                              uint16_t * dst_d);
 
+// h275: the seam half of the decode blk128 predicate — real device, not a
+// D4-held ffn half, and GGML_GAUDI_Q4_KERNEL naming gemv_q4_0_blk128shuf. The
+// lazy dispatch adds its `n_tok == 1` term (q4_blk128_selected in
+// gaudi-ops.cpp); graph entry uses this form because it has no token count.
+bool q4_blk128_eligible(const struct ggml_tensor * dst, bool real_device);
+
+// h275: build the blk128 weight planes at graph entry for every Q4_0 MUL_MAT
+// with src[1]->ne[1] > 1 (llama-cli's warmup / prompt-eval graphs), so the
+// one-time repack is not charged to the first decode token. Called on EVERY
+// graph_compute — a once-per-process latch would miss the weights later splits
+// carry — and the repack cache makes repeated walks free. The lazy path still
+// decides dispatch; under the mock/stub real_device() is false and no plane is
+// built.
+void gaudi_q4_0_blk128_prewarm(launcher & l, const struct ggml_cgraph * cgraph);
+
 // create-or-get the Q6_K pair the int8 GEMV reads (D1). Same cache and row
 // interleave as Q8_0; the packed plane is one byte per element holding the raw
 // 6-bit code (the -32 zero point rides in the kernel's MAC) and the scale plane

@@ -667,6 +667,12 @@ struct ggml_backend_gaudi_context {
         // objects between tokens), so the cross-op quantized-activation cache
         // is dropped here and nowhere else.
         gaudi_quant_cache_reset();
+        // h275: build the blk128 weight planes at graph entry rather than on the
+        // first decode MUL_MAT, which charged the one-time repack to llama-cli's
+        // Generation window. Every graph is walked: the warmup split carries only
+        // 3 of the 112 Q4_0 weights. The repack cache makes repeats free, and
+        // the walker is a no-op unless the opt-in seam and a real device arm it.
+        ggml::gaudi::gaudi_q4_0_blk128_prewarm(*ctx->launcher, cgraph);
         long                         launched = 0;
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: %d node(s)\n", cgraph->n_nodes);

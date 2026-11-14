@@ -1172,6 +1172,49 @@ bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w
     return q4_0_blk128_repack_ensure(fd, w, w_q, w_d, n_pad);
 }
 
+// h275: build the block-128 weight planes at graph entry instead of lazily on
+// the first n_tok == 1 decode MUL_MAT. The lazy build charges its one-time
+// d2h+h2d repack to llama-cli's Generation window (~171 ms at the 1B, ~2.8 s
+// at the 27B). This walker is called on EVERY graph_compute, never once per
+// process: llama-cli's first split carries only 3 of the 112 Q4_0 weights and
+// the rest arrive in the later splits. The repack itself is cached by tensor,
+// so repeated walks (and the later lazy dispatch) cost a map lookup.
+//
+// It mirrors the dispatch's own guards and builds no dispatch state: the lazy
+// path still decides whether the blk128 body launches. `dst` is the MUL_MAT
+// node because the D4-half gate reads the output tensor's name.
+void gaudi_q4_0_blk128_prewarm(ggml::gaudi::launcher & l, const struct ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr ||
+            node->src[1] == nullptr || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        const ggml_tensor * w = node->src[0];
+        const ggml_tensor * x = node->src[1];
+        // the plane is decode-only; >= 2 columns is the prompt-eval/warmup ball
+        if (w->type != GGML_TYPE_Q4_0 || x->type != GGML_TYPE_F32 || x->ne[1] <= 1) {
+            continue;
+        }
+        if (!q4_blk128_eligible(node, l.real_device())) {
+            continue;
+        }
+        // the dispatch's numeric guards (the MUL_MAT branch below)
+        const uint32_t k     = (uint32_t) w->ne[0];
+        const uint32_t n     = (uint32_t) w->ne[1];
+        const uint32_t n_pad = (n + 255) / 256 * 256;
+        if (k == 0 || (k % 32) != 0 || (uint64_t) n_pad * k > 0x7FFFFFFFu || l.device_fd() < 0) {
+            continue;
+        }
+        uint64_t w_q   = 0;
+        uint64_t w_d   = 0;
+        uint32_t w_pad = 0;
+        // the lazy path still decides dispatch: a failed prewarm just leaves it
+        // to repack (and log) there
+        (void) gaudi_q4_0_blk128_repack(l.device_fd(), w, w_q, w_d, w_pad);
+    }
+}
+
 // h266/h269/h270/h271: the packed activation plane the blk128 body reads. The
 // PACK=1 quantizer writes it; this only hands out the per-activation arena.
 // 0 = fall back to the natural plane and the shipped body.
@@ -1423,6 +1466,13 @@ bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w
     w_q = w_d = 0;
     n_pad      = 0;
     return false;
+}
+
+// h275: the graph-entry walk is a no-op without the launcher stack (the stub
+// q4_blk128 repack above cannot allocate a plane anyway).
+void gaudi_q4_0_blk128_prewarm(ggml::gaudi::launcher & l, const struct ggml_cgraph * cgraph) {
+    GGML_UNUSED(l);
+    GGML_UNUSED(cgraph);
 }
 
 uint64_t gaudi_q4_0_blk128_plane(ggml::gaudi::gaudi_dispatch_state & state, int fd, uint32_t k,
@@ -1913,8 +1963,24 @@ bool vk_pairs(const ggml_tensor * dst) {
 // OPT-IN until the card gate: the shipped default stays gemv_q4_0_zp and the
 // blk128 body is selected only by naming it here. The flip to default is its
 // own commit after the same-binary A/B and determinism pass.
+//
+// h275: the token-count term is split off so graph entry can ask the same
+// question without a token count (`q4_blk128_eligible`, below); this wrapper
+// keeps the lazy dispatch bit-identical.
 bool q4_blk128_selected(uint32_t n_tok, const ggml_tensor * dst, bool real_device) {
-    if (n_tok != 1 || !real_device) {
+    return n_tok == 1 && ggml::gaudi::q4_blk128_eligible(dst, real_device);
+}
+
+}  // namespace
+
+namespace ggml::gaudi {
+
+// h275: the seam half of q4_blk128_selected — everything except `n_tok == 1`.
+// The body is decode-only, but the *weight plane* it reads is the same for
+// every token count, so the graph-entry prewarm can build it for a prefill node
+// without changing what that dispatch launches.
+bool q4_blk128_eligible(const ggml_tensor * dst, bool real_device) {
+    if (!real_device) {
         return false;
     }
     // the D4 pair launches its own natural-plane kernel over the held ffn
@@ -1928,7 +1994,7 @@ bool q4_blk128_selected(uint32_t n_tok, const ggml_tensor * dst, bool real_devic
     return seam != nullptr && strcmp(seam, "ggml_gemv_q4_0_blk128shuf") == 0;
 }
 
-}  // namespace
+}  // namespace ggml::gaudi
 
 bool gaudi_vk_flush(ggml::gaudi::launcher & l) {
     if (!vk_state.armed) {
