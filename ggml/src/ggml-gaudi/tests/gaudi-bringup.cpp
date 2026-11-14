@@ -9165,13 +9165,16 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
         (row_map != nullptr && strcmp(row_map, "acc16") == 0);
     if (blk128) {
         // 4 CONSECUTIVE k per chunk: per (512-row item, 32-k block) 8192 B =
-        // [bi][cc][256 B]; position 2rr = row (128*bi+rr) byte 2cc, position
-        // 2rr+1 = byte 2cc+1 (k 4cc..4cc+3). The permutation lives entirely in
-        // this plane: d and the output stay in natural row order, and the body's
-        // fold (lane rr + lane 128+rr) sums all four k of row r.
+        // [bi][cc][256 B]; position 2*perm(rr) = row (128*bi+rr) byte 2cc,
+        // position 2*perm(rr)+1 = byte 2cc+1 (k 4cc..4cc+3), with the epilogue
+        // row order perm(rr) = 2*(rr&63) + (rr>>6) that the DEFAULT convert
+        // swizzle implies -- identical to q4_0_blk128_repack_host. d and the
+        // output stay in natural row order, and the body's fold (lane rr + lane
+        // 128+rr) sums all four k of row r.
         for (uint32_t r = 0; r < n; r++) {
             const uint32_t item = r / 512, loc = r % 512;
             const uint32_t bi = loc / 128, rr = loc % 128;
+            const uint32_t perm = 2 * (rr & 63) + (rr >> 6);
             for (uint32_t b = 0; b < nb; b++) {
                 const uint32_t k0 = b * 32;
                 const size_t   base = (size_t) item * (nb * 8192) + (size_t) b * 8192 + (size_t) bi * 2048;
@@ -9181,7 +9184,7 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
                     const uint8_t  c1 = (uint8_t) ((r * 3 + (e + 1) * 5) & cw);
                     const uint8_t  c2 = (uint8_t) ((r * 3 + (e + 2) * 5) & cw);
                     const uint8_t  c3 = (uint8_t) ((r * 3 + (e + 3) * 5) & cw);
-                    const size_t   off = base + (size_t) cc * 256 + 2 * rr;
+                    const size_t   off = base + (size_t) cc * 256 + 2 * perm;
                     wq[off]     = (uint8_t) (c0 | (c1 << 4));
                     wq[off + 1] = (uint8_t) (c2 | (c3 << 4));
                 }

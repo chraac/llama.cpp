@@ -102,10 +102,14 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 BLK128_CHUNK(0, ia0)  BLK128_CHUNK(1, ia1)
 #undef BLK128_CHUNK
 
-                // fold each row's two halves into natural row order, then the
-                // zero-point correction (-8) as an integer sum over the block.
-                const float128 f0 = convert_short128_to_float128((short128) (ia0.v1 + ia0.v2), SW_LINEAR);
-                const float128 f1 = convert_short128_to_float128((short128) (ia1.v1 + ia1.v2), SW_LINEAR);
+                // fold each row's two halves, then the zero-point correction
+                // (-8) as an integer sum over the block. DEFAULT swizzled
+                // convert: the plane carries perm(r) = 2*(r&63) + (r>>6), the
+                // epilogue row order this option implies (see
+                // q4_0_blk128_repack_host). SW_LINEAR here would need 8
+                // unpack.i16 + 8 mov_dg and the natural plane.
+                const float128 f0 = convert_short128_to_float128((short128) (ia0.v1 + ia0.v2), 0);
+                const float128 f1 = convert_short128_to_float128((short128) (ia1.v1 + ia1.v2), 0);
 
                 acc_lo = v_f32_mac_x2_b(v_f32_mul_x2_b(f0, wl.v1, wl.v2), xs, xs, acc_lo);
                 acc_hi = v_f32_mac_x2_b(v_f32_mul_x2_b(f1, wh.v1, wh.v2), xs, xs, acc_hi);

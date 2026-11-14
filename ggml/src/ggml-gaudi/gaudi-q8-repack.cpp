@@ -122,8 +122,20 @@ void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
 // row r. So byte 2cc = code(4cc) | code(4cc+1) << 4 and
 // byte 2cc+1 = code(4cc+2) | code(4cc+3) << 4, where code(e) is ggml's raw
 // q4_0 code (dequant = (code - 8) * d; the -8 is the kernel's zp immediate).
-// Flat q index: item*(nb*8192) + b*8192 + bi*2048 + cc*256 + 2r (+1).
+// Flat q index: item*(nb*8192) + b*8192 + bi*2048 + cc*256 + 2*perm(r) (+1).
 // n_pad must be a 512-row multiple (RB=4); rows [n, n_pad) stay zero.
+//
+// perm(r) = 2*(r&63) + (r>>6) is the EPILOGUE's row order. The body folds
+// ia.v1 + ia.v2 into one int16 per row and converts with the DEFAULT (swizzled)
+// convert_short128_to_float128 option, which de-interleaves: fold lane 2j ->
+// f.v1[j], fold lane 2j+1 -> f.v2[j]. The stores take f.v1 to the low 64 rows of
+// a 128-row block and f.v2 to the high 64, so the plane must put row r at fold
+// lane perm(r) -- i.e. at position 2*perm(r). Writing 2r instead is the h223
+// card failure, fitted exactly by h235 (q4_blk128_stagefit.py, epi=perm4, both
+// captured runs). h238 fixed the same defect from the body side (SW_LINEAR),
+// which costs 8 unpack.i16 + 8 mov_dg per 32-k block; the plane carries it here
+// for zero bytes. perm() is a bijection on each 128-row block, so the 2048-B bi
+// region and the rows [n, n_pad) zero-fill are unaffected.
 void q4_0_blk128_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                              uint16_t * dst_d) {
     const uint32_t  nb = k / 32;
@@ -134,6 +146,7 @@ void q4_0_blk128_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t 
         const uint32_t loc  = row % 512;
         const uint32_t bi   = loc / 128;  // row block within the item
         const uint32_t r    = loc % 128;  // row within the block
+        const uint32_t perm = 2 * (r & 63) + (r >> 6);  // epilogue row order
         const uint8_t * blk_src = s + (size_t) row * nb * 18;
         for (uint32_t b = 0; b < nb; ++b) {
             const uint8_t * blk_data = blk_src + (size_t) b * 18;
@@ -149,7 +162,7 @@ void q4_0_blk128_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t 
                 const uint8_t c1 = (uint8_t) ((q[1] >> sh) & 0x0F);  // element 4cc+1
                 const uint8_t c2 = (uint8_t) ((q[2] >> sh) & 0x0F);  // element 4cc+2
                 const uint8_t c3 = (uint8_t) ((q[3] >> sh) & 0x0F);  // element 4cc+3
-                const size_t  off = base + (size_t) cc * 256 + 2 * r;
+                const size_t  off = base + (size_t) cc * 256 + 2 * perm;
                 dst_q[off]     = (uint8_t) (c0 | (c1 << 4));
                 dst_q[off + 1] = (uint8_t) (c2 | (c3 << 4));
             }

@@ -171,19 +171,18 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 const int5    xb_ = {b, c, 0, 0, 0};
                 const float64 xs = v_f32_ld_g(gen_addr(xb_, x_d));
 
-                // h238: SW_LINEAR, not the default swizzle. The default
-                // convert de-interleaves (fold lane 2j -> f.v1[j], 2j+1 ->
-                // f.v2[j]); with the natural epilogue/store that is exactly
-                // the card's perm4 row order (row j <- fold lane 2j, row
-                // 64+j <- 2j+1; h235 fit, both captured runs). SW_LINEAR
-                // keeps fold lane r -> f lane r, so row r <- fold lane r.
-                // The compiler realizes it with unpack.i16 element_stride=2
-                // + mov_dg (the even/odd de-interleave), outside the counted
-                // c0 loop: loop stays 51 cw, 39 VRF, 0 VLM.
-                const float128 f0 = convert_short128_to_float128((short128) (ia0.v1 + ia0.v2), SW_LINEAR);
-                const float128 f1 = convert_short128_to_float128((short128) (ia1.v1 + ia1.v2), SW_LINEAR);
-                const float128 f2 = convert_short128_to_float128((short128) (ia2.v1 + ia2.v2), SW_LINEAR);
-                const float128 f3 = convert_short128_to_float128((short128) (ia3.v1 + ia3.v2), SW_LINEAR);
+                // The DEFAULT (swizzled) convert, not SW_LINEAR. It
+                // de-interleaves -- fold lane 2j -> f.v1[j], 2j+1 -> f.v2[j] --
+                // and the natural stores take f.v1 to rows row0+64n.. and f.v2
+                // to rows row0+64n+64.., so the plane carries the row order
+                // perm(r) = 2*(r&63) + (r>>6) instead (h235 fit;
+                // q4_0_blk128_repack_host). h238 asked for SW_LINEAR here and
+                // paid 8 unpack.i16 + 8 mov_dg per 32-k block for it; with the
+                // plane permuted the epilogue is four plain converts.
+                const float128 f0 = convert_short128_to_float128((short128) (ia0.v1 + ia0.v2), 0);
+                const float128 f1 = convert_short128_to_float128((short128) (ia1.v1 + ia1.v2), 0);
+                const float128 f2 = convert_short128_to_float128((short128) (ia2.v1 + ia2.v2), 0);
+                const float128 f3 = convert_short128_to_float128((short128) (ia3.v1 + ia3.v2), 0);
 
                 // one row scale f16 load per block, consumed immediately
 #define BLK128_EPI(F, ROWOFF, ACC)                                                    \
