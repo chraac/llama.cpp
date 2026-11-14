@@ -99,7 +99,19 @@ struct repack_arena {
 // a log(n) pointer chase on every dispatch. Ordering is never used (find /
 // insert / erase only; the drop-range sweep is order-independent).
 std::unordered_map<const ggml_tensor *, repack_entry> g_repack;
+// h266: the Q4_0 block-128 plane is a SECOND plane for the SAME weight tensor.
+// The natural plane serves the >= 4-column prefill tile and the D4 gate/up
+// pair; the decode MUL_MAT reads this one. Two pointer-keyed maps (rather than
+// one map with a format-keyed key) leave the natural path's lifetime and drop
+// sites provably unchanged: every stale check, per-tensor forget and range
+// sweep is applied to both below.
+std::unordered_map<const ggml_tensor *, repack_entry> g_repack_blk128;
 std::map<int, repack_arena>                 g_arenas;  // keyed by fd
+// h266: persistent device buffers for the packed activation plane, keyed by
+// (fd, byte size). The plane is 32x the int8 codes (one 256-B vector per 8 k,
+// each byte replicated 32x), so a decode shape asks for 32*k bytes. They ride
+// the repack arena; the arena owns the lifetime (until the fd closes).
+std::map<std::pair<int, size_t>, repack_alloc> g_blk128_act;
 std::mutex                                  g_repack_mu;
 
 // the driver's device-allocation granularity, or 0 when it does not round
@@ -441,6 +453,127 @@ bool q4_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & 
     w_q = aq.va;
     w_d = ad.va;
     return true;
+}
+
+// h266: the Q4_0 block-128 weight plane for the 51-cw decode body
+// (gemv_q4_0_blk128shuf): 512-row items, 4 CONSECUTIVE k per chunk. Same byte
+// volume as q4_repack_ensure (wq = n_pad*(k/2), wd = n_pad*nb*2), a different
+// permutation; n_pad must be a 512-row multiple and is returned so the caller
+// puts it in the descriptors and the index space. It lives in its OWN map so
+// the natural plane (the reader the prefill tile and the D4 pair share) keeps
+// its lifetime and drop sites untouched.
+bool q4_0_blk128_repack_ensure(int fd, const ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
+                               uint32_t & n_pad) {
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+
+    const uint32_t n = (uint32_t) w->ne[1];
+    n_pad            = (n + 511) / 512 * 512;
+    if (auto it = g_repack_blk128.find(w);
+        it != g_repack_blk128.end() && it->second.src == (uint64_t) w->data) {
+        w_q = it->second.allocs[0].va;
+        w_d = it->second.allocs[1].va;
+        return true;
+    }
+    // stale copy of a rewritten tensor, if any (the natural map's twin)
+    if (auto it = g_repack_blk128.find(w); it != g_repack_blk128.end()) {
+        repack_release(it->second.fd >= 0 ? it->second.fd : fd, it->second);
+        g_repack_blk128.erase(it);
+    }
+
+    const uint32_t k  = (uint32_t) w->ne[0];
+    const uint32_t nb = k / 32;
+    if (k == 0 || n == 0 || nb == 0 || (k % 32) != 0) {
+        return false;
+    }
+    const size_t src_bytes = (size_t) n * nb * 18;
+    if (ggml_nbytes(w) != src_bytes) {
+        GGML_LOG_ERROR("ggml-gaudi: Q4_0 blk128 repack: unexpected tensor size (%zu vs %zu)\n",
+                       ggml_nbytes(w), src_bytes);
+        return false;
+    }
+
+    ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
+
+    std::vector<uint8_t> host(src_bytes);
+    if (!s.copy_d2h(host.data(), (uint64_t) w->data, src_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: Q4_0 blk128 repack: reading the weight back failed\n");
+        return false;
+    }
+
+    const size_t          wq_bytes = (size_t) n_pad * (k / 2);
+    const size_t          wd_bytes = (size_t) n_pad * nb * 2;
+    std::vector<uint8_t>  dst_q(wq_bytes, 0);
+    std::vector<uint16_t> dst_d((size_t) n_pad * nb, 0);
+    ggml::gaudi::q4_0_blk128_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
+    std::vector<uint8_t>().swap(host);
+
+    repack_alloc aq = repack_alloc_device(fd, wq_bytes);
+    repack_alloc ad = repack_alloc_device(fd, wd_bytes);
+    if (aq.va == 0 || ad.va == 0) {
+        GGML_LOG_WARN("ggml-gaudi: Q4_0 blk128 repack: %.1f MiB allocation failed — blk128 "
+                      "weights unavailable\n", (wq_bytes + wd_bytes) / 1024.0 / 1024.0);
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    if (!s.copy_h2d(aq.va, dst_q.data(), wq_bytes) || !s.copy_h2d(ad.va, dst_d.data(), wd_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: Q4_0 blk128 repack: upload failed\n");
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    g_repack_blk128[w] = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
+    GGML_LOG_INFO("ggml-gaudi: Q4_0 blk128 weight %u x %u repacked (%.1f + %.1f MiB, pad %u)\n", k, n,
+                  wq_bytes / 1024.0 / 1024.0, wd_bytes / 1024.0 / 1024.0, n_pad);
+    w_q = aq.va;
+    w_d = ad.va;
+    return true;
+}
+
+// h266: host producer for the packed activation plane the blk128 body reads.
+// The quantizer writes the natural int8 codes on the device; the plane is a
+// per-32-k-block permutation plus a 32x replication (byte l of vector j holds
+// code[8j + (l & 7)]), which no device producer exists for. Read the codes back
+// (k bytes), expand, upload (32*k bytes). The caller must synchronize first:
+// the quantizer may still be queued in the batch carrier. The body has no
+// per-column stride, so this covers the single-column decode shape only.
+// Returns the plane's device VA, or 0 on any failure (the caller falls back to
+// the natural plane and the shipped body).
+uint64_t q4_0_blk128_act_ensure(int fd, uint64_t x_q, uint32_t k, uint32_t n_tok) {
+    if (k == 0 || (k % 32) != 0 || n_tok != 1 || x_q == 0) {
+        return 0;
+    }
+    const uint32_t nb = k / 32;
+    const size_t   bytes = (size_t) nb * 1024;
+
+    ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
+    std::vector<uint8_t>           codes(k);
+    if (!s.copy_d2h(codes.data(), x_q, k)) {
+        return 0;
+    }
+    std::vector<uint8_t> plane(bytes);
+    // the fixture's map verbatim (tests/gaudi-bringup.cpp, spmu_q4x fixture)
+    for (uint32_t j = 0; j < nb * 4; ++j) {
+        for (uint32_t l = 0; l < 256; ++l) {
+            plane[(size_t) j * 256 + l] = codes[8 * j + (l & 7)];
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(g_repack_mu);
+    const auto                  key = std::make_pair(fd, bytes);
+    auto                        it  = g_blk128_act.find(key);
+    if (it == g_blk128_act.end()) {
+        repack_alloc a = repack_alloc_device(fd, bytes);
+        if (a.va == 0) {
+            GGML_LOG_WARN("ggml-gaudi: Q4_0 blk128 activation plane: %zu B allocation failed\n",
+                          bytes);
+            return 0;
+        }
+        it = g_blk128_act.emplace(key, a).first;
+    }
+    if (!s.copy_h2d(it->second.va, plane.data(), bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: Q4_0 blk128 activation plane: upload failed\n");
+        return 0;
+    }
+    return it->second.va;
 }
 
 // Q6_K (D1): the packed plane is Q8_0's (one byte per element, same row
@@ -1001,6 +1134,22 @@ bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uin
     return q4_repack_ensure(fd, w, w_q, w_d);
 }
 
+// h266: the decode MUL_MAT's block-128 weight plane (a second plane for the
+// same tensor; the natural one above is kept for the prefill tile and the D4
+// pair). n_pad is a 512-row multiple.
+bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
+                              uint32_t & n_pad) {
+    w_q = w_d = 0;
+    n_pad      = 0;
+    return q4_0_blk128_repack_ensure(fd, w, w_q, w_d, n_pad);
+}
+
+// h266: the packed activation plane the blk128 body reads, produced on the
+// host from the quantizer's natural int8 output. 0 = fall back to natural.
+uint64_t gaudi_q4_0_blk128_act(int fd, uint64_t x_q, uint32_t k, uint32_t n_tok) {
+    return q4_0_blk128_act_ensure(fd, x_q, k, n_tok);
+}
+
 bool gaudi_mxfp4_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d) {
     w_q = w_d = 0;
     return mxfp4_repack_ensure(fd, w, w_q, w_d);
@@ -1048,6 +1197,13 @@ void gaudi_gemv_repack_forget(const struct ggml_tensor * t) {
         repack_release(it->second.fd, it->second);
         g_repack.erase(it);
     }
+    // h266: the block-128 plane is a second entry for the same tensor and has
+    // its own drop site (the natural map's key type never changed).
+    auto itb = g_repack_blk128.find(t);
+    if (itb != g_repack_blk128.end()) {
+        repack_release(itb->second.fd, itb->second);
+        g_repack_blk128.erase(itb);
+    }
 }
 
 void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi) {
@@ -1056,6 +1212,14 @@ void gaudi_gemv_repack_drop_range(uint64_t lo, uint64_t hi) {
         if (it->second.src >= lo && it->second.src < hi) {
             repack_release(it->second.fd, it->second);
             it = g_repack.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = g_repack_blk128.begin(); it != g_repack_blk128.end();) {
+        if (it->second.src >= lo && it->second.src < hi) {
+            repack_release(it->second.fd, it->second);
+            it = g_repack_blk128.erase(it);
         } else {
             ++it;
         }
@@ -1091,6 +1255,23 @@ bool gaudi_q4_0_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uin
     GGML_UNUSED(w);
     w_q = w_d = 0;
     return false;
+}
+
+bool gaudi_q4_0_blk128_repack(int fd, const struct ggml_tensor * w, uint64_t & w_q, uint64_t & w_d,
+                              uint32_t & n_pad) {
+    GGML_UNUSED(fd);
+    GGML_UNUSED(w);
+    w_q = w_d = 0;
+    n_pad      = 0;
+    return false;
+}
+
+uint64_t gaudi_q4_0_blk128_act(int fd, uint64_t x_q, uint32_t k, uint32_t n_tok) {
+    GGML_UNUSED(fd);
+    GGML_UNUSED(x_q);
+    GGML_UNUSED(k);
+    GGML_UNUSED(n_tok);
+    return 0;
 }
 }  // namespace ggml::gaudi
 #endif
@@ -1221,6 +1402,10 @@ struct quant_cache_entry {
     uint64_t            x_q    = 0;
     uint64_t            x_d    = 0;
     uint64_t            x_s    = 0;  // block sums (affine types only)
+    // h266: the packed blk128 activation plane for this same activation, so
+    // q/k/v (one `cur`, one quantize) also share one 32x-expanded copy instead
+    // of re-reading and re-uploading it. 0 = not produced (natural readers).
+    uint64_t            x_q_blk = 0;
 };
 
 quant_cache_entry quant_cache_state;
@@ -1284,6 +1469,7 @@ void quant_cache_store(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool a
     quant_cache_state.x_q    = x_q;
     quant_cache_state.x_d    = x_d;
     quant_cache_state.x_s    = x_s;
+    quant_cache_state.x_q_blk = 0;  // a new activation invalidates the packed copy
 }
 
 // The planes ride the quantizer's existing size-keyed scratch() buffer, low
@@ -1309,6 +1495,7 @@ void gaudi_quant_cache_reset() {
     quant_cache_state.x_q    = 0;
     quant_cache_state.x_d    = 0;
     quant_cache_state.x_s    = 0;
+    quant_cache_state.x_q_blk = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1518,6 +1705,35 @@ bool vk_pairs(const ggml_tensor * dst) {
     return half != 0 && half != vk_state.half && dst->src[1] == vk_state.x &&
            dst->src[0]->type == vk_state.w->type && (uint32_t) dst->src[0]->ne[0] == vk_state.k &&
            (uint32_t) dst->src[0]->ne[1] == vk_state.n && (uint32_t) dst->src[1]->ne[1] == vk_state.n_tok;
+}
+
+// h266: is this Q4_0 MUL_MAT dispatch on the block-128 body/plane
+// (gemv_q4_0_blk128shuf)? That body consumes a 512-row-item weight permutation
+// and a 32x packed activation plane; the >= 4-column prefill tile and the D4
+// gate/up pair consume the natural plane. Two readers of one tensor is the
+// shared-w_q conflict the second plane map resolves.
+//
+// Decode-only: the body has no per-column packed-activation stride, so n_tok
+// must be 1 (the prefill tile owns >= 4; 2..3 columns keep the natural body).
+// The mock/stub CPU-compiles a fixed kernel set and has no blk128 arithmetic,
+// so real_device() is required.
+//
+// OPT-IN until the card gate: the shipped default stays gemv_q4_0_zp and the
+// blk128 body is selected only by naming it here. The flip to default is its
+// own commit after the same-binary A/B and determinism pass.
+bool q4_blk128_selected(uint32_t n_tok, const ggml_tensor * dst, bool real_device) {
+    if (n_tok != 1 || !real_device) {
+        return false;
+    }
+    // the D4 pair launches its own natural-plane kernel over the held ffn
+    // halves, so an ffn_up/ffn_gate dispatch that D4 will hold or fuse must
+    // never build the blk128 plane (the fused descriptor takes both halves'
+    // w_q from the dispatch that selected the plane)
+    if (d4_on() && d4_q4_on() && d4_half(dst) != 0) {
+        return false;
+    }
+    static const char * seam = getenv("GGML_GAUDI_Q4_KERNEL");
+    return seam != nullptr && strcmp(seam, "ggml_gemv_q4_0_blk128shuf") == 0;
 }
 
 }  // namespace
@@ -3644,12 +3860,22 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // sums. IQ4_XS has no min term: it is MXFP4's pair with the
                     // kvalues_iq4nl table instead of E2M1.
                     uint64_t   w_q = 0, w_d = 0, w_m = 0;
+                    // h266: a decode Q4_0 MUL_MAT reads the block-128 plane
+                    // (the 51-cw body); every other Q4_0 reader -- the >= 4-col
+                    // prefill tile and the D4 gate/up pair -- keeps the natural
+                    // plane. Two maps, one selection, no key rewrite. w_pad is
+                    // the 512-row-padded row count on the blk128 plane.
+                    bool     q4_blk128 = q4 && q4_blk128_selected(n_tok, dst, l.real_device());
+                    uint32_t w_pad     = n_pad;
                     const bool repacked =
                         q5k ? ggml::gaudi::gaudi_q5_k_repack(l.device_fd(), w, w_q, w_d, w_m)
                         : q4k ? ggml::gaudi::gaudi_q4_k_repack(l.device_fd(), w, w_q, w_d, w_m)
                         : iqx ? ggml::gaudi::gaudi_iq4_xs_repack(l.device_fd(), w, w_q, w_d)
                         : mx ? ggml::gaudi::gaudi_mxfp4_repack(l.device_fd(), w, w_q, w_d)
-                             : (q4 ? ggml::gaudi::gaudi_q4_0_repack(l.device_fd(), w, w_q, w_d)
+                             : (q4 ? (q4_blk128
+                                          ? ggml::gaudi::gaudi_q4_0_blk128_repack(l.device_fd(), w, w_q,
+                                                                                  w_d, w_pad)
+                                          : ggml::gaudi::gaudi_q4_0_repack(l.device_fd(), w, w_q, w_d))
                                    : (q6k ? ggml::gaudi::gaudi_q6_k_repack(l.device_fd(), w, w_q, w_d)
                                           : ggml::gaudi::gaudi_q8_0_repack(l.device_fd(), w, w_q, w_d)));
                     if (!repacked) {
@@ -3798,6 +4024,41 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     if (quant_cache_on()) {
                         quant_cache_store(x, k, n_tok, affine, x_q, x_d, x_s);
                     }
+                    }
+
+                    // h266: the packed activation plane the blk128 body reads.
+                    // No device kernel emits it (it is a 32x replication of the
+                    // natural codes), so a host producer builds it: read the
+                    // codes back after a drain, expand, upload into a
+                    // per-(fd,size) arena buffer. On a D6 hit the cached packed
+                    // copy is reused, so the q/k/v trio (one activation) expands
+                    // once. Any failure drops back to the natural plane and the
+                    // shipped body.
+                    uint64_t x_q_blk = 0;
+                    if (q4_blk128) {
+                        if (d6_hit) {
+                            x_q_blk = quant_cache_state.x_q_blk;
+                        }
+                        if (x_q_blk == 0) {
+                            // the quantizer may still be queued in the batch
+                            if (l.synchronize() != 0) {
+                                GGML_LOG_ERROR("ggml-gaudi: q4: blk128 activation drain failed\n");
+                                return false;
+                            }
+                            x_q_blk = ggml::gaudi::gaudi_q4_0_blk128_act(l.device_fd(), x_q, k, n_tok);
+                            if (x_q_blk != 0 && quant_cache_on()) {
+                                quant_cache_state.x_q_blk = x_q_blk;
+                            }
+                        }
+                        if (x_q_blk == 0) {
+                            // keep the natural plane and the shipped body (the
+                            // plane may already exist from prefill; else build)
+                            q4_blk128 = false;
+                            w_pad     = n_pad;
+                            if (!ggml::gaudi::gaudi_q4_0_repack(l.device_fd(), w, w_q, w_d)) {
+                                return false;
+                            }
+                        }
                     }
 
                     // 2) int8 GEMV: w_q is flat bytes (one per weight for Q8_0,
@@ -4018,20 +4279,27 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                          : mx ? (mxk_on ? mxk
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
                                                              : "ggml_gemv_mxfp4_lanes"))
-                                         : (q4 ? (q4kern_on ? q4kern
-                                                         : (q4_tok ? (q4t_on ? q4t
-                                                                             : (q4t_split ? "ggml_gemv_q4_0_lanes_tok_zw4_csplit"
-                                                                                          : "ggml_gemv_q4_0_lanes_tok_zw4"))
-                                                                   : "ggml_gemv_q4_0_zp"))
+                                         : (q4 ? (q4_blk128
+                                                          ? "ggml_gemv_q4_0_blk128shuf"
+                                                          : (q4kern_on
+                                                                 ? q4kern
+                                                                 : (q4_tok
+                                                                        ? (q4t_on
+                                                                               ? q4t
+                                                                               : (q4t_split ? "ggml_gemv_q4_0_lanes_tok_zw4_csplit"
+                                                                                            : "ggml_gemv_q4_0_lanes_tok_zw4"))
+                                                                        : "ggml_gemv_q4_0_zp")))
                                                : q8_choice.name);
                     // h138/h142: the column-split Q4_0 prefill body folds the
                     // column tile into dim0 (one item per row block x column
                     // tile), so it needs a flat index space instead of
                     // dim1 = n_tok. The same `q4t_split` predicate selected
                     // the kernel name above -- they must move together.
+                    // h266: the blk128 body's item is a 512-row block.
                     d.index_space[0] = q4t_split
                                            ? nrb * ((n_tok + 3) / 4)
-                                           : nrb * (use_splitk ? split_s : 1u);
+                                           : (q4_blk128 ? w_pad / 512
+                                                        : nrb * (use_splitk ? split_s : 1u));
                     d.index_space[1] = q4t_split ? 1u : n_tok;
                     if (affine) {
                         // six operands: activation (q, scale, block sum) then
@@ -4052,19 +4320,31 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         // byte per element. Arithmetic is identical.
                         const size_t qkl   = strlen(d.kernel_name);
                         const bool   q8_bc = qkl > 3 && strcmp(d.kernel_name + qkl - 3, "_bc") == 0;
-                        if (q8_bc) {
+                        if (q4_blk128) {
+                            // h266: flat packed activation plane (4 x 256 B per
+                            // 32-k block) and a 512-row-padded weight item; the
+                            // body walks both as flat byte addresses.
+                            d.tensors[0] = { x_q_blk, { nb * 1024, n_tok, 0, 0, 0 }, 1, {} };
+                            d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
+                            d.tensors[2] = { w_q, { w_pad * (k / 2), 0, 0, 0, 0 }, 1, {} };
+                            d.tensors[3] = { w_d, { w_pad, nb, 0, 0, 0 }, 2, {} };
+                            d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
+                            d.n_inputs   = 4;
+                        } else if (q8_bc) {
                             d.tensors[0] = { x_q, { k / 4, n_tok, 0, 0, 0 }, 4, {} };
                         } else {
                             d.tensors[0] = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
                         }
-                        d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
-                        d.tensors[2] = { w_q, { (q4 || mx || iqx) ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
-                        // MXFP4's block scale is E8M0 (2^(e-128)) and IQ4_XS's
-                        // is the signed d*(ls-32); both live in f32 and the
-                        // kernel loads them directly. Q6_K's scale block is 16
-                        // elements (ggml's sub-scale granularity), not the
-                        // activation quantizer's 32.
-                        d.tensors[3] = { w_d, { n_pad, q6k ? k / 16 : nb, 0, 0, 0 }, (mx || iqx) ? 4u : 2u, {} };
+                        if (!q4_blk128) {
+                            d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
+                            d.tensors[2] = { w_q, { (q4 || mx || iqx) ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
+                            // MXFP4's block scale is E8M0 (2^(e-128)) and IQ4_XS's
+                            // is the signed d*(ls-32); both live in f32 and the
+                            // kernel loads them directly. Q6_K's scale block is 16
+                            // elements (ggml's sub-scale granularity), not the
+                            // activation quantizer's 32.
+                            d.tensors[3] = { w_d, { n_pad, q6k ? k / 16 : nb, 0, 0, 0 }, (mx || iqx) ? 4u : 2u, {} };
+                        }
                         if (mx || iqx) {
                             d.tensors[4] = { lut, { 256, 0, 0, 0, 0 }, 1, {} };
                             d.tensors[5] = gaudi_tensor_view(dst, l.device_fd());
