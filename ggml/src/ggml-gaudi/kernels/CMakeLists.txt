@@ -2483,6 +2483,18 @@ else()
     message(STATUS "h227: Python3 not found -- elf_manifest_drift not registered")
 endif()
 
+# h280/T5: the emitted cycle-word budget gate. One row per shipped body in
+# kernels/word_budgets.cmake; check_word_counts.cmake re-derives each count from
+# the object's built .tpcasm and fails a schedule regression. Pure CMake (unlike
+# the Python block above), so it registers on every build:
+#   ctest --test-dir <build>/ggml/src/ggml-gaudi/kernels -R "fd_globals_gate|word_count_gate"
+add_test(NAME word_count_gate
+    COMMAND ${CMAKE_COMMAND}
+            -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+            -DBUDGETS=${CMAKE_CURRENT_SOURCE_DIR}/word_budgets.cmake
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/check_word_counts.cmake)
+set_tests_properties(word_count_gate PROPERTIES TIMEOUT 120)
+
 # 2026-11-14 h248 ablation: the per-row mask pick in the FA body. The shipped
 # body turns mask[r] into a vector with sel_eq + a full 64-lane reduce, PER KEY
 # ROW -- a second serial reduction beside the dot's. MASK_SCALAR=0 is the

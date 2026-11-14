@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""h272/D17 gate: file-lifetime fd-keyed containers in ggml-gaudi .cpp files.
+"""h272/D17 gate: file-lifetime fd-keyed containers in ggml-gaudi source.
 
 The backend's device resources are keyed by the hlthunk fd, which is
 process-lifetime (the device impl opens it once). A file-lifetime container
@@ -7,6 +7,10 @@ keyed by it survives context teardown and hands a re-created context a dead
 device VA. Context-scoped state belongs on ggml::gaudi::gaudi_dispatch_state
 (gaudi-ops.h); only the per-fd arena itself and a few named debts may remain at
 file lifetime.
+
+Scope (h280): `.cpp` files AND headers (`*.h`, which covers `*-inl.h`) in the
+scanned directory. A header is where an fd-keyed container is *most* tempting
+(`inline std::map<...> g_...;`), and it used to be invisible to this gate.
 
 Rule: flag a `std::map` / `std::unordered_map` / `std::vector` declaration that
 is file-lifetime -- namespace scope, or any `static` declaration -- when either
@@ -16,7 +20,9 @@ is file-lifetime -- namespace scope, or any `static` declaration -- when either
 Pointer-keyed maps (g_repack / g_repack_blk128) therefore stay legal.
 
 An explicit allowlist below names every remaining file-lifetime container and
-why it is allowed; it is printed on every run so the debts stay visible.
+why it is allowed; it is printed on every run so the debts stay visible. The
+allowlist key is (file, variable), never the file alone: an allowlisted debt in
+a file must not silence a NEW container in that same file.
 
 This is a source scan, not a C++ parser: cheap, repeatable, review-proof.
 Exit 0 clean, 1 on a finding, 2 on a usage error.
@@ -315,9 +321,13 @@ def main() -> int:
     if not root.is_dir():
         print(f"check_fd_globals: not a directory: {root}", file=sys.stderr)
         return 2
-    files = sorted(root.glob("*.cpp"))
+    # h280: headers are in scope too. `*.h` already covers `*-inl.h`; the extra
+    # pattern is kept so the intent survives a future glob change. dedupe by
+    # resolved path, then sort for a stable report.
+    files = sorted({p.resolve() for pat in ("*.cpp", "*.h", "*-inl.h")
+                    for p in root.glob(pat)})
     if not files:
-        print(f"check_fd_globals: no .cpp files under {root}", file=sys.stderr)
+        print(f"check_fd_globals: no .cpp/.h files under {root}", file=sys.stderr)
         return 2
 
     print("check_fd_globals: allowlist (file-lifetime containers, by file:variable)")

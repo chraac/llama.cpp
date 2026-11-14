@@ -1,0 +1,55 @@
+# word_budgets.cmake — the per-body cycle-word budget table for T5 (h280).
+#
+# One row per shipped, dispatch-reachable (or registered as a named seam/oracle)
+# TPC body: `object cycleWords`. The number is the body's binding hot loop, i.e.
+# the LARGEST innermost-loop cycle-word count `docker-gaudi/tools/tpcasm_slots.py`
+# reports for that object's built `.tpcasm`. The count is re-derived from the
+# BUILT dump, never copied from a prose record:
+#
+#   py -3 docker-gaudi/tools/tpcasm_slots.py \
+#       build_gaudi/kernels/<object>_gaudi2.tpcasm
+#
+# and a body whose `.tpcasm` is not in the tree is OMITTED and named here rather
+# than guessed.
+#
+# Why a ceiling and not a floor: a schedule regression (more emitted words for
+# the same work) is invisible to the op gate and the simulator. The gate fails
+# when the re-derived count is above the row; an improvement is free.
+#
+# All rows below were derived 2026-11-14 from the tree built at dev 48c80c199
+# (builder build_gaudi/build_rev.txt = 48c80c199, tpc-clang 2.7.33).
+#
+# Omitted and named (no `.tpcasm` in this tree's build): none of the bodies
+# below; the six the round's plan names all resolve.
+
+set(WORD_BUDGETS
+    # q4_K gate+up decode pair. The built dump has TWO innermost loops
+    # (.LBB0_7 line 188 and .LBB0_12 line 332), both 102 cw; the pair's bank is
+    # the max, 102. Matches the h254/h257 shipped figure (102 cw).
+    "gemv_q4_k_lanes_gu         102"
+
+    # q4_0 blk128-shuffle decode body, one innermost loop .LBB0_6 (line 117)
+    # = 51 cw. PROVENANCE: derived at 48c80c199, whose tree CONTAINS aec57807e
+    # (the h283 epilogue-plane change: the row order moved into the weight
+    # plane). If aec57807e is reverted, RE-DERIVE this row — the plane/schedule
+    # moves with it; do not carry 51 across the revert.
+    "gemv_q4_0_blk128shuf        51"
+
+    # device-side i8 packer (h269 byte-exactness oracle; registered, no live
+    # launch). One innermost loop .LBB0_4 (line 83) = 19 cw.
+    "i8_pack_blk128              19"
+
+    # PACK=1 quantizer (the fused pack seam; stays OFF by default as of h270).
+    # One innermost loop .LBB0_4 (line 108) = 843 cw; the base control
+    # (quantize_q8_1_pack_base) measured 762 cw in the same h270 round.
+    "quantize_q8_1_pack        843"
+
+    # GDN row body (the shipped gated-delta-net kernel). One innermost loop
+    # .LBB0_4 (line 262) = 136 cw (`row loop`, h199 measured 136 cw).
+    "gated_delta_net_f32        136"
+
+    # FA dk256 body (the shipped flash-attn kernel). Four innermost loops
+    # (232 / 225 / 239 / 220 cw); the body's bank is the max, 239 at .LBB0_24
+    # (line 888). Any of the four growing trips this row.
+    "flash_attn_ext_f32         239"
+)
