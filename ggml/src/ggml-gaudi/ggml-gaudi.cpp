@@ -1199,8 +1199,22 @@ struct ggml_backend_gaudi_device_impl {
         // GGML_GAUDI_CLAIM_DELTA below.
         // SCALE is also a prerequisite for the `-nkvo 0` route, where the
         // recurrent cache is device-resident and an unclaimed op aborts.
+        //
+        // h279: that prerequisite was documented but never implemented -- the
+        // env gate below still refused the graph's state-zeroing SCALE, so the
+        // 27B CLI aborted at graph reserve on `cache_r_l0 (reshaped) (view)
+        // (view)` (pre-allocated in GAUDI0, ggml-backend.cpp:1349). Claim on
+        // RESIDENCY alone, the same rule h42 gave CPY: a root that is already
+        // in a non-host buffer cannot be moved, so refusing it is a hang. The
+        // env gate still governs graph-allocated token-scaling instances, which
+        // remain the measured-negative set and stay on the CPU.
         if (op->op == GGML_OP_SCALE) {
-            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled()) {
+            const bool resident = [&]() {
+                const struct ggml_tensor * r = op;
+                while (r->view_src != nullptr) { r = r->view_src; }
+                return r->buffer != nullptr && !ggml_backend_buffer_is_host(r->buffer);
+            }();
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled() && !resident) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];
@@ -1585,8 +1599,24 @@ struct ggml_backend_gaudi_device_impl {
             // reserve. The comparator arm (EXTRA on, DELTA off) is exactly the
             // case the old delta-only gate made unloadable. When only DELTA is
             // set, the DELTA_CPY opt-in keeps its old meaning.
+            //
+            // h279: h42 wrote the residency rule but left it behind the env
+            // gate, so at the default env a device-resident state CPY was still
+            // refused (it is the row after SCALE in the 27B CLI's `build_rs`).
+            // Claim on residency alone: a root that is already in a non-host
+            // buffer cannot be moved, and the claim exists precisely to keep a
+            // device-resident copy on the device.
+            const auto root_of = [](const struct ggml_tensor * t) {
+                while (t->view_src != nullptr) { t = t->view_src; }
+                return t;
+            };
+            const auto device_side = [&](const struct ggml_tensor * t) {
+                const struct ggml_tensor * r = root_of(t);
+                return r->buffer != nullptr && !ggml_backend_buffer_is_host(r->buffer);
+            };
             if (!env_on("GGML_GAUDI_CLAIM_EXTRA") &&
-                !(env_on("GGML_GAUDI_CLAIM_DELTA") && env_on("GGML_GAUDI_CLAIM_DELTA_CPY"))) {
+                !(env_on("GGML_GAUDI_CLAIM_DELTA") && env_on("GGML_GAUDI_CLAIM_DELTA_CPY")) &&
+                !device_side(op)) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];
@@ -1609,10 +1639,7 @@ struct ggml_backend_gaudi_device_impl {
             // host". The decision is made on the root: host root -> leave the
             // copy on the CPU (deterministic, the -nkvo 1 case), device root ->
             // claim, unallocated root -> claim (the pre-h42 behaviour).
-            const auto root_of = [](const struct ggml_tensor * t) {
-                while (t->view_src != nullptr) { t = t->view_src; }
-                return t;
-            };
+            // (root_of is defined above the env gate, where h279 needs it.)
             const auto host_side = [&](const struct ggml_tensor * t) {
                 const struct ggml_tensor * r = root_of(t);
                 return r->buffer != nullptr && ggml_backend_buffer_is_host(r->buffer);
