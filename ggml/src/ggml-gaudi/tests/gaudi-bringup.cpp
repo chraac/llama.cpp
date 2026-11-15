@@ -6291,6 +6291,47 @@ int rung_copy_ab() {
     pk.n_inputs  = 1;
     pk.n_outputs = 1;
 
+    // h299 seam-liveness: print the descriptor each arm launches, in the form
+    // the hlthunk launcher builds it (make_tensor/make_tensor_strided) with the
+    // base VA zeroed so the hash is the FORM, not the buffer identity. The OFF
+    // arm must read as today's current-form descriptor; the ON arm as the
+    // packed one.
+    {
+        const char * seam = getenv("GGML_GAUDI_CPY_PACKED");
+        auto form_md5 = [](const gaudi_tensor_view & v, char out[33]) {
+            const bool strided = v.strides[0] != 0 || v.strides[1] != 0 || v.strides[2] != 0 ||
+                                 v.strides[3] != 0 || v.strides[4] != 0;
+            tpc::tensor_desc td = strided
+                                      ? tpc::make_tensor_strided(v.device_addr, v.dims, v.strides,
+                                                                 v.element_size)
+                                      : tpc::make_tensor(v.device_addr, v.dims, v.element_size,
+                                                         v.padding_value);
+            td.base_addr_lo = 0;
+            td.base_addr_hi = 0;
+            ecb::md5_hex((const uint8_t *) &td, sizeof(td), out);
+        };
+        auto dump = [&](const char * arm, const gaudi_launch_desc & d) {
+            char h0[33], h1[33];
+            form_md5(d.tensors[0], h0);
+            form_md5(d.tensors[1], h1);
+            printf("[COPY DESC] seam=%s arm=%s kernel=%s space={%u,%u,%u} t0_md5=%s t1_md5=%s\n",
+                   (seam != nullptr && seam[0] != '\0') ? "ON" : "OFF", arm, d.kernel_name,
+                   d.index_space[0], d.index_space[1], d.index_space[2], h0, h1);
+            printf("[COPY DESC]   %s t0 dims={%u,%u,%u,%u,%u} strides={%u,%u,%u,%u,%u} es=%u\n", arm,
+                   d.tensors[0].dims[0], d.tensors[0].dims[1], d.tensors[0].dims[2],
+                   d.tensors[0].dims[3], d.tensors[0].dims[4], d.tensors[0].strides[0],
+                   d.tensors[0].strides[1], d.tensors[0].strides[2], d.tensors[0].strides[3],
+                   d.tensors[0].strides[4], d.tensors[0].element_size);
+            printf("[COPY DESC]   %s t1 dims={%u,%u,%u,%u,%u} strides={%u,%u,%u,%u,%u} es=%u\n", arm,
+                   d.tensors[1].dims[0], d.tensors[1].dims[1], d.tensors[1].dims[2],
+                   d.tensors[1].dims[3], d.tensors[1].dims[4], d.tensors[1].strides[0],
+                   d.tensors[1].strides[1], d.tensors[1].strides[2], d.tensors[1].strides[3],
+                   d.tensors[1].strides[4], d.tensors[1].element_size);
+        };
+        dump("current", cur);
+        dump("packed", pk);
+    }
+
     // 1) one launch per arm + readback + element-wise compare
     std::vector<float> got_cur(dst_n, 0.0f), got_packed(dst_n, 0.0f);
     if (l->launch(cur) != 0 || !sess.copy_d2h_direct(got_cur.data(), cur_va, dst_bytes)) {
