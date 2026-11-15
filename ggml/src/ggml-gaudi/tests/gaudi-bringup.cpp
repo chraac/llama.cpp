@@ -15976,8 +15976,24 @@ int rung_raw_mme() {
         return ok ? blk[2] : 0xFFFFFFFFu;  // dccm_pi
     };
 
+    // h320: the per-submit progress surface, named from the scal source. scal's
+    // streamSubmit writes ACP_PI_REG_<id> = ACP + 4*id (core 0x4E8F000;
+    // scal_rt_gaudi2.cpp:137, pointer scal_init_gaudi2.cpp:586); the FW advances
+    // ACP_CI_REG_<id> = ACP + 0x100 + 4*id (core 0x4E8F100; arc_farm_arc0_acp_eng_regs.h:151)
+    // when it consumes. Neither is a ccb[] field, which is why every ccb[0]
+    // read in h301/h308/h313/h317 missed the progress signal.
+    auto acp_dump = [&](const char * tag) {
+        uint32_t   pi  = 0;
+        uint32_t   ci  = 0;
+        const bool okp = ss->read_acp(0x000u, &pi);   // ACP_PI_REG_0 (compute0)
+        const bool okc = ss->read_acp(0x100u, &ci);   // ACP_CI_REG_0 (compute0)
+        printf("[H320] acp %-13s PI0=%u(%s) CI0=%u(%s)\n", tag, pi, okp ? "read" : "UNREAD", ci,
+               okc ? "read" : "UNREAD");
+    };
+
     int wl = -99;
     const uint32_t s0_pi_before = stream0_dump("pre-submit");
+    acp_dump("pre-submit");
     if (via_compute0) {
         // The program goes into scal's OWN compute0 ring at the ring's current
         // PI (advanced by the PDMA packet above), then scal_stream_submit()
@@ -15997,6 +16013,7 @@ int rung_raw_mme() {
             return finish(1);
         }
         ctxt_dump("compute0-pre-wait");
+        acp_dump("post-submit");
     } else {
         if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &ss_err, ring_core, 0x10000u)) {
             printf("[H301 FAIL] register_ring(31): %s\n", ss_err.c_str());
@@ -16044,6 +16061,7 @@ int rung_raw_mme() {
     // h317: did the FW stage compute0's ring? dccm_pi advancing is the witness
     // h313's arm missed.
     const uint32_t s0_pi_after = stream0_dump("post-wait");
+    acp_dump("post-wait");
     printf("[H317] stream0 dccm_pi %u -> %u (delta %d)\n", s0_pi_before, s0_pi_after,
            (int) (s0_pi_after - s0_pi_before));
 

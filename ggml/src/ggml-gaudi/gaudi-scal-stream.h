@@ -131,6 +131,10 @@ class scal_stream {
     // ---- raw access (bring-up / triage) ------------------------------------
     bool read_dccm(uint32_t offset, void * dst, uint32_t size) const;
     bool write_dccm32(uint32_t offset, uint32_t value);
+    // h320: read the ACP block (the per-stream PI doorbells at +4*id and the
+    // FW's CI at +0x100). The per-submit progress signal is ACP_PI/ACP_CI, not
+    // any ccb[] field (scal_rt_gaudi2.cpp:137 writes PI; the FW writes CI).
+    bool read_acp(uint32_t offset, uint32_t * value) const;
     bool doorbell(uint32_t pi_bytes, std::string * err = nullptr);
 
   private:

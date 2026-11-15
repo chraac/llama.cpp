@@ -325,6 +325,14 @@ bool scal_stream::write_dccm32(uint32_t offset, uint32_t value) {
     return true;
 }
 
+bool scal_stream::read_acp(uint32_t offset, uint32_t * value) const {
+    if (acp_ == nullptr || value == nullptr || acp_size_ < 4 || offset + 4 > acp_size_) {
+        return false;
+    }
+    memcpy(value, acp_ + offset, sizeof(*value));
+    return true;
+}
+
 bool scal_stream::refresh_fw() {
     if (!ready_ || dccm_ == nullptr) {
         return false;
