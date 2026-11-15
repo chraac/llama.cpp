@@ -182,21 +182,33 @@ bool scal_stream::init(std::string * err) {
 
     // the DRIVER reserves the ARC-on-host VA windows; scal maps its host pool
     // at window + (core address) so the low 32 bits already are the core
-    // address. Try the hugepage window first, then the plain one.
-    const uint64_t hints[2] = { ARC_HOST_WINDOW_HPAGE + CORE_REGION_PCI, ARC_HOST_WINDOW + CORE_REGION_PCI };
+    // address, and scal ASSERTS the returned VA equals the hint. Try the
+    // hugepage window first, then the plain one; a mapping the driver placed
+    // elsewhere is unusable (its low 32 bits are not a core address at all),
+    // so unmap it and try the next hint instead of accepting it.
+    //
+    // h292: with scal's FW up (raw_mme) the front of core region 9 is already
+    // scal's `host_shared` pool (128 MB at 0x90000000), so the two zero-bias
+    // hints collide. The pool ends at 0x98000000; the second half of the
+    // region is free, so retry there before giving up.
+    const uint64_t hints[4] = { ARC_HOST_WINDOW_HPAGE + CORE_REGION_PCI,
+                                ARC_HOST_WINDOW + CORE_REGION_PCI,
+                                ARC_HOST_WINDOW_HPAGE + CORE_REGION_PCI + 0x8000000ull,
+                                ARC_HOST_WINDOW + CORE_REGION_PCI + 0x8000000ull };
     for (uint64_t hint : hints) {
         const uint64_t va = hlthunk_host_memory_map(fd_, host_, hint, map_size_);
-        if (va != 0) {
+        if (va == hint) {
             ring_dev_va_ = va;
-            if (va != hint) {
-                GGML_LOG_WARN("ggml-gaudi: scal-stream: host map returned VA 0x%llx (hint 0x%llx)\n",
-                              (unsigned long long) va, (unsigned long long) hint);
-            }
             break;
+        }
+        if (va != 0) {
+            GGML_LOG_WARN("ggml-gaudi: scal-stream: host map ignored hint 0x%llx (got 0x%llx) — retrying\n",
+                          (unsigned long long) hint, (unsigned long long) va);
+            hlthunk_memory_unmap(fd_, va);
         }
     }
     if (ring_dev_va_ == 0) {
-        set_err(err, "hlthunk_host_memory_map failed for both ARC host VA windows");
+        set_err(err, "hlthunk_host_memory_map did not land in any ARC host VA hint");
         teardown();
         return false;
     }

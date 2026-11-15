@@ -15158,44 +15158,62 @@ int rung_raw_dispatch() {
 }
 
 // raw_mme — Item 4: one card submit of the h289 GEMM through the backend's raw
-// entry point. The scal scheduler/engine FW does not come from the driver, so
-// the rung calls the production scal runtime's scal_init() on its own fd first
-// (the same call h289's replay made and the card measured), then hands the
-// prebuilt CB to launcher::launch — no libscal stream call is on the dispatch
-// path. Copies and readbacks ride the backend's hlthunk session/READBLOCK, so
-// the only scal object used is the initialized firmware. Any failure before
-// the dispatch aborts with "no submit made".
+// entry point. The ordering is h289's and it is load-bearing: this KMD rounds
+// every hlthunk_device_memory_alloc to a 768 MiB page, and scal's global_hbm
+// pool takes all remaining pages at init — so (a) a hlthunk device allocation
+// BEFORE scal_init makes scal's pool request OOM (measured: scal_init rc=-5,
+// kernel "Cannot allocate device memory (out of memory)"), and (b) one AFTER it
+// has no page left. The operands therefore live in scal's own hbm_shared pool
+// (scal_allocate_buffer), exactly as h289's replay did, and the CB is a carve
+// of that same buffer at recipe_base+0x820. Copies and readbacks ride the
+// backend's hlthunk session/READBLOCK, whose CBs are host-mapped (no device
+// page). No libscal stream call is on the dispatch path. Any failure before the
+// dispatch aborts with "no submit made".
 int rung_raw_mme() {
     constexpr uint32_t QID = GAUDI2_QID_DCORE0_MME_0_0;  // 16
     constexpr uint32_t SOB_ID = 0x400u;
-    constexpr size_t A_BYTES = 0x40000u;  // 512 x 256 f16
-    constexpr size_t B_BYTES = 0x20000u;  // 256 x 256 f16
-    constexpr size_t C_BYTES = 0x80000u;  // 262144 f16 (2x the GEMM output)
+    // one scal hbm_shared buffer, carved:
+    //   [0x00000 region: CB at +0x820] [0x02000 A] [0x42000 B] [0x62000 C]
     constexpr size_t REGION_BYTES = 0x2000u;
+    constexpr size_t A_OFF = 0x02000u, A_BYTES = 0x40000u;  // 512 x 256 f16
+    constexpr size_t B_OFF = 0x42000u, B_BYTES = 0x20000u;  // 256 x 256 f16
+    constexpr size_t C_OFF = 0x62000u, C_BYTES = 0x80000u;  // 262144 f16 (2x the output)
+    constexpr size_t BUF_BYTES = 0xE2000u;
 
     if (on_stub()) {
         printf("[H292] card-only rung: the stub cannot answer whether the backend carries the CB\n");
         return 1;
     }
 
-    // ---- 0. the scal runtime must exist before anything touches the device -
-    void * hlog = dlopen("libhl_logger.so", RTLD_NOW | RTLD_GLOBAL);
+    // ---- 0. the scal runtime (dlopen: scal.h is not installed in the image,
+    //         so the ABI is declared here; scal_buffer_info_t is
+    //         { pool; core_address; host_address; device_address }) ----------
+    void * hlog  = dlopen("libhl_logger.so", RTLD_NOW | RTLD_GLOBAL);
     void * hscal = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
     if (hscal == nullptr) {
         printf("[H292 FAIL] libscal.so not loadable (%s) — no submit made\n", dlerror());
         return 1;
     }
-    using scal_init_fn    = int (*)(int, const char *, void **, void *);
-    using scal_destroy_fn = int (*)(void *);
+    using scal_init_fn      = int (*)(int, const char *, void **, void *);
+    using scal_destroy_fn   = int (*)(void *);
+    using scal_get_pool_fn  = int (*)(void *, const char *, void **);
+    using scal_alloc_buf_fn = int (*)(void *, uint64_t, void **);
+    using scal_buf_info_fn  = int (*)(void *, void *);
+    using scal_free_buf_fn  = int (*)(void *);
     auto scal_init    = (scal_init_fn) dlsym(hscal, "scal_init");
     auto scal_destroy = (scal_destroy_fn) dlsym(hscal, "scal_destroy");
-    if (scal_init == nullptr || scal_destroy == nullptr) {
-        printf("[H292 FAIL] libscal.so lacks scal_init/scal_destroy — no submit made\n");
+    auto get_pool     = (scal_get_pool_fn) dlsym(hscal, "scal_get_pool_handle_by_name");
+    auto alloc_buf    = (scal_alloc_buf_fn) dlsym(hscal, "scal_allocate_buffer");
+    auto buf_info     = (scal_buf_info_fn) dlsym(hscal, "scal_buffer_get_info");
+    auto free_buf     = (scal_free_buf_fn) dlsym(hscal, "scal_free_buffer");
+    if (scal_init == nullptr || scal_destroy == nullptr || get_pool == nullptr || alloc_buf == nullptr ||
+        buf_info == nullptr || free_buf == nullptr) {
+        printf("[H292 FAIL] libscal.so lacks the init/pool symbols — no submit made\n");
         return 1;
     }
     printf("[H292] scal runtime loaded (hl_logger %s)\n", hlog != nullptr ? "ok" : "absent");
 
-    // ---- 1. device + session -------------------------------------------------
+    // ---- 1. device + debug mode; NO device allocation ----------------------
     const int fd = open_device_retry();
     if (fd < 0) {
         printf("[H292 FAIL] no device — no submit made\n");
@@ -15206,88 +15224,125 @@ int rung_raw_mme() {
         hlthunk_close(fd);
         return 1;
     }
-    hlthunk_session & s = gaudi_session_for_fd(fd);
-    if (!s.ok()) {
-        printf("[H292 FAIL] session attach — no submit made\n");
+
+    // ---- 2. the production FW FIRST (h289's order) -------------------------
+    void * sh = nullptr;
+    const int init_rc = scal_init(fd, ":/default.json", &sh, nullptr);
+    printf("[H292] scal_init rc=%d\n", init_rc);
+    if (init_rc != 0) {
+        printf("[H292 FAIL] scal_init refused — no submit made\n");
         hlthunk_close(fd);
         return 1;
     }
-    std::string err;
-    scal_stream * ss = scal_stream::acquire(fd, &err);
-    if (ss != nullptr) {
-        scal_stream::release(fd);  // preflight only: map/unmap before the FW init
-    } else {
-        printf("[H292 WARN] scal_stream preflight: %s (continuing)\n", err.c_str());
-    }
 
-    // ---- 2. operands + CB region, published BEFORE the FW init --------------
-    // (the h244 record is that host-map pressure after scal's init can refuse a
-    // copy source, so every device write happens first; the VAs are stable)
-    uint64_t a_va = 0, b_va = 0, c_va = 0, region_va = 0;
-    const uint64_t sizes[4]  = { A_BYTES, B_BYTES, C_BYTES, REGION_BYTES };
-    uint64_t *     vas[4]    = { &a_va, &b_va, &c_va, &region_va };
-    uint64_t       handles[4] = {};
-    auto release_bufs = [&]() {
-        for (int i = 0; i < 4; i++) {
-            if (vas[i][0] != 0) {
-                hlthunk_memory_unmap(fd, vas[i][0]);
-                vas[i][0] = 0;
-            }
-            if (handles[i] != 0) {
-                hlthunk_device_memory_free(fd, handles[i]);
-                handles[i] = 0;
-            }
-        }
+    // ---- 3. operands + CB from scal's own HBM pool -------------------------
+    struct scal_buffer_info {
+        void *   pool;
+        uint32_t core_address;
+        void *   host_address;
+        uint64_t device_address;
     };
-    for (int i = 0; i < 4; i++) {
-        handles[i] = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
-        vas[i][0]  = handles[i] != 0 ? hlthunk_device_memory_map(fd, handles[i], 0) : 0;
-        if (vas[i][0] == 0) {
-            printf("[H292 FAIL] device alloc %d — no submit made\n", i);
-            release_bufs();
-            hlthunk_close(fd);
-            return 1;
+    void *            pool = nullptr;
+    void *            buf  = nullptr;
+    scal_buffer_info  bi{};
+    bool              pool_ok = get_pool(sh, "hbm_shared", &pool) == 0 && pool != nullptr;
+    bool              buf_ok  = pool_ok && alloc_buf(pool, BUF_BYTES, &buf) == 0 && buf != nullptr &&
+                                buf_info(buf, &bi) == 0 && bi.device_address != 0;
+    if (!buf_ok) {
+        printf("[H292 FAIL] scal hbm_shared buffer (pool %p buf %p) — no submit made\n", pool, buf);
+        if (buf != nullptr) {
+            free_buf(buf);
         }
+        scal_destroy(sh);
+        hlthunk_close(fd);
+        return 1;
     }
-    printf("[H292] A 0x%llx B 0x%llx C 0x%llx region 0x%llx\n", (unsigned long long) a_va,
-           (unsigned long long) b_va, (unsigned long long) c_va, (unsigned long long) region_va);
+    const uint64_t region_va = bi.device_address;
+    const uint64_t a_va      = bi.device_address + A_OFF;
+    const uint64_t b_va      = bi.device_address + B_OFF;
+    const uint64_t c_va      = bi.device_address + C_OFF;
+    printf("[H292] scal pool buffer core 0x%x dev 0x%llx: region 0x%llx A 0x%llx B 0x%llx C 0x%llx\n",
+           bi.core_address, (unsigned long long) bi.device_address, (unsigned long long) region_va,
+           (unsigned long long) a_va, (unsigned long long) b_va, (unsigned long long) c_va);
+
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[H292 FAIL] session attach — no submit made\n");
+        free_buf(buf);
+        scal_destroy(sh);
+        hlthunk_close(fd);
+        return 1;
+    }
 
     std::vector<uint16_t> a_host(A_BYTES / 2, ggml_fp32_to_fp16(3.0f));
     std::vector<uint16_t> b_host(B_BYTES / 2, ggml_fp32_to_fp16(2.0f));
     std::vector<uint16_t> c_host(C_BYTES / 2, ggml_fp32_to_fp16(-1.0f));  // sentinel
 
-    uint32_t desc[DESC_DW];
-    mme_build_mul_desc(desc, a_va, b_va, c_va, (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(QID), SOB_ID) &
-                                                          0xFFFFFFFFu),
-                       8u);
+    const uint32_t sob32 = (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(QID), SOB_ID) & 0xFFFFFFFFu);
+    uint32_t       desc[DESC_DW];
+    mme_build_mul_desc(desc, a_va, b_va, c_va, sob32, 8u);
     cb::builder cbb;
     cbb.wreg_bulk(0xB008u, desc, DESC_DW, cb::barrier::none);
     cbb.wreg32(0xB004u, 0x3FFu, cb::barrier::none);
     cbb.align_to(64);
     if (cbb.bytes().size() != 768) {
         printf("[H292 FAIL] CB %zu != 768 — no submit made\n", cbb.bytes().size());
-        release_bufs();
+        free_buf(buf);
+        scal_destroy(sh);
         hlthunk_close(fd);
         return 1;
     }
+    // card-side identity check: the SAME descriptor with h289's fixed operand
+    // VAs hashes to the pinned 6e550409…; the submitted CB may differ only in
+    // the four base-address dwords (bytes 0x00..0x20).
+    uint32_t id_desc[DESC_DW];
+    mme_build_mul_desc(id_desc, 0x1001600152040000ull, 0x1001600152060000ull, 0x1001600152080000ull,
+                       0xFC101000u, 8u);
+    cb::builder idcb;
+    idcb.wreg_bulk(0xB008u, id_desc, DESC_DW, cb::barrier::none);
+    idcb.wreg32(0xB004u, 0x3FFu, cb::barrier::none);
+    idcb.align_to(64);
+    if (idcb.bytes().size() != 768) {
+        printf("[H292 FAIL] identity CB %zu != 768 — no submit made\n", idcb.bytes().size());
+        free_buf(buf);
+        scal_destroy(sh);
+        hlthunk_close(fd);
+        return 1;
+    }
+    char     md5_card[33], md5_id[33];
+    ecb::md5_hex(cbb.bytes().data(), cbb.bytes().size(), md5_card);
+    ecb::md5_hex(idcb.bytes().data(), idcb.bytes().size(), md5_id);
+    unsigned diff_bytes = 0, diff_outside_addr = 0;
+    for (size_t i = 0; i < 768; i++) {
+        if (cbb.bytes()[i] != idcb.bytes()[i]) {
+            diff_bytes++;
+            if (i >= 0x20) {
+                diff_outside_addr++;
+            }
+        }
+    }
+    printf("[H292] cb md5=%s identity=%s diff_bytes=%u outside_addr_dwords=%u\n", md5_card, md5_id, diff_bytes,
+           diff_outside_addr);
+
     std::vector<uint8_t> region(REGION_BYTES, 0);
     memcpy(region.data() + 0x820, cbb.bytes().data(), 768);  // recipe_base + 0x820
 
-    bool copied = s.copy_h2d_direct(a_va, a_host.data(), A_BYTES) &&
-                  s.copy_h2d_direct(b_va, b_host.data(), B_BYTES) &&
-                  s.copy_h2d_direct(c_va, c_host.data(), C_BYTES) &&
-                  s.copy_h2d_direct(region_va, region.data(), REGION_BYTES);
+    const bool copied = s.copy_h2d_direct(a_va, a_host.data(), A_BYTES) &&
+                        s.copy_h2d_direct(b_va, b_host.data(), B_BYTES) &&
+                        s.copy_h2d_direct(c_va, c_host.data(), C_BYTES) &&
+                        s.copy_h2d_direct(region_va, region.data(), REGION_BYTES);
     if (!copied) {
         printf("[H292 FAIL] operand/CB copy — no submit made\n");
-        release_bufs();
+        free_buf(buf);
+        scal_destroy(sh);
         hlthunk_close(fd);
         return 1;
     }
     // verify the two copies the dispatch depends on (wrong bytes here would be
-    // a silent wrong answer, so land them before the FW init)
+    // a silent wrong answer)
     {
-        uint8_t back[768] = {};
-        uint8_t a4k[4096] = {};
+        uint8_t    back[768] = {};
+        uint8_t    a4k[4096] = {};
         const bool ok = gaudi_cfg_read_block(fd, region_va + 0x820, back, sizeof(back)) &&
                         gaudi_cfg_read_block(fd, a_va, a4k, sizeof(a4k)) &&
                         memcmp(back, cbb.bytes().data(), sizeof(back)) == 0 &&
@@ -15295,21 +15350,11 @@ int rung_raw_mme() {
         printf("[H292] copy verify: cb/a %s\n", ok ? "MATCH" : "MISMATCH");
         if (!ok) {
             printf("[H292 FAIL] copy did not land — no submit made\n");
-            release_bufs();
+            free_buf(buf);
+            scal_destroy(sh);
             hlthunk_close(fd);
             return 1;
         }
-    }
-
-    // ---- 3. the production FW: scal's init on this fd -----------------------
-    void * sh = nullptr;
-    const int init_rc = scal_init(fd, ":/default.json", &sh, nullptr);
-    printf("[H292] scal_init rc=%d\n", init_rc);
-    if (init_rc != 0) {
-        printf("[H292 FAIL] scal_init refused — no submit made\n");
-        release_bufs();
-        hlthunk_close(fd);
-        return 1;
     }
 
     // ---- 4. the backend entry point: launcher::launch on the raw form ------
@@ -15319,8 +15364,8 @@ int rung_raw_mme() {
     if (l == nullptr || !l->real_device()) {
         printf("[H292 FAIL] launcher is not the real device (mock fallback) — no submit made\n");
         delete l;
+        free_buf(buf);
         scal_destroy(sh);
-        release_bufs();
         hlthunk_close(fd);
         return 1;
     }
@@ -15415,8 +15460,8 @@ int rung_raw_mme() {
 
     scal_stream::release(fd);  // drop the ccb ring/DCCM maps before scal teardown
     delete l;
+    free_buf(buf);
     scal_destroy(sh);
-    release_bufs();
     hlthunk_close(fd);
     return pass ? 0 : 1;
 }
