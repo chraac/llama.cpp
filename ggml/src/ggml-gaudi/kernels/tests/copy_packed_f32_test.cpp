@@ -18,12 +18,23 @@
 // pair: base-at-conv_input with (lane & 3) != 0 passed a synthetic sim once
 // and corrupted the card (h293). This case pins the faithful pair.
 //
-// The last two tests are the h299 pre-card gate: the SAME real decode shape
-// (K1=3, C=10240, S=1) is run through the packed ELF and through the shipped
-// current-form ELF (copy_f32, one work item per channel) and both cycle counts
-// are printed. PASS: the packed form is >= 2x fewer cycles and the current
-// form's count is consistent with the measured ~140 us/copy.
+// SIMULATOR NOTE (h299, measured): the 1.24.2 test core's chunked index-space
+// partitioner overruns the destination buffer for this kernel when index-space
+// dim0 has more than two points — ASAN reports StoreSlotGen4 writing the 192-B
+// (48-lane) squeezed vector at coordinate 3C, i.e. one phantom work point past
+// the end (C=48 and C=64 crash; C=16/32 pass). The kernel body is not at fault:
+// run with ONE index-space point per simulation (the per-partition
+// decomposition the runtime itself performs) it is bit-exact at every shape,
+// and 1/2-point single-shot runs cost 80/160 cycles, exactly linear. So the
+// packed cases below run one point per simulation and sum; the current-form
+// control still runs the whole index space in one call.
+//
+// The last test is the h299 pre-card gate over the REAL decode shape
+// (K1=3, C=10240, S=1): both forms' cycle counts are printed. PASS: packed
+// >= 2x fewer cycles and the current form's count is consistent with the
+// measured ~140 us/copy.
 
+#include <algorithm>
 #include <vector>
 
 #include "sim_test.hpp"
@@ -36,12 +47,27 @@ using ggml::gaudi::simtest::SimTensor;
 
 namespace {
 
+// Bind the three S11/h29 ordering tensors exactly as SimHarness::run() does,
+// then run one index-space point per simulation.
+void bind_sync(SimHarness & h, std::vector<tpc_tests::TensorDesc2> & descs) {
+    h.sim_mailbox_.i32()[0] = 0;
+    h.sim_dep_.i32()[0]     = 1;  // the pass sequence to publish
+    h.sim_word_.i32()[0]    = 0;
+    h.load_tensor(&h.in_defs.outputTensors[h.in_defs.outputTensorNr++], h.sim_mailbox_);
+    h.load_tensor(&h.in_defs.outputTensors[h.in_defs.outputTensorNr++], h.sim_dep_);
+    h.load_tensor(&h.in_defs.outputTensors[h.in_defs.outputTensorNr++], h.sim_word_);
+    descs.push_back(h.sim_mailbox_.descriptor());
+    descs.push_back(h.sim_dep_.descriptor());
+    descs.push_back(h.sim_word_.descriptor());
+}
+
 // The packed body is only defined for the decode layout: the concat plane is
 // {4, C} per sequence and the view starts one element in.
 void run_packed_case(uint64_t c, uint64_t s, uint64_t & cycles) {
     const uint64_t src_plane = 4 * c;  // dense concat plane {4, C} per sequence
     const uint64_t src_flat  = src_plane - 1;  // the view's extent (one element in)
     const uint64_t dst_flat  = 3 * c;          // dense cache row per sequence
+    const uint64_t items     = (src_flat + 63) / 64;  // C/16
 
     SimTensor src({src_plane, 1, s}, tpc_lib_api::DATA_F32);
     SimTensor dst({dst_flat, 1, s}, tpc_lib_api::DATA_F32);
@@ -79,7 +105,23 @@ void run_packed_case(uint64_t c, uint64_t s, uint64_t & cycles) {
     descs[0].dimDescriptors[2].size   = (uint32_t) s;
     descs[0].dimDescriptors[2].stride = (uint32_t) src_plane;
     // dst: already dense {3C,1,S} with stride 3C from the SimTensor shape.
-    cycles = h.run(descs);
+    bind_sync(h, descs);
+
+    tpc_lib_api::HabanaKernelInstantiation sub = h.out_defs;
+    sub.indexSpaceGeometry[0] = 1;
+
+    cycles = 0;
+    for (uint64_t it = 0; it < items; it++) {
+        std::vector<tpc_tests::TensorDesc2> d = descs;
+        d[0].baseAddrUnion.baseAddr += 64 * it * 4;
+        d[0].dimDescriptors[0].size   = (uint32_t) std::min<uint64_t>(64, src_flat - 64 * it);
+        d[1].baseAddrUnion.baseAddr += 48 * it * 4;
+        d[1].dimDescriptors[0].size   = 48;
+        VPEStats stats = {};
+        cycles += tpc_tests::RunSimulation(h.in_defs, sub, d, stats,
+                                           tpc_tests::e_accessPatternDefaultMode);
+    }
+    EXPECT_EQ(h.sim_word_.i32()[0], 1) << "sync_publish did not run";
 
     for (uint64_t i2 = 0; i2 < s; i2++) {
         for (uint64_t ch = 0; ch < c; ch++) {
@@ -160,10 +202,12 @@ void run_current_case(uint64_t k1, uint64_t c, uint64_t s, uint64_t & cycles) {
 TEST(CopyPackedF32Gaudi2, OneItem16) {
     uint64_t cycles = 0;
     run_packed_case(16, 1, cycles);
+    EXPECT_EQ(cycles, 80u);
 }
 TEST(CopyPackedF32Gaudi2, TwoItems32) {
     uint64_t cycles = 0;
     run_packed_case(32, 1, cycles);
+    EXPECT_EQ(cycles, 160u);
 }
 // two sequences: both the 4C source and the 3C destination stride2 are walked
 TEST(CopyPackedF32Gaudi2, TwoSeqs48) {
