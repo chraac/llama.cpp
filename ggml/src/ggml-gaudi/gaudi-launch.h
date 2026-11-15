@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 #include <vector>
 
@@ -75,6 +76,65 @@ struct gaudi_sync_cfg {
     gaudi_sync_rec rec[3];
 };
 
+// ---------------------------------------------------------------------------
+// h292 — raw command-buffer dispatch: the engine-group transport form
+//
+// The TPC path carries a kernel name + tensor views and the launcher builds the
+// QMAN CB. A non-TPC engine group (the MME today) needs the opposite: the
+// caller supplies the finished CB bytes and names the carrier — engine group,
+// QMAN qid, completion target and the recipe-base slot the engine's static
+// descriptor reads through.
+//
+// All-zero (present == 0) is OFF, and every existing descriptor is
+// zero-initialised (`gaudi_launch_desc d = {};` / `= {}` call sites), so the
+// default descriptor and both launchers' TPC output are byte-identical.
+//
+// The seam is opt-in at launch time via $GGML_GAUDI_RAW_DISPATCH (unset or
+// empty = OFF, the shipped default). With the seam off the device launcher
+// refuses a raw descriptor before any device access, and the mock neither
+// dumps it nor executes it — the TPC control is unchanged.
+//
+// Field meanings, measured on the card (mme-code-research §11.75-§11.81):
+//   cb_dev_va / cb_bytes   the QMAN command buffer the engine executes; the
+//                          static descriptor's transfer target and size
+//   engine_group           SCHED_GROUP_* numbering (0 = MME compute, 1 = TPC);
+//                          must agree with the group the qid maps to
+//   qid                    engine QMAN queue id (16 = dcore0 MME)
+//   target_value           ALLOC_BARRIER_V2 completion count (5 for the MME
+//                          group, 25 for the TPC group); 0 = no barrier
+//   cmpt_group_index       completion group the barrier publishes into
+//                          (scal compute_completion_queue0 = 0)
+//   recipe_base_index      recipe base register 0..7 (0 = PATCHING)
+//   recipe_base_offset     CB byte offset from recipe_base[index]; the recipe
+//                          base itself is cb_dev_va - recipe_base_offset
+//   cpu_index              the static descriptor's cpu_index — a GROUP-RELATIVE
+//                          virtual engine index (eng_arc_cmd_static_desc_v2_t:
+//                          0..N-1, 0xFE = every engine of the dispatched group,
+//                          0xFF = ignored). It is NOT the engine ARC cpu id the
+//                          qid maps to; 0xFE is what h289's measured carrier
+//                          used, so one CB runs on the group's engines.
+// ---------------------------------------------------------------------------
+struct gaudi_raw_dispatch {
+    uint32_t present = 0;
+    uint32_t cb_bytes = 0;
+    uint64_t cb_dev_va = 0;
+    uint32_t engine_group = 0;
+    uint32_t qid = 0;
+    uint32_t target_value = 0;
+    uint32_t cmpt_group_index = 0;
+    uint32_t recipe_base_index = 0;
+    uint32_t recipe_base_offset = 0;
+    uint32_t cpu_index = 0xFE;  // CPU_INDEX_ALL: every engine of the group
+};
+
+// h292: the opt-in gate. Unset or empty = OFF (env_on's off arms are
+// documented as empty assignments; the literal "0" is ON for env_on, so this
+// check deliberately matches only "absent/empty" as OFF).
+inline bool gaudi_raw_dispatch_enabled() {
+    const char * v = std::getenv("GGML_GAUDI_RAW_DISPATCH");
+    return v != nullptr && v[0] != '\0';
+}
+
 struct gaudi_launch_desc {
     const char *      kernel_name;                  // e.g. "ggml_add_f32"; resolved by the launcher
     uint32_t          index_space[GAUDI_MAX_DIMS];  // dim0 = instances, 0 = unused
@@ -86,7 +146,12 @@ struct gaudi_launch_desc {
     // would leave TPCs idle. 0 = use the policy.
     uint32_t          parts_hint;
     gaudi_sync_cfg    sync;  // h234: all-zero (mode 0) = the launcher's records
+    // h292: all-zero (present 0) = the TPC path, byte-identical. The raw form
+    // replaces the kernel/CB build with a prebuilt CB carried to an engine
+    // group; see gaudi_raw_dispatch.
+    gaudi_raw_dispatch raw;
 };
+
 
 // N1/S9: completion sync-object address for one partition of a launch.
 //
@@ -438,5 +503,14 @@ launcher * create_launcher(launch_mode mode = launch_mode::AUTO, int fd = -1);
 // launch CB per op. Returns nullptr when no usable device: callers fall back
 // to the mock launcher.
 launcher * create_hlthunk_launcher(int fd = -1);
+
+// h292: carry one prebuilt CB to the engine group that owns `qid` through the
+// scal ccb-ring transport (implemented in gaudi-scal-stream.cpp, next to
+// gaudi_dispatch_ecb). The qid is mapped to its engine ARC and group, which
+// must agree with raw.engine_group; recipe_base = cb_dev_va - offset. Returns
+// false — before any submission — when the qid is not a TPC/MME launch queue,
+// the group disagrees, or the transport is not available. This is the same
+// entry the launcher's launch() takes for a descriptor carrying `raw`.
+bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw);
 
 }  // namespace ggml::gaudi

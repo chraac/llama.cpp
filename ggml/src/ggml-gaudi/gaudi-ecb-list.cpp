@@ -77,8 +77,57 @@ uint32_t build_dynamic_ecb_list(uint8_t * out, uint32_t out_capacity) {
     return DYNAMIC_LIST_SIZE;
 }
 
+uint32_t build_alloc_barrier_v2(uint8_t * out, uint32_t out_capacity, const alloc_barrier & a) {
+    const uint32_t total = ALLOC_BARRIER_V2_WORDS * 4;
+    if (out == nullptr || out_capacity < total) {
+        return 0;
+    }
+    // sched_arc_cmd_alloc_barrier_v2_t (gaudi2_arc_sched_packets.h):
+    //   opcode:5 | comp_group_index:4 | target_value:14 | rel_so_set:1 |
+    //   allocate_so_set:1 | b2b_exec_with_no_fence:1 | reserved:2 |
+    //   num_engine_group_type:4 ; then engine_group_type[4].
+    const uint32_t word0 = (SCHED_CMD_ALLOC_BARRIER_V2 & 0x1F) |
+                           ((a.comp_group_index & 0xF) << 5) |
+                           ((a.target_value & 0x3FFF) << 9) |
+                           ((a.rel_so_set ? 1u : 0u) << 23) |
+                           ((a.allocate_so_set ? 1u : 0u) << 24) |
+                           ((a.b2b_exec_with_no_fence ? 1u : 0u) << 25) |
+                           ((a.num_engine_group_type & 0xF) << 28);
+    uint32_t word1 = 0;
+    const uint32_t n = a.num_engine_group_type > 4 ? 4 : a.num_engine_group_type;
+    for (uint32_t i = 0; i < n; i++) {
+        word1 |= (a.engine_group_type[i] & 0xFF) << (8 * i);
+    }
+    put_u32(out, 0, word0);
+    put_u32(out, 4, word1);
+    return total;
+}
+
+uint32_t build_dispatch_barrier(uint8_t * out, uint32_t out_capacity, const dispatch_barrier & d) {
+    const uint32_t total = DISPATCH_BARRIER_WORDS * 4;
+    if (out == nullptr || out_capacity < total) {
+        return 0;
+    }
+    // sched_arc_cmd_dispatch_barrier_t:
+    //   opcode:5 | watch_dog_sig_value:15 | reserved:4 |
+    //   num_engine_group_type:8 ; then engine_group_type[4].
+    const uint32_t word0 = (SCHED_CMD_DISPATCH_BARRIER & 0x1F) |
+                           ((d.watchdog & 0x7FFF) << 5) |
+                           ((d.num_engine_group_type & 0xFF) << 24);
+    uint32_t word1 = 0;
+    const uint32_t n = d.num_engine_group_type > 4 ? 4 : d.num_engine_group_type;
+    for (uint32_t i = 0; i < n; i++) {
+        word1 |= (d.engine_group_type[i] & 0xFF) << (8 * i);
+    }
+    put_u32(out, 0, word0);
+    put_u32(out, 4, word1);
+    return total;
+}
+
 uint32_t build_compute_launch(uint8_t * out, uint32_t out_capacity, const compute_launch & launch) {
-    if (out == nullptr || out_capacity < LAUNCH_PROGRAM_SIZE) {
+    const bool     barriers = launch.barriers.present != 0;
+    const uint32_t required = barriers ? LAUNCH_PROGRAM_BARRIER_SIZE : LAUNCH_PROGRAM_SIZE;
+    if (out == nullptr || out_capacity < required) {
         return 0;
     }
     if (launch.recipe_base_index > 7 || launch.dynamic_list_bytes == 0 || launch.static_list_bytes == 0) {
@@ -102,11 +151,27 @@ uint32_t build_compute_launch(uint8_t * out, uint32_t out_capacity, const comput
     if (written == 0) {
         return 0;
     }
+    // scal's packet order (synapse ScalStreamCompute::addAllocBarrierV2 then
+    // addDispatchBarrier): alloc barrier, dispatch, dispatch barrier.
+    if (barriers) {
+        const uint32_t n = build_alloc_barrier_v2(out + written, out_capacity - written, launch.barriers.alloc);
+        if (n == 0) {
+            return 0;
+        }
+        written += n;
+    }
     written += sched_write_dispatch_ecb_list(
         out + written, launch.engine_group,
         /*single_static_chunk=*/launch.static_list_bytes <= STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
         /*single_dynamic_chunk=*/launch.dynamic_list_bytes <= DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE,
         static_offset, /*static_list_eng_offset_bytes=*/0, launch.dynamic_list_core_addr);
+    if (barriers) {
+        const uint32_t n = build_dispatch_barrier(out + written, out_capacity - written, launch.barriers.dispatch);
+        if (n == 0) {
+            return 0;
+        }
+        written += n;
+    }
     return written;
 }
 

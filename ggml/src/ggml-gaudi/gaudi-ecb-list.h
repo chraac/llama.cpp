@@ -96,6 +96,45 @@ uint32_t build_dynamic_ecb_list(uint8_t * out, uint32_t out_capacity);
 // One dispatch to one engine group. All addresses explicitly supplied by the
 // caller (core addrs are 32-bit ARC addresses; recipe_base is a 64-bit device
 // VA fetched by QMAN HW).
+//
+// h292: `barriers.present != 0` splices the two scheduler barrier packets in
+// scal's order (UPDATE_RECIPE_BASE_V2, ALLOC_BARRIER_V2,
+// DISPATCH_COMPUTE_ECB_LIST_V3, DISPATCH_BARRIER). present == 0 reproduces
+// today's 28-byte program byte for byte (pinned by test-gaudi-ecb-list).
+struct alloc_barrier {
+    // sched_arc_cmd_alloc_barrier_v2_t dword0 bit fields
+    uint32_t comp_group_index = 0;      // 4 bits
+    uint32_t target_value = 0;          // 14 bits
+    uint32_t rel_so_set = 0;            // 1 bit
+    uint32_t allocate_so_set = 0;       // 1 bit
+    uint32_t b2b_exec_with_no_fence = 0;// 1 bit
+    uint32_t num_engine_group_type = 0; // 4 bits
+    uint32_t engine_group_type[4] = {}; // dword1, four bytes
+};
+
+struct dispatch_barrier {
+    // sched_arc_cmd_dispatch_barrier_t dword0 bit fields
+    uint32_t watchdog = 0;              // 15 bits, watch_dog_sig_value
+    uint32_t num_engine_group_type = 0; // 8 bits
+    uint32_t engine_group_type[4] = {}; // dword1, four bytes
+};
+
+// Both packets are two dwords: one bit-field word + engine_group_type[4].
+constexpr uint32_t ALLOC_BARRIER_V2_WORDS  = 2;
+constexpr uint32_t DISPATCH_BARRIER_WORDS = 2;
+
+// Write one ALLOC_BARRIER_V2 (8 B). Returns the bytes written, 0 on error.
+uint32_t build_alloc_barrier_v2(uint8_t * out, uint32_t out_capacity, const alloc_barrier & a);
+
+// Write one DISPATCH_BARRIER (8 B). Returns the bytes written, 0 on error.
+uint32_t build_dispatch_barrier(uint8_t * out, uint32_t out_capacity, const dispatch_barrier & d);
+
+struct barrier_cfg {
+    uint32_t present = 0;  // 0 = today's UPDATE+DISPATCH program
+    alloc_barrier alloc;
+    dispatch_barrier dispatch;
+};
+
 struct compute_launch {
     uint64_t recipe_base;             // where the engine fetches the CB from
     uint32_t recipe_base_index;       // recipe base register (0..7)
@@ -104,15 +143,41 @@ struct compute_launch {
     uint32_t static_list_core_addr;   // >= dynamic, 256-byte apart
     uint32_t static_list_bytes;
     uint32_t dynamic_list_bytes;
+    barrier_cfg barriers;             // h292: all-zero = no barrier packets
 };
 
 // UPDATE_RECIPE_BASE_V2 (one address) + DISPATCH_COMPUTE_ECB_LIST_V3.
 constexpr uint32_t LAUNCH_PROGRAM_SIZE =
     (SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 2) * 4 + SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4;  // 16 + 12
+// h292: the same program with the two barrier packets spliced in (44 B).
+constexpr uint32_t LAUNCH_PROGRAM_BARRIER_SIZE =
+    LAUNCH_PROGRAM_SIZE + (ALLOC_BARRIER_V2_WORDS + DISPATCH_BARRIER_WORDS) * 4;
 
 // Writes the ring program; returns its byte size (0 on error). `out` must be
 // 4-byte aligned. The pair is 28 bytes, so a caller keeping all commands
 // inside one 256-byte FW window has ample room.
 uint32_t build_compute_launch(uint8_t * out, uint32_t out_capacity, const compute_launch & launch);
+
+// ---------------------------------------------------------------------------
+// h292 — engine ARC cpu id -> scal scheduler group
+//
+// The ccb-ring packets name the scal/SCHED_GROUP_* numbering, not the BFM
+// ENG_GROUP_* (they agree for MME and TPC and differ for PDMA, which this
+// backend does not dispatch). The TPC range includes ARC30, the isolated 25th
+// TPC (gaudi2_queue_to_arc_cpu(qid 44)); the MME range is ARC31/32
+// (dcore0/dcore2 engine QMANs). Everything else — PDMA, EDMA, the MME-slave
+// Scheduler ARCs 4/5 — is not a launch target of this transport.
+constexpr uint32_t SCHED_GROUP_NONE = 0xFFFFFFFFu;
+
+inline uint32_t sched_group_for_arc_cpu(uint32_t cpu) {
+    if (cpu == CPU_ID_MME_QMAN_ARC0 || cpu == CPU_ID_MME_QMAN_ARC0 + 1) {
+        return SCHED_GROUP_MME_COMPUTE;
+    }
+    if (cpu >= CPU_ID_TPC_QMAN_ARC0 && cpu <= CPU_ID_TPC_QMAN_ARC24) {
+        return SCHED_GROUP_TPC_COMPUTE;
+    }
+    return SCHED_GROUP_NONE;
+}
+
 
 }  // namespace ggml::gaudi::ecb

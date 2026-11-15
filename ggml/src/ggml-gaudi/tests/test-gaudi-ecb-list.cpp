@@ -27,6 +27,7 @@
 // createSingleValidEcbList()/DispatchComputeEcbListPkt produce.
 
 #include "gaudi-ecb-list.h"
+#include "gaudi-launch.h"  // h292: the raw-dispatch contract defaults
 
 #include <gtest/gtest.h>
 
@@ -228,4 +229,208 @@ TEST(GaudiEcbList, LaunchProgramFitsOneRingWindow) {
     // the 28-byte pair must fit well inside a single 256-byte FW window so
     // submit_cb() never has to split it
     EXPECT_LE(ecb::LAUNCH_PROGRAM_SIZE, SCHED_ARC_CCB_STREAM_BUFF_SIZE);
+}
+
+// ---------------------------------------------------------------------------
+// h292 — the two scheduler barrier packets, byte-pinned per the vendored
+// sched_arc_cmd_* layouts (gaudi2_arc_sched_packets.h) and the reference
+// encoders (scal sched_pkts.cpp AllocBarrierV2bPkt / DispatchBarrierPkt).
+// ---------------------------------------------------------------------------
+
+TEST(GaudiEcbList, AllocBarrierV2MmeGolden) {
+    ecb::alloc_barrier a;
+    a.comp_group_index         = 0;
+    a.target_value             = 5;   // 2 MME engines x 2 signals + force_order
+    a.rel_so_set               = 1;
+    a.allocate_so_set          = 1;
+    a.num_engine_group_type    = 1;
+    a.engine_group_type[0]     = SCHED_GROUP_MME_COMPUTE;
+
+    uint8_t buf[8] = {};
+    ASSERT_EQ(ecb::build_alloc_barrier_v2(buf, sizeof(buf), a), 8u);
+    // opcode 6 | comp_group 0 | target 5 << 9 | rel<<23 | alloc<<24 | n<<28
+    const uint8_t golden[] = { 0x06, 0x0A, 0x80, 0x11, 0x00, 0x00, 0x00, 0x00 };
+    ASSERT_EQ(0, memcmp(buf, golden, sizeof(golden)));
+}
+
+TEST(GaudiEcbList, AllocBarrierV2TpcGolden) {
+    ecb::alloc_barrier a;
+    a.comp_group_index      = 0;
+    a.target_value          = 25;  // 24 TPC engines + force_order
+    a.rel_so_set            = 1;
+    a.allocate_so_set       = 1;
+    a.num_engine_group_type = 1;
+    a.engine_group_type[0]  = SCHED_GROUP_TPC_COMPUTE;
+
+    uint8_t buf[8] = {};
+    ASSERT_EQ(ecb::build_alloc_barrier_v2(buf, sizeof(buf), a), 8u);
+    const uint8_t golden[] = { 0x06, 0x32, 0x80, 0x11, 0x01, 0x00, 0x00, 0x00 };
+    ASSERT_EQ(0, memcmp(buf, golden, sizeof(golden)));
+}
+
+TEST(GaudiEcbList, DispatchBarrierGolden) {
+    ecb::dispatch_barrier d;
+    d.num_engine_group_type = 1;
+    d.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;  // 0
+
+    uint8_t buf[8] = {};
+    ASSERT_EQ(ecb::build_dispatch_barrier(buf, sizeof(buf), d), 8u);
+    // opcode 3 | watchdog 0 | num 1 << 24
+    const uint8_t mme[] = { 0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00 };
+    ASSERT_EQ(0, memcmp(buf, mme, sizeof(mme)));
+
+    d.engine_group_type[0] = SCHED_GROUP_TPC_COMPUTE;  // 1
+    ASSERT_EQ(ecb::build_dispatch_barrier(buf, sizeof(buf), d), 8u);
+    const uint8_t tpc[] = { 0x03, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00 };
+    ASSERT_EQ(0, memcmp(buf, tpc, sizeof(tpc)));
+
+    // tiny buffer is refused, not truncated
+    EXPECT_EQ(0u, ecb::build_dispatch_barrier(buf, 7, d));
+    EXPECT_EQ(0u, ecb::build_alloc_barrier_v2(nullptr, 8, ecb::alloc_barrier{}));
+}
+
+// The launch program with the barrier packets spliced in, MME group / target 5.
+TEST(GaudiEcbList, ComputeLaunchWithMmeBarriersGolden) {
+    ecb::compute_launch l = {};
+    l.recipe_base            = ARC_HOST_WINDOW_HPAGE + CORE_REGION_PCI;  // 0xFFF0F80090000000
+    l.recipe_base_index      = RECIPE_IDX_PATCHING;
+    l.engine_group           = SCHED_GROUP_MME_COMPUTE;
+    l.dynamic_list_core_addr = CORE_REGION_PCI + 0x10000;
+    l.static_list_core_addr  = CORE_REGION_PCI + 0x10100;
+    l.static_list_bytes      = ECB_CHUNK_SIZE;
+    l.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
+    l.barriers.present                     = 1;
+    l.barriers.alloc.comp_group_index      = 0;
+    l.barriers.alloc.target_value          = 5;
+    l.barriers.alloc.rel_so_set            = 1;
+    l.barriers.alloc.allocate_so_set       = 1;
+    l.barriers.alloc.num_engine_group_type = 1;
+    l.barriers.alloc.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;
+    l.barriers.dispatch.num_engine_group_type = 1;
+    l.barriers.dispatch.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;
+
+    uint8_t buf[ecb::LAUNCH_PROGRAM_BARRIER_SIZE] = {};
+    ASSERT_EQ(ecb::build_compute_launch(buf, sizeof(buf), l), ecb::LAUNCH_PROGRAM_BARRIER_SIZE);
+    ASSERT_EQ(ecb::LAUNCH_PROGRAM_BARRIER_SIZE, 44u);
+
+    const uint8_t golden[] = {
+        // UPDATE_RECIPE_BASE_V2: opcode 9, 1 addr, 1 group, index 0
+        0x29, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,  // engine_group_type[0] = MME
+        0x00, 0x00, 0x00, 0x90, 0x00, 0xF8, 0xF0, 0xFF,  // recipe base LE
+        // ALLOC_BARRIER_V2: group 0, target 5, rel+alloc
+        0x06, 0x0A, 0x80, 0x11, 0x00, 0x00, 0x00, 0x00,
+        // DISPATCH_COMPUTE_ECB_LIST_V3: group 0, single static + dynamic
+        0x07, 0xC0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x90, 0x00,
+        // DISPATCH_BARRIER: group 0
+        0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    };
+    ASSERT_EQ(0, memcmp(buf, golden, sizeof(golden)));
+
+    // every output byte is pinned: flip one at a time and the compare fails
+    for (size_t i = 0; i < sizeof(golden); i++) {
+        uint8_t perturbed[sizeof(golden)];
+        memcpy(perturbed, golden, sizeof(golden));
+        perturbed[i] ^= 0x01;
+        EXPECT_NE(0, memcmp(buf, perturbed, sizeof(golden))) << "byte " << i;
+    }
+}
+
+// The same program for the TPC group with its measured target (25); the only
+// fields that move are the two group bytes and the barrier target.
+TEST(GaudiEcbList, ComputeLaunchWithTpcBarriersGolden) {
+    ecb::compute_launch l = {};
+    l.recipe_base            = ARC_HOST_WINDOW_HPAGE + CORE_REGION_PCI;
+    l.recipe_base_index      = RECIPE_IDX_PATCHING;
+    l.engine_group           = SCHED_GROUP_TPC_COMPUTE;
+    l.dynamic_list_core_addr = CORE_REGION_PCI + 0x10000;
+    l.static_list_core_addr  = CORE_REGION_PCI + 0x10100;
+    l.static_list_bytes      = ECB_CHUNK_SIZE;
+    l.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
+    l.barriers.present                     = 1;
+    l.barriers.alloc.target_value          = 25;
+    l.barriers.alloc.rel_so_set            = 1;
+    l.barriers.alloc.allocate_so_set       = 1;
+    l.barriers.alloc.num_engine_group_type = 1;
+    l.barriers.alloc.engine_group_type[0]  = SCHED_GROUP_TPC_COMPUTE;
+    l.barriers.dispatch.num_engine_group_type = 1;
+    l.barriers.dispatch.engine_group_type[0]  = SCHED_GROUP_TPC_COMPUTE;
+
+    uint8_t buf[ecb::LAUNCH_PROGRAM_BARRIER_SIZE] = {};
+    ASSERT_EQ(ecb::build_compute_launch(buf, sizeof(buf), l), ecb::LAUNCH_PROGRAM_BARRIER_SIZE);
+    uint32_t w[11];
+    memcpy(w, buf, sizeof(w));
+    EXPECT_EQ(0x00000129u, w[0]);   // update: index 0
+    EXPECT_EQ(0x00000001u, w[1]);   // group TPC
+    EXPECT_EQ(0x11803206u, w[4]);   // alloc: target 25, group TPC
+    EXPECT_EQ(0x00000001u, w[5]);
+    EXPECT_EQ(0x0000C407u, w[6]);   // dispatch: group TPC, single+single
+    EXPECT_EQ(0x01000003u, w[9]);   // dispatch barrier
+    EXPECT_EQ(0x00000001u, w[10]);
+}
+
+// OFF arm: the all-zero barrier config is today's 28-byte program, byte for
+// byte — the same vector ComputeLaunchGolden pins. This is the control that
+// proves the seam did not touch the shipped TPC program.
+TEST(GaudiEcbList, ComputeLaunchBarrierOffIsTodayBytes) {
+    ecb::compute_launch l = {};
+    l.recipe_base            = ARC_HOST_WINDOW_HPAGE + CORE_REGION_PCI;
+    l.recipe_base_index      = 0;
+    l.engine_group           = SCHED_GROUP_TPC_COMPUTE;
+    l.dynamic_list_core_addr = CORE_REGION_PCI + 0x10000;
+    l.static_list_core_addr  = CORE_REGION_PCI + 0x10100;
+    l.static_list_bytes      = ECB_CHUNK_SIZE;
+    l.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
+    ASSERT_EQ(0u, l.barriers.present);
+
+    uint8_t buf[ecb::LAUNCH_PROGRAM_BARRIER_SIZE] = {};
+    ASSERT_EQ(ecb::build_compute_launch(buf, sizeof(buf), l), ecb::LAUNCH_PROGRAM_SIZE);
+    const uint8_t golden[] = {
+        0x29, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x90, 0x00, 0xF8, 0xF0, 0xFF,
+        0x07, 0xC4, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x90, 0x00,
+    };
+    ASSERT_EQ(0, memcmp(buf, golden, sizeof(golden)));
+
+    // a barrier-present program needs the larger buffer and is refused without it
+    l.barriers.present = 1;
+    EXPECT_EQ(0u, ecb::build_compute_launch(buf, ecb::LAUNCH_PROGRAM_SIZE, l));
+}
+
+// Item 2's table: qid -> engine ARC cpu -> scal scheduler group. Every row is
+// sourced from gaudi-arc-cmds.h's queue table; nothing here is guessed.
+TEST(GaudiEcbList, QidToSchedGroupTable) {    struct row { uint32_t qid; uint32_t cpu; uint32_t group; const char * src; };
+    static const row rows[] = {
+        { 16,  CPU_ID_MME_QMAN_ARC0, SCHED_GROUP_MME_COMPUTE, "dcore0 MME qid block 16..19" },
+        { 19,  CPU_ID_MME_QMAN_ARC0, SCHED_GROUP_MME_COMPUTE, "dcore0 MME stream 3" },
+        { 92,  CPU_ID_MME_QMAN_ARC1, SCHED_GROUP_MME_COMPUTE, "dcore2 MME qid block 92..95" },
+        { 20,  CPU_ID_TPC_QMAN_ARC0, SCHED_GROUP_TPC_COMPUTE, "dcore0 tpc0 launch queue" },
+        { 44,  CPU_ID_TPC_QMAN_ARC24, SCHED_GROUP_TPC_COMPUTE, "the isolated 25th TPC" },
+        { 60,  CPU_ID_TPC_QMAN_ARC0 + 6, SCHED_GROUP_TPC_COMPUTE, "dcore1 tpc0" },
+        { 132, CPU_ID_TPC_QMAN_ARC0 + 18, SCHED_GROUP_TPC_COMPUTE, "dcore3 tpc0" },
+        { 56,  CPU_ID_SCHED_ARC4, ecb::SCHED_GROUP_NONE, "MME-slave scheduler ARC4, not a launch queue" },
+        { 0,   CPU_ID_PDMA_QMAN_ARC0, ecb::SCHED_GROUP_NONE, "PDMA is not a compute group here" },
+        { 260, GAUDI2_ARC_CPU_INVALID, ecb::SCHED_GROUP_NONE, "CPU PQ" },
+    };
+    for (const row & r : rows) {
+        const uint32_t cpu = gaudi2_queue_to_arc_cpu(r.qid);
+        EXPECT_EQ(r.cpu, cpu) << r.src << " (qid " << r.qid << ")";
+        EXPECT_EQ(r.group, ecb::sched_group_for_arc_cpu(cpu)) << r.src << " (qid " << r.qid << ")";
+    }
+}
+
+// h292: the contract's defaults and the static descriptor's cpu_index.
+// eng_arc_cmd_static_desc_v2_t carries a GROUP-RELATIVE virtual engine index
+// (0..N-1, 0xFE = all, 0xFF = ignored), not the engine ARC cpu id — so the raw
+// form's default is CPU_INDEX_ALL, the value h289's measured carrier used.
+TEST(GaudiEcbList, RawDispatchContractDefaults) {
+    const ggml::gaudi::gaudi_raw_dispatch r;
+    EXPECT_EQ(0u, r.present);       // the seam is OFF by default
+    EXPECT_EQ(0xFEu, r.cpu_index);  // CPU_INDEX_ALL: every engine of the group
+    EXPECT_EQ(0u, r.target_value);  // no barrier unless the caller asks for one
+
+    const uint32_t w0 = ecb_static_desc_word0(r.cpu_index, 768, 0, false);
+    EXPECT_EQ(0xFEu, (w0 >> 8) & 0xFFu);       // cpu_index, group-relative
+    EXPECT_EQ(768u, (w0 >> 16) & 0x1FFFu);     // transfer size in BYTES
+    EXPECT_EQ(0x0300FE04u, w0);                // static desc, CPU_INDEX_ALL
 }

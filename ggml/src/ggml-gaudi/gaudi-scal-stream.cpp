@@ -28,6 +28,7 @@
 #include "gaudi-arc-cmds.h"
 #include "gaudi-ecb-list.h"
 #include "gaudi-hlthunk-session.h"
+#include "gaudi-launch.h"  // h292: gaudi_raw_dispatch (the launcher contract)
 #include "gaudi-sched-arc.h"
 
 #include "ggml-impl.h"
@@ -423,22 +424,36 @@ bool scal_stream::submit_packet(const void * pkt, uint32_t size, std::string * e
 // transport-routing dispatch
 // ---------------------------------------------------------------------------
 
-bool gaudi_dispatch_ecb(int fd, uint64_t cb_dev_va, uint32_t cb_size, uint32_t qid) {
-    if (gaudi_submit_transport_from_env() != submit_transport::stream) {
-        return gaudi_sched_arc_dispatch_ecb(fd, cb_dev_va, cb_size, qid);
-    }
+namespace {
 
-    // the ccb path launches on TPC groups only: SCHED_GROUP_* and the BFM
-    // ENG_GROUP_* numbering disagree for PDMA (4 vs 8), and nothing in this
-    // backend dispatches there today
-    const uint32_t cpu = gaudi2_queue_to_arc_cpu(qid);
-    if (cpu < CPU_ID_TPC_QMAN_ARC0 || cpu > CPU_ID_TPC_QMAN_ARC24) {
-        GGML_LOG_ERROR("ggml-gaudi: scal-stream: qid %u is not a TPC launch queue\n", qid);
+// The fields one ccb-ring dispatch needs. `target_value == 0` = no barrier
+// packets (today's TPC program); otherwise the ALLOC/DISPATCH barrier pair is
+// spliced in with `engine_group` as its only group.
+struct ecb_dispatch_cfg {
+    uint64_t cb_dev_va        = 0;
+    uint32_t cb_size          = 0;
+    uint32_t cpu              = CPU_ID_INVALID;
+    uint32_t group            = ecb::SCHED_GROUP_NONE;
+    uint32_t target_value     = 0;
+    uint32_t cmpt_group_index = 0;
+    uint32_t recipe_base_index = RECIPE_IDX_PATCHING;
+    uint32_t recipe_base_offset = 0;
+    // The static descriptor's cpu_index is group-relative (0..N-1, 0xFE = all,
+    // 0xFF = ignored), NOT the engine ARC cpu id `cpu` above. The legacy TPC
+    // path keeps its historical value (`cpu`) so its bytes do not move; the
+    // raw form supplies its own.
+    uint32_t static_cpu_index = 0xFFFFFFFFu;  // unset -> use `cpu` (legacy form)
+};
+
+bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
+    if (c.cb_dev_va == 0 || c.cb_size == 0 || c.cb_size > 0x1FFF) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: bad ECB (va 0x%llx size %u)\n", (unsigned long long) c.cb_dev_va,
+                       c.cb_size);
         return false;
     }
-    if (cb_dev_va == 0 || cb_size == 0 || cb_size > 0x1FFF) {
-        GGML_LOG_ERROR("ggml-gaudi: scal-stream: bad ECB (va 0x%llx size %u)\n", (unsigned long long) cb_dev_va,
-                       cb_size);
+    if (c.cb_dev_va < c.recipe_base_offset) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: cb va 0x%llx below recipe offset 0x%x\n",
+                       (unsigned long long) c.cb_dev_va, c.recipe_base_offset);
         return false;
     }
 
@@ -455,26 +470,109 @@ bool gaudi_dispatch_ecb(int fd, uint64_t cb_dev_va, uint32_t cb_size, uint32_t q
     if (ecb::build_dynamic_ecb_list(area, ss->ecb_area_size()) == 0) {
         return false;
     }
-    const ecb::static_desc desc = { cb_size, RECIPE_IDX_PATCHING, /*addr_offset=*/0, cpu };
+    const ecb::static_desc desc = { c.cb_size, c.recipe_base_index, c.recipe_base_offset,
+                                    c.static_cpu_index != 0xFFFFFFFFu ? c.static_cpu_index : c.cpu };
     if (ecb::build_static_ecb_list(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
                                    ss->ecb_area_size() - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, &desc, 1) == 0) {
         return false;
     }
 
     ecb::compute_launch launch = {};
-    launch.recipe_base            = cb_dev_va;
-    launch.recipe_base_index      = RECIPE_IDX_PATCHING;
-    launch.engine_group           = SCHED_GROUP_TPC_COMPUTE;
+    launch.recipe_base            = c.cb_dev_va - c.recipe_base_offset;
+    launch.recipe_base_index      = c.recipe_base_index;
+    launch.engine_group           = c.group;
     launch.dynamic_list_core_addr = dyn_core;
     launch.static_list_core_addr  = stat_core;
     launch.static_list_bytes      = ECB_CHUNK_SIZE;
     launch.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
+    if (c.target_value != 0) {
+        // scal's AddAllocBarrierForLaunch + AddDispatchBarrier: the count is
+        // the stream's engine total (MME 5 = 2 engines x 2 signals +
+        // force_order; TPC 25 = 24 engines + force_order), the SO set is
+        // allocated and released in the same packet, and the dispatch barrier
+        // carries no watchdog (production's TDR value is not ours).
+        launch.barriers.present                        = 1;
+        launch.barriers.alloc.comp_group_index         = c.cmpt_group_index;
+        launch.barriers.alloc.target_value             = c.target_value;
+        launch.barriers.alloc.rel_so_set               = 1;
+        launch.barriers.alloc.allocate_so_set          = 1;
+        launch.barriers.alloc.num_engine_group_type    = 1;
+        launch.barriers.alloc.engine_group_type[0]     = c.group;
+        launch.barriers.dispatch.num_engine_group_type = 1;
+        launch.barriers.dispatch.engine_group_type[0]  = c.group;
+    }
 
-    uint8_t program[ecb::LAUNCH_PROGRAM_SIZE] = {};
-    if (ecb::build_compute_launch(program, sizeof(program), launch) != sizeof(program)) {
+    uint8_t program[ecb::LAUNCH_PROGRAM_BARRIER_SIZE] = {};
+    const uint32_t n = ecb::build_compute_launch(program, sizeof(program), launch);
+    if (n == 0) {
         return false;
     }
-    return ss->submit_packet(program, sizeof(program));
+    return ss->submit_packet(program, n);
+}
+
+}  // namespace
+
+bool gaudi_dispatch_ecb(int fd, uint64_t cb_dev_va, uint32_t cb_size, uint32_t qid) {
+    if (gaudi_submit_transport_from_env() != submit_transport::stream) {
+        return gaudi_sched_arc_dispatch_ecb(fd, cb_dev_va, cb_size, qid);
+    }
+
+    // h292: the group is derived from the queue (qid -> engine ARC -> scal
+    // group) instead of being pinned to TPC. The TPC range is unchanged —
+    // ARC6..ARC30 including the isolated 25th TPC; the MME engine QMANs
+    // (ARC31/32) are now accepted, everything else (PDMA/EDMA/scheduler ARCs)
+    // is still rejected. The program itself is today's 28-byte form.
+    const uint32_t cpu   = gaudi2_queue_to_arc_cpu(qid);
+    const uint32_t group = ecb::sched_group_for_arc_cpu(cpu);
+    if (cpu == GAUDI2_ARC_CPU_INVALID || group == ecb::SCHED_GROUP_NONE) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: qid %u is not a TPC/MME launch queue\n", qid);
+        return false;
+    }
+
+    ecb_dispatch_cfg cfg;
+    cfg.cb_dev_va = cb_dev_va;
+    cfg.cb_size   = cb_size;
+    cfg.cpu       = cpu;
+    cfg.group     = group;
+    return dispatch_ecb_stream(fd, cfg);
+}
+
+bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw) {
+    if (raw.present == 0) {
+        return false;
+    }
+    const uint32_t cpu   = gaudi2_queue_to_arc_cpu(raw.qid);
+    const uint32_t group = ecb::sched_group_for_arc_cpu(cpu);
+    if (cpu == GAUDI2_ARC_CPU_INVALID || group == ecb::SCHED_GROUP_NONE) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: raw qid %u is not a TPC/MME launch queue\n", raw.qid);
+        return false;
+    }
+    if (raw.engine_group != group) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: raw qid %u maps to group %u, contract says %u\n", raw.qid, group,
+                       raw.engine_group);
+        return false;
+    }
+    if (raw.recipe_base_index > 7 || raw.cb_bytes == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: raw form out of range (index %u, cb %u B)\n",
+                       raw.recipe_base_index, raw.cb_bytes);
+        return false;
+    }
+
+    ecb_dispatch_cfg cfg;
+    cfg.cb_dev_va          = raw.cb_dev_va;
+    cfg.cb_size            = raw.cb_bytes;
+    cfg.cpu                = cpu;
+    cfg.group              = group;
+    cfg.target_value       = raw.target_value;
+    cfg.cmpt_group_index   = raw.cmpt_group_index;
+    cfg.recipe_base_index  = raw.recipe_base_index;
+    cfg.recipe_base_offset = raw.recipe_base_offset;
+    cfg.static_cpu_index   = raw.cpu_index;
+    GGML_LOG_INFO("ggml-gaudi: scal-stream: raw dispatch qid %u cpu %u group %u cb 0x%llx/%u B "
+                  "target %u static_cpu %u recipe[%u]+0x%x\n",
+                  raw.qid, cpu, group, (unsigned long long) raw.cb_dev_va, raw.cb_bytes, raw.target_value,
+                  raw.cpu_index, raw.recipe_base_index, raw.recipe_base_offset);
+    return dispatch_ecb_stream(fd, cfg);
 }
 
 }  // namespace ggml::gaudi

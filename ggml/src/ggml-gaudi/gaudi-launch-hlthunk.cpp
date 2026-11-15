@@ -450,6 +450,24 @@ class hlthunk_launcher final : public launcher {
         if (!ready()) {
             return -1;
         }
+        // h292: the raw-dispatch form, reached through the same launcher entry
+        // a MUL_MAT uses. All-zero raw (present 0) is the TPC path below and
+        // builds exactly the same CB/program as before this form existed. The
+        // seam is opt-in: with $GGML_GAUDI_RAW_DISPATCH off a raw descriptor is
+        // refused here, before any device access, so the MME branch is
+        // unreachable from the shipped default.
+        if (d.raw.present != 0) {
+            if (!gaudi_raw_dispatch_enabled()) {
+                GGML_LOG_ERROR("ggml-gaudi: %s: raw dispatch present but GGML_GAUDI_RAW_DISPATCH is off\n",
+                               d.kernel_name != nullptr ? d.kernel_name : "(raw)");
+                return -1;
+            }
+            const bool ok = gaudi_dispatch_ecb_raw(fd_, d.raw);
+            GGML_LOG_INFO("ggml-gaudi: raw dispatch group %u qid %u target %u cb 0x%llx/%u B -> %s\n",
+                          d.raw.engine_group, d.raw.qid, d.raw.target_value,
+                          (unsigned long long) d.raw.cb_dev_va, d.raw.cb_bytes, ok ? "submitted" : "FAILED");
+            return ok ? 0 : -1;
+        }
         const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: launch trace: %s entry\n", d.kernel_name);
