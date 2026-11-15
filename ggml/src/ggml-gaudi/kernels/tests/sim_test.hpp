@@ -245,7 +245,32 @@ class SimHarness {
     }
 
     // index-space mapping fuzz mode (design-notes §9.4): re-runs the kernel
-    // with the index space sliced the way the runtime might partition it
+    // with the index space sliced the way the runtime might partition it.
+    //
+    // SIMULATOR OVERRUN (h299, measured; read before writing a test that feeds
+    // the WHOLE index space in one call):
+    //
+    //   1.24.2 test core's chunked index-space partitioner overruns the
+    //   destination for COPIED/PACKED (partial-vector) stores once index-space
+    //   dim0 has more than two points. Evidence, copy_packed_f32 (48-lane
+    //   squeezed store): one whole-index-space RunSimulation is bit-exact at
+    //   C=16/32 (1/2 points, 80/160 cycles, exactly linear) and ASAN reports
+    //   StoreSlotGen4 writing the 192-B squeezed vector at coordinate 3C — one
+    //   phantom work point past the end of the 576-B dst — at C=48/64 (3/4
+    //   points). The kernel body is not at fault.
+    //
+    //   WORKAROUND (do not modify the vendored simulator): drive ONE
+    //   index-space point per RunSimulation and sum the cycles, i.e. the
+    //   per-partition decomposition the runtime itself performs. See
+    //   copy_packed_f32_test.cpp run_packed_case(), which pins
+    //   sub.indexSpaceGeometry[0] = 1 and loops. A single-shot whole-index-space
+    //   call is safe only for kernels whose body stores a full vector per point.
+    //
+    //   No assert is added here: this harness boundary cannot distinguish the
+    //   hazardous cases, and a blanket "refuse >2 points in one call" rule
+    //   would break existing green tests that legitimately exceed it (add_f32
+    //   Large1000 = ceil(1000/64) = 16 points on dim0; mul_f32 257x3 = 5).
+    //   The hazard is a partial-vector store, not the point count alone.
     unsigned int run(std::vector<tpc_tests::TensorDesc2> &            descriptors,
                      tpc_tests::IndexSpaceMappingTest_t               mode =
                          tpc_tests::e_accessPatternDefaultMode) {

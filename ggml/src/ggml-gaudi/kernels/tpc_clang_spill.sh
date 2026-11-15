@@ -45,7 +45,21 @@ if [ -z "$log" ]; then
     exit $?
 fi
 
-"$real" -mllvm -spill-count "$@" >"$log" 2>&1
+# Publish the report atomically (h303): the POST_BUILD
+# check_spill_counts.cmake globs *.spill.txt while the default parallel build
+# may still be running another tpc-clang. A truncating redirect let the gate
+# read a half-written report and FATAL on a missing "SLM used" line. Write to
+# "<log>.tmp.$$" (never matched by *.spill.txt) and rename on success, so a
+# reader sees either the previous full report or the new one, never a partial.
+log_tmp="${log}.tmp.$$"
+"$real" -mllvm -spill-count "$@" >"$log_tmp" 2>&1
 st=$?
+if [ "$st" -ne 0 ]; then
+    # keep the diagnostics, but never publish a partial report
+    cat "$log_tmp"
+    rm -f "$log_tmp"
+    exit "$st"
+fi
+mv -f "$log_tmp" "$log"
 cat "$log"
-exit $st
+exit 0
