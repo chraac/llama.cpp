@@ -15892,21 +15892,48 @@ int rung_raw_mme() {
     const uint32_t c31_base = CCB_DEFAULT_STREAM_ID * CCB_T_DWORDS * 4;
     uint32_t       ctxt31   = 0;
     ss->read_dccm(c31_base + CCB_FIELD_CTXT, &ctxt31, sizeof(ctxt31));
+
+    // h310: the FW's per-stream context block. ccb[31].ctxt is the DCCM byte
+    // offset of a ccb_ctxt_t (qman_fw/engines-arc/include/gaudi2_arc_host_packets.h:28):
+    //   +0 dccm_offset  the FW's DCCM CCB staging buffer (SCHED_ARC_CCB_STREAM_BUFF_SIZE*2 = 512 B)
+    //   +4 dccm_ci      advances when the FW completes processing a scheduler command
+    //   +8 dccm_pi      advances when the FW completes the host->DCCM DMA
+    // The FW's record stride is 0x38 (h301: id 31 -> 0x5c68, id 1 -> 0x55d8),
+    // so dump the whole record; the named fields are its first three dwords.
+    // Base 0 is not a valid context (the FW family starts at 0x55a0), so a 0
+    // ctxt reads as UNREAD rather than dumping ccb[] as if it were a context.
+    constexpr uint32_t CTXT_DWORDS = 0x38 / 4;
+    auto ctxt_dump = [&](const char * tag) {
+        uint32_t   base            = 0;
+        const bool base_ok         = ss->read_dccm(c31_base + CCB_FIELD_CTXT, &base, sizeof(base)) && base != 0;
+        uint32_t   blk[CTXT_DWORDS] = {};
+        const bool ok              = base_ok && ss->read_dccm(base, blk, sizeof(blk));
+        printf("[H310] ctxt %-13s base=0x%08x %s dccm_offset=0x%08x dccm_ci=%u dccm_pi=%u |", tag, base,
+               ok ? "read" : "UNREAD", blk[0], blk[1], blk[2]);
+        for (uint32_t i = 0; i < CTXT_DWORDS; i++) {
+            printf(" %08x", ok ? blk[i] : 0);
+        }
+        printf("\n");
+    };
+
     if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &ss_err, ring_core, 0x10000u)) {
         printf("[H301 FAIL] register_ring(31): %s\n", ss_err.c_str());
         return finish(1);
     }
+    ctxt_dump("pre-db1");
     if (!ss->doorbell(np, &ss_err)) {
         printf("[H301 FAIL] doorbell(31): %s\n", ss_err.c_str());
         return finish(1);
     }
+    ctxt_dump("post-db1-now");
     printf("[H301] arm1: ring 0x%08x/65536 on stream %u, PI=%u, ctxt preserved 0x%08x\n", ring_core,
            CCB_DEFAULT_STREAM_ID, np, ctxt31);
 
     // ---- 6b. h301: both ccb entries, including the ctxt dword --------------
     // ccb[0] is the stream scal programmed (setStreamBuffer writes only
     // addr+size; the ctxt dword is whatever the FW image/scal left there).
-    // ccb[31] is the backend's: register_ring writes addr, size AND ctxt=0.
+    // ccb[31] is the backend's: register_ring writes addr and size; the FW
+    // owns the ctxt dword (h308 stopped clobbering it).
     // If ccb[0].ctxt is nonzero while ccb[31].ctxt is 0, the FW's per-stream
     // DCCM staging offset is the third suspect; if both are 0, ctxt is unused
     // and the stream-id/priority path is the only one left.
@@ -15930,30 +15957,31 @@ int rung_raw_mme() {
             .count();
     printf("[H295] launch completion wait=%d at target %u (group %u) after %llu ms\n", wl, target + 1,
            cgi.index_in_scheduler, (unsigned long long) waited_ms);
+    ctxt_dump("post-db1-wait");
 
-    // arm 2 fires only if arm 1 missed: a configured compute id scal never
-    // programmed a buffer for (scal does not call setStreamBuffer at init).
+    // arm 2 (h310): re-arm ONLY ccb[31].ccb_addr (the FW-owned ctxt dword and
+    // the size stay), keep the ring content identical, and ring a second
+    // doorbell with the same PI. A PI-delta FW stages nothing (dccm_pi stays);
+    // a doorbell-triggered FW advances dccm_pi by another np bytes. Guarded by
+    // wl != 0 (h308: arm 1 always misses) so a successful launch is not re-rung.
     int wl2 = -99;
     if (wl != 0) {
-        const uint32_t c1_base = 1u * CCB_T_DWORDS * 4;
-        uint32_t       ctxt1   = 0;
-        ss->read_dccm(c1_base + CCB_FIELD_CTXT, &ctxt1, sizeof(ctxt1));
-        if (!ss->register_ring(1, &ss_err)) {
-            printf("[H301 FAIL] register_ring(1): %s\n", ss_err.c_str());
+        if (!ss->write_dccm32(c31_base + CCB_FIELD_ADDR, ring_core)) {
+            printf("[H310 FAIL] re-arm ccb_addr(31)\n");
             return finish(1);
         }
-        ss->write_dccm32(c1_base + CCB_FIELD_ADDR, ring_core);
-        ss->write_dccm32(c1_base + CCB_FIELD_SIZE, 0x10000u);
-        ss->write_dccm32(c1_base + CCB_FIELD_CTXT, ctxt1);
+        ctxt_dump("pre-db2");
         if (!ss->doorbell(np, &ss_err)) {
-            printf("[H301 FAIL] doorbell(1): %s\n", ss_err.c_str());
+            printf("[H310 FAIL] doorbell(31) #2: %s\n", ss_err.c_str());
             return finish(1);
         }
-        printf("[H301] arm2: same ring 0x%08x/65536 on configured stream 1, PI=%u, ctxt preserved 0x%08x\n",
-               ring_core, np, ctxt1);
+        printf("[H310] arm2: re-armed ccb_addr only on stream %u (ring 0x%08x/65536, PI=%u)\n",
+               CCB_DEFAULT_STREAM_ID, ring_core, np);
+        ctxt_dump("post-db2-now");
         wl2 = cg_wait(cg, target + 2, 5000000);
-        printf("[H301] arm2 completion wait=%d at target %u (group %u)\n", wl2, target + 2,
+        printf("[H310] arm2 completion wait=%d at target %u (group %u)\n", wl2, target + 2,
                cgi.index_in_scheduler);
+        ctxt_dump("post-db2-wait");
     }
 
     // h301: the completion counter is a live read (getInfo dereferences pCounter).
@@ -16006,10 +16034,9 @@ int rung_raw_mme() {
            "mismatches=%zu rb=%d arm1=%d arm2=%d moved=%u\n",
            c_back.size(), n_want, n_sent, n_other, max_abs, n_other, rb_ok ? 1 : 0, wl, wl2, moved);
     printf("[H295 %s] MME GEMM through the raw entry point (copies via scal PDMA)\n", pass ? "PASS" : "FAIL");
-    printf("[H301 %s] arm1(stream %u, host_shared ring)=%d arm2(stream 1)=%d -> %s\n", dispatch_ok ? "PASS" : "FAIL",
-           CCB_DEFAULT_STREAM_ID, wl, wl2,
-           wl == 0 ? "the ring ADDRESS was the cause (id 31 serviced)" :
-           (wl2 == 0 ? "the FW services configured ids only" : "the FW needs scal's packet path/state"));
+    printf("[H310 %s] arm1(stream %u, host_shared ring)=%d arm2(re-armed addr + 2nd doorbell, "
+           "same stream)=%d\n",
+           dispatch_ok ? "PASS" : "FAIL", CCB_DEFAULT_STREAM_ID, wl, wl2);
 
     // ---- teardown: backend stream, then scal's session ---------------------
     scal_stream::release(fd);  // drop the ccb ring/DCCM maps before scal teardown
