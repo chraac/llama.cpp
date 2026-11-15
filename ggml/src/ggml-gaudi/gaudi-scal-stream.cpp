@@ -188,9 +188,10 @@ bool scal_stream::init(std::string * err) {
     // the DRIVER reserves the ARC-on-host VA windows; scal maps its host pool
     // at window + (core address) so the low 32 bits already are the core
     // address, and scal ASSERTS the returned VA equals the hint. Try the
-    // hugepage window first, then the plain one; a mapping the driver placed
-    // elsewhere is unusable (its low 32 bits are not a core address at all),
-    // so unmap it and try the next hint instead of accepting it.
+    // hugepage window first, then the plain one, and unmap each placement the
+    // KMD chose elsewhere — the last one is re-tested below and accepted when
+    // its low 32 bits are a safe core address (h298; see the block after the
+    // loop).
     //
     // h292: with scal's FW up (raw_mme) the front of core region 9 is already
     // scal's `host_shared` pool (128 MB at 0x90000000), so the two zero-bias
@@ -200,6 +201,7 @@ bool scal_stream::init(std::string * err) {
                                 ARC_HOST_WINDOW + CORE_REGION_PCI,
                                 ARC_HOST_WINDOW_HPAGE + CORE_REGION_PCI + 0x8000000ull,
                                 ARC_HOST_WINDOW + CORE_REGION_PCI + 0x8000000ull };
+    uint64_t driver_va = 0;  // the last placement the KMD chose on its own
     for (uint64_t hint : hints) {
         const uint64_t va = hlthunk_host_memory_map(fd_, host_, hint, map_size_);
         if (va == hint) {
@@ -207,13 +209,51 @@ bool scal_stream::init(std::string * err) {
             break;
         }
         if (va != 0) {
+            driver_va = va;
             GGML_LOG_WARN("ggml-gaudi: scal-stream: host map ignored hint 0x%llx (got 0x%llx) — retrying\n",
                           (unsigned long long) hint, (unsigned long long) va);
             hlthunk_memory_unmap(fd_, va);
         }
     }
+    // h298: this KMD ignores every ARC-on-host hint and places the mapping
+    // itself; the h292 rule above assumed such a placement is unusable. It is
+    // not: the reserved window still encodes the core address in the low 32
+    // bits (all four hints returned 0xfff07800a0000000, i.e. core 0xa0000000,
+    // immediately past scal's pool). Accept the driver's placement when it is
+    // an aligned core address in the PCIe window that does not overlap scal's
+    // `host_shared` pool (0x90000000..0x98000000, owned by the FW after
+    // scal_init); otherwise reject it and fail as before.
+    auto usable = [this](uint64_t va) {
+        if (va == 0) {
+            return false;
+        }
+        const uint64_t win  = va & ~0xFFFFFFFFull;
+        const uint32_t core = static_cast<uint32_t>(va & 0xFFFFFFFFull);
+        const bool     window_ok = win == ARC_HOST_WINDOW_HPAGE || win == ARC_HOST_WINDOW;
+        const bool     aligned   = (core & 0xFFFFu) == 0;
+        const bool     in_pci    = core >= CORE_REGION_PCI;
+        const bool     clear_of_pool =
+            core >= CORE_REGION_PCI + 0x8000000u ||
+            static_cast<uint64_t>(core) + map_size_ <= CORE_REGION_PCI;
+        return window_ok && aligned && in_pci && clear_of_pool;
+    };
+    if (ring_dev_va_ == 0 && driver_va != 0) {
+        const uint64_t again = hlthunk_host_memory_map(fd_, host_, driver_va, map_size_);
+        if (usable(again)) {
+            ring_dev_va_ = again;
+            GGML_LOG_INFO("ggml-gaudi: scal-stream: accepted the driver-placed host map 0x%llx (core 0x%x)\n",
+                          (unsigned long long) again, static_cast<unsigned>(again & 0xFFFFFFFFull));
+        } else {
+            GGML_LOG_WARN("ggml-gaudi: scal-stream: driver-placed host map 0x%llx rejected "
+                          "(not an aligned core address clear of scal's pool)\n",
+                          (unsigned long long) driver_va);
+            if (again != 0) {
+                hlthunk_memory_unmap(fd_, again);
+            }
+        }
+    }
     if (ring_dev_va_ == 0) {
-        set_err(err, "host map failed (hlthunk_host_memory_map landed in none of the 4 ARC host VA hints)");
+        set_err(err, "host map failed (the KMD ignored all 4 ARC host VA hints and its own placement was unusable)");
         teardown();
         return false;
     }
