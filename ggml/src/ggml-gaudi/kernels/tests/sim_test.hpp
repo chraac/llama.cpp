@@ -269,8 +269,33 @@ class SimHarness {
     //   No assert is added here: this harness boundary cannot distinguish the
     //   hazardous cases, and a blanket "refuse >2 points in one call" rule
     //   would break existing green tests that legitimately exceed it (add_f32
-    //   Large1000 = ceil(1000/64) = 16 points on dim0; mul_f32 257x3 = 5).
-    //   The hazard is a partial-vector store, not the point count alone.
+    //   Large1000 = ceil(1000/64) = 16 points on dim0; mul_f32 257x3 = 3, one
+    //   work point per row — dim0 = rows, and K is the 64-lane loop inside a
+    //   point). The hazard is a partial-vector store, not the point count alone.
+    //
+    //   VENDOR HAND-OFF (h306/h312) — Intel TPC simulator 1.24.2
+    //   (libtpcsim_shared.so BuildId 69f38619f0456bfc06dcc071c1ce732ec4ed51da;
+    //   g++ 13.3.0, ubuntu 24.04 builder image). A single RunSimulation whose
+    //   index-space dim0 has > 2 points overruns a partial-vector (copied/
+    //   packed) store by exactly one work point:
+    //     ERROR: AddressSanitizer: heap-buffer-overflow
+    //     WRITE of size 192 ... StoreSlotGen4::performOperation
+    //     0 bytes after 576-byte region
+    //   Boundary: 1 and 2 points are bit-exact and exactly linear (62/124
+    //   cycles); 3 points (48 lanes, 576-B dst) overruns.
+    //   Workaround: one index-space point per RunSimulation, sum the cycles
+    //   (copy_packed_f32_test.cpp run_packed_case: sub.indexSpaceGeometry[0]=1).
+    //   Reproducer (durable: agent-plans/llama.cpp/gaudi/tools/
+    //   h306_sqz_overrun_repro.cpp):
+    //     g++ -std=c++17 -O1 -g -fsanitize=address -fno-omit-frame-pointer
+    //       -I/usr/lib/habanatools/include h306_sqz_overrun_repro.cpp -o /tmp/h306/repro
+    //       -L/usr/lib/habanatools -ltpc_tests_core_ext -ltpcsim_shared -lpthread
+    //     ASAN_OPTIONS=detect_leaks=0 /tmp/h306/repro <build>/kernels/copy_packed_f32_gaudi2.o
+    //   rc=0 with value_mismatches=0 at 1/2 points; rc=1 with the trace at 3.
+    //   CI gate (h312): docker-gaudi/build_in_container.sh --asan-sims runs the
+    //   sim subset under both sanitizer options, then requires
+    //   CopyPackedF32Gaudi2.DISABLED_WholeIndexSpaceOverrun to abort with the
+    //   trace above (a filter that matches nothing exits 0 and is rejected).
     unsigned int run(std::vector<tpc_tests::TensorDesc2> &            descriptors,
                      tpc_tests::IndexSpaceMappingTest_t               mode =
                          tpc_tests::e_accessPatternDefaultMode) {

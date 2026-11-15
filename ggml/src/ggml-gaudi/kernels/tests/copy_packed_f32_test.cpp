@@ -135,6 +135,71 @@ void run_packed_case(uint64_t c, uint64_t s, uint64_t & cycles) {
     }
 }
 
+// h312: the negative half of the ASAN sim gate. The same faithful mapping as
+// run_packed_case, but ONE whole-index-space RunSimulation — the shape the
+// 1.24.2 test core mis-partitions and overruns (h299/h306). C=48 -> 3 points,
+// dst 3C = 144 f32 = 576 B, so the expected trace is byte-identical to the
+// h306 reproducer. DISABLED_ so the normal gtest loop never runs it: it must
+// abort. The gate asks for it explicitly with --gtest_also_run_disabled_tests
+// and requires AddressSanitizer + StoreSlotGen4 + WRITE of size 192 +
+// 576-byte region; rc=0 here means the overrun no longer reproduces.
+void run_whole_index_space_case(uint64_t c, uint64_t s) {
+    const uint64_t src_plane = 4 * c;  // dense concat plane {4, C} per sequence
+    const uint64_t src_flat  = src_plane - 1;  // the view's extent (one element in)
+    const uint64_t dst_flat  = 3 * c;          // dense cache row per sequence
+    const uint64_t items     = (src_flat + 63) / 64;  // C/16
+
+    SimTensor src({src_plane, 1, s}, tpc_lib_api::DATA_F32);
+    SimTensor dst({dst_flat, 1, s}, tpc_lib_api::DATA_F32);
+
+    for (uint64_t i2 = 0; i2 < s; i2++) {
+        for (uint64_t e = 0; e < src_plane; e++) {
+            src.f32()[i2 * src_plane + e] = (float) (i2 * 100000 + e);
+        }
+    }
+    for (size_t i = 0; i < dst.data.size() / sizeof(float); i++) {
+        dst.f32()[i] = -777.0f;
+    }
+
+    SimHarness h;
+    h.in_defs.inputTensorNr = 1;
+    h.load_tensor(&h.in_defs.inputTensors[0], src);
+    h.in_defs.inputTensors[0].geometry.maxSizes[0] = src_flat;
+    h.in_defs.inputTensors[0].geometry.maxSizes[1] = 1;
+    h.in_defs.inputTensors[0].geometry.maxSizes[2] = s;
+    h.in_defs.outputTensorNr = 1;
+    h.load_tensor(&h.in_defs.outputTensors[0], dst);
+    h.in_defs.outputTensors[0].geometry.maxSizes[0] = dst_flat;
+    h.in_defs.outputTensors[0].geometry.maxSizes[1] = 1;
+    h.in_defs.outputTensors[0].geometry.maxSizes[2] = s;
+
+    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_COPY_PACKED_F32), tpc_lib_api::GLUE_SUCCESS);
+
+    std::vector<tpc_tests::TensorDesc2> descs = { src.descriptor(), dst.descriptor() };
+    descs[0].baseAddrUnion.baseAddr += 4;  // the VIEW base, one element in
+    descs[0].dimDescriptors[0].size   = (uint32_t) src_flat;
+    descs[0].dimDescriptors[1].size   = 1;
+    descs[0].dimDescriptors[2].size   = (uint32_t) s;
+    descs[0].dimDescriptors[2].stride = (uint32_t) src_plane;
+    bind_sync(h, descs);
+
+    tpc_lib_api::HabanaKernelInstantiation sub = h.out_defs;
+    sub.indexSpaceGeometry[0] = items;  // the WHOLE index space in one call
+
+    VPEStats stats = {};
+    tpc_tests::RunSimulation(h.in_defs, sub, descs, stats,
+                             tpc_tests::e_accessPatternDefaultMode);
+
+    // only reachable if the vendor fixes the partitioner: the kept lanes must
+    // then still be exact, and the gate treats rc=0 as "re-check the overrun".
+    for (uint64_t ch = 0; ch < c; ch++) {
+        for (uint64_t k = 0; k < 3; k++) {
+            ASSERT_EQ(dst.f32()[3 * ch + k], src.f32()[4 * ch + 1 + k])
+                << "channel " << ch << " tap " << k;
+        }
+    }
+}
+
 // The shipped current form exactly as gaudi-ops.cpp builds it for the conv
 // state: copy_f32 with index space {ceil(K1/64), C, S}, src {K1, C, S} at the
 // view base with row stride nb1/es, dst {K1, C, S} with row stride K1.
@@ -217,6 +282,13 @@ TEST(CopyPackedF32Gaudi2, TwoSeqs48) {
 TEST(CopyPackedF32Gaudi2, FourItems64) {
     uint64_t cycles = 0;
     run_packed_case(64, 1, cycles);
+}
+
+// h312 negative gate case: DISABLED_ so CI's normal gtest loop skips it; the
+// ASAN gate runs it explicitly and requires the h306 overrun trace. If this
+// ever exits 0, the vendor partitioner changed — re-check the workaround.
+TEST(CopyPackedF32Gaudi2, DISABLED_WholeIndexSpaceOverrun) {
+    run_whole_index_space_case(48, 1);
 }
 
 // h299 pre-card gate over the REAL decode shape (K1=3, C=10240, S=1).
