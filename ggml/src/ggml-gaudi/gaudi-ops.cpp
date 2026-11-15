@@ -761,9 +761,16 @@ bool vk_pairs(const ggml_tensor * dst) {
 // The mock/stub CPU-compiles a fixed kernel set and has no blk128 arithmetic,
 // so real_device() is required.
 //
-// OPT-IN until the card gate: the shipped default stays gemv_q4_0_zp and the
-// blk128 body is selected only by naming it here. The flip to default is its
-// own commit after the same-binary A/B and determinism pass.
+// OPT-IN until h307; the DEFAULT since. The promotion evidence is in the
+// handover: one binary at 4d56d64ef, 1B bench tg16 109.32 -> 111.02 (+1.56 %),
+// 27B bench tg8 8.56 -> 9.28 (+8.41 %), 1B CLI 107.6 -> 110.5 t/s (+2.7 %),
+// 27B CLI 7.2 -> 7.4 t/s (+2.8 %), both models' text byte-identical, MUL_MAT
+// 532/532 on both arms, q4x spot-check 0/8. The cost is a SECOND weight plane
+// (+13.9 GB on the 27B), accepted in writing at h275.
+//
+// The opt-out keeps every existing A/B script's meaning: only an UNSET
+// variable means "default". `GGML_GAUDI_Q4_KERNEL=` (empty) or any other body
+// name still selects the shipped gemv_q4_0_zp path.
 //
 // h275: the token-count term is split off so graph entry can ask the same
 // question without a token count (`q4_blk128_eligible`, below); this wrapper
@@ -792,7 +799,13 @@ bool q4_blk128_eligible(const ggml_tensor * dst, bool real_device) {
         return false;
     }
     static const char * seam = getenv("GGML_GAUDI_Q4_KERNEL");
-    return seam != nullptr && strcmp(seam, "ggml_gemv_q4_0_blk128shuf") == 0;
+    // h307: DEFAULT ON. Unset means the blk128 body; any value is an explicit
+    // choice, so `GGML_GAUDI_Q4_KERNEL=` (empty) or another body's name keeps
+    // the shipped path and every existing A/B script keeps its meaning.
+    if (seam == nullptr) {
+        return true;
+    }
+    return strcmp(seam, "ggml_gemv_q4_0_blk128shuf") == 0;
 }
 
 }  // namespace ggml::gaudi
