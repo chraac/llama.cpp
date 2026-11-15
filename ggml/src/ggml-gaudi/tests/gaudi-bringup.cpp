@@ -15877,12 +15877,23 @@ int rung_raw_mme() {
         gaudi_cfg_read(fd, qman_base + r.off, &r.before);
     }
 
+    // h313: the compute0 arm. scal creates a stream only from the config's
+    // stream sets at init (scal_cfg.cpp:260-279), and the compute scheduler's
+    // configured ids are 0..14 (configs/gaudi2/default.json:456-511); the
+    // backend registers CCB_DEFAULT_STREAM_ID = 31, which no set covers, so
+    // the FW never stages it. This arm carries the SAME 44-B program through
+    // scal's compute0 ring — the stream whose ACP doorbell the FW services —
+    // and leaves stream 31 untouched.
+    const char * stream_env   = getenv("GAUDI_RAW_DISPATCH_STREAM");
+    const bool   via_compute0 = stream_env != nullptr && strcmp(stream_env, "compute0") == 0;
+
     std::string   ss_err;
     scal_stream * ss = scal_stream::acquire(fd, &ss_err);
     if (ss == nullptr) {
         printf("[H301 FAIL] scal_stream::acquire: %s\n", ss_err.c_str());
         return finish(1);
     }
+    printf("[H313] dispatch transport=%s\n", via_compute0 ? "compute0" : "stream 31");
 
     // arm 1 (h308): register ONCE with the reachable host_shared ring. The FW
     // adopts the entry it sees at registration; a post-hoc re-write of ccb[31]
@@ -15916,18 +15927,40 @@ int rung_raw_mme() {
         printf("\n");
     };
 
-    if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &ss_err, ring_core, 0x10000u)) {
-        printf("[H301 FAIL] register_ring(31): %s\n", ss_err.c_str());
-        return finish(1);
+    int wl = -99;
+    if (via_compute0) {
+        // The program goes into scal's OWN compute0 ring at the ring's current
+        // PI (advanced by the PDMA packet above), then scal_stream_submit()
+        // writes the ACP PI register — the form the FW services 4/4 for PDMA.
+        const unsigned align_c = si.command_alignment ? si.command_alignment : 256u;
+        if ((off % align_c) != 0) {
+            const unsigned rem = align_c - (off % align_c);
+            memset(P + off, 0, rem);
+            off += rem;
+        }
+        memcpy(P + off, program, np);
+        const int rc = stream_submit(st, off + np, si.submission_alignment);
+        printf("[H313] compute0 submit rc=%d pi=%u (program %u B at +0x%x of a %u-B ring, align %u/%u)\n", rc,
+               off + np, np, off, (unsigned) CCB_BYTES, si.command_alignment, si.submission_alignment);
+        if (rc != 0) {
+            printf("[H313 FAIL] compute0 submit rejected — no dispatch made\n");
+            return finish(1);
+        }
+        ctxt_dump("compute0-pre-wait");
+    } else {
+        if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &ss_err, ring_core, 0x10000u)) {
+            printf("[H301 FAIL] register_ring(31): %s\n", ss_err.c_str());
+            return finish(1);
+        }
+        ctxt_dump("pre-db1");
+        if (!ss->doorbell(np, &ss_err)) {
+            printf("[H301 FAIL] doorbell(31): %s\n", ss_err.c_str());
+            return finish(1);
+        }
+        ctxt_dump("post-db1-now");
+        printf("[H301] arm1: ring 0x%08x/65536 on stream %u, PI=%u, ctxt preserved 0x%08x\n", ring_core,
+               CCB_DEFAULT_STREAM_ID, np, ctxt31);
     }
-    ctxt_dump("pre-db1");
-    if (!ss->doorbell(np, &ss_err)) {
-        printf("[H301 FAIL] doorbell(31): %s\n", ss_err.c_str());
-        return finish(1);
-    }
-    ctxt_dump("post-db1-now");
-    printf("[H301] arm1: ring 0x%08x/65536 on stream %u, PI=%u, ctxt preserved 0x%08x\n", ring_core,
-           CCB_DEFAULT_STREAM_ID, np, ctxt31);
 
     // ---- 6b. h301: both ccb entries, including the ctxt dword --------------
     // ccb[0] is the stream scal programmed (setStreamBuffer writes only
@@ -15951,7 +15984,7 @@ int rung_raw_mme() {
 
     // ---- 7. wait on the completion group the barrier publishes into --------
     const auto     t0 = std::chrono::steady_clock::now();
-    const int      wl = cg_wait(cg, target + 1, 5000000);
+    wl                = cg_wait(cg, target + 1, 5000000);
     const uint64_t waited_ms =
         (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
             .count();
@@ -15965,7 +15998,7 @@ int rung_raw_mme() {
     // a doorbell-triggered FW advances dccm_pi by another np bytes. Guarded by
     // wl != 0 (h308: arm 1 always misses) so a successful launch is not re-rung.
     int wl2 = -99;
-    if (wl != 0) {
+    if (wl != 0 && !via_compute0) {
         if (!ss->write_dccm32(c31_base + CCB_FIELD_ADDR, ring_core)) {
             printf("[H310 FAIL] re-arm ccb_addr(31)\n");
             return finish(1);
@@ -16035,8 +16068,9 @@ int rung_raw_mme() {
            c_back.size(), n_want, n_sent, n_other, max_abs, n_other, rb_ok ? 1 : 0, wl, wl2, moved);
     printf("[H295 %s] MME GEMM through the raw entry point (copies via scal PDMA)\n", pass ? "PASS" : "FAIL");
     printf("[H310 %s] arm1(stream %u, host_shared ring)=%d arm2(re-armed addr + 2nd doorbell, "
-           "same stream)=%d\n",
-           dispatch_ok ? "PASS" : "FAIL", CCB_DEFAULT_STREAM_ID, wl, wl2);
+           "same stream)=%d transport=%s\n",
+           dispatch_ok ? "PASS" : "FAIL", CCB_DEFAULT_STREAM_ID, wl, wl2,
+           via_compute0 ? "compute0" : "stream31");
 
     // ---- teardown: backend stream, then scal's session ---------------------
     scal_stream::release(fd);  // drop the ccb ring/DCCM maps before scal teardown
