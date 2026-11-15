@@ -235,7 +235,6 @@ void check_repack_q4_blk128(uint32_t k, uint32_t n) {
         const uint32_t loc  = row % 512;
         const uint32_t bi   = loc / 128;
         const uint32_t r    = loc % 128;
-        const uint32_t perm = 2 * (r & 63) + (r >> 6);  // epilogue row order
 
         tr->to_float(src.data() + (size_t) row * nb * 18, ref.data(), k);
 
@@ -245,9 +244,9 @@ void check_repack_q4_blk128(uint32_t k, uint32_t n) {
                 << "row " << row << " block " << b;
             const size_t base = (size_t) item * (nb * 8192) + (size_t) b * 8192 + (size_t) bi * 2048;
             for (uint32_t cc = 0; cc < 8; cc++) {
-                const size_t  off = base + (size_t) cc * 256 + 2 * perm;
-                const uint8_t ev  = dst_q[off];      // position 2*perm   (lane perm)
-                const uint8_t od  = dst_q[off + 1];  // position 2*perm+1 (lane 128+perm)
+                const size_t  off = base + (size_t) cc * 256 + 2 * r;
+                const uint8_t ev  = dst_q[off];      // position 2r   (lane r)
+                const uint8_t od  = dst_q[off + 1];  // position 2r+1  (lane 128+r)
                 EXPECT_FLOAT_EQ((float) ((int) (ev & 0x0F) - 8) * d, ref[b * 32 + 4 * cc + 0]);
                 EXPECT_FLOAT_EQ((float) ((int) (ev >> 4) - 8) * d, ref[b * 32 + 4 * cc + 1]);
                 EXPECT_FLOAT_EQ((float) ((int) (od & 0x0F) - 8) * d, ref[b * 32 + 4 * cc + 2]);
@@ -268,7 +267,7 @@ void check_repack_q4_blk128(uint32_t k, uint32_t n) {
         for (uint32_t b = 0; b < nb; b++) {
             const size_t base = (size_t) item * (nb * 8192) + (size_t) b * 8192 + (size_t) bi * 2048;
             for (uint32_t cc = 0; cc < 8; cc++) {
-                const size_t off = base + (size_t) cc * 256 + 2 * (2 * (r & 63) + (r >> 6));
+                const size_t off = base + (size_t) cc * 256 + 2 * r;
                 ASSERT_EQ(dst_q[off], 0) << "padded row " << row << " block " << b << " cc " << cc;
                 ASSERT_EQ(dst_q[off + 1], 0) << "padded row " << row << " block " << b << " cc " << cc;
             }
