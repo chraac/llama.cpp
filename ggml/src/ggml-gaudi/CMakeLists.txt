@@ -13,8 +13,9 @@ endif()
 ggml_add_backend_library(${TARGET_NAME}
     ggml-gaudi.cpp
     gaudi-ops.cpp
-    gaudi-q8-repack.cpp
+    gaudi-repack.cpp
     gaudi-ops.h
+    gaudi-repack.h
     gaudi-q8-kernel-name.h
     gaudi-launch.h
     gaudi-host-map.h
@@ -84,12 +85,14 @@ if (GGML_GAUDI_TESTS)
     target_link_libraries(test-gaudi-tpc-desc PRIVATE GTest::gtest_main)
 
     # Q1: the Q8_0 weight-layout contract, host-side only — links just the
-    # permutation file (no hlthunk, no session), so it needs no device.
+    # permutation half of gaudi-repack.cpp (GAUDI_REPACK_HOST_ONLY compiles the
+    # device cache out; no hlthunk, no session), so it needs no device.
     # h157: also hosts the pure q8 kernel-name seam guard (test-gaudi-q8-seam.cpp)
     # so the prefill-tile override rule fails the build if it regresses.
     add_executable(test-gaudi-q8-repack tests/test-gaudi-q8-repack.cpp
-        tests/test-gaudi-q8-seam.cpp gaudi-q8-repack.cpp)
+        tests/test-gaudi-q8-seam.cpp gaudi-repack.cpp)
     target_include_directories(test-gaudi-q8-repack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(test-gaudi-q8-repack PRIVATE GAUDI_REPACK_HOST_ONLY=1)
     target_link_libraries(test-gaudi-q8-repack PRIVATE GTest::gtest_main ggml)
     # The `ggml` target PUBLIC-links every backend, so this test also pulls in
     # libggml-gaudi.so, whose dl_load_library/dl_get_sym/dl_error stay undefined
