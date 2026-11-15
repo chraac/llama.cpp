@@ -29,6 +29,7 @@ using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4_DIET;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
+using ggml::gaudi::simtest::sim_act_slack_bytes;
 
 namespace {
 
@@ -70,7 +71,7 @@ void run_q6_k_case(uint64_t k, uint64_t n, uint64_t nc = 1,
     const uint64_t nsb   = k / 16;
     const uint64_t n_pad = (n + 255) / 256 * 256;
 
-    SimTensor xq_t({k, nc}, tpc_lib_api::DATA_I8);
+    SimTensor xq_t({k, nc}, tpc_lib_api::DATA_I8, sim_act_slack_bytes());
     SimTensor xd_t({nb, nc}, tpc_lib_api::DATA_F32);
     SimTensor wq_t({k * n_pad}, tpc_lib_api::DATA_I8);
     SimTensor wd_t({n_pad, nsb}, tpc_lib_api::DATA_F16);

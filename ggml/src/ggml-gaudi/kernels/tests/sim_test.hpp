@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <vector>
@@ -115,6 +116,20 @@ inline float bf16_bits_to_f32(uint16_t h) {
     return v;
 }
 
+// h315: opt-in activation-only slack. The quantized GEMV and wide-token GEMM
+// bodies end their scalar activation access with a full 256-B raw global
+// vector load (v_i8_ld_g / v_f16_ld_g) starting at coordinate K-1, so the
+// load reads up to 255 B past an exactly-sized activation. On the device that
+// over-read lands inside page-padded allocations; the simulator's exactly
+// sized SimTensor exposes it under ASAN. This slack models the device's
+// padding and is OFF (0) by default. Never apply it to a non-activation
+// tensor: the h306 negative case (DISABLED_WholeIndexSpaceOverrun) needs its
+// destination to stay exactly 576 B or the gate goes vacuous.
+inline size_t sim_act_slack_bytes() {
+    const char * v = getenv("SIM_ACT_SLACK");
+    return v != nullptr ? (size_t) strtoul(v, nullptr, 0) : 0;
+}
+
 // ---- minimal tensor: dims FCD-first, row-contiguous host buffer ----
 
 struct SimTensor {
@@ -123,7 +138,7 @@ struct SimTensor {
     size_t                element_size = 4;
     std::vector<uint8_t>  data;
 
-    SimTensor(std::initializer_list<uint64_t> dims, tpc_lib_api::TensorDataType dt) {
+    SimTensor(std::initializer_list<uint64_t> dims, tpc_lib_api::TensorDataType dt, size_t slack = 0) {
         size_t i = 0;
         for (uint64_t d : dims) {
             sizes[i++] = d;
@@ -139,7 +154,7 @@ struct SimTensor {
         for (uint64_t d : dims) {
             n *= d;
         }
-        data.assign(n * element_size, 0);
+        data.assign(n * element_size + slack, 0);
     }
 
     size_t element_count() const {

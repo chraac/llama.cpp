@@ -19,6 +19,7 @@ using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMM_F16_WIDE_TOK;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
+using ggml::gaudi::simtest::sim_act_slack_bytes;
 
 namespace {
 
@@ -36,7 +37,7 @@ uint64_t elem_of_row(uint64_t row) {
 void run_gemm_case(uint64_t k, uint64_t n, uint64_t nc) {
     SimHarness h;
 
-    SimTensor x({k, nc}, tpc_lib_api::DATA_F16);
+    SimTensor x({k, nc}, tpc_lib_api::DATA_F16, sim_act_slack_bytes());
     SimTensor w({n, k}, tpc_lib_api::DATA_F16);  // N-fastest, dim0 = rows
     SimTensor o({n, nc}, tpc_lib_api::DATA_F32);
 
@@ -111,7 +112,7 @@ TEST(GemmF16WideTokGaudi2, ExactWeights) {
     SimHarness h;
 
     const uint64_t k = 64, n = 128, nc = 8;
-    SimTensor x({k, nc}, tpc_lib_api::DATA_F16);
+    SimTensor x({k, nc}, tpc_lib_api::DATA_F16, sim_act_slack_bytes());
     SimTensor w({n, k}, tpc_lib_api::DATA_F16);
     SimTensor o({n, nc}, tpc_lib_api::DATA_F32);
 
@@ -149,7 +150,7 @@ TEST(GemmF16WideTokGaudi2, ExactWeights) {
 TEST(GemmF16WideTokGaudi2, LaneMap) {
     SimHarness h;
     const uint64_t k = 64, n = 128, nc = 8;
-    SimTensor x({k, nc}, tpc_lib_api::DATA_F16);
+    SimTensor x({k, nc}, tpc_lib_api::DATA_F16, sim_act_slack_bytes());
     SimTensor w({n, k}, tpc_lib_api::DATA_F16);
     SimTensor o({n, nc}, tpc_lib_api::DATA_F32);
 
