@@ -130,8 +130,10 @@ uint32_t build_dispatch_barrier(uint8_t * out, uint32_t out_capacity, const disp
 }
 
 uint32_t build_compute_launch(uint8_t * out, uint32_t out_capacity, const compute_launch & launch) {
-    const bool     barriers = launch.barriers.present != 0;
-    const uint32_t required = barriers ? LAUNCH_PROGRAM_BARRIER_SIZE : LAUNCH_PROGRAM_SIZE;
+    const bool     production = launch.production.present != 0;
+    const bool     barriers   = launch.barriers.present != 0;
+    const uint32_t required   = production ? LAUNCH_PROGRAM_PRODUCTION_SIZE
+                                           : (barriers ? LAUNCH_PROGRAM_BARRIER_SIZE : LAUNCH_PROGRAM_SIZE);
     if (out == nullptr || out_capacity < required) {
         return 0;
     }
@@ -146,6 +148,70 @@ uint32_t build_compute_launch(uint8_t * out, uint32_t out_capacity, const comput
     if (static_offset % DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE != 0 ||
         launch.dynamic_list_core_addr % DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE != 0) {
         return 0;
+    }
+
+    if (production) {
+        // h324 — production's dispatch shape, opt-in. Production's captured
+        // 44-byte program carries ALLOC_BARRIER_V2, TWO dispatches (MME group 0
+        // at +0x0c, TPC group 1 at +0x18) and DISPATCH_BARRIER, but NO
+        // UPDATE_RECIPE_BASE_V2: it registers its four bases (indices 0/1/2/7)
+        // elsewhere. We have no other base path, so the UPDATE_RECIPE packet
+        // stays and is widened to production's 4-addr form. There is ONE real
+        // recipe base here (the MME CB at region+0x820), so it is duplicated
+        // into all four slots with the same index RECIPE_IDX_PATCHING; the
+        // group bytes are the engine-group types {0,1,2,3} the dispatches and
+        // barriers name.
+        const production_dispatch & p = launch.production;
+        if (p.dynamic_list_bytes == 0 || p.static_list_bytes == 0 ||
+            p.static_list_core_addr < p.dynamic_list_core_addr) {
+            return 0;
+        }
+        const uint32_t static_offset2 = p.static_list_core_addr - p.dynamic_list_core_addr;
+        if (static_offset2 % DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE != 0 ||
+            p.dynamic_list_core_addr % DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE != 0) {
+            return 0;
+        }
+
+        const uint64_t addrs[4]   = { launch.recipe_base, launch.recipe_base, launch.recipe_base,
+                                      launch.recipe_base };
+        const uint8_t  indices[4] = { (uint8_t) launch.recipe_base_index, (uint8_t) launch.recipe_base_index,
+                                      (uint8_t) launch.recipe_base_index, (uint8_t) launch.recipe_base_index };
+        const uint8_t  groups[4]  = { 0, 1, 2, 3 };
+        uint32_t       written    = sched_write_update_recipe_base(out, addrs, indices, 4, 4, groups);
+        if (written == 0) {
+            return 0;
+        }
+        const uint32_t na = build_alloc_barrier_v2(out + written, out_capacity - written, launch.barriers.alloc);
+        if (na == 0) {
+            return 0;
+        }
+        written += na;
+        // group 0 (MME): the existing dispatch encoding (gc_nop = 0, eng_off 0),
+        // just pointing at the pool-resident pair the caller hands us.
+        written += sched_write_dispatch_ecb_list(
+            out + written, launch.engine_group,
+            /*single_static_chunk=*/launch.static_list_bytes <= STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+            /*single_dynamic_chunk=*/launch.dynamic_list_bytes <= DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+            static_offset, /*static_list_eng_offset_bytes=*/0, launch.dynamic_list_core_addr);
+        // group 1 (TPC): production's +0x18 word0 is 0x0000c607 — use_gc_nop = 1
+        // on top of the group-1 single/single bits. The vendored
+        // sched_write_dispatch_ecb_list hard-codes gc_nop = 0, so encode the
+        // three words here from the same vendored field helpers.
+        uint32_t * w = reinterpret_cast<uint32_t *>(out + written);
+        w[0]         = sched_dispatch_ecb_list_word0(
+            p.engine_group, /*single_static_chunk=*/p.static_list_bytes <= STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+            /*single_dynamic_chunk=*/p.dynamic_list_bytes <= DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+            /*cmpt_stream_index=*/0, /*use_gc_nop=*/true);
+        w[1] = sched_dispatch_ecb_list_word1(static_offset2, /*static_list_eng_offset=*/0);
+        w[2] = sched_dispatch_ecb_list_word2(p.dynamic_list_core_addr);
+        written += SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4;
+        const uint32_t nd =
+            build_dispatch_barrier(out + written, out_capacity - written, launch.barriers.dispatch);
+        if (nd == 0) {
+            return 0;
+        }
+        written += nd;
+        return written == LAUNCH_PROGRAM_PRODUCTION_SIZE ? written : 0;
     }
 
     const uint64_t addrs[1]   = { launch.recipe_base };

@@ -147,6 +147,20 @@ struct barrier_cfg {
     dispatch_barrier dispatch;
 };
 
+// h324 — the production scheduler program's SECOND dispatch. Production's
+// captured 44-byte program (h267probe/cap/ccb_00000a00_00000a2c.bin) dispatches
+// TWO engine groups — MME (0) at +0x0c and TPC (1) at +0x18 — then barriers on
+// all four engine-group types. This struct carries the second pair; all-zero
+// (`present == 0`) reproduces today's program byte for byte.
+struct production_dispatch {
+    uint32_t present = 0;                 // 0 = today's program
+    uint32_t engine_group = 0;            // second dispatch's group (TPC = 1)
+    uint32_t dynamic_list_core_addr = 0;  // second pair; 256-byte aligned
+    uint32_t static_list_core_addr = 0;
+    uint32_t static_list_bytes = 0;
+    uint32_t dynamic_list_bytes = 0;
+};
+
 struct compute_launch {
     uint64_t recipe_base;             // where the engine fetches the CB from
     uint32_t recipe_base_index;       // recipe base register (0..7)
@@ -156,6 +170,7 @@ struct compute_launch {
     uint32_t static_list_bytes;
     uint32_t dynamic_list_bytes;
     barrier_cfg barriers;             // h292: all-zero = no barrier packets
+    production_dispatch production;   // h324: all-zero = today's program
 };
 
 // UPDATE_RECIPE_BASE_V2 (one address) + DISPATCH_COMPUTE_ECB_LIST_V3.
@@ -166,6 +181,13 @@ constexpr uint32_t LAUNCH_PROGRAM_SIZE =
 // alloc barrier is emitted only under `if (barriers)`.
 constexpr uint32_t LAUNCH_PROGRAM_BARRIER_SIZE =
     LAUNCH_PROGRAM_SIZE + (ALLOC_BARRIER_V2_WORDS + DISPATCH_BARRIER_WORDS) * 4;
+
+// h324 — the production-shaped program (opt-in): UPDATE_RECIPE_BASE_V2 with
+// FOUR addrs (2 header + 8 addr words = 40 B), ALLOC_BARRIER_V2 (12 B), TWO
+// DISPATCH_COMPUTE_ECB_LIST_V3 (24 B), DISPATCH_BARRIER (8 B) = 84 B.
+constexpr uint32_t LAUNCH_PROGRAM_PRODUCTION_SIZE =
+    (SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 4 * 2) * 4 + ALLOC_BARRIER_V2_WORDS * 4 +
+    SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4 * 2 + DISPATCH_BARRIER_WORDS * 4;  // 40+12+24+8
 
 // Writes the ring program; returns its byte size (0 on error). `out` must be
 // 4-byte aligned. The pair is 28 bytes, so a caller keeping all commands

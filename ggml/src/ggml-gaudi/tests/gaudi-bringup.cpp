@@ -15724,8 +15724,38 @@ int rung_raw_mme() {
     }
 
     // ---- 5. publish region/A/B/C through scal's PDMA batch -----------------
+    // h324: GAUDI_RAW_PROGRAM=production is an opt-in arm. It changes TWO
+    // things inside one submit (see the report): (a) the scheduler ring
+    // program's SHAPE (4 recipe addrs, 4 barrier groups, two dispatches), and
+    // (b) where the ECB lists live — production's captured dispatch points the
+    // engine at lists in DEVICE memory (the scal pool at 0x52000000), not the
+    // scheduler's host-shared region 9. Everything else (the ring, the CB, the
+    // operands) is unchanged. Unset or any other value = today's exact bytes
+    // and addresses.
+    const char * raw_program_env    = getenv("GAUDI_RAW_PROGRAM");
+    const bool   production_program = raw_program_env != nullptr && strcmp(raw_program_env, "production") == 0;
     std::vector<uint8_t> region(REGION_BYTES, 0);
     memcpy(region.data() + 0x820, cbb.bytes().data(), 768);  // recipe_base + 0x820
+    if (production_program) {
+        // The CB occupies +0x820..+0xB1F, so +0x1000.. is free. Build two
+        // dynamic/static ECB pairs in the pool and let the SAME region PDMA
+        // publish them. Group 0's static list carries the MME CB descriptor;
+        // group 1's static list is LIST_SIZE + NOP only (ZERO descriptors). An
+        // empty static list pushes no QMAN command into any TPC CQ and names no
+        // kernel, so the TPC CP is never handed anything to execute — it cannot
+        // fault. The NOP-only dynamic list is likewise inert.
+        const ecb::static_desc psd = { 768, RECIPE_IDX_PATCHING, 0x820, 0xFE };
+        if (ecb::build_dynamic_ecb_list(region.data() + 0x1000, ecb::DYNAMIC_LIST_SIZE) == 0 ||
+            ecb::build_static_ecb_list(region.data() + 0x1100, ECB_CHUNK_SIZE, &psd, 1) == 0 ||
+            ecb::build_dynamic_ecb_list(region.data() + 0x1200, ecb::DYNAMIC_LIST_SIZE) == 0 ||
+            ecb::build_static_ecb_list(region.data() + 0x1300, ECB_CHUNK_SIZE, nullptr, 0) == 0) {
+            printf("[H324 FAIL] production ECB list pairs in the scal pool — no submit made\n");
+            return finish(1);
+        }
+        printf("[H324] production lists in pool: g0 dyn=0x%08x stat=0x%08x | g1 dyn=0x%08x stat=0x%08x\n",
+               (uint32_t) (region_va + 0x1000), (uint32_t) (region_va + 0x1100),
+               (uint32_t) (region_va + 0x1200), (uint32_t) (region_va + 0x1300));
+    }
 
     uint8_t *      P        = (uint8_t *) ccb_bi.host_address;
     uint8_t *      stg_host = (uint8_t *) stg_bi.host_address;
@@ -15808,10 +15838,11 @@ int rung_raw_mme() {
     // 0xa0000000 — ARC region 10 (GP1), which scal programs to the cores-binary
     // HBM base, not the PCIe host window (scal_init_gaudi2.cpp: unused region
     // => extAddr = m_coresBinaryDeviceAddress). Only region 9 (scal's
-    // host_shared pool, core 0x90000000) reaches host memory, so the SAME
-    // h317: the SAME 48-byte program (12-B ALLOC_BARRIER_V2) is dispatched
-    // from a 128 KB host_shared area: ring at +0,
-    // dynamic ECB list at +0x10000, static at +0x10100.
+    // host_shared pool, core 0x90000000) reaches host memory, so h317 carries
+    // the 48-byte program (12-B ALLOC_BARRIER_V2) from a 128 KB host_shared
+    // area: ring at +0, dynamic ECB list at +0x10000, static at +0x10100.
+    // h324's production arm keeps the ring here for the PROGRAM BYTES only and
+    // points the dispatches at ECB lists in the scal pool (region_va, above).
     void *           ring = nullptr;
     scal_buffer_info ring_bi{};
     if (alloc_buf(hp, 0x20000, &ring) != 0 || ring == nullptr || buf_info(ring, &ring_bi) != 0 ||
@@ -15820,20 +15851,32 @@ int rung_raw_mme() {
         return finish(1);
     }
     const uint32_t ring_core = ring_bi.core_address;
-    const uint32_t dyn_core  = ring_core + 0x10000u;
-    const uint32_t stat_core = ring_core + 0x10100u;
     uint8_t *      rhost     = (uint8_t *) ring_bi.host_address;
-    printf("[H301] host_shared ring core=0x%08x dyn=0x%08x stat=0x%08x host=%p\n", ring_core, dyn_core, stat_core,
-           ring_bi.host_address);
+    uint32_t dyn_core = 0, stat_core = 0, dyn2_core = 0, stat2_core = 0;
+    if (production_program) {
+        // The ring keeps ONLY the program bytes; the engine fetches the ECB
+        // lists from the pool copies published above (production's placement).
+        dyn_core   = (uint32_t) (region_va + 0x1000u);
+        stat_core  = (uint32_t) (region_va + 0x1100u);
+        dyn2_core  = (uint32_t) (region_va + 0x1200u);
+        stat2_core = (uint32_t) (region_va + 0x1300u);
+        printf("[H301] host_shared ring core=0x%08x host=%p (program bytes only)\n", ring_core,
+               ring_bi.host_address);
+    } else {
+        dyn_core  = ring_core + 0x10000u;
+        stat_core = ring_core + 0x10100u;
+        printf("[H301] host_shared ring core=0x%08x dyn=0x%08x stat=0x%08x host=%p\n", ring_core, dyn_core,
+               stat_core, ring_bi.host_address);
 
-    if (ecb::build_dynamic_ecb_list(rhost + 0x10000, ecb::DYNAMIC_LIST_SIZE) == 0) {
-        printf("[H301 FAIL] dynamic ECB list build\n");
-        return finish(1);
-    }
-    const ecb::static_desc sd = { 768, RECIPE_IDX_PATCHING, 0x820, 0xFE };
-    if (ecb::build_static_ecb_list(rhost + 0x10100, ECB_CHUNK_SIZE, &sd, 1) == 0) {
-        printf("[H301 FAIL] static ECB list build\n");
-        return finish(1);
+        if (ecb::build_dynamic_ecb_list(rhost + 0x10000, ecb::DYNAMIC_LIST_SIZE) == 0) {
+            printf("[H301 FAIL] dynamic ECB list build\n");
+            return finish(1);
+        }
+        const ecb::static_desc sd = { 768, RECIPE_IDX_PATCHING, 0x820, 0xFE };
+        if (ecb::build_static_ecb_list(rhost + 0x10100, ECB_CHUNK_SIZE, &sd, 1) == 0) {
+            printf("[H301 FAIL] static ECB list build\n");
+            return finish(1);
+        }
     }
 
     // the backend's raw-form launch struct, rebuilt on reachable core addresses
@@ -15855,7 +15898,27 @@ int rung_raw_mme() {
     launch.barriers.dispatch.num_engine_group_type = 1;
     launch.barriers.dispatch.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;
 
-    uint8_t        program[ecb::LAUNCH_PROGRAM_BARRIER_SIZE + 4] = {};
+    if (production_program) {
+        // h324: production's barrier/group shape. ALLOC target 36 (production's
+        // +0x00 dword0 = 0x41804806), four engine-group types {0,1,2,3} on both
+        // barriers, and a SECOND dispatch to the TPC group on the pool-resident
+        // pair. The MME CB and the first dispatch are unchanged.
+        launch.barriers.alloc.target_value             = 36;
+        launch.barriers.alloc.num_engine_group_type    = 4;
+        launch.barriers.dispatch.num_engine_group_type = 4;
+        for (uint32_t i = 0; i < 4; i++) {
+            launch.barriers.alloc.engine_group_type[i]    = (uint8_t) i;
+            launch.barriers.dispatch.engine_group_type[i] = (uint8_t) i;
+        }
+        launch.production.present                = 1;
+        launch.production.engine_group           = SCHED_GROUP_TPC_COMPUTE;
+        launch.production.dynamic_list_core_addr = dyn2_core;
+        launch.production.static_list_core_addr  = stat2_core;
+        launch.production.static_list_bytes      = ECB_CHUNK_SIZE;
+        launch.production.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
+    }
+
+    uint8_t        program[ecb::LAUNCH_PROGRAM_PRODUCTION_SIZE + 4] = {};
     const uint32_t np = ecb::build_compute_launch(program, sizeof(program), launch);
     // h317: print the whole program so the card log itself shows the 12-B alloc
     // barrier. The 12 B at +16 is the ALLOC_BARRIER_V2; its third dword is the
@@ -15866,15 +15929,34 @@ int rung_raw_mme() {
     }
     printf("\n");
     {
-        constexpr uint32_t upd_bytes = (SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 2) * 4;
-        uint32_t           w[3]      = {};
+        // h324: with 4 recipe addrs the alloc barrier starts after 40 B, not 16.
+        const uint32_t upd_bytes = production_program ? (SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 4 * 2) * 4
+                                                      : (SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 2) * 4;
+        const uint32_t want_size = production_program ? ecb::LAUNCH_PROGRAM_PRODUCTION_SIZE
+                                                      : ecb::LAUNCH_PROGRAM_BARRIER_SIZE;
+        uint32_t       w[3]      = {};
         if (np >= upd_bytes + 12) {
             memcpy(w, program + upd_bytes, sizeof(w));
         }
         printf("[H317] alloc barrier at +%u: %08x %08x %08x (third dword=%u)\n", upd_bytes, w[0], w[1], w[2], w[2]);
-        if (np != ecb::LAUNCH_PROGRAM_BARRIER_SIZE || w[2] != 1u) {
+        if (production_program) {
+            // the two dispatches: group 0 keeps today's encoding (gc_nop 0,
+            // eng_off 0); group 1 carries use_gc_nop = 1 (word0 0x...c607).
+            const uint32_t d0 = upd_bytes + 12;
+            const uint32_t d1 = d0 + SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4;
+            uint32_t       dw[6] = {};
+            if (np >= d1 + 12) {
+                memcpy(dw, program + d0, sizeof(dw));
+            }
+            printf("[H324] production shape: update=40B alloc@+%u target=%u ngrp=%u | "
+                   "disp0 g%u w0=%08x stat=%u eng=%u dyn=%08x | disp1 g%u w0=%08x stat=%u eng=%u dyn=%08x\n",
+                   upd_bytes, launch.barriers.alloc.target_value, launch.barriers.alloc.num_engine_group_type,
+                   launch.engine_group, dw[0], dw[1] & 0xFFFFu, dw[1] >> 16, dw[2] << 8,
+                   launch.production.engine_group, dw[3], dw[4] & 0xFFFFu, dw[4] >> 16, dw[5] << 8);
+        }
+        if (np != want_size || w[2] != 1u) {
             printf("[H317 FAIL] program %u B, alloc dword2 %u (want %u B / 1) — no dispatch made\n", np, w[2],
-                   ecb::LAUNCH_PROGRAM_BARRIER_SIZE);
+                   want_size);
             return finish(1);
         }
     }
@@ -15991,9 +16073,27 @@ int rung_raw_mme() {
                okc ? "read" : "UNREAD");
     };
 
+    // h324: the FW's own fault surface (vendor/scal/gaudi2_stream_pkts.h):
+    // assert_code 0x190, exception_code 0x194, checkpoint_index 0x198. A
+    // non-zero assert/exception or a moved checkpoint is a NEW FW-visible
+    // response to the production-shaped program; all-zero keeps h320's
+    // silence. Printed only on the opt-in arm so the default log is unchanged.
+    auto fw_dump = [&](const char * tag) {
+        if (!production_program) {
+            return;
+        }
+        uint32_t   a = 0, e = 0, c = 0;
+        const bool oka = ss->read_dccm(SCHED_REG_ASSERT_CODE, &a, sizeof(a));
+        const bool oke = ss->read_dccm(SCHED_REG_EXCEPTION, &e, sizeof(e));
+        const bool okc = ss->read_dccm(SCHED_REG_CHECKPOINT_IX, &c, sizeof(c));
+        printf("[H324] fw %-13s assert=%u(%s) exception=%u(%s) checkpoint=%u(%s)\n", tag, a,
+               oka ? "read" : "UNREAD", e, oke ? "read" : "UNREAD", c, okc ? "read" : "UNREAD");
+    };
+
     int wl = -99;
     const uint32_t s0_pi_before = stream0_dump("pre-submit");
     acp_dump("pre-submit");
+    fw_dump("pre-submit");
     if (via_compute0) {
         // The program goes into scal's OWN compute0 ring at the ring's current
         // PI (advanced by the PDMA packet above), then scal_stream_submit()
@@ -16014,6 +16114,7 @@ int rung_raw_mme() {
         }
         ctxt_dump("compute0-pre-wait");
         acp_dump("post-submit");
+        fw_dump("post-submit");
     } else {
         if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &ss_err, ring_core, 0x10000u)) {
             printf("[H301 FAIL] register_ring(31): %s\n", ss_err.c_str());
@@ -16027,6 +16128,7 @@ int rung_raw_mme() {
         ctxt_dump("post-db1-now");
         printf("[H301] arm1: ring 0x%08x/65536 on stream %u, PI=%u, ctxt preserved 0x%08x\n", ring_core,
                CCB_DEFAULT_STREAM_ID, np_submit, ctxt31);
+        fw_dump("post-submit");
     }
 
     // ---- 6b. h301: both ccb entries, including the ctxt dword --------------
@@ -16062,6 +16164,7 @@ int rung_raw_mme() {
     // h313's arm missed.
     const uint32_t s0_pi_after = stream0_dump("post-wait");
     acp_dump("post-wait");
+    fw_dump("post-wait");
     printf("[H317] stream0 dccm_pi %u -> %u (delta %d)\n", s0_pi_before, s0_pi_after,
            (int) (s0_pi_after - s0_pi_before));
 
