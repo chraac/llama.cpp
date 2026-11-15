@@ -2479,6 +2479,25 @@ if (Python3_Interpreter_FOUND)
                 ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_fd_globals.py
                 --root ${CMAKE_CURRENT_SOURCE_DIR}/..)
     set_tests_properties(fd_globals_gate PROPERTIES TIMEOUT 120)
+
+    # h294: the raw-dispatch seam's byte gates. check_ecb_bytes.py re-derives
+    # the two 44-byte ring programs from the field table (TPC group 1 / target
+    # 25, MME group 0 / target 5), cross-checks them against the byte vectors
+    # h292 pinned in tests/test-gaudi-ecb-list.cpp, and -- when gaudi-bringup is
+    # built -- runs the raw_dispatch mock rung and gates the five carrier
+    # fields, the CB md5, and the seam-off/seam-on TPC control identity. Every
+    # comparison is proven to reject a planted one-byte / one-field regression
+    # before the gate may pass (h87: a gate that cannot reject is not a gate).
+    #   ctest --test-dir <build>/ggml/src/ggml-gaudi/kernels -R ecb_bytes_gate
+    set(_ecb_gate_args --tree ${CMAKE_CURRENT_SOURCE_DIR}/..)
+    if (TARGET gaudi-bringup)
+        list(APPEND _ecb_gate_args --bringup $<TARGET_FILE:gaudi-bringup> --require-mock)
+    endif()
+    add_test(NAME ecb_bytes_gate
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_ecb_bytes.py
+                ${_ecb_gate_args})
+    set_tests_properties(ecb_bytes_gate PROPERTIES TIMEOUT 180)
 else()
     message(STATUS "h227: Python3 not found -- elf_manifest_drift not registered")
 endif()
