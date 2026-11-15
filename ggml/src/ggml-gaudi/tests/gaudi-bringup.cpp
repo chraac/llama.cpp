@@ -15803,15 +15803,65 @@ int rung_raw_mme() {
         return finish(1);
     }
 
-    // ---- 6. the backend entry point: launcher::launch on the raw form ------
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // the raw form never uses this route
-    setenv("GGML_GAUDI_RAW_DISPATCH", "1", 1);
-    launcher * l = create_launcher(launch_mode::HLTHUNK, fd);
-    if (l == nullptr || !l->real_device()) {
-        printf("[H295 FAIL] launcher is not the real device (mock fallback) — no submit made\n");
-        delete l;
+    // ---- 6. h301: the rung drives the dispatch itself ----------------------
+    // The backend's ring/ECB area lives in the driver-placed host map at core
+    // 0xa0000000 — ARC region 10 (GP1), which scal programs to the cores-binary
+    // HBM base, not the PCIe host window (scal_init_gaudi2.cpp: unused region
+    // => extAddr = m_coresBinaryDeviceAddress). Only region 9 (scal's
+    // host_shared pool, core 0x90000000) reaches host memory, so the SAME
+    // 44-byte program is dispatched from a 128 KB host_shared area: ring at +0,
+    // dynamic ECB list at +0x10000, static at +0x10100.
+    void *           ring = nullptr;
+    scal_buffer_info ring_bi{};
+    if (alloc_buf(hp, 0x20000, &ring) != 0 || ring == nullptr || buf_info(ring, &ring_bi) != 0 ||
+        ring_bi.host_address == nullptr || ring_bi.core_address == 0) {
+        printf("[H301 FAIL] host_shared ring allocation — no submit made\n");
         return finish(1);
     }
+    const uint32_t ring_core = ring_bi.core_address;
+    const uint32_t dyn_core  = ring_core + 0x10000u;
+    const uint32_t stat_core = ring_core + 0x10100u;
+    uint8_t *      rhost     = (uint8_t *) ring_bi.host_address;
+    printf("[H301] host_shared ring core=0x%08x dyn=0x%08x stat=0x%08x host=%p\n", ring_core, dyn_core, stat_core,
+           ring_bi.host_address);
+
+    if (ecb::build_dynamic_ecb_list(rhost + 0x10000, ecb::DYNAMIC_LIST_SIZE) == 0) {
+        printf("[H301 FAIL] dynamic ECB list build\n");
+        return finish(1);
+    }
+    const ecb::static_desc sd = { 768, RECIPE_IDX_PATCHING, 0x820, 0xFE };
+    if (ecb::build_static_ecb_list(rhost + 0x10100, ECB_CHUNK_SIZE, &sd, 1) == 0) {
+        printf("[H301 FAIL] static ECB list build\n");
+        return finish(1);
+    }
+
+    // the backend's raw-form launch struct, rebuilt on reachable core addresses
+    ecb::compute_launch launch = {};
+    launch.recipe_base            = region_va;  // cb_dev_va - 0x820
+    launch.recipe_base_index      = RECIPE_IDX_PATCHING;
+    launch.engine_group           = SCHED_GROUP_MME_COMPUTE;
+    launch.dynamic_list_core_addr = dyn_core;
+    launch.static_list_core_addr  = stat_core;
+    launch.static_list_bytes      = ECB_CHUNK_SIZE;
+    launch.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
+    launch.barriers.present                        = 1;
+    launch.barriers.alloc.comp_group_index         = 0;
+    launch.barriers.alloc.target_value             = 5;
+    launch.barriers.alloc.rel_so_set               = 1;
+    launch.barriers.alloc.allocate_so_set          = 1;
+    launch.barriers.alloc.num_engine_group_type    = 1;
+    launch.barriers.alloc.engine_group_type[0]     = SCHED_GROUP_MME_COMPUTE;
+    launch.barriers.dispatch.num_engine_group_type = 1;
+    launch.barriers.dispatch.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;
+
+    uint8_t        program[ecb::LAUNCH_PROGRAM_BARRIER_SIZE] = {};
+    const uint32_t np = ecb::build_compute_launch(program, sizeof(program), launch);
+    printf("[H301] program %u bytes (h298's ring packet is 44)\n", np);
+    if (np == 0 || np > 256) {
+        printf("[H301 FAIL] launch program build (%u)\n", np);
+        return finish(1);
+    }
+    memcpy(rhost, program, np);
 
     const uint64_t qman_base = 0x1000007FFC0C0000ull;  // DCORE0_MME_QM_ARC_DCCM
     struct wit {
@@ -15827,25 +15877,31 @@ int rung_raw_mme() {
         gaudi_cfg_read(fd, qman_base + r.off, &r.before);
     }
 
-    launch_space      space = {};
-    gaudi_launch_desc d     = gaudi_build(*l, "ggml_gemv_f32", space,
-                                          in(raw_va(a_va, { { DIM_C, DIM_K, 0, 0, 0 } }, 2)),
-                                          in(raw_va(b_va, { { DIM_C, DIM_W, 0, 0, 0 } }, 2)),
-                                          out(raw_va(c_va, { { DIM_K, DIM_W, 0, 0, 0 } }, 2)));
-    d.raw.present            = 1;
-    d.raw.cb_bytes           = 768;
-    d.raw.cb_dev_va          = region_va + 0x820;
-    d.raw.engine_group       = SCHED_GROUP_MME_COMPUTE;
-    d.raw.qid                = QID;
-    d.raw.target_value       = 5;
-    d.raw.cmpt_group_index   = 0;
-    d.raw.recipe_base_index  = RECIPE_IDX_PATCHING;
-    d.raw.recipe_base_offset = 0x820;
-    d.raw.cpu_index          = 0xFE;  // static-desc cpu_index: CPU_INDEX_ALL
+    std::string   ss_err;
+    scal_stream * ss = scal_stream::acquire(fd, &ss_err);
+    if (ss == nullptr) {
+        printf("[H301 FAIL] scal_stream::acquire: %s\n", ss_err.c_str());
+        return finish(1);
+    }
 
-    const auto t0        = std::chrono::steady_clock::now();
-    const int  launch_rc = l->launch(d);
-    printf("[H295] launch(raw) rc=%d (the rung owns the wait)\n", launch_rc);
+    // arm 1: register at 31, then repoint ccb[31] at the reachable ring and
+    // restore the ctxt dword scal/FW left there (register_ring writes 0).
+    const uint32_t c31_base = CCB_DEFAULT_STREAM_ID * CCB_T_DWORDS * 4;
+    uint32_t       ctxt31   = 0;
+    ss->read_dccm(c31_base + CCB_FIELD_CTXT, &ctxt31, sizeof(ctxt31));
+    if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &ss_err)) {
+        printf("[H301 FAIL] register_ring(31): %s\n", ss_err.c_str());
+        return finish(1);
+    }
+    ss->write_dccm32(c31_base + CCB_FIELD_ADDR, ring_core);
+    ss->write_dccm32(c31_base + CCB_FIELD_SIZE, 0x10000u);
+    ss->write_dccm32(c31_base + CCB_FIELD_CTXT, ctxt31);
+    if (!ss->doorbell(np, &ss_err)) {
+        printf("[H301 FAIL] doorbell(31): %s\n", ss_err.c_str());
+        return finish(1);
+    }
+    printf("[H301] arm1: ring 0x%08x/65536 on stream %u, PI=%u, ctxt preserved 0x%08x\n", ring_core,
+           CCB_DEFAULT_STREAM_ID, np, ctxt31);
 
     // ---- 6b. h301: both ccb entries, including the ctxt dword --------------
     // ccb[0] is the stream scal programmed (setStreamBuffer writes only
@@ -15867,19 +15923,47 @@ int rung_raw_mme() {
     }
 
     // ---- 7. wait on the completion group the barrier publishes into --------
-    const int      wl = (launch_rc == 0) ? cg_wait(cg, target + 1, 5000000) : -99;
+    const auto     t0 = std::chrono::steady_clock::now();
+    const int      wl = cg_wait(cg, target + 1, 5000000);
     const uint64_t waited_ms =
         (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
             .count();
     printf("[H295] launch completion wait=%d at target %u (group %u) after %llu ms\n", wl, target + 1,
            cgi.index_in_scheduler, (unsigned long long) waited_ms);
+
+    // arm 2 fires only if arm 1 missed: a configured compute id scal never
+    // programmed a buffer for (scal does not call setStreamBuffer at init).
+    int wl2 = -99;
+    if (wl != 0) {
+        const uint32_t c1_base = 1u * CCB_T_DWORDS * 4;
+        uint32_t       ctxt1   = 0;
+        ss->read_dccm(c1_base + CCB_FIELD_CTXT, &ctxt1, sizeof(ctxt1));
+        if (!ss->register_ring(1, &ss_err)) {
+            printf("[H301 FAIL] register_ring(1): %s\n", ss_err.c_str());
+            return finish(1);
+        }
+        ss->write_dccm32(c1_base + CCB_FIELD_ADDR, ring_core);
+        ss->write_dccm32(c1_base + CCB_FIELD_SIZE, 0x10000u);
+        ss->write_dccm32(c1_base + CCB_FIELD_CTXT, ctxt1);
+        if (!ss->doorbell(np, &ss_err)) {
+            printf("[H301 FAIL] doorbell(1): %s\n", ss_err.c_str());
+            return finish(1);
+        }
+        printf("[H301] arm2: same ring 0x%08x/65536 on configured stream 1, PI=%u, ctxt preserved 0x%08x\n",
+               ring_core, np, ctxt1);
+        wl2 = cg_wait(cg, target + 2, 5000000);
+        printf("[H301] arm2 completion wait=%d at target %u (group %u)\n", wl2, target + 2,
+               cgi.index_in_scheduler);
+    }
+
     // h301: the completion counter is a live read (getInfo dereferences pCounter).
-    // If it did not reach target+1, the barrier never published into this group.
+    // If it did not reach the target, the barrier never published into this group.
     {
         h295_scal_cg_info cgi_after{};
         const int          cgi_after_rc = cg_info(cg, &cgi_after);
+        const unsigned     waited_for   = (wl == 0 || wl2 == -99) ? target + 1 : target + 2;
         printf("[H301] cg counter after wait: rc=%d current_value=%llu (waited for %u)\n", cgi_after_rc,
-               (unsigned long long) cgi_after.current_value, target + 1);
+               (unsigned long long) cgi_after.current_value, waited_for);
     }
 
     // ---- 8. read C back and compare against the CPU reference --------------
@@ -15915,16 +15999,20 @@ int rung_raw_mme() {
             (c_back[i] == sentinel ? n_sent : n_other)++;
         }
     }
-    const bool pass = rb_ok && launch_rc == 0 && wl == 0 && n_want == gemm_out &&
+    const bool dispatch_ok = (wl == 0) || (wl2 == 0);
+    const bool pass = rb_ok && dispatch_ok && n_want == gemm_out &&
                       n_sent == c_back.size() - gemm_out && n_other == 0;
     printf("[H295 RESULT] c[%zu]: 1536.0 x%zu, sentinel x%zu, other x%zu, max_abs_diff=%.9g "
-           "mismatches=%zu rb=%d launch=%d wait=%d moved=%u\n",
-           c_back.size(), n_want, n_sent, n_other, max_abs, n_other, rb_ok ? 1 : 0, launch_rc, wl, moved);
+           "mismatches=%zu rb=%d arm1=%d arm2=%d moved=%u\n",
+           c_back.size(), n_want, n_sent, n_other, max_abs, n_other, rb_ok ? 1 : 0, wl, wl2, moved);
     printf("[H295 %s] MME GEMM through the raw entry point (copies via scal PDMA)\n", pass ? "PASS" : "FAIL");
+    printf("[H301 %s] arm1(stream %u, host_shared ring)=%d arm2(stream 1)=%d -> %s\n", dispatch_ok ? "PASS" : "FAIL",
+           CCB_DEFAULT_STREAM_ID, wl, wl2,
+           wl == 0 ? "the ring ADDRESS was the cause (id 31 serviced)" :
+           (wl2 == 0 ? "the FW services configured ids only" : "the FW needs scal's packet path/state"));
 
-    // ---- teardown: backend stream + launcher, then scal's session ----------
+    // ---- teardown: backend stream, then scal's session ---------------------
     scal_stream::release(fd);  // drop the ccb ring/DCCM maps before scal teardown
-    delete l;
     scal_destroy(sh);  // releases our buffers and the compute0 stream
     sh = nullptr;
     hlthunk_close(fd);
