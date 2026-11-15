@@ -117,6 +117,10 @@ extern unsigned char _binary___get_rows_f32_gaudi2_o_end[];
 // h21 delta-net consumer set: flat f32 copy + the gated delta rule
 extern unsigned char _binary___copy_f32_gaudi2_o_start[];
 extern unsigned char _binary___copy_f32_gaudi2_o_end[];
+// h299: the packed conv-state copy (view base + squeeze store); own ELF so
+// copy_f32 stays the A/B control
+extern unsigned char _binary___copy_packed_f32_gaudi2_o_start[];
+extern unsigned char _binary___copy_packed_f32_gaudi2_o_end[];
 extern unsigned char _binary___gated_delta_net_f32_gaudi2_o_start[];
 extern unsigned char _binary___gated_delta_net_f32_gaudi2_o_end[];
 // h139: the same op with the token pass written out for s_in/s_out and a one-row

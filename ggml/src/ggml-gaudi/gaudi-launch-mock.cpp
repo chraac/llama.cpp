@@ -1097,6 +1097,42 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // h299: the packed conv-state copy (decode view form). The input's
+    // device_addr is the VIEW base (one element into the dense {4, C} concat
+    // plane), so src element [i2*4C + 4c + k] is conv_input[i2*4C + 4c + 1 + k].
+    int compute_copy_packed_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 1 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: copy_packed: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & a = d.tensors[0];
+        const gaudi_tensor_view & o = d.tensors[1];
+        if (a.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: copy_packed: wrong operand widths%c", 10);
+            return -1;
+        }
+        const uint32_t nsrc = a.dims[0];   // 4C-1
+        const uint32_t ndst = o.dims[0];   // 3C
+        const uint32_t s    = o.dims[2] == 0 ? 1u : o.dims[2];
+        if (ndst == 0 || ndst % 3 != 0 || nsrc != (ndst / 3) * 4 - 1) {
+            GGML_LOG_ERROR("gaudi-mock: copy_packed: extents %u/%u%c", nsrc, ndst, 10);
+            return -1;
+        }
+        const uint32_t c    = ndst / 3;
+        const uint32_t ssrc = a.strides[2] != 0 ? a.strides[2] : nsrc + 1;  // 4C
+        const uint32_t sdst = o.strides[2] != 0 ? o.strides[2] : ndst;      // 3C
+        const float * ps = (const float *) a.device_addr;
+        float *       po = (float *) o.device_addr;
+        for (uint32_t i2 = 0; i2 < s; i2++) {
+            for (uint32_t ch = 0; ch < c; ch++) {
+                for (uint32_t k = 0; k < 3; k++) {
+                    po[(size_t) i2 * sdst + 3 * ch + k] = ps[(size_t) i2 * ssrc + 4 * ch + k];
+                }
+            }
+        }
+        return 0;
+    }
+
     // h54: GGML_OP_CONCAT along dim 0. a and b carry explicit element strides
     // (the delta tower's b is the transposed qkv view), the output is dense.
     int compute_concat_f32(const gaudi_launch_desc & d) {
@@ -1508,6 +1544,10 @@ class mock_launcher : public launcher {
 
         if (strcmp(d.kernel_name, "ggml_copy_f32") == 0) {
             return compute_copy_f32(d);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_copy_packed_f32") == 0) {
+            return compute_copy_packed_f32(d);
         }
 
         if (strcmp(d.kernel_name, "ggml_concat_f32") == 0) {

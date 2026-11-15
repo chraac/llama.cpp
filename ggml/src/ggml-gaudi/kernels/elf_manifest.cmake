@@ -59,6 +59,9 @@ set(ELF_MANIFEST_ROWS
     "cast_f32_to_f16|1|0|-||-1||||1"
     "concat_f32|1|1|generic|concat_f32|47|ggml_concat_f32_gaudi2|instantiate_concat_f32||1"
     "copy_f32|1|1|generic|copy_f32|32|ggml_copy_f32_gaudi2|instantiate_copy_f32||1"
+    # h299: the packed conv-state copy (decode view form). Own ELF so the
+    # shipped copy_f32 body stays the A/B control byte-for-byte.
+    "copy_packed_f32|1|1|generic|copy_packed_f32|68|ggml_copy_packed_f32_gaudi2|instantiate_copy_packed_f32||1"
     "flash_attn_ext_f32|1|1|generic|flash_attn_ext_f32|18|ggml_flash_attn_ext_f32_gaudi2|instantiate_flash_attn_ext_f32||1"
     "flash_attn_ext_f32_abl_kv|0|0|-||-1||||1"
     "flash_attn_ext_f32_abl_red|0|0|-||-1||||1"

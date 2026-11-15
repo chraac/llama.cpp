@@ -106,6 +106,9 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // the shipped one-axis body stays the A/B control and the two blobs are
     // provably distinct (h79's hard-coded-blob lesson).
     {_binary___rms_norm_f32_strided_gaudi2_o_start, _binary___rms_norm_f32_strided_gaudi2_o_end},
+    // h299: the packed conv-state copy (view base + squeeze store). Own ELF so
+    // the shipped copy_f32 body remains the A/B control by name.
+    {_binary___copy_packed_f32_gaudi2_o_start, _binary___copy_packed_f32_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -179,6 +182,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     // h192: the strided RMS norm (2-axis {ne1, ne2} index space, element
     // strides on dims 1-2; the shipped one-axis ELF stays the control)
     "ggml_rms_norm_f32_strided_gaudi2",
+    // h299: the packed conv-state copy
+    "ggml_copy_packed_f32_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -2003,6 +2008,60 @@ tpc_lib_api::GlueCodeReturn instantiate_copy_f32(const tpc_lib_api::HabanaKernel
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_COPY_F32], out_defs);
 }
 
+// h299: the packed conv-state copy (decode form only).
+//   in  flat {4C-1, 1, S} f32 (the concat VIEW, base one element in)
+//   out flat {3C, 1, S} f32 (the dense cache row)
+// Index space: dim0 = C/16 work items (one 64-lane load = 16 channels x 4 taps),
+// dim1 = 1, dim2 = S. The kernel stores 48 squeezed lanes per item.
+tpc_lib_api::GlueCodeReturn instantiate_copy_packed_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                        tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 1 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    const uint64_t nsrc = in_defs->inputTensors[0].geometry.maxSizes[0];   // 4C-1
+    const uint64_t ndst = in_defs->outputTensors[0].geometry.maxSizes[0];  // 3C
+    const uint64_t n2   = in_defs->outputTensors[0].geometry.maxSizes[2];  // S
+    // 4C-1 mod 64 == 63 pins C % 16 == 0; items*48 == 3C then follows.
+    if (nsrc == 0 || ndst == 0 || (nsrc % 64) != 63) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    const uint64_t items = (nsrc + 63) / 64;   // C/16
+    if (items * 48 != ndst) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank      = 5;
+    out_defs->indexSpaceGeometry[0] = items;
+    out_defs->indexSpaceGeometry[1] = 1;
+    out_defs->indexSpaceGeometry[2] = n2 == 0 ? 1 : n2;
+    for (int d = 3; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+    // one 64-lane block per item on the input, one 48-lane squeeze block on
+    // the output; dims 1/2 advance one element per index-space step (dense: 1)
+    out_defs->inputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[0].a             = 64;
+    out_defs->inputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[0].end_b         = 63;
+    out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 48;
+    out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 47;
+    for (int d = 1; d < 3; d++) {
+        out_defs->inputTensorAccessPattern[0].mapping[d].indexSpaceDim  = d;
+        out_defs->inputTensorAccessPattern[0].mapping[d].a              = 1;
+        out_defs->outputTensorAccessPattern[0].mapping[d].indexSpaceDim = d;
+        out_defs->outputTensorAccessPattern[0].mapping[d].a              = 1;
+    }
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_COPY_PACKED_F32], out_defs);
+}
+
 // h54: dim-0 CONCAT with explicit source strides.
 //   in  a {N0, D1, D2, D3} f32, b {N1, D1, D2, D3} f32
 //   out {N0+N1, D1, D2, D3} f32
@@ -2505,6 +2564,8 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_get_rows_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_COPY_F32:
                     return ggml::gaudi::glue::instantiate_copy_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_COPY_PACKED_F32:
+                    return ggml::gaudi::glue::instantiate_copy_packed_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32:
                     return ggml::gaudi::glue::instantiate_gated_delta_net_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_UJ8:

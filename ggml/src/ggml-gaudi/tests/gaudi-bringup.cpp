@@ -6165,6 +6165,196 @@ int rung_q8_ab() {
     return (bad_ab == 0 && bad_ref == 0) ? 0 : 1;
 }
 
+// copy_ab — h299: the packed conv-state copy against the shipped current form
+// at the real decode shape. Both descriptors are exactly what gaudi-ops.cpp
+// builds (the packed one for $GGML_GAUDI_CPY_PACKED=1): the source is the
+// concat VIEW (base one element in, row stride 4), the destination the dense
+// {3C, S} cache row. The outputs are compared element-wise to each other and
+// to a host reference, then both arms are timed over GAUDI_CPY_ITERS launches.
+//
+//   GAUDI_CPY_C       conv channels (default 10240; must be a multiple of 16)
+//   GAUDI_CPY_S       sequences (default 1)
+//   GAUDI_CPY_ITERS   timed launches per arm (default 50)
+//
+// PASS: both outputs bit-identical to the reference AND packed wall < current
+// wall (same binary, same container, same buffers).
+int rung_copy_ab() {
+    const uint32_t c = gemv_env_u32("GAUDI_CPY_C", 10240);
+    const uint32_t s = gemv_env_u32("GAUDI_CPY_S", 1);
+    const uint32_t iters = gemv_env_u32("GAUDI_CPY_ITERS", 50);
+    const uint32_t k1 = 3;  // decode: conv_kernel_size - 1
+    if (c == 0 || c % 16 != 0 || s == 0) {
+        printf("[COPY AB FAIL] bad shape C=%u (%%16) S=%u\n", c, s);
+        return 1;
+    }
+    const size_t src_n = (size_t) 4 * c * s;  // dense concat plane per seq
+    const size_t dst_n = (size_t) k1 * c * s;
+    const size_t src_bytes = src_n * sizeof(float);
+    const size_t dst_bytes = dst_n * sizeof(float);
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[COPY AB FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+
+    hlthunk_session & sess = gaudi_session_for_fd(fd);
+    if (!sess.ok()) {
+        printf("[COPY AB FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    uint64_t src_va = 0, cur_va = 0, packed_va = 0;
+    {
+        const uint64_t sizes[3] = { src_bytes, dst_bytes, dst_bytes };
+        uint64_t *     vas[3]   = { &src_va, &cur_va, &packed_va };
+        for (int i = 0; i < 3; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[COPY AB FAIL] DRAM alloc %d\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+
+    // injective exact values; the reference is read back from the staged plane,
+    // not a formula, so a fixture drift cannot make the *reference* wrong.
+    std::vector<float> src(src_n), ref(dst_n, 0.0f);
+    for (size_t e = 0; e < src_n; e++) {
+        src[e] = (float) (e % 100003) * 0.5f + (float) (e / 100003) * 7.0f;
+    }
+    // ref[3c+k] = conv_input[4c+1+k] per sequence
+    for (uint32_t i2 = 0; i2 < s; i2++) {
+        for (uint32_t ch = 0; ch < c; ch++) {
+            for (uint32_t k = 0; k < k1; k++) {
+                ref[(size_t) i2 * k1 * c + (size_t) k1 * ch + k] =
+                    src[(size_t) i2 * 4 * c + 4 * ch + 1 + k];
+            }
+        }
+    }
+    if (!sess.copy_h2d_direct(src_va, src.data(), src_bytes)) {
+        printf("[COPY AB FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[COPY AB FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint32_t dim2 = s > 1 ? s : 0;
+    gaudi_launch_desc cur = {};
+    cur.kernel_name    = "ggml_copy_f32";
+    cur.index_space[0] = (k1 + 63) / 64;
+    cur.index_space[1] = c;
+    cur.index_space[2] = s;
+    cur.tensors[0] = { src_va + 4, { k1, c, dim2, 0, 0 }, 4, {} };
+    cur.tensors[0].strides[0] = 1;
+    cur.tensors[0].strides[1] = 4;  // conv_input->nb[1] / es
+    if (s > 1) {
+        cur.tensors[0].strides[2] = 4 * c;
+    }
+    cur.tensors[1] = { cur_va, { k1, c, dim2, 0, 0 }, 4, {} };
+    cur.tensors[1].strides[0] = 1;
+    cur.tensors[1].strides[1] = k1;
+    if (s > 1) {
+        cur.tensors[1].strides[2] = k1 * c;
+    }
+    cur.n_inputs  = 1;
+    cur.n_outputs = 1;
+
+    gaudi_launch_desc pk = {};
+    pk.kernel_name    = "ggml_copy_packed_f32";
+    pk.index_space[0] = c / 16;
+    pk.index_space[1] = 1;
+    pk.index_space[2] = s;
+    pk.tensors[0] = { src_va + 4, { 4 * c - 1, 1, dim2, 0, 0 }, 4, {} };
+    pk.tensors[0].strides[0] = 1;
+    pk.tensors[0].strides[1] = 1;
+    if (s > 1) {
+        pk.tensors[0].strides[2] = 4 * c;
+    }
+    pk.tensors[1] = { packed_va, { k1 * c, 1, dim2, 0, 0 }, 4, {} };
+    pk.tensors[1].strides[0] = 1;
+    pk.tensors[1].strides[1] = 1;
+    if (s > 1) {
+        pk.tensors[1].strides[2] = k1 * c;
+    }
+    pk.n_inputs  = 1;
+    pk.n_outputs = 1;
+
+    // 1) one launch per arm + readback + element-wise compare
+    std::vector<float> got_cur(dst_n, 0.0f), got_packed(dst_n, 0.0f);
+    if (l->launch(cur) != 0 || !sess.copy_d2h_direct(got_cur.data(), cur_va, dst_bytes)) {
+        printf("[COPY AB FAIL] current launch/readback\n");
+        delete l;
+        hlthunk_close(fd);
+        return 1;
+    }
+    if (l->launch(pk) != 0 || !sess.copy_d2h_direct(got_packed.data(), packed_va, dst_bytes)) {
+        printf("[COPY AB FAIL] packed launch/readback\n");
+        delete l;
+        hlthunk_close(fd);
+        return 1;
+    }
+    uint32_t bad_cur = 0, bad_packed = 0, shown = 0;
+    for (size_t e = 0; e < dst_n; e++) {
+        if (memcmp(&got_cur[e], &ref[e], sizeof(float)) != 0) {
+            bad_cur++;
+        }
+        if (memcmp(&got_packed[e], &ref[e], sizeof(float)) != 0) {
+            bad_packed++;
+        }
+        if ((memcmp(&got_cur[e], &ref[e], sizeof(float)) != 0 ||
+             memcmp(&got_packed[e], &ref[e], sizeof(float)) != 0) && shown < 6) {
+            printf("[COPY AB] elem %zu: cur %.9g | packed %.9g | ref %.9g\n", e, got_cur[e],
+                   got_packed[e], ref[e]);
+            shown++;
+        }
+    }
+
+    // 2) wall time: WARM one launch per arm, then ITERS with one sync at the end
+    l->launch(cur);
+    l->launch(pk);
+    l->synchronize();
+    double us_cur = 0.0, us_packed = 0.0;
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < iters; i++) {
+            l->launch(cur);
+        }
+        l->synchronize();
+        const auto t1 = std::chrono::steady_clock::now();
+        us_cur = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+
+        const auto t2 = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < iters; i++) {
+            l->launch(pk);
+        }
+        l->synchronize();
+        const auto t3 = std::chrono::steady_clock::now();
+        us_packed = std::chrono::duration<double, std::micro>(t3 - t2).count() / iters;
+    }
+
+    printf("[COPY AB] K1=%u C=%u S=%u items cur=%u packed=%u: cur %.2f us, packed %.2f us "
+           "(packed %.2fx of current); mismatches cur %u/%zu packed %u/%zu\n",
+           k1, c, s, (k1 + 63) / 64 * c * s, (c / 16) * s, us_cur, us_packed,
+           us_packed > 0.0 ? us_cur / us_packed : 0.0, bad_cur, dst_n, bad_packed, dst_n);
+    const bool pass = bad_cur == 0 && bad_packed == 0 && us_packed < us_cur;
+    delete l;
+    hlthunk_close(fd);
+    printf("[COPY AB %s]\n", pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
+
 // quant_probe — K46 item 0: the affine activation quantizer's output planes from
 // two ELFs. The same descriptor is launched through two kernel directories
 // ($GGML_GAUDI_KERNEL_PATH is read by the loader at each upload), and x_q / x_d /
@@ -16028,6 +16218,8 @@ int main(int argc, char ** argv) {
         rc = rung_q8_perf();
     } else if (rung == "q8_ab") {
         rc = rung_q8_ab();
+    } else if (rung == "copy_ab") {
+        rc = rung_copy_ab();
     } else if (rung == "quant_probe") {
         rc = rung_quant_probe();
     } else if (rung == "fattn_kv") {

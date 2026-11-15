@@ -2898,6 +2898,51 @@ bool desc_copy_flat(ggml::gaudi::launcher & l, const ggml_tensor * a, const ggml
         ggml::gaudi::out(ggml::gaudi::flat(dst)));
 }
 
+// h299: the packed conv-state copy (decode form only; opt-in).
+//   src: the conv_snap/conv_state_last VIEW, base = concat + one element,
+//        declared flat {4C-1, 1, S} (sequence stride 4C)
+//   dst: the dense cache row, declared flat {3C, 1, S} (sequence stride 3C)
+// One work item = a contiguous 64-lane load (16 channels x 4 taps) plus one
+// squeeze store of the 48 kept lanes ((lane & 3) != 3). The host gate below
+// proves the view/stride pair, so this helper assumes it.
+bool desc_copy_packed(ggml::gaudi::launcher & l, const ggml_tensor * a, const ggml_tensor * dst,
+                      uint32_t k1, uint32_t c, uint32_t s, uint32_t es) {
+    const uint32_t src_flat = (c - 1) * (uint32_t) (a->nb[1] / es) + k1;  // 4C-1
+    const uint32_t dst_flat = k1 * c;                                     // 3C
+    const uint32_t items    = (src_flat + 63) / 64;                       // C/16
+    if (items == 0 || (uint64_t) items * 48 != dst_flat) {
+        return false;
+    }
+
+    ggml::gaudi::gaudi_launch_desc d = {};
+    d.kernel_name    = "ggml_copy_packed_f32";
+    d.index_space[0] = items;   // 640 at C = 10240
+    d.index_space[1] = 1;
+    d.index_space[2] = s;
+
+    d.tensors[0] = gaudi_tensor_view(a, l.device_fd());
+    d.tensors[0].dims[0]    = src_flat;
+    d.tensors[0].dims[1]    = 1;
+    d.tensors[0].dims[2]    = s > 1 ? s : 0;
+    d.tensors[0].strides[0] = 1;
+    d.tensors[0].strides[1] = 1;   // size-1 dim: inert, never advances
+    d.tensors[0].strides[2] = s > 1 ? (uint32_t) (a->nb[2] / es) : 0;   // == 4C
+
+    d.tensors[1] = gaudi_tensor_view(dst, l.device_fd());
+    d.tensors[1].dims[0]    = dst_flat;
+    d.tensors[1].dims[1]    = 1;
+    d.tensors[1].dims[2]    = s > 1 ? s : 0;
+    d.tensors[1].strides[0] = 1;
+    d.tensors[1].strides[1] = 1;
+    // the admitted destination is the 2-D {3C, S} view (delta-net-base
+    // build_conv_state), so its sequence axis is dim1 and nb[1] == 3C * es.
+    d.tensors[1].strides[2] = s > 1 ? (uint32_t) (dst->nb[1] / es) : 0;  // == 3C
+
+    d.n_inputs  = 1;
+    d.n_outputs = 1;
+    return l.launch(d) == 0;
+}
+
 // P1b: the KV-cache write. dst's descriptor is the cache plane itself.
 bool desc_set_rows(ggml::gaudi::launcher & l, const ggml_tensor * dst, const ggml_tensor * rows,
                    const ggml_tensor * idx, uint32_t nc, uint32_t nr) {
@@ -3750,6 +3795,23 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     const uint32_t k1 = (uint32_t) a->ne[0];
                     const uint32_t c  = (uint32_t) a->ne[1];
                     const uint32_t s  = (uint32_t) a->ne[2];
+
+                    // h299: the packed decode-form conv copy (opt-in seam,
+                    // DEFAULT OFF). a->nb[1] == 4*es means the concat's dim0
+                    // is exactly K1+1 (one new token), and the view must start
+                    // one element in (s_idx = 1) on the dense 3C-row cache.
+                    // Prefill (T > 1), the offset-0 rollback copies and
+                    // bailingmoe3's 3-D {3,C,S} cache view (per-seq stride
+                    // 9C) all fail the gate and take the current-strided arm
+                    // unchanged. env_on's off arm is the EMPTY assignment.
+                    static const bool cpy_packed = env_on("GGML_GAUDI_CPY_PACKED");
+                    if (cpy_packed && k1 == 3 && (c % 16) == 0 &&
+                        a->nb[1] == (size_t) 4 * es && a->view_src != nullptr &&
+                        (const char *) a->data == (const char *) a->view_src->data + es &&
+                        dst->ne[0] == (int64_t) k1 * c && dst->ne[1] == (int64_t) s &&
+                        dst->ne[2] == 1 && dst->nb[1] == (size_t) k1 * c * es) {
+                        return desc_copy_packed(l, a, dst, k1, c, s, es);
+                    }
 
                     ggml::gaudi::gaudi_launch_desc d = {};
                     d.kernel_name    = "ggml_copy_f32";

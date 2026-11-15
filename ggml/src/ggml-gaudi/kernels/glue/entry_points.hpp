@@ -206,7 +206,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // its five dense sim cases stay the control, and the sim can prove the
     // strided body is a different ELF (h79's hard-coded-blob lesson).
     GGML_GAUDI2_KERNEL_RMS_NORM_F32_STRIDED = 67,
-    GGML_GAUDI2_KERNEL_COUNT    = 68,
+    // h299: the packed conv-state copy — one 64-lane load (16 channels x 4
+    // taps, the view starting one element into the concat) + one squeeze store
+    // of the 48 kept lanes (lane & 3 != 3). Own ELF so the shipped copy_f32
+    // strided body stays the A/B control byte-for-byte.
+    GGML_GAUDI2_KERNEL_COPY_PACKED_F32 = 68,
+    GGML_GAUDI2_KERNEL_COUNT    = 69,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

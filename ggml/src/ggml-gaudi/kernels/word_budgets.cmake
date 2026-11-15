@@ -52,4 +52,11 @@ set(WORD_BUDGETS
     # (232 / 225 / 239 / 220 cw); the body's bank is the max, 239 at .LBB0_24
     # (line 888). Any of the four growing trips this row.
     "flash_attn_ext_f32         239"
+
+    # h299 packed conv-state copy (new ELF; opt-in seam, default OFF). One
+    # innermost loop .LBB0_4 (line 70) = 15 cw, whole body 86 words, 2 VRF /
+    # 0 spills / 0 VLM. Derived from the container tpc-clang 2.7.33 dump of
+    # copy_packed_f32_gaudi2.c with the build's exact flags
+    # (-Wall -march=gaudi2 -O2 -mllvm -spill-count), not copied from prose.
+    "copy_packed_f32            15"
 )
