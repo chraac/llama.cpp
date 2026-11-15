@@ -35,6 +35,11 @@ set(WORD_BUDGETS
     # but measures 51 cw again, so 51 is derived here, not carried.
     "gemv_q4_0_blk128shuf        51"
 
+    # h307 probe: the same body with wright's addressing form (four
+    # persistent row-block cursors). One innermost loop = 46 cw, derived
+    # from the build that added it (2026-11-15).
+    "gemv_q4_0_blk128c4          46"
+
     # device-side i8 packer (h269 byte-exactness oracle; registered, no live
     # launch). One innermost loop .LBB0_4 (line 83) = 19 cw.
     "i8_pack_blk128              19"

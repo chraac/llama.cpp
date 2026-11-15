@@ -149,6 +149,7 @@ set(ELF_MANIFEST_ROWS
     "gemv_q4_0_acc16c2zp_u8|0|0|-||-1||||1"
     "gemv_q4_0_acc16c2zp_u8_abl_mac|0|0|-||-1||||1"
     "gemv_q4_0_acc16c2zp_u8_abl_skel|0|0|-||-1||||1"
+    "gemv_q4_0_blk128c4|0|0|-||-1||||1"
     "gemv_q4_0_blk128shuf|0|0|-||-1||||1"
     "gemv_q4_0_epix2|0|0|-||-1||||1"
     "gemv_q4_0_epix2_base|0|0|-||-1||||1"

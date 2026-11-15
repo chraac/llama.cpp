@@ -39,6 +39,12 @@ set(SPILL_BUDGETS
     "gemv_q4_0_abl_c2           40 10496    0"
     "gemv_q4_0_abl_c4           40 10496    0"
     "gemv_q4_0_lanes_tok4        40  4096    0"   # K24 shipped 4-column tile
+    # h307 probe: the blk128 body with wright's addressing form. 41 is 40
+    # general VRF + %V_LANE_ID_8 (this body reads the lane id for its
+    # direction vectors, so the report counts one more than a body that
+    # does not); the 512 B is acc0 parked around the c0 loop, not inside
+    # it. Probe only -- no dispatch name selects it.
+    "gemv_q4_0_blk128c4         41   512    0"
     "gemv_q4_0_tok2_uj16         40 20224  196"
     "gemv_q4_0_tok4_uj8          40  4608    0"
     "gemv_mxfp4_lanes_tok4       40  4352    0"

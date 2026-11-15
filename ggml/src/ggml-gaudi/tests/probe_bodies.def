@@ -64,6 +64,7 @@ PROBE_BODY(q4_k_u4cvt_epix2, "ggml_gemv_q4_k_u4cvt_epix2", PF_SPMU_Q4X, PB_NAMED
 PROBE_BODY(q4_k_epix2,       "ggml_gemv_q4_k_epix2",       PF_SPMU_Q4X, PB_NAMED_KERNEL, PR_NONE, 1, 0)
 
 /* ---- q4_0-family kernel-name variants: the non-semantic plane attributes ---- */
+PROBE_BODY(q4_0_blk128c4,                "ggml_gemv_q4_0_blk128c4",                PF_Q4X_VARIANT, PB_BLK128, PR_NONE, 0, 0)
 PROBE_BODY(q4_0_blk128shuf,              "ggml_gemv_q4_0_blk128shuf",              PF_Q4X_VARIANT, PB_BLK128, PR_NONE, 0, 0)
 PROBE_BODY(q4_0_acc16c2,                 "ggml_gemv_q4_0_acc16c2",                 PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)
 PROBE_BODY(q4_0_acc16c2_u2,              "ggml_gemv_q4_0_acc16c2_u2",              PF_Q4X_VARIANT, PB_ACC16,  PR_NONE, 0, 0)
