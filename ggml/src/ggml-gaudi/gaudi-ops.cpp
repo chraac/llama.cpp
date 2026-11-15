@@ -1689,7 +1689,15 @@ bool desc_copy_packed(ggml::gaudi::launcher & l, const ggml_tensor * a, const gg
     }
 
     ggml::gaudi::gaudi_launch_desc d = {};
-    d.kernel_name    = "ggml_copy_packed_f32";
+    // h332: the kernel-name seam. Empty/unset selects the shipped packed body;
+    // GGML_GAUDI_CPY_PACKED_KERNEL (non-empty) selects an A/B ELF by name, the
+    // same form as the GDN/FA seams. h329's e2e needs it: the shipped body is
+    // the dead-store form h325 proved wrong, so an unattributed "ON" arm would
+    // measure a faster wrong answer. Magic static: one getenv for the process;
+    // this sits on the per-dispatch path.
+    static const char * const cpy_packed_env = getenv("GGML_GAUDI_CPY_PACKED_KERNEL");
+    d.kernel_name    = (cpy_packed_env != nullptr && cpy_packed_env[0] != '\0')
+                           ? cpy_packed_env : "ggml_copy_packed_f32";
     d.index_space[0] = items;   // 640 at C = 10240
     d.index_space[1] = 1;
     d.index_space[2] = s;
