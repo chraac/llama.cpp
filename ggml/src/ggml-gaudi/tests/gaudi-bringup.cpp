@@ -15157,21 +15157,124 @@ int rung_raw_dispatch() {
     return pass ? 0 : 1;
 }
 
-// raw_mme — Item 4: one card submit of the h289 GEMM through the backend's raw
-// entry point. The ordering is h289's and it is load-bearing: this KMD rounds
-// every hlthunk_device_memory_alloc to a 768 MiB page, and scal's global_hbm
-// pool takes all remaining pages at init — so (a) a hlthunk device allocation
-// BEFORE scal_init makes scal's pool request OOM (measured: scal_init rc=-5,
-// kernel "Cannot allocate device memory (out of memory)"), and (b) one AFTER it
-// has no page left. The operands therefore live in scal's own hbm_shared pool
-// (scal_allocate_buffer), exactly as h289's replay did, and the CB is a carve
-// of that same buffer at recipe_base+0x820. Copies and readbacks ride the
-// backend's hlthunk session/READBLOCK, whose CBs are host-mapped (no device
-// page). No libscal stream call is on the dispatch path. Any failure before the
-// dispatch aborts with "no submit made".
+// ── h295: scal's own PDMA batch carrier ─────────────────────────────────────
+//
+// After scal_init the backend's bare LIN_DMA CS (copy_h2d_direct) no longer
+// retires: h292 measured the first operand copy leaking a CS and the KMD
+// resetting the device on FD close. scal's scheduler FW serves data movement
+// through its own command batches, which h289's replay used to publish onto
+// the same scal session. The carrier below is lifted from builder
+// docker-gaudi/h289_card_mme_replay.c:148-210 — one
+// sched_arc_cmd_pdma_batch_transfer_t + one cg-signal packet per submit on
+// scal's `compute0` stream, then a completion-group wait. The CB dispatch
+// still rides the backend's raw entry (its own stream 31), so the two carriers
+// never share a ring. PDMA is the measured carrier for ~0.9 MiB (62.5 GB/s,
+// ~15 us; agent-plans/llama.cpp/gaudi/gaudi-dma-exploration.md): EDMA's
+// 641 GB/s needs a DRAM-resident CB and a failed arm resets the device.
+//
+// scal.h is not installed in the image, so the ABI subset is declared here;
+// layouts verified against the card host's /tmp/h289probe/scal.h (2026-11-15).
+struct h295_pdma_pkt {  // sched_arc_cmd_pdma_batch_transfer_t (36 B)
+    uint32_t d0;        // opcode:5 | engine_group:4 | wd:1 | signal_to_cg:1
+    uint32_t d1;        // workload:4 | .. | batch_count:3 (bits 18-20) | ..
+    uint32_t pay_data;
+    uint32_t pay_addr;
+    // sched_arc_pdma_commands_params_t batch_params[0] —
+    // {uint32 transfer_size; uint64 src_addr; uint64 dst_addr} packed: the
+    // SIZE COMES FIRST (gaudi2_arc_sched_packets.h:432-445). h274's simulator
+    // copy had src/dst before size; same 36 B total, wrong field offsets, and
+    // the first card arm (h295) timed out every cg wait because of it.
+    uint32_t transfer_size;
+    uint64_t src_addr;
+    uint64_t dst_addr;
+} __attribute__((packed));
+static_assert(sizeof(h295_pdma_pkt) == 36, "PDMA batch packet: 16 B header + 20 B param");
+static_assert(offsetof(h295_pdma_pkt, transfer_size) == 16, "batch_params[0].transfer_size");
+static_assert(offsetof(h295_pdma_pkt, src_addr) == 20, "batch_params[0].src_addr");
+static_assert(offsetof(h295_pdma_pkt, dst_addr) == 28, "batch_params[0].dst_addr");
+
+struct h295_scal_stream_info {  // scal_stream_info_t
+    const char * name;
+    void *       scheduler_handle;
+    unsigned     index;
+    unsigned     type;
+    unsigned     current_pi;
+    void *       control_core_buffer;
+    unsigned     submission_alignment;
+    unsigned     command_alignment;
+    unsigned     priority;
+    bool         is_direct_mode;
+    uint64_t     fence_counter_address;
+};
+struct h295_scal_cg_info {  // scal_completion_group_info_t
+    void *   scheduler_handle;
+    unsigned index_in_scheduler;
+    unsigned dcore;
+    unsigned sos_base;
+    unsigned sos_num;
+    unsigned long_so_dcore;
+    unsigned long_so_index;
+    uint64_t current_value;
+    bool     force_order;
+    unsigned num_slave_schedulers;
+    void *   slave_schedulers[5];  // MAX_SLAVES_PER_CQ
+    unsigned index_in_slave_schedulers[5];
+};
+
+// h295 Item 0: the four 64-bit operand-address fields of the 768-B CB. The
+// descriptor dwords 0..7 are the payload of the first wreg_bulk packet, whose
+// header is 8 B, so they occupy CB [0x08,0x28): 0x08 COut1, 0x10 COut0,
+// 0x18 baseAddrA, 0x20 baseAddrB. h292's `outside_addr_dwords` counted bytes
+// at >= 0x20, a threshold that slices the last field; the measured differing
+// offsets for this VA pair are 0x09,0x0a,0x11,0x12,0x19,0x1a,0x21,0x22.
+constexpr size_t H295_ADDR_FIELD[4][2] = { { 0x08, 0x10 }, { 0x10, 0x18 }, { 0x18, 0x20 }, { 0x20, 0x28 } };
+
+inline bool h295_in_addr_field(size_t off) {
+    for (const auto & f : H295_ADDR_FIELD) {
+        if (off >= f[0] && off < f[1]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// print every byte offset where `cb` differs from the h289 fixed-VA CB `ref`,
+// and report whether they all fall inside the four address fields
+static unsigned h295_cb_diff(const uint8_t * cb, const uint8_t * ref, size_t n, bool * inside_only) {
+    unsigned nd     = 0;
+    bool     inside = true;
+    printf("[H295] cb-vs-h289 offsets:");
+    for (size_t i = 0; i < n; i++) {
+        if (cb[i] == ref[i]) {
+            continue;
+        }
+        nd++;
+        const bool in = h295_in_addr_field(i);
+        inside        = inside && in;
+        printf(" 0x%02zx%s", i, in ? "" : "!(addr-field)");
+    }
+    printf("  diff_bytes=%u\n", nd);
+    *inside_only = inside;
+    return nd;
+}
+
+// raw_mme — h295 Item 2: one card submit of the h289 GEMM through the backend's
+// raw entry point, with the operands and the 768-B CB published by scal's own
+// PDMA batch instead of the backend's copy path. The ordering is h289's and it
+// is load-bearing: this KMD rounds every hlthunk_device_memory_alloc to a
+// 768 MiB page, and scal's global_hbm pool takes all remaining pages at init —
+// so (a) a hlthunk device allocation BEFORE scal_init makes scal's pool request
+// OOM (measured: scal_init rc=-5, kernel "Cannot allocate device memory (out of
+// memory)"), and (b) one AFTER it has no page left. Operands therefore live in
+// scal's own hbm_shared pool (scal_allocate_buffer), exactly as h289's replay
+// did, and the CB is a carve of that same buffer at recipe_base+0x820. The
+// copies ride scal's compute0 stream (PDMA batch + cg-signal + completion
+// wait); the launch rides the backend's raw entry (stream 31). Any failure
+// before the dispatch aborts with "no submit made".
 int rung_raw_mme() {
-    constexpr uint32_t QID = GAUDI2_QID_DCORE0_MME_0_0;  // 16
-    constexpr uint32_t SOB_ID = 0x400u;
+    constexpr uint32_t QID        = GAUDI2_QID_DCORE0_MME_0_0;  // 16
+    constexpr uint32_t SOB_ID     = 0x400u;
+    constexpr uint32_t H289_SOB32 = 0xFC101000u;  // smsync::sob_addr(dcore0, 0x400) low 32
     // one scal hbm_shared buffer, carved:
     //   [0x00000 region: CB at +0x820] [0x02000 A] [0x42000 B] [0x62000 C]
     constexpr size_t REGION_BYTES = 0x2000u;
@@ -15179,199 +15282,298 @@ int rung_raw_mme() {
     constexpr size_t B_OFF = 0x42000u, B_BYTES = 0x20000u;  // 256 x 256 f16
     constexpr size_t C_OFF = 0x62000u, C_BYTES = 0x80000u;  // 262144 f16 (2x the output)
     constexpr size_t BUF_BYTES = 0xE2000u;
+    constexpr size_t CCB_BYTES = 0x10000u;  // scal's compute0 ring (64 KB, scal's floor)
 
     if (on_stub()) {
-        printf("[H292] card-only rung: the stub cannot answer whether the backend carries the CB\n");
+        printf("[H295] card-only rung: the stub cannot answer whether the backend carries the CB\n");
         return 1;
     }
 
     // ---- 0. the scal runtime (dlopen: scal.h is not installed in the image,
-    //         so the ABI is declared here; scal_buffer_info_t is
-    //         { pool; core_address; host_address; device_address }) ----------
+    //         so the ABI is declared here) -----------------------------------
     void * hlog  = dlopen("libhl_logger.so", RTLD_NOW | RTLD_GLOBAL);
     void * hscal = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
     if (hscal == nullptr) {
-        printf("[H292 FAIL] libscal.so not loadable (%s) — no submit made\n", dlerror());
+        printf("[H295 FAIL] libscal.so not loadable (%s) — no submit made\n", dlerror());
         return 1;
     }
-    using scal_init_fn      = int (*)(int, const char *, void **, void *);
-    using scal_destroy_fn   = int (*)(void *);
-    using scal_get_pool_fn  = int (*)(void *, const char *, void **);
-    using scal_alloc_buf_fn = int (*)(void *, uint64_t, void **);
-    using scal_buf_info_fn  = int (*)(void *, void *);
-    using scal_free_buf_fn  = int (*)(void *);
-    auto scal_init    = (scal_init_fn) dlsym(hscal, "scal_init");
-    auto scal_destroy = (scal_destroy_fn) dlsym(hscal, "scal_destroy");
-    auto get_pool     = (scal_get_pool_fn) dlsym(hscal, "scal_get_pool_handle_by_name");
-    auto alloc_buf    = (scal_alloc_buf_fn) dlsym(hscal, "scal_allocate_buffer");
-    auto buf_info     = (scal_buf_info_fn) dlsym(hscal, "scal_buffer_get_info");
-    auto free_buf     = (scal_free_buf_fn) dlsym(hscal, "scal_free_buffer");
+    using scal_init_fn       = int (*)(int, const char *, void **, void *);
+    using scal_destroy_fn    = int (*)(void *);
+    using scal_get_pool_fn   = int (*)(void *, const char *, void **);
+    using scal_alloc_fn      = int (*)(void *, uint64_t, void **);
+    using scal_info_fn       = int (*)(void *, void *);
+    using scal_get_stream_fn = int (*)(void *, const char *, void **);
+    using scal_prio_fn       = int (*)(void *, unsigned);
+    using scal_setbuf_fn     = int (*)(void *, void *);
+    using scal_sinfo_fn      = int (*)(void *, h295_scal_stream_info *);
+    using scal_get_cg_fn     = int (*)(void *, const char *, void **);
+    using scal_cginfo_fn     = int (*)(void *, h295_scal_cg_info *);
+    using scal_submit_fn     = int (*)(void *, unsigned, unsigned);
+    using scal_cgwait_fn     = int (*)(void *, uint64_t, uint64_t);
+
+    auto scal_init     = (scal_init_fn) dlsym(hscal, "scal_init");
+    auto scal_destroy  = (scal_destroy_fn) dlsym(hscal, "scal_destroy");
+    auto get_pool      = (scal_get_pool_fn) dlsym(hscal, "scal_get_pool_handle_by_name");
+    auto alloc_buf     = (scal_alloc_fn) dlsym(hscal, "scal_allocate_buffer");
+    auto buf_info      = (scal_info_fn) dlsym(hscal, "scal_buffer_get_info");
+    auto get_stream    = (scal_get_stream_fn) dlsym(hscal, "scal_get_stream_handle_by_name");
+    auto stream_prio   = (scal_prio_fn) dlsym(hscal, "scal_stream_set_priority");
+    auto stream_setbuf = (scal_setbuf_fn) dlsym(hscal, "scal_stream_set_commands_buffer");
+    auto stream_info   = (scal_sinfo_fn) dlsym(hscal, "scal_stream_get_info");
+    auto get_cg        = (scal_get_cg_fn) dlsym(hscal, "scal_get_completion_group_handle_by_name");
+    auto cg_info       = (scal_cginfo_fn) dlsym(hscal, "scal_completion_group_get_info");
+    auto stream_submit = (scal_submit_fn) dlsym(hscal, "scal_stream_submit");
+    auto cg_wait       = (scal_cgwait_fn) dlsym(hscal, "scal_completion_group_wait");
     if (scal_init == nullptr || scal_destroy == nullptr || get_pool == nullptr || alloc_buf == nullptr ||
-        buf_info == nullptr || free_buf == nullptr) {
-        printf("[H292 FAIL] libscal.so lacks the init/pool symbols — no submit made\n");
+        buf_info == nullptr || get_stream == nullptr || stream_prio == nullptr || stream_setbuf == nullptr ||
+        stream_info == nullptr || get_cg == nullptr || cg_info == nullptr || stream_submit == nullptr ||
+        cg_wait == nullptr) {
+        printf("[H295 FAIL] libscal.so lacks the init/stream/cg symbols — no submit made\n");
         return 1;
     }
-    printf("[H292] scal runtime loaded (hl_logger %s)\n", hlog != nullptr ? "ok" : "absent");
+    printf("[H295] scal runtime loaded (hl_logger %s)\n", hlog != nullptr ? "ok" : "absent");
 
     // ---- 1. device + debug mode; NO device allocation ----------------------
     const int fd = open_device_retry();
     if (fd < 0) {
-        printf("[H292 FAIL] no device — no submit made\n");
+        printf("[H295 FAIL] no device — no submit made\n");
         return 1;
     }
     if (!gaudi_sched_arc_debug_mode_enter(fd)) {
-        printf("[H292 FAIL] debug mode — no submit made\n");
+        printf("[H295 FAIL] debug mode — no submit made\n");
         hlthunk_close(fd);
         return 1;
     }
+
+    void * sh = nullptr;
+    // h289's proven pre-launch teardown: scal_destroy releases the buffers and
+    // the compute0 stream in one step
+    auto finish = [&](int rc) {
+        if (sh != nullptr) {
+            scal_destroy(sh);
+            sh = nullptr;
+        }
+        hlthunk_close(fd);
+        return rc;
+    };
 
     // ---- 2. the production FW FIRST (h289's order) -------------------------
-    void * sh = nullptr;
     const int init_rc = scal_init(fd, ":/default.json", &sh, nullptr);
-    printf("[H292] scal_init rc=%d\n", init_rc);
+    printf("[H295] scal_init rc=%d\n", init_rc);
     if (init_rc != 0) {
-        printf("[H292 FAIL] scal_init refused — no submit made\n");
-        hlthunk_close(fd);
-        return 1;
+        printf("[H295 FAIL] scal_init refused — no submit made\n");
+        return finish(1);
     }
 
-    // ---- 3. operands + CB from scal's own HBM pool -------------------------
+    // ---- 3. operands + CB from scal's own pools ----------------------------
     struct scal_buffer_info {
         void *   pool;
         uint32_t core_address;
         void *   host_address;
         uint64_t device_address;
     };
-    void *            pool = nullptr;
-    void *            buf  = nullptr;
-    scal_buffer_info  bi{};
-    bool              pool_ok = get_pool(sh, "hbm_shared", &pool) == 0 && pool != nullptr;
-    bool              buf_ok  = pool_ok && alloc_buf(pool, BUF_BYTES, &buf) == 0 && buf != nullptr &&
-                                buf_info(buf, &bi) == 0 && bi.device_address != 0;
-    if (!buf_ok) {
-        printf("[H292 FAIL] scal hbm_shared buffer (pool %p buf %p) — no submit made\n", pool, buf);
-        if (buf != nullptr) {
-            free_buf(buf);
-        }
-        scal_destroy(sh);
-        hlthunk_close(fd);
-        return 1;
+    void *            hp = nullptr, * dp = nullptr;
+    void *            ccb = nullptr, * stg = nullptr, * buf = nullptr;
+    scal_buffer_info  ccb_bi{}, stg_bi{}, data_bi{};
+    const bool pools_ok = get_pool(sh, "host_shared", &hp) == 0 && hp != nullptr &&
+                          get_pool(sh, "hbm_shared", &dp) == 0 && dp != nullptr;
+    const bool alloc_ok = pools_ok && alloc_buf(hp, CCB_BYTES, &ccb) == 0 && ccb != nullptr &&
+                          alloc_buf(hp, BUF_BYTES, &stg) == 0 && stg != nullptr &&
+                          alloc_buf(dp, BUF_BYTES, &buf) == 0 && buf != nullptr &&
+                          buf_info(ccb, &ccb_bi) == 0 && buf_info(stg, &stg_bi) == 0 &&
+                          buf_info(buf, &data_bi) == 0 && ccb_bi.host_address != nullptr &&
+                          stg_bi.host_address != nullptr && stg_bi.device_address != 0 &&
+                          data_bi.device_address != 0;
+    if (!alloc_ok) {
+        printf("[H295 FAIL] scal pool/buffers (host %p hbm %p ccb %p stg %p buf %p) — no submit made\n", hp,
+               dp, ccb, stg, buf);
+        return finish(1);
     }
-    const uint64_t region_va = bi.device_address;
-    const uint64_t a_va      = bi.device_address + A_OFF;
-    const uint64_t b_va      = bi.device_address + B_OFF;
-    const uint64_t c_va      = bi.device_address + C_OFF;
-    printf("[H292] scal pool buffer core 0x%x dev 0x%llx: region 0x%llx A 0x%llx B 0x%llx C 0x%llx\n",
-           bi.core_address, (unsigned long long) bi.device_address, (unsigned long long) region_va,
-           (unsigned long long) a_va, (unsigned long long) b_va, (unsigned long long) c_va);
+    const uint64_t region_va = data_bi.device_address;
+    const uint64_t a_va      = data_bi.device_address + A_OFF;
+    const uint64_t b_va      = data_bi.device_address + B_OFF;
+    const uint64_t c_va      = data_bi.device_address + C_OFF;
+    printf("[H295] scal pool buffer core 0x%x dev 0x%llx: region 0x%llx A 0x%llx B 0x%llx C 0x%llx\n",
+           data_bi.core_address, (unsigned long long) data_bi.device_address,
+           (unsigned long long) region_va, (unsigned long long) a_va, (unsigned long long) b_va,
+           (unsigned long long) c_va);
+    printf("[H295] ccb core 0x%x host %p | stage dev 0x%llx host %p\n", ccb_bi.core_address,
+           ccb_bi.host_address, (unsigned long long) stg_bi.device_address, stg_bi.host_address);
 
-    hlthunk_session & s = gaudi_session_for_fd(fd);
-    if (!s.ok()) {
-        printf("[H292 FAIL] session attach — no submit made\n");
-        free_buf(buf);
-        scal_destroy(sh);
-        hlthunk_close(fd);
-        return 1;
+    // ---- 3b. scal's compute0 stream + completion group ---------------------
+    void *                cg  = nullptr;
+    void *                st  = nullptr;
+    h295_scal_cg_info     cgi{};
+    h295_scal_stream_info si{};
+    const int cg_rc    = get_cg(sh, "compute_completion_queue0", &cg);
+    const int cgi_rc   = (cg_rc == 0 && cg != nullptr) ? cg_info(cg, &cgi) : -1;
+    const int st_rc    = get_stream(sh, "compute0", &st);
+    const int prio_rc  = (st_rc == 0 && st != nullptr) ? stream_prio(st, 1 /*SCAL_HIGH_PRIORITY_STREAM*/) : -1;
+    const int buf_rc   = (st_rc == 0 && st != nullptr) ? stream_setbuf(st, ccb) : -1;
+    const int sinfo_rc = (buf_rc == 0) ? stream_info(st, &si) : -1;
+    printf("[H295] cg rc=%d idx=%u | stream rc=%d prio=%d setbuf=%d info=%d sub_align=%u cmd_align=%u\n", cg_rc,
+           cgi.index_in_scheduler, st_rc, prio_rc, buf_rc, sinfo_rc, si.submission_alignment, si.command_alignment);
+    if (cg_rc != 0 || cg == nullptr || cgi_rc != 0 || st_rc != 0 || st == nullptr || buf_rc != 0 || sinfo_rc != 0) {
+        printf("[H295 FAIL] scal compute0 stream / completion group — no submit made\n");
+        return finish(1);
+    }
+    // the raw contract's cmpt_group_index is 0; a different runtime index means
+    // the barrier would publish where the wait does not look
+    if (cgi.index_in_scheduler != 0) {
+        printf("[H295 FAIL] compute_completion_queue0 is index %u, the raw contract expects 0 — no submit made\n",
+               cgi.index_in_scheduler);
+        return finish(1);
     }
 
+    // ---- 4. the CB, and the pre-card delta ---------------------------------
     std::vector<uint16_t> a_host(A_BYTES / 2, ggml_fp32_to_fp16(3.0f));
     std::vector<uint16_t> b_host(B_BYTES / 2, ggml_fp32_to_fp16(2.0f));
     std::vector<uint16_t> c_host(C_BYTES / 2, ggml_fp32_to_fp16(-1.0f));  // sentinel
 
     const uint32_t sob32 = (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(QID), SOB_ID) & 0xFFFFFFFFu);
-    uint32_t       desc[DESC_DW];
+    if (sob32 != H289_SOB32) {
+        printf("[H295 FAIL] SOB low32 0x%08x != h289's 0x%08x — the CB would not be h289's — no submit made\n", sob32,
+               H289_SOB32);
+        return finish(1);
+    }
+    uint32_t desc[DESC_DW];
     mme_build_mul_desc(desc, a_va, b_va, c_va, sob32, 8u);
     cb::builder cbb;
     cbb.wreg_bulk(0xB008u, desc, DESC_DW, cb::barrier::none);
     cbb.wreg32(0xB004u, 0x3FFu, cb::barrier::none);
     cbb.align_to(64);
     if (cbb.bytes().size() != 768) {
-        printf("[H292 FAIL] CB %zu != 768 — no submit made\n", cbb.bytes().size());
-        free_buf(buf);
-        scal_destroy(sh);
-        hlthunk_close(fd);
-        return 1;
+        printf("[H295 FAIL] CB %zu != 768 — no submit made\n", cbb.bytes().size());
+        return finish(1);
     }
-    // card-side identity check: the SAME descriptor with h289's fixed operand
-    // VAs hashes to the pinned 6e550409…; the submitted CB may differ only in
-    // the four base-address dwords (bytes 0x00..0x20).
+    // h289's fixed-VA CB: the encoder identity (pinned md5) and the reference
+    // for the offset list
     uint32_t id_desc[DESC_DW];
-    mme_build_mul_desc(id_desc, 0x1001600152040000ull, 0x1001600152060000ull, 0x1001600152080000ull,
-                       0xFC101000u, 8u);
+    mme_build_mul_desc(id_desc, 0x1001600152040000ull, 0x1001600152060000ull, 0x1001600152080000ull, H289_SOB32, 8u);
     cb::builder idcb;
     idcb.wreg_bulk(0xB008u, id_desc, DESC_DW, cb::barrier::none);
     idcb.wreg32(0xB004u, 0x3FFu, cb::barrier::none);
     idcb.align_to(64);
-    if (idcb.bytes().size() != 768) {
-        printf("[H292 FAIL] identity CB %zu != 768 — no submit made\n", idcb.bytes().size());
-        free_buf(buf);
-        scal_destroy(sh);
-        hlthunk_close(fd);
-        return 1;
-    }
+    // the identity CB from the VAs actually used (the same encoder re-run):
+    // must be 0 bytes different from the CB this rung publishes
+    cb::builder usedcb;
+    usedcb.wreg_bulk(0xB008u, desc, DESC_DW, cb::barrier::none);
+    usedcb.wreg32(0xB004u, 0x3FFu, cb::barrier::none);
+    usedcb.align_to(64);
+    const bool identity_zero = usedcb.bytes().size() == cbb.bytes().size() &&
+                               memcmp(usedcb.bytes().data(), cbb.bytes().data(), 768) == 0;
+
     char     md5_card[33], md5_id[33];
     ecb::md5_hex(cbb.bytes().data(), cbb.bytes().size(), md5_card);
     ecb::md5_hex(idcb.bytes().data(), idcb.bytes().size(), md5_id);
-    unsigned diff_bytes = 0, diff_outside_addr = 0;
-    for (size_t i = 0; i < 768; i++) {
-        if (cbb.bytes()[i] != idcb.bytes()[i]) {
-            diff_bytes++;
-            if (i >= 0x20) {
-                diff_outside_addr++;
-            }
-        }
+    bool           inside_only = false;
+    const unsigned diff_bytes  = h295_cb_diff(cbb.bytes().data(), idcb.bytes().data(), 768, &inside_only);
+    const bool     enc_ok      = strcmp(md5_id, "6e550409f220be04582c20502a57a6ba") == 0;
+    printf("[H295] cb md5=%s (h289 fixed-VA md5=%s %s) identity_vs_used=%s diff_bytes=%u inside_addr_fields=%d\n",
+           md5_card, md5_id, enc_ok ? "MATCH" : "MISMATCH", identity_zero ? "0 B" : "NONZERO", diff_bytes,
+           inside_only ? 1 : 0);
+    if (!enc_ok || !identity_zero || !inside_only) {
+        printf("[H295 FAIL] CB is not h289's re-based — no submit made\n");
+        return finish(1);
     }
-    printf("[H292] cb md5=%s identity=%s diff_bytes=%u outside_addr_dwords=%u\n", md5_card, md5_id, diff_bytes,
-           diff_outside_addr);
 
+    // ---- 5. publish region/A/B/C through scal's PDMA batch -----------------
     std::vector<uint8_t> region(REGION_BYTES, 0);
     memcpy(region.data() + 0x820, cbb.bytes().data(), 768);  // recipe_base + 0x820
 
-    const bool copied = s.copy_h2d_direct(a_va, a_host.data(), A_BYTES) &&
-                        s.copy_h2d_direct(b_va, b_host.data(), B_BYTES) &&
-                        s.copy_h2d_direct(c_va, c_host.data(), C_BYTES) &&
-                        s.copy_h2d_direct(region_va, region.data(), REGION_BYTES);
-    if (!copied) {
-        printf("[H292 FAIL] operand/CB copy — no submit made\n");
-        free_buf(buf);
-        scal_destroy(sh);
-        hlthunk_close(fd);
-        return 1;
-    }
-    // verify the two copies the dispatch depends on (wrong bytes here would be
-    // a silent wrong answer)
-    {
-        uint8_t    back[768] = {};
-        uint8_t    a4k[4096] = {};
-        const bool ok = gaudi_cfg_read_block(fd, region_va + 0x820, back, sizeof(back)) &&
-                        gaudi_cfg_read_block(fd, a_va, a4k, sizeof(a4k)) &&
-                        memcmp(back, cbb.bytes().data(), sizeof(back)) == 0 &&
-                        memcmp(a4k, a_host.data(), sizeof(a4k)) == 0;
-        printf("[H292] copy verify: cb/a %s\n", ok ? "MATCH" : "MISMATCH");
-        if (!ok) {
-            printf("[H292 FAIL] copy did not land — no submit made\n");
-            free_buf(buf);
-            scal_destroy(sh);
-            hlthunk_close(fd);
-            return 1;
+    uint8_t *      P        = (uint8_t *) ccb_bi.host_address;
+    uint8_t *      stg_host = (uint8_t *) stg_bi.host_address;
+    unsigned       off      = 0;
+    unsigned       target   = 0;
+    unsigned       nr       = 0;
+    const unsigned align    = si.command_alignment ? si.command_alignment : 256u;
+
+    auto pdma_chunk = [&](const void * src, uint64_t dst_off, uint32_t len, const char * tag) -> bool {
+        memset(stg_host, 0, len);
+        memcpy(stg_host, src, len);
+
+        const unsigned psz = (unsigned) sizeof(h295_pdma_pkt);
+        auto           place = [&]() {
+            if ((off % align) + psz <= align) {
+                return;
+            }
+            const unsigned rem = align - (off % align);
+            memset(P + off, 0, rem);
+            if (rem >= 4) {
+                const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                memcpy(P + off, &nop, 4);
+            }
+            off += rem;
+        };
+
+        place();
+        h295_pdma_pkt * t = (h295_pdma_pkt *) (P + off);
+        memset(t, 0, psz);
+        t->d0            = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_TX_DATA << 5);
+        t->d1            = 1u << 18;  // batch_count = 1
+        t->src_addr      = stg_bi.device_address;
+        t->dst_addr      = data_bi.device_address + dst_off;
+        t->transfer_size = len;
+        off += psz;
+
+        place();
+        h295_pdma_pkt * b = (h295_pdma_pkt *) (P + off);
+        memset(b, 0, psz);
+        b->d0       = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_TX_DATA << 5) | (1u << 10);  // signal_to_cg
+        b->d1       = 1u << 18;
+        b->pay_addr = cgi.index_in_scheduler;
+        off += psz;
+
+        const int rc = stream_submit(st, off, si.submission_alignment);
+        target++;
+        const int w  = (rc == 0) ? cg_wait(cg, target, 5000000) : -99;
+        bool      ok = rc == 0 && w == 0;
+        for (unsigned o = 0; o < len && ok; o += 4096u) {
+            uint8_t        back[4096];
+            const unsigned c = (len - o < 4096u) ? (len - o) : 4096u;
+            ok = gaudi_cfg_read_block(fd, data_bi.device_address + dst_off + o, back, c) &&
+                 memcmp(back, (const uint8_t *) src + o, c) == 0;
         }
+        printf("[H295] pdma %-6s #%u dst=+0x%05llx len=%u submit=%d wait=%d cmp=%s pi=%u\n", tag, nr,
+               (unsigned long long) dst_off, len, rc, w, ok ? "MATCH" : "MISMATCH", off);
+        nr++;
+        return ok;
+    };
+
+    const bool copies_ok = pdma_chunk(region.data(), 0, (uint32_t) REGION_BYTES, "region") &&
+                           pdma_chunk(a_host.data(), A_OFF, (uint32_t) A_BYTES, "A") &&
+                           pdma_chunk(b_host.data(), B_OFF, (uint32_t) B_BYTES, "B") &&
+                           pdma_chunk(c_host.data(), C_OFF, (uint32_t) C_BYTES, "C-in");
+    // the CB the dispatch reads, verified explicitly
+    bool cb_landed = false;
+    if (copies_ok) {
+        uint8_t back[768] = {};
+        cb_landed         = gaudi_cfg_read_block(fd, region_va + 0x820, back, sizeof(back)) &&
+                    memcmp(back, cbb.bytes().data(), sizeof(back)) == 0;
+        printf("[H295] cb read-back at region+0x820 %s\n", cb_landed ? "MATCH" : "MISMATCH");
+    }
+    if (!copies_ok || !cb_landed) {
+        printf("[H295 FAIL] operand/CB copy did not land — no submit made\n");
+        return finish(1);
     }
 
-    // ---- 4. the backend entry point: launcher::launch on the raw form ------
+    // ---- 6. the backend entry point: launcher::launch on the raw form ------
     setenv("GAUDI_SUBMIT", "legacy", 1);  // the raw form never uses this route
     setenv("GGML_GAUDI_RAW_DISPATCH", "1", 1);
     launcher * l = create_launcher(launch_mode::HLTHUNK, fd);
     if (l == nullptr || !l->real_device()) {
-        printf("[H292 FAIL] launcher is not the real device (mock fallback) — no submit made\n");
+        printf("[H295 FAIL] launcher is not the real device (mock fallback) — no submit made\n");
         delete l;
-        free_buf(buf);
-        scal_destroy(sh);
-        hlthunk_close(fd);
-        return 1;
+        return finish(1);
     }
 
     const uint64_t qman_base = 0x1000007FFC0C0000ull;  // DCORE0_MME_QM_ARC_DCCM
-    struct wit { uint32_t off; const char * name; uint32_t before; uint32_t after; };
+    struct wit {
+        uint32_t     off;
+        const char * name;
+        uint32_t     before;
+        uint32_t     after;
+    };
     wit w[] = { { 0xA1B0, "CQ_TSZ" }, { 0xA1C4, "CQ_PTR" },   { 0xA378, "CP_STS4" },
                 { 0xA38C, "CINST_L" }, { 0xA3A0, "CINST_H" }, { 0xB000, "MME_CTRL" },
                 { 0xB004, "MME_CMD" } };
@@ -15379,11 +15581,11 @@ int rung_raw_mme() {
         gaudi_cfg_read(fd, qman_base + r.off, &r.before);
     }
 
-    launch_space space = {};
-    gaudi_launch_desc d = gaudi_build(*l, "ggml_gemv_f32", space,
-                                      in(raw_va(a_va, { { DIM_C, DIM_K, 0, 0, 0 } }, 2)),
-                                      in(raw_va(b_va, { { DIM_C, DIM_W, 0, 0, 0 } }, 2)),
-                                      out(raw_va(c_va, { { DIM_K, DIM_W, 0, 0, 0 } }, 2)));
+    launch_space      space = {};
+    gaudi_launch_desc d     = gaudi_build(*l, "ggml_gemv_f32", space,
+                                          in(raw_va(a_va, { { DIM_C, DIM_K, 0, 0, 0 } }, 2)),
+                                          in(raw_va(b_va, { { DIM_C, DIM_W, 0, 0, 0 } }, 2)),
+                                          out(raw_va(c_va, { { DIM_K, DIM_W, 0, 0, 0 } }, 2)));
     d.raw.present            = 1;
     d.raw.cb_bytes           = 768;
     d.raw.cb_dev_va          = region_va + 0x820;
@@ -15395,34 +15597,24 @@ int rung_raw_mme() {
     d.raw.recipe_base_offset = 0x820;
     d.raw.cpu_index          = 0xFE;  // static-desc cpu_index: CPU_INDEX_ALL
 
-    const auto t0 = std::chrono::steady_clock::now();
-    const int launch_rc = l->launch(d);
-    printf("[H292] launch(raw) rc=%d\n", launch_rc);
+    const auto t0        = std::chrono::steady_clock::now();
+    const int  launch_rc = l->launch(d);
+    printf("[H295] launch(raw) rc=%d (the rung owns the wait)\n", launch_rc);
 
-    // ---- 5. wait on the output buffer (the witness), then read it back -----
-    uint32_t c0 = 0;
-    const uint16_t sentinel = ggml_fp32_to_fp16(-1.0f);
-    const bool     fired = [&] {
-        for (int i = 0; i < 100; i++) {  // <= 5 s
-            gaudi_cfg_read(fd, c_va, &c0);
-            if ((uint16_t) (c0 & 0xFFFFu) != sentinel) {
-                return true;
-            }
-            usleep(50 * 1000);
-        }
-        return false;
-    }();
-    const uint64_t waited_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   std::chrono::steady_clock::now() - t0)
-                                   .count();
-    printf("[H292] output %s after %llu ms (first dword 0x%08x)\n", fired ? "changed" : "unchanged",
-           (unsigned long long) waited_ms, c0);
+    // ---- 7. wait on the completion group the barrier publishes into --------
+    const int      wl = (launch_rc == 0) ? cg_wait(cg, target + 1, 5000000) : -99;
+    const uint64_t waited_ms =
+        (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    printf("[H295] launch completion wait=%d at target %u (group %u) after %llu ms\n", wl, target + 1,
+           cgi.index_in_scheduler, (unsigned long long) waited_ms);
 
+    // ---- 8. read C back and compare against the CPU reference --------------
     std::vector<uint16_t> c_back(C_BYTES / 2, 0);
-    bool rb_ok = true;
-    for (size_t off = 0; off < C_BYTES && rb_ok; off += 0x4000) {
-        rb_ok = gaudi_cfg_read_block(fd, c_va + off, (uint8_t *) c_back.data() + off,
-                                     (uint32_t) std::min<size_t>(0x4000, C_BYTES - off));
+    bool                  rb_ok = true;
+    for (size_t offb = 0; offb < C_BYTES && rb_ok; offb += 0x4000) {
+        rb_ok = gaudi_cfg_read_block(fd, c_va + offb, (uint8_t *) c_back.data() + offb,
+                                     (uint32_t) std::min<size_t>(0x4000, C_BYTES - offb));
     }
     for (auto & r : w) {
         gaudi_cfg_read(fd, qman_base + r.off, &r.after);
@@ -15431,37 +15623,37 @@ int rung_raw_mme() {
     for (auto & r : w) {
         const bool m = r.before != r.after;
         moved += m ? 1u : 0u;
-        printf("[H292 WIT] %-9s +0x%03X %08x -> %08x%s\n", r.name, r.off, r.before, r.after, m ? " MOVED" : "");
+        printf("[H295 WIT] %-9s +0x%03X %08x -> %08x%s\n", r.name, r.off, r.before, r.after, m ? " MOVED" : "");
     }
 
-    // ---- 6. compare against the CPU reference ------------------------------
-    const uint16_t want = ggml_fp32_to_fp16(1536.0f);
-    size_t n_want = 0, n_sent = 0, n_other = 0;
-    double max_abs = 0.0;
-    const size_t gemm_out = (size_t) DIM_K * DIM_W;  // 131072
+    const uint16_t want     = ggml_fp32_to_fp16(1536.0f);
+    const uint16_t sentinel = ggml_fp32_to_fp16(-1.0f);
+    size_t         n_want = 0, n_sent = 0, n_other = 0;
+    double         max_abs       = 0.0;
+    const size_t   gemm_out      = (size_t) DIM_K * DIM_W;  // 131072
     for (size_t i = 0; i < c_back.size(); i++) {
-        const float got = ggml_fp16_to_fp32((ggml_fp16_t) c_back[i]);
-        const float ref = i < gemm_out ? 1536.0f : -1.0f;
+        const float  got  = ggml_fp16_to_fp32((ggml_fp16_t) c_back[i]);
+        const float  ref  = i < gemm_out ? 1536.0f : -1.0f;
         const double diff = std::fabs((double) got - (double) ref);
-        max_abs = diff > max_abs ? diff : max_abs;
+        max_abs           = diff > max_abs ? diff : max_abs;
         if (i < gemm_out) {
             (c_back[i] == want ? n_want : n_other)++;
         } else {
             (c_back[i] == sentinel ? n_sent : n_other)++;
         }
     }
-    const bool pass = rb_ok && launch_rc == 0 && fired && n_want == gemm_out && n_sent == c_back.size() - gemm_out &&
-                      n_other == 0;
-    printf("[H292 RESULT] c[%zu]: 1536.0 x%zu, sentinel x%zu, other x%zu, max_abs_diff=%.9g "
-           "mismatches=%zu rb=%d launch=%d fired=%d moved=%u\n",
-           c_back.size(), n_want, n_sent, n_other, max_abs, n_other, rb_ok ? 1 : 0, launch_rc, fired ? 1 : 0,
-           moved);
-    printf("[H292 %s] MME GEMM through the raw entry point\n", pass ? "PASS" : "FAIL");
+    const bool pass = rb_ok && launch_rc == 0 && wl == 0 && n_want == gemm_out &&
+                      n_sent == c_back.size() - gemm_out && n_other == 0;
+    printf("[H295 RESULT] c[%zu]: 1536.0 x%zu, sentinel x%zu, other x%zu, max_abs_diff=%.9g "
+           "mismatches=%zu rb=%d launch=%d wait=%d moved=%u\n",
+           c_back.size(), n_want, n_sent, n_other, max_abs, n_other, rb_ok ? 1 : 0, launch_rc, wl, moved);
+    printf("[H295 %s] MME GEMM through the raw entry point (copies via scal PDMA)\n", pass ? "PASS" : "FAIL");
 
+    // ---- teardown: backend stream + launcher, then scal's session ----------
     scal_stream::release(fd);  // drop the ccb ring/DCCM maps before scal teardown
     delete l;
-    free_buf(buf);
-    scal_destroy(sh);
+    scal_destroy(sh);  // releases our buffers and the compute0 stream
+    sh = nullptr;
     hlthunk_close(fd);
     return pass ? 0 : 1;
 }
