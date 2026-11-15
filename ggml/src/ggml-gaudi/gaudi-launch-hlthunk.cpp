@@ -79,6 +79,11 @@ class hlthunk_launcher final : public launcher {
             // share the backend's device: this driver allows one hlthunk_open
             // per device per process (a second attempt returns -1)
             session_ = &gaudi_session_for_fd(fd);
+            // h298: the raw-dispatch branch submits with fd_, not session_, so a
+            // shared-fd launcher must alias it. Without this the raw form hands
+            // -1 to every hlthunk ioctl (EBADF); only the raw branch reads fd_,
+            // which is why the defect stayed invisible until that branch existed.
+            fd_ = fd;
         } else {
             // standalone (tests, bring-up rungs): open our own, retrying through
             // a recovery window (EBUSY right after a faulting run)

@@ -75,7 +75,10 @@ void put_u32(uint8_t * p, uint32_t offset, uint32_t value) {
 uint8_t * map_arc_block(int fd, uint64_t block_addr, uint32_t * out_size) {
     uint32_t block_size = 0;
     uint64_t handle     = 0;
-    if (hlthunk_get_hw_block(fd, block_addr, &block_size, &handle) != 0 || block_size == 0 || handle == 0) {
+    const int rc        = hlthunk_get_hw_block(fd, block_addr, &block_size, &handle);
+    if (rc != 0 || block_size == 0 || handle == 0) {
+        GGML_LOG_WARN("ggml-gaudi: scal-stream: get_hw_block 0x%llx rc=%d size=0x%x handle=0x%llx\n",
+                      (unsigned long long) block_addr, rc, block_size, (unsigned long long) handle);
         return nullptr;
     }
     if (gaudi_hlthunk_is_stub()) {
@@ -84,6 +87,8 @@ uint8_t * map_arc_block(int fd, uint64_t block_addr, uint32_t * out_size) {
     }
     void * p = mmap(nullptr, block_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t) handle);
     if (p == MAP_FAILED) {
+        GGML_LOG_WARN("ggml-gaudi: scal-stream: mmap block 0x%llx (handle 0x%llx, %u B) failed\n",
+                      (unsigned long long) block_addr, (unsigned long long) handle, block_size);
         return nullptr;
     }
     *out_size = block_size;
@@ -146,14 +151,14 @@ scal_stream * scal_stream::find(int fd) {
 bool scal_stream::init(std::string * err) {
     // get_hw_block is debug-mode gated on this driver — enter before mapping
     if (!gaudi_sched_arc_debug_mode_enter(fd_)) {
-        set_err(err, "SET_MODE (debug) failed");
+        set_err(err, "debug-mode enter failed");
         return false;
     }
     debug_held_ = true;
 
     dccm_ = map_arc_block(fd_, ARC0_DCCM0_BASE, &dccm_size_);
     if (dccm_ == nullptr) {
-        set_err(err, "cannot map scheduler ARC0 DCCM0");
+        set_err(err, "ARC0 DCCM map failed");
         teardown();
         return false;
     }
@@ -208,7 +213,7 @@ bool scal_stream::init(std::string * err) {
         }
     }
     if (ring_dev_va_ == 0) {
-        set_err(err, "hlthunk_host_memory_map did not land in any ARC host VA hint");
+        set_err(err, "host map failed (hlthunk_host_memory_map landed in none of the 4 ARC host VA hints)");
         teardown();
         return false;
     }
@@ -326,11 +331,14 @@ bool scal_stream::fw_alive(uint32_t wait_ms) {
 
 bool scal_stream::register_ring(uint32_t stream_id, std::string * err) {
     if (!ready_) {
-        set_err(err, "stream not initialized");
+        set_err(err, "ring registration: stream not initialized");
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s\n", err != nullptr ? err->c_str() : "ring registration failed");
         return false;
     }
     if (stream_id >= SCHED_ARC_MAX_STREAMS) {
-        set_err(err, "stream id out of range");
+        set_err(err, "ring registration: stream id out of range");
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s (id %u)\n", err != nullptr ? err->c_str() : "ring registration failed",
+                       stream_id);
         return false;
     }
     const uint32_t base = stream_id * CCB_T_DWORDS * 4;
@@ -338,7 +346,9 @@ bool scal_stream::register_ring(uint32_t stream_id, std::string * err) {
     // between 2^16 and 2^24 (scal setStreamBuffer). cortex stays 0.
     if (!write_dccm32(base + CCB_FIELD_ADDR, ring_core_addr_) ||
         !write_dccm32(base + CCB_FIELD_SIZE, ring_size_) || !write_dccm32(base + CCB_FIELD_CTXT, 0)) {
-        set_err(err, "ccb write past the DCCM mapping");
+        set_err(err, "ring registration: ccb write past the DCCM mapping");
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s (base 0x%x, dccm 0x%x B)\n",
+                       err != nullptr ? err->c_str() : "ring registration failed", base, dccm_size_);
         return false;
     }
     stream_id_  = stream_id;
@@ -469,9 +479,20 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
         return false;
     }
 
-    scal_stream * ss = scal_stream::acquire(fd);
-    if (ss == nullptr || (!ss->registered() && !ss->register_ring(CCB_DEFAULT_STREAM_ID))) {
+    std::string acquire_err;
+    scal_stream * ss = scal_stream::acquire(fd, &acquire_err);
+    if (ss == nullptr) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: stream acquire failed: %s\n",
+                       acquire_err.empty() ? "(no reason reported)" : acquire_err.c_str());
         return false;
+    }
+    if (!ss->registered()) {
+        std::string reg_err;
+        if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &reg_err)) {
+            GGML_LOG_ERROR("ggml-gaudi: scal-stream: ring registration failed: %s\n",
+                           reg_err.empty() ? "(no reason reported)" : reg_err.c_str());
+            return false;
+        }
     }
 
     // the pair sits in the stream's ECB area: dynamic list first, the static
@@ -519,7 +540,13 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
     if (n == 0) {
         return false;
     }
-    return ss->submit_packet(program, n);
+    std::string submit_err;
+    if (!ss->submit_packet(program, n, &submit_err)) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: submit failed: %s\n",
+                       submit_err.empty() ? "(no reason reported)" : submit_err.c_str());
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
