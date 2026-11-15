@@ -28,11 +28,11 @@ set(WORD_BUDGETS
     # the max, 102. Matches the h254/h257 shipped figure (102 cw).
     "gemv_q4_k_lanes_gu         102"
 
-    # q4_0 blk128-shuffle decode body, one innermost loop .LBB0_6 (line 117)
-    # = 51 cw. PROVENANCE: derived at 48c80c199, whose tree CONTAINS aec57807e
-    # (the h283 epilogue-plane change: the row order moved into the weight
-    # plane). If aec57807e is reverted, RE-DERIVE this row — the plane/schedule
-    # moves with it; do not carry 51 across the revert.
+    # q4_0 blk128-shuffle decode body, one innermost loop .LBB0_6 (line 118)
+    # = 51 cw. PROVENANCE: re-derived at f9c518d2d, the commit that REVERTS
+    # aec57807e (h285: the plane route is retired — the card's failure is not a
+    # row order). The restored body is 215 words whole; the loop moved 117 -> 118
+    # but measures 51 cw again, so 51 is derived here, not carried.
     "gemv_q4_0_blk128shuf        51"
 
     # device-side i8 packer (h269 byte-exactness oracle; registered, no live
