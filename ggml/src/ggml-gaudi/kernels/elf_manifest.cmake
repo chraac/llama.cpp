@@ -165,6 +165,7 @@ set(ELF_MANIFEST_ROWS
     "gemv_q4_0_lanes_gu4|1|0|-||-1||||1"
     "gemv_q4_0_lanes_guw|1|0|-||-1||||1"
     "gemv_q4_0_lanes_tok4|0|0|-||-1||||1"
+    "gemv_q4_0_lanes_tok_blk128probe|0|0|-||-1||||1"
     "gemv_q4_0_lanes_tok_zw4|0|0|-||-1||||1"
     "gemv_q4_0_lanes_tok_zw4_csplit|0|0|-||-1||||1"
     "gemv_q4_0_lshr|0|0|-||-1||||1"

@@ -45,6 +45,13 @@ set(SPILL_BUDGETS
     # does not); the 512 B is acc0 parked around the c0 loop, not inside
     # it. Probe only -- no dispatch name selects it.
     "gemv_q4_0_blk128c4         41   512    0"
+    # h323: the PREFILL probe on the blk128 plane. 41 VRF (the 4-byte
+    # activation view's lane-id/dir vectors plus four weight cursors); the
+    # 1024 B is the FOUR float accumulators parked around the counted loop
+    # (the c4 pattern, one per 128-row block), 4.5x smaller than the shipped
+    # csplit tile's own 4608 B. Probe only -- no dispatch name selects it
+    # unless GGML_GAUDI_Q4_TOK_KERNEL names it.
+    "gemv_q4_0_lanes_tok_blk128probe 41 1024 0"
     "gemv_q4_0_tok2_uj16         40 20224  196"
     "gemv_q4_0_tok4_uj8          40  4608    0"
     "gemv_mxfp4_lanes_tok4       40  4352    0"

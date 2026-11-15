@@ -3007,12 +3007,26 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // the 512-row-padded row count on the blk128 plane.
                     bool     q4_blk128 = q4 && q4_blk128_selected(n_tok, dst, l.real_device());
                     uint32_t w_pad     = n_pad;
+                    // h323: the blk128-weights PREFILL probe. Opt-in by name
+                    // through Q4_TOK_KERNEL (the prefill seam), never default:
+                    // it reads the blk128 weight plane with its own flat grid.
+                    // The plane choice has to know here, before the seam struct
+                    // is built below, so read the two vars directly.
+                    static const char * const q4t_seam_env = getenv("GGML_GAUDI_Q4_TOK_KERNEL");
+                    static const char * const q4k_seam_env = getenv("GGML_GAUDI_Q4_KERNEL");
+                    const bool q4t_blk128probe = q4 && n_tok >= 4 && q4t_seam_env != nullptr &&
+                        (strcmp(q4t_seam_env, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0 ||
+                         strcmp(q4t_seam_env, "gemv_q4_0_lanes_tok_blk128probe") == 0) &&
+                        // a Q4_KERNEL force (other than the blk128 gate name)
+                        // keeps its meaning: the probe must not override it.
+                        !(q4k_seam_env != nullptr && q4k_seam_env[0] != '\0' &&
+                          strcmp(q4k_seam_env, "ggml_gemv_q4_0_blk128shuf") != 0);
                     const bool repacked =
                         q5k ? ggml::gaudi::gaudi_q5_k_repack(*state.arena, l.device_fd(), w, w_q, w_d, w_m)
                         : q4k ? ggml::gaudi::gaudi_q4_k_repack(*state.arena, l.device_fd(), w, w_q, w_d, w_m)
                         : iqx ? ggml::gaudi::gaudi_iq4_xs_repack(*state.arena, l.device_fd(), w, w_q, w_d)
                         : mx ? ggml::gaudi::gaudi_mxfp4_repack(*state.arena, l.device_fd(), w, w_q, w_d)
-                             : (q4 ? (q4_blk128
+                             : (q4 ? ((q4_blk128 || q4t_blk128probe)
                                           ? ggml::gaudi::gaudi_q4_0_blk128_repack(*state.arena, l.device_fd(), w, w_q,
                                                                                   w_d, w_pad)
                                           : ggml::gaudi::gaudi_q4_0_repack(*state.arena, l.device_fd(), w, w_q, w_d))
@@ -3438,12 +3452,14 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                                           ? "ggml_gemv_q4_0_blk128shuf"
                                                           : (q4kern_force
                                                                  ? q4kern
-                                                                 : (q4_tok
-                                                                        ? (q4t_on
-                                                                               ? q4t
-                                                                               : (q4t_split ? "ggml_gemv_q4_0_lanes_tok_zw4_csplit"
-                                                                                            : "ggml_gemv_q4_0_lanes_tok_zw4"))
-                                                                        : "ggml_gemv_q4_0_zp")))
+                                                                 : (q4t_blk128probe
+                                                                        ? "ggml_gemv_q4_0_lanes_tok_blk128probe"
+                                                                        : (q4_tok
+                                                                               ? (q4t_on
+                                                                                      ? q4t
+                                                                                      : (q4t_split ? "ggml_gemv_q4_0_lanes_tok_zw4_csplit"
+                                                                                                   : "ggml_gemv_q4_0_lanes_tok_zw4"))
+                                                                               : "ggml_gemv_q4_0_zp"))))
                                                : q8_choice.name);
                     // h138/h142: the column-split Q4_0 prefill body folds the
                     // column tile into dim0 (one item per row block x column
@@ -3451,11 +3467,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // dim1 = n_tok. The same `q4t_split` predicate selected
                     // the kernel name above -- they must move together.
                     // h266: the blk128 body's item is a 512-row block.
-                    d.index_space[0] = q4t_split
-                                           ? nrb * ((n_tok + 3) / 4)
-                                           : (q4_blk128 ? w_pad / 512
-                                                        : nrb * (use_splitk ? split_s : 1u));
-                    d.index_space[1] = q4t_split ? 1u : n_tok;
+                    // h323: the probe's item is (512-row block, ONE column), so
+                    // dim0 = (w_pad/512) * n_tok and dim1 = 1.
+                    d.index_space[0] = q4t_blk128probe
+                                           ? (w_pad / 512) * n_tok
+                                           : (q4t_split
+                                                  ? nrb * ((n_tok + 3) / 4)
+                                                  : (q4_blk128 ? w_pad / 512
+                                                               : nrb * (use_splitk ? split_s : 1u)));
+                    d.index_space[1] = (q4t_split || q4t_blk128probe) ? 1u : n_tok;
                     if (affine) {
                         // six operands: activation (q, scale, block sum) then
                         // weight (codes, scale, min), output last. Q4_K packs
@@ -3475,7 +3495,17 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         // byte per element. Arithmetic is identical.
                         const size_t qkl   = strlen(d.kernel_name);
                         const bool   q8_bc = qkl > 3 && strcmp(d.kernel_name + qkl - 3, "_bc") == 0;
-                        if (q4_blk128) {
+                        if (q4t_blk128probe) {
+                            // h323: the blk128 weight plane + the `_bc` 4-byte
+                            // activation view; the body mints the acc16 low/high
+                            // operands with two lane-parity shuffles.
+                            d.tensors[0] = { x_q, { k / 4, n_tok, 0, 0, 0 }, 4, {} };
+                            d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
+                            d.tensors[2] = { w_q, { w_pad * (k / 2), 0, 0, 0, 0 }, 1, {} };
+                            d.tensors[3] = { w_d, { w_pad, nb, 0, 0, 0 }, 2, {} };
+                            d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
+                            d.n_inputs   = 4;
+                        } else if (q4_blk128) {
                             // h266: flat packed activation plane (4 x 256 B per
                             // 32-k block) and a 512-row-padded weight item; the
                             // body walks both as flat byte addresses.
@@ -3490,7 +3520,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         } else {
                             d.tensors[0] = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
                         }
-                        if (!q4_blk128) {
+                        if (!q4_blk128 && !q4t_blk128probe) {
                             d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
                             d.tensors[2] = { w_q, { (q4 || mx || iqx) ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
                             // MXFP4's block scale is E8M0 (2^(e-128)) and IQ4_XS's

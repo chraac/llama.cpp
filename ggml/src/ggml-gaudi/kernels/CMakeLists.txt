@@ -1419,6 +1419,32 @@ add_custom_target(gemv_q4_0_blk128c4-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128c4_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128c4_gaudi2.tpcasm)
 
+# 2026-11-15 h323: the Q4_0 PREFILL tile on the blk128 weight plane (acc16 x2,
+# no packed activation plane). The acc16 map needs a period-2 activation
+# operand, so the body reads x_q through the `_bc` 4-byte view and mints the
+# low/high operands with two lane-parity shuffles. Census 47 cw (VPU 42) for
+# the same 8192 row-k as the shipped csplit loop's 49 cw (Load 44); 41 VRF,
+# 1024 B VLM park vs the shipped tile's 4608 B. Probe by name only
+# (GGML_GAUDI_Q4_TOK_KERNEL=gemv_q4_0_lanes_tok_blk128probe); nothing ships.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_blk128probe_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_lanes_tok_blk128probe_gaudi2.c
+            -o ./gemv_q4_0_lanes_tok_blk128probe_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_lanes_tok_blk128probe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_blk128probe_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./gemv_q4_0_lanes_tok_blk128probe_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_blk128probe_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_blk128probe_gaudi2.o
+    VERBATIM)
+add_custom_target(gemv_q4_0_lanes_tok_blk128probe-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_blk128probe_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_blk128probe_gaudi2.tpcasm)
+
 # 2026-11-12 h208 ablation ladder: the same fair body with (a) no
 # widen/merge/scale (mac-only, raw short stores) and (b) no MAC (the
 # load/nibble skeleton, raw char stores). Wrong arithmetic by design;

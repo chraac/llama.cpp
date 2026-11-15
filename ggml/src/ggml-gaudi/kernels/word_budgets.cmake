@@ -40,6 +40,11 @@ set(WORD_BUDGETS
     # from the build that added it (2026-11-15).
     "gemv_q4_0_blk128c4          46"
 
+    # h323 probe: the PREFILL tile on the blk128 plane (acc16 x2, `_bc` 4-byte
+    # activation view). One innermost loop (4 chunks x 4 row blocks) = 47 cw,
+    # derived from the build that added it (2026-11-15).
+    "gemv_q4_0_lanes_tok_blk128probe 47"
+
     # device-side i8 packer (h269 byte-exactness oracle; registered, no live
     # launch). One innermost loop .LBB0_4 (line 83) = 19 cw.
     "i8_pack_blk128              19"
