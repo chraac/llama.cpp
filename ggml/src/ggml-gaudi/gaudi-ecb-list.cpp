@@ -44,7 +44,8 @@ void put_pad_nop(uint8_t * p, uint32_t offset, uint32_t chunk_end) {
 
 }  // namespace
 
-uint32_t build_static_ecb_list(uint8_t * out, uint32_t out_capacity, const static_desc * descs, uint32_t n_descs) {
+uint32_t build_static_ecb_list(uint8_t * out, uint32_t out_capacity, const static_desc * descs, uint32_t n_descs,
+                               uint32_t opcode) {
     const uint32_t total = static_list_size(n_descs);
     if (out == nullptr || total == 0 || out_capacity < total || (n_descs > 0 && descs == nullptr)) {
         return 0;
@@ -60,6 +61,13 @@ uint32_t build_static_ecb_list(uint8_t * out, uint32_t out_capacity, const stati
     for (uint32_t i = 0; i < n_descs; i++) {
         ecb_write_static_desc(out + off, descs[i].cpu_index, descs[i].size_bytes & 0x1FFF, descs[i].addr_index,
                               descs[i].addr_offset, /*yield=*/false);
+        // h327: the vendored writer hard-codes ECB_CMD_STATIC_DESC_V2 in the
+        // low nibble; overwrite it with the caller's opcode. The default is
+        // that same value, so the default path stays byte-identical.
+        uint32_t w0 = 0;
+        memcpy(&w0, out + off, sizeof(w0));
+        w0 = (w0 & ~0xFu) | (opcode & 0xFu);
+        memcpy(out + off, &w0, sizeof(w0));
         off += ECB_PKT_STATIC_DESC_WORDS * 4;
     }
 

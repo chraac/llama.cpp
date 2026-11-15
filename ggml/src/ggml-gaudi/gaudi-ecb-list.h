@@ -84,7 +84,13 @@ constexpr uint32_t DYNAMIC_LIST_SIZE = ECB_CHUNK_SIZE;
 // LIST_SIZE carries yield + topology_start, the chunk's trailing NOP does NOT
 // carry switch_cq for a single-chunk list (createSingleValidEcbList only sets
 // it on chunks >= 1; the single-chunk shape is what synapse's own tests run).
-uint32_t build_static_ecb_list(uint8_t * out, uint32_t out_capacity, const static_desc * descs, uint32_t n_descs);
+//
+// h327: `opcode` overwrites the low nibble of each descriptor's word0. The
+// default (ECB_CMD_STATIC_DESC_V2) leaves every byte exactly as the vendored
+// ecb_write_static_desc writes it; GAUDI_RAW_ECB_OPCODE=5 gives the captured
+// vendor descriptor's cmd=5 without editing the vendored header.
+uint32_t build_static_ecb_list(uint8_t * out, uint32_t out_capacity, const static_desc * descs, uint32_t n_descs,
+                               uint32_t opcode = ECB_CMD_STATIC_DESC_V2);
 
 // Build the dynamic ECB list that the dispatch points at. It carries no
 // commands of its own — the engine FW only needs a valid LIST_SIZE header to

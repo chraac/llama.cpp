@@ -15586,6 +15586,18 @@ int rung_raw_mme() {
     constexpr size_t BUF_BYTES = 0xE2000u;
     constexpr size_t CCB_BYTES = 0x10000u;  // scal's compute0 ring (64 KB, scal's floor)
 
+    // h327 Item 1R-c: the captured vendor dynamic ECB list, EMBEDDED verbatim
+    // from run_logs/gaudi/device/h267probe/cap/g0_0_dynamic.bin (256 B; the
+    // file is not on the card, so it is copied in rather than read at run
+    // time). Words: LIST_SIZE{256,topology,yield}, NOP{switch_cq}, SCHED_DMA
+    // {dynamic,size 36,off 0}, 0, WD_FENCE_AND_EXEC{dma_completion=1},
+    // NOP{pad 58 dwords}, then zero fill.
+    static const uint32_t H327_VENDOR_DYNAMIC[64] = {
+        0x00010020u, 0x00000101u, 0x00002453u, 0x00000000u,
+        0x00000032u, 0x00007401u,
+    };
+    constexpr uint32_t H327_VENDOR_DYNAMIC_BYTES = sizeof(H327_VENDOR_DYNAMIC);
+
     if (on_stub()) {
         printf("[H295] card-only rung: the stub cannot answer whether the backend carries the CB\n");
         return 1;
@@ -15805,6 +15817,25 @@ int rung_raw_mme() {
     // and addresses.
     const char * raw_program_env    = getenv("GAUDI_RAW_PROGRAM");
     const bool   production_program = raw_program_env != nullptr && strcmp(raw_program_env, "production") == 0;
+    // h327 Item 1R: three seams, each defaulting to today's exact bytes.
+    //   GAUDI_RAW_ECB_OPCODE=5  static descriptor opcode (low nibble of word0)
+    //   GAUDI_RAW_LISTS=pool    both lists into the scal pool region
+    //                           (+0x1000/+0x1100) instead of host_shared
+    //   GAUDI_RAW_DYN=vendor    the captured 256-B vendor dynamic list
+    const char * raw_opcode_env = getenv("GAUDI_RAW_ECB_OPCODE");
+    uint32_t     raw_ecb_opcode = ECB_CMD_STATIC_DESC_V2;
+    if (raw_opcode_env != nullptr && raw_opcode_env[0] != '\0') {
+        raw_ecb_opcode = (uint32_t) (strtoul(raw_opcode_env, nullptr, 0) & 0xFu);
+    }
+    const char * raw_lists_env = getenv("GAUDI_RAW_LISTS");
+    const bool   pool_lists    = raw_lists_env != nullptr && strcmp(raw_lists_env, "pool") == 0;
+    const char * raw_dyn_env   = getenv("GAUDI_RAW_DYN");
+    const bool   vendor_dyn    = raw_dyn_env != nullptr && strcmp(raw_dyn_env, "vendor") == 0;
+    const uint32_t dyn_list_bytes = vendor_dyn ? H327_VENDOR_DYNAMIC_BYTES : ecb::DYNAMIC_LIST_SIZE;
+    if (raw_ecb_opcode != ECB_CMD_STATIC_DESC_V2 || pool_lists || vendor_dyn) {
+        printf("[H327] seams: ecb_opcode=%u lists=%s dyn=%s (%u B)\n", raw_ecb_opcode,
+               pool_lists ? "pool" : "host_shared", vendor_dyn ? "vendor" : "ours", dyn_list_bytes);
+    }
     std::vector<uint8_t> region(REGION_BYTES, 0);
     memcpy(region.data() + 0x820, cbb.bytes().data(), 768);  // recipe_base + 0x820
     if (production_program) {
@@ -15817,7 +15848,7 @@ int rung_raw_mme() {
         // fault. The NOP-only dynamic list is likewise inert.
         const ecb::static_desc psd = { 768, RECIPE_IDX_PATCHING, 0x820, 0xFE };
         if (ecb::build_dynamic_ecb_list(region.data() + 0x1000, ecb::DYNAMIC_LIST_SIZE) == 0 ||
-            ecb::build_static_ecb_list(region.data() + 0x1100, ECB_CHUNK_SIZE, &psd, 1) == 0 ||
+            ecb::build_static_ecb_list(region.data() + 0x1100, ECB_CHUNK_SIZE, &psd, 1, raw_ecb_opcode) == 0 ||
             ecb::build_dynamic_ecb_list(region.data() + 0x1200, ecb::DYNAMIC_LIST_SIZE) == 0 ||
             ecb::build_static_ecb_list(region.data() + 0x1300, ECB_CHUNK_SIZE, nullptr, 0) == 0) {
             printf("[H324 FAIL] production ECB list pairs in the scal pool — no submit made\n");
@@ -15826,6 +15857,26 @@ int rung_raw_mme() {
         printf("[H324] production lists in pool: g0 dyn=0x%08x stat=0x%08x | g1 dyn=0x%08x stat=0x%08x\n",
                (uint32_t) (region_va + 0x1000), (uint32_t) (region_va + 0x1100),
                (uint32_t) (region_va + 0x1200), (uint32_t) (region_va + 0x1300));
+    } else if (pool_lists) {
+        // h327 1R-b: the same two lists built into the scal pool region, so the
+        // EXISTING region PDMA publishes them (no new copy). 1R-c replaces the
+        // dynamic list with the captured 256-B vendor image verbatim.
+        const ecb::static_desc psd = { 768, RECIPE_IDX_PATCHING, 0x820, 0xFE };
+        bool dyn_ok = false;
+        if (vendor_dyn) {
+            memcpy(region.data() + 0x1000, H327_VENDOR_DYNAMIC, sizeof(H327_VENDOR_DYNAMIC));
+            dyn_ok = true;
+        } else {
+            dyn_ok = ecb::build_dynamic_ecb_list(region.data() + 0x1000, ecb::DYNAMIC_LIST_SIZE) != 0;
+        }
+        if (!dyn_ok ||
+            ecb::build_static_ecb_list(region.data() + 0x1100, ECB_CHUNK_SIZE, &psd, 1, raw_ecb_opcode) == 0) {
+            printf("[H327 FAIL] pool-resident ECB lists — no submit made\n");
+            return finish(1);
+        }
+        printf("[H327] lists in pool: dyn=0x%08x stat=0x%08x opcode=%u dyn_bytes=%u%s\n",
+               (uint32_t) (region_va + 0x1000), (uint32_t) (region_va + 0x1100), raw_ecb_opcode, dyn_list_bytes,
+               vendor_dyn ? " (vendor)" : "");
     }
 
     uint8_t *      P        = (uint8_t *) ccb_bi.host_address;
@@ -15924,13 +15975,16 @@ int rung_raw_mme() {
     const uint32_t ring_core = ring_bi.core_address;
     uint8_t *      rhost     = (uint8_t *) ring_bi.host_address;
     uint32_t dyn_core = 0, stat_core = 0, dyn2_core = 0, stat2_core = 0;
-    if (production_program) {
+    if (production_program || pool_lists) {
         // The ring keeps ONLY the program bytes; the engine fetches the ECB
-        // lists from the pool copies published above (production's placement).
+        // lists from the pool copies published above (production's placement,
+        // h327 1R-b's GAUDI_RAW_LISTS=pool).
         dyn_core   = (uint32_t) (region_va + 0x1000u);
         stat_core  = (uint32_t) (region_va + 0x1100u);
-        dyn2_core  = (uint32_t) (region_va + 0x1200u);
-        stat2_core = (uint32_t) (region_va + 0x1300u);
+        if (production_program) {
+            dyn2_core  = (uint32_t) (region_va + 0x1200u);
+            stat2_core = (uint32_t) (region_va + 0x1300u);
+        }
         printf("[H301] host_shared ring core=0x%08x host=%p (program bytes only)\n", ring_core,
                ring_bi.host_address);
     } else {
@@ -15939,12 +15993,20 @@ int rung_raw_mme() {
         printf("[H301] host_shared ring core=0x%08x dyn=0x%08x stat=0x%08x host=%p\n", ring_core, dyn_core,
                stat_core, ring_bi.host_address);
 
-        if (ecb::build_dynamic_ecb_list(rhost + 0x10000, ecb::DYNAMIC_LIST_SIZE) == 0) {
+        bool dyn_ok = false;
+        if (vendor_dyn) {
+            memcpy(rhost + 0x10000, H327_VENDOR_DYNAMIC, sizeof(H327_VENDOR_DYNAMIC));
+            dyn_ok = true;
+            printf("[H327] dynamic list = captured vendor image (%u B)\n", dyn_list_bytes);
+        } else {
+            dyn_ok = ecb::build_dynamic_ecb_list(rhost + 0x10000, ecb::DYNAMIC_LIST_SIZE) != 0;
+        }
+        if (!dyn_ok) {
             printf("[H301 FAIL] dynamic ECB list build\n");
             return finish(1);
         }
         const ecb::static_desc sd = { 768, RECIPE_IDX_PATCHING, 0x820, 0xFE };
-        if (ecb::build_static_ecb_list(rhost + 0x10100, ECB_CHUNK_SIZE, &sd, 1) == 0) {
+        if (ecb::build_static_ecb_list(rhost + 0x10100, ECB_CHUNK_SIZE, &sd, 1, raw_ecb_opcode) == 0) {
             printf("[H301 FAIL] static ECB list build\n");
             return finish(1);
         }
@@ -15958,7 +16020,7 @@ int rung_raw_mme() {
     launch.dynamic_list_core_addr = dyn_core;
     launch.static_list_core_addr  = stat_core;
     launch.static_list_bytes      = ECB_CHUNK_SIZE;
-    launch.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
+    launch.dynamic_list_bytes     = dyn_list_bytes;
     launch.barriers.present                        = 1;
     launch.barriers.alloc.comp_group_index         = 0;
     launch.barriers.alloc.target_value             = 5;
