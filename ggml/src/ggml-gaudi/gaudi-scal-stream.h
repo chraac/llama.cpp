@@ -103,8 +103,14 @@ class scal_stream {
 
     // ---- bring-up steps ---------------------------------------------------
     // Write one ccb_t entry: the ring the FW should poll for `stream_id`.
-    // Idempotent; first success flips registered().
-    bool register_ring(uint32_t stream_id, std::string * err = nullptr);
+    // Idempotent; first success flips registered(). `ring_core`/`ring_bytes`
+    // override the class's own (driver-placed) ring — pass the address of a
+    // region-9 `host_shared` buffer when the FW cannot read the KMD placement
+    // (h308: one registration with the reachable address, no post-hoc
+    // re-write). The ctxt dword is left untouched: the FW owns it and scal
+    // never writes it.
+    bool register_ring(uint32_t stream_id, std::string * err = nullptr, uint32_t ring_core = 0,
+                       uint32_t ring_bytes = 0);
     bool registered() const { return registered_; }
 
     // Host-side activation of the production firmware: writes

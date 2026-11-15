@@ -15884,18 +15884,18 @@ int rung_raw_mme() {
         return finish(1);
     }
 
-    // arm 1: register at 31, then repoint ccb[31] at the reachable ring and
-    // restore the ctxt dword scal/FW left there (register_ring writes 0).
+    // arm 1 (h308): register ONCE with the reachable host_shared ring. The FW
+    // adopts the entry it sees at registration; a post-hoc re-write of ccb[31]
+    // is not a new registration. h301 registered the class's driver-placed
+    // ring first (core 0xa0000000 = region 10, not FW-readable) and only then
+    // repointed the entry at this ring — the FW kept the unreachable address.
     const uint32_t c31_base = CCB_DEFAULT_STREAM_ID * CCB_T_DWORDS * 4;
     uint32_t       ctxt31   = 0;
     ss->read_dccm(c31_base + CCB_FIELD_CTXT, &ctxt31, sizeof(ctxt31));
-    if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &ss_err)) {
+    if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &ss_err, ring_core, 0x10000u)) {
         printf("[H301 FAIL] register_ring(31): %s\n", ss_err.c_str());
         return finish(1);
     }
-    ss->write_dccm32(c31_base + CCB_FIELD_ADDR, ring_core);
-    ss->write_dccm32(c31_base + CCB_FIELD_SIZE, 0x10000u);
-    ss->write_dccm32(c31_base + CCB_FIELD_CTXT, ctxt31);
     if (!ss->doorbell(np, &ss_err)) {
         printf("[H301 FAIL] doorbell(31): %s\n", ss_err.c_str());
         return finish(1);

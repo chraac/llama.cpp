@@ -369,7 +369,7 @@ bool scal_stream::fw_alive(uint32_t wait_ms) {
     return fw_.heartbeat != before;
 }
 
-bool scal_stream::register_ring(uint32_t stream_id, std::string * err) {
+bool scal_stream::register_ring(uint32_t stream_id, std::string * err, uint32_t ring_core, uint32_t ring_bytes) {
     if (!ready_) {
         set_err(err, "ring registration: stream not initialized");
         GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s\n", err != nullptr ? err->c_str() : "ring registration failed");
@@ -381,11 +381,14 @@ bool scal_stream::register_ring(uint32_t stream_id, std::string * err) {
                        stream_id);
         return false;
     }
-    const uint32_t base = stream_id * CCB_T_DWORDS * 4;
+    const uint32_t base   = stream_id * CCB_T_DWORDS * 4;
+    const uint32_t core   = ring_core != 0 ? ring_core : ring_core_addr_;
+    const uint32_t bytes  = ring_bytes != 0 ? ring_bytes : ring_size_;
     // ccb_addr is a core (32-bit) address; ccb_size must be a power of two
-    // between 2^16 and 2^24 (scal setStreamBuffer). cortex stays 0.
-    if (!write_dccm32(base + CCB_FIELD_ADDR, ring_core_addr_) ||
-        !write_dccm32(base + CCB_FIELD_SIZE, ring_size_) || !write_dccm32(base + CCB_FIELD_CTXT, 0)) {
+    // between 2^16 and 2^24 (scal setStreamBuffer). The ctxt dword is the FW's
+    // per-stream context offset (h301: 0x55a0 + id*0x38) — scal never writes
+    // it, so leave it alone rather than clobbering FW state (h308).
+    if (!write_dccm32(base + CCB_FIELD_ADDR, core) || !write_dccm32(base + CCB_FIELD_SIZE, bytes)) {
         set_err(err, "ring registration: ccb write past the DCCM mapping");
         GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s (base 0x%x, dccm 0x%x B)\n",
                        err != nullptr ? err->c_str() : "ring registration failed", base, dccm_size_);
@@ -395,12 +398,11 @@ bool scal_stream::register_ring(uint32_t stream_id, std::string * err) {
     pi_         = 0;
     registered_ = true;
     refresh_fw();
-    if (fw_.ccb_addr[stream_id] != ring_core_addr_ || fw_.ccb_size[stream_id] != ring_size_) {
+    if (fw_.ccb_addr[stream_id] != core || fw_.ccb_size[stream_id] != bytes) {
         GGML_LOG_WARN("ggml-gaudi: scal-stream: ccb[%u] readback 0x%x/%u (wrote 0x%x/%u)\n", stream_id,
-                      fw_.ccb_addr[stream_id], fw_.ccb_size[stream_id], ring_core_addr_, ring_size_);
+                      fw_.ccb_addr[stream_id], fw_.ccb_size[stream_id], core, bytes);
     }
-    GGML_LOG_DEBUG("ggml-gaudi: scal-stream: stream %u registered at core 0x%x (%u bytes)\n", stream_id,
-                   ring_core_addr_, ring_size_);
+    GGML_LOG_DEBUG("ggml-gaudi: scal-stream: stream %u registered at core 0x%x (%u bytes)\n", stream_id, core, bytes);
     return true;
 }
 
