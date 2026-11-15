@@ -15644,6 +15644,21 @@ int rung_raw_mme() {
     const int sinfo_rc = (buf_rc == 0) ? stream_info(st, &si) : -1;
     printf("[H295] cg rc=%d idx=%u | stream rc=%d prio=%d setbuf=%d info=%d sub_align=%u cmd_align=%u\n", cg_rc,
            cgi.index_in_scheduler, st_rc, prio_rc, buf_rc, sinfo_rc, si.submission_alignment, si.command_alignment);
+    // h301: the deciding field. scal_stream_info_t.index is the FW stream id
+    // (scal getInfo assigns info.index = id; the config's `compute` set has
+    // base_idx 0, so compute0 is id 0). The backend registers its ring at
+    // CCB_DEFAULT_STREAM_ID = 31. current_pi/fence_counter_address are printed
+    // for completeness but are NOT live on gaudi2: localPiValue is only ever
+    // set to 0 (scal_init.cpp), and fenceCounterAddress is written only by the
+    // gaudi3 direct-mode PDMA stream. cgi.current_value IS the live CG counter.
+    printf("[H301] si.index=%u current_pi=%u control_core_buffer=%p fence_ctr=0x%llx | "
+           "cgi.index_in_scheduler=%u dcore=%u sos_base=%u sos_num=%u long_so=%u/%u current_value=%llu "
+           "force_order=%d slaves=%u idx_in_slaves=[%u,%u,%u,%u,%u]\n",
+           si.index, si.current_pi, si.control_core_buffer, (unsigned long long) si.fence_counter_address,
+           cgi.index_in_scheduler, cgi.dcore, cgi.sos_base, cgi.sos_num, cgi.long_so_dcore, cgi.long_so_index,
+           (unsigned long long) cgi.current_value, cgi.force_order ? 1 : 0, cgi.num_slave_schedulers,
+           cgi.index_in_slave_schedulers[0], cgi.index_in_slave_schedulers[1], cgi.index_in_slave_schedulers[2],
+           cgi.index_in_slave_schedulers[3], cgi.index_in_slave_schedulers[4]);
     if (cg_rc != 0 || cg == nullptr || cgi_rc != 0 || st_rc != 0 || st == nullptr || buf_rc != 0 || sinfo_rc != 0) {
         printf("[H295 FAIL] scal compute0 stream / completion group — no submit made\n");
         return finish(1);
@@ -15832,6 +15847,25 @@ int rung_raw_mme() {
     const int  launch_rc = l->launch(d);
     printf("[H295] launch(raw) rc=%d (the rung owns the wait)\n", launch_rc);
 
+    // ---- 6b. h301: both ccb entries, including the ctxt dword --------------
+    // ccb[0] is the stream scal programmed (setStreamBuffer writes only
+    // addr+size; the ctxt dword is whatever the FW image/scal left there).
+    // ccb[31] is the backend's: register_ring writes addr, size AND ctxt=0.
+    // If ccb[0].ctxt is nonzero while ccb[31].ctxt is 0, the FW's per-stream
+    // DCCM staging offset is the third suspect; if both are 0, ctxt is unused
+    // and the stream-id/priority path is the only one left.
+    {
+        scal_stream * rss  = scal_stream::find(fd);
+        uint32_t      c0[3]  = { 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu };
+        uint32_t      c31[3] = { 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu };
+        const bool    ok0  = rss != nullptr && rss->read_dccm(0 * CCB_T_DWORDS * 4, c0, sizeof(c0));
+        const bool    ok31 = rss != nullptr &&
+                          rss->read_dccm(CCB_DEFAULT_STREAM_ID * CCB_T_DWORDS * 4, c31, sizeof(c31));
+        printf("[H301] ccb[0] %s addr=0x%08x size=%u ctxt=0x%08x | ccb[%u] %s addr=0x%08x size=%u ctxt=0x%08x\n",
+               ok0 ? "read" : "UNREAD", c0[0], c0[1], c0[2], CCB_DEFAULT_STREAM_ID, ok31 ? "read" : "UNREAD", c31[0],
+               c31[1], c31[2]);
+    }
+
     // ---- 7. wait on the completion group the barrier publishes into --------
     const int      wl = (launch_rc == 0) ? cg_wait(cg, target + 1, 5000000) : -99;
     const uint64_t waited_ms =
@@ -15839,6 +15873,14 @@ int rung_raw_mme() {
             .count();
     printf("[H295] launch completion wait=%d at target %u (group %u) after %llu ms\n", wl, target + 1,
            cgi.index_in_scheduler, (unsigned long long) waited_ms);
+    // h301: the completion counter is a live read (getInfo dereferences pCounter).
+    // If it did not reach target+1, the barrier never published into this group.
+    {
+        h295_scal_cg_info cgi_after{};
+        const int          cgi_after_rc = cg_info(cg, &cgi_after);
+        printf("[H301] cg counter after wait: rc=%d current_value=%llu (waited for %u)\n", cgi_after_rc,
+               (unsigned long long) cgi_after.current_value, target + 1);
+    }
 
     // ---- 8. read C back and compare against the CPU reference --------------
     std::vector<uint16_t> c_back(C_BYTES / 2, 0);
