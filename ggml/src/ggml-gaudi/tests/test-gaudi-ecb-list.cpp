@@ -226,9 +226,10 @@ TEST(GaudiEcbList, ComputeLaunchRejectsBadGeometry) {
 }
 
 TEST(GaudiEcbList, LaunchProgramFitsOneRingWindow) {
-    // the 28-byte pair must fit well inside a single 256-byte FW window so
-    // submit_cb() never has to split it
+    // the 28-byte pair (and the 48-byte barrier form) must fit well inside a
+    // single 256-byte FW window so submit_cb() never has to split it
     EXPECT_LE(ecb::LAUNCH_PROGRAM_SIZE, SCHED_ARC_CCB_STREAM_BUFF_SIZE);
+    EXPECT_LE(ecb::LAUNCH_PROGRAM_BARRIER_SIZE, SCHED_ARC_CCB_STREAM_BUFF_SIZE);
 }
 
 // ---------------------------------------------------------------------------
@@ -246,11 +247,14 @@ TEST(GaudiEcbList, AllocBarrierV2MmeGolden) {
     a.num_engine_group_type    = 1;
     a.engine_group_type[0]     = SCHED_GROUP_MME_COMPUTE;
 
-    uint8_t buf[8] = {};
-    ASSERT_EQ(ecb::build_alloc_barrier_v2(buf, sizeof(buf), a), 8u);
-    // opcode 6 | comp_group 0 | target 5 << 9 | rel<<23 | alloc<<24 | n<<28
-    const uint8_t golden[] = { 0x06, 0x0A, 0x80, 0x11, 0x00, 0x00, 0x00, 0x00 };
+    uint8_t buf[12] = {};
+    ASSERT_EQ(ecb::build_alloc_barrier_v2(buf, sizeof(buf), a), 12u);
+    // opcode 6 | comp_group 0 | target 5 << 9 | rel<<23 | alloc<<24 | n<<28,
+    // then the Gaudi3 degrade/discard dword (production capture: 1)
+    const uint8_t golden[] = { 0x06, 0x0A, 0x80, 0x11, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 };
     ASSERT_EQ(0, memcmp(buf, golden, sizeof(golden)));
+    // an 8-byte buffer is no longer enough: the packet is 12 B
+    EXPECT_EQ(0u, ecb::build_alloc_barrier_v2(buf, 8, a));
 }
 
 TEST(GaudiEcbList, AllocBarrierV2TpcGolden) {
@@ -262,9 +266,9 @@ TEST(GaudiEcbList, AllocBarrierV2TpcGolden) {
     a.num_engine_group_type = 1;
     a.engine_group_type[0]  = SCHED_GROUP_TPC_COMPUTE;
 
-    uint8_t buf[8] = {};
-    ASSERT_EQ(ecb::build_alloc_barrier_v2(buf, sizeof(buf), a), 8u);
-    const uint8_t golden[] = { 0x06, 0x32, 0x80, 0x11, 0x01, 0x00, 0x00, 0x00 };
+    uint8_t buf[12] = {};
+    ASSERT_EQ(ecb::build_alloc_barrier_v2(buf, sizeof(buf), a), 12u);
+    const uint8_t golden[] = { 0x06, 0x32, 0x80, 0x11, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 };
     ASSERT_EQ(0, memcmp(buf, golden, sizeof(golden)));
 }
 
@@ -286,7 +290,7 @@ TEST(GaudiEcbList, DispatchBarrierGolden) {
 
     // tiny buffer is refused, not truncated
     EXPECT_EQ(0u, ecb::build_dispatch_barrier(buf, 7, d));
-    EXPECT_EQ(0u, ecb::build_alloc_barrier_v2(nullptr, 8, ecb::alloc_barrier{}));
+    EXPECT_EQ(0u, ecb::build_alloc_barrier_v2(nullptr, 12, ecb::alloc_barrier{}));
 }
 
 // The launch program with the barrier packets spliced in, MME group / target 5.
@@ -311,15 +315,15 @@ TEST(GaudiEcbList, ComputeLaunchWithMmeBarriersGolden) {
 
     uint8_t buf[ecb::LAUNCH_PROGRAM_BARRIER_SIZE] = {};
     ASSERT_EQ(ecb::build_compute_launch(buf, sizeof(buf), l), ecb::LAUNCH_PROGRAM_BARRIER_SIZE);
-    ASSERT_EQ(ecb::LAUNCH_PROGRAM_BARRIER_SIZE, 44u);
+    ASSERT_EQ(ecb::LAUNCH_PROGRAM_BARRIER_SIZE, 48u);
 
     const uint8_t golden[] = {
         // UPDATE_RECIPE_BASE_V2: opcode 9, 1 addr, 1 group, index 0
         0x29, 0x01, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00,  // engine_group_type[0] = MME
         0x00, 0x00, 0x00, 0x90, 0x00, 0xF8, 0xF0, 0xFF,  // recipe base LE
-        // ALLOC_BARRIER_V2: group 0, target 5, rel+alloc
-        0x06, 0x0A, 0x80, 0x11, 0x00, 0x00, 0x00, 0x00,
+        // ALLOC_BARRIER_V2: group 0, target 5, rel+alloc, degrade=1/discard=0
+        0x06, 0x0A, 0x80, 0x11, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
         // DISPATCH_COMPUTE_ECB_LIST_V3: group 0, single static + dynamic
         0x07, 0xC0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x90, 0x00,
         // DISPATCH_BARRIER: group 0
@@ -358,15 +362,16 @@ TEST(GaudiEcbList, ComputeLaunchWithTpcBarriersGolden) {
 
     uint8_t buf[ecb::LAUNCH_PROGRAM_BARRIER_SIZE] = {};
     ASSERT_EQ(ecb::build_compute_launch(buf, sizeof(buf), l), ecb::LAUNCH_PROGRAM_BARRIER_SIZE);
-    uint32_t w[11];
+    uint32_t w[12];
     memcpy(w, buf, sizeof(w));
     EXPECT_EQ(0x00000129u, w[0]);   // update: index 0
     EXPECT_EQ(0x00000001u, w[1]);   // group TPC
     EXPECT_EQ(0x11803206u, w[4]);   // alloc: target 25, group TPC
     EXPECT_EQ(0x00000001u, w[5]);
-    EXPECT_EQ(0x0000C407u, w[6]);   // dispatch: group TPC, single+single
-    EXPECT_EQ(0x01000003u, w[9]);   // dispatch barrier
-    EXPECT_EQ(0x00000001u, w[10]);
+    EXPECT_EQ(0x00000001u, w[6]);   // alloc dword2: degrade=1, discard=0
+    EXPECT_EQ(0x0000C407u, w[7]);   // dispatch: group TPC, single+single
+    EXPECT_EQ(0x01000003u, w[10]);  // dispatch barrier
+    EXPECT_EQ(0x00000001u, w[11]);
 }
 
 // OFF arm: the all-zero barrier config is today's 28-byte program, byte for

@@ -3,20 +3,27 @@
 
 Two things h292 made reachable but not gated:
 
-  1. the scheduler ring program. `build_compute_launch()` emits a 44-byte
+  1. the scheduler ring program. `build_compute_launch()` emits a 48-byte
      program with the ALLOC_BARRIER_V2 / DISPATCH_BARRIER pair when the raw
      form carries a target_value: TPC is group 1 / target 25, the MME is
      group 0 / target 5. A one-field drift in that program (wrong engine
      group, wrong completion target, a moved barrier field) is invisible to
      every functional test -- the CB still executes and the numbers are
      right until the wrong engine or completion queue is signalled.
+     h317: the alloc barrier is THREE dwords (the G2 header under-declares
+     it; the Gaudi3 packet adds degrade/discard mcid counts). The structure
+     is pinned from production's captured program
+     `h267probe/cap/ccb_00000a00_00000a2c.bin`: alloc 12 B, its third dword
+     = 1, the dispatch packet at +12. An 8-B alloc barrier shifts the FW's
+     parse by one dword and the dispatch is never seen, so the gate proves
+     it REJECTS that regression.
   2. the mock carrier dump. `gaudi-bringup raw_dispatch` prints the five
      fields the card arm submits (group / qid / target / size / offset), the
      CB md5, and the TPC control dump twice (seam off, seam on). A seam that
      leaves the TPC bytes identical is only proven by comparing those dumps;
      a seam that prints the wrong MME field is only caught by pinning them.
 
-This tool is INDEPENDENT of the C++ encoders: it re-derives both 44-byte
+This tool is INDEPENDENT of the C++ encoders: it re-derives both 48-byte
 programs from the field table below, then cross-checks the result against the
 byte vectors h292 pinned in `tests/test-gaudi-ecb-list.cpp` (the MME golden
 array is byte-exact; the TPC test pins seven words). It then proves its own
@@ -76,15 +83,30 @@ ALLOC_COMP_GROUP_INDEX = 0
 ALLOC_REL_SO_SET = 1
 ALLOC_ALLOCATE_SO_SET = 1
 ALLOC_NUM_ENGINE_GROUPS = 1
+# dword2 of the alloc barrier. Production's capture carries 0x00000001
+# (degrade=1, discard=0); h289 emitted the same dword and the GEMM retired.
+ALLOC_DEGRADE_MCID_COUNT = 1
+ALLOC_DISCARD_MCID_COUNT = 0
 DISPATCH_WATCHDOG = 0
 DISPATCH_NUM_ENGINE_GROUPS = 1
 
-PROGRAM_BYTES = 44  # 16 (update) + 8 (alloc barrier) + 12 (dispatch) + 8 (dispatch barrier)
+# 16 (update) + 12 (alloc barrier) + 12 (dispatch) + 8 (dispatch barrier)
+PROGRAM_BYTES = 48
 
-# Re-derived at dev 3e415874a from the h292-pinned vectors (see the docstring).
+# Structural pins from the captured production program
+# (run_logs/gaudi/device/h267probe/cap/ccb_00000a00_00000a2c.bin, 44 B):
+#   0x41804806 / 03020100 / 00000001 / 0000c007 ...
+# i.e. the alloc barrier is 12 B, its third dword is 1, and the dispatch
+# packet follows at +12.
+CAPTURE_ALLOC_BYTES = 12
+CAPTURE_ALLOC_DWORD2 = 1
+CAPTURE_DISPATCH_OFFSET = 12  # from the alloc barrier's start
+
+# Re-derived at dev 7c8c8c462 from the h317-pinned vectors (see the docstring);
+# h317 moved the alloc barrier to 12 B (44 -> 48), so both digests moved.
 PINNED_PROGRAM_MD5 = {
-    "tpc": "8e3f32bf2906b6fe0322624cc00db95f",
-    "mme": "7fabe13c7bad597b52135df51497ed2e",
+    "tpc": "03abe2c0f300e6654462ceb3553d581b",
+    "mme": "5cf9d3f1906a80b9b42ac07e458ecafb",
 }
 
 # The mock's TPC control dump (13 [gaudi-desc] lines), h292. Both the seam-off
@@ -131,7 +153,9 @@ def build_alloc_barrier(target_value, engine_group):
              ((0 & 1) << 25) |  # b2b_exec_with_no_fence
              ((ALLOC_NUM_ENGINE_GROUPS & 0xF) << 28))
     word1 = (engine_group & 0xFF)
-    return u32(word0) + u32(word1)
+    word2 = ((ALLOC_DEGRADE_MCID_COUNT & 0xFFFF) |
+             ((ALLOC_DISCARD_MCID_COUNT & 0xFFFF) << 16))
+    return u32(word0) + u32(word1) + u32(word2)
 
 
 def build_dispatch(engine_group):
@@ -183,7 +207,7 @@ def parse_tree_pins(tree):
 
     pins = {}
 
-    # the MME barrier golden pins all 44 bytes
+    # the MME barrier golden pins all 48 bytes
     mme_block = re.search(
         r"TEST\(GaudiEcbList,\s*ComputeLaunchWithMmeBarriersGolden\).*?"
         r"const uint8_t golden\[\]\s*=\s*\{(.*?)\};",
@@ -213,6 +237,43 @@ def parse_tree_pins(tree):
     pins["update_header_words"] = const("SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS", vendor_src)
     pins["dispatch_ecb_words"] = const("SCHED_PKT_DISPATCH_ECB_LIST_WORDS", vendor_src)
     return pins
+
+
+def _capture_structure_findings(program, hdr):
+    """The captured program's structure, independent of our writer."""
+    findings = []
+    if len(program) < hdr + CAPTURE_DISPATCH_OFFSET + 4:
+        findings.append("program too short for the capture structure")
+        return findings
+    if (int.from_bytes(program[hdr:hdr + 4], "little") & 0x1F) != SCHED_CMD_ALLOC_BARRIER_V2:
+        findings.append("the alloc barrier does not start at +%d" % hdr)
+    d2 = int.from_bytes(program[hdr + 8:hdr + 12], "little")
+    if d2 != CAPTURE_ALLOC_DWORD2:
+        findings.append("alloc barrier dword2 = 0x%08x, the capture's is 0x%08x"
+                        % (d2, CAPTURE_ALLOC_DWORD2))
+    disp_at = hdr + CAPTURE_DISPATCH_OFFSET
+    if (int.from_bytes(program[disp_at:disp_at + 4], "little") & 0x1F) != \
+            SCHED_CMD_DISPATCH_COMPUTE_ECB_LIST_V3:
+        findings.append("the dispatch packet does not follow the %d-B alloc barrier at +%d"
+                        % (CAPTURE_ALLOC_BYTES, disp_at))
+    return findings
+
+
+def check_capture_structure(name, program, hdr, errors):
+    """Pin the captured program's shape: alloc 12 B, third dword 1, dispatch
+    at +12. Then prove an 8-B (one-dword) alloc barrier and a moved third
+    dword are both REJECTED -- otherwise the structural gate is vacuous."""
+    for finding in _capture_structure_findings(program, hdr):
+        errors.append("%s: capture structure: %s" % (name, finding))
+
+    regressed = program[:hdr] + program[hdr:hdr + 8] + program[hdr + CAPTURE_ALLOC_BYTES:]
+    if not _capture_structure_findings(regressed, hdr):
+        errors.append("%s: an 8-B alloc barrier is ACCEPTED (vacuous structural gate)" % name)
+
+    moved = bytearray(program)
+    moved[hdr + 8] ^= 0x02  # degrade 1 -> 3 in dword2
+    if not _capture_structure_findings(bytes(moved), hdr):
+        errors.append("%s: a moved alloc-barrier dword2 is ACCEPTED (vacuous structural gate)" % name)
 
 
 def check_program(name, program, pins, errors):
@@ -392,14 +453,14 @@ def main():
     errors = []
     pins = parse_tree_pins(args.tree)
 
-    if pins["alloc_words"] * 4 != 8 or pins["dispatch_words"] * 4 != 8:
-        errors.append("barrier packet widths are not 8 B each (alloc %d w, dispatch %d w)"
-                      % (pins["alloc_words"], pins["dispatch_words"]))
+    if pins["alloc_words"] * 4 != 12 or pins["dispatch_words"] * 4 != 8:
+        errors.append("barrier packet widths are not 12 B (alloc) / 8 B (dispatch) "
+                      "(alloc %d w, dispatch %d w)" % (pins["alloc_words"], pins["dispatch_words"]))
     header_bytes = 4 * (pins["update_header_words"] + 2)
     dispatch_bytes = 4 * pins["dispatch_ecb_words"]
-    if header_bytes + 8 + dispatch_bytes + 8 != PROGRAM_BYTES:
+    if header_bytes + 12 + dispatch_bytes + 8 != PROGRAM_BYTES:
         errors.append("field table derives %d bytes, not %d"
-                      % (header_bytes + 8 + dispatch_bytes + 8, PROGRAM_BYTES))
+                      % (header_bytes + 12 + dispatch_bytes + 8, PROGRAM_BYTES))
 
     programs = {
         "tpc": build_program(SCHED_GROUP_TPC_COMPUTE, 25),
@@ -407,7 +468,8 @@ def main():
     }
     for name in ("tpc", "mme"):
         check_program(name, programs[name], pins, errors)
-        print("check_ecb_bytes: %s program %d B md5=%s (pinned), tree pins agree"
+        check_capture_structure(name, programs[name], header_bytes, errors)
+        print("check_ecb_bytes: %s program %d B md5=%s (pinned), capture structure pinned, tree pins agree"
               % (name.upper(), len(programs[name]), md5_hex(programs[name])))
 
     if args.log is not None:

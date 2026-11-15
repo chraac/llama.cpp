@@ -112,6 +112,13 @@ struct alloc_barrier {
     uint32_t b2b_exec_with_no_fence = 0;// 1 bit
     uint32_t num_engine_group_type = 0; // 4 bits
     uint32_t engine_group_type[4] = {}; // dword1, four bytes
+    // dword2. The G2 header under-declares the shipping packet: the Gaudi3
+    // header carries this dword (gaudi3/gaudi3_arc_sched_packets.h:672-687)
+    // and production's captured program (h267probe/cap/ccb_00000a00_00000a2c.bin)
+    // has the third dword = 0x00000001, i.e. degrade=1, discard=0. Used only
+    // when allocate_so_set = 1. h289 emitted this dword explicitly and retired.
+    uint32_t degrade_mcid_count = 1;    // 16 bits, low half of dword2
+    uint32_t discard_mcid_count = 0;    // 16 bits, high half of dword2
 };
 
 struct dispatch_barrier {
@@ -121,11 +128,14 @@ struct dispatch_barrier {
     uint32_t engine_group_type[4] = {}; // dword1, four bytes
 };
 
-// Both packets are two dwords: one bit-field word + engine_group_type[4].
-constexpr uint32_t ALLOC_BARRIER_V2_WORDS  = 2;
+// The dispatch barrier is two dwords: one bit-field word + engine_group_type[4].
+// The alloc barrier is THREE dwords: the Gaudi3 packet adds degrade/discard
+// mcid counts after engine_group_type[4] (see the struct comment). Emitting
+// only two makes the FW consume the following dispatch's first word.
+constexpr uint32_t ALLOC_BARRIER_V2_WORDS  = 3;
 constexpr uint32_t DISPATCH_BARRIER_WORDS = 2;
 
-// Write one ALLOC_BARRIER_V2 (8 B). Returns the bytes written, 0 on error.
+// Write one ALLOC_BARRIER_V2 (12 B). Returns the bytes written, 0 on error.
 uint32_t build_alloc_barrier_v2(uint8_t * out, uint32_t out_capacity, const alloc_barrier & a);
 
 // Write one DISPATCH_BARRIER (8 B). Returns the bytes written, 0 on error.
@@ -151,7 +161,9 @@ struct compute_launch {
 // UPDATE_RECIPE_BASE_V2 (one address) + DISPATCH_COMPUTE_ECB_LIST_V3.
 constexpr uint32_t LAUNCH_PROGRAM_SIZE =
     (SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 2) * 4 + SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4;  // 16 + 12
-// h292: the same program with the two barrier packets spliced in (44 B).
+// h292/h317: the same program with the two barrier packets spliced in (48 B:
+// alloc 12 + dispatch barrier 8). LAUNCH_PROGRAM_SIZE itself stays 28 — the
+// alloc barrier is emitted only under `if (barriers)`.
 constexpr uint32_t LAUNCH_PROGRAM_BARRIER_SIZE =
     LAUNCH_PROGRAM_SIZE + (ALLOC_BARRIER_V2_WORDS + DISPATCH_BARRIER_WORDS) * 4;
 

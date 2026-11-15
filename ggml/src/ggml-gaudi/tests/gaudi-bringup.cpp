@@ -15809,7 +15809,8 @@ int rung_raw_mme() {
     // HBM base, not the PCIe host window (scal_init_gaudi2.cpp: unused region
     // => extAddr = m_coresBinaryDeviceAddress). Only region 9 (scal's
     // host_shared pool, core 0x90000000) reaches host memory, so the SAME
-    // 44-byte program is dispatched from a 128 KB host_shared area: ring at +0,
+    // h317: the SAME 48-byte program (12-B ALLOC_BARRIER_V2) is dispatched
+    // from a 128 KB host_shared area: ring at +0,
     // dynamic ECB list at +0x10000, static at +0x10100.
     void *           ring = nullptr;
     scal_buffer_info ring_bi{};
@@ -15854,14 +15855,44 @@ int rung_raw_mme() {
     launch.barriers.dispatch.num_engine_group_type = 1;
     launch.barriers.dispatch.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;
 
-    uint8_t        program[ecb::LAUNCH_PROGRAM_BARRIER_SIZE] = {};
+    uint8_t        program[ecb::LAUNCH_PROGRAM_BARRIER_SIZE + 4] = {};
     const uint32_t np = ecb::build_compute_launch(program, sizeof(program), launch);
-    printf("[H301] program %u bytes (h298's ring packet is 44)\n", np);
+    // h317: print the whole program so the card log itself shows the 12-B alloc
+    // barrier. The 12 B at +16 is the ALLOC_BARRIER_V2; its third dword is the
+    // Gaudi3 degrade/discard word, which production's capture carries as 1.
+    printf("[H317] program %u bytes:", np);
+    for (uint32_t i = 0; i < np; i++) {
+        printf(" %02x", program[i]);
+    }
+    printf("\n");
+    {
+        constexpr uint32_t upd_bytes = (SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 2) * 4;
+        uint32_t           w[3]      = {};
+        if (np >= upd_bytes + 12) {
+            memcpy(w, program + upd_bytes, sizeof(w));
+        }
+        printf("[H317] alloc barrier at +%u: %08x %08x %08x (third dword=%u)\n", upd_bytes, w[0], w[1], w[2], w[2]);
+        if (np != ecb::LAUNCH_PROGRAM_BARRIER_SIZE || w[2] != 1u) {
+            printf("[H317 FAIL] program %u B, alloc dword2 %u (want %u B / 1) — no dispatch made\n", np, w[2],
+                   ecb::LAUNCH_PROGRAM_BARRIER_SIZE);
+            return finish(1);
+        }
+    }
     if (np == 0 || np > 256) {
         printf("[H301 FAIL] launch program build (%u)\n", np);
         return finish(1);
     }
-    memcpy(rhost, program, np);
+    // h317's ONE pre-registered second arm: h289's trailing FENCE_INC_IMMEDIATE
+    // (opcode 4, fence 0 - the h274/h277/h284/m6 form is a single dword) after
+    // the dispatch barrier. Opt-in by env; only spent if the 12-B program fails.
+    uint32_t np_submit = np;
+    if (getenv("GAUDI_RAW_DISPATCH_FENCE") != nullptr) {
+        const uint32_t fence_word = SCHED_CMD_FENCE_INC_IMMEDIATE & 0x1F;
+        memcpy(program + np, &fence_word, sizeof(fence_word));
+        np_submit = np + (uint32_t) sizeof(fence_word);
+        printf("[H317] arm 2: appended trailing FENCE_INC_IMMEDIATE 0x%08x, program %u B\n", fence_word, np_submit);
+    }
+    memcpy(rhost, program, np_submit);
 
     const uint64_t qman_base = 0x1000007FFC0C0000ull;  // DCORE0_MME_QM_ARC_DCCM
     struct wit {
@@ -15927,7 +15958,26 @@ int rung_raw_mme() {
         printf("\n");
     };
 
+    // h317: stream 0's OWN context record. The FW's ccb_ctxt_t family starts at
+    // 0x55a0 (id 0 -> 0x55a0, id 31 -> 0x5c68, stride 0x38); dccm_pi at +8
+    // advances when the FW completes the host->DCCM DMA for a staged command.
+    // h313's arm read only ccb[31].ctxt, so whether compute0's ring was staged
+    // went unobserved. 14 dwords = the 0x38-byte record.
+    constexpr uint32_t S0_CTXT_BASE = 0x55a0u;
+    auto stream0_dump = [&](const char * tag) {
+        uint32_t   blk[CTXT_DWORDS] = {};
+        const bool ok               = ss->read_dccm(S0_CTXT_BASE, blk, sizeof(blk));
+        printf("[H317] stream0 %-12s base=0x%08x %s dccm_offset=0x%08x dccm_ci=%u dccm_pi=%u |", tag,
+               S0_CTXT_BASE, ok ? "read" : "UNREAD", blk[0], blk[1], blk[2]);
+        for (uint32_t i = 0; i < CTXT_DWORDS; i++) {
+            printf(" %08x", ok ? blk[i] : 0);
+        }
+        printf("\n");
+        return ok ? blk[2] : 0xFFFFFFFFu;  // dccm_pi
+    };
+
     int wl = -99;
+    const uint32_t s0_pi_before = stream0_dump("pre-submit");
     if (via_compute0) {
         // The program goes into scal's OWN compute0 ring at the ring's current
         // PI (advanced by the PDMA packet above), then scal_stream_submit()
@@ -15938,10 +15988,10 @@ int rung_raw_mme() {
             memset(P + off, 0, rem);
             off += rem;
         }
-        memcpy(P + off, program, np);
-        const int rc = stream_submit(st, off + np, si.submission_alignment);
+        memcpy(P + off, program, np_submit);
+        const int rc = stream_submit(st, off + np_submit, si.submission_alignment);
         printf("[H313] compute0 submit rc=%d pi=%u (program %u B at +0x%x of a %u-B ring, align %u/%u)\n", rc,
-               off + np, np, off, (unsigned) CCB_BYTES, si.command_alignment, si.submission_alignment);
+               off + np_submit, np_submit, off, (unsigned) CCB_BYTES, si.command_alignment, si.submission_alignment);
         if (rc != 0) {
             printf("[H313 FAIL] compute0 submit rejected — no dispatch made\n");
             return finish(1);
@@ -15953,13 +16003,13 @@ int rung_raw_mme() {
             return finish(1);
         }
         ctxt_dump("pre-db1");
-        if (!ss->doorbell(np, &ss_err)) {
+        if (!ss->doorbell(np_submit, &ss_err)) {
             printf("[H301 FAIL] doorbell(31): %s\n", ss_err.c_str());
             return finish(1);
         }
         ctxt_dump("post-db1-now");
         printf("[H301] arm1: ring 0x%08x/65536 on stream %u, PI=%u, ctxt preserved 0x%08x\n", ring_core,
-               CCB_DEFAULT_STREAM_ID, np, ctxt31);
+               CCB_DEFAULT_STREAM_ID, np_submit, ctxt31);
     }
 
     // ---- 6b. h301: both ccb entries, including the ctxt dword --------------
@@ -15991,6 +16041,11 @@ int rung_raw_mme() {
     printf("[H295] launch completion wait=%d at target %u (group %u) after %llu ms\n", wl, target + 1,
            cgi.index_in_scheduler, (unsigned long long) waited_ms);
     ctxt_dump("post-db1-wait");
+    // h317: did the FW stage compute0's ring? dccm_pi advancing is the witness
+    // h313's arm missed.
+    const uint32_t s0_pi_after = stream0_dump("post-wait");
+    printf("[H317] stream0 dccm_pi %u -> %u (delta %d)\n", s0_pi_before, s0_pi_after,
+           (int) (s0_pi_after - s0_pi_before));
 
     // arm 2 (h310): re-arm ONLY ccb[31].ccb_addr (the FW-owned ctxt dword and
     // the size stay), keep the ring content identical, and ring a second
@@ -16004,7 +16059,7 @@ int rung_raw_mme() {
             return finish(1);
         }
         ctxt_dump("pre-db2");
-        if (!ss->doorbell(np, &ss_err)) {
+        if (!ss->doorbell(np_submit, &ss_err)) {
             printf("[H310 FAIL] doorbell(31) #2: %s\n", ss_err.c_str());
             return finish(1);
         }

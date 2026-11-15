@@ -82,10 +82,12 @@ uint32_t build_alloc_barrier_v2(uint8_t * out, uint32_t out_capacity, const allo
     if (out == nullptr || out_capacity < total) {
         return 0;
     }
-    // sched_arc_cmd_alloc_barrier_v2_t (gaudi2_arc_sched_packets.h):
+    // sched_arc_cmd_alloc_barrier_v2_t (gaudi3_arc_sched_packets.h:672-687;
+    // the G2 header omits the trailing word):
     //   opcode:5 | comp_group_index:4 | target_value:14 | rel_so_set:1 |
     //   allocate_so_set:1 | b2b_exec_with_no_fence:1 | reserved:2 |
-    //   num_engine_group_type:4 ; then engine_group_type[4].
+    //   num_engine_group_type:4 ; then engine_group_type[4] ; then
+    //   degrade_mcid_count:16 | discard_mcid_count:16.
     const uint32_t word0 = (SCHED_CMD_ALLOC_BARRIER_V2 & 0x1F) |
                            ((a.comp_group_index & 0xF) << 5) |
                            ((a.target_value & 0x3FFF) << 9) |
@@ -98,8 +100,11 @@ uint32_t build_alloc_barrier_v2(uint8_t * out, uint32_t out_capacity, const allo
     for (uint32_t i = 0; i < n; i++) {
         word1 |= (a.engine_group_type[i] & 0xFF) << (8 * i);
     }
+    // production's captured program carries 1 here (degrade=1, discard=0)
+    const uint32_t word2 = (a.degrade_mcid_count & 0xFFFF) | ((a.discard_mcid_count & 0xFFFF) << 16);
     put_u32(out, 0, word0);
     put_u32(out, 4, word1);
+    put_u32(out, 8, word2);
     return total;
 }
 
