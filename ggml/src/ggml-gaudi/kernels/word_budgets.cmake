@@ -69,4 +69,9 @@ set(WORD_BUDGETS
     # copy_packed_f32_gaudi2.c with the build's exact flags
     # (-Wall -march=gaudi2 -O2 -mllvm -spill-count), not copied from prose.
     "copy_packed_f32            15"
+
+    # h325: the reset_sqz_cntr(0,0)+counter-0 probe. One innermost loop
+    # .LBB0_4 = 15 cw (the same hot loop as the control; the two HW-reg movs
+    # raise the slot bound 6->7 but not the word count).
+    "copy_packed_f32_sqz0probe   15"
 )

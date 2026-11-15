@@ -62,6 +62,10 @@ set(ELF_MANIFEST_ROWS
     # h299: the packed conv-state copy (decode view form). Own ELF so the
     # shipped copy_f32 body stays the A/B control byte-for-byte.
     "copy_packed_f32|1|1|generic|copy_packed_f32|68|ggml_copy_packed_f32_gaudi2|instantiate_copy_packed_f32||1"
+    # h325: the same body with an initialised squeeze counter (reset_sqz_cntr
+    # (0,0) + counter 0). Card-only probe, loaded by name
+    # (GGML_GAUDI_CPY_PACKED_KERNEL=ggml_copy_packed_f32_sqz0probe).
+    "copy_packed_f32_sqz0probe|0|0|-||-1||||1"
     "flash_attn_ext_f32|1|1|generic|flash_attn_ext_f32|18|ggml_flash_attn_ext_f32_gaudi2|instantiate_flash_attn_ext_f32||1"
     "flash_attn_ext_f32_abl_kv|0|0|-||-1||||1"
     "flash_attn_ext_f32_abl_red|0|0|-||-1||||1"

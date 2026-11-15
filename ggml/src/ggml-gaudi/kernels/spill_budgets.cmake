@@ -119,4 +119,8 @@ set(SPILL_BUDGETS
     # (36 VRF / 0 / 0). The row pins the measured value so a regression in the
     # new two-float128 accumulator cannot slide under the default 40.
     "flash_attn_ext_f32_chains2_accx2 36  0  0"
+    # h325: reset_sqz_cntr(0,0)+counter-0 probe. Measured 2026-11-15 with
+    # tpc-clang 2.7.33 at the build's exact flags: 2 VRF, 0 VLM, 0 spill SLM
+    # (the same register picture as the shipped copy_packed_f32 control).
+    "copy_packed_f32_sqz0probe      2  0  0"
 )

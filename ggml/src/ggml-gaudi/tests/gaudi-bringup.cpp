@@ -6272,7 +6272,11 @@ int rung_copy_ab() {
     cur.n_outputs = 1;
 
     gaudi_launch_desc pk = {};
-    pk.kernel_name    = "ggml_copy_packed_f32";
+    // h325: the packed arm's ELF can be swapped by name (the loader strips the
+    // ggml_ prefix and opens <base>_gaudi2.o from GGML_GAUDI_KERNEL_PATH).
+    const char * pk_kernel = getenv("GGML_GAUDI_CPY_PACKED_KERNEL");
+    pk.kernel_name    = (pk_kernel != nullptr && pk_kernel[0] != '\0')
+                            ? pk_kernel : "ggml_copy_packed_f32";
     pk.index_space[0] = c / 16;
     pk.index_space[1] = 1;
     pk.index_space[2] = s;
@@ -6330,6 +6334,73 @@ int rung_copy_ab() {
         };
         dump("current", cur);
         dump("packed", pk);
+    }
+
+    // h325 GAUDI_CPY_SQZPRB=1: ONE packed-arm submit at the h314 shape
+    // (C=16, S=1), destination pre-filled with a NaN sentinel and the source
+    // staged as a distinct ramp. Read back immediately, print the 48 words and
+    // classify each as sentinel / ramp / other. No current-arm launch, no
+    // timing loops, no second submit: an h314-shaped wedge is fatal.
+    if (gemv_env_u32("GAUDI_CPY_SQZPRB", 0) != 0) {
+        if (c != 16 || s != 1) {
+            printf("[COPY SQZPRB FAIL] requires GAUDI_CPY_C=16 GAUDI_CPY_S=1 (got C=%u S=%u)\n",
+                   c, s);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        const uint32_t sentinel = 0x7FC0BEEFu;  // quiet-NaN payload, memcmp-visible
+        std::vector<uint32_t> sent_host(dst_n, sentinel);
+        if (!sess.copy_h2d_direct(packed_va, sent_host.data(), dst_bytes)) {
+            printf("[COPY SQZPRB FAIL] sentinel staging\n");
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        const int    lrc = l->launch(pk);
+        std::vector<uint32_t> got(dst_n, 0);
+        const bool   rb  = sess.copy_d2h_direct(got.data(), packed_va, dst_bytes);
+        printf("[COPY SQZPRB] kernel=%s launch_rc=%d readback=%s words=%zu\n",
+               pk.kernel_name, lrc, rb ? "ok" : "FAILED", dst_n);
+        size_t nsent = 0, nramp = 0, nother = 0;
+        for (size_t e = 0; e < dst_n; e++) {
+            const uint32_t w    = got[e];
+            const char *   tag  = "OTHER";
+            int            src_hit = -1;
+            if (w == sentinel) {
+                nsent++;
+                tag = "SENTINEL";
+            } else {
+                for (size_t j = 0; j < src_n; j++) {
+                    uint32_t ww;
+                    memcpy(&ww, &src[j], sizeof(ww));
+                    if (ww == w) {
+                        src_hit = (int) j;
+                        break;
+                    }
+                }
+                if (src_hit >= 0) {
+                    nramp++;
+                    tag = "RAMP";
+                } else {
+                    nother++;
+                }
+            }
+            if (src_hit >= 0) {
+                printf("[COPY SQZPRB] dst[%zu] = 0x%08x  %s src[%d]\n", e, w, tag, src_hit);
+            } else {
+                printf("[COPY SQZPRB] dst[%zu] = 0x%08x  %s\n", e, w, tag);
+            }
+        }
+        printf("[COPY SQZPRB] verdict: sentinel %zu/%zu, ramp %zu, other %zu -> %s\n",
+               nsent, dst_n, nramp, nother,
+               nsent == dst_n ? "store never executed (sentinel intact)" :
+               (nramp == dst_n ? "values present from the ramp" :
+                (nramp > 0 ? "values present but shifted/permuted (mask or coordinate)" :
+                 "values present but not from the ramp (source descriptor)")));
+        delete l;
+        hlthunk_close(fd);
+        return (lrc == 0 && rb) ? 0 : 1;
     }
 
     // 1) one launch per arm + readback + element-wise compare

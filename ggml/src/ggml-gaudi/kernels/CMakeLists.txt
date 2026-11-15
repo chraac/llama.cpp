@@ -1445,6 +1445,30 @@ add_custom_target(gemv_q4_0_lanes_tok_blk128probe-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_blk128probe_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_lanes_tok_blk128probe_gaudi2.tpcasm)
 
+# 2026-11-15 h325: the packed conv-state copy with an initialised squeeze
+# counter (reset_sqz_cntr(0,0) + counter 0) -- the card arm for the h314
+# 48/48-wrong wedge. Byte-identical to copy_packed_f32_gaudi2.c except the
+# reset before the store and the counter index (1 -> 0). Probe by name only
+# (GGML_GAUDI_CPY_PACKED_KERNEL=ggml_copy_packed_f32_sqz0probe); nothing ships.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/copy_packed_f32_sqz0probe_gaudi2.o
+    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/copy_packed_f32_sqz0probe_gaudi2.c
+            -o ./copy_packed_f32_sqz0probe_gaudi2.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/copy_packed_f32_sqz0probe_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/copy_packed_f32_sqz0probe_gaudi2.tpcasm
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
+            --mcpu=gaudi2 ./copy_packed_f32_sqz0probe_gaudi2.o
+            > ${CMAKE_CURRENT_BINARY_DIR}/copy_packed_f32_sqz0probe_gaudi2.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/copy_packed_f32_sqz0probe_gaudi2.o
+    VERBATIM)
+add_custom_target(copy_packed_f32_sqz0probe-elf
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/copy_packed_f32_sqz0probe_gaudi2.o
+            ${CMAKE_CURRENT_BINARY_DIR}/copy_packed_f32_sqz0probe_gaudi2.tpcasm)
+
 # 2026-11-12 h208 ablation ladder: the same fair body with (a) no
 # widen/merge/scale (mac-only, raw short stores) and (b) no MAC (the
 # load/nibble skeleton, raw char stores). Wrong arithmetic by design;
