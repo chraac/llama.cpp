@@ -1,17 +1,28 @@
-// copy_packed_f32_sqz0probe_gaudi2.c — h325 CARD-FREE PROBE VARIANT.
+// copy_packed_f32_sqz0probe_gaudi2.c — CANDIDATE for the production packed copy.
 //
-// Source/control: the shipped body
+// A/B control: the shipped body
 //   <dev>/ggml/src/ggml-gaudi/kernels/copy_packed_f32_gaudi2.c
 // (view-based packed conv-state copy, h299; 86 words, 15-cycle hot loop,
-//  slot bound 6 (2.50x), 0 VLM, 0 spills).
+//  slot bound 6 (2.50x), 0 VLM, 0 spills). That body is left untouched and
+// stays recoverable at f0ba13b4f; it is the control arm.
 //
-// This file is byte-identical to that control except for exactly TWO edits:
-//   1. add `reset_sqz_cntr(0, 0);` immediately before the squeeze store;
-//   2. the store passes squeeze-counter 0 instead of 1.
-// All four vendor SQZ examples reset the counter before the store; the shipped
-// control never initialises counter 1. This variant asks only whether the
-// reset lowers to real HW-register writes (pre-card gate), not whether it is
-// correct on the card.
+// This body is the h341 exact form. Against that control, exactly THREE edits:
+//   1. `reset_sqz_cntr(0, 0);` is hoisted OUT of the `i0` body into the `i2`
+//      preheader — ONE reset per invocation, not per item (h325's per-item
+//      position is the dead-store form);
+//   2. the store coordinates are the CONSTANT partition base
+//      `{start[0]*48, i1, i2}` instead of `{i0*48, i1, i2}` — the SQZ counter
+//      advances the address by 48 per item, so the base must be loop-invariant;
+//   3. the store passes squeeze-counter 0 (not 1).
+// Item rank r = i0 - start[0] therefore writes at 48*start[0] + 48*r: the
+// counter's read-and-advance supplies the r term. All four vendor SQZ examples
+// reset the counter before the store; the shipped control never initialises
+// counter 1.
+//
+// Card-proven at the production shape (h341): 0/30720 element mismatches,
+// 42.64 us against the current-stride 160.27 us (3.76x), sentinel arm 0.
+// Pre-card gate (h341): 89 words / 0 B VLM / slot bound 5; `mov SQZ_CNTR0_LO/HI`
+// in the preheader before the first `loop`; 0 `st_l_v`.
 //
 //   src : conv_snap / conv_state_last, the view of the concat output that
 //         starts ONE ELEMENT in (a->data == parent->data + 4 B, from the
@@ -52,6 +63,11 @@ void main(tensor src, tensor dst, tensor mailbox, tensor dep_idx, tensor word)
     const int64   lm   = v_i32_and_b(lane, 3);
     const bool256 keep = from_bool64(v_i32_cmp_neq_b(lm, 3, 0, to_bool64((bool256) 0), 1, 0));
 
+    // ONE reset per invocation (h341): the SQZ counter is the write pointer that
+    // advances the constant partition base below, so it starts at 0 here — not
+    // per item (the h325 position).
+    reset_sqz_cntr(0, 0);
+
     for (int i2 = start[2]; i2 < end[2]; i2++)
     {
         for (int i1 = start[1]; i1 < end[1]; i1++)
@@ -59,8 +75,9 @@ void main(tensor src, tensor dst, tensor mailbox, tensor dep_idx, tensor word)
             for (int i0 = start[0]; i0 < end[0]; i0++)
             {
                 const float64 v = v_f32_ld_tnsr_b((int5) {i0 * 64, i1, i2, 0, 0}, src);
-                reset_sqz_cntr(0, 0);   // h325: initialise counter 0 before the store
-                v_f32_st_tnsr_sqz((int5) {i0 * 48, i1, i2, 0, 0}, dst, 0, v, 0, keep);
+                // constant partition base: item rank r = i0 - start[0] is supplied
+                // by the counter's advance (+48 per item), never by i0 here.
+                v_f32_st_tnsr_sqz((int5) {start[0] * 48, i1, i2, 0, 0}, dst, 0, v, 0, keep);
             }
         }
     }
