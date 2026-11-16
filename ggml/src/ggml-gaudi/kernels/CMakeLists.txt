@@ -2342,13 +2342,14 @@ if (TPC_OBJDUMP)
                     ${CMAKE_CURRENT_SOURCE_DIR}/check_no_vlm.cmake
             VERBATIM)
         # add_dependencies takes a TARGET, not a custom-command output, so the
-        # gate file gets a wrapper target and the ELF target depends on that.
+        # gate file gets a wrapper target. The ELF target's dependency is wired
+        # in the post-definition pass at the end of this file, after every ELF
+        # target exists. h359: the h354 `if (TARGET ${vlm_kernel}-elf)` form
+        # here silently skipped any key whose ELF was declared later in this
+        # file (quantize_q8_1_pack) -- and would silently skip a key with no
+        # ELF target at all, leaving a created-but-unattached gate.
         add_custom_target(${vlm_kernel}_vlm_check DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${vlm_kernel}_gaudi2.vlm-ok)
-        # h354: quantize_q8_1_pack-elf is declared later in this file (the PACK
-        # foreach), so its dependency is wired there, after the target exists.
-        if (TARGET ${vlm_kernel}-elf)
-            add_dependencies(${vlm_kernel}-elf ${vlm_kernel}_vlm_check)
-        endif()
+        list(APPEND H359_VLM_KEYS ${vlm_kernel})
     endforeach()
 endif()
 
@@ -2735,3 +2736,24 @@ endforeach()
 # h354: quantize_q8_1_pack's vlm_pair entry lives in the block above; its ELF
 # target is only declared here, so the gate dependency is wired now.
 add_dependencies(quantize_q8_1_pack-elf quantize_q8_1_pack_vlm_check)
+
+# h359: post-definition pass over every vlm_pair key. Every ELF target in this
+# file has now been declared (the PACK foreach immediately above is the last),
+# so a key without a `<key>-elf` target is a dangling gate, not an ordering
+# effect. Attach each gate here and fail the configure loudly on a dangling key:
+# a gate that is created but never attached cannot run, and a silent skip is
+# the class this project has already paid for. H359_VLM_KEYS is populated only
+# inside the TPC_OBJDUMP vlm_pair block; the guard keeps the configures where
+# no gate targets exist (TPC_OBJDUMP off) from tripping on an empty list.
+if (TPC_OBJDUMP)
+    foreach(vlm_kernel IN LISTS H359_VLM_KEYS)
+        if (NOT TARGET ${vlm_kernel}-elf)
+            message(FATAL_ERROR
+                "h359: vlm_pair key '${vlm_kernel}' has no '${vlm_kernel}-elf' target; "
+                "the ${vlm_kernel}_vlm_check gate would be created but never attached, "
+                "so it would silently not run. Define the ELF target or remove the "
+                "vlm_pair key.")
+        endif()
+        add_dependencies(${vlm_kernel}-elf ${vlm_kernel}_vlm_check)
+    endforeach()
+endif()
