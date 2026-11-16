@@ -34,12 +34,14 @@ void put_u32(uint8_t * p, uint32_t offset, uint32_t value) {
     memcpy(p + offset, &value, sizeof(value));
 }
 
-// A trailing NOP that pads the rest of the 128-byte chunk: 4 bytes of header
-// plus `pad_dwords` dwords of payload (eng_arc_cmd_nop_t.padding).
-void put_pad_nop(uint8_t * p, uint32_t offset, uint32_t chunk_end) {
+// A trailing NOP that pads the rest of the chunk: 4 bytes of header plus
+// `pad_dwords` dwords of payload (eng_arc_cmd_nop_t.padding). h340: the
+// chunk-terminating NOP of a 256-B list carries switch_cq; the shipped
+// one-chunk call sites leave it false, so their bytes are unchanged.
+void put_pad_nop(uint8_t * p, uint32_t offset, uint32_t chunk_end, bool switch_cq = false) {
     const uint32_t remaining = chunk_end - offset;
     const uint32_t pad_dwords = (remaining - 4) / 4;
-    put_u32(p, offset, ecb_nop_word(pad_dwords, /*switch_cq=*/false, /*dma_completion=*/0, /*yield=*/false));
+    put_u32(p, offset, ecb_nop_word(pad_dwords, switch_cq, /*dma_completion=*/0, /*yield=*/false));
 }
 
 }  // namespace
@@ -83,6 +85,56 @@ uint32_t build_dynamic_ecb_list(uint8_t * out, uint32_t out_capacity) {
     put_u32(out, 0, ecb_list_size_word(DYNAMIC_LIST_SIZE, /*topology_start=*/true, /*yield=*/true));
     put_pad_nop(out, 4, DYNAMIC_LIST_SIZE);
     return DYNAMIC_LIST_SIZE;
+}
+
+// h340 — the opt-in 256-B two-chunk shell (see gaudi-ecb-list.h). The shipped
+// one-chunk builders above are untouched; their goldens are the no-change proof.
+uint32_t build_dynamic_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity) {
+    const uint32_t total = DYNAMIC_LIST_SIZE_2CHUNK;  // 256
+    if (out == nullptr || out_capacity < total) {
+        return 0;
+    }
+    memset(out, 0, total);
+    // LIST_SIZE: total bytes, start of topology, yield OFF (inert on HL-225).
+    put_u32(out, 0, ecb_list_size_word(total, /*topology_start=*/true, /*yield=*/false));
+    // The dynamic list's start carries a switch_cq NOP (GC recipe_ecb.cpp:80-82).
+    put_u32(out, 4, ecb_nop_word(/*padding_dwords=*/0, /*switch_cq=*/true, /*dma_completion=*/0, /*yield=*/false));
+    // Filler NOP (switch_cq off) to the 256-byte end.
+    put_pad_nop(out, 8, total);
+    return total;
+}
+
+uint32_t build_static_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity, const static_desc * descs,
+                                      uint32_t n_descs, uint32_t opcode) {
+    const uint32_t total = static_list_size_2chunk(n_descs);
+    if (out == nullptr || total == 0 || out_capacity < total || (n_descs > 0 && descs == nullptr)) {
+        return 0;
+    }
+
+    memset(out, 0, total);
+
+    // LIST_SIZE: 256 bytes, start of topology, yield OFF.
+    put_u32(out, 0, ecb_list_size_word(total, /*topology_start=*/true, /*yield=*/false));
+
+    uint32_t off = 4;
+    for (uint32_t i = 0; i < n_descs; i++) {
+        ecb_write_static_desc(out + off, descs[i].cpu_index, descs[i].size_bytes & 0x1FFF, descs[i].addr_index,
+                              descs[i].addr_offset, /*yield=*/false);
+        // opcode overwrite (h327 mechanism), default = the vendored writer's.
+        uint32_t w0 = 0;
+        memcpy(&w0, out + off, sizeof(w0));
+        w0 = (w0 & ~0xFu) | (opcode & 0xFu);
+        memcpy(out + off, &w0, sizeof(w0));
+        off += ECB_PKT_STATIC_DESC_WORDS * 4;
+    }
+
+    // The static list's END carries the switch_cq NOP (GC recipe_ecb.cpp:139-145):
+    // a 4-byte NOP (padding 0) immediately after the last command.
+    put_u32(out, off, ecb_nop_word(/*padding_dwords=*/0, /*switch_cq=*/true, /*dma_completion=*/0, /*yield=*/false));
+    off += 4;
+    // Filler NOP (switch_cq off) to the 256-byte end.
+    put_pad_nop(out, off, total);
+    return total;
 }
 
 uint32_t build_alloc_barrier_v2(uint8_t * out, uint32_t out_capacity, const alloc_barrier & a) {

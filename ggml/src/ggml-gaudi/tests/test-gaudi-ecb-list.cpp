@@ -439,3 +439,103 @@ TEST(GaudiEcbList, RawDispatchContractDefaults) {
     EXPECT_EQ(768u, (w0 >> 16) & 0x1FFFu);     // transfer size in BYTES
     EXPECT_EQ(0x0300FE04u, w0);                // static desc, CPU_INDEX_ALL
 }
+
+// ---------------------------------------------------------------------------
+// h340 — the opt-in 256-B two-chunk shell. These are NEW goldens; every 128-B
+// golden above is untouched, so their continued pass proves no default changed.
+// The md5s below are the h336 measured control's (run_logs/gaudi/device/
+// h336_arm_vendor.log): builder bytes == control bytes, proved card-free.
+// ---------------------------------------------------------------------------
+
+TEST(GaudiEcbList, DynamicList2ChunkGolden) {
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE];
+    ASSERT_EQ(ecb::build_dynamic_ecb_list_2chunk(buf, sizeof(buf)), ecb::ECB_LIST_2CHUNK_SIZE);
+
+    const uint8_t golden[] = {
+        // LIST_SIZE: cmd 0, yield OFF, topology_start, list_size = 0x100
+        0x20, 0x00, 0x01, 0x00,
+        // switch_cq NOP at the dynamic list's start: cmd 1, switch_cq, padding 0
+        0x01, 0x01, 0x00, 0x00,
+        // filler NOP: cmd 1, padding 61 dwords (8 + 4 + 244 = 256)
+        0x01, 0x7a, 0x00, 0x00,
+    };
+    const std::vector<uint8_t> bytes = bytes_of(buf, sizeof(buf));
+    ASSERT_EQ(0, memcmp(bytes.data(), golden, sizeof(golden)));
+    for (size_t i = sizeof(golden); i < bytes.size(); i++) {
+        ASSERT_EQ(bytes[i], 0) << "byte " << i;
+    }
+
+    // the card-free gate: the emitted 256-B buffer hashes to the h336 control
+    char md[33];
+    ecb::md5_hex(buf, sizeof(buf), md);
+    EXPECT_STREQ("6bc6ce121be9f26a82aad20f1ca1279f", md);
+}
+
+TEST(GaudiEcbList, StaticList2ChunkGoldenSingleCb) {
+    // exactly the descriptor the MME carrier publishes: {size 768, idx 0,
+    // offset 0x820, cpu 0xFE}, opcode 5 (the captured vendor cmd).
+    const ecb::static_desc d = { 768, /*addr_index=*/0, /*addr_offset=*/0x820, CPU_ID_ALL };
+
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE];
+    ASSERT_EQ(ecb::build_static_ecb_list_2chunk(buf, sizeof(buf), &d, 1, /*opcode=*/5), ecb::ECB_LIST_2CHUNK_SIZE);
+
+    const uint8_t golden[] = {
+        // LIST_SIZE: cmd 0, yield OFF, topology_start, list_size = 0x100
+        0x20, 0x00, 0x01, 0x00,
+        // STATIC_DESC_V2: cmd 5, cpu 0xFE, size 768 (0x300), addr_index 0
+        0x05, 0xFE, 0x00, 0x03,
+        // addr_offset 0x820
+        0x20, 0x08, 0x00, 0x00,
+        // switch_cq NOP after the last command: cmd 1, switch_cq, padding 0
+        0x01, 0x01, 0x00, 0x00,
+        // filler NOP: cmd 1, padding 59 dwords (16 + 4 + 236 = 256)
+        0x01, 0x76, 0x00, 0x00,
+    };
+    const std::vector<uint8_t> bytes = bytes_of(buf, sizeof(buf));
+    ASSERT_EQ(0, memcmp(bytes.data(), golden, sizeof(golden)));
+    for (size_t i = sizeof(golden); i < bytes.size(); i++) {
+        ASSERT_EQ(bytes[i], 0) << "byte " << i;
+    }
+
+    // the card-free gate: the emitted 256-B static hashes to the h336 control
+    char md[33];
+    ecb::md5_hex(buf, sizeof(buf), md);
+    EXPECT_STREQ("5bcb4b319ec936eed199f37bddffd757", md);
+}
+
+TEST(GaudiEcbList, StaticList2ChunkFullChunk) {
+    // 15 descriptors: 4 + 15*8 = 124, switch_cq NOP @124, filler @128 (pad 31).
+    ecb::static_desc d[ecb::MAX_STATIC_DESCS];
+    for (uint32_t i = 0; i < ecb::MAX_STATIC_DESCS; i++) {
+        d[i] = { 0x10, 0, i * 0x10, CPU_ID_ALL };
+    }
+
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE];
+    ASSERT_EQ(ecb::build_static_ecb_list_2chunk(buf, sizeof(buf), d, ecb::MAX_STATIC_DESCS),
+              ecb::ECB_LIST_2CHUNK_SIZE);
+    // switch_cq rides the chunk-terminating NOP, not the final filler.
+    EXPECT_EQ(0x01u, buf[124]);
+    EXPECT_EQ(0x01u, buf[125]);
+    EXPECT_EQ(0x00u, buf[126]);
+    EXPECT_EQ(0x00u, buf[127]);
+    // filler NOP: padding 31 -> 0x3e01
+    EXPECT_EQ(0x01u, buf[128]);
+    EXPECT_EQ(0x3eu, buf[129]);
+    for (size_t i = 132; i < sizeof(buf); i++) {
+        ASSERT_EQ(buf[i], 0) << "byte " << i;
+    }
+
+    // the 2-chunk form has room for 30; a 31st descriptor is refused
+    EXPECT_EQ(ecb::ECB_LIST_2CHUNK_SIZE, ecb::static_list_size_2chunk(ecb::MAX_STATIC_DESCS_2CHUNK));
+    EXPECT_EQ(0u, ecb::static_list_size_2chunk(ecb::MAX_STATIC_DESCS_2CHUNK + 1));
+}
+
+TEST(GaudiEcbList, StaticList2ChunkRejectsBadGeometry) {
+    const ecb::static_desc d = { 768, 0, 0x820, CPU_ID_ALL };
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE];
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk(buf, ecb::ECB_LIST_2CHUNK_SIZE - 1, &d, 1));
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk(nullptr, ecb::ECB_LIST_2CHUNK_SIZE, &d, 1));
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk(buf, sizeof(buf), &d, ecb::MAX_STATIC_DESCS_2CHUNK + 1));
+    EXPECT_EQ(0u, ecb::build_dynamic_ecb_list_2chunk(buf, ecb::ECB_LIST_2CHUNK_SIZE - 1));
+    EXPECT_EQ(0u, ecb::build_dynamic_ecb_list_2chunk(nullptr, ecb::ECB_LIST_2CHUNK_SIZE));
+}

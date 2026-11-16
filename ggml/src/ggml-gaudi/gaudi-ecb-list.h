@@ -69,6 +69,11 @@ struct static_desc {
 // A single 128-byte chunk holds LIST_SIZE(4) + descs(8 each) + trailing NOP(4):
 // 15 descriptors fit exactly. Larger lists would need multi-chunk emission
 // plus single_static_chunk = false; nothing in this backend needs that yet.
+//
+// h340: the opt-in 256-B two-chunk form below has room for 30 descriptors
+// (4 + 8*30 + 4 switch-CQ NOP + 4 filler = 252 <= 256). This public cap stays
+// 15 — it is the value the shipped builder and the stream use; the 2-chunk
+// emitter carries its own MAX_STATIC_DESCS_2CHUNK.
 constexpr uint32_t MAX_STATIC_DESCS = 15;
 
 // list_size counting the LIST_SIZE command itself (eng_pkts.cpp EngEcbSizePkt)
@@ -78,6 +83,45 @@ inline constexpr uint32_t static_list_size(uint32_t n_descs) {
 
 // Byte size of the dynamic list (LIST_SIZE + filler NOP, one chunk).
 constexpr uint32_t DYNAMIC_LIST_SIZE = ECB_CHUNK_SIZE;
+
+// ---------------------------------------------------------------------------
+// h340 — the 256-B two-chunk shell, OPT-IN
+//
+// h336 measured on HL-225 that the 256-byte two-chunk ECB list carrying
+// switch_cq on the chunk-terminating NOP is the only shell that computes: the
+// Gaudi2 list buffer is 256 B (gaudi2_arc_eng_packets.h:226) and GC puts a
+// SwitchCQ NOP at the dynamic list's start and the static list's end
+// (synapse recipe_ecb.cpp:80-82,139-145). The shipped 1-chunk builders above
+// are LEFT EXACTLY AS-IS: build_static_ecb_list is called for every scal-stream
+// compute launch (TPC and MME alike), so changing it would move the shipped
+// TPC dispatch bytes. This second emitter has no caller in the graph yet; an
+// adoption item wires it (the supported seam is SCAL_MME_COMPUTE_GROUP).
+//
+// Do NOT change the vendored ECB_CHUNK_SIZE (0x80): it is scal's packet-writer
+// constant, not the list-buffer size.
+constexpr uint32_t ECB_LIST_2CHUNK_SIZE = 256;
+
+// Room for 30 descriptors: 4 (LIST_SIZE) + 8*n + 4 (switch_cq NOP) + 4 (filler).
+constexpr uint32_t MAX_STATIC_DESCS_2CHUNK = 30;
+
+// 256-byte form: topology_start, yield=0 (the yield bit is inert, h336).
+inline constexpr uint32_t static_list_size_2chunk(uint32_t n_descs) {
+    return n_descs > MAX_STATIC_DESCS_2CHUNK ? 0u : ECB_LIST_2CHUNK_SIZE;
+}
+constexpr uint32_t DYNAMIC_LIST_SIZE_2CHUNK = ECB_LIST_2CHUNK_SIZE;
+
+// Build a 256-B two-chunk static ECB list: LIST_SIZE(topology_start, yield=0),
+// descs @4+8i, a switch_cq=1 NOP (padding 0) immediately after the last
+// command, then a filler NOP to 256. `out` must be 4-byte aligned; returns the
+// written byte count (256) or 0 on error. With desc {768, idx 0, off 0x820,
+// cpu 0xFE} and opcode 5 this emits exactly the h336 control
+// (md5 5bcb4b319ec936eed199f37bddffd757).
+uint32_t build_static_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity, const static_desc * descs,
+                                      uint32_t n_descs, uint32_t opcode = ECB_CMD_STATIC_DESC_V2);
+
+// Build the 256-B two-chunk dynamic list: LIST_SIZE @0, switch_cq=1 NOP @4,
+// filler NOP @8 to 256 (md5 6bc6ce121be9f26a82aad20f1ca1279f).
+uint32_t build_dynamic_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity);
 
 // Build a one-chunk static ECB list. `out` must be 4-byte aligned; returns
 // the written byte count (0 on error). Follows the reference exactly:
