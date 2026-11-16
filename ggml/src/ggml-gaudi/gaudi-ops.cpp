@@ -1689,15 +1689,16 @@ bool desc_copy_packed(ggml::gaudi::launcher & l, const ggml_tensor * a, const gg
     }
 
     ggml::gaudi::gaudi_launch_desc d = {};
-    // h332: the kernel-name seam. Empty/unset selects the shipped packed body;
+    // h332/h347: the kernel-name seam. Empty/unset selects the DEFAULT body;
     // GGML_GAUDI_CPY_PACKED_KERNEL (non-empty) selects an A/B ELF by name, the
-    // same form as the GDN/FA seams. h329's e2e needs it: the shipped body is
-    // the dead-store form h325 proved wrong, so an unattributed "ON" arm would
-    // measure a faster wrong answer. Magic static: one getenv for the process;
-    // this sits on the per-dispatch path.
+    // same form as the GDN/FA seams. h347 flips the default to the h341-exact
+    // SQZ body (0/30720 at C=10240, 42.96 us). The shipped dead-store body
+    // (h325 proved it writes nothing) stays reachable by name as the A/B
+    // control: GGML_GAUDI_CPY_PACKED_KERNEL=ggml_copy_packed_f32. Magic static:
+    // one getenv for the process; this sits on the per-dispatch path.
     static const char * const cpy_packed_env = getenv("GGML_GAUDI_CPY_PACKED_KERNEL");
     d.kernel_name    = (cpy_packed_env != nullptr && cpy_packed_env[0] != '\0')
-                           ? cpy_packed_env : "ggml_copy_packed_f32";
+                           ? cpy_packed_env : "ggml_copy_packed_f32_sqz0probe";
     d.index_space[0] = items;   // 640 at C = 10240
     d.index_space[1] = 1;
     d.index_space[2] = s;
@@ -2578,15 +2579,21 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     const uint32_t c  = (uint32_t) a->ne[1];
                     const uint32_t s  = (uint32_t) a->ne[2];
 
-                    // h299: the packed decode-form conv copy (opt-in seam,
-                    // DEFAULT OFF). a->nb[1] == 4*es means the concat's dim0
-                    // is exactly K1+1 (one new token), and the view must start
-                    // one element in (s_idx = 1) on the dense 3C-row cache.
-                    // Prefill (T > 1), the offset-0 rollback copies and
-                    // bailingmoe3's 3-D {3,C,S} cache view (per-seq stride
-                    // 9C) all fail the gate and take the current-strided arm
-                    // unchanged. env_on's off arm is the EMPTY assignment.
-                    static const bool cpy_packed = env_on("GGML_GAUDI_CPY_PACKED");
+                    // h299/h347: the packed decode-form conv copy, DEFAULT ON
+                    // (h347). The default body is the h341-exact SQZ form and
+                    // the h344 e2e paid +4.17 % t/s under -nkvo 0. a->nb[1] ==
+                    // 4*es means the concat's dim0 is exactly K1+1 (one new
+                    // token), and the view must start one element in (s_idx = 1)
+                    // on the dense 3C-row cache. Prefill (T > 1), the offset-0
+                    // rollback copies and bailingmoe3's 3-D {3,C,S} cache view
+                    // (per-seq stride 9C) all fail the gate and take the
+                    // current-strided arm unchanged. The literal "0" is the
+                    // same-binary opt-out: env_on() treats "0" as ON, so this
+                    // needs the d4_on() lambda form.
+                    static const bool cpy_packed = [] {
+                        const char * v = getenv("GGML_GAUDI_CPY_PACKED");
+                        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+                    }();
                     if (cpy_packed && k1 == 3 && (c % 16) == 0 &&
                         a->nb[1] == (size_t) 4 * es && a->view_src != nullptr &&
                         (const char *) a->data == (const char *) a->view_src->data + es &&
