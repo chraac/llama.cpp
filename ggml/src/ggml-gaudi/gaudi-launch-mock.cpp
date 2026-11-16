@@ -143,6 +143,36 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // h36: the rank-1 broadcast alpha gate (delta tower). Descriptor: a {K,rows},
+    // b {K} (dims[1]==0 marks the broadcast), out {K,rows}; the logical op is
+    // the elementwise add with b reused across rows.
+    int compute_add_bcast_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_add_bcast_f32: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & a = d.tensors[0];
+        const gaudi_tensor_view & b = d.tensors[1];
+        const gaudi_tensor_view & o = d.tensors[2];
+        if (a.element_size != 4 || b.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_add_bcast_f32: non-f32 operand%c", 10);
+            return -1;
+        }
+        const uint32_t k    = o.dims[0];
+        const uint32_t rows = o.dims[1] == 0 ? 1u : o.dims[1];
+        const bool     bc   = b.dims[1] == 0;  // dims[1]==0 is the rank-1 broadcast
+
+        const float * pa = (const float *) a.device_addr;
+        const float * pb = (const float *) b.device_addr;
+        float *       po = (float *) o.device_addr;
+        for (uint32_t row = 0; row < rows; row++) {
+            for (uint32_t i = 0; i < k; i++) {
+                po[(size_t) row * k + i] = pa[(size_t) row * k + i] + pb[bc ? i : (size_t) row * k + i];
+            }
+        }
+        return 0;
+    }
+
     // qwen3.5 hybrid ladder: SCALE, dst = src * s over a flattened {N}; the
     // factor is a {1} f32 device word (the same one the dispatch caches).
     int compute_scale_f32(const gaudi_launch_desc & d) {
@@ -328,6 +358,126 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // h133/K15: the wide-activation cast (ggml_cast_f32_to_f16/_bf16). The
+    // descriptor is {K, n_tok} f32 in, {K, n_tok} 2-byte out; the kernel is an
+    // elementwise convert (no arithmetic).
+    int compute_cast_f32_x(const gaudi_launch_desc & d, bool bf16) {
+        if (d.n_inputs != 1 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c",
+                           bf16 ? "ggml_cast_f32_to_bf16" : "ggml_cast_f32_to_f16", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x = d.tensors[0];
+        const gaudi_tensor_view & o = d.tensors[1];
+        if (x.element_size != 4 || o.element_size != 2) {
+            GGML_LOG_ERROR("gaudi-mock: %s: wrong operand widths%c",
+                           bf16 ? "ggml_cast_f32_to_bf16" : "ggml_cast_f32_to_f16", 10);
+            return -1;
+        }
+        const uint32_t k  = x.dims[0];
+        const uint32_t nc = x.dims[1] == 0 ? 1u : x.dims[1];
+        const float *  px = (const float *) x.device_addr;
+        if (bf16) {
+            ggml_bf16_t * po = (ggml_bf16_t *) o.device_addr;
+            for (uint32_t i = 0; i < k * nc; i++) {
+                po[i] = GGML_FP32_TO_BF16(px[i]);
+            }
+        } else {
+            uint16_t * po = (uint16_t *) o.device_addr;
+            for (uint32_t i = 0; i < k * nc; i++) {
+                po[i] = GGML_FP32_TO_FP16(px[i]);
+            }
+        }
+        return 0;
+    }
+
+    // K3/K15: the 16-bit-ACTIVATION GEMV (ggml_gemv_f16a/_bf16a). Descriptor:
+    // activation {K,1} 2-byte, weight {K,N} FCD-first 2-byte, out {N} f32. The
+    // dot is the upconvert body's with the activation already narrowed.
+    int compute_gemv_wide_act(const gaudi_launch_desc & d, bool bf16) {
+        const char * name = bf16 ? "ggml_gemv_bf16a" : "ggml_gemv_f16a";
+        if (d.n_inputs != 2 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c", name, 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x = d.tensors[0];
+        const gaudi_tensor_view & w = d.tensors[1];
+        const gaudi_tensor_view & o = d.tensors[2];
+        if (x.element_size != 2 || w.element_size != 2 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: %s: wrong operand widths%c", name, 10);
+            return -1;
+        }
+        const uint32_t k = w.dims[0];
+        const uint32_t n = w.dims[1] == 0 ? 1u : w.dims[1];
+        const uint16_t * pa = (const uint16_t *) x.device_addr;
+        const uint16_t * pw = (const uint16_t *) w.device_addr;
+        float *          po = (float *) o.device_addr;
+        for (uint32_t row = 0; row < n; row++) {
+            float acc = 0.0f;
+            for (uint32_t i = 0; i < k; i++) {
+                const float a = bf16 ? GGML_BF16_TO_FP32(ggml_bf16_t{ pa[i] }) : GGML_FP16_TO_FP32(pa[i]);
+                const float wv = bf16 ? GGML_BF16_TO_FP32(ggml_bf16_t{ pw[(size_t) row * k + i] })
+                                      : GGML_FP16_TO_FP32(pw[(size_t) row * k + i]);
+                acc += a * wv;
+            }
+            po[row] = acc;
+        }
+        return 0;
+    }
+
+    // h270/h354: the PACK=1 quantizer (ggml_quantize_q8_1_pack). Same q/d
+    // arithmetic as ggml_quantize_q8_1 plus the blk128 GEMV's activation plane:
+    // byte l of vector j = code 8j + (l&7), four 256-B vectors per 32-k block.
+    int compute_quantize_q8_1_pack(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 1 || d.n_outputs != 3) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_quantize_q8_1_pack: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];
+        const gaudi_tensor_view & xq = d.tensors[1];
+        const gaudi_tensor_view & xd = d.tensors[2];
+        const gaudi_tensor_view & xp = d.tensors[3];
+        if (x.element_size != 4 || xq.element_size != 1 || xd.element_size != 4 || xp.element_size != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_quantize_q8_1_pack: wrong operand widths%c", 10);
+            return -1;
+        }
+        const uint32_t k  = x.dims[0];
+        const uint32_t nb = k / 32;
+        const uint32_t nc = x.dims[1] == 0 ? 1u : x.dims[1];
+        const float *  px = (const float *) x.device_addr;
+        int8_t *       pq = (int8_t *) xq.device_addr;
+        float *        pd = (float *) xd.device_addr;
+        uint8_t *      pp = (uint8_t *) xp.device_addr;
+
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t b = 0; b < nb; b++) {
+                const uint32_t k0 = b * 32;
+                float          amax = 0.0f;
+                for (uint32_t i = 0; i < 32; i++) {
+                    const float v = fabsf(px[c * k + k0 + i]);
+                    amax          = v > amax ? v : amax;
+                }
+                const float scale = amax / 63.0f;
+                const float id    = amax != 0.0f ? 1.0f / scale : 0.0f;
+                for (uint32_t i = 0; i < 32; i++) {
+                    float q = px[c * k + k0 + i] * id;
+                    q       = q > 63.0f ? 63.0f : (q < -63.0f ? -63.0f : q);
+                    pq[c * k + k0 + i] = (int8_t) roundf(q);
+                }
+                pd[c * nb + b] = scale;
+                // the plane: four 256-B vectors per block, byte l = code 8j+(l&7)
+                for (uint32_t j = 0; j < 4; j++) {
+                    for (uint32_t l = 0; l < 256; l++) {
+                        pp[(size_t) c * nb * 1024 + (size_t) b * 1024 + (size_t) j * 256 + l] =
+                            (uint8_t) pq[c * k + k0 + 8 * j + (l & 7)];
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+
     // Q2: activation quantizer reference — x {K} f32 -> x_q {K} i8, x_d
     // {K/32} f32. Same arithmetic as the TPC kernel (amax/63, clamp to
     // +/-63 — the 7-bit range the GEMV's 8-deep int16 chain needs); the
@@ -429,24 +579,15 @@ class mock_launcher : public launcher {
     // statement of the kernel's data contract (q8_0-plan.md §3): within each
     // 256-row block, byte position p carries row (p>>1) + 128*(p&1), and the
     // weight scales stay in natural row order.
-    int compute_gemv_q8_0(const gaudi_launch_desc & d) {
-        if (d.n_inputs != 4 || d.n_outputs != 1) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q8_0_lanes: bad descriptor geometry%c", 10);
-            return -1;
-        }
-        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K}
-        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32}
-        const gaudi_tensor_view & wq = d.tensors[2];  // w_q flat {N*K}
-        const gaudi_tensor_view & wd = d.tensors[3];  // w_d {N, K/32}
-        const gaudi_tensor_view & o  = d.tensors[4];
-
-        if (x.element_size != 1 || xd.element_size != 4 || wq.element_size != 1 || wd.element_size != 2 ||
-            o.element_size != 4) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q8_0_lanes: wrong operand widths%c", 10);
-            return -1;
-        }
-
-        const uint32_t k     = x.dims[0];
+    //
+    // h354: `x` may be the `_bc` seam's 4-byte i32 view {K/4, n} (one packed
+    // load feeds four broadcasts); the byte arithmetic is identical, so the
+    // true K is recovered from the element size. One core serves the single
+    // body, the `_bc` literal and both halves of the D4/V+K fused pair.
+    void gemv_q8_0_half(const gaudi_tensor_view & x, const gaudi_tensor_view & xd,
+                        const gaudi_tensor_view & wq, const gaudi_tensor_view & wd,
+                        const gaudi_tensor_view & o) {
+        const uint32_t k     = x.element_size == 4 ? x.dims[0] * 4u : x.dims[0];
         const uint32_t nb    = k / 32;
         const uint32_t n_pad = wd.dims[0];  // padded rows (repack multiple of 256)
         const uint32_t n     = o.dims[0];   // real rows: the tail store is predicated on this
@@ -475,6 +616,52 @@ class mock_launcher : public launcher {
                 po[c * n + row] = acc;
             }
         }
+    }
+
+    int compute_gemv_q8_0(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 4 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q8_0_lanes: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K} (or {K/4} es=4 for _bc)
+        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32}
+        const gaudi_tensor_view & wq = d.tensors[2];  // w_q flat {N*K}
+        const gaudi_tensor_view & wd = d.tensors[3];  // w_d {N, K/32}
+        const gaudi_tensor_view & o  = d.tensors[4];
+
+        if ((x.element_size != 1 && x.element_size != 4) || xd.element_size != 4 || wq.element_size != 1 ||
+            wd.element_size != 2 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q8_0_lanes: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        gemv_q8_0_half(x, xd, wq, wd, o);
+        return 0;
+    }
+
+    // h354: the D4 / V+K fused Q8_0 gate/up pair (ggml_gemv_q8_0_lanes_gu).
+    // One launch, two independent GEMVs (up, gate) over the same activation
+    // and the same repacked-plane arithmetic as the single body above.
+    int compute_gemv_pair_q8_0(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 6 || d.n_outputs != 2) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q8_0_lanes_gu: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x   = d.tensors[0];
+        const gaudi_tensor_view & xd  = d.tensors[1];
+        const gaudi_tensor_view & wqu = d.tensors[2];
+        const gaudi_tensor_view & wdu = d.tensors[3];
+        const gaudi_tensor_view & wqg = d.tensors[4];
+        const gaudi_tensor_view & wdg = d.tensors[5];
+        const gaudi_tensor_view & ou  = d.tensors[6];
+        const gaudi_tensor_view & og  = d.tensors[7];
+        if (x.element_size != 1 || xd.element_size != 4 || wqu.element_size != 1 || wdu.element_size != 2 ||
+            wqg.element_size != 1 || wdg.element_size != 2 || ou.element_size != 4 || og.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q8_0_lanes_gu: wrong operand widths%c", 10);
+            return -1;
+        }
+        gemv_q8_0_half(x, xd, wqu, wdu, ou);
+        gemv_q8_0_half(x, xd, wqg, wdg, og);
         return 0;
     }
 
@@ -563,23 +750,9 @@ class mock_launcher : public launcher {
     // (row, 2 weights); ggml's block order puts element j in the low nibble
     // and element j+16 in the high nibble, so the two weights a byte carries
     // are NOT adjacent. The `-8` bias is the Q4_0 offset.
-    int compute_gemv_q4_0(const gaudi_launch_desc & d) {
-        if (d.n_inputs != 4 || d.n_outputs != 1) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_lanes: bad descriptor geometry%c", 10);
-            return -1;
-        }
-        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K}
-        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32}
-        const gaudi_tensor_view & wq = d.tensors[2];  // w_q flat {(K/2)*N_pad}
-        const gaudi_tensor_view & wd = d.tensors[3];  // w_d {N_pad, K/32}
-        const gaudi_tensor_view & o  = d.tensors[4];
-
-        if (x.element_size != 1 || xd.element_size != 4 || wq.element_size != 1 || wd.element_size != 2 ||
-            o.element_size != 4) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_lanes: wrong operand widths%c", 10);
-            return -1;
-        }
-
+    void gemv_q4_0_half(const gaudi_tensor_view & x, const gaudi_tensor_view & xd,
+                        const gaudi_tensor_view & wq, const gaudi_tensor_view & wd,
+                        const gaudi_tensor_view & o) {
         const uint32_t k     = x.dims[0];
         const uint32_t nb    = k / 32;
         const uint32_t n_pad = wd.dims[0];
@@ -604,6 +777,120 @@ class mock_launcher : public launcher {
                         const uint8_t byte = qw[(size_t) (b * 16 + j) * n_pad + pos];
                         isum += ((int32_t) (byte & 0x0F) - 8) * (int32_t) qx[c * k + b * 32 + j];
                         isum += ((int32_t) (byte >> 4) - 8) * (int32_t) qx[c * k + b * 32 + j + 16];
+                    }
+                    acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * dx[c * nb + b];
+                }
+                po[c * n + row] = acc;
+            }
+        }
+    }
+
+    int compute_gemv_q4_0(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 4 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_lanes: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K}
+        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32}
+        const gaudi_tensor_view & wq = d.tensors[2];  // w_q flat {(K/2)*N_pad}
+        const gaudi_tensor_view & wd = d.tensors[3];  // w_d {N_pad, K/32}
+        const gaudi_tensor_view & o  = d.tensors[4];
+
+        if (x.element_size != 1 || xd.element_size != 4 || wq.element_size != 1 || wd.element_size != 2 ||
+            o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_lanes: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        gemv_q4_0_half(x, xd, wq, wd, o);
+        return 0;
+    }
+
+    // h354: the D4 Q4_0 gate/up pair (ggml_gemv_q4_0_lanes_gu). Same two-GEMV
+    // shape as the Q8_0 pair, over the natural Q4_0 pack.
+    int compute_gemv_pair_q4_0(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 6 || d.n_outputs != 2) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_lanes_gu: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x   = d.tensors[0];
+        const gaudi_tensor_view & xd  = d.tensors[1];
+        const gaudi_tensor_view & wqu = d.tensors[2];
+        const gaudi_tensor_view & wdu = d.tensors[3];
+        const gaudi_tensor_view & wqg = d.tensors[4];
+        const gaudi_tensor_view & wdg = d.tensors[5];
+        const gaudi_tensor_view & ou  = d.tensors[6];
+        const gaudi_tensor_view & og  = d.tensors[7];
+        if (x.element_size != 1 || xd.element_size != 4 || wqu.element_size != 1 || wdu.element_size != 2 ||
+            wqg.element_size != 1 || wdg.element_size != 2 || ou.element_size != 4 || og.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_lanes_gu: wrong operand widths%c", 10);
+            return -1;
+        }
+        gemv_q4_0_half(x, xd, wqu, wdu, ou);
+        gemv_q4_0_half(x, xd, wqg, wdg, og);
+        return 0;
+    }
+
+    // h354: the shipped Q4_0 decode body on 512-row items
+    // (ggml_gemv_q4_0_blk128shuf). The weight plane is 4 CONSECUTIVE k per
+    // chunk at item*(nb*8192) + b*8192 + bi*2048 + cc*256 + 2r; the activation
+    // is the pack kernel's 4 x 256-B plane (byte l of vector j = code
+    // 8j + (l&7)); the arithmetic is `_lanes` with the -8 zero point.
+    int compute_gemv_q4_0_blk128(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 4 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_blk128shuf: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & xp = d.tensors[0];  // packed activation plane {nb*1024, n}
+        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {nb, n}
+        const gaudi_tensor_view & wq = d.tensors[2];  // w_q flat {(K/2)*N_pad}, 512-row items
+        const gaudi_tensor_view & wd = d.tensors[3];  // w_d {N_pad, nb}
+        const gaudi_tensor_view & o  = d.tensors[4];
+        if (xp.element_size != 1 || xd.element_size != 4 || wq.element_size != 1 || wd.element_size != 2 ||
+            o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_blk128shuf: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        const uint32_t nb    = xd.dims[0];
+        const uint32_t n_pad = wd.dims[0];
+        const uint32_t n     = o.dims[0];
+        const uint32_t nc    = o.dims[1] == 0 ? 1u : o.dims[1];
+
+        const uint8_t *  pl = (const uint8_t *) xp.device_addr;
+        const float *    dx = (const float *) xd.device_addr;
+        const uint8_t *  qw = (const uint8_t *) wq.device_addr;
+        const uint16_t * dw = (const uint16_t *) wd.device_addr;
+        float *          po = (float *) o.device_addr;
+
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t row = 0; row < n; row++) {
+                const uint32_t item = row / 512;
+                const uint32_t loc  = row % 512;
+                const uint32_t bi   = loc / 128;
+                const uint32_t r    = loc % 128;
+                float          acc  = 0.0f;
+                for (uint32_t b = 0; b < nb; b++) {
+                    int32_t isum = 0;
+                    for (uint32_t cc = 0; cc < 8; cc++) {
+                        const size_t base = (size_t) item * (nb * 8192) + (size_t) b * 8192 +
+                                            (size_t) bi * 2048 + (size_t) cc * 256 + 2 * r;
+                        const uint8_t b0 = qw[base];
+                        const uint8_t b1 = qw[base + 1];
+                        const int     c0 = (b0 & 0x0F) - 8;  // element 4cc
+                        const int     c1 = (b0 >> 4) - 8;    // element 4cc+1
+                        const int     c2 = (b1 & 0x0F) - 8;  // element 4cc+2
+                        const int     c3 = (b1 >> 4) - 8;    // element 4cc+3
+                        const uint32_t e0 = 4 * cc;
+                        // plane byte for element e = vector (e/8), offset (e%8).
+                        // The byte is a signed int8 activation code (x_q), not
+                        // an unsigned count.
+                        const size_t pbase = (size_t) c * nb * 1024 + (size_t) b * 1024;
+                        const int x0 = (int) (int8_t) pl[pbase + (e0 >> 3) * 256 + (e0 & 7)];
+                        const int x1 = (int) (int8_t) pl[pbase + ((e0 + 1) >> 3) * 256 + ((e0 + 1) & 7)];
+                        const int x2 = (int) (int8_t) pl[pbase + ((e0 + 2) >> 3) * 256 + ((e0 + 2) & 7)];
+                        const int x3 = (int) (int8_t) pl[pbase + ((e0 + 3) >> 3) * 256 + ((e0 + 3) & 7)];
+                        isum += c0 * x0 + c1 * x1 + c2 * x2 + c3 * x3;
                     }
                     acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * dx[c * nb + b];
                 }
@@ -676,26 +963,10 @@ class mock_launcher : public launcher {
     // `(int dot * w_d - w_m * block_sum) * activation_scale`. The packed byte
     // carries element 32s+j in its LOW nibble and 32s+j+16 in its HIGH one
     // (the repack re-pairs ggml's (j, j+32) so both belong to one sub-block).
-    int compute_gemv_q4_k(const gaudi_launch_desc & d) {
-        if (d.n_inputs != 6 || d.n_outputs != 1) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_k_lanes: bad descriptor geometry%c", 10);
-            return -1;
-        }
-        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K, n}
-        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32, n}
-        const gaudi_tensor_view & xs = d.tensors[2];  // x_s {K/32, n}
-        const gaudi_tensor_view & wq = d.tensors[3];  // w_q flat {(K/2)*N_pad}
-        const gaudi_tensor_view & wd = d.tensors[4];  // w_d {N_pad, K/32}
-        const gaudi_tensor_view & wm = d.tensors[5];  // w_m {N_pad, K/32}
-        const gaudi_tensor_view & o  = d.tensors[6];
-
-        if (x.element_size != 1 || xd.element_size != 4 || xs.element_size != 4 ||
-            wq.element_size != 1 || wd.element_size != 2 || wm.element_size != 2 ||
-            o.element_size != 4) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_k_lanes: wrong operand widths%c", 10);
-            return -1;
-        }
-
+    void gemv_q4_k_half(const gaudi_tensor_view & x, const gaudi_tensor_view & xd,
+                        const gaudi_tensor_view & xs, const gaudi_tensor_view & wq,
+                        const gaudi_tensor_view & wd, const gaudi_tensor_view & wm,
+                        const gaudi_tensor_view & o) {
         const uint32_t k      = x.dims[0];
         const uint32_t nb     = k / 32;
         const uint32_t n_pad  = wd.dims[0];
@@ -731,21 +1002,17 @@ class mock_launcher : public launcher {
                 po[c * n + row] = acc;
             }
         }
-        return 0;
     }
 
-    // Q5_K (K37) reference over the repacked planes. Q4_K's affine arithmetic
-    // with a one-byte-per-element code plane: dst = (dot * w_d - w_m * sum) *
-    // activation_scale per 32-element sub-block.
-    int compute_gemv_q5_k(const gaudi_launch_desc & d) {
+    int compute_gemv_q4_k(const gaudi_launch_desc & d) {
         if (d.n_inputs != 6 || d.n_outputs != 1) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q5_k_lanes: bad descriptor geometry%c", 10);
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_k_lanes: bad descriptor geometry%c", 10);
             return -1;
         }
         const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K, n}
         const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32, n}
         const gaudi_tensor_view & xs = d.tensors[2];  // x_s {K/32, n}
-        const gaudi_tensor_view & wq = d.tensors[3];  // w_q flat {K*N_pad}
+        const gaudi_tensor_view & wq = d.tensors[3];  // w_q flat {(K/2)*N_pad}
         const gaudi_tensor_view & wd = d.tensors[4];  // w_d {N_pad, K/32}
         const gaudi_tensor_view & wm = d.tensors[5];  // w_m {N_pad, K/32}
         const gaudi_tensor_view & o  = d.tensors[6];
@@ -753,10 +1020,21 @@ class mock_launcher : public launcher {
         if (x.element_size != 1 || xd.element_size != 4 || xs.element_size != 4 ||
             wq.element_size != 1 || wd.element_size != 2 || wm.element_size != 2 ||
             o.element_size != 4) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q5_k_lanes: wrong operand widths%c", 10);
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_k_lanes: wrong operand widths%c", 10);
             return -1;
         }
 
+        gemv_q4_k_half(x, xd, xs, wq, wd, wm, o);
+        return 0;
+    }
+
+    // Q5_K (K37) reference over the repacked planes. Q4_K's affine arithmetic
+    // with a one-byte-per-element code plane: dst = (dot * w_d - w_m * sum) *
+    // activation_scale per 32-element sub-block.
+    void gemv_q5_k_half(const gaudi_tensor_view & x, const gaudi_tensor_view & xd,
+                        const gaudi_tensor_view & xs, const gaudi_tensor_view & wq,
+                        const gaudi_tensor_view & wd, const gaudi_tensor_view & wm,
+                        const gaudi_tensor_view & o) {
         const uint32_t k     = x.dims[0];
         const uint32_t nb    = k / 32;
         const uint32_t n_pad = wd.dims[0];
@@ -790,6 +1068,67 @@ class mock_launcher : public launcher {
                 }
                 po[c * n + row] = acc;
             }
+        }
+    }
+
+    int compute_gemv_q5_k(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 6 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q5_k_lanes: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x  = d.tensors[0];  // x_q {K, n}
+        const gaudi_tensor_view & xd = d.tensors[1];  // x_d {K/32, n}
+        const gaudi_tensor_view & xs = d.tensors[2];  // x_s {K/32, n}
+        const gaudi_tensor_view & wq = d.tensors[3];  // w_q flat {K*N_pad}
+        const gaudi_tensor_view & wd = d.tensors[4];  // w_d {N_pad, K/32}
+        const gaudi_tensor_view & wm = d.tensors[5];  // w_m {N_pad, K/32}
+        const gaudi_tensor_view & o  = d.tensors[6];
+
+        if (x.element_size != 1 || xd.element_size != 4 || xs.element_size != 4 ||
+            wq.element_size != 1 || wd.element_size != 2 || wm.element_size != 2 ||
+            o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q5_k_lanes: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        gemv_q5_k_half(x, xd, xs, wq, wd, wm, o);
+        return 0;
+    }
+
+    // h354: the D4 affine gate/up pair (ggml_gemv_q4_k_lanes_gu /
+    // ggml_gemv_q5_k_lanes_gu), 11 records: activation (q, d, s), up
+    // (q, d, m), gate (q, d, m), out up, out gate. The per-half arithmetic is
+    // the single body above.
+    int compute_gemv_pair_affine(const gaudi_launch_desc & d, bool q5k) {
+        const char * name = q5k ? "ggml_gemv_q5_k_lanes_gu" : "ggml_gemv_q4_k_lanes_gu";
+        if (d.n_inputs != 9 || d.n_outputs != 2) {
+            GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c", name, 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x   = d.tensors[0];
+        const gaudi_tensor_view & xd  = d.tensors[1];
+        const gaudi_tensor_view & xs  = d.tensors[2];
+        const gaudi_tensor_view & wqu = d.tensors[3];
+        const gaudi_tensor_view & wdu = d.tensors[4];
+        const gaudi_tensor_view & wmu = d.tensors[5];
+        const gaudi_tensor_view & wqg = d.tensors[6];
+        const gaudi_tensor_view & wdg = d.tensors[7];
+        const gaudi_tensor_view & wmg = d.tensors[8];
+        const gaudi_tensor_view & ou  = d.tensors[9];
+        const gaudi_tensor_view & og  = d.tensors[10];
+        if (x.element_size != 1 || xd.element_size != 4 || xs.element_size != 4 ||
+            wqu.element_size != 1 || wdu.element_size != 2 || wmu.element_size != 2 ||
+            wqg.element_size != 1 || wdg.element_size != 2 || wmg.element_size != 2 ||
+            ou.element_size != 4 || og.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: %s: wrong operand widths%c", name, 10);
+            return -1;
+        }
+        if (q5k) {
+            gemv_q5_k_half(x, xd, xs, wqu, wdu, wmu, ou);
+            gemv_q5_k_half(x, xd, xs, wqg, wdg, wmg, og);
+        } else {
+            gemv_q4_k_half(x, xd, xs, wqu, wdu, wmu, ou);
+            gemv_q4_k_half(x, xd, xs, wqg, wdg, wmg, og);
         }
         return 0;
     }
@@ -1415,6 +1754,11 @@ class mock_launcher : public launcher {
             return compute_add_f32(d);
         }
 
+        // h354: the strict rank-1 broadcast ADD (ADD_BCAST, default ON).
+        if (strcmp(d.kernel_name, "ggml_add_bcast_f32") == 0) {
+            return compute_add_bcast_f32(d);
+        }
+
         if (strcmp(d.kernel_name, "ggml_scale_f32") == 0) {
             return compute_scale_f32(d);
         }
@@ -1439,6 +1783,24 @@ class mock_launcher : public launcher {
             return compute_gemv_w2(d, /*bf16*/ false);
         }
 
+        // h354: the wide-activation path (WIDE_ACT, default ON for a real
+        // device): the cast and the 16-bit-activation GEMV.
+        if (strcmp(d.kernel_name, "ggml_cast_f32_to_f16") == 0) {
+            return compute_cast_f32_x(d, /*bf16*/ false);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_cast_f32_to_bf16") == 0) {
+            return compute_cast_f32_x(d, /*bf16*/ true);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gemv_f16a") == 0) {
+            return compute_gemv_wide_act(d, /*bf16*/ false);
+        }
+
+        if (strcmp(d.kernel_name, "ggml_gemv_bf16a") == 0) {
+            return compute_gemv_wide_act(d, /*bf16*/ true);
+        }
+
         if (strcmp(d.kernel_name, "ggml_quantize_q8_1") == 0) {
             return compute_quantize_q8_1(d);
         }
@@ -1447,9 +1809,23 @@ class mock_launcher : public launcher {
             return compute_quantize_q8_1s(d);
         }
 
+        // h354: the PACK=1 quantizer (blk128 seam) writes x_q, x_d and the
+        // packed activation plane in one launch.
+        if (strcmp(d.kernel_name, "ggml_quantize_q8_1_pack") == 0) {
+            return compute_quantize_q8_1_pack(d);
+        }
+
         if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes") == 0 ||
-            strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_tok4") == 0) {
+            strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_tok4") == 0 ||
+            // h354: the `_bc` seam reads x_q through a 4-byte i32 view; the
+            // byte arithmetic is identical (compute_gemv_q8_0 recovers K).
+            strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_bc") == 0) {
             return compute_gemv_q8_0(d);
+        }
+
+        // h354: the D4 / V+K fused Q8_0 gate/up pair.
+        if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_gu") == 0) {
+            return compute_gemv_pair_q8_0(d);
         }
 
         // K44: the split-K column tile shares the operand set, partial plane
@@ -1471,13 +1847,28 @@ class mock_launcher : public launcher {
             strcmp(d.kernel_name, "ggml_gemv_q4_0_zp") == 0 ||
             strcmp(d.kernel_name, "ggml_gemv_q4_0_xhoist") == 0 ||
             strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok4") == 0 ||
+            // h354: the column-split prefill tile is the same arithmetic.
+            strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_zw4_csplit") == 0 ||
             strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_zw4") == 0) {
             return compute_gemv_q4_0(d);
         }
 
+        // h354: the shipped 512-row-item blk128 decode body.
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf") == 0) {
+            return compute_gemv_q4_0_blk128(d);
+        }
+
+        // h354: the D4 Q4_0 gate/up pair.
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_gu") == 0) {
+            return compute_gemv_pair_q4_0(d);
+        }
+
         // Prefix match so the A/B body (ggml_gemv_q6_k_lanes_pre_k21) and
         // the token tile (ggml_gemv_q6_k_lanes_tok4) still compute in --stub.
-        if (strncmp(d.kernel_name, "ggml_gemv_q6_k_lanes", 20) == 0) {
+        if (strncmp(d.kernel_name, "ggml_gemv_q6_k_lanes", 20) == 0 ||
+            // h354: the >=4-column prefill tile is a different literal; the
+            // `q6_k_lanes` prefix does not match it.
+            strcmp(d.kernel_name, "ggml_gemv_q6_k_tok4_uj2") == 0) {
             return compute_gemv_q6_k(d);
         }
 
@@ -1487,6 +1878,11 @@ class mock_launcher : public launcher {
             // K36: the token tile shares the operand set and arithmetic; the
             // tiling is internal to the kernel's loop nest
             return compute_gemv_q4_k(d);
+        }
+
+        // h354: the D4 affine Q4_K gate/up pair (11 records).
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_k_lanes_gu") == 0) {
+            return compute_gemv_pair_affine(d, /*q5k*/ false);
         }
 
         if (strcmp(d.kernel_name, "ggml_gemv_mxfp4_lanes") == 0 ||
@@ -1499,6 +1895,11 @@ class mock_launcher : public launcher {
             strcmp(d.kernel_name, "ggml_gemv_q5_k_lanes_tok4") == 0 ||
             strncmp(d.kernel_name, "ggml_gemv_q5_k_tok", 18) == 0) {
             return compute_gemv_q5_k(d);
+        }
+
+        // h354: the D4 affine Q5_K gate/up pair (11 records).
+        if (strcmp(d.kernel_name, "ggml_gemv_q5_k_lanes_gu") == 0) {
+            return compute_gemv_pair_affine(d, /*q5k*/ true);
         }
 
         // K38: IQ4_XS is MXFP4's arithmetic with the kvalues_iq4nl LUT

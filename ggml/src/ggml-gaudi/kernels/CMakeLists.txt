@@ -2317,7 +2317,16 @@ if (TPC_OBJDUMP)
                   # at h347 (GGML_GAUDI_CPY_PACKED). The h341/h344 exact form
                   # measures 0 VLM; the allowance is 0 and the gate fires on
                   # the first spill.
-                  "copy_packed_f32_sqz0probe:0")
+                  "copy_packed_f32_sqz0probe:0"
+                  # h354: the seventeen shipped defaults h353's audit found with
+                  # no VLM gate at all. Each measured 0 st_l_v + 0 ld_l_v in its
+                  # build_rev 2f770f19b .tpcasm (read from the artifact, not
+                  # estimated); allowance 0 fires on the first spill.
+                  "add_f32:0" "add_bcast_f32:0" "mul_f32:0" "swiglu_f32:0"
+                  "rms_norm_f32:0" "scale_f32:0" "rope_f32:0" "get_rows_f32:0"
+                  "copy_f32:0" "set_rows_f16:0" "set_rows_f32:0"
+                  "quantize_q8_1:0" "quantize_q8_1s:0" "quantize_q8_1_pack:0"
+                  "gemv_q4_0_blk128shuf:0" "gemv_f16:0" "gemv_bf16:0")
         string(REPLACE ":" ";" vlm_pair "${entry}")
         list(GET vlm_pair 0 vlm_kernel)
         list(GET vlm_pair 1 vlm_allow)
@@ -2335,7 +2344,11 @@ if (TPC_OBJDUMP)
         # add_dependencies takes a TARGET, not a custom-command output, so the
         # gate file gets a wrapper target and the ELF target depends on that.
         add_custom_target(${vlm_kernel}_vlm_check DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${vlm_kernel}_gaudi2.vlm-ok)
-        add_dependencies(${vlm_kernel}-elf ${vlm_kernel}_vlm_check)
+        # h354: quantize_q8_1_pack-elf is declared later in this file (the PACK
+        # foreach), so its dependency is wired there, after the target exists.
+        if (TARGET ${vlm_kernel}-elf)
+            add_dependencies(${vlm_kernel}-elf ${vlm_kernel}_vlm_check)
+        endif()
     endforeach()
 endif()
 
@@ -2718,3 +2731,7 @@ foreach(pack 0 1)
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${pack_name}_gaudi2.o
                 ${CMAKE_CURRENT_BINARY_DIR}/${pack_name}_gaudi2.tpcasm)
 endforeach()
+
+# h354: quantize_q8_1_pack's vlm_pair entry lives in the block above; its ELF
+# target is only declared here, so the gate dependency is wired now.
+add_dependencies(quantize_q8_1_pack-elf quantize_q8_1_pack_vlm_check)
