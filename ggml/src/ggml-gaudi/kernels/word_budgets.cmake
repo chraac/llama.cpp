@@ -70,8 +70,12 @@ set(WORD_BUDGETS
     # (-Wall -march=gaudi2 -O2 -mllvm -spill-count), not copied from prose.
     "copy_packed_f32            15"
 
-    # h325: the reset_sqz_cntr(0,0)+counter-0 probe. One innermost loop
-    # .LBB0_4 = 15 cw (the same hot loop as the control; the two HW-reg movs
-    # raise the slot bound 6->7 but not the word count).
-    "copy_packed_f32_sqz0probe   15"
+    # h325 probe, re-derived at h347 from the h341/h344 exact form (the row was
+    # still h325's 15 cw and the word gate had never run against the shipped
+    # body). The body is now: reset_sqz_cntr once in the i2 preheader +
+    # the constant partition base {start[0]*48, i1, i2}, counter 0.
+    # Built artifact (container tpc-clang 2.7.33, build at dev c67ee12cb):
+    # 89 words, innermost loop .LBB0_4 (line 72) = 16 cw / 12 ops / 8 empty,
+    # slot bound 5; 2 VRF / 0 spills / 0 VLM (spill_budgets.cmake row agrees).
+    "copy_packed_f32_sqz0probe   16"
 )
