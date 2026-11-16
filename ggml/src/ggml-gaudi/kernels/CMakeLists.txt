@@ -2312,7 +2312,12 @@ if (TPC_OBJDUMP)
                   "gemv_q4_0_lanes_gu:0" "gemv_q8_0_lanes_gu:0"
                   "gemv_f32:0" "gemv_bf16a:0" "gemv_f16a:0"
                   "gemm_f16_wide_tok:0"
-                  "cast_f32_to_bf16:0" "cast_f32_to_f16:0" "reduce_splitk:0")
+                  "cast_f32_to_bf16:0" "cast_f32_to_f16:0" "reduce_splitk:0"
+                  # h350: the SQZ packed conv copy became the shipped default
+                  # at h347 (GGML_GAUDI_CPY_PACKED). The h341/h344 exact form
+                  # measures 0 VLM; the allowance is 0 and the gate fires on
+                  # the first spill.
+                  "copy_packed_f32_sqz0probe:0")
         string(REPLACE ":" ";" vlm_pair "${entry}")
         list(GET vlm_pair 0 vlm_kernel)
         list(GET vlm_pair 1 vlm_allow)

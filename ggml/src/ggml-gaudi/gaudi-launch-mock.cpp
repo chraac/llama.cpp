@@ -1546,7 +1546,11 @@ class mock_launcher : public launcher {
             return compute_copy_f32(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_copy_packed_f32") == 0) {
+        // h350: the SQZ packed conv copy is the shipped default (h347); both
+        // names share one descriptor geometry and one logical copy, so one
+        // handler serves both. The old name stays reachable as an A/B control.
+        if (strcmp(d.kernel_name, "ggml_copy_packed_f32") == 0 ||
+            strcmp(d.kernel_name, "ggml_copy_packed_f32_sqz0probe") == 0) {
             return compute_copy_packed_f32(d);
         }
 
