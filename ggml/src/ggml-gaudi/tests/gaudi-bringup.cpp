@@ -6274,6 +6274,12 @@ int rung_copy_ab() {
     gaudi_launch_desc pk = {};
     // h325: the packed arm's ELF can be swapped by name (the loader strips the
     // ggml_ prefix and opens <base>_gaudi2.o from GGML_GAUDI_KERNEL_PATH).
+    // h440 exemption: this read is deliberately NOT validated to a default.
+    // The shipped dispatch (gaudi-ops.cpp desc_copy_packed) refuses an unknown
+    // name and falls back to the shipped body because a wrong body there is a
+    // silent wrong answer. Here the rung exists to measure a named ELF, so an
+    // unknown name must surface as the loader's "kernel ELF not found" error
+    // instead of being replaced by a different body mid-A/B.
     const char * pk_kernel = getenv("GGML_GAUDI_CPY_PACKED_KERNEL");
     pk.kernel_name    = (pk_kernel != nullptr && pk_kernel[0] != '\0')
                             ? pk_kernel : "ggml_copy_packed_f32";

@@ -27,6 +27,7 @@
 
 #include "gaudi-ops.h"
 
+#include "gaudi-d4-kernel-name.h"
 #include "gaudi-host-map.h"
 #include "gaudi-q8-kernel-name.h"
 #include "gaudi-repack.h"
@@ -650,10 +651,19 @@ bool d4_q5k_on() {
 // for the local-memory spill that makes the pair wrong on a layer set which
 // moves with the allocation layout. Read once: this is on the per-dispatch
 // path, and an env read here measured ~1 % of prefill.
+// h440: the name is validated against the pair plane before it is launched.
+// The fused descriptor is 6-in/2-out over the NATURAL plane (slot 6 = up,
+// slot 7 = gate); a single-slot body named here would write only "up" and
+// leave "gate" stale. Legal set: the `gu` family (gaudi-d4-kernel-name.h).
 const char * d4_q4_kernel_name() {
     static const char * name = [] {
-        const char * v = getenv("GGML_GAUDI_D4_Q4_KERNEL");
-        return v != nullptr && v[0] != 0 ? v : "ggml_gemv_q4_0_lanes_gu";
+        const ggml::gaudi::seam_kernel_choice c =
+            ggml::gaudi::d4_pair_kernel_name(true, getenv("GGML_GAUDI_D4_Q4_KERNEL"));
+        if (c.refused) {
+            GGML_LOG_WARN("ggml-gaudi: d4: GGML_GAUDI_D4_Q4_KERNEL names a single-slot body; "
+                          "the fused gate+up pair needs a `_gu` body, refusing the seam\n");
+        }
+        return c.name;
     }();
     return name;
 }
@@ -662,10 +672,17 @@ const char * d4_q4_kernel_name() {
 // rebuilds the activation coordinate every j step; the hoist variant
 // (gemv_q8_0_lanes_gu_hoist) walks it, 38 -> 30 cycle-words on the same binder.
 // Read once, for the same reason as the q4 knob above.
+// h440: same validation for the q8 pair and the V+K pair (both use this name
+// and both build the 6-in/2-out descriptor).
 const char * d4_q8_kernel_name() {
     static const char * name = [] {
-        const char * v = getenv("GGML_GAUDI_D4_Q8_KERNEL");
-        return v != nullptr && v[0] != 0 ? v : "ggml_gemv_q8_0_lanes_gu";
+        const ggml::gaudi::seam_kernel_choice c =
+            ggml::gaudi::d4_pair_kernel_name(false, getenv("GGML_GAUDI_D4_Q8_KERNEL"));
+        if (c.refused) {
+            GGML_LOG_WARN("ggml-gaudi: d4: GGML_GAUDI_D4_Q8_KERNEL names a single-slot body; "
+                          "the fused gate+up / v+k pair needs a `_gu` body, refusing the seam\n");
+        }
+        return c.name;
     }();
     return name;
 }
@@ -1711,9 +1728,22 @@ bool desc_copy_packed(ggml::gaudi::launcher & l, const ggml_tensor * a, const gg
     // (h325 proved it writes nothing) stays reachable by name as the A/B
     // control: GGML_GAUDI_CPY_PACKED_KERNEL=ggml_copy_packed_f32. Magic static:
     // one getenv for the process; this sits on the per-dispatch path.
-    static const char * const cpy_packed_env = getenv("GGML_GAUDI_CPY_PACKED_KERNEL");
-    d.kernel_name    = (cpy_packed_env != nullptr && cpy_packed_env[0] != '\0')
-                           ? cpy_packed_env : "ggml_copy_packed_f32_sqz0probe";
+    // h440: the name is validated against the flat-view plane. Only the two
+    // copy_packed bodies implement the 1-in/1-out {4C-1} -> {3C} form; a
+    // generic copy named here would read the view as {k1, c} and store the
+    // wrong extent, so it is refused to the shipped body.
+    static const ggml::gaudi::seam_kernel_choice cpy_packed =
+        ggml::gaudi::copy_packed_kernel_name(getenv("GGML_GAUDI_CPY_PACKED_KERNEL"));
+    if (cpy_packed.refused) {
+        static const bool logged = [] {
+            GGML_LOG_WARN("ggml-gaudi: cpy: GGML_GAUDI_CPY_PACKED_KERNEL names a body that is not "
+                          "the packed conv-state copy; refusing the seam (needs copy_packed_f32"
+                          " or copy_packed_f32_sqz0probe)\n");
+            return true;
+        }();
+        (void) logged;
+    }
+    d.kernel_name    = cpy_packed.name;
     d.index_space[0] = items;   // 640 at C = 10240
     d.index_space[1] = 1;
     d.index_space[2] = s;
