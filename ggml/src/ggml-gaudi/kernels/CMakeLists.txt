@@ -1378,10 +1378,10 @@ endforeach()
 # (gaudi-bringup spmu_probe) builds the matching plane keyed on this prefix.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128shuf_gaudi2.o
     COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
-            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_blk128shufprobe_gaudi2.c
+            -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_blk128shuf_gaudi2.c
             -o ./gemv_q4_0_blk128shuf_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_blk128shufprobe_gaudi2.c
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_blk128shuf_gaudi2.c
             ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
     VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128shuf_gaudi2.tpcasm

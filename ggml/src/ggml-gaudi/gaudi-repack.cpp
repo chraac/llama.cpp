@@ -115,7 +115,7 @@ void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
 }
 
 // Q4_0 blk128 (h223): the plane for the 128-row-block / 512-row-item body
-// (gemv_q4_0_blk128shufprobe). Same byte volume as q4_0_repack_host, a
+// (gemv_q4_0_blk128shuf). Same byte volume as q4_0_repack_host, a
 // different permutation. The k layout changes to 4 CONSECUTIVE k per chunk
 // (h222 §"Plan corrections" 1), so the two nibbles of a byte are adjacent k,
 // not k / k+16 — that is what lets one packed activation vector feed four

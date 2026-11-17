@@ -1,4 +1,4 @@
-// gemv_q4_0_blk128shufprobe_gaudi2.c — h223: the q4_0 decode body on 512-row
+// gemv_q4_0_blk128shuf_gaudi2.c — h223: the q4_0 decode body on 512-row
 // items (RB=4 row blocks of 128 rows), 4 CONSECUTIVE k per chunk, the packed
 // 8-k-per-256-B activation plane expanded by v_i8_shuffle_b, and the Q4_0 zero
 // point folded into the acc16 MAC (-8).
