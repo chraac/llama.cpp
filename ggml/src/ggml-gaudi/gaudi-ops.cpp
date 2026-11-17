@@ -1897,6 +1897,14 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
         gdn_dst->ne[3] != 1) {
         return false;  // the kernel's shape contract (single sequence)
     }
+    // h400: the fused body is bit-exact at nt == 1 (720/720 nodes on the 27B)
+    // but not at nt > 1 (69 of 240 multi-token nodes differ from the unfused
+    // chain; state max |d| 0.514 at nt=2). The removed SCALE launches the
+    // block targets are the decode tower's, so the block is decode-only until
+    // the multi-token body matches.
+    if (nt != 1) {
+        return false;
+    }
     const int fd = l.device_fd();
     if (fd < 0 || (!l.real_device() && gdn_block_check() == 0)) {
         return false;  // the mock has no block body
