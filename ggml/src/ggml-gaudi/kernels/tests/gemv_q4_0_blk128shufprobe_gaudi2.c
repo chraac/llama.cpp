@@ -51,7 +51,22 @@
 // (holding all 8 through the four MACs was the peak). Net 39 VRF, 0 VLM, loop
 // unchanged at 51 cw.
 //
-// Selected by name (GGML_SPMU_Q4X_KERNEL); nothing ships.
+// SHIPPED DEFAULT since h307 (dev d2b5ca7d7): this is the Q4_0 decode body
+// (`ggml_gemv_q4_0_blk128shuf`) for every `n_tok == 1` MUL_MAT on a real
+// device. `q4_blk128_eligible()` (gaudi-ops.cpp) decides, and any value of
+// GGML_GAUDI_Q4_KERNEL — including empty — opts out to the natural-plane
+// `gemv_q4_0_zp` body. The stub/mock path never takes it (real_device only),
+// which is why CI still exercises the natural body.
+//
+// Card, one binary, h307: 27B tg8 8.56 -> 9.28 (+8.41 %), 1B tg16 109.32 ->
+// 111.02 (+1.56 %), both CLIs +2.7 / +2.8 %, MUL_MAT 532/532, text
+// byte-identical. The "probe"/"nothing ships" lines this file used to carry
+// were true when h223 wrote it and stopped being true at h307.
+//
+// Profile (law 5, gaudi-runtime-profiling.md): 51 cw per 8192 weights against
+// the old body's 96 — 32 scalar ld_g broadcasts and their addressing become 2
+// packed-plane loads + 8 shuffles — and the 4 row-block accumulators take the
+// MAC chain from 16 deep to 4. Neither half pays alone.
 
 #include "sync_gaudi2.h"
 
