@@ -87,6 +87,12 @@ set(SPILL_BUDGETS
     # allocator pressure; recorded so the counted gate accepts the measured body
     # instead of failing on the setup spill.
     "gated_delta_net_f32_uj8    41     0  200"
+    # h401: the registered 4-row fused GDN body (h392 form). Measured on the
+    # built artifact at the shipping -O2 flags: 33 VRF / 0 B VLM / 0 B SLM
+    # (the shipped 4-row body is 32; the fusion's one extra live vector is the
+    # hoisted inv_n). Recorded at the measured figure so the h93 selftest still
+    # rejects at budget-1 (a 40 row would not bite at 33 VRF).
+    "gated_delta_net_f32_fused  33     0    0"
     "gemv_q8_0_lanes_gu          20     0   28"
     # h161: the pair body's activation-index walker (keep the 4-step j loop,
     # hoist xi_lo/xi_hi). 0 VLM is the item's hard gate and holds; the 4 B SLM

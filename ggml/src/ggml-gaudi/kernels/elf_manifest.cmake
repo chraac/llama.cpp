@@ -87,6 +87,10 @@ set(ELF_MANIFEST_ROWS
     "gated_delta_net_f32_abl2_state|1|0|-||-1||||1"
     "gated_delta_net_f32_cephes|1|0|-||-1||||1"
     "gated_delta_net_f32_daddr|1|0|-||-1||||1"
+    # h401: the registered 4-row fused GDN body (h392 form). Card-only probe
+    # ELF selected by GGML_GAUDI_GDN_KERNEL=ggml_gated_delta_net_f32_fused
+    # through the block's descriptor; no glue blob / sim test by design.
+    "gated_delta_net_f32_fused|1|0|-||-1||||1"
     "gated_delta_net_f32_noflush2|1|0|-||-1||||1"
     "gated_delta_net_f32_pipe|1|0|-||-1||||1"
     "gated_delta_net_f32_rb1|1|0|-||-1||||1"

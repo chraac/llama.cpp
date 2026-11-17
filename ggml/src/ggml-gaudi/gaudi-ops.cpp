@@ -1399,6 +1399,21 @@ int gdn_block_check() {
     return mode;
 }
 
+// h401: the registered 4-row fused GDN body (the h392 form) is selected by
+// GGML_GAUDI_GDN_KERNEL through the BLOCK's descriptor -- the fused body and
+// gdn_block_f32 share the operand order (q,k,v,beta,gate,s_in,invn,attn,s_out)
+// and the same liveness contract (GGML_GAUDI_GDN_BLOCK attaches src[6]/[7]).
+// The name alone is not enough: nothing else may dispatch a body with this
+// operand order, so the ordinary GDN launch keeps the shipped body even when
+// the name is set, and the block must be on for the fusion to fire.
+bool gdn_fused_body() {
+    static const bool fused = [] {
+        const char * v = getenv("GGML_GAUDI_GDN_KERNEL");
+        return v != nullptr && strcmp(v, "ggml_gated_delta_net_f32_fused") == 0;
+    }();
+    return fused;
+}
+
 struct gdn_blk_state {
     bool armed = false;
     // resolved raw operands. q_pre/k_pre are the RMS-normed tensors (the L2
@@ -1831,8 +1846,12 @@ ggml::gaudi::gaudi_launch_desc gdn_blk_desc(ggml::gaudi::launcher & l, uint64_t 
                                             uint32_t nt, ggml::gaudi::gaudi_dispatch_state & state) {
     const int fd = l.device_fd();
     ggml::gaudi::gaudi_launch_desc d = {};
-    d.kernel_name    = "ggml_gdn_block_f32";
-    d.index_space[0] = hv * 8;  // GDN_ROW_BLOCKS
+    // h401: the fused body is a drop-in on this descriptor. Its row loop is
+    // the shipped 4-row x2-reduce form at GDN_ROW_BLOCKS 2, so its item grid
+    // is hv*2; the block body keeps its 8 row blocks.
+    const bool fused = gdn_fused_body();
+    d.kernel_name    = fused ? "ggml_gated_delta_net_f32_fused" : "ggml_gdn_block_f32";
+    d.index_space[0] = hv * (fused ? 2u : 8u);  // GDN_ROW_BLOCKS
     d.tensors[0]     = gdn_blk_strided(gdn_blk.q_pre, sv, (uint32_t) gdn_blk.q_pre->ne[1], nt, fd);
     d.tensors[1]     = gdn_blk_strided(gdn_blk.k_pre, sv, (uint32_t) gdn_blk.k_pre->ne[1], nt, fd);
     d.tensors[2]     = gdn_blk_strided(gdn_blk.v, sv, hv, nt, fd);
@@ -1897,11 +1916,20 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
         gdn_dst->ne[3] != 1) {
         return false;  // the kernel's shape contract (single sequence)
     }
-    // h400: the fused body is bit-exact at nt == 1 (720/720 nodes on the 27B)
-    // but not at nt > 1 (69 of 240 multi-token nodes differ from the unfused
-    // chain; state max |d| 0.514 at nt=2). The removed SCALE launches the
-    // block targets are the decode tower's, so the block is decode-only until
-    // the multi-token body matches.
+    // h400: the block body (8 row blocks, 2-row loop) is bit-exact at nt == 1
+    // (720/720 nodes on the 27B) but not at nt > 1 (69 of 240 multi-token nodes
+    // differ from the unfused chain; state max |d| 0.514 at nt=2). The removed
+    // SCALE launches the block targets are the decode tower's, so the block is
+    // decode-only until the multi-token body matches.
+    //
+    // h401: the 4-row fused body was tested at nt>1 with this gate lifted
+    // (GGML_GAUDI_GDN_BLOCK_CHECK): exact at nt=1 (720/720), 7 (48/48) and 42
+    // (48/48) but NOT at nt=2 (34/96 nodes) or nt=4 (2/48) -- the failing rows
+    // are token-1-only and the bad row/head masks vary run to run and differ
+    // from h400's block run on the same nodes, i.e. the known small-nt TPC
+    // data-cache signature, not a deterministic arithmetic difference. The
+    // in-run check is the gate, so the fused body keeps the same nt == 1 gate
+    // as the block: it is a DECODE body.
     if (nt != 1) {
         return false;
     }
@@ -2688,7 +2716,12 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 // static: one getenv for the process; this sits on the
                 // per-dispatch path.
                 static const char * const gdn_env = getenv("GGML_GAUDI_GDN_KERNEL");
-                d.kernel_name = (gdn_env != nullptr && gdn_env[0] != '\0')
+                // h401: the fused body's name selects the BLOCK's descriptor
+                // (its operand order is q,k,v,beta,gate,s_in,invn,...), not
+                // this launch's (q,k,v,g,beta,s_in,attn,s_out). Keep the
+                // shipped body here so a refused block replays correctly.
+                d.kernel_name = (gdn_env != nullptr && gdn_env[0] != '\0' &&
+                                 !gdn_fused_body())
                                     ? gdn_env : "ggml_gated_delta_net_f32";
                 // one item per (head, row block): the item-count curve is the
                 // measured lever on this part (K27). Keep in sync with
@@ -2726,7 +2759,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         // h190: the cross-token q/k load-pipeline body (2 blocks).
                         strcmp(gdn_env, "ggml_gated_delta_net_f32_pipe") == 0 ||
                         // h202: the cephes-exp prologue body (2 blocks, opt-in).
-                        strcmp(gdn_env, "ggml_gated_delta_net_f32_cephes") == 0) {
+                        strcmp(gdn_env, "ggml_gated_delta_net_f32_cephes") == 0 ||
+                        // h401: the fused body's grid is the shipped 2-block
+                        // one (it is dispatched through gdn_blk_desc, but its
+                        // row count must still resolve if named here).
+                        strcmp(gdn_env, "ggml_gated_delta_net_f32_fused") == 0) {
                         return 2;
                     }
                     // h173: the block-count curve below 4. rb1/x2q_rb1 are the
