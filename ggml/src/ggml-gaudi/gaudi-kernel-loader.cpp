@@ -28,6 +28,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace ggml::gaudi {
@@ -100,6 +102,8 @@ bool kernel_loader::upload(const std::string & name) {
 }
 
 const loaded_kernel * kernel_loader::get(const char * kernel_name) {
+    // h455: the cache may be shared by several launchers on one fd.
+    std::lock_guard<std::mutex> lock(mu_);
     const auto it = cache_.find(kernel_name);
     if (it != cache_.end()) {
         return &it->second;
@@ -198,6 +202,8 @@ std::uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir
 }
 
 const uint64_t * kernel_loader::func_luts() {
+    // h455: one staged arena per fd, shared by every launcher on it.
+    std::lock_guard<std::mutex> lock(mu_);
     if (lut_tried_) {
         return lut_vas_[0] != 0 ? lut_vas_ : nullptr;
     }
@@ -211,6 +217,21 @@ const uint64_t * kernel_loader::func_luts() {
         return nullptr;
     }
     return lut_vas_;
+}
+
+kernel_loader & gaudi_kernel_loader_for(hlthunk_session & session) {
+    // magic static: thread-safe first use; like gaudi_session_for_fd, entries
+    // are never erased (the fds are process-lifetime and the device pages are
+    // intentionally leaked with them — see upload()).
+    static std::map<int, std::unique_ptr<kernel_loader>> loaders;
+    static std::mutex                                   mu;
+
+    std::lock_guard<std::mutex> lock(mu);
+    auto &                      entry = loaders[session.fd()];
+    if (entry == nullptr) {
+        entry = std::make_unique<kernel_loader>(session);
+    }
+    return *entry;
 }
 
 } // namespace ggml::gaudi

@@ -32,6 +32,7 @@
 #include "gaudi-tpc-elf.h"
 
 #include <map>
+#include <mutex>
 #include <string>
 
 namespace ggml::gaudi {
@@ -78,6 +79,27 @@ class kernel_loader {
     size_t                             uploads_ = 0;
     uint64_t                           lut_vas_[4] = {0, 0, 0, 0};
     bool                               lut_tried_  = false;
+    // h455 item 1: one loader may now serve every launcher on the fd, so the
+    // lazy upload and LUT staging are serialized. Steady state is one unlocked
+    // map hit per launch under the launcher's own single-thread contract; the
+    // lock only matters when two contexts share the cache.
+    std::mutex mu_;
 };
+
+// h455 item 1: the process-wide, per-fd kernel-ELF + LUT-arena cache. Every
+// launcher on one device fd shares it, so the 13 ELF uploads and the 266 KiB
+// LUT arena cost 14 x 768 MiB pool pages ONCE per process instead of once per
+// launcher — five launchers plus the model and the repack arena exhausted the
+// 126-page pool and the KMD refused the fifth launcher's kernels.
+//
+// Why the shared VA is legal: the uploads are read-only after upload(); the fd
+// is process-lifetime and single per device (ggml-gaudi.cpp opens it once in
+// the device object; gaudi-hlthunk-session.cpp caches one session per fd), so a
+// hlthunk_device_memory_map VA on it is addressable by every CB any launcher
+// submits through that same fd. This changes no kernel's VA contract (each
+// kernel still gets its own allocation and its own base register), no dispatch
+// and no numerics — only which launcher paid for the pages. A standalone
+// launcher that opens its own fd gets its own cache, keyed by that fd.
+kernel_loader & gaudi_kernel_loader_for(hlthunk_session & session);
 
 } // namespace ggml::gaudi

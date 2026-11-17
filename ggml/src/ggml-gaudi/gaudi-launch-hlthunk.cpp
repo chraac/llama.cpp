@@ -107,7 +107,20 @@ class hlthunk_launcher final : public launcher {
             session_ = nullptr;
             return;
         }
-        kernels_ = std::make_unique<kernel_loader>(*session_);
+        // h455 item 1: every launcher on one device fd shares the kernel-ELF +
+        // LUT-arena cache. Each launcher used to upload its own 13 ELFs and
+        // LUT arena — 14 pool pages of 768 MiB — and five launchers plus the
+        // model and the repack arena exhausted the 126-page pool before the
+        // fifth could load its kernels. The uploads are read-only and the fd
+        // is process-lifetime, so the shared VAs are valid for every CB this
+        // launcher submits. GGML_GAUDI_KERNEL_CACHE=0 restores the
+        // per-launcher cache (the same-binary page-count A/B).
+        if (const char * v = getenv("GGML_GAUDI_KERNEL_CACHE"); v != nullptr && strcmp(v, "0") == 0) {
+            own_kernels_ = std::make_unique<kernel_loader>(*session_);
+            kernels_     = own_kernels_.get();
+        } else {
+            kernels_ = &gaudi_kernel_loader_for(*session_);
+        }
         // the launch path is direct-CS by construction (SRAM CBs, device-VA
         // chunks, per-op waits); the group form (S1) is legacy-only, so make
         // legacy the transport when the caller did not pick one explicitly
@@ -4609,7 +4622,8 @@ class hlthunk_launcher final : public launcher {
     int                            fd_      = -1;
     bool                           owns_fd_ = false;
     hlthunk_session *              session_ = nullptr;  // shared with the backend when fd >= 0
-    std::unique_ptr<kernel_loader> kernels_;
+    kernel_loader *                kernels_ = nullptr;  // one per fd, shared by all launchers (h455)
+    std::unique_ptr<kernel_loader> own_kernels_;        // GGML_GAUDI_KERNEL_CACHE=0: per-launcher
     struct scratch_alloc {
         uint64_t handle;
         uint64_t va;
