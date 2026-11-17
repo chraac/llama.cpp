@@ -3327,7 +3327,17 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // be launched with the blk body (OOB). It is a gate
                     // selector, not a kernel-name force.
                     const bool q4kern_blk =
-                        q4kern_on && strcmp(q4kern, "ggml_gemv_q4_0_blk128shuf") == 0;
+                        q4kern_on && (strcmp(q4kern, "ggml_gemv_q4_0_blk128shuf") == 0 ||
+                                      // h388: a blk128-plane body name on the
+                                      // decode seam is a gate selector, not a
+                                      // force. Forcing the prefill probe here
+                                      // would launch it against the NATURAL
+                                      // plane, where it reads n_pad/256 items
+                                      // as 512-row blocks (2x the rows; h364
+                                      // row 7). Refused: the name falls back
+                                      // to the natural q4_0_zp body below.
+                                      strcmp(q4kern, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0 ||
+                                      strcmp(q4kern, "gemv_q4_0_lanes_tok_blk128probe") == 0);
                     const bool q4kern_force = q4kern_on && !q4kern_blk;
                     // Prefill (>= 4 columns) uses the token-tiled Q4_0 kernel:
                     // one weight load/unpack feeds 4 columns, worth 1.30x at n=8

@@ -2326,7 +2326,16 @@ if (TPC_OBJDUMP)
                   "rms_norm_f32:0" "scale_f32:0" "rope_f32:0" "get_rows_f32:0"
                   "copy_f32:0" "set_rows_f16:0" "set_rows_f32:0"
                   "quantize_q8_1:0" "quantize_q8_1s:0" "quantize_q8_1_pack:0"
-                  "gemv_q4_0_blk128shuf:0" "gemv_f16:0" "gemv_bf16:0")
+                  "gemv_q4_0_blk128shuf:0" "gemv_f16:0" "gemv_bf16:0"
+                  # h388/campaign E: the measured allowances, read from the
+                  # build_rev 27c28b6d7 dump (2026-11-17 00:54) as
+                  # st_l_v + ld_l_v: r8 = 16 + 9 = 25, r16 = 2 + 2 = 4, the
+                  # rest 0. gemv_f32_tok4 is deliberately NOT here: it already
+                  # carries its own allowance-0 gate in the h73 block above, so
+                  # a second key would redeclare the same .vlm-ok output.
+                  "gated_delta_net_f32:0" "gemv_f32_tok2:0"
+                  "gemv_f32_r2:0" "gemv_f32_r4:0" "gemv_f32_r8:25" "gemv_f32_r16:4"
+                  "rms_norm_f32_strided:0")
         string(REPLACE ":" ";" vlm_pair "${entry}")
         list(GET vlm_pair 0 vlm_kernel)
         list(GET vlm_pair 1 vlm_allow)

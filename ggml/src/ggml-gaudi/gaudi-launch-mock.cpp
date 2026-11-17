@@ -836,9 +836,15 @@ class mock_launcher : public launcher {
     // chunk at item*(nb*8192) + b*8192 + bi*2048 + cc*256 + 2r; the activation
     // is the pack kernel's 4 x 256-B plane (byte l of vector j = code
     // 8j + (l&7)); the arithmetic is `_lanes` with the -8 zero point.
-    int compute_gemv_q4_0_blk128(const gaudi_launch_desc & d) {
+    // h388: `probe` selects the prefill A/B body
+    // (ggml_gemv_q4_0_lanes_tok_blk128probe). Its weight plane, MAC, fold and
+    // scale are this body's; only the activation fetch differs (a flat k-major
+    // int8 view instead of the packed 4 x 256-B plane).
+    int compute_gemv_q4_0_blk128(const gaudi_launch_desc & d, bool probe = false) {
+        const char * const name =
+            probe ? "ggml_gemv_q4_0_lanes_tok_blk128probe" : "ggml_gemv_q4_0_blk128shuf";
         if (d.n_inputs != 4 || d.n_outputs != 1) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_blk128shuf: bad descriptor geometry%c", 10);
+            GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c", name, 10);
             return -1;
         }
         const gaudi_tensor_view & xp = d.tensors[0];  // packed activation plane {nb*1024, n}
@@ -846,9 +852,11 @@ class mock_launcher : public launcher {
         const gaudi_tensor_view & wq = d.tensors[2];  // w_q flat {(K/2)*N_pad}, 512-row items
         const gaudi_tensor_view & wd = d.tensors[3];  // w_d {N_pad, nb}
         const gaudi_tensor_view & o  = d.tensors[4];
-        if (xp.element_size != 1 || xd.element_size != 4 || wq.element_size != 1 || wd.element_size != 2 ||
-            o.element_size != 4) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_blk128shuf: wrong operand widths%c", 10);
+        // the probe's x_q descriptor is {k/4, n} element size 4 (the `_bc`
+        // 4-byte activation view); the shipped body's is the 1-byte plane.
+        if (xp.element_size != (probe ? 4u : 1u) || xd.element_size != 4 || wq.element_size != 1 ||
+            wd.element_size != 2 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: %s: wrong operand widths%c", name, 10);
             return -1;
         }
 
@@ -856,6 +864,7 @@ class mock_launcher : public launcher {
         const uint32_t n_pad = wd.dims[0];
         const uint32_t n     = o.dims[0];
         const uint32_t nc    = o.dims[1] == 0 ? 1u : o.dims[1];
+        const uint32_t k     = nb * 32;
 
         const uint8_t *  pl = (const uint8_t *) xp.device_addr;
         const float *    dx = (const float *) xd.device_addr;
@@ -882,14 +891,27 @@ class mock_launcher : public launcher {
                         const int     c2 = (b1 & 0x0F) - 8;  // element 4cc+2
                         const int     c3 = (b1 >> 4) - 8;    // element 4cc+3
                         const uint32_t e0 = 4 * cc;
-                        // plane byte for element e = vector (e/8), offset (e%8).
-                        // The byte is a signed int8 activation code (x_q), not
-                        // an unsigned count.
-                        const size_t pbase = (size_t) c * nb * 1024 + (size_t) b * 1024;
-                        const int x0 = (int) (int8_t) pl[pbase + (e0 >> 3) * 256 + (e0 & 7)];
-                        const int x1 = (int) (int8_t) pl[pbase + ((e0 + 1) >> 3) * 256 + ((e0 + 1) & 7)];
-                        const int x2 = (int) (int8_t) pl[pbase + ((e0 + 2) >> 3) * 256 + ((e0 + 2) & 7)];
-                        const int x3 = (int) (int8_t) pl[pbase + ((e0 + 3) >> 3) * 256 + ((e0 + 3) & 7)];
+                        int x0, x1, x2, x3;
+                        if (probe) {
+                            // h388: the probe's x_q is {k/4, n} element size 4 --
+                            // contiguous k-major int8, so element e's byte is
+                            // c*k + b*32 + e (the same four consecutive k the
+                            // blk128 weight plane stores per chunk).
+                            const size_t pbase = (size_t) c * k + (size_t) b * 32;
+                            x0 = (int) (int8_t) pl[pbase + e0 + 0];
+                            x1 = (int) (int8_t) pl[pbase + e0 + 1];
+                            x2 = (int) (int8_t) pl[pbase + e0 + 2];
+                            x3 = (int) (int8_t) pl[pbase + e0 + 3];
+                        } else {
+                            // plane byte for element e = vector (e/8), offset (e%8).
+                            // The byte is a signed int8 activation code (x_q), not
+                            // an unsigned count.
+                            const size_t pbase = (size_t) c * nb * 1024 + (size_t) b * 1024;
+                            x0 = (int) (int8_t) pl[pbase + (e0 >> 3) * 256 + (e0 & 7)];
+                            x1 = (int) (int8_t) pl[pbase + ((e0 + 1) >> 3) * 256 + ((e0 + 1) & 7)];
+                            x2 = (int) (int8_t) pl[pbase + ((e0 + 2) >> 3) * 256 + ((e0 + 2) & 7)];
+                            x3 = (int) (int8_t) pl[pbase + ((e0 + 3) >> 3) * 256 + ((e0 + 3) & 7)];
+                        }
                         isum += c0 * x0 + c1 * x1 + c2 * x2 + c3 * x3;
                     }
                     acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * dx[c * nb + b];
@@ -1854,8 +1876,12 @@ class mock_launcher : public launcher {
         }
 
         // h354: the shipped 512-row-item blk128 decode body.
-        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf") == 0) {
-            return compute_gemv_q4_0_blk128(d);
+        // h388: the prefill probe shares that body's weight plane/MAC/fold/
+        // scale; only the activation fetch differs (see the handler).
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0) {
+            return compute_gemv_q4_0_blk128(
+                d, strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0);
         }
 
         // h354: the D4 Q4_0 gate/up pair.
