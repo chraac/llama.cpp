@@ -811,6 +811,12 @@ struct ggml_backend_gaudi_context {
         return ok ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
+    // h400/h392: the delta-tower fusion reads the pre-SCALE q/k at the GDN.
+    // ggml frees a tensor at its last consumer, so the GDN must own them; this
+    // hook attaches them as src[6]/src[7] and pins them for the allocator.
+    static void gaudi_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph,
+                                     struct ggml_backend_graph_optimize_params * params);
+
     static const ggml_backend_i iface;
 };
 
@@ -830,8 +836,45 @@ const ggml_backend_i ggml_backend_gaudi_context::iface = {
     /* .graph_compute           = */ ggml_backend_gaudi_context::graph_compute,
     /* .event_record            = */ NULL,
     /* .event_wait              = */ NULL,
-    /* .graph_optimize          = */ NULL,
+    /* .graph_optimize          = */ ggml_backend_gaudi_context::gaudi_graph_optimize,
 };
+
+// h400 (h392 §2): the backend-side liveness contract for the GDN fusion. The
+// framework used to attach q_pre/k_pre (reverted, c2f711d46); a backend may do
+// the same inside its own graph-optimize pass, which runs after the scheduler's
+// copies and before the allocator. Only runs when the block is enabled, so
+// every shipped path is byte-identical.
+void ggml_backend_gaudi_context::gaudi_graph_optimize(
+    ggml_backend_t backend, struct ggml_cgraph * cgraph,
+    struct ggml_backend_graph_optimize_params * params) {
+    if (!gaudi_gdn_block_enabled()) {
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        struct ggml_tensor * gdn = cgraph->nodes[i];
+        if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->src[0] == nullptr || gdn->src[1] == nullptr) {
+            continue;
+        }
+        // h37's test: the GDN's q/k are SCALE(RMS_NORM(x)).
+        struct ggml_tensor * q = gdn->src[0];
+        struct ggml_tensor * k = gdn->src[1];
+        if (q->op != GGML_OP_SCALE || k->op != GGML_OP_SCALE ||
+            q->src[0] == nullptr || k->src[0] == nullptr) {
+            continue;
+        }
+        if (gdn->src[6] != nullptr || gdn->src[7] != nullptr) {
+            continue;  // already attached by someone else
+        }
+        if (!ggml_backend_dev_supports_op(dev, q) || !ggml_backend_dev_supports_op(dev, k)) {
+            continue;  // the SCALEs must be ours to read at all
+        }
+        gdn->src[6] = q->src[0];
+        gdn->src[7] = k->src[0];
+        params->add_alloc_dep(params->user_data, gdn->src[6], gdn);
+        params->add_alloc_dep(params->user_data, gdn->src[7], gdn);
+    }
+}
 
 // backend device
 //
