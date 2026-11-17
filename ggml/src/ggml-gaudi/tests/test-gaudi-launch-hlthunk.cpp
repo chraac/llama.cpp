@@ -129,6 +129,12 @@ class HlthunkLauncherTest : public ::testing::Test {
         // pass is the launcher's default since 2026-10-28 and defers the submit
         // to synchronize(), so opt out explicitly here.
         setenv("GGML_GAUDI_BATCH", "0", 1);
+        // h455: the kernel-ELF/LUT cache is now per-fd and process-wide, and
+        // every stub launcher in this file reports the same fd. A shared cache
+        // would let an earlier test's upload satisfy a later test, which is why
+        // the "uploads once" assertions need the per-launcher cache. This is
+        // the same knob the card A/B uses as its control.
+        setenv("GGML_GAUDI_KERNEL_CACHE", "0", 1);
         // ... and they pin the partition *mechanism*, so the S13 chunk diet
         // (which scales the partition count down for elementwise kernels) is
         // off here: the policy is measured on the card, its mechanics are what
