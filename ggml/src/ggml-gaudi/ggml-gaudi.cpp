@@ -591,6 +591,91 @@ static ggml_guid_t ggml_backend_gaudi_guid() {
     return &guid;
 }
 
+#if defined(GGML_GAUDI_PROFILING)
+// h499: the CPU-split island (SCALE + GET_ROWS + CPY) has no op row and no
+// Gaudi pass: the profiler records Gaudi dispatches only, and a scheduler
+// split that ran on the CPU carries nothing. The only host interval around it
+// is the gap between two Gaudi graph_compute calls. Stamp that interval:
+//
+//   graph_compute entry/exit -> the next entry emits a `gap` row whose dur is
+//     entry - previous exit, i.e. the split(s) that ran in between.
+//   get_tensor_async         -> llama.cpp reads the row's logits through the
+//     owning backend once per decode, after the scheduler has run the token's
+//     splits; that read is the only token boundary the backend can observe.
+//     Emit the token's summed internal gaps as a `token` row.
+//
+// A `gap` row is RAW: S20 keeps the previous pass running while the host
+// builds the next split, so part of the interval is device execution no host
+// wait covers. The `pass` rows in the same profile are the bracket -- a
+// consumer subtracts their union per gap (tools/cpu_split_price.py) -- and the
+// `sync` rows measure the drains the scheduler forced between splits. c = 1 on
+// a gap row marks the cross-token gap, excluded from the token sum so the
+// sampler/token boundary is never charged to the island.
+struct split_gap_state {
+    double last_exit     = -1.0;  // profiler us at the previous graph_compute exit
+    double token_t0      = 0.0;   // profiler us at the token's first internal gap
+    double token_sum     = 0.0;   // raw us of this token's internal gaps
+    long   token_gaps    = 0;
+    long   gap_index     = 0;
+    bool   boundary_next = false;  // the next gap crosses a token boundary
+
+    void on_entry() {
+        ggml::gaudi::profiler & p = ggml::gaudi::profiler::get();
+        if (!p.on()) {
+            return;  // profiling build with GGML_GAUDI_PROFILE unset: one branch
+        }
+        const double t = p.now_us();
+        if (last_exit < 0.0) {
+            return;  // first graph: no interval yet
+        }
+        const double gap = t - last_exit;
+        p.emit("gap", "cpu_split", last_exit, gap, gap_index, 0, boundary_next ? 1 : 0);
+        if (boundary_next) {
+            boundary_next = false;  // the token boundary's own gap is not the island
+        } else {
+            if (token_gaps == 0) {
+                token_t0 = last_exit;
+            }
+            token_sum += gap;
+            token_gaps++;
+        }
+        gap_index++;
+    }
+
+    void on_exit() {
+        ggml::gaudi::profiler & p = ggml::gaudi::profiler::get();
+        if (!p.on()) {
+            return;
+        }
+        last_exit = p.now_us();
+    }
+
+    void on_token_boundary() {
+        ggml::gaudi::profiler & p = ggml::gaudi::profiler::get();
+        if (!p.on()) {
+            return;
+        }
+        if (token_gaps > 0) {
+            p.emit("token", "cpu_split", token_t0, token_sum, token_gaps, gap_index, 0);
+        }
+        token_t0      = 0.0;
+        token_sum     = 0.0;
+        token_gaps    = 0;
+        boundary_next = true;
+    }
+};
+
+// RAII exit stamp: graph_compute has several returns, and every one of them
+// must close the interval.
+struct split_gap_guard {
+    split_gap_state & s;
+    explicit split_gap_guard(split_gap_state & st) : s(st) { s.on_entry(); }
+    ~split_gap_guard() { s.on_exit(); }
+    split_gap_guard(const split_gap_guard &)             = delete;
+    split_gap_guard & operator=(const split_gap_guard &) = delete;
+};
+#endif  // GGML_GAUDI_PROFILING
+
 struct ggml_backend_gaudi_context {
     const int32_t                                device;
     const std::unique_ptr<ggml::gaudi::launcher> launcher;
@@ -603,6 +688,10 @@ struct ggml_backend_gaudi_context {
     // process-lifetime). `dispatch.arena` below points at the same object for
     // the descriptor builders.
     ggml::gaudi::gaudi_arena *                   arena;
+#if defined(GGML_GAUDI_PROFILING)
+    // h499: CPU-split inter-call gap bookkeeping (see split_gap_state above).
+    split_gap_state                              split_gap;
+#endif
     ggml_backend                                 backend;  // handed out as a non-const handle, so not const
 
     explicit ggml_backend_gaudi_context(int32_t device) :
@@ -693,6 +782,15 @@ struct ggml_backend_gaudi_context {
                                  void *                     data,
                                  size_t                     offset,
                                  size_t                     size) {
+#if defined(GGML_GAUDI_PROFILING)
+        // h499: llama.cpp reads the row's logits through the owning backend
+        // once per decode, after the scheduler has run the token's splits.
+        // This read is the only per-token boundary the backend can observe;
+        // emit the token's summed internal gaps before the drain below. (If a
+        // load mode skips the read, no `token` row appears -- the consumer
+        // falls back to the S-consecutive-`graph`-row window rule.)
+        from_backend(backend)->split_gap.on_token_boundary();
+#endif
         // the graph drains at the end of graph_compute, but a pipelined launch
         // may still be in flight when a caller reads mid-flight: drain first
         synchronize(backend);
@@ -700,6 +798,11 @@ struct ggml_backend_gaudi_context {
     }
 
     static void synchronize(ggml_backend_t backend) {
+        // h499: the scheduler drains a split's async work here before reusing
+        // its buffers, so a wait forced between two Gaudi splits lands inside
+        // their inter-call gap. Emit it as its own kind so that gap's host
+        // time can be separated from the drain (the bracket).
+        GGML_GAUDI_PROF_SPAN(prof_sync, "sync", "drain", -1, -1, -1);
         ggml_backend_gaudi_context * ctx = from_backend(backend);
         if (ctx->launcher != nullptr) {
             ctx->launcher->synchronize();
@@ -709,6 +812,14 @@ struct ggml_backend_gaudi_context {
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
         ggml_backend_gaudi_context * ctx = from_backend(backend);
         const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
+#if defined(GGML_GAUDI_PROFILING)
+        // h499: stamp entry here and exit at every return (RAII); the next
+        // entry emits the gap, i.e. the CPU split(s) that ran between two
+        // Gaudi passes. Constructed before the graph span so the graph row
+        // (including any per-graph print) is inside [entry, exit], not in the
+        // gap. Passive: reads the clock only, adds no wait.
+        split_gap_guard gap_guard(ctx->split_gap);
+#endif
         // whole-model profile: this span is the backend's share of a token;
         // everything between two of them is host-side llama.cpp (scheduler,
         // CPU-side ops, copies between splits, sampler). GGML_GAUDI_PROFILE.
