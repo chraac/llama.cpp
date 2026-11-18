@@ -315,7 +315,6 @@ set(ENV_UNFORWARDED_OK
     "GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:219); not an env read"
     "GGML_GAUDI_GDN_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:217); not an env read"
     "GGML_GAUDI_GDN_UJ8_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:218); not an env read"
-    "GGML_GAUDI_GEMV_BIAS | h481 opt-in dispatch seam (gaudi-ops.cpp): the fused Q4_0 GEMV + bias epilogue; empty/unset = the shipped two-launch chain. Compose forwarding is h483's (this round's builder files are serialized away from h481)"
     "GGML_GAUDI_KERNEL_PATH | launch-stack ELF dir, set in-container by the probe scripts (gaudi-kernel-loader.cpp:60); not a compose seam"
     "GGML_GAUDI_LIBRARY | vendor libhlthunk path override (gaudi-hlthunk-shim.cpp:278); set by the launch wrapper, not compose"
     "GGML_GAUDI_MAX_DEVICES | compile-time define 16 (ggml/include/ggml-gaudi.h:35); not an env read"
