@@ -1,7 +1,8 @@
 // tests/test-gaudi-d4-seam.cpp — host-side pin for the D4 pair and packed-copy
 // kernel-name seams (h440).
 //
-// The bug this guards: `GGML_GAUDI_D4_{Q4,Q8}_KERNEL` and
+// The bug this guards: `GGML_GAUDI_D4_Q4_KERNEL` /
+// `GGML_GAUDI_D4_Q8_KERNEL` and
 // `GGML_GAUDI_CPY_PACKED_KERNEL` were bare name strings assigned straight to
 // `d.kernel_name`. The D4 pair launches a 6-input/2-output descriptor over the
 // natural weight plane; a single-slot 4-in/1-out body named there computes

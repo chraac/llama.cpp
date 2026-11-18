@@ -51,7 +51,7 @@
 
 set(ELF_MANIFEST_ROWS
     "add_bcast_f32|0|0|-||-1||||1"
-    "add_f32|1|1|generic|add_f32|0|ggml_add_f32_gaudi2|instantiate_add_f32|i|0"
+    "add_f32|1|1|generic|add_f32|0|ggml_add_f32_gaudi2|instantiate_add_f32|i|1"
     "add_f32_tail|1|1|generic|add_f32|60|ggml_add_f32_tail|instantiate_add_f32|i|1"
     "bc_probe|1|1|generic|bc_probe|64|ggml_bc_probe_gaudi2|instantiate_bc_probe||0"
     "bf16_probe|1|1|generic|bf16_probe|28|ggml_bf16_probe_gaudi2|instantiate_bf16_probe||1"
