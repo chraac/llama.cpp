@@ -536,8 +536,9 @@ foreach(p 0 1 2 4)
 endforeach()
 
 # K2 unroll-factor probe for Q8_0 (its 16-way form spills). Same A/B seam:
-# GGML_GAUDI_Q8_KERNEL=ggml_gemv_q8_0_k2_u{1,2,4,8,16}.
-foreach(u 1 2 4 8 16)
+# GGML_GAUDI_Q8_KERNEL=ggml_gemv_q8_0_k2_u{1,4,8,16}. h519 retired u=2 (never
+# swept; the measured sweep is u1/u4/u8/u16).
+foreach(u 1 4 8 16)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q8_0_k2_u${u}_gaudi2.o
         COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DK2_UQ=${u}
                 -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q8_0_k2probe_gaudi2.c
@@ -863,29 +864,9 @@ add_custom_target(gemv_q4_0_abl_mac-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_mac_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_mac_gaudi2.tpcasm)
 
-# h160: the q4_0 accumulator-chain split (ABL_CHAINS=2/4) and the both-gone
-# skeleton arm. The chain bodies are CORRECT arithmetic (exact int merges);
-# the gone arm is wrong arithmetic and is perf-only like the other abl arms.
-foreach(_n 2 4)
-    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_c${_n}_gaudi2.o
-        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_CHAINS=${_n}
-                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_ablprobe_gaudi2.c
-                -o ./gemv_q4_0_abl_c${_n}_gaudi2.o
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_ablprobe_gaudi2.c
-                ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
-        VERBATIM)
-    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_c${_n}_gaudi2.tpcasm
-        COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
-                --mcpu=gaudi2 ./gemv_q4_0_abl_c${_n}_gaudi2.o
-                > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_c${_n}_gaudi2.tpcasm
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_c${_n}_gaudi2.o
-        VERBATIM)
-    add_custom_target(gemv_q4_0_abl_c${_n}-elf
-        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_c${_n}_gaudi2.o
-                ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_c${_n}_gaudi2.tpcasm)
-endforeach()
+# h519: the h160 q4_0 accumulator-chain split (ABL_CHAINS=2/4) closed pre-card
+# at the register wall (10496 B VLM spill, never launchable, never launched) and
+# is retired. The MEASURED both-gone skeleton arm below is kept.
 # 2026-11-11 h160: both load classes collapsed -> the MEASURED q4_0 skeleton
 # (the ladder's 92 % was inferred as 100 - sum of classes). Wrong arithmetic.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_gone_gaudi2.o
@@ -1532,9 +1513,9 @@ add_custom_target(gemv_f32_abl_gone-elf
 # 4 columns share one weight load/unpack and 4 j steps are written out per group,
 # which is where the token x unroll product still fits in registers
 # (GGML_GAUDI_Q4_KERNEL=ggml_gemv_q4_0_lanes_tok4, dispatched for n_tok >= 4).
-# The rest of the swept grid stays buildable for re-A/B: 1x16 is the shipped
-# shape, 2x16 is the register-spill case that motivated the product limit.
-foreach(pair 4_4 1_16 2_16 4_8 2_4)
+# h519: the non-shipped grid cells (1x16, 2x16, 4x8, 2x4) were never measured
+# and are retired; only the shipped 4x4 point (gemv_q4_0_lanes_tok4) remains.
+foreach(pair 4_4)
     string(REPLACE "_" ";" pair_list ${pair})
     list(GET pair_list 0 k2_tok)
     list(GET pair_list 1 k2_uj)
@@ -1564,8 +1545,8 @@ foreach(pair 4_4 1_16 2_16 4_8 2_4)
 endforeach()
 
 # MXFP4 token tiling: the Q4_0 tiled kernel's shape (§25.3) with MXFP4's decode.
-# 4x4 is the production point; 1x16 is the untiled control.
-foreach(pair 4_4 1_16 2_4 4_2)
+# 4x4 is the production point; h519 retired the unmeasured 1x16/2x4/4x2 cells.
+foreach(pair 4_4)
     string(REPLACE "_" ";" pair_list ${pair})
     list(GET pair_list 0 k2_tok)
     list(GET pair_list 1 k2_uj)
@@ -1599,10 +1580,9 @@ endforeach()
 # split-K is off (GGML_GAUDI_SPLITK=0) -- the shipped split-K default, and with
 # it the CPU bit-identity gate, is untouched (h4-notes §25.5). 4x4 is the
 # production point (two payload loads and two broadcasts per column per step
-# mean Q8_0 sits near the register limit at a smaller product than Q4_0); the
-# rest of the grid stays buildable for the card sweep through
-# GGML_GAUDI_Q8_KERNEL=ggml_gemv_q8_0_tok{2,4}_uj{2,4,8}.
-foreach(pair 4_4 4_2 4_8 2_4)
+# mean Q8_0 sits near the register limit at a smaller product than Q4_0).
+# h519 retired the never-measured 4x2/4x8/2x4 grid cells.
+foreach(pair 4_4)
     string(REPLACE "_" ";" pair_list ${pair})
     list(GET pair_list 0 k2_tok)
     list(GET pair_list 1 k2_uj)
@@ -1669,9 +1649,9 @@ endforeach()
 # K37: Q5_K prefill token tiling — Q4_0's tiled nest with the affine post-MAC
 # line and two weight byte planes per step (one code per element, no unpack).
 # It is cheaper per step than Q4_K's tile (2 shared vectors against 3), so the
-# 4x4 production point is inherited. A/B with
-# GGML_GAUDI_Q5K_KERNEL=ggml_gemv_q5_k_tok{T}_uj{U}.
-foreach(pair 4_4 4_2 2_4 4_8)
+# 4x4 production point is inherited. h519 retired the unmeasured alternate
+# cells (4_2/2_4/4_8).
+foreach(pair 4_4)
     string(REPLACE "_" ";" pair_list ${pair})
     list(GET pair_list 0 k37_tok)
     list(GET pair_list 1 k37_uj)
@@ -1702,8 +1682,8 @@ endforeach()
 
 # K38: IQ4_XS prefill token tiling — the MXFP4 tile with kvalues_iq4nl and the
 # signed f32 scale plane. 4x4 is the production point (the same one MXFP4 and
-# Q4_0 chose); GGML_GAUDI_IQX_KERNEL=ggml_gemv_iq4_xs_tok2_uj4 A/Bs it.
-foreach(pair 4_4 2_4)
+# Q4_0 chose); h519 retired the unmeasured 2x4 cell.
+foreach(pair 4_4)
     string(REPLACE "_" ";" pair_list ${pair})
     list(GET pair_list 0 k38_tok)
     list(GET pair_list 1 k38_uj)
@@ -2122,17 +2102,17 @@ add_custom_target(gemv_q6_k_lanes_hoist-elf
 # K43 item 2: Q6_K prefill token tiling — the Q5_K tile's nest with Q6_K's
 # per-16 scale plane and no min term. Measured 2026-11-03 (single-file -O2,
 # -mllvm -spill-count): 2 columns x 4 j is 0 spill / 35 VRF; the 4-column
-# points spill (tok4_uj4 4352 B / 17 st_l_v, tok4_uj2 2816 B / 11) and 4x8
-# spills 18432 B + 80 B SLM.
+# points spill (tok4_uj4 4352 B / 17 st_l_v, tok4_uj2 2816 B / 11). h519
+# retired the 4x8 cell (it spilled 18432 B + 80 B SLM and was never measured).
 # h76 (2026-11-06): the 4-column uj2 point is now the PREFILL DEFAULT
 # (n_tok >= 4, gaudi-ops.cpp): 1.63x n=8 / 1.51x n=512, exact 532/532, and
 # 1B Q4_K_M pp32 +5.27 % e2e; it spills 2816 B / 11 st_l_v, fewer than every
 # other shipped 4-column default, so it ships under an owner-approved COUNTED
 # check_no_vlm exception (ALLOW_VLM=22 — the gate fails if the spill grows).
-# `2_4` stays the n_tok < 4 body and remains a zero-spill gate; 4_4/4_8 stay
-# ungated card-by-name alternates. Names follow the loader's rule:
+# `2_4` stays the n_tok < 4 body and remains a zero-spill gate; 4_4 stays an
+# ungated card-by-name alternate. Names follow the loader's rule:
 # gemv_q6_k_lanes_tok2 -> gemv_q6_k_lanes_tok2_gaudi2.o.
-foreach(pair 2_4 4_4 4_2 4_8)
+foreach(pair 2_4 4_4 4_2)
     string(REPLACE "_" ";" pair_list ${pair})
     list(GET pair_list 0 k43_tok)
     list(GET pair_list 1 k43_uj)

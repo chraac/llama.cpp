@@ -29,15 +29,6 @@ set(SPILL_BUDGETS
     # negative probe stays buildable, NOT for dispatch; it is never selected by
     # default and the seam guard refuses a non-"_tok" name at the tile anyway.
     "gemv_q8_0_lanes_tok4_bc    40  6656    0"
-    # h160: the q4_0 accumulator-chain split CLOSES PRE-CARD at the register
-    # wall. c2 and c4 each compile at 40 VRF (the cap) with 10496 B of spilled
-    # VLM (82 instructions, 5.1x the shipped tile's allowance) -- the zp body's
-    # four float64 accumulators + unpack live set leave no headroom, unlike the
-    # q8 k2probe's c2 (25 VRF / 0 VLM) whose broadcast diet freed registers.
-    # VLM spill is sim-invisible and computes garbage on the card: NOT for
-    # dispatch, and these arms are deliberately absent from h160_probe.sh.
-    "gemv_q4_0_abl_c2           40 10496    0"
-    "gemv_q4_0_abl_c4           40 10496    0"
     "gemv_q4_0_lanes_tok4        40  4096    0"   # K24 shipped 4-column tile
     # h307 probe: the blk128 body with wright's addressing form. 41 is 40
     # general VRF + %V_LANE_ID_8 (this body reads the lane id for its
@@ -52,23 +43,14 @@ set(SPILL_BUDGETS
     # csplit tile's own 4608 B. Probe only -- no dispatch name selects it
     # unless GGML_GAUDI_Q4_TOK_KERNEL names it.
     "gemv_q4_0_lanes_tok_blk128probe 41 1024 0"
-    "gemv_q4_0_tok2_uj16         40 20224  196"
-    "gemv_q4_0_tok4_uj8          40  4608    0"
     "gemv_mxfp4_lanes_tok4       40  4352    0"
-    "gemv_mxfp4_tok2_uj4         40   512    0"
-    "gemv_mxfp4_tok4_uj2         40  3072    0"
     "gemv_q8_0_lanes_tok4        40  2048    0"
-    "gemv_q8_0_tok4_uj2          40  2048    0"
-    "gemv_q8_0_tok4_uj8          40  2560    0"
     "gemv_q4_k_lanes_tok4        40  7680    0"
     "gemv_q4_k_tok4_uj2          40  5888    0"
     "gemv_q4_k_tok2_uj4          40  1024    0"
     "gemv_q4_k_tok4_uj8          40  6656    0"
     "gemv_q5_k_lanes_tok4        40  4608    0"
-    "gemv_q5_k_tok4_uj2          40  4352    0"
-    "gemv_q5_k_tok4_uj8          40  5888    0"
     "gemv_iq4_xs_lanes_tok4      40  4352    0"
-    "gemv_iq4_xs_tok2_uj4        40   512    0"
     "gemv_q4_0_lanes_tok_zw4     40  4608    0"
     # h138: the same tile body with the column tile folded into dim0; measured
     # at the same 4608 B / 36 st_l_v as its control (the grid change does not
@@ -77,7 +59,6 @@ set(SPILL_BUDGETS
     "gemv_q4_0_pf4               40  1792   52"
     "gemv_q6_k_tok4_uj4          40  4352    0"
     "gemv_q6_k_tok4_uj2          40  2816    0"
-    "gemv_q6_k_tok4_uj8          40 18432   80"
     "gemv_q6_k_tok4_uj2_diet     40  2560    0"
     # ---- SLM-only spills ---------------------------------------------------
     # h139: the GDN unroll-8 body -- 0 VLM; the 200 B SLM is the per-token
