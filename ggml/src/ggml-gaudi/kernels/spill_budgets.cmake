@@ -129,4 +129,9 @@ set(SPILL_BUDGETS
     # tpc-clang 2.7.33 at the build's exact flags: 2 VRF, 0 VLM, 0 spill SLM
     # (the same register picture as the shipped copy_packed_f32 control).
     "copy_packed_f32_sqz0probe      2  0  0"
+    # h481: the Q4_0 GEMV with the bias epilogue. Measured on the single-file
+    # compile artifact with tpc-clang 2.7.33 at the build's exact -O2 flags:
+    # 28 VRF / 0 B VLM / 0 B SLM at (m=48, k=5120). The bias read lives in the
+    # epilogue (one 64-lane load per row group), not in a register array.
+    "gemv_q4_0_bias               28  0  0"
 )

@@ -575,6 +575,62 @@ struct d4_pending {
 
 d4_pending d4_state;
 
+// ---------------------------------------------------------------------------
+// h481 — the bias epilogue (MUL_MAT -> ADD as one launch)
+//
+// The h435 tg16 census found 48 delta-tower splits that are exactly
+// `MUL_MAT(m=48, k=5120) -> ADD(48x1x1)`: alpha = W.x, then alpha + ssm_dt.bias.
+// The ADD is a bias epilogue, so a GEMV body reads the bias after the block
+// loop and writes the ADD's destination; one launch and one enqueue replace
+// two. The hold rule is D4's: the GEMV launch is held for exactly one node and
+// the dispatch entry releases it unless the next node is the paired ADD
+// (`bias_pairs`). The pairing shape is the census's (m=48, k=5120, one
+// column), so the logits GEMV -- the only MUL_MAT that can end a llama.cpp
+// graph -- is never held.
+//
+// OPT-IN: GGML_GAUDI_GEMV_BIAS, default OFF. An empty/unset value keeps the
+// shipped two-launch chain; env_on() reads "0" as ON, so the off arm is the
+// EMPTY value. Pre-registered price (h481, for the later card lane): 48 ADD
+// launches and their enqueues removed = 0.8-1.1 ms/token, 0.7-1.0 % of the
+// 112.23 ms 27B decode.
+struct bias_pending {
+    bool                           armed = false;
+    ggml::gaudi::gaudi_launch_desc d     = {};       // the held GEMV launch
+    const ggml_tensor *            dst   = nullptr;  // its output (the ADD's src0)
+    uint32_t                       n = 0, k = 0;
+};
+
+bias_pending bias_state;
+
+bool gemv_bias_on() {
+    // read once: this sits on every quantized GEMV dispatch
+    static const bool on = env_on("GGML_GAUDI_GEMV_BIAS");
+    return on;
+}
+
+// is `dst` the ADD that consumes the held GEMV's output as its first operand,
+// with a contiguous f32 1-D bias of the held shape as the second?
+bool bias_pairs(const ggml_tensor * dst) {
+    if (!bias_state.armed || dst->op != GGML_OP_ADD || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    return a == bias_state.dst && b != nullptr && b->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(b) && (uint32_t) b->ne[0] == bias_state.n &&
+           b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
+}
+
+// release the held GEMV launch (the one-node rule, and the fallback whenever
+// the pairing is not exact)
+bool bias_flush(ggml::gaudi::launcher & l) {
+    if (!bias_state.armed) {
+        return true;
+    }
+    bias_state.armed = false;
+    return l.launch(bias_state.d) == 0;
+}
+
 bool d4_on() {
     // read once: this runs for every quantized GEMV dispatch, and a per-dispatch
     // getenv measured ~1 % on prefill (3584 dispatches per pp32 iteration).
@@ -2316,6 +2372,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
     if (vk_state.armed && !vk_pairs(dst) && !gaudi_vk_flush(l)) {
         return false;
     }
+    // h481: the same rule for the held bias-pair GEMV. A node that is not the
+    // paired ADD releases it first; a paired ADD fuses it below.
+    if (bias_state.armed && !bias_pairs(dst) && !bias_flush(l)) {
+        return false;
+    }
     // h36 item 1: while the delta block is armed, a node that consumes a held
     // output (and is not the state CPY that fires the block) forces the held
     // launches out first. Same rule as D4: the fallback is unconditional.
@@ -2381,6 +2442,22 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
     switch (dst->op) {
         case GGML_OP_ADD:
             {
+                // h481: the fused bias epilogue. The held GEMV's operands are
+                // unchanged; the fifth input is the ADD's bias and the output
+                // is the ADD's destination. The MUL_MAT's own output is never
+                // written -- the census found this ADD is its only consumer,
+                // and every other next node flushed the held launch at the
+                // dispatch entry above.
+                if (bias_pairs(dst)) {
+                    ggml::gaudi::gaudi_launch_desc f = bias_state.d;
+                    bias_state.armed = false;
+                    f.kernel_name    = "ggml_gemv_q4_0_bias";
+                    f.tensors[4]     = gaudi_tensor_view(dst->src[1], l.device_fd());  // bias
+                    f.tensors[5]     = gaudi_tensor_view(dst, l.device_fd());          // the ADD's dst
+                    f.n_inputs       = 5;
+                    f.n_outputs      = 1;
+                    return l.launch(f) == 0;
+                }
                 // elementwise: 1-D index space, one work item per 64-lane
                 // vector (matches the kernel + the glue's index-space geometry)
                 // h36 item 1: the delta tower's alpha gate is a rank-1
@@ -3090,12 +3167,20 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // sums. IQ4_XS has no min term: it is MXFP4's pair with the
                     // kvalues_iq4nl table instead of E2M1.
                     uint64_t   w_q = 0, w_d = 0, w_m = 0;
+                    // h481: the bias-pair shape -- the census's ssm_alpha GEMV
+                    // (m=48, k=5120, one column). It keeps the natural 256-row
+                    // weight plane, so the bias body's row0 = rb*256 addressing
+                    // and w_d plane are the shipped zp body's; blk128 is off.
+                    // The flag is read last so non-Q4_0 types short-circuit.
+                    const bool gemv_bias_shape = q4 && n_tok == 1 && n == 48 && k == 5120 &&
+                                                 gemv_bias_on();
                     // h266: a decode Q4_0 MUL_MAT reads the block-128 plane
                     // (the 51-cw body); every other Q4_0 reader -- the >= 4-col
                     // prefill tile and the D4 gate/up pair -- keeps the natural
                     // plane. Two maps, one selection, no key rewrite. w_pad is
                     // the 512-row-padded row count on the blk128 plane.
-                    bool     q4_blk128 = q4 && q4_blk128_selected(n_tok, dst, l.real_device());
+                    bool     q4_blk128 = q4 && q4_blk128_selected(n_tok, dst, l.real_device()) &&
+                                         !gemv_bias_shape;
                     uint32_t w_pad     = n_pad;
                     // h323: the blk128-weights PREFILL probe. Opt-in by name
                     // through Q4_TOK_KERNEL (the prefill seam), never default:
@@ -3732,6 +3817,20 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         vk_state.n         = n;
                         vk_state.k         = k;
                         vk_state.n_tok     = n_tok;
+                        return true;
+                    }
+                    // h481: hold the census's GEMV for its bias-pair ADD. The
+                    // held descriptor keeps the ordinary Q4_0 kernel name: if
+                    // the next node is not the paired ADD, bias_flush launches
+                    // it exactly as the shipped path would. Only the fused
+                    // launch below renames it.
+                    if (gemv_bias_shape) {
+                        bias_state       = bias_pending{};
+                        bias_state.armed = true;
+                        bias_state.d     = d;
+                        bias_state.dst   = dst;
+                        bias_state.n     = n;
+                        bias_state.k     = k;
                         return true;
                     }
                     if (env_on("GGML_GAUDI_DUMP_GEMV")) {

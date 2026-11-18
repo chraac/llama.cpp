@@ -109,6 +109,9 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // h299: the packed conv-state copy (view base + squeeze store). Own ELF so
     // the shipped copy_f32 body remains the A/B control by name.
     {_binary___copy_packed_f32_gaudi2_o_start, _binary___copy_packed_f32_gaudi2_o_end},
+    // h481: the Q4_0 GEMV with the bias epilogue. Own ELF so the shipped
+    // gemv_q4_0_zp two-launch chain stays the A/B control.
+    {_binary___gemv_q4_0_bias_gaudi2_o_start, _binary___gemv_q4_0_bias_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -184,6 +187,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_rms_norm_f32_strided_gaudi2",
     // h299: the packed conv-state copy
     "ggml_copy_packed_f32_gaudi2",
+    // h481: the Q4_0 GEMV with the bias epilogue
+    "ggml_gemv_q4_0_bias_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1079,6 +1084,97 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_quant(const tpc_lib_api::HabanaKern
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
     return copy_elf(blobs[kernel], out_defs);
+}
+
+// h481: the Q4_0 GEMV with a bias epilogue — y = W.x + b in one launch.
+// Operands are instantiate_gemv_quant(q4) plus a fifth input:
+//   in  x_q {K, n} i8, x_d {K/32, n} f32, w_q {K/2 * N_pad} i8 flat,
+//       w_d {N_pad, K/32} f16, bias {N} f32
+//   out out {N, n} f32
+// The bias is a 1-D plane read once per 64-row group in the epilogue, so its
+// access pattern is the output's dim0 (row) map with a constant dim1.
+tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_bias(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 5 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_I8 ||
+        in_defs->inputTensors[1].geometry.dataType != DATA_F32 ||
+        in_defs->inputTensors[2].geometry.dataType != DATA_I8 ||
+        in_defs->inputTensors[3].geometry.dataType != DATA_F16 ||
+        in_defs->inputTensors[4].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t k     = in_defs->inputTensors[0].geometry.maxSizes[0];
+    const uint64_t nb    = k / 32;
+    const uint64_t n_pad = in_defs->inputTensors[3].geometry.maxSizes[0];
+    const uint64_t n     = in_defs->outputTensors[0].geometry.maxSizes[0];
+    const uint64_t nc    = in_defs->outputTensors[0].geometry.maxSizes[1];  // columns (K16)
+    const uint64_t wq_sz = (k / 2) * n_pad;
+    if (nb == 0 || k % 32 != 0 || n == 0 || n > n_pad || n_pad % 256 != 0 ||
+        in_defs->inputTensors[0].geometry.maxSizes[1] != nc ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != nb ||
+        in_defs->inputTensors[1].geometry.maxSizes[1] != nc ||
+        in_defs->inputTensors[2].geometry.maxSizes[0] != wq_sz ||
+        in_defs->inputTensors[3].geometry.maxSizes[1] != nb ||
+        in_defs->inputTensors[4].geometry.maxSizes[0] != n) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank       = 5;
+    out_defs->indexSpaceGeometry[0] = n_pad / 256;
+    out_defs->indexSpaceGeometry[1] = nc;  // one work point per column
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // x_q {K,nc} and x_d {nb,nc}: the same two maps as instantiate_gemv_quant
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, k);
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, nb);
+    out_defs->inputTensorAccessPattern[1].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[1].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[1].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[1].end_b         = 0;
+
+    // w_q: flat byte plane, one element per coordinate
+    out_defs->inputTensorAccessPattern[2].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[2].mapping[0].a             = 0;
+    out_defs->inputTensorAccessPattern[2].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[2].mapping[0].end_b         = (float) wq_sz - 1;
+
+    // w_d {N_pad, nb}: whole block axis, 256 rows per work point
+    out_defs->inputTensorAccessPattern[3].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[3].mapping[0].a             = 256;
+    out_defs->inputTensorAccessPattern[3].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[3].mapping[0].end_b         = 255;
+    map_dim_const(out_defs->inputTensorAccessPattern[3], 1, nb);
+
+    // bias {N}: the output's row map on dim0, a constant dim1 (1-D plane)
+    out_defs->inputTensorAccessPattern[4].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[4].mapping[0].a             = 1;
+    out_defs->inputTensorAccessPattern[4].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[4].mapping[0].end_b         = 0;
+    map_dim_const(out_defs->inputTensorAccessPattern[4], 1, 1);
+
+    // out {N,nc}: one row per (row-block, column)
+    out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q4_0_BIAS], out_defs);
 }
 
 // h155/W-B: the Q8_0 decode GEMV with the packed activation broadcast.
@@ -2566,6 +2662,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_copy_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_COPY_PACKED_F32:
                     return ggml::gaudi::glue::instantiate_copy_packed_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_BIAS:
+                    // h481: the Q4_0 GEMV with the bias epilogue. Own operand
+                    // set (five inputs) and own geometry, so its own blob.
+                    return ggml::gaudi::glue::instantiate_gemv_q4_0_bias(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32:
                     return ggml::gaudi::glue::instantiate_gated_delta_net_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_UJ8:

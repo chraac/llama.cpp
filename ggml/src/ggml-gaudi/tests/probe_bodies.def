@@ -53,6 +53,11 @@ PROBE_BODY(gemv_f32_r16, "ggml_gemv_f32_r16",  PF_GEMV, 0,               PR_NONE
 /* ---- spmu q4_K family: the GAUDI_SPMU_Q4X_BODY aliases ---- */
 PROBE_BODY(q4_0,    "ggml_gemv_q4_0_lanes", PF_SPMU_Q4X, 0,                  PR_NONE, 0, 0)
 PROBE_BODY(q4_0_zp, "ggml_gemv_q4_0_zp",    PF_SPMU_Q4X, PB_NAMED_KERNEL,    PR_NONE, 0, 0)
+/* h481: the Q4_0 GEMV with the bias epilogue (W.x + b in one launch). Its own
+ * descriptor (a fifth bias operand), so the gemv_perf fixture above does not
+ * drive it; the row exists so the registered ELF resolves and the fixture
+ * probe can name it. Selected by the GGML_GAUDI_GEMV_BIAS dispatch seam. */
+PROBE_BODY(q4_0_bias, "ggml_gemv_q4_0_bias", PF_SPMU_Q4X, PB_NAMED_KERNEL,  PR_NONE, 0, 0)
 PROBE_BODY(q4_k,    "ggml_gemv_q4_k_lanes", PF_SPMU_Q4X, 0,                  PR_NONE, 1, 0)
 PROBE_BODY(q5_k,    "ggml_gemv_q5_k_lanes", PF_SPMU_Q4X, 0,                  PR_NONE, 2, 0)
 

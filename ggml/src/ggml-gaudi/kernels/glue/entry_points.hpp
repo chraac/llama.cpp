@@ -211,7 +211,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // of the 48 kept lanes (lane & 3 != 3). Own ELF so the shipped copy_f32
     // strided body stays the A/B control byte-for-byte.
     GGML_GAUDI2_KERNEL_COPY_PACKED_F32 = 68,
-    GGML_GAUDI2_KERNEL_COUNT    = 69,
+    // h481: the Q4_0 GEMV with a bias epilogue (y = W.x + b in one launch).
+    // Fuses the delta tower's 48 in-split MUL_MAT -> ADD pairs; the matmul is
+    // the shipped gemv_q4_0_zp body unchanged and the bias is read once in the
+    // epilogue. Own ELF so the two-launch chain stays the A/B control.
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BIAS = 69,
+    GGML_GAUDI2_KERNEL_COUNT    = 70,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

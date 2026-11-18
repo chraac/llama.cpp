@@ -806,6 +806,42 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // h481: the Q4_0 GEMV with the bias epilogue. The matmul is
+    // gemv_q4_0_half unchanged; the bias is then added to the stored f32 --
+    // exactly the two-launch chain's ADD (an f32 store/load round-trip is
+    // exact, so fl(acc) + b here is the same two operands in the same order).
+    int compute_gemv_q4_0_bias(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 5 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_bias: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x    = d.tensors[0];  // x_q {K}
+        const gaudi_tensor_view & xd   = d.tensors[1];  // x_d {K/32}
+        const gaudi_tensor_view & wq   = d.tensors[2];  // w_q flat {(K/2)*N_pad}
+        const gaudi_tensor_view & wd   = d.tensors[3];  // w_d {N_pad, K/32}
+        const gaudi_tensor_view & bias = d.tensors[4];  // bias {N}
+        const gaudi_tensor_view & o    = d.tensors[5];
+
+        if (x.element_size != 1 || xd.element_size != 4 || wq.element_size != 1 || wd.element_size != 2 ||
+            bias.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_bias: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        gemv_q4_0_half(x, xd, wq, wd, o);
+
+        const uint32_t n  = o.dims[0];
+        const uint32_t nc = o.dims[1] == 0 ? 1u : o.dims[1];
+        const float *  pb = (const float *) bias.device_addr;
+        float *        po = (float *) o.device_addr;
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t row = 0; row < n; row++) {
+                po[c * n + row] += pb[row];
+            }
+        }
+        return 0;
+    }
+
     // h354: the D4 Q4_0 gate/up pair (ggml_gemv_q4_0_lanes_gu). Same two-GEMV
     // shape as the Q8_0 pair, over the natural Q4_0 pack.
     int compute_gemv_pair_q4_0(const gaudi_launch_desc & d) {
@@ -1873,6 +1909,11 @@ class mock_launcher : public launcher {
             strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_zw4_csplit") == 0 ||
             strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_zw4") == 0) {
             return compute_gemv_q4_0(d);
+        }
+
+        // h481: the Q4_0 GEMV with the bias epilogue (a fifth bias operand).
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_bias") == 0) {
+            return compute_gemv_q4_0_bias(d);
         }
 
         // h354: the shipped 512-row-item blk128 decode body.

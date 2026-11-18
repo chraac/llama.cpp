@@ -215,4 +215,8 @@ extern unsigned char _binary___gemv_q8_0_lanes_bc_gaudi2_o_end[];
 // (x_q is a {K/4, n} i32 view; own ELF so the shipped tile is the control)
 extern unsigned char _binary___gemv_q8_0_lanes_tok4_bc_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q8_0_lanes_tok4_bc_gaudi2_o_end[];
+// h481: the Q4_0 GEMV with a bias epilogue (W.x + b in one launch). Own ELF so
+// the shipped gemv_q4_0_zp two-launch chain stays the A/B control by name.
+extern unsigned char _binary___gemv_q4_0_bias_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q4_0_bias_gaudi2_o_end[];
 }
