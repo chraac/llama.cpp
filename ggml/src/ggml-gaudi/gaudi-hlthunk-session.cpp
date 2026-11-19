@@ -478,7 +478,7 @@ bool hlthunk_session::lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t si
 // token in map/unmap alone. The staging buffer is mapped once for the
 // session's lifetime, so the copy becomes memcpy -> d2d DMA (+ the reverse)
 // and no ioctl. Larger copies (model weights at load) keep the map path.
-static constexpr size_t copy_stage_max = 4u << 20;
+static constexpr size_t copy_stage_max = 32u << 20;   // h552: 4 -> 32 MiB; the 12/20/24 MiB prefill copies leave the map path (pp512 -4.09 %)
 
 // A/B kill switch for the bounce path (GGML_GAUDI_BOUNCE=0 restores the
 // per-copy host map/unmap), so the effect can be attributed in one build.
