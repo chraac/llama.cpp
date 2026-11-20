@@ -63,6 +63,125 @@
 
 #include <unistd.h>
 
+// ---------------------------------------------------------------------------
+// h579: the l_pre internal split. Self-contained host timer (inert unless
+// GGML_GAUDI_LPRE_SPLIT is set: "1"/"csv" -> stderr, any other value -> that
+// file). It partitions the launcher's l_pre interval -- from the end of the
+// pass setup/flush block to the start of the CB build -- into its three
+// segments (the batch_writers_ deps scan, the dep-index build, and the
+// partition-plan part_list build) and also times the whole interval, so the
+// three can be checked against the total on the same launch. One ALL row at
+// process exit. Instrumentation only: the timer build's level is never a
+// cell, only its shares (h558's rule).
+// ---------------------------------------------------------------------------
+namespace ggml::gaudi::h579 {
+
+#if defined(__x86_64__) || defined(__i386__)
+#define H579_TSCOUNT() ((uint64_t) __builtin_ia32_rdtsc())
+#else
+#define H579_TSCOUNT()                                                                 \
+    ((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(                  \
+                    std::chrono::steady_clock::now().time_since_epoch())                \
+                    .count())
+#endif
+
+enum seg : int {
+    l_pre_deps  = 0,  // launcher: pass start + the batch_writers_ dependency scan
+    l_pre_idx,        // launcher: oseq + group_cs + the dep-index build (batch_push_data)
+    l_pre_plan,       // launcher: the partition-plan build (the part_list loop)
+    l_pre_total,      // the whole l_pre interval (start -> start of the CB build)
+    nseg
+};
+
+namespace {
+
+struct state {
+    bool     on         = false;
+    FILE *   out        = nullptr;
+    double   cyc_per_us = 1.0;
+    uint64_t n          = 0;
+    uint64_t c[nseg]    = {};
+};
+
+void emit();
+
+state & st() {
+    // Heap-allocated and never freed: atexit(emit) is registered during this
+    // initializer, so it runs before the static's destructor would, and an
+    // emit over a destroyed static reads freed memory (h558 measured this).
+    static state * s = [] {
+        state *      x = new state();
+        const char * v = getenv("GGML_GAUDI_LPRE_SPLIT");
+        if (v == nullptr || v[0] == '\0') {
+            return x;
+        }
+        x->on = true;
+        if (strcmp(v, "csv") == 0 || strcmp(v, "1") == 0) {
+            x->out = stderr;
+        } else {
+            x->out = fopen(v, "w");
+            if (x->out == nullptr) {
+                x->out = stderr;
+            }
+        }
+        // The runtime clock is not guaranteed to be the TSC; calibrate once
+        // over ~20 ms instead of reading /proc/cpuinfo (h558's form).
+        {
+            using clock    = std::chrono::steady_clock;
+            const auto     t0 = clock::now();
+            const uint64_t c0 = H579_TSCOUNT();
+            while (clock::now() - t0 < std::chrono::milliseconds(20)) {
+            }
+            const uint64_t c1 = H579_TSCOUNT();
+            const double   us =
+                std::chrono::duration<double, std::micro>(clock::now() - t0).count();
+            x->cyc_per_us = us > 0.0 ? (double) (c1 - c0) / us : 1.0;
+        }
+        atexit(emit);
+        return x;
+    }();
+    return *s;
+}
+
+void emit() {
+    state & s = st();
+    if (!s.on || s.out == nullptr || s.n == 0) {
+        return;
+    }
+    static const char * names[nseg] = { "l_pre_deps", "l_pre_idx", "l_pre_plan", "l_pre_total" };
+    FILE *              f           = s.out;
+    fprintf(f, "#h579 l_pre internal split, cyc/us %.3f\n", s.cyc_per_us);
+    fprintf(f, "seg,op,n");
+    for (int i = 0; i < nseg; i++) {
+        fprintf(f, ",%s_us", names[i]);
+    }
+    fprintf(f, "\n");
+    fprintf(f, "seg,ALL,%llu", (unsigned long long) s.n);
+    const double inv = s.n != 0 ? 1.0 / (s.cyc_per_us * (double) s.n) : 0.0;
+    for (int i = 0; i < nseg; i++) {
+        fprintf(f, ",%.3f", (double) s.c[i] * inv);
+    }
+    fprintf(f, "\n");
+    fflush(f);
+}
+
+}  // namespace
+
+bool on() { return st().on; }
+
+uint64_t tsc() { return H579_TSCOUNT(); }
+
+void begin() { st().n++; }
+
+void add(int seg, uint64_t cycles) {
+    state & s = st();
+    if (seg >= 0 && seg < nseg) {
+        s.c[seg] += cycles;
+    }
+}
+
+}  // namespace ggml::gaudi::h579
+
 namespace ggml::gaudi {
 
 // compose forwards unset knobs as EMPTY STRINGS, so a presence check is not an
@@ -468,6 +587,20 @@ class hlthunk_launcher final : public launcher {
         if (!ready()) {
             return -1;
         }
+        // h579: the l_pre internal split (inert unless GGML_GAUDI_LPRE_SPLIT).
+        // The marks partition the l_pre interval; h579_start also times the
+        // whole interval so the three sum can be checked against it.
+        const bool h579_on    = ggml::gaudi::h579::on();
+        uint64_t   h579_t     = 0;
+        uint64_t   h579_start = 0;
+        auto       h579_mark  = [&](int seg) {
+            if (!h579_on) {
+                return;
+            }
+            const uint64_t n = ggml::gaudi::h579::tsc();
+            ggml::gaudi::h579::add(seg, n - h579_t);
+            h579_t = n;
+        };
         // h292: the raw-dispatch form, reached through the same launcher entry
         // a MUL_MAT uses. All-zero raw (present 0) is the TPC path below and
         // builds exactly the same CB/program as before this form existed. The
@@ -697,6 +830,12 @@ class hlthunk_launcher final : public launcher {
         if (arena_full && !arena_reset()) {
             return -1;
         }
+        // h579: l_pre starts here (a pass boundary; the flush above is a device
+        // wait when it submits, so it is not host plan time).
+        if (h579_on) {
+            h579_t = h579_start = ggml::gaudi::h579::tsc();
+            ggml::gaudi::h579::begin();
+        }
         // A pass starts here: pick its image region. The chunks (and the dep
         // index blocks) carry absolute VAs, so the region has to be known
         // before the first byte of the pass is built, not at flush time.
@@ -807,6 +946,7 @@ class hlthunk_launcher final : public launcher {
             // orders it (see the teardown line)
             dep_edges_ += deps.size();
         }
+        h579_mark(ggml::gaudi::h579::l_pre_deps);
 
         // S26: this pass's generation in the SOB write (1..127, one step per
         // pass). It is a property of the pass, not of the op, so every chunk
@@ -865,6 +1005,7 @@ class hlthunk_launcher final : public launcher {
                 }
             }
         }
+        h579_mark(ggml::gaudi::h579::l_pre_idx);
 
         std::vector<uint8_t>                fallback_stage;
         std::vector<hlthunk_session::cb_at> chunks;
@@ -1174,6 +1315,12 @@ class hlthunk_launcher final : public launcher {
                 const uint32_t lidx = order_fence_ ? order_launch_idx_[qid]++ : 0u;
                 const uint32_t lmsg = order_fence_ ? smsync::fence_so_value(oseq, lidx) : 0u;
                 part_list.push_back({ qid, tid_base, tid_size, so_addr, lmsg });
+            }
+
+            h579_mark(ggml::gaudi::h579::l_pre_plan);
+            if (h579_on) {
+                ggml::gaudi::h579::add(ggml::gaudi::h579::l_pre_total,
+                                       ggml::gaudi::h579::tsc() - h579_start);
             }
 
             if (!part_list.empty()) {
