@@ -920,3 +920,68 @@ TEST(GaudiMmeSeam, EngagesTwoChunkAbt) {
     EXPECT_NE(std::strstr(plan.trace, plan.md5[1]), nullptr) << plan.md5[1];
 }
 
+// h597 — the operand binding and the QMAN CB the engine actually executes. The
+// CB encoding is the h289/h402/h108 one (word0 = dword count / 2, word1 =
+// WREG_BULK opcode|reg, payload, WREG_32 value|ctl, 64-B NOP pad), so these
+// bytes are the pinned form — the h596 plan's descriptor blob is NOT a CB.
+TEST(GaudiMmeSeam, BindOperandsAndCb) {
+    using namespace ggml::gaudi::mme;
+    const desc_shape shape           = { 512, 5120, 5120 };
+    const uint64_t   cb_base_va      = 0x7f0000000000ull;
+    const uint32_t   recipe_base_off = 0x820;
+
+    seam_plan plan;
+    std::string err;
+    ASSERT_TRUE(plan_fp16_abt_pair(shape, cb_base_va, recipe_base_off, nullptr, 0, &plan, &err)) << err;
+
+    char md5_before[2][33];
+    std::memcpy(md5_before[0], plan.md5[0], 33);
+    std::memcpy(md5_before[1], plan.md5[1], 33);
+
+    // A zero operand base is refused before any bytes move.
+    seam_operands zero = { 0, 0x2000, 0x3000, 0xFC101000u, true };
+    EXPECT_FALSE(bind_seam_operands(&plan, zero, &err));
+    // A misaligned base is refused too.
+    seam_operands unaligned = { 0x1002, 0x2000, 0x3000, 0xFC101000u, true };
+    EXPECT_FALSE(bind_seam_operands(&plan, unaligned, &err));
+
+    seam_operands ops = { 0x100000ull, 0x200000ull, 0x300000ull, 0xFC101000u, true };
+    ASSERT_TRUE(bind_seam_operands(&plan, ops, &err)) << err;
+
+    const uint64_t cout1 = ops.c + 2ull * shape.n;
+    for (uint32_t e = 0; e < engine_nr; ++e) {
+        const uint32_t * d = plan.desc[e];
+        EXPECT_EQ(d[0], (uint32_t) cout1) << "e" << e << " COut1 low";
+        EXPECT_EQ(d[1], (uint32_t) (cout1 >> 32)) << "e" << e << " COut1 high";
+        EXPECT_EQ(d[2], (uint32_t) ops.c) << "e" << e << " COut0 low";
+        EXPECT_EQ(d[4], (uint32_t) ops.a) << "e" << e << " A low";
+        EXPECT_EQ(d[6], (uint32_t) ops.b) << "e" << e << " B low";
+        EXPECT_EQ(d[0x144 / 4], ops.sob32) << "e" << e << " so0Addr";
+        // everything else is the generator's: the md5 must have MOVED (the bound
+        // bytes are in the hash) and both engines must hash differently.
+        EXPECT_STRNE(plan.md5[e], md5_before[e]) << "e" << e << ": md5 did not follow the binding";
+    }
+    EXPECT_STRNE(plan.md5[0], plan.md5[1]) << "the two engine blobs must not be identical";
+    EXPECT_NE(std::strstr(plan.trace, "BOUND"), nullptr);
+    std::printf("%s\n", plan.trace);
+
+    // The CB: 768 B, the h289 packet encoding, the descriptor as the payload.
+    uint8_t cb[mme_cb_bytes];
+    std::memset(cb, 0xEE, sizeof(cb));
+    const uint32_t n = build_mme_cb(cb, sizeof(cb), plan.desc[0]);
+    ASSERT_EQ(n, mme_cb_bytes);
+    const uint32_t * w = reinterpret_cast<const uint32_t *>(cb);
+    EXPECT_EQ(w[0], desc_dwords / 2u);
+    EXPECT_EQ(w[1], 0x02B00800u) << "WREG_BULK | 0xB008 (h289's ctl)";
+    EXPECT_EQ(std::memcmp(&w[2], plan.desc[0], desc_bytes), 0) << "descriptor not the payload";
+    EXPECT_EQ(w[2 + desc_dwords], 0x3FFu);
+    EXPECT_EQ(w[3 + desc_dwords], 0x01B00400u) << "WREG_32 | 0xB004";
+    for (uint32_t i = 4 + desc_dwords; i < mme_cb_bytes / 4u; i += 2) {
+        EXPECT_EQ(w[i], 0u) << "NOP padding word " << i;
+        EXPECT_EQ(w[i + 1], 0x0A000000u) << "NOP padding ctl " << i + 1;
+    }
+    // a too-small buffer is refused (no partial write contract)
+    uint8_t small[64];
+    EXPECT_EQ(build_mme_cb(small, sizeof(small), plan.desc[0]), 0u);
+}
+

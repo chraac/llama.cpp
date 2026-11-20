@@ -41,13 +41,22 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
+
+// the card half (below) needs the launcher contract, the h2d copy and the
+// engine constants; none of them depend on this header
+#include "gaudi-hlthunk-session.h"
+#include "gaudi-launch.h"
+#include "vendor/scal/gaudi2_stream_pkts.h"
 
 namespace ggml {
 namespace gaudi {
 namespace mme {
-
 // Gaudi2 MME descriptor: 182 dwords = 728 B, as the h565/h571 records carry it.
 constexpr uint32_t desc_dwords = 182;
 constexpr uint32_t desc_bytes  = desc_dwords * 4;
@@ -133,6 +142,191 @@ bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t 
                         uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
                         std::string * error = nullptr);
 
+// ---------------------------------------------------------------------------
+// h597 — the submit half's device-free pieces.
+//
+// The h596 plan leaves the four operand bases and the sync-object address at 0
+// (the generator does not know them). Binding them is a pure data change, so it
+// lives here and is pinned by tests.
+//
+// The engine executes a *QMAN command buffer*, not the descriptor blob: the CB
+// is WREG_BULK(0xB008, 182 dwords) + WREG_32(0xB004, 0x3FF) + NOP pad to 64 B,
+// 768 B total — the h289/h402/h108 form (mme-code-research §11.30/§11.108).
+// ---------------------------------------------------------------------------
+
+// the MME register aperture inside the engine's 64 KB CB window (low 16 bits)
+constexpr uint32_t mme_desc_reg = 0xB008;  // MmeDescWrapper.desc  (CMD is +0xB004)
+constexpr uint32_t mme_cmd_reg  = 0xB004;  // MmeDescWrapper.cmd
+constexpr uint32_t mme_cmd_val  = 0x3FF;   // descSel=0 | aguIn|eu|ap|aguOut status bits
+constexpr uint32_t mme_cb_bytes = 768;
+
+// Where the two engines' operand addresses go, in the descriptor's own dwords:
+//   0x000 baseAddrCOut1  (C + one output row — the odd-row phase, §11.106/107)
+//   0x008 baseAddrCOut0  (C base)
+//   0x010 baseAddrA      (fp16 A, [M][K], K contiguous)
+//   0x018 baseAddrB      (fp16 B, [N][K], K contiguous)
+//   0x144 syncObject.so0Addr (low 32 bits of the SOB the engine signals)
+struct seam_operands {
+    uint64_t a     = 0;  // fp16 A: M x K, K contiguous
+    uint64_t b     = 0;  // fp16 B: N x K, K contiguous
+    uint64_t c     = 0;  // fp16 C: M x N, N contiguous
+    uint32_t sob32 = 0;  // so0Addr, e.g. smsync::sob_addr(dcore, 0x400) & 0xFFFFFFFF
+    bool     bind_sob = true;
+};
+
+// Patch the operand bases and the SOB address into both engine descriptors and
+// recompute their md5s and the trace line, so the printed identity is the bytes
+// that are actually dispatched. A zero operand base, or any of them not 4-byte
+// aligned, is refused (the MME would fault at a VA the host cannot see).
+bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string * error = nullptr);
+
+// Emit the 768-B QMAN CB carrying one descriptor blob. Returns the byte count
+// written, or 0 when out_bytes is too small.
+uint32_t build_mme_cb(uint8_t * out, size_t out_bytes, const uint32_t * desc_words);
+
+// The card half (defined below, inline): bind -> build/publish both CBs into
+// the launcher's scratch -> gaudi_dispatch_ecb_raw (static_chunks = 2, engine
+// offset 1, ssc = 1) -> wait for the engine's sync object to move. `wall_us`
+// receives submit -> signal in microseconds. Returns false on any planning/
+// copy/dispatch failure or a completion timeout.
+//
+// Why inline: the h597 card rung lives in gaudi-bringup, which links the
+// launcher/transport sources but not gaudi-ops.cpp (its CMake target is not
+// ours to edit this lane). One definition, no link order to get wrong.
+
 } // namespace mme
+
+class launcher;
+
+inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
+                                uint64_t * wall_us = nullptr, std::string * error = nullptr);
+
+namespace detail {
+
+// the engine's completion sign: it increments the descriptor's sync object
+// (so0Addr, dword 0x144) once per list. There is no CS on the raw ECB
+// carrier, so this read is the witness (the h495 probes' `rd()` path).
+inline bool mme_sob_read(int fd, uint32_t sob32, uint32_t * out) {
+    hl_debug_args mode{};
+    mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+    mode.enable = 1;
+    hlthunk_debug(fd, &mode);
+    hl_debug_params_read_block rb{};
+    // so0Addr is the low 32 bits of an SM object address; dcore0's block is
+    // 0x1000007FFC100000, so the full address is that OR the low bits.
+    rb.cfg_address = 0x1000007FFC000000ull | (uint64_t) (sob32 & 0x0FFFFFFFu);
+    rb.user_address = (uint64_t) (uintptr_t) out;
+    rb.size         = 4;
+    hl_debug_args d{};
+    d.op         = GAUDI_HL_DEBUG_OP_READBLOCK;
+    d.input_ptr  = (uint64_t) (uintptr_t) &rb;
+    d.input_size = sizeof(rb);
+    return hlthunk_debug(fd, &d) == 0;
+}
+
+}  // namespace detail
+
+inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
+                                uint64_t * wall_us, std::string * error) {
+    const int fd = l.device_fd();
+    auto fail = [&](const char * what) {
+        if (error != nullptr) {
+            *error = what;
+        }
+        std::fprintf(stderr, "ggml-gaudi: mme-mulmat seam: %s\n", what);
+        return false;
+    };
+    if (fd < 0) {
+        return fail("no device fd");
+    }
+    if (shape.m == 0 || shape.n == 0 || shape.k == 0) {
+        return fail("empty shape");
+    }
+
+    using namespace mme;
+    const uint32_t recipe_base_offset = 0x820;
+    const size_t   cb_span   = (size_t) recipe_base_offset + seam_engine_stride + mme_cb_bytes;
+    const uint64_t cb_base   = l.scratch_slot(3, cb_span);  // slot, not size: C may share a size
+    if (cb_base == 0) {
+        return fail("no CB scratch");
+    }
+
+    seam_plan plan;
+    if (!plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan, error)) {
+        return fail("descriptor plan failed");
+    }
+    if (!bind_seam_operands(&plan, ops, error)) {
+        return fail("operand binding refused");
+    }
+    // h597 — the both-engines control (§11.108). GGML_GAUDI_MME_ENG1=0
+    // publishes engine 0's descriptor to BOTH chunks, so the control must cover
+    // exactly half the output; same binary, same operands.
+    {
+        const char * e1 = std::getenv("GGML_GAUDI_MME_ENG1");
+        if (e1 != nullptr && e1[0] == '0' && e1[1] == '\0') {
+            std::memcpy(plan.desc[1], plan.desc[0], desc_bytes);
+            std::fprintf(stderr, "ggml-gaudi: mme-mulmat seam: ENGINE-1 CONTROL (descriptor 0 in both chunks)\n");
+        }
+    }
+    // The engine's input is a QMAN command buffer per engine, 768 B each.
+    uint8_t cb[mme_cb_bytes];
+    for (uint32_t e = 0; e < engine_nr; ++e) {
+        const uint32_t n = build_mme_cb(cb, sizeof(cb), plan.desc[e]);
+        if (n != mme_cb_bytes) {
+            return fail("CB build failed");
+        }
+        if (!gaudi_session_copy_h2d(fd, plan.cb_va[e], cb, n)) {
+            return fail("CB publish failed");
+        }
+    }
+    std::fprintf(stderr, "%s\n", plan.trace);
+
+    uint32_t sob_before = 0;
+    if (!detail::mme_sob_read(fd, ops.sob32, &sob_before)) {
+        return fail("SOB read before dispatch failed");
+    }
+
+    gaudi_raw_dispatch raw = {};
+    raw.present            = 1;
+    raw.cb_bytes           = mme_cb_bytes;  // the QMAN CB, not the descriptor
+    raw.cb_dev_va          = plan.cb_va[0];
+    raw.engine_group       = SCHED_GROUP_MME_COMPUTE;
+    raw.qid                = GAUDI2_QID_DCORE0_MME_0_0;
+    raw.target_value       = 5;
+    raw.cmpt_group_index   = 0;
+    raw.recipe_base_index  = RECIPE_IDX_PATCHING;
+    raw.recipe_base_offset = plan.recipe_base_offset;
+    raw.cpu_index          = 0xFE;  // CPU_INDEX_ALL; the static chunks carry the engine tags
+    raw.static_chunks                     = plan.static_chunks;
+    raw.static_ecb_list_eng_offset_chunks = plan.static_ecb_list_eng_offset_chunks;
+    raw.single_static_chunk               = plan.single_static_chunk;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!gaudi_dispatch_ecb_raw(fd, raw)) {
+        return fail("raw dispatch failed");
+    }
+
+    // Bounded wait on the engine's own signal. This carrier has no host-side CG
+    // wait, so a stall here IS the plan's Item-2 falsifier.
+    const auto deadline = t0 + std::chrono::seconds(2);
+    uint32_t   sob_now  = sob_before;
+    while (sob_now == sob_before && std::chrono::steady_clock::now() < deadline) {
+        if (!detail::mme_sob_read(fd, ops.sob32, &sob_now)) {
+            return fail("SOB read during the wait failed");
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    if (wall_us != nullptr) {
+        *wall_us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+    }
+    if (sob_now == sob_before) {
+        return fail("completion STALLED: the SOB did not move in 2 s");
+    }
+    std::fprintf(stderr, "ggml-gaudi: mme-mulmat seam RETIRED M=%u N=%u K=%u sob %u->%u wall=%llu us\n",
+                 shape.m, shape.n, shape.k, sob_before, sob_now,
+                 (unsigned long long) (wall_us != nullptr ? *wall_us : 0));
+    return true;
+}
+
 } // namespace gaudi
 } // namespace ggml

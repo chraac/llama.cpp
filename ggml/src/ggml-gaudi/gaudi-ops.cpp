@@ -32,14 +32,18 @@
 #include "gaudi-host-map.h"
 #include "gaudi-mme-desc.h"  // h596: the `abt` emitter + the claim seam's plan
 #include "gaudi-q8-kernel-name.h"
+#include "gaudi-qids.h"  // h597: gaudi2_qid_dcore for the MME sync-object address
 #include "gaudi-repack.h"
+#include "gaudi-scal-sync.h"  // h597: smsync::sob_addr (the seam's completion witness)
 #include "gaudi-timing.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <tuple>
 
 // Debug knobs arrive through docker compose, which forwards unset variables as
@@ -2354,18 +2358,20 @@ static const char * gemv_kernel_name(uint32_t rows) {
     }
 }
 
-// h596 — the GGML_GAUDI_MME_MUL_MAT claim seam. One contiguous fp16 MUL_MAT is
-// planned as the two `abt` engine descriptors (h571: B fcd = K), published as
-// the raw carrier's two CBs (chunk 0 at recipe_base_offset 0x820, chunk 1 at
-// +0x400) and handed to gaudi_dispatch_ecb_raw with static_chunks = 2. Off by
-// default (absent/empty env = OFF, h596's off arm); real device only (the mock
-// CPU-computes a fixed kernel set and has no scal-ccb transport). h21's rule:
-// an engaged claim prints a trace line naming the seam, both CB VAs and both
-// descriptor md5s — a claimed op with no trace line is a no-op.
-//
-// Card-free this proves the descriptor form and the carrier plan; the operand
-// bases (A f16 scratch, B fp16 plane, C) and the A/C staging are the card run's
-// to wire (h597's submit path) — the generator leaves baseAddr{A,B,COut} at 0.
+// h597 — the card half of the MME MUL_MAT seam is inline in gaudi-mme-desc.h
+// (mme_submit_fp16_abt): it is shared with the card bring-up rung, whose CMake
+// target links the transport but not this TU. The claim below is the ggml side
+// of the same seam.
+
+// h596/h597 — the GGML_GAUDI_MME_MUL_MAT claim seam. One contiguous fp16
+// MUL_MAT is planned as the two `abt` engine descriptors, the f32 activation is
+// cast into a f16 scratch by the shipped K15 cast kernel, the fp16 output plane
+// is read back and widened into the f32 destination, and the pair is submitted
+// through mme_submit_fp16_abt. Off by default (absent/empty env = OFF). Real
+// device only (the mock CPU-computes a fixed kernel set and has no scal-ccb
+// transport). h21's rule: an engaged claim prints a trace line naming the seam,
+// both CB VAs and both descriptor md5s — a claimed op with no trace line is a
+// no-op.
 static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, ggml_tensor * dst,
                               uint32_t n, uint32_t k, uint32_t n_tok) {
     if (!env_on("GGML_GAUDI_MME_MUL_MAT")) {
@@ -2381,52 +2387,71 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     if (fd < 0 || n == 0 || k == 0 || n_tok == 0) {
         return false;
     }
+    const ggml_tensor * x = dst->src[1];
+    if (x == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(w)) {
+        return false;
+    }
     using namespace ggml::gaudi;
 
-    const uint32_t recipe_base_offset = 0x820;  // the MME pair's chunk 0 (CB +0x820)
-    const size_t   cb_bytes = (size_t) recipe_base_offset + mme::seam_engine_stride + mme::desc_bytes;
-    const uint64_t cb_base_va = l.scratch(cb_bytes);
-    if (cb_base_va == 0) {
-        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: no CB scratch for %zu B\n", cb_bytes);
+    // A: the f32 activation -> f16 by the shipped cast kernel (device side, the
+    // K15 body), into a scratch plane the MME reads as [n_tok][k].
+    // Scratch is keyed by SIZE: A, C and the CB get distinct slots, or two of
+    // them would alias and the engine would write C over the plane it reads.
+    const size_t a_bytes = (size_t) k * n_tok * 2u;
+    const size_t a_alloc = (a_bytes + 0xFFFFFu) & ~(size_t) 0xFFFFFu;
+    const uint64_t a_va  = l.scratch_slot(1, a_alloc);
+    if (a_va == 0 || !desc_cast_f32_f16(l, x, a_va, k, n_tok)) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast failed\n");
+        return false;
+    }
+    // The MME dispatch rides the scal stream, not the launcher's CS: drain the
+    // cast first or a batched/pipelined launcher would let the engine read A
+    // before the TPC wrote it.
+    if (l.synchronize() != 0) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast did not drain\n");
+        return false;
+    }
+    // C: the MME stores fp16 (the full-store dtype, §11.96); dst is f32.
+    const size_t c_bytes = (size_t) n * n_tok * 2u;
+    const uint64_t c_va  = l.scratch_slot(2, c_bytes);
+    if (c_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: no C scratch\n");
+        return false;
+    }
+    const uint64_t b_va = gaudi_tensor_addr(w, fd);
+    if (b_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: weight has no device address\n");
+        return false;
+    }
+    const uint32_t sob32 = (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), 0x400) &
+                                      0xFFFFFFFFull);
+
+    mme::desc_shape    shape = { n_tok, n, k };
+    mme::seam_operands ops   = { a_va, b_va, c_va, sob32, /*bind_sob=*/true };
+    uint64_t           wall  = 0;
+    std::string        err;
+    if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err)) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: submit: %s\n", err.empty() ? "(no reason)" : err.c_str());
         return false;
     }
 
-    mme::seam_plan plan;
-    std::string    err;
-    const mme::desc_shape shape = { n_tok, n, k };
-    if (!mme::plan_fp16_abt_pair(shape, cb_base_va, recipe_base_offset, /*cb_buffer=*/nullptr, cb_bytes,
-                                 &plan, &err)) {
-        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: plan failed: %s\n",
-                       err.empty() ? "(no reason reported)" : err.c_str());
+    // fp16 C -> f32 dst. The engine has signalled, so the plane is complete.
+    std::vector<uint16_t> c16(c_bytes / 2u);
+    if (!gaudi_session_copy_d2h(fd, c16.data(), c_va, c_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: C read-back failed\n");
         return false;
     }
-    // Publish the two descriptor blobs into the CB scratch (h2d copy, card path).
-    for (uint32_t e = 0; e < mme::engine_nr; ++e) {
-        if (!gaudi_session_copy_h2d(fd, plan.cb_va[e], plan.desc[e], mme::desc_bytes)) {
-            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: publish chunk %u failed\n", e);
-            return false;
-        }
+    std::vector<float> c32(c16.size());
+    for (size_t i = 0; i < c16.size(); ++i) {
+        c32[i] = ggml_fp16_to_fp32(c16[i]);
     }
-    GGML_LOG_INFO("%s\n", plan.trace);
-
-    gaudi_raw_dispatch raw = {};
-    raw.present            = 1;
-    raw.cb_bytes           = plan.cb_bytes;
-    raw.cb_dev_va          = plan.cb_va[0];
-    raw.engine_group       = SCHED_GROUP_MME_COMPUTE;
-    raw.qid                = GAUDI2_QID_DCORE0_MME_0_0;
-    raw.target_value       = 5;
-    raw.cmpt_group_index   = 0;
-    raw.recipe_base_index  = RECIPE_IDX_PATCHING;
-    raw.recipe_base_offset = plan.recipe_base_offset;
-    raw.cpu_index          = 0xFE;  // CPU_INDEX_ALL
-    raw.static_chunks                     = plan.static_chunks;
-    raw.static_ecb_list_eng_offset_chunks = plan.static_ecb_list_eng_offset_chunks;
-    raw.single_static_chunk               = plan.single_static_chunk;
-    if (!gaudi_dispatch_ecb_raw(fd, raw)) {
-        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: raw dispatch failed\n");
+    if (!gaudi_session_copy_h2d(fd, gaudi_tensor_addr(dst, fd), c32.data(), c32.size() * sizeof(float))) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: dst write failed\n");
         return false;
     }
+    GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s wall=%llu us (A 0x%llx B 0x%llx C 0x%llx)\n",
+                  dst->name, (unsigned long long) wall, (unsigned long long) a_va,
+                  (unsigned long long) b_va, (unsigned long long) c_va);
     return true;
 }
 

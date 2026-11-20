@@ -227,8 +227,7 @@ desc_layout get_desc_layout() {
 
 bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
                         uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
-                        std::string * error) {
-    if (out == nullptr) {
+                        std::string * error) {    if (out == nullptr) {
         return false;
     }
     // value-initialise rather than memset: seam_plan holds desc_shape, whose
@@ -273,6 +272,94 @@ bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t 
                   out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
     return true;
 }
+
+// h597 — bind the operand bases. The offsets come from offsetof on the vendored
+// struct (never re-declared), so a layout drift is a compile-time failure.
+static void bind_seam_operands_impl(seam_plan * plan, const seam_operands & ops) {
+    using D = Gaudi2::Mme::Desc;
+    const uint32_t dw_cout1 = static_cast<uint32_t>(offsetof(D, baseAddrCOut1) / 4);
+    const uint32_t dw_cout0 = static_cast<uint32_t>(offsetof(D, baseAddrCOut0) / 4);
+    const uint32_t dw_a     = static_cast<uint32_t>(offsetof(D, baseAddrA) / 4);
+    const uint32_t dw_b     = static_cast<uint32_t>(offsetof(D, baseAddrB) / 4);
+    const uint32_t dw_sob   = static_cast<uint32_t>((offsetof(D, syncObject) +
+                                                  offsetof(Gaudi2::Mme::MmeSyncObject, so0Addr)) / 4);
+    static_assert(offsetof(D, baseAddrCOut1) == 0x000, "baseAddrCOut1 is no longer dword 0");
+    static_assert(offsetof(D, baseAddrCOut0) == 0x008, "baseAddrCOut0 is no longer dword 2");
+    static_assert(offsetof(D, baseAddrA) == 0x010, "baseAddrA is no longer dword 4");
+    static_assert(offsetof(D, baseAddrB) == 0x018, "baseAddrB is no longer dword 6");
+    static_assert(offsetof(D, syncObject) == 0x140, "the sync object is no longer at 0x140");
+
+    // COut1 is the odd-row phase: one output row past the base (§11.106 §11.107,
+    // the same value the h402/h571 probe patches). Every other base is exact.
+    const uint64_t cout1 = ops.c + 2ull * plan->shape.n;
+    for (uint32_t e = 0; e < engine_nr; ++e) {
+        uint32_t * d = plan->desc[e];
+        std::memcpy(&d[dw_cout1], &cout1, 8);
+        std::memcpy(&d[dw_cout0], &ops.c, 8);
+        std::memcpy(&d[dw_a], &ops.a, 8);
+        std::memcpy(&d[dw_b], &ops.b, 8);
+        if (ops.bind_sob) {
+            std::memcpy(&d[dw_sob], &ops.sob32, 4);
+        }
+        ecb::md5_hex(reinterpret_cast<const uint8_t *>(d), desc_bytes, plan->md5[e]);
+    }
+    std::snprintf(plan->trace, sizeof(plan->trace),
+                  "ggml-gaudi: mme-mulmat seam BOUND M=%u N=%u K=%u A=0x%llx B=0x%llx C=0x%llx C1=0x%llx "
+                  "sob=0x%08x cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s ssc=%u",
+                  plan->shape.m, plan->shape.n, plan->shape.k, (unsigned long long) ops.a,
+                  (unsigned long long) ops.b, (unsigned long long) ops.c, (unsigned long long) cout1,
+                  ops.sob32, (unsigned long long) plan->cb_va[0], plan->md5[0],
+                  (unsigned long long) plan->cb_va[1], plan->md5[1], plan->single_static_chunk);
+}
+
+bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string * error) {
+    if (plan == nullptr) {
+        return false;
+    }
+    if (ops.a == 0 || ops.b == 0 || ops.c == 0) {
+        if (error != nullptr) {
+            *error = "an operand base is 0 (would fault the MME at VA 0)";
+        }
+        return false;
+    }
+    if ((ops.a & 3u) != 0 || (ops.b & 3u) != 0 || (ops.c & 3u) != 0) {
+        if (error != nullptr) {
+            *error = "an operand base is not 4-byte aligned";
+        }
+        return false;
+    }
+    bind_seam_operands_impl(plan, ops);
+    return true;
+}
+
+uint32_t build_mme_cb(uint8_t * out, size_t out_bytes, const uint32_t * desc_words) {
+    // packet_wreg_bulk: { dword count / 2, ctl } then the payload; ctl's low
+    // byte is the 16-bit CB-relative register, the opcode sits in bits 24-28.
+    // Then packet_wreg32: { value, ctl }. The h289 emitter pads with 2-dword
+    // NOP packets ({0, opcode 0xA << 24}) up to the 64-B command alignment.
+    const uint32_t bulk_dw = 2u + desc_dwords;
+    const uint32_t total   = bulk_dw + 2u;
+    const uint32_t padded  = (total + 15u) & ~15u;  // pad to 64 B with 2-dword NOPs
+    if (out == nullptr || desc_words == nullptr || out_bytes < (size_t) padded * 4u) {
+        return 0;
+    }
+    uint32_t * w = reinterpret_cast<uint32_t *>(out);
+    w[0] = desc_dwords / 2u;
+    w[1] = (2u << 24) | ((mme_desc_reg & 0xFFFFu) << 8);
+    std::memcpy(&w[2], desc_words, desc_bytes);
+    w[bulk_dw]     = mme_cmd_val;
+    w[bulk_dw + 1] = (1u << 24) | ((mme_cmd_reg & 0xFFFFu) << 8);
+    for (uint32_t i = total; i < padded; i += 2) {
+        w[i]     = 0u;
+        w[i + 1] = 0x0A000000u;
+    }
+    const uint32_t bytes = padded * 4u;
+    if ((bytes % 64u) != 0u) {
+        return 0;  // the engine's command alignment
+    }
+    return bytes;
+}
+
 
 } // namespace mme
 } // namespace gaudi
