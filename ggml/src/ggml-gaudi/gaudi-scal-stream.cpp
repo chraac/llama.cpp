@@ -473,6 +473,27 @@ bool scal_stream::submit_packet(const void * pkt, uint32_t size, std::string * e
 
 namespace {
 
+// h626 arm S: the ring's stream id is a variable. `CCB_DEFAULT_STREAM_ID = 31`
+// is a legal index in the FW's 32-entry ccb[] table, but the Gaudi2 config only
+// instantiates ids 0..14 on compute_media_scheduler (scal/configs/gaudi2/
+// default.json:456-518), so there is no ccb[31] for the FW to stage — the PI
+// write is accepted and nothing is fetched. This lets a run name an *instantiated*
+// stream instead. Opt-in and absent/empty by default, so the shipped program and
+// every existing byte are unchanged.
+static uint32_t ring_stream_id() {
+    const char * v = std::getenv("GGML_GAUDI_MME_STREAM");
+    if (v != nullptr && v[0] != '\0') {
+        char *              end = nullptr;
+        const unsigned long id  = std::strtoul(v, &end, 0);
+        if (end != v && id < SCHED_ARC_MAX_STREAMS) {
+            return (uint32_t) id;
+        }
+        GGML_LOG_WARN("ggml-gaudi: scal-stream: ignoring GGML_GAUDI_MME_STREAM='%s' (need 0..%u)\n", v,
+                      SCHED_ARC_MAX_STREAMS - 1);
+    }
+    return CCB_DEFAULT_STREAM_ID;
+}
+
 // The fields one ccb-ring dispatch needs. `target_value == 0` = no barrier
 // packets (today's TPC program); otherwise the ALLOC/DISPATCH barrier pair is
 // spliced in with `engine_group` as its only group.
@@ -520,7 +541,7 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
     }
     if (!ss->registered()) {
         std::string reg_err;
-        if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &reg_err)) {
+        if (!ss->register_ring(ring_stream_id(), &reg_err)) {
             GGML_LOG_ERROR("ggml-gaudi: scal-stream: ring registration failed: %s\n",
                            reg_err.empty() ? "(no reason reported)" : reg_err.c_str());
             return false;
