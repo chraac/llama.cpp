@@ -17800,6 +17800,39 @@ int rung_mme_mulmat() {
         printf("[MMEMAT] MME_CTRL status=0x%08x CMD=0x%08x desc0=0x%08x "
                "(h505: executed 0x83ff / fetched-only 0x3ff / nothing 0)\n",
                reg[0], reg[1], reg[2]);
+        // h616: the dcore0 QMAN CQ / PQ surface (base 0x1000007FFC0C0000,
+        // the offsets mme_qman_sample names). CQ_TSZ/CQ_PTR flat = the CB never
+        // landed in the engine's completion queue (the CLOSE branch); PQ_PI >
+        // PQ_CI means the CP holds an unconsumed push (staged but not fetched).
+        static const struct {
+            uint32_t     off;
+            const char * name;
+        } qregs[] = {
+            { 0xA1B0, "CQ_TSZ" }, { 0xA1C4, "CQ_PTR" }, { 0xA080, "PQ_PI" },
+            { 0xA090, "PQ_CI" },  { 0xA368, "CP_STS0" },
+        };
+        const uint64_t qbase = 0x1000007FFC0C0000ull;  // dcore0 MME QMAN DCCM
+        printf("[MMEMAT] QMAN:");
+        for (const auto & r : qregs) {
+            hl_debug_args mode{};
+            mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+            mode.enable = 1;
+            hlthunk_debug(fd, &mode);
+            uint32_t                   v = 0xDEADBEEFu;
+            hl_debug_params_read_block rb{};
+            rb.cfg_address  = qbase + (uint64_t) r.off;
+            rb.user_address = (uint64_t) (uintptr_t) &v;
+            rb.size         = 4;
+            hl_debug_args d{};
+            d.op         = GAUDI_HL_DEBUG_OP_READBLOCK;
+            d.input_ptr  = (uint64_t) (uintptr_t) &rb;
+            d.input_size = sizeof(rb);
+            if (hlthunk_debug(fd, &d) != 0) {
+                v = 0xDEADBEEFu;
+            }
+            printf(" %s=0x%08x", r.name, v);
+        }
+        printf("\n");
     }
 
     // read C back regardless: a stalled submit that still wrote C is a distinct

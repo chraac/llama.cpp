@@ -533,6 +533,19 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
     const uint32_t stat_core = dyn_core + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
     uint8_t *      area      = ss->ecb_area();
     const bool     two_chunk = c.static_chunks >= 2;
+    // h616 arm D — the production launch-program SHAPE (the PROGRAM ONLY; the
+    // ECB lists stay where the seam put them, in ss->ecb_area()). Absent/empty
+    // = today's bytes exactly. "production" = 4 recipe bases over 2 groups, an
+    // alloc barrier of target 36 over 4 group types, a 4-group dispatch
+    // barrier, and two dispatches MME-then-TPC (the second pair is inert: the
+    // static list carries ZERO descriptors, so it names no kernel and the TPC
+    // CP has nothing to execute). "production-fence" additionally appends
+    // Item 2's FENCE_INC_IMMEDIATE + trailing release-only barrier.
+    const char * shape_env        = std::getenv("GGML_GAUDI_MME_SHAPE");
+    const bool   shape_production = shape_env != nullptr &&
+                                  (std::strcmp(shape_env, "production") == 0 ||
+                                   std::strcmp(shape_env, "production-fence") == 0);
+    const bool   shape_fence = shape_env != nullptr && std::strcmp(shape_env, "production-fence") == 0;
     if (two_chunk) {
         // h586: the MME pair — two 256-B static chunks, one descriptor each,
         // chunk 0 tagged cpu_index 0 at recipe_base_offset (CB +0x820) and
@@ -564,6 +577,29 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
         }
     }
 
+    // h616 arm D — the second (TPC) dynamic/static pair, in the SAME ECB area,
+    // past the 512-B two-chunk MME static pair: dyn @ +0x400, stat @ +0x500.
+    // The static list carries ZERO descriptors (LIST_SIZE + NOP only) so it is
+    // inert; the dynamic list is the plain 128-B header.
+    uint32_t dyn2_core  = 0;
+    uint32_t stat2_core = 0;
+    if (shape_production) {
+        if (ss->ecb_area_size() < 6 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE) {
+            GGML_LOG_ERROR("ggml-gaudi: scal-stream: ECB area too small for the production shape (%u B)\n",
+                           ss->ecb_area_size());
+            return false;
+        }
+        uint8_t *      area2       = area + 4 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+        const uint32_t area2_bytes = ss->ecb_area_size() - 4 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+        if (ecb::build_dynamic_ecb_list(area2, area2_bytes) == 0 ||
+            ecb::build_static_ecb_list(area2 + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                       area2_bytes - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, nullptr, 0) == 0) {
+            return false;
+        }
+        dyn2_core  = dyn_core + 4 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+        stat2_core = dyn2_core + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+    }
+
     ecb::compute_launch launch = {};
     launch.recipe_base            = c.cb_dev_va - c.recipe_base_offset;
     launch.recipe_base_index      = c.recipe_base_index;
@@ -591,10 +627,57 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
         launch.barriers.dispatch.engine_group_type[0]  = c.group;
     }
 
-    uint8_t program[ecb::LAUNCH_PROGRAM_BARRIER_SIZE] = {};
-    const uint32_t n = ecb::build_compute_launch(program, sizeof(program), launch);
+    if (shape_production) {
+        // arm D overrides the seam's target-5 / one-group barriers with
+        // production's: alloc target 36 over the four engine-group types
+        // {0,1,2,3}, a 4-group dispatch barrier, and the second (TPC) pair.
+        launch.barriers.present                        = 1;
+        launch.barriers.alloc.comp_group_index         = c.cmpt_group_index;
+        launch.barriers.alloc.target_value             = 36;
+        launch.barriers.alloc.rel_so_set               = 1;
+        launch.barriers.alloc.allocate_so_set          = 1;
+        launch.barriers.alloc.num_engine_group_type    = 4;
+        launch.barriers.dispatch.num_engine_group_type = 4;
+        for (uint32_t i = 0; i < 4; ++i) {
+            launch.barriers.alloc.engine_group_type[i]    = (uint8_t) i;
+            launch.barriers.dispatch.engine_group_type[i] = (uint8_t) i;
+        }
+        launch.production.present                = 1;
+        launch.production.engine_group           = SCHED_GROUP_TPC_COMPUTE;
+        launch.production.dynamic_list_core_addr = dyn2_core;
+        launch.production.static_list_core_addr  = stat2_core;
+        launch.production.static_list_bytes      = ECB_CHUNK_SIZE;
+        launch.production.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
+    }
+
+    // The production program is 84 B; the fence arm adds 4 (FENCE_INC) + 12
+    // (release-only barrier) = 100 B. The smaller default forms (28 / 76 B)
+    // emit exactly their own byte count from this buffer, unchanged.
+    uint8_t        program[ecb::LAUNCH_PROGRAM_PRODUCTION_SIZE + 16] = {};
+    uint32_t       n = ecb::build_compute_launch(program, sizeof(program), launch);
     if (n == 0) {
         return false;
+    }
+    if (shape_fence) {
+        // Item 2 (§11.104.1's recipe): SCHED_CMD_FENCE_INC_IMMEDIATE (opcode 4,
+        // fence 0) after the dispatch barrier, then the trailing release-only
+        // barrier — dword0 0x10800A06 (opcode 6, target 5, rel=1, alloc=0, one
+        // MME group), dword2 = the Gaudi3 trailer 1.
+        put_u32(program, n, SCHED_CMD_FENCE_INC_IMMEDIATE & 0x1Fu);
+        n += 4;
+        ecb::alloc_barrier rel{};
+        rel.comp_group_index      = 0;
+        rel.target_value          = 5;
+        rel.rel_so_set            = 1;
+        rel.allocate_so_set       = 0;
+        rel.num_engine_group_type = 1;
+        rel.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;
+        const uint32_t nr = ecb::build_alloc_barrier_v2(program + n, sizeof(program) - n, rel);
+        if (nr == 0) {
+            return false;
+        }
+        n += nr;
+        GGML_LOG_INFO("ggml-gaudi: scal-stream: arm D fence+release appended, program %u B\n", n);
     }
     std::string submit_err;
     if (!ss->submit_packet(program, n, &submit_err)) {

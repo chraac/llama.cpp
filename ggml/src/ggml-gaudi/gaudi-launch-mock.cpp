@@ -98,6 +98,21 @@ static void gaudi_mock_dump_raw(const gaudi_launch_desc & d) {
                       r.recipe_base_offset, w0_0, r.recipe_base_offset + 0x400, w0_1);
         GGML_LOG_INFO("[gaudi-raw] chunk1 cb md5=%s\n", md5_1);
     }
+    // h616 arm D — the production launch-program shape lives in the scal-stream
+    // dispatch (gaudi-scal-stream.cpp), not in this raw struct, so the mock
+    // cannot dump its bytes; it names the env-selected shape here so a
+    // card-free run records which program the process would have submitted.
+    {
+        const char * shape = getenv("GGML_GAUDI_MME_SHAPE");
+        if (shape != nullptr && shape[0] != '\0') {
+            const bool prod  = strcmp(shape, "production") == 0 || strcmp(shape, "production-fence") == 0;
+            const bool fence = strcmp(shape, "production-fence") == 0;
+            GGML_LOG_INFO("[gaudi-raw] mme_shape=%s production=%d fence=%d "
+                          "(4 bases / 2 groups / alloc target 36 over 4 groups / 2 dispatches%s)\n",
+                          shape, prod ? 1 : 0, fence ? 1 : 0,
+                          fence ? " + FENCE_INC + release-only barrier" : "");
+        }
+    }
 }
 
 // h224 2b: the logical descriptor dump (dump-only). test-backend-ops never
