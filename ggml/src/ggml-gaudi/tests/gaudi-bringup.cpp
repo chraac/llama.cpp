@@ -17667,6 +17667,25 @@ int rung_mme_mulmat() {
         return 1;
     }
 
+    // h626 arm F: the seam runs no scal init, and this rung has never run one
+    // either — so no scheduler firmware is loaded in the process and nothing can
+    // stage the CB, whatever stream it names. (The mme_hello_mul guide says so
+    // outright: "Without the chain the log must still say 'no scal init in this
+    // process, expect no consumption'.") This opt-in runs the H4 fw bring-up on
+    // THIS fd first, exactly as GAUDI_MME_CHAIN does for mme_hello_mul, and
+    // keeps the resource owner alive through the submit.
+    fw_bringup_state fwst;
+    if (env_flag("GAUDI_MMEMAT_SCAL")) {
+        mme_print_fw_state("[MMEMAT SCAL] fw before init", fd);
+        const fw_bringup_init_result fwres = fw_bringup_init(fd, fwst);
+        mme_print_fw_state("[MMEMAT SCAL] fw after init", fd);
+        printf("[MMEMAT SCAL] init steps 0x%x rc %d -> %s\n", fwres.steps, fwres.rc,
+               fwres.rc == 0 ? "PASS" : "FAIL (submit still runs: the dispatch is the variable)");
+    } else {
+        printf("[MMEMAT] no scal init in this process (GAUDI_MMEMAT_SCAL=1 adds it); "
+               "expect no consumption\n");
+    }
+
     const char * arm_env = getenv("GAUDI_MMEMAT_ARM");
     const std::string arm = (arm_env != nullptr && arm_env[0] != '\0') ? arm_env : "num";
     uint32_t M = env_u32("GAUDI_MMEMAT_M", 512);
