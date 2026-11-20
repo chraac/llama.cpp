@@ -105,13 +105,20 @@ scal_stream::~scal_stream() {
 }
 
 scal_stream * scal_stream::acquire(int fd, std::string * err) {
-    // Tear every stream down from an atexit handler rather than from the
-    // registry's static destructor: teardown calls back into hlthunk (unmap,
-    // debug-mode release), and under the stub those land in another shared
-    // object's statics that may already be gone. Registering here — after the
-    // registry static exists, before any other late atexit — means the handler
-    // runs first, while everything is still alive; the registry is empty by
-    // the time it is destroyed.
+    // h612: CONSTRUCT the mutex and the registry before registering the exit
+    // hook. atexit handlers and function-local-static destructors share one
+    // LIFO exit list (glibc __cxa_atexit), so registration order is the
+    // reverse of teardown order: a hook registered LAST runs FIRST. The old
+    // order registered the hook before either static existed, so at exit the
+    // registry's own destructor ran first (freeing every stream and the map's
+    // _Rb_tree nodes), and the hook then cleared the already-freed map --
+    // re-freeing a node: glibc's `double free detected in tcache 2` (a
+    // 0x40-byte std::map node). Constructing both statics first makes the hook
+    // run while they are alive; it empties the map, and the destructor that
+    // follows finds nothing. clear-on-empty is a no-op, so the exit path is
+    // single-owner and idempotent.
+    (void) registry_mutex();
+    (void) registry();
     static const bool atexit_hooked = [] {
         std::atexit([] {
             std::lock_guard<std::mutex> lock(registry_mutex());
