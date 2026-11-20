@@ -16637,6 +16637,26 @@ int rung_raw_dispatch() {
     printf("[H292] raw dispatch (seam on):\n");
     const int raw_rc = l->launch(raw);
 
+    // h586: the two-chunk carrier's dump. The same 768-B CB published twice —
+    // chunk 0 tagged cpu_index 0 at +0x820, chunk 1 tagged 1 at +0xC20. The
+    // mock's md5 reader addresses cb_dev_va and cb_dev_va + 0x400, so stage a
+    // padded copy instead of reading past cbb's 768-B vector.
+    {
+        std::vector<uint8_t> pair(0x400 + 768, 0);
+        const std::vector<uint8_t> & cb = cbb.bytes();
+        memcpy(pair.data(), cb.data(), cb.size());
+        memcpy(pair.data() + 0x400, cb.data(), cb.size());
+        gaudi_launch_desc raw2 = raw;
+        raw2.raw.cb_dev_va                         = (uint64_t) (uintptr_t) pair.data();
+        raw2.raw.static_chunks                     = 2;
+        raw2.raw.static_ecb_list_eng_offset_chunks = 1;
+        raw2.raw.single_static_chunk               = 1;
+        setenv("GGML_GAUDI_RAW_DISPATCH", "1", 1);
+        printf("[H586] raw dispatch (two-chunk carrier):\n");
+        const int raw2_rc = l->launch(raw2);
+        printf("[H586 RESULT] two_chunk_rc=%d\n", raw2_rc);
+    }
+
     // the seam-off refusal: the same raw form must not reach the carrier
     unsetenv("GGML_GAUDI_RAW_DISPATCH");
     printf("[H292] raw dispatch (seam off, expect refusal):\n");
