@@ -33,9 +33,14 @@
 #include "gaudi-completion.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-qids.h"
+#include "gaudi-scal-stream.h"  // h612: the ring is a member (complete type)
+#include "gaudi-sched-arc.h"    // h612: sched_arc_debug, owned per session
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
 
 namespace ggml::gaudi {
 
@@ -65,6 +70,16 @@ class hlthunk_session {
     bool attach(int fd);
     bool ok() const { return fd_ >= 0; }
     int  fd() const { return fd_; }
+
+    // h612: the per-fd scal ccb ring and the debug-mode refcount are members
+    // of this long-standing object. `stream(true, err)` creates the ring on
+    // first use; the ring is torn down by `release_stream()` / this object's
+    // destructor, in member order (stream before debug), never by an exit
+    // handler. `debug()` is the per-fd SET_MODE refcount.
+    scal_stream *     stream(bool create, std::string * err);
+    void              release_stream();
+    sched_arc_debug & debug() { return debug_; }
+    std::mutex &      submit_mutex() { return submit_mutex_; }
 
     const hlthunk_hw_ip_info & hw_ip() const { return hw_ip_; }
 
@@ -218,11 +233,22 @@ class hlthunk_session {
     uint32_t           launch_qid_ = gaudi2_tpc_qid(0);
     completion_db      comp_;               // sched-ARC path only
     bool               last_was_sched_ = false;
+
+    // h612: declared BEFORE stream_ so the ring (declared last) is destroyed
+    // first, while the debug holder its teardown releases into is still alive.
+    sched_arc_debug              debug_;
+    std::mutex                   submit_mutex_;  // one FIFO producer slot
+    std::unique_ptr<scal_stream> stream_;        // per-fd scal ccb ring, lazy
 };
 
 // process-wide per-fd session cache — buffer impls reach the session by the
 // fd they already carry; sessions never close the fds
 hlthunk_session & gaudi_session_for_fd(int fd);
+
+// non-creating lookup: nullptr when no session has been made for `fd` yet.
+// Used by teardown paths (scal_stream::release/find) that must not attach a
+// new session just to drop one.
+hlthunk_session * gaudi_session_peek(int fd);
 
 #if defined(__GNUC__) || defined(__clang__)
 // real session copies (gaudi-hlthunk-session.cpp, GNU/Clang: shares gaudi-cb)

@@ -89,10 +89,11 @@ submit_transport gaudi_submit_transport_from_env() {
 hlthunk_session::~hlthunk_session() {
     // the persistent copy CB is ours to release (one unmap, at teardown)
     free_cb(copy_cb_);
-    // an attached fd is owned by the device/backend, not the session
-    if (fd_ >= 0 && gaudi_sched_arc_debug_mode_active(fd_)) {
-        gaudi_sched_arc_debug_mode_release(fd_);
-    }
+    // h612: no fd lookup here. The scal ring (`stream_`) is destroyed after
+    // this body and releases its own SET_MODE hold into `debug_`, which is
+    // declared before it and therefore still alive; `debug_`'s destructor
+    // clears any residual hold. Looking the session up by fd would be unsafe
+    // while the session cache is itself being destroyed.
 }
 
 bool hlthunk_session::attach(int fd) {
@@ -750,19 +751,68 @@ bool hlthunk_session::copy_d2h_direct(void * dst, uint64_t src_va, size_t size) 
     return ok;
 }
 
-// per-fd session cache: magic static, never closes the fds (the device impl
-// owns them); a null entry keeps a default (ok()==false) session
-hlthunk_session & gaudi_session_for_fd(int fd) {
-    static std::map<int, std::unique_ptr<hlthunk_session>> sessions;
-    static std::mutex                                      mu;
+// per-fd session cache: one process-wide lookup, never closes the fds (the
+// device impl owns them); a null entry keeps a default (ok()==false) session.
+// (Tracked as the D10/D11 "state keyed by fd" debt: moving it behind the
+// device object is a registry-API change, not a teardown fix.)
+namespace {
 
-    std::lock_guard<std::mutex> lock(mu);
-    auto &                      entry = sessions[fd];
+std::map<int, std::unique_ptr<hlthunk_session>> & session_cache() {
+    static std::map<int, std::unique_ptr<hlthunk_session>> sessions;
+    return sessions;
+}
+
+std::mutex & session_cache_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+}  // namespace
+
+hlthunk_session & gaudi_session_for_fd(int fd) {
+    std::lock_guard<std::mutex> lock(session_cache_mutex());
+    auto &                      entry = session_cache()[fd];
     if (entry == nullptr) {
         entry = std::make_unique<hlthunk_session>();
         entry->attach(fd);
     }
     return *entry;
+}
+
+// h612: non-creating lookup for teardown paths (scal_stream::release/find must
+// not attach a session just to drop one).
+hlthunk_session * gaudi_session_peek(int fd) {
+    std::lock_guard<std::mutex> lock(session_cache_mutex());
+    auto it = session_cache().find(fd);
+    return it == session_cache().end() ? nullptr : it->second.get();
+}
+
+// h612: the per-fd scal ring, owned by this long-standing object. Created on
+// first use and destroyed by ~hlthunk_session (member order: ring before the
+// debug holder it releases into).
+scal_stream * hlthunk_session::stream(bool create, std::string * err) {
+    if (!create) {
+        return stream_.get();
+    }
+    if (stream_) {
+        return stream_.get();
+    }
+    if (!ok()) {
+        if (err != nullptr) {
+            *err = "scal stream: session has no device fd";
+        }
+        return nullptr;
+    }
+    std::unique_ptr<scal_stream> owned = scal_stream::create(fd_, &debug_, err);
+    if (!owned) {
+        return nullptr;
+    }
+    stream_ = std::move(owned);
+    return stream_.get();
+}
+
+void hlthunk_session::release_stream() {
+    stream_.reset();
 }
 
 bool gaudi_session_copy_h2d(int fd, uint64_t dst_va, const void * src, size_t size) {

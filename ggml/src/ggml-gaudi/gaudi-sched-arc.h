@@ -42,8 +42,30 @@
 #include "gaudi-hlthunk-shim.h"
 
 #include <cstdint>
+#include <mutex>
 
 namespace ggml::gaudi {
+
+// h612: the per-fd debug-mode refcount. hlthunk_debug's SET_MODE gate is per
+// fd, so the count lives on the fd's long-standing session object, not on a
+// process global; it is released in that object's destruction path (RAII), not
+// by an exit handler. Thread-safe (one mutex per holder).
+class sched_arc_debug {
+  public:
+    sched_arc_debug() = default;
+    sched_arc_debug(const sched_arc_debug &)             = delete;
+    sched_arc_debug & operator=(const sched_arc_debug &) = delete;
+    ~sched_arc_debug();
+
+    bool enter(int fd);
+    void release(int fd);
+    bool active() const;
+
+  private:
+    mutable std::mutex mutex_;
+    int                fd_   = -1;
+    uint32_t           refs_ = 0;
+};
 
 // Put the device into debug mode (idempotent, refcounted per fd: the device
 // session and the launcher own separate fds but share the one device-wide

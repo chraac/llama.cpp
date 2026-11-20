@@ -24,82 +24,82 @@
 
 #include "gaudi-sched-arc.h"
 
+#include "gaudi-hlthunk-session.h"  // h612: the per-fd session owns the debug state
+
 #include "ggml-impl.h"
 
-#include <map>
 #include <mutex>
 
 namespace ggml::gaudi {
 
-// debug-mode bookkeeping: the mode bit is device-wide, our process reaches
-// the device through several fds (device session, launcher) — refcount per
-// fd and only the last one out actually clears the mode
-struct sched_arc_debug_state {
-    std::map<int, uint32_t> refs;
-    bool                    device_in_debug = false;
-};
+// h612: the debug-mode state is a member of the long-standing per-fd session
+// (hlthunk_session::debug()). hlthunk_debug's SET_MODE gate is per fd, so a
+// per-fd count is the correct model — the old process-global map made one
+// device-wide flag stand in for it and was freed by an exit handler that could
+// run after its own static was destroyed.
 
-static sched_arc_debug_state & sched_arc_debug() {
-    static sched_arc_debug_state st;
-    return st;
-}
-
-static std::mutex & sched_arc_mutex() {
-    static std::mutex mu;
-    return mu;
-}
-
-bool gaudi_sched_arc_debug_mode_enter(int fd) {
-    std::lock_guard<std::mutex> lock(sched_arc_mutex());
-    sched_arc_debug_state &     st = sched_arc_debug();
-
-    st.refs[fd]++;
-    if (st.device_in_debug) {
-        return true;  // already on (another fd of ours)
+sched_arc_debug::~sched_arc_debug() {
+    // RAII backstop: the session destroys this after the scal ring, whose
+    // teardown has already released its hold; anything left is cleared here.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (refs_ != 0 && fd_ >= 0) {
+        hl_debug_args debug{};
+        debug.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+        debug.enable = 0;
+        hlthunk_debug(fd_, &debug);
     }
+}
 
-    hl_debug_args debug{};
-    debug.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
-    debug.enable = 1;
-    if (hlthunk_debug(fd, &debug) != 0) {
-        GGML_LOG_ERROR("ggml-gaudi: sched-arc: SET_MODE enter failed (errno-ish rc)\n");
-        st.refs[fd]--;
-        if (st.refs[fd] == 0) {
-            st.refs.erase(fd);
+bool sched_arc_debug::enter(int fd) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (refs_ == 0) {
+        hl_debug_args debug{};
+        debug.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+        debug.enable = 1;
+        if (hlthunk_debug(fd, &debug) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: sched-arc: SET_MODE enter failed (errno-ish rc)\n");
+            return false;
         }
-        return false;
+        fd_ = fd;
+        GGML_LOG_DEBUG("ggml-gaudi: sched-arc: device in debug mode\n");
     }
-    st.device_in_debug = true;
-    GGML_LOG_DEBUG("ggml-gaudi: sched-arc: device in debug mode\n");
+    refs_++;
     return true;
 }
 
-void gaudi_sched_arc_debug_mode_release(int fd) {
-    std::lock_guard<std::mutex> lock(sched_arc_mutex());
-    sched_arc_debug_state &     st = sched_arc_debug();
-
-    auto it = st.refs.find(fd);
-    if (it == st.refs.end()) {
+void sched_arc_debug::release(int fd) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (refs_ == 0 || fd_ != fd) {
         return;
     }
-    if (--it->second != 0) {
+    if (--refs_ != 0) {
         return;
     }
-    st.refs.erase(it);
-    if (!st.refs.empty() || !st.device_in_debug) {
-        return;  // another fd still wants it
-    }
-
     hl_debug_args debug{};
     debug.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
     debug.enable = 0;
-    hlthunk_debug(fd, &debug);  // best-effort; a failure leaves the mode on
-    st.device_in_debug = false;
+    hlthunk_debug(fd_, &debug);  // best-effort; a failure leaves the mode on
+    fd_ = -1;
+}
+
+bool sched_arc_debug::active() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return refs_ != 0;
+}
+
+bool gaudi_sched_arc_debug_mode_enter(int fd) {
+    return gaudi_session_for_fd(fd).debug().enter(fd);
+}
+
+void gaudi_sched_arc_debug_mode_release(int fd) {
+    if (hlthunk_session * s = gaudi_session_peek(fd)) {
+        s->debug().release(fd);
+    }
 }
 
 bool gaudi_sched_arc_debug_mode_active(int fd) {
-    std::lock_guard<std::mutex> lock(sched_arc_mutex());
-    return sched_arc_debug().refs.count(fd) != 0;
+    hlthunk_session * s = gaudi_session_peek(fd);
+    return s != nullptr && s->debug().active();
 }
 
 bool gaudi_sched_arc_dispatch_ecb(int fd, uint64_t cb_dev_va, uint32_t cb_size, uint32_t qid) {
@@ -131,8 +131,9 @@ bool gaudi_sched_arc_dispatch_ecb(int fd, uint64_t cb_dev_va, uint32_t cb_size, 
     debug.input_size = sizeof(sched);
 
     // the tests serialize every envelope under fw_info[0].submission_lock —
-    // one FIFO producer slot for the whole process
-    std::lock_guard<std::mutex> lock(sched_arc_mutex());
+    // one FIFO producer slot for the whole process; the fd's session owns
+    // that lock now that the state lives on the object
+    std::lock_guard<std::mutex> lock(gaudi_session_for_fd(fd).submit_mutex());
     if (hlthunk_debug(fd, &debug) != 0) {
         GGML_LOG_ERROR("ggml-gaudi: sched-arc: dispatch failed (qid %u -> cpu %u group %u addr 0x%llx size %u)\n",
                        qid, cpu, group, (unsigned long long) cb_dev_va, cb_size);

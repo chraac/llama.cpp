@@ -45,11 +45,14 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "vendor/scal/gaudi2_stream_pkts.h"
 
 namespace ggml::gaudi {
+
+class sched_arc_debug;  // gaudi-sched-arc.h: the per-fd SET_MODE refcount
 
 // Production sched_registers_t snapshot (vendor/scal/gaudi2_stream_pkts.h for
 // the offsets). Values are whatever the ARC has in DCCM right now.
@@ -79,6 +82,12 @@ class scal_stream {
     static scal_stream * acquire(int fd, std::string * err = nullptr);
     static void           release(int fd);
     static scal_stream *  find(int fd);
+
+    // h612: the owning long-standing object (hlthunk_session) creates the ring
+    // through this factory and holds it; `dbg` is that object's per-fd debug
+    // holder, which outlives the ring (member order), so teardown is safe at
+    // any point — no process-exit handler is involved.
+    static std::unique_ptr<scal_stream> create(int fd, sched_arc_debug * dbg, std::string * err);
 
     ~scal_stream();
     scal_stream(const scal_stream &) = delete;
@@ -145,6 +154,7 @@ class scal_stream {
     void ring_write(uint32_t ring_offset, const void * src, uint32_t size);
 
     int      fd_;
+    sched_arc_debug * dbg_ = nullptr;   // owner's per-fd SET_MODE refcount
     bool     ready_     = false;
     bool     debug_held_ = false;   // SET_MODE acquired (must be released)
     bool     registered_ = false;

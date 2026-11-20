@@ -48,16 +48,6 @@ namespace ggml::gaudi {
 
 namespace {
 
-std::mutex & registry_mutex() {
-    static std::mutex mu;
-    return mu;
-}
-
-std::map<int, std::unique_ptr<scal_stream>> & registry() {
-    static std::map<int, std::unique_ptr<scal_stream>> reg;
-    return reg;
-}
-
 void set_err(std::string * err, const char * what) {
     if (err != nullptr) {
         *err = what;
@@ -105,63 +95,39 @@ scal_stream::~scal_stream() {
 }
 
 scal_stream * scal_stream::acquire(int fd, std::string * err) {
-    // h612: CONSTRUCT the mutex and the registry before registering the exit
-    // hook. atexit handlers and function-local-static destructors share one
-    // LIFO exit list (glibc __cxa_atexit), so registration order is the
-    // reverse of teardown order: a hook registered LAST runs FIRST. The old
-    // order registered the hook before either static existed, so at exit the
-    // registry's own destructor ran first (freeing every stream and the map's
-    // _Rb_tree nodes), and the hook then cleared the already-freed map --
-    // re-freeing a node: glibc's `double free detected in tcache 2` (a
-    // 0x40-byte std::map node). Constructing both statics first makes the hook
-    // run while they are alive; it empties the map, and the destructor that
-    // follows finds nothing. clear-on-empty is a no-op, so the exit path is
-    // single-owner and idempotent.
-    (void) registry_mutex();
-    (void) registry();
-    static const bool atexit_hooked = [] {
-        std::atexit([] {
-            std::lock_guard<std::mutex> lock(registry_mutex());
-            registry().clear();
-        });
-        return true;
-    }();
-    (void) atexit_hooked;
+    // h612: the ring belongs to the fd's long-standing session object, which
+    // owns it (RAII) and tears it down in member order — no process-exit
+    // handler, no process-global registry.
+    return gaudi_session_for_fd(fd).stream(true, err);
+}
 
-    std::lock_guard<std::mutex> lock(registry_mutex());
-
-    auto it = registry().find(fd);
-    if (it != registry().end()) {
-        return it->second.get();
-    }
-
+std::unique_ptr<scal_stream> scal_stream::create(int fd, sched_arc_debug * dbg, std::string * err) {
     std::unique_ptr<scal_stream> stream(new scal_stream(fd, nullptr, 0));
+    stream->dbg_ = dbg;
     if (!stream->init(err)) {
         return nullptr;
     }
-    scal_stream * raw = stream.get();
-    registry()[fd]     = std::move(stream);
-    return raw;
+    return stream;
 }
 
 void scal_stream::release(int fd) {
-    std::lock_guard<std::mutex> lock(registry_mutex());
-    registry().erase(fd);  // the unique_ptr destructor runs teardown()
+    if (hlthunk_session * s = gaudi_session_peek(fd)) {
+        s->release_stream();  // the unique_ptr destructor runs teardown()
+    }
 }
 
 scal_stream * scal_stream::find(int fd) {
-    std::lock_guard<std::mutex> lock(registry_mutex());
-    auto it = registry().find(fd);
-    return it == registry().end() ? nullptr : it->second.get();
+    hlthunk_session * s = gaudi_session_peek(fd);
+    return s == nullptr ? nullptr : s->stream(false, nullptr);
 }
 
 bool scal_stream::init(std::string * err) {
     // get_hw_block is debug-mode gated on this driver — enter before mapping
-    if (!gaudi_sched_arc_debug_mode_enter(fd_)) {
+    if (dbg_ != nullptr && !dbg_->enter(fd_)) {
         set_err(err, "debug-mode enter failed");
         return false;
     }
-    debug_held_ = true;
+    debug_held_ = dbg_ != nullptr;
 
     dccm_ = map_arc_block(fd_, ARC0_DCCM0_BASE, &dccm_size_);
     if (dccm_ == nullptr) {
@@ -310,7 +276,9 @@ void scal_stream::teardown() {
     acp_  = nullptr;
 #endif
     if (debug_held_) {
-        gaudi_sched_arc_debug_mode_release(fd_);
+        if (dbg_ != nullptr) {
+            dbg_->release(fd_);  // the owner's holder, alive by member order
+        }
         debug_held_ = false;
     }
     ready_ = false;
