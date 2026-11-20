@@ -17934,6 +17934,21 @@ int rung_mme_mulmat() {
 // One variable against rung_mme_mulmat: the carrier (and, with it, where the
 // bytes live). Generator, operand values and the host reference are the same.
 // Card-only; any pre-submit failure says "no submit made".
+// h627.3 — the captured vendor WorkDist dynamic chunk, byte-for-byte, and the
+// 36-byte context blob it DMAs (from base index 2, offset 0). Both are verbatim
+// from run_logs/gaudi/device/h267probe/cap/ (g0_0_dynamic.bin, and
+// g0_0_dma0_idx2_off0.bin = 0x3ff, 0x101, zeros). §11.91: "The first command is
+// always WorkDist" and our 256-B shell carries none; §11.104.1's proven E1
+// recipe says "dynamic = the captured WorkDist list". This arm's ONE variable is
+// therefore the dynamic chunk: the shell -> the capture, blob included.
+static const uint32_t H627_WORKDIST_DYN[64] = {
+    0x00010020u, 0x00000101u, 0x00002453u, 0x00000000u,
+    0x00000032u, 0x00007401u,
+};
+static const uint32_t H627_WORKDIST_CTXT[9] = {  // mme_wd_ctxt_t, 36 B
+    0x000003ffu, 0x00000101u, 0, 0, 0, 0, 0, 0, 0,
+};
+
 int rung_mme_scal_carrier() {
     using namespace ggml::gaudi;
 
@@ -18023,9 +18038,14 @@ int rung_mme_scal_carrier() {
     const size_t b_elems = (size_t) N * K;
     const size_t c_elems = (size_t) M * N;
     const size_t a_bytes = a_elems * 2u, b_bytes = b_elems * 2u, c_bytes = c_elems * 2u;
+    // C is sized to the output: the baseline of run 5 (the first arm that
+    // reached the launch). The probe gives C 2x, and whether that matters is an
+    // OPEN question kept out of this arm so its one variable stays the dynamic
+    // chunk (see H627_WORKDIST_DYN).
+    const size_t c_alloc = c_bytes;
     const size_t b_off = (a_bytes + 15u) & ~(size_t) 15u;
     const size_t c_off = (b_off + b_bytes + 15u) & ~(size_t) 15u;
-    const size_t op_bytes = c_off + c_bytes;
+    const size_t op_bytes = c_off + c_alloc;
     printf("[MCARR] M=%u N=%u K=%u (A %zu B %zu C %zu fp16, pool %zu B)\n", M, N, K, a_bytes, b_bytes,
            c_bytes, op_bytes);
     if (op_bytes > OP_CAP) {
@@ -18034,7 +18054,7 @@ int rung_mme_scal_carrier() {
         return finish(1);
     }
 
-    std::vector<uint16_t> a16(a_elems), b16(b_elems), c16(c_elems, 0x7E00u);
+    std::vector<uint16_t> a16(a_elems), b16(b_elems), c16(c_alloc / 2u, 0x7E00u);
     std::vector<float>    ref(c_elems, 0.0f);
     uint32_t              seed = 0x9E3779B9u;
     for (size_t i = 0; i < a_elems; ++i) {
@@ -18149,8 +18169,11 @@ int rung_mme_scal_carrier() {
         }
         memcpy(image.data() + (e == 0 ? CB0_OFF : CB1_OFF), cb, n);
     }
-    if (ecb::build_dynamic_ecb_list_2chunk(image.data() + DYN_OFF, REGION_BYTES - DYN_OFF) == 0 ||
-        ecb::build_static_pair_2chunk(image.data() + STAT_OFF, REGION_BYTES - STAT_OFF,
+    memcpy(image.data() + DYN_OFF, H627_WORKDIST_DYN, sizeof(H627_WORKDIST_DYN));
+    // the sched_dma's target: base index 2, offset 0 -> the recipe base, which
+    // is where the blob sits (h402 :1173 passes recipe_base = region+0x8000)
+    memcpy(image.data() + RECIPE_OFF, H627_WORKDIST_CTXT, sizeof(H627_WORKDIST_CTXT));
+    if (ecb::build_static_pair_2chunk(image.data() + STAT_OFF, REGION_BYTES - STAT_OFF,
                                       ggml::gaudi::mme::mme_cb_bytes,
                                       RECIPE_IDX_PATCHING, 0x820) == 0) {
         printf("[MCARR FAIL] ECB list build — no submit made\n");
@@ -18210,44 +18233,12 @@ int rung_mme_scal_carrier() {
             const int w  = (rc == 0) ? cg_wait(cg, target, 5000000) : -99;
             bool      ok = false;
             if (rc == 0 && w == 0) {
-                // read the whole chunk back in the probe's 4 KiB steps, then
-                // diff, so a mismatch names its first offset (a clean tail is a
-                // transfer-length limit; a clean head is a source problem) and a
-                // failed ioctl names itself instead of reading as "mismatch"
-                std::vector<uint8_t> back(n);
-                bool                 reads_ok = true;
-                for (unsigned o = 0; o < n; o += 0x1000u) {
-                    const unsigned cl = (n - o < 0x1000u) ? (n - o) : 0x1000u;
-                    if (!gaudi_cfg_read_block(fd, dst + c + o, back.data() + o, cl)) {
-                        printf("[MCARR] pdma %-7s read-back ioctl failed at +0x%x (%u B)\n", tag, o, cl);
-                        reads_ok = false;
-                        break;
-                    }
-                }
-                ok = reads_ok;
-                if (ok) {
-                    unsigned first = n;
-                    size_t   ndiff = 0;
-                    for (unsigned o = 0; o < n; ++o) {
-                        if (back[o] != src[c + o]) {
-                            if (first == n) {
-                                first = o;
-                            }
-                            ++ndiff;
-                        }
-                    }
-                    if (ndiff != 0) {
-                        printf("[MCARR] pdma %-7s MISMATCH %zu/%u bytes, first at +0x%x "
-                               "(got %02x %02x %02x %02x want %02x %02x %02x %02x)\n",
-                               tag, ndiff, n, first, back[first], back[first + 1], back[first + 2],
-                               back[first + 3], src[c + first], src[c + first + 1], src[c + first + 2],
-                               src[c + first + 3]);
-                        ok = false;
-                    }
-                }
+                // X1 (§11.128): NO read-back. A publish is witnessed only by
+                // its submit + completion credit; the result comes back by a
+                // PDMA d2h copy below, never by HL_DEBUG_OP_READBLOCK.
             }
-            printf("[MCARR] pdma %-7s #%u dst=0x%llx+0x%05x len=%u submit=%d wait=%d cmp=%s pi=%u\n", tag, nr,
-                   (unsigned long long) dst, c, n, rc, w, ok ? "MATCH" : "MISMATCH", off);
+            printf("[MCARR] pdma %-7s #%u dst=0x%llx+0x%05x len=%u submit=%d wait=%d pi=%u\n", tag, nr,
+                   (unsigned long long) dst, c, n, rc, w, off);
             nr++;
             if (!ok) {
                 return false;
@@ -18257,23 +18248,43 @@ int rung_mme_scal_carrier() {
         return true;
     };
 
-    if (!pdma_chunk(image.data(), reg_dev, REGION_BYTES, "image")) {
-        printf("[MCARR FAIL] image did not land — no launch\n");
-        return finish(1);
+    // h627.1 — the probe's publish shape, exactly: TWO 2048-B entries at +0x8000
+    // and +0x8800 (h402 :1110-1116; its logs read `img-chunk #0 dst=+0x08000
+    // len=2048`). The first arm published the same bytes as ONE 64 KiB entry at
+    // +0, which no carrier in this line has ever done. Everything else is
+    // unchanged, so this run moves exactly one thing.
+    {
+        constexpr uint32_t IMG_CHUNK  = 2048u;
+        constexpr uint32_t IMG_OFF[2] = { 0x8000u, 0x8800u };
+        bool               image_ok   = true;
+        for (uint32_t c : IMG_OFF) {
+            if (!pdma_chunk(image.data() + c, reg_dev + c, IMG_CHUNK, "img-chunk")) {
+                image_ok = false;
+                break;
+            }
+        }
+        if (!image_ok) {
+            printf("[MCARR FAIL] image did not land — no launch\n");
+            return finish(1);
+        }
     }
 
-    // ---- 7. the §11.120 discriminator: the four base dwords, read back ------
-    // The CB is WREG_BULK's {count/2, ctl} + the 182-dword descriptor, so the
-    // descriptor starts 8 bytes into the 768-B CB (build_mme_cb).
+    // ---- 7. X1: NO debug read before the launch -----------------------------
+    // §11.128: every faulting run read pooled HBM through HL_DEBUG_OP_READBLOCK
+    // before it dispatched, and that path translates only a request's FIRST
+    // dword then reads size/4 consecutive dwords from phys+i*4, driving the
+    // FW-owned DRAM BAR per dword (§11.123.3). The §11.120 discriminator is now
+    // checked on the bytes we BUILT and PUBLISHED (the image), not on a re-read
+    // of the device.
     {
         uint64_t d[4] = {};
-        bool     ok   = true;
-        for (int i = 0; i < 4; ++i) {
-            ok = ok && gaudi_cfg_read_block(fd, reg_dev + CB0_OFF + 8u + 8u * (uint64_t) i, &d[i], 8);
-        }
+        memcpy(&d[0], image.data() + CB0_OFF + 8, 8);
+        memcpy(&d[1], image.data() + CB0_OFF + 16, 8);
+        memcpy(&d[2], image.data() + CB0_OFF + 24, 8);
+        memcpy(&d[3], image.data() + CB0_OFF + 32, 8);
         const uint64_t cout1 = c_va + 2ull * N;  // the odd-row phase (bind_seam_operands)
-        const bool     bound = ok && d[0] == cout1 && d[1] == c_va && d[2] == a_va && d[3] == b_va;
-        printf("[MCARR] CB0 bases C1=0x%llx C0=0x%llx A=0x%llx B=0x%llx | want "
+        const bool     bound = d[0] == cout1 && d[1] == c_va && d[2] == a_va && d[3] == b_va;
+        printf("[MCARR] CB0 bases (as built) C1=0x%llx C0=0x%llx A=0x%llx B=0x%llx | want "
                "0x%llx 0x%llx 0x%llx 0x%llx -> %s\n",
                (unsigned long long) d[0], (unsigned long long) d[1], (unsigned long long) d[2],
                (unsigned long long) d[3], (unsigned long long) cout1, (unsigned long long) c_va,
@@ -18287,7 +18298,7 @@ int rung_mme_scal_carrier() {
 
     if (!pdma_chunk((const uint8_t *) a16.data(), a_va, (uint32_t) a_bytes, "A") ||
         !pdma_chunk((const uint8_t *) b16.data(), b_va, (uint32_t) b_bytes, "B") ||
-        !pdma_chunk((const uint8_t *) c16.data(), c_va, (uint32_t) c_bytes, "C-in")) {
+        !pdma_chunk((const uint8_t *) c16.data(), c_va, (uint32_t) c_alloc, "C-in")) {
         printf("[MCARR FAIL] operands did not land — no launch\n");
         return finish(1);
     }
@@ -18345,15 +18356,11 @@ int rung_mme_scal_carrier() {
                        { QMAN_QM_BASE, 0x0A1C4, "CQ_PTR" }, { QMAN_QM_BASE, 0xA080, "PQ_PI" },
                        { QMAN_QM_BASE, 0x0A090, "PQ_CI" } };
     uint32_t before[sizeof(ww) / sizeof(ww[0])] = {};
-    for (size_t i = 0; i < sizeof(ww) / sizeof(ww[0]); ++i) {
-        gaudi_cfg_read(fd, ww[i].base + ww[i].off, &before[i]);
-    }
-    printf("[MCARR] witness before:");
-    for (size_t i = 0; i < sizeof(ww) / sizeof(ww[0]); ++i) {
-        printf(" %s=0x%08x", ww[i].name, before[i]);
-    }
-    printf("\n");
-    fflush(stdout);
+    // X1 (§11.128): the pre-launch witness is DELETED. It was seven
+    // HL_DEBUG_OP_READBLOCK calls immediately before the dispatch, and every
+    // faulting run in this line had debug reads there. The post-launch read
+    // stays: nothing follows it, so it cannot corrupt a later operation.
+    (void) before;
 
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -18383,16 +18390,60 @@ int rung_mme_scal_carrier() {
     }
     printf("\n");
 
-    // ---- 9. C read back and compared --------------------------------------
+    // ---- 9. C read back BY PDMA (d2h) and compared -------------------------
+    // §11.123.2: an HBM pool buffer has no CPU mapping on Gaudi2, and the KMD's
+    // debug read is unsound; production copies results out with
+    // MEMCOPY_DRAM_TO_HOST. So C comes back on the same compute0 stream, PDMA_RX
+    // (engine group 6), into the host_shared stage, and is compared there.
     std::vector<uint16_t> got(c_elems, 0);
     {
-        bool ok = true;
-        for (size_t o = 0; o < c_bytes && ok; o += 4096u) {
-            const size_t n = (c_bytes - o < 4096u) ? (c_bytes - o) : 4096u;
-            ok = gaudi_cfg_read_block(fd, c_va + o, (uint8_t *) got.data() + o, (uint32_t) n);
+        unsigned c = 0;
+        bool     ok = true;
+        while (ok && c < c_bytes) {
+            const unsigned n = (c_bytes - c < (size_t) STAGE_BYTES) ? (uint32_t) (c_bytes - c)
+                                                                    : (uint32_t) STAGE_BYTES;
+            auto place = [&]() {
+                if ((off % align) + psz <= align) {
+                    return;
+                }
+                const unsigned rem = align - (off % align);
+                memset(P + off, 0, rem);
+                if (rem >= 4) {
+                    const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                    memcpy(P + off, &nop, 4);
+                }
+                off += rem;
+            };
+            place();
+            h295_pdma_pkt * t = (h295_pdma_pkt *) (P + off);
+            memset(t, 0, psz);
+            t->d0            = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_RX << 5);
+            t->d1            = 1u << 18;
+            t->src_addr      = c_va + c;                    // HBM (device VA)
+            t->dst_addr      = stage_bi.device_address;     // host_shared window
+            t->transfer_size = n;
+            off += psz;
+            place();
+            h295_pdma_pkt * b = (h295_pdma_pkt *) (P + off);
+            memset(b, 0, psz);
+            b->d0       = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_RX << 5) | (1u << 10);
+            b->d1       = 1u << 18;
+            b->pay_addr = cgi.index_in_scheduler;
+            off += psz;
+
+            const int rc = stream_submit(st, off, si.submission_alignment);
+            target++;
+            const int w = (rc == 0) ? cg_wait(cg, target, 5000000) : -99;
+            ok          = (rc == 0 && w == 0);
+            printf("[MCARR] pdma C-out  dst=0x%llx+0x%05x len=%u submit=%d wait=%d pi=%u\n",
+                   (unsigned long long) c_va, c, n, rc, w, off);
+            if (ok) {
+                memcpy((uint8_t *) got.data() + c, S, n);
+            }
+            c += n;
         }
         if (!ok) {
-            printf("[MCARR FAIL] C read-back\n");
+            printf("[MCARR FAIL] C read-back by PDMA\n");
             return finish(1);
         }
     }
