@@ -31,6 +31,7 @@
 // an `_e0` substitution, so an engine-1 defect cannot hide.
 
 #include "gaudi-mme-desc.h"
+#include "gaudi-ecb-list.h"  // h596: ecb::md5_hex for the seam's descriptor identity
 
 #include <gtest/gtest.h>
 
@@ -761,3 +762,161 @@ TEST(GaudiMmeDesc, EnginePairDiffRule) {
     }
     EXPECT_EQ(e1_cases, 11u);
 }
+
+// h596 — the `abt` precheck. At every golden shape, on both engines:
+//   * header d010 byte0 is 0x03 and differs from `ab`'s 0x01 ONLY in bit1
+//     (transB) — the op-sense swap is exactly that one header bit;
+//   * tensorB.validElements[0] is K (was N in `ab`);
+//   * NO `abt` dword outside { header d010, baseAddrB, tensorB, spatialSizeMinus1B,
+//     aguIn } differs from `ab`. Since the A and C operand dwords (baseAddrA,
+//     tensorA, spatialSizeMinus1A, baseAddrCOut0/1, tensorCOut,
+//     spatialSizeMinus1Cout, aguOut) live entirely outside that allowed set,
+//     they are byte-identical; the A/C diff count is asserted 0 directly too.
+TEST(GaudiMmeDesc, AbtPrecheck) {
+    using ggml::gaudi::mme::desc_dwords;
+    const ggml::gaudi::mme::desc_layout L = ggml::gaudi::mme::get_desc_layout();
+    ASSERT_EQ(L.len, desc_dwords);
+    ASSERT_EQ(L.tensor_dwords, 22u) << "MmeTensorDesc grew; recheck the field map";
+
+    auto in_range = [](uint32_t i, uint32_t start, uint32_t n) { return i >= start && i < start + n; };
+    // A operand dwords: baseAddrA (2), tensorA (tensor_dwords), spatialSizeMinus1A.
+    auto is_a = [&](uint32_t i) {
+        return in_range(i, L.baseA0, 2) || in_range(i, L.tensorA0, L.tensor_dwords) || i == L.sp_sizeA;
+    };
+    // C operand dwords: baseAddrCOut1/0 (4), tensorCOut, spatialSizeMinus1Cout, aguOut.
+    auto is_c = [&](uint32_t i) {
+        return in_range(i, L.baseCOut1_0, 4) || in_range(i, L.tensorCOut0, L.tensor_dwords) ||
+               i == L.sp_sizeCout || in_range(i, L.agu_out0, L.agu_out_dwords);
+    };
+    // Allowed to move: header d010, baseAddrB (2), tensorB, spatialSizeMinus1B,
+    // aguIn, and the conv associatedDims word d159 (dimB 0->1 — the B-side
+    // loop association flipping with B's sense; NOT an A or C operand).
+    auto allowed = [&](uint32_t i) {
+        return i == L.header0 || in_range(i, L.baseA0 + 2, 2) || in_range(i, L.tensorB0, L.tensor_dwords) ||
+               i == L.sp_sizeB || in_range(i, L.agu_in0, L.agu_in_dwords) || i == L.conv_assoc0;
+    };
+
+    size_t shapes = 0;
+    for (const golden_case & g : k_goldens) {
+        if (g.engine != 0) {
+            continue;  // one row per shape; both engines are checked below
+        }
+        ++shapes;
+        for (uint32_t engine = 0; engine < 2; ++engine) {
+            uint32_t ab[desc_dwords]  = {};
+            uint32_t abt[desc_dwords] = {};
+            std::string err;
+            ASSERT_TRUE(ggml::gaudi::mme::generate_fp16_ab({g.m, g.n, g.k}, engine, ab, &err))
+                << g.name << " ab engine " << engine << ": " << err;
+            ASSERT_TRUE(ggml::gaudi::mme::generate_fp16_abt({g.m, g.n, g.k}, engine, abt, &err))
+                << g.name << " abt engine " << engine << ": " << err;
+
+            // d010 byte0: ab = 0x01 (transA), abt = 0x03 (transA|transB); only bit1 moves.
+            const uint32_t ab_b0  = ab[L.header0] & 0xffu;
+            const uint32_t abt_b0 = abt[L.header0] & 0xffu;
+            EXPECT_EQ(abt_b0, 0x03u) << g.name << " engine " << engine;
+            EXPECT_EQ(ab_b0, 0x01u) << g.name << " engine " << engine;
+            EXPECT_EQ(abt[L.header0] ^ ab[L.header0], 0x02u) << g.name << " engine " << engine
+                                                              << ": header changed by more than transB";
+
+            // tensorB.validElements[0] = K in the abt sense (N in ab).
+            EXPECT_EQ(abt[L.tensorB0], g.k) << g.name << " engine " << engine << ": abt B.ve[0] != K";
+            EXPECT_EQ(ab[L.tensorB0], g.n) << g.name << " engine " << engine << ": ab B.ve[0] != N";
+
+            size_t a_diffs = 0, c_diffs = 0, stray = 0, b_diffs = 0, agu_in_diffs = 0, hdr_diffs = 0;
+            for (uint32_t i = 0; i < desc_dwords; ++i) {
+                if (ab[i] == abt[i]) {
+                    continue;
+                }
+                if (is_a(i)) {
+                    ++a_diffs;
+                }
+                if (is_c(i)) {
+                    ++c_diffs;
+                }
+                if (i == L.header0) {
+                    ++hdr_diffs;
+                } else if (in_range(i, L.tensorB0, L.tensor_dwords) || in_range(i, L.baseA0 + 2, 2) ||
+                           i == L.sp_sizeB) {
+                    ++b_diffs;
+                } else if (in_range(i, L.agu_in0, L.agu_in_dwords)) {
+                    ++agu_in_diffs;
+                }
+                if (!allowed(i)) {
+                    ++stray;
+                    std::printf("[abt] %-34s e%u d%03u ab=%08x abt=%08x OUTSIDE allowed set\n", g.name, engine, i,
+                                ab[i], abt[i]);
+                }
+            }
+            std::printf("[abt] %-34s e%u d010 ab=%02x abt=%02x B.ve0 abt=%u(K) "
+                        "A_diffs=%zu C_diffs=%zu hdr=%zu B=%zu aguIn=%zu stray=%zu\n",
+                        g.name, engine, ab_b0, abt_b0, abt[L.tensorB0], a_diffs, c_diffs, hdr_diffs, b_diffs,
+                        agu_in_diffs, stray);
+            EXPECT_EQ(a_diffs, 0u) << g.name << " engine " << engine << ": an A dword moved";
+            EXPECT_EQ(c_diffs, 0u) << g.name << " engine " << engine << ": a C dword moved";
+            EXPECT_EQ(stray, 0u) << g.name << " engine " << engine << ": a shared/other dword moved";
+            // The conv associatedDims word, when it moves, is exactly the B
+            // associated-dim field (dimB 0->1 = bit 3); its neighbour is still.
+            if (ab[L.conv_assoc0] != abt[L.conv_assoc0]) {
+                EXPECT_EQ(ab[L.conv_assoc0] ^ abt[L.conv_assoc0], 0x08u)
+                    << g.name << " engine " << engine << ": conv dword changed by more than dimB";
+                EXPECT_EQ(ab[L.conv_assoc0 + 1], abt[L.conv_assoc0 + 1])
+                    << g.name << " engine " << engine << ": the next conv dword moved";
+            }
+        }
+    }
+    EXPECT_EQ(shapes, 13u);
+}
+
+// h596 — the claim seam's card-free engagement. One fp16 MUL_MAT (512x5120x5120,
+// the h565 shape) is planned as the two `abt` descriptors, published into a host
+// CB at chunk0 = recipe_base_offset and chunk1 = +0x400, and carries the raw
+// dispatch's two-chunk fields. This prints the engagement trace verbatim.
+TEST(GaudiMmeSeam, EngagesTwoChunkAbt) {
+    using namespace ggml::gaudi::mme;
+    const desc_shape shape = { 512, 5120, 5120 };
+    const uint64_t   cb_base_va = 0x7f0000000000ull;
+    const uint32_t   recipe_base_offset = 0x820;
+    const size_t     cb_bytes = (size_t) recipe_base_offset + seam_engine_stride + desc_bytes;
+
+    std::vector<uint8_t> cb(cb_bytes, 0xEE);  // poison: prove the publish actually wrote
+    seam_plan plan;
+    std::string err;
+    ASSERT_TRUE(plan_fp16_abt_pair(shape, cb_base_va, recipe_base_offset, cb.data(), cb.size(), &plan, &err))
+        << err;
+
+    // (a) both descriptors are the abt form, one per engine.
+    for (uint32_t e = 0; e < engine_nr; ++e) {
+        uint32_t want[desc_dwords] = {};
+        ASSERT_TRUE(generate_fp16_abt(shape, e, want, &err)) << err;
+        EXPECT_EQ(std::memcmp(plan.desc[e], want, desc_bytes), 0) << "engine " << e << " descriptor mismatch";
+        // (b) published at chunk0 = recipe_base_offset, chunk1 = +0x400.
+        const uint8_t * pub = cb.data() + recipe_base_offset + (size_t) e * seam_engine_stride;
+        EXPECT_EQ(std::memcmp(pub, want, desc_bytes), 0) << "engine " << e << " not published at its chunk";
+        // md5 over the blob.
+        char want_md5[33];
+        ggml::gaudi::ecb::md5_hex(reinterpret_cast<const uint8_t *>(want), desc_bytes, want_md5);
+        EXPECT_STREQ(plan.md5[e], want_md5) << "engine " << e << " md5";
+        // CB VA: chunk0 = base + offset, chunk1 = chunk0 + 0x400.
+        EXPECT_EQ(plan.cb_va[e], cb_base_va + recipe_base_offset + (uint64_t) e * seam_engine_stride);
+    }
+
+    // (c) the raw carrier's two-chunk fields.
+    EXPECT_EQ(plan.static_chunks, 2u);
+    EXPECT_EQ(plan.static_ecb_list_eng_offset_chunks, 1u);
+    EXPECT_EQ(plan.single_static_chunk, 1u);
+    EXPECT_EQ(plan.cb_bytes, desc_bytes);
+    EXPECT_EQ(plan.recipe_base_offset, recipe_base_offset);
+
+    // The engagement trace: names the seam, both CB VAs, both descriptor md5s.
+    std::printf("%s\n", plan.trace);
+    EXPECT_NE(std::strstr(plan.trace, "mme-mulmat seam ENGAGED"), nullptr);
+    char va0[24], va1[24];
+    std::snprintf(va0, sizeof(va0), "0x%016llx", (unsigned long long) plan.cb_va[0]);
+    std::snprintf(va1, sizeof(va1), "0x%016llx", (unsigned long long) plan.cb_va[1]);
+    EXPECT_NE(std::strstr(plan.trace, va0), nullptr) << va0;
+    EXPECT_NE(std::strstr(plan.trace, va1), nullptr) << va1;
+    EXPECT_NE(std::strstr(plan.trace, plan.md5[0]), nullptr) << plan.md5[0];
+    EXPECT_NE(std::strstr(plan.trace, plan.md5[1]), nullptr) << plan.md5[1];
+}
+

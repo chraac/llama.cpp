@@ -30,14 +30,19 @@
 
 #include "gaudi-mme-desc.h"
 
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <exception>
+
+#include "gaudi-ecb-list.h"  // ecb::md5_hex (RFC 1321, header-only, device-free)
 
 #include "mme_common/mme_common_enum.h"
 #include "mme_common/mme_brain.h"
 #include "mme_common/mme_descriptor_generator_base.h"
 #include "gaudi2/mme_descriptor_generator.h"
 #include "mme_common/mme_params_factory.h"
+#include "gaudi2/mme.h"
 
 using namespace MmeCommon;
 
@@ -68,16 +73,18 @@ MmeTensorView mk_view(const uint32_t * dims, size_t dim_nr, EMmeDataType dt) {
     return v;
 }
 
-MmeLayerParams build_params(const desc_shape & shape) {
+MmeLayerParams build_params(const desc_shape & shape, EMmeOpType op, bool w_transposed) {
     MmeLayerParams p = getMmeLayerParams(e_mme_Gaudi2);
-    p.opType   = e_mme_ab;
+    p.opType   = op;
     p.nodeName = "ggml-gaudi-mme";
 
     // MME storage convention: the fcd (dim 0) is the contraction dim for A,
     // the output dim for C, and N for B in the "nk" layout.
-    //   x = A : {K, M}   w = B : {N, K}   y = C : {N, M}
+    //   `ab`  : x = A : {K, M}   w = B : {N, K}   y = C : {N, M}
+    //   `abt` : x = A : {K, M}   w = B : {K, N}   y = C : {N, M}
+    // Only B's view moves between the two senses; A and C are identical.
     const uint32_t x_dims[2] = {shape.k, shape.m};
-    const uint32_t w_dims[2] = {shape.n, shape.k};
+    const uint32_t w_dims[2] = {w_transposed ? shape.k : shape.n, w_transposed ? shape.n : shape.k};
     const uint32_t y_dims[2] = {shape.n, shape.m};
     p.x = mk_view(x_dims, 2, e_type_fp16);
     p.w = mk_view(w_dims, 2, e_type_fp16);
@@ -104,14 +111,19 @@ MmeLayerParams build_params(const desc_shape & shape) {
 
 } // namespace
 
-bool generate_fp16_ab(const desc_shape & shape, uint32_t engine, uint32_t * out_words,
-                      std::string * error) {
+namespace {
+
+// Drive the vendored generator for one (op, B-sense, engine) and copy the
+// 182-dword descriptor out. The emit path is identical for `ab` and `abt`; the
+// only difference is the params `build_params` produced.
+bool emit_desc(const desc_shape & shape, EMmeOpType op, bool w_transposed, uint32_t engine,
+               uint32_t * out_words, std::string * error) {
     if (out_words == nullptr || engine >= engine_nr) {
         return false;
     }
 
     try {
-        MmeLayerParams p = build_params(shape);
+        MmeLayerParams p = build_params(shape, op, w_transposed);
 
         // The brain picks the geometry from its perf model; only the geometry
         // is carried into the generator (as the oracle does). getGeometries()
@@ -156,6 +168,89 @@ bool generate_fp16_ab(const desc_shape & shape, uint32_t engine, uint32_t * out_
         }
         return false;
     }
+}
+
+} // namespace
+
+bool generate_fp16_ab(const desc_shape & shape, uint32_t engine, uint32_t * out_words,
+                      std::string * error) {
+    return emit_desc(shape, e_mme_ab, /*w_transposed=*/false, engine, out_words, error);
+}
+
+bool generate_fp16_abt(const desc_shape & shape, uint32_t engine, uint32_t * out_words,
+                       std::string * error) {
+    return emit_desc(shape, e_mme_abt, /*w_transposed=*/true, engine, out_words, error);
+}
+
+desc_layout get_desc_layout() {
+    using D = Gaudi2::Mme::Desc;
+    static_assert(offsetof(D, header) % 4 == 0, "header not dword-aligned");
+    desc_layout l{};
+    l.len                = desc_dwords;
+    l.header0            = static_cast<uint32_t>(offsetof(D, header) / 4);
+    l.baseCOut1_0        = static_cast<uint32_t>(offsetof(D, baseAddrCOut1) / 4);
+    l.baseA0             = static_cast<uint32_t>(offsetof(D, baseAddrA) / 4);
+    l.tensorA0           = static_cast<uint32_t>(offsetof(D, tensorA) / 4);
+    l.tensorB0           = static_cast<uint32_t>(offsetof(D, tensorB) / 4);
+    l.tensorCOut0        = static_cast<uint32_t>(offsetof(D, tensorCOut) / 4);
+    l.tensor_dwords      = static_cast<uint32_t>(sizeof(((D *) 0)->tensorA) / 4);
+    l.sp_sizeA           = static_cast<uint32_t>(offsetof(D, spatialSizeMinus1A) / 4);
+    l.sp_sizeB           = static_cast<uint32_t>(offsetof(D, spatialSizeMinus1B) / 4);
+    l.sp_sizeCout        = static_cast<uint32_t>(offsetof(D, spatialSizeMinus1Cout) / 4);
+    l.agu_in0            = static_cast<uint32_t>(offsetof(D, aguIn) / 4);
+    l.agu_in_dwords      = static_cast<uint32_t>(sizeof(((D *) 0)->aguIn) / 4);
+    l.agu_out0           = static_cast<uint32_t>(offsetof(D, aguOut) / 4);
+    l.agu_out_dwords     = static_cast<uint32_t>(sizeof(((D *) 0)->aguOut) / 4);
+    // MmeConvDesc = MmeKernelSize kernelSizeMinus1 (1 dword) then associatedDims.
+    l.conv_assoc0        = static_cast<uint32_t>(offsetof(D, conv) / 4 + 1);
+    return l;
+}
+
+bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
+                        uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
+                        std::string * error) {
+    if (out == nullptr) {
+        return false;
+    }
+    std::memset(out, 0, sizeof(*out));
+    out->shape              = shape;
+    out->cb_bytes           = desc_bytes;
+    out->recipe_base_offset = recipe_base_offset;
+    out->static_chunks      = engine_nr;  // 2: one static chunk per engine
+    out->static_ecb_list_eng_offset_chunks = 1;
+    out->single_static_chunk = 1;         // h505: completion retires on ssc = 1
+
+    // Publish the two chunks exactly seam_engine_stride apart.
+    const uint32_t stride = seam_engine_stride;
+    if (cb_buffer != nullptr) {
+        const size_t need = (size_t) recipe_base_offset + stride + desc_bytes;
+        if (cb_buffer_bytes < need) {
+            if (error != nullptr) {
+                *error = "CB buffer too small for the two-chunk pair";
+            }
+            return false;
+        }
+    }
+
+    for (uint32_t e = 0; e < engine_nr; ++e) {
+        if (!generate_fp16_abt(shape, e, out->desc[e], error)) {
+            return false;
+        }
+        out->cb_va[e] = cb_base_va + recipe_base_offset + (uint64_t) e * stride;
+        ecb::md5_hex(reinterpret_cast<const uint8_t *>(out->desc[e]), desc_bytes, out->md5[e]);
+        if (cb_buffer != nullptr) {
+            std::memcpy(cb_buffer + recipe_base_offset + (size_t) e * stride, out->desc[e], desc_bytes);
+        }
+    }
+
+    std::snprintf(out->trace, sizeof(out->trace),
+                  "ggml-gaudi: mme-mulmat seam ENGAGED M=%u N=%u K=%u "
+                  "cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s "
+                  "static_chunks=%u eng_offset=%u ssc=%u",
+                  shape.m, shape.n, shape.k, (unsigned long long) out->cb_va[0], out->md5[0],
+                  (unsigned long long) out->cb_va[1], out->md5[1], out->static_chunks,
+                  out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
+    return true;
 }
 
 } // namespace mme

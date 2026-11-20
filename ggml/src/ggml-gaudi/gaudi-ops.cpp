@@ -28,7 +28,9 @@
 #include "gaudi-ops.h"
 
 #include "gaudi-d4-kernel-name.h"
+#include "gaudi-ecb-list.h"  // h596: SCHED_GROUP_MME_COMPUTE / RECIPE_IDX_PATCHING
 #include "gaudi-host-map.h"
+#include "gaudi-mme-desc.h"  // h596: the `abt` emitter + the claim seam's plan
 #include "gaudi-q8-kernel-name.h"
 #include "gaudi-repack.h"
 #include "gaudi-timing.h"
@@ -2352,6 +2354,82 @@ static const char * gemv_kernel_name(uint32_t rows) {
     }
 }
 
+// h596 — the GGML_GAUDI_MME_MUL_MAT claim seam. One contiguous fp16 MUL_MAT is
+// planned as the two `abt` engine descriptors (h571: B fcd = K), published as
+// the raw carrier's two CBs (chunk 0 at recipe_base_offset 0x820, chunk 1 at
+// +0x400) and handed to gaudi_dispatch_ecb_raw with static_chunks = 2. Off by
+// default (absent/empty env = OFF, h596's off arm); real device only (the mock
+// CPU-computes a fixed kernel set and has no scal-ccb transport). h21's rule:
+// an engaged claim prints a trace line naming the seam, both CB VAs and both
+// descriptor md5s — a claimed op with no trace line is a no-op.
+//
+// Card-free this proves the descriptor form and the carrier plan; the operand
+// bases (A f16 scratch, B fp16 plane, C) and the A/C staging are the card run's
+// to wire (h597's submit path) — the generator leaves baseAddr{A,B,COut} at 0.
+static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, ggml_tensor * dst,
+                              uint32_t n, uint32_t k, uint32_t n_tok) {
+    if (!env_on("GGML_GAUDI_MME_MUL_MAT")) {
+        return false;
+    }
+    if (w->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (!l.real_device()) {
+        return false;
+    }
+    const int fd = l.device_fd();
+    if (fd < 0 || n == 0 || k == 0 || n_tok == 0) {
+        return false;
+    }
+    using namespace ggml::gaudi;
+
+    const uint32_t recipe_base_offset = 0x820;  // the MME pair's chunk 0 (CB +0x820)
+    const size_t   cb_bytes = (size_t) recipe_base_offset + mme::seam_engine_stride + mme::desc_bytes;
+    const uint64_t cb_base_va = l.scratch(cb_bytes);
+    if (cb_base_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: no CB scratch for %zu B\n", cb_bytes);
+        return false;
+    }
+
+    mme::seam_plan plan;
+    std::string    err;
+    const mme::desc_shape shape = { n_tok, n, k };
+    if (!mme::plan_fp16_abt_pair(shape, cb_base_va, recipe_base_offset, /*cb_buffer=*/nullptr, cb_bytes,
+                                 &plan, &err)) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: plan failed: %s\n",
+                       err.empty() ? "(no reason reported)" : err.c_str());
+        return false;
+    }
+    // Publish the two descriptor blobs into the CB scratch (h2d copy, card path).
+    for (uint32_t e = 0; e < mme::engine_nr; ++e) {
+        if (!gaudi_session_copy_h2d(fd, plan.cb_va[e], plan.desc[e], mme::desc_bytes)) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: publish chunk %u failed\n", e);
+            return false;
+        }
+    }
+    GGML_LOG_INFO("%s\n", plan.trace);
+
+    gaudi_raw_dispatch raw = {};
+    raw.present            = 1;
+    raw.cb_bytes           = plan.cb_bytes;
+    raw.cb_dev_va          = plan.cb_va[0];
+    raw.engine_group       = SCHED_GROUP_MME_COMPUTE;
+    raw.qid                = GAUDI2_QID_DCORE0_MME_0_0;
+    raw.target_value       = 5;
+    raw.cmpt_group_index   = 0;
+    raw.recipe_base_index  = RECIPE_IDX_PATCHING;
+    raw.recipe_base_offset = plan.recipe_base_offset;
+    raw.cpu_index          = 0xFE;  // CPU_INDEX_ALL
+    raw.static_chunks                     = plan.static_chunks;
+    raw.static_ecb_list_eng_offset_chunks = plan.static_ecb_list_eng_offset_chunks;
+    raw.single_static_chunk               = plan.single_static_chunk;
+    if (!gaudi_dispatch_ecb_raw(fd, raw)) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: raw dispatch failed\n");
+        return false;
+    }
+    return true;
+}
+
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                 ggml::gaudi::gaudi_dispatch_state & state) {
     // D17: the arena lives on the owning device object; a state without one is
@@ -3125,6 +3203,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 // prefill (and the loader's 512-token weight probe). The
                 // kernels carry it as index-space dim1 — one launch per op.
                 const uint32_t n_tok = (uint32_t) x->ne[1];
+
+                // h596: the MME claim seam. Off by default; fp16 weights only.
+                // When it engages it owns the op (returns handled), else the
+                // shipped TPC GEMV/GEMM path below runs unchanged.
+                if (mme_mul_mat_claim(l, w, dst, n, k, n_tok)) {
+                    return true;
+                }
 
                 ggml::gaudi::gaudi_launch_desc d = {};
 
