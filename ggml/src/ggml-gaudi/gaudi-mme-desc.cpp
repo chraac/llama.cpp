@@ -1,0 +1,163 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+
+// gaudi-mme-desc.cpp — drive the vendored Gaudi2 descriptor generator.
+//
+// This is a transcription of the h556 oracle's call sequence (the same one
+// §11.117.2 proved source-portable): fill default Gaudi2 params for fp16
+// A[K,M] x B[N,K] -> C[N,M], ask the brain for a geometry, generate
+// activations, copy activation 0's engine descriptor. The 182-dword copy is
+// the contract; test-gaudi-mme-desc pins it against the 24 goldens.
+
+#include "gaudi-mme-desc.h"
+
+#include <cstring>
+#include <exception>
+
+#include "mme_common/mme_common_enum.h"
+#include "mme_common/mme_brain.h"
+#include "mme_common/mme_descriptor_generator_base.h"
+#include "gaudi2/mme_descriptor_generator.h"
+#include "mme_common/mme_params_factory.h"
+
+using namespace MmeCommon;
+
+namespace ggml {
+namespace gaudi {
+namespace mme {
+
+namespace {
+
+static_assert(sizeof(Gaudi2::Mme::Desc) == desc_bytes,
+              "the Gaudi2 MME descriptor is no longer the 182-dword contract");
+
+// 5D view, fcd first, strides in elements — exactly the h556 harness's mkView.
+MmeTensorView mk_view(const uint32_t * dims, size_t dim_nr, EMmeDataType dt) {
+    MmeTensorView v;
+    v.elementType = dt;
+    unsigned acc = 1;
+    size_t i = 0;
+    for (; i < dim_nr && i < MME_MAX_TENSOR_DIMS; ++i) {
+        v.sizes[i]   = dims[i];
+        v.strides[i] = acc;
+        acc *= dims[i];
+    }
+    for (; i < MME_MAX_TENSOR_DIMS; ++i) {
+        v.sizes[i]   = 1;
+        v.strides[i] = acc;
+    }
+    return v;
+}
+
+MmeLayerParams build_params(const desc_shape & shape) {
+    MmeLayerParams p = getMmeLayerParams(e_mme_Gaudi2);
+    p.opType   = e_mme_ab;
+    p.nodeName = "ggml-gaudi-mme";
+
+    // MME storage convention: the fcd (dim 0) is the contraction dim for A,
+    // the output dim for C, and N for B in the "nk" layout.
+    //   x = A : {K, M}   w = B : {N, K}   y = C : {N, M}
+    const uint32_t x_dims[2] = {shape.k, shape.m};
+    const uint32_t w_dims[2] = {shape.n, shape.k};
+    const uint32_t y_dims[2] = {shape.n, shape.m};
+    p.x = mk_view(x_dims, 2, e_type_fp16);
+    p.w = mk_view(w_dims, 2, e_type_fp16);
+    p.y = mk_view(y_dims, 2, e_type_fp16);
+
+    p.spBase = 0;
+    p.spSize = 1;
+    for (unsigned d = 1; d < MME_MAX_TENSOR_DIMS; ++d) {
+        p.spSize *= p.y.sizes[d];
+    }
+
+    p.strategy.pattern       = e_mme_sp_reduction_fck;
+    p.strategy.pipelineLevel = 1;
+    p.strategy.loweringEn    = true;
+    p.strategy.flattenEn     = true;
+    p.strategy.sbReuse       = false;
+
+    p.controls.signalingMode = e_mme_signaling_once;
+    p.controls.squashIORois  = true;
+
+    p.useDescCache = false;  // a descriptor is a pure function of the shape here
+    return p;
+}
+
+} // namespace
+
+bool generate_fp16_ab(const desc_shape & shape, uint32_t engine, uint32_t * out_words,
+                      std::string * error) {
+    if (out_words == nullptr || engine >= engine_nr) {
+        return false;
+    }
+
+    try {
+        MmeLayerParams p = build_params(shape);
+
+        // The brain picks the geometry from its perf model; only the geometry
+        // is carried into the generator (as the oracle does). getGeometries()
+        // is constant on Gaudi2 and is called only for oracle parity.
+        MmeBrain brain(e_mme_Gaudi2);
+        brain.getGeometries(p);
+        MmeLayerParams recommended = p;
+        brain.getRecommendedStrategy(recommended);
+        p.strategy.geometry = recommended.strategy.geometry;
+
+        auto gen = Gaudi2::MmeDescriptorGenerator::createMmeDescGenerator();
+        if (!gen) {
+            if (error != nullptr) {
+                *error = "createMmeDescGenerator() returned null";
+            }
+            return false;
+        }
+        gen->setParams(p);
+        gen->mmeGenerateActivations();
+
+        const auto & activations = gen->getMmeActivations();
+        if (activations.empty()) {
+            if (error != nullptr) {
+                *error = "the generator emitted no activations";
+            }
+            return false;
+        }
+        const auto & act = activations[0];
+        if (engine >= act.descriptors.size()) {
+            if (error != nullptr) {
+                *error = "engine index past the activation's descriptor list";
+            }
+            return false;
+        }
+
+        const Gaudi2::Mme::Desc & desc = act.getDesc(engine);
+        std::memcpy(out_words, &desc, desc_bytes);
+        return true;
+    } catch (const std::exception & e) {
+        if (error != nullptr) {
+            *error = e.what();
+        }
+        return false;
+    }
+}
+
+} // namespace mme
+} // namespace gaudi
+} // namespace ggml

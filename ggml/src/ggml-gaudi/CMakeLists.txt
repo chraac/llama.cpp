@@ -39,6 +39,107 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-qids.h
     ../../include/ggml-gaudi.h)
 
+# h576: the vendored SynapseAI MME descriptor generator (vendor/mme/), from
+# Intel_Gaudi3_Software (MIT). This is not one file: the h565 static archive
+# links 55 object files out of 60 for a Gaudi2 `ab` descriptor. `ar t` shows
+# 60 members / 58 basenames; the three `mme_descriptor_generator.cpp.o`
+# members are the gaudi/, gaudi2/ and gaudi3/ generators, and all three
+# namespaces are present in the h565 test binary, so all three are listed
+# here (52 unique basenames = 55 objects — h565's "52 of 60" counted names).
+#
+# Compiled WITHOUT SWTOOLS_DEP, the tree's own logging-free configuration:
+# mme/include/defs.h then makes every LOG_* macro a no-op, which removes the
+# hl_logger/hl_gcfg link dependency entirely and touches nothing on the emit
+# path. test-gaudi-mme-desc pins that claim: 24/24 h556 goldens, diff_bytes 0,
+# both engines. (The oracle's SWTOOLS_DEP=1 build was checked against this
+# one first: 24/24 byte-identical.)
+#
+# GNU/Clang only: the sources are Linux host code (the logger header pulls
+# <unistd.h>/<execinfo.h>); an MSVC build simply does not carry the emitter.
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(GAUDI_MME_VENDOR   ${CMAKE_CURRENT_SOURCE_DIR}/vendor/mme)
+    set(GAUDI_MME_SRC_DIR  ${GAUDI_MME_VENDOR}/mme/src)
+    set(GAUDI_MME_SRCS
+        ${GAUDI_MME_SRC_DIR}/gaudi/gaudi_geo_attr.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi/gaudi_linear_ranges.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi/gaudi_mme_hal_reader.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi/mme_agu_stat.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi/mme_descriptor_generator_conv.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi/new_descriptor_generator/agu_config_bgemm.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi/new_descriptor_generator/agu_config_conv.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi/new_descriptor_generator/dedw_unroll.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi/new_descriptor_generator/mme_descriptor_generator.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi/new_descriptor_generator/mme_descriptor_generator_common.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi2/agu_iterator.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi2/gaudi2_agu_config.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi2/gaudi2_geo_attr.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi2/gaudi2_linear_ranges.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi2/gaudi2_mme_hal_reader.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi2/gaudi2_mme_signal_info.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi2/gaudi2_sbreuse.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi2/gaudi2_utils.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi2/mme_agu_simulator.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi2/mme_descriptor_generator.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi3/gaudi3_agu_config.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi3/gaudi3_geo_attr.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi3/gaudi3_mme_hal_reader.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi3/gaudi3_mme_signal_info.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi3/gaudi3_sbreuse.cpp
+        ${GAUDI_MME_SRC_DIR}/gaudi3/mme_descriptor_generator.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/access_pattern_factory.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/access_pattern_parallelism.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/aspect_factory.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/common_agu_config.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/common_geo_attr.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/common_linear_ranges.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/common_sbreuse.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/conv_sub_problems.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/descriptor_cache.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/memory_config.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/mme_assert.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/mme_brain.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/mme_common_utils.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/mme_descriptor_generator_base.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/mme_params_dumper.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/mme_signal_info.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/multipliers_generator.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/operand_access.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/print_utils.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/recipe.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/recipe_generator.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/recurring_misalignment_opt.cpp
+        ${GAUDI_MME_SRC_DIR}/mme_common/spatial_dims_mapping.cpp
+        ${GAUDI_MME_SRC_DIR}/utils/descriptor_dumper.cpp
+        ${GAUDI_MME_SRC_DIR}/utils/gaudi2_desc_dumper.cpp
+        ${GAUDI_MME_SRC_DIR}/utils/gaudi3_desc_dumper.cpp
+        ${GAUDI_MME_SRC_DIR}/utils/gaudi_desc_dumper.cpp
+        ${GAUDI_MME_SRC_DIR}/utils/iterators.cpp
+        ${GAUDI_MME_SRC_DIR}/utils/logger.cpp)
+
+    add_library(ggml-gaudi-mme-obj OBJECT ${GAUDI_MME_SRCS} gaudi-mme-desc.cpp)
+    target_include_directories(ggml-gaudi-mme-obj PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${GAUDI_MME_VENDOR}/mme
+        ${GAUDI_MME_SRC_DIR}
+        ${GAUDI_MME_VENDOR}/mme/include
+        ${GAUDI_MME_SRC_DIR}/mme_common
+        ${GAUDI_MME_VENDOR}/specs
+        ${GAUDI_MME_VENDOR}/specs_external
+        ${GAUDI_MME_VENDOR}/specs_h9
+        ${GAUDI_MME_VENDOR}/3rd-parties
+        ${GAUDI_MME_VENDOR}/3rd-parties/llvm
+        ${GAUDI_MME_VENDOR}/3rd-parties/spdlog-1.10.0/include
+        ${GAUDI_MME_VENDOR}/habanalabs/include/uapi)
+    target_compile_features(ggml-gaudi-mme-obj PRIVATE cxx_std_17)
+    # the vendor tree force-includes these on every TU (h565 flags.make); the
+    # specs headers use uint32_t without including <cstdint> themselves
+    target_compile_options(ggml-gaudi-mme-obj PRIVATE
+        "SHELL:-include cstdint"
+        "SHELL:-include ${GAUDI_MME_VENDOR}/mme/include/general_utils.h")
+    set_target_properties(ggml-gaudi-mme-obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_sources(ggml-gaudi PRIVATE $<TARGET_OBJECTS:ggml-gaudi-mme-obj>)
+endif()
+
 if (GGML_GAUDI_PROFILING)
     target_compile_definitions(ggml-gaudi PRIVATE GGML_GAUDI_PROFILING=1)
 endif()
@@ -155,6 +256,16 @@ if (GGML_GAUDI_TESTS)
         add_executable(test-gaudi-ecb-list tests/test-gaudi-ecb-list.cpp gaudi-ecb-list.cpp)
         target_include_directories(test-gaudi-ecb-list PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_link_libraries(test-gaudi-ecb-list PRIVATE GTest::gtest_main)
+
+        # h576: the vendored emitter behind gaudi-mme-desc.{h,cpp} vs the 24
+        # h556 goldens (both engines). Links the same object files the backend
+        # carries, so a TU missing from the list fails here, not at h577.
+        if (TARGET ggml-gaudi-mme-obj)
+            add_executable(test-gaudi-mme-desc tests/test-gaudi-mme-desc.cpp
+                $<TARGET_OBJECTS:ggml-gaudi-mme-obj>)
+            target_include_directories(test-gaudi-mme-desc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+            target_link_libraries(test-gaudi-mme-desc PRIVATE GTest::gtest_main)
+        endif()
 
         # H3 rung-1 v3: the scal-ccb transport against the stub's Tier-3
         # scheduler emulator (ARC block maps, ccb registration, PI doorbell,
