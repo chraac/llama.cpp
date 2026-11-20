@@ -123,6 +123,14 @@ uint32_t build_static_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity, cons
 // filler NOP @8 to 256 (md5 6bc6ce121be9f26a82aad20f1ca1279f).
 uint32_t build_dynamic_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity);
 
+// h586 — the MME's two 256-B static chunks (§11.108): chunk 0 carries one
+// STATIC_DESC_V2 tagged cpu_index 0 at `addr_offset` (CB +0x820); chunk 1 is
+// the same chunk with cpu_index 1 and the target moved by 0x400 (CB +0xC20).
+// `out` receives 512 B; returns 512 or 0. The dispatch pairs this with
+// single_static_chunk = 1 and static_ecb_list_eng_offset = 1 (256-B units).
+uint32_t build_static_pair_2chunk(uint8_t * out, uint32_t out_capacity, uint32_t size_bytes, uint32_t addr_index,
+                                  uint32_t addr_offset, uint32_t opcode = ECB_CMD_STATIC_DESC_V2);
+
 // Build a one-chunk static ECB list. `out` must be 4-byte aligned; returns
 // the written byte count (0 on error). Follows the reference exactly:
 // LIST_SIZE carries yield + topology_start, the chunk's trailing NOP does NOT

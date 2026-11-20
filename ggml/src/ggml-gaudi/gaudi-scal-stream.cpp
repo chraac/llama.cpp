@@ -572,13 +572,9 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
         if (ecb::build_dynamic_ecb_list_2chunk(area, ss->ecb_area_size()) == 0) {
             return false;
         }
-        const ecb::static_desc d0 = { c.cb_size, c.recipe_base_index, c.recipe_base_offset, 0 };
-        const ecb::static_desc d1 = { c.cb_size, c.recipe_base_index, c.recipe_base_offset + 0x400, 1 };
-        uint8_t * const        stat1 = area + 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
-        if (ecb::build_static_ecb_list_2chunk(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                              ss->ecb_area_size() - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, &d0, 1) == 0 ||
-            ecb::build_static_ecb_list_2chunk(stat1, ss->ecb_area_size() - 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                              &d1, 1) == 0) {
+        if (ecb::build_static_pair_2chunk(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                          ss->ecb_area_size() - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, c.cb_size,
+                                          c.recipe_base_index, c.recipe_base_offset) == 0) {
             return false;
         }
     } else {

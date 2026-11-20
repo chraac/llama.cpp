@@ -137,6 +137,22 @@ uint32_t build_static_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity, cons
     return total;
 }
 
+uint32_t build_static_pair_2chunk(uint8_t * out, uint32_t out_capacity, uint32_t size_bytes, uint32_t addr_index,
+                                  uint32_t addr_offset, uint32_t opcode) {
+    const uint32_t total = 2 * ECB_LIST_2CHUNK_SIZE;
+    if (out == nullptr || out_capacity < total) {
+        return 0;
+    }
+    const static_desc d0 = { size_bytes, addr_index, addr_offset, 0 };
+    const static_desc d1 = { size_bytes, addr_index, addr_offset + 0x400, 1 };
+    if (build_static_ecb_list_2chunk(out, out_capacity, &d0, 1, opcode) == 0 ||
+        build_static_ecb_list_2chunk(out + ECB_LIST_2CHUNK_SIZE, out_capacity - ECB_LIST_2CHUNK_SIZE, &d1, 1,
+                                     opcode) == 0) {
+        return 0;
+    }
+    return total;
+}
+
 uint32_t build_alloc_barrier_v2(uint8_t * out, uint32_t out_capacity, const alloc_barrier & a) {
     const uint32_t total = ALLOC_BARRIER_V2_WORDS * 4;
     if (out == nullptr || out_capacity < total) {

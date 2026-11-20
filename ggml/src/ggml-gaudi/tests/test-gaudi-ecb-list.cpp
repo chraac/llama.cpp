@@ -194,6 +194,26 @@ TEST(GaudiEcbList, ComputeLaunchTwoChunkMme) {
     EXPECT_EQ(0x00010001u, w[5]);
 }
 
+// h586 — the two-descriptor pair the MME carrier publishes: chunk 0 desc tagged
+// cpu_index 0 at 0x820, chunk 1 desc tagged cpu_index 1 at 0xC20.
+TEST(GaudiEcbList, StaticPairTwoChunkMme) {
+    uint8_t buf[2 * ecb::ECB_LIST_2CHUNK_SIZE] = {};
+    ASSERT_EQ(ecb::build_static_pair_2chunk(buf, sizeof(buf), 768, 0, 0x820), 2 * ecb::ECB_LIST_2CHUNK_SIZE);
+
+    auto word = [](const uint8_t * p, uint32_t i) {
+        return (uint32_t) p[4 * i] | ((uint32_t) p[4 * i + 1] << 8) | ((uint32_t) p[4 * i + 2] << 16) |
+               ((uint32_t) p[4 * i + 3] << 24);
+    };
+    // chunk 0: LIST_SIZE(256, topology_start, yield=0) @0, desc @4
+    EXPECT_EQ(0x00010020u, word(buf, 0));         // LIST_SIZE: 256 bytes, topology_start
+    EXPECT_EQ(0x03000004u, word(buf + 0, 1));     // desc word0: cmd 4, cpu 0, size 768
+    EXPECT_EQ(0x00000820u, word(buf + 0, 2));     // addr_offset 0x820
+    // chunk 1: the same chunk with cpu_index 1 and the target moved by 0x400
+    EXPECT_EQ(0x00010020u, word(buf + 256, 0));
+    EXPECT_EQ(0x03000104u, word(buf + 256, 1));   // desc word0: cmd 4, cpu 1, size 768
+    EXPECT_EQ(0x00000C20u, word(buf + 256, 2));   // addr_offset 0xC20
+}
+
 TEST(GaudiEcbList, ComputeLaunchFieldDecode) {
     ecb::compute_launch l = {};
     l.recipe_base            = ARC_HOST_WINDOW + CORE_REGION_PCI + 0x20000;
