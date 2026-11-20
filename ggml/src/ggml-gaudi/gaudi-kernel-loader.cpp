@@ -219,19 +219,23 @@ const uint64_t * kernel_loader::func_luts() {
     return lut_vas_;
 }
 
-kernel_loader & gaudi_kernel_loader_for(hlthunk_session & session) {
-    // magic static: thread-safe first use; like gaudi_session_for_fd, entries
-    // are never erased (the fds are process-lifetime and the device pages are
-    // intentionally leaked with them — see upload()).
-    static std::map<int, std::unique_ptr<kernel_loader>> loaders;
-    static std::mutex                                   mu;
+// h624/D11: the cache is a member of the long-standing session object it is
+// keyed by (it used to be a file-scope map<int, unique_ptr<kernel_loader>>).
+// Creation is still lazy and thread-safe on first use; entries are never
+// erased — the device pages are intentionally leaked with the session (see
+// upload()). One session per fd means one loader per fd, as before.
+kernel_loader & hlthunk_session::kernels() {
+    static std::mutex mu;
 
     std::lock_guard<std::mutex> lock(mu);
-    auto &                      entry = loaders[session.fd()];
-    if (entry == nullptr) {
-        entry = std::make_unique<kernel_loader>(session);
+    if (!kernels_) {
+        kernels_.reset(new kernel_loader(*this));
     }
-    return *entry;
+    return *kernels_;
+}
+
+kernel_loader & gaudi_kernel_loader_for(hlthunk_session & session) {
+    return session.kernels();
 }
 
 } // namespace ggml::gaudi

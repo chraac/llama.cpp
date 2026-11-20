@@ -57,6 +57,15 @@ enum class submit_transport {
 
 submit_transport gaudi_submit_transport_from_env();
 
+class kernel_loader;
+
+// h624/D11: out-of-line deleter so this header does not need kernel_loader's
+// complete type (TUs that instantiate a hlthunk_session, like the session
+// test, must not be forced to include the loader).
+struct kernel_loader_deleter {
+    void operator()(kernel_loader * p) const;
+};
+
 class hlthunk_session {
   public:
     hlthunk_session() = default;
@@ -79,6 +88,12 @@ class hlthunk_session {
     scal_stream *     stream(bool create, std::string * err);
     void              release_stream();
     sched_arc_debug & debug() { return debug_; }
+
+    // h624/D11: the per-fd kernel-ELF + LUT-arena cache (gaudi-kernel-loader).
+    // It used to be a file-scope map<int, unique_ptr<kernel_loader>> keyed by
+    // this session's fd; it is now owned here, created lazily on first use and
+    // released by this object's destructor (same lifetime as the session).
+    kernel_loader & kernels();
     std::mutex &      submit_mutex() { return submit_mutex_; }
 
     const hlthunk_hw_ip_info & hw_ip() const { return hw_ip_; }
@@ -234,11 +249,16 @@ class hlthunk_session {
     completion_db      comp_;               // sched-ARC path only
     bool               last_was_sched_ = false;
 
-    // h612: declared BEFORE stream_ so the ring (declared last) is destroyed
-    // first, while the debug holder its teardown releases into is still alive.
+    // h612: declared BEFORE stream_ so the ring is destroyed while the debug
+    // holder its teardown releases into is still alive. h624's kernels_ (after
+    // stream_) is destroyed first and touches neither.
     sched_arc_debug              debug_;
     std::mutex                   submit_mutex_;  // one FIFO producer slot
     std::unique_ptr<scal_stream> stream_;        // per-fd scal ccb ring, lazy
+    // h624/D11: the per-fd kernel cache (see kernels()). Declared after the
+    // ring so it is destroyed before it; its destructor only frees its own
+    // maps — the ELF/LUT device pages are intentionally leaked (h455).
+    std::unique_ptr<kernel_loader, kernel_loader_deleter> kernels_;
 };
 
 // process-wide per-fd session cache — buffer impls reach the session by the

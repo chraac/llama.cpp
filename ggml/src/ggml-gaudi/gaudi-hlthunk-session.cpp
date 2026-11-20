@@ -26,6 +26,9 @@
 #include "gaudi-hlthunk-session.h"
 
 #include "gaudi-cb.h"
+// h624/D11: complete type for the session-owned kernel cache member's
+// destructor (std::unique_ptr<kernel_loader>).
+#include "gaudi-kernel-loader.h"
 #include "gaudi-scal-stream.h"
 #include "gaudi-sched-arc.h"
 #include "gaudi-prof.h"
@@ -84,6 +87,12 @@ submit_transport gaudi_submit_transport_from_env() {
     // fresh device the completion DB's init CB never completes (h3-oracle-notes
     // §24). GAUDI_SUBMIT=sched|stream still selects the envelope explicitly.
     return submit_transport::legacy;
+}
+
+// h624/D11: the session-owned kernel cache's deleter, defined here where
+// kernel_loader is complete (the header only forward-declares it).
+void kernel_loader_deleter::operator()(kernel_loader * p) const {
+    delete p;
 }
 
 hlthunk_session::~hlthunk_session() {

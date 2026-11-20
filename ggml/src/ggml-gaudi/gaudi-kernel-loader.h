@@ -86,20 +86,26 @@ class kernel_loader {
     std::mutex mu_;
 };
 
-// h455 item 1: the process-wide, per-fd kernel-ELF + LUT-arena cache. Every
-// launcher on one device fd shares it, so the 13 ELF uploads and the 266 KiB
-// LUT arena cost 14 x 768 MiB pool pages ONCE per process instead of once per
-// launcher — five launchers plus the model and the repack arena exhausted the
-// 126-page pool and the KMD refused the fifth launcher's kernels.
+// h455 item 1: the per-fd kernel-ELF + LUT-arena cache. Every launcher on one
+// device fd shares it, so the 13 ELF uploads and the 266 KiB LUT arena cost
+// 14 x 768 MiB pool pages ONCE per process instead of once per launcher — five
+// launchers plus the model and the repack arena exhausted the 126-page pool and
+// the KMD refused the fifth launcher's kernels.
 //
-// Why the shared VA is legal: the uploads are read-only after upload(); the fd
-// is process-lifetime and single per device (ggml-gaudi.cpp opens it once in
-// the device object; gaudi-hlthunk-session.cpp caches one session per fd), so a
-// hlthunk_device_memory_map VA on it is addressable by every CB any launcher
-// submits through that same fd. This changes no kernel's VA contract (each
-// kernel still gets its own allocation and its own base register), no dispatch
-// and no numerics — only which launcher paid for the pages. A standalone
-// launcher that opens its own fd gets its own cache, keyed by that fd.
+// h624/D11: the cache is a member of the hlthunk_session it is keyed by (see
+// hlthunk_session::kernels), created lazily on first use and released by the
+// session's destructor. It used to be a file-scope map<int, unique_ptr<...>>
+// keyed by session.fd() — the same "state keyed by fd" debt as the session
+// cache itself, and the one fd_globals_gate used to flag.
+//
+// Why the shared VA is legal: the uploads are read-only after upload(); there
+// is one session per device fd (gaudi-session-cache: one entry per fd, and the
+// device object opens its fd once), so a hlthunk_device_memory_map VA on it is
+// addressable by every CB any launcher submits through that same fd. This
+// changes no kernel's VA contract (each kernel still gets its own allocation
+// and its own base register), no dispatch and no numerics — only which
+// launcher paid for the pages. A standalone launcher that opens its own fd gets
+// its own session, hence its own cache.
 kernel_loader & gaudi_kernel_loader_for(hlthunk_session & session);
 
 } // namespace ggml::gaudi
