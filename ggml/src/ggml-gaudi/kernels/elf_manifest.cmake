@@ -293,6 +293,7 @@ set(ELF_MANIFEST_ROWS
 # checker rejects the contradiction) or that nothing reads (stale entry).
 # Runtime card-experiment seams belong in docker-compose-run.yml instead.
 set(ENV_UNFORWARDED_OK
+    "GAUDI_DEBUG_SKIP_LINEAR_RANGES | vendor debug escape hatch (vendor/mme/mme/src/gaudi/mme_agu_stat.cpp:531); presence-only getenv that SKIPS the AGU linear-range stats, so forwarding it would change the emitted geometry -- never a compose seam (h604)"
     "GGML_GAUDI_BUFFER_ALIGNMENT | compile-time 256-byte define (ggml-gaudi.cpp:106); not an env read"
     "GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:219); not an env read"
     "GGML_GAUDI_GDN_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:217); not an env read"
