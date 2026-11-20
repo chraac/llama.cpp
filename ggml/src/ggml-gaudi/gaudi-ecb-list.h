@@ -211,6 +211,10 @@ struct production_dispatch {
     uint32_t dynamic_list_bytes = 0;
 };
 
+// h586 — `single_static_chunk` sentinel: derive the bit from the list size
+// exactly as before. Any other value forces the bit (0/1).
+constexpr uint32_t SSC_DERIVE = 0xFFFFFFFFu;
+
 struct compute_launch {
     uint64_t recipe_base;             // where the engine fetches the CB from
     uint32_t recipe_base_index;       // recipe base register (0..7)
@@ -219,6 +223,12 @@ struct compute_launch {
     uint32_t static_list_core_addr;   // >= dynamic, 256-byte apart
     uint32_t static_list_bytes;
     uint32_t dynamic_list_bytes;
+    // h586: DISPATCH_COMPUTE_ECB_LIST's static_ecb_list_eng_offset in 256-B
+    // units. The MME two-engine pair needs 1; 0 is today's program.
+    uint32_t static_ecb_list_eng_offset_chunks = 0;
+    // h586: explicit single_static_chunk. SSC_DERIVE (the {} default) keeps
+    // the size-derived bit; 0/1 force it (the 512-B MME pair needs 1).
+    uint32_t single_static_chunk = SSC_DERIVE;
     barrier_cfg barriers;             // h292: all-zero = no barrier packets
     production_dispatch production;   // h324: all-zero = today's program
 };

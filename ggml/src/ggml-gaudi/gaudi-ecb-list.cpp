@@ -203,6 +203,13 @@ uint32_t build_compute_launch(uint8_t * out, uint32_t out_capacity, const comput
     if (launch.static_list_core_addr < launch.dynamic_list_core_addr) {
         return 0;
     }
+    // h586: the explicit override (MME two-chunk pair = 1) or today's
+    // size-derived bit. The default path is unchanged byte for byte.
+    const bool single_static =
+        launch.single_static_chunk == SSC_DERIVE
+            ? launch.static_list_bytes <= STATIC_COMPUTE_ECB_LIST_BUFF_SIZE
+            : launch.single_static_chunk != 0;
+    const uint32_t eng_offset_bytes = launch.static_ecb_list_eng_offset_chunks * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
     // both offsets must be whole 256-byte chunks (sched_pkts.cpp asserts)
     const uint32_t static_offset = launch.static_list_core_addr - launch.dynamic_list_core_addr;
     if (static_offset % DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE != 0 ||
@@ -247,12 +254,13 @@ uint32_t build_compute_launch(uint8_t * out, uint32_t out_capacity, const comput
         }
         written += na;
         // group 0 (MME): the existing dispatch encoding (gc_nop = 0, eng_off 0),
-        // just pointing at the pool-resident pair the caller hands us.
+        // just pointing at the pool-resident pair the caller hands us. h586
+        // threads the explicit single_static_chunk / eng-offset fields here;
+        // their defaults reproduce the previous bytes.
         written += sched_write_dispatch_ecb_list(
-            out + written, launch.engine_group,
-            /*single_static_chunk=*/launch.static_list_bytes <= STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+            out + written, launch.engine_group, single_static,
             /*single_dynamic_chunk=*/launch.dynamic_list_bytes <= DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-            static_offset, /*static_list_eng_offset_bytes=*/0, launch.dynamic_list_core_addr);
+            static_offset, eng_offset_bytes, launch.dynamic_list_core_addr);
         // group 1 (TPC): production's +0x18 word0 is 0x0000c607 — use_gc_nop = 1
         // on top of the group-1 single/single bits. The vendored
         // sched_write_dispatch_ecb_list hard-codes gc_nop = 0, so encode the
@@ -292,10 +300,9 @@ uint32_t build_compute_launch(uint8_t * out, uint32_t out_capacity, const comput
         written += n;
     }
     written += sched_write_dispatch_ecb_list(
-        out + written, launch.engine_group,
-        /*single_static_chunk=*/launch.static_list_bytes <= STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+        out + written, launch.engine_group, single_static,
         /*single_dynamic_chunk=*/launch.dynamic_list_bytes <= DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-        static_offset, /*static_list_eng_offset_bytes=*/0, launch.dynamic_list_core_addr);
+        static_offset, eng_offset_bytes, launch.dynamic_list_core_addr);
     if (barriers) {
         const uint32_t n = build_dispatch_barrier(out + written, out_capacity - written, launch.barriers.dispatch);
         if (n == 0) {

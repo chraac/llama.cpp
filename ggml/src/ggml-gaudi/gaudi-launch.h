@@ -125,6 +125,19 @@ struct gaudi_raw_dispatch {
     uint32_t recipe_base_index = 0;
     uint32_t recipe_base_offset = 0;
     uint32_t cpu_index = 0xFE;  // CPU_INDEX_ALL: every engine of the group
+    // h586 — the MME's two-chunk carrier (§11.108 / §11.117.4). `static_chunks
+    // = 2` publishes TWO 256-B static chunks, each one STATIC_DESC_V2: chunk 0
+    // tagged cpu_index 0 pointing at cb_dev_va (recipe_base + recipe_base_offset),
+    // chunk 1 tagged cpu_index 1 pointing at cb_dev_va + 0x400 (the second
+    // engine's descriptor blob, §11.108 "the target moved by 0x400"). 0 keeps
+    // today's one-chunk form, byte for byte. `static_ecb_list_eng_offset_chunks`
+    // is DISPATCH_COMPUTE_ECB_LIST's static_ecb_list_eng_offset in 256-B units
+    // (the MME pair uses 1); `single_static_chunk` overrides the size-derived
+    // bit — 0xFFFFFFFF derives it as today, 0/1 force it (a 512-B two-chunk
+    // list derives 0 but the vendor pair needs 1, §11.104.1).
+    uint32_t static_chunks = 0;
+    uint32_t static_ecb_list_eng_offset_chunks = 0;
+    uint32_t single_static_chunk = 0xFFFFFFFFu;  // derive from the list size
 };
 
 // h292: the opt-in gate. Unset or empty = OFF (env_on's off arms are

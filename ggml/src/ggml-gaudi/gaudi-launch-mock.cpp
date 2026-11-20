@@ -77,6 +77,27 @@ static void gaudi_mock_dump_raw(const gaudi_launch_desc & d) {
     GGML_LOG_INFO("[gaudi-raw] static_desc size=%u addr_offset=0x%x cpu_index=%u word0=0x%08x\n", stat_size,
                   r.recipe_base_offset, stat_cpu, stat_w0);
     GGML_LOG_INFO("[gaudi-raw] cb md5=%s\n", md5);
+    // h586 — the two-chunk MME carrier. One line per published static chunk:
+    // chunk 0 tagged cpu_index 0 at recipe_base_offset (CB +0x820), chunk 1
+    // tagged 1 at +0x400 (CB +0xC20), with the dispatch's explicit
+    // single_static_chunk and static_ecb_list_eng_offset (256-B units).
+    if (r.static_chunks >= 2) {
+        const uint32_t w0_0 = ecb_static_desc_word0(0, r.cb_bytes & 0x1FFF, r.recipe_base_index, false);
+        const uint32_t w0_1 = ecb_static_desc_word0(1, r.cb_bytes & 0x1FFF, r.recipe_base_index, false);
+        char md5_1[33] = "(no-cb)";
+        if (r.cb_dev_va != 0 && r.cb_bytes != 0) {
+            ecb::md5_hex(reinterpret_cast<const uint8_t *>((uintptr_t) (r.cb_dev_va + 0x400)), r.cb_bytes, md5_1);
+        }
+        GGML_LOG_INFO("[gaudi-raw] two-chunk: chunks=%u eng_offset_chunks=%u single_static_chunk=%d "
+                      "dyn_bytes=%u static_bytes=%u\n",
+                      r.static_chunks, r.static_ecb_list_eng_offset_chunks,
+                      r.single_static_chunk == ecb::SSC_DERIVE ? -1 : (int) r.single_static_chunk,
+                      ecb::DYNAMIC_LIST_SIZE_2CHUNK, 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+        GGML_LOG_INFO("[gaudi-raw] chunk0 cpu_index=0 addr_offset=0x%x word0=0x%08x | "
+                      "chunk1 cpu_index=1 addr_offset=0x%x word0=0x%08x\n",
+                      r.recipe_base_offset, w0_0, r.recipe_base_offset + 0x400, w0_1);
+        GGML_LOG_INFO("[gaudi-raw] chunk1 cb md5=%s\n", md5_1);
+    }
 }
 
 // h224 2b: the logical descriptor dump (dump-only). test-backend-ops never

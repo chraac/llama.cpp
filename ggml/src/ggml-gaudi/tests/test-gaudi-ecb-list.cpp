@@ -168,6 +168,32 @@ TEST(GaudiEcbList, ComputeLaunchGolden) {
     ASSERT_EQ(0, memcmp(bytes.data(), golden, sizeof(golden)));
 }
 
+// h586 — the MME two-chunk carrier's dispatch program: two 256-B static
+// chunks (0x200), the 256-B dynamic shell, single_static_chunk forced to 1
+// (the size derivation would say 0) and static_ecb_list_eng_offset = 1 chunk.
+TEST(GaudiEcbList, ComputeLaunchTwoChunkMme) {
+    ecb::compute_launch l = {};
+    l.recipe_base            = ARC_HOST_WINDOW_HPAGE + CORE_REGION_PCI;
+    l.recipe_base_index      = 0;
+    l.engine_group           = SCHED_GROUP_MME_COMPUTE;  // group 0
+    l.dynamic_list_core_addr = CORE_REGION_PCI + 0x10000;
+    l.static_list_core_addr  = CORE_REGION_PCI + 0x10100;
+    l.static_list_bytes      = 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;  // 0x200
+    l.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE_2CHUNK;          // 0x100
+    l.static_ecb_list_eng_offset_chunks = 1;
+    l.single_static_chunk               = 1;
+
+    uint8_t buf[ecb::LAUNCH_PROGRAM_SIZE] = {};
+    ASSERT_EQ(ecb::build_compute_launch(buf, sizeof(buf), l), ecb::LAUNCH_PROGRAM_SIZE);
+
+    uint32_t w[7];
+    memcpy(w, buf, sizeof(w));
+    // dispatch word0: opcode 7, group 0, single_static (bit14) + single_dynamic (bit15)
+    EXPECT_EQ(0xC007u, w[4]);
+    // static_ecb_list_offset = 0x100 >> 8 = 1 | static_ecb_list_eng_offset = 0x100 >> 8 = 1
+    EXPECT_EQ(0x00010001u, w[5]);
+}
+
 TEST(GaudiEcbList, ComputeLaunchFieldDecode) {
     ecb::compute_launch l = {};
     l.recipe_base            = ARC_HOST_WINDOW + CORE_REGION_PCI + 0x20000;

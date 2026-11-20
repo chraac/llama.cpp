@@ -515,6 +515,13 @@ struct ecb_dispatch_cfg {
     // path keeps its historical value (`cpu`) so its bytes do not move; the
     // raw form supplies its own.
     uint32_t static_cpu_index = 0xFFFFFFFFu;  // unset -> use `cpu` (legacy form)
+    // h586 — the MME's two-chunk carrier (§11.108). 0 keeps today's one 128-B
+    // static chunk byte for byte; 2 publishes two 256-B chunks, each one
+    // STATIC_DESC_V2 tagged cpu_index 0 / 1, pointing at recipe_base_offset and
+    // recipe_base_offset + 0x400 (CB at +0x820 / +0xC20).
+    uint32_t static_chunks = 0;
+    uint32_t static_ecb_list_eng_offset_chunks = 0;
+    uint32_t single_static_chunk = ecb::SSC_DERIVE;
 };
 
 bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
@@ -550,14 +557,40 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
     const uint32_t dyn_core  = ss->ecb_area_core_addr();
     const uint32_t stat_core = dyn_core + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
     uint8_t *      area      = ss->ecb_area();
-    if (ecb::build_dynamic_ecb_list(area, ss->ecb_area_size()) == 0) {
-        return false;
-    }
-    const ecb::static_desc desc = { c.cb_size, c.recipe_base_index, c.recipe_base_offset,
-                                    c.static_cpu_index != 0xFFFFFFFFu ? c.static_cpu_index : c.cpu };
-    if (ecb::build_static_ecb_list(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                   ss->ecb_area_size() - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, &desc, 1) == 0) {
-        return false;
+    const bool     two_chunk = c.static_chunks >= 2;
+    if (two_chunk) {
+        // h586: the MME pair — two 256-B static chunks, one descriptor each,
+        // chunk 0 tagged cpu_index 0 at recipe_base_offset (CB +0x820) and
+        // chunk 1 tagged cpu_index 1 at +0x400 (CB +0xC20). The dynamic list
+        // is the 256-B shell; the dispatch carries single_static_chunk = 1 and
+        // static_ecb_list_eng_offset = 1 (256-B units), the vendor pair.
+        if (ss->ecb_area_size() < 3 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE) {
+            GGML_LOG_ERROR("ggml-gaudi: scal-stream: ECB area too small for the two-chunk carrier (%u B)\n",
+                           ss->ecb_area_size());
+            return false;
+        }
+        if (ecb::build_dynamic_ecb_list_2chunk(area, ss->ecb_area_size()) == 0) {
+            return false;
+        }
+        const ecb::static_desc d0 = { c.cb_size, c.recipe_base_index, c.recipe_base_offset, 0 };
+        const ecb::static_desc d1 = { c.cb_size, c.recipe_base_index, c.recipe_base_offset + 0x400, 1 };
+        uint8_t * const        stat1 = area + 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+        if (ecb::build_static_ecb_list_2chunk(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                              ss->ecb_area_size() - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, &d0, 1) == 0 ||
+            ecb::build_static_ecb_list_2chunk(stat1, ss->ecb_area_size() - 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                              &d1, 1) == 0) {
+            return false;
+        }
+    } else {
+        if (ecb::build_dynamic_ecb_list(area, ss->ecb_area_size()) == 0) {
+            return false;
+        }
+        const ecb::static_desc desc = { c.cb_size, c.recipe_base_index, c.recipe_base_offset,
+                                        c.static_cpu_index != 0xFFFFFFFFu ? c.static_cpu_index : c.cpu };
+        if (ecb::build_static_ecb_list(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                       ss->ecb_area_size() - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, &desc, 1) == 0) {
+            return false;
+        }
     }
 
     ecb::compute_launch launch = {};
@@ -566,8 +599,10 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
     launch.engine_group           = c.group;
     launch.dynamic_list_core_addr = dyn_core;
     launch.static_list_core_addr  = stat_core;
-    launch.static_list_bytes      = ECB_CHUNK_SIZE;
-    launch.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
+    launch.static_list_bytes      = two_chunk ? 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE : ECB_CHUNK_SIZE;
+    launch.dynamic_list_bytes     = two_chunk ? ecb::DYNAMIC_LIST_SIZE_2CHUNK : ecb::DYNAMIC_LIST_SIZE;
+    launch.static_ecb_list_eng_offset_chunks = c.static_ecb_list_eng_offset_chunks;
+    launch.single_static_chunk               = c.single_static_chunk;
     if (c.target_value != 0) {
         // scal's AddAllocBarrierForLaunch + AddDispatchBarrier: the count is
         // the stream's engine total (MME 5 = 2 engines x 2 signals +
@@ -657,10 +692,15 @@ bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw) {
     cfg.recipe_base_index  = raw.recipe_base_index;
     cfg.recipe_base_offset = raw.recipe_base_offset;
     cfg.static_cpu_index   = raw.cpu_index;
+    cfg.static_chunks                    = raw.static_chunks;
+    cfg.static_ecb_list_eng_offset_chunks = raw.static_ecb_list_eng_offset_chunks;
+    cfg.single_static_chunk              = raw.single_static_chunk;
     GGML_LOG_INFO("ggml-gaudi: scal-stream: raw dispatch qid %u cpu %u group %u cb 0x%llx/%u B "
-                  "target %u static_cpu %u recipe[%u]+0x%x\n",
+                  "target %u static_cpu %u recipe[%u]+0x%x chunks %u eng_offset %u ssc %d\n",
                   raw.qid, cpu, group, (unsigned long long) raw.cb_dev_va, raw.cb_bytes, raw.target_value,
-                  raw.cpu_index, raw.recipe_base_index, raw.recipe_base_offset);
+                  raw.cpu_index, raw.recipe_base_index, raw.recipe_base_offset, raw.static_chunks,
+                  raw.static_ecb_list_eng_offset_chunks,
+                  raw.single_static_chunk == ecb::SSC_DERIVE ? -1 : (int) raw.single_static_chunk);
     return dispatch_ecb_stream(fd, cfg);
 }
 
