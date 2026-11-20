@@ -39,21 +39,14 @@ struct sched_arc_debug_state {
     bool                    device_in_debug = false;
 };
 
-// h612: both singletons are HEAP-allocated and never freed — the same pattern
-// as gaudi-launch-hlthunk.cpp:109. The scal-stream atexit teardown calls
-// release() from an exit handler, which can run after another TU's
-// function-local static has already been destroyed; a destroyed std::map turns
-// `refs.erase` into a double free of its node (tcache 2, h612's interposer
-// stack: teardown -> debug_mode_release -> refs.erase). Leaking the state keeps
-// the exit path's calls valid.
 static sched_arc_debug_state & sched_arc_debug() {
-    static sched_arc_debug_state * st = new sched_arc_debug_state();
-    return *st;
+    static sched_arc_debug_state st;
+    return st;
 }
 
 static std::mutex & sched_arc_mutex() {
-    static std::mutex * mu = new std::mutex();
-    return *mu;
+    static std::mutex mu;
+    return mu;
 }
 
 bool gaudi_sched_arc_debug_mode_enter(int fd) {
