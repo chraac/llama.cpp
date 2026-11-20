@@ -668,6 +668,17 @@ bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw) {
     if (raw.present == 0) {
         return false;
     }
+    // h607 arm B (h606's ladder): the delivery TRANSPORT is a variable. The TPC
+    // carrier that executes goes through gaudi_sched_arc_dispatch_ecb; the raw
+    // MME form has always used the scal ring at CCB_DEFAULT_STREAM_ID=31. This
+    // submits the SAME CB through the sched-arc path — one variable, opt-in
+    // only, so the shipped default is unchanged.
+    if (const char * t = std::getenv("GGML_GAUDI_MME_TRANSPORT");
+        t != nullptr && std::strcmp(t, "sched") == 0) {
+        GGML_LOG_INFO("ggml-gaudi: scal-stream: raw dispatch via sched-arc (arm B) qid %u cb 0x%llx/%u B\n",
+                      raw.qid, (unsigned long long) raw.cb_dev_va, raw.cb_bytes);
+        return gaudi_sched_arc_dispatch_ecb(fd, raw.cb_dev_va, raw.cb_bytes, raw.qid);
+    }
     const uint32_t cpu   = gaudi2_queue_to_arc_cpu(raw.qid);
     const uint32_t group = ecb::sched_group_for_arc_cpu(cpu);
     if (cpu == GAUDI2_ARC_CPU_INVALID || group == ecb::SCHED_GROUP_NONE) {
