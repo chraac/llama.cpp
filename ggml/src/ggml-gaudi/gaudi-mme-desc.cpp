@@ -37,12 +37,31 @@
 
 #include "gaudi-ecb-list.h"  // ecb::md5_hex (RFC 1321, header-only, device-free)
 
+// The vendored Intel MME headers are third-party source we do not edit. With
+// the project's -Wall -Wextra -Wpedantic they emit ~55 diagnostics per TU
+// (anonymous structs in specs/gaudi2/mme.h, unused parameters and ignored
+// qualifiers in mme_descriptor_generator_base.h, sign-compare in mme.h,
+// missing field initializers in mme_brain.h). Silence exactly those classes
+// around the include block only: our own code below keeps its warnings.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wignored-qualifiers"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#endif
+
 #include "mme_common/mme_common_enum.h"
 #include "mme_common/mme_brain.h"
 #include "mme_common/mme_descriptor_generator_base.h"
 #include "gaudi2/mme_descriptor_generator.h"
 #include "mme_common/mme_params_factory.h"
 #include "gaudi2/mme.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 using namespace MmeCommon;
 
@@ -212,7 +231,9 @@ bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t 
     if (out == nullptr) {
         return false;
     }
-    std::memset(out, 0, sizeof(*out));
+    // value-initialise rather than memset: seam_plan holds desc_shape, whose
+    // NSDMIs make it non-trivial (-Wclass-memaccess).
+    *out = seam_plan{};
     out->shape              = shape;
     out->cb_bytes           = desc_bytes;
     out->recipe_base_offset = recipe_base_offset;

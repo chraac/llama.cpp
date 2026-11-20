@@ -118,7 +118,14 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 
     add_library(ggml-gaudi-mme-obj OBJECT ${GAUDI_MME_SRCS} gaudi-mme-desc.cpp)
     target_include_directories(ggml-gaudi-mme-obj PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR})
+    # h596: the vendored closure is third-party source we do not edit. Marking
+    # its include roots SYSTEM makes GCC/Clang suppress diagnostics that
+    # originate IN those headers (~600 across the closure under
+    # -Wall -Wextra -Wpedantic: anonymous structs, extra ';' after an in-class
+    # definition, fallthrough, sign-compare, missing field initializers) while
+    # gaudi-mme-desc.cpp above still keeps its own warnings.
+    target_include_directories(ggml-gaudi-mme-obj SYSTEM PRIVATE
         ${GAUDI_MME_VENDOR}/mme
         ${GAUDI_MME_SRC_DIR}
         ${GAUDI_MME_VENDOR}/mme/include
@@ -135,7 +142,17 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # specs headers use uint32_t without including <cstdint> themselves
     target_compile_options(ggml-gaudi-mme-obj PRIVATE
         "SHELL:-include cstdint"
-        "SHELL:-include ${GAUDI_MME_VENDOR}/mme/include/general_utils.h")
+        "SHELL:-include ${GAUDI_MME_VENDOR}/mme/include/general_utils.h"
+        # h596: general_utils.h is FORCE-included, so it is parsed before any
+        # #pragma in gaudi-mme-desc.cpp and its 4 sign-compare warnings reach
+        # this target. Target-level because the -include is target-level.
+        "-Wno-sign-compare")
+    # h596: the vendor .cpp bodies carry their own -Wall -Wextra noise (reorder,
+    # unused variables, missing declarations, extra ';'). Silence those classes
+    # for the VENDOR sources only -- gaudi-mme-desc.cpp is in this target too and
+    # keeps its own warnings.
+    set_source_files_properties(${GAUDI_MME_SRCS} PROPERTIES COMPILE_OPTIONS
+        "-Wno-extra-semi;-Wno-reorder;-Wno-unused-variable;-Wno-unused-parameter;-Wno-missing-declarations;-Wno-missing-field-initializers;-Wno-implicit-fallthrough;-Wno-strict-aliasing;-Wno-cast-qual;-Wno-overflow;-Wno-type-limits;-Wno-deprecated-copy;-Wno-ignored-qualifiers;-Wno-sign-compare;-Wno-pedantic")
     set_target_properties(ggml-gaudi-mme-obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_sources(ggml-gaudi PRIVATE $<TARGET_OBJECTS:ggml-gaudi-mme-obj>)
 endif()
