@@ -107,10 +107,56 @@ static void gaudi_mock_dump_raw(const gaudi_launch_desc & d) {
         if (shape != nullptr && shape[0] != '\0') {
             const bool prod  = strcmp(shape, "production") == 0 || strcmp(shape, "production-fence") == 0;
             const bool fence = strcmp(shape, "production-fence") == 0;
-            GGML_LOG_INFO("[gaudi-raw] mme_shape=%s production=%d fence=%d "
-                          "(4 bases / 2 groups / alloc target 36 over 4 groups / 2 dispatches%s)\n",
-                          shape, prod ? 1 : 0, fence ? 1 : 0,
-                          fence ? " + FENCE_INC + release-only barrier" : "");
+            const bool e1    = strcmp(shape, "e1") == 0;
+            // The pre-h627 line is kept verbatim for every existing shape; the
+            // E1 form prints its own layout line below.
+            if (!e1) {
+                GGML_LOG_INFO("[gaudi-raw] mme_shape=%s production=%d fence=%d "
+                              "(4 bases / 2 groups / alloc target 36 over 4 groups / 2 dispatches%s)\n",
+                              shape, prod ? 1 : 0, fence ? 1 : 0,
+                              fence ? " + FENCE_INC + release-only barrier" : "");
+            }
+            if (e1 && r.static_chunks >= 2) {
+                // h627: the E1 form's bytes are address-dependent, but the
+                // packet layout is not. Build the program with the raw form's
+                // own recipe base and a placeholder (aligned) core address, so
+                // the mock records the shape and size the dispatch would emit:
+                // 80 B of launch (update 24 + nop 8 + alloc 12 + dispatch 12 +
+                // dispatch barrier 8 + fence 4 + release 12), which is the
+                // probe's 304-B frame after its 216 B of PDMA and 8-B pad.
+                ecb::compute_launch l = {};
+                l.recipe_base            = r.cb_dev_va - r.recipe_base_offset;
+                l.recipe_base_index      = r.recipe_base_index;
+                l.engine_group           = r.engine_group;
+                l.dynamic_list_core_addr = CORE_REGION_PCI + 0x10000;
+                l.static_list_core_addr  = l.dynamic_list_core_addr + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+                l.static_list_bytes      = 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+                l.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE_2CHUNK;
+                l.static_ecb_list_eng_offset_chunks = 1;
+                l.single_static_chunk               = 1;
+                l.barriers.present                    = 1;
+                l.barriers.alloc.comp_group_index     = r.cmpt_group_index;
+                l.barriers.alloc.target_value         = r.target_value;
+                l.barriers.alloc.rel_so_set           = 0;
+                l.barriers.alloc.allocate_so_set      = 1;
+                l.barriers.alloc.num_engine_group_type = 1;
+                l.barriers.alloc.engine_group_type[0] = (uint8_t) r.engine_group;
+                l.barriers.dispatch.num_engine_group_type = 1;
+                l.barriers.dispatch.engine_group_type[0]  = (uint8_t) r.engine_group;
+                l.e1.present              = 1;
+                l.e1.recipe_base2         = l.recipe_base;
+                l.e1.recipe_base_index2   = RECIPE_IDX_DYNAMIC;
+                l.e1.release_cg_index     = r.cmpt_group_index;
+                l.e1.release_target_value = r.target_value;
+                uint8_t        program[ecb::LAUNCH_PROGRAM_E1_SIZE] = {};
+                const uint32_t n = ecb::build_compute_launch(program, sizeof(program), l);
+                char           md5[33];
+                ecb::md5_hex(program, n, md5);
+                GGML_LOG_INFO("[gaudi-raw] mme_shape=e1 launch_bytes=%u md5=%s "
+                              "packets=update24@0 nop8@24 alloc12@32 dispatch12@44 dbarrier8@56 "
+                              "fence4@64 release12@68 | ring_frame=304 (216 PDMA + 8 pad + 80 launch)\n",
+                              n, md5);
+            }
         }
     }
 }

@@ -1204,7 +1204,9 @@ extern "C" uint32_t ggml_gaudi_stub_scal_step(int fd) {
                 uint32_t w2 = 0;
                 memcpy(&w1, ring + (off + 4) % ring_size, sizeof(w1));
                 memcpy(&w2, ring + (off + 8) % ring_size, sizeof(w2));
-                const uint32_t dynamic_core = (w2 & 0xFFFFFF) << 8;
+                // h627: reserved2:8 precedes the 24-bit field; the wire dword already
+                // carries the address in bits 8..31 (scal: addr >> 8 into that field)
+                const uint32_t dynamic_core = w2 & 0xFFFFFF00u;
                 const uint32_t static_core  = dynamic_core + ((w1 & 0xFFFF) << 8);
                 const uint32_t engine_group = (d0 >> 10) & 0xF;
 

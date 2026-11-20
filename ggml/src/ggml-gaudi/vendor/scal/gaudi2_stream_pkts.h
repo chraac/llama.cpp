@@ -294,7 +294,28 @@ inline uint32_t sched_dispatch_ecb_list_word1(uint32_t static_list_offset, uint3
 }
 
 inline uint32_t sched_dispatch_ecb_list_word2(uint32_t dynamic_list_core_addr) {
-    return (dynamic_list_core_addr >> 8) & 0xFFFFFF;
+    // h627: the wire position is bits 8..31. The packet declares `reserved2:8`
+    // BEFORE `dynamic_ecb_list_addr_256:24` (gaudi2_arc_sched_packets.h:241-248)
+    // and scal's writer assigns `pkt.dynamic_ecb_list_addr_256 = addr >> 8`
+    // (sched_pkts.cpp:107), so the emitted dword is (addr >> 8) << 8. The old
+    // low-24 form contradicted that, and it was carried by every backend MME
+    // submit that never fetched. Both proven carriers (h402 `append_launch`,
+    // h495 arm B) emit the high-24 form.
+    return ((dynamic_list_core_addr >> 8) & 0xFFFFFF) << 8;
+}
+
+// h627 — the wire position of `dynamic_ecb_list_addr_256` is bits 8..31: the
+// packet declares `reserved2:8` BEFORE the 24-bit field
+// (gaudi2_arc_sched_packets.h:241-248), and scal's writer assigns
+// `pkt.dynamic_ecb_list_addr_256 = dynamicEcbListAddr >> 8`
+// (sched_pkts.cpp:107), so the emitted dword is (dyn >> 8) << 8. The helper
+// above puts the same value at bits 0..23; its bytes are pinned by the shipped
+// goldens and are LEFT UNTOUCHED. The E1 form uses this high-24 encoder, which
+// is what the proven card carrier emits (h495 arm B's dispatch dword2 =
+// 0x52008400 for a 0x52008400 dynamic core address; h402 append_launch writes
+// the struct directly and produces the same).
+inline uint32_t sched_dispatch_ecb_list_word2_hi24(uint32_t dynamic_list_core_addr) {
+    return ((dynamic_list_core_addr >> 8) & 0xFFFFFF) << 8;
 }
 
 inline uint32_t sched_write_dispatch_ecb_list(uint8_t * p, uint32_t engine_group, bool single_static_chunk,

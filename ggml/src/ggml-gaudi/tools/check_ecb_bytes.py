@@ -67,6 +67,7 @@ SCHED_CMD_UPDATE_RECIPE_BASE_V2 = 9
 SCHED_CMD_ALLOC_BARRIER_V2 = 6
 SCHED_CMD_DISPATCH_COMPUTE_ECB_LIST_V3 = 7
 SCHED_CMD_DISPATCH_BARRIER = 3
+SCHED_CMD_FENCE_INC_IMMEDIATE = 4
 
 SCHED_GROUP_MME_COMPUTE = 0
 SCHED_GROUP_TPC_COMPUTE = 1
@@ -105,8 +106,8 @@ CAPTURE_DISPATCH_OFFSET = 12  # from the alloc barrier's start
 # Re-derived at dev 7c8c8c462 from the h317-pinned vectors (see the docstring);
 # h317 moved the alloc barrier to 12 B (44 -> 48), so both digests moved.
 PINNED_PROGRAM_MD5 = {
-    "tpc": "03abe2c0f300e6654462ceb3553d581b",
-    "mme": "5cf9d3f1906a80b9b42ac07e458ecafb",
+    "tpc": "f2dc84904c20ebeab1b3bee3617741fa",
+    "mme": "6fec0756716b0f810259e72008f6941a",
 }
 
 # The mock's TPC control dump (13 [gaudi-desc] lines), h292. Both the seam-off
@@ -163,7 +164,10 @@ def build_dispatch(engine_group):
     word0 = ((SCHED_CMD_DISPATCH_COMPUTE_ECB_LIST_V3 & 0x1F) |
              ((engine_group & 0xF) << 10) | (1 << 14) | (1 << 15))
     word1 = (STATIC_LIST_OFFSET >> 8) & 0xFFFF
-    word2 = (DYNAMIC_LIST_CORE_ADDR >> 8) & 0xFFFFFF
+    # h627: `reserved2:8` precedes `dynamic_ecb_list_addr_256:24`
+    # (gaudi2_arc_sched_packets.h:241-248) and scal writes addr >> 8
+    # (sched_pkts.cpp:107), so the wire dword is ((addr >> 8) & 0xFFFFFF) << 8.
+    word2 = ((DYNAMIC_LIST_CORE_ADDR >> 8) & 0xFFFFFF) << 8
     return u32(word0) + u32(word1) + u32(word2)
 
 
@@ -180,6 +184,98 @@ def build_program(engine_group, target_value):
             build_alloc_barrier(target_value, engine_group) +
             build_dispatch(engine_group) +
             build_dispatch_barrier(engine_group))
+
+
+# ---------------------------------------------------------------------------
+# h627 — the E1 launch-program form (GGML_GAUDI_MME_SHAPE=e1)
+#
+# The two-chunk, two-engine MME carrier proven on the card. Every packet below
+# is the probe's: docker-gaudi/h402_c_fp16_probe.c append_launch plus the two
+# §11.104.1 additions in h495_sob_probe.c append_launch_formA/arm B. The one
+# field where the working carrier and the shipped default helper differ is the
+# dispatch's dynamic address: the packet declares reserved2:8 BEFORE the
+# 24-bit field (gaudi2_arc_sched_packets.h:241-248) and scal assigns
+# dynamic_ecb_list_addr_256 = dynamicEcbListAddr >> 8 (sched_pkts.cpp:107), so
+# the wire dword is (addr >> 8) << 8. h495 arm_B's measured dispatch dword2 is
+# 0x52008400 for a 0x52008400 dynamic core address. E1 must emit that form;
+# the shipped 48-B program (bits 0..23) is untouched.
+# ---------------------------------------------------------------------------
+FENCE_INC_BYTES = 4
+E1_DYNAMIC_LIST_CORE_ADDR = CORE_REGION_PCI + 0x10000   # 0x90010000
+E1_STATIC_LIST_CORE_ADDR = CORE_REGION_PCI + 0x10100
+E1_ENG_OFFSET_BYTES = 256                               # one 256-B chunk
+E1_PROGRAM_BYTES = 80
+E1_RECIPE_BASE_INDEX2 = 2                               # ARC_FW_IDX_DYNAMIC_ADDR_BASE
+# (name, offset, bytes) in the 80-B program
+E1_PACKETS = (
+    ("update2", 0, 24),
+    ("nop", 24, 8),
+    ("alloc", 32, 12),
+    ("dispatch", 44, 12),
+    ("dispatch_barrier", 56, 8),
+    ("fence_inc", 64, 4),
+    ("release", 68, 12),
+)
+# the probe frame: 3 PDMA chunk pairs (6 x 36 B) + an 8-B ring-window pad +
+# the 80-B launch (run_logs/gaudi/device/arm_B.log:30, "rep0[76] @216").
+E1_PDMA_BYTES = 6 * 36
+E1_RING_PAD_BYTES = 8
+E1_FRAME_BYTES = E1_PDMA_BYTES + E1_RING_PAD_BYTES + E1_PROGRAM_BYTES  # 304
+
+
+def build_update_recipe_base_2(engine_group):
+    # num_addrs = 2, indices {0, ARC_FW_IDX_DYNAMIC_ADDR_BASE}, one group,
+    # both bases = the recipe base.
+    indices_word = (RECIPE_BASE_INDEX & 0xF) | ((E1_RECIPE_BASE_INDEX2 & 0xF) << 4)
+    word0 = ((SCHED_CMD_UPDATE_RECIPE_BASE_V2 & 0x1F) | ((2 & 0x7) << 5) |
+             ((1 & 0xFF) << 8) | (indices_word << 16))
+    base = int(RECIPE_BASE).to_bytes(8, "little")
+    return u32(word0) + u32(engine_group) + base + base
+
+
+def build_dispatch_e1(engine_group):
+    # single_static_chunk = single_dynamic_chunk = 1; offset = one 256-B chunk;
+    # per-engine offset = one 256-B chunk; dynamic in bits 8..31.
+    word0 = ((SCHED_CMD_DISPATCH_COMPUTE_ECB_LIST_V3 & 0x1F) |
+             ((engine_group & 0xF) << 10) | (1 << 14) | (1 << 15))
+    word1 = ((((E1_STATIC_LIST_CORE_ADDR - E1_DYNAMIC_LIST_CORE_ADDR) >> 8) & 0xFFFF) |
+             (((E1_ENG_OFFSET_BYTES >> 8) & 0xFFFF) << 16))
+    word2 = (((E1_DYNAMIC_LIST_CORE_ADDR >> 8) & 0xFFFFFF) << 8)
+    return u32(word0) + u32(word1) + u32(word2)
+
+
+def build_alloc_barrier_release(engine_group):
+    # the trailing release-only barrier: dword0 0x10800A06
+    word0 = ((SCHED_CMD_ALLOC_BARRIER_V2 & 0x1F) |
+             ((ALLOC_COMP_GROUP_INDEX & 0xF) << 5) |
+             ((5 & 0x3FFF) << 9) |
+             (1 << 23) | (0 << 24) | (0 << 25) | ((1 & 0xF) << 28))
+    word1 = (engine_group & 0xFF)
+    word2 = ((ALLOC_DEGRADE_MCID_COUNT & 0xFFFF) |
+             ((ALLOC_DISCARD_MCID_COUNT & 0xFFFF) << 16))
+    return u32(word0) + u32(word1) + u32(word2)
+
+
+def build_alloc_barrier_e1(engine_group):
+    # the E1 lifecycle: allocate the SO set, never free it here (rel=0, alloc=1)
+    word0 = ((SCHED_CMD_ALLOC_BARRIER_V2 & 0x1F) |
+             ((ALLOC_COMP_GROUP_INDEX & 0xF) << 5) |
+             ((5 & 0x3FFF) << 9) |
+             (0 << 23) | (1 << 24) | (0 << 25) | ((1 & 0xF) << 28))
+    word1 = (engine_group & 0xFF)
+    word2 = ((ALLOC_DEGRADE_MCID_COUNT & 0xFFFF) |
+             ((ALLOC_DISCARD_MCID_COUNT & 0xFFFF) << 16))
+    return u32(word0) + u32(word1) + u32(word2)
+
+
+def build_e1_program(engine_group):
+    return (build_update_recipe_base_2(engine_group) +
+            u32(0x00000025) + u32(0) +          # sched NOP, padding 1 + pad dword
+            build_alloc_barrier_e1(engine_group) +
+            build_dispatch_e1(engine_group) +
+            build_dispatch_barrier(engine_group) +
+            u32(SCHED_CMD_FENCE_INC_IMMEDIATE & 0x1F) +
+            build_alloc_barrier_release(engine_group))
 
 
 def md5_hex(data):
@@ -215,6 +311,15 @@ def parse_tree_pins(tree):
     if not mme_block:
         raise SystemExit("check_ecb_bytes: MME golden array not found in test-gaudi-ecb-list.cpp")
     pins["mme_bytes"] = bytes(int(b, 16) for b in re.findall(r"0x([0-9A-Fa-f]{2})", mme_block.group(1)))
+
+    # h627 — the E1 golden pins all 80 bytes
+    e1_block = re.search(
+        r"TEST\(GaudiEcbList,\s*ComputeLaunchE1Golden\).*?"
+        r"const uint8_t golden\[\]\s*=\s*\{(.*?)\};",
+        test_src, re.DOTALL)
+    if not e1_block:
+        raise SystemExit("check_ecb_bytes: E1 golden array not found in test-gaudi-ecb-list.cpp")
+    pins["e1_bytes"] = bytes(int(b, 16) for b in re.findall(r"0x([0-9A-Fa-f]{2})", e1_block.group(1)))
 
     # the TPC barrier test pins selected words of the same program
     tpc_block = re.search(
@@ -324,6 +429,63 @@ def check_program(name, program, pins, errors):
 
 
 # ---------------------------------------------------------------------------
+# h627 — the E1 program: size, packet offsets, field values, the wire
+# position of the dynamic address, and the probe's 304-B frame arithmetic.
+# ---------------------------------------------------------------------------
+def check_e1_program(program, pins, errors):
+    if len(program) != E1_PROGRAM_BYTES:
+        errors.append("E1 program is %d bytes, expected %d" % (len(program), E1_PROGRAM_BYTES))
+        return
+    # the packet table
+    for name, off, size in E1_PACKETS:
+        if off + size > len(program):
+            errors.append("E1 packet %s [%d..%d] exceeds the program" % (name, off, off + size))
+            continue
+        if (program[off] & 0x1F) != {
+                "update2": SCHED_CMD_UPDATE_RECIPE_BASE_V2,
+                "nop": 5,
+                "alloc": SCHED_CMD_ALLOC_BARRIER_V2,
+                "dispatch": SCHED_CMD_DISPATCH_COMPUTE_ECB_LIST_V3,
+                "dispatch_barrier": SCHED_CMD_DISPATCH_BARRIER,
+                "fence_inc": SCHED_CMD_FENCE_INC_IMMEDIATE,
+                "release": SCHED_CMD_ALLOC_BARRIER_V2}[name]:
+            errors.append("E1 packet %s does not start at +%d" % (name, off))
+    # the update carries 2 addrs, indices {0,2}, one group
+    if program[0] != 0x49 or program[1] != 0x01 or program[2] != 0x20 or program[3] != 0x00:
+        errors.append("E1 update dword0 is not 0x00200149 (2 addrs, indices {0,2})")
+    # the dispatch's dynamic address is in bits 8..31 (wire = (addr>>8)<<8)
+    disp_w2 = int.from_bytes(program[52:56], "little")
+    want_w2 = ((E1_DYNAMIC_LIST_CORE_ADDR >> 8) & 0xFFFFFF) << 8
+    if disp_w2 != want_w2:
+        errors.append("E1 dispatch dword2 = 0x%08x, the high-24 wire form is 0x%08x"
+                      % (disp_w2, want_w2))
+    low24 = int.from_bytes(program[52:56], "little") == ((E1_DYNAMIC_LIST_CORE_ADDR >> 8) & 0xFFFFFF)
+    if low24:
+        errors.append("E1 dispatch dword2 is the low-24 helper form, not the proven wire form")
+    # the release-only barrier
+    if int.from_bytes(program[68:72], "little") != 0x10800A06:
+        errors.append("E1 release-only barrier dword0 is not 0x10800A06")
+    # every one-byte flip must change the program (the golden compare bites)
+    pinned = md5_hex(program)
+    for i in range(len(program)):
+        flipped = bytearray(program)
+        flipped[i] ^= 0x01
+        if md5_hex(bytes(flipped)) == pinned:
+            errors.append("E1: a one-byte flip at %d is ACCEPTED" % i)
+            break
+    # against the tree's own 80-byte vector
+    golden = pins["e1_bytes"]
+    if len(golden) != E1_PROGRAM_BYTES:
+        errors.append("E1 golden vector is %d bytes, expected %d" % (len(golden), E1_PROGRAM_BYTES))
+    elif program != golden:
+        diff = [i for i in range(len(golden)) if program[i] != golden[i]]
+        errors.append("E1 program differs from the tree golden at bytes %s" % diff)
+    # the probe frame: 216 (3 PDMA chunk pairs) + 8 pad + 80 = 304
+    if E1_PDMA_BYTES + E1_RING_PAD_BYTES + len(program) != E1_FRAME_BYTES:
+        errors.append("E1 frame is not 304 B")
+
+
+# ---------------------------------------------------------------------------
 # the mock carrier gate
 # ---------------------------------------------------------------------------
 RAW_RES = {
@@ -426,6 +588,17 @@ def check_mock(lines, errors):
         if needle not in joined:
             errors.append("mock run is missing %r" % needle)
 
+    # h627: when the run selected GGML_GAUDI_MME_SHAPE=e1, the mock must record
+    # the shape and its layout (the mock builds the address-independent packet
+    # table with a placeholder core address, so the md5 is not pinned).
+    if "mme_shape=e1" in joined:
+        for needle in ("mme_shape=e1 launch_bytes=80",
+                       "packets=update24@0 nop8@24 alloc12@32 dispatch12@44 "
+                       "dbarrier8@56 fence4@64 release12@68",
+                       "ring_frame=304"):
+            if needle not in joined:
+                errors.append("e1 mock dump is missing %r" % needle)
+
 
 def run_bringup(path):
     try:
@@ -471,6 +644,15 @@ def main():
         check_capture_structure(name, programs[name], header_bytes, errors)
         print("check_ecb_bytes: %s program %d B md5=%s (pinned), capture structure pinned, tree pins agree"
               % (name.upper(), len(programs[name]), md5_hex(programs[name])))
+
+    # h627 — the E1 form (GGML_GAUDI_MME_SHAPE=e1): 80 B of launch in the
+    # probe's 304-B frame. This is independent of the C++ encoder and must
+    # agree with the tree's ComputeLaunchE1Golden vector.
+    e1 = build_e1_program(SCHED_GROUP_MME_COMPUTE)
+    check_e1_program(e1, pins, errors)
+    print("check_ecb_bytes: E1 program %d B md5=%s, packets %s, frame %d B (tree pins agree)"
+          % (len(e1), md5_hex(e1),
+             " ".join("%s%d@%d" % (n, sz, off) for n, off, sz in E1_PACKETS), E1_FRAME_BYTES))
 
     if args.log is not None:
         lines = args.log.read_text(encoding="utf-8", errors="replace").splitlines()

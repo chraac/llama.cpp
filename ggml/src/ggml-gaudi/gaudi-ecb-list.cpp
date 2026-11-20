@@ -205,7 +205,120 @@ uint32_t build_dispatch_barrier(uint8_t * out, uint32_t out_capacity, const disp
     return total;
 }
 
+uint32_t build_fence_inc_immediate(uint8_t * out, uint32_t out_capacity) {
+    if (out == nullptr || out_capacity < FENCE_INC_IMMEDIATE_BYTES) {
+        return 0;
+    }
+    // sched_arc_cmd_fence_inc_immediate_t.dword0: opcode 4, fence_count 0,
+    // fence_index 0. The probe carriers emit only this dword (the fence_id
+    // array is unused for fence 0).
+    put_u32(out, 0, SCHED_CMD_FENCE_INC_IMMEDIATE & 0x1F);
+    return FENCE_INC_IMMEDIATE_BYTES;
+}
+
+// h627 — the E1 form. Byte-for-byte the packet sequence of
+// h495_sob_probe.c append_launch_formA / arm B (run_logs/gaudi/device/
+// arm_B.log:30) and h402_c_fp16_probe.c append_launch: the 2-base UPDATE,
+// the 0x25 NOP, the (1,0) alloc barrier, the MME dispatch, the dispatch
+// barrier, FENCE_INC and the trailing release-only barrier.
+uint32_t build_e1_launch(uint8_t * out, uint32_t out_capacity, const compute_launch & launch) {
+    if (out == nullptr || out_capacity < LAUNCH_PROGRAM_E1_SIZE || launch.e1.present == 0) {
+        return 0;
+    }
+    // The E1 recipe carries the two-chunk, two-engine pair and the two-chunk
+    // dynamic shell; anything else is not this form.
+    if (launch.production.present != 0 || launch.barriers.present == 0 ||
+        launch.static_list_bytes != 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE ||
+        launch.dynamic_list_bytes != DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE ||
+        launch.recipe_base_index > 7 || launch.e1.recipe_base_index2 > 7) {
+        return 0;
+    }
+    if (launch.dynamic_list_core_addr % DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE != 0 ||
+        launch.static_list_core_addr < launch.dynamic_list_core_addr) {
+        return 0;
+    }
+    const uint32_t static_offset = launch.static_list_core_addr - launch.dynamic_list_core_addr;
+    if (static_offset % DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE != 0) {
+        return 0;
+    }
+    const uint32_t eng_offset_bytes = launch.static_ecb_list_eng_offset_chunks * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+
+    uint32_t written = 0;
+
+    // UPDATE_RECIPE_BASE_V2 with TWO bases: index 0 (the CB) and index
+    // RECIPE_IDX_DYNAMIC (the captured WorkDist's sched_dma resolves through
+    // it). Both resolve to the same region base, as in the probe.
+    const uint64_t addrs[2]   = { launch.recipe_base, launch.e1.recipe_base2 };
+    const uint8_t  indices[2] = { (uint8_t) launch.recipe_base_index, (uint8_t) launch.e1.recipe_base_index2 };
+    const uint8_t  groups[1]  = { (uint8_t) launch.engine_group };
+    const uint32_t nu        = sched_write_update_recipe_base(out, addrs, indices, 2, 1, groups);
+    if (nu != E1_UPDATE_WORDS * 4) {
+        return 0;
+    }
+    written += nu;
+
+    // The sched NOP the probe writes after the recipe update (0x00000025:
+    // opcode 5, padding_count 1), 8 bytes including its zero pad dword.
+    put_u32(out, written, sched_nop_word(1));
+    put_u32(out, written + 4, 0);
+    written += E1_NOP_BYTES;
+
+    const uint32_t na = build_alloc_barrier_v2(out + written, out_capacity - written, launch.barriers.alloc);
+    if (na == 0) {
+        return 0;
+    }
+    written += na;
+
+    // DISPATCH_COMPUTE_ECB_LIST_V3. single_static_chunk is 1 (the native value
+    // for a 256-B per-engine offset, sched_pkts.cpp:53-55), single_dynamic is
+    // 1, and dword2 carries the dynamic address in the packet's 24-bit field
+    // (bits 8..31 — see sched_dispatch_ecb_list_word2_hi24).
+    uint32_t * w = reinterpret_cast<uint32_t *>(out + written);
+    w[0] = sched_dispatch_ecb_list_word0(launch.engine_group, /*single_static_chunk=*/true,
+                                         /*single_dynamic_chunk=*/true, /*cmpt_stream_index=*/0,
+                                         /*use_gc_nop=*/false);
+    w[1] = sched_dispatch_ecb_list_word1(static_offset, eng_offset_bytes);
+    w[2] = sched_dispatch_ecb_list_word2_hi24(launch.dynamic_list_core_addr);
+    written += SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4;
+
+    const uint32_t nd = build_dispatch_barrier(out + written, out_capacity - written, launch.barriers.dispatch);
+    if (nd == 0) {
+        return 0;
+    }
+    written += nd;
+
+    const uint32_t nf = build_fence_inc_immediate(out + written, out_capacity - written);
+    if (nf == 0) {
+        return 0;
+    }
+    written += nf;
+
+    // Trailing release-only barrier (the E1 recipe's 0x10800A06): opcode 6,
+    // rel=1, alloc=0, target 5, one MME group, Gaudi3 trailer dword2 = 1.
+    alloc_barrier rel{};
+    rel.comp_group_index      = launch.e1.release_cg_index;
+    rel.target_value          = launch.e1.release_target_value;
+    rel.rel_so_set            = 1;
+    rel.allocate_so_set       = 0;
+    rel.b2b_exec_with_no_fence = 0;
+    rel.num_engine_group_type = 1;
+    rel.engine_group_type[0]  = (uint8_t) launch.engine_group;
+    const uint32_t nr = build_alloc_barrier_v2(out + written, out_capacity - written, rel);
+    if (nr == 0) {
+        return 0;
+    }
+    written += nr;
+
+    return written == LAUNCH_PROGRAM_E1_SIZE ? written : 0;
+}
+
 uint32_t build_compute_launch(uint8_t * out, uint32_t out_capacity, const compute_launch & launch) {
+    // h627: the opt-in E1 form owns its whole packet sequence, so it is
+    // dispatched before the size-derived forms. Absent (0), every byte below
+    // is unchanged.
+    if (launch.e1.present != 0) {
+        return build_e1_launch(out, out_capacity, launch);
+    }
     const bool     production = launch.production.present != 0;
     const bool     barriers   = launch.barriers.present != 0;
     const uint32_t required   = production ? LAUNCH_PROGRAM_PRODUCTION_SIZE

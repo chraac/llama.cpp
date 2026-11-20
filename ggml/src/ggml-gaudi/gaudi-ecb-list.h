@@ -223,6 +223,38 @@ struct production_dispatch {
 // exactly as before. Any other value forces the bit (0/1).
 constexpr uint32_t SSC_DERIVE = 0xFFFFFFFFu;
 
+// h627 — the E1 launch-program form, OPT-IN (GGML_GAUDI_MME_SHAPE=e1).
+//
+// This is the packet sequence of the one MME carrier that retires with the
+// completion-group credit (record §11.104.1; docker-gaudi/h495_sob_probe.c
+// append_launch_formA, arm B, the exact bytes in
+// run_logs/gaudi/device/arm_B.log:30). It is the production probe's
+// append_launch (docker-gaudi/h402_c_fp16_probe.c:710, the path behind
+// §11.106-§11.114) plus the two packets the E1 recipe names: a SECOND recipe
+// base (index 2 = ARC_FW_IDX_DYNAMIC_ADDR_BASE, for the captured WorkDist
+// list's sched_dma) and a trailing release-only ALLOC_BARRIER_V2.
+//
+// The sequence (80 B built at offset 0):
+//   UPDATE_RECIPE_BASE_V2, 2 addrs {index 0, index 2}, group MME  24 B
+//   0x00000025 (sched NOP, padding 1) + zero                          8 B
+//   ALLOC_BARRIER_V2  cg=N, target 5, rel=0, alloc=1, b2b=0, MME     12 B
+//   DISPATCH_COMPUTE_ECB_LIST_V3  group MME, ssc=1, sdc=1,
+//       static_ecb_list_offset=1, eng_offset=1, dynamic=core+0x8400   12 B
+//   DISPATCH_BARRIER  group MME                                        8 B
+//   FENCE_INC_IMMEDIATE (opcode 4, fence 0)                            4 B
+//   ALLOC_BARRIER_V2  release-only 0x10800A06 (rel=1, alloc=0)         12 B
+//
+// The probe's "304-byte program" is this 80 B launch after 3 PDMA chunk pairs
+// (6 x 36 = 216 B) plus an 8-B ring-window pad (216 + 8 + 80 = 304); the PDMA
+// staging is a carrier outside build_compute_launch.
+struct e1_program {
+    uint32_t present = 0;                      // 0 = not the E1 form
+    uint64_t recipe_base2 = 0;                 // second base; E1 uses recipe_base
+    uint32_t recipe_base_index2 = RECIPE_IDX_DYNAMIC;  // 2
+    uint32_t release_cg_index = 0;             // trailing release-only barrier
+    uint32_t release_target_value = 5;
+};
+
 struct compute_launch {
     uint64_t recipe_base;             // where the engine fetches the CB from
     uint32_t recipe_base_index;       // recipe base register (0..7)
@@ -239,6 +271,7 @@ struct compute_launch {
     uint32_t single_static_chunk = SSC_DERIVE;
     barrier_cfg barriers;             // h292: all-zero = no barrier packets
     production_dispatch production;   // h324: all-zero = today's program
+    e1_program e1;                    // h627: all-zero = not the E1 form
 };
 
 // UPDATE_RECIPE_BASE_V2 (one address) + DISPATCH_COMPUTE_ECB_LIST_V3.
@@ -256,6 +289,26 @@ constexpr uint32_t LAUNCH_PROGRAM_BARRIER_SIZE =
 constexpr uint32_t LAUNCH_PROGRAM_PRODUCTION_SIZE =
     (SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 4 * 2) * 4 + ALLOC_BARRIER_V2_WORDS * 4 +
     SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4 * 2 + DISPATCH_BARRIER_WORDS * 4;  // 40+12+24+8
+
+// h627 — the E1 form (see `e1_program`): UPDATE with 2 bases (24) + the 8-B
+// NOP scal carries after it + alloc (12) + dispatch (12) + dispatch barrier
+// (8) + FENCE_INC (4) + release-only barrier (12) = 80 B.
+constexpr uint32_t E1_UPDATE_WORDS = SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 2 * 2;  // 6 -> 24 B
+constexpr uint32_t E1_NOP_BYTES    = 8;
+constexpr uint32_t FENCE_INC_IMMEDIATE_BYTES = 4;
+constexpr uint32_t LAUNCH_PROGRAM_E1_SIZE =
+    E1_UPDATE_WORDS * 4 + E1_NOP_BYTES + ALLOC_BARRIER_V2_WORDS * 4 + SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4 +
+    DISPATCH_BARRIER_WORDS * 4 + FENCE_INC_IMMEDIATE_BYTES + ALLOC_BARRIER_V2_WORDS * 4;  // 24+8+12+12+8+4+12
+
+// Write one FENCE_INC_IMMEDIATE (4 B: opcode 4, fence count/index 0). Returns
+// the bytes written, 0 on error.
+uint32_t build_fence_inc_immediate(uint8_t * out, uint32_t out_capacity);
+
+// Write the E1 launch program (LAUNCH_PROGRAM_E1_SIZE, 80 B). Returns the byte
+// count or 0 on error. Requires the two-chunk, two-engine carrier (a 512-B
+// static pair), the two-chunk dynamic list, and barriers.present with the
+// E1 lifecycle (rel=0, alloc=1); all other defaults are byte-identical.
+uint32_t build_e1_launch(uint8_t * out, uint32_t out_capacity, const compute_launch & launch);
 
 // Writes the ring program; returns its byte size (0 on error). `out` must be
 // 4-byte aligned. The pair is 28 bytes, so a caller keeping all commands

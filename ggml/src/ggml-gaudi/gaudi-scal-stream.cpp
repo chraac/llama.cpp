@@ -567,6 +567,10 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
                                   (std::strcmp(shape_env, "production") == 0 ||
                                    std::strcmp(shape_env, "production-fence") == 0);
     const bool   shape_fence = shape_env != nullptr && std::strcmp(shape_env, "production-fence") == 0;
+    // h627 — the E1 launch-program form (§11.104.1): the two-chunk, two-engine
+    // MME carrier's proven packet sequence (h495 append_launch_formA / h402
+    // append_launch). Opt-in only; absent/empty leaves every byte unchanged.
+    const bool   shape_e1 = shape_env != nullptr && std::strcmp(shape_env, "e1") == 0;
     if (two_chunk) {
         // h586: the MME pair — two 256-B static chunks, one descriptor each,
         // chunk 0 tagged cpu_index 0 at recipe_base_offset (CB +0x820) and
@@ -671,9 +675,38 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
         launch.production.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE;
     }
 
+    if (shape_e1) {
+        // h627 — the E1 form needs the two-chunk, two-engine carrier the recipe
+        // was proven on. The program owns its barrier packets (a (rel=0,
+        // alloc=1) alloc barrier, FENCE_INC, and a release-only barrier), so
+        // the seam's target/one-group barrier config is overwritten with the
+        // E1 lifecycle; the CG index and target come from the caller.
+        if (!two_chunk || c.target_value == 0) {
+            GGML_LOG_ERROR("ggml-gaudi: scal-stream: MME_SHAPE=e1 needs the two-chunk carrier and a barrier "
+                           "target (chunks %u, target %u)\n",
+                           c.static_chunks, c.target_value);
+            return false;
+        }
+        launch.e1.present              = 1;
+        launch.e1.recipe_base2         = launch.recipe_base;
+        launch.e1.recipe_base_index2   = RECIPE_IDX_DYNAMIC;  // 2 = ARC_FW_IDX_DYNAMIC_ADDR_BASE
+        launch.e1.release_cg_index     = c.cmpt_group_index;
+        launch.e1.release_target_value = c.target_value;
+        launch.barriers.present                    = 1;
+        launch.barriers.alloc.comp_group_index     = c.cmpt_group_index;
+        launch.barriers.alloc.target_value         = c.target_value;
+        launch.barriers.alloc.rel_so_set           = 0;  // E1: allocate, never free here
+        launch.barriers.alloc.allocate_so_set      = 1;
+        launch.barriers.alloc.num_engine_group_type = 1;
+        launch.barriers.alloc.engine_group_type[0] = c.group;
+        launch.barriers.dispatch.num_engine_group_type = 1;
+        launch.barriers.dispatch.engine_group_type[0]  = c.group;
+    }
+
     // The production program is 84 B; the fence arm adds 4 (FENCE_INC) + 12
     // (release-only barrier) = 100 B. The smaller default forms (28 / 76 B)
-    // emit exactly their own byte count from this buffer, unchanged.
+    // emit exactly their own byte count from this buffer, unchanged. The h627
+    // E1 form is 80 B.
     uint8_t        program[ecb::LAUNCH_PROGRAM_PRODUCTION_SIZE + 16] = {};
     uint32_t       n = ecb::build_compute_launch(program, sizeof(program), launch);
     if (n == 0) {

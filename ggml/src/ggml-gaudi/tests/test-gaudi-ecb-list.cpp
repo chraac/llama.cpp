@@ -161,7 +161,7 @@ TEST(GaudiEcbList, ComputeLaunchGolden) {
         // static_ecb_list_offset = 0x100 >> 8 = 1, eng offset 0
         0x01, 0x00, 0x00, 0x00,
         // dynamic_ecb_list_addr = 0x90010000 >> 8
-        0x00, 0x01, 0x90, 0x00,
+        0x00, 0x00, 0x01, 0x90,
     };
     const std::vector<uint8_t> bytes = bytes_of(buf, sizeof(buf));
     ASSERT_EQ(static_cast<uint32_t>(bytes.size()), ecb::LAUNCH_PROGRAM_SIZE);
@@ -237,7 +237,9 @@ TEST(GaudiEcbList, ComputeLaunchFieldDecode) {
     // dispatch: group 0, single static = false (0x200 > 0x100), single dynamic
     EXPECT_EQ(0x8007u, w[4]);
     EXPECT_EQ(0x0004u, w[5]);       // (0x800 - 0x400) >> 8
-    EXPECT_EQ(0x00900004u, w[6]);   // dynamic addr >> 8, 24-bit field
+    // h627: reserved2:8 precedes the 24-bit field, so the wire dword is
+    // ((addr >> 8) & 0xFFFFFF) << 8
+    EXPECT_EQ(0x90000400u, w[6]);
 }
 
 TEST(GaudiEcbList, ComputeLaunchRejectsBadGeometry) {
@@ -371,7 +373,7 @@ TEST(GaudiEcbList, ComputeLaunchWithMmeBarriersGolden) {
         // ALLOC_BARRIER_V2: group 0, target 5, rel+alloc, degrade=1/discard=0
         0x06, 0x0A, 0x80, 0x11, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
         // DISPATCH_COMPUTE_ECB_LIST_V3: group 0, single static + dynamic
-        0x07, 0xC0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x90, 0x00,
+        0x07, 0xC0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x90,
         // DISPATCH_BARRIER: group 0
         0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
     };
@@ -420,6 +422,88 @@ TEST(GaudiEcbList, ComputeLaunchWithTpcBarriersGolden) {
     EXPECT_EQ(0x00000001u, w[11]);
 }
 
+// h627 — the E1 launch-program form (GGML_GAUDI_MME_SHAPE=e1), the two-chunk,
+// two-engine MME carrier. The packet sequence and every field are copied from
+// the proven probe paths: docker-gaudi/h402_c_fp16_probe.c append_launch
+// (dword0 0xC007, dword1 0x00010001 with eng_offset = 1, the high-24 dynamic
+// address, FENCE_INC 4) plus the two E1-recipe additions in
+// docker-gaudi/h495_sob_probe.c append_launch_formA/arm B (a SECOND recipe
+// base index 2 and the trailing release-only 0x10800A06). The tail of the
+// vector (alloc through fence) is byte-identical to that probe's measured
+// arm_B rep0 minus the 8-B ring-window pad.
+TEST(GaudiEcbList, ComputeLaunchE1Golden) {
+    ecb::compute_launch l = {};
+    l.recipe_base            = ARC_HOST_WINDOW_HPAGE + CORE_REGION_PCI;  // 0xFFF0F80090000000
+    l.recipe_base_index      = RECIPE_IDX_PATCHING;
+    l.engine_group           = SCHED_GROUP_MME_COMPUTE;
+    l.dynamic_list_core_addr = CORE_REGION_PCI + 0x10000;                 // 0x90010000
+    l.static_list_core_addr  = CORE_REGION_PCI + 0x10100;
+    l.static_list_bytes      = 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;      // two 256-B chunks
+    l.dynamic_list_bytes     = ecb::DYNAMIC_LIST_SIZE_2CHUNK;
+    l.static_ecb_list_eng_offset_chunks = 1;
+    l.single_static_chunk               = 1;
+    l.barriers.present                     = 1;
+    l.barriers.alloc.comp_group_index      = 0;
+    l.barriers.alloc.target_value          = 5;
+    l.barriers.alloc.rel_so_set            = 0;  // E1 lifecycle: allocate, never free here
+    l.barriers.alloc.allocate_so_set       = 1;
+    l.barriers.alloc.num_engine_group_type = 1;
+    l.barriers.alloc.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;
+    l.barriers.dispatch.num_engine_group_type = 1;
+    l.barriers.dispatch.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;
+    l.e1.present              = 1;
+    l.e1.recipe_base2         = l.recipe_base;
+    l.e1.recipe_base_index2   = RECIPE_IDX_DYNAMIC;  // 2 = ARC_FW_IDX_DYNAMIC_ADDR_BASE
+    l.e1.release_cg_index     = 0;
+    l.e1.release_target_value = 5;
+
+    uint8_t buf[ecb::LAUNCH_PROGRAM_E1_SIZE] = {};
+    ASSERT_EQ(ecb::build_compute_launch(buf, sizeof(buf), l), ecb::LAUNCH_PROGRAM_E1_SIZE);
+    ASSERT_EQ(ecb::LAUNCH_PROGRAM_E1_SIZE, 80u);
+
+    const uint8_t golden[] = {
+        // UPDATE_RECIPE_BASE_V2: opcode 9, 2 addrs, 1 group, indices {0,2};
+        // both bases = the recipe base (LE)                          +0..24
+        0x49, 0x01, 0x20, 0x00,
+        0x00, 0x00, 0x00, 0x00,  // engine_group_type[0] = MME
+        0x00, 0x00, 0x00, 0x90, 0x00, 0xF8, 0xF0, 0xFF,
+        0x00, 0x00, 0x00, 0x90, 0x00, 0xF8, 0xF0, 0xFF,
+        // sched NOP 0x00000025 + zero pad                              +24..32
+        0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // ALLOC_BARRIER_V2: opcode 6, cg 0, target 5, rel 0, alloc 1    +32..44
+        0x06, 0x0A, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        // DISPATCH_COMPUTE_ECB_LIST_V3: group MME, ssc=1, sdc=1,
+        // offset 1, eng_offset 1, dynamic 0x90010000 in bits 8..31      +44..56
+        0x07, 0xC0, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x90,
+        // DISPATCH_BARRIER: group MME                                   +56..64
+        0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        // FENCE_INC_IMMEDIATE: opcode 4, fence 0                        +64..68
+        0x04, 0x00, 0x00, 0x00,
+        // release-only ALLOC_BARRIER_V2: 0x10800A06 (rel 1, alloc 0)    +68..80
+        0x06, 0x0A, 0x80, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    };
+    ASSERT_EQ(sizeof(golden), sizeof(buf));
+    ASSERT_EQ(0, memcmp(buf, golden, sizeof(golden)));
+
+    // every output byte is pinned: flip one at a time and the compare fails
+    for (size_t i = 0; i < sizeof(golden); i++) {
+        uint8_t perturbed[sizeof(golden)];
+        memcpy(perturbed, golden, sizeof(golden));
+        perturbed[i] ^= 0x01;
+        EXPECT_NE(0, memcmp(buf, perturbed, sizeof(golden))) << "byte " << i;
+    }
+
+    // the E1 form refuses a carrier it was not proven on (one chunk / no target)
+    ecb::compute_launch bad = l;
+    bad.static_list_bytes   = ECB_CHUNK_SIZE;
+    EXPECT_EQ(0u, ecb::build_compute_launch(buf, sizeof(buf), bad));
+    bad                     = l;
+    bad.barriers.present    = 0;
+    EXPECT_EQ(0u, ecb::build_compute_launch(buf, sizeof(buf), bad));
+    // a 48-B buffer is too small for the 80-B form
+    EXPECT_EQ(0u, ecb::build_compute_launch(buf, ecb::LAUNCH_PROGRAM_BARRIER_SIZE, l));
+}
+
 // OFF arm: the all-zero barrier config is today's 28-byte program, byte for
 // byte — the same vector ComputeLaunchGolden pins. This is the control that
 // proves the seam did not touch the shipped TPC program.
@@ -439,7 +523,7 @@ TEST(GaudiEcbList, ComputeLaunchBarrierOffIsTodayBytes) {
     const uint8_t golden[] = {
         0x29, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x90, 0x00, 0xF8, 0xF0, 0xFF,
-        0x07, 0xC4, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x90, 0x00,
+        0x07, 0xC4, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x90,
     };
     ASSERT_EQ(0, memcmp(buf, golden, sizeof(golden)));
 
