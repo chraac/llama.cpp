@@ -18739,6 +18739,11 @@ int rung_mme_scal_carrier() {
         }
         uint8_t *      R     = (uint8_t *) ccb_rx_bi.host_address;
         const unsigned ralign = si_rx.command_alignment != 0 ? si_rx.command_alignment : 256u;
+        // scal_stream_submit takes the stream's SUBMISSION alignment and rejects a
+        // pi that is not a multiple of it (scal_rt_gaudi2.cpp:134), while the ring
+        // itself pads to the COMMAND alignment. Conflating the two is what made the
+        // first rx submit return SCAL_INVALID_PARAM.
+        const unsigned rsub = si_rx.submission_alignment != 0 ? si_rx.submission_alignment : 1u;
         unsigned       off_r  = 0;
         uint64_t       rx_target = 0;
         size_t         o = 0;
@@ -18773,7 +18778,7 @@ int rung_mme_scal_carrier() {
             b->pay_addr = cgi_rx.index_in_scheduler;
             off_r += psz;
 
-            const int rc = stream_submit(st_rx, off_r, ralign);
+            const int rc = stream_submit(st_rx, off_r, rsub);
             ++rx_target;
             const int w = (rc == 0) ? cg_wait(cg_rx, rx_target, 5000000) : -99;
             printf("[MCARR] rx %-7s dst=0x%llx+0x%05zx len=%u submit=%d wait=%d pi=%u\n", tag,
