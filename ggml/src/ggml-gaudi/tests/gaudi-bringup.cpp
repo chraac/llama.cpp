@@ -18738,7 +18738,7 @@ int rung_mme_scal_carrier() {
             return false;
         }
         uint8_t *      R     = (uint8_t *) ccb_rx_bi.host_address;
-        const unsigned ralign = si_rx.submission_alignment != 0 ? si_rx.submission_alignment : 256u;
+        const unsigned ralign = si_rx.command_alignment != 0 ? si_rx.command_alignment : 256u;
         unsigned       off_r  = 0;
         uint64_t       rx_target = 0;
         size_t         o = 0;
