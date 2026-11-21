@@ -19708,7 +19708,7 @@ int rung_h656_scal_arm0() {
         void *   host_address;
         uint64_t device_address;
     };
-    if (arm == "all" || arm == "a") {
+    if (arm == "all" || arm == "a" || arm == "cpdma") {
         constexpr size_t N = 4096;
 
         void * pool = nullptr, * pbuf = nullptr;
@@ -19724,7 +19724,8 @@ int rung_h656_scal_arm0() {
         // PDMA_0_0 (gaudi-hlthunk-session.h:247). GAUDI_H677_QID selects the cell:
         // 0 (the h656 control, must reproduce BUSY), 4 (PDMA_1_0), 20 (TPC_0_0).
         bool a0 = false;
-        if (pool_ok) {
+        const bool direct_arm = arm == "all" || arm == "a";
+        if (direct_arm && pool_ok) {
             const char * qid_s = getenv("GAUDI_H677_QID");
             const uint32_t h677_qid =
                 (qid_s != nullptr && qid_s[0] != '\0') ? (uint32_t) atoi(qid_s) : sess.copy_qid();
@@ -19759,10 +19760,114 @@ int rung_h656_scal_arm0() {
                        q_bytes);
                 sess.free_cb(ccb);
             }
-        } else {
+        } else if (direct_arm) {
             printf("[H656 FAIL] (a0) no global_hbm pool buffer — transport control unavailable\n");
         }
         transport_ok = a0;
+
+        // ---- h686: the CpDma-wrapped lower-CP form (one variable: the packet) --
+        // scal wraps every LOWER-CP program in a PACKET_CP_DMA packet
+        // (scal_qman_gaudi2.cpp:88-96): the CB submitted is the 16-B packet
+        // (opcode 5, eng_barrier=msg_barrier=0, upper_cp=0, pred=0, tsize=program
+        // size) and its src_addr points one c_cl_size (128 B) past the packet,
+        // where the program bytes live. The direct a0 form above submits the SAME
+        // LIN_DMA program with NO prefix and reads BUSY (h677, qid 0/4/20). This
+        // arm is the untested one-variable differential: same body, same qid, same
+        // size -- only the packet prefix. (Distinct from the 2026-10-26 CpDma+fence
+        // MME-firmware QMAN program that stalled: different queue, different wait.)
+        if (arm == "cpdma") {
+            const char * cq_s = getenv("GAUDI_H677_QID");
+            const uint32_t cqid =
+                (cq_s != nullptr && cq_s[0] != '\0') ? (uint32_t) atoi(cq_s) : sess.copy_qid();
+
+            // the program the CP fetches: BYTE-IDENTICAL to the direct a0 CB
+            cb::builder bp;
+            bp.lin_dma(pool_va, pool_va + 4096, (uint32_t) N, cb::barrier::none);
+            const size_t progSize = bp.bytes().size();
+
+            bool cpdma_pass = false;
+            if (pool_ok) {
+                const size_t gap = 128;  // c_cl_size: scal places the program one CL after the packet
+                hlthunk_session::cb_buffer ccb;
+                if (sess.alloc_cb(ccb, gap + progSize)) {
+                    // the wrapper packet: src = the CB's OWN device VA + 128,
+                    // tsize = exact program size, barrier none (= scal Command()
+                    // mb=0,eb=0), upper_cp=0, pred=0. This is the same 16 B a
+                    // raw_bytes() of packet_cp_dma would emit.
+                    cb::builder wrap;
+                    wrap.cp_dma(ccb.device_va + gap, (uint32_t) progSize, cb::barrier::none);
+                    const uint32_t wrapSize = (uint32_t) wrap.bytes().size();  // 16
+                    memcpy(ccb.host, wrap.bytes().data(), wrapSize);
+                    memcpy((uint8_t *) ccb.host + gap, bp.bytes().data(), progSize);
+
+                    // audit: the direct CB (= bp) bytes vs the wrapper prefix
+                    printf("[H656] (cpdma) direct CB %zu B first32:", progSize);
+                    for (size_t i2 = 0; i2 < progSize && i2 < 32; i2++) {
+                        printf(" %02x", bp.bytes()[i2]);
+                    }
+                    printf("\n[H656] (cpdma) wrapper %u B first32:", wrapSize);
+                    for (size_t i2 = 0; i2 < wrapSize && i2 < 32; i2++) {
+                        printf(" %02x", wrap.bytes()[i2]);
+                    }
+                    printf(" | src 0x%llx tsize %zu gap %zu | program at dev+%zu\n",
+                           (unsigned long long) (ccb.device_va + gap), progSize, gap, gap);
+
+                    // non-vacuous pre-state: src and dst filled with DISTINCT
+                    // patterns. Stage via the legacy-CS bounce copy: under a
+                    // never-retiring CS the copy still EXECUTES (h660), so the
+                    // bytes land even though the CS is BUSY. Nothing is trusted
+                    // blind -- the pre-state is verified by read-back.
+                    std::vector<uint8_t> pat_src(N), pat_dst(N), v_src(N), v_dst(N);
+                    for (size_t i2 = 0; i2 < N; i2++) {
+                        pat_src[i2] = (uint8_t) ((i2 * 37u + 11u) & 0xFFu);
+                        pat_dst[i2] = (uint8_t) ((i2 * 53u + 199u) & 0xFFu);
+                    }
+                    sess.copy_h2d(pool_va, pat_src.data(), N);
+                    sess.copy_h2d(pool_va + 4096, pat_dst.data(), N);
+                    bool pref = false;
+                    for (int t = 0; t < 40 && !pref; t++) {
+                        usleep(20000);
+                        pref = gaudi_cfg_read_block(fd, pool_va, v_src.data(), (uint32_t) N) &&
+                               gaudi_cfg_read_block(fd, pool_va + 4096, v_dst.data(), (uint32_t) N) &&
+                               memcmp(v_src.data(), pat_src.data(), N) == 0 &&
+                               memcmp(v_dst.data(), pat_dst.data(), N) == 0;
+                    }
+                    const bool c_distinct = pref && memcmp(v_src.data(), v_dst.data(), N) != 0;
+
+                    const uint64_t s  = sess.submit(ccb, wrapSize, cqid);
+                    uint32_t       st = 0;
+                    const bool c_retired = s != 0 &&
+                                           sess.wait(s, hlthunk_session::default_timeout_us(), &st) &&
+                                           st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
+                    std::vector<uint8_t> a_src(N), a_dst(N);
+                    const bool c_post = gaudi_cfg_read_block(fd, pool_va, a_src.data(), (uint32_t) N) &&
+                                        gaudi_cfg_read_block(fd, pool_va + 4096, a_dst.data(), (uint32_t) N);
+                    const char * c_bytes = !pref ? "PREFILL FAILED (bytes unreadable)" :
+                                           !c_distinct ? "VACUOUS (src==dst before)" :
+                                           !c_post     ? "not read" :
+                                           memcmp(a_dst.data(), a_src.data(), N) == 0 ? "MATCH" : "MISMATCH";
+                    // a retire here is a COMPLETION only with COMPLETED status AND
+                    // non-vacuous MATCH bytes; BUSY + MATCH is the h660 signature
+                    cpdma_pass = c_retired && c_distinct && c_post &&
+                                 memcmp(a_dst.data(), a_src.data(), N) == 0;
+                    printf("[H656 %s] (cpdma) CpDma-wrapped LIN_DMA, legacy CS qid %u "
+                           "(seq %llu status %u%s) | pre=%s distinct=%d | bytes %s\n",
+                           c_retired ? "PASS" : "FAIL", cqid, (unsigned long long) s, st,
+                           st == GAUDI_HL_WAIT_CS_STATUS_BUSY ? " BUSY: accepted, never retired" : "",
+                           pref ? "ok" : "FAILED", c_distinct ? 1 : 0, c_bytes);
+                    sess.free_cb(ccb);
+                } else {
+                    printf("[H656 FAIL] (cpdma) alloc_cb %zu B failed\n", gap + progSize);
+                }
+            } else {
+                printf("[H656 FAIL] (cpdma) no global_hbm pool buffer\n");
+            }
+            if (pbuf != nullptr) {
+                free_buf(pbuf);
+                pbuf = nullptr;
+            }
+            return finish(cpdma_pass ? 0 : 1);
+        }
 
         void * h2 = nullptr;  // a host page, the shipped -nkvo way
         void * h3 = nullptr;  // its own range, the raw API
