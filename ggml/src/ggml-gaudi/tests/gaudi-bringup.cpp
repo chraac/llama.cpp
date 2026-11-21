@@ -18122,7 +18122,13 @@ int rung_mme_scal_carrier() {
     // (§11.130: PCIE_ADDR_DEC_ERR is an inbound address-decode error, and the
     // KMD's three known causes never matched). Default ON: nothing changes
     // unless GAUDI_MCARR_FWPRINT=0.
-    if (env_u32("GAUDI_MCARR_FWPRINT", 1) != 0) {
+    // h627.26: the ARC0 DCCM block read is OPT-IN and defaults OFF. It is the one
+    // device access this rung makes that the fixture that retires never makes,
+    // and it is what reset the card after every verdict: adopt8/9/11/12/13 all
+    // tore the device down with `PCIE_ADDR_DEC_ERR` while adopt14 -- the same
+    // arm, same submit, same PASS, one read removed -- left it clean.
+    // GAUDI_MCARR_FWPRINT=1 brings the read back for triage.
+    if (env_u32("GAUDI_MCARR_FWPRINT", 0) != 0) {
         mme_print_fw_state("[MCARR] fw after init", fd);
     } else {
         printf("[MCARR] fw print skipped (GAUDI_MCARR_FWPRINT=0): no DCCM block read in this run\n");
