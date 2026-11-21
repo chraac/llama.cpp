@@ -251,8 +251,9 @@ uint32_t build_e1_launch(uint8_t * out, uint32_t out_capacity, const compute_lau
     const uint64_t addrs[2]   = { launch.recipe_base, launch.e1.recipe_base2 };
     const uint8_t  indices[2] = { (uint8_t) launch.recipe_base_index, (uint8_t) launch.e1.recipe_base_index2 };
     const uint8_t  groups[1]  = { (uint8_t) launch.engine_group };
-    const uint32_t nu        = sched_write_update_recipe_base(out, addrs, indices, 2, 1, groups);
-    if (nu != E1_UPDATE_WORDS * 4) {
+    const uint32_t n_bases    = launch.e1.form_a ? 1u : 2u;
+    const uint32_t nu        = sched_write_update_recipe_base(out, addrs, indices, n_bases, 1, groups);
+    if (nu != (SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + n_bases * 2) * 4) {
         return 0;
     }
     written += nu;
@@ -293,6 +294,9 @@ uint32_t build_e1_launch(uint8_t * out, uint32_t out_capacity, const compute_lau
     }
     written += nf;
 
+    if (launch.e1.form_a) {
+        return written;   // form A ends after FENCE_INC: no release-only barrier
+    }
     // Trailing release-only barrier (the E1 recipe's 0x10800A06): opcode 6,
     // rel=1, alloc=0, target 5, one MME group, Gaudi3 trailer dword2 = 1.
     alloc_barrier rel{};

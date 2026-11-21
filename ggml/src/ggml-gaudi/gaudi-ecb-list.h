@@ -249,6 +249,10 @@ constexpr uint32_t SSC_DERIVE = 0xFFFFFFFFu;
 // staging is a carrier outside build_compute_launch.
 struct e1_program {
     uint32_t present = 0;                      // 0 = not the E1 form
+    // h627.10: the probes that retire (h402 append_launch, h495 arm B) emit ONE
+    // recipe base and NO release-only barrier. form_a = 1 selects exactly that
+    // (60 B) instead of the full E1 form (80 B).
+    uint32_t form_a  = 0;
     uint64_t recipe_base2 = 0;                 // second base; E1 uses recipe_base
     uint32_t recipe_base_index2 = RECIPE_IDX_DYNAMIC;  // 2
     uint32_t release_cg_index = 0;             // trailing release-only barrier

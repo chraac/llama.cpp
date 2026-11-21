@@ -18023,7 +18023,20 @@ int rung_mme_scal_carrier() {
     void * sh = nullptr;
     auto   finish = [&](int rc) {
         if (sh != nullptr) {
-            scal_destroy(sh);
+            // h627.5 — §11.131: scal's own teardown is the suspect. On Gaudi2
+            // ~Scal_Gaudi2 halts the cores and ~Scal releaseMemoryPools does
+            // hlthunk_memory_unmap + munmap of the WHOLE host_shared pool; no
+            // stream is quiesced first and ccb[] is never cleared (the vendor
+            // notes assume the caller waited: "it is assumed that all the
+            // streams are idle"). A PDMA or FW ring read still in flight when
+            // that unmap lands is a device read of host memory that no longer
+            // decodes — PCIE_ADDR_DEC_ERR. GAUDI_MCARR_NODESTROY=1 skips it and
+            // lets the fd close be the teardown.
+            if (env_u32("GAUDI_MCARR_NODESTROY", 0) == 0) {
+                scal_destroy(sh);
+            } else {
+                printf("[MCARR] scal_destroy SKIPPED (GAUDI_MCARR_NODESTROY=1): fd close is the teardown\n");
+            }
             sh = nullptr;
         }
         hlthunk_close(fd);
@@ -18043,8 +18056,14 @@ int rung_mme_scal_carrier() {
     // OPEN question kept out of this arm so its one variable stays the dynamic
     // chunk (see H627_WORKDIST_DYN).
     const size_t c_alloc = c_bytes;
-    const size_t b_off = (a_bytes + 15u) & ~(size_t) 15u;
-    const size_t c_off = (b_off + b_bytes + 15u) & ~(size_t) 15u;
+    // h627.11: the probes carve A/B/C at fixed offsets inside ONE buffer
+    // (h495: A +0x2000, B +0x42000, C +0x62000) and publish them as a single
+    // transfer. GAUDI_MCARR_CARVE=probe mirrors that exactly; default stays
+    // contiguous.
+    const bool   carve_probe = env_u32("GAUDI_MCARR_CARVE", 0) != 0;
+    const size_t b_off = carve_probe ? 0x42000u : ((a_bytes + 15u) & ~(size_t) 15u);
+    const size_t a_off = carve_probe ? 0x2000u : 0u;
+    const size_t c_off = carve_probe ? 0x62000u : ((b_off + b_bytes + 15u) & ~(size_t) 15u);
     const size_t op_bytes = c_off + c_alloc;
     printf("[MCARR] M=%u N=%u K=%u (A %zu B %zu C %zu fp16, pool %zu B)\n", M, N, K, a_bytes, b_bytes,
            c_bytes, op_bytes);
@@ -18083,7 +18102,18 @@ int rung_mme_scal_carrier() {
         printf("[MCARR FAIL] scal_init refused — no submit made\n");
         return finish(1);
     }
-    mme_print_fw_state("[MCARR] fw after init", fd);
+    // h627.4 — the ARC0 DCCM block read is OPT-IN so the arm "no DCCM read"
+    // exists as one variable. On Gaudi2 the block is mmap'd across the PCIe BAR
+    // and read by the host CPU (scal_init_read_dccm), which is a *host→device*
+    // PCIe access — the same class as the event every run today faulted on
+    // (§11.130: PCIE_ADDR_DEC_ERR is an inbound address-decode error, and the
+    // KMD's three known causes never matched). Default ON: nothing changes
+    // unless GAUDI_MCARR_FWPRINT=0.
+    if (env_u32("GAUDI_MCARR_FWPRINT", 1) != 0) {
+        mme_print_fw_state("[MCARR] fw after init", fd);
+    } else {
+        printf("[MCARR] fw print skipped (GAUDI_MCARR_FWPRINT=0): no DCCM block read in this run\n");
+    }
 
     // ---- 4. buffers: ccb + staging from host_shared, image + operands from
     //         hbm_shared (region 9 host window / HBM respectively) -------------
@@ -18155,11 +18185,60 @@ int rung_mme_scal_carrier() {
         printf("[MCARR FAIL] descriptor plan: %s — no submit made\n", err.c_str());
         return finish(1);
     }
+    // h627.7 — the pinned-golden arm (§11.133). Load the 182-dword descriptor
+    // from a h556 golden file instead of using what the generator just wrote,
+    // then bind it exactly as the generated one is bound. One variable: the CB's
+    // contents. The golden is engine 0's; both engines get it, which is fine for
+    // the fault question (the second half of C would be a duplicate) and is
+    // stated in the output.
+    if (const char * gold = getenv("GAUDI_MCARR_GOLDEN_CB"); gold != nullptr && gold[0] != '\0') {
+        FILE *   f   = fopen(gold, "r");
+        unsigned got = 0;
+        if (f != nullptr) {
+            char line[128];
+            while (fgets(line, sizeof(line), f) != nullptr) {
+                unsigned i = 0, v = 0;
+                if (sscanf(line, "d%u %x", &i, &v) == 2 && i < ggml::gaudi::mme::desc_dwords) {
+                    plan.desc[0][i] = v;
+                    ++got;
+                }
+            }
+            fclose(f);
+        }
+        if (got < ggml::gaudi::mme::desc_dwords) {
+            printf("[MCARR FAIL] golden CB %s: %u/%u dwords — no submit made\n", gold, got,
+                   ggml::gaudi::mme::desc_dwords);
+            return finish(1);
+        }
+        memcpy(plan.desc[1], plan.desc[0], ggml::gaudi::mme::desc_bytes);
+        printf("[MCARR] CB from GOLDEN %s (%u dwords, engine 0's in both chunks), binding next\n", gold, got);
+    }
     if (!ggml::gaudi::mme::bind_seam_operands(&plan, ops, &err)) {
         printf("[MCARR FAIL] operand binding: %s — no submit made\n", err.c_str());
         return finish(1);
     }
     std::vector<uint8_t> image(REGION_BYTES, 0);
+    // h627.11 (§11.136): ADOPTION. Seed the image from the h340 carrier file the
+    // probes publish, then overwrite only the lists and the CBs exactly as they
+    // do. That leaves 0x8000..0x8400 (where our synthesised image had a 36-B
+    // WorkDist blob) holding the carrier's own bytes -- the one part of the
+    // image no arm has yet taken from a state that retires.
+    bool carrier_image = false;
+    if (const char * img_path = getenv("GAUDI_MCARR_IMAGE");
+        img_path != nullptr && img_path[0] != '\0') {
+        FILE * f = fopen(img_path, "rb");
+        size_t n = 0;
+        if (f != nullptr) {
+            n = fread(image.data(), 1, image.size(), f);
+            fclose(f);
+        }
+        if (n != image.size()) {
+            printf("[MCARR FAIL] carrier image %s: %zu/%zu B - no submit made\n", img_path, n, image.size());
+            return finish(1);
+        }
+        carrier_image = true;
+        printf("[MCARR] image seeded from CARRIER %s (%zu B); only the CBs are overwritten\n", img_path, n);
+    }
     for (uint32_t e = 0; e < ggml::gaudi::mme::engine_nr; ++e) {
         uint8_t        cb[ggml::gaudi::mme::mme_cb_bytes] = {};
         const uint32_t n = ggml::gaudi::mme::build_mme_cb(cb, sizeof(cb), plan.desc[e]);
@@ -18169,16 +18248,23 @@ int rung_mme_scal_carrier() {
         }
         memcpy(image.data() + (e == 0 ? CB0_OFF : CB1_OFF), cb, n);
     }
-    memcpy(image.data() + DYN_OFF, H627_WORKDIST_DYN, sizeof(H627_WORKDIST_DYN));
-    // the sched_dma's target: base index 2, offset 0 -> the recipe base, which
-    // is where the blob sits (h402 :1173 passes recipe_base = region+0x8000)
-    memcpy(image.data() + RECIPE_OFF, H627_WORKDIST_CTXT, sizeof(H627_WORKDIST_CTXT));
-    if (ecb::build_static_pair_2chunk(image.data() + STAT_OFF, REGION_BYTES - STAT_OFF,
-                                      ggml::gaudi::mme::mme_cb_bytes,
-                                      RECIPE_IDX_PATCHING, 0x820) == 0) {
-        printf("[MCARR FAIL] ECB list build — no submit made\n");
-        return finish(1);
+    // h627.11: with the carrier image seeded, the LISTS come from it too (the
+    // probe publishes the carrier's own dynamic chunk and static pair; ours
+    // is the WorkDist variant, which carries a sched_dma at address index 2
+    // that form A does not register). Only the CBs are overwritten.
+    if (!carrier_image) {
+        memcpy(image.data() + DYN_OFF, H627_WORKDIST_DYN, sizeof(H627_WORKDIST_DYN));
+        // the sched_dma's target: base index 2, offset 0 -> the recipe base, which
+        // is where the blob sits (h402 :1173 passes recipe_base = region+0x8000)
+        memcpy(image.data() + RECIPE_OFF, H627_WORKDIST_CTXT, sizeof(H627_WORKDIST_CTXT));
+        if (ecb::build_static_pair_2chunk(image.data() + STAT_OFF, REGION_BYTES - STAT_OFF,
+                                          ggml::gaudi::mme::mme_cb_bytes,
+                                          RECIPE_IDX_PATCHING, 0x820) == 0) {
+            printf("[MCARR FAIL] ECB list build — no submit made\n");
+            return finish(1);
+        }
     }
+
     printf("[MCARR] plan: cb0 0x%llx cb1 0x%llx bytes %u | dyn core 0x%08x stat core 0x%08x | "
            "desc md5 %s %s\n",
            (unsigned long long) plan.cb_va[0], (unsigned long long) plan.cb_va[1], plan.cb_bytes,
@@ -18186,9 +18272,21 @@ int rung_mme_scal_carrier() {
 
     uint8_t * P = (uint8_t *) ccb_bi.host_address;
     uint8_t * S = (uint8_t *) stage_bi.host_address;
-    memset(P, 0, CCB_BYTES);
+    // h627.15: the probes never zero their ring; a zero dword is opcode 0 (the
+    // "undefined OPCODE / invalid packet id 0" class of h284/h220), and the FW
+    // reads the CCB in 256-B windows. GAUDI_MCARR_NOMEMSET=1 skips the wipe.
+    if (env_u32("GAUDI_MCARR_NOMEMSET", 0) == 0) {
+        memset(P, 0, CCB_BYTES);
+    } else {
+        printf("[MCARR] CCB NOT zeroed (GAUDI_MCARR_NOMEMSET=1)\n");
+    }
     unsigned off    = 0;
     unsigned target = 0;
+    // h627.9 (§11.136): the fixture submits the PDMA chunks AND the launch in
+    // ONE scal_stream_submit (304 B, pi=304); this rung submits each chunk
+    // separately and the launch as a sixth submit. That is the last structural
+    // difference between a launch that retires and one that faults.
+    const bool one_submit = env_u32("GAUDI_MCARR_ONE_SUBMIT", 0) != 0;
     unsigned nr     = 0;
     const unsigned align = si.command_alignment ? si.command_alignment : 256u;
     const unsigned psz   = (unsigned) sizeof(h295_pdma_pkt);
@@ -18228,15 +18326,13 @@ int rung_mme_scal_carrier() {
             b->pay_addr = cgi.index_in_scheduler;
             off += psz;
 
-            const int rc = stream_submit(st, off, si.submission_alignment);
             target++;
-            const int w  = (rc == 0) ? cg_wait(cg, target, 5000000) : -99;
-            bool      ok = false;
-            if (rc == 0 && w == 0) {
-                // X1 (§11.128): NO read-back. A publish is witnessed only by
-                // its submit + completion credit; the result comes back by a
-                // PDMA d2h copy below, never by HL_DEBUG_OP_READBLOCK.
-            }
+            const int rc = one_submit ? 0 : stream_submit(st, off, si.submission_alignment);
+            const int w  = one_submit ? 0 : ((rc == 0) ? cg_wait(cg, target, 5000000) : -99);
+            // X1 (§11.128): NO read-back. A publish is witnessed only by its
+            // submit + completion credit; the result comes back by a PDMA d2h
+            // copy below, never by HL_DEBUG_OP_READBLOCK.
+            const bool ok = (rc == 0 && w == 0);
             printf("[MCARR] pdma %-7s #%u dst=0x%llx+0x%05x len=%u submit=%d wait=%d pi=%u\n", tag, nr,
                    (unsigned long long) dst, c, n, rc, w, off);
             nr++;
@@ -18296,17 +18392,56 @@ int rung_mme_scal_carrier() {
         }
     }
 
-    if (!pdma_chunk((const uint8_t *) a16.data(), a_va, (uint32_t) a_bytes, "A") ||
-        !pdma_chunk((const uint8_t *) b16.data(), b_va, (uint32_t) b_bytes, "B") ||
-        !pdma_chunk((const uint8_t *) c16.data(), c_va, (uint32_t) c_alloc, "C-in")) {
-        printf("[MCARR FAIL] operands did not land — no launch\n");
+    if (carve_probe) {
+        const size_t total = 0x62000u + c_bytes;
+        std::vector<uint8_t> ops(total, 0);
+        memcpy(ops.data() + a_off, a16.data(), a_bytes);
+        memcpy(ops.data() + b_off, b16.data(), b_bytes);
+        memcpy(ops.data() + c_off, c16.data(), c_bytes);
+        if (!pdma_chunk(ops.data(), reg_dev, (uint32_t) total, "operands")) {
+            printf("[MCARR FAIL] operands did not land - no launch\n");
+            return finish(1);
+        }
+    } else if (env_u32("GAUDI_MCARR_OPONE", 0) != 0) {
+        // h627.13: the fixture publishes its operands as ONE transfer. A/B/C are
+        // already contiguous in this carve, so publish them in one chunk -- that
+        // makes the submission 3 chunks like the fixture's (216 B) and shrinks
+        // the ring pad from 148 B to 8 B.
+        std::vector<uint8_t> ops((size_t) c_off + c_alloc, 0);
+        memcpy(ops.data() + a_off, a16.data(), a_bytes);
+        memcpy(ops.data() + b_off, b16.data(), b_bytes);
+        memcpy(ops.data() + c_off, c16.data(), c_alloc);
+        if (!pdma_chunk(ops.data(), op_dev, (uint32_t) ops.size(), "operands")) {
+            printf("[MCARR FAIL] operands did not land - no launch\n");
+            return finish(1);
+        }
+    } else if (!pdma_chunk((const uint8_t *) a16.data(), a_va, (uint32_t) a_bytes, "A") ||
+               !pdma_chunk((const uint8_t *) b16.data(), b_va, (uint32_t) b_bytes, "B") ||
+               !pdma_chunk((const uint8_t *) c16.data(), c_va, (uint32_t) c_alloc, "C-in")) {
+        printf("[MCARR FAIL] operands did not land - no launch\n");
         return finish(1);
     }
 
-    // ---- 8. the 80-B E1 launch, submitted on compute0 ----------------------
-    if ((off % align) != 0) {
+    // ---- 8. the launch, submitted on compute0 ------------------------------
+    // h627.12: pad to the 256-B window with a sched NOP, never with zeros.
+    // `ring_place()` in the probes does exactly this, and h284/h220 already
+    // recorded what a zero dword is in a ring: opcode 0, "undefined OPCODE" /
+    // invalid packet id 0. Every launch this rung made had a run of zeros here
+    // (148 B in the tiny runs, 40 B in carve) -- the padding, not the launch.
+    // h627.16: the fixture does NOT align the launch to a 256-B window -- it
+    // appends packets at the running offset and pads only where a packet would
+    // straddle one (`ring_place`), so its 304-B program starts at 216 and carries
+    // an 8-B NOP at 248. GAUDI_MCARR_RINGPLACE=1 reproduces that packing; the
+    // default keeps the align-to-window behaviour.
+    const bool ringplace = env_u32("GAUDI_MCARR_RINGPLACE", 0) != 0;
+    if (!ringplace && (off % align) != 0) {
         const unsigned rem = align - (off % align);
         memset(P + off, 0, rem);
+        if (rem >= 4) {
+            const uint32_t nop = sched_nop_word((rem - 4) / 4);
+            memcpy(P + off, &nop, 4);
+        }
+                printf("[MCARR] ring pad %u B -> a sched NOP (0x%08x)\n", rem, sched_nop_word((rem - 4) / 4));
         off += rem;
     }
     ecb::compute_launch launch = {};
@@ -18329,14 +18464,45 @@ int rung_mme_scal_carrier() {
     launch.barriers.dispatch.num_engine_group_type = 1;
     launch.barriers.dispatch.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;
     launch.e1.present              = 1;
+    // h627.10: form A = the probes' own launch (one recipe base, no release
+    // barrier). GAUDI_MCARR_FORM_A=1 selects it; E1 stays the default.
+    launch.e1.form_a               = env_u32("GAUDI_MCARR_FORM_A", 0) != 0;
     launch.e1.recipe_base2         = launch.recipe_base;
     launch.e1.recipe_base_index2   = RECIPE_IDX_DYNAMIC;   // 2 = ARC_FW_IDX_DYNAMIC_ADDR_BASE
     launch.e1.release_cg_index     = cgi.index_in_scheduler;
     launch.e1.release_target_value = 5;
-    const uint32_t np = ecb::build_compute_launch(P + off, CCB_BYTES - off, launch);
-    if (np != ecb::LAUNCH_PROGRAM_E1_SIZE) {
-        printf("[MCARR FAIL] E1 program build (%u B, want %u) — no launch\n", np,
-               ecb::LAUNCH_PROGRAM_E1_SIZE);
+    uint32_t np;
+    if (ringplace) {
+        // build into a scratch, then place packet by packet with straddle padding
+        uint8_t  tmp[128] = {};
+        const uint32_t n_tmp = ecb::build_compute_launch(tmp, sizeof(tmp), launch);
+        const unsigned sz[7] = { 24u, 8u, 12u, 12u, 8u, 4u, 12u };
+        unsigned       so = 0, n = 0;
+        for (unsigned k = 0; k < 7 && so + sz[k] <= n_tmp; ++k) {
+            if ((off % align) + sz[k] > align) {
+                const unsigned rem = align - (off % align);
+                memset(P + off, 0, rem);
+                if (rem >= 4) {
+                    const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                    memcpy(P + off, &nop, 4);
+                }
+                printf("[MCARR] ring pad %u B -> a sched NOP (0x%08x)\n", rem, sched_nop_word((rem - 4) / 4));
+                off += rem;
+            }
+            memcpy(P + off, tmp + so, sz[k]);
+            off += sz[k];
+            so  += sz[k];
+            n   += sz[k];
+        }
+        np = n;
+    } else {
+        np = ecb::build_compute_launch(P + off, CCB_BYTES - off, launch);
+    }
+    // form A (one recipe base, no release barrier) is 20 B shorter than E1
+    const uint32_t want_np = launch.e1.form_a ? (ecb::LAUNCH_PROGRAM_E1_SIZE - 20u)
+                                              : ecb::LAUNCH_PROGRAM_E1_SIZE;
+    if (np != want_np) {
+        printf("[MCARR FAIL] launch build (%u B, want %u) — no launch\n", np, want_np);
         return finish(1);
     }
     printf("[MCARR] E1 program %u B at ring+0x%x:", np, off);
@@ -18374,7 +18540,7 @@ int rung_mme_scal_carrier() {
     unsigned long long     wall   = 0;
     if (lrc == 0) {
         const auto ws = std::chrono::steady_clock::now();
-        lw            = cg_wait(cg, target + 1, 5000000);
+        lw            = cg_wait(cg, target + 1, 5000000);  // target PDMA signals + one launch credit
         wall          = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - ws)
                     .count();
