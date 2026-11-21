@@ -59,6 +59,9 @@ submit_transport gaudi_submit_transport_from_env();
 
 class kernel_loader;
 
+// h700: the per-fd scal operand shim (owned by the device impl; borrowed here).
+class scal_operands;
+
 // h624/D11: out-of-line deleter so this header does not need kernel_loader's
 // complete type (TUs that instantiate a hlthunk_session, like the session
 // test, must not be forced to include the loader).
@@ -95,6 +98,13 @@ class hlthunk_session {
     // released by this object's destructor (same lifetime as the session).
     kernel_loader & kernels();
     std::mutex &      submit_mutex() { return submit_mutex_; }
+
+    // h700: the per-fd scal operand shim, borrowed from the device impl. It is
+    // null unless GGML_GAUDI_SCAL_OPERANDS brought scal up; set once by the
+    // device ctor and cleared by the device dtor before scal_destroy. Never
+    // owned here (no dtor action).
+    scal_operands * scal() const { return scal_ops_; }
+    void            set_scal_operands(scal_operands * ops) { scal_ops_ = ops; }
 
     const hlthunk_hw_ip_info & hw_ip() const { return hw_ip_; }
 
@@ -259,6 +269,8 @@ class hlthunk_session {
     // ring so it is destroyed before it; its destructor only frees its own
     // maps — the ELF/LUT device pages are intentionally leaked (h455).
     std::unique_ptr<kernel_loader, kernel_loader_deleter> kernels_;
+    // h700: borrowed scal operand shim (see scal()). Raw pointer: not owned.
+    scal_operands * scal_ops_ = nullptr;
 };
 
 // process-wide per-fd session cache — buffer impls reach the session by the

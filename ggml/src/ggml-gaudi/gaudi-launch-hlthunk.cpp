@@ -45,6 +45,7 @@
 #include "gaudi-prof.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-scal-init.h"   // S26: the QMAN DCCM window the fence lives in
+#include "gaudi-scal-operands.h"  // h700: seam-on scratch allocations from global_hbm
 #include "gaudi-scal-sync.h"   // S26: monitor programming (msg_long at absolute OBJS)
 #include "gaudi-timing.h"
 #include "gaudi-tpc-desc.h"
@@ -566,8 +567,17 @@ class hlthunk_launcher final : public launcher {
                     hlthunk_device_memory_free(session_->fd(), one_handle_);
                 }
             }
+            // h700: seam-on scratch entries are global_hbm buffers, freed via
+            // scal; seam-off entries (scal_buff null) take the old unmap/free.
+            ggml::gaudi::scal_operands * scal = session_->scal();
             for (auto & [bytes, s] : scratch_) {
                 (void) bytes;
+                if (s.scal_buff != nullptr) {
+                    if (scal != nullptr) {
+                        scal->free(s.scal_buff);
+                    }
+                    continue;
+                }
                 hlthunk_memory_unmap(session_->fd(), s.va);
                 hlthunk_device_memory_free(session_->fd(), s.handle);
             }
@@ -1868,8 +1878,19 @@ class hlthunk_launcher final : public launcher {
         if (it != scratch_.end()) {
             return it->second.va;
         }
-        const uint64_t handle = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
-        const uint64_t va     = handle != 0 ? hlthunk_device_memory_map(session_->fd(), handle, 0) : 0;
+        // h700: seam-on, allocate from scal's global_hbm (the pool that owns the
+        // DRAM after scal_init); seam-off (scal null) the two hlthunk calls are
+        // the old path verbatim.
+        ggml::gaudi::scal_operands * scal       = session_->scal();
+        uint64_t                      handle    = 0;
+        uint64_t                      va        = 0;
+        void *                        scal_buff = nullptr;
+        if (scal != nullptr) {
+            scal_buff = scal->alloc(bytes, &va);
+        } else {
+            handle = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
+            va     = handle != 0 ? hlthunk_device_memory_map(session_->fd(), handle, 0) : 0;
+        }
         if (va == 0) {
             GGML_LOG_ERROR("ggml-gaudi: scratch: %zu B alloc/map failed\n", bytes);
             return 0;
@@ -1878,7 +1899,7 @@ class hlthunk_launcher final : public launcher {
         // miss (key != bytes), so the knob allocated a fresh buffer per scratch
         // call and leaked it — that is what produced the "alloc/map failed" the
         // first experiment blamed on the CS.
-        scratch_[key] = scratch_alloc{ handle, va };
+        scratch_[key] = scratch_alloc{ handle, va, scal_buff };
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: scratch %zu B -> key 0x%llx va 0x%llx\n", bytes,
                           (unsigned long long) key, (unsigned long long) va);
@@ -4893,8 +4914,9 @@ class hlthunk_launcher final : public launcher {
     kernel_loader *                kernels_ = nullptr;  // one per fd, shared by all launchers (h455)
     std::unique_ptr<kernel_loader> own_kernels_;        // GGML_GAUDI_KERNEL_CACHE=0: per-launcher
     struct scratch_alloc {
-        uint64_t handle;
+        uint64_t handle;             // hlthunk handle (0 when scal-backed)
         uint64_t va;
+        void *   scal_buff = nullptr;  // h700: opaque global_hbm buffer (seam-on)
     };
     std::map<uint64_t, scratch_alloc> scratch_;  // keyed by (op,size) in batch mode, else size
     uint64_t                          scratch_epoch_ = 0;

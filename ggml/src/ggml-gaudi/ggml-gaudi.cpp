@@ -37,6 +37,7 @@
 #include "gaudi-host-map.h"
 #include "gaudi-ops.h"
 #include "gaudi-prof.h"
+#include "gaudi-scal-operands.h"
 #include "gaudi-timing.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -199,6 +200,9 @@ static int ggml_gaudi_device_fd(int32_t device);
 // D17: the device object's repack arena (defined after the device impl; the
 // buffer impl and the backend context borrow it).
 static ggml::gaudi::gaudi_arena * ggml_gaudi_device_repack(int32_t device);
+// h700: the device's scal operand shim (null unless GGML_GAUDI_SCAL_OPERANDS
+// brought scal up); defined after the device impl like the fd/arena accessors.
+static ggml::gaudi::scal_operands * ggml_gaudi_device_scal(int32_t device);
 
 struct ggml_backend_gaudi_buffer_impl {
     const int      fd;
@@ -210,14 +214,24 @@ struct ggml_backend_gaudi_buffer_impl {
     // created in init_tensor and owns until free_buffer.
     ggml::gaudi::gaudi_arena * arena;
     std::vector<std::unique_ptr<ggml::gaudi::gaudi_tensor_extra>> extras;
+    // h700: when the buffer came from scal's global_hbm pool, `scal_buff` is the
+    // opaque scal buffer handle and `base` is its device VA (handle is 0);
+    // `scal_ops` is the borrowed shim that frees it. Both default to null, so a
+    // shipped (seam-off) buffer takes the hlthunk handle path below verbatim.
+    ggml::gaudi::scal_operands * const scal_ops;
+    void * const                       scal_buff;
 
     ggml_backend_gaudi_buffer_impl(int fd, uint64_t handle, uint64_t base, bool host,
-                                   ggml::gaudi::gaudi_arena * arena = nullptr) :
+                                   ggml::gaudi::gaudi_arena * arena = nullptr,
+                                   ggml::gaudi::scal_operands * scal_ops = nullptr,
+                                   void *                       scal_buff = nullptr) :
         fd(fd),
         handle(handle),
         base(base),
         host(host),
-        arena(arena) {}
+        arena(arena),
+        scal_ops(scal_ops),
+        scal_buff(scal_buff) {}
 
     ~ggml_backend_gaudi_buffer_impl() {
         if (host) {
@@ -228,6 +242,11 @@ struct ggml_backend_gaudi_buffer_impl {
             // mappings live until the fd closes.
             ggml::gaudi::gaudi_host_unmap((void *) (uintptr_t) base);
             free((void *) (uintptr_t) base);
+        } else if (scal_buff != nullptr) {
+            // h700: a global_hbm allocation is freed through scal, not hlthunk.
+            if (scal_ops != nullptr) {
+                scal_ops->free(scal_buff);
+            }
         } else if (handle) {
             // unmap before free: the driver rejects HL_MEM_FREE on a mapped
             // handle ("handle N is mapped, cannot free") and the allocation
@@ -444,20 +463,34 @@ struct ggml_backend_gaudi_buffer_type_impl {
             size = GGML_GAUDI_BUFFER_ALIGNMENT;
         }
 
-        // one hlthunk allocation per ggml_backend_buffer (design-notes §3)
-        int      fd     = ggml_gaudi_device_fd(type->device);
-        uint64_t handle = hlthunk_device_memory_alloc(fd, size, /*page_size*/ 0, /*contiguous*/ true, /*shared*/ false);
-        if (handle == 0) {
-            GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: hlthunk_device_memory_alloc failed\n", __func__,
-                           size / 1024.0 / 1024.0, type->device);
-            return nullptr;
-        }
+        // one hlthunk allocation per ggml_backend_buffer (design-notes §3);
+        // seam-on, one scal global_hbm allocation instead (h700)
+        int                            fd      = ggml_gaudi_device_fd(type->device);
+        ggml::gaudi::scal_operands *   scal    = ggml_gaudi_device_scal(type->device);
+        uint64_t                       handle  = 0;
+        uint64_t                       base    = 0;
+        void *                         scal_buff = nullptr;
+        if (scal != nullptr) {
+            scal_buff = scal->alloc(size, &base);
+            if (scal_buff == nullptr || base == 0) {
+                GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: scal global_hbm alloc failed\n", __func__,
+                               size / 1024.0 / 1024.0, type->device);
+                return nullptr;
+            }
+        } else {
+            handle = hlthunk_device_memory_alloc(fd, size, /*page_size*/ 0, /*contiguous*/ true, /*shared*/ false);
+            if (handle == 0) {
+                GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: hlthunk_device_memory_alloc failed\n", __func__,
+                               size / 1024.0 / 1024.0, type->device);
+                return nullptr;
+            }
 
-        uint64_t base = hlthunk_device_memory_map(fd, handle, /*hint_addr*/ 0);
-        if (base == 0) {
-            GGML_LOG_ERROR("%s: mapping device allocation on device %d failed\n", __func__, type->device);
-            hlthunk_device_memory_free(fd, handle);
-            return nullptr;
+            base = hlthunk_device_memory_map(fd, handle, /*hint_addr*/ 0);
+            if (base == 0) {
+                GGML_LOG_ERROR("%s: mapping device allocation on device %d failed\n", __func__, type->device);
+                hlthunk_device_memory_free(fd, handle);
+                return nullptr;
+            }
         }
         if (env_on("GGML_GAUDI_Q8_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: device buffer alloc: %.2f MiB at 0x%llx\n", size / 1024.0 / 1024.0,
@@ -466,7 +499,8 @@ struct ggml_backend_gaudi_buffer_type_impl {
 
         return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_impl::iface,
                                         new ggml_backend_gaudi_buffer_impl(
-                                            fd, handle, base, false, ggml_gaudi_device_repack(type->device)),
+                                            fd, handle, base, false, ggml_gaudi_device_repack(type->device), scal,
+                                            scal_buff),
                                         size);
     }
 
@@ -998,6 +1032,12 @@ void ggml_backend_gaudi_context::gaudi_graph_optimize(
 struct ggml_backend_gaudi_device_impl {
     const int           device;
     const int           fd;            // hlthunk fd (-1 when open failed)
+    // h700: the per-fd scal operand shim. Created between open_fd() and
+    // memory_total so scal_init (which claims the whole DRAM for FullPool) runs
+    // before the first hlthunk_device_memory_alloc on this fd. Null unless
+    // GGML_GAUDI_SCAL_OPERANDS brought scal up. Non-const so the dtor can
+    // scal_destroy it BEFORE the fd closes.
+    std::unique_ptr<ggml::gaudi::scal_operands> scal_ops;
     const uint64_t      memory_total;  // usable DRAM
     const std::string   name;
     const std::string   description;
@@ -1030,6 +1070,7 @@ struct ggml_backend_gaudi_device_impl {
     ggml_backend_gaudi_device_impl(int32_t device, ggml_backend_reg_t reg) :
         device(device),
         fd(open_fd()),
+        scal_ops(ggml::gaudi::scal_operands_open(fd)),
         memory_total(read_memory_total(fd)),
         name(GGML_GAUDI_NAME + std::to_string(device)),
         description(make_description(fd)),
@@ -1038,6 +1079,18 @@ struct ggml_backend_gaudi_device_impl {
                                  /* .context = */ this }) {}
 
     ~ggml_backend_gaudi_device_impl() {
+#if defined(__GNUC__) || defined(__clang__)
+        // h700: drop the session's borrowed pointer, then scal_destroy the shim
+        // BEFORE the fd closes (scal_destroy releases the pool and the FW it
+        // started). `scal_ops` is always null off GNU (the shim stub), and the
+        // session registry is GNU-only, so this block is GNU-only too.
+        if (scal_ops != nullptr) {
+            if (ggml::gaudi::hlthunk_session * s = ggml::gaudi::gaudi_session_peek(fd)) {
+                s->set_scal_operands(nullptr);
+            }
+            scal_ops.reset();
+        }
+#endif
         if (fd >= 0) {
             hlthunk_close(fd);
         }
@@ -1052,10 +1105,20 @@ struct ggml_backend_gaudi_device_impl {
     static const char * get_description(ggml_backend_dev_t dev) { return from_dev(dev)->description.c_str(); }
 
     static void get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
-        // H1: no allocation accounting — report the usable DRAM as both
-        // free and total; accounting arrives with the real allocator work.
         ggml_backend_gaudi_device_impl * impl = from_dev(dev);
 
+        // h700: seam-on, report scal's global_hbm pool (it owns the DRAM after
+        // scal_init); seam-off, fall through to the old accounting verbatim.
+        size_t scal_free = 0;
+        size_t scal_total = 0;
+        if (impl->scal_ops != nullptr && impl->scal_ops->pool_info(&scal_free, &scal_total)) {
+            *free  = scal_free;
+            *total = scal_total;
+            return;
+        }
+
+        // H1: no allocation accounting — report the usable DRAM as both
+        // free and total; accounting arrives with the real allocator work.
         *free  = impl->memory_total;
         *total = impl->memory_total;
     }
@@ -2101,6 +2164,14 @@ static ggml::gaudi::gaudi_arena * ggml_gaudi_device_repack(int32_t device) {
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device);
 
     return dev != nullptr ? &ggml_backend_gaudi_device_impl::from_dev(dev)->repack : nullptr;
+}
+
+// h700: the device's scal operand shim (null seam-off, so alloc_buffer takes the
+// hlthunk branch). Same registry lookup as the fd/arena accessors.
+static ggml::gaudi::scal_operands * ggml_gaudi_device_scal(int32_t device) {
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device);
+
+    return dev != nullptr ? ggml_backend_gaudi_device_impl::from_dev(dev)->scal_ops.get() : nullptr;
 }
 
 // h272: proc-address form of the device fd, for the recreate driver. The fd is

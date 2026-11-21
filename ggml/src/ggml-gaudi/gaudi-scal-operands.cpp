@@ -1,0 +1,222 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// gaudi-scal-operands.cpp — h700: dlopen the scal ABI and hand the device to it
+// (scal_init), so the operand path can allocate from scal's global_hbm pool.
+// The seam is OFF by default and, when off, this TU makes no dlopen and touches
+// no scal symbol. On non-GNU hosts the whole body is a link-only stub.
+
+#include "gaudi-scal-operands.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+
+#include "gaudi-hlthunk-session.h"  // gaudi_session_for_fd: register the shim
+#include "gaudi-sched-arc.h"        // gaudi_sched_arc_debug_mode_enter/release
+
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+
+namespace ggml::gaudi {
+
+namespace {
+
+// OFF when unset, empty, or exactly "0" (h192 rms_strided pattern, not env_on):
+// compose forwards an unset knob as "" and an A/B can set the literal "0".
+bool seam_on() {
+    const char * v = getenv("GGML_GAUDI_SCAL_OPERANDS");
+    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+// scal's C structs we read. scal.h is not installed in the image, so the ABI is
+// declared here (the h295/h649 probes do the same).
+struct scal_buffer_info {
+    void *   pool;
+    uint32_t core_address;
+    void *   host_address;
+    uint64_t device_address;
+};
+
+struct scal_memory_pool_info {
+    void *       scal;
+    const char * name;
+    unsigned     idx;
+    uint64_t     device_base_address;
+    void *       host_base_address;
+    uint32_t     core_base_address;
+    uint64_t     totalSize;
+    uint64_t     freeSize;
+};
+
+}  // namespace
+
+scal_operands::~scal_operands() {
+    destroy();
+}
+
+void scal_operands::destroy() {
+    if (scal_ != nullptr && fn_destroy_ != nullptr) {
+        fn_destroy_(scal_);
+        scal_ = nullptr;
+    }
+    // libscal is intentionally NOT dlclose'd: other code may still hold
+    // pointers into it, and a device is opened once per process (the probes
+    // keep it loaded the same way).
+    if (fd_ >= 0) {
+        gaudi_sched_arc_debug_mode_release(fd_);
+        fd_ = -1;
+    }
+}
+
+std::unique_ptr<scal_operands> scal_operands::open(int fd) {
+    // SEAM OFF: the only executed statements are this getenv and the return —
+    // no dlopen, no scal symbol, no device call.
+    if (!seam_on() || fd < 0) {
+        return nullptr;
+    }
+
+    // scal_init requires the device in debug mode (h295's order: debug mode,
+    // then the production FW). Idempotent / refcounted per fd.
+    if (!gaudi_sched_arc_debug_mode_enter(fd)) {
+        return nullptr;
+    }
+
+    std::unique_ptr<scal_operands> ops(new scal_operands());
+    ops->fd_ = fd;  // so destroy() releases the debug-mode hold on any failure
+
+    (void) dlopen("libhl_logger.so", RTLD_NOW | RTLD_GLOBAL);  // optional logger
+    ops->lib_ = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
+    if (ops->lib_ == nullptr) {
+        return nullptr;  // destructor releases the debug hold
+    }
+
+    using scal_init_fn    = int (*)(int, const char *, void **, void *);
+    using scal_get_pool_fn = int (*)(void *, const char *, void **);
+    auto scal_init     = (scal_init_fn) dlsym(ops->lib_, "scal_init");
+    auto get_pool      = (scal_get_pool_fn) dlsym(ops->lib_, "scal_get_pool_handle_by_name");
+    ops->fn_alloc_     = (void * (*)(void *, uint64_t, uint64_t, void **)) dlsym(ops->lib_, "scal_allocate_aligned_buffer");
+    ops->fn_free_      = (int (*)(void *)) dlsym(ops->lib_, "scal_free_buffer");
+    ops->fn_buf_info_  = (int (*)(void *, void *)) dlsym(ops->lib_, "scal_buffer_get_info");
+    ops->fn_pool_info_ = (int (*)(void *, void *)) dlsym(ops->lib_, "scal_pool_get_info");
+    ops->fn_destroy_   = (void (*)(void *)) dlsym(ops->lib_, "scal_destroy");
+    if (scal_init == nullptr || get_pool == nullptr || ops->fn_alloc_ == nullptr || ops->fn_free_ == nullptr ||
+        ops->fn_buf_info_ == nullptr || ops->fn_pool_info_ == nullptr || ops->fn_destroy_ == nullptr) {
+        return nullptr;
+    }
+
+    // scal_init claims the whole DRAM for FullPool, so it must run before the
+    // first hlthunk_device_memory_alloc on this fd. In the device ctor it runs
+    // right after open_fd() and before memory_total. fwCfg = nullptr is the
+    // probes' proven call.
+    void * sh = nullptr;
+    if (scal_init(fd, ":/default.json", &sh, nullptr) != 0 || sh == nullptr) {
+        return nullptr;
+    }
+    ops->scal_ = sh;
+
+    if (get_pool(sh, "global_hbm", &ops->pool_) != 0 || ops->pool_ == nullptr) {
+        return nullptr;  // destructor scal_destroy's sh
+    }
+
+    // let the per-fd session (launch scratch) reach the pool by fd
+    gaudi_session_for_fd(fd).set_scal_operands(ops.get());
+    return ops;
+}
+
+std::unique_ptr<scal_operands> scal_operands_open(int fd) {
+    return scal_operands::open(fd);
+}
+
+void * scal_operands::alloc(size_t size, uint64_t * va) {
+    if (va != nullptr) {
+        *va = 0;
+    }
+    if (pool_ == nullptr || fn_alloc_ == nullptr || fn_buf_info_ == nullptr) {
+        return nullptr;
+    }
+    void * buf = nullptr;
+    if (fn_alloc_(pool_, size, /*alignment*/ 256, &buf) != 0 || buf == nullptr) {
+        return nullptr;
+    }
+    scal_buffer_info info = {};
+    if (fn_buf_info_(buf, &info) != 0 || info.device_address == 0) {
+        fn_free_(buf);
+        return nullptr;
+    }
+    if (va != nullptr) {
+        *va = info.device_address;
+    }
+    return buf;
+}
+
+void scal_operands::free(void * buff) {
+    if (buff != nullptr && fn_free_ != nullptr) {
+        fn_free_(buff);
+    }
+}
+
+bool scal_operands::pool_info(size_t * free_bytes, size_t * total_bytes) const {
+    if (pool_ == nullptr || fn_pool_info_ == nullptr) {
+        return false;
+    }
+    scal_memory_pool_info info = {};
+    if (fn_pool_info_(pool_, &info) != 0) {
+        return false;
+    }
+    if (free_bytes != nullptr) {
+        *free_bytes = (size_t) info.freeSize;
+    }
+    if (total_bytes != nullptr) {
+        *total_bytes = (size_t) info.totalSize;
+    }
+    return true;
+}
+
+} // namespace ggml::gaudi
+
+#else  // non-GNU hosts: there is no dlopen/scal — link-only stubs, seam always off
+
+namespace ggml::gaudi {
+
+scal_operands::~scal_operands() = default;
+
+std::unique_ptr<scal_operands> scal_operands::open(int) {
+    return nullptr;
+}
+
+std::unique_ptr<scal_operands> scal_operands_open(int) {
+    return nullptr;
+}
+
+void * scal_operands::alloc(size_t, uint64_t *) {
+    return nullptr;
+}
+
+void scal_operands::free(void *) {}
+
+bool scal_operands::pool_info(size_t *, size_t *) const {
+    return false;
+}
+
+} // namespace ggml::gaudi
+
+#endif

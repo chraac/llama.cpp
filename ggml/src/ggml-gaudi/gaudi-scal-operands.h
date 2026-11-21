@@ -1,0 +1,90 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// gaudi-scal-operands.h — h700: the per-fd scal operand shim.
+//
+// The MME seam executes only when the device has been handed to scal via
+// scal_init, which also claims the whole DRAM for scal's `global_hbm` pool
+// (FullPool, scal_init_gaudi2.cpp:317-325). This shim lets the backend move its
+// *operand* allocations onto that pool behind one env seam:
+//
+//   GGML_GAUDI_SCAL_OPERANDS   default OFF. OFF when unset, empty, or exactly
+//                              "0" (compose forwards "" for an unset knob and
+//                              can set "0"; the h192 rms_strided pattern). With
+//                              the seam OFF open() returns nullptr BEFORE any
+//                              dlopen or scal symbol: the shipped path is the
+//                              old one, byte for byte.
+//
+// Owned by the device impl (one per fd). The per-fd hlthunk_session borrows a
+// raw pointer (set once, cleared by the device dtor before scal_destroy) so the
+// launch/scratch paths can reach the pool by fd.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace ggml::gaudi {
+
+class scal_operands {
+  public:
+    // Returns nullptr when the seam is OFF or scal cannot be brought up. With
+    // the seam OFF this returns before any dlopen or scal_* symbol is touched.
+    static std::unique_ptr<scal_operands> open(int fd);
+
+    ~scal_operands();
+    scal_operands(const scal_operands &)             = delete;
+    scal_operands & operator=(const scal_operands &) = delete;
+
+    // Allocate `size` bytes, 256 B aligned, from scal's `global_hbm` pool. On
+    // success writes the device VA to *va and returns an opaque buffer handle;
+    // nullptr on failure. free() takes that handle back.
+    void * alloc(size_t size, uint64_t * va);
+    void   free(void * buff);
+
+    // free/total bytes of the `global_hbm` pool (for ggml_backend_dev
+    // get_memory). false when the pool info is unavailable.
+    bool pool_info(size_t * free_bytes, size_t * total_bytes) const;
+
+  private:
+    scal_operands() = default;
+    void destroy();
+
+    int    fd_   = -1;
+    void * lib_  = nullptr;  // dlopen("libscal.so") — never dlclose'd
+    void * scal_ = nullptr;  // scal_handle_t
+    void * pool_ = nullptr;  // scal_pool_handle_t (global_hbm)
+
+    // the scal C symbols, resolved by open(). void* so the header does not need
+    // scal.h (it is not installed in the image).
+    void * (*fn_alloc_)(void * pool, uint64_t size, uint64_t align, void ** buff) = nullptr;
+    int    (*fn_free_)(void * buff)                                               = nullptr;
+    int    (*fn_buf_info_)(void * buff, void * info)                              = nullptr;
+    int    (*fn_pool_info_)(void * pool, void * info)                             = nullptr;
+    void   (*fn_destroy_)(void * scal)                                            = nullptr;
+};
+
+// free-function form of scal_operands::open (the plan's `scal_operands_open`)
+std::unique_ptr<scal_operands> scal_operands_open(int fd);
+
+} // namespace ggml::gaudi
