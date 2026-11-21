@@ -17908,6 +17908,233 @@ int rung_mme_mulmat() {
 }
 
 // ---------------------------------------------------------------------------
+// h697 — mme_node_cost: the shipped seam's five overhead terms, timed
+// separately, in the seam's own environment.
+// ---------------------------------------------------------------------------
+// The shipped seam (gaudi-ops.cpp:2398-2452) is, per output node:
+//
+//   cast A f32->f16 (ggml_cast_f32_to_f16)   :2403
+//   l.synchronize()                          :2410  (where the cast executes)
+//   MME GEMM                                 :2433
+//   C fp16 d2h (gaudi_session_copy_d2h)      :2440
+//   host widen f16->f32                      :2445
+//   dst f32 h2d (gaudi_session_copy_h2d)     :2448
+//
+// The GEMM is priced on the only carrier that retires it (h679: 331 us at
+// 512x17408x5120) and is NOT repeated here — that carrier needs scal_init and
+// the shipped seam's own carrier STALLS on the SOB without it (the h597/h612/
+// h616 logs), so no single in-process run assembles GEMM + overhead. What this
+// rung does is time the five OVERHEAD terms on the launcher the seam would run
+// on: a plain hlthunk launcher, the same `scratch_slot` planes, the same
+// `gaudi_session_copy_*` path, the same cast kernel. node = GEMM(record) + the
+// five.
+//
+// Every term is proven to have done real work (a no-op wall is a finding, not a
+// time): the cast plane is read back and compared to host f16; the C plane is
+// pre-staged and the d2h byte-checked; the h2d is read back and compared. The
+// sum is checked against one measured envelope (cast..h2d with no GEMM) so an
+// overlap cannot hide.
+//
+// GAUDI_NODE_NTOK/N/K (default 512/17408/5120), GAUDI_NODE_RUNS (5).
+int rung_mme_node_cost() {
+    using namespace ggml::gaudi;
+    if (on_stub()) {
+        printf("[NODE] card-only rung: the stub has no device copies\n");
+        return 1;
+    }
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    if (l == nullptr || !l->real_device()) {
+        printf("[NODE FAIL] no real launcher\n");
+        return 1;
+    }
+    const int fd = l->device_fd();
+    if (fd < 0) {
+        printf("[NODE FAIL] launcher has no device fd\n");
+        return 1;
+    }
+    hlthunk_session & sess = gaudi_session_for_fd(fd);
+    if (!sess.ok()) {
+        printf("[NODE FAIL] operand session\n");
+        return 1;
+    }
+
+    const uint32_t n_tok = env_u32("GAUDI_NODE_NTOK", 512);
+    const uint32_t n     = env_u32("GAUDI_NODE_N", 17408);
+    const uint32_t k     = env_u32("GAUDI_NODE_K", 5120);
+    const uint32_t runs  = std::max(1u, env_u32("GAUDI_NODE_RUNS", 5));
+    if (n_tok == 0 || n == 0 || k == 0) {
+        printf("[NODE FAIL] empty dims\n");
+        return 1;
+    }
+    const size_t a_elems   = (size_t) k * n_tok;   // activation (A) elements
+    const size_t c_elems   = (size_t) n * n_tok;   // output (C/dst) elements
+    const size_t a32_bytes = a_elems * 4u;
+    const size_t a16_bytes = a_elems * 2u;
+    const size_t c16_bytes = c_elems * 2u;
+    const size_t c32_bytes = c_elems * 4u;
+    printf("[NODE] shape n_tok=%u n=%u k=%u (A32 %zu A16 %zu C16 %zu C32 %zu B) runs=%u\n",
+           n_tok, n, k, a32_bytes, a16_bytes, c16_bytes, c32_bytes, runs);
+
+    // distinct SCRATCH SLOTS: scratch_slot is keyed by (slot,size); same-size
+    // planes would alias and C would overwrite A (the seam's slot discipline).
+    const uint64_t x32_va = l->scratch_slot(1, a32_bytes);
+    const uint64_t a16_va = l->scratch_slot(2, a16_bytes);
+    const uint64_t c16_va = l->scratch_slot(3, c16_bytes);
+    const uint64_t d32_va = l->scratch_slot(4, c32_bytes);
+    if (!x32_va || !a16_va || !c16_va || !d32_va) {
+        printf("[NODE FAIL] scratch A32=0x%llx A16=0x%llx C16=0x%llx C32=0x%llx\n",
+               (unsigned long long) x32_va, (unsigned long long) a16_va,
+               (unsigned long long) c16_va, (unsigned long long) d32_va);
+        return 1;
+    }
+
+    // host operands: A f32 deterministic; C fp16 a storable pattern to verify d2h.
+    std::vector<float> x32(a_elems);
+    for (size_t i = 0; i < a_elems; ++i) {
+        x32[i] = 0.5f * (float) ((int) (i % 251u) - 125) / 125.0f;
+    }
+    std::vector<uint16_t> c16(c_elems);
+    for (size_t i = 0; i < c_elems; ++i) {
+        c16[i] = (uint16_t) ((i * 2654435761u) >> 16);
+    }
+    std::vector<float> c32(c_elems);
+
+    if (!sess.copy_h2d(x32_va, x32.data(), a32_bytes) || !sess.copy_h2d(c16_va, c16.data(), c16_bytes) ||
+        l->synchronize() != 0) {
+        printf("[NODE FAIL] operand staging\n");
+        return 1;
+    }
+
+    auto ts = [] { return std::chrono::steady_clock::now(); };
+    auto dus = [](auto a, auto b) {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+    };
+    auto med = [](std::vector<uint64_t> v) {
+        std::sort(v.begin(), v.end());
+        return v.empty() ? 0ull : v[v.size() / 2];
+    };
+    auto gbs = [](size_t bytes, uint64_t us) { return us == 0 ? 0.0 : (double) bytes / ((double) us * 1e-6) / 1e9; };
+
+    // ---- term 1+2: cast (enqueue) and drain (where it executes) ------------
+    std::vector<uint64_t> t_cast, t_drain;
+    bool cast_ok = true;
+    for (uint32_t r = 0; r < runs; ++r) {
+        const auto t0 = ts();
+        const bool ok = gaudi_launch(*l, "ggml_cast_f32_to_f16",
+                                     launch_space{ (k + 127) / 128, n_tok, 0, 0, 0 },
+                                     in(raw_va(x32_va, { k, n_tok, 0, 0, 0 }, 4)),
+                                     out(raw_va(a16_va, { k, n_tok, 0, 0, 0 }, 2)));
+        const auto t1 = ts();
+        const int  drc = l->synchronize();
+        const auto t2 = ts();
+        if (!ok || drc != 0) {
+            cast_ok = false;
+        }
+        t_cast.push_back(dus(t0, t1));
+        t_drain.push_back(dus(t1, t2));
+    }
+    // verify the cast did real work: read A f16 back and compare to host f16.
+    bool cast_correct = false;
+    if (cast_ok) {
+        std::vector<uint16_t> got16(a_elems);
+        if (sess.copy_d2h(got16.data(), a16_va, a16_bytes)) {
+            size_t bad = 0;
+            for (size_t i = 0; i < a_elems; ++i) {
+                if (got16[i] != ggml_fp32_to_fp16(x32[i])) {
+                    ++bad;
+                }
+            }
+            cast_correct = (bad == 0);
+        }
+    }
+
+    // ---- term 3: C fp16 d2h (the seam's C read-back) ----------------------
+    std::vector<uint64_t> t_cd2h;
+    std::vector<uint16_t> rdbuf(c_elems);
+    bool cd2h_correct = false;
+    for (uint32_t r = 0; r < runs; ++r) {
+        const auto t0 = ts();
+        const bool ok = sess.copy_d2h(rdbuf.data(), c16_va, c16_bytes);
+        const auto t1 = ts();
+        t_cd2h.push_back(dus(t0, t1));
+        if (r == 0) {
+            cd2h_correct = ok && (rdbuf == c16);
+        }
+    }
+
+    // ---- term 4: host widen f16->f32 (exactly the seam's loop) ------------
+    std::vector<uint64_t> t_widen;
+    for (uint32_t r = 0; r < runs; ++r) {
+        const auto t0 = ts();
+        for (size_t i = 0; i < c_elems; ++i) {
+            c32[i] = ggml_fp16_to_fp32(c16[i]);
+        }
+        const auto t1 = ts();
+        t_widen.push_back(dus(t0, t1));
+    }
+
+    // ---- term 5: dst f32 h2d ----------------------------------------------
+    std::vector<uint64_t> t_h2d;
+    bool h2d_correct = false;
+    for (uint32_t r = 0; r < runs; ++r) {
+        const auto t0 = ts();
+        const bool ok = sess.copy_h2d(d32_va, c32.data(), c32_bytes);
+        const auto t1 = ts();
+        t_h2d.push_back(dus(t0, t1));
+        if (r == 0) {
+            std::vector<float> back(c_elems);
+            h2d_correct = ok && sess.copy_d2h(back.data(), d32_va, c32_bytes) && (back == c32);
+        }
+    }
+
+    // ---- envelope: cast..h2d with no GEMM, one timed region --------------
+    std::vector<uint64_t> t_env;
+    for (uint32_t r = 0; r < runs; ++r) {
+        const auto t0 = ts();
+        gaudi_launch(*l, "ggml_cast_f32_to_f16", launch_space{ (k + 127) / 128, n_tok, 0, 0, 0 },
+                     in(raw_va(x32_va, { k, n_tok, 0, 0, 0 }, 4)),
+                     out(raw_va(a16_va, { k, n_tok, 0, 0, 0 }, 2)));
+        l->synchronize();
+        sess.copy_d2h(rdbuf.data(), c16_va, c16_bytes);
+        for (size_t i = 0; i < c_elems; ++i) {
+            c32[i] = ggml_fp16_to_fp32(c16[i]);
+        }
+        sess.copy_h2d(d32_va, c32.data(), c32_bytes);
+        const auto t1 = ts();
+        t_env.push_back(dus(t0, t1));
+    }
+
+    const uint64_t cast_us = med(t_cast), drain_us = med(t_drain), cd2h_us = med(t_cd2h),
+                   widen_us = med(t_widen), h2d_us = med(t_h2d), env_us = med(t_env);
+    const uint64_t sum_us  = cast_us + drain_us + cd2h_us + widen_us + h2d_us;
+    const uint64_t gemm_us = 331;  // h679 record, 512x17408x5120 (N axis)
+    const uint64_t node_us = gemm_us + sum_us;
+    const double   gflop   = 2.0 * (double) n_tok * (double) n * (double) k * 1e-9;
+    const double   node_tf = node_us > 0 ? gflop / ((double) node_us * 1e-6) / 1000.0 : 0.0;
+    const double   gemm_tf = gemm_us > 0 ? gflop / ((double) gemm_us * 1e-6) / 1000.0 : 0.0;
+
+    printf("[NODE] cast   %6llu us (enqueue) %s\n", (unsigned long long) cast_us,
+           cast_ok ? (cast_correct ? "(f16 read-back exact)" : "(ran, MISMATCH)") : "(LAUNCH FAILED)");
+    printf("[NODE] drain  %6llu us (synchronize; the cast executes here)\n", (unsigned long long) drain_us);
+    printf("[NODE] C d2h  %6llu us  %.2f GB/s  C %zu B  %s\n", (unsigned long long) cd2h_us,
+           gbs(c16_bytes, cd2h_us), c16_bytes, cd2h_correct ? "(byte-exact)" : "(MISMATCH)");
+    printf("[NODE] widen  %6llu us  %zu elems f16->f32 (host)\n", (unsigned long long) widen_us, c_elems);
+    printf("[NODE] h2d    %6llu us  %.2f GB/s  dst %zu B  %s\n", (unsigned long long) h2d_us,
+           gbs(c32_bytes, h2d_us), c32_bytes, h2d_correct ? "(byte-exact)" : "(MISMATCH)");
+    printf("[NODE] overhead sum %llu us | envelope %llu us (cast..h2d, no GEMM) | delta %lld us\n",
+           (unsigned long long) sum_us, (unsigned long long) env_us, (long long) env_us - (long long) sum_us);
+    printf("[NODE] GEMM %llu us (h679 record) | NODE = GEMM+overhead = %llu us | %.2f TFLOPS (GEMM %.1f)\n",
+           (unsigned long long) gemm_us, (unsigned long long) node_us, node_tf, gemm_tf);
+    printf("[NODE] %.2f%% of 275.7 TFLOPS survives end-to-end (GEMM is %.2f%% of the node)\n",
+           100.0 * node_tf / 275.7, 100.0 * (double) gemm_us / (double) node_us);
+
+    const bool ok = cast_ok && cast_correct && cd2h_correct && h2d_correct;
+    printf("[NODE %s] shape %ux%ux%u node %llu us node_tf %.2f\n", ok ? "PASS" : "PARTIAL", n_tok, n, k,
+           (unsigned long long) node_us, node_tf);
+    return ok ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
 // h627 — mme_scal_carrier: the generator's GEMM on the probe's carrier
 // ---------------------------------------------------------------------------
 // rung_mme_mulmat's seam half (the vendored `abt` pair, bound operands, two
@@ -24554,6 +24781,8 @@ int main(int argc, char ** argv) {
         rc = rung_mme_mulmat();
     } else if (rung == "mme_scal_carrier") {
         rc = rung_mme_scal_carrier();
+    } else if (rung == "mme_node_cost") {
+        rc = rung_mme_node_cost();
     } else if (rung == "mme_scal_hlthunk_probe") {
         rc = rung_mme_scal_hlthunk_probe();
     } else if (rung == "h656_arm0") {
