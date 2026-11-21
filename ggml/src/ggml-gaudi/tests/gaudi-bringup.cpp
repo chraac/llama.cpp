@@ -18590,6 +18590,13 @@ int rung_mme_scal_carrier() {
     // the fixture's append_launch_formA emits (with_alloc = r == 0) and whose
     // completion delta it measures as N (h495_sob_probe.c:1567, 1963).
     const uint32_t reps = std::max<unsigned>(1u, env_u32("GAUDI_MCARR_REPS", 1));
+    // h627.27 measured on the card: N dispatches produce TWO completion credits,
+    // not N -- one from the alloc barrier and one from the release-only barrier
+    // (both live in rep 0); the following reps carry neither. Form A has no
+    // release barrier, so it credits once. The contract for a submission is
+    // therefore per SUBMISSION: the release lands after every dispatch in
+    // program order, so two credits means every rep has run.
+    const uint32_t launch_credits = launch.e1.form_a ? 1u : 2u;
     uint32_t np;
     if (ringplace) {
         // build into a scratch, then place packet by packet with straddle padding.
@@ -18685,25 +18692,25 @@ int rung_mme_scal_carrier() {
     unsigned long long     wall   = 0;
     if (lrc == 0) {
         const auto ws = std::chrono::steady_clock::now();
-        lw            = cg_wait(cg, target + reps, 5000000);  // target PDMA signals + one launch credit
+        lw            = cg_wait(cg, target + launch_credits, 5000000);  // target PDMA signals + the launch credits
         wall          = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - ws)
                     .count();
     }
-    printf("[MCARR] launch wait rc=%d (target %u) wall %llu us\n", lw, target + reps, wall);
+    printf("[MCARR] launch wait rc=%d (target %u) wall %llu us\n", lw, target + launch_credits, wall);
     // h627.27: how many completion credits did N dispatches actually produce?
     // Probe forward one target at a time with a short timeout (h495_sob_probe.c
     // does the same at :2038) so the answer is measured, not assumed.
     if (lrc == 0 && reps > 1) {
         int retired = 0;
-        for (uint32_t k = 1; k <= reps; ++k) {
+        for (uint32_t k = 1; k <= launch_credits; ++k) {
             if (cg_wait(cg, target + k, 200000) == 0) {
                 retired = (int) k;
             } else {
                 break;
             }
         }
-        printf("[MCARR] completion credits for %u reps: %d (the wait asked for %u)\n", reps, retired, reps);
+        printf("[MCARR] completion credits for %u reps: %d (the wait asked for %u)\n", reps, retired, launch_credits);
     }
     // h627.20: the ring's producer index must NEVER go backwards. `off` still
     // points at the first byte of the launch programme (the ring-place branch
@@ -18712,7 +18719,7 @@ int rung_mme_scal_carrier() {
     // lands behind the 304 the launch already published and the d2h silently
     // returns the host stage's stale copy of the input.
     off += np;
-    target += reps;  // the launch's own completion credit
+    target += launch_credits;  // per submission, not per dispatch
     uint32_t after[sizeof(ww) / sizeof(ww[0])] = {};
     for (size_t i = 0; i < sizeof(ww) / sizeof(ww[0]); ++i) {
         gaudi_cfg_read(fd, ww[i].base + ww[i].off, &after[i]);
