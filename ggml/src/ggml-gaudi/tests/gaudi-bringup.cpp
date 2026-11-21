@@ -18070,8 +18070,14 @@ int rung_mme_scal_carrier() {
     };
 
     // ---- 2. the shape and the host reference ------------------------------
+    // h650: the real 27B prefill GEMM the fused ffn gate+up emits (h642): one
+    // activation + two descriptors, M=512 N=27648 K=5120, B = 270.0 MiB. The
+    // knob only picks the DEFAULT shape; GAUDI_MMEMAT_M/N/K still override it,
+    // and nothing else in the carrier moves.
+    const char * h650_shape_env = getenv("GAUDI_H650_SHAPE");
+    const bool   h650_ffn       = h650_shape_env != nullptr && strcmp(h650_shape_env, "ffn") == 0;
     const uint32_t M = env_u32("GAUDI_MMEMAT_M", 512);
-    const uint32_t N = env_u32("GAUDI_MMEMAT_N", 5120);
+    const uint32_t N = env_u32("GAUDI_MMEMAT_N", h650_ffn ? 27648u : 5120u);
     const uint32_t K = env_u32("GAUDI_MMEMAT_K", 5120);
     const size_t a_elems = (size_t) M * K;
     const size_t b_elems = (size_t) N * K;
@@ -18107,7 +18113,7 @@ int rung_mme_scal_carrier() {
     const size_t op_bytes = c_off + c_alloc;
     printf("[MCARR] M=%u N=%u K=%u (A %zu B %zu C %zu fp16, pool %zu B)\n", M, N, K, a_bytes, b_bytes,
            c_bytes, op_bytes);
-    if (!hlthunk_ops && op_bytes > OP_CAP) {
+    if (!hlthunk_ops && !global_ops && op_bytes > OP_CAP) {
         printf("[MCARR FAIL] operands %zu B > %zu B (the 256 MB scal pool minus the image) — no submit made\n",
                op_bytes, OP_CAP);
         return finish(1);
@@ -18123,15 +18129,50 @@ int rung_mme_scal_carrier() {
         b16[i] = ggml_fp32_to_fp16(0.5f * mme_lcg(seed));
     }
     printf("[MCARR] building the host reference GEMM (%zu outputs, K=%u)...\n", c_elems, K);
-    for (uint32_t i = 0; i < M; ++i) {
-        for (uint32_t j = 0; j < N; ++j) {
-            const uint16_t * arow = &a16[(size_t) i * K];
-            const uint16_t * brow = &b16[(size_t) j * K];
-            float            acc  = 0.0f;
-            for (uint32_t k = 0; k < K; ++k) {
-                acc += ggml_fp16_to_fp32(arow[k]) * ggml_fp16_to_fp32(brow[k]);
+    if (h650_ffn) {
+        // h650: 512x27648x5120 is 72.5 G MACs -- the naive per-element fp16
+        // conversion below would spend minutes on it. Same arithmetic (fp32
+        // accumulation, k ascending, each f16 operand converted once), spread
+        // over the M rows: results are identical per output, no semantic drift.
+        std::vector<float> af(a_elems), bf(b_elems);
+        for (size_t i = 0; i < a_elems; ++i) af[i] = ggml_fp16_to_fp32(a16[i]);
+        for (size_t i = 0; i < b_elems; ++i) bf[i] = ggml_fp16_to_fp32(b16[i]);
+        unsigned nt = std::thread::hardware_concurrency();
+        if (nt == 0) nt = 4;
+        nt = std::min<unsigned>(nt, 32u);
+        nt = std::min<unsigned>(nt, M);
+        auto part = [&](uint32_t i0, uint32_t i1) {
+            for (uint32_t i = i0; i < i1; ++i) {
+                const float * ar  = &af[(size_t) i * K];
+                float *       out = &ref[(size_t) i * N];
+                for (uint32_t j = 0; j < N; ++j) {
+                    const float * br  = &bf[(size_t) j * K];
+                    float         acc = 0.0f;
+                    for (uint32_t k = 0; k < K; ++k) acc += ar[k] * br[k];
+                    out[j] = acc;
+                }
             }
-            ref[(size_t) i * N + j] = acc;
+        };
+        std::vector<std::thread> th;
+        th.reserve(nt);
+        for (unsigned t = 0; t < nt; ++t) {
+            const uint32_t i0 = (uint32_t) ((uint64_t) M * t / nt);
+            const uint32_t i1 = (uint32_t) ((uint64_t) M * (t + 1) / nt);
+            th.emplace_back(part, i0, i1);
+        }
+        for (auto & x : th) x.join();
+        printf("[MCARR] h650 reference done (%u threads over %u rows)\n", nt, M);
+    } else {
+        for (uint32_t i = 0; i < M; ++i) {
+            for (uint32_t j = 0; j < N; ++j) {
+                const uint16_t * arow = &a16[(size_t) i * K];
+                const uint16_t * brow = &b16[(size_t) j * K];
+                float            acc  = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    acc += ggml_fp16_to_fp32(arow[k]) * ggml_fp16_to_fp32(brow[k]);
+                }
+                ref[(size_t) i * N + j] = acc;
+            }
         }
     }
 
@@ -18239,6 +18280,18 @@ int rung_mme_scal_carrier() {
         printf("[MCARR] h649 operands from scal global_hbm: pool %p dev 0x%llx | A 0x%llx B 0x%llx C 0x%llx\n",
                gp, (unsigned long long) op_dev, (unsigned long long) a_va, (unsigned long long) b_va,
                (unsigned long long) c_va);
+    }
+    if (h650_ffn) {
+        const bool va_ok = op_dev != 0 && a_va != 0 && b_va != 0 && c_va != 0 && a_va != b_va &&
+                           b_va != c_va && a_va != c_va;
+        printf("[MCARR] h650 shape M=%u N=%u K=%u | A 0x%llx B 0x%llx C 0x%llx | op base 0x%llx | "
+               "nonzero+distinct %s\n",
+               M, N, K, (unsigned long long) a_va, (unsigned long long) b_va,
+               (unsigned long long) c_va, (unsigned long long) op_dev, va_ok ? "yes" : "NO");
+        if (!va_ok) {
+            printf("[MCARR FAIL] h650 operand VA not non-zero and distinct — no submit made\n");
+            return finish(1);
+        }
     }
     printf("[MCARR] ccb core 0x%08x host %p | stage dev 0x%llx host %p\n", ccb_bi.core_address,
            ccb_bi.host_address, (unsigned long long) stage_bi.device_address, stage_bi.host_address);
@@ -18450,6 +18503,13 @@ int rung_mme_scal_carrier() {
            "desc md5 %s %s\n",
            (unsigned long long) plan.cb_va[0], (unsigned long long) plan.cb_va[1], plan.cb_bytes,
            reg_core + DYN_OFF, reg_core + STAT_OFF, plan.md5[0], plan.md5[1]);
+    if (h650_ffn) {
+        printf("[MCARR] h650 descriptor base: recipe 0x%llx | desc0 0x%llx desc1 0x%llx | "
+               "cb0 VA 0x%llx cb1 VA 0x%llx | %u B x2\n",
+               (unsigned long long) (reg_dev + RECIPE_OFF), (unsigned long long) (reg_dev + CB0_OFF),
+               (unsigned long long) (reg_dev + CB1_OFF), (unsigned long long) plan.cb_va[0],
+               (unsigned long long) plan.cb_va[1], plan.cb_bytes);
+    }
 
     uint8_t * P = (uint8_t *) ccb_bi.host_address;
     uint8_t * S = (uint8_t *) stage_bi.host_address;
@@ -18569,6 +18629,32 @@ int rung_mme_scal_carrier() {
                bound ? "BOUND" : "WRONG (the operand patch did not land as built)");
         if (!bound) {
             printf("[MCARR FAIL] operand bases are not bound — no launch\n");
+            return finish(1);
+        }
+    }
+
+    // ---- 7b. h650: time the PDMA publish of B (270 MiB) into global_hbm -----
+    // Same PDMA path, same clock, same one-credit-per-submit contract the
+    // carrier's own operand publish uses (h637 measured 25.6 GB/s into
+    // hbm_shared; global_hbm was unmeasured). The bytes are re-published by the
+    // normal operand transfer below, so the carrier stays byte-identical to the
+    // proven h649 recipe; only an extra identical B fill is added and timed.
+    double             h650_fill_gbs = 0.0;
+    unsigned long long h650_fill_us  = 0;
+    if (h650_ffn) {
+        const auto ft0 = std::chrono::steady_clock::now();
+        const bool fok = pdma_chunk((const uint8_t *) b16.data(), b_va, (uint32_t) b_bytes, "B-fill");
+        const auto ft1 = std::chrono::steady_clock::now();
+        h650_fill_us   = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
+                           ft1 - ft0).count();
+        h650_fill_gbs = h650_fill_us > 0
+                            ? ((double) b_bytes / ((double) h650_fill_us * 1e-6)) / 1e9
+                            : 0.0;
+        printf("[MCARR] h650 fill B %zu B into global_hbm: %llu us -> %.2f GB/s (PDMA payload/time)\n",
+               b_bytes, h650_fill_us, h650_fill_gbs);
+        fflush(stdout);
+        if (!fok) {
+            printf("[MCARR FAIL] h650 B fill did not land — no launch\n");
             return finish(1);
         }
     }
@@ -19023,6 +19109,11 @@ int rung_mme_scal_carrier() {
            100.0 * (double) covered / (double) c_elems, nan_out, exact, wrong);
     printf("[MCARR] NMSE %.6e max_abs %.6g max_ref %.6g | wall %llu us engine-only, %.1f GFLOP -> %.1f TFLOPS\n",
            nmse, max_abs, max_ref, wall, gflop, tflops);
+    if (h650_ffn) {
+        printf("[MCARR] h650 SUMMARY shape %ux%ux%u | fill B %.2f GB/s (%llu us) | GEMM wall %llu us | "
+               "exact %zu/%zu nmse %.3e | MME_CMD 0x%08x\n",
+               M, N, K, h650_fill_gbs, h650_fill_us, wall, exact, c_elems, nmse, after[1]);
+    }
 
     // h627.20: the two diagnostics that separate "the engine wrote nothing" from
     // "the copy is a no-op".
