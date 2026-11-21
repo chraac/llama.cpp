@@ -18601,13 +18601,14 @@ int rung_mme_scal_carrier() {
                     .count();
     }
     printf("[MCARR] launch wait rc=%d (target %u) wall %llu us\n", lw, target + 1, wall);
-    // h627.19: the ring's producer index must NEVER go backwards. `off` still
+    // h627.20: the ring's producer index must NEVER go backwards. `off` still
     // points at the first byte of the launch programme (the ring-place branch
     // rewinds it so `off + np` names its end); everything after this point has to
     // start at that end, or the next submit's PI (292 in the adopt8/adopt9 runs)
     // lands behind the 304 the launch already published and the d2h silently
     // returns the host stage's stale copy of the input.
     off += np;
+    ++target;  // the launch's own completion credit
     uint32_t after[sizeof(ww) / sizeof(ww[0])] = {};
     for (size_t i = 0; i < sizeof(ww) / sizeof(ww[0]); ++i) {
         gaudi_cfg_read(fd, ww[i].base + ww[i].off, &after[i]);
@@ -18680,8 +18681,34 @@ int rung_mme_scal_carrier() {
         }
         return ok;
     };
+    // h627.21: the RX d2h above has an unproven engine-group encoding -- it is the
+    // ONLY place in the tree that submits SCHED_GROUP_PDMA_RX, both of adopt8's
+    // and adopt9's copies timed out or returned the stage's stale contents, and
+    // the fixture that retires reads C with HL_DEBUG_OP_READBLOCK instead
+    // (h495_sob_probe.c, the C verdict). Default is therefore the probe's own
+    // read; GAUDI_MCARR_READBACK=pdma keeps the stream copy for the experiment
+    // that will fix it.
+    const char * rb_mode = getenv("GAUDI_MCARR_READBACK");
+    const bool   rb_pdma = rb_mode != nullptr && strcmp(rb_mode, "pdma") == 0;
+    auto readback = [&](uint64_t va, uint8_t * dst, size_t bytes, const char * tag) -> bool {
+        if (rb_pdma) {
+            return d2h(va, dst, bytes, tag);
+        }
+        size_t o = 0;
+        while (o < bytes) {
+            const uint32_t n = (uint32_t) std::min<size_t>(0x4000u, bytes - o);
+            if (!gaudi_cfg_read_block(fd, va + o, dst + o, n)) {
+                printf("[MCARR FAIL] %s HL_DEBUG_OP_READBLOCK at +0x%zx (no verdict on C)\n", tag, o);
+                return false;
+            }
+            o += n;
+        }
+        printf("[MCARR] readback %-7s %zu B by HL_DEBUG_OP_READBLOCK (the probe's own path)\n", tag,
+               bytes);
+        return true;
+    };
     {
-        if (!d2h(c_va, (uint8_t *) got.data(), c_bytes, "C-out")) {
+        if (!readback(c_va, (uint8_t *) got.data(), c_bytes, "C-out")) {
             return finish(1);
         }
     }
@@ -18729,7 +18756,7 @@ int rung_mme_scal_carrier() {
         }
         printf("[MCARR] C == C-in for %zu/%zu elements (%.2f%%)\n", c_in_hits, c_elems,
                100.0 * (double) c_in_hits / (double) c_elems);
-        bool a_ok = d2h(a_va, a_back.data(), a_bytes, "A-ctrl");
+        bool a_ok = readback(a_va, a_back.data(), a_bytes, "A-ctrl");
         size_t a_hits = 0;
         if (a_ok) {
             for (size_t i = 0; i < a_bytes; ++i) {
