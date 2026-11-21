@@ -18696,7 +18696,12 @@ int rung_mme_scal_carrier() {
         }
         size_t o = 0;
         while (o < bytes) {
-            const uint32_t n = (uint32_t) std::min<size_t>(0x4000u, bytes - o);
+            // 4 KiB, not the ioctl's 16 KiB cap: the KMD translates the block's
+            // FIRST dword and then reads size/4 consecutive dwords from
+            // phys+i*4 (common/device.c), so a block is only sound while it stays
+            // inside one physically contiguous run. The probe reads C in 4096-B
+            // steps (h495_sob_probe.c); at 16 KiB this read dies at +0x1c000.
+            const uint32_t n = (uint32_t) std::min<size_t>(0x1000u, bytes - o);
             if (!gaudi_cfg_read_block(fd, va + o, dst + o, n)) {
                 printf("[MCARR FAIL] %s HL_DEBUG_OP_READBLOCK at +0x%zx (no verdict on C)\n", tag, o);
                 return false;
