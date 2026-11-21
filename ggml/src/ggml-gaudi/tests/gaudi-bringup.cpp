@@ -18187,7 +18187,8 @@ int rung_mme_scal_carrier() {
     h295_scal_cg_info     cgi_rx{};
     h295_scal_stream_info si_rx{};
     scal_buffer_info      ccb_rx_bi{};
-    bool                  rx_ok = alloc_buf(hp, CCB_BYTES, &ccb_rx) == 0 && ccb_rx != nullptr;
+    bool                  rx_ok = env_u32("GAUDI_MCARR_NORX", 0) == 0 &&
+                                 alloc_buf(hp, CCB_BYTES, &ccb_rx) == 0 && ccb_rx != nullptr;
     if (rx_ok) {
         rx_ok = buf_info(ccb_rx, &ccb_rx_bi) == 0 && ccb_rx_bi.host_address != nullptr;
     }
