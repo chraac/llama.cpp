@@ -19081,6 +19081,7 @@ int rung_mme_scal_hlthunk_probe() {
 
     std::unique_ptr<launcher> l;
     void *                    sh = nullptr;
+    uint64_t                  probe_handle = 0, probe_va = 0;
     auto finish = [&](int rc) {
         // h627.25: the fixture that leaves the card clean sleeps one second
         // before its teardown; make that window one variable here too.
@@ -19089,6 +19090,11 @@ int rung_mme_scal_hlthunk_probe() {
             printf("[H628] settle %u ms before teardown\n", settle_ms);
             fflush(stdout);
             usleep((useconds_t) settle_ms * 1000u);
+        }
+        if (probe_handle != 0) {  // GAUDI_H628_ALLOC=buffer owns its allocation
+            hlthunk_memory_unmap(fd, probe_va);
+            hlthunk_device_memory_free(fd, probe_handle);
+            probe_handle = 0;
         }
         l.reset();  // frees the launcher-owned buffer while the fd is still open
         if (sh != nullptr) {
@@ -19103,36 +19109,92 @@ int rung_mme_scal_hlthunk_probe() {
         return rc;
     };
 
-    // ---- 2. scal up on the launcher's fd ------------------------------------
+    // ---- 2. the operand-class buffer + the scal runtime, in either order -----
+    // Two knobs make the isolation matrix one build:
+    //   GAUDI_H628_ALLOC=scratch (default) | buffer
+    //     scratch: `launcher::scratch` -> `scratch_keyed` -> hlthunk alloc+map
+    //              (gaudi-launch-hlthunk.cpp:1853-1862). Needs the launcher.
+    //     buffer:  the call site the backend's GEMM-operand tensors use,
+    //              ggml_backend_gaudi_buffer_type_impl::alloc_buffer
+    //              (ggml-gaudi.cpp:439-456): the SAME hlthunk alloc+map pair
+    //              with the size GGML_PAD'd to 256. That impl opens its own
+    //              device fd (one hlthunk_open per device per process), so it
+    //              cannot share this rung's fd; this reproduces its exact call
+    //              on the same fd. It does NOT need the launcher.
+    //   GAUDI_H628_ORDER=allocfirst (default) | scalinitfirst
+    //     allocfirst: allocate BEFORE scal_init -- the backend's real order
+    //                 (operands at model load, scal on the first dispatch).
+    //     scalinitfirst: scal_init first, then allocate (the plan's wording).
+    const size_t want_bytes = (size_t) std::min<uint32_t>(
+        std::max<uint32_t>(env_u32("GAUDI_H628_BYTES", DEFAULT_BYTES), 4096u), (uint32_t) STAGE_CAP);
+    const size_t buf_bytes  = (want_bytes + 4095u) & ~(size_t) 4095u;
+    const char * alloc_mode = getenv("GAUDI_H628_ALLOC");
+    const bool   use_buft   = alloc_mode != nullptr && strcmp(alloc_mode, "buffer") == 0;
+    const char * order_s    = getenv("GAUDI_H628_ORDER");
+    const bool   scal_first = order_s != nullptr && strcmp(order_s, "scalinitfirst") == 0;
+    constexpr size_t BUFT_ALIGN = 256;  // GGML_GAUDI_BUFFER_ALIGNMENT (ggml-gaudi.cpp:106)
+
+    auto alloc_probe = [&]() -> bool {
+        if (use_buft) {
+            const size_t padded = GGML_PAD(buf_bytes, BUFT_ALIGN);
+            probe_handle = hlthunk_device_memory_alloc(fd, padded, /*page_size*/ 0, /*contiguous*/ true,
+                                                       /*shared*/ false);
+            probe_va     = probe_handle != 0 ? hlthunk_device_memory_map(fd, probe_handle, 0) : 0;
+            printf("[H628] probe buffer %zu B (GGML_PAD->%zu) via alloc_buffer shape "
+                   "(hlthunk alloc+map) VA 0x%llx\n", buf_bytes, padded, (unsigned long long) probe_va);
+        } else {
+            l.reset(create_hlthunk_launcher(fd));
+            if (!l || l->device_fd() != fd) {
+                printf("[H628 FAIL] hlthunk launcher on fd=%d — no submit made\n", fd);
+                return false;
+            }
+            probe_va = l->scratch(buf_bytes);
+            printf("[H628] probe buffer %zu B via launcher::scratch (hlthunk alloc+map) VA 0x%llx\n",
+                   buf_bytes, (unsigned long long) probe_va);
+        }
+        if (probe_va == 0) {
+            printf("[H628 FAIL] %s returned VA 0 for %zu B\n",
+                   use_buft ? "alloc_buffer shape" : "launcher::scratch", buf_bytes);
+            return false;
+        }
+        return true;
+    };
+
+    // ---- 3. scal up on the fd, and the operand buffer in the chosen order ---
+    if (!scal_first) {
+        if (!alloc_probe()) {
+            printf("[H628 FAIL] pre-scal alloc — no submit made\n");
+            return finish(1);
+        }
+    }
     const int init_rc = scal_init(fd, ":/default.json", &sh, nullptr);
-    printf("[H628] scal_init rc=%d on fd=%d\n", init_rc, fd);
+    printf("[H628] scal_init rc=%d on fd=%d order=%s alloc=%s\n", init_rc, fd,
+           scal_first ? "scalinitfirst" : "allocfirst", use_buft ? "buffer" : "scratch");
     if (init_rc != 0) {
         printf("[H628 FAIL] scal_init refused — no submit made\n");
         return finish(1);
     }
+    if (scal_first) {
+        if (!alloc_probe()) {
+            printf("[H628 FAIL] post-scal alloc — no submit made\n");
+            return finish(1);
+        }
+    }
     // NB: no ARC0 DCCM block read anywhere in this run — it is what reset the
     // card in every h627 arm that made it (§11.139).
-
-    // ---- 3. the buffer through the LAUNCHER'S OWN allocator -----------------
-    // `launcher::scratch` -> `scratch_keyed` -> hlthunk_device_memory_alloc +
-    // hlthunk_device_memory_map (gaudi-launch-hlthunk.cpp:1853-1862): the same
-    // pair the backend's ggml buffer uses (ggml-gaudi.cpp:449-456). This is the
-    // class of allocation the port must be able to publish into.
-    const size_t want_bytes = (size_t) std::min<uint32_t>(
-        std::max<uint32_t>(env_u32("GAUDI_H628_BYTES", DEFAULT_BYTES), 4096u), (uint32_t) STAGE_CAP);
-    const size_t buf_bytes  = (want_bytes + 4095u) & ~(size_t) 4095u;
-    l.reset(create_hlthunk_launcher(fd));
-    if (!l || l->device_fd() != fd) {
-        printf("[H628 FAIL] hlthunk launcher on fd=%d — no submit made\n", fd);
-        return finish(1);
+    // 3b. DIAGNOSTIC: a plain hlthunk alloc AFTER scal_init, so the mechanism is
+    // named rather than inferred. The first build (scal then scratch) got VA 0
+    // here; the reordered build (launcher+scratch, then scal) got scal_init -5.
+    {
+        uint64_t dh = hlthunk_device_memory_alloc(fd, 1u << 20, 0, /*contiguous*/ true, /*shared*/ false);
+        uint64_t dv = dh != 0 ? hlthunk_device_memory_map(fd, dh, 0) : 0;
+        printf("[H628] after-scal_init raw hlthunk alloc (1 MiB): %s (VA 0x%llx)\n",
+               dv != 0 ? "OK" : "FAILED", (unsigned long long) dv);
+        if (dv != 0) {
+            hlthunk_memory_unmap(fd, dv);
+            hlthunk_device_memory_free(fd, dh);
+        }
     }
-    const uint64_t probe_va = l->scratch(buf_bytes);
-    if (probe_va == 0) {
-        printf("[H628 FAIL] launcher allocator returned VA 0 for %zu B — no submit made\n", buf_bytes);
-        return finish(1);
-    }
-    printf("[H628] probe buffer %zu B via launcher::scratch (hlthunk alloc+map) VA 0x%llx\n", buf_bytes,
-           (unsigned long long) probe_va);
 
     // ---- 4. host buffers + the two streams from scal's pools ----------------
     struct scal_buffer_info {
