@@ -18191,8 +18191,19 @@ int rung_mme_scal_carrier() {
     if (rx_ok) {
         rx_ok = buf_info(ccb_rx, &ccb_rx_bi) == 0 && ccb_rx_bi.host_address != nullptr;
     }
+    // the config declares the stream by prefix (`"name_prefix": "pdma_rx"`) and
+    // scal instantiates one per index, so the handle names are `pdma_rx0` ... --
+    // scal_basic_flow.cpp asks for "pdma_tx0" the same way.
+    const char * rx_name = nullptr;
     if (rx_ok) {
-        rx_ok = get_stream(sh, "pdma_rx", &st_rx) == 0 && st_rx != nullptr;
+        static const char * const cand[] = { "pdma_rx0", "pdma_rx" };
+        for (const char * nm : cand) {
+            if (get_stream(sh, nm, &st_rx) == 0 && st_rx != nullptr) {
+                rx_name = nm;
+                break;
+            }
+        }
+        rx_ok = rx_name != nullptr;
     }
     if (rx_ok) {
         rx_ok = stream_setbuf(st_rx, ccb_rx) == 0;
@@ -18209,9 +18220,9 @@ int rung_mme_scal_carrier() {
     if (rx_ok) {
         memset(ccb_rx_bi.host_address, 0, CCB_BYTES);
     }
-    printf("[MCARR] d2h stream pdma_rx: %s (cg idx %u, sub_align %u) | ccb_rx core 0x%08x\n",
-           rx_ok ? "READY" : "unavailable", cgi_rx.index_in_scheduler, si_rx.submission_alignment,
-           ccb_rx_bi.core_address);
+    printf("[MCARR] d2h stream '%s': %s (cg idx %u, sub_align %u) | ccb_rx core 0x%08x\n",
+           rx_name != nullptr ? rx_name : "-", rx_ok ? "READY" : "unavailable",
+           cgi_rx.index_in_scheduler, si_rx.submission_alignment, ccb_rx_bi.core_address);
 
     // ---- 6. the seam's plan + bound operands + both 768-B CBs --------------
     const uint32_t sob32 =
