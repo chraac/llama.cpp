@@ -18601,6 +18601,13 @@ int rung_mme_scal_carrier() {
                     .count();
     }
     printf("[MCARR] launch wait rc=%d (target %u) wall %llu us\n", lw, target + 1, wall);
+    // h627.19: the ring's producer index must NEVER go backwards. `off` still
+    // points at the first byte of the launch programme (the ring-place branch
+    // rewinds it so `off + np` names its end); everything after this point has to
+    // start at that end, or the next submit's PI (292 in the adopt8/adopt9 runs)
+    // lands behind the 304 the launch already published and the d2h silently
+    // returns the host stage's stale copy of the input.
+    off += np;
     uint32_t after[sizeof(ww) / sizeof(ww[0])] = {};
     for (size_t i = 0; i < sizeof(ww) / sizeof(ww[0]); ++i) {
         gaudi_cfg_read(fd, ww[i].base + ww[i].off, &after[i]);
