@@ -18624,12 +18624,17 @@ int rung_mme_scal_carrier() {
     // MEMCOPY_DRAM_TO_HOST. So C comes back on the same compute0 stream, PDMA_RX
     // (engine group 6), into the host_shared stage, and is compared there.
     std::vector<uint16_t> got(c_elems, 0);
-    {
+    // h627.20: one d2h helper, used for C and for the control below. The control
+    // matters: A is published from `a16` and no engine writes it, so a d2h of A
+    // MUST return `a16` byte for byte. If it does not, a verdict on C is
+    // measuring the copy, not the engine.
+    std::vector<uint8_t> a_back(a_bytes, 0);
+    auto d2h = [&](uint64_t src_va, uint8_t * dst, size_t bytes, const char * tag) -> bool {
         unsigned c = 0;
         bool     ok = true;
-        while (ok && c < c_bytes) {
-            const unsigned n = (c_bytes - c < (size_t) STAGE_BYTES) ? (uint32_t) (c_bytes - c)
-                                                                    : (uint32_t) STAGE_BYTES;
+        while (ok && c < bytes) {
+            const unsigned n = (bytes - c < (size_t) STAGE_BYTES) ? (uint32_t) (bytes - c)
+                                                                 : (uint32_t) STAGE_BYTES;
             auto place = [&]() {
                 if ((off % align) + psz <= align) {
                     return;
@@ -18647,8 +18652,8 @@ int rung_mme_scal_carrier() {
             memset(t, 0, psz);
             t->d0            = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_RX << 5);
             t->d1            = 1u << 18;
-            t->src_addr      = c_va + c;                    // HBM (device VA)
-            t->dst_addr      = stage_bi.device_address;     // host_shared window
+            t->src_addr      = src_va + c;                   // HBM (device VA)
+            t->dst_addr      = stage_bi.device_address;      // host_shared window
             t->transfer_size = n;
             off += psz;
             place();
@@ -18663,15 +18668,20 @@ int rung_mme_scal_carrier() {
             target++;
             const int w = (rc == 0) ? cg_wait(cg, target, 5000000) : -99;
             ok          = (rc == 0 && w == 0);
-            printf("[MCARR] pdma C-out  dst=0x%llx+0x%05x len=%u submit=%d wait=%d pi=%u\n",
-                   (unsigned long long) c_va, c, n, rc, w, off);
+            printf("[MCARR] pdma %-7s dst=0x%llx+0x%05x len=%u submit=%d wait=%d pi=%u\n", tag,
+                   (unsigned long long) src_va, c, n, rc, w, off);
             if (ok) {
-                memcpy((uint8_t *) got.data() + c, S, n);
+                memcpy(dst + c, S, n);
             }
             c += n;
         }
         if (!ok) {
-            printf("[MCARR FAIL] C read-back by PDMA\n");
+            printf("[MCARR FAIL] %s read-back by PDMA\n", tag);
+        }
+        return ok;
+    };
+    {
+        if (!d2h(c_va, (uint8_t *) got.data(), c_bytes, "C-out")) {
             return finish(1);
         }
     }
@@ -18705,6 +18715,31 @@ int rung_mme_scal_carrier() {
            100.0 * (double) covered / (double) c_elems, nan_out, exact, wrong);
     printf("[MCARR] NMSE %.6e max_abs %.6g max_ref %.6g | wall %llu us engine-only, %.1f GFLOP -> %.1f TFLOPS\n",
            nmse, max_abs, max_ref, wall, gflop, tflops);
+
+    // h627.20: the two diagnostics that separate "the engine wrote nothing" from
+    // "the copy is a no-op".
+    //   1. how much of C is still exactly the input we published (an untouched C
+    //      means the engine's stores did not land in this buffer);
+    //   2. a d2h of A, which no engine writes -- it must round-trip a16 exactly,
+    //      or the read path is what the C verdict is measuring.
+    {
+        size_t c_in_hits = 0;
+        for (size_t i = 0; i < c_elems; ++i) {
+            c_in_hits += (got[i] == c16[i]) ? 1u : 0u;
+        }
+        printf("[MCARR] C == C-in for %zu/%zu elements (%.2f%%)\n", c_in_hits, c_elems,
+               100.0 * (double) c_in_hits / (double) c_elems);
+        bool a_ok = d2h(a_va, a_back.data(), a_bytes, "A-ctrl");
+        size_t a_hits = 0;
+        if (a_ok) {
+            for (size_t i = 0; i < a_bytes; ++i) {
+                a_hits += (a_back[i] == ((const uint8_t *) a16.data())[i]) ? 1u : 0u;
+            }
+        }
+        printf("[MCARR] A round-trip: %zu/%zu B equal to what was published -> %s\n", a_hits, a_bytes,
+               a_ok && a_hits == a_bytes ? "the d2h path is sound"
+                                         : "THE READ PATH IS NOT SOUND (the C verdict is not the engine's)");
+    }
 
     const bool pass = lrc == 0 && lw == 0 && covered > 0 && (ss == 0.0 || nmse <= 1e-4);
     printf("[MCARR %s] coverage %zu/%zu wrong %zu nmse %.3e wall %llu us cg_wait %d\n",
