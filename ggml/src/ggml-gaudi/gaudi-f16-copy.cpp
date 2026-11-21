@@ -1,0 +1,231 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+
+// gaudi-f16-copy.cpp — build the MME `abt` B operand from a q4/f16 weight.
+//
+// The contract (the layout, the descriptor it must match, the transient) is in
+// the header. This file is deliberately small and stateless: it reads a weight
+// back, writes the [N][K] K-contiguous f16 image, and uploads it into the
+// device's repack arena. The caller owns the cache and the lifetime.
+//
+// It does NOT touch f16_repack_ensure and does NOT reproduce its 128-row
+// interleave — that permutation is the transpose of what the MME reads.
+
+#include "gaudi-f16-copy.h"
+
+#include "gaudi-hlthunk-session.h"
+#include "gaudi-repack.h"
+#include "ggml-impl.h"
+#include "ggml-common.h"  // block_q4_0, QK4_0 (ggml-impl.h does not pull it in)
+
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+namespace ggml::gaudi {
+
+namespace {
+
+// ggml keeps dim0 contiguous, so a 2D weight's byte image is exactly the
+// [N][K] K-contiguous plane. Anything that is not dense and 2D has no single
+// row stride and is rejected. Type-agnostic: for a block-quantized source the
+// row stride is ggml_row_size(), not K*2, so the check must not hard-code the
+// f16 stride (q4_0's is K/32*18).
+bool is_dense_2d_weight(const ggml_tensor * w) {
+    if (w == nullptr || w->ne[0] <= 0 || w->ne[1] <= 0 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        !ggml_is_contiguous(w)) {
+        return false;
+    }
+    if (w->ne[0] % ggml_blck_size(w->type) != 0) {
+        return false;
+    }
+    return ggml_nbytes(w) == ggml_row_size(w->type, w->ne[0]) * static_cast<size_t>(w->ne[1]);
+}
+
+// ggml's q4_0 block order (ggml-common.h block_q4_0): 16 bytes of nibble
+// pairs per 32 values; byte j carries element j (low nibble) and element j+16
+// (high nibble), each minus the 8 zero point, scaled by the block delta `d`.
+void dequant_row_q4_0(const uint8_t * src, uint16_t * dst, uint32_t k) {
+    const uint32_t nb = k / QK4_0;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const block_q4_0 * blk = reinterpret_cast<const block_q4_0 *>(src) + b;
+        const float        d   = GGML_FP16_TO_FP32(blk->d);
+        uint16_t *         out = dst + static_cast<size_t>(b) * QK4_0;
+        for (uint32_t j = 0; j < QK4_0 / 2; ++j) {
+            const int lo = (blk->qs[j] & 0x0F) - 8;
+            const int hi = (blk->qs[j] >> 4) - 8;
+            out[j]                = GGML_FP32_TO_FP16(d * static_cast<float>(lo));
+            out[j + QK4_0 / 2]    = GGML_FP32_TO_FP16(d * static_cast<float>(hi));
+        }
+    }
+}
+
+}  // namespace
+
+bool f16_plane_spec_of(const ggml_tensor * w, f16_plane_spec * out) {
+    if (out == nullptr || !is_dense_2d_weight(w)) {
+        return false;
+    }
+    switch (w->type) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_F32:
+        case GGML_TYPE_Q4_0:
+            break;
+        default:
+            return false;
+    }
+    f16_plane_spec s;
+    s.n                = static_cast<uint32_t>(w->ne[1]);
+    s.k                = static_cast<uint32_t>(w->ne[0]);
+    s.bytes            = f16_plane_bytes(s.n, s.k);
+    s.row_stride_bytes = f16_plane_row_stride_bytes(s.k);
+    *out               = s;
+    return true;
+}
+
+bool f16_plane_build_host(const ggml_tensor * w, const f16_plane_spec & spec, uint16_t * dst) {
+    if (dst == nullptr || !is_dense_2d_weight(w) || spec.n == 0 || spec.k == 0 ||
+        spec.n != static_cast<uint32_t>(w->ne[1]) || spec.k != static_cast<uint32_t>(w->ne[0])) {
+        return false;
+    }
+    const size_t count = static_cast<size_t>(spec.n) * spec.k;
+    const auto * src   = static_cast<const uint8_t *>(w->data);
+
+    switch (w->type) {
+        case GGML_TYPE_F16:
+            // the identity: the plane is the tensor's own contiguous image
+            std::memcpy(dst, src, count * sizeof(uint16_t));
+            return true;
+        case GGML_TYPE_F32: {
+            const float * f = reinterpret_cast<const float *>(src);
+            for (size_t i = 0; i < count; ++i) {
+                dst[i] = GGML_FP32_TO_FP16(f[i]);
+            }
+            return true;
+        }
+        case GGML_TYPE_Q4_0: {
+            if ((spec.k % QK4_0) != 0) {
+                return false;  // q4_0 rows are whole 32-value blocks
+            }
+            const size_t row_bytes = static_cast<size_t>(spec.k) / QK4_0 * sizeof(block_q4_0);
+            for (uint32_t n = 0; n < spec.n; ++n) {
+                // row n -> dst[n*K .. n*K + K): K contiguous, K-major rows
+                dequant_row_q4_0(src + static_cast<size_t>(n) * row_bytes,
+                                 dst + f16_plane_element_index(n, 0, spec.k), spec.k);
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w) {
+    f16_plane_spec spec;
+    if (fd < 0 || !f16_plane_spec_of(w, &spec)) {
+        return 0;
+    }
+
+    // Build on the host first so the only step after the allocation is the
+    // upload (an arena sub-allocation is not individually releasable).
+    std::vector<uint16_t> plane(spec.bytes / sizeof(uint16_t));
+    if (!f16_plane_build_host(w, spec, plane.data())) {
+        GGML_LOG_ERROR("ggml-gaudi: f16 plane: build failed for %s (%.2f MiB)\n",
+                       w->name, spec.bytes / 1024.0 / 1024.0);
+        return 0;
+    }
+
+    repack_alloc a;
+    {
+        std::lock_guard<std::mutex> lock(ar.mu);
+        a = repack_alloc_device(ar, fd, spec.bytes);
+    }
+    if (a.va == 0) {
+        GGML_LOG_WARN("ggml-gaudi: f16 plane: %.2f MiB allocation failed\n",
+                      spec.bytes / 1024.0 / 1024.0);
+        return 0;
+    }
+    if (!gaudi_session_copy_h2d(fd, a.va, plane.data(), spec.bytes)) {
+        GGML_LOG_WARN("ggml-gaudi: f16 plane: upload failed\n");
+        return 0;
+    }
+    GGML_LOG_INFO("ggml-gaudi: f16 plane %u x %u (%.2f MiB, [N][K] K-contiguous) built for %s\n",
+                  spec.k, spec.n, spec.bytes / 1024.0 / 1024.0, w->name);
+    return a.va;
+}
+
+bool f16_plane_layout_gate() {
+    // A [N=2][K=3] f16 source with values v(n,k) = 10*n + k + 1, so every
+    // element is distinct and the identity vs the interleave are different
+    // permutations.
+    constexpr uint32_t n = 2;
+    constexpr uint32_t k = 3;
+    uint16_t src[n * k];
+    for (uint32_t r = 0; r < n; ++r) {
+        for (uint32_t c = 0; c < k; ++c) {
+            src[f16_plane_element_index(r, c, k)] = static_cast<uint16_t>(10 * r + c + 1);
+        }
+    }
+    // Build through the real code path by wrapping `src` in a tensor view.
+    ggml_tensor w{};
+    w.type  = GGML_TYPE_F16;
+    w.ne[0] = k;
+    w.ne[1] = n;
+    w.ne[2] = 1;
+    w.ne[3] = 1;
+    w.nb[0] = sizeof(uint16_t);
+    w.nb[1] = k * sizeof(uint16_t);
+    w.data  = src;
+
+    f16_plane_spec spec;
+    if (!f16_plane_spec_of(&w, &spec)) {
+        return false;
+    }
+    uint16_t dst[n * k];
+    if (!f16_plane_build_host(&w, spec, dst)) {
+        return false;
+    }
+
+    // (1) the plane must equal the source image element-for-element (identity)
+    bool identity = true;
+    for (uint32_t r = 0; r < n && identity; ++r) {
+        for (uint32_t c = 0; c < k; ++c) {
+            if (dst[f16_plane_element_index(r, c, k)] != src[f16_plane_element_index(r, c, k)]) {
+                identity = false;
+                break;
+            }
+        }
+    }
+    // (2) and it must differ from the N-fastest interleave f16_repack_ensure
+    //     would write (dst[c*n + r]) — the transpose the MME would misread.
+    bool differs_from_interleave = false;
+    for (uint32_t r = 0; r < n; ++r) {
+        for (uint32_t c = 0; c < k; ++c) {
+            if (dst[f16_plane_element_index(r, c, k)] != src[static_cast<size_t>(c) * n + r]) {
+                differs_from_interleave = true;
+            }
+        }
+    }
+    return identity && differs_from_interleave;
+}
+
+}  // namespace ggml::gaudi

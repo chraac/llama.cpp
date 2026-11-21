@@ -1,0 +1,137 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+
+// gaudi-f16-copy.h — the fp16 weight plane the MME's `abt` B operand reads
+// (h634, the pre-card half of the h627/h628 lane).
+//
+// THE LAYOUT (the whole point of this TU; prove it before any build):
+//
+//   A 2D MUL_MAT weight in ggml is `w->ne[0] = K` (the contraction dim, which
+//   ggml keeps dim0-contiguous), `w->ne[1] = N`. Element (n, k) therefore lives
+//   at byte offset
+//
+//       offset(n, k) = (n * K + k) * 2      (f16, row-major [N][K], K contiguous)
+//
+//   The plane this TU produces is EXACTLY that image: for an f16 source it is a
+//   straight copy (dst[i] == src[i], the identity permutation). No transpose,
+//   no lane interleave.
+//
+// WHY THAT IS THE MME'S ORDER, NOT A GUESS
+//   The h628 consumer is `mme_mul_mat_claim` (gaudi-ops.cpp:2375, called from
+//   the MUL_MAT dispatch at gaudi-ops.cpp:3235). It plans the pair through
+//   `plan_fp16_abt_pair` -> `generate_fp16_abt` -> `emit_desc(..., e_mme_abt,
+//   w_transposed=true)` -> `build_params`, which sets
+//
+//       w_dims = {K, N}          // gaudi-mme-desc.cpp build_params, `abt` sense
+//       mk_view(w_dims, 2)       // sizes {K,N}, strides {1,K}
+//
+//   mk_view walks `strides[i] = acc; acc *= dims[i]`, so the MME's B operand is
+//   element (k, n) at k*1 + n*K — the same `n*K + k` with the two indices
+//   swapped, i.e. the SAME physical order as ggml's contiguous tensor.
+//   `bind_seam_operands` then writes only the B *base* (gaudi-mme-desc.cpp:300,
+//   `ops.b` -> baseAddrB); the per-element strides come from mk_view and already
+//   match. So the plane must be the tensor's own contiguous f16 bytes.
+//
+// THE TRAP THIS TU EXISTS TO AVOID
+//   `f16_repack_ensure` (gaudi-repack.cpp:756) writes the N-fastest form
+//   (`dst[kk*n + row]`), a 128-row interleave for the TPC GEMM's 16-bit tensor
+//   load. That is the exact TRANSPOSE of the MME's `abt` B view: reusing it
+//   would hand the engine rows it does not expect — a silent wrong-row read,
+//   not a fault. This TU never calls it and never reproduces its permutation.
+//
+// TRANSIENT (the layer-by-layer constraint h603 established)
+//   The plane is built one tensor at a time, so the peak extra residency is the
+//   tensor being converted, not the model. Measured from the 27B GGUF header
+//   (host-side tensor-info parse, no device, no llama.cpp load):
+//
+//     largest single 2D matrix   17408 x 5120 = 89.13 M el -> 170.00 MiB f16
+//     one layer (all 2D weights) layer 0 = 383.26 M el -> 0.714 GiB
+//                                layer 64 = 424.67 M el -> 0.791 GiB  (peak)
+//
+//   h603's "in-place per-layer adds 0.75 GiB" is that per-layer figure rounded;
+//   the per-*tensor* build this TU implements lowers the bound to 170.00 MiB.
+//
+// REGISTRATION: this TU is NOT in any CMakeLists yet (h634 is a code gate; the
+// grant forbids touching the build). h628/h635 wire it in and add the load hook.
+
+#pragma once
+
+#include "gaudi-ops.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace ggml::gaudi {
+
+// The plane's shape, derived from a ggml tensor. `n` = w->ne[1] (output rows),
+// `k` = w->ne[0] (contraction / contiguous dim).
+struct f16_plane_spec {
+    uint32_t n = 0;
+    uint32_t k = 0;
+    size_t   bytes            = 0;  // n * k * 2
+    size_t   row_stride_bytes = 0;  // k * 2  (the N-axis stride; the K axis is contiguous)
+};
+
+// The layout claim as a pure function: element (n, k) of an [N][K] f16 plane is
+// at `this` *in f16 elements* from the plane base. Asserted by the self-check;
+// the consumer's descriptor (see the header comment) must agree, or the seam
+// reads transposed rows.
+constexpr size_t f16_plane_element_index(uint32_t n, uint32_t k, uint32_t k_stride) {
+    return static_cast<size_t>(n) * k_stride + k;
+}
+
+constexpr size_t f16_plane_bytes(uint32_t n, uint32_t k) {
+    return static_cast<size_t>(n) * k * sizeof(uint16_t);
+}
+
+constexpr size_t f16_plane_row_stride_bytes(uint32_t k) {
+    return static_cast<size_t>(k) * sizeof(uint16_t);
+}
+
+// Derive the spec from a weight. Returns false unless the tensor is a
+// contiguous 2D weight with ne[0] = K, ne[1] = N and a supported source type —
+// a plane of a non-contiguous or 3D+ tensor has no single row stride, so it is
+// rejected rather than silently flattened.
+bool f16_plane_spec_of(const struct ggml_tensor * w, f16_plane_spec * out);
+
+// Build the [N][K], K-contiguous f16 image on the host. `dst` must hold
+// `spec.bytes / 2` uint16_t; the element at f16_plane_element_index(n, k, K)
+// receives the source element (n, k). Sources: F16 (straight copy), F32
+// (widen/round), Q4_0 (dequant, the 27B's 13.65 GiB population). Any other type
+// returns false — extend deliberately, never by falling back to a repack.
+bool f16_plane_build_host(const struct ggml_tensor * w, const f16_plane_spec & spec, uint16_t * dst);
+
+// Materialise the plane in the device's repack arena and return its device VA
+// (0 on failure). This is stateless by design: it allocates a fresh plane every
+// call, so the CALLER owns the cache (the shipped pattern keeps per-tensor planes
+// on gaudi_tensor_extra; this TU may not add a slot to that struct at the gate).
+// Call once per tensor, on first use — not per token.
+uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const struct ggml_tensor * w);
+
+// The layout gate as executable code: builds a tiny [N=2][K=3] plane from an f16
+// source with distinct values, checks the identity destination, and checks that
+// the N-fastest interleave (what f16_repack_ensure would write) differs from it.
+// Returns true iff the produced order is the identity and is not the interleave.
+// Card-free, allocation-free; safe to call from a stub/mock test.
+bool f16_plane_layout_gate();
+
+}  // namespace ggml::gaudi
