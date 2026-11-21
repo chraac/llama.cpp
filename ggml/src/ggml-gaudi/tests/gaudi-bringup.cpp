@@ -19528,6 +19528,387 @@ int rung_mme_scal_hlthunk_probe() {
 }
 
 
+// ── h656 ARM 0 — does the machine survive scal_init? ────────────────────────
+//
+// h655 (the allocator gate) found the campaign missing this rung. `scal_init`
+// reserves the whole DRAM as scal's FullPool (scal_init_gaudi2.cpp:318-333) and
+// rebinds every engine's completion SOB (resetQMANs/configureEngines). Two
+// shipped *services* on the operand path had never been exercised after it:
+//
+//   (a) hlthunk_host_memory_map — the -nkvo host KV cache the TPCs write and
+//       read (gaudi-host-map.cpp; P1a is default-on, ggml-gaudi.cpp:1104). A
+//       mapping, not a DRAM allocation; scal's host_shared is 128 MB, too small
+//       to replace it, so if this is dead under scal_init the move forces a
+//       placement change (host bufts off).
+//   (b) the completion DB — a mapped-CB CQ + an SM monitor/SOB, i.e. the wait
+//       path the sched/MME carrier uses (gaudi-completion.cpp:136-211).
+//   (c) the legacy direct-CS transport through hlthunk_session::submit_at —
+//       the shipped TPC launch form, never exercised under scal_init (every
+//       h6xx MME launch rides the scal CCB ring instead).
+//
+// NOTHING is allocated in DRAM in any arm: after scal_init there is none, and
+// before it scal refuses (rc -5; h628/h648). (a) uses host pages, (b) the
+// driver's mapped-CB pool, (c) the fixed SRAM window an ELF/operands/CB can be
+// staged into (rung_tpc_launch's default layout, no device_memory_alloc). That
+// is the only allocator-free form of a TPC launch, and it is what makes this
+// control runnable without the move it gates.
+//
+// PASS = (a) bytes match, (b) the CQ counter reaches 1, (c) the TPC op retires
+// and its result is correct. Any failure ⇒ the finding is service/transport,
+// NOT the allocator (h656 record). The arms are measured independently; (a) is
+// itself split by the shipped copy path's coupling — every lin_dma_copy stages
+// through a host-mapped bounce buffer, so the transport gets its own control:
+//
+//   a0  pool VA -> pool VA, legacy CS, no userptr page     = the transport
+//   a1..a4 host<->pool and device<->host-page copies       = the -nkvo paths
+//
+// a0 dead ⇒ the legacy direct-CS transport died with scal_init, and (c) — the
+// same transport — is skipped (not submitted) and reported as h658's lane.
+// GAUDI_H656_ARM=a|b|c reruns one arm for attribution.
+//
+//   GAUDI_H656_ARM        all (default) | a | b | c
+//   GAUDI_H656_CFG        scal config ("/default.json" default)
+//   GAUDI_H656_QID        TPC queue for (b)/(c) (default 20 = dcore0/TPC0)
+//   GAUDI_H656_N          add_f32 elements for (c) (default 4096; SRAM-bounded)
+//   GAUDI_H656_TPC_TEXT   kernel ELF for (c) (default build-tree add_f32)
+//   GAUDI_H656_SLEEP      ms after the (c) CS before readback (default 100)
+//   GAUDI_H656_SETTLE_MS  ms before teardown (default 1000, h627.25)
+int rung_h656_scal_arm0() {
+    using namespace ggml::gaudi;
+
+    if (on_stub()) {
+        printf("[H656] card-only rung: the stub has no scal runtime and no DMA\n");
+        return 1;
+    }
+
+    const std::string arm = [&] {
+        const char * v = getenv("GAUDI_H656_ARM");
+        return std::string(v != nullptr && v[0] != '\0' ? v : "all");
+    }();
+    const char * cfg  = getenv("GAUDI_H656_CFG");
+    if (cfg == nullptr || cfg[0] == '\0') {
+        cfg = ":/default.json";
+    }
+    const uint32_t qid   = g_qid_override ? g_qid_override : env_u32("GAUDI_H656_QID", 20u);
+    const uint32_t sleep_ms = env_u32("GAUDI_H656_SLEEP", 100u);
+    const uint32_t settle_ms = env_u32("GAUDI_H656_SETTLE_MS", 1000u);
+
+    // (c) needs a kernel ELF; resolve it the way rung_tpc_launch does, before
+    // any device work, so a missing file costs no run
+    std::vector<uint8_t> elf;
+    tpc_elf              tpc{};
+    const bool want_c = arm == "all" || arm == "c";
+    if (want_c) {
+        char def_path[512];
+        snprintf(def_path, sizeof(def_path), "%s/add_f32_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
+        const char * path = getenv("GAUDI_H656_TPC_TEXT");
+        if (path == nullptr || path[0] == '\0') {
+            path = access(def_path, R_OK) == 0 ? def_path : "kernels/add_f32_gaudi2.o";
+        }
+        FILE * f = fopen(path, "rb");
+        if (f == nullptr) {
+            printf("[H656 FAIL] cannot open TPC ELF %s\n", path);
+            return 1;
+        }
+        {
+            uint8_t chunk[4096];
+            size_t  n;
+            while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+                elf.insert(elf.end(), chunk, chunk + n);
+            }
+            fclose(f);
+        }
+        std::string err;
+        if (!load_tpc_elf(elf.data(), elf.size(), tpc, err)) {
+            printf("[H656 FAIL] %s: %s\n", path, err.c_str());
+            return 1;
+        }
+        printf("[H656] TPC kernel %s .text %u B from %s\n", tpc.kernel_name.c_str(), tpc.tpc_binary_size, path);
+    }
+
+    // ---- 0. the scal runtime (scal.h is not installed; ABI as h295/h628) ----
+    dlopen("libhl_logger.so", RTLD_NOW | RTLD_GLOBAL);
+    void * hscal = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
+    if (hscal == nullptr) {
+        printf("[H656 FAIL] libscal.so not loadable (%s) — no scal_init, no submit\n", dlerror());
+        return 1;
+    }
+    using scal_init_fn    = int (*)(int, const char *, void **, void *);
+    using scal_destroy_fn = int (*)(void *);
+    using scal_get_pool_fn = int (*)(void *, const char *, void **);
+    using scal_alloc_fn    = int (*)(void *, uint64_t, void **);
+    using scal_info_fn     = int (*)(void *, void *);
+    using scal_free_fn     = int (*)(void *);
+    auto scal_init    = (scal_init_fn) dlsym(hscal, "scal_init");
+    auto scal_destroy = (scal_destroy_fn) dlsym(hscal, "scal_destroy");
+    auto get_pool     = (scal_get_pool_fn) dlsym(hscal, "scal_get_pool_handle_by_name");
+    auto alloc_buf    = (scal_alloc_fn) dlsym(hscal, "scal_allocate_buffer");
+    auto buf_info     = (scal_info_fn) dlsym(hscal, "scal_buffer_get_info");
+    auto free_buf     = (scal_free_fn) dlsym(hscal, "scal_free_buffer");
+    if (scal_init == nullptr || scal_destroy == nullptr || get_pool == nullptr || alloc_buf == nullptr ||
+        buf_info == nullptr || free_buf == nullptr) {
+        printf("[H656 FAIL] libscal.so lacks init/destroy/pool symbols\n");
+        return 1;
+    }
+
+    // ---- 1. fd + SET_MODE (the proven order: open -> SET_MODE -> scal_init) --
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[H656 FAIL] no device\n");
+        return 1;
+    }
+    if (!gaudi_sched_arc_debug_mode_enter(fd)) {
+        printf("[H656 FAIL] debug mode (SET_MODE) — no scal_init\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    hlthunk_session & sess = gaudi_session_for_fd(fd);  // the fd the launcher owns
+    hlthunk_hw_ip_info hw{};
+    if (!sess.ok() || hlthunk_get_hw_ip_info(fd, &hw) != 0) {
+        printf("[H656 FAIL] session/hw_ip on fd=%d\n", fd);
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    void * sh = nullptr;
+    auto finish = [&](int rc) {
+        if (settle_ms != 0) {
+            printf("[H656] settle %u ms before teardown\n", settle_ms);
+            fflush(stdout);
+            usleep((useconds_t) settle_ms * 1000u);
+        }
+        if (sh != nullptr) {
+            scal_destroy(sh);
+            sh = nullptr;
+        }
+        hlthunk_close(fd);
+        return rc;
+    };
+
+    // ---- 2. scal_init on this fd, with nothing allocated -------------------
+    const int init_rc = scal_init(fd, cfg, &sh, nullptr);
+    printf("[H656] scal_init(fd=%d, \"%s\") rc=%d\n", fd, cfg, init_rc);
+    if (init_rc != 0) {
+        printf("[H656 FAIL] scal_init refused — arm 0 did not run\n");
+        return finish(1);
+    }
+
+    bool pa = false, pb = false, pc = false;
+    bool transport_ok = false;  // a0: the legacy direct-CS transport retires
+
+    // ---- (a) hlthunk_host_memory_map + a copy round-trip -------------------
+    // Decoupled by design: the shipped copy path (lin_dma_copy) always stages
+    // through a host-mapped bounce buffer, so a plain host<->device copy cannot
+    // tell "the map is dead" from "the legacy CS is dead". a0 is the only copy
+    // with NO userptr page (scal pool VA -> scal pool VA): the transport
+    // control. a1..a4 then exercise the -nkvo host paths.
+    struct h656_scal_buffer_info {  // scal_buffer_info_t (scal.h:176-182)
+        void *   pool;
+        uint32_t core_address;
+        void *   host_address;
+        uint64_t device_address;
+    };
+    if (arm == "all" || arm == "a") {
+        constexpr size_t N = 4096;
+
+        void * pool = nullptr, * pbuf = nullptr;
+        h656_scal_buffer_info pbi{};
+        const bool pool_ok = get_pool(sh, "global_hbm", &pool) == 0 && pool != nullptr &&
+                             alloc_buf(pool, 64 * 1024, &pbuf) == 0 && pbuf != nullptr &&
+                             buf_info(pbuf, &pbi) == 0 && pbi.device_address != 0;
+        const uint64_t pool_va = pbi.device_address;
+
+        // a0: pool -> pool on the legacy CS (lin_dma_copy's body, device VAs only)
+        bool a0 = false;
+        if (pool_ok) {
+            cb::builder b;
+            b.lin_dma(pool_va, pool_va + 4096, (uint32_t) N, cb::barrier::none);
+            hlthunk_session::cb_buffer ccb;
+            if (sess.alloc_cb(ccb, b.bytes().size())) {
+                memcpy(ccb.host, b.bytes().data(), b.bytes().size());
+                const uint64_t s  = sess.submit(ccb, (uint32_t) b.bytes().size(), sess.copy_qid());
+                uint32_t       st = 0;
+                a0 = s != 0 && sess.wait(s, hlthunk_session::default_timeout_us(), &st) &&
+                     st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
+                printf("[H656 %s] (a0) transport control: pool->pool LIN_DMA, legacy CS copy qid "
+                       "(seq %llu status %u%s)\n", a0 ? "PASS" : "FAIL", (unsigned long long) s, st,
+                       st == GAUDI_HL_WAIT_CS_STATUS_BUSY ? " BUSY: accepted, never retired" : "");
+                sess.free_cb(ccb);
+            }
+        } else {
+            printf("[H656 FAIL] (a0) no global_hbm pool buffer — transport control unavailable\n");
+        }
+        transport_ok = a0;
+
+        void * h2 = nullptr;  // a host page, the shipped -nkvo way
+        void * h3 = nullptr;  // its own range, the raw API
+        if (posix_memalign(&h2, 4096, N) != 0 || posix_memalign(&h3, 4096, N) != 0) {
+            printf("[H656 FAIL] (a) host alloc\n");
+            return finish(1);
+        }
+        std::vector<uint8_t> pat(N), out(N), h2_copy(N), out3(N);
+        for (size_t i = 0; i < N; i++) {
+            pat[i] = (uint8_t) ((i * 37u + 11u) & 0xFFu);
+        }
+        memset(h2, 0, N);
+        memcpy(h3, pat.data(), N);
+
+        const uint64_t va2    = gaudi_host_map(fd, h2, N, h2);
+        const uint64_t va3    = hlthunk_host_memory_map(fd, h3, 0, N);
+        const bool     map_ok = va2 != 0 && va3 != 0;
+
+        bool rt_ok = false;
+        if (a0 && map_ok) {
+            rt_ok = sess.copy_h2d(pool_va, pat.data(), N) &&  // a1 host bounce -> pool
+                    sess.copy_d2h(out.data(), pool_va, N) &&  // a2 pool -> host bounce
+                    sess.copy_h2d(va2, pat.data(), N) &&      // a3 device writes the host page
+                    sess.copy_d2h(out3.data(), va3, N);       // a4 device reads the host page
+            memcpy(h2_copy.data(), h2, N);
+            hlthunk_memory_unmap(fd, va3);
+        }
+        unsigned diff = 0;
+        if (rt_ok) {
+            for (size_t i = 0; i < N; i++) {
+                if (out[i] != pat[i] || h2_copy[i] != pat[i] || out3[i] != pat[i]) {
+                    diff++;
+                }
+            }
+        }
+        pa = a0 && map_ok && rt_ok && diff == 0;
+        printf("[H656 %s] (a) host map + copy round-trip: transport(a0)=%d map(gaudi_host_map 0x%llx, "
+               "hlthunk_host_memory_map 0x%llx)=%d copies=%d %zu B %u mismatch\n",
+               pa ? "PASS" : "FAIL", a0 ? 1 : 0, (unsigned long long) va2,
+               (unsigned long long) va3, map_ok ? 1 : 0, rt_ok ? 1 : 0, N, diff);
+        gaudi_host_unmap(h2);
+        if (pbuf != nullptr) {
+            free_buf(pbuf);
+        }
+        free(h2);
+        free(h3);
+    }
+    if (arm == "a") {
+        return finish(pa ? 0 : 1);
+    }
+
+    // ---- (b) mapped-CB CQ + one waited TPC op through the completion DB -----
+    if (arm == "all" || arm == "b") {
+        const uint32_t    dcore = hlthunk_session::completion_dcore(qid);
+        completion_db     db;
+        const bool        init_ok = db.ensure_init(fd, hw, qid, dcore);
+        const uint64_t    ctr     = init_ok ? db.cq_counter() : 0;
+        pb = init_ok && ctr >= 1;
+        printf("[H656 %s] (b) completion DB: mapped-CB CQ + TPC-qid init CB (qid %u dcore %u) "
+               "init=%s counter=%llu (sob %u mon %u cq %u)%s\n",
+               pb ? "PASS" : "FAIL", qid, dcore, init_ok ? "ok" : "failed",
+               (unsigned long long) ctr, db.sob_id(), db.mon_id(), db.cq_id(),
+               pb ? "" : " — mapped-CB/completion service dead under scal_init");
+    }
+    if (arm == "b") {
+        return finish(pb ? 0 : 1);
+    }
+
+    // ---- (c) one TPC launch through the shipped submit_at path, SRAM-resident -
+    // Pre-registered gate: only if (a0) proved the legacy CS retires. Submitting
+    // a TPC launch on a dead transport is a doomed submit, not a measurement.
+    if (arm == "c" || (arm == "all" && transport_ok)) {
+        uint32_t n = env_u32("GAUDI_H656_N", 4096u);
+        if (n == 0 || n > (1u << 22)) {
+            printf("[H656 FAIL] (c) bad GAUDI_H656_N %u\n", n);
+            return finish(1);
+        }
+        const uint32_t items = (n + 63u) / 64u;
+        const uint64_t sram  = hw.sram_base_address;
+        if (sram == 0 || hw.sram_size == 0) {
+            printf("[H656 FAIL] (c) hw_ip has no user SRAM window\n");
+            return finish(1);
+        }
+        // SRAM layout: kernel .text, a, b, out, then the CB (rung_tpc_launch)
+        const uint64_t slot   = ((uint64_t) n * sizeof(float) + 0xFFFFu) & ~(uint64_t) 0xFFFFu;
+        const uint64_t k_va   = sram;
+        const uint64_t a_va   = (k_va + tpc.tpc_binary_size + 0xFFFFu) & ~(uint64_t) 0xFFFFu;
+        const uint64_t b_va   = a_va + slot;
+        const uint64_t o_va   = b_va + slot;
+        const uint64_t cb_va  = o_va + slot;
+        if (cb_va + 0x10000u > sram + hw.sram_size) {
+            printf("[H656 FAIL] (c) N=%u does not fit SRAM (need 0x%llx, have 0x%x)\n", n,
+                   (unsigned long long) (cb_va + 0x10000u - sram), hw.sram_size);
+            return finish(1);
+        }
+        std::vector<float> a(n, 1.5f), b(n, 2.25f), outv(n, -1.0f);
+
+        tpc::desc d      = {};
+        d.tensors[0]     = tpc::make_tensor_1d(a_va, n, 4);
+        d.tensors[1]     = tpc::make_tensor_1d(b_va, n, 4);
+        d.tensors[2]     = tpc::make_tensor_1d(o_va, n, 4);
+        // NO sync object: scal_init rebinds every engine SOB, so a capture-era
+        // SOB address is somebody else's after init. The CS retire + the result
+        // readback are the signals here.
+        d.so.message     = 0;
+        d.so.addr        = 0;
+        d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
+        d.k.kernel_base_hi = (uint32_t) (k_va >> 32);
+        d.k.tid[0][0]      = 0;
+        d.k.tid[0][1]      = items;
+        d.k.kernel_config  = tpc::default_kernel_config(0);
+        d.k.kernel_id      = 0;
+
+        cb::builder p;
+        tpc::build_program(p, d, k_va, nullptr, /*pulses*/ 0, /*exec_eb*/ true);
+        p.align_to(64);
+        const uint32_t cb_size = (uint32_t) p.bytes().size();
+
+        const bool staged = sram_write(fd, sess, k_va, tpc.tpc_binary, tpc.tpc_binary_size, "kernel") &&
+                            sram_write(fd, sess, a_va, a.data(), a.size() * sizeof(float), "a") &&
+                            sram_write(fd, sess, b_va, b.data(), b.size() * sizeof(float), "b") &&
+                            sram_write(fd, sess, o_va, outv.data(), outv.size() * sizeof(float), "out") &&
+                            sram_write(fd, sess, cb_va, p.bytes().data(), cb_size, "cb");
+        uint64_t seq = 0;
+        uint32_t st  = 0;
+        bool     retired = false;
+        if (staged) {
+            seq     = sess.submit_at(cb_va, cb_size, qid);
+            retired = seq != 0 && sess.wait(seq, hlthunk_session::default_timeout_us(), &st);
+        }
+        uint32_t bad = 0;
+        std::vector<float> got(n, 0.0f);
+        if (retired) {
+            usleep((useconds_t) sleep_ms * 1000u);
+            if (sram_read(fd, sess, o_va, got.data(), got.size() * sizeof(float))) {
+                for (uint32_t i = 0; i < n; i++) {
+                    if (got[i] != 3.75f) {
+                        if (bad < 4) {
+                            printf("[H656] (c) out[%u]=%.6f want 3.75\n", i, (double) got[i]);
+                        }
+                        bad++;
+                    }
+                }
+            } else {
+                bad = n;  // readback failed counts as wrong
+            }
+        }
+        pc = staged && retired && bad == 0;
+        printf("[H656 %s] (c) submit_at TPC launch (qid %u, SRAM CB 0x%llx %u B): staged=%d seq=%llu "
+               "status=%u retired=%d %u/%u exact\n",
+               pc ? "PASS" : "FAIL", qid, (unsigned long long) cb_va, cb_size, staged ? 1 : 0,
+               (unsigned long long) seq, st, retired ? 1 : 0, n - bad, n);
+    }
+    if (arm == "c") {
+        return finish(pc ? 0 : 1);
+    }
+    if (arm == "all" && !transport_ok) {
+        printf("[H656 SKIP] (c) no TPC launch made: the legacy-CS control (a0) did not pass "
+               "— not submitted (h658's lane if a0 failed on the transport)\n");
+    }
+
+    const bool pass = pa && pb && pc;
+    printf("[H656 %s] arm 0: a=%d b=%d c=%d — %s\n", pass ? "PASS" : "FAIL", pa ? 1 : 0,
+           pb ? 1 : 0, pc ? 1 : 0,
+           pass ? "the machine survives scal_init (host map, mapped-CB completion, legacy submit_at)"
+                : "service/transport, not allocator; STOP the campaign");
+    return finish(pass ? 0 : 1);
+}
+
+
 // ── h637: the scal-owned operand arena's two gates ──────────────────────────
 //
 // h628 item 0 forced the arena's shape: the carrier's operands must be
@@ -21919,7 +22300,7 @@ int rung_dequant_perf() {
 }
 
 void usage() {
-    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_fence0       S26: monitor payload+config+arm (action = write 1 to fence0)\n                  + packet_fence, with a cross-queue SOB as the producer;\n                  GAUDI_S26_NOINC=1 drops the producer as the control;\n                  GAUDI_S26_QID_X/Y pick the waiting queue (the fence id, the\n                  QMAN and the SM all derive from it), GAUDI_S26_FENCE_DEC=0\n                  leaves the counter standing as the proof, and\n                  GAUDI_S26_PROD_DELAY_US holds the producer back (the gate\n                  tracks it). GAUDI_S26_LBWPROBE=1 is the no-fence control:\n                  monitor A's action writes GAUDI_S26_TARGET (fence | an SOB),\n                  monitor B observes, and a fence target is read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK\n  so_signal        S26 carrier publish: does the engine add 1 to its descriptor\n                  sync object when a launch retires? (control launch with\n                  desc.so.message = 0, then 0x80000001, SOB read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK). GAUDI_SOSIG_STORE=1 adds the\n                  kernel-store arm, which is measured not to reach the SM\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  gemv_bias_perf  h486: the bias-epilogue price, model-free. The shipped\n                  (gemv_q4_0_zp + add_f32) chain vs the fused gemv_q4_0_bias\n                  at (m=48, k=5120), 2 blocks per arm with the order reversed;\n                  bitwise exactness + a CPU reference; exit 2 = measured but\n                  under the 15 % separation gate. GAUDI_GEMV_K/N (5120/48),\n                  GAUDI_GEMV_RUNS (30), GAUDI_GEMV_WARMUP (5). Card-only\n  dequant_perf    h570: the q4_K (or GAUDI_DQ_FMT=q8) -> f16 pass rate model-free\n                  at GAUDI_DQ_N x GAUDI_DQ_K (17408x5120), output in the MME\n                  {N,K} operand layout; median us + GB/s over in+out; a double\n                  reference of the staged planes gates the number. Card-only\n  mme_chain       h572: the TPC->MME two-CS control. A TPC probe body (mme_chain,\n                  loaded by name) fills the MME's B tile with 2.0; the h289 GEMM\n                  (A=3.0) reads it. C = 1536 (B=2.0) vs -768 (B=-1 sentinel)\n                  tells which buffer the engine read. The one-submit chain is not\n                  expressible on gaudi_raw_dispatch (one engine group / static\n                  desc; no second-group field). GAUDI_CHAIN_ARM=control|stale.\n                  Card-only.\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  bmon_probe      h86/T20: HL_DEBUG_OP_BMON on a TPC EML bus monitor over the\n                  stream_load plane. GAUDI_BMON_WIN/_MASK are the window and\n                  mask (default: the plane's VA / ~0), GAUDI_BMON_REG the\n                  instance, GAUDI_BMON_BWWIN/_WINCAP/_ID/_CTRL the rest,\n                  GAUDI_BMON_RUNS the launches (default 100); GAUDI_BMON_CFG_BASE\n                  opts into a READBLOCK dump of the block's registers. Prints the\n                  wall-time byte rate; the ioctl has no counter readback on 1.24.x\n  spmu_probe      h86/T20: HL_DEBUG_OP_SPMU on the same stimulus — an idle\n                  sample then a running sample of up to 6 event counters plus\n                  the overflow flag and the 64-bit cycle count.\n                  GAUDI_SPMU_REG/_EV0.._EV2/_EVENTS_N/_PMTRC/_TRC_CTRL/_TRC_EN,\n                  GAUDI_SPMU_RUNS (default 100)\n  q4t_perrow      h328: the blk128 prefill probe (gemv_q4_0_lanes_tok_blk128probe)\n                  launched directly at GAUDI_PERROW_ROWS (default 512,1024),\n                  n_tok=4 k=256, one TPC; prints per-row row/first_bad_col/\n                  got/want, the body-vs-reference plane byte and scale row of\n                  the first bad row, and six C++ body models at that row.\n                  GAUDI_PERROW_DRY=1 runs the C++ models only (no card);\n                  GAUDI_PERROW_NTOK=n_tok (1..8, default 4) restages and\n                  launches the same rows at that column count, so the launch\n                  grid is (n_pad/512)*n_tok (n_tok=1 isolates row 128's rb=0\n                  item to one 512-row block with no sibling item);\n                  GAUDI_PERROW_KERNEL overrides the ELF name. Card-only\n  gemv_perrow       h390: the f32 GEMV block form's PER-ROW card diff. Stages\n                  the production descriptor (x {K,n_tok} | w {K,N} | out\n                  {N,n_tok} f32, grid ceil(N/R) x n_tok, one TPC part) for\n                  GAUDI_PERROW_KERNEL (default gemv_f32_r8; R from the _rN\n                  suffix, ggml_ prefix optional; r2/r4/r8/r16) and compares\n                  every output row against a double reference of the same\n                  operands: bad-row count, first bad row, max diff, the\n                  per-128-row block map. GAUDI_PERROW_K (5120),\n                  GAUDI_PERROW_N (17408), GAUDI_PERROW_NTOK (1);\n                  GAUDI_PERROW_DRY=1 is the CPU comparator self-check (no\n                  card, no ELF). Card-only. Exit 2 = a bad row.\n  m6_dccm          h233: READBLOCK the four dcore0 TPC QMAN DCCM windows\n                  (qid 20/24/28/32, bases 0x4000000..0x4030000) at\n                  +0x1480..+0x14c0, 17 dwords each; aborts on the first rc != 0\n                  (never read the alias 0x1000007FFCA01490 — it reset the card)\n                  h236 adds two controls: a positive control (one signal_gaudi2\n                  launch, SOB 0x1000007FFC7006D8 read 0x0 -> 0x1) and a full\n                  0x8000 scan of each block in 4 KB READBLOCK chunks (8\n                  ioctls/block) printing every non-zero dword + a per-block count.\n                  GAUDI_M6_CONTEXT=raw (default) is that read-only arm;\n                  GAUDI_M6_CONTEXT=launcher puts the same fd through the real\n                  launch path (gaudi_session_for_fd + create_hlthunk_launcher +\n                  one waited-for ggml_stream_load launch) before the same\n                  positive control and scan. Two sequential invocations — one\n                  fd/context per process. h241 adds GAUDI_M6_WINDOW=low|qman|both\n                  (qman scans +0xA000..+0x10000); h244 adds GAUDI_M6_BLOCK=tpc|mme\n                  (mme scans the dcore0 MME QMAN ARC31 window, which also carries\n                  MME_CTRL_LO at +0xB000).\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  poll_gate       h216/S12: host->TPC mailbox wake probe. One host page is hlthunk-mapped as the poll ELF's `flag` operand; the descriptor's sync object is a dcore SM SOB (the engine's retire signal, so_signal). The control arm launches with the flag pre-set (the launch floor); the wake arm stores 1 from the host and times the SOB. GAUDI_TPC_TEXT is the ELF path; GAUDI_POLL_ARM=both|control|wake, and _DELAY_US, _TIMEOUT_US, _RELEASE_US, _REPS, _OUT_DRAM, _SOB. Card-only.\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier);\n                  a multi-token recurrence is GAUDI_GDN_NT=<tokens>\n                  GAUDI_GDN_STEPS=1 (h206: STEPS>1 with NT==1 reuses the\n                  per-(head,token) gates and the reference diverges)\n  rms_strided_probe  h196: the strided RMS_NORM descriptor ({ne1, ne2} index\n                  space + element strides {1, nb1/4, nb2/4}) against its dense\n                  twin on the same logical data, over the sim's three views\n                  (delta q/k conv, attn Q, both-gapped alias). PASS = 3/3\n                  bitwise equal, 0 sentinel-derived cells, fp64 rel err <= 1e-6.\n                  Card-only (fails on the stub/mock; a CPU twin proves nothing)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference;\n                  GAUDI_MME_ARM=1 runs M8 arm 1: step 2's CB plus one fence-0\n                  increment immediate (PACKET_WAIT cycles=0 inc=1), no barrier\n                  and no PACKET_FENCE (retires / fence / output in one run);\n                  GAUDI_MME_ARM=2 runs M8 arm 2: the same CB as a scheduler\n                  ECB list through the scal CCB stream (qid 16 -> ARC31 ->\n                  SCHED_GROUP_MME_COMPUTE); prints the FW state and the\n                  28-byte ring program; inert without an in-process scal init.\n                  GAUDI_MME_CHAIN=1 runs that scal init on the same fd and\n                  process first (arm 2 forced), submits unchanged, and tears it\n                  down after the submit\n  raw_dispatch    h292 card-free mock gate: the h289 768-B GEMM CB carried by\n                  launcher::launch as the raw form on a MUL_MAT-shaped\n                  descriptor; the mock prints engine group / qid / target /\n                  static-desc size+offset / cb md5, plus the TPC control dump\n                  with the seam off and on (must be identical)\n  mme_mulmat      h597: the backend MME seam\'s first GEMM, model-free: the\n                  generator\'s `abt` pair, bound operands, two 768-B QMAN\n                  CBs, the two-chunk ssc=1 carrier, completion read on the\n                  descriptor\'s sync object. GAUDI_MMEMAT_ARM=map|num|eng0,\n                  GAUDI_MMEMAT_M/N/K (num/eng0 default 512x5120x5120);\n                  GGML_GAUDI_MME_ENG1=0 is the both-engines control. Card-only\n  raw_mme         h292 card arm: scal_init (libscal, loaded from\n                  /mnt/build_gaudi) on our own fd, then the same 768-B CB\n                  submitted through the backend's raw entry point to group 0\n                  (qid 16, target 5); reads the GEMM result back with\n                  HL_DEBUG_OP_READBLOCK and compares it element-wise. No libscal\n                  stream is on the dispatch path. Any pre-dispatch failure says\n                  \"no submit made\"\n  mme_scal_carrier  h627: the carrier port. The SAME generator `abt` pair and\n                  operands as mme_mulmat, carried the way the only MME program\n                  that ever retired is carried (§11.104.1 / h402_c_fp16_probe):\n                  scal_init on this fd, buffers from scal's own pools, PDMA\n                  staging with signal_to_cg on compute0, the 80-B E1 program\n                  (2-base recipe, alloc(0,1,5), V3 ssc=1/eng_offset=1,\n                  dispatch barrier, FENCE_INC, release-only barrier),\n                  scal_completion_group_wait. Prints the CB's four base dwords\n                  read back (§11.120's discriminator) before any launch and the\n                  MME_CTRL/CMD + QMAN witnesses after. GAUDI_MMEMAT_M/N/K\n                  (default 512x5120x5120). Needs a >200 MB scal pool for the\n                  default shape: SCAL_CFG_OVERRIDE_PATH=docker-gaudi/\n                  scal_patch_256.json. Card-only\n  mme_scal_hlthunk_probe  h628 item 0: the ONE assumption the MME port rests on.\n                  scal_init on the launcher's own fd, get compute0 + pdma_rx0,\n                  allocate ONE buffer through the launcher's own allocator\n                  (launcher::scratch -> hlthunk_device_memory_alloc + map, the\n                  same pair the backend's ggml buffer uses), PDMA-publish a\n                  known pattern into it on compute0, wait ONE completion credit,\n                  PDMA d2h it back over pdma_rx0, and compare byte-for-byte.\n                  NO MME, NO ECB list: it only asks whether a scal-owned stream\n                  can publish into an hlthunk allocation. GAUDI_H628_BYTES\n                  (default 1 MiB), GAUDI_H628_SETTLE_MS, GAUDI_H628_NODESTROY.\n                  Card-only\n  h637_scal_arena  h637: the scal-owned operand arena's two gates, model-free.\n                  GAUDI_H637_ARM=ceiling|fill|h651|h653|h654|edma. ceiling: the pool\n                  allocation ladder from hbm_shared and global_hbm (largest ok +\n                  failure rc). fill: PDMA h2d + d2d into a scal-pool buffer at\n                  4/64/1024 MiB-traffic. h651: the CLEAN PDMA d2d rate into a\n                  global_hbm buffer via its device VA -- one submit per cell, a\n                  device-resident source (no staged publish in the timed\n                  region) at 4 MiB/64 MiB/1 GiB-of-traffic, with the\n                  same-session hbm_shared 1 GiB control beside it and a 4 KiB\n                  byte-exact read-back (GAUDI_H651_TIMEOUT_US). edma:\n                  SCHED_GROUP_EDMA_COMPUTE d2d (its own process). h653: the EDMA engine-group fill through scal's scheduler -- a static ECB list of DMA descriptor register programs (one per engine) on EDMA_COMPUTE_GROUP, ALLOC_BARRIER_V2 + DISPATCH_BARRIER, one completion credit, 4 MiB/64 MiB/1 GiB-of-traffic, wr_comp witness + 4 KiB byte-verify (GAUDI_H653_ENGINES default 4, _REPS default 16, _TIMEOUT_US). h654: the same fill in the VENDOR'S FULL SHAPE -- the static register program PLUS the dynamic edma_wd_ctxt_t (SCHED_DMA + WD_FENCE_AND_EXE) and the proven E1 launch with recipe base 2 = dynamic (GAUDI_H654_ENGINES default 4, _REPS default 16, _CELL 0=all/1/2/3, _TIMEOUT_US). GB/s =\n                  payload/time. Needs SCAL_CFG_OVERRIDE_PATH=\n                  scal_patch_256.json. Card-only\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0), 12 (TPC dcore1), 41 (PDMA0),\n                    31/32 (the MME QMAN ARCs; 31 is the only real MME here)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_MME_ARM     0 = step 2 as built (default); 1 = M8 arm 1: append the\n                    QMAN fence-0 increment packet (PACKET_WAIT cycles=0 inc=1);\n                    2 = M8 arm 2: the same CB as a scal-CCB ECB list\n  GAUDI_MME_CHAIN   1 = run the scal init on this fd before the arm-2 submit\n                    (forces arm 2; an explicit GAUDI_MME_ARM other than 2 is\n                    rejected), print the FW state before/after init and after\n                    the submit, and run the init teardown after the submit;\n                    default off (the rung is then byte-identical to before)\n  GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS  mme_hello_mul per-step SOB poll\n                    budget (default 200 / 1000)\n  GAUDI_MME_DT      8 = fp16 (default), 9 = bf16 (mme_hello_mul operands)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
+    printf("gaudi-bringup - H3/H4 card bring-up ladder (one rung per invocation)\nusage: gaudi-bringup <rung> [--timeout-us N] [--qid N] [--submit sched|legacy|stream]\n                    [--dump] [--fw-dir <engines_fw>] [--stub <path>]\n\nrungs:\n  smoke | load_and_exe | tcl_readback | add_launch | sob_chain | full\n                  H3 ladder (rungs 1-5); 'full' runs all of them\n  sob_fence0       S26: monitor payload+config+arm (action = write 1 to fence0)\n                  + packet_fence, with a cross-queue SOB as the producer;\n                  GAUDI_S26_NOINC=1 drops the producer as the control;\n                  GAUDI_S26_QID_X/Y pick the waiting queue (the fence id, the\n                  QMAN and the SM all derive from it), GAUDI_S26_FENCE_DEC=0\n                  leaves the counter standing as the proof, and\n                  GAUDI_S26_PROD_DELAY_US holds the producer back (the gate\n                  tracks it). GAUDI_S26_LBWPROBE=1 is the no-fence control:\n                  monitor A's action writes GAUDI_S26_TARGET (fence | an SOB),\n                  monitor B observes, and a fence target is read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK\n  so_signal        S26 carrier publish: does the engine add 1 to its descriptor\n                  sync object when a launch retires? (control launch with\n                  desc.so.message = 0, then 0x80000001, SOB read back through\n                  GAUDI_HL_DEBUG_OP_READBLOCK). GAUDI_SOSIG_STORE=1 adds the\n                  kernel-store arm, which is measured not to reach the SM\n  sob_monitor_gate  h46: arm a monitor on SOB==1, then launch in two orders\n                  (increment before / after the launch); asks whether any\n                  CP-side arm->stall->launch form exists (S24 dependency)\n  arc_queue       sched-ARC DCCM queue probe (informational)\n  scal_stream     scal-ccb transport: DCCM snapshot, heartbeat, ring\n  sram_cb         SRAM command buffer on a TPC queue (the HCK launch form)\n  tpc_launch      TPC descriptor launch: our kernel via qm_tensor_0 + execute\n  gemv_probe      GEMV descriptor probe: K/N/kernel from env, device vs CPU\n  gemv_perf       H4 Phase 0 perf rung: chrono the real launcher, median\n                  us/run + GB/s + GFLOPS (T1); gemv_stream = per-TPC\n                  streaming ceiling probe (T2)\n  gemv_bias_perf  h486: the bias-epilogue price, model-free. The shipped\n                  (gemv_q4_0_zp + add_f32) chain vs the fused gemv_q4_0_bias\n                  at (m=48, k=5120), 2 blocks per arm with the order reversed;\n                  bitwise exactness + a CPU reference; exit 2 = measured but\n                  under the 15 % separation gate. GAUDI_GEMV_K/N (5120/48),\n                  GAUDI_GEMV_RUNS (30), GAUDI_GEMV_WARMUP (5). Card-only\n  dequant_perf    h570: the q4_K (or GAUDI_DQ_FMT=q8) -> f16 pass rate model-free\n                  at GAUDI_DQ_N x GAUDI_DQ_K (17408x5120), output in the MME\n                  {N,K} operand layout; median us + GB/s over in+out; a double\n                  reference of the staged planes gates the number. Card-only\n  mme_chain       h572: the TPC->MME two-CS control. A TPC probe body (mme_chain,\n                  loaded by name) fills the MME's B tile with 2.0; the h289 GEMM\n                  (A=3.0) reads it. C = 1536 (B=2.0) vs -768 (B=-1 sentinel)\n                  tells which buffer the engine read. The one-submit chain is not\n                  expressible on gaudi_raw_dispatch (one engine group / static\n                  desc; no second-group field). GAUDI_CHAIN_ARM=control|stale.\n                  Card-only.\n  tpc_replay      the captured HCK program verbatim (mechanism check)\n  eml_probe       reachability of the EML tensor-descriptor window\n  bmon_probe      h86/T20: HL_DEBUG_OP_BMON on a TPC EML bus monitor over the\n                  stream_load plane. GAUDI_BMON_WIN/_MASK are the window and\n                  mask (default: the plane's VA / ~0), GAUDI_BMON_REG the\n                  instance, GAUDI_BMON_BWWIN/_WINCAP/_ID/_CTRL the rest,\n                  GAUDI_BMON_RUNS the launches (default 100); GAUDI_BMON_CFG_BASE\n                  opts into a READBLOCK dump of the block's registers. Prints the\n                  wall-time byte rate; the ioctl has no counter readback on 1.24.x\n  spmu_probe      h86/T20: HL_DEBUG_OP_SPMU on the same stimulus — an idle\n                  sample then a running sample of up to 6 event counters plus\n                  the overflow flag and the 64-bit cycle count.\n                  GAUDI_SPMU_REG/_EV0.._EV2/_EVENTS_N/_PMTRC/_TRC_CTRL/_TRC_EN,\n                  GAUDI_SPMU_RUNS (default 100)\n  q4t_perrow      h328: the blk128 prefill probe (gemv_q4_0_lanes_tok_blk128probe)\n                  launched directly at GAUDI_PERROW_ROWS (default 512,1024),\n                  n_tok=4 k=256, one TPC; prints per-row row/first_bad_col/\n                  got/want, the body-vs-reference plane byte and scale row of\n                  the first bad row, and six C++ body models at that row.\n                  GAUDI_PERROW_DRY=1 runs the C++ models only (no card);\n                  GAUDI_PERROW_NTOK=n_tok (1..8, default 4) restages and\n                  launches the same rows at that column count, so the launch\n                  grid is (n_pad/512)*n_tok (n_tok=1 isolates row 128's rb=0\n                  item to one 512-row block with no sibling item);\n                  GAUDI_PERROW_KERNEL overrides the ELF name. Card-only\n  gemv_perrow       h390: the f32 GEMV block form's PER-ROW card diff. Stages\n                  the production descriptor (x {K,n_tok} | w {K,N} | out\n                  {N,n_tok} f32, grid ceil(N/R) x n_tok, one TPC part) for\n                  GAUDI_PERROW_KERNEL (default gemv_f32_r8; R from the _rN\n                  suffix, ggml_ prefix optional; r2/r4/r8/r16) and compares\n                  every output row against a double reference of the same\n                  operands: bad-row count, first bad row, max diff, the\n                  per-128-row block map. GAUDI_PERROW_K (5120),\n                  GAUDI_PERROW_N (17408), GAUDI_PERROW_NTOK (1);\n                  GAUDI_PERROW_DRY=1 is the CPU comparator self-check (no\n                  card, no ELF). Card-only. Exit 2 = a bad row.\n  m6_dccm          h233: READBLOCK the four dcore0 TPC QMAN DCCM windows\n                  (qid 20/24/28/32, bases 0x4000000..0x4030000) at\n                  +0x1480..+0x14c0, 17 dwords each; aborts on the first rc != 0\n                  (never read the alias 0x1000007FFCA01490 — it reset the card)\n                  h236 adds two controls: a positive control (one signal_gaudi2\n                  launch, SOB 0x1000007FFC7006D8 read 0x0 -> 0x1) and a full\n                  0x8000 scan of each block in 4 KB READBLOCK chunks (8\n                  ioctls/block) printing every non-zero dword + a per-block count.\n                  GAUDI_M6_CONTEXT=raw (default) is that read-only arm;\n                  GAUDI_M6_CONTEXT=launcher puts the same fd through the real\n                  launch path (gaudi_session_for_fd + create_hlthunk_launcher +\n                  one waited-for ggml_stream_load launch) before the same\n                  positive control and scan. Two sequential invocations — one\n                  fd/context per process. h241 adds GAUDI_M6_WINDOW=low|qman|both\n                  (qman scans +0xA000..+0x10000); h244 adds GAUDI_M6_BLOCK=tpc|mme\n                  (mme scans the dcore0 MME QMAN ARC31 window, which also carries\n                  MME_CTRL_LO at +0xB000).\n  qman_reset      H4 M1: halt a core + scal's resetQMANs() program\n  fw_image        H4 M2: parse the production FW images (host-only)\n  fw_load         H4 M2: halt + load the DCCM sections, verify readback\n  fw_hbm          H4 M3a: HBM pool + image slots, verify readback\n  fw_config_eng   H4 M3b: one core's config program + RUN + handshake\n  fw_sm_config    H4 M4/1: SM environment, actively verified (monitor ->\n                  SOB -> CQ counter) on a dcore with a reachable SM\n  fw_bringup      H4 M4/2: the whole init in one process, step-selected\n  host_map        P1a: map host memory into the device MMU, run add_f32 with host operands, time map/unmap and the host-read rate\n  poll_gate       h216/S12: host->TPC mailbox wake probe. One host page is hlthunk-mapped as the poll ELF's `flag` operand; the descriptor's sync object is a dcore SM SOB (the engine's retire signal, so_signal). The control arm launches with the flag pre-set (the launch floor); the wake arm stores 1 from the host and times the SOB. GAUDI_TPC_TEXT is the ELF path; GAUDI_POLL_ARM=both|control|wake, and _DELAY_US, _TIMEOUT_US, _RELEASE_US, _REPS, _OUT_DRAM, _SOB. Card-only.\n  s11_order       S11: a multi-chunk CS (add/wait chunks), launcher SO form\n                  vs the raw probe form; timing tells whether the engine\n                  barrier holds the next chunk (see the rung comment)\n  gdn_probe       GATED_DELTA_NET through the production descriptor vs a\n                  double-precision CPU recurrence (shape/state carrier);\n                  a multi-token recurrence is GAUDI_GDN_NT=<tokens>\n                  GAUDI_GDN_STEPS=1 (h206: STEPS>1 with NT==1 reuses the\n                  per-(head,token) gates and the reference diverges)\n  rms_strided_probe  h196: the strided RMS_NORM descriptor ({ne1, ne2} index\n                  space + element strides {1, nb1/4, nb2/4}) against its dense\n                  twin on the same logical data, over the sim's three views\n                  (delta q/k conv, attn Q, both-gapped alias). PASS = 3/3\n                  bitwise equal, 0 sentinel-derived cells, fp64 rel err <= 1e-6.\n                  Card-only (fails on the stub/mock; a CPU twin proves nothing)\n  mme_hello_mul   h48/M6: one MME descriptor + command pair on qid 16 with the\n                  engine ARC FW absent: step 1 a nullDesc command (does it\n                  retire?), step 2 the G2 GEMM template with A=3.0/B=2.0\n                  (every C = 1536.0) read back against a hand reference;\n                  GAUDI_MME_ARM=1 runs M8 arm 1: step 2's CB plus one fence-0\n                  increment immediate (PACKET_WAIT cycles=0 inc=1), no barrier\n                  and no PACKET_FENCE (retires / fence / output in one run);\n                  GAUDI_MME_ARM=2 runs M8 arm 2: the same CB as a scheduler\n                  ECB list through the scal CCB stream (qid 16 -> ARC31 ->\n                  SCHED_GROUP_MME_COMPUTE); prints the FW state and the\n                  28-byte ring program; inert without an in-process scal init.\n                  GAUDI_MME_CHAIN=1 runs that scal init on the same fd and\n                  process first (arm 2 forced), submits unchanged, and tears it\n                  down after the submit\n  raw_dispatch    h292 card-free mock gate: the h289 768-B GEMM CB carried by\n                  launcher::launch as the raw form on a MUL_MAT-shaped\n                  descriptor; the mock prints engine group / qid / target /\n                  static-desc size+offset / cb md5, plus the TPC control dump\n                  with the seam off and on (must be identical)\n  mme_mulmat      h597: the backend MME seam\'s first GEMM, model-free: the\n                  generator\'s `abt` pair, bound operands, two 768-B QMAN\n                  CBs, the two-chunk ssc=1 carrier, completion read on the\n                  descriptor\'s sync object. GAUDI_MMEMAT_ARM=map|num|eng0,\n                  GAUDI_MMEMAT_M/N/K (num/eng0 default 512x5120x5120);\n                  GGML_GAUDI_MME_ENG1=0 is the both-engines control. Card-only\n  raw_mme         h292 card arm: scal_init (libscal, loaded from\n                  /mnt/build_gaudi) on our own fd, then the same 768-B CB\n                  submitted through the backend's raw entry point to group 0\n                  (qid 16, target 5); reads the GEMM result back with\n                  HL_DEBUG_OP_READBLOCK and compares it element-wise. No libscal\n                  stream is on the dispatch path. Any pre-dispatch failure says\n                  \"no submit made\"\n  mme_scal_carrier  h627: the carrier port. The SAME generator `abt` pair and\n                  operands as mme_mulmat, carried the way the only MME program\n                  that ever retired is carried (§11.104.1 / h402_c_fp16_probe):\n                  scal_init on this fd, buffers from scal's own pools, PDMA\n                  staging with signal_to_cg on compute0, the 80-B E1 program\n                  (2-base recipe, alloc(0,1,5), V3 ssc=1/eng_offset=1,\n                  dispatch barrier, FENCE_INC, release-only barrier),\n                  scal_completion_group_wait. Prints the CB's four base dwords\n                  read back (§11.120's discriminator) before any launch and the\n                  MME_CTRL/CMD + QMAN witnesses after. GAUDI_MMEMAT_M/N/K\n                  (default 512x5120x5120). Needs a >200 MB scal pool for the\n                  default shape: SCAL_CFG_OVERRIDE_PATH=docker-gaudi/\n                  scal_patch_256.json. Card-only\n  mme_scal_hlthunk_probe  h628 item 0: the ONE assumption the MME port rests on.\n                  scal_init on the launcher's own fd, get compute0 + pdma_rx0,\n                  allocate ONE buffer through the launcher's own allocator\n                  (launcher::scratch -> hlthunk_device_memory_alloc + map, the\n                  same pair the backend's ggml buffer uses), PDMA-publish a\n                  known pattern into it on compute0, wait ONE completion credit,\n                  PDMA d2h it back over pdma_rx0, and compare byte-for-byte.\n                  NO MME, NO ECB list: it only asks whether a scal-owned stream\n                  can publish into an hlthunk allocation. GAUDI_H628_BYTES\n                  (default 1 MiB), GAUDI_H628_SETTLE_MS, GAUDI_H628_NODESTROY.\n                  Card-only\n  h656_arm0       h656 ARM 0: does the machine survive scal_init? One rung, after\n                  scal_init on the launcher's fd, on the three shipped services\n                  that are NOT allocations: (a) hlthunk_host_memory_map + a\n                  copy round-trip (bytes match -- the -nkvo host KV path),\n                  (b) the completion DB (mapped-CB CQ + SM monitor/SOB, one\n                  waited TPC op), (c) one TPC launch through submit_at, all\n                  operands/CB/ELF in the fixed SRAM window (no DRAM alloc:\n                  scal_init reserves it all, and refuses if anything precedes\n                  it). GAUDI_H656_ARM=all|a|b|c, GAUDI_H656_CFG (default\n                  /default.json), GAUDI_H656_QID, GAUDI_H656_N, _TPC_TEXT,\n                  _SLEEP, _SETTLE_MS. Any failure = service/transport, not\n                  allocator. Card-only\n  h637_scal_arena  h637: the scal-owned operand arena's two gates, model-free.\n                  GAUDI_H637_ARM=ceiling|fill|h651|h653|h654|edma. ceiling: the pool\n                  allocation ladder from hbm_shared and global_hbm (largest ok +\n                  failure rc). fill: PDMA h2d + d2d into a scal-pool buffer at\n                  4/64/1024 MiB-traffic. h651: the CLEAN PDMA d2d rate into a\n                  global_hbm buffer via its device VA -- one submit per cell, a\n                  device-resident source (no staged publish in the timed\n                  region) at 4 MiB/64 MiB/1 GiB-of-traffic, with the\n                  same-session hbm_shared 1 GiB control beside it and a 4 KiB\n                  byte-exact read-back (GAUDI_H651_TIMEOUT_US). edma:\n                  SCHED_GROUP_EDMA_COMPUTE d2d (its own process). h653: the EDMA engine-group fill through scal's scheduler -- a static ECB list of DMA descriptor register programs (one per engine) on EDMA_COMPUTE_GROUP, ALLOC_BARRIER_V2 + DISPATCH_BARRIER, one completion credit, 4 MiB/64 MiB/1 GiB-of-traffic, wr_comp witness + 4 KiB byte-verify (GAUDI_H653_ENGINES default 4, _REPS default 16, _TIMEOUT_US). h654: the same fill in the VENDOR'S FULL SHAPE -- the static register program PLUS the dynamic edma_wd_ctxt_t (SCHED_DMA + WD_FENCE_AND_EXE) and the proven E1 launch with recipe base 2 = dynamic (GAUDI_H654_ENGINES default 4, _REPS default 16, _CELL 0=all/1/2/3, _TIMEOUT_US). GB/s =\n                  payload/time. Needs SCAL_CFG_OVERRIDE_PATH=\n                  scal_patch_256.json. Card-only\ncard knobs (env):\n  GAUDI_FW_STEPS    fw_bringup bitmask: 1 halt, 2 sm, 4 sched, 8 sched-hb,\n                    16 nop-kernel, 32 engine, 64 activate (default 0x7f)\n  GAUDI_FW_SCHED_ARC scheduler ARC to bring up (default 1 = scaleout_recv)\n  GAUDI_FW_SCHED_CFG 1 = use the ported config fill instead of scal's blob\n  GAUDI_FW_SCHED_NO_TAIL 1 = skip arc 1's captured head/dup tail\n  GAUDI_FW_SM_REPLAY 0 = skip scal's captured monitor replay\n  GAUDI_FW_SM_SNAP 1 = dump armed monitors right after RUN\n  GAUDI_FW_SM_DUMP <dir> = dump dcore0-3 SM OBJS blocks just before RUN\n  GAUDI_FW_SM_DUMP_GLBL 1 = also dump dcore1 GLBL (FATAL: privileged read)\n  GAUDI_FW_CTX_MAP 0 = skip mapping scal's context block set before RUN\n  GAUDI_FW_SCHED_ALL 0 = single scheduler; GAUDI_FW_SCHED_MME 1 = include the MME slaves\n  GAUDI_FW_NOP     1 = load the synthesized TPC NOP kernel\n  GAUDI_FW_NOP_FIELD  config dword to patch with the kernel address (0x14)\n  GAUDI_M3B_CORE    engine core: 6 (TPC0), 12 (TPC dcore1), 41 (PDMA0),\n                    31/32 (the MME QMAN ARCs; 31 is the only real MME here)\n  GAUDI_SM_DCORE / GAUDI_SM_QID  fw_sm_config target (default 3 / 132)\n  GAUDI_GEMV_K/N    gemv_probe shape (default 256/16; N=1 vs N=4 = H1 test)\n  GAUDI_GEMV_KERNEL gemv_probe/perf kernel: gemv_f32 | gemv_row | gemv_kdim |\n                    gemv_stream (perf: full-row stream, no reduce) |\n                    gemv_f32_r{2,4,8,16} (perf: block GEMV; GGML_GAUDI_TPC_ROWS\n                    picks the variant when KERNEL is unset)\n  GAUDI_GEMV_RUNS/WARMUP gemv_perf timed/warmup runs (default 30/5)\n  GAUDI_MME_ARM     0 = step 2 as built (default); 1 = M8 arm 1: append the\n                    QMAN fence-0 increment packet (PACKET_WAIT cycles=0 inc=1);\n                    2 = M8 arm 2: the same CB as a scal-CCB ECB list\n  GAUDI_MME_CHAIN   1 = run the scal init on this fd before the arm-2 submit\n                    (forces arm 2; an explicit GAUDI_MME_ARM other than 2 is\n                    rejected), print the FW state before/after init and after\n                    the submit, and run the init teardown after the submit;\n                    default off (the rung is then byte-identical to before)\n  GAUDI_MME_WAIT1_MS / GAUDI_MME_WAIT2_MS  mme_hello_mul per-step SOB poll\n                    budget (default 200 / 1000)\n  GAUDI_MME_DT      8 = fp16 (default), 9 = bf16 (mme_hello_mul operands)\n  GAUDI_SUBMIT      sched | legacy | stream (H4 rungs force legacy)\n\nCard runbook: DKMS loaded, hl-smi shows the card, /dev/accel/* present;\none diagnostic state per run; recovery = hard_reset + ~60 s (see README).\nStub mode (CI): GGML_GAUDI_FAKE=<stub.so> (or --stub <path>); rungs validate\njournal structure and the stepped FW model.");
 }
 
 } // namespace
@@ -22080,6 +22461,8 @@ int main(int argc, char ** argv) {
         rc = rung_mme_scal_carrier();
     } else if (rung == "mme_scal_hlthunk_probe") {
         rc = rung_mme_scal_hlthunk_probe();
+    } else if (rung == "h656_arm0") {
+        rc = rung_h656_scal_arm0();
     } else if (rung == "h637_scal_arena") {
         rc = rung_h637_scal_arena();
     } else if (rung == "full") {
