@@ -18733,6 +18733,13 @@ int rung_mme_scal_carrier() {
     };
     // h627.22: the d2h the backend will actually use -- PDMA_RX on scal's own
     // `pdma_rx` stream, signalled to `pdma_rx_completion_queue0`.
+    // `off_r`/`rx_target` live OUTSIDE the lambda: the ring's PI and the
+    // completion group are per-stream state that spans calls. Resetting them per
+    // call made the second transfer re-submit at a PI the FW had already
+    // consumed, which "completed" instantly and left the previous copy in the
+    // stage (the A control's 0.8% match).
+    unsigned rx_off = 0;
+    uint64_t rx_target = 0;
     auto rx_d2h = [&](uint64_t src_va, uint8_t * dst, size_t bytes, const char * tag) -> bool {
         if (!rx_ok) {
             return false;
@@ -18744,8 +18751,7 @@ int rung_mme_scal_carrier() {
         // itself pads to the COMMAND alignment. Conflating the two is what made the
         // first rx submit return SCAL_INVALID_PARAM.
         const unsigned rsub = si_rx.submission_alignment != 0 ? si_rx.submission_alignment : 1u;
-        unsigned       off_r  = 0;
-        uint64_t       rx_target = 0;
+        unsigned &     off_r = rx_off;
         size_t         o = 0;
         while (o < bytes) {
             const uint32_t n = (uint32_t) std::min<size_t>(STAGE_BYTES, bytes - o);
