@@ -18691,6 +18691,20 @@ int rung_mme_scal_carrier() {
                     .count();
     }
     printf("[MCARR] launch wait rc=%d (target %u) wall %llu us\n", lw, target + reps, wall);
+    // h627.27: how many completion credits did N dispatches actually produce?
+    // Probe forward one target at a time with a short timeout (h495_sob_probe.c
+    // does the same at :2038) so the answer is measured, not assumed.
+    if (lrc == 0 && reps > 1) {
+        int retired = 0;
+        for (uint32_t k = 1; k <= reps; ++k) {
+            if (cg_wait(cg, target + k, 200000) == 0) {
+                retired = (int) k;
+            } else {
+                break;
+            }
+        }
+        printf("[MCARR] completion credits for %u reps: %d (the wait asked for %u)\n", reps, retired, reps);
+    }
     // h627.20: the ring's producer index must NEVER go backwards. `off` still
     // points at the first byte of the launch programme (the ring-place branch
     // rewinds it so `off + np` names its end); everything after this point has to
