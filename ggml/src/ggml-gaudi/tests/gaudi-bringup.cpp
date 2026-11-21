@@ -19719,20 +19719,44 @@ int rung_h656_scal_arm0() {
         const uint64_t pool_va = pbi.device_address;
 
         // a0: pool -> pool on the legacy CS (lin_dma_copy's body, device VAs only)
+        // h677: the QUEUE is the one variable. scal submits its own legacy CSs on
+        // PDMA_1_0 (scal_qman_gaudi2.cpp:8-14); the backend copy is pinned to
+        // PDMA_0_0 (gaudi-hlthunk-session.h:247). GAUDI_H677_QID selects the cell:
+        // 0 (the h656 control, must reproduce BUSY), 4 (PDMA_1_0), 20 (TPC_0_0).
         bool a0 = false;
         if (pool_ok) {
+            const char * qid_s = getenv("GAUDI_H677_QID");
+            const uint32_t h677_qid =
+                (qid_s != nullptr && qid_s[0] != '\0') ? (uint32_t) atoi(qid_s) : sess.copy_qid();
+
             cb::builder b;
             b.lin_dma(pool_va, pool_va + 4096, (uint32_t) N, cb::barrier::none);
             hlthunk_session::cb_buffer ccb;
             if (sess.alloc_cb(ccb, b.bytes().size())) {
                 memcpy(ccb.host, b.bytes().data(), b.bytes().size());
-                const uint64_t s  = sess.submit(ccb, (uint32_t) b.bytes().size(), sess.copy_qid());
+
+                // byte-verify: read src and dst before, dst after. When src ==
+                // dst before the submit the check is VACUOUS and says so -- a
+                // vacuous compare must never read as a pass (h680's audit class).
+                std::vector<uint8_t> q_src(N), q_dst0(N), q_dst1(N);
+                const bool q_pre = gaudi_cfg_read_block(fd, pool_va, q_src.data(), (uint32_t) N) &&
+                                   gaudi_cfg_read_block(fd, pool_va + 4096, q_dst0.data(), (uint32_t) N);
+                const bool q_distinct = q_pre && memcmp(q_src.data(), q_dst0.data(), N) != 0;
+
+                const uint64_t s  = sess.submit(ccb, (uint32_t) b.bytes().size(), h677_qid);
                 uint32_t       st = 0;
                 a0 = s != 0 && sess.wait(s, hlthunk_session::default_timeout_us(), &st) &&
                      st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
-                printf("[H656 %s] (a0) transport control: pool->pool LIN_DMA, legacy CS copy qid "
-                       "(seq %llu status %u%s)\n", a0 ? "PASS" : "FAIL", (unsigned long long) s, st,
-                       st == GAUDI_HL_WAIT_CS_STATUS_BUSY ? " BUSY: accepted, never retired" : "");
+
+                const bool q_post = gaudi_cfg_read_block(fd, pool_va + 4096, q_dst1.data(), (uint32_t) N);
+                const char * q_bytes = !q_distinct ? "VACUOUS (src==dst before)" :
+                                       !q_post     ? "not read" :
+                                       memcmp(q_dst1.data(), q_src.data(), N) == 0 ? "MATCH" : "MISMATCH";
+                printf("[H656 %s] (a0) pool->pool LIN_DMA, legacy CS qid %u "
+                       "(seq %llu status %u%s) | bytes %s\n", a0 ? "PASS" : "FAIL", h677_qid,
+                       (unsigned long long) s, st,
+                       st == GAUDI_HL_WAIT_CS_STATUS_BUSY ? " BUSY: accepted, never retired" : "",
+                       q_bytes);
                 sess.free_cb(ccb);
             }
         } else {
@@ -21995,14 +22019,21 @@ int rung_h637_scal_arena() {
         // exactly as the MME carrier's region does (mme-code-research §11.122).
         const uint32_t h654_timeout_us = env_u32("GAUDI_H654_TIMEOUT_US", timeout_us);
         uint32_t       h654_engines    = env_u32("GAUDI_H654_ENGINES", 4u);
+        const uint32_t h654_nop        = env_u32("GAUDI_H654_NOP", 0u);   // h676: 4 real + 1 NOP chunk
         const uint32_t h654_reps       = env_u32("GAUDI_H654_REPS", 16u);
         const uint32_t h654_cell_sel   = env_u32("GAUDI_H654_CELL", 0u);  // 0 = all, 1/2/3 = one
         if (h654_engines == 0) {
             h654_engines = 4;
         }
-        if (h654_engines > 4) {
-            printf("[H654] engines %u > 4 (5+ channels in one CS time out) — clamped to 4\n", h654_engines);
-            h654_engines = 4;
+        // h676: `compute_edma` is FIVE engines (default.json:160-183) and the
+        // vendor fills an idle engine slot with a NOP descriptor
+        // (dma_desc.cpp:98-104). The old 4-clamp quoted a RAW-arm result ("5+
+        // channels in one CS time out", h114), not a scheduler result. Allow
+        // the full group; GAUDI_H654_NOP=1 keeps the real programs and appends
+        // one empty (NOP) static chunk for the idle engine, the vendor's shape.
+        if (h654_engines > 5) {
+            printf("[H654] engines %u > 5 (compute_edma has five) — clamped to 5\n", h654_engines);
+            h654_engines = 5;
         }
         if (get_cluster == nullptr || cluster_info == nullptr) {
             printf("[H654 FAIL] libscal.so lacks the cluster symbols — no submit made\n");
@@ -22020,8 +22051,13 @@ int rung_h637_scal_arena() {
             printf("[H654 FAIL] compute_edma cluster handle/info — no submit made\n");
             return finish(1);
         }
-        printf("[H654] compute_edma cluster: %u engines, %u completions | %u engines dispatched\n",
-               eci.numEngines, eci.numCompletions, h654_engines);
+        printf("[H654] compute_edma cluster: %u engines, %u completions | %u real engines, %u static chunks\n",
+               eci.numEngines, eci.numCompletions, h654_engines,
+               (h654_nop && h654_engines < eci.numEngines) ? h654_engines + 1u : h654_engines);
+        // h676: the NOP form appends one empty chunk for the idle engine (the
+        // vendor's `m_isNopDescNeeded` shape); never more engines than the group.
+        const uint32_t h654_chunks =
+            (h654_nop && h654_engines < eci.numEngines) ? h654_engines + 1u : h654_engines;
 
         // Image layout inside ONE hbm_shared buffer (device VA == core view):
         //   +0x0000            edma_wd_ctxt_t (156 B)  [recipe base index 2, off 0]
@@ -22136,7 +22172,16 @@ int rung_h637_scal_arena() {
             if (h654_cell_sel != 0 && c.idx != h654_cell_sel) {
                 continue;
             }
-            const uint32_t slice = (uint32_t) (c.bytes / h654_engines);
+            // h676: a 5-engine split of 4/64 MiB is not a 64 KiB multiple, so
+            // slice on a 64 KiB boundary and give the remainder to the last real
+            // engine. For 4 engines (the control) this is byte-identical:
+            // bytes/4 is aligned and the remainder is zero.
+            const uint64_t slice_unit = 64u * 1024u;
+            const uint64_t slice_base = ((uint64_t) c.bytes / h654_engines) / slice_unit * slice_unit;
+            auto h654_split = [&](uint32_t e, uint64_t & off, uint32_t & len) {
+                off = (uint64_t) e * slice_base;
+                len = (e + 1u == h654_engines) ? (uint32_t) ((uint64_t) c.bytes - off) : (uint32_t) slice_base;
+            };
 
             // ---- recipe image: WD ctxt at 0, one program per engine
             std::vector<uint8_t> img(H654_IMG_BYTES, 0);
@@ -22150,10 +22195,13 @@ int rung_h637_scal_arena() {
             for (uint32_t e = 0; e < h654_engines && build_ok; e++) {
                 cb::builder b;
                 b.reserve((size_t) c.reps * 160u + 128u);
+                uint64_t eoff = 0;
+                uint32_t elen = 0;
+                h654_split(e, eoff, elen);
                 for (uint32_t r = 0; r < c.reps; r++) {
                     const uint64_t wit = wit_bi.device_address + (uint64_t) (e * c.reps + r) * 8;
-                    h654_emit_desc(b, gsrc_bi.device_address + (uint64_t) e * slice,
-                                   gdst_bi.device_address + (uint64_t) e * slice, slice, wit);
+                    h654_emit_desc(b, gsrc_bi.device_address + eoff,
+                                   gdst_bi.device_address + eoff, elen, wit);
                 }
                 b.align_to(64);
                 prog_size = (uint32_t) b.bytes().size();
@@ -22187,12 +22235,21 @@ int rung_h637_scal_arena() {
                 memcpy(dyn + 16, &w_wd, 4);
                 memcpy(dyn + 20, &w_pad, 4);
             }
-            // ---- static ECB: one 256-B chunk per engine (vendor per-engine cpuId)
-            for (uint32_t e = 0; e < h654_engines; e++) {
-                ecb::static_desc d = { prog_size, RECIPE_IDX_EXECUTE, (uint32_t) H654_PROG_STRIDE * (e + 1), e };
-                if (ecb::build_static_ecb_list_2chunk(img.data() + H654_STAT_OFF + (size_t) e * 0x100u, 0x100u, &d,
-                                                      1, ECB_CMD_STATIC_DESC_V2) == 0) {
-                    printf("[H654 FAIL] %s build_static_ecb_list_2chunk failed\n", c.tag);
+            // ---- static ECB: one 256-B chunk per engine (vendor per-engine
+            //      cpuId); an idle engine gets an empty chunk, the vendor's NOP
+            for (uint32_t e = 0; e < h654_chunks; e++) {
+                int chunk_rc;
+                if (e < h654_engines) {
+                    ecb::static_desc d = { prog_size, RECIPE_IDX_EXECUTE, (uint32_t) H654_PROG_STRIDE * (e + 1), e };
+                    chunk_rc = (int) ecb::build_static_ecb_list_2chunk(
+                        img.data() + H654_STAT_OFF + (size_t) e * 0x100u, 0x100u, &d, 1, ECB_CMD_STATIC_DESC_V2);
+                } else {
+                    // n_descs = 0 -> LIST_SIZE + switch_cq NOP + filler: the idle-engine chunk
+                    chunk_rc = (int) ecb::build_static_ecb_list_2chunk(
+                        img.data() + H654_STAT_OFF + (size_t) e * 0x100u, 0x100u, nullptr, 0, ECB_CMD_STATIC_DESC_V2);
+                }
+                if (chunk_rc == 0) {
+                    printf("[H654 FAIL] %s build_static_ecb_list_2chunk failed (chunk %u)\n", c.tag, e);
                     build_ok = false;
                 }
             }
@@ -22331,9 +22388,9 @@ int rung_h637_scal_arena() {
             const bool     eh   = rh && memcmp(dh, S, 4096) == 0;
             const bool     et   = rt && memcmp(dt, S + (size_t) tail, 4096) == 0;
 
-            printf("[H654] cell %-12s engines=%u %8.1f MiB x %-3u = %8.1f MiB | %7.1f GB/s | wall %8.3f ms | "
+            printf("[H654] cell %-12s engines=%u/%u real/chunks %8.1f MiB x %-3u = %8.1f MiB | %7.1f GB/s | wall %8.3f ms | "
                    "submit=%d wait=%d | witness %u/%u | head %s tail %s\n",
-                   c.tag, h654_engines, (double) c.bytes / (double) MiB, c.reps,
+                   c.tag, h654_engines, h654_chunks, (double) c.bytes / (double) MiB, c.reps,
                    (double) c.bytes * c.reps / (double) MiB, gbs, wall * 1e3, rc, w, wset,
                    h654_engines * c.reps, rh ? (eh ? "MATCH" : "MISMATCH") : "not read",
                    rt ? (et ? "MATCH" : "MISMATCH") : "not read");
