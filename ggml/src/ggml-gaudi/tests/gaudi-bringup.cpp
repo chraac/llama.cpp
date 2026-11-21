@@ -18237,7 +18237,48 @@ int rung_mme_scal_carrier() {
             return finish(1);
         }
         carrier_image = true;
-        printf("[MCARR] image seeded from CARRIER %s (%zu B); only the CBs are overwritten\n", img_path, n);
+        printf("[MCARR] image seeded from CARRIER %s (%zu B)\n", img_path, n);
+        // h627.18 (§11.138): the carrier FILE is the PRISTINE capture, and the
+        // probe never publishes it as-is. Its static descriptors still carry the
+        // image's original shape -- `size=128 offset=0x20` -- and the probe
+        // PATCHES both of them at runtime to point at the 768-B CB it just built
+        // (h495_sob_probe.c, "verify the captured static descriptor": sd size ->
+        // CB_LEN, so -> CB_AOFF; then, for the two-chunk list, a copy of chunk 0
+        // at +0x100 with cpu_index 1 and so -> CB_AOFF+0x400).
+        //
+        // Every arm from `adopt` to `adopt7` published the file's bytes with only
+        // the CBs overwritten, so the engine was told to execute a 128-B chunk at
+        // recipe+0x20 and its second chunk was all zeros -- neither is the CB. That
+        // is the "undefined OPCODE, qid 16" the KMD named on the adopt7 run: the
+        // CP was handed a chunk that is not a launch program.
+        if (env_u32("GAUDI_MCARR_PRISTINE_STA", 0) == 0) {
+            constexpr uint32_t CB_AOFF = 0x820u;
+            uint32_t           sd0, so0;
+            memcpy(&sd0, image.data() + STAT_OFF + 4, 4);
+            memcpy(&so0, image.data() + STAT_OFF + 8, 4);
+            const uint32_t sd0_was = sd0, so0_was = so0;
+            sd0 = (sd0 & ~(0xFFu << 8));  // chunk 0 -> cpu_index 0 (explicit)
+            sd0 = (sd0 & ~(0x1FFFu << 16)) | ((ggml::gaudi::mme::mme_cb_bytes & 0x1FFFu) << 16);
+            so0 = CB_AOFF;
+            memcpy(image.data() + STAT_OFF + 4, &sd0, 4);
+            memcpy(image.data() + STAT_OFF + 8, &so0, 4);
+            // chunk 1: the second physical engine, one CB stride on
+            memcpy(image.data() + STAT_OFF + 0x100, image.data() + STAT_OFF, 0x100);
+            uint32_t sd1, so1;
+            memcpy(&sd1, image.data() + STAT_OFF + 0x104, 4);
+            memcpy(&so1, image.data() + STAT_OFF + 0x108, 4);
+            sd1 = (sd1 & ~(0xFFu << 8)) | (1u << 8);
+            sd1 = (sd1 & ~(0x1FFFu << 16)) | ((ggml::gaudi::mme::mme_cb_bytes & 0x1FFFu) << 16);
+            so1 = CB_AOFF + 0x400u;
+            memcpy(image.data() + STAT_OFF + 0x104, &sd1, 4);
+            memcpy(image.data() + STAT_OFF + 0x108, &so1, 4);
+            printf("[MCARR] static descriptors PATCHED: chunk0 %08x/0x%x -> %08x/0x%x | "
+                   "chunk1 %08x/0x%x (cpu 1)\n",
+                   sd0_was, so0_was, sd0, so0, sd1, so1);
+        } else {
+            printf("[MCARR] static descriptors LEFT PRISTINE (GAUDI_MCARR_PRISTINE_STA=1): "
+                   "size=128 offset=0x20, chunk 1 zeros -- the adopt..adopt7 shape\n");
+        }
     }
     for (uint32_t e = 0; e < ggml::gaudi::mme::engine_nr; ++e) {
         uint8_t        cb[ggml::gaudi::mme::mme_cb_bytes] = {};
