@@ -18471,13 +18471,23 @@ int rung_mme_scal_carrier() {
     launch.e1.recipe_base_index2   = RECIPE_IDX_DYNAMIC;   // 2 = ARC_FW_IDX_DYNAMIC_ADDR_BASE
     launch.e1.release_cg_index     = cgi.index_in_scheduler;
     launch.e1.release_target_value = 5;
+    // form A (one recipe base, no release barrier) is 20 B shorter than E1
+    const uint32_t want_np = launch.e1.form_a ? (ecb::LAUNCH_PROGRAM_E1_SIZE - 20u)
+                                              : ecb::LAUNCH_PROGRAM_E1_SIZE;
     uint32_t np;
     if (ringplace) {
-        // build into a scratch, then place packet by packet with straddle padding
-        uint8_t  tmp[128] = {};
-        const uint32_t n_tmp = ecb::build_compute_launch(tmp, sizeof(tmp), launch);
-        const unsigned sz[7] = { 24u, 8u, 12u, 12u, 8u, 4u, 12u };
-        unsigned       so = 0, n = 0;
+        // build into a scratch, then place packet by packet with straddle padding.
+        // h627.17: `off` ends up PAST the program, so np must be the span it
+        // actually covered and `off` must be rewound to the first byte — the
+        // submit below is `off + np` and the hex print is at `off`. The h627.16
+        // arm got both wrong: it placed an 88-B program at 216..304 and then
+        // submitted 384 B, so the last 80 B of every ring-place run were
+        // untouched ring (zeros = opcode 0) instead of the fixture's 304-B PI.
+        uint8_t        tmp[128] = {};
+        const uint32_t n_tmp    = ecb::build_compute_launch(tmp, sizeof(tmp), launch);
+        const unsigned sz[7]    = { 24u, 8u, 12u, 12u, 8u, 4u, 12u };
+        const uint32_t prog_start = off;
+        unsigned       so = 0, n = 0, npad = 0;
         for (unsigned k = 0; k < 7 && so + sz[k] <= n_tmp; ++k) {
             if ((off % align) + sz[k] > align) {
                 const unsigned rem = align - (off % align);
@@ -18488,22 +18498,26 @@ int rung_mme_scal_carrier() {
                 }
                 printf("[MCARR] ring pad %u B -> a sched NOP (0x%08x)\n", rem, sched_nop_word((rem - 4) / 4));
                 off += rem;
+                npad += rem;
             }
             memcpy(P + off, tmp + so, sz[k]);
             off += sz[k];
-            so  += sz[k];
-            n   += sz[k];
+            so += sz[k];
+            n += sz[k];
         }
-        np = n;
+        if (n != want_np) {
+            printf("[MCARR FAIL] launch build (%u B of packets, want %u) — no launch\n", n, want_np);
+            return finish(1);
+        }
+        np  = off - prog_start;  // packets + straddle pads: the span to submit
+        off = prog_start;        // ... and the first byte of it
+        printf("[MCARR] ring-place: %u B span = %u B of packets + %u B of straddle NOP\n", np, n, npad);
     } else {
         np = ecb::build_compute_launch(P + off, CCB_BYTES - off, launch);
-    }
-    // form A (one recipe base, no release barrier) is 20 B shorter than E1
-    const uint32_t want_np = launch.e1.form_a ? (ecb::LAUNCH_PROGRAM_E1_SIZE - 20u)
-                                              : ecb::LAUNCH_PROGRAM_E1_SIZE;
-    if (np != want_np) {
-        printf("[MCARR FAIL] launch build (%u B, want %u) — no launch\n", np, want_np);
-        return finish(1);
+        if (np != want_np) {
+            printf("[MCARR FAIL] launch build (%u B, want %u) — no launch\n", np, want_np);
+            return finish(1);
+        }
     }
     printf("[MCARR] E1 program %u B at ring+0x%x:", np, off);
     for (uint32_t i = 0; i < np; ++i) {
