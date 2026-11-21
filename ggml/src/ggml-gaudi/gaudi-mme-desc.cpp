@@ -170,6 +170,20 @@ bool emit_desc(const desc_shape & shape, EMmeOpType op, bool w_transposed, uint3
             }
             return false;
         }
+        // h680: the port carries exactly ONE activation. A shape that splits
+        // into more would have its later activations' descriptors silently
+        // dropped: emit_desc would return the first activation's engine
+        // descriptor as success while only part of C is written -- a silent
+        // wrong answer, not an error. Reject instead. A real split shape
+        // needs a per-activation loop in plan_fp16_abt_pair; until then this
+        // guard is the only cheap protection (h674).
+        if (activations.size() != 1) {
+            if (error != nullptr) {
+                *error = "the generator emitted " + std::to_string(activations.size()) +
+                         " activations; the port carries exactly one (a split shape needs a per-activation loop)";
+            }
+            return false;
+        }
         const auto & act = activations[0];
         if (engine >= act.descriptors.size()) {
             if (error != nullptr) {
