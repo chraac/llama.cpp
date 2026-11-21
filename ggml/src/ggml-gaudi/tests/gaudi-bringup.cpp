@@ -18023,6 +18023,19 @@ int rung_mme_scal_carrier() {
     void * sh = nullptr;
     auto   finish = [&](int rc) {
         if (sh != nullptr) {
+            // h627.25: the fixture that leaves the card clean sleeps ONE SECOND
+            // between its verdict and scal_destroy (h495_sob_probe.c:2180-2182).
+            // This rung tore down the instant the last completion arrived, and
+            // every run reset the device with PCIE_ADDR_DEC_ERR afterwards --
+            // through scal_destroy, through GAUDI_MCARR_NODESTROY, and with the
+            // pdma_rx stream never registered. GAUDI_MCARR_SETTLE_MS makes that
+            // one-second window one variable.
+            const uint32_t settle_ms = env_u32("GAUDI_MCARR_SETTLE_MS", 0);
+            if (settle_ms != 0) {
+                printf("[MCARR] settle %u ms before teardown (the probe's sleep)\n", settle_ms);
+                fflush(stdout);
+                usleep((useconds_t) settle_ms * 1000u);
+            }
             // h627.5 — §11.131: scal's own teardown is the suspect. On Gaudi2
             // ~Scal_Gaudi2 halts the cores and ~Scal releaseMemoryPools does
             // hlthunk_memory_unmap + munmap of the WHOLE host_shared pool; no
