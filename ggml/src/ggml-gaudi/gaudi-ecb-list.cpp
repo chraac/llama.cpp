@@ -222,12 +222,22 @@ uint32_t build_fence_inc_immediate(uint8_t * out, uint32_t out_capacity) {
 // the 0x25 NOP, the (1,0) alloc barrier, the MME dispatch, the dispatch
 // barrier, FENCE_INC and the trailing release-only barrier.
 uint32_t build_e1_launch(uint8_t * out, uint32_t out_capacity, const compute_launch & launch) {
-    const uint32_t need = launch.e1.rep_following ? LAUNCH_PROGRAM_E1_REP_SIZE : LAUNCH_PROGRAM_E1_SIZE;
+    // h627.27: the alloc unit and the release-only barrier are independent. A
+    // repeat launch spends ONE alloc unit (rep 0) and ONE release, and puts the
+    // release after the LAST dispatch -- otherwise the completion group credits
+    // while later reps are still queued.
+    const bool have_alloc   = launch.e1.rep_following == 0;
+    const bool have_release = launch.e1.skip_release == 0 && launch.e1.form_a == 0;
+    const uint32_t need = LAUNCH_PROGRAM_E1_REP_SIZE + (have_alloc ? E1_ALLOC_BYTES : 0u) +
+                          (have_release ? E1_ALLOC_BYTES : 0u);
     if (out == nullptr || out_capacity < need || launch.e1.present == 0) {
         return 0;
     }
     if (launch.e1.rep_following != 0 && launch.e1.form_a != 0) {
         return 0;  // form A has no alloc unit to omit; the two forms do not combine
+    }
+    if (launch.e1.skip_release != 0 && launch.e1.rep_following == 0 && launch.e1.form_a != 0) {
+        return 0;
     }
     // The E1 recipe carries the two-chunk, two-engine pair and the two-chunk
     // dynamic shell; anything else is not this form.
@@ -302,11 +312,10 @@ uint32_t build_e1_launch(uint8_t * out, uint32_t out_capacity, const compute_lau
     }
     written += nf;
 
-    if (launch.e1.form_a) {
-        return written;   // form A ends after FENCE_INC: no release-only barrier
-    }
-    if (launch.e1.rep_following) {
-        return written == LAUNCH_PROGRAM_E1_REP_SIZE ? written : 0;
+    if (!have_release) {
+        // form A has no release barrier; a mid-sequence rep of a repeat launch
+        // holds it back so it lands after the last dispatch.
+        return written == need ? written : 0;
     }
     // Trailing release-only barrier (the E1 recipe's 0x10800A06): opcode 6,
     // rel=1, alloc=0, target 5, one MME group, Gaudi3 trailer dword2 = 1.
@@ -324,7 +333,7 @@ uint32_t build_e1_launch(uint8_t * out, uint32_t out_capacity, const compute_lau
     }
     written += nr;
 
-    return written == LAUNCH_PROGRAM_E1_SIZE ? written : 0;
+    return written == need ? written : 0;
 }
 
 uint32_t build_compute_launch(uint8_t * out, uint32_t out_capacity, const compute_launch & launch) {

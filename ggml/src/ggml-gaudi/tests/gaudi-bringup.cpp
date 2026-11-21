@@ -18606,14 +18606,28 @@ int rung_mme_scal_carrier() {
         // arm got both wrong: it placed an 88-B programme at 216..304 and then
         // submitted 384 B, so the last 80 B of every ring-place run were
         // untouched ring (zeros = opcode 0) instead of the fixture's 304-B PI.
-        const unsigned sz_full[7] = { 24u, 8u, 12u, 12u, 8u, 4u, 12u };
-        const unsigned sz_rep[5]  = { 24u, 8u, 12u, 8u, 4u };
+        // packet sizes per rep: recipe, NOP, [alloc], dispatch, barrier, fence, [release]
+        const unsigned sz_full[7]  = { 24u, 8u, 12u, 12u, 8u, 4u, 12u };  // alloc + release, 80
+        const unsigned sz_anr[6]   = { 24u, 8u, 12u, 12u, 8u, 4u };        // alloc only,    68
+        const unsigned sz_rel[6]   = { 24u, 8u, 12u, 8u, 4u, 12u };        // release only,  68
+        const unsigned sz_rep[5]   = { 24u, 8u, 12u, 8u, 4u };             // neither,       56
+        const unsigned sz_forma[6] = { 16u, 8u, 12u, 12u, 8u, 4u };        // form A (one base), 60
         const uint32_t prog_start = off;
         unsigned       n = 0, npad = 0;
         for (uint32_t rep = 0; rep < reps; ++rep) {
             ecb::compute_launch lr    = launch;
             lr.e1.rep_following       = rep == 0 ? 0u : 1u;
-            const uint32_t    want_rep = rep == 0 ? want_np : ecb::LAUNCH_PROGRAM_E1_REP_SIZE;
+            // the single alloc unit goes in rep 0; the single release goes after
+            // the LAST dispatch (h627.27, measured: a release in rep 0 credits the
+            // completion group while the later reps are still queued)
+            lr.e1.skip_release        = (reps > 1 && rep + 1 < reps) ? 1u : 0u;
+            const bool     have_alloc   = rep == 0;
+            const bool     have_release = lr.e1.skip_release == 0 && !lr.e1.form_a;
+            // form A is ONE base and no release: 16 + 8 + [12] + 12 + 8 + 4
+            const uint32_t want_rep = lr.e1.form_a ? (16u + 8u + 12u + 12u + 8u + 4u)
+                                                   : ecb::LAUNCH_PROGRAM_E1_REP_SIZE +
+                                                         (have_alloc ? ecb::E1_ALLOC_BYTES : 0u) +
+                                                         (have_release ? ecb::E1_ALLOC_BYTES : 0u);
             uint8_t           tmp[128] = {};
             const uint32_t    n_tmp    = ecb::build_compute_launch(tmp, sizeof(tmp), lr);
             if (n_tmp != want_rep) {
@@ -18621,8 +18635,12 @@ int rung_mme_scal_carrier() {
                        want_rep);
                 return finish(1);
             }
-            const unsigned * sz = rep == 0 ? sz_full : sz_rep;
-            const unsigned   npk = rep == 0 ? 7u : 5u;
+            const unsigned * sz  = lr.e1.form_a ? sz_forma
+                                 : have_alloc   ? (have_release ? sz_full : sz_anr)
+                                                : (have_release ? sz_rel : sz_rep);
+            const unsigned   npk = lr.e1.form_a ? 6u
+                                 : have_alloc   ? (have_release ? 7u : 6u)
+                                                : (have_release ? 6u : 5u);
             unsigned         so  = 0;
             for (unsigned k = 0; k < npk; ++k) {
                 if ((off % align) + sz[k] > align) {

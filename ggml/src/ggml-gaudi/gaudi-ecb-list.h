@@ -258,6 +258,11 @@ struct e1_program {
     // so reps 1..N-1 are the recipe + NOP + dispatch + barrier + FENCE_INC and
     // nothing else (56 B). One alloc unit, N dispatches, one submit.
     uint32_t rep_following = 0;
+    // h627.27: hold the trailing release-only barrier back. With N > 1 the
+    // release must sit AFTER the last dispatch or the completion group credits
+    // before the later reps have run; rep 0..N-2 set this and the last rep
+    // carries the release.
+    uint32_t skip_release = 0;
     uint64_t recipe_base2 = 0;                 // second base; E1 uses recipe_base
     uint32_t recipe_base_index2 = RECIPE_IDX_DYNAMIC;  // 2
     uint32_t release_cg_index = 0;             // trailing release-only barrier
@@ -308,11 +313,13 @@ constexpr uint32_t FENCE_INC_IMMEDIATE_BYTES = 4;
 constexpr uint32_t LAUNCH_PROGRAM_E1_SIZE =
     E1_UPDATE_WORDS * 4 + E1_NOP_BYTES + ALLOC_BARRIER_V2_WORDS * 4 + SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4 +
     DISPATCH_BARRIER_WORDS * 4 + FENCE_INC_IMMEDIATE_BYTES + ALLOC_BARRIER_V2_WORDS * 4;  // 24+8+12+12+8+4+12
-// h627.27 — a following rep of a repeat launch: the same packet sequence with no
-// alloc unit and no release-only barrier (56 B).
+// h627.27 — one rep of a repeat launch: the packet sequence without the alloc
+// unit (56 B). The alloc unit (12 B) and the release-only barrier (12 B) are
+// each added back when the rep carries them, so 56 / 68 / 68 / 80.
 constexpr uint32_t LAUNCH_PROGRAM_E1_REP_SIZE =
     E1_UPDATE_WORDS * 4 + E1_NOP_BYTES + SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4 +
     DISPATCH_BARRIER_WORDS * 4 + FENCE_INC_IMMEDIATE_BYTES;  // 24+8+12+8+4
+constexpr uint32_t E1_ALLOC_BYTES = ALLOC_BARRIER_V2_WORDS * 4;  // 12
 
 // Write one FENCE_INC_IMMEDIATE (4 B: opcode 4, fence count/index 0). Returns
 // the bytes written, 0 on error.
