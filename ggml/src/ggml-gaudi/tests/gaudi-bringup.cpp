@@ -18021,6 +18021,9 @@ int rung_mme_scal_carrier() {
         return 1;
     }
     void * sh = nullptr;
+    // h648: operands from the backend's hlthunk operand class (GAUDI_H648_OPS).
+    // Declared before `finish` so the unmap/free run while the fd is still open.
+    uint64_t h648_ops_handle = 0, h648_ops_va = 0;
     auto   finish = [&](int rc) {
         if (sh != nullptr) {
             // h627.25: the fixture that leaves the card clean sleeps ONE SECOND
@@ -18052,6 +18055,16 @@ int rung_mme_scal_carrier() {
             }
             sh = nullptr;
         }
+        // h648: release the hlthunk operand allocation on its own pair, while the
+        // fd is still open (the h628 teardown order).
+        if (h648_ops_va != 0) {
+            hlthunk_memory_unmap(fd, h648_ops_va);
+            h648_ops_va = 0;
+        }
+        if (h648_ops_handle != 0) {
+            hlthunk_device_memory_free(fd, h648_ops_handle);
+            h648_ops_handle = 0;
+        }
         hlthunk_close(fd);
         return rc;
     };
@@ -18069,18 +18082,32 @@ int rung_mme_scal_carrier() {
     // OPEN question kept out of this arm so its one variable stays the dynamic
     // chunk (see H627_WORKDIST_DYN).
     const size_t c_alloc = c_bytes;
+    // h648: move ONLY the A/B/C operands out of the scal hbm_shared pool into the
+    // backend's hlthunk operand class. The CB, recipe image, launch and pdma_rx0
+    // read-back stay exactly as the working carrier builds them. One switch.
+    const char * h648_ops_env = getenv("GAUDI_H648_OPS");
+    // h649: move ONLY the A/B/C operands out of hbm_shared into scal's own
+    // `global_hbm` pool (region 0, the 48 GiB vendor operand pool — the pool
+    // scal_init's FullPool leaves every later hlthunk allocation no page for,
+    // h648). Same one switch: the carrier, the launch and the pdma_rx0 read-back
+    // are byte-identical to the working hbm_shared arm. `global` (h649) and
+    // `hlthunk` (h648) are mutually exclusive.
+    const char * h649_ops_env = getenv("GAUDI_H649_OPS");
+    const bool   global_ops   = h649_ops_env != nullptr && strcmp(h649_ops_env, "global") == 0;
+    const bool   hlthunk_ops  = !global_ops && h648_ops_env != nullptr &&
+                                strcmp(h648_ops_env, "hlthunk") == 0;
     // h627.11: the probes carve A/B/C at fixed offsets inside ONE buffer
     // (h495: A +0x2000, B +0x42000, C +0x62000) and publish them as a single
     // transfer. GAUDI_MCARR_CARVE=probe mirrors that exactly; default stays
     // contiguous.
-    const bool   carve_probe = env_u32("GAUDI_MCARR_CARVE", 0) != 0;
+    const bool   carve_probe = !hlthunk_ops && env_u32("GAUDI_MCARR_CARVE", 0) != 0;
     const size_t b_off = carve_probe ? 0x42000u : ((a_bytes + 15u) & ~(size_t) 15u);
     const size_t a_off = carve_probe ? 0x2000u : 0u;
     const size_t c_off = carve_probe ? 0x62000u : ((b_off + b_bytes + 15u) & ~(size_t) 15u);
     const size_t op_bytes = c_off + c_alloc;
     printf("[MCARR] M=%u N=%u K=%u (A %zu B %zu C %zu fp16, pool %zu B)\n", M, N, K, a_bytes, b_bytes,
            c_bytes, op_bytes);
-    if (op_bytes > OP_CAP) {
+    if (!hlthunk_ops && op_bytes > OP_CAP) {
         printf("[MCARR FAIL] operands %zu B > %zu B (the 256 MB scal pool minus the image) — no submit made\n",
                op_bytes, OP_CAP);
         return finish(1);
@@ -18142,34 +18169,77 @@ int rung_mme_scal_carrier() {
         void *   host_address;
         uint64_t device_address;
     };
-    void * hp = nullptr, * dp = nullptr;
+    void * hp = nullptr, * dp = nullptr, * gp = nullptr;
     void * ccb = nullptr, * stage = nullptr, * region = nullptr, * opbuf = nullptr;
     scal_buffer_info ccb_bi{}, stage_bi{}, reg_bi{}, op_bi{};
+    // h649: `global_hbm` is queried only when the operand arm needs it; the
+    // region image, rings and staging stay in host_shared / hbm_shared.
     const bool pools_ok = get_pool(sh, "host_shared", &hp) == 0 && hp != nullptr &&
-                          get_pool(sh, "hbm_shared", &dp) == 0 && dp != nullptr;
-    const bool alloc_ok = pools_ok && alloc_buf(hp, CCB_BYTES, &ccb) == 0 && ccb != nullptr &&
-                          alloc_buf(hp, STAGE_BYTES, &stage) == 0 && stage != nullptr &&
-                          alloc_buf(dp, REGION_BYTES, &region) == 0 && region != nullptr &&
-                          alloc_buf(dp, op_bytes, &opbuf) == 0 && opbuf != nullptr &&
-                          buf_info(ccb, &ccb_bi) == 0 && buf_info(stage, &stage_bi) == 0 &&
-                          buf_info(region, &reg_bi) == 0 && buf_info(opbuf, &op_bi) == 0 &&
-                          ccb_bi.host_address != nullptr && stage_bi.host_address != nullptr &&
-                          reg_bi.core_address != 0 && reg_bi.device_address != 0 &&
-                          op_bi.core_address != 0 && op_bi.device_address != 0;
+                          get_pool(sh, "hbm_shared", &dp) == 0 && dp != nullptr &&
+                          (!global_ops || (get_pool(sh, "global_hbm", &gp) == 0 && gp != nullptr));
+    // The rings, staging and recipe image are scal-pool (core-addressable) in
+    // every arm; only the operand buffer moves.
+    const bool base_ok = pools_ok && alloc_buf(hp, CCB_BYTES, &ccb) == 0 && ccb != nullptr &&
+                         alloc_buf(hp, STAGE_BYTES, &stage) == 0 && stage != nullptr &&
+                         alloc_buf(dp, REGION_BYTES, &region) == 0 && region != nullptr &&
+                         buf_info(ccb, &ccb_bi) == 0 && buf_info(stage, &stage_bi) == 0 &&
+                         buf_info(region, &reg_bi) == 0 &&
+                         ccb_bi.host_address != nullptr && stage_bi.host_address != nullptr &&
+                         reg_bi.core_address != 0 && reg_bi.device_address != 0;
+    uint64_t op_dev   = 0;
+    bool     alloc_ok = false;
+    if (base_ok && hlthunk_ops) {
+        // h648: the backend's operand-class allocation, verbatim -- the same
+        // hlthunk alloc+map pair `ggml_backend_gaudi_buffer_type_impl::
+        // alloc_buffer` uses (h628's `buffer` arm), GGML_PAD'd to 256. One
+        // contiguous buffer carved into A/B/C, exactly as the scal pool is.
+        const size_t padded = GGML_PAD(op_bytes, 256);
+        h648_ops_handle = hlthunk_device_memory_alloc(fd, padded, 0, /*contiguous*/ true, /*shared*/ false);
+        h648_ops_va     = h648_ops_handle != 0 ? hlthunk_device_memory_map(fd, h648_ops_handle, 0) : 0;
+        op_dev          = h648_ops_va;
+        alloc_ok        = h648_ops_handle != 0 && h648_ops_va != 0;
+        printf("[MCARR] h648 operands: hlthunk alloc %zu B -> handle 0x%llx VA 0x%llx -> %s\n", padded,
+               (unsigned long long) h648_ops_handle, (unsigned long long) h648_ops_va,
+               alloc_ok ? "non-zero (the exclusion dissolved)"
+                        : "VA 0 (hlthunk memory is NOT available after scal_init)");
+    } else if (base_ok && global_ops) {
+        // h649: A/B/C from scal's own `global_hbm` pool (region 0). Region 0 is
+        // NOT core-addressable (h637), so no core_address is required here -- the
+        // MME's four operand bases are 64-bit device VAs, and PDMA addresses by
+        // VA too, so the device_address is all the carrier needs.
+        alloc_ok = alloc_buf(gp, op_bytes, &opbuf) == 0 && opbuf != nullptr &&
+                   buf_info(opbuf, &op_bi) == 0 && op_bi.device_address != 0;
+        op_dev   = op_bi.device_address;
+    } else if (base_ok) {
+        alloc_ok = alloc_buf(dp, op_bytes, &opbuf) == 0 && opbuf != nullptr &&
+                   buf_info(opbuf, &op_bi) == 0 && op_bi.core_address != 0 && op_bi.device_address != 0;
+        op_dev   = op_bi.device_address;
+    }
     if (!alloc_ok) {
-        printf("[MCARR FAIL] scal pool/buffers (host %p hbm %p) — if the operand alloc is the one that "
-               "failed, the pool is the shipped 128 MB default: point SCAL_CFG_OVERRIDE_PATH at "
-               "docker-gaudi/scal_patch_256.json (§11.112). No submit made\n", hp, dp);
+        if (global_ops) {
+            printf("[MCARR FAIL] scal_allocate_buffer(global_hbm, %zu B) failed (pool %p) — that is the "
+                   "finding, no other pool is tried. No submit made\n", op_bytes, gp);
+        } else {
+            printf("[MCARR FAIL] scal pool/buffers (host %p hbm %p) — if the operand alloc is the one that "
+                   "failed, the pool is the shipped 128 MB default: point SCAL_CFG_OVERRIDE_PATH at "
+                   "docker-gaudi/scal_patch_256.json (§11.112). No submit made\n", hp, dp);
+        }
         return finish(1);
     }
     const uint64_t reg_dev  = reg_bi.device_address;
     const uint32_t reg_core = reg_bi.core_address;
-    const uint64_t op_dev   = op_bi.device_address;
     const uint64_t a_va = op_dev, b_va = op_dev + b_off, c_va = op_dev + c_off;
-    printf("[MCARR] region dev 0x%llx core 0x%08x | operands dev 0x%llx core 0x%08x | "
+    const char * op_pool = hlthunk_ops ? "hlthunk" : (global_ops ? "global_hbm" : "hbm_shared");
+    printf("[MCARR] region dev 0x%llx core 0x%08x | operands dev 0x%llx core 0x%08x (%s) | "
            "A 0x%llx B 0x%llx C 0x%llx\n",
-           (unsigned long long) reg_dev, reg_core, (unsigned long long) op_dev, op_bi.core_address,
+           (unsigned long long) reg_dev, reg_core, (unsigned long long) op_dev,
+           hlthunk_ops ? 0u : op_bi.core_address, op_pool,
            (unsigned long long) a_va, (unsigned long long) b_va, (unsigned long long) c_va);
+    if (global_ops) {
+        printf("[MCARR] h649 operands from scal global_hbm: pool %p dev 0x%llx | A 0x%llx B 0x%llx C 0x%llx\n",
+               gp, (unsigned long long) op_dev, (unsigned long long) a_va, (unsigned long long) b_va,
+               (unsigned long long) c_va);
+    }
     printf("[MCARR] ccb core 0x%08x host %p | stage dev 0x%llx host %p\n", ccb_bi.core_address,
            ccb_bi.host_address, (unsigned long long) stage_bi.device_address, stage_bi.host_address);
 
@@ -19463,6 +19533,20 @@ int rung_h637_scal_arena() {
         hlthunk_close(fd);
         return 1;
     }
+    // h647 rawedma arm: the legacy direct-CS transport on this same fd, attached
+    // BEFORE scal_init (h628: session attach + scal_init on one fd, in this order,
+    // is the proven pair). Every other arm is untouched.
+    const bool        raw_arm = strcmp(arm_s, "rawedma") == 0;
+    hlthunk_session * rq      = nullptr;
+    if (raw_arm) {
+        setenv("GAUDI_SUBMIT", "legacy", 1);
+        rq = &gaudi_session_for_fd(fd);
+        if (!rq->ok()) {
+            printf("[H637 FAIL] hlthunk session attach (rawedma) — no submit made\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
     void * sh = nullptr;
     auto   finish = [&](int rc) {
         if (sh != nullptr) {
@@ -19655,11 +19739,17 @@ int rung_h637_scal_arena() {
     const bool       rxbuf_ok = rx_ok && alloc_buf(hp, 0x10000u, &rxbuf) == 0 && rxbuf != nullptr &&
                                 buf_info(rxbuf, &rxbuf_bi) == 0 && rxbuf_bi.host_address != nullptr &&
                                 rxbuf_bi.device_address != 0;
+    // h647: the d2h target is monotone across calls. It used to be the fresh
+    // `current_value + 1` on every call, which is correct for one read-back but
+    // silently reuses the same target on the second (the wait then returns on the
+    // previous credit and reads a stale buffer). The fill arm makes one call, so
+    // its behaviour is unchanged.
+    uint64_t rx_target = cgi_rx.current_value;
     auto d2h = [&](uint64_t va, void * host, uint32_t bytes) -> bool {
         if (!rxbuf_ok || bytes > 0x10000u) {
             return false;
         }
-        const uint64_t target0 = cgi_rx.current_value + 1;
+        const uint64_t target0 = ++rx_target;
         const unsigned ra      = si_rx.command_alignment ? si_rx.command_alignment : 256u;
         const unsigned rsub    = si_rx.submission_alignment ? si_rx.submission_alignment : 1u;
         uint8_t *      R       = (uint8_t *) ccb_rx_bi.host_address;
@@ -19768,7 +19858,214 @@ int rung_h637_scal_arena() {
         return finish(0);
     }
 
-    printf("[H637 FAIL] unknown arm '%s' (ceiling|fill|edma)\n", arm_s);
+    if (strcmp(arm_s, "rawedma") == 0) {
+        // ── h647: raw QMAN EDMA into a scal pool's DEVICE VA ────────────────
+        // The `engine` rung measured 621.8 GB/s of raw QMAN EDMA (4 channels,
+        // qids 8/12/48/52) into an *hlthunk* DRAM buffer; the `fill` arm measured
+        // only 25.6 GB/s of PDMA d2d into the scal pool. This arm is the untried
+        // cross: the SAME raw QMAN EDMA with scal-pool device VAs as its operands.
+        //
+        // GAUDI_H637_POOL=global targets global_hbm (region 0, the 48 GiB vendor
+        // operand pool, region_base 0 = not core-mapped, operands reached by their
+        // 64-bit device VA through the HMMU). hbm (the h637 control) targets
+        // hbm_shared (region 5). GAUDI_H637_DSTFORM=dev (default) | core is the
+        // ONE address-form fallback (core = the low 32 of the device VA).
+        //
+        // h647 run 1: the dev-form copy LANDED (tail 4 KiB matched) but the CS
+        // never credited after scal_init (wait=NO-CREDIT), and the pdma_rx stream
+        // then timed out. So the landing time is measured here out-of-band by
+        // polling the window tail with READBLOCK, and every byte check is
+        // READBLOCK (the raw_mme read-back path), never the wedged pdma_rx.
+        const char * dstform = getenv("GAUDI_H637_DSTFORM");
+        const bool   core_form = dstform != nullptr && strcmp(dstform, "core") == 0;
+        const char * pool_s    = getenv("GAUDI_H637_POOL");
+        const bool   global_pool = pool_s != nullptr && strcmp(pool_s, "global") == 0;
+
+        const size_t tile = (size_t) max_bytes;  // stage/pattern period (64 MiB)
+        size_t payload = (size_t) env_u32("GAUDI_H637_MB", global_pool ? 256u : 64u) << 20;
+        if (!global_pool && payload > tile) {
+            payload = tile;  // the hbm src/dst are the 64 MiB buffers allocated above
+        }
+        if (payload > (512u << 20)) {
+            payload = 512u << 20;  // CB stride cap
+        }
+        payload &= ~(size_t) 0xFFFFu;  // a 64 KiB multiple
+
+        void *           src2 = nullptr, * dst2 = nullptr;
+        scal_buffer_info src2_bi{}, dst2_bi{};
+        if (global_pool) {
+            const bool ok = alloc_buf(gp, payload, &src2) == 0 && src2 != nullptr &&
+                            alloc_buf(gp, payload, &dst2) == 0 && dst2 != nullptr &&
+                            buf_info(src2, &src2_bi) == 0 && buf_info(dst2, &dst2_bi) == 0 &&
+                            src2_bi.device_address != 0 && dst2_bi.device_address != 0;
+            if (!ok) {
+                printf("[H637 FAIL] rawedma global_hbm src/dst %zu MiB — no submit made\n", payload >> 20);
+                return finish(1);
+            }
+            // fill the global source with the 64 MiB stage pattern, tiled
+            for (size_t o = 0; o < payload; o += tile) {
+                const size_t n = std::min(tile, payload - o);
+                if (!run_copy(SCHED_GROUP_PDMA_TX_DATA, stage_bi.device_address,
+                              src2_bi.device_address + o, n, 1, "PDMA-h2d", "fill-src", timeout_us)) {
+                    printf("[H637 FAIL] rawedma global src fill — no submit made\n");
+                    return finish(1);
+                }
+            }
+        } else {
+            src2_bi = src_bi;  // hbm_shared src, already carrying the stage pattern
+            dst2_bi = dst_bi;
+        }
+
+        const uint64_t src_xfer = core_form ? (uint64_t) (uint32_t) src2_bi.device_address
+                                            : src2_bi.device_address;
+        const uint64_t dst_xfer = core_form ? (uint64_t) (uint32_t) dst2_bi.device_address
+                                            : dst2_bi.device_address;
+        const uint64_t dst_dev  = dst2_bi.device_address;  // out-of-band readback address
+        const uint32_t qids[4]  = { 8u, 12u, 48u, 52u };    // EDMA, 4 channels (5+ time out)
+        const uint64_t pkt      = 64u * 1024u;              // 64 KiB packets (proven)
+        const uint64_t slice    = (((uint64_t) payload / 4u) / pkt) * pkt;
+        const size_t   stride   = 0x10000u;                 // 64 KiB per CB
+        const size_t   cbimg_bytes = stride * 4u;           // 256 KiB total
+
+        void *           cbb = nullptr, * cbst = nullptr;
+        scal_buffer_info cbb_bi{}, cbst_bi{};
+        const bool cb_ok = alloc_buf(dp, cbimg_bytes, &cbb) == 0 && cbb != nullptr &&
+                           buf_info(cbb, &cbb_bi) == 0 && cbb_bi.device_address != 0 &&
+                           alloc_buf(hp, cbimg_bytes, &cbst) == 0 && cbst != nullptr &&
+                           buf_info(cbst, &cbst_bi) == 0 && cbst_bi.host_address != nullptr &&
+                           cbst_bi.device_address != 0;
+        if (!cb_ok) {
+            printf("[H637 FAIL] rawedma CB buffers (hbm %p host %p) — no submit made\n", cbb, cbst);
+            return finish(1);
+        }
+
+        std::vector<uint8_t> cbimg(cbimg_bytes, 0);
+        uint32_t             cb_sizes[4] = {};
+        bool                 build_ok    = true;
+        for (uint32_t i = 0; i < 4; i++) {
+            cb::builder    b;
+            const uint64_t lo = (uint64_t) i * slice;
+            const uint64_t hi = (i == 3) ? (uint64_t) payload : lo + slice;  // last takes the rest
+            for (uint64_t o = lo; o < hi; o += pkt) {
+                const uint32_t n = (uint32_t) std::min<uint64_t>(pkt, hi - o);
+                b.lin_dma(src_xfer + o, dst_xfer + o, n, cb::barrier::none);
+            }
+            b.align_to(64);
+            cb_sizes[i] = (uint32_t) b.bytes().size();
+            build_ok    = build_ok && cb_sizes[i] <= stride;
+            if (build_ok) {
+                memcpy(cbimg.data() + i * stride, b.bytes().data(), cb_sizes[i]);
+            }
+        }
+        if (!build_ok) {
+            printf("[H637 FAIL] rawedma CB build overflow — no submit made\n");
+            return finish(1);
+        }
+        memcpy(cbst_bi.host_address, cbimg.data(), cbimg_bytes);
+        printf("[H637] rawedma pool=%s form=%s src 0x%llx -> dst 0x%llx | qids 8/12/48/52 | "
+               "%zu MiB in %llu KiB packets | CBs %u/%u/%u/%u B\n",
+               global_pool ? "global_hbm" : "hbm_shared", core_form ? "core" : "dev",
+               (unsigned long long) src_xfer, (unsigned long long) dst_xfer, payload >> 20,
+               (unsigned long long) (pkt >> 10), cb_sizes[0], cb_sizes[1], cb_sizes[2], cb_sizes[3]);
+
+        // publish the CB image into pool HBM with scal PDMA h2d (the h627 path)
+        if (!run_copy(SCHED_GROUP_PDMA_TX_DATA, cbst_bi.device_address, cbb_bi.device_address,
+                      cbimg_bytes, 1, "PDMA-h2d", "cb-img", timeout_us)) {
+            printf("[H637 FAIL] rawedma CB publish — no submit made\n");
+            return finish(1);
+        }
+        {
+            uint8_t back[0x4000];
+            bool    landed = true;
+            for (size_t off = 0; off < cbimg_bytes && landed; off += 0x4000u) {
+                const uint32_t n = (uint32_t) std::min<size_t>(0x4000u, cbimg_bytes - off);
+                landed = gaudi_cfg_read_block(fd, cbb_bi.device_address + off, back, n) &&
+                         memcmp(back, cbimg.data() + off, n) == 0;
+            }
+            printf("[H637] rawedma CB image read back %s\n", landed ? "MATCH" : "MISMATCH");
+            if (!landed) {
+                printf("[H637 FAIL] CB image did not land — no submit made\n");
+                return finish(1);
+            }
+        }
+
+        // source pattern check (d2h while the pdma_rx stream is still clean)
+        {
+            std::vector<uint8_t> got(0x4000u, 0);
+            const bool           rb = d2h(src2_bi.device_address, got.data(), (uint32_t) got.size());
+            printf("[H637] rawedma source pattern (head 16KiB): %s\n",
+                   rb ? (memcmp(got.data(), S, got.size()) == 0 ? "MATCH" : "MISMATCH") : "not read");
+        }
+
+        hlthunk_session::cb_at cbs[4];
+        for (uint32_t i = 0; i < 4; i++) {
+            cbs[i] = { cbb_bi.device_address + (uint64_t) i * stride, cb_sizes[i], qids[i] };
+        }
+
+        const uint32_t wait_ms = env_u32("GAUDI_H637_WAIT_MS", 200u);
+        const uint32_t poll_ms = env_u32("GAUDI_H637_POLL_MS", 3000u);
+        const auto     t0      = std::chrono::steady_clock::now();
+        const uint64_t seq     = rq->submit_at_group(cbs, 4);
+
+        // poll the window tail until it carries the pattern; that time bounds the
+        // copy's landing (a wait() cannot: the CS never credits after scal_init)
+        bool   tail_landed = false;
+        double land        = -1.0;
+        uint32_t polls     = 0;
+        {
+            const auto deadline = t0 + std::chrono::milliseconds(poll_ms);
+            while (seq != 0 && std::chrono::steady_clock::now() < deadline) {
+                uint8_t    back[4096];
+                const size_t toff = (size_t) payload - sizeof(back);
+                ++polls;
+                if (gaudi_cfg_read_block(fd, dst_dev + toff, back, (uint32_t) sizeof(back)) &&
+                    memcmp(back, S + (toff % tile), sizeof(back)) == 0) {
+                    tail_landed = true;
+                    land = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    break;
+                }
+            }
+        }
+        // the completion question, probed AFTER the landing so it cannot inflate land
+        uint32_t   st       = 0;
+        const bool credited = seq != 0 && rq->wait(seq, (uint64_t) wait_ms * 1000u, &st);
+        const double gbs    = (land > 0.0) ? ((double) payload / land) / 1e9 : 0.0;
+        printf("[H637] EDMA-raw pool=%s dst=%s %zu MiB | submit=%s wait=%s st=%u | "
+               "land<=%.3f ms (%u polls) | rate %s%.1f GB/s\n",
+               global_pool ? "global_hbm" : "hbm_shared", core_form ? "core" : "dev", payload >> 20,
+               seq != 0 ? "ok" : "REJECTED", credited ? "CREDIT" : "NO-CREDIT", st,
+               land > 0.0 ? land * 1e3 : -1.0, polls, credited ? "=" : ">=", gbs);
+
+        // byte-for-byte across the window, out-of-band (READBLOCK)
+        const size_t nchk  = 0x4000u;
+        const size_t checks[3] = { 0, payload / 2, payload - nchk };
+        bool         all_match = true;
+        for (int k = 0; k < 3; k++) {
+            uint8_t    back[0x4000];
+            const bool rb = gaudi_cfg_read_block(fd, dst_dev + checks[k], back, (uint32_t) nchk);
+            const bool m  = rb && memcmp(back, S + (checks[k] % tile), nchk) == 0;
+            all_match     = all_match && m;
+            printf("[H637] rawedma dst @%zu MiB: %s\n", checks[k] >> 20,
+                   rb ? (m ? "MATCH" : "MISMATCH") : "not read");
+        }
+        {
+            uint8_t    back[4096];
+            const size_t toff = (size_t) payload - sizeof(back);
+            const bool rb = gaudi_cfg_read_block(fd, dst_dev + toff, back, (uint32_t) sizeof(back));
+            const bool m  = rb && memcmp(back, S + (toff % tile), sizeof(back)) == 0;
+            all_match     = all_match && m;
+            printf("[H637] rawedma dst [last 4KiB]: %s\n", rb ? (m ? "MATCH" : "MISMATCH") : "not read");
+        }
+        printf("[H637 %s] rawedma: raw QMAN EDMA %s the %s pool's %s (rate %s%.1f GB/s, "
+               "completion %s)\n", all_match ? "PASS" : "FAIL", all_match ? "WROTE" : "did NOT write",
+               global_pool ? "global_hbm" : "hbm_shared", core_form ? "core VA" : "device VA",
+               credited ? "=" : ">=", gbs, credited ? "credited" : "NO-CREDIT");
+        (void) tail_landed;
+        return finish(all_match ? 0 : 2);
+    }
+
+
+    printf("[H637 FAIL] unknown arm '%s' (ceiling|fill|edma|rawedma)\n", arm_s);
     return finish(2);
 }
 
