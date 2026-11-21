@@ -18585,48 +18585,68 @@ int rung_mme_scal_carrier() {
     // form A (one recipe base, no release barrier) is 20 B shorter than E1
     const uint32_t want_np = launch.e1.form_a ? (ecb::LAUNCH_PROGRAM_E1_SIZE - 20u)
                                               : ecb::LAUNCH_PROGRAM_E1_SIZE;
+    // h627.27: a repeat launch. GAUDI_MCARR_REPS=N emits rep 0 in full and N-1
+    // following reps WITHOUT the alloc unit or the release barrier — the shape
+    // the fixture's append_launch_formA emits (with_alloc = r == 0) and whose
+    // completion delta it measures as N (h495_sob_probe.c:1567, 1963).
+    const uint32_t reps = std::max<unsigned>(1u, env_u32("GAUDI_MCARR_REPS", 1));
     uint32_t np;
     if (ringplace) {
         // build into a scratch, then place packet by packet with straddle padding.
-        // h627.17: `off` ends up PAST the program, so np must be the span it
+        // h627.17: `off` ends up PAST the programme, so np must be the span it
         // actually covered and `off` must be rewound to the first byte — the
         // submit below is `off + np` and the hex print is at `off`. The h627.16
-        // arm got both wrong: it placed an 88-B program at 216..304 and then
+        // arm got both wrong: it placed an 88-B programme at 216..304 and then
         // submitted 384 B, so the last 80 B of every ring-place run were
         // untouched ring (zeros = opcode 0) instead of the fixture's 304-B PI.
-        uint8_t        tmp[128] = {};
-        const uint32_t n_tmp    = ecb::build_compute_launch(tmp, sizeof(tmp), launch);
-        const unsigned sz[7]    = { 24u, 8u, 12u, 12u, 8u, 4u, 12u };
+        const unsigned sz_full[7] = { 24u, 8u, 12u, 12u, 8u, 4u, 12u };
+        const unsigned sz_rep[5]  = { 24u, 8u, 12u, 8u, 4u };
         const uint32_t prog_start = off;
-        unsigned       so = 0, n = 0, npad = 0;
-        for (unsigned k = 0; k < 7 && so + sz[k] <= n_tmp; ++k) {
-            if ((off % align) + sz[k] > align) {
-                const unsigned rem = align - (off % align);
-                memset(P + off, 0, rem);
-                if (rem >= 4) {
-                    const uint32_t nop = sched_nop_word((rem - 4) / 4);
-                    memcpy(P + off, &nop, 4);
-                }
-                printf("[MCARR] ring pad %u B -> a sched NOP (0x%08x)\n", rem, sched_nop_word((rem - 4) / 4));
-                off += rem;
-                npad += rem;
+        unsigned       n = 0, npad = 0;
+        for (uint32_t rep = 0; rep < reps; ++rep) {
+            ecb::compute_launch lr    = launch;
+            lr.e1.rep_following       = rep == 0 ? 0u : 1u;
+            const uint32_t    want_rep = rep == 0 ? want_np : ecb::LAUNCH_PROGRAM_E1_REP_SIZE;
+            uint8_t           tmp[128] = {};
+            const uint32_t    n_tmp    = ecb::build_compute_launch(tmp, sizeof(tmp), lr);
+            if (n_tmp != want_rep) {
+                printf("[MCARR FAIL] launch build rep %u (%u B, want %u) — no launch\n", rep, n_tmp,
+                       want_rep);
+                return finish(1);
             }
-            memcpy(P + off, tmp + so, sz[k]);
-            off += sz[k];
-            so += sz[k];
-            n += sz[k];
-        }
-        if (n != want_np) {
-            printf("[MCARR FAIL] launch build (%u B of packets, want %u) — no launch\n", n, want_np);
-            return finish(1);
+            const unsigned * sz = rep == 0 ? sz_full : sz_rep;
+            const unsigned   npk = rep == 0 ? 7u : 5u;
+            unsigned         so  = 0;
+            for (unsigned k = 0; k < npk; ++k) {
+                if ((off % align) + sz[k] > align) {
+                    const unsigned rem = align - (off % align);
+                    memset(P + off, 0, rem);
+                    if (rem >= 4) {
+                        const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                        memcpy(P + off, &nop, 4);
+                    }
+                    printf("[MCARR] ring pad %u B -> a sched NOP (0x%08x)\n", rem, sched_nop_word((rem - 4) / 4));
+                    off += rem;
+                    npad += rem;
+                }
+                memcpy(P + off, tmp + so, sz[k]);
+                off += sz[k];
+                so += sz[k];
+                n += sz[k];
+            }
         }
         np  = off - prog_start;  // packets + straddle pads: the span to submit
         off = prog_start;        // ... and the first byte of it
-        printf("[MCARR] ring-place: %u B span = %u B of packets + %u B of straddle NOP\n", np, n, npad);
+        printf("[MCARR] ring-place: %u B span, %u B of packets in %u rep(s) + %u B of straddle NOP\n", np,
+               n, reps, npad);
     } else {
         np = ecb::build_compute_launch(P + off, CCB_BYTES - off, launch);
         if (np != want_np) {
             printf("[MCARR FAIL] launch build (%u B, want %u) — no launch\n", np, want_np);
+            return finish(1);
+        }
+        if (reps != 1) {
+            printf("[MCARR FAIL] GAUDI_MCARR_REPS=%u needs GAUDI_MCARR_RINGPLACE=1 — no launch\n", reps);
             return finish(1);
         }
     }
@@ -18665,12 +18685,12 @@ int rung_mme_scal_carrier() {
     unsigned long long     wall   = 0;
     if (lrc == 0) {
         const auto ws = std::chrono::steady_clock::now();
-        lw            = cg_wait(cg, target + 1, 5000000);  // target PDMA signals + one launch credit
+        lw            = cg_wait(cg, target + reps, 5000000);  // target PDMA signals + one launch credit
         wall          = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - ws)
                     .count();
     }
-    printf("[MCARR] launch wait rc=%d (target %u) wall %llu us\n", lw, target + 1, wall);
+    printf("[MCARR] launch wait rc=%d (target %u) wall %llu us\n", lw, target + reps, wall);
     // h627.20: the ring's producer index must NEVER go backwards. `off` still
     // points at the first byte of the launch programme (the ring-place branch
     // rewinds it so `off + np` names its end); everything after this point has to
@@ -18678,7 +18698,7 @@ int rung_mme_scal_carrier() {
     // lands behind the 304 the launch already published and the d2h silently
     // returns the host stage's stale copy of the input.
     off += np;
-    ++target;  // the launch's own completion credit
+    target += reps;  // the launch's own completion credit
     uint32_t after[sizeof(ww) / sizeof(ww[0])] = {};
     for (size_t i = 0; i < sizeof(ww) / sizeof(ww[0]); ++i) {
         gaudi_cfg_read(fd, ww[i].base + ww[i].off, &after[i]);

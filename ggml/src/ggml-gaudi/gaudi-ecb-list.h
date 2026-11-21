@@ -253,6 +253,11 @@ struct e1_program {
     // recipe base and NO release-only barrier. form_a = 1 selects exactly that
     // (60 B) instead of the full E1 form (80 B).
     uint32_t form_a  = 0;
+    // h627.27: a repeat launch. The fixture's append_launch_formA emits the
+    // alloc unit ONLY for rep 0 (`with_alloc = r == 0`, h495_sob_probe.c:1567),
+    // so reps 1..N-1 are the recipe + NOP + dispatch + barrier + FENCE_INC and
+    // nothing else (56 B). One alloc unit, N dispatches, one submit.
+    uint32_t rep_following = 0;
     uint64_t recipe_base2 = 0;                 // second base; E1 uses recipe_base
     uint32_t recipe_base_index2 = RECIPE_IDX_DYNAMIC;  // 2
     uint32_t release_cg_index = 0;             // trailing release-only barrier
@@ -303,6 +308,11 @@ constexpr uint32_t FENCE_INC_IMMEDIATE_BYTES = 4;
 constexpr uint32_t LAUNCH_PROGRAM_E1_SIZE =
     E1_UPDATE_WORDS * 4 + E1_NOP_BYTES + ALLOC_BARRIER_V2_WORDS * 4 + SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4 +
     DISPATCH_BARRIER_WORDS * 4 + FENCE_INC_IMMEDIATE_BYTES + ALLOC_BARRIER_V2_WORDS * 4;  // 24+8+12+12+8+4+12
+// h627.27 — a following rep of a repeat launch: the same packet sequence with no
+// alloc unit and no release-only barrier (56 B).
+constexpr uint32_t LAUNCH_PROGRAM_E1_REP_SIZE =
+    E1_UPDATE_WORDS * 4 + E1_NOP_BYTES + SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4 +
+    DISPATCH_BARRIER_WORDS * 4 + FENCE_INC_IMMEDIATE_BYTES;  // 24+8+12+8+4
 
 // Write one FENCE_INC_IMMEDIATE (4 B: opcode 4, fence count/index 0). Returns
 // the bytes written, 0 on error.
