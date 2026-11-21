@@ -66,6 +66,12 @@ set(ELF_MANIFEST_ROWS
     # (0,0) + counter 0). Card-only probe, loaded by name
     # (GGML_GAUDI_CPY_PACKED_KERNEL=ggml_copy_packed_f32_sqz0probe).
     "copy_packed_f32_sqz0probe|0|0|-||-1||||1"
+    # h570: the q4_K / Q8_0 -> f16 dequant pass probes (bodies live under
+    # kernels/tests/). Card-only, loaded by name from the dequant_perf rung
+    # (h570/h571 probes `ls kernels/dequant_pass{,_q8}_gaudi2.o`); no glue
+    # blob, no sim test by design.
+    "dequant_pass|1|0|-||-1||||1"
+    "dequant_pass_q8|1|0|-||-1||||1"
     "flash_attn_ext_f32|1|1|generic|flash_attn_ext_f32|18|ggml_flash_attn_ext_f32_gaudi2|instantiate_flash_attn_ext_f32||1"
     "flash_attn_ext_f32_abl_kv|0|0|-||-1||||1"
     "flash_attn_ext_f32_abl_red|0|0|-||-1||||1"
@@ -249,6 +255,10 @@ set(ELF_MANIFEST_ROWS
     "imac_probe|1|0|-||-1||||1"
     "k35_probe|1|1|generic|k35_probe|37|ggml_k35_probe|instantiate_k35_probe||1"
     "ld_probe|1|1|generic|ld_probe|30|ggml_ld_probe|instantiate_ld_probe||1"
+    # h572: the TPC->MME chain probe's producer body (kernels/tests/). Card-only,
+    # loaded by name from the mme_chain rung (the h572 probe `ls kernels/
+    # mme_chain_gaudi2.o`); no glue blob, no sim test by design.
+    "mme_chain|1|0|-||-1||||1"
     "mul_f32|1|1|generic|mul_f32|11|ggml_mul_f32_gaudi2|instantiate_mul_f32||1"
     "pad_probe|1|0|-||-1||||1"
     "quantize_q8_1|1|1|generic|quantize_q8_1|7|ggml_quantize_q8_1_gaudi2|instantiate_quantize_q8_1||1"
@@ -292,8 +302,14 @@ set(ELF_MANIFEST_ROWS
 # Rows are sorted by NAME. Do NOT list a knob that compose forwards (the
 # checker rejects the contradiction) or that nothing reads (stale entry).
 # Runtime card-experiment seams belong in docker-compose-run.yml instead.
+#
+# h604's GAUDI_DEBUG_SKIP_LINEAR_RANGES is NOT a row (removed h629): it is a
+# presence-only getenv on a vendor name (vendor/mme/mme/src/gaudi/mme_agu_stat.cpp:531)
+# that SKIPS the AGU linear-range stats, so forwarding it would change the
+# emitted geometry -- never a compose seam. The scan matches GGML_GAUDI_* only,
+# so a `GAUDI_` name can never be a live read here; it is recorded as a comment,
+# not a classification, because a classification nothing reads is stale.
 set(ENV_UNFORWARDED_OK
-    "GAUDI_DEBUG_SKIP_LINEAR_RANGES | vendor debug escape hatch (vendor/mme/mme/src/gaudi/mme_agu_stat.cpp:531); presence-only getenv that SKIPS the AGU linear-range stats, so forwarding it would change the emitted geometry -- never a compose seam (h604)"
     "GGML_GAUDI_BUFFER_ALIGNMENT | compile-time 256-byte define (ggml-gaudi.cpp:106); not an env read"
     "GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:219); not an env read"
     "GGML_GAUDI_GDN_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:217); not an env read"
