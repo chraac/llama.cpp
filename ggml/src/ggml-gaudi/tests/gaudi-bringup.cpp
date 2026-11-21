@@ -23635,6 +23635,771 @@ void usage() {
 
 } // namespace
 
+// ── h696: the mixed-group execution arm — MME + TPC + PDMA on one scal program ─
+//
+// Does ONE scal compute0 program carrying (per GAUDI_H696_CELL):
+//   mme      : the proven E1 MME carrier (one group, target 5) — control
+//   tpc      : one TPC engine-group dispatch of a REAL add_f32 CB — control
+//   mix      : MME (g0) + TPC (g1) under ONE alloc barrier + one dispatch
+//              barrier over {MME,TPC} — the first mixed arm
+//   pdma_grp : mix + PDMA as a THIRD barrier group (the plan's untested form)
+//   pdma_sig : mix + a signal_to_cg PDMA packet appended to the same program
+//              (the vendor's join form; +1 CG credit for the signal)
+// retire on ONE scal_completion_group_wait credit, with every destination
+// byte-verified non-vacuously? RETIRES iff the one-credit contract holds AND
+// every destination moved off its distinct pre-fill.
+//
+// Vendor-corrected split (§11.155): the ALLOC barrier carries the TARGET (and,
+// in the vendor's executed form, an EMPTY group array, n=0); the DISPATCH
+// barrier names the compute groups; the CG credits ONE per submission plus ONE
+// per signal_to_cg PDMA packet. The program is assembled from the existing
+// emitters (sched_write_update_recipe_base / build_alloc_barrier_v2 /
+// sched_dispatch_ecb_list_word* / build_dispatch_barrier / build_fence_inc_immediate)
+// — gaudi-ecb-list.* semantics are untouched.
+//
+// Destinations, each pre-filled DISTINCT and byte-checked after the launch:
+//   MME  -> C  = A*B^T (fp16 GEMM 512x256x256 vs a host reference; C-in = 0x7E00)
+//   TPC  -> to = ta + tb (add_f32; ta=1.5 tb=2.25 -> 3.75; to-in = -1.0)
+//   PDMA -> dst = the staged pattern (src on host_shared; dst-in = 0xA5)
+// Prints VACUOUS when a destination still holds its pre-fill.
+int rung_h696_mixed() {
+    using namespace ggml::gaudi;
+
+    constexpr uint32_t REGION_BYTES = 0x10000u;
+    constexpr size_t   STAGE_BYTES  = 1u << 20;
+    constexpr uint32_t CCB_BYTES    = 0x10000u;
+    // region image layout (recipe_base = region device VA + RECIPE_OFF)
+    constexpr uint32_t RECIPE_OFF   = 0x8000u;
+    constexpr uint32_t DYN_OFF      = 0x8400u;  // MME dynamic (256-B 2chunk shell)
+    constexpr uint32_t STAT_OFF     = 0x8500u;  // MME static pair (2 x 256 B)
+    constexpr uint32_t CB0_OFF      = 0x8820u;  // RECIPE_OFF + 0x820
+    constexpr uint32_t CB1_OFF      = 0x8C20u;  // RECIPE_OFF + 0xC20
+    constexpr uint32_t TPC_DYN_OFF  = 0x9000u;  // TPC dynamic (256-B)
+    constexpr uint32_t TPC_STAT_OFF = 0x9100u;  // TPC static (256-B, one desc)
+    constexpr uint32_t TPC_CB_OFF   = 0x9200u;  // TPC QMAN CB
+
+    const char * cell_env = getenv("GAUDI_H696_CELL");
+    const std::string cell = cell_env != nullptr && cell_env[0] != '\0' ? cell_env : std::string("mix");
+    const bool do_mme      = cell == "mme" || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
+    const bool do_tpc      = cell == "tpc" || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
+    const bool do_pdma_grp = cell == "pdma_grp";
+    const bool do_pdma_sig = cell == "pdma_sig";
+    if (!do_mme && !do_tpc) {
+        printf("[H696 FAIL] unknown GAUDI_H696_CELL '%s' (mme|tpc|mix|pdma_grp|pdma_sig)\n", cell.c_str());
+        return 2;
+    }
+    if (on_stub()) {
+        printf("[H696] card-only rung: the stub has no scal runtime, MME or TPC\n");
+        return 1;
+    }
+    printf("[H696] cell=%s (mme=%d tpc=%d pdma_grp=%d pdma_sig=%d)\n", cell.c_str(), do_mme, do_tpc,
+           do_pdma_grp, do_pdma_sig);
+
+    // ---- 0. the scal runtime -------------------------------------------------
+    dlopen("libhl_logger.so", RTLD_NOW | RTLD_GLOBAL);
+    void * hscal = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
+    if (hscal == nullptr) {
+        printf("[H696 FAIL] libscal.so not loadable (%s) — no submit made\n", dlerror());
+        return 1;
+    }
+    using scal_init_fn     = int (*)(int, const char *, void **, void *);
+    using scal_destroy_fn  = int (*)(void *);
+    using scal_get_pool_fn = int (*)(void *, const char *, void **);
+    using scal_alloc_fn    = int (*)(void *, uint64_t, void **);
+    using scal_info_fn     = int (*)(void *, void *);
+    using scal_geth_fn     = int (*)(void *, const char *, void **);
+    using scal_prio_fn     = int (*)(void *, unsigned);
+    using scal_setbuf_fn   = int (*)(void *, void *);
+    using scal_sinfo_fn    = int (*)(void *, h295_scal_stream_info *);
+    using scal_cginfo_fn   = int (*)(void *, h295_scal_cg_info *);
+    using scal_cinfo_fn    = int (*)(void *, void *);
+    using scal_submit_fn   = int (*)(void *, unsigned, unsigned);
+    using scal_cgwait_fn   = int (*)(void *, uint64_t, uint64_t);
+    auto scal_init     = (scal_init_fn) dlsym(hscal, "scal_init");
+    auto scal_destroy  = (scal_destroy_fn) dlsym(hscal, "scal_destroy");
+    auto get_pool      = (scal_get_pool_fn) dlsym(hscal, "scal_get_pool_handle_by_name");
+    auto alloc_buf     = (scal_alloc_fn) dlsym(hscal, "scal_allocate_buffer");
+    auto buf_info      = (scal_info_fn) dlsym(hscal, "scal_buffer_get_info");
+    auto get_stream    = (scal_geth_fn) dlsym(hscal, "scal_get_stream_handle_by_name");
+    auto get_cluster   = (scal_geth_fn) dlsym(hscal, "scal_get_cluster_handle_by_name");
+    auto cluster_info  = (scal_cinfo_fn) dlsym(hscal, "scal_cluster_get_info");
+    auto stream_prio   = (scal_prio_fn) dlsym(hscal, "scal_stream_set_priority");
+    auto stream_setbuf = (scal_setbuf_fn) dlsym(hscal, "scal_stream_set_commands_buffer");
+    auto stream_info   = (scal_sinfo_fn) dlsym(hscal, "scal_stream_get_info");
+    auto get_cg        = (scal_geth_fn) dlsym(hscal, "scal_get_completion_group_handle_by_name");
+    auto cg_info       = (scal_cginfo_fn) dlsym(hscal, "scal_completion_group_get_info");
+    auto stream_submit = (scal_submit_fn) dlsym(hscal, "scal_stream_submit");
+    auto cg_wait       = (scal_cgwait_fn) dlsym(hscal, "scal_completion_group_wait");
+    if (!scal_init || !scal_destroy || !get_pool || !alloc_buf || !buf_info || !get_stream || !get_cluster ||
+        !cluster_info || !stream_prio || !stream_setbuf || !stream_info || !get_cg || !cg_info ||
+        !stream_submit || !cg_wait) {
+        printf("[H696 FAIL] libscal.so lacks the init/stream/cluster/cg symbols — no submit made\n");
+        return 1;
+    }
+
+    // ---- 1. device + debug mode ---------------------------------------------
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[H696 FAIL] no device — no submit made\n");
+        return 1;
+    }
+    if (!gaudi_sched_arc_debug_mode_enter(fd)) {
+        printf("[H696 FAIL] debug mode — no submit made\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    void * sh = nullptr;
+    struct scal_buffer_info {
+        void *   pool;
+        uint32_t core_address;
+        void *   host_address;
+        uint64_t device_address;
+    };
+    auto finish = [&](int rc) {
+        if (sh != nullptr) {
+            const uint32_t settle_ms = env_u32("GAUDI_MCARR_SETTLE_MS", 0);
+            if (settle_ms != 0) {
+                usleep((useconds_t) settle_ms * 1000u);
+            }
+            if (env_u32("GAUDI_MCARR_NODESTROY", 0) == 0) {
+                scal_destroy(sh);
+            }
+            sh = nullptr;
+        }
+        hlthunk_close(fd);
+        return rc;
+    };
+
+    const int init_rc = scal_init(fd, ":/default.json", &sh, nullptr);
+    printf("[H696] scal_init rc=%d\n", init_rc);
+    if (init_rc != 0) {
+        printf("[H696 FAIL] scal_init refused — no submit made\n");
+        return finish(1);
+    }
+
+    // ---- 2. pools + buffers --------------------------------------------------
+    void * hp = nullptr, * dp = nullptr, * gp = nullptr;
+    void * ccb = nullptr, * stage = nullptr, * region = nullptr, * opbuf = nullptr;
+    void * ccb_rx = nullptr;
+    scal_buffer_info ccb_bi{}, stage_bi{}, reg_bi{}, op_bi{}, ccb_rx_bi{};
+    // MME operands: A 512x256, B 256x256, C 512x256, f16, from scal's global_hbm.
+    // TPC operands: ta/tb/to 256 f32 each + kernel .text, from global_hbm too.
+    const uint32_t M = 512, N = 256, K = 256;
+    const size_t a_bytes = (size_t) M * K * 2u, b_bytes = (size_t) N * K * 2u, c_bytes = (size_t) M * N * 2u;
+    const uint32_t tn = 256;
+    const size_t t_bytes = (size_t) tn * 4u;
+    const size_t mme_op_bytes = a_bytes + b_bytes + c_bytes;
+    const char * image_path = getenv("GAUDI_MCARR_IMAGE");
+    const bool pools_ok = get_pool(sh, "host_shared", &hp) == 0 && hp != nullptr &&
+                          get_pool(sh, "hbm_shared", &dp) == 0 && dp != nullptr &&
+                          get_pool(sh, "global_hbm", &gp) == 0 && gp != nullptr;
+    const bool base_ok = pools_ok && alloc_buf(hp, CCB_BYTES, &ccb) == 0 && ccb != nullptr &&
+                         alloc_buf(hp, STAGE_BYTES, &stage) == 0 && stage != nullptr &&
+                         alloc_buf(hp, CCB_BYTES, &ccb_rx) == 0 && ccb_rx != nullptr &&
+                         alloc_buf(dp, REGION_BYTES, &region) == 0 && region != nullptr &&
+                         buf_info(ccb, &ccb_bi) == 0 && buf_info(stage, &stage_bi) == 0 &&
+                         buf_info(ccb_rx, &ccb_rx_bi) == 0 && buf_info(region, &reg_bi) == 0 &&
+                         ccb_bi.host_address != nullptr && stage_bi.host_address != nullptr &&
+                         ccb_rx_bi.host_address != nullptr && reg_bi.core_address != 0 && reg_bi.device_address != 0;
+    if (!base_ok) {
+        printf("[H696 FAIL] scal pool/buffers — no submit made\n");
+        return finish(1);
+    }
+    // one global_hbm buffer carved: A | B | C | ta | tb | to | pdma_dst | kernel
+    const size_t pdma_dst_off = 3 * t_bytes;
+    const size_t kernel_off   = pdma_dst_off + 4096u;
+    const size_t op_bytes     = kernel_off + 0x20000u;  // kernel .text room
+    const bool op_ok = alloc_buf(gp, op_bytes, &opbuf) == 0 && opbuf != nullptr && buf_info(opbuf, &op_bi) == 0 &&
+                       op_bi.device_address != 0;
+    if (!op_ok) {
+        printf("[H696 FAIL] scal global_hbm operand alloc (%zu B) — no submit made\n", op_bytes);
+        return finish(1);
+    }
+    const uint64_t op_dev = op_bi.device_address;
+    const uint64_t a_va = op_dev, b_va = op_dev + a_bytes, c_va = op_dev + a_bytes + b_bytes;
+    const uint64_t ta_va = op_dev + mme_op_bytes, tb_va = ta_va + t_bytes, to_va = tb_va + t_bytes;
+    const uint64_t pdma_dst_va = op_dev + mme_op_bytes + pdma_dst_off;
+    const uint64_t k_va        = op_dev + mme_op_bytes + kernel_off;
+    const uint64_t reg_dev  = reg_bi.device_address;
+    const uint32_t reg_core = reg_bi.core_address;
+
+    // ---- 3. compute0 stream + completion group (+ pdma_rx d2h) --------------
+    void * cg = nullptr, * st = nullptr, * st_rx = nullptr, * cg_rx = nullptr;
+    h295_scal_cg_info cgi{}, cgi_rx{};
+    h295_scal_stream_info si{}, si_rx{};
+    if (get_cg(sh, "compute_completion_queue0", &cg) != 0 || cg == nullptr || cg_info(cg, &cgi) != 0 ||
+        get_stream(sh, "compute0", &st) != 0 || st == nullptr || stream_prio(st, 1) != 0 ||
+        stream_setbuf(st, ccb) != 0 || stream_info(st, &si) != 0) {
+        printf("[H696 FAIL] compute0 stream / completion group — no submit made\n");
+        return finish(1);
+    }
+    const char * rx_name = nullptr;
+    if (get_stream(sh, "pdma_rx0", &st_rx) == 0 && st_rx != nullptr) {
+        rx_name = "pdma_rx0";
+    } else if (get_stream(sh, "pdma_rx", &st_rx) == 0 && st_rx != nullptr) {
+        rx_name = "pdma_rx";
+    }
+    bool rx_ok = rx_name != nullptr && stream_setbuf(st_rx, ccb_rx) == 0 && stream_info(st_rx, &si_rx) == 0 &&
+                 get_cg(sh, "pdma_rx_completion_queue0", &cg_rx) == 0 && cg_rx != nullptr && cg_info(cg_rx, &cgi_rx) == 0;
+    if (rx_ok) {
+        memset(ccb_rx_bi.host_address, 0, CCB_BYTES);
+    }
+    printf("[H696] compute0 cg idx=%u sub_align=%u cmd_align=%u | d2h '%s' %s\n", cgi.index_in_scheduler,
+           si.submission_alignment, si.command_alignment, rx_name != nullptr ? rx_name : "-",
+           rx_ok ? "READY" : "unavailable");
+    if (!rx_ok) {
+        printf("[H696] WARNING: no pdma_rx d2h; destination readback unavailable\n");
+    }
+
+    // cluster completions (the vendor target = force_order + sum(numCompletions))
+    struct h696_cluster { const char * name; void * engines[69]; unsigned numEngines; unsigned numCompletions; };
+    auto cluster_nc = [&](const char * name, unsigned & nc) -> bool {
+        void * ch = nullptr;
+        h696_cluster ci{};
+        if (get_cluster(sh, name, &ch) != 0 || ch == nullptr || cluster_info(ch, &ci) != 0) {
+            return false;
+        }
+        nc = ci.numCompletions;
+        printf("[H696] cluster %-12s engines=%u numCompletions=%u\n", name, ci.numEngines, ci.numCompletions);
+        return true;
+    };
+    unsigned mme_nc = 0, tpc_nc = 0, pdma_nc = 0;
+    const bool mme_nc_ok = cluster_nc("mme", mme_nc);
+    const bool tpc_nc_ok = cluster_nc("compute_tpc", tpc_nc);
+    const bool pdma_nc_ok = do_pdma_grp ? cluster_nc("compute_pdma_tx", pdma_nc) : false;
+    printf("[H696] cg force_order=%u | mme_nc=%u(%s) tpc_nc=%u(%s) pdma_nc=%u(%s)\n", (unsigned) cgi.force_order,
+           mme_nc, mme_nc_ok ? "q" : "-", tpc_nc, tpc_nc_ok ? "q" : "-", pdma_nc, pdma_nc_ok ? "q" : "-");
+
+    // ---- 4. the region image: MME CBs (+lists), TPC CB (+lists) -------------
+    // MME operands + host reference
+    std::vector<uint16_t> a16((size_t) M * K), b16((size_t) N * K), c16((size_t) M * N, 0x7E00u);
+    std::vector<float>    ref((size_t) M * N, 0.0f);
+    uint32_t seed = 0x9E3779B9u;
+    for (auto & v : a16) v = ggml_fp32_to_fp16(0.5f * mme_lcg(seed));
+    for (auto & v : b16) v = ggml_fp32_to_fp16(0.5f * mme_lcg(seed));
+    for (uint32_t i = 0; i < M; i++) {
+        for (uint32_t j = 0; j < N; j++) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; k++) {
+                acc += (double) ggml_fp16_to_fp32(a16[(size_t) i * K + k]) * (double) ggml_fp16_to_fp32(b16[(size_t) j * K + k]);
+            }
+            ref[(size_t) i * N + j] = (float) acc;
+        }
+    }
+    // TPC operands: ta=1.5, tb=2.25, to-in=-1.0 -> expect 3.75
+    std::vector<float> ta(tn, 1.5f), tb(tn, 2.25f), to_in(tn, -1.0f);
+    // TPC kernel ELF
+    char   kpath[512];
+    snprintf(kpath, sizeof(kpath), "%s/add_f32_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
+    const char * kenv = getenv("GAUDI_TPC_TEXT");
+    const char * kfile = kenv != nullptr && kenv[0] != '\0' ? kenv : (access(kpath, R_OK) == 0 ? kpath : "kernels/add_f32_gaudi2.o");
+    std::vector<uint8_t> elf_bytes;
+    tpc_elf              tpc{};
+    if (do_tpc) {
+        FILE * f = fopen(kfile, "rb");
+        if (f == nullptr) {
+            printf("[H696 FAIL] cannot open TPC kernel %s — no submit made\n", kfile);
+            return finish(1);
+        }
+        uint8_t chunk[4096];
+        size_t  n;
+        while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+            elf_bytes.insert(elf_bytes.end(), chunk, chunk + n);
+        }
+        fclose(f);
+        std::string kerr;
+        if (!load_tpc_elf(elf_bytes.data(), elf_bytes.size(), tpc, kerr)) {
+            printf("[H696 FAIL] %s: %s — no submit made\n", kfile, kerr.c_str());
+            return finish(1);
+        }
+        printf("[H696] TPC kernel %s .text %u B\n", tpc.kernel_name.c_str(), tpc.tpc_binary_size);
+        if ((size_t) tpc.tpc_binary_size > 0x20000u) {
+            printf("[H696 FAIL] TPC .text too large — no submit made\n");
+            return finish(1);
+        }
+    }
+
+    // the MME descriptor pair (bound operands) + 768-B CBs
+    uint8_t mme_cb[ggml::gaudi::mme::engine_nr][ggml::gaudi::mme::mme_cb_bytes];
+    if (do_mme) {
+        const uint32_t sob32 =
+            (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), 0x400) & 0xFFFFFFFFull);
+        ggml::gaudi::mme::desc_shape    shape = { M, N, K };
+        ggml::gaudi::mme::seam_operands ops   = { a_va, b_va, c_va, sob32, true };
+        ggml::gaudi::mme::seam_plan     plan;
+        std::string                     merr;
+        if (!ggml::gaudi::mme::plan_fp16_abt_pair(shape, reg_dev + RECIPE_OFF, 0x820, nullptr, 0, &plan, &merr) ||
+            !ggml::gaudi::mme::bind_seam_operands(&plan, ops, &merr)) {
+            printf("[H696 FAIL] MME plan/bind: %s — no submit made\n", merr.c_str());
+            return finish(1);
+        }
+        for (uint32_t e = 0; e < ggml::gaudi::mme::engine_nr; ++e) {
+            if (ggml::gaudi::mme::build_mme_cb(mme_cb[e], sizeof(mme_cb[e]), plan.desc[e]) !=
+                ggml::gaudi::mme::mme_cb_bytes) {
+                printf("[H696 FAIL] MME CB build — no submit made\n");
+                return finish(1);
+            }
+        }
+    }
+    // the TPC QMAN CB
+    std::vector<uint8_t> tpc_cb;
+    if (do_tpc) {
+        tpc::desc d = {};
+        d.tensors[0] = tpc::make_tensor_1d(ta_va, tn, 4);
+        d.tensors[1] = tpc::make_tensor_1d(tb_va, tn, 4);
+        d.tensors[2] = tpc::make_tensor_1d(to_va, tn, 4);
+        d.so.message = 0;
+        d.so.addr    = 0;  // the barrier credits; no per-engine SOB
+        d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
+        d.k.kernel_base_hi = (uint32_t) (k_va >> 32);
+        d.k.tid[0][0] = 0;
+        d.k.tid[0][1] = (tn + 63) / 64;
+        d.k.kernel_config = tpc::default_kernel_config(0);
+        d.k.kernel_id = 0;
+        cb::builder pb;
+        pb.reserve(4096);
+        tpc::build_program(pb, d, k_va, nullptr, 0, /*exec_eng_barrier=*/true);
+        pb.align_to(64);
+        tpc_cb = pb.bytes();
+        printf("[H696] TPC CB %zu B | static desc size=%zu off=0x%x cpu=0\n", tpc_cb.size(), tpc_cb.size(),
+               TPC_CB_OFF - RECIPE_OFF);
+    }
+
+    std::vector<uint8_t> image(REGION_BYTES, 0);
+    bool carrier_image = false;
+    if (image_path != nullptr && image_path[0] != '\0') {
+        FILE * f = fopen(image_path, "rb");
+        size_t n = f != nullptr ? fread(image.data(), 1, image.size(), f) : 0;
+        if (f != nullptr) {
+            fclose(f);
+        }
+        if (n != image.size()) {
+            printf("[H696 FAIL] carrier image %s: %zu/%zu B — no submit made\n", image_path, n, image.size());
+            return finish(1);
+        }
+        carrier_image = true;
+        printf("[H696] image seeded from CARRIER %s\n", image_path);
+        // the file is the PRISTINE capture: patch its two static descriptors to
+        // point at the 768-B CB we build (h495_sob_probe.c, §11.138)
+        constexpr uint32_t CB_AOFF = 0x820u;
+        uint32_t sd0, so0;
+        memcpy(&sd0, image.data() + STAT_OFF + 4, 4);
+        memcpy(&so0, image.data() + STAT_OFF + 8, 4);
+        sd0 = (sd0 & ~(0xFFu << 8));
+        sd0 = (sd0 & ~(0x1FFFu << 16)) | ((ggml::gaudi::mme::mme_cb_bytes & 0x1FFFu) << 16);
+        so0 = CB_AOFF;
+        memcpy(image.data() + STAT_OFF + 4, &sd0, 4);
+        memcpy(image.data() + STAT_OFF + 8, &so0, 4);
+        memcpy(image.data() + STAT_OFF + 0x100, image.data() + STAT_OFF, 0x100);
+        uint32_t sd1, so1;
+        memcpy(&sd1, image.data() + STAT_OFF + 0x104, 4);
+        memcpy(&so1, image.data() + STAT_OFF + 0x108, 4);
+        sd1 = (sd1 & ~(0xFFu << 8)) | (1u << 8);
+        sd1 = (sd1 & ~(0x1FFFu << 16)) | ((ggml::gaudi::mme::mme_cb_bytes & 0x1FFFu) << 16);
+        so1 = CB_AOFF + 0x400u;
+        memcpy(image.data() + STAT_OFF + 0x104, &sd1, 4);
+        memcpy(image.data() + STAT_OFF + 0x108, &so1, 4);
+    }
+    if (do_mme) {
+        // the CBs are always ours
+        memcpy(image.data() + CB0_OFF, mme_cb[0], ggml::gaudi::mme::mme_cb_bytes);
+        memcpy(image.data() + CB1_OFF, mme_cb[1], ggml::gaudi::mme::mme_cb_bytes);
+        if (!carrier_image) {
+            // synth: the WorkDist dynamic chunk + the 2-chunk static pair
+            memcpy(image.data() + DYN_OFF, H627_WORKDIST_DYN, sizeof(H627_WORKDIST_DYN));
+            memcpy(image.data() + RECIPE_OFF, H627_WORKDIST_CTXT, sizeof(H627_WORKDIST_CTXT));
+            if (ecb::build_static_pair_2chunk(image.data() + STAT_OFF, REGION_BYTES - STAT_OFF,
+                                              ggml::gaudi::mme::mme_cb_bytes, RECIPE_IDX_PATCHING, 0x820) == 0) {
+                printf("[H696 FAIL] MME ECB list build — no submit made\n");
+                return finish(1);
+            }
+        }
+    }
+    if (do_tpc) {
+        // 256-B dynamic shell + 256-B static list (one desc -> the TPC CB) + CB
+        if (ecb::build_dynamic_ecb_list_2chunk(image.data() + TPC_DYN_OFF, REGION_BYTES - TPC_DYN_OFF) == 0) {
+            printf("[H696 FAIL] TPC dynamic list — no submit made\n");
+            return finish(1);
+        }
+        const ecb::static_desc tsd = { (uint32_t) tpc_cb.size(), RECIPE_IDX_PATCHING, TPC_CB_OFF - RECIPE_OFF, 0 };
+        if (ecb::build_static_ecb_list_2chunk(image.data() + TPC_STAT_OFF,
+                                              REGION_BYTES - TPC_STAT_OFF, &tsd, 1) == 0) {
+            printf("[H696 FAIL] TPC static list — no submit made\n");
+            return finish(1);
+        }
+        memcpy(image.data() + TPC_CB_OFF, tpc_cb.data(), tpc_cb.size());
+    }
+
+    // ---- 5. the compute0 ring + publish -------------------------------------
+    uint8_t * P = (uint8_t *) ccb_bi.host_address;
+    uint8_t * S = (uint8_t *) stage_bi.host_address;
+    memset(P, 0, CCB_BYTES);
+    unsigned off = 0, target = 0, nr = 0;
+    const unsigned align = si.command_alignment != 0 ? si.command_alignment : 256u;
+    const unsigned sub_a = si.submission_alignment != 0 ? si.submission_alignment : 1u;
+    const unsigned psz   = (unsigned) sizeof(h295_pdma_pkt);
+    auto pdma_h2d = [&](const uint8_t * src, uint64_t dst, uint32_t len, const char * tag) -> bool {
+        unsigned c = 0;
+        while (c < len) {
+            const uint32_t n = (uint32_t) std::min<size_t>(STAGE_BYTES, (size_t) len - c);
+            memcpy(S, src + c, n);
+            auto place = [&]() {
+                if ((off % align) + psz <= align) {
+                    return;
+                }
+                const unsigned rem = align - (off % align);
+                memset(P + off, 0, rem);
+                if (rem >= 4) {
+                    const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                    memcpy(P + off, &nop, 4);
+                }
+                off += rem;
+            };
+            place();
+            h295_pdma_pkt * t = (h295_pdma_pkt *) (P + off);
+            memset(t, 0, psz);
+            t->d0            = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_TX_DATA << 5);
+            t->d1            = 1u << 18;
+            t->src_addr      = stage_bi.device_address;
+            t->dst_addr      = dst + c;
+            t->transfer_size = n;
+            off += psz;
+            place();
+            h295_pdma_pkt * b = (h295_pdma_pkt *) (P + off);
+            memset(b, 0, psz);
+            b->d0       = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_TX_DATA << 5) | (1u << 10);
+            b->d1       = 1u << 18;
+            b->pay_addr = cgi.index_in_scheduler;
+            off += psz;
+            target++;
+            const int rc = stream_submit(st, off, sub_a);
+            const int w  = (rc == 0) ? cg_wait(cg, target, 5000000) : -99;
+            const bool ok = (rc == 0 && w == 0);
+            printf("[H696] pdma %-8s #%u dst=0x%llx+0x%05x len=%u submit=%d wait=%d\n", tag, nr,
+                   (unsigned long long) dst, c, n, rc, w);
+            nr++;
+            if (!ok) {
+                return false;
+            }
+            c += n;
+        }
+        return true;
+    };
+
+    bool pub_ok = true;
+    // the whole image in one transfer (it carries the lists + CBs)
+    pub_ok = pub_ok && pdma_h2d(image.data(), reg_dev, REGION_BYTES, "image");
+    if (do_mme) {
+        pub_ok = pub_ok && pdma_h2d((const uint8_t *) a16.data(), a_va, (uint32_t) a_bytes, "A") &&
+                 pdma_h2d((const uint8_t *) b16.data(), b_va, (uint32_t) b_bytes, "B") &&
+                 pdma_h2d((const uint8_t *) c16.data(), c_va, (uint32_t) c_bytes, "C-in");
+    }
+    if (do_tpc) {
+        pub_ok = pub_ok && pdma_h2d((const uint8_t *) ta.data(), ta_va, (uint32_t) t_bytes, "ta") &&
+                 pdma_h2d((const uint8_t *) tb.data(), tb_va, (uint32_t) t_bytes, "tb") &&
+                 pdma_h2d((const uint8_t *) to_in.data(), to_va, (uint32_t) t_bytes, "to-in") &&
+                 pdma_h2d(tpc.tpc_binary, k_va, tpc.tpc_binary_size, "kernel");
+    }
+    // PDMA destination pre-fill (distinct 0xA5) + stage source (0x00..0xFF ramp)
+    std::vector<uint8_t> pdma_init(4096, 0xA5u), pdma_src(4096);
+    for (size_t i = 0; i < pdma_src.size(); i++) pdma_src[i] = (uint8_t) (i & 0xFF);
+    if (do_pdma_grp || do_pdma_sig) {
+        pub_ok = pub_ok && pdma_h2d(pdma_init.data(), pdma_dst_va, 4096, "pdma-in");
+    }
+    if (!pub_ok) {
+        printf("[H696 FAIL] publish did not land — no launch\n");
+        return finish(1);
+    }
+
+    // ---- 6. the program (assembled from the emitters) -----------------------
+    // print the published static descriptors so the bytes are in the log
+    if (do_mme) {
+        uint32_t sd0, so0, sd1, so1;
+        memcpy(&sd0, image.data() + STAT_OFF + 4, 4);
+        memcpy(&so0, image.data() + STAT_OFF + 8, 4);
+        memcpy(&sd1, image.data() + STAT_OFF + 0x104, 4);
+        memcpy(&so1, image.data() + STAT_OFF + 0x108, 4);
+        printf("[H696] MME static desc c0=%08x/%x c1=%08x/%x\n", sd0, so0, sd1, so1);
+    }
+
+    const bool emit_mme = do_mme;
+    const bool emit_tpc = do_tpc;
+    const uint32_t ngrp = (uint32_t) (emit_mme + emit_tpc + do_pdma_grp);
+    uint32_t abn = env_u32("GAUDI_H696_ABN", ngrp == 1 && emit_mme ? 1u : 0u);  // E1 control keeps n=1{MME}
+    // the target
+    uint32_t tw_target;
+    if (cell == "mme") {
+        tw_target = 5;  // the proven E1 MME target
+    } else if (cell == "tpc") {
+        tw_target = tpc_nc_ok ? tpc_nc : 25u;
+    } else {
+        // vendor formula: force_order + mme.nc + tpc.nc (the MME's proven 5 already
+        // folds its force_order; add the TPC cluster count)
+        tw_target = 5u + (tpc_nc_ok ? tpc_nc : 25u);
+        if (do_pdma_grp) tw_target += (pdma_nc_ok ? pdma_nc : 1u);
+    }
+    tw_target = env_u32("GAUDI_H696_TARGET", tw_target);
+    printf("[H696] program: groups=%u abn=%u target=%u (mme_nc=%u tpc_nc=%u force_order=%u)\n", ngrp, abn,
+           tw_target, mme_nc, tpc_nc, (unsigned) cgi.force_order);
+
+    uint8_t prog[512];
+    uint32_t np = 0;
+    // UPDATE_RECIPE_BASE_V2: index 0 (the CB base) + index 2 (the WorkDist
+    // dynamic's sched_dma); groups {MME} (E1/mme), {TPC} (tpc) or {MME,TPC} (mix)
+    {
+        const uint64_t addrs[2] = { reg_dev + RECIPE_OFF, reg_dev + RECIPE_OFF };
+        const uint8_t  idx[2]   = { (uint8_t) RECIPE_IDX_PATCHING, (uint8_t) RECIPE_IDX_DYNAMIC };
+        uint8_t        grp[2]   = { 0, 0 };
+        const uint32_t n_grp    = (emit_mme && emit_tpc) ? 2u : 1u;
+        grp[0] = (uint8_t) (emit_mme ? SCHED_GROUP_MME_COMPUTE : SCHED_GROUP_TPC_COMPUTE);
+        grp[1] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+        np += sched_write_update_recipe_base(prog + np, addrs, idx, 2, n_grp, grp);
+    }
+    // the sched NOP scal carries after the recipe update (0x00000025)
+    {
+        const uint32_t nop = sched_nop_word(1);
+        memcpy(prog + np, &nop, 4);
+        const uint32_t z = 0;
+        memcpy(prog + np + 4, &z, 4);
+        np += 8;
+    }
+    // ALLOC_BARRIER_V2: target + lifecycle. n=0 (vendor) / n=1 (E1) / n=ngrp.
+    {
+        ecb::alloc_barrier a{};
+        a.comp_group_index      = cgi.index_in_scheduler;
+        a.target_value          = tw_target;
+        a.rel_so_set            = 0;
+        a.allocate_so_set       = 1;
+        a.num_engine_group_type = abn;
+        if (abn > 0) {
+            if (emit_mme) a.engine_group_type[0] = (uint8_t) SCHED_GROUP_MME_COMPUTE;
+            if (emit_tpc) a.engine_group_type[1] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+            if (do_pdma_grp) a.engine_group_type[2] = (uint8_t) SCHED_GROUP_PDMA_TX_DATA;
+            if (cell == "mme") a.engine_group_type[0] = (uint8_t) SCHED_GROUP_MME_COMPUTE;
+            if (cell == "tpc") a.engine_group_type[0] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+        }
+        np += ecb::build_alloc_barrier_v2(prog + np, sizeof(prog) - np, a);
+    }
+    auto put_dispatch = [&](uint32_t group, uint32_t static_offset, uint32_t eng_offset, uint32_t dyn_core) {
+        uint32_t * w = reinterpret_cast<uint32_t *>(prog + np);
+        w[0] = sched_dispatch_ecb_list_word0(group, /*ssc*/ true, /*sdc*/ true, 0, /*gc_nop*/ false);
+        w[1] = sched_dispatch_ecb_list_word1(static_offset, eng_offset);
+        w[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
+        np += SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4;
+    };
+    if (emit_mme) {
+        // MME: the E1 encoding — ssc=1, static_offset=0x100, eng_offset=1 chunk
+        put_dispatch(SCHED_GROUP_MME_COMPUTE, STAT_OFF - DYN_OFF, 256u, reg_core + DYN_OFF);
+    }
+    if (emit_tpc) {
+        put_dispatch(SCHED_GROUP_TPC_COMPUTE, TPC_STAT_OFF - TPC_DYN_OFF, 0u, reg_core + TPC_DYN_OFF);
+    }
+    // DISPATCH_BARRIER: names the compute groups
+    {
+        ecb::dispatch_barrier db{};
+        db.num_engine_group_type = ngrp;
+        if (emit_mme) db.engine_group_type[0] = (uint8_t) SCHED_GROUP_MME_COMPUTE;
+        if (emit_tpc) db.engine_group_type[1] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+        if (do_pdma_grp) db.engine_group_type[2] = (uint8_t) SCHED_GROUP_PDMA_TX_DATA;
+        if (cell == "tpc") { db.engine_group_type[0] = (uint8_t) SCHED_GROUP_TPC_COMPUTE; }
+        np += ecb::build_dispatch_barrier(prog + np, sizeof(prog) - np, db);
+    }
+    np += ecb::build_fence_inc_immediate(prog + np, sizeof(prog) - np);
+    // trailing release-only barrier (the E1 lifecycle)
+    {
+        ecb::alloc_barrier rel{};
+        rel.comp_group_index      = cgi.index_in_scheduler;
+        rel.target_value          = tw_target;
+        rel.rel_so_set            = 1;
+        rel.allocate_so_set       = 0;
+        rel.num_engine_group_type = 1;
+        rel.engine_group_type[0]  = (uint8_t) (emit_mme ? SCHED_GROUP_MME_COMPUTE : SCHED_GROUP_TPC_COMPUTE);
+        np += ecb::build_alloc_barrier_v2(prog + np, sizeof(prog) - np, rel);
+    }
+    // PDMA packets inside the same program
+    uint32_t prog_credits = 1;  // the barrier contributes one CG credit
+    auto put_pdma = [&](uint32_t group, bool signal, uint64_t src, uint64_t dst, uint32_t len) {
+        h295_pdma_pkt * t = (h295_pdma_pkt *) (prog + np);
+        memset(t, 0, psz);
+        t->d0            = SCHED_CMD_PDMA_BATCH_TRANSFER | (group << 5);
+        t->d1            = 1u << 18;
+        t->src_addr      = src;
+        t->dst_addr      = dst;
+        t->transfer_size = len;
+        np += psz;
+        if (signal) {
+            h295_pdma_pkt * b = (h295_pdma_pkt *) (prog + np);
+            memset(b, 0, psz);
+            b->d0       = SCHED_CMD_PDMA_BATCH_TRANSFER | (group << 5) | (1u << 10);
+            b->d1       = 1u << 18;
+            b->pay_addr = cgi.index_in_scheduler;
+            np += psz;
+            prog_credits++;
+        }
+    };
+    // the PDMA source is the stage window (host_shared device VA) already holding
+    // pdma_src; copy the last staged buffer's head into it before building.
+    memcpy(S, pdma_src.data(), 4096);
+    if (do_pdma_grp) {
+        put_pdma(SCHED_GROUP_PDMA_TX_DATA, /*signal*/ false, stage_bi.device_address, pdma_dst_va, 4096);
+    }
+    if (do_pdma_sig) {
+        put_pdma(SCHED_GROUP_PDMA_TX_DATA, /*signal*/ true, stage_bi.device_address, pdma_dst_va, 4096);
+    }
+
+    printf("[H696] program %u B (barrier credits=%u, pdma-signal credits=%u):", np, 1u, prog_credits - 1u);
+    for (uint32_t i = 0; i < np && i < 64; i++) {
+        printf(" %02x", prog[i]);
+    }
+    printf(" ...\n");
+    memcpy(P + off, prog, np);
+    const uint32_t pi = off + np;
+    const int lrc = stream_submit(st, pi, sub_a);
+    printf("[H696] launch submit rc=%d pi=%u (%u B program at +0x%x)\n", lrc, pi, np, off);
+    if (lrc != 0) {
+        printf("[H696 FAIL] launch submit rejected — no dispatch made\n");
+        return finish(1);
+    }
+
+    // ---- 7. completion: exactly ONE credit expected from the barrier --------
+    const auto ws = std::chrono::steady_clock::now();
+    const int lw = cg_wait(cg, target + 1, 5000000);  // target += 1 for the barrier
+    const unsigned long long wall = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - ws).count();
+    printf("[H696] barrier wait rc=%d (target %u) wall %llu us\n", lw, target + 1, wall);
+    // probe forward: how many extra credits does the program produce?
+    unsigned extra = 0;
+    for (unsigned k = 2; k <= 6; k++) {
+        const bool got = cg_wait(cg, target + k, 1500000) == 0;
+        printf("[H696] credit +%u: %s\n", k - 1, got ? "arrived" : "TIMEOUT");
+        if (!got) break;
+        extra++;
+    }
+    target += 1 + extra;
+
+    // ---- 8. byte-check every destination (via pdma_rx d2h) ------------------
+    unsigned rx_off = 0;
+    uint64_t rx_target = 0;
+    auto rx_d2h = [&](uint64_t src_va, uint8_t * dst, size_t bytes, const char * tag) -> bool {
+        if (!rx_ok) {
+            return false;
+        }
+        uint8_t *      R      = (uint8_t *) ccb_rx_bi.host_address;
+        const unsigned ralign = si_rx.command_alignment != 0 ? si_rx.command_alignment : 256u;
+        const unsigned rsub   = si_rx.submission_alignment != 0 ? si_rx.submission_alignment : 1u;
+        size_t         o      = 0;
+        bool           ok     = true;
+        while (o < bytes && ok) {
+            const uint32_t n = (uint32_t) std::min<size_t>(STAGE_BYTES, bytes - o);
+            auto place = [&]() {
+                if ((rx_off % ralign) + psz <= ralign) {
+                    return;
+                }
+                const unsigned rem = ralign - (rx_off % ralign);
+                memset(R + rx_off, 0, rem);
+                if (rem >= 4) {
+                    const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                    memcpy(R + rx_off, &nop, 4);
+                }
+                rx_off += rem;
+            };
+            place();
+            h295_pdma_pkt * t = (h295_pdma_pkt *) (R + rx_off);
+            memset(t, 0, psz);
+            t->d0            = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_RX << 5);
+            t->d1            = 1u << 18;
+            t->src_addr      = src_va + o;
+            t->dst_addr      = stage_bi.device_address;
+            t->transfer_size = n;
+            rx_off += psz;
+            place();
+            h295_pdma_pkt * b = (h295_pdma_pkt *) (R + rx_off);
+            memset(b, 0, psz);
+            b->d0       = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_RX << 5) | (1u << 10);
+            b->d1       = 1u << 18;
+            b->pay_addr = cgi_rx.index_in_scheduler;
+            rx_off += psz;
+            const int rc = stream_submit(st_rx, rx_off, rsub);
+            ++rx_target;
+            const int w = (rc == 0) ? cg_wait(cg_rx, rx_target, 5000000) : -99;
+            ok = (rc == 0 && w == 0);
+            printf("[H696] rx %-8s src=0x%llx+0x%05zx len=%u submit=%d wait=%d\n", tag,
+                   (unsigned long long) src_va, o, n, rc, w);
+            if (ok) {
+                memcpy(dst + o, S, n);
+            }
+            o += n;
+        }
+        return ok;
+    };
+
+    int  rc          = 0;
+    bool any_vacuous = false;
+    if (do_mme) {
+        std::vector<uint16_t> got((size_t) M * N, 0);
+        const bool rok = rx_d2h(c_va, (uint8_t *) got.data(), c_bytes, "C-out");
+        size_t sentinel = 0, exact = 0, wrong = 0;
+        double se = 0, ss = 0, max_abs = 0, max_ref = 0;
+        for (size_t i = 0; i < got.size(); i++) {
+            if (got[i] == 0x7E00u) sentinel++;
+            const double d = (double) ggml_fp16_to_fp32(got[i]) - (double) ref[i];
+            if (got[i] == ggml_fp32_to_fp16(ref[i])) exact++;
+            else if (!std::isnan(ggml_fp16_to_fp32(got[i]))) wrong++;
+            se += d * d;
+            ss += (double) ref[i] * (double) ref[i];
+            max_abs = std::max(max_abs, std::fabs(d));
+            max_ref = std::max(max_ref, std::fabs((double) ref[i]));
+        }
+        const double nmse = ss > 0 ? se / ss : -1.0;
+        const bool mme_ok = rok && sentinel < got.size() && exact + wrong > 0 && nmse < 1e-3;
+        printf("[H696] MME C: %s readback=%d stored=%zu/%zu exact=%zu wrong=%zu nmse=%.3e max_abs=%.4g\n",
+               mme_ok ? "NONVACUOUS-MATCH" : (sentinel == got.size() ? "VACUOUS (all pre-fill)" : "MISMATCH"),
+               (int) rok, got.size() - sentinel, got.size(), exact, wrong, nmse, max_abs);
+        if (sentinel == got.size()) any_vacuous = true;
+        if (!mme_ok) rc = 1;
+    }
+    if (do_tpc) {
+        std::vector<float> got(tn, 0);
+        const bool rok = rx_d2h(to_va, (uint8_t *) got.data(), t_bytes, "to-out");
+        size_t hits = 0, vac = 0;
+        for (uint32_t i = 0; i < tn; i++) {
+            if (std::fabs(got[i] - 3.75f) < 1e-3f) hits++;
+            if (got[i] == -1.0f) vac++;
+        }
+        const bool tpc_ok = rok && hits == tn;
+        printf("[H696] TPC to: %s readback=%d hits=%zu/%u vacuous=%zu (want 3.75)\n",
+               tpc_ok ? "NONVACUOUS-MATCH" : (vac == tn ? "VACUOUS (all -1.0 pre-fill)" : "MISMATCH"), (int) rok, hits, tn, vac);
+        if (vac == tn) any_vacuous = true;
+        if (!tpc_ok) rc = 1;
+    }
+    if (do_pdma_grp || do_pdma_sig) {
+        std::vector<uint8_t> got(4096, 0);
+        const bool rok = rx_d2h(pdma_dst_va, got.data(), 4096, "pdma-out");
+        size_t hits = 0, vac = 0;
+        for (size_t i = 0; i < got.size(); i++) {
+            if (got[i] == pdma_src[i]) hits++;
+            if (got[i] == 0xA5u) vac++;
+        }
+        const bool pdma_ok = rok && hits == got.size();
+        printf("[H696] PDMA dst: %s readback=%d hits=%zu/%zu vacuous=%zu\n",
+               pdma_ok ? "NONVACUOUS-MATCH" : (vac == got.size() ? "VACUOUS (all 0xA5 pre-fill)" : "MISMATCH"), (int) rok, hits,
+               got.size(), vac);
+        if (vac == got.size()) any_vacuous = true;
+        if (!pdma_ok) rc = 1;
+    }
+
+    // one-credit contract: mme/tpc/mix/pdma_grp expect exactly the barrier (1);
+    // pdma_sig expects barrier + its own signal (2)
+    const unsigned expect_credits = 1u + (do_pdma_sig ? 1u : 0u);
+    const unsigned got_credits    = 1u + extra;
+    const bool     one_credit     = (lw == 0) && (got_credits == expect_credits);
+    printf("[H696] VERDICT cell=%s: bar_wait=%d credits=%u (expect %u) vacuous=%d "
+           "-> %s\n",
+           cell.c_str(), lw, got_credits, expect_credits, any_vacuous ? 1 : 0,
+           (one_credit && !any_vacuous && rc == 0) ? "RETIRES" : "CLOSE");
+    return finish(rc);
+}
+
 int main(int argc, char ** argv) {
     // card triage: the driver SIGKILLs the process on a device fault, which
     // would drop block-buffered rung output — keep the log line-buffered
@@ -23801,6 +24566,8 @@ int main(int argc, char ** argv) {
         rc = rung_h666_legacy_copy();
     } else if (rung == "h667_tpc_pass") {
         rc = rung_h667_tpc_pass();
+    } else if (rung == "h696_mixed") {
+        rc = rung_h696_mixed();
     } else if (rung == "h637_scal_arena") {
         rc = rung_h637_scal_arena();
     } else if (rung == "full") {
