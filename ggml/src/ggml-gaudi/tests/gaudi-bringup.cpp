@@ -18174,6 +18174,45 @@ int rung_mme_scal_carrier() {
         return finish(1);
     }
 
+    // ---- 5b. the d2h stream (h627.22) --------------------------------------
+    // A PDMA_DEV2HOST transfer is its own engine group (SCAL_PDMA_RX_GROUP = 6)
+    // with its own stream and its own completion queue in the shipped scal config
+    // (configs/gaudi2/default.json: `pdma_rx` at :283, `pdma_rx_completion_queue`
+    // at :964). A group-6 packet submitted on compute0 and awaited on the COMPUTE
+    // completion group never completes -- measured twice today (adopt8/adopt9).
+    // scal has no memcpy API (scal.h has no copy entry point), so the packet is
+    // built here exactly as BatchedPdmaTransferPkt::buildScal builds it
+    // (scal/src/infra/packets/common/sched_pkts.cpp:239-273).
+    void *                st_rx = nullptr, * cg_rx = nullptr, * ccb_rx = nullptr;
+    h295_scal_cg_info     cgi_rx{};
+    h295_scal_stream_info si_rx{};
+    scal_buffer_info      ccb_rx_bi{};
+    bool                  rx_ok = alloc_buf(hp, CCB_BYTES, &ccb_rx) == 0 && ccb_rx != nullptr;
+    if (rx_ok) {
+        rx_ok = buf_info(ccb_rx, &ccb_rx_bi) == 0 && ccb_rx_bi.host_address != nullptr;
+    }
+    if (rx_ok) {
+        rx_ok = get_stream(sh, "pdma_rx", &st_rx) == 0 && st_rx != nullptr;
+    }
+    if (rx_ok) {
+        rx_ok = stream_setbuf(st_rx, ccb_rx) == 0;
+    }
+    if (rx_ok) {
+        rx_ok = stream_info(st_rx, &si_rx) == 0;
+    }
+    if (rx_ok) {
+        rx_ok = get_cg(sh, "pdma_rx_completion_queue0", &cg_rx) == 0 && cg_rx != nullptr;
+    }
+    if (rx_ok) {
+        rx_ok = cg_info(cg_rx, &cgi_rx) == 0;
+    }
+    if (rx_ok) {
+        memset(ccb_rx_bi.host_address, 0, CCB_BYTES);
+    }
+    printf("[MCARR] d2h stream pdma_rx: %s (cg idx %u, sub_align %u) | ccb_rx core 0x%08x\n",
+           rx_ok ? "READY" : "unavailable", cgi_rx.index_in_scheduler, si_rx.submission_alignment,
+           ccb_rx_bi.core_address);
+
     // ---- 6. the seam's plan + bound operands + both 768-B CBs --------------
     const uint32_t sob32 =
         (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), 0x400) & 0xFFFFFFFFull);
@@ -18681,6 +18720,61 @@ int rung_mme_scal_carrier() {
         }
         return ok;
     };
+    // h627.22: the d2h the backend will actually use -- PDMA_RX on scal's own
+    // `pdma_rx` stream, signalled to `pdma_rx_completion_queue0`.
+    auto rx_d2h = [&](uint64_t src_va, uint8_t * dst, size_t bytes, const char * tag) -> bool {
+        if (!rx_ok) {
+            return false;
+        }
+        uint8_t *      R     = (uint8_t *) ccb_rx_bi.host_address;
+        const unsigned ralign = si_rx.submission_alignment != 0 ? si_rx.submission_alignment : 256u;
+        unsigned       off_r  = 0;
+        uint64_t       rx_target = 0;
+        size_t         o = 0;
+        while (o < bytes) {
+            const uint32_t n = (uint32_t) std::min<size_t>(STAGE_BYTES, bytes - o);
+            auto place = [&]() {
+                if ((off_r % ralign) + psz <= ralign) {
+                    return;
+                }
+                const unsigned rem = ralign - (off_r % ralign);
+                memset(R + off_r, 0, rem);
+                if (rem >= 4) {
+                    const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                    memcpy(R + off_r, &nop, 4);
+                }
+                off_r += rem;
+            };
+            place();
+            h295_pdma_pkt * t = (h295_pdma_pkt *) (R + off_r);
+            memset(t, 0, psz);
+            t->d0            = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_RX << 5);
+            t->d1            = 1u << 18;  // batch_count = 1
+            t->src_addr      = src_va + o;
+            t->dst_addr      = stage_bi.device_address;
+            t->transfer_size = n;
+            off_r += psz;
+            place();
+            h295_pdma_pkt * b = (h295_pdma_pkt *) (R + off_r);
+            memset(b, 0, psz);
+            b->d0       = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_RX << 5) | (1u << 10);
+            b->d1       = 1u << 18;
+            b->pay_addr = cgi_rx.index_in_scheduler;
+            off_r += psz;
+
+            const int rc = stream_submit(st_rx, off_r, ralign);
+            ++rx_target;
+            const int w = (rc == 0) ? cg_wait(cg_rx, rx_target, 5000000) : -99;
+            printf("[MCARR] rx %-7s dst=0x%llx+0x%05zx len=%u submit=%d wait=%d pi=%u\n", tag,
+                   (unsigned long long) src_va, o, n, rc, w, off_r);
+            if (rc != 0 || w != 0) {
+                return false;
+            }
+            memcpy(dst + o, S, n);
+            o += n;
+        }
+        return true;
+    };
     // h627.21: the RX d2h above has an unproven engine-group encoding -- it is the
     // ONLY place in the tree that submits SCHED_GROUP_PDMA_RX, both of adopt8's
     // and adopt9's copies timed out or returned the stage's stale contents, and
@@ -18689,8 +18783,12 @@ int rung_mme_scal_carrier() {
     // read; GAUDI_MCARR_READBACK=pdma keeps the stream copy for the experiment
     // that will fix it.
     const char * rb_mode = getenv("GAUDI_MCARR_READBACK");
-    const bool   rb_pdma = rb_mode != nullptr && strcmp(rb_mode, "pdma") == 0;
+    const bool   rb_debug = rb_mode != nullptr && strcmp(rb_mode, "debug") == 0;
+    const bool   rb_pdma  = rb_mode != nullptr && strcmp(rb_mode, "pdma") == 0;
     auto readback = [&](uint64_t va, uint8_t * dst, size_t bytes, const char * tag) -> bool {
+        if (!rb_debug && !rb_pdma && rx_ok) {
+            return rx_d2h(va, dst, bytes, tag);
+        }
         if (rb_pdma) {
             return d2h(va, dst, bytes, tag);
         }
