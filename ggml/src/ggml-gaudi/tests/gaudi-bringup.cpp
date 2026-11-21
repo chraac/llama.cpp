@@ -18590,13 +18590,18 @@ int rung_mme_scal_carrier() {
     // the fixture's append_launch_formA emits (with_alloc = r == 0) and whose
     // completion delta it measures as N (h495_sob_probe.c:1567, 1963).
     const uint32_t reps = std::max<unsigned>(1u, env_u32("GAUDI_MCARR_REPS", 1));
-    // h627.27 measured on the card: N dispatches produce TWO completion credits,
-    // not N -- one from the alloc barrier and one from the release-only barrier
-    // (both live in rep 0); the following reps carry neither. Form A has no
-    // release barrier, so it credits once. The contract for a submission is
-    // therefore per SUBMISSION: the release lands after every dispatch in
-    // program order, so two credits means every rep has run.
-    const uint32_t launch_credits = launch.e1.form_a ? 1u : 2u;
+
+
+
+
+
+
+    // MEASURED (h627.28): the credit count is NOT stable -- 512x256x256 gave 2
+    // above the staging and 512x5120x5120 gave 1, because both barriers write
+    // the same SOB value and the second write does not increment. The fixture
+    // has always waited for exactly ONE credit per submission (delta 1) and that
+    // is the only contract that holds at every shape.
+    const uint32_t launch_credits = 1u;
     uint32_t np;
     if (ringplace) {
         // build into a scratch, then place packet by packet with straddle padding.
