@@ -845,6 +845,7 @@ class hlthunk_launcher final : public launcher {
                                                                                 batch_sram_max
                                                                           : 0);
             arena_pass0_ = arena_used_;
+            batch_build_words_.clear();  // h667: this pass publishes its own words
         }
         const uint32_t batch_op  = batch_ ? batch_ops_++ : 0;
         const uint64_t slot_base = batch_
@@ -1642,6 +1643,15 @@ class hlthunk_launcher final : public launcher {
                             return -1;
                         }
                     }
+                }
+            }
+            // h667: every op partition publishes exactly one mailbox word at pass
+            // close (publish-on-behalf + batch_publish_tails). Record this op's
+            // words so the pass-level wait can target them instead of the CS.
+            if (batch_wait_words_) {
+                for (uint32_t p = 0; p < (uint32_t) cur_qids.size(); p++) {
+                    batch_build_words_.push_back({ slot_base + (uint64_t) p * sizeof(int32_t),
+                                                   cur_qids[p], batch_op, p });
                 }
             }
             batch_op_recs_.push_back({ built, slot_base, std::move(cur_qids), !batch_pub_tpc_ });
@@ -2714,6 +2724,28 @@ class hlthunk_launcher final : public launcher {
                 return false;
             }
         }
+        // h667: the pass's wait target. `words` is only expressible when every op
+        // partition publishes exactly one word at pass close — publish-on-behalf
+        // (the default) guarantees that: the pending word is taken by the next
+        // chunk on the queue, and batch_publish_tails() flushes whatever is left
+        // as one signal chunk per queue. With the per-partition signal carrier
+        // (PUB=signal) a word is only published when a consumer waits on it, so
+        // the op count would not be observable — keep the CS wait there rather
+        // than add a terminal publish (a second variable this lane does not own).
+        if (const char * v = getenv("GGML_GAUDI_BATCH_WAIT"); v != nullptr && v[0] != '\0') {
+            batch_wait_words_ = strcmp(v, "words") == 0;
+        }
+        batch_wait_trace_ = env_on("GGML_GAUDI_BATCH_WAIT_TRACE");
+        if (batch_wait_words_ && !(pub_behalf_ && pub_op_ && batch_pub_tpc_)) {
+            GGML_LOG_INFO("ggml-gaudi: batch: WAIT=words needs publish-on-behalf with op chunks "
+                          "(publish-on-behalf %d, op half %d, tpc publish %d); keeping the CS wait\n",
+                          (int) pub_behalf_, (int) pub_op_, (int) batch_pub_tpc_);
+            batch_wait_words_ = false;
+        }
+        if (batch_wait_words_) {
+            GGML_LOG_INFO("ggml-gaudi: batch: pass completion waits on the published words "
+                          "(one per op partition), trace %d\n", (int) batch_wait_trace_);
+        }
         if (const char * v = getenv("GGML_GAUDI_BATCH_RING"); v != nullptr && v[0] != '\0') {
             const unsigned long n = strtoul(v, nullptr, 0);
             if (n >= 1 && n <= batch_ring_max) {
@@ -2764,6 +2796,7 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: batch: target word init failed\n");
             return false;
         }
+        batch_one_ = one;  // h667: the non-arena pass publishes this value
         // h29 removed the scratch word this block used to allocate: "nothing to
         // publish" is an EMPTY tensor record, not a dummy address. (A dummy
         // address works — the first h29 build wedged only because the signal
@@ -4144,22 +4177,102 @@ class hlthunk_launcher final : public launcher {
         fprintf(stderr, "\n");
     }
 
+    // h667: the pass-level wait on the words the pass publishes. Called instead
+    // of the CS waits when GGML_GAUDI_BATCH_WAIT=words. Reads the words back
+    // from the mailbox arena over the copy qid (a copy CS retires where the
+    // compute CS may not — h666) and requires each to reach the pass sequence
+    // this pass published. One trace line per word, so a green is engagement,
+    // not an exit code.
+    bool batch_wait_words_pass() {
+        if (batch_inflight_words_.empty()) {
+            return batch_inflight_.empty();
+        }
+        const int32_t want = batch_inflight_expected_;
+        uint64_t lo = batch_inflight_words_[0].va;
+        uint64_t hi = lo + 4;
+        for (const batch_word & w : batch_inflight_words_) {
+            lo = w.va < lo ? w.va : lo;
+            hi = w.va + 4 > hi ? w.va + 4 : hi;
+        }
+        const size_t nwords = (size_t) ((hi - lo) / sizeof(int32_t));
+        std::vector<int32_t> buf(nwords, -1);
+        using h667_clock = std::chrono::steady_clock;
+        const h667_clock::time_point t0  = h667_clock::now();
+        const auto elapsed_us = [&t0] {
+            return std::chrono::duration<double, std::micro>(h667_clock::now() - t0).count();
+        };
+        const double bud = (double) hlthunk_session::batch_timeout_us();
+        size_t       polls = 0;
+        size_t       miss  = 0;
+        for (;;) {
+            if (!session_->copy_d2h(buf.data(), lo, nwords * sizeof(int32_t))) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: word read-back failed (copy qid %u)\n",
+                               session_->copy_qid());
+                return false;
+            }
+            polls++;
+            miss = 0;
+            for (const batch_word & w : batch_inflight_words_) {
+                if (buf[(size_t) ((w.va - lo) / sizeof(int32_t))] != want) {
+                    miss++;
+                }
+            }
+            if (miss == 0) {
+                break;
+            }
+            if (elapsed_us() > bud) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: %zu/%zu published words not reached after %zu polls "
+                               "(%llu us)\n", miss, batch_inflight_words_.size(), polls,
+                               (unsigned long long) elapsed_us());
+                for (const batch_word & w : batch_inflight_words_) {
+                    const int32_t v = buf[(size_t) ((w.va - lo) / sizeof(int32_t))];
+                    if (v != want) {
+                        GGML_LOG_ERROR("ggml-gaudi: batch: word STUCK op %u part %u qid %u va 0x%llx "
+                                       "= %d (want %d)\n", w.op, w.part, w.qid,
+                                       (unsigned long long) w.va, v, want);
+                    }
+                }
+                return false;
+            }
+            usleep(50);
+        }
+        word_waits_ += batch_inflight_words_.size();
+        for (const batch_word & w : batch_inflight_words_) {
+            const int32_t v = buf[(size_t) ((w.va - lo) / sizeof(int32_t))];
+            if (batch_wait_trace_) {
+                fprintf(stderr, "[gaudi-h667-word] op %u part %u qid %u va 0x%llx value %d (want %d)\n",
+                        w.op, w.part, w.qid, (unsigned long long) w.va, v, want);
+            }
+        }
+        fprintf(stderr, "[gaudi-h667-words] %zu published words reached value %d (one per op partition), "
+                        "%zu polls, %llu us\n", batch_inflight_words_.size(), want, polls,
+                        (unsigned long long) elapsed_us());
+        return true;
+    }
+
     bool batch_wait_inflight() {
-        if (batch_inflight_.empty()) {
+        if (batch_inflight_.empty() && batch_inflight_words_.empty()) {
             return true;
         }
         bool ok = true;
-        // a pass is a chain of up to BATCH_CHUNKS chunks, so every CS of it gets
-        // the batch budget rather than the per-launch watchdog (h11 item 0).
-        // item 1: a split pass is several CSs on independent queues, each of
-        // which retires on its own, so every seq must be waited.
-        for (uint64_t seq : batch_inflight_) {
-            uint32_t st = 0;
-            if (!session_->wait(seq, hlthunk_session::batch_timeout_us(), &st)) {
-                GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u)\n",
-                               (unsigned long long) seq, st);
-                order_dump_stall(seq);
-                ok = false;
+        if (batch_wait_words_ && !batch_inflight_words_.empty()) {
+            // h667: the ONE variable — the wait target is the published words,
+            // not the compute CS. The CS is deliberately not waited: under
+            // scal_init it is accepted and executes but never retires.
+            ok = batch_wait_words_pass();
+        } else {
+            // a pass is a chain of up to BATCH_CHUNKS chunks, so every CS of it
+            // gets the batch budget rather than the per-launch watchdog (h11 item 0).
+            // item 1: a split pass is several CSs on independent queues, each of
+            // which retires on its own, so every seq must be waited.
+            for (uint64_t seq : batch_inflight_) {
+                uint32_t st = 0;
+                if (!session_->wait(seq, hlthunk_session::batch_timeout_us(), &st)) {
+                    GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u)\n",
+                                   (unsigned long long) seq, st);
+                    order_dump_stall(seq);
+                    ok = false;
+                }
             }
         }
 #if defined(GGML_GAUDI_PROFILING)
@@ -4172,6 +4285,7 @@ class hlthunk_launcher final : public launcher {
         }
 #endif
         batch_inflight_.clear();
+        batch_inflight_words_.clear();  // h667: the words this wait consumed
         // S20: nothing is in flight any more, so no host copy can race it
         inflight_ranges_.clear();
         return ok;
@@ -4476,12 +4590,18 @@ class hlthunk_launcher final : public launcher {
                 session_->wait(s, hlthunk_session::batch_timeout_us(), &st);
             }
             pass_seqs.clear();
+            batch_build_words_.clear();  // h667: this pass was not submitted
         } else {
             // profile: the pass row is submit..wait, i.e. device time. With the
             // overlap on, the wait lands in the next flush (or synchronize()).
             // Every compute CS of the pass is tracked: a multi-queue group
             // completes independently, so the last seq is not a pass barrier.
             batch_inflight_ = std::move(pass_seqs);
+            // h667: hand this pass's published words to the deferred wait. The
+            // value they must reach is the pass sequence just stored into the
+            // args page (arena) or the constant `one` (per-pass image).
+            batch_inflight_words_ = std::move(batch_build_words_);
+            batch_inflight_expected_ = img_arena_ ? (int32_t) batch_seq_ : batch_one_;
             if (order_poll_ms_ > 0 && order_dbg_last_.npq > 0) {
                 // S26: sample the SO state while the pass is in flight. This is
                 // the only way to see which hop is dead when the CS stalls: the
@@ -4628,6 +4748,7 @@ class hlthunk_launcher final : public launcher {
         batch_prev_parts_ = 0;
         batch_prev_slots_ = 0;
         batch_op_recs_.clear();
+        batch_build_words_.clear();  // h667
         batch_writers_.clear();
         batch_waited_.clear();
         order_launch_idx_.clear();
@@ -4813,6 +4934,30 @@ class hlthunk_launcher final : public launcher {
     uint32_t batch_region_      = 0;      // region the *next* pass will use
     std::vector<uint64_t> batch_inflight_;  // submitted, not yet waited compute CSs (item 1: N)
     uint64_t batch_pass_sram_   = 0;      // this pass's image base (region-selected)
+
+    // h667 — the pass's completion-wait target. GGML_GAUDI_BATCH_WAIT=words
+    // replaces the legacy CS-status wait (batch_wait_inflight -> session_->wait
+    // -> hlthunk_wait_for_cs) with a wait on the completion words the pass
+    // itself publishes, one per op partition. A word is written by the TPC
+    // signal chunk (or a later chunk's prologue, publish-on-behalf) on the
+    // producer's own queue, so it cannot be observed before that queue's
+    // producer kernel retires (S11 ordering) — the one completion left when the
+    // compute CS is accepted and executes but never retires (scal_init,
+    // h656/h660). The words are read back over the copy qid, whose CS does
+    // retire under scal_init (h666). Default off: the CS wait, byte-identical.
+    struct batch_word {
+        uint64_t va;    // the mailbox word this op partition publishes
+        uint32_t qid;   // the queue whose producer writes it
+        uint32_t op;    // pass-local op index
+        uint32_t part;  // which partition of the op
+    };
+    bool                     batch_wait_words_    = false;  // GGML_GAUDI_BATCH_WAIT=words
+    bool                     batch_wait_trace_    = false;  // GGML_GAUDI_BATCH_WAIT_TRACE=1
+    int32_t                  batch_one_           = 1;       // the non-arena publish target
+    std::vector<batch_word>  batch_build_words_;             // words appended while building the pass
+    std::vector<batch_word>  batch_inflight_words_;          // ... of the pass in flight (waited)
+    int32_t                  batch_inflight_expected_ = 0;   // the value those words must reach
+    uint64_t                 word_waits_          = 0;       // census: words waited, total
 
     // S20 — the graph boundary is not a barrier (see end_graph). The only new
     // state a deferred pass needs is the set of byte ranges it still touches:
