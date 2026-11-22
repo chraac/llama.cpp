@@ -418,6 +418,28 @@ static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view_flat(const ggml_tensor *
     return v;
 }
 
+// A strided operand view: the tensor's own extents with its byte strides
+// divided by `es`, the element size the *kernel* reads (not necessarily
+// t->type's — an f32 tensor can be presented at another width). Unlike
+// gaudi_tensor_view(), the dims are not rank-trimmed: every dim stays declared
+// and the stride carries the padding, which is what a kernel walking a padded
+// row needs (CONCAT's interleave, the delta tower's conv-state views). The
+// dims-override form the GDN block needs is gdn_blk_strided().
+static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view_strided(const ggml_tensor * t, int fd,
+                                                                uint32_t es) {
+    ggml::gaudi::gaudi_tensor_view v = {};
+    v.device_addr  = gaudi_tensor_addr(t, fd);
+    v.element_size = es;
+    v.dims[0]      = (uint32_t) t->ne[0];
+    for (int i = 1; i < GAUDI_MAX_DIMS; i++) {
+        v.dims[i] = (i < GGML_MAX_DIMS && t->ne[i] > 1) ? (uint32_t) t->ne[i] : 0;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        v.strides[i] = (uint32_t) (t->nb[i] / es);
+    }
+    return v;
+}
+
 // h224: the three resolver hooks gaudi-launch.h declares (Section B). The
 // header is ggml-header-free, so the descriptor semantics that depend on a
 // ggml_tensor stay here, in exactly one place: these are thin forwarders, not
@@ -2947,20 +2969,6 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 const uint32_t sv = (uint32_t) st->ne[0];
                 const uint32_t hv = (uint32_t) v->ne[1];
                 const uint32_t nt = (uint32_t) v->ne[2];
-                const uint32_t es = 4;
-
-                auto strided = [fd, es](const ggml_tensor * t, uint32_t d0, uint32_t d1, uint32_t d2) {
-                    ggml::gaudi::gaudi_tensor_view view = {};
-                    view.device_addr   = gaudi_tensor_addr(t, fd);
-                    view.element_size  = es;
-                    view.dims[0]       = d0;
-                    view.dims[1]       = d1;
-                    view.dims[2]       = d2 > 1 ? d2 : 0;
-                    view.strides[0]    = 1;
-                    view.strides[1]    = (uint32_t) (t->nb[1] / es);
-                    view.strides[2]    = (uint32_t) (t->nb[2] / es);
-                    return view;
-                };
 
                 ggml::gaudi::gaudi_launch_desc d = {};
                 // h139: A/B seam -- empty/unset selects the shipped 2-row body;
@@ -3041,11 +3049,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     return 8;
                 }();
                 d.index_space[0] = hv * gdn_row_blocks;
-                d.tensors[0]     = strided(q, sv, (uint32_t) q->ne[1], nt);
-                d.tensors[1]     = strided(kk, sv, (uint32_t) kk->ne[1], nt);
-                d.tensors[2]     = strided(v, sv, hv, nt);
-                d.tensors[3]     = strided(g, 1, hv, nt);
-                d.tensors[4]     = strided(beta, 1, hv, nt);
+                d.tensors[0]     = gdn_blk_strided(q, sv, (uint32_t) q->ne[1], nt, fd);
+                d.tensors[1]     = gdn_blk_strided(kk, sv, (uint32_t) kk->ne[1], nt, fd);
+                d.tensors[2]     = gdn_blk_strided(v, sv, hv, nt, fd);
+                d.tensors[3]     = gdn_blk_strided(g, 1, hv, nt, fd);
+                d.tensors[4]     = gdn_blk_strided(beta, 1, hv, nt, fd);
                 d.tensors[5]     = gaudi_tensor_view(st, fd);
                 // attn is declared FLAT {sv*hv*nt}: the kernel's scalar store
                 // (v_f32_st_tnsr_partial) honours only dim0 of its address --
@@ -4249,27 +4257,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 const int      fd = l.device_fd();
                 const uint32_t es = 4;
 
-                auto strided = [fd, es](const ggml_tensor * t) {
-                    ggml::gaudi::gaudi_tensor_view view = {};
-                    view.device_addr  = gaudi_tensor_addr(t, fd);
-                    view.element_size = es;
-                    view.dims[0]      = (uint32_t) t->ne[0];
-                    for (int i = 1; i < GAUDI_MAX_DIMS; i++) {
-                        view.dims[i] = (i < GGML_MAX_DIMS && t->ne[i] > 1) ? (uint32_t) t->ne[i] : 0;
-                    }
-                    for (int i = 0; i < GGML_MAX_DIMS; i++) {
-                        view.strides[i] = (uint32_t) (t->nb[i] / es);
-                    }
-                    return view;
-                };
-
                 ggml::gaudi::gaudi_launch_desc d = {};
                 d.kernel_name    = "ggml_concat_f32";
                 d.index_space[0] = (uint32_t) dst->ne[1];
                 d.index_space[1] = (uint32_t) dst->ne[2];
                 d.index_space[2] = (uint32_t) dst->ne[3];
-                d.tensors[0]     = strided(a);
-                d.tensors[1]     = strided(b);
+                d.tensors[0]     = gaudi_tensor_view_strided(a, fd, es);
+                d.tensors[1]     = gaudi_tensor_view_strided(b, fd, es);
                 d.tensors[2]     = gaudi_tensor_view(dst, fd);
                 d.n_inputs       = 2;
                 d.n_outputs      = 1;
