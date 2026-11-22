@@ -587,7 +587,14 @@ uint32_t build_launch(const ecb_dispatch_cfg & c, uint8_t * area, uint32_t area_
     // inert: the static list carries ZERO descriptors, so it names no kernel and
     // the TPC CP has nothing to execute). "production-fence" additionally appends
     // Item 2's FENCE_INC_IMMEDIATE + trailing release-only barrier.
-    const char * shape_env        = std::getenv("GGML_GAUDI_MME_SHAPE");
+    // h772 — scope the alternate program forms to the MME claim. build_launch
+    // is shared with EVERY dispatch (the TPC cast included); a global MME_SHAPE=e1
+    // would make the cast's dispatch return 0 (`!two_chunk`) and break it before
+    // the MME runs. Only the MME engine group may see an alternate program; every
+    // other group reads the shipped default. Env-gated, so OFF (unset/empty) is
+    // byte-identical (shape_env stays nullptr either way when the env is unset).
+    const bool   shape_ok         = c.group == SCHED_GROUP_MME_COMPUTE;
+    const char * shape_env        = shape_ok ? std::getenv("GGML_GAUDI_MME_SHAPE") : nullptr;
     const bool   shape_production = shape_env != nullptr &&
                                   (std::strcmp(shape_env, "production") == 0 ||
                                    std::strcmp(shape_env, "production-fence") == 0);
