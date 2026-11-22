@@ -23978,12 +23978,17 @@ int rung_h696_mixed() {
     // single-variable discriminator (is the CB offset why the TPC half never
     // credits?). `tpc820e` adds eng_offset=256 (one chunk) on top.
     const bool h706_820    = cell == "tpc820" || cell == "tpc820e" || cell == "tpc820n" ||
-                             cell == "tpc820n7";
+                             cell == "tpc820n7" || cell == "tpc820n7k";
     // h727: the production gc_nop recipe -- gc_nop=1 + a REAL NOP kernel at
     // base[7] + all four recipe bases {0,1,2,7} + alloc(rel=1,alloc=1) in one
     // packet (recipe_launcher.cpp:1355-1433). `tpc820n` set only the bit and
     // registered 0/2, so it selected an unregistered base.
-    const bool h727_nop7   = cell == "tpc820n7";
+    // h736: `tpc820n7k` is `tpc820n7` with base[1] EXECUTE moved off the recipe
+    // image onto the TPC kernel `.text` VA (k_va) -- production's NON_PATCHABLE
+    // executable program (recipe_launcher.cpp:476/728/1368-1373). Nothing else
+    // differs (same gc_nop=1, 4 bases, NOP at [7], alloc rel=1).
+    const bool h727_nop7   = cell == "tpc820n7" || cell == "tpc820n7k";
+    const bool h727_kva    = cell == "tpc820n7k";
     const bool do_mme      = cell == "mme" || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
     const bool do_tpc      = cell == "tpc" || h706_820 || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
     const bool do_pdma_grp = cell == "pdma_grp";
@@ -24486,7 +24491,13 @@ int rung_h696_mixed() {
         // (recipe_launcher.cpp:1358-1381); base[7] = the NOP kernel VA.
         // The two-base path MUST stay {PATCHING, DYNAMIC} -- the MME's WorkDist
         // dynamic list is index 2; registering EXECUTE there faults the ARC.
-        const uint64_t addrs4[4] = { reg_dev + RECIPE_OFF, reg_dev + RECIPE_OFF,
+        // h736: base[1] EXECUTE -- production's NON_PATCHABLE holds the
+        // executable program (recipe_launcher.cpp:476 programCodeAddress,
+        // :728 execution_blobs_buffer, :1368-1373 index 1). `tpc820n7` points
+        // it at the recipe image; `tpc820n7k` at the TPC kernel .text VA
+        // (k_va). [0]/[2]/[3] are unchanged from `tpc820n7`.
+        const uint64_t addrs4[4] = { reg_dev + RECIPE_OFF,
+                                     h727_kva ? k_va : reg_dev + RECIPE_OFF,
                                      reg_dev + RECIPE_OFF, reg_dev + NOP_OFF };
         const uint8_t  idx4[4]   = { (uint8_t) RECIPE_IDX_PATCHING, (uint8_t) RECIPE_IDX_EXECUTE,
                                      (uint8_t) RECIPE_IDX_DYNAMIC,  (uint8_t) RECIPE_IDX_NOP_KERNEL };
@@ -24546,7 +24557,7 @@ int rung_h696_mixed() {
         // singleS/D=1, static_off 1, eng_off 0, gc_nop 1) and our word omits.
         put_dispatch(SCHED_GROUP_TPC_COMPUTE, TPC_STAT_OFF - TPC_DYN_OFF,
                      cell == "tpc820e" ? 256u : 0u, reg_core + TPC_DYN_OFF,
-                     /*gc_nop*/ cell == "tpc820n" || cell == "tpc820n7");
+                     /*gc_nop*/ cell == "tpc820n" || cell == "tpc820n7" || cell == "tpc820n7k");
     }
     // DISPATCH_BARRIER: names the compute groups
     {
