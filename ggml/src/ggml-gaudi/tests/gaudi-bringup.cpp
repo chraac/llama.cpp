@@ -17701,11 +17701,27 @@ int rung_mme_mulmat() {
         }
     }
 
+    // h737: GAUDI_MME_DT (8 = fp16 default, 9 = bf16) selects the operand A/B
+    // element type. C stays fp16 in both modes (the shipped store), so only the
+    // A/B staging and the host reference change; the descriptor's dataTypeIn is
+    // bf16, dataTypeOut fp16. The existing arms (num/map/eng0) are unchanged.
+    const uint32_t dtype = [&]() {
+        const char * v = getenv("GAUDI_MME_DT");
+        return (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 8u;
+    }();
+    const bool bf16 = (dtype == 9u);
+    auto dec_ab = [bf16](uint16_t u) -> float {
+        return bf16 ? ggml_bf16_to_fp32(ggml_bf16_t{ u }) : ggml_fp16_to_fp32((ggml_fp16_t) u);
+    };
+    auto enc_ab = [bf16](float v) -> uint16_t {
+        return bf16 ? (uint16_t) ggml_fp32_to_bf16(v).bits : (uint16_t) ggml_fp32_to_fp16(v);
+    };
+
     const size_t a_elems = (size_t) M * K;
     const size_t b_elems = (size_t) N * K;
     const size_t c_elems = (size_t) M * N;
-    printf("[MMEMAT] arm=%s M=%u N=%u K=%u (A %zu B %zu C %zu fp16)\n", arm.c_str(), M, N, K, a_elems,
-           b_elems, c_elems);
+    printf("[MMEMAT] arm=%s M=%u N=%u K=%u (A %zu B %zu C %zu %s)\n", arm.c_str(), M, N, K, a_elems,
+           b_elems, c_elems, bf16 ? "A/B bf16 C fp16" : "fp16");
 
     std::vector<uint16_t> a16(a_elems), b16(b_elems), c16(c_elems, 0x7E00u);
     std::vector<float>    ref(c_elems, 0.0f);
@@ -17714,7 +17730,7 @@ int rung_mme_mulmat() {
     if (map_arm) {
         for (uint32_t i = 0; i < M; ++i) {
             for (uint32_t k = 0; k < K; ++k) {
-                a16[(size_t) i * K + k] = ggml_fp32_to_fp16(k == i ? 1.0f : 0.0f);
+                a16[(size_t) i * K + k] = enc_ab(k == i ? 1.0f : 0.0f);
             }
         }
         for (uint32_t j = 0; j < N; ++j) {
@@ -17729,21 +17745,21 @@ int rung_mme_mulmat() {
                 } else if (k == 15) {
                     v = j == N - 1 ? 1.0f : 0.0f;
                 }
-                b16[(size_t) j * K + k] = ggml_fp32_to_fp16(v);
+                b16[(size_t) j * K + k] = enc_ab(v);
             }
         }
         // exact reference: C[i][j] = B[j][i] (A is the identity)
         for (uint32_t i = 0; i < M; ++i) {
             for (uint32_t j = 0; j < N; ++j) {
-                ref[(size_t) i * N + j] = ggml_fp16_to_fp32(b16[(size_t) j * K + i]);
+                ref[(size_t) i * N + j] = dec_ab(b16[(size_t) j * K + i]);
             }
         }
     } else {
         for (size_t i = 0; i < a_elems; ++i) {
-            a16[i] = ggml_fp32_to_fp16(0.5f * mme_lcg(seed));
+            a16[i] = enc_ab(0.5f * mme_lcg(seed));
         }
         for (size_t i = 0; i < b_elems; ++i) {
-            b16[i] = ggml_fp32_to_fp16(0.5f * mme_lcg(seed));
+            b16[i] = enc_ab(0.5f * mme_lcg(seed));
         }
         printf("[MMEMAT] building the host reference GEMM (%zu outputs, K=%u)...\n", c_elems, K);
         for (uint32_t i = 0; i < M; ++i) {
@@ -17752,7 +17768,7 @@ int rung_mme_mulmat() {
                 const uint16_t * brow = &b16[(size_t) j * K];
                 float            acc  = 0.0f;
                 for (uint32_t k = 0; k < K; ++k) {
-                    acc += ggml_fp16_to_fp32(arow[k]) * ggml_fp16_to_fp32(brow[k]);
+                    acc += dec_ab(arow[k]) * dec_ab(brow[k]);
                 }
                 ref[(size_t) i * N + j] = acc;
             }
@@ -17784,7 +17800,9 @@ int rung_mme_mulmat() {
     ggml::gaudi::mme::seam_operands ops   = { a_va, b_va, c_va, sob32, true };
     uint64_t                        wall  = 0;
     std::string                     err;
-    const bool ok = ggml::gaudi::mme_submit_fp16_abt(*l, shape, ops, &wall, &err);
+    const bool ok = ggml::gaudi::mme_submit_fp16_abt(*l, shape, ops, &wall, &err,
+                                                     bf16 ? ggml::gaudi::mme::desc_dtype::bf16
+                                                          : ggml::gaudi::mme::desc_dtype::fp16);
     const int  rc = ok ? 0 : 1;
     if (!ok) {
         printf("[MMEMAT %s] submit: %s (wall %llu us)\n", arm.c_str(),

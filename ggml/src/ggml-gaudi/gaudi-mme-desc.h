@@ -131,7 +131,7 @@ constexpr uint32_t seam_engine_stride = 0x400;  // the vendor pair's chunk spaci
 
 struct seam_plan {
     desc_shape shape;
-    desc_dtype dtype;                         // h737: operand A/B element type (C stays fp16)
+    desc_dtype dtype = desc_dtype::fp16;      // h737: operand A/B element type (C stays fp16)
     uint32_t   desc[engine_nr][desc_dwords];  // engine 0/1 descriptor blobs
     uint64_t   cb_va[engine_nr];              // chunk0 / chunk1 CB VAs
     char       md5[engine_nr][33];            // md5 over each blob

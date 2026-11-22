@@ -2397,12 +2397,29 @@ static const char * gemv_kernel_name(uint32_t rows) {
 // transport). h21's rule: an engaged claim prints a trace line naming the seam,
 // both CB VAs and both descriptor md5s — a claimed op with no trace line is a
 // no-op.
+// h737 — the shipped seam's operand dtype. GGML_GAUDI_MME_DT selects it:
+// absent/empty (or any value other than "bf16") = fp16, the shipped default;
+// the literal "bf16" = bf16 weights (A/W bf16, C still fp16). A string compare,
+// not env_on(): env_on() treats "0" as ON, which would make the fp16 default
+// impossible to express. The value is a dtype selector, not an on/off flag.
+static bool mme_seam_dtype_bf16() {
+    const char * v = getenv("GGML_GAUDI_MME_DT");
+    return v != nullptr && strcmp(v, "bf16") == 0;
+}
+
 static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, ggml_tensor * dst,
                               uint32_t n, uint32_t k, uint32_t n_tok) {
     if (!env_on("GGML_GAUDI_MME_MUL_MAT")) {
         return false;
     }
-    if (w->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+    // h737: admit F16 (fp16 seam) or BF16 (bf16 seam), but the weight's type
+    // MUST match the knob's dtype or the descriptor and the operand bytes
+    // disagree. knob absent => dt_bf16 false => only F16 engages, so a bf16
+    // weight still falls back (the fp16 path is byte-identical, opt-in bf16).
+    const bool dt_bf16 = mme_seam_dtype_bf16();
+    if ((w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) ||
+        ((w->type == GGML_TYPE_BF16) != dt_bf16) ||
+        dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
         return false;
     }
     if (!l.real_device()) {
@@ -2418,14 +2435,20 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     }
     using namespace ggml::gaudi;
 
-    // A: the f32 activation -> f16 by the shipped cast kernel (device side, the
-    // K15 body), into a scratch plane the MME reads as [n_tok][k].
+    // A: the f32 activation -> the seam's operand dtype by a shipped cast
+    // kernel (device side, the K15 body), into a scratch plane the MME reads as
+    // [n_tok][k]. The fp16 seam uses ggml_cast_f32_to_f16; the bf16 seam uses
+    // ggml_cast_f32_to_bf16 (the same 128-lane body, the other rounding) so the
+    // A bytes match the descriptor's dataTypeIn. Either way A is the f32
+    // activation cast into scratch; the WEIGHT (B) is never cast — it is already
+    // f16 or bf16 and is fed to baseAddrB directly.
     // Scratch is keyed by SIZE: A, C and the CB get distinct slots, or two of
     // them would alias and the engine would write C over the plane it reads.
     const size_t a_bytes = (size_t) k * n_tok * 2u;
     const size_t a_alloc = (a_bytes + 0xFFFFFu) & ~(size_t) 0xFFFFFu;
     const uint64_t a_va  = l.scratch_slot(1, a_alloc);
-    if (a_va == 0 || !desc_cast_f32_f16(l, x, a_va, k, n_tok)) {
+    if (a_va == 0 || !desc_cast_wide_act(l, dt_bf16 ? "ggml_cast_f32_to_bf16" : "ggml_cast_f32_to_f16",
+                                         x, a_va, k, n_tok)) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast failed\n");
         return false;
     }
@@ -2455,7 +2478,8 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     mme::seam_operands ops   = { a_va, b_va, c_va, sob32, /*bind_sob=*/true };
     uint64_t           wall  = 0;
     std::string        err;
-    if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err)) {
+    const auto         dt    = dt_bf16 ? mme::desc_dtype::bf16 : mme::desc_dtype::fp16;
+    if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt)) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: submit: %s\n", err.empty() ? "(no reason)" : err.c_str());
         return false;
     }

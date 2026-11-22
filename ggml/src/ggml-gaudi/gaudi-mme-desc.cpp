@@ -92,10 +92,16 @@ MmeTensorView mk_view(const uint32_t * dims, size_t dim_nr, EMmeDataType dt) {
     return v;
 }
 
-MmeLayerParams build_params(const desc_shape & shape, EMmeOpType op, bool w_transposed) {
+MmeLayerParams build_params(const desc_shape & shape, EMmeOpType op, bool w_transposed, desc_dtype dt) {
     MmeLayerParams p = getMmeLayerParams(e_mme_Gaudi2);
     p.opType   = op;
     p.nodeName = "ggml-gaudi-mme";
+
+    // h737: operand A (activation) and B (weight) carry the per-call dtype; the
+    // C view stays fp16 so dataTypeOut is unchanged (the fp16 C store + the
+    // device widen are the shipped epilogue). fp16 => e_type_fp16 for all three,
+    // byte-identical to the pre-h737 descriptor.
+    const EMmeDataType vdt = (dt == desc_dtype::bf16) ? e_type_bf16 : e_type_fp16;
 
     // MME storage convention: the fcd (dim 0) is the contraction dim for A,
     // the output dim for C, and N for B in the "nk" layout.
@@ -105,9 +111,9 @@ MmeLayerParams build_params(const desc_shape & shape, EMmeOpType op, bool w_tran
     const uint32_t x_dims[2] = {shape.k, shape.m};
     const uint32_t w_dims[2] = {w_transposed ? shape.k : shape.n, w_transposed ? shape.n : shape.k};
     const uint32_t y_dims[2] = {shape.n, shape.m};
-    p.x = mk_view(x_dims, 2, e_type_fp16);
-    p.w = mk_view(w_dims, 2, e_type_fp16);
-    p.y = mk_view(y_dims, 2, e_type_fp16);
+    p.x = mk_view(x_dims, 2, vdt);
+    p.w = mk_view(w_dims, 2, vdt);
+    p.y = mk_view(y_dims, 2, e_type_fp16);  // C is always fp16 (the shipped store + widen)
 
     p.spBase = 0;
     p.spSize = 1;
@@ -136,13 +142,13 @@ namespace {
 // 182-dword descriptor out. The emit path is identical for `ab` and `abt`; the
 // only difference is the params `build_params` produced.
 bool emit_desc(const desc_shape & shape, EMmeOpType op, bool w_transposed, uint32_t engine,
-               uint32_t * out_words, std::string * error) {
+               uint32_t * out_words, std::string * error, desc_dtype dt) {
     if (out_words == nullptr || engine >= engine_nr) {
         return false;
     }
 
     try {
-        MmeLayerParams p = build_params(shape, op, w_transposed);
+        MmeLayerParams p = build_params(shape, op, w_transposed, dt);
 
         // The brain picks the geometry from its perf model; only the geometry
         // is carried into the generator (as the oracle does). getGeometries()
@@ -206,13 +212,13 @@ bool emit_desc(const desc_shape & shape, EMmeOpType op, bool w_transposed, uint3
 } // namespace
 
 bool generate_fp16_ab(const desc_shape & shape, uint32_t engine, uint32_t * out_words,
-                      std::string * error) {
-    return emit_desc(shape, e_mme_ab, /*w_transposed=*/false, engine, out_words, error);
+                      std::string * error, desc_dtype dt) {
+    return emit_desc(shape, e_mme_ab, /*w_transposed=*/false, engine, out_words, error, dt);
 }
 
 bool generate_fp16_abt(const desc_shape & shape, uint32_t engine, uint32_t * out_words,
-                       std::string * error) {
-    return emit_desc(shape, e_mme_abt, /*w_transposed=*/true, engine, out_words, error);
+                       std::string * error, desc_dtype dt) {
+    return emit_desc(shape, e_mme_abt, /*w_transposed=*/true, engine, out_words, error, dt);
 }
 
 desc_layout get_desc_layout() {
@@ -241,13 +247,14 @@ desc_layout get_desc_layout() {
 
 bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
                         uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
-                        std::string * error) {    if (out == nullptr) {
+                        std::string * error, desc_dtype dt) {    if (out == nullptr) {
         return false;
     }
     // value-initialise rather than memset: seam_plan holds desc_shape, whose
     // NSDMIs make it non-trivial (-Wclass-memaccess).
     *out = seam_plan{};
     out->shape              = shape;
+    out->dtype              = dt;
     out->cb_bytes           = desc_bytes;
     out->recipe_base_offset = recipe_base_offset;
     out->static_chunks      = engine_nr;  // 2: one static chunk per engine
@@ -267,7 +274,7 @@ bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t 
     }
 
     for (uint32_t e = 0; e < engine_nr; ++e) {
-        if (!generate_fp16_abt(shape, e, out->desc[e], error)) {
+        if (!generate_fp16_abt(shape, e, out->desc[e], error, dt)) {
             return false;
         }
         out->cb_va[e] = cb_base_va + recipe_base_offset + (uint64_t) e * stride;
@@ -278,10 +285,11 @@ bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t 
     }
 
     std::snprintf(out->trace, sizeof(out->trace),
-                  "ggml-gaudi: mme-mulmat seam ENGAGED M=%u N=%u K=%u "
+                  "ggml-gaudi: mme-mulmat seam ENGAGED M=%u N=%u K=%u dt=%s "
                   "cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s "
                   "static_chunks=%u eng_offset=%u ssc=%u",
-                  shape.m, shape.n, shape.k, (unsigned long long) out->cb_va[0], out->md5[0],
+                  shape.m, shape.n, shape.k, (dt == desc_dtype::bf16) ? "bf16" : "fp16",
+                  (unsigned long long) out->cb_va[0], out->md5[0],
                   (unsigned long long) out->cb_va[1], out->md5[1], out->static_chunks,
                   out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
     return true;
