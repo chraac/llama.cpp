@@ -96,6 +96,32 @@ static bool weight_on_device_enabled() {
     return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
+// h758: the DEVICE buffer type's per-allocation ceiling. ggml's
+// ggml_backend_buft_alloc_buffer_n_plan (ggml-backend.cpp:57-89) flushes a
+// planned buffer whenever the next tensor would push it past get_max_size, so a
+// finite value here splits the 27B's 51,246,632,960-B weight context into N
+// TENSOR-ALIGNED real gaudi buffers wrapped in a multi_buffer
+// (ggml-backend.cpp:150-157): no hand-rolled chunk list, no get_base change, no
+// init_tensor rewrite, and every tensor->buffer stays a real device buffer. A
+// request at or below the ceiling plans exactly one buffer, so the OFF path is
+// unchanged. The KMD rounds each hlthunk_device_memory_alloc up to a 768 MiB
+// page, so the default is picked for zero page waste at that size: 12 GiB = 16
+// pages, 4 chunks x 16 = 64 pages = 48 GiB exactly, whereas 16 GiB = 22/22/21
+// pages = 65 pages (one page wasted). The value is a projection from h760's
+// arithmetic until the card accepts it (h759).
+static size_t device_max_alloc_bytes() {
+    size_t mb = 12288;  // 12 GiB
+    const char * v = getenv("GGML_GAUDI_DEVICE_MAX_ALLOC_MB");
+    if (v != nullptr && v[0] != '\0') {
+        const unsigned long long parsed = strtoull(v, nullptr, 10);
+        // absent/empty/0/garbage keeps the default; guard the MiB->byte multiply
+        if (parsed > 0 && parsed <= (SIZE_MAX >> 20)) {
+            mb = (size_t) parsed;
+        }
+    }
+    return mb << 20;
+}
+
 // Debug: `GGML_GAUDI_CLAIM_OFF=GLU,MUL_MAT,...` (comma list of ggml op names)
 // makes supports_op reject those ops, so one card run per op can bisect a
 // composed-graph numerics problem down to the claim that causes it.
@@ -473,6 +499,12 @@ struct ggml_backend_gaudi_buffer_type_impl {
         return GGML_GAUDI_BUFFER_ALIGNMENT;
     }
 
+    static size_t get_max_size(ggml_backend_buffer_type_t buft) {
+        GGML_UNUSED(buft);
+
+        return device_max_alloc_bytes();
+    }
+
     static ggml_backend_buffer_t alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
         ggml_backend_gaudi_buffer_type_impl * type = from_buft(buft);
 
@@ -551,7 +583,7 @@ const ggml_backend_buffer_type_i ggml_backend_gaudi_buffer_type_impl::iface = {
     /* .alloc_buffer        = */ ggml_backend_gaudi_buffer_type_impl::alloc_buffer,
     /* .alloc_buffer_n      = */ NULL,
     /* .get_alignment       = */ ggml_backend_gaudi_buffer_type_impl::get_alignment,
-    /* .get_max_size        = */ NULL,  // defaults to SIZE_MAX
+    /* .get_max_size        = */ ggml_backend_gaudi_buffer_type_impl::get_max_size,
     /* .get_alloc_size      = */ NULL,  // defaults to ggml_nbytes
     /* .get_alloc_size_n    = */ NULL,
     /* .is_host             = */ NULL,  // defaults to false
