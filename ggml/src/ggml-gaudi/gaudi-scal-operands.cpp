@@ -32,6 +32,7 @@
 #include "gaudi-hlthunk-session.h"  // gaudi_session_for_fd: register the shim
 #include "gaudi-sched-arc.h"        // gaudi_sched_arc_debug_mode_enter/release
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -155,7 +156,7 @@ std::unique_ptr<scal_operands> scal_operands_open(int fd) {
     return scal_operands::open(fd);
 }
 
-void * scal_operands::alloc(pool p, size_t size, uint64_t * va) {
+void * scal_operands::alloc(pool p, size_t size, uint64_t * va, const char * tag) {
     if (va != nullptr) {
         *va = 0;
     }
@@ -174,6 +175,13 @@ void * scal_operands::alloc(pool p, size_t size, uint64_t * va) {
     }
     if (va != nullptr) {
         *va = info.device_address;
+    }
+    // h738 dev print (seam-ON only; OFF never reaches alloc): one line per
+    // site so the smoke can assert a non-zero VA for each of the five groups.
+    if (tag != nullptr) {
+        fprintf(stderr, "[h738] scal alloc site=%s pool=%s size=%zu va=0x%llx\n", tag,
+                p == pool::hbm_shared ? "hbm_shared" : "global_hbm", size,
+                (unsigned long long) info.device_address);
     }
     return buf;
 }
@@ -217,7 +225,7 @@ std::unique_ptr<scal_operands> scal_operands_open(int) {
     return nullptr;
 }
 
-void * scal_operands::alloc(pool, size_t, uint64_t *) {
+void * scal_operands::alloc(pool, size_t, uint64_t *, const char *) {
     return nullptr;
 }
 

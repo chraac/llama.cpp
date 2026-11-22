@@ -731,7 +731,7 @@ repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes) {
         repack_alloc c;
         c.size = chunk;
         if (scal != nullptr) {
-            c.scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, chunk, &c.va);
+            c.scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, chunk, &c.va, "repack");
             if (c.scal_buff == nullptr || c.va == 0) {
                 return repack_alloc{};
             }

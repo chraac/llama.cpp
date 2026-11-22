@@ -85,7 +85,7 @@ bool kernel_loader::upload(const std::string & name) {
     uint64_t                     handle = 0;
     uint64_t                     va     = 0;
     if (scal != nullptr) {
-        (void) scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, kernel.tpc_binary_size, &va);
+        (void) scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, kernel.tpc_binary_size, &va, "elf");
     } else {
         handle = hlthunk_device_memory_alloc(session_.fd(), kernel.tpc_binary_size, 0, true, false);
         va     = handle != 0 ? hlthunk_device_memory_map(session_.fd(), handle, 0) : 0;
@@ -193,7 +193,7 @@ std::uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir
     uint64_t                     handle = 0;
     uint64_t                     va     = 0;
     if (scal != nullptr) {
-        (void) scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, arena.size(), &va);
+        (void) scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, arena.size(), &va, "lut");
     } else {
         handle = hlthunk_device_memory_alloc(session.fd(), arena.size(), 0, true, false);
         va     = handle != 0 ? hlthunk_device_memory_map(session.fd(), handle, 0) : 0;

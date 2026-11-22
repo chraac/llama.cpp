@@ -1897,7 +1897,7 @@ class hlthunk_launcher final : public launcher {
         uint64_t                      va        = 0;
         void *                        scal_buff = nullptr;
         if (scal != nullptr) {
-            scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, bytes, &va);
+            scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, bytes, &va, "scratch");
         } else {
             handle = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
             va     = handle != 0 ? hlthunk_device_memory_map(session_->fd(), handle, 0) : 0;
@@ -2810,7 +2810,7 @@ class hlthunk_launcher final : public launcher {
         // seam-off the two hlthunk calls are the old path verbatim.
         ggml::gaudi::scal_operands * scal = session_->scal();
         if (scal != nullptr) {
-            mail_scal_buff_ = scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, bytes, &mail_va_);
+            mail_scal_buff_ = scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, bytes, &mail_va_, "mailbox");
         } else {
             mail_handle_ = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
             mail_va_     = mail_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), mail_handle_, 0) : 0;
@@ -2827,7 +2827,7 @@ class hlthunk_launcher final : public launcher {
         }
         // h738: seam-on the target word is an hbm_shared allocation too.
         if (scal != nullptr) {
-            one_scal_buff_ = scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, 64, &one_va_);
+            one_scal_buff_ = scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, 64, &one_va_, "one");
         } else {
             one_handle_ = hlthunk_device_memory_alloc(session_->fd(), 64, 0, true, false);
             one_va_     = one_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), one_handle_, 0) : 0;

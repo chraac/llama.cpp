@@ -66,7 +66,13 @@ class scal_operands {
     // Allocate `size` bytes, 256 B aligned, from the named scal HBM pool. On
     // success writes the device VA to *va and returns an opaque buffer handle;
     // nullptr on failure. free() takes that handle back.
-    void * alloc(pool p, size_t size, uint64_t * va);
+    //
+    // h738 dev print: when `tag` is non-null (every seam-ON site passes its
+    // name), a successful allocation prints ONE line
+    //     [h738] scal alloc site=<tag> pool=<pool> size=<n> va=0x<hex>
+    // so the model-free smoke can check each site returned a non-zero VA. The
+    // seam-OFF path never calls alloc(), so the print is inert there.
+    void * alloc(pool p, size_t size, uint64_t * va, const char * tag = nullptr);
     void   free(void * buff);
 
     // free/total bytes of the `global_hbm` pool (for ggml_backend_dev
