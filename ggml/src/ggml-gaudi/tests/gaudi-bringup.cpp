@@ -18389,6 +18389,27 @@ int rung_mme_scal_carrier() {
     const uint32_t M = env_u32("GAUDI_MMEMAT_M", 512);
     const uint32_t N = env_u32("GAUDI_MMEMAT_N", h650_ffn ? 27648u : 5120u);
     const uint32_t K = env_u32("GAUDI_MMEMAT_K", 5120);
+
+    // h749: GAUDI_MME_DT (8 = fp16 default, 9 = bf16) selects the operand A/B
+    // element type — the same knob (and the same enc/dec shape) rung_mme_mulmat
+    // uses. C stays fp16 in both modes (the shipped store + widen), so only the
+    // A/B staging bytes and the host reference change; the descriptor's
+    // dataTypeIn becomes bf16 while dataTypeOut stays fp16
+    // (gaudi-mme-desc.cpp:104/116). Absent or 8 => the fp16 arm below, whose
+    // descriptor + program bytes are byte-identical to the pre-h749 carrier
+    // (dt defaults to fp16; enc_ab/dec_ab are the exact fp16 calls).
+    const bool bf16 = [&]() {
+        const char *   v  = getenv("GAUDI_MME_DT");
+        const uint32_t dt = (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 8u;
+        return dt == 9u;
+    }();
+    auto enc_ab = [bf16](float v) -> uint16_t {
+        return bf16 ? (uint16_t) ggml_fp32_to_bf16(v).bits : (uint16_t) ggml_fp32_to_fp16(v);
+    };
+    auto dec_ab = [bf16](uint16_t u) -> float {
+        return bf16 ? ggml_bf16_to_fp32(ggml_bf16_t{ u }) : ggml_fp16_to_fp32((ggml_fp16_t) u);
+    };
+
     const size_t a_elems = (size_t) M * K;
     const size_t b_elems = (size_t) N * K;
     const size_t c_elems = (size_t) M * N;
@@ -18421,8 +18442,8 @@ int rung_mme_scal_carrier() {
     const size_t a_off = carve_probe ? 0x2000u : 0u;
     const size_t c_off = carve_probe ? 0x62000u : ((b_off + b_bytes + 15u) & ~(size_t) 15u);
     const size_t op_bytes = c_off + c_alloc;
-    printf("[MCARR] M=%u N=%u K=%u (A %zu B %zu C %zu fp16, pool %zu B)\n", M, N, K, a_bytes, b_bytes,
-           c_bytes, op_bytes);
+    printf("[MCARR] M=%u N=%u K=%u (A %zu B %zu C %zu %s, pool %zu B)\n", M, N, K, a_bytes, b_bytes,
+           c_bytes, bf16 ? "A/B bf16 C fp16" : "fp16", op_bytes);
     if (!hlthunk_ops && !global_ops && op_bytes > OP_CAP) {
         printf("[MCARR FAIL] operands %zu B > %zu B (the 256 MB scal pool minus the image) — no submit made\n",
                op_bytes, OP_CAP);
@@ -18433,10 +18454,10 @@ int rung_mme_scal_carrier() {
     std::vector<float>    ref(c_elems, 0.0f);
     uint32_t              seed = 0x9E3779B9u;
     for (size_t i = 0; i < a_elems; ++i) {
-        a16[i] = ggml_fp32_to_fp16(0.5f * mme_lcg(seed));
+        a16[i] = enc_ab(0.5f * mme_lcg(seed));
     }
     for (size_t i = 0; i < b_elems; ++i) {
-        b16[i] = ggml_fp32_to_fp16(0.5f * mme_lcg(seed));
+        b16[i] = enc_ab(0.5f * mme_lcg(seed));
     }
     printf("[MCARR] building the host reference GEMM (%zu outputs, K=%u)...\n", c_elems, K);
     if (h650_ffn) {
@@ -18445,8 +18466,8 @@ int rung_mme_scal_carrier() {
         // accumulation, k ascending, each f16 operand converted once), spread
         // over the M rows: results are identical per output, no semantic drift.
         std::vector<float> af(a_elems), bf(b_elems);
-        for (size_t i = 0; i < a_elems; ++i) af[i] = ggml_fp16_to_fp32(a16[i]);
-        for (size_t i = 0; i < b_elems; ++i) bf[i] = ggml_fp16_to_fp32(b16[i]);
+        for (size_t i = 0; i < a_elems; ++i) af[i] = dec_ab(a16[i]);
+        for (size_t i = 0; i < b_elems; ++i) bf[i] = dec_ab(b16[i]);
         unsigned nt = std::thread::hardware_concurrency();
         if (nt == 0) nt = 4;
         nt = std::min<unsigned>(nt, 32u);
@@ -18479,7 +18500,7 @@ int rung_mme_scal_carrier() {
                 const uint16_t * brow = &b16[(size_t) j * K];
                 float            acc  = 0.0f;
                 for (uint32_t k = 0; k < K; ++k) {
-                    acc += ggml_fp16_to_fp32(arow[k]) * ggml_fp16_to_fp32(brow[k]);
+                    acc += dec_ab(arow[k]) * dec_ab(brow[k]);
                 }
                 ref[(size_t) i * N + j] = acc;
             }
@@ -18684,7 +18705,15 @@ int rung_mme_scal_carrier() {
     ggml::gaudi::mme::seam_operands ops   = { a_va, b_va, c_va, sob32, true };
     ggml::gaudi::mme::seam_plan     plan;
     std::string                     err;
-    if (!ggml::gaudi::mme::plan_fp16_abt_pair(shape, reg_dev + RECIPE_OFF, 0x820, nullptr, 0, &plan, &err)) {
+    // h749: the operand A/B dtype follows the knob. fp16 (the default) is the
+    // exact pre-h749 descriptor (dt = fp16); bf16 sets dataTypeIn to bf16 while
+    // dataTypeOut stays fp16. The carrier's submit path is descriptor-agnostic
+    // (bind_seam_operands + build_mme_cb copy plan.desc[e] verbatim), so this one
+    // argument is the whole dtype thread for the carrier.
+    const ggml::gaudi::mme::desc_dtype dt =
+        bf16 ? ggml::gaudi::mme::desc_dtype::bf16 : ggml::gaudi::mme::desc_dtype::fp16;
+    if (!ggml::gaudi::mme::plan_fp16_abt_pair(shape, reg_dev + RECIPE_OFF, 0x820, nullptr, 0, &plan, &err,
+                                             dt)) {
         printf("[MCARR FAIL] descriptor plan: %s — no submit made\n", err.c_str());
         return finish(1);
     }
@@ -19455,9 +19484,19 @@ int rung_mme_scal_carrier() {
                                           : "A did not round-trip"));
     }
 
-    const bool pass = lrc == 0 && lw == 0 && covered > 0 && (ss == 0.0 || nmse <= 1e-4);
+    // h749: the pre-registered bf16 bar is NMSE <= 1e-05 vs the CPU-bf16
+    // reference; the fp16 control keeps its 1e-4 gate unchanged. A bf16 pass is
+    // reported as engine-admits-bf16 — the accuracy floor is the fp16 C store,
+    // not the engine (gaudi-mme-c-store-fp32-only, h726/h737).
+    const double nmse_thr = bf16 ? 1e-5 : 1e-4;
+    const bool pass = lrc == 0 && lw == 0 && covered > 0 && (ss == 0.0 || nmse <= nmse_thr);
     printf("[MCARR %s] coverage %zu/%zu wrong %zu nmse %.3e wall %llu us cg_wait %d\n",
            pass ? "PASS" : "FAIL", covered, c_elems, wrong, nmse, wall, lw);
+    if (bf16) {
+        printf("[MCARR bf16] engine-accepts-bf16, accuracy bounded by the fp16 C store: "
+               "nmse %.3e %s the 1e-05 bar (vs CPU-bf16)\n",
+               nmse, nmse <= 1e-5 ? "<=" : ">");
+    }
     return finish(pass ? 0 : 1);
 }
 
