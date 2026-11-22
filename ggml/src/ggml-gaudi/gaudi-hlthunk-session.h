@@ -229,6 +229,37 @@ class hlthunk_session {
     cb_buffer & copy_cb_for(size_t bytes);
     bool copy_d2h_direct(void * dst, uint64_t src_va, size_t size);
 
+    // ---- h756: the STAGING completion port (GGML_GAUDI_STAGING_CG) --------
+    // The two launch-path copies that still waited a legacy CS — the SRAM
+    // launch image in staging_upload_at and the direct copy path the batch
+    // mailbox uses — hold their completion on a CS that never retires under
+    // scal_init (h656); the data itself executes (§11.153: bytes MATCH under
+    // a BUSY CS). This seam keeps the data path (legacy LIN_DMA on the copy
+    // qid) and moves ONLY the completion: each copy appends ONE in-band signal
+    // LIN_DMA (a known dword -> an hbm_shared word) after its data packets and
+    // polls that word back over scal's PDMA (copy_d2h, the h667 shape) instead
+    // of hlthunk_wait_for_cs.
+    //
+    // Default OFF: staging_cg_enabled() is a real default (unset/empty/"0" are
+    // OFF — NOT env_on). OFF emits the identical packets and calls the same
+    // hlthunk_wait_for_cs and touches NO scal symbol.
+    static bool staging_cg_enabled();
+    // lazily allocate the completion word (an hbm_shared scal VA) + a mapped
+    // host buffer holding the dword the signal copies; false when scal cannot
+    // provide them.
+    bool staging_cg_init();
+    // bump the target, stage the dword in the host value buffer, report the
+    // signal's src/dst VAs and the value the poll must observe. Call before
+    // building the CB and append `lin_dma(src, dst, 4, barrier::eng)` when it
+    // returns true.
+    bool staging_cg_arm(uint64_t * src_va, uint64_t * dst_va, int32_t * value);
+    // poll the word over scal's PDMA until it equals `value` (bounded by the
+    // default CS watchdog).
+    bool staging_cg_wait(int32_t value);
+    // the seam-ON body of copy_h2d_direct: one CB (all chunks + the signal),
+    // one submit, the word poll.
+    bool copy_h2d_direct_cg(uint64_t dst_va, const void * src, size_t size);
+
     // CS wait timeout: a hung-device watchdog, not a latency bound. 5 s is
     // ample for one launch (a decode op is milliseconds).
     // GGML_GAUDI_CS_TIMEOUT_US overrides it without a rebuild.
@@ -272,6 +303,19 @@ class hlthunk_session {
     // destructor frees only its own host_shared buffers, so it is safe to
     // destroy before scal_destroy (which the device owns).
     std::unique_ptr<scal_copy>   scal_copy_;
+    // h756: GGML_GAUDI_STAGING_CG completion word (lazily created, seam-ON
+    // only). `staging_cg_word_` is a scal hbm_shared buffer handle; the in-band
+    // signal LIN_DMA writes `staging_cg_next_` (via the mapped host value
+    // buffer) into `staging_cg_word_va_`, and the wait polls that word over
+    // scal's PDMA. `staging_cg_next_` is seeded from the word's current content
+    // at init so the first observed value is provably fresh.
+    bool     staging_cg_tried_    = false;
+    bool     staging_cg_ready_    = false;
+    void *   staging_cg_word_     = nullptr;  // scal hbm_shared buffer handle
+    uint64_t staging_cg_word_va_  = 0;        // its scal device VA
+    void *   staging_cg_val_host_ = nullptr;  // mapped host buffer holding the dword
+    uint64_t staging_cg_val_va_   = 0;        // its device VA (QMAN LIN_DMA src)
+    int32_t  staging_cg_next_     = 0;        // last target (monotone)
     // h624/D11: the per-fd kernel cache (see kernels()). Declared after the
     // ring so it is destroyed before it; its destructor only frees its own
     // maps — the ELF/LUT device pages are intentionally leaked (h455).

@@ -36,12 +36,14 @@
 #include "gaudi-timing.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace ggml::gaudi {
@@ -96,9 +98,33 @@ void kernel_loader_deleter::operator()(kernel_loader * p) const {
     delete p;
 }
 
+// h756: forward declarations — the destructor below releases the staging-CG
+// value buffer via cb_free_host, whose definition sits further down.
+static void * cb_alloc_host(size_t bytes);
+static void   cb_free_host(void * p);
+
 hlthunk_session::~hlthunk_session() {
     // the persistent copy CB is ours to release (one unmap, at teardown)
     free_cb(copy_cb_);
+    // h756: release the GGML_GAUDI_STAGING_CG completion word (seam-ON only).
+    // The scal buffer handle is freed only while the operands shim is alive
+    // (the device clears scal_ops_ before scal_destroy); a null shim keeps the
+    // tiny hbm_shared word until process exit, matching the intentional-leak
+    // precedent for the ELF/LUT pages.
+    if (staging_cg_word_ != nullptr) {
+        scal_operands * ops = scal();
+        if (ops != nullptr) {
+            ops->free(staging_cg_word_);
+        }
+        staging_cg_word_ = nullptr;
+    }
+    if (staging_cg_val_host_ != nullptr) {
+        if (staging_cg_val_va_ != 0 && ok()) {
+            hlthunk_memory_unmap(fd_, staging_cg_val_va_);
+        }
+        cb_free_host(staging_cg_val_host_);
+        staging_cg_val_host_ = nullptr;
+    }
     // h612: no fd lookup here. The scal ring (`stream_`) is destroyed after
     // this body and releases its own SET_MODE hold into `debug_`, which is
     // declared before it and therefore still alive; `debug_`'s destructor
@@ -652,6 +678,122 @@ void hlthunk_session::staging_free(staging_buffer & s) {
     s = staging_buffer{};
 }
 
+// ---- h756: GGML_GAUDI_STAGING_CG ------------------------------------------
+// See gaudi-hlthunk-session.h. The data path is unchanged (legacy LIN_DMA on
+// the copy qid); only the completion moves, from a never-retiring CS (h656) to
+// an in-band signal LIN_DMA polled over scal's PDMA (the h667 word shape).
+bool hlthunk_session::staging_cg_enabled() {
+    // a real default: unset, empty, or exactly "0" are OFF. NOT env_on (which
+    // treats "0" as ON).
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_STAGING_CG");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+bool hlthunk_session::staging_cg_init() {
+    if (staging_cg_tried_) {
+        return staging_cg_ready_;
+    }
+    staging_cg_tried_ = true;
+    if (!ok()) {
+        return false;
+    }
+    scal_operands * ops = scal();
+    if (ops == nullptr) {
+        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG=1 but scal_init has not run "
+                        "(set GGML_GAUDI_SCAL_OPERANDS=1); completion word unavailable\n");
+        return false;
+    }
+    // the completion word: an hbm_shared scal VA the in-band signal writes and
+    // scal's PDMA reads back (the h667 read-back shape; hbm_shared is a scal VA
+    // the QMAN LIN_DMA destination class already uses for the mailbox, h738/h746).
+    staging_cg_word_ = ops->alloc(scal_operands::pool::hbm_shared, 64, &staging_cg_word_va_,
+                                  "staging-cg");
+    if (staging_cg_word_ == nullptr || staging_cg_word_va_ == 0) {
+        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: completion word alloc failed\n");
+        return false;
+    }
+    // the dword the signal copies: a mapped host buffer (the staging_upload_at
+    // src class — a mapped host VA read by a QMAN LIN_DMA).
+    staging_cg_val_host_ = cb_alloc_host(64);
+    if (staging_cg_val_host_ != nullptr) {
+        memset(staging_cg_val_host_, 0, 64);
+        staging_cg_val_va_ = hlthunk_host_memory_map(fd_, staging_cg_val_host_, 0, 64);
+    }
+    if (staging_cg_val_host_ == nullptr || staging_cg_val_va_ == 0) {
+        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: value buffer map failed\n");
+        cb_free_host(staging_cg_val_host_);
+        staging_cg_val_host_ = nullptr;
+        return false;
+    }
+    // seed the monotone target from the word's CURRENT content, so the first
+    // armed value (seed+1) cannot already be present — no false completion. If
+    // the read-back fails the poll path cannot work either, so fail the seam.
+    scal_copy * sc = scal_copy_transport();
+    if (sc == nullptr) {
+        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG=1 but the scal copy transport is not up "
+                        "(set GGML_GAUDI_SCAL_COPY=1); the word cannot be polled\n");
+        return false;
+    }
+    int32_t seed = 0;
+    if (!sc->d2h(&seed, staging_cg_word_va_, sizeof(seed))) {
+        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: initial word read-back failed\n");
+        return false;
+    }
+    staging_cg_next_ = seed;
+    staging_cg_ready_ = true;
+    fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: completion word 0x%llx (seed %d)\n",
+            (unsigned long long) staging_cg_word_va_, seed);
+    return true;
+}
+
+bool hlthunk_session::staging_cg_arm(uint64_t * src_va, uint64_t * dst_va, int32_t * value) {
+    if (!staging_cg_init()) {
+        return false;
+    }
+    const int32_t v = ++staging_cg_next_;
+    memcpy(staging_cg_val_host_, &v, sizeof(v));  // host write the DMA reads
+    *src_va = staging_cg_val_va_;
+    *dst_va = staging_cg_word_va_;
+    *value  = v;
+    return true;
+}
+
+bool hlthunk_session::staging_cg_wait(int32_t value) {
+    scal_copy * sc = scal_copy_transport();
+    if (sc == nullptr) {
+        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: scal copy transport unavailable for the "
+                        "word poll\n");
+        return false;
+    }
+    using cg_clock = std::chrono::steady_clock;
+    const cg_clock::time_point t0 = cg_clock::now();
+    const double bud = (double) default_timeout_us();
+    size_t  polls = 0;
+    int32_t got   = 0;
+    for (;;) {
+        if (!sc->d2h(&got, staging_cg_word_va_, sizeof(got))) {
+            fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: word read-back failed\n");
+            return false;
+        }
+        polls++;
+        if (got == value) {
+            fprintf(stderr, "[gaudi-h756-word] completion word 0x%llx = %d after %zu polls\n",
+                    (unsigned long long) staging_cg_word_va_, got, polls);
+            return true;
+        }
+        const double us = std::chrono::duration<double, std::micro>(cg_clock::now() - t0).count();
+        if (us > bud) {
+            fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: word not reached (%d != %d) after "
+                            "%zu polls, %llu us\n", got, value, polls, (unsigned long long) us);
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
+
 bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t size) {
     return staging_upload_at(s, 0, dst_va, size);
 }
@@ -674,6 +816,24 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
         const size_t n = std::min(stage_chunk_, size - off);
         b.lin_dma(s.host_va + src_off + off, dst_va + off, (uint32_t) n, cb::barrier::none);
     }
+    // h756: seam-ON appends the in-band completion witness after the data
+    // packets. It is a LIN_DMA the same copy engine runs, so it witnesses the
+    // engine passing the writes; barrier::eng forces it past the preceding
+    // packets (the ordering the plan's strongest objection targets). OFF adds
+    // nothing — the packet stream stays byte-for-byte the legacy one.
+    uint64_t sig_src = 0;
+    uint64_t sig_dst = 0;
+    int32_t  sig_val = 0;
+    bool     cg      = false;
+    if (staging_cg_enabled()) {
+        cg = staging_cg_arm(&sig_src, &sig_dst, &sig_val);
+        if (!cg) {
+            fprintf(stderr, "ggml-gaudi: staging_upload: GGML_GAUDI_STAGING_CG is on but the "
+                            "completion word is unavailable\n");
+            return false;
+        }
+        b.lin_dma(sig_src, sig_dst, sizeof(sig_val), cb::barrier::eng);
+    }
     b.align_to(64);
     const uint32_t cb_size = (uint32_t) b.bytes().size();
     if (cb_size > s.cb.capacity) {
@@ -688,7 +848,15 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
                 size, cb_size, (unsigned long long) s.cb.device_va);
         return false;
     }
-    if (!wait(seq, default_timeout_us())) {
+    if (cg) {
+        // the CS is deliberately not waited (it never retires under scal_init);
+        // the appended signal is the completion.
+        if (!staging_cg_wait(sig_val)) {
+            fprintf(stderr, "ggml-gaudi: staging_upload word wait failed (%zu B, cb %u B, value %d)\n",
+                           size, cb_size, sig_val);
+            return false;
+        }
+    } else if (!wait(seq, default_timeout_us())) {
         fprintf(stderr, "ggml-gaudi: staging_upload wait failed (seq %llu, %zu B, cb %u B)\n",
                        (unsigned long long) seq, size, cb_size);
         return false;
@@ -699,6 +867,12 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
 bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t size) {
     if (!ok() || size == 0) {
         return false;
+    }
+    // h756: seam-ON moves the completion of this copy (the batch mailbox init
+    // is its launch-site caller) to the in-band signal word; OFF returns no
+    // scal symbol and runs the body below byte-for-byte.
+    if (staging_cg_enabled()) {
+        return copy_h2d_direct_cg(dst_va, src, size);
     }
     // Map the whole range ONCE and split only the DMA: a single large LIN_DMA
     // does not retire (h4-notes §9), but the mapping has no such limit -- the
@@ -754,6 +928,62 @@ bool hlthunk_session::copy_h2d_direct_chunked(uint64_t dst_va, const void * src,
             scoped_timing t(timing::get().unmap_copy);
             hlthunk_memory_unmap(fd_, chunk);
         }
+    }
+    return ok;
+}
+
+// h756: the seam-ON body of copy_h2d_direct. Same data path (one mapped source,
+// <=64 KiB LIN_DMA packets on the copy qid), but ONE CB carrying all packets
+// plus the in-band signal, ONE submit, and the completion is the word poll —
+// the legacy CS wait (dead under scal_init) is never issued. Used for the batch
+// mailbox (hbm_shared dst, one <=64 KiB packet) and the one-word init.
+bool hlthunk_session::copy_h2d_direct_cg(uint64_t dst_va, const void * src, size_t size) {
+    uint64_t sva = 0;
+    {
+        scoped_timing t(timing::get().host_map);
+        sva = hlthunk_host_memory_map(fd_, const_cast<void *>(src), 0, size);
+    }
+    if (sva == 0) {
+        // the seam-ON path must not fall back to the per-chunk CS waits
+        // (lin_dma_once waits a CS that never retires under scal_init).
+        fprintf(stderr, "ggml-gaudi: copy_h2d_direct_cg: host map failed (%zu B, ptr %p)\n", size, src);
+        return false;
+    }
+    uint64_t sig_src = 0;
+    uint64_t sig_dst = 0;
+    int32_t  sig_val = 0;
+    if (!staging_cg_arm(&sig_src, &sig_dst, &sig_val)) {
+        hlthunk_memory_unmap(fd_, sva);
+        return false;
+    }
+    cb::builder b;
+    for (size_t off = 0; off < size; off += kCopyChunk) {
+        const size_t n = std::min(kCopyChunk, size - off);
+        b.lin_dma(sva + off, dst_va + off, (uint32_t) n, cb::barrier::none);
+    }
+    b.lin_dma(sig_src, sig_dst, sizeof(sig_val), cb::barrier::eng);  // the completion
+    b.align_to(64);
+
+    cb_buffer & cb   = copy_cb_for(b.bytes().size());
+    bool        ok   = false;
+    if (cb.device_va == 0) {
+        fprintf(stderr, "ggml-gaudi: copy_h2d_direct_cg: CB alloc failed (%zu B)\n", b.bytes().size());
+    } else {
+        memcpy(cb.host, b.bytes().data(), b.bytes().size());
+        const uint64_t seq = submit_at(cb.device_va, (uint32_t) b.bytes().size(), copy_qid());
+        if (seq == 0) {
+            fprintf(stderr, "ggml-gaudi: copy_h2d_direct_cg: submit rejected (%zu B -> 0x%llx)\n", size,
+                    (unsigned long long) dst_va);
+        } else if (!staging_cg_wait(sig_val)) {
+            fprintf(stderr, "ggml-gaudi: copy_h2d_direct_cg: word wait failed (%zu B -> 0x%llx, value %d)\n",
+                    size, (unsigned long long) dst_va, sig_val);
+        } else {
+            ok = true;
+        }
+    }
+    {
+        scoped_timing t(timing::get().unmap_copy);
+        hlthunk_memory_unmap(fd_, sva);
     }
     return ok;
 }
