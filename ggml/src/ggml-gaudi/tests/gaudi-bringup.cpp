@@ -23911,7 +23911,7 @@ int rung_h696_mixed() {
     // the value `dispatch_ecb_stream` uses) versus h696's hand-built 0x1200 — a
     // single-variable discriminator (is the CB offset why the TPC half never
     // credits?). `tpc820e` adds eng_offset=256 (one chunk) on top.
-    const bool h706_820    = cell == "tpc820" || cell == "tpc820e";
+    const bool h706_820    = cell == "tpc820" || cell == "tpc820e" || cell == "tpc820n";
     const bool do_mme      = cell == "mme" || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
     const bool do_tpc      = cell == "tpc" || h706_820 || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
     const bool do_pdma_grp = cell == "pdma_grp";
@@ -24418,21 +24418,26 @@ int rung_h696_mixed() {
         }
         np += ecb::build_alloc_barrier_v2(prog + np, sizeof(prog) - np, a);
     }
-    auto put_dispatch = [&](uint32_t group, uint32_t static_offset, uint32_t eng_offset, uint32_t dyn_core) {
+    auto put_dispatch = [&](uint32_t group, uint32_t static_offset, uint32_t eng_offset, uint32_t dyn_core,
+                            bool gc_nop) {
         uint32_t * w = reinterpret_cast<uint32_t *>(prog + np);
-        w[0] = sched_dispatch_ecb_list_word0(group, /*ssc*/ true, /*sdc*/ true, 0, /*gc_nop*/ false);
+        w[0] = sched_dispatch_ecb_list_word0(group, /*ssc*/ true, /*sdc*/ true, 0, gc_nop);
         w[1] = sched_dispatch_ecb_list_word1(static_offset, eng_offset);
         w[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
         np += SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4;
     };
     if (emit_mme) {
         // MME: the E1 encoding — ssc=1, static_offset=0x100, eng_offset=1 chunk
-        put_dispatch(SCHED_GROUP_MME_COMPUTE, STAT_OFF - DYN_OFF, 256u, reg_core + DYN_OFF);
+        put_dispatch(SCHED_GROUP_MME_COMPUTE, STAT_OFF - DYN_OFF, 256u, reg_core + DYN_OFF, /*gc_nop*/ false);
     }
     if (emit_tpc) {
-        // h706: eng_offset=256 (one 256-B chunk) on the tpc820e arm, else 0 (h696)
+        // h706: eng_offset=256 (one 256-B chunk) on the tpc820e arm, else 0 (h696).
+        // tpc820n sets gc_nop=1 — the ONE bit production's captured TPC dispatch
+        // carries (mme-code-research-archive.md:3250, program §a18: grp 1 TPC,
+        // singleS/D=1, static_off 1, eng_off 0, gc_nop 1) and our word omits.
         put_dispatch(SCHED_GROUP_TPC_COMPUTE, TPC_STAT_OFF - TPC_DYN_OFF,
-                     cell == "tpc820e" ? 256u : 0u, reg_core + TPC_DYN_OFF);
+                     cell == "tpc820e" ? 256u : 0u, reg_core + TPC_DYN_OFF,
+                     /*gc_nop*/ cell == "tpc820n");
     }
     // DISPATCH_BARRIER: names the compute groups
     {
