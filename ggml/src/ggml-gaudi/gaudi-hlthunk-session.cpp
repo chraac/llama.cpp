@@ -106,17 +106,16 @@ static void   cb_free_host(void * p);
 hlthunk_session::~hlthunk_session() {
     // the persistent copy CB is ours to release (one unmap, at teardown)
     free_cb(copy_cb_);
-    // h756: release the GGML_GAUDI_STAGING_CG completion word (seam-ON only).
-    // The scal buffer handle is freed only while the operands shim is alive
-    // (the device clears scal_ops_ before scal_destroy); a null shim keeps the
-    // tiny hbm_shared word until process exit, matching the intentional-leak
-    // precedent for the ELF/LUT pages.
+    // h782: the GGML_GAUDI_STAGING_CG completion word is now a host page mapped
+    // into the device MMU (the in-band signal's DMA destination). Release the
+    // mapping and the page; no scal shim is needed for it any more.
     if (staging_cg_word_ != nullptr) {
-        scal_operands * ops = scal();
-        if (ops != nullptr) {
-            ops->free(staging_cg_word_);
+        if (staging_cg_word_va_ != 0 && ok()) {
+            hlthunk_memory_unmap(fd_, staging_cg_word_va_);
         }
-        staging_cg_word_ = nullptr;
+        cb_free_host(staging_cg_word_);
+        staging_cg_word_    = nullptr;
+        staging_cg_word_va_ = 0;
     }
     if (staging_cg_val_host_ != nullptr) {
         if (staging_cg_val_va_ != 0 && ok()) {
@@ -700,23 +699,27 @@ bool hlthunk_session::staging_cg_init() {
     if (!ok()) {
         return false;
     }
-    scal_operands * ops = scal();
-    if (ops == nullptr) {
-        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG=1 but scal_init has not run "
-                        "(set GGML_GAUDI_SCAL_OPERANDS=1); completion word unavailable\n");
-        return false;
+    // h782: the completion word MOVED to host memory. The in-band signal is a
+    // QMAN LIN_DMA whose destination is now a host page mapped into the device
+    // MMU — the same destination class the legacy copy_d2h bounce already uses
+    // (`hlthunk_host_memory_map` -> LIN_DMA dst). The wait is then a plain CPU
+    // read of `staging_cg_word_`: ZERO submissions, ZERO CS, and STAGING_CG no
+    // longer needs SCAL_COPY (the word is no longer read back over scal's PDMA).
+    staging_cg_word_ = cb_alloc_host(64);
+    if (staging_cg_word_ != nullptr) {
+        memset(staging_cg_word_, 0, 64);
+        staging_cg_word_va_ = hlthunk_host_memory_map(fd_, staging_cg_word_, 0, 64);
     }
-    // the completion word: an hbm_shared scal VA the in-band signal writes and
-    // scal's PDMA reads back (the h667 read-back shape; hbm_shared is a scal VA
-    // the QMAN LIN_DMA destination class already uses for the mailbox, h738/h746).
-    staging_cg_word_ = ops->alloc(scal_operands::pool::hbm_shared, 64, &staging_cg_word_va_,
-                                  "staging-cg");
     if (staging_cg_word_ == nullptr || staging_cg_word_va_ == 0) {
-        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: completion word alloc failed\n");
+        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: completion word map failed\n");
+        cb_free_host(staging_cg_word_);
+        staging_cg_word_    = nullptr;
+        staging_cg_word_va_ = 0;
         return false;
     }
     // the dword the signal copies: a mapped host buffer (the staging_upload_at
-    // src class — a mapped host VA read by a QMAN LIN_DMA).
+    // src class — a mapped host VA read by a QMAN LIN_DMA). UNCHANGED; it stays
+    // the DMA's SOURCE.
     staging_cg_val_host_ = cb_alloc_host(64);
     if (staging_cg_val_host_ != nullptr) {
         memset(staging_cg_val_host_, 0, 64);
@@ -728,24 +731,15 @@ bool hlthunk_session::staging_cg_init() {
         staging_cg_val_host_ = nullptr;
         return false;
     }
-    // seed the monotone target from the word's CURRENT content, so the first
-    // armed value (seed+1) cannot already be present — no false completion. If
-    // the read-back fails the poll path cannot work either, so fail the seam.
-    scal_copy * sc = scal_copy_transport();
-    if (sc == nullptr) {
-        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG=1 but the scal copy transport is not up "
-                        "(set GGML_GAUDI_SCAL_COPY=1); the word cannot be polled\n");
-        return false;
-    }
+    // seed the monotone target from the word's CURRENT content with a plain CPU
+    // read (no submission), so the first armed value (seed+1) cannot already be
+    // present — no false completion.
     int32_t seed = 0;
-    if (!sc->d2h(&seed, staging_cg_word_va_, sizeof(seed))) {
-        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: initial word read-back failed\n");
-        return false;
-    }
+    memcpy(&seed, staging_cg_word_, sizeof(seed));
     staging_cg_next_ = seed;
     staging_cg_ready_ = true;
-    fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: completion word 0x%llx (seed %d)\n",
-            (unsigned long long) staging_cg_word_va_, seed);
+    fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: completion word 0x%llx (host %p, seed %d)\n",
+            (unsigned long long) staging_cg_word_va_, staging_cg_word_, seed);
     return true;
 }
 
@@ -762,22 +756,20 @@ bool hlthunk_session::staging_cg_arm(uint64_t * src_va, uint64_t * dst_va, int32
 }
 
 bool hlthunk_session::staging_cg_wait(int32_t value) {
-    scal_copy * sc = scal_copy_transport();
-    if (sc == nullptr) {
-        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: scal copy transport unavailable for the "
-                        "word poll\n");
+    if (staging_cg_word_ == nullptr) {
+        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: completion word not initialised\n");
         return false;
     }
+    // h782: the word is a host page mapped into the device MMU; the DMA write is
+    // visible to a plain CPU read (no submission, no CS). `volatile` stops the
+    // compiler caching the dword across polls.
+    volatile const int32_t * word = (volatile const int32_t *) staging_cg_word_;
     using cg_clock = std::chrono::steady_clock;
     const cg_clock::time_point t0 = cg_clock::now();
     const double bud = (double) default_timeout_us();
     size_t  polls = 0;
-    int32_t got   = 0;
     for (;;) {
-        if (!sc->d2h(&got, staging_cg_word_va_, sizeof(got))) {
-            fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: word read-back failed\n");
-            return false;
-        }
+        const int32_t got = *word;
         polls++;
         if (got == value) {
             fprintf(stderr, "[gaudi-h756-word] completion word 0x%llx = %d after %zu polls\n",

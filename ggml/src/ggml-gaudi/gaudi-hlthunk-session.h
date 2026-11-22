@@ -236,25 +236,27 @@ class hlthunk_session {
     // scal_init (h656); the data itself executes (§11.153: bytes MATCH under
     // a BUSY CS). This seam keeps the data path (legacy LIN_DMA on the copy
     // qid) and moves ONLY the completion: each copy appends ONE in-band signal
-    // LIN_DMA (a known dword -> an hbm_shared word) after its data packets and
-    // polls that word back over scal's PDMA (copy_d2h, the h667 shape) instead
-    // of hlthunk_wait_for_cs.
+    // LIN_DMA (a known dword -> the completion word) after its data packets and
+    // polls that word instead of hlthunk_wait_for_cs. h782: the word is a
+    // host page mapped into the device MMU, so the poll is a plain CPU read
+    // (zero submissions, zero CS) and the seam needs neither SCAL_COPY nor
+    // SCAL_OPERANDS.
     //
     // Default OFF: staging_cg_enabled() is a real default (unset/empty/"0" are
     // OFF — NOT env_on). OFF emits the identical packets and calls the same
     // hlthunk_wait_for_cs and touches NO scal symbol.
     static bool staging_cg_enabled();
-    // lazily allocate the completion word (an hbm_shared scal VA) + a mapped
-    // host buffer holding the dword the signal copies; false when scal cannot
-    // provide them.
+    // lazily allocate the completion word (a host page mapped into the device
+    // MMU) + a mapped host buffer holding the dword the signal copies; false
+    // when the allocations/mappings fail.
     bool staging_cg_init();
     // bump the target, stage the dword in the host value buffer, report the
     // signal's src/dst VAs and the value the poll must observe. Call before
     // building the CB and append `lin_dma(src, dst, 4, barrier::eng)` when it
     // returns true.
     bool staging_cg_arm(uint64_t * src_va, uint64_t * dst_va, int32_t * value);
-    // poll the word over scal's PDMA until it equals `value` (bounded by the
-    // default CS watchdog).
+    // poll the host word with a plain CPU read until it equals `value` (bounded
+    // by the default CS watchdog).
     bool staging_cg_wait(int32_t value);
     // the seam-ON body of copy_h2d_direct: one CB (all chunks + the signal),
     // one submit, the word poll.
@@ -304,15 +306,16 @@ class hlthunk_session {
     // destroy before scal_destroy (which the device owns).
     std::unique_ptr<scal_copy>   scal_copy_;
     // h756: GGML_GAUDI_STAGING_CG completion word (lazily created, seam-ON
-    // only). `staging_cg_word_` is a scal hbm_shared buffer handle; the in-band
-    // signal LIN_DMA writes `staging_cg_next_` (via the mapped host value
-    // buffer) into `staging_cg_word_va_`, and the wait polls that word over
-    // scal's PDMA. `staging_cg_next_` is seeded from the word's current content
-    // at init so the first observed value is provably fresh.
+    // only). `staging_cg_word_` is a host page mapped into the device MMU; the
+    // in-band signal LIN_DMA writes `staging_cg_next_` (via the mapped host
+    // value buffer) into `staging_cg_word_va_`, and the wait polls that host
+    // page with a plain CPU read (h782: no submission, no CS). `staging_cg_next_`
+    // is seeded from the word's current content at init so the first observed
+    // value is provably fresh.
     bool     staging_cg_tried_    = false;
     bool     staging_cg_ready_    = false;
-    void *   staging_cg_word_     = nullptr;  // scal hbm_shared buffer handle
-    uint64_t staging_cg_word_va_  = 0;        // its scal device VA
+    void *   staging_cg_word_     = nullptr;  // host page backing the completion word
+    uint64_t staging_cg_word_va_  = 0;        // its device VA (QMAN LIN_DMA dst)
     void *   staging_cg_val_host_ = nullptr;  // mapped host buffer holding the dword
     uint64_t staging_cg_val_va_   = 0;        // its device VA (QMAN LIN_DMA src)
     int32_t  staging_cg_next_     = 0;        // last target (monotone)

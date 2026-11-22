@@ -2820,8 +2820,18 @@ class hlthunk_launcher final : public launcher {
                            (unsigned long long) bytes);
             return false;
         }
+        // h782: with scal's copy transport up (SCAL_COPY + SCAL_OPERANDS), both
+        // init copies ride scal's PDMA-TX stream + completion group off the
+        // saturated qid 0. The guard is the PUBLIC scal_copy_transport(), NOT
+        // the operands pointer above: SCAL_OPERANDS=1 + SCAL_COPY=0 must keep
+        // today's legacy body. `scal_copy_transport() != nullptr` also implies
+        // `scal != nullptr`, so mail_va_/one_va_ are scal hbm_shared VAs — the
+        // destination contract sc->h2d requires. A scal-h2d refusal returns
+        // false here; there is no silent fallback to the (dead) legacy CS.
+        const bool scal_copy_route = session_->scal_copy_transport() != nullptr;
         std::vector<uint8_t> zeros(bytes, 0);
-        if (!session_->copy_h2d_direct(mail_va_, zeros.data(), bytes)) {
+        if (!(scal_copy_route ? session_->copy_h2d(mail_va_, zeros.data(), bytes)
+                              : session_->copy_h2d_direct(mail_va_, zeros.data(), bytes))) {
             GGML_LOG_ERROR("ggml-gaudi: batch: mailbox init copy failed\n");
             return false;
         }
@@ -2838,7 +2848,8 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = getenv("GGML_GAUDI_BATCH_TARGET"); v != nullptr && v[0] != 0) {
             one = (int32_t) strtoul(v, nullptr, 0);
         }
-        if (one_va_ != 0 && !session_->copy_h2d_direct(one_va_, &one, sizeof(one))) {
+        if (one_va_ != 0 && !(scal_copy_route ? session_->copy_h2d(one_va_, &one, sizeof(one))
+                                              : session_->copy_h2d_direct(one_va_, &one, sizeof(one)))) {
             GGML_LOG_ERROR("ggml-gaudi: batch: target word init failed\n");
             return false;
         }

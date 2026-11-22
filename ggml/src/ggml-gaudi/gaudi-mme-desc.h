@@ -362,6 +362,20 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
         *wall_us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
     }
     if (sob_now == sob_before) {
+        // h780: name the sync object and the pool boundary on the stall path.
+        // One ioctl (hlthunk_get_sync_manager_info) -- NOT a device read:
+        // h627.26 showed one extra device read can reset the card after a clean
+        // verdict. `first_available_sync_object` is the driver's reserved floor;
+        // the claim binds id 0x400 (1024), so a floor above 1024 means the
+        // binding is stale. A missing increment is a statement about execution,
+        // not about the address.
+        struct hlthunk_sync_manager_info smq{};
+        const int smq_rc = hlthunk_get_sync_manager_info(fd, 0, &smq);
+        std::fprintf(stderr,
+                     "ggml-gaudi: mme-mulmat seam STALL sob32=0x%08x sob_before=%u sob_now=%u "
+                     "first_available_sob=%u (smq rc=%d)\n",
+                     ops.sob32, sob_before, sob_now,
+                     smq_rc == 0 ? smq.first_available_sync_object : 0u, smq_rc);
         return fail("completion STALLED: the SOB did not move in 2 s");
     }
     std::fprintf(stderr, "ggml-gaudi: mme-mulmat seam RETIRED M=%u N=%u K=%u sob %u->%u wall=%llu us\n",

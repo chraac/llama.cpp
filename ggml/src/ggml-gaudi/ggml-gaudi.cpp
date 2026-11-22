@@ -96,6 +96,17 @@ static bool weight_on_device_enabled() {
     return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
+// h783: copied from gaudi-ops.cpp's mme_seam_dtype_bf16() (NOT shared across
+// TUs). GGML_GAUDI_MME_DT selects the seam's operand dtype: the literal "bf16"
+// is a bf16 weight, absent/empty/anything-else is the fp16 default. A string
+// compare, not env_on() (which treats "0" as ON and cannot express the fp16
+// default). Mirrors the claim's dtype match so the supports_op term stays a
+// subset of it.
+static bool mme_dt_is_bf16() {
+    const char * v = getenv("GGML_GAUDI_MME_DT");
+    return v != nullptr && strcmp(v, "bf16") == 0;
+}
+
 // h758: the DEVICE buffer type's per-allocation ceiling. ggml's
 // ggml_backend_buft_alloc_buffer_n_plan (ggml-backend.cpp:57-89) flushes a
 // planned buffer whenever the next tensor would push it past get_max_size, so a
@@ -1373,7 +1384,25 @@ struct ggml_backend_gaudi_device_impl {
                 weight_on_device_enabled() && w->type == GGML_TYPE_BF16 && x->ne[1] > 1 &&
                 w->buffer != nullptr && w->data == nullptr &&
                 !ggml_backend_buffer_is_host(w->buffer);
-            if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32 || f16_gemm || bf16_placement_probe)) {
+            // h774/h783: admit a PLACED bf16 weight (w->data != nullptr -- the
+            // opposite of the 0-byte placement probe above) for a multi-token
+            // MUL_MAT, but ONLY inside a deliberate MME run. This term is a
+            // verbatim subset of mme_mul_mat_claim's guard (gaudi-ops.cpp:2451-
+            // 2463): the same env_on(MME_MUL_MAT) and the same bf16 dtype match
+            // (mme_dt_is_bf16 vs mme_seam_dtype_bf16), plus the device
+            // residency the claim's w->data-as-VA assumes, plus
+            // !gaudi_hlthunk_is_stub() (the supports_op analogue of the claim's
+            // l.real_device()). It does NOT widen onto the TPC path (f16_gemm
+            // needs GGML_TYPE_F16). Every conjunct is false with no
+            // GGML_GAUDI_* knob set, so the OFF path is byte-identical: the
+            // node stays a CPU fallback and pays 0 until the claim engages.
+            const bool bf16_mme_prefill =
+                weight_on_device_enabled() && w->type == GGML_TYPE_BF16 && x->ne[1] > 1 &&
+                w->data != nullptr && w->buffer != nullptr &&
+                !ggml_backend_buffer_is_host(w->buffer) && env_on("GGML_GAUDI_MME_MUL_MAT") &&
+                mme_dt_is_bf16() && !gaudi_hlthunk_is_stub();
+            if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32 || f16_gemm || bf16_placement_probe ||
+                                  bf16_mme_prefill)) {
                 return false;
             }
             if (w->ne[0] != x->ne[0] || op->ne[0] != w->ne[1]) {
