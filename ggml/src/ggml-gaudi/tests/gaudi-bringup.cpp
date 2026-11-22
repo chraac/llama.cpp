@@ -18083,7 +18083,9 @@ int rung_mme_node_cost() {
         t_h2d.push_back(dus(t0, t1));
         if (r == 0) {
             std::vector<float> back(c_elems);
-            h2d_correct = ok && sess.copy_d2h(back.data(), d32_va, c32_bytes) && (back == c32);
+            // bit-exact (NaN-safe): see the devcast term.
+            h2d_correct = ok && sess.copy_d2h(back.data(), d32_va, c32_bytes) &&
+                          std::memcmp(back.data(), c32.data(), c32_bytes) == 0;
         }
     }
 
@@ -18121,7 +18123,10 @@ int rung_mme_node_cost() {
         if (r == 0 && ok && drc == 0) {
             std::vector<float> got32(c_elems), want(c_elems);
             for (size_t i = 0; i < c_elems; ++i) want[i] = ggml_fp16_to_fp32(c16[i]);
-            devcast_correct = sess.copy_d2h(got32.data(), d32_va, c32_bytes) && (got32 == want);
+            // bit-exact: the host widen turns many random fp16 bit patterns into
+            // NaN, and NaN != NaN, so a float == comparison always "mismatches".
+            devcast_correct = sess.copy_d2h(got32.data(), d32_va, c32_bytes) &&
+                              std::memcmp(got32.data(), want.data(), c32_bytes) == 0;
         }
     }
 
