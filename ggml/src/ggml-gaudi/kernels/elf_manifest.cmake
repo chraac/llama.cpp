@@ -57,6 +57,7 @@ set(ELF_MANIFEST_ROWS
     "bf16_probe|1|1|generic|bf16_probe|28|ggml_bf16_probe_gaudi2|instantiate_bf16_probe||1"
     "cast_f32_to_bf16|1|0|-||-1||||1"
     "cast_f32_to_f16|1|0|-||-1||||1"
+    "cast_f16_to_f32|1|0|-||-1||||1"
     "concat_f32|1|1|generic|concat_f32|47|ggml_concat_f32_gaudi2|instantiate_concat_f32||1"
     "copy_f32|1|1|generic|copy_f32|32|ggml_copy_f32_gaudi2|instantiate_copy_f32||1"
     # h299: the packed conv-state copy (decode view form). Own ELF so the
