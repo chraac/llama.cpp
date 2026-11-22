@@ -78,6 +78,24 @@ static bool rms_strided_enabled() {
     return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
+// h747: opt-in device-resident BF16 weights (design (a) from h739). STRICT
+// opt-in, the rms_strided_enabled form: OFF when unset, empty, or exactly "0";
+// ON otherwise. With it on, supports_op admits a BF16 MUL_MAT weight in the
+// model loader's *placement probe* (llama-model-loader.cpp:1071-1072, sets only
+// w->buffer with a size-0 dummy and leaves w->data null) so select_weight_buft
+// (:1080) picks the Gaudi DEVICE buffer instead of the host/CPU one. The load's
+// set_tensor (ggml-gaudi.cpp:343) then h2d-copies each weight once, and the
+// loader's non-mmap staging path (llama-model-loader.cpp:1683-1695/1824-1835)
+// reads one tensor at a time and frees the staging buffer on return -- the host
+// never holds the 50.9 GiB. Runtime claims are unchanged: a real node carries a
+// placed weight (w->data != nullptr), so batched (prefill >1-token) BF16 stays
+// a CPU node exactly as shipped; only the 512-token placement probe is admitted.
+// BF16-only in effect: F16/F32/quant weights take their existing branches.
+static bool weight_on_device_enabled() {
+    const char * v = getenv("GGML_GAUDI_WEIGHT_ON_DEVICE");
+    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
 // Debug: `GGML_GAUDI_CLAIM_OFF=GLU,MUL_MAT,...` (comma list of ggml op names)
 // makes supports_op reject those ops, so one card run per op can bisect a
 // composed-graph numerics problem down to the claim that causes it.
@@ -1310,7 +1328,20 @@ struct ggml_backend_gaudi_device_impl {
             if (op->ne[1] != x->ne[1]) {
                 return false;
             }
-            if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32 || f16_gemm)) {
+            // h747: with GGML_GAUDI_WEIGHT_ON_DEVICE, admit a BF16 MUL_MAT weight
+            // in llama.cpp's *placement probe* so select_weight_buft
+            // (llama-model-loader.cpp:1080) picks the Gaudi DEVICE buffer. The
+            // probe (weight_buft_supported, :1071) hands us a dummy candidate
+            // buffer (w->buffer != null, not host) and a weight whose w->data is
+            // still null; a real runtime node has a placed weight (w->data !=
+            // null). So this only fires for the 512-token placement probe -- the
+            // batched (>1-token) BF16 prefill node stays a CPU node as shipped.
+            // Decode (x->ne[1] == 1) is already claimed below this line.
+            const bool bf16_placement_probe =
+                weight_on_device_enabled() && w->type == GGML_TYPE_BF16 && x->ne[1] > 1 &&
+                w->buffer != nullptr && w->data == nullptr &&
+                !ggml_backend_buffer_is_host(w->buffer);
+            if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32 || f16_gemm || bf16_placement_probe)) {
                 return false;
             }
             if (w->ne[0] != x->ne[0] || op->ne[0] != w->ne[1]) {
