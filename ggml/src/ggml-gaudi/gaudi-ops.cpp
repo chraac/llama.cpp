@@ -1868,12 +1868,12 @@ bool desc_cast_f32_f16(ggml::gaudi::launcher & l, const ggml_tensor * x, uint64_
 // h721: the device-side f16->f32 widen of the MME's C plane -- replaces the
 // seam's host d2h + widen + h2d. `c16_va` is the fp16 C in device scratch;
 // `dst` is the f32 MUL_MAT output. Same tiling as desc_cast_f32_f16.
-bool desc_cast_f16_to_f32(ggml::gaudi::launcher & l, uint64_t c16_va, const ggml_tensor * dst,
+bool desc_cast_f16_to_f32(ggml::gaudi::launcher & l, uint64_t c16_va, uint64_t d32_va,
                           uint32_t n, uint32_t n_tok) {
     return ggml::gaudi::gaudi_launch(
         l, "ggml_cast_f16_to_f32", { (n + 127) / 128, n_tok },
         ggml::gaudi::in(ggml::gaudi::raw_va(c16_va, { n, n_tok, 0, 0, 0 }, 2)),
-        ggml::gaudi::out(dst));
+        ggml::gaudi::out(ggml::gaudi::raw_va(d32_va, { n, n_tok, 0, 0, 0 }, 4)));
 }
 
 // h133: the f16 prefill GEMM proper (repacked N-fastest weight).
@@ -2451,7 +2451,7 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     // complete; the cast reads the anchor's own scratch and writes its own dst
     // (h33: no side-read). This removes the d2h (1,722 us) + host widen (17,730
     // us = 65 % of the node) + h2d (7,220 us) of h697's node.
-    if (!desc_cast_f16_to_f32(l, c_va, dst, n, n_tok)) {
+    if (!desc_cast_f16_to_f32(l, c_va, gaudi_tensor_addr(dst, fd), n, n_tok)) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: device C widen failed\n");
         return false;
     }
