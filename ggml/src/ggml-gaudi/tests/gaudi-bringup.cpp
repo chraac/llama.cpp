@@ -19507,7 +19507,7 @@ int rung_mme_scal_carrier() {
 // (h766 barrier form, h772 program×ring, h778 memory class, h779 operand
 // bytes, h780 SOB). This rung keeps the carrier CREDITED and swaps in exactly
 // ONE of the claim's objects per arm, so the differential is isolated inside a
-// program that works. Four arms, one process each, one knob each:
+// program that works. Five arms, one process each, one knob each:
 //
 //   A0 control   — all carrier values (CB=region, A=host, OPS=one) -> must
 //                  credit at seed+1 with C complete (NMSE <= 4e-8): the h627
@@ -19523,9 +19523,18 @@ int rung_mme_scal_carrier() {
 //                  launcher acquired AFTER scal_init. B/C stay in the carve.
 //   A3 OPS=three — A, B, C from three separate scal_allocate_buffer calls
 //                  instead of one carve (operand separation; pool unchanged).
+//   A4 LISTS=host — the ECB lists' memory class: the BUILT dynamic list (256 B)
+//                  and static pair (2 x 256 B) are copied out of the image into
+//                  a fresh scal `host_shared` allocation and the launch's list
+//                  core addresses point there (dyn @+0, stat @+0x100). The CBs,
+//                  operands and the region's PDMA are byte-identical to A0; the
+//                  only moved object is where the engine FETCHES the lists —
+//                  the claim keeps them in host memory, every crediting
+//                  reference keeps them in device HBM.
 //
 // Knobs: GAUDI_H781_CB={region,global} GAUDI_H781_A={host,cast}
-//        GAUDI_H781_OPS={one,three}. env_on semantics: empty/unset => the
+//        GAUDI_H781_OPS={one,three} GAUDI_H781_LISTS={region,host}.
+//        env_on semantics: empty/unset => the
 //        carrier default; the arm keyword => the arm. Values are compared as
 //        strings, NEVER atoi()ed (this tree's env_on treats the literal "0" as
 //        ON), so a typo is a hard error, never a silent A0.
@@ -19593,28 +19602,43 @@ int rung_mme_claim_parity() {
     const bool cb_global = knob("GAUDI_H781_CB", "global", "region") == 1;
     const bool a_cast    = knob("GAUDI_H781_A", "cast", "host") == 1;
     const bool ops_three = knob("GAUDI_H781_OPS", "three", "one") == 1;
-    const int  n_arms    = (int) cb_global + (int) a_cast + (int) ops_three;
+    const bool lists_host = knob("GAUDI_H781_LISTS", "host", "region") == 1;
+    const int  n_arms    = (int) cb_global + (int) a_cast + (int) ops_three + (int) lists_host;
     const char * arm_name = n_arms == 0 ? "A0"
                           : n_arms > 1  ? "Acombo"
                           : cb_global   ? "A1"
                           : a_cast      ? "A2"
-                                        : "A3";
+                          : ops_three   ? "A3"
+                                        : "A4";
     // the machine-readable arm banner (the runner greps ^ARM)
     if (n_arms == 0) {
         printf("ARM arm=A0 knob=none value=carrier\n");
     } else if (n_arms > 1) {
-        printf("ARM arm=Acombo knob=CB,A,OPS value=%s,%s,%s\n", cb_global ? "global" : "region",
-               a_cast ? "cast" : "host", ops_three ? "three" : "one");
+        // LISTS is appended only when it is the (new) extra variable, so every
+        // pre-h781-A4 combination keeps this banner byte for byte.
+        if (lists_host) {
+            printf("ARM arm=Acombo knob=CB,A,OPS,LISTS value=%s,%s,%s,host\n",
+                   cb_global ? "global" : "region", a_cast ? "cast" : "host",
+                   ops_three ? "three" : "one");
+        } else {
+            printf("ARM arm=Acombo knob=CB,A,OPS value=%s,%s,%s\n", cb_global ? "global" : "region",
+                   a_cast ? "cast" : "host", ops_three ? "three" : "one");
+        }
     } else if (cb_global) {
         printf("ARM arm=A1 knob=CB value=global\n");
     } else if (a_cast) {
         printf("ARM arm=A2 knob=A value=cast\n");
-    } else {
+    } else if (ops_three) {
         printf("ARM arm=A3 knob=OPS value=three\n");
+    } else {
+        printf("ARM arm=A4 knob=LISTS value=host\n");
     }
     printf("[H781] arm=%s CB=%s A=%s OPS=%s (carrier defaults: region/host/one)\n", arm_name,
            cb_global ? "global_hbm" : "region", a_cast ? "device-cast" : "host-encoded",
            ops_three ? "three-alloc" : "one-carve");
+    if (lists_host) {
+        printf("[H781] A4 lists=host (carrier default: region)\n");
+    }
     fflush(stdout);
 
     // ---- the machine-readable result (exactly one RESULT line per run) -----
@@ -19853,7 +19877,9 @@ int rung_mme_claim_parity() {
     };
     void * hp = nullptr, * dp = nullptr, * gp = nullptr;
     void * ccb = nullptr, * stage = nullptr, * region = nullptr;
+    void * lists_buf = nullptr;  // A4: the lists' host-class home (host_shared)
     scal_buffer_info ccb_bi{}, stage_bi{}, reg_bi{};
+    scal_buffer_info lists_bi{};
     // global_hbm is queried for A1 (the CB) and A2 (A's f32+f16 scratch). The
     // rings, staging, region image and (for A0/A3) the operands stay in
     // host_shared / hbm_shared, exactly as the carrier builds them.
@@ -19876,6 +19902,20 @@ int rung_mme_claim_parity() {
     }
     const uint64_t reg_dev  = reg_bi.device_address;
     const uint32_t reg_core = reg_bi.core_address;
+
+    // A4: a fresh host_shared allocation is the lists' home. Allocated AFTER the
+    // carrier's ccb/stage/region, so those keep A0's addresses; skipped entirely
+    // (no alloc, no new path) when GAUDI_H781_LISTS is unset/region.
+    if (lists_host) {
+        if (alloc_buf(hp, CCB_BYTES, &lists_buf) != 0 || lists_buf == nullptr ||
+            buf_info(lists_buf, &lists_bi) != 0 || lists_bi.host_address == nullptr ||
+            lists_bi.core_address == 0) {
+            printf("[H781 A4 FAIL] host_shared list allocation failed (pool %p) — no submit made\n", hp);
+            return finish(1);
+        }
+        printf("[H781 A4] lists host_shared alloc %u B -> core 0x%08x host %p\n", CCB_BYTES,
+               lists_bi.core_address, lists_bi.host_address);
+    }
 
     // Operand device VAs. Three shapes: one carve (carrier default), three
     // separate allocs (A3), and A-from-global-cast (A2, B/C still in the carve).
@@ -20100,9 +20140,22 @@ int rung_mme_claim_parity() {
         }
         memcpy(image.data() + (e == 0 ? CB0_OFF : CB1_OFF), cbs[e], n);
     }
+    // A4: move the two lists out of the image into the host buffer. The image
+    // (and hence the region's PDMA and the CBs) is untouched; only the engine's
+    // fetch address moves. dyn: 256 B at DYN_OFF -> +0x000; static pair:
+    // 2 x 256 B at STAT_OFF -> +0x100 (engine 0) and +0x200 (engine 1).
+    const uint32_t dyn_core  = lists_host ? lists_bi.core_address : reg_core + DYN_OFF;
+    const uint32_t stat_core = lists_host ? lists_bi.core_address + 0x100u : reg_core + STAT_OFF;
+    if (lists_host) {
+        memcpy(lists_bi.host_address, image.data() + DYN_OFF, ecb::DYNAMIC_LIST_SIZE_2CHUNK);
+        memcpy((uint8_t *) lists_bi.host_address + 0x100, image.data() + STAT_OFF,
+               2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+        printf("[H781] lists host core 0x%08x host %p (A4)\n", lists_bi.core_address,
+               lists_bi.host_address);
+    }
     printf("[H781] plan: cb0 0x%llx cb1 0x%llx bytes %u | dyn core 0x%08x stat core 0x%08x | md5 %s %s\n",
            (unsigned long long) plan.cb_va[0], (unsigned long long) plan.cb_va[1], plan.cb_bytes,
-           reg_core + DYN_OFF, reg_core + STAT_OFF, plan.md5[0], plan.md5[1]);
+           dyn_core, stat_core, plan.md5[0], plan.md5[1]);
 
     uint8_t * P = (uint8_t *) ccb_bi.host_address;
     uint8_t * S = (uint8_t *) stage_bi.host_address;
@@ -20282,8 +20335,10 @@ int rung_mme_claim_parity() {
     launch.recipe_base                      = cb_global ? cb_g_va : (reg_dev + RECIPE_OFF);
     launch.recipe_base_index                = RECIPE_IDX_PATCHING;
     launch.engine_group                     = SCHED_GROUP_MME_COMPUTE;
-    launch.dynamic_list_core_addr           = reg_core + DYN_OFF;
-    launch.static_list_core_addr            = reg_core + STAT_OFF;
+    // A4: dyn_core/stat_core are the host buffer's addresses; every other arm
+    // keeps the region's (reg_core + DYN_OFF / STAT_OFF), byte for byte.
+    launch.dynamic_list_core_addr           = dyn_core;
+    launch.static_list_core_addr            = stat_core;
     launch.static_list_bytes                = 2 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
     launch.dynamic_list_bytes               = ecb::DYNAMIC_LIST_SIZE_2CHUNK;
     launch.static_ecb_list_eng_offset_chunks = 1;
