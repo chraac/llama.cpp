@@ -30,6 +30,7 @@
 // destructor (std::unique_ptr<kernel_loader>).
 #include "gaudi-kernel-loader.h"
 #include "gaudi-scal-stream.h"
+#include "gaudi-scal-operands.h"  // h746: scal_handle() for the scal-copy transport
 #include "gaudi-sched-arc.h"
 #include "gaudi-prof.h"
 #include "gaudi-timing.h"
@@ -505,6 +506,12 @@ bool hlthunk_session::copy_h2d(uint64_t dst_va, const void * src, size_t size) {
         return false;
     }
     GGML_GAUDI_PROF_SPAN(prof_copy, "copy", "h2d", (long) size, 0, bounce_enabled() ? 1 : 0);
+    // h746: GGML_GAUDI_SCAL_COPY routes the copy onto scal's own PDMA stream +
+    // completion group. OFF (the default) returns nullptr here and the body
+    // below runs byte-identically; the seam never reaches lin_dma_copy.
+    if (scal_copy * sc = scal_copy_transport()) {
+        return sc->h2d(dst_va, src, size);
+    }
     if (bounce_enabled() && size <= copy_stage_max) {
         if (copy_stage_.host == nullptr && !copy_stage_failed_) {
             if (!staging_alloc(copy_stage_, copy_stage_max)) {
@@ -530,6 +537,10 @@ bool hlthunk_session::copy_d2h(void * dst, uint64_t src_va, size_t size) {
         return false;
     }
     GGML_GAUDI_PROF_SPAN(prof_copy, "copy", "d2h", (long) size, 1, bounce_enabled() ? 1 : 0);
+    // h746: see copy_h2d — OFF returns nullptr and the body below is unchanged.
+    if (scal_copy * sc = scal_copy_transport()) {
+        return sc->d2h(dst, src_va, size);
+    }
     if (bounce_enabled() && size <= copy_stage_max) {
         if (copy_stage_.host == nullptr && !copy_stage_failed_) {
             if (!staging_alloc(copy_stage_, copy_stage_max)) {
@@ -822,6 +833,37 @@ scal_stream * hlthunk_session::stream(bool create, std::string * err) {
 
 void hlthunk_session::release_stream() {
     stream_.reset();
+}
+
+// h746: the GGML_GAUDI_SCAL_COPY transport. Lazily resolved from the session's
+// existing scal handle (the operands shim's scal_init); nullptr when the seam is
+// off, scal_init has not run, or the streams cannot be resolved — in every one
+// of those cases copy_h2d/copy_d2h keep today's exact body.
+scal_copy * hlthunk_session::scal_copy_transport() {
+    if (!scal_copy::enabled() || !ok()) {
+        return nullptr;
+    }
+    if (scal_copy_) {
+        return scal_copy_.get();
+    }
+    scal_operands * ops = scal();  // borrowed; set by the device when the operands seam is on
+    void *          sh  = ops != nullptr ? ops->scal_handle() : nullptr;
+    if (sh == nullptr) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "ggml-gaudi: GGML_GAUDI_SCAL_COPY=1 but scal_init has not run "
+                            "(set GGML_GAUDI_SCAL_OPERANDS=1); copies keep the legacy CS\n");
+        }
+        return nullptr;
+    }
+    std::string err;
+    scal_copy_ = scal_copy::open(sh, &err);
+    if (!scal_copy_) {
+        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_SCAL_COPY: transport open failed: %s\n", err.c_str());
+        return nullptr;
+    }
+    return scal_copy_.get();
 }
 
 bool gaudi_session_copy_h2d(int fd, uint64_t dst_va, const void * src, size_t size) {

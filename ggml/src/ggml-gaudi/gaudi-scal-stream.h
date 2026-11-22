@@ -180,6 +180,44 @@ class scal_stream {
 };
 
 // ---------------------------------------------------------------------------
+// GGML_GAUDI_SCAL_COPY — a host<->device COPY carried by scal's own PDMA
+// stream + completion group (the vendor's own route: scal_test_pdma.cpp:134-386,
+// reproduced by our h628/h666 rungs — one batch-transfer chain + one
+// signal_to_cg packet, ONE scal_stream_submit and ONE scal_completion_group_wait
+// credit per copy). One lazily created instance per fd, owned by the
+// hlthunk_session; the command buffers are allocated once from scal's
+// host_shared pool (not per copy).
+//
+// The seam is OFF when GGML_GAUDI_SCAL_COPY is unset / empty / "0": open() is
+// never called and no scal symbol is touched, so the shipped copy path runs
+// byte-identically. It needs scal_init to have run (GGML_GAUDI_SCAL_OPERANDS),
+// whose live handle it borrows.
+// ---------------------------------------------------------------------------
+class scal_copy {
+  public:
+    static bool enabled();
+
+    // Resolve scal's pdma_tx0 (h2d) and pdma_rx0 (d2h) streams + completion
+    // groups + host command buffers from `scal_handle`. nullptr on any failure
+    // or when the seam is off (the caller then keeps the seam-off path).
+    static std::unique_ptr<scal_copy> open(void * scal_handle, std::string * err);
+    ~scal_copy();
+    scal_copy(const scal_copy &)             = delete;
+    scal_copy & operator=(const scal_copy &) = delete;
+
+    // dst_va <- src (size bytes)   |   dest <- src_va. Bounced through a
+    // host_shared buffer (both operands are scal VAs — the proven h628 shape),
+    // one submit + one completion credit per <=4 MiB chunk.
+    bool h2d(uint64_t dst_va, const void * src, size_t size);
+    bool d2h(void * dest, uint64_t src_va, size_t size);
+
+  private:
+    scal_copy();
+    struct impl;
+    std::unique_ptr<impl> p_;
+};
+
+// ---------------------------------------------------------------------------
 // transport-routing dispatch (session + completion DB entry point)
 // ---------------------------------------------------------------------------
 

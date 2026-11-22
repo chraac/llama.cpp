@@ -79,6 +79,11 @@ class scal_operands {
     // get_memory). false when the pool info is unavailable.
     bool pool_info(size_t * free_bytes, size_t * total_bytes) const;
 
+    // h746: the live `scal_handle_t` from scal_init (nullptr when the seam is
+    // off). The GGML_GAUDI_SCAL_COPY transport resolves its streams/command
+    // buffers against it — it does NOT call scal_init itself.
+    void * scal_handle() const { return scal_; }
+
   private:
     scal_operands() = default;
     void destroy();

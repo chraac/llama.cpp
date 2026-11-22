@@ -33,6 +33,7 @@
 
 #include "ggml-impl.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -40,6 +41,7 @@
 #include <mutex>
 
 #if defined(__unix__) || defined(__APPLE__)
+#    include <dlfcn.h>
 #    include <sys/mman.h>
 #    include <unistd.h>
 #endif
@@ -822,5 +824,380 @@ bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw) {
                   raw.single_static_chunk == ecb::SSC_DERIVE ? -1 : (int) raw.single_static_chunk);
     return dispatch_ecb_stream(fd, cfg);
 }
+
+// ===========================================================================
+// GGML_GAUDI_SCAL_COPY — a host<->device copy carried by scal's own PDMA.
+// Route proven by the vendor (scal_test_pdma.cpp:134-386) and by our h628/h666
+// rungs: one `sched_arc_cmd_pdma_batch_transfer_t` chain + one zero-size
+// signal_to_cg packet, ONE scal_stream_submit and ONE scal_completion_group_wait
+// credit per copy; both operands are scal VAs (a host_shared bounce buffer on
+// the host side, the scalar pool VA on the device side). The seam is OFF by
+// default; `enabled()` is the only code the OFF path evaluates here.
+// ===========================================================================
+
+bool scal_copy::enabled() {
+    // OFF when unset, empty, or exactly "0" (compose forwards "" for an unset
+    // knob and an A/B can set "0"). Same pattern as the operands seam.
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_SCAL_COPY");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+
+namespace {
+
+// scal C ABI layouts (scal.h:102-182). scal.h is not installed in the image, so
+// the ABI is redeclared here exactly as gaudi-scal-operands.cpp and the h295/h628
+// probes do. Keep these byte-for-byte with the vendor header.
+struct scal_stream_info_c {
+    const char * name;
+    void *       scheduler_handle;
+    unsigned     index;
+    unsigned     type;
+    unsigned     current_pi;
+    void *       control_core_buffer;
+    unsigned     submission_alignment;
+    unsigned     command_alignment;
+    unsigned     priority;
+    bool         is_direct_mode;
+    uint64_t     fence_counter_address;
+};
+struct scal_cg_info_c {
+    void *   scheduler_handle;
+    unsigned index_in_scheduler;
+    unsigned dcore;
+    unsigned sos_base;
+    unsigned sos_num;
+    unsigned long_so_dcore;
+    unsigned long_so_index;
+    uint64_t current_value;
+    bool     force_order;
+    unsigned num_slave_schedulers;
+    void *   slave_schedulers[5];  // MAX_SLAVES_PER_CQ
+    unsigned index_in_slave_schedulers[5];
+};
+struct scal_buffer_info_c {
+    void *   pool;
+    uint32_t core_address;
+    void *   host_address;
+    uint64_t device_address;
+};
+// sched_arc_cmd_pdma_batch_transfer_t (36 B): the SIZE comes FIRST, then src,
+// then dst (gaudi2_arc_sched_packets.h:432-445; the h274 field-order trap).
+struct scal_pdma_pkt_c {
+    uint32_t d0;        // opcode:5 | engine_group:4 | wd:1 | signal_to_cg:1
+    uint32_t d1;        // batch_count at bits 18-20
+    uint32_t pay_data;
+    uint32_t pay_addr;
+    uint32_t transfer_size;
+    uint64_t src_addr;
+    uint64_t dst_addr;
+} __attribute__((packed));
+static_assert(sizeof(scal_pdma_pkt_c) == 36, "PDMA batch packet is 36 B");
+
+constexpr uint32_t kScalCcbBytes      = 0x10000;   // 64 KB command buffer (the rungs')
+constexpr size_t   kScalCopyMaxChunk  = 4u << 20;  // one credit per <= 4 MiB chunk
+constexpr uint64_t kScalCopyTimeoutUs = 5000000;   // 5 s, the rungs' budget
+
+}  // namespace
+
+struct scal_copy::impl {
+    void * sh = nullptr;   // scal_handle_t (borrowed from the operands shim)
+    void * hp = nullptr;   // host_shared scal_pool_handle_t
+
+    int (*alloc_buf)(void *, uint64_t, void **)            = nullptr;
+    int (*free_buf)(void *)                                = nullptr;
+    int (*buf_info)(void *, void *)                        = nullptr;
+    int (*get_stream)(void *, const char *, void **)       = nullptr;
+    int (*setbuf)(void *, void *)                          = nullptr;
+    int (*stream_info)(void *, void *)                     = nullptr;
+    int (*get_cg)(void *, const char *, void **)           = nullptr;
+    int (*cg_info)(void *, void *)                         = nullptr;
+    int (*submit)(void *, unsigned, unsigned)              = nullptr;
+    int (*cg_wait)(void *, uint64_t, uint64_t)             = nullptr;
+
+    // one direction: stream + completion group + its command buffer + the
+    // monotone published-byte counter (`off`, the pi) and credit target.
+    struct chan {
+        void *               st = nullptr;
+        void *               cg = nullptr;
+        scal_stream_info_c   si{};
+        scal_cg_info_c       cgi{};
+        void *               ccb = nullptr;
+        scal_buffer_info_c   ccb_bi{};
+        uint32_t             group  = 0;
+        uint64_t             off    = 0;  // cumulative published bytes (pi)
+        uint64_t             target = 0;  // cumulative completion credit target
+        uint8_t * ring() const { return (uint8_t *) ccb_bi.host_address; }
+    };
+    chan tx;  // h2d: pdma_tx0 / SCHED_GROUP_PDMA_TX_DATA
+    chan rx;  // d2h: pdma_rx0 / SCHED_GROUP_PDMA_RX
+
+    // the host side of every copy: a host_shared buffer whose `.device_address`
+    // is a scal VA, so BOTH PDMA operands are scal VAs (the proven h628 shape).
+    void *             bounce = nullptr;
+    scal_buffer_info_c bounce_bi{};
+    size_t             bounce_cap = 0;
+
+    std::mutex mu;
+
+    bool ensure_bounce(size_t size);
+    bool transfer(chan & ch, uint64_t src, uint64_t dst, uint32_t n);
+    void destroy();
+};
+
+bool scal_copy::impl::ensure_bounce(size_t size) {
+    const size_t want = std::min(size, kScalCopyMaxChunk);
+    if (bounce != nullptr && bounce_cap >= want) {
+        return true;
+    }
+    if (bounce != nullptr) {
+        free_buf(bounce);
+        bounce     = nullptr;
+        bounce_cap = 0;
+    }
+    void * b = nullptr;
+    if (alloc_buf(hp, want, &b) != 0 || b == nullptr) {
+        return false;
+    }
+    scal_buffer_info_c bi{};
+    if (buf_info(b, &bi) != 0 || bi.host_address == nullptr || bi.device_address == 0) {
+        free_buf(b);
+        return false;
+    }
+    bounce        = b;
+    bounce_bi     = bi;
+    bounce_cap    = want;
+    return true;
+}
+
+// one PDMA batch-transfer packet + one zero-size signal_to_cg packet, ONE submit
+// and ONE completion credit (the h628 `emit`, run_copy's shape).
+bool scal_copy::impl::transfer(chan & ch, uint64_t src, uint64_t dst, uint32_t n) {
+    uint8_t * P = ch.ring();
+    if (P == nullptr) {
+        return false;
+    }
+    const unsigned align     = ch.si.command_alignment ? ch.si.command_alignment : 256u;
+    const unsigned sub_align = ch.si.submission_alignment ? ch.si.submission_alignment : 1u;
+    const unsigned psz       = (unsigned) sizeof(scal_pdma_pkt_c);
+    const uint32_t start     = (uint32_t) (ch.off % kScalCcbBytes);
+    uint32_t       w         = start;
+
+    auto put = [&](uint32_t d0, uint32_t d1, uint32_t pay_addr, uint32_t size_field, uint64_t sa,
+                   uint64_t da) {
+        // pad with a sched NOP when a packet would straddle a command window or
+        // the ring end (inert while off < ring size — the h746 arm never wraps)
+        uint32_t rem = 0;
+        if ((w % align) + psz > align) {
+            rem = align - (w % align);
+        } else if (w + psz > kScalCcbBytes) {
+            rem = kScalCcbBytes - w;
+        }
+        if (rem != 0) {
+            memset(P + w, 0, rem);
+            if (rem >= 4) {
+                const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                memcpy(P + w, &nop, 4);
+            }
+            w = (w + rem) % kScalCcbBytes;
+        }
+        scal_pdma_pkt_c t{};
+        t.d0            = d0;
+        t.d1            = d1;
+        t.pay_data      = 0;
+        t.pay_addr      = pay_addr;
+        t.transfer_size = size_field;
+        t.src_addr      = sa;
+        t.dst_addr      = da;
+        memcpy(P + w, &t, psz);
+        w = (w + psz) % kScalCcbBytes;
+    };
+
+    put(SCHED_CMD_PDMA_BATCH_TRANSFER | (ch.group << 5), 1u << 18, 0, n, src, dst);
+    put(SCHED_CMD_PDMA_BATCH_TRANSFER | (ch.group << 5) | (1u << 10), 1u << 18,
+        ch.cgi.index_in_scheduler, 0, 0, 0);
+    const uint32_t adv = (w >= start) ? (w - start) : (kScalCcbBytes - start + w);
+    ch.off += adv;
+
+    const int rc = submit(ch.st, (unsigned) ch.off, sub_align);
+    if (rc != 0) {
+        GGML_LOG_WARN("ggml-gaudi: scal-copy: submit rc=%d (%u B at pi %llu)\n", rc, n,
+                      (unsigned long long) ch.off);
+        return false;
+    }
+    ch.target += 1;
+    const int wr = cg_wait(ch.cg, ch.target, kScalCopyTimeoutUs);
+    if (wr != 0) {
+        GGML_LOG_WARN("ggml-gaudi: scal-copy: completion wait=%d (target %llu, %u B)\n", wr,
+                      (unsigned long long) ch.target, n);
+        return false;
+    }
+    return true;
+}
+
+void scal_copy::impl::destroy() {
+    if (free_buf == nullptr) {
+        return;
+    }
+    if (bounce != nullptr) {
+        free_buf(bounce);
+        bounce = nullptr;
+    }
+    if (tx.ccb != nullptr) {
+        free_buf(tx.ccb);
+        tx.ccb = nullptr;
+    }
+    if (rx.ccb != nullptr) {
+        free_buf(rx.ccb);
+        rx.ccb = nullptr;
+    }
+}
+
+scal_copy::scal_copy() = default;
+scal_copy::~scal_copy() {
+    if (p_) {
+        p_->destroy();
+    }
+}
+
+std::unique_ptr<scal_copy> scal_copy::open(void * scal_handle, std::string * err) {
+    if (!enabled() || scal_handle == nullptr) {
+        set_err(err, "seam off or scal_init has not run");
+        return nullptr;
+    }
+    void * lib = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
+    if (lib == nullptr) {
+        set_err(err, "libscal.so not loadable");
+        GGML_LOG_WARN("ggml-gaudi: scal-copy: %s\n", err != nullptr ? err->c_str() : "libscal");
+        return nullptr;
+    }
+    std::unique_ptr<scal_copy> c(new scal_copy());
+    c->p_.reset(new impl());
+    impl &              m   = *c->p_;
+    auto                sym = [&](const char * n) -> void * { return dlsym(lib, n); };
+    m.sh          = scal_handle;
+    m.alloc_buf   = (decltype(m.alloc_buf)) sym("scal_allocate_buffer");
+    m.free_buf    = (decltype(m.free_buf)) sym("scal_free_buffer");
+    m.buf_info    = (decltype(m.buf_info)) sym("scal_buffer_get_info");
+    m.get_stream  = (decltype(m.get_stream)) sym("scal_get_stream_handle_by_name");
+    m.setbuf      = (decltype(m.setbuf)) sym("scal_stream_set_commands_buffer");
+    m.stream_info = (decltype(m.stream_info)) sym("scal_stream_get_info");
+    m.get_cg      = (decltype(m.get_cg)) sym("scal_get_completion_group_handle_by_name");
+    m.cg_info     = (decltype(m.cg_info)) sym("scal_completion_group_get_info");
+    m.submit      = (decltype(m.submit)) sym("scal_stream_submit");
+    m.cg_wait     = (decltype(m.cg_wait)) sym("scal_completion_group_wait");
+    auto get_pool = (int (*)(void *, const char *, void **)) sym("scal_get_pool_handle_by_name");
+
+    auto fail = [&](const char * what) -> std::unique_ptr<scal_copy> {
+        set_err(err, what);
+        GGML_LOG_WARN("ggml-gaudi: scal-copy: %s\n", what);
+        return nullptr;
+    };
+    if (m.alloc_buf == nullptr || m.free_buf == nullptr || m.buf_info == nullptr ||
+        m.get_stream == nullptr || m.setbuf == nullptr || m.stream_info == nullptr ||
+        m.get_cg == nullptr || m.cg_info == nullptr || m.submit == nullptr ||
+        m.cg_wait == nullptr || get_pool == nullptr) {
+        return fail("libscal.so lacks the stream/cg copy symbols");
+    }
+    if (get_pool(scal_handle, "host_shared", &m.hp) != 0 || m.hp == nullptr) {
+        return fail("host_shared pool unavailable");
+    }
+
+    // resolve one stream + its completion group + a 64 KB command buffer
+    auto init_chan = [&](impl::chan & ch, const char * stream_name, const char * cg_name,
+                         uint32_t group) -> bool {
+        if (m.get_stream(scal_handle, stream_name, &ch.st) != 0 || ch.st == nullptr) {
+            return false;
+        }
+        if (m.alloc_buf(m.hp, kScalCcbBytes, &ch.ccb) != 0 || ch.ccb == nullptr) {
+            return false;
+        }
+        if (m.buf_info(ch.ccb, &ch.ccb_bi) != 0 || ch.ccb_bi.host_address == nullptr) {
+            return false;
+        }
+        memset(ch.ccb_bi.host_address, 0, kScalCcbBytes);
+        if (m.setbuf(ch.st, ch.ccb) != 0 || m.stream_info(ch.st, &ch.si) != 0) {
+            return false;
+        }
+        if (m.get_cg(scal_handle, cg_name, &ch.cg) != 0 || ch.cg == nullptr ||
+            m.cg_info(ch.cg, &ch.cgi) != 0) {
+            return false;
+        }
+        ch.group  = group;
+        ch.off    = 0;
+        ch.target = ch.cgi.current_value;
+        return true;
+    };
+    // Streams: the vendor's own H2D/D2H pair (scal_test_pdma.cpp:127-130,
+    // is_supported_by_gaudi2). pdma_tx0/pdma_rx0 are non-direct on Gaudi2
+    // (scal_cfg.cpp:228 forces isDirectMode=false), so the 36-B batch-transfer
+    // packet is correct — and using them, not compute0, keeps the copy OFF the
+    // stream the MME carrier re-assigns its command buffer on.
+    if (!init_chan(m.tx, "pdma_tx0", "pdma_tx_completion_queue0", SCHED_GROUP_PDMA_TX_DATA)) {
+        return fail("pdma_tx0 stream / completion group");
+    }
+    if (!init_chan(m.rx, "pdma_rx0", "pdma_rx_completion_queue0", SCHED_GROUP_PDMA_RX)) {
+        return fail("pdma_rx0 stream / completion group");
+    }
+    GGML_LOG_INFO("ggml-gaudi: scal-copy: ready (h2d pdma_tx0 cg %u, d2h pdma_rx0 cg %u)\n",
+                  m.tx.cgi.index_in_scheduler, m.rx.cgi.index_in_scheduler);
+    return c;
+}
+
+bool scal_copy::h2d(uint64_t dst_va, const void * src, size_t size) {
+    if (!p_ || size == 0 || src == nullptr || dst_va == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ensure_bounce(size)) {
+        return false;
+    }
+    const size_t cap = p_->bounce_cap;
+    for (size_t o = 0; o < size; o += cap) {
+        const size_t n = std::min(cap, size - o);
+        memcpy(p_->bounce_bi.host_address, (const uint8_t *) src + o, n);
+        if (!p_->transfer(p_->tx, p_->bounce_bi.device_address, dst_va + o, (uint32_t) n)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool scal_copy::d2h(void * dest, uint64_t src_va, size_t size) {
+    if (!p_ || size == 0 || dest == nullptr || src_va == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ensure_bounce(size)) {
+        return false;
+    }
+    const size_t cap = p_->bounce_cap;
+    for (size_t o = 0; o < size; o += cap) {
+        const size_t n = std::min(cap, size - o);
+        if (!p_->transfer(p_->rx, src_va + o, p_->bounce_bi.device_address, (uint32_t) n)) {
+            return false;
+        }
+        memcpy((uint8_t *) dest + o, p_->bounce_bi.host_address, n);
+    }
+    return true;
+}
+
+#else  // non-unix: the seam cannot exist, but the type must too
+
+struct scal_copy::impl {};
+scal_copy::scal_copy() = default;
+scal_copy::~scal_copy() = default;
+std::unique_ptr<scal_copy> scal_copy::open(void *, std::string * err) {
+    set_err(err, "scal copy transport needs a unix host");
+    return nullptr;
+}
+bool scal_copy::h2d(uint64_t, const void *, size_t) { return false; }
+bool scal_copy::d2h(void *, uint64_t, size_t) { return false; }
+
+#endif
 
 }  // namespace ggml::gaudi

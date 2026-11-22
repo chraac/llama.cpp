@@ -90,6 +90,9 @@ class hlthunk_session {
     // handler. `debug()` is the per-fd SET_MODE refcount.
     scal_stream *     stream(bool create, std::string * err);
     void              release_stream();
+    // h746: the lazily created GGML_GAUDI_SCAL_COPY transport (nullptr when the
+    // seam is off or scal has not been initialised). Owned here, one per fd.
+    scal_copy *       scal_copy_transport();
     sched_arc_debug & debug() { return debug_; }
 
     // h624/D11: the per-fd kernel-ELF + LUT-arena cache (gaudi-kernel-loader).
@@ -265,6 +268,10 @@ class hlthunk_session {
     sched_arc_debug              debug_;
     std::mutex                   submit_mutex_;  // one FIFO producer slot
     std::unique_ptr<scal_stream> stream_;        // per-fd scal ccb ring, lazy
+    // h746: the scal PDMA copy transport (GGML_GAUDI_SCAL_COPY), lazy. Its
+    // destructor frees only its own host_shared buffers, so it is safe to
+    // destroy before scal_destroy (which the device owns).
+    std::unique_ptr<scal_copy>   scal_copy_;
     // h624/D11: the per-fd kernel cache (see kernels()). Declared after the
     // ring so it is destroyed before it; its destructor only frees its own
     // maps — the ELF/LUT device pages are intentionally leaked (h455).
