@@ -64,6 +64,15 @@ constexpr uint32_t desc_bytes  = desc_dwords * 4;
 // The descriptor pair the MME's two engines (dcore0/dcore1) each consume.
 constexpr uint32_t engine_nr = 2;
 
+// h737 — the operand element type the generator presents to its views. The
+// engine is bf16-native (gaudi2_utils.cpp:14/16/39); the header's dataTypeIn is
+// derived from operand A's elementType (mme_descriptor_generator.cpp:509) and
+// dataTypeOut from C's (:510). fp16 is the shipped default and is byte-for-byte
+// unchanged: both types are 2 B, so a same-shape fp16/bf16 plan differs only in
+// the type field the generator sets. Kept a narrow enum (not the vendored
+// MmeCommon::EMmeDataType) so the vendored headers stay out of this header.
+enum class desc_dtype { fp16, bf16 };
+
 struct desc_shape {
     uint32_t m = 0;
     uint32_t n = 0;
@@ -77,7 +86,7 @@ struct desc_shape {
 // Returns false if the generator rejects the shape; `error`, when non-null,
 // receives the vendor diagnostic. No per-chip state is read or cached.
 bool generate_fp16_ab(const desc_shape & shape, uint32_t engine, uint32_t * out_words,
-                      std::string * error = nullptr);
+                      std::string * error = nullptr, desc_dtype dt = desc_dtype::fp16);
 
 // h596 — the `abt` sense: the same A[m x k] fp16 and C[m x n] fp16 operands, but
 // B presented as {K, N} (fcd = K) instead of `ab`'s {N, K}. This is the form the
@@ -86,7 +95,7 @@ bool generate_fp16_ab(const desc_shape & shape, uint32_t engine, uint32_t * out_
 // unchanged from `ab` at the same shape. `ab` above stays the byte-exact golden
 // control; this is a separate function on purpose.
 bool generate_fp16_abt(const desc_shape & shape, uint32_t engine, uint32_t * out_words,
-                       std::string * error = nullptr);
+                       std::string * error = nullptr, desc_dtype dt = desc_dtype::fp16);
 
 // Dword (4-byte) offsets into the 182-word Gaudi2::Mme::Desc layout, derived from
 // offsetof so the card-free precheck never re-declares the vendored struct. All
@@ -122,6 +131,7 @@ constexpr uint32_t seam_engine_stride = 0x400;  // the vendor pair's chunk spaci
 
 struct seam_plan {
     desc_shape shape;
+    desc_dtype dtype;                         // h737: operand A/B element type (C stays fp16)
     uint32_t   desc[engine_nr][desc_dwords];  // engine 0/1 descriptor blobs
     uint64_t   cb_va[engine_nr];              // chunk0 / chunk1 CB VAs
     char       md5[engine_nr][33];            // md5 over each blob
@@ -140,7 +150,7 @@ struct seam_plan {
 // generator rejection or a too-small buffer; `error` receives the diagnostic.
 bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
                         uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
-                        std::string * error = nullptr);
+                        std::string * error = nullptr, desc_dtype dt = desc_dtype::fp16);
 
 // ---------------------------------------------------------------------------
 // h597 — the submit half's device-free pieces.
@@ -199,7 +209,8 @@ uint32_t build_mme_cb(uint8_t * out, size_t out_bytes, const uint32_t * desc_wor
 class launcher;
 
 inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
-                                uint64_t * wall_us = nullptr, std::string * error = nullptr);
+                                uint64_t * wall_us = nullptr, std::string * error = nullptr,
+                                mme::desc_dtype dtype = mme::desc_dtype::fp16);
 
 namespace detail {
 
@@ -227,7 +238,7 @@ inline bool mme_sob_read(int fd, uint32_t sob32, uint32_t * out) {
 }  // namespace detail
 
 inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
-                                uint64_t * wall_us, std::string * error) {
+                                uint64_t * wall_us, std::string * error, mme::desc_dtype dtype) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -252,7 +263,7 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
     }
 
     seam_plan plan;
-    if (!plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan, error)) {
+    if (!plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan, error, dtype)) {
         return fail("descriptor plan failed");
     }
     if (!bind_seam_operands(&plan, ops, error)) {

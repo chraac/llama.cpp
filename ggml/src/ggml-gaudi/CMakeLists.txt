@@ -289,6 +289,19 @@ if (GGML_GAUDI_TESTS)
             target_link_libraries(test-gaudi-mme-desc PRIVATE GTest::gtest_main)
         endif()
 
+        # h741: the SHIPPED MUL_MAT seam (mme_mul_mat_claim) on a model-free
+        # carrier at the two MME axes (512x17408x5120 N, 512x5120x17408 K).
+        # Drives ggml_backend_graph_compute directly to bypass supports_op,
+        # which rejects F16-weight prefill MUL_MAT at these axes. Links the
+        # shipped backend like test-gaudi-q8-repack (PUBLIC-linked through
+        # ggml); --no-as-needed keeps libggml-gaudi.so on the link line.
+        add_executable(test-gaudi-mulmat-shipped tests/test-gaudi-mulmat-shipped.cpp)
+        target_include_directories(test-gaudi-mulmat-shipped PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-mulmat-shipped PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-mulmat-shipped PRIVATE "LINKER:--no-as-needed")
+
         # H3 rung-1 v3: the scal-ccb transport against the stub's Tier-3
         # scheduler emulator (ARC block maps, ccb registration, PI doorbell,
         # window padding, a full update_recipe_base + dispatch launch)
