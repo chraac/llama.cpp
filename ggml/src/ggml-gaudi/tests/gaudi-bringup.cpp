@@ -24414,7 +24414,9 @@ int rung_h696_mixed() {
             if (emit_tpc) a.engine_group_type[1] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
             if (do_pdma_grp) a.engine_group_type[2] = (uint8_t) SCHED_GROUP_PDMA_TX_DATA;
             if (cell == "mme") a.engine_group_type[0] = (uint8_t) SCHED_GROUP_MME_COMPUTE;
-            if (cell == "tpc") a.engine_group_type[0] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+            // h724: the 820 cells MUST also name TPC here, or the barrier waits on MME
+            // (group 0) while the dispatch names TPC (group 1) -- a confound.
+            if (cell == "tpc" || h706_820) a.engine_group_type[0] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
         }
         np += ecb::build_alloc_barrier_v2(prog + np, sizeof(prog) - np, a);
     }
@@ -24446,7 +24448,7 @@ int rung_h696_mixed() {
         if (emit_mme) db.engine_group_type[0] = (uint8_t) SCHED_GROUP_MME_COMPUTE;
         if (emit_tpc) db.engine_group_type[1] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
         if (do_pdma_grp) db.engine_group_type[2] = (uint8_t) SCHED_GROUP_PDMA_TX_DATA;
-        if (cell == "tpc") { db.engine_group_type[0] = (uint8_t) SCHED_GROUP_TPC_COMPUTE; }
+        if (cell == "tpc" || h706_820) { db.engine_group_type[0] = (uint8_t) SCHED_GROUP_TPC_COMPUTE; }
         np += ecb::build_dispatch_barrier(prog + np, sizeof(prog) - np, db);
     }
     np += ecb::build_fence_inc_immediate(prog + np, sizeof(prog) - np);
