@@ -1109,11 +1109,29 @@ bool scal_init_read_back(int fd, void * dst, uint64_t device_va, uint32_t size, 
 
 // ---------------------------------------------------------------------------
 // loadTPCNopKernel — the synthesized DRAM blob (see the header)
+//
+// DISPOSITION (h742): SUPERSEDED, kept only for its two test-side callers.
+// This reproduces the vendor's DISABLED `HARD_CODED_NOP_KERNEL` variant:
+// scal/src/platform/gaudi2/scal_init_gaudi2.cpp:32 has that define commented
+// out (`//#define HARD_CODED_NOP_KERNEL`), and the production branch instead
+// copies the 224-B `tpc_nop_kernel[]` blob (gaudi2_nop.cpp:5-21, 14 x 16 B).
+// h727 inlined those exact production bytes in the rung as `k_nop7` at
+// tests/gaudi-bringup.cpp:24348 (the comment block; the array is :24353),
+// staged at NOP_OFF and registered as recipe base[7].
+//
+// No shipped path consumes this synth: `engine_cfg_params::nop_kernel`
+// defaults to 0, and the only non-test fill caller
+// (tests/gaudi-bringup.cpp:12831) never sets it. The two callers are:
+//   - tests/gaudi-bringup.cpp:14396  the [FWB-NOP] arm, gated on GAUDI_FW_NOP;
+//     `[FWB-NOP PASS]` has never printed a card log (h742 — not measured).
+//   - tests/test-gaudi-scal-sync.cpp:429  a unit test of these 288 B.
+// Do NOT add a consumer: anything the FW executes must use the 224-B blob.
 // ---------------------------------------------------------------------------
 
 void scal_init_build_nop_kernel(uint8_t * dst) {
-    // scal's HARD_CODED_NOP_KERNEL path: tpc_assembler output for NOP and
-    // HALT (32 bytes each), assembled as 4x NOP, HALT, 4x NOP
+    // scal's HARD_CODED_NOP_KERNEL path (disabled upstream, see above):
+    // tpc_assembler output for NOP and HALT (32 bytes each), assembled as
+    // 4x NOP, HALT, 4x NOP
     static const uint8_t k_nop[32] = { 0x3f, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x01, 0x00,
                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x0f,
                                        0x00, 0xf0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
