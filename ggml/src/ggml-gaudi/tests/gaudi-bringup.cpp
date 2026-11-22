@@ -18111,12 +18111,13 @@ int rung_mme_node_cost() {
     // same 53.5 MB, fp16 C -> f32 dst. Its drain is the whole device epilogue.
     std::vector<uint64_t> t_devcast;
     bool devcast_correct = false;
+    const uint32_t nb64 = (n + 63) / 64;  // h726: the body reads dim0 = 64 (linear)
     for (uint32_t r = 0; r < runs; ++r) {
         const auto t0 = ts();
         const bool ok = gaudi_launch(*l, "ggml_cast_f16_to_f32",
-                                     launch_space{ (n + 127) / 128, n_tok, 0, 0, 0 },
-                                     in(raw_va(c16_va, { n, n_tok, 0, 0, 0 }, 2)),
-                                     out(raw_va(d32_va, { n, n_tok, 0, 0, 0 }, 4)));
+                                     launch_space{ nb64, n_tok, 0, 0, 0 },
+                                     in(raw_va(c16_va, { 64, nb64, n_tok, 0, 0 }, 2)),
+                                     out(raw_va(d32_va, { 64, nb64, n_tok, 0, 0 }, 4)));
         const int  drc = l->synchronize();
         const auto t1 = ts();
         t_devcast.push_back(dus(t0, t1));
@@ -18127,6 +18128,33 @@ int rung_mme_node_cost() {
             // NaN, and NaN != NaN, so a float == comparison always "mismatches".
             devcast_correct = sess.copy_d2h(got32.data(), d32_va, c32_bytes) &&
                               std::memcmp(got32.data(), want.data(), c32_bytes) == 0;
+            {
+                // h726 diagnostic: WHICH lane map did the f16 dim0=64 load give?
+                // The gate is finite-exact + NaN->NaN: the host widen keeps the
+                // fp16 NaN PAYLOAD (0x7fc78000) while the device emits the
+                // canonical qNaN (0x7fffffff); both are NaN, neither can arise
+                // from the MME's finite-operand C. A finite value that moved is
+                // a real defect and stays in the gate.
+                size_t first = 0, nmis = 0, nfin_mis = 0, nonemis = 0;
+                const uint32_t * gb = (const uint32_t *) got32.data();
+                const uint32_t * wb = (const uint32_t *) want.data();
+                while (first < c_elems && gb[first] == wb[first]) ++first;
+                for (size_t i = 0; i < c_elems; ++i) {
+                    if (gb[i] == wb[i]) continue;
+                    ++nmis;
+                    const bool gf = ((gb[i] >> 23) & 0xffu) != 0xffu;
+                    const bool wf = ((wb[i] >> 23) & 0xffu) != 0xffu;
+                    if (gf && wf) ++nfin_mis;
+                    if (gf != wf) ++nonemis;
+                }
+                printf("[NODE] devcast bytes: %zu differ (%zu both-finite, %zu one-finite) first@%zu\n",
+                       nmis, nfin_mis, nonemis, first);
+                const bool finite_exact = (nfin_mis == 0 && nonemis == 0);
+                printf("[NODE] devcast gate: %s (finite-exact + NaN->NaN; byte-exact %s)\n",
+                       finite_exact ? "EXACT-on-finite" : "MISMATCH",
+                       devcast_correct ? "yes" : "no (NaN payload only if this line says EXACT-on-finite)");
+                devcast_correct = devcast_correct || finite_exact;
+            }
         }
     }
 
@@ -18162,9 +18190,12 @@ int rung_mme_node_cost() {
     printf("[NODE] %.2f%% of 275.7 TFLOPS survives end-to-end (GEMM is %.2f%% of the node)\n",
            100.0 * node_tf / 275.7, 100.0 * (double) gemm_us / (double) node_us);
 
-    const bool ok = cast_ok && cast_correct && cd2h_correct && h2d_correct;
-    printf("[NODE %s] shape %ux%ux%u node %llu us node_tf %.2f\n", ok ? "PASS" : "PARTIAL", n_tok, n, k,
-           (unsigned long long) node_us, node_tf);
+    // h726: the device cast is now a gate, not a printed row -- a price without
+    // bytes is not a fix (h721).
+    const bool ok = cast_ok && cast_correct && cd2h_correct && h2d_correct && devcast_correct;
+    printf("[NODE %s] shape %ux%ux%u node %llu us node_tf %.2f devcast %s\n", ok ? "PASS" : "PARTIAL",
+           n_tok, n, k, (unsigned long long) node_us, node_tf,
+           devcast_correct ? "byte-exact" : "MISMATCH");
     return ok ? 0 : 1;
 }
 

@@ -1867,13 +1867,16 @@ bool desc_cast_f32_f16(ggml::gaudi::launcher & l, const ggml_tensor * x, uint64_
 
 // h721: the device-side f16->f32 widen of the MME's C plane -- replaces the
 // seam's host d2h + widen + h2d. `c16_va` is the fp16 C in device scratch;
-// `dst` is the f32 MUL_MAT output. Same tiling as desc_cast_f32_f16.
+// `dst` is the f32 MUL_MAT output.
+// h726: a dim0=64 view (64 x ceil(n/64) x n_tok) so the f16 line reads
+// LINEARLY -- the 128-lane form de-interleaved against a linear f32 store.
 bool desc_cast_f16_to_f32(ggml::gaudi::launcher & l, uint64_t c16_va, uint64_t d32_va,
                           uint32_t n, uint32_t n_tok) {
+    const uint32_t nb = (n + 63) / 64;
     return ggml::gaudi::gaudi_launch(
-        l, "ggml_cast_f16_to_f32", { (n + 127) / 128, n_tok },
-        ggml::gaudi::in(ggml::gaudi::raw_va(c16_va, { n, n_tok, 0, 0, 0 }, 2)),
-        ggml::gaudi::out(ggml::gaudi::raw_va(d32_va, { n, n_tok, 0, 0, 0 }, 4)));
+        l, "ggml_cast_f16_to_f32", { nb, n_tok },
+        ggml::gaudi::in(ggml::gaudi::raw_va(c16_va, { 64, nb, n_tok, 0, 0 }, 2)),
+        ggml::gaudi::out(ggml::gaudi::raw_va(d32_va, { 64, nb, n_tok, 0, 0 }, 4)));
 }
 
 // h133: the f16 prefill GEMM proper (repacked N-fastest weight).
