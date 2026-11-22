@@ -23969,6 +23969,7 @@ int rung_h696_mixed() {
     constexpr uint32_t TPC_DYN_OFF  = 0x9000u;  // TPC dynamic (256-B)
     constexpr uint32_t TPC_STAT_OFF = 0x9100u;  // TPC static (256-B, one desc)
     constexpr uint32_t TPC_CB_OFF   = 0x9200u;  // TPC QMAN CB
+    constexpr uint32_t NOP_OFF      = 0x9800u;  // h727: the 224-B production NOP kernel (2 KB aligned)
 
     const char * cell_env = getenv("GAUDI_H696_CELL");
     const std::string cell = cell_env != nullptr && cell_env[0] != '\0' ? cell_env : std::string("mix");
@@ -23976,7 +23977,13 @@ int rung_h696_mixed() {
     // the value `dispatch_ecb_stream` uses) versus h696's hand-built 0x1200 — a
     // single-variable discriminator (is the CB offset why the TPC half never
     // credits?). `tpc820e` adds eng_offset=256 (one chunk) on top.
-    const bool h706_820    = cell == "tpc820" || cell == "tpc820e" || cell == "tpc820n";
+    const bool h706_820    = cell == "tpc820" || cell == "tpc820e" || cell == "tpc820n" ||
+                             cell == "tpc820n7";
+    // h727: the production gc_nop recipe -- gc_nop=1 + a REAL NOP kernel at
+    // base[7] + all four recipe bases {0,1,2,7} + alloc(rel=1,alloc=1) in one
+    // packet (recipe_launcher.cpp:1355-1433). `tpc820n` set only the bit and
+    // registered 0/2, so it selected an unregistered base.
+    const bool h727_nop7   = cell == "tpc820n7";
     const bool do_mme      = cell == "mme" || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
     const bool do_tpc      = cell == "tpc" || h706_820 || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
     const bool do_pdma_grp = cell == "pdma_grp";
@@ -24332,6 +24339,31 @@ int rung_h696_mixed() {
                    cell == "tpc820e" ? "256" : "0");
         }
     }
+    if (h727_nop7) {
+        // h727: the PRODUCTION NOP kernel, verbatim from
+        // Intel_Gaudi3_Software/scal/src/platform/gaudi2/gaudi2_nop.cpp:5-21
+        // (14 x 16 B = 224 B, tpc_assembler output). NOT our 288-B synthesis
+        // (gaudi-scal-init.cpp:1114), which is the DISABLED HARD_CODED variant.
+        // It must sit 2 KB aligned; NOP_OFF is, and the image PDMA carries it.
+        static const uint32_t k_nop7[56] = {
+            0x007c0003, 0xa0000000, 0x00001002, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+            0x00000080, 0x00040000, 0x00000000, 0x00000000,
+            0x007c0000, 0xe0000000, 0x00000003, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+            0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
+        };
+        memcpy(image.data() + NOP_OFF, k_nop7, sizeof(k_nop7));
+        printf("[H727] NOP kernel %zu B at recipe_base+0x%x (bases {0,1,2,7})\n", sizeof(k_nop7), NOP_OFF);
+    }
 
     // ---- 5. the compute0 ring + publish -------------------------------------
     uint8_t * P = (uint8_t *) ccb_bi.host_address;
@@ -24450,13 +24482,23 @@ int rung_h696_mixed() {
     // UPDATE_RECIPE_BASE_V2: index 0 (the CB base) + index 2 (the WorkDist
     // dynamic's sched_dma); groups {MME} (E1/mme), {TPC} (tpc) or {MME,TPC} (mix)
     {
-        const uint64_t addrs[2] = { reg_dev + RECIPE_OFF, reg_dev + RECIPE_OFF };
-        const uint8_t  idx[2]   = { (uint8_t) RECIPE_IDX_PATCHING, (uint8_t) RECIPE_IDX_DYNAMIC };
+        // h727: production registers all four bases iff valid_nop_kernel
+        // (recipe_launcher.cpp:1358-1381); base[7] = the NOP kernel VA.
+        // The two-base path MUST stay {PATCHING, DYNAMIC} -- the MME's WorkDist
+        // dynamic list is index 2; registering EXECUTE there faults the ARC.
+        const uint64_t addrs4[4] = { reg_dev + RECIPE_OFF, reg_dev + RECIPE_OFF,
+                                     reg_dev + RECIPE_OFF, reg_dev + NOP_OFF };
+        const uint8_t  idx4[4]   = { (uint8_t) RECIPE_IDX_PATCHING, (uint8_t) RECIPE_IDX_EXECUTE,
+                                     (uint8_t) RECIPE_IDX_DYNAMIC,  (uint8_t) RECIPE_IDX_NOP_KERNEL };
+        const uint64_t addrs2[2] = { reg_dev + RECIPE_OFF, reg_dev + RECIPE_OFF };
+        const uint8_t  idx2[2]   = { (uint8_t) RECIPE_IDX_PATCHING, (uint8_t) RECIPE_IDX_DYNAMIC };
         uint8_t        grp[2]   = { 0, 0 };
         const uint32_t n_grp    = (emit_mme && emit_tpc) ? 2u : 1u;
         grp[0] = (uint8_t) (emit_mme ? SCHED_GROUP_MME_COMPUTE : SCHED_GROUP_TPC_COMPUTE);
         grp[1] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
-        np += sched_write_update_recipe_base(prog + np, addrs, idx, 2, n_grp, grp);
+        np += h727_nop7
+                  ? sched_write_update_recipe_base(prog + np, addrs4, idx4, 4, n_grp, grp)
+                  : sched_write_update_recipe_base(prog + np, addrs2, idx2, 2, n_grp, grp);
     }
     // the sched NOP scal carries after the recipe update (0x00000025)
     {
@@ -24471,7 +24513,7 @@ int rung_h696_mixed() {
         ecb::alloc_barrier a{};
         a.comp_group_index      = cgi.index_in_scheduler;
         a.target_value          = tw_target;
-        a.rel_so_set            = 0;
+        a.rel_so_set            = h727_nop7 ? 1 : 0;  // h727: production is one alloc(rel=1,alloc=1) call
         a.allocate_so_set       = 1;
         a.num_engine_group_type = abn;
         if (abn > 0) {
@@ -24504,7 +24546,7 @@ int rung_h696_mixed() {
         // singleS/D=1, static_off 1, eng_off 0, gc_nop 1) and our word omits.
         put_dispatch(SCHED_GROUP_TPC_COMPUTE, TPC_STAT_OFF - TPC_DYN_OFF,
                      cell == "tpc820e" ? 256u : 0u, reg_core + TPC_DYN_OFF,
-                     /*gc_nop*/ cell == "tpc820n");
+                     /*gc_nop*/ cell == "tpc820n" || cell == "tpc820n7");
     }
     // DISPATCH_BARRIER: names the compute groups
     {
