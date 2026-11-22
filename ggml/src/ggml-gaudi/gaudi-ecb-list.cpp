@@ -137,6 +137,75 @@ uint32_t build_static_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity, cons
     return total;
 }
 
+// h748 — the vendor three-descriptor static list (tpc_template_gen.h:325-370).
+// Same 256-B two-chunk shell as build_static_ecb_list_2chunk, but the LAST
+// descriptor carries yield=1 (the vendor sets `yieldEn` only on
+// static_desc_v2[2], the mainExecBlob); [0] and [1] carry yield=0.
+uint32_t build_static_ecb_list_3desc(uint8_t * out, uint32_t out_capacity, const static_desc * descs,
+                                     uint32_t n_descs, uint32_t opcode) {
+    const uint32_t total = static_list_size_2chunk(n_descs);
+    if (out == nullptr || total == 0 || out_capacity < total || (n_descs > 0 && descs == nullptr)) {
+        return 0;
+    }
+
+    memset(out, 0, total);
+
+    put_u32(out, 0, ecb_list_size_word(total, /*topology_start=*/true, /*yield=*/false));
+
+    uint32_t off = 4;
+    for (uint32_t i = 0; i < n_descs; i++) {
+        const bool last = (i + 1 == n_descs);
+        ecb_write_static_desc(out + off, descs[i].cpu_index, descs[i].size_bytes & 0x1FFF, descs[i].addr_index,
+                              descs[i].addr_offset, /*yield=*/last);
+        uint32_t w0 = 0;
+        memcpy(&w0, out + off, sizeof(w0));
+        w0 = (w0 & ~0xFu) | (opcode & 0xFu);
+        memcpy(out + off, &w0, sizeof(w0));
+        off += ECB_PKT_STATIC_DESC_WORDS * 4;
+    }
+
+    put_u32(out, off, ecb_nop_word(/*padding_dwords=*/0, /*switch_cq=*/true, /*dma_completion=*/0, /*yield=*/false));
+    off += 4;
+    put_pad_nop(out, off, total);
+    return total;
+}
+
+// h748 — packet_wreg_bulk (gaudi2_packets.h:90-106): word0 = size64:16;
+// word1 = pred:5 | :3 | reg_offset:16 | opcode:5 | eng_barrier:1 | swtc:1 |
+// msg_barrier:1. The vendor wrapper (command_packets_wrappers.h:47-56) sets
+// opcode = PACKET_WREG_BULK (2), reg_offset = cacheBaseRegBase, size64 = the
+// number of 64-bit values, msg_barrier = 1, everything else 0.
+uint32_t build_tpc_patching_blob(uint8_t * out, uint32_t out_capacity, const uint64_t * addrs, uint32_t n) {
+    const uint32_t total = 8u + n * 8u;
+    if (out == nullptr || addrs == nullptr || n == 0 || n > 0xFFFFu || out_capacity < total) {
+        return 0;
+    }
+    put_u32(out, 0, n);                                                    // size64
+    put_u32(out, 4, (TPC_PATCHING_REG << 8) | (0x2u << 24) | (1u << 31));  // reg_offset | WREG_BULK | msg_barrier
+    for (uint32_t i = 0; i < n; i++) {
+        memcpy(out + 8 + 8 * i, &addrs[i], sizeof(uint64_t));
+    }
+    return total;
+}
+
+// h748 — the vendor baseRegLatencyWaBlob (template_structs.h:156-171) for
+// Gaudi2: WREG_32 to QMAN `cp_fence2_rdata[4]` = 1, then a fence.
+//   reg = QMAN_BLOCK_BASE(0xA000) + offsetof(block_qman,cp_fence2_rdata)[0x2B8]
+//         + sizeof(reg_cp_fence2_rdata)(4) * 4  = 0xA2C8
+//   wreg32 word0 = value (1); word1 = reg_offset:16|opcode(WREG_32=1):5|msg_barrier
+//   fence  word0 = dec_val(1) | target_val(1)<<16 | id(ID_2=2)<<30
+//          word1 = opcode(PACKET_FENCE=8)<<24  (fence::init() leaves msg_barrier 0)
+uint32_t build_tpc_latencywa_blob(uint8_t * out, uint32_t out_capacity) {
+    if (out == nullptr || out_capacity < TPC_LATENCYWA_BYTES) {
+        return 0;
+    }
+    put_u32(out, 0, 1u);
+    put_u32(out, 4, (0xA2C8u << 8) | (0x1u << 24) | (1u << 31));
+    put_u32(out, 8, 1u | (1u << 16) | (2u << 30));
+    put_u32(out, 12, 0x8u << 24);
+    return TPC_LATENCYWA_BYTES;
+}
+
 uint32_t build_static_pair_2chunk(uint8_t * out, uint32_t out_capacity, uint32_t size_bytes, uint32_t addr_index,
                                   uint32_t addr_offset, uint32_t opcode) {
     const uint32_t total = 2 * ECB_LIST_2CHUNK_SIZE;

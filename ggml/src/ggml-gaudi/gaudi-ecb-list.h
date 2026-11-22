@@ -119,6 +119,36 @@ constexpr uint32_t DYNAMIC_LIST_SIZE_2CHUNK = ECB_LIST_2CHUNK_SIZE;
 uint32_t build_static_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity, const static_desc * descs,
                                       uint32_t n_descs, uint32_t opcode = ECB_CMD_STATIC_DESC_V2);
 
+// h748 — the vendor TPC three-descriptor static list (tpc_template_gen.h:325-370):
+// descs[0..n-2] with yield=0 and the LAST descriptor (the mainExecBlob) with
+// yield=1, exactly as the vendor sets `yieldEn` only on static_desc_v2[2]. The
+// bytes of build_static_ecb_list_2chunk are untouched; this is a separate
+// emitter. The 256-B two-chunk shell (LIST_SIZE + descs + switch_cq NOP +
+// filler) is reused. Returns 256 or 0.
+uint32_t build_static_ecb_list_3desc(uint8_t * out, uint32_t out_capacity, const static_desc * descs,
+                                     uint32_t n_descs, uint32_t opcode = ECB_CMD_STATIC_DESC_V2);
+
+// h748 — the vendor TPC patching blob (template_structs.h:42-56): ONE WREG_BULK
+// writing `cacheBaseRegBase`, the QMAN base-address register block. `addrs` are
+// the n 64-bit tensor/kernel addresses the recipe patches; emits
+// packet_wreg_bulk (gaudi2_packets.h:90-106) = 8-byte header + n*8 payload.
+// TPC_PATCHING_REG is derived from the QMAN headers, not guessed:
+//   recipe_hal_defs.h:18  cacheBaseRegBase =
+//       GET_ADDR_OF_QMAN_BLOCK_FIELD(qman_wr64_base_addr0)
+//   block_data.h:34/36    QMAN_BLOCK_BASE = 0xA000; ... = offsetof(block_qman,field)+0xA000
+//   qman_regs.h:2985-2986 _pad2296[2] then qman_wr64_base_addr0 => offset 0x900
+//   (corroborated by the driver's mmDCORE0_TPC0_QM_QMAN_WR64_BASE_ADDR0_BASE 0x4C900)
+constexpr uint32_t TPC_PATCHING_REG = 0xA900;  // 0xA000 + 0x900
+
+uint32_t build_tpc_patching_blob(uint8_t * out, uint32_t out_capacity, const uint64_t * addrs, uint32_t n);
+
+// h748 — the vendor baseRegLatencyWaBlob (template_structs.h:156-171): one
+// WREG_32 to QMAN `cp_fence2_rdata[4]` (=1) followed by a fence (ID_2, dec 1,
+// target 1) — the H6-3262 latency workaround. 8 + 8 = 16 bytes.
+constexpr uint32_t TPC_LATENCYWA_BYTES = 16;
+
+uint32_t build_tpc_latencywa_blob(uint8_t * out, uint32_t out_capacity);
+
 // Build the 256-B two-chunk dynamic list: LIST_SIZE @0, switch_cq=1 NOP @4,
 // filler NOP @8 to 256 (md5 6bc6ce121be9f26a82aad20f1ca1279f).
 uint32_t build_dynamic_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity);

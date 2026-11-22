@@ -23996,7 +23996,7 @@ int rung_h696_mixed() {
     // single-variable discriminator (is the CB offset why the TPC half never
     // credits?). `tpc820e` adds eng_offset=256 (one chunk) on top.
     const bool h706_820    = cell == "tpc820" || cell == "tpc820e" || cell == "tpc820n" ||
-                             cell == "tpc820n7" || cell == "tpc820n7k";
+                             cell == "tpc820n7" || cell == "tpc820n7k" || cell == "tpc3d";
     // h727: the production gc_nop recipe -- gc_nop=1 + a REAL NOP kernel at
     // base[7] + all four recipe bases {0,1,2,7} + alloc(rel=1,alloc=1) in one
     // packet (recipe_launcher.cpp:1355-1433). `tpc820n` set only the bit and
@@ -24005,7 +24005,13 @@ int rung_h696_mixed() {
     // image onto the TPC kernel `.text` VA (k_va) -- production's NON_PATCHABLE
     // executable program (recipe_launcher.cpp:476/728/1368-1373). Nothing else
     // differs (same gc_nop=1, 4 bases, NOP at [7], alloc rel=1).
-    const bool h727_nop7   = cell == "tpc820n7" || cell == "tpc820n7k";
+    // h748: `tpc3d` is the vendor TPC recipe shape (tpc_template_gen.h:325-370):
+    // THREE static_desc_v2 -- [0] the patching blob from PATCHING(0), [1] the
+    // latency-WA blob from EXECUTE(1), [2] the mainExecBlob (our CB) from
+    // EXECUTE(1). base[1] = EXECUTE = the flat recipe section, NOT k_va (h736).
+    // It keeps tpc820n7's NOP kernel at base[7], gc_nop=1 and alloc rel=1.
+    const bool h748_3d     = cell == "tpc3d";
+    const bool h727_nop7   = cell == "tpc820n7" || cell == "tpc820n7k" || h748_3d;
     const bool h727_kva    = cell == "tpc820n7k";
     const bool do_mme      = cell == "mme" || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
     const bool do_tpc      = cell == "tpc" || h706_820 || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
@@ -24349,11 +24355,46 @@ int rung_h696_mixed() {
             return finish(1);
         }
         const uint32_t tpc_cb_off = h706_820 ? 0x820u : (TPC_CB_OFF - RECIPE_OFF);
-        const ecb::static_desc tsd = { (uint32_t) tpc_cb.size(), RECIPE_IDX_PATCHING, tpc_cb_off, 0 };
-        if (ecb::build_static_ecb_list_2chunk(image.data() + TPC_STAT_OFF,
-                                              REGION_BYTES - TPC_STAT_OFF, &tsd, 1) == 0) {
-            printf("[H696 FAIL] TPC static list — no submit made\n");
-            return finish(1);
+        if (h748_3d) {
+            // h748 — the vendor three-descriptor list (tpc_template_gen.h:325-370):
+            //   [0] patching blob  @ PATCHING(0), addr_offset 0x1200 (a WREG_BULK
+            //       to QMAN cacheBaseRegBase, the tensor/kernel addresses)
+            //   [1] latencyWA blob @ EXECUTE(1),  addr_offset 0x0F00 (wreg32+fence)
+            //   [2] mainExecBlob   @ EXECUTE(1),  addr_offset 0x0820 (our CB)
+            // Both bases resolve to reg_dev + RECIPE_OFF (the flat recipe section).
+            // The 0xF00/0x1200 slots sit clear of the CB (0x820..0xE60), the
+            // dynamic (0x1000) and static (0x1100) lists and the NOP (0x1800).
+            constexpr uint32_t TPC_LAT_AOFF   = 0x0F00u;
+            constexpr uint32_t TPC_PATCH_AOFF = 0x1200u;
+            const uint64_t patch_addrs[4]     = { ta_va, tb_va, to_va, k_va };
+            const uint32_t pn = ecb::build_tpc_patching_blob(
+                image.data() + RECIPE_OFF + TPC_PATCH_AOFF, REGION_BYTES - RECIPE_OFF - TPC_PATCH_AOFF,
+                patch_addrs, 4);
+            const uint32_t ln = ecb::build_tpc_latencywa_blob(
+                image.data() + RECIPE_OFF + TPC_LAT_AOFF, REGION_BYTES - RECIPE_OFF - TPC_LAT_AOFF);
+            if (pn == 0 || ln == 0) {
+                printf("[H748 FAIL] TPC patching/latencyWA blob build — no submit made\n");
+                return finish(1);
+            }
+            const ecb::static_desc tsd3[3] = {
+                { pn, RECIPE_IDX_PATCHING, TPC_PATCH_AOFF, 0 },
+                { ln, RECIPE_IDX_EXECUTE, TPC_LAT_AOFF, 0 },
+                { (uint32_t) tpc_cb.size(), RECIPE_IDX_EXECUTE, tpc_cb_off, 0 },
+            };
+            if (ecb::build_static_ecb_list_3desc(image.data() + TPC_STAT_OFF, REGION_BYTES - TPC_STAT_OFF,
+                                                 tsd3, 3) == 0) {
+                printf("[H748 FAIL] TPC 3-desc static list — no submit made\n");
+                return finish(1);
+            }
+            printf("[H748] 3-desc list: patch=%u B@PATCH+0x%x lat=%u B@EXEC+0x%x main=%zu B@EXEC+0x%x\n",
+                   pn, TPC_PATCH_AOFF, ln, TPC_LAT_AOFF, tpc_cb.size(), tpc_cb_off);
+        } else {
+            const ecb::static_desc tsd = { (uint32_t) tpc_cb.size(), RECIPE_IDX_PATCHING, tpc_cb_off, 0 };
+            if (ecb::build_static_ecb_list_2chunk(image.data() + TPC_STAT_OFF,
+                                                  REGION_BYTES - TPC_STAT_OFF, &tsd, 1) == 0) {
+                printf("[H696 FAIL] TPC static list — no submit made\n");
+                return finish(1);
+            }
         }
         // the CB lands at recipe_base + tpc_cb_off (h696: 0x1200; h706 seam: 0x820)
         memcpy(image.data() + RECIPE_OFF + tpc_cb_off, tpc_cb.data(), tpc_cb.size());
@@ -24575,7 +24616,7 @@ int rung_h696_mixed() {
         // singleS/D=1, static_off 1, eng_off 0, gc_nop 1) and our word omits.
         put_dispatch(SCHED_GROUP_TPC_COMPUTE, TPC_STAT_OFF - TPC_DYN_OFF,
                      cell == "tpc820e" ? 256u : 0u, reg_core + TPC_DYN_OFF,
-                     /*gc_nop*/ cell == "tpc820n" || cell == "tpc820n7" || cell == "tpc820n7k");
+                     /*gc_nop*/ cell == "tpc820n" || cell == "tpc820n7" || cell == "tpc820n7k" || h748_3d);
     }
     // DISPATCH_BARRIER: names the compute groups
     {
