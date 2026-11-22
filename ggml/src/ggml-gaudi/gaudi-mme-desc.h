@@ -210,7 +210,7 @@ class launcher;
 
 inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                 uint64_t * wall_us = nullptr, std::string * error = nullptr,
-                                mme::desc_dtype dtype = mme::desc_dtype::fp16);
+                                mme::desc_dtype dtype = mme::desc_dtype::fp16, bool skip_sob_wait = false);
 
 namespace detail {
 
@@ -238,7 +238,7 @@ inline bool mme_sob_read(int fd, uint32_t sob32, uint32_t * out) {
 }  // namespace detail
 
 inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
-                                uint64_t * wall_us, std::string * error, mme::desc_dtype dtype) {
+                                uint64_t * wall_us, std::string * error, mme::desc_dtype dtype, bool skip_sob_wait) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -292,9 +292,18 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
     }
     std::fprintf(stderr, "%s\n", plan.trace);
 
+    // h766 — GGML_GAUDI_MME_CG (arm A/B): the caller owns the completion. The
+    // descriptor's own SOB (dword 0x144) does not move under scal_init (h756),
+    // but the same 48-B launch publishes into scal's completion group through
+    // the ALLOC_BARRIER_V2. Skipping both SOB debug reads and the poll keeps
+    // the whole completion on that group. skip_sob_wait == false (the default,
+    // every shipped call site) is today's path, byte for byte: the same two
+    // reads and the same 2 s poll, in the same order.
     uint32_t sob_before = 0;
-    if (!detail::mme_sob_read(fd, ops.sob32, &sob_before)) {
-        return fail("SOB read before dispatch failed");
+    if (!skip_sob_wait) {
+        if (!detail::mme_sob_read(fd, ops.sob32, &sob_before)) {
+            return fail("SOB read before dispatch failed");
+        }
     }
 
     gaudi_raw_dispatch raw = {};
@@ -317,8 +326,20 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
         return fail("raw dispatch failed");
     }
 
-    // Bounded wait on the engine's own signal. This carrier has no host-side CG
-    // wait, so a stall here IS the plan's Item-2 falsifier.
+    if (skip_sob_wait) {
+        const auto t1 = std::chrono::steady_clock::now();
+        if (wall_us != nullptr) {
+            *wall_us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+        }
+        std::fprintf(stderr,
+                     "ggml-gaudi: mme-mulmat seam DISPATCHED M=%u N=%u K=%u (completion on scal "
+                     "compute_completion_queue0, target %u)\n",
+                     shape.m, shape.n, shape.k, raw.target_value);
+        return true;
+    }
+
+    // Bounded wait on the engine's own signal (the default path; the CG arm
+    // returned above). A stall here IS the plan's Item-2 falsifier.
     const auto deadline = t0 + std::chrono::seconds(2);
     uint32_t   sob_now  = sob_before;
     while (sob_now == sob_before && std::chrono::steady_clock::now() < deadline) {

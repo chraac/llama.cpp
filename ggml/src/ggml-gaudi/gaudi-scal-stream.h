@@ -227,4 +227,28 @@ class scal_copy {
 // (stream). Returns false when the selected transport rejects the payload.
 bool gaudi_dispatch_ecb(int fd, uint64_t cb_dev_va, uint32_t cb_size, uint32_t qid);
 
+// ---------------------------------------------------------------------------
+// h766 — GGML_GAUDI_MME_CG: the MME claim's completion on scal's own group.
+//
+// The claim's 48-B launch already publishes into a scal completion group (the
+// ALLOC_BARRIER_V2's comp_group_index, 0 = `compute_completion_queue0` on this
+// fd, h295), but the descriptor's own sync object (`sob=0xfc101000`) never
+// moves under scal_init (h756). These two calls read that group's live counter
+// and block until it reaches `target`, the same object h627's carrier waits on.
+//
+// Two calls, deliberately: the seed MUST be read BEFORE the dispatch. A credit
+// that lands before the seed read is already counted by the seed, so a later
+// `seed + 1` would wait for a credit that can never arrive. The caller takes
+// the seed, dispatches, then waits for `seed + 1` (one alloc+release barrier
+// per launch = one credit, scal_completion_group_base.cpp:75-99).
+//
+// Neither function touches a scal symbol until it is called; the MME claim's
+// default (SOB poll) path never calls them. They return false with `err` set
+// when scal_init has not run (GGML_GAUDI_SCAL_OPERANDS), libscal is not
+// loadable, or the group does not exist. `timeout_us` is scal's unit; 0 is
+// "already past?". Resolution is cached per fd on first success.
+// ---------------------------------------------------------------------------
+bool scal_cg_seed_compute(int fd, uint64_t * seed, std::string * err);
+bool scal_cg_wait_compute(int fd, uint64_t target, uint64_t timeout_us, std::string * err);
+
 }  // namespace ggml::gaudi

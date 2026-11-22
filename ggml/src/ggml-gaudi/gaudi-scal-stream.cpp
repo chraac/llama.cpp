@@ -24,6 +24,7 @@
 
 #include "gaudi-scal-stream.h"
 
+#include "gaudi-scal-operands.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-arc-cmds.h"
 #include "gaudi-ecb-list.h"
@@ -34,6 +35,8 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -1186,6 +1189,125 @@ bool scal_copy::d2h(void * dest, uint64_t src_va, size_t size) {
     return true;
 }
 
+// ===========================================================================
+// h766 — GGML_GAUDI_MME_CG: the MME claim's completion on scal's own group.
+//
+// The claim's 48-B launch publishes into a scal completion group through its
+// ALLOC_BARRIER_V2 `comp_group_index` (0 = `compute_completion_queue0`, h295's
+// runtime assertion and default.json:948-959's first CQ of compute_media_
+// scheduler). The wait is the vendor's own object: h627's `mme_scal_carrier`
+// waits on this group at this MME pair and reads C with full coverage after
+// (§11.122). The group's counter is host-mapped and written by the KMD's CQ
+// completion (scal_rt.cpp:106-190, pCounter), i.e. it moves when the barrier
+// RETIRES, not when the packet is submitted. Resolution is cached per fd; a
+// failed resolution is NOT cached (scal_init may come later). The OFF path
+// never enters this block.
+// ===========================================================================
+
+namespace {
+
+struct scal_cg_c {
+    void * cg = nullptr;
+    int (*info)(void *, scal_cg_info_c *) = nullptr;
+    int (*wait)(void *, uint64_t, uint64_t) = nullptr;
+};
+
+std::mutex &    cg_cache_mu() { static std::mutex m; return m; }
+std::map<int, scal_cg_c> & cg_cache() { static std::map<int, scal_cg_c> m; return m; }
+
+bool cg_resolve(int fd, scal_cg_c * out, std::string * err) {
+    if (out == nullptr) {
+        set_err(err, "no output");
+        return false;
+    }
+    if (fd < 0) {
+        set_err(err, "no device fd");
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(cg_cache_mu());
+        auto                        it = cg_cache().find(fd);
+        if (it != cg_cache().end()) {
+            *out = it->second;
+            return true;
+        }
+    }
+    hlthunk_session * sess = gaudi_session_peek(fd);
+    scal_operands *   ops  = sess != nullptr ? sess->scal() : nullptr;
+    if (ops == nullptr || ops->scal_handle() == nullptr) {
+        set_err(err, "scal_init has not run (set GGML_GAUDI_SCAL_OPERANDS=1)");
+        return false;
+    }
+    void * lib = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
+    if (lib == nullptr) {
+        set_err(err, "libscal.so not loadable");
+        return false;
+    }
+    auto get_cg = (int (*)(void *, const char *, void **)) dlsym(lib,
+                                                                  "scal_get_completion_group_handle_by_name");
+    auto info   = (int (*)(void *, scal_cg_info_c *)) dlsym(lib, "scal_completion_group_get_info");
+    auto wait   = (int (*)(void *, uint64_t, uint64_t)) dlsym(lib, "scal_completion_group_wait");
+    if (get_cg == nullptr || info == nullptr || wait == nullptr) {
+        set_err(err, "libscal.so lacks the completion-group symbols");
+        return false;
+    }
+    // the object the alloc barrier publishes into (h295 asserts its index is 0)
+    scal_cg_c h;
+    if (get_cg(ops->scal_handle(), "compute_completion_queue0", &h.cg) != 0 || h.cg == nullptr) {
+        set_err(err, "compute_completion_queue0 not found");
+        return false;
+    }
+    h.info = info;
+    h.wait = wait;
+    std::lock_guard<std::mutex> lk(cg_cache_mu());
+    cg_cache()[fd] = h;
+    *out           = h;
+    return true;
+}
+
+}  // namespace
+
+bool scal_cg_seed_compute(int fd, uint64_t * seed, std::string * err) {
+    if (seed == nullptr) {
+        set_err(err, "no seed output");
+        return false;
+    }
+    scal_cg_c h;
+    if (!cg_resolve(fd, &h, err)) {
+        return false;
+    }
+    scal_cg_info_c cgi{};
+    if (h.info(h.cg, &cgi) != 0) {
+        set_err(err, "scal_completion_group_get_info failed");
+        return false;
+    }
+    *seed = cgi.current_value;
+    return true;
+}
+
+bool scal_cg_wait_compute(int fd, uint64_t target, uint64_t timeout_us, std::string * err) {
+    scal_cg_c h;
+    if (!cg_resolve(fd, &h, err)) {
+        return false;
+    }
+    using cg_clock = std::chrono::steady_clock;
+    const cg_clock::time_point t0 = cg_clock::now();
+    const int                  rc = h.wait(h.cg, target, timeout_us);
+    const unsigned long long   us = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
+        cg_clock::now() - t0).count();
+    if (rc != 0) {
+        char b[160];
+        snprintf(b, sizeof(b),
+                 "scal_completion_group_wait(target %llu) rc=%d after %llu us",
+                 (unsigned long long) target, rc, us);
+        set_err(err, b);
+        return false;
+    }
+    fprintf(stderr, "[gaudi-h766-cg] compute_completion_queue0 credit %llu after %llu us\n",
+            (unsigned long long) target, us);
+    return true;
+}
+
 #else  // non-unix: the seam cannot exist, but the type must too
 
 struct scal_copy::impl {};
@@ -1197,6 +1319,15 @@ std::unique_ptr<scal_copy> scal_copy::open(void *, std::string * err) {
 }
 bool scal_copy::h2d(uint64_t, const void *, size_t) { return false; }
 bool scal_copy::d2h(void *, uint64_t, size_t) { return false; }
+
+bool scal_cg_seed_compute(int, uint64_t *, std::string * err) {
+    set_err(err, "the scal completion group needs a unix host");
+    return false;
+}
+bool scal_cg_wait_compute(int, uint64_t, uint64_t, std::string * err) {
+    set_err(err, "the scal completion group needs a unix host");
+    return false;
+}
 
 #endif
 

@@ -34,6 +34,7 @@
 #include "gaudi-q8-kernel-name.h"
 #include "gaudi-qids.h"  // h597: gaudi2_qid_dcore for the MME sync-object address
 #include "gaudi-repack.h"
+#include "gaudi-scal-stream.h"  // h766: scal_cg_{seed,wait}_compute (GGML_GAUDI_MME_CG)
 #include "gaudi-scal-sync.h"  // h597: smsync::sob_addr (the seam's completion witness)
 #include "gaudi-timing.h"
 #include "ggml-backend.h"
@@ -2429,6 +2430,22 @@ static bool mme_seam_dtype_bf16() {
     return v != nullptr && strcmp(v, "bf16") == 0;
 }
 
+// h766 — GGML_GAUDI_MME_CG: where the claim's completion comes from. Unset,
+// empty, or exactly "0" = OFF (the descriptor-SOB poll, today's path, byte for
+// byte). NOT env_on(): it treats "0" as ON, so a real default needs the string
+// compare (the h756 staging_cg pattern). ON = the claim skips the SOB wait and
+// blocks on scal's compute completion group instead — the object the 48-B
+// launch's ALLOC_BARRIER_V2 already publishes into (cmpt_group_index 0) and
+// the one h627's carrier waits on. The group's counter references are resolved
+// lazily by gaudi-scal-stream.cpp; the OFF path never calls them.
+static bool mme_cg_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_MME_CG");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, ggml_tensor * dst,
                               uint32_t n, uint32_t k, uint32_t n_tok) {
     if (!env_on("GGML_GAUDI_MME_MUL_MAT")) {
@@ -2501,16 +2518,46 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     uint64_t           wall  = 0;
     std::string        err;
     const auto         dt    = dt_bf16 ? mme::desc_dtype::bf16 : mme::desc_dtype::fp16;
-    if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt)) {
+    // h766 — the completion object. OFF: the SOB poll inside the submit, the
+    // same call sequence as before. ON: take the group's current value BEFORE
+    // the dispatch (a credit that lands earlier would be inside the seed and
+    // never waited for), dispatch without the SOB poll, then wait for exactly
+    // one credit — one alloc+release barrier per launch.
+    const bool cg_on = mme_cg_on();
+    uint64_t   cg_seed = 0;
+    if (cg_on) {
+        std::string cg_err;
+        if (!scal_cg_seed_compute(fd, &cg_seed, &cg_err)) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: GGML_GAUDI_MME_CG: seed: %s\n",
+                           cg_err.empty() ? "(no reason)" : cg_err.c_str());
+            return false;
+        }
+        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: completion on scal compute_completion_queue0, seed %llu\n",
+                      (unsigned long long) cg_seed);
+    }
+    if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on)) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: submit: %s\n", err.empty() ? "(no reason)" : err.c_str());
         return false;
     }
+    if (cg_on) {
+        std::string cg_err;
+        const uint64_t kMmeCgTimeoutUs = 2000000;  // the SOB poll's 2 s budget
+        if (!scal_cg_wait_compute(fd, cg_seed + 1, kMmeCgTimeoutUs, &cg_err)) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: GGML_GAUDI_MME_CG: wait: %s\n",
+                           cg_err.empty() ? "(no reason)" : cg_err.c_str());
+            return false;
+        }
+        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: completion on scal compute_completion_queue0, "
+                      "credit %llu -> %llu\n",
+                      (unsigned long long) cg_seed, (unsigned long long) (cg_seed + 1));
+    }
 
     // h721: widen C on the DEVICE (fp16 plane -> f32 dst), no host round-trip.
-    // The MME submit blocked on its SOB (mme_submit_fp16_abt), so c_va is
-    // complete; the cast reads the anchor's own scratch and writes its own dst
-    // (h33: no side-read). This removes the d2h (1,722 us) + host widen (17,730
-    // us = 65 % of the node) + h2d (7,220 us) of h697's node.
+    // The MME submit completed — its SOB poll, or (h766) the scal completion
+    // group's credit — so c_va is complete; the cast reads the anchor's own
+    // scratch and writes its own dst (h33: no side-read). This removes the d2h
+    // (1,722 us) + host widen (17,730 us = 65 % of the node) + h2d (7,220 us) of
+    // h697's node.
     if (!desc_cast_f16_to_f32(l, c_va, gaudi_tensor_addr(dst, fd), n, n_tok)) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: device C widen failed\n");
         return false;
