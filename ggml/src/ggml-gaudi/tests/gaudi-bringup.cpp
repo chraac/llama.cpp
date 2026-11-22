@@ -18104,8 +18104,30 @@ int rung_mme_node_cost() {
         t_env.push_back(dus(t0, t1));
     }
 
+    // ---- term 6 (h721): the DEVICE f16->f32 widen (replaces terms 3+4+5) ---
+    // The replacement for C d2h + host widen + dst h2d: one device pass over the
+    // same 53.5 MB, fp16 C -> f32 dst. Its drain is the whole device epilogue.
+    std::vector<uint64_t> t_devcast;
+    bool devcast_correct = false;
+    for (uint32_t r = 0; r < runs; ++r) {
+        const auto t0 = ts();
+        const bool ok = gaudi_launch(*l, "ggml_cast_f16_to_f32",
+                                     launch_space{ (n + 127) / 128, n_tok, 0, 0, 0 },
+                                     in(raw_va(c16_va, { n, n_tok, 0, 0, 0 }, 2)),
+                                     out(raw_va(d32_va, { n, n_tok, 0, 0, 0 }, 4)));
+        const int  drc = l->synchronize();
+        const auto t1 = ts();
+        t_devcast.push_back(dus(t0, t1));
+        if (r == 0 && ok && drc == 0) {
+            std::vector<float> got32(c_elems), want(c_elems);
+            for (size_t i = 0; i < c_elems; ++i) want[i] = ggml_fp16_to_fp32(c16[i]);
+            devcast_correct = sess.copy_d2h(got32.data(), d32_va, c32_bytes) && (got32 == want);
+        }
+    }
+
     const uint64_t cast_us = med(t_cast), drain_us = med(t_drain), cd2h_us = med(t_cd2h),
-                   widen_us = med(t_widen), h2d_us = med(t_h2d), env_us = med(t_env);
+                   widen_us = med(t_widen), h2d_us = med(t_h2d), env_us = med(t_env),
+                   devcast_us = med(t_devcast);
     const uint64_t sum_us  = cast_us + drain_us + cd2h_us + widen_us + h2d_us;
     const uint64_t gemm_us = 331;  // h679 record, 512x17408x5120 (N axis)
     const uint64_t node_us = gemm_us + sum_us;
@@ -18121,10 +18143,17 @@ int rung_mme_node_cost() {
     printf("[NODE] widen  %6llu us  %zu elems f16->f32 (host)\n", (unsigned long long) widen_us, c_elems);
     printf("[NODE] h2d    %6llu us  %.2f GB/s  dst %zu B  %s\n", (unsigned long long) h2d_us,
            gbs(c32_bytes, h2d_us), c32_bytes, h2d_correct ? "(byte-exact)" : "(MISMATCH)");
+    printf("[NODE] devcast %6llu us  %zu elems f16->f32 (DEVICE: replaces C d2h+widen+h2d) %s\n",
+           (unsigned long long) devcast_us, c_elems, devcast_correct ? "(byte-exact)" : "(MISMATCH)");
     printf("[NODE] overhead sum %llu us | envelope %llu us (cast..h2d, no GEMM) | delta %lld us\n",
            (unsigned long long) sum_us, (unsigned long long) env_us, (long long) env_us - (long long) sum_us);
     printf("[NODE] GEMM %llu us (h679 record) | NODE = GEMM+overhead = %llu us | %.2f TFLOPS (GEMM %.1f)\n",
            (unsigned long long) gemm_us, (unsigned long long) node_us, node_tf, gemm_tf);
+    printf("[NODE] h721 node = GEMM %llu + cast %llu + drain %llu + devcast %llu = %llu us (host path %llu us)\n",
+           (unsigned long long) gemm_us, (unsigned long long) cast_us, (unsigned long long) drain_us,
+           (unsigned long long) devcast_us,
+           (unsigned long long) (gemm_us + cast_us + drain_us + devcast_us),
+           (unsigned long long) node_us);
     printf("[NODE] %.2f%% of 275.7 TFLOPS survives end-to-end (GEMM is %.2f%% of the node)\n",
            100.0 * node_tf / 275.7, 100.0 * (double) gemm_us / (double) node_us);
 
