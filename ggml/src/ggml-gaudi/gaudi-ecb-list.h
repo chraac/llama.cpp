@@ -310,6 +310,8 @@ constexpr uint32_t LAUNCH_PROGRAM_PRODUCTION_SIZE =
 constexpr uint32_t E1_UPDATE_WORDS = SCHED_PKT_UPDATE_RECIPE_HEADER_WORDS + 2 * 2;  // 6 -> 24 B
 constexpr uint32_t E1_NOP_BYTES    = 8;
 constexpr uint32_t FENCE_INC_IMMEDIATE_BYTES = 4;
+// h713 — one FENCE_WAIT packet (4 B): opcode 0, fence_id 7 bits, target 6 bits.
+constexpr uint32_t FENCE_WAIT_BYTES = 4;
 constexpr uint32_t LAUNCH_PROGRAM_E1_SIZE =
     E1_UPDATE_WORDS * 4 + E1_NOP_BYTES + ALLOC_BARRIER_V2_WORDS * 4 + SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4 +
     DISPATCH_BARRIER_WORDS * 4 + FENCE_INC_IMMEDIATE_BYTES + ALLOC_BARRIER_V2_WORDS * 4;  // 24+8+12+12+8+4+12
@@ -324,6 +326,13 @@ constexpr uint32_t E1_ALLOC_BYTES = ALLOC_BARRIER_V2_WORDS * 4;  // 12
 // Write one FENCE_INC_IMMEDIATE (4 B: opcode 4, fence count/index 0). Returns
 // the bytes written, 0 on error.
 uint32_t build_fence_inc_immediate(uint8_t * out, uint32_t out_capacity);
+
+// Write one FENCE_WAIT (4 B: opcode 0 | fence_id<<5 | target<<12), the packet
+// the vendor opens each loop iteration with (FenceWaitPkt(0,0) = 0x00000000).
+// FENCE_WAIT *subtracts* target, so a balanced INC/WAIT returns the counter to
+// its start each pass. Returns the bytes written, 0 on error (fence_id > 0x7F,
+// target > 0x3F, or no room).
+uint32_t build_fence_wait(uint8_t * out, uint32_t out_capacity, uint8_t fence_id, uint8_t target);
 
 // Write the E1 launch program (LAUNCH_PROGRAM_E1_SIZE, 80 B). Returns the byte
 // count or 0 on error. Requires the two-chunk, two-engine carrier (a 512-B

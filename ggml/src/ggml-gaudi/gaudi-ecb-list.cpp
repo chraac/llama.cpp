@@ -216,6 +216,23 @@ uint32_t build_fence_inc_immediate(uint8_t * out, uint32_t out_capacity) {
     return FENCE_INC_IMMEDIATE_BYTES;
 }
 
+// h713 — one FENCE_WAIT. sched_arc_cmd_fence_wait_t: opcode:5, fence_id:7,
+// target:6, reserved:14. Opcode 0 makes the word NOP-looking, so the field
+// packing is asserted in test-gaudi-ecb-list.cpp rather than by size.
+uint32_t build_fence_wait(uint8_t * out, uint32_t out_capacity, uint8_t fence_id, uint8_t target) {
+    if (out == nullptr || out_capacity < FENCE_WAIT_BYTES) {
+        return 0;
+    }
+    if (fence_id > 0x7Fu || target > 0x3Fu) {
+        return 0;  // 7-bit fence_id, 6-bit target
+    }
+    const uint32_t word = (SCHED_CMD_FENCE_WAIT & 0x1Fu) |
+                          ((uint32_t) fence_id << 5) |
+                          ((uint32_t) target << 12);
+    put_u32(out, 0, word);
+    return FENCE_WAIT_BYTES;
+}
+
 // h627 — the E1 form. Byte-for-byte the packet sequence of
 // h495_sob_probe.c append_launch_formA / arm B (run_logs/gaudi/device/
 // arm_B.log:30) and h402_c_fp16_probe.c append_launch: the 2-base UPDATE,

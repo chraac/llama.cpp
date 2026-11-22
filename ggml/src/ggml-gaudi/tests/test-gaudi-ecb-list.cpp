@@ -570,6 +570,31 @@ TEST(GaudiEcbList, RawDispatchContractDefaults) {
     EXPECT_EQ(0x0300FE04u, w0);                // static desc, CPU_INDEX_ALL
 }
 
+// h713 — FENCE_WAIT is opcode 0, so the word looks like a NOP. Assert the field
+// packing itself (opcode:5 | fence_id:7 | target:6) rather than the size. The
+// three vectors are the vendor FenceWaitPkt values; (0,0) is what the vendor
+// opens every loop iteration with.
+TEST(GaudiEcbList, FenceWaitPacking) {
+    union { uint8_t b[4]; uint32_t w; } u;
+    u.b[0] = u.b[1] = u.b[2] = u.b[3] = 0xAA;
+
+    EXPECT_EQ(ecb::FENCE_WAIT_BYTES, ecb::build_fence_wait(u.b, sizeof(u.b), 0, 0));
+    EXPECT_EQ(0x00000000u, u.w);   // FenceWaitPkt(0,0)
+
+    EXPECT_EQ(ecb::FENCE_WAIT_BYTES, ecb::build_fence_wait(u.b, sizeof(u.b), 1, 1));
+    EXPECT_EQ(0x00001020u, u.w);   // opcode 0 | 1<<5 | 1<<12
+
+    EXPECT_EQ(ecb::FENCE_WAIT_BYTES, ecb::build_fence_wait(u.b, sizeof(u.b), 0x7F, 0x3F));
+    EXPECT_EQ(0x0003FFE0u, u.w);   // the widest legal fields (7-bit id, 6-bit target)
+
+    // rejects an over-wide field rather than silently truncating
+    EXPECT_EQ(0u, ecb::build_fence_wait(u.b, sizeof(u.b), 0x80, 0));
+    EXPECT_EQ(0u, ecb::build_fence_wait(u.b, sizeof(u.b), 0, 0x40));
+    // capacity / null guards
+    EXPECT_EQ(0u, ecb::build_fence_wait(u.b, 3, 0, 0));
+    EXPECT_EQ(0u, ecb::build_fence_wait(nullptr, 4, 0, 0));
+}
+
 // ---------------------------------------------------------------------------
 // h340 — the opt-in 256-B two-chunk shell. These are NEW goldens; every 128-B
 // golden above is untouched, so their continued pass proves no default changed.
