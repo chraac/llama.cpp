@@ -20333,7 +20333,7 @@ int rung_mme_claim_parity() {
     uint32_t sob_before = 0, sob_now = 0;
     const bool do_sob = env_u32("GAUDI_H781_NOSOB", 0) == 0;
     if (do_sob) {
-        if (!ggml::gaudi::mme::detail::mme_sob_read(fd, sob32, &sob_before)) {
+        if (!ggml::gaudi::detail::mme_sob_read(fd, sob32, &sob_before)) {
             printf("[H781] SOB pre-launch read failed (continuing; sob_before=0)\n");
             sob_before = 0;
         }
@@ -20371,7 +20371,7 @@ int rung_mme_claim_parity() {
         }
     }
     if (do_sob) {
-        if (!ggml::gaudi::mme::detail::mme_sob_read(fd, sob32, &sob_now)) {
+        if (!ggml::gaudi::detail::mme_sob_read(fd, sob32, &sob_now)) {
             printf("[H781] SOB post-launch read failed (sob_now=0)\n");
             sob_now = 0;
         }
