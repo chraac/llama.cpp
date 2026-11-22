@@ -24,11 +24,16 @@ void main(tensor src, tensor dst, tensor mailbox, tensor dep_idx, tensor word)
 
         for (int c = start[1]; c < end[1]; ++c)
         {
+            // 128 halfs load as one half128 (ld_tnsr unpack); convert gives a
+            // float128 whose two 64-lane float64 halves store at k0 and k0+64
+            // (v_f32_st_tnsr takes one 64-lane vector, so store both).
             const int5 si = {k0, c, 0, 0, 0};
             const float128 v = convert_half128_to_float128(v_f16_ld_tnsr_b(si, src), SW_LINEAR);
 
-            const int5 st = {k0, c, 0, 0, 0};
-            v_f32_st_tnsr(st, dst, v);
+            const int5 lo = {k0, c, 0, 0, 0};
+            const int5 hi = {k0 + 64, c, 0, 0, 0};
+            v_f32_st_tnsr(lo, dst, v.v1);
+            v_f32_st_tnsr(hi, dst, v.v2);
         }
     }
 }
