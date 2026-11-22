@@ -471,7 +471,7 @@ struct ggml_backend_gaudi_buffer_type_impl {
         uint64_t                       base    = 0;
         void *                         scal_buff = nullptr;
         if (scal != nullptr) {
-            scal_buff = scal->alloc(size, &base);
+            scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, size, &base);
             if (scal_buff == nullptr || base == 0) {
                 GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: scal global_hbm alloc failed\n", __func__,
                                size / 1024.0 / 1024.0, type->device);

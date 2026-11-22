@@ -61,6 +61,7 @@ static bool env_on(const char * name) {
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-prof.h"
+#include "gaudi-scal-operands.h"  // h738: release_fd_arena frees seam-on chunks
 
 #include <algorithm>
 #include <atomic>
@@ -288,6 +289,16 @@ bool release_fd_arena(ggml::gaudi::gaudi_arena & ar, int fd) {
     }
 
     for (const repack_alloc & c : ar.arena.chunks) {
+        // h738: a seam-on chunk is a scal global_hbm buffer, freed through scal
+        // (its handle is 0); a seam-off chunk takes the old unmap/free.
+        if (c.scal_buff != nullptr) {
+            ggml::gaudi::hlthunk_session * sess = ggml::gaudi::gaudi_session_peek(fd);
+            ggml::gaudi::scal_operands *   scal = sess != nullptr ? sess->scal() : nullptr;
+            if (scal != nullptr) {
+                scal->free(c.scal_buff);
+            }
+            continue;
+        }
         if (c.va != 0) {
             hlthunk_memory_unmap(fd, c.va);
         }

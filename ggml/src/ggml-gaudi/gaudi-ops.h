@@ -50,6 +50,12 @@ struct repack_alloc {
     uint64_t va     = 0;
     uint64_t size   = 0;      // chunk size (arena chunks only)
     bool     arena  = false;  // sub-allocated; never unmapped individually
+    // h738: when an arena *chunk* came from scal's global_hbm pool, this is the
+    // opaque scal buffer handle (handle stays 0); the sub-allocations carved
+    // from it copy it into nothing — only the chunk carries it, and
+    // release_fd_arena frees it through scal. Null on the shipped (seam-off)
+    // path, which unmaps/frees by handle exactly as before.
+    void *   scal_buff = nullptr;
 };
 
 struct repack_entry {

@@ -24,6 +24,7 @@
 
 #include "gaudi-kernel-loader.h"
 
+#include "gaudi-scal-operands.h"  // h738: seam-on ELF/LUT allocations from hbm_shared
 #include "ggml-impl.h"
 
 #include <cstdio>
@@ -77,9 +78,18 @@ bool kernel_loader::upload(const std::string & name) {
 
     // one device allocation per kernel; the handle is intentionally leaked
     // with the process (the cache is process-lifetime, like the G1 recipe's
-    // program buffer)
-    const uint64_t handle = hlthunk_device_memory_alloc(session_.fd(), kernel.tpc_binary_size, 0, true, false);
-    const uint64_t va     = handle != 0 ? hlthunk_device_memory_map(session_.fd(), handle, 0) : 0;
+    // program buffer). h738: seam-on the ELF comes from scal's hbm_shared pool
+    // (likewise never freed); seam-off the two hlthunk calls are the old path
+    // verbatim.
+    ggml::gaudi::scal_operands * scal   = session_.scal();
+    uint64_t                     handle = 0;
+    uint64_t                     va     = 0;
+    if (scal != nullptr) {
+        (void) scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, kernel.tpc_binary_size, &va);
+    } else {
+        handle = hlthunk_device_memory_alloc(session_.fd(), kernel.tpc_binary_size, 0, true, false);
+        va     = handle != 0 ? hlthunk_device_memory_map(session_.fd(), handle, 0) : 0;
+    }
     if (va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: device alloc/map failed for %s (%u bytes)\n", name.c_str(), kernel.tpc_binary_size);
         return false;
@@ -176,8 +186,18 @@ std::uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir
         place(lut_func32_off, 0x1c000);
     }
 
-    const uint64_t handle = hlthunk_device_memory_alloc(session.fd(), arena.size(), 0, true, false);
-    const uint64_t va     = handle != 0 ? hlthunk_device_memory_map(session.fd(), handle, 0) : 0;
+    // h738: seam-on the LUT arena comes from scal's hbm_shared pool (never
+    // freed, like the hlthunk handle); seam-off the two hlthunk calls are the
+    // old path verbatim.
+    ggml::gaudi::scal_operands * scal   = session.scal();
+    uint64_t                     handle = 0;
+    uint64_t                     va     = 0;
+    if (scal != nullptr) {
+        (void) scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, arena.size(), &va);
+    } else {
+        handle = hlthunk_device_memory_alloc(session.fd(), arena.size(), 0, true, false);
+        va     = handle != 0 ? hlthunk_device_memory_map(session.fd(), handle, 0) : 0;
+    }
     if (va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: LUT alloc/map failed (%zu bytes)\n", arena.size());
         return 0;

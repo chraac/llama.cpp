@@ -530,6 +530,7 @@ void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad,
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-prof.h"
+#include "gaudi-scal-operands.h"  // h738: seam-on repack chunks from global_hbm
 
 #include <algorithm>
 #include <cstdlib>
@@ -711,24 +712,40 @@ repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes) {
     const uint64_t granule = device_alloc_granule(fd);
     repack_arena & arena   = ar.arena;
 
+    // h738: seam-on the chunk comes from scal's global_hbm pool on a fixed
+    // 1 MiB granule (the driver's page rounding is the hlthunk path's concern);
+    // seam-off both the granule and the two hlthunk calls are unchanged. The
+    // non-creating peek keeps the seam-off path free of any session side effect
+    // (a live shim implies a live session, so peek finds it when it matters).
+    hlthunk_session *            sess = gaudi_session_peek(fd);
+    ggml::gaudi::scal_operands * scal = sess != nullptr ? sess->scal() : nullptr;
+
     // a chunk is one driver allocation: a whole page when the device rounds,
     // otherwise just enough to amortize the ioctl
     const uint64_t chunk =
-        granule != 0 ? (bytes + granule - 1) / granule * granule
-                     : std::max<uint64_t>(bytes, 1u << 20);
+        scal != nullptr    ? std::max<uint64_t>(bytes, 1u << 20)
+        : granule != 0     ? (bytes + granule - 1) / granule * granule
+                           : std::max<uint64_t>(bytes, 1u << 20);
 
     if (arena.chunks.empty() || arena.used + bytes > arena.chunks.back().size) {
         repack_alloc c;
-        c.size   = chunk;
-        c.handle = hlthunk_device_memory_alloc(fd, chunk, 0, /*contiguous*/ true, false);
-        if (c.handle != 0) {
-            c.va = hlthunk_device_memory_map(fd, c.handle, 0);
-        }
-        if (c.va == 0) {
-            if (c.handle != 0) {
-                hlthunk_device_memory_free(fd, c.handle);
+        c.size = chunk;
+        if (scal != nullptr) {
+            c.scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, chunk, &c.va);
+            if (c.scal_buff == nullptr || c.va == 0) {
+                return repack_alloc{};
             }
-            return repack_alloc{};
+        } else {
+            c.handle = hlthunk_device_memory_alloc(fd, chunk, 0, /*contiguous*/ true, false);
+            if (c.handle != 0) {
+                c.va = hlthunk_device_memory_map(fd, c.handle, 0);
+            }
+            if (c.va == 0) {
+                if (c.handle != 0) {
+                    hlthunk_device_memory_free(fd, c.handle);
+                }
+                return repack_alloc{};
+            }
         }
         arena.chunks.push_back(c);
         arena.used = 0;

@@ -137,6 +137,15 @@ std::unique_ptr<scal_operands> scal_operands::open(int fd) {
         return nullptr;  // destructor scal_destroy's sh
     }
 
+    // h738: the second pool (region 5, 128 MB) for the ELF/LUT and batch-mailbox
+    // classes. Non-fatal: a card whose config omits it leaves it null, so only
+    // those sites fail (and the seam-ON smoke names them) while the operand
+    // class still comes up. get_pool may leave the out param untouched on
+    // failure, so clear it explicitly.
+    if (get_pool(sh, "hbm_shared", &ops->pool_shared_) != 0) {
+        ops->pool_shared_ = nullptr;
+    }
+
     // let the per-fd session (launch scratch) reach the pool by fd
     gaudi_session_for_fd(fd).set_scal_operands(ops.get());
     return ops;
@@ -146,15 +155,16 @@ std::unique_ptr<scal_operands> scal_operands_open(int fd) {
     return scal_operands::open(fd);
 }
 
-void * scal_operands::alloc(size_t size, uint64_t * va) {
+void * scal_operands::alloc(pool p, size_t size, uint64_t * va) {
     if (va != nullptr) {
         *va = 0;
     }
-    if (pool_ == nullptr || fn_alloc_ == nullptr || fn_buf_info_ == nullptr) {
+    void * h = p == pool::hbm_shared ? pool_shared_ : pool_;
+    if (h == nullptr || fn_alloc_ == nullptr || fn_buf_info_ == nullptr) {
         return nullptr;
     }
     void * buf = nullptr;
-    if (fn_alloc_(pool_, size, /*alignment*/ 256, &buf) != 0 || buf == nullptr) {
+    if (fn_alloc_(h, size, /*alignment*/ 256, &buf) != 0 || buf == nullptr) {
         return nullptr;
     }
     scal_buffer_info info = {};
@@ -207,7 +217,7 @@ std::unique_ptr<scal_operands> scal_operands_open(int) {
     return nullptr;
 }
 
-void * scal_operands::alloc(size_t, uint64_t *) {
+void * scal_operands::alloc(pool, size_t, uint64_t *) {
     return nullptr;
 }
 

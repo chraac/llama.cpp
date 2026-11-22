@@ -549,6 +549,10 @@ class hlthunk_launcher final : public launcher {
         if (session_ != nullptr) {
             session_->free_cb(order_reset_cb_);  // item 0: only allocated on a wrap
             session_->staging_free(stage_buf_);
+            // h738: seam-on scratch/mailbox entries come from a scal pool, freed
+            // via scal; seam-off entries (scal_buff null) take the old
+            // unmap/free. One lookup here serves every free below.
+            ggml::gaudi::scal_operands * scal = session_->scal();
             if (batch_ready_) {
                 session_->staging_free(batch_stage_);
                 if (args_ready_) {
@@ -558,18 +562,25 @@ class hlthunk_launcher final : public launcher {
                 if (zero_ready_) {
                     session_->staging_free(zero_buf_);
                 }
-                if (mail_va_ != 0) {
+                if (mail_scal_buff_ != nullptr) {
+                    if (scal != nullptr) {
+                        scal->free(mail_scal_buff_);
+                    }
+                } else if (mail_va_ != 0) {
                     hlthunk_memory_unmap(session_->fd(), mail_va_);
                     hlthunk_device_memory_free(session_->fd(), mail_handle_);
                 }
-                if (one_va_ != 0) {
+                if (one_scal_buff_ != nullptr) {
+                    if (scal != nullptr) {
+                        scal->free(one_scal_buff_);
+                    }
+                } else if (one_va_ != 0) {
                     hlthunk_memory_unmap(session_->fd(), one_va_);
                     hlthunk_device_memory_free(session_->fd(), one_handle_);
                 }
             }
             // h700: seam-on scratch entries are global_hbm buffers, freed via
             // scal; seam-off entries (scal_buff null) take the old unmap/free.
-            ggml::gaudi::scal_operands * scal = session_->scal();
             for (auto & [bytes, s] : scratch_) {
                 (void) bytes;
                 if (s.scal_buff != nullptr) {
@@ -1886,7 +1897,7 @@ class hlthunk_launcher final : public launcher {
         uint64_t                      va        = 0;
         void *                        scal_buff = nullptr;
         if (scal != nullptr) {
-            scal_buff = scal->alloc(bytes, &va);
+            scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, bytes, &va);
         } else {
             handle = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
             va     = handle != 0 ? hlthunk_device_memory_map(session_->fd(), handle, 0) : 0;
@@ -2048,9 +2059,11 @@ class hlthunk_launcher final : public launcher {
     uint64_t batch_prev_slots_ = 0;     // its mailbox slot base
     uint64_t mail_va_         = 0;      // mailbox ring (device DRAM)
     uint64_t mail_handle_     = 0;
+    void *   mail_scal_buff_  = nullptr;  // h738: hbm_shared handle when the seam is on
     uint64_t batch_mail_words_ = 0;     // its word count (ring x ops x slots, or flat x ops x slots)
     uint64_t one_va_          = 0;      // device word holding 1 (wait target)
     uint64_t one_handle_      = 0;
+    void *   one_scal_buff_   = nullptr;  // h738: hbm_shared handle when the seam is on
     const loaded_kernel * wait_kernel_ = nullptr;
     const loaded_kernel * wait_idx_kernel_ = nullptr;  // merged per-queue waiter
     const loaded_kernel * wait_nop_kernel_ = nullptr;  // h28 probe A: a wait chunk that does not wait
@@ -2793,8 +2806,15 @@ class hlthunk_launcher final : public launcher {
             (uint64_t) (img_arena_ ? 1u : batch_ring) * batch_max_ops * batch_max_slots;
         const uint64_t bytes = mail_words * sizeof(int32_t);
         batch_mail_words_    = mail_words;
-        mail_handle_ = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
-        mail_va_     = mail_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), mail_handle_, 0) : 0;
+        // h738: seam-on both mailbox words come from scal's hbm_shared pool;
+        // seam-off the two hlthunk calls are the old path verbatim.
+        ggml::gaudi::scal_operands * scal = session_->scal();
+        if (scal != nullptr) {
+            mail_scal_buff_ = scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, bytes, &mail_va_);
+        } else {
+            mail_handle_ = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
+            mail_va_     = mail_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), mail_handle_, 0) : 0;
+        }
         if (mail_va_ == 0) {
             GGML_LOG_ERROR("ggml-gaudi: batch: mailbox alloc failed (%llu B)\n",
                            (unsigned long long) bytes);
@@ -2805,8 +2825,13 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_ERROR("ggml-gaudi: batch: mailbox init copy failed\n");
             return false;
         }
-        one_handle_ = hlthunk_device_memory_alloc(session_->fd(), 64, 0, true, false);
-        one_va_     = one_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), one_handle_, 0) : 0;
+        // h738: seam-on the target word is an hbm_shared allocation too.
+        if (scal != nullptr) {
+            one_scal_buff_ = scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, 64, &one_va_);
+        } else {
+            one_handle_ = hlthunk_device_memory_alloc(session_->fd(), 64, 0, true, false);
+            one_va_     = one_handle_ != 0 ? hlthunk_device_memory_map(session_->fd(), one_handle_, 0) : 0;
+        }
         // the value producers publish AND the value waits require; set them
         // apart to prove the waits are really gating (GGML_GAUDI_BATCH_TARGET)
         int32_t one = 1;

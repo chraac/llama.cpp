@@ -56,10 +56,17 @@ class scal_operands {
     scal_operands(const scal_operands &)             = delete;
     scal_operands & operator=(const scal_operands &) = delete;
 
-    // Allocate `size` bytes, 256 B aligned, from scal's `global_hbm` pool. On
+    // h738: the two scal HBM pools the device-DRAM sites allocate from.
+    // `global_hbm` (region 0, the FullPool remainder) is the operand pool;
+    // `hbm_shared` (region 5, 128 MB) carries the ELF/LUT and batch-mailbox
+    // classes. Both are resolved at open(); a missing `hbm_shared` is
+    // non-fatal (only its sites fail, and the smoke names them).
+    enum class pool { global_hbm, hbm_shared };
+
+    // Allocate `size` bytes, 256 B aligned, from the named scal HBM pool. On
     // success writes the device VA to *va and returns an opaque buffer handle;
     // nullptr on failure. free() takes that handle back.
-    void * alloc(size_t size, uint64_t * va);
+    void * alloc(pool p, size_t size, uint64_t * va);
     void   free(void * buff);
 
     // free/total bytes of the `global_hbm` pool (for ggml_backend_dev
@@ -72,8 +79,9 @@ class scal_operands {
 
     int    fd_   = -1;
     void * lib_  = nullptr;  // dlopen("libscal.so") — never dlclose'd
-    void * scal_ = nullptr;  // scal_handle_t
-    void * pool_ = nullptr;  // scal_pool_handle_t (global_hbm)
+    void * scal_        = nullptr;  // scal_handle_t
+    void * pool_        = nullptr;  // scal_pool_handle_t (global_hbm)
+    void * pool_shared_ = nullptr;  // scal_pool_handle_t (hbm_shared)
 
     // the scal C symbols, resolved by open(). void* so the header does not need
     // scal.h (it is not installed in the image).
