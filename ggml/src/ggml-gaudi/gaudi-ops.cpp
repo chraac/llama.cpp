@@ -2969,6 +2969,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 const uint32_t sv = (uint32_t) st->ne[0];
                 const uint32_t hv = (uint32_t) v->ne[1];
                 const uint32_t nt = (uint32_t) v->ne[2];
+                const uint32_t es = 4;  // f32: the flat attn/state output views below
 
                 ggml::gaudi::gaudi_launch_desc d = {};
                 // h139: A/B seam -- empty/unset selects the shipped 2-row body;
