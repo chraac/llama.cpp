@@ -23907,8 +23907,13 @@ int rung_h696_mixed() {
 
     const char * cell_env = getenv("GAUDI_H696_CELL");
     const std::string cell = cell_env != nullptr && cell_env[0] != '\0' ? cell_env : std::string("mix");
+    // h706: `tpc820` is the seam's own one-chunk static offset (recipe_base+0x820,
+    // the value `dispatch_ecb_stream` uses) versus h696's hand-built 0x1200 — a
+    // single-variable discriminator (is the CB offset why the TPC half never
+    // credits?). `tpc820e` adds eng_offset=256 (one chunk) on top.
+    const bool h706_820    = cell == "tpc820" || cell == "tpc820e";
     const bool do_mme      = cell == "mme" || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
-    const bool do_tpc      = cell == "tpc" || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
+    const bool do_tpc      = cell == "tpc" || h706_820 || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
     const bool do_pdma_grp = cell == "pdma_grp";
     const bool do_pdma_sig = cell == "pdma_sig";
     if (!do_mme && !do_tpc) {
@@ -24248,13 +24253,19 @@ int rung_h696_mixed() {
             printf("[H696 FAIL] TPC dynamic list — no submit made\n");
             return finish(1);
         }
-        const ecb::static_desc tsd = { (uint32_t) tpc_cb.size(), RECIPE_IDX_PATCHING, TPC_CB_OFF - RECIPE_OFF, 0 };
+        const uint32_t tpc_cb_off = h706_820 ? 0x820u : (TPC_CB_OFF - RECIPE_OFF);
+        const ecb::static_desc tsd = { (uint32_t) tpc_cb.size(), RECIPE_IDX_PATCHING, tpc_cb_off, 0 };
         if (ecb::build_static_ecb_list_2chunk(image.data() + TPC_STAT_OFF,
                                               REGION_BYTES - TPC_STAT_OFF, &tsd, 1) == 0) {
             printf("[H696 FAIL] TPC static list — no submit made\n");
             return finish(1);
         }
-        memcpy(image.data() + TPC_CB_OFF, tpc_cb.data(), tpc_cb.size());
+        // the CB lands at recipe_base + tpc_cb_off (h696: 0x1200; h706 seam: 0x820)
+        memcpy(image.data() + RECIPE_OFF + tpc_cb_off, tpc_cb.data(), tpc_cb.size());
+        if (h706_820) {
+            printf("[H706] TPC CB at recipe_base+0x%x (off 0x%x, eng=%s)\n", tpc_cb_off, tpc_cb_off,
+                   cell == "tpc820e" ? "256" : "0");
+        }
     }
 
     // ---- 5. the compute0 ring + publish -------------------------------------
@@ -24357,7 +24368,7 @@ int rung_h696_mixed() {
     uint32_t tw_target;
     if (cell == "mme") {
         tw_target = 5;  // the proven E1 MME target
-    } else if (cell == "tpc") {
+    } else if (cell == "tpc" || h706_820) {
         tw_target = tpc_nc_ok ? tpc_nc : 25u;
     } else {
         // vendor formula: force_order + mme.nc + tpc.nc (the MME's proven 5 already
@@ -24419,7 +24430,9 @@ int rung_h696_mixed() {
         put_dispatch(SCHED_GROUP_MME_COMPUTE, STAT_OFF - DYN_OFF, 256u, reg_core + DYN_OFF);
     }
     if (emit_tpc) {
-        put_dispatch(SCHED_GROUP_TPC_COMPUTE, TPC_STAT_OFF - TPC_DYN_OFF, 0u, reg_core + TPC_DYN_OFF);
+        // h706: eng_offset=256 (one 256-B chunk) on the tpc820e arm, else 0 (h696)
+        put_dispatch(SCHED_GROUP_TPC_COMPUTE, TPC_STAT_OFF - TPC_DYN_OFF,
+                     cell == "tpc820e" ? 256u : 0u, reg_core + TPC_DYN_OFF);
     }
     // DISPATCH_BARRIER: names the compute groups
     {
