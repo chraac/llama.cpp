@@ -42,6 +42,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #if defined(__unix__) || defined(__APPLE__)
 #    include <dlfcn.h>
@@ -525,47 +526,66 @@ struct ecb_dispatch_cfg {
     uint32_t single_static_chunk = ecb::SSC_DERIVE;
 };
 
-bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
-    if (c.cb_dev_va == 0 || c.cb_size == 0 || c.cb_size > 0x1FFF) {
-        GGML_LOG_ERROR("ggml-gaudi: scal-stream: bad ECB (va 0x%llx size %u)\n", (unsigned long long) c.cb_dev_va,
-                       c.cb_size);
+// h772 — map the launcher's raw dispatch into the ccb-ring cfg. Shared by BOTH
+// transports (our ring and scal compute0) so the program bytes are the ONE
+// variable in this lane: the same qid->group check and the same field copy.
+bool raw_to_cfg(const gaudi_raw_dispatch & raw, ecb_dispatch_cfg * cfg) {
+    if (raw.present == 0 || cfg == nullptr) {
         return false;
     }
-    if (c.cb_dev_va < c.recipe_base_offset) {
-        GGML_LOG_ERROR("ggml-gaudi: scal-stream: cb va 0x%llx below recipe offset 0x%x\n",
-                       (unsigned long long) c.cb_dev_va, c.recipe_base_offset);
+    const uint32_t cpu   = gaudi2_queue_to_arc_cpu(raw.qid);
+    const uint32_t group = ecb::sched_group_for_arc_cpu(cpu);
+    if (cpu == GAUDI2_ARC_CPU_INVALID || group == ecb::SCHED_GROUP_NONE) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: raw qid %u is not a TPC/MME launch queue\n", raw.qid);
         return false;
     }
+    if (raw.engine_group != group) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: raw qid %u maps to group %u, contract says %u\n", raw.qid, group,
+                       raw.engine_group);
+        return false;
+    }
+    if (raw.recipe_base_index > 7 || raw.cb_bytes == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: raw form out of range (index %u, cb %u B)\n",
+                       raw.recipe_base_index, raw.cb_bytes);
+        return false;
+    }
+    ecb_dispatch_cfg out;
+    out.cb_dev_va                         = raw.cb_dev_va;
+    out.cb_size                           = raw.cb_bytes;
+    out.cpu                               = cpu;
+    out.group                             = group;
+    out.target_value                      = raw.target_value;
+    out.cmpt_group_index                  = raw.cmpt_group_index;
+    out.recipe_base_index                 = raw.recipe_base_index;
+    out.recipe_base_offset                = raw.recipe_base_offset;
+    out.static_cpu_index                  = raw.cpu_index;
+    out.static_chunks                     = raw.static_chunks;
+    out.static_ecb_list_eng_offset_chunks = raw.static_ecb_list_eng_offset_chunks;
+    out.single_static_chunk               = raw.single_static_chunk;
+    *cfg = out;
+    return true;
+}
 
-    std::string acquire_err;
-    scal_stream * ss = scal_stream::acquire(fd, &acquire_err);
-    if (ss == nullptr) {
-        GGML_LOG_ERROR("ggml-gaudi: scal-stream: stream acquire failed: %s\n",
-                       acquire_err.empty() ? "(no reason reported)" : acquire_err.c_str());
-        return false;
-    }
-    if (!ss->registered()) {
-        std::string reg_err;
-        if (!ss->register_ring(ring_stream_id(), &reg_err)) {
-            GGML_LOG_ERROR("ggml-gaudi: scal-stream: ring registration failed: %s\n",
-                           reg_err.empty() ? "(no reason reported)" : reg_err.c_str());
-            return false;
-        }
-    }
-
-    // the pair sits in the stream's ECB area: dynamic list first, the static
-    // list exactly one 256-byte chunk later (the offset field's unit)
-    const uint32_t dyn_core  = ss->ecb_area_core_addr();
+// h772 — build the ECB lists into [area, area+area_size) whose core address
+// starts at `area_core`, and the launch program into `program`. BOTH transports
+// submit these exact bytes; only the ring they land in differs. Returns the
+// program byte count (0 on failure). This is the old dispatch_ecb_stream build
+// body moved verbatim (return false == return 0), so the our-ring path is
+// byte-identical.
+uint32_t build_launch(const ecb_dispatch_cfg & c, uint8_t * area, uint32_t area_size, uint32_t area_core,
+                      uint8_t * program, uint32_t program_capacity) {
+    // the pair sits in the ECB area: dynamic list first, the static list
+    // exactly one 256-byte chunk later (the offset field's unit)
+    const uint32_t dyn_core  = area_core;
     const uint32_t stat_core = dyn_core + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
-    uint8_t *      area      = ss->ecb_area();
     const bool     two_chunk = c.static_chunks >= 2;
     // h616 arm D — the production launch-program SHAPE (the PROGRAM ONLY; the
-    // ECB lists stay where the seam put them, in ss->ecb_area()). Absent/empty
-    // = today's bytes exactly. "production" = 4 recipe bases over 2 groups, an
-    // alloc barrier of target 36 over 4 group types, a 4-group dispatch
-    // barrier, and two dispatches MME-then-TPC (the second pair is inert: the
-    // static list carries ZERO descriptors, so it names no kernel and the TPC
-    // CP has nothing to execute). "production-fence" additionally appends
+    // ECB lists stay where the caller put them, in [area, area+area_size)).
+    // Absent/empty = today's bytes exactly. "production" = 4 recipe bases over 2
+    // groups, an alloc barrier of target 36 over 4 group types, a 4-group
+    // dispatch barrier, and two dispatches MME-then-TPC (the second pair is
+    // inert: the static list carries ZERO descriptors, so it names no kernel and
+    // the TPC CP has nothing to execute). "production-fence" additionally appends
     // Item 2's FENCE_INC_IMMEDIATE + trailing release-only barrier.
     const char * shape_env        = std::getenv("GGML_GAUDI_MME_SHAPE");
     const bool   shape_production = shape_env != nullptr &&
@@ -582,27 +602,27 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
         // chunk 1 tagged cpu_index 1 at +0x400 (CB +0xC20). The dynamic list
         // is the 256-B shell; the dispatch carries single_static_chunk = 1 and
         // static_ecb_list_eng_offset = 1 (256-B units), the vendor pair.
-        if (ss->ecb_area_size() < 3 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE) {
+        if (area_size < 3 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE) {
             GGML_LOG_ERROR("ggml-gaudi: scal-stream: ECB area too small for the two-chunk carrier (%u B)\n",
-                           ss->ecb_area_size());
+                           area_size);
             return false;
         }
-        if (ecb::build_dynamic_ecb_list_2chunk(area, ss->ecb_area_size()) == 0) {
+        if (ecb::build_dynamic_ecb_list_2chunk(area, area_size) == 0) {
             return false;
         }
         if (ecb::build_static_pair_2chunk(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                          ss->ecb_area_size() - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, c.cb_size,
+                                          area_size - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, c.cb_size,
                                           c.recipe_base_index, c.recipe_base_offset) == 0) {
             return false;
         }
     } else {
-        if (ecb::build_dynamic_ecb_list(area, ss->ecb_area_size()) == 0) {
+        if (ecb::build_dynamic_ecb_list(area, area_size) == 0) {
             return false;
         }
         const ecb::static_desc desc = { c.cb_size, c.recipe_base_index, c.recipe_base_offset,
                                         c.static_cpu_index != 0xFFFFFFFFu ? c.static_cpu_index : c.cpu };
         if (ecb::build_static_ecb_list(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                       ss->ecb_area_size() - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, &desc, 1) == 0) {
+                                       area_size - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, &desc, 1) == 0) {
             return false;
         }
     }
@@ -614,13 +634,13 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
     uint32_t dyn2_core  = 0;
     uint32_t stat2_core = 0;
     if (shape_production) {
-        if (ss->ecb_area_size() < 6 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE) {
+        if (area_size < 6 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE) {
             GGML_LOG_ERROR("ggml-gaudi: scal-stream: ECB area too small for the production shape (%u B)\n",
-                           ss->ecb_area_size());
+                           area_size);
             return false;
         }
         uint8_t *      area2       = area + 4 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
-        const uint32_t area2_bytes = ss->ecb_area_size() - 4 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+        const uint32_t area2_bytes = area_size - 4 * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
         if (ecb::build_dynamic_ecb_list(area2, area2_bytes) == 0 ||
             ecb::build_static_ecb_list(area2 + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
                                        area2_bytes - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, nullptr, 0) == 0) {
@@ -712,8 +732,7 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
     // (release-only barrier) = 100 B. The smaller default forms (28 / 76 B)
     // emit exactly their own byte count from this buffer, unchanged. The h627
     // E1 form is 80 B.
-    uint8_t        program[ecb::LAUNCH_PROGRAM_PRODUCTION_SIZE + 16] = {};
-    uint32_t       n = ecb::build_compute_launch(program, sizeof(program), launch);
+    uint32_t       n = ecb::build_compute_launch(program, program_capacity, launch);
     if (n == 0) {
         return false;
     }
@@ -731,12 +750,49 @@ bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
         rel.allocate_so_set       = 0;
         rel.num_engine_group_type = 1;
         rel.engine_group_type[0]  = SCHED_GROUP_MME_COMPUTE;
-        const uint32_t nr = ecb::build_alloc_barrier_v2(program + n, sizeof(program) - n, rel);
+        const uint32_t nr = ecb::build_alloc_barrier_v2(program + n, program_capacity - n, rel);
         if (nr == 0) {
             return false;
         }
         n += nr;
         GGML_LOG_INFO("ggml-gaudi: scal-stream: arm D fence+release appended, program %u B\n", n);
+    }
+    return n;
+}
+
+bool dispatch_ecb_stream(int fd, const ecb_dispatch_cfg & c) {
+    if (c.cb_dev_va == 0 || c.cb_size == 0 || c.cb_size > 0x1FFF) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: bad ECB (va 0x%llx size %u)\n", (unsigned long long) c.cb_dev_va,
+                       c.cb_size);
+        return false;
+    }
+    if (c.cb_dev_va < c.recipe_base_offset) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: cb va 0x%llx below recipe offset 0x%x\n",
+                       (unsigned long long) c.cb_dev_va, c.recipe_base_offset);
+        return false;
+    }
+
+    std::string acquire_err;
+    scal_stream * ss = scal_stream::acquire(fd, &acquire_err);
+    if (ss == nullptr) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: stream acquire failed: %s\n",
+                       acquire_err.empty() ? "(no reason reported)" : acquire_err.c_str());
+        return false;
+    }
+    if (!ss->registered()) {
+        std::string reg_err;
+        if (!ss->register_ring(ring_stream_id(), &reg_err)) {
+            GGML_LOG_ERROR("ggml-gaudi: scal-stream: ring registration failed: %s\n",
+                           reg_err.empty() ? "(no reason reported)" : reg_err.c_str());
+            return false;
+        }
+    }
+
+    uint8_t  program[ecb::LAUNCH_PROGRAM_PRODUCTION_SIZE + 16] = {};
+    uint32_t n = build_launch(c, ss->ecb_area(), ss->ecb_area_size(), ss->ecb_area_core_addr(), program,
+                              sizeof(program));
+    if (n == 0) {
+        return false;
     }
     std::string submit_err;
     if (!ss->submit_packet(program, n, &submit_err)) {
@@ -789,39 +845,13 @@ bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw) {
                       raw.qid, (unsigned long long) raw.cb_dev_va, raw.cb_bytes);
         return gaudi_sched_arc_dispatch_ecb(fd, raw.cb_dev_va, raw.cb_bytes, raw.qid);
     }
-    const uint32_t cpu   = gaudi2_queue_to_arc_cpu(raw.qid);
-    const uint32_t group = ecb::sched_group_for_arc_cpu(cpu);
-    if (cpu == GAUDI2_ARC_CPU_INVALID || group == ecb::SCHED_GROUP_NONE) {
-        GGML_LOG_ERROR("ggml-gaudi: scal-stream: raw qid %u is not a TPC/MME launch queue\n", raw.qid);
-        return false;
-    }
-    if (raw.engine_group != group) {
-        GGML_LOG_ERROR("ggml-gaudi: scal-stream: raw qid %u maps to group %u, contract says %u\n", raw.qid, group,
-                       raw.engine_group);
-        return false;
-    }
-    if (raw.recipe_base_index > 7 || raw.cb_bytes == 0) {
-        GGML_LOG_ERROR("ggml-gaudi: scal-stream: raw form out of range (index %u, cb %u B)\n",
-                       raw.recipe_base_index, raw.cb_bytes);
-        return false;
-    }
-
     ecb_dispatch_cfg cfg;
-    cfg.cb_dev_va          = raw.cb_dev_va;
-    cfg.cb_size            = raw.cb_bytes;
-    cfg.cpu                = cpu;
-    cfg.group              = group;
-    cfg.target_value       = raw.target_value;
-    cfg.cmpt_group_index   = raw.cmpt_group_index;
-    cfg.recipe_base_index  = raw.recipe_base_index;
-    cfg.recipe_base_offset = raw.recipe_base_offset;
-    cfg.static_cpu_index   = raw.cpu_index;
-    cfg.static_chunks                    = raw.static_chunks;
-    cfg.static_ecb_list_eng_offset_chunks = raw.static_ecb_list_eng_offset_chunks;
-    cfg.single_static_chunk              = raw.single_static_chunk;
+    if (!raw_to_cfg(raw, &cfg)) {
+        return false;
+    }
     GGML_LOG_INFO("ggml-gaudi: scal-stream: raw dispatch qid %u cpu %u group %u cb 0x%llx/%u B "
                   "target %u static_cpu %u recipe[%u]+0x%x chunks %u eng_offset %u ssc %d\n",
-                  raw.qid, cpu, group, (unsigned long long) raw.cb_dev_va, raw.cb_bytes, raw.target_value,
+                  raw.qid, cfg.cpu, cfg.group, (unsigned long long) raw.cb_dev_va, raw.cb_bytes, raw.target_value,
                   raw.cpu_index, raw.recipe_base_index, raw.recipe_base_offset, raw.static_chunks,
                   raw.static_ecb_list_eng_offset_chunks,
                   raw.single_static_chunk == ecb::SSC_DERIVE ? -1 : (int) raw.single_static_chunk);
@@ -1190,6 +1220,252 @@ bool scal_copy::d2h(void * dest, uint64_t src_va, size_t size) {
 }
 
 // ===========================================================================
+// h772 — GGML_GAUDI_MME_STREAM_SUBMIT: carry the MME claim's launch program on
+// scal's OWN compute0 stream (the h627 carrier route, §11.122), submitted with
+// scal_stream_submit and awaited by the caller on compute_completion_queue0
+// (gaudi-ops's existing scal_cg_seed/wait, unchanged). Sibling of scal_copy:
+// the same host_shared 64 KiB CCB, the same command_alignment straddle padding,
+// the same submission_alignment submit. The ONE difference from
+// gaudi_dispatch_ecb_raw is WHICH ring the IDENTICAL program lands in — the
+// bytes come from build_launch(), so the transport is the single variable.
+//
+// OFF when GGML_GAUDI_MME_STREAM_SUBMIT is unset / empty / exactly "0": the
+// class is never acquired and no scal symbol is touched, so the shipped
+// gaudi_dispatch_ecb_raw path is byte-for-byte unchanged (a string compare, not
+// env_on whose "0" arm is ON). Use together with GGML_GAUDI_MME_CG=1: compute0
+// submits the launch, the ALLOC_BARRIER still publishes into
+// compute_completion_queue0 (cmpt_group_index 0), and gaudi-ops seeds+waits it.
+//
+// The name matters: GGML_GAUDI_MME_STREAM is ALREADY the ccb-ring stream-id
+// selector (ring_stream_id, h626 arm S), so this transport takes its own knob —
+// reusing that name with value "1" would move the TPC cast's ring to stream 1.
+// ===========================================================================
+static bool mme_stream_submit_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_MME_STREAM_SUBMIT");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+class scal_mme_stream {
+  public:
+    static bool enabled() { return mme_stream_submit_on(); }
+    static scal_mme_stream * acquire(int fd, std::string * err);
+    ~scal_mme_stream();
+    scal_mme_stream(const scal_mme_stream &)             = delete;
+    scal_mme_stream & operator=(const scal_mme_stream &) = delete;
+
+    // raw dispatch -> cfg -> program, on compute0. Same validation and bytes as
+    // gaudi_dispatch_ecb_raw.
+    bool submit_raw(const gaudi_raw_dispatch & raw);
+    bool submit_cfg(const ecb_dispatch_cfg & c);
+    // one credit on compute_completion_queue0 via the existing resolver.
+    bool wait(int fd, uint64_t target, uint64_t timeout_us, std::string * err) const {
+        return scal_cg_wait_compute(fd, target, timeout_us, err);
+    }
+
+  private:
+    explicit scal_mme_stream(int fd) : fd_(fd) {}
+    struct impl;
+    std::unique_ptr<impl> p_;
+    int fd_;
+};
+
+struct scal_mme_stream::impl {
+    int    fd = -1;
+    void * sh = nullptr;  // scal_handle_t (borrowed from the operands shim)
+    void * hp = nullptr;  // host_shared scal_pool_handle_t
+    void * st = nullptr;  // scal compute0
+    scal_stream_info_c si{};
+    void *             ccb = nullptr;  scal_buffer_info_c ccb_bi{};
+    void *             lists = nullptr; scal_buffer_info_c lists_bi{};
+    uint64_t off = 0;  // cumulative published bytes (sub_align == 1 for a 64 KiB CCB)
+
+    int (*alloc_buf)(void *, uint64_t, void **)      = nullptr;
+    int (*buf_info)(void *, void *)                  = nullptr;
+    int (*get_stream)(void *, const char *, void **) = nullptr;
+    int (*setprio)(void *, unsigned)                 = nullptr;
+    int (*setbuf)(void *, void *)                    = nullptr;
+    int (*stream_info)(void *, void *)               = nullptr;
+    int (*submit)(void *, unsigned, unsigned)        = nullptr;
+
+    std::mutex mu;
+};
+
+namespace {
+// One lazily built scal_mme_stream per fd, re-built only when the scal handle
+// changes (a fresh scal_init). The buffers live in scal's host_shared pool and
+// are reclaimed by scal_destroy / process exit; this cache never frees them (a
+// free_buf after scal_destroy would be UB), so a re-init leaks one 128 KiB entry
+// per scal context — acceptable, one scal_init per process.
+struct mme_cache_entry {
+    void *                            sh = nullptr;
+    std::unique_ptr<scal_mme_stream>  ms;
+};
+std::mutex &                      mme_cache_mu() { static std::mutex m; return m; }
+std::map<int, mme_cache_entry> &  mme_cache()    { static std::map<int, mme_cache_entry> m; return m; }
+}  // namespace
+
+scal_mme_stream::~scal_mme_stream() = default;
+
+scal_mme_stream * scal_mme_stream::acquire(int fd, std::string * err) {
+    if (!enabled()) {
+        set_err(err, "seam off (GGML_GAUDI_MME_STREAM_SUBMIT unset/empty/0)");
+        return nullptr;
+    }
+    if (fd < 0) {
+        set_err(err, "no device fd");
+        return nullptr;
+    }
+    hlthunk_session * sess = gaudi_session_peek(fd);
+    scal_operands *   ops  = sess != nullptr ? sess->scal() : nullptr;
+    void *            sh   = ops != nullptr ? ops->scal_handle() : nullptr;
+    if (sh == nullptr) {
+        set_err(err, "scal_init has not run (set GGML_GAUDI_SCAL_OPERANDS=1)");
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mme_cache_mu());
+        auto                        it = mme_cache().find(fd);
+        if (it != mme_cache().end() && it->second.sh == sh && it->second.ms != nullptr) {
+            return it->second.ms.get();
+        }
+    }
+    std::unique_ptr<scal_mme_stream> ms(new scal_mme_stream(fd));
+    ms->p_.reset(new impl());
+    impl &              m   = *ms->p_;
+    m.fd = fd;
+    m.sh = sh;
+    void * lib = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
+    if (lib == nullptr) {
+        set_err(err, "libscal.so not loadable");
+        return nullptr;
+    }
+    auto sym = [&](const char * n) -> void * { return dlsym(lib, n); };
+    m.alloc_buf   = (decltype(m.alloc_buf)) sym("scal_allocate_buffer");
+    m.buf_info    = (decltype(m.buf_info)) sym("scal_buffer_get_info");
+    m.get_stream  = (decltype(m.get_stream)) sym("scal_get_stream_handle_by_name");
+    m.setprio     = (decltype(m.setprio)) sym("scal_stream_set_priority");
+    m.setbuf      = (decltype(m.setbuf)) sym("scal_stream_set_commands_buffer");
+    m.stream_info = (decltype(m.stream_info)) sym("scal_stream_get_info");
+    m.submit      = (decltype(m.submit)) sym("scal_stream_submit");
+    auto get_pool = (int (*)(void *, const char *, void **)) sym("scal_get_pool_handle_by_name");
+    auto fail = [&](const char * what) -> scal_mme_stream * {
+        set_err(err, what);
+        GGML_LOG_WARN("ggml-gaudi: scal-mme-stream: %s\n", what);
+        return nullptr;
+    };
+    if (m.alloc_buf == nullptr || m.buf_info == nullptr || m.get_stream == nullptr ||
+        m.setprio == nullptr || m.setbuf == nullptr || m.stream_info == nullptr ||
+        m.submit == nullptr || get_pool == nullptr) {
+        return fail("libscal.so lacks the compute0 stream symbols");
+    }
+    if (get_pool(sh, "host_shared", &m.hp) != 0 || m.hp == nullptr) {
+        return fail("host_shared pool unavailable");
+    }
+    if (m.get_stream(sh, "compute0", &m.st) != 0 || m.st == nullptr) {
+        return fail("compute0 stream not found");
+    }
+    if (m.setprio(m.st, 1 /* SCAL_HIGH_PRIORITY */) != 0) {
+        return fail("compute0 set_priority failed");
+    }
+    if (m.alloc_buf(m.hp, kScalCcbBytes, &m.ccb) != 0 || m.ccb == nullptr ||
+        m.buf_info(m.ccb, &m.ccb_bi) != 0 || m.ccb_bi.host_address == nullptr) {
+        return fail("compute0 CCB allocation failed");
+    }
+    memset(m.ccb_bi.host_address, 0, kScalCcbBytes);
+    if (m.alloc_buf(m.hp, kScalCcbBytes, &m.lists) != 0 || m.lists == nullptr ||
+        m.buf_info(m.lists, &m.lists_bi) != 0 || m.lists_bi.host_address == nullptr) {
+        return fail("compute0 ECB-list allocation failed");
+    }
+    memset(m.lists_bi.host_address, 0, kScalCcbBytes);
+    if (m.setbuf(m.st, m.ccb) != 0 || m.stream_info(m.st, &m.si) != 0) {
+        return fail("compute0 set_commands_buffer/get_info failed");
+    }
+    m.off = 0;
+    GGML_LOG_INFO("ggml-gaudi: scal-mme-stream: compute0 ready (sub_align %u cmd_align %u, ccb core 0x%08x, "
+                  "lists core 0x%08x)\n",
+                  m.si.submission_alignment, m.si.command_alignment, m.ccb_bi.core_address,
+                  m.lists_bi.core_address);
+    std::lock_guard<std::mutex> lk(mme_cache_mu());
+    mme_cache()[fd] = mme_cache_entry{ sh, std::move(ms) };
+    return mme_cache()[fd].ms.get();
+}
+
+bool scal_mme_stream::submit_cfg(const ecb_dispatch_cfg & c) {
+    if (c.cb_dev_va == 0 || c.cb_size == 0 || c.cb_size > 0x1FFF || c.cb_dev_va < c.recipe_base_offset) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-mme-stream: bad ECB (va 0x%llx size %u off 0x%x)\n",
+                       (unsigned long long) c.cb_dev_va, c.cb_size, c.recipe_base_offset);
+        return false;
+    }
+    if (!p_) {
+        return false;
+    }
+    impl &                      m = *p_;
+    std::lock_guard<std::mutex> lk(m.mu);
+    if (m.st == nullptr || m.ccb_bi.host_address == nullptr || m.lists_bi.host_address == nullptr) {
+        return false;
+    }
+
+    uint8_t        program[ecb::LAUNCH_PROGRAM_PRODUCTION_SIZE + 16] = {};
+    const uint32_t n = build_launch(c, (uint8_t *) m.lists_bi.host_address, kScalCcbBytes,
+                                    m.lists_bi.core_address, program, sizeof(program));
+    if (n == 0) {
+        return false;
+    }
+
+    uint8_t *      P         = (uint8_t *) m.ccb_bi.host_address;
+    const uint32_t align     = m.si.command_alignment ? m.si.command_alignment : 256u;
+    const uint32_t sub_align = m.si.submission_alignment ? m.si.submission_alignment : 1u;
+    const uint32_t start     = (uint32_t) (m.off % kScalCcbBytes);
+    uint32_t       w         = start;
+    // a command may not cross an FW buffer (command_alignment): pad a sched NOP
+    // to the next window when the program would straddle one (h627.12's rule).
+    if ((w % align) + n > align) {
+        const uint32_t rem = align - (w % align);
+        memset(P + w, 0, rem);
+        if (rem >= 4) {
+            const uint32_t nop = sched_nop_word((rem - 4) / 4);
+            memcpy(P + w, &nop, 4);
+        }
+        w += rem;
+    }
+    w %= kScalCcbBytes;
+    if (w + n > kScalCcbBytes) {  // only if a program could exceed one window
+        const uint32_t rem = kScalCcbBytes - w;
+        memset(P + w, 0, rem);
+        if (rem >= 4) {
+            const uint32_t nop = sched_nop_word((rem - 4) / 4);
+            memcpy(P + w, &nop, 4);
+        }
+        w = 0;
+    }
+    memcpy(P + w, program, n);
+    w += n;
+    w %= kScalCcbBytes;
+    m.off += (w >= start) ? (w - start) : (kScalCcbBytes - start + w);
+
+    const int rc = m.submit(m.st, (unsigned) m.off, sub_align);
+    if (rc != 0) {
+        GGML_LOG_WARN("ggml-gaudi: scal-mme-stream: compute0 submit rc=%d (%u B at pi %llu)\n", rc, n,
+                      (unsigned long long) m.off);
+        return false;
+    }
+    GGML_LOG_INFO("ggml-gaudi: scal-mme-stream: launch %u B on compute0 submit rc=0 pi %llu\n", n,
+                  (unsigned long long) m.off);
+    return true;
+}
+
+bool scal_mme_stream::submit_raw(const gaudi_raw_dispatch & raw) {
+    ecb_dispatch_cfg cfg;
+    if (!raw_to_cfg(raw, &cfg)) {
+        return false;
+    }
+    return submit_cfg(cfg);
+}
+
+// ===========================================================================
 // h766 — GGML_GAUDI_MME_CG: the MME claim's completion on scal's own group.
 //
 // The claim's 48-B launch publishes into a scal completion group through its
@@ -1308,6 +1584,35 @@ bool scal_cg_wait_compute(int fd, uint64_t target, uint64_t timeout_us, std::str
     return true;
 }
 
+// h772 — the transport switch. Reads the env only; false keeps today's path.
+bool gaudi_mme_stream_enabled() {
+    return scal_mme_stream::enabled();
+}
+
+bool gaudi_dispatch_ecb_raw_stream(int fd, const gaudi_raw_dispatch & raw) {
+    if (raw.present == 0) {
+        return false;
+    }
+    ecb_dispatch_cfg cfg;
+    if (!raw_to_cfg(raw, &cfg)) {
+        return false;
+    }
+    GGML_LOG_INFO("ggml-gaudi: scal-stream: raw dispatch via scal compute0 qid %u cpu %u group %u cb "
+                  "0x%llx/%u B target %u static_cpu %u recipe[%u]+0x%x chunks %u eng_offset %u ssc %d\n",
+                  raw.qid, cfg.cpu, cfg.group, (unsigned long long) raw.cb_dev_va, raw.cb_bytes, raw.target_value,
+                  raw.cpu_index, raw.recipe_base_index, raw.recipe_base_offset, raw.static_chunks,
+                  raw.static_ecb_list_eng_offset_chunks,
+                  raw.single_static_chunk == ecb::SSC_DERIVE ? -1 : (int) raw.single_static_chunk);
+    std::string       err;
+    scal_mme_stream * ms = scal_mme_stream::acquire(fd, &err);
+    if (ms == nullptr) {
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: compute0 stream unavailable: %s\n",
+                       err.empty() ? "(no reason reported)" : err.c_str());
+        return false;
+    }
+    return ms->submit_cfg(cfg);
+}
+
 #else  // non-unix: the seam cannot exist, but the type must too
 
 struct scal_copy::impl {};
@@ -1326,6 +1631,14 @@ bool scal_cg_seed_compute(int, uint64_t *, std::string * err) {
 }
 bool scal_cg_wait_compute(int, uint64_t, uint64_t, std::string * err) {
     set_err(err, "the scal completion group needs a unix host");
+    return false;
+}
+
+bool gaudi_mme_stream_enabled() {
+    const char * v = std::getenv("GGML_GAUDI_MME_STREAM_SUBMIT");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+bool gaudi_dispatch_ecb_raw_stream(int, const gaudi_raw_dispatch &) {
     return false;
 }
 

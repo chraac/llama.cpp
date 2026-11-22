@@ -52,6 +52,7 @@
 // engine constants; none of them depend on this header
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-launch.h"
+#include "gaudi-scal-stream.h"  // h772: gaudi_mme_stream_enabled / gaudi_dispatch_ecb_raw_stream
 #include "vendor/scal/gaudi2_stream_pkts.h"
 
 namespace ggml {
@@ -322,8 +323,17 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
     raw.single_static_chunk               = plan.single_static_chunk;
 
     const auto t0 = std::chrono::steady_clock::now();
-    if (!gaudi_dispatch_ecb_raw(fd, raw)) {
-        return fail("raw dispatch failed");
+    // h772 — the transport. GGML_GAUDI_MME_STREAM_SUBMIT unset/empty/"0" (the
+    // shipped default): gaudi_dispatch_ecb_raw exactly as before, byte for
+    // byte, touching no compute0 symbol. Set: the SAME program on scal's own
+    // compute0 stream (gaudi_dispatch_ecb_raw_stream, the h627 carrier route);
+    // the completion is still gaudi-ops's seed/wait on compute_completion_queue0
+    // (GGML_GAUDI_MME_CG), because the ALLOC_BARRIER's comp_group_index is
+    // unchanged.
+    const bool mme_stream  = gaudi_mme_stream_enabled();
+    const bool dispatched  = mme_stream ? gaudi_dispatch_ecb_raw_stream(fd, raw) : gaudi_dispatch_ecb_raw(fd, raw);
+    if (!dispatched) {
+        return fail(mme_stream ? "compute0 dispatch failed" : "raw dispatch failed");
     }
 
     if (skip_sob_wait) {

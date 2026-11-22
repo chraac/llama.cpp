@@ -251,4 +251,27 @@ bool gaudi_dispatch_ecb(int fd, uint64_t cb_dev_va, uint32_t cb_size, uint32_t q
 bool scal_cg_seed_compute(int fd, uint64_t * seed, std::string * err);
 bool scal_cg_wait_compute(int fd, uint64_t target, uint64_t timeout_us, std::string * err);
 
+// ---------------------------------------------------------------------------
+// h772 — GGML_GAUDI_MME_STREAM_SUBMIT: the MME claim's launch transport.
+//
+// The SAME launch program gaudi_dispatch_ecb_raw builds, carried on scal's own
+// compute0 stream through scal_stream_submit (the h627 carrier route, §11.122)
+// instead of our registered ccb ring — the one path that credits this group from
+// a scal ring. The completion is unchanged: the program's ALLOC_BARRIER still
+// publishes into compute_completion_queue0 (comp_group_index 0), which
+// gaudi-ops seeds and waits (scal_cg_seed_compute/scal_cg_wait_compute above).
+//
+// gaudi_mme_stream_enabled() reads only the env: false unless
+// GGML_GAUDI_MME_STREAM_SUBMIT is set non-empty and != "0" (a string compare,
+// NOT env_on whose "0" is ON). When false, the descriptor's submit keeps calling
+// gaudi_dispatch_ecb_raw and touches no compute0 symbol, byte for byte.
+//
+// NB the knob is NOT GGML_GAUDI_MME_STREAM: that name is already the ccb-ring
+// stream-id selector (ring_stream_id, h626 arm S), so setting it to "1" would
+// move the TPC cast's ring to stream 1. This transport therefore has its own.
+// ---------------------------------------------------------------------------
+struct gaudi_raw_dispatch;  // gaudi-launch.h
+bool gaudi_mme_stream_enabled();
+bool gaudi_dispatch_ecb_raw_stream(int fd, const gaudi_raw_dispatch & raw);
+
 }  // namespace ggml::gaudi
