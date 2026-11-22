@@ -62,10 +62,29 @@
 // bar (do NOT move it): 0 both-finite and 0 one-finite diffs on BOTH axes; the
 // residual must be NaN-payload-only.
 //
-// Invocation (card, slot 1, model-free):
-//   GGML_GAUDI_MME_MUL_MAT=1 GGML_GAUDI_SCAL_OPERANDS=1 \
+// bf16 arm (h757, TEST-ONLY fixture variant; changes no backend byte).
+// GGML_GAUDI_MME_DT=bf16 selects a BF16 weight and a reference that reproduces
+// the engine's actual arithmetic there — bf16 in, fp16 C store — rather than
+// the driver's fp16 pipeline: A (the f32 activation) is rounded to bf16 and B
+// (the weight) is decoded from bf16 before the product, the f32 accumulate is
+// the same, and each output is rounded to fp16 (the shipped C store). The
+// operand dtype knob is a STRING compare against "bf16" (gaudi-ops.cpp:2427
+// mme_seam_dtype_bf16), exactly like the backend; never env_on(), which treats
+// the literal "0" as ON. With the knob unset the fp16 arm is byte-identical
+// (exact-integer operands, fp16 reference, finite-exact gate). The bf16 arm
+// uses fractional 0.5*lcg operands (mirroring h749's mme_scal_carrier) so the
+// bf16 operand rounding is observable — 0/1 integers are exact in both dtypes
+// and would make it a no-op — and it is gated on NMSE <= 1e-05 vs the CPU-bf16
+// reference (accuracy bounded by the fp16 C store), not on the finite-exact
+// bar; a bf16 PASS is engine-accepts-bf16, not bf16 precision.
+//
+// Invocation (card, slot 1, model-free). GGML_GAUDI_SCAL_COPY=1 is h756's
+// ported staging-completion seam — the claim needs it to retire (h750):
+//   GGML_GAUDI_MME_MUL_MAT=1 GGML_GAUDI_SCAL_OPERANDS=1 GGML_GAUDI_SCAL_COPY=1 \
 //     ./bin/test-gaudi-mulmat-shipped 2> mulmat.err
-//   then grep mulmat.err for "mme-mulmat seam ENGAGED" to confirm the SHIPPED
+//   GGML_GAUDI_MME_MUL_MAT=1 GGML_GAUDI_SCAL_OPERANDS=1 GGML_GAUDI_SCAL_COPY=1 GGML_GAUDI_MME_DT=bf16 \
+//     ./bin/test-gaudi-mulmat-shipped 2> mulmat.bf16.err
+//   then grep the .err for "mme-mulmat seam ENGAGED" to confirm the SHIPPED
 //   claim ran (not the TPC fallback).
 
 #include "ggml.h"
@@ -137,13 +156,29 @@ static void report(const char * label, const classify_result & r) {
     }
 }
 
+// Deterministic fractional operands for the bf16 arm. Mirrors h749's
+// mme_scal_carrier (0.5 * unit[0,1)): every product/sum stays finite and well
+// inside fp16 range while being non-integer, so rounding the operands to bf16
+// is observable (unlike 0/1 integers, which are exact in both dtypes).
+static float lcg_unit(uint32_t & s) {
+    s = s * 1664525u + 1013904223u;
+    return (float) (s >> 8) * (1.0f / 16777216.0f);  // [0, 1)
+}
+
 // Run one axis. (n, k, n_tok) match the claim's own (w->ne[1], w->ne[0], x->ne[1]).
 static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok) {
     // The device ctor (and its scal_init under GGML_GAUDI_SCAL_OPERANDS) runs on
     // the first registry touch inside this call, so the caller's env is in force.
-    printf("[MULMAT %s] axis n=%u k=%u n_tok=%u  (MME_MUL_MAT=%s SCAL_OPERANDS=%s)\n", label, n, k, n_tok,
+    // h757: the operand dtype knob. A STRING compare against "bf16", matching
+    // gaudi-ops.cpp:2427 mme_seam_dtype_bf16() exactly — never env_on(), which
+    // treats the literal "0" as ON and would make the fp16 default inexpressible.
+    const char * dt_env  = getenv("GGML_GAUDI_MME_DT");
+    const bool   dt_bf16 = dt_env != nullptr && strcmp(dt_env, "bf16") == 0;
+    printf("[MULMAT %s] axis n=%u k=%u n_tok=%u  (MME_MUL_MAT=%s SCAL_OPERANDS=%s MME_DT=%s weight=%s)\n",
+           label, n, k, n_tok,
            getenv("GGML_GAUDI_MME_MUL_MAT") ? getenv("GGML_GAUDI_MME_MUL_MAT") : "(unset)",
-           getenv("GGML_GAUDI_SCAL_OPERANDS") ? getenv("GGML_GAUDI_SCAL_OPERANDS") : "(unset)");
+           getenv("GGML_GAUDI_SCAL_OPERANDS") ? getenv("GGML_GAUDI_SCAL_OPERANDS") : "(unset)",
+           dt_env ? dt_env : "(unset-fp16)", dt_bf16 ? "BF16" : "F16");
 
     ASSERT_NE(getenv("GGML_GAUDI_MME_MUL_MAT"), nullptr)
         << "set GGML_GAUDI_MME_MUL_MAT=1 or the seam is a no-op and this tests the TPC path";
@@ -156,8 +191,9 @@ static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok)
     ggml_backend_buffer_type_t  buft = ggml_backend_dev_buffer_type(dev);
     ASSERT_NE(buft, nullptr);
 
-    // (2) the synthetic graph: w {k,n} F16 (the weight, src[0]), x {k,n_tok} F32
-    //     (the activation, src[1]) -> dst {n,n_tok} F32. contiguous, all three.
+    // (2) the synthetic graph: w {k,n} F16 (or BF16 in the h757 bf16 arm) — the
+    //     weight, src[0]; x {k,n_tok} F32 (the activation, src[1]); dst {n,n_tok}
+    //     F32. contiguous, all three.
     struct ggml_init_params ip = {
         /*.mem_size   =*/ ggml_tensor_overhead() * 8 + ggml_graph_overhead(),
         /*.mem_buffer =*/ nullptr,
@@ -165,7 +201,7 @@ static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok)
     };
     ggml_context * ctx = ggml_init(ip);
     ASSERT_NE(ctx, nullptr);
-    ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, n);
+    ggml_tensor * w   = ggml_new_tensor_2d(ctx, dt_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F16, k, n);
     ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tok);
     ggml_tensor * dst = ggml_mul_mat(ctx, w, x);  // src[0]=w, src[1]=x
     ggml_set_name(dst, label);
@@ -180,24 +216,44 @@ static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok)
     const size_t b_elems = (size_t) k * n;      // weight
     const size_t c_elems = (size_t) n * n_tok;  // output
 
-    // (4) operands: sparse small integers (exact in fp16, reduction-order
-    //     independent) + a NaN column at token 0 to exercise NaN->NaN.
-    const uint32_t MOD = 16;
+    // (4) operands. fp16 arm: sparse small integers (exact in fp16,
+    //     reduction-order independent) + a NaN column at token 0 (NaN->NaN).
+    //     bf16 arm: fractional 0.5*lcg operands (h749) so the bf16 operand
+    //     rounding is observable; same NaN column at token 0.
     std::vector<float>    x32(a_elems);
     std::vector<uint16_t> w16(b_elems);
-    for (uint32_t t = 0; t < n_tok; ++t) {
-        for (uint32_t kk = 0; kk < k; ++kk) {
-            const size_t idx = (size_t) kk + (size_t) t * k;
-            if (t == 0) {
-                x32[idx] = (kk == 0) ? NAN : 0.0f;  // one NaN poisons token 0's outputs
-            } else {
-                x32[idx] = ((kk + t) % MOD == 0) ? 1.0f : 0.0f;
+    auto enc_w = [dt_bf16](float v) -> uint16_t {
+        return dt_bf16 ? (uint16_t) ggml_fp32_to_bf16(v).bits : (uint16_t) ggml_fp32_to_fp16(v);
+    };
+    if (!dt_bf16) {
+        const uint32_t MOD = 16;
+        for (uint32_t t = 0; t < n_tok; ++t) {
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                const size_t idx = (size_t) kk + (size_t) t * k;
+                if (t == 0) {
+                    x32[idx] = (kk == 0) ? NAN : 0.0f;  // one NaN poisons token 0's outputs
+                } else {
+                    x32[idx] = ((kk + t) % MOD == 0) ? 1.0f : 0.0f;
+                }
             }
         }
-    }
-    for (uint32_t o = 0; o < n; ++o) {
-        for (uint32_t kk = 0; kk < k; ++kk) {
-            w16[(size_t) kk + (size_t) o * k] = ((kk + o) % MOD == 0) ? ggml_fp32_to_fp16(1.0f) : ggml_fp32_to_fp16(0.0f);
+        for (uint32_t o = 0; o < n; ++o) {
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                w16[(size_t) kk + (size_t) o * k] = ((kk + o) % MOD == 0) ? ggml_fp32_to_fp16(1.0f) : ggml_fp32_to_fp16(0.0f);
+            }
+        }
+    } else {
+        uint32_t seed = 0x9E3779B9u;
+        for (uint32_t t = 0; t < n_tok; ++t) {
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                const size_t idx = (size_t) kk + (size_t) t * k;
+                x32[idx] = (t == 0) ? ((kk == 0) ? NAN : 0.0f) : 0.5f * lcg_unit(seed);
+            }
+        }
+        for (uint32_t o = 0; o < n; ++o) {
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                w16[(size_t) kk + (size_t) o * k] = enc_w(0.5f * lcg_unit(seed));
+            }
         }
     }
     ggml_backend_tensor_set(w, w16.data(), 0, b_elems * sizeof(uint16_t));
@@ -213,19 +269,30 @@ static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok)
     std::vector<float> got(c_elems);
     ggml_backend_tensor_get(dst, got.data(), 0, c_elems * sizeof(float));
 
-    // (7) CPU reference: reproduce the device pipeline (cast x->f16, f32
-    //     accumulate over k, round to f16, widen). For the exact-integer finite
-    //     operands f16(acc)==acc, so this equals the true value; for token 0 the
-    //     NaN propagates. ref_f32 is the same accumulate without the f16 round,
-    //     used only for the NMSE context line.
-    std::vector<float>    x16f(a_elems);
-    std::vector<uint16_t> x16(a_elems);
+    // (7) CPU reference: reproduce the device pipeline — round A (f32) and B
+    //     (the weight) to the ARM's dtype, f32 accumulate over k, round to f16
+    //     (the C store is fp16 in BOTH seams), widen. fp16 arm: A/B -> f16, so
+    //     on exact-integer operands f16(acc)==acc and this equals the true value.
+    //     bf16 arm: A/B -> bf16, so this reference IS the engine's bf16-in,
+    //     fp16-C-store arithmetic (not the fp16 pipeline). ref_f32 is the same
+    //     accumulate WITHOUT the output f16 round — the CPU-bf16/f16 true value;
+    //     its residual vs got is the fp16 C store + reduction order.
+    auto act_to_f32 = [dt_bf16](float v) -> float {
+        return dt_bf16 ? ggml_bf16_to_fp32(ggml_fp32_to_bf16(v))
+                       : ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
+    };
+    std::vector<float> x16f(a_elems);
     for (size_t i = 0; i < a_elems; ++i) {
-        x16[i]  = ggml_fp32_to_fp16(x32[i]);
-        x16f[i] = ggml_fp16_to_fp32(x16[i]);
+        x16f[i] = act_to_f32(x32[i]);
     }
     std::vector<float> w32(b_elems);
-    ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(w16.data()), w32.data(), (int64_t) b_elems);
+    if (dt_bf16) {
+        for (size_t i = 0; i < b_elems; ++i) {
+            w32[i] = ggml_bf16_to_fp32(ggml_bf16_t{ w16[i] });
+        }
+    } else {
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(w16.data()), w32.data(), (int64_t) b_elems);
+    }
 
     std::vector<float> ref_pipe(c_elems), ref_f32(c_elems);
     for (uint32_t o = 0; o < n; ++o) {
@@ -269,6 +336,14 @@ static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok)
     if (!cp.pass() && cp.nan_both > 0 && cp.both_finite == 0 && cp.one_finite == 0) {
         printf("[MULMAT %s] residual is NaN-payload-only (finite-exact + NaN->NaN)\n", label);
     }
+    if (dt_bf16) {
+        // bf16 arm: the finite-exact counts above are CONTEXT only. With
+        // fractional operands the engine's reduction order vs this sequential
+        // f32 accumulate can differ by an fp16 ULP after the C store; the
+        // pre-registered bf16 bar is NMSE <= 1e-05 vs the CPU-bf16 reference.
+        printf("[MULMAT %s] bf16 arm: engine-accepts-bf16, accuracy bounded by the fp16 C store; "
+               "NMSE bar 1e-05 (finite diffs above are reduction-order ULP, not a defect)\n", label);
+    }
     printf("[MULMAT %s] confirm the SHIPPED claim ran: grep stderr for 'mme-mulmat seam ENGAGED'\n", label);
 
     // teardown: device buffer, host ctx, backend context.
@@ -276,7 +351,15 @@ static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok)
     ggml_free(ctx);
     ggml_backend_free(backend);
 
-    EXPECT_TRUE(cp.pass()) << label << ": shipped seam C is NOT finite-exact (see counts above)";
+    if (dt_bf16) {
+        // h757 item 2 gate: the engine's bf16 arithmetic matches the CPU-bf16
+        // reference within the fp16 C store's floor. A pass is
+        // engine-accepts-bf16, not bf16 precision.
+        EXPECT_LT(nmse, 1e-5) << label << ": bf16 seam NMSE above the 1e-05 pre-registered bar (nmse="
+                              << nmse << ")";
+    } else {
+        EXPECT_TRUE(cp.pass()) << label << ": shipped seam C is NOT finite-exact (see counts above)";
+    }
 }
 
 }  // namespace
