@@ -713,16 +713,23 @@ uint32_t build_launch(const ecb_dispatch_cfg & c, uint8_t * area, uint32_t area_
         if (ecb::build_dynamic_ecb_list_2chunk(area, area_size) == 0) {
             return false;
         }
-        // h817 — the static descriptor's word0 command nibble: the claim emits
-        // ECB_CMD_STATIC_DESC_V2 (4), but every card-proven MME carrier emits
-        // ECB_CMD_SFG (5) (h336's golden, h495's hard-forced `(w0&~0xF)|5`, and
-        // the captured h383_base.bin static chunk). No card run has ever
-        // executed an MME 2-chunk list with nibble 4. GGML_GAUDI_MME_STATIC_OPCODE
-        // =sfg|5 selects 5; unset/any other => 4 (the shipped byte-identical path).
-        const char * sfg = std::getenv("GGML_GAUDI_MME_STATIC_OPCODE");
-        const uint32_t static_op =
-            (sfg != nullptr && (std::strcmp(sfg, "sfg") == 0 || std::strcmp(sfg, "5") == 0))
-                ? ggml::gaudi::ECB_CMD_SFG : ggml::gaudi::ECB_CMD_STATIC_DESC_V2;
+        // h817/h824 — the static descriptor's word0 command nibble. The
+        // vendored header spells byte 5 "ECB_CMD_SFG", but that is the OLD
+        // enum: the FW the card runs inserts SCHED_DMA_V2=4 and shifts the
+        // rest, so nibble 5 is STATIC_DESC_V2 ("push a descriptor buffer") —
+        // the byte every card-proven MME carrier emits (h336's golden, h495's
+        // hard-forced `(w0&~0xF)|5`, the captured h383_base.bin static chunk,
+        // and the vendor list that computed bit-exact 1536.0, §11.95).
+        // GGML_GAUDI_MME_STATIC_OPCODE =sfg|5 selects 5 (kStaticDescV2Fw, the
+        // shipped carrier); =6|sfg6 selects 6 (kSfgFw = the FW's SFG), the
+        // negative control that must NOT execute; unset/any other => 4 (the
+        // old-enum static-desc byte, the byte-identical shipped default).
+        const char * sfg  = std::getenv("GGML_GAUDI_MME_STATIC_OPCODE");
+        const bool   sel5 = sfg != nullptr && (std::strcmp(sfg, "sfg") == 0 || std::strcmp(sfg, "5") == 0);
+        const bool   sel6 = sfg != nullptr && (std::strcmp(sfg, "sfg6") == 0 || std::strcmp(sfg, "6") == 0);
+        const uint32_t static_op = sel6   ? ecb::kSfgFw
+                                 : sel5   ? ecb::kStaticDescV2Fw
+                                          : ggml::gaudi::ECB_CMD_STATIC_DESC_V2;
         if (ecb::build_static_pair_2chunk(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
                                           area_size - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, c.cb_size,
                                           c.recipe_base_index, c.recipe_base_offset, static_op) == 0) {

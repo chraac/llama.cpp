@@ -55,6 +55,25 @@
 namespace ggml::gaudi::ecb {
 
 // ---------------------------------------------------------------------------
+// h824 — the static-descriptor command nibble, named for the FW enum the card
+// actually decodes. The vendored header (vendor/scal/gaudi2_stream_pkts.h,
+// namespace ggml::gaudi) carries the OLD enum: ECB_CMD_STATIC_DESC_V2 = 4,
+// ECB_CMD_SFG = 5. Intel's native-runtime patch inserts SCHED_DMA_V2 = 4 and
+// shifts the rest, so the byte the FW the card runs decodes is:
+//     STATIC_DESC_V2 = 5   push a descriptor buffer into the engine's CQ
+//     SFG            = 6   "Signal From Graph" — a bare SOB increment and NO
+//                          descriptor fetch (gaudi2_arc_eng_packets.h)
+// The shipped MME carrier emits 5 (kStaticDescV2Fw); kSfgFw = 6 is the
+// one-value-away negative control (GGML_GAUDI_MME_STATIC_OPCODE=6|sfg6): a list
+// whose word0 nibble is 6 is the FW's SFG, so it must NOT fetch/execute.
+// The vendored enum's VALUES are deliberately untouched — other code and the
+// byte records depend on them; this alias is the FW-faithful spelling of the
+// same bytes (h824 refuted the old "the carrier emits SFG" reading).
+// ---------------------------------------------------------------------------
+constexpr uint32_t kStaticDescV2Fw = 5;
+constexpr uint32_t kSfgFw          = 6;
+
+// ---------------------------------------------------------------------------
 // ECB lists
 // ---------------------------------------------------------------------------
 

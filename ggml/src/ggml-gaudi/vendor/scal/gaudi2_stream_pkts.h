@@ -164,6 +164,13 @@ constexpr uint32_t SCHED_CMD_LBW_READ                    = 10;
 constexpr uint32_t SCHED_CMD_MEM_FENCE                   = 11;
 
 // engine ECB list command types (gaudi2_arc_eng_packets.h, enum ECB_CMD_*)
+//
+// h824 — this is the OLD enum revision. Intel's native-runtime patch inserts
+// SCHED_DMA_V2 = 4 and shifts the rest, so the FW the card runs decodes
+// STATIC_DESC_V2 = 5 and SFG = 6. Do NOT change these values (code and the
+// byte records depend on them); the FW-faithful spelling lives alongside the
+// seam as ggml::gaudi::ecb::kStaticDescV2Fw (= 5) / kSfgFw (= 6) in
+// gaudi-ecb-list.h.
 constexpr uint32_t ECB_CMD_LIST_SIZE      = 0;
 constexpr uint32_t ECB_CMD_NOP            = 1;
 constexpr uint32_t ECB_CMD_WD_FENCE_AND_EXE = 2;
