@@ -171,9 +171,18 @@ class scal_stream {
     uint32_t  ring_core_addr_ = CORE_REGION_PCI;
     uint8_t * ring_     = nullptr;  // host_ + 0
     uint32_t  ring_size_ = CCB_MIN_SIZE;
-    uint8_t * ecb_area_ = nullptr;  // host_ + ring size
+    uint8_t * ecb_area_ = nullptr;  // host_ + ring size, or the h798 host_shared buffer
     uint32_t  ecb_area_size_ = 0;
     uint32_t  ecb_area_core_addr_ = 0;
+
+    // h798 — GGML_GAUDI_LIST_AREA=host_shared. When the seam is ON the ECB-list
+    // area lives in this scal `host_shared` buffer (region 9, the aperture h788
+    // A4 proved fetchable) instead of the hlthunk host map; the ring is
+    // untouched. `ecb_list_free_` is the scal_free_buffer resolved at init, so
+    // teardown() can reclaim the buffer while scal is still alive.
+    void * ecb_list_buf_         = nullptr;             // scal host_shared buffer handle
+    int  (*ecb_list_free_)(void *) = nullptr;           // scal_free_buffer
+    bool   ecb_list_host_shared_ = false;               // true when ecb_area_ is the scal buffer
 
     uint32_t pi_ = 0;  // cumulative ring byte position (mod ring_size)
     scal_fw_state fw_;

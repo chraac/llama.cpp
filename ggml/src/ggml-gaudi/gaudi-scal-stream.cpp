@@ -64,6 +64,16 @@ void put_u32(uint8_t * p, uint32_t offset, uint32_t value) {
     memcpy(p + offset, &value, sizeof(value));
 }
 
+// h798 — GGML_GAUDI_LIST_AREA=host_shared moves ONLY the MME claim's ECB-list
+// area off the hlthunk host map onto a scal `host_shared` buffer (region 9, the
+// window h788 A4 proved fetchable). The ring stays hlthunk-mapped. OFF unless
+// the env is exactly "host_shared": then ecb_area_ keeps host_+ring_size_ and
+// the shipped path is unchanged byte for byte.
+bool list_area_host_shared_on() {
+    const char * v = getenv("GGML_GAUDI_LIST_AREA");
+    return v != nullptr && strcmp(v, "host_shared") == 0;
+}
+
 // map one ARC block (DCCM / ACP) through the hw-block ioctl. On a device the
 // block handle is used as an mmap offset — the hlthunk debug convention
 // (h3-oracle-notes.md §9). Under the CI stub the handle IS the block, so
@@ -245,12 +255,58 @@ bool scal_stream::init(std::string * err) {
     ecb_area_             = host_ + ring_size_;
     ecb_area_size_        = map_size_ - ring_size_;
     ecb_area_core_addr_   = ring_core_addr_ + ring_size_;
+
+    // h798 — GGML_GAUDI_LIST_AREA=host_shared: move ONLY the ECB-list area onto
+    // a scal `host_shared` buffer (region 9, the 0x90… window h788 A4 proved
+    // fetchable). The ring above stays on the hlthunk host map. Allocation is
+    // a scal call, so it needs GGML_GAUDI_SCAL_OPERANDS=1 to have run scal_init;
+    // absent that we keep the default list area and WARN (never fail init).
+    if (list_area_host_shared_on()) {
+#if defined(__unix__) || defined(__APPLE__)
+        hlthunk_session * sess = gaudi_session_peek(fd_);
+        scal_operands *   ops  = sess != nullptr ? sess->scal() : nullptr;
+        void *            sh   = ops != nullptr ? ops->scal_handle() : nullptr;
+        void *            lib  = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
+        auto sym = [lib](const char * n) -> void * { return lib != nullptr ? dlsym(lib, n) : nullptr; };
+        auto get_pool  = (int (*)(void *, const char *, void **)) sym("scal_get_pool_handle_by_name");
+        auto alloc_buf = (int (*)(void *, uint64_t, void **)) sym("scal_allocate_buffer");
+        auto buf_info  = (int (*)(void *, void *)) sym("scal_buffer_get_info");
+        auto free_buf  = (int (*)(void *)) sym("scal_free_buffer");
+        // scal_buffer_info layout (scal.h:102-182), redeclared here so this
+        // pre-namespace function can read it before scal_buffer_info_c exists.
+        struct { void * pool; uint32_t core_address; void * host_address; uint64_t device_address; } bi {};
+        void * hp  = nullptr;
+        void * buf = nullptr;
+        const bool ok =
+            sh != nullptr && get_pool != nullptr && alloc_buf != nullptr && buf_info != nullptr &&
+            free_buf != nullptr && get_pool(sh, "host_shared", &hp) == 0 && hp != nullptr &&
+            alloc_buf(hp, CCB_MIN_SIZE, &buf) == 0 && buf != nullptr && buf_info(buf, &bi) == 0 &&
+            bi.host_address != nullptr && bi.core_address != 0;
+        if (ok) {
+            memset(bi.host_address, 0, CCB_MIN_SIZE);
+            ecb_area_             = static_cast<uint8_t *>(bi.host_address);
+            ecb_area_size_        = CCB_MIN_SIZE;  // == kScalCcbBytes (64 KB)
+            ecb_area_core_addr_   = bi.core_address;
+            ecb_list_buf_         = buf;
+            ecb_list_free_        = free_buf;
+            ecb_list_host_shared_ = true;
+        } else {
+            GGML_LOG_WARN("ggml-gaudi: scal-stream: GGML_GAUDI_LIST_AREA=host_shared but the scal "
+                          "host_shared window is unavailable (set GGML_GAUDI_SCAL_OPERANDS=1) — "
+                          "keeping the host-map list area\n");
+        }
+#else
+        GGML_LOG_WARN("ggml-gaudi: scal-stream: GGML_GAUDI_LIST_AREA=host_shared ignored on this host\n");
+#endif
+    }
+
     pi_                   = 0;
     ready_                = true;
 
     refresh_fw();
-    GGML_LOG_DEBUG("ggml-gaudi: scal-stream: fd %d ready (ring va 0x%llx core 0x%x, ecb 0x%x)\n", fd_,
-                   (unsigned long long) ring_dev_va_, ring_core_addr_, ecb_area_core_addr_);
+    GGML_LOG_DEBUG("ggml-gaudi: scal-stream: fd %d ready (ring va 0x%llx core 0x%x, ecb_area=%s core 0x%x)\n",
+                   fd_, (unsigned long long) ring_dev_va_, ring_core_addr_,
+                   ecb_list_host_shared_ ? "host_shared" : "host_map", ecb_area_core_addr_);
     return true;
 }
 
@@ -265,6 +321,19 @@ void scal_stream::teardown() {
     if (host_ != nullptr) {
         free(host_);
         host_ = nullptr;
+    }
+    // h798 — reclaim the host_shared ECB-list buffer while scal is still alive:
+    // a scal_free_buffer after scal_destroy is UB. The shim clears the session's
+    // scal pointer in the device dtor before scal_destroy, so a null scal() here
+    // means skip the free (as scal_copy/scal_mme_stream do — the pool dies with
+    // the context). No-op on the shipped path (both fields stay null).
+    if (ecb_list_buf_ != nullptr) {
+        hlthunk_session * sess = gaudi_session_peek(fd_);
+        if (ecb_list_free_ != nullptr && sess != nullptr && sess->scal() != nullptr) {
+            ecb_list_free_(ecb_list_buf_);
+        }
+        ecb_list_buf_         = nullptr;
+        ecb_list_host_shared_ = false;
     }
     ring_ = nullptr;
     ecb_area_ = nullptr;
