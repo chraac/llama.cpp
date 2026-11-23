@@ -75,14 +75,18 @@ scal_operands::~scal_operands() {
 }
 
 void scal_operands::destroy() {
-    if (scal_ != nullptr && fn_destroy_ != nullptr) {
+    // An adopted handle (owned_ == false) is BORROWED: the caller made the
+    // scal_init and holds the debug-mode refcount, so neither teardown runs
+    // here. scal_destroy on it would be a second teardown of a live handle, and
+    // releasing a debug hold adopt() never took would underflow the refcount.
+    if (owned_ && scal_ != nullptr && fn_destroy_ != nullptr) {
         fn_destroy_(scal_);
         scal_ = nullptr;
     }
     // libscal is intentionally NOT dlclose'd: other code may still hold
     // pointers into it, and a device is opened once per process (the probes
     // keep it loaded the same way).
-    if (fd_ >= 0) {
+    if (owned_ && fd_ >= 0) {
         gaudi_sched_arc_debug_mode_release(fd_);
         fd_ = -1;
     }
@@ -152,6 +156,57 @@ std::unique_ptr<scal_operands> scal_operands::open(int fd) {
     return ops;
 }
 
+std::unique_ptr<scal_operands> scal_operands::adopt(int fd, void * sh) {
+    // ADOPT: the caller already ran scal_init (e.g. a bring-up rung's raw
+    // handle) and only needs the operand shim + pools bound to it. scal_init is
+    // NOT called here — a second init on an initialised device returns -5 (the
+    // h628 trap) — and the caller keeps ownership of `sh` (owned_ stays false
+    // so destroy() neither scal_destroy's it nor releases a debug hold).
+    if (fd < 0 || sh == nullptr) {
+        return nullptr;
+    }
+
+    std::unique_ptr<scal_operands> ops(new scal_operands());
+    ops->fd_    = fd;      // recorded for diagnostics; owned_ == false gates teardown
+    ops->owned_ = false;   // borrowed handle: the caller destroys it
+
+    (void) dlopen("libhl_logger.so", RTLD_NOW | RTLD_GLOBAL);  // optional logger
+    ops->lib_ = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
+    if (ops->lib_ == nullptr) {
+        return nullptr;  // destructor touches neither scal nor debug
+    }
+
+    using scal_get_pool_fn = int (*)(void *, const char *, void **);
+    auto get_pool      = (scal_get_pool_fn) dlsym(ops->lib_, "scal_get_pool_handle_by_name");
+    ops->fn_alloc_     = (void * (*)(void *, uint64_t, uint64_t, void **)) dlsym(ops->lib_, "scal_allocate_aligned_buffer");
+    ops->fn_free_      = (int (*)(void *)) dlsym(ops->lib_, "scal_free_buffer");
+    ops->fn_buf_info_  = (int (*)(void *, void *)) dlsym(ops->lib_, "scal_buffer_get_info");
+    ops->fn_pool_info_ = (int (*)(void *, void *)) dlsym(ops->lib_, "scal_pool_get_info");
+    ops->fn_destroy_   = (void (*)(void *)) dlsym(ops->lib_, "scal_destroy");
+    if (get_pool == nullptr || ops->fn_alloc_ == nullptr || ops->fn_free_ == nullptr ||
+        ops->fn_buf_info_ == nullptr || ops->fn_pool_info_ == nullptr || ops->fn_destroy_ == nullptr) {
+        return nullptr;
+    }
+
+    // the caller's already-initialised handle — no scal_init, no canary
+    ops->scal_ = sh;
+
+    if (get_pool(sh, "global_hbm", &ops->pool_) != 0 || ops->pool_ == nullptr) {
+        return nullptr;  // destructor leaves sh alone (owned_ == false)
+    }
+    // the second pool (region 5, 128 MB) that carries the ELF/LUT class — this is
+    // the pool gaudi-kernel-loader's upload takes when session_.scal() is set.
+    // Non-fatal as in open(): a config that omits it leaves it null.
+    if (get_pool(sh, "hbm_shared", &ops->pool_shared_) != 0) {
+        ops->pool_shared_ = nullptr;
+    }
+
+    // NB: unlike open(), this does NOT bind the per-fd session — the caller does
+    // gaudi_session_for_fd(fd).set_scal_operands(ops.get()) explicitly so the
+    // binding is visible at the adoption site.
+    return ops;
+}
+
 std::unique_ptr<scal_operands> scal_operands_open(int fd) {
     return scal_operands::open(fd);
 }
@@ -218,6 +273,10 @@ namespace ggml::gaudi {
 scal_operands::~scal_operands() = default;
 
 std::unique_ptr<scal_operands> scal_operands::open(int) {
+    return nullptr;
+}
+
+std::unique_ptr<scal_operands> scal_operands::adopt(int, void *) {
     return nullptr;
 }
 

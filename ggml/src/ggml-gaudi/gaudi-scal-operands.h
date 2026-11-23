@@ -52,6 +52,16 @@ class scal_operands {
     // the seam OFF this returns before any dlopen or scal_* symbol is touched.
     static std::unique_ptr<scal_operands> open(int fd);
 
+    // h798: adopt an ALREADY-initialised scal handle that the caller obtained
+    // itself (a bring-up rung's raw scal_init). It resolves the same dl symbols
+    // and the global_hbm / hbm_shared pools as open() but does NOT call
+    // scal_init — a second init on an initialised device returns -5 (the h628
+    // trap). The adopted handle is BORROWED: the destructor neither scal_destroy's
+    // it nor touches the debug-mode refcount (the caller owns both), so bind it
+    // to the per-fd session yourself. Returns nullptr when the symbols or the
+    // global_hbm pool cannot be resolved.
+    static std::unique_ptr<scal_operands> adopt(int fd, void * sh);
+
     ~scal_operands();
     scal_operands(const scal_operands &)             = delete;
     scal_operands & operator=(const scal_operands &) = delete;
@@ -89,6 +99,7 @@ class scal_operands {
     void destroy();
 
     int    fd_   = -1;
+    bool   owned_ = true;    // false when adopt() borrowed the handle (no destroy)
     void * lib_  = nullptr;  // dlopen("libscal.so") — never dlclose'd
     void * scal_        = nullptr;  // scal_handle_t
     void * pool_        = nullptr;  // scal_pool_handle_t (global_hbm)

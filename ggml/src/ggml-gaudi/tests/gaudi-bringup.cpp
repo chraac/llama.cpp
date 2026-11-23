@@ -53,6 +53,7 @@
 #include "../gaudi-hlthunk-shim.h"
 #include "../gaudi-mme-desc.h"
 #include "../gaudi-scal-init.h"
+#include "../gaudi-scal-operands.h"
 #include "../gaudi-scal-stream.h"
 #include "../gaudi-scal-sync.h"
 #include "../gaudi-timing.h"
@@ -19752,6 +19753,11 @@ int rung_mme_claim_parity() {
         return 1;
     }
     void * sh = nullptr;
+    // A2 only: the BORROWED scal operand shim that lets the kernel loader's ELF
+    // alloc take scal's hbm_shared pool. Declared before `l` so it outlives the
+    // launcher created below; on any non-launcher exit it is torn down as a
+    // borrow (it never scal_destroy's `sh`, which finish() owns).
+    std::unique_ptr<scal_operands> claim_ops;
     std::unique_ptr<launcher> l;  // A2's cast launcher (null in every other arm)
     auto   finish = [&](int rc) {
         emit_result();  // exactly one RESULT per run, on every exit path
@@ -19862,6 +19868,26 @@ int rung_mme_claim_parity() {
         printf("[H781 FAIL] scal_init refused — no submit made\n");
         return finish(1);
     }
+
+    // A2 ONLY: bind the rung's ALREADY-initialised scal handle to the per-fd
+    // launcher session. The cast's ELF (ggml_cast_f32_to_f16) is uploaded by the
+    // kernel loader, which takes scal's hbm_shared pool only when the session can
+    // see an operand shim (gaudi-kernel-loader.cpp:84-92); with scal() null it
+    // takes the hlthunk fallback, which after scal_init has no page (h628). adopt()
+    // BORROWS sh — it does NOT scal_init (a second init is -5) and does not
+    // scal_destroy it. Every other arm leaves claim_ops null, so the session's
+    // scal() stays null and the path is byte-identical.
+    if (a_cast) {
+        claim_ops = scal_operands::adopt(fd, sh);
+        if (claim_ops == nullptr) {
+            printf("[H781 A2 FAIL] scal_operands::adopt failed (the loader would take the hlthunk fallback) "
+                   "- no launch\n");
+            return finish(1);
+        }
+        gaudi_session_for_fd(fd).set_scal_operands(claim_ops.get());
+        printf("[H781 A2] adopted scal handle %p into session fd=%d (global_hbm + hbm_shared bound)\n", sh, fd);
+    }
+
     if (env_u32("GAUDI_MCARR_FWPRINT", 0) != 0) {
         mme_print_fw_state("[H781] fw after init", fd);
     } else {
