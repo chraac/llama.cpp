@@ -41,6 +41,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace ggml::gaudi {
 
@@ -288,6 +289,17 @@ class hlthunk_session {
     uint64_t submit_legacy(const cb_buffer & cb, uint32_t payload_bytes, uint32_t qid);
     bool     lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t size);
 
+    // h855 — GGML_GAUDI_QMAN_RESTORE (default off). Once per qid, at the first
+    // submit on it, submit a WReg32 program that replays the KMD's QMAN
+    // completion-routing registers (cq_cfg0[*]=0, arc_cq_cfg0=0,
+    // cp_ext_switch=0, cp_cfg.switch_en=1, the CP_MSG_BASE0/1 bases) after
+    // scal's resetQMANs overwrote them. Env-off: no submit, byte-identical.
+    void maybe_restore_qman(uint32_t qid);
+    // best-effort in-process read of the PDMA0 QMAN witness (h853's registers),
+    // logged only when the restore is enabled. A refused read is logged, not
+    // fatal.
+    void log_pdma_qman_witness(const char * tag);
+
     int                fd_        = -1;
     hlthunk_hw_ip_info hw_ip_     = {};
     uint32_t           copy_qid_  = gaudi2_pdma_qid(0);
@@ -329,6 +341,14 @@ class hlthunk_session {
     std::unique_ptr<kernel_loader, kernel_loader_deleter> kernels_;
     // h700: borrowed scal operand shim (see scal()). Raw pointer: not owned.
     scal_operands * scal_ops_ = nullptr;
+
+    // h855: QMAN-restore experiment state. `qman_restored_` is indexed by qid
+    // (engine/PDMA qids run to 260); `qman_restore_keep_` holds each restore CB
+    // host-mapped for the process lifetime — the QMAN fetches it async and the
+    // CS never completes, so the map must outlive the submit.
+    bool                   qman_restored_[512] = {};
+    std::vector<cb_buffer> qman_restore_keep_;
+    bool                   qman_debug_mode_set_ = false;
 };
 
 // process-wide per-fd session cache — buffer impls reach the session by the

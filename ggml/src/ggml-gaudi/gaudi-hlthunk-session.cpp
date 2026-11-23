@@ -442,6 +442,146 @@ uint64_t hlthunk_session::submit_legacy(const cb_buffer & cb, uint32_t payload_b
     return out.seq;
 }
 
+// ---------------------------------------------------------------------------
+// h855 — GGML_GAUDI_QMAN_RESTORE: the QMAN-restore experiment.
+//
+// scal's Scal_Gaudi2::resetQMANs() (scal_init_gaudi2.cpp:455-509) writes three
+// QMAN registers once, after the KMD's gaudi2_init_qman_cp (gaudi2.c:5747) set
+// them, and the KMD never re-applies them (gaudi2_restore_user_qm_registers
+// only clears fence counters + arb_cfg_0):
+//     cp_ext_switch = 0, arc_cq_cfg0 = 1, cq_cfg0[4] = 1
+// h854's candidate cause: if those gate the PQE completion write, an hlthunk CS
+// never reaches the SOB/monitor/CQ0 path (h848/h849: BUSY raw=1). After
+// scal_init and before the first driver CS, this seam replays the KMD's values
+// (cq_cfg0[*]=0, arc_cq_cfg0=0, cp_ext_switch=0, cp_cfg.switch_en=1, and the
+// CP_MSG_BASE0/1 monitor/SOB bases from gaudi2_init_qman_cp). It does NOT touch
+// arb_cfg_0 — scal's 0x110 is the live arbiter enable; the KMD zeroes it on a
+// *reset*, so writing 0 here would disable submission.
+//
+// Default OFF: unset / empty / "0" issues no submit, reads no register, and the
+// submit path is byte-identical.
+namespace {
+
+constexpr uint32_t QMAN_W = 0xA000;  // c_dccm_to_qm_offset: the WReg32-local base
+
+// QMAN register block offsets (verified against gaudi2 mmPDMA0_QM_*: cq_cfg0[4]
+// at 0x4C8A0F0, arc_cq_cfg0 at 0x4C8A800, cp_ext_switch at 0x4C8A894, etc.).
+constexpr uint32_t R_CQ_CFG0       = QMAN_W + 0x0E0;  // cq_cfg0[0], +4*i (i<5)
+constexpr uint32_t R_CP_MSG0_LO    = QMAN_W + 0x1F0;  // +4*cp
+constexpr uint32_t R_CP_MSG0_HI    = QMAN_W + 0x204;
+constexpr uint32_t R_CP_MSG1_LO    = QMAN_W + 0x218;
+constexpr uint32_t R_CP_MSG1_HI    = QMAN_W + 0x22C;
+constexpr uint32_t R_ARC_CQ_CFG0   = QMAN_W + 0x800;
+constexpr uint32_t R_CP_CFG        = QMAN_W + 0x890;
+constexpr uint32_t R_CP_EXT_SWITCH = QMAN_W + 0x894;
+constexpr uint32_t NUM_CP_PER_QMAN = 5;  // gaudi2.h NUM_OF_CP_PER_QMAN
+
+// gaudi2_init_qman_cp values: CFG_BASE(0x1000007FF8000000) +
+// mmDCORE0_SYNC_MNGR_OBJS_MON_PAY_ADDRL_0 (0x4108000) / _SOB_OBJ_0 (0x4100000).
+constexpr uint32_t KMD_MSG0_LO = 0xFC108000u;
+constexpr uint32_t KMD_MSG0_HI = 0x1000007Fu;
+constexpr uint32_t KMD_MSG1_LO = 0xFC100000u;
+constexpr uint32_t KMD_MSG1_HI = 0x1000007Fu;
+
+// PDMA0 QMAN ASIC window (h853's witness; pdma0_qm_regs.h). The copy arm
+// (STAGING_QID unset) rides PDMA0 (qid 0..3).
+constexpr uint64_t PDMA0_QM_BASE = 0x4C8A000ull;
+constexpr uint32_t W_PQ_CFG1_0 = 0x0B0, W_PQ_STS0_0 = 0x0C0, W_CQ_STS0_0 = 0x0F4,
+                   W_CQ_CFG0_4 = 0x0F0, W_ARC_CQ_CFG0 = 0x800, W_CP_CFG = 0x890,
+                   W_CP_EXT_SWITCH = 0x894;
+
+bool qman_restore_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_QMAN_RESTORE");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+std::vector<uint8_t> build_qman_restore_program() {
+    cb::builder b;
+    b.reserve(320);
+    for (uint32_t i = 0; i < 5; i++) {
+        b.wreg32(R_CQ_CFG0 + 4 * i, 0, cb::barrier::none);  // scal wrote [4]=1
+    }
+    b.wreg32(R_ARC_CQ_CFG0, 0, cb::barrier::none);          // scal wrote 1
+    b.wreg32(R_CP_EXT_SWITCH, 0, cb::barrier::none);       // scal wrote 0; re-assert
+    b.wreg32(R_CP_CFG, 1, cb::barrier::none);              // KMD switch_en=1
+    for (uint32_t c = 0; c < NUM_CP_PER_QMAN; c++) {
+        b.wreg32(R_CP_MSG0_LO + 4 * c, KMD_MSG0_LO, cb::barrier::none);
+        b.wreg32(R_CP_MSG0_HI + 4 * c, KMD_MSG0_HI, cb::barrier::none);
+        b.wreg32(R_CP_MSG1_LO + 4 * c, KMD_MSG1_LO, cb::barrier::none);
+        b.wreg32(R_CP_MSG1_HI + 4 * c, KMD_MSG1_HI, cb::barrier::none);
+    }
+    return b.bytes();
+}
+
+}  // namespace
+
+void hlthunk_session::log_pdma_qman_witness(const char * tag) {
+    if (!qman_restore_enabled() || !ok() || gaudi_hlthunk_is_stub()) {
+        return;
+    }
+    if (!qman_debug_mode_set_) {
+        hl_debug_args mode{};
+        mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+        mode.enable = 1;
+        if (hlthunk_debug(fd_, &mode) != 0) {
+            fprintf(stderr, "[h855-qman] %s witness: SET_MODE failed\n", tag);
+            return;
+        }
+        qman_debug_mode_set_ = true;
+    }
+    auto rd = [&](uint32_t off, uint32_t * v) -> bool {
+        hl_debug_params_read_block rb{};
+        rb.cfg_address  = PDMA0_QM_BASE + off;
+        rb.user_address = (uint64_t) (uintptr_t) v;
+        rb.size         = sizeof(*v);
+        hl_debug_args d{};
+        d.op         = GAUDI_HL_DEBUG_OP_READBLOCK;
+        d.input_ptr  = (uint64_t) (uintptr_t) &rb;
+        d.input_size = sizeof(rb);
+        return hlthunk_debug(fd_, &d) == 0;
+    };
+    uint32_t cq4 = 0, arc = 0, ext = 0, cpcfg = 0, pqcfg1 = 0, pqsts = 0, cqsts = 0;
+    const int r_cq4 = rd(W_CQ_CFG0_4, &cq4), r_arc = rd(W_ARC_CQ_CFG0, &arc),
+              r_ext = rd(W_CP_EXT_SWITCH, &ext), r_cp = rd(W_CP_CFG, &cpcfg),
+              r_pqc = rd(W_PQ_CFG1_0, &pqcfg1), r_pq = rd(W_PQ_STS0_0, &pqsts),
+              r_cq = rd(W_CQ_STS0_0, &cqsts);
+    fprintf(stderr,
+            "[h855-qman] %s PDMA0: cq_cfg0[4]=0x%08x arc_cq_cfg0=0x%08x cp_ext_switch=0x%08x "
+            "cp_cfg=0x%08x pq_cfg1=0x%08x pq_sts0=0x%08x cq_sts0=0x%08x rc=%d%d%d%d%d%d%d\n",
+            tag, cq4, arc, ext, cpcfg, pqcfg1, pqsts, cqsts, r_cq4, r_arc, r_ext, r_cp, r_pqc,
+            r_pq, r_cq);
+}
+
+void hlthunk_session::maybe_restore_qman(uint32_t qid) {
+    if (!qman_restore_enabled() || !ok() || qid >= 512 || qman_restored_[qid]) {
+        return;
+    }
+    qman_restored_[qid] = true;
+    if (const char * t = getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+        fprintf(stderr, "[cs-trace] qman-restore qid=%u\n", qid);
+    }
+    // before-value (for the copy qid's PDMA0 QMAN): proves whether scal's writes
+    // are still in place when we start. PDMA0 = channels 0..3.
+    if (qid <= 3) {
+        log_pdma_qman_witness("pre-restore");
+    }
+    const std::vector<uint8_t> prog = build_qman_restore_program();
+    cb_buffer cb;
+    if (!alloc_cb(cb, prog.size())) {
+        fprintf(stderr, "[h855-qman] qid %u restore: cb alloc failed\n", qid);
+        return;
+    }
+    memcpy(cb.host, prog.data(), prog.size());
+    const uint64_t seq = submit_legacy(cb, (uint32_t) prog.size(), qid);
+    // keep the CB mapped: the QMAN fetches it async and the CS never retires.
+    qman_restore_keep_.push_back(cb);
+    fprintf(stderr, "[h855-qman] restore qid=%u %zu B seq=%llu\n", qid, prog.size(),
+            (unsigned long long) seq);
+}
+
 uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t qid) {
     if (!ok() || cb_va == 0 || cb_size == 0) {
         fprintf(stderr, "ggml-gaudi: submit_at refused before the ioctl: ok=%d fd=%d cb=0x%llx "
@@ -449,6 +589,7 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
                 (int) ok(), fd_, (unsigned long long) cb_va, cb_size, qid);
         return 0;
     }
+    maybe_restore_qman(qid);  // h855: env-off returns immediately, byte-identical
     if (const char * t = getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
         fprintf(stderr, "[cs-trace] submit_at cb=0x%llx size=%u qid=%u\n",
                 (unsigned long long) cb_va, cb_size, qid);
@@ -497,6 +638,10 @@ uint64_t hlthunk_session::submit_at_group(const cb_at * cbs, uint32_t n) {
         if (cbs[i].cb_va == 0 || cbs[i].cb_size == 0) {
             return 0;
         }
+    }
+    // h855: restore each distinct qid in the group once, before the group CS.
+    for (uint32_t i = 0; i < n; i++) {
+        maybe_restore_qman(cbs[i].qid);
     }
     last_was_sched_ = false;  // wait() must use hlthunk_wait_for_cs for this CS
 
@@ -1117,6 +1262,9 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
             if (completed) {
                 cs_live_waited(fd_, seq);
             }
+            // h855: the in-process PDMA0 witness, read at this CS's saturation
+            // point (the copy burst has filled the qid). Env-off: no-op.
+            log_pdma_qman_witness("at-copycs");
             fprintf(stderr, "[gaudi-h848-copycs] copycs seq=%llu status=%s raw=%u qid=%u rc=%d\n",
                     (unsigned long long) seq,
                     rc != 0 ? "IOCTL_ERR" : (completed ? "COMPLETED" :
