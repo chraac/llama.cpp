@@ -1884,6 +1884,20 @@ class hlthunk_launcher final : public launcher {
             }
             polls++;
             miss = 0;
+            // h839: the claim's own partition word, at the first and last poll,
+            // under the existing BATCH_TRACE (no new knob). This is the datum
+            // that separates a word that publishes from one bound to the wrong
+            // op index/VA (never in this set) or a target that ran ahead.
+            if (polls == 1 && env_on("GGML_GAUDI_BATCH_TRACE")) {
+                for (const batch_word & w : batch_inflight_words_) {
+                    if (w.op != op) {
+                        continue;
+                    }
+                    fprintf(stderr, "[h839-poll1] op %u part %u qid %u va 0x%llx = %d (want %d)\n",
+                            w.op, w.part, w.qid, (unsigned long long) w.va,
+                            buf[(size_t) ((w.va - lo) / sizeof(int32_t))], want);
+                }
+            }
             for (const batch_word & w : batch_inflight_words_) {
                 if (w.op == op && buf[(size_t) ((w.va - lo) / sizeof(int32_t))] != want) {
                     miss++;
@@ -1909,6 +1923,16 @@ class hlthunk_launcher final : public launcher {
                 return -1;
             }
             usleep(50);
+        }
+        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+            for (const batch_word & w : batch_inflight_words_) {
+                if (w.op != op) {
+                    continue;
+                }
+                fprintf(stderr, "[h839-drain] op %u part %u qid %u va 0x%llx = %d (want %d) after %zu polls\n",
+                        w.op, w.part, w.qid, (unsigned long long) w.va,
+                        buf[(size_t) ((w.va - lo) / sizeof(int32_t))], want, polls);
+            }
         }
         fprintf(stderr, "[h840-scoped] op %u: %zu own words reached %d after %zu polls "
                         "(%llu us) — ENGAGED\n", op, n, want, polls,

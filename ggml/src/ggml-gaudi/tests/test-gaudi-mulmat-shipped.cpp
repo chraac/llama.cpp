@@ -362,6 +362,116 @@ static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok)
     }
 }
 
+// h839 — the multi-op publish fixture. The guard's fp16 seam (f32 activation ->
+// the claim's cast -> MME MUL_MAT on an F16 weight) followed, IN THE SAME GRAPH,
+// by one plain TPC op: `dst2 = dst + dst` (F32 add of the claim's output to
+// itself). The claim appends its activation cast as its own pass (drain_claim_cast
+// flushes it mid-graph under GGML_GAUDI_CLAIM_SCOPED_DRAIN=1); the claim's F16->F32
+// C widen and this ADD then share the NEXT pass, with the ADD's word wait depending
+// on the widen's partition word. The gate is dst2 == 2*dst for every lane: if the
+// ADD's word wait is mis-bound (BINDING), the ADD runs before the widen (OUTRUN) or
+// the claim never appended a partition (NEVER DISPATCHES), the ADD reads a stale
+// dst and the doubling fails; a word that never publishes stalls the graph drain
+// (visible as the launcher's stuck-word/copy-qid lines, not as wrong data). The
+// MME result itself is the guard's to verify — this case only proves the publish.
+static void run_multi_op(const char * label, uint32_t n, uint32_t k, uint32_t n_tok) {
+    const char * dt_env = getenv("GGML_GAUDI_MME_DT");
+    ASSERT_TRUE(dt_env == nullptr || dt_env[0] == '\0' || strcmp(dt_env, "bf16") != 0)
+        << "the multi-op fixture is the fp16 seam; do not set GGML_GAUDI_MME_DT=bf16";
+    ASSERT_NE(getenv("GGML_GAUDI_MME_MUL_MAT"), nullptr)
+        << "set GGML_GAUDI_MME_MUL_MAT=1 or the seam is a no-op and this tests the TPC path";
+    printf("[MULMAT %s] multi-op fixture n=%u k=%u n_tok=%u (claim MUL_MAT, then a plain TPC ADD)\n",
+           label, n, k, n_tok);
+
+    ggml_backend_t backend = ggml_backend_gaudi_init(0);
+    ASSERT_NE(backend, nullptr) << "no gaudi device 0 (card-only; the stub has no real launcher)";
+    ggml_backend_dev_t         dev  = ggml_backend_get_device(backend);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ASSERT_NE(buft, nullptr);
+
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 10 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+    ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, n);
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tok);
+    ggml_tensor * dst  = ggml_mul_mat(ctx, w, x);   // the SHIPPED claim intercepts this
+    ggml_tensor * dst2 = ggml_add(ctx, dst, dst);   // the plain TPC op AFTER the claim
+    ggml_set_name(dst, "claim_mm");
+    ggml_set_name(dst2, "after_add");
+    ASSERT_EQ(dst->type, GGML_TYPE_F32);
+    ASSERT_EQ(dst2->type, GGML_TYPE_F32);
+    ASSERT_TRUE(ggml_is_contiguous(dst) && ggml_is_contiguous(dst2));
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    ASSERT_NE(buf, nullptr) << "device tensor allocation failed";
+
+    const size_t a_elems = (size_t) k * n_tok;
+    const size_t b_elems = (size_t) k * n;
+    const size_t c_elems = (size_t) n * n_tok;
+
+    // fp16-arm operands, identical to run_axis: sparse small integers (exact in
+    // fp16, reduction-order independent) plus one NaN column at token 0.
+    std::vector<float>    x32(a_elems);
+    std::vector<uint16_t> w16(b_elems);
+    const uint32_t MOD = 16;
+    for (uint32_t t = 0; t < n_tok; ++t) {
+        for (uint32_t kk = 0; kk < k; ++kk) {
+            const size_t idx = (size_t) kk + (size_t) t * k;
+            x32[idx] = (t == 0) ? ((kk == 0) ? NAN : 0.0f)
+                                : (((kk + t) % MOD == 0) ? 1.0f : 0.0f);
+        }
+    }
+    for (uint32_t o = 0; o < n; ++o) {
+        for (uint32_t kk = 0; kk < k; ++kk) {
+            w16[(size_t) kk + (size_t) o * k] =
+                ((kk + o) % MOD == 0) ? ggml_fp32_to_fp16(1.0f) : ggml_fp32_to_fp16(0.0f);
+        }
+    }
+    ggml_backend_tensor_set(w, w16.data(), 0, b_elems * sizeof(uint16_t));
+    ggml_backend_tensor_set(x, x32.data(), 0, a_elems * sizeof(float));
+
+    // two-node graph: MUL_MAT (the claim) then ADD (the following TPC op).
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, dst2);
+    ASSERT_EQ(ggml_graph_n_nodes(gf), 2) << "expected the 2-op graph (MUL_MAT, ADD)";
+    const enum ggml_status st = ggml_backend_graph_compute(backend, gf);
+    ASSERT_EQ(st, GGML_STATUS_SUCCESS) << "graph_compute failed (claim returned false -> TPC fallback? see stderr)";
+    // explicit drain: graph_compute closes the last pass without retiring it
+    // (end_graph/S20), so this is where the pass-completion wait lands. A word
+    // that never reached its target stalls HERE and is logged by the launcher.
+    ggml_backend_synchronize(backend);
+
+    std::vector<float> got_dst(c_elems), got_dst2(c_elems);
+    ggml_backend_tensor_get(dst,  got_dst.data(),  0, c_elems * sizeof(float));
+    ggml_backend_tensor_get(dst2, got_dst2.data(), 0, c_elems * sizeof(float));
+
+    std::vector<float> want2(c_elems);
+    size_t nz = 0;
+    for (size_t i = 0; i < c_elems; ++i) {
+        want2[i] = got_dst[i] + got_dst[i];  // the ADD's exact expectation (f32 doubling)
+        if (std::isfinite(got_dst[i]) && got_dst[i] != 0.0f) {
+            ++nz;
+        }
+    }
+    const classify_result cd = classify(got_dst2.data(), want2.data(), c_elems);
+    printf("[MULMAT %s] multi-op: dst2 vs 2*dst total=%zu bit_equal=%zu both_finite=%zu one_finite=%zu "
+           "nan_both=%zu (nonzero finite dst=%zu)\n",
+           label, cd.total, cd.bit_equal, cd.both_finite, cd.one_finite, cd.nan_both, nz);
+    report(label, cd);
+    printf("[MULMAT %s] confirm the SHIPPED claim ran: grep stderr for 'mme-mulmat seam ENGAGED'\n", label);
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+
+    EXPECT_TRUE(cd.pass()) << label << ": the ADD did not observe the claim's C widen — publish/order defect";
+    EXPECT_GT(nz, (size_t) 0) << label << ": the claim's output is all-zero/NaN — it did not compute";
+}
+
 }  // namespace
 
 // N axis: 512 x 17408 x 5120  (n_tok=512, n=17408, k=5120)
@@ -369,3 +479,8 @@ TEST(GaudiMulMatShipped, AxisN_512x17408x5120) { run_axis("AXIS_N", 17408, 5120,
 
 // K axis: 512 x 5120 x 17408  (n_tok=512, n=5120, k=17408)
 TEST(GaudiMulMatShipped, AxisK_512x5120x17408) { run_axis("AXIS_K", 5120, 17408, 512); }
+
+// h839: the multi-op publish fixture — the claim followed by a plain TPC op, in
+// the same graph, at the known-good MME carrier shape {m=512, n=5120, k=5120}.
+TEST(GaudiMulMatShipped, MultiOp_Publish_F16_512x5120x5120) { run_multi_op("MULTIOP", 5120, 5120, 512); }
+
