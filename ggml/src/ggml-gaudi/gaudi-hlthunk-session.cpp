@@ -997,6 +997,21 @@ bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t
     return staging_upload_at(s, 0, dst_va, size);
 }
 
+// h848: Route W -- with STAGING_CG on, ALSO wait the copy CS itself (the seq
+// submit_at returned) and print the driver's wait status. h822/h843 measured
+// the 8-word floor on the *word* path only: the seq is computed and discarded
+// under STAGING_CG, so "the CS never retires" was our choice, not a
+// measurement. A real default: unset/empty/exactly "0" are OFF (NOT env_on).
+// OFF issues no ioctl, prints nothing, and touches no returned value --
+// byte-identical to the shipped path.
+static bool staging_cg_wait_cs_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_STAGING_CG_WAIT");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint64_t dst_va,
                                         size_t size) {
     if (!ok() || s.host == nullptr || s.host_va == 0 || dst_va == 0 || size == 0 ||
@@ -1064,6 +1079,23 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
             fprintf(stderr, "ggml-gaudi: staging_upload word wait failed (%zu B, cb %u B, value %d)\n",
                            size, cb_size, sig_val);
             return false;
+        }
+        // h848: the measured wait. Reached only after the word above fired, so
+        // the falsifier (word advances while the CS times out) is observable in
+        // one run. A timeout does NOT fail the upload -- the print is the datum,
+        // not the rc; the word stays the correctness witness.
+        if (staging_cg_wait_cs_enabled()) {
+            uint32_t   st = 0xffffffffu;
+            const int  rc = hlthunk_wait_for_cs(fd_, seq, default_timeout_us(), &st);
+            const bool completed = rc == 0 && st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
+            if (completed) {
+                cs_live_waited(fd_, seq);
+            }
+            fprintf(stderr, "[gaudi-h848-copycs] copycs seq=%llu status=%s raw=%u qid=%u rc=%d\n",
+                    (unsigned long long) seq,
+                    rc != 0 ? "IOCTL_ERR" : (completed ? "COMPLETED" :
+                             (st == GAUDI_HL_WAIT_CS_STATUS_BUSY ? "BUSY" : "OTHER")),
+                    st, staging_qid, rc);
         }
     } else if (!wait(seq, default_timeout_us())) {
         fprintf(stderr, "ggml-gaudi: staging_upload wait failed (seq %llu, %zu B, cb %u B)\n",
