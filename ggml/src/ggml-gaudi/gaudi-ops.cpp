@@ -2493,8 +2493,11 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     }
     // The MME dispatch rides the scal stream, not the launcher's CS: drain the
     // cast first or a batched/pipelined launcher would let the engine read A
-    // before the TPC wrote it.
-    if (l.synchronize() != 0) {
+    // before the TPC wrote it. h840: drain_claim_cast() is the scoped arm
+    // (GGML_GAUDI_CLAIM_SCOPED_DRAIN=1) — wait only this cast's own words, so a
+    // neighbour op's unreached word in the same pass does not fail the claim.
+    // Default: the full synchronize() (byte-identical to the shipped path).
+    if (l.drain_claim_cast() != 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast did not drain\n");
         return false;
     }

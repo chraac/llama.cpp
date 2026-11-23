@@ -191,6 +191,17 @@ class launcher {
     // block until everything launched so far has drained
     virtual int synchronize() = 0;
 
+    // h840 — drain only the activation cast the MME claim appended. In batch
+    // mode the claim launches exactly one op (its f32->bf16/f16 cast) into the
+    // ambient pass and must see it retire before the engine reads A. The full
+    // synchronize() waits every op of the pass, so a neighbour op's unreached
+    // word fails the claim. The hlthunk launcher's scoped arm
+    // (GGML_GAUDI_CLAIM_SCOPED_DRAIN=1) instead flushes the pass (the cast's CB
+    // must reach the device) and waits ONLY the words that op appended, leaving
+    // the graph's batch_inflight_expected_/words intact for the normal drain.
+    // Default: the full synchronize() (the shipped path, byte-identical).
+    virtual int drain_claim_cast() { return synchronize(); }
+
     // device fd backing this launcher, or -1 when it has none (the mock).
     // gaudi-ops uses it for one-time weight repacks that need the shim's
     // alloc/copy path (the K5 lanes=rows kernel needs N-fastest weights).

@@ -1822,6 +1822,101 @@ class hlthunk_launcher final : public launcher {
         return ok ? 0 : -1;
     }
 
+    // h840: the claim's own-word drain. The MME claim appends exactly one op
+    // (its activation cast) to the ambient pass and immediately asks to drain
+    // it. Under GGML_GAUDI_CLAIM_SCOPED_DRAIN=1 we flush the pass (the cast's
+    // CB must reach the device) and then wait ONLY the words that op appended,
+    // against the pass sequence this flush published. A neighbour op's
+    // unreached word does not fail the claim, and batch_inflight_words_ /
+    // batch_inflight_expected_ are left intact so the graph's normal drain still
+    // waits every op. Every non-batch/no-words path is the shipped
+    // synchronize(), so the default is byte-identical.
+    int drain_claim_cast() override {
+        if (!claim_scoped_drain_ || !batch_ || !batch_wait_words_) {
+            return synchronize();
+        }
+        if (batch_ops_ == 0) {
+            return synchronize();  // no pass pending: preserve the shipped contract
+        }
+        // The claim's cast is the most recently appended op (nothing else
+        // launches between the cast and this drain), so its pass-local index is
+        // the last one handed out.
+        const uint32_t op = batch_ops_ - 1;
+        // Flush: submit the cast's CB and fix the pass sequence its words publish.
+        // Under the overlap this defers the wait (batch_inflight_words_ is set);
+        // without it the flush already waited the whole pass and cleared them.
+        if (batch_flush() != 0) {
+            return -1;
+        }
+        if (batch_inflight_words_.empty()) {
+            return 0;  // non-pipe flush retired the pass already (its wait passed)
+        }
+        const int32_t want = batch_inflight_expected_;
+        uint64_t lo = UINT64_MAX, hi = 0;
+        size_t   n = 0;
+        for (const batch_word & w : batch_inflight_words_) {
+            if (w.op != op) {
+                continue;
+            }
+            lo = w.va < lo ? w.va : lo;
+            hi = w.va + 4 > hi ? w.va + 4 : hi;
+            n++;
+        }
+        if (n == 0) {
+            GGML_LOG_ERROR("ggml-gaudi: claim drain: op %u published no words\n", op);
+            return -1;
+        }
+        const size_t         nwords = (size_t) ((hi - lo) / sizeof(int32_t));
+        std::vector<int32_t> buf(nwords, -1);
+        using scoped_clock = std::chrono::steady_clock;
+        const scoped_clock::time_point t0 = scoped_clock::now();
+        const auto elapsed_us = [&t0] {
+            return std::chrono::duration<double, std::micro>(scoped_clock::now() - t0).count();
+        };
+        const double bud = (double) hlthunk_session::batch_timeout_us();
+        size_t       polls = 0;
+        size_t       miss  = 0;
+        for (;;) {
+            if (!session_->copy_d2h(buf.data(), lo, nwords * sizeof(int32_t))) {
+                GGML_LOG_ERROR("ggml-gaudi: claim drain: word read-back failed (copy qid %u)\n",
+                               session_->copy_qid());
+                return -1;
+            }
+            polls++;
+            miss = 0;
+            for (const batch_word & w : batch_inflight_words_) {
+                if (w.op == op && buf[(size_t) ((w.va - lo) / sizeof(int32_t))] != want) {
+                    miss++;
+                }
+            }
+            if (miss == 0) {
+                break;
+            }
+            if (elapsed_us() > bud) {
+                fprintf(stderr, "[h840-scoped] op %u: %zu/%zu own words not reached after %zu polls "
+                                "(%llu us, want %d)\n", op, miss, n, polls,
+                        (unsigned long long) elapsed_us(), want);
+                for (const batch_word & w : batch_inflight_words_) {
+                    if (w.op != op) {
+                        continue;
+                    }
+                    const int32_t v = buf[(size_t) ((w.va - lo) / sizeof(int32_t))];
+                    if (v != want) {
+                        fprintf(stderr, "[h840-scoped] op %u part %u qid %u va 0x%llx = %d (want %d)\n",
+                                w.op, w.part, w.qid, (unsigned long long) w.va, v, want);
+                    }
+                }
+                return -1;
+            }
+            usleep(50);
+        }
+        fprintf(stderr, "[h840-scoped] op %u: %zu own words reached %d after %zu polls "
+                        "(%llu us) — ENGAGED\n", op, n, want, polls,
+                (unsigned long long) elapsed_us());
+        (void) word_waits_;
+        return 0;
+    }
+
     // batch owns the SRAM image and defers submission to synchronize(), so the
     // S8 pipeline ring (which would overlap the batch area) stays off
     void set_pipeline(bool on) override { pipeline_ = on && !batch_; }
@@ -2790,6 +2885,19 @@ class hlthunk_launcher final : public launcher {
         if (batch_wait_words_) {
             GGML_LOG_INFO("ggml-gaudi: batch: pass completion waits on the published words "
                           "(one per op partition), trace %d\n", (int) batch_wait_trace_);
+        }
+        // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
+        // as ON), and compose forwards unset knobs as empty strings.
+        if (const char * v = getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
+            claim_scoped_drain_ = strcmp(v, "0") != 0;
+        }
+        if (claim_scoped_drain_) {
+            if (!batch_wait_words_) {
+                GGML_LOG_INFO("ggml-gaudi: claim drain: scoped drain requested but BATCH_WAIT!=words "
+                              "— the claim keeps the full synchronize()\n");
+            } else {
+                GGML_LOG_INFO("ggml-gaudi: claim drain: SCOPED (wait only the claim cast's own words)\n");
+            }
         }
         if (const char * v = getenv("GGML_GAUDI_BATCH_RING"); v != nullptr && v[0] != '\0') {
             const unsigned long n = strtoul(v, nullptr, 0);
@@ -5022,6 +5130,7 @@ class hlthunk_launcher final : public launcher {
     };
     bool                     batch_wait_words_    = false;  // GGML_GAUDI_BATCH_WAIT=words
     bool                     batch_wait_trace_    = false;  // GGML_GAUDI_BATCH_WAIT_TRACE=1
+    bool                     claim_scoped_drain_  = false;  // GGML_GAUDI_CLAIM_SCOPED_DRAIN=1 (h840)
     int32_t                  batch_one_           = 1;       // the non-arena publish target
     std::vector<batch_word>  batch_build_words_;             // words appended while building the pass
     std::vector<batch_word>  batch_inflight_words_;          // ... of the pass in flight (waited)
