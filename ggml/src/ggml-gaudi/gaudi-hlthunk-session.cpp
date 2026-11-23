@@ -786,6 +786,26 @@ bool hlthunk_session::staging_cg_wait(int32_t value) {
     }
 }
 
+// h801: GGML_GAUDI_STAGING_QID moves the per-shape staging submission off the
+// copy qid. qid 0's CQ holds 8 un-retired submissions (the per-shape CS is
+// never waited under scal_init); a separate PDMA qid carries its own CQ, so the
+// batch pass no longer stalls on the 9th staged shape. Unset, empty, or a
+// non-positive/non-numeric value returns 0 -> staging_upload keeps copy_qid(),
+// byte-identical to the shipped path. Not env_on (which treats "0" as ON).
+static uint32_t staging_qid_from_env() {
+    static const uint32_t v = [] {
+        const char * s = getenv("GGML_GAUDI_STAGING_QID");
+        if (s != nullptr && s[0] != '\0') {
+            const long long q = strtoll(s, nullptr, 0);
+            if (q > 0) {
+                return (uint32_t) q;
+            }
+        }
+        return (uint32_t) 0;
+    }();
+    return v;
+}
+
 bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t size) {
     return staging_upload_at(s, 0, dst_va, size);
 }
@@ -834,7 +854,11 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
     }
     memcpy(s.cb.host, b.bytes().data(), cb_size);
 
-    const uint64_t seq = submit_at(s.cb.device_va, cb_size, copy_qid());
+    // h801: an env-selected PDMA qid separates this submission's CQ from the
+    // copy qid's. The signal and the CB are unchanged; 0 keeps copy_qid().
+    const uint32_t staging_qid = staging_qid_from_env();
+    const uint64_t seq = submit_at(s.cb.device_va, cb_size,
+                                   staging_qid != 0 ? staging_qid : copy_qid());
     if (seq == 0) {
         fprintf(stderr, "ggml-gaudi: staging_upload submit rejected (%zu B, cb %u B, cb_va=0x%llx)\n",
                 size, cb_size, (unsigned long long) s.cb.device_va);
