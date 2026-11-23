@@ -875,8 +875,7 @@ class hlthunk_launcher final : public launcher {
         }
         const uint32_t batch_op  = batch_ ? batch_ops_++ : 0;
         const uint64_t slot_base = batch_
-                                       ? mail_va_ + (uint64_t) ((img_arena_ ? 0u : batch_ring_pos_ * batch_max_ops) +
-                                                                batch_op) *
+                                       ? mail_va_ + (uint64_t) (mail_pos() * batch_max_ops + batch_op) *
                                                         batch_max_slots * sizeof(int32_t)
                                        : 0;
 
@@ -1012,7 +1011,7 @@ class hlthunk_launcher final : public launcher {
             std::vector<uint32_t> idx;
             for (uint32_t dep : deps) {
                 const batch_op_rec & rec = batch_op_recs_[dep];
-                const uint32_t       base = batch_ring_pos_ * batch_max_ops * batch_max_slots +
+                const uint32_t       base = mail_pos() * batch_max_ops * batch_max_slots +
                                            dep * batch_max_slots;
                 for (uint32_t p = 0; p < rec.parts; p++) {
                     // 1-based: sync_wait treats 0 as "nothing to wait for"
@@ -1218,7 +1217,7 @@ class hlthunk_launcher final : public launcher {
                             }
                             const batch_op_rec & rec = batch_op_recs_[dep];
                             const uint32_t base =
-                                (uint32_t) (((img_arena_ ? 0u : batch_ring_pos_ * batch_max_ops) + dep) *
+                                (uint32_t) ((mail_pos() * batch_max_ops + dep) *
                                            batch_max_slots);
                             for (uint32_t p = 0; p < rec.parts && p < rec.qids.size(); p++) {
                                 if (rec.qids[p] == qid) {
@@ -1390,9 +1389,7 @@ class hlthunk_launcher final : public launcher {
                     }
                 }
                 if (kernel_mail && !tag_sync) {
-                    const uint64_t words = img_arena_ ? batch_mail_words_
-                                                      : (uint64_t) batch_ring * batch_max_ops *
-                                                            batch_max_slots;
+                    const uint64_t words = batch_mail_words_;
                     pd.tensors[n_tensors] = tpc::make_tensor_1d(mail_va_, words, 4);
                     if (pub_behalf_) {
                         pd.tensors[n_tensors + 1] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);
@@ -2534,6 +2531,12 @@ class hlthunk_launcher final : public launcher {
     // device is idle (after the deferred wait), which is the same point the
     // old image was free to overwrite.
     bool     img_arena_     = true;   // GGML_GAUDI_IMG_ARENA=0 -> the per-pass image
+    // h850: GGML_GAUDI_BATCH_RING_WORDS=1 -> the mailbox words get their own
+    // per-pass slot (batch_ring_pos_ honored) even under img_arena_. The arena
+    // normally keeps ONE flat word region (pass N+1's op K aliases pass N's op
+    // K); this restores the pre-S13-B ring without touching the SRAM image —
+    // the mailbox is a separate host-DRAM allocation.
+    bool     batch_ring_words_ = false;
     bool     arena_ready_   = false;
     uint64_t arena_sram_va_ = 0;      // SRAM base of the arena
     uint32_t arena_bytes_   = 0;      // its size
@@ -2929,6 +2932,12 @@ class hlthunk_launcher final : public launcher {
                 batch_ring = (uint32_t) n;
             }
         }
+        // h850: =0 restores the flat arena mailbox (each pass aliases the same
+        // op slots); anything else (and the unset default) keeps the ring off,
+        // so the flag's ON arm is opt-in and the default is byte-identical.
+        if (const char * v = getenv("GGML_GAUDI_BATCH_RING_WORDS"); v != nullptr && v[0] != '\0') {
+            batch_ring_words_ = strcmp(v, "0") != 0;
+        }
         // pass size: a decode token is ~440 ops and each pass costs ~220 us of
         // host-side build/stage/submit plus a CS round trip, so the chunk cap
         // is what sets the per-token overhead. The driver rejects > 512.
@@ -2946,7 +2955,7 @@ class hlthunk_launcher final : public launcher {
         // reused without ever being cleared (and the 16-pass ring-clear DMA
         // disappears with the ring).
         const uint64_t mail_words =
-            (uint64_t) (img_arena_ ? 1u : batch_ring) * batch_max_ops * batch_max_slots;
+            (uint64_t) mail_ring() * batch_max_ops * batch_max_slots;
         const uint64_t bytes = mail_words * sizeof(int32_t);
         batch_mail_words_    = mail_words;
         // h738: seam-on both mailbox words come from scal's hbm_shared pool;
@@ -3050,7 +3059,7 @@ class hlthunk_launcher final : public launcher {
                       " (%u passes x %u ops x %u slots), arena %d\n",
                       (unsigned long long) batch_sram_va_,
                       (img_arena_ ? arena_bytes_ : batch_sram_max) / 1024,
-                      (unsigned long long) mail_va_, img_arena_ ? 1u : batch_ring, batch_max_ops,
+                      (unsigned long long) mail_va_, mail_ring(), batch_max_ops,
                       batch_max_slots, (int) img_arena_);
         batch_ready_ = true;
         return true;
@@ -4073,9 +4082,9 @@ class hlthunk_launcher final : public launcher {
         if (!widx.empty() && idx_va == 0) {
             return false;
         }
-        const uint64_t words = (uint64_t) batch_ring * batch_max_ops * batch_max_slots;
+        const uint64_t words = batch_mail_words_;
         tpc::desc wd   = {};
-        wd.tensors[0]  = tpc::make_tensor_1d(mail_va_, img_arena_ ? (uint32_t) batch_mail_words_ : words, 4);
+        wd.tensors[0]  = tpc::make_tensor_1d(mail_va_, (uint32_t) words, 4);
         wd.tensors[1]  = widx.empty() ? tpc::tensor_desc{} : tpc::make_tensor_1d(idx_va, (uint32_t) widx.size(), 4);
         wd.tensors[2]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the pass sequence to reach
         // h29: what this chunk publishes (the previous chunk on this queue). An
@@ -4376,6 +4385,13 @@ class hlthunk_launcher final : public launcher {
         }
         fprintf(stderr, "\n");
     }
+
+    // h850: the mailbox slot-ring geometry. Under img_arena_ the words share one
+    // flat region across passes (mail_pos() == 0) unless BATCH_RING_WORDS is on;
+    // without the arena the ring has always been per-pass. mail_ring() is the
+    // number of pass slots the mailbox holds.
+    uint32_t mail_ring() const { return (img_arena_ && !batch_ring_words_) ? 1u : batch_ring; }
+    uint32_t mail_pos()  const { return (img_arena_ && !batch_ring_words_) ? 0u : batch_ring_pos_; }
 
     // h667: the pass-level wait on the words the pass publishes. Called instead
     // of the CS waits when GGML_GAUDI_BATCH_WAIT=words. Reads the words back
@@ -4913,7 +4929,7 @@ class hlthunk_launcher final : public launcher {
         }
         if (ok && env_on("GGML_GAUDI_BATCH_TRACE")) {
             int32_t probe_words[8] = { 0 };
-            const uint64_t at = mail_va_ + (uint64_t) (img_arena_ ? 0 : batch_ring_pos_ * batch_max_ops) *
+            const uint64_t at = mail_va_ + (uint64_t) (mail_pos() * batch_max_ops) *
                                             batch_max_slots * sizeof(int32_t);
             if (session_->copy_d2h_direct(probe_words, at, sizeof(probe_words))) {
                 GGML_LOG_INFO("ggml-gaudi: batch words after pass: %d %d %d %d %d %d %d %d\n",
