@@ -73,6 +73,25 @@ uint64_t hlthunk_session::batch_timeout_us() {
     return v;
 }
 
+// h829/R1: the KMD's per-CS submission timeout, in SECONDS. The driver default
+// is 30 s; when the engine CQ is scal-owned (scal_init reprograms it,
+// gaudi-scal-init.cpp) a batch pass can outlive its host reference and the
+// default watchdog resets the card. GGML_GAUDI_CS_TIMEOUT_S (integer seconds;
+// unset/0 keeps the driver default) is a per-submission argument
+// (hlthunk_command_submission_timeout sets HL_CS_FLAGS_CUSTOM_TIMEOUT + the
+// per-CS `timeout`), so submit_at/submit_at_group survive the pass. This is the
+// SUBMISSION budget, NOT the wait budget (_CS_TIMEOUT_US/_BATCH_TIMEOUT_US).
+static int cs_submit(int fd, hlthunk_cs_in * in, hlthunk_cs_out * out) {
+    static const uint32_t secs = [] {
+        const char * s = getenv("GGML_GAUDI_CS_TIMEOUT_S");
+        return (s != nullptr && s[0] != '\0') ? (uint32_t) strtoul(s, nullptr, 0) : 0u;
+    }();
+    if (secs != 0) {
+        return hlthunk_command_submission_timeout(fd, in, out, secs);
+    }
+    return hlthunk_command_submission(fd, in, out);
+}
+
 // read per call so tests/scripts can flip it without restarting the process
 submit_transport gaudi_submit_transport_from_env() {
     const char * t = getenv("GAUDI_SUBMIT");
@@ -293,7 +312,7 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
 
     {
         scoped_timing t(timing::get().submit);
-        if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+        if (cs_submit(fd_, &in, &out) != 0) {
             fprintf(stderr, "ggml-gaudi: submit_at: ioctl failed (cb 0x%llx size %u qid %u): %s\n",
                     (unsigned long long) cb_va, cb_size, qid, strerror(errno));
             return 0;
@@ -343,7 +362,7 @@ uint64_t hlthunk_session::submit_at_group(const cb_at * cbs, uint32_t n) {
     in.num_chunks_execute = n;
     {
         scoped_timing t(timing::get().submit);
-        if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+        if (cs_submit(fd_, &in, &out) != 0) {
             fprintf(stderr, "ggml-gaudi: submit_at_group: ioctl failed for %u chunks: %s\n", n,
                     strerror(errno));
             return 0;
