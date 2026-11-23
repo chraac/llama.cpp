@@ -207,11 +207,37 @@ uint64_t hlthunk_session::batch_timeout_us() {
 // (hlthunk_command_submission_timeout sets HL_CS_FLAGS_CUSTOM_TIMEOUT + the
 // per-CS `timeout`), so submit_at/submit_at_group survive the pass. This is the
 // SUBMISSION budget, NOT the wait budget (_CS_TIMEOUT_US/_BATCH_TIMEOUT_US).
+// h849: with GGML_GAUDI_GROUP_SKIP_RESET on, OR HL_CS_FLAGS_SKIP_RESET_ON_TIMEOUT
+// (0x400) into every CS this session submits so the KMD's per-CS watchdog (the
+// "not finished in N seconds" reset) logs the timeout WITHOUT resetting the card
+// (command_submission.c cs_timedout). It rides cs_submit rather than only the
+// group submit because the copy CS on the same run is ALSO un-retired and would
+// otherwise trip its own 30 s TDR and reset the card mid-run, masking the group
+// read. The success path is unchanged (the flag is read only on timeout).
+// Unset/empty/exactly "0" = OFF: no flag, no print, byte-identical submit.
+static bool group_skip_reset_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_GROUP_SKIP_RESET");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 static int cs_submit(int fd, hlthunk_cs_in * in, hlthunk_cs_out * out) {
     static const uint32_t secs = [] {
         const char * s = getenv("GGML_GAUDI_CS_TIMEOUT_S");
         return (s != nullptr && s[0] != '\0') ? (uint32_t) strtoul(s, nullptr, 0) : 0u;
     }();
+    // h849: cs_submit maps in->flags to the KMD cs_flags verbatim (the timeout
+    // path ORs CUSTOM_TIMEOUT on top), so the two flags compose.
+    if (group_skip_reset_enabled()) {
+        in->flags |= 0x400u;  // HL_CS_FLAGS_SKIP_RESET_ON_TIMEOUT
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            fprintf(stderr, "[gaudi-h849-skipreset] TDR suppression ON (flags 0x%x)\n", in->flags);
+        }
+    }
     if (secs != 0) {
         return hlthunk_command_submission_timeout(fd, in, out, secs);
     }
