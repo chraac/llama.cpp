@@ -792,16 +792,32 @@ bool hlthunk_session::staging_cg_wait(int32_t value) {
 // batch pass no longer stalls on the 9th staged shape. Unset, empty, or a
 // non-positive/non-numeric value returns 0 -> staging_upload keeps copy_qid(),
 // byte-identical to the shipped path. Not env_on (which treats "0" as ON).
-static uint32_t staging_qid_from_env() {
-    static const uint32_t v = [] {
+//
+// h822: the token "rr" (round-robin) instead alternates the staging submission
+// across TWO qids -- copy_qid() on even N, qid 4 on odd N -- so, if the 8-deep
+// floor is a PER-STREAM CQ depth (h810: SM CQ 256-deep), 16 staged shapes
+// should fit (8+8) and the 9th completes. A fixed integer qid (h801) relocated
+// the 8 instead of lifting it, so this is the falsifier for "the 8 is global".
+struct staging_qid_sel {
+    uint32_t qid = 0;   // fixed PDMA qid; 0 means "use copy_qid()"
+    bool     rr  = false;  // true for the "rr" sentinel
+};
+
+static staging_qid_sel staging_qid_from_env() {
+    static const staging_qid_sel v = [] {
+        staging_qid_sel sel;
         const char * s = getenv("GGML_GAUDI_STAGING_QID");
         if (s != nullptr && s[0] != '\0') {
-            const long long q = strtoll(s, nullptr, 0);
-            if (q > 0) {
-                return (uint32_t) q;
+            if (strcmp(s, "rr") == 0) {
+                sel.rr = true;
+            } else {
+                const long long q = strtoll(s, nullptr, 0);
+                if (q > 0) {
+                    sel.qid = (uint32_t) q;
+                }
             }
         }
-        return (uint32_t) 0;
+        return sel;
     }();
     return v;
 }
@@ -856,9 +872,15 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
 
     // h801: an env-selected PDMA qid separates this submission's CQ from the
     // copy qid's. The signal and the CB are unchanged; 0 keeps copy_qid().
-    const uint32_t staging_qid = staging_qid_from_env();
-    const uint64_t seq = submit_at(s.cb.device_va, cb_size,
-                                   staging_qid != 0 ? staging_qid : copy_qid());
+    // h822: "rr" alternates copy_qid() (even N) and qid 4 (odd N) per session.
+    const staging_qid_sel sel = staging_qid_from_env();
+    uint32_t staging_qid;
+    if (sel.rr) {
+        staging_qid = (staging_rr_n_++ % 2 == 0) ? copy_qid() : 4u;
+    } else {
+        staging_qid = sel.qid != 0 ? sel.qid : copy_qid();
+    }
+    const uint64_t seq = submit_at(s.cb.device_va, cb_size, staging_qid);
     if (seq == 0) {
         fprintf(stderr, "ggml-gaudi: staging_upload submit rejected (%zu B, cb %u B, cb_va=0x%llx)\n",
                 size, cb_size, (unsigned long long) s.cb.device_va);

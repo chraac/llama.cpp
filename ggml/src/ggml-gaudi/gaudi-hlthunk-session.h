@@ -292,6 +292,10 @@ class hlthunk_session {
     hlthunk_hw_ip_info hw_ip_     = {};
     uint32_t           copy_qid_  = gaudi2_pdma_qid(0);
     uint32_t           launch_qid_ = gaudi2_tpc_qid(0);
+    // h822: per-session round-robin counter for GGML_GAUDI_STAGING_QID=rr. Lives
+    // on the session (NOT a function-static, which several sessions in one
+    // process would share) and advances once per staging submission.
+    uint64_t           staging_rr_n_ = 0;
     completion_db      comp_;               // sched-ARC path only
     bool               last_was_sched_ = false;
 
