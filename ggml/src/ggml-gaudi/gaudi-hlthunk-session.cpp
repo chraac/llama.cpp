@@ -48,6 +48,132 @@
 
 namespace ggml::gaudi {
 
+// ---------------------------------------------------------------------------
+// GGML_GAUDI_CS_TRACE: the live-CS record (h838/R1). It remembers every driver
+// CS this session issues -- {seq, qids, waited} -- and prints the still
+// un-retired (LIVE) set at each launcher synchronize() drain and at teardown,
+// i.e. exactly the set the KMD counts as "[N active CS]" when the fd closes.
+// Active ONLY when the env var is set: with it unset every helper returns
+// before touching the registry, so the submit/wait path performs no extra
+// submit, no extra wait, issues no ioctl and returns byte-identical values.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct cs_live_rec {
+    uint64_t seq     = 0;
+    uint32_t qids[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };  // distinct qids (capped at 8)
+    uint32_t nqid    = 0;                            // distinct count (may exceed 8)
+    bool     waited  = false;
+};
+
+bool cs_trace_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_CS_TRACE");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return on;
+}
+
+std::mutex & cs_live_mu() {
+    static std::mutex m;
+    return m;
+}
+std::map<int, std::vector<cs_live_rec>> & cs_live_reg() {
+    static std::map<int, std::vector<cs_live_rec>> r;
+    return r;
+}
+
+// record one driver CS (one ioctl) with the qids it carries (deduped, capped)
+void cs_live_note(int fd, uint64_t seq, const uint32_t * qids, uint32_t n) {
+    if (!cs_trace_on() || seq == 0) {
+        return;
+    }
+    cs_live_rec rec;
+    rec.seq = seq;
+    for (uint32_t i = 0; qids != nullptr && i < n; i++) {
+        bool dup = false;
+        for (uint32_t j = 0; j < rec.nqid && j < 8; j++) {
+            if (rec.qids[j] == qids[i]) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        if (rec.nqid < 8) {
+            rec.qids[rec.nqid] = qids[i];
+        }
+        rec.nqid++;
+    }
+    std::lock_guard<std::mutex> lk(cs_live_mu());
+    cs_live_reg()[fd].push_back(rec);
+}
+
+void cs_live_waited(int fd, uint64_t seq) {
+    if (!cs_trace_on() || seq == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(cs_live_mu());
+    auto it = cs_live_reg().find(fd);
+    if (it == cs_live_reg().end()) {
+        return;
+    }
+    for (auto & r : it->second) {
+        if (r.seq == seq) {
+            r.waited = true;
+            break;
+        }
+    }
+}
+
+}  // namespace
+
+// The live-CS report. Called from the launcher's synchronize() and from
+// ~hlthunk_session (both in this library). Silent unless GGML_GAUDI_CS_TRACE.
+void gaudi_cs_live_report(int fd, const char * tag) {
+    if (!cs_trace_on()) {
+        return;
+    }
+    // h838/R1: the driver's dcore-0 CQ floor. scal allocates its completion
+    // queues at first_available_cq+n, so a floor >= 2 means scal could not have
+    // taken CQ0/CQ1. One ioctl; hlthunk_get_sync_manager_info is already linked
+    // in this library (gaudi-hlthunk-shim.cpp) and declared via the shim header.
+    struct hlthunk_sync_manager_info smq{};
+    const int                          smq_rc = hlthunk_get_sync_manager_info(fd, 0, &smq);
+    std::lock_guard<std::mutex>        lk(cs_live_mu());
+    auto                              it   = cs_live_reg().find(fd);
+    size_t                            live = 0;
+    if (it != cs_live_reg().end()) {
+        for (const auto & r : it->second) {
+            if (!r.waited) {
+                live++;
+            }
+        }
+    }
+    fprintf(stderr,
+            "[cs-live] fd %d %s: %zu recorded, %zu LIVE; first_available_cq(dcore0)=%u (smq rc=%d)\n", fd,
+            tag, it == cs_live_reg().end() ? (size_t) 0 : it->second.size(), live,
+            smq_rc == 0 ? smq.first_available_cq : 0u, smq_rc);
+    if (it == cs_live_reg().end()) {
+        return;
+    }
+    for (const auto & r : it->second) {
+        if (r.waited) {
+            continue;
+        }
+        char   qb[64] = { 0 };
+        size_t off    = 0;
+        for (uint32_t j = 0; j < r.nqid && j < 8; j++) {
+            off += (size_t) snprintf(qb + off, sizeof(qb) - off, j == 0 ? "%u" : ",%u", r.qids[j]);
+        }
+        if (r.nqid > 8) {
+            snprintf(qb + off, sizeof(qb) - off, ",...(%u tot)", r.nqid);
+        }
+        fprintf(stderr, "[cs-live]   seq %llu qids [%s]\n", (unsigned long long) r.seq, qb);
+    }
+}
+
 // CS wait timeout (see the header): read once — a pass either fits or it does
 // not, and expiring is already the anomalous path.
 static uint64_t timeout_from_env(const char * name, uint64_t fallback_us) {
@@ -123,6 +249,11 @@ static void * cb_alloc_host(size_t bytes);
 static void   cb_free_host(void * p);
 
 hlthunk_session::~hlthunk_session() {
+    // h838/R1: teardown runs after the device has hlthunk_close()d the fd; the
+    // un-retired set is the "[N active CS]" the KMD counted. Env-gated.
+    if (fd_ >= 0) {
+        gaudi_cs_live_report(fd_, "session-dtor");
+    }
     // the persistent copy CB is ours to release (one unmap, at teardown)
     free_cb(copy_cb_);
     // h782: the GGML_GAUDI_STAGING_CG completion word is now a host page mapped
@@ -281,6 +412,7 @@ uint64_t hlthunk_session::submit_legacy(const cb_buffer & cb, uint32_t payload_b
             return 0;
         }
     }
+    cs_live_note(fd_, out.seq, &qid, 1);
     return out.seq;
 }
 
@@ -322,6 +454,7 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
         fprintf(stderr, "ggml-gaudi: submit_at: ioctl ok but seq 0 (cb 0x%llx size %u qid %u)\n",
                 (unsigned long long) cb_va, cb_size, qid);
     }
+    cs_live_note(fd_, out.seq, &qid, 1);
     return out.seq;
 }
 
@@ -367,6 +500,13 @@ uint64_t hlthunk_session::submit_at_group(const cb_at * cbs, uint32_t n) {
                     strerror(errno));
             return 0;
         }
+    }
+    if (cs_trace_on()) {  // env-off: no allocation, byte-identical submit path
+        std::vector<uint32_t> qids(n);
+        for (uint32_t i = 0; i < n; i++) {
+            qids[i] = cbs[i].qid;
+        }
+        cs_live_note(fd_, out.seq, qids.data(), n);
     }
     return out.seq;
 }
@@ -434,7 +574,11 @@ uint64_t hlthunk_session::submit_group(cb_buffer * cbs, const uint32_t * payload
         in.chunks_execute     = chunks.data();
         in.num_chunks_execute = n;
         last_was_sched_       = false;
-        return hlthunk_command_submission(fd_, &in, &out) != 0 ? 0 : out.seq;
+        if (hlthunk_command_submission(fd_, &in, &out) != 0) {
+            return 0;
+        }
+        cs_live_note(fd_, out.seq, &qid, 1);  // all n chunks share this qid
+        return out.seq;
     }
 
     // see submit(): the ccb transport brings the completion DB up on the
@@ -475,7 +619,11 @@ bool hlthunk_session::wait(uint64_t seq, uint64_t timeout_us, uint32_t * status)
     if (status != nullptr) {
         *status = st;
     }
-    return st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
+    const bool done = st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
+    if (done) {
+        cs_live_waited(fd_, seq);
+    }
+    return done;
 }
 
 hlthunk_session::cb_buffer & hlthunk_session::copy_cb_for(size_t bytes) {
@@ -638,10 +786,14 @@ static bool lin_dma_once(int fd, hlthunk_session & s, uint64_t src_va, uint64_t 
         ok = hlthunk_command_submission(fd, &in, &out) == 0 && out.seq != 0;
     }
     if (ok) {
+        cs_live_note(fd, out.seq, &chunk.queue_index, 1);
         uint32_t st = 0;
         scoped_timing t(timing::get().wait);
         ok = hlthunk_wait_for_cs(fd, out.seq, hlthunk_session::default_timeout_us(), &st) == 0 &&
              st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
+        if (ok) {
+            cs_live_waited(fd, out.seq);
+        }
     }
     return ok;   // the CB stays mapped for the next copy
 }

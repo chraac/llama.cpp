@@ -192,6 +192,11 @@ static bool env_on(const char * name) {
     return v != nullptr && v[0] != '\0';
 }
 
+// h838/R1 — defined in gaudi-hlthunk-session.cpp: prints the live (un-retired)
+// driver-CS list at a drain. Environment-gated inside (GGML_GAUDI_CS_TRACE): a
+// no-op unless that variable is set.
+void gaudi_cs_live_report(int fd, const char * tag);
+
 class hlthunk_launcher final : public launcher {
   public:
     explicit hlthunk_launcher(int fd = -1) {
@@ -1808,6 +1813,12 @@ class hlthunk_launcher final : public launcher {
             }
         }
         pending_.clear();
+        // h838/R1: the live-CS list at this drain. Env-gated (GGML_GAUDI_CS_TRACE)
+        // inside — a no-op otherwise. The last synchronize() before teardown is
+        // the close-time set the KMD counts as "[N active CS]".
+        if (session_ != nullptr) {
+            gaudi_cs_live_report(session_->fd(), "synchronize");
+        }
         return ok ? 0 : -1;
     }
 
