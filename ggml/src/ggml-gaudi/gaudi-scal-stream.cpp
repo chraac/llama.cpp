@@ -713,9 +713,19 @@ uint32_t build_launch(const ecb_dispatch_cfg & c, uint8_t * area, uint32_t area_
         if (ecb::build_dynamic_ecb_list_2chunk(area, area_size) == 0) {
             return false;
         }
+        // h817 — the static descriptor's word0 command nibble: the claim emits
+        // ECB_CMD_STATIC_DESC_V2 (4), but every card-proven MME carrier emits
+        // ECB_CMD_SFG (5) (h336's golden, h495's hard-forced `(w0&~0xF)|5`, and
+        // the captured h383_base.bin static chunk). No card run has ever
+        // executed an MME 2-chunk list with nibble 4. GGML_GAUDI_MME_STATIC_OPCODE
+        // =sfg|5 selects 5; unset/any other => 4 (the shipped byte-identical path).
+        const char * sfg = std::getenv("GGML_GAUDI_MME_STATIC_OPCODE");
+        const uint32_t static_op =
+            (sfg != nullptr && (std::strcmp(sfg, "sfg") == 0 || std::strcmp(sfg, "5") == 0))
+                ? ggml::gaudi::ECB_CMD_SFG : ggml::gaudi::ECB_CMD_STATIC_DESC_V2;
         if (ecb::build_static_pair_2chunk(area + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
                                           area_size - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, c.cb_size,
-                                          c.recipe_base_index, c.recipe_base_offset) == 0) {
+                                          c.recipe_base_index, c.recipe_base_offset, static_op) == 0) {
             return false;
         }
     } else {
