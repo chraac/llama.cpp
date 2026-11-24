@@ -90,7 +90,9 @@ enum seg : int {
     l_pre_deps  = 0,  // launcher: pass start + the batch_writers_ dependency scan
     l_pre_idx,        // launcher: oseq + group_cs + the dep-index build (batch_push_data)
     l_pre_plan,       // launcher: the partition-plan build (the part_list loop)
-    l_pre_total,      // the whole l_pre interval (start -> start of the CB build)
+    l_pre_emit,       // launcher: arena_key_desc + the cache lookup + build_program + align
+    l_pre_parts,      // launcher: the per-partition copy/patch/arena-push/publish loop
+    l_pre_total,      // start -> the CB build (kept for continuity with the h579 record)
     nseg
 };
 
@@ -149,7 +151,8 @@ void emit() {
     if (!s.on || s.out == nullptr || s.n == 0) {
         return;
     }
-    static const char * names[nseg] = { "l_pre_deps", "l_pre_idx", "l_pre_plan", "l_pre_total" };
+    static const char * names[nseg] = { "l_pre_deps", "l_pre_idx", "l_pre_plan", "l_pre_emit",
+                                        "l_pre_parts", "l_pre_total" };
     FILE *              f           = s.out;
     fprintf(f, "#h579 l_pre internal split, cyc/us %.3f\n", s.cyc_per_us);
     fprintf(f, "seg,op,n");
@@ -1527,6 +1530,7 @@ class hlthunk_launcher final : public launcher {
                         build_cache_[key].push_back(std::move(c));
                     }
                 }
+                h579_mark(ggml::gaudi::h579::l_pre_emit);
                 const uint32_t  cb_size    = hit != nullptr ? (uint32_t) hit->bytes.size()
                                                             : (uint32_t) prog.bytes().size();
                 const uint32_t  slot_bytes = (uint32_t) ((cb_size + img_slot_ - 1) & ~(img_slot_ - 1u));
@@ -1653,6 +1657,7 @@ class hlthunk_launcher final : public launcher {
                     }
                     built++;
                 }
+                h579_mark(ggml::gaudi::h579::l_pre_parts);
             }
         }
         if (batch_) {
