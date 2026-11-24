@@ -268,6 +268,8 @@ static const gaudi_hlthunk_state & gaudi_hlthunk_state_get() {
         // NB: env vars set-but-empty are ignored — dlopen("") returns the
         // main program's own handle, which would (before the wrappers went
         // hidden) resolve every pfn to our own wrappers = infinite recursion
+        // TODO(h888): std::array<std::string, 4> (or a std::vector) -- filled
+        // once at load, so the fixed array buys nothing.
         std::string candidates[4];
         int         ncandidates = 0;
 

@@ -244,6 +244,8 @@ struct sm_replay_pair {
 };
 
 // one captured program: the qid scal submitted it on plus its writes
+// TODO(h888): the pointer+count pair is a non-owning view; a const
+// std::vector<sm_replay_pair> * would be the STL form (C++17 -- no std::span).
 struct sm_replay_program {
     uint32_t            qid;
     const sm_replay_pair * pairs;

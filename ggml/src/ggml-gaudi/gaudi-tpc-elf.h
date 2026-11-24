@@ -80,6 +80,8 @@ private:
 struct tpc_elf {
     tpc_program_header_v20 header;
 
+    // TODO(h888): a std::string_view would carry these two fields in one;
+    // load-time only, so the call sites pay nothing.
     const uint8_t * tpc_binary      = nullptr;  // .text — uploaded to the device
     uint32_t        tpc_binary_size = 0;
 

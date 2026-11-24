@@ -1205,24 +1205,38 @@ class hlthunk_launcher final : public launcher {
                     // This is the chunk-count diet: a decode pass was 300+
                     //    chunks and flushed at the 256 cap.
                     if (wait_idx_kernel_ != nullptr) {
-                        std::vector<uint32_t> widx;
-                        // S26: the same dependencies as producer QUEUES — what a
-                        // fence arm can name instead of a word list. A monitor
-                        // sees only its own dcore's SOBs, so anything off this
-                        // dcore keeps the spin.
-                        std::vector<uint32_t> pq;
-                        // h68: the target count for each producer queue — the
-                        // MAX over the deps that reference it, because a
-                        // consumer needs every dep done and the values only rise
-                        std::vector<uint32_t> pq_end;
-                        // h73: the DRIVER-wait carrier needs EVERY producer queue,
-                        // cross-dcore included — the driver owns the sequencing, so
-                        // the monitor's one-dcore restriction does not apply.
-                        std::vector<uint32_t> pq_all;
-                        bool                  cross = false;
+                        // L9: the producer-QUEUE analysis below (pq, pq_end,
+                        // pq_all, cross) is read only by the S26 fence gate and
+                        // the h73 driver carrier, and both are off unless their
+                        // knobs say otherwise -- gate_ok and order_forward_arm
+                        // require order_fence_, the carrier requires
+                        // order_drv_wait_. On the shipped path none of it is
+                        // used, yet it cost two order_op_end_ probes plus two
+                        // order_launch_idx_ probes per (dep, dep-partition),
+                        // re-run for every consuming partition. Measured: the
+                        // plan segment was 7.36 us/launch, 67 % of the build row
+                        // (decode-optimizations.md 2.6.1). widx and carry are
+                        // all the spin path needs.
+                        const bool            need_pq = order_fence_ || order_drv_wait_ || order_wdump_on();
+                        std::vector<uint32_t> & widx    = dep_widx_;
+                        std::vector<uint32_t> & pq      = dep_pq_;
+                        std::vector<uint32_t> & pq_end  = dep_pq_end_;
+                        std::vector<uint32_t> & pq_all  = dep_pq_all_;
+                        widx.clear();
+                        pq.clear();
+                        pq_end.clear();
+                        pq_all.clear();
+                        bool cross = false;
+                        // one probe for the whole partition (was two per dep)
+                        std::set<uint32_t> * waited = nullptr;
+                        {
+                            const auto itw = batch_waited_.find(qid);
+                            if (itw != batch_waited_.end()) {
+                                waited = &itw->second;
+                            }
+                        }
                         for (uint32_t dep : deps) {
-                            if (batch_waited_.count(qid) != 0 &&
-                                batch_waited_[qid].count(dep) != 0) {
+                            if (waited != nullptr && waited->count(dep) != 0) {
                                 continue;
                             }
                             const batch_op_rec & rec = batch_op_recs_[dep];
@@ -1234,6 +1248,9 @@ class hlthunk_launcher final : public launcher {
                                     continue;  // same queue: FIFO already orders it
                                 }
                                 widx.push_back(base + p);
+                                if (!need_pq) {
+                                    continue;
+                                }
                                 {
                                     const uint32_t qa = rec.qids[p];
                                     if (std::find(pq_all.begin(), pq_all.end(), qa) == pq_all.end()) {
@@ -1244,8 +1261,9 @@ class hlthunk_launcher final : public launcher {
                                     cross = true;
                                 } else {
                                     const uint32_t q   = rec.qids[p];
-                                    const uint32_t end = order_op_end_count(dep, q) != 0
-                                                             ? order_op_end_count(dep, q)
+                                    const uint32_t oec = order_op_end_count(dep, q);
+                                    const uint32_t end = oec != 0
+                                                             ? oec
                                                              : (order_launch_idx_.count(q) ? order_launch_idx_[q] : 1u);
                                     const auto     it = std::find(pq.begin(), pq.end(), q);
                                     if (it == pq.end()) {
@@ -1257,7 +1275,10 @@ class hlthunk_launcher final : public launcher {
                                     }
                                 }
                             }
-                            batch_waited_[qid].insert(dep);
+                            if (waited == nullptr) {
+                                waited = &batch_waited_[qid];  // std::map: refs stay valid
+                            }
+                            waited->insert(dep);
                         }
                         // h29: this chunk publishes whatever the last chunk on
                         // this queue left pending, BEFORE it spins — a queue
@@ -1271,7 +1292,7 @@ class hlthunk_launcher final : public launcher {
                         // *publish* a later chunk carries? Host-side data: print
                         // the W's position and each producer queue's last launch
                         // chunk, so the reading needs no card state.
-                        if (env_on("GGML_GAUDI_ORDER_WDUMP")) {
+                        if (order_wdump_on()) {
                             fprintf(stderr, "[s26-w] W@%u cq%u n=%zu",
                                     (uint32_t) batch_chunks_.size(), qid, pq.size());
                             for (size_t k = 0; k < pq.size(); k++) {
@@ -2212,6 +2233,17 @@ class hlthunk_launcher final : public launcher {
     // faster and NOT deterministic on this part; see the card result in
     // h4-next-plan §6). The two interoperate — both use the same mailbox
     // words — so a half-migrated pass is still ordered.
+    // L9: the per-partition dep-wait scratch, reused across launches (was four
+    // fresh std::vector per partition -- twelve allocations per MUL_MAT)
+    std::vector<uint32_t> dep_widx_;
+    std::vector<uint32_t> dep_pq_;
+    std::vector<uint32_t> dep_pq_end_;
+    std::vector<uint32_t> dep_pq_all_;
+    static bool order_wdump_on() {
+        static const bool on = env_on("GGML_GAUDI_ORDER_WDUMP");
+        return on;
+    }
+
     bool     batch_sync_kernel_ = false;
     uint64_t batch_sram_va_   = 0;      // SRAM base of the pass image
     uint32_t batch_sram_used_ = 0;      // bytes used in this pass
