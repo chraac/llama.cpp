@@ -1037,6 +1037,13 @@ class hlthunk_launcher final : public launcher {
         std::vector<hlthunk_session::cb_at> chunks;
         uint32_t                            built = 0;  // partitions actually built
         std::vector<uint32_t>               cur_qids;   // this op's partition queues
+        // h861: this op's partition SO slots, captured alongside cur_qids because
+        // the local part_list goes out of scope when the build block closes (the
+        // batch_word push below runs after it). Same index as cur_qids — both are
+        // pushed once per part_list entry, in order — so cur_so_addrs[p] is the SO
+        // slot of the partition that cur_qids[p] names. Only filled under
+        // PUBLISH_WITNESS; empty (and never read) otherwise.
+        std::vector<uint32_t>               cur_so_addrs;
 
         // Publish each dependency we are about to wait on. This is the first
         // moment the pass knows the edge exists, and the producer's chunks are
@@ -1626,6 +1633,12 @@ class hlthunk_launcher final : public launcher {
                     // (chunk carrier: the publish word is pushed later, when and
                     // only if an op in this pass turns out to wait on it)
                     cur_qids.push_back(p.qid);
+                    if (publish_witness_) {
+                        // h861: part_list[p] is this partition's SO slot; keep it
+                        // alongside the queue so the witness can read the SOB the
+                        // TPC writes when this partition's descriptor completes.
+                        cur_so_addrs.push_back(p.so_addr);
+                    }
                     built++;
                 }
             }
@@ -1673,8 +1686,14 @@ class hlthunk_launcher final : public launcher {
             // words so the pass-level wait can target them instead of the CS.
             if (batch_wait_words_) {
                 for (uint32_t p = 0; p < (uint32_t) cur_qids.size(); p++) {
+                    // h861: carry the partition's own SO slot for the publish
+                    // witness (captured at the cur_qids push above — part_list is
+                    // out of scope here). Same index; 0 when the witness is off,
+                    // where the field is never read.
+                    const uint32_t so_addr = (publish_witness_ && p < cur_so_addrs.size())
+                                                 ? cur_so_addrs[p] : 0u;
                     batch_build_words_.push_back({ slot_base + (uint64_t) p * sizeof(int32_t),
-                                                   cur_qids[p], batch_op, p });
+                                                   cur_qids[p], batch_op, p, so_addr });
                 }
             }
             batch_op_recs_.push_back({ built, slot_base, std::move(cur_qids), !batch_pub_tpc_ });
@@ -2903,6 +2922,18 @@ class hlthunk_launcher final : public launcher {
             batch_wait_words_ = strcmp(v, "words") == 0;
         }
         batch_wait_trace_ = env_on("GGML_GAUDI_BATCH_WAIT_TRACE");
+        // h861: the publish witness. When the pass word-drain sticks, read each
+        // stuck partition's own SO slot (captured in batch_word.so_addr) over the
+        // debug path: the TPC writes/increments that SOB when its descriptor
+        // completes. An UNCHANGED SOB is strong evidence the chunk never ran
+        // (NEVER-EXECUTED); a CHANGED one is the weaker signal — h661 found the
+        // in-band SOB increment is NOT ordered after the engine/DMA, so a store
+        // may still be unordered even when the SOB moved. Default off: it records
+        // nothing, reads nothing, and the wait path is byte-identical.
+        // Explicit "0" is OFF (env_on treats "0" as ON); unset/empty is OFF too.
+        if (const char * v = getenv("GGML_GAUDI_PUBLISH_WITNESS"); v != nullptr && v[0] != '\0') {
+            publish_witness_ = strcmp(v, "0") != 0;
+        }
         if (batch_wait_words_ && !(pub_behalf_ && pub_op_ && batch_pub_tpc_)) {
             GGML_LOG_INFO("ggml-gaudi: batch: WAIT=words needs publish-on-behalf with op chunks "
                           "(publish-on-behalf %d, op half %d, tpc publish %d); keeping the CS wait\n",
@@ -4448,6 +4479,28 @@ class hlthunk_launcher final : public launcher {
                                        (unsigned long long) w.va, v, want);
                     }
                 }
+                if (publish_witness_) {
+                    // h861: the SO witness. Each partition has its own SO slot,
+                    // which its TPC writes/increments when the descriptor
+                    // completes — so reading it after the drain separates "chunk
+                    // never dispatched" (SOB unchanged) from "descriptor ran but
+                    // the store never landed" (SOB changed). Read the same
+                    // 0x1000007F aperture the [s26-sob] block uses, one line per
+                    // stuck partition. Caveat (h661): the in-band SOB increment is
+                    // NOT ordered after the engine/DMA, so an unchanged SOB is the
+                    // strong signal (never ran) while a changed one is weaker (ran,
+                    // the store may still be unordered).
+                    for (const batch_word & w : batch_inflight_words_) {
+                        if (buf[(size_t) ((w.va - lo) / sizeof(int32_t))] == want) {
+                            continue;
+                        }
+                        uint32_t       sob = 0;
+                        const bool     r   = order_dbg_read(0x1000007F00000000ull | w.so_addr, &sob);
+                        fprintf(stderr, "[h861-sob] op %u part %u qid %u so 0x%08x -> %u%s\n",
+                                w.op, w.part, w.qid, w.so_addr, r ? sob : 0u,
+                                r ? "" : " [read failed]");
+                    }
+                }
                 return false;
             }
             usleep(50);
@@ -5167,9 +5220,11 @@ class hlthunk_launcher final : public launcher {
         uint32_t qid;   // the queue whose producer writes it
         uint32_t op;    // pass-local op index
         uint32_t part;  // which partition of the op
+        uint32_t so_addr;  // h861: the partition's own SO slot (0 unless PUBLISH_WITNESS)
     };
     bool                     batch_wait_words_    = false;  // GGML_GAUDI_BATCH_WAIT=words
     bool                     batch_wait_trace_    = false;  // GGML_GAUDI_BATCH_WAIT_TRACE=1
+    bool                     publish_witness_     = false;  // GGML_GAUDI_PUBLISH_WITNESS (h861)
     bool                     claim_scoped_drain_  = false;  // GGML_GAUDI_CLAIM_SCOPED_DRAIN=1 (h840)
     int32_t                  batch_one_           = 1;       // the non-arena publish target
     std::vector<batch_word>  batch_build_words_;             // words appended while building the pass

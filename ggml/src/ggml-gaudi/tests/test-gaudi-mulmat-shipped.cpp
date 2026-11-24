@@ -472,6 +472,125 @@ static void run_multi_op(const char * label, uint32_t n, uint32_t k, uint32_t n_
     EXPECT_GT(nz, (size_t) 0) << label << ": the claim's output is all-zero/NaN — it did not compute";
 }
 
+// h861 Item 2: the SINGLE-OP variant of run_multi_op — the SAME op-0 MUL_MAT
+// (the shipped claim) with the trailing ADD removed, so the claim is the graph's
+// last (and only) op. It answers the launch trace's question: with op 0 no
+// longer sharing its pass with the ADD, do all its partitions publish (the
+// launcher's [gaudi-h667-word] lines, and [h861-sob] when PUBLISH_WITNESS is
+// set), or do the same 12 stick? It prints the same per-partition publish words
+// (from the launcher) and a PASS(0/0) verdict as the two-op fixture; n/k/n_tok
+// are identical. It is its own function per the one-function-per-ELF rule.
+static void run_multi_op_noadd(const char * label, uint32_t n, uint32_t k, uint32_t n_tok) {
+    const char * dt_env = getenv("GGML_GAUDI_MME_DT");
+    ASSERT_TRUE(dt_env == nullptr || dt_env[0] == '\0' || strcmp(dt_env, "bf16") != 0)
+        << "the multi-op fixture is the fp16 seam; do not set GGML_GAUDI_MME_DT=bf16";
+    ASSERT_NE(getenv("GGML_GAUDI_MME_MUL_MAT"), nullptr)
+        << "set GGML_GAUDI_MME_MUL_MAT=1 or the seam is a no-op and this tests the TPC path";
+    printf("[MULMAT %s] multi-op fixture n=%u k=%u n_tok=%u (claim MUL_MAT only, NO trailing ADD)\n",
+           label, n, k, n_tok);
+
+    ggml_backend_t backend = ggml_backend_gaudi_init(0);
+    ASSERT_NE(backend, nullptr) << "no gaudi device 0 (card-only; the stub has no real launcher)";
+    ggml_backend_dev_t         dev  = ggml_backend_get_device(backend);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ASSERT_NE(buft, nullptr);
+
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 10 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+    ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, n);
+    ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tok);
+    ggml_tensor * dst = ggml_mul_mat(ctx, w, x);   // the SHIPPED claim intercepts this
+    ggml_set_name(dst, "claim_mm");
+    ASSERT_EQ(dst->type, GGML_TYPE_F32);
+    ASSERT_TRUE(ggml_is_contiguous(dst));
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    ASSERT_NE(buf, nullptr) << "device tensor allocation failed";
+
+    const size_t a_elems = (size_t) k * n_tok;
+    const size_t b_elems = (size_t) k * n;
+    const size_t c_elems = (size_t) n * n_tok;
+
+    // fp16-arm operands, identical to run_multi_op / run_axis (sparse small
+    // integers, exact in fp16, plus one NaN column at token 0), so the CPU
+    // reference below is finite-exact and the verdict is a real check.
+    std::vector<float>    x32(a_elems);
+    std::vector<uint16_t> w16(b_elems);
+    const uint32_t MOD = 16;
+    for (uint32_t t = 0; t < n_tok; ++t) {
+        for (uint32_t kk = 0; kk < k; ++kk) {
+            const size_t idx = (size_t) kk + (size_t) t * k;
+            x32[idx] = (t == 0) ? ((kk == 0) ? NAN : 0.0f)
+                                : (((kk + t) % MOD == 0) ? 1.0f : 0.0f);
+        }
+    }
+    for (uint32_t o = 0; o < n; ++o) {
+        for (uint32_t kk = 0; kk < k; ++kk) {
+            w16[(size_t) kk + (size_t) o * k] =
+                ((kk + o) % MOD == 0) ? ggml_fp32_to_fp16(1.0f) : ggml_fp32_to_fp16(0.0f);
+        }
+    }
+    ggml_backend_tensor_set(w, w16.data(), 0, b_elems * sizeof(uint16_t));
+    ggml_backend_tensor_set(x, x32.data(), 0, a_elems * sizeof(float));
+
+    // single-node graph: the MUL_MAT (the claim) is the pass's last op.
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, dst);
+    ASSERT_EQ(ggml_graph_n_nodes(gf), 1) << "expected the 1-op graph (MUL_MAT only)";
+    const enum ggml_status st = ggml_backend_graph_compute(backend, gf);
+    ASSERT_EQ(st, GGML_STATUS_SUCCESS) << "graph_compute failed (claim returned false -> TPC fallback? see stderr)";
+    // explicit drain: the pass-completion wait lands HERE; a word that never
+    // reached its target stalls here and is logged by the launcher.
+    ggml_backend_synchronize(backend);
+
+    std::vector<float> got_dst(c_elems);
+    ggml_backend_tensor_get(dst, got_dst.data(), 0, c_elems * sizeof(float));
+
+    // CPU reference: the fp16 pipeline (round A/B to f16, f32 accumulate over k,
+    // round to f16 as the C store does, widen) — exactly run_axis's fp16 arm.
+    // On these exact-integer operands it is exact, so the claim's output matches
+    // it bit-for-bit (NaN token aside) and the PASS(0/0) verdict is meaningful.
+    std::vector<float> w32(b_elems);
+    ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(w16.data()), w32.data(), (int64_t) b_elems);
+    std::vector<float> ref(c_elems);
+    for (uint32_t o = 0; o < n; ++o) {
+        const float * wrow = w32.data() + (size_t) o * k;
+        for (uint32_t t = 0; t < n_tok; ++t) {
+            const float * xrow = x32.data() + (size_t) t * k;
+            float acc = 0.0f;
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                acc += wrow[kk] * ggml_fp16_to_fp32(ggml_fp32_to_fp16(xrow[kk]));
+            }
+            ref[(size_t) t * n + o] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(acc));
+        }
+    }
+
+    const classify_result cd = classify(got_dst.data(), ref.data(), c_elems);
+    size_t nz = 0;
+    for (size_t i = 0; i < c_elems; ++i) {
+        if (std::isfinite(got_dst[i]) && got_dst[i] != 0.0f) {
+            ++nz;
+        }
+    }
+    printf("[MULMAT %s] no-add: dst vs f16-pipeline ref total=%zu bit_equal=%zu both_finite=%zu "
+           "one_finite=%zu nan_both=%zu (nonzero finite dst=%zu)\n",
+           label, cd.total, cd.bit_equal, cd.both_finite, cd.one_finite, cd.nan_both, nz);
+    report(label, cd);
+    printf("[MULMAT %s] confirm the SHIPPED claim ran: grep stderr for 'mme-mulmat seam ENGAGED'\n", label);
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+
+    EXPECT_TRUE(cd.pass()) << label << ": the claim output does not match the f16 pipeline reference";
+    EXPECT_GT(nz, (size_t) 0) << label << ": the claim's output is all-zero/NaN — it did not compute";
+}
+
 }  // namespace
 
 // N axis: 512 x 17408 x 5120  (n_tok=512, n=17408, k=5120)
@@ -483,4 +602,11 @@ TEST(GaudiMulMatShipped, AxisK_512x5120x17408) { run_axis("AXIS_K", 5120, 17408,
 // h839: the multi-op publish fixture — the claim followed by a plain TPC op, in
 // the same graph, at the known-good MME carrier shape {m=512, n=5120, k=5120}.
 TEST(GaudiMulMatShipped, MultiOp_Publish_F16_512x5120x5120) { run_multi_op("MULTIOP", 5120, 5120, 512); }
+
+// h861 Item 2: the same claim with the trailing ADD removed (a single-op graph),
+// so op 0 is the pass's last op. Does every partition publish, or do the same 12
+// stick? Same n/k/n_tok, its own TEST and body.
+TEST(GaudiMulMatShipped, MultiOp_Publish_F16_512x5120x5120_NoAdd) {
+    run_multi_op_noadd("MULTIOP_NOADD", 5120, 5120, 512);
+}
 
