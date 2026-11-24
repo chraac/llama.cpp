@@ -1105,6 +1105,10 @@ struct ggml_backend_gaudi_context {
             // is not in the chunk list, so storing it would ship an incomplete pass.
             if (!gaudi_holds_armed()) {
                 ctx->launcher->pass_cache_store(pass_key, std::move(pass_words));
+            } else {
+                // Counted, not stored: the guard above is unchanged.
+                ctx->launcher->pass_cache_note_refused(
+                    ::ggml::gaudi::pass_cache_refused_holds);
             }
         }
         // S20: close the graph without retiring its last pass. The host then

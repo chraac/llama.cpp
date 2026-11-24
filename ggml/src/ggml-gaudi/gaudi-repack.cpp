@@ -629,6 +629,14 @@ void repack_release_allocs(int fd, std::vector<repack_alloc> allocs) {
     }
 }
 
+// L10: how many times any plane has been created or released. A prepared pass may
+// only be stored when its build created none (a build that creates one has a side
+// effect a replay would skip -- the gate's quantized-weight failures), and every
+// stored pass is invalidated when this moves (a freed plane's VA can be re-used).
+// Declared here, before its first use in repack_release(); gaudi_repack_generation()
+// below reads it through the enclosing namespace.
+uint64_t repack_generation_v = 0;
+
 void repack_release(int fd, repack_entry & e) {
     repack_release_allocs(fd, e.allocs);
     e = repack_entry{};
@@ -702,14 +710,6 @@ namespace ggml::gaudi {
 // and the f16 prefill-GEMM transpose the dispatch calls directly.
 // device allocation + mapping for a repack copy, sub-allocated from the
 // device's bump arena; empty on failure. Caller holds ar.mu.
-namespace {
-// L10: how many times any plane has been created or released. A prepared pass may
-// only be stored when its build created none (a build that creates one has a side
-// effect a replay would skip -- the gate's quantized-weight failures), and every
-// stored pass is invalidated when this moves (a freed plane's VA can be re-used).
-uint64_t repack_generation_v = 0;
-}  // namespace
-
 uint64_t gaudi_repack_generation() {
     return repack_generation_v;
 }

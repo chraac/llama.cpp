@@ -181,6 +181,18 @@ inline uint32_t gaudi_so_addr(uint32_t dcore, uint32_t slot) {
     return 0xFC1006D8u + (dcore < 4 ? dcore : 0u) * 0x200000u + slot * 8u;
 }
 
+// L10 instrumentation: why a prepared-pass store was refused. The launcher
+// counts these so the exit census can say which gate is actually stopping the
+// cache from filling, rather than lumping every refusal together. `holds` is
+// reported by the caller (graph_compute) because the hold guard lives there;
+// the other three are decided inside the launcher.
+enum pass_cache_refusal {
+    pass_cache_refused_holds    = 0,  // a held launch would ship an incomplete pass
+    pass_cache_refused_repack   = 1,  // the build created/freed a repack plane
+    pass_cache_refused_midgraph = 2,  // the graph flushed mid-build (several passes)
+    pass_cache_refused_caps     = 3,  // the word record exceeds the table's caps
+};
+
 class launcher {
   public:
     virtual ~launcher() = default;
@@ -308,6 +320,10 @@ class launcher {
         (void) key;
         (void) words;
     }
+    // L10 instrumentation: the caller refused to store before the launcher's
+    // own checks ran (pass_cache_refusal above). Counted only; the shipped
+    // path never calls it and the default is a no-op.
+    virtual void pass_cache_note_refused(int reason) { (void) reason; }
 
     // Does a pass that has been submitted but not yet drained still read or
     // write any byte of [addr, addr + bytes)? A host-mediated access to that

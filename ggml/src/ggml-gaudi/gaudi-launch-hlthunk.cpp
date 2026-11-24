@@ -43,6 +43,7 @@
 #include "gaudi-cb.h"
 #include "gaudi-arc-cmds.h"    // S26: qid -> QMAN ARC (the fence's DCCM window)
 #include "gaudi-prof.h"
+#include "gaudi-repack.h"          // L10: gaudi_repack_generation() (repack side-effect stamp)
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-scal-init.h"   // S26: the QMAN DCCM window the fence lives in
 #include "gaudi-scal-operands.h"  // h700: seam-on scratch allocations from global_hbm
@@ -554,6 +555,23 @@ class hlthunk_launcher final : public launcher {
                         (unsigned long long) pass_cache_hits_,
                         (unsigned long long) pass_cache_misses_,
                         (unsigned long long) pass_cache_stores_, pass_cache_.size());
+                // L10 v2: what the OFF and ON arms actually submit, and why a
+                // store was refused. The +20.5 % at a 0.1 % hit rate cannot be
+                // replay, so `submitted` is the discriminator: if ON submits
+                // fewer chunks for the same tokens the speed-up is skipped
+                // work; if it submits the same, the gain came from elsewhere.
+                // `graphs` is the denominator (pass_cache_graph_begin calls).
+                fprintf(stderr,
+                        "[gaudi-timing] --- L10 pass cache v2: %llu graphs, submitted %llu chunks,"
+                        " %llu ops over %llu flushes; refused: %llu holds, %llu repack-gen,"
+                        " %llu mid-graph, %llu caps ---\n",
+                        (unsigned long long) pass_cache_graphs_,
+                        (unsigned long long) flush_chunks_, (unsigned long long) flush_ops_,
+                        (unsigned long long) flush_count_,
+                        (unsigned long long) pass_cache_refused_holds_,
+                        (unsigned long long) pass_cache_refused_repack_,
+                        (unsigned long long) pass_cache_refused_midgraph_,
+                        (unsigned long long) pass_cache_refused_caps_);
             }
         }
         if (env_on("GGML_GAUDI_OP_TRACE")) {
@@ -2051,6 +2069,13 @@ class hlthunk_launcher final : public launcher {
         pass_cache_key_ = 0;
         pass_cache_words_.clear();
         pass_cache_flushes_ = 0;
+        pass_cache_graphs_++;
+        // L10: the repack generation at graph entry. A build that creates or
+        // frees a plane is NOT side-effect free (replay would skip the ensure),
+        // so a store is refused if this moved during the build. Every stored
+        // entry also carries the stamp: a freed plane's VA can be re-used, which
+        // is the same hazard the arena `gen`/`base` rule already guards.
+        pass_cache_gen_begin_ = gaudi_repack_generation();
     }
 
     int pass_cache_replay(uint64_t key, const std::vector<uint64_t> & words) override {
@@ -2059,6 +2084,10 @@ class hlthunk_launcher final : public launcher {
         }
         const auto it = pass_cache_.find(key);
         if (it != pass_cache_.end()) {
+            // L10: the repack table must not have moved since the entry was
+            // built. If it has, a plane VA the chunks read may name a different
+            // plane now -- refuse the entry rather than replay a stale plan.
+            const uint64_t gen_repack = gaudi_repack_generation();
             for (const pass_cache_entry & e : it->second) {
                 // The chunk VAs are arena offsets. A reset moves every one of
                 // them and is also what bumps `gen`; the window check rejects a
@@ -2066,6 +2095,9 @@ class hlthunk_launcher final : public launcher {
                 // in an append-only arena, but the check costs nothing).
                 if (e.gen != arena_resets_ || e.base != arena_sram_va_) {
                     continue;
+                }
+                if (e.gen_repack != gen_repack) {
+                    continue;  // a plane was created/freed since this pass was built
                 }
                 if (e.words != words) {
                     continue;  // the key is a candidate; the record is the verdict
@@ -2113,10 +2145,30 @@ class hlthunk_launcher final : public launcher {
         // A graph that flushed mid-build is several passes. This cache holds one
         // pass per graph, so refuse rather than replay half a graph.
         if (pass_cache_flushes_ != 0) {
+            pass_cache_refused_midgraph_++;
+            return;
+        }
+        // L10: the build must not have created or freed a repack plane. A
+        // quantized weight's private plane is ensured lazily INSIDE the
+        // dispatch, and a replay skips that ensure (the gate's q8_0/q4_K/q5_K
+        // ERR ~2.0). A build that touches the repack table is not side-effect
+        // free, so it is not a legal pass to keep.
+        if (gaudi_repack_generation() != pass_cache_gen_begin_) {
+            pass_cache_refused_repack_++;
             return;
         }
         pass_cache_key_   = key;
         pass_cache_words_ = std::move(words);
+    }
+
+    void pass_cache_note_refused(int reason) override {
+        switch (reason) {
+            case pass_cache_refused_holds:    pass_cache_refused_holds_++;    break;
+            case pass_cache_refused_repack:   pass_cache_refused_repack_++;   break;
+            case pass_cache_refused_midgraph: pass_cache_refused_midgraph_++; break;
+            case pass_cache_refused_caps:     pass_cache_refused_caps_++;     break;
+            default: break;
+        }
     }
 
     // Does a submitted-but-not-retired pass still read or write this range?
@@ -4754,6 +4806,16 @@ class hlthunk_launcher final : public launcher {
         if (!batch_publish_tails()) {
             return -1;
         }
+        // L10 census: what this flush actually submits. Counted after the tail
+        // signals are appended so it matches the chunk list the submit below
+        // uses. Summed over EVERY flush (including replayed ones), so an
+        // OFF-vs-ON comparison is chunk-for-chunk: if ON submits fewer chunks
+        // for the same tokens the speed-up is skipped work, and if it submits
+        // the same the gain came from somewhere else. Maintained
+        // unconditionally (three adds), but only printed when the knob is on.
+        flush_chunks_ += batch_chunks_.size();
+        flush_ops_    += batch_ops_;
+        flush_count_++;
         // S13 probe: hash the staged pass image so the same pass in two
         // consecutive tokens can be compared byte for byte. The whole S13
         // premise ("decode re-runs the same graph, so the image repeats and
@@ -5198,34 +5260,43 @@ class hlthunk_launcher final : public launcher {
         // is non-zero. `inflight_ranges_` holds this pass's operand ranges here
         // (the swap above, or already, with cross-graph overlap off), which is
         // what a host copy must drain against on a replay.
-        if (ok && pass_store_key != 0 && !batch_chunks_.empty() &&
-            pass_store_words.size() <= pass_cache_max_words &&
-            pass_cache_words_total_ + pass_store_words.size() <= pass_cache_max_total_words) {
-            pass_cache_entry e;
-            e.gen    = arena_resets_;
-            e.base   = arena_sram_va_;
-            e.ops    = batch_ops_;
-            e.words  = std::move(pass_store_words);
-            e.chunks = batch_chunks_;
-            e.ranges = std::move(pass_store_ranges);
-            if (pass_cache_.size() >= pass_cache_max_keys) {
-                pass_cache_.clear();
-                pass_cache_words_total_ = 0;
-            }
-            std::vector<pass_cache_entry> & bucket = pass_cache_[pass_store_key];
-            if (bucket.size() >= pass_cache_max_per_key) {
-                pass_cache_words_total_ -= bucket.front().words.size();
-                bucket.erase(bucket.begin());
-            }
-            pass_cache_words_total_ += e.words.size();
-            bucket.push_back(std::move(e));
-            pass_cache_stores_++;
-            if (pass_cache_stores_ == 1 || (pass_cache_stores_ & 255) == 0) {
-                fprintf(stderr, "[gaudi-pass-cache] %llu pass(es) stored, %llu hits,"
-                                " %llu misses, %zu keys\n",
-                        (unsigned long long) pass_cache_stores_,
-                        (unsigned long long) pass_cache_hits_,
-                        (unsigned long long) pass_cache_misses_, pass_cache_.size());
+        if (ok && pass_store_key != 0 && !batch_chunks_.empty()) {
+            if (pass_store_words.size() > pass_cache_max_words ||
+                pass_cache_words_total_ + pass_store_words.size() > pass_cache_max_total_words) {
+                pass_cache_refused_caps_++;
+            } else if (gaudi_repack_generation() != pass_cache_gen_begin_) {
+                // Re-checked here as well as in pass_cache_store(): a held
+                // flush between the arming call and this flush can create a
+                // plane, and the store must not outlive a repack-table move.
+                pass_cache_refused_repack_++;
+            } else {
+                pass_cache_entry e;
+                e.gen        = arena_resets_;
+                e.base       = arena_sram_va_;
+                e.gen_repack = gaudi_repack_generation();
+                e.ops        = batch_ops_;
+                e.words      = std::move(pass_store_words);
+                e.chunks     = batch_chunks_;
+                e.ranges     = std::move(pass_store_ranges);
+                if (pass_cache_.size() >= pass_cache_max_keys) {
+                    pass_cache_.clear();
+                    pass_cache_words_total_ = 0;
+                }
+                std::vector<pass_cache_entry> & bucket = pass_cache_[pass_store_key];
+                if (bucket.size() >= pass_cache_max_per_key) {
+                    pass_cache_words_total_ -= bucket.front().words.size();
+                    bucket.erase(bucket.begin());
+                }
+                pass_cache_words_total_ += e.words.size();
+                bucket.push_back(std::move(e));
+                pass_cache_stores_++;
+                if (pass_cache_stores_ == 1 || (pass_cache_stores_ & 255) == 0) {
+                    fprintf(stderr, "[gaudi-pass-cache] %llu pass(es) stored, %llu hits,"
+                                    " %llu misses, %zu keys\n",
+                            (unsigned long long) pass_cache_stores_,
+                            (unsigned long long) pass_cache_hits_,
+                            (unsigned long long) pass_cache_misses_, pass_cache_.size());
+                }
             }
         }
         pass_cache_flushes_++;
@@ -5479,8 +5550,9 @@ class hlthunk_launcher final : public launcher {
     // `gen`/`base` are the arena generation and SRAM base the VAs were built
     // against; an arena reset bumps the generation and clears the table.
     struct pass_cache_entry {
-        uint64_t                                gen  = 0;  // arena_resets_ at build
-        uint64_t                                base = 0;  // arena_sram_va_ at build
+        uint64_t                                gen        = 0;  // arena_resets_ at build
+        uint64_t                                base       = 0;  // arena_sram_va_ at build
+        uint64_t                                gen_repack = 0;  // repack planes at build (L10)
         uint32_t                                ops  = 0;  // ops the pass held (trace only)
         std::vector<uint64_t>                   words;     // exact node-list record
         std::vector<hlthunk_session::cb_at>     chunks;    // the finished chunk list
@@ -5490,9 +5562,20 @@ class hlthunk_launcher final : public launcher {
     uint64_t              pass_cache_key_   = 0;      // store armed for this key (0 = none)
     std::vector<uint64_t> pass_cache_words_;          // ... and its record
     uint32_t              pass_cache_flushes_ = 0;    // batch_flush() calls this graph
+    uint64_t              pass_cache_gen_begin_ = 0;  // repack generation at graph entry
+    uint64_t              pass_cache_graphs_  = 0;    // graphs that entered the pass-cache path
     uint64_t              pass_cache_hits_    = 0;
     uint64_t              pass_cache_misses_  = 0;
     uint64_t              pass_cache_stores_  = 0;
+    // refused stores, by reason (pass_cache_refusal); the L10 census prints them
+    uint64_t              pass_cache_refused_holds_    = 0;
+    uint64_t              pass_cache_refused_repack_   = 0;
+    uint64_t              pass_cache_refused_midgraph_ = 0;
+    uint64_t              pass_cache_refused_caps_     = 0;
+    // every flush's submitted chunks/ops (the OFF-vs-ON chunk-for-chunk check)
+    uint64_t              flush_chunks_ = 0;
+    uint64_t              flush_ops_    = 0;
+    uint64_t              flush_count_  = 0;
     size_t                pass_cache_words_total_ = 0;  // records the table holds
     bool                  pass_cache_announced_ = false;
 
