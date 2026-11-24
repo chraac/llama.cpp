@@ -80,8 +80,10 @@ private:
 struct tpc_elf {
     tpc_program_header_v20 header;
 
-    // TODO(h888): a std::string_view would carry these two fields in one;
-    // load-time only, so the call sites pay nothing.
+    // h888: KEEP as a pointer+size pair. A std::string_view would carry both
+    // fields, but this is binary (ELF .text): every use would need a
+    // reinterpret_cast<const char *> and the name would imply text semantics it
+    // does not have. C++17 has no span, and the tree has no byte-view type.
     const uint8_t * tpc_binary      = nullptr;  // .text — uploaded to the device
     uint32_t        tpc_binary_size = 0;
 
