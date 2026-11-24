@@ -2589,8 +2589,11 @@ class hlthunk_launcher final : public launcher {
         uint32_t nt = 0;
         // 16 is tpc::desc's tensor array; key_nt can be n_tensors + 3 (<= 15)
         static constexpr size_t slots = sizeof(tpc::desc::tensors) / sizeof(tpc::tensor_desc);
+        // no initializer on purpose: build() fills the used prefix and the
+        // compare only reads bytes(), so zeroing 1.5 KiB per launch (including
+        // every launch on the shipped, cache-off path) would be pure waste
         uint8_t  b[slots * sizeof(tpc::tensor_desc) + sizeof(tpc::sync_object) +
-                  sizeof(tpc::non_tensor_desc)] = {};
+                  sizeof(tpc::non_tensor_desc)];
 
         void build(const tpc::desc & d, uint32_t n) {
             nt               = n > (uint32_t) slots ? (uint32_t) slots : n;
