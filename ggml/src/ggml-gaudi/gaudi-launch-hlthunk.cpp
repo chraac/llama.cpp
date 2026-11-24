@@ -199,7 +199,9 @@ struct l10_census {
 l10_census g_l10;
 
 void l10_census_emit() {
-    if (g_l10.graphs == 0) {
+    // Printed whenever any pass was flushed, so the cache-OFF arm gets the same
+    // chunk/op/flush totals and the two arms can be compared chunk-for-chunk.
+    if (g_l10.flushes == 0) {
         return;
     }
     fprintf(stderr,
