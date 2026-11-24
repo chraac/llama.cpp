@@ -2246,7 +2246,7 @@ class hlthunk_launcher final : public launcher {
     static bool l9_off() {
         static const bool off = [] {
             const char * v = getenv("GGML_GAUDI_L9");
-            return v != nullptr && v[0] != ' ' && strcmp(v, "0") == 0;
+            return v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0;
         }();
         return off;
     }
