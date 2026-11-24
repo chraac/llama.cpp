@@ -1217,7 +1217,8 @@ class hlthunk_launcher final : public launcher {
                         // plan segment was 7.36 us/launch, 67 % of the build row
                         // (decode-optimizations.md 2.6.1). widx and carry are
                         // all the spin path needs.
-                        const bool            need_pq = order_fence_ || order_drv_wait_ || order_wdump_on();
+                        const bool            need_pq = l9_off() || order_fence_ || order_drv_wait_ ||
+                                                         order_wdump_on();
                         std::vector<uint32_t> & widx    = dep_widx_;
                         std::vector<uint32_t> & pq      = dep_pq_;
                         std::vector<uint32_t> & pq_end  = dep_pq_end_;
@@ -2239,6 +2240,16 @@ class hlthunk_launcher final : public launcher {
     std::vector<uint32_t> dep_pq_;
     std::vector<uint32_t> dep_pq_end_;
     std::vector<uint32_t> dep_pq_all_;
+    // L9 control: =0 restores the pre-L9 producer-queue analysis, so the same
+    // binary can A/B it inside one container (the h489 knob discipline: an
+    // A/B control, never a cell). Default on.
+    static bool l9_off() {
+        static const bool off = [] {
+            const char * v = getenv("GGML_GAUDI_L9");
+            return v != nullptr && v[0] != ' ' && strcmp(v, "0") == 0;
+        }();
+        return off;
+    }
     static bool order_wdump_on() {
         static const bool on = env_on("GGML_GAUDI_ORDER_WDUMP");
         return on;
