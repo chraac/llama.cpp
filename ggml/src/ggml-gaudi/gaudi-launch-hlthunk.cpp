@@ -187,6 +187,36 @@ void add(int seg, uint64_t cycles) {
 
 }  // namespace ggml::gaudi::h579
 
+namespace {
+
+// L10 census, file scope so an atexit can print it: the launcher's report lives
+// in debug_dump(), which llama-cli and llama-bench never call (h162's trap), and
+// this is exactly the number those runs must show.
+struct l10_census {
+    uint64_t graphs = 0, chunks = 0, ops = 0, flushes = 0;
+    uint64_t holds = 0, repack = 0, midgraph = 0, caps = 0;
+};
+l10_census g_l10;
+
+void l10_census_emit() {
+    if (g_l10.graphs == 0) {
+        return;
+    }
+    fprintf(stderr,
+            "[gaudi-timing] --- L10 census: %llu graphs, submitted %llu chunks, %llu ops over"
+            " %llu flushes; refused: %llu holds, %llu repack-gen, %llu mid-graph, %llu caps ---\n",
+            (unsigned long long) g_l10.graphs, (unsigned long long) g_l10.chunks,
+            (unsigned long long) g_l10.ops, (unsigned long long) g_l10.flushes,
+            (unsigned long long) g_l10.holds, (unsigned long long) g_l10.repack,
+            (unsigned long long) g_l10.midgraph, (unsigned long long) g_l10.caps);
+}
+
+struct l10_census_atexit {
+    l10_census_atexit() { atexit(l10_census_emit); }
+} g_l10_census_atexit;
+
+}  // namespace
+
 namespace ggml::gaudi {
 
 // compose forwards unset knobs as EMPTY STRINGS, so a presence check is not an
@@ -565,13 +595,13 @@ class hlthunk_launcher final : public launcher {
                         "[gaudi-timing] --- L10 pass cache v2: %llu graphs, submitted %llu chunks,"
                         " %llu ops over %llu flushes; refused: %llu holds, %llu repack-gen,"
                         " %llu mid-graph, %llu caps ---\n",
-                        (unsigned long long) pass_cache_graphs_,
-                        (unsigned long long) flush_chunks_, (unsigned long long) flush_ops_,
-                        (unsigned long long) flush_count_,
-                        (unsigned long long) pass_cache_refused_holds_,
-                        (unsigned long long) pass_cache_refused_repack_,
-                        (unsigned long long) pass_cache_refused_midgraph_,
-                        (unsigned long long) pass_cache_refused_caps_);
+                        (unsigned long long) g_l10.graphs,
+                        (unsigned long long) g_l10.chunks, (unsigned long long) g_l10.ops,
+                        (unsigned long long) g_l10.flushes,
+                        (unsigned long long) g_l10.holds,
+                        (unsigned long long) g_l10.repack,
+                        (unsigned long long) g_l10.midgraph,
+                        (unsigned long long) g_l10.caps);
             }
         }
         if (env_on("GGML_GAUDI_OP_TRACE")) {
@@ -2069,7 +2099,7 @@ class hlthunk_launcher final : public launcher {
         pass_cache_key_ = 0;
         pass_cache_words_.clear();
         pass_cache_flushes_ = 0;
-        pass_cache_graphs_++;
+        g_l10.graphs++;
         // L10: the repack generation at graph entry. A build that creates or
         // frees a plane is NOT side-effect free (replay would skip the ensure),
         // so a store is refused if this moved during the build. Every stored
@@ -2145,7 +2175,7 @@ class hlthunk_launcher final : public launcher {
         // A graph that flushed mid-build is several passes. This cache holds one
         // pass per graph, so refuse rather than replay half a graph.
         if (pass_cache_flushes_ != 0) {
-            pass_cache_refused_midgraph_++;
+            g_l10.midgraph++;
             return;
         }
         // L10: the build must not have created or freed a repack plane. A
@@ -2154,7 +2184,7 @@ class hlthunk_launcher final : public launcher {
         // ERR ~2.0). A build that touches the repack table is not side-effect
         // free, so it is not a legal pass to keep.
         if (gaudi_repack_generation() != pass_cache_gen_begin_) {
-            pass_cache_refused_repack_++;
+            g_l10.repack++;
             return;
         }
         pass_cache_key_   = key;
@@ -2163,10 +2193,10 @@ class hlthunk_launcher final : public launcher {
 
     void pass_cache_note_refused(int reason) override {
         switch (reason) {
-            case pass_cache_refused_holds:    pass_cache_refused_holds_++;    break;
-            case pass_cache_refused_repack:   pass_cache_refused_repack_++;   break;
-            case pass_cache_refused_midgraph: pass_cache_refused_midgraph_++; break;
-            case pass_cache_refused_caps:     pass_cache_refused_caps_++;     break;
+            case pass_cache_refused_holds:    g_l10.holds++;    break;
+            case pass_cache_refused_repack:   g_l10.repack++;   break;
+            case pass_cache_refused_midgraph: g_l10.midgraph++; break;
+            case pass_cache_refused_caps:     g_l10.caps++;     break;
             default: break;
         }
     }
@@ -4813,9 +4843,9 @@ class hlthunk_launcher final : public launcher {
         // for the same tokens the speed-up is skipped work, and if it submits
         // the same the gain came from somewhere else. Maintained
         // unconditionally (three adds), but only printed when the knob is on.
-        flush_chunks_ += batch_chunks_.size();
-        flush_ops_    += batch_ops_;
-        flush_count_++;
+        g_l10.chunks += batch_chunks_.size();
+        g_l10.ops    += batch_ops_;
+        g_l10.flushes++;
         // S13 probe: hash the staged pass image so the same pass in two
         // consecutive tokens can be compared byte for byte. The whole S13
         // premise ("decode re-runs the same graph, so the image repeats and
@@ -5263,12 +5293,12 @@ class hlthunk_launcher final : public launcher {
         if (ok && pass_store_key != 0 && !batch_chunks_.empty()) {
             if (pass_store_words.size() > pass_cache_max_words ||
                 pass_cache_words_total_ + pass_store_words.size() > pass_cache_max_total_words) {
-                pass_cache_refused_caps_++;
+                g_l10.caps++;
             } else if (gaudi_repack_generation() != pass_cache_gen_begin_) {
                 // Re-checked here as well as in pass_cache_store(): a held
                 // flush between the arming call and this flush can create a
                 // plane, and the store must not outlive a repack-table move.
-                pass_cache_refused_repack_++;
+                g_l10.repack++;
             } else {
                 pass_cache_entry e;
                 e.gen        = arena_resets_;
@@ -5563,19 +5593,9 @@ class hlthunk_launcher final : public launcher {
     std::vector<uint64_t> pass_cache_words_;          // ... and its record
     uint32_t              pass_cache_flushes_ = 0;    // batch_flush() calls this graph
     uint64_t              pass_cache_gen_begin_ = 0;  // repack generation at graph entry
-    uint64_t              pass_cache_graphs_  = 0;    // graphs that entered the pass-cache path
     uint64_t              pass_cache_hits_    = 0;
     uint64_t              pass_cache_misses_  = 0;
     uint64_t              pass_cache_stores_  = 0;
-    // refused stores, by reason (pass_cache_refusal); the L10 census prints them
-    uint64_t              pass_cache_refused_holds_    = 0;
-    uint64_t              pass_cache_refused_repack_   = 0;
-    uint64_t              pass_cache_refused_midgraph_ = 0;
-    uint64_t              pass_cache_refused_caps_     = 0;
-    // every flush's submitted chunks/ops (the OFF-vs-ON chunk-for-chunk check)
-    uint64_t              flush_chunks_ = 0;
-    uint64_t              flush_ops_    = 0;
-    uint64_t              flush_count_  = 0;
     size_t                pass_cache_words_total_ = 0;  // records the table holds
     bool                  pass_cache_announced_ = false;
 
