@@ -452,11 +452,14 @@ uint64_t hlthunk_session::submit_legacy(const cb_buffer & cb, uint32_t payload_b
 //     cp_ext_switch = 0, arc_cq_cfg0 = 1, cq_cfg0[4] = 1
 // h854's candidate cause: if those gate the PQE completion write, an hlthunk CS
 // never reaches the SOB/monitor/CQ0 path (h848/h849: BUSY raw=1). After
-// scal_init and before the first driver CS, this seam replays the KMD's values
-// (cq_cfg0[*]=0, arc_cq_cfg0=0, cp_ext_switch=0, cp_cfg.switch_en=1, and the
-// CP_MSG_BASE0/1 monitor/SOB bases from gaudi2_init_qman_cp). It does NOT touch
-// arb_cfg_0 — scal's 0x110 is the live arbiter enable; the KMD zeroes it on a
-// *reset*, so writing 0 here would disable submission.
+// scal_init and before the first driver CS, this seam replays the KMD's values.
+// h858: CORE-ONLY. h855 proved the CP *accepts* cq_cfg0[*]=0, arc_cq_cfg0=0 and
+// cp_ext_switch=0 and *refuses* cp_cfg (0x890) with a write sec violation, so
+// the three core writes are the only ones the CP will take from userspace; the
+// cp_cfg.switch_en and CP_MSG_BASE0/1 re-asserts are deferred (h855 aborted at
+// cp_cfg, which is written before CP_MSG, so they were never reached anyway).
+// It does NOT touch arb_cfg_0 — scal's 0x110 is the live arbiter enable; the
+// KMD zeroes it on a *reset*, so writing 0 here would disable submission.
 //
 // Default OFF: unset / empty / "0" issues no submit, reads no register, and the
 // submit path is byte-identical.
@@ -467,21 +470,23 @@ constexpr uint32_t QMAN_W = 0xA000;  // c_dccm_to_qm_offset: the WReg32-local ba
 // QMAN register block offsets (verified against gaudi2 mmPDMA0_QM_*: cq_cfg0[4]
 // at 0x4C8A0F0, arc_cq_cfg0 at 0x4C8A800, cp_ext_switch at 0x4C8A894, etc.).
 constexpr uint32_t R_CQ_CFG0       = QMAN_W + 0x0E0;  // cq_cfg0[0], +4*i (i<5)
-constexpr uint32_t R_CP_MSG0_LO    = QMAN_W + 0x1F0;  // +4*cp
-constexpr uint32_t R_CP_MSG0_HI    = QMAN_W + 0x204;
-constexpr uint32_t R_CP_MSG1_LO    = QMAN_W + 0x218;
-constexpr uint32_t R_CP_MSG1_HI    = QMAN_W + 0x22C;
+// h858: the cp_cfg / CP_MSG constants are the deferred writes — kept so the
+// full h855 program can be restored by name, not compiled in.
+[[maybe_unused]] constexpr uint32_t R_CP_MSG0_LO    = QMAN_W + 0x1F0;  // +4*cp
+[[maybe_unused]] constexpr uint32_t R_CP_MSG0_HI    = QMAN_W + 0x204;
+[[maybe_unused]] constexpr uint32_t R_CP_MSG1_LO    = QMAN_W + 0x218;
+[[maybe_unused]] constexpr uint32_t R_CP_MSG1_HI    = QMAN_W + 0x22C;
 constexpr uint32_t R_ARC_CQ_CFG0   = QMAN_W + 0x800;
-constexpr uint32_t R_CP_CFG        = QMAN_W + 0x890;
+[[maybe_unused]] constexpr uint32_t R_CP_CFG        = QMAN_W + 0x890;
 constexpr uint32_t R_CP_EXT_SWITCH = QMAN_W + 0x894;
-constexpr uint32_t NUM_CP_PER_QMAN = 5;  // gaudi2.h NUM_OF_CP_PER_QMAN
+[[maybe_unused]] constexpr uint32_t NUM_CP_PER_QMAN = 5;  // gaudi2.h NUM_OF_CP_PER_QMAN
 
 // gaudi2_init_qman_cp values: CFG_BASE(0x1000007FF8000000) +
 // mmDCORE0_SYNC_MNGR_OBJS_MON_PAY_ADDRL_0 (0x4108000) / _SOB_OBJ_0 (0x4100000).
-constexpr uint32_t KMD_MSG0_LO = 0xFC108000u;
-constexpr uint32_t KMD_MSG0_HI = 0x1000007Fu;
-constexpr uint32_t KMD_MSG1_LO = 0xFC100000u;
-constexpr uint32_t KMD_MSG1_HI = 0x1000007Fu;
+[[maybe_unused]] constexpr uint32_t KMD_MSG0_LO = 0xFC108000u;
+[[maybe_unused]] constexpr uint32_t KMD_MSG0_HI = 0x1000007Fu;
+[[maybe_unused]] constexpr uint32_t KMD_MSG1_LO = 0xFC100000u;
+[[maybe_unused]] constexpr uint32_t KMD_MSG1_HI = 0x1000007Fu;
 
 // PDMA0 QMAN ASIC window (h853's witness; pdma0_qm_regs.h). The copy arm
 // (STAGING_QID unset) rides PDMA0 (qid 0..3).
@@ -501,18 +506,13 @@ bool qman_restore_enabled() {
 std::vector<uint8_t> build_qman_restore_program() {
     cb::builder b;
     b.reserve(320);
+    // h858: core-only — the writes h855's CP accepted. No cp_cfg (0x890, the
+    // register that faulted) and no CP_MSG re-assert (never reached).
     for (uint32_t i = 0; i < 5; i++) {
         b.wreg32(R_CQ_CFG0 + 4 * i, 0, cb::barrier::none);  // scal wrote [4]=1
     }
     b.wreg32(R_ARC_CQ_CFG0, 0, cb::barrier::none);          // scal wrote 1
     b.wreg32(R_CP_EXT_SWITCH, 0, cb::barrier::none);       // scal wrote 0; re-assert
-    b.wreg32(R_CP_CFG, 1, cb::barrier::none);              // KMD switch_en=1
-    for (uint32_t c = 0; c < NUM_CP_PER_QMAN; c++) {
-        b.wreg32(R_CP_MSG0_LO + 4 * c, KMD_MSG0_LO, cb::barrier::none);
-        b.wreg32(R_CP_MSG0_HI + 4 * c, KMD_MSG0_HI, cb::barrier::none);
-        b.wreg32(R_CP_MSG1_LO + 4 * c, KMD_MSG1_LO, cb::barrier::none);
-        b.wreg32(R_CP_MSG1_HI + 4 * c, KMD_MSG1_HI, cb::barrier::none);
-    }
     return b.bytes();
 }
 
@@ -797,6 +797,24 @@ bool hlthunk_session::wait(uint64_t seq, uint64_t timeout_us, uint32_t * status)
     return done;
 }
 
+// ---- h858: GGML_GAUDI_CB_MSG_BARRIER --------------------------------------
+// The vendor's own working hlthunk test (hl-thunk-open/tests/common/dma.c:115-155)
+// sets mb=MB_TRUE on every CB packet and waits HL_WAIT_CS_STATUS_COMPLETED; the
+// packet emitter maps it straight to packet.msg_barrier
+// (tests/gaudi2/hlthunk_tests_gaudi2.c:1011). Every copy CB we emit has
+// msg_barrier=0 (barrier::none / barrier::eng), and its CS never retires
+// (h656/h848: BUSY raw=1). This knob puts the message barrier on the copy CB's
+// FINAL packet and changes nothing else, so one variable is tested: does a
+// message-barrier packet make the copy CS report COMPLETED?
+// Default OFF: unset / empty / "0" emit the byte-identical legacy packet stream.
+static bool cb_msg_barrier_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_CB_MSG_BARRIER");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 hlthunk_session::cb_buffer & hlthunk_session::copy_cb_for(size_t bytes) {
     if (!copy_cb_ready_ || copy_cb_.capacity < bytes) {
         free_cb(copy_cb_);
@@ -931,7 +949,8 @@ bool hlthunk_session::copy_d2h(void * dst, uint64_t src_va, size_t size) {
 // with the raw CS (no completion DB, no transport selection)
 static bool lin_dma_once(int fd, hlthunk_session & s, uint64_t src_va, uint64_t dst_va, uint32_t size) {
     cb::builder b;
-    b.lin_dma(src_va, dst_va, size, cb::barrier::none);
+    b.lin_dma(src_va, dst_va, size,
+              cb_msg_barrier_enabled() ? cb::barrier::eng_msg : cb::barrier::none);
     b.align_to(64);
 
     // the persistent copy CB: a per-call lifetime costs a ~200 us unmap on the
@@ -1197,9 +1216,16 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
     }
 
     cb::builder b;
+    // h858: with the knob on, the CB's FINAL packet carries the message
+    // barrier — the vendor's every-packet mb=MB_TRUE shape. When the CG signal
+    // packet follows, it is the tail, so the data loop stays barrier::none.
+    const bool mb_tail = cb_msg_barrier_enabled();
+    const bool cg_tail = staging_cg_enabled();
     for (size_t off = 0; off < size; off += stage_chunk_) {
         const size_t n = std::min(stage_chunk_, size - off);
-        b.lin_dma(s.host_va + src_off + off, dst_va + off, (uint32_t) n, cb::barrier::none);
+        const bool last = (off + n == size) && !cg_tail;
+        b.lin_dma(s.host_va + src_off + off, dst_va + off, (uint32_t) n,
+                  (last && mb_tail) ? cb::barrier::eng_msg : cb::barrier::none);
     }
     // h756: seam-ON appends the in-band completion witness after the data
     // packets. It is a LIN_DMA the same copy engine runs, so it witnesses the
@@ -1217,7 +1243,8 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
                             "completion word is unavailable\n");
             return false;
         }
-        b.lin_dma(sig_src, sig_dst, sizeof(sig_val), cb::barrier::eng);
+        b.lin_dma(sig_src, sig_dst, sizeof(sig_val),
+                  mb_tail ? cb::barrier::eng_msg : cb::barrier::eng);
     }
     b.align_to(64);
     const uint32_t cb_size = (uint32_t) b.bytes().size();
