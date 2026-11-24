@@ -632,6 +632,7 @@ void repack_release_allocs(int fd, std::vector<repack_alloc> allocs) {
 void repack_release(int fd, repack_entry & e) {
     repack_release_allocs(fd, e.allocs);
     e = repack_entry{};
+    repack_generation_v++;  // L10: a plane VA may now be re-used
 }
 // D17: the per-tensor repack planes. `extra` is a raw ggml slot the buffer's
 // init_tensor fills for every tensor it owns (device buffers only); a null here
@@ -701,6 +702,18 @@ namespace ggml::gaudi {
 // and the f16 prefill-GEMM transpose the dispatch calls directly.
 // device allocation + mapping for a repack copy, sub-allocated from the
 // device's bump arena; empty on failure. Caller holds ar.mu.
+namespace {
+// L10: how many times any plane has been created or released. A prepared pass may
+// only be stored when its build created none (a build that creates one has a side
+// effect a replay would skip -- the gate's quantized-weight failures), and every
+// stored pass is invalidated when this moves (a freed plane's VA can be re-used).
+uint64_t repack_generation_v = 0;
+}  // namespace
+
+uint64_t gaudi_repack_generation() {
+    return repack_generation_v;
+}
+
 repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes) {
     // 256 B alignment keeps the tensor-unit address math and the bulk-store
     // offsets happy for every plane the kernels read
@@ -755,6 +768,7 @@ repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes) {
     out.va    = arena.chunks.back().va + arena.used;
     out.arena = true;
     arena.used += bytes;
+    repack_generation_v++;  // L10: a new plane VA exists
     return out;
 }
 // h133: f16 N-fastest repack for the token-tile prefill GEMM. The kernel's

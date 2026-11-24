@@ -49,4 +49,8 @@ bool gaudi_q4_0_blk128_repack(gaudi_arena & ar, int fd, const struct ggml_tensor
 uint64_t gaudi_q4_0_blk128_plane(gaudi_dispatch_state & state, int fd, uint32_t k, uint32_t n_tok,
                                  const struct ggml_tensor * act);
 
+// L10: plane creations/releases so far (the prepared-pass cache's side-effect
+// check and invalidation stamp).
+uint64_t gaudi_repack_generation();
+
 }  // namespace ggml::gaudi
