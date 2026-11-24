@@ -212,6 +212,13 @@ bool gaudi_vk_flush(ggml::gaudi::launcher & l);
 bool gaudi_gdn_block_flush(ggml::gaudi::launcher & l);
 bool gaudi_gdn_block_enabled();
 
+// L10: is ANY one-node hold armed (D4, V+K, bias, GDN block)? The prepared-pass
+// replay must refuse when one is: D4/VK/GDN have graph-end backstops, the h481
+// bias hold does not -- it is only released lazily by the next non-pairing op --
+// so a graph that ends with a held bias launch would have it pushed into a later
+// pass than the replay skips past.
+bool gaudi_holds_armed();
+
 // h115/D16: the tail-predicated ADD body (own ELF, partial store on the last
 // 64-lane group). Shipped as the default for a non-multiple-of-64 same-shape
 // ADD; "GGML_GAUDI_ADD_TAIL=0" restores the dense body's `% 64` predicate.

@@ -2340,6 +2340,15 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
 
 }  // namespace
 
+// L10: the four one-node holds, visible to the prepared-pass replay. The GDN tower
+// holds across SEGMENT boundaries by design (see the note below), and the h481 bias
+// hold is released lazily, so an armed hold at a graph_compute entry is a normal
+// state -- but a replay skips the node loop that would carry it, so it must refuse.
+// File scope on purpose: the state is in the anonymous namespace above, this is not.
+bool gaudi_holds_armed() {
+    return d4_state.armed || vk_state.armed || bias_state.armed || gdn_blk.armed;
+}
+
 // h36 item 1: DELIBERATELY a no-op. The backend's graph_compute runs once per
 // scheduler SEGMENT, not per llama.cpp graph, and the delta tower spans
 // several segments (the CPU conv/concat between them). Flushing here replayed

@@ -266,6 +266,49 @@ class launcher {
     // calls it exactly when it is about to touch a buffer on the host.
     virtual int end_graph() { return synchronize(); }
 
+    // -----------------------------------------------------------------------
+    // L10 — a prepared pass (GGML_GAUDI_PASS_CACHE, default OFF).
+    //
+    // In batch mode a graph is (on the shipped decode path) exactly one pass,
+    // and the pass a graph produces is a pure function of the graph's node
+    // list: the node list decides the kernels, the operands, the partition
+    // plan and the ordering chunks, while the one thing that changes between
+    // tokens — the pass SEQUENCE — lives in the host-mapped args page the
+    // chunks read, not in the CBs. So a launcher can keep the finished chunk
+    // list and submit it again instead of rebuilding it.
+    //
+    // The contract, in the order graph_compute uses it:
+    //
+    //   pass_cache_on()          can this launcher replay at all? (cheap)
+    //   pass_cache_graph_begin() drop any half-built store from the last graph
+    //   pass_cache_replay(...)   0 = a prepared pass was submitted; 1 = no
+    //                            verified entry, build the graph; -1 = the
+    //                            submission failed (the graph fails)
+    //   pass_cache_store(...)    after a successful build, keep the flush that
+    //                            end_graph() is about to make under this key.
+    //                            The launcher refuses a graph whose build
+    //                            flushed mid-graph (several passes), and it
+    //                            clears every entry on an arena reset.
+    //
+    // `words` is the exact ordered node-list fingerprint the key was folded
+    // from. A hit requires word-for-word equality — the key only selects a
+    // candidate. That is the same rule as cb_key_rec: a colliding key costs a
+    // comparison, never a wrong plan.
+    //
+    // The default (and the mock) never replay and never store, so the shipped
+    // path is bit-identical.
+    virtual bool pass_cache_on() const { return false; }
+    virtual void pass_cache_graph_begin() {}
+    virtual int  pass_cache_replay(uint64_t key, const std::vector<uint64_t> & words) {
+        (void) key;
+        (void) words;
+        return 1;
+    }
+    virtual void pass_cache_store(uint64_t key, std::vector<uint64_t> && words) {
+        (void) key;
+        (void) words;
+    }
+
     // Does a pass that has been submitted but not yet drained still read or
     // write any byte of [addr, addr + bytes)? A host-mediated access to that
     // range must drain first (launcher_drain_for_range below); anything else

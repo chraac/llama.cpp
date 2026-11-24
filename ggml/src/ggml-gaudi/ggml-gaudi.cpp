@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -771,6 +772,70 @@ struct split_gap_guard {
 };
 #endif  // GGML_GAUDI_PROFILING
 
+// ---------------------------------------------------------------------------
+// L10 — the prepared pass's key and its exact guard (GGML_GAUDI_PASS_CACHE).
+//
+// A batch-mode decode graph is one pass, and the pass is a pure function of the
+// graph's node list (§ decode-optimizations.md L10): the list decides which
+// kernels run, which operands they bind, how the work is partitioned and which
+// ordering chunks are emitted. The one per-token value — the pass sequence —
+// is not in the CBs at all: every wait chunk reads it from the host-mapped
+// args page at run time, so a finished chunk list is reusable across tokens.
+//
+// The key is a fold over (op, dst address, src addresses) in dispatch order.
+// That is measured to be alias-free in decode and to alias on shape in prefill
+// (§2.6.1), which is why the key is only a CANDIDATE: the word list it is
+// folded from is kept per entry and compared word for word, exactly like
+// cb_key_rec. A colliding or under-discriminating key then costs a comparison
+// and a miss, never a wrong dependency word. The list carries more than the
+// key's three fields — the type, extents and byte strides of every operand and
+// the op's scalar parameters — because those are what turn the same addresses
+// into a different descriptor (the prefill alias), and they are cheap to fold.
+static bool gaudi_pass_node(const ggml_tensor * node) {
+    return !(ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE ||
+             node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE) &&
+           (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+}
+
+static uint64_t gaudi_pass_words(const ggml_cgraph * cgraph, std::vector<uint64_t> & words) {
+    uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a, the launcher's own fold
+    auto     eat = [&](uint64_t v) {
+        words.push_back(v);
+        h = (h ^ v) * 0x100000001b3ull;
+    };
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n == nullptr || !gaudi_pass_node(n)) {
+            continue;
+        }
+        eat((uint64_t) (uint32_t) n->op);
+        eat((uint64_t) (uintptr_t) n->data);
+        eat((uint64_t) (uint32_t) n->type);
+        for (int d = 0; d < GGML_MAX_DIMS; d++) {
+            eat(n->ne[d]);
+            eat(n->nb[d]);
+        }
+        // the op's scalar arguments (scale, eps, ...) — part of the descriptor
+        for (size_t k = 0; k < sizeof(n->op_params) / sizeof(n->op_params[0]); k++) {
+            eat((uint64_t) (uint32_t) n->op_params[k]);
+        }
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            const ggml_tensor * src = n->src[s];
+            eat(src != nullptr ? (uint64_t) (uintptr_t) src->data : 0ull);
+            if (src == nullptr) {
+                continue;
+            }
+            eat((uint64_t) (uint32_t) src->type);
+            for (int d = 0; d < GGML_MAX_DIMS; d++) {
+                eat(src->ne[d]);
+                eat(src->nb[d]);
+            }
+        }
+    }
+    eat(0x9E3779B97F4A7C15ull);  // terminator: an empty list has its own key
+    return h;
+}
+
 struct ggml_backend_gaudi_context {
     const int32_t                                device;
     const std::unique_ptr<ggml::gaudi::launcher> launcher;
@@ -930,6 +995,33 @@ struct ggml_backend_gaudi_context {
         // 3 of the 112 Q4_0 weights. The repack cache makes repeats free, and
         // the walker is a no-op unless the opt-in seam and a real device arm it.
         ggml::gaudi::gaudi_q4_0_blk128_prewarm(*ctx->arena, *ctx->launcher, cgraph);
+
+        // L10: a prepared pass. On a verified hit the launcher submits the pass
+        // the previous token's build left behind; the node loop (and the whole
+        // per-partition plan) is skipped. A miss falls through to the shipped
+        // build and the store below keeps its single flush.
+        const bool            pass_cache = ctx->launcher->pass_cache_on();
+        std::vector<uint64_t> pass_words;
+        uint64_t              pass_key = 0;
+        if (pass_cache) {
+            ctx->launcher->pass_cache_graph_begin();
+            pass_key  = gaudi_pass_words(cgraph, pass_words);
+            // L10: a hold armed at the boundary cannot cross the loop we skip. D4, V+K
+            // and the GDN block have graph-end backstops; the h481 bias hold does not,
+            // so it can still be armed here. Fall through to the shipped build then.
+            const int replay = gaudi_holds_armed()
+                                   ? 1
+                                   : ctx->launcher->pass_cache_replay(pass_key, pass_words);
+            if (replay == 0) {
+                GGML_GAUDI_PROF_SET(prof_graph, 0, -1, -1);
+                GGML_GAUDI_PROF_PRINT();
+                return GGML_STATUS_SUCCESS;
+            }
+            if (replay < 0) {
+                GGML_LOG_ERROR("%s: prepared pass submission failed\n", __func__);
+                return GGML_STATUS_FAILED;
+            }
+        }
         long                         launched = 0;
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: %d node(s)\n", cgraph->n_nodes);
@@ -1006,6 +1098,15 @@ struct ggml_backend_gaudi_context {
         }
 
         ctx->launcher->set_pipeline(false);
+        // L10: every node (and every held launch the flushes above emitted) has
+        // been built into this pass, so end_graph()'s flush is the pass to keep.
+        if (pass_cache) {
+            // L10: a pass is only complete if nothing is still held: the held launch
+            // is not in the chunk list, so storing it would ship an incomplete pass.
+            if (!gaudi_holds_armed()) {
+                ctx->launcher->pass_cache_store(pass_key, std::move(pass_words));
+            }
+        }
         // S20: close the graph without retiring its last pass. The host then
         // builds and runs the next graph's splits (the 27B's CPU-side delta
         // tower included) while the device executes this one; the next flush
