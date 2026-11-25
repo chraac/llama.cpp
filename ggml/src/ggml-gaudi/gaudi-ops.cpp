@@ -2179,8 +2179,8 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
             fprintf(stderr,
                     "[gaudi-gdnblk] liveness: gdn src6..7 %p %p | q_pre %p k_pre %p | match %d%d | "
                     "gates gdn src3/4 beta %d gate %d\n",
-                    (void *) gdn_dst->src[6], (void *) gdn_dst->src[7], (void *) gdn_blk.q_pre,
-                    (void *) gdn_blk.k_pre, (int) (gdn_dst->src[6] == gdn_blk.q_pre),
+                    (const void *) gdn_dst->src[6], (const void *) gdn_dst->src[7], (const void *) gdn_blk.q_pre,
+                    (const void *) gdn_blk.k_pre, (int) (gdn_dst->src[6] == gdn_blk.q_pre),
                     (int) (gdn_dst->src[7] == gdn_blk.k_pre),
                     (int) (gdn_dst->src[4] == gdn_blk.beta), (int) (gdn_dst->src[3] == gdn_blk.gate));
         }
