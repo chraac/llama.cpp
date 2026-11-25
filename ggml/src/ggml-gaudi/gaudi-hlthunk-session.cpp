@@ -65,6 +65,11 @@ namespace {
 
 struct cs_live_rec {
     uint64_t seq     = 0;
+    // h904: the first chunk's CB device VA. `seq` identifies the submit; the CB
+    // is what names the work, so a line carrying both joins a user CS to the CB
+    // that was supposed to retire it (h842's capture needs exactly that).
+    uint64_t cb      = 0;
+    uint32_t ncb     = 0;                            // chunks in this CS
     uint32_t qids[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };  // distinct qids (capped at 8)
     uint32_t nqid    = 0;                            // distinct count (may exceed 8)
     bool     waited  = false;
@@ -88,12 +93,14 @@ std::unordered_map<int, std::vector<cs_live_rec>> & cs_live_reg() {
 }
 
 // record one driver CS (one ioctl) with the qids it carries (deduped, capped)
-void cs_live_note(int fd, uint64_t seq, const uint32_t * qids, uint32_t n) {
+void cs_live_note(int fd, uint64_t seq, uint64_t cb, uint32_t ncb, const uint32_t * qids, uint32_t n) {
     if (!cs_trace_on() || seq == 0) {
         return;
     }
     cs_live_rec rec;
     rec.seq = seq;
+    rec.cb  = cb;
+    rec.ncb = ncb;
     for (uint32_t i = 0; qids != nullptr && i < n; i++) {
         bool dup = false;
         for (uint32_t j = 0; j < rec.nqid && j < 8; j++) {
@@ -174,7 +181,8 @@ void gaudi_cs_live_report(int fd, const char * tag) {
         if (r.nqid > 8) {
             snprintf(qb + off, sizeof(qb) - off, ",...(%u tot)", r.nqid);
         }
-        fprintf(stderr, "[cs-live]   seq %llu qids [%s]\n", (unsigned long long) r.seq, qb);
+        fprintf(stderr, "[cs-live]   seq %llu cb 0x%llx ncb %u qids [%s]\n",
+                (unsigned long long) r.seq, (unsigned long long) r.cb, r.ncb, qb);
     }
 }
 
@@ -436,7 +444,7 @@ uint64_t hlthunk_session::submit_legacy(const cb_buffer & cb, uint32_t payload_b
             return 0;
         }
     }
-    cs_live_note(fd_, out.seq, &qid, 1);
+    cs_live_note(fd_, out.seq, cb.device_va, 1, &qid, 1);
     return out.seq;
 }
 
@@ -619,7 +627,7 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
         fprintf(stderr, "ggml-gaudi: submit_at: ioctl ok but seq 0 (cb 0x%llx size %u qid %u)\n",
                 (unsigned long long) cb_va, cb_size, qid);
     }
-    cs_live_note(fd_, out.seq, &qid, 1);
+    cs_live_note(fd_, out.seq, cb_va, 1, &qid, 1);
     return out.seq;
 }
 
@@ -675,7 +683,7 @@ uint64_t hlthunk_session::submit_at_group(const cb_at * cbs, uint32_t n) {
         for (uint32_t i = 0; i < n; i++) {
             qids[i] = cbs[i].qid;
         }
-        cs_live_note(fd_, out.seq, qids.data(), n);
+        cs_live_note(fd_, out.seq, cbs[0].cb_va, n, qids.data(), n);
     }
     return out.seq;
 }
@@ -746,7 +754,7 @@ uint64_t hlthunk_session::submit_group(cb_buffer * cbs, const uint32_t * payload
         if (hlthunk_command_submission(fd_, &in, &out) != 0) {
             return 0;
         }
-        cs_live_note(fd_, out.seq, &qid, 1);  // all n chunks share this qid
+        cs_live_note(fd_, out.seq, cbs[0].device_va, n, &qid, 1);  // all n chunks share this qid
         return out.seq;
     }
 
@@ -974,7 +982,7 @@ static bool lin_dma_once(int fd, hlthunk_session & s, uint64_t src_va, uint64_t 
         ok = hlthunk_command_submission(fd, &in, &out) == 0 && out.seq != 0;
     }
     if (ok) {
-        cs_live_note(fd, out.seq, &chunk.queue_index, 1);
+        cs_live_note(fd, out.seq, chunk.cb_handle, 1, &chunk.queue_index, 1);
         uint32_t st = 0;
         scoped_timing t(timing::get().wait);
         ok = hlthunk_wait_for_cs(fd, out.seq, hlthunk_session::default_timeout_us(), &st) == 0 &&

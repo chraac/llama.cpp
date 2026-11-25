@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -934,6 +935,33 @@ static void pc_diff_observe(uint64_t struct_key, const std::vector<uint64_t> & w
     }
 }
 
+// h908: price the per-pass key fold. This is the one L10-side cost that runs on
+// every pass even when the cache never stores (h901: the 1B pays it at 0 hits),
+// and it is what a cheaper fold would have to beat. Off unless GGML_GAUDI_FOLD_TIME
+// is set, so a shipped run pays nothing; the destructor prints the run's total at
+// exit, next to the launcher's L10 FINAL line.
+namespace {
+struct fold_clock {
+    double   us = 0.0;
+    uint64_t n  = 0;
+    ~fold_clock() {
+        if (n != 0) {
+            fprintf(stderr, "[gaudi-fold] %llu calls, %.1f us total, %.3f us/call\n",
+                    (unsigned long long) n, us, us / (double) n);
+        }
+    }
+};
+bool fold_time_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_FOLD_TIME");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+}  // namespace
+
+static fold_clock g_fold;
+
 static uint64_t gaudi_pass_words(const ggml_cgraph * cgraph, std::vector<uint64_t> & words,
                                  std::vector<uint8_t> * classes = nullptr,
                                  uint64_t *          struct_key = nullptr) {
@@ -1163,8 +1191,19 @@ struct ggml_backend_gaudi_context {
             }();
             std::vector<uint8_t> pass_classes;
             uint64_t             pass_struct_key = 0;
-            pass_key = pc_diff ? gaudi_pass_words(cgraph, pass_words, &pass_classes, &pass_struct_key)
+            auto                 fold_one = [&]() {
+                return pc_diff ? gaudi_pass_words(cgraph, pass_words, &pass_classes, &pass_struct_key)
                                : gaudi_pass_words(cgraph, pass_words);
+            };
+            if (fold_time_on()) {
+                const auto t0 = std::chrono::steady_clock::now();
+                pass_key      = fold_one();
+                g_fold.us += std::chrono::duration<double, std::micro>(
+                                 std::chrono::steady_clock::now() - t0).count();
+                g_fold.n++;
+            } else {
+                pass_key = fold_one();
+            }
             if (pc_diff) {
                 pc_diff_observe(pass_struct_key, pass_words, pass_classes);
             }
