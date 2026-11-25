@@ -129,9 +129,9 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor lut, tensor out
                 // only keeps it readable.
 #define MXFP4_J_STEP(jj)                                                      \
     {                                                                         \
-        const int5     j_wp     = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};      \
-        const int5    j_xlo = {k0 + (jj), c, 0, 0, 0};                        \
-        const int5    j_xhi = {k0 + (jj) + 16, c, 0, 0, 0};                   \
+        const int5     j_wp __attribute__((unused)) = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};      \
+        const int5    j_xlo __attribute__((unused)) = {k0 + (jj), c, 0, 0, 0};                        \
+        const int5    j_xhi __attribute__((unused)) = {k0 + (jj) + 16, c, 0, 0, 0};                   \
         const uchar256 j_packed = ABL_WTS_LD;                                 \
         const uchar256 j_ilo = ABL_IDX_LO(j_packed);                          \
         const uchar256 j_ihi = ABL_IDX_HI(j_packed);                          \

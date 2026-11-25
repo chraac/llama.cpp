@@ -205,7 +205,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 #define Q4_0_J_STEP(jj, iac)                                                  \
     {                                                                         \
         /* flat 1-D byte address: m*NP + row0, one byte per row */            \
-        const int5   j_wp = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};            \
+        const int5   j_wp __attribute__((unused)) = {(m0 + (jj)) * NP + row0, 0, 0, 0, 0};            \
         const char256 j_packed = ABL_WTS_LD; \
         const char256 j_wlo = ABL_UNP_LO(j_packed); \
         const char256 j_whi = ABL_UNP_HI(j_packed); \

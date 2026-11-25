@@ -98,10 +98,10 @@
     {                                                                          \
         const int  s_ka = k0 + 2 * (jj);                                       \
         const int  s_kb = s_ka + 1;                                            \
-        const int5 s_xa = {s_ka, c, 0, 0, 0};                                  \
-        const int5 s_xc = {s_kb, c, 0, 0, 0};                                  \
-        const int5 s_wa = {s_ka * NP + row0, 0, 0, 0, 0};                      \
-        const int5 s_wc = {s_kb * NP + row0, 0, 0, 0, 0};                      \
+        const int5 s_xa __attribute__((unused)) = {s_ka, c, 0, 0, 0};                                  \
+        const int5 s_xc __attribute__((unused)) = {s_kb, c, 0, 0, 0};                                  \
+        const int5 s_wa __attribute__((unused)) = {s_ka * NP + row0, 0, 0, 0, 0};                      \
+        const int5 s_wc __attribute__((unused)) = {s_kb * NP + row0, 0, 0, 0, 0};                      \
         const char256 s_wv0 = Q8_WTS_LD(s_wa);                                 \
         const char256 s_wv1 = Q8_WTS_LD(s_wc);                                 \
         const char256 s_xv0 = Q8_ACT_BC(s_xa);                                 \
