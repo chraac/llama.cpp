@@ -311,6 +311,16 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-exact PRIVATE GTest::gtest_main)
         add_test(NAME test-gaudi-exact COMMAND test-gaudi-exact)
 
+        # h890 items 1-2: the same comparator against the DEVICE, one process per
+        # arm (the knob predicates are process-lifetime statics). Skips without a
+        # card, so the build container can run it.
+        add_executable(test-gaudi-exact-device tests/test-gaudi-exact-device.cpp)
+        target_include_directories(test-gaudi-exact-device PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_link_libraries(test-gaudi-exact-device PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-exact-device PRIVATE "LINKER:--no-as-needed")
+
         # H3 rung-1 v3: the scal-ccb transport against the stub's Tier-3
         # scheduler emulator (ARC block maps, ccb registration, PI doorbell,
         # window padding, a full update_recipe_base + dispatch launch)
