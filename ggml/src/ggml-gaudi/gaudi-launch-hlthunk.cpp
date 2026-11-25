@@ -793,18 +793,19 @@ class hlthunk_launcher final : public launcher {
                     hlthunk_device_memory_free(session_->fd(), one_handle_);
                 }
             }
-            // h700: seam-on scratch entries are global_hbm buffers, freed via
-            // scal; seam-off entries (scal_buff null) take the old unmap/free.
-            for (auto & [bytes, s] : scratch_) {
-                (void) bytes;
-                if (s.scal_buff != nullptr) {
+            // h900: free the arenas, not the entries -- an entry's VA is a
+            // sub-range of one, and unmapping it would unmap the whole block.
+            // h700: seam-on arenas are global_hbm buffers, freed via scal;
+            // seam-off ones (scal_buff null) take the old unmap/free.
+            for (auto & a : scratch_arenas_) {
+                if (a.scal_buff != nullptr) {
                     if (scal != nullptr) {
-                        scal->free(s.scal_buff);
+                        scal->free(a.scal_buff);
                     }
                     continue;
                 }
-                hlthunk_memory_unmap(session_->fd(), s.va);
-                hlthunk_device_memory_free(session_->fd(), s.handle);
+                hlthunk_memory_unmap(session_->fd(), a.va);
+                hlthunk_device_memory_free(session_->fd(), a.handle);
             }
         }
         if (owns_fd_ && fd_ >= 0) {
@@ -2396,31 +2397,56 @@ class hlthunk_launcher final : public launcher {
         if (it != scratch_.end()) {
             return it->second.va;
         }
+        // h900: a bump arena, not one allocation per distinct size.
+        //
+        // The driver rounds EVERY hlthunk allocation to its 768 MiB page, and
+        // this table is keyed by size and never freed, so ~127 distinct sizes
+        // exhaust a 95 GiB device. Past that point every scratch request fails
+        // -- including a 6,656 B one -- and the op that needed it is refused, so
+        // the full suite reports refusals as numeric FAILs (58 rows, h878).
+        //
+        // Sub-ranges are page-aligned because each size used to arrive
+        // page-aligned from the driver and a kernel may assume it. Arenas are
+        // never moved: a sub-range's VA must stay valid, so growth appends a
+        // new arena and the older ones live for the launcher's lifetime.
+        const size_t need = (bytes + 4095) & ~(size_t) 4095;
+        for (scratch_arena & a : scratch_arenas_) {
+            if (a.capacity - a.used >= need) {
+                const uint64_t va = a.va + a.used;
+                a.used += need;
+                scratch_[key] = scratch_alloc{ 0, va, nullptr };
+                return va;
+            }
+        }
+        // grow: 32 MiB, doubling, never below what this key needs
+        size_t cap = scratch_arenas_.empty() ? (32u << 20) : (scratch_arenas_.back().capacity * 2);
+        if (cap < need) {
+            cap = need;
+        }
+        scratch_arena a;
+        a.capacity = cap;
         // h700: seam-on, allocate from scal's global_hbm (the pool that owns the
         // DRAM after scal_init); seam-off (scal null) the two hlthunk calls are
         // the old path verbatim.
-        ggml::gaudi::scal_operands * scal       = session_->scal();
-        uint64_t                      handle    = 0;
-        uint64_t                      va        = 0;
-        void *                        scal_buff = nullptr;
+        ggml::gaudi::scal_operands * scal = session_->scal();
         if (scal != nullptr) {
-            scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, bytes, &va, "scratch");
+            a.scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, cap, &a.va, "scratch");
         } else {
-            handle = hlthunk_device_memory_alloc(session_->fd(), bytes, 0, true, false);
-            va     = handle != 0 ? hlthunk_device_memory_map(session_->fd(), handle, 0) : 0;
+            a.handle = hlthunk_device_memory_alloc(session_->fd(), cap, 0, true, false);
+            a.va     = a.handle != 0 ? hlthunk_device_memory_map(session_->fd(), a.handle, 0) : 0;
         }
-        if (va == 0) {
-            GGML_LOG_ERROR("ggml-gaudi: scratch: %zu B alloc/map failed\n", bytes);
+        if (a.va == 0) {
+            GGML_LOG_ERROR("ggml-gaudi: scratch: %zu B arena alloc/map failed\n", cap);
             return 0;
         }
-        // keyed, not by size: storing under the plain size made every epoch
-        // miss (key != bytes), so the knob allocated a fresh buffer per scratch
-        // call and leaked it — that is what produced the "alloc/map failed" the
-        // first experiment blamed on the CS.
-        scratch_[key] = scratch_alloc{ handle, va, scal_buff };
+        const uint64_t va = a.va;
+        a.used = need;
+        scratch_arenas_.push_back(a);
+        scratch_[key] = scratch_alloc{ 0, va, nullptr };
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
-            GGML_LOG_INFO("ggml-gaudi: scratch %zu B -> key 0x%llx va 0x%llx\n", bytes,
-                          (unsigned long long) key, (unsigned long long) va);
+            GGML_LOG_INFO("ggml-gaudi: scratch %zu B -> key 0x%llx va 0x%llx (%zu KiB arena, %zu total)\n",
+                          bytes, (unsigned long long) key, (unsigned long long) va, cap >> 10,
+                          scratch_arenas_.size());
         }
         return va;
     }
@@ -5614,6 +5640,18 @@ class hlthunk_launcher final : public launcher {
         uint64_t va;
         void *   scal_buff = nullptr;  // h700: opaque global_hbm buffer (seam-on)
     };
+    // h900: the bump arenas the scratch entries are sub-ranges of. Kept alive
+    // for the launcher's lifetime because a sub-range's VA must not move; the
+    // driver rounds each arena once to its 768 MiB page instead of once per
+    // distinct size, which is what exhausted the device in the full op suite.
+    struct scratch_arena {
+        uint64_t handle    = 0;      // hlthunk handle (0 when scal-backed)
+        uint64_t va        = 0;      // base; entries point inside
+        void *   scal_buff = nullptr;
+        size_t   capacity  = 0;
+        size_t   used      = 0;
+    };
+    std::vector<scratch_arena>        scratch_arenas_;
     std::unordered_map<uint64_t, scratch_alloc> scratch_;  // keyed by (op,size) in batch mode, else size
     uint64_t                          scratch_epoch_ = 0;
     uint64_t                       sram_cb_va_ = 0;
