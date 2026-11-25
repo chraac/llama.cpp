@@ -207,6 +207,14 @@ struct l10_census {
 };
 l10_census g_l10;
 
+// h913: the WAR census. One bucket per (consumer writes its dst, the producer
+// wrote its dst, the producer's dst is arena scratch), plus the prevdep
+// fallback edges. The deps line prints the aggregate; this prints what the
+// aggregate cannot separate, and it is the number a per-activation scratch slot
+// has to beat (h906). A pure increment on the hot loop.
+uint64_t g_war[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+uint64_t g_war_prevdep = 0;
+
 void l10_census_emit() {
     // Printed whenever any pass was flushed, so the cache-OFF arm gets the same
     // chunk/op/flush totals and the two arms can be compared chunk-for-chunk.
@@ -709,6 +717,25 @@ class hlthunk_launcher final : public launcher {
                     (unsigned long long) batch_passes_,
                     batch_passes_ != 0 ? (double) dep_edges_ / (double) batch_passes_ : 0.0,
                     batch_passes_ != 0 ? (double) dep_wait_words_ / (double) batch_passes_ : 0.0);
+            // h913: the WAR census, in one line. Buckets are
+            // (consumer_writes<<2 | producer_wrote<<1 | producer_dst_in_arena),
+            // so bucket 5 (consumer writes, producer wrote, in arena) plus
+            // bucket 7 are the "WAR on scratch" population; the prevdep edges
+            // are counted apart because they carry no address at all.
+            {
+                // bucket = (consumer_writes<<2) | (producer_wrote<<1) | in_arena.
+                // The anti-dependency on scratch is b5: the consumer writes, the
+                // producer only read, and the producer's range is arena scratch.
+                const uint64_t war = g_war[5];
+                fprintf(stderr, "[gaudi-timing] --- WAR: %llu edges (b5) of %llu, %llu prevdep;"
+                                " buckets b0..b7 %llu %llu %llu %llu %llu %llu %llu %llu ---\n",
+                        (unsigned long long) war,
+                        (unsigned long long) dep_edges_, (unsigned long long) g_war_prevdep,
+                        (unsigned long long) g_war[0], (unsigned long long) g_war[1],
+                        (unsigned long long) g_war[2], (unsigned long long) g_war[3],
+                        (unsigned long long) g_war[4], (unsigned long long) g_war[5],
+                        (unsigned long long) g_war[6], (unsigned long long) g_war[7]);
+            }
             // S26 item 1 (L3): arms/pass is what the split's price scales with
             // (segments are ~2*arms+1, not one CS), and CSs/pass is what the
             // split actually submitted (1.0 on the unsplit pass). The sweep
@@ -1139,6 +1166,15 @@ class hlthunk_launcher final : public launcher {
                     }
                     if (std::find(deps.begin(), deps.end(), it->op) == deps.end()) {
                         deps.push_back(it->op);
+                        // h913: the WAR census. Each pushed edge is classed by
+                        // (the consumer writes its own dst, the producer wrote
+                        // its dst, the producer's dst is arena scratch). A pure
+                        // increment: no allocation, no formatting, no address.
+                        const bool in_arena = arena_sram_va_ != 0 &&
+                                              it->lo < arena_sram_va_ + (uint64_t) arena_used_ &&
+                                              it->hi > arena_sram_va_;
+                        g_war[((consumer_writes ? 4u : 0u) | (it->wrote ? 2u : 0u) |
+                               (in_arena ? 1u : 0u)) & 7u]++;
                     }
                     c_lo = have ? std::min(c_lo, it->lo) : it->lo;
                     c_hi = have ? std::max(c_hi, it->hi) : it->hi;
@@ -1177,6 +1213,7 @@ class hlthunk_launcher final : public launcher {
                 // previous-op order happens to cover. Fix the range check
                 // before trusting GGML_GAUDI_BATCH_PREVDEP=0.
                 deps.push_back(batch_op - 1);
+                g_war_prevdep++;  // h913: the fallback's population, counted apart
             }
             if (env_on("GGML_GAUDI_BATCH_ALLDEPS")) {
                 // measurement knob: order against every earlier op in the pass
