@@ -88,6 +88,18 @@ foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strid
     if(k STREQUAL "gdn_block_f32")
         set(k_extra_flags -mllvm -tpc-lookup-licm=false -fno-unroll-loops)
     endif()
+    # h911: an ablation/probe body deliberately does three things -Wall flags:
+    #  * it leaves an operand unused (that IS the mechanism: disable one stage),
+    #  * it redefines ABL_MAC per ablation region,
+    #  * it returns an UNINITIALISED char256 as the shuffle merge operand, which
+    #    is never selected; initialising it makes tpc-clang materialise a `mov.i8
+    #    Vd, 0x0` before every shuffle, which is the cost the probe exists to
+    #    measure (see undef_c256 in the probe bodies).
+    # Together these were 242 of the build's 297 warnings and buried the real
+    # ones. Scoped to names that say probe/abl; a shipped kernel keeps -Wall.
+    if(k MATCHES "probe" OR k MATCHES "abl")
+        list(APPEND k_extra_flags -Wno-unused-variable -Wno-uninitialized -Wno-macro-redefined)
+    endif()
     set(k_compile_cmd ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 ${k_extra_flags} -c ./${k}_gaudi2.c)
     if(k STREQUAL "gdn_block_f32")
         # h39: this kernel's compile output is a build artifact, because the
