@@ -35,6 +35,10 @@
 #include "gaudi-prof.h"
 #include "gaudi-timing.h"
 
+// ggml_aligned_malloc/free: the 64 B-aligned allocator ggml itself uses (it pads
+// to 64, 256 on s390x), instead of a per-platform pair in this file.
+#include "ggml-impl.h"
+
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -272,7 +276,7 @@ void kernel_loader_deleter::operator()(kernel_loader * p) const {
 // h756: forward declarations — the destructor below releases the staging-CG
 // value buffer via cb_free_host, whose definition sits further down.
 static void * cb_alloc_host(size_t bytes);
-static void   cb_free_host(void * p);
+static void   cb_free_host(void * p, size_t bytes);
 
 hlthunk_session::~hlthunk_session() {
     // h838/R1: teardown runs after the device has hlthunk_close()d the fd; the
@@ -289,7 +293,7 @@ hlthunk_session::~hlthunk_session() {
         if (staging_cg_word_va_ != 0 && ok()) {
             hlthunk_memory_unmap(fd_, staging_cg_word_va_);
         }
-        cb_free_host(staging_cg_word_);
+        cb_free_host(staging_cg_word_, 64);
         staging_cg_word_    = nullptr;
         staging_cg_word_va_ = 0;
     }
@@ -297,7 +301,7 @@ hlthunk_session::~hlthunk_session() {
         if (staging_cg_val_va_ != 0 && ok()) {
             hlthunk_memory_unmap(fd_, staging_cg_val_va_);
         }
-        cb_free_host(staging_cg_val_host_);
+        cb_free_host(staging_cg_val_host_, 64);
         staging_cg_val_host_ = nullptr;
     }
     // h612: no fd lookup here. The scal ring (`stream_`) is destroyed after
@@ -367,21 +371,15 @@ bool hlthunk_session::attach(int fd) {
     return true;
 }
 
+// 64 B alignment is what the oracle-notes CB model requires, and that is exactly
+// what ggml's allocator guarantees on every platform -- one allocator for the
+// process instead of a _WIN32 / aligned_alloc pair here.
 static void * cb_alloc_host(size_t bytes) {
-    // 64B alignment per the oracle-notes CB model
-#if defined(_WIN32)
-    return _aligned_malloc(bytes, 64);
-#else
-    return std::aligned_alloc(64, (bytes + 63) & ~(size_t) 63);
-#endif
+    return ggml_aligned_malloc((bytes + 63) & ~(size_t) 63);
 }
 
-static void cb_free_host(void * p) {
-#if defined(_WIN32)
-    _aligned_free(p);
-#else
-    std::free(p);
-#endif
+static void cb_free_host(void * p, size_t bytes) {
+    ggml_aligned_free(p, (bytes + 63) & ~(size_t) 63);
 }
 
 bool hlthunk_session::alloc_cb(cb_buffer & cb, size_t payload_bytes) {
@@ -402,7 +400,7 @@ bool hlthunk_session::alloc_cb(cb_buffer & cb, size_t payload_bytes) {
         cb.device_va = hlthunk_host_memory_map(fd_, cb.host, /*hint*/ 0, cb.capacity);
     }
     if (cb.device_va == 0) {
-        cb_free_host(cb.host);
+        cb_free_host(cb.host, cb.capacity);
         cb.host = nullptr;
         return false;
     }
@@ -415,7 +413,7 @@ void hlthunk_session::free_cb(cb_buffer & cb) {
         hlthunk_memory_unmap(fd_, cb.device_va);
     }
     if (cb.host != nullptr) {
-        cb_free_host(cb.host);
+        cb_free_host(cb.host, cb.capacity);
     }
     cb = cb_buffer{};
 }
@@ -1009,7 +1007,7 @@ bool hlthunk_session::staging_alloc(staging_buffer & s, size_t bytes) {
         s.host_va = hlthunk_host_memory_map(fd_, s.host, /*hint*/ 0, bytes);
     }
     if (s.host_va == 0) {
-        cb_free_host(s.host);
+        cb_free_host(s.host, s.capacity);
         s.host = nullptr;
         return false;
     }
@@ -1033,7 +1031,7 @@ void hlthunk_session::staging_free(staging_buffer & s) {
         hlthunk_memory_unmap(fd_, s.host_va);
     }
     if (s.host != nullptr) {
-        cb_free_host(s.host);
+        cb_free_host(s.host, s.capacity);
     }
     s = staging_buffer{};
 }
@@ -1073,7 +1071,7 @@ bool hlthunk_session::staging_cg_init() {
     }
     if (staging_cg_word_ == nullptr || staging_cg_word_va_ == 0) {
         fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: completion word map failed\n");
-        cb_free_host(staging_cg_word_);
+        cb_free_host(staging_cg_word_, 64);
         staging_cg_word_    = nullptr;
         staging_cg_word_va_ = 0;
         return false;
@@ -1088,7 +1086,7 @@ bool hlthunk_session::staging_cg_init() {
     }
     if (staging_cg_val_host_ == nullptr || staging_cg_val_va_ == 0) {
         fprintf(stderr, "ggml-gaudi: GGML_GAUDI_STAGING_CG: value buffer map failed\n");
-        cb_free_host(staging_cg_val_host_);
+        cb_free_host(staging_cg_val_host_, 64);
         staging_cg_val_host_ = nullptr;
         return false;
     }
