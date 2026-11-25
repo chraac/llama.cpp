@@ -219,4 +219,8 @@ extern unsigned char _binary___gemv_q8_0_lanes_tok4_bc_gaudi2_o_end[];
 // the shipped gemv_q4_0_zp two-launch chain stays the A/B control by name.
 extern unsigned char _binary___gemv_q4_0_bias_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q4_0_bias_gaudi2_o_end[];
+// h889/L8: rms_norm with the per-channel scale fused into its epilogue. Own ELF
+// so the shipped rms_norm_f32 + mul_f32 two-launch chain stays the A/B control.
+extern unsigned char _binary___rms_norm_scale_f32_gaudi2_o_start[];
+extern unsigned char _binary___rms_norm_scale_f32_gaudi2_o_end[];
 }

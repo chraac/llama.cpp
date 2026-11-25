@@ -671,6 +671,77 @@ bool bias_flush(ggml::gaudi::launcher & l) {
     return l.launch(bias_state.d) == 0;
 }
 
+// ---------------------------------------------------------------------------
+// L8 (h889) — rms_norm × weight mul as one kernel
+//
+// llama.cpp's build_norm emits `ggml_mul(ggml_rms_norm(x, eps), w)`, so 201 of
+// the 289 rms_norm dispatches per 27B token are immediately followed by the
+// rank-1 broadcast MUL. The fused body
+// (kernels/rms_norm_scale_f32_gaudi2.c) IS the shipped rms_norm body plus one
+// per-channel load and multiply in the epilogue, and produces the MUL's bytes
+// for the same f32 roundings (see the exactness note at the kernel).
+//
+// One-node hold (the D4/bias rule): a qualifying RMS_NORM is held, and the very
+// next dispatch either fuses (it is the matching rank-1 MUL) or releases the
+// held plain norm launch first. A norm that ends its graph is released by the
+// graph-end backstop (gaudi_gdn_block_flush, the only graph-end-only hook
+// ggml-gaudi.cpp calls -- this lane may not edit that file).
+//
+// OPT-IN: GGML_GAUDI_RMS_NORM_SCALE, default OFF. The spec's off arms are
+// absent, empty, and the literal "0" (unlike env_on(), "0" here is OFF).
+// real_device() is required: the mock/stub has no CPU implementation for the
+// fused kernel, so the CPU text reference keeps the two-launch chain.
+struct rms_scale_pending {
+    bool                           armed  = false;
+    ggml::gaudi::gaudi_launch_desc d      = {};       // the held plain rms_norm launch
+    const ggml_tensor *            x      = nullptr;  // the norm's input
+    const ggml_tensor *            dst    = nullptr;  // the norm's output (the MUL's src0)
+    uint64_t                       eps_va = 0;
+    uint32_t                       k = 0, rows = 0;
+};
+
+rms_scale_pending rms_scale_state;
+
+bool rms_norm_scale_on() {
+    // read once: this sits on every RMS_NORM dispatch
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+// Is `dst` the rank-1 broadcast MUL that consumes the held norm's output, with a
+// static contiguous f32 {K} weight? The dispatch entry releases the held norm
+// unless this is true; the MUL arm then fuses.
+bool rms_scale_pairs(const ggml_tensor * dst) {
+    if (!rms_scale_state.armed || dst->op != GGML_OP_MUL || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * w = dst->src[1];
+    if (a != rms_scale_state.dst || w == nullptr || w->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // rank-1 {K} weight, contiguous (the fused body reads one row of it)
+    if (!ggml_is_contiguous(w) || (uint32_t) w->ne[0] != rms_scale_state.k ||
+        w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+    // the MUL output is the norm output's shape (the broadcast form)
+    return dst->ne[0] == rms_scale_state.dst->ne[0] && dst->ne[1] == rms_scale_state.dst->ne[1] &&
+           dst->ne[2] == rms_scale_state.dst->ne[2] && dst->ne[3] == rms_scale_state.dst->ne[3];
+}
+
+// release the held plain norm launch (the one-node fallback)
+bool gaudi_rms_scale_flush(ggml::gaudi::launcher & l) {
+    if (!rms_scale_state.armed) {
+        return true;
+    }
+    rms_scale_state.armed = false;
+    return l.launch(rms_scale_state.d) == 0;
+}
+
 bool d4_on() {
     // read once: this runs for every quantized GEMV dispatch, and a per-dispatch
     // getenv measured ~1 % on prefill (3584 dispatches per pp32 iteration).
@@ -2346,11 +2417,12 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
 // state -- but a replay skips the node loop that would carry it, so it must refuse.
 // File scope on purpose: the state is in the anonymous namespace above, this is not.
 bool gaudi_holds_armed() {
-    return d4_state.armed || vk_state.armed || bias_state.armed || gdn_blk.armed;
+    return d4_state.armed || vk_state.armed || bias_state.armed || gdn_blk.armed ||
+           rms_scale_state.armed;
 }
 
-// h36 item 1: DELIBERATELY a no-op. The backend's graph_compute runs once per
-// scheduler SEGMENT, not per llama.cpp graph, and the delta tower spans
+// h36 item 1: a no-op for the GDN tower. The backend's graph_compute runs once
+// per scheduler SEGMENT, not per llama.cpp graph, and the delta tower spans
 // several segments (the CPU conv/concat between them). Flushing here replayed
 // the tower at the first segment boundary -- measured: the arm never survived
 // to the GDN. Holding across segments of one llama.cpp graph is safe (the
@@ -2362,8 +2434,18 @@ bool gaudi_holds_armed() {
 // follows it -- but if one ever did, the held launches are dropped rather than
 // launched into a reused buffer: the next arm replays them inside the graph
 // that owns them.
+//
+// h889/L8: the function now also carries the rms_norm hold's graph-end
+// backstop. That hold MUST be released before the next graph_compute starts
+// (its output can be consumed by a CPU split), and this is the only
+// graph-end-only flush ggml-gaudi.cpp calls -- this lane may not edit that
+// file. It is a no-op unless the L8 hold is armed (GGML_GAUDI_RMS_NORM_SCALE).
 bool gaudi_gdn_block_flush(ggml::gaudi::launcher & l) {
-    (void) l;
+    // L8 (h889): release a held rms_norm when the norm ends the graph (the 100
+    // graph-enders): the fused lookahead form would flush them as plain norms.
+    if (!gaudi_rms_scale_flush(l)) {
+        return false;
+    }
     return true;
 }
 
@@ -2605,6 +2687,12 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
     if (bias_state.armed && !bias_pairs(dst) && !bias_flush(l)) {
         return false;
     }
+    // L8 (h889): the same one-node rule for the held rms_norm. A node that is
+    // not the paired rank-1 MUL releases the plain norm first; the paired MUL
+    // fuses below.
+    if (rms_scale_state.armed && !rms_scale_pairs(dst) && !gaudi_rms_scale_flush(l)) {
+        return false;
+    }
     // h36 item 1: while the delta block is armed, a node that consumes a held
     // output (and is not the state CPY that fires the block) forces the held
     // launches out first. Same rule as D4: the fallback is unconditional.
@@ -2728,6 +2816,25 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 const uint32_t rows = (uint32_t) ggml_nrows(a);
                 const bool     bc   = b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
 
+                // L8 (h889): the fused rms_norm × weight epilogue. The held
+                // norm's operands are x and eps_va; the MUL's rank-1 weight is
+                // the third input and the output is the MUL's destination. The
+                // norm's own output is never written -- llama.cpp's build_norm
+                // makes this MUL its only consumer, and any other next node
+                // flushed the held launch at the dispatch entry above.
+                if (rms_scale_pairs(dst)) {
+                    const auto f = ggml::gaudi::gaudi_build(
+                        l, "ggml_rms_norm_scale_f32", { rms_scale_state.rows },
+                        ggml::gaudi::raw(rms_scale_state.x,
+                                         { rms_scale_state.k, rms_scale_state.rows, 0, 0, 0 }),
+                        ggml::gaudi::raw(b, { rms_scale_state.k, 0, 0, 0, 0 }),
+                        ggml::gaudi::in(
+                            ggml::gaudi::raw_va(rms_scale_state.eps_va, { 1, 0, 0, 0, 0 }, 4)),
+                        ggml::gaudi::out(dst, { rms_scale_state.k, rms_scale_state.rows, 0, 0, 0 }));
+                    rms_scale_state.armed = false;
+                    return l.launch(f) == 0;
+                }
+
                 return desc_mul(l, a, b, dst, k, rows, bc);
             }
         case GGML_OP_GLU:
@@ -2764,7 +2871,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
 
                 ggml::gaudi::gaudi_launch_desc d = {};
 
-                if (ggml_is_contiguous(a)) {
+                const bool contiguous = ggml_is_contiguous(a);
+                if (contiguous) {
                     // shipped one-axis body: descriptor bytes unchanged
                     const uint32_t k    = (uint32_t) a->ne[0];
                     const uint32_t rows = (uint32_t) ggml_nrows(a);
@@ -2798,6 +2906,23 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     d.tensors[2]     = { gaudi_tensor_addr(dst, l.device_fd()), { k, ne1, ne2, 0, 0 }, 4, {} };
                 }
                 if (gdn_blk_try_hold(l, dst, d)) {
+                    return true;
+                }
+                // L8 (h889): hold a qualifying contiguous norm for one node;
+                // the next dispatch either fuses it with the rank-1 MUL or
+                // releases this plain launch. The strided twin is refused (the
+                // fused body is contiguous-only) and the mock/stub is refused
+                // (it has no CPU implementation for the fused kernel).
+                if (contiguous && rms_norm_scale_on() && l.real_device() &&
+                    a->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+                    rms_scale_state          = rms_scale_pending{};
+                    rms_scale_state.armed    = true;
+                    rms_scale_state.d        = d;
+                    rms_scale_state.x        = a;
+                    rms_scale_state.dst      = dst;
+                    rms_scale_state.eps_va   = eps_va;
+                    rms_scale_state.k        = (uint32_t) a->ne[0];
+                    rms_scale_state.rows     = (uint32_t) ggml_nrows(a);
                     return true;
                 }
                 return l.launch(d) == 0;

@@ -115,4 +115,10 @@ set(SPILL_BUDGETS
     # 28 VRF / 0 B VLM / 0 B SLM at (m=48, k=5120). The bias read lives in the
     # epilogue (one 64-lane load per row group), not in a register array.
     "gemv_q4_0_bias               28  0  0"
+    # h889/L8: rms_norm with the per-channel scale fused into its epilogue.
+    # Measured from THIS build's artifact (tpc-clang 2.7.33, -Wall -march=gaudi2
+    # -O2): 16 VRF / 0 B VLM / 0 B SLM -- identical to the shipped rms_norm_f32
+    # body, so the epilogue's extra load+mul adds no register pressure. The row
+    # pins the figure so a regression cannot slide under the default 40.
+    "rms_norm_scale_f32           16  0  0"
 )

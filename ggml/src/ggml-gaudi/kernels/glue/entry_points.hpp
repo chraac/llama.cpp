@@ -216,7 +216,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     // the shipped gemv_q4_0_zp body unchanged and the bias is read once in the
     // epilogue. Own ELF so the two-launch chain stays the A/B control.
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_BIAS = 69,
-    GGML_GAUDI2_KERNEL_COUNT    = 70,
+    // h889/L8: rms_norm with the per-channel scale fused into its epilogue —
+    // the shipped rms_norm_f32 body plus one load and multiply, writing the
+    // model-norm MUL's bytes in one launch. Own ELF so the two-launch chain
+    // (rms_norm_f32 then mul_f32) stays the A/B control.
+    GGML_GAUDI2_KERNEL_RMS_NORM_SCALE_F32 = 70,
+    GGML_GAUDI2_KERNEL_COUNT    = 71,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

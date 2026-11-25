@@ -78,4 +78,11 @@ set(WORD_BUDGETS
     # 89 words, innermost loop .LBB0_4 (line 72) = 16 cw / 12 ops / 8 empty,
     # slot bound 5; 2 VRF / 0 spills / 0 VLM (spill_budgets.cmake row agrees).
     "copy_packed_f32_sqz0probe   16"
+
+    # h889/L8: rms_norm with the per-channel scale fused into its epilogue.
+    # Re-derived from THIS build's artifact (container tpc-clang 2.7.33, dev
+    # cdbf90e20, -Wall -march=gaudi2 -O2): 306 words, 3 loops. Innermost loops
+    # are .LBB0_4 (sum of squares) = 8 cw and .LBB0_6 (normalise+scale+store)
+    # = 22 cw; the binding (largest innermost) body is 22. Slot bound 6.
+    "rms_norm_scale_f32         22"
 )

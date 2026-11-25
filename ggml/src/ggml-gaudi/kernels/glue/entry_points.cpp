@@ -112,6 +112,10 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // h481: the Q4_0 GEMV with the bias epilogue. Own ELF so the shipped
     // gemv_q4_0_zp two-launch chain stays the A/B control.
     {_binary___gemv_q4_0_bias_gaudi2_o_start, _binary___gemv_q4_0_bias_gaudi2_o_end},
+    // h889/L8: rms_norm with the per-channel scale fused into its epilogue.
+    // Own ELF so the shipped rms_norm_f32 + mul_f32 two-launch chain stays the
+    // A/B control.
+    {_binary___rms_norm_scale_f32_gaudi2_o_start, _binary___rms_norm_scale_f32_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -189,6 +193,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_copy_packed_f32_gaudi2",
     // h481: the Q4_0 GEMV with the bias epilogue
     "ggml_gemv_q4_0_bias_gaudi2",
+    // h889/L8: rms_norm with the per-channel scale fused into its epilogue
+    "ggml_rms_norm_scale_f32_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1357,6 +1363,60 @@ tpc_lib_api::GlueCodeReturn instantiate_rms_norm_f32(const tpc_lib_api::HabanaKe
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_RMS_NORM_F32], out_defs);
+}
+
+// h889/L8: f32 RMS norm with the per-channel scale fused into its epilogue.
+// dim0 = rows; every work point owns one row. Same index space as the shipped
+// rms_norm; the extra input is the static rank-1 {K} weight the model-norm MUL
+// reads (one row, broadcast over every work point).
+//   in  x {K, rows} f32, w {K} f32, eps {1} f32
+//   out out {K, rows} f32
+tpc_lib_api::GlueCodeReturn instantiate_rms_norm_scale_f32(
+        const tpc_lib_api::HabanaKernelParams * in_defs,
+        tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 3 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->inputTensors[1].geometry.dataType != DATA_F32 ||
+        in_defs->inputTensors[2].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    const uint64_t k    = in_defs->outputTensors[0].geometry.maxSizes[0];
+    const uint64_t rows = in_defs->outputTensors[0].geometry.maxSizes[1];
+    if (in_defs->inputTensors[0].geometry.maxSizes[0] != k ||
+        in_defs->inputTensors[0].geometry.maxSizes[1] != rows ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != k ||
+        in_defs->inputTensors[1].geometry.maxSizes[1] > 1 ||
+        in_defs->inputTensors[2].geometry.maxSizes[0] != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank      = 5;
+    out_defs->indexSpaceGeometry[0] = rows;
+    for (int d = 1; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // x and out: whole K per work point (the kernel walks dim0 itself)
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, k);
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
+    // w: whole K, row 0 for every work point (the rank-1 broadcast)
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, k);
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 1, 1);
+    map_dim_const(out_defs->inputTensorAccessPattern[2], 0, 1);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 0, k);
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_RMS_NORM_SCALE_F32], out_defs);
 }
 
 // h192: the strided RMS norm. dim0 = ne1 (heads), dim1 = ne2 (tokens); every
@@ -2666,6 +2726,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // h481: the Q4_0 GEMV with the bias epilogue. Own operand
                     // set (five inputs) and own geometry, so its own blob.
                     return ggml::gaudi::glue::instantiate_gemv_q4_0_bias(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_RMS_NORM_SCALE_F32:
+                    // h889/L8: the fused rms_norm + rank-1 scale body. Own
+                    // operand set (three inputs) and own ELF.
+                    return ggml::gaudi::glue::instantiate_rms_norm_scale_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32:
                     return ggml::gaudi::glue::instantiate_gated_delta_net_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_UJ8:
