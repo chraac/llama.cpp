@@ -104,7 +104,7 @@ foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strid
     #    measure (see undef_c256 in the probe bodies).
     # Together these were 242 of the build's 297 warnings and buried the real
     # ones. Scoped to names that say probe/abl; a shipped kernel keeps -Wall.
-    if(k MATCHES "probe" OR k MATCHES "abl")
+    if(k MATCHES "probe" OR k MATCHES "abl" OR k MATCHES "skel2")
         list(APPEND k_extra_flags -Wno-unused-variable -Wno-uninitialized -Wno-macro-redefined)
     endif()
     set(k_compile_cmd ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 ${k_extra_flags} -c ./${k}_gaudi2.c)
@@ -851,7 +851,7 @@ add_custom_target(gemv_q4_0_abl_act-elf
 
 # 2026-11-11 ablation ladder: gemv_q4_0_abl_unp. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_unp_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_UNP=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_UNP=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_ablprobe_gaudi2.c
             -o ./gemv_q4_0_abl_unp_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -871,7 +871,7 @@ add_custom_target(gemv_q4_0_abl_unp-elf
 
 # 2026-11-11 ablation ladder: gemv_q4_0_abl_mac. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_abl_mac_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_MAC=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_MAC=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_ablprobe_gaudi2.c
             -o ./gemv_q4_0_abl_mac_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -915,7 +915,7 @@ add_custom_target(gemv_q4_0_abl_gone-elf
 
 # 2026-11-11 ablation ladder: gemv_f32_abl_wts. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_wts_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_WTS=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_WTS=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_f32_ablprobe_gaudi2.c
             -o ./gemv_f32_abl_wts_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -935,7 +935,7 @@ add_custom_target(gemv_f32_abl_wts-elf
 
 # 2026-11-11 ablation ladder: gemv_f32_abl_act. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_act_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_ACT=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_ACT=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_f32_ablprobe_gaudi2.c
             -o ./gemv_f32_abl_act_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -955,7 +955,7 @@ add_custom_target(gemv_f32_abl_act-elf
 
 # 2026-11-11 ablation ladder: gemv_f32_abl_mac. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_abl_mac_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_MAC=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_MAC=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_f32_ablprobe_gaudi2.c
             -o ./gemv_f32_abl_mac_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -975,7 +975,7 @@ add_custom_target(gemv_f32_abl_mac-elf
 
 # 2026-11-12 mx ablation ladder: wts. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_wts_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_WTS=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_WTS=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             -o ./gemv_mxfp4_abl_wts_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -995,7 +995,7 @@ add_custom_target(gemv_mxfp4_abl_wts-elf
 
 # 2026-11-12 mx ablation ladder: act. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_act_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_ACT=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_ACT=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             -o ./gemv_mxfp4_abl_act_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1015,7 +1015,7 @@ add_custom_target(gemv_mxfp4_abl_act-elf
 
 # 2026-11-12 mx ablation ladder: idx. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_idx_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_IDX=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_IDX=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             -o ./gemv_mxfp4_abl_idx_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1035,7 +1035,7 @@ add_custom_target(gemv_mxfp4_abl_idx-elf
 
 # 2026-11-12 mx ablation ladder: lut. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_lut_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_LUT=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_LUT=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             -o ./gemv_mxfp4_abl_lut_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1055,7 +1055,7 @@ add_custom_target(gemv_mxfp4_abl_lut-elf
 
 # 2026-11-12 mx ablation ladder: mac. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_mxfp4_abl_mac_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_MAC=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DABL_MAC=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_mxfp4_ablprobe_gaudi2.c
             -o ./gemv_mxfp4_abl_mac_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1075,7 +1075,7 @@ add_custom_target(gemv_mxfp4_abl_mac-elf
 
 # 2026-11-12 FA ablation ladder: kv. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_kv_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DFA_CEPHES=1 -DFA_CHAIN2=1 -DABL_KV=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DFA_CEPHES=1 -DFA_CHAIN2=1 -DABL_KV=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_ablprobe_gaudi2.c
             -o ./flash_attn_ext_f32_abl_kv_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1095,7 +1095,7 @@ add_custom_target(flash_attn_ext_f32_abl_kv-elf
 
 # 2026-11-12 FA ablation ladder: red. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_red_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DFA_CEPHES=1 -DFA_CHAIN2=1 -DABL_REDUCE=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DFA_CEPHES=1 -DFA_CHAIN2=1 -DABL_REDUCE=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_ablprobe_gaudi2.c
             -o ./flash_attn_ext_f32_abl_red_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1115,7 +1115,7 @@ add_custom_target(flash_attn_ext_f32_abl_red-elf
 
 # 2026-11-12 FA ablation ladder: soft. WRONG ARITHMETIC, perf-only.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/flash_attn_ext_f32_abl_soft_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DFA_CEPHES=1 -DFA_CHAIN2=1 -DABL_SOFT=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DFA_CEPHES=1 -DFA_CHAIN2=1 -DABL_SOFT=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_attn_ext_f32_ablprobe_gaudi2.c
             -o ./flash_attn_ext_f32_abl_soft_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1157,7 +1157,7 @@ add_custom_target(gemv_q4_0_acc16c2-elf
 
 # acc16+c2 at unroll 2: the register-pressure sweep (card-free gates first).
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u2_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=2
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=2
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
             -o ./gemv_q4_0_acc16c2_u2_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1177,7 +1177,7 @@ add_custom_target(gemv_q4_0_acc16c2_u2-elf
 
 # acc16+c2 at unroll 4: the register-pressure sweep (card-free gates first).
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u4_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=4
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=4
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
             -o ./gemv_q4_0_acc16c2_u4_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1197,7 +1197,7 @@ add_custom_target(gemv_q4_0_acc16c2_u4-elf
 
 # acc16+c2 at unroll 8: the register-pressure sweep (card-free gates first).
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2_u8_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=8
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=8
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
             -o ./gemv_q4_0_acc16c2_u8_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -1237,7 +1237,7 @@ add_custom_target(gemv_q4_0_acc16c2zp_u8-elf
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u8_gaudi2.o
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u8_gaudi2.tpcasm)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_acc16c2zp_u4_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=4 -DACC16_ZP=1
+    COMMAND ${TPC_CLANG_SPILL} -Wall ${K_PROBE_WFLAGS} -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR} -DACC16_UQ=4 -DACC16_ZP=1
             -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_acc16probe_gaudi2.c
             -o ./gemv_q4_0_acc16c2zp_u4_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
