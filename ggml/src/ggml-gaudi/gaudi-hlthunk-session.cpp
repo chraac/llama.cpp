@@ -44,7 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
+#include <unordered_map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -82,8 +82,8 @@ std::mutex & cs_live_mu() {
     static std::mutex m;
     return m;
 }
-std::map<int, std::vector<cs_live_rec>> & cs_live_reg() {
-    static std::map<int, std::vector<cs_live_rec>> r;
+std::unordered_map<int, std::vector<cs_live_rec>> & cs_live_reg() {
+    static std::unordered_map<int, std::vector<cs_live_rec>> r;
     return r;
 }
 
@@ -1447,8 +1447,8 @@ bool hlthunk_session::copy_d2h_direct(void * dst, uint64_t src_va, size_t size) 
 // device object is a registry-API change, not a teardown fix.)
 namespace {
 
-std::map<int, std::unique_ptr<hlthunk_session>> & session_cache() {
-    static std::map<int, std::unique_ptr<hlthunk_session>> sessions;
+std::unordered_map<int, std::unique_ptr<hlthunk_session>> & session_cache() {
+    static std::unordered_map<int, std::unique_ptr<hlthunk_session>> sessions;
     return sessions;
 }
 

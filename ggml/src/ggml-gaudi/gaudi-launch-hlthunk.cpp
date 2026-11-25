@@ -57,7 +57,7 @@
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
-#include <map>
+#include <unordered_map>
 #include <memory>
 #include <set>
 #include <string>
@@ -1341,7 +1341,7 @@ class hlthunk_launcher final : public launcher {
                                 }
                             }
                             if (waited == nullptr) {
-                                waited = &batch_waited_[qid];  // std::map: refs stay valid
+                                waited = &batch_waited_[qid];  // std::unordered_map: refs stay valid
                             }
                             waited->insert(dep);
                         }
@@ -2403,7 +2403,7 @@ class hlthunk_launcher final : public launcher {
     bool     pub_op_           = true;
     // per queue: the completion word of the last chunk pushed on it that no
     // later chunk has published yet. 0 = nothing pending.
-    std::map<uint32_t, uint64_t> batch_pub_pending_;
+    std::unordered_map<uint32_t, uint64_t> batch_pub_pending_;
     uint64_t behalf_chunks_    = 0;      // census: chunks that carried a publish
     uint64_t sig_tail_chunks_  = 0;      // census: tail signal chunks (pub_chunks_ counts them too)
     // h29 item 2 census: the dependency graph's shape (see the teardown line)
@@ -2657,7 +2657,7 @@ class hlthunk_launcher final : public launcher {
     std::vector<batch_writer> batch_writers_;
     // deps each queue has already waited on this pass (see the wait emission
     // in launch(): a satisfied word stays satisfied until the ring re-zero)
-    std::map<uint32_t, std::set<uint32_t>> batch_waited_;
+    std::unordered_map<uint32_t, std::set<uint32_t>> batch_waited_;
 
     static uint64_t view_bytes(const gaudi_tensor_view & v) {
         uint64_t n = 1;
@@ -5500,7 +5500,7 @@ class hlthunk_launcher final : public launcher {
         uint64_t va;
         void *   scal_buff = nullptr;  // h700: opaque global_hbm buffer (seam-on)
     };
-    std::map<uint64_t, scratch_alloc> scratch_;  // keyed by (op,size) in batch mode, else size
+    std::unordered_map<uint64_t, scratch_alloc> scratch_;  // keyed by (op,size) in batch mode, else size
     uint64_t                          scratch_epoch_ = 0;
     uint64_t                       sram_cb_va_ = 0;
     uint32_t                       sram_parts_ = 1;  // TPCs used to split the index space
