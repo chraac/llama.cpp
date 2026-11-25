@@ -841,7 +841,12 @@ class hlthunk_launcher final : public launcher {
         // the middle of the measured flat region.
         const uint32_t items = d.index_space[0];
         const uint32_t cols  = d.index_space[1];  // token/column axis (>=1)
-        uint32_t       decode_parts = 12;
+        // L2 (decode-optimizations.md §3): 8, not 12. Two in-container runs on the
+        // 27B put 8 ahead (+2.3 % with the two 12 arms agreeing to 0.8 %; +1.3 %
+        // inside a 1.74 % spread on the L9 build), the mechanism is the per-partition
+        // plan+patch cost (-0.56 us/launch measured), and 8 is the only value that is
+        // not a loss on any of the three models measured. 6 was refuted on the 1B Q8_0.
+        uint32_t       decode_parts = 8;
         if (const char * v = getenv("GGML_GAUDI_DECODE_PARTS"); v != nullptr && v[0] != '\0') {
             decode_parts = (uint32_t) strtoul(v, nullptr, 0);
         }
