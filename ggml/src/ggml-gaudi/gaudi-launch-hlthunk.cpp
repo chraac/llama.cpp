@@ -172,13 +172,16 @@ void emit() {
 
 }  // namespace
 
-bool on() { return st().on; }
+// h911: internal linkage -- every use of these is in this TU (the qualified
+// h579:: form resolves through the namespace either way), and without it each
+// one is an external symbol with no declaration in any header.
+static bool on() { return st().on; }
 
-uint64_t tsc() { return H579_TSCOUNT(); }
+static uint64_t tsc() { return H579_TSCOUNT(); }
 
-void begin() { st().n++; }
+static void begin() { st().n++; }
 
-void add(int seg, uint64_t cycles) {
+static void add(int seg, uint64_t cycles) {
     state & s = st();
     if (seg >= 0 && seg < nseg) {
         s.c[seg] += cycles;
