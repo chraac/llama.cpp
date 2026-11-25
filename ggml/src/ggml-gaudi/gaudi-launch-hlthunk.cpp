@@ -5683,10 +5683,8 @@ class hlthunk_launcher final : public launcher {
     // S20 — the graph boundary is not a barrier (see end_graph). The only new
     // state a deferred pass needs is the set of byte ranges it still touches:
     // a host copy into or out of one of them has to drain first, everything
-    // else the host does between graphs is CPU-only.
-    struct byte_range {
-        uint64_t lo, hi;
-    };
+    // else the host does between graphs is CPU-only. `byte_range` itself is at
+    // file scope now: L10's table names it too.
     bool                            cross_graph_  = true;  // GGML_GAUDI_CROSS_GRAPH=0 -> drain every graph
     bool                            probe_done_   = false;  // GGML_GAUDI_ALLOC_PROBE fired
     std::vector<byte_range>         batch_ranges_;         // this pass's operand ranges
