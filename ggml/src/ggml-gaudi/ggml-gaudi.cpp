@@ -46,12 +46,14 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #define GGML_GAUDI_NAME "GAUDI"
@@ -797,42 +799,190 @@ static bool gaudi_pass_node(const ggml_tensor * node) {
            (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
 }
 
-static uint64_t gaudi_pass_words(const ggml_cgraph * cgraph, std::vector<uint64_t> & words) {
-    uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a, the launcher's own fold
-    auto     eat = [&](uint64_t v) {
+// h878 item 0 — the word classes. A record word's class is what a key-diff
+// census has to name: the route out of a 0.5 % hit rate is different for
+// "op_params only" (patch per pass) than for "addresses" (re-patch the CBs or
+// need address-stable buffers). Keep in sync with gaudi_pass_words below.
+enum pc_word_class : uint8_t {
+    PC_OP       = 0,
+    PC_DST_VA   = 1,
+    PC_DST_TYPE = 2,
+    PC_DST_NE   = 3,
+    PC_DST_NB   = 4,
+    PC_OP_PARAMS = 5,
+    PC_SRC_VA   = 6,
+    PC_SRC_TYPE = 7,
+    PC_SRC_NE   = 8,
+    PC_SRC_NB   = 9,
+    PC_TERM     = 10,
+    PC_CLASS_N  = 11,
+};
+
+static const char * pc_class_name(int c) {
+    switch (c) {
+        case PC_OP:        return "op";
+        case PC_DST_VA:    return "dstVA";
+        case PC_DST_TYPE:  return "dstType";
+        case PC_DST_NE:    return "dstNE";
+        case PC_DST_NB:    return "dstNB";
+        case PC_OP_PARAMS: return "opParams";
+        case PC_SRC_VA:    return "srcVA";
+        case PC_SRC_TYPE:  return "srcType";
+        case PC_SRC_NE:    return "srcNE";
+        case PC_SRC_NB:    return "srcNB";
+        case PC_TERM:      return "terminator";
+        default:           return "length";
+    }
+}
+
+// h878 item 0 — the key-diff census (GGML_GAUDI_PC_DIFF). PASS_CACHE stays the
+// shipped key; this only OBSERVES a second, order-preserving structure key that
+// zeroes the volatile classes (dst/src VAs and the op_params words) so that a
+// graph whose "shape" recurs can be found and its first differing word named.
+// It answers two questions in one arm: what fraction of passes share a
+// structure at all (the second falsifier), and which class owns the first
+// difference (the first falsifier). It is a diagnostic: it never decides a
+// replay and it is off unless the variable is set.
+struct pc_diff_state {
+    bool     enabled   = false;
+    uint64_t graphs    = 0;
+    uint64_t new_keys  = 0;
+    uint64_t recurring = 0;  // a structure key seen before
+    uint64_t identical = 0;  // ... and the whole record matched (a legal store candidate)
+    uint64_t length_differs = 0;
+    uint64_t diff_hist[PC_CLASS_N] = {};
+    uint64_t seen_hist[PC_CLASS_N] = {};  // class of the first difference among ALL recurring
+    std::unordered_map<uint64_t, std::vector<uint64_t>> first;  // structure key -> first record
+    std::unordered_map<uint64_t, std::vector<uint8_t>>  first_cls;
+    size_t   words_held = 0;
+    bool     capped    = false;
+};
+static pc_diff_state g_pc_diff;
+
+static void pc_diff_emit() {
+    const pc_diff_state & s = g_pc_diff;
+    if (!s.enabled || s.graphs == 0) {
+        return;
+    }
+    fprintf(stderr,
+            "[gaudi-pc-diff] --- L10 key diff: %llu graphs, %llu structure keys, %llu recurring"
+            " (%.2f %% of graphs), %llu identical record, %llu length differs ---\n",
+            (unsigned long long) s.graphs, (unsigned long long) s.new_keys,
+            (unsigned long long) s.recurring,
+            s.graphs ? 100.0 * (double) s.recurring / (double) s.graphs : 0.0,
+            (unsigned long long) s.identical, (unsigned long long) s.length_differs);
+    fprintf(stderr, "[gaudi-pc-diff] --- first difference by class:");
+    for (int c = 0; c < PC_CLASS_N; c++) {
+        if (s.diff_hist[c] != 0) {
+            fprintf(stderr, " %s %llu", pc_class_name(c), (unsigned long long) s.diff_hist[c]);
+        }
+    }
+    if (s.length_differs != 0) {
+        fprintf(stderr, " length %llu", (unsigned long long) s.length_differs);
+    }
+    fprintf(stderr, " ---\n");
+    if (s.capped) {
+        fprintf(stderr, "[gaudi-pc-diff] --- structure table capped; the percentages are over the first %zu records ---\n",
+                s.first.size());
+    }
+}
+
+struct pc_diff_atexit {
+    pc_diff_atexit() { atexit(pc_diff_emit); }
+} g_pc_diff_atexit;
+
+// Observation only. Called once per graph while PASS_CACHE is on; the arm that
+// wants the census also sets PC_DIFF=1 (an empty value, i.e. unset, is off).
+static void pc_diff_observe(uint64_t struct_key, const std::vector<uint64_t> & words,
+                            const std::vector<uint8_t> & classes) {
+    pc_diff_state & s = g_pc_diff;
+    if (!s.enabled) {
+        return;
+    }
+    s.graphs++;
+    const auto it = s.first.find(struct_key);
+    if (it == s.first.end()) {
+        s.new_keys++;
+        // Cap the table so a long run cannot grow without bound. 240k words is
+        // ~2 MiB of records, far more than the 401 passes a token builds.
+        if (!s.capped && s.first.size() < 8192 && s.words_held + words.size() < 240000) {
+            s.words_held += words.size();
+            s.first.emplace(struct_key, words);
+            s.first_cls.emplace(struct_key, classes);
+        } else {
+            s.capped = true;
+        }
+        return;
+    }
+    s.recurring++;
+    const std::vector<uint64_t> & prev = it->second;
+    if (prev.size() != words.size()) {
+        s.length_differs++;
+        return;
+    }
+    size_t i = 0;
+    while (i < words.size() && prev[i] == words[i]) {
+        i++;
+    }
+    if (i == words.size()) {
+        s.identical++;
+        return;
+    }
+    const uint8_t cls = i < classes.size() ? classes[i] : (uint8_t) PC_CLASS_N;
+    if (cls < PC_CLASS_N) {
+        s.diff_hist[cls]++;
+    }
+}
+
+static uint64_t gaudi_pass_words(const ggml_cgraph * cgraph, std::vector<uint64_t> & words,
+                                 std::vector<uint8_t> * classes = nullptr,
+                                 uint64_t *          struct_key = nullptr) {
+    uint64_t h  = 0xcbf29ce484222325ull;  // FNV-1a, the launcher's own fold
+    uint64_t hs = 0xcbf29ce484222325ull;  // the same fold with the volatile classes zeroed
+    auto     eat = [&](uint64_t v, uint8_t cls) {
         words.push_back(v);
         h = (h ^ v) * 0x100000001b3ull;
+        if (classes != nullptr) {
+            classes->push_back(cls);
+        }
+        if (struct_key != nullptr) {
+            const bool volatile_word = cls == PC_DST_VA || cls == PC_SRC_VA || cls == PC_OP_PARAMS;
+            hs = (hs ^ (volatile_word ? 0ull : v)) * 0x100000001b3ull;
+        }
     };
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * n = cgraph->nodes[i];
         if (n == nullptr || !gaudi_pass_node(n)) {
             continue;
         }
-        eat((uint64_t) (uint32_t) n->op);
-        eat((uint64_t) (uintptr_t) n->data);
-        eat((uint64_t) (uint32_t) n->type);
+        eat((uint64_t) (uint32_t) n->op, PC_OP);
+        eat((uint64_t) (uintptr_t) n->data, PC_DST_VA);
+        eat((uint64_t) (uint32_t) n->type, PC_DST_TYPE);
         for (int d = 0; d < GGML_MAX_DIMS; d++) {
-            eat(n->ne[d]);
-            eat(n->nb[d]);
+            eat(n->ne[d], PC_DST_NE);
+            eat(n->nb[d], PC_DST_NB);
         }
         // the op's scalar arguments (scale, eps, ...) — part of the descriptor
         for (size_t k = 0; k < sizeof(n->op_params) / sizeof(n->op_params[0]); k++) {
-            eat((uint64_t) (uint32_t) n->op_params[k]);
+            eat((uint64_t) (uint32_t) n->op_params[k], PC_OP_PARAMS);
         }
         for (int s = 0; s < GGML_MAX_SRC; s++) {
             const ggml_tensor * src = n->src[s];
-            eat(src != nullptr ? (uint64_t) (uintptr_t) src->data : 0ull);
+            eat(src != nullptr ? (uint64_t) (uintptr_t) src->data : 0ull, PC_SRC_VA);
             if (src == nullptr) {
                 continue;
             }
-            eat((uint64_t) (uint32_t) src->type);
+            eat((uint64_t) (uint32_t) src->type, PC_SRC_TYPE);
             for (int d = 0; d < GGML_MAX_DIMS; d++) {
-                eat(src->ne[d]);
-                eat(src->nb[d]);
+                eat(src->ne[d], PC_SRC_NE);
+                eat(src->nb[d], PC_SRC_NB);
             }
         }
     }
-    eat(0x9E3779B97F4A7C15ull);  // terminator: an empty list has its own key
+    eat(0x9E3779B97F4A7C15ull, PC_TERM);  // terminator: an empty list has its own key
+    if (struct_key != nullptr) {
+        *struct_key = hs;
+    }
     return h;
 }
 
@@ -1005,7 +1155,19 @@ struct ggml_backend_gaudi_context {
         uint64_t              pass_key = 0;
         if (pass_cache) {
             ctx->launcher->pass_cache_graph_begin();
-            pass_key  = gaudi_pass_words(cgraph, pass_words);
+            // h878 item 0: the key-diff census rides on the same record and
+            // never decides a replay. Off unless GGML_GAUDI_PC_DIFF is set.
+            static const bool pc_diff = [] {
+                g_pc_diff.enabled = env_on("GGML_GAUDI_PC_DIFF");
+                return g_pc_diff.enabled;
+            }();
+            std::vector<uint8_t> pass_classes;
+            uint64_t             pass_struct_key = 0;
+            pass_key = pc_diff ? gaudi_pass_words(cgraph, pass_words, &pass_classes, &pass_struct_key)
+                               : gaudi_pass_words(cgraph, pass_words);
+            if (pc_diff) {
+                pc_diff_observe(pass_struct_key, pass_words, pass_classes);
+            }
             // L10: a hold armed at the boundary cannot cross the loop we skip. D4, V+K
             // and the GDN block have graph-end backstops; the h481 bias hold does not,
             // so it can still be armed here. Fall through to the shipped build then.
