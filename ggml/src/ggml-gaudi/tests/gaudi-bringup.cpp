@@ -23734,7 +23734,7 @@ int rung_h637_scal_arena() {
 
             // completion witness: the engine's wr_comp write, one per (engine, rep)
             std::vector<uint8_t> wb(wit_bytes, 0);
-            const bool           wread = gaudi_cfg_read_block(fd, wit_bi.device_address, wb.data(), wit_bytes);
+            const bool           wread __attribute__((unused)) = gaudi_cfg_read_block(fd, wit_bi.device_address, wb.data(), wit_bytes);
             uint32_t             wset  = 0;
             for (uint32_t i = 0; i < h653_engines * c.reps; i++) {
                 uint32_t v = 0;
@@ -24576,7 +24576,7 @@ int rung_mme_chain() {
     const int cg_rc    = get_cg(sh, "compute_completion_queue0", &cg);
     const int cgi_rc   = (cg_rc == 0 && cg != nullptr) ? cg_info(cg, &cgi) : -1;
     const int st_rc    = get_stream(sh, "compute0", &st);
-    const int prio_rc  = (st_rc == 0 && st) ? stream_prio(st, 1) : -1;
+    const int prio_rc __attribute__((unused))  = (st_rc == 0 && st) ? stream_prio(st, 1) : -1;
     const int buf_rc   = (st_rc == 0 && st) ? stream_setbuf(st, ccb) : -1;
     const int sinfo_rc = (buf_rc == 0) ? stream_info(st, &si) : -1;
     if (cg_rc != 0 || cg == nullptr || cgi_rc != 0 || st_rc != 0 || st == nullptr || buf_rc != 0 ||

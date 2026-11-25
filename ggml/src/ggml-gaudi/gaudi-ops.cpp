@@ -1350,7 +1350,7 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, c
                                                           xd.size() * sizeof(float));
                             if (okx) {
                                 const ggml_tensor * wp[2] = { up_t->src[0], gate_t->src[0] };
-                                const float        tgt[2] = { vf[0], vg[0] };
+                                const float        tgt[2] __attribute__((unused)) = { vf[0], vg[0] };
                                 for (int pi = 0; pi < 2; pi++) {
                                     const int  nn = (int) wp[pi]->ne[1];
                                     std::vector<uint8_t> plane((size_t) ggml_nbytes(wp[pi]));

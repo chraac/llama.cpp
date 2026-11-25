@@ -171,7 +171,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 const int5    wa0 = {k0 * NP + row0, 0, 0, 0, 0};
                 const int5    wa1 = {(k0 + 1) * NP + row0, 0, 0, 0, 0};
                 const char256 s_wv_bc0 = v_i8_ld_tnsr_b(wa0, w_q);
-                const char256 s_wv_bc1 = v_i8_ld_tnsr_b(wa1, w_q);
+                const char256 s_wv_bc1 __attribute__((unused)) = v_i8_ld_tnsr_b(wa1, w_q);
 #endif
 
 #if K2_NC == 8

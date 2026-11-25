@@ -472,7 +472,7 @@ void main(tensor q, tensor k, tensor v, tensor mask, tensor scale_t, tensor out,
     volatile int z0 = 0;
 
     const float64 scale = v_f32_ld_g(gen_addr((int5) {0, 0, 0, 0, 0}, scale_t));
-    const uint64  lane  = read_lane_id_4b_b();
+    const uint64  lane __attribute__((unused))  = read_lane_id_4b_b();
 
     // Work item i -> (h, t), h-major: consecutive items share a KV group and
     // read the same K/V rows. The index space is flat over heads × tokens

@@ -56,8 +56,8 @@ void main(tensor activation, tensor weight, tensor output, tensor mailbox, tenso
 
             for (int k = 0; k < K; k += 64)
             {
-                const int5 ac = {k, c, 0, 0, 0};
-                const int5 wc = {k, row, 0, 0, 0};
+                const int5 ac __attribute__((unused)) = {k, c, 0, 0, 0};
+                const int5 wc __attribute__((unused)) = {k, row, 0, 0, 0};
 #if ABL_MAC
                 // h160: this arm used to be `acc = add(w, a)` -- NON-accumulating,
                 // so tpc-clang deleted the whole k loop and the arm read

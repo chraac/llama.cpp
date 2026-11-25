@@ -108,10 +108,10 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 
         for (int c = start[1]; c < end[1]; ++c)
         {
-            float64 acc0 = 0.0f;  // rows row0 +   0 ..  63
-            float64 acc1 = 0.0f;  // rows row0 +  64 .. 127
-            float64 acc2 = 0.0f;  // rows row0 + 128 .. 191
-            float64 acc3 = 0.0f;  // rows row0 + 192 .. 255
+            float64 acc0 __attribute__((unused)) = 0.0f;  // rows row0 +   0 ..  63
+            float64 acc1 __attribute__((unused)) = 0.0f;  // rows row0 +  64 .. 127
+            float64 acc2 __attribute__((unused)) = 0.0f;  // rows row0 + 128 .. 191
+            float64 acc3 __attribute__((unused)) = 0.0f;  // rows row0 + 192 .. 255
 
             for (int b = 0; b < B; ++b)
             {
@@ -121,16 +121,16 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 // per-row weight scale for this block (two 128-lane f16 loads)
                 const int5 sd0 = {row0, b, 0, 0, 0};
                 const int5 sd1 = {row0 + 128, b, 0, 0, 0};
-                const float128 wl = convert_half128_to_float128(v_f16_ld_tnsr_b(sd0, w_d), SW_LINEAR);
-                const float128 wh = convert_half128_to_float128(v_f16_ld_tnsr_b(sd1, w_d), SW_LINEAR);
+                const float128 wl __attribute__((unused)) = convert_half128_to_float128(v_f16_ld_tnsr_b(sd0, w_d), SW_LINEAR);
+                const float128 wh __attribute__((unused)) = convert_half128_to_float128(v_f16_ld_tnsr_b(sd1, w_d), SW_LINEAR);
 
                 // fold this column's activation block scale in once
                 const int5    xb = {b, c, 0, 0, 0};
-                const float64 xs = v_f32_ld_g(gen_addr(xb, x_d));
+                const float64 xs __attribute__((unused)) = v_f32_ld_g(gen_addr(xb, x_d));
 
                 short256 ia0 = {0, 0};
                 short256 ia1 = {0, 0};
-                char256  qacc = {0};  // h208 ABL=2 skeleton accumulator
+                char256  qacc __attribute__((unused)) = {0};  // h208 ABL=2 skeleton accumulator
 
                 int5 xi_lo = {k0,      c, 0, 0, 0};
                 int5 xi_hi = {k0 + 16, c, 0, 0, 0};

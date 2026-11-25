@@ -195,8 +195,10 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
 #define ABL_UNP_HI(p) v_i8_and_b(v_i8_shr_b((p), 4), 0x0F)
 #endif
 #if ABL_MAC
+#undef ABL_MAC  // h911: redefined per ablation region
 #define ABL_MAC(xl, lo, xh, hi, acc) v_i8_mac_b(v_i8_and_b(xl, xh), v_i8_and_b(lo, hi), acc)
 #else
+#undef ABL_MAC  // h911: redefined per ablation region
 #define ABL_MAC(xl, lo, xh, hi, acc) v_i8_mac_x2_zp_b(xl, lo, xh, hi, -8, acc)
 #endif
 

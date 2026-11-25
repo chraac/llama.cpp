@@ -102,7 +102,7 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 for (int h = 0; h < 2; ++h)
                 {
                     const int sb = 2 * b + h;  // 16-element sub-block index
-                    const int kb = k0 + 16 * h;  // its first k
+                    const int kb __attribute__((unused)) = k0 + 16 * h;  // its first k
 
                     // per-row weight scale for this sub-block (two 128-lane
                     // f16 loads), already d * scales[s] from the repack
