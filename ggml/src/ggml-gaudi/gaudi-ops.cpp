@@ -703,10 +703,19 @@ struct rms_scale_pending {
 rms_scale_pending rms_scale_state;
 
 bool rms_norm_scale_on() {
-    // read once: this sits on every RMS_NORM dispatch
+    // read once: this sits on every RMS_NORM dispatch.
+    //
+    // h892: DEFAULT ON, in quant_cache_on()'s form -- absent, empty or any value
+    // other than the literal "0" is on, and "0" is the same-binary A/B. compose
+    // forwards an unset knob as an EMPTY string, so the old env_on() shape would
+    // have made the shipped default OFF.
+    //
+    // The flip is gated on h890's rung, not on construction: test-gaudi-exact-device
+    // records the two-launch chain and verifies the fused path, and reads n_diff 0
+    // of 40,960 with the chunk census (2 op chunks -> 1) proving the fusion ran.
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }
