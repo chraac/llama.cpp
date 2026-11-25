@@ -195,6 +195,12 @@ namespace {
 struct l10_census {
     uint64_t graphs = 0, chunks = 0, ops = 0, flushes = 0;
     uint64_t holds = 0, repack = 0, midgraph = 0, caps = 0;
+    // h878: the pass cache's FINAL totals. Before this, hits/misses were only
+    // printed under GGML_GAUDI_LAUNCH_TIMING, and the `[gaudi-pass-cache]`
+    // store lines are periodic snapshots. A record that read one of those
+    // reported a fraction of the run as its hit rate -- that is where the h878
+    // plan's "74 hits in 13,955 graphs = 0.5 %" came from.
+    uint64_t pc_hits = 0, pc_misses = 0, pc_stores = 0, pc_keys = 0;
 };
 l10_census g_l10;
 
@@ -211,6 +217,15 @@ void l10_census_emit() {
             (unsigned long long) g_l10.ops, (unsigned long long) g_l10.flushes,
             (unsigned long long) g_l10.holds, (unsigned long long) g_l10.repack,
             (unsigned long long) g_l10.midgraph, (unsigned long long) g_l10.caps);
+    if (g_l10.pc_hits + g_l10.pc_misses != 0) {
+        const double hr = 100.0 * (double) g_l10.pc_hits /
+                          (double) (g_l10.pc_hits + g_l10.pc_misses);
+        fprintf(stderr,
+                "[gaudi-timing] --- L10 pass cache FINAL: %llu hits, %llu misses (%.2f %% hit),"
+                " %llu stored, %llu keys ---\n",
+                (unsigned long long) g_l10.pc_hits, (unsigned long long) g_l10.pc_misses, hr,
+                (unsigned long long) g_l10.pc_stores, (unsigned long long) g_l10.pc_keys);
+    }
 }
 
 struct l10_census_atexit {
@@ -2155,6 +2170,8 @@ class hlthunk_launcher final : public launcher {
                 batch_ops_     = e.ops;
                 arena_pass0_   = arena_used_;  // a prepared pass appends no arena bytes
                 pass_cache_hits_++;
+                g_l10.pc_hits++;
+                g_l10.pc_keys = pass_cache_.size();
                 if (!pass_cache_announced_) {
                     pass_cache_announced_ = true;
                     fprintf(stderr, "[gaudi-pass-cache] first hit: %zu chunks, %u ops,"
@@ -2170,6 +2187,8 @@ class hlthunk_launcher final : public launcher {
             }
         }
         pass_cache_misses_++;
+        g_l10.pc_misses++;
+        g_l10.pc_keys = pass_cache_.size();
         return 1;
     }
 
@@ -5327,6 +5346,8 @@ class hlthunk_launcher final : public launcher {
                 pass_cache_words_total_ += e.words.size();
                 bucket.push_back(std::move(e));
                 pass_cache_stores_++;
+                g_l10.pc_stores++;
+                g_l10.pc_keys = pass_cache_.size();
                 if (pass_cache_stores_ == 1 || (pass_cache_stores_ & 255) == 0) {
                     fprintf(stderr, "[gaudi-pass-cache] %llu pass(es) stored, %llu hits,"
                                     " %llu misses, %zu keys\n",
