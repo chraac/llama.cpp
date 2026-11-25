@@ -302,6 +302,15 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-mulmat-shipped PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-mulmat-shipped PRIVATE "LINKER:--no-as-needed")
 
+        # h890/h879 item 0: the numeric exactness comparator and its plants.
+        # Pure host code -- no card, no backend, no ggml -- so it is the cheapest
+        # gate in the tree: a plant that PASSES means the rung is blind before it
+        # ever reaches the device.
+        add_executable(test-gaudi-exact tests/test-gaudi-exact.cpp)
+        target_include_directories(test-gaudi-exact PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_link_libraries(test-gaudi-exact PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-exact COMMAND test-gaudi-exact)
+
         # H3 rung-1 v3: the scal-ccb transport against the stub's Tier-3
         # scheduler emulator (ARC block maps, ccb registration, PI doorbell,
         # window padding, a full update_recipe_base + dispatch launch)
