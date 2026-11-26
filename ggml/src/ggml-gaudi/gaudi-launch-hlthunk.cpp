@@ -1027,14 +1027,18 @@ class hlthunk_launcher final : public launcher {
         //
         // h935: that constant is a 1B number. The optimum is model-dependent (h910:
         // 27B peaks at 16 under -nkvo 1 / 12 under -nkvo 0; the 1B is flat-negative
-        // at 12) because the two models' graphs are not the same SHAPE. The split
-        // census (h923 at `c2ffe9b94`, h275 at `ba2dfe688`) separates them
-        // completely: every 27B device graph is <= 15 ops (401 splits: 1x160, 2x112,
-        // 3x49, 4x16, 12x47, 13x16, 15x1), while the 1B is a single 310-op graph
-        // with no CPU islands. A threshold anywhere in 16..300 therefore separates
-        // the DISTRIBUTIONS, not the means -- h922's `n_nodes <= 12` failed because
-        // a mean is not a population. GGML_GAUDI_DECODE_PARTS still overrides both
-        // arms, so the A/B is one environment variable.
+        // at 12). The first cut of this rule claimed the two models' graph sizes
+        // "separate completely" -- 27B <= 15 ops, the 1B one 310-op graph. That was
+        // a misread (one graph's last split, not the census): measured over all
+        // graphs the 1B is 113 device splits of {10x6, 14x6, 18x90, 310x11}, so 102
+        // of 113 are <= 64 and DO take 16 parts; only its 6 fragmented graphs and
+        // its big graph take 8. The rule therefore fires on the 1B too, and it is
+        // safe because the 1B does not care (measured +0.09 % Q4_K_M / +0.10 % Q8_0,
+        // inside the 0.4 % bar), NOT because its graphs are large. The 27B gains
+        // +1.65 % (-nkvo 1) / +1.56 % (-nkvo 0) at 1057/1057 on the op battery.
+        // Consequence for the threshold: there is no measured margin for a model
+        // whose graphs land in 16..300 -- re-measure before trusting it there.
+        // GGML_GAUDI_DECODE_PARTS still overrides both arms.
         uint32_t       decode_parts = decode_parts_for_graph();
         if (const char * v = getenv("GGML_GAUDI_DECODE_PARTS"); v != nullptr && v[0] != '\0') {
             decode_parts = (uint32_t) strtoul(v, nullptr, 0);
