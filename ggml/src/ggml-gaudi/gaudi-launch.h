@@ -311,6 +311,12 @@ class launcher {
     // path is bit-identical.
     virtual bool pass_cache_on() const { return false; }
     virtual void pass_cache_graph_begin() {}
+    // h935: the graph's op count, delivered once per backend graph_compute so a
+    // launcher can size its decode partition count from the graph's SHAPE rather
+    // than a per-model constant. Called unconditionally (unlike
+    // pass_cache_graph_begin, which is gated on the replay cache), so the
+    // default body is a no-op and the shipped path is bit-identical.
+    virtual void graph_begin(int32_t n_nodes) { (void) n_nodes; }
     virtual int  pass_cache_replay(uint64_t key, const std::vector<uint64_t> & words) {
         (void) key;
         (void) words;

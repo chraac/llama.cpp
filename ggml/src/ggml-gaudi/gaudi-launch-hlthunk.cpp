@@ -1024,7 +1024,18 @@ class hlthunk_launcher final : public launcher {
         // inside a 1.74 % spread on the L9 build), the mechanism is the per-partition
         // plan+patch cost (-0.56 us/launch measured), and 8 is the only value that is
         // not a loss on any of the three models measured. 6 was refuted on the 1B Q8_0.
-        uint32_t       decode_parts = 8;
+        //
+        // h935: that constant is a 1B number. The optimum is model-dependent (h910:
+        // 27B peaks at 16 under -nkvo 1 / 12 under -nkvo 0; the 1B is flat-negative
+        // at 12) because the two models' graphs are not the same SHAPE. The split
+        // census (h923 at `c2ffe9b94`, h275 at `ba2dfe688`) separates them
+        // completely: every 27B device graph is <= 15 ops (401 splits: 1x160, 2x112,
+        // 3x49, 4x16, 12x47, 13x16, 15x1), while the 1B is a single 310-op graph
+        // with no CPU islands. A threshold anywhere in 16..300 therefore separates
+        // the DISTRIBUTIONS, not the means -- h922's `n_nodes <= 12` failed because
+        // a mean is not a population. GGML_GAUDI_DECODE_PARTS still overrides both
+        // arms, so the A/B is one environment variable.
+        uint32_t       decode_parts = decode_parts_for_graph();
         if (const char * v = getenv("GGML_GAUDI_DECODE_PARTS"); v != nullptr && v[0] != '\0') {
             decode_parts = (uint32_t) strtoul(v, nullptr, 0);
         }
@@ -2301,6 +2312,16 @@ class hlthunk_launcher final : public launcher {
         // entry also carries the stamp: a freed plane's VA can be re-used, which
         // is the same hazard the arena `gen`/`base` rule already guards.
         pass_cache_gen_begin_ = gaudi_repack_generation();
+    }
+
+    // h935: the graph's op count, set once per backend graph_compute. The decode
+    // partition count is a property of the graph's SHAPE, not of the model: the
+    // 27B splits into 401 graphs of <= 15 ops, the 1B is one 310-op graph, so a
+    // threshold in the gap separates the two distributions (see the policy at
+    // decode_parts_for_graph). 0 = no graph announced (the mock, a probe path),
+    // which keeps the shipped constant.
+    void graph_begin(int32_t n_nodes) override {
+        graph_nodes_ = n_nodes > 0 ? (uint32_t) n_nodes : 0;
     }
 
     int pass_cache_replay(uint64_t key, const std::vector<uint64_t> & words) override {
@@ -5783,6 +5804,21 @@ class hlthunk_launcher final : public launcher {
     uint64_t              pass_cache_misses_  = 0;
     uint64_t              pass_cache_stores_  = 0;
     bool                  pass_cache_announced_ = false;
+
+    // h935: the op count of the graph currently being computed (0 = none
+    // announced). Read by decode_parts_for_graph() on every quantized GEMV
+    // dispatch. The rule separates the two models' graph-size DISTRIBUTIONS --
+    // 27B <= 15 ops per device graph, 1B = 310 -- which is what h922's mean-based
+    // `n_nodes <= 12` failed to do. Kept a plain constant on purpose: h910
+    // measured 27B peak 16 (-nkvo 1) / 12 (-nkvo 0), and 16 is the only value
+    // that is not a loss on the two 27B regimes; the 1B keeps the shipped 8.
+    static constexpr uint32_t kDecodePartsSmallGraph = 16;  // n_nodes <= kSmallGraphMax
+    static constexpr uint32_t kSmallGraphMax        = 64;  // the gap is 15 .. 310
+    uint32_t              graph_nodes_        = 0;
+
+    uint32_t decode_parts_for_graph() const {
+        return (graph_nodes_ > 0 && graph_nodes_ <= kSmallGraphMax) ? kDecodePartsSmallGraph : 8;
+    }
 
     uint64_t                        defer_graphs_  = 0;    // end_graph() calls that deferred
     mutable uint64_t                drain_queries_ = 0;    // host copies that asked

@@ -1174,6 +1174,12 @@ struct ggml_backend_gaudi_context {
         // the walker is a no-op unless the opt-in seam and a real device arm it.
         ggml::gaudi::gaudi_q4_0_blk128_prewarm(*ctx->arena, *ctx->launcher, cgraph);
 
+        // h935: announce this graph's shape. Unconditional, unlike the replay
+        // cache hook below -- the decode partition policy reads it on every
+        // quantized GEMV dispatch, including graphs that never replay. The
+        // default launcher body is a no-op, so the mock is unchanged.
+        ctx->launcher->graph_begin((int32_t) cgraph->n_nodes);
+
         // L10: a prepared pass. On a verified hit the launcher submits the pass
         // the previous token's build left behind; the node loop (and the whole
         // per-partition plan) is skipped. A miss falls through to the shipped
