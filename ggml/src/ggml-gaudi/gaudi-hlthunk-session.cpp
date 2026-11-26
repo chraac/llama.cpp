@@ -521,6 +521,33 @@ bool qman_restore_enabled() {
     return on;
 }
 
+// h944: the sacrificial submission qid. The shipped restore rides the copy qid,
+// so a restore CB that never retires heads the copy CS (h943: copy CS seq 35 is
+// BUSY behind restore seq 34 on qid 0). GGML_GAUDI_QMAN_RESTORE_QID moves the
+// PDMA copy restore to a *different stream of the same QMAN*: the QMAN register
+// file is shared by its 4 PQs, so the WReg32s still land on the copy's QMAN, but
+// the restore can never sit in front of the copy's PQ. Knob:
+//   unset / "" / "copy" -> the copy qid (h943 behaviour, byte-identical)
+//   "auto"              -> the next stream of the SAME QMAN: (q & ~3) | ((q+1)&3)
+//   "<n>"               -> exactly qid n
+// Only PDMA qids (the copy path, qid < GAUDI2_QID_DCORE0_EDMA_0_0) are
+// redirected; launch/TCB restores keep their qid.
+static uint32_t qman_restore_submit_qid(uint32_t copy_qid) {
+    if (copy_qid >= GAUDI2_QID_DCORE0_EDMA_0_0) {
+        return copy_qid;
+    }
+    const char * v = getenv("GGML_GAUDI_QMAN_RESTORE_QID");
+    if (v == nullptr || v[0] == '\0' || strcmp(v, "copy") == 0) {
+        return copy_qid;
+    }
+    if (strcmp(v, "auto") == 0) {
+        constexpr uint32_t m = GAUDI2_PQ_PER_QMAN - 1;  // 3
+        return (copy_qid & ~m) | ((copy_qid + 1u) & m);
+    }
+    const unsigned long n = strtoul(v, nullptr, 0);
+    return n < 512 ? (uint32_t) n : copy_qid;
+}
+
 std::vector<uint8_t> build_qman_restore_program() {
     cb::builder b;
     b.reserve(320);
@@ -614,7 +641,10 @@ void hlthunk_session::maybe_restore_qman(uint32_t qid) {
         return;
     }
     memcpy(cb.host, prog.data(), prog.size());
-    const uint64_t seq = submit_legacy(cb, (uint32_t) prog.size(), qid);
+    // h944: submit on the sacrificial qid (same QMAN, next stream by default
+    // knob); the copy qid only names which QMAN's registers are restored.
+    const uint32_t submit_qid = qman_restore_submit_qid(qid);
+    const uint64_t seq = submit_legacy(cb, (uint32_t) prog.size(), submit_qid);
     // h943: after-value -- read the same registers once the restore CB has been
     // submitted, before the copy CS. The three points (pre-restore /
     // post-restore / at-copycs) show whether scal's writes survive, whether the
@@ -625,8 +655,8 @@ void hlthunk_session::maybe_restore_qman(uint32_t qid) {
     }
     // keep the CB mapped: the QMAN fetches it async and the CS never retires.
     qman_restore_keep_.push_back(cb);
-    fprintf(stderr, "[h855-qman] restore qid=%u %zu B seq=%llu\n", qid, prog.size(),
-            (unsigned long long) seq);
+    fprintf(stderr, "[h855-qman] restore copy_qid=%u submit_qid=%u %zu B seq=%llu\n", qid,
+            submit_qid, prog.size(), (unsigned long long) seq);
 }
 
 uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t qid) {
