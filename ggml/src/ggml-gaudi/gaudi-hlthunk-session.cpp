@@ -494,9 +494,21 @@ constexpr uint32_t R_CP_EXT_SWITCH = QMAN_W + 0x894;
 [[maybe_unused]] constexpr uint32_t KMD_MSG1_LO = 0xFC100000u;
 [[maybe_unused]] constexpr uint32_t KMD_MSG1_HI = 0x1000007Fu;
 
-// PDMA0 QMAN ASIC window (h853's witness; pdma0_qm_regs.h). The copy arm
-// (STAGING_QID unset) rides PDMA0 (qid 0..3).
-constexpr uint64_t PDMA0_QM_BASE = 0x4C8A000ull;
+// h943: the CFG-space VA the witness must read. h915 proved the old base
+// (PDMA0_QM_BASE = 0x4C8A000) is a *DCCM offset*, not CFG space: it dropped
+// the cfg_base prefix and READBLOCK failed with -EINVAL seven times. The
+// working form is exactly tests/gaudi-bringup.cpp:5794,5805,5820's
+//   cfg_base + dccm_base[b] + off
+// with PDMA0's DCCM row (ARC41, gaudi-scal-init.cpp:296) and the QMAN window:
+//   CFG_BASE (0x1000007FF8000000) + 0x4C80000 + QMAN_W (0xA000) + off
+//                        = 0x1000007FFCC8A000 + off.  (old base + CFG_BASE)
+// The offsets below are in-block (pdma0_qm_regs.h), added to PDMA0_QM_CFG.
+// The copy arm (STAGING_QID unset) rides PDMA0 (qid 0..3).
+constexpr uint64_t PDMA0_QM_DCCM = 0x4C80000ull;           // ARC41 DCCM, gaudi-scal-init.cpp:296
+constexpr uint64_t PDMA0_QM_CFG  = 0x1000007FF8000000ull +  // cfg_base, gaudi-bringup.cpp:5794
+                                   PDMA0_QM_DCCM + QMAN_W;  // 0x1000007FFCC8A000
+static_assert((PDMA0_QM_CFG >> 32) == 0x1000007Full, "h943: PDMA0 QMAN base must be in cfg space");
+static_assert(QMAN_W + 0x894 < 0x10000u, "h943: every QMAN offset must stay inside the 16-bit DCCM block");
 constexpr uint32_t W_PQ_CFG1_0 = 0x0B0, W_PQ_STS0_0 = 0x0C0, W_CQ_STS0_0 = 0x0F4,
                    W_CQ_CFG0_4 = 0x0F0, W_ARC_CQ_CFG0 = 0x800, W_CP_CFG = 0x890,
                    W_CP_EXT_SWITCH = 0x894;
@@ -539,26 +551,47 @@ void hlthunk_session::log_pdma_qman_witness(const char * tag) {
         qman_debug_mode_set_ = true;
     }
     auto rd = [&](uint32_t off, uint32_t * v) -> bool {
+        const uint64_t addr = PDMA0_QM_CFG + off;
+        // h943 fail-safe: a READBLOCK to a malformed address can reset the
+        // card, so refuse before the ioctl. The working form keeps every
+        // address in cfg space (0x1000007F........) and 4-byte aligned; if
+        // either check fails, skip the read and report rc=0.
+        if ((addr & 3ull) != 0 || (addr >> 32) != 0x1000007Full) {
+            return false;
+        }
         hl_debug_params_read_block rb{};
-        rb.cfg_address  = PDMA0_QM_BASE + off;
+        rb.cfg_address  = addr;
         rb.user_address = (uint64_t) (uintptr_t) v;
         rb.size         = sizeof(*v);
+        rb.flags        = 0;
         hl_debug_args d{};
         d.op         = GAUDI_HL_DEBUG_OP_READBLOCK;
         d.input_ptr  = (uint64_t) (uintptr_t) &rb;
         d.input_size = sizeof(rb);
         return hlthunk_debug(fd_, &d) == 0;
     };
+    // The four target registers, then the two status words. cp_cfg is read in
+    // the same batch as its neighbours: it is the KMD-set SWITCH_EN sentinel
+    // and MUST read 1 -- a value without its sentinel at the same point and
+    // the same read is not evidence.
     uint32_t cq4 = 0, arc = 0, ext = 0, cpcfg = 0, pqcfg1 = 0, pqsts = 0, cqsts = 0;
     const int r_cq4 = rd(W_CQ_CFG0_4, &cq4), r_arc = rd(W_ARC_CQ_CFG0, &arc),
               r_ext = rd(W_CP_EXT_SWITCH, &ext), r_cp = rd(W_CP_CFG, &cpcfg),
               r_pqc = rd(W_PQ_CFG1_0, &pqcfg1), r_pq = rd(W_PQ_STS0_0, &pqsts),
               r_cq = rd(W_CQ_STS0_0, &cqsts);
+    const bool reads_ok  = r_cq4 && r_arc && r_ext && r_cp && r_pqc && r_pq && r_cq;
+    const bool sent_ok   = r_cp && cpcfg == 1;          // SWITCH_EN == 1
+    const bool nonzero   = (cq4 | arc | ext | cpcfg) != 0;  // any target non-zero
+    // LIVE == the CFG aperture reads live QMAN state here (all reads succeed,
+    // the sentinel is 1, and at least one target is non-zero). DEAD == the
+    // aperture is closed at this point: the raw values are not evidence.
+    const char * verdict = (reads_ok && sent_ok && nonzero) ? "LIVE" : "DEAD";
     fprintf(stderr,
-            "[h855-qman] %s PDMA0: cq_cfg0[4]=0x%08x arc_cq_cfg0=0x%08x cp_ext_switch=0x%08x "
-            "cp_cfg=0x%08x pq_cfg1=0x%08x pq_sts0=0x%08x cq_sts0=0x%08x rc=%d%d%d%d%d%d%d\n",
-            tag, cq4, arc, ext, cpcfg, pqcfg1, pqsts, cqsts, r_cq4, r_arc, r_ext, r_cp, r_pqc,
-            r_pq, r_cq);
+            "[h943-cfg] %s %s PDMA0: cq_cfg0[4]=0x%08x arc_cq_cfg0=0x%08x cp_ext_switch=0x%08x "
+            "cp_cfg=0x%08x (sentinel=%s) pq_cfg1=0x%08x pq_sts0=0x%08x cq_sts0=0x%08x "
+            "rc=%d%d%d%d%d%d%d\n",
+            tag, verdict, cq4, arc, ext, cpcfg, sent_ok ? "OK" : "CLOSED", pqcfg1, pqsts, cqsts,
+            r_cq4, r_arc, r_ext, r_cp, r_pqc, r_pq, r_cq);
 }
 
 void hlthunk_session::maybe_restore_qman(uint32_t qid) {
@@ -582,6 +615,14 @@ void hlthunk_session::maybe_restore_qman(uint32_t qid) {
     }
     memcpy(cb.host, prog.data(), prog.size());
     const uint64_t seq = submit_legacy(cb, (uint32_t) prog.size(), qid);
+    // h943: after-value -- read the same registers once the restore CB has been
+    // submitted, before the copy CS. The three points (pre-restore /
+    // post-restore / at-copycs) show whether scal's writes survive, whether the
+    // restore CB is taken, and the state at a blocked copy CS. Guarded read;
+    // each point carries its own cp_cfg sentinel. PDMA0 = channels 0..3.
+    if (qid <= 3) {
+        log_pdma_qman_witness("post-restore");
+    }
     // keep the CB mapped: the QMAN fetches it async and the CS never retires.
     qman_restore_keep_.push_back(cb);
     fprintf(stderr, "[h855-qman] restore qid=%u %zu B seq=%llu\n", qid, prog.size(),
