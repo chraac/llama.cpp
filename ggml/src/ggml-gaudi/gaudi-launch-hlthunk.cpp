@@ -1024,7 +1024,21 @@ class hlthunk_launcher final : public launcher {
         // inside a 1.74 % spread on the L9 build), the mechanism is the per-partition
         // plan+patch cost (-0.56 us/launch measured), and 8 is the only value that is
         // not a loss on any of the three models measured. 6 was refuted on the 1B Q8_0.
-        uint32_t       decode_parts = 8;
+        //
+        // h910: that measurement is stale -- it ran with the plan loop on the path,
+        // and L10 removed that loop on 99.3 % of passes. Re-derived at 864214d6b:
+        // the 27B peaks at 16 on -nkvo 1 (12.37 vs the 8-pair 12.085, +2.36 %) and
+        // at 12 on -nkvo 0 (9.14 vs 8.93, +2.35 %), while the 1B is flat-to-negative
+        // at 12. So no single constant serves both, and 8 was kept.
+        //
+        // h922: the divisor is model-dependent, and the launcher-observable quantity
+        // that separates the populations is the graph's node count -- the 27B's decode
+        // graphs carry ~4 nodes (h913: 3.8 edges/pass), the 1B's ~38. A fine-grained
+        // graph is where the extra partitions paid; a coarse one is not. The threshold
+        // is the geometric middle of the measured pair (4 vs 38).
+        constexpr int32_t k_fine_graph_nodes = 12;
+        uint32_t       decode_parts = graph_nodes_ > 0 && graph_nodes_ <= k_fine_graph_nodes
+                                          ? 16u : 8u;
         if (const char * v = getenv("GGML_GAUDI_DECODE_PARTS"); v != nullptr && v[0] != '\0') {
             decode_parts = (uint32_t) strtoul(v, nullptr, 0);
         }
@@ -2290,6 +2304,13 @@ class hlthunk_launcher final : public launcher {
                !order_wdump_on();
     }
 
+    // h922: the graph's node count, for the decode TPC policy. Called on every
+    // graph_compute, cache or no cache -- a replay still belongs to a graph of
+    // this size, and the policy must not flip between an ON and an OFF arm.
+    void graph_begin(int32_t n_nodes) override {
+        graph_nodes_ = n_nodes;
+    }
+
     void pass_cache_graph_begin() override {
         pass_cache_key_ = 0;
         pass_cache_words_.clear();
@@ -3005,6 +3026,8 @@ class hlthunk_launcher final : public launcher {
     // the mailbox is a separate host-DRAM allocation.
     bool     batch_ring_words_ = false;
     bool     arena_ready_   = false;
+    // h922: the current graph's node count (0 = not told yet, keep the old default).
+    int32_t                        graph_nodes_ = 0;
     uint64_t arena_sram_va_ = 0;      // SRAM base of the arena
     uint32_t arena_bytes_   = 0;      // its size
     uint32_t arena_used_    = 0;      // host mirror high-water mark == bytes in SRAM
