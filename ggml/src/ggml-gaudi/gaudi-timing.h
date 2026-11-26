@@ -75,6 +75,30 @@ struct timing {
     bucket unmap_copy;  // copy_h2d_direct: per 64 KB chunk
     bucket unmap_d2h;   // copy_d2h_direct: the host side of a readback
 
+    // host<->device byte volume (h955). Incremented UNCONDITIONALLY at every
+    // copy site -- two adds on a path that already pays a CS round trip -- even
+    // though only GGML_GAUDI_LAUNCH_TIMING prints it, and kept per site because
+    // a counter that covers one variant and misses another prices a partial
+    // number as if it were the whole. `stage` is the batch program image (a
+    // LIN_DMA of CB/mailbox pointers), NOT tensor data, so it is reported apart
+    // from the tensor totals and never folded into them.
+    struct bytes_bucket {
+        size_t copies = 0;
+        size_t bytes  = 0;
+        void   add(size_t b) {
+            copies++;
+            bytes += b;
+        }
+    };
+    bytes_bucket h2d_copy;    // hlthunk_session::copy_h2d      (bounce / host-map / scal route)
+    bytes_bucket h2d_direct;  // hlthunk_session::copy_h2d_direct (+ _chunked, _cg)
+    bytes_bucket h2d_stage;   // staging_upload*: the program image, not tensor data
+    bytes_bucket d2h_copy;    // hlthunk_session::copy_d2h      (bounce / host-map / scal route)
+    bytes_bucket d2h_direct;  // hlthunk_session::copy_d2h_direct
+    size_t       seen_d2h_ = 0;  // dump_copy_delta snapshot of the totals above
+    size_t       seen_h2d_ = 0;
+    bool         delta_seeded_ = false;
+
     size_t launches = 0;
     // D6 census: activation quantizers issued, and GEMVs that reused a cached
     // quantized activation instead. 112 -> 64 launches/token is the item's
@@ -85,6 +109,36 @@ struct timing {
     // a bring-up rung sizes its tensors through the same session (hundreds of
     // MB of setup copies), so drop the setup counts before timing launches
     void reset() { *this = timing{}; }
+
+    // h955: the copy bytes paid since the previous call, printed only when they
+    // moved. The launcher calls this at every graph entry, so the interval is
+    // the gap the previous graph opened -- where the decode copies live -- and
+    // one token's volume is the sum of its graph lines. This is the per-token
+    // reading of the same counters: the totals in dump() are process-wide and
+    // are dominated by the model load (h902: 30.0 GB h2d + 15.2 GB d2h over a
+    // whole run against 6.2 MiB d2h per decode token).
+    void dump_copy_delta(const char * tag) {
+        if (!enabled()) {
+            return;
+        }
+        const size_t d2h = d2h_copy.bytes + d2h_direct.bytes;
+        const size_t h2d = h2d_copy.bytes + h2d_direct.bytes + h2d_stage.bytes;
+        if (!delta_seeded_) {
+            // the first graph entry: everything up to here is the model load,
+            // not a gap. Seed silently so no token's sum carries it.
+            seen_d2h_     = d2h;
+            seen_h2d_     = h2d;
+            delta_seeded_ = true;
+            return;
+        }
+        if (d2h == seen_d2h_ && h2d == seen_h2d_) {
+            return;  // a gap that copied nothing stays silent
+        }
+        fprintf(stderr, "[gaudi-copy] %s: d2h +%zu B, h2d +%zu B\n", tag, d2h - seen_d2h_,
+                h2d - seen_h2d_);
+        seen_d2h_ = d2h;
+        seen_h2d_ = h2d;
+    }
 
     static void line(const char * name, const bucket & b, size_t launches) {
         const double per = launches != 0 ? b.us / (double) launches : 0.0;
@@ -109,6 +163,19 @@ struct timing {
         line("unmap_stg", unmap_stage, launches);
         line("unmap_cpy", unmap_copy, launches);
         line("unmap_d2h", unmap_d2h, launches);
+        // h955: the copy volume, and the per-site split that makes it complete
+        // (the totals are the sum of the sites, never a separate counter). The
+        // d2h/h2d totals exclude `stage`: that DMA moves the program image.
+        fprintf(stderr,
+                "[gaudi-timing] --- copy bytes: d2h %zu in %zu copies, h2d %zu in %zu copies ---\n",
+                d2h_copy.bytes + d2h_direct.bytes, d2h_copy.copies + d2h_direct.copies,
+                h2d_copy.bytes + h2d_direct.bytes, h2d_copy.copies + h2d_direct.copies);
+        fprintf(stderr,
+                "[gaudi-timing] --- copy sites: d2h copy %zu B/%zu, direct %zu B/%zu;"
+                " h2d copy %zu B/%zu, direct %zu B/%zu; stage %zu B/%zu ---\n",
+                d2h_copy.bytes, d2h_copy.copies, d2h_direct.bytes, d2h_direct.copies,
+                h2d_copy.bytes, h2d_copy.copies, h2d_direct.bytes, h2d_direct.copies,
+                h2d_stage.bytes, h2d_stage.copies);
         // D6 census: quantizer launches, and the GEMVs that skipped one
         fprintf(stderr, "[gaudi-timing] --- quantize: %zu launches, %zu hits ---\n", quant_launches,
                 quant_hits);

@@ -964,6 +964,10 @@ bool hlthunk_session::copy_h2d(uint64_t dst_va, const void * src, size_t size) {
         return false;
     }
     GGML_GAUDI_PROF_SPAN(prof_copy, "copy", "h2d", (long) size, 0, bounce_enabled() ? 1 : 0);
+    // h955: the byte census. One add per LOGICAL copy, at the entry point of the
+    // variant, so the bounce (memcpy + d2d), the host-map and the scal route all
+    // bill exactly once.
+    timing::get().h2d_copy.add(size);
     // h746: GGML_GAUDI_SCAL_COPY routes the copy onto scal's own PDMA stream +
     // completion group. OFF (the default) returns nullptr here and the body
     // below runs byte-identically; the seam never reaches lin_dma_copy.
@@ -994,7 +998,11 @@ bool hlthunk_session::copy_d2h(void * dst, uint64_t src_va, size_t size) {
     if (!ok() || size == 0) {
         return false;
     }
-    GGML_GAUDI_PROF_SPAN(prof_copy, "copy", "d2h", (long) size, 1, bounce_enabled() ? 1 : 0);
+    // h955: c = the device source VA, so the profile csv carries (VA, size) and
+    // the re-read fraction within one token is a pure read (h589's fresh
+    // per-step tensors show up as distinct VAs, a settled tensor as a repeat).
+    GGML_GAUDI_PROF_SPAN(prof_copy, "copy", "d2h", (long) size, 1, (long) src_va);
+    timing::get().d2h_copy.add(size);
     // h746: see copy_h2d — OFF returns nullptr and the body below is unchanged.
     if (scal_copy * sc = scal_copy_transport()) {
         return sc->d2h(dst, src_va, size);
@@ -1292,6 +1300,11 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
         return false;
     }
 
+    // h955: the batch program image (CB pointers / mailbox words) is a real
+    // host->device DMA but its bytes are NOT tensor data, so it goes in its own
+    // bucket and never inflates `h2d_bytes`.
+    timing::get().h2d_stage.add(size);
+
     cb::builder b;
     // h858: with the knob on, the CB's FINAL packet carries the message
     // barrier — the vendor's every-packet mb=MB_TRUE shape. When the CG signal
@@ -1387,6 +1400,10 @@ bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t 
     if (!ok() || size == 0) {
         return false;
     }
+    // h955: entry-point profiler span (the whole copy, including a delegate);
+    // the BYTE add lives in each leaf below so the one direct caller of
+    // copy_h2d_direct_chunked (a bringup rung) is counted exactly once too.
+    GGML_GAUDI_PROF_SPAN(prof_copy_direct, "copy", "h2d_direct", (long) size, 0, (long) dst_va);
     // h756: seam-ON moves the completion of this copy (the batch mailbox init
     // is its launch-site caller) to the in-band signal word; OFF returns no
     // scal symbol and runs the body below byte-for-byte.
@@ -1406,6 +1423,7 @@ bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t 
     if (sva == 0) {
         return copy_h2d_direct_chunked(dst_va, src, size);
     }
+    timing::get().h2d_direct.add(size);  // h955: the map path (delegates count themselves)
     bool ok = true;
     for (size_t off = 0; off < size && ok; off += kCopyChunk) {
         const size_t n = std::min(kCopyChunk, size - off);
@@ -1425,6 +1443,7 @@ bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t 
 // Fallback for a host range the driver refuses to map in one shot: the old
 // per-chunk map/DMA/unmap (one ~190 us unmap per chunk -- avoid in steady state).
 bool hlthunk_session::copy_h2d_direct_chunked(uint64_t dst_va, const void * src, size_t size) {
+    timing::get().h2d_direct.add(size);  // h955: also reached directly (a bringup rung)
     bool ok = true;
     for (size_t off = 0; off < size && ok; off += kCopyChunk) {
         const size_t n     = std::min(kCopyChunk, size - off);
@@ -1457,6 +1476,7 @@ bool hlthunk_session::copy_h2d_direct_chunked(uint64_t dst_va, const void * src,
 // the legacy CS wait (dead under scal_init) is never issued. Used for the batch
 // mailbox (hbm_shared dst, one <=64 KiB packet) and the one-word init.
 bool hlthunk_session::copy_h2d_direct_cg(uint64_t dst_va, const void * src, size_t size) {
+    timing::get().h2d_direct.add(size);  // h955: the seam-ON body of copy_h2d_direct
     uint64_t sva = 0;
     {
         scoped_timing t(timing::get().host_map);
@@ -1511,6 +1531,9 @@ bool hlthunk_session::copy_d2h_direct(void * dst, uint64_t src_va, size_t size) 
     if (!ok() || size == 0) {
         return false;
     }
+    // h955: c = the device source VA — the (VA, size) the re-read census needs.
+    GGML_GAUDI_PROF_SPAN(prof_copy_direct, "copy", "d2h_direct", (long) size, 1, (long) src_va);
+    timing::get().d2h_direct.add(size);
     const uint64_t dst_map = hlthunk_host_memory_map(fd_, dst, 0, size);
     if (dst_map == 0) {
         return false;

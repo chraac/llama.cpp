@@ -2326,6 +2326,10 @@ class hlthunk_launcher final : public launcher {
     // which keeps the shipped constant.
     void graph_begin(int32_t n_nodes) override {
         graph_nodes_ = n_nodes > 0 ? (uint32_t) n_nodes : 0;
+        // h955: the copy bytes paid since the previous graph's entry, i.e. the
+        // copies in the gap the previous graph opened (the 6.0 ms/token of h902).
+        // Silent unless a copy ran and GGML_GAUDI_LAUNCH_TIMING is on.
+        timing::get().dump_copy_delta("gap");
     }
 
     int pass_cache_replay(uint64_t key, const std::vector<uint64_t> & words) override {
