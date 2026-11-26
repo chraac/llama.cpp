@@ -1213,9 +1213,11 @@ struct ggml_backend_gaudi_context {
             if (pc_diff) {
                 pc_diff_observe(pass_struct_key, pass_words, pass_classes);
             }
-            // L10: a hold armed at the boundary cannot cross the loop we skip. D4, V+K
-            // and the GDN block have graph-end backstops; the h481 bias hold does not,
-            // so it can still be armed here. Fall through to the shipped build then.
+            // L10: a hold armed at the boundary cannot cross the loop we skip. D4, V+K,
+            // the GDN block, the L8 rms_norm hold and the h481 bias hold all have
+            // graph-end backstops (the last two via gaudi_gdn_block_flush), so a hold
+            // is only armed here for the segment-spanning GDN tower. Fall through to
+            // the shipped build then.
             const int replay = gaudi_holds_armed()
                                    ? 1
                                    : ctx->launcher->pass_cache_replay(pass_key, pass_words);

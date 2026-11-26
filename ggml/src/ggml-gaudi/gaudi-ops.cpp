@@ -648,17 +648,47 @@ bool gemv_bias_on() {
     return on;
 }
 
-// is `dst` the ADD that consumes the held GEMV's output as its first operand,
-// with a contiguous f32 1-D bias of the held shape as the second?
+// h933: is `a` the held GEMV's output, directly or through a view?
+//
+// llama.cpp builds `alpha = reshape(MUL_MAT(ssm_alpha, x), 48, 1, 1)` and then
+// `ADD(alpha, ssm_dt.bias)`, so the ADD's src0 is a RESHAPE of the held GEMV's
+// dst -- a distinct ggml_tensor whose view_src chain roots at the dst and whose
+// data pointer aliases it. Plain pointer equality on the dst therefore never
+// matched (h912 fused 0 of 48). Accept the view only when it is provably the
+// held output's bytes in the held order: the view chain roots at the held dst,
+// the data pointer is identical (offset 0), the tensor is contiguous, it holds
+// exactly the held output's elements, and it is 1-D of the held width. Anything
+// else falls back to the shipped two-launch chain (bias_flush).
+bool bias_src0_is_held(const ggml_tensor * a) {
+    if (a == nullptr) {
+        return false;
+    }
+    if (a == bias_state.dst) {
+        return true;
+    }
+    const ggml_tensor * root = a;
+    while (root->view_src != nullptr) {
+        root = root->view_src;
+    }
+    return root == bias_state.dst && a->data == bias_state.dst->data && ggml_is_contiguous(a) &&
+           ggml_nelements(a) == ggml_nelements(bias_state.dst) && (uint32_t) a->ne[0] == bias_state.n &&
+           a->ne[1] == 1 && a->ne[2] == 1 && a->ne[3] == 1;
+}
+
+// is `dst` the ADD that consumes the held GEMV's output (or a 1-D view of it) as
+// its first operand, with a contiguous f32 1-D bias of the held shape as the
+// second? The output must hold exactly the held width, so the fused epilogue's
+// n-element store is the whole destination.
 bool bias_pairs(const ggml_tensor * dst) {
     if (!bias_state.armed || dst->op != GGML_OP_ADD || dst->type != GGML_TYPE_F32) {
         return false;
     }
     const ggml_tensor * a = dst->src[0];
     const ggml_tensor * b = dst->src[1];
-    return a == bias_state.dst && b != nullptr && b->type == GGML_TYPE_F32 &&
+    return bias_src0_is_held(a) && b != nullptr && b->type == GGML_TYPE_F32 &&
            ggml_is_contiguous(b) && (uint32_t) b->ne[0] == bias_state.n &&
-           b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
+           b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
+           ggml_nelements(dst) == bias_state.n;
 }
 
 // release the held GEMV launch (the one-node rule, and the fallback whenever
@@ -2453,6 +2483,13 @@ bool gaudi_gdn_block_flush(ggml::gaudi::launcher & l) {
     // L8 (h889): release a held rms_norm when the norm ends the graph (the 100
     // graph-enders): the fused lookahead form would flush them as plain norms.
     if (!gaudi_rms_scale_flush(l)) {
+        return false;
+    }
+    // h933: the same graph-end backstop for the h481 bias hold. Without it an
+    // armed bias hold survives the segment boundary, and gaudi_holds_armed()
+    // then refuses the next segment's L10 replay (h912: 6,192 of 51,729 passes
+    // lost replay, the whole -2.47 %). bias_flush is a no-op unless armed.
+    if (!bias_flush(l)) {
         return false;
     }
     return true;
