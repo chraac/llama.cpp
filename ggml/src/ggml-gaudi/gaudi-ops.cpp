@@ -643,8 +643,24 @@ struct bias_pending {
 bias_pending bias_state;
 
 bool gemv_bias_on() {
-    // read once: this sits on every quantized GEMV dispatch
-    static const bool on = env_on("GGML_GAUDI_GEMV_BIAS");
+    // read once: this sits on every quantized GEMV dispatch.
+    //
+    // h933: SHIPPED DEFAULT-ON. The pair is now found (the ADD's src0 is a
+    // reshape of the held GEMV's dst, not the dst pointer) and the graph-end
+    // backstop stops a hold crossing a segment, so the measured price is
+    // +1.87 % on the 27B (ops 198,789 -> 192,597 = -48/token, holds refused
+    // 6,192 -> 0, the fused body bitwise-exact on K=5120/N=48, battery
+    // 1057/1057, h933 at c6dbbd735).
+    //
+    // The off arm is the literal "0" -- NOT env_on(), whose "0" means ON. This
+    // is the L8 (GGML_GAUDI_RMS_NORM_SCALE) convention: there, absent, empty and
+    // "0" are the three off arms; here the default is on, so the only disable is
+    // the literal "0". Every other value (absent, empty, any non-zero string)
+    // keeps the shipped behaviour, so an A/B must set "0" to get the old path.
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_GEMV_BIAS");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
     return on;
 }
 
