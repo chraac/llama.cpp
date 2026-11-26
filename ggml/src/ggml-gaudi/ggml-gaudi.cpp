@@ -1150,8 +1150,6 @@ struct ggml_backend_gaudi_context {
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
         ggml_backend_gaudi_context * ctx = from_backend(backend);
         const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
-        // h922: the launcher sees every graph's node count, cache or no cache.
-        ctx->launcher->graph_begin((int32_t) cgraph->n_nodes);
 #if defined(GGML_GAUDI_PROFILING)
         // h499: stamp entry here and exit at every return (RAII); the next
         // entry emits the gap, i.e. the CPU split(s) that ran between two
