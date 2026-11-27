@@ -164,6 +164,7 @@ set(ELF_MANIFEST_ROWS
     "gemv_q4_0_bias|1|1|generic|gemv_q4_0_bias|69|ggml_gemv_q4_0_bias_gaudi2|instantiate_gemv_q4_0_bias||1"
     # h971: the bias + softplus x scale epilogue probe (own ELF, by name)
     "gemv_q4_0_bias_sp|1|0|-||-1||||1"
+    "gemv_q4_0_bias_splp|1|0|-||-1||||1"
     "gemv_q4_0_blk128c4|0|0|-||-1||||1"
     "gemv_q4_0_blk128shuf|0|0|-||-1||||1"
     "gemv_q4_0_epix2|0|0|-||-1||||1"

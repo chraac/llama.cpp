@@ -119,6 +119,10 @@ set(SPILL_BUDGETS
     # instructions (1024 B). Allowed HERE, for the diagnostic arm only; the
     # shipped form is the two-sweep one with budget 0.
     "gemv_q4_0_bias_sp            40  1024  0"
+    # h992: the log1p-accurate softplus (six-term series + unrolled-1
+    # epilogue loop). Measured 29 VRF / 0 VLM / 0 SLM; the unroll-1 is
+    # load-bearing -- without it the body returns to 40 VRF / 1536 B VLM.
+    "gemv_q4_0_bias_splp          29     0  0"
     # h889/L8: rms_norm with the per-channel scale fused into its epilogue.
     # Measured from THIS build's artifact (tpc-clang 2.7.33, -Wall -march=gaudi2
     # -O2): 16 VRF / 0 B VLM / 0 B SLM -- identical to the shipped rms_norm_f32

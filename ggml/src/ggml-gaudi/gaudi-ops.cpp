@@ -3108,7 +3108,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     ggml::gaudi::gaudi_launch_desc f = bias_state.d;
                     const ggml_tensor *            add_dst = bias_state.add_dst;
                     bias_state.stage = bias_pending::none;
-                    f.kernel_name = "ggml_gemv_q4_0_bias_sp";
+                    f.kernel_name = "ggml_gemv_q4_0_bias_splp";  // h992: log1p-accurate softplus
                     f.tensors[4]  = gaudi_tensor_view(add_dst->src[1], l.device_fd());  // bias
                     f.tensors[5]  = gaudi_tensor_view(dst->src[1], l.device_fd());      // scale
                     f.tensors[6]  = gaudi_tensor_view(dst, l.device_fd());              // output
