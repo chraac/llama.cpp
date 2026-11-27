@@ -165,6 +165,10 @@ set(ELF_MANIFEST_ROWS
     # h971: the bias + softplus x scale epilogue probe (own ELF, by name)
     "gemv_q4_0_bias_sp|1|0|-||-1||||1"
     "gemv_q4_0_bias_splp|1|0|-||-1||||1"
+    # h1005: the bias-ONLY epilogue on the shipped blk128 decode body (own ELF,
+    # opt-in by GGML_GAUDI_GEMV_BIAS_BLK128). Glue-registered so the sim can
+    # instantiate it; no sim test yet (it is a card-gated fusion body).
+    "gemv_q4_0_blk128bias|1|1|generic||71|ggml_gemv_q4_0_blk128bias_gaudi2|instantiate_gemv_q4_0_blk128bias||1"
     "gemv_q4_0_blk128c4|0|0|-||-1||||1"
     "gemv_q4_0_blk128shuf|0|0|-||-1||||1"
     "gemv_q4_0_epix2|0|0|-||-1||||1"

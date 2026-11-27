@@ -36,6 +36,12 @@ set(SPILL_BUDGETS
     # does not); the 512 B is acc0 parked around the c0 loop, not inside
     # it. Probe only -- no dispatch name selects it.
     "gemv_q4_0_blk128c4         41   512    0"
+    # h1005: the SHIPPED blk128 decode body (39 VRF / 0 VLM) plus a bias-ONLY
+    # epilogue (eight acc+b stores, no softplus, no scale). The budget is the
+    # h982 D1 measurement for the HEAVIER bias+scale form (41 VRF / 0 VLM);
+    # bias-only is strictly smaller, and 0 VLM is the hard gate -- a wide-vector
+    # spill is sim-invisible and computes garbage on the card.
+    "gemv_q4_0_blk128bias       41    0    0"
     # h323: the PREFILL probe on the blk128 plane. 41 VRF (the 4-byte
     # activation view's lane-id/dir vectors plus four weight cursors); the
     # 1024 B is the FOUR float accumulators parked around the counted loop

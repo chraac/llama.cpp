@@ -221,7 +221,13 @@ enum ggml_gaudi2_kernel : uint32_t {
     // model-norm MUL's bytes in one launch. Own ELF so the two-launch chain
     // (rms_norm_f32 then mul_f32) stays the A/B control.
     GGML_GAUDI2_KERNEL_RMS_NORM_SCALE_F32 = 70,
-    GGML_GAUDI2_KERNEL_COUNT    = 71,
+    // h1005: the bias-ONLY epilogue on the shipped blk128 decode body — the
+    // 512-row item, packed activation plane and acc16 zp MAC of
+    // gemv_q4_0_blk128shuf plus one `acc + b` per output row. Own ELF so the
+    // shipped blk128 plane and the natural-plane gemv_q4_0_bias body stay the
+    // A/B controls by name.
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS = 71,
+    GGML_GAUDI2_KERNEL_COUNT    = 72,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

@@ -645,9 +645,19 @@ struct bias_pending {
     const ggml_tensor *            add_dst = nullptr;  // the ADD's output
     const ggml_tensor *            sp_dst  = nullptr;  // the SOFTPLUS' output
     uint32_t                       n = 0, k = 0;
+    // h1005: the held GEMV read the blk128 plane (a residual-family pair), so
+    // the fused launch must take the blk128bias body and NOT the natural-plane
+    // h481 body. The softplus x scale chain (h971) is natural-plane only, so a
+    // blk128 hold never advances past the ADD stage (see bias_pairs' caller).
+    bool                           blk128 = false;
 };
 
 bias_pending bias_state;
+
+// h1005: the fused kernel name for whatever plane the held GEMV used.
+const char * bias_fused_kernel() {
+    return bias_state.blk128 ? "ggml_gemv_q4_0_blk128bias" : "ggml_gemv_q4_0_bias";
+}
 
 bool bias_armed() {
     return bias_state.stage != bias_pending::none;
@@ -681,6 +691,21 @@ bool gemv_bias_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_GEMV_BIAS");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
+// h1005: the opt-in widening of the residual-ADD fusion onto the shipped
+// blk128 decode plane. Empty/unset = OFF (the L8 convention: env_on("0") is
+// ON, so the off arm is an EMPTY assignment). When on, the residual family
+// (n == 5120 with k in {6144, 17408}; h923: 64 attn + 64 ffn ADDs/token, all
+// src0 = GEMV) arms the bias hold with the blk128bias body instead of being
+// excluded by gemv_bias_shape's n == 48 / k == 5120 shape, and q4_blk128 stays
+// true for those shapes so the +8.41 % plane is preserved.
+bool gemv_bias_blk128_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
+        return v != nullptr && v[0] != '\0';
     }();
     return on;
 }
@@ -744,7 +769,7 @@ bool bias_flush(ggml::gaudi::launcher & l) {
     }
     {
         ggml::gaudi::gaudi_launch_desc f = bias_state.d;
-        f.kernel_name = "ggml_gemv_q4_0_bias";
+        f.kernel_name = bias_fused_kernel();  // h1005: natural h481 or blk128bias
         f.tensors[4]  = gaudi_tensor_view(bias_state.add_dst->src[1], l.device_fd());
         f.tensors[5]  = gaudi_tensor_view(bias_state.add_dst, l.device_fd());
         f.n_inputs    = 5;
@@ -3055,17 +3080,19 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 // and every other next node flushed the held launch at the
                 // dispatch entry above.
                 if (bias_pairs(dst)) {
-                    if (gemv_sp_on()) {
+                    if (gemv_sp_on() && !bias_state.blk128) {
                         // h971: the softplus and its scale are fused at the
                         // MUL, so neither the bias body nor the ADD's output
-                        // is needed on the way there.
+                        // is needed on the way there. h1005: the softplus x
+                        // scale body is natural-plane only, so a blk128 hold
+                        // takes the plain bias body + a separate softplus.
                         bias_state.stage   = bias_pending::add;
                         bias_state.add_dst = dst;
                         return true;
                     }
                     ggml::gaudi::gaudi_launch_desc f = bias_state.d;
                     bias_state.stage = bias_pending::none;
-                    f.kernel_name    = "ggml_gemv_q4_0_bias";
+                    f.kernel_name    = bias_fused_kernel();  // h1005: h481 or blk128bias
                     f.tensors[4]     = gaudi_tensor_view(dst->src[1], l.device_fd());  // bias
                     f.tensors[5]     = gaudi_tensor_view(dst, l.device_fd());          // the ADD's dst
                     f.n_inputs       = 5;
@@ -3853,15 +3880,30 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // weight plane, so the bias body's row0 = rb*256 addressing
                     // and w_d plane are the shipped zp body's; blk128 is off.
                     // The flag is read last so non-Q4_0 types short-circuit.
-                    const bool gemv_bias_shape = q4 && n_tok == 1 && n == 48 && k == 5120 &&
-                                                 gemv_bias_on();
+                    //
+                    // h1005: the residual family (64 attn + 64 ffn ADDs/token;
+                    // n == 5120 with k in {6144, 17408}) fuses behind
+                    // GGML_GAUDI_GEMV_BIAS_BLK128 on the blk128 plane. The gate
+                    // is tied to the ACTUAL plane choice (q4_blk128_selected)
+                    // so the stub/mock -- which has no blk128 arithmetic because
+                    // real_device() is false -- never names the blk128bias body
+                    // over a natural-plane descriptor.
+                    bool blk128_bias_shape = gemv_bias_blk128_on() && q4 && n_tok == 1 &&
+                                             n == 5120 && (k == 6144 || k == 17408) &&
+                                             q4_blk128_selected(n_tok, dst, l.real_device());
+                    bool gemv_bias_shape = q4 && n_tok == 1 &&
+                                           ((n == 48 && k == 5120) || blk128_bias_shape) &&
+                                           gemv_bias_on();
                     // h266: a decode Q4_0 MUL_MAT reads the block-128 plane
                     // (the 51-cw body); every other Q4_0 reader -- the >= 4-col
                     // prefill tile and the D4 gate/up pair -- keeps the natural
                     // plane. Two maps, one selection, no key rewrite. w_pad is
                     // the 512-row-padded row count on the blk128 plane.
+                    // h1005: the blk128 bias family KEEPS the blk128 plane (the
+                    // natural-plane h481 shape is the only one that turns it
+                    // off).
                     bool     q4_blk128 = q4 && q4_blk128_selected(n_tok, dst, l.real_device()) &&
-                                         !gemv_bias_shape;
+                                         !(gemv_bias_shape && !blk128_bias_shape);
                     uint32_t w_pad     = n_pad;
                     // h323: the blk128-weights PREFILL probe. Opt-in by name
                     // through Q4_TOK_KERNEL (the prefill seam), never default:
@@ -4072,6 +4114,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     if (q4_blk128 && x_q_blk == 0) {
                         q4_blk128 = false;
                         w_pad     = n_pad;
+                        // h1005: the plane fallback also invalidates a blk128
+                        // bias hold -- the descriptor below is now the natural
+                        // plane, so hold only the natural 48/5120 shape; a
+                        // residual GEMV takes the shipped two-launch chain.
+                        if (blk128_bias_shape) {
+                            blk128_bias_shape = false;
+                            gemv_bias_shape   = q4 && n_tok == 1 && n == 48 && k == 5120 &&
+                                              gemv_bias_on();
+                        }
                         if (!ggml::gaudi::gaudi_q4_0_repack(*state.arena, l.device_fd(), w, w_q, w_d)) {
                             return false;
                         }
@@ -4512,6 +4563,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         bias_state.dst   = dst;
                         bias_state.n     = n;
                         bias_state.k     = k;
+                        // h1005: pick the fused body by the plane actually held
+                        bias_state.blk128 = blk128_bias_shape;
                         return true;
                     }
                     if (env_on("GGML_GAUDI_DUMP_GEMV")) {

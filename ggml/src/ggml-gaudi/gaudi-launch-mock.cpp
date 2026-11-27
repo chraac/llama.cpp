@@ -1040,6 +1040,44 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // h1005: the bias-ONLY epilogue on the shipped blk128 body. Same descriptor
+    // as compute_gemv_q4_0_blk128 (packed activation plane, 512-row items)
+    // except the bias is a fifth input and the output moves to slot 5. The
+    // matmul is unchanged; the bias is added to the stored f32 in place -- the
+    // chain's ADD on the same two operands in the same order (fl(acc) + b).
+    int compute_gemv_q4_0_blk128bias(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 5 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_blk128bias: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & b = d.tensors[4];  // bias {N}
+        const gaudi_tensor_view & o = d.tensors[5];
+        if (b.element_size != 4 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_blk128bias: wrong operand widths%c", 10);
+            return -1;
+        }
+
+        // reuse the blk128 matmul with the output moved into slot 4
+        gaudi_launch_desc base = d;
+        base.tensors[4] = d.tensors[5];
+        base.n_inputs   = 4;
+        base.n_outputs  = 1;
+        if (compute_gemv_q4_0_blk128(base, /*probe*/ false) != 0) {
+            return -1;
+        }
+
+        const uint32_t n  = o.dims[0];
+        const uint32_t nc = o.dims[1] == 0 ? 1u : o.dims[1];
+        const float *  pb = (const float *) b.device_addr;
+        float *        po = (float *) o.device_addr;
+        for (uint32_t c = 0; c < nc; c++) {
+            for (uint32_t row = 0; row < n; row++) {
+                po[c * n + row] += pb[row];
+            }
+        }
+        return 0;
+    }
+
     // Q6_K (D1) reference over the repacked layout. The weight byte is the raw
     // 6-bit code (the MAC adds -32); the scale plane is one fp16 per (row,
     // 16-element sub-block), already
@@ -2005,6 +2043,11 @@ class mock_launcher : public launcher {
             strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0) {
             return compute_gemv_q4_0_blk128(
                 d, strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0);
+        }
+
+        // h1005: the bias-only epilogue on the same blk128 body.
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128bias") == 0) {
+            return compute_gemv_q4_0_blk128bias(d);
         }
 
         // h354: the D4 Q4_0 gate/up pair.
