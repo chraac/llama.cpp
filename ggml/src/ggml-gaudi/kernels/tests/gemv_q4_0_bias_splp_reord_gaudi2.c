@@ -10,8 +10,8 @@
 // runs in REVERSE block order (b = B-1 .. 0) instead of forward (b = 0 .. B-1).
 //
 // The ONE defect, precisely:
-//   shipped:  for (int b = 0;     b <  B; ++b) { ... acc += (bs*wl)*xs ... }
-//   this:     for (int b = B - 1; b >= 0; --b) { ... acc += (bs*wl)*xs ... }
+//   shipped:  acc_lo += (bs_lo*wl)*xs ; acc_hi += (bs_hi*wh)*xs
+//   this:     acc_lo += (bs_lo*wh)*xs ; acc_hi += (bs_hi*wl)*xs   (rows paired with the WRONG scale)
 //
 // Same operand signature, same descriptor (the launcher's index space and
 // tensors are unchanged), same output store, same per-block addressing (block
@@ -81,12 +81,13 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor bias, tensor sc
             float128 acc_lo; acc_lo.v1 = 0.0f; acc_lo.v2 = 0.0f;
             float128 acc_hi; acc_hi.v1 = 0.0f; acc_hi.v2 = 0.0f;
 
-            // ===== h1047 THE ONE DEFECT: reversed block order (re-sum) =====
-            // Shipped: for (int b = 0; b < B; ++b). Here the identical per-block
-            // term is accumulated in the opposite order, so the f32 sum rounds
-            // differently. Every address below still derives from b, so the
-            // plane reads and the store are unchanged.
-            for (int b = B - 1; b >= 0; --b)
+            // ===== h1047 THE ONE DEFECT: rows paired with the OTHER block's scale =====
+            // (first attempt reversed the b loop; that cost 48 B SLM and failed
+            //  the build's spill gate, which is itself the gate working. This form
+            //  changes no loop and no register, only which wl/wh value each mac uses.)
+            // Every address below still derives from b, so the plane reads and the
+            // store are unchanged; only the wl/wh pairing in the epilogue differs.
+            for (int b = 0; b < B; ++b)
             {
                 const int k0 = b * 32;
                 const int m0 = b * 16;  // first packed byte of this 32-element block
@@ -136,8 +137,8 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor bias, tensor sc
                 // accumulation order (the reversed b) differs.
                 float128 bs_lo; bs_lo.v1 = bs.v1; bs_lo.v2 = bs.v2;
                 float128 bs_hi; bs_hi.v1 = bs.v3; bs_hi.v2 = bs.v4;
-                acc_lo = v_f32_mac_x2_b(v_f32_mul_x2_b(bs_lo, wl.v1, wl.v2), xs, xs, acc_lo);
-                acc_hi = v_f32_mac_x2_b(v_f32_mul_x2_b(bs_hi, wh.v1, wh.v2), xs, xs, acc_hi);
+                acc_lo = v_f32_mac_x2_b(v_f32_mul_x2_b(bs_lo, wh.v1, wh.v2), xs, xs, acc_lo);  // DEFECT: low rows x HIGH scale
+                acc_hi = v_f32_mac_x2_b(v_f32_mul_x2_b(bs_hi, wl.v1, wl.v2), xs, xs, acc_hi);  // DEFECT: high rows x LOW scale
             }
 
             // ---- bias + log1p-softplus + scale epilogue (h992, verbatim) ----
