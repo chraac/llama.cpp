@@ -695,17 +695,19 @@ bool gemv_bias_on() {
     return on;
 }
 
-// h1005: the opt-in widening of the residual-ADD fusion onto the shipped
-// blk128 decode plane. Empty/unset = OFF (the L8 convention: env_on("0") is
-// ON, so the off arm is an EMPTY assignment). When on, the residual family
-// (n == 5120 with k in {6144, 17408}; h923: 64 attn + 64 ffn ADDs/token, all
-// src0 = GEMV) arms the bias hold with the blk128bias body instead of being
-// excluded by gemv_bias_shape's n == 48 / k == 5120 shape, and q4_blk128 stays
-// true for those shapes so the +8.41 % plane is preserved.
+// h1005: the residual-ADD fusion onto the shipped blk128 decode plane.
+// SHIPPED DEFAULT ON since h1005 (measured +3.62 % tg128, 27B -nkvo 1,
+// 143c93b41 -> this commit; texts bit-identical and the census falls by
+// 127.3 ops/token). Opt OUT with a literal "0" (the GEMV_SP convention) --
+// empty and unset are both ON. When on, the residual family (n == 5120 with
+// k in {6144, 17408}; h923: 64 attn + 64 ffn ADDs/token, all src0 = GEMV)
+// arms the bias hold with the blk128bias body instead of being excluded by
+// gemv_bias_shape's n == 48 / k == 5120 shape, and q4_blk128 stays true for
+// those shapes so the +8.41 % plane is preserved.
 bool gemv_bias_blk128_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
-        return v != nullptr && v[0] != '\0';
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;
 }
