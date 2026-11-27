@@ -8544,24 +8544,31 @@ int rung_stream_probe() {
 // (plan h1032 §2.2). This rung stages the body's OWN work over its OWN address
 // pattern so the first stage that loses the rate names the limiter.
 //
-// One rung, three probe ELFs (kernels/tests/stage{0,1,2}_blk128_gaudi2.c):
+// One rung, five probe ELFs (kernels/tests/stage{0,1,2,3,4}_blk128_gaudi2.c):
 //   stage 0  the body's weight address pattern, v_i8_add accumulation only
 //   stage 1  stage 0 + v_convert_u4_to_u8_all_b on every load (the nibble
 //            unpack); the two sources are identical except that one operation
 //   stage 2  stage 1 + the acc16 x2 MAC (four int accumulator chains, the
 //            body's -8 zero-point fold); the activation is register-built
+//   stage 3  stage 2 + the packed activation plane and the two v_i8_shuffle_b
+//            per cc (the body's dir vectors); reads w_q + activation
+//   stage 4  stage 3 + the w_d f16 scale stream and the epilogue (fold, weight
+//            scale, activation scale, the body's {row0+0/64/.../448} stores) --
+//            the body's inner loop complete, the plan's reproduction check
 //
 // The planes and descriptor are the blk128 dispatch's (gaudi-ops.cpp: q4_blk128
 // branch): index_space[0] = w_pad/512, dim1 = n_tok = 1, w_q {w_pad*(k/2)} byte,
 // w_d {w_pad, nb} f16, the packed activation {nb*1024} byte. Output is {items*256}
-// byte for stages 0/1 and {items*64} f32 for stage 2 (the folded int digest).
-// The kernel reads only w_q, so the traffic counted is the weight bytes.
+// byte for stages 0/1, {items*64} f32 for 2/3 (folded int digest), and {w_pad,1}
+// f32 for stage 4 (the body's real store). The fit and GB/s count WEIGHT bytes
+// only (comparable across stages); stages 3/4's extra reads are reported
+// separately with a combined "reads" GB/s (stage 4 reads w_q + x_q + w_d + x_d).
 //
 // Sizing: with K=5120 the per-item weight span is nb*8192 = k*256 = 1.25 MiB, so
 // items = 128 streams 160 MiB and items = 1024 streams 1.25 GiB. Run both and
 // fit t = floor + traffic/R (a base and an 8x size). Knobs (all GAUDI_STAGE_*,
 // card-only):
-//   GAUDI_STAGE        0 | 1 | 2    the probe ELF (default 0)
+//   GAUDI_STAGE        0 | 1 | 2 | 3 | 4    the probe ELF (default 0)
 //   GAUDI_STAGE_K      5120         k (must be a multiple of 32)
 //   GAUDI_STAGE_ITEMS  128          number of 512-row items (traffic lever)
 //   GAUDI_STAGE_PARTS  0=TPC count  partitions (TPC count)
@@ -8601,8 +8608,8 @@ int rung_stage_probe() {
     const uint32_t items = (uint32_t) stage_env_u64("GAUDI_STAGE_ITEMS", 128);
     const uint32_t runs  = (uint32_t) stage_env_u64("GAUDI_STAGE_RUNS", 10);
     const uint32_t warm  = (uint32_t) stage_env_u64("GAUDI_STAGE_WARMUP", 3);
-    if (stage > 2) {
-        printf("[STAGE FAIL] GAUDI_STAGE must be 0|1|2 (got %u)\n", stage);
+    if (stage > 4) {
+        printf("[STAGE FAIL] GAUDI_STAGE must be 0|1|2|3|4 (got %u)\n", stage);
         return 1;
     }
     if (k == 0 || k % 32 != 0 || items == 0 || runs == 0) {
@@ -8614,8 +8621,12 @@ int rung_stage_probe() {
     const uint64_t wq_bytes = w_pad * (k / 2);        // blk128 weight plane
     const uint64_t wd_bytes = w_pad * nb * 2;         // f16 scales
     const uint64_t xq_bytes = nb * 1024;              // packed activation plane
-    const uint64_t xd_bytes = nb * 4;                 // activation scales
-    const uint64_t out_bytes = (uint64_t) items * 256;
+    // x_d is one f32 per 32-k block; stage 4 reads it through a 64-lane
+    // v_f32_ld_g at {b,c}, so allocate 64 lanes of slack past the last block.
+    const uint64_t xd_bytes = (nb + 64) * 4;          // activation scales (+slack)
+    // stage 4 stores the body's f32 output {w_pad, 1}; stages 2/3 a float64
+    // digest per item (items*64 f32 = items*256 B); stages 0/1 a byte digest.
+    const uint64_t out_bytes = stage >= 4 ? w_pad * 4 : (uint64_t) items * 256;
     if (wq_bytes > 0xFFFFFFFFull) {
         printf("[STAGE FAIL] w_q plane %llu B > 4 GiB dim0 (lower GAUDI_STAGE_ITEMS)\n",
                (unsigned long long) wq_bytes);
@@ -8678,11 +8689,23 @@ int rung_stage_probe() {
         return 1;
     }
     {
+        // the packed activation plane, the body's x_q_blk layout: per 32-k
+        // block 4 x 256 B, byte l of vector j = x_q[8j + (l & 7)] (each k
+        // replicated 32x). Built over the whole (per-token) plane so stage 3
+        // reads the addresses the dispatch would.
+        std::vector<uint8_t> xq((size_t) xq_bytes);
+        for (uint64_t bb = 0; bb < nb; bb++) {
+            for (int j = 0; j < 4; j++) {
+                for (int l = 0; l < 256; l++) {
+                    xq[(size_t) (bb * 1024 + j * 256 + l)] =
+                        (uint8_t) ((8 * j + (l & 7)) + (int) (bb & 0xFF));
+                }
+            }
+        }
         std::vector<uint8_t> wd((size_t) std::min<uint64_t>(wd_bytes, 1u << 20), 0x11);
-        std::vector<uint8_t> xq((size_t) std::min<uint64_t>(xq_bytes, 1u << 20), 0x22);
         std::vector<uint8_t> xd((size_t) std::min<uint64_t>(xd_bytes, 1u << 20), 0x00);
         std::vector<uint8_t> ob((size_t) std::min<uint64_t>(out_bytes, 1u << 20), 0x00);
-        if (!stage_fill(s, va[3], wd_bytes, wd) || !stage_fill(s, va[0], xq_bytes, xq) ||
+        if (!stage_fill(s, va[3], wd_bytes, wd) || !s.copy_h2d_direct(va[0], xq.data(), xq.size()) ||
             !stage_fill(s, va[1], xd_bytes, xd) || !stage_fill(s, va[4], out_bytes, ob)) {
             printf("[STAGE FAIL] staging planes\n");
             hlthunk_close(fd);
@@ -8700,15 +8723,21 @@ int rung_stage_probe() {
     gaudi_launch_desc d = {};
     d.kernel_name    = stage == 0 ? "stage0_blk128"
                      : stage == 1 ? "stage1_blk128"
-                                  : "stage2_blk128";
+                     : stage == 2 ? "stage2_blk128"
+                     : stage == 3 ? "stage3_blk128"
+                                  : "stage4_blk128";
     d.index_space[0] = items;   // one work item per 512-row block
     d.index_space[1] = 1;       // n_tok = 1
     d.tensors[0]     = { va[0], { (uint32_t) xq_bytes, 1, 0, 0, 0 }, 1, {} };
     d.tensors[1]     = { va[1], { (uint32_t) nb, 1, 0, 0, 0 }, 4, {} };
     d.tensors[2]     = { va[2], { (uint32_t) wq_bytes, 0, 0, 0, 0 }, 1, {} };
     d.tensors[3]     = { va[3], { (uint32_t) w_pad, (uint32_t) nb, 0, 0, 0 }, 2, {} };
-    if (stage == 2) {
-        // stage 2 stores one float64 per item (the folded int accumulator)
+    if (stage >= 4) {
+        // stage 4 stores the body's real output: {w_pad, 1} f32, the body's
+        // {row0 + 0/64/.../448, c} float64 stores
+        d.tensors[4] = { va[4], { (uint32_t) w_pad, 1, 0, 0, 0 }, 4, {} };
+    } else if (stage >= 2) {
+        // stages 2/3 store one float64 per item (the folded int accumulator)
         d.tensors[4] = { va[4], { items * 64u, 0, 0, 0, 0 }, 4, {} };
     } else {
         d.tensors[4] = { va[4], { (uint32_t) out_bytes, 0, 0, 0, 0 }, 1, {} };
@@ -8717,10 +8746,24 @@ int rung_stage_probe() {
     d.n_outputs      = 1;
 
     const double traffic = (double) wq_bytes;  // weight-only (the body's 32 loads)
+    // stages 3+ also read the packed activation plane: every work item walks the
+    // whole (per-token) nb*1024-B plane, so its read volume is items*nb*1024
+    // = w_q/8 = +12.5 % of reads. stage 4 adds the w_d f16 scale plane (also
+    // items*nb*1024, +12.5 %) and the x_d activation scale (one scalar per
+    // (item, block)). Reported separately; the fit stays weight-only.
+    const uint64_t act_bytes = stage >= 3 ? (uint64_t) items * nb * 1024 : 0;   // x_q
+    const uint64_t wdr_bytes = stage >= 4 ? (uint64_t) items * nb * 1024 : 0;   // w_d
+    const uint64_t xdr_bytes = stage >= 4 ? (uint64_t) items * nb * 4    : 0;   // x_d
+    const double   reads     = (double) (wq_bytes + act_bytes + wdr_bytes + xdr_bytes);
     printf("[STAGE] stage=%u k=%u items=%u nb=%llu parts=%u mask=0x%x runs=%u warmup=%u"
-           " | w_q %.2f MB/run (weight traffic), w_d %.2f MB, x_q %llu B\n",
+           " | w_q %.2f MB (weights), x_q %.2f MB (+%.1f%%), w_d-read %.2f MB (+%.1f%%),"
+           " x_d-read %.3f MB | reads %.2f MB\n",
            stage, k, items, (unsigned long long) nb, parts, mask, runs, warm,
-           (double) wq_bytes / 1e6, (double) wd_bytes / 1e6, (unsigned long long) xq_bytes);
+           (double) wq_bytes / 1e6, (double) act_bytes / 1e6,
+           wq_bytes != 0 ? 100.0 * (double) act_bytes / (double) wq_bytes : 0.0,
+           (double) wdr_bytes / 1e6,
+           wq_bytes != 0 ? 100.0 * (double) wdr_bytes / (double) wq_bytes : 0.0,
+           (double) xdr_bytes / 1e6, reads / 1e6);
 
     for (uint32_t i = 0; i < warm; i++) {
         if (l->launch(d) != 0) {
@@ -8761,9 +8804,11 @@ int rung_stage_probe() {
     const double med  = us[us.size() / 2];
     const double gbps = traffic / (med * 1e-6) / 1e9;
     const double per_t = gbps / (double) (parts == 0 ? 1 : parts);
+    const double reads_gbps = reads / (med * 1e-6) / 1e9;  // weights + activation
     printf("[STAGE] median %.1f us/run (min %.1f max %.1f) | %.1f GB/s total,"
-           " %.1f GB/s/TPC (%u parts) | traffic %.2f MB\n",
-           med, us.front(), us.back(), gbps, per_t, parts, traffic / 1e6);
+           " %.1f GB/s/TPC (%u parts) | traffic %.2f MB | reads %.1f GB/s (%.2f MB)\n",
+           med, us.front(), us.back(), gbps, per_t, parts, traffic / 1e6,
+           reads_gbps, reads / 1e6);
     delete l;
     hlthunk_close(fd);
     printf("[STAGE PASS]\n");

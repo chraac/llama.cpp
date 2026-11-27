@@ -294,10 +294,15 @@ set(ELF_MANIFEST_ROWS
     # the stage_probe rung (kernels/tests/); no glue blob, no sim test by design.
     # stage 0 = the shipped body's weight address pattern, load-only;
     # stage 1 = stage 0 plus v_convert_u4_to_u8_all_b (the nibble unpack);
-    # stage 2 = stage 1 plus the acc16 x2 MAC (four int accumulator chains).
+    # stage 2 = stage 1 plus the acc16 x2 MAC (four int accumulator chains);
+    # stage 3 = stage 2 plus the packed activation plane and the shuffle;
+    # stage 4 = stage 3 plus the w_d scale stream and the epilogue (the body's
+    # inner loop complete -- the plan's reproduction check).
     "stage0_blk128|1|0|-||-1||||1"
     "stage1_blk128|1|0|-||-1||||1"
     "stage2_blk128|1|0|-||-1||||1"
+    "stage3_blk128|1|0|-||-1||||1"
+    "stage4_blk128|1|0|-||-1||||1"
     "stream_load|1|0|-||-1||||1"
     "stream_stride|0|0|-||-1||||1"
     "stream_triad|1|0|-||-1||||1"
