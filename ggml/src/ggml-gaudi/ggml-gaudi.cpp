@@ -417,8 +417,13 @@ struct ggml_backend_gaudi_buffer_impl {
                            size_t                     offset,
                            size_t                     size) {
         if (env_on("GGML_GAUDI_Q8_TRACE")) {
-            GGML_LOG_INFO("ggml-gaudi: get_tensor: %s (%s) offset %zu size %zu\n", tensor->name,
-                          ggml_op_name(tensor->op), offset, size);
+            // h961/h968: the device VA is the only field that says whether two
+            // copies of one CPU split share a contiguous range. It is logged
+            // here (not a new knob) so the copy census can certify adjacency
+            // from the same run that names every copy.
+            GGML_LOG_INFO("ggml-gaudi: get_tensor: %s (%s) offset %zu size %zu va 0x%llx\n", tensor->name,
+                          ggml_op_name(tensor->op), offset, size,
+                          (unsigned long long) ((uint64_t) tensor->data + offset));
         }
         // S20: reading a range a deferred pass still writes would return stale
         // or half-written bytes; drain it first.
