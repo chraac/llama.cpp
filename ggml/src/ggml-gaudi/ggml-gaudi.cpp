@@ -1842,7 +1842,21 @@ struct ggml_backend_gaudi_device_impl {
                 while (r->view_src != nullptr) { r = r->view_src; }
                 return r->buffer != nullptr && !ggml_backend_buffer_is_host(r->buffer);
             }();
-            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled() && !resident) {
+            // h1014: the GDN l2-norm SCALE `scale(rms_norm(x), 1/sqrt(n))`
+            // (models.h:14-18, qwen35.cpp:441-442) is a full-tensor scalar
+            // multiply the device body already evaluates (op_params[0] -> s,
+            // gaudi-ops.cpp:3298), so its 96 instances (48 q + 48 k) clear
+            // every check below; only this env/residency gate keeps them on
+            // the CPU. There the device RMS_NORM output crosses d2h to reach
+            // the SCALE -- h966's 96 x 8 KiB bucket. This knob admits exactly
+            // those graph-allocated node claims so a card run can read the
+            // copy census: if the bucket falls by ~96 the copy is removed; if
+            // only the op field flips (RMS_NORM-out -> SCALE-out) it is
+            // relabelled, and the consumer (GATED_DELTA_NET, still CPU under
+            // -nkvo 1) keeps the crossing. Empty = OFF; env_on("0") is ON, so
+            // the OFF arm must be an empty assignment (the compose forward).
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled() &&
+                !env_on("GGML_GAUDI_CLAIM_SCALE") && !resident) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];

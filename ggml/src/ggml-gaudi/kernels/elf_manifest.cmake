@@ -333,7 +333,6 @@ set(ENV_UNFORWARDED_OK
     "GGML_GAUDI_PROF_SET | compile-time perf-logger macro (gaudi-prof.h:279); not an env read"
     "GGML_GAUDI_PROF_SPAN | compile-time perf-logger macro (gaudi-prof.h:277); not an env read"
     "GGML_GAUDI_REQUIRE_DEVICE | mock/CI no-fallback guard (gaudi-launch-mock.cpp:1515); exported in-container by the probe scripts"
-    "GGML_GAUDI_RMS_NORM_SCALE | L8 (h889) dispatch knob read in gaudi-ops.cpp; the builder's docker-compose-run.yml forwarding is a separate lane's file, so add the ${VAR:-} row there before the L8 card A/B"
     "GGML_GAUDI_SM_DCORE | DEAD: comment-only (gaudi-hlthunk-session.h:80); the real knob is GAUDI_SM_DCORE (gaudi-hlthunk-session.cpp:320)"
     "GGML_GAUDI_STRICT_VERSION | presence-only getenv read (gaudi-hlthunk-session.cpp:106); forwarding ${VAR:-} would make it always-on, so it is not a compose seam"
     "GGML_GAUDI_STUB_JOURNAL_MAX_PACKETS | test-stub journal depth define (test_stubs/hlthunk_stub_journal.h:32); not an env read"
