@@ -343,13 +343,123 @@ bool read_dump(const char * path, uint32_t tag, std::vector<float> & v) {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// h1025 -- the plant that MOVES THE PINNED WORD.
+//
+// h981's GGML_GAUDI_GEMV_BIAS_PERTURB is a BIAS-side address, and it is inert
+// on this rung three times over:
+//   1. bias_perturb_begin() returns at once unless GGML_GAUDI_CHAIN_DUMP is
+//      non-empty (gaudi-ops.cpp: "the enforced coupling"); the h1012 driver
+//      never set it;
+//   2. its <layer> field only matches a bias whose name carries "blk.<layer>."
+//      -- this test's bias tensor is unnamed, so only layer -1 would reach it;
+//   3. even when it fires it bumps the BIAS, while the rung pins an OUTPUT
+//      word: y = softplus(gemv + bias) * scale moves by
+//      sigmoid(gemv + bias) * scale ulps per bias ulp, not one for one, so it
+//      CANNOT move the pinned column by exactly N ulps. That is why "0:0:4"
+//      left the anchor bit-identical (h1012).
+// So the plant perturbs the RECORDED output word directly, in the verify
+// phase, by exactly N ulps, and asserts that it did.
+// ---------------------------------------------------------------------------
+
+// GAUDI_EXACT_PLANT_ULPS=N arms the plant; unset/empty/0 is inert (the default,
+// and every arm but the planted one).
+int plant_ulps() {
+    static const int n = [] {
+        const char * v = getenv("GAUDI_EXACT_PLANT_ULPS");
+        if (v == nullptr || v[0] == '\0') {
+            return 0;
+        }
+        const int d = atoi(v);
+        return d > 0 && d <= 4096 ? d : 0;
+    }();
+    return n;
+}
+
+// GAUDI_EXACT_PLANT_WORD=j forces the word; unset means "pick the largest
+// magnitude at/above the floor", which keeps the plant visible to the floored
+// column.
+long plant_word_override() {
+    static const long w = [] {
+        const char * v = getenv("GAUDI_EXACT_PLANT_WORD");
+        return v != nullptr && v[0] != '\0' ? atol(v) : -1L;
+    }();
+    return w;
+}
+
+// Apply exactly n successor steps in the comparator's own direction
+// (nextafterf toward +INF). The comparator divides a difference by exactly
+// this gap, so "n steps the same way" is the unit the plant must move in.
+float plant_step(float f, int n) {
+    for (int i = 0; i < n; i++) {
+        f = std::nextafterf(f, INFINITY);
+    }
+    return f;
+}
+
+uint32_t float_to_bits(float f) { uint32_t b; memcpy(&b, &f, sizeof b); return b; }
+
+// Perturb one recorded word by exactly N ulps of its own +INF gap, then assert
+// the plant landed. Selection prefers the largest-magnitude word at/above the
+// magnitude floor, so the planted word is one the floored max_ulp_ref column
+// still reads -- a plant hidden behind the floor would pass for the wrong
+// reason.
+void plant_want(std::vector<float> & want) {
+    const int n = plant_ulps();
+    if (n <= 0 || want.empty()) {
+        return;  // inert (the default): no env, no plant
+    }
+    const long forced = plant_word_override();
+    size_t     best   = SIZE_MAX;
+    if (forced >= 0 && (size_t) forced < want.size() && std::isfinite(want[(size_t) forced])) {
+        best = (size_t) forced;
+    } else {
+        float best_mag = 0.0f;
+        for (size_t i = 0; i < want.size(); i++) {
+            const float f = want[i];
+            if (!std::isfinite(f) || std::fabs((double) f) < 1e-3) {
+                continue;  // at/above the floor only: see the note above
+            }
+            const float  nf = plant_step(f, n);
+            const double up = std::fabs((double) std::nextafterf(nf, INFINITY) - (double) nf);
+            // the comparator's divisor is ulp_up(nf); require the planted
+            // difference to be exactly n of them (no binade crossing)
+            if (!std::isfinite(nf) || std::fabs((double) nf - (double) f) != (double) n * up) {
+                continue;
+            }
+            if (std::fabs(f) > best_mag) {
+                best_mag = std::fabs(f);
+                best     = i;
+            }
+        }
+    }
+    if (best == SIZE_MAX) {
+        EXPECT_TRUE(false) << "GAUDI_EXACT_PLANT_ULPS=" << n
+                           << " but no recorded word admits an exact " << n
+                           << "-ulp step at/above |want| >= 1e-3";
+        return;
+    }
+    const float  before = want[best];
+    const float  after  = plant_step(before, n);
+    const double moved  = std::fabs((double) after - (double) before);
+    const double up     = std::fabs((double) std::nextafterf(after, INFINITY) - (double) after);
+    want[best]          = after;
+    printf("[exact] plant: word %zu 0x%08x -> 0x%08x (%+d steps, %.3f ulp of the reference)\n", best,
+           float_to_bits(before), float_to_bits(after), n, up > 0.0 ? moved / up : 0.0);
+    EXPECT_NE(float_to_bits(before), float_to_bits(after)) << "the plant did not move the recorded word";
+    EXPECT_DOUBLE_EQ(moved, (double) n * up)
+        << "the plant's step is not exactly " << n << " ulps of the reference's own gap";
+}
+
 // record -> write; verify -> compare. Returns the comparator's result. The
 // optional out-params carry the sweep's extra report (max |a-b| over finite
 // pairs, and the count of non-finite words on either side).
 exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skipped,
                        bool (*build)(const char *, int, std::vector<float> &) = compute_once,
                        double * out_max_abs = nullptr, size_t * out_nan_inf = nullptr,
-                       double * out_max_rel = nullptr, double * out_max_ulp_ref = nullptr) {
+                       double * out_max_rel = nullptr, double * out_max_ulp_ref = nullptr,
+                       size_t * out_excluded = nullptr, double * out_max_rel_all = nullptr,
+                       double * out_max_ulp_ref_all = nullptr, bool allow_plant = false) {
     skipped = false;
     const char * path = getenv("GAUDI_EXACT_DUMP");
     if (path == nullptr || path[0] == '\0') {
@@ -383,42 +493,57 @@ exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skip
         refused.why     = "shape mismatch";
         return refused;
     }
+    // h1025: the plant, applied to the recorded vector after it is read and
+    // before the compare, so the pinned column must move by exactly N ulps.
+    if (allow_plant) {
+        plant_want(want);
+    }
     if (out_max_abs != nullptr || out_nan_inf != nullptr || out_max_rel != nullptr ||
-        out_max_ulp_ref != nullptr) {
-        double max_abs     = 0.0;
-        double max_rel     = 0.0;
-        double max_ulp_ref = 0.0;
-        size_t nan_inf     = 0;
-        // h1012: `max_abs` alone cannot tell a real kernel error from a 1-ulp
-        // disagreement at large magnitude. The sweep's bias ~ U[-40,40) puts
-        // ~1,600 of 4,096 draws in [16,32), where ONE f32 ulp is
-        // 2^-19 = 1.907e-6 -- already above the old 1e-6 bar, so NO body could
-        // pass it. `max_ulp_ref` normalises each difference by the ulp of the
-        // REFERENCE word, which is the scale-free question the rung meant to
-        // ask ("did the fused body move a bit?"). `max_rel` is the same idea
-        // without the ulp quantisation.
+        out_max_ulp_ref != nullptr || out_excluded != nullptr || out_max_rel_all != nullptr ||
+        out_max_ulp_ref_all != nullptr) {
+        // h1025: the magnitude floor. A word whose |reference| is ~1e-6 makes
+        // d/|want| and d/ulp(want) meaningless (h1012 read 0.499968 and
+        // 8.26e+37 off such words), so the two relative columns are computed
+        // ONLY over words with |want| >= 1e-3. `max_abs` stays unfiltered for
+        // continuity (h1002/h1012's exact 2^-19), and the unfiltered relative
+        // columns are still computed and printed so the floor's own effect is
+        // visible in the same run.
+        constexpr double MAG_FLOOR = 1e-3;
+        double max_abs         = 0.0;
+        double max_rel         = 0.0;
+        double max_ulp_ref     = 0.0;
+        double max_rel_all     = 0.0;
+        double max_ulp_ref_all = 0.0;
+        size_t nan_inf         = 0;
+        size_t excluded        = 0;  // finite words under the floor
         for (size_t i = 0; i < want.size(); i++) {
             if (!std::isfinite(want[i]) || !std::isfinite(got[i])) {
                 nan_inf++;
                 continue;
             }
-            const double d = std::fabs((double) want[i] - (double) got[i]);
+            const double d   = std::fabs((double) want[i] - (double) got[i]);
+            const double mag = std::fabs((double) want[i]);
             if (d > max_abs) {
                 max_abs = d;
             }
-            const double mag = std::fabs((double) want[i]);
-            if (mag > 0.0) {
-                const double rel = d / mag;
-                if (rel > max_rel) {
-                    max_rel = rel;
-                }
+            const double up      = std::fabs((double) std::nextafterf(want[i], INFINITY) - (double) want[i]);
+            const double rel_all = mag > 0.0 ? d / mag : 0.0;
+            const double ulp_all = up  > 0.0 ? d / up  : 0.0;
+            if (rel_all > max_rel_all) {
+                max_rel_all = rel_all;
             }
-            const double up = std::fabs((double) std::nextafterf(want[i], INFINITY) - (double) want[i]);
-            if (up > 0.0) {
-                const double u = d / up;
-                if (u > max_ulp_ref) {
-                    max_ulp_ref = u;
-                }
+            if (ulp_all > max_ulp_ref_all) {
+                max_ulp_ref_all = ulp_all;
+            }
+            if (mag < MAG_FLOOR) {
+                excluded++;
+                continue;
+            }
+            if (rel_all > max_rel) {
+                max_rel = rel_all;
+            }
+            if (ulp_all > max_ulp_ref) {
+                max_ulp_ref = ulp_all;
             }
         }
         if (out_max_abs != nullptr) {
@@ -432,6 +557,15 @@ exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skip
         }
         if (out_max_ulp_ref != nullptr) {
             *out_max_ulp_ref = max_ulp_ref;
+        }
+        if (out_excluded != nullptr) {
+            *out_excluded = excluded;
+        }
+        if (out_max_rel_all != nullptr) {
+            *out_max_rel_all = max_rel_all;
+        }
+        if (out_max_ulp_ref_all != nullptr) {
+            *out_max_ulp_ref_all = max_ulp_ref_all;
         }
     }
     return gaudi_exact_compare(want.data(), got.data(), want.size() * sizeof(float));
@@ -467,13 +601,17 @@ TEST(GaudiExactDevice, FusedNormScale) {
 // h981: GAUDI_EXACT_SWEEP=N repeats the record/verify pair over N draws (see
 // sweep_draws()); the default N=1 is the h971 anchor and must stay 0 ulp of 48.
 TEST(GaudiExactDevice, BiasSoftplusScale) {
-    bool         skipped     = false;
-    double       max_abs     = 0.0;
-    double       max_rel     = 0.0;
-    double       max_ulp_ref = 0.0;
-    size_t       nan_inf     = 0;
-    exact_result r           = run_phase("bias-softplus-scale", fnv32("bias-sp"), 1, skipped, compute_chain_once,
-                                         &max_abs, &nan_inf, &max_rel, &max_ulp_ref);
+    bool         skipped          = false;
+    double       max_abs          = 0.0;
+    double       max_rel          = 0.0;
+    double       max_ulp_ref      = 0.0;
+    double       max_rel_all      = 0.0;
+    double       max_ulp_ref_all  = 0.0;
+    size_t       excluded         = 0;
+    size_t       nan_inf          = 0;
+    exact_result r = run_phase("bias-softplus-scale", fnv32("bias-sp"), 1, skipped, compute_chain_once,
+                               &max_abs, &nan_inf, &max_rel, &max_ulp_ref, &excluded, &max_rel_all,
+                               &max_ulp_ref_all, /*allow_plant=*/true);
     if (skipped) {
         GTEST_SKIP() << "no GAUDI_EXACT_DUMP or no device";
     }
@@ -482,17 +620,30 @@ TEST(GaudiExactDevice, BiasSoftplusScale) {
     // and is kept only for continuity -- at |y| in [16,32) one ulp is 1.9e-6, so
     // it cannot be the bar. `max_rel` is scale-free. `max_ulp_ref` counts ulps
     // of the reference word and is the column a body is judged on.
+    //
+    // h1025: `max_rel` / `max_ulp_ref` are now computed ONLY over words with
+    // |want| >= 1e-3 (`excl` is the count of finite words under that floor);
+    // `max_abs` and the `*_all` columns stay unfiltered, so the floor's own
+    // effect is visible in the same run.
     printf("[exact] bias-softplus-scale sweep=%d n_diff=%zu first=%lld max_ulp=%u max_abs=%g "
-           "max_rel=%g max_ulp_ref=%g nan_inf=%zu of %zu\n",
+           "max_rel=%g max_ulp_ref=%g excl=%zu max_rel_all=%g max_ulp_ref_all=%g nan_inf=%zu of %zu\n",
            sweep_draws(), r.n_diff, r.first_diff == SIZE_MAX ? -1LL : (long long) r.first_diff, r.max_ulp,
-           max_abs, max_rel, max_ulp_ref, nan_inf, r.n_words);
+           max_abs, max_rel, max_ulp_ref, excluded, max_rel_all, max_ulp_ref_all, nan_inf, r.n_words);
+    printf("[exact] bias-softplus-scale floor: %zu of %zu finite words have |want| < 1e-3 (excluded from "
+           "max_rel/max_ulp_ref; max_abs and *_all are unfiltered)\n", excluded, r.n_words);
     EXPECT_LE(r.max_ulp, 8u) << "the fused epilogue moved a bit too far (bar: 8 ulp)";
-    // h1012's plant readout: GEMV_BIAS_PERTURB moves ONE output word by N ulps,
-    // so a planted arm must show max_ulp_ref >= N here. An arm that reads ~0
-    // with the perturb armed has not perturbed the pinned quantity.
-    printf("[exact] bias-softplus-scale plant: GEMV_BIAS_PERTURB='%s' -> max_ulp_ref=%.3f\n",
-           getenv("GGML_GAUDI_GEMV_BIAS_PERTURB") != nullptr ? getenv("GGML_GAUDI_GEMV_BIAS_PERTURB") : "(unset)",
-           max_ulp_ref);
+    // h1025's plant: GAUDI_EXACT_PLANT_ULPS=N perturbs ONE recorded word by
+    // exactly N ulps in the verify phase (see plant_want), so the pinned column
+    // must move by at least N. An arm with the plant armed that reads ~0 has not
+    // perturbed the pinned quantity.
+    printf("[exact] bias-softplus-scale plant: GAUDI_EXACT_PLANT_ULPS='%s' -> max_ulp_ref=%.3f "
+           "(expect >= %d when armed)\n",
+           getenv("GAUDI_EXACT_PLANT_ULPS") != nullptr ? getenv("GAUDI_EXACT_PLANT_ULPS") : "(unset)",
+           max_ulp_ref, plant_ulps());
+    if (plant_ulps() > 0) {
+        EXPECT_GE(max_ulp_ref, (double) plant_ulps())
+            << "the plant did not move the pinned column (max_ulp_ref < planted ulps)";
+    }
 }
 
 // Item 1 — the replay pair. One process, 8 computes with the pass cache on; the
