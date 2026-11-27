@@ -164,6 +164,117 @@ bool compute_once(const char * tag, int repeats, std::vector<float> & out) {
     return true;
 }
 
+// h971 — the delta-net gate chain, end to end:
+//   y = mul(softplus(add(reshape(mul_mat(w, x)), b)), s)
+// with the model's own shapes: w is Q4_0 {K, 48}, x is {K, 1} (n_tok = 1), so
+// the dispatch takes the h933 bias-pair hold and, with GGML_GAUDI_GEMV_SP, the
+// softplus x scale epilogue in the same launch. Record with the knob absent
+// (the shipped chain: bias-fused GEMV, CPU softplus, device MUL), verify with
+// it on (one fused launch).
+bool compute_chain_once(const char * tag, int repeats, std::vector<float> & out) {
+    constexpr int64_t N = 48;  // the model's gate width
+
+    ggml_backend_t backend = ggml_backend_gaudi_init(0);
+    if (backend == nullptr) {
+        return false;
+    }
+    ggml_backend_dev_t         dev  = ggml_backend_get_device(backend);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    if (buft == nullptr) {
+        ggml_backend_free(backend);
+        return false;
+    }
+
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),  // 9 tensors + slack
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        ggml_backend_free(backend);
+        return false;
+    }
+
+    ggml_tensor * tw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, K, N);
+    ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+    ggml_tensor * tb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+    ggml_tensor * ts = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+
+    ggml_tensor * mm = ggml_mul_mat(ctx, tw, tx);            // {N, 1}
+    ggml_tensor * r1 = ggml_reshape_1d(ctx, mm, N);          // the model's reshape: a view
+    ggml_tensor * a  = ggml_add(ctx, r1, tb);
+    ggml_tensor * sp = ggml_softplus(ctx, a);
+    ggml_tensor * y  = ggml_mul(ctx, sp, ts);                // the scaling MUL
+    ggml_set_name(y, tag);
+
+    // weights: pseudo-random f32 quantized to Q4_0; inputs: non-constant, and
+    // the bias/scale are drawn from disjoint seeds so a swapped operand cannot
+    // pass by symmetry.
+    std::vector<float> wf((size_t) K * N);
+    uint32_t           seed = 4242u;
+    for (auto & f : wf) {
+        seed = seed * 1664525u + 1013904223u;
+        // small weights so the K=5120 dot product lands in +-2, i.e. inside
+        // softplus's CURVED region: with o(1) weights every gate value sits in
+        // |x| > 20, where both formulas return x and the rung cannot see a
+        // difference (h971's first run read 0 ulp for exactly that reason).
+        f    = (float) (seed >> 8) * (1.0f / 16777216.0f) * 0.03f - 0.015f;
+    }
+    std::vector<uint8_t> wq(ggml_nbytes(tw));
+    ggml_quantize_chunk(GGML_TYPE_Q4_0, wf.data(), wq.data(), 0, N, K, nullptr);
+
+    std::vector<float> xv((size_t) K);
+    seed = 777u;
+    for (auto & f : xv) {
+        seed = seed * 1664525u + 1013904223u;
+        f    = (float) (seed >> 8) * (1.0f / 16777216.0f) * 4.0f - 2.0f;
+    }
+    std::vector<float> bv((size_t) N), sv((size_t) N);
+    seed = 31337u;
+    for (auto & f : bv) {
+        seed = seed * 1664525u + 1013904223u;
+        f    = (float) (seed >> 8) * (1.0f / 16777216.0f) * 2.0f - 1.0f;
+    }
+    seed = 8888u;
+    for (auto & f : sv) {
+        seed = seed * 1664525u + 1013904223u;
+        f    = -2.0f + (float) (seed >> 8) * (1.0f / 16777216.0f) * 4.0f;
+    }
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (buf == nullptr) {
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+        return false;
+    }
+    ggml_backend_tensor_set(tw, wq.data(), 0, ggml_nbytes(tw));
+    ggml_backend_tensor_set(tx, xv.data(), 0, ggml_nbytes(tx));
+    ggml_backend_tensor_set(tb, bv.data(), 0, ggml_nbytes(tb));
+    ggml_backend_tensor_set(ts, sv.data(), 0, ggml_nbytes(ts));
+
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+
+    out.assign((size_t) ggml_nelements(y), 0.0f);
+    for (int i = 0; i < repeats; i++) {
+        const enum ggml_status st = ggml_backend_graph_compute(backend, gf);
+        if (st != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "[exact] chain graph_compute failed on run %d (status %d)\n", i, (int) st);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            ggml_backend_free(backend);
+            return false;
+        }
+    }
+    ggml_backend_tensor_get(y, out.data(), 0, ggml_nbytes(y));
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+    return true;
+}
+
 bool write_dump(const char * path, uint32_t tag, const std::vector<float> & v) {
     FILE * f = fopen(path, "wb");
     if (f == nullptr) {
@@ -196,7 +307,8 @@ bool read_dump(const char * path, uint32_t tag, std::vector<float> & v) {
 }
 
 // record -> write; verify -> compare. Returns the comparator's result.
-exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skipped) {
+exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skipped,
+                       bool (*build)(const char *, int, std::vector<float> &) = compute_once) {
     skipped = false;
     const char * path = getenv("GAUDI_EXACT_DUMP");
     if (path == nullptr || path[0] == '\0') {
@@ -204,7 +316,7 @@ exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skip
         return {};
     }
     std::vector<float> got;
-    if (!compute_once(what, repeats, got)) {
+    if (!build(what, repeats, got)) {
         skipped = true;  // no device: the build container runs this too
         return {};
     }
@@ -252,6 +364,23 @@ TEST(GaudiExactDevice, FusedNormScale) {
     bool         skipped = false;
     exact_result r       = run_phase("fused-norm-scale", fnv32("fused"), 1, skipped);
     report("fused-norm-scale", r, skipped);
+}
+
+// h971 — the softplus x scale epilogue. Record with GGML_GAUDI_GEMV_SP absent
+// (the shipped chain), verify with it on (the fused body). The bar is a
+// TOLERANCE, not bitwise: the device softplus is max(x,0)+log(1+exp(-|x|)) and
+// ggml's CPU form is log1p(exp(x)) with an x > 20 passthrough, so the two agree
+// to float precision and no body can reproduce the CPU words exactly.
+TEST(GaudiExactDevice, BiasSoftplusScale) {
+    bool         skipped = false;
+    exact_result r       = run_phase("bias-softplus-scale", fnv32("bias-sp"), 1, skipped, compute_chain_once);
+    if (skipped) {
+        GTEST_SKIP() << "no GAUDI_EXACT_DUMP or no device";
+    }
+    ASSERT_FALSE(r.refused) << "bias-softplus-scale REFUSED: " << r.why;
+    printf("[exact] bias-softplus-scale n_diff=%zu first=%lld max_ulp=%u of %zu\n", r.n_diff,
+           r.first_diff == SIZE_MAX ? -1LL : (long long) r.first_diff, r.max_ulp, r.n_words);
+    EXPECT_LE(r.max_ulp, 8u) << "the fused epilogue moved a bit too far (bar: 8 ulp)";
 }
 
 // Item 1 — the replay pair. One process, 8 computes with the pass cache on; the

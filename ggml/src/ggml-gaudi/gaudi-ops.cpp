@@ -634,13 +634,34 @@ d4_pending d4_state;
 // launches and their enqueues removed = 0.8-1.1 ms/token, 0.7-1.0 % of the
 // 112.23 ms 27B decode.
 struct bias_pending {
-    bool                           armed = false;
-    ggml::gaudi::gaudi_launch_desc d     = {};       // the held GEMV launch
-    const ggml_tensor *            dst   = nullptr;  // its output (the ADD's src0)
+    // h971: the chain is GEMV -> ADD(bias) -> SOFTPLUS -> MUL(scale). `stage`
+    // names how far the hold has advanced: `gemv` is the shipped h933 hold,
+    // `add` waits for the softplus, `sp` waits for the scale. Every stage has a
+    // replay in bias_flush(), so a pattern break costs a launch, never output.
+    enum stage_t { none = 0, gemv, add, sp };
+    stage_t                        stage   = none;
+    ggml::gaudi::gaudi_launch_desc d       = {};       // the held GEMV launch
+    const ggml_tensor *            dst     = nullptr;  // its output (the ADD's src0)
+    const ggml_tensor *            add_dst = nullptr;  // the ADD's output
+    const ggml_tensor *            sp_dst  = nullptr;  // the SOFTPLUS' output
     uint32_t                       n = 0, k = 0;
 };
 
 bias_pending bias_state;
+
+bool bias_armed() {
+    return bias_state.stage != bias_pending::none;
+}
+
+// h971: the opt-in arm for the softplus x scale extension (probe, default
+// off -- empty / "0" / unset all keep the shipped chain).
+bool gemv_sp_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_GEMV_SP");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
 
 bool gemv_bias_on() {
     // read once: this sits on every quantized GEMV dispatch.
@@ -696,7 +717,8 @@ bool bias_src0_is_held(const ggml_tensor * a) {
 // second? The output must hold exactly the held width, so the fused epilogue's
 // n-element store is the whole destination.
 bool bias_pairs(const ggml_tensor * dst) {
-    if (!bias_state.armed || dst->op != GGML_OP_ADD || dst->type != GGML_TYPE_F32) {
+    if (bias_state.stage != bias_pending::gemv || dst->op != GGML_OP_ADD ||
+        dst->type != GGML_TYPE_F32) {
         return false;
     }
     const ggml_tensor * a = dst->src[0];
@@ -707,14 +729,78 @@ bool bias_pairs(const ggml_tensor * dst) {
            ggml_nelements(dst) == bias_state.n;
 }
 
-// release the held GEMV launch (the one-node rule, and the fallback whenever
-// the pairing is not exact)
+// release whatever the hold owns, in chain order (the one-node rule, and the
+// fallback whenever the pairing is not exact). Stage `gemv` is the shipped
+// single launch; `add` substitutes the h933 bias body for the GEMV+ADD;
+// `sp` adds the ordinary unary launch after it.
 bool bias_flush(ggml::gaudi::launcher & l) {
-    if (!bias_state.armed) {
+    const bias_pending::stage_t stage = bias_state.stage;
+    if (stage == bias_pending::none) {
         return true;
     }
-    bias_state.armed = false;
-    return l.launch(bias_state.d) == 0;
+    bias_state.stage = bias_pending::none;
+    if (stage == bias_pending::gemv) {
+        return l.launch(bias_state.d) == 0;
+    }
+    {
+        ggml::gaudi::gaudi_launch_desc f = bias_state.d;
+        f.kernel_name = "ggml_gemv_q4_0_bias";
+        f.tensors[4]  = gaudi_tensor_view(bias_state.add_dst->src[1], l.device_fd());
+        f.tensors[5]  = gaudi_tensor_view(bias_state.add_dst, l.device_fd());
+        f.n_inputs    = 5;
+        f.n_outputs   = 1;
+        if (l.launch(f) != 0) {
+            return false;
+        }
+    }
+    if (stage == bias_pending::sp) {
+        const uint64_t n = (uint64_t) ggml_nelements(bias_state.sp_dst);
+        const auto d2 = ggml::gaudi::gaudi_build(
+            l, "ggml_unary_softplus", { (uint32_t) ((n + 63) / 64) },
+            ggml::gaudi::in(ggml::gaudi::flat(bias_state.add_dst)),
+            ggml::gaudi::out(ggml::gaudi::flat(bias_state.sp_dst)));
+        if (l.launch(d2) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// h971: is `dst` the SOFTPLUS that consumes the held ADD's output?
+bool bias_sp_pairs(const ggml_tensor * dst) {
+    if (bias_state.stage != bias_pending::add || dst->op != GGML_OP_UNARY ||
+        dst->type != GGML_TYPE_F32 || ggml_get_unary_op(dst) != GGML_UNARY_OP_SOFTPLUS) {
+        return false;
+    }
+    const ggml_tensor * a = dst->src[0];
+    if (a == nullptr || bias_state.add_dst == nullptr) {
+        return false;
+    }
+    if (a != bias_state.add_dst && !(a->data == bias_state.add_dst->data &&
+                                     ggml_is_contiguous(a) &&
+                                     ggml_nelements(a) == ggml_nelements(bias_state.add_dst))) {
+        return false;
+    }
+    return ggml_nelements(dst) == bias_state.n;
+}
+
+// h971: is `dst` the MUL(sp, scale) that closes the chain? Its destination is
+// the fused body's real output; the ADD's and the softplus' are never written
+// (llama.cpp's delta-net gate has exactly one consumer each).
+bool bias_mul_pairs(const ggml_tensor * dst) {
+    if (bias_state.stage != bias_pending::sp || dst->op != GGML_OP_MUL ||
+        dst->type != GGML_TYPE_F32 || bias_state.sp_dst == nullptr) {
+        return false;
+    }
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    if (a == nullptr || b == nullptr || a->data != bias_state.sp_dst->data ||
+        !ggml_is_contiguous(a) || ggml_nelements(a) != ggml_nelements(bias_state.sp_dst)) {
+        return false;
+    }
+    return b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
+           (uint32_t) b->ne[0] == bias_state.n && b->ne[1] == 1 && b->ne[2] == 1 &&
+           b->ne[3] == 1 && ggml_nelements(dst) == bias_state.n;
 }
 
 // ---------------------------------------------------------------------------
@@ -2472,7 +2558,7 @@ bool gdn_blk_fire(ggml::gaudi::launcher & l, const ggml_tensor * gdn_dst,
 // state -- but a replay skips the node loop that would carry it, so it must refuse.
 // File scope on purpose: the state is in the anonymous namespace above, this is not.
 bool gaudi_holds_armed() {
-    return d4_state.armed || vk_state.armed || bias_state.armed || gdn_blk.armed ||
+    return d4_state.armed || vk_state.armed || bias_armed() || gdn_blk.armed ||
            rms_scale_state.armed;
 }
 
@@ -2746,7 +2832,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
     }
     // h481: the same rule for the held bias-pair GEMV. A node that is not the
     // paired ADD releases it first; a paired ADD fuses it below.
-    if (bias_state.armed && !bias_pairs(dst) && !bias_flush(l)) {
+    if (bias_armed() && !bias_pairs(dst) && !bias_sp_pairs(dst) && !bias_mul_pairs(dst) &&
+        !bias_flush(l)) {
         return false;
     }
     // L8 (h889): the same one-node rule for the held rms_norm. A node that is
@@ -2827,8 +2914,16 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 // and every other next node flushed the held launch at the
                 // dispatch entry above.
                 if (bias_pairs(dst)) {
+                    if (gemv_sp_on()) {
+                        // h971: the softplus and its scale are fused at the
+                        // MUL, so neither the bias body nor the ADD's output
+                        // is needed on the way there.
+                        bias_state.stage   = bias_pending::add;
+                        bias_state.add_dst = dst;
+                        return true;
+                    }
                     ggml::gaudi::gaudi_launch_desc f = bias_state.d;
-                    bias_state.armed = false;
+                    bias_state.stage = bias_pending::none;
                     f.kernel_name    = "ggml_gemv_q4_0_bias";
                     f.tensors[4]     = gaudi_tensor_view(dst->src[1], l.device_fd());  // bias
                     f.tensors[5]     = gaudi_tensor_view(dst, l.device_fd());          // the ADD's dst
@@ -2864,6 +2959,22 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
             }
         case GGML_OP_MUL:
             {
+                // h971: the MUL that scales softplus(alpha + b). The fused
+                // body's epilogue is softplus(acc + b) * s, so it writes THIS
+                // node's destination and the held descriptor keeps the GEMV's
+                // dependency words (h933's rule, one node later).
+                if (bias_mul_pairs(dst)) {
+                    ggml::gaudi::gaudi_launch_desc f = bias_state.d;
+                    const ggml_tensor *            add_dst = bias_state.add_dst;
+                    bias_state.stage = bias_pending::none;
+                    f.kernel_name = "ggml_gemv_q4_0_bias_sp";
+                    f.tensors[4]  = gaudi_tensor_view(add_dst->src[1], l.device_fd());  // bias
+                    f.tensors[5]  = gaudi_tensor_view(dst->src[1], l.device_fd());      // scale
+                    f.tensors[6]  = gaudi_tensor_view(dst, l.device_fd());              // output
+                    f.n_inputs    = 6;
+                    f.n_outputs   = 1;
+                    return l.launch(f) == 0;
+                }
                 // D7: a * b, same shape (SWIGLU's silu(gate) * up) or b a
                 // rank-1 {K} weight broadcast over rows (the model-norm
                 // weight). Rows flatten to one work item each; K is the
@@ -3021,6 +3132,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 const ggml_tensor * a = dst->src[0];
                 if (a == nullptr || l.device_fd() < 0) {
                     return false;
+                }
+                if (bias_sp_pairs(dst)) {
+                    bias_state.stage  = bias_pending::sp;
+                    bias_state.sp_dst = dst;
+                    return true;
                 }
                 const char * kernel = nullptr;
                 switch (ggml_get_unary_op(dst)) {
@@ -4235,7 +4351,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // launch below renames it.
                     if (gemv_bias_shape) {
                         bias_state       = bias_pending{};
-                        bias_state.armed = true;
+                        bias_state.stage = bias_pending::gemv;
                         bias_state.d     = d;
                         bias_state.dst   = dst;
                         bias_state.n     = n;

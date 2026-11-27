@@ -1871,7 +1871,18 @@ struct ggml_backend_gaudi_device_impl {
         // (gelu, relu, exp, ...) stays on the CPU until something needs it.
         // Opt-in for the same measured reason as SCALE above (h19's switch).
         if (op->op == GGML_OP_UNARY) {
-            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled()) {
+            // h971: the softplus x scale fusion needs the softplus CLAIMED so
+            // the launcher sees the node at all (it is a one-op host island
+            // today). GGML_GAUDI_GEMV_SP claims SOFTPLUS alone; SILU and
+            // SIGMOID stay on the CPU -- their own claim is the h19
+            // measured-negative set, and neither sits between two device
+            // segments the way this one does.
+            static const bool sp_fuse = [] {
+                const char * v = getenv("GGML_GAUDI_GEMV_SP");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            const bool claim_all = env_on("GGML_GAUDI_CLAIM_EXTRA") || gaudi_gdn_block_enabled();
+            if (!claim_all && !sp_fuse) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];
@@ -1881,6 +1892,9 @@ struct ggml_backend_gaudi_device_impl {
             const enum ggml_unary_op uop = ggml_get_unary_op(op);
             if (uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SIGMOID &&
                 uop != GGML_UNARY_OP_SOFTPLUS) {
+                return false;
+            }
+            if (!claim_all && uop != GGML_UNARY_OP_SOFTPLUS) {
                 return false;
             }
             if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32) {
