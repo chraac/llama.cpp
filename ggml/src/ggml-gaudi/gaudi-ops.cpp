@@ -804,6 +804,147 @@ bool bias_mul_pairs(const ggml_tensor * dst) {
 }
 
 // ---------------------------------------------------------------------------
+// h981 — argmax-flip instrumentation (card-free edit; the default path is
+// byte-identical). Everything here is inert unless GGML_GAUDI_CHAIN_DUMP is
+// non-empty, and the empty/unset value returns before touching the launcher.
+//
+//   GGML_GAUDI_CHAIN_DUMP=1
+//       d2h the 48 f32 words of every delta-gate MUL and print one line:
+//         CHAIN <ordinal> <name> <48 hex words>
+//       The shipped arm writes that dst from the generic MUL launch; the fused
+//       arm (GGML_GAUDI_GEMV_SP) writes it from ggml_gemv_q4_0_bias_sp. Both
+//       arms dump the SAME graph node, so the two runs pair line for line.
+//
+//   GGML_GAUDI_GEMV_BIAS_PERTURB=<layer>:<elem>:<ulps>
+//       chaos control: bump one bias element by <ulps> raw f32 ulps before the
+//       fused submit and restore it after the dump's d2h has forced completion.
+//       Acts ONLY when the chain dump is on, only on the bias_sp path, and (for
+//       layer >= 0) only on the bias whose name carries "blk.<layer>.".
+// ---------------------------------------------------------------------------
+
+bool chain_dump_on() {
+    // plain non-empty check (the GGML_GAUDI_Q8_TRACE convention): a dump hook
+    // is on iff the variable carries any text, so "0" is ON here.
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_CHAIN_DUMP");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return on;
+}
+
+// The delta-gate MUL, y = softplus(alpha + bias) * scale at the model's own
+// width. Read from the graph node only (never from the hold state), so the
+// fused and the generic launch paths recognise the same node.
+bool chain_gate_mul(const ggml_tensor * dst) {
+    if (dst == nullptr || dst->op != GGML_OP_MUL || dst->type != GGML_TYPE_F32 ||
+        ggml_nelements(dst) != 48) {
+        return false;
+    }
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    if (a == nullptr || b == nullptr || a->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(a) != GGML_UNARY_OP_SOFTPLUS || ggml_nelements(a) != 48) {
+        return false;
+    }
+    return b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && b->ne[0] == 48 &&
+           b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
+}
+
+// d2h the 48 words and print them. Reuses the GGML_GAUDI_DUMP_GEMV helpers
+// verbatim: synchronize() the pass, then ggml_backend_tensor_get(). The static
+// ordinal advances once per dumped gate MUL; both arms visit the same nodes in
+// the same graph order, so ordinal N is the same node in both runs.
+void chain_dump_48(ggml::gaudi::launcher & l, const ggml_tensor * dst) {
+    if (!chain_dump_on() || !chain_gate_mul(dst)) {
+        return;
+    }
+    static uint64_t ordinal = 0;  // single-threaded dispatch; no atomic needed
+    const uint64_t  ord     = ordinal++;
+
+    float words[48];
+    l.synchronize();
+    ggml_backend_tensor_get(dst, words, 0, sizeof(words));
+
+    char   hex[48 * 9];
+    char * p = hex;
+    for (int i = 0; i < 48; i++) {
+        uint32_t bits;
+        memcpy(&bits, &words[i], sizeof(bits));
+        p += snprintf(p, 9, "%08x", bits);
+        if (i != 47) {
+            *p++ = ' ';
+        }
+    }
+    *p = '\0';
+    fprintf(stderr, "CHAIN %llu %s %s\n", (unsigned long long) ord, dst->name, hex);
+}
+
+// ITEM 1 state: what bias_perturb_begin changed, so bias_perturb_end can undo it.
+struct bias_perturb {
+    ggml_tensor * t      = nullptr;
+    uint32_t      elem   = 0;
+    uint32_t      orig   = 0;   // the original f32 as raw bits
+    bool          active = false;
+};
+
+bias_perturb bias_perturb_begin(const ggml_tensor * dst, const ggml_tensor * t) {
+    bias_perturb p;
+    if (!chain_dump_on() || !chain_gate_mul(dst) || t == nullptr || t->type != GGML_TYPE_F32) {
+        return p;  // never runs without the chain dump (the enforced coupling)
+    }
+    const char * v = getenv("GGML_GAUDI_GEMV_BIAS_PERTURB");
+    if (v == nullptr || v[0] == '\0') {
+        return p;
+    }
+    long layer = -1, elem = -1, ulps = 0;
+    if (sscanf(v, "%ld:%ld:%ld", &layer, &elem, &ulps) != 3) {
+        return p;
+    }
+    if (layer >= 0) {
+        char tag[32];
+        snprintf(tag, sizeof(tag), "blk.%ld.", layer);
+        if (strstr(t->name, tag) == nullptr) {
+            return p;  // a different layer's bias
+        }
+    }
+    if (elem < 0 || elem >= ggml_nelements(t)) {
+        return p;
+    }
+
+    float f = 0.0f;
+    ggml_backend_tensor_get(t, &f, (size_t) elem * sizeof(float), sizeof(float));
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+
+    p.t      = const_cast<ggml_tensor *>(t);
+    p.elem   = (uint32_t) elem;
+    p.orig   = bits;
+    p.active = true;
+
+    // one ulp == one integer step of the f32 bit pattern (magnitude-monotone
+    // for the sign-magnitude neighbourhood of a normal value).
+    bits = (uint32_t) ((int64_t) bits + ulps);
+    float nf;
+    memcpy(&nf, &bits, sizeof(nf));
+    ggml_backend_tensor_set(p.t, &nf, (size_t) elem * sizeof(float), sizeof(float));
+    fprintf(stderr, "PERTURB %s elem %ld %+ld ulp (0x%08x -> 0x%08x)\n", t->name, elem, ulps,
+            p.orig, bits);
+    return p;
+}
+
+void bias_perturb_end(ggml::gaudi::launcher & l, const bias_perturb & p) {
+    if (!p.active) {
+        return;
+    }
+    // The fused launch must have read the perturbed word before we put the
+    // original back; the dump already synchronised, this is the backstop.
+    l.synchronize();
+    float f;
+    memcpy(&f, &p.orig, sizeof(f));
+    ggml_backend_tensor_set(p.t, &f, (size_t) p.elem * sizeof(float), sizeof(float));
+}
+
+// ---------------------------------------------------------------------------
 // L8 (h889) — rms_norm × weight mul as one kernel
 //
 // llama.cpp's build_norm emits `ggml_mul(ggml_rms_norm(x, eps), w)`, so 201 of
@@ -2973,7 +3114,16 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     f.tensors[6]  = gaudi_tensor_view(dst, l.device_fd());              // output
                     f.n_inputs    = 6;
                     f.n_outputs   = 1;
-                    return l.launch(f) == 0;
+                    // h981: perturb (dump-gated) -> submit -> the dump's d2h
+                    // forces completion -> restore. All three are no-ops with
+                    // the chain dump off, so the default launch is unchanged.
+                    const bias_perturb pert = bias_perturb_begin(dst, add_dst->src[1]);
+                    const bool         ok   = l.launch(f) == 0;
+                    if (ok) {
+                        chain_dump_48(l, dst);
+                    }
+                    bias_perturb_end(l, pert);
+                    return ok;
                 }
                 // D7: a * b, same shape (SWIGLU's silu(gate) * up) or b a
                 // rank-1 {K} weight broadcast over rows (the model-norm
@@ -3008,7 +3158,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     return l.launch(f) == 0;
                 }
 
-                return desc_mul(l, a, b, dst, k, rows, bc);
+                const bool mul_ok = desc_mul(l, a, b, dst, k, rows, bc);
+                if (mul_ok) {
+                    // h981: the shipped arm's half of the chain dump. No-op
+                    // unless the chain dump is on and this is the gate MUL.
+                    chain_dump_48(l, dst);
+                }
+                return mul_ok;
             }
         case GGML_OP_GLU:
             {

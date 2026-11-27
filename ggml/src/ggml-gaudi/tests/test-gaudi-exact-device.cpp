@@ -34,6 +34,10 @@
 // shape mismatch or a constant buffer is a REFUSAL from the comparator, never a
 // PASS -- that is the whole point of the file.
 //
+// h981: GAUDI_EXACT_SWEEP=N (default 1) repeats the BiasSoftplusScale pair over
+// N model-shape draws (the bias-softplus test); set it identically on both the
+// record and the verify arm or the sizes differ and the compare REFUSES.
+//
 // Test A (item 2): y = mul(rms_norm(x, eps), w).  Record with GGML_GAUDI_RMS_NORM_SCALE
 //   absent (the shipped two-launch chain), verify with it set (the fused hold).
 // Test B (item 1): the same graph computed 8x in one process with the pass cache
@@ -53,6 +57,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -164,6 +169,24 @@ bool compute_once(const char * tag, int repeats, std::vector<float> & out) {
     return true;
 }
 
+// h981 — the regime sweep: GAUDI_EXACT_SWEEP=N independent draws at the model
+// shape. Draw 0 is the h971 anchor (its seeds and ranges verbatim), so the
+// default N=1 reproduces the recorded "0 ulp of 48" exactly; draws >= 1 use
+// fresh weights, fresh x, and a bias drawn uniformly from [-40, 40] (the model's
+// ssm_dt bias can saturate softplus, where the device and CPU forms must still
+// agree). Read once; a missing/invalid/out-of-range value falls back to 1.
+int sweep_draws() {
+    static const int n = [] {
+        const char * v = getenv("GAUDI_EXACT_SWEEP");
+        if (v == nullptr || v[0] == '\0') {
+            return 1;
+        }
+        const int d = atoi(v);
+        return d >= 1 && d <= 4096 ? d : 1;
+    }();
+    return n;
+}
+
 // h971 — the delta-net gate chain, end to end:
 //   y = mul(softplus(add(reshape(mul_mat(w, x)), b)), s)
 // with the model's own shapes: w is Q4_0 {K, 48}, x is {K, 1} (n_tok = 1), so
@@ -208,39 +231,14 @@ bool compute_chain_once(const char * tag, int repeats, std::vector<float> & out)
     ggml_tensor * y  = ggml_mul(ctx, sp, ts);                // the scaling MUL
     ggml_set_name(y, tag);
 
-    // weights: pseudo-random f32 quantized to Q4_0; inputs: non-constant, and
-    // the bias/scale are drawn from disjoint seeds so a swapped operand cannot
-    // pass by symmetry.
-    std::vector<float> wf((size_t) K * N);
-    uint32_t           seed = 4242u;
-    for (auto & f : wf) {
-        seed = seed * 1664525u + 1013904223u;
-        // small weights so the K=5120 dot product lands in +-2, i.e. inside
-        // softplus's CURVED region: with o(1) weights every gate value sits in
-        // |x| > 20, where both formulas return x and the rung cannot see a
-        // difference (h971's first run read 0 ulp for exactly that reason).
-        f    = (float) (seed >> 8) * (1.0f / 16777216.0f) * 0.03f - 0.015f;
-    }
-    std::vector<uint8_t> wq(ggml_nbytes(tw));
-    ggml_quantize_chunk(GGML_TYPE_Q4_0, wf.data(), wq.data(), 0, N, K, nullptr);
+    // h981: GAUDI_EXACT_SWEEP draws, concatenated 48 words at a time. Draw 0 is
+    // the h971 anchor; see sweep_draws() for the regime.
+    const int draws = sweep_draws();
 
-    std::vector<float> xv((size_t) K);
-    seed = 777u;
-    for (auto & f : xv) {
-        seed = seed * 1664525u + 1013904223u;
-        f    = (float) (seed >> 8) * (1.0f / 16777216.0f) * 4.0f - 2.0f;
-    }
-    std::vector<float> bv((size_t) N), sv((size_t) N);
-    seed = 31337u;
-    for (auto & f : bv) {
-        seed = seed * 1664525u + 1013904223u;
-        f    = (float) (seed >> 8) * (1.0f / 16777216.0f) * 2.0f - 1.0f;
-    }
-    seed = 8888u;
-    for (auto & f : sv) {
-        seed = seed * 1664525u + 1013904223u;
-        f    = -2.0f + (float) (seed >> 8) * (1.0f / 16777216.0f) * 4.0f;
-    }
+    std::vector<float>   wf((size_t) K * N);
+    std::vector<uint8_t> wq(ggml_nbytes(tw));
+    std::vector<float>   xv((size_t) K);
+    std::vector<float>   bv((size_t) N), sv((size_t) N);
 
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
     if (buf == nullptr) {
@@ -248,26 +246,65 @@ bool compute_chain_once(const char * tag, int repeats, std::vector<float> & out)
         ggml_backend_free(backend);
         return false;
     }
-    ggml_backend_tensor_set(tw, wq.data(), 0, ggml_nbytes(tw));
-    ggml_backend_tensor_set(tx, xv.data(), 0, ggml_nbytes(tx));
-    ggml_backend_tensor_set(tb, bv.data(), 0, ggml_nbytes(tb));
-    ggml_backend_tensor_set(ts, sv.data(), 0, ggml_nbytes(ts));
 
     struct ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, y);
 
-    out.assign((size_t) ggml_nelements(y), 0.0f);
-    for (int i = 0; i < repeats; i++) {
-        const enum ggml_status st = ggml_backend_graph_compute(backend, gf);
-        if (st != GGML_STATUS_SUCCESS) {
-            fprintf(stderr, "[exact] chain graph_compute failed on run %d (status %d)\n", i, (int) st);
-            ggml_backend_buffer_free(buf);
-            ggml_free(ctx);
-            ggml_backend_free(backend);
-            return false;
+    out.clear();
+    out.reserve((size_t) draws * (size_t) N);
+
+    for (int d = 0; d < draws; d++) {
+        // weights: pseudo-random f32 quantized to Q4_0; inputs: non-constant,
+        // and the bias/scale are drawn from disjoint seeds so a swapped operand
+        // cannot pass by symmetry.
+        uint32_t seed = 4242u + (uint32_t) d * 101u;
+        for (auto & f : wf) {
+            seed = seed * 1664525u + 1013904223u;
+            // small weights so the K=5120 dot product lands in +-2, i.e. inside
+            // softplus's CURVED region: with o(1) weights every gate value sits
+            // in |x| > 20, where both formulas return x and the rung cannot see
+            // a difference (h971's first run read 0 ulp for exactly that reason).
+            f    = (float) (seed >> 8) * (1.0f / 16777216.0f) * 0.03f - 0.015f;
         }
+        ggml_quantize_chunk(GGML_TYPE_Q4_0, wf.data(), wq.data(), 0, N, K, nullptr);
+
+        seed = 777u + (uint32_t) d * 103u;
+        for (auto & f : xv) {
+            seed = seed * 1664525u + 1013904223u;
+            f    = (float) (seed >> 8) * (1.0f / 16777216.0f) * 4.0f - 2.0f;
+        }
+        seed = 31337u + (uint32_t) d * 107u;
+        for (auto & f : bv) {
+            seed = seed * 1664525u + 1013904223u;
+            const float u = (float) (seed >> 8) * (1.0f / 16777216.0f);  // [0, 1)
+            f = d == 0 ? u * 2.0f - 1.0f : u * 80.0f - 40.0f;            // anchor vs [-40, 40)
+        }
+        seed = 8888u + (uint32_t) d * 109u;
+        for (auto & f : sv) {
+            seed = seed * 1664525u + 1013904223u;
+            f    = -2.0f + (float) (seed >> 8) * (1.0f / 16777216.0f) * 4.0f;
+        }
+
+        ggml_backend_tensor_set(tw, wq.data(), 0, ggml_nbytes(tw));
+        ggml_backend_tensor_set(tx, xv.data(), 0, ggml_nbytes(tx));
+        ggml_backend_tensor_set(tb, bv.data(), 0, ggml_nbytes(tb));
+        ggml_backend_tensor_set(ts, sv.data(), 0, ggml_nbytes(ts));
+
+        std::vector<float> got((size_t) ggml_nelements(y), 0.0f);
+        for (int i = 0; i < repeats; i++) {
+            const enum ggml_status st = ggml_backend_graph_compute(backend, gf);
+            if (st != GGML_STATUS_SUCCESS) {
+                fprintf(stderr, "[exact] chain graph_compute failed on draw %d run %d (status %d)\n", d,
+                        i, (int) st);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                ggml_backend_free(backend);
+                return false;
+            }
+        }
+        ggml_backend_tensor_get(y, got.data(), 0, ggml_nbytes(y));
+        out.insert(out.end(), got.begin(), got.end());
     }
-    ggml_backend_tensor_get(y, out.data(), 0, ggml_nbytes(y));
 
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
@@ -306,9 +343,12 @@ bool read_dump(const char * path, uint32_t tag, std::vector<float> & v) {
     return ok;
 }
 
-// record -> write; verify -> compare. Returns the comparator's result.
+// record -> write; verify -> compare. Returns the comparator's result. The
+// optional out-params carry the sweep's extra report (max |a-b| over finite
+// pairs, and the count of non-finite words on either side).
 exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skipped,
-                       bool (*build)(const char *, int, std::vector<float> &) = compute_once) {
+                       bool (*build)(const char *, int, std::vector<float> &) = compute_once,
+                       double * out_max_abs = nullptr, size_t * out_nan_inf = nullptr) {
     skipped = false;
     const char * path = getenv("GAUDI_EXACT_DUMP");
     if (path == nullptr || path[0] == '\0') {
@@ -342,6 +382,26 @@ exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skip
         refused.why     = "shape mismatch";
         return refused;
     }
+    if (out_max_abs != nullptr || out_nan_inf != nullptr) {
+        double max_abs = 0.0;
+        size_t nan_inf = 0;
+        for (size_t i = 0; i < want.size(); i++) {
+            if (!std::isfinite(want[i]) || !std::isfinite(got[i])) {
+                nan_inf++;
+                continue;
+            }
+            const double d = std::fabs((double) want[i] - (double) got[i]);
+            if (d > max_abs) {
+                max_abs = d;
+            }
+        }
+        if (out_max_abs != nullptr) {
+            *out_max_abs = max_abs;
+        }
+        if (out_nan_inf != nullptr) {
+            *out_nan_inf = nan_inf;
+        }
+    }
     return gaudi_exact_compare(want.data(), got.data(), want.size() * sizeof(float));
 }
 
@@ -371,15 +431,22 @@ TEST(GaudiExactDevice, FusedNormScale) {
 // TOLERANCE, not bitwise: the device softplus is max(x,0)+log(1+exp(-|x|)) and
 // ggml's CPU form is log1p(exp(x)) with an x > 20 passthrough, so the two agree
 // to float precision and no body can reproduce the CPU words exactly.
+//
+// h981: GAUDI_EXACT_SWEEP=N repeats the record/verify pair over N draws (see
+// sweep_draws()); the default N=1 is the h971 anchor and must stay 0 ulp of 48.
 TEST(GaudiExactDevice, BiasSoftplusScale) {
     bool         skipped = false;
-    exact_result r       = run_phase("bias-softplus-scale", fnv32("bias-sp"), 1, skipped, compute_chain_once);
+    double       max_abs = 0.0;
+    size_t       nan_inf = 0;
+    exact_result r       = run_phase("bias-softplus-scale", fnv32("bias-sp"), 1, skipped, compute_chain_once,
+                                     &max_abs, &nan_inf);
     if (skipped) {
         GTEST_SKIP() << "no GAUDI_EXACT_DUMP or no device";
     }
     ASSERT_FALSE(r.refused) << "bias-softplus-scale REFUSED: " << r.why;
-    printf("[exact] bias-softplus-scale n_diff=%zu first=%lld max_ulp=%u of %zu\n", r.n_diff,
-           r.first_diff == SIZE_MAX ? -1LL : (long long) r.first_diff, r.max_ulp, r.n_words);
+    printf("[exact] bias-softplus-scale sweep=%d n_diff=%zu first=%lld max_ulp=%u max_abs=%g nan_inf=%zu of %zu\n",
+           sweep_draws(), r.n_diff, r.first_diff == SIZE_MAX ? -1LL : (long long) r.first_diff, r.max_ulp,
+           max_abs, nan_inf, r.n_words);
     EXPECT_LE(r.max_ulp, 8u) << "the fused epilogue moved a bit too far (bar: 8 ulp)";
 }
 
