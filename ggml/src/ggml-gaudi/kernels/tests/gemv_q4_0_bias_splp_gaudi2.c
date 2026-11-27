@@ -46,42 +46,19 @@
 
 #include "sync_gaudi2.h"
 
-// log1p(t) for t = exp(-|x|), accurate across the whole of t in [0, 1].
-//
-// g(t) = log1p(t)/t is evaluated as its degree-7 minimax polynomial on
-// [0, 1/2] (Remez). The coefficients track the Taylor series 1, -1/2, 1/3,
-// -1/4 and then absorb the minimax residual -- they are NOT Taylor: a Taylor
-// series on [0,1/2] needs ~degree 20 to reach 1e-7. g is evaluated in Horner
-// and multiplied by t, so log1p(0) = 0 exactly. Above 1/2 the body falls back
-// to log(1 + t). f32-evaluated worst case 3.5e-8 absolute (1.2 ulp) on
-// [0, 1/2]; the log branch is below ~1e-7 on (1/2, 1].
-//
-// The split at 1/2 is what keeps the 0-ulp anchor exact: t = 1 (x = 0) takes
-// the log branch, where v_log_f32(2.0) is bit-exact. A pure polynomial over
-// all of [0,1] -- 2*atanh(t/(2+t)) or a [0,1] minimax -- CANNOT be bit-exact
-// at t = 1: 1 + t = 2 is exact, but a division/series still rounds and lands
-// 1-2 ulp off fl(log 2). So the log branch above 1/2 is load-bearing.
-//
-// The eight coefficients follow the alternating sign pattern of g
-// (+,-,+,-,+,-,+,-). Every sign comes from the Remez fit and was re-checked
-// in f32; none was guessed (h992's Horner wrote +0.25/+0.5 for -1/4/-1/2 and
-// only the 0-ulp rung caught it).
+// log1p(t) for t = exp(-|x|): six-term series below 0.1, log(1 + t) above.
 static float64 log1p_f32(float64 t)
 {
-    // Horner: q = g(t) = c0 + c1 t + ... + c7 t^7 (degree-7 minimax, [0,1/2]).
-    // One reassigned accumulator, mul+add (the same idiom and live-range the
-    // superseded body used, so the register gate is unchanged).
-    float64 q = -0.027692444622516632f;
-    q = v_f32_add_b(v_f32_mul_b(q, t),  0.087185241281986237f);
-    q = v_f32_add_b(v_f32_mul_b(q, t), -0.14708945155143738f);
-    q = v_f32_add_b(v_f32_mul_b(q, t),  0.19590525329113007f);
-    q = v_f32_add_b(v_f32_mul_b(q, t), -0.24951852858066559f);
-    q = v_f32_add_b(v_f32_mul_b(q, t),  0.33330503106117249f);
-    q = v_f32_add_b(v_f32_mul_b(q, t), -0.49999937415122986f);
-    q = v_f32_add_b(v_f32_mul_b(q, t),  1.0f);
-    const float64 p  = v_f32_mul_b(t, q);
+    const float64 c = v_f32_add_b(0.2f, v_f32_mul_b(t, -1.0f / 6.0f));
+    // alternating series: -1/2 + t/3 - t^2/4 + t^3/5 - t^4/6. The two negative
+    // coefficients are load-bearing: +0.25/+0.5 give a ~10% error at t=0.1
+    // (caught by the 0-ulp rung, not by the sim).
+    const float64 c2 = v_f32_add_b(-0.25f, v_f32_mul_b(t, c));
+    const float64 c3 = v_f32_add_b(1.0f / 3.0f, v_f32_mul_b(t, c2));
+    const float64 c4 = v_f32_add_b(-0.5f, v_f32_mul_b(t, c3));
+    const float64 p = v_f32_add_b(t, v_f32_mul_b(v_f32_mul_b(t, t), c4));
     const float64 lg = v_log_f32(v_f32_add_b(1.0f, t));
-    return v_f32_sel_leq_f32_b(t, 0.5f, p, lg);
+    return v_f32_sel_leq_f32_b(t, 0.1f, p, lg);
 }
 
 static float64 softplus_f32(float64 x)
