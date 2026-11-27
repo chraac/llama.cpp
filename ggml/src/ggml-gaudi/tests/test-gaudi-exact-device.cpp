@@ -38,6 +38,17 @@
 // N model-shape draws (the bias-softplus test); set it identically on both the
 // record and the verify arm or the sizes differ and the compare REFUSES.
 //
+// h1037 -- the DEVICE-side plants (h1025's GAUDI_EXACT_PLANT_ULPS moves the
+//   RECORDED reference, so a stale/truncated/constant device dump would still
+//   pass). Two more knobs close that:
+//     GAUDI_EXACT_PLANT_GOT_ULPS=N   after the device run and before the
+//       compare, one device-produced `got` word moves by exactly N ulps by the
+//       same rule as the want plant. Unset/empty/0 is inert.
+//     GAUDI_EXACT_PLANT_DUMP_ULPS=N  on the VERIFY process, asserts the compare
+//       saw a dump mutated on disk by N ulps. The mutation itself is the
+//       `--plant-dump <path> <N>` argv mode: run `record; --plant-dump <file>
+//       N; verify`, and the verify phase must observe the move.
+//
 // Test A (item 2): y = mul(rms_norm(x, eps), w).  Record with GGML_GAUDI_RMS_NORM_SCALE
 //   absent (the shipped two-launch chain), verify with it set (the fused hold).
 // Test B (item 1): the same graph computed 8x in one process with the pass cache
@@ -64,6 +75,10 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#include <unistd.h>  // _exit, for the --plant-dump argv mode's early exit
+#endif
 
 namespace {
 
@@ -362,11 +377,44 @@ bool read_dump(const char * path, uint32_t tag, std::vector<float> & v) {
 // phase, by exactly N ulps, and asserts that it did.
 // ---------------------------------------------------------------------------
 
-// GAUDI_EXACT_PLANT_ULPS=N arms the plant; unset/empty/0 is inert (the default,
-// and every arm but the planted one).
+// GAUDI_EXACT_PLANT_ULPS=N arms the recorded-reference (want) plant; unset/
+// empty/0 is inert (the default, and every arm but the planted one).
 int plant_ulps() {
     static const int n = [] {
         const char * v = getenv("GAUDI_EXACT_PLANT_ULPS");
+        if (v == nullptr || v[0] == '\0') {
+            return 0;
+        }
+        const int d = atoi(v);
+        return d > 0 && d <= 4096 ? d : 0;
+    }();
+    return n;
+}
+
+// h1037 -- GAUDI_EXACT_PLANT_GOT_ULPS=N arms the DEVICE-side (got) plant: after
+// the device run and before the compare, one `got` word moves by exactly N ulps
+// by the same rule. Same inertness contract as the want plant. The want and got
+// plants are exclusive arms -- never set both, or the two moves can cancel.
+int plant_got_ulps() {
+    static const int n = [] {
+        const char * v = getenv("GAUDI_EXACT_PLANT_GOT_ULPS");
+        if (v == nullptr || v[0] == '\0') {
+            return 0;
+        }
+        const int d = atoi(v);
+        return d > 0 && d <= 4096 ? d : 0;
+    }();
+    return n;
+}
+
+// h1037 -- GAUDI_EXACT_PLANT_DUMP_ULPS=N, set on the VERIFY process, declares
+// that the dump file was mutated on disk by N ulps (see the --plant-dump mode)
+// and asserts the compare actually saw it. On the plant process it supplies N
+// only when the argv form omits it. This knob never triggers the mutation by
+// itself, so a normal verify that sets it does not rewrite its own dump.
+int plant_dump_ulps() {
+    static const int n = [] {
+        const char * v = getenv("GAUDI_EXACT_PLANT_DUMP_ULPS");
         if (v == nullptr || v[0] == '\0') {
             return 0;
         }
@@ -399,57 +447,188 @@ float plant_step(float f, int n) {
 
 uint32_t float_to_bits(float f) { uint32_t b; memcpy(&b, &f, sizeof b); return b; }
 
-// Perturb one recorded word by exactly N ulps of its own +INF gap, then assert
-// the plant landed. Selection prefers the largest-magnitude word at/above the
-// magnitude floor, so the planted word is one the floored max_ulp_ref column
-// still reads -- a plant hidden behind the floor would pass for the wrong
-// reason.
-void plant_want(std::vector<float> & want) {
-    const int n = plant_ulps();
-    if (n <= 0 || want.empty()) {
-        return;  // inert (the default): no env, no plant
+// Which word a plant moves: the forced index if it is in range, else the
+// largest-magnitude finite word at/above the 1e-3 floor whose +INF step of
+// exactly n ulps stays in one binade (the comparator's divisor is ulp_up(nf),
+// so the planted difference must be exactly n of them -- no binade crossing).
+// SIZE_MAX when no word qualifies. This is the ONE selection rule the want,
+// got and on-disk plants share (h1025's rule); preferring the largest magnitude
+// keeps the word visible to the floored max_ulp_ref column.
+size_t plant_pick(const std::vector<float> & v, int n, long forced) {
+    if (forced >= 0 && (size_t) forced < v.size() && std::isfinite(v[(size_t) forced])) {
+        return (size_t) forced;
     }
-    const long forced = plant_word_override();
-    size_t     best   = SIZE_MAX;
-    if (forced >= 0 && (size_t) forced < want.size() && std::isfinite(want[(size_t) forced])) {
-        best = (size_t) forced;
-    } else {
-        float best_mag = 0.0f;
-        for (size_t i = 0; i < want.size(); i++) {
-            const float f = want[i];
-            if (!std::isfinite(f) || std::fabs((double) f) < 1e-3) {
-                continue;  // at/above the floor only: see the note above
-            }
-            const float  nf = plant_step(f, n);
-            const double up = std::fabs((double) std::nextafterf(nf, INFINITY) - (double) nf);
-            // the comparator's divisor is ulp_up(nf); require the planted
-            // difference to be exactly n of them (no binade crossing)
-            if (!std::isfinite(nf) || std::fabs((double) nf - (double) f) != (double) n * up) {
-                continue;
-            }
-            if (std::fabs(f) > best_mag) {
-                best_mag = std::fabs(f);
-                best     = i;
-            }
+    size_t best     = SIZE_MAX;
+    float  best_mag = 0.0f;
+    for (size_t i = 0; i < v.size(); i++) {
+        const float f = v[i];
+        if (!std::isfinite(f) || std::fabs((double) f) < 1e-3) {
+            continue;  // at/above the floor only: see the note above
+        }
+        const float  nf = plant_step(f, n);
+        const double up = std::fabs((double) std::nextafterf(nf, INFINITY) - (double) nf);
+        if (!std::isfinite(nf) || std::fabs((double) nf - (double) f) != (double) n * up) {
+            continue;
+        }
+        if (std::fabs(f) > best_mag) {
+            best_mag = std::fabs(f);
+            best     = i;
         }
     }
+    return best;
+}
+
+// Move one word of `v` by exactly n ulps of its own +INF gap and assert it
+// landed. Shared by the want plant (h1025, the recorded reference) and the got
+// plant (h1037, the device output); the only difference is which vector is
+// moved, so what was provably a one-sided plant is now applied to both sides.
+// A failed selection is a test FAILURE (EXPECT_TRUE(false)), so an arm that
+// asked for a plant can never pass by silently doing nothing.
+void plant_vector(std::vector<float> & v, int n, const char * which) {
+    if (n <= 0 || v.empty()) {
+        return;  // inert (the default): no env, no plant
+    }
+    const size_t best = plant_pick(v, n, plant_word_override());
     if (best == SIZE_MAX) {
-        EXPECT_TRUE(false) << "GAUDI_EXACT_PLANT_ULPS=" << n
-                           << " but no recorded word admits an exact " << n
-                           << "-ulp step at/above |want| >= 1e-3";
+        EXPECT_TRUE(false) << which << "-side plant of " << n
+                           << " ulps: no word admits an exact step at/above the 1e-3 floor";
         return;
     }
-    const float  before = want[best];
+    const float  before = v[best];
     const float  after  = plant_step(before, n);
     const double moved  = std::fabs((double) after - (double) before);
     const double up     = std::fabs((double) std::nextafterf(after, INFINITY) - (double) after);
-    want[best]          = after;
-    printf("[exact] plant: word %zu 0x%08x -> 0x%08x (%+d steps, %.3f ulp of the reference)\n", best,
-           float_to_bits(before), float_to_bits(after), n, up > 0.0 ? moved / up : 0.0);
-    EXPECT_NE(float_to_bits(before), float_to_bits(after)) << "the plant did not move the recorded word";
+    v[best]             = after;
+    printf("[exact] plant %s: word %zu 0x%08x -> 0x%08x (%+d steps, %.3f ulp of the %s word)\n", which,
+           best, float_to_bits(before), float_to_bits(after), n, up > 0.0 ? moved / up : 0.0, which);
+    EXPECT_NE(float_to_bits(before), float_to_bits(after))
+        << "the plant did not move the " << which << " word";
     EXPECT_DOUBLE_EQ(moved, (double) n * up)
-        << "the plant's step is not exactly " << n << " ulps of the reference's own gap";
+        << "the plant's step is not exactly " << n << " ulps of the " << which << " word's own gap";
 }
+
+// h1025 -- perturb one RECORDED-REFERENCE word (the `want` side).
+void plant_want(std::vector<float> & want) { plant_vector(want, plant_ulps(), "want"); }
+
+// h1037 -- perturb one DEVICE-PRODUCED word (the `got` side), after the device
+// run and before the compare. The device dump's provenance is now a thing the
+// gate can fail on: a stale/truncated/constant got would either be moved to the
+// wrong value or not admit the exact step, and both are asserted.
+void plant_got(std::vector<float> & got) { plant_vector(got, plant_got_ulps(), "got"); }
+
+// h1037 -- the on-disk dump plant: the `--plant-dump <path> <N>` argv mode.
+//
+// The record and verify phases are separate processes and verify reads the dump
+// file into `want`; a verify that re-derived the reference (a cache, a
+// regenerate, a stale file) would never see a byte written between them, and
+// the gate would be vacuous. This reads the file, moves ONE f32 word by the same
+// N-ulp rule and rewrites just that word in place. It is NOT a gtest test: the
+// constructor below runs it before gtest's main and exits, so the orchestrator
+// can run `record; --plant-dump <file> <N>; verify`. Any other invocation is
+// inert. Returns false (and says why on stderr) when the file is not ours or no
+// word admits the exact step.
+bool plant_dump_file(const char * path, int n) {
+    if (path == nullptr || path[0] == '\0' || n <= 0) {
+        fprintf(stderr, "[exact] plant-dump: need a path and N > 0 (path=%s n=%d)\n",
+                path != nullptr ? path : "(null)", n);
+        return false;
+    }
+    FILE * f = fopen(path, "rb");
+    if (f == nullptr) {
+        fprintf(stderr, "[exact] plant-dump: cannot open %s\n", path);
+        return false;
+    }
+    dump_header h = {};
+    if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, "GAUDEXAC", 8) != 0 ||
+        h.nbytes % sizeof(float) != 0) {
+        fprintf(stderr, "[exact] plant-dump: %s is not a GAUDEXAC f32 dump\n", path);
+        fclose(f);
+        return false;
+    }
+    std::vector<float> v(h.nbytes / sizeof(float));
+    if (fread(v.data(), 1, h.nbytes, f) != h.nbytes) {
+        fprintf(stderr, "[exact] plant-dump: short read from %s\n", path);
+        fclose(f);
+        return false;
+    }
+    fclose(f);
+
+    const size_t idx = plant_pick(v, n, plant_word_override());
+    if (idx == SIZE_MAX) {
+        fprintf(stderr, "[exact] plant-dump: no word in %s admits an exact %d-ulp step at/above 1e-3\n",
+                path, n);
+        return false;
+    }
+    const float  before = v[idx];
+    const float  after  = plant_step(before, n);
+    const double moved  = std::fabs((double) after - (double) before);
+    const double up     = std::fabs((double) std::nextafterf(after, INFINITY) - (double) after);
+    if (after == before || moved != (double) n * up) {
+        fprintf(stderr, "[exact] plant-dump: the step on word %zu is not exactly %d ulps\n", idx, n);
+        return false;
+    }
+    // Rewrite just this f32 in place; the rest of the file stays byte-identical.
+    // The dump is host-endian f32 (the recorder and this helper share an arch).
+    FILE * w = fopen(path, "r+b");
+    if (w == nullptr) {
+        fprintf(stderr, "[exact] plant-dump: cannot rewrite %s\n", path);
+        return false;
+    }
+    const long off = (long) sizeof(dump_header) + (long) idx * (long) sizeof(float);
+    const bool ok  = fseek(w, off, SEEK_SET) == 0 && fwrite(&after, sizeof(float), 1, w) == 1;
+    fclose(w);
+    printf("[exact] plant-dump: %s word %zu 0x%08x -> 0x%08x (%+d steps) on disk\n", path, idx,
+           float_to_bits(before), float_to_bits(after), n);
+    return ok;
+}
+
+#if defined(__linux__)
+// The argv side of the on-disk plant. gtest_main owns main(), so argv is
+// recovered from /proc/self/cmdline (the same route this tree already uses for
+// /proc/self/exe). When `--plant-dump <path> <N>` is present the file is mutated
+// and the process exits before gtest runs; otherwise this is inert. With
+// `--plant-dump` but no inline path/N, GAUDI_EXACT_PLANT_DUMP=<path> and
+// GAUDI_EXACT_PLANT_DUMP_ULPS=N supply them.
+__attribute__((constructor)) void plant_dump_argv_mode() {
+    FILE * f = fopen("/proc/self/cmdline", "rb");
+    if (f == nullptr) {
+        return;
+    }
+    std::string blob;
+    char        buf[512];
+    size_t      got = 0;
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0) {
+        blob.append(buf, got);
+    }
+    fclose(f);
+    std::vector<std::string> args;
+    size_t                   start = 0;
+    for (size_t i = 0; i < blob.size(); i++) {
+        if (blob[i] == '\0') {
+            args.emplace_back(blob, start, i - start);
+            start = i + 1;
+        }
+    }
+    for (size_t i = 0; i < args.size(); i++) {
+        if (args[i] != "--plant-dump") {
+            continue;
+        }
+        const char * path = nullptr;
+        int          n    = 0;
+        if (i + 2 < args.size()) {
+            path = args[i + 1].c_str();
+            n    = atoi(args[i + 2].c_str());
+        } else {
+            path = getenv("GAUDI_EXACT_PLANT_DUMP");
+            n    = plant_dump_ulps();
+        }
+        const int rc = plant_dump_file(path, n) ? 0 : 1;
+        fflush(stdout);
+        fflush(stderr);
+        _exit(rc);
+    }
+}
+#endif  // __linux__
 
 // record -> write; verify -> compare. Returns the comparator's result. The
 // optional out-params carry the sweep's extra report (max |a-b| over finite
@@ -495,8 +674,11 @@ exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skip
     }
     // h1025: the plant, applied to the recorded vector after it is read and
     // before the compare, so the pinned column must move by exactly N ulps.
+    // h1037: the same plant applied to the DEVICE output (`got`, produced by the
+    // run above), so the device -> dump -> compare path is exercised too.
     if (allow_plant) {
         plant_want(want);
+        plant_got(got);
     }
     if (out_max_abs != nullptr || out_nan_inf != nullptr || out_max_rel != nullptr ||
         out_max_ulp_ref != nullptr || out_excluded != nullptr || out_max_rel_all != nullptr ||
@@ -636,13 +818,28 @@ TEST(GaudiExactDevice, BiasSoftplusScale) {
     // exactly N ulps in the verify phase (see plant_want), so the pinned column
     // must move by at least N. An arm with the plant armed that reads ~0 has not
     // perturbed the pinned quantity.
-    printf("[exact] bias-softplus-scale plant: GAUDI_EXACT_PLANT_ULPS='%s' -> max_ulp_ref=%.3f "
-           "(expect >= %d when armed)\n",
-           getenv("GAUDI_EXACT_PLANT_ULPS") != nullptr ? getenv("GAUDI_EXACT_PLANT_ULPS") : "(unset)",
-           max_ulp_ref, plant_ulps());
+    //
+    // h1037 adds the two DEVICE-side arms: GAUDI_EXACT_PLANT_GOT_ULPS=N moves a
+    // device-produced word (plant_got), and GAUDI_EXACT_PLANT_DUMP_ULPS=N
+    // declares a dump mutated on disk by the --plant-dump mode; both must also
+    // reach the floored max_ulp_ref column. The three arms are exclusive.
+    printf("[exact] bias-softplus-scale plant: want GAUDI_EXACT_PLANT_ULPS='%s' got "
+           "GAUDI_EXACT_PLANT_GOT_ULPS='%s' dump GAUDI_EXACT_PLANT_DUMP_ULPS='%s' -> max_ulp_ref=%.3f\n",
+           getenv("GAUDI_EXACT_PLANT_ULPS") ? getenv("GAUDI_EXACT_PLANT_ULPS") : "(unset)",
+           getenv("GAUDI_EXACT_PLANT_GOT_ULPS") ? getenv("GAUDI_EXACT_PLANT_GOT_ULPS") : "(unset)",
+           getenv("GAUDI_EXACT_PLANT_DUMP_ULPS") ? getenv("GAUDI_EXACT_PLANT_DUMP_ULPS") : "(unset)",
+           max_ulp_ref);
     if (plant_ulps() > 0) {
         EXPECT_GE(max_ulp_ref, (double) plant_ulps())
-            << "the plant did not move the pinned column (max_ulp_ref < planted ulps)";
+            << "the want plant did not move the pinned column (max_ulp_ref < planted ulps)";
+    }
+    if (plant_got_ulps() > 0) {
+        EXPECT_GE(max_ulp_ref, (double) plant_got_ulps())
+            << "the got plant did not move the pinned column (max_ulp_ref < planted ulps)";
+    }
+    if (plant_dump_ulps() > 0) {
+        EXPECT_GE(max_ulp_ref, (double) plant_dump_ulps())
+            << "the on-disk dump plant was not seen by the compare (a cached/regenerated dump?)";
     }
 }
 
