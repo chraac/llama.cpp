@@ -3152,7 +3152,17 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     ggml::gaudi::gaudi_launch_desc f = bias_state.d;
                     const ggml_tensor *            add_dst = bias_state.add_dst;
                     bias_state.stage = bias_pending::none;
-                    f.kernel_name = "ggml_gemv_q4_0_bias_splp";  // h992: log1p-accurate softplus
+                    // h1047: the exact-rung garbage-body arm. Empty/unset keeps
+                    // the shipped log1p body (the default and every normal run);
+                    // a non-empty name selects a twin ELF with the SAME operands,
+                    // descriptor and store but a deliberately wrong per-block
+                    // accumulation order, so the exact rung can reject a REAL
+                    // defect (not a plant). Read once; the default is the shipped
+                    // name, so the empty arm is byte-identical.
+                    static const char * const splp_seam = getenv("GGML_GAUDI_GEMV_SP_KERNEL");
+                    f.kernel_name = (splp_seam != nullptr && splp_seam[0] != '\0')
+                                        ? splp_seam
+                                        : "ggml_gemv_q4_0_bias_splp";  // h992: log1p-accurate softplus
                     f.tensors[4]  = gaudi_tensor_view(add_dst->src[1], l.device_fd());  // bias
                     f.tensors[5]  = gaudi_tensor_view(dst->src[1], l.device_fd());      // scale
                     f.tensors[6]  = gaudi_tensor_view(dst, l.device_fd());              // output
