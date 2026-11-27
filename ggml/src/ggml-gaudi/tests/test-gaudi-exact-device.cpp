@@ -348,7 +348,8 @@ bool read_dump(const char * path, uint32_t tag, std::vector<float> & v) {
 // pairs, and the count of non-finite words on either side).
 exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skipped,
                        bool (*build)(const char *, int, std::vector<float> &) = compute_once,
-                       double * out_max_abs = nullptr, size_t * out_nan_inf = nullptr) {
+                       double * out_max_abs = nullptr, size_t * out_nan_inf = nullptr,
+                       double * out_max_rel = nullptr, double * out_max_ulp_ref = nullptr) {
     skipped = false;
     const char * path = getenv("GAUDI_EXACT_DUMP");
     if (path == nullptr || path[0] == '\0') {
@@ -382,9 +383,20 @@ exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skip
         refused.why     = "shape mismatch";
         return refused;
     }
-    if (out_max_abs != nullptr || out_nan_inf != nullptr) {
-        double max_abs = 0.0;
-        size_t nan_inf = 0;
+    if (out_max_abs != nullptr || out_nan_inf != nullptr || out_max_rel != nullptr ||
+        out_max_ulp_ref != nullptr) {
+        double max_abs     = 0.0;
+        double max_rel     = 0.0;
+        double max_ulp_ref = 0.0;
+        size_t nan_inf     = 0;
+        // h1012: `max_abs` alone cannot tell a real kernel error from a 1-ulp
+        // disagreement at large magnitude. The sweep's bias ~ U[-40,40) puts
+        // ~1,600 of 4,096 draws in [16,32), where ONE f32 ulp is
+        // 2^-19 = 1.907e-6 -- already above the old 1e-6 bar, so NO body could
+        // pass it. `max_ulp_ref` normalises each difference by the ulp of the
+        // REFERENCE word, which is the scale-free question the rung meant to
+        // ask ("did the fused body move a bit?"). `max_rel` is the same idea
+        // without the ulp quantisation.
         for (size_t i = 0; i < want.size(); i++) {
             if (!std::isfinite(want[i]) || !std::isfinite(got[i])) {
                 nan_inf++;
@@ -394,12 +406,32 @@ exact_result run_phase(const char * what, uint32_t tag, int repeats, bool & skip
             if (d > max_abs) {
                 max_abs = d;
             }
+            const double mag = std::fabs((double) want[i]);
+            if (mag > 0.0) {
+                const double rel = d / mag;
+                if (rel > max_rel) {
+                    max_rel = rel;
+                }
+            }
+            const double up = std::fabs((double) std::nextafterf(want[i], INFINITY) - (double) want[i]);
+            if (up > 0.0) {
+                const double u = d / up;
+                if (u > max_ulp_ref) {
+                    max_ulp_ref = u;
+                }
+            }
         }
         if (out_max_abs != nullptr) {
             *out_max_abs = max_abs;
         }
         if (out_nan_inf != nullptr) {
             *out_nan_inf = nan_inf;
+        }
+        if (out_max_rel != nullptr) {
+            *out_max_rel = max_rel;
+        }
+        if (out_max_ulp_ref != nullptr) {
+            *out_max_ulp_ref = max_ulp_ref;
         }
     }
     return gaudi_exact_compare(want.data(), got.data(), want.size() * sizeof(float));
@@ -435,19 +467,32 @@ TEST(GaudiExactDevice, FusedNormScale) {
 // h981: GAUDI_EXACT_SWEEP=N repeats the record/verify pair over N draws (see
 // sweep_draws()); the default N=1 is the h971 anchor and must stay 0 ulp of 48.
 TEST(GaudiExactDevice, BiasSoftplusScale) {
-    bool         skipped = false;
-    double       max_abs = 0.0;
-    size_t       nan_inf = 0;
-    exact_result r       = run_phase("bias-softplus-scale", fnv32("bias-sp"), 1, skipped, compute_chain_once,
-                                     &max_abs, &nan_inf);
+    bool         skipped     = false;
+    double       max_abs     = 0.0;
+    double       max_rel     = 0.0;
+    double       max_ulp_ref = 0.0;
+    size_t       nan_inf     = 0;
+    exact_result r           = run_phase("bias-softplus-scale", fnv32("bias-sp"), 1, skipped, compute_chain_once,
+                                         &max_abs, &nan_inf, &max_rel, &max_ulp_ref);
     if (skipped) {
         GTEST_SKIP() << "no GAUDI_EXACT_DUMP or no device";
     }
     ASSERT_FALSE(r.refused) << "bias-softplus-scale REFUSED: " << r.why;
-    printf("[exact] bias-softplus-scale sweep=%d n_diff=%zu first=%lld max_ulp=%u max_abs=%g nan_inf=%zu of %zu\n",
+    // h1012: three columns, three questions. `max_abs` is magnitude-dependent
+    // and is kept only for continuity -- at |y| in [16,32) one ulp is 1.9e-6, so
+    // it cannot be the bar. `max_rel` is scale-free. `max_ulp_ref` counts ulps
+    // of the reference word and is the column a body is judged on.
+    printf("[exact] bias-softplus-scale sweep=%d n_diff=%zu first=%lld max_ulp=%u max_abs=%g "
+           "max_rel=%g max_ulp_ref=%g nan_inf=%zu of %zu\n",
            sweep_draws(), r.n_diff, r.first_diff == SIZE_MAX ? -1LL : (long long) r.first_diff, r.max_ulp,
-           max_abs, nan_inf, r.n_words);
+           max_abs, max_rel, max_ulp_ref, nan_inf, r.n_words);
     EXPECT_LE(r.max_ulp, 8u) << "the fused epilogue moved a bit too far (bar: 8 ulp)";
+    // h1012's plant readout: GEMV_BIAS_PERTURB moves ONE output word by N ulps,
+    // so a planted arm must show max_ulp_ref >= N here. An arm that reads ~0
+    // with the perturb armed has not perturbed the pinned quantity.
+    printf("[exact] bias-softplus-scale plant: GEMV_BIAS_PERTURB='%s' -> max_ulp_ref=%.3f\n",
+           getenv("GGML_GAUDI_GEMV_BIAS_PERTURB") != nullptr ? getenv("GGML_GAUDI_GEMV_BIAS_PERTURB") : "(unset)",
+           max_ulp_ref);
 }
 
 // Item 1 — the replay pair. One process, 8 computes with the pass cache on; the
