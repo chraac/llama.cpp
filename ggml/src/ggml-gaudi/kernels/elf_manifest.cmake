@@ -290,6 +290,14 @@ set(ELF_MANIFEST_ROWS
     "shuf_probe|1|1|generic|shuf_probe|17|ggml_shuf_probe_gaudi2|instantiate_shuf_probe||1"
     "shuffle_transpose_f32|1|1|generic|shuffle_transpose_f32|48|ggml_shuffle_transpose_f32_gaudi2|instantiate_shuffle_transpose_f32||1"
     "signal|1|0|-||-1||||1"
+    # h1032: the staged blk128 load-rate probes. Card-only, loaded by name from
+    # the stage_probe rung (kernels/tests/); no glue blob, no sim test by design.
+    # stage 0 = the shipped body's weight address pattern, load-only;
+    # stage 1 = stage 0 plus v_convert_u4_to_u8_all_b (the nibble unpack);
+    # stage 2 = stage 1 plus the acc16 x2 MAC (four int accumulator chains).
+    "stage0_blk128|1|0|-||-1||||1"
+    "stage1_blk128|1|0|-||-1||||1"
+    "stage2_blk128|1|0|-||-1||||1"
     "stream_load|1|0|-||-1||||1"
     "stream_stride|0|0|-||-1||||1"
     "stream_triad|1|0|-||-1||||1"

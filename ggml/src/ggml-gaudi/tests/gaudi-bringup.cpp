@@ -8537,6 +8537,239 @@ int rung_stream_probe() {
     return 0;
 }
 
+// ⓜ stage_probe — h1032: the blk128 decode body's weight loads, staged.
+//
+// The shipped blk128 body runs at ~470 GB/s while the load-only rung streams
+// ~1.33 TB/s at 12 TPCs and ~1.88 at 24 on the same spacing and TPC count
+// (plan h1032 §2.2). This rung stages the body's OWN work over its OWN address
+// pattern so the first stage that loses the rate names the limiter.
+//
+// One rung, three probe ELFs (kernels/tests/stage{0,1,2}_blk128_gaudi2.c):
+//   stage 0  the body's weight address pattern, v_i8_add accumulation only
+//   stage 1  stage 0 + v_convert_u4_to_u8_all_b on every load (the nibble
+//            unpack); the two sources are identical except that one operation
+//   stage 2  stage 1 + the acc16 x2 MAC (four int accumulator chains, the
+//            body's -8 zero-point fold); the activation is register-built
+//
+// The planes and descriptor are the blk128 dispatch's (gaudi-ops.cpp: q4_blk128
+// branch): index_space[0] = w_pad/512, dim1 = n_tok = 1, w_q {w_pad*(k/2)} byte,
+// w_d {w_pad, nb} f16, the packed activation {nb*1024} byte. Output is {items*256}
+// byte for stages 0/1 and {items*64} f32 for stage 2 (the folded int digest).
+// The kernel reads only w_q, so the traffic counted is the weight bytes.
+//
+// Sizing: with K=5120 the per-item weight span is nb*8192 = k*256 = 1.25 MiB, so
+// items = 128 streams 160 MiB and items = 1024 streams 1.25 GiB. Run both and
+// fit t = floor + traffic/R (a base and an 8x size). Knobs (all GAUDI_STAGE_*,
+// card-only):
+//   GAUDI_STAGE        0 | 1 | 2    the probe ELF (default 0)
+//   GAUDI_STAGE_K      5120         k (must be a multiple of 32)
+//   GAUDI_STAGE_ITEMS  128          number of 512-row items (traffic lever)
+//   GAUDI_STAGE_PARTS  0=TPC count  partitions (TPC count)
+//   GAUDI_STAGE_DCORE_MASK  0xF     TPC group mask (0x3 = 12 TPCs, 0xF = 24)
+//   GAUDI_STAGE_RUNS   10           timed launches
+//   GAUDI_STAGE_WARMUP 3            warmup launches
+//   GAUDI_STAGE_DEBUG  0            readback the staged head/tail + output
+static uint64_t stage_env_u64(const char * name, uint64_t def) {
+    if (const char * v = getenv(name); v != nullptr && v[0] != '\0') {
+        return strtoull(v, nullptr, 0);
+    }
+    return def;
+}
+
+// fill a device range deterministically from a small host pattern buffer
+static bool stage_fill(hlthunk_session & s, uint64_t dst_va, uint64_t bytes,
+                       const std::vector<uint8_t> & pat) {
+    if (pat.empty()) {
+        return false;
+    }
+    for (uint64_t off = 0; off < bytes; off += pat.size()) {
+        const size_t n = (size_t) std::min<uint64_t>(pat.size(), bytes - off);
+        if (!s.copy_h2d_direct(dst_va + off, pat.data(), n)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int rung_stage_probe() {
+    if (on_stub()) {
+        printf("[STAGE] card-only rung: the stub cannot time a TPC load pattern\n");
+        return 1;
+    }
+    const uint32_t stage = (uint32_t) stage_env_u64("GAUDI_STAGE", 0);
+    const uint32_t k     = (uint32_t) stage_env_u64("GAUDI_STAGE_K", 5120);
+    const uint32_t items = (uint32_t) stage_env_u64("GAUDI_STAGE_ITEMS", 128);
+    const uint32_t runs  = (uint32_t) stage_env_u64("GAUDI_STAGE_RUNS", 10);
+    const uint32_t warm  = (uint32_t) stage_env_u64("GAUDI_STAGE_WARMUP", 3);
+    if (stage > 2) {
+        printf("[STAGE FAIL] GAUDI_STAGE must be 0|1|2 (got %u)\n", stage);
+        return 1;
+    }
+    if (k == 0 || k % 32 != 0 || items == 0 || runs == 0) {
+        printf("[STAGE FAIL] bad shape k=%u (%%32) items=%u runs=%u\n", k, items, runs);
+        return 1;
+    }
+    const uint64_t nb       = k / 32;                 // 32-k blocks
+    const uint64_t w_pad    = (uint64_t) items * 512; // 512-row padded rows
+    const uint64_t wq_bytes = w_pad * (k / 2);        // blk128 weight plane
+    const uint64_t wd_bytes = w_pad * nb * 2;         // f16 scales
+    const uint64_t xq_bytes = nb * 1024;              // packed activation plane
+    const uint64_t xd_bytes = nb * 4;                 // activation scales
+    const uint64_t out_bytes = (uint64_t) items * 256;
+    if (wq_bytes > 0xFFFFFFFFull) {
+        printf("[STAGE FAIL] w_q plane %llu B > 4 GiB dim0 (lower GAUDI_STAGE_ITEMS)\n",
+               (unsigned long long) wq_bytes);
+        return 1;
+    }
+
+    // the mask/parts are read by the launcher at construction
+    const char * mask_env = getenv("GAUDI_STAGE_DCORE_MASK");
+    if (mask_env != nullptr && mask_env[0] != '\0') {
+        setenv("GGML_GAUDI_TPC_DCORE_MASK", mask_env, 1);
+    }
+    const uint32_t mask = (mask_env != nullptr && mask_env[0] != '\0')
+                              ? (uint32_t) strtoul(mask_env, nullptr, 0) & 0xFu : 0xFu;
+    uint32_t tpc_count = 0;
+    for (uint32_t b = 0; b < 4; b++) {
+        tpc_count += ((mask >> b) & 1u) * 6u;
+    }
+    const uint32_t parts = (uint32_t) stage_env_u64("GAUDI_STAGE_PARTS", tpc_count);
+    char parts_env[16];
+    snprintf(parts_env, sizeof(parts_env), "%u", parts);
+    setenv("GGML_GAUDI_TPC_PARTS", parts_env, 1);
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[STAGE FAIL] open\n");
+        return 1;
+    }
+    setenv("GAUDI_SUBMIT", "legacy", 1);
+    setenv("GGML_GAUDI_BATCH", "0", 1);  // a rung never reaches a graph boundary
+
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[STAGE FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    const uint64_t sizes[5] = { xq_bytes, xd_bytes, wq_bytes, wd_bytes, out_bytes };
+    uint64_t       va[5]    = { 0, 0, 0, 0, 0 };
+    for (int i = 0; i < 5; i++) {
+        const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+        va[i]            = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+        if (va[i] == 0) {
+            printf("[STAGE FAIL] DRAM alloc %d (%llu B)\n", i, (unsigned long long) sizes[i]);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    // deterministic planes: w_q = (i & 0x7F) + 1 (nonzero, so the int8 add
+    // cannot settle on an all-zero output that looks like a no-op launch).
+    // An 8 MiB pattern tiles the plane with 8x fewer host maps than 1 MiB.
+    std::vector<uint8_t> pat(1u << 23);
+    for (size_t i = 0; i < pat.size(); i++) {
+        pat[i] = (uint8_t) ((i & 0x7F) + 1);
+    }
+    if (!stage_fill(s, va[2], wq_bytes, pat)) {
+        printf("[STAGE FAIL] staging w_q\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    {
+        std::vector<uint8_t> wd((size_t) std::min<uint64_t>(wd_bytes, 1u << 20), 0x11);
+        std::vector<uint8_t> xq((size_t) std::min<uint64_t>(xq_bytes, 1u << 20), 0x22);
+        std::vector<uint8_t> xd((size_t) std::min<uint64_t>(xd_bytes, 1u << 20), 0x00);
+        std::vector<uint8_t> ob((size_t) std::min<uint64_t>(out_bytes, 1u << 20), 0x00);
+        if (!stage_fill(s, va[3], wd_bytes, wd) || !stage_fill(s, va[0], xq_bytes, xq) ||
+            !stage_fill(s, va[1], xd_bytes, xd) || !stage_fill(s, va[4], out_bytes, ob)) {
+            printf("[STAGE FAIL] staging planes\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[STAGE FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    gaudi_launch_desc d = {};
+    d.kernel_name    = stage == 0 ? "stage0_blk128"
+                     : stage == 1 ? "stage1_blk128"
+                                  : "stage2_blk128";
+    d.index_space[0] = items;   // one work item per 512-row block
+    d.index_space[1] = 1;       // n_tok = 1
+    d.tensors[0]     = { va[0], { (uint32_t) xq_bytes, 1, 0, 0, 0 }, 1, {} };
+    d.tensors[1]     = { va[1], { (uint32_t) nb, 1, 0, 0, 0 }, 4, {} };
+    d.tensors[2]     = { va[2], { (uint32_t) wq_bytes, 0, 0, 0, 0 }, 1, {} };
+    d.tensors[3]     = { va[3], { (uint32_t) w_pad, (uint32_t) nb, 0, 0, 0 }, 2, {} };
+    if (stage == 2) {
+        // stage 2 stores one float64 per item (the folded int accumulator)
+        d.tensors[4] = { va[4], { items * 64u, 0, 0, 0, 0 }, 4, {} };
+    } else {
+        d.tensors[4] = { va[4], { (uint32_t) out_bytes, 0, 0, 0, 0 }, 1, {} };
+    }
+    d.n_inputs       = 4;
+    d.n_outputs      = 1;
+
+    const double traffic = (double) wq_bytes;  // weight-only (the body's 32 loads)
+    printf("[STAGE] stage=%u k=%u items=%u nb=%llu parts=%u mask=0x%x runs=%u warmup=%u"
+           " | w_q %.2f MB/run (weight traffic), w_d %.2f MB, x_q %llu B\n",
+           stage, k, items, (unsigned long long) nb, parts, mask, runs, warm,
+           (double) wq_bytes / 1e6, (double) wd_bytes / 1e6, (unsigned long long) xq_bytes);
+
+    for (uint32_t i = 0; i < warm; i++) {
+        if (l->launch(d) != 0) {
+            printf("[STAGE FAIL] warmup launch %u\n", i);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    if (gemv_env_u32("GAUDI_STAGE_DEBUG", 0) != 0) {
+        uint8_t head[16] = { 0 };
+        uint8_t outh[16] = { 0 };
+        const bool rh = sram_read(fd, s, va[2], head, sizeof(head));
+        const bool ro = sram_read(fd, s, va[4], outh, sizeof(outh));
+        uint32_t nz = 0;
+        for (uint8_t b : outh) { nz += b != 0; }
+        printf("[STAGE] debug w_q head %02x %02x %02x %02x (read %d) | out head %02x %02x"
+               " (%u/16 nonzero, read %d)\n", head[0], head[1], head[2], head[3], rh ? 1 : 0,
+               outh[0], outh[1], nz, ro ? 1 : 0);
+    }
+
+    timing::get().reset();
+    std::vector<double> us(runs);
+    for (uint32_t i = 0; i < runs; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int  rc = l->launch(d);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[STAGE FAIL] timed launch %u\n", i);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        us[i] = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(us.begin(), us.end());
+    const double med  = us[us.size() / 2];
+    const double gbps = traffic / (med * 1e-6) / 1e9;
+    const double per_t = gbps / (double) (parts == 0 ? 1 : parts);
+    printf("[STAGE] median %.1f us/run (min %.1f max %.1f) | %.1f GB/s total,"
+           " %.1f GB/s/TPC (%u parts) | traffic %.2f MB\n",
+           med, us.front(), us.back(), gbps, per_t, parts, traffic / 1e6);
+    delete l;
+    hlthunk_close(fd);
+    printf("[STAGE PASS]\n");
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // h86 / T20 — read the hardware's own performance interface (BMON / SPMU).
 //
@@ -26291,6 +26524,8 @@ int main(int argc, char ** argv) {
         rc = rung_dequant_perf();
     } else if (rung == "stream_probe") {
         rc = rung_stream_probe();
+    } else if (rung == "stage_probe") {
+        rc = rung_stage_probe();
     } else if (rung == "bmon_probe") {
         rc = rung_bmon_probe();
     } else if (rung == "spmu_probe") {
