@@ -338,7 +338,6 @@ set(ENV_UNFORWARDED_OK
     "GGML_GAUDI_PROF_PRINT | compile-time perf-logger macro (gaudi-prof.h:281); not an env read"
     "GGML_GAUDI_PROF_SET | compile-time perf-logger macro (gaudi-prof.h:279); not an env read"
     "GGML_GAUDI_PROF_SPAN | compile-time perf-logger macro (gaudi-prof.h:277); not an env read"
-    "GGML_GAUDI_Q4_ROT | h1013 load-order A/B (gaudi-ops.cpp q4_rot_on): the shipped blk128 decode body vs its chunk-rotation variant. A probe-set card experiment exported IN-CONTAINER by the h1013 driver (like KERNEL_PATH), not a compose seam this round -- compose forwarding is owned by the h1019 lane; if it is forwarded there instead, drop this row (the checker rejects a classified knob that compose forwards)"
     "GGML_GAUDI_REQUIRE_DEVICE | mock/CI no-fallback guard (gaudi-launch-mock.cpp:1515); exported in-container by the probe scripts"
     "GGML_GAUDI_SM_DCORE | DEAD: comment-only (gaudi-hlthunk-session.h:80); the real knob is GAUDI_SM_DCORE (gaudi-hlthunk-session.cpp:320)"
     "GGML_GAUDI_STRICT_VERSION | presence-only getenv read (gaudi-hlthunk-session.cpp:106); forwarding ${VAR:-} would make it always-on, so it is not a compose seam"
