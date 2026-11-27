@@ -50,9 +50,12 @@
 static float64 log1p_f32(float64 t)
 {
     const float64 c = v_f32_add_b(0.2f, v_f32_mul_b(t, -1.0f / 6.0f));
-    const float64 c2 = v_f32_add_b(0.25f, v_f32_mul_b(t, c));
+    // alternating series: -1/2 + t/3 - t^2/4 + t^3/5 - t^4/6. The two negative
+    // coefficients are load-bearing: +0.25/+0.5 give a ~10% error at t=0.1
+    // (caught by the 0-ulp rung, not by the sim).
+    const float64 c2 = v_f32_add_b(-0.25f, v_f32_mul_b(t, c));
     const float64 c3 = v_f32_add_b(1.0f / 3.0f, v_f32_mul_b(t, c2));
-    const float64 c4 = v_f32_add_b(0.5f, v_f32_mul_b(t, c3));
+    const float64 c4 = v_f32_add_b(-0.5f, v_f32_mul_b(t, c3));
     const float64 p = v_f32_add_b(t, v_f32_mul_b(v_f32_mul_b(t, t), c4));
     const float64 lg = v_log_f32(v_f32_add_b(1.0f, t));
     return v_f32_sel_leq_f32_b(t, 0.1f, p, lg);
