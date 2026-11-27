@@ -169,6 +169,11 @@ set(ELF_MANIFEST_ROWS
     # opt-in by GGML_GAUDI_GEMV_BIAS_BLK128). Glue-registered so the sim can
     # instantiate it; no sim test yet (it is a card-gated fusion body).
     "gemv_q4_0_blk128bias|1|1|generic||71|ggml_gemv_q4_0_blk128bias_gaudi2|instantiate_gemv_q4_0_blk128bias||1"
+    # h1013: the shipped blk128 decode body with its four 2 KiB weight loads
+    # issued in the per-partition rotated order (rb + k) % 4 (own ELF, opt-in by
+    # GGML_GAUDI_Q4_ROT). Glue-registered so the sim can instantiate it; no sim
+    # test yet (it is a card-gated load-order body, exact by construction).
+    "gemv_q4_0_blk128shuf_rot|1|1|generic||72|ggml_gemv_q4_0_blk128shuf_rot_gaudi2|instantiate_gemv_q4_0_blk128shuf_rot||1"
     "gemv_q4_0_blk128c4|0|0|-||-1||||1"
     "gemv_q4_0_blk128shuf|0|0|-||-1||||1"
     "gemv_q4_0_epix2|0|0|-||-1||||1"
@@ -319,6 +324,7 @@ set(ELF_MANIFEST_ROWS
 # so a `GAUDI_` name can never be a live read here; it is recorded as a comment,
 # not a classification, because a classification nothing reads is stale.
 set(ENV_UNFORWARDED_OK
+    "GGML_GAUDI_BATCH_WAIT_TRACE | launcher per-word batch-wait trace (gaudi-launch-hlthunk.cpp:3403); the bringup test SETS it for h667, so a probe touches it -- card/probe-only per probe_registry_card_only.def:158 (h702), not a host-forwarded seam"
     "GGML_GAUDI_BUFFER_ALIGNMENT | compile-time 256-byte define (ggml-gaudi.cpp:106); not an env read"
     "GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:219); not an env read"
     "GGML_GAUDI_GDN_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:217); not an env read"
@@ -332,6 +338,7 @@ set(ENV_UNFORWARDED_OK
     "GGML_GAUDI_PROF_PRINT | compile-time perf-logger macro (gaudi-prof.h:281); not an env read"
     "GGML_GAUDI_PROF_SET | compile-time perf-logger macro (gaudi-prof.h:279); not an env read"
     "GGML_GAUDI_PROF_SPAN | compile-time perf-logger macro (gaudi-prof.h:277); not an env read"
+    "GGML_GAUDI_Q4_ROT | h1013 load-order A/B (gaudi-ops.cpp q4_rot_on): the shipped blk128 decode body vs its chunk-rotation variant. A probe-set card experiment exported IN-CONTAINER by the h1013 driver (like KERNEL_PATH), not a compose seam this round -- compose forwarding is owned by the h1019 lane; if it is forwarded there instead, drop this row (the checker rejects a classified knob that compose forwards)"
     "GGML_GAUDI_REQUIRE_DEVICE | mock/CI no-fallback guard (gaudi-launch-mock.cpp:1515); exported in-container by the probe scripts"
     "GGML_GAUDI_SM_DCORE | DEAD: comment-only (gaudi-hlthunk-session.h:80); the real knob is GAUDI_SM_DCORE (gaudi-hlthunk-session.cpp:320)"
     "GGML_GAUDI_STRICT_VERSION | presence-only getenv read (gaudi-hlthunk-session.cpp:106); forwarding ${VAR:-} would make it always-on, so it is not a compose seam"

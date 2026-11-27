@@ -2039,7 +2039,10 @@ class mock_launcher : public launcher {
         // h354: the shipped 512-row-item blk128 decode body.
         // h388: the prefill probe shares that body's weight plane/MAC/fold/
         // scale; only the activation fetch differs (see the handler).
+        // h1013: the rot body differs only in the ISSUE ORDER of the four 2 KiB
+        // weight loads, so it computes identically to the shipped body here.
         if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf_rot") == 0 ||
             strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0) {
             return compute_gemv_q4_0_blk128(
                 d, strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0);

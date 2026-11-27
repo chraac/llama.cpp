@@ -42,6 +42,14 @@ set(SPILL_BUDGETS
     # bias-only is strictly smaller, and 0 VLM is the hard gate -- a wide-vector
     # spill is sim-invisible and computes garbage on the card.
     "gemv_q4_0_blk128bias       41    0    0"
+    # h1013: the SHIPPED blk128 decode body (39 VRF / 0 VLM / 51 cw) with its
+    # four 2 KiB weight loads issued in the per-partition rotated order. Each
+    # switch arm is the shipped body's own four-live-operand load+MAC block, so
+    # the peak is unchanged; the only added state is the scalar phase (rb & 3).
+    # Budget is 41 (the shipped body plus headroom for the phase); 0 VLM is the
+    # hard gate -- a wide-vector spill is sim-invisible and computes garbage on
+    # the card. If the switch forces a register over 41, close and report it.
+    "gemv_q4_0_blk128shuf_rot   41    0    0"
     # h323: the PREFILL probe on the blk128 plane. 41 VRF (the 4-byte
     # activation view's lane-id/dir vectors plus four weight cursors); the
     # 1024 B is the FOUR float accumulators parked around the counted loop

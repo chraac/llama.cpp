@@ -227,7 +227,13 @@ enum ggml_gaudi2_kernel : uint32_t {
     // shipped blk128 plane and the natural-plane gemv_q4_0_bias body stay the
     // A/B controls by name.
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS = 71,
-    GGML_GAUDI2_KERNEL_COUNT    = 72,
+    // h1013: the shipped blk128 decode body with its four 2 KiB weight chunk
+    // loads issued in the per-partition rotated order (rb + k) % 4 so adjacent
+    // partitions start on different chunks. Same operands, same arithmetic,
+    // same fold as gemv_q4_0_blk128shuf (only the load issue order moves). Own
+    // ELF so the shipped body stays the default and the A/B control by name.
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_ROT = 72,
+    GGML_GAUDI2_KERNEL_COUNT    = 73,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

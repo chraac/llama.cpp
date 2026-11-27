@@ -712,7 +712,22 @@ bool gemv_bias_blk128_on() {
     return on;
 }
 
-// h933: is `a` the held GEMV's output, directly or through a view?
+// h1013: the Q4_0 decode load-order A/B. When on, the shipped +8.41 % blk128
+// decode body is replaced by gemv_q4_0_blk128shuf_rot — the SAME body (same
+// plane, same accumulators, same fold, exact by construction) with its four
+// 2 KiB weight loads issued in the per-partition rotated order (rb + k) % 4 so
+// adjacent partitions start on different chunks (h1011: the 2 KiB stride is the
+// fan-out cap, 449/466 GB/s against 1079.5 contiguous). Empty/unset = OFF (the
+// L8 convention: the off arm is an EMPTY assignment, so the shipped body stays
+// the default and the A/B control). Only the kernel NAME moves; the index space
+// (w_pad/512) and every descriptor field are the shipped body's.
+bool q4_rot_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_Q4_ROT");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return on;
+}
 //
 // llama.cpp builds `alpha = reshape(MUL_MAT(ssm_alpha, x), 48, 1, 1)` and then
 // `ADD(alpha, ssm_dt.bias)`, so the ADD's src0 is a RESHAPE of the held GEMV's
@@ -4368,7 +4383,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
                                                              : "ggml_gemv_mxfp4_lanes"))
                                          : (q4 ? (q4_blk128
-                                                          ? "ggml_gemv_q4_0_blk128shuf"
+                                                          ? (q4_rot_on() ? "ggml_gemv_q4_0_blk128shuf_rot"
+                                                                         : "ggml_gemv_q4_0_blk128shuf")
                                                           : (q4kern_force
                                                                  ? q4kern
                                                                  : (q4t_blk128probe
