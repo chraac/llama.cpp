@@ -8608,8 +8608,8 @@ int rung_stage_probe() {
     const uint32_t items = (uint32_t) stage_env_u64("GAUDI_STAGE_ITEMS", 128);
     const uint32_t runs  = (uint32_t) stage_env_u64("GAUDI_STAGE_RUNS", 10);
     const uint32_t warm  = (uint32_t) stage_env_u64("GAUDI_STAGE_WARMUP", 3);
-    if (stage > 4) {
-        printf("[STAGE FAIL] GAUDI_STAGE must be 0|1|2|3|4 (got %u)\n", stage);
+    if (stage > 7) {
+        printf("[STAGE FAIL] GAUDI_STAGE must be 0|1|2|3|4|5|6|7 (got %u)\n", stage);
         return 1;
     }
     if (k == 0 || k % 32 != 0 || items == 0 || runs == 0) {
@@ -8624,9 +8624,10 @@ int rung_stage_probe() {
     // x_d is one f32 per 32-k block; stage 4 reads it through a 64-lane
     // v_f32_ld_g at {b,c}, so allocate 64 lanes of slack past the last block.
     const uint64_t xd_bytes = (nb + 64) * 4;          // activation scales (+slack)
-    // stage 4 stores the body's f32 output {w_pad, 1}; stages 2/3 a float64
-    // digest per item (items*64 f32 = items*256 B); stages 0/1 a byte digest.
-    const uint64_t out_bytes = stage >= 4 ? w_pad * 4 : (uint64_t) items * 256;
+    // stage 4 stores the body's f32 output {w_pad, 1} (w_pad*4 B); stages
+    // 2/3/5/6/7 store one float64 digest per item (items*64 f32 = items*256 B);
+    // stages 0/1 a byte digest. Only stage 4 takes the body's {w_pad, 1} size.
+    const uint64_t out_bytes = stage == 4 ? w_pad * 4 : (uint64_t) items * 256;
     if (wq_bytes > 0xFFFFFFFFull) {
         printf("[STAGE FAIL] w_q plane %llu B > 4 GiB dim0 (lower GAUDI_STAGE_ITEMS)\n",
                (unsigned long long) wq_bytes);
@@ -8725,21 +8726,26 @@ int rung_stage_probe() {
                      : stage == 1 ? "stage1_blk128"
                      : stage == 2 ? "stage2_blk128"
                      : stage == 3 ? "stage3_blk128"
-                                  : "stage4_blk128";
+                     : stage == 4 ? "stage4_blk128"
+                     : stage == 5 ? "stage5_blk128"
+                     : stage == 6 ? "stage6_blk128"
+                                  : "stage7_blk128";
     d.index_space[0] = items;   // one work item per 512-row block
     d.index_space[1] = 1;       // n_tok = 1
     d.tensors[0]     = { va[0], { (uint32_t) xq_bytes, 1, 0, 0, 0 }, 1, {} };
     d.tensors[1]     = { va[1], { (uint32_t) nb, 1, 0, 0, 0 }, 4, {} };
     d.tensors[2]     = { va[2], { (uint32_t) wq_bytes, 0, 0, 0, 0 }, 1, {} };
     d.tensors[3]     = { va[3], { (uint32_t) w_pad, (uint32_t) nb, 0, 0, 0 }, 2, {} };
-    if (stage >= 4) {
+    if (stage == 4) {
         // stage 4 stores the body's real output: {w_pad, 1} f32, the body's
         // {row0 + 0/64/.../448, c} float64 stores
         d.tensors[4] = { va[4], { (uint32_t) w_pad, 1, 0, 0, 0 }, 4, {} };
     } else if (stage >= 2) {
-        // stages 2/3 store one float64 per item (the folded int accumulator)
+        // stages 2/3 (folded int accumulator) and 5/6/7 (the epilogue bisect,
+        // store deferred to a digest) store one float64 per item
         d.tensors[4] = { va[4], { items * 64u, 0, 0, 0, 0 }, 4, {} };
     } else {
+        // stages 0/1 store a byte digest
         d.tensors[4] = { va[4], { (uint32_t) out_bytes, 0, 0, 0, 0 }, 1, {} };
     }
     d.n_inputs       = 4;
@@ -8748,12 +8754,14 @@ int rung_stage_probe() {
     const double traffic = (double) wq_bytes;  // weight-only (the body's 32 loads)
     // stages 3+ also read the packed activation plane: every work item walks the
     // whole (per-token) nb*1024-B plane, so its read volume is items*nb*1024
-    // = w_q/8 = +12.5 % of reads. stage 4 adds the w_d f16 scale plane (also
-    // items*nb*1024, +12.5 %) and the x_d activation scale (one scalar per
-    // (item, block)). Reported separately; the fit stays weight-only.
+    // = w_q/8 = +12.5 % of reads. stages 4-7 add the w_d f16 scale plane (also
+    // items*nb*1024, +12.5 %); stages 4 and 7 (the faithful body) also read the
+    // x_d activation scale (one scalar per (item, block)) -- 5/6 do not.
+    // Reported separately; the fit stays weight-only.
     const uint64_t act_bytes = stage >= 3 ? (uint64_t) items * nb * 1024 : 0;   // x_q
     const uint64_t wdr_bytes = stage >= 4 ? (uint64_t) items * nb * 1024 : 0;   // w_d
-    const uint64_t xdr_bytes = stage >= 4 ? (uint64_t) items * nb * 4    : 0;   // x_d
+    const uint64_t xdr_bytes = (stage == 4 || stage == 7)
+                                   ? (uint64_t) items * nb * 4 : 0;             // x_d
     const double   reads     = (double) (wq_bytes + act_bytes + wdr_bytes + xdr_bytes);
     printf("[STAGE] stage=%u k=%u items=%u nb=%llu parts=%u mask=0x%x runs=%u warmup=%u"
            " | w_q %.2f MB (weights), x_q %.2f MB (+%.1f%%), w_d-read %.2f MB (+%.1f%%),"

@@ -303,6 +303,13 @@ set(ELF_MANIFEST_ROWS
     "stage2_blk128|1|0|-||-1||||1"
     "stage3_blk128|1|0|-||-1||||1"
     "stage4_blk128|1|0|-||-1||||1"
+    # h1033: the epilogue bisect of stage 4. stage 5 = stage 3 plus the w_d f16
+    # scale loads (the second plane's access pattern, digested); stage 6 = 5 plus
+    # the v1+v2 fold and convert; stage 7 = 6 plus the scale multiply (the
+    # faithful body minus the store, so stage4 - stage7 prices the store).
+    "stage5_blk128|1|0|-||-1||||1"
+    "stage6_blk128|1|0|-||-1||||1"
+    "stage7_blk128|1|0|-||-1||||1"
     "stream_load|1|0|-||-1||||1"
     "stream_stride|0|0|-||-1||||1"
     "stream_triad|1|0|-||-1||||1"
