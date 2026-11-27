@@ -106,6 +106,65 @@ struct timing {
     size_t quant_launches = 0;
     size_t quant_hits     = 0;
 
+    // h1044: why each D6 miss happened. The census above says a token launches
+    // 65.3 quantizers, 48.3 of them served from the cache and 17.1 not; h1034
+    // a 2-entry cache recovered none of the 17.1, so the re-miss is not
+    // capacity and its cause has to be named. Every miss is classified at the
+    // quantize call site (gaudi-ops.cpp) into exactly one of:
+    //   (a) different key: the cache held a live plane for THIS tensor but the
+    //       key (k / n_tok / affine) differs;
+    //   (b) tensor identity: no live plane for this tensor -- the per-graph
+    //       reset fired (cache empty) or the entry is a different tensor
+    //       object (a re-allocated node);
+    //   (c) cache off: quant_cache_on() is false (GGML_GAUDI_D6=0), so the
+    //       gate, not the key, is why nothing was reused (the only "bypassed"
+    //       case -- every counted quantizer is this one call site);
+    //   (d) other: a miss the three above do not explain (should stay 0).
+    // Each class keeps its count and one example: the requested (k, n_tok,
+    // affine), plus, when a live record existed at miss time, that record's
+    // key (the different key / different tensor it collided with).
+    struct quant_miss_class {
+        size_t   n            = 0;
+        size_t   empty_n      = 0;      // of `n`, how many saw an empty cache (cold/reset)
+        bool     have_example = false;
+        bool     empty        = true;   // no live record at miss time (cold / reset)
+        uint32_t k            = 0;      // requested key
+        uint32_t n_tok        = 0;
+        bool     affine       = false;
+        uint32_t held_k       = 0;      // the different held record, if any
+        uint32_t held_n_tok   = 0;
+        bool     held_affine  = false;
+    };
+    quant_miss_class qmiss_diff_key;   // (a) same tensor, different key
+    quant_miss_class qmiss_identity;   // (b) empty/reset or a different tensor
+    quant_miss_class qmiss_cache_off;  // (c) GGML_GAUDI_D6=0 (gate, not key)
+    quant_miss_class qmiss_other;      // (d) unexplained (should be 0)
+
+    // cls: 0 (a), 1 (b), 2 (c), 3 (d). `empty`/`held_*` describe the cache
+    // state the miss saw. Incremented unconditionally (like quant_hits) so the
+    // counts stay coherent whether or not the timing print is on.
+    void note_quant_miss(int cls, uint32_t k, uint32_t n_tok, bool affine, bool empty, uint32_t held_k,
+                         uint32_t held_n_tok, bool held_affine) {
+        quant_miss_class & c = cls == 0   ? qmiss_diff_key
+                               : cls == 1 ? qmiss_identity
+                               : cls == 2 ? qmiss_cache_off
+                                          : qmiss_other;
+        c.n++;
+        if (empty) {
+            c.empty_n++;
+        }
+        if (!c.have_example) {
+            c.have_example = true;
+            c.empty        = empty;
+            c.k            = k;
+            c.n_tok        = n_tok;
+            c.affine       = affine;
+            c.held_k       = held_k;
+            c.held_n_tok   = held_n_tok;
+            c.held_affine  = held_affine;
+        }
+    }
+
     // a bring-up rung sizes its tensors through the same session (hundreds of
     // MB of setup copies), so drop the setup counts before timing launches
     void reset() { *this = timing{}; }
@@ -147,6 +206,24 @@ struct timing {
                 each, b.n);
     }
 
+    // h1044: one line per miss class -- count plus its one (k, n_tok, affine)
+    // example, and, when a live record existed, the key it collided with.
+    static void quant_miss_line(const char * name, const quant_miss_class & c) {
+        if (c.n == 0 || !c.have_example) {
+            fprintf(stderr, "[gaudi-timing] ---   %s: %zu\n", name, c.n);
+        } else if (c.empty) {
+            fprintf(stderr,
+                    "[gaudi-timing] ---   %s: %zu  e.g. k %u n_tok %u affine %d (cache was empty)\n",
+                    name, c.n, c.k, c.n_tok, (int) c.affine);
+        } else {
+            fprintf(stderr,
+                    "[gaudi-timing] ---   %s: %zu  e.g. k %u n_tok %u affine %d "
+                    "(held k %u n_tok %u affine %d)\n",
+                    name, c.n, c.k, c.n_tok, (int) c.affine, c.held_k, c.held_n_tok,
+                    (int) c.held_affine);
+        }
+    }
+
     void dump(const char * tag) const {
         if (!enabled() || launches == 0) {
             return;
@@ -179,6 +256,19 @@ struct timing {
         // D6 census: quantizer launches, and the GEMVs that skipped one
         fprintf(stderr, "[gaudi-timing] --- quantize: %zu launches, %zu hits ---\n", quant_launches,
                 quant_hits);
+        // h1044: the misses behind the launch count, classified -- why each
+        // quantize did not reuse a cached plane. Sum of the four == launches
+        // in a clean run (every counted quantizer is one miss here).
+        fprintf(stderr,
+                "[gaudi-timing] --- quantize misses: %zu total (a %zu diff-key, b %zu identity "
+                "(%zu cold/reset, %zu other-tensor), c %zu cache-off, d %zu other) ---\n",
+                qmiss_diff_key.n + qmiss_identity.n + qmiss_cache_off.n + qmiss_other.n,
+                qmiss_diff_key.n, qmiss_identity.n, qmiss_identity.empty_n,
+                qmiss_identity.n - qmiss_identity.empty_n, qmiss_cache_off.n, qmiss_other.n);
+        quant_miss_line("(a) different key", qmiss_diff_key);
+        quant_miss_line("(b) tensor identity", qmiss_identity);
+        quant_miss_line("(c) cache off", qmiss_cache_off);
+        quant_miss_line("(d) other", qmiss_other);
         fflush(stderr);
     }
 };

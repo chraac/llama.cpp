@@ -3994,6 +3994,29 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         x_s = quant_cache_state.x_s;
                         ggml::gaudi::timing::get().quant_hits++;
                     } else {
+                        // h1044 (instrument only -- reads the same state that
+                        // quant_cache_matches() read above; no behaviour
+                        // change): name why this quantize missed.
+                        //   (a) cls 0: the cache holds a live plane for THIS
+                        //       tensor but the key differs (k / n_tok / affine);
+                        //   (b) cls 1: no live plane for this tensor -- the
+                        //       per-graph reset fired (cache empty) or the
+                        //       entry is a different tensor object (re-alloc);
+                        //   (c) cls 2: quant_cache_on() is false -- every
+                        //       counted quantizer is this one call site, so the
+                        //       only "bypassed" case is the GGML_GAUDI_D6 gate;
+                        //   (d) cls 3: none of the above (x matches but no
+                        //       plane -- should stay 0).
+                        {
+                            const bool have_record = quant_cache_state.x_q != 0;
+                            const int  cls = !quant_cache_on()                              ? 2
+                                             : (quant_cache_state.x == x && have_record)    ? 0
+                                             : (quant_cache_state.x != x)                   ? 1
+                                                                                            : 3;
+                            ggml::gaudi::timing::get().note_quant_miss(
+                                cls, k, n_tok, affine, !have_record, quant_cache_state.k,
+                                quant_cache_state.n_tok, quant_cache_state.affine);
+                        }
                         // h31 item 0 probe: h30's own-allocation form behind a
                         // knob (it hangs under -nkvo 1; the shipped path below
                         // uses scratch()'s low half instead).
