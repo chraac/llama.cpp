@@ -1081,19 +1081,40 @@ bool d4_on() {
 // h33: the Q4_0 half of D4 (the 27B's ffn gate+up pair). Same pairing, same
 // hold, kernel gemv_q4_0_lanes_gu (the K26 zero-point body).
 //
-// Shipped ON (h39). The h33 blocker was the arena's hash collision, not this
-// pair: the batch carrier ran one layer's command buffer for another, which is
-// why the same binary produced two different 16-token texts and no carrier
-// knob changed it. With the arena fixed in h38 (every lane through a full
-// avalanche finalizer + a byte comparison on every hit) the pair is exact in
-// both carriers: d4chk 0/129, the 1B Q8_0 pair 49/49, an in-run byte-identical
-// text gate, and 27B determinism 8/8 with it enabled. Measured worth on the
-// 27B Q4_0: pp32 65.18 -> 66.65 (+2.5 %), tg16 9.09 -> 9.28 (+1.2 %).
-// "GGML_GAUDI_D4_Q4=0" is the same-binary A/B.
+// **DEFAULT OFF since h1088 (2026-11-29). GGML_GAUDI_D4_Q4=1 opts in; unset,
+// empty and "0" are all OFF** (the convention CHANGED: an empty value used to
+// mean ON -- any old A/B that set `GGML_GAUDI_D4_Q4=` now needs `=1`).
+//
+// Why: the pair's worth inverted when blk128 became the default decode body
+// (h307). The fused kernel is stuck on the NATURAL plane and its body is
+// 96 cw/8192 weights with 32 scalar `ld_g` + int5 addressing per 32-k block;
+// the unfused halves each get the 51-cw blk128 body and the launcher already
+// keeps ~2 launches in flight, so the two streams overlap. h1088 measured, one
+// container, same binary, A/A/B/B on rev 2a7e4aa23:
+//
+//   27B tg64   12.82 / 12.80  ->  13.52 / 13.51 t/s   (+5.48 %; A/A 0.16 %)
+//   1B  tg16  112.16          -> 117.23 t/s           (+4.52 %)
+//   27B pp32   68.68          ->  68.39              (-0.42 %, inside noise)
+//   1B  pp32  917.65          -> 919.33              (inside noise)
+//   27B greedy 64 tokens: byte-identical text (sha 5329eb62...), battery
+//   1057/1057, 2/2 backends.
+//
+// The old (h39) evidence is superseded, not contradicted: h39 measured on a
+// tree where the unfused halves had no blk128 plane, and it read +2.5 % pp32 /
+// +1.2 % tg16. The cost of the flip is memory: with the Q4 pair off the
+// `q4_blk128_eligible` D4-half guard falls away, so the two ffn planes are
+// built -- +100.2 MB per layer-pair, ~+6.4 GB on the 27B (on top of the
+// +13.9 GB accepted at h275), ~+1.2 s of host repack at model load, 0 device
+// launches.
+//
+// Exactness is by construction: the Q4 pair's own reference IS the single
+// path, and the path is now taken (d4chk 0/129 stays meaningful for the Q8
+// pair, which this knob does not touch).
+// "GGML_GAUDI_D4_Q4=1" is the same-binary A/B back to the fused pair.
 bool d4_q4_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_D4_Q4");
-        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;
 }
