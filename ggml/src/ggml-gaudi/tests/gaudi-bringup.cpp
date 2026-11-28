@@ -8608,6 +8608,23 @@ int rung_stage_probe() {
     const uint32_t items = (uint32_t) stage_env_u64("GAUDI_STAGE_ITEMS", 128);
     const uint32_t runs  = (uint32_t) stage_env_u64("GAUDI_STAGE_RUNS", 10);
     const uint32_t warm  = (uint32_t) stage_env_u64("GAUDI_STAGE_WARMUP", 3);
+    // h1064: BODY=shuf|half launches a real body ELF by name instead of a staged
+    // probe ELF. `items` (GAUDI_STAGE_ITEMS) stays the number of 512-row GROUPS,
+    // so both bodies cover the SAME w_q plane regardless of body: the shipped
+    // body runs `items` work items (512 rows each), the half body runs 2*items
+    // (256 rows each). Everything else (planes, descriptor, store) is the
+    // stage-4 / production dispatch form.
+    const char * body_env = getenv("GAUDI_STAGE_BODY");
+    const bool   body_stage = body_env == nullptr || body_env[0] == '\0'
+                              || strcmp(body_env, "stage") == 0 || strcmp(body_env, "0") == 0;
+    const bool   body_half  = body_env != nullptr && strcmp(body_env, "half") == 0;
+    const bool   body_shuf  = body_env != nullptr && strcmp(body_env, "shuf") == 0;
+    const bool   body_real  = body_half || body_shuf;
+    if (!body_stage && !body_half && !body_shuf) {
+        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be empty|stage|shuf|half (got '%s')\n", body_env);
+        return 1;
+    }
+    const uint64_t work_items = body_half ? (uint64_t) items * 2 : (uint64_t) items;
     // stages 0-7, 9 and 10 are valid; 8 is reserved for h1054's shape-exact twin.
     if (stage > 10 || stage == 8) {
         printf("[STAGE FAIL] GAUDI_STAGE must be 0|1|2|3|4|5|6|7|9|10 (got %u)\n", stage);
@@ -8628,7 +8645,7 @@ int rung_stage_probe() {
     // stage 4 stores the body's f32 output {w_pad, 1} (w_pad*4 B); stages
     // 2/3/5/6/7 store one float64 digest per item (items*64 f32 = items*256 B);
     // stages 0/1 a byte digest. Only stage 4 takes the body's {w_pad, 1} size.
-    const uint64_t out_bytes = stage == 4 ? w_pad * 4 : (uint64_t) items * 256;
+    const uint64_t out_bytes = (stage == 4 || body_real) ? w_pad * 4 : (uint64_t) items * 256;
     if (wq_bytes > 0xFFFFFFFFull) {
         printf("[STAGE FAIL] w_q plane %llu B > 4 GiB dim0 (lower GAUDI_STAGE_ITEMS)\n",
                (unsigned long long) wq_bytes);
@@ -8706,6 +8723,18 @@ int rung_stage_probe() {
         }
         std::vector<uint8_t> wd((size_t) std::min<uint64_t>(wd_bytes, 1u << 20), 0x11);
         std::vector<uint8_t> xd((size_t) std::min<uint64_t>(xd_bytes, 1u << 20), 0x00);
+        // h1064: the real-body arms weight the epilogue with a NONZERO activation
+        // scale. With x_d == 0 the folded output is identically 0, which makes a
+        // body-vs-body bitwise diff vacuous (both dumps all-zero). Timing is
+        // value-neutral (it is a register multiply), so this changes no rate --
+        // it only non-zeros the output so the equally-strong diff is meaningful.
+        if (body_real) {
+            float * xf = reinterpret_cast<float *>(xd.data());
+            const size_t xn = xd.size() / sizeof(float);
+            for (size_t i = 0; i < xn; i++) {
+                xf[i] = 0.5f + 0.0625f * (float) (i & 0xF);   // varied, all positive
+            }
+        }
         std::vector<uint8_t> ob((size_t) std::min<uint64_t>(out_bytes, 1u << 20), 0x00);
         if (!stage_fill(s, va[3], wd_bytes, wd) || !s.copy_h2d_direct(va[0], xq.data(), xq.size()) ||
             !stage_fill(s, va[1], xd_bytes, xd) || !stage_fill(s, va[4], out_bytes, ob)) {
@@ -8723,7 +8752,9 @@ int rung_stage_probe() {
     }
 
     gaudi_launch_desc d = {};
-    d.kernel_name    = stage == 0 ? "stage0_blk128"
+    d.kernel_name    = body_half ? "gemv_q4_0_blk128half"  // h1064: real 256-row body
+                     : body_shuf ? "gemv_q4_0_blk128shuf"  // h1064: the shipped 512-row body
+                     : stage == 0 ? "stage0_blk128"
                      : stage == 1 ? "stage1_blk128"
                      : stage == 2 ? "stage2_blk128"
                      : stage == 3 ? "stage3_blk128"
@@ -8733,15 +8764,15 @@ int rung_stage_probe() {
                      : stage == 7 ? "stage7_blk128"
                      : stage == 9 ? "stage9_blk128"   // 7a: + the f16->f32 convert
                                   : "stage10_blk128"; // 7a with the default swizzle
-    d.index_space[0] = items;   // one work item per 512-row block
+    d.index_space[0] = (uint32_t) work_items; // 512-row blocks (stage/shuf) or 256-row (half)
     d.index_space[1] = 1;       // n_tok = 1
     d.tensors[0]     = { va[0], { (uint32_t) xq_bytes, 1, 0, 0, 0 }, 1, {} };
     d.tensors[1]     = { va[1], { (uint32_t) nb, 1, 0, 0, 0 }, 4, {} };
     d.tensors[2]     = { va[2], { (uint32_t) wq_bytes, 0, 0, 0, 0 }, 1, {} };
     d.tensors[3]     = { va[3], { (uint32_t) w_pad, (uint32_t) nb, 0, 0, 0 }, 2, {} };
-    if (stage == 4) {
-        // stage 4 stores the body's real output: {w_pad, 1} f32, the body's
-        // {row0 + 0/64/.../448, c} float64 stores
+    if (stage == 4 || body_real) {
+        // stage 4 / the real bodies store the body's real output: {w_pad, 1}
+        // f32 (the shipped body's {row0 + 0/64/.../448, c} float stores)
         d.tensors[4] = { va[4], { (uint32_t) w_pad, 1, 0, 0, 0 }, 4, {} };
     } else if (stage >= 2) {
         // stages 2/3 (folded int accumulator) and 5/6/7 (the epilogue bisect,
@@ -8761,15 +8792,20 @@ int rung_stage_probe() {
     // items*nb*1024, +12.5 %); stages 4 and 7 (the faithful body) also read the
     // x_d activation scale (one scalar per (item, block)) -- 5/6 do not.
     // Reported separately; the fit stays weight-only.
-    const uint64_t act_bytes = stage >= 3 ? (uint64_t) items * nb * 1024 : 0;   // x_q
-    const uint64_t wdr_bytes = stage >= 4 ? (uint64_t) items * nb * 1024 : 0;   // w_d
-    const uint64_t xdr_bytes = (stage == 4 || stage == 7)
-                                   ? (uint64_t) items * nb * 4 : 0;             // x_d
+    // work_items is items for stage/shuf, 2*items for the half body (every work
+    // item walks the whole per-token activation plane, so the half body doubles
+    // the x_q / x_d read volume; w_d is read once total either way).
+    const uint64_t act_bytes = (stage >= 3 || body_real) ? work_items * nb * 1024 : 0;   // x_q
+    const uint64_t wdr_bytes = (stage >= 4 || body_real) ? (uint64_t) items * nb * 1024 : 0;   // w_d
+    const uint64_t xdr_bytes = (stage == 4 || stage == 7 || body_real)
+                                   ? work_items * nb * 4 : 0;             // x_d
     const double   reads     = (double) (wq_bytes + act_bytes + wdr_bytes + xdr_bytes);
-    printf("[STAGE] stage=%u k=%u items=%u nb=%llu parts=%u mask=0x%x runs=%u warmup=%u"
+    printf("[STAGE] body=%s kernel=%s stage=%u k=%u items=%u witems=%llu nb=%llu parts=%u mask=0x%x runs=%u warmup=%u"
            " | w_q %.2f MB (weights), x_q %.2f MB (+%.1f%%), w_d-read %.2f MB (+%.1f%%),"
            " x_d-read %.3f MB | reads %.2f MB\n",
-           stage, k, items, (unsigned long long) nb, parts, mask, runs, warm,
+           body_half ? "half" : body_shuf ? "shuf" : "stage", d.kernel_name,
+           stage, k, items, (unsigned long long) work_items, (unsigned long long) nb,
+           parts, mask, runs, warm,
            (double) wq_bytes / 1e6, (double) act_bytes / 1e6,
            wq_bytes != 0 ? 100.0 * (double) act_bytes / (double) wq_bytes : 0.0,
            (double) wdr_bytes / 1e6,
@@ -8820,6 +8856,31 @@ int rung_stage_probe() {
            " %.1f GB/s/TPC (%u parts) | traffic %.2f MB | reads %.1f GB/s (%.2f MB)\n",
            med, us.front(), us.back(), gbps, per_t, parts, traffic / 1e6,
            reads_gbps, reads / 1e6);
+
+    // h1064 item 3: dump the f32 output for an off-line bitwise diff. Guarded by
+    // GAUDI_STAGE_DUMPFILE (a path); the raw out_bytes go to the file so two
+    // bodies run over the same planes can be compared with no in-container tool
+    // (write under the fetched run_logs tree, diff on the dev box).
+    if (const char * dump_path = getenv("GAUDI_STAGE_DUMPFILE");
+        dump_path != nullptr && dump_path[0] != '\0') {
+        std::vector<uint8_t> buf((size_t) out_bytes);
+        bool ok = s.copy_d2h_direct(buf.data(), va[4], buf.size());
+        FILE * df = ok ? fopen(dump_path, "wb") : nullptr;
+        if (df != nullptr) {
+            ok = fwrite(buf.data(), 1, buf.size(), df) == buf.size();
+            fclose(df);
+        } else {
+            ok = false;
+        }
+        if (!ok) {
+            printf("[STAGE FAIL] output dump '%s'\n", dump_path);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        printf("[STAGE] dumped output %zu bytes -> %s\n", buf.size(), dump_path);
+    }
+
     delete l;
     hlthunk_close(fd);
     printf("[STAGE PASS]\n");

@@ -180,6 +180,12 @@ set(ELF_MANIFEST_ROWS
     # test yet (it is a card-gated load-order body, exact by construction).
     "gemv_q4_0_blk128shuf_rot|1|1|generic||72|ggml_gemv_q4_0_blk128shuf_rot_gaudi2|instantiate_gemv_q4_0_blk128shuf_rot||1"
     "gemv_q4_0_blk128c4|0|0|-||-1||||1"
+    # h1064: the 256-row HALF-item body on the unchanged blk128 plane -- a copy
+    # of gemv_q4_0_blk128shuf with a half-block weight base, two of the four
+    # row-block loads/accumulators and two stores (bit-identical output). Own
+    # ELF, loaded by name from the stage_probe rung (GAUDI_STAGE_BODY=half); no
+    # sim glue / blob entry, no sim test by design.
+    "gemv_q4_0_blk128half|1|0|-||-1||||1"
     "gemv_q4_0_blk128shuf|0|0|-||-1||||1"
     "gemv_q4_0_epix2|0|0|-||-1||||1"
     "gemv_q4_0_epix2_base|0|0|-||-1||||1"
