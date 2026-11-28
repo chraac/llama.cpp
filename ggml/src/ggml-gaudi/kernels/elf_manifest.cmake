@@ -315,6 +315,14 @@ set(ELF_MANIFEST_ROWS
     "stage5_blk128|1|0|-||-1||||1"
     "stage6_blk128|1|0|-||-1||||1"
     "stage7_blk128|1|0|-||-1||||1"
+    # h1033 CORRECTION: stage 7a = stage 6 plus the f16->f32 convert alone
+    # (convert_half128_to_float128 of the w_d load, one v_f32_add_b digest),
+    # splitting the -35.9 % stage-6 -> stage-7 delta. 8 is reserved for h1054.
+    "stage9_blk128|1|0|-||-1||||1"
+    # h1033: stage 10 = stage 9 with the DEFAULT (de-interleave) swizzle on the
+    # w_d f16->f32 convert instead of SW_LINEAR -- a rate probe only (the body
+    # needs SW_LINEAR for row/lane order), not a candidate.
+    "stage10_blk128|1|0|-||-1||||1"
     "stream_load|1|0|-||-1||||1"
     "stream_stride|0|0|-||-1||||1"
     "stream_triad|1|0|-||-1||||1"

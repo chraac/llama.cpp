@@ -8608,8 +8608,9 @@ int rung_stage_probe() {
     const uint32_t items = (uint32_t) stage_env_u64("GAUDI_STAGE_ITEMS", 128);
     const uint32_t runs  = (uint32_t) stage_env_u64("GAUDI_STAGE_RUNS", 10);
     const uint32_t warm  = (uint32_t) stage_env_u64("GAUDI_STAGE_WARMUP", 3);
-    if (stage > 7) {
-        printf("[STAGE FAIL] GAUDI_STAGE must be 0|1|2|3|4|5|6|7 (got %u)\n", stage);
+    // stages 0-7, 9 and 10 are valid; 8 is reserved for h1054's shape-exact twin.
+    if (stage > 10 || stage == 8) {
+        printf("[STAGE FAIL] GAUDI_STAGE must be 0|1|2|3|4|5|6|7|9|10 (got %u)\n", stage);
         return 1;
     }
     if (k == 0 || k % 32 != 0 || items == 0 || runs == 0) {
@@ -8729,7 +8730,9 @@ int rung_stage_probe() {
                      : stage == 4 ? "stage4_blk128"
                      : stage == 5 ? "stage5_blk128"
                      : stage == 6 ? "stage6_blk128"
-                                  : "stage7_blk128";
+                     : stage == 7 ? "stage7_blk128"
+                     : stage == 9 ? "stage9_blk128"   // 7a: + the f16->f32 convert
+                                  : "stage10_blk128"; // 7a with the default swizzle
     d.index_space[0] = items;   // one work item per 512-row block
     d.index_space[1] = 1;       // n_tok = 1
     d.tensors[0]     = { va[0], { (uint32_t) xq_bytes, 1, 0, 0, 0 }, 1, {} };
