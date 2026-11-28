@@ -170,6 +170,10 @@ set(ELF_MANIFEST_ROWS
     # GGML_GAUDI_GEMV_SP_KERNEL=ggml_gemv_q4_0_bias_splp_reord). Built by list A,
     # no glue blob / sim test by design.
     "gemv_q4_0_bias_splp_reord|1|0|-||-1||||1"
+    # h1058: the exact gate's SECOND defect class -- the shipped log1p softplus
+    # body with the per-row bias SUBTRACTED instead of added (own ELF, card-only,
+    # opt-in by GGML_GAUDI_GEMV_SP_KERNEL=ggml_gemv_q4_0_bias_splp_negbias).
+    "gemv_q4_0_bias_splp_negbias|1|0|-||-1||||1"
     # h1005: the bias-ONLY epilogue on the shipped blk128 decode body (own ELF,
     # opt-in by GGML_GAUDI_GEMV_BIAS_BLK128). Glue-registered so the sim can
     # instantiate it; no sim test yet (it is a card-gated fusion body).
