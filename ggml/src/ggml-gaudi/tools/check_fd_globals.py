@@ -40,13 +40,22 @@ INT_KEY_RE = re.compile(r"\b(?:int|int32_t)\b")
 ALIAS_RE = re.compile(r"\busing\s+([A-Za-z_]\w*)\s*=\s*([^;]+);")
 TYPEDEF_RE = re.compile(r"\btypedef\s+([^;]+?)\s+([A-Za-z_]\w*)\s*;")
 
-# (file name, declaring variable name) -> one-line reason. The two debts are
-# flagged by name on purpose: they are the same bug class, deferred not denied.
+# (file name, declaring variable name) -> one-line reason. Every remaining
+# file-lifetime fd-keyed container is flagged by name on purpose: they are the
+# same bug class, deferred not denied. The old (gaudi-scal-stream.cpp, "reg")
+# debt was paid in h612 -- the ring/debug registry moved onto the session -- so
+# it is dropped here and the caches introduced since (h766 CG, h772 MME stream,
+# h838 CS-trace) are named instead. All four are keyed by the hlthunk fd, which
+# is process-lifetime (one open), so a stale entry can never be handed to a
+# re-created context while that holds; a source fix (move onto the session) is
+# still owed.
 ALLOWLIST = [
     (("gaudi-hlthunk-session.cpp", "sessions"),
      "deferred debt: never erased; safe only while the device fd is process-lifetime"),
-    (("gaudi-scal-stream.cpp", "reg"),
-     "deferred debt: torn down by an atexit handler, not on context free"),
+    (("gaudi-hlthunk-session.cpp", "r"),
+     "deferred debt (h838): GGML_GAUDI_CS_TRACE live-CS registry; trace records only, filled only while tracing"),
+    (("gaudi-scal-stream.cpp", "m"),
+     "deferred debt (h766 CG + h772 MME stream): the two per-fd scal caches; freed only at process exit, one scal_init per process"),
 ]
 
 PREPROCESSOR_RE = re.compile(r"^[ \t]*#[^\n]*", re.MULTILINE)
