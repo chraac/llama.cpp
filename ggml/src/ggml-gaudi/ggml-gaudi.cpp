@@ -32,6 +32,7 @@
 
 #include "ggml-gaudi.h"
 
+#include "gaudi-host-cpu-timer.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-host-map.h"
@@ -1155,6 +1156,13 @@ struct ggml_backend_gaudi_context {
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
         ggml_backend_gaudi_context * ctx = from_backend(backend);
         const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
+        // h1136: GGML_GAUDI_HOST_CPU_TIMER. RAII: entry closes the previous
+        // inter-graph island interval (h499's gap) and opens the in-graph CPU
+        // bracket; every return path closes it. Inert (one cached branch) when
+        // the knob is unset. The CPU-island attention split is rejected from
+        // this backend (:2086), so it runs on the CPU backend *between* two
+        // calls and lands in the island bracket, not here.
+        ggml::gaudi::hostcpu::graph_guard host_cpu_guard;
 #if defined(GGML_GAUDI_PROFILING)
         // h499: stamp entry here and exit at every return (RAII); the next
         // entry emits the gap, i.e. the CPU split(s) that ran between two
