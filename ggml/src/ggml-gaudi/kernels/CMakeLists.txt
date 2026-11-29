@@ -2511,6 +2511,10 @@ foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue
         ${TPCSIM_LIB} ${TPCTESTS_CORE_LIB} GTest::gtest_main pthread)
+    # h1143: register each sim binary as a ctest case so `ctest -R 'sim-'`
+    # (run in this dir, where enable_testing() above makes it discoverable)
+    # actually RUNS it. The gtest binaries were built but never registered.
+    add_test(NAME sim-${t} COMMAND sim-${t})
 endforeach()
 
 # ELF-extract test against the built ELFs (H3 loader's artifact path): the
