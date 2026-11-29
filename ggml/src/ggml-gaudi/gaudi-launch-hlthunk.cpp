@@ -3233,6 +3233,13 @@ class hlthunk_launcher final : public launcher {
     // worst case an op can append to the arena: one CB per partition, one
     // signal chunk per partition and one wait chunk per queue, plus the
     // dependency index blocks (all bounded by the pass caps)
+    //
+    // h1089b measured this bound as NOT the submission binder: the card's SRAM
+    // is 48 MiB (not the 1 MiB the CI stub reports), so the arena holds ~50
+    // passes and shrinking the reservation to 8 KiB/op changed the flush count
+    // by exactly zero -- 77,393 flushes for 193 tokens in all three arms, tg
+    // identical to 0.15 %. The binder is `end_graph()`'s flush: one CS per
+    // scheduler split (401/GAUDI splits = 401 CS per token). Keep the bound.
     static uint32_t arena_op_bytes(uint32_t parts) {
         return parts * 0x2000u + 8u * 0x2000u + (64u << 10);
     }
