@@ -27,7 +27,8 @@
 #   SIM_GLUE      1 = wrapped into the sim glue .so (places 2, 3-7)
 #   GLUE_LOOP     generic (list B) | unary | block_r | - (not glue)
 #   SIM_TEST      the kernels/tests/<t>_test.cpp that instantiates it, or
-#                 empty (only gdn_block_f32 has none)
+#                 empty (h1130: gemv_q4_0_blk128shuf_rot and rms_norm_scale_f32
+#                 are the glue ELFs with no named sim test)
 #   ENUM_ID       the glue enum id, or -1
 #   GLUE_NAME     the kernel_names[] string, or empty. STORED EXPLICITLY:
 #                 it is NOT templated. 30 strings omit the _gaudi2 suffix, and
@@ -111,7 +112,7 @@ set(ELF_MANIFEST_ROWS
     "gdn_abl_reduce|1|0|-||-1||||1"
     "gdn_abl_skeleton|1|0|-||-1||||1"
     "gdn_abl_state|1|0|-||-1||||1"
-    "gdn_block_f32|1|1|generic||43|ggml_gdn_block_f32_gaudi2|instantiate_gdn_block_f32||1"
+    "gdn_block_f32|1|1|generic|gdn_block_f32|43|ggml_gdn_block_f32_gaudi2|instantiate_gdn_block_f32||1"
     "gdn_red_x2q|1|0|-||-1||||1"
     "gdn_red_x2q_rb1|1|0|-||-1||||1"
     "gdn_red_x2q_rb2|1|0|-||-1||||1"
@@ -177,7 +178,7 @@ set(ELF_MANIFEST_ROWS
     # h1005: the bias-ONLY epilogue on the shipped blk128 decode body (own ELF,
     # opt-in by GGML_GAUDI_GEMV_BIAS_BLK128). Glue-registered so the sim can
     # instantiate it; no sim test yet (it is a card-gated fusion body).
-    "gemv_q4_0_blk128bias|1|1|generic||71|ggml_gemv_q4_0_blk128bias_gaudi2|instantiate_gemv_q4_0_blk128bias||1"
+    "gemv_q4_0_blk128bias|1|1|generic|gemv_q4_0_blk128bias|71|ggml_gemv_q4_0_blk128bias_gaudi2|instantiate_gemv_q4_0_blk128bias||1"
     # h1013: the shipped blk128 decode body with its four 2 KiB weight loads
     # issued in the per-partition rotated order (rb + k) % 4 (own ELF, opt-in by
     # GGML_GAUDI_Q4_ROT). Glue-registered so the sim can instantiate it; no sim
