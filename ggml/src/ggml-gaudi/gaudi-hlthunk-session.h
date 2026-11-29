@@ -70,6 +70,16 @@ struct kernel_loader_deleter {
     void operator()(kernel_loader * p) const;
 };
 
+// h1165: the per-fd MME stream + completion-group caches (h766/h772). Their
+// member types own scal handles and live in gaudi-scal-stream.cpp; this
+// out-of-line deleter keeps them opaque here (the same pattern as
+// kernel_loader_deleter). The caches used to be file-lifetime fd-keyed maps;
+// they are now owned by the per-fd session, so their lifetime is the fd's.
+struct scal_mme_caches;
+struct scal_mme_caches_deleter {
+    void operator()(scal_mme_caches * p) const;
+};
+
 class hlthunk_session {
   public:
     hlthunk_session() = default;
@@ -95,6 +105,19 @@ class hlthunk_session {
     // seam is off or scal has not been initialised). Owned here, one per fd.
     scal_copy *       scal_copy_transport();
     sched_arc_debug & debug() { return debug_; }
+
+    // h1165: the per-fd MME stream + completion-group caches (h766/h772),
+    // created lazily on first use, owned by this object (defined in
+    // gaudi-scal-stream.cpp). Previously file-lifetime maps keyed by this fd.
+    scal_mme_caches & scal_caches();
+
+    // h1165: the live-CS trace registry (GGML_GAUDI_CS_TRACE, h838/R1). It was
+    // a file-lifetime map<int, ...> keyed by fd; it is now this per-fd object's
+    // member. Every helper returns early unless the env var is set, so the
+    // submit/wait path is byte-identical when tracing is off.
+    void cs_live_note(uint64_t seq, uint64_t cb, uint32_t ncb, const uint32_t * qids, uint32_t n);
+    void cs_live_waited(uint64_t seq);
+    void cs_live_report(const char * tag);
 
     // h624/D11: the per-fd kernel-ELF + LUT-arena cache (gaudi-kernel-loader).
     // It used to be a file-scope map<int, unique_ptr<kernel_loader>> keyed by
@@ -286,6 +309,20 @@ class hlthunk_session {
     static constexpr uint32_t max_cs_chunks = 4096;
 
   private:
+    // h1165: the live-CS trace record (GGML_GAUDI_CS_TRACE, h838/R1). Declared
+    // here so the vector member below has a complete type; it moved out of the
+    // .cpp's file-lifetime fd-keyed map to this per-fd owner.
+    struct cs_live_rec {
+        uint64_t seq     = 0;
+        // h904: the first chunk's CB device VA, so a line carries both the
+        // submit (seq) and the work (cb) that was supposed to retire it.
+        uint64_t cb      = 0;
+        uint32_t ncb     = 0;                            // chunks in this CS
+        uint32_t qids[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };  // distinct qids (capped at 8)
+        uint32_t nqid    = 0;                            // distinct count (may exceed 8)
+        bool     waited  = false;
+    };
+
     uint64_t submit_legacy(const cb_buffer & cb, uint32_t payload_bytes, uint32_t qid);
     bool     lin_dma_copy(uint64_t src_va, uint64_t dst_va, uint32_t size);
 
@@ -335,6 +372,13 @@ class hlthunk_session {
     void *   staging_cg_val_host_ = nullptr;  // mapped host buffer holding the dword
     uint64_t staging_cg_val_va_   = 0;        // its device VA (QMAN LIN_DMA src)
     int32_t  staging_cg_next_     = 0;        // last target (monotone)
+    // h1165: the live-CS trace registry, owned per fd (GGML_GAUDI_CS_TRACE).
+    std::mutex               cs_live_mu_;
+    std::vector<cs_live_rec> cs_live_;
+    // h1165: the per-fd MME stream + completion caches (h766/h772), lazily
+    // created by scal_caches(); one session per fd, so one entry each.
+    std::once_flag                                            scal_caches_once_;
+    std::unique_ptr<scal_mme_caches, scal_mme_caches_deleter> scal_mme_caches_;
     // h624/D11: the per-fd kernel cache (see kernels()). Declared after the
     // ring so it is destroyed before it; its destructor only frees its own
     // maps — the ELF/LUT device pages are intentionally leaked (h455).

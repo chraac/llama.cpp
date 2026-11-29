@@ -42,20 +42,14 @@ TYPEDEF_RE = re.compile(r"\btypedef\s+([^;]+?)\s+([A-Za-z_]\w*)\s*;")
 
 # (file name, declaring variable name) -> one-line reason. Every remaining
 # file-lifetime fd-keyed container is flagged by name on purpose: they are the
-# same bug class, deferred not denied. The old (gaudi-scal-stream.cpp, "reg")
-# debt was paid in h612 -- the ring/debug registry moved onto the session -- so
-# it is dropped here and the caches introduced since (h766 CG, h772 MME stream,
-# h838 CS-trace) are named instead. All four are keyed by the hlthunk fd, which
-# is process-lifetime (one open), so a stale entry can never be handed to a
-# re-created context while that holds; a source fix (move onto the session) is
-# still owed.
+# same bug class, deferred not denied. h1165 paid the three older rows the way
+# h612 paid `reg`: the h838 live-CS registry (gaudi-hlthunk-session.cpp `r`) and
+# the h766/h772 scal caches (gaudi-scal-stream.cpp `m` x2) moved onto the per-fd
+# hlthunk_session. The only row left is the session cache itself, which is the
+# per-fd arena owner and must outlive any context by design.
 ALLOWLIST = [
     (("gaudi-hlthunk-session.cpp", "sessions"),
      "deferred debt: never erased; safe only while the device fd is process-lifetime"),
-    (("gaudi-hlthunk-session.cpp", "r"),
-     "deferred debt (h838): GGML_GAUDI_CS_TRACE live-CS registry; trace records only, filled only while tracing"),
-    (("gaudi-scal-stream.cpp", "m"),
-     "deferred debt (h766 CG + h772 MME stream): the two per-fd scal caches; freed only at process exit, one scal_init per process"),
 ]
 
 PREPROCESSOR_RE = re.compile(r"^[ \t]*#[^\n]*", re.MULTILINE)

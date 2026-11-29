@@ -1413,19 +1413,47 @@ struct scal_mme_stream::impl {
     std::mutex mu;
 };
 
-namespace {
 // One lazily built scal_mme_stream per fd, re-built only when the scal handle
 // changes (a fresh scal_init). The buffers live in scal's host_shared pool and
 // are reclaimed by scal_destroy / process exit; this cache never frees them (a
 // free_buf after scal_destroy would be UB), so a re-init leaks one 128 KiB entry
 // per scal context — acceptable, one scal_init per process.
+//
+// h1165: at namespace scope (not the anonymous namespace) so scal_mme_caches,
+// which is named in the session header, does not get -Wsubobject-linkage for a
+// field of internal-linkage type. Both types stay TU-local in practice.
 struct mme_cache_entry {
     void *                            sh = nullptr;
     std::unique_ptr<scal_mme_stream>  ms;
 };
-std::mutex &                      mme_cache_mu() { static std::mutex m; return m; }
-std::map<int, mme_cache_entry> &  mme_cache()    { static std::map<int, mme_cache_entry> m; return m; }
-}  // namespace
+
+// h766: the completion-group handle + its two entry points (see cg_resolve).
+// Declared here (above the per-fd cache holder) so the holder can name it.
+struct scal_cg_c {
+    void * cg = nullptr;
+    int (*info)(void *, scal_cg_info_c *) = nullptr;
+    int (*wait)(void *, uint64_t, uint64_t) = nullptr;
+};
+
+// h1165: the per-fd MME-stream + completion-group caches. They were the
+// file-lifetime maps `mme_cache()` / `cg_cache()` keyed by the hlthunk fd; they
+// are now a member of the per-fd hlthunk_session (one session per fd, so one
+// entry each, no map). Lifetime is unchanged (the fd is process-lifetime) while
+// the fd_globals debt the static maps carried is gone.
+struct scal_mme_caches {
+    std::mutex      mu;
+    bool            mme_have = false;
+    mme_cache_entry mme;
+    bool            cg_have  = false;
+    scal_cg_c       cg;
+};
+
+void scal_mme_caches_deleter::operator()(scal_mme_caches * p) const { delete p; }
+
+scal_mme_caches & hlthunk_session::scal_caches() {
+    std::call_once(scal_caches_once_, [this] { scal_mme_caches_.reset(new scal_mme_caches()); });
+    return *scal_mme_caches_;
+}
 
 scal_mme_stream::~scal_mme_stream() = default;
 
@@ -1445,11 +1473,11 @@ scal_mme_stream * scal_mme_stream::acquire(int fd, std::string * err) {
         set_err(err, "scal_init has not run (set GGML_GAUDI_SCAL_OPERANDS=1)");
         return nullptr;
     }
+    scal_mme_caches & caches = sess->scal_caches();
     {
-        std::lock_guard<std::mutex> lk(mme_cache_mu());
-        auto                        it = mme_cache().find(fd);
-        if (it != mme_cache().end() && it->second.sh == sh && it->second.ms != nullptr) {
-            return it->second.ms.get();
+        std::lock_guard<std::mutex> lk(caches.mu);
+        if (caches.mme_have && caches.mme.sh == sh && caches.mme.ms != nullptr) {
+            return caches.mme.ms.get();
         }
     }
     std::unique_ptr<scal_mme_stream> ms(new scal_mme_stream(fd));
@@ -1508,9 +1536,12 @@ scal_mme_stream * scal_mme_stream::acquire(int fd, std::string * err) {
                   "lists core 0x%08x)\n",
                   m.si.submission_alignment, m.si.command_alignment, m.ccb_bi.core_address,
                   m.lists_bi.core_address);
-    std::lock_guard<std::mutex> lk(mme_cache_mu());
-    mme_cache()[fd] = mme_cache_entry{ sh, std::move(ms) };
-    return mme_cache()[fd].ms.get();
+    {
+        std::lock_guard<std::mutex> lk(caches.mu);
+        caches.mme      = mme_cache_entry{ sh, std::move(ms) };
+        caches.mme_have = true;
+        return caches.mme.ms.get();
+    }
 }
 
 bool scal_mme_stream::submit_cfg(const ecb_dispatch_cfg & c) {
@@ -1602,15 +1633,6 @@ bool scal_mme_stream::submit_raw(const gaudi_raw_dispatch & raw) {
 
 namespace {
 
-struct scal_cg_c {
-    void * cg = nullptr;
-    int (*info)(void *, scal_cg_info_c *) = nullptr;
-    int (*wait)(void *, uint64_t, uint64_t) = nullptr;
-};
-
-std::mutex &    cg_cache_mu() { static std::mutex m; return m; }
-std::map<int, scal_cg_c> & cg_cache() { static std::map<int, scal_cg_c> m; return m; }
-
 bool cg_resolve(int fd, scal_cg_c * out, std::string * err) {
     if (out == nullptr) {
         set_err(err, "no output");
@@ -1620,15 +1642,15 @@ bool cg_resolve(int fd, scal_cg_c * out, std::string * err) {
         set_err(err, "no device fd");
         return false;
     }
-    {
-        std::lock_guard<std::mutex> lk(cg_cache_mu());
-        auto                        it = cg_cache().find(fd);
-        if (it != cg_cache().end()) {
-            *out = it->second;
+    hlthunk_session * sess = gaudi_session_peek(fd);
+    if (sess != nullptr) {
+        scal_mme_caches &           caches = sess->scal_caches();
+        std::lock_guard<std::mutex> lk(caches.mu);
+        if (caches.cg_have) {
+            *out = caches.cg;
             return true;
         }
     }
-    hlthunk_session * sess = gaudi_session_peek(fd);
     scal_operands *   ops  = sess != nullptr ? sess->scal() : nullptr;
     if (ops == nullptr || ops->scal_handle() == nullptr) {
         set_err(err, "scal_init has not run (set GGML_GAUDI_SCAL_OPERANDS=1)");
@@ -1655,9 +1677,13 @@ bool cg_resolve(int fd, scal_cg_c * out, std::string * err) {
     }
     h.info = info;
     h.wait = wait;
-    std::lock_guard<std::mutex> lk(cg_cache_mu());
-    cg_cache()[fd] = h;
-    *out           = h;
+    {
+        scal_mme_caches &           caches = sess->scal_caches();
+        std::lock_guard<std::mutex> lk(caches.mu);
+        caches.cg      = h;
+        caches.cg_have = true;
+    }
+    *out = h;
     return true;
 }
 
