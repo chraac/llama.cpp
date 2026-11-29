@@ -4551,9 +4551,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     }
                     // D4: gate and up as one launch. h33 extends it to Q4_0
                     // (the 27B's ffn pair) through GGML_GAUDI_D4_Q4, which is
-                    // DEFAULT OFF on the measured batch-carrier divergence —
-                    // see d4_q4_on(). Split-K and the >= 4-column token tile
-                    // have their own kernels and stay two-launch.
+                    // DEFAULT OFF since h1088: the fused body is stuck on the
+                    // natural plane (96 cw/8192) where the unfused halves get
+                    // the 51-cw blk128 body, and unfusing measured +5.48 % 27B
+                    // tg64 / +4.52 % 1B tg16 (the table is in d4_q4_on()).
+                    // NOT the reason: the h33 batch-carrier divergence, which
+                    // h38 fixed. Split-K and the >= 4-column token tile have
+                    // their own kernels and stay two-launch.
                     const bool d4_q4_ok = q4 && !q4_tok && d4_q4_on();
                     // h104: the affine Q4_K pair. h112 adds the same pair for
                     // Q5_K (opt-in until its card gate): the >= 4-column
