@@ -3714,6 +3714,14 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 if (q == nullptr || k == nullptr || v == nullptr || m == nullptr || fd < 0) {
                     return false;
                 }
+                // h1095: the fused FA body reads K/V as f16 lanes; there is no
+                // quantized K/V read path here (README: "Open: ... quantized
+                // K/V"), so claim FA only for f16 K/V. A q8_0 K/V then falls
+                // back cleanly instead of being claimed and misread by the
+                // f16-lane body.
+                if (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
+                    return false;
+                }
                 float scale = 0.0f;
                 memcpy(&scale, dst->op_params, sizeof(float));
                 const uint64_t scale_va = ggml::gaudi::gaudi_scalar_f32(state, fd, scale);
