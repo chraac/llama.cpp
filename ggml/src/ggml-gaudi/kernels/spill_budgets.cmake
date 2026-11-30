@@ -36,6 +36,12 @@ set(SPILL_BUDGETS
     # does not); the 512 B is acc0 parked around the c0 loop, not inside
     # it. Probe only -- no dispatch name selects it.
     "gemv_q4_0_blk128c4         41   512    0"
+    # h1180: the SSM_CONV depthwise-conv body. 41 is 40 general VRF +
+    # %V_LANE_ID_32 (the 16x16 register transpose selects by lane, the same
+    # one-over count as gemv_q4_0_blk128c4); 0 VLM spill and 0 SLM at the
+    # 8-channel tile -- the first 16-channel tile spilled 2304 B VLM at 41 VRF.
+    # Allow 0 VLM is the hard gate; the tpcasm VLM gate stays at 0.
+    "ssm_conv_f32               41    0    0"
     # h1005: the SHIPPED blk128 decode body (39 VRF / 0 VLM) plus a bias-ONLY
     # epilogue (eight acc+b stores, no softplus, no scale). The budget is the
     # h982 D1 measurement for the HEAVIER bias+scale form (41 VRF / 0 VLM);

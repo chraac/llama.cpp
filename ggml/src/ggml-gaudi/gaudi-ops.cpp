@@ -4895,6 +4895,33 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
 
                 return l.launch(d) == 0;
             }
+        case GGML_OP_SSM_CONV:
+            {
+                // h1180: depthwise 1-D conv, f32, d_conv == 4 (the supports_op
+                // branch fixes the tap count). One work item per 16-channel
+                // block; dim1 is the sequence. The kernel walks the tokens
+                // internally, so the index space does not depend on n_t.
+                const ggml_tensor * sx = dst->src[0];
+                const ggml_tensor * c  = dst->src[1];
+                if (sx == nullptr || c == nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                const int      fd      = l.device_fd();
+                const uint32_t d_inner = (uint32_t) dst->ne[0];
+                const uint32_t n_s     = (uint32_t) dst->ne[2];
+
+                ggml::gaudi::gaudi_launch_desc d = {};
+                d.kernel_name    = "ggml_ssm_conv_f32";
+                d.index_space[0] = (d_inner + 7) / 8;
+                d.index_space[1] = n_s;
+                d.index_space[2] = 1;
+                d.tensors[0]     = gaudi_tensor_view(sx, fd);
+                d.tensors[1]     = gaudi_tensor_view(c, fd);
+                d.tensors[2]     = gaudi_tensor_view(dst, fd);
+                d.n_inputs       = 2;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
         case GGML_OP_CONCAT:
             {
                 // h54: dim-0 row interleave, dense dim0 only. The claim admits

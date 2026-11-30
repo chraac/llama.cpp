@@ -2525,6 +2525,48 @@ struct ggml_backend_gaudi_device_impl {
             return true;
         }
 
+        // h1180: GGML_OP_SSM_CONV — the delta layer's depthwise conv. Behind
+        // the CLAIM_EXTRA family with its own sub-switch so the A/B cell can
+        // turn THIS claim off alone (GGML_GAUDI_CLAIM_SSM_CONV=0) while the
+        // rest of the family stays on; the plan's pair is one binary, two envs.
+        //
+        // The body is 64-lane f32 with a fixed four-tap window (d_conv == 4,
+        // the GDN standard and the 27B's own value) and a 16x16 register
+        // transpose between the time-major input and the channel-major output;
+        // that fixes the shape contract below. Non-4 tap counts stay on the CPU.
+        if (op->op == GGML_OP_SSM_CONV) {
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") || env_off("GGML_GAUDI_CLAIM_SSM_CONV")) {
+                return false;
+            }
+            const struct ggml_tensor * sx = op->src[0];
+            const struct ggml_tensor * c  = op->src[1];
+            if (sx == nullptr || c == nullptr) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || sx->type != GGML_TYPE_F32 ||
+                c->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (c->ne[0] != 4) {
+                return false;
+            }
+            // the body walks sx along dim0 (time) and dst along dim0 (channels)
+            // with packed strides, and derives n_t from sx's dim0
+            if (!ggml_is_contiguous(sx) || !ggml_is_contiguous(c) || !ggml_is_contiguous(op)) {
+                return false;
+            }
+            if (sx->ne[1] != c->ne[1] || op->ne[0] != sx->ne[1]) {
+                return false;
+            }
+            if (op->ne[1] != sx->ne[0] - c->ne[0] + 1) {
+                return false;
+            }
+            if (op->ne[0] < 1 || op->ne[1] < 1 || op->ne[2] < 1) {
+                return false;
+            }
+            return true;
+        }
+
         if (op->op != GGML_OP_ADD) {
             return false;
         }

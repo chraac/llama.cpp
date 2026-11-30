@@ -306,6 +306,10 @@ set(ELF_MANIFEST_ROWS
     "shuf_probe|1|1|generic|shuf_probe|17|ggml_shuf_probe_gaudi2|instantiate_shuf_probe||1"
     "shuffle_transpose_f32|1|1|generic|shuffle_transpose_f32|48|ggml_shuffle_transpose_f32_gaudi2|instantiate_shuffle_transpose_f32||1"
     "signal|1|0|-||-1||||1"
+    # h1180: the SSM_CONV depthwise conv body (d_conv == 4). Card-only: it is
+    # claimed through the backend, not driven by a sim fixture, so it carries no
+    # glue blob and no named sim test.
+    "ssm_conv_f32|1|0|-||-1||||1"
     # h1032: the staged blk128 load-rate probes. Card-only, loaded by name from
     # the stage_probe rung (kernels/tests/); no glue blob, no sim test by design.
     # stage 0 = the shipped body's weight address pattern, load-only;
