@@ -12,9 +12,14 @@
 //   -DUNARY_SILU     y = x * sigmoid(x)
 //   -DUNARY_SIGMOID  y = sigmoid(x)
 //   -DUNARY_SOFTPLUS y = log(1 + exp(x)), written as
-//                        max(x,0) + log(1 + exp(-|x|)) so large |x| never
+//                        max(x,0) + log1p(exp(-|x|)) so large |x| never
 //                        overflows (ggml's CPU form is log1p(exp(x)) with an
-//                        x > 20 passthrough; the two agree to float precision)
+//                        x > 20 passthrough). log(1 + eps) alone drops the
+//                        whole term once eps = exp(-|x|) < 2^-24 (it returns 0
+//                        where the CPU's log1pf(eps) returns ~eps); below
+//                        eps = 2^-10 the body uses the two-term series
+//                        eps - eps^2/2, and keeps log(1 + eps) above it (see
+//                        the body).
 //
 // Why it exists: llama.cpp's delta-net tower runs SIGMOID (the beta gate),
 // SOFTPLUS (the dt gate) and SILU (the conv output) per SSM layer, and each
@@ -36,7 +41,17 @@ static float64 unary_op(float64 x)
 #else
     const float64 ax = v_f32_abs_b(x);
     const float64 ex = v_exp_f32(v_f32_mul_b(ax, -1.0f));
-    return v_f32_add_b(v_f32_max_b(x, 0.0f), v_log_f32(v_f32_add_b(1.0f, ex)));
+    const float64 lg = v_log_f32(v_f32_add_b(1.0f, ex));
+    // log1p(eps) via the two-term series eps - eps^2/2 below eps = 2^-10: the
+    // truncation error is eps^3/3 (<= 3.1e-10 at the crossover, relative
+    // <= 3.2e-7 there and ~eps^2/3 far smaller for the tiny eps the CPU keeps),
+    // where log(1 + eps) would round 1 + eps to 1 and return 0. Above 2^-10 the
+    // select keeps log(1 + eps) - byte-identical to the previous body - and
+    // 1 + eps >= 1.000977 there, so that branch's own rounding is <= ~6e-5
+    // relative. This is one per-lane SEL, not a scalar branch: no extra pass.
+    const float64 se = v_f32_sub_b(ex, v_f32_mul_b(ex, v_f32_mul_b(ex, 0.5f)));
+    const float64 lp = v_f32_sel_less_f32_b(ex, 0.0009765625f, se, lg);
+    return v_f32_add_b(v_f32_max_b(x, 0.0f), lp);
 #endif
 }
 
