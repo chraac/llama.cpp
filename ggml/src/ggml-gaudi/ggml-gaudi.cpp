@@ -1889,8 +1889,14 @@ struct ggml_backend_gaudi_device_impl {
             // relabelled, and the consumer (GATED_DELTA_NET, still CPU under
             // -nkvo 1) keeps the crossing. Empty = OFF; env_on("0") is ON, so
             // the OFF arm must be an empty assignment (the compose forward).
-            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled() &&
-                !env_on("GGML_GAUDI_CLAIM_SCALE") && !resident) {
+            // h1190 bisect: GGML_GAUDI_CLAIM_SCALE=0 suppresses only the EXTRA
+            // contribution (graph token scaling); the residency rule still
+            // claims device-resident state planes exactly as at the D cell.
+            const bool extra_scale = env_on("GGML_GAUDI_CLAIM_EXTRA") && !env_off("GGML_GAUDI_CLAIM_SCALE");
+            const char * scale_knob = getenv("GGML_GAUDI_CLAIM_SCALE");
+            const bool scale_on_knob = scale_knob != nullptr && scale_knob[0] != '\0' && strcmp(scale_knob, "0") != 0;
+            if (!extra_scale && !gaudi_gdn_block_enabled() &&
+                !scale_on_knob && !resident) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];
@@ -1950,6 +1956,12 @@ struct ggml_backend_gaudi_device_impl {
             if (!claim_all && uop != GGML_UNARY_OP_SOFTPLUS) {
                 return false;
             }
+            // h1190 bisect: per-op OFF knobs (default ON; unset leaves the cell
+            // byte-identical). env_off() is exactly "0", so an empty/absent
+            // value keeps every op claimed.
+            if (uop == GGML_UNARY_OP_SILU     && env_off("GGML_GAUDI_CLAIM_SILU"))     return false;
+            if (uop == GGML_UNARY_OP_SIGMOID  && env_off("GGML_GAUDI_CLAIM_SIGMOID"))  return false;
+            if (uop == GGML_UNARY_OP_SOFTPLUS && env_off("GGML_GAUDI_CLAIM_SOFTPLUS")) return false;
             if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32) {
                 return false;
             }
@@ -2304,7 +2316,10 @@ struct ggml_backend_gaudi_device_impl {
                 const struct ggml_tensor * r = root_of(t);
                 return r->buffer != nullptr && !ggml_backend_buffer_is_host(r->buffer);
             };
-            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") &&
+            // h1190 bisect: GGML_GAUDI_CLAIM_CPY=0 drops only the EXTRA path
+            // (host-side copies); the residency rule still claims device-side
+            // copies exactly as at the D cell.
+            if ((!env_on("GGML_GAUDI_CLAIM_EXTRA") || env_off("GGML_GAUDI_CLAIM_CPY")) &&
                 !(env_on("GGML_GAUDI_CLAIM_DELTA") && env_on("GGML_GAUDI_CLAIM_DELTA_CPY")) &&
                 !device_side(op)) {
                 return false;
@@ -2516,6 +2531,9 @@ struct ggml_backend_gaudi_device_impl {
         // Opt-in with the same switch as SCALE/UNARY: `-nkvo 0` needs it and
         // the shipped default keeps the CPU op.
         if (op->op == GGML_OP_CONCAT) {
+            if (env_off("GGML_GAUDI_CLAIM_CONCAT")) {
+                return false;
+            }
             if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled()) {
                 return false;
             }
