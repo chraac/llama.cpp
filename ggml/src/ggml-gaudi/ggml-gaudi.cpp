@@ -88,6 +88,28 @@ static bool rms_strided_enabled() {
     return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
+// h1201: the two knobs behind the scalar l2-norm SCALE fold claim. Read here as
+// local statics (the supports_op analogue of gaudi-ops.cpp's rms_norm_scale_on /
+// rms_norm_scale_s_on) so this TU never references the gaudi-ops.cpp
+// anonymous-namespace predicates directly. The semantics MUST match those
+// definitions byte for byte:
+//   hold (GGML_GAUDI_RMS_NORM_SCALE)    : default ON  (unset/empty/"0"[no] ... on)
+//   fold (GGML_GAUDI_RMS_NORM_SCALE_S)  : default OFF (unset/empty/"0" off, "1" on)
+static bool rms_norm_scale_hold_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE");
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+static bool rms_norm_scale_fold_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE_S");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 // h747: opt-in device-resident BF16 weights (design (a) from h739). STRICT
 // opt-in, the rms_strided_enabled form: OFF when unset, empty, or exactly "0";
 // ON otherwise. With it on, supports_op admits a BF16 MUL_MAT weight in the
@@ -1098,6 +1120,7 @@ struct ggml_backend_gaudi_context {
         ctx->dispatch.iq4_xs_lut.clear();
         ctx->dispatch.rope_dirs.clear();
         ctx->dispatch.rope_tabs.clear();
+        ctx->dispatch.rms_scale_consts.clear();
 
         // Drop this context's claim on the shared arena first; the arena is
         // only freed when it was the last context and no weight repack still
@@ -1898,6 +1921,31 @@ struct ggml_backend_gaudi_device_impl {
         // env gate still governs graph-allocated token-scaling instances, which
         // remain the measured-negative set and stay on the CPU.
         if (op->op == GGML_OP_SCALE) {
+            // h1201: the scalar l2-norm fold claim (default OFF,
+            // GGML_GAUDI_RMS_NORM_SCALE_S). Claim a SCALE ONLY when its producer
+            // is an RMS_NORM whose own input is contiguous — exactly the shape
+            // the dispatch's hold + rms_scale_pairs fold fires on — so the claim
+            // adds NO launch (unlike the broad CLAIM_EXTRA set). The predicates
+            // mirror gaudi-ops.cpp (rms_scale_pairs + the :3320 hold gate), so a
+            // claimed SCALE always folds; a non-foldable one (strided prefill,
+            // bias != 0, non-f32, wrong shape, stub) is NOT claimed and stays the
+            // CPU island it is today. This must come before the env/residency gate
+            // below, which returns false for an unclaimed graph-allocated SCALE.
+            if (rms_norm_scale_fold_on() && rms_norm_scale_hold_on() && op->src[0] != nullptr &&
+                op->src[0]->op == GGML_OP_RMS_NORM && op->src[0]->src[0] != nullptr &&
+                !gaudi_hlthunk_is_stub()) {
+                const struct ggml_tensor * n = op->src[0];
+                const struct ggml_tensor * x = n->src[0];
+                float                       bias = 0.0f;
+                memcpy(&bias, op->op_params + 1, sizeof(bias));
+                const bool shapes = op->ne[0] == n->ne[0] && op->ne[1] == n->ne[1] &&
+                                    op->ne[2] == n->ne[2] && op->ne[3] == n->ne[3];
+                if (bias == 0.0f && op->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 &&
+                    x->type == GGML_TYPE_F32 && shapes && ggml_is_contiguous(op) &&
+                    ggml_is_contiguous(n) && ggml_is_contiguous(x)) {
+                    return true;
+                }
+            }
             const bool resident = [&]() {
                 const struct ggml_tensor * r = op;
                 while (r->view_src != nullptr) { r = r->view_src; }

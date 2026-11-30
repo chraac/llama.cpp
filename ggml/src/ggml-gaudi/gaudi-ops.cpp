@@ -226,6 +226,40 @@ uint64_t rope_table_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd, in
     return a.va;
 }
 
+// h1201: the scalar-fold constant plane — a {K} f32 vector whose every lane is
+// the SCALE factor s. The fused rms_norm_scale_f32 body reads w[k] in its
+// epilogue; handing it an all-equal-s weight makes `y * w[k]` the same f32
+// multiply `ggml_scale` performs on the norm output, so scale(norm(x), s) folds
+// into the norm launch with no added launch. Built on the host and cached by
+// content (K, bits(s)): one value (K=128, s=1/sqrt(128)) for the whole model, so
+// one 512-B arena slot — not a per-node allocation. The VA lives until the fd
+// closes, like the rope table and scalar_f32 caches.
+uint64_t rms_scale_const_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd, uint32_t k, float s) {
+    if (state.arena == nullptr || k == 0) {
+        return 0;
+    }
+    uint32_t bits;
+    memcpy(&bits, &s, sizeof(bits));
+    std::lock_guard<std::mutex> lock(state.arena->mu);
+    gaudi_arena &               ar = *state.arena;
+
+    const auto key = std::make_tuple(fd, k, bits);
+    if (auto it = state.rms_scale_consts.find(key); it != state.rms_scale_consts.end()) {
+        return it->second;
+    }
+    std::vector<float> w((size_t) k, s);
+    repack_alloc a = repack_alloc_device(ar, fd, w.size() * sizeof(float));
+    if (a.va == 0) {
+        return 0;
+    }
+    if (!ggml::gaudi::gaudi_session_for_fd(fd).copy_h2d(a.va, w.data(), w.size() * sizeof(float))) {
+        GGML_LOG_ERROR("ggml-gaudi: rms scale constant upload failed\n");
+        return 0;
+    }
+    state.rms_scale_consts[key] = a.va;
+    return a.va;
+}
+
 }  // namespace
 
 namespace ggml::gaudi {
@@ -1035,11 +1069,53 @@ bool rms_norm_scale_on() {
     return on;
 }
 
-// Is `dst` the rank-1 broadcast MUL that consumes the held norm's output, with a
-// static contiguous f32 {K} weight? The dispatch entry releases the held norm
-// unless this is true; the MUL arm then fuses.
+// h1201: the scalar l2-norm SCALE fold (DEFAULT OFF). "1" opts in; unset, empty
+// and "0" are the CPU island (the OFF A/B arm). Read once: it sits on every
+// dispatch while a norm is held. The fold also needs rms_norm_scale_on() (the
+// hold that arms it, default ON); with that knob off the fold never fires.
+bool rms_norm_scale_s_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE_S");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+// Is `dst` the consumer of the held norm's output that the L8 fused body can
+// write instead of a two-launch chain? Two forms:
+//   * GGML_OP_MUL  — a static contiguous f32 {K} weight broadcast over rows
+//     (the model-norm weight; h889).
+//   * GGML_OP_SCALE — a scalar `ggml_scale` (the GDN l2-norm ×1/sqrt(n); h1201).
+//     The fused body reads a {K} weight, so a {K} all-equal-s constant makes its
+//     epilogue `y * s` — bitwise the `ggml_scale` multiply. Only under the fold
+//     knob, so the OFF arm never folds a SCALE claimed by another route.
+// The dispatch entry releases the held norm unless this is true; the MUL / SCALE
+// arm then fuses.
 bool rms_scale_pairs(const ggml_tensor * dst) {
-    if (!rms_scale_state.armed || dst->op != GGML_OP_MUL || dst->type != GGML_TYPE_F32) {
+    if (!rms_scale_state.armed || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // h1201: scale(norm(x), s). The SCALE has no rank-1 weight; the fold hands
+    // the body an all-equal-s constant. Guard: fold knob on, the same norm
+    // output, no bias (ggml_scale_bias has an add the body cannot reproduce),
+    // contiguous in/out (the contiguous one-axis body), and the shape preserved.
+    if (dst->op == GGML_OP_SCALE) {
+        if (!rms_norm_scale_s_on()) {
+            return false;
+        }
+        const ggml_tensor * a = dst->src[0];
+        if (a != rms_scale_state.dst || !ggml_is_contiguous(a) || !ggml_is_contiguous(dst)) {
+            return false;
+        }
+        float bias = 0.0f;
+        memcpy(&bias, dst->op_params + 1, sizeof(bias));  // op_params is int32[]: index, not bytes
+        if (bias != 0.0f) {
+            return false;
+        }
+        return dst->ne[0] == a->ne[0] && dst->ne[1] == a->ne[1] && dst->ne[2] == a->ne[2] &&
+               dst->ne[3] == a->ne[3];
+    }
+    if (dst->op != GGML_OP_MUL) {
         return false;
     }
     const ggml_tensor * a = dst->src[0];
@@ -3333,6 +3409,32 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
             }
         case GGML_OP_SCALE:
             {
+                // h1201: the scalar l2-norm fold. A SCALE that consumes the held
+                // norm's output folds into that one launch: the fused body
+                // (rms_norm_scale_f32) computes `(x*rsqrt(mean(x^2)+eps)) * w[k]`
+                // with w[k]=s, which is bitwise the norm output times s. No added
+                // launch (the separate ggml_scale_f32 and its d2h/h2d island
+                // leave). rms_scale_pairs() already required the fold knob, the
+                // same norm output, bias==0, contiguous in/out and the shape.
+                if (rms_scale_pairs(dst)) {
+                    const ggml_tensor * x = rms_scale_state.x;
+                    const uint32_t      k = rms_scale_state.k;
+                    float               s = 0.0f;
+                    memcpy(&s, dst->op_params, sizeof(s));
+                    const uint64_t w_va = rms_scale_const_ensure(state, l.device_fd(), k, s);
+                    if (w_va == 0) {
+                        return false;
+                    }
+                    const auto f = ggml::gaudi::gaudi_build(
+                        l, "ggml_rms_norm_scale_f32", { rms_scale_state.rows },
+                        ggml::gaudi::raw(x, { k, rms_scale_state.rows, 0, 0, 0 }),
+                        ggml::gaudi::in(ggml::gaudi::raw_va(w_va, { k, 0, 0, 0, 0 }, 4)),
+                        ggml::gaudi::in(
+                            ggml::gaudi::raw_va(rms_scale_state.eps_va, { 1, 0, 0, 0, 0 }, 4)),
+                        ggml::gaudi::out(dst, { k, rms_scale_state.rows, 0, 0, 0 }));
+                    rms_scale_state.armed = false;
+                    return l.launch(f) == 0;
+                }
                 // qwen3.5 hybrid ladder: dst = src * s over a flattened {N}.
                 // The factor rides op_params and goes through the same
                 // session-cached 4-byte device word as RMS_NORM's eps. One

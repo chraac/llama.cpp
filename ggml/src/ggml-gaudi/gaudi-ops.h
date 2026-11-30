@@ -140,6 +140,14 @@ struct gaudi_dispatch_state {
     std::map<int, uint64_t>                    rope_dirs;
     std::map<std::pair<int, uint64_t>, uint64_t> rope_tabs;
 
+    // h1201: the scalar-fold constant plane. The l2-norm SCALE folds into the
+    // RMS_NORM by handing the fused body a {K} all-equal-s weight; the content
+    // is (K, bits(s)), so one value per distinct (K, s) is uploaded once per fd
+    // (K=128, s=1/sqrt(128) in practice -> one 512-B slot, not per node). Keyed
+    // by (fd, K, s_bits) -> arena VA. An arena sub-allocation like scalar_f32,
+    // so this struct must not free device memory on destruction.
+    std::map<std::tuple<int, uint32_t, uint32_t>, uint64_t> rms_scale_consts;
+
     // D17: the owning device's arena (arena + lock + per-device counters). The
     // context sets this once in its constructor from the device object; it is
     // a borrowed pointer — the device object outlives every context, and this
@@ -228,6 +236,12 @@ bool gaudi_add_tail_enabled();
 // "GGML_GAUDI_ADD_BCAST" is a STRICT A/B seam: unset and empty are ON, only the
 // literal "0" selects the CPU A/B arm; any other value = claim. Default ON.
 bool add_bcast_enabled();
+
+// h1201: the scalar l2-norm SCALE fold lives inside gaudi-ops.cpp (the fold) and
+// ggml-gaudi.cpp (the narrow supports_op claim, which reads the two knobs as
+// local statics). gaudi-ops.cpp keeps rms_norm_scale_on / rms_norm_scale_s_on
+// file-local (anonymous namespace), so they are deliberately NOT exported here —
+// a global redeclaration would collide with the anonymous-namespace definitions.
 
 namespace ggml::gaudi {
 // create-or-get the N-fastest device copy of a GEMV weight (0 on failure).
