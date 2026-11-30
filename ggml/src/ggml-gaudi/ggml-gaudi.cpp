@@ -1197,6 +1197,17 @@ struct ggml_backend_gaudi_context {
         // the previous token's build left behind; the node loop (and the whole
         // per-partition plan) is skipped. A miss falls through to the shipped
         // build and the store below keeps its single flush.
+        //
+        // h1188: a GGML_OP_FILL (the recurrent-state zero-init, emitted by
+        // `build_rs` for every 27B decode graph) is a host buffer write, not a
+        // launcher descriptor, so it is not in the chunk list a prepared pass
+        // carries. It is now RECORDED: the build notes each fill against the
+        // pass it precedes (pass_cache_note_fill below) and the launcher
+        // re-issues it at that point on a replay. The destination is validated
+        // by the word record, which already folds the fill node's `data` -- a
+        // moved buffer changes the words and the entry never replays. So the
+        // h1187 bypass that disabled the cache for any FILL-bearing graph is
+        // gone and L10 is back on the 27B.
         const bool            pass_cache = ctx->launcher->pass_cache_on();
         std::vector<uint64_t> pass_words;
         uint64_t              pass_key = 0;
@@ -1286,6 +1297,21 @@ struct ggml_backend_gaudi_context {
                 ctx->launcher->synchronize();
                 GGML_GAUDI_PROF_SET(prof_graph, launched, -1, -1);
                 return GGML_STATUS_FAILED;
+            }
+            // h1188: the build just executed a FILL as a host buffer write (the
+            // dispatch's memset/set above). Note it against the pass it precedes
+            // so a replay re-issues it -- the node loop is the one place that
+            // sees the fill's destination, byte length and constant, and noting
+            // it AFTER the dispatch folds in any flush the fill's own range-drain
+            // triggered (so the recorded ordinal is where the write truly lands).
+            if (pass_cache && node->op == GGML_OP_FILL && node->data != nullptr) {
+                float    c;
+                uint32_t bits;
+                memcpy(&c, node->op_params, sizeof(c));
+                memcpy(&bits, &c, sizeof(bits));
+                ctx->launcher->pass_cache_note_fill((uint64_t) (uintptr_t) node->data,
+                                                    (uint64_t) ggml_nbytes(node), bits,
+                                                    (uint8_t) node->type);
             }
             launched++;
         }
@@ -2565,6 +2591,31 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             return true;
+        }
+
+        // h1187: GGML_OP_FILL — the post-merge recurrent-state zero-init.
+        // `src/llama-graph.cpp` now emits `ggml_fill_inplace(state_zero, 0.0f)`
+        // for the delta-net state and the scheduler pre-allocates the
+        // destination as a GAUDI0 view, so the fill has to execute on this
+        // backend; unclaimed it aborts `sched_reserve` (rc=134, before any
+        // test). ggml_fill_impl already restricts the op to contiguous F32/F16,
+        // and the 27B emits F32 (`recurrent_type_s == GGML_TYPE_F32`,
+        // llama-model.cpp) with c == 0.0f. Claim exactly that contract —
+        // contiguous F32/F16 in/out, same element count — and nothing wider.
+        // The constant is written by the dispatch (a device/host memset for
+        // c == 0, a filled staging copy otherwise), so no TPC body is needed.
+        if (op->op == GGML_OP_FILL) {
+            const struct ggml_tensor * a = op->src[0];
+            if (a == nullptr) {
+                return false;
+            }
+            if ((op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) || op->type != a->type) {
+                return false;
+            }
+            if (ggml_nelements(op) != ggml_nelements(a)) {
+                return false;
+            }
+            return ggml_is_contiguous(op) && ggml_is_contiguous(a);
         }
 
         if (op->op != GGML_OP_ADD) {

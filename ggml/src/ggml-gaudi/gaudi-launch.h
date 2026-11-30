@@ -298,9 +298,13 @@ class launcher {
     //                            submission failed (the graph fails)
     //   pass_cache_store(...)    after a successful build, keep the flush that
     //                            end_graph() is about to make under this key.
-    //                            The launcher refuses a graph whose build
-    //                            flushed mid-graph (several passes), and it
-    //                            clears every entry on an arena reset.
+    //                            A graph that flushed mid-build (several
+    //                            passes) is kept too: every pass is staged at
+    //                            its own flush and replayed in order, one
+    //                            batch_flush() per pass with end_graph() closing
+    //                            the last. A graph whose passes span an arena
+    //                            reset, or an armed hold, is still refused; and
+    //                            it clears every entry on an arena reset.
     //
     // `words` is the exact ordered node-list fingerprint the key was folded
     // from. A hit requires word-for-word equality — the key only selects a
@@ -330,6 +334,18 @@ class launcher {
     // own checks ran (pass_cache_refusal above). Counted only; the shipped
     // path never calls it and the default is a no-op.
     virtual void pass_cache_note_refused(int reason) { (void) reason; }
+
+    // L10 + FILL (h1188): a `GGML_OP_FILL` the build just executed as a host
+    // buffer write. It is not a launcher descriptor, so a prepared pass cannot
+    // carry it in its chunk list; the launcher stages the write (destination
+    // VA, byte length, the constant's float bits and dtype) against the pass
+    // being built and re-issues it at the same point on a replay. Called after
+    // the build dispatched the fill, so the recorded pass ordinal already
+    // covers any flush the fill's own range-drain triggered. The default (and
+    // the mock) never replay, so the shipped path is bit-identical.
+    virtual void pass_cache_note_fill(uint64_t va, uint64_t nbytes, uint32_t value_bits, uint8_t dtype) {
+        (void) va; (void) nbytes; (void) value_bits; (void) dtype;
+    }
 
     // Does a pass that has been submitted but not yet drained still read or
     // write any byte of [addr, addr + bytes)? A host-mediated access to that

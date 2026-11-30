@@ -4952,6 +4952,47 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 d.n_outputs      = 1;
                 return l.launch(d) == 0;
             }
+        case GGML_OP_FILL:
+            {
+                // h1187: the recurrent-state zero-init `ggml_fill_inplace(
+                // state_zero, 0.0f)` that the post-merge graph emits (see
+                // supports_op). The op's whole effect is a constant written
+                // into dst, which in the in-place form shares memory with
+                // src[0]. There is no TPC body, so use the buffer interface:
+                //   c == 0.0f  -> memset_tensor's staged zero h2d (device) or
+                //                 host memset — the 27B's only case;
+                //   c != 0.0f  -> one filled host staging buffer -> set_tensor.
+                // The bit pattern matches the CPU reference
+                // (ggml_compute_forward_fill_f32/_f16): memset 0 is +0.0f for
+                // both dtypes, and an f16 value rounds through
+                // ggml_fp32_to_fp16, so the fill is exact and the delta state
+                // it zeroes is bit-identical.
+                const size_t nbytes = ggml_nbytes(dst);
+                if (nbytes == 0) {
+                    return true;  // zero-sized view: the graph's documented no-op
+                }
+                float c;
+                memcpy(&c, dst->op_params, sizeof(c));
+                if (c == 0.0f) {
+                    ggml_backend_tensor_memset(dst, 0, 0, nbytes);
+                    return true;
+                }
+                std::vector<uint8_t> staging(nbytes);
+                if (dst->type == GGML_TYPE_F32) {
+                    float * p = reinterpret_cast<float *>(staging.data());
+                    for (size_t i = 0; i < nbytes / sizeof(float); i++) {
+                        p[i] = c;
+                    }
+                } else {  // F16, the only other dtype supports_op admits
+                    const ggml_fp16_t        h = ggml_fp32_to_fp16(c);
+                    ggml_fp16_t *            p = reinterpret_cast<ggml_fp16_t *>(staging.data());
+                    for (size_t i = 0; i < nbytes / sizeof(ggml_fp16_t); i++) {
+                        p[i] = h;
+                    }
+                }
+                ggml_backend_tensor_set(dst, staging.data(), 0, nbytes);
+                return true;
+            }
         default:
             return false;
     }

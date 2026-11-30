@@ -198,6 +198,14 @@ namespace {
 struct l10_census {
     uint64_t graphs = 0, chunks = 0, ops = 0, flushes = 0;
     uint64_t holds = 0, repack = 0, midgraph = 0, caps = 0;
+    // L10 multi-pass (h1186): `xgen` counts graphs refused because an arena
+    // reset mid-build made their passes span two generations. `multi_stores` /
+    // `multi_hits` count entries with >1 pass, stored and replayed.
+    uint64_t xgen = 0, multi_stores = 0, multi_hits = 0;
+    // h1188: host fills the build recorded and a replay re-issues (the
+    // recurrent-state zero-init). Counted at note time; a replay is the only
+    // consumer. Should equal the number of FILL nodes built.
+    uint64_t fills = 0;
     // h878: the pass cache's FINAL totals. Before this, hits/misses were only
     // printed under GGML_GAUDI_LAUNCH_TIMING, and the `[gaudi-pass-cache]`
     // store lines are periodic snapshots. A record that read one of those
@@ -223,11 +231,25 @@ void l10_census_emit() {
     }
     fprintf(stderr,
             "[gaudi-timing] --- L10 census: %llu graphs, submitted %llu chunks, %llu ops over"
-            " %llu flushes; refused: %llu holds, %llu repack-gen, %llu mid-graph, %llu caps ---\n",
+            " %llu flushes, %llu host fills; refused: %llu holds, %llu repack-gen, %llu xgen,"
+            " %llu caps ---\n",
             (unsigned long long) g_l10.graphs, (unsigned long long) g_l10.chunks,
             (unsigned long long) g_l10.ops, (unsigned long long) g_l10.flushes,
+            (unsigned long long) g_l10.fills,
             (unsigned long long) g_l10.holds, (unsigned long long) g_l10.repack,
-            (unsigned long long) g_l10.midgraph, (unsigned long long) g_l10.caps);
+            (unsigned long long) g_l10.xgen, (unsigned long long) g_l10.caps);
+    // h1186: passes per graph (the quantity this session made cacheable) and how
+    // many of the stored/replayed entries actually held more than one pass.
+    {
+        const double ppg = g_l10.graphs != 0
+                               ? (double) g_l10.flushes / (double) g_l10.graphs
+                               : 0.0;
+        fprintf(stderr,
+                "[gaudi-timing] --- L10 multicache: %.3f passes/graph, %llu multi-pass stored,"
+                " %llu multi-pass hit ---\n",
+                ppg, (unsigned long long) g_l10.multi_stores,
+                (unsigned long long) g_l10.multi_hits);
+    }
     if (g_l10.pc_hits + g_l10.pc_misses != 0) {
         const double hr = 100.0 * (double) g_l10.pc_hits /
                           (double) (g_l10.pc_hits + g_l10.pc_misses);
@@ -284,18 +306,43 @@ struct byte_range {
 // inline at the flush site -- and the two copies had to agree forever.
 class prepared_pass_table {
   public:
-    // One finished pass: the chunk list exactly as batch_flush() submitted it
-    // (arena VAs, sizes, queues), the operand ranges S20 needs a host copy to
-    // drain against, and the graph's word list -- the compare that makes the
-    // key a candidate rather than a verdict (the cb_key_rec rule).
+    // One finished pass of a graph: the chunk list exactly as batch_flush()
+    // submitted it (arena VAs, sizes, queues), its op count, and the operand
+    // ranges S20 needs a host copy to drain against. The pass SEQUENCE is not
+    // stored -- it lives in the host-mapped args page, and the flush that
+    // submits a prepared pass advances it (see the launcher's replay).
+    struct pass {
+        uint32_t                            ops    = 0;  // ops the pass held
+        std::vector<hlthunk_session::cb_at> chunks;     // the finished chunk list
+        std::vector<byte_range>             ranges;     // S20 operand ranges
+    };
+    // One finished graph: the whole graph's word record (the compare that makes
+    // the key a candidate rather than a verdict, the cb_key_rec rule), the
+    // arena/repack stamps every pass must share, and the ORDERED pass list a
+    // replay submits in order. A single-pass graph is a one-element list; a
+    // graph that flushed mid-build (a pass-cap split, a mid-graph drain) is N.
+    //
+    // h1188: a FILL is a host buffer write, not a launcher descriptor, so it
+    // cannot live in a pass's chunk list. Record it here instead, ordered by the
+    // pass it precedes: `pass_ordinal` is the number of passes the build had
+    // FLUSHED when the fill executed (== the index of the pass it must run
+    // before). The destination is the absolute device VA the fill wrote; the
+    // word record already folds the fill node's `data` (and op_params), so a
+    // moved/re-keyed destination changes the words and the entry never replays.
+    struct fill {
+        uint32_t pass_ordinal = 0;  // replay before passes[pass_ordinal]
+        uint64_t va           = 0;  // destination device VA
+        uint64_t nbytes       = 0;  // byte length of the write
+        uint32_t value_bits   = 0;  // the constant's float bits (0 == +0.0f)
+        uint8_t  dtype        = 0;  // GGML_TYPE_F32 / GGML_TYPE_F16
+    };
     struct entry {
-        uint64_t                            gen        = 0;  // arena_resets_ at build
-        uint64_t                            base       = 0;  // arena_sram_va_ at build
-        uint64_t                            gen_repack = 0;  // repack planes at build
-        uint32_t                            ops        = 0;  // ops the pass held (trace only)
-        std::vector<uint64_t>               words;          // exact node-list record
-        std::vector<hlthunk_session::cb_at> chunks;         // the finished chunk list
-        std::vector<byte_range>             ranges;         // S20 operand ranges
+        uint64_t              gen        = 0;  // arena_resets_ at build
+        uint64_t              base       = 0;  // arena_sram_va_ at build
+        uint64_t              gen_repack = 0;  // repack planes at build
+        std::vector<uint64_t> words;           // exact node-list record (whole graph)
+        std::vector<pass>     passes;          // the graph, in submission order
+        std::vector<fill>     fills;           // the graph's host fills, by pass
     };
 
     // The replay question, in the order that makes the key a candidate and the
@@ -339,7 +386,10 @@ class prepared_pass_table {
     // is the caller's: a held flush between arming and this flush can create a
     // plane, and the store must not outlive a repack-table move.
     int insert(uint64_t key, entry e, bool repack_moved) {
-        if (e.words.size() > max_words || words_total_ + e.words.size() > max_total_words) {
+        // an empty graph or one with too many passes is not cached; the word
+        // record (ONE per graph, not per pass) carries the existing word caps.
+        if (e.passes.empty() || e.passes.size() > max_passes ||
+            e.words.size() > max_words || words_total_ + e.words.size() > max_total_words) {
             return pass_cache_refused_caps;
         }
         if (repack_moved) {
@@ -370,17 +420,23 @@ class prepared_pass_table {
     // a bound on the stored per-graph word list (an oversized graph is simply
     // not cached) and on the entry count (a mis-keyed client cannot grow it)
     static constexpr size_t max_words     = 1u << 16;  // 64 Ki words = 512 KiB
-    static constexpr size_t max_per_key   = 4;
+    static constexpr size_t max_per_key   = 4;         // one entry per arena gen
     static constexpr size_t max_keys      = 2048;
+    // L10 multi-pass: the most passes ONE graph may store. A graph flushes only
+    // at a pass cap or a drain, so N is small (census ~1.45); this bounds the
+    // per-entry chunk footprint a single graph can pin.
+    static constexpr size_t max_passes    = 16;
     // and on the records the whole table keeps (a running sum, so the key and
     // per-key caps alone cannot add up to an unbounded footprint)
     static constexpr size_t max_total_words = 8u << 20;  // 64 MiB
 
     static bool live_in_arena(const entry & e, uint64_t sram_va, size_t arena_used) {
-        for (const auto & c : e.chunks) {
-            if (c.cb_size == 0 || c.cb_va < sram_va ||
-                c.cb_va - sram_va + c.cb_size > arena_used) {
-                return false;
+        for (const auto & p : e.passes) {
+            for (const auto & c : p.chunks) {
+                if (c.cb_size == 0 || c.cb_va < sram_va ||
+                    c.cb_va - sram_va + c.cb_size > arena_used) {
+                    return false;
+                }
             }
         }
         return true;
@@ -773,14 +829,24 @@ class hlthunk_launcher final : public launcher {
                 fprintf(stderr,
                         "[gaudi-timing] --- L10 pass cache v2: %llu graphs, submitted %llu chunks,"
                         " %llu ops over %llu flushes; refused: %llu holds, %llu repack-gen,"
-                        " %llu mid-graph, %llu caps ---\n",
+                        " %llu xgen, %llu caps ---\n",
                         (unsigned long long) g_l10.graphs,
                         (unsigned long long) g_l10.chunks, (unsigned long long) g_l10.ops,
                         (unsigned long long) g_l10.flushes,
                         (unsigned long long) g_l10.holds,
                         (unsigned long long) g_l10.repack,
-                        (unsigned long long) g_l10.midgraph,
+                        (unsigned long long) g_l10.xgen,
                         (unsigned long long) g_l10.caps);
+                {
+                    const double ppg = g_l10.graphs != 0
+                                           ? (double) g_l10.flushes / (double) g_l10.graphs
+                                           : 0.0;
+                    fprintf(stderr,
+                            "[gaudi-timing] --- L10 multicache: %.3f passes/graph,"
+                            " %llu multi-pass stored, %llu multi-pass hit ---\n",
+                            ppg, (unsigned long long) g_l10.multi_stores,
+                            (unsigned long long) g_l10.multi_hits);
+                }
             }
         }
         if (env_on("GGML_GAUDI_OP_TRACE")) {
@@ -2309,6 +2375,15 @@ class hlthunk_launcher final : public launcher {
         pass_cache_key_ = 0;
         pass_cache_words_.clear();
         pass_cache_flushes_ = 0;
+        // L10 multi-pass: this graph's finished passes are staged here as each
+        // flush completes, then committed as one ordered entry by the flush that
+        // closes an armed store. Drop anything half-staged from the last graph.
+        pass_cache_stage_.clear();
+        pass_cache_ranges_cur_.clear();
+        // h1188: the host fills this graph executed, staged with every pass and
+        // committed with them by the closing flush (see pass_cache_note_fill).
+        pass_cache_fills_.clear();
+        pass_cache_stage_eligible_ = true;
         g_l10.graphs++;
         // L10: the repack generation at graph entry. A build that creates or
         // frees a plane is NOT side-effect free (replay would skip the ensure),
@@ -2316,6 +2391,13 @@ class hlthunk_launcher final : public launcher {
         // entry also carries the stamp: a freed plane's VA can be re-used, which
         // is the same hazard the arena `gen`/`base` rule already guards.
         pass_cache_gen_begin_ = gaudi_repack_generation();
+        // L10 multi-pass: every pass of a graph must be built under ONE arena
+        // generation -- a reset between passes makes their chunk VAs name two
+        // arenas, which a single replay cannot restore. The first staged pass
+        // records the stamp; a later pass that sees a different one sets this
+        // flag and the graph is refused at the store site. (A reset BEFORE the
+        // first pass is fine: every pass then shares the new stamp.)
+        pass_cache_gen_mixed_ = false;
     }
 
     // h935: the graph's op count, set once per backend graph_compute. The decode
@@ -2332,6 +2414,66 @@ class hlthunk_launcher final : public launcher {
         timing::get().dump_copy_delta("gap");
     }
 
+    // h1188: re-issue one recorded GGML_OP_FILL. The build wrote it through the
+    // buffer interface (memset_tensor / set_tensor), so reproduce THAT byte
+    // image exactly: a c == 0.0f fill is a staged zero h2d (the 27B's only
+    // case), a non-zero fill stages the constant repeated at the dst dtype and
+    // an f16 constant rounds through ggml_fp32_to_fp16 (ggml_compute_forward_
+    // fill_f16). Drain a still-in-flight pass that touches the range first, the
+    // same launcher_drain_for_range the buffer memset does -- on replay this
+    // retires the just-submitted pass if it shares the buffer, so the fill lands
+    // after it and before the pass it precedes, matching the build order.
+    bool replay_fill(const prepared_pass_table::fill & f) {
+        if (f.nbytes == 0) {
+            return true;  // zero-sized view: the graph's documented no-op
+        }
+        ggml::gaudi::launcher_drain_for_range(f.va, f.nbytes);
+        float c;
+        memcpy(&c, &f.value_bits, sizeof(c));
+        std::vector<uint8_t> staging;
+        if (c == 0.0f) {
+            staging.assign((size_t) f.nbytes, 0);  // +0 bytes == +0.0f for f32 and f16
+        } else if (f.dtype == GGML_TYPE_F32) {
+            staging.resize((size_t) f.nbytes);
+            float * p = reinterpret_cast<float *>(staging.data());
+            for (size_t i = 0; i < (size_t) f.nbytes / sizeof(float); i++) {
+                p[i] = c;
+            }
+        } else {  // F16, the only other dtype supports_op admits
+            const ggml_fp16_t   h = ggml_fp32_to_fp16(c);
+            staging.resize((size_t) f.nbytes);
+            ggml_fp16_t *       p = reinterpret_cast<ggml_fp16_t *>(staging.data());
+            for (size_t i = 0; i < (size_t) f.nbytes / sizeof(ggml_fp16_t); i++) {
+                p[i] = h;
+            }
+        }
+        return session_->copy_h2d(f.va, staging.data(), (size_t) f.nbytes);
+    }
+
+    void pass_cache_note_fill(uint64_t va, uint64_t nbytes, uint32_t value_bits, uint8_t dtype) override {
+        // Only a graph that is being built for a legal store stages fills; a
+        // replay returns before its node loop, so nothing is noted there.
+        if (!pass_cache_stage_eligible_) {
+            return;
+        }
+        // Pass-granularity replay is EXACT for a fill, even one that ran while
+        // the current pass had chunks queued. In batch mode those chunks are
+        // deferred -- they execute only when this pass flushes -- so the fill's
+        // host write landed BEFORE every chunk of this pass. (If the fill's own
+        // range-drain forced a flush first, batch_chunks_ is empty here and the
+        // ordinal has already advanced past the flushed pass, so the fill lands
+        // after it.) Re-issuing the fill before passes[pass_ordinal] in the
+        // replay therefore reproduces the build order physically.
+        prepared_pass_table::fill f;
+        f.pass_ordinal = (uint32_t) pass_cache_stage_.size();  // the pass this fill precedes
+        f.va           = va;
+        f.nbytes       = nbytes;
+        f.value_bits   = value_bits;
+        f.dtype        = dtype;
+        pass_cache_fills_.push_back(f);
+        g_l10.fills++;
+    }
+
     int pass_cache_replay(uint64_t key, const std::vector<uint64_t> & words) override {
         if (!pass_cache_on() || batch_ops_ != 0 || !batch_chunks_.empty()) {
             return 1;  // not at a graph boundary: never replay over a live build
@@ -2339,31 +2481,73 @@ class hlthunk_launcher final : public launcher {
         // The whole verdict is the table's: arena window, then the repack
         // generation (a plane created or freed since the entry was built makes
         // a chunk VA name a different plane), then the word record (the key is
-        // a candidate, the record is the verdict), then every chunk still
-        // inside the live arena.
+        // a candidate, the record is the verdict), then every chunk of every
+        // pass still inside the live arena.
         const prepared_pass_table::entry * hit = pass_cache_.find(
             key, words, arena_resets_, arena_sram_va_, gaudi_repack_generation(),
             arena_sram_va_, (size_t) arena_used_);
         if (hit != nullptr) {
-            batch_chunks_  = hit->chunks;
-            batch_ranges_  = hit->ranges;  // S20: a host copy still drains this pass
-            batch_ops_     = hit->ops;
-            arena_pass0_   = arena_used_;  // a prepared pass appends no arena bytes
+            // A replay must not re-store: disarm and stop staging this graph.
+            pass_cache_key_ = 0;
+            pass_cache_words_.clear();
+            pass_cache_stage_eligible_ = false;
+            // L10 multi-pass: submit every stored pass in order, exactly as the
+            // build did when it split -- batch_flush() for a mid-graph pass
+            // (its wait deferred under S20), end_graph() for the graph's close.
+            // Each flush advances the args-page sequence, the image region and
+            // the ring itself, so nothing here is re-derived from the node list.
+            //
+            // h1188: the FILLs the build executed between passes are re-issued
+            // here at their recorded ordinal, BEFORE the pass they precede. The
+            // fills are stored in build order (pass ordinals only increase), so
+            // a single forward cursor interleaves them with the pass submissions.
+            const size_t npass = hit->passes.size();
+            size_t       fi    = 0;
+            const size_t nfill = hit->fills.size();
+            for (size_t i = 0; i < npass; i++) {
+                while (fi < nfill && hit->fills[fi].pass_ordinal == (uint32_t) i) {
+                    if (!replay_fill(hit->fills[fi])) {
+                        return -1;
+                    }
+                    fi++;
+                }
+                const prepared_pass_table::pass & p = hit->passes[i];
+                batch_chunks_ = p.chunks;
+                batch_ranges_ = p.ranges;  // S20: a host copy still drains this pass
+                batch_ops_    = p.ops;
+                arena_pass0_  = arena_used_;  // a prepared pass appends no arena bytes
+                const int rc = (i + 1 < npass) ? batch_flush() : end_graph();
+                if (rc != 0) {
+                    return -1;
+                }
+            }
+            // defensive: a fill recorded at or past the last pass (impossible in
+            // the build's own order -- the closing flush is the final pass -- but
+            // run it after the graph rather than drop it silently).
+            while (fi < nfill) {
+                if (!replay_fill(hit->fills[fi])) {
+                    return -1;
+                }
+                fi++;
+            }
             pass_cache_hits_++;
             g_l10.pc_hits++;
             g_l10.pc_keys = pass_cache_.keys();
+            if (npass > 1) {
+                g_l10.multi_hits++;
+            }
             if (!pass_cache_announced_) {
                 pass_cache_announced_ = true;
-                fprintf(stderr, "[gaudi-pass-cache] first hit: %zu chunks, %u ops,"
-                                " %zu-word record, pass %llu\n",
-                        hit->chunks.size(), hit->ops, hit->words.size(),
+                size_t nchunks = 0;
+                for (const auto & p : hit->passes) {
+                    nchunks += p.chunks.size();
+                }
+                fprintf(stderr, "[gaudi-pass-cache] first hit: %zu pass(es), %zu chunks,"
+                                " %zu-word record, %zu fill(s), at pass %llu\n",
+                        npass, nchunks, hit->words.size(), nfill,
                         (unsigned long long) batch_passes_);
             }
-            // Close the graph exactly as graph_compute would: end_graph()
-            // is batch_flush() under S20 and the full drain when the
-            // cross-graph contract is restored (GGML_GAUDI_CROSS_GRAPH=0).
-            const int rc = end_graph();
-            return rc == 0 ? 0 : -1;
+            return 0;
         }
         pass_cache_misses_++;
         g_l10.pc_misses++;
@@ -2377,12 +2561,10 @@ class hlthunk_launcher final : public launcher {
         if (!pass_cache_on()) {
             return;
         }
-        // A graph that flushed mid-build is several passes. This cache holds one
-        // pass per graph, so refuse rather than replay half a graph.
-        if (pass_cache_flushes_ != 0) {
-            g_l10.midgraph++;
-            return;
-        }
+        // L10 multi-pass: a graph that flushed mid-build no longer refuses whole.
+        // Its passes were staged at their own flushes; the flush that closes this
+        // armed store commits them as one ordered entry (see the store site in
+        // batch_flush). Only the per-graph repack guard remains here.
         // L10: the build must not have created or freed a repack plane. A
         // quantized weight's private plane is ensured lazily INSIDE the
         // dispatch, and a replay skips that ensure (the gate's q8_0/q4_K/q5_K
@@ -5054,7 +5236,6 @@ class hlthunk_launcher final : public launcher {
         // decided at the end, and only for a flush that succeeded.
         const uint64_t        pass_store_key   = pass_cache_key_;
         std::vector<uint64_t> pass_store_words = std::move(pass_cache_words_);
-        std::vector<byte_range> pass_store_ranges;
         pass_cache_key_ = 0;
         pass_cache_words_.clear();
         if (batch_chunks_.empty()) {
@@ -5457,9 +5638,11 @@ class hlthunk_launcher final : public launcher {
             batch_ranges_.clear();
             // L10: the store below runs after the possible synchronous wait,
             // which EMPTIES inflight_ranges_ (nothing is in flight any more).
-            // Keep a copy now: it is the set a replay has to restore.
-            if (pass_store_key != 0) {
-                pass_store_ranges = inflight_ranges_;
+            // Keep a copy now, for EVERY pass of a graph being staged: it is the
+            // set a replay of that pass has to restore. (Captured before the
+            // wait; the staged copy is moved into the entry at the store site.)
+            if (pass_cache_stage_eligible_) {
+                pass_cache_ranges_cur_ = inflight_ranges_;
             }
             if (!batch_pipe_) {
                 ok = batch_wait_inflight();
@@ -5513,43 +5696,74 @@ class hlthunk_launcher final : public launcher {
                                         sizeof(int32_t);
             ok = session_->staging_upload(zero_buf_, mail_va_, ring_bytes);
         }
-        // L10: keep this graph's pass. Only the graph's own flush stores — the
-        // store is armed by graph_compute after the node loop, and a flush that
-        // ran before it (a pass-cap split, a mid-graph drain) makes the graph
-        // several passes, so pass_cache_store() refuses when pass_cache_flushes_
-        // is non-zero. `inflight_ranges_` holds this pass's operand ranges here
-        // (the swap above, or already, with cross-graph overlap off), which is
-        // what a host copy must drain against on a replay.
-        if (ok && pass_store_key != 0 && !batch_chunks_.empty()) {
-            prepared_pass_table::entry e;
-            e.gen        = arena_resets_;
-            e.base       = arena_sram_va_;
-            const uint64_t gen_repack = gaudi_repack_generation();
-            e.gen_repack = gen_repack;
-            e.ops        = batch_ops_;
-            e.words      = std::move(pass_store_words);
-            e.chunks     = batch_chunks_;
-            e.ranges     = std::move(pass_store_ranges);
-            // The table owns the caps, the eviction and the counter; the
-            // repack re-check is ours because only the launcher knows when a
-            // held flush could have created a plane between arming and here.
-            const int refused = pass_cache_.insert(pass_store_key, std::move(e),
-                                                   gen_repack != pass_cache_gen_begin_);
-            if (refused < 0) {
-                pass_cache_stores_++;
-                g_l10.pc_stores++;
-                g_l10.pc_keys = pass_cache_.keys();
-                if (pass_cache_stores_ == 1 || (pass_cache_stores_ & 255) == 0) {
-                    fprintf(stderr, "[gaudi-pass-cache] %llu pass(es) stored, %llu hits,"
-                                    " %llu misses, %zu keys\n",
-                            (unsigned long long) pass_cache_stores_,
-                            (unsigned long long) pass_cache_hits_,
-                            (unsigned long long) pass_cache_misses_, pass_cache_.keys());
+        // L10 multi-pass: stage this finished pass. A graph that flushed
+        // mid-build is several passes; each flush stages its own chunk list and
+        // ranges here, and the flush that closes an ARMED store (the graph's own
+        // end_graph under a successful build) commits all of them as one ordered
+        // entry. A mid-graph flush leaves pass_store_key 0: it stages but never
+        // commits. `pass_cache_ranges_cur_` was captured before the wait above.
+        if (ok && pass_cache_stage_eligible_ && !batch_chunks_.empty()) {
+            // Record this pass's arena stamp: the first staged pass fixes it, a
+            // later pass under a different one means a reset split the graph.
+            if (pass_cache_stage_.empty()) {
+                pass_cache_gen_first_  = arena_resets_;
+                pass_cache_base_first_ = arena_sram_va_;
+            } else if (arena_resets_ != pass_cache_gen_first_ ||
+                       arena_sram_va_ != pass_cache_base_first_) {
+                pass_cache_gen_mixed_ = true;
+            }
+            prepared_pass_table::pass sp;
+            sp.ops    = batch_ops_;
+            sp.chunks = batch_chunks_;   // includes this pass's tail signals
+            sp.ranges = std::move(pass_cache_ranges_cur_);
+            pass_cache_stage_.push_back(std::move(sp));
+            pass_cache_ranges_cur_.clear();
+            if (pass_store_key != 0) {
+                // The graph's closing flush: commit the whole graph, or refuse.
+                const uint64_t gen_repack = gaudi_repack_generation();
+                if (pass_cache_gen_mixed_) {
+                    // a reset mid-build: the passes name VAs from two arenas
+                    g_l10.xgen++;
+                } else {
+                    const bool multi_pass = pass_cache_stage_.size() > 1;
+                    prepared_pass_table::entry e;
+                    e.gen        = pass_cache_gen_first_;
+                    e.base       = pass_cache_base_first_;
+                    e.gen_repack = gen_repack;
+                    e.words      = std::move(pass_store_words);
+                    e.passes     = std::move(pass_cache_stage_);
+                    // h1188: the host fills the build executed, ordered by pass.
+                    // A replay re-issues each before the pass it precedes.
+                    e.fills      = std::move(pass_cache_fills_);
+                    // The table owns the caps, eviction and counter; the repack
+                    // re-check is ours because only the launcher knows when a
+                    // held flush could have created a plane during the build.
+                    const int refused = pass_cache_.insert(pass_store_key, std::move(e),
+                                                           gen_repack != pass_cache_gen_begin_);
+                    if (refused < 0) {
+                        pass_cache_stores_++;
+                        g_l10.pc_stores++;
+                        g_l10.pc_keys = pass_cache_.keys();
+                        if (multi_pass) {
+                            g_l10.multi_stores++;
+                        }
+                        if (pass_cache_stores_ == 1 || (pass_cache_stores_ & 255) == 0) {
+                            fprintf(stderr, "[gaudi-pass-cache] %llu graph(s) stored, %llu hits,"
+                                            " %llu misses, %zu keys\n",
+                                    (unsigned long long) pass_cache_stores_,
+                                    (unsigned long long) pass_cache_hits_,
+                                    (unsigned long long) pass_cache_misses_, pass_cache_.keys());
+                        }
+                    } else if (refused == pass_cache_refused_caps) {
+                        g_l10.caps++;
+                    } else if (refused == pass_cache_refused_repack) {
+                        g_l10.repack++;
+                    }
                 }
-            } else if (refused == pass_cache_refused_caps) {
-                g_l10.caps++;
-            } else if (refused == pass_cache_refused_repack) {
-                g_l10.repack++;
+                // The armed store is consumed: nothing more stages this graph.
+                pass_cache_stage_.clear();
+                pass_cache_fills_.clear();
+                pass_cache_stage_eligible_ = false;
             }
         }
         pass_cache_flushes_++;
@@ -5815,6 +6029,19 @@ class hlthunk_launcher final : public launcher {
     std::vector<uint64_t> pass_cache_words_;          // ... and its record
     uint32_t              pass_cache_flushes_ = 0;    // batch_flush() calls this graph
     uint64_t              pass_cache_gen_begin_ = 0;  // repack generation at graph entry
+    // L10 multi-pass: this graph's finished passes, staged at each flush and
+    // committed as one ordered entry by the graph-closing flush of an armed
+    // store. `pass_cache_ranges_cur_` is the in-progress pass's ranges, captured
+    // before the wait empties inflight_ranges_; `gen_first_`/`base_first_` are
+    // the arena stamp of the first staged pass, and `gen_mixed_` flags a later
+    // pass that saw a different one (a reset split the graph -- not cacheable).
+    std::vector<prepared_pass_table::pass> pass_cache_stage_;
+    std::vector<prepared_pass_table::fill> pass_cache_fills_;  // h1188: host fills, by pass
+    std::vector<byte_range>                pass_cache_ranges_cur_;
+    bool                                   pass_cache_stage_eligible_ = false;
+    uint64_t                               pass_cache_gen_first_  = 0;
+    uint64_t                               pass_cache_base_first_ = 0;
+    bool                                   pass_cache_gen_mixed_  = false;
     uint64_t              pass_cache_hits_    = 0;
     uint64_t              pass_cache_misses_  = 0;
     uint64_t              pass_cache_stores_  = 0;
