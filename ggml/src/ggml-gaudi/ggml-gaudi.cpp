@@ -74,6 +74,11 @@ static bool env_off(const char * name) {
     return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
 
+// h1191: default-ON bisect knob for the host-KV L10 fault. FILL=0 stops the
+// build recording GGML_OP_FILL into the prepared-pass entry AND restores the
+// h1187 bypass (a fill-bearing graph is not cached at all). Inert when unset.
+static bool pass_cache_fill_on() { return !env_off("GGML_GAUDI_PASS_CACHE_FILL"); }
+
 // h192: STRICT opt-in knob for the strided RMS_NORM claim. Unlike env_on(),
 // the literal "0" is the OFF arm: compose always sets a listed knob, and the
 // pre-card A/B needs a host-set value that rejects the claim (h194 reads it).
@@ -1256,6 +1261,8 @@ struct ggml_backend_gaudi_context {
             }
         }
         long                         launched = 0;
+        bool                         graph_has_fill = false;  // h1191: FILL=0 bypass
+        bool                         graph_host_fill = false;  // h1191: host-dst fill guard
         if (trace) {
             GGML_LOG_INFO("ggml-gaudi: graph_compute: %d node(s)\n", cgraph->n_nodes);
         }
@@ -1304,14 +1311,29 @@ struct ggml_backend_gaudi_context {
             // sees the fill's destination, byte length and constant, and noting
             // it AFTER the dispatch folds in any flush the fill's own range-drain
             // triggered (so the recorded ordinal is where the write truly lands).
-            if (pass_cache && node->op == GGML_OP_FILL && node->data != nullptr) {
-                float    c;
-                uint32_t bits;
-                memcpy(&c, node->op_params, sizeof(c));
-                memcpy(&bits, &c, sizeof(bits));
-                ctx->launcher->pass_cache_note_fill((uint64_t) (uintptr_t) node->data,
-                                                    (uint64_t) ggml_nbytes(node), bits,
-                                                    (uint8_t) node->type);
+            if (pass_cache && node->op == GGML_OP_FILL) {
+                // h1191: a fill whose destination is a HOST buffer records a host
+                // CPU pointer, not a device VA -- that is the -nkvo 1
+                // recurrent-state zero-init. Replaying it would copy_h2d() to
+                // that pointer as a device address and page-fault the PDMA
+                // (WR_PERM), so such a graph is never cached or replayed. A
+                // device-buffer fill (device-KV) is recorded and replayed exactly
+                // as before. FILL=0 additionally bypasses EVERY fill-bearing
+                // graph (the bisect knob; inert when unset).
+                graph_has_fill = true;
+                const bool host_dst = node->buffer != nullptr &&
+                                      ggml_backend_buffer_is_host(node->buffer);
+                if (host_dst) {
+                    graph_host_fill = true;  // permanent guard: cannot be replayed safely
+                } else if (node->data != nullptr && pass_cache_fill_on()) {
+                    float    c;
+                    uint32_t bits;
+                    memcpy(&c, node->op_params, sizeof(c));
+                    memcpy(&bits, &c, sizeof(bits));
+                    ctx->launcher->pass_cache_note_fill((uint64_t) (uintptr_t) node->data,
+                                                        (uint64_t) ggml_nbytes(node), bits,
+                                                        (uint8_t) node->type);
+                }
             }
             launched++;
         }
@@ -1349,9 +1371,14 @@ struct ggml_backend_gaudi_context {
         // L10: every node (and every held launch the flushes above emitted) has
         // been built into this pass, so end_graph()'s flush is the pass to keep.
         if (pass_cache) {
-            // L10: a pass is only complete if nothing is still held: the held launch
-            // is not in the chunk list, so storing it would ship an incomplete pass.
-            if (!gaudi_holds_armed()) {
+            if ((graph_has_fill && !pass_cache_fill_on()) || graph_host_fill) {
+                // h1191: refuse this graph. FILL=0 bypasses every fill-bearing
+                // graph; the permanent guard bypasses any graph with a
+                // host-resident fill (it cannot be replayed safely). Counted,
+                // not stored.
+                ctx->launcher->pass_cache_note_refused(
+                    ::ggml::gaudi::pass_cache_refused_fill);
+            } else if (!gaudi_holds_armed()) {
                 ctx->launcher->pass_cache_store(pass_key, std::move(pass_words));
             } else {
                 // Counted, not stored: the guard above is unchanged.

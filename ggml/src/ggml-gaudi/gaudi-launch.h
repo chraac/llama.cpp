@@ -191,6 +191,7 @@ enum pass_cache_refusal {
     pass_cache_refused_repack   = 1,  // the build created/freed a repack plane
     pass_cache_refused_midgraph = 2,  // the graph flushed mid-build (several passes)
     pass_cache_refused_caps     = 3,  // the word record exceeds the table's caps
+    pass_cache_refused_fill     = 4,  // h1191: FILL=0 bypass — a fill-bearing graph
 };
 
 class launcher {

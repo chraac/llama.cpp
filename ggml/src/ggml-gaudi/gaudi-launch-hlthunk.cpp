@@ -276,6 +276,14 @@ static bool env_on(const char * name) {
     return v != nullptr && v[0] != '\0';
 }
 
+// h1191: default-ON bisect knob for the host-KV L10 fault. MULTI=0 refuses any
+// prepared-pass entry with more than one pass (single-pass entries still cache).
+// Inert when unset/empty.
+static bool pass_cache_multi_on() {
+    const char * v = getenv("GGML_GAUDI_PASS_CACHE_MULTI");
+    return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+}
+
 // h838/R1 — defined in gaudi-hlthunk-session.cpp: prints the live (un-retired)
 // driver-CS list at a drain. Environment-gated inside (GGML_GAUDI_CS_TRACE): a
 // no-op unless that variable is set.
@@ -390,6 +398,12 @@ class prepared_pass_table {
         // record (ONE per graph, not per pass) carries the existing word caps.
         if (e.passes.empty() || e.passes.size() > max_passes ||
             e.words.size() > max_words || words_total_ + e.words.size() > max_total_words) {
+            return pass_cache_refused_caps;
+        }
+        // h1191: MULTI=0 refuses multi-pass entries outright (the bisect knob);
+        // single-pass entries still cache. Counted with the caps refusal so the
+        // existing census keeps one bucket for "not stored".
+        if (!pass_cache_multi_on() && e.passes.size() > 1) {
             return pass_cache_refused_caps;
         }
         if (repack_moved) {
