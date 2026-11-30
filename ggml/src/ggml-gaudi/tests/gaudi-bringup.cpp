@@ -22127,6 +22127,27 @@ int rung_h656_scal_arm0() {
     bool pa = false, pb = false, pc = false;
     bool transport_ok = false;  // a0: the legacy direct-CS transport retires
 
+    // ---- h1154: does an hlthunk DRAM allocation survive scal_init? ----------
+    // h667's gate is exactly this call failing right after scal_init. scal takes
+    // the whole DRAM as FullPool only when the SUM of HBM/HBM_EXTERNAL pools is
+    // non-zero (scal_init_gaudi2.cpp:226-233, :318-326); with every pool
+    // HOST-typed that sum is 0 and no FullPool is constructed. This arm measures
+    // the claim with nothing else running: scal_init, then one 1 MiB device
+    // allocation. GAUDI_H656_CFG selects the config, so ONE binary tests both
+    // the shipped config and the all-HOST one.
+    if (arm == "alloc") {
+        const uint64_t h  = hlthunk_device_memory_alloc(fd, 1u << 20, 0, /*contiguous=*/true,
+                                                        /*shared=*/false);
+        const uint64_t va = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+        printf("[H656 %s] (alloc) hlthunk_device_memory_alloc(1 MiB) after scal_init(%s): "
+               "handle=0x%llx va=0x%llx\n", (h != 0 && va != 0) ? "PASS" : "FAIL", cfg,
+               (unsigned long long) h, (unsigned long long) va);
+        if (h != 0) {
+            hlthunk_device_memory_free(fd, h);
+        }
+        return finish((h != 0 && va != 0) ? 0 : 1);
+    }
+
     // ---- (a) hlthunk_host_memory_map + a copy round-trip -------------------
     // Decoupled by design: the shipped copy path (lin_dma_copy) always stages
     // through a host-mapped bounce buffer, so a plain host<->device copy cannot
