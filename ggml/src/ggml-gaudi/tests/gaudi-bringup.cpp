@@ -22136,6 +22136,35 @@ int rung_h656_scal_arm0() {
     // allocation. GAUDI_H656_CFG selects the config, so ONE binary tests both
     // the shipped config and the all-HOST one.
     if (arm == "alloc") {
+        // First: what pools did scal actually construct? A HOST pool carries a
+        // host_base_address; an HBM pool has none. This is the check that the
+        // override reached scal at all before any conclusion is drawn from the
+        // allocation below.
+        using scal_poolinfo_fn = int (*)(void *, void *);
+        auto pool_info = (scal_poolinfo_fn) dlsym(hscal, "scal_pool_get_info");
+        struct pool_info_t {  // scal_memory_pool_info (scal.h:210-220)
+            void *       scal;
+            const char * name;
+            unsigned     idx;
+            uint64_t     device_base_address;
+            void *       host_base_address;
+            uint32_t     core_base_address;
+            uint64_t     totalSize;
+            uint64_t     freeSize;
+        };
+        static const char * const pn[] = { "global_hbm", "host_shared", "hbm_shared", "hbm_binary" };
+        for (const char * nm : pn) {
+            void * p = nullptr;
+            if (pool_info != nullptr && get_pool(sh, nm, &p) == 0 && p != nullptr) {
+                pool_info_t pi{};
+                const int rc = pool_info(p, &pi);
+                printf("[H656] pool %-11s rc=%d total=%llu MiB host_base=%p core=0x%08x device=0x%llx\n",
+                       nm, rc, (unsigned long long) (pi.totalSize >> 20), pi.host_base_address,
+                       pi.core_base_address, (unsigned long long) pi.device_base_address);
+            } else {
+                printf("[H656] pool %-11s ABSENT\n", nm);
+            }
+        }
         const uint64_t h  = hlthunk_device_memory_alloc(fd, 1u << 20, 0, /*contiguous=*/true,
                                                         /*shared=*/false);
         const uint64_t va = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
