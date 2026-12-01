@@ -2238,21 +2238,37 @@ struct ggml_backend_gaudi_device_impl {
             // (Llama-3.2-1B 64, Llama-3.x-3B 128, qwen35's key_length 256).
             // DK must match on q/k/v: the kernel keeps one accumulator width.
             //
-            // 256 is correct but stays OPT-IN (`GGML_GAUDI_ATTN_D256=1`) on
-            // measured economics, not suspicion: the wide body used to miss by
-            // 2-6 % NMSE in the first head of each launch after any large op
-            // sweep (it spilled a q chunk to VLM, and the spill store is
-            // scheduled against an in-flight `ld_tnsr` — see FA_BODY_NV4); it
-            // no longer spills and the unfiltered suite is 646/646 with the
-            // 256 claim on. What keeps it off by default is the only model that
-            // needs it: qwen35-27B runs `-nkvo 1`, where the fused node reads
-            // the host KV cache over PCIe and costs decode — pp8/tg8
-            // 25.16/5.57 with 256 on vs 24.38/6.13 off (2026-10-31, r=3).
-            // Flip this default once the 27B can run `-nkvo 0`, or gate the
-            // claim on a device-resident K/V.
+            // 256 is correct and (h1204) default-ON behind a device-residency
+            // gate, on measured economics, not suspicion: the wide body used to
+            // miss by 2-6 % NMSE in the first head of each launch after any
+            // large op sweep (it spilled a q chunk to VLM, and the spill store
+            // is scheduled against an in-flight `ld_tnsr` — see FA_BODY_NV4);
+            // it no longer spills and the unfiltered suite is 646/646 with the
+            // 256 claim on. The only model that needs it is qwen35-27B, which
+            // at `-nkvo 1` reads the host KV cache over PCIe and loses decode —
+            // pp8/tg8 25.16/5.57 with 256 on vs 24.38/6.13 off (2026-10-31,
+            // r=3). h1204 flipped the default and gated it on a device-resident
+            // K/V (the remedy this note prescribed): at `-nkvo 0` the 256 arm is
+            // claimed, at `-nkvo 1` it falls back to 64/128 exactly as before.
             const int64_t hd = q->ne[0];
-            const bool    hd_ok =
-                hd == 64 || hd == 128 || (hd == 256 && env_on("GGML_GAUDI_ATTN_D256"));
+            // h1204: 256 is claimed only when the fused node reads a DEVICE-
+            // resident K/V. At `-nkvo 1` (host cache) it crosses PCIe and
+            // loses decode, so the widening is gated on residency, not just the
+            // knob. The same claim also cannot fire at prefill at any width:
+            // the n_tok > 1 refusal above sends prefill to the CPU tower
+            // (unless GGML_GAUDI_ATTN_PREFILL). `"0"` is the same-binary OFF
+            // A/B (env_off semantics: unset/empty = ON).
+            const auto fa_root = [](const struct ggml_tensor * t) {
+                while (t->view_src != nullptr) { t = t->view_src; }
+                return t;
+            };
+            const auto fa_host = [&](const struct ggml_tensor * t) {
+                const struct ggml_tensor * r = fa_root(t);
+                return r->buffer != nullptr && ggml_backend_buffer_is_host(r->buffer);
+            };
+            const bool d256_ok = hd == 256 && !env_off("GGML_GAUDI_ATTN_D256") &&
+                                 !fa_host(k) && !fa_host(v);
+            const bool    hd_ok = hd == 64 || hd == 128 || d256_ok;
             if (!hd_ok || k->ne[0] != hd || v->ne[0] != hd) {
                 return rej(__LINE__);
             }
@@ -2422,7 +2438,7 @@ struct ggml_backend_gaudi_device_impl {
             // (host-side copies); the residency rule still claims device-side
             // copies exactly as at the D cell.
             if ((!env_on("GGML_GAUDI_CLAIM_EXTRA") || env_off("GGML_GAUDI_CLAIM_CPY")) &&
-                !(env_on("GGML_GAUDI_CLAIM_DELTA") && env_on("GGML_GAUDI_CLAIM_DELTA_CPY")) &&
+                !(!env_off("GGML_GAUDI_CLAIM_DELTA") && env_on("GGML_GAUDI_CLAIM_DELTA_CPY")) &&
                 !device_side(op)) {
                 return false;
             }
@@ -2504,8 +2520,9 @@ struct ggml_backend_gaudi_device_impl {
         // scalar per (head, token). The state plane is the whole point — with
         // this claimed, GET_ROWS/SCALE/CPY around it can stay on the device.
         //
-        // Opt-in (GGML_GAUDI_CLAIM_DELTA=1) because the whole delta-net claim
-        // set MEASURED NEGATIVE on the 27B (h21, -p 8 -n 8 -nkvo 1, r=3):
+        // Opt-in was the h21 ruling: the whole delta-net claim set MEASURED
+        // NEGATIVE on the 27B at `-nkvo 1` (host recurrent state) (h21,
+        // -p 8 -n 8 -nkvo 1, r=3):
         //   all off            6.10-6.13 tg8   24.4 pp8
         //   GDN only           5.10            19.6
         //   GDN+CPY            5.36            22.0
@@ -2513,15 +2530,23 @@ struct ggml_backend_gaudi_device_impl {
         //   the full set       4.71            18.7
         //   GDN, body EMPTY    4.72            20.1   <- kernel is not the cost
         // The kernel itself is free (an empty body runs the full set within
-        // noise of the real one); the cost is one device launch plus the state
-        // plane's crossing per claimed op, ~0.5 ms per layer over 49 layers.
-        // Kept because it is the prerequisite for any fused delta-net body
-        // (D4): the win has to come from fewer launches, not from the claim.
+        // noise of the real one); at `-nkvo 1` the cost is the state plane's
+        // crossing per claimed op, ~0.5 ms per layer over 49 layers.
+        // h1204 flips this default ON, but only where it pays: the claim is
+        // now gated to DECODE (token axis == 1) on a DEVICE-resident state, so
+        // the `-nkvo 1` path this table measured stays exactly as it was
+        // (residency gate below), while the device-KV default gets the claim
+        // -- the delta cell is the best decode configuration measured there
+        // (item 0, -nkvo 0: tg16 9.83 -> 13.88, +41 %). The prefill cost of the
+        // ungated claim (-9.5 % pp512) is removed by the token-axis gate.
         if (op->op == GGML_OP_GATED_DELTA_NET) {
             // h36 item 1: the block needs the op on the device -- llama.cpp's
             // fused-op resolver disables the fused GDN when this claim is off
             // (the decomposed path emits no GATED_DELTA_NET at all).
-            if (!env_on("GGML_GAUDI_CLAIM_DELTA") && !gaudi_gdn_block_enabled()) {
+            // h1204: default-ON. `"0"` is the same-binary OFF A/B (env_off
+            // semantics: unset/empty = ON); the delta-net block switch still
+            // overrides it on.
+            if (env_off("GGML_GAUDI_CLAIM_DELTA") && !gaudi_gdn_block_enabled()) {
                 return false;
             }
             const struct ggml_tensor * q    = op->src[0];
@@ -2547,6 +2572,29 @@ struct ggml_backend_gaudi_device_impl {
             const int64_t sv = st->ne[0];
             const int64_t hv = v->ne[1];
             const int64_t nt = v->ne[2];
+            // h1204: the delta-net claim is a strict DECODE claim. Two shape
+            // gates, both must hold, and both leave the refused path exactly
+            // where the claim-off placement puts it (the CPU GATED_DELTA_NET):
+            //
+            //  * token axis == 1. At prefill (nt = prompt length) the device
+            //    body walks the token axis serially and is slower than the CPU
+            //    op it replaces -- the delta cell's measured -9.5 % pp512 (h1204
+            //    item 0, -nkvo 0: 103.37 -> 93.54 t/s). Refusing nt > 1 restores
+            //    prefill, bit-identical to the claim-off arm.
+            //  * state device-resident. At -nkvo 1 the recurrent state is host
+            //    mapped and the device body pays PCIe per token (h21: GDN-only
+            //    tg8 5.10 vs all-off 6.10). Refusing a host root keeps the
+            //    host-KV ladder byte-identical to today.
+            if (nt != 1) {
+                return false;
+            }
+            {
+                const struct ggml_tensor * r = st;
+                while (r->view_src != nullptr) { r = r->view_src; }
+                if (r->buffer != nullptr && ggml_backend_buffer_is_host(r->buffer)) {
+                    return false;
+                }
+            }
             if (sv <= 0 || (sv % 64) != 0 || sv > 128 || hv <= 0 || nt <= 0) {
                 return false;
             }
