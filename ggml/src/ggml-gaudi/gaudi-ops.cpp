@@ -1069,14 +1069,15 @@ bool rms_norm_scale_on() {
     return on;
 }
 
-// h1201: the scalar l2-norm SCALE fold (DEFAULT OFF). "1" opts in; unset, empty
-// and "0" are the CPU island (the OFF A/B arm). Read once: it sits on every
-// dispatch while a norm is held. The fold also needs rms_norm_scale_on() (the
-// hold that arms it, default ON); with that knob off the fold never fires.
+// h1201/h1203: the scalar l2-norm SCALE fold (DEFAULT ON). "0" is the
+// same-binary OFF A/B arm; unset, empty and anything-but-"0" are ON. Read once:
+// it sits on every dispatch while a norm is held. The fold also needs
+// rms_norm_scale_on() (the hold that arms it, default ON); with that knob off
+// the fold never fires.
 bool rms_norm_scale_s_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE_S");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }

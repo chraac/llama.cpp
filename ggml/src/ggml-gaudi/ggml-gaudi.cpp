@@ -94,7 +94,7 @@ static bool rms_strided_enabled() {
 // anonymous-namespace predicates directly. The semantics MUST match those
 // definitions byte for byte:
 //   hold (GGML_GAUDI_RMS_NORM_SCALE)    : default ON  (unset/empty/"0"[no] ... on)
-//   fold (GGML_GAUDI_RMS_NORM_SCALE_S)  : default OFF (unset/empty/"0" off, "1" on)
+//   fold (GGML_GAUDI_RMS_NORM_SCALE_S)  : default ON  (unset/empty/"0"[no] ... on; "0" is the same-binary OFF A/B arm)
 static bool rms_norm_scale_hold_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE");
@@ -105,7 +105,7 @@ static bool rms_norm_scale_hold_on() {
 static bool rms_norm_scale_fold_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE_S");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }
@@ -1698,6 +1698,33 @@ struct ggml_backend_gaudi_device_impl {
             const struct ggml_tensor * w   = op->src[0];
             const struct ggml_tensor * x   = op->src[1];
             if (w == nullptr || x == nullptr) {
+                return false;
+            }
+            // h1203: the upstream "scaled mm" / src1-precision semantics
+            // (ggml_mul_mat_ext, PR #28898) are NOT honoured by these kernels.
+            // A scale_weight / scale_activations operand (op->src[2] / src[3],
+            // reached through the src-index-correct accessor) is a post-matmul
+            // multiply the device path never applies -- refuse it, as the
+            // BLAS/CANN backends do. The src1 precision hint is subtler: only
+            // the F16 weight path violates it. That path casts the f32
+            // activation down to f16 (ggml_cast_f32_to_f16 + ggml_gemv_f16a,
+            // gaudi-ops.cpp), which PREC_BF16/PREC_F32 forbid and which NaNs
+            // on the test's 1e6-range src1; the F32 and Q8_0 weight paths keep
+            // src1 at/above the hint and pass the identical tests. So refuse
+            // the hint ONLY on F16 weights, preserving the F32/Q8_0 coverage.
+            // Neither predicate is on a real model path: the 27B/1B graphs set
+            // no weight scale (it only comes from an NVFP4/F8_E4M3 weight or a
+            // GGUF .scale tensor) and no src1 hint (only MoE / prec_a4
+            // metadata does). Use ggml_get_src_scale -- MUL_MAT_ID's src[2] is
+            // ids, not a scale -- and read op_params[3] via ggml_prec_get_src,
+            // never op_params[0] (the accumulation hint, which real attention
+            // matmuls DO set to BF16).
+            if (ggml_get_src_scale(op, 0) != nullptr || ggml_get_src_scale(op, 1) != nullptr) {
+                return false;
+            }
+            const enum ggml_prec src1_prec = ggml_prec_get_src(op, 1);
+            if ((src1_prec == GGML_PREC_F32 || src1_prec == GGML_PREC_BF16) &&
+                w->type == GGML_TYPE_F16) {
                 return false;
             }
             // H4 Phase 4 (catalogue D1): bf16 and f16 weights ride the H2
