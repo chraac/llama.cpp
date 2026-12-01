@@ -697,12 +697,22 @@ bool bias_armed() {
     return bias_state.stage != bias_pending::none;
 }
 
-// h971: the opt-in arm for the softplus x scale extension (probe, default
-// off -- empty / "0" / unset all keep the shipped chain).
+// h1216: SHIPPED DEFAULT ON. The softplus x scale epilogue is the exact log1p
+// body ggml_gemv_q4_0_bias_splp (h992/h1210: exact to <=1e-6 on the anchor
+// rung, spill-free 29 VR / 0) fused into the delta-net gate GEMV. Measured on
+// the 27B -nkvo decode at 21fab865e4 (h1216): the 64-token greedy text is
+// bit-identical to the shipped chain (clean sha c10a6377b6b9698e both arms, the
+// [gaudi-pass-cache] lines stripped) and the run issues 6048 fewer device ops /
+// 3264 fewer graphs (ON 91844 vs OFF 97892 over 64 decode tokens) -- the h971
+// "48 SOFTPLUS islands + 48 MUL launches per token" mechanism -- at generation
+// 14.6 vs 14.2 t/s. The A/B ran same-binary; this only flips the default. The
+// OFF arm remains the literal "0" (the gemv_bias_on convention); unset, empty
+// and every other value keep it ON. h971's old +2.4 % was on the inexact
+// gemv_q4_0_bias_sp body, retired by h981; the default name is the exact body.
 bool gemv_sp_on() {
     static const bool on = [] {
         const char * v = getenv("GGML_GAUDI_GEMV_SP");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;
 }
