@@ -123,6 +123,17 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // issued in the per-partition rotated order (own ELF; gemv_q4_0_blk128shuf
     // stays the shipped default and the A/B control by name).
     {_binary___gemv_q4_0_blk128shuf_rot_gaudi2_o_start, _binary___gemv_q4_0_blk128shuf_rot_gaudi2_o_end},
+    // h1213: the 10 op-bitten shipped kernels glued through the enum harness.
+    {_binary___cast_f32_to_bf16_gaudi2_o_start, _binary___cast_f32_to_bf16_gaudi2_o_end},
+    {_binary___cast_f32_to_f16_gaudi2_o_start, _binary___cast_f32_to_f16_gaudi2_o_end},
+    {_binary___cast_f16_to_f32_gaudi2_o_start, _binary___cast_f16_to_f32_gaudi2_o_end},
+    {_binary___add_bcast_f32_gaudi2_o_start, _binary___add_bcast_f32_gaudi2_o_end},
+    {_binary___copy_packed_f32_sqz0probe_gaudi2_o_start, _binary___copy_packed_f32_sqz0probe_gaudi2_o_end},
+    {_binary___gemv_mxfp4_lanes_tok4_gaudi2_o_start, _binary___gemv_mxfp4_lanes_tok4_gaudi2_o_end},
+    {_binary___gemv_q4_0_lanes_gu_gaudi2_o_start, _binary___gemv_q4_0_lanes_gu_gaudi2_o_end},
+    {_binary___gemv_q4_0_lanes_tok4_gaudi2_o_start, _binary___gemv_q4_0_lanes_tok4_gaudi2_o_end},
+    {_binary___gemv_q4_0_lanes_tok_zw4_gaudi2_o_start, _binary___gemv_q4_0_lanes_tok_zw4_gaudi2_o_end},
+    {_binary___gemv_q8_0_lanes_gu_gaudi2_o_start, _binary___gemv_q8_0_lanes_gu_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -206,6 +217,17 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q4_0_blk128bias_gaudi2",
     // h1013: the shipped blk128 decode body, weight loads in rotated order
     "ggml_gemv_q4_0_blk128shuf_rot_gaudi2",
+    // h1213: the 10 op-bitten shipped kernels glued through the enum harness
+    "ggml_cast_f32_to_bf16",
+    "ggml_cast_f32_to_f16",
+    "ggml_cast_f16_to_f32",
+    "ggml_add_bcast_f32",
+    "ggml_copy_packed_f32_sqz0probe",
+    "ggml_gemv_mxfp4_lanes_tok4",
+    "ggml_gemv_q4_0_lanes_gu",
+    "ggml_gemv_q4_0_lanes_tok4",
+    "ggml_gemv_q4_0_lanes_tok_zw4",
+    "ggml_gemv_q8_0_lanes_gu",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1466,8 +1488,13 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q8_0_lanes_bc(
 
 // D7: f32 elementwise multiply. dim0 = K (the 64-lane axis), dim1 = rows;
 // `b` is either the same shape or rank-1 {K} (row broadcast).
+// h1213: `blob_idx` selects the embedded ELF -- the mul body (id 11) shares the
+// operand geometry, index space and access patterns with add_bcast_f32 (the
+// same source compiled with -DMUL_OP_ADD), so the same instantiation serves it
+// with its own blob.
 tpc_lib_api::GlueCodeReturn instantiate_mul_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+                                                tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                uint32_t blob_idx = GGML_GAUDI2_KERNEL_MUL_F32) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 2 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -1512,7 +1539,7 @@ tpc_lib_api::GlueCodeReturn instantiate_mul_f32(const tpc_lib_api::HabanaKernelP
     out_defs->inputTensorAccessPattern[1].mapping[1].start_b       = 0;
     out_defs->inputTensorAccessPattern[1].mapping[1].end_b         = br == rows ? 0 : (float) (rows - 1);
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_MUL_F32], out_defs);
+    return copy_elf(blobs[blob_idx], out_defs);
 }
 
 // D7: f32 RMS norm. dim0 = rows; every work point owns one row.
@@ -2362,8 +2389,12 @@ tpc_lib_api::GlueCodeReturn instantiate_copy_f32(const tpc_lib_api::HabanaKernel
 //   out flat {3C, 1, S} f32 (the dense cache row)
 // Index space: dim0 = C/16 work items (one 64-lane load = 16 channels x 4 taps),
 // dim1 = 1, dim2 = S. The kernel stores 48 squeezed lanes per item.
+// h1213: `blob_idx` selects the embedded ELF -- the sqz0probe body shares this
+// geometry (it is the same squeeze store with the counter initialised), so the
+// same instantiation serves it with its own blob.
 tpc_lib_api::GlueCodeReturn instantiate_copy_packed_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                        tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+                                                        tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                        uint32_t blob_idx = GGML_GAUDI2_KERNEL_COPY_PACKED_F32) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 1 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -2408,7 +2439,7 @@ tpc_lib_api::GlueCodeReturn instantiate_copy_packed_f32(const tpc_lib_api::Haban
         out_defs->outputTensorAccessPattern[0].mapping[d].a              = 1;
     }
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_COPY_PACKED_F32], out_defs);
+    return copy_elf(blobs[blob_idx], out_defs);
 }
 
 // h54: dim-0 CONCAT with explicit source strides.
@@ -2693,6 +2724,184 @@ tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaK
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_GDN_BLOCK_F32], out_defs);
 }
 
+// h1213: the f32 <-> 16-bit casts (own ELF each; one input + one output).
+//   cast_f32_to_bf16 / cast_f32_to_f16: src {K, n_tok} f32 -> dst {K, n_tok}
+//     16-bit. Index space {ceil(K/128), n_tok}; each work point owns a
+//     128-element block (two 64-lane loads, one 128-lane store).
+//   cast_f16_to_f32: src {64, nb, n_tok} f16 -> dst {64, nb, n_tok} f32 with
+//     nb = ceil(n/64). Index space {nb, n_tok}; each work point owns one
+//     64-lane line (dim0 is the whole 64 within the point).
+tpc_lib_api::GlueCodeReturn instantiate_cast(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                             tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                             uint32_t kernel) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 1 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    out_defs->indexSpaceRank = 5;
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    if (kernel == GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16 ||
+        kernel == GGML_GAUDI2_KERNEL_CAST_F32_TO_F16) {
+        const TensorDataType want_dst =
+            (kernel == GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16) ? DATA_BF16 : DATA_F16;
+        if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
+            in_defs->outputTensors[0].geometry.dataType != want_dst) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+        const uint64_t n     = in_defs->outputTensors[0].geometry.maxSizes[0];  // K
+        const uint64_t n_tok = in_defs->outputTensors[0].geometry.maxSizes[1];
+        if (n == 0 || in_defs->inputTensors[0].geometry.maxSizes[0] != n) {
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        }
+        out_defs->indexSpaceGeometry[0] = (n + 127) / 128;
+        out_defs->indexSpaceGeometry[1] = n_tok == 0 ? 1 : n_tok;
+        for (int t = 0; t < 2; t++) {
+            TensorAccessPattern & p = (t == 0) ? out_defs->inputTensorAccessPattern[0]
+                                               : out_defs->outputTensorAccessPattern[0];
+            p.mapping[0].indexSpaceDim = 0;
+            p.mapping[0].a             = 128;
+            p.mapping[0].start_b       = 0;
+            p.mapping[0].end_b         = 127;
+            p.mapping[1].indexSpaceDim = 1;
+            p.mapping[1].a             = 1;
+            p.mapping[1].start_b       = 0;
+            p.mapping[1].end_b         = 0;
+        }
+        return copy_elf(blobs[kernel], out_defs);
+    }
+
+    // cast_f16_to_f32
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_F16 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    const uint64_t nb    = in_defs->outputTensors[0].geometry.maxSizes[1];
+    const uint64_t n_tok = in_defs->outputTensors[0].geometry.maxSizes[2];
+    if (in_defs->outputTensors[0].geometry.maxSizes[0] != 64 || nb == 0 ||
+        in_defs->inputTensors[0].geometry.maxSizes[0] != 64) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    out_defs->indexSpaceGeometry[0] = nb;
+    out_defs->indexSpaceGeometry[1] = n_tok == 0 ? 1 : n_tok;
+    for (int t = 0; t < 2; t++) {
+        TensorAccessPattern & p = (t == 0) ? out_defs->inputTensorAccessPattern[0]
+                                           : out_defs->outputTensorAccessPattern[0];
+        map_dim_const(p, 0, 64);
+        p.mapping[1].indexSpaceDim = 0;
+        p.mapping[1].a             = 1;
+        p.mapping[1].start_b       = 0;
+        p.mapping[1].end_b         = 0;
+        p.mapping[2].indexSpaceDim = 1;
+        p.mapping[2].a             = 1;
+        p.mapping[2].start_b       = 0;
+        p.mapping[2].end_b         = 0;
+    }
+    return copy_elf(blobs[kernel], out_defs);
+}
+
+// h1213: the Q4_0 / Q8_0 gate/up pair -- both FFN projections in one launch.
+//   in  x_q   {K, n}      i8   (shared activation)
+//       x_d   {K/32, n}   f32  (shared activation scale)
+//       wq_a  {(K/2|K)*NP} i8  (projection 0 packed weights, flat)
+//       wd_a  {NP, K/32}   f16 (projection 0 scales)
+//       wq_b  {(K/2|K)*NP} i8  (projection 1 packed weights, flat)
+//       wd_b  {NP, K/32}   f16 (projection 1 scales)
+//   out out_a {N, n} f32  /   out_b {N, n} f32
+// Index space dim0 = 2 * (NP/256): work items [0, nrb) run projection 0 (up)
+// into out_a, [nrb, 2*nrb) projection 1 (gate) into out_b -- the kernel derives
+// the half and the within-half row block from rb itself, so every tensor keeps
+// the single-projection access pattern. `q4` selects the packed-plane width
+// (K/2 nibbles for Q4_0, K bytes for Q8_0); `blob_idx` selects the ELF.
+tpc_lib_api::GlueCodeReturn instantiate_gemv_gu(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                tpc_lib_api::HabanaKernelInstantiation * out_defs,
+                                                bool     q4,
+                                                uint32_t blob_idx) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 6 || in_defs->outputTensorNr != 2) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    const TensorDataType want_in[6] = {DATA_I8,  DATA_F32, DATA_I8,
+                                       DATA_F16, DATA_I8,  DATA_F16};
+    for (int t = 0; t < 6; t++) {
+        if (in_defs->inputTensors[t].geometry.dataType != want_in[t]) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+    for (int t = 0; t < 2; t++) {
+        if (in_defs->outputTensors[t].geometry.dataType != DATA_F32) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+
+    const uint64_t k     = in_defs->inputTensors[0].geometry.maxSizes[0];
+    const uint64_t nb    = k / 32;
+    const uint64_t n_pad = in_defs->inputTensors[3].geometry.maxSizes[0];
+    const uint64_t n     = in_defs->outputTensors[0].geometry.maxSizes[0];
+    const uint64_t nc    = in_defs->outputTensors[0].geometry.maxSizes[1];
+    const uint64_t wq_sz = (q4 ? (k / 2) : k) * n_pad;
+    if (k % 32 != 0 || n == 0 || n > n_pad || n_pad % 256 != 0 ||
+        in_defs->inputTensors[0].geometry.maxSizes[1] != nc ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != nb ||
+        in_defs->inputTensors[1].geometry.maxSizes[1] != nc ||
+        in_defs->inputTensors[2].geometry.maxSizes[0] != wq_sz ||
+        in_defs->inputTensors[3].geometry.maxSizes[1] != nb ||
+        in_defs->inputTensors[4].geometry.maxSizes[0] != wq_sz ||
+        in_defs->inputTensors[5].geometry.maxSizes[0] != n_pad ||
+        in_defs->inputTensors[5].geometry.maxSizes[1] != nb ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != n ||
+        in_defs->outputTensors[1].geometry.maxSizes[0] != n ||
+        in_defs->outputTensors[1].geometry.maxSizes[1] != nc) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank      = 5;
+    out_defs->indexSpaceGeometry[0] = 2 * (n_pad / 256);  // half 0 up, half 1 gate
+    out_defs->indexSpaceGeometry[1] = nc;
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // x_q {K,nc} and x_d {nb,nc}: whole vectors per work point
+    for (int t = 0; t < 2; t++) {
+        map_dim_const(out_defs->inputTensorAccessPattern[t], 0, t == 0 ? k : nb);
+        out_defs->inputTensorAccessPattern[t].mapping[1].indexSpaceDim = 1;
+        out_defs->inputTensorAccessPattern[t].mapping[1].a             = 1;
+        out_defs->inputTensorAccessPattern[t].mapping[1].start_b       = 0;
+        out_defs->inputTensorAccessPattern[t].mapping[1].end_b         = 0;
+    }
+    // wq_a / wq_b: flat packed byte planes, one element per coordinate
+    for (int t = 2; t <= 4; t += 2) {
+        out_defs->inputTensorAccessPattern[t].mapping[0].indexSpaceDim = 0;
+        out_defs->inputTensorAccessPattern[t].mapping[0].a             = 0;
+        out_defs->inputTensorAccessPattern[t].mapping[0].start_b       = 0;
+        out_defs->inputTensorAccessPattern[t].mapping[0].end_b         = (float) wq_sz - 1;
+    }
+    // wd_a / wd_b {n_pad, nb}: whole block axis, 256 rows per work point
+    for (int t = 3; t <= 5; t += 2) {
+        out_defs->inputTensorAccessPattern[t].mapping[0].indexSpaceDim = 0;
+        out_defs->inputTensorAccessPattern[t].mapping[0].a             = 256;
+        out_defs->inputTensorAccessPattern[t].mapping[0].start_b       = 0;
+        out_defs->inputTensorAccessPattern[t].mapping[0].end_b         = 255;
+        map_dim_const(out_defs->inputTensorAccessPattern[t], 1, nb);
+    }
+    // out_a / out_b {N,nc}: one row per (row-block, column)
+    for (int t = 0; t < 2; t++) {
+        out_defs->outputTensorAccessPattern[t].mapping[0].indexSpaceDim = 0;
+        out_defs->outputTensorAccessPattern[t].mapping[0].a             = 1;
+        out_defs->outputTensorAccessPattern[t].mapping[0].start_b       = 0;
+        out_defs->outputTensorAccessPattern[t].mapping[0].end_b         = 0;
+        out_defs->outputTensorAccessPattern[t].mapping[1].indexSpaceDim = 1;
+        out_defs->outputTensorAccessPattern[t].mapping[1].a             = 1;
+        out_defs->outputTensorAccessPattern[t].mapping[1].start_b       = 0;
+        out_defs->outputTensorAccessPattern[t].mapping[1].end_b         = 0;
+    }
+
+    return copy_elf(blobs[blob_idx], out_defs);
+}
+
 }  // namespace
 
 }  // namespace ggml::gaudi::glue
@@ -2956,6 +3165,35 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // geometry as the shipped body, so its own instantiate and
                     // its own blob.
                     return ggml::gaudi::glue::instantiate_gemv_q4_0_blk128shuf_rot(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_F16:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F16_TO_F32:
+                    // h1213: one output dtype per cast; the instantiate infers
+                    // the geometry from the enum.
+                    return ggml::gaudi::glue::instantiate_cast(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_ADD_BCAST_F32:
+                    // h1213: same operand geometry as mul_f32 (the same source
+                    // with -DMUL_OP_ADD); pass its OWN blob id (h83 lesson).
+                    return ggml::gaudi::glue::instantiate_mul_f32(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_COPY_PACKED_F32_SQZ0PROBE:
+                    // h1213: the same squeeze store with the counter initialised;
+                    // pass its OWN blob id.
+                    return ggml::gaudi::glue::instantiate_copy_packed_f32(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_MXFP4_LANES_TOK4:
+                    // h1213: same 5-operand geometry as the untiled MXFP4 body;
+                    // the 4-column tile is internal to the loop nest.
+                    return ggml::gaudi::glue::instantiate_gemv_mxfp4(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_TOK4:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_TOK_ZW4:
+                    // h1213: same 4-operand q4 geometry as the untiled Q4_0 body;
+                    // the 4-column tile is internal to the loop nest.
+                    return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ true);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_GU:
+                    // h1213: the Q4_0 gate/up pair (6 in / 2 out).
+                    return ggml::gaudi::glue::instantiate_gemv_gu(in_defs, out_defs, /*q4*/ true, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU:
+                    // h1213: the Q8_0 gate/up pair (6 in / 2 out, K-byte w_q).
+                    return ggml::gaudi::glue::instantiate_gemv_gu(in_defs, out_defs, /*q4*/ false, i);
             }
         }
     }

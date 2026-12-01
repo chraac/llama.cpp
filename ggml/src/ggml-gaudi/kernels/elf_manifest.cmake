@@ -51,14 +51,15 @@
 # by this tree and must not be registered.
 
 set(ELF_MANIFEST_ROWS
-    "add_bcast_f32|0|0|-||-1||||1"
+    "add_bcast_f32|0|1|generic|h1213_glue_registration|76|ggml_add_bcast_f32|instantiate_mul_f32|i|1"
     "add_f32|1|1|generic|add_f32|0|ggml_add_f32_gaudi2|instantiate_add_f32|i|1"
     "add_f32_tail|1|1|generic|add_f32|60|ggml_add_f32_tail|instantiate_add_f32|i|1"
     "bc_probe|1|1|generic|bc_probe|64|ggml_bc_probe_gaudi2|instantiate_bc_probe||0"
     "bf16_probe|1|1|generic|bf16_probe|28|ggml_bf16_probe_gaudi2|instantiate_bf16_probe||1"
-    "cast_f32_to_bf16|1|0|-||-1||||1"
-    "cast_f32_to_f16|1|0|-||-1||||1"
-    "cast_f16_to_f32|1|0|-||-1||||1"
+    # h1213: glued through the enum harness (cast, one output dtype per enum).
+    "cast_f32_to_bf16|1|1|generic|h1213_glue_registration|73|ggml_cast_f32_to_bf16|instantiate_cast|i|1"
+    "cast_f32_to_f16|1|1|generic|h1213_glue_registration|74|ggml_cast_f32_to_f16|instantiate_cast|i|1"
+    "cast_f16_to_f32|1|1|generic|h1213_glue_registration|75|ggml_cast_f16_to_f32|instantiate_cast|i|1"
     "concat_f32|1|1|generic|concat_f32|47|ggml_concat_f32_gaudi2|instantiate_concat_f32||1"
     "copy_f32|1|1|generic|copy_f32|32|ggml_copy_f32_gaudi2|instantiate_copy_f32||1"
     # h299: the packed conv-state copy (decode view form). Own ELF so the
@@ -67,7 +68,7 @@ set(ELF_MANIFEST_ROWS
     # h325: the same body with an initialised squeeze counter (reset_sqz_cntr
     # (0,0) + counter 0). Card-only probe, loaded by name
     # (GGML_GAUDI_CPY_PACKED_KERNEL=ggml_copy_packed_f32_sqz0probe).
-    "copy_packed_f32_sqz0probe|0|0|-||-1||||1"
+    "copy_packed_f32_sqz0probe|0|1|generic|h1213_glue_registration|77|ggml_copy_packed_f32_sqz0probe|instantiate_copy_packed_f32|i|1"
     # h570: the q4_K / Q8_0 -> f16 dequant pass probes (bodies live under
     # kernels/tests/). Card-only, loaded by name from the dequant_perf rung
     # (h570/h571 probes `ls kernels/dequant_pass{,_q8}_gaudi2.o`); no glue
@@ -145,7 +146,7 @@ set(ELF_MANIFEST_ROWS
     "gemv_mxfp4_abl_mac|0|0|-||-1||||1"
     "gemv_mxfp4_abl_wts|0|0|-||-1||||1"
     "gemv_mxfp4_lanes|1|1|generic|gemv_mxfp4|10|ggml_gemv_mxfp4_lanes_gaudi2|instantiate_gemv_mxfp4||1"
-    "gemv_mxfp4_lanes_tok4|0|0|-||-1||||1"
+    "gemv_mxfp4_lanes_tok4|0|1|generic|h1213_glue_registration|78|ggml_gemv_mxfp4_lanes_tok4|instantiate_gemv_mxfp4|i|1"
     "gemv_q4_0_abl_act|0|0|-||-1||||1"
     "gemv_q4_0_abl_gone|0|0|-||-1||||1"
     "gemv_q4_0_abl_mac|0|0|-||-1||||1"
@@ -200,14 +201,14 @@ set(ELF_MANIFEST_ROWS
     "gemv_q4_0_k2_pipe2|0|0|-||-1||||1"
     "gemv_q4_0_k2_pipe4|0|0|-||-1||||1"
     "gemv_q4_0_lanes|1|1|generic|gemv_q4_0|8|ggml_gemv_q4_0_lanes_gaudi2|instantiate_gemv_quant|i,true|1"
-    "gemv_q4_0_lanes_gu|1|0|-||-1||||1"
+    "gemv_q4_0_lanes_gu|1|1|generic|h1213_glue_registration|79|ggml_gemv_q4_0_lanes_gu|instantiate_gemv_gu|true,i|1"
     "gemv_q4_0_lanes_gu1p|1|0|-||-1||||1"
     "gemv_q4_0_lanes_gu2|1|0|-||-1||||1"
     "gemv_q4_0_lanes_gu4|1|0|-||-1||||1"
     "gemv_q4_0_lanes_guw|1|0|-||-1||||1"
-    "gemv_q4_0_lanes_tok4|0|0|-||-1||||1"
+    "gemv_q4_0_lanes_tok4|0|1|generic|h1213_glue_registration|80|ggml_gemv_q4_0_lanes_tok4|instantiate_gemv_quant|i,true|1"
     "gemv_q4_0_lanes_tok_blk128probe|0|0|-||-1||||1"
-    "gemv_q4_0_lanes_tok_zw4|0|0|-||-1||||1"
+    "gemv_q4_0_lanes_tok_zw4|0|1|generic|h1213_glue_registration|81|ggml_gemv_q4_0_lanes_tok_zw4|instantiate_gemv_quant|i,true|1"
     "gemv_q4_0_lanes_tok_zw4_csplit|0|0|-||-1||||1"
     "gemv_q4_0_lshr|0|0|-||-1||||1"
     "gemv_q4_0_pdpd|0|0|-||-1||||1"
@@ -261,7 +262,7 @@ set(ELF_MANIFEST_ROWS
     "gemv_q8_0_k2_u8|0|0|-||-1||||1"
     "gemv_q8_0_lanes|1|1|generic|gemv_q8_0|9|ggml_gemv_q8_0_lanes_gaudi2|instantiate_gemv_quant|i,false|1"
     "gemv_q8_0_lanes_bc|1|1|generic|gemv_q8_0_lanes_bc|65|ggml_gemv_q8_0_lanes_bc|instantiate_gemv_q8_0_lanes_bc||1"
-    "gemv_q8_0_lanes_gu|1|0|-||-1||||1"
+    "gemv_q8_0_lanes_gu|1|1|generic|h1213_glue_registration|82|ggml_gemv_q8_0_lanes_gu|instantiate_gemv_gu|false,i|1"
     "gemv_q8_0_lanes_gu_hoist|1|0|-||-1||||1"
     "gemv_q8_0_lanes_splitk|1|1|generic|gemv_q8_splitk|20|ggml_gemv_q8_0_lanes_splitk4|instantiate_q8_splitk||0"
     "gemv_q8_0_lanes_splitk4|0|0|-||-1||||1"

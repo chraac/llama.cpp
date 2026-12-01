@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <vector>
 
 #include "sim_test.hpp"
 
@@ -77,3 +79,58 @@ TEST(UnaryF32Gaudi2, SoftplusAligned64) { run_unary_case(GGML_GAUDI2_KERNEL_UNAR
 // passthrough above 20 and underflows to 0 far below zero
 TEST(UnaryF32Gaudi2, SoftplusWideRange) { run_unary_case(GGML_GAUDI2_KERNEL_UNARY_SOFTPLUS, UNARY_SOFTPLUS, 128, 30.0f); }
 TEST(UnaryF32Gaudi2, SoftplusTail193) { run_unary_case(GGML_GAUDI2_KERNEL_UNARY_SOFTPLUS, UNARY_SOFTPLUS, 193, 10.0f); }
+
+// h1214: the ≥2-unary 4× self-comparison. Two claimed unaries (SOFTPLUS then
+// SILU) are issued together, the pair submitted FOUR times, and every output
+// bitwise-compared to the first submit. A deterministic kernel/launch path
+// returns identical bytes on all four; the h1190/h1192 claim nondeterminism is
+// in the backend's scheduler/claim hold (gaudi-ops.cpp's single file-static
+// bias_state, written by a claimed SOFTPLUS at :3470-3473), which this kernel
+// sim NEVER executes -- so a green here scopes the defect to the scheduler, not
+// the kernel bodies (h1196) and not anything the card-free sim can drive.
+TEST(UnaryF32Gaudi2, TwoUnaryPairFourSubmitBitwise) {
+    constexpr uint64_t n = 128;
+    SimTensor a1({n}, tpc_lib_api::DATA_F32);
+    SimTensor a2({n}, tpc_lib_api::DATA_F32);
+    uint32_t seed = 0x1214u;
+    for (uint64_t i = 0; i < n; i++) {
+        a1.f32()[i] = simtest::lcg_f32(seed) * 6.0f;
+        a2.f32()[i] = simtest::lcg_f32(seed) * 8.0f;
+    }
+
+    std::vector<std::vector<uint8_t>> o1(4), o2(4);
+    for (int it = 0; it < 4; it++) {
+        SimTensor r1({n}, tpc_lib_api::DATA_F32);
+        SimTensor r2({n}, tpc_lib_api::DATA_F32);
+        {
+            SimHarness h;
+            h.in_defs.inputTensorNr = 1;
+            h.load_tensor(&h.in_defs.inputTensors[0], a1);
+            h.in_defs.outputTensorNr = 1;
+            h.load_tensor(&h.in_defs.outputTensors[0], r1);
+            ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_UNARY_SOFTPLUS), tpc_lib_api::GLUE_SUCCESS);
+            std::vector<tpc_tests::TensorDesc2> d = { a1.descriptor(), r1.descriptor() };
+            h.run(d);
+        }
+        {
+            SimHarness h;
+            h.in_defs.inputTensorNr = 1;
+            h.load_tensor(&h.in_defs.inputTensors[0], a2);
+            h.in_defs.outputTensorNr = 1;
+            h.load_tensor(&h.in_defs.outputTensors[0], r2);
+            ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_UNARY_SILU), tpc_lib_api::GLUE_SUCCESS);
+            std::vector<tpc_tests::TensorDesc2> d = { a2.descriptor(), r2.descriptor() };
+            h.run(d);
+        }
+        o1[it] = r1.data;
+        o2[it] = r2.data;
+    }
+    ASSERT_FALSE(o1[0].empty());
+    ASSERT_FALSE(o2[0].empty());
+    for (int it = 1; it < 4; it++) {
+        EXPECT_EQ(std::memcmp(o1[0].data(), o1[it].data(), o1[0].size()), 0)
+            << "softplus submit " << it << " differs from submit 0 (kernel nondeterminism)";
+        EXPECT_EQ(std::memcmp(o2[0].data(), o2[it].data(), o2[0].size()), 0)
+            << "silu submit " << it << " differs from submit 0 (kernel nondeterminism)";
+    }
+}

@@ -233,4 +233,26 @@ extern unsigned char _binary___gemv_q4_0_blk128shuf_rot_gaudi2_o_end[];
 // so the shipped rms_norm_f32 + mul_f32 two-launch chain stays the A/B control.
 extern unsigned char _binary___rms_norm_scale_f32_gaudi2_o_start[];
 extern unsigned char _binary___rms_norm_scale_f32_gaudi2_o_end[];
+// h1213: the 10 op-bitten shipped kernels glued through the enum harness (the
+// three launcher sync primitives signal/wait_idx/wait_so stay card-only).
+extern unsigned char _binary___cast_f32_to_bf16_gaudi2_o_start[];
+extern unsigned char _binary___cast_f32_to_bf16_gaudi2_o_end[];
+extern unsigned char _binary___cast_f32_to_f16_gaudi2_o_start[];
+extern unsigned char _binary___cast_f32_to_f16_gaudi2_o_end[];
+extern unsigned char _binary___cast_f16_to_f32_gaudi2_o_start[];
+extern unsigned char _binary___cast_f16_to_f32_gaudi2_o_end[];
+extern unsigned char _binary___add_bcast_f32_gaudi2_o_start[];
+extern unsigned char _binary___add_bcast_f32_gaudi2_o_end[];
+extern unsigned char _binary___copy_packed_f32_sqz0probe_gaudi2_o_start[];
+extern unsigned char _binary___copy_packed_f32_sqz0probe_gaudi2_o_end[];
+extern unsigned char _binary___gemv_mxfp4_lanes_tok4_gaudi2_o_start[];
+extern unsigned char _binary___gemv_mxfp4_lanes_tok4_gaudi2_o_end[];
+extern unsigned char _binary___gemv_q4_0_lanes_gu_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q4_0_lanes_gu_gaudi2_o_end[];
+extern unsigned char _binary___gemv_q4_0_lanes_tok4_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q4_0_lanes_tok4_gaudi2_o_end[];
+extern unsigned char _binary___gemv_q4_0_lanes_tok_zw4_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q4_0_lanes_tok_zw4_gaudi2_o_end[];
+extern unsigned char _binary___gemv_q8_0_lanes_gu_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q8_0_lanes_gu_gaudi2_o_end[];
 }

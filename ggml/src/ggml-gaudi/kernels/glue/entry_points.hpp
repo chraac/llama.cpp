@@ -233,7 +233,22 @@ enum ggml_gaudi2_kernel : uint32_t {
     // same fold as gemv_q4_0_blk128shuf (only the load issue order moves). Own
     // ELF so the shipped body stays the default and the A/B control by name.
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_ROT = 72,
-    GGML_GAUDI2_KERNEL_COUNT    = 73,
+    // h1213: sim glue for the 13 op-bitten shipped kernels. 10 are glueable
+    // through the enum harness (the casts, add_bcast, the packed-copy probe,
+    // the MXFP4 tile, both Q4_0/Q8_0 gate/up pairs and both Q4_0 prefill
+    // tiles); the 3 launcher sync primitives (signal / wait_idx / wait_so) are
+    // NOT enum-instantiable and stay card-only (see the manifest exclusion note).
+    GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16          = 73,
+    GGML_GAUDI2_KERNEL_CAST_F32_TO_F16           = 74,
+    GGML_GAUDI2_KERNEL_CAST_F16_TO_F32           = 75,
+    GGML_GAUDI2_KERNEL_ADD_BCAST_F32             = 76,
+    GGML_GAUDI2_KERNEL_COPY_PACKED_F32_SQZ0PROBE = 77,
+    GGML_GAUDI2_KERNEL_GEMV_MXFP4_LANES_TOK4     = 78,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_GU        = 79,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_TOK4      = 80,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_TOK_ZW4   = 81,
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU        = 82,
+    GGML_GAUDI2_KERNEL_COUNT    = 83,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
