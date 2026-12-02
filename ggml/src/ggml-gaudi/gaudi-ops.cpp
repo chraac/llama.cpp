@@ -801,6 +801,26 @@ bool q4_xd_in_plane_on() {
     }();
     return on;
 }
+
+// h1238: a GEMV-only decode fan-out hint. The blanket
+// GGML_GAUDI_DECODE_PARTS=24 is a 2 % LOSS on the 27B because it widens every
+// decode kernel (+5,481 chunks/step); widening ONLY the Q4_0 blk128 decode
+// GEMV adds ~1,312 (5x128 + 10x48 + 12x16) and the new in-plane body pays at
+// the wide geometry (h1235/h1238: gate/up 12x3 86.0 -> 17x2 74.1 us). This is
+// a NUMBER, not a flag: unset/empty (or 0) = off = today's per-graph policy.
+// Read once (magic static), logged once at first use. Applied only on the
+// q4_blk128 descriptor (n_tok == 1); the launcher's S13 min-items rule exempts
+// ggml_gemv, so the hint survives to the chunk plan.
+uint32_t q4_decode_parts_hint() {
+    static const uint32_t n = [] {
+        const char *   v = getenv("GGML_GAUDI_Q4_DECODE_PARTS");
+        const uint32_t n = (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 0u;
+        GGML_LOG_INFO("ggml-gaudi: Q4 decode GEMV parts hint = %u (GGML_GAUDI_Q4_DECODE_PARTS)\n", n);
+        return n;
+    }();
+    return n;
+}
+
 //
 // llama.cpp builds `alpha = reshape(MUL_MAT(ssm_alpha, x), 48, 1, 1)` and then
 // `ADD(alpha, ssm_dt.bias)`, so the ADD's src0 is a RESHAPE of the held GEMV's
@@ -4622,6 +4642,16 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                                                                                    : "ggml_gemv_q4_0_lanes_tok_zw4"))
                                                                                : "ggml_gemv_q4_0_zp"))))
                                                : q8_choice.name);
+                    // h1238: widen ONLY the Q4_0 blk128 decode GEMV's fan-out
+                    // (n_tok == 1 only -- q4_blk128 is set only there). The
+                    // hint is applied by the launcher before its caps (the TPC count and the
+                    // item count) and before
+                    // the S13 min-items rule (which exempts ggml_gemv); the
+                    // same `parts` feeds the per-op and the batch-carrier chunk
+                    // plan. 0 = unset = the shipped per-graph policy.
+                    if (q4_blk128) {
+                        d.parts_hint = q4_decode_parts_hint();
+                    }
                     // h138/h142: the column-split Q4_0 prefill body folds the
                     // column tile into dim0 (one item per row block x column
                     // tile), so it needs a flat index space instead of
