@@ -253,7 +253,14 @@ enum ggml_gaudi2_kernel : uint32_t {
     // producer is quantize_q8_1_pack with XD_IN_PLANE=1). Own ELF, opt-in by
     // GGML_GAUDI_Q4_XD_IN_PLANE=1.
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XP = 83,
-    GGML_GAUDI2_KERNEL_COUNT    = 84,
+    // h1237: the shipped blk128 decode body with the per-block x_d scalar load
+    // replaced by ONE 64-lane x_d tensor read per group of 64 blocks plus a
+    // documented lane broadcast (the reader-only body; the producer is the
+    // SHIPPED quantize_q8_1_pack). Bitwise the shipped body's. Own ELF so the
+    // shipped and xp bodies stay the A/B controls by name; opt-in by
+    // GGML_GAUDI_Q4_XD_IN_PLANE=xr.
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XR = 84,
+    GGML_GAUDI2_KERNEL_COUNT    = 85,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

@@ -40,6 +40,14 @@ set(WORD_BUDGETS
     # is unchanged at 51 cw).
     "gemv_q4_0_blk128shuf_xp     51"
 
+    # h1237 item 4: the shipped body with the per-block x_d scalar load replaced
+    # by ONE 64-lane x_d tensor read per group of 64 blocks (outside the counted
+    # loop) + a lane broadcast. 257 words whole; the innermost loop .LBB0_8
+    # (line 141) re-derived from the container tpc-clang 2.7.33 single-file
+    # census at the build's exact flags = 50 cw (build_check/h1237/i4_census/),
+    # .text byte-identical to the card-proven candidate xr_c_bcast.
+    "gemv_q4_0_blk128shuf_xr     50"
+
     # h307 probe: the same body with wright's addressing form (four
     # persistent row-block cursors). One innermost loop = 46 cw, derived
     # from the build that added it (2026-11-15).

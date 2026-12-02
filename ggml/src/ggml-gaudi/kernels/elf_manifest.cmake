@@ -191,6 +191,12 @@ set(ELF_MANIFEST_ROWS
     # Glue-registered so the sim can instantiate both this and the shipped
     # arithmetic body on the same plane.
     "gemv_q4_0_blk128shuf_xp|1|1|generic|gemv_q4_0_blk128shuf_xp|83|ggml_gemv_q4_0_blk128shuf_xp_gaudi2|instantiate_gemv_q4_0_blk128shuf_xp||1"
+    # h1237 item 4: the same body as a READER-ONLY x_d elimination -- one 64-lane
+    # x_d tensor read per 64 blocks + a lane broadcast, bitwise the shipped
+    # body's (card-proven). Own ELF, opt-in by GGML_GAUDI_Q4_XD_IN_PLANE=xr;
+    # its producer is the SHIPPED quantize_q8_1_pack. Glue-registered so the
+    # sim instantiates it by its own id (the blob-identity test).
+    "gemv_q4_0_blk128shuf_xr|1|1|generic|gemv_q4_0_blk128shuf_xr|84|ggml_gemv_q4_0_blk128shuf_xr_gaudi2|instantiate_gemv_q4_0_blk128shuf_xr||1"
     "gemv_q4_0_blk128c4|0|0|-||-1||||1"
     # h1064: the 256-row HALF-item body on the unchanged blk128 plane -- a copy
     # of gemv_q4_0_blk128shuf with a half-block weight base, two of the four

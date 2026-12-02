@@ -136,6 +136,10 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q8_0_lanes_gu_gaudi2_o_start, _binary___gemv_q8_0_lanes_gu_gaudi2_o_end},
     // h1234: the blk128 decode body with the scale read from the plane
     {_binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_start, _binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_end},
+    // h1237: the reader-only blk128 decode body (one x_d tensor row per 64
+    // blocks + a lane broadcast; the shipped packer's plane). OWN blob: a twin
+    // that hard-codes the shipped or xp blob proves nothing.
+    {_binary___gemv_q4_0_blk128shuf_xr_gaudi2_o_start, _binary___gemv_q4_0_blk128shuf_xr_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -232,6 +236,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q8_0_lanes_gu",
     // h1234: the blk128 decode body with the scale read from the plane
     "ggml_gemv_q4_0_blk128shuf_xp_gaudi2",
+    // h1237: the reader-only blk128 decode body (x_d read as a tensor row)
+    "ggml_gemv_q4_0_blk128shuf_xr_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1421,6 +1427,21 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128shuf_xp(
     tpc_lib_api::HabanaKernelInstantiation * out_defs) {
     return instantiate_gemv_q4_0_blk128shuf_impl(
         in_defs, out_defs, GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XP);
+}
+
+// h1237: the reader-only blk128 body. Unlike the xp body it READS x_d -- as one
+// 64-lane f32 tensor row per group of 64 blocks at {64*g, c} -- so the x_d
+// operand is live here, not a placeholder: its descriptor is the shipped
+// body's ({nb, nc} f32, dim0 mapped whole), which is exactly what the body's
+// group read needs (lanes past dims[0] come back as the padding value and are
+// never broadcast). Everything else -- plane, weights, index space, output --
+// is the shipped body's, so this is instantiate_gemv_q4_0_blk128shuf_impl with
+// its own blob id.
+tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128shuf_xr(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_gemv_q4_0_blk128shuf_impl(
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XR);
 }
 
 // h155/W-B: the Q8_0 decode GEMV with the packed activation broadcast.
@@ -3194,6 +3215,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // h1234: the same body with x_d read from the plane; same
                     // four-operand geometry, own instantiate and own blob.
                     return ggml::gaudi::glue::instantiate_gemv_q4_0_blk128shuf_xp(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XR:
+                    // h1237: the reader-only body (x_d read as a tensor row);
+                    // same four-operand geometry, own instantiate and own blob.
+                    return ggml::gaudi::glue::instantiate_gemv_q4_0_blk128shuf_xr(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_F16:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F16_TO_F32:

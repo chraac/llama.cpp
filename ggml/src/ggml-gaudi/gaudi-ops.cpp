@@ -788,18 +788,59 @@ bool q4_rot_on() {
 // so the old body stays loadable as the A/B control.
 // The env is read once (magic static) and the state is logged once per
 // process.
-bool q4_xd_in_plane_on() {
-    static const bool on = [] {
-        const char * v   = getenv("GGML_GAUDI_Q4_XD_IN_PLANE");
-        const bool   off = v != nullptr && v[0] == '0' && v[1] == '\0';
-        const bool   on  = !off;
-        GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane %s (GGML_GAUDI_Q4_XD_IN_PLANE; \"0\" opts out)\n",
-                      on ? "ON (default): reader ggml_gemv_q4_0_blk128shuf_xp + producer "
-                           "ggml_quantize_q8_1_pack_xp"
-                         : "OFF (shipped blk128 body and plane)");
-        return on;
+//
+// h1237 item 4: a THIRD state, the literal "xr" -- the reader-only body
+// ggml_gemv_q4_0_blk128shuf_xr (the shipped body with the per-block x_d scalar
+// load replaced by one 64-lane x_d tensor read per 64 blocks; card-proven
+// bit-exact and equal-priced, h1237 s4/s5) with the SHIPPED producer
+// ggml_quantize_q8_1_pack (the plain x_d + plain plane). It is not the
+// default: the state exists so the body is dispatchable by the knob, not by a
+// kernel-file swap. Three states, no more:
+//   "0"              off  : reader ggml_gemv_q4_0_blk128shuf (or _rot), producer ggml_quantize_q8_1_pack
+//   "xr"             xr   : reader ggml_gemv_q4_0_blk128shuf_xr,  producer ggml_quantize_q8_1_pack
+//   anything else    xp   : reader ggml_gemv_q4_0_blk128shuf_xp,  producer ggml_quantize_q8_1_pack_xp
+// The off arm is NOT widened (h1234's rule): only the literal "0" is off.
+enum class q4_xd_in_plane_t : uint8_t { off, xp, xr };
+
+q4_xd_in_plane_t q4_xd_in_plane_state() {
+    static const q4_xd_in_plane_t st = [] {
+        const char *       v  = getenv("GGML_GAUDI_Q4_XD_IN_PLANE");
+        q4_xd_in_plane_t   s  = q4_xd_in_plane_t::xp;
+        if (v != nullptr && v[0] == '0' && v[1] == '\0') {
+            s = q4_xd_in_plane_t::off;
+        } else if (v != nullptr && strcmp(v, "xr") == 0) {
+            s = q4_xd_in_plane_t::xr;
+        }
+        switch (s) {
+            case q4_xd_in_plane_t::off:
+                GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane OFF: reader ggml_gemv_q4_0_blk128shuf + producer "
+                              "ggml_quantize_q8_1_pack (the pre-h1234 body and plane; "
+                              "GGML_GAUDI_Q4_XD_IN_PLANE; \"0\" opts out, \"xr\" = the reader-only body)\n");
+                break;
+            case q4_xd_in_plane_t::xr:
+                GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane XR (GGML_GAUDI_Q4_XD_IN_PLANE=xr): reader "
+                              "ggml_gemv_q4_0_blk128shuf_xr + producer ggml_quantize_q8_1_pack "
+                              "(the shipped packer; plain x_d, plain plane)\n");
+                break;
+            default:
+                GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ON (default): reader ggml_gemv_q4_0_blk128shuf_xp + producer "
+                              "ggml_quantize_q8_1_pack_xp (GGML_GAUDI_Q4_XD_IN_PLANE; \"0\" opts out, "
+                              "\"xr\" = the reader-only body)\n");
+                break;
+        }
+        return s;
     }();
-    return on;
+    return st;
+}
+
+// the in-plane (xp) pair is selected: every state but the literal "0"
+bool q4_xd_in_plane_on() {
+    return q4_xd_in_plane_state() != q4_xd_in_plane_t::off;
+}
+
+// h1237: the reader-only state (the literal "xr")
+bool q4_xd_in_plane_reader_only() {
+    return q4_xd_in_plane_state() == q4_xd_in_plane_t::xr;
 }
 
 // h1238: a GEMV-only decode fan-out hint -- an EXPERIMENT knob, default off.
@@ -4295,9 +4336,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     if (!d6_hit) {
                     ggml::gaudi::gaudi_launch_desc q = {};
                     const bool quant_pack = q4_blk128 && x_q_blk != 0;
-                    q.kernel_name    = quant_pack ? (q4_xd_in_plane_on()
-                                                         ? "ggml_quantize_q8_1_pack_xp"
-                                                         : "ggml_quantize_q8_1_pack")
+                    // h1237: the xr state keeps the SHIPPED packer (the plain
+                    // x_d + plain plane); only the xp state names the xp
+                    // producer. quant_pack is false for every n_tok != 1
+                    // launch, so neither name is reachable from prefill.
+                    const bool quant_pack_xp = quant_pack && q4_xd_in_plane_on() && !q4_xd_in_plane_reader_only();
+                    q.kernel_name    = quant_pack ? (quant_pack_xp ? "ggml_quantize_q8_1_pack_xp"
+                                                                   : "ggml_quantize_q8_1_pack")
                                        : affine    ? "ggml_quantize_q8_1s"
                                                    : "ggml_quantize_q8_1";
                     // K35: both vector quantizers own 8 blocks (256 elements)
@@ -4481,7 +4526,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                       // selector, not a force (the knob is the
                                       // switch, so this name alone stays on the
                                       // natural q4_0_zp body).
-                                      strcmp(q4kern, "ggml_gemv_q4_0_blk128shuf_xp") == 0);
+                                      strcmp(q4kern, "ggml_gemv_q4_0_blk128shuf_xp") == 0 ||
+                                      // h1237: the reader-only body is a blk128-plane
+                                      // body too; same rule -- the knob's "xr" state
+                                      // is the switch.
+                                      strcmp(q4kern, "ggml_gemv_q4_0_blk128shuf_xr") == 0);
                     const bool q4kern_force = q4kern_on && !q4kern_blk;
                     // Prefill (>= 4 columns) uses the token-tiled Q4_0 kernel:
                     // one weight load/unpack feeds 4 columns, worth 1.30x at n=8
@@ -4607,9 +4656,16 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     if (q4_blk128 && q4_xd_in_plane_on()) {
                         static std::atomic<bool> xd_logged{false};
                         if (!xd_logged.exchange(true)) {
-                            GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ENGAGED (decode: reader "
-                                          "ggml_gemv_q4_0_blk128shuf_xp, producer "
-                                          "ggml_quantize_q8_1_pack_xp)\n");
+                            // h1237: the state's own pair, once per process
+                            if (q4_xd_in_plane_reader_only()) {
+                                GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ENGAGED (decode, xr: reader "
+                                              "ggml_gemv_q4_0_blk128shuf_xr, producer "
+                                              "ggml_quantize_q8_1_pack)\n");
+                            } else {
+                                GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ENGAGED (decode: reader "
+                                              "ggml_gemv_q4_0_blk128shuf_xp, producer "
+                                              "ggml_quantize_q8_1_pack_xp)\n");
+                            }
                         }
                     }
                     d.kernel_name    = q5k ? (q5kk_on ? q5kk
@@ -4630,7 +4686,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                                              : "ggml_gemv_mxfp4_lanes"))
                                          : (q4 ? (q4_blk128
                                                           ? (q4_xd_in_plane_on()
-                                                                 ? "ggml_gemv_q4_0_blk128shuf_xp"
+                                                                 // h1237: "xr" = the reader-only
+                                                                 // body (x_d read as a tensor
+                                                                 // row); every other on-state
+                                                                 // is the xp body
+                                                                 ? (q4_xd_in_plane_reader_only()
+                                                                        ? "ggml_gemv_q4_0_blk128shuf_xr"
+                                                                        : "ggml_gemv_q4_0_blk128shuf_xp")
                                                                  : (q4_rot_on()
                                                                         ? "ggml_gemv_q4_0_blk128shuf_rot"
                                                                         : "ggml_gemv_q4_0_blk128shuf"))

@@ -969,11 +969,18 @@ class mock_launcher : public launcher {
     // (ggml_gemv_q4_0_lanes_tok_blk128probe). Its weight plane, MAC, fold and
     // scale are this body's; only the activation fetch differs (a flat k-major
     // int8 view instead of the packed 4 x 256-B plane).
+    // h1237: `xd_reader` names the reader-only body (ggml_gemv_q4_0_blk128shuf_xr).
+    // Its plane is the SHIPPED packer's (dead bytes unstuffed) and the block
+    // scale is x_d's, read as one 64-lane tensor row per 64 blocks -- the same
+    // values dx[c*nb + b] the shipped body's scalar load reads -- so the
+    // arithmetic below is the shipped body's exactly; only the name differs.
     int compute_gemv_q4_0_blk128(const gaudi_launch_desc & d, bool probe = false,
-                                 bool xd_in_plane = false) {
+                                 bool xd_in_plane = false, bool xd_reader = false) {
         const char * const name =
             probe ? "ggml_gemv_q4_0_lanes_tok_blk128probe"
-                  : (xd_in_plane ? "ggml_gemv_q4_0_blk128shuf_xp" : "ggml_gemv_q4_0_blk128shuf");
+                  : xd_in_plane ? "ggml_gemv_q4_0_blk128shuf_xp"
+                  : xd_reader  ? "ggml_gemv_q4_0_blk128shuf_xr"
+                               : "ggml_gemv_q4_0_blk128shuf";
         if (d.n_inputs != 4 || d.n_outputs != 1) {
             GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c", name, 10);
             return -1;
@@ -2076,6 +2083,15 @@ class mock_launcher : public launcher {
         // h1234: the same body with the per-block scale read from the plane
         if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf_xp") == 0) {
             return compute_gemv_q4_0_blk128(d, /*probe=*/false, /*xd_in_plane=*/true);
+        }
+
+        // h1237: the reader-only body -- the plane is the SHIPPED packer's and
+        // the scale is x_d's, so the arithmetic is the shipped body's exactly
+        // (the device body reads x_d as a 64-lane tensor row per 64 blocks and
+        // broadcasts lane b - 64*g; that is dx[c*nb + b] for every real block).
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf_xr") == 0) {
+            return compute_gemv_q4_0_blk128(d, /*probe=*/false, /*xd_in_plane=*/false,
+                                            /*xd_reader=*/true);
         }
 
         // h1005: the bias-only epilogue on the same blk128 body.

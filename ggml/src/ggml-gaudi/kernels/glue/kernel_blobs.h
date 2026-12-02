@@ -233,6 +233,10 @@ extern unsigned char _binary___gemv_q4_0_blk128shuf_rot_gaudi2_o_end[];
 // bytes (own ELF so the shipped and rot bodies stay the A/B controls).
 extern unsigned char _binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_end[];
+// h1237: the reader-only blk128 decode body (own ELF so the shipped and xp
+// bodies stay the A/B controls by name).
+extern unsigned char _binary___gemv_q4_0_blk128shuf_xr_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q4_0_blk128shuf_xr_gaudi2_o_end[];
 // h889/L8: rms_norm with the per-channel scale fused into its epilogue. Own ELF
 // so the shipped rms_norm_f32 + mul_f32 two-launch chain stays the A/B control.
 extern unsigned char _binary___rms_norm_scale_f32_gaudi2_o_start[];

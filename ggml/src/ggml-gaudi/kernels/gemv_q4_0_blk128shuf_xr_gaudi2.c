@@ -1,0 +1,224 @@
+// gemv_q4_0_blk128shuf_xr_gaudi2.c — h1237 item 4: the shipped Q4_0 blk128
+// decode body (gemv_q4_0_blk128shuf) as a READER-ONLY x_d elimination
+// (candidate C, build_check/h1237_xr/xr_c_bcast.c). The per-block scalar load
+// `v_f32_ld_g(gen_addr(xb_, x_d))` becomes ONE 64-lane f32 tensor read of x_d
+// per group of 64 blocks, issued in the group header OUTSIDE the counted c0
+// loop, plus a documented lane broadcast with the runtime block index:
+//
+//     for (g_ = 0; g_ < (B + 63) >> 6; ++g_) {               // group header
+//         xrow_ = v_f32_ld_tnsr_b({64*g_, c, 0,0,0}, x_d);  // 64 f32 = 256 B
+//         for (b = 64*g_; b < min(64*g_ + 64, B); ++b) {
+//             ... the shipped body's c0 loop, fold and epilogue, verbatim ...
+//             xs = v_broadcast_element_f32(xrow_, b - 64*g_);
+//
+// EXACTNESS CONTRACT (h1237): for every block b the broadcast lane is
+// b - 64*g_, the block's own offset inside its group, so xs carries the same
+// f32 bits the shipped scalar load read (x_d[b] at column c) and everything
+// downstream is the shipped body's byte for byte -> the output is bitwise the
+// shipped body's. The register row of a v_f32_ld_tnsr_b IS memory order (the
+// xdrow_blk128 witness: 64/64 lanes ok, cand=2 20/20). The last group's read
+// runs up to 63 floats past B: those lanes are NEVER broadcast (the block loop
+// stops at min(64*g_ + 64, B)), and the tensor unit returns the descriptor's
+// padding value for lanes past dims[0] (K20: 56/56 on the card), so no byte
+// past x_d + 4*B is read at all. Card, model-free (h1237 s4/s5): byte-identical
+// to the shipped body under the OLD and the NEW non-periodic scale pattern at
+// k=8704 i=4 p=4, k=5120 i=34 p=16 and k=17408 i=10 p=10; priced 90.4 vs 89.9
+// us at the production point (+0.56 %), 65.8 vs 65.8, 85.2 vs 85.0, 55.8 vs
+// 55.6 against the in-plane (xp) body -- and +5.88 % at 1 TPC (530.9 vs 501.4
+// us): the extract is not free where the scalar stall was already hidden.
+//
+// PLANE / PRODUCER: this body reads the ORDINARY x_d tensor and IGNORES the
+// packed plane's dead bytes, so its producer is the SHIPPED packer
+// ggml_quantize_q8_1_pack (PACK=1, XD_IN_PLANE=0) -- not quantize_q8_1_pack_xp.
+// (The xp reader needs the stuffed plane; this body does not care what the
+// dead bytes hold.)
+//
+// CENSUS (tpc-clang 2.7.33, -Wall -march=gaudi2 -O2 -mllvm -spill-count):
+// 257 words / 50 cw (the c0 loop; the shipped body is 51) / 40 printed VRF
+// (39 general + %V_LANE_ID_8) / 0 VLM / 0 SLM.
+//
+// DISPATCH: GGML_GAUDI_Q4_XD_IN_PLANE=xr selects this reader with the shipped
+// producer, decode only (n_tok == 1 -- q4_blk128 is set only there). "0" is the
+// pre-h1234 body + shipped packer; unset / empty / "1" / anything else is the
+// xp pair (the default). See q4_xd_in_plane_state() in gaudi-ops.cpp. The
+// geometry, the acc16 lane map, the zero point and the register wall are the
+// shipped body's (gemv_q4_0_blk128shuf_gaudi2.c's header, h223..h307).
+//
+// NEVER card-run without a NON-periodic x_d pattern: the model-free probe's
+// default pattern (0.5 + 0.0625*(b & 0xF)) is 16-periodic and masks a
+// group-relative extract (h1236).
+
+#include "sync_gaudi2.h"
+
+void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
+{
+    sync_publish_behalf(dep_idx, word);
+
+    const int5 start = get_index_space_offset();
+    const int5 end   = get_index_space_size() + start;
+
+    const int B  = get_dim_size(w_d, 1);    // dim1 = 32-element scale blocks
+
+    // Real index vectors. The i8 shuffle gather is group-relative
+    // (source = 64*(l>>6) + (dir&0x7f); (64g+off)&7 == off), so the dir low bits
+    // are the k offset 0..7 inside the 8-k vector. The acc16 x2 MAC maps operand
+    // byte p -> acc lane 128*(p&1)+(p>>1): operand lane 2r (EVEN) -> acc lane r,
+    // lane 2r+1 (ODD) -> acc lane 128+r, and the fold sums those. So the
+    // activation operand must carry, per chunk, k=4cc at EVEN lanes and k=4cc+2
+    // at ODD lanes (for the low/nibble-low operand) and 4cc+1 / 4cc+3 for the
+    // high one. The offset therefore depends on the LANE PARITY l&1, NOT on the
+    // row-half bit (l>>7): that was the h223 spot-check bug (8/8 bad; a CPU
+    // emulation of this exact plane/operand/fold is exact with l&1 and off by up
+    // to 1261 integer counts with l>>7).
+    //   ia_lo: even 0x80 (k4cc)   odd 0x82 (k4cc+2)
+    //   ia_hi: even 0x81 (4cc+1)  odd 0x83 (4cc+3)
+    // The b-pair dir is a |0x04 of the a-pair; it is built per c0 group and
+    // consumed immediately (holding all four prologue vectors spills VLM).
+    const uchar256 lid  = read_lane_id_1b_b();
+    const uchar256 qoff = (uchar256) v_i8_shl_b((char256) v_u8_and_b(lid, 0x01), 1);  // 0 or 2 by lane parity
+    const uchar256 ia_lo = v_u8_or_b(qoff, 0x80);   // k 4cc  (even) / 4cc+2 (odd)
+    const uchar256 ia_hi = v_u8_or_b(qoff, 0x81);   // k 4cc+1(even) / 4cc+3 (odd)
+
+    for (int rb = start[0]; rb < end[0]; ++rb)
+    {
+        const int row0 = rb * 512;
+        const int wbase = rb * B * 8192;
+
+        for (int c = start[1]; c < end[1]; ++c)
+        {
+            float128 acc0; acc0.v1 = 0.0f; acc0.v2 = 0.0f;
+            float128 acc1; acc1.v1 = 0.0f; acc1.v2 = 0.0f;
+            float128 acc2; acc2.v1 = 0.0f; acc2.v2 = 0.0f;
+            float128 acc3; acc3.v1 = 0.0f; acc3.v2 = 0.0f;
+
+            // h1232 form A: one 64-lane (256 B) tensor read of the activation
+            // scale plane per group of 64 blocks; the per-block scale is a lane
+            // broadcast of this held row (NO x_d load in the block loop).
+            for (int g_ = 0; g_ < ((B + 63) >> 6); ++g_)
+            {
+                const int b0_ = g_ << 6;
+                const int5 gr_ = {b0_, c, 0, 0, 0};
+                const float64 xrow_ = v_f32_ld_tnsr_b(gr_, x_d);
+                const int bhi_ = (b0_ + 64 < B) ? (b0_ + 64) : B;
+            for (int b = b0_; b < bhi_; ++b)
+            {
+                short256 ia0; ia0.v1 = 0; ia0.v2 = 0;
+                short256 ia1; ia1.v1 = 0; ia1.v2 = 0;
+                short256 ia2; ia2.v1 = 0; ia2.v2 = 0;
+                short256 ia3; ia3.v1 = 0; ia3.v2 = 0;
+
+                const int wb = wbase + b * 8192;
+                // the packed activation plane is shared by every row block:
+                // one 1024-B (4 x 256-B) vector group per 32-k block.
+                const int xpb = b * 1024;
+
+                // ONE weight cursor walked 256 B per chunk; the row block is a
+                // constant addend, so four block cursors do not stay live.
+                int5 wc = {wb, 0, 0, 0, 0};
+                int5 xc = {xpb, 0, 0, 0, 0};
+
+                // wright's shape: the counted loop is the c0 group (4 chunks x
+                // 4 row blocks = 16 chunk-MACs); fold + epilogue run once per
+                // 32-k group, OUTSIDE it.
+                #pragma unroll 1
+                for (int c0 = 0; c0 < 2; ++c0)
+                {
+                    const char256 xv0 = v_i8_ld_tnsr_b(xc, x_q); xc[0] += 256;
+                    const char256 xv1 = v_i8_ld_tnsr_b(xc, x_q); xc[0] += 256;
+
+                    // chunk pair computed immediately before its MAC so only
+                    // two chunk operands are live at a time (holding all 8
+                    // across the four MACs was the 512 B VLM spill's peak).
+#define BLK128_C(LO, HI)                                                          \
+    {                                                                             \
+        const int5 ix0 = {wc[0],        0, 0, 0, 0};                              \
+        const int5 ix1 = {wc[0] + 2048, 0, 0, 0, 0};                              \
+        const int5 ix2 = {wc[0] + 4096, 0, 0, 0, 0};                              \
+        const int5 ix3 = {wc[0] + 6144, 0, 0, 0, 0};                              \
+        wc[0] += 256;                                                             \
+        const uchar512 u0 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix0, w_q), 0, (uchar512) {0}, 1, 0); \
+        const uchar512 u1 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix1, w_q), 0, (uchar512) {0}, 1, 0); \
+        const uchar512 u2 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix2, w_q), 0, (uchar512) {0}, 1, 0); \
+        const uchar512 u3 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix3, w_q), 0, (uchar512) {0}, 1, 0); \
+        ia0 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u0.v1, HI, (char256) u0.v2, -8, ia0); \
+        ia1 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u1.v1, HI, (char256) u1.v2, -8, ia1); \
+        ia2 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u2.v1, HI, (char256) u2.v2, -8, ia2); \
+        ia3 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u3.v1, HI, (char256) u3.v2, -8, ia3); \
+    }
+                    const uchar256 ib_lo_ = v_u8_or_b(ia_lo, 0x04);
+                    const uchar256 ib_hi_ = v_u8_or_b(ia_hi, 0x04);
+                    {
+                        const char256 lo = v_i8_shuffle_b(xv0, ia_lo, 0, (char256) 0);
+                        const char256 hi = v_i8_shuffle_b(xv0, ia_hi, 0, (char256) 0);
+                        BLK128_C(lo, hi)
+                    }
+                    {
+                        const char256 lo = v_i8_shuffle_b(xv0, ib_lo_, 0, (char256) 0);
+                        const char256 hi = v_i8_shuffle_b(xv0, ib_hi_, 0, (char256) 0);
+                        BLK128_C(lo, hi)
+                    }
+                    {
+                        const char256 lo = v_i8_shuffle_b(xv1, ia_lo, 0, (char256) 0);
+                        const char256 hi = v_i8_shuffle_b(xv1, ia_hi, 0, (char256) 0);
+                        BLK128_C(lo, hi)
+                    }
+                    {
+                        const char256 lo = v_i8_shuffle_b(xv1, ib_lo_, 0, (char256) 0);
+                        const char256 hi = v_i8_shuffle_b(xv1, ib_hi_, 0, (char256) 0);
+                        BLK128_C(lo, hi)
+                    }
+#undef BLK128_C
+                }
+
+                // h1237 xr_c: documented lane broadcast (runtime lane index)
+                const float64 xs = v_broadcast_element_f32(xrow_, b - b0_);
+
+                // h238: SW_LINEAR, not the default swizzle. The default
+                // convert de-interleaves (fold lane 2j -> f.v1[j], 2j+1 ->
+                // f.v2[j]); with the natural epilogue/store that is exactly
+                // the card's perm4 row order (row j <- fold lane 2j, row
+                // 64+j <- 2j+1; h235 fit, both captured runs). SW_LINEAR
+                // keeps fold lane r -> f lane r, so row r <- fold lane r.
+                // The compiler realizes it with unpack.i16 element_stride=2
+                // + mov_dg (the even/odd de-interleave), outside the counted
+                // c0 loop: loop stays 51 cw, 39 VRF, 0 VLM.
+                const float128 f0 = convert_short128_to_float128((short128) (ia0.v1 + ia0.v2), SW_LINEAR);
+                const float128 f1 = convert_short128_to_float128((short128) (ia1.v1 + ia1.v2), SW_LINEAR);
+                const float128 f2 = convert_short128_to_float128((short128) (ia2.v1 + ia2.v2), SW_LINEAR);
+                const float128 f3 = convert_short128_to_float128((short128) (ia3.v1 + ia3.v2), SW_LINEAR);
+
+                // one row scale f16 load per block, consumed immediately
+#define BLK128_EPI(F, ROWOFF, ACC)                                                    \
+    {                                                                                 \
+        const int5 sd = {row0 + (ROWOFF), b, 0, 0, 0};                                \
+        const float128 wv = convert_half128_to_float128(v_f16_ld_tnsr_b(sd, w_d), SW_LINEAR); \
+        ACC = v_f32_mac_x2_b(v_f32_mul_x2_b((F), wv.v1, wv.v2), xs, xs, ACC);         \
+    }
+                BLK128_EPI(f0, 0,   acc0)
+                BLK128_EPI(f1, 128, acc1)
+                BLK128_EPI(f2, 256, acc2)
+                BLK128_EPI(f3, 384, acc3)
+#undef BLK128_EPI
+            }
+            }
+
+            const int5 o0 = {row0,       c, 0, 0, 0};
+            const int5 o1 = {row0 + 64,  c, 0, 0, 0};
+            const int5 o2 = {row0 + 128, c, 0, 0, 0};
+            const int5 o3 = {row0 + 192, c, 0, 0, 0};
+            const int5 o4 = {row0 + 256, c, 0, 0, 0};
+            const int5 o5 = {row0 + 320, c, 0, 0, 0};
+            const int5 o6 = {row0 + 384, c, 0, 0, 0};
+            const int5 o7 = {row0 + 448, c, 0, 0, 0};
+
+            v_f32_st_tnsr(o0, output, acc0.v1);
+            v_f32_st_tnsr(o1, output, acc0.v2);
+            v_f32_st_tnsr(o2, output, acc1.v1);
+            v_f32_st_tnsr(o3, output, acc1.v2);
+            v_f32_st_tnsr(o4, output, acc2.v1);
+            v_f32_st_tnsr(o5, output, acc2.v2);
+            v_f32_st_tnsr(o6, output, acc3.v1);
+            v_f32_st_tnsr(o7, output, acc3.v2);
+        }
+    }
+}
