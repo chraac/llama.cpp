@@ -9099,6 +9099,16 @@ int rung_stage_probe() {
         hlthunk_close(fd);
         return 1;
     }
+    // h1233: GAUDI_STAGE_XD_IN_PLANE optionally carries the per-block
+    // activation scale as EXACT f32 bits in the dead bytes 8..11 of every
+    // 256-B packed-activation vector. The i8 shuffle sources only bytes 0..7
+    // of each 64-lane group (byte l = x_q[8j + (l & 7)]), so those bytes are
+    // never read by the shipped body. A twin body reads lane-2 f32 with ONE
+    // v_f32_shuffle_b instead of a per-block v_f32_ld_g. Default 0 keeps
+    // today's synthetic activation bytes byte-for-byte; the x_d plane is only
+    // filled for a real body, so the knob is inert otherwise.
+    const bool xdip = stage_env_u64("GAUDI_STAGE_XD_IN_PLANE", 0) != 0 && body_real;
+    float      xdip_p0 = 0.0f, xdip_x0 = 0.0f, xdip_pn = 0.0f, xdip_xn = 0.0f;
     {
         // the packed activation plane, the body's x_q_blk layout: per 32-k
         // block 4 x 256 B, byte l of vector j = x_q[8j + (l & 7)] (each k
@@ -9126,6 +9136,30 @@ int rung_stage_probe() {
             for (size_t i = 0; i < xn; i++) {
                 xf[i] = 0.5f + 0.0625f * (float) (i & 0xF);   // varied, all positive
             }
+        }
+        // h1233: stuff the SAME per-block x_d value (read back from xd, not
+        // recomputed) into lane-2 f32 (bytes 8..11) of all four 256-B vectors
+        // of every 32-k block. Bytes 0..7 of each 64-byte group are untouched.
+        if (xdip) {
+            const float * xf    = reinterpret_cast<const float *>(xd.data());
+            const size_t   xn    = xd.size() / sizeof(float);
+            if ((size_t) nb > xn) {
+                // the host x_d pattern is capped at 1 MiB and tiled onto the device
+                // plane, so past its end no single value matches what the ld_g reads.
+                printf("[STAGE FAIL] GAUDI_STAGE_XD_IN_PLANE: nb %llu exceeds the %llu-float host x_d pattern\n",
+                       (unsigned long long) nb, (unsigned long long) xn);
+                hlthunk_close(fd);
+                return 1;
+            }
+            for (uint64_t bb = 0; bb < nb; bb++) {
+                for (int j = 0; j < 4; j++) {
+                    std::memcpy(&xq[(size_t) (bb * 1024 + j * 256 + 8)], &xf[bb], 4);
+                }
+            }
+            std::memcpy(&xdip_p0, &xq[(size_t) (3 * 256 + 8)], 4);
+            xdip_x0 = xf[0];
+            std::memcpy(&xdip_pn, &xq[(size_t) ((nb - 1) * 1024 + 3 * 256 + 8)], 4);
+            xdip_xn = xf[nb - 1];
         }
         std::vector<uint8_t> ob((size_t) std::min<uint64_t>(out_bytes, 1u << 20), 0x00);
         if (!stage_fill(s, va[3], wd_bytes, wd) || !s.copy_h2d_direct(va[0], xq.data(), xq.size()) ||
@@ -9193,16 +9227,24 @@ int rung_stage_probe() {
                                    ? work_items * nb * 4 : 0;             // x_d
     const double   reads     = (double) (wq_bytes + act_bytes + wdr_bytes + xdr_bytes);
     printf("[STAGE] body=%s kernel=%s stage=%u k=%u items=%u witems=%llu nb=%llu parts=%u mask=0x%x runs=%u warmup=%u"
+           " xd-in-plane=%d"
            " | w_q %.2f MB (weights), x_q %.2f MB (+%.1f%%), w_d-read %.2f MB (+%.1f%%),"
            " x_d-read %.3f MB | reads %.2f MB\n",
            body_half ? "half" : body_shuf ? "shuf" : "stage", d.kernel_name,
            stage, k, items, (unsigned long long) work_items, (unsigned long long) nb,
-           parts, mask, runs, warm,
+           parts, mask, runs, warm, (int) xdip,
            (double) wq_bytes / 1e6, (double) act_bytes / 1e6,
            wq_bytes != 0 ? 100.0 * (double) act_bytes / (double) wq_bytes : 0.0,
            (double) wdr_bytes / 1e6,
            wq_bytes != 0 ? 100.0 * (double) wdr_bytes / (double) wq_bytes : 0.0,
            (double) xdr_bytes / 1e6, reads / 1e6);
+    if (xdip) {
+        // the f32 stuffed at block 0 / block nb-1 vector 3 bytes 8..11 must
+        // equal the x_d the ld_g path reads at the same block (the value was
+        // copied from xd, so this proves the substitution is live and exact).
+        printf("[STAGE] xd-in-plane verify: b0 plane=%.9g x_d=%.9g | b%llu plane=%.9g x_d=%.9g\n",
+               xdip_p0, xdip_x0, (unsigned long long) (nb - 1), xdip_pn, xdip_xn);
+    }
 
     for (uint32_t i = 0; i < warm; i++) {
         if (l->launch(d) != 0) {
