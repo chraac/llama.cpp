@@ -802,15 +802,18 @@ bool q4_xd_in_plane_on() {
     return on;
 }
 
-// h1238: a GEMV-only decode fan-out hint. The blanket
-// GGML_GAUDI_DECODE_PARTS=24 is a 2 % LOSS on the 27B because it widens every
-// decode kernel (+5,481 chunks/step); widening ONLY the Q4_0 blk128 decode
-// GEMV adds ~1,312 (5x128 + 10x48 + 12x16) and the new in-plane body pays at
-// the wide geometry (h1235/h1238: gate/up 12x3 86.0 -> 17x2 74.1 us). This is
-// a NUMBER, not a flag: unset/empty (or 0) = off = today's per-graph policy.
-// Read once (magic static), logged once at first use. Applied only on the
-// q4_blk128 descriptor (n_tok == 1); the launcher's S13 min-items rule exempts
-// ggml_gemv, so the hint survives to the chunk plan.
+// h1238: a GEMV-only decode fan-out hint -- an EXPERIMENT knob, default off.
+// The blanket GGML_GAUDI_DECODE_PARTS=24 is a 2 % LOSS on the 27B because it
+// widens every decode kernel (+5,481 chunks/step). Widening ONLY the Q4_0
+// blk128 decode GEMV wins per launch (h1235/h1238: gate/up 12x3 86.0 ->
+// 17x2 74.1 us) but is NEUTRAL on the token: 24 reads -0.67 / +1.43 % and
+// 18 (gate/up only) +0.28 / -0.03 % (27B tg64, reversed A/Bs), because every
+// CB in a pass is a counted chunk and an added partition brings its
+// wait/publish CBs too (~2.5 counted chunks of host time per partition).
+// This is a NUMBER, not a flag: unset/empty (or 0) = off = today's per-graph
+// policy. Read once (magic static), logged once at first use. Applied only on
+// the q4_blk128 descriptor (n_tok == 1); the launcher's S13 min-items rule
+// exempts ggml_gemv, so the hint survives to the chunk plan.
 uint32_t q4_decode_parts_hint() {
     static const uint32_t n = [] {
         const char *   v = getenv("GGML_GAUDI_Q4_DECODE_PARTS");
