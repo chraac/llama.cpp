@@ -145,6 +145,10 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___quantize_q8_1_pack_xp_gaudi2_o_start, _binary___quantize_q8_1_pack_xp_gaudi2_o_end},
     {_binary___quantize_q8_1_pack_gaudi2_o_start, _binary___quantize_q8_1_pack_gaudi2_o_end},
     {_binary___gemv_q4_0_zp_gaudi2_o_start, _binary___gemv_q4_0_zp_gaudi2_o_end},
+    // h1239 item 3: the reader-only FUSED residual body (the bias body's five
+    // operands, x_d read as a 64-lane tensor row per 64 blocks). OWN blob: the
+    // shipped fused body stays the A/B control by name.
+    {_binary___gemv_q4_0_blk128bias_xr_gaudi2_o_start, _binary___gemv_q4_0_blk128bias_xr_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -247,6 +251,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_quantize_q8_1_pack_xp_gaudi2",
     "ggml_quantize_q8_1_pack_gaudi2",
     "ggml_gemv_q4_0_zp_gaudi2",
+    // h1239 item 3: the reader-only fused residual body (x_d read as a tensor row)
+    "ggml_gemv_q4_0_blk128bias_xr_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1333,9 +1339,15 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_bias(
 // One work point per (512-row block, column). The bias is read once per 64-row
 // group in the epilogue, so its access pattern is the output's row map on
 // dim0 with a constant dim1 -- the same form instantiate_gemv_q4_0_bias uses.
-tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128bias(
+// h1239: the body is shared with the reader-only twin through blob_id -- the
+// twin reads x_d as one 64-lane tensor row per group of 64 blocks, which the
+// SAME x_d descriptor ({nb, nc} f32, dim0 mapped whole) serves exactly as it
+// serves the blk128shuf_xr reader (lanes past dims[0] return the padding value
+// and are never broadcast). Geometry, index space and access patterns are
+// therefore the bias body's for both.
+tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128bias_impl(
     const tpc_lib_api::HabanaKernelParams *  in_defs,
-    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    tpc_lib_api::HabanaKernelInstantiation * out_defs, uint32_t blob_id) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 5 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -1415,7 +1427,26 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128bias(
     out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS], out_defs);
+    return copy_elf(blobs[blob_id], out_defs);
+}
+
+// h1005: the shipped fused residual body (per-block x_d scalar load + the
+// bias-only epilogue) on the blk128 plane -- the A/B control by name.
+tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128bias(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_gemv_q4_0_blk128bias_impl(
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS);
+}
+
+// h1239 item 3: the reader-only fused residual body -- the same five operands,
+// geometry and index space, its own blob id (a twin that hard-codes the shipped
+// blob proves nothing; the sim twin pins the identity by dlsym).
+tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128bias_xr(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_gemv_q4_0_blk128bias_impl(
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS_XR);
 }
 
 // h1013: the shipped blk128 decode body with its four 2 KiB weight loads issued
@@ -3326,6 +3357,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // h1245: the zero-point Q4_0 lanes body; the shipped
                     // body's 4-operand geometry and index space, own blob.
                     return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ true);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS_XR:
+                    // h1239 item 3: the reader-only fused residual body; the
+                    // bias body's 5-operand geometry, own instantiate and own blob.
+                    return ggml::gaudi::glue::instantiate_gemv_q4_0_blk128bias_xr(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_F16:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F16_TO_F32:

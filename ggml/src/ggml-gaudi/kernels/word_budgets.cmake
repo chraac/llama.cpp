@@ -48,6 +48,15 @@ set(WORD_BUDGETS
     # .text byte-identical to the card-proven candidate xr_c_bcast.
     "gemv_q4_0_blk128shuf_xr     50"
 
+    # h1239 item 3: the FUSED residual body (gemv_q4_0_blk128bias, the bias-only
+    # epilogue on the shipped blk128 body) with the same reader-only x_d form.
+    # 263 words whole; the innermost loop .LBB0_8 (line 142) re-derived from the
+    # container tpc-clang 2.7.33 single-file census at the build's exact flags
+    # = 51 cw (build_check/h1239/census_ship.txt; the shipped fused body's c0
+    # loop is 50), .text byte-identical to the card-proven object
+    # build_gaudi/kernels_h1239/bias_xr/gemv_q4_0_blk128bias_gaudi2.o.
+    "gemv_q4_0_blk128bias_xr     51"
+
     # h307 probe: the same body with wright's addressing form (four
     # persistent row-block cursors). One innermost loop = 46 cw, derived
     # from the build that added it (2026-11-15).

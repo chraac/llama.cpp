@@ -1072,19 +1072,27 @@ class mock_launcher : public launcher {
     // except the bias is a fifth input and the output moves to slot 5. The
     // matmul is unchanged; the bias is added to the stored f32 in place -- the
     // chain's ADD on the same two operands in the same order (fl(acc) + b).
-    int compute_gemv_q4_0_blk128bias(const gaudi_launch_desc & d) {
+    // h1239 item 3: `xd_reader` names the reader-only fused body
+    // (ggml_gemv_q4_0_blk128bias_xr). It reads the block scale from the PLAIN
+    // x_d tensor -- as one 64-lane row per 64 blocks, broadcasting lane
+    // b - 64*g, which is dx[c*nb + b] for every real block -- and ignores the
+    // plane's dead bytes, so the arithmetic below is the shipped fused body's
+    // exactly; only the name differs (the same contract as the xr reader).
+    int compute_gemv_q4_0_blk128bias(const gaudi_launch_desc & d, bool xd_reader = false) {
+        const char * const name = xd_reader ? "ggml_gemv_q4_0_blk128bias_xr" : "ggml_gemv_q4_0_blk128bias";
         if (d.n_inputs != 5 || d.n_outputs != 1) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_blk128bias: bad descriptor geometry%c", 10);
+            GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c", name, 10);
             return -1;
         }
         const gaudi_tensor_view & b = d.tensors[4];  // bias {N}
         const gaudi_tensor_view & o = d.tensors[5];
         if (b.element_size != 4 || o.element_size != 4) {
-            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_q4_0_blk128bias: wrong operand widths%c", 10);
+            GGML_LOG_ERROR("gaudi-mock: %s: wrong operand widths%c", name, 10);
             return -1;
         }
 
-        // reuse the blk128 matmul with the output moved into slot 4
+        // reuse the blk128 matmul with the output moved into slot 4 (x_d is the
+        // scale source in both bodies -- never the plane)
         gaudi_launch_desc base = d;
         base.tensors[4] = d.tensors[5];
         base.n_inputs   = 4;
@@ -2097,6 +2105,14 @@ class mock_launcher : public launcher {
         // h1005: the bias-only epilogue on the same blk128 body.
         if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128bias") == 0) {
             return compute_gemv_q4_0_blk128bias(d);
+        }
+
+        // h1239 item 3: the reader-only fused body (GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=1,
+        // the blk128 residual family only). It reads the block scale from x_d and
+        // ignores the plane's dead bytes, so the arithmetic is the shipped fused
+        // body's exactly; only the name differs.
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128bias_xr") == 0) {
+            return compute_gemv_q4_0_blk128bias(d, /*xd_reader=*/true);
         }
 
         // h354: the D4 Q4_0 gate/up pair.

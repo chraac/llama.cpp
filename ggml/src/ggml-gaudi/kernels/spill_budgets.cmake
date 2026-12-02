@@ -48,6 +48,15 @@ set(SPILL_BUDGETS
     # bias-only is strictly smaller, and 0 VLM is the hard gate -- a wide-vector
     # spill is sim-invisible and computes garbage on the card.
     "gemv_q4_0_blk128bias       41    0    0"
+    # h1239 item 3: the same fused body with the per-block x_d scalar load
+    # replaced by one 64-lane x_d tensor read per 64 blocks + a lane broadcast.
+    # Measured 41 printed VRF (40 general + %V_LANE_ID_8) / 0 VLM / 0 SLM on the
+    # single-file compile at the build's exact flags (build_check/h1239/
+    # census_ship.txt) -- AT the 40-general-VRF wall, so the default budget of 40
+    # would reject it; recorded at the measured figure so the h93 selftest still
+    # rejects at budget-1. 0 VLM is the hard gate (sim-invisible, garbage on the
+    # card); .text byte-identical to the card-proven object.
+    "gemv_q4_0_blk128bias_xr    41    0    0"
     # h1013: the SHIPPED blk128 decode body (39 VRF / 0 VLM / 51 cw) with its
     # four 2 KiB weight loads issued in the per-partition rotated order. Each
     # switch arm is the shipped body's own four-live-operand load+MAC block, so

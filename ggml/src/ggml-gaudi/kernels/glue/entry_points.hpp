@@ -274,7 +274,16 @@ enum ggml_gaudi2_kernel : uint32_t {
     // MAC (v_i8_mac_x2_zp_b, zp = -8). Same 4-operand geometry and index space
     // as GEMV_Q4_0; own blob so the nibble-unpack body stays the control.
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_ZP = 87,
-    GGML_GAUDI2_KERNEL_COUNT    = 88,
+    // h1239 item 3: the shipped FUSED residual body (GEMV_Q4_0_BLK128BIAS: the
+    // blk128 decode body + the bias-only epilogue) with the per-block x_d
+    // scalar load replaced by ONE 64-lane x_d tensor read per group of 64
+    // blocks plus a lane broadcast (the reader-only form; the producer is
+    // unchanged, the plain x_d tensor is read). Bitwise the shipped fused
+    // body's (card-proven model-free). Own ELF so the shipped fused body stays
+    // the A/B control by name; opt-in by GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=1
+    // (default OFF). Five operands like the bias body, own blob.
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS_XR = 88,
+    GGML_GAUDI2_KERNEL_COUNT    = 89,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

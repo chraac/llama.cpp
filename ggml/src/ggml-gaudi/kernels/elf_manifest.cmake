@@ -180,6 +180,13 @@ set(ELF_MANIFEST_ROWS
     # opt-in by GGML_GAUDI_GEMV_BIAS_BLK128). Glue-registered so the sim can
     # instantiate it; no sim test yet (it is a card-gated fusion body).
     "gemv_q4_0_blk128bias|1|1|generic|gemv_q4_0_blk128bias|71|ggml_gemv_q4_0_blk128bias_gaudi2|instantiate_gemv_q4_0_blk128bias||1"
+    # h1239 item 3: the same fused body as the READER-ONLY x_d elimination -- one
+    # 64-lane x_d tensor read per 64 blocks + a lane broadcast, bitwise the
+    # shipped fused body's (card-proven model-free, 3/3 geometries). Own ELF,
+    # opt-in by GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=1 (DEFAULT OFF); the producer is
+    # whatever quant_pack chose (it reads the plain x_d; no state term). Glue-
+    # registered so the sim instantiates it by its own id (the blob-identity test).
+    "gemv_q4_0_blk128bias_xr|1|1|generic|gemv_q4_0_blk128bias_xr|88|ggml_gemv_q4_0_blk128bias_xr_gaudi2|instantiate_gemv_q4_0_blk128bias_xr||1"
     # h1013: the shipped blk128 decode body with its four 2 KiB weight loads
     # issued in the per-partition rotated order (rb + k) % 4 (own ELF, opt-in by
     # GGML_GAUDI_Q4_ROT). Glue-registered so the sim can instantiate it; no sim

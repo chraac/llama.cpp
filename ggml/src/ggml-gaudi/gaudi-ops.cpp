@@ -688,9 +688,48 @@ struct bias_pending {
 
 bias_pending bias_state;
 
+// h1239 item 3: the reader-only FUSED residual body. DEFAULT OFF. Only the
+// literal "1" selects ggml_gemv_q4_0_blk128bias_xr (the shipped fused body with
+// its per-block x_d SCALAR load replaced by ONE 64-lane f32 tensor read of x_d
+// per group of 64 blocks + a lane broadcast on the runtime block index; card-
+// proven byte-identical in 3/3 geometries, model-free, h1239 items 0-2).
+// A default-OFF knob must NOT use the default-ON parse (q4_xd_in_plane_state,
+// gemv_bias_blk128_on: there unset/empty is ON): compose forwards an unset
+// host variable as EMPTY, so "anything but the literal 0" would arm this on
+// every default run. Here the literal "1" is the ONLY on arm; unset, EMPTY and
+// every other value keep ggml_gemv_q4_0_blk128bias.
+// The body reads the PLAIN x_d tensor, so it needs neither a producer change
+// nor a knob-state term: it is valid in every GGML_GAUDI_Q4_XD_IN_PLANE state
+// and the producer is chosen exactly as before (quant_pack, unchanged).
+// Read once (magic static); logged once per process naming the knob AND the
+// body selected -- the log line is the engagement proof beside the launch trace.
+// The flip to default ON is a later, separate commit (after the item-4 gate).
+bool q4_xd_in_plane_bias_on() {
+    static const bool on = [] {
+        const char * v  = getenv("GGML_GAUDI_Q4_XD_IN_PLANE_BIAS");
+        const bool   on = v != nullptr && v[0] == '1' && v[1] == '\0';
+        GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane BIAS %s (GGML_GAUDI_Q4_XD_IN_PLANE_BIAS; only the literal "
+                      "\"1\" opts in): fused residual body %s\n",
+                      on ? "ON" : "OFF (default)",
+                      on ? "ggml_gemv_q4_0_blk128bias_xr (x_d read as one 64-lane tensor row per 64 blocks)"
+                         : "ggml_gemv_q4_0_blk128bias (the shipped per-block x_d scalar load)");
+        return on;
+    }();
+    return on;
+}
+
 // h1005: the fused kernel name for whatever plane the held GEMV used.
+// h1239: on the blk128 plane the knob's "1" selects the reader-only body. The
+// selection is tied to bias_state.blk128, which is set only for the residual
+// family hold (n == 5120 && k in {6144, 17408} && n_tok == 1 -- see
+// blk128_bias_shape), so no n_tok != 1 launch ever reaches the xr name; the
+// natural-plane h481 shape keeps gemv_q4_0_bias. Both fused-launch sites
+// (bias_flush and the ADD dispatch) go through this one function.
 const char * bias_fused_kernel() {
-    return bias_state.blk128 ? "ggml_gemv_q4_0_blk128bias" : "ggml_gemv_q4_0_bias";
+    if (!bias_state.blk128) {
+        return "ggml_gemv_q4_0_bias";
+    }
+    return q4_xd_in_plane_bias_on() ? "ggml_gemv_q4_0_blk128bias_xr" : "ggml_gemv_q4_0_blk128bias";
 }
 
 bool bias_armed() {
