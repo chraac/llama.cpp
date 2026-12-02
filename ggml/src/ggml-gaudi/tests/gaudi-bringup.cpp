@@ -10453,6 +10453,36 @@ struct spmu_q6k_fixture {
     uint32_t          warm  = 0;
 };
 
+// h1240 item 1: GAUDI_Q6K_PARTS (default 1) / GAUDI_Q6K_MASK (default 0x1)
+// widen the q6k launch past one TPC, so the LM-head price (N=248320, k=5120,
+// 970 items x 24 TPCs on the 27B) is reachable from this rung. The mask is
+// the launcher's 4-bit DCORE mask (6 TPCs per bit; 0xF = all 24), read by the
+// launcher at construction; parts is pinned through GGML_GAUDI_TPC_PARTS so
+// the per-phase decode policy cannot cap the arm. The counter stays the EML
+// of the FIRST set dcore (TPC0 under the default), where partition 0 runs
+// (`tpc_ids_[part]`). Same read/derive form as spmu_gemv_fixture_open.
+// Unset = the single-TPC launch of today, byte for byte.
+static void spmu_q6k_fixture_parts(spmu_q6k_fixture & f) {
+    f.parts = gemv_env_u32("GAUDI_Q6K_PARTS", 1);
+    if (f.parts == 0) {
+        f.parts = 1;
+    }
+    f.mask = gemv_env_u32("GAUDI_Q6K_MASK", 0x1) & 0xFu;
+    if (f.mask == 0) {
+        f.mask = 0x1;
+    }
+    for (f.dcore = 0; f.dcore < 4 && ((f.mask >> f.dcore) & 1u) == 0; f.dcore++) {
+    }
+    if (f.dcore >= 4) {
+        f.dcore = 0;
+    }
+    char env_buf[24];
+    snprintf(env_buf, sizeof(env_buf), "%u", f.parts);
+    setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
+    snprintf(env_buf, sizeof(env_buf), "0x%x", f.mask);
+    setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
+}
+
 static void spmu_q6k_fixture_close(spmu_q6k_fixture & f) {
     delete f.l;
     f.l = nullptr;
@@ -10477,13 +10507,10 @@ static bool spmu_q6k_fixture_open(spmu_q6k_fixture & f, const char * tag) {
     f.nb = nb;
     f.sb = sb;
 
-    // a single-TPC launch is the only attributable form (see
-    // spmu_q8_fixture_open): the counter is dcore0/TPC0's EML.
-    f.parts = 1;
-    f.mask  = 0x1;
-    f.dcore = 0;
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+    // a single-TPC launch is the default attributable form (see
+    // spmu_q8_fixture_open): the counter is dcore0/TPC0's EML. h1240 item 1:
+    // GAUDI_Q6K_PARTS / GAUDI_Q6K_MASK widen it (unset = today's launch).
+    spmu_q6k_fixture_parts(f);
 
     f.fd = open_device_retry();
     if (f.fd < 0) {
@@ -10665,6 +10692,7 @@ struct spmu_q4x_fixture {
     uint32_t          mask  = 0x1;
     uint32_t          dcore = 0;
     uint32_t          warm  = 0;
+    uint32_t          xdip  = 0;  // h1247 item 2: GAUDI_Q4X_XDIP (blk128 plane only)
 };
 
 static void spmu_q4x_fixture_close(spmu_q4x_fixture & f) {
@@ -10674,6 +10702,58 @@ static void spmu_q4x_fixture_close(spmu_q4x_fixture & f) {
         hlthunk_close(f.fd);
         f.fd = -1;
     }
+}
+
+// h1247 item 2: the SPMU q4x fixture's MIRROR of rung_stage_probe's h1233
+// stuffing (that code is inline in the rung body, not a callable helper).
+// The SAME per-block x_d value -- read back from the host xd buffer the x_d
+// plane is uploaded from, never recomputed -- goes as exact f32 bits into
+// bytes 8..11 (lane-2 f32) of EVERY 64-byte group of all four 256-B vectors
+// of every 32-k block of the packed activation plane (16 positions per
+// block): the f32 broadcast shuffle is group-relative in 64-BYTE units, and
+// bytes 8..63 of each group are dead to the i8 gather (it sources only bytes
+// 0..7 of each 64-byte group). Bytes 0..7 are never touched, so the shipped
+// pre-fix body reads the same activation it read before (h1233 G1: knob ON
+// vs OFF bit-identical on the body that ignores those bytes).
+static void spmu_q4x_stuff_xd_in_plane(std::vector<int8_t> & xq, const std::vector<float> & xd, uint32_t nb) {
+    for (uint32_t bb = 0; bb < nb; bb++) {
+        for (int j = 0; j < 4; j++) {
+            for (int g = 0; g < 4; g++) {
+                std::memcpy(&xq[(size_t) (bb * 1024 + j * 256 + g * 64 + 8)], &xd[bb], 4);
+            }
+        }
+    }
+}
+
+// h1247 item 2: GAUDI_Q4X_PARTS (default 1) / GAUDI_Q4X_MASK (default 0x1)
+// widen the q4x launch past one TPC, so the SPMU samples TPC0's EML while
+// other TPCs run the same launch (the production point is K=17408, 10 items,
+// p=10 -- h1230). The mask is the launcher's 4-bit DCORE mask (6 TPCs per
+// bit; 0xF = all 24), read by the launcher at construction; parts is pinned
+// through GGML_GAUDI_TPC_PARTS so the per-phase decode policy cannot cap the
+// arm. The counter stays the EML of the FIRST set dcore (TPC0 under the
+// default), where partition 0 runs (`tpc_ids_[part]`). Same read/derive form
+// as spmu_gemv_fixture_open. Unset = the single-TPC launch of today, byte
+// for byte.
+static void spmu_q4x_fixture_parts(spmu_q4x_fixture & f) {
+    f.parts = gemv_env_u32("GAUDI_Q4X_PARTS", 1);
+    if (f.parts == 0) {
+        f.parts = 1;
+    }
+    f.mask = gemv_env_u32("GAUDI_Q4X_MASK", 0x1) & 0xFu;
+    if (f.mask == 0) {
+        f.mask = 0x1;
+    }
+    for (f.dcore = 0; f.dcore < 4 && ((f.mask >> f.dcore) & 1u) == 0; f.dcore++) {
+    }
+    if (f.dcore >= 4) {
+        f.dcore = 0;
+    }
+    char env_buf[24];
+    snprintf(env_buf, sizeof(env_buf), "%u", f.parts);
+    setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
+    snprintf(env_buf, sizeof(env_buf), "0x%x", f.mask);
+    setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
 }
 
 static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
@@ -10717,12 +10797,25 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
     f.n = n;
     f.nb = nb;
 
-    // single-TPC launch: the counter is dcore0/TPC0's EML (see spmu_q8_fixture_open)
-    f.parts = 1;
-    f.mask  = 0x1;
-    f.dcore = 0;
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+    // single-TPC launch by default: the counter is dcore0/TPC0's EML (see
+    // spmu_q8_fixture_open). h1247 item 2: GAUDI_Q4X_PARTS / GAUDI_Q4X_MASK
+    // widen it (unset = today's launch).
+    spmu_q4x_fixture_parts(f);
+    // h1247 item 2: GAUDI_Q4X_XDIP=1 stages each block's REAL x_d into the
+    // packed plane's dead bytes (spmu_q4x_stuff_xd_in_plane, the
+    // rung_stage_probe h1233 form) so the shipped in-plane body -- the xp
+    // object under the `shuf` name -- broadcasts REAL scales under the sweep
+    // instead of the activation CODES the fixture leaves there (h1247 item 1:
+    // the garbage-scale arm was void). It needs the blk128 packed plane: on
+    // any other kernel the knob would overwrite live activation bytes, so it
+    // is refused rather than ignored. Default 0 = today's bytes.
+    const uint32_t xdip_env = gemv_env_u32("GAUDI_Q4X_XDIP", 0);
+    if (xdip_env != 0 && !blk128) {
+        printf("[%s FAIL] GAUDI_Q4X_XDIP needs the blk128 packed plane (GAUDI_SPMU_Q4X_KERNEL=%s)\n", tag,
+               q4x_kernel_early != nullptr ? q4x_kernel_early : "");
+        return false;
+    }
+    f.xdip = (blk128 && xdip_env != 0) ? 1u : 0u;  // printed as 0|1
 
     f.fd = open_device_retry();
     if (f.fd < 0) {
@@ -10798,6 +10891,12 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
             }
             xs[b] = (float) sum;
         }
+    }
+    // h1247 item 2: AFTER both the plane build and the xd fill, stuff the real
+    // per-block scales into the dead bytes (knob off: this is dead code and
+    // every uploaded byte is today's).
+    if (blk128 && f.xdip != 0) {
+        spmu_q4x_stuff_xd_in_plane(xq, xd, nb);
     }
     // code(k, row): q4_0's weight is code-8; q4_K/q5_K use the raw code
     // (affine d*sc*q - dmin*m). Same LCG family as the mx fixture.
@@ -10948,8 +11047,11 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
                 bad++;
             }
         }
-        printf("[%s q4x %s] spot-check %s (%u bad of %u)\n", tag, f.kname.c_str(),
-               bad == 0 ? "PASS" : "FAIL", bad, rows_checked);
+        // h1247 item 2: the verify line carries the launch geometry and the
+        // plane form, so a log proves the arm it labels (parts / mask /
+        // xdip) without a second grep.
+        printf("[%s q4x %s] spot-check %s (%u bad of %u) parts=%u mask=0x%x xdip=%u\n", tag, f.kname.c_str(),
+               bad == 0 ? "PASS" : "FAIL", bad, rows_checked, f.parts, f.mask, f.xdip);
         // 2026-11-11: the ablation arms are wrong-arithmetic BY DESIGN; the
         // escape is explicit so a real body can never hide behind it.
         if (bad != 0 && gemv_env_u32("GAUDI_Q4X_NOSCHECK", 0) != 0) {
