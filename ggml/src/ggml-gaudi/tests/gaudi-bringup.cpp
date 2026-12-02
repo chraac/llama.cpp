@@ -8968,6 +8968,10 @@ int rung_stream_probe() {
 //   GAUDI_STAGE_RUNS   10           timed launches
 //   GAUDI_STAGE_WARMUP 3            warmup launches
 //   GAUDI_STAGE_DEBUG  0            readback the staged head/tail + output
+//   GAUDI_STAGE_XD_IN_PLANE  0      1 = per-block x_d also stuffed into the x_q dead bytes (h1233)
+//   GAUDI_STAGE_XD_PATTERN   0      1 = NON-periodic x_d host pattern (h1237 item 0)
+//   GAUDI_STAGE_XDROW_GROUP  1      the xdrow witness's x_d group G = blocks 64G..64G+63 (h1237 item 1)
+//   GAUDI_STAGE_BODY   xdrow         dispatch the xdrow_blk128 witness instead of a stage ELF
 static uint64_t stage_env_u64(const char * name, uint64_t def) {
     if (const char * v = getenv(name); v != nullptr && v[0] != '\0') {
         return strtoull(v, nullptr, 0);
@@ -8989,6 +8993,12 @@ static bool stage_fill(hlthunk_session & s, uint64_t dst_va, uint64_t bytes,
     }
     return true;
 }
+
+// h1237 item 1: the xdrow_blk128 lane-order witness writes 64 row lanes
+// (lane i -> out[i]) + 3 candidate extracts x 10 N (out[64 + 10*c + j], one f32
+// each). The N list is the kernel's, in order.
+#define XDROW_OUT_FLOATS 94
+static const int xdrow_ns[10] = { 0, 1, 15, 16, 17, 31, 32, 47, 48, 63 };
 
 int rung_stage_probe() {
     if (on_stub()) {
@@ -9012,8 +9022,11 @@ int rung_stage_probe() {
     const bool   body_half  = body_env != nullptr && strcmp(body_env, "half") == 0;
     const bool   body_shuf  = body_env != nullptr && strcmp(body_env, "shuf") == 0;
     const bool   body_real  = body_half || body_shuf;
-    if (!body_stage && !body_half && !body_shuf) {
-        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be empty|stage|shuf|half (got '%s')\n", body_env);
+    // h1237 item 1: the lane-order witness (xdrow_blk128), loaded by name like
+    // the staged probes. It reads only x_d and dumps XDROW_OUT_FLOATS f32.
+    const bool   body_xdrow = body_env != nullptr && strcmp(body_env, "xdrow") == 0;
+    if (!body_stage && !body_half && !body_shuf && !body_xdrow) {
+        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be empty|stage|shuf|half|xdrow (got '%s')\n", body_env);
         return 1;
     }
     const uint64_t work_items = body_half ? (uint64_t) items * 2 : (uint64_t) items;
@@ -9034,10 +9047,25 @@ int rung_stage_probe() {
     // x_d is one f32 per 32-k block; stage 4 reads it through a 64-lane
     // v_f32_ld_g at {b,c}, so allocate 64 lanes of slack past the last block.
     const uint64_t xd_bytes = (nb + 64) * 4;          // activation scales (+slack)
+    // h1237 item 1: the witness reads the 64 f32 at x_d[64*G .. 64*G+63] and the
+    // readback expects them from the HOST buffer (the 1 MiB-capped pattern the
+    // device plane is tiled from), so the read must end inside
+    // min(xd_bytes, 1 MiB)/4 floats; anything else fails before the device is
+    // opened. For every plane under 1 MiB that is G <= nb / 64.
+    const uint64_t xdrow_group       = stage_env_u64("GAUDI_STAGE_XDROW_GROUP", 1);
+    const uint64_t xdrow_plane_floats = std::min<uint64_t>(xd_bytes, 1u << 20) / 4;
+    if (body_xdrow && (xdrow_group > 0x0FFFFFFFull || xdrow_group * 64 + 64 > xdrow_plane_floats)) {
+        printf("[STAGE FAIL] GAUDI_STAGE_XDROW_GROUP: G=%llu reads x_d[%llu..%llu], the host x_d pattern holds %llu floats\n",
+               (unsigned long long) xdrow_group, (unsigned long long) (xdrow_group * 64),
+               (unsigned long long) (xdrow_group * 64 + 63), (unsigned long long) xdrow_plane_floats);
+        return 1;
+    }
     // stage 4 stores the body's f32 output {w_pad, 1} (w_pad*4 B); stages
     // 2/3/5/6/7 store one float64 digest per item (items*64 f32 = items*256 B);
     // stages 0/1 a byte digest. Only stage 4 takes the body's {w_pad, 1} size.
-    const uint64_t out_bytes = (stage == 4 || body_real) ? w_pad * 4 : (uint64_t) items * 256;
+    const uint64_t out_bytes = (stage == 4 || body_real) ? w_pad * 4
+                           : body_xdrow ? (uint64_t) XDROW_OUT_FLOATS * 4
+                                        : (uint64_t) items * 256;
     if (wq_bytes > 0xFFFFFFFFull) {
         printf("[STAGE FAIL] w_q plane %llu B > 4 GiB dim0 (lower GAUDI_STAGE_ITEMS)\n",
                (unsigned long long) wq_bytes);
@@ -9109,6 +9137,20 @@ int rung_stage_probe() {
     // filled for a real body, so the knob is inert otherwise.
     const bool xdip = stage_env_u64("GAUDI_STAGE_XD_IN_PLANE", 0) != 0 && body_real;
     float      xdip_p0 = 0.0f, xdip_x0 = 0.0f, xdip_pn = 0.0f, xdip_xn = 0.0f;
+    // h1237 item 0: GAUDI_STAGE_XD_PATTERN=1 REPLACES the 16-periodic x_d host
+    // pattern (0.5 + 0.0625*(i & 0xF): x_d[16] == x_d[0], so a group-relative
+    // error reads exact) with a NON-periodic one, 0.5 + 0.001*(i % 997), which
+    // differs across every 16-block boundary. Unset / 0 = today's bytes: the
+    // overwrite below never runs and no existing byte changes. The h1233
+    // in-plane stuffing runs AFTER it and copies from the same host buffer, so
+    // the plane carries the same values.
+    const bool xdpat        = stage_env_u64("GAUDI_STAGE_XD_PATTERN", 0) != 0;
+    // the samples the verify line prints: x_d[0..3], x_d[15..17], x_d[543]
+    float      xdpat_v[8]   = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    bool       xdpat_has543 = false;
+    // h1237 item 1: the witness readback's expected values come from the SAME
+    // host bytes that were uploaded (kept past the staging scope below)
+    std::vector<float> xd_host;
     {
         // the packed activation plane, the body's x_q_blk layout: per 32-k
         // block 4 x 256 B, byte l of vector j = x_q[8j + (l & 7)] (each k
@@ -9136,6 +9178,39 @@ int rung_stage_probe() {
             for (size_t i = 0; i < xn; i++) {
                 xf[i] = 0.5f + 0.0625f * (float) (i & 0xF);   // varied, all positive
             }
+        }
+        // h1237 item 1: the xdrow witness reads the SAME x_d host pattern as the
+        // real bodies (it is not a real body, so the h1064 fill above skips it).
+        if (body_xdrow) {
+            float * xf = reinterpret_cast<float *>(xd.data());
+            const size_t xn = xd.size() / sizeof(float);
+            for (size_t i = 0; i < xn; i++) {
+                xf[i] = 0.5f + 0.0625f * (float) (i & 0xF);   // varied, all positive
+            }
+        }
+        // h1237 item 0: the non-periodic overwrite, placed BEFORE the h1233
+        // stuffing so that path copies the same values. Purely additive: with
+        // the knob off this block is dead and the bytes above are today's.
+        if (xdpat) {
+            float * xf = reinterpret_cast<float *>(xd.data());
+            const size_t xn = xd.size() / sizeof(float);
+            for (size_t i = 0; i < xn; i++) {
+                xf[i] = 0.5f + 0.001f * (float) (i % 997);    // non-periodic across every 16-block boundary
+            }
+            for (int i = 0; i < 4; i++) {
+                xdpat_v[i] = xn > (size_t) i ? xf[i] : 0.0f;
+            }
+            for (int i = 15; i <= 17; i++) {
+                xdpat_v[4 + (i - 15)] = xn > (size_t) i ? xf[i] : 0.0f;
+            }
+            xdpat_has543 = xn > 543;
+            if (xdpat_has543) {
+                xdpat_v[7] = xf[543];
+            }
+        }
+        if (body_xdrow) {
+            const float * xf = reinterpret_cast<const float *>(xd.data());
+            xd_host.assign(xf, xf + xd.size() / sizeof(float));
         }
         // h1233: stuff the SAME per-block x_d value (read back from xd, not
         // recomputed) into lane-2 f32 (bytes 8..11) of all four 256-B vectors
@@ -9196,6 +9271,9 @@ int rung_stage_probe() {
                      : stage == 7 ? "stage7_blk128"
                      : stage == 9 ? "stage9_blk128"   // 7a: + the f16->f32 convert
                                   : "stage10_blk128"; // 7a with the default swizzle
+    if (body_xdrow) {
+        d.kernel_name = "xdrow_blk128";   // h1237 item 1: the lane-order witness
+    }
     d.index_space[0] = (uint32_t) work_items; // 512-row blocks (stage/shuf) or 256-row (half)
     d.index_space[1] = 1;       // n_tok = 1
     d.tensors[0]     = { va[0], { (uint32_t) xq_bytes, 1, 0, 0, 0 }, 1, {} };
@@ -9213,6 +9291,15 @@ int rung_stage_probe() {
     } else {
         // stages 0/1 store a byte digest
         d.tensors[4] = { va[4], { (uint32_t) out_bytes, 0, 0, 0, 0 }, 1, {} };
+    }
+    if (body_xdrow) {
+        // h1237 item 1: ONE work item. G rides on x_d's dim1 as G + 1 (the
+        // launcher has no scalar-argument channel and the index space is
+        // partitioned, so a tensor extent is the one field every item sees
+        // identically); the output is XDROW_OUT_FLOATS f32.
+        d.index_space[0] = 1;
+        d.tensors[1]     = { va[1], { (uint32_t) nb, (uint32_t) xdrow_group + 1, 0, 0, 0 }, 4, {} };
+        d.tensors[4]     = { va[4], { XDROW_OUT_FLOATS, 1, 0, 0, 0 }, 4, {} };
     }
     d.n_inputs       = 4;
     d.n_outputs      = 1;
@@ -9233,17 +9320,27 @@ int rung_stage_probe() {
                                    ? work_items * nb * 4 : 0;             // x_d
     const double   reads     = (double) (wq_bytes + act_bytes + wdr_bytes + xdr_bytes);
     printf("[STAGE] body=%s kernel=%s stage=%u k=%u items=%u witems=%llu nb=%llu parts=%u mask=0x%x runs=%u warmup=%u"
-           " xd-in-plane=%d"
+           " xd-in-plane=%d xd-pattern=%d"
            " | w_q %.2f MB (weights), x_q %.2f MB (+%.1f%%), w_d-read %.2f MB (+%.1f%%),"
            " x_d-read %.3f MB | reads %.2f MB\n",
-           body_half ? "half" : body_shuf ? "shuf" : "stage", d.kernel_name,
+           body_xdrow ? "xdrow" : body_half ? "half" : body_shuf ? "shuf" : "stage", d.kernel_name,
            stage, k, items, (unsigned long long) work_items, (unsigned long long) nb,
-           parts, mask, runs, warm, (int) xdip,
+           parts, mask, runs, warm, (int) xdip, (int) xdpat,
            (double) wq_bytes / 1e6, (double) act_bytes / 1e6,
            wq_bytes != 0 ? 100.0 * (double) act_bytes / (double) wq_bytes : 0.0,
            (double) wdr_bytes / 1e6,
            wq_bytes != 0 ? 100.0 * (double) wdr_bytes / (double) wq_bytes : 0.0,
            (double) xdr_bytes / 1e6, reads / 1e6);
+    if (xdpat) {
+        // h1237 item 0: the samples that prove the non-periodic pattern is live
+        // (x_d[543] only when the host buffer holds it: nb + 64 > 543)
+        printf("[STAGE] xd-pattern verify: pattern=1 x_d[0..3]=%.9g %.9g %.9g %.9g | x_d[15..17]=%.9g %.9g %.9g",
+               xdpat_v[0], xdpat_v[1], xdpat_v[2], xdpat_v[3], xdpat_v[4], xdpat_v[5], xdpat_v[6]);
+        if (xdpat_has543) {
+            printf(" | x_d[543]=%.9g", xdpat_v[7]);
+        }
+        printf("\n");
+    }
     if (xdip) {
         // the f32 stuffed at block 0 / block nb-1 vector 3 bytes 8..11 must
         // equal the x_d the ld_g path reads at the same block (the value was
@@ -9296,6 +9393,43 @@ int rung_stage_probe() {
            " %.1f GB/s/TPC (%u parts) | traffic %.2f MB | reads %.1f GB/s (%.2f MB)\n",
            med, us.front(), us.back(), gbps, per_t, parts, traffic / 1e6,
            reads_gbps, reads / 1e6);
+
+    // h1237 item 1: the xdrow witness readback. 64 row lanes + 3 candidates x
+    // 10 N, each line = index, the f32 bits, the value, the x_d[G*64 + N] the
+    // SAME host bytes hold, and a bit-exact ok. (The median above is a timing
+    // of a 94-float dump: meaningless, printed because the rung is shared.)
+    if (body_xdrow) {
+        std::vector<uint8_t> buf((size_t) XDROW_OUT_FLOATS * 4);
+        if (!s.copy_d2h_direct(buf.data(), va[4], buf.size())) {
+            printf("[STAGE FAIL] xdrow readback\n");
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        const float *   out = reinterpret_cast<const float *>(buf.data());
+        const uint64_t  g0  = xdrow_group * 64;
+        printf("[STAGE] xdrow group=%llu pattern=%d kernel=%s nb=%llu floats=%d\n",
+               (unsigned long long) xdrow_group, (int) xdpat, d.kernel_name,
+               (unsigned long long) nb, XDROW_OUT_FLOATS);
+        for (int i = 0; i < 64; i++) {
+            uint32_t bits = 0, ebits = 0;
+            std::memcpy(&bits, &out[i], 4);
+            std::memcpy(&ebits, &xd_host[(size_t) (g0 + (uint64_t) i)], 4);
+            printf("[STAGE] xdrow lane=%d bits=%08x val=%.9g expected=%.9g ok=%d\n",
+                   i, bits, out[i], xd_host[(size_t) (g0 + (uint64_t) i)], bits == ebits ? 1 : 0);
+        }
+        for (int c = 0; c < 3; c++) {
+            for (int j = 0; j < 10; j++) {
+                const int       idx  = 64 + 10 * c + j;   // the kernel's out[64 + 10*c + j]
+                const uint64_t  n    = (uint64_t) xdrow_ns[j];
+                uint32_t        bits = 0, ebits = 0;
+                std::memcpy(&bits, &out[idx], 4);
+                std::memcpy(&ebits, &xd_host[(size_t) (g0 + n)], 4);
+                printf("[STAGE] xdrow cand=%d N=%u bits=%08x val=%.9g expected=%.9g ok=%d\n",
+                       c, (unsigned) n, bits, out[idx], xd_host[(size_t) (g0 + n)], bits == ebits ? 1 : 0);
+            }
+        }
+    }
 
     // h1064 item 3: dump the f32 output for an off-line bitwise diff. Guarded by
     // GAUDI_STAGE_DUMPFILE (a path); the raw out_bytes go to the file so two

@@ -361,6 +361,10 @@ set(ELF_MANIFEST_ROWS
     "wait_so|1|0|-||-1||||1"
     "x2_probe|1|1|generic|x2_probe|19|ggml_x2_probe_gaudi2|instantiate_x2_probe||1"
     "x2_zp_probe|1|0|-||-1||||1"
+    # h1237 item 1: the lane-order witness for the form-A 256-B f32 tensor read.
+    # Card-only, loaded by name from the stage_probe rung (GAUDI_STAGE_BODY=
+    # xdrow, kernels/tests/); no glue blob, no sim test -- the stage probe shape.
+    "xdrow_blk128|1|0|-||-1||||1"
 )
 
 # ENV_UNFORWARDED_OK -- the classification half of place 9 (P9), h231.
