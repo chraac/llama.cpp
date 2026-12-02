@@ -83,6 +83,19 @@
 #define PACK 0
 #endif
 
+// h1234: XD_IN_PLANE=1 writes the block's f32 scale (the exact bits stored to
+// x_d) into the 16 dead positions of every packed plane vector -- f32 element 2
+// of every 64-byte group of all four 256-B vectors of the block (bytes 8..11,
+// 72..75, 136..139, 200..203). The xp GEMV body (gemv_q4_0_blk128shuf_xp)
+// broadcasts that value with one v_f32_shuffle_b instead of the per-block
+// v_f32_ld_g scalar load. The i8 gather every blk128 reader uses sources only
+// bytes 0..7 of each 64-byte group, so the 16 positions are dead to it.
+// XD_IN_PLANE=0 (the shipped PACK=1 control) must stay byte-for-byte the
+// current body.
+#ifndef XD_IN_PLANE
+#define XD_IN_PLANE 0
+#endif
+
 #define K35_BLOCKS_PER_ITEM 8
 
 void main(tensor x, tensor x_q, tensor x_d, tensor x_pack, tensor mailbox, tensor dep_idx, tensor word)
@@ -100,6 +113,16 @@ void main(tensor x, tensor x_q, tensor x_d, tensor x_pack, tensor mailbox, tenso
     const uint64  lane = read_lane_id_4b_b();
     const uint64  m32  = (uint64) 32;
 
+#if XD_IN_PLANE
+// collect the quarter's two block scales into dt lanes 2*(Q-1), 2*(Q-1)+1
+// (group 0); the pack block replicates group 0 over the other three.
+#define XP_COLLECT(Q, DLO, DHI)                                                   \
+    dt = v_f32_sel_eq_u32_b(lane, (uint64) (2 * ((Q) - 1)), (DLO), dt);           \
+    dt = v_f32_sel_eq_u32_b(lane, (uint64) (2 * ((Q) - 1) + 1), (DHI), dt)
+#else
+#define XP_COLLECT(Q, DLO, DHI)
+#endif
+
     for (int it = start[0]; it < end[0]; ++it)
     {
         const int b0     = it * K35_BLOCKS_PER_ITEM;
@@ -109,6 +132,11 @@ void main(tensor x, tensor x_q, tensor x_d, tensor x_pack, tensor mailbox, tenso
         for (int c = start[1]; c < end[1]; ++c)
         {
             float256 qv;   // per-lane x*id, clamped
+#if XD_IN_PLANE
+            // lanes 0..7 collect the eight block scales; group 0 is replicated
+            // over the four 64-byte groups after the convert.
+            float64 dt = (float64) 0;
+#endif
 
             // ---- 4 quarters x 2 blocks: max, scale, reciprocal -------------
 #define K35_QUARTER(Q)                                                            \
@@ -143,6 +171,7 @@ void main(tensor x, tensor x_q, tensor x_d, tensor x_pack, tensor mailbox, tenso
                 v_f32_st_tnsr_partial(pb, x_d, d_hi, 0, 0);                       \
             }                                                                     \
         }                                                                         \
+        XP_COLLECT(Q, d_lo, d_hi);                                                \
     }
 
             K35_QUARTER(1)
@@ -154,6 +183,75 @@ void main(tensor x, tensor x_q, tensor x_d, tensor x_pack, tensor mailbox, tenso
             // ---- 256 int8 values in one convert and one store ---------------
             const char256 q8   = convert_float256_to_char256(qv, SW_LINEAR | SW_RHNE);
 #if PACK
+#if XD_IN_PLANE
+            {
+                // Same four 256-B vectors per block as the shipped pack, plus
+                // the block's scale (already stored to x_d above) in the dead
+                // bytes 8..11 of every 64-byte group. The code shuffle still
+                // fills all 256 B; keep07 splices the scale in.
+                const int pbase = b0 * 1024;
+                const uchar256 lane8 = read_lane_id_1b_b();
+                const uchar256 dir0 = v_u8_or_b(v_u8_and_b(lane8, 0x07), 0x80);
+                // keep07: 0xFF at byte offsets 0..7 inside every 64-byte group,
+                // 0 at 8..63. t = lane & 0x38 is 0 there and >= 8 elsewhere;
+                // t | (0 - t) has bit 7 set iff t != 0, so ((t|(0-t)) >> 7) - 1
+                // is 0xFF for t == 0 and 0 otherwise (constant shifts only).
+                const uchar256 t38    = v_u8_and_b(lane8, 0x38);
+                const uchar256 t_nz   = v_u8_or_b(t38, (uchar256) v_u8_sub_b((uchar256) 0, t38));
+                const char256  keep07 = (char256) v_u8_sub_b(
+                    v_u8_shr_b(t_nz, 7), (uchar256) 1);
+                // dt holds the eight scales in group 0; the f32 shuffle is
+                // group-relative, so replicate group 0 over the other three.
+                dt = v_f32_mov_dual_group_b(dt, 0xFFFFFFFFu, 0, 1, 0, (float64) 0);
+                dt = v_f32_mov_dual_group_b(dt, 0xFFFFFFFFu, 0, 2, 0, (float64) 0);
+                dt = v_f32_mov_dual_group_b(dt, 0xFFFFFFFFu, 0, 3, 0, (float64) 0);
+                // block k's scale: dt already carries the table in every
+                // 16-lane group. The 0x90 base keeps the enable bit set for
+                // every lane; the keep07&0x20 term flips the half bit only at
+                // f32 lanes 0/1 (bytes 0..7), whose linear index would
+                // otherwise land on another block's scale -- they read the
+                // zero half of dt instead, so the pattern is zero in bytes 0..7.
+#define XP_SP(K)                                                                    \
+    (char256) v_f32_shuffle_b(dt,                                                   \
+        v_u8_or_b(v_u8_add_b(v_u8_shr_b(lane8, 2), (uchar256) (0x90 + (K) - 2)),    \
+                  v_u8_and_b((uchar256) keep07, (uchar256) 0x20)), 0, (float64) 0)
+#define XP_STORE(BASE, SRC, DOFF, SP)                                               \
+    {                                                                               \
+        const uchar256 d0 = v_u8_add_b(dir0, (DOFF));                               \
+        _Pragma("clang loop unroll(disable)")                                       \
+        for (int j = 0; j < 4; ++j)                                                 \
+        {                                                                           \
+            const int5 pv = {pbase + (BASE) + j * 256, c, 0, 0, 0};                 \
+            v_i8_st_tnsr(pv, x_pack,                                                \
+                v_i8_or_b(v_i8_and_b(v_i8_shuffle_b(SRC,                            \
+                    v_u8_add_b(d0, (uchar256) (8 * j)), 0, (char256) 0), keep07),   \
+                    (SP)));                                                         \
+        }                                                                           \
+    }
+                const char256 src0 = v_i8_mov_dual_group_all_b(
+                    (char256) q8, 0xffffffff, 0, 0, 0, 0,
+                    MkWrA(3, 3, 3, 3), (char256) 0);
+                if (b0 + 0 < nb) { const char256 sp = XP_SP(0); XP_STORE(0,    src0, 0,  sp); }
+                if (b0 + 1 < nb) { const char256 sp = XP_SP(1); XP_STORE(1024, src0, 32, sp); }
+                const char256 src1 = v_i8_mov_dual_group_all_b(
+                    (char256) q8, 0xffffffff, 1, 1, 1, 1,
+                    MkWrA(3, 3, 3, 3), (char256) 0);
+                if (b0 + 2 < nb) { const char256 sp = XP_SP(2); XP_STORE(2048, src1, 0,  sp); }
+                if (b0 + 3 < nb) { const char256 sp = XP_SP(3); XP_STORE(3072, src1, 32, sp); }
+                const char256 src2 = v_i8_mov_dual_group_all_b(
+                    (char256) q8, 0xffffffff, 2, 2, 2, 2,
+                    MkWrA(3, 3, 3, 3), (char256) 0);
+                if (b0 + 4 < nb) { const char256 sp = XP_SP(4); XP_STORE(4096, src2, 0,  sp); }
+                if (b0 + 5 < nb) { const char256 sp = XP_SP(5); XP_STORE(5120, src2, 32, sp); }
+                const char256 src3 = v_i8_mov_dual_group_all_b(
+                    (char256) q8, 0xffffffff, 3, 3, 3, 3,
+                    MkWrA(3, 3, 3, 3), (char256) 0);
+                if (b0 + 6 < nb) { const char256 sp = XP_SP(6); XP_STORE(6144, src3, 0,  sp); }
+                if (b0 + 7 < nb) { const char256 sp = XP_SP(7); XP_STORE(7168, src3, 32, sp); }
+#undef XP_STORE
+#undef XP_SP
+            }
+#else
             {
                 // The packed plane: block b's four 256-B vectors are its code
                 // bytes [8j .. 8j+7] replicated 32x. An i8 shuffle only reads
@@ -268,7 +366,8 @@ void main(tensor x, tensor x_q, tensor x_d, tensor x_pack, tensor mailbox, tenso
                     }
                 }
             }
-#endif
+#endif  // XD_IN_PLANE
+#endif  // PACK
             const int5    pq   = {k0, c, 0, 0, 0};
             const int     want = blocks * 32;
             if (want == 256 && k0 + 256 <= kdim)

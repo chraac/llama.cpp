@@ -134,6 +134,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_q4_0_lanes_tok4_gaudi2_o_start, _binary___gemv_q4_0_lanes_tok4_gaudi2_o_end},
     {_binary___gemv_q4_0_lanes_tok_zw4_gaudi2_o_start, _binary___gemv_q4_0_lanes_tok_zw4_gaudi2_o_end},
     {_binary___gemv_q8_0_lanes_gu_gaudi2_o_start, _binary___gemv_q8_0_lanes_gu_gaudi2_o_end},
+    // h1234: the blk128 decode body with the scale read from the plane
+    {_binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_start, _binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -228,6 +230,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q4_0_lanes_tok4",
     "ggml_gemv_q4_0_lanes_tok_zw4",
     "ggml_gemv_q8_0_lanes_gu",
+    // h1234: the blk128 decode body with the scale read from the plane
+    "ggml_gemv_q4_0_blk128shuf_xp_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1322,9 +1326,9 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128bias(
 //       w_d  {w_pad, nb} f16
 //   out out {N, n} f32
 // One work point per (512-row block, column).
-tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128shuf_rot(
+tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128shuf_impl(
     const tpc_lib_api::HabanaKernelParams *  in_defs,
-    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    tpc_lib_api::HabanaKernelInstantiation * out_defs, uint32_t blob_id) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 4 || in_defs->outputTensorNr != 1) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -1395,7 +1399,28 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128shuf_rot(
     out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_ROT], out_defs);
+    return copy_elf(blobs[blob_id], out_defs);
+}
+
+// h1013: the shipped blk128 decode body with its four 2 KiB weight loads in
+// the per-partition rotated order. Same operand geometry as the shipped body.
+tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128shuf_rot(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_gemv_q4_0_blk128shuf_impl(
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_ROT);
+}
+
+// h1234: the same blk128 body with the per-block scale read from the plane's
+// dead bytes instead of x_d. Operand order, dtypes, geometry and the index
+// space are the shipped body's exactly (x_d stays a descriptor operand, unused
+// by this body), so this is instantiate_gemv_q4_0_blk128shuf_rot minus the
+// blob id. Own blob so the shipped and rot bodies stay the A/B controls.
+tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128shuf_xp(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_gemv_q4_0_blk128shuf_impl(
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XP);
 }
 
 // h155/W-B: the Q8_0 decode GEMV with the packed activation broadcast.
@@ -3165,6 +3190,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // geometry as the shipped body, so its own instantiate and
                     // its own blob.
                     return ggml::gaudi::glue::instantiate_gemv_q4_0_blk128shuf_rot(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XP:
+                    // h1234: the same body with x_d read from the plane; same
+                    // four-operand geometry, own instantiate and own blob.
+                    return ggml::gaudi::glue::instantiate_gemv_q4_0_blk128shuf_xp(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_F16:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F16_TO_F32:

@@ -772,6 +772,30 @@ bool q4_rot_on() {
     }();
     return on;
 }
+
+// h1234: the x_d-in-plane ship rung. STRICT opt-in: ON only on the literal
+// "1", OFF when unset or empty (compose forwards unset as EMPTY, so the L8
+// presence form would turn it on in every existing run). When ON, the decode
+// blk128 GEMV (n_tok == 1 only -- q4_blk128 is set only there) launches
+// ggml_gemv_q4_0_blk128shuf_xp and its producer launches
+// ggml_quantize_q8_1_pack_xp, whose plane carries the block scale in the dead
+// bytes. Every n_tok > 1 / prefill launch never reaches either name: the
+// producer is inside `quant_pack = q4_blk128 && ...` and q4_blk128 comes from
+// q4_blk128_selected(), whose first term is n_tok == 1 (gaudi-ops.cpp:1419).
+// The env is read once (magic static) and the state is logged once per
+// process.
+bool q4_xd_in_plane_on() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_GAUDI_Q4_XD_IN_PLANE");
+        const bool   on = v != nullptr && v[0] == '1' && v[1] == '\0';
+        GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane %s (GGML_GAUDI_Q4_XD_IN_PLANE)\n",
+                      on ? "ON: reader ggml_gemv_q4_0_blk128shuf_xp + producer "
+                           "ggml_quantize_q8_1_pack_xp"
+                         : "OFF (shipped blk128 body and plane)");
+        return on;
+    }();
+    return on;
+}
 //
 // llama.cpp builds `alpha = reshape(MUL_MAT(ssm_alpha, x), 48, 1, 1)` and then
 // `ADD(alpha, ssm_dt.bias)`, so the ADD's src0 is a RESHAPE of the held GEMV's
@@ -4243,7 +4267,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     if (!d6_hit) {
                     ggml::gaudi::gaudi_launch_desc q = {};
                     const bool quant_pack = q4_blk128 && x_q_blk != 0;
-                    q.kernel_name    = quant_pack ? "ggml_quantize_q8_1_pack"
+                    q.kernel_name    = quant_pack ? (q4_xd_in_plane_on()
+                                                         ? "ggml_quantize_q8_1_pack_xp"
+                                                         : "ggml_quantize_q8_1_pack")
                                        : affine    ? "ggml_quantize_q8_1s"
                                                    : "ggml_quantize_q8_1";
                     // K35: both vector quantizers own 8 blocks (256 elements)
@@ -4421,7 +4447,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                       // row 7). Refused: the name falls back
                                       // to the natural q4_0_zp body below.
                                       strcmp(q4kern, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0 ||
-                                      strcmp(q4kern, "gemv_q4_0_lanes_tok_blk128probe") == 0);
+                                      strcmp(q4kern, "gemv_q4_0_lanes_tok_blk128probe") == 0 ||
+                                      // h1234: the xp body is a blk128-plane
+                                      // body too; a seam naming it is a gate
+                                      // selector, not a force (the knob is the
+                                      // switch, so this name alone stays on the
+                                      // natural q4_0_zp body).
+                                      strcmp(q4kern, "ggml_gemv_q4_0_blk128shuf_xp") == 0);
                     const bool q4kern_force = q4kern_on && !q4kern_blk;
                     // Prefill (>= 4 columns) uses the token-tiled Q4_0 kernel:
                     // one weight load/unpack feeds 4 columns, worth 1.30x at n=8
@@ -4541,6 +4573,17 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // n=512 37.78 -> 35.53 ms (-6.0 %), 296/296, arithmetic exact.
                     // The pre-diet kernels stay loadable by name for A/B:
                     // Q4_KERNEL=ggml_gemv_q4_0_lanes, Q4_TOK_KERNEL=ggml_gemv_q4_0_lanes_tok4.
+                    // h1234: decode-only engagement proof, once per process.
+                    // q4_blk128 is true only for n_tok == 1, so this (and the
+                    // xp name below) cannot fire on any prefill/batched launch.
+                    if (q4_blk128 && q4_xd_in_plane_on()) {
+                        static std::atomic<bool> xd_logged{false};
+                        if (!xd_logged.exchange(true)) {
+                            GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ENGAGED (decode: reader "
+                                          "ggml_gemv_q4_0_blk128shuf_xp, producer "
+                                          "ggml_quantize_q8_1_pack_xp)\n");
+                        }
+                    }
                     d.kernel_name    = q5k ? (q5kk_on ? q5kk
                                                    : (q5k_tok ? "ggml_gemv_q5_k_lanes_tok4"
                                                               : "ggml_gemv_q5_k_lanes"))
@@ -4558,8 +4601,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
                                                              : "ggml_gemv_mxfp4_lanes"))
                                          : (q4 ? (q4_blk128
-                                                          ? (q4_rot_on() ? "ggml_gemv_q4_0_blk128shuf_rot"
-                                                                         : "ggml_gemv_q4_0_blk128shuf")
+                                                          ? (q4_xd_in_plane_on()
+                                                                 ? "ggml_gemv_q4_0_blk128shuf_xp"
+                                                                 : (q4_rot_on()
+                                                                        ? "ggml_gemv_q4_0_blk128shuf_rot"
+                                                                        : "ggml_gemv_q4_0_blk128shuf"))
                                                           : (q4kern_force
                                                                  ? q4kern
                                                                  : (q4t_blk128probe

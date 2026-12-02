@@ -248,7 +248,12 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_TOK4      = 80,
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_TOK_ZW4   = 81,
     GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU        = 82,
-    GGML_GAUDI2_KERNEL_COUNT    = 83,
+    // h1234: the shipped blk128 decode body with its per-block x_d scalar load
+    // replaced by one f32 shuffle from the packed plane's dead bytes (the
+    // producer is quantize_q8_1_pack with XD_IN_PLANE=1). Own ELF, opt-in by
+    // GGML_GAUDI_Q4_XD_IN_PLANE=1.
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XP = 83,
+    GGML_GAUDI2_KERNEL_COUNT    = 84,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

@@ -35,6 +35,11 @@ set(WORD_BUDGETS
     # but measures 51 cw again, so 51 is derived here, not carried.
     "gemv_q4_0_blk128shuf        51"
 
+    # h1234: the same body with the per-block x_d scalar load replaced by the
+    # one f32 shuffle from the plane's dead bytes (217 words whole; the loop
+    # is unchanged at 51 cw).
+    "gemv_q4_0_blk128shuf_xp     51"
+
     # h307 probe: the same body with wright's addressing form (four
     # persistent row-block cursors). One innermost loop = 46 cw, derived
     # from the build that added it (2026-11-15).
@@ -53,6 +58,11 @@ set(WORD_BUDGETS
     # One innermost loop .LBB0_4 (line 108) = 843 cw; the base control
     # (quantize_q8_1_pack_base) measured 762 cw in the same h270 round.
     "quantize_q8_1_pack        843"
+
+    # h1234: the same PACK=1 body plus the plane-scale splice (one f32 shuffle
+    # per block, one i8 and/or per vector, 8 sel per quarter into the scale
+    # table). 989 cw / 40 printed VRF / 0 VLM, derived from the h1234 census.
+    "quantize_q8_1_pack_xp     989"
 
     # GDN row body (the shipped gated-delta-net kernel). One innermost loop
     # .LBB0_4 (line 262) = 136 cw (`row loop`, h199 measured 136 cw).

@@ -510,7 +510,7 @@ class mock_launcher : public launcher {
     // h270/h354: the PACK=1 quantizer (ggml_quantize_q8_1_pack). Same q/d
     // arithmetic as ggml_quantize_q8_1 plus the blk128 GEMV's activation plane:
     // byte l of vector j = code 8j + (l&7), four 256-B vectors per 32-k block.
-    int compute_quantize_q8_1_pack(const gaudi_launch_desc & d) {
+    int compute_quantize_q8_1_pack(const gaudi_launch_desc & d, bool xd_in_plane = false) {
         if (d.n_inputs != 1 || d.n_outputs != 3) {
             GGML_LOG_ERROR("gaudi-mock: ggml_quantize_q8_1_pack: bad descriptor geometry%c", 10);
             return -1;
@@ -552,6 +552,17 @@ class mock_launcher : public launcher {
                     for (uint32_t l = 0; l < 256; l++) {
                         pp[(size_t) c * nb * 1024 + (size_t) b * 1024 + (size_t) j * 256 + l] =
                             (uint8_t) pq[c * k + k0 + 8 * j + (l & 7)];
+                    }
+                }
+                // h1234: XD_IN_PLANE -- the exact f32 bits stored to x_d at
+                // f32 element 2 of every 64-byte group of all four vectors
+                // (the 16 positions the xp GEMV broadcasts from).
+                if (xd_in_plane) {
+                    for (uint32_t j = 0; j < 4; j++) {
+                        for (uint32_t t = 0; t < 4; t++) {
+                            memcpy(&pp[(size_t) c * nb * 1024 + (size_t) b * 1024 +
+                                       (size_t) j * 256 + 8 + 64 * t], &scale, 4);
+                        }
                     }
                 }
             }
@@ -958,9 +969,11 @@ class mock_launcher : public launcher {
     // (ggml_gemv_q4_0_lanes_tok_blk128probe). Its weight plane, MAC, fold and
     // scale are this body's; only the activation fetch differs (a flat k-major
     // int8 view instead of the packed 4 x 256-B plane).
-    int compute_gemv_q4_0_blk128(const gaudi_launch_desc & d, bool probe = false) {
+    int compute_gemv_q4_0_blk128(const gaudi_launch_desc & d, bool probe = false,
+                                 bool xd_in_plane = false) {
         const char * const name =
-            probe ? "ggml_gemv_q4_0_lanes_tok_blk128probe" : "ggml_gemv_q4_0_blk128shuf";
+            probe ? "ggml_gemv_q4_0_lanes_tok_blk128probe"
+                  : (xd_in_plane ? "ggml_gemv_q4_0_blk128shuf_xp" : "ggml_gemv_q4_0_blk128shuf");
         if (d.n_inputs != 4 || d.n_outputs != 1) {
             GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c", name, 10);
             return -1;
@@ -1032,7 +1045,14 @@ class mock_launcher : public launcher {
                         }
                         isum += c0 * x0 + c1 * x1 + c2 * x2 + c3 * x3;
                     }
-                    acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * dx[c * nb + b];
+                    // h1234: the xp body reads the block scale from the plane's
+                    // dead bytes (f32 element 2 of the block's first vector);
+                    // the shipped body reads x_d.
+                    float scale = dx[c * nb + b];
+                    if (xd_in_plane) {
+                        memcpy(&scale, &pl[(size_t) c * nb * 1024 + (size_t) b * 1024 + 8], 4);
+                    }
+                    acc += (float) isum * GGML_FP16_TO_FP32(dw[(size_t) b * n_pad + row]) * scale;
                 }
                 po[c * n + row] = acc;
             }
@@ -1993,6 +2013,11 @@ class mock_launcher : public launcher {
             return compute_quantize_q8_1_pack(d);
         }
 
+        // h1234: the PACK=1 quantizer with x_d's bits in the plane's dead bytes
+        if (strcmp(d.kernel_name, "ggml_quantize_q8_1_pack_xp") == 0) {
+            return compute_quantize_q8_1_pack(d, /*xd_in_plane=*/true);
+        }
+
         if (strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes") == 0 ||
             strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_tok4") == 0 ||
             // h354: the `_bc` seam reads x_q through a 4-byte i32 view; the
@@ -2046,6 +2071,11 @@ class mock_launcher : public launcher {
             strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0) {
             return compute_gemv_q4_0_blk128(
                 d, strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0);
+        }
+
+        // h1234: the same body with the per-block scale read from the plane
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf_xp") == 0) {
+            return compute_gemv_q4_0_blk128(d, /*probe=*/false, /*xd_in_plane=*/true);
         }
 
         // h1005: the bias-only epilogue on the same blk128 body.

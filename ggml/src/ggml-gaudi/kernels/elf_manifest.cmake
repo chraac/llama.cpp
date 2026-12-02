@@ -185,6 +185,12 @@ set(ELF_MANIFEST_ROWS
     # GGML_GAUDI_Q4_ROT). Glue-registered so the sim can instantiate it; no sim
     # test yet (it is a card-gated load-order body, exact by construction).
     "gemv_q4_0_blk128shuf_rot|1|1|generic||72|ggml_gemv_q4_0_blk128shuf_rot_gaudi2|instantiate_gemv_q4_0_blk128shuf_rot||1"
+    # h1234: the same body with the per-block x_d scalar load replaced by one
+    # f32 shuffle from the plane (x_d-in-plane). Own ELF, opt-in by
+    # GGML_GAUDI_Q4_XD_IN_PLANE=1; the producer is quantize_q8_1_pack_xp.
+    # Glue-registered so the sim can instantiate both this and the shipped
+    # arithmetic body on the same plane.
+    "gemv_q4_0_blk128shuf_xp|1|1|generic|gemv_q4_0_blk128shuf_xp|83|ggml_gemv_q4_0_blk128shuf_xp_gaudi2|instantiate_gemv_q4_0_blk128shuf_xp||1"
     "gemv_q4_0_blk128c4|0|0|-||-1||||1"
     # h1064: the 256-row HALF-item body on the unchanged blk128 plane -- a copy
     # of gemv_q4_0_blk128shuf with a half-block weight base, two of the four
@@ -293,6 +299,9 @@ set(ELF_MANIFEST_ROWS
     "pad_probe|1|0|-||-1||||1"
     "quantize_q8_1|1|1|generic|quantize_q8_1|7|ggml_quantize_q8_1_gaudi2|instantiate_quantize_q8_1||1"
     "quantize_q8_1_pack|0|0|-||-1||||1"
+    # h1234: the PACK=1 producer with x_d's exact f32 bits spliced into the
+    # plane's dead bytes 8..11 of every 64-byte group (decode n_tok == 1 only).
+    "quantize_q8_1_pack_xp|0|0|-||-1||||1"
     "quantize_q8_1_pack_base|0|0|-||-1||||1"
     "quantize_q8_1s|1|1|generic|quantize_q8_1s|36|ggml_quantize_q8_1s|instantiate_quantize_q8_1s||1"
     "reduce_splitk|1|1|generic|gemv_q8_splitk|21|ggml_reduce_splitk|instantiate_reduce_splitk||0"

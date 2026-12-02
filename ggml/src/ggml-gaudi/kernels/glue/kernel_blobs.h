@@ -229,6 +229,10 @@ extern unsigned char _binary___gemv_q4_0_blk128bias_gaudi2_o_end[];
 // body stays the default and the A/B control by name).
 extern unsigned char _binary___gemv_q4_0_blk128shuf_rot_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q4_0_blk128shuf_rot_gaudi2_o_end[];
+// h1234: the same body with the per-block scale read from the plane's dead
+// bytes (own ELF so the shipped and rot bodies stay the A/B controls).
+extern unsigned char _binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_end[];
 // h889/L8: rms_norm with the per-channel scale fused into its epilogue. Own ELF
 // so the shipped rms_norm_f32 + mul_f32 two-launch chain stays the A/B control.
 extern unsigned char _binary___rms_norm_scale_f32_gaudi2_o_start[];
