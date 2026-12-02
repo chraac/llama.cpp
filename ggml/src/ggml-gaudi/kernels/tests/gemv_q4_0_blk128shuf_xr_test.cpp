@@ -232,21 +232,29 @@ void check_against_reference(Fixture & f, const std::vector<float> & got) {
 
 // h100 (h79 rule): the blob a glue id actually carries. instantiate() runs the
 // glue's own copy_elf(), so the returned bytes are exactly what RunSimulation
-// would execute for that id.
-std::vector<unsigned char> glue_blob(uint32_t kernel, uint64_t nb, uint64_t n) {
+// would execute for that id. `with_bias` binds the FIFTH input the
+// shipped-arithmetic body (instantiate_gemv_q4_0_blk128bias: inputTensorNr == 5)
+// demands; the xr and xp bodies take four. (The first build of this test,
+// dev 1c101fc461, passed a 4-input geometry to the bias id and its instantiate
+// refused with GLUE_INCOMPATIBLE_INPUT_SIZE -- a helper bug, not a body one.)
+std::vector<unsigned char> glue_blob(uint32_t kernel, uint64_t nb, uint64_t n, bool with_bias = false) {
     const uint64_t     n_pad = (n + 511) / 512 * 512;
     SimTensor xq_t({nb * 1024, 1}, tpc_lib_api::DATA_I8, sim_act_slack_bytes());
     SimTensor xd_t({nb, 1}, tpc_lib_api::DATA_F32);
     SimTensor wq_t({(nb * 32 / 2) * n_pad}, tpc_lib_api::DATA_I8);
     SimTensor wd_t({n_pad, nb}, tpc_lib_api::DATA_F16);
+    SimTensor b_t({n}, tpc_lib_api::DATA_F32);  // the bias body's fifth input {n}
     SimTensor o_t({n, 1}, tpc_lib_api::DATA_F32);
 
     SimHarness h;
-    h.in_defs.inputTensorNr = 4;
+    h.in_defs.inputTensorNr = with_bias ? 5u : 4u;
     h.load_tensor(&h.in_defs.inputTensors[0], xq_t);
     h.load_tensor(&h.in_defs.inputTensors[1], xd_t);
     h.load_tensor(&h.in_defs.inputTensors[2], wq_t);
     h.load_tensor(&h.in_defs.inputTensors[3], wd_t);
+    if (with_bias) {
+        h.load_tensor(&h.in_defs.inputTensors[4], b_t);
+    }
     h.in_defs.outputTensorNr = 1;
     h.load_tensor(&h.in_defs.outputTensors[0], o_t);
 
@@ -287,7 +295,13 @@ void check_plain_case(uint64_t k, uint64_t n) {
 TEST(GemvQ4_0Blk128ShufXrGaudi2, BlobIdentity) {
     const std::vector<unsigned char> xr      = glue_blob(GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XR, 2, 512);
     const std::vector<unsigned char> xp      = glue_blob(GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XP, 2, 512);
-    const std::vector<unsigned char> shipped = glue_blob(GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS, 2, 512);
+    const std::vector<unsigned char> shipped = glue_blob(GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS, 2, 512,
+                                                         /*with_bias=*/true);
+    // a refused instantiate leaves elfSize 0: an empty blob would make every
+    // "differs from" below vacuous
+    ASSERT_FALSE(xr.empty());
+    ASSERT_FALSE(xp.empty());
+    ASSERT_FALSE(shipped.empty()) << "a blob came back empty (instantiate refused)";
 
     auto sym = [](const char * n) { return (const unsigned char *) dlsym(RTLD_DEFAULT, n); };
 
