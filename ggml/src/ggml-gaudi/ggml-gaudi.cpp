@@ -79,6 +79,54 @@ static bool env_off(const char * name) {
 // h1187 bypass (a fill-bearing graph is not cached at all). Inert when unset.
 static bool pass_cache_fill_on() { return !env_off("GGML_GAUDI_PASS_CACHE_FILL"); }
 
+// h1240: can the softplus x scale fusion take THIS softplus node? The fusion
+// (gaudi-ops.cpp: bias_sp_pairs / bias_mul_pairs, armed by gemv_sp_on() and
+// gated by gemv_bias_shape) exists for exactly one chain in a single-column
+// (decode) graph:
+//
+//     MUL_MAT(W q4_0 {k = 5120, n = 48}, x {5120, 1}) -> ADD(bias {48}) -> SOFTPLUS -> MUL(scale)
+//
+// The pairing is decided at LAUNCH time, and a claimed node that does not pair
+// there runs as the STANDALONE ggml_unary_softplus body, which is inexact for
+// this model's gate values. The first attempt at this default (dev 739169707)
+// claimed every graph, so every n_tok > 1 graph ran that standalone body and
+// the 27B's greedy text changed from the first generated token. So the claim
+// is restricted to the producer side of the chain the fusion is gated for;
+// anything else stays on the CPU exactly as before.
+static bool sp_fusable(const struct ggml_tensor * sp) {
+    if (sp == nullptr || sp->op != GGML_OP_UNARY || sp->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const struct ggml_tensor * add = sp->src[0];
+    if (add == nullptr || add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const struct ggml_tensor * gemv  = nullptr;
+    const struct ggml_tensor * bias  = nullptr;
+    for (int i = 0; i < 2; i++) {
+        const struct ggml_tensor * s = add->src[i];
+        if (s == nullptr) {
+            continue;
+        }
+        if (s->op == GGML_OP_MUL_MAT && s->type == GGML_TYPE_F32) {
+            gemv = s;
+        } else {
+            bias = s;
+        }
+    }
+    if (gemv == nullptr || bias == nullptr || bias->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(bias) || ggml_nelements(bias) != 48) {
+        return false;
+    }
+    const struct ggml_tensor * w = gemv->src[0];
+    const struct ggml_tensor * x = gemv->src[1];
+    if (w == nullptr || x == nullptr) {
+        return false;
+    }
+    // gemv_bias_shape's natural-plane arm: q4, n == 48, k == 5120, n_tok == 1
+    return w->type == GGML_TYPE_Q4_0 && gemv->ne[0] == 48 && w->ne[0] == 5120 && x->ne[1] == 1;
+}
+
 // h192: STRICT opt-in knob for the strided RMS_NORM claim. Unlike env_on(),
 // the literal "0" is the OFF arm: compose always sets a listed knob, and the
 // pre-card A/B needs a host-set value that rejects the claim (h194 reads it).
@@ -2038,9 +2086,16 @@ struct ggml_backend_gaudi_device_impl {
             // SIGMOID stay on the CPU -- their own claim is the h19
             // measured-negative set, and neither sits between two device
             // segments the way this one does.
+            // h1240: DEFAULT ON, parsed exactly like the fusion's arming half
+            // (gemv_sp_on() in gaudi-ops.cpp): unset / empty (what compose
+            // forwards for an unset knob) and any value but the literal "0"
+            // keep it ON. h1216 flipped that half and left this one in the
+            // opt-in form, so on the flagless default SOFTPLUS was never
+            // claimed and the measured fusion only ran with the knob set by
+            // hand. The claim is scoped by sp_fusable() below.
             static const bool sp_fuse = [] {
                 const char * v = getenv("GGML_GAUDI_GEMV_SP");
-                return v != nullptr && v[0] != '\0' && v[0] != '0';
+                return !(v != nullptr && v[0] == '0' && v[1] == '\0');
             }();
             const bool claim_all = env_on("GGML_GAUDI_CLAIM_EXTRA") || gaudi_gdn_block_enabled();
             if (!claim_all && !sp_fuse) {
@@ -2056,6 +2111,12 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             if (!claim_all && uop != GGML_UNARY_OP_SOFTPLUS) {
+                return false;
+            }
+            // h1240: claim SOFTPLUS by default ONLY where the fusion can take it
+            // (one chain, one column). Everywhere else the node stays a host
+            // island, as it was before this default existed.
+            if (!claim_all && !sp_fusable(op)) {
                 return false;
             }
             // h1190 bisect: per-op OFF knobs (default ON; unset leaves the cell
