@@ -27,8 +27,8 @@
 #   SIM_GLUE      1 = wrapped into the sim glue .so (places 2, 3-7)
 #   GLUE_LOOP     generic (list B) | unary | block_r | - (not glue)
 #   SIM_TEST      the kernels/tests/<t>_test.cpp that instantiates it, or
-#                 empty (h1130: gemv_q4_0_blk128shuf_rot and rms_norm_scale_f32
-#                 are the glue ELFs with no named sim test)
+#                 empty (h1130: gemv_q4_0_blk128shuf_rot is the glue ELF with
+#                 no named sim test; rms_norm_scale_f32 gained one at h1245)
 #   ENUM_ID       the glue enum id, or -1
 #   GLUE_NAME     the kernel_names[] string, or empty. STORED EXPLICITLY:
 #                 it is NOT templated. 30 strings omit the _gaudi2 suffix, and
@@ -68,7 +68,7 @@ set(ELF_MANIFEST_ROWS
     # h325: the same body with an initialised squeeze counter (reset_sqz_cntr
     # (0,0) + counter 0). Card-only probe, loaded by name
     # (GGML_GAUDI_CPY_PACKED_KERNEL=ggml_copy_packed_f32_sqz0probe).
-    "copy_packed_f32_sqz0probe|0|1|generic|h1213_glue_registration|77|ggml_copy_packed_f32_sqz0probe|instantiate_copy_packed_f32|i|1"
+    "copy_packed_f32_sqz0probe|0|1|generic|copy_packed_f32_sqz0probe|77|ggml_copy_packed_f32_sqz0probe|instantiate_copy_packed_f32|i|1"
     # h570: the q4_K / Q8_0 -> f16 dequant pass probes (bodies live under
     # kernels/tests/). Card-only, loaded by name from the dequant_perf rung
     # (h570/h571 probes `ls kernels/dequant_pass{,_q8}_gaudi2.o`); no glue
@@ -228,7 +228,7 @@ set(ELF_MANIFEST_ROWS
     "gemv_q4_0_u4cvt|0|0|-||-1||||1"
     "gemv_q4_0_u4cvt_base|0|0|-||-1||||1"
     "gemv_q4_0_xhoist|0|0|-||-1||||1"
-    "gemv_q4_0_zp|0|0|-||-1||||1"
+    "gemv_q4_0_zp|0|1|generic|gemv_q4_0_zp|87|ggml_gemv_q4_0_zp_gaudi2|instantiate_gemv_quant|i,true|1"
     "gemv_q4_k_epix2|0|0|-||-1||||1"
     "gemv_q4_k_lanes|1|1|generic|gemv_q4_k|35|ggml_gemv_q4_k_lanes|instantiate_gemv_q4_k||1"
     "gemv_q4_k_lanes_gu|1|1|generic|gemv_q4_k|56|ggml_gemv_q4_k_lanes_gu|instantiate_gemv_q4_k_gu||1"
@@ -304,16 +304,20 @@ set(ELF_MANIFEST_ROWS
     "mul_f32|1|1|generic|mul_f32|11|ggml_mul_f32_gaudi2|instantiate_mul_f32||1"
     "pad_probe|1|0|-||-1||||1"
     "quantize_q8_1|1|1|generic|quantize_q8_1|7|ggml_quantize_q8_1_gaudi2|instantiate_quantize_q8_1||1"
-    "quantize_q8_1_pack|0|0|-||-1||||1"
+    # h1245: glued so the sim runs it as the chain test's control arm (the
+    # unstuffed plane the xp reader must reject) -- the xr state's producer.
+    "quantize_q8_1_pack|0|1|generic|quantize_q8_1_pack_xp|86|ggml_quantize_q8_1_pack_gaudi2|instantiate_quantize_q8_1_pack|i|1"
     # h1234: the PACK=1 producer with x_d's exact f32 bits spliced into the
     # plane's dead bytes 8..11 of every 64-byte group (decode n_tok == 1 only).
-    "quantize_q8_1_pack_xp|0|0|-||-1||||1"
+    # h1245: glued so the sim runs the producer -> reader chain (the xp reader
+    # test's plane was host-built; the h1234 producer bug passed it).
+    "quantize_q8_1_pack_xp|0|1|generic|quantize_q8_1_pack_xp|85|ggml_quantize_q8_1_pack_xp_gaudi2|instantiate_quantize_q8_1_pack|i|1"
     "quantize_q8_1_pack_base|0|0|-||-1||||1"
     "quantize_q8_1s|1|1|generic|quantize_q8_1s|36|ggml_quantize_q8_1s|instantiate_quantize_q8_1s||1"
     "reduce_splitk|1|1|generic|gemv_q8_splitk|21|ggml_reduce_splitk|instantiate_reduce_splitk||0"
     "rms_norm_f32|1|1|generic|rms_norm_f32|12|ggml_rms_norm_f32_gaudi2|instantiate_rms_norm_f32||1"
     "rms_norm_f32_strided|1|1|generic|rms_norm_f32|67|ggml_rms_norm_f32_strided_gaudi2|instantiate_rms_norm_f32_strided||1"
-    "rms_norm_scale_f32|1|1|generic||70|ggml_rms_norm_scale_f32_gaudi2|instantiate_rms_norm_scale_f32||0"
+    "rms_norm_scale_f32|1|1|generic|rms_norm_scale_f32|70|ggml_rms_norm_scale_f32_gaudi2|instantiate_rms_norm_scale_f32||0"
     "rope_f32|1|1|generic|rope_f32|14|ggml_rope_f32_gaudi2|instantiate_rope_f32||1"
     "s4_probe|1|1|generic|s4_probe|29|ggml_s4_probe|instantiate_s4_probe||1"
     "scale_f32|1|1|generic|scale_f32|24|ggml_scale_f32_gaudi2|instantiate_scale_f32||1"

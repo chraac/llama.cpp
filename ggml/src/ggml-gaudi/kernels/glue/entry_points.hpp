@@ -260,7 +260,21 @@ enum ggml_gaudi2_kernel : uint32_t {
     // shipped and xp bodies stay the A/B controls by name; opt-in by
     // GGML_GAUDI_Q4_XD_IN_PLANE=xr.
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XR = 84,
-    GGML_GAUDI2_KERNEL_COUNT    = 85,
+    // h1245: the xp pair's PRODUCER -- the PACK=1 activation quantizer that
+    // also writes the blk128 packed plane with the block scale spliced into
+    // the dead bytes (tests/quantize_q8_1_packprobe_gaudi2.c, -DPACK=1
+    // -DXD_IN_PLANE=1). The live plane producer since c7fe10a43; glued so the
+    // sim can run the producer -> reader chain instead of a host-built plane.
+    GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1_PACK_XP = 85,
+    // h1245: the SHIPPED PACK=1 packer (-DPACK=1, plain plane: the dead bytes
+    // carry replicated codes, no scale) -- the xr state's producer and the
+    // chain test's control arm. Own blob so the two packers stay distinct.
+    GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1_PACK = 86,
+    // h1245: the shipped Q4_0 lanes GEMV with the zero point moved into the
+    // MAC (v_i8_mac_x2_zp_b, zp = -8). Same 4-operand geometry and index space
+    // as GEMV_Q4_0; own blob so the nibble-unpack body stays the control.
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_ZP = 87,
+    GGML_GAUDI2_KERNEL_COUNT    = 88,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

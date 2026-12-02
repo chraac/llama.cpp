@@ -237,6 +237,16 @@ extern unsigned char _binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_end[];
 // bodies stay the A/B controls by name).
 extern unsigned char _binary___gemv_q4_0_blk128shuf_xr_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q4_0_blk128shuf_xr_gaudi2_o_end[];
+// h1245: the xp pair's producer (PACK=1 + XD_IN_PLANE=1), the shipped PACK=1
+// packer (the xr state's producer, the chain test's control arm) and the
+// zero-point-in-the-MAC Q4_0 lanes body. Own blobs so each is instantiated by
+// its own id (a refused instantiate must never pass vacuously).
+extern unsigned char _binary___quantize_q8_1_pack_xp_gaudi2_o_start[];
+extern unsigned char _binary___quantize_q8_1_pack_xp_gaudi2_o_end[];
+extern unsigned char _binary___quantize_q8_1_pack_gaudi2_o_start[];
+extern unsigned char _binary___quantize_q8_1_pack_gaudi2_o_end[];
+extern unsigned char _binary___gemv_q4_0_zp_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q4_0_zp_gaudi2_o_end[];
 // h889/L8: rms_norm with the per-channel scale fused into its epilogue. Own ELF
 // so the shipped rms_norm_f32 + mul_f32 two-launch chain stays the A/B control.
 extern unsigned char _binary___rms_norm_scale_f32_gaudi2_o_start[];

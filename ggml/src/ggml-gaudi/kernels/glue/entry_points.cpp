@@ -140,6 +140,11 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // blocks + a lane broadcast; the shipped packer's plane). OWN blob: a twin
     // that hard-codes the shipped or xp blob proves nothing.
     {_binary___gemv_q4_0_blk128shuf_xr_gaudi2_o_start, _binary___gemv_q4_0_blk128shuf_xr_gaudi2_o_end},
+    // h1245: the xp pair's producer, the shipped packer (its control arm) and
+    // the zero-point Q4_0 lanes body -- each its OWN blob.
+    {_binary___quantize_q8_1_pack_xp_gaudi2_o_start, _binary___quantize_q8_1_pack_xp_gaudi2_o_end},
+    {_binary___quantize_q8_1_pack_gaudi2_o_start, _binary___quantize_q8_1_pack_gaudi2_o_end},
+    {_binary___gemv_q4_0_zp_gaudi2_o_start, _binary___gemv_q4_0_zp_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -238,6 +243,10 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q4_0_blk128shuf_xp_gaudi2",
     // h1237: the reader-only blk128 decode body (x_d read as a tensor row)
     "ggml_gemv_q4_0_blk128shuf_xr_gaudi2",
+    // h1245: the two PACK=1 packers and the zero-point Q4_0 lanes body
+    "ggml_quantize_q8_1_pack_xp_gaudi2",
+    "ggml_quantize_q8_1_pack_gaudi2",
+    "ggml_gemv_q4_0_zp_gaudi2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1051,6 +1060,94 @@ tpc_lib_api::GlueCodeReturn instantiate_quantize_q8_1(const tpc_lib_api::HabanaK
     out_defs->outputTensorAccessPattern[1].mapping[1].end_b         = 0;
 
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1], out_defs);
+}
+
+// h1245: the PACK=1 quantizers -- ggml_quantize_q8_1_pack_xp (XD_IN_PLANE=1,
+// the live blk128 plane producer) and ggml_quantize_q8_1_pack (the shipped
+// plain plane). instantiate_quantize_q8_1's arity check widened to ONE input /
+// THREE outputs: the extra output is the blk128 packed activation plane.
+//   in  x      {K, nc}        f32
+//   out x_q    {K, nc}        i8   (32 elements per work point x 8 blocks)
+//       x_d    {K/32, nc}     f32  (one scale per block)
+//       x_pack {nb*1024, nc}  i8   (4 x 256 B per 32-k block; byte l of vector
+//                                 j = x_q[8j + (l & 7)], and for the xp body
+//                                 the block's f32 scale at bytes 8..11, 72..75,
+//                                 136..139, 200..203 of every vector)
+// Index space, x / x_q / x_d maps: the shipped quantizer's exactly.
+tpc_lib_api::GlueCodeReturn instantiate_quantize_q8_1_pack(
+    const tpc_lib_api::HabanaKernelParams * in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs, uint32_t blob_idx) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 1 || in_defs->outputTensorNr != 3) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_I8 ||
+        in_defs->outputTensors[1].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[2].geometry.dataType != DATA_I8) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t k  = in_defs->inputTensors[0].geometry.maxSizes[0];
+    const uint64_t nb = k / 32;
+    const uint64_t nc = in_defs->inputTensors[0].geometry.maxSizes[1];  // columns (K16)
+    if (nb == 0 || in_defs->outputTensors[0].geometry.maxSizes[0] != k ||
+        in_defs->outputTensors[1].geometry.maxSizes[0] != nb ||
+        in_defs->outputTensors[2].geometry.maxSizes[0] != nb * 1024 ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != nc ||
+        in_defs->outputTensors[1].geometry.maxSizes[1] != nc ||
+        in_defs->outputTensors[2].geometry.maxSizes[1] != nc) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank      = 5;
+    // K35: one work point per 256 elements (8 blocks) of a column
+    out_defs->indexSpaceGeometry[0] = (nb + 7) / 8;
+    out_defs->indexSpaceGeometry[1] = nc;  // one work point per column
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // x and x_q: 256 consecutive elements per work point, column by dim1
+    out_defs->inputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[0].a             = 256;
+    out_defs->inputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[0].end_b         = 255;
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
+
+    out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 256;
+    out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 255;
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
+
+    // x_d: 8 elements (one per block of the work point)
+    out_defs->outputTensorAccessPattern[1].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[1].mapping[0].a             = 8;
+    out_defs->outputTensorAccessPattern[1].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[1].mapping[0].end_b         = 7;
+    out_defs->outputTensorAccessPattern[1].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[1].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[1].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[1].mapping[1].end_b         = 0;
+
+    // x_pack: the work point's 8 blocks x 1024 B of the column's plane
+    out_defs->outputTensorAccessPattern[2].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[2].mapping[0].a             = 8192;
+    out_defs->outputTensorAccessPattern[2].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[2].mapping[0].end_b         = 8191;
+    out_defs->outputTensorAccessPattern[2].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[2].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[2].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[2].mapping[1].end_b         = 0;
+
+    return copy_elf(blobs[blob_idx], out_defs);
 }
 
 // N2 / K8a: Q4_0 and Q8_0 GEMV over the repacked planes.
@@ -3219,6 +3316,16 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // h1237: the reader-only body (x_d read as a tensor row);
                     // same four-operand geometry, own instantiate and own blob.
                     return ggml::gaudi::glue::instantiate_gemv_q4_0_blk128shuf_xr(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1_PACK_XP:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1_PACK:
+                    // h1245: the PACK=1 quantizers (1 in / 3 out: the blk128
+                    // plane); pass its OWN blob id so the xp and shipped
+                    // packers never share an ELF (h83 lesson).
+                    return ggml::gaudi::glue::instantiate_quantize_q8_1_pack(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_ZP:
+                    // h1245: the zero-point Q4_0 lanes body; the shipped
+                    // body's 4-operand geometry and index space, own blob.
+                    return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ true);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_F16:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F16_TO_F32:
