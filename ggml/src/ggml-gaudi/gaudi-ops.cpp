@@ -773,23 +773,28 @@ bool q4_rot_on() {
     return on;
 }
 
-// h1234: the x_d-in-plane ship rung. STRICT opt-in: ON only on the literal
-// "1", OFF when unset or empty (compose forwards unset as EMPTY, so the L8
-// presence form would turn it on in every existing run). When ON, the decode
-// blk128 GEMV (n_tok == 1 only -- q4_blk128 is set only there) launches
-// ggml_gemv_q4_0_blk128shuf_xp and its producer launches
+// h1234: the x_d-in-plane decode body. DEFAULT ON (flipped after the gate:
+// card, clean build of 102644a76b -- 27B tg64 14.79 -> 16.36 / 16.30 reversed
+// = +10.62 / +10.21 %, pp512 neutral, greedy text identical, full battery
+// 1237/1237 on both arms). The literal "0" is the only off arm: unset, empty
+// and any other value select the xp pair (compose forwards unset as EMPTY).
+// When ON, the decode blk128 GEMV (n_tok == 1 only -- q4_blk128 is set only
+// there) launches ggml_gemv_q4_0_blk128shuf_xp and its producer launches
 // ggml_quantize_q8_1_pack_xp, whose plane carries the block scale in the dead
 // bytes. Every n_tok > 1 / prefill launch never reaches either name: the
 // producer is inside `quant_pack = q4_blk128 && ...` and q4_blk128 comes from
-// q4_blk128_selected(), whose first term is n_tok == 1 (gaudi-ops.cpp:1419).
+// q4_blk128_selected(), whose first term is n_tok == 1. With the knob at "0"
+// the shipped blk128 body and plane are byte-identical to the pre-h1234 tree,
+// so the old body stays loadable as the A/B control.
 // The env is read once (magic static) and the state is logged once per
 // process.
 bool q4_xd_in_plane_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_Q4_XD_IN_PLANE");
-        const bool   on = v != nullptr && v[0] == '1' && v[1] == '\0';
-        GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane %s (GGML_GAUDI_Q4_XD_IN_PLANE)\n",
-                      on ? "ON: reader ggml_gemv_q4_0_blk128shuf_xp + producer "
+        const char * v   = getenv("GGML_GAUDI_Q4_XD_IN_PLANE");
+        const bool   off = v != nullptr && v[0] == '0' && v[1] == '\0';
+        const bool   on  = !off;
+        GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane %s (GGML_GAUDI_Q4_XD_IN_PLANE; \"0\" opts out)\n",
+                      on ? "ON (default): reader ggml_gemv_q4_0_blk128shuf_xp + producer "
                            "ggml_quantize_q8_1_pack_xp"
                          : "OFF (shipped blk128 body and plane)");
         return on;

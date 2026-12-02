@@ -187,7 +187,7 @@ set(ELF_MANIFEST_ROWS
     "gemv_q4_0_blk128shuf_rot|1|1|generic||72|ggml_gemv_q4_0_blk128shuf_rot_gaudi2|instantiate_gemv_q4_0_blk128shuf_rot||1"
     # h1234: the same body with the per-block x_d scalar load replaced by one
     # f32 shuffle from the plane (x_d-in-plane). Own ELF, opt-in by
-    # GGML_GAUDI_Q4_XD_IN_PLANE=1; the producer is quantize_q8_1_pack_xp.
+    # GGML_GAUDI_Q4_XD_IN_PLANE (default ON; the literal 0 opts out); the producer is quantize_q8_1_pack_xp.
     # Glue-registered so the sim can instantiate both this and the shipped
     # arithmetic body on the same plane.
     "gemv_q4_0_blk128shuf_xp|1|1|generic|gemv_q4_0_blk128shuf_xp|83|ggml_gemv_q4_0_blk128shuf_xp_gaudi2|instantiate_gemv_q4_0_blk128shuf_xp||1"

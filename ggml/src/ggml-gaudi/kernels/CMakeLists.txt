@@ -2819,7 +2819,8 @@ endforeach()
 # h1234: the XD_IN_PLANE producer (the PACK=1 plane plus x_d's exact f32 bits
 # in the dead bytes 8..11 of every 64-byte group of every block vector).
 # Card-only, loaded by name as ggml_quantize_q8_1_pack_xp when
-# GGML_GAUDI_Q4_XD_IN_PLANE=1 (decode n_tok == 1 only -- see gaudi-ops.cpp).
+# GGML_GAUDI_Q4_XD_IN_PLANE (default ON; the literal 0 opts out; decode
+# n_tok == 1 only -- see gaudi-ops.cpp).
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/quantize_q8_1_pack_xp_gaudi2.o
     COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
             -DPACK=1 -DXD_IN_PLANE=1

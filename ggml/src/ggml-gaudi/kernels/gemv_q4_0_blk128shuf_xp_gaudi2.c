@@ -69,11 +69,12 @@
 // geometry (h1235: 45.6 us on the gate/up 12x3 class at k=5120, 38.8 on down,
 // 34.7/26.2/21.5/18.9/17.0 on the rest, 0 on the 1-2-TPC tiny classes).
 //
-// DISPATCH: opt-in by GGML_GAUDI_Q4_XD_IN_PLANE=1 (decode n_tok == 1 only, on
+// DISPATCH: default ON; GGML_GAUDI_Q4_XD_IN_PLANE=0 is the off arm (decode
+// n_tok == 1 only, on
 // the same blk128 plane). The knob also switches the producer to
-// quantize_q8_1_pack_xp. With the knob OFF this ELF is never selected and the
-// plane is byte-identical to today's, so the shipped body stays the A/B
-// control by name.
+// quantize_q8_1_pack_xp. With the knob at "0" this ELF is never selected and
+// the plane is byte-identical to the pre-h1234 tree's, so the shipped body
+// stays the A/B control by name.
 
 #include "sync_gaudi2.h"
 
