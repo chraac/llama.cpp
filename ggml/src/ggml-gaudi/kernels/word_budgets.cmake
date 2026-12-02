@@ -61,8 +61,10 @@ set(WORD_BUDGETS
 
     # h1234: the same PACK=1 body plus the plane-scale splice (one f32 shuffle
     # per block, one i8 and/or per vector, 8 sel per quarter into the scale
-    # table). 989 cw / 40 printed VRF / 0 VLM, derived from the h1234 census.
-    "quantize_q8_1_pack_xp     989"
+    # table). 1024 cw / 40 printed VRF / 0 VLM, derived from the h1234 census
+    # (fix: group replication is the card-proven i8 ALL form and the pattern is
+    # zeroed with an explicit dead07 mask, not a shuffle half-bit trick).
+    "quantize_q8_1_pack_xp    1024"
 
     # GDN row body (the shipped gated-delta-net kernel). One innermost loop
     # .LBB0_4 (line 262) = 136 cw (`row loop`, h199 measured 136 cw).

@@ -200,21 +200,25 @@ void main(tensor x, tensor x_q, tensor x_d, tensor x_pack, tensor mailbox, tenso
                 const uchar256 t_nz   = v_u8_or_b(t38, (uchar256) v_u8_sub_b((uchar256) 0, t38));
                 const char256  keep07 = (char256) v_u8_sub_b(
                     v_u8_shr_b(t_nz, 7), (uchar256) 1);
+                const char256  dead07 = v_i8_xor_b(keep07, (char256) -1);
                 // dt holds the eight scales in group 0; the f32 shuffle is
                 // group-relative, so replicate group 0 over the other three.
-                dt = v_f32_mov_dual_group_b(dt, 0xFFFFFFFFu, 0, 1, 0, (float64) 0);
-                dt = v_f32_mov_dual_group_b(dt, 0xFFFFFFFFu, 0, 2, 0, (float64) 0);
-                dt = v_f32_mov_dual_group_b(dt, 0xFFFFFFFFu, 0, 3, 0, (float64) 0);
+                // Use the i8 ALL form (card-verified by the shipped pack h269);
+                // the chained f32 mov_dual_group_b is sim-unmodelled and was
+                // NOT trustworthy on the card (h1234 G1: m=16 q4_0 n=1 read
+                // unstuffed bytes as the scale -> NaN).
+                dt = (float64) v_i8_mov_dual_group_all_b(
+                    (char256) dt, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), (char256) 0);
                 // block k's scale: dt already carries the table in every
-                // 16-lane group. The 0x90 base keeps the enable bit set for
-                // every lane; the keep07&0x20 term flips the half bit only at
-                // f32 lanes 0/1 (bytes 0..7), whose linear index would
-                // otherwise land on another block's scale -- they read the
-                // zero half of dt instead, so the pattern is zero in bytes 0..7.
+                // 16-lane group. The element index must be GROUP-RELATIVE
+                // (l & 15): lane id is the 0..255 byte lane, so the global f32
+                // index would set bit 5 for groups 2/3. The explicit dead07
+                // mask (NOT a shuffle half-bit trick) zeroes whatever the
+                // pattern has in bytes 0..7, so the code bytes are never ORed.
 #define XP_SP(K)                                                                    \
-    (char256) v_f32_shuffle_b(dt,                                                   \
-        v_u8_or_b(v_u8_add_b(v_u8_shr_b(lane8, 2), (uchar256) (0x90 + (K) - 2)),    \
-                  v_u8_and_b((uchar256) keep07, (uchar256) 0x20)), 0, (float64) 0)
+    v_i8_and_b((char256) v_f32_shuffle_b(dt,                                        \
+        v_u8_add_b(v_u8_and_b(v_u8_shr_b(lane8, 2), (uchar256) 0x0f),               \
+                   (uchar256) (0x90 + (K) - 2)), 0, (float64) 0), dead07)
 #define XP_STORE(BASE, SRC, DOFF, SP)                                               \
     {                                                                               \
         const uchar256 d0 = v_u8_add_b(dir0, (DOFF));                               \
