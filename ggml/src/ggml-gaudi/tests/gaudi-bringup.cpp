@@ -9151,14 +9151,20 @@ int rung_stage_probe() {
                 hlthunk_close(fd);
                 return 1;
             }
+            // h1233b: the f32 broadcast shuffle is group-relative in 64-BYTE
+            // units (16 f32 lanes), so EVERY group's element 2 must carry the
+            // scale -- 16 positions per block, all of them dead to the i8
+            // gather (it sources only bytes 0..7 of each 64-byte group).
             for (uint64_t bb = 0; bb < nb; bb++) {
                 for (int j = 0; j < 4; j++) {
-                    std::memcpy(&xq[(size_t) (bb * 1024 + j * 256 + 8)], &xf[bb], 4);
+                    for (int g = 0; g < 4; g++) {
+                        std::memcpy(&xq[(size_t) (bb * 1024 + j * 256 + g * 64 + 8)], &xf[bb], 4);
+                    }
                 }
             }
-            std::memcpy(&xdip_p0, &xq[(size_t) (3 * 256 + 8)], 4);
+            std::memcpy(&xdip_p0, &xq[(size_t) (3 * 256 + 0 * 64 + 8)], 4);
             xdip_x0 = xf[0];
-            std::memcpy(&xdip_pn, &xq[(size_t) ((nb - 1) * 1024 + 3 * 256 + 8)], 4);
+            std::memcpy(&xdip_pn, &xq[(size_t) ((nb - 1) * 1024 + 3 * 256 + 3 * 64 + 8)], 4);
             xdip_xn = xf[nb - 1];
         }
         std::vector<uint8_t> ob((size_t) std::min<uint64_t>(out_bytes, 1u << 20), 0x00);
