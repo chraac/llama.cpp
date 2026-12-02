@@ -2038,16 +2038,9 @@ struct ggml_backend_gaudi_device_impl {
             // SIGMOID stay on the CPU -- their own claim is the h19
             // measured-negative set, and neither sits between two device
             // segments the way this one does.
-            // h1240: DEFAULT ON, parsed exactly like the fusion's arming half
-            // (gemv_sp_on() in gaudi-ops.cpp): unset / empty (what compose
-            // forwards for an unset knob) and any value but the literal "0"
-            // keep it ON. h1216 flipped that half and left this one in the
-            // opt-in form, so on the flagless default SOFTPLUS was never
-            // claimed, stayed a one-op CPU island, and bias_sp_pairs() never
-            // fired -- the measured fusion only ran with the knob set by hand.
             static const bool sp_fuse = [] {
                 const char * v = getenv("GGML_GAUDI_GEMV_SP");
-                return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
             const bool claim_all = env_on("GGML_GAUDI_CLAIM_EXTRA") || gaudi_gdn_block_enabled();
             if (!claim_all && !sp_fuse) {
