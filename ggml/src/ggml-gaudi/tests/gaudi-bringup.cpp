@@ -8972,6 +8972,9 @@ int rung_stream_probe() {
 //   GAUDI_STAGE_XD_PATTERN   0      1 = NON-periodic x_d host pattern (h1237 item 0)
 //   GAUDI_STAGE_XDROW_GROUP  1      the xdrow witness's x_d group G = blocks 64G..64G+63 (h1237 item 1)
 //   GAUDI_STAGE_BODY   xdrow         dispatch the xdrow_blk128 witness instead of a stage ELF
+//                                     bias = the FUSED residual body gemv_q4_0_blk128bias on a 6th
+//                                     buffer (a REAL {w_pad} f32 bias; x_d sized nb*4 exactly, the
+//                                     bias right behind it in one allocation -- h1239 item 1)
 static uint64_t stage_env_u64(const char * name, uint64_t def) {
     if (const char * v = getenv(name); v != nullptr && v[0] != '\0') {
         return strtoull(v, nullptr, 0);
@@ -9021,12 +9024,19 @@ int rung_stage_probe() {
                               || strcmp(body_env, "stage") == 0 || strcmp(body_env, "0") == 0;
     const bool   body_half  = body_env != nullptr && strcmp(body_env, "half") == 0;
     const bool   body_shuf  = body_env != nullptr && strcmp(body_env, "shuf") == 0;
-    const bool   body_real  = body_half || body_shuf;
+    // h1239 item 1: BODY=bias launches the FUSED residual body by name
+    // (gemv_q4_0_blk128bias = the blk128shuf matmul + the bias-only epilogue,
+    // h1005). It is a real body on the stage-4 / production planes PLUS a sixth
+    // buffer: a REAL non-zero f32 bias {w_pad}. The planes, descriptor and
+    // store are the production dispatch's (gaudi-ops.cpp bias_flush):
+    // tensors[4] = bias, tensors[5] = output, n_inputs 5.
+    const bool   body_bias  = body_env != nullptr && strcmp(body_env, "bias") == 0;
+    const bool   body_real  = body_half || body_shuf || body_bias;
     // h1237 item 1: the lane-order witness (xdrow_blk128), loaded by name like
     // the staged probes. It reads only x_d and dumps XDROW_OUT_FLOATS f32.
     const bool   body_xdrow = body_env != nullptr && strcmp(body_env, "xdrow") == 0;
-    if (!body_stage && !body_half && !body_shuf && !body_xdrow) {
-        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be empty|stage|shuf|half|xdrow (got '%s')\n", body_env);
+    if (!body_stage && !body_half && !body_shuf && !body_xdrow && !body_bias) {
+        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be empty|stage|shuf|half|xdrow|bias (got '%s')\n", body_env);
         return 1;
     }
     const uint64_t work_items = body_half ? (uint64_t) items * 2 : (uint64_t) items;
@@ -9046,7 +9056,14 @@ int rung_stage_probe() {
     const uint64_t xq_bytes = nb * 1024;              // packed activation plane
     // x_d is one f32 per 32-k block; stage 4 reads it through a 64-lane
     // v_f32_ld_g at {b,c}, so allocate 64 lanes of slack past the last block.
-    const uint64_t xd_bytes = (nb + 64) * 4;          // activation scales (+slack)
+    // h1239 item 1: the bias arm sizes x_d EXACTLY nb*4 (no slack) and puts
+    // the bias right after it in the SAME allocation (see va[5] below), so the
+    // body's tail read past x_d[nb-1] -- the shipped body's 256-B ld_g at
+    // b = nb-1, the xr body's 64-lane tensor read of the last group -- lands
+    // in the bias's first floats instead of slack: the production over-read
+    // (the real x_d is a page-rounded sub-range) is TESTED, not hidden.
+    const uint64_t xd_bytes   = body_bias ? nb * 4 : (nb + 64) * 4;   // activation scales (+slack)
+    const uint64_t bias_bytes = body_bias ? w_pad * 4 : 0;            // the fused body's ADD bias {w_pad} f32
     // h1237 item 1: the witness reads the 64 f32 at x_d[64*G .. 64*G+63] and the
     // readback expects them from the HOST buffer (the 1 MiB-capped pattern the
     // device plane is tiled from), so the read must end inside
@@ -9103,8 +9120,12 @@ int rung_stage_probe() {
         return 1;
     }
 
-    const uint64_t sizes[5] = { xq_bytes, xd_bytes, wq_bytes, wd_bytes, out_bytes };
-    uint64_t       va[5]    = { 0, 0, 0, 0, 0 };
+    // five allocations; the bias arm's sixth buffer (the bias) shares x_d's
+    // allocation -- every hlthunk alloc is rounded to a 768 MiB page, so two
+    // SEPARATE allocations could never put the next buffer past x_d's end.
+    // Knob off, bias_bytes is 0 and every size is today's.
+    const uint64_t sizes[5] = { xq_bytes, xd_bytes + bias_bytes, wq_bytes, wd_bytes, out_bytes };
+    uint64_t       va[6]    = { 0, 0, 0, 0, 0, 0 };
     for (int i = 0; i < 5; i++) {
         const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
         va[i]            = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
@@ -9113,6 +9134,9 @@ int rung_stage_probe() {
             hlthunk_close(fd);
             return 1;
         }
+    }
+    if (body_bias) {
+        va[5] = va[1] + xd_bytes;   // h1239: the bias begins where x_d (nb*4 B) ends
     }
 
     // deterministic planes: w_q = (i & 0x7F) + 1 (nonzero, so the int8 add
@@ -9151,6 +9175,9 @@ int rung_stage_probe() {
     // h1237 item 1: the witness readback's expected values come from the SAME
     // host bytes that were uploaded (kept past the staging scope below)
     std::vector<float> xd_host;
+    // h1239 item 1: the bias samples the verify line prints (bias[0..3] and
+    // bias[w_pad-1]); all zero unless the bias arm staged the vector
+    float      bias_v[5]   = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     {
         // the packed activation plane, the body's x_q_blk layout: per 32-k
         // block 4 x 256 B, byte l of vector j = x_q[8j + (l & 7)] (each k
@@ -9249,6 +9276,27 @@ int rung_stage_probe() {
             hlthunk_close(fd);
             return 1;
         }
+        // h1239 item 1: a REAL non-zero bias vector {w_pad} f32 -- mixed signs
+        // and non-trivial mantissas, so the fused epilogue's add is
+        // load-bearing (a body that dropped, zeroed or mis-indexed the bias
+        // cannot match the reference dump). It also sits right behind x_d
+        // (ONE allocation), so a tail over-read of x_d reads THESE bytes.
+        if (body_bias) {
+            std::vector<uint8_t> bi((size_t) bias_bytes);
+            float * bf = reinterpret_cast<float *>(bi.data());
+            for (uint64_t i = 0; i < w_pad; i++) {
+                bf[i] = ((i & 1u) ? -0.25f : 0.75f) + 0.001f * (float) (i % 1009u);
+            }
+            for (int i = 0; i < 4; i++) {
+                bias_v[i] = bf[i];
+            }
+            bias_v[4] = bf[w_pad - 1];
+            if (!s.copy_h2d_direct(va[5], bi.data(), bi.size())) {
+                printf("[STAGE FAIL] staging bias\n");
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
     }
 
     launcher * l = create_hlthunk_launcher(fd);
@@ -9261,6 +9309,7 @@ int rung_stage_probe() {
     gaudi_launch_desc d = {};
     d.kernel_name    = body_half ? "gemv_q4_0_blk128half"  // h1064: real 256-row body
                      : body_shuf ? "gemv_q4_0_blk128shuf"  // h1064: the shipped 512-row body
+                     : body_bias ? "gemv_q4_0_blk128bias"  // h1239: the fused GEMV+ADD body (ggml_gemv_q4_0_blk128bias)
                      : stage == 0 ? "stage0_blk128"
                      : stage == 1 ? "stage1_blk128"
                      : stage == 2 ? "stage2_blk128"
@@ -9303,6 +9352,19 @@ int rung_stage_probe() {
     }
     d.n_inputs       = 4;
     d.n_outputs      = 1;
+    if (body_bias) {
+        // h1239 item 1: the fused body's operand order is the production
+        // dispatch's (gaudi-ops.cpp bias_flush / the ADD case: tensors[4] =
+        // the ADD's bias, tensors[5] = the ADD's destination, n_inputs 5):
+        // x_q, x_d, w_q, w_d, bias | out. The bias is 1-D (dim1 = 0 for every
+        // column) and the output keeps the {w_pad, 1} f32 store of the real
+        // bodies -- at descriptor slot 5, the same va[4] buffer every arm
+        // dumps. The mailbox / dep_idx / word tensors the body also takes are
+        // appended by the launcher as for every real body.
+        d.tensors[4] = { va[5], { (uint32_t) w_pad, 1, 0, 0, 0 }, 4, {} };   // bias  (the ADD's src1)
+        d.tensors[5] = { va[4], { (uint32_t) w_pad, 1, 0, 0, 0 }, 4, {} };   // output (the ADD's dst)
+        d.n_inputs   = 5;
+    }
 
     const double traffic = (double) wq_bytes;  // weight-only (the body's 32 loads)
     // stages 3+ also read the packed activation plane: every work item walks the
@@ -9323,7 +9385,7 @@ int rung_stage_probe() {
            " xd-in-plane=%d xd-pattern=%d"
            " | w_q %.2f MB (weights), x_q %.2f MB (+%.1f%%), w_d-read %.2f MB (+%.1f%%),"
            " x_d-read %.3f MB | reads %.2f MB\n",
-           body_xdrow ? "xdrow" : body_half ? "half" : body_shuf ? "shuf" : "stage", d.kernel_name,
+           body_xdrow ? "xdrow" : body_half ? "half" : body_shuf ? "shuf" : body_bias ? "bias" : "stage", d.kernel_name,
            stage, k, items, (unsigned long long) work_items, (unsigned long long) nb,
            parts, mask, runs, warm, (int) xdip, (int) xdpat,
            (double) wq_bytes / 1e6, (double) act_bytes / 1e6,
@@ -9347,6 +9409,18 @@ int rung_stage_probe() {
         // copied from xd, so this proves the substitution is live and exact).
         printf("[STAGE] xd-in-plane verify: b0 plane=%.9g x_d=%.9g | b%llu plane=%.9g x_d=%.9g\n",
                xdip_p0, xdip_x0, (unsigned long long) (nb - 1), xdip_pn, xdip_xn);
+    }
+    if (body_bias) {
+        // h1239 item 1: the fused body's two contracts on one line -- the bias
+        // is REAL (non-zero, mixed signs; bias[w_pad-1] proves the whole {w_pad}
+        // vector went up) and x_d is EXACT with the bias right behind it in one
+        // allocation, so the body's tail read past x_d[nb-1] crosses into the
+        // bias (the production over-read is under test, not hidden by slack).
+        printf("[STAGE] bias verify: bias[0..3]=%.9g %.9g %.9g %.9g | bias[%llu]=%.9g"
+               " | x_d=%llu B exact (nb*4, no slack) bias_at=+%llu B same-allocation=1"
+               " tail-overread-crosses-into-bias=1\n",
+               bias_v[0], bias_v[1], bias_v[2], bias_v[3], (unsigned long long) (w_pad - 1), bias_v[4],
+               (unsigned long long) xd_bytes, (unsigned long long) (va[5] - va[1]));
     }
 
     for (uint32_t i = 0; i < warm; i++) {
