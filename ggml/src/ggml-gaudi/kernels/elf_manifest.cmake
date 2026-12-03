@@ -183,7 +183,7 @@ set(ELF_MANIFEST_ROWS
     # h1239 item 3: the same fused body as the READER-ONLY x_d elimination -- one
     # 64-lane x_d tensor read per 64 blocks + a lane broadcast, bitwise the
     # shipped fused body's (card-proven model-free, 3/3 geometries). Own ELF,
-    # opt-in by GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=1 (DEFAULT OFF); the producer is
+    # default ON (GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=0 keeps the control); the producer is
     # whatever quant_pack chose (it reads the plain x_d; no state term). Glue-
     # registered so the sim instantiates it by its own id (the blob-identity test).
     "gemv_q4_0_blk128bias_xr|1|1|generic|gemv_q4_0_blk128bias_xr|88|ggml_gemv_q4_0_blk128bias_xr_gaudi2|instantiate_gemv_q4_0_blk128bias_xr||1"

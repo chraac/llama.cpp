@@ -67,12 +67,11 @@
 // the hard gate -- a VLM spill is sim-invisible and computes garbage on the
 // card.
 //
-// DISPATCH: GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=1 selects this body for the blk128
-// fused residual family ONLY (n == 5120 && k in {6144, 17408} with n_tok == 1 --
-// bias_state.blk128, chosen by bias_fused_kernel() in gaudi-ops.cpp); unset /
-// empty / anything but the literal "1" keeps ggml_gemv_q4_0_blk128bias. DEFAULT
-// OFF (h1239 item 3 is an enabler; the flip to default ON is its own commit
-// after the item-4 gate). No n_tok != 1 launch ever names it.
+// DISPATCH: DEFAULT ON for the blk128 fused residual family ONLY (n == 5120 &&
+// k in {6144, 17408} with n_tok == 1 -- bias_state.blk128, chosen by
+// bias_fused_kernel() in gaudi-ops.cpp); GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=0
+// (the literal "0" is the only off arm) keeps ggml_gemv_q4_0_blk128bias. No
+// n_tok != 1 launch ever names it.
 //
 // The control kernels/tests/gemv_q4_0_blk128bias_gaudi2.c is never edited: it
 // stays the A/B control by name.

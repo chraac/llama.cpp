@@ -94,8 +94,8 @@ foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strid
        # opt-in by GGML_GAUDI_GEMV_BIAS_BLK128); same tests/ home.
        OR k MATCHES "^gemv_q4_0_blk128bias$"
        # h1239 item 3: the reader-only form of that fused body (own ELF,
-       # opt-in by GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=1, default OFF); same
-       # tests/ home beside its control.
+       # default ON; GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=0 restores the control);
+       # same tests/ home beside its control.
        OR k MATCHES "^gemv_q4_0_blk128bias_xr$"
        # h1013: the shipped blk128 decode body with the four 2 KiB weight
        # loads issued in the per-partition rotated order (own ELF, opt-in by

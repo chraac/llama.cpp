@@ -280,8 +280,8 @@ enum ggml_gaudi2_kernel : uint32_t {
     // blocks plus a lane broadcast (the reader-only form; the producer is
     // unchanged, the plain x_d tensor is read). Bitwise the shipped fused
     // body's (card-proven model-free). Own ELF so the shipped fused body stays
-    // the A/B control by name; opt-in by GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=1
-    // (default OFF). Five operands like the bias body, own blob.
+    // the A/B control by name; default ON, GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=0
+    // restores the control. Five operands like the bias body, own blob.
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS_XR = 88,
     GGML_GAUDI2_KERNEL_COUNT    = 89,
 };

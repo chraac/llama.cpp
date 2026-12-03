@@ -2107,8 +2107,9 @@ class mock_launcher : public launcher {
             return compute_gemv_q4_0_blk128bias(d);
         }
 
-        // h1239 item 3: the reader-only fused body (GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=1,
-        // the blk128 residual family only). It reads the block scale from x_d and
+        // h1239 item 3: the reader-only fused body (default ON; the literal "0"
+        // on GGML_GAUDI_Q4_XD_IN_PLANE_BIAS keeps the shipped body, the blk128
+        // residual family only). It reads the block scale from x_d and
         // ignores the plane's dead bytes, so the arithmetic is the shipped fused
         // body's exactly; only the name differs.
         if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128bias_xr") == 0) {
