@@ -13,6 +13,8 @@
 // (6144: nb = 192 = 3x64, exact groups; 17408: nb = 544 = 8x64 + 32, the last
 // group 32 blocks long), nc == 1 (the family is n_tok == 1 only), a NON-ZERO
 // bias, n == 512 (one 512-row item) and the two-item / row-tail shapes.
+// h1250 adds the 1B's residual shapes (n = 2048 x k = 2048 and x k = 8192,
+// nb = 64 and 256, four 512-row items) for the widened gate.
 //
 // x_d slack: the group read covers 64 f32 at x_d + 64*g, so the last partial
 // group reads up to 63 floats past nb. On the device those lanes are never
@@ -447,3 +449,19 @@ TEST(GemvQ4_0Blk128BiasXrGaudi2, K17408N512StuffedPlaneIgnored) {
     EXPECT_GE(differing, xp.size() - xp.size() / 16)
         << "the xp body did not read the stuffed dead bytes -- the discriminating case is vacuous";
 }
+
+// ---- 4. the 1B's residual shapes (h1250) ------------------------------------
+// The widened gate (GGML_GAUDI_GEMV_BIAS_BLK128=all) fuses every Q4_0 model's
+// residual pairs at n >= 512: the 1B's attn_out is n = 2048 (n_pad = 2048, four
+// 512-row items) x k = 2048 (nb = 64 -- one exact 64-block group) and its
+// ffn_out is n = 2048 x k = 8192 (nb = 256 -- four exact groups). Each case
+// must be BITWISE the shipped fused body on the same operands, equal
+// fl32(blk128shuf_xr + bias), and match the CPU reference -- exactly what
+// check_case asserts for the 27B's shapes.
+//
+// Planted reference (the falsifier): SIM_PLANT_REF=1 makes reference() return
+// want*2 + 1 for every row, so these cases FAIL when planted and pass with the
+// variable unset. That is the proof the comparison is not vacuous -- a case
+// that never compared a value would still pass under the plant.
+TEST(GemvQ4_0Blk128BiasXrGaudi2, K2048N2048PlainPlaneOneB) { check_case(2048, 2048, 0.0f, "k2048/n2048 plain"); }
+TEST(GemvQ4_0Blk128BiasXrGaudi2, K8192N2048PlainPlaneOneB) { check_case(8192, 2048, 0.0f, "k8192/n2048 plain"); }

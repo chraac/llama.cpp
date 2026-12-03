@@ -50,6 +50,15 @@ bool gaudi_mock_env_compute() {
     return v != nullptr && v[0] == '1';
 }
 
+// h1250: the widened fused-residual knob, parsed exactly as gaudi-ops.cpp's
+// gemv_bias_blk128_all(): the literal "all" (case-sensitive) is the only arm
+// that widens the shape. Unset, empty, "0", "1" and every other value keep the
+// default list, so the mock's default path is unchanged.
+bool blk128bias_all() {
+    const char * v = getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
+    return v != nullptr && strcmp(v, "all") == 0;
+}
+
 // ---------------------------------------------------------------------------
 // h292: the raw-dispatch mock gate. Prints the carrier fields the card arm
 // uses — engine group, qid -> ARC cpu, completion target, the static
@@ -1089,6 +1098,24 @@ class mock_launcher : public launcher {
         if (b.element_size != 4 || o.element_size != 4) {
             GGML_LOG_ERROR("gaudi-mock: %s: wrong operand widths%c", name, 10);
             return -1;
+        }
+
+        // h1250: the fused body is generic over (n, k) -- 512-row items and the
+        // k/32 block loop cover the 27B's 5120x{6144,17408} AND every Q4_0
+        // model's residual pairs the widened gate adds (the 1B's 2048x2048
+        // attn_out and 2048x8192 ffn_out). Under GGML_GAUDI_GEMV_BIAS_BLK128=
+        // all accept that arm explicitly with the ops gate's own predicate; the
+        // default arm keeps the caller-driven geometry byte-for-byte (this body
+        // is only named once the gate admitted the shape). The arithmetic below
+        // reuses the generic blk128 body, so no per-shape code is needed.
+        if (blk128bias_all()) {
+            const uint32_t gn = o.dims[0];                     // out N
+            const uint32_t gk = d.tensors[1].dims[0] * 32;     // x_d dim0 == k/32
+            if (gn < 512 || (gn % 512) != 0 || (gk % 32) != 0) {
+                GGML_LOG_ERROR("gaudi-mock: %s: shape outside the widened gate (n %u, k %u)%c",
+                               name, gn, gk, 10);
+                return -1;
+            }
         }
 
         // reuse the blk128 matmul with the output moved into slot 4 (x_d is the

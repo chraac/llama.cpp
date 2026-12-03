@@ -794,6 +794,23 @@ bool gemv_bias_blk128_on() {
     return on;
 }
 
+// h1250: the WIDENED fused-residual gate. The literal "all" (case-sensitive)
+// lifts the 27B's shape allow-list to every Q4_0 model's residual pairs at
+// n >= 512 (the 1B's 16 attn_out 2048x2048 + 16 ffn_out 2048x8192). The fused
+// body is generic over (n, k) -- 512-row items, the block loop over k/32 -- so
+// only the allow-list blocked those pairs; the hold/flush state machine already
+// replays the plain single launch when the next node is not the paired ADD, so
+// a pattern break stays safe. It is a default-OFF opt-in: unset, empty, "1" and
+// every other value keep today's list ("0" is still gemv_bias_blk128_on()'s off
+// arm), so the default path is byte-identical.
+bool gemv_bias_blk128_all() {
+    static const bool all = [] {
+        const char * v = getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
+        return v != nullptr && strcmp(v, "all") == 0;
+    }();
+    return all;
+}
+
 // h1013: the Q4_0 decode load-order A/B. When on, the shipped +8.41 % blk128
 // decode body is replaced by gemv_q4_0_blk128shuf_rot — the SAME body (same
 // plane, same accumulators, same fold, exact by construction) with its four
@@ -4192,8 +4209,16 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // so the stub/mock -- which has no blk128 arithmetic because
                     // real_device() is false -- never names the blk128bias body
                     // over a natural-plane descriptor.
+                    // h1250: the "all" arm widens the shape to every Q4_0
+                    // model's residual pairs (n >= 512 AND a 512-row multiple, so
+                    // n_pad is the plane's 512-row geometry; k a 32 multiple; the
+                    // 1B is 2048x2048 and 2048x8192). The fused body is generic
+                    // over (n, k), and the hold/flush replays the plain launch
+                    // on a pattern break, so only this allow-list changes.
                     bool blk128_bias_shape = gemv_bias_blk128_on() && q4 && n_tok == 1 &&
-                                             n == 5120 && (k == 6144 || k == 17408) &&
+                                             (gemv_bias_blk128_all()
+                                                  ? (n >= 512 && (n % 512) == 0 && (k % 32) == 0)
+                                                  : (n == 5120 && (k == 6144 || k == 17408))) &&
                                              q4_blk128_selected(n_tok, dst, l.real_device());
                     bool gemv_bias_shape = q4 && n_tok == 1 &&
                                            ((n == 48 && k == 5120) || blk128_bias_shape) &&
