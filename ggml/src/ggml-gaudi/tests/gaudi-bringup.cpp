@@ -26757,17 +26757,39 @@ int rung_h696_mixed() {
     //                          passes 0xF or 0xA. Bit 4 of 0x1F is
     //                          icache_prefetch_64kb (tpc_regs.h:799-813), a
     //                          prefetch from an icache base form 1 never programs.
+    //   GAUDI_H696_TPC_SO_INDEX  the descriptor's sync-object index (default 0 =
+    //                          d.so.addr 0, exactly h696's zeroed object). N > 0
+    //                          sets d.so.addr = smsync::sob_addr(dcore, N) low 32
+    //                          bits, dcore = engine index / 6 (six TPCs per
+    //                          dcore). A TPC WRITES this object when its kernel
+    //                          retires: "the SO object only has to be a valid
+    //                          address" (gaudi-launch-hlthunk.cpp:1028-1047) and
+    //                          "the engine WRITES this launch's value into the
+    //                          queue's SOB when the launch retires" (:1740-1747);
+    //                          plans/h3-oracle-notes.md:1992 records that zeroing
+    //                          it faults the device. Accepts 0..0xFFF.
+    //   GAUDI_H696_TPC_SO_MSG    the value written to d.so.message (default 0).
+    //                          The launcher's encoding is value:15 | long@24 |
+    //                          inc@31, so 0x80000001 means "add 1". Any u32.
+    //                          Both knobs reach d in forms 0 and 1; forms 2 and
+    //                          3 never write the descriptor registers.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
     const uint32_t tpc_pad  = env_u32("GAUDI_H696_TPC_PAD", 0u);
     const uint32_t tpc_cmd_v = env_u32("GAUDI_H696_TPC_CMD", 0x1F);
+    const uint32_t tpc_so_index = env_u32("GAUDI_H696_TPC_SO_INDEX", 0u);
+    const uint32_t tpc_so_msg   = env_u32("GAUDI_H696_TPC_SO_MSG", 0u);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
     }
     if (tpc_cmd_v > 0x3Fu) {
         printf("[H696 FAIL] GAUDI_H696_TPC_CMD must be 0x00..0x3F (bit 6 is qman_stop)\n");
+        return 2;
+    }
+    if (tpc_so_index > 0xFFFu) {
+        printf("[H696 FAIL] GAUDI_H696_TPC_SO_INDEX must be <= 0xFFF\n");
         return 2;
     }
     const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
@@ -27042,8 +27064,15 @@ int rung_h696_mixed() {
             d.tensors[0] = tpc::make_tensor_1d(ta_va, tn, 4);
             d.tensors[1] = tpc::make_tensor_1d(tb_va, tn, 4);
             d.tensors[2] = tpc::make_tensor_1d(to_va, tn, 4);
-            d.so.message = 0;
-            d.so.addr    = 0;  // the barrier credits; no per-engine SOB
+            // h1222 phase 4a: the sync object the TPC WRITES when its kernel
+            // retires. Zero (h696's value) faults the device; N > 0 points at a
+            // real SOB of the engine's own dcore (six TPCs per dcore).
+            d.so.message = tpc_so_msg;
+            d.so.addr    = 0;
+            if (tpc_so_index != 0u) {
+                const uint32_t engine_dcore = i / 6u;
+                d.so.addr = (uint32_t) (smsync::sob_addr(engine_dcore, tpc_so_index) & 0xFFFFFFFFull);
+            }
             d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
             d.k.kernel_base_hi = (uint32_t) (k_va >> 32);
             // engine i takes its own slice of the index space; with one engine
@@ -27637,6 +27666,22 @@ int rung_h696_mixed() {
         printf(" %02x", prog[i]);
     }
     printf(" ...\n");
+    // h1222 phase 4a: engine 0's sync-object witness (dcore 0). Both knobs must
+    // be present; this read must never change what the arm submits.
+    auto sob_knob_set = [](const char * name) {
+        const char * v = getenv(name);
+        return v != nullptr && v[0] != '\0';
+    };
+    const bool sob_witness = sob_knob_set("GAUDI_H696_TPC_SO_INDEX") && sob_knob_set("GAUDI_H696_TPC_SO_MSG");
+    const uint32_t tpc_sob32 = (uint32_t) (smsync::sob_addr(0u, tpc_so_index) & 0xFFFFFFFFull);
+    uint32_t sob_before = 0;
+    bool     sob_before_ok = true;
+    if (sob_witness) {
+        sob_before_ok = ggml::gaudi::mme::detail::mme_sob_read(fd, tpc_sob32, &sob_before);
+        if (!sob_before_ok) {
+            printf("[H1222] TPC SOB read failed\n");
+        }
+    }
     memcpy(P + off, prog, np);
     const uint32_t pi = off + np;
     const int lrc = stream_submit(st, pi, sub_a);
@@ -27661,6 +27706,15 @@ int rung_h696_mixed() {
         extra++;
     }
     target += 1 + extra;
+    if (sob_witness && sob_before_ok) {
+        uint32_t sob_after = 0;
+        if (ggml::gaudi::mme::detail::mme_sob_read(fd, tpc_sob32, &sob_after)) {
+            printf("[H1222] TPC SOB dcore=0 index=0x%x addr=0x%08x before=%u after=%u delta=%d\n", tpc_so_index,
+                   tpc_sob32, sob_before, sob_after, (int) ((int64_t) sob_after - (int64_t) sob_before));
+        } else {
+            printf("[H1222] TPC SOB read failed\n");
+        }
+    }
 
     // ---- 8. byte-check every destination (via pdma_rx d2h) ------------------
     unsigned rx_off = 0;
