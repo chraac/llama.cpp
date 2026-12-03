@@ -26734,10 +26734,26 @@ int rung_h696_mixed() {
     //                          src/direct_mme.cpp:1706-1738; the vendor's exec blob
     //                          sets the same switch bit on its last write): msg
     //                          barrier on every write, no icache writes, and a
-    //                          trailing NOP with eng/msg/switch set.
+    //                          trailing NOP with eng/msg/switch set. 2 = sixteen
+    //                          bare PACKET_NOPs, no barrier bits (the 128-B
+    //                          program the card executed 2026-11-15). 3 = one
+    //                          WREG_BULK of 15 sentinel u64 to qm_tensor_0
+    //                          (0xB5DC), msg barrier only (the other 128-B
+    //                          program that executed). 0 and 1 are unchanged.
+    //   GAUDI_H696_TPC_PAD     the program's target byte size, on every engine
+    //                          (default 0 = off). Plain NOP packets pad the
+    //                          form-1 body AHEAD of its closing NOP; on forms 0,
+    //                          2 and 3 they follow the last packet. PAD must be
+    //                          >= the natural size and (PAD - natural) a
+    //                          multiple of 8; the final program is exactly PAD.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
-    const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u) == 0u ? 0u : 1u;
+    const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
+    const uint32_t tpc_pad  = env_u32("GAUDI_H696_TPC_PAD", 0u);
+    if (tpc_form > 3u) {
+        printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
+        return 2;
+    }
     const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
     if (tpc_cpus > 1u && (cell != "tpc" || h706_820)) {
         printf("[H696 FAIL] GAUDI_H696_TPC_CPUS > 1 needs GAUDI_H696_CELL=tpc — no submit made\n");
@@ -27023,9 +27039,10 @@ int rung_h696_mixed() {
             d.k.kernel_id = 0;
             cb::builder pb;
             pb.reserve(4096);
+            bool close_pending = false;
             if (tpc_form == 0) {
                 tpc::build_program(pb, d, k_va, nullptr, 0, /*exec_eng_barrier=*/true);
-            } else {
+            } else if (tpc_form == 1) {
                 // the switch-terminated form: the three tensor records, then the
                 // sync object + non-tensor descriptor (54 words as one bulk, the
                 // 55th as a wreg32 so nothing is written past the descriptor),
@@ -27041,11 +27058,57 @@ int rung_h696_mixed() {
                           cb::barrier::msg);
                 pb.wreg32(tpc::tpc_cmd, 0x1F, cb::barrier::eng_msg);
                 pb.wreg32(tpc::tpc_execute, 1, cb::barrier::msg);
+                // the closing NOP is appended after any padding, so it stays last
+                close_pending = true;
+            } else if (tpc_form == 2) {
+                // h1222 form 2: sixteen bare PACKET_NOPs, no barrier bits (128 B).
+                // The card executed exactly these bytes through a static list on
+                // 2026-11-15 (0x00000000, 0x0A000000 repeated).
+                for (uint32_t k = 0; k < 16; k++) {
+                    pb.nop();
+                }
+            } else {
+                // h1222 form 3: one WREG_BULK to the TPC block's first tensor
+                // register carrying 15 sentinel u64, msg barrier only:
+                // 8 + 120 = 128 B (the other 128-B program the card executed).
+                uint64_t sent[15];
+                for (uint32_t k = 0; k < 15; k++) {
+                    sent[k] = 0x1122334455667700ull + (uint64_t) k;
+                }
+                pb.wreg_bulk(tpc::qm_tensor_0, reinterpret_cast<const uint32_t *>(sent), 30, cb::barrier::msg);
+            }
+            // natural size = the body, its 64-B alignment when there is no PAD, and
+            // the form-1 closing NOP. Every program that has a closing packet ends
+            // with it: both forms the card executed end on their last packet
+            // (h284's sixteenth NOP, the vendor's switch-carrying execute write), so
+            // the alignment NOPs of form 1 go BEFORE its closing NOP, never after.
+            const size_t body        = pb.bytes().size();
+            const size_t closing     = close_pending ? sizeof(uint32_t) * 2u : 0u;
+            const size_t align_fill  = (close_pending && tpc_pad == 0) ? (64u - (body + closing) % 64u) % 64u : 0u;
+            const size_t natural     = body + align_fill + closing;
+            if (tpc_pad != 0) {
+                if ((size_t) tpc_pad < natural || ((size_t) tpc_pad - natural) % 8u != 0u) {
+                    printf("[H696 FAIL] GAUDI_H696_TPC_PAD %u vs natural %zu: PAD must be >= natural and "
+                           "(PAD - natural) a multiple of 8 — no submit made\n",
+                           tpc_pad, natural);
+                    return finish(2);
+                }
+                const size_t npad = ((size_t) tpc_pad - natural) / 8u;
+                for (size_t k = 0; k < npad; k++) {
+                    pb.nop();
+                }
+            }
+            if (close_pending) {
+                for (size_t k = 0; k < align_fill / 8u; k++) {
+                    pb.nop();
+                }
                 // PACKET_NOP with eng_barrier | swtc | msg_barrier (vendor/gaudi2_packets.h:38,51-63)
                 const uint32_t finish[2] = { 0u, (0xAu << 24) | (1u << 29) | (1u << 30) | (1u << 31) };
                 pb.raw_bytes(finish, sizeof(finish));
+            } else if (tpc_pad == 0 || tpc_pad % 64u == 0u) {
+                // a PAD that is a multiple of 8 but not 64 must keep its exact size
+                pb.align_to(64);
             }
-            pb.align_to(64);
             tpc_cbs.push_back(pb.bytes());
         }
         printf("[H696] TPC CB %zu B x%u | static desc size=%zu off=0x%x cpu=0..%u | form=%u tid=(i,%u) of %u "
@@ -27053,6 +27116,86 @@ int rung_h696_mixed() {
                tpc_cbs[0].size(), tpc_cpus, tpc_cbs[0].size(),
                tpc_cpus > 1u ? (TPC_CBS_OFF - RECIPE_OFF) : (TPC_CB_OFF - RECIPE_OFF), tpc_cpus - 1u, tpc_form,
                tpc_points / tpc_active, tpc_points);
+        // h1222: the bytes the engine ARC will read for engine 0, as packets.
+        // Gate: only when a TPC knob is present, so a knobless run (the h696
+        // default) still prints exactly what it printed before.
+        auto tpc_knob_set = [](const char * name) {
+            const char * v = getenv(name);
+            return v != nullptr && v[0] != '\0';
+        };
+        const bool tpc_dump = tpc_knob_set("GAUDI_H696_TPC_OPCODE") || tpc_knob_set("GAUDI_H696_TPC_CPUS") ||
+                              tpc_knob_set("GAUDI_H696_TPC_FORM") || tpc_knob_set("GAUDI_H696_TPC_PAD");
+        if (tpc_dump) {
+            struct ptok {
+                uint32_t op = 0, reg = 0, n64 = 1, e = 0, m = 0, s = 0;
+                bool     unknown = false;
+            };
+            const std::vector<uint8_t> & prog = tpc_cbs[0];
+            std::vector<ptok> toks;
+            bool truncated = false;
+            size_t off = 0;
+            while (off + 8 <= prog.size()) {
+                uint32_t w0 = 0, ctl = 0;
+                memcpy(&w0, prog.data() + off, 4);
+                memcpy(&ctl, prog.data() + off + 4, 4);
+                ptok t;
+                t.op = (ctl >> 24) & 0x1Fu;
+                t.reg = (ctl >> 8) & 0xFFFFu;
+                t.e = (ctl >> 29) & 1u;
+                t.s = (ctl >> 30) & 1u;
+                t.m = (ctl >> 31) & 1u;
+                t.n64 = 1;
+                size_t adv = 8;
+                if (t.op == 2u) {  // WREG_BULK: size64 (low 16 of the first u32) x 8 B payload
+                    t.n64 = w0 & 0xFFFFu;
+                    adv = 8u + (size_t) t.n64 * 8u;
+                } else if (t.op != 1u && t.op != 8u && t.op != 0xAu) {
+                    t.unknown = true;
+                    truncated = true;
+                }
+                toks.push_back(t);
+                if (truncated) {
+                    break;
+                }
+                off += adv;
+            }
+            auto is_plain_nop = [](const ptok & t) {
+                return !t.unknown && t.op == 0xAu && t.e == 0u && t.m == 0u && t.s == 0u;
+            };
+            auto tok_str = [](const ptok & t) {
+                char b[96];
+                if (t.unknown) {
+                    snprintf(b, sizeof(b), "op=?");
+                } else {
+                    snprintf(b, sizeof(b), "op=%u/reg=%x/n64=%u/e=%u/m=%u/s=%u", t.op, t.reg, t.n64, t.e, t.m,
+                             t.s);
+                }
+                return std::string(b);
+            };
+            const size_t lim = std::min<size_t>(toks.size(), 24u);
+            std::string line;
+            for (size_t i = 0; i < lim;) {
+                if (is_plain_nop(toks[i])) {
+                    size_t j = i;
+                    while (j < lim && is_plain_nop(toks[j])) {
+                        j++;
+                    }
+                    if (j - i > 1) {
+                        line += " nop×" + std::to_string(j - i);
+                    } else {
+                        line += " " + tok_str(toks[i]);
+                    }
+                    i = j;
+                } else {
+                    line += " " + tok_str(toks[i]);
+                    i++;
+                }
+            }
+            if (toks.size() > lim && !truncated) {
+                line += " ... +" + std::to_string(toks.size() - lim) + " more";
+            }
+            printf("[H1222] TPC prog0: %zu B, %zu packets:%s\n", prog.size(), toks.size(), line.c_str());
+        }
     }
 
     std::vector<uint8_t> image(region_bytes, 0);
@@ -27177,6 +27320,18 @@ int rung_h696_mixed() {
                    "idx=%u off=0x%x\n",
                    tpc_cpus, tpc_op, w0, w1, w0 & 0xFu, (w0 >> 8) & 0xFFu, (w0 >> 16) & 0x1FFFu, (w0 >> 29) & 0x7u,
                    w1);
+            if (tpc_cpus > 1u) {
+                // every descriptor (compact; tpc_cpus <= 24), same fields
+                printf("[H1222] TPC static list descs:");
+                for (uint32_t i = 0; i < tpc_cpus; i++) {
+                    uint32_t d0 = 0, d1 = 0;
+                    memcpy(&d0, image.data() + TPC_STAT_OFF + 4 + 8 * i, 4);
+                    memcpy(&d1, image.data() + TPC_STAT_OFF + 8 + 8 * i, 4);
+                    printf(" [%u]cmd=%u,cpu=%u,size=%u,idx=%u,off=0x%x", i, d0 & 0xFu, (d0 >> 8) & 0xFFu,
+                           (d0 >> 16) & 0x1FFFu, (d0 >> 29) & 0x7u, d1);
+                }
+                printf("\n");
+            }
         }
         if (h706_820) {
             printf("[H706] TPC CB at recipe_base+0x%x (off 0x%x, eng=%s)\n", tpc_cb_off, tpc_cb_off,
