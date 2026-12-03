@@ -2628,6 +2628,23 @@ if (GGML_GAUDI_SPILL_GATE)
                 -DBUDGETS=${CMAKE_CURRENT_SOURCE_DIR}/spill_budgets.cmake
                 -DSELFTEST=1
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_spill_counts.cmake)
+
+    # h1243: the gate ITSELF as a ctest, beside its selftest. Until h1243 the
+    # real check existed only as the POST_BUILD above, and the builder's h354
+    # ctest block named only spill_gate_selftest -- "h354 ctest 6/6" quoted
+    # the budget-1 self-test, never the gate. build_in_container.sh runs under
+    # `set -e`, so a red POST_BUILD ends it at `cmake --build` before that
+    # block: the two arms bite in different places. This one runs the
+    # UNMODIFIED budgets over every *.spill.txt in the build dir after the
+    # whole build (a report ninja wrote after the glue link is seen here and
+    # nowhere else), and it is the row a ctest log can name. Fail-closed: a
+    # build dir with no reports is a FATAL, never a pass.
+    #   ctest --test-dir <build>/ggml/src/ggml-gaudi/kernels -R spill_gate
+    add_test(NAME spill_gate
+        COMMAND ${CMAKE_COMMAND}
+                -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                -DBUDGETS=${CMAKE_CURRENT_SOURCE_DIR}/spill_budgets.cmake
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_spill_counts.cmake)
 endif()
 
 # h227: the registration-set drift check. One manifest (elf_manifest.cmake) is
