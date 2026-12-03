@@ -27677,7 +27677,7 @@ int rung_h696_mixed() {
     uint32_t sob_before = 0;
     bool     sob_before_ok = true;
     if (sob_witness) {
-        sob_before_ok = ggml::gaudi::mme::detail::mme_sob_read(fd, tpc_sob32, &sob_before);
+        sob_before_ok = ggml::gaudi::detail::mme_sob_read(fd, tpc_sob32, &sob_before);
         if (!sob_before_ok) {
             printf("[H1222] TPC SOB read failed\n");
         }
@@ -27708,7 +27708,7 @@ int rung_h696_mixed() {
     target += 1 + extra;
     if (sob_witness && sob_before_ok) {
         uint32_t sob_after = 0;
-        if (ggml::gaudi::mme::detail::mme_sob_read(fd, tpc_sob32, &sob_after)) {
+        if (ggml::gaudi::detail::mme_sob_read(fd, tpc_sob32, &sob_after)) {
             printf("[H1222] TPC SOB dcore=0 index=0x%x addr=0x%08x before=%u after=%u delta=%d\n", tpc_so_index,
                    tpc_sob32, sob_before, sob_after, (int) ((int64_t) sob_after - (int64_t) sob_before));
         } else {
