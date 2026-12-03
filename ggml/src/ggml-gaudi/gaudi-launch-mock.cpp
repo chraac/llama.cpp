@@ -51,12 +51,12 @@ bool gaudi_mock_env_compute() {
 }
 
 // h1250: the widened fused-residual knob, parsed exactly as gaudi-ops.cpp's
-// gemv_bias_blk128_all(): the literal "all" (case-sensitive) is the only arm
-// that widens the shape. Unset, empty, "0", "1" and every other value keep the
-// default list, so the mock's default path is unchanged.
+// gemv_bias_blk128_all(): the DEFAULT is wide (unset/empty), and the literal
+// "all" is the explicit spelling; the literal "1" keeps the old 27B-only list
+// as the control and "0" is the off arm.
 bool blk128bias_all() {
     const char * v = getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
-    return v != nullptr && strcmp(v, "all") == 0;
+    return v == nullptr || v[0] == '\0' || strcmp(v, "all") == 0;
 }
 
 // ---------------------------------------------------------------------------

@@ -794,19 +794,20 @@ bool gemv_bias_blk128_on() {
     return on;
 }
 
-// h1250: the WIDENED fused-residual gate. The literal "all" (case-sensitive)
-// lifts the 27B's shape allow-list to every Q4_0 model's residual pairs at
-// n >= 512 (the 1B's 16 attn_out 2048x2048 + 16 ffn_out 2048x8192). The fused
-// body is generic over (n, k) -- 512-row items, the block loop over k/32 -- so
-// only the allow-list blocked those pairs; the hold/flush state machine already
-// replays the plain single launch when the next node is not the paired ADD, so
-// a pattern break stays safe. It is a default-OFF opt-in: unset, empty, "1" and
-// every other value keep today's list ("0" is still gemv_bias_blk128_on()'s off
-// arm), so the default path is byte-identical.
+// h1250: the WIDENED fused-residual gate. The h1250 ship flip made the DEFAULT
+// wide: unset/empty (compose forwards empty) and the literal "all" lift the
+// 27B's shape allow-list to every Q4_0 model's residual pairs at n >= 512 (the
+// 1B's 15 attn_out 2048x2048 -- the 16th is a GET_ROWS break -- + 16 ffn_out
+// 2048x8192). The fused body is generic over (n, k) -- 512-row items, the block
+// loop over k/32 -- so only the allow-list blocked those pairs; the hold/flush
+// state machine replays the plain single launch on a pattern break. The old
+// 27B-only list stays reachable as the control via the literal "1"; "0" is still
+// gemv_bias_blk128_on()'s off arm. A/B at fd17540b94: 1B +4.23 / +4.41 % tg64,
+// 27B 17.67 (+0.23 %), text identical, battery 1237/1237.
 bool gemv_bias_blk128_all() {
     static const bool all = [] {
         const char * v = getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
-        return v != nullptr && strcmp(v, "all") == 0;
+        return v == nullptr || v[0] == '\0' || strcmp(v, "all") == 0;
     }();
     return all;
 }
