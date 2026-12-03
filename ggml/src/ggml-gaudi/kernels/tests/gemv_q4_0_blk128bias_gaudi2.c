@@ -50,9 +50,11 @@
 // computes garbage on the card, so if a future edit pushes past it the
 // spill_budgets.cmake row fails the build.
 //
-// Opt-in by name (GGML_GAUDI_GEMV_BIAS_BLK128 widens the dispatch gate); the
-// shipped blk128shuf body stays the default and the two-launch chain stays the
-// A/B control.
+// A/B CONTROL BODY (h1249). `GGML_GAUDI_GEMV_BIAS_BLK128` widens the dispatch
+// gate and this ELF is kept LOADABLE BY NAME as the A/B control; the shipped
+// residual body is now its reader-only sibling (gemv_q4_0_blk128bias_xr, h1239)
+// and the two-launch chain is the reference. The knob is not a
+// GGML_GAUDI_Q4_KERNEL value, so this name is never a gate selector.
 
 #include "sync_gaudi2.h"
 

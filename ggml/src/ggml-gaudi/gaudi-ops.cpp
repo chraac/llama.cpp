@@ -1552,7 +1552,11 @@ bool q4_blk128_eligible(const ggml_tensor * dst, bool real_device) {
     if (seam == nullptr) {
         return true;
     }
-    return strcmp(seam, "ggml_gemv_q4_0_blk128shuf") == 0;
+    // h1249: the original body and its two fixed readers (_xp, _xr) are gate
+    // selectors in BOTH spellings (bare and `ggml_`-prefixed). Empty and every
+    // other name keep the shipped path. ONE list, shared with q4kern_blk
+    // (gaudi-d4-kernel-name.h), so the two cannot drift.
+    return blk128_gate_body_ok(seam);
 }
 
 }  // namespace ggml::gaudi
@@ -4548,7 +4552,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // be launched with the blk body (OOB). It is a gate
                     // selector, not a kernel-name force.
                     const bool q4kern_blk =
-                        q4kern_on && (strcmp(q4kern, "ggml_gemv_q4_0_blk128shuf") == 0 ||
+                        q4kern_on && (ggml::gaudi::blk128_gate_body_ok(q4kern) ||
                                       // h388: a blk128-plane body name on the
                                       // decode seam is a gate selector, not a
                                       // force. Forcing the prefill probe here
@@ -4558,17 +4562,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                       // row 7). Refused: the name falls back
                                       // to the natural q4_0_zp body below.
                                       strcmp(q4kern, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0 ||
-                                      strcmp(q4kern, "gemv_q4_0_lanes_tok_blk128probe") == 0 ||
-                                      // h1234: the xp body is a blk128-plane
-                                      // body too; a seam naming it is a gate
-                                      // selector, not a force (the knob is the
-                                      // switch, so this name alone stays on the
-                                      // natural q4_0_zp body).
-                                      strcmp(q4kern, "ggml_gemv_q4_0_blk128shuf_xp") == 0 ||
-                                      // h1237: the reader-only body is a blk128-plane
-                                      // body too; same rule -- the knob's "xr" state
-                                      // is the switch.
-                                      strcmp(q4kern, "ggml_gemv_q4_0_blk128shuf_xr") == 0);
+                                      strcmp(q4kern, "gemv_q4_0_lanes_tok_blk128probe") == 0);
                     const bool q4kern_force = q4kern_on && !q4kern_blk;
                     // Prefill (>= 4 columns) uses the token-tiled Q4_0 kernel:
                     // one weight load/unpack feeds 4 columns, worth 1.30x at n=8
@@ -4745,6 +4739,35 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                                                                                    : "ggml_gemv_q4_0_lanes_tok_zw4"))
                                                                                : "ggml_gemv_q4_0_zp"))))
                                                : q8_choice.name);
+                    // h1249: name the FIRST launched Q4_0 decode body once per
+                    // process, so a log says which ELF ran and which gate value
+                    // selected it. "unset" means the variable was absent or
+                    // empty (compose forwards unset as EMPTY).
+                    if (q4 && n_tok == 1) {
+                        static std::atomic<bool> decode_body_logged{false};
+                        if (!decode_body_logged.exchange(true)) {
+                            const char * q4_gate =
+                                (q4kern != nullptr && q4kern[0] != '\0') ? q4kern : "unset";
+                            GGML_LOG_INFO("ggml-gaudi: Q4 decode body: %s "
+                                          "(gate GGML_GAUDI_Q4_KERNEL='%s')\n",
+                                          d.kernel_name, q4_gate);
+                            // Q4_ROT only renames the OFF/in-plane-off body;
+                            // with the in-plane reader on it is inert.
+                            if (q4_xd_in_plane_on() && q4_rot_on()) {
+                                GGML_LOG_INFO("ggml-gaudi: Q4_ROT ignored (in-plane body on)\n");
+                            }
+                        }
+                    }
+                    // h1249: GGML_GAUDI_D4_Q4 fuses gate/up on the NATURAL
+                    // plane, so those two halves leave the blk128 plane. Once
+                    // per process.
+                    if (d4_on() && d4_q4_on() && q4_xd_in_plane_on()) {
+                        static std::atomic<bool> d4_q4_blk128_warned{false};
+                        if (!d4_q4_blk128_warned.exchange(true)) {
+                            GGML_LOG_WARN("ggml-gaudi: GGML_GAUDI_D4_Q4=1: gate/up are fused on the "
+                                          "natural plane and leave the blk128 plane\n");
+                        }
+                    }
                     // h1238: widen ONLY the Q4_0 blk128 decode GEMV's fan-out
                     // (n_tok == 1 only -- q4_blk128 is set only there). The
                     // hint is applied by the launcher before its caps (the TPC count and the

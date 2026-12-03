@@ -51,11 +51,16 @@
 // (holding all 8 through the four MACs was the peak). Net 39 VRF, 0 VLM, loop
 // unchanged at 51 cw.
 //
-// SHIPPED DEFAULT since h307 (dev d2b5ca7d7): this is the Q4_0 decode body
-// (`ggml_gemv_q4_0_blk128shuf`) for every `n_tok == 1` MUL_MAT on a real
-// device. `q4_blk128_eligible()` (gaudi-ops.cpp) decides, and any value of
-// GGML_GAUDI_Q4_KERNEL — including empty — opts out to the natural-plane
-// `gemv_q4_0_zp` body. The stub/mock path never takes it (real_device only),
+// A/B CONTROL BODY (h1249). Shipped default for the Q4_0 decode dispatch from
+// h307, then SUPERSEDED as the launched body by the h1234 in-plane reader
+// (`gemv_q4_0_blk128shuf_xp`) and its h1237 reader-only sibling
+// (`gemv_q4_0_blk128shuf_xr`). This file is the pre-h1234 plane/body pair and
+// is kept LOADABLE BY NAME as the A/B control: `GGML_GAUDI_Q4_XD_IN_PLANE=0`
+// launches it (or "xr" launches the reader-only body). Naming it in
+// `GGML_GAUDI_Q4_KERNEL` (bare or `ggml_`-prefixed) is now a GATE SELECTOR, not
+// a forced kernel -- the knob still chooses the launched body; empty and every
+// other name opt out to the natural-plane `gemv_q4_0_zp` body (h1249
+// `blk128_gate_body_ok`). The stub/mock path never takes it (real_device only),
 // which is why CI still exercises the natural body.
 //
 // Card, one binary, h307: 27B tg8 8.56 -> 9.28 (+8.41 %), 1B tg16 109.32 ->

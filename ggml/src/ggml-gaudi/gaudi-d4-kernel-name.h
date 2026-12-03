@@ -58,6 +58,23 @@ inline bool d4_pair_body_ok(const char * name, bool q4) {
            std::strcmp(b, "gemv_q8_0_lanes_gu_hoist") == 0;
 }
 
+// The blk128-plane Q4_0 decode bodies that a GGML_GAUDI_Q4_KERNEL value may
+// name as a GATE SELECTOR (keep the blk128 decode dispatch) rather than as a
+// forced kernel name. All three are the same plane/descriptor family:
+// `gemv_q4_0_blk128shuf` (the original), `_xp` (the shipped in-plane reader)
+// and `_xr` (the reader-only body); the Q4_XD_IN_PLANE knob still picks which
+// one launches. Both spellings resolve identically (the loader strips a
+// leading "ggml_"), so `q4_blk128_eligible` and `q4kern_blk` share this ONE
+// list and cannot drift again (h1249: the bare `gemv_q4_0_blk128shuf` used to
+// miss both lists and force an ELF under that name against the natural plane
+// -- wrong output, rc 0, no fault).
+inline bool blk128_gate_body_ok(const char * name) {
+    const char * b = d4_seam_base(name);
+    return std::strcmp(b, "gemv_q4_0_blk128shuf") == 0 ||
+           std::strcmp(b, "gemv_q4_0_blk128shuf_xp") == 0 ||
+           std::strcmp(b, "gemv_q4_0_blk128shuf_xr") == 0;
+}
+
 // The packed conv-state copy bodies (both 1-in/1-out, flat view form).
 inline bool copy_packed_body_ok(const char * name) {
     const char * b = d4_seam_base(name);

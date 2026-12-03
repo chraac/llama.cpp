@@ -24,6 +24,7 @@
 
 namespace {
 
+using ggml::gaudi::blk128_gate_body_ok;
 using ggml::gaudi::copy_packed_body_ok;
 using ggml::gaudi::copy_packed_kernel_name;
 using ggml::gaudi::d4_pair_body_ok;
@@ -127,4 +128,48 @@ TEST(d4_seam, copy_packed_bodies) {
         expect(copy_packed_kernel_name(n), CPY_DEFAULT, true);
         EXPECT_FALSE(copy_packed_body_ok(n)) << n;
     }
+}
+
+// h1249: the blk128 decode gate's accepted spellings. Naming any of the three
+// plain blk128-plane readers (the original, _xp, _xr) in
+// GGML_GAUDI_Q4_KERNEL keeps the blk128 decode dispatch; the Q4_XD_IN_PLANE
+// knob still picks the launched body. The loader strips a leading `ggml_`, so
+// BOTH spellings must resolve identically. This is the ONE list shared by
+// `q4_blk128_eligible` and `q4kern_blk` (gaudi-d4-kernel-name.h).
+TEST(d4_seam, blk128_gate_accepts_all_spellings) {
+    const char * legal[] = {
+        "ggml_gemv_q4_0_blk128shuf",    "gemv_q4_0_blk128shuf",
+        "ggml_gemv_q4_0_blk128shuf_xp", "gemv_q4_0_blk128shuf_xp",
+        "ggml_gemv_q4_0_blk128shuf_xr", "gemv_q4_0_blk128shuf_xr",
+    };
+    for (const char * n : legal) {
+        EXPECT_TRUE(blk128_gate_body_ok(n)) << n;
+    }
+}
+
+// Everything that is NOT one of those three bodies, including the fused
+// residual body, the natural-plane body, the prefill probe, and empty.
+TEST(d4_seam, blk128_gate_refuses_other_bodies) {
+    const char * bad[] = {
+        "gemv_q4_0_blk128bias",            "ggml_gemv_q4_0_blk128bias",
+        "gemv_q4_0_zp",                    "ggml_gemv_q4_0_zp",
+        "gemv_q4_0_lanes_tok_blk128probe", "ggml_gemv_q4_0_lanes_tok_blk128probe",
+        "gemv_q4_0_blk128shuf_rot",        "ggml_gemv_q4_0_blk128shuf_rot",
+        "gemv_q4_0_blk128",                "gemv_q4_0_blk128shuf_extra",
+        "",
+    };
+    for (const char * n : bad) {
+        EXPECT_FALSE(blk128_gate_body_ok(n)) << n;
+    }
+}
+
+// PLANTED DEFECT: before h1249 `q4_blk128_eligible` compared the seam against
+// the ONE `ggml_`-prefixed original spelling, so the bare `_xp` / `_xr` names
+// (and the bare original) were rejected and fell through to a forced
+// natural-plane launch under that name (wrong output, rc 0). This case bites
+// if the shared helper regresses to a single strcmp.
+TEST(d4_seam, blk128_gate_bare_fast_bodies_are_accepted) {
+    EXPECT_TRUE(blk128_gate_body_ok("gemv_q4_0_blk128shuf"));
+    EXPECT_TRUE(blk128_gate_body_ok("gemv_q4_0_blk128shuf_xp"));
+    EXPECT_TRUE(blk128_gate_body_ok("gemv_q4_0_blk128shuf_xr"));
 }
