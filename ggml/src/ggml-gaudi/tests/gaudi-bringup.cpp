@@ -26682,6 +26682,10 @@ int rung_h696_mixed() {
     constexpr uint32_t TPC_STAT_OFF = 0x9100u;  // TPC static (256-B, one desc)
     constexpr uint32_t TPC_CB_OFF   = 0x9200u;  // TPC QMAN CB
     constexpr uint32_t NOP_OFF      = 0x9800u;  // h727: the 224-B production NOP kernel (2 KB aligned)
+    // h1222: with one descriptor per engine the register programs live at
+    // recipe+0x2000 + i*0x800 (24 x 2 KiB) in a 128 KiB image.
+    constexpr uint32_t TPC_CBS_OFF  = 0xA000u;
+    constexpr uint32_t TPC_CB_STRIDE = 0x800u;
 
     const char * cell_env = getenv("GAUDI_H696_CELL");
     const std::string cell = cell_env != nullptr && cell_env[0] != '\0' ? cell_env : std::string("mix");
@@ -26711,6 +26715,34 @@ int rung_h696_mixed() {
     const bool do_tpc      = cell == "tpc" || h706_820 || cell == "mix" || cell == "pdma_grp" || cell == "pdma_sig";
     const bool do_pdma_grp = cell == "pdma_grp";
     const bool do_pdma_sig = cell == "pdma_sig";
+    // h1222 — the two defects of h696's TPC control (mme-code-research.md
+    // §11.179 A), each behind its own knob so every recorded arm stays
+    // reproducible byte for byte:
+    //   GAUDI_H696_TPC_OPCODE  the command nibble of every TPC static descriptor.
+    //                          Default = the vendored enum's value (4), which the
+    //                          card's firmware reads as SCHED_DMA_V2; a static
+    //                          descriptor is 5 (h817/h824, ecb::kStaticDescV2Fw).
+    //   GAUDI_H696_TPC_CPUS    one static descriptor per engine, cpu 0..N-1, each
+    //                          engine taking one 64-element index-space point of
+    //                          its own (so the operands grow to 64*N and the
+    //                          programs live in a 128 KiB image). Default 1 =
+    //                          h696's single descriptor, cpu 0, the whole grid.
+    //   GAUDI_H696_TPC_FORM    0 = h696's register program (the launcher's
+    //                          hlthunk QMAN CB: icache writes, no msg barriers, it
+    //                          ends on tpc_execute). 1 = the form every working
+    //                          static TPC program has (GaudiInfer add_tpc_grid,
+    //                          src/direct_mme.cpp:1706-1738; the vendor's exec blob
+    //                          sets the same switch bit on its last write): msg
+    //                          barrier on every write, no icache writes, and a
+    //                          trailing NOP with eng/msg/switch set.
+    const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
+    const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
+    const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u) == 0u ? 0u : 1u;
+    const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
+    if (tpc_cpus > 1u && (cell != "tpc" || h706_820)) {
+        printf("[H696 FAIL] GAUDI_H696_TPC_CPUS > 1 needs GAUDI_H696_CELL=tpc — no submit made\n");
+        return 2;
+    }
     if (!do_mme && !do_tpc) {
         printf("[H696 FAIL] unknown GAUDI_H696_CELL '%s' (mme|tpc|mix|pdma_grp|pdma_sig)\n", cell.c_str());
         return 2;
@@ -26813,7 +26845,7 @@ int rung_h696_mixed() {
     // TPC operands: ta/tb/to 256 f32 each + kernel .text, from global_hbm too.
     const uint32_t M = 512, N = 256, K = 256;
     const size_t a_bytes = (size_t) M * K * 2u, b_bytes = (size_t) N * K * 2u, c_bytes = (size_t) M * N * 2u;
-    const uint32_t tn = 256;
+    const uint32_t tn = tpc_cpus > 1u ? 64u * tpc_cpus : 256u;  // h1222: one index-space point per engine
     const size_t t_bytes = (size_t) tn * 4u;
     const size_t mme_op_bytes = a_bytes + b_bytes + c_bytes;
     const char * image_path = getenv("GAUDI_MCARR_IMAGE");
@@ -26823,7 +26855,7 @@ int rung_h696_mixed() {
     const bool base_ok = pools_ok && alloc_buf(hp, CCB_BYTES, &ccb) == 0 && ccb != nullptr &&
                          alloc_buf(hp, STAGE_BYTES, &stage) == 0 && stage != nullptr &&
                          alloc_buf(hp, CCB_BYTES, &ccb_rx) == 0 && ccb_rx != nullptr &&
-                         alloc_buf(dp, REGION_BYTES, &region) == 0 && region != nullptr &&
+                         alloc_buf(dp, region_bytes, &region) == 0 && region != nullptr &&
                          buf_info(ccb, &ccb_bi) == 0 && buf_info(stage, &stage_bi) == 0 &&
                          buf_info(ccb_rx, &ccb_rx_bi) == 0 && buf_info(region, &reg_bi) == 0 &&
                          ccb_bi.host_address != nullptr && stage_bi.host_address != nullptr &&
@@ -26968,40 +27000,71 @@ int rung_h696_mixed() {
             }
         }
     }
-    // the TPC QMAN CB
-    std::vector<uint8_t> tpc_cb;
+    // the TPC QMAN register programs: one per engine (h1222; h696 built one)
+    std::vector<std::vector<uint8_t>> tpc_cbs;
+    const uint32_t tpc_points = (tn + 63) / 64;  // index-space points along dim 0
+    const uint32_t tpc_active = std::min(tpc_cpus, tpc_points);
     if (do_tpc) {
-        tpc::desc d = {};
-        d.tensors[0] = tpc::make_tensor_1d(ta_va, tn, 4);
-        d.tensors[1] = tpc::make_tensor_1d(tb_va, tn, 4);
-        d.tensors[2] = tpc::make_tensor_1d(to_va, tn, 4);
-        d.so.message = 0;
-        d.so.addr    = 0;  // the barrier credits; no per-engine SOB
-        d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
-        d.k.kernel_base_hi = (uint32_t) (k_va >> 32);
-        d.k.tid[0][0] = 0;
-        d.k.tid[0][1] = (tn + 63) / 64;
-        d.k.kernel_config = tpc::default_kernel_config(0);
-        d.k.kernel_id = 0;
-        cb::builder pb;
-        pb.reserve(4096);
-        tpc::build_program(pb, d, k_va, nullptr, 0, /*exec_eng_barrier=*/true);
-        pb.align_to(64);
-        tpc_cb = pb.bytes();
-        printf("[H696] TPC CB %zu B | static desc size=%zu off=0x%x cpu=0\n", tpc_cb.size(), tpc_cb.size(),
-               TPC_CB_OFF - RECIPE_OFF);
+        for (uint32_t i = 0; i < tpc_cpus; i++) {
+            tpc::desc d = {};
+            d.tensors[0] = tpc::make_tensor_1d(ta_va, tn, 4);
+            d.tensors[1] = tpc::make_tensor_1d(tb_va, tn, 4);
+            d.tensors[2] = tpc::make_tensor_1d(to_va, tn, 4);
+            d.so.message = 0;
+            d.so.addr    = 0;  // the barrier credits; no per-engine SOB
+            d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
+            d.k.kernel_base_hi = (uint32_t) (k_va >> 32);
+            // engine i takes its own slice of the index space; with one engine
+            // that is the whole grid, h696's (0, 4)
+            const uint32_t first = tpc_points * i / tpc_active;
+            d.k.tid[0][0]       = first;
+            d.k.tid[0][1]       = tpc_points * (i + 1) / tpc_active - first;
+            d.k.kernel_config = tpc::default_kernel_config(0);
+            d.k.kernel_id = 0;
+            cb::builder pb;
+            pb.reserve(4096);
+            if (tpc_form == 0) {
+                tpc::build_program(pb, d, k_va, nullptr, 0, /*exec_eng_barrier=*/true);
+            } else {
+                // the switch-terminated form: the three tensor records, then the
+                // sync object + non-tensor descriptor (54 words as one bulk, the
+                // 55th as a wreg32 so nothing is written past the descriptor),
+                // tpc_cmd with an engine barrier, tpc_execute, and the closing NOP
+                const uint32_t n_t = 3u * (uint32_t) (sizeof(tpc::tensor_desc) / 4);
+                const uint32_t o_s = (uint32_t) (offsetof(tpc::desc, so) / 4);
+                const uint32_t n_s = (uint32_t) ((sizeof(tpc::desc) - offsetof(tpc::desc, so)) / 4);
+                const auto *    w  = reinterpret_cast<const uint32_t *>(&d);
+                pb.wreg_bulk(tpc::qm_tensor_0, w, n_t, cb::barrier::eng_msg);
+                pb.wreg_bulk(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so), w + o_s, n_s - 1,
+                             cb::barrier::msg);
+                pb.wreg32(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so) + (n_s - 1) * 4, w[o_s + n_s - 1],
+                          cb::barrier::msg);
+                pb.wreg32(tpc::tpc_cmd, 0x1F, cb::barrier::eng_msg);
+                pb.wreg32(tpc::tpc_execute, 1, cb::barrier::msg);
+                // PACKET_NOP with eng_barrier | swtc | msg_barrier (vendor/gaudi2_packets.h:38,51-63)
+                const uint32_t finish[2] = { 0u, (0xAu << 24) | (1u << 29) | (1u << 30) | (1u << 31) };
+                pb.raw_bytes(finish, sizeof(finish));
+            }
+            pb.align_to(64);
+            tpc_cbs.push_back(pb.bytes());
+        }
+        printf("[H696] TPC CB %zu B x%u | static desc size=%zu off=0x%x cpu=0..%u | form=%u tid=(i,%u) of %u "
+               "points\n",
+               tpc_cbs[0].size(), tpc_cpus, tpc_cbs[0].size(),
+               tpc_cpus > 1u ? (TPC_CBS_OFF - RECIPE_OFF) : (TPC_CB_OFF - RECIPE_OFF), tpc_cpus - 1u, tpc_form,
+               tpc_points / tpc_active, tpc_points);
     }
 
-    std::vector<uint8_t> image(REGION_BYTES, 0);
+    std::vector<uint8_t> image(region_bytes, 0);
     bool carrier_image = false;
     if (image_path != nullptr && image_path[0] != '\0') {
         FILE * f = fopen(image_path, "rb");
-        size_t n = f != nullptr ? fread(image.data(), 1, image.size(), f) : 0;
+        size_t n = f != nullptr ? fread(image.data(), 1, REGION_BYTES, f) : 0;
         if (f != nullptr) {
             fclose(f);
         }
-        if (n != image.size()) {
-            printf("[H696 FAIL] carrier image %s: %zu/%zu B — no submit made\n", image_path, n, image.size());
+        if (n != REGION_BYTES) {
+            printf("[H696 FAIL] carrier image %s: %zu/%u B — no submit made\n", image_path, n, REGION_BYTES);
             return finish(1);
         }
         carrier_image = true;
@@ -27073,25 +27136,48 @@ int rung_h696_mixed() {
             const ecb::static_desc tsd3[3] = {
                 { pn, RECIPE_IDX_PATCHING, TPC_PATCH_AOFF, 0 },
                 { ln, RECIPE_IDX_EXECUTE, TPC_LAT_AOFF, 0 },
-                { (uint32_t) tpc_cb.size(), RECIPE_IDX_EXECUTE, tpc_cb_off, 0 },
+                { (uint32_t) tpc_cbs[0].size(), RECIPE_IDX_EXECUTE, tpc_cb_off, 0 },
             };
             if (ecb::build_static_ecb_list_3desc(image.data() + TPC_STAT_OFF, REGION_BYTES - TPC_STAT_OFF,
-                                                 tsd3, 3) == 0) {
+                                                 tsd3, 3, tpc_op) == 0) {
                 printf("[H748 FAIL] TPC 3-desc static list — no submit made\n");
                 return finish(1);
             }
             printf("[H748] 3-desc list: patch=%u B@PATCH+0x%x lat=%u B@EXEC+0x%x main=%zu B@EXEC+0x%x\n",
-                   pn, TPC_PATCH_AOFF, ln, TPC_LAT_AOFF, tpc_cb.size(), tpc_cb_off);
+                   pn, TPC_PATCH_AOFF, ln, TPC_LAT_AOFF, tpc_cbs[0].size(), tpc_cb_off);
         } else {
-            const ecb::static_desc tsd = { (uint32_t) tpc_cb.size(), RECIPE_IDX_PATCHING, tpc_cb_off, 0 };
+            // h1222: one descriptor per engine, cpu i -> program i. With the
+            // defaults (one engine, the vendored opcode) these are h696's bytes.
+            std::vector<ecb::static_desc> tsd(tpc_cpus);
+            for (uint32_t i = 0; i < tpc_cpus; i++) {
+                const uint32_t aoff = tpc_cpus > 1u ? (TPC_CBS_OFF - RECIPE_OFF) + i * TPC_CB_STRIDE : tpc_cb_off;
+                tsd[i] = { (uint32_t) tpc_cbs[i].size(), RECIPE_IDX_PATCHING, aoff, i };
+            }
             if (ecb::build_static_ecb_list_2chunk(image.data() + TPC_STAT_OFF,
-                                                  REGION_BYTES - TPC_STAT_OFF, &tsd, 1) == 0) {
+                                                  REGION_BYTES - TPC_STAT_OFF, tsd.data(), tpc_cpus,
+                                                  tpc_op) == 0) {
                 printf("[H696 FAIL] TPC static list — no submit made\n");
                 return finish(1);
             }
         }
-        // the CB lands at recipe_base + tpc_cb_off (h696: 0x1200; h706 seam: 0x820)
-        memcpy(image.data() + RECIPE_OFF + tpc_cb_off, tpc_cb.data(), tpc_cb.size());
+        // each program lands at recipe_base + its descriptor's offset
+        // (h696: 0x1200; h706 seam: 0x820; h1222 multi-engine: 0x2000 + i*0x800)
+        for (uint32_t i = 0; i < tpc_cpus; i++) {
+            uint32_t aoff = 0;
+            memcpy(&aoff, image.data() + TPC_STAT_OFF + 8 + 8 * i, 4);
+            memcpy(image.data() + RECIPE_OFF + aoff, tpc_cbs[i].data(), tpc_cbs[i].size());
+        }
+        {
+            // the bytes the engine ARC will read, in the log (§11.179: a negative
+            // is only as good as its bytes)
+            uint32_t w0 = 0, w1 = 0;
+            memcpy(&w0, image.data() + TPC_STAT_OFF + 4, 4);
+            memcpy(&w1, image.data() + TPC_STAT_OFF + 8, 4);
+            printf("[H1222] TPC static list: descs=%u opcode=%u first desc w0=%08x/%x -> cmd=%u cpu=%u size=%u "
+                   "idx=%u off=0x%x\n",
+                   tpc_cpus, tpc_op, w0, w1, w0 & 0xFu, (w0 >> 8) & 0xFFu, (w0 >> 16) & 0x1FFFu, (w0 >> 29) & 0x7u,
+                   w1);
+        }
         if (h706_820) {
             printf("[H706] TPC CB at recipe_base+0x%x (off 0x%x, eng=%s)\n", tpc_cb_off, tpc_cb_off,
                    cell == "tpc820e" ? "256" : "0");
@@ -27181,7 +27267,7 @@ int rung_h696_mixed() {
 
     bool pub_ok = true;
     // the whole image in one transfer (it carries the lists + CBs)
-    pub_ok = pub_ok && pdma_h2d(image.data(), reg_dev, REGION_BYTES, "image");
+    pub_ok = pub_ok && pdma_h2d(image.data(), reg_dev, region_bytes, "image");
     if (do_mme) {
         pub_ok = pub_ok && pdma_h2d((const uint8_t *) a16.data(), a_va, (uint32_t) a_bytes, "A") &&
                  pdma_h2d((const uint8_t *) b16.data(), b_va, (uint32_t) b_bytes, "B") &&
