@@ -42,6 +42,7 @@
 
 #include "gaudi-cb.h"
 #include "gaudi-arc-cmds.h"    // S26: qid -> QMAN ARC (the fence's DCCM window)
+#include "gaudi-ops.h"         // h1256: knob_getenv (the registry wrapper)
 #include "gaudi-prof.h"
 #include "gaudi-repack.h"          // L10: gaudi_repack_generation() (repack side-effect stamp)
 #include "gaudi-hlthunk-shim.h"
@@ -115,7 +116,7 @@ state & st() {
     // emit over a destroyed static reads freed memory (h558 measured this).
     static state * s = [] {
         state *      x = new state();
-        const char * v = getenv("GGML_GAUDI_LPRE_SPLIT");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_LPRE_SPLIT");
         if (v == nullptr || v[0] == '\0') {
             return x;
         }
@@ -208,9 +209,10 @@ struct l10_census {
     uint64_t fills = 0;
     // h878: the pass cache's FINAL totals. Before this, hits/misses were only
     // printed under GGML_GAUDI_LAUNCH_TIMING, and the `[gaudi-pass-cache]`
-    // store lines are periodic snapshots. A record that read one of those
+    // store lines were periodic snapshots. A record that read one of those
     // reported a fraction of the run as its hit rate -- that is where the h878
-    // plan's "74 hits in 13,955 graphs = 0.5 %" came from.
+    // plan's "74 hits in 13,955 graphs = 0.5 %" came from. h1256 moved the last
+    // of those periodic prints to teardown (they interleaved with token text).
     uint64_t pc_hits = 0, pc_misses = 0, pc_stores = 0, pc_keys = 0;
 };
 l10_census g_l10;
@@ -272,7 +274,7 @@ namespace ggml::gaudi {
 // compose forwards unset knobs as EMPTY STRINGS, so a presence check is not an
 // "is enabled" check (same helper as gaudi-ops.cpp)
 static bool env_on(const char * name) {
-    const char * v = getenv(name);
+    const char * v = ggml::gaudi::knob_getenv(name);
     return v != nullptr && v[0] != '\0';
 }
 
@@ -280,7 +282,7 @@ static bool env_on(const char * name) {
 // prepared-pass entry with more than one pass (single-pass entries still cache).
 // Inert when unset/empty.
 static bool pass_cache_multi_on() {
-    const char * v = getenv("GGML_GAUDI_PASS_CACHE_MULTI");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PASS_CACHE_MULTI");
     return !(v != nullptr && v[0] == '0' && v[1] == '\0');
 }
 
@@ -504,7 +506,7 @@ class hlthunk_launcher final : public launcher {
         // is process-lifetime, so the shared VAs are valid for every CB this
         // launcher submits. GGML_GAUDI_KERNEL_CACHE=0 restores the
         // per-launcher cache (the same-binary page-count A/B).
-        if (const char * v = getenv("GGML_GAUDI_KERNEL_CACHE"); v != nullptr && strcmp(v, "0") == 0) {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_KERNEL_CACHE"); v != nullptr && strcmp(v, "0") == 0) {
             own_kernels_ = std::make_unique<kernel_loader>(*session_);
             kernels_     = own_kernels_.get();
         } else {
@@ -522,19 +524,19 @@ class hlthunk_launcher final : public launcher {
         // ahead of the per-op path on decode. GGML_GAUDI_BATCH=0 keeps the
         // per-op CS path.
         batch_ = true;
-        if (const char * v = getenv("GGML_GAUDI_BATCH"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH"); v != nullptr && v[0] != '\0') {
             batch_ = strcmp(v, "0") != 0;
         }
         // h38 item 0: opt-in CB dump. Read once here, not per partition: this
         // sits on the build path every op takes, and three getenv scans per
         // partition CB would show up in the host term.
-        if (const char * v = getenv("GGML_GAUDI_CB_DUMP"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CB_DUMP"); v != nullptr && v[0] != '\0') {
             cb_dump_dir_ = v;
         }
-        if (const char * v = getenv("GGML_GAUDI_CB_DUMP_KERNEL"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CB_DUMP_KERNEL"); v != nullptr && v[0] != '\0') {
             cb_dump_filter_ = v;
         }
-        if (const char * v = getenv("GGML_GAUDI_CB_DUMP_MAX"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CB_DUMP_MAX"); v != nullptr && v[0] != '\0') {
             cb_dump_max_ = (uint64_t) strtoull(v, nullptr, 0);
         }
         // S13-B/S21: keep the pass image durable. The completion mailbox loses
@@ -544,13 +546,13 @@ class hlthunk_launcher final : public launcher {
         // the pre-S13-B per-pass image (ring, constant target 1, every byte
         // re-staged each pass) — the same-binary A/B.
         img_arena_ = true;
-        if (const char * v = getenv("GGML_GAUDI_IMG_ARENA"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_ARENA"); v != nullptr && v[0] != '\0') {
             img_arena_ = strcmp(v, "0") != 0;
         }
         // h34 item 0: a collision probe for the arena's content key — a
         // different seed cannot reproduce a specific 64-bit key, so a defect
         // that moves or disappears with the seed is a key collision.
-        if (const char * v = getenv("GGML_GAUDI_ARENA_SEED"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ARENA_SEED"); v != nullptr && v[0] != '\0') {
             arena_seed_ = strtoull(v, nullptr, 0);
         }
         // ceiling probe: emit no ordering chunks at all (no publish, no wait).
@@ -560,7 +562,7 @@ class hlthunk_launcher final : public launcher {
         // h28 probe A: the wait chunk's dispatch cost without its dependency.
         // Explicit "0" must be an OFF arm here (env_on treats "0" as ON), and
         // docker compose forwards unset knobs as an empty string.
-        if (const char * v = getenv("GGML_GAUDI_ORDER_NOSPIN"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_NOSPIN"); v != nullptr && v[0] != '\0') {
             order_nospin_ = strcmp(v, "0") != 0;
         }
         // S26: replace the consumer-side wait chunk (a TPC spin on DRAM
@@ -587,20 +589,20 @@ class hlthunk_launcher final : public launcher {
         order_reset_pass_   = env_on("GGML_GAUDI_ORDER_RESET");
         order_arm_early_    = env_on("GGML_GAUDI_ORDER_ARM_EARLY");
         order_signal_qman_  = env_on("GGML_GAUDI_ORDER_SIGNAL");
-        if (getenv("GGML_GAUDI_ORDER_MON") != nullptr && getenv("GGML_GAUDI_ORDER_MON")[0] != '\0') {
-            order_sig_ = strcmp(getenv("GGML_GAUDI_ORDER_MON"), "1") != 0;
+        if (ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_MON") != nullptr && ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_MON")[0] != '\0') {
+            order_sig_ = strcmp(ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_MON"), "1") != 0;
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_LBW"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_LBW"); v != nullptr && v[0] != '\0') {
             order_lbw_ = strcmp(v, "0") != 0;
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_PROBE"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_FENCE_PROBE"); v != nullptr && v[0] != '\0') {
             order_fence_probe_ = (uint32_t) strtoul(v, nullptr, 0) & 0x7u;
         }
         // item 1 note / item 2 knob: the vendor's fence CB carries
         // REGISTER|MESSAGE on every packet (eng_msg); ours are `none` on the
         // msg_longs and `eng` on the packet_fence. =1 switches the arm CB to
         // the vendor's barrier, so a regression can be attributed to it.
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_BARRIERS"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_FENCE_BARRIERS"); v != nullptr && v[0] != '\0') {
             order_bar_ = strcmp(v, "0") != 0 ? cb::barrier::eng_msg : cb::barrier::none;
         }
         // S26 isolation (h66): drop the descriptor's completion SO WRITE and
@@ -611,14 +613,14 @@ class hlthunk_launcher final : public launcher {
         // packet_fence). With the write off the fences can never open, so this
         // knob implies NOWAIT; every arm is still emitted, the monitors still
         // arm, and the pass retires unordered.
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_SO_WRITE"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_FENCE_SO_WRITE"); v != nullptr && v[0] != '\0') {
             order_so_write_ = strcmp(v, "0") != 0;
             if (!order_so_write_) {
                 order_fence_nowait_ = true;  // a fence with no producer write only stalls
             }
         }
         order_vendor_arm_ = env_on("GGML_GAUDI_ORDER_VENDOR_ARM");
-        if (const char * v = getenv("GGML_GAUDI_ORDER_DRVWAIT"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_DRVWAIT"); v != nullptr && v[0] != '\0') {
             // "cross" puts the driver wait only where the spin is ALREADY the
             // fallback (a producer on another dcore, which a monitor cannot
             // see). There the driver cost replaces an existing one instead of
@@ -626,10 +628,10 @@ class hlthunk_launcher final : public launcher {
             order_drv_cross_only_ = strcmp(v, "cross") == 0;
             order_drv_wait_       = strcmp(v, "0") != 0;
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_TARGET"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_TARGET"); v != nullptr && v[0] != '\0') {
             order_target_live_ = strcmp(v, "live") == 0;
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_MAXPROD"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_FENCE_MAXPROD"); v != nullptr && v[0] != '\0') {
             order_max_prod_ = (uint32_t) strtoul(v, nullptr, 0) & 0x7u;
             if (order_max_prod_ == 0) {
                 order_max_prod_ = 4;
@@ -642,20 +644,20 @@ class hlthunk_launcher final : public launcher {
                     (int) order_so_write_, order_so_slot_base, (int) order_vendor_arm_,
                     order_max_prod_, (int) order_drv_wait_);
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != 0) {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_FENCE_POLL"); v != nullptr && v[0] != 0) {
             order_poll_ms_ = (long) strtol(v, nullptr, 0);
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_READ_QID"); v != nullptr && v[0] != 0) {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_FENCE_READ_QID"); v != nullptr && v[0] != 0) {
             order_dbg_qid_ = (uint32_t) strtoul(v, nullptr, 0);
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_SO_SLOT"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_FENCE_SO_SLOT"); v != nullptr && v[0] != '\0') {
             order_so_slot_base = (uint32_t) strtoul(v, nullptr, 0) & 0x3FFu;
         }
-        if (const char * v = getenv("GGML_GAUDI_ORDER_FENCE_MON_BASE"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ORDER_FENCE_MON_BASE"); v != nullptr && v[0] != '\0') {
             order_mon_base_   = (uint32_t) strtoul(v, nullptr, 0) & 0x7FF;
             order_mon_forced_ = true;  // an explicit base wins over the pool
         }
-        if (const char * v = getenv("GGML_GAUDI_BATCH_SYNC"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_SYNC"); v != nullptr && v[0] != '\0') {
             // Default is the chunk carrier: it is the only one that is sound on
             // this part (card, 2026-10-29 — one TPC is 5/5 CPU-exact, many TPCs
             // are not with the in-kernel spin, while the chunk carrier is 5/5
@@ -677,7 +679,7 @@ class hlthunk_launcher final : public launcher {
         // rewritten by a later one, and the shared scratch buffers make that
         // reachable without any unusual aliasing. =0 restores the old default.
         batch_war_ = batch_;
-        if (const char * v = getenv("GGML_GAUDI_BATCH_WAR"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WAR"); v != nullptr && v[0] != '\0') {
             batch_war_ = strcmp(v, "0") != 0;
         }
         // h150: a consumer's INPUT waits only on producers that actually WROTE
@@ -685,26 +687,26 @@ class hlthunk_launcher final : public launcher {
         // record, which ordered reader->reader pairs such as ffn gate->up for
         // nothing). Kept as the same-binary A/B control.
         batch_input_raw_ = true;
-        if (const char * v = getenv("GGML_GAUDI_BATCH_RAWIN"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_RAWIN"); v != nullptr && v[0] != '\0') {
             batch_input_raw_ = strcmp(v, "0") != 0;
         }
         // default ON (see the fallback in launch()); only an explicit =0 disables
-        if (const char * v = getenv("GGML_GAUDI_BATCH_PREVDEP"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_PREVDEP"); v != nullptr && v[0] != '\0') {
             batch_prevdep_ = strcmp(v, "0") != 0;
         }
-        if (const char * v = getenv("GGML_GAUDI_BATCH_OP_DELAY"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_OP_DELAY"); v != nullptr && v[0] != '\0') {
             batch_op_delay_ = (uint32_t) strtoul(v, nullptr, 0);
         }
         // S13 chunk diet: work items a partition must have before an elementwise
         // (non-GEMV) decode launch is allowed to take that partition; the cap
         // never drops below 4 partitions. 0 disables the diet outright.
-        if (const char * v = getenv("GGML_GAUDI_MIN_ITEMS_PER_PART"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_MIN_ITEMS_PER_PART"); v != nullptr && v[0] != '\0') {
             min_items_per_part_ = (uint32_t) strtoul(v, nullptr, 0);
         }
         // S13 item 2: defer each batch pass's wait to the next flush so the
         // host build and the staging DMA of pass N+1 overlap the device's
         // execution of pass N. =0 restores "submit then wait" (the A/B).
-        if (const char * v = getenv("GGML_GAUDI_BATCH_PIPE"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_PIPE"); v != nullptr && v[0] != '\0') {
             batch_pipe_ = strcmp(v, "0") != 0;
         }
         // S20: the graph boundary is not a barrier. graph_compute() ends with
@@ -712,7 +714,7 @@ class hlthunk_launcher final : public launcher {
         // runs the next graph's splits while this one executes. =0 restores the
         // drain-at-every-graph contract (the same-binary A/B).
         cross_graph_ = true;
-        if (const char * v = getenv("GGML_GAUDI_CROSS_GRAPH"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CROSS_GRAPH"); v != nullptr && v[0] != '\0') {
             cross_graph_ = strcmp(v, "0") != 0;
         }
         if (batch_) {
@@ -740,7 +742,7 @@ class hlthunk_launcher final : public launcher {
         // graph exists, so nothing can be in flight. If THIS hangs under
         // -nkvo 1, then the trap is the allocation itself, not its timing.
         // "construct2" allocates two pages, etc. (the placement sweep).
-        if (const char * v = getenv("GGML_GAUDI_ALLOC_PROBE");
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ALLOC_PROBE");
             v != nullptr && strncmp(v, "construct", 9) == 0) {
             const int n = v[9] != '\0' ? atoi(v + 9) : 1;
             for (int i = 0; i < (n > 0 ? n : 1); i++) {
@@ -758,6 +760,23 @@ class hlthunk_launcher final : public launcher {
         // teardown below frees. Drain before the buffers go away.
         if (batch_ready_) {
             batch_wait_inflight();
+        }
+        // h1256: the pass cache's chatter prints HERE, at teardown, never on the
+        // launch path. The periodic stored/hits snapshot rides LAUNCH_TIMING (it
+        // is diagnostic); the first-hit line stays unconditional -- it is the
+        // engagement proof a no-knob gate reads, and teardown cannot interleave.
+        if (pass_cache_announced_) {
+            fprintf(stderr, "[gaudi-pass-cache] first hit: %zu pass(es), %zu chunks,"
+                            " %zu-word record, %zu fill(s), at pass %llu\n",
+                    pc_first_npass_, pc_first_nchunks_, pc_first_words_, pc_first_fills_,
+                    (unsigned long long) pc_first_pass_no_);
+        }
+        if (timing::enabled() && (pass_cache_stores_ != 0 || pass_cache_hits_ != 0)) {
+            fprintf(stderr, "[gaudi-pass-cache] %llu graph(s) stored, %llu hits, %llu misses,"
+                            " %zu keys\n",
+                    (unsigned long long) pass_cache_stores_,
+                    (unsigned long long) pass_cache_hits_,
+                    (unsigned long long) pass_cache_misses_, pass_cache_.keys());
         }
         timing::get().dump("hlthunk launcher");
         if (timing::enabled()) {
@@ -967,7 +986,9 @@ class hlthunk_launcher final : public launcher {
         }
         const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
         if (trace) {
-            GGML_LOG_INFO("ggml-gaudi: launch trace: %s entry\n", d.kernel_name);
+            // h1256: fprintf, not GGML_LOG_INFO -- a trace line a gate reads must
+            // survive a run WITHOUT -v (the `[gaudi-op]` precedent).
+            fprintf(stderr, "ggml-gaudi: launch trace: %s entry\n", d.kernel_name);
         }
 
         const loaded_kernel * kernel = kernels_->get(d.kernel_name);
@@ -975,8 +996,8 @@ class hlthunk_launcher final : public launcher {
             return -1;
         }
         if (trace) {
-            GGML_LOG_INFO("ggml-gaudi: launch trace: %s loaded at 0x%llx\n", d.kernel_name,
-                          (unsigned long long) kernel->device_addr);
+            fprintf(stderr, "ggml-gaudi: launch trace: %s loaded at 0x%llx\n", d.kernel_name,
+                    (unsigned long long) kernel->device_addr);
         }
 
         // ---- descriptor: operand buffers, kernel entry, index space ----
@@ -1057,7 +1078,7 @@ class hlthunk_launcher final : public launcher {
         // descriptor evidence (§27.1): dump the built descriptor next to
         // the reference conventions so field-level diffs are possible in logs.
         // Empty-string check: compose forwards unset knobs as "" (§16 gotcha).
-        if (const char * dump = getenv("GGML_GAUDI_DUMP_DESC"); dump != nullptr && dump[0] != '\0') {
+        if (const char * dump = ggml::gaudi::knob_getenv("GGML_GAUDI_DUMP_DESC"); dump != nullptr && dump[0] != '\0') {
             GGML_LOG_INFO("[gaudi-desc] hdr kernel=%s n_in=%u n_out=%u parts=%u\n",
                           d.kernel_name, d.n_inputs, d.n_outputs, d.parts_hint);
             GGML_LOG_INFO("%s", tpc::desc_dump(desc, n_tensors, d.kernel_name).c_str());
@@ -1120,14 +1141,14 @@ class hlthunk_launcher final : public launcher {
         // whose graphs land in 16..300 -- re-measure before trusting it there.
         // GGML_GAUDI_DECODE_PARTS still overrides both arms.
         uint32_t       decode_parts = decode_parts_for_graph();
-        if (const char * v = getenv("GGML_GAUDI_DECODE_PARTS"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_DECODE_PARTS"); v != nullptr && v[0] != '\0') {
             decode_parts = (uint32_t) strtoul(v, nullptr, 0);
         }
         uint32_t parts = cols > 1 ? sram_parts_ : std::min(sram_parts_, decode_parts);
         if (d.parts_hint != 0) {
             parts = d.parts_hint;  // K22: split-K launches fill every TPC
         }
-        if (const char * v = getenv("GGML_GAUDI_TPC_PARTS"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_PARTS"); v != nullptr && v[0] != '\0') {
             parts = (uint32_t) strtoul(v, nullptr, 0);  // experiment override
         }
         if (parts > sram_parts_) {
@@ -1345,7 +1366,7 @@ class hlthunk_launcher final : public launcher {
         // (h4-oracle-notes §9). Keep the one-shot form only as a fallback.
         // GGML_GAUDI_CS_SINGLE=0 restores the per-partition submit/wait form.
         const bool group_cs = [] {
-            const char * v = getenv("GGML_GAUDI_CS_SINGLE");
+            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CS_SINGLE");
             return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
         }();
 
@@ -1425,7 +1446,7 @@ class hlthunk_launcher final : public launcher {
         }
 
         uint64_t so_fixed = 0;
-        if (const char * v = getenv("GGML_GAUDI_SO_FIXED"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_SO_FIXED"); v != nullptr && v[0] != '\0') {
             so_fixed = strtoull(v, nullptr, 0) & 0xFFFFFFFFu;
         }
 
@@ -1434,7 +1455,7 @@ class hlthunk_launcher final : public launcher {
         // desc.so.message above), but keeping the slots distinct costs
         // nothing and keeps GGML_GAUDI_SO_FIXED/SO_PER_PART meaningful probes.
         const bool so_per_part = [] {
-            const char * v = getenv("GGML_GAUDI_SO_PER_PART");
+            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_SO_PER_PART");
             return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
         }();
         uint32_t so_slot[4] = { 0, 0, 0, 0 };
@@ -2113,8 +2134,8 @@ class hlthunk_launcher final : public launcher {
             return -1;
         }
         if (trace) {
-            GGML_LOG_INFO("ggml-gaudi: launch trace: %s built %u chunk(s)\n", d.kernel_name,
-                          (uint32_t) chunks.size());
+            fprintf(stderr, "ggml-gaudi: launch trace: %s built %u chunk(s)\n", d.kernel_name,
+                    (uint32_t) chunks.size());
         }
 
         {
@@ -2137,7 +2158,7 @@ class hlthunk_launcher final : public launcher {
         GGML_GAUDI_PROF_SPAN(prof_pass, "pass", d.kernel_name, (long) chunks.size(), (long) parts, -1);
         scoped_timing compute_t(timing::get().compute);
         if (trace) {
-            GGML_LOG_INFO("ggml-gaudi: launch trace: %s staged, submitting\n", d.kernel_name);
+            fprintf(stderr, "ggml-gaudi: launch trace: %s staged, submitting\n", d.kernel_name);
         }
         if (group_cs) {
             const uint64_t seq = session_->submit_at_group(chunks.data(), (uint32_t) chunks.size());
@@ -2556,10 +2577,14 @@ class hlthunk_launcher final : public launcher {
                 for (const auto & p : hit->passes) {
                     nchunks += p.chunks.size();
                 }
-                fprintf(stderr, "[gaudi-pass-cache] first hit: %zu pass(es), %zu chunks,"
-                                " %zu-word record, %zu fill(s), at pass %llu\n",
-                        npass, nchunks, hit->words.size(), nfill,
-                        (unsigned long long) batch_passes_);
+                // h1256: recorded here and printed at teardown. This line used to
+                // be an unconditional fprintf on the hit path -- THE mid-token
+                // interleaver the text gate saw.
+                pc_first_npass_   = npass;
+                pc_first_nchunks_ = nchunks;
+                pc_first_words_   = hit->words.size();
+                pc_first_fills_   = nfill;
+                pc_first_pass_no_ = batch_passes_;
             }
             return 0;
         }
@@ -2738,7 +2763,7 @@ class hlthunk_launcher final : public launcher {
         if (probe_done_) {
             return;
         }
-        const char * v = getenv("GGML_GAUDI_ALLOC_PROBE");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ALLOC_PROBE");
         if (v == nullptr || v[0] == '\0') {
             probe_done_ = true;
             return;
@@ -2858,7 +2883,7 @@ class hlthunk_launcher final : public launcher {
     // A/B control, never a cell). Default on.
     static bool l9_off() {
         static const bool off = [] {
-            const char * v = getenv("GGML_GAUDI_L9");
+            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_L9");
             return v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0;
         }();
         return off;
@@ -3359,14 +3384,14 @@ class hlthunk_launcher final : public launcher {
     // S25(a) shipped on; GGML_GAUDI_ARENA_KEY=cb restores the pre-h39 key (the
     // finished CB's bytes) so the build bucket has a same-binary A/B.
     inline static const bool arena_key_desc_on = [] {
-        const char * v = getenv("GGML_GAUDI_ARENA_KEY");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ARENA_KEY");
         return v == nullptr || v[0] == '\0' || strcmp(v, "cb") != 0;
     }();
 
     // h162 item 1: the build-skip cache is opt-in (empty/absent/0 = off), so the
     // shipped path is unchanged until the A/B names it.
     inline static const bool build_cache_on = [] {
-        const char * v = getenv("GGML_GAUDI_BUILD_CACHE");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BUILD_CACHE");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
 
@@ -3377,7 +3402,7 @@ class hlthunk_launcher final : public launcher {
     // submits the chunk list the previous token produced. See
     // decode-optimizations.md §L10 and pass_cache_replay() below.
     inline static const bool pass_cache_on_ = [] {
-        const char * v = getenv("GGML_GAUDI_PASS_CACHE");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PASS_CACHE");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     // the caps (word list, per-key, key count, total records) live in
@@ -3388,7 +3413,7 @@ class hlthunk_launcher final : public launcher {
     // must stay bit-identical (arena_push_keyed's byte compare rejects the bad
     // hits and appends), which is what proves the memcmp is really on the path.
     inline static const uint32_t arena_key_bits = [] {
-        const char * v = getenv("GGML_GAUDI_ARENA_KEY_BITS");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ARENA_KEY_BITS");
         const long   n = v != nullptr && v[0] != '\0' ? strtol(v, nullptr, 0) : 64;
         return (uint32_t) (n <= 0 ? 64 : (n > 64 ? 64 : n));
     }();
@@ -3531,7 +3556,7 @@ class hlthunk_launcher final : public launcher {
         // kernel launch after the producer retires, and that kernel boundary
         // is what makes the publish safe. Both halves of the in-kernel
         // carrier are therefore unsound, each for its own reason.
-        if (const char * v = getenv("GGML_GAUDI_BATCH_PUB"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_PUB"); v != nullptr && v[0] != '\0') {
             // h29: "behalf" (the default, see below) or "signal" for the old
             // per-partition signal chunks; "msg"/"kernel" are the falsified A/Bs.
             if (strcmp(v, "msg") == 0) {
@@ -3547,7 +3572,7 @@ class hlthunk_launcher final : public launcher {
         }
         if (batch_ && !batch_noorder_ && pub_behalf_) {
             // the op-kernel half of the carrier; =0 leaves only the wait chunks
-            if (const char * v = getenv("GGML_GAUDI_PUB_OP"); v != nullptr && v[0] != '\0') {
+            if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PUB_OP"); v != nullptr && v[0] != '\0') {
                 pub_op_ = strcmp(v, "0") != 0;
             }
             // the carrier needs the merged wait chunk (it is what a publish can
@@ -3600,7 +3625,7 @@ class hlthunk_launcher final : public launcher {
         // (PUB=signal) a word is only published when a consumer waits on it, so
         // the op count would not be observable — keep the CS wait there rather
         // than add a terminal publish (a second variable this lane does not own).
-        if (const char * v = getenv("GGML_GAUDI_BATCH_WAIT"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WAIT"); v != nullptr && v[0] != '\0') {
             batch_wait_words_ = strcmp(v, "words") == 0;
         }
         batch_wait_trace_ = env_on("GGML_GAUDI_BATCH_WAIT_TRACE");
@@ -3613,7 +3638,7 @@ class hlthunk_launcher final : public launcher {
         // may still be unordered even when the SOB moved. Default off: it records
         // nothing, reads nothing, and the wait path is byte-identical.
         // Explicit "0" is OFF (env_on treats "0" as ON); unset/empty is OFF too.
-        if (const char * v = getenv("GGML_GAUDI_PUBLISH_WITNESS"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PUBLISH_WITNESS"); v != nullptr && v[0] != '\0') {
             publish_witness_ = strcmp(v, "0") != 0;
         }
         if (batch_wait_words_ && !(pub_behalf_ && pub_op_ && batch_pub_tpc_)) {
@@ -3628,7 +3653,7 @@ class hlthunk_launcher final : public launcher {
         }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
-        if (const char * v = getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
             claim_scoped_drain_ = strcmp(v, "0") != 0;
         }
         if (claim_scoped_drain_) {
@@ -3639,7 +3664,7 @@ class hlthunk_launcher final : public launcher {
                 GGML_LOG_INFO("ggml-gaudi: claim drain: SCOPED (wait only the claim cast's own words)\n");
             }
         }
-        if (const char * v = getenv("GGML_GAUDI_BATCH_RING"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_RING"); v != nullptr && v[0] != '\0') {
             const unsigned long n = strtoul(v, nullptr, 0);
             if (n >= 1 && n <= batch_ring_max) {
                 batch_ring = (uint32_t) n;
@@ -3648,13 +3673,13 @@ class hlthunk_launcher final : public launcher {
         // h850: =0 restores the flat arena mailbox (each pass aliases the same
         // op slots); anything else (and the unset default) keeps the ring off,
         // so the flag's ON arm is opt-in and the default is byte-identical.
-        if (const char * v = getenv("GGML_GAUDI_BATCH_RING_WORDS"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_RING_WORDS"); v != nullptr && v[0] != '\0') {
             batch_ring_words_ = strcmp(v, "0") != 0;
         }
         // pass size: a decode token is ~440 ops and each pass costs ~220 us of
         // host-side build/stage/submit plus a CS round trip, so the chunk cap
         // is what sets the per-token overhead. The driver rejects > 512.
-        if (const char * v = getenv("GGML_GAUDI_BATCH_CHUNKS"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CHUNKS"); v != nullptr && v[0] != '\0') {
             const unsigned long n = strtoul(v, nullptr, 0);
             // 512 is exactly the driver's per-CS limit and it rejects the ioctl
             // (EINVAL) rather than truncating, so stop below it
@@ -3710,7 +3735,7 @@ class hlthunk_launcher final : public launcher {
         // the value producers publish AND the value waits require; set them
         // apart to prove the waits are really gating (GGML_GAUDI_BATCH_TARGET)
         int32_t one = 1;
-        if (const char * v = getenv("GGML_GAUDI_BATCH_TARGET"); v != nullptr && v[0] != 0) {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_TARGET"); v != nullptr && v[0] != 0) {
             one = (int32_t) strtoul(v, nullptr, 0);
         }
         if (one_va_ != 0 && !(scal_copy_route ? session_->copy_h2d(one_va_, &one, sizeof(one))
@@ -5278,7 +5303,7 @@ class hlthunk_launcher final : public launcher {
         // launcher cannot answer it from the outside — the image is rebuilt
         // from descriptors whose addresses only exist here.
         // GGML_GAUDI_IMG_HASH=<path> appends "pass,bytes,hash" per flush.
-        if (const char * hpath = getenv("GGML_GAUDI_IMG_HASH"); hpath != nullptr && hpath[0] != '\0') {
+        if (const char * hpath = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_HASH"); hpath != nullptr && hpath[0] != '\0') {
             if (img_hash_f_ == nullptr) {
                 img_hash_f_ = fopen(hpath, "w");
             }
@@ -5308,8 +5333,8 @@ class hlthunk_launcher final : public launcher {
                 // *which* descriptor fields move in decode (SO slot, mailbox
                 // ring position, tensor addresses), i.e. what S13 has to make
                 // static before any of it can be cached.
-                const char * dr = getenv("GGML_GAUDI_IMG_DUMP");
-                const char * rr = getenv("GGML_GAUDI_IMG_DUMP_RANGE");
+                const char * dr = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_DUMP");
+                const char * rr = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_DUMP_RANGE");
                 if (dr != nullptr && dr[0] != '\0') {
                     unsigned long lo = 0, hi = 0;
                     if (rr == nullptr || sscanf(rr, "%lu:%lu", &lo, &hi) != 2) {
@@ -5761,13 +5786,10 @@ class hlthunk_launcher final : public launcher {
                         if (multi_pass) {
                             g_l10.multi_stores++;
                         }
-                        if (pass_cache_stores_ == 1 || (pass_cache_stores_ & 255) == 0) {
-                            fprintf(stderr, "[gaudi-pass-cache] %llu graph(s) stored, %llu hits,"
-                                            " %llu misses, %zu keys\n",
-                                    (unsigned long long) pass_cache_stores_,
-                                    (unsigned long long) pass_cache_hits_,
-                                    (unsigned long long) pass_cache_misses_, pass_cache_.keys());
-                        }
+                        // h1256: the periodic `[gaudi-pass-cache] … stored` snapshot
+                        // is gone from the store path. The same totals print once
+                        // at teardown under LAUNCH_TIMING (the L10 pass cache line
+                        // in the destructor); the mid-token interleaver is retired.
                     } else if (refused == pass_cache_refused_caps) {
                         g_l10.caps++;
                     } else if (refused == pass_cache_refused_repack) {
@@ -5785,7 +5807,7 @@ class hlthunk_launcher final : public launcher {
         batch_region_++;  // next pass takes the other image region
         // measurement knob: does a device write into host-mapped memory (the
         // -nkvo 1 KV cache) become visible to the CPU before the CS retires?
-        if (const char * v = getenv("GGML_GAUDI_BATCH_DELAY_US"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_DELAY_US"); v != nullptr && v[0] != '\0') {
             usleep((useconds_t) strtoul(v, nullptr, 0));
         }
         batch_chunks_.clear();
@@ -5861,7 +5883,7 @@ class hlthunk_launcher final : public launcher {
         // 64-slot cap at every mask. Multi-dcore is safe since S9/N1 gave every
         // partition its own SOB slot and each launch resets it (§7/§9/§13).
         uint32_t dcore_mask = 0xFu;
-        if (const char * v = getenv("GGML_GAUDI_TPC_DCORE_MASK"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_DCORE_MASK"); v != nullptr && v[0] != '\0') {
             dcore_mask = (uint32_t) strtoul(v, nullptr, 0) & 0xFu;
         }
 
@@ -5875,7 +5897,7 @@ class hlthunk_launcher final : public launcher {
         // pp32 250 -> 274 t/s, and 27B Q4_0 3.74 -> 4.09 / 27.7 -> 29.1; the
         // op gate stays 387/387 and the determinism hash stays the CPU's
         // (2026-10-30). The knob widens the granule for A/B on the CB fetch.
-        if (const char * v = getenv("GGML_GAUDI_IMG_SLOT"); v != nullptr && v[0] != '\0') {
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_SLOT"); v != nullptr && v[0] != '\0') {
             const unsigned long n = strtoul(v, nullptr, 0);
             if (n >= 64 && n <= 0x4000) {
                 uint32_t g = 64;
@@ -6060,6 +6082,12 @@ class hlthunk_launcher final : public launcher {
     uint64_t              pass_cache_misses_  = 0;
     uint64_t              pass_cache_stores_  = 0;
     bool                  pass_cache_announced_ = false;
+    // h1256: the first-hit detail, captured at the hit and printed at teardown.
+    size_t                pc_first_npass_    = 0;
+    size_t                pc_first_nchunks_  = 0;
+    size_t                pc_first_words_    = 0;
+    size_t                pc_first_fills_    = 0;
+    uint64_t              pc_first_pass_no_  = 0;
 
     // h935: the op count of the graph currently being computed (0 = none
     // announced). Read by decode_parts_for_graph() on every quantized GEMV

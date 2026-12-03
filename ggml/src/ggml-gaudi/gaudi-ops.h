@@ -38,6 +38,15 @@
 
 namespace ggml::gaudi {
 
+// h1256: the GGML_GAUDI_* knob registry. Every knob getter in gaudi-ops.cpp,
+// gaudi-launch-hlthunk.cpp and ggml-gaudi.cpp resolves through knob_getenv(),
+// which records (name, value) the first time it is read; knob_emit() prints
+// them as ONE `[gaudi-knobs] …` line and is idempotent. Unlike a GGML_LOG_INFO
+// line the fprintf survives a run without `-v`, and it is emitted once, off the
+// per-token path, so it cannot interleave with generated text.
+const char * knob_getenv(const char * name);
+void         knob_emit();
+
 // D10/D17: the weight-repack planes.
 //
 // A repack is one or more device sub-allocations for a single weight tensor

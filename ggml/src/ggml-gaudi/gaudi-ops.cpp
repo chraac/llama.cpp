@@ -41,17 +41,76 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <tuple>
 
+// h1256: the knob registry (see gaudi-ops.h). Parsers resolve through
+// knob_getenv() instead of getenv() directly, so the ONE `[gaudi-knobs]` line
+// names every state the backend read. The recorded value pointer is the
+// environment's; getenv storage is stable for the process lifetime. Once the
+// line has been emitted the hot path is a relaxed load + getenv (no lock), so a
+// per-op knob read costs what it did before.
+namespace {
+struct knob_registry {
+    std::mutex             mu;
+    std::atomic<bool>      emitted{false};
+    std::vector<std::pair<const char *, const char *>> entries;
+};
+knob_registry & knobs() {
+    static knob_registry r;
+    return r;
+}
+}  // namespace
+
+namespace ggml::gaudi {
+
+const char * knob_getenv(const char * name) {
+    const char * v = getenv(name);
+    if (!knobs().emitted.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lock(knobs().mu);
+        if (!knobs().emitted.load(std::memory_order_relaxed)) {
+            auto & e    = knobs().entries;
+            bool   seen = false;
+            for (const auto & k : e) {
+                if (std::strcmp(k.first, name) == 0) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                e.emplace_back(name, v);
+            }
+        }
+    }
+    return v;
+}
+
+void knob_emit() {
+    knob_registry & r = knobs();
+    std::lock_guard<std::mutex> lock(r.mu);
+    if (r.emitted.exchange(true)) {
+        return;
+    }
+    fprintf(stderr, "[gaudi-knobs] %zu resolved:", r.entries.size());
+    for (const auto & k : r.entries) {
+        const char * v = k.second;
+        fprintf(stderr, " %s=%s", k.first, v == nullptr ? "(unset)" : v[0] != '\0' ? v : "(empty)");
+    }
+    fprintf(stderr, "\n");
+}
+
+}  // namespace ggml::gaudi
+
 // Debug knobs arrive through docker compose, which forwards unset variables as
 // EMPTY STRINGS — a presence check is not an "is enabled" check. Every
 // GGML_GAUDI_* flag read in this file must go through this.
 static bool env_on(const char * name) {
-    const char * v = getenv(name);
+    const char * v = ggml::gaudi::knob_getenv(name);
     return v != nullptr && v[0] != '\0';
 }
 
@@ -533,7 +592,7 @@ bool quant_cache_on() {
     // Read once: getenv walks the environment (~1 us here) and this is on the
     // per-MUL_MAT path -- h31 measured the same cache on D4 at ~1 % of decode.
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_D6");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D6");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -551,12 +610,12 @@ bool quant_cache_matches(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool
 // buffers (h31: the shared 1 MiB slot aliases them and the dependency tracker
 // then serializes the two shapes' quantizers against each other's GEMVs).
 bool quant_cache_slot_on() {
-    const char * v = getenv("GGML_GAUDI_D6_SLOT");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D6_SLOT");
     return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
 bool quant_cache_slot_per_shape() {
-    const char * v = getenv("GGML_GAUDI_D6_SLOT");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D6_SLOT");
     return v != nullptr && strcmp(v, "2") == 0;
 }
 
@@ -705,7 +764,7 @@ bias_pending bias_state;
 // body selected -- the log line is the engagement proof beside the launch trace.
 bool q4_xd_in_plane_bias_on() {
     static const bool on = [] {
-        const char * v  = getenv("GGML_GAUDI_Q4_XD_IN_PLANE_BIAS");
+        const char * v  = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_XD_IN_PLANE_BIAS");
         const bool   on = !(v != nullptr && v[0] == '0' && v[1] == '\0');
         GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane BIAS %s (GGML_GAUDI_Q4_XD_IN_PLANE_BIAS; the literal "
                       "\"0\" opts out): fused residual body %s\n",
@@ -749,7 +808,7 @@ bool bias_armed() {
 // gemv_q4_0_bias_sp body, retired by h981; the default name is the exact body.
 bool gemv_sp_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_GEMV_SP");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GEMV_SP");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;
@@ -771,7 +830,7 @@ bool gemv_bias_on() {
     // the literal "0". Every other value (absent, empty, any non-zero string)
     // keeps the shipped behaviour, so an A/B must set "0" to get the old path.
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_GEMV_BIAS");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GEMV_BIAS");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;
@@ -788,7 +847,7 @@ bool gemv_bias_on() {
 // those shapes so the +8.41 % plane is preserved.
 bool gemv_bias_blk128_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;
@@ -806,7 +865,7 @@ bool gemv_bias_blk128_on() {
 // 27B 17.67 (+0.23 %), text identical, battery 1237/1237.
 bool gemv_bias_blk128_all() {
     static const bool all = [] {
-        const char * v = getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
         return v == nullptr || v[0] == '\0' || strcmp(v, "all") == 0;
     }();
     return all;
@@ -823,7 +882,7 @@ bool gemv_bias_blk128_all() {
 // (w_pad/512) and every descriptor field are the shipped body's.
 bool q4_rot_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_Q4_ROT");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_ROT");
         return v != nullptr && v[0] != '\0';
     }();
     return on;
@@ -860,7 +919,7 @@ enum class q4_xd_in_plane_t : uint8_t { off, xp, xr };
 
 q4_xd_in_plane_t q4_xd_in_plane_state() {
     static const q4_xd_in_plane_t st = [] {
-        const char *       v  = getenv("GGML_GAUDI_Q4_XD_IN_PLANE");
+        const char *       v  = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_XD_IN_PLANE");
         q4_xd_in_plane_t   s  = q4_xd_in_plane_t::xp;
         if (v != nullptr && v[0] == '0' && v[1] == '\0') {
             s = q4_xd_in_plane_t::off;
@@ -913,7 +972,7 @@ bool q4_xd_in_plane_reader_only() {
 // exempts ggml_gemv, so the hint survives to the chunk plan.
 uint32_t q4_decode_parts_hint() {
     static const uint32_t n = [] {
-        const char *   v = getenv("GGML_GAUDI_Q4_DECODE_PARTS");
+        const char *   v = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_DECODE_PARTS");
         const uint32_t n = (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 0u;
         GGML_LOG_INFO("ggml-gaudi: Q4 decode GEMV parts hint = %u (GGML_GAUDI_Q4_DECODE_PARTS)\n", n);
         return n;
@@ -1061,7 +1120,7 @@ bool chain_dump_on() {
     // plain non-empty check (the GGML_GAUDI_Q8_TRACE convention): a dump hook
     // is on iff the variable carries any text, so "0" is ON here.
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_CHAIN_DUMP");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CHAIN_DUMP");
         return v != nullptr && v[0] != '\0';
     }();
     return on;
@@ -1127,7 +1186,7 @@ bias_perturb bias_perturb_begin(const ggml_tensor * dst, const ggml_tensor * t) 
     if (!chain_dump_on() || !chain_gate_mul(dst) || t == nullptr || t->type != GGML_TYPE_F32) {
         return p;  // never runs without the chain dump (the enforced coupling)
     }
-    const char * v = getenv("GGML_GAUDI_GEMV_BIAS_PERTURB");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GEMV_BIAS_PERTURB");
     if (v == nullptr || v[0] == '\0') {
         return p;
     }
@@ -1222,7 +1281,7 @@ bool rms_norm_scale_on() {
     // records the two-launch chain and verifies the fused path, and reads n_diff 0
     // of 40,960 with the chunk census (2 op chunks -> 1) proving the fusion ran.
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_RMS_NORM_SCALE");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -1235,7 +1294,7 @@ bool rms_norm_scale_on() {
 // the fold never fires.
 bool rms_norm_scale_s_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE_S");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_RMS_NORM_SCALE_S");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -1308,7 +1367,7 @@ bool d4_on() {
     // Shipped ON (h31: 1B Q8_0 tg16 86.8 -> 89.1, prefill +0.5 %, bit-exact);
     // "0" is the same-binary A/B.
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_D4");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D4");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -1349,7 +1408,7 @@ bool d4_on() {
 // "GGML_GAUDI_D4_Q4=1" is the same-binary A/B back to the fused pair.
 bool d4_q4_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_D4_Q4");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D4_Q4");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;
@@ -1370,7 +1429,7 @@ bool d4_q4_on() {
 // per-dispatch path.
 bool d4_q4k_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_D4_Q4K");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D4_Q4K");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -1388,7 +1447,7 @@ bool d4_q4k_on() {
 // per-dispatch path.
 bool d4_q5k_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_D4_Q5K");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D4_Q5K");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -1406,7 +1465,7 @@ bool d4_q5k_on() {
 const char * d4_q4_kernel_name() {
     static const char * name = [] {
         const ggml::gaudi::seam_kernel_choice c =
-            ggml::gaudi::d4_pair_kernel_name(true, getenv("GGML_GAUDI_D4_Q4_KERNEL"));
+            ggml::gaudi::d4_pair_kernel_name(true, ggml::gaudi::knob_getenv("GGML_GAUDI_D4_Q4_KERNEL"));
         if (c.refused) {
             GGML_LOG_WARN("ggml-gaudi: d4: GGML_GAUDI_D4_Q4_KERNEL names a single-slot body; "
                           "the fused gate+up pair needs a `_gu` body, refusing the seam\n");
@@ -1425,7 +1484,7 @@ const char * d4_q4_kernel_name() {
 const char * d4_q8_kernel_name() {
     static const char * name = [] {
         const ggml::gaudi::seam_kernel_choice c =
-            ggml::gaudi::d4_pair_kernel_name(false, getenv("GGML_GAUDI_D4_Q8_KERNEL"));
+            ggml::gaudi::d4_pair_kernel_name(false, ggml::gaudi::knob_getenv("GGML_GAUDI_D4_Q8_KERNEL"));
         if (c.refused) {
             GGML_LOG_WARN("ggml-gaudi: d4: GGML_GAUDI_D4_Q8_KERNEL names a single-slot body; "
                           "the fused gate+up / v+k pair needs a `_gu` body, refusing the seam\n");
@@ -1489,7 +1548,7 @@ bool vk_on() {
         // always sets the variable (${GGML_GAUDI_D4_VK:-}), so "unset" is
         // unreachable inside the container and an empty value is the default.
         // This matches the shipped default-on precedent (d4_q5k_on).
-        const char * v = getenv("GGML_GAUDI_D4_VK");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D4_VK");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -1563,7 +1622,7 @@ bool q4_blk128_eligible(const ggml_tensor * dst, bool real_device) {
     if (d4_on() && d4_q4_on() && d4_half(dst) != 0) {
         return false;
     }
-    static const char * seam = getenv("GGML_GAUDI_Q4_KERNEL");
+    static const char * seam = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_KERNEL");
     // h307: DEFAULT ON. Unset means the blk128 body; any value is an explicit
     // choice, so `GGML_GAUDI_Q4_KERNEL=` (empty) or another body's name keeps
     // the shipped path and every existing A/B script keeps its meaning.
@@ -1671,7 +1730,7 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, c
     // inside the check, from "the fused kernel is wrong". Drained first, both
     // read the same bytes by construction.
     static const bool d4_check_sync = [] {
-        const char * v = getenv("GGML_GAUDI_D4_Q4_CHECK");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D4_Q4_CHECK");
         return v != nullptr && v[0] == '2' && v[1] == '\0';
     }();
     if (d4_check_sync) {
@@ -1695,7 +1754,7 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, c
     //        kernel defect), because the second one is ordered after
     //        everything the first could have missed.
     static const bool d4_check_on = [] {
-        const char * v = getenv("GGML_GAUDI_D4_Q4_CHECK");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D4_Q4_CHECK");
         return v != nullptr && v[0] != '\0';
     }();
     // h37 item 0 is its own arm: an 8-record descriptor for the single kernel
@@ -1704,7 +1763,7 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, c
     // is expected to be paired with GGML_GAUDI_BATCH=0; the default check
     // (CHECK=1) does not issue it at all.
     static const bool d4_check_s8 = [] {
-        const char * v = getenv("GGML_GAUDI_D4_Q4_CHECK");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D4_Q4_CHECK");
         return v != nullptr && v[0] == '3' && v[1] == '\0';
     }();
     if (ok && d4_check_on && held_state.dst != nullptr) {
@@ -2107,7 +2166,7 @@ namespace {
 // quant_cache_on(): a process-lifetime knob read once, not ~440 times a token.
 bool op_trace_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_OP_TRACE");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_OP_TRACE");
         return v != nullptr && v[0] != '\0';
     }();
     return on;
@@ -2115,7 +2174,7 @@ bool op_trace_on() {
 
 bool q8_trace_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_Q8_TRACE");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_Q8_TRACE");
         return v != nullptr && v[0] != '\0';
     }();
     return on;
@@ -2150,7 +2209,7 @@ bool gdn_block_on() {
     // opt-in until validated on the card (the h34 rule: no fused op ships on
     // a plausibility argument). "1" enables.
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_GDN_BLOCK");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GDN_BLOCK");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
@@ -2161,7 +2220,7 @@ int gdn_block_check() {
     // in-run; 2 = like 1 but drain before the fused launch (the h35 staleness
     // control).
     static const int mode = [] {
-        const char * v = getenv("GGML_GAUDI_GDN_BLOCK_CHECK");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GDN_BLOCK_CHECK");
         const int    m = v != nullptr && v[0] >= '0' && v[0] <= '2' ? v[0] - '0' : 0;
         return m;
     }();
@@ -2177,7 +2236,7 @@ int gdn_block_check() {
 // the name is set, and the block must be on for the fusion to fire.
 bool gdn_fused_body() {
     static const bool fused = [] {
-        const char * v = getenv("GGML_GAUDI_GDN_KERNEL");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GDN_KERNEL");
         return v != nullptr && strcmp(v, "ggml_gated_delta_net_f32_fused") == 0;
     }();
     return fused;
@@ -2219,7 +2278,7 @@ const char * gdn_name(const ggml_tensor * t) {
 
 bool gdn_blk_trace_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_GDN_TRACE");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GDN_TRACE");
         return v != nullptr && v[0] != '\0';
     }();
     return on;
@@ -2485,7 +2544,7 @@ bool desc_copy_packed(ggml::gaudi::launcher & l, const ggml_tensor * a, const gg
     // generic copy named here would read the view as {k1, c} and store the
     // wrong extent, so it is refused to the shipped body.
     static const ggml::gaudi::seam_kernel_choice cpy_packed =
-        ggml::gaudi::copy_packed_kernel_name(getenv("GGML_GAUDI_CPY_PACKED_KERNEL"));
+        ggml::gaudi::copy_packed_kernel_name(ggml::gaudi::knob_getenv("GGML_GAUDI_CPY_PACKED_KERNEL"));
     if (cpy_packed.refused) {
         static const bool logged = [] {
             GGML_LOG_WARN("ggml-gaudi: cpy: GGML_GAUDI_CPY_PACKED_KERNEL names a body that is not "
@@ -3055,7 +3114,7 @@ bool gaudi_gdn_block_enabled() {
 // predicate). Read once: this sits on the per-dispatch path.
 bool gaudi_add_tail_enabled() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_ADD_TAIL");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ADD_TAIL");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -3069,7 +3128,7 @@ bool gaudi_add_tail_enabled() {
 // (ggml_add_bcast_f32) is the existing block fallback.
 bool add_bcast_enabled() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_ADD_BCAST");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ADD_BCAST");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -3109,7 +3168,7 @@ static const char * gemv_kernel_name(uint32_t rows) {
 // not env_on(): env_on() treats "0" as ON, which would make the fp16 default
 // impossible to express. The value is a dtype selector, not an on/off flag.
 static bool mme_seam_dtype_bf16() {
-    const char * v = getenv("GGML_GAUDI_MME_DT");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_MME_DT");
     return v != nullptr && strcmp(v, "bf16") == 0;
 }
 
@@ -3123,7 +3182,7 @@ static bool mme_seam_dtype_bf16() {
 // lazily by gaudi-scal-stream.cpp; the OFF path never calls them.
 static bool mme_cg_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_MME_CG");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_MME_CG");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;
@@ -3420,7 +3479,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // accumulation order, so the exact rung can reject a REAL
                     // defect (not a plant). Read once; the default is the shipped
                     // name, so the empty arm is byte-identical.
-                    static const char * const splp_seam = getenv("GGML_GAUDI_GEMV_SP_KERNEL");
+                    static const char * const splp_seam = ggml::gaudi::knob_getenv("GGML_GAUDI_GEMV_SP_KERNEL");
                     f.kernel_name = (splp_seam != nullptr && splp_seam[0] != '\0')
                                         ? splp_seam
                                         : "ggml_gemv_q4_0_bias_splp";  // h992: log1p-accurate softplus
@@ -3762,7 +3821,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // same-binary opt-out: env_on() treats "0" as ON, so this
                     // needs the d4_on() lambda form.
                     static const bool cpy_packed = [] {
-                        const char * v = getenv("GGML_GAUDI_CPY_PACKED");
+                        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CPY_PACKED");
                         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
                     }();
                     if (cpy_packed && k1 == 3 && (c % 16) == 0 &&
@@ -3837,7 +3896,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 // resolves to kernels/gated_delta_net_f32_uj8_gaudi2.o). Magic
                 // static: one getenv for the process; this sits on the
                 // per-dispatch path.
-                static const char * const gdn_env = getenv("GGML_GAUDI_GDN_KERNEL");
+                static const char * const gdn_env = ggml::gaudi::knob_getenv("GGML_GAUDI_GDN_KERNEL");
                 // h401: the fused body's name selects the BLOCK's descriptor
                 // (its operand order is q,k,v,beta,gate,s_in,invn,...), not
                 // this launch's (q,k,v,g,beta,s_in,attn,s_out). Keep the
@@ -4053,7 +4112,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 // and "..._cephes" the stage-(a) body, both kept as A/B
                 // controls. Read once — this sits on the per-dispatch path.
                 static const char * fa_kernel_name = [] {
-                    const char * v = getenv("GGML_GAUDI_FA_KERNEL");
+                    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_FA_KERNEL");
                     return (v != nullptr && v[0] != '\0') ? v : "ggml_flash_attn_ext_f32_chains2";
                 }();
                 d.kernel_name    = fa_kernel_name;
@@ -4240,8 +4299,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // it reads the blk128 weight plane with its own flat grid.
                     // The plane choice has to know here, before the seam struct
                     // is built below, so read the two vars directly.
-                    static const char * const q4t_seam_env = getenv("GGML_GAUDI_Q4_TOK_KERNEL");
-                    static const char * const q4k_seam_env = getenv("GGML_GAUDI_Q4_KERNEL");
+                    static const char * const q4t_seam_env = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_TOK_KERNEL");
+                    static const char * const q4k_seam_env = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_KERNEL");
                     const bool q4t_blk128probe = q4 && n_tok >= 4 && q4t_seam_env != nullptr &&
                         (strcmp(q4t_seam_env, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0 ||
                          strcmp(q4t_seam_env, "gemv_q4_0_lanes_tok_blk128probe") == 0) &&
@@ -4366,7 +4425,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         return false;
                     }
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: %s trace: K %u N %u N_pad %u, w_q 0x%llx w_d 0x%llx "
+                        // h1256: fprintf under the same Q8_TRACE knob -- the trace
+                        // survives without -v (the `[gaudi-op]` precedent).
+                        fprintf(stderr, "ggml-gaudi: %s trace: K %u N %u N_pad %u, w_q 0x%llx w_d 0x%llx "
                                       "scratch 0x%llx/0x%llx d6 %s\n", q4 ? "q4" : "q8", k, n, n_pad,
                                       (unsigned long long) w_q, (unsigned long long) w_d,
                                       (unsigned long long) x_q, (unsigned long long) x_d,
@@ -4434,7 +4495,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         q.n_outputs  = 3;
                     }
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: %s trace: launching quantize\n", q4 ? "q4" : "q8");
+                        fprintf(stderr, "ggml-gaudi: %s trace: launching quantize\n", q4 ? "q4" : "q8");
                     }
                     ggml::gaudi::timing::get().quant_launches++;
                     if (l.launch(q) != 0) {
@@ -4453,7 +4514,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         return false;
                     }
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: %s trace: quantize done\n", q4 ? "q4" : "q8");
+                        fprintf(stderr, "ggml-gaudi: %s trace: quantize done\n", q4 ? "q4" : "q8");
                     }
                     if (quant_cache_on()) {
                         quant_cache_store(x, k, n_tok, affine, x_q, x_d, x_s);
@@ -4528,15 +4589,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     };
                     static const gemv_seams_t seams = [] {
                         gemv_seams_t e{};
-                        e.splitk = getenv("GGML_GAUDI_SPLITK");
-                        e.q4     = getenv("GGML_GAUDI_Q4_KERNEL");
-                        e.q4_tok = getenv("GGML_GAUDI_Q4_TOK_KERNEL");
-                        e.mx     = getenv("GGML_GAUDI_MX_KERNEL");
-                        e.q8     = getenv("GGML_GAUDI_Q8_KERNEL");
-                        e.q4k    = getenv("GGML_GAUDI_Q4K_KERNEL");
-                        e.q5k    = getenv("GGML_GAUDI_Q5K_KERNEL");
-                        e.q6k    = getenv("GGML_GAUDI_Q6K_KERNEL");
-                        e.iqx    = getenv("GGML_GAUDI_IQX_KERNEL");
+                        e.splitk = ggml::gaudi::knob_getenv("GGML_GAUDI_SPLITK");
+                        e.q4     = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_KERNEL");
+                        e.q4_tok = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_TOK_KERNEL");
+                        e.mx     = ggml::gaudi::knob_getenv("GGML_GAUDI_MX_KERNEL");
+                        e.q8     = ggml::gaudi::knob_getenv("GGML_GAUDI_Q8_KERNEL");
+                        e.q4k    = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4K_KERNEL");
+                        e.q5k    = ggml::gaudi::knob_getenv("GGML_GAUDI_Q5K_KERNEL");
+                        e.q6k    = ggml::gaudi::knob_getenv("GGML_GAUDI_Q6K_KERNEL");
+                        e.iqx    = ggml::gaudi::knob_getenv("GGML_GAUDI_IQX_KERNEL");
                         return e;
                     }();
                     const char * sk_env = seams.splitk;
@@ -4892,8 +4953,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         d.parts_hint = 24;  // clamped to the launcher's TPC count
                     }
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: %s trace: launching gemv (items %u, kernel %s)\n",
-                                      q4 ? "q4" : "q8", d.index_space[0], d.kernel_name);
+                        fprintf(stderr, "ggml-gaudi: %s trace: launching gemv (items %u, kernel %s)\n",
+                                q4 ? "q4" : "q8", d.index_space[0], d.kernel_name);
                     }
                     // D4: gate and up as one launch. h33 extends it to Q4_0
                     // (the 27B's ffn pair) through GGML_GAUDI_D4_Q4, which is
@@ -5006,7 +5067,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     }
                     const int rc = l.launch(d);
                     if (trace) {
-                        GGML_LOG_INFO("ggml-gaudi: %s trace: gemv done rc=%d\n", q4 ? "q4" : "q8", rc);
+                        fprintf(stderr, "ggml-gaudi: %s trace: gemv done rc=%d\n", q4 ? "q4" : "q8", rc);
                     }
                     if (rc == 0 && use_splitk) {
                         // K22: sum the S partials into dst. Both launches land in
@@ -5016,7 +5077,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         const ggml::gaudi::gaudi_launch_desc r =
                             desc_reduce_splitk(l, partials_va, n, split_s, n_tok, dst);
                         if (trace) {
-                            GGML_LOG_INFO("ggml-gaudi: q8 trace: reduce launch (items %u)\n", r.index_space[0]);
+                            fprintf(stderr, "ggml-gaudi: q8 trace: reduce launch (items %u)\n", r.index_space[0]);
                         }
                         if (l.launch(r) != 0) {
                             GGML_LOG_ERROR("ggml-gaudi: q8: split-K reduce launch failed\n");
@@ -5061,7 +5122,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // h4-oracle-notes §6. Enable with GGML_GAUDI_GEMV_LANES=1
                     // only for further probing. f32 only: the N-fastest
                     // repack is an f32 copy.
-                    const char * v    = getenv("GGML_GAUDI_GEMV_LANES");
+                    const char * v    = ggml::gaudi::knob_getenv("GGML_GAUDI_GEMV_LANES");
                     const bool   want = v != nullptr && strcmp(v, "1") == 0;
                     if (want && n_tok == 1 && w->type == GGML_TYPE_F32 && n >= 64 && (n % 64) == 0 &&
                         l.device_fd() >= 0) {
@@ -5108,7 +5169,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         // so the shipped default is the CPU path. bf16 keeps
                         // the old decode-only path until its own twin lands.
                         // Mock/stub runs never take this (real_device()).
-                        static const char * const f16g_env = getenv("GGML_GAUDI_F16_GEMM");
+                        static const char * const f16g_env = ggml::gaudi::knob_getenv("GGML_GAUDI_F16_GEMM");
                         const bool f16g_on = f16g_env != nullptr && f16g_env[0] != '\0' &&
                                              !(f16g_env[0] == '0' && f16g_env[1] == '\0');
                         const bool f16_gemm = f16g_on && l.real_device() && w->type == GGML_TYPE_F16 &&
@@ -5157,7 +5218,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // fake device's, so the discriminator is real_device().
                     const bool f16w     = w->type == GGML_TYPE_F16;
                     bool       wide_act = l.real_device();
-                    if (const char * v = getenv("GGML_GAUDI_WIDE_ACT"); v != nullptr && v[0] != '\0') {
+                    if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_WIDE_ACT"); v != nullptr && v[0] != '\0') {
                         wide_act = strcmp(v, "0") != 0 && l.real_device();
                     }
                     if (wide_act) {
@@ -5201,7 +5262,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 // body, so the discriminator is real_device().
                 if (l.real_device() && w->type == GGML_TYPE_F32 && n_tok >= 2) {
                     // magic static: one getenv for the process (h31's seam cache)
-                    static const char * const f32k_env = getenv("GGML_GAUDI_F32_KERNEL");
+                    static const char * const f32k_env = ggml::gaudi::knob_getenv("GGML_GAUDI_F32_KERNEL");
                     if (f32k_env != nullptr && f32k_env[0] != '\0' && strcmp(f32k_env, "0") != 0) {
                         // dim1 is COLUMNS, not tiles: dispatch and simulation use
                         // the same index space as the shipped f32 GEMV, and the
@@ -5216,7 +5277,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 // has no token axis, so a batched launch stays at R = 1.
                 uint32_t rows = 1;
                 if (n_tok == 1) {
-                    if (const char * v = getenv("GGML_GAUDI_TPC_ROWS"); v != nullptr && v[0] != '\0') {
+                    if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_ROWS"); v != nullptr && v[0] != '\0') {
                         const uint32_t r = (uint32_t) strtoul(v, nullptr, 0);
                         if (r == 2 || r == 4 || r == 8 || r == 16) {
                             rows = r;

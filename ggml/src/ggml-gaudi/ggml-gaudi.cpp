@@ -63,14 +63,14 @@
 // compose forwards unset knobs as EMPTY STRINGS, so a presence check is not an
 // "is enabled" check
 static bool env_on(const char * name) {
-    const char * v = getenv(name);
+    const char * v = ggml::gaudi::knob_getenv(name);
     return v != nullptr && v[0] != '\0';
 }
 
 // Default-on knob: set to an explicit "0" to turn it off. An empty string is
 // what compose forwards for an unset variable, so it counts as ON.
 static bool env_off(const char * name) {
-    const char * v = getenv(name);
+    const char * v = ggml::gaudi::knob_getenv(name);
     return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
 
@@ -151,7 +151,7 @@ static bool sp_fusable(const struct ggml_tensor * sp) {
 // pre-card A/B needs a host-set value that rejects the claim (h194 reads it).
 // OFF when unset, empty, or exactly "0"; ON otherwise. Default OFF.
 static bool rms_strided_enabled() {
-    const char * v = getenv("GGML_GAUDI_RMS_STRIDED");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_RMS_STRIDED");
     return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
@@ -164,14 +164,14 @@ static bool rms_strided_enabled() {
 //   fold (GGML_GAUDI_RMS_NORM_SCALE_S)  : default ON  (unset/empty/"0"[no] ... on; "0" is the same-binary OFF A/B arm)
 static bool rms_norm_scale_hold_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_RMS_NORM_SCALE");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
 }
 static bool rms_norm_scale_fold_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_RMS_NORM_SCALE_S");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_RMS_NORM_SCALE_S");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -191,7 +191,7 @@ static bool rms_norm_scale_fold_on() {
 // a CPU node exactly as shipped; only the 512-token placement probe is admitted.
 // BF16-only in effect: F16/F32/quant weights take their existing branches.
 static bool weight_on_device_enabled() {
-    const char * v = getenv("GGML_GAUDI_WEIGHT_ON_DEVICE");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_WEIGHT_ON_DEVICE");
     return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
@@ -202,7 +202,7 @@ static bool weight_on_device_enabled() {
 // default). Mirrors the claim's dtype match so the supports_op term stays a
 // subset of it.
 static bool mme_dt_is_bf16() {
-    const char * v = getenv("GGML_GAUDI_MME_DT");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_MME_DT");
     return v != nullptr && strcmp(v, "bf16") == 0;
 }
 
@@ -221,7 +221,7 @@ static bool mme_dt_is_bf16() {
 // arithmetic until the card accepts it (h759).
 static size_t device_max_alloc_bytes() {
     size_t mb = 12288;  // 12 GiB
-    const char * v = getenv("GGML_GAUDI_DEVICE_MAX_ALLOC_MB");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_DEVICE_MAX_ALLOC_MB");
     if (v != nullptr && v[0] != '\0') {
         const unsigned long long parsed = strtoull(v, nullptr, 10);
         // absent/empty/0/garbage keeps the default; guard the MiB->byte multiply
@@ -236,7 +236,7 @@ static size_t device_max_alloc_bytes() {
 // makes supports_op reject those ops, so one card run per op can bisect a
 // composed-graph numerics problem down to the claim that causes it.
 static bool claim_off(const char * op_name) {
-    const char * v = getenv("GGML_GAUDI_CLAIM_OFF");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_OFF");
     if (v == nullptr || v[0] == '\0') {
         return false;
     }
@@ -1053,7 +1053,7 @@ struct fold_clock {
 };
 bool fold_time_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_FOLD_TIME");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_FOLD_TIME");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;
@@ -1251,6 +1251,14 @@ struct ggml_backend_gaudi_context {
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
         ggml_backend_gaudi_context * ctx = from_backend(backend);
         const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
+        // h1256: the ONE `[gaudi-knobs]` line, emitted at the end of the first
+        // graph_compute (RAII covers every return). It fires after the node loop
+        // has run the dispatch-site parsers, so the line names knobs that a
+        // pre-graph print could not (the plan's trap); it is still before the
+        // host emits any generated text, so it cannot interleave. Idempotent.
+        struct knob_emit_guard {
+            ~knob_emit_guard() { ggml::gaudi::knob_emit(); }
+        } knob_guard;
         // h1136: GGML_GAUDI_HOST_CPU_TIMER. RAII: entry closes the previous
         // inter-graph island interval (h499's gap) and opens the in-graph CPU
         // bracket; every return path closes it. Inert (one cached branch) when
@@ -1368,7 +1376,7 @@ struct ggml_backend_gaudi_context {
         // `GGML_GAUDI_PIPELINE=1` for measurement until S11 orders chunks with
         // SOB dependencies.
         const bool pipeline = [] {
-            const char * v = getenv("GGML_GAUDI_PIPELINE");
+            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PIPELINE");
             return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
         }();
         ctx->launcher->set_pipeline(pipeline);
@@ -1696,7 +1704,7 @@ struct ggml_backend_gaudi_device_impl {
     // 82.4 / 17.8 with them off. On by default; GGML_GAUDI_HOST_BUFT=0 restores
     // the old placement (it is a global scheduler change, so keep the escape).
     static bool host_buft_on() {
-        const char * v = getenv("GGML_GAUDI_HOST_BUFT");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_HOST_BUFT");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }
 
@@ -1856,7 +1864,7 @@ struct ggml_backend_gaudi_device_impl {
             // fallback (1B F16 pp512 363.53 vs 389.77 t/s, -6.75 %), so the
             // shipped default stays the CPU path. GGML_GAUDI_F16_GEMM=1 enables
             // it (coverage/MME experiments); the ELF and claim stay loadable.
-            static const char * const f16g = getenv("GGML_GAUDI_F16_GEMM");
+            static const char * const f16g = ggml::gaudi::knob_getenv("GGML_GAUDI_F16_GEMM");
             const bool f16g_on = f16g != nullptr && f16g[0] != '\0' &&
                                  !(f16g[0] == '0' && f16g[1] == '\0');
             const bool f16_gemm = f16g_on && w->type == GGML_TYPE_F16 && x->ne[1] >= 8 &&
@@ -2062,7 +2070,7 @@ struct ggml_backend_gaudi_device_impl {
             // contribution (graph token scaling); the residency rule still
             // claims device-resident state planes exactly as at the D cell.
             const bool extra_scale = env_on("GGML_GAUDI_CLAIM_EXTRA") && !env_off("GGML_GAUDI_CLAIM_SCALE");
-            const char * scale_knob = getenv("GGML_GAUDI_CLAIM_SCALE");
+            const char * scale_knob = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCALE");
             const bool scale_on_knob = scale_knob != nullptr && scale_knob[0] != '\0' && strcmp(scale_knob, "0") != 0;
             if (!extra_scale && !gaudi_gdn_block_enabled() &&
                 !scale_on_knob && !resident) {
@@ -2113,7 +2121,7 @@ struct ggml_backend_gaudi_device_impl {
             // claimed and the measured fusion only ran with the knob set by
             // hand. The claim is scoped by sp_fusable() below.
             static const bool sp_fuse = [] {
-                const char * v = getenv("GGML_GAUDI_GEMV_SP");
+                const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GEMV_SP");
                 return !(v != nullptr && v[0] == '0' && v[1] == '\0');
             }();
             const bool claim_all = env_on("GGML_GAUDI_CLAIM_EXTRA") || gaudi_gdn_block_enabled();
@@ -2247,7 +2255,7 @@ struct ggml_backend_gaudi_device_impl {
             // trailed on, so the pair wins as a default. The old opt-in note
             // (tg16 26.46 -> 23.27 under per-op waits) was the per-op path,
             // not the fused kernel. GGML_GAUDI_ATTN=0 opts out.
-            if (const char * v = getenv("GGML_GAUDI_ATTN"); v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0) {
+            if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ATTN"); v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0) {
                 return rej(__LINE__);
             }
             const struct ggml_tensor * q = op->src[0];
