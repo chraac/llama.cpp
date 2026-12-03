@@ -86,6 +86,13 @@ static bool pass_cache_fill_on() { return !env_off("GGML_GAUDI_PASS_CACHE_FILL")
 //
 //     MUL_MAT(W q4_0 {k = 5120, n = 48}, x {5120, 1}) -> ADD(bias {48}) -> SOFTPLUS -> MUL(scale)
 //
+// with the ADD's GEMM side reaching it through a pure RESHAPE (qwen35.cpp:
+// alpha = build_lora_mm(...); alpha = ggml_reshape_3d(...); alpha_biased =
+// ggml_add(alpha, ssm_dt); alpha_softplus = ggml_softplus(alpha_biased)).
+// The first scoped attempt (dev 6c2125a559) demanded a DIRECT MUL_MAT and so
+// never matched the node it was written for: the census was identical on both
+// arms and the claim did nothing. sp_gemm_base() follows the view chain.
+//
 // The pairing is decided at LAUNCH time, and a claimed node that does not pair
 // there runs as the STANDALONE ggml_unary_softplus body, which is inexact for
 // this model's gate values. The first attempt at this default (dev 739169707)
@@ -93,6 +100,17 @@ static bool pass_cache_fill_on() { return !env_off("GGML_GAUDI_PASS_CACHE_FILL")
 // the 27B's greedy text changed from the first generated token. So the claim
 // is restricted to the producer side of the chain the fusion is gated for;
 // anything else stays on the CPU exactly as before.
+static const struct ggml_tensor * sp_gemm_base(const struct ggml_tensor * t) {
+    for (int depth = 0; t != nullptr && depth < 8; depth++) {
+        if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_CONT) {
+            t = t->src[0];
+            continue;
+        }
+        return t;
+    }
+    return nullptr;
+}
+
 static bool sp_fusable(const struct ggml_tensor * sp) {
     if (sp == nullptr || sp->op != GGML_OP_UNARY || sp->type != GGML_TYPE_F32) {
         return false;
@@ -108,8 +126,9 @@ static bool sp_fusable(const struct ggml_tensor * sp) {
         if (s == nullptr) {
             continue;
         }
-        if (s->op == GGML_OP_MUL_MAT && s->type == GGML_TYPE_F32) {
-            gemv = s;
+        const struct ggml_tensor * b = sp_gemm_base(s);
+        if (b != nullptr && b->op == GGML_OP_MUL_MAT && b->type == GGML_TYPE_F32) {
+            gemv = b;
         } else {
             bias = s;
         }
