@@ -26734,7 +26734,8 @@ int rung_h696_mixed() {
     //                          src/direct_mme.cpp:1706-1738; the vendor's exec blob
     //                          sets the same switch bit on its last write): msg
     //                          barrier on every write, no icache writes, and a
-    //                          trailing NOP with eng/msg/switch set. 2 = sixteen
+    //                          trailing NOP with eng/msg/switch set; its tpc_cmd
+    //                          is GAUDI_H696_TPC_CMD below. 2 = sixteen
     //                          bare PACKET_NOPs, no barrier bits (the 128-B
     //                          program the card executed 2026-11-15). 3 = one
     //                          WREG_BULK of 15 sentinel u64 to qm_tensor_0
@@ -26746,12 +26747,27 @@ int rung_h696_mixed() {
     //                          2 and 3 they follow the last packet. PAD must be
     //                          >= the natural size and (PAD - natural) a
     //                          multiple of 8; the final program is exactly PAD.
+    //   GAUDI_H696_TPC_CMD     the value form 1 writes to tpc_cmd (default 0x1F =
+    //                          the launcher's value; form 0 goes through
+    //                          tpc::build_program and is unaffected). Accepts
+    //                          0x00..0x3F only (bit 6 is qman_stop). The vendor's
+    //                          exec form writes 0x0F (queue_command.cpp:1405-1415)
+    //                          while the launcher pairs 0x1F with an icache-base
+    //                          write (gaudi-tpc-desc.h:307,318,327); GaudiInfer
+    //                          passes 0xF or 0xA. Bit 4 of 0x1F is
+    //                          icache_prefetch_64kb (tpc_regs.h:799-813), a
+    //                          prefetch from an icache base form 1 never programs.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
     const uint32_t tpc_pad  = env_u32("GAUDI_H696_TPC_PAD", 0u);
+    const uint32_t tpc_cmd_v = env_u32("GAUDI_H696_TPC_CMD", 0x1F);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
+        return 2;
+    }
+    if (tpc_cmd_v > 0x3Fu) {
+        printf("[H696 FAIL] GAUDI_H696_TPC_CMD must be 0x00..0x3F (bit 6 is qman_stop)\n");
         return 2;
     }
     const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
@@ -27046,7 +27062,11 @@ int rung_h696_mixed() {
                 // the switch-terminated form: the three tensor records, then the
                 // sync object + non-tensor descriptor (54 words as one bulk, the
                 // 55th as a wreg32 so nothing is written past the descriptor),
-                // tpc_cmd with an engine barrier, tpc_execute, and the closing NOP
+                // tpc_cmd with an engine barrier, tpc_execute, and the closing NOP.
+                // The vendor's exec form writes tpc_cmd = 0x0F; the launcher's
+                // 0x1F pairs with an icache-base write this form never programs
+                // (gaudi-tpc-desc.h:307,318,327), so bit 4 requests a 64-KB
+                // prefetch from an unset base (tpc_regs.h:799-813).
                 const uint32_t n_t = 3u * (uint32_t) (sizeof(tpc::tensor_desc) / 4);
                 const uint32_t o_s = (uint32_t) (offsetof(tpc::desc, so) / 4);
                 const uint32_t n_s = (uint32_t) ((sizeof(tpc::desc) - offsetof(tpc::desc, so)) / 4);
@@ -27056,7 +27076,7 @@ int rung_h696_mixed() {
                              cb::barrier::msg);
                 pb.wreg32(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so) + (n_s - 1) * 4, w[o_s + n_s - 1],
                           cb::barrier::msg);
-                pb.wreg32(tpc::tpc_cmd, 0x1F, cb::barrier::eng_msg);
+                pb.wreg32(tpc::tpc_cmd, tpc_cmd_v, cb::barrier::eng_msg);
                 pb.wreg32(tpc::tpc_execute, 1, cb::barrier::msg);
                 // the closing NOP is appended after any padding, so it stays last
                 close_pending = true;
@@ -27124,10 +27144,12 @@ int rung_h696_mixed() {
             return v != nullptr && v[0] != '\0';
         };
         const bool tpc_dump = tpc_knob_set("GAUDI_H696_TPC_OPCODE") || tpc_knob_set("GAUDI_H696_TPC_CPUS") ||
-                              tpc_knob_set("GAUDI_H696_TPC_FORM") || tpc_knob_set("GAUDI_H696_TPC_PAD");
+                              tpc_knob_set("GAUDI_H696_TPC_FORM") || tpc_knob_set("GAUDI_H696_TPC_PAD") ||
+                              tpc_knob_set("GAUDI_H696_TPC_CMD");
         if (tpc_dump) {
             struct ptok {
                 uint32_t op = 0, reg = 0, n64 = 1, e = 0, m = 0, s = 0;
+                uint32_t v = 0;  // WREG_32's value (the packet's first u32)
                 bool     unknown = false;
             };
             const std::vector<uint8_t> & prog = tpc_cbs[0];
@@ -27149,7 +27171,9 @@ int rung_h696_mixed() {
                 if (t.op == 2u) {  // WREG_BULK: size64 (low 16 of the first u32) x 8 B payload
                     t.n64 = w0 & 0xFFFFu;
                     adv = 8u + (size_t) t.n64 * 8u;
-                } else if (t.op != 1u && t.op != 8u && t.op != 0xAu) {
+                } else if (t.op == 1u) {  // WREG_32: the first u32 is the written value
+                    t.v = w0;
+                } else if (t.op != 8u && t.op != 0xAu) {
                     t.unknown = true;
                     truncated = true;
                 }
@@ -27166,6 +27190,8 @@ int rung_h696_mixed() {
                 char b[96];
                 if (t.unknown) {
                     snprintf(b, sizeof(b), "op=?");
+                } else if (t.op == 1u) {
+                    snprintf(b, sizeof(b), "op=%u/reg=%x/v=0x%x/e=%u/m=%u/s=%u", t.op, t.reg, t.v, t.e, t.m, t.s);
                 } else {
                     snprintf(b, sizeof(b), "op=%u/reg=%x/n64=%u/e=%u/m=%u/s=%u", t.op, t.reg, t.n64, t.e, t.m,
                              t.s);
