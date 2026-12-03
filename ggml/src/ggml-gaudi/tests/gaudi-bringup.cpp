@@ -26773,6 +26773,11 @@ int rung_h696_mixed() {
     //                          inc@31, so 0x80000001 means "add 1". Any u32.
     //                          Both knobs reach d in forms 0 and 1; forms 2 and
     //                          3 never write the descriptor registers.
+    //   GAUDI_H696_REPS        sequential launches of the same assembled program
+    //                          in ONE scal session (default 1, 1..8). Every rep
+    //                          after the first re-fills the sentinel destinations
+    //                          via PDMA before the next launch; reps > 1 is the
+    //                          4-back-to-back mixed-submissions test.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
@@ -26780,6 +26785,7 @@ int rung_h696_mixed() {
     const uint32_t tpc_cmd_v = env_u32("GAUDI_H696_TPC_CMD", 0x1F);
     const uint32_t tpc_so_index = env_u32("GAUDI_H696_TPC_SO_INDEX", 0u);
     const uint32_t tpc_so_msg   = env_u32("GAUDI_H696_TPC_SO_MSG", 0u);
+    const uint32_t reps         = env_u32("GAUDI_H696_REPS", 1u);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -26792,9 +26798,14 @@ int rung_h696_mixed() {
         printf("[H696 FAIL] GAUDI_H696_TPC_SO_INDEX must be <= 0xFFF\n");
         return 2;
     }
+    if (reps < 1u || reps > 8u) {
+        printf("[H696 FAIL] GAUDI_H696_REPS must be 1..8 — no submit made\n");
+        return 2;
+    }
     const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
-    if (tpc_cpus > 1u && (cell != "tpc" || h706_820)) {
-        printf("[H696 FAIL] GAUDI_H696_TPC_CPUS > 1 needs GAUDI_H696_CELL=tpc — no submit made\n");
+    if (tpc_cpus > 1u && (!do_tpc || h706_820)) {
+        printf("[H696 FAIL] GAUDI_H696_TPC_CPUS > 1 needs a TPC cell (tpc|mix|pdma_grp|pdma_sig) "
+               "— no submit made\n");
         return 2;
     }
     if (!do_mme && !do_tpc) {
@@ -26921,7 +26932,10 @@ int rung_h696_mixed() {
     // one global_hbm buffer carved: A | B | C | ta | tb | to | pdma_dst | kernel
     const size_t pdma_dst_off = 3 * t_bytes;
     const size_t kernel_off   = pdma_dst_off + 4096u;
-    const size_t op_bytes     = kernel_off + 0x20000u;  // kernel .text room
+    // ta/tb/to/pdma_dst/k live at op_dev + mme_op_bytes + ..., so the operand
+    // region is the MME block PLUS the trailing carve (the old form sized only
+    // the carve and overran the allocation).
+    const size_t op_bytes     = mme_op_bytes + kernel_off + 0x20000u;  // A|B|C + carve + kernel .text room
     const bool op_ok = alloc_buf(gp, op_bytes, &opbuf) == 0 && opbuf != nullptr && buf_info(opbuf, &op_bi) == 0 &&
                        op_bi.device_address != 0;
     if (!op_ok) {
@@ -27626,8 +27640,14 @@ int rung_h696_mixed() {
         rel.target_value          = tw_target;
         rel.rel_so_set            = 1;
         rel.allocate_so_set       = 0;
-        rel.num_engine_group_type = 1;
-        rel.engine_group_type[0]  = (uint8_t) (emit_mme ? SCHED_GROUP_MME_COMPUTE : SCHED_GROUP_TPC_COMPUTE);
+        // addAllocBarrierForLaunch passes the SAME group array to both barriers,
+        // so the release-only barrier must name the dispatch's groups too (with
+        // ngrp == 1 this is the identical byte the old single-group form emitted).
+        rel.num_engine_group_type = ngrp;
+        if (emit_mme)            rel.engine_group_type[0] = (uint8_t) SCHED_GROUP_MME_COMPUTE;
+        if (emit_tpc)            rel.engine_group_type[1] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+        if (do_pdma_grp)         rel.engine_group_type[2] = (uint8_t) SCHED_GROUP_PDMA_TX_DATA;
+        if (cell == "tpc" || h706_820) { rel.engine_group_type[0] = (uint8_t) SCHED_GROUP_TPC_COMPUTE; }
         np += ecb::build_alloc_barrier_v2(prog + np, sizeof(prog) - np, rel);
     }
     // PDMA packets inside the same program
@@ -27682,41 +27702,17 @@ int rung_h696_mixed() {
             printf("[H1222] TPC SOB read failed\n");
         }
     }
-    memcpy(P + off, prog, np);
-    const uint32_t pi = off + np;
-    const int lrc = stream_submit(st, pi, sub_a);
-    printf("[H696] launch submit rc=%d pi=%u (%u B program at +0x%x)\n", lrc, pi, np, off);
-    if (lrc != 0) {
-        printf("[H696 FAIL] launch submit rejected — no dispatch made\n");
+    // one-credit contract: mme/tpc/mix/pdma_grp expect exactly the barrier (1);
+    // pdma_sig expects barrier + its own signal (2)
+    const unsigned expect_credits = 1u + (do_pdma_sig ? 1u : 0u);
+    // a program larger than one scheduler chunk can never be placed without
+    // straddling it -- fail before any launch
+    if (np > align) {
+        printf("[H696 FAIL] program %u B exceeds cmd_align %u B\n", np, align);
         return finish(1);
     }
 
-    // ---- 7. completion: exactly ONE credit expected from the barrier --------
-    const auto ws = std::chrono::steady_clock::now();
-    const int lw = cg_wait(cg, target + 1, 5000000);  // target += 1 for the barrier
-    const unsigned long long wall = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - ws).count();
-    printf("[H696] barrier wait rc=%d (target %u) wall %llu us\n", lw, target + 1, wall);
-    // probe forward: how many extra credits does the program produce?
-    unsigned extra = 0;
-    for (unsigned k = 2; k <= 6; k++) {
-        const bool got = cg_wait(cg, target + k, 1500000) == 0;
-        printf("[H696] credit +%u: %s\n", k - 1, got ? "arrived" : "TIMEOUT");
-        if (!got) break;
-        extra++;
-    }
-    target += 1 + extra;
-    if (sob_witness && sob_before_ok) {
-        uint32_t sob_after = 0;
-        if (ggml::gaudi::detail::mme_sob_read(fd, tpc_sob32, &sob_after)) {
-            printf("[H1222] TPC SOB dcore=0 index=0x%x addr=0x%08x before=%u after=%u delta=%d\n", tpc_so_index,
-                   tpc_sob32, sob_before, sob_after, (int) ((int64_t) sob_after - (int64_t) sob_before));
-        } else {
-            printf("[H1222] TPC SOB read failed\n");
-        }
-    }
-
-    // ---- 8. byte-check every destination (via pdma_rx d2h) ------------------
+    // ---- 8. the readback helper (pdma_rx d2h) -------------------------------
     unsigned rx_off = 0;
     uint64_t rx_target = 0;
     auto rx_d2h = [&](uint64_t src_va, uint8_t * dst, size_t bytes, const char * tag) -> bool {
@@ -27774,68 +27770,176 @@ int rung_h696_mixed() {
 
     int  rc          = 0;
     bool any_vacuous = false;
-    if (do_mme) {
-        std::vector<uint16_t> got((size_t) M * N, 0);
-        const bool rok = rx_d2h(c_va, (uint8_t *) got.data(), c_bytes, "C-out");
-        size_t sentinel = 0, exact = 0, wrong = 0;
-        double se = 0, ss = 0, max_abs = 0, max_ref = 0;
-        for (size_t i = 0; i < got.size(); i++) {
-            if (got[i] == 0x7E00u) sentinel++;
-            const double d = (double) ggml_fp16_to_fp32(got[i]) - (double) ref[i];
-            if (got[i] == ggml_fp32_to_fp16(ref[i])) exact++;
-            else if (!std::isnan(ggml_fp16_to_fp32(got[i]))) wrong++;
-            se += d * d;
-            ss += (double) ref[i] * (double) ref[i];
-            max_abs = std::max(max_abs, std::fabs(d));
-            max_ref = std::max(max_ref, std::fabs((double) ref[i]));
+    struct dest_result {
+        bool mme_ok  = true;
+        bool tpc_ok  = true;
+        bool pdma_ok = true;
+        bool all_ok() const { return mme_ok && tpc_ok && pdma_ok; }
+    };
+    // byte-check every active destination (same verification as the single-launch
+    // rung; called on every repetition so a stub launch cannot pass on stale data)
+    auto check_dests = [&]() -> dest_result {
+        dest_result dr;
+        if (do_mme) {
+            std::vector<uint16_t> got((size_t) M * N, 0);
+            const bool rok = rx_d2h(c_va, (uint8_t *) got.data(), c_bytes, "C-out");
+            size_t sentinel = 0, exact = 0, wrong = 0;
+            double se = 0, ss = 0, max_abs = 0, max_ref = 0;
+            for (size_t i = 0; i < got.size(); i++) {
+                if (got[i] == 0x7E00u) sentinel++;
+                const double d = (double) ggml_fp16_to_fp32(got[i]) - (double) ref[i];
+                if (got[i] == ggml_fp32_to_fp16(ref[i])) exact++;
+                else if (!std::isnan(ggml_fp16_to_fp32(got[i]))) wrong++;
+                se += d * d;
+                ss += (double) ref[i] * (double) ref[i];
+                max_abs = std::max(max_abs, std::fabs(d));
+                max_ref = std::max(max_ref, std::fabs((double) ref[i]));
+            }
+            const double nmse = ss > 0 ? se / ss : -1.0;
+            dr.mme_ok = rok && sentinel < got.size() && exact + wrong > 0 && nmse < 1e-3;
+            printf("[H696] MME C: %s readback=%d stored=%zu/%zu exact=%zu wrong=%zu nmse=%.3e max_abs=%.4g\n",
+                   dr.mme_ok ? "NONVACUOUS-MATCH" : (sentinel == got.size() ? "VACUOUS (all pre-fill)" : "MISMATCH"),
+                   (int) rok, got.size() - sentinel, got.size(), exact, wrong, nmse, max_abs);
+            if (sentinel == got.size()) any_vacuous = true;
+            if (!dr.mme_ok) rc = 1;
         }
-        const double nmse = ss > 0 ? se / ss : -1.0;
-        const bool mme_ok = rok && sentinel < got.size() && exact + wrong > 0 && nmse < 1e-3;
-        printf("[H696] MME C: %s readback=%d stored=%zu/%zu exact=%zu wrong=%zu nmse=%.3e max_abs=%.4g\n",
-               mme_ok ? "NONVACUOUS-MATCH" : (sentinel == got.size() ? "VACUOUS (all pre-fill)" : "MISMATCH"),
-               (int) rok, got.size() - sentinel, got.size(), exact, wrong, nmse, max_abs);
-        if (sentinel == got.size()) any_vacuous = true;
-        if (!mme_ok) rc = 1;
-    }
-    if (do_tpc) {
-        std::vector<float> got(tn, 0);
-        const bool rok = rx_d2h(to_va, (uint8_t *) got.data(), t_bytes, "to-out");
-        size_t hits = 0, vac = 0;
-        for (uint32_t i = 0; i < tn; i++) {
-            if (std::fabs(got[i] - 3.75f) < 1e-3f) hits++;
-            if (got[i] == -1.0f) vac++;
+        if (do_tpc) {
+            std::vector<float> got(tn, 0);
+            const bool rok = rx_d2h(to_va, (uint8_t *) got.data(), t_bytes, "to-out");
+            size_t hits = 0, vac = 0;
+            for (uint32_t i = 0; i < tn; i++) {
+                if (std::fabs(got[i] - 3.75f) < 1e-3f) hits++;
+                if (got[i] == -1.0f) vac++;
+            }
+            dr.tpc_ok = rok && hits == tn;
+            printf("[H696] TPC to: %s readback=%d hits=%zu/%u vacuous=%zu (want 3.75)\n",
+                   dr.tpc_ok ? "NONVACUOUS-MATCH" : (vac == tn ? "VACUOUS (all -1.0 pre-fill)" : "MISMATCH"), (int) rok, hits, tn, vac);
+            if (vac == tn) any_vacuous = true;
+            if (!dr.tpc_ok) rc = 1;
         }
-        const bool tpc_ok = rok && hits == tn;
-        printf("[H696] TPC to: %s readback=%d hits=%zu/%u vacuous=%zu (want 3.75)\n",
-               tpc_ok ? "NONVACUOUS-MATCH" : (vac == tn ? "VACUOUS (all -1.0 pre-fill)" : "MISMATCH"), (int) rok, hits, tn, vac);
-        if (vac == tn) any_vacuous = true;
-        if (!tpc_ok) rc = 1;
-    }
-    if (do_pdma_grp || do_pdma_sig) {
-        std::vector<uint8_t> got(4096, 0);
-        const bool rok = rx_d2h(pdma_dst_va, got.data(), 4096, "pdma-out");
-        size_t hits = 0, vac = 0;
-        for (size_t i = 0; i < got.size(); i++) {
-            if (got[i] == pdma_src[i]) hits++;
-            if (got[i] == 0xA5u) vac++;
+        if (do_pdma_grp || do_pdma_sig) {
+            std::vector<uint8_t> got(4096, 0);
+            const bool rok = rx_d2h(pdma_dst_va, got.data(), 4096, "pdma-out");
+            size_t hits = 0, vac = 0;
+            for (size_t i = 0; i < got.size(); i++) {
+                if (got[i] == pdma_src[i]) hits++;
+                if (got[i] == 0xA5u) vac++;
+            }
+            dr.pdma_ok = rok && hits == got.size();
+            printf("[H696] PDMA dst: %s readback=%d hits=%zu/%zu vacuous=%zu\n",
+                   dr.pdma_ok ? "NONVACUOUS-MATCH" : (vac == got.size() ? "VACUOUS (all 0xA5 pre-fill)" : "MISMATCH"), (int) rok, hits,
+                   got.size(), vac);
+            if (vac == got.size()) any_vacuous = true;
+            if (!dr.pdma_ok) rc = 1;
         }
-        const bool pdma_ok = rok && hits == got.size();
-        printf("[H696] PDMA dst: %s readback=%d hits=%zu/%zu vacuous=%zu\n",
-               pdma_ok ? "NONVACUOUS-MATCH" : (vac == got.size() ? "VACUOUS (all 0xA5 pre-fill)" : "MISMATCH"), (int) rok, hits,
-               got.size(), vac);
-        if (vac == got.size()) any_vacuous = true;
-        if (!pdma_ok) rc = 1;
-    }
+        return dr;
+    };
 
-    // one-credit contract: mme/tpc/mix/pdma_grp expect exactly the barrier (1);
-    // pdma_sig expects barrier + its own signal (2)
-    const unsigned expect_credits = 1u + (do_pdma_sig ? 1u : 0u);
-    const unsigned got_credits    = 1u + extra;
-    const bool     one_credit     = (lw == 0) && (got_credits == expect_credits);
-    printf("[H696] VERDICT cell=%s: bar_wait=%d credits=%u (expect %u) vacuous=%d "
-           "-> %s\n",
-           cell.c_str(), lw, got_credits, expect_credits, any_vacuous ? 1 : 0,
-           (one_credit && !any_vacuous && rc == 0) ? "RETIRES" : "CLOSE");
+    // ---- 7. launch (once, or reps times in one scal session) ----------------
+    const bool multi = reps > 1u;
+    for (uint32_t rep = 0; rep < reps; ++rep) {
+        if (rep > 0) {
+            // the previous launch consumed the sentinels -- re-fill them
+            bool refill_ok = true;
+            if (do_mme) {
+                refill_ok = refill_ok && pdma_h2d((const uint8_t *) c16.data(), c_va, (uint32_t) c_bytes, "C-in");
+            }
+            if (do_tpc) {
+                refill_ok = refill_ok && pdma_h2d((const uint8_t *) to_in.data(), to_va, (uint32_t) t_bytes, "to-in");
+            }
+            if (do_pdma_grp || do_pdma_sig) {
+                refill_ok = refill_ok && pdma_h2d(pdma_init.data(), pdma_dst_va, 4096, "pdma-in");
+            }
+            if (!refill_ok) {
+                printf("[H696 FAIL] rep %u/%u sentinel re-fill did not land — no launch\n", rep + 1, reps);
+                return finish(1);
+            }
+            // the PDMA source is the stage window: pdma_h2d just overwrote it
+            if (do_pdma_grp || do_pdma_sig) {
+                memcpy(S, pdma_src.data(), 4096);
+            }
+        }
+        // h1222 phase 5: a program that would straddle a scheduler chunk gets a
+        // NOP pad first (the same pattern pdma_h2d's place() uses)
+        if ((off % align) + np > align) {
+            const unsigned rem = align - (off % align);
+            memset(P + off, 0, rem);
+            if (rem >= 4) {
+                const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                memcpy(P + off, &nop, 4);
+            }
+            off += rem;
+        }
+        if (off + np > CCB_BYTES) {
+            printf("[H696 FAIL] program %u B at +0x%x exceeds cmd ring %u B\n", np, off, CCB_BYTES);
+            return finish(1);
+        }
+        memcpy(P + off, prog, np);
+        const uint32_t pi = off + np;
+        const int lrc = stream_submit(st, pi, sub_a);
+        printf("[H696] launch submit rc=%d pi=%u (%u B program at +0x%x)\n", lrc, pi, np, off);
+        off += np;
+        if (lrc != 0) {
+            printf("[H696 FAIL] launch submit rejected — no dispatch made\n");
+            return finish(1);
+        }
+
+        if (rep + 1u < reps) {
+            // ---- 7a. intermediate rep: exactly expect_credits, then re-check --
+            const auto ws = std::chrono::steady_clock::now();
+            const int lw = cg_wait(cg, target + expect_credits, 5000000);
+            const unsigned long long wall = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - ws).count();
+            target += expect_credits;
+            const dest_result dr = check_dests();
+            printf("[H1222] rep %u/%u: bar_wait=%d wall=%llu us mme_ok=%d tpc_ok=%d pdma_ok=%d\n", rep + 1, reps,
+                   lw, wall, dr.mme_ok ? 1 : 0, dr.tpc_ok ? 1 : 0, dr.pdma_ok ? 1 : 0);
+            if (lw != 0 || !dr.all_ok()) {
+                printf("[H696] VERDICT cell=%s: rep %u/%u bar_wait=%d mme_ok=%d tpc_ok=%d pdma_ok=%d -> CLOSE\n",
+                       cell.c_str(), rep + 1, reps, lw, dr.mme_ok ? 1 : 0, dr.tpc_ok ? 1 : 0, dr.pdma_ok ? 1 : 0);
+                return finish(1);
+            }
+            continue;
+        }
+
+        // ---- 7b. final rep: the single-launch completion contract -------------
+        const auto ws = std::chrono::steady_clock::now();
+        const int lw = cg_wait(cg, target + 1, 5000000);  // target += 1 for the barrier
+        const unsigned long long wall = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - ws).count();
+        printf("[H696] barrier wait rc=%d (target %u) wall %llu us\n", lw, target + 1, wall);
+        // probe forward: how many extra credits does the program produce?
+        unsigned extra = 0;
+        for (unsigned k = 2; k <= 6; k++) {
+            const bool got = cg_wait(cg, target + k, 1500000) == 0;
+            printf("[H696] credit +%u: %s\n", k - 1, got ? "arrived" : "TIMEOUT");
+            if (!got) break;
+            extra++;
+        }
+        target += 1 + extra;
+        if (sob_witness && sob_before_ok) {
+            uint32_t sob_after = 0;
+            if (ggml::gaudi::detail::mme_sob_read(fd, tpc_sob32, &sob_after)) {
+                printf("[H1222] TPC SOB dcore=0 index=0x%x addr=0x%08x before=%u after=%u delta=%d\n", tpc_so_index,
+                       tpc_sob32, sob_before, sob_after, (int) ((int64_t) sob_after - (int64_t) sob_before));
+            } else {
+                printf("[H1222] TPC SOB read failed\n");
+            }
+        }
+
+        // ---- 8. byte-check every destination (via pdma_rx d2h) --------------
+        const dest_result dr = check_dests();
+        if (multi) {
+            printf("[H1222] rep %u/%u: bar_wait=%d wall=%llu us mme_ok=%d tpc_ok=%d pdma_ok=%d\n", rep + 1, reps,
+                   lw, wall, dr.mme_ok ? 1 : 0, dr.tpc_ok ? 1 : 0, dr.pdma_ok ? 1 : 0);
+        }
+        const unsigned got_credits = 1u + extra;
+        const bool     one_credit  = (lw == 0) && (got_credits == expect_credits);
+        printf("[H696] VERDICT cell=%s: bar_wait=%d credits=%u (expect %u) vacuous=%d "
+               "-> %s\n",
+               cell.c_str(), lw, got_credits, expect_credits, any_vacuous ? 1 : 0,
+               (one_credit && !any_vacuous && rc == 0) ? "RETIRES" : "CLOSE");
+    }
     return finish(rc);
 }
 
