@@ -26807,6 +26807,17 @@ int rung_h696_mixed() {
     //                          after the first re-fills the sentinel destinations
     //                          via PDMA before the next launch; reps > 1 is the
     //                          4-back-to-back mixed-submissions test.
+    //   GAUDI_H696_H2D         where every H2D copy is staged (default 0). 0 =
+    //                          compute0 exactly as recorded. 1 = scal's dedicated
+    //                          pdma_tx stream (pdma_tx0, else pdma_tx), waited on
+    //                          pdma_tx_completion_queue0. After a compute barrier
+    //                          cycle on compute0 a PDMA signal_to_cg stops crediting
+    //                          compute_completion_queue0 (h1222 ladder5, §11.185),
+    //                          which killed the 4-rep C-in refill; H2D=1 moves the
+    //                          staging off that queue. The launch program and every
+    //                          d2h readback stay on compute0 / pdma_rx0. A bare run
+    //                          (knob unset) is byte- and log-identical to the
+    //                          recorded arms.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
@@ -26815,6 +26826,9 @@ int rung_h696_mixed() {
     const uint32_t tpc_so_index = env_u32("GAUDI_H696_TPC_SO_INDEX", 0u);
     const uint32_t tpc_so_msg   = env_u32("GAUDI_H696_TPC_SO_MSG", 0u);
     const uint32_t reps         = env_u32("GAUDI_H696_REPS", 1u);
+    const uint32_t h2d          = env_u32("GAUDI_H696_H2D", 0u);
+    const char *   h2d_env      = getenv("GAUDI_H696_H2D");
+    const bool     h2d_set      = h2d_env != nullptr && h2d_env[0] != '\0';
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -26829,6 +26843,10 @@ int rung_h696_mixed() {
     }
     if (reps < 1u || reps > 8u) {
         printf("[H696 FAIL] GAUDI_H696_REPS must be 1..8 — no submit made\n");
+        return 2;
+    }
+    if (h2d > 1u) {
+        printf("[H696 FAIL] GAUDI_H696_H2D must be 0|1\n");
         return 2;
     }
     const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
@@ -26934,7 +26952,8 @@ int rung_h696_mixed() {
     void * hp = nullptr, * dp = nullptr, * gp = nullptr;
     void * ccb = nullptr, * stage = nullptr, * region = nullptr, * opbuf = nullptr;
     void * ccb_rx = nullptr;
-    scal_buffer_info ccb_bi{}, stage_bi{}, reg_bi{}, op_bi{}, ccb_rx_bi{};
+    void * ccb_tx = nullptr;  // h1222 ladder6: the H2D-on-pdma_tx command ring (GAUDI_H696_H2D=1)
+    scal_buffer_info ccb_bi{}, stage_bi{}, reg_bi{}, op_bi{}, ccb_rx_bi{}, ccb_tx_bi{};
     // MME operands: A 512x256, B 256x256, C 512x256, f16, from scal's global_hbm.
     // TPC operands: ta/tb/to 256 f32 each + kernel .text, from global_hbm too.
     const uint32_t M = 512, N = 256, K = 256;
@@ -26957,6 +26976,18 @@ int rung_h696_mixed() {
     if (!base_ok) {
         printf("[H696 FAIL] scal pool/buffers — no submit made\n");
         return finish(1);
+    }
+    // h1222 ladder6: GAUDI_H696_H2D=1 stages H2D on scal's dedicated pdma_tx
+    // stream, whose command ring is a third host_shared buffer (the pdma_rx
+    // pattern). Allocated before any submit.
+    if (h2d != 0) {
+        const bool tx_alloc_ok = alloc_buf(hp, CCB_BYTES, &ccb_tx) == 0 && ccb_tx != nullptr &&
+                                 buf_info(ccb_tx, &ccb_tx_bi) == 0 && ccb_tx_bi.host_address != nullptr;
+        if (!tx_alloc_ok) {
+            printf("[H696 FAIL] H2D=1 needs the pdma_tx stream / completion group — no submit made\n");
+            return finish(1);
+        }
+        memset(ccb_tx_bi.host_address, 0, CCB_BYTES);
     }
     // one global_hbm buffer carved: A | B | C | ta | tb | to | pdma_dst | kernel
     const size_t pdma_dst_off = 3 * t_bytes;
@@ -27005,6 +27036,35 @@ int rung_h696_mixed() {
            rx_ok ? "READY" : "unavailable");
     if (!rx_ok) {
         printf("[H696] WARNING: no pdma_rx d2h; destination readback unavailable\n");
+    }
+
+    // ---- 3a. h1222 ladder6: the dedicated H2D (pdma_tx) stream --------------
+    // §11.185: after a compute barrier cycle on compute0 a PDMA signal_to_cg
+    // stops crediting compute_completion_queue0, so the per-rep refill died.
+    // GAUDI_H696_H2D=1 stages every H2D copy on scal's own tx stream instead;
+    // the launch program and every d2h readback stay on compute0 / pdma_rx0.
+    void * st_tx = nullptr, * cg_tx = nullptr;
+    h295_scal_cg_info     cgi_tx{};
+    h295_scal_stream_info si_tx{};
+    const char * tx_name = nullptr;
+    if (h2d != 0) {
+        if (get_stream(sh, "pdma_tx0", &st_tx) == 0 && st_tx != nullptr) {
+            tx_name = "pdma_tx0";
+        } else if (get_stream(sh, "pdma_tx", &st_tx) == 0 && st_tx != nullptr) {
+            tx_name = "pdma_tx";
+        }
+        const bool tx_ok = tx_name != nullptr && stream_prio(st_tx, 1) == 0 && stream_setbuf(st_tx, ccb_tx) == 0 &&
+                           stream_info(st_tx, &si_tx) == 0 &&
+                           get_cg(sh, "pdma_tx_completion_queue0", &cg_tx) == 0 && cg_tx != nullptr &&
+                           cg_info(cg_tx, &cgi_tx) == 0;
+        if (!tx_ok) {
+            printf("[H696 FAIL] H2D=1 needs the pdma_tx stream / completion group — no submit made\n");
+            return finish(1);
+        }
+        printf("[H1222] H2D stream: %s cg idx=%u cur=%llu\n", tx_name, cgi_tx.index_in_scheduler,
+               (unsigned long long) cgi_tx.current_value);
+    } else if (h2d_set) {
+        printf("[H1222] H2D stream: compute0\n");
     }
 
     // cluster completions (the vendor target = force_order + sum(numCompletions))
@@ -27465,8 +27525,16 @@ int rung_h696_mixed() {
     // ---- 5. the compute0 ring + publish -------------------------------------
     uint8_t * P = (uint8_t *) ccb_bi.host_address;
     uint8_t * S = (uint8_t *) stage_bi.host_address;
+    uint8_t * T = h2d != 0 ? (uint8_t *) ccb_tx_bi.host_address : nullptr;  // ladder6: the tx ring
     memset(P, 0, CCB_BYTES);
     unsigned off = 0, target = 0, nr = 0;
+    // h1222 ladder6: the tx stream's own ring offset/alignment state (H2D=1).
+    // The wait counter seeds from the CG's own current value, as the shipped
+    // scal-copy path does (gaudi-scal-stream.cpp:1285 `ch.target = ch.cgi.current_value`);
+    // compute0's `target` is left at 0, exactly as the recorded arms run it.
+    unsigned tx_off = 0, tx_target = h2d != 0 ? (unsigned) cgi_tx.current_value : 0u;
+    const unsigned tx_align = (h2d != 0 && si_tx.command_alignment != 0) ? si_tx.command_alignment : 256u;
+    const unsigned tx_sub   = (h2d != 0 && si_tx.submission_alignment != 0) ? si_tx.submission_alignment : 1u;
     const unsigned align = si.command_alignment != 0 ? si.command_alignment : 256u;
     const unsigned sub_a = si.submission_alignment != 0 ? si.submission_alignment : 1u;
     const unsigned psz   = (unsigned) sizeof(h295_pdma_pkt);
@@ -27475,6 +27543,52 @@ int rung_h696_mixed() {
         while (c < len) {
             const uint32_t n = (uint32_t) std::min<size_t>(STAGE_BYTES, (size_t) len - c);
             memcpy(S, src + c, n);
+            if (h2d != 0) {
+                // h1222 ladder6: the same packet pair on scal's dedicated tx
+                // stream/ring. The stream name selects the channel; the packet
+                // group stays SCHED_GROUP_PDMA_TX_DATA. `nr` is shared, so the
+                // log reads as one sequence across both streams.
+                auto place_tx = [&]() {
+                    if ((tx_off % tx_align) + psz <= tx_align) {
+                        return;
+                    }
+                    const unsigned rem = tx_align - (tx_off % tx_align);
+                    memset(T + tx_off, 0, rem);
+                    if (rem >= 4) {
+                        const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                        memcpy(T + tx_off, &nop, 4);
+                    }
+                    tx_off += rem;
+                };
+                place_tx();
+                h295_pdma_pkt * tt = (h295_pdma_pkt *) (T + tx_off);
+                memset(tt, 0, psz);
+                tt->d0            = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_TX_DATA << 5);
+                tt->d1            = 1u << 18;
+                tt->src_addr      = stage_bi.device_address;
+                tt->dst_addr      = dst + c;
+                tt->transfer_size = n;
+                tx_off += psz;
+                place_tx();
+                h295_pdma_pkt * tsig = (h295_pdma_pkt *) (T + tx_off);
+                memset(tsig, 0, psz);
+                tsig->d0       = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_TX_DATA << 5) | (1u << 10);
+                tsig->d1       = 1u << 18;
+                tsig->pay_addr = cgi_tx.index_in_scheduler;
+                tx_off += psz;
+                ++tx_target;
+                const int  trc = stream_submit(st_tx, tx_off, tx_sub);
+                const int  tw  = (trc == 0) ? cg_wait(cg_tx, tx_target, 5000000) : -99;
+                const bool tok = (trc == 0 && tw == 0);
+                printf("[H696] pdma %-8s #%u dst=0x%llx+0x%05x len=%u submit=%d wait=%d\n", tag, nr,
+                       (unsigned long long) dst, c, n, trc, tw);
+                nr++;
+                if (!tok) {
+                    return false;
+                }
+                c += n;
+                continue;
+            }
             auto place = [&]() {
                 if ((off % align) + psz <= align) {
                     return;
