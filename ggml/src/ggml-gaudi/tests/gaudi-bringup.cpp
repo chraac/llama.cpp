@@ -26818,6 +26818,32 @@ int rung_h696_mixed() {
     //                          d2h readback stay on compute0 / pdma_rx0. A bare run
     //                          (knob unset) is byte- and log-identical to the
     //                          recorded arms.
+    //   GAUDI_H696_LIFECYCLE   the ALLOC_BARRIER_V2 lifecycle (default 0 = the E1
+    //                          form as recorded: leading alloc(allocate_so_set=1,
+    //                          rel_so_set=0) + trailing release(0,1)). 1 = the
+    //                          vendor's per-launch form: ONE leading
+    //                          alloc(allocate_so_set=1, rel_so_set=1) and NO
+    //                          trailing release barrier at all
+    //                          (recipe_launcher.cpp:1403
+    //                          addAllocBarrierForLaunch(allocSoSet=true,
+    //                          relSoSet=true); scal_stream_compute.cpp:124-130).
+    //                          The firmware's combo table
+    //                          (gaudi2_arc_sched_packets.h:588-638,
+    //                          sched_arc_cmd_alloc_barrier_v2_t) says
+    //                          allocate|rel `1 1` = "Single command handles
+    //                          BARRIER + SO SET allocation + FREEing", while the
+    //                          E1 form's `1 0` + `0 1` is two commands. Accepts
+    //                          0|1; everything else (target, group arrays,
+    //                          dispatches, DISPATCH_BARRIER, FENCE_INC, PDMA)
+    //                          is identical.
+    //   GAUDI_H696_REP_ALIGN   0 = each rep's program is appended right after the
+    //                          previous one (as recorded). 1 = before every rep's
+    //                          program placement NOP-pad the compute0 ring up to
+    //                          the next command_alignment (256-B) boundary, so
+    //                          each rep starts a fresh scheduler chunk (ladder-6's
+    //                          rep-2 program landed at +0x5c, inside rep 1's
+    //                          256-B chunk). Harmless at reps == 1 / off == 0.
+    //                          Accepts 0|1.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
@@ -26829,6 +26855,8 @@ int rung_h696_mixed() {
     const uint32_t h2d          = env_u32("GAUDI_H696_H2D", 0u);
     const char *   h2d_env      = getenv("GAUDI_H696_H2D");
     const bool     h2d_set      = h2d_env != nullptr && h2d_env[0] != '\0';
+    const uint32_t lifecycle    = env_u32("GAUDI_H696_LIFECYCLE", 0u);
+    const uint32_t rep_align    = env_u32("GAUDI_H696_REP_ALIGN", 0u);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -26847,6 +26875,14 @@ int rung_h696_mixed() {
     }
     if (h2d > 1u) {
         printf("[H696 FAIL] GAUDI_H696_H2D must be 0|1\n");
+        return 2;
+    }
+    if (lifecycle > 1u) {
+        printf("[H696 FAIL] GAUDI_H696_LIFECYCLE must be 0|1\n");
+        return 2;
+    }
+    if (rep_align > 1u) {
+        printf("[H696 FAIL] GAUDI_H696_REP_ALIGN must be 0|1\n");
         return 2;
     }
     const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
@@ -27730,7 +27766,11 @@ int rung_h696_mixed() {
         ecb::alloc_barrier a{};
         a.comp_group_index      = cgi.index_in_scheduler;
         a.target_value          = tw_target;
-        a.rel_so_set            = h727_nop7 ? 1 : 0;  // h727: production is one alloc(rel=1,alloc=1) call
+        // h1222 ladder7: GAUDI_H696_LIFECYCLE=1 is the vendor's per-launch
+        // combo allocate_so_set=1 | rel_so_set=1 (recipe_launcher.cpp:1403),
+        // which frees the SO set inside the barrier itself; the trailing
+        // release-only barrier is then not emitted at all.
+        a.rel_so_set            = (h727_nop7 || lifecycle != 0) ? 1 : 0;  // h727: production is one alloc(rel=1,alloc=1) call
         a.allocate_so_set       = 1;
         a.num_engine_group_type = abn;
         if (abn > 0) {
@@ -27776,8 +27816,9 @@ int rung_h696_mixed() {
         np += ecb::build_dispatch_barrier(prog + np, sizeof(prog) - np, db);
     }
     np += ecb::build_fence_inc_immediate(prog + np, sizeof(prog) - np);
-    // trailing release-only barrier (the E1 lifecycle)
-    {
+    // trailing release-only barrier (the E1 lifecycle). GAUDI_H696_LIFECYCLE=1
+    // drops it entirely: the leading alloc(1,1) already freed the SO set.
+    if (lifecycle == 0) {
         ecb::alloc_barrier rel{};
         rel.comp_group_index      = cgi.index_in_scheduler;
         rel.target_value          = tw_target;
@@ -28001,6 +28042,23 @@ int rung_h696_mixed() {
             if (do_pdma_grp || do_pdma_sig) {
                 memcpy(S, pdma_src.data(), 4096);
             }
+        }
+        // h1222 ladder7: GAUDI_H696_REP_ALIGN=1 starts every rep's program at a
+        // fresh scheduler chunk (ladder-6's rep-2 program landed at +0x5c, i.e.
+        // inside rep 1's 256-B chunk). Harmless at off == 0 / reps == 1.
+        if (rep_align != 0 && (off % align) != 0) {
+            const unsigned rem = align - (off % align);
+            if (off + rem > CCB_BYTES) {
+                printf("[H696 FAIL] program %u B at +0x%x + align pad %u exceeds cmd ring %u B\n", np, off,
+                       rem, CCB_BYTES);
+                return finish(1);
+            }
+            memset(P + off, 0, rem);
+            if (rem >= 4) {
+                const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                memcpy(P + off, &nop, 4);
+            }
+            off += rem;
         }
         // h1222 phase 5: a program that would straddle a scheduler chunk gets a
         // NOP pad first (the same pattern pdma_h2d's place() uses)
