@@ -26844,6 +26844,22 @@ int rung_h696_mixed() {
     //                          rep-2 program landed at +0x5c, inside rep 1's
     //                          256-B chunk). Harmless at reps == 1 / off == 0.
     //                          Accepts 0|1.
+    //   GAUDI_H696_B2B          the ALLOC_BARRIER_V2 back-to-back fence bit
+    //                          (default 0 = the recorded bytes). 1 sets
+    //                          b2b_exec_with_no_fence on the LEADING alloc
+    //                          barrier ONLY (both lifecycle forms); the trailing
+    //                          release barrier, when present, is untouched.
+    //                          Firmware header
+    //                          (gaudi2_arc_sched_packets.h:616-619,
+    //                          sched_arc_cmd_alloc_barrier_v2_t): "0: Default:
+    //                          B2B List Execution is FENCED via SM for all-Engine
+    //                          idleness; 1: B2B List Execution will happen with no
+    //                          FENCE". Our emitter already carries the bit
+    //                          (gaudi-ecb-list.h:219; gaudi-ecb-list.cpp:241 emits
+    //                          it at bit 25); the rung never set it. Accepts 0|1;
+    //                          the discriminator for the ladder-7 finding (a
+    //                          second launch credits and the MME re-runs, but the
+    //                          24-engine TPC static ECB list does not execute again).
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
@@ -26857,6 +26873,7 @@ int rung_h696_mixed() {
     const bool     h2d_set      = h2d_env != nullptr && h2d_env[0] != '\0';
     const uint32_t lifecycle    = env_u32("GAUDI_H696_LIFECYCLE", 0u);
     const uint32_t rep_align    = env_u32("GAUDI_H696_REP_ALIGN", 0u);
+    const uint32_t b2b          = env_u32("GAUDI_H696_B2B", 0u);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -26883,6 +26900,10 @@ int rung_h696_mixed() {
     }
     if (rep_align > 1u) {
         printf("[H696 FAIL] GAUDI_H696_REP_ALIGN must be 0|1\n");
+        return 2;
+    }
+    if (b2b > 1u) {
+        printf("[H696 FAIL] GAUDI_H696_B2B must be 0|1\n");
         return 2;
     }
     const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
@@ -27772,6 +27793,10 @@ int rung_h696_mixed() {
         // release-only barrier is then not emitted at all.
         a.rel_so_set            = (h727_nop7 || lifecycle != 0) ? 1 : 0;  // h727: production is one alloc(rel=1,alloc=1) call
         a.allocate_so_set       = 1;
+        // GAUDI_H696_B2B=1: the firmware's "no FENCE" back-to-back bit
+        // (gaudi2_arc_sched_packets.h:616-619) on the LEADING alloc barrier only.
+        // At 0 the struct stays zero-initialized -> the recorded bytes.
+        if (b2b != 0) a.b2b_exec_with_no_fence = 1;
         a.num_engine_group_type = abn;
         if (abn > 0) {
             if (emit_mme) a.engine_group_type[0] = (uint8_t) SCHED_GROUP_MME_COMPUTE;
