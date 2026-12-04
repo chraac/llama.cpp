@@ -26974,6 +26974,30 @@ int rung_h696_mixed() {
     //                          the discriminator for the ladder-7 finding (a
     //                          second launch credits and the MME re-runs, but the
     //                          24-engine TPC static ECB list does not execute again).
+    //   GAUDI_H696_BARRIERS   0 = the program as recorded (leading
+    //                          ALLOC_BARRIER_V2, DISPATCH_BARRIER, FENCE_INC and the
+    //                          trailing release barrier). 1 = the barrier-less
+    //                          "Direct" program of GaudiInfer's runtime (its
+    //                          chained Direct MME/TPC runtime re-dispatches static
+    //                          TPC lists with NO alloc or dispatch barrier; each TPC
+    //                          descriptor completes on its own sync object,
+    //                          m_so = 0x80000001): UPDATE_RECIPE_BASE_V2 + the sched
+    //                          NOP + the DISPATCH_COMPUTE_ECB_LIST(s) only, for both
+    //                          lifecycle forms. prog_credits/expect_credits become 0
+    //                          (no barrier is left to credit). Firmware header
+    //                          (gaudi2_arc_sched_packets.h:625-632): the alloc
+    //                          barrier's num_engine_group_type "inserts QMAN
+    //                          FENCE_WAIT command in the QMAN interface to wait for
+    //                          the previous dispatch to be over". Accepts 0|1.
+    //   GAUDI_H696_WAIT       0 = wait on the completion group, as recorded. 1 =
+    //                          wait on the TPC descriptor's sync object instead
+    //                          (d.so.addr = smsync::sob_addr(0, TPC_SO_INDEX), the
+    //                          dcore-0 SOB); the expected delta per rep is the
+    //                          number of TPC engines on dcore 0 = min(tpc_cpus, 6)
+    //                          (engine i lives on dcore i/6). No CG credit exists
+    //                          without barriers, so the final rep skips the cg_wait
+    //                          and the extra-credit probe and the VERDICT is carried
+    //                          by the SOB wait rc. Accepts 0|1.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
@@ -26988,6 +27012,8 @@ int rung_h696_mixed() {
     const uint32_t lifecycle    = env_u32("GAUDI_H696_LIFECYCLE", 0u);
     const uint32_t rep_align    = env_u32("GAUDI_H696_REP_ALIGN", 0u);
     const uint32_t b2b          = env_u32("GAUDI_H696_B2B", 0u);
+    const uint32_t barriers     = env_u32("GAUDI_H696_BARRIERS", 0u);
+    const uint32_t wait         = env_u32("GAUDI_H696_WAIT", 0u);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -27018,6 +27044,14 @@ int rung_h696_mixed() {
     }
     if (b2b > 1u) {
         printf("[H696 FAIL] GAUDI_H696_B2B must be 0|1\n");
+        return 2;
+    }
+    if (barriers > 1u) {
+        printf("[H696 FAIL] GAUDI_H696_BARRIERS must be 0|1\n");
+        return 2;
+    }
+    if (wait > 1u) {
+        printf("[H696 FAIL] GAUDI_H696_WAIT must be 0|1\n");
         return 2;
     }
     const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
@@ -27897,7 +27931,8 @@ int rung_h696_mixed() {
         np += 8;
     }
     // ALLOC_BARRIER_V2: target + lifecycle. n=0 (vendor) / n=1 (E1) / n=ngrp.
-    {
+    // GAUDI_H696_BARRIERS=1 omits it entirely (the barrier-less Direct form).
+    if (barriers == 0) {
         ecb::alloc_barrier a{};
         a.comp_group_index      = cgi.index_in_scheduler;
         a.target_value          = tw_target;
@@ -27944,8 +27979,10 @@ int rung_h696_mixed() {
                      cell == "tpc820e" ? 256u : 0u, reg_core + TPC_DYN_OFF,
                      /*gc_nop*/ cell == "tpc820n" || cell == "tpc820n7" || cell == "tpc820n7k" || h748_3d);
     }
-    // DISPATCH_BARRIER: names the compute groups
-    {
+    // DISPATCH_BARRIER + FENCE_INC: omitted by GAUDI_H696_BARRIERS=1 (the
+    // barrier-less Direct form), keeping only the dispatches above.
+    if (barriers == 0) {
+        // DISPATCH_BARRIER: names the compute groups
         ecb::dispatch_barrier db{};
         db.num_engine_group_type = ngrp;
         if (emit_mme) db.engine_group_type[0] = (uint8_t) SCHED_GROUP_MME_COMPUTE;
@@ -27953,11 +27990,11 @@ int rung_h696_mixed() {
         if (do_pdma_grp) db.engine_group_type[2] = (uint8_t) SCHED_GROUP_PDMA_TX_DATA;
         if (cell == "tpc" || h706_820) { db.engine_group_type[0] = (uint8_t) SCHED_GROUP_TPC_COMPUTE; }
         np += ecb::build_dispatch_barrier(prog + np, sizeof(prog) - np, db);
+        np += ecb::build_fence_inc_immediate(prog + np, sizeof(prog) - np);
     }
-    np += ecb::build_fence_inc_immediate(prog + np, sizeof(prog) - np);
     // trailing release-only barrier (the E1 lifecycle). GAUDI_H696_LIFECYCLE=1
     // drops it entirely: the leading alloc(1,1) already freed the SO set.
-    if (lifecycle == 0) {
+    if (barriers == 0 && lifecycle == 0) {
         ecb::alloc_barrier rel{};
         rel.comp_group_index      = cgi.index_in_scheduler;
         rel.target_value          = tw_target;
@@ -27974,7 +28011,8 @@ int rung_h696_mixed() {
         np += ecb::build_alloc_barrier_v2(prog + np, sizeof(prog) - np, rel);
     }
     // PDMA packets inside the same program
-    uint32_t prog_credits = 1;  // the barrier contributes one CG credit
+    const uint32_t barrier_credits = barriers == 0 ? 1u : 0u;
+    uint32_t prog_credits = barrier_credits;  // the barrier contributes one CG credit
     auto put_pdma = [&](uint32_t group, bool signal, uint64_t src, uint64_t dst, uint32_t len) {
         h295_pdma_pkt * t = (h295_pdma_pkt *) (prog + np);
         memset(t, 0, psz);
@@ -28004,18 +28042,21 @@ int rung_h696_mixed() {
         put_pdma(SCHED_GROUP_PDMA_TX_DATA, /*signal*/ true, stage_bi.device_address, pdma_dst_va, 4096);
     }
 
-    printf("[H696] program %u B (barrier credits=%u, pdma-signal credits=%u):", np, 1u, prog_credits - 1u);
+    printf("[H696] program %u B (barrier credits=%u, pdma-signal credits=%u):", np, barrier_credits,
+           prog_credits - barrier_credits);
     for (uint32_t i = 0; i < np && i < 64; i++) {
         printf(" %02x", prog[i]);
     }
     printf(" ...\n");
     // h1222 phase 4a: engine 0's sync-object witness (dcore 0). Both knobs must
-    // be present; this read must never change what the arm submits.
+    // be present for WAIT=0; WAIT=1 always reads it (it is the wait's baseline).
+    // This read must never change what the arm submits.
     auto sob_knob_set = [](const char * name) {
         const char * v = getenv(name);
         return v != nullptr && v[0] != '\0';
     };
-    const bool sob_witness = sob_knob_set("GAUDI_H696_TPC_SO_INDEX") && sob_knob_set("GAUDI_H696_TPC_SO_MSG");
+    const bool sob_witness = (wait != 0) ||
+                             (sob_knob_set("GAUDI_H696_TPC_SO_INDEX") && sob_knob_set("GAUDI_H696_TPC_SO_MSG"));
     const uint32_t tpc_sob32 = (uint32_t) (smsync::sob_addr(0u, tpc_so_index) & 0xFFFFFFFFull);
     uint32_t sob_before = 0;
     bool     sob_before_ok = true;
@@ -28025,9 +28066,42 @@ int rung_h696_mixed() {
             printf("[H1222] TPC SOB read failed\n");
         }
     }
+    // h1222 ladder9: WAIT=1 meters each rep on the TPC descriptor's dcore-0 sync
+    // object instead of the completion group. The baseline is the value read at
+    // launch entry, so rep k must show k * per_rep_delta; each successful wait
+    // advances the baseline so the next rep must advance it again.
+    const uint32_t per_rep_delta = std::min(tpc_cpus, 6u);
+    uint32_t       sob_base      = sob_before;
+    auto sob_wait = [&](uint32_t expected_delta) -> int {
+        const auto start = std::chrono::steady_clock::now();
+        uint32_t   last  = sob_base;
+        for (;;) {
+            uint32_t v = 0;
+            if (ggml::gaudi::detail::mme_sob_read(fd, tpc_sob32, &v)) {
+                last = v;
+                if (v - sob_base >= expected_delta) {
+                    const uint32_t before_v = sob_base;
+                    sob_base                = v;
+                    printf("[H1222] SOB wait: before=%u after=%u want=%u rc=%d\n", before_v, v,
+                           expected_delta, 0);
+                    return 0;
+                }
+            }
+            const auto el = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            if (el >= 5000000) {
+                printf("[H1222] SOB wait: before=%u after=%u want=%u rc=%d\n", sob_base, last,
+                       expected_delta, -2);
+                return -2;
+            }
+            usleep(100);
+        }
+    };
     // one-credit contract: mme/tpc/mix/pdma_grp expect exactly the barrier (1);
-    // pdma_sig expects barrier + its own signal (2)
-    const unsigned expect_credits = 1u + (do_pdma_sig ? 1u : 0u);
+    // pdma_sig expects barrier + its own signal (2). BARRIERS=1 leaves no barrier
+    // to credit, and WAIT=1 meters on the SOB instead, so both expect 0.
+    const unsigned expect_credits =
+        (barriers != 0 || wait != 0) ? 0u : (1u + (do_pdma_sig ? 1u : 0u));
     // a program larger than one scheduler chunk can never be placed without
     // straddling it -- fail before any launch
     if (np > align) {
@@ -28226,11 +28300,16 @@ int rung_h696_mixed() {
 
         if (rep + 1u < reps) {
             // ---- 7a. intermediate rep: exactly expect_credits, then re-check --
+            // WAIT=1 meters the rep on the descriptor's dcore-0 SOB instead; the
+            // target does not advance (no CG credit exists without barriers).
             const auto ws = std::chrono::steady_clock::now();
-            const int lw = cg_wait(cg, target + expect_credits, 5000000);
+            const int lw = wait != 0 ? sob_wait(per_rep_delta)
+                                     : cg_wait(cg, target + expect_credits, 5000000);
             const unsigned long long wall = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - ws).count();
-            target += expect_credits;
+            if (wait == 0) {
+                target += expect_credits;
+            }
             const dest_result dr = check_dests();
             printf("[H1222] rep %u/%u: bar_wait=%d wall=%llu us mme_ok=%d tpc_ok=%d pdma_ok=%d\n", rep + 1, reps,
                    lw, wall, dr.mme_ok ? 1 : 0, dr.tpc_ok ? 1 : 0, dr.pdma_ok ? 1 : 0);
@@ -28244,19 +28323,24 @@ int rung_h696_mixed() {
 
         // ---- 7b. final rep: the single-launch completion contract -------------
         const auto ws = std::chrono::steady_clock::now();
-        const int lw = cg_wait(cg, target + 1, 5000000);  // target += 1 for the barrier
+        // WAIT=1: wait on the descriptor's sync object; the last sob_wait result is
+        // lw. No CG credit exists without barriers, so the extra-credit probe is
+        // skipped and the target never advances by credits.
+        const int lw = wait != 0 ? sob_wait(per_rep_delta) : cg_wait(cg, target + 1, 5000000);  // target += 1 for the barrier
         const unsigned long long wall = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - ws).count();
         printf("[H696] barrier wait rc=%d (target %u) wall %llu us\n", lw, target + 1, wall);
         // probe forward: how many extra credits does the program produce?
         unsigned extra = 0;
-        for (unsigned k = 2; k <= 6; k++) {
-            const bool got = cg_wait(cg, target + k, 1500000) == 0;
-            printf("[H696] credit +%u: %s\n", k - 1, got ? "arrived" : "TIMEOUT");
-            if (!got) break;
-            extra++;
+        if (wait == 0) {
+            for (unsigned k = 2; k <= 6; k++) {
+                const bool got = cg_wait(cg, target + k, 1500000) == 0;
+                printf("[H696] credit +%u: %s\n", k - 1, got ? "arrived" : "TIMEOUT");
+                if (!got) break;
+                extra++;
+            }
+            target += 1 + extra;
         }
-        target += 1 + extra;
         if (sob_witness && sob_before_ok) {
             uint32_t sob_after = 0;
             if (ggml::gaudi::detail::mme_sob_read(fd, tpc_sob32, &sob_after)) {
@@ -28273,7 +28357,7 @@ int rung_h696_mixed() {
             printf("[H1222] rep %u/%u: bar_wait=%d wall=%llu us mme_ok=%d tpc_ok=%d pdma_ok=%d\n", rep + 1, reps,
                    lw, wall, dr.mme_ok ? 1 : 0, dr.tpc_ok ? 1 : 0, dr.pdma_ok ? 1 : 0);
         }
-        const unsigned got_credits = 1u + extra;
+        const unsigned got_credits = wait != 0 ? 0u : (1u + extra);
         const bool     one_credit  = (lw == 0) && (got_credits == expect_credits);
         printf("[H696] VERDICT cell=%s: bar_wait=%d credits=%u (expect %u) vacuous=%d "
                "-> %s\n",
