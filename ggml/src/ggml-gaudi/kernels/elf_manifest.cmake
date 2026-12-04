@@ -120,9 +120,11 @@ set(ELF_MANIFEST_ROWS
     "gdn_red_x2q_rb4|1|0|-||-1||||1"
     "gemm_f16_wide_tok|1|1|generic|gemm_f16_wide_tok|61|ggml_gemm_f16_wide_tok_gaudi2|instantiate_gemm_f16|GGML_GAUDI2_KERNEL_GEMM_F16_WIDE_TOK|1"
     "gemv_bf16|1|1|generic|gemv_bf16|2|ggml_gemv_bf16_gaudi2|instantiate_gemv|i|1"
-    "gemv_bf16a|1|0|-||-1||||1"
+    # h1260: the 16-bit-ACTIVATION wide GEMV bodies are shipped GEMV bodies
+    # (f16/bf16 weights); glue + an executing output test.
+    "gemv_bf16a|1|1|generic|gemv_bf16a|89|ggml_gemv_bf16a|instantiate_gemv|i|1"
     "gemv_f16|1|1|generic|gemv_f16|63|ggml_gemv_f16|instantiate_gemv|i|1"
-    "gemv_f16a|1|0|-||-1||||1"
+    "gemv_f16a|1|1|generic|gemv_f16a|90|ggml_gemv_f16a|instantiate_gemv|i|1"
     "gemv_f32|1|1|generic|gemv_f32|1|ggml_gemv_f32_gaudi2|instantiate_gemv|i|0"
     "gemv_f32_abl_act|0|0|-||-1||||1"
     "gemv_f32_abl_gone|0|0|-||-1||||1"
@@ -166,7 +168,9 @@ set(ELF_MANIFEST_ROWS
     "gemv_q4_0_bias|1|1|generic|gemv_q4_0_bias|69|ggml_gemv_q4_0_bias_gaudi2|instantiate_gemv_q4_0_bias||1"
     # h971: the bias + softplus x scale epilogue probe (own ELF, by name)
     "gemv_q4_0_bias_sp|1|0|-||-1||||1"
-    "gemv_q4_0_bias_splp|1|0|-||-1||||1"
+    # h1260: the shipped log1p-softplus GEMV epilogue (rank 6) -- glue + output
+    # test vs a CPU integer-dot + softplus reference.
+    "gemv_q4_0_bias_splp|1|1|generic|gemv_q4_0_bias_splp|91|ggml_gemv_q4_0_bias_splp|instantiate_gemv_q4_0_bias_splp||1"
     # h1047: the garbage-body exactness arm -- the shipped log1p softplus body
     # with ONE reversed-accumulation defect (own ELF, card-only, opt-in by
     # GGML_GAUDI_GEMV_SP_KERNEL=ggml_gemv_q4_0_bias_splp_reord). Built by list A,
@@ -335,7 +339,9 @@ set(ELF_MANIFEST_ROWS
     # h1180: the SSM_CONV depthwise conv body (d_conv == 4). Card-only: it is
     # claimed through the backend, not driven by a sim fixture, so it carries no
     # glue blob and no named sim test.
-    "ssm_conv_f32|1|0|-||-1||||1"
+    # h1260: the shipped depthwise SSM conv (rank 8) -- glue + an output test
+    # vs a CPU convolution.
+    "ssm_conv_f32|1|1|generic|ssm_conv_f32|92|ggml_ssm_conv_f32|instantiate_ssm_conv_f32||1"
     # h1032: the staged blk128 load-rate probes. Card-only, loaded by name from
     # the stage_probe rung (kernels/tests/); no glue blob, no sim test by design.
     # stage 0 = the shipped body's weight address pattern, load-only;

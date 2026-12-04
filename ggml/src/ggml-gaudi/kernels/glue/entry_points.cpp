@@ -148,6 +148,11 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // h1254: the reader-only Q6_K decode body (x_d read as a 64-lane tensor row
     // per 64 blocks). OWN blob: the shipped q6_K body stays the A/B control.
     {_binary___gemv_q6_k_lanes_c_gaudi2_o_start, _binary___gemv_q6_k_lanes_c_gaudi2_o_end},
+    // h1260: the wide-act GEMV pair and the softplus / SSM-conv bodies
+    {_binary___gemv_bf16a_gaudi2_o_start, _binary___gemv_bf16a_gaudi2_o_end},
+    {_binary___gemv_f16a_gaudi2_o_start, _binary___gemv_f16a_gaudi2_o_end},
+    {_binary___gemv_q4_0_bias_splp_gaudi2_o_start, _binary___gemv_q4_0_bias_splp_gaudi2_o_end},
+    {_binary___ssm_conv_f32_gaudi2_o_start, _binary___ssm_conv_f32_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -252,6 +257,11 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q4_0_blk128bias_xr_gaudi2",
     // h1254: the reader-only Q6_K decode body (x_d read as a tensor row)
     "ggml_gemv_q6_k_lanes_c",
+    // h1260: the wide-act GEMV pair and the softplus / SSM-conv bodies
+    "ggml_gemv_bf16a",
+    "ggml_gemv_f16a",
+    "ggml_gemv_q4_0_bias_splp",
+    "ggml_ssm_conv_f32",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -390,9 +400,14 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
                                              tpc_lib_api::HabanaKernelInstantiation * out_defs,
                                              uint32_t                               kernel) {
     using namespace tpc_lib_api;
-    const bool bf16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16);
-    const bool f16  = (kernel == GGML_GAUDI2_KERNEL_GEMV_F16);
-    if (!validate_2in_1out(in_defs, DATA_F32, bf16 ? DATA_BF16 : (f16 ? DATA_F16 : DATA_F32), DATA_F32)) {
+    const bool bf16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16 || kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A);
+    const bool f16  = (kernel == GGML_GAUDI2_KERNEL_GEMV_F16 || kernel == GGML_GAUDI2_KERNEL_GEMV_F16A);
+    // h1260: the `a` variants take a 16-bit ACTIVATION too (K3/K15 wide MAC);
+    // the f32-activation bodies keep their DATA_F32 first operand.
+    const bool           act16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A || kernel == GGML_GAUDI2_KERNEL_GEMV_F16A);
+    const TensorDataType w_dt  = bf16 ? DATA_BF16 : (f16 ? DATA_F16 : DATA_F32);
+    const TensorDataType a_dt  = act16 ? w_dt : DATA_F32;
+    if (!validate_2in_1out(in_defs, a_dt, w_dt, DATA_F32)) {
         return GLUE_INCOMPATIBLE_DATA_TYPE;
     }
 
@@ -1326,6 +1341,162 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_bias(
     out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q4_0_BIAS], out_defs);
+}
+
+// h1260: the shipped Q4_0 GEMV with the log1p-softplus x scale epilogue.
+// Operands are instantiate_gemv_q4_0_bias's five plus a sixth 1-D scale {N}:
+//   in  x_q {K,n} i8, x_d {K/32,n} f32, w_q {K/2 * N_pad} i8 flat,
+//       w_d {N_pad, K/32} f16, bias {N} f32, scale {N} f32
+//   out out {N,n} f32 ; y[row] = softplus_log1p(acc[row] + bias[row]) * scale[row]
+// The epilogue reads bias and scale once per 64-row group; both use the
+// output's row map on dim0 with a constant dim1 (the bias body's form).
+tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_bias_splp(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 6 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_I8 ||
+        in_defs->inputTensors[1].geometry.dataType != DATA_F32 ||
+        in_defs->inputTensors[2].geometry.dataType != DATA_I8 ||
+        in_defs->inputTensors[3].geometry.dataType != DATA_F16 ||
+        in_defs->inputTensors[4].geometry.dataType != DATA_F32 ||
+        in_defs->inputTensors[5].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t k     = in_defs->inputTensors[0].geometry.maxSizes[0];
+    const uint64_t nb    = k / 32;
+    const uint64_t n_pad = in_defs->inputTensors[3].geometry.maxSizes[0];
+    const uint64_t n     = in_defs->outputTensors[0].geometry.maxSizes[0];
+    const uint64_t nc    = in_defs->outputTensors[0].geometry.maxSizes[1];  // columns (K16)
+    const uint64_t wq_sz = (k / 2) * n_pad;
+    if (nb == 0 || k % 32 != 0 || n == 0 || n > n_pad || n_pad % 256 != 0 ||
+        in_defs->inputTensors[0].geometry.maxSizes[1] != nc ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != nb ||
+        in_defs->inputTensors[1].geometry.maxSizes[1] != nc ||
+        in_defs->inputTensors[2].geometry.maxSizes[0] != wq_sz ||
+        in_defs->inputTensors[3].geometry.maxSizes[1] != nb ||
+        in_defs->inputTensors[4].geometry.maxSizes[0] != n ||
+        in_defs->inputTensors[5].geometry.maxSizes[0] != n) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank       = 5;
+    out_defs->indexSpaceGeometry[0] = n_pad / 256;
+    out_defs->indexSpaceGeometry[1] = nc;  // one work point per column
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // x_q {K,nc} and x_d {nb,nc}: whole vectors per work point, column on dim1
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, k);
+    out_defs->inputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, nb);
+    out_defs->inputTensorAccessPattern[1].mapping[1].indexSpaceDim = 1;
+    out_defs->inputTensorAccessPattern[1].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[1].mapping[1].start_b       = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[1].end_b         = 0;
+
+    // w_q: flat byte plane, one element per coordinate
+    out_defs->inputTensorAccessPattern[2].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[2].mapping[0].a             = 0;
+    out_defs->inputTensorAccessPattern[2].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[2].mapping[0].end_b         = (float) wq_sz - 1;
+
+    // w_d {N_pad, nb}: whole block axis, 256 rows per work point
+    out_defs->inputTensorAccessPattern[3].mapping[0].indexSpaceDim = 0;
+    out_defs->inputTensorAccessPattern[3].mapping[0].a             = 256;
+    out_defs->inputTensorAccessPattern[3].mapping[0].start_b       = 0;
+    out_defs->inputTensorAccessPattern[3].mapping[0].end_b         = 255;
+    map_dim_const(out_defs->inputTensorAccessPattern[3], 1, nb);
+
+    // bias {N} and scale {N}: the output's row map on dim0, constant dim1
+    for (int t = 4; t <= 5; t++) {
+        out_defs->inputTensorAccessPattern[t].mapping[0].indexSpaceDim = 0;
+        out_defs->inputTensorAccessPattern[t].mapping[0].a             = 1;
+        out_defs->inputTensorAccessPattern[t].mapping[0].start_b       = 0;
+        out_defs->inputTensorAccessPattern[t].mapping[0].end_b         = 0;
+        map_dim_const(out_defs->inputTensorAccessPattern[t], 1, 1);
+    }
+
+    // out {N,nc}: one row per (row-block, column)
+    out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[1].end_b         = 0;
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GEMV_Q4_0_BIAS_SPLP], out_defs);
+}
+
+// h1260: the shipped depthwise SSM conv (GGML_OP_SSM_CONV, d_conv == 4).
+//   in  sx {d_conv-1+n_t, d_inner, n_s} f32 (the conv-state | qkv concat)
+//       w  {d_conv, d_inner}           f32 (the depthwise conv weight)
+//   out dst {d_inner, n_t, n_s}        f32
+// Index space dim0 = ceil(d_inner/8) channel blocks, dim1 = n_s. The body walks
+// channels and time itself, so every tensor dim is a constant range (the
+// gdn_block access-pattern form).
+tpc_lib_api::GlueCodeReturn instantiate_ssm_conv_f32(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 2 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (in_defs->inputTensors[i].geometry.dataType != DATA_F32) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+    if (in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t ncs     = in_defs->inputTensors[0].geometry.maxSizes[0];  // d_conv-1+n_t
+    const uint64_t d_inner = in_defs->inputTensors[0].geometry.maxSizes[1];
+    const uint64_t n_s     = in_defs->inputTensors[0].geometry.maxSizes[2];
+    const uint64_t n_t     = ncs >= 4 ? ncs - 3 : 0;
+    if (d_inner == 0 || n_s == 0 || n_t == 0 ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != 4 ||
+        in_defs->inputTensors[1].geometry.maxSizes[1] != d_inner ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != d_inner ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != n_t ||
+        in_defs->outputTensors[0].geometry.maxSizes[2] != n_s) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank        = 5;
+    out_defs->indexSpaceGeometry[0] = (d_inner + 7) / 8;
+    out_defs->indexSpaceGeometry[1] = n_s;
+    for (int d = 2; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        for (int d = 0; d < 3; d++) {
+            const uint64_t sz = in_defs->inputTensors[i].geometry.maxSizes[d];
+            if (sz > 1) {
+                map_dim_const(out_defs->inputTensorAccessPattern[i], d, sz);
+            }
+        }
+    }
+    for (int d = 0; d < 3; d++) {
+        const uint64_t sz = in_defs->outputTensors[0].geometry.maxSizes[d];
+        if (sz > 1) {
+            map_dim_const(out_defs->outputTensorAccessPattern[0], d, sz);
+        }
+    }
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_SSM_CONV_F32], out_defs);
 }
 
 // h1005: the bias-only epilogue on the shipped blk128 decode body.
@@ -3381,6 +3552,17 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU:
                     // h1213: the Q8_0 gate/up pair (6 in / 2 out, K-byte w_q).
                     return ggml::gaudi::glue::instantiate_gemv_gu(in_defs, out_defs, /*q4*/ false, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A:
+                    // h1260: the wide-activation GEMV pair; instantiate_gemv
+                    // infers the 16-bit activation dtype from the enum.
+                    return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_BIAS_SPLP:
+                    // h1260: the log1p-softplus x scale epilogue (6 in / 1 out).
+                    return ggml::gaudi::glue::instantiate_gemv_q4_0_bias_splp(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SSM_CONV_F32:
+                    // h1260: the depthwise f32 SSM conv (2 in / 1 out).
+                    return ggml::gaudi::glue::instantiate_ssm_conv_f32(in_defs, out_defs);
             }
         }
     }

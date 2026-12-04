@@ -285,7 +285,17 @@ enum ggml_gaudi2_kernel : uint32_t {
     // name; dispatch stays on the shipped body until the model-free card probe
     // prices this one.
     GGML_GAUDI2_KERNEL_GEMV_Q6_K_C = 88,
-    GGML_GAUDI2_KERNEL_COUNT    = 89,
+    // h1260: the shipped 16-bit-ACTIVATION GEMV bodies (K3 bf16 / K15 f16). The
+    // 2-operand geometry of GEMV_BF16/F16 but BOTH operands 16-bit; own blobs.
+    GGML_GAUDI2_KERNEL_GEMV_BF16A = 89,
+    GGML_GAUDI2_KERNEL_GEMV_F16A = 90,
+    // h1260: the shipped Q4_0 GEMV with the log1p-softplus epilogue
+    // (softplus(acc + bias) * scale); six inputs / one output, own blob.
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BIAS_SPLP = 91,
+    // h1260: the shipped depthwise SSM conv (GGML_OP_SSM_CONV, d_conv == 4); two
+    // inputs / one output, own blob.
+    GGML_GAUDI2_KERNEL_SSM_CONV_F32 = 92,
+    GGML_GAUDI2_KERNEL_COUNT    = 93,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
