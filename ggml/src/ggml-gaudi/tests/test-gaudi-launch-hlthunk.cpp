@@ -51,6 +51,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1066,6 +1067,211 @@ TEST_F(HlthunkLauncherTest, LaunchRejectsOperandsPastTheCallerArray) {
             << (GAUDI_MAX_TENSORS + 1) << " operands read past the caller's tensors[] array";
     }
     unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
+// ---------------------------------------------------------------------------
+// h1257 item 2 -- the claimed-unary ordering edges the claim's graph rewrite
+// must keep (card-free).
+//
+// h1248's model-free race rung was 21/21 SAME in every arm, which by its
+// pre-registered reading points at M2, the model graph. The claim predicate
+// (ggml-gaudi.cpp:2127, `claim_all`) only changes PLACEMENT, but it removes the
+// CPU islands between the delta tower's unaries and their neighbours, so each
+// unary now shares a batched pass with its producer and consumer:
+//
+//   SILU      SSM_CONV -> SILU -> q/k/v views         (qwen35.cpp:428-434)
+//   SIGMOID   MUL_MAT/reshape -> SIGMOID -> GDN       (qwen35.cpp:403)
+//   SOFTPLUS  MUL_MAT -> ADD -> SOFTPLUS -> x-scale   (qwen35.cpp:407-410)
+//
+// The descriptor is `in(flat(a)) + out(flat(dst))` (gaudi-ops.cpp:2446-2455),
+// and ggml's graph allocator may put dst on the producer's dead buffer: the
+// 27B's delta gate does exactly that (ADD dst == SOFTPLUS dst == MUL dst at
+// va 0x...9100, the stored 27B OP_TRACE for build 6811c6316b). This test
+// MODELS the launcher's pass-local range tracker
+// (gaudi-launch-hlthunk.cpp:1243-1345) over that three-unary subgraph and pins
+// the two edges an in-place claimed unary must keep:
+//
+//   RAW  the unary's input waits on the producer that truly wrote its range
+//        (an INPUT only orders against `wrote` records -- h150, :1277)
+//   WAR  the unary's OUTPUT waits on every earlier READER of its range
+//        (`consumer_writes`, :1255-1261)
+//
+// The plants are the M2 dropped-edge variants. A plant's dropped edge must
+// FAIL the pin: if a dropped edge still passed, the pin would be blind and the
+// EXPECT_FALSE below fails. The prevdep fallback (:1322) is deliberately NOT
+// modelled -- it would order every op after its predecessor and mask exactly
+// the dropped edge this file is about.
+// ---------------------------------------------------------------------------
+namespace claim_edges {
+
+struct rec {
+    uint64_t lo, hi;
+    bool     wrote;
+};
+
+struct op {
+    std::vector<rec> tensors;  // inputs first, then outputs
+    size_t           n_inputs;
+};
+
+enum class plant {
+    none,
+    drop_input_raw,   // M2: "in-place means the input is already ordered"
+    drop_output_war,  // M2: "order writers only"
+};
+
+struct writer {
+    uint64_t lo, hi;
+    int      op;
+    bool     wrote;
+};
+
+// The launcher's scan verbatim (:1249-1345) over a pass-local writer list.
+std::vector<int> deps_for(const std::vector<writer> & writers, const op & o, plant p) {
+    std::vector<int> deps;
+    for (size_t t = 0; t < o.tensors.size(); t++) {
+        const uint64_t lo     = o.tensors[t].lo;
+        const uint64_t hi     = o.tensors[t].hi;
+        const bool     writes = t >= o.n_inputs;
+        uint64_t       c_lo = 0, c_hi = 0;
+        bool           have = false;
+        for (auto it = writers.rbegin(); it != writers.rend(); ++it) {
+            if (it->lo >= hi || lo >= it->hi) {
+                continue;  // no overlap with this operand
+            }
+            if (!writes) {
+                if (p == plant::drop_input_raw) {
+                    continue;  // the plant: no RAW edge at all
+                }
+                if (!it->wrote) {
+                    continue;  // h150: a read-only record is not a RAW producer
+                }
+            } else if (p == plant::drop_output_war && !it->wrote) {
+                continue;  // the plant: outputs order writers only
+            }
+            if (have && it->lo >= c_lo && it->hi <= c_hi) {
+                continue;  // every byte already covered by a newer writer
+            }
+            if (std::find(deps.begin(), deps.end(), it->op) == deps.end()) {
+                deps.push_back(it->op);
+            }
+            c_lo = have ? std::min(c_lo, it->lo) : it->lo;
+            c_hi = have ? std::max(c_hi, it->hi) : it->hi;
+            have = true;
+        }
+    }
+    return deps;
+}
+
+std::vector<std::vector<int>> run(const std::vector<op> & ops, plant p) {
+    std::vector<writer>           writers;
+    std::vector<std::vector<int>> all;
+    for (size_t i = 0; i < ops.size(); i++) {
+        all.push_back(deps_for(writers, ops[i], p));
+        for (const rec & r : ops[i].tensors) {
+            writers.push_back({ r.lo, r.hi, (int) i, r.wrote });
+        }
+    }
+    return all;
+}
+
+bool has(const std::vector<std::vector<int>> & d, size_t i, int dep) {
+    return std::find(d[i].begin(), d[i].end(), dep) != d[i].end();
+}
+
+// One pass holding the three claimed unaries, each an in-place
+// producer -> unary -> consumer chain; the SILU chain has a sibling reader of
+// the same range, placed before the unary (the WAR case). Distinct buffer
+// addresses per chain: whichever pair shares a pass, only the chain ranges
+// overlap.
+constexpr uint64_t S0 = 0x100000, G0 = 0x200000, A0 = 0x300000, A1 = 0x400000;
+constexpr uint64_t XS = 0x500000, XG = 0x600000, XA = 0x700000;
+constexpr uint64_t W  = 0x900000, B = 0x910000;
+constexpr uint64_t N  = 192;  // 48 f32, the delta gate's width
+
+std::vector<op> three_unary_pass(bool claimed) {
+    // rec is {lo, hi}: a range of N bytes at `base`, not {base, length}.
+    auto rng = [](uint64_t base, bool wrote) { return rec{ base, base + N, wrote }; };
+    std::vector<op> ops;
+    if (claimed) {
+        ops.push_back({ { rng(W, false), rng(S0, true) }, 1 });                          // 0 SSM_CONV -> S0
+        ops.push_back({ { rng(S0, false) }, 1 });                                        // 1 sibling reader
+        ops.push_back({ { rng(S0, false), rng(S0, true) }, 1 });                         // 2 SILU in place
+        ops.push_back({ { rng(S0, false), rng(XS, true) }, 1 });                         // 3 consumer
+        ops.push_back({ { rng(W, false), rng(G0, true) }, 1 });                          // 4 MUL_MAT -> G0
+        ops.push_back({ { rng(G0, false), rng(G0, true) }, 1 });                         // 5 SIGMOID in place
+        ops.push_back({ { rng(G0, false), rng(XG, true) }, 1 });                         // 6 GDN consumer
+        ops.push_back({ { rng(W, false), rng(A0, true) }, 1 });                          // 7 MUL_MAT -> A0
+        ops.push_back({ { rng(A0, false), rng(B, false), rng(A1, true) }, 2 });          // 8 ADD -> A1
+        ops.push_back({ { rng(A1, false), rng(A1, true) }, 1 });                         // 9 SOFTPLUS in place
+        ops.push_back({ { rng(A1, false), rng(B, false), rng(A1, true) }, 2 });          // 10 scale MUL -> A1
+        ops.push_back({ { rng(A1, false), rng(XA, true) }, 1 });                         // 11 GDN consumer
+    } else {
+        // No claim: each unary is a CPU island, so it is not in this pass.
+        ops.push_back({ { rng(W, false), rng(S0, true) }, 1 });                          // 0 SSM_CONV
+        ops.push_back({ { rng(S0, false) }, 1 });                                        // 1 sibling reader
+        ops.push_back({ { rng(S0, false), rng(XS, true) }, 1 });                         // 2 consumer
+        ops.push_back({ { rng(W, false), rng(G0, true) }, 1 });                          // 3 MUL_MAT
+        ops.push_back({ { rng(G0, false), rng(XG, true) }, 1 });                         // 4 GDN consumer
+        ops.push_back({ { rng(W, false), rng(A0, true) }, 1 });                          // 5 MUL_MAT
+        ops.push_back({ { rng(A0, false), rng(B, false), rng(A1, true) }, 2 });          // 6 ADD
+        ops.push_back({ { rng(A1, false), rng(B, false), rng(A1, true) }, 2 });          // 7 scale MUL
+        ops.push_back({ { rng(A1, false), rng(XA, true) }, 1 });                         // 8 GDN consumer
+    }
+    return ops;
+}
+
+}  // namespace claim_edges
+
+TEST(GaudiClaimEdges, ClaimedUnariesKeepTheirRawAndWarEdges) {
+    using namespace claim_edges;
+    const auto d = run(three_unary_pass(true), plant::none);
+
+    // SILU: RAW on its producer, WAR on the earlier sibling reader.
+    EXPECT_TRUE(has(d, 2, 0)) << "SILU input must wait on SSM_CONV's write";
+    EXPECT_TRUE(has(d, 2, 1)) << "SILU output must wait on the earlier reader (WAR)";
+    EXPECT_TRUE(has(d, 3, 2)) << "the SILU consumer must wait on the SILU write";
+    // SIGMOID and SOFTPLUS keep every chain edge, the fused write included.
+    EXPECT_TRUE(has(d, 5, 4)) << "SIGMOID input must wait on its MUL_MAT";
+    EXPECT_TRUE(has(d, 6, 5)) << "the GDN must wait on the SIGMOID write";
+    EXPECT_TRUE(has(d, 8, 7)) << "ADD must wait on its MUL_MAT";
+    EXPECT_TRUE(has(d, 9, 8)) << "SOFTPLUS must wait on the ADD";
+    EXPECT_TRUE(has(d, 10, 9)) << "the scale MUL must wait on the SOFTPLUS";
+    EXPECT_TRUE(has(d, 11, 10)) << "the GDN must wait on the fused MUL";
+
+    // The three claimed unaries coexist in one pass but their ranges are
+    // disjoint, so no ordering edge between any two is needed -- and therefore
+    // none can be dropped. This is the item-1 negative, pinned.
+    EXPECT_FALSE(has(d, 2, 5)) << "SILU must not order on SIGMOID (disjoint)";
+    EXPECT_FALSE(has(d, 5, 2)) << "SIGMOID must not order on SILU (disjoint)";
+    EXPECT_FALSE(has(d, 2, 9)) << "SILU must not order on SOFTPLUS (disjoint)";
+    EXPECT_FALSE(has(d, 9, 2)) << "SOFTPLUS must not order on SILU (disjoint)";
+    EXPECT_FALSE(has(d, 5, 9)) << "SIGMOID must not order on SOFTPLUS (disjoint)";
+}
+
+TEST(GaudiClaimEdges, DroppedEdgePlantsFailThePins) {
+    using namespace claim_edges;
+    // Plant 1: M2's "in-place means already ordered". The input-RAW pin must
+    // go false, or the pin above is blind.
+    const auto in = run(three_unary_pass(true), plant::drop_input_raw);
+    EXPECT_FALSE(has(in, 2, 0)) << "the input-RAW plant did not drop the SILU RAW edge";
+
+    // Plant 2: M2's "order writers only". The output-WAR pin must go false.
+    const auto out = run(three_unary_pass(true), plant::drop_output_war);
+    EXPECT_FALSE(has(out, 2, 1)) << "the output-WAR plant did not drop the SILU WAR edge";
+}
+
+TEST(GaudiClaimEdges, ControlWithoutTheClaimIsUnchanged) {
+    using namespace claim_edges;
+    // With the unaries unclaimed they are CPU islands and absent from this
+    // pass; the device ops keep the edges they always had, and two readers of
+    // one range still do not order each other (h150).
+    const auto d = run(three_unary_pass(false), plant::none);
+    EXPECT_TRUE(has(d, 2, 0)) << "the SILU consumer still waits on the SSM_CONV write";
+    EXPECT_TRUE(has(d, 4, 3)) << "the GDN still waits on its MUL_MAT";
+    EXPECT_TRUE(has(d, 7, 6)) << "the scale MUL still waits on the ADD";
+    EXPECT_TRUE(has(d, 8, 7)) << "the GDN still waits on the scale MUL";
+    EXPECT_FALSE(has(d, 2, 1)) << "two readers must not create a WAR edge";
 }
 
 } // namespace
