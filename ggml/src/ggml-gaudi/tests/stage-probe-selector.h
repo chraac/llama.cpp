@@ -1,0 +1,42 @@
+// h1265: the stage-probe body selector, as one shared predicate.
+//
+// The staged load-rate ELFs (stage0..7/9/10_blk128) and the 256-row half body
+// (gemv_q4_0_blk128half) were RETIRED at h1265 together with their sources. The
+// stage_probe rung now accepts only the two shipped-body drop-ins (shuf, bias)
+// and the xdrow lane-order witness (h1237 item 1); every other value -- the old
+// "stage"/"0" default, "half", and any staged number -- is refused.
+//
+// This header is the single source of that accepted-spelling set so the host
+// test (test-gaudi-stage-selector.cpp) pins the REAL predicate used by
+// gaudi-bringup.cpp's rung_stage_probe(), rather than a re-implementation.
+#pragma once
+
+#include <cstring>
+
+namespace gaudi_stage_probe {
+
+enum class Body {
+    Invalid,   // refused: retired arms, empty, or an unknown spelling
+    Shuf,      // gemv_q4_0_blk128shuf_xr (the reader-only shipped body)
+    Bias,      // gemv_q4_0_blk128bias_xr (the fused GEMV+ADD reader-only body)
+    Xdrow,     // xdrow_blk128 (the h1237 item 1 lane-order witness)
+};
+
+// Parse GAUDI_STAGE_BODY. Empty/null is refused: the old "empty == stage 0"
+// default arm is gone with the staged ELFs. "stage", "half" and stage numbers
+// are refused by design (the retired arms).
+inline Body parse(const char * s) {
+    if (s == nullptr || s[0] == '\0') {
+        return Body::Invalid;
+    }
+    if (std::strcmp(s, "shuf")  == 0) { return Body::Shuf;  }
+    if (std::strcmp(s, "bias")  == 0) { return Body::Bias;  }
+    if (std::strcmp(s, "xdrow") == 0) { return Body::Xdrow; }
+    return Body::Invalid;   // "stage", "half", "0", "5", ...: retired at h1265
+}
+
+// The two "real" bodies run on the stage-4 / production planes and store the
+// body's f32 output; xdrow is the small lane-order witness (its own output).
+inline bool is_real(Body b) { return b == Body::Shuf || b == Body::Bias; }
+
+}  // namespace gaudi_stage_probe

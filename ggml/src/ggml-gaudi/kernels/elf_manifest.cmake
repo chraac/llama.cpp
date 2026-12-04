@@ -209,13 +209,9 @@ set(ELF_MANIFEST_ROWS
     # its producer is the SHIPPED quantize_q8_1_pack. Glue-registered so the
     # sim instantiates it by its own id (the blob-identity test).
     "gemv_q4_0_blk128shuf_xr|1|1|generic|gemv_q4_0_blk128shuf_xr|83|ggml_gemv_q4_0_blk128shuf_xr_gaudi2|instantiate_gemv_q4_0_blk128shuf_xr||1"
-    "gemv_q4_0_blk128c4|0|0|-||-1||||1"
-    # h1064: the 256-row HALF-item body on the unchanged blk128 plane -- a copy
-    # of gemv_q4_0_blk128shuf with a half-block weight base, two of the four
-    # row-block loads/accumulators and two stores (bit-identical output). Own
-    # ELF, loaded by name from the stage_probe rung (GAUDI_STAGE_BODY=half); no
-    # sim glue / blob entry, no sim test by design.
-    "gemv_q4_0_blk128half|1|0|-||-1||||1"
+    # h1265: gemv_q4_0_blk128c4 (the h307 wright-addressing probe) and
+    # gemv_q4_0_blk128half (the h1064 half-item body) were retired with their
+    # sources; no dispatch name or stage-probe arm selects them.
     "gemv_q4_0_epix2|0|0|-||-1||||1"
     "gemv_q4_0_epix2_base|0|0|-||-1||||1"
     "gemv_q4_0_gu1|1|0|-||-1||||1"
@@ -348,34 +344,8 @@ set(ELF_MANIFEST_ROWS
     # h1260: the shipped depthwise SSM conv (rank 8) -- glue + an output test
     # vs a CPU convolution.
     "ssm_conv_f32|1|1|generic|ssm_conv_f32|92|ggml_ssm_conv_f32|instantiate_ssm_conv_f32||1"
-    # h1032: the staged blk128 load-rate probes. Card-only, loaded by name from
-    # the stage_probe rung (kernels/tests/); no glue blob, no sim test by design.
-    # stage 0 = the shipped body's weight address pattern, load-only;
-    # stage 1 = stage 0 plus v_convert_u4_to_u8_all_b (the nibble unpack);
-    # stage 2 = stage 1 plus the acc16 x2 MAC (four int accumulator chains);
-    # stage 3 = stage 2 plus the packed activation plane and the shuffle;
-    # stage 4 = stage 3 plus the w_d scale stream and the epilogue (the body's
-    # inner loop complete -- the plan's reproduction check).
-    "stage0_blk128|1|0|-||-1||||1"
-    "stage1_blk128|1|0|-||-1||||1"
-    "stage2_blk128|1|0|-||-1||||1"
-    "stage3_blk128|1|0|-||-1||||1"
-    "stage4_blk128|1|0|-||-1||||1"
-    # h1033: the epilogue bisect of stage 4. stage 5 = stage 3 plus the w_d f16
-    # scale loads (the second plane's access pattern, digested); stage 6 = 5 plus
-    # the v1+v2 fold and convert; stage 7 = 6 plus the scale multiply (the
-    # faithful body minus the store, so stage4 - stage7 prices the store).
-    "stage5_blk128|1|0|-||-1||||1"
-    "stage6_blk128|1|0|-||-1||||1"
-    "stage7_blk128|1|0|-||-1||||1"
-    # h1033 CORRECTION: stage 7a = stage 6 plus the f16->f32 convert alone
-    # (convert_half128_to_float128 of the w_d load, one v_f32_add_b digest),
-    # splitting the -35.9 % stage-6 -> stage-7 delta. 8 is reserved for h1054.
-    "stage9_blk128|1|0|-||-1||||1"
-    # h1033: stage 10 = stage 9 with the DEFAULT (de-interleave) swizzle on the
-    # w_d f16->f32 convert instead of SW_LINEAR -- a rate probe only (the body
-    # needs SW_LINEAR for row/lane order), not a candidate.
-    "stage10_blk128|1|0|-||-1||||1"
+    # h1265: the staged blk128 load-rate probes (stage0..7, stage9, stage10)
+    # were retired with their sources; the stage-probe stage arm is gone.
     "stream_load|1|0|-||-1||||1"
     "stream_stride|0|0|-||-1||||1"
     "stream_triad|1|0|-||-1||||1"

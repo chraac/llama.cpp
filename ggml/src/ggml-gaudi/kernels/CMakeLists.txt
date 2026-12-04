@@ -40,7 +40,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 # silicon probes (§27.1): same 3-tensor launch form as gemv_f32, loaded
 # by gaudi-bringup gemv_probe — no sim test, so they stay out of the glue blob
 # loop below.
-foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strided rms_norm_scale_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 ssm_conv_f32 cast_f32_to_bf16 cast_f32_to_f16 cast_f16_to_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 gated_delta_net_f32_daddr gated_delta_net_f32_rb4 gated_delta_net_f32_rb16 gdn_red_x2q gdn_red_x2q_rb4 gdn_block_f32 flash_attn_ext_f32 wait_so wait_idx wait_nop signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemm_f16_wide_tok gemv_q8_0_lanes gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_q8_0_lanes_gu gemv_q8_0_lanes_gu_hoist gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_lanes_gu2 gemv_q4_0_lanes_gu1p gemv_q4_0_gu1 gemv_q4_0_lanes_guw gemv_q4_0_bias gemv_q4_0_bias_sp gemv_q4_0_bias_splp gemv_q4_0_bias_splp_reord gemv_q4_0_bias_splp_negbias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gemv_q4_0_blk128half gemv_q4_0_lanes_gu4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_c gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes gemv_q5_k_lanes_gu gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad stage0_blk128 stage1_blk128 stage2_blk128 stage3_blk128 stage4_blk128 stage5_blk128 stage6_blk128 stage7_blk128 stage9_blk128 stage10_blk128 xdrow_blk128 gdn_abl_load gdn_abl_state gdn_abl_attn gdn_abl_reduce gdn_abl_skeleton gated_delta_net_f32_rb2 gated_delta_net_f32_rb1 gdn_red_x2q_rb2 gdn_red_x2q_rb1 gated_delta_net_f32_skel2 gated_delta_net_f32_noflush2 gated_delta_net_f32_abl2_load gated_delta_net_f32_abl2_state gated_delta_net_f32_abl2_attn gated_delta_net_f32_abl2_reduce gated_delta_net_f32_abl2_qk gated_delta_net_f32_abl2_kq gated_delta_net_f32_abl2_pro gated_delta_net_f32_pipe gated_delta_net_f32_cephes gated_delta_net_f32_fused dequant_pass dequant_pass_q8 mme_chain)
+foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strided rms_norm_scale_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 ssm_conv_f32 cast_f32_to_bf16 cast_f32_to_f16 cast_f16_to_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 gated_delta_net_f32_daddr gated_delta_net_f32_rb4 gated_delta_net_f32_rb16 gdn_red_x2q gdn_red_x2q_rb4 gdn_block_f32 flash_attn_ext_f32 wait_so wait_idx wait_nop signal reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemm_f16_wide_tok gemv_q8_0_lanes gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_q8_0_lanes_gu gemv_q8_0_lanes_gu_hoist gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_lanes_gu2 gemv_q4_0_lanes_gu1p gemv_q4_0_gu1 gemv_q4_0_lanes_guw gemv_q4_0_bias gemv_q4_0_bias_sp gemv_q4_0_bias_splp gemv_q4_0_bias_splp_reord gemv_q4_0_bias_splp_negbias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gemv_q4_0_lanes_gu4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_c gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes gemv_q5_k_lanes_gu gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad xdrow_blk128 gdn_abl_load gdn_abl_state gdn_abl_attn gdn_abl_reduce gdn_abl_skeleton gated_delta_net_f32_rb2 gated_delta_net_f32_rb1 gdn_red_x2q_rb2 gdn_red_x2q_rb1 gated_delta_net_f32_skel2 gated_delta_net_f32_noflush2 gated_delta_net_f32_abl2_load gated_delta_net_f32_abl2_state gated_delta_net_f32_abl2_attn gated_delta_net_f32_abl2_reduce gated_delta_net_f32_abl2_qk gated_delta_net_f32_abl2_kq gated_delta_net_f32_abl2_pro gated_delta_net_f32_pipe gated_delta_net_f32_cephes gated_delta_net_f32_fused dequant_pass dequant_pass_q8 mme_chain)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     #
@@ -93,31 +93,19 @@ foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strid
        # h1239 item 3: the reader-only fused body (own ELF, the shipped fused
        # residual body since h1253; same tests/ home).
        OR k MATCHES "^gemv_q4_0_blk128bias_xr$"
-       # h1064: the 256-row HALF-item body on the unchanged blk128 plane (own
-       # ELF, loaded by name from the stage_probe rung with GAUDI_STAGE_BODY=half;
-       # a copy of the shipped body with a half-block weight base, two of the
-       # four row-block loads/accumulators, and two stores). Same tests/ home.
-       OR k MATCHES "^gemv_q4_0_blk128half$"
+       # h1265: gemv_q4_0_blk128half (the h1064 half-item body) was retired.
        # h570: the q4_K / Q8_0 -> f16 dequant pass probes (loaded by name from
        # the dequant_perf rung; no sim test, no glue/blob entry) live under tests/.
        OR k MATCHES "^dequant_pass"
        # h572: the TPC->MME chain probe's producer body (loaded by name from the
        # mme_chain rung; no sim test, no glue/blob entry) lives under tests/.
        OR k MATCHES "^mme_chain"
-       # h1032: the staged blk128 load-rate probes (stage 0 = load-only,
-       # stage 1 = +convert, stage 2 = +acc16 x2 MAC, stage 3 = +shuffle and
-       # the real activation plane, stage 4 = +w_d scale + epilogue; loaded by
-       # name from the stage_probe rung) live under tests/ too.
-       # h1033: stages 5/6/7 bisect stage 4's epilogue (5 = + w_d plane only,
-       # 6 = + fold/convert, 7 = + scale multiply, the faithful body minus the
-       # store); same tests/ home and stage_probe rung. stage 9 = 6 + the
-       # f16->f32 convert alone (stage 7a); stage 10 = stage 9 with the default
-       # (de-interleave) swizzle instead of SW_LINEAR -- a rate probe only.
-       # 8 is reserved for h1054's twin.
+       # h1265: the staged blk128 load-rate probes (stage0..7/9/10_blk128) were
+       # retired with their sources.
        # h1237: the xdrow_blk128 lane-order witness for the form-A f32 tensor
        # read (loaded by name from the stage_probe rung with GAUDI_STAGE_BODY=
        # xdrow; no glue blob, no sim test) lives under tests/ too.
-       OR k MATCHES "^stage([0-7]|9|10)_blk128$" OR k STREQUAL "xdrow_blk128")
+       OR k STREQUAL "xdrow_blk128")
         set(k_src_dir ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     endif()
     set(k_compile_outputs ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o)
@@ -1441,29 +1429,10 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128bias_gaudi
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128bias_gaudi2.o
     VERBATIM)
 
-# 2026-11-15 h307: the same arithmetic as gemv_q4_0_blk128shuf with wright's
-# addressing form (four persistent row-block cursors bumped in place, undef
-# shuffle merge operands, ia_hi derived per c0 group). Census 46 cw vs 51,
-# at 41 VRF + 512 B VLM instead of 39 + 0. Probe by name only
-# (GGML_SPMU_Q4X_KERNEL=ggml_gemv_q4_0_blk128c4); nothing ships.
-add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128c4_gaudi2.o
-    COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
-            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_blk128c4probe_gaudi2.c
-            -o ./gemv_q4_0_blk128c4_gaudi2.o
-    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_blk128c4probe_gaudi2.c
-            ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
-    VERBATIM)
-add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128c4_gaudi2.tpcasm
-    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
-            --mcpu=gaudi2 ./gemv_q4_0_blk128c4_gaudi2.o
-            > ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128c4_gaudi2.tpcasm
-    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128c4_gaudi2.o
-    VERBATIM)
-add_custom_target(gemv_q4_0_blk128c4-elf
-    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128c4_gaudi2.o
-            ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128c4_gaudi2.tpcasm)
+# h1265: the h307 gemv_q4_0_blk128c4 probe (wright addressing, 46 cw) was
+# retired with its source; no dispatch name selects it any more.
+
+
 
 # 2026-11-15 h323: the Q4_0 PREFILL tile on the blk128 weight plane (acc16 x2,
 # no packed activation plane). The acc16 map needs a period-2 activation

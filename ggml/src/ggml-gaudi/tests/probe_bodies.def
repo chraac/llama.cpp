@@ -69,7 +69,8 @@ PROBE_BODY(q4_k_u4cvt_epix2, "ggml_gemv_q4_k_u4cvt_epix2", PF_SPMU_Q4X, PB_NAMED
 PROBE_BODY(q4_k_epix2,       "ggml_gemv_q4_k_epix2",       PF_SPMU_Q4X, PB_NAMED_KERNEL, PR_NONE, 1, 0)
 
 /* ---- q4_0-family kernel-name variants: the non-semantic plane attributes ---- */
-PROBE_BODY(q4_0_blk128c4,                "ggml_gemv_q4_0_blk128c4",                PF_Q4X_VARIANT, PB_BLK128, PR_NONE, 0, 0)
+/* h1265: the q4_0_blk128c4 (h307 wright-addressing) probe was retired with its
+ * source; no dispatch name or stage-probe arm selects it any more. */
 /* h1253: the fixed drop-ins the stage probe's shuf/bias bodies now launch, plus
  * the in-plane producer-selection arm. The plain/rot bodies were retired. */
 PROBE_BODY(q4_0_blk128shuf_xr,           "ggml_gemv_q4_0_blk128shuf_xr",           PF_Q4X_VARIANT, PB_BLK128, PR_NONE, 0, 0)

@@ -271,6 +271,17 @@ if (GGML_GAUDI_TESTS)
         target_link_options(test-gaudi-knobs PRIVATE "LINKER:--no-as-needed")
         add_test(NAME test-gaudi-knobs COMMAND test-gaudi-knobs)
 
+        # h1265: the stage-probe body selector, host-side. The retired stage/
+        # half arms must be refused and the live arms (shuf/bias/xdrow) must
+        # still select; the predicate is the shared stage-probe-selector.h that
+        # gaudi-bringup.cpp's rung_stage_probe() uses, so the test pins the REAL
+        # selector. A planted selector that accepts the retired stage arm must
+        # fail the case table. Header-only + card-free.
+        add_executable(test-gaudi-stage-selector tests/test-gaudi-stage-selector.cpp)
+        target_include_directories(test-gaudi-stage-selector PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_link_libraries(test-gaudi-stage-selector PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-stage-selector COMMAND test-gaudi-stage-selector)
+
         # H3 A5: the per-fd session (user-CB alloc/map, submit+wait, LIN_DMA
         # copies) exercised end-to-end against the stub journal; links the
         # shim too (the session calls the hlthunk_* wrappers)

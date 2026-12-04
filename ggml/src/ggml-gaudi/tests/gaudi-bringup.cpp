@@ -59,6 +59,7 @@
 #include "../gaudi-timing.h"
 #include "../gaudi-tpc-desc.h"
 #include "../gaudi-tpc-elf.h"
+#include "stage-probe-selector.h"   // h1265: the shared stage-probe body selector
 #include "../test_stubs/hlthunk_stub_journal.h"
 // vendored HabanaLabs uapi layout: anonymous struct/union members trip
 // -Wpedantic; suppress at the include, keep the file upstream-verbatim
@@ -9074,7 +9075,9 @@ int rung_stream_probe() {
 // items = 128 streams 160 MiB and items = 1024 streams 1.25 GiB. Run both and
 // fit t = floor + traffic/R (a base and an 8x size). Knobs (all GAUDI_STAGE_*,
 // card-only):
-//   GAUDI_STAGE        0 | 1 | 2 | 3 | 4    the probe ELF (default 0)
+//   GAUDI_STAGE        (ignored)    h1265: the staged ELFs were retired; this
+//                                   value no longer selects a body (kept for the
+//                                   informational [STAGE] header only)
 //   GAUDI_STAGE_K      5120         k (must be a multiple of 32)
 //   GAUDI_STAGE_ITEMS  128          number of 512-row items (traffic lever)
 //   GAUDI_STAGE_PARTS  0=TPC count  partitions (TPC count)
@@ -9085,7 +9088,10 @@ int rung_stream_probe() {
 //   GAUDI_STAGE_XD_IN_PLANE  0      1 = per-block x_d also stuffed into the x_q dead bytes (h1233)
 //   GAUDI_STAGE_XD_PATTERN   0      1 = NON-periodic x_d host pattern (h1237 item 0)
 //   GAUDI_STAGE_XDROW_GROUP  1      the xdrow witness's x_d group G = blocks 64G..64G+63 (h1237 item 1)
-//   GAUDI_STAGE_BODY   xdrow         dispatch the xdrow_blk128 witness instead of a stage ELF
+//   GAUDI_STAGE_BODY   shuf|bias|xdrow  the launched body (h1265: the staged
+//                                     "stage"/"half" arms were retired; empty is
+//                                     now refused, no implicit stage-0 default)
+//                                     xdrow = the h1237 lane-order witness
 //                                     bias = the FUSED residual body gemv_q4_0_blk128bias_xr on a 6th
 //                                     buffer (a REAL {w_pad} f32 bias; x_d sized nb*4 exactly, the
 //                                     bias right behind it in one allocation -- h1239 item 1)
@@ -9129,38 +9135,32 @@ int rung_stage_probe() {
     const uint32_t items = (uint32_t) stage_env_u64("GAUDI_STAGE_ITEMS", 128);
     const uint32_t runs  = (uint32_t) stage_env_u64("GAUDI_STAGE_RUNS", 10);
     const uint32_t warm  = (uint32_t) stage_env_u64("GAUDI_STAGE_WARMUP", 3);
-    // h1064: BODY=shuf|half launches a real body ELF by name instead of a staged
-    // probe ELF. `items` (GAUDI_STAGE_ITEMS) stays the number of 512-row GROUPS,
-    // so both bodies cover the SAME w_q plane regardless of body: the shipped
-    // body runs `items` work items (512 rows each), the half body runs 2*items
-    // (256 rows each). Everything else (planes, descriptor, store) is the
-    // stage-4 / production dispatch form.
+    // h1265: the staged load-rate ELFs (stage0..7/9/10) and the 256-row half
+    // body were retired. GAUDI_STAGE_BODY now selects only a real body by name
+    // (shuf|bias) or the h1237 xdrow witness; every other value -- the old
+    // "stage"/"0" default and "half" -- is REFUSED. `items` stays the number of
+    // 512-row GROUPS, so every body covers the SAME w_q plane.
     const char * body_env = getenv("GAUDI_STAGE_BODY");
-    const bool   body_stage = body_env == nullptr || body_env[0] == '\0'
-                              || strcmp(body_env, "stage") == 0 || strcmp(body_env, "0") == 0;
-    const bool   body_half  = body_env != nullptr && strcmp(body_env, "half") == 0;
-    const bool   body_shuf  = body_env != nullptr && strcmp(body_env, "shuf") == 0;
+    const gaudi_stage_probe::Body body = gaudi_stage_probe::parse(body_env);
+    if (body == gaudi_stage_probe::Body::Invalid) {
+        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be shuf|bias|xdrow (got '%s');"
+               " the staged (stage) and half arms were retired at h1265\n",
+               body_env != nullptr ? body_env : "");
+        return 1;
+    }
+    const bool   body_shuf  = body == gaudi_stage_probe::Body::Shuf;
+    const bool   body_bias  = body == gaudi_stage_probe::Body::Bias;
     // h1239 item 1: BODY=bias launches the FUSED residual body by name
     // (gemv_q4_0_blk128bias = the blk128shuf matmul + the bias-only epilogue,
     // h1005). It is a real body on the stage-4 / production planes PLUS a sixth
     // buffer: a REAL non-zero f32 bias {w_pad}. The planes, descriptor and
     // store are the production dispatch's (gaudi-ops.cpp bias_flush):
     // tensors[4] = bias, tensors[5] = output, n_inputs 5.
-    const bool   body_bias  = body_env != nullptr && strcmp(body_env, "bias") == 0;
-    const bool   body_real  = body_half || body_shuf || body_bias;
+    const bool   body_real  = gaudi_stage_probe::is_real(body);
     // h1237 item 1: the lane-order witness (xdrow_blk128), loaded by name like
     // the staged probes. It reads only x_d and dumps XDROW_OUT_FLOATS f32.
-    const bool   body_xdrow = body_env != nullptr && strcmp(body_env, "xdrow") == 0;
-    if (!body_stage && !body_half && !body_shuf && !body_xdrow && !body_bias) {
-        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be empty|stage|shuf|half|xdrow|bias (got '%s')\n", body_env);
-        return 1;
-    }
-    const uint64_t work_items = body_half ? (uint64_t) items * 2 : (uint64_t) items;
-    // stages 0-7, 9 and 10 are valid; 8 is reserved for h1054's shape-exact twin.
-    if (stage > 10 || stage == 8) {
-        printf("[STAGE FAIL] GAUDI_STAGE must be 0|1|2|3|4|5|6|7|9|10 (got %u)\n", stage);
-        return 1;
-    }
+    const bool   body_xdrow = body == gaudi_stage_probe::Body::Xdrow;
+    const uint64_t work_items = (uint64_t) items;
     if (k == 0 || k % 32 != 0 || items == 0 || runs == 0) {
         printf("[STAGE FAIL] bad shape k=%u (%%32) items=%u runs=%u\n", k, items, runs);
         return 1;
@@ -9423,25 +9423,12 @@ int rung_stage_probe() {
     }
 
     gaudi_launch_desc d = {};
-    d.kernel_name    = body_half ? "gemv_q4_0_blk128half"  // h1064: real 256-row body
-                     // h1253: the plain body was retired; the fixed drop-in with
-                     // the plain x_d tensor (reader-only, bitwise the old body) runs.
-                     : body_shuf ? "gemv_q4_0_blk128shuf_xr"  // the reader-only 512-row body
-                     : body_bias ? "gemv_q4_0_blk128bias_xr"  // h1253: the fused GEMV+ADD reader-only body
-                     : stage == 0 ? "stage0_blk128"
-                     : stage == 1 ? "stage1_blk128"
-                     : stage == 2 ? "stage2_blk128"
-                     : stage == 3 ? "stage3_blk128"
-                     : stage == 4 ? "stage4_blk128"
-                     : stage == 5 ? "stage5_blk128"
-                     : stage == 6 ? "stage6_blk128"
-                     : stage == 7 ? "stage7_blk128"
-                     : stage == 9 ? "stage9_blk128"   // 7a: + the f16->f32 convert
-                                  : "stage10_blk128"; // 7a with the default swizzle
-    if (body_xdrow) {
-        d.kernel_name = "xdrow_blk128";   // h1237 item 1: the lane-order witness
-    }
-    d.index_space[0] = (uint32_t) work_items; // 512-row blocks (stage/shuf) or 256-row (half)
+    // h1265: only the live arms remain -- the two reader-only shipped bodies
+    // (shuf/bias) and the xdrow witness. The staged and half bodies were retired.
+    d.kernel_name    = body_shuf ? "gemv_q4_0_blk128shuf_xr"  // the reader-only 512-row body
+                     : body_bias ? "gemv_q4_0_blk128bias_xr"  // the fused GEMV+ADD reader-only body
+                                 : "xdrow_blk128";            // h1237 item 1: the lane-order witness
+    d.index_space[0] = (uint32_t) work_items; // 512-row blocks (shuf/bias) or the 1-item xdrow
     d.index_space[1] = 1;       // n_tok = 1
     d.tensors[0]     = { va[0], { (uint32_t) xq_bytes, 1, 0, 0, 0 }, 1, {} };
     d.tensors[1]     = { va[1], { (uint32_t) nb, 1, 0, 0, 0 }, 4, {} };
@@ -9503,7 +9490,7 @@ int rung_stage_probe() {
            " xd-in-plane=%d xd-pattern=%d"
            " | w_q %.2f MB (weights), x_q %.2f MB (+%.1f%%), w_d-read %.2f MB (+%.1f%%),"
            " x_d-read %.3f MB | reads %.2f MB\n",
-           body_xdrow ? "xdrow" : body_half ? "half" : body_shuf ? "shuf" : body_bias ? "bias" : "stage", d.kernel_name,
+           body_xdrow ? "xdrow" : body_shuf ? "shuf" : "bias", d.kernel_name,
            stage, k, items, (unsigned long long) work_items, (unsigned long long) nb,
            parts, mask, runs, warm, (int) xdip, (int) xdpat,
            (double) wq_bytes / 1e6, (double) act_bytes / 1e6,

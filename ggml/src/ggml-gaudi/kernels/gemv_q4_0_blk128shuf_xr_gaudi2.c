@@ -100,106 +100,106 @@ void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor 
                 const int5 gr_ = {b0_, c, 0, 0, 0};
                 const float64 xrow_ = v_f32_ld_tnsr_b(gr_, x_d);
                 const int bhi_ = (b0_ + 64 < B) ? (b0_ + 64) : B;
-            for (int b = b0_; b < bhi_; ++b)
-            {
-                short256 ia0; ia0.v1 = 0; ia0.v2 = 0;
-                short256 ia1; ia1.v1 = 0; ia1.v2 = 0;
-                short256 ia2; ia2.v1 = 0; ia2.v2 = 0;
-                short256 ia3; ia3.v1 = 0; ia3.v2 = 0;
-
-                const int wb = wbase + b * 8192;
-                // the packed activation plane is shared by every row block:
-                // one 1024-B (4 x 256-B) vector group per 32-k block.
-                const int xpb = b * 1024;
-
-                // ONE weight cursor walked 256 B per chunk; the row block is a
-                // constant addend, so four block cursors do not stay live.
-                int5 wc = {wb, 0, 0, 0, 0};
-                int5 xc = {xpb, 0, 0, 0, 0};
-
-                // wright's shape: the counted loop is the c0 group (4 chunks x
-                // 4 row blocks = 16 chunk-MACs); fold + epilogue run once per
-                // 32-k group, OUTSIDE it.
-                #pragma unroll 1
-                for (int c0 = 0; c0 < 2; ++c0)
+                for (int b = b0_; b < bhi_; ++b)
                 {
-                    const char256 xv0 = v_i8_ld_tnsr_b(xc, x_q); xc[0] += 256;
-                    const char256 xv1 = v_i8_ld_tnsr_b(xc, x_q); xc[0] += 256;
+                    short256 ia0; ia0.v1 = 0; ia0.v2 = 0;
+                    short256 ia1; ia1.v1 = 0; ia1.v2 = 0;
+                    short256 ia2; ia2.v1 = 0; ia2.v2 = 0;
+                    short256 ia3; ia3.v1 = 0; ia3.v2 = 0;
 
-                    // chunk pair computed immediately before its MAC so only
-                    // two chunk operands are live at a time (holding all 8
-                    // across the four MACs was the 512 B VLM spill's peak).
-#define BLK128_C(LO, HI)                                                          \
-    {                                                                             \
-        const int5 ix0 = {wc[0],        0, 0, 0, 0};                              \
-        const int5 ix1 = {wc[0] + 2048, 0, 0, 0, 0};                              \
-        const int5 ix2 = {wc[0] + 4096, 0, 0, 0, 0};                              \
-        const int5 ix3 = {wc[0] + 6144, 0, 0, 0, 0};                              \
-        wc[0] += 256;                                                             \
-        const uchar512 u0 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix0, w_q), 0, (uchar512) {0}, 1, 0); \
-        const uchar512 u1 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix1, w_q), 0, (uchar512) {0}, 1, 0); \
-        const uchar512 u2 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix2, w_q), 0, (uchar512) {0}, 1, 0); \
-        const uchar512 u3 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix3, w_q), 0, (uchar512) {0}, 1, 0); \
-        ia0 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u0.v1, HI, (char256) u0.v2, -8, ia0); \
-        ia1 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u1.v1, HI, (char256) u1.v2, -8, ia1); \
-        ia2 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u2.v1, HI, (char256) u2.v2, -8, ia2); \
-        ia3 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u3.v1, HI, (char256) u3.v2, -8, ia3); \
-    }
-                    const uchar256 ib_lo_ = v_u8_or_b(ia_lo, 0x04);
-                    const uchar256 ib_hi_ = v_u8_or_b(ia_hi, 0x04);
+                    const int wb = wbase + b * 8192;
+                    // the packed activation plane is shared by every row block:
+                    // one 1024-B (4 x 256-B) vector group per 32-k block.
+                    const int xpb = b * 1024;
+
+                    // ONE weight cursor walked 256 B per chunk; the row block is a
+                    // constant addend, so four block cursors do not stay live.
+                    int5 wc = {wb, 0, 0, 0, 0};
+                    int5 xc = {xpb, 0, 0, 0, 0};
+
+                    // wright's shape: the counted loop is the c0 group (4 chunks x
+                    // 4 row blocks = 16 chunk-MACs); fold + epilogue run once per
+                    // 32-k group, OUTSIDE it.
+                    #pragma unroll 1
+                    for (int c0 = 0; c0 < 2; ++c0)
                     {
-                        const char256 lo = v_i8_shuffle_b(xv0, ia_lo, 0, (char256) 0);
-                        const char256 hi = v_i8_shuffle_b(xv0, ia_hi, 0, (char256) 0);
-                        BLK128_C(lo, hi)
+                        const char256 xv0 = v_i8_ld_tnsr_b(xc, x_q); xc[0] += 256;
+                        const char256 xv1 = v_i8_ld_tnsr_b(xc, x_q); xc[0] += 256;
+
+                        // chunk pair computed immediately before its MAC so only
+                        // two chunk operands are live at a time (holding all 8
+                        // across the four MACs was the 512 B VLM spill's peak).
+    #define BLK128_C(LO, HI)                                                          \
+        {                                                                             \
+            const int5 ix0 = {wc[0],        0, 0, 0, 0};                              \
+            const int5 ix1 = {wc[0] + 2048, 0, 0, 0, 0};                              \
+            const int5 ix2 = {wc[0] + 4096, 0, 0, 0, 0};                              \
+            const int5 ix3 = {wc[0] + 6144, 0, 0, 0, 0};                              \
+            wc[0] += 256;                                                             \
+            const uchar512 u0 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix0, w_q), 0, (uchar512) {0}, 1, 0); \
+            const uchar512 u1 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix1, w_q), 0, (uchar512) {0}, 1, 0); \
+            const uchar512 u2 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix2, w_q), 0, (uchar512) {0}, 1, 0); \
+            const uchar512 u3 = v_convert_u4_to_u8_all_b((uchar256) v_i8_ld_tnsr_b(ix3, w_q), 0, (uchar512) {0}, 1, 0); \
+            ia0 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u0.v1, HI, (char256) u0.v2, -8, ia0); \
+            ia1 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u1.v1, HI, (char256) u1.v2, -8, ia1); \
+            ia2 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u2.v1, HI, (char256) u2.v2, -8, ia2); \
+            ia3 = v_i8_mac_x2_zp_acc16_b(LO, (char256) u3.v1, HI, (char256) u3.v2, -8, ia3); \
+        }
+                        const uchar256 ib_lo_ = v_u8_or_b(ia_lo, 0x04);
+                        const uchar256 ib_hi_ = v_u8_or_b(ia_hi, 0x04);
+                        {
+                            const char256 lo = v_i8_shuffle_b(xv0, ia_lo, 0, (char256) 0);
+                            const char256 hi = v_i8_shuffle_b(xv0, ia_hi, 0, (char256) 0);
+                            BLK128_C(lo, hi)
+                        }
+                        {
+                            const char256 lo = v_i8_shuffle_b(xv0, ib_lo_, 0, (char256) 0);
+                            const char256 hi = v_i8_shuffle_b(xv0, ib_hi_, 0, (char256) 0);
+                            BLK128_C(lo, hi)
+                        }
+                        {
+                            const char256 lo = v_i8_shuffle_b(xv1, ia_lo, 0, (char256) 0);
+                            const char256 hi = v_i8_shuffle_b(xv1, ia_hi, 0, (char256) 0);
+                            BLK128_C(lo, hi)
+                        }
+                        {
+                            const char256 lo = v_i8_shuffle_b(xv1, ib_lo_, 0, (char256) 0);
+                            const char256 hi = v_i8_shuffle_b(xv1, ib_hi_, 0, (char256) 0);
+                            BLK128_C(lo, hi)
+                        }
+    #undef BLK128_C
                     }
-                    {
-                        const char256 lo = v_i8_shuffle_b(xv0, ib_lo_, 0, (char256) 0);
-                        const char256 hi = v_i8_shuffle_b(xv0, ib_hi_, 0, (char256) 0);
-                        BLK128_C(lo, hi)
-                    }
-                    {
-                        const char256 lo = v_i8_shuffle_b(xv1, ia_lo, 0, (char256) 0);
-                        const char256 hi = v_i8_shuffle_b(xv1, ia_hi, 0, (char256) 0);
-                        BLK128_C(lo, hi)
-                    }
-                    {
-                        const char256 lo = v_i8_shuffle_b(xv1, ib_lo_, 0, (char256) 0);
-                        const char256 hi = v_i8_shuffle_b(xv1, ib_hi_, 0, (char256) 0);
-                        BLK128_C(lo, hi)
-                    }
-#undef BLK128_C
+
+                    // h1237 xr_c: documented lane broadcast (runtime lane index)
+                    const float64 xs = v_broadcast_element_f32(xrow_, b - b0_);
+
+                    // h238: SW_LINEAR, not the default swizzle. The default
+                    // convert de-interleaves (fold lane 2j -> f.v1[j], 2j+1 ->
+                    // f.v2[j]); with the natural epilogue/store that is exactly
+                    // the card's perm4 row order (row j <- fold lane 2j, row
+                    // 64+j <- 2j+1; h235 fit, both captured runs). SW_LINEAR
+                    // keeps fold lane r -> f lane r, so row r <- fold lane r.
+                    // The compiler realizes it with unpack.i16 element_stride=2
+                    // + mov_dg (the even/odd de-interleave), outside the counted
+                    // c0 loop: loop stays 51 cw, 39 VRF, 0 VLM.
+                    const float128 f0 = convert_short128_to_float128((short128) (ia0.v1 + ia0.v2), SW_LINEAR);
+                    const float128 f1 = convert_short128_to_float128((short128) (ia1.v1 + ia1.v2), SW_LINEAR);
+                    const float128 f2 = convert_short128_to_float128((short128) (ia2.v1 + ia2.v2), SW_LINEAR);
+                    const float128 f3 = convert_short128_to_float128((short128) (ia3.v1 + ia3.v2), SW_LINEAR);
+
+                    // one row scale f16 load per block, consumed immediately
+    #define BLK128_EPI(F, ROWOFF, ACC)                                                    \
+        {                                                                                 \
+            const int5 sd = {row0 + (ROWOFF), b, 0, 0, 0};                                \
+            const float128 wv = convert_half128_to_float128(v_f16_ld_tnsr_b(sd, w_d), SW_LINEAR); \
+            ACC = v_f32_mac_x2_b(v_f32_mul_x2_b((F), wv.v1, wv.v2), xs, xs, ACC);         \
+        }
+                    BLK128_EPI(f0, 0,   acc0)
+                    BLK128_EPI(f1, 128, acc1)
+                    BLK128_EPI(f2, 256, acc2)
+                    BLK128_EPI(f3, 384, acc3)
+    #undef BLK128_EPI
                 }
-
-                // h1237 xr_c: documented lane broadcast (runtime lane index)
-                const float64 xs = v_broadcast_element_f32(xrow_, b - b0_);
-
-                // h238: SW_LINEAR, not the default swizzle. The default
-                // convert de-interleaves (fold lane 2j -> f.v1[j], 2j+1 ->
-                // f.v2[j]); with the natural epilogue/store that is exactly
-                // the card's perm4 row order (row j <- fold lane 2j, row
-                // 64+j <- 2j+1; h235 fit, both captured runs). SW_LINEAR
-                // keeps fold lane r -> f lane r, so row r <- fold lane r.
-                // The compiler realizes it with unpack.i16 element_stride=2
-                // + mov_dg (the even/odd de-interleave), outside the counted
-                // c0 loop: loop stays 51 cw, 39 VRF, 0 VLM.
-                const float128 f0 = convert_short128_to_float128((short128) (ia0.v1 + ia0.v2), SW_LINEAR);
-                const float128 f1 = convert_short128_to_float128((short128) (ia1.v1 + ia1.v2), SW_LINEAR);
-                const float128 f2 = convert_short128_to_float128((short128) (ia2.v1 + ia2.v2), SW_LINEAR);
-                const float128 f3 = convert_short128_to_float128((short128) (ia3.v1 + ia3.v2), SW_LINEAR);
-
-                // one row scale f16 load per block, consumed immediately
-#define BLK128_EPI(F, ROWOFF, ACC)                                                    \
-    {                                                                                 \
-        const int5 sd = {row0 + (ROWOFF), b, 0, 0, 0};                                \
-        const float128 wv = convert_half128_to_float128(v_f16_ld_tnsr_b(sd, w_d), SW_LINEAR); \
-        ACC = v_f32_mac_x2_b(v_f32_mul_x2_b((F), wv.v1, wv.v2), xs, xs, ACC);         \
-    }
-                BLK128_EPI(f0, 0,   acc0)
-                BLK128_EPI(f1, 128, acc1)
-                BLK128_EPI(f2, 256, acc2)
-                BLK128_EPI(f3, 384, acc3)
-#undef BLK128_EPI
-            }
             }
 
             const int5 o0 = {row0,       c, 0, 0, 0};

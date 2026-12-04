@@ -50,10 +50,8 @@ set(WORD_BUDGETS
     # build_gaudi/kernels_h1239/bias_xr/gemv_q4_0_blk128bias_gaudi2.o.
     "gemv_q4_0_blk128bias_xr     51"
 
-    # h307 probe: the same body with wright's addressing form (four
-    # persistent row-block cursors). One innermost loop = 46 cw, derived
-    # from the build that added it (2026-11-15).
-    "gemv_q4_0_blk128c4          46"
+    # h1265: the h307 gemv_q4_0_blk128c4 wright-addressing probe was retired
+    # (source deleted).
 
     # h323 probe: the PREFILL tile on the blk128 plane (acc16 x2, `_bc` 4-byte
     # activation view). One innermost loop (4 chunks x 4 row blocks) = 47 cw,
