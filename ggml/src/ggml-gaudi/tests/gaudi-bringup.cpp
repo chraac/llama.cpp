@@ -26998,6 +26998,20 @@ int rung_h696_mixed() {
     //                          without barriers, so the final rep skips the cg_wait
     //                          and the extra-credit probe and the VERDICT is carried
     //                          by the SOB wait rc. Accepts 0|1.
+    //   GAUDI_H696_YIELD       0 = every emitted yield bit as recorded (default). 1 =
+    //                          set the yield bit (bit 4 of a command's first word) on
+    //                          the TPC static list's LAST descriptor. 2 = also on the
+    //                          dynamic chunk's switch NOP. Firmware header
+    //                          (gaudi2_arc_eng_packets.h, eng_arc_cmd_static_desc_v2_t /
+    //                          eng_arc_cmd_nop_t): "Yield ARC control to the other list
+    //                          (s/d) after execution". The vendor's TPC recipe
+    //                          (tpc_template_gen.h: static_desc_v2[2].init(...,
+    //                          /*yieldEn*/ true, ...)) and GaudiInfer's Direct runtime set
+    //                          it on the main execution blob (the last static descriptor)
+    //                          and the dynamic NOP. Our two-chunk builders pass
+    //                          yield=false everywhere. Two-chunk lists only (the h748
+    //                          3-desc list already yields on its last descriptor).
+    //                          Accepts 0|1|2.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
@@ -27014,6 +27028,7 @@ int rung_h696_mixed() {
     const uint32_t b2b          = env_u32("GAUDI_H696_B2B", 0u);
     const uint32_t barriers     = env_u32("GAUDI_H696_BARRIERS", 0u);
     const uint32_t wait         = env_u32("GAUDI_H696_WAIT", 0u);
+    const uint32_t yield_v      = env_u32("GAUDI_H696_YIELD", 0u);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -27052,6 +27067,10 @@ int rung_h696_mixed() {
     }
     if (wait > 1u) {
         printf("[H696 FAIL] GAUDI_H696_WAIT must be 0|1\n");
+        return 2;
+    }
+    if (yield_v > 2u) {
+        printf("[H696 FAIL] GAUDI_H696_YIELD must be 0|1|2\n");
         return 2;
     }
     const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
@@ -27664,6 +27683,22 @@ int rung_h696_mixed() {
                                                   tpc_op) == 0) {
                 printf("[H696 FAIL] TPC static list — no submit made\n");
                 return finish(1);
+            }
+            if (yield_v > 0u) {
+                // h696 yield knob: bit 4 of the LAST static descriptor's first word
+                // (and, at 2, of the dynamic chunk's switch NOP word at +4).
+                const uint32_t last_w0_off = TPC_STAT_OFF + 4 + 8 * (tpc_cpus - 1);
+                uint32_t sw = 0;
+                memcpy(&sw, image.data() + last_w0_off, 4);
+                sw |= 0x10u;
+                memcpy(image.data() + last_w0_off, &sw, 4);
+                uint32_t nw = 0;
+                memcpy(&nw, image.data() + TPC_DYN_OFF + 4, 4);
+                if (yield_v >= 2u) {
+                    nw |= 0x10u;
+                    memcpy(image.data() + TPC_DYN_OFF + 4, &nw, 4);
+                }
+                printf("[H1222] yield=%u: static last desc w0=%08x dyn nop w1=%08x\n", yield_v, sw, nw);
             }
         }
         // each program lands at recipe_base + its descriptor's offset
