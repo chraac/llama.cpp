@@ -277,7 +277,15 @@ enum ggml_gaudi2_kernel : uint32_t {
     // the A/B control by name; default ON, GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=0
     // restores the control. Five operands like the bias body, own blob.
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS_XR = 87,
-    GGML_GAUDI2_KERNEL_COUNT    = 88,
+    // h1254: the shipped Q6_K decode body with the per-block x_d scalar load
+    // replaced by ONE 64-lane x_d tensor read per group of 64 blocks plus a
+    // documented lane broadcast (the reader-only C form; the producer is the
+    // shipped activation quantizer, the ordinary x_d tensor is read). Bitwise
+    // the shipped body's. Own ELF so the shipped body stays the A/B control by
+    // name; dispatch stays on the shipped body until the model-free card probe
+    // prices this one.
+    GGML_GAUDI2_KERNEL_GEMV_Q6_K_C = 88,
+    GGML_GAUDI2_KERNEL_COUNT    = 89,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

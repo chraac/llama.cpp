@@ -10531,7 +10531,13 @@ static bool spmu_q6k_fixture_open(spmu_q6k_fixture & f, const char * tag) {
     }
 
     f.xq_bytes = k;
-    f.xd_bytes = (uint64_t) nb * 4;
+    // h1254: x_d carries 64 floats of slack past nb. The C-form body reads a
+    // 64-lane tensor row per group of 64 blocks, so the last partial group's
+    // read addresses up to 63 floats past nb; those lanes are never broadcast
+    // (the block loop stops at B) and the tensor unit clips at dims[0], but the
+    // real dispatch's x_d sits in a scratch sub-range with the same slack and
+    // the model-free probe models it. The shipped body reads only [0, nb).
+    f.xd_bytes = ((uint64_t) nb + 64) * 4;
     f.wq_bytes = (uint64_t) n * k;
     f.wd_bytes = (uint64_t) n * sb * 2;
     f.o_bytes  = (uint64_t) n * 4;
@@ -10551,7 +10557,7 @@ static bool spmu_q6k_fixture_open(spmu_q6k_fixture & f, const char * tag) {
     }
 
     std::vector<int8_t>   xq(k);
-    std::vector<float>    xd(nb);
+    std::vector<float>    xd(nb + 64, 0.0f);  // h1254: 64 floats of C-form read slack
     std::vector<int8_t>   wq((size_t) n * k);
     std::vector<uint16_t> wd((size_t) n * sb);
     std::vector<float>    out((size_t) n, -1.0f);
@@ -10593,7 +10599,8 @@ static bool spmu_q6k_fixture_open(spmu_q6k_fixture & f, const char * tag) {
     const char * body_alias = (body != nullptr && body[0] != '\0') ? body : "lanes";
     const probe_body_row * brow = probe_body_by_alias(PF_SPMU_Q6K, body_alias);
     if (brow == nullptr) {
-        printf("[%s FAIL] unknown GAUDI_SPMU_Q6K_BODY '%s' (lanes | hoist)\n", tag, body);
+        printf("[%s FAIL] unknown GAUDI_SPMU_Q6K_BODY '%s' (lanes | hoist | ggml_gemv_q6_k_lanes_c)\n",
+               tag, body);
         spmu_q6k_fixture_close(f);
         return false;
     }
@@ -10633,6 +10640,24 @@ static bool spmu_q6k_fixture_open(spmu_q6k_fixture & f, const char * tag) {
             spmu_q6k_fixture_close(f);
             return false;
         }
+    }
+
+    // h1254 item 2: optional raw f32 output dump for the bit-exact A/B. The
+    // h1240 driver compared nothing but the sanity mean; the C-form port must
+    // produce the shipped body's bytes, so the driver runs both arms with this
+    // knob and `cmp`s the files. Unset/empty = no file (today's behaviour).
+    if (const char * dump = getenv("GAUDI_Q6K_DUMP"); dump != nullptr && dump[0] != '\0') {
+        FILE * fp = fopen(dump, "wb");
+        if (fp == nullptr || fwrite(out.data(), sizeof(float), out.size(), fp) != out.size()) {
+            if (fp != nullptr) {
+                fclose(fp);
+            }
+            printf("[%s FAIL] q6k dump %s\n", tag, dump);
+            spmu_q6k_fixture_close(f);
+            return false;
+        }
+        fclose(fp);
+        printf("[%s] q6k dump: %zu floats -> %s\n", tag, out.size(), dump);
     }
 
     printf("[%s] q6k stimulus: kernel=%s K=%u N=%u parts=%u mask=0x%x (dcore %u) warmup %u\n",

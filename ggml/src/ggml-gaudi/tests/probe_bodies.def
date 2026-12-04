@@ -87,6 +87,12 @@ PROBE_BODY(q4_0_acc16c2zp_u8_abl_skel,   "ggml_gemv_q4_0_acc16c2zp_u8_abl_skel",
 /* ---- spmu q6_K body alias ---- */
 PROBE_BODY(lanes, "ggml_gemv_q6_k_lanes",       PF_SPMU_Q6K, 0, PR_NONE, 0, 0)
 PROBE_BODY(hoist, "ggml_gemv_q6_k_lanes_hoist", PF_SPMU_Q6K, 0, PR_NONE, 0, 0)
+/* h1254: the reader-only C form (x_d read as a 64-lane tensor row per 64
+ * blocks). Same operands/index space; own ELF so the shipped body is the A/B
+ * control on the card. The alias is the PREFIXED kernel name on purpose: the
+ * pre-h1258 SPMU body knobs are the trap where a bare name silently launches a
+ * different body, so the driver spells the name the trace will print. */
+PROBE_BODY(ggml_gemv_q6_k_lanes_c, "ggml_gemv_q6_k_lanes_c", PF_SPMU_Q6K, 0, PR_NONE, 0, 0)
 
 /* ---- q8_0 bodies: PB_SPLIT1 marks the split-1-only (GAUDI_SPMU_Q8_KERNEL) path ---- */
 PROBE_BODY(lanes,    "ggml_gemv_q8_0_lanes",         PF_Q8_PERF,  PB_SPLIT1, PR_NONE, 0, 0)

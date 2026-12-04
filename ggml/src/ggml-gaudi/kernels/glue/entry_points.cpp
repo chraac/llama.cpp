@@ -145,6 +145,9 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // operands, x_d read as a 64-lane tensor row per 64 blocks). OWN blob: the
     // shipped fused body stays the A/B control by name.
     {_binary___gemv_q4_0_blk128bias_xr_gaudi2_o_start, _binary___gemv_q4_0_blk128bias_xr_gaudi2_o_end},
+    // h1254: the reader-only Q6_K decode body (x_d read as a 64-lane tensor row
+    // per 64 blocks). OWN blob: the shipped q6_K body stays the A/B control.
+    {_binary___gemv_q6_k_lanes_c_gaudi2_o_start, _binary___gemv_q6_k_lanes_c_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -247,6 +250,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_q4_0_zp_gaudi2",
     // h1239 item 3: the reader-only fused residual body (x_d read as a tensor row)
     "ggml_gemv_q4_0_blk128bias_xr_gaudi2",
+    // h1254: the reader-only Q6_K decode body (x_d read as a tensor row)
+    "ggml_gemv_q6_k_lanes_c",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -3142,6 +3147,13 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_gemv_mxfp4(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K:
                     return ggml::gaudi::glue::instantiate_gemv_q6_k(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_C:
+                    // h1254: the reader-only C form (one 64-lane x_d tensor
+                    // read per 64 blocks + a lane broadcast). Same operands and
+                    // index space as the shipped body; pass its OWN blob id
+                    // (the h83 fall-through lesson).
+                    return ggml::gaudi::glue::instantiate_gemv_q6_k(
+                        in_defs, out_defs, ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_C);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2:
                     // h83: this fell through to the Q6_K case and so
                     // instantiated the SHIPPED decode blob -- the Tok2* sim

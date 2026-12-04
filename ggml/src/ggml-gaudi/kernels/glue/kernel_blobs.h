@@ -133,6 +133,9 @@ extern unsigned char _binary___gdn_block_f32_gaudi2_o_end[];
 // D1: Q6_K GEMV (one byte per element, per-16 sub-block scale plane)
 extern unsigned char _binary___gemv_q6_k_lanes_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q6_k_lanes_gaudi2_o_end[];
+// h1254: the reader-only C form of the same body (x_d read as a tensor row)
+extern unsigned char _binary___gemv_q6_k_lanes_c_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q6_k_lanes_c_gaudi2_o_end[];
 // D1: Q4_K GEMV (packed nibbles + the affine scale/min pair) and the
 // activation quantizer variant that also emits the per-block sums
 extern unsigned char _binary___gemv_q4_k_lanes_gaudi2_o_start[];

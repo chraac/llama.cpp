@@ -253,6 +253,7 @@ set(ELF_MANIFEST_ROWS
     "gemv_q5_k_lanes_gu|1|1|generic|gemv_q5_k|58|ggml_gemv_q5_k_lanes_gu|instantiate_gemv_q4_k_gu|true,GGML_GAUDI2_KERNEL_GEMV_Q5_K_GU|1"
     "gemv_q5_k_lanes_tok4|0|1|generic|gemv_q5_k|40|ggml_gemv_q5_k_lanes_tok4|instantiate_gemv_q4_k|true,GGML_GAUDI2_KERNEL_GEMV_Q5_K_TOK4|1"
     "gemv_q6_k_lanes|1|1|generic|gemv_q6_k|34|ggml_gemv_q6_k_lanes|instantiate_gemv_q6_k||1"
+    "gemv_q6_k_lanes_c|1|1|generic|gemv_q6_k_lanes_c|88|ggml_gemv_q6_k_lanes_c|instantiate_gemv_q6_k|GGML_GAUDI2_KERNEL_GEMV_Q6_K_C|1"
     "gemv_q6_k_lanes_hoist|0|1|generic|gemv_q6_k|51|ggml_gemv_q6_k_lanes_hoist|instantiate_gemv_q6_k|GGML_GAUDI2_KERNEL_GEMV_Q6_K_HOIST|1"
     "gemv_q6_k_lanes_pre_k21|0|0|-||-1||||1"
     "gemv_q6_k_lanes_tok2|0|1|generic|gemv_q6_k|46|ggml_gemv_q6_k_lanes_tok2|instantiate_gemv_q6_k|GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2|1"

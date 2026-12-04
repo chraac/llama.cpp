@@ -2139,8 +2139,10 @@ class mock_launcher : public launcher {
             return compute_gemv_pair_q4_0(d);
         }
 
-        // Prefix match so the A/B body (ggml_gemv_q6_k_lanes_pre_k21) and
-        // the token tile (ggml_gemv_q6_k_lanes_tok4) still compute in --stub.
+        // Prefix match so the A/B body (ggml_gemv_q6_k_lanes_pre_k21), the
+        // token tile (ggml_gemv_q6_k_lanes_tok4) AND h1254's reader-only C form
+        // (ggml_gemv_q6_k_lanes_c: same 4-operand geometry and arithmetic, only
+        // the x_d read differs) still compute in --stub.
         if (strncmp(d.kernel_name, "ggml_gemv_q6_k_lanes", 20) == 0 ||
             // h354: the >=4-column prefill tile is a different literal; the
             // `q6_k_lanes` prefix does not match it.
