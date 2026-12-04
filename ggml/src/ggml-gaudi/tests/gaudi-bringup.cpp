@@ -27055,6 +27055,16 @@ int rung_h696_mixed() {
     //                          yield=false everywhere. Two-chunk lists only (the h748
     //                          3-desc list already yields on its last descriptor).
     //                          Accepts 0|1|2.
+    //   GAUDI_H696_LISTFORM     bit flags reshaping the two-chunk TPC lists toward the
+    //                          one production form known to re-dispatch static TPC
+    //                          lists (GaudiInfer's Direct runtime; UNLICENSED --
+    //                          mechanism only). 0 = off, the recorded bytes (default).
+    //                          Bit 0 (1) = the static chunk ends with ONE padding NOP
+    //                          instead of a switch-CQ NOP plus filler. Bit 1 (2) =
+    //                          the static descriptors use address index 6 and the
+    //                          recipe update writes ONE base there (TPC-only cells
+    //                          only). Bit 2 (4) = the dynamic chunk is ONE NOP
+    //                          (switch_cq=1, yield=1, padding 62 dwords). Accepts 0..7.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
@@ -27072,6 +27082,7 @@ int rung_h696_mixed() {
     const uint32_t barriers     = env_u32("GAUDI_H696_BARRIERS", 0u);
     const uint32_t wait         = env_u32("GAUDI_H696_WAIT", 0u);
     const uint32_t yield_v      = env_u32("GAUDI_H696_YIELD", 0u);
+    const uint32_t listform     = env_u32("GAUDI_H696_LISTFORM", 0u);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -27114,6 +27125,14 @@ int rung_h696_mixed() {
     }
     if (yield_v > 2u) {
         printf("[H696 FAIL] GAUDI_H696_YIELD must be 0|1|2\n");
+        return 2;
+    }
+    if (listform > 7u) {
+        printf("[H696 FAIL] GAUDI_H696_LISTFORM must be 0..7\n");
+        return 2;
+    }
+    if ((listform & 2u) != 0u && cell != "tpc") {
+        printf("[H696 FAIL] GAUDI_H696_LISTFORM bit 1 (index 6) needs a TPC-only cell\n");
         return 2;
     }
     const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
@@ -27719,7 +27738,8 @@ int rung_h696_mixed() {
             std::vector<ecb::static_desc> tsd(tpc_cpus);
             for (uint32_t i = 0; i < tpc_cpus; i++) {
                 const uint32_t aoff = tpc_cpus > 1u ? (TPC_CBS_OFF - RECIPE_OFF) + i * TPC_CB_STRIDE : tpc_cb_off;
-                tsd[i] = { (uint32_t) tpc_cbs[i].size(), RECIPE_IDX_PATCHING, aoff, i };
+                tsd[i] = { (uint32_t) tpc_cbs[i].size(),
+                           (listform & 2u) != 0u ? 6u : (uint32_t) RECIPE_IDX_PATCHING, aoff, i };
             }
             if (ecb::build_static_ecb_list_2chunk(image.data() + TPC_STAT_OFF,
                                                   REGION_BYTES - TPC_STAT_OFF, tsd.data(), tpc_cpus,
@@ -27742,6 +27762,24 @@ int rung_h696_mixed() {
                     memcpy(image.data() + TPC_DYN_OFF + 4, &nw, 4);
                 }
                 printf("[H1222] yield=%u: static last desc w0=%08x dyn nop w1=%08x\n", yield_v, sw, nw);
+            }
+            if (listform != 0u) {
+                // h1222 ladder11: reshape the two chunks toward GaudiInfer's Direct
+                // form (mechanism only; its runtime re-dispatches these lists).
+                if ((listform & 1u) != 0u) {
+                    // ONE padding NOP from just past the last descriptor to the chunk
+                    // end; the old switch-CQ NOP and the filler become its payload.
+                    const uint32_t sn = ecb_nop_word((256u - (4u + 8u * tpc_cpus) - 4u) / 4u,
+                                                     /*switch_cq=*/false, /*dma_completion=*/0,
+                                                     /*yield=*/false);
+                    memcpy(image.data() + TPC_STAT_OFF + 4 + 8 * tpc_cpus, &sn, 4);
+                }
+                if ((listform & 4u) != 0u) {
+                    // LIST_SIZE + ONE NOP (switch_cq=1, yield=1, padding 62 dwords).
+                    const uint32_t dn = ecb_nop_word(/*pad_dwords=*/62, /*switch_cq=*/true,
+                                                     /*dma_completion=*/0, /*yield=*/true);
+                    memcpy(image.data() + TPC_DYN_OFF + 4, &dn, 4);
+                }
             }
         }
         // each program lands at recipe_base + its descriptor's offset
@@ -27996,9 +28034,17 @@ int rung_h696_mixed() {
         const uint32_t n_grp    = (emit_mme && emit_tpc) ? 2u : 1u;
         grp[0] = (uint8_t) (emit_mme ? SCHED_GROUP_MME_COMPUTE : SCHED_GROUP_TPC_COMPUTE);
         grp[1] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
-        np += h727_nop7
-                  ? sched_write_update_recipe_base(prog + np, addrs4, idx4, 4, n_grp, grp)
-                  : sched_write_update_recipe_base(prog + np, addrs2, idx2, 2, n_grp, grp);
+        if (h727_nop7) {
+            np += sched_write_update_recipe_base(prog + np, addrs4, idx4, 4, n_grp, grp);
+        } else if ((listform & 2u) != 0u) {
+            // h1222 ladder11 bit 1: ONE base at index 6, the same recipe base the
+            // two-address form registers at PATCHING, as GaudiInfer does.
+            const uint64_t addrs1[1] = { reg_dev + RECIPE_OFF };
+            const uint8_t  idx1[1]   = { 6 };
+            np += sched_write_update_recipe_base(prog + np, addrs1, idx1, 1, n_grp, grp);
+        } else {
+            np += sched_write_update_recipe_base(prog + np, addrs2, idx2, 2, n_grp, grp);
+        }
     }
     // the sched NOP scal carries after the recipe update (0x00000025)
     {
@@ -28126,6 +28172,18 @@ int rung_h696_mixed() {
         printf(" %02x", prog[i]);
     }
     printf(" ...\n");
+    if (listform != 0u) {
+        // h1222 ladder11: the bytes the knob produced, before the first submit.
+        uint32_t sn = 0, dn = 0, d0 = 0, d1 = 0;
+        memcpy(&sn, image.data() + TPC_STAT_OFF + 4 + 8 * tpc_cpus, 4);
+        memcpy(&dn, image.data() + TPC_DYN_OFF + 4, 4);
+        memcpy(&d0, image.data() + TPC_STAT_OFF + 4, 4);
+        memcpy(&d1, image.data() + TPC_STAT_OFF + 8, 4);
+        printf("[H1222] listform=%u: static end nop=%08x dyn nop=%08x desc0 w0=%08x w1=%08x "
+               "upd=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+               listform, sn, dn, d0, d1, prog[0], prog[1], prog[2], prog[3], prog[4], prog[5], prog[6],
+               prog[7]);
+    }
     // h1222 phase 4a: engine 0's sync-object witness (dcore 0). Both knobs must
     // be present for WAIT=0; WAIT=1 always reads it (it is the wait's baseline).
     // This read must never change what the arm submits.
