@@ -27065,6 +27065,19 @@ int rung_h696_mixed() {
     //                          recipe update writes ONE base there (TPC-only cells
     //                          only). Bit 2 (4) = the dynamic chunk is ONE NOP
     //                          (switch_cq=1, yield=1, padding 62 dwords). Accepts 0..7.
+    //   GAUDI_H696_QMREAD      0 = off (default): no reads, no extra lines.
+    //                          1 = READBLOCK four TPC0 registers, once before
+    //                          scal_init and once immediately after it:
+    //                          cp_ext_switch (+0x894), arc_cq_cfg0 (+0x800),
+    //                          cq_cfg0[4] (+0x0F0) in the QMAN block
+    //                          mmDCORE0_TPC0_QM_BASE 0x1000007FFC00A000, and the
+    //                          TPC CFG STATUS (+0xD84; qm_idle bit 6 / qm_rdy
+    //                          bit 7) at mmDCORE0_TPC0_CFG_BASE 0x1000007FFC00B000.
+    //                          Prints one [H1222] qmread line per moment. The
+    //                          third moment (a stuck legacy TPC submission after
+    //                          scal_init) does not exist in this rung: it submits
+    //                          through scal streams, never hlthunk_command_submission.
+    //                          Accepts 0|1.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
@@ -27083,6 +27096,7 @@ int rung_h696_mixed() {
     const uint32_t wait         = env_u32("GAUDI_H696_WAIT", 0u);
     const uint32_t yield_v      = env_u32("GAUDI_H696_YIELD", 0u);
     const uint32_t listform     = env_u32("GAUDI_H696_LISTFORM", 0u);
+    const uint32_t qmread       = env_u32("GAUDI_H696_QMREAD", 0u);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -27129,6 +27143,10 @@ int rung_h696_mixed() {
     }
     if (listform > 7u) {
         printf("[H696 FAIL] GAUDI_H696_LISTFORM must be 0..7\n");
+        return 2;
+    }
+    if (qmread > 1u) {
+        printf("[H696 FAIL] GAUDI_H696_QMREAD must be 0|1\n");
         return 2;
     }
     if ((listform & 2u) != 0u && cell != "tpc") {
@@ -27227,7 +27245,46 @@ int rung_h696_mixed() {
         return rc;
     };
 
+    // h1222 qmread: the three QMAN registers resetQMANs writes
+    // (scal_init_gaudi2.cpp:466-473; offsets gaudi-scal-init.h:62-64) plus the
+    // TPC CFG STATUS register carrying the QMAN handshake lines
+    // (tpc_regs.h:748-749). All four are in the TPC0 ARC's DCCM window: QMAN
+    // block mmDCORE0_TPC0_QM_BASE 0x1000007FFC00A000 (gaudi2_blocks.h:7929),
+    // TPC CFG block mmDCORE0_TPC0_CFG_BASE 0x1000007FFC00B000 (:8025), STATUS
+    // +0xD84 (dcore0_tpc0_cfg_regs.h:167). Read through gaudi_cfg_read
+    // (HL_DEBUG_OP_READBLOCK); none is CQ_CFG1 +0x108, ARB_MST_AVAIL_CRED
+    // +0x4C0 or ARC_CQ_SHADOW_CI +0x865C. On the card, 11.57 (h241) scanned
+    // this whole +0xA000..+0xFFFF window of the four dcore0 TPC QMANs (every
+    // 4 KB chunk rc=0, 0 resets) and names +0xA800/+0xA894; 11.174 (h943) read
+    // the same three QMAN registers through CFG space with cp_cfg==1 sentinel.
+    constexpr uint64_t QMR_CP_EXT_SWITCH = 0x1000007FFC00A000ull + 0x894ull;
+    constexpr uint64_t QMR_ARC_CQ_CFG0   = 0x1000007FFC00A000ull + 0x800ull;
+    constexpr uint64_t QMR_CQ_CFG0_4     = 0x1000007FFC00A000ull + 0x0F0ull;
+    constexpr uint64_t QMR_TPC_STATUS    = 0x1000007FFC00B000ull + 0xD84ull;
+    auto qmread_dump = [&](const char * when) {
+        if (qmread == 0) {
+            return;
+        }
+        uint32_t v_ext = 0, v_arc = 0, v_cq4 = 0, v_tpc = 0;
+        const bool ok_ext = gaudi_cfg_read(fd, QMR_CP_EXT_SWITCH, &v_ext);
+        const bool ok_arc = gaudi_cfg_read(fd, QMR_ARC_CQ_CFG0, &v_arc);
+        const bool ok_cq4 = gaudi_cfg_read(fd, QMR_CQ_CFG0_4, &v_cq4);
+        const bool ok_tpc = gaudi_cfg_read(fd, QMR_TPC_STATUS, &v_tpc);
+        printf("[H1222] qmread %s: cp_ext_switch=0x%08x arc_cq_cfg0=0x%08x "
+               "cq_cfg0_4=0x%08x tpc_status=0x%08x%s\n",
+               when, v_ext, v_arc, v_cq4, v_tpc,
+               (ok_ext && ok_arc && ok_cq4 && ok_tpc) ? "" : " [read-fail]");
+    };
+    if (qmread != 0) {
+        printf("[H1222] qmread addr: cp_ext_switch=0x%llx arc_cq_cfg0=0x%llx "
+               "cq_cfg0_4=0x%llx tpc_status=0x%llx\n",
+               (unsigned long long) QMR_CP_EXT_SWITCH, (unsigned long long) QMR_ARC_CQ_CFG0,
+               (unsigned long long) QMR_CQ_CFG0_4, (unsigned long long) QMR_TPC_STATUS);
+    }
+
+    qmread_dump("before");
     const int init_rc = scal_init(fd, ":/default.json", &sh, nullptr);
+    qmread_dump("after");
     printf("[H696] scal_init rc=%d\n", init_rc);
     if (init_rc != 0) {
         printf("[H696 FAIL] scal_init refused — no submit made\n");
