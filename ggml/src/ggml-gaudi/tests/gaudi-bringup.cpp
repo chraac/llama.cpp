@@ -27127,10 +27127,23 @@ int rung_h696_mixed() {
     //                          mmDCORE0_TPC0_QM_BASE 0x1000007FFC00A000, and the
     //                          TPC CFG STATUS (+0xD84; qm_idle bit 6 / qm_rdy
     //                          bit 7) at mmDCORE0_TPC0_CFG_BASE 0x1000007FFC00B000.
-    //                          Prints one [H1222] qmread line per moment. The
-    //                          third moment (a stuck legacy TPC submission after
-    //                          scal_init) does not exist in this rung: it submits
+    //                          Prints one [H1222] qmread line per moment. This
+    //                          knob's own arm has no third moment: it submits
     //                          through scal streams, never hlthunk_command_submission.
+    //                          Accepts 0|1.
+    //   GAUDI_H1222_QMREAD_PENDING  0 = off (default): no host map, no submit,
+    //                          no read, no extra line. 1 = after the rung's own
+    //                          launch and verdict, submit ONE LEGACY hlthunk TPC
+    //                          CS on qid 20 (dcore0/TPC0) carrying the engine-0
+    //                          form-0 program (the same tpc::build_program body,
+    //                          its operands and .text in the scal-pool buffers
+    //                          staged above, its CB in a mapped HOST buffer),
+    //                          wait at most 2 s for it (under scal_init it is
+    //                          expected to stay pending), print the status word,
+    //                          read the descriptor's dcore0 sync object with the
+    //                          rung's mme_sob_read as the work-ran witness, then
+    //                          print the third [H1222] qmread moment, "pending".
+    //                          Never retried; the fd close is the teardown.
     //                          Accepts 0|1.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
@@ -27151,6 +27164,9 @@ int rung_h696_mixed() {
     const uint32_t yield_v      = env_u32("GAUDI_H696_YIELD", 0u);
     const uint32_t listform     = env_u32("GAUDI_H696_LISTFORM", 0u);
     const uint32_t qmread       = env_u32("GAUDI_H696_QMREAD", 0u);
+    // h1222: the third-moment probe -- a LEGACY hlthunk TPC submission made
+    // after scal_init and left pending (default off; see section 9).
+    const bool     qmread_pending = env_u32("GAUDI_H1222_QMREAD_PENDING", 0u) != 0u;
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -28598,6 +28614,96 @@ int rung_h696_mixed() {
                "-> %s\n",
                cell.c_str(), lw, got_credits, expect_credits, any_vacuous ? 1 : 0,
                (one_credit && !any_vacuous && rc == 0) ? "RETIRES" : "CLOSE");
+    }
+
+    // ---- 9. h1222: the third QMAN moment ------------------------------------
+    // A LEGACY hlthunk TPC submission (not a scal stream), made AFTER scal_init,
+    // carrying real TPC work: the same engine-0 form-0 program the rung builds
+    // above (tpc::build_program pairs tpc_cmd 0x1F with its icache-base write),
+    // on the TPC0 queue (qid 20, dcore0). Its descriptor names a real dcore0
+    // sync object, so the SOB delta is the proof the kernel ran even though the
+    // CS itself never retires. Default OFF: no host map, no submit, no read and
+    // no line, so every recorded arm stays byte- and log-identical.
+    //
+    // The CB is a mapped HOST buffer (hlthunk_host_memory_map, which h656 arm
+    // (a) proves survives scal_init); no device allocation happens here. The
+    // operands and .text are the scal-pool buffers staged above, so this CS
+    // reads memory that exists after scal_init. The submission is expected to
+    // stay pending; it is waited ONCE for at most 2 s and never retried, and
+    // the fd close (the driver's reset on descriptor close) is the teardown.
+    if (qmread_pending) {
+        if (!do_tpc) {
+            printf("[H1222] legacy TPC CS: skipped — cell '%s' has no TPC program\n", cell.c_str());
+        } else {
+            constexpr uint32_t LEGACY_TPC_QID = 20u;  // dcore0 / TPC0
+            // The rung's own SO knobs when set; otherwise a real dcore0 object
+            // and the "add 1" message. (so.addr 0 with message 0 faults the
+            // device, so neither default may leak into this path.) 0x400 is the
+            // dcore0 object this rung already treats as a valid TPC SOB (WAIT=1).
+            // Run with GAUDI_H696_CELL=tpc: in a mix cell the rung's own MME
+            // launch shares that object, so only a TPC-only cell makes the delta
+            // attributable to THIS legacy launch.
+            const uint32_t so_index = tpc_so_index != 0u ? tpc_so_index : 0x400u;
+            const uint32_t so_msg   = tpc_so_msg != 0u ? tpc_so_msg : 0x80000001u;
+            const uint32_t sob32 = (uint32_t) (smsync::sob_addr(0u, so_index) & 0xFFFFFFFFull);
+
+            tpc::desc ld  = {};
+            ld.tensors[0] = tpc::make_tensor_1d(ta_va, tn, 4);
+            ld.tensors[1] = tpc::make_tensor_1d(tb_va, tn, 4);
+            ld.tensors[2] = tpc::make_tensor_1d(to_va, tn, 4);
+            ld.so.addr    = sob32;
+            ld.so.message = so_msg;
+            ld.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
+            ld.k.kernel_base_hi = (uint32_t) (k_va >> 32);
+            ld.k.tid[0][0]      = 0;
+            ld.k.tid[0][1]      = tpc_points;
+            ld.k.kernel_config  = tpc::default_kernel_config(0);
+            ld.k.kernel_id      = 0;
+
+            // form 0: the hlthunk-style register program (never 0x1F without
+            // the icache-base write the launcher pairs it with).
+            cb::builder lb;
+            tpc::build_program(lb, ld, k_va, nullptr, 0, /*exec_eng_barrier=*/true);
+            lb.align_to(4096);  // smoke's rule: the QMAN never fetches a short CB
+            const uint32_t lb_size = (uint32_t) lb.bytes().size();
+
+            hlthunk_session & lsess = gaudi_session_for_fd(fd);
+            hlthunk_session::cb_buffer lcb;
+            if (!lsess.ok() || !lsess.alloc_cb(lcb, lb_size)) {
+                printf("[H1222] legacy TPC CS: no mapped host CB — no submit made\n");
+            } else {
+                memcpy(lcb.host, lb.bytes().data(), lb_size);
+                uint32_t   lsob_before    = 0;
+                const bool sob_before_ok = ggml::gaudi::detail::mme_sob_read(fd, sob32, &lsob_before);
+                const uint64_t seq = lsess.submit_at(lcb.device_va, lb_size, LEGACY_TPC_QID);
+                // One bounded wait. Under scal_init the CS is expected NOT to
+                // retire (h656/h660/h667); a BUSY status IS the pending state
+                // this probe needs. Never retried, never extended.
+                uint32_t   cs_status = 0xFFFFu;
+                const bool cs_retired = seq != 0 && lsess.wait(seq, 2000000u, &cs_status);
+                printf("[H1222] legacy TPC CS: qid %u cb=0x%llx %u B submit=%s seq=%llu wait=%s "
+                       "status=%u%s\n",
+                       LEGACY_TPC_QID, (unsigned long long) lcb.device_va, lb_size,
+                       seq != 0 ? "ok" : "FAILED", (unsigned long long) seq,
+                       cs_retired ? "COMPLETED" : "bounded-2s", cs_status,
+                       cs_status == 1u ? " (BUSY: accepted, still pending)" : "");
+                uint32_t   lsob_after    = 0;
+                const bool sob_after_ok = ggml::gaudi::detail::mme_sob_read(fd, sob32, &lsob_after);
+                const bool ran = sob_before_ok && sob_after_ok && lsob_after != lsob_before;
+                printf("[H1222] legacy TPC SOB: dcore=0 index=0x%x addr=0x%08x before=%u after=%u "
+                       "delta=%d%s\n",
+                       so_index, sob32, lsob_before, lsob_after,
+                       (int) ((int64_t) lsob_after - (int64_t) lsob_before),
+                       (!sob_before_ok || !sob_after_ok) ? " [read-fail]" :
+                       ran ? " — TPC work RAN under the pending CS" :
+                             " — NO PROOF the TPC work ran");
+                // The third moment: the four TPC0 registers while this legacy
+                // submission is still pending after scal_init.
+                gaudi_h1222_qmread_dump(fd, "pending");
+                // lcb stays mapped: the CS is pending, so the QMAN may still
+                // reference it; the fd close tears the mapping down.
+            }
+        }
     }
     return finish(rc);
 }
