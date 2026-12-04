@@ -257,6 +257,20 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-host-map PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
         add_dependencies(test-gaudi-host-map ggml-gaudi-stub)  # the test dlopens it
 
+        # h1266: the GGML_GAUDI_* knob registry, host-side. Links the backend
+        # (knob_getenv/knob_emit live in gaudi-ops.cpp) and scans the nine
+        # routed sources for raw GGML_GAUDI_* getenv sites; a planted raw
+        # getter must be flagged (the census bites). Card-free.
+        add_executable(test-gaudi-knobs tests/test-gaudi-knobs.cpp)
+        target_include_directories(test-gaudi-knobs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_compile_definitions(test-gaudi-knobs PRIVATE
+            GAUDI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(test-gaudi-knobs PRIVATE GTest::gtest_main ggml)
+        # Same trap as test-gaudi-q8-repack above: libggml-gaudi.so's dl_*
+        # references must stay resolved, so keep every library on the link line.
+        target_link_options(test-gaudi-knobs PRIVATE "LINKER:--no-as-needed")
+        add_test(NAME test-gaudi-knobs COMMAND test-gaudi-knobs)
+
         # H3 A5: the per-fd session (user-CB alloc/map, submit+wait, LIN_DMA
         # copies) exercised end-to-end against the stub journal; links the
         # shim too (the session calls the hlthunk_* wrappers)

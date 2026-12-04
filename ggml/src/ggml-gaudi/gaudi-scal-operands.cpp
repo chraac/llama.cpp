@@ -31,6 +31,7 @@
 
 #include "gaudi-hlthunk-session.h"  // gaudi_session_for_fd: register the shim
 #include "gaudi-sched-arc.h"        // gaudi_sched_arc_debug_mode_enter/release
+#include "gaudi-ops.h"              // h1266: knob_getenv (the seam knob)
 
 #include <cstdio>
 #include <cstdlib>
@@ -44,7 +45,7 @@ namespace {
 // OFF when unset, empty, or exactly "0" (h192 rms_strided pattern, not env_on):
 // compose forwards an unset knob as "" and an A/B can set the literal "0".
 bool seam_on() {
-    const char * v = getenv("GGML_GAUDI_SCAL_OPERANDS");
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_OPERANDS");
     return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 

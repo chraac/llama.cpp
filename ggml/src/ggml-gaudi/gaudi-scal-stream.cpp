@@ -31,6 +31,7 @@
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-launch.h"  // h292: gaudi_raw_dispatch (the launcher contract)
 #include "gaudi-sched-arc.h"
+#include "gaudi-ops.h"  // h1266: knob_getenv (the scal/MME stream knobs)
 
 #include "ggml-impl.h"
 
@@ -70,7 +71,7 @@ void put_u32(uint8_t * p, uint32_t offset, uint32_t value) {
 // the env is exactly "host_shared": then ecb_area_ keeps host_+ring_size_ and
 // the shipped path is unchanged byte for byte.
 bool list_area_host_shared_on() {
-    const char * v = getenv("GGML_GAUDI_LIST_AREA");
+    const char * v = knob_getenv("GGML_GAUDI_LIST_AREA");
     return v != nullptr && strcmp(v, "host_shared") == 0;
 }
 
@@ -82,7 +83,7 @@ bool list_area_host_shared_on() {
 // with its binary image. This knob moves that ring too. OFF unless exactly
 // "host_shared".
 bool ccb_area_host_shared_on() {
-    const char * v = getenv("GGML_GAUDI_CCB_AREA");
+    const char * v = knob_getenv("GGML_GAUDI_CCB_AREA");
     return v != nullptr && strcmp(v, "host_shared") == 0;
 }
 
@@ -583,7 +584,7 @@ namespace {
 // stream instead. Opt-in and absent/empty by default, so the shipped program and
 // every existing byte are unchanged.
 static uint32_t ring_stream_id() {
-    const char * v = std::getenv("GGML_GAUDI_MME_STREAM");
+    const char * v = knob_getenv("GGML_GAUDI_MME_STREAM");
     if (v != nullptr && v[0] != '\0') {
         char *              end = nullptr;
         const unsigned long id  = std::strtoul(v, &end, 0);
@@ -690,7 +691,7 @@ uint32_t build_launch(const ecb_dispatch_cfg & c, uint8_t * area, uint32_t area_
     // other group reads the shipped default. Env-gated, so OFF (unset/empty) is
     // byte-identical (shape_env stays nullptr either way when the env is unset).
     const bool   shape_ok         = c.group == SCHED_GROUP_MME_COMPUTE;
-    const char * shape_env        = shape_ok ? std::getenv("GGML_GAUDI_MME_SHAPE") : nullptr;
+    const char * shape_env        = shape_ok ? knob_getenv("GGML_GAUDI_MME_SHAPE") : nullptr;
     const bool   shape_production = shape_env != nullptr &&
                                   (std::strcmp(shape_env, "production") == 0 ||
                                    std::strcmp(shape_env, "production-fence") == 0);
@@ -724,7 +725,7 @@ uint32_t build_launch(const ecb_dispatch_cfg & c, uint8_t * area, uint32_t area_
         // shipped carrier); =6|sfg6 selects 6 (kSfgFw = the FW's SFG), the
         // negative control that must NOT execute; unset/any other => 4 (the
         // old-enum static-desc byte, the byte-identical shipped default).
-        const char * sfg  = std::getenv("GGML_GAUDI_MME_STATIC_OPCODE");
+        const char * sfg  = knob_getenv("GGML_GAUDI_MME_STATIC_OPCODE");
         const bool   sel5 = sfg != nullptr && (std::strcmp(sfg, "sfg") == 0 || std::strcmp(sfg, "5") == 0);
         const bool   sel6 = sfg != nullptr && (std::strcmp(sfg, "sfg6") == 0 || std::strcmp(sfg, "6") == 0);
         const uint32_t static_op = sel6   ? ecb::kSfgFw
@@ -959,7 +960,7 @@ bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw) {
     // MME form has always used the scal ring at CCB_DEFAULT_STREAM_ID=31. This
     // submits the SAME CB through the sched-arc path — one variable, opt-in
     // only, so the shipped default is unchanged.
-    if (const char * t = std::getenv("GGML_GAUDI_MME_TRANSPORT");
+    if (const char * t = knob_getenv("GGML_GAUDI_MME_TRANSPORT");
         t != nullptr && std::strcmp(t, "sched") == 0) {
         GGML_LOG_INFO("ggml-gaudi: scal-stream: raw dispatch via sched-arc (arm B) qid %u cb 0x%llx/%u B\n",
                       raw.qid, (unsigned long long) raw.cb_dev_va, raw.cb_bytes);
@@ -992,7 +993,7 @@ bool scal_copy::enabled() {
     // OFF when unset, empty, or exactly "0" (compose forwards "" for an unset
     // knob and an A/B can set "0"). Same pattern as the operands seam.
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_SCAL_COPY");
+        const char * v = knob_getenv("GGML_GAUDI_SCAL_COPY");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;
@@ -1362,7 +1363,7 @@ bool scal_copy::d2h(void * dest, uint64_t src_va, size_t size) {
 // ===========================================================================
 static bool mme_stream_submit_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_MME_STREAM_SUBMIT");
+        const char * v = knob_getenv("GGML_GAUDI_MME_STREAM_SUBMIT");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;
@@ -1781,7 +1782,7 @@ bool scal_cg_wait_compute(int, uint64_t, uint64_t, std::string * err) {
 }
 
 bool gaudi_mme_stream_enabled() {
-    const char * v = std::getenv("GGML_GAUDI_MME_STREAM_SUBMIT");
+    const char * v = knob_getenv("GGML_GAUDI_MME_STREAM_SUBMIT");
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 bool gaudi_dispatch_ecb_raw_stream(int, const gaudi_raw_dispatch &) {

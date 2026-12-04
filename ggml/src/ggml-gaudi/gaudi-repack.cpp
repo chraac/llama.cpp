@@ -541,7 +541,7 @@ void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad,
 // EMPTY STRINGS — a presence check is not an "is enabled" check. Every
 // GGML_GAUDI_* flag read in this file must go through this.
 static bool env_on(const char * name) {
-    const char * v = getenv(name);
+    const char * v = ggml::gaudi::knob_getenv(name);  // h1266: registry (device half)
     return v != nullptr && v[0] != '\0';
 }
 

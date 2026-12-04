@@ -27,6 +27,7 @@
 #include "gaudi-hlthunk-shim.h"
 
 #include "gaudi-prof.h"
+#include "gaudi-ops.h"  // h1266: knob_getenv (GGML_GAUDI_FAKE / _LIBRARY)
 
 #include "ggml-backend-dl.h"
 #include "ggml-impl.h"
@@ -273,11 +274,11 @@ static const gaudi_hlthunk_state & gaudi_hlthunk_state_get() {
         std::string candidates[4];
         int         ncandidates = 0;
 
-        if (const char * fake = getenv("GGML_GAUDI_FAKE"); fake != nullptr && *fake != '\0') {
+        if (const char * fake = ggml::gaudi::knob_getenv("GGML_GAUDI_FAKE"); fake != nullptr && *fake != '\0') {
             candidates[ncandidates++] = fake;
             s.is_stub                 = true;
         }
-        if (const char * lib = getenv("GGML_GAUDI_LIBRARY"); lib != nullptr && *lib != '\0') {
+        if (const char * lib = ggml::gaudi::knob_getenv("GGML_GAUDI_LIBRARY"); lib != nullptr && *lib != '\0') {
             candidates[ncandidates++] = lib;
         }
         candidates[ncandidates++] = "libhlthunk.so";

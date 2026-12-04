@@ -34,6 +34,7 @@
 #include "gaudi-sched-arc.h"
 #include "gaudi-prof.h"
 #include "gaudi-timing.h"
+#include "gaudi-ops.h"  // h1266: knob_getenv for the dispatch-teardown reads
 
 // ggml_aligned_malloc/free: the 64 B-aligned allocator ggml itself uses (it pads
 // to 64, 256 on s390x), instead of a per-platform pair in this file.
@@ -65,7 +66,7 @@ namespace {
 
 bool cs_trace_on() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_CS_TRACE");
+        const char * v = knob_getenv("GGML_GAUDI_CS_TRACE");
         return v != nullptr && v[0] != '\0';
     }();
     return on;
@@ -175,7 +176,7 @@ void gaudi_cs_live_report(int fd, const char * tag) {
 // CS wait timeout (see the header): read once — a pass either fits or it does
 // not, and expiring is already the anomalous path.
 static uint64_t timeout_from_env(const char * name, uint64_t fallback_us) {
-    if (const char * s = getenv(name); s != nullptr && s[0] != '\0') {
+    if (const char * s = knob_getenv(name); s != nullptr && s[0] != '\0') {
         const unsigned long long us = strtoull(s, nullptr, 0);
         if (us != 0) {
             return (uint64_t) us;
@@ -215,7 +216,7 @@ uint64_t hlthunk_session::batch_timeout_us() {
 // Unset/empty/exactly "0" = OFF: no flag, no print, byte-identical submit.
 static bool group_skip_reset_enabled() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_GROUP_SKIP_RESET");
+        const char * v = knob_getenv("GGML_GAUDI_GROUP_SKIP_RESET");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;
@@ -223,7 +224,7 @@ static bool group_skip_reset_enabled() {
 
 static int cs_submit(int fd, hlthunk_cs_in * in, hlthunk_cs_out * out) {
     static const uint32_t secs = [] {
-        const char * s = getenv("GGML_GAUDI_CS_TIMEOUT_S");
+        const char * s = knob_getenv("GGML_GAUDI_CS_TIMEOUT_S");
         return (s != nullptr && s[0] != '\0') ? (uint32_t) strtoul(s, nullptr, 0) : 0u;
     }();
     // h849: cs_submit maps in->flags to the KMD cs_flags verbatim (the timeout
@@ -313,7 +314,7 @@ bool hlthunk_session::attach(int fd) {
         return false;
     }
 
-    if (!gaudi_hlthunk_version_check() && getenv("GGML_GAUDI_STRICT_VERSION") != nullptr) {
+    if (!gaudi_hlthunk_version_check() && knob_getenv("GGML_GAUDI_STRICT_VERSION") != nullptr) {
         return false;
     }
 
@@ -341,7 +342,7 @@ bool hlthunk_session::attach(int fd) {
             }
         }
     }
-    if (const char * v = getenv("GGML_GAUDI_TPC"); v != nullptr && v[0] != '\0') {
+    if (const char * v = knob_getenv("GGML_GAUDI_TPC"); v != nullptr && v[0] != '\0') {
         const unsigned long n = strtoul(v, nullptr, 0);
         if (n < GAUDI2_NUM_TPCS) {
             tpc = (uint32_t) n;
@@ -354,7 +355,7 @@ bool hlthunk_session::attach(int fd) {
     // size field is 32-bit, so the cap may be conservative, and the host-mapped
     // staging image is PCIe-bound — fewer, larger packets may pay. The probe
     // knob is GGML_GAUDI_STAGE_CHUNK (bytes, 4 KiB..4 MiB).
-    if (const char * v = getenv("GGML_GAUDI_STAGE_CHUNK"); v != nullptr && v[0] != '\0') {
+    if (const char * v = knob_getenv("GGML_GAUDI_STAGE_CHUNK"); v != nullptr && v[0] != '\0') {
         const unsigned long n = strtoul(v, nullptr, 0);
         if (n >= 0x1000 && n <= 0x400000) {
             stage_chunk_ = n;
@@ -501,7 +502,7 @@ constexpr uint32_t W_PQ_CFG1_0 = 0x0B0, W_PQ_STS0_0 = 0x0C0, W_CQ_STS0_0 = 0x0F4
 
 bool qman_restore_enabled() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_QMAN_RESTORE");
+        const char * v = knob_getenv("GGML_GAUDI_QMAN_RESTORE");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;
@@ -522,7 +523,7 @@ static uint32_t qman_restore_submit_qid(uint32_t copy_qid) {
     if (copy_qid >= GAUDI2_QID_DCORE0_EDMA_0_0) {
         return copy_qid;
     }
-    const char * v = getenv("GGML_GAUDI_QMAN_RESTORE_QID");
+    const char * v = knob_getenv("GGML_GAUDI_QMAN_RESTORE_QID");
     if (v == nullptr || v[0] == '\0' || strcmp(v, "copy") == 0) {
         return copy_qid;
     }
@@ -612,7 +613,7 @@ void hlthunk_session::maybe_restore_qman(uint32_t qid) {
         return;
     }
     qman_restored_[qid] = true;
-    if (const char * t = getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+    if (const char * t = knob_getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
         fprintf(stderr, "[cs-trace] qman-restore qid=%u\n", qid);
     }
     // before-value (for the copy qid's PDMA0 QMAN): proves whether scal's writes
@@ -653,7 +654,7 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
         return 0;
     }
     maybe_restore_qman(qid);  // h855: env-off returns immediately, byte-identical
-    if (const char * t = getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+    if (const char * t = knob_getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
         fprintf(stderr, "[cs-trace] submit_at cb=0x%llx size=%u qid=%u\n",
                 (unsigned long long) cb_va, cb_size, qid);
     }
@@ -708,7 +709,7 @@ uint64_t hlthunk_session::submit_at_group(const cb_at * cbs, uint32_t n) {
     }
     last_was_sched_ = false;  // wait() must use hlthunk_wait_for_cs for this CS
 
-    if (const char * t = getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+    if (const char * t = knob_getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
         for (uint32_t i = 0; i < n; i++) {
             fprintf(stderr, "[cs-trace] submit_group[%u/%u] cb=0x%llx size=%u qid=%u\n", i, n,
                     (unsigned long long) cbs[i].cb_va, cbs[i].cb_size, cbs[i].qid);
@@ -762,7 +763,7 @@ uint64_t hlthunk_session::submit(cb_buffer & cb, uint32_t payload_bytes, uint32_
     }
 
     const submit_transport transport = gaudi_submit_transport_from_env();
-    if (const char * t = getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+    if (const char * t = knob_getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
         fprintf(stderr, "[cs-trace] submit cb=0x%llx size=%u qid=%u transport=%d\n",
                 (unsigned long long) cb.device_va, payload_bytes, qid, (int) transport);
     }
@@ -872,7 +873,7 @@ bool hlthunk_session::wait(uint64_t seq, uint64_t timeout_us, uint32_t * status)
 // Default OFF: unset / empty / "0" emit the byte-identical legacy packet stream.
 static bool cb_msg_barrier_enabled() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_CB_MSG_BARRIER");
+        const char * v = knob_getenv("GGML_GAUDI_CB_MSG_BARRIER");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;
@@ -939,7 +940,7 @@ static constexpr size_t copy_stage_max = 32u << 20;   // h552: 4 -> 32 MiB; the 
 // per-copy host map/unmap), so the effect can be attributed in one build.
 static bool bounce_enabled() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_BOUNCE");
+        const char * v = knob_getenv("GGML_GAUDI_BOUNCE");
         return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     return on;
@@ -1117,7 +1118,7 @@ bool hlthunk_session::staging_cg_enabled() {
     // a real default: unset, empty, or exactly "0" are OFF. NOT env_on (which
     // treats "0" as ON).
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_STAGING_CG");
+        const char * v = knob_getenv("GGML_GAUDI_STAGING_CG");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;
@@ -1238,7 +1239,7 @@ struct staging_qid_sel {
 static staging_qid_sel staging_qid_from_env() {
     static const staging_qid_sel v = [] {
         staging_qid_sel sel;
-        const char * s = getenv("GGML_GAUDI_STAGING_QID");
+        const char * s = knob_getenv("GGML_GAUDI_STAGING_QID");
         if (s != nullptr && s[0] != '\0') {
             if (strcmp(s, "rr") == 0) {
                 sel.rr = true;
@@ -1267,7 +1268,7 @@ bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t
 // byte-identical to the shipped path.
 static bool staging_cg_wait_cs_enabled() {
     static const bool on = [] {
-        const char * v = getenv("GGML_GAUDI_STAGING_CG_WAIT");
+        const char * v = knob_getenv("GGML_GAUDI_STAGING_CG_WAIT");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     return on;

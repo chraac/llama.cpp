@@ -31,6 +31,7 @@
 #include "gaudi-arc-cmds.h"
 #include "gaudi-ecb-list.h"
 #include "gaudi-hlthunk-shim.h"
+#include "gaudi-ops.h"  // h1266: knob_getenv (the mock's knob switches)
 #include "ggml-impl.h"
 
 #include <cmath>
@@ -46,7 +47,7 @@ namespace ggml::gaudi {
 namespace {
 
 bool gaudi_mock_env_compute() {
-    const char * v = getenv("GGML_GAUDI_STUB_COMPUTE");
+    const char * v = knob_getenv("GGML_GAUDI_STUB_COMPUTE");
     return v != nullptr && v[0] == '1';
 }
 
@@ -55,7 +56,7 @@ bool gaudi_mock_env_compute() {
 // "all" is the explicit spelling; the literal "1" keeps the old 27B-only list
 // as the control and "0" is the off arm.
 bool blk128bias_all() {
-    const char * v = getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
+    const char * v = knob_getenv("GGML_GAUDI_GEMV_BIAS_BLK128");
     return v == nullptr || v[0] == '\0' || strcmp(v, "all") == 0;
 }
 
@@ -112,7 +113,7 @@ static void gaudi_mock_dump_raw(const gaudi_launch_desc & d) {
     // cannot dump its bytes; it names the env-selected shape here so a
     // card-free run records which program the process would have submitted.
     {
-        const char * shape = getenv("GGML_GAUDI_MME_SHAPE");
+        const char * shape = knob_getenv("GGML_GAUDI_MME_SHAPE");
         if (shape != nullptr && shape[0] != '\0') {
             const bool prod  = strcmp(shape, "production") == 0 || strcmp(shape, "production-fence") == 0;
             const bool fence = strcmp(shape, "production-fence") == 0;
@@ -1977,7 +1978,7 @@ class mock_launcher : public launcher {
             return 0;
         }
 
-        if (const char * dump = getenv("GGML_GAUDI_DUMP_DESC"); dump != nullptr && dump[0] != '\0') {
+        if (const char * dump = knob_getenv("GGML_GAUDI_DUMP_DESC"); dump != nullptr && dump[0] != '\0') {
             gaudi_mock_dump_desc(d);
         }
 
@@ -2280,11 +2281,11 @@ namespace {
 // CI stub is named explicitly (GGML_GAUDI_FAKE), which is how a correctness
 // gate's reference arms compute on purpose.
 void require_device_or_die(const char * why) {
-    const char * v = getenv("GGML_GAUDI_REQUIRE_DEVICE");
+    const char * v = knob_getenv("GGML_GAUDI_REQUIRE_DEVICE");
     if (v == nullptr || v[0] == '\0' || strcmp(v, "0") == 0) {
         return;
     }
-    const char * fake = getenv("GGML_GAUDI_FAKE");
+    const char * fake = knob_getenv("GGML_GAUDI_FAKE");
     if (fake != nullptr && fake[0] != '\0') {
         return;
     }
@@ -2299,7 +2300,7 @@ launcher * create_launcher(launch_mode mode, int fd) {
     // $GGML_GAUDI_LAUNCH dispatch (design-notes §8)
     launch_mode m = mode;
     if (m == launch_mode::AUTO) {
-        const char * v = getenv("GGML_GAUDI_LAUNCH");
+        const char * v = knob_getenv("GGML_GAUDI_LAUNCH");
         if (v != nullptr && strcmp(v, "hlthunk") == 0) {
             m = launch_mode::HLTHUNK;
         }

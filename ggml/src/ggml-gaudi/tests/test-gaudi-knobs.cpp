@@ -1,0 +1,202 @@
+/*
+ * h1266: the GGML_GAUDI_* knob-registry host gate (card-free).
+ *
+ * Two jobs:
+ *   1. the registry records ONLY reads that go through ggml::gaudi::knob_getenv
+ *      — a planted raw getenv() is invisible to the one `[gaudi-knobs]` line,
+ *      and the line is emitted exactly once, on demand;
+ *   2. the source census bites: a planted unregistered getter is FLAGGED, and
+ *      the nine backend files routed at h1266 carry no raw GGML_GAUDI_* getenv
+ *      (the non-GGML literals — GAUDI_SUBMIT / GAUDI_SM_DCORE / GAUDI_SCAL_* —
+ *      are named exceptions and are not GGML_GAUDI_* knobs).
+ *
+ * The census plants are the falsifier: if the scanner stops flagging a raw
+ * registry read, test-gaudi-knobs fails before the tree's own sources matter.
+ */
+
+#include "gaudi-ops.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+#ifndef GAUDI_SOURCE_DIR
+#    error "GAUDI_SOURCE_DIR must name the ggml-gaudi source dir (CMake compile definition)"
+#endif
+
+namespace {
+
+// The P9 env-allowlist gate reads every GGML_GAUDI_* identifier in the backend
+// sources, so this test's own plant names are assembled at runtime — split so
+// a host-test fixture is not mistaken for a production knob.
+const std::string & knob_prefix() {
+    static const std::string p = std::string("GGML_") + "GAUDI_";
+    return p;
+}
+
+std::string knob_name(const char * tail) {
+    return knob_prefix() + tail;
+}
+
+// Everything knob_emit() writes lands on stderr; capture a call's output so the
+// test can prove what the ONE line does and does not list.
+std::string capture_stderr(const std::function<void()> & fn) {
+    std::fflush(stderr);
+    FILE * tmp = std::tmpfile();
+    if (tmp == nullptr) {
+        return "<tmpfile failed>";
+    }
+    const int saved = dup(fileno(stderr));
+    dup2(fileno(tmp), fileno(stderr));
+    fn();
+    std::fflush(stderr);
+    dup2(saved, fileno(stderr));
+    close(saved);
+
+    std::rewind(tmp);
+    std::string out;
+    char        buf[512];
+    size_t      n;
+    while ((n = std::fread(buf, 1, sizeof(buf), tmp)) > 0) {
+        out.append(buf, n);
+    }
+    std::fclose(tmp);
+    return out;
+}
+
+std::string read_file(const std::string & path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        return {};
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+struct violation {
+    std::string file;
+    int         line = 0;
+    std::string name;
+};
+
+// A raw `getenv(` read of a GGML_GAUDI_* name (or a dynamic name) is a
+// violation; a literal that is not GGML_GAUDI_* is a named non-knob exception.
+// `knob_getenv(` is not raw: the character before `getenv(` is `_`.
+std::vector<violation> scan_source(const std::string & text, const std::string & file) {
+    static const std::string needle = "getenv(";
+    static const std::string prefix = knob_prefix();
+
+    std::vector<violation> out;
+    size_t                 pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+        const char prev = pos == 0 ? '\0' : text[pos - 1];
+        const bool raw  = !(std::isalnum(static_cast<unsigned char>(prev)) || prev == '_');
+        if (raw) {
+            size_t arg = pos + needle.size();
+            while (arg < text.size() && std::isspace(static_cast<unsigned char>(text[arg]))) {
+                ++arg;
+            }
+            std::string name;
+            if (arg < text.size() && text[arg] == '"') {
+                const size_t end = text.find('"', arg + 1);
+                name             = text.substr(arg + 1, end == std::string::npos ? 0 : end - arg - 1);
+            } else {
+                name = "<dynamic>";
+            }
+            const bool allowed = !name.empty() && name != "<dynamic>" && name.compare(0, prefix.size(), prefix) != 0;
+            if (!allowed) {
+                const int line = 1 + static_cast<int>(std::count(text.begin(),
+                    text.begin() + static_cast<std::string::difference_type>(pos), '\n'));
+                out.push_back({ file, line, name });
+            }
+        }
+        pos += needle.size();
+    }
+    return out;
+}
+
+const char * const k_routed_files[] = {
+    "gaudi-hlthunk-session.cpp", "gaudi-kernel-loader.cpp", "gaudi-host-map.cpp",
+    "gaudi-scal-init.cpp",       "gaudi-scal-operands.cpp", "gaudi-scal-stream.cpp",
+    "gaudi-launch-mock.cpp",     "gaudi-repack.cpp",        "gaudi-hlthunk-shim.cpp",
+};
+
+}  // namespace
+
+// The registry records only knob_getenv reads; the ONE line names the control,
+// never the plant; a second emit is silent; a read prints nothing.
+TEST(knobs, registry_records_only_knob_getenv_reads) {
+    // The registry keys on the name POINTER (production callers pass literals),
+    // so keep these alive for the process lifetime.
+    static const std::string plant_raw = knob_name("H1266_PLANT_RAW");
+    static const std::string plant_ctl = knob_name("H1266_PLANT_CTL");
+    const std::string        raw_recorded = plant_raw + "=";
+
+    std::string before = capture_stderr([&] {
+        setenv(plant_raw.c_str(), "raw", 1);
+        const char * raw = std::getenv(plant_raw.c_str());
+        ASSERT_NE(raw, nullptr);
+        ASSERT_STREQ(raw, "raw");
+    });
+    EXPECT_TRUE(before.empty()) << "a raw read must not print before the first dispatch";
+
+    std::string control = capture_stderr([&] {
+        setenv(plant_ctl.c_str(), "ctl", 1);
+        const char * v = ggml::gaudi::knob_getenv(plant_ctl.c_str());
+        ASSERT_NE(v, nullptr);
+        ASSERT_STREQ(v, "ctl");
+    });
+    EXPECT_TRUE(control.empty()) << "a registry read must not print; the line is emitted on demand";
+
+    const std::string first = capture_stderr([] { ggml::gaudi::knob_emit(); });
+    EXPECT_NE(first.find("[gaudi-knobs]"), std::string::npos) << first;
+    EXPECT_NE(first.find(plant_ctl + "=ctl"), std::string::npos) << first;
+    EXPECT_EQ(first.find(raw_recorded), std::string::npos)
+        << "the planted raw getenv was recorded — the registry is not the only reader";
+
+    const std::string second = capture_stderr([] { ggml::gaudi::knob_emit(); });
+    EXPECT_TRUE(second.empty()) << "knob_emit must be idempotent (one line per process): " << second;
+}
+
+// The census is the gate; this proves it bites on a planted unregistered getter
+// and stays silent on the same name read through the registry.
+TEST(knobs, census_flags_a_planted_raw_getter) {
+    const std::string planted_source = "x = getenv(\"" + knob_name("FAKE_PLANT") + "\");\n";
+    const auto plant = scan_source(planted_source, "<plant>");
+    ASSERT_EQ(plant.size(), 1u) << "the scanner did not flag a raw knob getenv";
+    EXPECT_EQ(plant[0].name, knob_name("FAKE_PLANT"));
+
+    const std::string control_source =
+        "x = ggml::gaudi::knob_getenv(\"" + knob_name("FAKE_PLANT") + "\");\n";
+    const auto control = scan_source(control_source, "<control>");
+    EXPECT_TRUE(control.empty()) << "knob_getenv must not be counted as a raw read";
+
+    const auto dynamic = scan_source("x = std::getenv(name);\n", "<dynamic>");
+    EXPECT_EQ(dynamic.size(), 1u) << "a raw dynamic getenv(name) must be flagged";
+}
+
+// The real tree: zero raw GGML_GAUDI_* getenv in the nine routed files.
+TEST(knobs, routed_backend_files_have_no_raw_GGML_GAUDI_getenv) {
+    std::string report;
+    for (const char * file : k_routed_files) {
+        const std::string path = std::string(GAUDI_SOURCE_DIR) + "/" + file;
+        const std::string text = read_file(path);
+        ASSERT_FALSE(text.empty()) << "cannot read " << path << " (census would be vacuous)";
+        for (const auto & v : scan_source(text, file)) {
+            report += v.file + ":" + std::to_string(v.line) + ": raw getenv(\"" + v.name + "\")\n";
+        }
+    }
+    EXPECT_TRUE(report.empty()) << "unregistered GGML_GAUDI_* getenv sites remain:\n" << report;
+}

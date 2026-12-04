@@ -25,6 +25,7 @@
 #include "gaudi-kernel-loader.h"
 
 #include "gaudi-scal-operands.h"  // h738: seam-on ELF/LUT allocations from hbm_shared
+#include "gaudi-ops.h"  // h1266: knob_getenv (load-path knobs)
 #include "ggml-impl.h"
 
 #include <cstdio>
@@ -60,7 +61,7 @@ bool kernel_loader::upload(const std::string & name) {
         file_name.erase(0, 5);
     }
 
-    const char *       dir  = getenv("GGML_GAUDI_KERNEL_PATH");
+    const char *       dir  = knob_getenv("GGML_GAUDI_KERNEL_PATH");
     const std::string path = std::string(dir ? dir : "./kernels") + "/" + file_name + "_gaudi2.o";
 
     std::vector<uint8_t> elf;
@@ -157,7 +158,7 @@ std::uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir
 
     std::vector<uint8_t> arena(lut_arena_size, 0);
     const bool           replicate =
-        !have_full && getenv("GGML_GAUDI_LUT_REPLICATE") != nullptr;
+        !have_full && knob_getenv("GGML_GAUDI_LUT_REPLICATE") != nullptr;
     auto place = [&](uint64_t off, uint64_t cap) {
         memcpy(arena.data() + off, blob.data(), blob.size() < cap ? blob.size() : cap);
     };
@@ -169,7 +170,7 @@ std::uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir
         // reduce would silently sum the wrong lane count. Refuse unless the
         // operator explicitly asks for the probe form. (Empty-string check:
         // docker compose forwards unset knobs as "".)
-        const char * partial = getenv("GGML_GAUDI_LUT_PARTIAL");
+        const char * partial = knob_getenv("GGML_GAUDI_LUT_PARTIAL");
         if ((partial == nullptr || partial[0] == '\0') && !replicate) {
             GGML_LOG_ERROR("ggml-gaudi: only the 64 KB func32 LUT payload is present; "
                            "reduction kernels need the full arena (tpc_func_lut.bin). "
@@ -229,7 +230,7 @@ const uint64_t * kernel_loader::func_luts() {
     }
     lut_tried_ = true;
 
-    const char * dir = getenv("GGML_GAUDI_KERNEL_PATH");
+    const char * dir = knob_getenv("GGML_GAUDI_KERNEL_PATH");
     if (stage_func_luts(session_, dir ? dir : "./kernels", lut_vas_) == 0) {
         GGML_LOG_WARN("ggml-gaudi: no TPC function LUTs in %s; kernels that lower to "
                       "lookup_1c/2c (reduce/shuffle) will fault — see h3-oracle-notes §27\n",

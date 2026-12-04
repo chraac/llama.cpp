@@ -26,6 +26,7 @@
 #include "gaudi-host-map.h"
 
 #include "gaudi-hlthunk-shim.h"
+#include "gaudi-ops.h"  // h1266: knob_getenv (hugepage/op-trace reads)
 #include "ggml-impl.h"
 
 #include <cstdio>
@@ -105,7 +106,7 @@ uint64_t gaudi_host_map(int fd, const void * ptr, size_t size, const void * owne
     // VA held fixed — the 4 KiB-page hypothesis. GGML_GAUDI_HOST_HUGEPAGE=1
     // asks the kernel for 2 MiB pages (COLLAPSE folds already-faulted ranges;
     // kernels before 6.1 lack it and only HUGEPAGE applies).
-    if (const char * hv = getenv("GGML_GAUDI_HOST_HUGEPAGE");
+    if (const char * hv = knob_getenv("GGML_GAUDI_HOST_HUGEPAGE");
         hv != nullptr && hv[0] != '\0' && hv[0] != '0') {
         const uint64_t lo = addr & ~(kPage - 1);
         const size_t   sz = size + (size_t) (addr - lo);
@@ -143,7 +144,7 @@ uint64_t gaudi_host_map(int fd, const void * ptr, size_t size, const void * owne
     reg[addr] = host_map_entry{ fd, addr, va, size, map_va, owner };
     // h31: the -nkvo 1 decode speed depends on where this mapping lands (and on
     // the host address, which argv/env size shifts). Trace both under OP_TRACE.
-    if (const char * t = getenv("GGML_GAUDI_OP_TRACE"); t != nullptr && t[0] != '\0') {
+    if (const char * t = knob_getenv("GGML_GAUDI_OP_TRACE"); t != nullptr && t[0] != '\0') {
         fprintf(stderr, "[gaudi-hostmap] host %p %zu B -> va 0x%llx (map 0x%llx) owner %p\n", ptr,
                 size, (unsigned long long) va, (unsigned long long) map_va, owner);
     }
