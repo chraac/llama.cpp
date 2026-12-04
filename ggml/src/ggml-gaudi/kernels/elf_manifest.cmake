@@ -96,14 +96,16 @@ set(ELF_MANIFEST_ROWS
     "gated_delta_net_f32_abl2_state|1|0|-||-1||||1"
     "gated_delta_net_f32_cephes|1|0|-||-1||||1"
     "gated_delta_net_f32_daddr|1|0|-||-1||||1"
-    # h401: the registered 4-row fused GDN body (h392 form). Card-only probe
-    # ELF selected by GGML_GAUDI_GDN_KERNEL=ggml_gated_delta_net_f32_fused
-    # through the block's descriptor; no glue blob / sim test by design.
-    "gated_delta_net_f32_fused|1|0|-||-1||||1"
+    # h401: the registered 4-row fused GDN body (h392 form), selected by
+    # GGML_GAUDI_GDN_KERNEL=ggml_gated_delta_net_f32_fused through the block's
+    # descriptor. h1269: glued (own blob, id 95) with an executing-OUTPUT twin.
+    "gated_delta_net_f32_fused|1|1|generic|gated_delta_net_f32_fused|95|ggml_gated_delta_net_f32_fused|instantiate_gated_delta_net_f32_fused||1"
     "gated_delta_net_f32_noflush2|1|0|-||-1||||1"
     "gated_delta_net_f32_pipe|1|0|-||-1||||1"
     "gated_delta_net_f32_rb1|1|0|-||-1||||1"
-    "gated_delta_net_f32_rb16|1|0|-||-1||||1"
+    # h1269: the 27B delta tower's register-blocked body (16 blocks/head,
+    # GGML_GAUDI_GDN_KERNEL=ggml_gated_delta_net_f32_rb16); glued (id 94).
+    "gated_delta_net_f32_rb16|1|1|generic|gated_delta_net_f32_rb16|94|ggml_gated_delta_net_f32_rb16|instantiate_gated_delta_net_f32_rb16||1"
     "gated_delta_net_f32_rb2|1|0|-||-1||||1"
     "gated_delta_net_f32_rb4|1|0|-||-1||||1"
     "gated_delta_net_f32_skel2|1|0|-||-1||||1"
@@ -226,7 +228,9 @@ set(ELF_MANIFEST_ROWS
     "gemv_q4_0_lanes_gu1p|1|0|-||-1||||1"
     "gemv_q4_0_lanes_gu2|1|0|-||-1||||1"
     "gemv_q4_0_lanes_gu4|1|0|-||-1||||1"
-    "gemv_q4_0_lanes_guw|1|0|-||-1||||1"
+    # h1269: the D4 precomputed-offset walk body (GGML_GAUDI_D4_Q4_KERNEL); the
+    # shipped pair's 6-in/2-out geometry; glued (id 96).
+    "gemv_q4_0_lanes_guw|1|1|generic|gemv_q4_0_lanes_guw|96|ggml_gemv_q4_0_lanes_guw|instantiate_gemv_gu|true,i|1"
     "gemv_q4_0_lanes_tok4|0|1|generic|h1213_glue_registration|79|ggml_gemv_q4_0_lanes_tok4|instantiate_gemv_quant|i,true|1"
     "gemv_q4_0_lanes_tok_blk128probe|0|0|-||-1||||1"
     "gemv_q4_0_lanes_tok_zw4|0|1|generic|h1213_glue_registration|80|ggml_gemv_q4_0_lanes_tok_zw4|instantiate_gemv_quant|i,true|1"
@@ -285,7 +289,9 @@ set(ELF_MANIFEST_ROWS
     "gemv_q8_0_lanes|1|1|generic|gemv_q8_0|9|ggml_gemv_q8_0_lanes_gaudi2|instantiate_gemv_quant|i,false|1"
     "gemv_q8_0_lanes_bc|1|1|generic|gemv_q8_0_lanes_bc|65|ggml_gemv_q8_0_lanes_bc|instantiate_gemv_q8_0_lanes_bc||1"
     "gemv_q8_0_lanes_gu|1|1|generic|h1213_glue_registration|81|ggml_gemv_q8_0_lanes_gu|instantiate_gemv_gu|false,i|1"
-    "gemv_q8_0_lanes_gu_hoist|1|0|-||-1||||1"
+    # h1269: the Q8_0 gate/up hoist sibling (h1255's live q8_0 route), the
+    # shipped pair's 6-in/2-out geometry; glued (id 93).
+    "gemv_q8_0_lanes_gu_hoist|1|1|generic|gemv_q8_0_lanes_gu_hoist|93|ggml_gemv_q8_0_lanes_gu_hoist|instantiate_gemv_gu|false,i|1"
     "gemv_q8_0_lanes_splitk|1|1|generic|gemv_q8_splitk|20|ggml_gemv_q8_0_lanes_splitk4|instantiate_q8_splitk||0"
     "gemv_q8_0_lanes_splitk4|0|0|-||-1||||1"
     "gemv_q8_0_lanes_splitk4_rolled|0|0|-||-1||||1"
@@ -411,6 +417,7 @@ set(ENV_UNFORWARDED_OK
     "GGML_GAUDI_BATCH_WAIT_TRACE | launcher per-word batch-wait trace (gaudi-launch-hlthunk.cpp:3403); the bringup test SETS it for h667, so a probe touches it -- card/probe-only per probe_registry_card_only.def:158 (h702), not a host-forwarded seam"
     "GGML_GAUDI_BUFFER_ALIGNMENT | compile-time 256-byte define (ggml-gaudi.cpp:106); not an env read"
     "GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:219); not an env read"
+    "GGML_GAUDI_GDN_FUSED_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp; h1269 fused body); not an env read"
     "GGML_GAUDI_GDN_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:217); not an env read"
     "GGML_GAUDI_GDN_UJ8_ROW_BLOCKS | constexpr row-block count (kernels/glue/entry_points.hpp:218); not an env read"
     "GGML_GAUDI_KERNEL_PATH | launch-stack ELF dir, set in-container by the probe scripts (gaudi-kernel-loader.cpp:60); not a compose seam"

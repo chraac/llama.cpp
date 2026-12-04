@@ -153,6 +153,12 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_f16a_gaudi2_o_start, _binary___gemv_f16a_gaudi2_o_end},
     {_binary___gemv_q4_0_bias_splp_gaudi2_o_start, _binary___gemv_q4_0_bias_splp_gaudi2_o_end},
     {_binary___ssm_conv_f32_gaudi2_o_start, _binary___ssm_conv_f32_gaudi2_o_end},
+    // h1269: twins 9-12 -- the Q8_0 gate/up hoist, the delta tower's rb16 body,
+    // the fused GDN block body, and the D4 walk pair.
+    {_binary___gemv_q8_0_lanes_gu_hoist_gaudi2_o_start, _binary___gemv_q8_0_lanes_gu_hoist_gaudi2_o_end},
+    {_binary___gated_delta_net_f32_rb16_gaudi2_o_start, _binary___gated_delta_net_f32_rb16_gaudi2_o_end},
+    {_binary___gated_delta_net_f32_fused_gaudi2_o_start, _binary___gated_delta_net_f32_fused_gaudi2_o_end},
+    {_binary___gemv_q4_0_lanes_guw_gaudi2_o_start, _binary___gemv_q4_0_lanes_guw_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -262,6 +268,11 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_f16a",
     "ggml_gemv_q4_0_bias_splp",
     "ggml_ssm_conv_f32",
+    // h1269: twins 9-12
+    "ggml_gemv_q8_0_lanes_gu_hoist",
+    "ggml_gated_delta_net_f32_rb16",
+    "ggml_gated_delta_net_f32_fused",
+    "ggml_gemv_q4_0_lanes_guw",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -2985,6 +2996,17 @@ tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32_uj8(
         GGML_GAUDI_GDN_UJ8_ROW_BLOCKS);
 }
 
+// h1269: the register-blocked sibling (16 row blocks per head) selected by
+// GGML_GAUDI_GDN_KERNEL=ggml_gated_delta_net_f32_rb16. Same operand order,
+// geometry and arithmetic as the shipped body; only the row split (and so the
+// index-space dim0) differs.
+tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32_rb16(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_gated_delta_net_f32_impl(
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_RB16, 16);
+}
+
 // h37: the whole delta-net tower as one launch.
 //   in  q {S_v,H_q,T}, k {S_v,H_k,T}, v {S_v,H,T}, beta {1,H,T}, gate {1,H,T},
 //       s_in {S_v,S_v,H}, invn {1}
@@ -2994,8 +3016,13 @@ tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32_uj8(
 // function beyond the recurrence's rsqrt (the LUT-cache overflow that made the
 // in-kernel gates compute garbage on the card; see check_no_lut_overflow.cmake).
 // Same index-space contract as gated_delta_net_f32: dim0 = H * ROW_BLOCKS.
-tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
-                                                      tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+// h1269: parameterized by the ELF and its row split so the shipped block body
+// (8 blocks/head) and the fused sibling (2 blocks/head) share one validator.
+static tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32_impl(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs,
+    uint32_t                                 blob_idx,
+    uint32_t                                 row_blocks) {
     using namespace tpc_lib_api;
     if (in_defs->inputTensorNr != 7 || in_defs->outputTensorNr != 2) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -3030,7 +3057,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaK
     }
 
     out_defs->indexSpaceRank        = 5;
-    out_defs->indexSpaceGeometry[0] = h * GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS;
+    out_defs->indexSpaceGeometry[0] = h * row_blocks;
     for (int d = 1; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
     }
@@ -3056,7 +3083,26 @@ tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaK
         }
     }
 
-    return copy_elf(blobs[GGML_GAUDI2_KERNEL_GDN_BLOCK_F32], out_defs);
+    return copy_elf(blobs[blob_idx], out_defs);
+}
+
+tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                      tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_gdn_block_f32_impl(
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GDN_BLOCK_F32,
+        GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS);
+}
+
+// h1269: the fused GDN body selected by
+// GGML_GAUDI_GDN_KERNEL=ggml_gated_delta_net_f32_fused. Same 7-in/2-out operand
+// order and validation as the block tower, but the body keeps the shipped
+// 2-block grid (tests/gated_delta_net_f32_fused_gaudi2.c).
+tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32_fused(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    return instantiate_gdn_block_f32_impl(
+        in_defs, out_defs, GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_FUSED,
+        GGML_GAUDI_GDN_FUSED_ROW_BLOCKS);
 }
 
 // h1213: the f32 <-> 16-bit casts (own ELF each; one input + one output).
@@ -3480,6 +3526,14 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_gated_delta_net_f32_uj8(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GDN_BLOCK_F32:
                     return ggml::gaudi::glue::instantiate_gdn_block_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_RB16:
+                    // h1269: same 6-in/2-out recurrence as the shipped body,
+                    // 16 row blocks per head; own blob.
+                    return ggml::gaudi::glue::instantiate_gated_delta_net_f32_rb16(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_FUSED:
+                    // h1269: the fused block body (7 in / 2 out, 2 row blocks);
+                    // own blob.
+                    return ggml::gaudi::glue::instantiate_gated_delta_net_f32_fused(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CONCAT_F32:
                     return ggml::gaudi::glue::instantiate_concat_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SHUFFLE_TRANSPOSE_F32:
@@ -3552,6 +3606,14 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU:
                     // h1213: the Q8_0 gate/up pair (6 in / 2 out, K-byte w_q).
                     return ggml::gaudi::glue::instantiate_gemv_gu(in_defs, out_defs, /*q4*/ false, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU_HOIST:
+                    // h1269: the same Q8_0 pair with the K21 activation walker
+                    // hoisted; same 6-in/2-out geometry, own blob.
+                    return ggml::gaudi::glue::instantiate_gemv_gu(in_defs, out_defs, /*q4*/ false, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_GUW:
+                    // h1269: the same Q4_0 pair with the walked weight index;
+                    // same 6-in/2-out geometry, own blob.
+                    return ggml::gaudi::glue::instantiate_gemv_gu(in_defs, out_defs, /*q4*/ true, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A:
                     // h1260: the wide-activation GEMV pair; instantiate_gemv

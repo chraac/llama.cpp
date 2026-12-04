@@ -284,4 +284,14 @@ extern unsigned char _binary___gemv_q4_0_bias_splp_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q4_0_bias_splp_gaudi2_o_end[];
 extern unsigned char _binary___ssm_conv_f32_gaudi2_o_start[];
 extern unsigned char _binary___ssm_conv_f32_gaudi2_o_end[];
+// h1269: twins 9-12 -- the Q8_0 gate/up hoist, the delta tower's rb16 body,
+// the fused GDN block body, and the D4 walk pair
+extern unsigned char _binary___gemv_q8_0_lanes_gu_hoist_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q8_0_lanes_gu_hoist_gaudi2_o_end[];
+extern unsigned char _binary___gated_delta_net_f32_rb16_gaudi2_o_start[];
+extern unsigned char _binary___gated_delta_net_f32_rb16_gaudi2_o_end[];
+extern unsigned char _binary___gated_delta_net_f32_fused_gaudi2_o_start[];
+extern unsigned char _binary___gated_delta_net_f32_fused_gaudi2_o_end[];
+extern unsigned char _binary___gemv_q4_0_lanes_guw_gaudi2_o_start[];
+extern unsigned char _binary___gemv_q4_0_lanes_guw_gaudi2_o_end[];
 }

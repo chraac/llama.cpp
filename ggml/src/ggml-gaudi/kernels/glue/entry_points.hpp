@@ -295,7 +295,15 @@ enum ggml_gaudi2_kernel : uint32_t {
     // h1260: the shipped depthwise SSM conv (GGML_OP_SSM_CONV, d_conv == 4); two
     // inputs / one output, own blob.
     GGML_GAUDI2_KERNEL_SSM_CONV_F32 = 92,
-    GGML_GAUDI2_KERNEL_COUNT    = 93,
+    // h1269: the next four shipped bodies with an executing-OUTPUT twin. The
+    // gate/up hoist sibling (own blob, same 6-in/2-out pair geometry), the
+    // delta tower's 16-block register-blocked body, the fused GDN block body
+    // (7-in/2-out, 2 blocks/head), and the D4 precomputed-offset walk body.
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU_HOIST = 93,
+    GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_RB16 = 94,
+    GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_FUSED = 95,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_GUW = 96,
+    GGML_GAUDI2_KERNEL_COUNT    = 97,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is
@@ -306,6 +314,9 @@ enum ggml_gaudi2_kernel : uint32_t {
 constexpr uint32_t GGML_GAUDI_GDN_ROW_BLOCKS = 2;
 constexpr uint32_t GGML_GAUDI_GDN_UJ8_ROW_BLOCKS = 8;
 constexpr uint32_t GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS = 8;
+// h1269: the fused GDN body (tests/gated_delta_net_f32_fused_gaudi2.c) keeps
+// the shipped 2-block grid, not the block tower's 8.
+constexpr uint32_t GGML_GAUDI_GDN_FUSED_ROW_BLOCKS = 2;
 
 }  // namespace ggml::gaudi::glue
 
