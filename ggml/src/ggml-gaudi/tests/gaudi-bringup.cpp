@@ -10266,6 +10266,9 @@ struct spmu_q8_fixture {
     uint32_t          mask     = 0x1;
     uint32_t          dcore    = 0;
     uint32_t          warm     = 0;
+    // h1264 item 0: true when the const-x timing control is launched, so the
+    // spot-check reference folds xs = 1 instead of the x_d block scale.
+    bool              const_x  = false;
 };
 
 static void spmu_q8_fixture_close(spmu_q8_fixture & f) {
@@ -10314,12 +10317,43 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
     f.nb = nb;
 
     // a single-TPC launch is the only attributable form (see
-    // spmu_gemv_fixture_open): the counter is dcore0/TPC0's EML.
-    f.parts = 1;
-    f.mask  = 0x1;
-    f.dcore = 0;
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+    // spmu_gemv_fixture_open): the counter is dcore0/TPC0's EML. h1264 item 0:
+    // GAUDI_Q8_PARTS / GAUDI_Q8_MASK widen it exactly as h1240's q6_K knobs do
+    // (unset = today's 1 / 0x1 launch), so the model-free wall probe can reach
+    // the 16-partition regime.
+    f.parts = gemv_env_u32("GAUDI_Q8_PARTS", 1);
+    if (f.parts == 0) {
+        f.parts = 1;
+    }
+    f.mask = gemv_env_u32("GAUDI_Q8_MASK", 0x1) & 0xFu;
+    if (f.mask == 0) {
+        f.mask = 0x1;
+    }
+    for (f.dcore = 0; f.dcore < 4 && ((f.mask >> f.dcore) & 1u) == 0; f.dcore++) {
+    }
+    if (f.dcore >= 4) {
+        f.dcore = 0;
+    }
+    {
+        char env_buf[24];
+        snprintf(env_buf, sizeof(env_buf), "%u", f.parts);
+        setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
+        snprintf(env_buf, sizeof(env_buf), "0x%x", f.mask);
+        setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
+    }
+
+    // h1264 item 0: which q8 body to launch, decided before the planes so the
+    // C form's group read (64-lane tensor rows) gets its trailing slack. The
+    // const arm is GAUDI_Q8_CONST=1; GAUDI_SPMU_Q8_BODY names any PF_SPMU_Q8
+    // alias (the prefixed C name included). Both are only legal on the shipped
+    // split-1 path (GAUDI_Q8_KERNEL still refuses an inherited value above).
+    const char * q8const_env = getenv("GAUDI_Q8_CONST");
+    const bool   const_arm   = q8const_env != nullptr && q8const_env[0] != '\0' &&
+                             strcmp(q8const_env, "0") != 0;
+    const char * q8body_env  = getenv("GAUDI_SPMU_Q8_BODY");
+    const char * q8_alias    = const_arm ? "ggml_gemv_q8_0_lanes_const"
+                             : (q8body_env != nullptr && q8body_env[0] != '\0' ? q8body_env : nullptr);
+    const bool   c_body      = q8_alias != nullptr && strcmp(q8_alias, "ggml_gemv_q8_0_lanes_c") == 0;
 
     f.fd = open_device_retry();
     if (f.fd < 0) {
@@ -10336,7 +10370,12 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
     }
 
     f.xq_bytes = k;
-    f.xd_bytes = (uint64_t) nb * 4;
+    // h1264 item 2: the C form reads x_d as 64-lane tensor rows, so the last
+    // partial group addresses up to 63 floats past nb; the tensor unit clips at
+    // dims[0] and those lanes are never broadcast, but the model-free probe
+    // models the real dispatch's scratch slack. The shipped/const arms read
+    // only [0, nb).
+    f.xd_bytes = ((uint64_t) nb + (c_body ? 64u : 0u)) * 4;
     f.wq_bytes = (uint64_t) n * k;
     f.wd_bytes = (uint64_t) n * nb * 2;
     f.o_bytes  = (uint64_t) n * 4 * (f.splitk != 0 ? f.splitk : 1);
@@ -10357,7 +10396,7 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
     }
 
     std::vector<int8_t>   xq(k);
-    std::vector<float>    xd(nb);
+    std::vector<float>    xd((size_t) nb + (c_body ? 64u : 0u), 0.0f);
     std::vector<int8_t>   wq((size_t) n * k);
     std::vector<uint16_t> wd((size_t) n * nb);
     std::vector<float>    out((size_t) n * (f.splitk != 0 ? f.splitk : 1), -1.0f);
@@ -10420,6 +10459,20 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
     } else if (f.splitk != 0) {
         snprintf(kb, sizeof(kb), "ggml_gemv_q8_0_splitk%u", f.splitk);
         f.kname = kb;
+    } else if (q8_alias != nullptr) {
+        // h1264 item 0: the const arm (GAUDI_Q8_CONST=1) or a named PF_SPMU_Q8
+        // body (GAUDI_SPMU_Q8_BODY, the prefixed C name included). The alias is
+        // resolved against the table, so a typo is a refusal, not a silent
+        // fallback to the shipped body (the h1249 bare-name trap).
+        const probe_body_row * brow = probe_body_by_alias(PF_SPMU_Q8, q8_alias);
+        if (brow == nullptr) {
+            printf("[%s FAIL] unknown q8 body alias '%s' (const | ggml_gemv_q8_0_lanes_c)\n",
+                   tag, q8_alias);
+            spmu_q8_fixture_close(f);
+            return false;
+        }
+        f.kname   = brow->kernel;
+        f.const_x = strcmp(brow->kernel, "ggml_gemv_q8_0_lanes_const") == 0;
     } else {
         f.kname = probe_body_default(PF_SPMU_Q8);
     }
@@ -10464,7 +10517,10 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
             double want = 0;
             for (uint32_t kk = 0; kk < k; kk++) {
                 const uint32_t blk = kk / 32;
-                want += (double) xq[kk] * xd[blk] * ((row * 3 + kk * 5) & 0x7f) *
+                // h1264 item 0: the const arm folds xs = 1, so its reference
+                // must ignore x_d (the body does not read it).
+                const double xs = f.const_x ? 1.0 : (double) xd[blk];
+                want += (double) xq[kk] * xs * ((row * 3 + kk * 5) & 0x7f) *
                         ggml_fp16_to_fp32(wd[(size_t) blk * n + row]);
             }
             float got_row = out[row];

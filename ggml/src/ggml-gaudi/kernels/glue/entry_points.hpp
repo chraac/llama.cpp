@@ -303,7 +303,17 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_RB16 = 94,
     GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_FUSED = 95,
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_GUW = 96,
-    GGML_GAUDI2_KERNEL_COUNT    = 97,
+    // h1264 item 0: the shipped Q8_0 decode body with the per-block x_d
+    // activation-scale load replaced by the constant 1.0 (the model-free timing
+    // control for the scale-load route). Own ELF, never selected by dispatch;
+    // the SPMU q8 fixture launches it under GAUDI_Q8_CONST=1.
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_CONST = 97,
+    // h1264 item 2: the reader-only C form of the Q8_0 decode body (one 64-lane
+    // x_d tensor read per 64 blocks + a lane broadcast). Bitwise the shipped
+    // body's. Own ELF so the shipped body stays the A/B control by name; decode
+    // dispatch names it through GGML_GAUDI_Q8_KERNEL.
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_C = 98,
+    GGML_GAUDI2_KERNEL_COUNT    = 99,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

@@ -284,6 +284,15 @@ set(ELF_MANIFEST_ROWS
     "gemv_q8_0_k2_u8|0|0|-||-1||||1"
     "gemv_q8_0_lanes|1|1|generic|gemv_q8_0|9|ggml_gemv_q8_0_lanes_gaudi2|instantiate_gemv_quant|i,false|1"
     "gemv_q8_0_lanes_bc|1|1|generic|gemv_q8_0_lanes_bc|65|ggml_gemv_q8_0_lanes_bc|instantiate_gemv_q8_0_lanes_bc||1"
+    # h1264 item 2: the READER-ONLY C form -- one 64-lane x_d tensor read per 64
+    # blocks + a lane broadcast, bitwise the shipped body's. Own ELF; dispatch
+    # selects it by name (GGML_GAUDI_Q8_KERNEL=ggml_gemv_q8_0_lanes_c, decode).
+    "gemv_q8_0_lanes_c|1|1|generic|gemv_q8_0_lanes_c|98|ggml_gemv_q8_0_lanes_c|instantiate_gemv_quant|i,false|1"
+    # h1264 item 0: the model-free TIMING CONTROL -- the shipped Q8_0 decode body
+    # with the per-block x_d activation-scale load replaced by xs = 1.0. Own ELF,
+    # never selected by dispatch; the SPMU q8 fixture launches it under
+    # GAUDI_Q8_CONST=1. A sim test proves xs=1 with x_d poisoned.
+    "gemv_q8_0_lanes_const|1|1|generic|gemv_q8_0_lanes_const|97|ggml_gemv_q8_0_lanes_const|instantiate_gemv_quant|i,false|1"
     "gemv_q8_0_lanes_gu|1|1|generic|h1213_glue_registration|81|ggml_gemv_q8_0_lanes_gu|instantiate_gemv_gu|false,i|1"
     # h1269: the Q8_0 gate/up hoist sibling (h1255's live q8_0 route), the
     # shipped pair's 6-in/2-out geometry; glued (id 93).

@@ -30,6 +30,18 @@ set(SPILL_BUDGETS
     # default and the seam guard refuses a non-"_tok" name at the tile anyway.
     "gemv_q8_0_lanes_tok4_bc    40  6656    0"
     "gemv_q4_0_lanes_tok4        40  4096    0"   # K24 shipped 4-column tile
+    # h1264 item 2: the reader-only C form of the Q8_0 decode body (one 64-lane
+    # x_d tensor read per 64 blocks + a lane broadcast). The plan's static gate
+    # is met -- the h1264 B2 spill gate reports the FIRST violation in
+    # VRF->VLM->SLM order and named ONLY spillSLM, so printed VRF <= 40 and VLM 0
+    # (the h14/h37 VLM class, sim-invisible garbage, is NOT present). What trips
+    # is the default 0-B SLM budget on a 52 B SCALAR scratch spill from the
+    # group-header live range (xrow + the new loop counters held across the
+    # shipped j loop). Recorded at the measured figure so the body builds and the
+    # bitwise sim can run; it is NOT dispatched by default and its card price
+    # (the campaign's 1B A/B) is a later slot. Reduce the spill before shipping
+    # if the price does not clear the bar.
+    "gemv_q8_0_lanes_c           40    0   52"
     # h1265: the h307 gemv_q4_0_blk128c4 wright-addressing probe was retired
     # (source deleted).
     # h1180: the SSM_CONV depthwise-conv body. 41 is 40 general VRF +

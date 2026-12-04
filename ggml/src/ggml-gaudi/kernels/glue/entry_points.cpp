@@ -159,6 +159,10 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gated_delta_net_f32_rb16_gaudi2_o_start, _binary___gated_delta_net_f32_rb16_gaudi2_o_end},
     {_binary___gated_delta_net_f32_fused_gaudi2_o_start, _binary___gated_delta_net_f32_fused_gaudi2_o_end},
     {_binary___gemv_q4_0_lanes_guw_gaudi2_o_start, _binary___gemv_q4_0_lanes_guw_gaudi2_o_end},
+    // h1264 item 0: the const-x timing control (xs = 1.0, no x_d load). Own blob.
+    {_binary___gemv_q8_0_lanes_const_gaudi2_o_start, _binary___gemv_q8_0_lanes_const_gaudi2_o_end},
+    // h1264 item 2: the reader-only C form (x_d read as a tensor row). Own blob.
+    {_binary___gemv_q8_0_lanes_c_gaudi2_o_start, _binary___gemv_q8_0_lanes_c_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -273,6 +277,10 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gated_delta_net_f32_rb16",
     "ggml_gated_delta_net_f32_fused",
     "ggml_gemv_q4_0_lanes_guw",
+    // h1264 item 0: the const-x timing control
+    "ggml_gemv_q8_0_lanes_const",
+    // h1264 item 2: the reader-only C form
+    "ggml_gemv_q8_0_lanes_c",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -3347,6 +3355,15 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0:
                     return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ true);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0:
+                    return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ false);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_CONST:
+                    // h1264 item 0: the const-x timing control. Same five-operand
+                    // geometry as the shipped body; pass its OWN blob id.
+                    return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ false);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_C:
+                    // h1264 item 2: the reader-only C form (one 64-lane x_d tensor
+                    // read per 64 blocks + a lane broadcast). Same operands and
+                    // index space; pass its OWN blob id (the h83 fall-through rule).
                     return ggml::gaudi::glue::instantiate_gemv_quant(in_defs, out_defs, i, /*q4*/ false);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_BC:
                     // h155/W-B: same geometry and arithmetic as the shipped

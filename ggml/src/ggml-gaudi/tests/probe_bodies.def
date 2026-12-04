@@ -100,6 +100,13 @@ PROBE_BODY(lanes,    "ggml_gemv_q8_0_lanes",         PF_Q8_PERF,  PB_SPLIT1, PR_
 PROBE_BODY(splitk4,  "ggml_gemv_q8_0_lanes_splitk4", PF_Q8_PERF,  0,         PR_NONE, 0, 0)
 PROBE_BODY(lanes,    "ggml_gemv_q8_0_lanes",         PF_SPMU_Q8,  PB_SPLIT1, PR_NONE, 0, 0)
 PROBE_BODY(splitk4,  "ggml_gemv_q8_0_lanes_splitk4", PF_SPMU_Q8,  0,         PR_NONE, 0, 0)
+/* h1264 item 0: the const-x timing control (xs = 1.0, no x_d load). The alias is
+ * the PREFIXED kernel name so the SPMU q8 fixture's body knob (GAUDI_Q8_CONST)
+ * and the trace spell the same body (the h1258 bare-name trap). */
+PROBE_BODY(ggml_gemv_q8_0_lanes_const, "ggml_gemv_q8_0_lanes_const", PF_SPMU_Q8, 0, PR_NONE, 0, 0)
+/* h1264 item 2: the reader-only C form (one 64-lane x_d tensor read per 64
+ * blocks). Same alias discipline: the PREFIXED kernel name. */
+PROBE_BODY(ggml_gemv_q8_0_lanes_c, "ggml_gemv_q8_0_lanes_c", PF_SPMU_Q8, 0, PR_NONE, 0, 0)
 
 /* ---- mx / flash-attn / gated-delta-net / stream defaults ---- */
 PROBE_BODY(lanes, "ggml_gemv_mxfp4_lanes",      PF_SPMU_MX, 0, PR_NONE, 0, 0)
