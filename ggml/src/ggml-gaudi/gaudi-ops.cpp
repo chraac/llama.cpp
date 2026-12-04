@@ -747,39 +747,14 @@ struct bias_pending {
 
 bias_pending bias_state;
 
-// h1239 item 3 + item 4: the reader-only FUSED residual body. SHIPPED DEFAULT
-// ON (the flip commit; item 4's gate at dev ac0e1b7319 read tg64 +4.66 % (A) /
-// +3.78 % (B) outside a 2.00 % band, pp512 +0.24 / +0.69 %, battery 1237/1237
-// both arms and text identical to d7a04dbe...). The literal "0" is the ONLY
-// off arm; unset, EMPTY and "1" are ON -- the convention every shipped
-// default-ON knob here uses, because compose forwards an unset host variable
-// as EMPTY. It selects ggml_gemv_q4_0_blk128bias_xr (the shipped fused body
-// with its per-block x_d SCALAR load replaced by ONE 64-lane f32 tensor read
-// of x_d per group of 64 blocks + a lane broadcast on the runtime block index;
-// card-proven byte-identical in 3/3 geometries, model-free, h1239 items 0-2).
-// The body reads the PLAIN x_d tensor, so it needs neither a producer change
-// nor a knob-state term: it is valid in every GGML_GAUDI_Q4_XD_IN_PLANE state
-// and the producer is chosen exactly as before (quant_pack, unchanged).
-// Read once (magic static); logged once per process naming the knob AND the
-// body selected -- the log line is the engagement proof beside the launch trace.
-bool q4_xd_in_plane_bias_on() {
-    static const bool on = [] {
-        const char * v  = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_XD_IN_PLANE_BIAS");
-        const bool   on = !(v != nullptr && v[0] == '0' && v[1] == '\0');
-        GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane BIAS %s (GGML_GAUDI_Q4_XD_IN_PLANE_BIAS; the literal "
-                      "\"0\" opts out): fused residual body %s\n",
-                      on ? "ON (default)" : "OFF",
-                      on ? "ggml_gemv_q4_0_blk128bias_xr (x_d read as one 64-lane tensor row per 64 blocks)"
-                         : "ggml_gemv_q4_0_blk128bias (the shipped per-block x_d scalar load)");
-        return on;
-    }();
-    return on;
-}
-
 // h1005: the fused kernel name for whatever plane the held GEMV used.
-// h1239: on the blk128 plane the knob's "1" selects the reader-only body. The
-// selection is tied to bias_state.blk128, which is set only for the residual
-// family hold (n == 5120 && k in {6144, 17408} && n_tok == 1 -- see
+// h1239: on the blk128 plane the reader-only body is the shipped fused
+// residual body (bitwise the old per-block x_d scalar load, card-proven
+// model-free). h1253: the old fused body (ggml_gemv_q4_0_blk128bias) was
+// RETIRED with the plain/rot bodies; GGML_GAUDI_Q4_XD_IN_PLANE_BIAS now
+// REFUSES every non-empty value (D3) and the reader-only body is unconditional.
+// The selection is tied to bias_state.blk128, which is set only for the
+// residual family hold (n == 5120 && k in {6144, 17408} && n_tok == 1 -- see
 // blk128_bias_shape), so no n_tok != 1 launch ever reaches the xr name; the
 // natural-plane h481 shape keeps gemv_q4_0_bias. Both fused-launch sites
 // (bias_flush and the ADD dispatch) go through this one function.
@@ -787,7 +762,7 @@ const char * bias_fused_kernel() {
     if (!bias_state.blk128) {
         return "ggml_gemv_q4_0_bias";
     }
-    return q4_xd_in_plane_bias_on() ? "ggml_gemv_q4_0_blk128bias_xr" : "ggml_gemv_q4_0_blk128bias";
+    return "ggml_gemv_q4_0_blk128bias_xr";
 }
 
 bool bias_armed() {
@@ -871,91 +846,80 @@ bool gemv_bias_blk128_all() {
     return all;
 }
 
-// h1013: the Q4_0 decode load-order A/B. When on, the shipped +8.41 % blk128
-// decode body is replaced by gemv_q4_0_blk128shuf_rot — the SAME body (same
-// plane, same accumulators, same fold, exact by construction) with its four
-// 2 KiB weight loads issued in the per-partition rotated order (rb + k) % 4 so
-// adjacent partitions start on different chunks (h1011: the 2 KiB stride is the
-// fan-out cap, 449/466 GB/s against 1079.5 contiguous). Empty/unset = OFF (the
-// L8 convention: the off arm is an EMPTY assignment, so the shipped body stays
-// the default and the A/B control). Only the kernel NAME moves; the index space
-// (w_pad/512) and every descriptor field are the shipped body's.
-bool q4_rot_on() {
-    static const bool on = [] {
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_ROT");
-        return v != nullptr && v[0] != '\0';
-    }();
-    return on;
-}
-
 // h1234: the x_d-in-plane decode body. DEFAULT ON (flipped after the gate:
 // card, clean build of 102644a76b -- 27B tg64 14.79 -> 16.36 / 16.30 reversed
 // = +10.62 / +10.21 %, pp512 neutral, greedy text identical, full battery
-// 1237/1237 on both arms). The literal "0" is the only off arm: unset, empty
-// and any other value select the xp pair (compose forwards unset as EMPTY).
-// When ON, the decode blk128 GEMV (n_tok == 1 only -- q4_blk128 is set only
-// there) launches ggml_gemv_q4_0_blk128shuf_xp and its producer launches
-// ggml_quantize_q8_1_pack_xp, whose plane carries the block scale in the dead
-// bytes. Every n_tok > 1 / prefill launch never reaches either name: the
-// producer is inside `quant_pack = q4_blk128 && ...` and q4_blk128 comes from
-// q4_blk128_selected(), whose first term is n_tok == 1. With the knob at "0"
-// the shipped blk128 body and plane are byte-identical to the pre-h1234 tree,
-// so the old body stays loadable as the A/B control.
-// The env is read once (magic static) and the state is logged once per
-// process.
-//
-// h1237 item 4: a THIRD state, the literal "xr" -- the reader-only body
+// 1237/1237 on both arms). The state is TWO-STATE since h1253 (xp | xr):
+// unset/empty and any value but the literal "xr" select the xp pair (compose
+// forwards unset as EMPTY). When xp, the decode blk128 GEMV (n_tok == 1 only --
+// q4_blk128 is set only there) launches ggml_gemv_q4_0_blk128shuf_xp and its
+// producer launches ggml_quantize_q8_1_pack_xp, whose plane carries the block
+// scale in the dead bytes. Every n_tok > 1 / prefill launch never reaches
+// either name: the producer is inside `quant_pack = q4_blk128 && ...` and
+// q4_blk128 comes from q4_blk128_selected(), whose first term is n_tok == 1.
+// h1237 item 4: the literal "xr" selects the reader-only body
 // ggml_gemv_q4_0_blk128shuf_xr (the shipped body with the per-block x_d scalar
 // load replaced by one 64-lane x_d tensor read per 64 blocks; card-proven
 // bit-exact and equal-priced, h1237 s4/s5) with the SHIPPED producer
-// ggml_quantize_q8_1_pack (the plain x_d + plain plane). It is not the
-// default: the state exists so the body is dispatchable by the knob, not by a
-// kernel-file swap. Three states, no more:
-//   "0"              off  : reader ggml_gemv_q4_0_blk128shuf (or _rot), producer ggml_quantize_q8_1_pack
-//   "xr"             xr   : reader ggml_gemv_q4_0_blk128shuf_xr,  producer ggml_quantize_q8_1_pack
-//   anything else    xp   : reader ggml_gemv_q4_0_blk128shuf_xp,  producer ggml_quantize_q8_1_pack_xp
-// The off arm is NOT widened (h1234's rule): only the literal "0" is off.
-enum class q4_xd_in_plane_t : uint8_t { off, xp, xr };
+// ggml_quantize_q8_1_pack (the plain x_d + plain plane). h1253 REMOVED the
+// former third state, the literal "0" (the plain ggml_gemv_q4_0_blk128shuf
+// body and the GGML_GAUDI_Q4_ROT rotated-load body): "0" now REFUSES loudly
+// at the first decode dispatch (D3) instead of silently defaulting.
+// The env is read once (magic static) and the state is logged once per process.
+enum class q4_xd_in_plane_t : uint8_t { xp, xr };
 
 q4_xd_in_plane_t q4_xd_in_plane_state() {
     static const q4_xd_in_plane_t st = [] {
-        const char *       v  = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_XD_IN_PLANE");
-        q4_xd_in_plane_t   s  = q4_xd_in_plane_t::xp;
-        if (v != nullptr && v[0] == '0' && v[1] == '\0') {
-            s = q4_xd_in_plane_t::off;
-        } else if (v != nullptr && strcmp(v, "xr") == 0) {
-            s = q4_xd_in_plane_t::xr;
-        }
-        switch (s) {
-            case q4_xd_in_plane_t::off:
-                GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane OFF: reader ggml_gemv_q4_0_blk128shuf + producer "
-                              "ggml_quantize_q8_1_pack (the pre-h1234 body and plane; "
-                              "GGML_GAUDI_Q4_XD_IN_PLANE; \"0\" opts out, \"xr\" = the reader-only body)\n");
-                break;
-            case q4_xd_in_plane_t::xr:
-                GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane XR (GGML_GAUDI_Q4_XD_IN_PLANE=xr): reader "
-                              "ggml_gemv_q4_0_blk128shuf_xr + producer ggml_quantize_q8_1_pack "
-                              "(the shipped packer; plain x_d, plain plane)\n");
-                break;
-            default:
-                GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ON (default): reader ggml_gemv_q4_0_blk128shuf_xp + producer "
-                              "ggml_quantize_q8_1_pack_xp (GGML_GAUDI_Q4_XD_IN_PLANE; \"0\" opts out, "
-                              "\"xr\" = the reader-only body)\n");
-                break;
+        const char *          v  = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_XD_IN_PLANE");
+        const bool            xr = ggml::gaudi::q4_xd_plane_is_xr(v);
+        const q4_xd_in_plane_t s = xr ? q4_xd_in_plane_t::xr : q4_xd_in_plane_t::xp;
+        if (xr) {
+            GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane XR (GGML_GAUDI_Q4_XD_IN_PLANE=xr): reader "
+                          "ggml_gemv_q4_0_blk128shuf_xr + producer ggml_quantize_q8_1_pack "
+                          "(the shipped packer; plain x_d, plain plane)\n");
+        } else {
+            GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ON (default): reader ggml_gemv_q4_0_blk128shuf_xp + "
+                          "producer ggml_quantize_q8_1_pack_xp (GGML_GAUDI_Q4_XD_IN_PLANE; \"xr\" = "
+                          "the reader-only body; \"0\" was removed at h1253 and refuses)\n");
         }
         return s;
     }();
     return st;
 }
 
-// the in-plane (xp) pair is selected: every state but the literal "0"
-bool q4_xd_in_plane_on() {
-    return q4_xd_in_plane_state() != q4_xd_in_plane_t::off;
-}
-
 // h1237: the reader-only state (the literal "xr")
 bool q4_xd_in_plane_reader_only() {
     return q4_xd_in_plane_state() == q4_xd_in_plane_t::xr;
+}
+
+// h1253/D3: the plain, rot and old-fused bodies were REMOVED. A script that
+// still sets one of the three control knobs must not silently compare the
+// default with itself: log ONE ERROR naming the removal rev and exit non-zero
+// at the first decode dispatch. Empty/unset is compose's "unset".
+void q4_removed_knob_refuse() {
+    static const bool checked = [] {
+        const char * xd  = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_XD_IN_PLANE");
+        const char * bi  = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_XD_IN_PLANE_BIAS");
+        const char * rot = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_ROT");
+        const bool   xd_bad  = ggml::gaudi::q4_xd_in_plane_removed(xd);
+        const bool   bi_bad  = ggml::gaudi::q4_xd_bias_removed(bi);
+        const bool   rot_bad = ggml::gaudi::q4_rot_removed(rot);
+        if (xd_bad || bi_bad || rot_bad) {
+            GGML_LOG_ERROR(
+                "ggml-gaudi: a REMOVED Q4 blk128 control knob is set (h1253: the plain "
+                "gemv_q4_0_blk128shuf, the rot _blk128shuf_rot and the old fused "
+                "gemv_q4_0_blk128bias bodies were retired): GGML_GAUDI_Q4_XD_IN_PLANE=%s, "
+                "GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=%s, GGML_GAUDI_Q4_ROT=%s -- A/B it across two "
+                "builds instead; exiting\n",
+                xd == nullptr ? "(unset)" : xd[0] == '\0' ? "(empty)" : xd,
+                bi == nullptr ? "(unset)" : bi[0] == '\0' ? "(empty)" : bi,
+                rot == nullptr ? "(unset)" : rot[0] == '\0' ? "(empty)" : rot);
+            std::fflush(stderr);
+            std::exit(EXIT_FAILURE);
+        }
+        return true;
+    }();
+    (void) checked;
 }
 
 // h1238: a GEMV-only decode fan-out hint -- an EXPERIMENT knob, default off.
@@ -4233,6 +4197,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ||
                     w->type == GGML_TYPE_IQ4_XS) {
                     const bool     q4    = w->type == GGML_TYPE_Q4_0;
+                    // h1253/D3: the three REMOVED Q4 blk128 control knobs (the
+                    // plain "0" off arm, the old-fused _BIAS arm and Q4_ROT)
+                    // refuse loudly at the first decode dispatch: one ERROR
+                    // naming the removal rev, then a non-zero exit. A silent
+                    // default would let an old A/B script compare the default
+                    // with itself.
+                    if (q4 && n_tok == 1) {
+                        q4_removed_knob_refuse();
+                    }
                     const bool     mx    = w->type == GGML_TYPE_MXFP4;
                     const bool     q6k   = w->type == GGML_TYPE_Q6_K;
                     const bool     q4k   = w->type == GGML_TYPE_Q4_K;
@@ -4304,10 +4277,14 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     const bool q4t_blk128probe = q4 && n_tok >= 4 && q4t_seam_env != nullptr &&
                         (strcmp(q4t_seam_env, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0 ||
                          strcmp(q4t_seam_env, "gemv_q4_0_lanes_tok_blk128probe") == 0) &&
-                        // a Q4_KERNEL force (other than the blk128 gate name)
-                        // keeps its meaning: the probe must not override it.
+                        // a Q4_KERNEL force (any name that is NOT a blk128 gate
+                        // selector) keeps its meaning: the probe must not
+                        // override it. h1253: use the ONE gate list (the retired
+                        // plain name and the `blk128` token included) so the
+                        // retired literal does not survive as a stale dispatch
+                        // name.
                         !(q4k_seam_env != nullptr && q4k_seam_env[0] != '\0' &&
-                          strcmp(q4k_seam_env, "ggml_gemv_q4_0_blk128shuf") != 0);
+                          !ggml::gaudi::blk128_gate_body_ok(q4k_seam_env));
                     const bool repacked =
                         q5k ? ggml::gaudi::gaudi_q5_k_repack(*state.arena, l.device_fd(), w, w_q, w_d, w_m)
                         : q4k ? ggml::gaudi::gaudi_q4_k_repack(*state.arena, l.device_fd(), w, w_q, w_d, w_m)
@@ -4469,7 +4446,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // x_d + plain plane); only the xp state names the xp
                     // producer. quant_pack is false for every n_tok != 1
                     // launch, so neither name is reachable from prefill.
-                    const bool quant_pack_xp = quant_pack && q4_xd_in_plane_on() && !q4_xd_in_plane_reader_only();
+                    // h1253: the state is two-state (xp | xr), so xp is "not
+                    // reader-only".
+                    const bool quant_pack_xp = quant_pack && !q4_xd_in_plane_reader_only();
                     q.kernel_name    = quant_pack ? (quant_pack_xp ? "ggml_quantize_q8_1_pack_xp"
                                                                    : "ggml_quantize_q8_1_pack")
                                        : affine    ? "ggml_quantize_q8_1s"
@@ -4772,7 +4751,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // h1234: decode-only engagement proof, once per process.
                     // q4_blk128 is true only for n_tok == 1, so this (and the
                     // xp name below) cannot fire on any prefill/batched launch.
-                    if (q4_blk128 && q4_xd_in_plane_on()) {
+                    if (q4_blk128) {
                         static std::atomic<bool> xd_logged{false};
                         if (!xd_logged.exchange(true)) {
                             // h1237: the state's own pair, once per process
@@ -4804,17 +4783,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
                                                              : "ggml_gemv_mxfp4_lanes"))
                                          : (q4 ? (q4_blk128
-                                                          ? (q4_xd_in_plane_on()
-                                                                 // h1237: "xr" = the reader-only
-                                                                 // body (x_d read as a tensor
-                                                                 // row); every other on-state
-                                                                 // is the xp body
-                                                                 ? (q4_xd_in_plane_reader_only()
-                                                                        ? "ggml_gemv_q4_0_blk128shuf_xr"
-                                                                        : "ggml_gemv_q4_0_blk128shuf_xp")
-                                                                 : (q4_rot_on()
-                                                                        ? "ggml_gemv_q4_0_blk128shuf_rot"
-                                                                        : "ggml_gemv_q4_0_blk128shuf"))
+                                                          // h1253: two states only.
+                                                          // "xr" = the reader-only body
+                                                          // (x_d read as a tensor row);
+                                                          // every other value is the xp body.
+                                                          ? (q4_xd_in_plane_reader_only()
+                                                                 ? "ggml_gemv_q4_0_blk128shuf_xr"
+                                                                 : "ggml_gemv_q4_0_blk128shuf_xp")
                                                           : (q4kern_force
                                                                  ? q4kern
                                                                  : (q4t_blk128probe
@@ -4838,17 +4813,12 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                             GGML_LOG_INFO("ggml-gaudi: Q4 decode body: %s "
                                           "(gate GGML_GAUDI_Q4_KERNEL='%s')\n",
                                           d.kernel_name, q4_gate);
-                            // Q4_ROT only renames the OFF/in-plane-off body;
-                            // with the in-plane reader on it is inert.
-                            if (q4_xd_in_plane_on() && q4_rot_on()) {
-                                GGML_LOG_INFO("ggml-gaudi: Q4_ROT ignored (in-plane body on)\n");
-                            }
                         }
                     }
                     // h1249: GGML_GAUDI_D4_Q4 fuses gate/up on the NATURAL
                     // plane, so those two halves leave the blk128 plane. Once
                     // per process.
-                    if (d4_on() && d4_q4_on() && q4_xd_in_plane_on()) {
+                    if (d4_on() && d4_q4_on()) {
                         static std::atomic<bool> d4_q4_blk128_warned{false};
                         if (!d4_q4_blk128_warned.exchange(true)) {
                             GGML_LOG_WARN("ggml-gaudi: GGML_GAUDI_D4_Q4=1: gate/up are fused on the "

@@ -213,8 +213,11 @@ if (GGML_GAUDI_TESTS)
     # h157: also hosts the pure q8 kernel-name seam guard (test-gaudi-q8-seam.cpp)
     # so the prefill-tile override rule fails the build if it regresses.
     # h440: and the D4 pair / packed-copy seam guards (test-gaudi-d4-seam.cpp).
+    # h1253: and the Q4 blk128 knob retirement / gate-token guards
+    # (test-gaudi-q4-knobs.cpp).
     add_executable(test-gaudi-q8-repack tests/test-gaudi-q8-repack.cpp
-        tests/test-gaudi-q8-seam.cpp tests/test-gaudi-d4-seam.cpp gaudi-repack.cpp)
+        tests/test-gaudi-q8-seam.cpp tests/test-gaudi-d4-seam.cpp
+        tests/test-gaudi-q4-knobs.cpp gaudi-repack.cpp)
     target_include_directories(test-gaudi-q8-repack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(test-gaudi-q8-repack PRIVATE GAUDI_REPACK_HOST_ONLY=1)
     target_link_libraries(test-gaudi-q8-repack PRIVATE GTest::gtest_main ggml)

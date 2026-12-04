@@ -61,18 +61,46 @@ inline bool d4_pair_body_ok(const char * name, bool q4) {
 // The blk128-plane Q4_0 decode bodies that a GGML_GAUDI_Q4_KERNEL value may
 // name as a GATE SELECTOR (keep the blk128 decode dispatch) rather than as a
 // forced kernel name. All three are the same plane/descriptor family:
-// `gemv_q4_0_blk128shuf` (the original), `_xp` (the shipped in-plane reader)
-// and `_xr` (the reader-only body); the Q4_XD_IN_PLANE knob still picks which
-// one launches. Both spellings resolve identically (the loader strips a
-// leading "ggml_"), so `q4_blk128_eligible` and `q4kern_blk` share this ONE
-// list and cannot drift again (h1249: the bare `gemv_q4_0_blk128shuf` used to
-// miss both lists and force an ELF under that name against the natural plane
-// -- wrong output, rc 0, no fault).
+// `gemv_q4_0_blk128shuf` (the original body, retired at h1253 but kept as a
+// gate value so old scripts do not fall to the natural plane), `_xp` (the
+// shipped in-plane reader) and `_xr` (the reader-only body); the
+// Q4_XD_IN_PLANE knob still picks which one launches. h1253 adds the neutral
+// `blk128` token (the compose default). Both spellings resolve identically
+// (the loader strips a leading "ggml_"), so `q4_blk128_eligible` and
+// `q4kern_blk` share this ONE list and cannot drift again (h1249: the bare
+// `gemv_q4_0_blk128shuf` used to miss both lists and force an ELF under that
+// name against the natural plane -- wrong output, rc 0, no fault).
 inline bool blk128_gate_body_ok(const char * name) {
     const char * b = d4_seam_base(name);
-    return std::strcmp(b, "gemv_q4_0_blk128shuf") == 0 ||
+    return std::strcmp(b, "blk128") == 0 ||
+           std::strcmp(b, "gemv_q4_0_blk128shuf") == 0 ||
            std::strcmp(b, "gemv_q4_0_blk128shuf_xp") == 0 ||
            std::strcmp(b, "gemv_q4_0_blk128shuf_xr") == 0;
+}
+
+// h1253: the Q4_0 xd-in-plane knob is TWO-STATE (xp | xr). The in-plane reader
+// (`_xp`, with the quantize_q8_1_pack_xp producer) is the default; the literal
+// "xr" selects the reader-only body with the shipped packer. The former OFF
+// state (the literal "0", which launched the plain body) was REMOVED with that
+// body; a caller that sees the literal "0" REFUSES loudly (below), never
+// silently defaults it.
+inline bool q4_xd_plane_is_xr(const char * v) {
+    return v != nullptr && std::strcmp(v, "xr") == 0;
+}
+
+// D3: the three removed control spellings. `GGML_GAUDI_Q4_XD_IN_PLANE=0` (the
+// old off arm), any NON-EMPTY `GGML_GAUDI_Q4_XD_IN_PLANE_BIAS` (the old
+// old-fused-body arm) and any non-empty `GGML_GAUDI_Q4_ROT` (the rotated-load
+// arm) name bodies that no longer exist. Empty/unset is compose's "unset", so
+// only the values below are refused.
+inline bool q4_xd_in_plane_removed(const char * v) {
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
+}
+inline bool q4_xd_bias_removed(const char * v) {
+    return v != nullptr && v[0] != '\0';
+}
+inline bool q4_rot_removed(const char * v) {
+    return v != nullptr && v[0] != '\0';
 }
 
 // The packed conv-state copy bodies (both 1-in/1-out, flat view form).

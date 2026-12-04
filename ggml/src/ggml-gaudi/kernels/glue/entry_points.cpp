@@ -119,10 +119,6 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // h1005: the bias-only epilogue on the shipped blk128 decode body (own ELF;
     // gemv_q4_0_blk128shuf and gemv_q4_0_bias stay the A/B controls by name).
     {_binary___gemv_q4_0_blk128bias_gaudi2_o_start, _binary___gemv_q4_0_blk128bias_gaudi2_o_end},
-    // h1013: the shipped blk128 decode body with its four 2 KiB weight loads
-    // issued in the per-partition rotated order (own ELF; gemv_q4_0_blk128shuf
-    // stays the shipped default and the A/B control by name).
-    {_binary___gemv_q4_0_blk128shuf_rot_gaudi2_o_start, _binary___gemv_q4_0_blk128shuf_rot_gaudi2_o_end},
     // h1213: the 10 op-bitten shipped kernels glued through the enum harness.
     {_binary___cast_f32_to_bf16_gaudi2_o_start, _binary___cast_f32_to_bf16_gaudi2_o_end},
     {_binary___cast_f32_to_f16_gaudi2_o_start, _binary___cast_f32_to_f16_gaudi2_o_end},
@@ -230,8 +226,6 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_rms_norm_scale_f32_gaudi2",
     // h1005: the bias-only epilogue on the shipped blk128 decode body
     "ggml_gemv_q4_0_blk128bias_gaudi2",
-    // h1013: the shipped blk128 decode body, weight loads in rotated order
-    "ggml_gemv_q4_0_blk128shuf_rot_gaudi2",
     // h1213: the 10 op-bitten shipped kernels glued through the enum harness
     "ggml_cast_f32_to_bf16",
     "ggml_cast_f32_to_f16",
@@ -1536,20 +1530,11 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128shuf_impl(
     return copy_elf(blobs[blob_id], out_defs);
 }
 
-// h1013: the shipped blk128 decode body with its four 2 KiB weight loads in
-// the per-partition rotated order. Same operand geometry as the shipped body.
-tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128shuf_rot(
-    const tpc_lib_api::HabanaKernelParams *  in_defs,
-    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
-    return instantiate_gemv_q4_0_blk128shuf_impl(
-        in_defs, out_defs, GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_ROT);
-}
-
 // h1234: the same blk128 body with the per-block scale read from the plane's
 // dead bytes instead of x_d. Operand order, dtypes, geometry and the index
 // space are the shipped body's exactly (x_d stays a descriptor operand, unused
-// by this body), so this is instantiate_gemv_q4_0_blk128shuf_rot minus the
-// blob id. Own blob so the shipped and rot bodies stay the A/B controls.
+// by this body). Own blob so the plane-scale reader stays distinct from the
+// x_d reader below.
 tpc_lib_api::GlueCodeReturn instantiate_gemv_q4_0_blk128shuf_xp(
     const tpc_lib_api::HabanaKernelParams *  in_defs,
     tpc_lib_api::HabanaKernelInstantiation * out_defs) {
@@ -3333,12 +3318,6 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // (packed activation plane + 512-row items + a fifth bias
                     // input), so its own instantiate and its own blob.
                     return ggml::gaudi::glue::instantiate_gemv_q4_0_blk128bias(in_defs, out_defs);
-                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_ROT:
-                    // h1013: the shipped blk128 decode body with its four 2 KiB
-                    // weight loads in the rotated issue order. Same four-operand
-                    // geometry as the shipped body, so its own instantiate and
-                    // its own blob.
-                    return ggml::gaudi::glue::instantiate_gemv_q4_0_blk128shuf_rot(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XP:
                     // h1234: the same body with x_d read from the plane; same
                     // four-operand geometry, own instantiate and own blob.

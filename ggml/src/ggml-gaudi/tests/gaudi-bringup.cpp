@@ -8972,9 +8972,11 @@ int rung_stream_probe() {
 //   GAUDI_STAGE_XD_PATTERN   0      1 = NON-periodic x_d host pattern (h1237 item 0)
 //   GAUDI_STAGE_XDROW_GROUP  1      the xdrow witness's x_d group G = blocks 64G..64G+63 (h1237 item 1)
 //   GAUDI_STAGE_BODY   xdrow         dispatch the xdrow_blk128 witness instead of a stage ELF
-//                                     bias = the FUSED residual body gemv_q4_0_blk128bias on a 6th
+//                                     bias = the FUSED residual body gemv_q4_0_blk128bias_xr on a 6th
 //                                     buffer (a REAL {w_pad} f32 bias; x_d sized nb*4 exactly, the
 //                                     bias right behind it in one allocation -- h1239 item 1)
+//                                     shuf / bias launch the h1253 fixed drop-ins (_xr / _bias_xr);
+//                                     the plain and rot bodies were retired.
 static uint64_t stage_env_u64(const char * name, uint64_t def) {
     if (const char * v = getenv(name); v != nullptr && v[0] != '\0') {
         return strtoull(v, nullptr, 0);
@@ -9308,8 +9310,10 @@ int rung_stage_probe() {
 
     gaudi_launch_desc d = {};
     d.kernel_name    = body_half ? "gemv_q4_0_blk128half"  // h1064: real 256-row body
-                     : body_shuf ? "gemv_q4_0_blk128shuf"  // h1064: the shipped 512-row body
-                     : body_bias ? "gemv_q4_0_blk128bias"  // h1239: the fused GEMV+ADD body (ggml_gemv_q4_0_blk128bias)
+                     // h1253: the plain body was retired; the fixed drop-in with
+                     // the plain x_d tensor (reader-only, bitwise the old body) runs.
+                     : body_shuf ? "gemv_q4_0_blk128shuf_xr"  // the reader-only 512-row body
+                     : body_bias ? "gemv_q4_0_blk128bias_xr"  // h1253: the fused GEMV+ADD reader-only body
                      : stage == 0 ? "stage0_blk128"
                      : stage == 1 ? "stage1_blk128"
                      : stage == 2 ? "stage2_blk128"

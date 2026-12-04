@@ -28,14 +28,7 @@ set(WORD_BUDGETS
     # the max, 102. Matches the h254/h257 shipped figure (102 cw).
     "gemv_q4_k_lanes_gu         102"
 
-    # q4_0 blk128-shuffle decode body, one innermost loop .LBB0_6 (line 118)
-    # = 51 cw. PROVENANCE: re-derived at f9c518d2d, the commit that REVERTS
-    # aec57807e (h285: the plane route is retired — the card's failure is not a
-    # row order). The restored body is 215 words whole; the loop moved 117 -> 118
-    # but measures 51 cw again, so 51 is derived here, not carried.
-    "gemv_q4_0_blk128shuf        51"
-
-    # h1234: the same body with the per-block x_d scalar load replaced by the
+    # h1234: the blk128 body with the per-block x_d scalar load replaced by the
     # one f32 shuffle from the plane's dead bytes (217 words whole; the loop
     # is unchanged at 51 cw).
     "gemv_q4_0_blk128shuf_xp     51"

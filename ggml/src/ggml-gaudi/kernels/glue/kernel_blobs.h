@@ -224,13 +224,8 @@ extern unsigned char _binary___gemv_q4_0_bias_gaudi2_o_end[];
 // both stay A/B controls by name).
 extern unsigned char _binary___gemv_q4_0_blk128bias_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q4_0_blk128bias_gaudi2_o_end[];
-// h1013: the shipped blk128 decode body with its four 2 KiB weight loads issued
-// in the per-partition rotated order (own ELF so the shipped gemv_q4_0_blk128shuf
-// body stays the default and the A/B control by name).
-extern unsigned char _binary___gemv_q4_0_blk128shuf_rot_gaudi2_o_start[];
-extern unsigned char _binary___gemv_q4_0_blk128shuf_rot_gaudi2_o_end[];
 // h1234: the same body with the per-block scale read from the plane's dead
-// bytes (own ELF so the shipped and rot bodies stay the A/B controls).
+// bytes (own ELF so the plane-scale and x_d readers stay distinct).
 extern unsigned char _binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q4_0_blk128shuf_xp_gaudi2_o_end[];
 // h1237: the reader-only blk128 decode body (own ELF so the shipped and xp

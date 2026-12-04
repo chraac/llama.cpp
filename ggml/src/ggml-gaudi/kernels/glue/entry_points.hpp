@@ -227,53 +227,47 @@ enum ggml_gaudi2_kernel : uint32_t {
     // shipped blk128 plane and the natural-plane gemv_q4_0_bias body stay the
     // A/B controls by name.
     GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS = 71,
-    // h1013: the shipped blk128 decode body with its four 2 KiB weight chunk
-    // loads issued in the per-partition rotated order (rb + k) % 4 so adjacent
-    // partitions start on different chunks. Same operands, same arithmetic,
-    // same fold as gemv_q4_0_blk128shuf (only the load issue order moves). Own
-    // ELF so the shipped body stays the default and the A/B control by name.
-    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_ROT = 72,
     // h1213: sim glue for the 13 op-bitten shipped kernels. 10 are glueable
     // through the enum harness (the casts, add_bcast, the packed-copy probe,
     // the MXFP4 tile, both Q4_0/Q8_0 gate/up pairs and both Q4_0 prefill
     // tiles); the 3 launcher sync primitives (signal / wait_idx / wait_so) are
     // NOT enum-instantiable and stay card-only (see the manifest exclusion note).
-    GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16          = 73,
-    GGML_GAUDI2_KERNEL_CAST_F32_TO_F16           = 74,
-    GGML_GAUDI2_KERNEL_CAST_F16_TO_F32           = 75,
-    GGML_GAUDI2_KERNEL_ADD_BCAST_F32             = 76,
-    GGML_GAUDI2_KERNEL_COPY_PACKED_F32_SQZ0PROBE = 77,
-    GGML_GAUDI2_KERNEL_GEMV_MXFP4_LANES_TOK4     = 78,
-    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_GU        = 79,
-    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_TOK4      = 80,
-    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_TOK_ZW4   = 81,
-    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU        = 82,
+    GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16          = 72,
+    GGML_GAUDI2_KERNEL_CAST_F32_TO_F16           = 73,
+    GGML_GAUDI2_KERNEL_CAST_F16_TO_F32           = 74,
+    GGML_GAUDI2_KERNEL_ADD_BCAST_F32             = 75,
+    GGML_GAUDI2_KERNEL_COPY_PACKED_F32_SQZ0PROBE = 76,
+    GGML_GAUDI2_KERNEL_GEMV_MXFP4_LANES_TOK4     = 77,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_GU        = 78,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_TOK4      = 79,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_TOK_ZW4   = 80,
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU        = 81,
     // h1234: the shipped blk128 decode body with its per-block x_d scalar load
     // replaced by one f32 shuffle from the packed plane's dead bytes (the
     // producer is quantize_q8_1_pack with XD_IN_PLANE=1). Own ELF, opt-in by
     // GGML_GAUDI_Q4_XD_IN_PLANE=1.
-    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XP = 83,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XP = 82,
     // h1237: the shipped blk128 decode body with the per-block x_d scalar load
     // replaced by ONE 64-lane x_d tensor read per group of 64 blocks plus a
     // documented lane broadcast (the reader-only body; the producer is the
     // SHIPPED quantize_q8_1_pack). Bitwise the shipped body's. Own ELF so the
     // shipped and xp bodies stay the A/B controls by name; opt-in by
     // GGML_GAUDI_Q4_XD_IN_PLANE=xr.
-    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XR = 84,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128SHUF_XR = 83,
     // h1245: the xp pair's PRODUCER -- the PACK=1 activation quantizer that
     // also writes the blk128 packed plane with the block scale spliced into
     // the dead bytes (tests/quantize_q8_1_packprobe_gaudi2.c, -DPACK=1
     // -DXD_IN_PLANE=1). The live plane producer since c7fe10a43; glued so the
     // sim can run the producer -> reader chain instead of a host-built plane.
-    GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1_PACK_XP = 85,
+    GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1_PACK_XP = 84,
     // h1245: the SHIPPED PACK=1 packer (-DPACK=1, plain plane: the dead bytes
     // carry replicated codes, no scale) -- the xr state's producer and the
     // chain test's control arm. Own blob so the two packers stay distinct.
-    GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1_PACK = 86,
+    GGML_GAUDI2_KERNEL_QUANTIZE_Q8_1_PACK = 85,
     // h1245: the shipped Q4_0 lanes GEMV with the zero point moved into the
     // MAC (v_i8_mac_x2_zp_b, zp = -8). Same 4-operand geometry and index space
     // as GEMV_Q4_0; own blob so the nibble-unpack body stays the control.
-    GGML_GAUDI2_KERNEL_GEMV_Q4_0_ZP = 87,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_ZP = 86,
     // h1239 item 3: the shipped FUSED residual body (GEMV_Q4_0_BLK128BIAS: the
     // blk128 decode body + the bias-only epilogue) with the per-block x_d
     // scalar load replaced by ONE 64-lane x_d tensor read per group of 64
@@ -282,8 +276,8 @@ enum ggml_gaudi2_kernel : uint32_t {
     // body's (card-proven model-free). Own ELF so the shipped fused body stays
     // the A/B control by name; default ON, GGML_GAUDI_Q4_XD_IN_PLANE_BIAS=0
     // restores the control. Five operands like the bias body, own blob.
-    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS_XR = 88,
-    GGML_GAUDI2_KERNEL_COUNT    = 89,
+    GGML_GAUDI2_KERNEL_GEMV_Q4_0_BLK128BIAS_XR = 87,
+    GGML_GAUDI2_KERNEL_COUNT    = 88,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

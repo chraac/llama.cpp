@@ -978,18 +978,18 @@ class mock_launcher : public launcher {
     // (ggml_gemv_q4_0_lanes_tok_blk128probe). Its weight plane, MAC, fold and
     // scale are this body's; only the activation fetch differs (a flat k-major
     // int8 view instead of the packed 4 x 256-B plane).
-    // h1237: `xd_reader` names the reader-only body (ggml_gemv_q4_0_blk128shuf_xr).
-    // Its plane is the SHIPPED packer's (dead bytes unstuffed) and the block
-    // scale is x_d's, read as one 64-lane tensor row per 64 blocks -- the same
-    // values dx[c*nb + b] the shipped body's scalar load reads -- so the
-    // arithmetic below is the shipped body's exactly; only the name differs.
+    // h1237: the reader-only body (ggml_gemv_q4_0_blk128shuf_xr) is the
+    // non-xp, non-probe form. Its plane is the SHIPPED packer's (dead bytes
+    // unstuffed) and the block scale is x_d's, read as one 64-lane tensor row
+    // per 64 blocks -- the same values dx[c*nb + b] the retired plain body's
+    // scalar load read -- so the arithmetic below is that body's exactly; only
+    // the name differs.
     int compute_gemv_q4_0_blk128(const gaudi_launch_desc & d, bool probe = false,
-                                 bool xd_in_plane = false, bool xd_reader = false) {
+                                 bool xd_in_plane = false) {
         const char * const name =
             probe ? "ggml_gemv_q4_0_lanes_tok_blk128probe"
                   : xd_in_plane ? "ggml_gemv_q4_0_blk128shuf_xp"
-                  : xd_reader  ? "ggml_gemv_q4_0_blk128shuf_xr"
-                               : "ggml_gemv_q4_0_blk128shuf";
+                               : "ggml_gemv_q4_0_blk128shuf_xr";
         if (d.n_inputs != 4 || d.n_outputs != 1) {
             GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c", name, 10);
             return -1;
@@ -2106,13 +2106,10 @@ class mock_launcher : public launcher {
         // h354: the shipped 512-row-item blk128 decode body.
         // h388: the prefill probe shares that body's weight plane/MAC/fold/
         // scale; only the activation fetch differs (see the handler).
-        // h1013: the rot body differs only in the ISSUE ORDER of the four 2 KiB
-        // weight loads, so it computes identically to the shipped body here.
-        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf") == 0 ||
-            strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf_rot") == 0 ||
-            strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0) {
-            return compute_gemv_q4_0_blk128(
-                d, strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0);
+        // h1253: the plain and rot bodies were retired; the stage probe's shuf
+        // body launches the reader-only drop-in below.
+        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0) {
+            return compute_gemv_q4_0_blk128(d, /*probe=*/true);
         }
 
         // h1234: the same body with the per-block scale read from the plane
@@ -2124,21 +2121,15 @@ class mock_launcher : public launcher {
         // the scale is x_d's, so the arithmetic is the shipped body's exactly
         // (the device body reads x_d as a 64-lane tensor row per 64 blocks and
         // broadcasts lane b - 64*g; that is dx[c*nb + b] for every real block).
+        // h1253: this is also the stage probe's shuf body now.
         if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128shuf_xr") == 0) {
-            return compute_gemv_q4_0_blk128(d, /*probe=*/false, /*xd_in_plane=*/false,
-                                            /*xd_reader=*/true);
+            return compute_gemv_q4_0_blk128(d, /*probe=*/false, /*xd_in_plane=*/false);
         }
 
-        // h1005: the bias-only epilogue on the same blk128 body.
-        if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128bias") == 0) {
-            return compute_gemv_q4_0_blk128bias(d);
-        }
-
-        // h1239 item 3: the reader-only fused body (default ON; the literal "0"
-        // on GGML_GAUDI_Q4_XD_IN_PLANE_BIAS keeps the shipped body, the blk128
-        // residual family only). It reads the block scale from x_d and
-        // ignores the plane's dead bytes, so the arithmetic is the shipped fused
-        // body's exactly; only the name differs.
+        // h1239 item 3: the reader-only fused body (the shuf/bias stage drop-in;
+        // the old fused body was retired at h1253). It reads the block scale
+        // from x_d and ignores the plane's dead bytes, so the arithmetic is the
+        // shipped fused body's exactly; only the name differs.
         if (strcmp(d.kernel_name, "ggml_gemv_q4_0_blk128bias_xr") == 0) {
             return compute_gemv_q4_0_blk128bias(d, /*xd_reader=*/true);
         }
