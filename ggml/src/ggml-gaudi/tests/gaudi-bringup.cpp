@@ -21018,6 +21018,9 @@ int rung_mme_claim_parity() {
         setenv("GGML_GAUDI_BATCH", "1", 1);
         setenv("GAUDI_SUBMIT", "legacy", 1);
         setenv("GGML_GAUDI_BATCH_WAIT", "words", 1);
+        // h1301: MAILBOX_HOST defaults on for the product path; this rung was
+        // written for the copy read of the words, so ask for it explicitly.
+        setenv("GGML_GAUDI_MAILBOX_HOST", "0", 1);
     }
 
     // ---- 1. the scal runtime (scal.h is not installed; ABI as h295/raw_mme) --
@@ -23975,15 +23978,21 @@ int rung_h667_tpc_pass() {
     const bool qmread_pending = env_u32("GAUDI_H1222_QMREAD_PENDING", 0u) != 0u;
 
     // The pass is the launcher's: force batch mode and select the wait target.
-    // pre keeps the CS wait (empty), scal waits the published words.
+    // pre keeps the CS wait, scal waits the published words. h1301: `words` is
+    // the launcher's default now, so pre must name a non-`words` value
+    // explicitly, and the word arms keep the copy read this rung was written
+    // for. PASS_CACHE_WORDS defaults on and is read at process start, so launch
+    // the rung with GGML_GAUDI_PASS_CACHE_WORDS=0 (or GGML_GAUDI_PASS_CACHE=0)
+    // to keep every pass built.
     setenv("GGML_GAUDI_BATCH", "1", 1);
     setenv("GAUDI_SUBMIT", "legacy", 1);
     setenv("GGML_GAUDI_BATCH_TRACE", "1", 1);
     setenv("GGML_GAUDI_BATCH_WAIT_TRACE", "1", 1);
     if (words) {
         setenv("GGML_GAUDI_BATCH_WAIT", "words", 1);
+        setenv("GGML_GAUDI_MAILBOX_HOST", "0", 1);
     } else {
-        setenv("GGML_GAUDI_BATCH_WAIT", "", 1);
+        setenv("GGML_GAUDI_BATCH_WAIT", "cs", 1);
     }
 
     // ---- fd + SET_MODE (open -> SET_MODE -> scal_init) ----------------------
