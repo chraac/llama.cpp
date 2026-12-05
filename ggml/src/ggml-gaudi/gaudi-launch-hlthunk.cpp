@@ -299,6 +299,18 @@ struct byte_range {
     uint64_t lo, hi;
 };
 
+// h1294: one completion word published by one op partition of a pass. Hoisted
+// out of the launcher so L10's prepared-pass table can carry the word list
+// through store and replay: under GGML_GAUDI_PASS_CACHE_WORDS a replayed pass
+// must be waited on the same words it published when it was built.
+struct batch_word {
+    uint64_t va;    // the mailbox word this op partition publishes
+    uint32_t qid;   // the queue whose producer writes it
+    uint32_t op;    // pass-local op index
+    uint32_t part;  // which partition of the op
+    uint32_t so_addr;  // h861: the partition's own SO slot (0 unless PUBLISH_WITNESS)
+};
+
 // L10: the prepared pass's table and its rules, as one object.
 //
 // It owns no device state and reaches into nothing: every question the
@@ -325,6 +337,7 @@ class prepared_pass_table {
         uint32_t                            ops    = 0;  // ops the pass held
         std::vector<hlthunk_session::cb_at> chunks;     // the finished chunk list
         std::vector<byte_range>             ranges;     // S20 operand ranges
+        std::vector<batch_word>             words;      // h1294: the completion words it publishes
     };
     // One finished graph: the whole graph's word record (the compare that makes
     // the key a candidate rather than a verdict, the cb_key_rec rule), the
@@ -2395,13 +2408,14 @@ class hlthunk_launcher final : public launcher {
     //
     // Every knob whose per-pass state lives OUTSIDE the chunk list disables the
     // replay: the per-pass mailbox ring (mail_pos() != 0 would move every word),
-    // the word-drain wait (it takes a list of words, not chunks), the S26 fence
-    // and driver carriers (per-pass arm CBs, launch indices, wait points), and
-    // the diagnostics that append state of their own. All are off on the
-    // shipped decode path.
+    // the word-drain wait unless PASS_CACHE_WORDS carries the word list through
+    // the entry (h1294), the S26 fence and driver carriers (per-pass arm CBs,
+    // launch indices, wait points), and the diagnostics that append state of
+    // their own. All are off on the shipped decode path.
     bool pass_cache_on() const override {
         return pass_cache_on_ && batch_ && batch_ready_ && img_arena_ && arena_ready_ &&
-               !batch_ring_words_ && !batch_wait_words_ && !batch_flush_each_ &&
+               !batch_ring_words_ && (!batch_wait_words_ || pass_cache_words_on_) &&
+               !batch_flush_each_ &&
                !publish_witness_ && !claim_scoped_drain_ && !order_fence_ && !order_drv_wait_ &&
                !order_wdump_on();
     }
@@ -2415,6 +2429,7 @@ class hlthunk_launcher final : public launcher {
         // closes an armed store. Drop anything half-staged from the last graph.
         pass_cache_stage_.clear();
         pass_cache_ranges_cur_.clear();
+        pass_cache_words_cur_.clear();  // h1294: a failed pass's words never outlive the graph
         // h1188: the host fills this graph executed, staged with every pass and
         // committed with them by the closing flush (see pass_cache_note_fill).
         pass_cache_fills_.clear();
@@ -2509,6 +2524,34 @@ class hlthunk_launcher final : public launcher {
         g_l10.fills++;
     }
 
+    // h1294: a stored word list is replayable only if every word is a pure
+    // function of the node list. The mailbox geometry fixes each VA as
+    // mail_va_ + op*batch_max_slots*4 + part*4, which needs mail_pos()==0 (the
+    // arena's flat slot; pass_cache_on also requires it) and no publish witness
+    // (so_addr). A list that fails any check is refused, never replayed.
+    bool pass_cache_words_pure(const std::vector<prepared_pass_table::pass> & passes) const {
+        if (mail_pos() != 0 || publish_witness_) {
+            return false;
+        }
+        const uint64_t base = mail_va_;
+        const uint64_t end  = mail_va_ + (uint64_t) mail_ring() * batch_max_ops * batch_max_slots *
+                                  (uint64_t) sizeof(int32_t);
+        for (const auto & p : passes) {
+            if (p.ops != 0 && p.words.empty()) {
+                return false;  // a pass with ops must have published its words
+            }
+            for (const batch_word & w : p.words) {
+                if (w.so_addr != 0 || w.op >= batch_max_ops || w.part >= batch_max_slots) {
+                    return false;
+                }
+                if (w.va < base || w.va % sizeof(int32_t) != 0 || w.va + sizeof(int32_t) > end) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     int pass_cache_replay(uint64_t key, const std::vector<uint64_t> & words) override {
         if (!pass_cache_on() || batch_ops_ != 0 || !batch_chunks_.empty()) {
             return 1;  // not at a graph boundary: never replay over a live build
@@ -2522,6 +2565,14 @@ class hlthunk_launcher final : public launcher {
             key, words, arena_resets_, arena_sram_va_, gaudi_repack_generation(),
             arena_sram_va_, (size_t) arena_used_);
         if (hit != nullptr) {
+            // h1294: never replay a hit whose word list the word wait cannot
+            // reproduce. Refuse it as "not stored" and let the graph build.
+            if (pass_cache_words_on_ && batch_wait_words_ && !pass_cache_words_pure(hit->passes)) {
+                g_l10.caps++;
+                pass_cache_misses_++;
+                g_l10.pc_misses++;
+                return 1;
+            }
             // A replay must not re-store: disarm and stop staging this graph.
             pass_cache_key_ = 0;
             pass_cache_words_.clear();
@@ -2548,6 +2599,7 @@ class hlthunk_launcher final : public launcher {
                 }
                 const prepared_pass_table::pass & p = hit->passes[i];
                 batch_chunks_ = p.chunks;
+                batch_build_words_ = p.words;  // h1294: the words this pass published
                 batch_ranges_ = p.ranges;  // S20: a host copy still drains this pass
                 batch_ops_    = p.ops;
                 arena_pass0_  = arena_used_;  // a prepared pass appends no arena bytes
@@ -3403,6 +3455,15 @@ class hlthunk_launcher final : public launcher {
     // decode-optimizations.md §L10 and pass_cache_replay() below.
     inline static const bool pass_cache_on_ = [] {
         const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PASS_CACHE");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    // h1294: let the prepared pass coexist with the word-drain wait by carrying
+    // each pass's published word list through store and replay. OFF unless set:
+    // unset, empty and the literal "0" are off (the same convention as
+    // PASS_CACHE); anything else is on. With it off, pass_cache_on() still
+    // refuses a word-wait replay exactly as before.
+    inline static const bool pass_cache_words_on_ = [] {
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PASS_CACHE_WORDS");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     // the caps (word list, per-key, key count, total records) live in
@@ -5682,6 +5743,7 @@ class hlthunk_launcher final : public launcher {
             // wait; the staged copy is moved into the entry at the store site.)
             if (pass_cache_stage_eligible_) {
                 pass_cache_ranges_cur_ = inflight_ranges_;
+                pass_cache_words_cur_  = batch_inflight_words_;  // h1294: before the wait empties it
             }
             if (!batch_pipe_) {
                 ok = batch_wait_inflight();
@@ -5755,14 +5817,22 @@ class hlthunk_launcher final : public launcher {
             sp.ops    = batch_ops_;
             sp.chunks = batch_chunks_;   // includes this pass's tail signals
             sp.ranges = std::move(pass_cache_ranges_cur_);
+            sp.words  = std::move(pass_cache_words_cur_);   // h1294: replay waits these
             pass_cache_stage_.push_back(std::move(sp));
             pass_cache_ranges_cur_.clear();
+            pass_cache_words_cur_.clear();
             if (pass_store_key != 0) {
                 // The graph's closing flush: commit the whole graph, or refuse.
                 const uint64_t gen_repack = gaudi_repack_generation();
                 if (pass_cache_gen_mixed_) {
                     // a reset mid-build: the passes name VAs from two arenas
                     g_l10.xgen++;
+                } else if (pass_cache_words_on_ && batch_wait_words_ &&
+                           !pass_cache_words_pure(pass_cache_stage_)) {
+                    // h1294: a word list a replay could not reproduce. Keep it
+                    // out of the table (counted as not stored) rather than wait
+                    // on the wrong words; the graph itself still ran.
+                    g_l10.caps++;
                 } else {
                     const bool multi_pass = pass_cache_stage_.size() > 1;
                     prepared_pass_table::entry e;
@@ -6027,13 +6097,8 @@ class hlthunk_launcher final : public launcher {
     // compute CS is accepted and executes but never retires (scal_init,
     // h656/h660). The words are read back over the copy qid, whose CS does
     // retire under scal_init (h666). Default off: the CS wait, byte-identical.
-    struct batch_word {
-        uint64_t va;    // the mailbox word this op partition publishes
-        uint32_t qid;   // the queue whose producer writes it
-        uint32_t op;    // pass-local op index
-        uint32_t part;  // which partition of the op
-        uint32_t so_addr;  // h861: the partition's own SO slot (0 unless PUBLISH_WITNESS)
-    };
+    // h1294: `batch_word` now lives at file scope (above prepared_pass_table),
+    // so the prepared-pass table can carry the word list through a replay.
     bool                     batch_wait_words_    = false;  // GGML_GAUDI_BATCH_WAIT=words
     bool                     batch_wait_trace_    = false;  // GGML_GAUDI_BATCH_WAIT_TRACE=1
     bool                     publish_witness_     = false;  // GGML_GAUDI_PUBLISH_WITNESS (h861)
@@ -6074,6 +6139,7 @@ class hlthunk_launcher final : public launcher {
     std::vector<prepared_pass_table::pass> pass_cache_stage_;
     std::vector<prepared_pass_table::fill> pass_cache_fills_;  // h1188: host fills, by pass
     std::vector<byte_range>                pass_cache_ranges_cur_;
+    std::vector<batch_word>                pass_cache_words_cur_;  // h1294: words of the pass being staged
     bool                                   pass_cache_stage_eligible_ = false;
     uint64_t                               pass_cache_gen_first_  = 0;
     uint64_t                               pass_cache_base_first_ = 0;
