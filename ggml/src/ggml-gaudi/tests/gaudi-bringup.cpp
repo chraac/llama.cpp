@@ -27167,7 +27167,13 @@ int rung_h696_mixed() {
     //                          every selected register reads back 0). The arm
     //                          is reset-bearing: the fd close with the legacy
     //                          TPC submission still pending resets the device.
-    //                          Accepts 0..7.
+    //                          Bit 3 (8) instead writes scal's OWN resetQMANs
+    //                          values -- cp_ext_switch=0 (twice), arc_cq_cfg0=1,
+    //                          cq_cfg0[4]=1 -- the state in force when the
+    //                          replayed 56-chunk workload's qid-20 job completed
+    //                          after scal_init; the FORCE verdict line then also
+    //                          carries the force submission's own outcome
+    //                          (force_cs=). Accepts 0..15.
     const uint32_t tpc_op   = env_u32("GAUDI_H696_TPC_OPCODE", ECB_CMD_STATIC_DESC_V2) & 0xFu;
     const uint32_t tpc_cpus = std::max(1u, std::min(24u, env_u32("GAUDI_H696_TPC_CPUS", 1u)));
     const uint32_t tpc_form = env_u32("GAUDI_H696_TPC_FORM", 0u);
@@ -27247,8 +27253,8 @@ int rung_h696_mixed() {
         printf("[H696 FAIL] GAUDI_H696_QMREAD must be 0|1\n");
         return 2;
     }
-    if (force_qman > 7u) {
-        printf("[H696 FAIL] GAUDI_H1222_FORCE_QMAN must be 0..7\n");
+    if (force_qman > 15u) {
+        printf("[H696 FAIL] GAUDI_H1222_FORCE_QMAN must be 0..15\n");
         return 2;
     }
     if ((listform & 2u) != 0u && cell != "tpc") {
@@ -28678,6 +28684,9 @@ int rung_h696_mixed() {
             const uint32_t so_index = tpc_so_index != 0u ? tpc_so_index : 0x400u;
             const uint32_t so_msg   = tpc_so_msg != 0u ? tpc_so_msg : 0x80000001u;
             const uint32_t sob32 = (uint32_t) (smsync::sob_addr(0u, so_index) & 0xFFFFFFFFull);
+            // h1222 ladder13/14: the force submission's own outcome, for the verdict
+            bool     force_cs_retired = false;
+            uint32_t force_cs_status  = 0xFFFFu;
 
             // h1222 ladder13: force the selected QMAN handshake registers back
             // to 0 with a LEGACY register-write submission on the same qid,
@@ -28688,15 +28697,27 @@ int rung_h696_mixed() {
             // no barrier, exactly as scal's WReg32 does.
             if (force_qman != 0u) {
                 cb::builder fb;
-                if ((force_qman & 1u) != 0u) {
+                // Bit 3 (8) writes scal's OWN resetQMANs values instead of
+                // zeros: cp_ext_switch=0 (twice), arc_cq_cfg0=1, cq_cfg0[4]=1.
+                // That is the register state in force when the replayed
+                // 56-chunk workload's qid-20 job incremented the driver's SOB
+                // after scal_init (§11.193); 0/0/0 (flags 7) and 0/7/7 (flags
+                // 1) both leave every submission on this queue BUSY.
+                const bool scal_values = (force_qman & 8u) != 0u;
+                if (scal_values || (force_qman & 1u) != 0u) {
                     // scal writes cp_ext_switch twice ("hardware quirk: twice",
                     // gaudi-scal-init.cpp:84-85); mirror it so the forced value is
                     // the one scal's own reset program produces.
                     fb.wreg32(QMAN_REG_CP_EXT_SWITCH, 0u, cb::barrier::none);
                     fb.wreg32(QMAN_REG_CP_EXT_SWITCH, 0u, cb::barrier::none);
                 }
-                if ((force_qman & 2u) != 0u) fb.wreg32(QMAN_REG_ARC_CQ_CFG0,   0u, cb::barrier::none);
-                if ((force_qman & 4u) != 0u) fb.wreg32(QMAN_REG_CQ_CFG0_4,     0u, cb::barrier::none);
+                if (scal_values) {
+                    fb.wreg32(QMAN_REG_ARC_CQ_CFG0, 1u, cb::barrier::none);
+                    fb.wreg32(QMAN_REG_CQ_CFG0_4,   1u, cb::barrier::none);
+                } else {
+                    if ((force_qman & 2u) != 0u) fb.wreg32(QMAN_REG_ARC_CQ_CFG0, 0u, cb::barrier::none);
+                    if ((force_qman & 4u) != 0u) fb.wreg32(QMAN_REG_CQ_CFG0_4,   0u, cb::barrier::none);
+                }
                 fb.align_to(4096);  // the QMAN never fetches a short CB
                 const uint32_t fb_size = (uint32_t) fb.bytes().size();
                 hlthunk_session & fsess = gaudi_session_for_fd(fd);
@@ -28708,6 +28729,8 @@ int rung_h696_mixed() {
                     const uint64_t fseq = fsess.submit_at(fcb.device_va, fb_size, LEGACY_TPC_QID);
                     uint32_t fstatus = 0xFFFFu;
                     const bool fret = fseq != 0 && fsess.wait(fseq, 2000000u, &fstatus);
+                    force_cs_retired = fret;
+                    force_cs_status  = fstatus;
                     printf("[H1222] force QMAN: qid %u cb=0x%llx %u B flags=0x%x submit=%s seq=%llu "
                            "wait=%s status=%u\n",
                            LEGACY_TPC_QID, (unsigned long long) fcb.device_va, fb_size, force_qman,
@@ -28772,24 +28795,34 @@ int rung_h696_mixed() {
                 // The third moment: the four TPC0 registers while this legacy
                 // submission is still pending after scal_init.
                 gaudi_h1222_qmread_dump(fd, "pending");
-                // h1222 ladder13: the force verdict. Only printed when the
+                // h1222 ladder13/14: the force verdict. Only printed when the
                 // knob is set, so the default path stays log-identical.
-                // forced=1 means every register the flags selected now reads 0.
+                // forced=1 means every register the flags selected reads its
+                // intended value (0, or scal's 1 for the two CQ registers with
+                // bit 3); force_cs is the register-write submission's own outcome.
                 if (force_qman != 0u) {
                     uint32_t v_ext = 0, v_arc = 0, v_cq4 = 0;
                     const bool ok_ext = gaudi_cfg_read(fd, QMR_CP_EXT_SWITCH, &v_ext);
                     const bool ok_arc = gaudi_cfg_read(fd, QMR_ARC_CQ_CFG0, &v_arc);
                     const bool ok_cq4 = gaudi_cfg_read(fd, QMR_CQ_CFG0_4, &v_cq4);
+                    const bool     scal_values = (force_qman & 8u) != 0u;
+                    const uint32_t want_arc     = scal_values ? 1u : 0u;
+                    const uint32_t want_cq4     = scal_values ? 1u : 0u;
                     const bool forced =
-                        ((force_qman & 1u) == 0u || (ok_ext && v_ext == 0u)) &&
-                        ((force_qman & 2u) == 0u || (ok_arc && v_arc == 0u)) &&
-                        ((force_qman & 4u) == 0u || (ok_cq4 && v_cq4 == 0u));
+                        (!(scal_values || (force_qman & 1u) != 0u) || (ok_ext && v_ext == 0u)) &&
+                        (!(scal_values || (force_qman & 2u) != 0u) || (ok_arc && v_arc == want_arc)) &&
+                        (!(scal_values || (force_qman & 4u) != 0u) || (ok_cq4 && v_cq4 == want_cq4));
                     const char * tpc_cs = seq == 0 ? "FAILED"
                                         : cs_retired ? "COMPLETED"
                                         : cs_status == 1u ? "BUSY" : "FAILED";
+                    const char * force_cs = force_cs_status == 0xFFFFu ? "NONE"
+                                           : force_cs_retired ? "COMPLETED"
+                                           : force_cs_status == 1u ? "BUSY" : "FAILED";
                     printf("[H1222] FORCE verdict: flags=0x%x forced=%d ext_switch=0x%08x "
-                           "arc_cq_cfg0=0x%08x cq_cfg0_4=0x%08x tpc_cs=%s status=%u sob_delta=%d\n",
-                           force_qman, forced ? 1 : 0, v_ext, v_arc, v_cq4, tpc_cs, cs_status,
+                           "arc_cq_cfg0=0x%08x cq_cfg0_4=0x%08x force_cs=%s force_status=%u "
+                           "tpc_cs=%s status=%u sob_delta=%d\n",
+                           force_qman, forced ? 1 : 0, v_ext, v_arc, v_cq4, force_cs, force_cs_status,
+                           tpc_cs, cs_status,
                            (int) ((int64_t) lsob_after - (int64_t) lsob_before));
                 }
                 // lcb stays mapped: the CS is pending, so the QMAN may still
