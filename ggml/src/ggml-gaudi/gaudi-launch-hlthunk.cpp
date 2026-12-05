@@ -1259,6 +1259,7 @@ class hlthunk_launcher final : public launcher {
                                                                           : 0);
             arena_pass0_ = arena_used_;
             batch_build_words_.clear();  // h667: this pass publishes its own words
+            batch_last_word_.clear();    // h1298: ... and its own per-queue tail words
         }
         const uint32_t batch_op  = batch_ ? batch_ops_++ : 0;
         const uint64_t slot_base = batch_
@@ -4191,10 +4192,11 @@ class hlthunk_launcher final : public launcher {
         return true;
     }
 
-    // Append this pass's closer to the chunk list: wait_idx on every published
-    // word, then a same-queue signal writing the sequence into the host page.
-    // Must run before the staging upload so both CBs land in this pass's image.
-    // A cache replay carries the closer already (it was stored with the pass).
+    // Append this pass's closer to the chunk list: wait_idx on each queue's
+    // LAST published word, then a same-queue signal writing the sequence into
+    // the host page. Must run before the staging upload so both CBs land in
+    // this pass's image. A cache replay carries the closer already (it was
+    // stored with the pass).
     bool batch_mirror_close() {
         batch_mirror_closed_ = false;
         if (!batch_mailbox_host_ || batch_build_words_.empty() || batch_replay_active_) {
@@ -4212,9 +4214,23 @@ class hlthunk_launcher final : public launcher {
         }
         const uint32_t        dcore = gaudi2_qid_dcore(qid);
         std::vector<uint32_t> widx;
-        widx.reserve(batch_build_words_.size());
-        for (const batch_word & w : batch_build_words_) {
-            widx.push_back((uint32_t) ((w.va - mail_va_) / sizeof(int32_t)));
+        // h1298: wait on each queue's LAST published word only. Every earlier
+        // word on that queue is published by a later chunk on the same queue
+        // (the carry prologue, or that queue's tail signal), and a TPC runs a
+        // queue FIFO, so the last word is set only after the last op there has
+        // retired. batch_last_word_ is filled by pub_take() and
+        // batch_publish_tails(). The full-list fallback only fires if the
+        // bookkeeping disagrees with the word list; it keeps the wait sound
+        // rather than signalling the host page early.
+        widx.reserve(batch_last_word_.empty() ? batch_build_words_.size() : batch_last_word_.size());
+        if (batch_last_word_.empty()) {
+            for (const batch_word & w : batch_build_words_) {
+                widx.push_back((uint32_t) ((w.va - mail_va_) / sizeof(int32_t)));
+            }
+        } else {
+            for (const auto & kv : batch_last_word_) {
+                widx.push_back((uint32_t) ((kv.second - mail_va_) / sizeof(int32_t)));
+            }
         }
         if (!batch_push_wait_idx(qid, dcore, widx, /*carry*/ 0)) {
             return false;
@@ -4279,6 +4295,13 @@ class hlthunk_launcher final : public launcher {
         }
         const uint64_t w = it->second;
         it->second = 0;
+        // h1298: the chunk that took it publishes this word in its prologue (or
+        // re-puts it for a later chunk / the tail signal). Either way it is set
+        // only after the op that produced it retired on this FIFO queue, so the
+        // closer may wait on it; keep the latest one per queue.
+        if (batch_mailbox_host_ && w != 0) {
+            batch_last_word_[qid] = w;
+        }
         return w;
     }
     void pub_put(uint32_t qid, uint64_t word) {
@@ -5021,6 +5044,12 @@ class hlthunk_launcher final : public launcher {
             }
             if (!batch_push_publish(kv.first, gaudi2_qid_dcore(kv.first), kv.second)) {
                 return false;
+            }
+            // h1298: this signal is the queue's LAST publish in the pass (it
+            // sits after every earlier chunk on the FIFO queue), so it is the
+            // word the host-page closer must wait on for this queue.
+            if (batch_mailbox_host_) {
+                batch_last_word_[kv.first] = kv.second;
             }
             sig_tail_chunks_++;
         }
@@ -6283,6 +6312,7 @@ class hlthunk_launcher final : public launcher {
     bool                     claim_scoped_drain_  = false;  // GGML_GAUDI_CLAIM_SCOPED_DRAIN=1 (h840)
     int32_t                  batch_one_           = 1;       // the non-arena publish target
     std::vector<batch_word>  batch_build_words_;             // words appended while building the pass
+    std::unordered_map<uint32_t, uint64_t> batch_last_word_; // h1298: per queue, the last word published this pass
     std::vector<batch_word>  batch_inflight_words_;          // ... of the pass in flight (waited)
     int32_t                  batch_inflight_expected_ = 0;   // the value those words must reach
     uint64_t                 word_waits_          = 0;       // census: words waited, total
