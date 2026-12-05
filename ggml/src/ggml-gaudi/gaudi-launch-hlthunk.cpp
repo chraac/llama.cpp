@@ -851,6 +851,14 @@ class hlthunk_launcher final : public launcher {
                         batch_passes_ != 0 ? (double) fence_arms_ / (double) batch_passes_ : 0.0,
                         batch_passes_ != 0 ? (double) fence_splits_ / (double) batch_passes_ : 0.0);
             }
+            // h1297: the host-page word wait. One line at exit; a hit is
+            // silent (there is no per-pass or per-word trace).
+            if (batch_mailbox_host_) {
+                fprintf(stderr,
+                        "[gaudi-timing] --- mailbox host: %zu hits, %zu fallbacks, %zu polls over %llu passes ---\n",
+                        mirror_host_success_, mirror_host_fallbacks_, mirror_host_polls_,
+                        (unsigned long long) batch_passes_);
+            }
             // P1a: the host ranges pinned into the device MMU. A foreign
             // buffer (-nkvo 1's KV cache) is unmapped only when its host
             // address is re-mapped for a different buffer, so this line is how
@@ -905,6 +913,11 @@ class hlthunk_launcher final : public launcher {
         if (session_ != nullptr) {
             session_->free_cb(order_reset_cb_);  // item 0: only allocated on a wrap
             session_->staging_free(stage_buf_);
+            // h1297: the host completion page (mapped once at init).
+            if (mirror_ready_) {
+                session_->staging_free(mirror_page_);
+                mirror_ready_ = false;
+            }
             // h738: seam-on scratch/mailbox entries come from a scal pool, freed
             // via scal; seam-off entries (scal_buff null) take the old
             // unmap/free. One lookup here serves every free below.
@@ -2590,6 +2603,9 @@ class hlthunk_launcher final : public launcher {
             const size_t npass = hit->passes.size();
             size_t       fi    = 0;
             const size_t nfill = hit->fills.size();
+            // h1297: the stored chunk list already carries each pass's closer;
+            // batch_flush must not append a second one.
+            batch_replay_active_ = true;
             for (size_t i = 0; i < npass; i++) {
                 while (fi < nfill && hit->fills[fi].pass_ordinal == (uint32_t) i) {
                     if (!replay_fill(hit->fills[fi])) {
@@ -2608,6 +2624,7 @@ class hlthunk_launcher final : public launcher {
                     return -1;
                 }
             }
+            batch_replay_active_ = false;
             // defensive: a fill recorded at or past the last pass (impossible in
             // the build's own order -- the closing flush is the final pass -- but
             // run it after the graph rather than drop it silently).
@@ -3712,6 +3729,40 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_INFO("ggml-gaudi: batch: pass completion waits on the published words "
                           "(one per op partition), trace %d\n", (int) batch_wait_trace_);
         }
+        // h1297: GGML_GAUDI_MAILBOX_HOST — the word wait reads a host-page done
+        // word with a plain CPU load instead of copying the word span on every
+        // poll. The per-pass closer (one wait_idx spinning on every published
+        // word, then one same-queue signal) writes this pass's sequence into the
+        // host page. Default off; when off nothing below is allocated or emitted.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_MAILBOX_HOST"); v != nullptr && v[0] != '\0') {
+            batch_mailbox_host_ = strcmp(v, "0") != 0;  // explicit "0" is OFF
+        }
+        if (batch_mailbox_host_ && !batch_wait_words_) {
+            GGML_LOG_INFO("ggml-gaudi: batch: MAILBOX_HOST needs BATCH_WAIT=words; ignoring\n");
+            batch_mailbox_host_ = false;
+        }
+        if (batch_mailbox_host_ && !img_arena_) {
+            GGML_LOG_INFO("ggml-gaudi: batch: MAILBOX_HOST needs the CB arena (IMG_ARENA); ignoring\n");
+            batch_mailbox_host_ = false;
+        }
+        if (batch_mailbox_host_ && order_nospin_) {
+            // the closer is a wait chunk; ORDER_NOSPIN's twin does not wait and
+            // would publish the done word before the pass finished.
+            GGML_LOG_INFO("ggml-gaudi: batch: MAILBOX_HOST needs a spinning closer (ORDER_NOSPIN off); ignoring\n");
+            batch_mailbox_host_ = false;
+        }
+        if (batch_mailbox_host_ && batch_wait_trace_) {
+            // the per-word trace belongs to the copy read; a host wait has none.
+            GGML_LOG_INFO("ggml-gaudi: batch: MAILBOX_HOST off under BATCH_WAIT_TRACE (the trace reads words)\n");
+            batch_mailbox_host_ = false;
+        }
+        if (batch_mailbox_host_ && signal_kernel_ == nullptr) {
+            GGML_LOG_INFO("ggml-gaudi: batch: MAILBOX_HOST needs the signal kernel; ignoring\n");
+            batch_mailbox_host_ = false;
+        }
+        if (batch_mailbox_host_) {
+            GGML_LOG_INFO("ggml-gaudi: batch: word wait reads a host-page completion word\n");
+        }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
@@ -3841,6 +3892,13 @@ class hlthunk_launcher final : public launcher {
                 return false;
             }
             batch_wait_va_ = one_va_;
+        }
+        // h1297: map the host completion page once (never per pass; h782: a map
+        // is ~35 us). The closer's signal writes this pass's sequence here and
+        // the host polls it with a load.
+        if (batch_mailbox_host_ && !batch_mirror_init()) {
+            GGML_LOG_INFO("ggml-gaudi: batch: MAILBOX_HOST init failed; keeping the copy read\n");
+            batch_mailbox_host_ = false;
         }
         // a persistent zero page for the ring-clear DMA: copy_h2d_direct maps
         // and unmaps its source (~2 x 196 us on this driver), which is exactly
@@ -4095,6 +4153,115 @@ class hlthunk_launcher final : public launcher {
             pub_chunks_++;
         }
         return pushed;
+    }
+
+    // ---- h1297: the host completion page ---------------------------------
+    //
+    // Two pieces, the page built once and the closer appended per pass:
+    //   page   : one staging_alloc() host page, mapped once at init. A TPC
+    //            store into it is visible to a plain volatile CPU load (h1296),
+    //            which is what makes a poll a load and not a copy.
+    //   closer : one wait_idx chunk that spins on every word this pass
+    //            publishes, then (same TPC queue, FIFO) one signal chunk that
+    //            writes this pass's sequence into the host page. It joins the
+    //            pass's own chunk list, so it costs no extra submission.
+    // Off (the default) none of this is allocated or emitted.
+
+    // the poll's inter-load pause (x86 host); the budget still bounds the loop
+    static void mirror_pause() {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+
+    // Map the host page once (staging_alloc zeroes it). The first pass's target
+    // is 1 and a stale word can only ever hold an older pass's sequence, so the
+    // page never needs clearing again.
+    bool batch_mirror_init() {
+        if (!img_arena_ || batch_wait_va_ == 0 || session_ == nullptr) {
+            return false;
+        }
+        if (!session_->staging_alloc(mirror_page_, 4096)) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: MAILBOX_HOST host page failed\n");
+            return false;
+        }
+        mirror_ready_ = true;
+        GGML_LOG_INFO("ggml-gaudi: batch: MAILBOX_HOST ready: host page 0x%llx (host %p)\n",
+                      (unsigned long long) mirror_page_.host_va, mirror_page_.host);
+        return true;
+    }
+
+    // Append this pass's closer to the chunk list: wait_idx on every published
+    // word, then a same-queue signal writing the sequence into the host page.
+    // Must run before the staging upload so both CBs land in this pass's image.
+    // A cache replay carries the closer already (it was stored with the pass).
+    bool batch_mirror_close() {
+        batch_mirror_closed_ = false;
+        if (!batch_mailbox_host_ || batch_build_words_.empty() || batch_replay_active_) {
+            return true;
+        }
+        if (!mirror_ready_ || wait_idx_kernel_ == nullptr) {
+            return true;
+        }
+        uint32_t qid = gaudi2_tpc_qid(0);
+        for (auto it = batch_op_recs_.rbegin(); it != batch_op_recs_.rend(); ++it) {
+            if (!it->qids.empty()) {
+                qid = it->qids[0];
+                break;
+            }
+        }
+        const uint32_t        dcore = gaudi2_qid_dcore(qid);
+        std::vector<uint32_t> widx;
+        widx.reserve(batch_build_words_.size());
+        for (const batch_word & w : batch_build_words_) {
+            widx.push_back((uint32_t) ((w.va - mail_va_) / sizeof(int32_t)));
+        }
+        if (!batch_push_wait_idx(qid, dcore, widx, /*carry*/ 0)) {
+            return false;
+        }
+        if (!batch_push_publish(qid, dcore, mirror_page_.host_va)) {
+            return false;
+        }
+        batch_mirror_closed_ = true;
+        return true;
+    }
+
+    // The host-page word wait: a volatile load, a pause between loads, bounded
+    // by the batch budget. On a miss print one line and run the ordinary copy
+    // read for this pass, so the run always completes.
+    bool batch_wait_words_host_pass() {
+        if (!mirror_ready_ || !batch_inflight_mirror_) {
+            return batch_wait_words_pass();
+        }
+        using host_clock = std::chrono::steady_clock;
+        volatile int32_t * word = reinterpret_cast<volatile int32_t *>(mirror_page_.host);
+        const int32_t want = batch_inflight_expected_;
+        const double  bud  = (double) hlthunk_session::batch_timeout_us();
+        const host_clock::time_point t0 = host_clock::now();
+        size_t  polls = 0;
+        int32_t last  = 0;
+        for (;;) {
+            last = *word;
+            polls++;
+            if (last == want) {
+                break;
+            }
+            const double us = std::chrono::duration<double, std::micro>(host_clock::now() - t0).count();
+            if (us > bud) {
+                mirror_host_polls_ += polls;
+                mirror_host_fallbacks_++;
+                fprintf(stderr,
+                        "ggml-gaudi: batch: mailbox host wait missed (word %d != %d, %zu polls, %llu us) — "
+                        "falling back to the copy read for this pass\n",
+                        last, want, polls, (unsigned long long) us);
+                return batch_wait_words_pass();
+            }
+            mirror_pause();
+        }
+        mirror_host_polls_ += polls;
+        mirror_host_success_++;
+        word_waits_ += batch_inflight_words_.size();
+        return true;
     }
 
     // ---- h29 publish-on-behalf bookkeeping -------------------------------
@@ -5296,7 +5463,9 @@ class hlthunk_launcher final : public launcher {
             // h667: the ONE variable — the wait target is the published words,
             // not the compute CS. The CS is deliberately not waited: under
             // scal_init it is accepted and executes but never retires.
-            ok = batch_wait_words_pass();
+            // h1297: MAILBOX_HOST polls the host-page done word; its fallback is
+            // the copy read, so the run always completes.
+            ok = batch_mailbox_host_ ? batch_wait_words_host_pass() : batch_wait_words_pass();
         } else {
             // a pass is a chain of up to BATCH_CHUNKS chunks, so every CS of it
             // gets the batch budget rather than the per-launch watchdog (h11 item 0).
@@ -5345,6 +5514,11 @@ class hlthunk_launcher final : public launcher {
         // one signal chunk per queue that still owns one. Before the staging
         // upload below, so its CB joins this pass's image.
         if (!batch_publish_tails()) {
+            return -1;
+        }
+        // h1297: the closer joins this pass's chunk list (the pass's own CS, no
+        // extra submission) before the staging upload and the pass-cache store.
+        if (!batch_mirror_close()) {
             return -1;
         }
         // L10 census: what this flush actually submits. Counted after the tail
@@ -5656,6 +5830,10 @@ class hlthunk_launcher final : public launcher {
             // args page (arena) or the constant `one` (per-pass image).
             batch_inflight_words_ = std::move(batch_build_words_);
             batch_inflight_expected_ = img_arena_ ? (int32_t) batch_seq_ : batch_one_;
+            // h1297: this pass carries a closer (built now, or stored+replayed).
+            batch_inflight_mirror_ =
+                batch_mailbox_host_ && !batch_inflight_words_.empty() && (batch_mirror_closed_ || batch_replay_active_);
+            batch_mirror_closed_ = false;
             if (order_poll_ms_ > 0 && order_dbg_last_.npq > 0) {
                 // S26: sample the SO state while the pass is in flight. This is
                 // the only way to see which hop is dead when the CS stalls: the
@@ -6108,6 +6286,17 @@ class hlthunk_launcher final : public launcher {
     std::vector<batch_word>  batch_inflight_words_;          // ... of the pass in flight (waited)
     int32_t                  batch_inflight_expected_ = 0;   // the value those words must reach
     uint64_t                 word_waits_          = 0;       // census: words waited, total
+    // h1297: GGML_GAUDI_MAILBOX_HOST (default off). The closer's signal writes
+    // this pass's sequence into `mirror_page_`; the host polls it with a load.
+    bool                     batch_mailbox_host_   = false;
+    bool                     batch_mirror_closed_  = false;  // the closer is in this pass's chunk list
+    bool                     batch_inflight_mirror_ = false; // the in-flight pass carries a closer
+    bool                     batch_replay_active_  = false;  // pass_cache_replay's chunk list is prebuilt
+    bool                     mirror_ready_         = false;
+    size_t                   mirror_host_success_  = 0;
+    size_t                   mirror_host_fallbacks_ = 0;
+    size_t                   mirror_host_polls_    = 0;
+    hlthunk_session::staging_buffer mirror_page_{};  // the host completion page (mapped once)
 
     // S20 — the graph boundary is not a barrier (see end_graph). The only new
     // state a deferred pass needs is the set of byte ranges it still touches:
