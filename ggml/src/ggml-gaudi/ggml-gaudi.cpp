@@ -2860,9 +2860,10 @@ struct ggml_backend_gaudi_device_impl {
             if (op->ne[0] < 1 || op->ne[1] < 1 || op->ne[2] < 1) {
                 return false;
             }
-            // h1293: decode only -- the body's index space is n_tok-independent
-            // (h1182), so claiming prefill serialises it (-21 % pp512, h1192).
-            if (op->ne[1] != 1) {
+            // h1293: under the new knob, decode only -- the body's index space is
+            // n_tok-independent (h1182), so claiming prefill serialises it
+            // (-21 % pp512, h1192). CLAIM_EXTRA alone keeps its own answer.
+            if (concat_decode_on() && op->ne[1] != 1) {
                 return false;
             }
             return true;
