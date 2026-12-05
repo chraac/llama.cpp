@@ -3476,13 +3476,13 @@ class hlthunk_launcher final : public launcher {
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
     }();
     // h1294: let the prepared pass coexist with the word-drain wait by carrying
-    // each pass's published word list through store and replay. OFF unless set:
-    // unset, empty and the literal "0" are off (the same convention as
-    // PASS_CACHE); anything else is on. With it off, pass_cache_on() still
-    // refuses a word-wait replay exactly as before.
+    // each pass's published word list through store and replay. ON unless set:
+    // unset and empty are on (the word wait's default), only the literal "0" is
+    // off. With it off, pass_cache_on() still refuses a word-wait replay
+    // exactly as before.
     inline static const bool pass_cache_words_on_ = [] {
         const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PASS_CACHE_WORDS");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
     }();
     // the caps (word list, per-key, key count, total records) live in
     // prepared_pass_table: they are part of the store rule, which is kept once.
@@ -3704,9 +3704,10 @@ class hlthunk_launcher final : public launcher {
         // (PUB=signal) a word is only published when a consumer waits on it, so
         // the op count would not be observable — keep the CS wait there rather
         // than add a terminal publish (a second variable this lane does not own).
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WAIT"); v != nullptr && v[0] != '\0') {
-            batch_wait_words_ = strcmp(v, "words") == 0;
-        }
+        // h1301: `words` is the default; unset/empty select it, and only an
+        // explicit value that is not `words` keeps the blocking CS wait.
+        const char * wait_v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WAIT");
+        batch_wait_words_ = wait_v == nullptr || wait_v[0] == '\0' || strcmp(wait_v, "words") == 0;
         batch_wait_trace_ = env_on("GGML_GAUDI_BATCH_WAIT_TRACE");
         // h861: the publish witness. When the pass word-drain sticks, read each
         // stuck partition's own SO slot (captured in batch_word.so_addr) over the
@@ -3734,10 +3735,10 @@ class hlthunk_launcher final : public launcher {
         // word with a plain CPU load instead of copying the word span on every
         // poll. The per-pass closer (one wait_idx spinning on every published
         // word, then one same-queue signal) writes this pass's sequence into the
-        // host page. Default off; when off nothing below is allocated or emitted.
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_MAILBOX_HOST"); v != nullptr && v[0] != '\0') {
-            batch_mailbox_host_ = strcmp(v, "0") != 0;  // explicit "0" is OFF
-        }
+        // host page. Default on (only the literal "0" turns it off); when off
+        // nothing below is allocated or emitted.
+        const char * mailbox_v = ggml::gaudi::knob_getenv("GGML_GAUDI_MAILBOX_HOST");
+        batch_mailbox_host_ = mailbox_v == nullptr || mailbox_v[0] == '\0' || strcmp(mailbox_v, "0") != 0;
         if (batch_mailbox_host_ && !batch_wait_words_) {
             GGML_LOG_INFO("ggml-gaudi: batch: MAILBOX_HOST needs BATCH_WAIT=words; ignoring\n");
             batch_mailbox_host_ = false;
@@ -6303,10 +6304,11 @@ class hlthunk_launcher final : public launcher {
     // producer kernel retires (S11 ordering) — the one completion left when the
     // compute CS is accepted and executes but never retires (scal_init,
     // h656/h660). The words are read back over the copy qid, whose CS does
-    // retire under scal_init (h666). Default off: the CS wait, byte-identical.
+    // retire under scal_init (h666). Default on: unset/empty mean `words`; an
+    // explicit value other than `words` keeps the CS wait byte-identical.
     // h1294: `batch_word` now lives at file scope (above prepared_pass_table),
     // so the prepared-pass table can carry the word list through a replay.
-    bool                     batch_wait_words_    = false;  // GGML_GAUDI_BATCH_WAIT=words
+    bool                     batch_wait_words_    = false;  // GGML_GAUDI_BATCH_WAIT (unset/empty = words)
     bool                     batch_wait_trace_    = false;  // GGML_GAUDI_BATCH_WAIT_TRACE=1
     bool                     publish_witness_     = false;  // GGML_GAUDI_PUBLISH_WITNESS (h861)
     bool                     claim_scoped_drain_  = false;  // GGML_GAUDI_CLAIM_SCOPED_DRAIN=1 (h840)
@@ -6316,7 +6318,7 @@ class hlthunk_launcher final : public launcher {
     std::vector<batch_word>  batch_inflight_words_;          // ... of the pass in flight (waited)
     int32_t                  batch_inflight_expected_ = 0;   // the value those words must reach
     uint64_t                 word_waits_          = 0;       // census: words waited, total
-    // h1297: GGML_GAUDI_MAILBOX_HOST (default off). The closer's signal writes
+    // h1297: GGML_GAUDI_MAILBOX_HOST (default on; "0" is off). The closer's signal writes
     // this pass's sequence into `mirror_page_`; the host polls it with a load.
     bool                     batch_mailbox_host_   = false;
     bool                     batch_mirror_closed_  = false;  // the closer is in this pass's chunk list
