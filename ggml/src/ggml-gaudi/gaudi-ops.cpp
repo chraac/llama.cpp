@@ -531,6 +531,11 @@ static ggml::gaudi::gaudi_tensor_view gaudi_tensor_view_strided(const ggml_tenso
     for (int i = 0; i < GGML_MAX_DIMS; i++) {
         v.strides[i] = (uint32_t) (t->nb[i] / es);
     }
+    // h1293: a degenerate dim0 is never stepped; pin a NON-dense one's stride
+    // to 0 so the 64-lane load cannot walk nb[0] (decode's transposed qkv).
+    if (t->ne[0] == 1 && t->nb[0] != es) {
+        v.strides[0] = 0;
+    }
     return v;
 }
 

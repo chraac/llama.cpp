@@ -74,6 +74,13 @@ static bool env_off(const char * name) {
     return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
 
+// h1293: Route A -- the decode-only conv-cluster claim. OFF unless set to a
+// value other than ""/"0" (compose forwards an unset knob as empty).
+static bool concat_decode_on() {
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CONCAT_DECODE");
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
 // h1191: default-ON bisect knob for the host-KV L10 fault. FILL=0 stops the
 // build recording GGML_OP_FILL into the prepared-pass entry AND restores the
 // h1187 bypass (a fill-bearing graph is not cached at all). Inert when unset.
@@ -2772,7 +2779,8 @@ struct ggml_backend_gaudi_device_impl {
             if (env_off("GGML_GAUDI_CLAIM_CONCAT")) {
                 return false;
             }
-            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled()) {
+            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled() &&
+                !concat_decode_on()) {
                 return false;
             }
             const struct ggml_tensor * a = op->src[0];
@@ -2793,8 +2801,11 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             // dim0 is the only axis the tensor unit cannot walk with a stride,
-            // so both sources must be contiguous along it (f32 element size)
-            if (a->nb[0] != 4 || b->nb[0] != 4) {
+            // so both sources must be contiguous along it (f32 element size).
+            // h1293: an extent of 1 is never stepped -- the dispatch pins its
+            // stride to 0 -- and at prefill ne[0] > 1 keeps the CPU conv.
+            if ((a->nb[0] != 4 && !(concat_decode_on() && a->ne[0] == 1)) ||
+                (b->nb[0] != 4 && !(concat_decode_on() && b->ne[0] == 1))) {
                 return false;
             }
             // dims 1..4 are carried as explicit element strides; a byte stride
@@ -2817,7 +2828,10 @@ struct ggml_backend_gaudi_device_impl {
         // transpose between the time-major input and the channel-major output;
         // that fixes the shape contract below. Non-4 tap counts stay on the CPU.
         if (op->op == GGML_OP_SSM_CONV) {
-            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") || env_off("GGML_GAUDI_CLAIM_SSM_CONV")) {
+            // h1293: the decode-only knob admits this claim too; the gate
+            // below keeps prefill on the CPU.
+            if ((!env_on("GGML_GAUDI_CLAIM_EXTRA") && !concat_decode_on()) ||
+                env_off("GGML_GAUDI_CLAIM_SSM_CONV")) {
                 return false;
             }
             const struct ggml_tensor * sx = op->src[0];
@@ -2844,6 +2858,11 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             if (op->ne[0] < 1 || op->ne[1] < 1 || op->ne[2] < 1) {
+                return false;
+            }
+            // h1293: decode only -- the body's index space is n_tok-independent
+            // (h1182), so claiming prefill serialises it (-21 % pp512, h1192).
+            if (op->ne[1] != 1) {
                 return false;
             }
             return true;
