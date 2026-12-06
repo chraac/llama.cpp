@@ -27052,6 +27052,12 @@ int rung_h696_mixed() {
     // recipe+0x2000 + i*0x800 (24 x 2 KiB) in a 128 KiB image.
     constexpr uint32_t TPC_CBS_OFF  = 0xA000u;
     constexpr uint32_t TPC_CB_STRIDE = 0x800u;
+    // h1311 C1 (GAUDI_H1222_PERENG): one (dynamic 256 B, static 256 B) list
+    // pair per engine, each pair named by its own dispatch packet. The pairs
+    // live above the per-engine CB area (which ends at 0x16000 for 24
+    // engines); the region is 0x20000 in every cell that can reach this knob.
+    constexpr uint32_t TPC_PERENG_OFF    = 0x16000u;
+    constexpr uint32_t TPC_PERENG_STRIDE = 0x200u;
 
     const char * cell_env = getenv("GAUDI_H696_CELL");
     const std::string cell = cell_env != nullptr && cell_env[0] != '\0' ? cell_env : std::string("mix");
@@ -27367,6 +27373,40 @@ int rung_h696_mixed() {
     // hlthunk register-write submission on qid 20, before the legacy TPC CS
     // (default off; see section 9).
     const uint32_t force_qman = env_u32("GAUDI_H1222_FORCE_QMAN", 0u);
+    // h1311 C1 (card-free apparatus; all default 0 = exactly today's bytes and
+    // logs). Each knob routes one residual of the h1311 Part B mapping:
+    //   GAUDI_H1222_CBHOME     1 = the TPC command buffers and the TPC recipe
+    //                          region live in the launcher's SRAM window
+    //                          (hw_ip().sram_base_address + 0x1000 and up) and
+    //                          the TPC engine group's registered recipe base is
+    //                          that SRAM address, while the MME's CB and recipe
+    //                          base stay in the scal DRAM region (R3: can an
+    //                          engine fetch a static descriptor's CB from
+    //                          hlthunk SRAM?). Staging: the image's CBs embed
+    //                          scal global_hbm VAs that exist only after
+    //                          scal_init, so the final image cannot be built
+    //                          pre-init (a pre-init hlthunk DRAM allocation
+    //                          makes scal_init refuse, h656). The permitted
+    //                          alternative is used: scal's own PDMA stages the
+    //                          final image to the SRAM VA -- scal's LoadFWHbm
+    //                          DMAs its firmware to m_hw_ip.sram_base_address
+    //                          (scal_init_gaudi2.cpp:1493-1581) and the sched
+    //                          PDMA packet carries raw 64-bit src/dst with no
+    //                          range check (sched_pkts.cpp:253-255).
+    //   GAUDI_H1222_MULTIDESC  1 = every descriptor of the TPC static list gets
+    //                          cpu_index 0 (the first engine) while keeping its
+    //                          own CB and its own destination slice; every
+    //                          descriptor's sync object points at dcore 0, so
+    //                          with CPUS=24 the dcore-0 SOB advances by 24
+    //                          (instead of 6, one per engine on the dcore).
+    //   GAUDI_H1222_PERENG     1 = the scheduler program carries one
+    //                          DISPATCH_COMPUTE_ECB_LIST_V3 per engine, each
+    //                          naming its own 1-descriptor static list
+    //                          (cpu_index = i) and its own 256-B dynamic list,
+    //                          instead of one list with N descriptors.
+    const uint32_t cbhome    = env_u32("GAUDI_H1222_CBHOME", 0u);
+    const uint32_t multidesc = env_u32("GAUDI_H1222_MULTIDESC", 0u);
+    const uint32_t pereng    = env_u32("GAUDI_H1222_PERENG", 0u);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -27423,11 +27463,21 @@ int rung_h696_mixed() {
         printf("[H696 FAIL] GAUDI_H1222_FORCE_QMAN must be 0..15\n");
         return 2;
     }
+    if (cbhome > 1u || multidesc > 1u || pereng > 1u) {
+        printf("[H696 FAIL] GAUDI_H1222_CBHOME/MULTIDESC/PERENG must be 0|1\n");
+        return 2;
+    }
+    if ((cbhome | multidesc | pereng) != 0u && !do_tpc) {
+        printf("[H696 FAIL] GAUDI_H1222_CBHOME/MULTIDESC/PERENG need a TPC cell — no submit made\n");
+        return 2;
+    }
     if ((listform & 2u) != 0u && cell != "tpc") {
         printf("[H696 FAIL] GAUDI_H696_LISTFORM bit 1 (index 6) needs a TPC-only cell\n");
         return 2;
     }
-    const uint32_t region_bytes = tpc_cpus > 1u ? 0x20000u : REGION_BYTES;
+    // h1311 C1: PERENG places one list pair per engine above the CB area, so
+    // the image is always the 128-KiB form when it is on.
+    const uint32_t region_bytes = (tpc_cpus > 1u || pereng != 0u) ? 0x20000u : REGION_BYTES;
     if (tpc_cpus > 1u && (!do_tpc || h706_820)) {
         printf("[H696 FAIL] GAUDI_H696_TPC_CPUS > 1 needs a TPC cell (tpc|mix|pdma_grp|pdma_sig) "
                "— no submit made\n");
@@ -27518,6 +27568,36 @@ int rung_h696_mixed() {
         hlthunk_close(fd);
         return rc;
     };
+
+    // h1311 C1: the launcher's SRAM window (sram_cb_va_ = sram_base + 0x1000,
+    // gaudi-launch-hlthunk.cpp:6252). Read the real field from the session's
+    // hw_ip(); with the knob off nothing here touches the session or prints.
+    uint64_t sram_region_va = 0;
+    if (cbhome != 0u) {
+        hlthunk_session &          csess = gaudi_session_for_fd(fd);
+        const hlthunk_hw_ip_info & hw    = csess.hw_ip();
+        const uint64_t             need  = 0x1000ull + region_bytes;
+        if (!csess.ok() || hw.sram_base_address == 0 || (uint64_t) hw.sram_size < need) {
+            printf("[H696 FAIL] CBHOME needs the user SRAM window (base 0x%llx size 0x%x, need 0x%llx) "
+                   "— no submit made\n",
+                   (unsigned long long) hw.sram_base_address, hw.sram_size, (unsigned long long) need);
+            return finish(1);
+        }
+        sram_region_va = hw.sram_base_address + 0x1000ull;
+        printf("[H1222] cbhome: sram base=0x%llx size=0x%x | cb region=0x%llx (base+0x1000) size=0x%x "
+               "| recipe=0x%llx\n",
+               (unsigned long long) hw.sram_base_address, hw.sram_size,
+               (unsigned long long) sram_region_va, region_bytes,
+               (unsigned long long) (sram_region_va + RECIPE_OFF));
+        printf("[H1222] cbhome offsets: recipe=0x%x (cb base) cb=0x%x+i*0x%x nop=0x%x | the TPC lists STAY in "
+               "the DRAM image (dyn=0x%x stat=0x%x)\n",
+               RECIPE_OFF, TPC_CBS_OFF, TPC_CB_STRIDE, NOP_OFF, TPC_DYN_OFF, TPC_STAT_OFF);
+        printf("[H1222] cbhome staging: pre-scal_init legacy LIN_DMA NOT used — the image's CBs embed scal "
+               "global_hbm VAs that exist only after scal_init, and a pre-init hlthunk DRAM allocation "
+               "makes scal_init refuse (h656); scal's own PDMA stages the final CB image to the SRAM VA "
+               "(scal LoadFWHbm DMAs firmware to m_hw_ip.sram_base_address; the sched PDMA packet carries "
+               "raw 64-bit src/dst), reported below\n");
+    }
 
     // h1222 qmread: the three QMAN registers resetQMANs writes
     // (scal_init_gaudi2.cpp:466-473; offsets gaudi-scal-init.h:62-64) plus the
@@ -27790,7 +27870,10 @@ int rung_h696_mixed() {
             d.so.message = tpc_so_msg;
             d.so.addr    = 0;
             if (tpc_so_index != 0u) {
-                const uint32_t engine_dcore = i / 6u;
+                // h1311 C1: MULTIDESC runs every descriptor on engine 0, so every
+                // descriptor's sync object points at dcore 0 (the count witness:
+                // CPUS=24 -> 24 increments on one object, not 6 per dcore).
+                const uint32_t engine_dcore = multidesc != 0u ? 0u : i / 6u;
                 d.so.addr = (uint32_t) (smsync::sob_addr(engine_dcore, tpc_so_index) & 0xFFFFFFFFull);
             }
             d.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
@@ -27974,6 +28057,20 @@ int rung_h696_mixed() {
     }
 
     std::vector<uint8_t> image(region_bytes, 0);
+    // h1311 C1: with CBHOME only the per-engine command buffers (and the NOP
+    // kernel) are built into their own SRAM image. The TPC static/dynamic lists
+    // STAY in the proven DRAM image the scheduler reads, so a CLOSE is
+    // attributable to the engine's command-buffer fetch (the recipe base) and
+    // not to the scheduler's list fetch. tpc_img is therefore always
+    // image.data(); cb_img is image.data() when the knob is off, so the
+    // recorded bytes are unchanged.
+    std::vector<uint8_t> sram_image;
+    uint8_t *            tpc_img = image.data();
+    uint8_t *            cb_img  = image.data();
+    if (cbhome != 0u) {
+        sram_image.assign(region_bytes, 0);
+        cb_img = sram_image.data();
+    }
     bool carrier_image = false;
     if (image_path != nullptr && image_path[0] != '\0') {
         FILE * f = fopen(image_path, "rb");
@@ -28025,7 +28122,7 @@ int rung_h696_mixed() {
     }
     if (do_tpc) {
         // 256-B dynamic shell + 256-B static list (one desc -> the TPC CB) + CB
-        if (ecb::build_dynamic_ecb_list_2chunk(image.data() + TPC_DYN_OFF, REGION_BYTES - TPC_DYN_OFF) == 0) {
+        if (ecb::build_dynamic_ecb_list_2chunk(tpc_img + TPC_DYN_OFF, REGION_BYTES - TPC_DYN_OFF) == 0) {
             printf("[H696 FAIL] TPC dynamic list — no submit made\n");
             return finish(1);
         }
@@ -28043,10 +28140,10 @@ int rung_h696_mixed() {
             constexpr uint32_t TPC_PATCH_AOFF = 0x1200u;
             const uint64_t patch_addrs[4]     = { ta_va, tb_va, to_va, k_va };
             const uint32_t pn = ecb::build_tpc_patching_blob(
-                image.data() + RECIPE_OFF + TPC_PATCH_AOFF, REGION_BYTES - RECIPE_OFF - TPC_PATCH_AOFF,
+                tpc_img + RECIPE_OFF + TPC_PATCH_AOFF, REGION_BYTES - RECIPE_OFF - TPC_PATCH_AOFF,
                 patch_addrs, 4);
             const uint32_t ln = ecb::build_tpc_latencywa_blob(
-                image.data() + RECIPE_OFF + TPC_LAT_AOFF, REGION_BYTES - RECIPE_OFF - TPC_LAT_AOFF);
+                tpc_img + RECIPE_OFF + TPC_LAT_AOFF, REGION_BYTES - RECIPE_OFF - TPC_LAT_AOFF);
             if (pn == 0 || ln == 0) {
                 printf("[H748 FAIL] TPC patching/latencyWA blob build — no submit made\n");
                 return finish(1);
@@ -28056,7 +28153,7 @@ int rung_h696_mixed() {
                 { ln, RECIPE_IDX_EXECUTE, TPC_LAT_AOFF, 0 },
                 { (uint32_t) tpc_cbs[0].size(), RECIPE_IDX_EXECUTE, tpc_cb_off, 0 },
             };
-            if (ecb::build_static_ecb_list_3desc(image.data() + TPC_STAT_OFF, REGION_BYTES - TPC_STAT_OFF,
+            if (ecb::build_static_ecb_list_3desc(tpc_img + TPC_STAT_OFF, REGION_BYTES - TPC_STAT_OFF,
                                                  tsd3, 3, tpc_op) == 0) {
                 printf("[H748 FAIL] TPC 3-desc static list — no submit made\n");
                 return finish(1);
@@ -28066,50 +28163,91 @@ int rung_h696_mixed() {
         } else {
             // h1222: one descriptor per engine, cpu i -> program i. With the
             // defaults (one engine, the vendored opcode) these are h696's bytes.
-            std::vector<ecb::static_desc> tsd(tpc_cpus);
-            for (uint32_t i = 0; i < tpc_cpus; i++) {
+            // h1311 C1: MULTIDESC sends every descriptor to cpu 0; PERENG emits
+            // one 1-descriptor static list + one 256-B dynamic list per engine.
+            auto tpc_desc = [&](uint32_t i) {
                 const uint32_t aoff = tpc_cpus > 1u ? (TPC_CBS_OFF - RECIPE_OFF) + i * TPC_CB_STRIDE : tpc_cb_off;
-                tsd[i] = { (uint32_t) tpc_cbs[i].size(),
-                           (listform & 2u) != 0u ? 6u : (uint32_t) RECIPE_IDX_PATCHING, aoff, i };
-            }
-            if (ecb::build_static_ecb_list_2chunk(image.data() + TPC_STAT_OFF,
-                                                  REGION_BYTES - TPC_STAT_OFF, tsd.data(), tpc_cpus,
-                                                  tpc_op) == 0) {
-                printf("[H696 FAIL] TPC static list — no submit made\n");
-                return finish(1);
-            }
-            if (yield_v > 0u) {
-                // h696 yield knob: bit 4 of the LAST static descriptor's first word
-                // (and, at 2, of the dynamic chunk's switch NOP word at +4).
-                const uint32_t last_w0_off = TPC_STAT_OFF + 4 + 8 * (tpc_cpus - 1);
-                uint32_t sw = 0;
-                memcpy(&sw, image.data() + last_w0_off, 4);
-                sw |= 0x10u;
-                memcpy(image.data() + last_w0_off, &sw, 4);
-                uint32_t nw = 0;
-                memcpy(&nw, image.data() + TPC_DYN_OFF + 4, 4);
-                if (yield_v >= 2u) {
-                    nw |= 0x10u;
-                    memcpy(image.data() + TPC_DYN_OFF + 4, &nw, 4);
+                return ecb::static_desc{ (uint32_t) tpc_cbs[i].size(),
+                                         (listform & 2u) != 0u ? 6u : (uint32_t) RECIPE_IDX_PATCHING, aoff,
+                                         multidesc != 0u ? 0u : i };
+            };
+            if (pereng != 0u) {
+                for (uint32_t i = 0; i < tpc_cpus; i++) {
+                    uint8_t *      pair = tpc_img + TPC_PERENG_OFF + i * TPC_PERENG_STRIDE;
+                    const size_t   room = (size_t) region_bytes - (TPC_PERENG_OFF + i * TPC_PERENG_STRIDE);
+                    const ecb::static_desc one = tpc_desc(i);
+                    if (ecb::build_dynamic_ecb_list_2chunk(pair, room) == 0 ||
+                        ((listform & 1u) != 0u
+                             ? ecb::build_static_ecb_list_2chunk_padend(pair + 0x100, room - 0x100, &one, 1, tpc_op)
+                             : ecb::build_static_ecb_list_2chunk(pair + 0x100, room - 0x100, &one, 1, tpc_op)) == 0) {
+                        printf("[H696 FAIL] TPC per-engine list %u — no submit made\n", i);
+                        return finish(1);
+                    }
+                    if ((listform & 4u) != 0u) {
+                        const uint32_t dn = ecb_nop_word(/*pad_dwords=*/62, /*switch_cq=*/true,
+                                                         /*dma_completion=*/0, /*yield=*/true);
+                        memcpy(pair + 4, &dn, 4);
+                    }
+                    if (yield_v > 0u) {
+                        uint32_t sw = 0;
+                        memcpy(&sw, pair + 0x100 + 4, 4);
+                        sw |= 0x10u;
+                        memcpy(pair + 0x100 + 4, &sw, 4);
+                        uint32_t nw = 0;
+                        memcpy(&nw, pair + 4, 4);
+                        if (yield_v >= 2u) {
+                            nw |= 0x10u;
+                            memcpy(pair + 4, &nw, 4);
+                        }
+                    }
                 }
-                printf("[H1222] yield=%u: static last desc w0=%08x dyn nop w1=%08x\n", yield_v, sw, nw);
-            }
-            if (listform != 0u) {
-                // h1222 ladder11: reshape the two chunks toward GaudiInfer's Direct
-                // form (mechanism only; its runtime re-dispatches these lists).
-                if ((listform & 1u) != 0u) {
-                    // ONE padding NOP from just past the last descriptor to the chunk
-                    // end; the old switch-CQ NOP and the filler become its payload.
-                    const uint32_t sn = ecb_nop_word((256u - (4u + 8u * tpc_cpus) - 4u) / 4u,
-                                                     /*switch_cq=*/false, /*dma_completion=*/0,
-                                                     /*yield=*/false);
-                    memcpy(image.data() + TPC_STAT_OFF + 4 + 8 * tpc_cpus, &sn, 4);
+                printf("[H1222] pereng lists: %u pairs at +0x%x stride 0x%x, one 1-descriptor static "
+                       "list + one dynamic list each, cpu i -> program i\n",
+                       tpc_cpus, TPC_PERENG_OFF, TPC_PERENG_STRIDE);
+            } else {
+                std::vector<ecb::static_desc> tsd(tpc_cpus);
+                for (uint32_t i = 0; i < tpc_cpus; i++) {
+                    tsd[i] = tpc_desc(i);
                 }
-                if ((listform & 4u) != 0u) {
-                    // LIST_SIZE + ONE NOP (switch_cq=1, yield=1, padding 62 dwords).
-                    const uint32_t dn = ecb_nop_word(/*pad_dwords=*/62, /*switch_cq=*/true,
-                                                     /*dma_completion=*/0, /*yield=*/true);
-                    memcpy(image.data() + TPC_DYN_OFF + 4, &dn, 4);
+                if (ecb::build_static_ecb_list_2chunk(tpc_img + TPC_STAT_OFF,
+                                                      REGION_BYTES - TPC_STAT_OFF, tsd.data(), tpc_cpus,
+                                                      tpc_op) == 0) {
+                    printf("[H696 FAIL] TPC static list — no submit made\n");
+                    return finish(1);
+                }
+                if (yield_v > 0u) {
+                    // h696 yield knob: bit 4 of the LAST static descriptor's first word
+                    // (and, at 2, of the dynamic chunk's switch NOP word at +4).
+                    const uint32_t last_w0_off = TPC_STAT_OFF + 4 + 8 * (tpc_cpus - 1);
+                    uint32_t sw = 0;
+                    memcpy(&sw, tpc_img + last_w0_off, 4);
+                    sw |= 0x10u;
+                    memcpy(tpc_img + last_w0_off, &sw, 4);
+                    uint32_t nw = 0;
+                    memcpy(&nw, tpc_img + TPC_DYN_OFF + 4, 4);
+                    if (yield_v >= 2u) {
+                        nw |= 0x10u;
+                        memcpy(tpc_img + TPC_DYN_OFF + 4, &nw, 4);
+                    }
+                    printf("[H1222] yield=%u: static last desc w0=%08x dyn nop w1=%08x\n", yield_v, sw, nw);
+                }
+                if (listform != 0u) {
+                    // h1222 ladder11: reshape the two chunks toward GaudiInfer's Direct
+                    // form (mechanism only; its runtime re-dispatches these lists).
+                    if ((listform & 1u) != 0u) {
+                        // ONE padding NOP from just past the last descriptor to the chunk
+                        // end; the old switch-CQ NOP and the filler become its payload.
+                        const uint32_t sn = ecb_nop_word((256u - (4u + 8u * tpc_cpus) - 4u) / 4u,
+                                                         /*switch_cq=*/false, /*dma_completion=*/0,
+                                                         /*yield=*/false);
+                        memcpy(tpc_img + TPC_STAT_OFF + 4 + 8 * tpc_cpus, &sn, 4);
+                    }
+                    if ((listform & 4u) != 0u) {
+                        // LIST_SIZE + ONE NOP (switch_cq=1, yield=1, padding 62 dwords).
+                        const uint32_t dn = ecb_nop_word(/*pad_dwords=*/62, /*switch_cq=*/true,
+                                                         /*dma_completion=*/0, /*yield=*/true);
+                        memcpy(tpc_img + TPC_DYN_OFF + 4, &dn, 4);
+                    }
                 }
             }
         }
@@ -28117,30 +28255,48 @@ int rung_h696_mixed() {
         // (h696: 0x1200; h706 seam: 0x820; h1222 multi-engine: 0x2000 + i*0x800)
         for (uint32_t i = 0; i < tpc_cpus; i++) {
             uint32_t aoff = 0;
-            memcpy(&aoff, image.data() + TPC_STAT_OFF + 8 + 8 * i, 4);
-            memcpy(image.data() + RECIPE_OFF + aoff, tpc_cbs[i].data(), tpc_cbs[i].size());
+            const uint32_t aoff_in_list =
+                pereng != 0u ? (TPC_PERENG_OFF + i * TPC_PERENG_STRIDE + 0x100u + 8u)
+                             : (TPC_STAT_OFF + 8u + 8u * i);
+            memcpy(&aoff, tpc_img + aoff_in_list, 4);
+            memcpy(cb_img + RECIPE_OFF + aoff, tpc_cbs[i].data(), tpc_cbs[i].size());
         }
         {
             // the bytes the engine ARC will read, in the log (§11.179: a negative
             // is only as good as its bytes)
-            uint32_t w0 = 0, w1 = 0;
-            memcpy(&w0, image.data() + TPC_STAT_OFF + 4, 4);
-            memcpy(&w1, image.data() + TPC_STAT_OFF + 8, 4);
-            printf("[H1222] TPC static list: descs=%u opcode=%u first desc w0=%08x/%x -> cmd=%u cpu=%u size=%u "
-                   "idx=%u off=0x%x\n",
-                   tpc_cpus, tpc_op, w0, w1, w0 & 0xFu, (w0 >> 8) & 0xFFu, (w0 >> 16) & 0x1FFFu, (w0 >> 29) & 0x7u,
-                   w1);
-            if (tpc_cpus > 1u) {
-                // every descriptor (compact; tpc_cpus <= 24), same fields
-                printf("[H1222] TPC static list descs:");
-                for (uint32_t i = 0; i < tpc_cpus; i++) {
-                    uint32_t d0 = 0, d1 = 0;
-                    memcpy(&d0, image.data() + TPC_STAT_OFF + 4 + 8 * i, 4);
-                    memcpy(&d1, image.data() + TPC_STAT_OFF + 8 + 8 * i, 4);
-                    printf(" [%u]cmd=%u,cpu=%u,size=%u,idx=%u,off=0x%x", i, d0 & 0xFu, (d0 >> 8) & 0xFFu,
-                           (d0 >> 16) & 0x1FFFu, (d0 >> 29) & 0x7u, d1);
+            if (pereng != 0u) {
+                uint32_t w0 = 0, w1 = 0;
+                memcpy(&w0, tpc_img + TPC_PERENG_OFF + 0x104, 4);
+                memcpy(&w1, tpc_img + TPC_PERENG_OFF + 0x108, 4);
+                printf("[H1222] TPC static list (pereng pair 0): descs=1 opcode=%u first desc w0=%08x/%x -> "
+                       "cmd=%u cpu=%u size=%u idx=%u off=0x%x\n",
+                       tpc_op, w0, w1, w0 & 0xFu, (w0 >> 8) & 0xFFu, (w0 >> 16) & 0x1FFFu, (w0 >> 29) & 0x7u,
+                       w1);
+            } else {
+                uint32_t w0 = 0, w1 = 0;
+                memcpy(&w0, tpc_img + TPC_STAT_OFF + 4, 4);
+                memcpy(&w1, tpc_img + TPC_STAT_OFF + 8, 4);
+                printf("[H1222] TPC static list: descs=%u opcode=%u first desc w0=%08x/%x -> cmd=%u cpu=%u size=%u "
+                       "idx=%u off=0x%x\n",
+                       tpc_cpus, tpc_op, w0, w1, w0 & 0xFu, (w0 >> 8) & 0xFFu, (w0 >> 16) & 0x1FFFu, (w0 >> 29) & 0x7u,
+                       w1);
+                if (tpc_cpus > 1u) {
+                    // every descriptor (compact; tpc_cpus <= 24), same fields
+                    printf("[H1222] TPC static list descs:");
+                    for (uint32_t i = 0; i < tpc_cpus; i++) {
+                        uint32_t d0 = 0, d1 = 0;
+                        memcpy(&d0, tpc_img + TPC_STAT_OFF + 4 + 8 * i, 4);
+                        memcpy(&d1, tpc_img + TPC_STAT_OFF + 8 + 8 * i, 4);
+                        printf(" [%u]cmd=%u,cpu=%u,size=%u,idx=%u,off=0x%x", i, d0 & 0xFu, (d0 >> 8) & 0xFFu,
+                               (d0 >> 16) & 0x1FFFu, (d0 >> 29) & 0x7u, d1);
+                    }
+                    printf("\n");
                 }
-                printf("\n");
+            }
+            if (multidesc != 0u) {
+                printf("[H1222] multidesc: %u descriptors cpu=0 (engine 0), so=dcore0 idx=0x%x | each keeps "
+                       "its own CB and its own destination slice\n",
+                       tpc_cpus, tpc_so_index);
             }
         }
         if (h706_820) {
@@ -28170,7 +28326,7 @@ int rung_h696_mixed() {
             0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
             0x007c0003, 0xe0000000, 0x00000003, 0x00000000,
         };
-        memcpy(image.data() + NOP_OFF, k_nop7, sizeof(k_nop7));
+        memcpy(cb_img + NOP_OFF, k_nop7, sizeof(k_nop7));
         printf("[H727] NOP kernel %zu B at recipe_base+0x%x (bases {0,1,2,7})\n", sizeof(k_nop7), NOP_OFF);
     }
 
@@ -28286,7 +28442,20 @@ int rung_h696_mixed() {
 
     bool pub_ok = true;
     // the whole image in one transfer (it carries the lists + CBs)
-    pub_ok = pub_ok && pdma_h2d(image.data(), reg_dev, region_bytes, "image");
+    // h1311 C1: with CBHOME the command buffers are staged to the SRAM window
+    // and the DRAM image (the TPC lists, and the MME's region when it is active)
+    // is staged as always. The per-chunk submit/wait lines that pdma_h2d prints
+    // are the staging's wait status.
+    if (cbhome != 0u) {
+        const bool sram_ok = pdma_h2d(sram_image.data(), sram_region_va, region_bytes, "tpc-sram");
+        pub_ok             = pub_ok && sram_ok;
+        pub_ok             = pub_ok && pdma_h2d(image.data(), reg_dev, region_bytes, "image");
+        printf("[H1222] cbhome stage: scal PDMA tpc-sram=%s %u B -> 0x%llx | image(dram)=sent (the TPC lists%s)\n",
+               sram_ok ? "OK" : "FAILED", region_bytes, (unsigned long long) sram_region_va,
+               do_mme ? " + the MME region" : "");
+    } else {
+        pub_ok = pub_ok && pdma_h2d(image.data(), reg_dev, region_bytes, "image");
+    }
     if (do_mme) {
         pub_ok = pub_ok && pdma_h2d((const uint8_t *) a16.data(), a_va, (uint32_t) a_bytes, "A") &&
                  pdma_h2d((const uint8_t *) b16.data(), b_va, (uint32_t) b_bytes, "B") &&
@@ -28342,6 +28511,10 @@ int rung_h696_mixed() {
 
     uint8_t prog[512];
     uint32_t np = 0;
+    // h1311 C1: the TPC engine group's recipe base (the SRAM window's recipe
+    // offset when CBHOME is set) and the descriptor index that names it.
+    const uint64_t tpc_recipe_va = cbhome != 0u ? (sram_region_va + RECIPE_OFF) : (reg_dev + RECIPE_OFF);
+    const uint32_t tpc_reg_idx   = (listform & 2u) != 0u ? 6u : (uint32_t) RECIPE_IDX_PATCHING;
     // UPDATE_RECIPE_BASE_V2: index 0 (the CB base) + index 2 (the WorkDist
     // dynamic's sched_dma); groups {MME} (E1/mme), {TPC} (tpc) or {MME,TPC} (mix)
     {
@@ -28354,9 +28527,10 @@ int rung_h696_mixed() {
         // :728 execution_blobs_buffer, :1368-1373 index 1). `tpc820n7` points
         // it at the recipe image; `tpc820n7k` at the TPC kernel .text VA
         // (k_va). [0]/[2]/[3] are unchanged from `tpc820n7`.
-        const uint64_t addrs4[4] = { reg_dev + RECIPE_OFF,
-                                     h727_kva ? k_va : reg_dev + RECIPE_OFF,
-                                     reg_dev + RECIPE_OFF, reg_dev + NOP_OFF };
+        const uint64_t addrs4[4] = { tpc_recipe_va,
+                                     h727_kva ? k_va : tpc_recipe_va,
+                                     tpc_recipe_va,
+                                     cbhome != 0u ? (sram_region_va + NOP_OFF) : (reg_dev + NOP_OFF) };
         const uint8_t  idx4[4]   = { (uint8_t) RECIPE_IDX_PATCHING, (uint8_t) RECIPE_IDX_EXECUTE,
                                      (uint8_t) RECIPE_IDX_DYNAMIC,  (uint8_t) RECIPE_IDX_NOP_KERNEL };
         const uint64_t addrs2[2] = { reg_dev + RECIPE_OFF, reg_dev + RECIPE_OFF };
@@ -28367,6 +28541,31 @@ int rung_h696_mixed() {
         grp[1] = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
         if (h727_nop7) {
             np += sched_write_update_recipe_base(prog + np, addrs4, idx4, 4, n_grp, grp);
+        } else if (cbhome != 0u) {
+            // h1311 C1: the two engine groups resolve their recipe bases in
+            // separate tables, so the MME gets the DRAM base at {PATCHING,
+            // DYNAMIC} and the TPC group the SRAM base at the descriptor
+            // index. One UPDATE_RECIPE packet per group.
+            if (emit_mme && emit_tpc) {
+                const uint64_t mme_base      = reg_dev + RECIPE_OFF;
+                const uint64_t mme_addrs[2]  = { mme_base, mme_base };
+                const uint8_t  mme_idx[2]    = { (uint8_t) RECIPE_IDX_PATCHING, (uint8_t) RECIPE_IDX_DYNAMIC };
+                const uint8_t  mme_grp[1]    = { (uint8_t) SCHED_GROUP_MME_COMPUTE };
+                np += sched_write_update_recipe_base(prog + np, mme_addrs, mme_idx, 2, 1, mme_grp);
+                const uint8_t  tpc_idx[1] = { (uint8_t) tpc_reg_idx };
+                const uint8_t  tpc_grp[1] = { (uint8_t) SCHED_GROUP_TPC_COMPUTE };
+                np += sched_write_update_recipe_base(prog + np, &tpc_recipe_va, tpc_idx, 1, 1, tpc_grp);
+                printf("[H1222] cbhome recipe: mme base=0x%llx idx={%u,%u} group=%u | tpc base=0x%llx "
+                       "idx=%u group=%u\n",
+                       (unsigned long long) mme_base, (uint32_t) RECIPE_IDX_PATCHING,
+                       (uint32_t) RECIPE_IDX_DYNAMIC, (uint32_t) SCHED_GROUP_MME_COMPUTE,
+                       (unsigned long long) tpc_recipe_va, tpc_reg_idx, (uint32_t) SCHED_GROUP_TPC_COMPUTE);
+            } else {
+                const uint8_t tpc_idx[1] = { (uint8_t) tpc_reg_idx };
+                np += sched_write_update_recipe_base(prog + np, &tpc_recipe_va, tpc_idx, 1, 1, grp);
+                printf("[H1222] cbhome recipe: tpc base=0x%llx idx=%u group=%u (one base is enough)\n",
+                       (unsigned long long) tpc_recipe_va, tpc_reg_idx, (uint32_t) SCHED_GROUP_TPC_COMPUTE);
+            }
         } else if ((listform & 2u) != 0u) {
             // h1222 ladder11 bit 1: ONE base at index 6, the same recipe base the
             // two-address form registers at PATCHING, as GaudiInfer does.
@@ -28425,14 +28624,33 @@ int rung_h696_mixed() {
         // MME: the E1 encoding — ssc=1, static_offset=0x100, eng_offset=1 chunk
         put_dispatch(SCHED_GROUP_MME_COMPUTE, STAT_OFF - DYN_OFF, 256u, reg_core + DYN_OFF, /*gc_nop*/ false);
     }
+    // h1311 C1: the TPC lists stay in the scal DRAM region under CBHOME too, so
+    // the dispatch's 32-bit core address is the proven one in every arm; only
+    // the engine's command-buffer fetch (the recipe base) moves to SRAM.
+    const uint32_t tpc_core = reg_core;
     if (emit_tpc) {
-        // h706: eng_offset=256 (one 256-B chunk) on the tpc820e arm, else 0 (h696).
-        // tpc820n sets gc_nop=1 — the ONE bit production's captured TPC dispatch
-        // carries (mme-code-research-archive.md:3250, program §a18: grp 1 TPC,
-        // singleS/D=1, static_off 1, eng_off 0, gc_nop 1) and our word omits.
-        put_dispatch(SCHED_GROUP_TPC_COMPUTE, TPC_STAT_OFF - TPC_DYN_OFF,
-                     cell == "tpc820e" ? 256u : 0u, reg_core + TPC_DYN_OFF,
-                     /*gc_nop*/ cell == "tpc820n" || cell == "tpc820n7" || cell == "tpc820n7k" || h748_3d);
+        if (pereng != 0u) {
+            // one DISPATCH_COMPUTE_ECB_LIST_V3 per engine, each naming its own
+            // (dynamic, static) pair at +0x100 within the pair.
+            for (uint32_t i = 0; i < tpc_cpus; i++) {
+                put_dispatch(SCHED_GROUP_TPC_COMPUTE, 0x100u, 0u,
+                             tpc_core + TPC_PERENG_OFF + i * TPC_PERENG_STRIDE,
+                             /*gc_nop*/ cell == "tpc820n" || cell == "tpc820n7" || cell == "tpc820n7k" || h748_3d);
+            }
+        } else {
+            // h706: eng_offset=256 (one 256-B chunk) on the tpc820e arm, else 0 (h696).
+            // tpc820n sets gc_nop=1 — the ONE bit production's captured TPC dispatch
+            // carries (mme-code-research-archive.md:3250, program §a18: grp 1 TPC,
+            // singleS/D=1, static_off 1, eng_off 0, gc_nop 1) and our word omits.
+            put_dispatch(SCHED_GROUP_TPC_COMPUTE, TPC_STAT_OFF - TPC_DYN_OFF,
+                         cell == "tpc820e" ? 256u : 0u, tpc_core + TPC_DYN_OFF,
+                         /*gc_nop*/ cell == "tpc820n" || cell == "tpc820n7" || cell == "tpc820n7k" || h748_3d);
+        }
+        if (cbhome != 0u) {
+            printf("[H1222] cbhome dispatch: tpc dyn_core=0x%x static_off=0x%x eng_off=0%s\n",
+                   tpc_core + TPC_DYN_OFF, TPC_STAT_OFF - TPC_DYN_OFF,
+                   pereng != 0u ? " (pereng overrides)" : "");
+        }
     }
     // DISPATCH_BARRIER + FENCE_INC: omitted by GAUDI_H696_BARRIERS=1 (the
     // barrier-less Direct form), keeping only the dispatches above.
@@ -28503,17 +28721,32 @@ int rung_h696_mixed() {
         printf(" %02x", prog[i]);
     }
     printf(" ...\n");
-    if (listform != 0u) {
+    if (pereng != 0u) {
+        // h1311 C1: the program size and every list pair's core address.
+        printf("[H1222] pereng: %u list pairs at +0x%x stride 0x%x | program %u B spans %u scheduler chunks "
+               "of %u B |",
+               tpc_cpus, TPC_PERENG_OFF, TPC_PERENG_STRIDE, np, (np + align - 1u) / align, align);
+        for (uint32_t i = 0; i < tpc_cpus; i++) {
+            printf(" [%u]dyn_core=0x%x", i, tpc_core + TPC_PERENG_OFF + i * TPC_PERENG_STRIDE);
+        }
+        printf("\n");
+    }
+    if (listform != 0u && pereng == 0u) {
         // h1222 ladder11: the bytes the knob produced, before the first submit.
         uint32_t sn = 0, dn = 0, d0 = 0, d1 = 0;
-        memcpy(&sn, image.data() + TPC_STAT_OFF + 4 + 8 * tpc_cpus, 4);
-        memcpy(&dn, image.data() + TPC_DYN_OFF + 4, 4);
-        memcpy(&d0, image.data() + TPC_STAT_OFF + 4, 4);
-        memcpy(&d1, image.data() + TPC_STAT_OFF + 8, 4);
+        memcpy(&sn, tpc_img + TPC_STAT_OFF + 4 + 8 * tpc_cpus, 4);
+        memcpy(&dn, tpc_img + TPC_DYN_OFF + 4, 4);
+        memcpy(&d0, tpc_img + TPC_STAT_OFF + 4, 4);
+        memcpy(&d1, tpc_img + TPC_STAT_OFF + 8, 4);
         printf("[H1222] listform=%u: static end nop=%08x dyn nop=%08x desc0 w0=%08x w1=%08x "
                "upd=%02x %02x %02x %02x %02x %02x %02x %02x\n",
                listform, sn, dn, d0, d1, prog[0], prog[1], prog[2], prog[3], prog[4], prog[5], prog[6],
                prog[7]);
+    } else if (listform != 0u) {
+        uint32_t sn = 0, dn = 0;
+        memcpy(&sn, tpc_img + TPC_PERENG_OFF + 0x100 + 4, 4);
+        memcpy(&dn, tpc_img + TPC_PERENG_OFF + 4, 4);
+        printf("[H1222] listform=%u (pereng pair 0): static end nop=%08x dyn nop=%08x\n", listform, sn, dn);
     }
     // h1222 phase 4a: engine 0's sync-object witness (dcore 0). Both knobs must
     // be present for WAIT=0; WAIT=1 always reads it (it is the wait's baseline).
@@ -28537,7 +28770,7 @@ int rung_h696_mixed() {
     // object instead of the completion group. The baseline is the value read at
     // launch entry, so rep k must show k * per_rep_delta; each successful wait
     // advances the baseline so the next rep must advance it again.
-    const uint32_t per_rep_delta = std::min(tpc_cpus, 6u);
+    const uint32_t per_rep_delta = multidesc != 0u ? tpc_cpus : std::min(tpc_cpus, 6u);
     uint32_t       sob_base      = sob_before;
     auto sob_wait = [&](uint32_t expected_delta) -> int {
         const auto start = std::chrono::steady_clock::now();
@@ -28570,10 +28803,18 @@ int rung_h696_mixed() {
     const unsigned expect_credits =
         (barriers != 0 || wait != 0) ? 0u : (1u + (do_pdma_sig ? 1u : 0u));
     // a program larger than one scheduler chunk can never be placed without
-    // straddling it -- fail before any launch
-    if (np > align) {
+    // straddling it -- fail before any launch. h1311 C1: PERENG is exactly the
+    // question "can one dispatch program name N lists", and 24 x 12-byte
+    // DISPATCH packets exceed 256 B, so the knob lets the program span chunks
+    // (the placement below starts it at a chunk boundary); the card decides.
+    if (np > align && pereng == 0u) {
         printf("[H696 FAIL] program %u B exceeds cmd_align %u B\n", np, align);
         return finish(1);
+    }
+    if (np > align) {
+        printf("[H1222] pereng: program %u B exceeds one %u-B scheduler chunk — it spans %u chunks and "
+               "will be placed at a chunk boundary\n",
+               np, align, (np + align - 1u) / align);
     }
 
     // ---- 8. the readback helper (pdma_rx d2h) -------------------------------
