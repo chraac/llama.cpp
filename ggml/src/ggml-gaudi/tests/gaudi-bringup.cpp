@@ -27459,7 +27459,8 @@ int rung_h696_mixed() {
     const uint32_t unit_arm = env_u32("GAUDI_H1222_UNIT", 0u);
     const char *   unit_name = unit_arm == 1u ? "U0" : unit_arm == 2u ? "U1"
                              : unit_arm == 3u ? "U2" : unit_arm == 4u ? "U3"
-                             : unit_arm == 5u ? "U5" : unit_arm == 6u ? "U6" : "-";
+                             : unit_arm == 5u ? "U5" : unit_arm == 6u ? "U6"
+                             : unit_arm == 7u ? "U7" : "-";
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -27564,8 +27565,11 @@ int rung_h696_mixed() {
     // Arm U6 (knob 6): the clean copy arm — ONE scal_copy object for all four
     // calls and no setStreamBuffer rebind, so the FW's consumer index is never
     // invalidated (the U5 confound).
-    if (unit_arm > 6u) {
-        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..6 (U0..U3, U5, U6) — no submit made\n");
+    // Arm U7 (knob 7): the proven U0 pass through the unit's OWN submit route
+    // (register_ring + submit_packet + the ACP PI doorbell), not the rung's
+    // compute0 submit — the last structural difference from production.
+    if (unit_arm > 7u) {
+        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..7 (U0..U3, U5, U6, U7) — no submit made\n");
         return 2;
     }
     if (unit_arm != 0u) {
@@ -27670,6 +27674,12 @@ int rung_h696_mixed() {
         return 1;
     }
     void * sh = nullptr;
+    // h1317 Item 3 (U7): the BORROWED operand shim the unit's own submit route
+    // needs (adopt; never scal_init/scal_destroy) and the chunk array handed to
+    // it. Function scope so finish() can destroy the session (and its scal
+    // stream) while scal is alive, then drop the shim, then scal_destroy.
+    std::unique_ptr<scal_operands> unit_ops;
+    std::vector<scal_pass_chunk>   u7_chunks;
     struct scal_buffer_info {
         void *   pool;
         uint32_t core_address;
@@ -27678,6 +27688,15 @@ int rung_h696_mixed() {
     };
     auto finish = [&](int rc) {
         if (sh != nullptr) {
+            // h1317 Item 3 (U7): the unit's own submit route created the
+            // session's scal_stream (raw ring + ECB maps) and bound the borrowed
+            // shim. Destroy the session while scal is alive (the device-dtor
+            // ordering), then drop the borrow, THEN scal_destroy — a stream
+            // teardown after scal_destroy would be UB.
+            if (unit_arm == 7u) {
+                gaudi_session_release(fd);
+                unit_ops.reset();
+            }
             const uint32_t settle_ms = env_u32("GAUDI_MCARR_SETTLE_MS", 0);
             if (settle_ms != 0) {
                 usleep((useconds_t) settle_ms * 1000u);
@@ -28643,29 +28662,45 @@ int rung_h696_mixed() {
                 for (uint32_t i = 0; i < tpc_cpus; i++) {
                     uck.push_back({ cub_va[i], (uint32_t) uc[i].size(), gaudi2_tpc_qid(i, 0u) });
                 }
-                scal_pass_opts uopts{};
-                uopts.recipe_base_va = unit_base;
-                uopts.sob_addr       = 0;  // the builder never reads it; the rung waits
-                uopts.expected_delta = 0;
-                uopts.timeout_us     = 0;
-                scal_tpc_pass_plan uplan;
-                std::string        uerr;
-                unit_prog.assign(SCAL_PASS_PROGRAM_LIMIT, 0);
-                if (!scal_tpc_pass_build(uck.data(), uck.size(), uopts, unit_list, unit_list_bytes,
-                                         unit_list_core, unit_prog.data(), (uint32_t) unit_prog.size(), &uplan,
-                                         &uerr)) {
-                    printf("[H696 FAIL] unit %s: scal_tpc_pass_build refused: %s — no submit made\n", unit_name,
-                           uerr.c_str());
-                    return finish(1);
+                if (unit_arm == 7u) {
+                    // U7: the unit's own submit route builds and dispatches. Hand
+                    // it the same chunk array U0 uses and bind the borrowed shim
+                    // the route needs (adopt never scal_inits/destroys `sh`).
+                    u7_chunks = uck;
+                    unit_ops  = scal_operands::adopt(fd, sh);
+                    if (unit_ops == nullptr) {
+                        printf("[H696 FAIL] unit U7: scal_operands::adopt failed — no submit made\n");
+                        return finish(1);
+                    }
+                    gaudi_session_for_fd(fd).set_scal_operands(unit_ops.get());
+                    printf("[H1222] unit U7: adopted scal handle %p into session fd=%d (global_hbm + "
+                           "hbm_shared bound); %zu chunks handed to scal_tpc_pass_submit\n",
+                           sh, fd, u7_chunks.size());
+                } else {
+                    scal_pass_opts uopts{};
+                    uopts.recipe_base_va = unit_base;
+                    uopts.sob_addr       = 0;  // the builder never reads it; the rung waits
+                    uopts.expected_delta = 0;
+                    uopts.timeout_us     = 0;
+                    scal_tpc_pass_plan uplan;
+                    std::string        uerr;
+                    unit_prog.assign(SCAL_PASS_PROGRAM_LIMIT, 0);
+                    if (!scal_tpc_pass_build(uck.data(), uck.size(), uopts, unit_list, unit_list_bytes,
+                                             unit_list_core, unit_prog.data(), (uint32_t) unit_prog.size(),
+                                             &uplan, &uerr)) {
+                        printf("[H696 FAIL] unit %s: scal_tpc_pass_build refused: %s — no submit made\n",
+                               unit_name, uerr.c_str());
+                        return finish(1);
+                    }
+                    unit_prog.resize(uplan.program_bytes);
+                    printf("[H1222] unit %s plan: chunks=%zu lists=%u descriptors=%u | program=%u B area=%u B | "
+                           "recipe base=0x%llx | list home=%s core=0x%x size=0x%x | CB home=%s | dispatch "
+                           "delta=%u | the unit's own submit wrapper is NOT used\n",
+                           unit_name, uck.size(), uplan.n_lists, uplan.n_descriptors, uplan.program_bytes,
+                           uplan.area_bytes, (unsigned long long) unit_base,
+                           unit_lists_ecb ? "scal ECB area" : "scal DRAM image (proven)", unit_list_core,
+                           unit_list_bytes, unit_cb_home, 2u * std::min(tpc_cpus, 6u));
                 }
-                unit_prog.resize(uplan.program_bytes);
-                printf("[H1222] unit %s plan: chunks=%zu lists=%u descriptors=%u | program=%u B area=%u B | "
-                       "recipe base=0x%llx | list home=%s core=0x%x size=0x%x | CB home=%s | dispatch "
-                       "delta=%u | the unit's own submit wrapper is NOT used\n",
-                       unit_name, uck.size(), uplan.n_lists, uplan.n_descriptors, uplan.program_bytes,
-                       uplan.area_bytes, (unsigned long long) unit_base,
-                       unit_lists_ecb ? "scal ECB area" : "scal DRAM image (proven)", unit_list_core,
-                       unit_list_bytes, unit_cb_home, 2u * std::min(tpc_cpus, 6u));
             }
         }
         if (h706_820) {
@@ -28894,18 +28929,22 @@ int rung_h696_mixed() {
     // builder's one-base recipe update + sched NOP + dispatch tail), not the
     // rung's emitter assembly below.
     if (unit_arm != 0u) {
-        if (unit_prog.empty() || unit_prog.size() > sizeof(prog)) {
-            printf("[H696 FAIL] unit %s: program is %zu B (capacity %zu) — no submit made\n", unit_name,
-                   unit_prog.size(), sizeof(prog));
-            return finish(1);
+        // U7 builds its program inside scal_tpc_pass_submit, not here; the
+        // emitter assembly below stays bypassed for every unit arm.
+        if (unit_arm != 7u) {
+            if (unit_prog.empty() || unit_prog.size() > sizeof(prog)) {
+                printf("[H696 FAIL] unit %s: program is %zu B (capacity %zu) — no submit made\n", unit_name,
+                       unit_prog.size(), sizeof(prog));
+                return finish(1);
+            }
+            memcpy(prog, unit_prog.data(), unit_prog.size());
+            np = (uint32_t) unit_prog.size();
+            printf("[H1222] unit %s program: %u B:", unit_name, np);
+            for (uint32_t i = 0; i < np && i < 64u; i++) {
+                printf(" %02x", prog[i]);
+            }
+            printf(" ... (the unit's own bytes; no barrier, no fence)\n");
         }
-        memcpy(prog, unit_prog.data(), unit_prog.size());
-        np = (uint32_t) unit_prog.size();
-        printf("[H1222] unit %s program: %u B:", unit_name, np);
-        for (uint32_t i = 0; i < np && i < 64u; i++) {
-            printf(" %02x", prog[i]);
-        }
-        printf(" ... (the unit's own bytes; no barrier, no fence)\n");
     } else {
     // h1311 C1: the TPC engine group's recipe base (the SRAM window's recipe
     // offset when CBHOME is set) and the descriptor index that names it.
@@ -29140,7 +29179,7 @@ int rung_h696_mixed() {
     printf(" ...\n");
     }  // end the unit-arm bypass of the emitter assembly
 
-    if (unit_arm != 0u) {
+    if (unit_arm != 0u && unit_arm != 7u) {
         // h1317 Item 1: the unit's program is the one-chunk contract's shape
         // too (a program spanning two 256-B chunks faults the card, §11.205).
         if (np > 256u) {
@@ -29599,46 +29638,86 @@ int rung_h696_mixed() {
                 memcpy(S, pdma_src.data(), 4096);
             }
         }
-        // h1222 ladder7: GAUDI_H696_REP_ALIGN=1 starts every rep's program at a
-        // fresh scheduler chunk (ladder-6's rep-2 program landed at +0x5c, i.e.
-        // inside rep 1's 256-B chunk). Harmless at off == 0 / reps == 1.
-        if (rep_align != 0 && (off % align) != 0) {
-            const unsigned rem = align - (off % align);
-            if (off + rem > CCB_BYTES) {
-                printf("[H696 FAIL] program %u B at +0x%x + align pad %u exceeds cmd ring %u B\n", np, off,
-                       rem, CCB_BYTES);
+        if (unit_arm != 7u) {
+            // h1222 ladder7: GAUDI_H696_REP_ALIGN=1 starts every rep's program at a
+            // fresh scheduler chunk (ladder-6's rep-2 program landed at +0x5c, i.e.
+            // inside rep 1's 256-B chunk). Harmless at off == 0 / reps == 1.
+            if (rep_align != 0 && (off % align) != 0) {
+                const unsigned rem = align - (off % align);
+                if (off + rem > CCB_BYTES) {
+                    printf("[H696 FAIL] program %u B at +0x%x + align pad %u exceeds cmd ring %u B\n", np,
+                           off, rem, CCB_BYTES);
+                    return finish(1);
+                }
+                memset(P + off, 0, rem);
+                if (rem >= 4) {
+                    const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                    memcpy(P + off, &nop, 4);
+                }
+                off += rem;
+            }
+            // h1222 phase 5: a program that would straddle a scheduler chunk gets a
+            // NOP pad first (the same pattern pdma_h2d's place() uses)
+            if ((off % align) + np > align) {
+                const unsigned rem = align - (off % align);
+                memset(P + off, 0, rem);
+                if (rem >= 4) {
+                    const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                    memcpy(P + off, &nop, 4);
+                }
+                off += rem;
+            }
+            if (off + np > CCB_BYTES) {
+                printf("[H696 FAIL] program %u B at +0x%x exceeds cmd ring %u B\n", np, off, CCB_BYTES);
                 return finish(1);
             }
-            memset(P + off, 0, rem);
-            if (rem >= 4) {
-                const uint32_t nop = sched_nop_word((rem - 4) / 4);
-                memcpy(P + off, &nop, 4);
+            memcpy(P + off, prog, np);
+            const uint32_t pi = off + np;
+            const int lrc = stream_submit(st, pi, sub_a);
+            printf("[H696] launch submit rc=%d pi=%u (%u B program at +0x%x)\n", lrc, pi, np, off);
+            off += np;
+            if (lrc != 0) {
+                printf("[H696 FAIL] launch submit rejected — no dispatch made\n");
+                return finish(1);
             }
-            off += rem;
-        }
-        // h1222 phase 5: a program that would straddle a scheduler chunk gets a
-        // NOP pad first (the same pattern pdma_h2d's place() uses)
-        if ((off % align) + np > align) {
-            const unsigned rem = align - (off % align);
-            memset(P + off, 0, rem);
-            if (rem >= 4) {
-                const uint32_t nop = sched_nop_word((rem - 4) / 4);
-                memcpy(P + off, &nop, 4);
+        } else {
+            // U7: the unit's OWN submit route. The rung's emitter and
+            // stream_submit are bypassed; the unit builds the program, stages its
+            // lists through the session's cached copy transport, registers its raw
+            // ring at plan.stream_id and rings the ACP PI doorbell.
+            scal_pass_opts u7opts{};
+            u7opts.recipe_base_va = reg_dev + RECIPE_OFF;
+            u7opts.sob_addr       = 0;  // the unit does not wait; the rung does
+            u7opts.expected_delta = 0;
+            u7opts.timeout_us     = 0;
+            scal_tpc_pass_plan u7plan{};
+            std::string        u7err;
+            const bool ok = scal_tpc_pass_submit(fd, u7_chunks.data(), u7_chunks.size(), u7opts, &u7err,
+                                                 &u7plan);
+            printf("[H1222] unit U7 submit=%d plan: n_lists=%u n_descriptors=%u program=%uB area=%uB "
+                   "list_home=%s stream=%u%s%s\n", ok ? 1 : 0, u7plan.n_lists,
+                   u7plan.n_descriptors, u7plan.program_bytes, u7plan.area_bytes,
+                   scal_pass_list_home_name(u7plan.list_home), u7plan.stream_id,
+                   ok ? "" : " err=", ok ? "" : u7err.c_str());
+            if (!ok) {
+                printf("[H696 FAIL] unit U7: scal_tpc_pass_submit refused — no dispatch made\n");
+                return finish(1);
             }
-            off += rem;
-        }
-        if (off + np > CCB_BYTES) {
-            printf("[H696 FAIL] program %u B at +0x%x exceeds cmd ring %u B\n", np, off, CCB_BYTES);
-            return finish(1);
-        }
-        memcpy(P + off, prog, np);
-        const uint32_t pi = off + np;
-        const int lrc = stream_submit(st, pi, sub_a);
-        printf("[H696] launch submit rc=%d pi=%u (%u B program at +0x%x)\n", lrc, pi, np, off);
-        off += np;
-        if (lrc != 0) {
-            printf("[H696 FAIL] launch submit rejected — no dispatch made\n");
-            return finish(1);
+            // The unit's transport open bound ITS CCBs to pdma_rx0 (the same scal
+            // stream the rung's st_rx names). Restore the rung's own rx CCB and
+            // re-seed its completion target ONCE, so the U0-comparable readback
+            // below submits the right buffer. The unit is done with the transport;
+            // this is not the U5 pre/post-pair experiment.
+            if (stream_setbuf(st_rx, ccb_rx) == 0 && stream_info(st_rx, &si_rx) == 0 &&
+                cg_info(cg_rx, &cgi_rx) == 0) {
+                rx_target = cgi_rx.current_value;
+                printf("[H1222] unit U7: restored the rung's pdma_rx0 CCB for the readback; "
+                       "rx_target=%llu\n", (unsigned long long) rx_target);
+            } else {
+                printf("[H696 FAIL] unit U7: could not restore the rung's pdma_rx0 CCB — the readback "
+                       "would be wrong\n");
+                return finish(1);
+            }
         }
 
         if (rep + 1u < reps) {
