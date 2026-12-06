@@ -698,6 +698,39 @@ static void gaudi_h1222_pqcread_dump(int fd, const char * when,
     printf("%s\n", ok ? "" : " [read-fail]");
 }
 
+// h1222 sobdump: the 64 sync objects the driver reserves for its per-submission
+// completion. index = seq & 63 and SOB_OBJ_0 + 4*index sits at CFG_BASE
+// 0x1000007FF8000000 + mmDCORE0_SYNC_MNGR_OBJS_SOB_OBJ_0 0x4100000
+// (gaudi2.c:11935-11957; max_pending_cs = 64, gaudi2P.h:80), so the block
+// starts at 0x1000007FFC100000. Four [H1222] sobdump lines per moment, one per
+// sixteen objects; the pending moment's first line also carries the
+// submission's sequence and its index, after the moment name. READ-ONLY:
+// HL_DEBUG_OP_READBLOCK ioctls only, no submit and no wait, so it cannot change
+// what the caller has in flight. None of these addresses is the
+// 0x1000007FFCA01490 alias.
+static constexpr uint64_t SOBD_BASE = 0x1000007FFC100000ull;
+static void gaudi_h1222_sobdump(int fd, const char * when,
+                                bool have_sub, uint64_t seq) {
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        const uint32_t lo = g * 16u;
+        const uint32_t hi = lo + 15u;
+        printf("[H1222] sobdump %s", when);
+        if (have_sub && g == 0u) {
+            // the pending moment's first line names the submission and its index
+            printf(" seq=%llu index=%u", (unsigned long long) seq,
+                   (uint32_t) (seq & 63ull));
+        }
+        printf(" [%u..%u]:", lo, hi);
+        bool ok = true;
+        for (uint32_t i = lo; i <= hi; ++i) {
+            uint32_t v = 0;
+            ok = gaudi_cfg_read(fd, SOBD_BASE + (uint64_t) i * 4ull, &v) && ok;
+            printf(" 0x%08x", v);
+        }
+        printf("%s\n", ok ? "" : " [read-fail]");
+    }
+}
+
 // Enable the driver's debug mode. READBLOCK (and SCHED_SUBMIT_BUF) reject with
 // EPERM until this has run once on the fd; gaudi_cfg_read above re-enables it on
 // every call, so this exists only for callers that issue many block reads and
@@ -27262,6 +27295,22 @@ int rung_h696_mixed() {
     //                          The arm that sets it (t1_pend_pqc) is
     //                          reset-bearing: the fd close with the legacy TPC
     //                          submission still pending resets the device.
+    //   GAUDI_H1222_SOBDUMP     0 = off (default): no read, no extra line.
+    //                          1 = READBLOCK the driver's 64 reserved
+    //                          per-submission completion sync objects
+    //                          (SOB_OBJ_0 + 4*i, i = 0..63; CFG_BASE
+    //                          0x1000007FF8000000 + 0x4100000) once before
+    //                          scal_init, once right after it and once in
+    //                          section 9 while the legacy TPC CS is pending:
+    //                          four [H1222] sobdump lines of sixteen words per
+    //                          moment. The pending moment's first line also
+    //                          prints the submission's sequence and its index
+    //                          (seq & 63; max_pending_cs=64, gaudi2P.h:80).
+    //                          Independent of GAUDI_H1222_PQCREAD: it works
+    //                          with GAUDI_H1222_QMREAD_PENDING=1 alone. The
+    //                          arm that sets it (t1_pend_sob) is reset-bearing:
+    //                          the fd close with the legacy TPC submission
+    //                          still pending resets the device.
     //   GAUDI_H1222_FORCE_QMAN   0 = off (default): no submit, read or line.
     //                          Bit flags 1|2|4 (0..7): before the legacy TPC
     //                          CS above, submit ONE LEGACY hlthunk
@@ -27308,6 +27357,10 @@ int rung_h696_mixed() {
     // gaudi_h1222_pqcread_dump and section 9). It is independent of the qmread
     // knob, but its pending moment rides the same legacy TPC submission.
     const bool     pqcread = env_u32("GAUDI_H1222_PQCREAD", 0u) != 0u;
+    // h1222 ladder16: dump the driver's 64 reserved completion sync objects at
+    // the same three moments (default off; see gaudi_h1222_sobdump). Independent
+    // of pqcread: it works with GAUDI_H1222_QMREAD_PENDING=1 alone.
+    const bool     sobdump = env_u32("GAUDI_H1222_SOBDUMP", 0u) != 0u;
     // h1222 ladder13: force the QMAN handshake registers back to 0 (bit 0 =
     // cp_ext_switch, bit 1 = arc_cq_cfg0, bit 2 = cq_cfg0[4]) with a LEGACY
     // hlthunk register-write submission on qid 20, before the legacy TPC CS
@@ -27492,12 +27545,18 @@ int rung_h696_mixed() {
     if (pqcread) {
         gaudi_h1222_pqcread_dump(fd, "before", false, 0);
     }
+    if (sobdump) {
+        gaudi_h1222_sobdump(fd, "before", false, 0);
+    }
     const int init_rc = scal_init(fd, ":/default.json", &sh, nullptr);
     if (qmread != 0) {
         gaudi_h1222_qmread_dump(fd, "after");
     }
     if (pqcread) {
         gaudi_h1222_pqcread_dump(fd, "after", false, 0);
+    }
+    if (sobdump) {
+        gaudi_h1222_sobdump(fd, "after", false, 0);
     }
     printf("[H696] scal_init rc=%d\n", init_rc);
     if (init_rc != 0) {
@@ -28787,7 +28846,7 @@ int rung_h696_mixed() {
     // reads memory that exists after scal_init. The submission is expected to
     // stay pending; it is waited ONCE for at most 2 s and never retried, and
     // the fd close (the driver's reset on descriptor close) is the teardown.
-    if (qmread_pending || pqcread) {
+    if (qmread_pending || pqcread || sobdump) {
         if (!do_tpc) {
             printf("[H1222] legacy TPC CS: skipped — cell '%s' has no TPC program\n", cell.c_str());
         } else {
@@ -28915,6 +28974,9 @@ int rung_h696_mixed() {
                 gaudi_h1222_qmread_dump(fd, "pending");
                 if (pqcread) {
                     gaudi_h1222_pqcread_dump(fd, "pending", true, seq);
+                }
+                if (sobdump) {
+                    gaudi_h1222_sobdump(fd, "pending", true, seq);
                 }
                 // h1222 ladder13/14: the force verdict. Only printed when the
                 // knob is set, so the default path stays log-identical.
