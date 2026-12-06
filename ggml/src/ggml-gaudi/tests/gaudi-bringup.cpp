@@ -615,6 +615,89 @@ static void gaudi_h1222_qmread_dump(int fd, const char * when) {
            (ok_ext && ok_arc && ok_cq4 && ok_tpc) ? "" : " [read-fail]");
 }
 
+// h1222 pqcread: the TPC0 QMAN's own completion block (PQC) and the QMAN
+// global registers, read at one moment. READ-ONLY: HL_DEBUG_OP_READBLOCK
+// ioctls only, no submit. The driver programs the PQC block at init
+// (gaudi2.c:5769-5796): per-PQ HBW scratchpad base/size, LBW base = the DCORE0
+// sync-manager SOB-object base, WDATA = "increment by 1", then PQC_CFG.en.
+// qid 20 is GAUDI2_QUEUE_ID_DCORE0_TPC_0_0 (habanalabs_accel.h:336), PQ index 0
+// of the TPC0 QMAN (gaudi2.c:1473,6256-6275; NUM_OF_PQ_PER_QMAN 4,
+// gaudi2.h:86), so the per-queue registers are the _0 instances. Offsets are
+// from dcore0_tpc0_qm_regs.h, relative to the QMAN block
+// mmDCORE0_TPC0_QM_BASE 0x1000007FFC00A000. None is CQ_CFG1 +0x108,
+// ARB_MST_AVAIL_CRED +0x4C0 or ARC_CQ_SHADOW_CI +0x865C (GLBL_PROT is +0x04C),
+// and none is the 0x1000007FFCA01490 alias.
+static constexpr uint64_t PQCR_GLBL_CFG0 = 0x1000007FFC00A000ull + 0x000ull;
+static constexpr uint64_t PQCR_GLBL_STS0 = 0x1000007FFC00A000ull + 0x01Cull;
+static constexpr uint64_t PQCR_GLBL_PROT = 0x1000007FFC00A000ull + 0x04Cull;
+static constexpr uint64_t PQCR_PQC_HBW_LO = 0x1000007FFC00A000ull + 0x41Cull;
+static constexpr uint64_t PQCR_PQC_HBW_HI = 0x1000007FFC00A000ull + 0x42Cull;
+static constexpr uint64_t PQCR_PQC_SIZE   = 0x1000007FFC00A000ull + 0x43Cull;
+static constexpr uint64_t PQCR_PQC_PI     = 0x1000007FFC00A000ull + 0x44Cull;
+static constexpr uint64_t PQCR_PQC_LBW_WD = 0x1000007FFC00A000ull + 0x45Cull;
+static constexpr uint64_t PQCR_PQC_LBW_LO = 0x1000007FFC00A000ull + 0x46Cull;
+static constexpr uint64_t PQCR_PQC_LBW_HI = 0x1000007FFC00A000ull + 0x47Cull;
+static constexpr uint64_t PQCR_PQC_CFG    = 0x1000007FFC00A000ull + 0x48Cull;
+static constexpr uint64_t PQCR_PQC_STS0   = 0x1000007FFC00A000ull + 0x8D0ull;
+static constexpr uint64_t PQCR_PQC_STS1   = 0x1000007FFC00A000ull + 0x8E0ull;
+
+// The reserved completion pair, indexed by the submission's sequence:
+// index = seq & (max_pending_cs - 1), max_pending_cs = GAUDI2_MAX_PENDING_CS = 64
+// (gaudi2P.h:80), sob_id = mon_id = index (gaudi2.c:11935-11957). The SOB value
+// is at CFG_BASE 0x1000007FF8000000 (gaudi2.h:20) +
+// mmDCORE0_SYNC_MNGR_OBJS_SOB_OBJ_0 0x4100000 + 4*index; the monitor's payload
+// registers are MON_PAY_ADDRL_0 0x4108000, MON_PAY_DATA_0 0x410C000 and
+// MON_ARM_0 0x410E000 + 4*index (dcore0_sync_mngr_objs_regs.h).
+static constexpr uint64_t PQCR_SOB_BASE = 0x1000007FFC100000ull;
+static constexpr uint64_t PQCR_MON_ADDR = 0x1000007FFC108000ull;
+static constexpr uint64_t PQCR_MON_DATA = 0x1000007FFC10C000ull;
+static constexpr uint64_t PQCR_MON_ARM  = 0x1000007FFC10E000ull;
+
+// One [H1222] pqcread line for the moment named by `when`. `have_sub` (the
+// pending moment) also appends the submission's sequence, its index, the
+// reserved sync object's value and the monitor payload words. Read-only; it
+// cannot change what the caller has in flight.
+static void gaudi_h1222_pqcread_dump(int fd, const char * when,
+                                     bool have_sub, uint64_t seq) {
+    uint32_t glbl_cfg = 0, glbl_sts = 0, glbl_prot = 0, pqc_cfg = 0;
+    uint32_t hbw_lo = 0, hbw_hi = 0, pqc_size = 0, pqc_pi = 0;
+    uint32_t lbw_wd = 0, lbw_lo = 0, lbw_hi = 0, sts0 = 0, sts1 = 0;
+    bool ok = gaudi_cfg_read(fd, PQCR_GLBL_CFG0, &glbl_cfg);
+    ok = gaudi_cfg_read(fd, PQCR_GLBL_STS0, &glbl_sts) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_GLBL_PROT, &glbl_prot) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_PQC_CFG, &pqc_cfg) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_PQC_HBW_LO, &hbw_lo) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_PQC_HBW_HI, &hbw_hi) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_PQC_SIZE, &pqc_size) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_PQC_PI, &pqc_pi) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_PQC_LBW_WD, &lbw_wd) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_PQC_LBW_LO, &lbw_lo) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_PQC_LBW_HI, &lbw_hi) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_PQC_STS0, &sts0) && ok;
+    ok = gaudi_cfg_read(fd, PQCR_PQC_STS1, &sts1) && ok;
+    printf("[H1222] pqcread %s: glbl_cfg0=0x%08x glbl_sts0=0x%08x glbl_prot=0x%08x "
+           "pqc_cfg=0x%08x pqc_hbw_base_lo=0x%08x pqc_hbw_base_hi=0x%08x "
+           "pqc_size=0x%08x pqc_pi=0x%08x pqc_lbw_wdata=0x%08x "
+           "pqc_lbw_base_lo=0x%08x pqc_lbw_base_hi=0x%08x "
+           "pqc_sts_0_0=0x%08x pqc_sts_1_0=0x%08x",
+           when, glbl_cfg, glbl_sts, glbl_prot, pqc_cfg, hbw_lo, hbw_hi,
+           pqc_size, pqc_pi, lbw_wd, lbw_lo, lbw_hi, sts0, sts1);
+    if (have_sub) {
+        const uint32_t index = (uint32_t) (seq & 63ull);  // max_pending_cs = 64
+        const uint64_t off = (uint64_t) index * 4ull;
+        uint32_t sob = 0, pay_addr = 0, pay_data = 0, arm = 0;
+        bool sok = gaudi_cfg_read(fd, PQCR_SOB_BASE + off, &sob);
+        sok = gaudi_cfg_read(fd, PQCR_MON_ADDR + off, &pay_addr) && sok;
+        sok = gaudi_cfg_read(fd, PQCR_MON_DATA + off, &pay_data) && sok;
+        sok = gaudi_cfg_read(fd, PQCR_MON_ARM + off, &arm) && sok;
+        ok = ok && sok;
+        printf(" seq=%llu index=%u sob=0x%08x mon_pay_addr=0x%08x "
+               "mon_pay_data=0x%08x mon_arm=0x%08x",
+               (unsigned long long) seq, index, sob, pay_addr, pay_data, arm);
+    }
+    printf("%s\n", ok ? "" : " [read-fail]");
+}
+
 // Enable the driver's debug mode. READBLOCK (and SCHED_SUBMIT_BUF) reject with
 // EPERM until this has run once on the fd; gaudi_cfg_read above re-enables it on
 // every call, so this exists only for callers that issue many block reads and
@@ -27154,6 +27237,31 @@ int rung_h696_mixed() {
     //                          print the third [H1222] qmread moment, "pending".
     //                          Never retried; the fd close is the teardown.
     //                          Accepts 0|1.
+    //   GAUDI_H1222_PQCREAD     0 = off (default): no read, no extra line.
+    //                          1 = READBLOCK the TPC0 QMAN's completion block
+    //                          (PQC, gaudi2.c:5769-5796) once before scal_init,
+    //                          once right after it and once in section 9 while
+    //                          the legacy TPC CS is pending: PQC_CFG, and for
+    //                          the PQ that qid 20 uses -- index 0, the
+    //                          GAUDI2_QUEUE_ID_DCORE0_TPC_0_0 queue
+    //                          (gaudi2.c:1473,6256-6275; NUM_OF_PQ_PER_QMAN=4,
+    //                          gaudi2.h:86) -- PQC_HBW_BASE_LO/HI_n, PQC_SIZE_n,
+    //                          PQC_PI_n, PQC_LBW_WDATA_n, PQC_LBW_BASE_LO/HI_n,
+    //                          PQC_STS_0[n]/PQC_STS_1[n] (n = 0); plus GLBL_CFG0,
+    //                          GLBL_PROT and GLBL_STS0. All offsets from
+    //                          dcore0_tpc0_qm_regs.h, relative to the QMAN block
+    //                          mmDCORE0_TPC0_QM_BASE 0x1000007FFC00A000. The
+    //                          pending line also prints the submission's
+    //                          sequence, its index (seq & 63; max_pending_cs=64,
+    //                          gaudi2P.h:80), the reserved sync object
+    //                          SOB_OBJ_0 + 4*index and the monitor payload
+    //                          words MON_PAY_ADDRL/DATA_0 and MON_ARM_0 + 4*index
+    //                          (CFG_BASE 0x1000007FF8000000 + 0x4100000 /
+    //                          0x4108000 / 0x410C000 / 0x410E000). Prints one
+    //                          [H1222] pqcread line per moment. Accepts 0|1.
+    //                          The arm that sets it (t1_pend_pqc) is
+    //                          reset-bearing: the fd close with the legacy TPC
+    //                          submission still pending resets the device.
     //   GAUDI_H1222_FORCE_QMAN   0 = off (default): no submit, read or line.
     //                          Bit flags 1|2|4 (0..7): before the legacy TPC
     //                          CS above, submit ONE LEGACY hlthunk
@@ -27196,6 +27304,10 @@ int rung_h696_mixed() {
     // h1222: the third-moment probe -- a LEGACY hlthunk TPC submission made
     // after scal_init and left pending (default off; see section 9).
     const bool     qmread_pending = env_u32("GAUDI_H1222_QMREAD_PENDING", 0u) != 0u;
+    // h1222: the PQC-block read at the same three moments (default off; see
+    // gaudi_h1222_pqcread_dump and section 9). It is independent of the qmread
+    // knob, but its pending moment rides the same legacy TPC submission.
+    const bool     pqcread = env_u32("GAUDI_H1222_PQCREAD", 0u) != 0u;
     // h1222 ladder13: force the QMAN handshake registers back to 0 (bit 0 =
     // cp_ext_switch, bit 1 = arc_cq_cfg0, bit 2 = cq_cfg0[4]) with a LEGACY
     // hlthunk register-write submission on qid 20, before the legacy TPC CS
@@ -27377,9 +27489,15 @@ int rung_h696_mixed() {
     if (qmread != 0) {
         gaudi_h1222_qmread_dump(fd, "before");
     }
+    if (pqcread) {
+        gaudi_h1222_pqcread_dump(fd, "before", false, 0);
+    }
     const int init_rc = scal_init(fd, ":/default.json", &sh, nullptr);
     if (qmread != 0) {
         gaudi_h1222_qmread_dump(fd, "after");
+    }
+    if (pqcread) {
+        gaudi_h1222_pqcread_dump(fd, "after", false, 0);
     }
     printf("[H696] scal_init rc=%d\n", init_rc);
     if (init_rc != 0) {
@@ -28669,7 +28787,7 @@ int rung_h696_mixed() {
     // reads memory that exists after scal_init. The submission is expected to
     // stay pending; it is waited ONCE for at most 2 s and never retried, and
     // the fd close (the driver's reset on descriptor close) is the teardown.
-    if (qmread_pending) {
+    if (qmread_pending || pqcread) {
         if (!do_tpc) {
             printf("[H1222] legacy TPC CS: skipped — cell '%s' has no TPC program\n", cell.c_str());
         } else {
@@ -28795,6 +28913,9 @@ int rung_h696_mixed() {
                 // The third moment: the four TPC0 registers while this legacy
                 // submission is still pending after scal_init.
                 gaudi_h1222_qmread_dump(fd, "pending");
+                if (pqcread) {
+                    gaudi_h1222_pqcread_dump(fd, "pending", true, seq);
+                }
                 // h1222 ladder13/14: the force verdict. Only printed when the
                 // knob is set, so the default path stays log-identical.
                 // forced=1 means every register the flags selected reads its
