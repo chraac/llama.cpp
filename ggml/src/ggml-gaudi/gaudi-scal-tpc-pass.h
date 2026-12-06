@@ -1,0 +1,117 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-scal-tpc-pass.h — h1311 item A4: submit ONE pass's TPC command
+// buffers through scal's compute0 stream as a sequence of per-launch static
+// lists, dispatched in program order, and wait for their completion.
+//
+// Deliberately beside gaudi-scal-stream.cpp and NOT in the launcher: h1310
+// owns the launcher split, so this unit adds no hook there. There is no caller
+// yet; a later unit wires it under a default-off knob and C2 runs a real pass.
+//
+// The shape is the C1 round-2 result (mme-code-research.md §11.206), not a
+// design choice:
+//
+//   * a pass is a SEQUENCE of per-launch lists dispatched in program order,
+//     each list with at most ONE descriptor per engine (24 descriptors aimed
+//     at cpu 0 ran only the first). The chunks' array order is the legacy
+//     per-queue FIFO, so the grouping below reproduces it exactly.
+//   * `cpu_index` is GROUP-LOCAL: the linear TPC index 0..23, never the global
+//     ARC id gaudi2_queue_to_arc_cpu(qid) returns (6..29).
+//   * the lists live in the stream's ECB area (a scal host-mapped region with
+//     a 32-bit core address the scheduler reads); the command buffers stay in
+//     the launcher's hlthunk SRAM and `recipe_base_va` is the SRAM base their
+//     `cb_va` values are offsets from (§11.206 R3).
+//   * the scheduler program must fit ONE 256-byte chunk: a two-chunk program
+//     faulted the card in round 1. The proven barrier-less form is a recipe
+//     update + the 8-byte sched NOP + one 12-byte dispatch per list; with one
+//     registered base that allows at most 19 dispatches.
+//   * completion is the descriptor's sync object (a TPC-only launch takes no
+//     completion-group credit). The seed is read BEFORE the submit, exactly
+//     like scal_cg_seed_compute.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace ggml::gaudi {
+
+// One launcher chunk, the same triple submit_at_group takes: the command
+// buffer's device VA, its byte length, and the TPC launch queue it belongs to.
+struct scal_pass_chunk {
+    uint64_t cb_va;    // >= opts.recipe_base_va; the descriptor offset is cb_va - base
+    uint32_t cb_size;  // 1..0x1FFF (the STATIC_DESC_V2 13-bit size field)
+    uint32_t qid;      // a stream-0 TPC launch queue (gaudi2_tpc_qid(t, 0), t in 0..23)
+};
+
+struct scal_pass_opts {
+    uint64_t recipe_base_va;  // the SRAM arena base cb_va values are offsets from
+    uint32_t sob_addr;        // 32-bit sync-object address the completion poll reads
+    uint32_t expected_delta;  // how many increments that object must gain (0 = don't wait)
+    uint32_t timeout_us;      // the wait's bound, in scal's unit (microseconds)
+};
+
+// The one-chunk scheduler-program contract. 256 B is the firmware's window; a
+// program that spans two faults the card (record §11.205). The proven program
+// is UPDATE_RECIPE_BASE_V2 (one base, 16 B) + sched NOP (8 B) + 12 B/list.
+constexpr uint32_t SCAL_PASS_PROGRAM_LIMIT  = 256;
+constexpr uint32_t SCAL_PASS_UPDATE_BYTES   = 16;
+constexpr uint32_t SCAL_PASS_NOP_BYTES      = 8;
+constexpr uint32_t SCAL_PASS_DISPATCH_BYTES = 12;
+constexpr uint32_t SCAL_PASS_MAX_DISPATCHES =
+    (SCAL_PASS_PROGRAM_LIMIT - SCAL_PASS_UPDATE_BYTES - SCAL_PASS_NOP_BYTES) / SCAL_PASS_DISPATCH_BYTES;  // 19
+
+// One list pair = a 256-B dynamic shell + a 256-B static list, 0x100 apart.
+// The stream's ECB area is 64 KiB (CCB_MIN_SIZE), i.e. 128 pairs; a decode
+// pass is about 14, so the program ceiling binds long before the area does.
+constexpr uint32_t SCAL_PASS_LIST_PAIR_BYTES  = 512;
+constexpr uint32_t SCAL_PASS_DEFAULT_AREA     = 0x10000;  // 64 KiB -> 128 pairs
+
+struct scal_tpc_pass_plan {
+    uint32_t n_lists       = 0;  // per-launch lists == dispatches in the program
+    uint32_t n_descriptors = 0;  // total chunks carried (== n on success)
+    uint32_t program_bytes = 0;
+    uint32_t area_bytes    = 0;  // n_lists * SCAL_PASS_LIST_PAIR_BYTES
+};
+
+// Validate, group, build every list pair into `list_area` and the ONE scheduler
+// program into `program`. Pure: no device access, no submission — the host
+// test drives this directly. `list_area_core_addr` is the 32-bit core address
+// of list_area[0]. Returns false and a named reason (err) when anything is out
+// of contract; on false nothing is submitted and no list is written.
+bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
+                         uint8_t * list_area, uint32_t list_area_bytes, uint32_t list_area_core_addr,
+                         uint8_t * program, uint32_t program_capacity, scal_tpc_pass_plan * plan,
+                         std::string * err);
+
+// Submit one pass on scal's compute0 stream and wait for completion. Takes the
+// stream's ECB area and ring, builds through scal_tpc_pass_build, submits the
+// program with ONE submit_packet, then polls `sob_addr` until it has gained
+// `expected_delta` (or `timeout_us` elapses; `expected_delta == 0` submits and
+// returns without waiting). Returns false with a named reason on any refusal or
+// timeout. Needs scal_init to have run (the live scal handle is borrowed).
+bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
+                          std::string * err = nullptr);
+
+}  // namespace ggml::gaudi

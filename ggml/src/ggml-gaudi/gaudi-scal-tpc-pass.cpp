@@ -1,0 +1,313 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// gaudi-scal-tpc-pass.cpp — see gaudi-scal-tpc-pass.h.
+
+#include "gaudi-scal-tpc-pass.h"
+
+#include "gaudi-ecb-list.h"
+#include "gaudi-mme-desc.h"  // detail::mme_sob_read — the backend-linked SOB read
+#include "gaudi-qids.h"
+#include "gaudi-scal-stream.h"
+
+#include "vendor/scal/gaudi2_stream_pkts.h"
+
+#include "ggml-impl.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+namespace ggml::gaudi {
+
+namespace {
+
+bool refuse(std::string * err, const char * what) {
+    if (err != nullptr) {
+        *err = what;
+    }
+    GGML_LOG_ERROR("ggml-gaudi: scal-tpc-pass: %s\n", what);
+    return false;
+}
+
+// Format + refuse. Keeps every out-of-contract message named and distinct.
+template <typename... Args>
+bool refusef(std::string * err, const char * fmt, Args... args) {
+    char msg[320];
+    std::snprintf(msg, sizeof(msg), fmt, args...);
+    return refuse(err, msg);
+}
+
+constexpr uint32_t kRecipeIndex = RECIPE_IDX_PATCHING;  // 0; index 6 faults (§11.200)
+constexpr uint32_t kDescSizeMax = 0x1FFF;               // STATIC_DESC_V2's 13-bit field
+// One list never carries more descriptors than there are engines (a repeated
+// engine starts a new list), so the 256-B static list's 30-descriptor cap is
+// unreachable by construction. Keep a fixed stack array at the hard ceiling.
+constexpr uint32_t kMaxDescsPerList = 24;
+
+}  // namespace
+
+bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o, uint8_t * list_area,
+                         uint32_t list_area_bytes, uint32_t list_area_core_addr, uint8_t * program,
+                         uint32_t program_capacity, scal_tpc_pass_plan * plan, std::string * err) {
+    if (plan != nullptr) {
+        *plan = scal_tpc_pass_plan{};
+    }
+    if (n == 0 || chunks == nullptr) {
+        return refuse(err, "empty chunk array");
+    }
+    if (list_area == nullptr || program == nullptr) {
+        return refuse(err, "null list area or program buffer");
+    }
+    if ((list_area_core_addr & 0xFFu) != 0) {
+        return refusef(err, "list area core address 0x%x is not 256-byte aligned", list_area_core_addr);
+    }
+    if ((reinterpret_cast<uintptr_t>(program) & 3u) != 0) {
+        return refuse(err, "program buffer is not dword aligned");
+    }
+
+    // ---- 1. validate every chunk before anything is built or submitted -----
+    // The per-engine launch queue the descriptor targets is the linear TPC
+    // index (0..23) — the inverse of gaudi2_tpc_qid, and the GROUP-LOCAL
+    // cpu_index the card-proven bytes carry. NOT gaudi2_queue_to_arc_cpu(qid),
+    // which returns the global ARC id 6..29.
+    std::vector<uint32_t> tpc(n);
+    std::vector<uint32_t> off(n);
+    for (size_t i = 0; i < n; i++) {
+        const scal_pass_chunk & c = chunks[i];
+        const uint32_t t = gaudi2_tpc_index_for_qid(c.qid);
+        if (t == GAUDI2_TPC_INDEX_INVALID) {
+            return refusef(err,
+                           "chunk %zu: qid %u is not a stream-0 TPC launch queue (tpc index 0..23; the "
+                           "isolated 25th TPC qid 44 is not in the group-local range)",
+                           i, c.qid);
+        }
+        if (c.cb_size == 0) {
+            return refusef(err, "chunk %zu: zero-length command buffer", i);
+        }
+        if (c.cb_size > kDescSizeMax) {
+            return refusef(err, "chunk %zu: cb_size %u exceeds the 13-bit descriptor field (max %u)", i,
+                           c.cb_size, kDescSizeMax);
+        }
+        if (c.cb_va < o.recipe_base_va) {
+            return refusef(err,
+                           "chunk %zu: cb_va 0x%llx is below recipe_base_va 0x%llx (the descriptor offset "
+                           "would underflow)",
+                           i, (unsigned long long) c.cb_va, (unsigned long long) o.recipe_base_va);
+        }
+        const uint64_t delta = c.cb_va - o.recipe_base_va;
+        if (delta > 0xFFFFFFFFull || delta + c.cb_size > 0x100000000ull) {
+            return refusef(err, "chunk %zu: offset 0x%llx (+ %u B) does not fit the descriptor's 32-bit field", i,
+                           (unsigned long long) delta, c.cb_size);
+        }
+        tpc[i] = t;
+        off[i] = (uint32_t) delta;
+    }
+
+    // ---- 2. group the chunks into per-launch lists -------------------------
+    // LOAD-BEARING: the legacy chunk array is submitted in order and each
+    // queue's FIFO gives that engine its chunks in array order. A scal list
+    // carries at most one descriptor per engine, so a repeated engine starts
+    // the next list. That reproduces, across the program-ordered dispatches,
+    // exactly the per-engine order the array has today.
+    std::vector<uint32_t> list_of(n);
+    {
+        uint32_t mask = 0;  // engines already named in the list being built
+        uint32_t nl   = 0;
+        for (size_t i = 0; i < n; i++) {
+            const uint32_t bit = 1u << tpc[i];
+            if ((mask & bit) != 0) {
+                nl++;
+                mask = 0;
+            }
+            list_of[i] = nl;
+            mask |= bit;
+        }
+        const uint32_t n_lists = nl + 1;
+
+        const uint64_t prog_bytes = SCAL_PASS_UPDATE_BYTES + SCAL_PASS_NOP_BYTES +
+                                    (uint64_t) SCAL_PASS_DISPATCH_BYTES * n_lists;
+        // ---- 4 (checked before writing) the one-chunk program -------------
+        if (prog_bytes > SCAL_PASS_PROGRAM_LIMIT) {
+            return refusef(err,
+                           "pass needs %u launches -> scheduler program %llu B exceeds one %u-B chunk (at most "
+                           "%u dispatches; a multi-chunk program faults the card)",
+                           n_lists, (unsigned long long) prog_bytes, SCAL_PASS_PROGRAM_LIMIT,
+                           SCAL_PASS_MAX_DISPATCHES);
+        }
+        if (prog_bytes > program_capacity) {
+            return refusef(err, "scheduler program %llu B does not fit the caller's %u-B buffer",
+                           (unsigned long long) prog_bytes, program_capacity);
+        }
+        const uint64_t area_bytes = (uint64_t) n_lists * SCAL_PASS_LIST_PAIR_BYTES;
+        if (area_bytes > list_area_bytes) {
+            return refusef(err,
+                           "pass needs %u list pairs (%llu B) but the list area holds %u B (%u pairs) — no "
+                           "truncation",
+                           n_lists, (unsigned long long) area_bytes, list_area_bytes,
+                           list_area_bytes / SCAL_PASS_LIST_PAIR_BYTES);
+        }
+
+        // ---- 3. build every list pair (256-B dynamic + 256-B static) ------
+        uint32_t desc_total = 0;
+        for (uint32_t l = 0; l < n_lists; l++) {
+            uint8_t * dyn  = list_area + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES;
+            uint8_t * stat = dyn + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+            if (ecb::build_dynamic_ecb_list_2chunk(dyn, SCAL_PASS_LIST_PAIR_BYTES) == 0) {
+                return refusef(err, "list %u: dynamic list build failed", l);
+            }
+            ecb::static_desc descs[kMaxDescsPerList];
+            uint32_t         nd = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (list_of[i] != l) {
+                    continue;
+                }
+                if (nd == kMaxDescsPerList) {
+                    return refusef(err, "list %u: more than %u descriptors (internal grouping fault)", l,
+                                   kMaxDescsPerList);
+                }
+                descs[nd++] = ecb::static_desc{ chunks[i].cb_size, kRecipeIndex, off[i], tpc[i] };
+            }
+            // The padding-only end: the switch-CQ NOP at a static list's end
+            // stops a SECOND launch of it from executing (§11.200, §11.203).
+            if (ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd) == 0) {
+                return refusef(err, "list %u: static list build failed (%u descriptors)", l, nd);
+            }
+            desc_total += nd;
+        }
+
+        // ---- 4. emit ONE scheduler program ---------------------------------
+        const uint64_t base = o.recipe_base_va;
+        const uint8_t  idx[1] = { (uint8_t) kRecipeIndex };
+        const uint8_t  grp[1] = { (uint8_t) SCHED_GROUP_TPC_COMPUTE };
+        uint32_t       w = sched_write_update_recipe_base(program, &base, idx, 1, 1, grp);
+        if (w != SCAL_PASS_UPDATE_BYTES) {
+            return refuse(err, "recipe-base update build failed");
+        }
+        // The sched NOP scal carries after the recipe update (0x00000025).
+        const uint32_t nop = sched_nop_word(1);
+        std::memcpy(program + w, &nop, 4);
+        const uint32_t zero = 0;
+        std::memcpy(program + w + 4, &zero, 4);
+        w += SCAL_PASS_NOP_BYTES;
+        for (uint32_t l = 0; l < n_lists; l++) {
+            const uint32_t dyn_core = list_area_core_addr + l * SCAL_PASS_LIST_PAIR_BYTES;
+            uint32_t *     dw       = reinterpret_cast<uint32_t *>(program + w);
+            dw[0] = sched_dispatch_ecb_list_word0(SCHED_GROUP_TPC_COMPUTE, /*single_static_chunk=*/true,
+                                                  /*single_dynamic_chunk=*/true, /*cmpt_stream_index=*/0,
+                                                  /*use_gc_nop=*/false);
+            dw[1] = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, /*eng_offset=*/0);
+            // The E1/proven high-24 wire position of the 256-B dynamic address.
+            dw[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
+            w += SCAL_PASS_DISPATCH_BYTES;
+        }
+        if (w != prog_bytes) {
+            return refusef(err, "scheduler program size mismatch (%u built, %llu planned)", w,
+                           (unsigned long long) prog_bytes);
+        }
+
+        if (plan != nullptr) {
+            plan->n_lists       = n_lists;
+            plan->n_descriptors = desc_total;
+            plan->program_bytes = w;
+            plan->area_bytes    = (uint32_t) area_bytes;
+        }
+    }
+    return true;
+}
+
+bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
+                          std::string * err) {
+    std::string acquire_err;
+    scal_stream * ss = scal_stream::acquire(fd, &acquire_err);
+    if (ss == nullptr) {
+        return refusef(err, "scal stream acquire failed: %s",
+                       acquire_err.empty() ? "(no reason reported)" : acquire_err.c_str());
+    }
+
+    // Validate/build FIRST: a refused pass registers no ring, reads no sync
+    // object and submits nothing.
+    uint8_t                    program[SCAL_PASS_PROGRAM_LIMIT] = {};
+    scal_tpc_pass_plan         plan;
+    if (!scal_tpc_pass_build(chunks, n, o, ss->ecb_area(), ss->ecb_area_size(), ss->ecb_area_core_addr(),
+                             program, sizeof(program), &plan, err)) {
+        return false;
+    }
+
+    if (!ss->registered()) {
+        std::string reg_err;
+        if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &reg_err)) {
+            return refusef(err, "scal ring registration failed: %s",
+                           reg_err.empty() ? "(no reason reported)" : reg_err.c_str());
+        }
+    }
+
+    // The completion seed MUST be read before the submit: an increment that
+    // lands first is already counted by the seed, and seed + delta would then
+    // wait for an increment that can never arrive (the scal_cg_seed_compute
+    // rule). expected_delta == 0 means "submit, do not wait".
+    uint32_t seed = 0;
+    if (o.expected_delta != 0) {
+        if (!detail::mme_sob_read(fd, o.sob_addr, &seed)) {
+            return refusef(err, "cannot read sync object 0x%08x before the submit", o.sob_addr);
+        }
+    }
+
+    std::string submit_err;
+    if (!ss->submit_packet(program, plan.program_bytes, &submit_err)) {
+        return refusef(err, "scal submit failed: %s",
+                       submit_err.empty() ? "(no reason reported)" : submit_err.c_str());
+    }
+    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches, program %u B, lists %u B\n", plan.n_lists,
+                   plan.program_bytes, plan.area_bytes);
+
+    if (o.expected_delta == 0) {
+        return true;
+    }
+
+    const auto t0       = std::chrono::steady_clock::now();
+    const auto deadline = t0 + std::chrono::microseconds(o.timeout_us);
+    uint32_t   now      = seed;
+    while ((uint32_t) (now - seed) < o.expected_delta) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return refusef(err,
+                           "sync object 0x%08x gained +%u of the expected +%u within %u us — completion did "
+                           "not arrive",
+                           o.sob_addr, (uint32_t) (now - seed), o.expected_delta, o.timeout_us);
+        }
+        if (!detail::mme_sob_read(fd, o.sob_addr, &now)) {
+            return refusef(err, "cannot read sync object 0x%08x during the wait", o.sob_addr);
+        }
+        if ((uint32_t) (now - seed) < o.expected_delta) {
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: retired sob 0x%08x %u -> %u (+%u) in %lld us\n", o.sob_addr, seed,
+                   now, (uint32_t) (now - seed),
+                   (long long) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+    return true;
+}
+
+}  // namespace ggml::gaudi

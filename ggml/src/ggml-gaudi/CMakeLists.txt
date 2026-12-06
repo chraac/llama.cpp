@@ -7,7 +7,8 @@ set(TARGET_NAME ggml-gaudi)
 set(GAUDI_CB_SRC)
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     list(APPEND GAUDI_CB_SRC gaudi-cb.cpp gaudi-hlthunk-session.cpp gaudi-sched-arc.cpp gaudi-completion.cpp
-        gaudi-scal-stream.cpp gaudi-scal-init.cpp gaudi-scal-sync.cpp gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp)
+        gaudi-scal-stream.cpp gaudi-scal-init.cpp gaudi-scal-sync.cpp gaudi-kernel-loader.cpp gaudi-launch-hlthunk.cpp
+        gaudi-scal-tpc-pass.cpp)
 endif()
 
 ggml_add_backend_library(${TARGET_NAME}
@@ -37,6 +38,7 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-hlthunk-session.h
     gaudi-sched-arc.h
     gaudi-scal-stream.h
+    gaudi-scal-tpc-pass.h
     gaudi-scal-init.h
     gaudi-scal-sync.h
     gaudi-completion.h
@@ -353,8 +355,9 @@ if (GGML_GAUDI_TESTS)
         # scheduler emulator (ARC block maps, ccb registration, PI doorbell,
         # window padding, a full update_recipe_base + dispatch launch)
         add_executable(test-gaudi-scal-stream tests/test-gaudi-scal-stream.cpp
-            gaudi-scal-stream.cpp gaudi-sched-arc.cpp gaudi-hlthunk-session.cpp gaudi-completion.cpp
-            gaudi-scal-sync.cpp gaudi-scal-init.cpp gaudi-cb.cpp gaudi-ecb-list.cpp gaudi-hlthunk-shim.cpp)
+            gaudi-scal-stream.cpp gaudi-scal-tpc-pass.cpp gaudi-sched-arc.cpp gaudi-hlthunk-session.cpp
+            gaudi-completion.cpp gaudi-scal-sync.cpp gaudi-scal-init.cpp gaudi-cb.cpp gaudi-ecb-list.cpp
+            gaudi-hlthunk-shim.cpp)
         target_include_directories(test-gaudi-scal-stream PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/..)

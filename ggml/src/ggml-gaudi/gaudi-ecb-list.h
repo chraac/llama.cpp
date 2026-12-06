@@ -82,7 +82,10 @@ struct static_desc {
     uint32_t size_bytes;   // CB payload size; STATIC_DESC_V2 field is 13 bits
     uint32_t addr_index;   // recipe base register index (0..7)
     uint32_t addr_offset;  // byte offset from recipe_base[addr_index]
-    uint32_t cpu_index;    // engine ARC cpu id (CPU_ID_*); CPU_ID_ALL = broadcast
+    uint32_t cpu_index;    // GROUP-LOCAL engine index 0..N-1 (TPC: the linear
+                           // tpc index 0..23, record §11.206) — NOT the global
+                           // engine ARC cpu id (CPU_ID_*). 0xFE = CPU_INDEX_ALL
+                           // broadcast, 0xFF = ignored.
 };
 
 // A single 128-byte chunk holds LIST_SIZE(4) + descs(8 each) + trailing NOP(4):

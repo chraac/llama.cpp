@@ -30,11 +30,14 @@
 #include "../gaudi-ecb-list.h"
 #include "../gaudi-hlthunk-session.h"
 #include "../gaudi-hlthunk-shim.h"
+#include "../gaudi-qids.h"
 #include "../gaudi-scal-stream.h"
+#include "../gaudi-scal-tpc-pass.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -120,6 +123,45 @@ std::vector<uint8_t> sched_nop_packet(uint32_t pad_bytes) {
     memcpy(pkt.data(), &word, sizeof(word));
     return pkt;
 }
+
+// h1311 A4 — decode a 256-B static list into its descriptors.
+struct decoded_desc {
+    uint32_t cb_size;
+    uint32_t addr_index;
+    uint32_t addr_offset;
+    uint32_t cpu_index;
+};
+
+std::vector<decoded_desc> decode_static_list(const uint8_t * list) {
+    uint32_t list_size = 0;
+    memcpy(&list_size, list, sizeof(list_size));
+    list_size = (list_size >> 8) & 0xFFFFFF;
+    std::vector<decoded_desc> out;
+    uint32_t                  off = 4;
+    while (off + 4 <= list_size) {
+        uint32_t w0 = 0;
+        memcpy(&w0, list + off, sizeof(w0));
+        const uint32_t cmd = w0 & 0xF;
+        if (cmd == ECB_CMD_LIST_SIZE) {
+            off += 4;
+            continue;
+        }
+        if (cmd == ECB_CMD_STATIC_DESC_V2) {
+            uint32_t aoff = 0;
+            memcpy(&aoff, list + off + 4, sizeof(aoff));
+            out.push_back({ (w0 >> 16) & 0x1FFFu, (w0 >> 29) & 0x7u, aoff, (w0 >> 8) & 0xFFu });
+            off += 8;
+            continue;
+        }
+        if (cmd == ECB_CMD_NOP) {
+            off += 4 + 4 * ((w0 >> 9) & 0x7FFFFFu);
+            continue;
+        }
+        break;
+    }
+    return out;
+}
+
 
 // h1311: the scal-active predicate sees a real scal facility — the acquired
 // ccb ring — turn ON, and release turn it back OFF. SetUp releases any ring
@@ -300,6 +342,228 @@ TEST_F(ScalStreamTest, FullDispatchRunsTheCb) {
     EXPECT_EQ(e->cb_size, (uint32_t) b.bytes().size());
     EXPECT_EQ(memcmp(dst, src, sizeof(src)), 0);
 }
+
+// ---------------------------------------------------------------------------
+// h1311 A4 — one pass as a sequence of per-launch lists (gaudi-scal-tpc-pass)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// tpc index -> a stream-0 qid (the launcher's own mapping)
+uint32_t tpc_qid(uint32_t t) { return gaudi2_tpc_qid(t, 0); }
+
+}  // namespace
+
+// (a)-(d): the grouping rule and every descriptor field, from the built bytes.
+TEST_F(ScalStreamTest, ScalTpcPassGroupsByEngineKeepingArrayOrder) {
+    constexpr uint64_t base = 0x10000u;
+    // tpc indices 0,5,0,12,5,0,23 -> three lists:
+    //   L0 {0,5}   L1 {0,12,5}   L2 {0,23}
+    const uint32_t      tpc_in[7] = { 0, 5, 0, 12, 5, 0, 23 };
+    scal_pass_chunk     chunks[7];
+    for (uint32_t i = 0; i < 7; i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(tpc_in[i]) };
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;
+
+    std::vector<uint8_t>        area(16384, 0);
+    std::vector<uint8_t>        program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan          plan;
+    std::string                 err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 7, opts, area.data(), (uint32_t) area.size(), 0x90010000u,
+                                                 program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+    ASSERT_EQ(plan.n_lists, 3u);
+    ASSERT_EQ(plan.n_descriptors, 7u);
+    EXPECT_EQ(plan.area_bytes, 3u * SCAL_PASS_LIST_PAIR_BYTES);
+    EXPECT_EQ(plan.program_bytes, SCAL_PASS_UPDATE_BYTES + SCAL_PASS_NOP_BYTES + 3 * SCAL_PASS_DISPATCH_BYTES);
+    EXPECT_LE(plan.program_bytes, SCAL_PASS_PROGRAM_LIMIT);
+
+    // the recipe update registers one base at index 0 for the TPC group
+    uint32_t w0 = 0, w1 = 0, lo = 0, hi = 0;
+    memcpy(&w0, program.data(), 4);
+    memcpy(&w1, program.data() + 4, 4);
+    memcpy(&lo, program.data() + 8, 4);
+    memcpy(&hi, program.data() + 12, 4);
+    EXPECT_EQ(w0 & 0x1F, SCHED_CMD_UPDATE_RECIPE_BASE_V2);
+    EXPECT_EQ((w0 >> 5) & 0x7, 1u);              // one base
+    EXPECT_EQ((w0 >> 16) & 0xF, 0u);             // index = RECIPE_IDX_PATCHING
+    EXPECT_EQ(w1 & 0xFF, SCHED_GROUP_TPC_COMPUTE);
+    EXPECT_EQ(((uint64_t) lo | ((uint64_t) hi << 32)), base);
+
+    // per-engine, per-list bookkeeping; addresses encode chunk index
+    std::vector<int> last_chunk_for_tpc(24, -1);
+    uint32_t         seen = 0;
+    for (uint32_t l = 0; l < plan.n_lists; l++) {
+        const auto descs = decode_static_list(area.data() + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES +
+                                              STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+        // (a) one descriptor per engine at most
+        uint32_t mask = 0;
+        for (const decoded_desc & d : descs) {
+            ASSERT_LT(d.cpu_index, 24u);
+            const uint32_t bit = 1u << d.cpu_index;
+            EXPECT_EQ(mask & bit, 0u) << "list " << l << " repeats engine " << d.cpu_index;
+            mask |= bit;
+        }
+        for (const decoded_desc & d : descs) {
+            // the descriptor's offset identifies its chunk (0x40 apart)
+            ASSERT_EQ(d.addr_offset % 0x40u, 0u);
+            const uint32_t i = d.addr_offset / 0x40u;
+            ASSERT_LT(i, 7u);
+            // (b) every engine's chunks appear in array order across the lists
+            EXPECT_GT((int) i, last_chunk_for_tpc[d.cpu_index])
+                << "engine " << d.cpu_index << " chunk " << i << " after " << last_chunk_for_tpc[d.cpu_index];
+            last_chunk_for_tpc[d.cpu_index] = (int) i;
+            // (c) group-local tpc index, never the global ARC id
+            EXPECT_EQ(d.cpu_index, tpc_in[i]);
+            EXPECT_NE(d.cpu_index, gaudi2_queue_to_arc_cpu(chunks[i].qid));
+            // (d) offset = cb_va - recipe_base
+            EXPECT_EQ(d.addr_offset, chunks[i].cb_va - base);
+            EXPECT_EQ(d.cb_size, chunks[i].cb_size);
+            EXPECT_EQ(d.addr_index, RECIPE_IDX_PATCHING);
+            seen++;
+        }
+    }
+    EXPECT_EQ(seen, 7u);
+}
+
+// (e) the one-chunk program limit: 14 dispatches fit, 40 are refused by name
+// and the full submit path makes no submission for the refused pass.
+TEST_F(ScalStreamTest, ScalTpcPassProgramFitsOneChunkAndRefusesForty) {
+    constexpr uint64_t base = 0x10000u;
+    scal_pass_chunk    chunks[64];
+    for (uint32_t i = 0; i < 64; i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(0) };  // same engine -> one list per chunk
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;
+
+    std::vector<uint8_t> area(65536, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 14, opts, area.data(), (uint32_t) area.size(),
+                                                 0x90010000u, program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+    EXPECT_EQ(plan.n_lists, 14u);
+    EXPECT_EQ(plan.program_bytes, 24u + 12u * 14u);  // 192 B
+    EXPECT_LE(plan.program_bytes, SCAL_PASS_PROGRAM_LIMIT);
+    EXPECT_EQ(SCAL_PASS_MAX_DISPATCHES, 19u);
+
+    // 40 launches -> 504 B: the builder refuses by name and writes nothing
+    std::fill(area.begin(), area.end(), 0xA5);
+    std::fill(program.begin(), program.end(), 0xA5);
+    EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_build(chunks, 40, opts, area.data(), (uint32_t) area.size(),
+                                                  0x90010000u, program.data(), (uint32_t) program.size(), nullptr,
+                                                  &err));
+    EXPECT_NE(err.find("exceeds one"), std::string::npos) << err;
+    EXPECT_NE(err.find("256"), std::string::npos) << err;
+    EXPECT_EQ(area[0], 0xA5u);     // no list written
+    EXPECT_EQ(program[0], 0xA5u);  // no program written
+
+    // and through the real submit path: refused before any ring or submit
+    EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, chunks, 40, opts, &err));
+    EXPECT_NE(err.find("exceeds one"), std::string::npos) << err;
+    EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
+    EXPECT_EQ(api.count(), 0u);
+}
+
+// (f) every out-of-contract chunk is a named refusal, not a submit.
+TEST_F(ScalStreamTest, ScalTpcPassRefusesOutOfContractChunks) {
+    constexpr uint64_t base = 0x10800u;
+    std::vector<uint8_t> area(4096, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_pass_opts       opts{};
+    opts.recipe_base_va = base;
+    std::string err;
+
+    auto refused = [&](const scal_pass_chunk & c, const char * needle) {
+        err.clear();
+        EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_build(&c, 1, opts, area.data(), (uint32_t) area.size(), 0x90010000u,
+                                                      program.data(), (uint32_t) program.size(), nullptr, &err));
+        EXPECT_NE(err.find(needle), std::string::npos) << err;
+    };
+
+    // the isolated 25th TPC (qid 44 -> index 24) is outside the group-local range
+    refused({ base + 0x40, 24u, 44u }, "not a stream-0 TPC launch queue");
+    // an MME launch queue
+    refused({ base + 0x40, 24u, 16u }, "not a stream-0 TPC launch queue");
+    // a stream-1 TPC queue (qid 21), not the launcher's stream-0 launch queue
+    refused({ base + 0x40, 24u, 21u }, "not a stream-0 TPC launch queue");
+    // the 13-bit size field
+    refused({ base + 0x40, 0x2000u, tpc_qid(3) }, "13-bit descriptor field");
+    // zero size
+    refused({ base + 0x40, 0u, tpc_qid(3) }, "zero-length");
+    // below the recipe base (the offset would underflow)
+    refused({ base - 4u, 24u, tpc_qid(3) }, "below recipe_base_va");
+
+    EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
+    EXPECT_EQ(api.count(), 0u);
+}
+
+// The submit path end to end against the stub scheduler: one list, three
+// engines, group-local cpu_index, and each descriptor's CB actually runs.
+// The stub does not model the sync-object READBLOCK, so the wait is contracted
+// to expected_delta == 0; the submit itself is the real scal_stream packet.
+TEST_F(ScalStreamTest, ScalTpcPassSubmitRunsEveryDescriptor) {
+    constexpr uint32_t n = 3;
+    const uint32_t     tpc_in[n] = { 0, 7, 23 };
+
+    uint8_t src[n][16];
+    uint8_t dst[n][16] = {};
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t j = 0; j < 16; j++) {
+            src[i][j] = (uint8_t) (0x10 * (i + 1) + j);
+        }
+    }
+
+    // three CBs in one allocation, 64 B apart: recipe_base = its base VA
+    constexpr uint32_t stride = 64;
+    uint64_t           cb_handle = 0;
+    ASSERT_EQ(hlthunk_request_command_buffer(fd, stride * n, &cb_handle), 0);
+    uint64_t cb_va = 0;
+    ASSERT_EQ(hlthunk_get_mapped_cb_device_va_by_handle(fd, cb_handle, &cb_va), 0);
+    uint32_t cb_bytes = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        cb::builder b;
+        b.lin_dma((uint64_t) (uintptr_t) src[i], (uint64_t) (uintptr_t) dst[i], sizeof(src[i]));
+        ASSERT_LE(b.bytes().size(), stride);
+        memcpy((void *) (uintptr_t) (cb_handle + i * stride), b.bytes().data(), b.bytes().size());
+        cb_bytes = (uint32_t) b.bytes().size();
+    }
+
+    scal_pass_chunk chunks[n];
+    for (uint32_t i = 0; i < n; i++) {
+        chunks[i] = { cb_va + i * stride, cb_bytes, tpc_qid(tpc_in[i]) };
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va = cb_va;
+    opts.sob_addr       = 0x400;
+    opts.expected_delta = 0;  // the stub cannot model the SOB read (READBLOCK)
+    opts.timeout_us     = 1000;
+
+    std::string err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, chunks, n, opts, &err)) << err;
+
+    // the emulated FW runs the one dispatched list: recipe update + NOP + dispatch
+    EXPECT_EQ(api.scal_step(fd), 3u);
+    ASSERT_EQ(api.count(), (uint32_t) n);
+    for (uint32_t i = 0; i < n; i++) {
+        const ggml_gaudi_stub_journal_entry * e = api.get(i);
+        ASSERT_NE(e, nullptr);
+        EXPECT_EQ(e->malformed, 0u);
+        EXPECT_EQ(e->scal_stream, 1u);
+        EXPECT_EQ(e->scal_stream_id, CCB_DEFAULT_STREAM_ID);
+        EXPECT_EQ(e->arc_eng_group, SCHED_GROUP_TPC_COMPUTE);
+        // group-local tpc index, NOT the global ARC id
+        EXPECT_EQ(e->arc_cpu_id, tpc_in[i]);
+        EXPECT_NE(e->arc_cpu_id, gaudi2_queue_to_arc_cpu(chunks[i].qid));
+        EXPECT_EQ(memcmp(dst[i], src[i], sizeof(src[i])), 0);
+    }
+}
+
 
 TEST_F(ScalStreamTest, SubmitRejectsUnregisteredStream) {
     scal_stream * ss = scal_stream::acquire(fd);

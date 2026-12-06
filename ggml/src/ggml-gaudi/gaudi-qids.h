@@ -84,6 +84,28 @@ constexpr uint32_t gaudi2_tpc_qid(uint32_t tpc_index, uint32_t stream = 0) {
     return block_start[dcore] + instance * GAUDI2_PQ_PER_QMAN + stream;
 }
 
+// h1311 A4 — inverse of gaudi2_tpc_qid for the launch stream the backend uses
+// (stream 0): the linear TPC index 0..23 whose QMAN the qid names. The scal
+// static descriptor's `cpu_index` is GROUP-LOCAL 0..23 (the card-proven bytes,
+// record §11.206), which is exactly this index — never the global ARC id
+// gaudi2_queue_to_arc_cpu(qid) returns (6..29).
+//
+// The isolated 25th TPC (qid 44 -> index 24) is deliberately NOT covered: the
+// launcher's tpc_ids_ only ever holds 0..23 (gaudi-launch-hlthunk.cpp:6308) and
+// the card-proven group-local range is 0..23. Any other qid (a non-stream-0
+// launch queue, PDMA, MME, ...) also returns GAUDI2_TPC_INDEX_INVALID, so a
+// caller rejects it instead of mapping it onto an engine.
+constexpr uint32_t GAUDI2_TPC_INDEX_INVALID = 0xFFFFFFFFu;
+
+constexpr uint32_t gaudi2_tpc_index_for_qid(uint32_t qid) {
+    for (uint32_t t = 0; t < 24; t++) {
+        if (gaudi2_tpc_qid(t, 0) == qid) {
+            return t;
+        }
+    }
+    return GAUDI2_TPC_INDEX_INVALID;
+}
+
 // PDMA queue id: channel c (0..3), stream s (0..3) — PDMA_0_0 = 0, ch1 = 4.
 constexpr uint32_t gaudi2_pdma_qid(uint32_t channel, uint32_t stream = 0) {
     return GAUDI2_QID_PDMA_0_0 + channel * GAUDI2_PQ_PER_QMAN + stream;
