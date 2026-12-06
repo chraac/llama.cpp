@@ -1,6 +1,12 @@
 // signal_sentinel_gaudi2.c — S11 producer-side completion publish with a
 // constant sentinel store (h1317 Item 10).
 //
+// HAZARD (2026-12-07, h1317 Item 10 arm 2): this kernel FAULTED THE DEVICE at
+// pass 0 of the production scal pass — `PMMU0_PAGE_FAULT_WR_PERM`, `PMMU page
+// fault on va 0x0`, `DCORE0_TPC0_AXI_ERR_RSP: tpc_hbw_rresp_err`, driver reset.
+// The cause is NOT established. Do not select it in a production pass
+// (GGML_GAUDI_BATCH_SIGNAL_SENTINEL); isolate it in the h1222 rung first.
+//
 //   word    : {1} i32  DEVICE memory: written with `value` when the producer's
 //                      data is visible. A consumer queue's wait chunk polls it.
 //   word2   : {1} i32  a spare word (op 0 slot 21): written with the SAME value.

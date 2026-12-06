@@ -3104,6 +3104,15 @@ class hlthunk_launcher final : public launcher {
     const loaded_kernel * signal_const_kernel_    = nullptr;
     const loaded_kernel * signal_sentinel_kernel_ = nullptr;
     const loaded_kernel * wait_idx_const_kernel_  = nullptr;
+    // h1317 Item 11: the const protocol's wait with the flush before its
+    // invalidate (wait_idx_const + cache_flush), selected for the closer wait
+    // when BATCH_PUBLISH_CONST and BATCH_WAIT_FLUSH are both ON; and the
+    // self-witnessing publish (shipped read, store into `word`, invalidate +
+    // read it back, copy what was read into op 0 slot 21), selected by
+    // BATCH_SIGNAL_SELFWITNESS. Loaded only under their knobs; a missing ELF is
+    // a named refusal (no silent fallback).
+    const loaded_kernel * wait_idx_const_flush_kernel_ = nullptr;
+    const loaded_kernel * signal_selfwitness_kernel_   = nullptr;
     // h1312: GGML_GAUDI_BATCH_MERGE_WAIT — fold a partition's wait_idx chunk
     // into its op chunk (wait program first, each 64-B aligned), so a pass
     // submits one CB per partition instead of two. On by default (unset or
@@ -4041,6 +4050,14 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_SIGNAL_SENTINEL"); v != nullptr && v[0] != '\0') {
             batch_signal_sentinel_ = strcmp(v, "0") != 0;
         }
+        // h1317 Item 11: the self-witnessing publish — the shipped read, the
+        // store into the word, then invalidate + read the word back and copy
+        // what was read into op 0 slot 21. Presence check (unset/empty/exactly
+        // "0" = OFF). The load sits AFTER this parse (trap 77); a missing ELF is
+        // a named refusal, never a silent fallback.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_SIGNAL_SELFWITNESS"); v != nullptr && v[0] != '\0') {
+            batch_signal_selfwitness_ = strcmp(v, "0") != 0;
+        }
         if (batch_publish_const_) {
             signal_const_kernel_ = kernels_->get("signal_const");
             if (signal_const_kernel_ == nullptr) {
@@ -4069,6 +4086,34 @@ class hlthunk_launcher final : public launcher {
             }
             GGML_LOG_INFO("ggml-gaudi: batch: publish chunks use the signal_sentinel kernel "
                           "(value into slot 0 and op 0 slot 21, 0x5A5A5A5A into op 0 slot 20)\n");
+        }
+        // h1317 Item 11: the two combined-selection ELFs, loaded after BOTH of
+        // their parses (trap 77). A missing ELF is a named refusal.
+        //   PUBLISH_CONST + WAIT_FLUSH: the closer wait needs the const
+        //     protocol's dropped target read AND the flush before its
+        //     invalidate; wait_idx_const_flush does both and takes precedence
+        //     for the closer wait in batch_push_wait_idx.
+        //   SIGNAL_SELFWITNESS: the publish chunk that reads its own store back
+        //     into op 0 slot 21 (the self-witness).
+        if (batch_publish_const_ && batch_wait_flush_) {
+            wait_idx_const_flush_kernel_ = kernels_->get("wait_idx_const_flush");
+            if (wait_idx_const_flush_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_PUBLISH_CONST + GGML_GAUDI_BATCH_WAIT_FLUSH are set "
+                               "but the wait_idx_const_flush kernel could not be loaded (wait_idx_const_flush_gaudi2.o)\n");
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: batch: the closer wait uses the wait_idx_const_flush kernel "
+                          "(flush before invalidate, no target read)\n");
+        }
+        if (batch_signal_selfwitness_) {
+            signal_selfwitness_kernel_ = kernels_->get("signal_selfwitness");
+            if (signal_selfwitness_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SIGNAL_SELFWITNESS is set but the "
+                               "signal_selfwitness kernel could not be loaded (signal_selfwitness_gaudi2.o)\n");
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: batch: publish chunks use the signal_selfwitness kernel "
+                          "(invalidate + read the word back into op 0 slot 21; host pre-writes slot 21 = 0x5A5A5A5A)\n");
         }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
@@ -4469,7 +4514,13 @@ class hlthunk_launcher final : public launcher {
         // extra stores into op 0 slots 21 / 20.
         const bool closer_signal = batch_publish_const_ && mirror_ready_ && word_va == mirror_page_.host_va;
         const bool const_word    = batch_publish_const_ && !closer_signal;
+        // h1317 Item 11: the self-witnessing publish covers every mailbox-word
+        // chunk; the closer signal (its word is the host mirror page, which the
+        // host waits on for the sequence) keeps the shipped `signal`.
+        const bool selfwitness_word = batch_signal_selfwitness_ &&
+                                      !(mirror_ready_ && word_va == mirror_page_.host_va);
         const loaded_kernel * sk = const_word              ? signal_const_kernel_
+                                 : selfwitness_word        ? signal_selfwitness_kernel_
                                  : batch_signal_sentinel_  ? signal_sentinel_kernel_
                                  : batch_signal_dual_      ? signal_dual_kernel_
                                  : batch_signal_retry_     ? signal_retry_kernel_
@@ -4485,8 +4536,9 @@ class hlthunk_launcher final : public launcher {
             sd.tensors[1] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 21 * sizeof(int32_t), 1, 4);
             sd.tensors[2] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 20 * sizeof(int32_t), 1, 4);
             sd.tensors[3] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);
-        } else if (batch_signal_dual_) {
-            // the spare word: op 0 slot 21
+        } else if (batch_signal_dual_ || selfwitness_word) {
+            // the spare word: op 0 slot 21 (signal_dual and signal_selfwitness
+            // share the same three-tensor layout: word, word2, value_t).
             sd.tensors[1] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 21 * sizeof(int32_t), 1, 4);
             sd.tensors[2] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the value to publish
         } else {
@@ -4710,6 +4762,30 @@ class hlthunk_launcher final : public launcher {
                 where, got ? sen : 0, (unsigned) (got ? sen : 0), got ? "" : " [read failed]",
                 (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
     }
+    // h1317 Item 11: the self-witness report. Reads op 0 slot 21 (what the
+    // self-witnessing publish read back from its own word) AND op 0 slot 0 (the
+    // word itself). Slot 21 = the sequence with slot 0 = the sequence means the
+    // tail's store lands and survives an invalidate, so the fault is in the
+    // wait's read; slot 21 = 0 with slot 0 = 0 means the chunk read 0; slot 21 =
+    // 0x5A5A5A5A means the chunk did not execute. One line per pass; a no-op
+    // when the knob is off.
+    void batch_witness_self_report(const char * where) {
+        if (!batch_signal_selfwitness_ || witness_self_reported_pass_ == batch_inflight_pass_) {
+            return;
+        }
+        witness_self_reported_pass_ = batch_inflight_pass_;
+        const uint64_t w21 = mail_va_ + (uint64_t) 21 * sizeof(int32_t);
+        const uint64_t w0  = mail_va_;
+        int32_t        v21 = 0;
+        int32_t        v0  = 0;
+        const bool     got21 = session_ != nullptr && session_->copy_d2h(&v21, w21, sizeof(v21));
+        const bool     got0  = session_ != nullptr && session_->copy_d2h(&v0,  w0,  sizeof(v0));
+        fprintf(stderr,
+                "ggml-gaudi: batch: witness-self [%s] slot 21 = %d (0x%08x), slot 0 = %d%s (pass %llu, seq %d, want %d)\n",
+                where, got21 ? v21 : 0, (unsigned) (got21 ? v21 : 0), got0 ? v0 : 0,
+                (got21 && got0) ? "" : " [read failed]",
+                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+    }
     // The host-page word wait: a volatile load, a pause between loads, bounded
     // by the batch budget. On a miss print one line and run the ordinary copy
     // read for this pass, so the run always completes.
@@ -4746,6 +4822,7 @@ class hlthunk_launcher final : public launcher {
                 batch_witness_pre_report("host miss");
                 batch_witness_dual_report("host miss");
                 batch_witness_sentinel_report("host miss");
+                batch_witness_self_report("host miss");
                 return batch_wait_words_pass();
             }
             mirror_pause();
@@ -5588,7 +5665,15 @@ class hlthunk_launcher final : public launcher {
         if (batch_publish_const_ && wait_idx_const_kernel_ == nullptr) {
             return false;
         }
+        // h1317 Item 11: BOTH knobs together select the const+flush wait for the
+        // closer wait. Its ELF is loaded only under both (see the knob block); a
+        // null here is a refusal, never a silent fallback to either single-change
+        // kernel.
+        if (flush_kernel && batch_publish_const_ && wait_idx_const_flush_kernel_ == nullptr) {
+            return false;
+        }
         const loaded_kernel * wk = order_nospin_          ? wait_nop_kernel_
+                                 : (batch_publish_const_ && flush_kernel) ? wait_idx_const_flush_kernel_
                                  : batch_publish_const_   ? wait_idx_const_kernel_
                                  : flush_kernel           ? wait_idx_flush_kernel_
                                                           : wait_idx_kernel_;
@@ -6024,6 +6109,7 @@ class hlthunk_launcher final : public launcher {
                 batch_witness_pre_report("fallback");
                 batch_witness_dual_report("fallback");
                 batch_witness_sentinel_report("fallback");
+                batch_witness_self_report("fallback");
                 return false;
             }
             usleep(50);
@@ -6297,6 +6383,31 @@ class hlthunk_launcher final : public launcher {
                     if (!sc->h2d(mail_va_, zeros16, sizeof(zeros16))) {
                         GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_PUBLISH_CONST: mailbox zeroing h2d "
                                        "to 0x%llx failed; refusing the pass\n", (unsigned long long) mail_va_);
+                        ok = false;
+                    }
+                }
+            }
+            // h1317 Item 11: pre-write op 0 slot 21 (the self-witness word) with
+            // the constant sentinel 0x5A5A5A5A, with a completion-waited scal
+            // h2d, at the same pass-ordering point as the sequence store below.
+            // The self-witnessing publish copies what it reads back from its own
+            // word into slot 21, so a slot 21 still holding this sentinel after a
+            // miss means the publish chunk did not execute. A missing transport
+            // or a refused copy is a named refusal of the pass.
+            if (ok && batch_signal_selfwitness_) {
+                scal_copy * sc = session_->scal_copy_transport();
+                const uint64_t slot21_va = mail_va_ + (uint64_t) 21 * sizeof(int32_t);
+                if (sc == nullptr) {
+                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SIGNAL_SELFWITNESS needs the scal copy "
+                                   "transport (GGML_GAUDI_SCAL_COPY) for the per-pass slot-21 sentinel; "
+                                   "refusing the pass\n");
+                    ok = false;
+                } else {
+                    const int32_t sentinel = (int32_t) 0x5A5A5A5A;
+                    if (!sc->h2d(slot21_va, &sentinel, sizeof(sentinel))) {
+                        GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SIGNAL_SELFWITNESS: slot-21 sentinel h2d "
+                                       "to 0x%llx failed; refusing the pass\n",
+                                       (unsigned long long) slot21_va);
                         ok = false;
                     }
                 }
@@ -7036,6 +7147,13 @@ class hlthunk_launcher final : public launcher {
     bool                     batch_publish_const_   = false;
     bool                     batch_signal_sentinel_ = false;
     uint64_t                 witness_sentinel_reported_pass_ = UINT64_MAX;  // one witness-sentinel line per pass
+    // h1317 Item 11: GGML_GAUDI_BATCH_SIGNAL_SELFWITNESS selects the
+    // self-witnessing publish (store into the word, invalidate + read it back,
+    // copy what was read into op 0 slot 21); the host pre-writes slot 21 =
+    // 0x5A5A5A5A before each pass and prints slot 21 and slot 0 after a miss as
+    // `witness-self`. Off on unset/empty/exactly "0".
+    bool                     batch_signal_selfwitness_ = false;
+    uint64_t                 witness_self_reported_pass_ = UINT64_MAX;  // one witness-self line per pass
     int32_t                  batch_inflight_host_want_ = 0;
     bool                     mirror_ready_         = false;
     size_t                   mirror_host_success_  = 0;

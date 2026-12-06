@@ -366,6 +366,11 @@ set(ELF_MANIFEST_ROWS
     # and op 0 slot 21 and the constant 0x5A5A5A5A into op 0 slot 20 (selected by
     # GGML_GAUDI_BATCH_SIGNAL_SENTINEL; card-only, no glue blob, no sim test).
     "signal_sentinel|1|0|-||-1||||1"
+    # h1317 Item 11: the self-witnessing publish — shipped read, store into
+    # `word`, invalidate + read `word` back, store what was read into a spare
+    # word (op 0 slot 21) (selected by GGML_GAUDI_BATCH_SIGNAL_SELFWITNESS for
+    # every mailbox-word publish; card-only, no glue blob, no sim test).
+    "signal_selfwitness|1|0|-||-1||||1"
     # h1180: the SSM_CONV depthwise conv body (d_conv == 4). Card-only: it is
     # claimed through the backend, not driven by a sim fixture, so it carries no
     # glue blob and no named sim test.
@@ -392,6 +397,12 @@ set(ELF_MANIFEST_ROWS
     # by GGML_GAUDI_BATCH_PUBLISH_CONST for every wait chunk on the ordering
     # path; card-only, no glue blob, no sim test by design).
     "wait_idx_const|1|0|-||-1||||1"
+    # h1317 Item 11: wait_idx_const with cache_flush() as its first operation —
+    # the const protocol (no target read, compare >= 1) plus the flush before
+    # the invalidate (selected for the closer wait by
+    # GGML_GAUDI_BATCH_PUBLISH_CONST + GGML_GAUDI_BATCH_WAIT_FLUSH together;
+    # card-only, no glue blob, no sim test by design).
+    "wait_idx_const_flush|1|0|-||-1||||1"
     "wait_nop|1|0|-||-1||||1"
     "wait_so|1|0|-||-1||||1"
     "x2_probe|1|1|generic|x2_probe|19|ggml_x2_probe_gaudi2|instantiate_x2_probe||1"
