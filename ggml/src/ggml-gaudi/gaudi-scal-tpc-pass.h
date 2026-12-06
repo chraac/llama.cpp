@@ -111,7 +111,11 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
 // `expected_delta` (or `timeout_us` elapses; `expected_delta == 0` submits and
 // returns without waiting). Returns false with a named reason on any refusal or
 // timeout. Needs scal_init to have run (the live scal handle is borrowed).
+//
+// `plan_out`, when non-null, receives the plan the build produced (the dispatch
+// count and program/area sizes) so a caller can log what it dispatched. It is
+// an optional report of the same build, not a change to the submit semantics.
 bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
-                          std::string * err = nullptr);
+                          std::string * err = nullptr, scal_tpc_pass_plan * plan_out = nullptr);
 
 }  // namespace ggml::gaudi

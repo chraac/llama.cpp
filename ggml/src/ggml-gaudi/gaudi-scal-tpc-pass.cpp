@@ -238,7 +238,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
 }
 
 bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
-                          std::string * err) {
+                          std::string * err, scal_tpc_pass_plan * plan_out) {
     std::string acquire_err;
     scal_stream * ss = scal_stream::acquire(fd, &acquire_err);
     if (ss == nullptr) {
@@ -253,6 +253,9 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     if (!scal_tpc_pass_build(chunks, n, o, ss->ecb_area(), ss->ecb_area_size(), ss->ecb_area_core_addr(),
                              program, sizeof(program), &plan, err)) {
         return false;
+    }
+    if (plan_out != nullptr) {
+        *plan_out = plan;
     }
 
     if (!ss->registered()) {

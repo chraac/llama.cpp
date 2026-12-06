@@ -49,6 +49,7 @@
 #include "gaudi-scal-init.h"   // S26: the QMAN DCCM window the fence lives in
 #include "gaudi-scal-operands.h"  // h700: seam-on scratch allocations from global_hbm
 #include "gaudi-scal-sync.h"   // S26: monitor programming (msg_long at absolute OBJS)
+#include "gaudi-scal-tpc-pass.h"  // h1313: the h1311 scal TPC-pass submit unit
 #include "gaudi-timing.h"
 #include "gaudi-tpc-desc.h"
 #include "ggml-impl.h"
@@ -547,6 +548,14 @@ class hlthunk_launcher final : public launcher {
         // once, in this per-launcher constructor.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_MERGE_WAIT"); v != nullptr && v[0] != '\0') {
             merge_wait_ = strcmp(v, "0") != 0;
+        }
+        // h1313: route a batch pass's TPC command buffers through the h1311 scal
+        // submit unit (per-launch static lists, program order, compute0). OFF
+        // when unset/empty/exactly "0" — not env_on, which reads "0" as ON.
+        // Read once, in this per-launcher constructor.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_SCAL_PASS"); v != nullptr && v[0] != '\0' &&
+            strcmp(v, "0") != 0) {
+            scal_pass_on_ = true;
         }
         // h38 item 0: opt-in CB dump. Read once here, not per partition: this
         // sits on the build path every op takes, and three getenv scans per
@@ -2238,6 +2247,15 @@ class hlthunk_launcher final : public launcher {
             scratch_epoch_++;  // next op gets its own scratch slice
             return 0;  // synchronize() submits the whole pass
         }
+        // h1313: the per-op carrier submits one legacy CS per launch and waits
+        // it. Under scal_init that CS executes but never retires, so the path
+        // cannot run on the scal transport; refuse it by name rather than hang
+        // or mix the transports. The knob's scope is the decode batch pass.
+        if (scal_pass_on_ && session_->scal() != nullptr) {
+            GGML_LOG_ERROR("ggml-gaudi: scal-pass: the per-op carrier (GGML_GAUDI_BATCH=0) is a legacy CS that "
+                           "never retires under scal_init; use GGML_GAUDI_BATCH=1\n");
+            return -1;
+        }
         if (chunks.empty()) {
             return -1;
         }
@@ -3071,6 +3089,11 @@ class hlthunk_launcher final : public launcher {
     // keep two chunks).
     bool     merge_wait_     = true;
     uint64_t merged_chunks_  = 0;  // census: op chunks that carry their wait
+    // h1313: GGML_GAUDI_SCAL_PASS. When ON and the operands seam brought
+    // scal_init up (session_->scal() != nullptr), a batch pass's TPC command
+    // buffers go out through scal_tpc_pass_submit instead of the legacy group
+    // CS. OFF (unset/empty/exactly "0") leaves the submit path byte-identical.
+    bool     scal_pass_on_   = false;
     bool                              order_fence_    = false;  // S26: fence gate instead of the wait chunk
     bool                              order_so_move_  = false;  // S26 §16 probe: move only so.addr
     bool                              order_fence_nowait_ = false;  // S26 probe: arm but do not wait
@@ -5645,6 +5668,44 @@ class hlthunk_launcher final : public launcher {
         return ok;
     }
 
+    // h1313: hand this pass's TPC chunks to the h1311 scal submit unit. The unit
+    // groups them into per-launch static lists (a new list whenever an engine
+    // already appears in the current one), reproduces the array's per-queue
+    // order across program-ordered dispatches, and submits ONE one-chunk
+    // scheduler program on scal's compute0. Completion stays the pass's
+    // published words (h667): the launcher's descriptors write 0 into their SO
+    // slot rather than increment it (see the per-op SO comment — an increment
+    // saturates the 15-bit object and resets the device), so there is no SO
+    // delta to poll and the unit is submitted with expected_delta == 0.
+    bool scal_pass_submit_chunks() {
+        std::vector<scal_pass_chunk> chunks;
+        chunks.reserve(batch_chunks_.size());
+        for (const hlthunk_session::cb_at & c : batch_chunks_) {
+            chunks.push_back({ c.cb_va, c.cb_size, c.qid });
+        }
+        scal_pass_opts opts{};
+        // The engine fetches a CB from the SRAM region its cb_va values live in
+        // (the arena base in the default path). Every cb_va is base + offset.
+        opts.recipe_base_va = img_arena_ ? arena_sram_va_ : batch_pass_sram_;
+        opts.sob_addr       = 0;  // no SO delta: completion is the published words
+        opts.expected_delta = 0;  // submit, do not wait (batch_wait_inflight waits)
+        opts.timeout_us     = 0;
+        scal_tpc_pass_plan plan{};
+        std::string        err;
+        if (!scal_tpc_pass_submit(session_->fd(), chunks.data(), chunks.size(), opts, &err, &plan)) {
+            GGML_LOG_ERROR("ggml-gaudi: scal-pass: submit refused (pass %llu, %zu chunks): %s\n",
+                           (unsigned long long) batch_passes_, chunks.size(),
+                           err.empty() ? "(no reason reported)" : err.c_str());
+            return false;
+        }
+        GGML_LOG_INFO("ggml-gaudi: [gaudi-scal-pass] pass=%llu chunks=%zu lists=%u descriptors=%u "
+                      "program=%uB area=%uB recipe=0x%llx completion=words(%zu)\n",
+                      (unsigned long long) batch_passes_, chunks.size(), plan.n_lists, plan.n_descriptors,
+                      plan.program_bytes, plan.area_bytes, (unsigned long long) opts.recipe_base_va,
+                      batch_build_words_.size());
+        return true;
+    }
+
     // one CS for the whole pass, then one wait; the ring slot is zeroed for
     // reuse after the wait, when the device is idle
     int batch_flush() {
@@ -5657,6 +5718,32 @@ class hlthunk_launcher final : public launcher {
         pass_cache_words_.clear();
         if (batch_chunks_.empty()) {
             return 0;
+        }
+        // h1313: is this pass on the scal transport? Only when the knob is on AND
+        // scal_init ran (the operands shim borrowed a scal handle). The S26
+        // ordering carrier (fence arms, the h73 driver wait/signal) submits its
+        // own legacy command streams, which never retire after scal_init, and
+        // the pass's completion must be the published words (the compute CS is
+        // dead under scal_init). A pass that needs any of those is refused by
+        // name rather than mixing the two transports.
+        const bool scal_pass = scal_pass_on_ && session_->scal() != nullptr;
+        if (scal_pass) {
+            if (order_fence_ || order_drv_wait_ || !order_arms_.empty()) {
+                GGML_LOG_ERROR("ggml-gaudi: scal-pass: ordering carrier (fence=%d drv_wait=%d arms=%zu) submits "
+                               "legacy command streams and is not routed on scal; refusing the pass\n",
+                               (int) order_fence_, (int) order_drv_wait_, order_arms_.size());
+                return -1;
+            }
+            if (!batch_wait_words_) {
+                GGML_LOG_ERROR("ggml-gaudi: scal-pass: this pass must wait its published words "
+                               "(GGML_GAUDI_BATCH_WAIT); the compute CS never retires under scal_init\n");
+                return -1;
+            }
+            if (batch_build_words_.empty()) {
+                GGML_LOG_ERROR("ggml-gaudi: scal-pass: this pass publishes no completion word; there is no "
+                               "witness to wait on\n");
+                return -1;
+            }
         }
         // h29: the pass is closed, so nothing else will carry a pending word —
         // one signal chunk per queue that still owns one. Before the staging
@@ -5866,33 +5953,41 @@ class hlthunk_launcher final : public launcher {
             }
             std::sort(cuts.begin(), cuts.end());
             cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
-            size_t dw_cursor = 0;
-            for (size_t i = 0; i + 1 < cuts.size() && ok; i++) {
-                const uint32_t lo = cuts[i];
-                const uint32_t hi = cuts[i + 1];
-                // h73: the producers of every marker at <= lo are submitted by
-                // now, so signal them and submit the consumer's wait CS before
-                // this segment runs. A wait is a submission, not a chunk — which
-                // is why the pass can no longer be one CS.
-                while (ok && dw_cursor < order_drv_waits_.size() && order_drv_waits_[dw_cursor].at <= lo) {
-                    if (!order_drv_emit(order_drv_waits_[dw_cursor])) {
-                        ok = false;
+            if (scal_pass) {
+                // h1313: the whole pass is ONE scal scheduler program. The
+                // arm/driver-wait carriers were refused above, so the only cut
+                // is {0, n_chunks}; the unit reproduces the legacy per-queue
+                // order across program-ordered per-launch dispatches.
+                ok = scal_pass_submit_chunks();
+            } else {
+                size_t dw_cursor = 0;
+                for (size_t i = 0; i + 1 < cuts.size() && ok; i++) {
+                    const uint32_t lo = cuts[i];
+                    const uint32_t hi = cuts[i + 1];
+                    // h73: the producers of every marker at <= lo are submitted by
+                    // now, so signal them and submit the consumer's wait CS before
+                    // this segment runs. A wait is a submission, not a chunk — which
+                    // is why the pass can no longer be one CS.
+                    while (ok && dw_cursor < order_drv_waits_.size() && order_drv_waits_[dw_cursor].at <= lo) {
+                        if (!order_drv_emit(order_drv_waits_[dw_cursor])) {
+                            ok = false;
+                        }
+                        dw_cursor++;
                     }
-                    dw_cursor++;
-                }
-                if (!ok) {
-                    break;
-                }
-                if (lo >= hi || hi > n_chunks) {
-                    continue;  // empty range: an arm at the very start or end
-                }
-                const uint64_t s = session_->submit_at_group(batch_chunks_.data() + lo, hi - lo);
-                if (s == 0) {
-                    GGML_LOG_ERROR("ggml-gaudi: batch: CS submit rejected (chunks %u..%u of %u)\n",
-                                   lo, hi, n_chunks);
-                    ok = false;
-                } else {
-                    pass_seqs.push_back(s);
+                    if (!ok) {
+                        break;
+                    }
+                    if (lo >= hi || hi > n_chunks) {
+                        continue;  // empty range: an arm at the very start or end
+                    }
+                    const uint64_t s = session_->submit_at_group(batch_chunks_.data() + lo, hi - lo);
+                    if (s == 0) {
+                        GGML_LOG_ERROR("ggml-gaudi: batch: CS submit rejected (chunks %u..%u of %u)\n",
+                                       lo, hi, n_chunks);
+                        ok = false;
+                    } else {
+                        pass_seqs.push_back(s);
+                    }
                 }
             }
             if (ok) {

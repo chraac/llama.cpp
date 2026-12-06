@@ -38,6 +38,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -468,6 +470,83 @@ TEST_F(ScalStreamTest, ScalTpcPassProgramFitsOneChunkAndRefusesForty) {
     EXPECT_NE(err.find("exceeds one"), std::string::npos) << err;
     EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
     EXPECT_EQ(api.count(), 0u);
+}
+
+// (e2) h1313: the shape the launcher hook hands the unit — a decode pass's
+// chunk array in the launcher's per-queue order — and the host cost of building
+// its lists. A folded pass is modelled as N rounds of 12 distinct engines (one
+// op round + the tail/closer rounds), an unfolded one as the same with the wait
+// chunks kept separate. The unit's own grouping turns each round into one
+// per-launch list, so the dispatch count equals the number of rounds.
+TEST_F(ScalStreamTest, ScalTpcPassHookEngagementAndBuildCost) {
+    auto rounds = [](uint32_t nr, std::vector<scal_pass_chunk> & out) {
+        out.clear();
+        for (uint32_t r = 0; r < nr; r++) {
+            for (uint32_t e = 0; e < 12; e++) {
+                const uint32_t sz = (e == 0) ? 3264u : ((e & 1u) ? 1664u : 1600u);
+                out.push_back({ 0x180000u + 0x1000ull * out.size(), sz, tpc_qid(e) });
+            }
+        }
+    };
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x180000u;
+
+    std::vector<uint8_t>  area(65536, 0);
+    std::vector<uint8_t>  program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan    plan;
+    std::string           err;
+
+    std::vector<scal_pass_chunk> folded, unfolded;
+    rounds(9, folded);    // ~9 dispatches with the wait fold
+    rounds(15, unfolded); // ~15 unfolded
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(folded.data(), folded.size(), opts, area.data(),
+                                                 (uint32_t) area.size(), 0x90010000u, program.data(),
+                                                 (uint32_t) program.size(), &plan, &err))
+        << err;
+    const scal_tpc_pass_plan folded_plan = plan;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(unfolded.data(), unfolded.size(), opts, area.data(),
+                                                 (uint32_t) area.size(), 0x90010000u, program.data(),
+                                                 (uint32_t) program.size(), &plan, &err))
+        << err;
+    const scal_tpc_pass_plan unfolded_plan = plan;
+
+    // The engagement line the hook emits on the launcher side names exactly
+    // these two numbers; print the same shape here against the CI stub.
+    fprintf(stderr,
+            "[gaudi-scal-pass] folded chunks=%zu lists=%u descriptors=%u program=%uB area=%uB | "
+            "unfolded chunks=%zu lists=%u descriptors=%u program=%uB area=%uB\n",
+            folded.size(), folded_plan.n_lists, folded_plan.n_descriptors, folded_plan.program_bytes,
+            folded_plan.area_bytes, unfolded.size(), unfolded_plan.n_lists, unfolded_plan.n_descriptors,
+            unfolded_plan.program_bytes, unfolded_plan.area_bytes);
+
+    EXPECT_EQ(folded_plan.n_lists, 9u);
+    EXPECT_EQ(folded_plan.n_descriptors, (uint32_t) folded.size());
+    EXPECT_EQ(folded_plan.program_bytes, 16u + 8u + 12u * 9u);  // 132 B, one 256-B chunk
+    EXPECT_EQ(unfolded_plan.n_lists, 15u);
+    EXPECT_EQ(unfolded_plan.program_bytes, 16u + 8u + 12u * 15u);  // 204 B
+    EXPECT_LE(folded_plan.program_bytes, SCAL_PASS_PROGRAM_LIMIT);
+    EXPECT_LE(unfolded_plan.program_bytes, SCAL_PASS_PROGRAM_LIMIT);
+
+    // Item 4: the host cost of building the lists per flush. The unit is
+    // rebuilt from the stored chunk array at flush time; measure the pure
+    // build (256 B of program per launch plus the two 256-B list halves).
+    constexpr uint32_t iters = 20000;
+    const auto         t0    = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < iters; i++) {
+        ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(folded.data(), folded.size(), opts, area.data(),
+                                                     (uint32_t) area.size(), 0x90010000u, program.data(),
+                                                     (uint32_t) program.size(), nullptr, nullptr));
+    }
+    const auto   t1  = std::chrono::steady_clock::now();
+    const double us  = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+    fprintf(stderr, "[gaudi-scal-pass] build cost: %.3f us/flush for %zu chunks / %u lists (%u B program)\n",
+            us, folded.size(), folded_plan.n_lists, folded_plan.program_bytes);
+    EXPECT_LT(us, 100.0);
+
+    // The unit engagement on the stub (the exact call the launcher hook makes:
+    // expected_delta == 0, so the submit does not wait on the stub's unmodelled
+    // READBLOCK) is ScalTpcPassSubmitRunsEveryDescriptor below: it asserts every
+    // executed descriptor is a scal-stream row, i.e. no legacy compute CS.
 }
 
 // (f) every out-of-contract chunk is a named refusal, not a submit.
