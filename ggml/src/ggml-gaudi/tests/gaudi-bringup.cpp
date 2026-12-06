@@ -27458,7 +27458,8 @@ int rung_h696_mixed() {
     // called: only its pure builder produces the bytes.
     const uint32_t unit_arm = env_u32("GAUDI_H1222_UNIT", 0u);
     const char *   unit_name = unit_arm == 1u ? "U0" : unit_arm == 2u ? "U1"
-                             : unit_arm == 3u ? "U2" : unit_arm == 4u ? "U3" : "-";
+                             : unit_arm == 3u ? "U2" : unit_arm == 4u ? "U3"
+                             : unit_arm == 5u ? "U5" : "-";
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -27558,8 +27559,10 @@ int rung_h696_mixed() {
     // h1317 Item 1: the unit-bytes arms are the c2_b2b shape with the unit's
     // own two lists and program. The unit chooses the list topology itself, so
     // the rung's B2B/list-shape knobs must not be combined with it.
-    if (unit_arm > 4u) {
-        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..4 (U0..U3) — no submit made\n");
+    // Arm 2 (knob 5): the proven U0 pass plus the A3 scal_copy transport pair
+    // (one h2d + one d2h) exercised BEFORE the pass and AGAIN after it.
+    if (unit_arm > 5u) {
+        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..5 (U0..U3, U5) — no submit made\n");
         return 2;
     }
     if (unit_arm != 0u) {
@@ -29423,6 +29426,78 @@ int rung_h696_mixed() {
         return dr;
     };
 
+    // ---- 6b. h1317 arm 2: the A3 scal_copy transport, BEFORE the pass ------
+    // The production picture: the first 11 copies (before the pass) completed
+    // and the 12th (after the compute submit) never did. This opens the A3
+    // transport (scal_copy: pdma_tx0 cg 6 / pdma_rx0 cg 3, waited with cg_wait)
+    // on the rung's OWN scal handle and runs one h2d + one d2h of 4 KiB before
+    // the pass (the control, and again after it). Each call's rc and elapsed
+    // time is printed; a wedged transport also emits scal-copy's own
+    // `completion wait=<code>` line.
+    //
+    // BINDING: scal's submit API takes no buffer (`scal_stream_submit(st,size,
+    // sub_align)` submits the stream's BOUND buffer), and scal_copy::open binds
+    // its own 64-KiB CCB to pdma_tx0/pdma_rx0. So after the pre pair the rung
+    // must restore its own pdma_rx0 CCB and re-seed rx_target (or the pass's
+    // readback would submit scal_copy's program), and the post pair uses a
+    // FRESH scal_copy (fresh binding and completion targets seeded after the
+    // rung's readbacks). Both scal_copy objects are leaked on purpose: their
+    // destructor frees scal buffers, and the rung's `finish` destroys scal
+    // first (scal_free after scal_destroy is UB).
+    scal_copy * unit_copy = nullptr;
+    auto        copy_pair = [&](const char * when) {
+        std::vector<uint8_t> src(4096), got(4096, 0);
+        for (size_t i = 0; i < src.size(); i++) {
+            src[i] = (uint8_t) (0x5Au ^ (i & 0xFFu));
+        }
+        auto timed = [&](const char * dir, auto && fn) {
+            const auto t0    = std::chrono::steady_clock::now();
+            const bool ok    = fn();
+            const long long us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - t0).count();
+            printf("[H1222] unit U5 copy %s %s rc=%d %lld us\n", when, dir, ok ? 0 : 1, us);
+            return ok;
+        };
+        // the device VA is the rung's own host_shared staging window (1 MiB).
+        const bool h = timed("h2d", [&] {
+            return unit_copy->h2d(stage_bi.device_address, src.data(), src.size());
+        });
+        const bool d = h && timed("d2h", [&] {
+            return unit_copy->d2h(got.data(), stage_bi.device_address, got.size());
+        });
+        size_t diff = 0;
+        if (d) {
+            for (size_t i = 0; i < src.size(); i++) {
+                if (got[i] != src[i]) {
+                    diff++;
+                }
+            }
+        }
+        printf("[H1222] unit U5 copy %s: h2d=%d d2h=%d diff=%zu/%zu\n", when, h ? 1 : 0, d ? 1 : 0, diff,
+               src.size());
+    };
+    if (unit_arm == 5u) {
+        std::string cerr;
+        unit_copy = scal_copy::open(sh, &cerr).release();  // leaked: see BINDING above
+        if (unit_copy == nullptr) {
+            printf("[H696 FAIL] unit U5: scal_copy::open failed (%s) — the pass still runs, no copy pair made\n",
+                   cerr.c_str());
+        } else {
+            printf("[H1222] unit U5: A3 scal_copy opened on the rung's scal handle; pre-pass pair follows\n");
+            copy_pair("pre");
+            // restore the rung's own pdma_rx0 CCB and its completion target.
+            if (stream_setbuf(st_rx, ccb_rx) == 0 && stream_info(st_rx, &si_rx) == 0 &&
+                cg_info(cg_rx, &cgi_rx) == 0) {
+                rx_target = cgi_rx.current_value;
+                printf("[H1222] unit U5: restored the rung's pdma_rx0 CCB; rx_target=%llu\n",
+                       (unsigned long long) rx_target);
+            } else {
+                printf("[H696 FAIL] unit U5: could not restore the rung's pdma_rx0 CCB — the pass readback "
+                       "would be wrong\n");
+            }
+        }
+    }
+
     // ---- 7. launch (once, or reps times in one scal session) ----------------
     const bool multi = reps > 1u;
     for (uint32_t rep = 0; rep < reps; ++rep) {
@@ -29562,6 +29637,24 @@ int rung_h696_mixed() {
                "-> %s\n",
                cell.c_str(), lw, got_credits, expect_credits, any_vacuous ? 1 : 0,
                (one_credit && !any_vacuous && rc == 0) ? "RETIRES" : "CLOSE");
+    }
+
+    // ---- 6c. h1317 arm 2: the A3 scal_copy transport, AFTER the pass --------
+    // The production question: does a compute0 submission wedge this transport?
+    // The pair is the SAME shape as the pre-pass control, so a change here is
+    // attributable to the submit between them. A FRESH scal_copy is opened so
+    // its pdma CCB binding and completion targets are seeded AFTER the rung's
+    // readbacks (see BINDING in 6b).
+    if (unit_arm == 5u) {
+        std::string cerr2;
+        scal_copy * post_copy = scal_copy::open(sh, &cerr2).release();  // leaked: see 6b
+        if (post_copy == nullptr) {
+            printf("[H696 FAIL] unit U5: post-pass scal_copy::open failed (%s)\n", cerr2.c_str());
+        } else {
+            unit_copy = post_copy;
+            printf("[H1222] unit U5: pass rc=%d; post-pass A3 pair follows (the production question)\n", rc);
+            copy_pair("post");
+        }
     }
 
     // ---- 9. h1222: the third QMAN moment ------------------------------------
