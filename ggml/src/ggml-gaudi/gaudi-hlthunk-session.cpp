@@ -1298,6 +1298,17 @@ bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint
     // bucket and never inflates `h2d_bytes`.
     timing::get().h2d_stage.add(size);
 
+    // h1311 A3: route the staging image through the SAME scal PDMA transport
+    // copy_h2d uses (GGML_GAUDI_SCAL_COPY). OFF returns nullptr and the body
+    // below runs byte-identically; the census above already billed this copy
+    // exactly once. There is NO fallback after a scal attempt -- a half-done
+    // scal copy followed by a legacy CS is the two-transport mix B1 forbids,
+    // so the transport's bool is the answer. `s.host + src_off` is plain host
+    // memory; scal h2d bounces it through host_shared itself.
+    if (scal_copy * sc = scal_copy_transport()) {
+        return sc->h2d(dst_va, static_cast<const uint8_t *>(s.host) + src_off, size);
+    }
+
     cb::builder b;
     // h858: with the knob on, the CB's FINAL packet carries the message
     // barrier — the vendor's every-packet mb=MB_TRUE shape. When the CG signal
@@ -1397,6 +1408,16 @@ bool hlthunk_session::copy_h2d_direct(uint64_t dst_va, const void * src, size_t 
     // the BYTE add lives in each leaf below so the one direct caller of
     // copy_h2d_direct_chunked (a bringup rung) is counted exactly once too.
     GGML_GAUDI_PROF_SPAN(prof_copy_direct, "copy", "h2d_direct", (long) size, 0, (long) dst_va);
+    // h1311 A3: route through the scal PDMA transport when it exists -- the same
+    // seam and transport copy_h2d uses. The byte census lives in each non-scal
+    // leaf (the add below the host map is not reached by this early return), so
+    // bill it HERE exactly once. OFF returns nullptr and the body below runs
+    // byte-identically. No fallback after a scal attempt (the B1 two-transport
+    // mix); this route takes precedence over the STAGING_CG seam when scal is up.
+    if (scal_copy * sc = scal_copy_transport()) {
+        timing::get().h2d_direct.add(size);
+        return sc->h2d(dst_va, src, size);
+    }
     // h756: seam-ON moves the completion of this copy (the batch mailbox init
     // is its launch-site caller) to the in-band signal word; OFF returns no
     // scal symbol and runs the body below byte-for-byte.
@@ -1527,6 +1548,13 @@ bool hlthunk_session::copy_d2h_direct(void * dst, uint64_t src_va, size_t size) 
     // h955: c = the device source VA — the (VA, size) the re-read census needs.
     GGML_GAUDI_PROF_SPAN(prof_copy_direct, "copy", "d2h_direct", (long) size, 1, (long) src_va);
     timing::get().d2h_direct.add(size);
+    // h1311 A3: route through the scal PDMA transport when it exists (the same
+    // seam copy_d2h uses); the census above already billed this copy exactly
+    // once. OFF returns nullptr and the body below runs byte-identically. No
+    // fallback after a scal attempt (the B1 two-transport mix).
+    if (scal_copy * sc = scal_copy_transport()) {
+        return sc->d2h(dst, src_va, size);
+    }
     const uint64_t dst_map = hlthunk_host_memory_map(fd_, dst, 0, size);
     if (dst_map == 0) {
         return false;

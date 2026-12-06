@@ -28,6 +28,7 @@
 #include "../gaudi-hlthunk-session.h"
 
 #include "../gaudi-cb.h"
+#include "../gaudi-timing.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
 // vendored HabanaLabs uapi layout: anonymous struct/union members trip
 // -Wpedantic; suppress at the include, keep the file upstream-verbatim
@@ -42,10 +43,15 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -363,6 +369,185 @@ TEST_F(SessionTest, ScalActiveOffWithoutFacility) {
 
     // the cached per-fd session is likewise fresh (nothing here creates scal)
     EXPECT_FALSE(gaudi_session_for_fd(SessionTest::fd).scal_active());
+}
+
+// ---------------------------------------------------------------------------
+// h1311 item A3: the three remaining legacy-CS copy paths (the staging image,
+// the batch mailbox upload, the diagnostic readback) gain an early scal PDMA
+// route under GGML_GAUDI_SCAL_COPY. The CI stub never runs scal_init, so even
+// with the knob ON the transport is null and the legacy body must run and bill
+// its byte bucket exactly once -- the same behaviour as with the knob unset.
+// (The live ON route itself is unverified card-free; it is the h1311 C2 ladder.)
+// ---------------------------------------------------------------------------
+constexpr size_t kH1311DirectBytes = 1024;
+constexpr size_t kH1311StageCap    = 4096;
+constexpr size_t kH1311StageOff    = 512;
+constexpr size_t kH1311StageBytes  = 2048;
+
+struct h1311_copy_census {
+    size_t h2d_direct_copies = 0, h2d_direct_bytes = 0;
+    size_t d2h_direct_copies = 0, d2h_direct_bytes = 0;
+    size_t h2d_stage_copies  = 0, h2d_stage_bytes  = 0;
+};
+
+struct h1311_copy_result {
+    bool              direct_exact = false;
+    bool              stage_exact  = false;
+    h1311_copy_census census{};
+};
+
+// Exercise copy_h2d_direct, copy_d2h_direct and staging_upload_at once each
+// (staging from a nonzero src_off) on a fresh session and return the byte-
+// bucket deltas. A fresh session keeps the census delta to exactly these three
+// copies; each path is expected to bill exactly once.
+h1311_copy_result run_h1311_copy_paths(int fd) {
+    h1311_copy_result r;
+    hlthunk_session   s;
+    if (!s.attach(fd)) {
+        return r;
+    }
+    const uint64_t da = hlthunk_device_memory_map(
+        fd, hlthunk_device_memory_alloc(fd, kH1311DirectBytes, 0, true, false), 0);
+    const uint64_t db = hlthunk_device_memory_map(
+        fd, hlthunk_device_memory_alloc(fd, kH1311StageBytes, 0, true, false), 0);
+    if (da == 0 || db == 0) {
+        return r;
+    }
+
+    const timing::bytes_bucket & hd = timing::get().h2d_direct;
+    const timing::bytes_bucket & rd = timing::get().d2h_direct;
+    const timing::bytes_bucket & hs = timing::get().h2d_stage;
+    const size_t                 hd0 = hd.copies, hb0 = hd.bytes;
+    const size_t                 rd0 = rd.copies, rb0 = rd.bytes;
+    const size_t                 hs0 = hs.copies, sb0 = hs.bytes;
+
+    std::vector<uint8_t> src(kH1311DirectBytes);
+    for (size_t i = 0; i < src.size(); i++) {
+        src[i] = (uint8_t) (i * 13u + 5u);
+    }
+    std::vector<uint8_t> back(kH1311DirectBytes, 0);
+    const bool           dir_up = s.copy_h2d_direct(da, src.data(), kH1311DirectBytes);
+    const bool           dir_dn = s.copy_d2h_direct(back.data(), da, kH1311DirectBytes);
+    r.direct_exact = dir_up && dir_dn && memcmp(back.data(), src.data(), kH1311DirectBytes) == 0;
+
+    hlthunk_session::staging_buffer stg;
+    if (!s.staging_alloc(stg, kH1311StageCap)) {
+        s.staging_free(stg);
+        return r;
+    }
+    uint8_t * host = static_cast<uint8_t *>(stg.host);
+    for (size_t i = 0; i < kH1311StageCap; i++) {
+        host[i] = (uint8_t) (i * 3u + 1u);
+    }
+    std::vector<uint8_t> sback(kH1311StageBytes, 0);
+    const bool           st_up = s.staging_upload_at(stg, kH1311StageOff, db, kH1311StageBytes);
+    const bool           st_dn = s.copy_d2h_direct(sback.data(), db, kH1311StageBytes);
+    r.stage_exact =
+        st_up && st_dn && memcmp(sback.data(), host + kH1311StageOff, kH1311StageBytes) == 0;
+    s.staging_free(stg);
+
+    r.census.h2d_direct_copies = hd.copies - hd0;
+    r.census.h2d_direct_bytes  = hd.bytes - hb0;
+    r.census.d2h_direct_copies = rd.copies - rd0;
+    r.census.d2h_direct_bytes  = rd.bytes - rb0;
+    r.census.h2d_stage_copies  = hs.copies - hs0;
+    r.census.h2d_stage_bytes   = hs.bytes - sb0;
+    return r;
+}
+
+// The census every arm must match: one h2d_direct (direct upload), two
+// d2h_direct (direct readback + staging readback), one h2d_stage.
+void expect_h1311_census(const h1311_copy_census & c) {
+    EXPECT_EQ(c.h2d_direct_copies, 1u);
+    EXPECT_EQ(c.h2d_direct_bytes, kH1311DirectBytes);
+    EXPECT_EQ(c.d2h_direct_copies, 2u);
+    EXPECT_EQ(c.d2h_direct_bytes, kH1311DirectBytes + kH1311StageBytes);
+    EXPECT_EQ(c.h2d_stage_copies, 1u);
+    EXPECT_EQ(c.h2d_stage_bytes, kH1311StageBytes);
+}
+
+TEST_F(SessionTest, H1311CopyPathsLegacyKnobOff) {
+    // The gate runs with GGML_GAUDI_SCAL_COPY unset: the early routes are inert,
+    // the three copies round-trip and each bills its bucket exactly once.
+    const h1311_copy_result r = run_h1311_copy_paths(SessionTest::fd);
+    ASSERT_TRUE(r.direct_exact) << "copy_h2d_direct/copy_d2h_direct round trip";
+    ASSERT_TRUE(r.stage_exact) << "staging_upload_at round trip";
+    expect_h1311_census(r.census);
+}
+
+// The knob predicates are process-lifetime statics, so the ON arm needs a
+// FRESH process. This test re-executes the binary with GGML_GAUDI_SCAL_COPY=1
+// (plus the child marker) filtered to the probe below.
+TEST_F(SessionTest, H1311CopyPathsKnobOnLegacyInFreshProcess) {
+    char          exe_buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    ASSERT_GT(n, 0);
+    exe_buf[n] = '\0';
+
+    char      log_buf[] = "/tmp/h1311-copy-on-XXXXXX";
+    const int log_fd    = mkstemp(log_buf);
+    ASSERT_GE(log_fd, 0);
+    close(log_fd);
+    const std::string log_path(log_buf);
+
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        // child: fresh process, the knob latch takes ON, output captured for the parent
+        setenv("GGML_GAUDI_SCAL_COPY", "1", 1);
+        setenv("H1311_COPY_CHILD", "1", 1);
+        const int out = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (out >= 0) {
+            dup2(out, STDOUT_FILENO);
+            dup2(out, STDERR_FILENO);
+            if (out > STDERR_FILENO) {
+                close(out);
+            }
+        }
+        char * const argv[] = {
+            exe_buf, const_cast<char *>("--gtest_filter=SessionTest.H1311CopyPathsKnobOnChildProbe"),
+            const_cast<char *>("--gtest_color=no"), nullptr
+        };
+        execv(exe_buf, argv);
+        _exit(127);  // exec failed
+    }
+
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+
+    std::ifstream     f(log_path, std::ios::binary);
+    const std::string out((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    f.close();
+    unlink(log_path.c_str());
+
+    ASSERT_TRUE(WIFEXITED(status)) << out;
+    EXPECT_EQ(WEXITSTATUS(status), 0) << out;
+    // a skipped child exits 0 but never prints the marker -- that would make the
+    // ON arm vacuous, so require the marker.
+    EXPECT_NE(out.find("[h1311-copy-on] probe executed"), std::string::npos)
+        << "the knob=1 child probe did not run:\n" << out;
+}
+
+// Runs only inside the fresh process above (marker set); skipped in the normal
+// gate run so the parent process (knob off) never asserts the ON latch.
+TEST_F(SessionTest, H1311CopyPathsKnobOnChildProbe) {
+    if (getenv("H1311_COPY_CHILD") == nullptr) {
+        GTEST_SKIP() << "child-only probe (see H1311CopyPathsKnobOnLegacyInFreshProcess)";
+    }
+    // The knob is ON in this process; the CI stub has no scal_init, so the
+    // transport must be null and every path must fall back to the legacy body.
+    ASSERT_TRUE(scal_copy::enabled()) << "the knob=1 latch did not take in the child";
+    hlthunk_session s;
+    ASSERT_TRUE(s.attach(SessionTest::fd));
+    EXPECT_EQ(s.scal_copy_transport(), nullptr)
+        << "the stub must not produce a scal_copy without scal_init";
+
+    const h1311_copy_result r = run_h1311_copy_paths(SessionTest::fd);
+    EXPECT_TRUE(r.direct_exact) << "copy_h2d_direct/copy_d2h_direct round trip (knob ON)";
+    EXPECT_TRUE(r.stage_exact) << "staging_upload_at round trip (knob ON)";
+    expect_h1311_census(r.census);
+    printf("[h1311-copy-on] probe executed\n");
+    fflush(stdout);
 }
 
 } // namespace
