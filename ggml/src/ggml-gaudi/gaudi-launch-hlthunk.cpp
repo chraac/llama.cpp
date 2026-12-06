@@ -540,6 +540,13 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH"); v != nullptr && v[0] != '\0') {
             batch_ = strcmp(v, "0") != 0;
         }
+        // h1312: fold each partition's wait chunk into its op chunk, so a pass
+        // submits one CB per partition instead of two. Default OFF; with the
+        // knob unset (or exactly "0") the chunk list is byte-for-byte the
+        // pre-change list. Read once, in this per-launcher constructor.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_MERGE_WAIT"); v != nullptr && v[0] != '\0') {
+            merge_wait_ = strcmp(v, "0") != 0;
+        }
         // h38 item 0: opt-in CB dump. Read once here, not per partition: this
         // sits on the build path every op takes, and three getenv scans per
         // partition CB would show up in the host term.
@@ -801,10 +808,14 @@ class hlthunk_launcher final : public launcher {
             // h29 adds the two halves of publish-on-behalf: `carried` counts
             // chunks that published a predecessor's word (they cost nothing),
             // and publish chunks are then only the per-queue tail signals.
-            fprintf(stderr, "[gaudi-timing] --- chunks: %llu total, %llu publish, %llu wait, %llu op ---\n",
+            // h1312: `merged` counts op chunks that carry their own wait (the
+            // folded waits); those are op chunks, not wait chunks, so `total`
+            // and `wait` fall by the same number and `op` is unchanged.
+            fprintf(stderr, "[gaudi-timing] --- chunks: %llu total, %llu publish, %llu wait, %llu op, %llu merged ---\n",
                     (unsigned long long) chunks_all_, (unsigned long long) pub_chunks_,
                     (unsigned long long) wait_chunks_,
-                    (unsigned long long) (chunks_all_ - pub_chunks_ - wait_chunks_));
+                    (unsigned long long) (chunks_all_ - pub_chunks_ - wait_chunks_),
+                    (unsigned long long) merged_chunks_);
             fprintf(stderr, "[gaudi-timing] --- publish-on-behalf: %d%s, %llu carried, %llu tail signals ---\n",
                     (int) pub_behalf_, pub_op_ ? "+op" : " (wait chunks only)",
                     (unsigned long long) behalf_chunks_, (unsigned long long) sig_tail_chunks_);
@@ -1538,6 +1549,21 @@ class hlthunk_launcher final : public launcher {
             std::vector<partition> part_list;
             part_list.reserve(parts);
 
+            // h1312: when the wait fold is active, each partition's wait chunk
+            // bytes and its O(1) content key are captured here (indexed like
+            // part_list -- the early `continue` skips both) and pushed together
+            // with that partition's op chunk in the second loop. Empty unless
+            // the knob is on and the default wait_idx regime is the one running.
+            const bool merge_wait_ctx =
+                merge_wait_ && batch_ && wait_idx_kernel_ != nullptr && !order_fence_ &&
+                !order_drv_wait_ && !order_nospin_ && !batch_sync_kernel_ && !batch_noorder_;
+            std::vector<std::vector<uint8_t>> wait_by_part;
+            std::vector<uint64_t>             wait_key_by_part;
+            if (merge_wait_ctx) {
+                wait_by_part.resize(parts);
+                wait_key_by_part.resize(parts);
+            }
+
             for (uint32_t part = 0; part < parts; part++) {
                 const uint32_t qid   = gaudi2_tpc_qid(tpc_ids_[part], 0);
                 const uint32_t dcore = gaudi2_qid_dcore(qid);
@@ -1746,7 +1772,13 @@ class hlthunk_launcher final : public launcher {
                                 fence_skips_++;  // cross-dcore / >4 producers / index overflow
                             }
                             if ((!widx.empty() || (pub_behalf_ && carry != 0)) &&
-                                !batch_push_wait_idx(qid, dcore, widx, carry)) {
+                                !batch_push_wait_idx(qid, dcore, widx, carry,
+                                                     merge_wait_ctx
+                                                         ? &wait_by_part[part_list.size()]
+                                                         : nullptr,
+                                                     merge_wait_ctx
+                                                         ? &wait_key_by_part[part_list.size()]
+                                                         : nullptr)) {
                                 return -1;
                             }
                         }
@@ -2032,6 +2064,20 @@ class hlthunk_launcher final : public launcher {
                             kernel_mail ? n_tensors + 3 : n_tensors, d.n_inputs, d.n_outputs, lay,
                             pub_va, carry);
                     if (batch_) {
+                        // h1312: a wait chunk captured for this partition (same
+                        // index as part_list) is folded into the op chunk here:
+                        // one CB of wait program + this partition's patched op
+                        // program, both 64-B aligned, wait first. The queue is a
+                        // FIFO and the merged chunk keeps wait -> op, so the
+                        // per-queue order is unchanged. A total that does not
+                        // fit the 0x2000 CB slot falls back to the two chunks.
+                        const std::vector<uint8_t> * wait_cb =
+                            (!wait_by_part.empty() && i < wait_by_part.size() &&
+                             !wait_by_part[i].empty())
+                                ? &wait_by_part[i]
+                                : nullptr;
+                        const bool fold =
+                            wait_cb != nullptr && (uint32_t) (wait_cb->size() + cb_size) <= 0x2000;
                         uint64_t pkey = tmpl_key;
                         if (img_arena_) {
                             pkey = arena_mix(pkey, p.so_addr);
@@ -2040,6 +2086,12 @@ class hlthunk_launcher final : public launcher {
                             // the CB embeds what it publishes (the carry), not
                             // its own word — fold the bytes that are in it
                             pkey = arena_mix(pkey, pub_behalf_ ? carry : pub_va);
+                            if (fold) {
+                                // the folded CB also embeds the wait program, so
+                                // its content key carries the wait's O(1) key
+                                // (the merged bytes are still verified on a hit)
+                                pkey = arena_mix(pkey, wait_key_by_part[i]);
+                            }
                         }
                         // h34: perturb the key (collision probe)
                         pkey = arena_mix(pkey, arena_seed_);
@@ -2051,8 +2103,34 @@ class hlthunk_launcher final : public launcher {
                             // flush trace can compare it with the fence chunks
                             order_launch_chunk_[p.qid].push_back((uint32_t) batch_chunks_.size());
                         }
-                        if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
-                            return -1;
+                        if (fold) {
+                            std::vector<uint8_t> merged(wait_cb->size() + cb_size);
+                            memcpy(merged.data(), wait_cb->data(), wait_cb->size());
+                            memcpy(merged.data() + wait_cb->size(), part_cb, cb_size);
+                            if (img_arena_) {
+                                // arena_push_keyed does not count its chunk;
+                                // batch_push_keyed's census lives here
+                                if (arena_push_keyed(pkey, merged.data(), merged.size(), p.qid) == 0) {
+                                    return -1;
+                                }
+                                chunks_all_++;
+                            } else if (!batch_push(merged.data(), merged.size(), p.qid)) {
+                                return -1;
+                            }
+                            merged_chunks_++;
+                        } else {
+                            if (wait_cb != nullptr) {
+                                // the folded CB would overflow the slot: push the
+                                // two chunks as today
+                                if (!batch_push(wait_cb->data(), wait_cb->size(), p.qid)) {
+                                    return -1;
+                                }
+                                order_tag('W', p.qid);
+                                wait_chunks_++;
+                            }
+                            if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
+                                return -1;
+                            }
                         }
                         // p.so_msg is fence_so_value(gen, lidx) = (gen<<8)|lidx
                         order_tag('L', p.so_msg & 0xFFu);
@@ -2982,6 +3060,13 @@ class hlthunk_launcher final : public launcher {
     const loaded_kernel * wait_idx_kernel_ = nullptr;  // merged per-queue waiter
     const loaded_kernel * wait_nop_kernel_ = nullptr;  // h28 probe A: a wait chunk that does not wait
     const loaded_kernel * signal_kernel_ = nullptr;  // TPC-side completion publish
+    // h1312: GGML_GAUDI_BATCH_MERGE_WAIT — fold a partition's wait_idx chunk
+    // into its op chunk (wait program first, each 64-B aligned), so a pass
+    // submits one CB per partition instead of two. Off by default; only the
+    // default wait_idx regime folds (order fence / driver wait / nospin / the
+    // wait_so carrier keep two chunks).
+    bool     merge_wait_     = false;
+    uint64_t merged_chunks_  = 0;  // census: op chunks that carry their wait
     bool                              order_fence_    = false;  // S26: fence gate instead of the wait chunk
     bool                              order_so_move_  = false;  // S26 §16 probe: move only so.addr
     bool                              order_fence_nowait_ = false;  // S26 probe: arm but do not wait
@@ -5062,8 +5147,14 @@ class hlthunk_launcher final : public launcher {
     // indexed words of every dep this queue still needs (kernels/wait_idx).
     // `carry` (h29) is the completion word of the previous chunk on this queue;
     // the kernel publishes it before it spins. 0 = nothing to publish.
+    // h1312: `capture`, when non-null, receives the program instead of a push;
+    // the caller folds it into the partition's op chunk (merged_chunks_).
+    // `capture_key` receives an O(1) content key over the words the program
+    // embeds, so the merged CB needs no full-buffer hash (arena hits still
+    // verify the bytes).
     bool batch_push_wait_idx(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & widx,
-                            uint64_t carry = 0) {
+                            uint64_t carry = 0, std::vector<uint8_t> * capture = nullptr,
+                            uint64_t * capture_key = nullptr) {
         // h28 probe A swaps only the kernel; the index list, the target word
         // and the chunk shape stay exactly as shipped, so the difference
         // between the two arms is the dependency and nothing else.
@@ -5107,6 +5198,29 @@ class hlthunk_launcher final : public launcher {
                           (unsigned long long) carry);
         }
         b.align_to(64);
+        if (capture != nullptr) {
+            // h1312: the caller pushes this program as the first half of the
+            // partition's op chunk. It is then one op chunk, so it is not
+            // counted as a wait chunk; the publish it carries is still counted.
+            capture->assign(b.bytes().begin(), b.bytes().end());
+            if (capture_key != nullptr) {
+                // every word this program embeds; the kernel VA and the
+                // constants are fixed, the rest are the fields below
+                uint64_t h = arena_mix(0x9E3779B97F4A7C15ull, (uint64_t) wk->device_addr);
+                h          = arena_mix(h, mail_va_);
+                h          = arena_mix(h, idx_va);
+                h          = arena_mix(h, (uint64_t) widx.size());
+                h          = arena_mix(h, batch_wait_va_);
+                h          = arena_mix(h, carry);
+                h          = arena_mix(h, wd.so.addr);
+                h          = arena_mix(h, wd.k.kernel_config);
+                *capture_key = h;
+            }
+            if (carry != 0) {
+                behalf_chunks_++;
+            }
+            return true;
+        }
         const bool pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
         if (pushed) {
             order_tag('W', qid);  // wait_idx: spins on the indexed dep words
