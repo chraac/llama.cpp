@@ -191,7 +191,13 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             }
             // The padding-only end: the switch-CQ NOP at a static list's end
             // stops a SECOND launch of it from executing (§11.200, §11.203).
-            if (ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd) == 0) {
+            // The FW command nibble MUST be 5, not the vendored header's
+            // ECB_CMD_STATIC_DESC_V2 (= 4): the card's firmware inserts
+            // SCHED_DMA_V2 = 4 and shifts STATIC_DESC_V2 -> 5, so nibble 4 is
+            // decoded as SCHED_DMA_V2 and no descriptor is fetched (§11.159,
+            // §11.180). Every card-proven arm passes 5 (ecb::kStaticDescV2Fw).
+            if (ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                         ecb::kStaticDescV2Fw) == 0) {
                 return refusef(err, "list %u: static list build failed (%u descriptors)", l, nd);
             }
             desc_total += nd;

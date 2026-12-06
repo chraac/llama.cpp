@@ -148,7 +148,11 @@ std::vector<decoded_desc> decode_static_list(const uint8_t * list) {
             off += 4;
             continue;
         }
-        if (cmd == ECB_CMD_STATIC_DESC_V2) {
+        // h1317: the FW decodes static descriptors on nibble
+        // STATIC_DESC_V2 = 5 (ecb::kStaticDescV2Fw), NOT the stale vendored
+        // ECB_CMD_STATIC_DESC_V2 (= 4, which the card's FW reads as
+        // SCHED_DMA_V2). Decode on the FW value the builder now emits.
+        if (cmd == ecb::kStaticDescV2Fw) {
             uint32_t aoff = 0;
             memcpy(&aoff, list + off + 4, sizeof(aoff));
             out.push_back({ (w0 >> 16) & 0x1FFFu, (w0 >> 29) & 0x7u, aoff, (w0 >> 8) & 0xFFu });
@@ -393,6 +397,36 @@ TEST_F(ScalStreamTest, ScalTpcPassGroupsByEngineKeepingArrayOrder) {
     EXPECT_EQ((w0 >> 16) & 0xF, 0u);             // index = RECIPE_IDX_PATCHING
     EXPECT_EQ(w1 & 0xFF, SCHED_GROUP_TPC_COMPUTE);
     EXPECT_EQ(((uint64_t) lo | ((uint64_t) hi << 32)), base);
+
+    // h1317: EVERY static descriptor's word0 carries the FW nibble 5
+    // (ecb::kStaticDescV2Fw) and never the vendored ECB_CMD_STATIC_DESC_V2
+    // (= 4), which the card's firmware decodes as SCHED_DMA_V2 and does not
+    // fetch. This is the trap that left h1314's pass submitted but never run.
+    {
+        uint32_t descs_seen = 0;
+        for (uint32_t l = 0; l < plan.n_lists; l++) {
+            const uint8_t * stat =
+                area.data() + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+            uint32_t list_size = 0;
+            memcpy(&list_size, stat, 4);
+            list_size = (list_size >> 8) & 0xFFFFFF;
+            uint32_t off = 4;
+            while (off + 8 <= list_size) {
+                uint32_t dw0 = 0;
+                memcpy(&dw0, stat + off, 4);
+                const uint32_t cmd = dw0 & 0xF;
+                if (cmd == ECB_CMD_NOP) {
+                    off += 4 + 4 * ((dw0 >> 9) & 0x7FFFFFu);
+                    continue;
+                }
+                EXPECT_EQ(cmd, ecb::kStaticDescV2Fw) << "list " << l << " descriptor nibble";
+                EXPECT_NE(cmd, ECB_CMD_STATIC_DESC_V2);
+                off += 8;
+                descs_seen++;
+            }
+        }
+        EXPECT_EQ(descs_seen, plan.n_descriptors);
+    }
 
     // per-engine, per-list bookkeeping; addresses encode chunk index
     std::vector<int> last_chunk_for_tpc(24, -1);

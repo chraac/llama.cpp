@@ -1102,7 +1102,13 @@ static void hlthunk_stub_scal_run_static_list(const uint8_t * list, uint32_t str
             off += 4;
             continue;
         }
-        if (cmd == gsc::ECB_CMD_STATIC_DESC_V2) {
+        // The engine FW decodes STATIC_DESC_V2 on nibble 5: Intel's FW inserts
+        // SCHED_DMA_V2 = 4 and shifts the rest, so the vendored enum's 4 is
+        // SCHED_DMA_V2 on the card (record §11.159, §11.180). Accept both the
+        // FW-faithful 5 (what gaudi-scal-tpc-pass now emits via
+        // ecb::kStaticDescV2Fw) and the stale vendored 4, so the stub models
+        // both builders and the shipped MME carrier stays decodable.
+        if (cmd == gsc::ECB_CMD_STATIC_DESC_V2 || cmd == 5u) {
             uint32_t addr_offset = 0;
             memcpy(&addr_offset, list + off + 4, sizeof(addr_offset));
             const uint32_t cpu_index  = (word >> 8) & 0xFF;
