@@ -694,3 +694,84 @@ TEST(GaudiEcbList, StaticList2ChunkRejectsBadGeometry) {
     EXPECT_EQ(0u, ecb::build_dynamic_ecb_list_2chunk(buf, ecb::ECB_LIST_2CHUNK_SIZE - 1));
     EXPECT_EQ(0u, ecb::build_dynamic_ecb_list_2chunk(nullptr, ecb::ECB_LIST_2CHUNK_SIZE));
 }
+
+// ---------------------------------------------------------------------------
+// h1311 — the padding-only-end variant. Byte-identical to the 2-chunk static
+// list through the last descriptor; the end is ONE switch_cq=0 NOP whose
+// padding covers the rest of the chunk (no switch-CQ NOP, no filler). This is
+// the form that lets a SECOND launch of the same list execute (record §11.200,
+// §11.203; gaudi-bringup.cpp:28102). Each test pins the md5 AND checks the end
+// structurally, so the check still fails if the form drifts when the md5 is
+// updated.
+// ---------------------------------------------------------------------------
+
+TEST(GaudiEcbList, StaticList2ChunkPadEndSingleCb) {
+    // the same MME-carrier descriptor the switch-CQ golden uses
+    const ecb::static_desc d = { 768, /*addr_index=*/0, /*addr_offset=*/0x820, CPU_ID_ALL };
+
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE];
+    ASSERT_EQ(ecb::build_static_ecb_list_2chunk_padend(buf, sizeof(buf), &d, 1, /*opcode=*/5),
+              ecb::ECB_LIST_2CHUNK_SIZE);
+
+    // identical through the last descriptor ...
+    const uint8_t head[] = {
+        0x20, 0x00, 0x01, 0x00,  // LIST_SIZE: 256, topology_start, yield OFF
+        0x05, 0xFE, 0x00, 0x03,  // desc: cmd 5, cpu 0xFE, size 768, idx 0
+        0x20, 0x08, 0x00, 0x00,  // addr_offset 0x820
+    };
+    ASSERT_EQ(0, memcmp(buf, head, sizeof(head)));
+    // ... then ONE padding NOP, switch_cq/dma/yield off, to the chunk's end
+    const uint32_t n   = 1;
+    const uint32_t off = 4 + 8 * n;  // 12
+    uint32_t       nop = 0;
+    memcpy(&nop, buf + off, sizeof(nop));
+    EXPECT_EQ(ecb_nop_word((ecb::ECB_LIST_2CHUNK_SIZE - off - 4) / 4, /*switch_cq=*/false,
+                           /*dma_completion=*/0, /*yield=*/false), nop);
+    for (uint32_t i = off + 4; i < ecb::ECB_LIST_2CHUNK_SIZE; i++) {
+        ASSERT_EQ(buf[i], 0) << "byte " << i;
+    }
+
+    char md[33];
+    ecb::md5_hex(buf, sizeof(buf), md);
+    EXPECT_STREQ("be1987f0cb4ac3f88fe422d7bd6d75f3", md);
+}
+
+TEST(GaudiEcbList, StaticList2ChunkPadEnd24) {
+    // the same descriptor pattern as the full-chunk golden, 24 of them
+    ecb::static_desc d[24];
+    for (uint32_t i = 0; i < 24; i++) {
+        d[i] = { 0x10, 0, i * 0x10, CPU_ID_ALL };
+    }
+
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE];
+    ASSERT_EQ(ecb::build_static_ecb_list_2chunk_padend(buf, sizeof(buf), d, 24), ecb::ECB_LIST_2CHUNK_SIZE);
+
+    const uint32_t n   = 24;
+    const uint32_t off = 4 + 8 * n;  // 196
+    uint32_t       nop = 0;
+    memcpy(&nop, buf + off, sizeof(nop));
+    // n = 24 -> (256 - 196 - 4)/4 = 14 padding dwords -> 0x00001C01
+    EXPECT_EQ(14u, (ecb::ECB_LIST_2CHUNK_SIZE - off - 4) / 4);
+    EXPECT_EQ(ecb_nop_word(14, /*switch_cq=*/false, /*dma_completion=*/0, /*yield=*/false), nop);
+    EXPECT_EQ(0x00001C01u, nop);
+    EXPECT_EQ(0x01u, buf[off]);
+    EXPECT_EQ(0x1Cu, buf[off + 1]);
+    EXPECT_EQ(0x00u, buf[off + 2]);
+    EXPECT_EQ(0x00u, buf[off + 3]);
+    for (uint32_t i = off + 4; i < ecb::ECB_LIST_2CHUNK_SIZE; i++) {
+        ASSERT_EQ(buf[i], 0) << "byte " << i;
+    }
+
+    char md[33];
+    ecb::md5_hex(buf, sizeof(buf), md);
+    EXPECT_STREQ("f64204f1150a06bfd9077416e49251c1", md);
+}
+
+TEST(GaudiEcbList, StaticList2ChunkPadEndRejectsBadGeometry) {
+    const ecb::static_desc d = { 768, 0, 0x820, CPU_ID_ALL };
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE];
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk_padend(buf, ecb::ECB_LIST_2CHUNK_SIZE - 1, &d, 1));
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk_padend(nullptr, ecb::ECB_LIST_2CHUNK_SIZE, &d, 1));
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk_padend(buf, sizeof(buf), &d, ecb::MAX_STATIC_DESCS_2CHUNK + 1));
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk_padend(buf, sizeof(buf), nullptr, 1));
+}

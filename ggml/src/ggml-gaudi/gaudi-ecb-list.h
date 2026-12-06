@@ -138,6 +138,15 @@ constexpr uint32_t DYNAMIC_LIST_SIZE_2CHUNK = ECB_LIST_2CHUNK_SIZE;
 uint32_t build_static_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity, const static_desc * descs,
                                       uint32_t n_descs, uint32_t opcode = ECB_CMD_STATIC_DESC_V2);
 
+// h1311 — padding-only-end variant of build_static_ecb_list_2chunk: the same
+// bytes through the last descriptor, then ONE switch_cq=0 NOP whose padding
+// covers the rest of the 256-B chunk (no switch-CQ NOP, no separate filler).
+// On the card the switch-CQ NOP at the static list's end stops a SECOND launch
+// of the same list from executing (record §11.200, §11.203). No caller yet; a
+// later unit wires it. Returns 256 or 0.
+uint32_t build_static_ecb_list_2chunk_padend(uint8_t * out, uint32_t out_capacity, const static_desc * descs,
+                                             uint32_t n_descs, uint32_t opcode = ECB_CMD_STATIC_DESC_V2);
+
 // h748 — the vendor TPC three-descriptor static list (tpc_template_gen.h:325-370):
 // descs[0..n-2] with yield=0 and the LAST descriptor (the mainExecBlob) with
 // yield=1, exactly as the vendor sets `yieldEn` only on static_desc_v2[2]. The

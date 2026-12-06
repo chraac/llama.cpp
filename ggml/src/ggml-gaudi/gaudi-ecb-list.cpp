@@ -137,6 +137,43 @@ uint32_t build_static_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity, cons
     return total;
 }
 
+// h1311 — padding-only-end variant (see gaudi-ecb-list.h). Byte-identical to
+// build_static_ecb_list_2chunk through the last descriptor; the end is ONE
+// switch_cq=0 NOP whose padding covers every remaining word of the 256-B chunk
+// (no switch-CQ NOP, no separate filler). This is the card-proved replacement
+// (gaudi-bringup.cpp:28102): the switch-CQ NOP at the static list's end is what
+// stops a SECOND launch of the same list from executing (record §11.200,
+// §11.203). The padding count is (total - off - 4)/4 (n == 30 -> off 244,
+// pad 2); the cap keeps it non-negative. No caller yet.
+uint32_t build_static_ecb_list_2chunk_padend(uint8_t * out, uint32_t out_capacity, const static_desc * descs,
+                                             uint32_t n_descs, uint32_t opcode) {
+    const uint32_t total = static_list_size_2chunk(n_descs);
+    if (out == nullptr || total == 0 || out_capacity < total || (n_descs > 0 && descs == nullptr)) {
+        return 0;
+    }
+
+    memset(out, 0, total);
+
+    put_u32(out, 0, ecb_list_size_word(total, /*topology_start=*/true, /*yield=*/false));
+
+    uint32_t off = 4;
+    for (uint32_t i = 0; i < n_descs; i++) {
+        ecb_write_static_desc(out + off, descs[i].cpu_index, descs[i].size_bytes & 0x1FFF, descs[i].addr_index,
+                              descs[i].addr_offset, /*yield=*/false);
+        // opcode overwrite (h327 mechanism), default = the vendored writer's.
+        uint32_t w0 = 0;
+        memcpy(&w0, out + off, sizeof(w0));
+        w0 = (w0 & ~0xFu) | (opcode & 0xFu);
+        memcpy(out + off, &w0, sizeof(w0));
+        off += ECB_PKT_STATIC_DESC_WORDS * 4;
+    }
+
+    // ONE padding NOP immediately after the last descriptor, switch_cq/dma/yield
+    // off; put_pad_nop emits ecb_nop_word((total - off - 4)/4, false, 0, false).
+    put_pad_nop(out, off, total);
+    return total;
+}
+
 // h748 — the vendor three-descriptor static list (tpc_template_gen.h:325-370).
 // Same 256-B two-chunk shell as build_static_ecb_list_2chunk, but the LAST
 // descriptor carries yield=1 (the vendor sets `yieldEn` only on
