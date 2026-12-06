@@ -761,6 +761,87 @@ TEST_F(ScalStreamTest, ScalTpcPassRingStreamKnob) {
     EXPECT_EQ(scal_stream::acquire(fd)->stream_id(), CCB_DEFAULT_STREAM_ID);
 }
 
+// h1317: the route knob. Unset / exactly "0" / any unknown value all keep the
+// shipped raw ccb ring; only "vendor" switches transport. Pins the default and
+// the unknown-value fallback (a named warning, not an enable).
+TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToRawRing) {
+    uint8_t  src[16] = {};
+    uint8_t  dst[16] = {};
+    uint64_t cb_handle = 0;
+    ASSERT_EQ(hlthunk_request_command_buffer(fd, 64, &cb_handle), 0);
+    uint64_t cb_va = 0;
+    ASSERT_EQ(hlthunk_get_mapped_cb_device_va_by_handle(fd, cb_handle, &cb_va), 0);
+    cb::builder b;
+    b.lin_dma((uint64_t) (uintptr_t) src, (uint64_t) (uintptr_t) dst, sizeof(src));
+    memcpy((void *) (uintptr_t) cb_handle, b.bytes().data(), b.bytes().size());
+    scal_pass_chunk chunk = { cb_va, (uint32_t) b.bytes().size(), tpc_qid(0) };
+    scal_pass_opts  opts{};
+    opts.recipe_base_va = cb_va;
+    opts.list_home      = scal_pass_list_home::ecb_area;  // no operand shim on the stub
+
+    EXPECT_EQ(std::string(scal_pass_route_name(scal_pass_route::raw_ring)), "raw_ring");
+    EXPECT_EQ(std::string(scal_pass_route_name(scal_pass_route::vendor)), "vendor");
+
+    unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+    std::string        err;
+    scal_tpc_pass_plan plan;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan)) << err;
+    EXPECT_EQ(plan.route, scal_pass_route::raw_ring);
+    EXPECT_STREQ(plan.stream_name, "");
+    scal_stream * ss = scal_stream::acquire(fd);
+    ASSERT_NE(ss, nullptr);
+    EXPECT_TRUE(ss->registered());
+    EXPECT_EQ(ss->stream_id(), CCB_DEFAULT_STREAM_ID);
+    EXPECT_GT(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
+
+    // an unknown value is a named warning + the raw ring, never vendor
+    setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "bogus", 1);
+    scal_tpc_pass_plan plan2;
+    err.clear();
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan2)) << err;
+    EXPECT_EQ(plan2.route, scal_pass_route::raw_ring);
+    unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+}
+
+// h1317: the vendor route refuses by name when there is no scal handle (the CI
+// stub has no scal_init and no libscal compute0). It must not register the raw
+// ring, submit a packet, or run a descriptor.
+TEST_F(ScalStreamTest, ScalTpcPassVendorRouteRefusesWithoutShim) {
+    uint8_t  src[16] = {};
+    uint8_t  dst[16] = {};
+    uint64_t cb_handle = 0;
+    ASSERT_EQ(hlthunk_request_command_buffer(fd, 64, &cb_handle), 0);
+    uint64_t cb_va = 0;
+    ASSERT_EQ(hlthunk_get_mapped_cb_device_va_by_handle(fd, cb_handle, &cb_va), 0);
+    cb::builder b;
+    b.lin_dma((uint64_t) (uintptr_t) src, (uint64_t) (uintptr_t) dst, sizeof(src));
+    memcpy((void *) (uintptr_t) cb_handle, b.bytes().data(), b.bytes().size());
+    scal_pass_chunk chunk = { cb_va, (uint32_t) b.bytes().size(), tpc_qid(0) };
+    scal_pass_opts  opts{};
+    opts.recipe_base_va = cb_va;
+    opts.list_home      = scal_pass_list_home::ecb_area;  // isolate the vendor refusal
+
+    setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "vendor", 1);
+    std::string        err;
+    scal_tpc_pass_plan plan;
+    EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan));
+    unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+
+    EXPECT_NE(err.find("vendor route"), std::string::npos) << err;
+    EXPECT_NE(err.find("GGML_GAUDI_SCAL_OPERANDS"), std::string::npos) << err;
+    // the plan reports the route it selected ...
+    EXPECT_EQ(plan.route, scal_pass_route::vendor);
+    EXPECT_STREQ(plan.stream_name, "compute0");
+
+    // ... and the refusal is neither a ring registration nor a submit nor a run.
+    scal_stream * ss = scal_stream::acquire(fd);
+    ASSERT_NE(ss, nullptr);
+    EXPECT_FALSE(ss->registered());
+    EXPECT_EQ(ss->stream_id(), CCB_DEFAULT_STREAM_ID);
+    EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
+    EXPECT_EQ(api.count(), 0u);
+}
+
 TEST_F(ScalStreamTest, SubmitRejectsUnregisteredStream) {
     scal_stream * ss = scal_stream::acquire(fd);
     ASSERT_NE(ss, nullptr);

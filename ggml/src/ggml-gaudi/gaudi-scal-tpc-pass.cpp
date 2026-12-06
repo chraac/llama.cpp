@@ -103,6 +103,25 @@ uint32_t pass_ring_stream_id() {
     return CCB_DEFAULT_STREAM_ID;
 }
 
+// h1317: GGML_GAUDI_SCAL_PASS_ROUTE selects the submit transport. Unset, empty
+// or exactly "0" -> the raw ccb ring (today's behaviour). "vendor" -> the
+// vendor's own scal_stream_submit on compute0 (the card-proven route for this
+// program shape, §11.213). Any other value is a named warning and the raw ring.
+// A string compare, not env_on (which reads "0" as ON). Read per submit because
+// the route is a per-pass decision, not a hot path.
+scal_pass_route pass_submit_route() {
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+        return scal_pass_route::raw_ring;
+    }
+    if (std::strcmp(v, "vendor") == 0) {
+        return scal_pass_route::vendor;
+    }
+    GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_ROUTE='%s' "
+                  "(want 'vendor', or unset/empty/0 for the raw ring); keeping the raw ring\n", v);
+    return scal_pass_route::raw_ring;
+}
+
 constexpr uint32_t kRecipeIndex = RECIPE_IDX_PATCHING;  // 0; index 6 faults (§11.200)
 constexpr uint32_t kDescSizeMax = 0x1FFF;               // STATIC_DESC_V2's 13-bit field
 // One list never carries more descriptors than there are engines (a repeated
@@ -305,6 +324,10 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // default; the knob forces the pre-h1317 ECB area for the A/B control.
     const scal_pass_list_home home =
         knob_uses_ecb_area() ? scal_pass_list_home::ecb_area : o.list_home;
+    // h1317: the submit transport. raw_ring is shipped; `vendor` routes the
+    // program through the vendor's scal_stream_submit on compute0 (the
+    // card-proven route for this shape). The list home and staging are common.
+    const scal_pass_route route = pass_submit_route();
 
     // Validate/build FIRST: a refused pass writes no list, stages nothing,
     // registers no ring, reads no sync object and submits nothing. For the
@@ -375,22 +398,33 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // raw ring's default (31) is outside every configured compute set. The
     // knob lets the ring follow a configured compute stream.
     plan.stream_id = pass_ring_stream_id();
+    // h1317: the route the submit used. The vendor route submits on scal's
+    // named compute0 stream, so it reports that name; the raw ring has no
+    // named scal stream and leaves it empty.
+    plan.route       = route;
+    plan.stream_name = route == scal_pass_route::vendor ? "compute0" : "";
 
     if (plan_out != nullptr) {
         *plan_out = plan;
     }
 
-    if (!ss->registered() || ss->stream_id() != plan.stream_id) {
-        if (ss->registered()) {
-            ss->unregister_ring();  // the old ccb entry must not stay pointing at our ring
+    // The raw ccb ring is registered only for the raw_ring route. In vendor
+    // mode the vendor's own stream API fetches the program; registering our
+    // ring would change the stream the FW polls and is exactly the route the
+    // card proved dead (§11.213).
+    if (route == scal_pass_route::raw_ring) {
+        if (!ss->registered() || ss->stream_id() != plan.stream_id) {
+            if (ss->registered()) {
+                ss->unregister_ring();  // the old ccb entry must not stay pointing at our ring
+            }
+            std::string reg_err;
+            if (!ss->register_ring(plan.stream_id, &reg_err)) {
+                return refusef(err, "scal ring registration at stream %u failed: %s", plan.stream_id,
+                               reg_err.empty() ? "(no reason reported)" : reg_err.c_str());
+            }
         }
-        std::string reg_err;
-        if (!ss->register_ring(plan.stream_id, &reg_err)) {
-            return refusef(err, "scal ring registration at stream %u failed: %s", plan.stream_id,
-                           reg_err.empty() ? "(no reason reported)" : reg_err.c_str());
-        }
+        GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: ring stream %u\n", plan.stream_id);
     }
-    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: ring stream %u\n", plan.stream_id);
 
     // The completion seed MUST be read before the submit: an increment that
     // lands first is already counted by the seed, and seed + delta would then
@@ -403,14 +437,27 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         }
     }
 
-    std::string submit_err;
-    if (!ss->submit_packet(program, plan.program_bytes, &submit_err)) {
-        return refusef(err, "scal submit failed: %s",
-                       submit_err.empty() ? "(no reason reported)" : submit_err.c_str());
+    if (route == scal_pass_route::vendor) {
+        // The vendor route: lay the program at the compute0 command buffer's
+        // cumulative pi and call scal_stream_submit (SCAL_STREAM's own API). It
+        // neither registers the raw ring nor rings the ACP PI doorbell.
+        std::string vendor_err;
+        if (!ss->submit_vendor_program(program, plan.program_bytes, &vendor_err)) {
+            return refusef(err, "vendor compute0 submit failed: %s",
+                           vendor_err.empty() ? "(no reason reported)" : vendor_err.c_str());
+        }
+    } else {
+        std::string submit_err;
+        if (!ss->submit_packet(program, plan.program_bytes, &submit_err)) {
+            return refusef(err, "scal submit failed: %s",
+                           submit_err.empty() ? "(no reason reported)" : submit_err.c_str());
+        }
     }
-    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches, program %u B, lists %u B home=%s staged=%u B\n",
+    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches, program %u B, lists %u B home=%s staged=%u B "
+                   "via %s%s%s\n",
                    plan.n_lists, plan.program_bytes, plan.area_bytes, scal_pass_list_home_name(plan.list_home),
-                   plan.staged_bytes);
+                   plan.staged_bytes, scal_pass_route_name(plan.route),
+                   plan.stream_name[0] != '\0' ? " " : "", plan.stream_name);
 
     if (o.expected_delta == 0) {
         return true;

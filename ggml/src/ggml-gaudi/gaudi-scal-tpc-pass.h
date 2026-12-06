@@ -84,6 +84,20 @@ inline const char * scal_pass_list_home_name(scal_pass_list_home h) {
     return h == scal_pass_list_home::ecb_area ? "ecb_area" : "scal_dram";
 }
 
+// h1317: which transport delivers the scheduler program. `raw_ring` is the
+// shipped route (register_ring + submit_packet: our ccb ring and the ACP PI
+// doorbell); the card proved it does not deliver this barrier-less TPC program
+// (§11.213 U7), while the vendor's own scal_stream_submit on compute0 retires
+// the identical program (U0–U3, U6). `vendor` keeps the same lists, program
+// bytes, list home and SO wait, and only changes the route.
+// GGML_GAUDI_SCAL_PASS_ROUTE=vendor selects it; unset/empty/exactly "0" is
+// raw_ring (the default), and any other value is a named warning + raw_ring.
+enum class scal_pass_route { raw_ring, vendor };
+
+inline const char * scal_pass_route_name(scal_pass_route r) {
+    return r == scal_pass_route::vendor ? "vendor" : "raw_ring";
+}
+
 struct scal_pass_opts {
     uint64_t            recipe_base_va;  // the SRAM arena base cb_va values are offsets from
     uint32_t            sob_addr;        // 32-bit sync-object address the completion poll reads
@@ -122,6 +136,11 @@ struct scal_tpc_pass_plan {
     // it from GGML_GAUDI_SCAL_PASS_STREAM (unset/empty -> CCB_DEFAULT_STREAM_ID);
     // the hook prints it. A pure build reports the default.
     uint32_t stream_id = CCB_DEFAULT_STREAM_ID;
+    // h1317: the route the submit used (raw_ring / vendor) and the scal stream
+    // name the vendor route submits on ("compute0"; empty for the raw ring,
+    // which has no named scal stream). The pure build reports raw_ring / "".
+    scal_pass_route route       = scal_pass_route::raw_ring;
+    const char *    stream_name = "";
 };
 
 // Validate, group, build every list pair into `list_area` and the ONE scheduler
@@ -138,7 +157,9 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
 // the list home from `o.list_home` (overridden to ecb_area by
 // GGML_GAUDI_SCAL_PASS_LIST_HOME=ecb), builds through scal_tpc_pass_build,
 // stages the lists into the scal-DRAM home when that home is selected, submits
-// the program with ONE submit_packet, then polls `sob_addr` until it has gained
+// the program (`raw_ring`: ONE submit_packet on our ccb ring; `vendor`: the
+// vendor's scal_stream_submit on compute0, selected by
+// GGML_GAUDI_SCAL_PASS_ROUTE=vendor), then polls `sob_addr` until it has gained
 // `expected_delta` (or `timeout_us` elapses; `expected_delta == 0` submits and
 // returns without waiting). Returns false with a named reason on any refusal or
 // timeout — including an unavailable operand shim or scal copy transport, which

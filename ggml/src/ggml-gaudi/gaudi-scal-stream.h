@@ -54,6 +54,10 @@ namespace ggml::gaudi {
 
 class sched_arc_debug;  // gaudi-sched-arc.h: the per-fd SET_MODE refcount
 
+// h1317: the vendor compute0 submit route's state (gaudi-scal-stream.cpp). Held
+// opaquely by scal_stream so the header need not expose the scal ABI structs.
+struct scal_vendor_route;
+
 // Production sched_registers_t snapshot (vendor/scal/gaudi2_stream_pkts.h for
 // the offsets). Values are whatever the ARC has in DCCM right now.
 struct scal_fw_state {
@@ -152,6 +156,21 @@ class scal_stream {
     // and ring the PI doorbell. `size` must be a dword multiple, <= 256.
     bool submit_packet(const void * pkt, uint32_t size, std::string * err = nullptr);
 
+    // ---- h1317: the vendor's own compute0 submit route ---------------------
+    // Submit ONE scheduler program through the vendor's SCAL_STREAM API instead
+    // of the raw ccb ring: lazily get scal's `compute0` stream, allocate ONE
+    // 64 KiB `host_shared` command buffer, bind it with
+    // scal_stream_set_commands_buffer ONCE (a second binding strands the FW's
+    // consumer index — trap 63), read scal_stream_get_info for the command /
+    // submission alignment, then lay `program` at the cumulative pi (NOP-padding
+    // across a command window or the ring end) and call scal_stream_submit. The
+    // buffer and stream handle belong to THIS object and are released by
+    // teardown() while scal is alive; teardown() skips the free when the
+    // session has already been erased (never free after scal_destroy). Returns
+    // false with a named reason when scal_init has not run, libscal lacks the
+    // stream symbols, or host_shared / compute0 is unavailable.
+    bool submit_vendor_program(const void * program, uint32_t program_bytes, std::string * err = nullptr);
+
     // zero the ccb entry and doorbell back to 0 (best effort; a stuck CS or a
     // driver reload is the only hard reset)
     void unregister_ring();
@@ -170,6 +189,7 @@ class scal_stream {
 
     bool init(std::string * err);
     void teardown();
+    void vendor_teardown();  // h1317: reclaim the vendor compute0 route state
     void ring_write(uint32_t ring_offset, const void * src, uint32_t size);
 
     int      fd_;
@@ -209,6 +229,11 @@ class scal_stream {
     uint64_t list_home_va_    = 0;        // device VA the staging copy writes
     uint32_t list_home_core_  = 0;        // 32-bit core address the dispatch carries
     uint32_t list_home_bytes_ = 0;        // its size (a repeated ask must fit)
+
+    // h1317: the vendor compute0 route state. nullptr until the first vendor
+    // submit; deleted by vendor_teardown(), which frees its 64 KiB buffer while
+    // scal is alive (same rule as list_home_buf_).
+    scal_vendor_route * vendor_ = nullptr;
 
     uint32_t pi_ = 0;  // cumulative ring byte position (mod ring_size)
     scal_fw_state fw_;

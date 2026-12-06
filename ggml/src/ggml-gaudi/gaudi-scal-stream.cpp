@@ -379,6 +379,11 @@ void scal_stream::teardown() {
         list_home_core_  = 0;
         list_home_bytes_ = 0;
     }
+    // h1317: reclaim the vendor compute0 route state (its 64 KiB host_shared
+    // command buffer) on the same rule — free while the shim (scal) is alive,
+    // skip when the session has already been erased; never free after
+    // scal_destroy.
+    vendor_teardown();
     ring_ = nullptr;
     ecb_area_ = nullptr;
 #if defined(__unix__) || defined(__APPLE__)
@@ -1164,6 +1169,168 @@ constexpr uint64_t kScalCopyTimeoutUs = 5000000;   // 5 s, the rungs' budget
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// h1317: the vendor compute0 submit route (GGML_GAUDI_SCAL_PASS_ROUTE=vendor).
+// The card proved the raw ccb ring does not deliver the pass's barrier-less TPC
+// program (§11.213 U7), while scal_stream_submit on compute0 retires it
+// (§11.206/§11.209 U0–U3, §11.212 U6). This mirrors scal_copy / scal_mme_stream's
+// proven open shape: the vendor ABI, ONE host_shared 64 KiB command buffer bound
+// once, and a submit at the cumulative pi.
+// ---------------------------------------------------------------------------
+struct scal_vendor_route {
+    void *    sh  = nullptr;   // scal_handle_t (borrowed from the operands shim)
+    void *    hp  = nullptr;   // host_shared scal_pool_handle_t
+    void *    st  = nullptr;   // scal compute0 stream handle
+    void *    ccb = nullptr;   // the 64 KiB command buffer
+    uint8_t * host          = nullptr;  // its host address
+    uint32_t  core_address  = 0;
+    uint32_t  cmd_align     = 0;  // scal_stream_info_t.command_alignment
+    uint32_t  sub_align     = 0;  // scal_stream_info_t.submission_alignment
+    uint64_t  off           = 0;  // cumulative published bytes (pi)
+    int (*free_buf)(void *) = nullptr;
+    int (*setbuf)(void *, void *) = nullptr;
+    int (*submit)(void *, unsigned, unsigned) = nullptr;
+};
+
+void scal_stream::vendor_teardown() {
+    if (vendor_ == nullptr) {
+        return;
+    }
+    // Free while scal is alive. The device dtor clears the session's scal pointer
+    // before scal_destroy, so a null scal() means skip the free (the same rule
+    // list_home_buf_ follows — the pool dies with the context).
+    if (vendor_->ccb != nullptr && vendor_->free_buf != nullptr) {
+        hlthunk_session * sess = gaudi_session_peek(fd_);
+        if (sess != nullptr && sess->scal() != nullptr) {
+            vendor_->free_buf(vendor_->ccb);
+        }
+    }
+    delete vendor_;
+    vendor_ = nullptr;
+}
+
+bool scal_stream::submit_vendor_program(const void * program, uint32_t program_bytes, std::string * err) {
+    if (!ready_) {
+        set_err(err, "vendor route: the scal stream is not initialized");
+        return false;
+    }
+    if (program == nullptr || program_bytes == 0 || (program_bytes & 3) != 0) {
+        set_err(err, "vendor route: program must be a non-empty dword multiple");
+        return false;
+    }
+    // The scal handle is borrowed from the per-fd operand shim (scal_init runs
+    // under GGML_GAUDI_SCAL_OPERANDS). Refuse by name, never fall back.
+    hlthunk_session * sess = gaudi_session_peek(fd_);
+    scal_operands *   ops  = sess != nullptr ? sess->scal() : nullptr;
+    void *            sh   = ops != nullptr ? ops->scal_handle() : nullptr;
+    if (sh == nullptr) {
+        set_err(err, "vendor route needs the scal operand shim (set GGML_GAUDI_SCAL_OPERANDS=1 so scal_init runs)");
+        return false;
+    }
+
+    if (vendor_ == nullptr) {
+        void * lib = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
+        if (lib == nullptr) {
+            set_err(err, "vendor route: libscal.so not loadable");
+            return false;
+        }
+        std::unique_ptr<scal_vendor_route> v(new scal_vendor_route());
+        v->sh = sh;
+        auto sym = [&](const char * n) -> void * { return dlsym(lib, n); };
+        auto alloc_buf   = (int (*)(void *, uint64_t, void **)) sym("scal_allocate_buffer");
+        auto buf_info    = (int (*)(void *, scal_buffer_info_c *)) sym("scal_buffer_get_info");
+        auto get_stream  = (int (*)(void *, const char *, void **)) sym("scal_get_stream_handle_by_name");
+        auto stream_info = (int (*)(void *, scal_stream_info_c *)) sym("scal_stream_get_info");
+        auto get_pool    = (int (*)(void *, const char *, void **)) sym("scal_get_pool_handle_by_name");
+        v->free_buf      = (decltype(v->free_buf)) sym("scal_free_buffer");
+        v->setbuf        = (decltype(v->setbuf)) sym("scal_stream_set_commands_buffer");
+        v->submit        = (decltype(v->submit)) sym("scal_stream_submit");
+        if (alloc_buf == nullptr || buf_info == nullptr || get_stream == nullptr || stream_info == nullptr ||
+            get_pool == nullptr || v->free_buf == nullptr || v->setbuf == nullptr || v->submit == nullptr) {
+            set_err(err, "vendor route: libscal.so lacks the compute0 stream symbols");
+            return false;
+        }
+        if (get_pool(sh, "host_shared", &v->hp) != 0 || v->hp == nullptr) {
+            set_err(err, "vendor route: host_shared pool unavailable");
+            return false;
+        }
+        if (get_stream(sh, "compute0", &v->st) != 0 || v->st == nullptr) {
+            set_err(err, "vendor route: compute0 stream not found");
+            return false;
+        }
+        scal_buffer_info_c bi{};
+        scal_stream_info_c si{};
+        if (alloc_buf(v->hp, kScalCcbBytes, &v->ccb) != 0 || v->ccb == nullptr ||
+            buf_info(v->ccb, &bi) != 0 || bi.host_address == nullptr) {
+            if (v->ccb != nullptr) {
+                v->free_buf(v->ccb);  // the pool dies with scal; do not leak a refused open
+            }
+            set_err(err, "vendor route: compute0 64 KiB command buffer allocation failed");
+            return false;
+        }
+        v->host         = (uint8_t *) bi.host_address;
+        v->core_address = bi.core_address;
+        memset(v->host, 0, kScalCcbBytes);
+        // Bind EXACTLY ONCE. setStreamBuffer writes only ccb_addr/ccb_size and
+        // does NOT reset the firmware's per-stream consumer index; a second
+        // binding strands every later submit on a stale index (trap 63).
+        if (v->setbuf(v->st, v->ccb) != 0 || stream_info(v->st, &si) != 0) {
+            v->free_buf(v->ccb);
+            set_err(err, "vendor route: compute0 set_commands_buffer/get_info failed");
+            return false;
+        }
+        v->cmd_align = si.command_alignment;
+        v->sub_align = si.submission_alignment;
+        v->off       = 0;
+        vendor_      = v.release();
+        GGML_LOG_INFO("ggml-gaudi: scal-stream: vendor route ready (compute0 sub_align %u cmd_align %u, ccb core "
+                      "0x%08x)\n", vendor_->sub_align, vendor_->cmd_align, vendor_->core_address);
+    }
+
+    scal_vendor_route & v         = *vendor_;
+    uint8_t *           P         = v.host;
+    const uint32_t      align     = v.cmd_align ? v.cmd_align : 256u;
+    const uint32_t      sub_align = v.sub_align ? v.sub_align : 1u;
+    const uint32_t      start     = (uint32_t) (v.off % kScalCcbBytes);
+    uint32_t            w         = start;
+    // A command may not cross an FW buffer (command_alignment): pad a sched NOP
+    // to the next window when the program would straddle one.
+    if ((w % align) + program_bytes > align) {
+        const uint32_t rem = align - (w % align);
+        memset(P + w, 0, rem);
+        if (rem >= 4) {
+            const uint32_t nop = sched_nop_word((rem - 4) / 4);
+            memcpy(P + w, &nop, 4);
+        }
+        w += rem;
+    }
+    w %= kScalCcbBytes;
+    if (w + program_bytes > kScalCcbBytes) {  // pad to the ring end if the program crosses it
+        const uint32_t rem = kScalCcbBytes - w;
+        memset(P + w, 0, rem);
+        if (rem >= 4) {
+            const uint32_t nop = sched_nop_word((rem - 4) / 4);
+            memcpy(P + w, &nop, 4);
+        }
+        w = 0;
+    }
+    memcpy(P + w, program, program_bytes);
+    w += program_bytes;
+    w %= kScalCcbBytes;
+    v.off += (w >= start) ? (w - start) : (kScalCcbBytes - start + w);
+
+    const int rc = v.submit(v.st, (unsigned) v.off, sub_align);
+    if (rc != 0) {
+        GGML_LOG_WARN("ggml-gaudi: scal-stream: vendor compute0 submit rc=%d (%u B at pi %llu)\n", rc,
+                      program_bytes, (unsigned long long) v.off);
+        set_err(err, "vendor compute0 submit was rejected");
+        return false;
+    }
+    GGML_LOG_DEBUG("ggml-gaudi: scal-stream: vendor compute0 submitted %u B at pi %llu\n", program_bytes,
+                   (unsigned long long) v.off);
+    return true;
+}
+
 struct scal_copy::impl {
     void * sh = nullptr;   // scal_handle_t (borrowed from the operands shim)
     void * hp = nullptr;   // host_shared scal_pool_handle_t
@@ -1877,6 +2044,12 @@ std::unique_ptr<scal_copy> scal_copy::open(void *, std::string * err) {
 }
 bool scal_copy::h2d(uint64_t, const void *, size_t) { return false; }
 bool scal_copy::d2h(void *, uint64_t, size_t) { return false; }
+
+void scal_stream::vendor_teardown() {}
+bool scal_stream::submit_vendor_program(const void *, uint32_t, std::string * err) {
+    set_err(err, "the vendor compute0 route needs a unix host");
+    return false;
+}
 
 bool scal_cg_seed_compute(int, uint64_t *, std::string * err) {
     set_err(err, "the scal completion group needs a unix host");
