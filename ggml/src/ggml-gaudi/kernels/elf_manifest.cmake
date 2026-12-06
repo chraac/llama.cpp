@@ -314,6 +314,9 @@ set(ELF_MANIFEST_ROWS
     "gemv_stream|1|0|-||-1||||1"
     "gemv_wsel|1|0|-||-1||||1"
     "get_rows_f32|1|1|generic|get_rows_f32|31|ggml_get_rows_f32|instantiate_get_rows_f32||1"
+    # h1317 Item 7: the sequence-read probe (kernels/tests/). Card-only, loaded
+    # by name from the h696_mixed rung's GAUDI_H1222_UNIT 8..15 arms.
+    "h1317_seqprobe|1|0|-||-1||||1"
     "i8_pack_blk128|0|0|-||-1||||1"
     "imac_probe|1|0|-||-1||||1"
     "k35_probe|1|1|generic|k35_probe|37|ggml_k35_probe|instantiate_k35_probe||1"

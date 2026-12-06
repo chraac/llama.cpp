@@ -27071,6 +27071,19 @@ int rung_h696_mixed() {
     constexpr uint32_t B2B_CSTAT_OFF    = 0x19300u;  // C static  (256 B, padding-only end)
     constexpr uint32_t B2B_CCBS_OFF     = 0x19400u;  // consumer engine CBs (24 x 0x800, ends at 0x25400)
     constexpr uint32_t B2B_CCB_STRIDE   = 0x800u;    // the producer CBs' stride
+    // h1317 Item 7: the sequence-read probe. Its two command-buffer slots sit
+    // above the B2B consumer CBs (which end at 0x25400) in the same recipe
+    // region the proven U0 arm fetches from. The word buffer is a separate
+    // hbm_shared allocation, written by the scal copy transport.
+    constexpr uint32_t PROBE_CB_OFF      = 0x26000u;
+    constexpr uint32_t PROBE_CB2_OFF     = 0x27000u;
+    constexpr uint32_t PROBE_BUF_BYTES   = 0x50000u;
+    constexpr uint32_t PROBE_SEQ_OFF     = 0x0000u;  // fixed sequence line (64 B)
+    constexpr uint32_t PROBE_MAIL0_OFF   = 0x0040u;
+    constexpr uint32_t PROBE_MAIL1_OFF   = 0x0080u;
+    constexpr uint32_t PROBE_MODE_OFF    = 0x00C0u;
+    constexpr uint32_t PROBE_FRESH_OFF   = 0x1000u;  // shape 15: one fresh 256-B line per iteration
+    constexpr uint32_t PROBE_FRESH_STRIDE = 0x100u;
 
     const char * cell_env = getenv("GAUDI_H696_CELL");
     const std::string cell = cell_env != nullptr && cell_env[0] != '\0' ? cell_env : std::string("mix");
@@ -27457,10 +27470,24 @@ int rung_h696_mixed() {
     // The unit's OWN submit wrapper (scal_tpc_pass_submit) is deliberately NOT
     // called: only its pure builder produces the bytes.
     const uint32_t unit_arm = env_u32("GAUDI_H1222_UNIT", 0u);
+    // h1317 Item 7: units 8..15 are the sequence-read probe shapes (one arm per
+    // shape, the shape number == the knob value). They reuse the scal stream,
+    // the recipe region and the unit's build/submit path but run their own
+    // N-iteration loop and never submit the rung's program.
+    const bool     unit_probe = unit_arm >= 8u;
     const char *   unit_name = unit_arm == 1u ? "U0" : unit_arm == 2u ? "U1"
                              : unit_arm == 3u ? "U2" : unit_arm == 4u ? "U3"
                              : unit_arm == 5u ? "U5" : unit_arm == 6u ? "U6"
-                             : unit_arm == 7u ? "U7" : "-";
+                             : unit_arm == 7u ? "U7" : unit_arm == 8u ? "U8"
+                             : unit_arm == 9u ? "U9" : unit_arm == 10u ? "U10"
+                             : unit_arm == 11u ? "U11" : unit_arm == 12u ? "U12"
+                             : unit_arm == 13u ? "U13" : unit_arm == 14u ? "U14"
+                             : unit_arm == 15u ? "U15" : "-";
+    // h1317 Item 7: the probe arms take their iteration count from the same
+    // GAUDI_H696_REPS knob (already card-classified), with the probe default of
+    // 500 when it is unset. The rung's own launch loop is bypassed for them.
+    const char * reps_env = getenv("GAUDI_H696_REPS");
+    const bool   reps_set = reps_env != nullptr && reps_env[0] != '\0';
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -27473,8 +27500,8 @@ int rung_h696_mixed() {
         printf("[H696 FAIL] GAUDI_H696_TPC_SO_INDEX must be <= 0xFFF\n");
         return 2;
     }
-    if (reps < 1u || reps > 8u) {
-        printf("[H696 FAIL] GAUDI_H696_REPS must be 1..8 — no submit made\n");
+    if (reps < 1u || (unit_probe ? reps > 1000u : reps > 8u)) {
+        printf("[H696 FAIL] GAUDI_H696_REPS must be 1..8 (1..1000 for the sequence probe) — no submit made\n");
         return 2;
     }
     if (h2d > 1u) {
@@ -27568,8 +27595,9 @@ int rung_h696_mixed() {
     // Arm U7 (knob 7): the proven U0 pass through the unit's OWN submit route
     // (register_ring + submit_packet + the ACP PI doorbell), not the rung's
     // compute0 submit — the last structural difference from production.
-    if (unit_arm > 7u) {
-        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..7 (U0..U3, U5, U6, U7) — no submit made\n");
+    if (unit_arm > 15u) {
+        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..15 (U0..U3, U5, U6, U7, "
+               "and the sequence-probe shapes U8..U15) — no submit made\n");
         return 2;
     }
     if (unit_arm != 0u) {
@@ -27582,13 +27610,15 @@ int rung_h696_mixed() {
                    "must be 0 — no submit made\n");
             return 2;
         }
-        if (tpc_form != 1u || tpc_cpus != 24u || reps != 1u || tpc_pad != 0u) {
-            printf("[H696 FAIL] GAUDI_H1222_UNIT needs FORM=1, CPUS=24, PAD=0, REPS=1 — no submit made\n");
+        if (tpc_form != 1u || tpc_cpus != 24u || (!unit_probe && reps != 1u) || tpc_pad != 0u) {
+            printf("[H696 FAIL] GAUDI_H1222_UNIT needs FORM=1, CPUS=24, PAD=0%s — no submit made\n",
+                   unit_probe ? "" : ", REPS=1");
             return 2;
         }
-        if (barriers != 1u || wait != 1u || tpc_so_index == 0u || tpc_so_msg != 0x80000001u) {
-            printf("[H696 FAIL] GAUDI_H1222_UNIT needs BARRIERS=1, WAIT=1, SO_INDEX>0, SO_MSG=0x80000001 — "
-                   "no submit made\n");
+        if ((!unit_probe && (barriers != 1u || wait != 1u)) || tpc_so_index == 0u ||
+            tpc_so_msg != 0x80000001u || (unit_probe && tpc_so_index >= 0xFFFu)) {
+            printf("[H696 FAIL] GAUDI_H1222_UNIT needs %sSO_INDEX in 1..%u, SO_MSG=0x80000001 — "
+                   "no submit made\n", unit_probe ? "" : "BARRIERS=1, WAIT=1, ", unit_probe ? 0xFFEu : 0xFFFu);
             return 2;
         }
     }
@@ -27688,12 +27718,13 @@ int rung_h696_mixed() {
     };
     auto finish = [&](int rc) {
         if (sh != nullptr) {
-            // h1317 Item 3 (U7): the unit's own submit route created the
-            // session's scal_stream (raw ring + ECB maps) and bound the borrowed
-            // shim. Destroy the session while scal is alive (the device-dtor
-            // ordering), then drop the borrow, THEN scal_destroy — a stream
-            // teardown after scal_destroy would be UB.
-            if (unit_arm == 7u) {
+            // h1317 Item 3 (U7) / Item 7 (U8..U15): the unit's own submit
+            // route / the probe's build-submit path created the session's
+            // scal_stream (raw ring + ECB maps), the session's scal copy
+            // transport and the borrowed shim. Destroy the session while scal
+            // is alive (the device-dtor ordering), then drop the borrow, THEN
+            // scal_destroy — a stream teardown after scal_destroy would be UB.
+            if (unit_arm == 7u || unit_probe) {
                 gaudi_session_release(fd);
                 unit_ops.reset();
             }
@@ -28454,7 +28485,9 @@ int rung_h696_mixed() {
         // h1311 C1 round 2: the two back-to-back lists and the consumer engine
         // command buffers. h1317 Item 1: the unit arms reuse this consumer CB
         // build but let scal_tpc_pass_build write their lists and program.
-        if (b2b_forms != 0u || unit_arm != 0u) {
+        // h1317 Item 7: the sequence-probe arms build their own one-engine CBs
+        // below, so this two-list apparatus is bypassed for them.
+        if (b2b_forms != 0u || (unit_arm != 0u && !unit_probe)) {
             // The consumer command buffer is the producer's proven form-1 body
             // (msg barriers, tpc_cmd, execute, trailing switch NOP) with
             // tensors[0] = the producer's destination slice and tensors[2] =
@@ -28844,6 +28877,167 @@ int rung_h696_mixed() {
         return true;
     };
 
+    // ---- h1317 Item 7: the sequence-read probe ------------------------------
+    // Units 8..15 run N iterations of: write the sequence word externally with
+    // the scal copy transport (completion waited), stage the pass's lists with
+    // the same transport (scal_tpc_pass_submit), submit ONE program whose lists
+    // are all on qid 20 in program order, wait the chunk sync objects (never
+    // the probe's word), copy the witness back and compare it with i + 1.
+    //
+    // The probe command buffers live in the proven recipe region; the word
+    // buffer (sequence line, two witness slots, the mode line and shape 15's
+    // fresh lines) is an hbm_shared allocation written by the scal copy
+    // transport. Function scope: the run block below returns before section 6.
+    uint64_t probe_word_va = 0, probe_kern_va = 0;
+    uint64_t probe_seq_va = 0, probe_mail0_va = 0, probe_mail1_va = 0, probe_mode_va = 0;
+    uint64_t probe_cb1_va = 0, probe_cb2_va = 0;
+    uint32_t probe_cb1_size = 0, probe_cb2_size = 0;
+    uint32_t probe_shape = 0, probe_mode = 0;
+    uint32_t probe_iters = 1;
+    bool     probe_stage_ok = true;
+    // One-engine form-1 command buffer for the probe body: the three tensor
+    // records (word, value, mode), the descriptor's sync object + non-tensor
+    // block, tpc_cmd with an engine barrier, tpc_execute and the closing NOP.
+    // Same bytes as the rung's proven build_form1_cb; only the three tensor
+    // bases and the sync-object index move.
+    auto build_probe_cb = [&](uint64_t word_va, uint64_t value_va, uint32_t so_index) -> std::vector<uint8_t> {
+        tpc::desc d = {};
+        d.tensors[0] = tpc::make_tensor_1d(word_va, 1, 4);
+        d.tensors[1] = tpc::make_tensor_1d(value_va, 1, 4);
+        d.tensors[2] = tpc::make_tensor_1d(probe_mode_va, 1, 4);
+        d.so.message = tpc_so_msg;
+        d.so.addr    = (uint32_t) (smsync::sob_addr(0u, so_index) & 0xFFFFFFFFull);
+        d.k.kernel_base_lo = (uint32_t) (probe_kern_va & 0xFFFFFFFFu);
+        d.k.kernel_base_hi = (uint32_t) (probe_kern_va >> 32);
+        d.k.tid[0][0]      = 0;
+        d.k.tid[0][1]      = 1;
+        d.k.kernel_config  = tpc::default_kernel_config(0);
+        d.k.kernel_id      = 0;
+        cb::builder pb;
+        pb.reserve(4096);
+        const uint32_t n_t = 3u * (uint32_t) (sizeof(tpc::tensor_desc) / 4);
+        const uint32_t o_s = (uint32_t) (offsetof(tpc::desc, so) / 4);
+        const uint32_t n_s = (uint32_t) ((sizeof(tpc::desc) - offsetof(tpc::desc, so)) / 4);
+        const auto *   w   = reinterpret_cast<const uint32_t *>(&d);
+        pb.wreg_bulk(tpc::qm_tensor_0, w, n_t, cb::barrier::eng_msg);
+        pb.wreg_bulk(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so), w + o_s, n_s - 1,
+                     cb::barrier::msg);
+        pb.wreg32(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so) + (n_s - 1) * 4, w[o_s + n_s - 1],
+                  cb::barrier::msg);
+        pb.wreg32(tpc::tpc_cmd, tpc_cmd_v, cb::barrier::eng_msg);
+        pb.wreg32(tpc::tpc_execute, 1, cb::barrier::msg);
+        const size_t body       = pb.bytes().size();
+        const size_t closing    = sizeof(uint32_t) * 2u;
+        const size_t align_fill = (64u - (body + closing) % 64u) % 64u;
+        for (size_t k = 0; k < align_fill / 8u; k++) {
+            pb.nop();
+        }
+        const uint32_t finish[2] = { 0u, (0xAu << 24) | (1u << 29) | (1u << 30) | (1u << 31) };
+        pb.raw_bytes(finish, sizeof(finish));
+        return pb.bytes();
+    };
+    if (unit_probe) {
+        probe_shape = unit_arm;                              // 8..15 == the shape number
+        probe_mode  = unit_arm >= 11u ? unit_arm - 10u : 0u; // 11..14 -> modes 1..4; else mode 0
+        probe_iters = reps_set ? reps : 500u;
+        if (probe_shape == 15u &&
+            PROBE_FRESH_OFF + (uint64_t) probe_iters * PROBE_FRESH_STRIDE > PROBE_BUF_BYTES) {
+            printf("[H1222] seq: REPS=%u fresh lines exceed the %u-B word buffer — no submit made\n",
+                   probe_iters, PROBE_BUF_BYTES);
+            probe_stage_ok = false;
+        }
+        void *           probe_wbuf = nullptr;
+        scal_buffer_info probe_wbi{};
+        void *           probe_kbuf = nullptr;
+        scal_buffer_info probe_kbi{};
+        const bool probe_bufs = probe_stage_ok && alloc_buf(dp, PROBE_BUF_BYTES, &probe_wbuf) == 0 &&
+                                probe_wbuf != nullptr && buf_info(probe_wbuf, &probe_wbi) == 0 &&
+                                probe_wbi.device_address != 0 && alloc_buf(gp, 0x10000u, &probe_kbuf) == 0 &&
+                                probe_kbuf != nullptr && buf_info(probe_kbuf, &probe_kbi) == 0 &&
+                                probe_kbi.device_address != 0;
+        if (!probe_bufs) {
+            printf("[H1222] seq: probe buffers unavailable — no submit made\n");
+            probe_stage_ok = false;
+        } else {
+            probe_word_va = probe_wbi.device_address;
+            probe_seq_va  = probe_word_va + PROBE_SEQ_OFF;
+            probe_mail0_va = probe_word_va + PROBE_MAIL0_OFF;
+            probe_mail1_va = probe_word_va + PROBE_MAIL1_OFF;
+            probe_mode_va = probe_word_va + PROBE_MODE_OFF;
+            probe_kern_va = probe_kbi.device_address;
+
+            char ppath[512];
+            snprintf(ppath, sizeof(ppath), "%s/h1317_seqprobe_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
+            const char * pfile = access(ppath, R_OK) == 0 ? ppath : "kernels/h1317_seqprobe_gaudi2.o";
+            FILE *       pf    = fopen(pfile, "rb");
+            std::vector<uint8_t> pelf;
+            if (pf == nullptr) {
+                printf("[H1222] seq: cannot open probe kernel %s — no submit made\n", pfile);
+                probe_stage_ok = false;
+            } else {
+                uint8_t chunk[4096];
+                size_t  n;
+                while ((n = fread(chunk, 1, sizeof(chunk), pf)) > 0) {
+                    pelf.insert(pelf.end(), chunk, chunk + n);
+                }
+                fclose(pf);
+                tpc_elf     probe_tpc{};
+                std::string perr;
+                if (!load_tpc_elf(pelf.data(), pelf.size(), probe_tpc, perr)) {
+                    printf("[H1222] seq: %s: %s — no submit made\n", pfile, perr.c_str());
+                    probe_stage_ok = false;
+                } else if ((size_t) probe_tpc.tpc_binary_size > 0x10000u) {
+                    printf("[H1222] seq: probe kernel .text %u B exceeds the 64-KiB slot — no submit made\n",
+                           probe_tpc.tpc_binary_size);
+                    probe_stage_ok = false;
+                } else {
+                    printf("[H1222] seq: probe kernel %s .text %u B -> va 0x%llx\n",
+                           probe_tpc.kernel_name.c_str(), probe_tpc.tpc_binary_size,
+                           (unsigned long long) probe_kern_va);
+                    probe_stage_ok = pdma_h2d(probe_tpc.tpc_binary, probe_kern_va,
+                                              probe_tpc.tpc_binary_size, "probe-k");
+                }
+            }
+        }
+        if (probe_stage_ok) {
+            std::vector<uint8_t> pcb1 = build_probe_cb(probe_mail0_va, probe_seq_va, tpc_so_index + 1u);
+            if (pcb1.size() > 0x1000u) {
+                printf("[H1222] seq: probe CB %zu B exceeds its 4-KiB slot — no submit made\n", pcb1.size());
+                probe_stage_ok = false;
+            } else {
+                memcpy(image.data() + PROBE_CB_OFF, pcb1.data(), pcb1.size());
+                probe_cb1_va   = reg_dev + PROBE_CB_OFF;
+                probe_cb1_size = (uint32_t) pcb1.size();
+            }
+        }
+        if (probe_stage_ok && probe_shape == 10u) {
+            // The pre-compute witness writes a second slot; both probes read the
+            // SAME sequence line, one before and one after the compute chunk.
+            std::vector<uint8_t> pcb2 = build_probe_cb(probe_mail1_va, probe_seq_va, tpc_so_index + 1u);
+            if (pcb2.size() > 0x1000u) {
+                printf("[H1222] seq: second probe CB %zu B exceeds its 4-KiB slot — no submit made\n", pcb2.size());
+                probe_stage_ok = false;
+            } else {
+                memcpy(image.data() + PROBE_CB2_OFF, pcb2.data(), pcb2.size());
+                probe_cb2_va   = reg_dev + PROBE_CB2_OFF;
+                probe_cb2_size = (uint32_t) pcb2.size();
+            }
+        }
+        if (probe_stage_ok) {
+            printf("[H1222] seq plan: shape=%u mode=%u iters=%u | words va=0x%llx (seq +0x%x, mail0 +0x%x, "
+                   "mail1 +0x%x, mode +0x%x) | probe CB %u B at 0x%llx%s | compute CB %zu B at 0x%llx | "
+                   "so index compute=0x%x probe=0x%x\n",
+                   probe_shape, probe_mode, probe_iters, (unsigned long long) probe_word_va, PROBE_SEQ_OFF,
+                   PROBE_MAIL0_OFF, PROBE_MAIL1_OFF, PROBE_MODE_OFF, probe_cb1_size,
+                   (unsigned long long) probe_cb1_va,
+                   probe_shape == 10u ? " + the pre-compute witness" : "", tpc_cbs[0].size(),
+                   (unsigned long long) (reg_dev + TPC_CBS_OFF), tpc_so_index, tpc_so_index + 1u);
+        }
+        if (!probe_stage_ok) {
+            return finish(1);
+        }
+    }
+
     bool pub_ok = true;
     // the whole image in one transfer (it carries the lists + CBs)
     // h1311 C1: with CBHOME the command buffers are staged to the SRAM window
@@ -28886,6 +29080,229 @@ int rung_h696_mixed() {
     if (!pub_ok) {
         printf("[H696 FAIL] publish did not land — no launch\n");
         return finish(1);
+    }
+
+    // ---- h1317 Item 7: the sequence-read probe loop -------------------------
+    // Shape map (GAUDI_H1222_UNIT):
+    //   8  compute + probe(mode 0)              the production shape
+    //   9  probe(mode 0) alone                 is a preceding compute chunk needed?
+    //   10 probe(mode 0) + compute + probe(mode 0, second witness)
+    //                                           does the read BEFORE compute also go bad?
+    //   11 compute + probe(mode 1)  (flush + invalidate)
+    //   12 compute + probe(mode 2)  (invalidate, load, invalidate, load)
+    //   13 compute + probe(mode 3)  (retry on 0)
+    //   14 compute + probe(mode 4)  (no invalidate: the control)
+    //   15 compute + probe(mode 0) on a FRESH sequence line every iteration
+    // Every shape uses ONE program per iteration, all lists on qid 20 in array
+    // order; the waits are the two descriptors' sync objects (compute first),
+    // never the probe's word. A wrong value therefore cannot stall the arm.
+    if (unit_probe) {
+        unit_ops = scal_operands::adopt(fd, sh);
+        if (unit_ops == nullptr) {
+            printf("[H1222] seq: scal_operands::adopt failed — no runs made\n");
+            return finish(1);
+        }
+        gaudi_session_for_fd(fd).set_scal_operands(unit_ops.get());
+        scal_copy * sc = gaudi_session_for_fd(fd).scal_copy_transport();
+        if (sc == nullptr) {
+            printf("[H1222] seq: the scal copy transport is unavailable (set GGML_GAUDI_SCAL_COPY=1) — "
+                   "no runs made\n");
+            return finish(1);
+        }
+
+        // The mode line is written once; the kernel reads it without an invalidate.
+        std::vector<uint8_t> line(64, 0);
+        memcpy(line.data(), &probe_mode, 4);
+        if (!sc->h2d(probe_mode_va, line.data(), line.size())) {
+            printf("[H1222] seq: mode h2d failed — no runs made\n");
+            return finish(1);
+        }
+
+        const bool     has_compute = probe_shape != 9u;
+        const uint32_t witnesses   = probe_shape == 10u ? 2u : 1u;
+        const uint32_t want_probe  = probe_shape == 10u ? 2u : 1u;
+        const uint32_t sob_compute =
+            (uint32_t) (smsync::sob_addr(0u, tpc_so_index) & 0xFFFFFFFFull);
+        const uint32_t sob_probe =
+            (uint32_t) (smsync::sob_addr(0u, tpc_so_index + 1u) & 0xFFFFFFFFull);
+        auto sob_read = [&](uint32_t addr, uint32_t * v) -> bool {
+            return ggml::gaudi::detail::mme_sob_read(fd, addr, v);
+        };
+        auto sob_wait = [&](uint32_t addr, uint32_t base, uint32_t want, uint32_t timeout_us,
+                            uint32_t * out) -> int {
+            const auto start = std::chrono::steady_clock::now();
+            uint32_t   last  = base;
+            for (;;) {
+                uint32_t v = 0;
+                if (sob_read(addr, &v)) {
+                    last = v;
+                    if ((uint32_t) (v - base) >= want) {
+                        *out = v;
+                        return 0;
+                    }
+                }
+                const auto el = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start).count();
+                if (el >= (long long) timeout_us) {
+                    *out = last;
+                    return -2;
+                }
+                usleep(20);
+            }
+        };
+        auto read_word = [&](uint64_t va, int32_t * out) -> bool {
+            std::vector<uint8_t> rd(64, 0);
+            if (!sc->d2h(rd.data(), va, rd.size())) {
+                return false;
+            }
+            memcpy(out, rd.data(), 4);
+            return true;
+        };
+
+        scal_pass_opts popts{};
+        popts.recipe_base_va = reg_dev + RECIPE_OFF;
+        popts.sob_addr       = 0;
+        popts.expected_delta = 0;  // the host waits on the two descriptor SOs itself
+        popts.timeout_us     = 0;
+
+        uint32_t n_exact[2] = { 0, 0 }, n_zero[2] = { 0, 0 }, n_stale[2] = { 0, 0 };
+        uint32_t n_other[2] = { 0, 0 }, n_mism[2] = { 0, 0 };
+        bool     aborted   = false;
+        uint32_t abort_i   = 0;
+        std::string abort_why;
+
+        const uint64_t compute_cb_va = reg_dev + TPC_CBS_OFF;
+        const uint32_t compute_cb_size = (uint32_t) tpc_cbs[0].size();
+
+        for (uint32_t i = 0; i < probe_iters && !aborted; ++i) {
+            const uint32_t want     = i + 1u;
+            const uint64_t value_va = probe_shape == 15u
+                                          ? probe_word_va + PROBE_FRESH_OFF + (uint64_t) i * PROBE_FRESH_STRIDE
+                                          : probe_seq_va;
+            // 1. the external write, over the scal copy transport (completion waited)
+            std::fill(line.begin(), line.end(), 0);
+            memcpy(line.data(), &want, 4);
+            if (!sc->h2d(value_va, line.data(), line.size())) {
+                aborted = true; abort_i = i; abort_why = "sequence-word h2d failed"; break;
+            }
+            // shape 15: the probe CB points at this iteration's fresh line; stage it
+            if (probe_shape == 15u) {
+                std::vector<uint8_t> cb = build_probe_cb(probe_mail0_va, value_va, tpc_so_index + 1u);
+                if (cb.size() != probe_cb1_size || cb.size() > 0x1000u ||
+                    !sc->h2d(probe_cb1_va, cb.data(), cb.size())) {
+                    aborted = true; abort_i = i; abort_why = "fresh-CB stage failed"; break;
+                }
+            }
+            // 2/3. the pass's lists, staged by the unit's submit path; ONE
+            // program, dispatch order == array order (all qid 20).
+            scal_pass_chunk chunks[3];
+            size_t           nch = 0;
+            const scal_pass_chunk probe1 = { probe_cb1_va, probe_cb1_size, gaudi2_tpc_qid(0u, 0u) };
+            const scal_pass_chunk compute_c =
+                { compute_cb_va, compute_cb_size, gaudi2_tpc_qid(0u, 0u) };
+            const scal_pass_chunk probe2 = { probe_cb2_va, probe_cb2_size, gaudi2_tpc_qid(0u, 0u) };
+            if (probe_shape == 9u) {
+                chunks[nch++] = probe1;
+            } else if (probe_shape == 10u) {
+                chunks[nch++] = probe1;
+                chunks[nch++] = compute_c;
+                chunks[nch++] = probe2;
+            } else {
+                chunks[nch++] = compute_c;
+                chunks[nch++] = probe1;
+            }
+            uint32_t cbase = 0, pbase = 0;
+            if ((has_compute && !sob_read(sob_compute, &cbase)) || !sob_read(sob_probe, &pbase)) {
+                aborted = true; abort_i = i; abort_why = "sync-object baseline read failed"; break;
+            }
+            scal_tpc_pass_plan plan{};
+            std::string        perr;
+            if (!scal_tpc_pass_submit(fd, chunks, nch, popts, &perr, &plan)) {
+                aborted = true; abort_i = i; abort_why = "scal_tpc_pass_submit: " + perr; break;
+            }
+            // 4. wait only on the descriptors: compute first; then the probe
+            // chunk(s) so the witness store has retired (never the word itself).
+            uint32_t v = 0;
+            if (has_compute) {
+                const int rc = sob_wait(sob_compute, cbase, 1u, 500000u, &v);
+                if (rc != 0) {
+                    aborted = true; abort_i = i;
+                    abort_why = "compute sync object did not advance";
+                    break;
+                }
+            }
+            {
+                const int rc = sob_wait(sob_probe, pbase, want_probe, 500000u, &v);
+                if (rc != 0) {
+                    aborted = true; abort_i = i;
+                    abort_why = "probe sync object did not advance";
+                    break;
+                }
+            }
+            // 5. copy the witness word(s) back and compare with i + 1
+            for (uint32_t w = 0; w < witnesses; ++w) {
+                int32_t got = 0;
+                if (!read_word(w == 0u ? probe_mail0_va : probe_mail1_va, &got)) {
+                    aborted = true; abort_i = i; abort_why = "witness d2h failed"; break;
+                }
+                const uint32_t g = (uint32_t) got;
+                if (got >= 0 && g == want) {
+                    n_exact[w]++;
+                } else if (got == 0) {
+                    n_zero[w]++;
+                } else if (got > 0 && g < want) {
+                    n_stale[w]++;
+                } else {
+                    n_other[w]++;
+                }
+                if (got >= 0 && g == want) {
+                    continue;
+                }
+                if (n_mism[w] < 10u) {
+                    printf("[H1222] seq MISMATCH shape=%u mode=%u i=%u witness=%u read=%d want=%u\n",
+                           probe_shape, probe_mode, i, w, (int) got, want);
+                }
+                n_mism[w]++;
+            }
+            if (aborted) {
+                break;
+            }
+            if ((i + 1u) % 100u == 0u) {
+                printf("[H1222] seq progress: shape=%u mode=%u i=%u/%u\n", probe_shape, probe_mode, i + 1u,
+                       probe_iters);
+            }
+        }
+
+        // The compute chunk's own witness (engine 0 writes to[0..63] = 3.75).
+        if (has_compute) {
+            std::vector<uint8_t> tb(64u * 4u, 0);
+            if (sc->d2h(tb.data(), to_va, tb.size())) {
+                size_t prod = 0;
+                for (int k = 0; k < 64; k++) {
+                    float f = 0.0f;
+                    memcpy(&f, tb.data() + (size_t) k * 4u, 4);
+                    if (f == 3.75f) {
+                        prod++;
+                    }
+                }
+                printf("[H1222] seq compute witness: to[0..63] reads 3.75 on %zu/64\n", prod);
+            }
+        }
+
+        for (uint32_t w = 0; w < witnesses; ++w) {
+            printf("[H1222] seq witness %u: shape=%u mode=%u iters=%u exact=%u zero=%u stale=%u other=%u\n", w,
+                   probe_shape, probe_mode, probe_iters, n_exact[w], n_zero[w], n_stale[w], n_other[w]);
+        }
+        if (aborted) {
+            printf("[H1222] seq ABORT shape=%u mode=%u i=%u: %s\n", probe_shape, probe_mode, abort_i,
+                   abort_why.c_str());
+        }
+        const uint32_t bad = n_zero[0] + n_stale[0] + n_other[0] +
+                             (witnesses > 1u ? n_zero[1] + n_stale[1] + n_other[1] : 0u);
+        printf("[H1222] seq VERDICT shape=%u mode=%u iters=%u aborted=%d bad=%u -> %s\n", probe_shape,
+               probe_mode, probe_iters, aborted ? 1 : 0, bad,
+               aborted ? "ABORTED" : (bad == 0u ? "EXACT" : "HAZARD"));
+        return finish(aborted ? 1 : 0);
     }
 
     // ---- 6. the program (assembled from the emitters) -----------------------
