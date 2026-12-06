@@ -927,22 +927,23 @@ void q4_removed_knob_refuse() {
     (void) checked;
 }
 
-// h1238: a GEMV-only decode fan-out hint -- an EXPERIMENT knob, default off.
-// The blanket GGML_GAUDI_DECODE_PARTS=24 is a 2 % LOSS on the 27B because it
-// widens every decode kernel (+5,481 chunks/step). Widening ONLY the Q4_0
-// blk128 decode GEMV wins per launch (h1235/h1238: gate/up 12x3 86.0 ->
-// 17x2 74.1 us) but is NEUTRAL on the token: 24 reads -0.67 / +1.43 % and
-// 18 (gate/up only) +0.28 / -0.03 % (27B tg64, reversed A/Bs), because every
-// CB in a pass is a counted chunk and an added partition brings its
-// wait/publish CBs too (~2.5 counted chunks of host time per partition).
-// This is a NUMBER, not a flag: unset/empty (or 0) = off = today's per-graph
-// policy. Read once (magic static), logged once at first use. Applied only on
-// the q4_blk128 descriptor (n_tok == 1); the launcher's S13 min-items rule
-// exempts ggml_gemv, so the hint survives to the chunk plan.
+// h1238: a GEMV-only decode fan-out hint. The blanket
+// GGML_GAUDI_DECODE_PARTS=24 is a 2 % LOSS on the 27B because it widens every
+// decode kernel (+5,481 chunks/step). Widening ONLY the Q4_0 blk128 decode
+// GEMV wins per launch (h1235/h1238: gate/up 12x3 86.0 -> 17x2 74.1 us). On
+// the token h1238 read it NEUTRAL (24: -0.67 / +1.43 %, 18: +0.28 / -0.03 %,
+// 27B tg64, reversed A/Bs), because every CB in a pass is a counted chunk and
+// an added partition brings its wait/publish CBs too; with the prepared pass a
+// hit builds nothing and h1288 read -0.883 ms/token (one arm, pass cache on).
+// h1303: 24 is the DEFAULT. Unset or empty means 24; an explicit 0 restores
+// the per-graph policy; any other value is used as given. Read once (magic
+// static), logged once at first use. Applied only on the q4_blk128 descriptor
+// (n_tok == 1); the launcher's S13 min-items rule exempts ggml_gemv, so the
+// hint survives to the chunk plan. The q6_K LM head never takes this hint.
 uint32_t q4_decode_parts_hint() {
     static const uint32_t n = [] {
         const char *   v = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_DECODE_PARTS");
-        const uint32_t n = (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 0u;
+        const uint32_t n = (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 24u;
         GGML_LOG_INFO("ggml-gaudi: Q4 decode GEMV parts hint = %u (GGML_GAUDI_Q4_DECODE_PARTS)\n", n);
         return n;
     }();
