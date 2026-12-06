@@ -668,6 +668,9 @@ TEST_F(ScalStreamTest, ScalTpcPassSubmitRunsEveryDescriptor) {
     std::string err;
     ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, chunks, n, opts, &err)) << err;
 
+    // h1317 Item 3: with the knob unset the ring keeps the raw default id.
+    EXPECT_EQ(scal_stream::acquire(fd)->stream_id(), CCB_DEFAULT_STREAM_ID);
+
     // the emulated FW runs the one dispatched list: recipe update + NOP + dispatch
     EXPECT_EQ(api.scal_step(fd), 3u);
     ASSERT_EQ(api.count(), (uint32_t) n);
@@ -729,6 +732,33 @@ TEST_F(ScalStreamTest, ScalTpcPassScalDramRefusesWithoutShim) {
     EXPECT_EQ(ss->list_home_core(), 0u);
     EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
     EXPECT_EQ(api.count(), 0u);
+}
+
+TEST_F(ScalStreamTest, ScalTpcPassRingStreamKnob) {
+    uint8_t  src[16] = {};
+    uint8_t  dst[16] = {};
+    uint64_t cb_handle = 0;
+    ASSERT_EQ(hlthunk_request_command_buffer(fd, 64, &cb_handle), 0);
+    uint64_t cb_va = 0;
+    ASSERT_EQ(hlthunk_get_mapped_cb_device_va_by_handle(fd, cb_handle, &cb_va), 0);
+    cb::builder b;
+    b.lin_dma((uint64_t) (uintptr_t) src, (uint64_t) (uintptr_t) dst, sizeof(src));
+    memcpy((void *) (uintptr_t) cb_handle, b.bytes().data(), b.bytes().size());
+    scal_pass_chunk chunk = { cb_va, (uint32_t) b.bytes().size(), tpc_qid(0) };
+    scal_pass_opts  opts{};
+    opts.recipe_base_va = cb_va;
+    opts.list_home      = scal_pass_list_home::ecb_area;  // no operand shim on the stub
+    std::string err;
+
+    // h1317 Item 3: "0" is compute0's firmware index, not an OFF value.
+    setenv("GGML_GAUDI_SCAL_PASS_STREAM", "0", 1);
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err)) << err;
+    EXPECT_EQ(scal_stream::acquire(fd)->stream_id(), 0u);
+    unsetenv("GGML_GAUDI_SCAL_PASS_STREAM");
+
+    // unset -> the raw ring's default; the unit re-registers when the id moves.
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err)) << err;
+    EXPECT_EQ(scal_stream::acquire(fd)->stream_id(), CCB_DEFAULT_STREAM_ID);
 }
 
 TEST_F(ScalStreamTest, SubmitRejectsUnregisteredStream) {

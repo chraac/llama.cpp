@@ -37,6 +37,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -79,6 +80,27 @@ bool knob_uses_ecb_area() {
                       "(want 'ecb' or 'scal_dram'); keeping the option's home\n", v);
     }
     return false;
+}
+
+// h1317 Item 3: GGML_GAUDI_SCAL_PASS_STREAM. Unset or empty -> the raw ring's
+// default id (CCB_DEFAULT_STREAM_ID = 31, today's behaviour). Otherwise an
+// integer 0..31: scal's compute set is ids 0..2 and stream 31 is outside every
+// configured set (§11.118), so this lets the ring follow a configured compute
+// stream (compute0 = 0, the stream every proven TPC arm went out on). Out of
+// range or non-numeric is a named warn and the default. Read per submit.
+uint32_t pass_ring_stream_id() {
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_STREAM");
+    if (v == nullptr || v[0] == '\0') {
+        return CCB_DEFAULT_STREAM_ID;
+    }
+    char *              end = nullptr;
+    const unsigned long id  = std::strtoul(v, &end, 0);
+    if (end != v && end != nullptr && *end == '\0' && id < SCHED_ARC_MAX_STREAMS) {
+        return (uint32_t) id;
+    }
+    GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_STREAM='%s' (need 0..%u)\n", v,
+                  SCHED_ARC_MAX_STREAMS - 1);
+    return CCB_DEFAULT_STREAM_ID;
 }
 
 constexpr uint32_t kRecipeIndex = RECIPE_IDX_PATCHING;  // 0; index 6 faults (§11.200)
@@ -349,18 +371,26 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         plan.staged_bytes = plan.area_bytes;
     }
     plan.list_home = home;
+    // h1317 Item 3: the ring's stream id. compute0's firmware index is 0; the
+    // raw ring's default (31) is outside every configured compute set. The
+    // knob lets the ring follow a configured compute stream.
+    plan.stream_id = pass_ring_stream_id();
 
     if (plan_out != nullptr) {
         *plan_out = plan;
     }
 
-    if (!ss->registered()) {
+    if (!ss->registered() || ss->stream_id() != plan.stream_id) {
+        if (ss->registered()) {
+            ss->unregister_ring();  // the old ccb entry must not stay pointing at our ring
+        }
         std::string reg_err;
-        if (!ss->register_ring(CCB_DEFAULT_STREAM_ID, &reg_err)) {
-            return refusef(err, "scal ring registration failed: %s",
+        if (!ss->register_ring(plan.stream_id, &reg_err)) {
+            return refusef(err, "scal ring registration at stream %u failed: %s", plan.stream_id,
                            reg_err.empty() ? "(no reason reported)" : reg_err.c_str());
         }
     }
+    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: ring stream %u\n", plan.stream_id);
 
     // The completion seed MUST be read before the submit: an increment that
     // lands first is already counted by the seed, and seed + delta would then

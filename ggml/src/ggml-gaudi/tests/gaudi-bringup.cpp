@@ -27459,7 +27459,7 @@ int rung_h696_mixed() {
     const uint32_t unit_arm = env_u32("GAUDI_H1222_UNIT", 0u);
     const char *   unit_name = unit_arm == 1u ? "U0" : unit_arm == 2u ? "U1"
                              : unit_arm == 3u ? "U2" : unit_arm == 4u ? "U3"
-                             : unit_arm == 5u ? "U5" : "-";
+                             : unit_arm == 5u ? "U5" : unit_arm == 6u ? "U6" : "-";
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -27561,8 +27561,11 @@ int rung_h696_mixed() {
     // the rung's B2B/list-shape knobs must not be combined with it.
     // Arm 2 (knob 5): the proven U0 pass plus the A3 scal_copy transport pair
     // (one h2d + one d2h) exercised BEFORE the pass and AGAIN after it.
-    if (unit_arm > 5u) {
-        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..5 (U0..U3, U5) — no submit made\n");
+    // Arm U6 (knob 6): the clean copy arm — ONE scal_copy object for all four
+    // calls and no setStreamBuffer rebind, so the FW's consumer index is never
+    // invalidated (the U5 confound).
+    if (unit_arm > 6u) {
+        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..6 (U0..U3, U5, U6) — no submit made\n");
         return 2;
     }
     if (unit_arm != 0u) {
@@ -29476,6 +29479,57 @@ int rung_h696_mixed() {
         printf("[H1222] unit U5 copy %s: h2d=%d d2h=%d diff=%zu/%zu\n", when, h ? 1 : 0, d ? 1 : 0, diff,
                src.size());
     };
+
+    // ---- h1317 Item 3: U6, the clean copy arm --------------------------------
+    // ONE scal_copy object, opened once, used for the pre pair, the post pair
+    // and both readbacks. Nothing is rebound: no stream_setbuf restore of the
+    // rung's pdma CCBs and no second scal_copy object. scal's setStreamBuffer
+    // writes only ccb_addr/ccb_size and does not reset the FW's per-stream
+    // consumer index (scal_rt_gaudi2.cpp:142-183), so every rebind starts a new
+    // buffer at offset 0 while the FW still fetches from the old index — that
+    // is U5's post-pass timeout, and U6 removes it.
+    void *           u6_pre_buf  = nullptr;
+    void *           u6_post_buf = nullptr;
+    scal_buffer_info u6_pre_bi{}, u6_post_bi{};
+    bool             u6_pre_h = false, u6_pre_d = false, u6_post_h = false, u6_post_d = false;
+    size_t           u6_pre_diff = 0, u6_post_diff = 0;
+    int              u6_sob_delta = 0;
+    auto             u6_pair      = [&](const char * when, uint64_t dst_va, bool * h_out, bool * d_out,
+                                        size_t * diff_out) {
+        std::vector<uint8_t> src(4096), got(4096, 0);
+        for (size_t i = 0; i < src.size(); i++) {
+            src[i] = (uint8_t) (0x6Bu ^ (i & 0xFFu));
+        }
+        auto timed = [&](const char * dir, auto && fn) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = fn();
+            const long long us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - t0).count();
+            printf("[H1222] unit U6 copy %s %s rc=%d %lld us\n", when, dir, ok ? 0 : 1, us);
+            return ok;
+        };
+        const bool h = timed("h2d", [&] { return unit_copy->h2d(dst_va, src.data(), src.size()); });
+        const bool d = h && timed("d2h", [&] { return unit_copy->d2h(got.data(), dst_va, got.size()); });
+        size_t diff = 0;
+        if (d) {
+            for (size_t i = 0; i < src.size(); i++) {
+                if (got[i] != src[i]) {
+                    diff++;
+                }
+            }
+        }
+        printf("[H1222] unit U6 copy %s: h2d=%d d2h=%d diff=%zu/%zu\n", when, h ? 1 : 0, d ? 1 : 0, diff,
+               src.size());
+        if (h_out != nullptr) {
+            *h_out = h;
+        }
+        if (d_out != nullptr) {
+            *d_out = d;
+        }
+        if (diff_out != nullptr) {
+            *diff_out = diff;
+        }
+    };
     if (unit_arm == 5u) {
         std::string cerr;
         unit_copy = scal_copy::open(sh, &cerr).release();  // leaked: see BINDING above
@@ -29494,6 +29548,24 @@ int rung_h696_mixed() {
             } else {
                 printf("[H696 FAIL] unit U5: could not restore the rung's pdma_rx0 CCB — the pass readback "
                        "would be wrong\n");
+            }
+        }
+    }
+    if (unit_arm == 6u) {
+        std::string cerr;
+        unit_copy = scal_copy::open(sh, &cerr).release();  // leaked: finish destroys scal first
+        if (unit_copy == nullptr) {
+            printf("[H696 FAIL] unit U6: scal_copy::open failed (%s) — no copy pair made\n", cerr.c_str());
+        } else {
+            const bool bufs = alloc_buf(gp, 4096, &u6_pre_buf) == 0 && u6_pre_buf != nullptr &&
+                              alloc_buf(gp, 4096, &u6_post_buf) == 0 && u6_post_buf != nullptr &&
+                              buf_info(u6_pre_buf, &u6_pre_bi) == 0 && buf_info(u6_post_buf, &u6_post_bi) == 0 &&
+                              u6_pre_bi.device_address != 0 && u6_post_bi.device_address != 0;
+            if (!bufs) {
+                printf("[H696 FAIL] unit U6: no 4-KiB copy destinations — no copy pair made\n");
+            } else {
+                printf("[H1222] unit U6: ONE scal_copy opened (no rebind); pre pair follows\n");
+                u6_pair("pre", u6_pre_bi.device_address, &u6_pre_h, &u6_pre_d, &u6_pre_diff);
             }
         }
     }
@@ -29618,25 +29690,31 @@ int rung_h696_mixed() {
         if (sob_witness && sob_before_ok) {
             uint32_t sob_after = 0;
             if (ggml::gaudi::detail::mme_sob_read(fd, tpc_sob32, &sob_after)) {
+                u6_sob_delta = (int) ((int64_t) sob_after - (int64_t) sob_before);
                 printf("[H1222] TPC SOB dcore=0 index=0x%x addr=0x%08x before=%u after=%u delta=%d\n", tpc_so_index,
-                       tpc_sob32, sob_before, sob_after, (int) ((int64_t) sob_after - (int64_t) sob_before));
+                       tpc_sob32, sob_before, sob_after, u6_sob_delta);
             } else {
                 printf("[H1222] TPC SOB read failed\n");
             }
         }
 
         // ---- 8. byte-check every destination (via pdma_rx d2h) --------------
-        const dest_result dr = check_dests();
-        if (multi) {
-            printf("[H1222] rep %u/%u: bar_wait=%d wall=%llu us mme_ok=%d tpc_ok=%d pdma_ok=%d\n", rep + 1, reps,
-                   lw, wall, dr.mme_ok ? 1 : 0, dr.tpc_ok ? 1 : 0, dr.pdma_ok ? 1 : 0);
+        // U6 leaves pdma_rx0 bound to scal_copy's own CCB on purpose (no rebind),
+        // so the rung's rx_d2h must not run; U6 reads its own copy destinations
+        // through scal_copy in 6c instead.
+        if (unit_arm != 6u) {
+            const dest_result dr = check_dests();
+            if (multi) {
+                printf("[H1222] rep %u/%u: bar_wait=%d wall=%llu us mme_ok=%d tpc_ok=%d pdma_ok=%d\n", rep + 1,
+                       reps, lw, wall, dr.mme_ok ? 1 : 0, dr.tpc_ok ? 1 : 0, dr.pdma_ok ? 1 : 0);
+            }
+            const unsigned got_credits = wait != 0 ? 0u : (1u + extra);
+            const bool     one_credit  = (lw == 0) && (got_credits == expect_credits);
+            printf("[H696] VERDICT cell=%s: bar_wait=%d credits=%u (expect %u) vacuous=%d "
+                   "-> %s\n",
+                   cell.c_str(), lw, got_credits, expect_credits, any_vacuous ? 1 : 0,
+                   (one_credit && !any_vacuous && rc == 0) ? "RETIRES" : "CLOSE");
         }
-        const unsigned got_credits = wait != 0 ? 0u : (1u + extra);
-        const bool     one_credit  = (lw == 0) && (got_credits == expect_credits);
-        printf("[H696] VERDICT cell=%s: bar_wait=%d credits=%u (expect %u) vacuous=%d "
-               "-> %s\n",
-               cell.c_str(), lw, got_credits, expect_credits, any_vacuous ? 1 : 0,
-               (one_credit && !any_vacuous && rc == 0) ? "RETIRES" : "CLOSE");
     }
 
     // ---- 6c. h1317 arm 2: the A3 scal_copy transport, AFTER the pass --------
@@ -29655,6 +29733,22 @@ int rung_h696_mixed() {
             printf("[H1222] unit U5: pass rc=%d; post-pass A3 pair follows (the production question)\n", rc);
             copy_pair("post");
         }
+    }
+
+    if (unit_arm == 6u && unit_copy != nullptr) {
+        if (u6_pre_buf == nullptr || u6_post_buf == nullptr) {
+            printf("[H1222] unit U6: post pair skipped (destinations unavailable)\n");
+        } else {
+            printf("[H1222] unit U6: pass rc=%d; post pair on the SAME scal_copy (no rebind)\n", rc);
+            u6_pair("post", u6_post_bi.device_address, &u6_post_h, &u6_post_d, &u6_post_diff);
+        }
+        const bool ok = u6_pre_h && u6_pre_d && u6_post_h && u6_post_d && u6_pre_diff == 0 &&
+                        u6_post_diff == 0;
+        printf("[H1222] unit U6 readback: pre diff=%zu/4096 post diff=%zu/4096 | SOB delta=%d\n", u6_pre_diff,
+               u6_post_diff, u6_sob_delta);
+        printf("[H1222] unit U6 VERDICT: pre(h2d=%d d2h=%d) post(h2d=%d d2h=%d) | a copy after the compute "
+               "submit %s\n", u6_pre_h ? 1 : 0, u6_pre_d ? 1 : 0, u6_post_h ? 1 : 0, u6_post_d ? 1 : 0,
+               ok ? "COMPLETES (nothing rebound)" : "FAILED");
     }
 
     // ---- 9. h1222: the third QMAN moment ------------------------------------

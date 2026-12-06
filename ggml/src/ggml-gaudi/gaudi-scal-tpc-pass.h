@@ -61,6 +61,8 @@
 #include <cstdint>
 #include <string>
 
+#include "vendor/scal/gaudi2_stream_pkts.h"  // CCB_DEFAULT_STREAM_ID (the raw ring's id)
+
 namespace ggml::gaudi {
 
 // One launcher chunk, the same triple submit_at_group takes: the command
@@ -116,6 +118,10 @@ struct scal_tpc_pass_plan {
     // hook prints both; a pure build reports the home opts asked for.
     scal_pass_list_home list_home    = scal_pass_list_home::scal_dram;
     uint32_t            staged_bytes = 0;
+    // h1317 Item 3: the stream id the ring was registered at. The submit fills
+    // it from GGML_GAUDI_SCAL_PASS_STREAM (unset/empty -> CCB_DEFAULT_STREAM_ID);
+    // the hook prints it. A pure build reports the default.
+    uint32_t stream_id = CCB_DEFAULT_STREAM_ID;
 };
 
 // Validate, group, build every list pair into `list_area` and the ONE scheduler
