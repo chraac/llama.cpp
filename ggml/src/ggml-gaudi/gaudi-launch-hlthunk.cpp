@@ -3082,12 +3082,20 @@ class hlthunk_launcher final : public launcher {
     void *   one_scal_buff_   = nullptr;  // h738: hbm_shared handle when the seam is on
     const loaded_kernel * wait_kernel_ = nullptr;
     const loaded_kernel * wait_idx_kernel_ = nullptr;  // merged per-queue waiter
+    // h1317 Item 9: wait_idx that opens with cache_flush() before its
+    // invalidate, selected for the closer wait by GGML_GAUDI_BATCH_WAIT_FLUSH.
+    // Loaded only when that knob is ON; a missing ELF is fatal (no fallback).
+    const loaded_kernel * wait_idx_flush_kernel_ = nullptr;
     const loaded_kernel * wait_nop_kernel_ = nullptr;  // h28 probe A: a wait chunk that does not wait
     const loaded_kernel * signal_kernel_ = nullptr;  // TPC-side completion publish
     // h1317 Item 8: the same publish with a bounded retry on a zero read of the
     // sequence word, selected by GGML_GAUDI_BATCH_SIGNAL_RETRY. Loaded only when
     // that knob is ON; a missing ELF is fatal (no silent fallback to `signal`).
     const loaded_kernel * signal_retry_kernel_ = nullptr;
+    // h1317 Item 9: the publish that also stores the loaded value into a spare
+    // word (op 0 slot 21), selected by GGML_GAUDI_BATCH_SIGNAL_DUAL. Loaded only
+    // when that knob is ON; a missing ELF is fatal (no fallback).
+    const loaded_kernel * signal_dual_kernel_ = nullptr;
     // h1312: GGML_GAUDI_BATCH_MERGE_WAIT — fold a partition's wait_idx chunk
     // into its op chunk (wait program first, each 64-B aligned), so a pass
     // submits one CB per partition instead of two. On by default (unset or
@@ -3953,6 +3961,20 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WITNESS_PRE"); v != nullptr && v[0] != '\0') {
             batch_witness_pre_ = strcmp(v, "0") != 0;
         }
+        // h1317 Item 9: two default-off separators for the same stall, presence
+        // checks (unset/empty/exactly "0" = OFF), never env_on.
+        //   BATCH_SIGNAL_DUAL: the publish chunks built by batch_push_publish
+        //     use signal_dual (the shipped read, then the same value stored into
+        //     slot 0 AND into op 0 slot 21); the host prints slot 21 after a miss.
+        //   BATCH_WAIT_FLUSH: the closer's wait_idx chunk uses wait_idx_flush
+        //     (cache_flush before the invalidate that precedes the target read).
+        // Both loads sit AFTER their parses (trap 77); a missing ELF is refused.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_SIGNAL_DUAL"); v != nullptr && v[0] != '\0') {
+            batch_signal_dual_ = strcmp(v, "0") != 0;
+        }
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WAIT_FLUSH"); v != nullptr && v[0] != '\0') {
+            batch_wait_flush_ = strcmp(v, "0") != 0;
+        }
         // h1317 Item 8: load the retry publish ELF only under the knob, and ONLY
         // after GGML_GAUDI_BATCH_SIGNAL_RETRY has been parsed above (the first
         // version sat upstream of the parse, so the knob never turned it on and
@@ -3966,6 +3988,28 @@ class hlthunk_launcher final : public launcher {
                 return false;
             }
             GGML_LOG_INFO("ggml-gaudi: batch: publish chunks use the signal_retry kernel\n");
+        }
+        // h1317 Item 9: load each new ELF after its parse. A missing ELF is a
+        // named refusal, never a silent fallback.
+        if (batch_signal_dual_) {
+            signal_dual_kernel_ = kernels_->get("signal_dual");
+            if (signal_dual_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SIGNAL_DUAL is set but the "
+                               "signal_dual kernel could not be loaded (signal_dual_gaudi2.o)\n");
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: batch: publish chunks use the signal_dual kernel "
+                          "(second store into op 0 slot 21)\n");
+        }
+        if (batch_wait_flush_) {
+            wait_idx_flush_kernel_ = kernels_->get("wait_idx_flush");
+            if (wait_idx_flush_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_WAIT_FLUSH is set but the "
+                               "wait_idx_flush kernel could not be loaded (wait_idx_flush_gaudi2.o)\n");
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: batch: the closer wait uses the wait_idx_flush kernel "
+                          "(flush before invalidate)\n");
         }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
@@ -4356,13 +4400,23 @@ class hlthunk_launcher final : public launcher {
     bool batch_push_publish(uint32_t qid, uint32_t dcore, uint64_t word_va) {
         // h1317 Item 8: the retry body only differs in the read; the descriptor,
         // the store path and the launch shape are the shipped signal's.
-        const loaded_kernel * sk = batch_signal_retry_ ? signal_retry_kernel_ : signal_kernel_;
+        // h1317 Item 9: signal_dual differs only in a second store of the same
+        // value into op 0 slot 21 (a different cache line from slot 0).
+        const loaded_kernel * sk = batch_signal_dual_  ? signal_dual_kernel_
+                                 : batch_signal_retry_ ? signal_retry_kernel_
+                                                       : signal_kernel_;
         if (sk == nullptr) {
             return false;
         }
         tpc::desc sd   = {};
         sd.tensors[0]  = tpc::make_tensor_1d(word_va, 1, 4);
-        sd.tensors[1]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the value to publish
+        if (batch_signal_dual_) {
+            // the spare word: op 0 slot 21
+            sd.tensors[1] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 21 * sizeof(int32_t), 1, 4);
+            sd.tensors[2] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the value to publish
+        } else {
+            sd.tensors[1] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the value to publish
+        }
         sd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
         if (!img_arena_ && !next_so_slot(dcore, sslot)) {
@@ -4496,7 +4550,8 @@ class hlthunk_launcher final : public launcher {
                 return false;
             }
         }
-        if (!batch_push_wait_idx(qid, dcore, widx, /*carry*/ 0)) {
+        if (!batch_push_wait_idx(qid, dcore, widx, /*carry*/ 0, nullptr, nullptr,
+                                 /*flush_kernel*/ batch_wait_flush_)) {
             return false;
         }
         if (!batch_push_publish(qid, dcore, mirror_page_.host_va)) {
@@ -4542,6 +4597,24 @@ class hlthunk_launcher final : public launcher {
                 (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
     }
 
+    // h1317 Item 9: the dual-store witness report. Same shape as the reports
+    // above, reading op 0 slot 21 (the second word signal_dual stored the value
+    // it read into). Slot 21 = expected with slot 0 = 0 means the load was fine
+    // and slot 0's store was lost/zeroed after it; both 0 means the load was bad
+    // or both stores were lost. One line per pass; a no-op when the knob is off.
+    void batch_witness_dual_report(const char * where) {
+        if (!batch_signal_dual_ || witness_dual_reported_pass_ == batch_inflight_pass_) {
+            return;
+        }
+        witness_dual_reported_pass_ = batch_inflight_pass_;
+        const uint64_t wva = mail_va_ + (uint64_t) 21 * sizeof(int32_t);
+        int32_t        dual = 0;
+        const bool     got = session_ != nullptr && session_->copy_d2h(&dual, wva, sizeof(dual));
+        fprintf(stderr,
+                "ggml-gaudi: batch: witness-dual [%s] slot 21 = %d%s (pass %llu, seq %d, want %d)\n",
+                where, got ? dual : 0, got ? "" : " [read failed]",
+                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+    }
     // The host-page word wait: a volatile load, a pause between loads, bounded
     // by the batch budget. On a miss print one line and run the ordinary copy
     // read for this pass, so the run always completes.
@@ -4572,6 +4645,7 @@ class hlthunk_launcher final : public launcher {
                         last, want, polls, (unsigned long long) us);
                 batch_witness_report("host miss");
                 batch_witness_pre_report("host miss");
+                batch_witness_dual_report("host miss");
                 return batch_wait_words_pass();
             }
             mirror_pause();
@@ -5396,11 +5470,18 @@ class hlthunk_launcher final : public launcher {
     // verify the bytes).
     bool batch_push_wait_idx(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & widx,
                             uint64_t carry = 0, std::vector<uint8_t> * capture = nullptr,
-                            uint64_t * capture_key = nullptr) {
+                            uint64_t * capture_key = nullptr, bool flush_kernel = false) {
         // h28 probe A swaps only the kernel; the index list, the target word
         // and the chunk shape stay exactly as shipped, so the difference
         // between the two arms is the dependency and nothing else.
-        const loaded_kernel * wk = order_nospin_ ? wait_nop_kernel_ : wait_idx_kernel_;
+        // h1317 Item 9: flush_kernel selects wait_idx_flush (cache_flush before
+        // the invalidate) for the closer wait. The ELF is loaded at init under
+        // the knob, so a null here is a bug and is refused, not skipped.
+        if (flush_kernel && wait_idx_flush_kernel_ == nullptr) {
+            return false;
+        }
+        const loaded_kernel * wk = order_nospin_ ? wait_nop_kernel_
+                                 : (flush_kernel ? wait_idx_flush_kernel_ : wait_idx_kernel_);
         if (wk == nullptr || (widx.empty() && carry == 0)) {
             return true;
         }
@@ -5431,7 +5512,11 @@ class hlthunk_launcher final : public launcher {
         wd.k.tid[0][1]      = 1;
         wd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
-        tpc::build_program(b, wd, wait_idx_kernel_->device_addr, nullptr, /*pulses*/ 0,
+        // h1317 Item 9: when the flush kernel is selected it must be the kernel
+        // both the descriptor and the launch program point at. Otherwise keep
+        // the shipped program argument (the wait_idx address) byte-identical.
+        const uint64_t wait_kva = flush_kernel ? wk->device_addr : wait_idx_kernel_->device_addr;
+        tpc::build_program(b, wd, wait_kva, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: %s chunk qid %u words %u (idx at 0x%llx) publishes 0x%llx\n",
@@ -5824,6 +5909,7 @@ class hlthunk_launcher final : public launcher {
                 }
                 batch_witness_report("fallback");
                 batch_witness_pre_report("fallback");
+                batch_witness_dual_report("fallback");
                 return false;
             }
             usleep(50);
@@ -6789,6 +6875,13 @@ class hlthunk_launcher final : public launcher {
     bool                     batch_signal_retry_ = false;
     bool                     batch_witness_pre_  = false;
     uint64_t                 witness_pre_reported_pass_ = UINT64_MAX;  // one witness-pre line per pass
+    // h1317 Item 9: GGML_GAUDI_BATCH_SIGNAL_DUAL makes the publish chunks use
+    // signal_dual (the same value stored into slot 0 and op 0 slot 21, printed
+    // as `witness-dual` after a miss); GGML_GAUDI_BATCH_WAIT_FLUSH makes the
+    // closer's wait_idx chunk use wait_idx_flush. Both off on unset/empty/"0".
+    bool                     batch_signal_dual_ = false;
+    bool                     batch_wait_flush_  = false;
+    uint64_t                 witness_dual_reported_pass_ = UINT64_MAX;  // one witness-dual line per pass
     bool                     mirror_ready_         = false;
     size_t                   mirror_host_success_  = 0;
     size_t                   mirror_host_fallbacks_ = 0;

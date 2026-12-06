@@ -350,6 +350,10 @@ set(ELF_MANIFEST_ROWS
     "shuf_probe|1|1|generic|shuf_probe|17|ggml_shuf_probe_gaudi2|instantiate_shuf_probe||1"
     "shuffle_transpose_f32|1|1|generic|shuffle_transpose_f32|48|ggml_shuffle_transpose_f32_gaudi2|instantiate_shuffle_transpose_f32||1"
     "signal|1|0|-||-1||||1"
+    # h1317 Item 9: the tail signal's publish that stores the same value into a
+    # second spare word (its own ELF, selected by GGML_GAUDI_BATCH_SIGNAL_DUAL;
+    # card-only, no glue blob, no sim test by design).
+    "signal_dual|1|0|-||-1||||1"
     # h1317 Item 8: the tail signal's publish with a bounded retry on a zero
     # read (its own ELF, selected by GGML_GAUDI_BATCH_SIGNAL_RETRY; card-only,
     # no glue blob, no sim test by design).
@@ -371,6 +375,10 @@ set(ELF_MANIFEST_ROWS
     "unary_softplus|0|1|unary|unary_f32|27|ggml_unary_softplus_gaudi2|instantiate_unary_f32|i|1"
     "unpack_probe|1|1|generic|unpack_probe|22|ggml_unpack_probe_gaudi2|instantiate_unpack_probe||1"
     "wait_idx|1|0|-||-1||||1"
+    # h1317 Item 9: wait_idx that flushes before its invalidate (its own ELF,
+    # selected by GGML_GAUDI_BATCH_WAIT_FLUSH for the closer wait; card-only,
+    # no glue blob, no sim test by design).
+    "wait_idx_flush|1|0|-||-1||||1"
     "wait_nop|1|0|-||-1||||1"
     "wait_so|1|0|-||-1||||1"
     "x2_probe|1|1|generic|x2_probe|19|ggml_x2_probe_gaudi2|instantiate_x2_probe||1"
