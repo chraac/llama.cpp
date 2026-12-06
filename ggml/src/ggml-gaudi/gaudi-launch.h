@@ -158,6 +158,15 @@ struct gaudi_launch_desc {
     // it -- split-K multiplies the work-item count, so the decode cap (S7b)
     // would leave TPCs idle. 0 = use the policy.
     uint32_t          parts_hint;
+    // h1312 Round 2: the number of tokens (columns) this launch processes.
+    // The launcher folds a partition's wait launch into its op launch only
+    // when this is exactly 1, so a prefill launch keeps the product chunk
+    // list. 0 means unknown and must never fold. It is set explicitly by the
+    // dispatch because `index_space[1]` is NOT a decode test: the Q4
+    // column-split prefill body folds the column tile into dim0 and leaves
+    // dim1 = 1 (gaudi-ops.cpp:4852-4858). Zero-initialised at every `= {}`
+    // site, so an unset descriptor keeps today's behaviour.
+    uint32_t          n_tok = 0;
     gaudi_sync_cfg    sync;  // h234: all-zero (mode 0) = the launcher's records
     // h292: all-zero (present 0) = the TPC path, byte-identical. The raw form
     // replaces the kernel/CB build with a prebuilt CB carried to an engine

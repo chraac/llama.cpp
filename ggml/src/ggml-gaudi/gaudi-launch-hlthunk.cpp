@@ -1554,8 +1554,10 @@ class hlthunk_launcher final : public launcher {
             // part_list -- the early `continue` skips both) and pushed together
             // with that partition's op chunk in the second loop. Empty unless
             // the knob is on and the default wait_idx regime is the one running.
+            // Round 2: the fold is decode-only -- `d.n_tok == 1` (0 = unknown
+            // never folds), so prefill keeps the product two-chunk list.
             const bool merge_wait_ctx =
-                merge_wait_ && batch_ && wait_idx_kernel_ != nullptr && !order_fence_ &&
+                merge_wait_ && d.n_tok == 1 && batch_ && wait_idx_kernel_ != nullptr && !order_fence_ &&
                 !order_drv_wait_ && !order_nospin_ && !batch_sync_kernel_ && !batch_noorder_;
             std::vector<std::vector<uint8_t>> wait_by_part;
             std::vector<uint64_t>             wait_key_by_part;
