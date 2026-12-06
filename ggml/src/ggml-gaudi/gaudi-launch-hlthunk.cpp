@@ -3096,6 +3096,14 @@ class hlthunk_launcher final : public launcher {
     // word (op 0 slot 21), selected by GGML_GAUDI_BATCH_SIGNAL_DUAL. Loaded only
     // when that knob is ON; a missing ELF is fatal (no fallback).
     const loaded_kernel * signal_dual_kernel_ = nullptr;
+    // h1317 Item 10: the const-flag protocol's publish (no load; stores the
+    // constant 1), the sentinel publish (shipped load, value into `word` and
+    // `word2`, 0x5A5A5A5A into `word3`), and the wait with the target read
+    // removed (compare >= 1). Loaded only under their knobs; a missing ELF is a
+    // named refusal (no silent fallback).
+    const loaded_kernel * signal_const_kernel_    = nullptr;
+    const loaded_kernel * signal_sentinel_kernel_ = nullptr;
+    const loaded_kernel * wait_idx_const_kernel_  = nullptr;
     // h1312: GGML_GAUDI_BATCH_MERGE_WAIT — fold a partition's wait_idx chunk
     // into its op chunk (wait program first, each 64-B aligned), so a pass
     // submits one CB per partition instead of two. On by default (unset or
@@ -4011,6 +4019,57 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_INFO("ggml-gaudi: batch: the closer wait uses the wait_idx_flush kernel "
                           "(flush before invalidate)\n");
         }
+        // h1317 Item 10: the const-flag protocol and the sentinel publish. Both
+        // are presence checks (unset / empty / exactly "0" = OFF), never env_on,
+        // and both parses sit BEFORE their ELF loads (trap 77).
+        //   BATCH_PUBLISH_CONST: take the sequence read off the device ordering
+        //     path. Every publish chunk that writes a MAILBOX word uses
+        //     signal_const (no load; stores 1); every wait_idx uses
+        //     wait_idx_const (no target read; compares >= 1). The closer signal
+        //     (its word is the host mirror page) keeps the shipped `signal`,
+        //     because the host waits on that page for the pass sequence. Before
+        //     each pass the host zeroes the mailbox's first 16 words with a
+        //     completion-waited scal h2d, so a stale 1 from the previous pass
+        //     cannot satisfy the closer wait early.
+        //   BATCH_SIGNAL_SENTINEL: the publish chunks use signal_sentinel (the
+        //     shipped load, the value into `word` and op 0 slot 21, then the
+        //     constant 0x5A5A5A5A into op 0 slot 20). After a miss the host
+        //     prints slot 20 as `witness-sentinel`.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_PUBLISH_CONST"); v != nullptr && v[0] != '\0') {
+            batch_publish_const_ = strcmp(v, "0") != 0;
+        }
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_SIGNAL_SENTINEL"); v != nullptr && v[0] != '\0') {
+            batch_signal_sentinel_ = strcmp(v, "0") != 0;
+        }
+        if (batch_publish_const_) {
+            signal_const_kernel_ = kernels_->get("signal_const");
+            if (signal_const_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_PUBLISH_CONST is set but the "
+                               "signal_const kernel could not be loaded (signal_const_gaudi2.o)\n");
+                return false;
+            }
+            wait_idx_const_kernel_ = kernels_->get("wait_idx_const");
+            if (wait_idx_const_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_PUBLISH_CONST is set but the "
+                               "wait_idx_const kernel could not be loaded (wait_idx_const_gaudi2.o)\n");
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: batch: publish protocol CONSTANT FLAG — mailbox-word publishes use "
+                          "signal_const (store 1, no load), waits use wait_idx_const (compare >= 1, no target "
+                          "read), the closer signal keeps `signal` for the host page, and the mailbox's first "
+                          "16 words are zeroed by a completion-waited scal h2d before each pass "
+                          "(GGML_GAUDI_BATCH_PUBLISH_CONST)\n");
+        }
+        if (batch_signal_sentinel_) {
+            signal_sentinel_kernel_ = kernels_->get("signal_sentinel");
+            if (signal_sentinel_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SIGNAL_SENTINEL is set but the "
+                               "signal_sentinel kernel could not be loaded (signal_sentinel_gaudi2.o)\n");
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: batch: publish chunks use the signal_sentinel kernel "
+                          "(value into slot 0 and op 0 slot 21, 0x5A5A5A5A into op 0 slot 20)\n");
+        }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
@@ -4402,20 +4461,38 @@ class hlthunk_launcher final : public launcher {
         // the store path and the launch shape are the shipped signal's.
         // h1317 Item 9: signal_dual differs only in a second store of the same
         // value into op 0 slot 21 (a different cache line from slot 0).
-        const loaded_kernel * sk = batch_signal_dual_  ? signal_dual_kernel_
-                                 : batch_signal_retry_ ? signal_retry_kernel_
-                                                       : signal_kernel_;
+        // h1317 Item 10: under the const protocol every chunk that writes a
+        // MAILBOX word uses signal_const (store 1, no load). The closer signal —
+        // the one whose word is the host mirror page — keeps the shipped `signal`
+        // because the host waits on that page for the pass sequence (and that
+        // read is not on the ordering path). The sentinel differs only in the
+        // extra stores into op 0 slots 21 / 20.
+        const bool closer_signal = batch_publish_const_ && mirror_ready_ && word_va == mirror_page_.host_va;
+        const bool const_word    = batch_publish_const_ && !closer_signal;
+        const loaded_kernel * sk = const_word              ? signal_const_kernel_
+                                 : batch_signal_sentinel_  ? signal_sentinel_kernel_
+                                 : batch_signal_dual_      ? signal_dual_kernel_
+                                 : batch_signal_retry_     ? signal_retry_kernel_
+                                                           : signal_kernel_;
         if (sk == nullptr) {
             return false;
         }
         tpc::desc sd   = {};
         sd.tensors[0]  = tpc::make_tensor_1d(word_va, 1, 4);
-        if (batch_signal_dual_) {
+        if (batch_signal_sentinel_) {
+            // word2 = op 0 slot 21 (the value), word3 = op 0 slot 20 (the
+            // constant 0x5A5A5A5A inside the kernel), value_t = the sequence.
+            sd.tensors[1] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 21 * sizeof(int32_t), 1, 4);
+            sd.tensors[2] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 20 * sizeof(int32_t), 1, 4);
+            sd.tensors[3] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);
+        } else if (batch_signal_dual_) {
             // the spare word: op 0 slot 21
             sd.tensors[1] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 21 * sizeof(int32_t), 1, 4);
             sd.tensors[2] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the value to publish
         } else {
-            sd.tensors[1] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the value to publish
+            // signal / signal_retry / signal_const: the value tensor is bound but
+            // signal_const never reads it (it stores the constant 1).
+            sd.tensors[1] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);
         }
         sd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
         uint32_t sslot = 0;
@@ -4615,6 +4692,24 @@ class hlthunk_launcher final : public launcher {
                 where, got ? dual : 0, got ? "" : " [read failed]",
                 (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
     }
+    // h1317 Item 10: the sentinel witness report. Same shape as the reports
+    // above, reading op 0 slot 20 (the constant 0x5A5A5A5A signal_sentinel
+    // stored). 0x5A5A5A5A means the chunk's stores LAND, so a slot-0 miss is a
+    // bad load; anything else means the stores were lost. One line per pass; a
+    // no-op when the knob is off.
+    void batch_witness_sentinel_report(const char * where) {
+        if (!batch_signal_sentinel_ || witness_sentinel_reported_pass_ == batch_inflight_pass_) {
+            return;
+        }
+        witness_sentinel_reported_pass_ = batch_inflight_pass_;
+        const uint64_t wva = mail_va_ + (uint64_t) 20 * sizeof(int32_t);
+        int32_t        sen = 0;
+        const bool     got = session_ != nullptr && session_->copy_d2h(&sen, wva, sizeof(sen));
+        fprintf(stderr,
+                "ggml-gaudi: batch: witness-sentinel [%s] slot 20 = %d (0x%08x)%s (pass %llu, seq %d, want %d)\n",
+                where, got ? sen : 0, (unsigned) (got ? sen : 0), got ? "" : " [read failed]",
+                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+    }
     // The host-page word wait: a volatile load, a pause between loads, bounded
     // by the batch budget. On a miss print one line and run the ordinary copy
     // read for this pass, so the run always completes.
@@ -4624,7 +4719,11 @@ class hlthunk_launcher final : public launcher {
         }
         using host_clock = std::chrono::steady_clock;
         volatile int32_t * word = reinterpret_cast<volatile int32_t *>(mirror_page_.host);
-        const int32_t want = batch_inflight_expected_;
+        // The host page holds the pass SEQUENCE written by the closer signal
+        // (which keeps the shipped `signal` even under the const protocol). So
+        // this wait targets the sequence, not the mailbox flags (which are 1
+        // under const and feed only the fallback copy read).
+        const int32_t want = batch_inflight_host_want_;
         const double  bud  = (double) hlthunk_session::batch_timeout_us();
         const host_clock::time_point t0 = host_clock::now();
         size_t  polls = 0;
@@ -4646,6 +4745,7 @@ class hlthunk_launcher final : public launcher {
                 batch_witness_report("host miss");
                 batch_witness_pre_report("host miss");
                 batch_witness_dual_report("host miss");
+                batch_witness_sentinel_report("host miss");
                 return batch_wait_words_pass();
             }
             mirror_pause();
@@ -5480,8 +5580,18 @@ class hlthunk_launcher final : public launcher {
         if (flush_kernel && wait_idx_flush_kernel_ == nullptr) {
             return false;
         }
-        const loaded_kernel * wk = order_nospin_ ? wait_nop_kernel_
-                                 : (flush_kernel ? wait_idx_flush_kernel_ : wait_idx_kernel_);
+        // h1317 Item 10: under the const protocol every wait chunk on the
+        // ordering path uses wait_idx_const (no target read; compare >= 1), so a
+        // stale/wrong sequence cannot steer the wait. This covers the closer
+        // wait and the merged per-queue waiters alike. A missing ELF under the
+        // knob is a refusal, never a silent fallback.
+        if (batch_publish_const_ && wait_idx_const_kernel_ == nullptr) {
+            return false;
+        }
+        const loaded_kernel * wk = order_nospin_          ? wait_nop_kernel_
+                                 : batch_publish_const_   ? wait_idx_const_kernel_
+                                 : flush_kernel           ? wait_idx_flush_kernel_
+                                                          : wait_idx_kernel_;
         if (wk == nullptr || (widx.empty() && carry == 0)) {
             return true;
         }
@@ -5515,7 +5625,10 @@ class hlthunk_launcher final : public launcher {
         // h1317 Item 9: when the flush kernel is selected it must be the kernel
         // both the descriptor and the launch program point at. Otherwise keep
         // the shipped program argument (the wait_idx address) byte-identical.
-        const uint64_t wait_kva = flush_kernel ? wk->device_addr : wait_idx_kernel_->device_addr;
+        // h1317 Item 10: the same holds for the const kernel (and the shipped
+        // order_nospin_ form is left exactly as it was).
+        const bool     alt_wait = !order_nospin_ && (batch_publish_const_ || flush_kernel);
+        const uint64_t wait_kva = alt_wait ? wk->device_addr : wait_idx_kernel_->device_addr;
         tpc::build_program(b, wd, wait_kva, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
@@ -5910,6 +6023,7 @@ class hlthunk_launcher final : public launcher {
                 batch_witness_report("fallback");
                 batch_witness_pre_report("fallback");
                 batch_witness_dual_report("fallback");
+                batch_witness_sentinel_report("fallback");
                 return false;
             }
             usleep(50);
@@ -6164,24 +6278,49 @@ class hlthunk_launcher final : public launcher {
         // it when its signal chunk runs, every consumer when its wait chunk
         // does). A plain host store into mapped memory: no DMA, no CS.
         if (img_arena_ && ok) {
-            batch_seq_++;
-            if (batch_seq_device_) {
-                // h1317 Item 6: the sequence word is the device buffer; write it
-                // over the scal copy transport, in the same slot in the pass
-                // ordering. A missing transport or a refused copy fails the pass
-                // by name — never a silent fall back to the args page.
+            // h1317 Item 10: the const-flag protocol. Zero the mailbox's first
+            // 16 words (a pass's per-queue words) with a completion-waited scal
+            // h2d, so a stale 1 from the previous pass cannot let a multi-part
+            // closer wait pass before this pass's tail signals store their 1.
+            // The previous pass is retired at this point (the deferred wait
+            // above), so no chunk of it is still polling these words. A missing
+            // transport or a refused copy is a named refusal of the pass.
+            if (batch_publish_const_) {
                 scal_copy * sc = session_->scal_copy_transport();
                 if (sc == nullptr) {
-                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: scal copy transport unavailable; "
+                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_PUBLISH_CONST needs the scal copy "
+                                   "transport (GGML_GAUDI_SCAL_COPY) for the per-pass mailbox zeroing; "
                                    "refusing the pass\n");
                     ok = false;
-                } else if (!sc->h2d(batch_seq_va_, &batch_seq_, sizeof(batch_seq_))) {
-                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: sequence h2d to 0x%llx failed; "
-                                   "refusing the pass\n", (unsigned long long) batch_seq_va_);
-                    ok = false;
+                } else {
+                    const int32_t zeros16[16] = {0};
+                    if (!sc->h2d(mail_va_, zeros16, sizeof(zeros16))) {
+                        GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_PUBLISH_CONST: mailbox zeroing h2d "
+                                       "to 0x%llx failed; refusing the pass\n", (unsigned long long) mail_va_);
+                        ok = false;
+                    }
                 }
-            } else {
-                memcpy(args_page_.host, &batch_seq_, sizeof(batch_seq_));
+            }
+            if (ok) {
+                batch_seq_++;
+                if (batch_seq_device_) {
+                    // h1317 Item 6: the sequence word is the device buffer; write it
+                    // over the scal copy transport, in the same slot in the pass
+                    // ordering. A missing transport or a refused copy fails the pass
+                    // by name — never a silent fall back to the args page.
+                    scal_copy * sc = session_->scal_copy_transport();
+                    if (sc == nullptr) {
+                        GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: scal copy transport unavailable; "
+                                       "refusing the pass\n");
+                        ok = false;
+                    } else if (!sc->h2d(batch_seq_va_, &batch_seq_, sizeof(batch_seq_))) {
+                        GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: sequence h2d to 0x%llx failed; "
+                                       "refusing the pass\n", (unsigned long long) batch_seq_va_);
+                        ok = false;
+                    }
+                } else {
+                    memcpy(args_page_.host, &batch_seq_, sizeof(batch_seq_));
+                }
             }
         }
         // item 1: submit the pass as ranges, split at the arm chunks. An arm's
@@ -6393,7 +6532,12 @@ class hlthunk_launcher final : public launcher {
             // value they must reach is the pass sequence just stored into the
             // args page (arena) or the constant `one` (per-pass image).
             batch_inflight_words_ = std::move(batch_build_words_);
-            batch_inflight_expected_ = img_arena_ ? (int32_t) batch_seq_ : batch_one_;
+            // h1317 Item 10: the host page (written by the closer signal) holds
+            // the pass SEQUENCE, so its target is unchanged; the mailbox words
+            // the fallback copy read polls hold the constant flag 1 under the
+            // const protocol.
+            batch_inflight_host_want_ = img_arena_ ? (int32_t) batch_seq_ : batch_one_;
+            batch_inflight_expected_ = batch_publish_const_ ? 1 : batch_inflight_host_want_;
             batch_inflight_pass_    = batch_passes_;  // h1317 Item 6: the witness line names this pass
             // h1297: this pass carries a closer (built now, or stored+replayed).
             batch_inflight_mirror_ =
@@ -6882,6 +7026,17 @@ class hlthunk_launcher final : public launcher {
     bool                     batch_signal_dual_ = false;
     bool                     batch_wait_flush_  = false;
     uint64_t                 witness_dual_reported_pass_ = UINT64_MAX;  // one witness-dual line per pass
+    // h1317 Item 10: GGML_GAUDI_BATCH_PUBLISH_CONST selects the constant-flag
+    // protocol (signal_const / wait_idx_const, per-pass mailbox zeroing);
+    // GGML_GAUDI_BATCH_SIGNAL_SENTINEL selects the sentinel publish (op 0 slot
+    // 20 holds 0x5A5A5A5A, printed as `witness-sentinel` after a miss). Both off
+    // on unset/empty/exactly "0". batch_inflight_host_want_ is the host page's
+    // target (the SEQUENCE); batch_inflight_expected_ is the mailbox words'
+    // target (1 under const, the sequence otherwise).
+    bool                     batch_publish_const_   = false;
+    bool                     batch_signal_sentinel_ = false;
+    uint64_t                 witness_sentinel_reported_pass_ = UINT64_MAX;  // one witness-sentinel line per pass
+    int32_t                  batch_inflight_host_want_ = 0;
     bool                     mirror_ready_         = false;
     size_t                   mirror_host_success_  = 0;
     size_t                   mirror_host_fallbacks_ = 0;

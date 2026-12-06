@@ -358,6 +358,14 @@ set(ELF_MANIFEST_ROWS
     # read (its own ELF, selected by GGML_GAUDI_BATCH_SIGNAL_RETRY; card-only,
     # no glue blob, no sim test by design).
     "signal_retry|1|0|-||-1||||1"
+    # h1317 Item 10: the const protocol's publish — no load, stores the constant
+    # 1 (selected by GGML_GAUDI_BATCH_PUBLISH_CONST for every mailbox-word
+    # publish; card-only, no glue blob, no sim test by design).
+    "signal_const|1|0|-||-1||||1"
+    # h1317 Item 10: the sentinel publish — shipped load, then value into slot 0
+    # and op 0 slot 21 and the constant 0x5A5A5A5A into op 0 slot 20 (selected by
+    # GGML_GAUDI_BATCH_SIGNAL_SENTINEL; card-only, no glue blob, no sim test).
+    "signal_sentinel|1|0|-||-1||||1"
     # h1180: the SSM_CONV depthwise conv body (d_conv == 4). Card-only: it is
     # claimed through the backend, not driven by a sim fixture, so it carries no
     # glue blob and no named sim test.
@@ -379,6 +387,11 @@ set(ELF_MANIFEST_ROWS
     # selected by GGML_GAUDI_BATCH_WAIT_FLUSH for the closer wait; card-only,
     # no glue blob, no sim test by design).
     "wait_idx_flush|1|0|-||-1||||1"
+    # h1317 Item 10: wait_idx with the target READ removed — the constant 1 is
+    # used for the publish-on-behalf prologue and the spin comparison (selected
+    # by GGML_GAUDI_BATCH_PUBLISH_CONST for every wait chunk on the ordering
+    # path; card-only, no glue blob, no sim test by design).
+    "wait_idx_const|1|0|-||-1||||1"
     "wait_nop|1|0|-||-1||||1"
     "wait_so|1|0|-||-1||||1"
     "x2_probe|1|1|generic|x2_probe|19|ggml_x2_probe_gaudi2|instantiate_x2_probe||1"
