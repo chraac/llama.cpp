@@ -27058,6 +27058,18 @@ int rung_h696_mixed() {
     // engines); the region is 0x20000 in every cell that can reach this knob.
     constexpr uint32_t TPC_PERENG_OFF    = 0x16000u;
     constexpr uint32_t TPC_PERENG_STRIDE = 0x200u;
+    // h1311 C1 round 2 (GAUDI_H1222_B2B): the two back-to-back lists (P, C),
+    // their dynamic partners and the consumer engine command buffers live
+    // above the per-engine areas. The region is 0x30000 for this knob only
+    // (0x20000 otherwise, unchanged); nothing below is shrunk. P's CBs are the
+    // existing per-engine producer CBs at TPC_CBS_OFF.
+    constexpr uint32_t B2B_REGION_BYTES = 0x30000u;
+    constexpr uint32_t B2B_DYN_OFF      = 0x19000u;  // P dynamic (256 B)
+    constexpr uint32_t B2B_STAT_OFF     = 0x19100u;  // P static  (256 B, padding-only end)
+    constexpr uint32_t B2B_CDYN_OFF     = 0x19200u;  // C dynamic (256 B)
+    constexpr uint32_t B2B_CSTAT_OFF    = 0x19300u;  // C static  (256 B, padding-only end)
+    constexpr uint32_t B2B_CCBS_OFF     = 0x19400u;  // consumer engine CBs (24 x 0x800, ends at 0x25400)
+    constexpr uint32_t B2B_CCB_STRIDE   = 0x800u;    // the producer CBs' stride
 
     const char * cell_env = getenv("GAUDI_H696_CELL");
     const std::string cell = cell_env != nullptr && cell_env[0] != '\0' ? cell_env : std::string("mix");
@@ -27407,6 +27419,27 @@ int rung_h696_mixed() {
     const uint32_t cbhome    = env_u32("GAUDI_H1222_CBHOME", 0u);
     const uint32_t multidesc = env_u32("GAUDI_H1222_MULTIDESC", 0u);
     const uint32_t pereng    = env_u32("GAUDI_H1222_PERENG", 0u);
+    // h1311 C1 round 2 (card-free apparatus; default 0 = exactly today's bytes,
+    // logs, reads and submissions): the back-to-back ordering question. All
+    // forms are TPC-only, 24 engines, FORM=1 and LISTFORM=1: two static lists,
+    // each with 24 descriptors (cpu_index = i, one per engine), each ending in
+    // the padding-only NOP (ecb::build_static_ecb_list_2chunk_padend). List P
+    // (producer) reuses the rung's per-engine command buffers and writes 3.75
+    // into engine i's slice of the rung's destination; list C (consumer) reads
+    // that slice and writes it + 2.25 (the h1312 rung's consumer arithmetic)
+    // into a SECOND destination, so C reads 6.0 when P ran first and 1.25 when
+    // it read the -1 sentinel. One scheduler program carries the dispatches
+    // back to back with no barrier, no fence and no host wait between them:
+    //   1 = P then C   -> C is 6.0 everywhere (P executed first)
+    //   2 = C then P   -> the plant; if the scheduler preserves program order C
+    //                     reads the sentinel and is 1.25, if C is still 6.0 the
+    //                     scheduler reorders/overlaps the two dispatches
+    //   3 = P alone    -> C stays the -1 sentinel (control)
+    //   4 = C alone    -> P stays the -1 sentinel, C is 1.25 (what the consumer
+    //                     reads without a producer)
+    // The host waits ONCE at the end on the dcore-0 sync object (2 x 6 = 12
+    // increments for forms 1/2, 6 for 3/4) and reads BOTH destinations.
+    const uint32_t b2b_forms = env_u32("GAUDI_H1222_B2B", 0u);
     if (tpc_form > 3u) {
         printf("[H696 FAIL] GAUDI_H696_TPC_FORM must be 0..3\n");
         return 2;
@@ -27471,13 +27504,47 @@ int rung_h696_mixed() {
         printf("[H696 FAIL] GAUDI_H1222_CBHOME/MULTIDESC/PERENG need a TPC cell — no submit made\n");
         return 2;
     }
+    // h1311 C1 round 2: the four B2B forms are one shape; anything else is a
+    // mis-set arm. The SOB wait needs a real sync object and the "add 1"
+    // message, and the program carries no barrier/fence (BARRIERS=1, WAIT=1).
+    if (b2b_forms > 4u) {
+        printf("[H696 FAIL] GAUDI_H1222_B2B must be 0..4\n");
+        return 2;
+    }
+    if (b2b_forms != 0u) {
+        if (cell != "tpc" || do_mme) {
+            printf("[H696 FAIL] GAUDI_H1222_B2B needs a TPC-only cell (CELL=tpc) — no submit made\n");
+            return 2;
+        }
+        if (cbhome != 0u || multidesc != 0u || pereng != 0u) {
+            // The B2B apparatus has its own list/CB layout; the C1 knobs would
+            // move one of its pieces (CB home, cpu/sync object, list topology)
+            // and no arm tests that combination. Reject it rather than guess.
+            printf("[H696 FAIL] GAUDI_H1222_B2B cannot be combined with CBHOME/MULTIDESC/PERENG — "
+                   "no submit made\n");
+            return 2;
+        }
+        if (tpc_form != 1u || (listform & 1u) == 0u || (listform & 6u) != 0u || tpc_cpus != 24u ||
+            tpc_pad != 0u || reps != 1u) {
+            printf("[H696 FAIL] GAUDI_H1222_B2B needs FORM=1, LISTFORM=1, CPUS=24, PAD=0, REPS=1 — "
+                   "no submit made\n");
+            return 2;
+        }
+        if (barriers != 1u || wait != 1u || tpc_so_index == 0u || tpc_so_msg != 0x80000001u) {
+            printf("[H696 FAIL] GAUDI_H1222_B2B needs BARRIERS=1, WAIT=1, SO_INDEX>0, SO_MSG=0x80000001 — "
+                   "no submit made\n");
+            return 2;
+        }
+    }
     if ((listform & 2u) != 0u && cell != "tpc") {
         printf("[H696 FAIL] GAUDI_H696_LISTFORM bit 1 (index 6) needs a TPC-only cell\n");
         return 2;
     }
     // h1311 C1: PERENG places one list pair per engine above the CB area, so
-    // the image is always the 128-KiB form when it is on.
-    const uint32_t region_bytes = (tpc_cpus > 1u || pereng != 0u) ? 0x20000u : REGION_BYTES;
+    // the image is always the 128-KiB form when it is on. h1311 C1 round 2:
+    // B2B adds the two lists and 24 consumer CBs, so it uses the 192-KiB form.
+    const uint32_t region_bytes = (b2b_forms != 0u) ? B2B_REGION_BYTES
+                                : ((tpc_cpus > 1u || pereng != 0u) ? 0x20000u : REGION_BYTES);
     if (tpc_cpus > 1u && (!do_tpc || h706_820)) {
         printf("[H696 FAIL] GAUDI_H696_TPC_CPUS > 1 needs a TPC cell (tpc|mix|pdma_grp|pdma_sig) "
                "— no submit made\n");
@@ -27687,8 +27754,14 @@ int rung_h696_mixed() {
         memset(ccb_tx_bi.host_address, 0, CCB_BYTES);
     }
     // one global_hbm buffer carved: A | B | C | ta | tb | to | pdma_dst | kernel
-    const size_t pdma_dst_off = 3 * t_bytes;
-    const size_t kernel_off   = pdma_dst_off + 4096u;
+    // h1311 C1 round 2: B2B inserts the consumer destination between `to` and
+    // pdma_dst (its own, non-overlapping device VA). The carve grows by one
+    // t_bytes block and pushes pdma_dst/kernel up; b2b_to2_extra is 0 at the
+    // knobless default, so every recorded offset is unchanged.
+    const size_t b2b_to2_extra = b2b_forms != 0u ? t_bytes : 0u;
+    const size_t to2_off       = 3 * t_bytes;  // B2B only: the consumer destination
+    const size_t pdma_dst_off  = 3 * t_bytes + b2b_to2_extra;
+    const size_t kernel_off    = pdma_dst_off + 4096u;
     // ta/tb/to/pdma_dst/k live at op_dev + mme_op_bytes + ..., so the operand
     // region is the MME block PLUS the trailing carve (the old form sized only
     // the carve and overran the allocation).
@@ -27702,6 +27775,7 @@ int rung_h696_mixed() {
     const uint64_t op_dev = op_bi.device_address;
     const uint64_t a_va = op_dev, b_va = op_dev + a_bytes, c_va = op_dev + a_bytes + b_bytes;
     const uint64_t ta_va = op_dev + mme_op_bytes, tb_va = ta_va + t_bytes, to_va = tb_va + t_bytes;
+    const uint64_t b2b_to2_va = op_dev + mme_op_bytes + to2_off;  // B2B consumer destination
     const uint64_t pdma_dst_va = op_dev + mme_op_bytes + pdma_dst_off;
     const uint64_t k_va        = op_dev + mme_op_bytes + kernel_off;
     const uint64_t reg_dev  = reg_bi.device_address;
@@ -28299,6 +28373,92 @@ int rung_h696_mixed() {
                        tpc_cpus, tpc_so_index);
             }
         }
+        // h1311 C1 round 2: the two back-to-back lists and the consumer engine
+        // command buffers. Everything here is built only when the knob is on;
+        // the knobless path allocates, writes, prints and submits nothing new.
+        if (b2b_forms != 0u) {
+            // The consumer command buffer is the producer's proven form-1 body
+            // (msg barriers, tpc_cmd, execute, trailing switch NOP) with
+            // tensors[0] = the producer's destination slice and tensors[2] =
+            // the second destination. Same ELF (add_f32), same operand binding
+            // (tpc::make_tensor_1d / tpc::desc), same per-engine tid slice.
+            auto build_form1_cb = [&](const tpc::desc & d) -> std::vector<uint8_t> {
+                cb::builder pb;
+                pb.reserve(4096);
+                const uint32_t n_t = 3u * (uint32_t) (sizeof(tpc::tensor_desc) / 4);
+                const uint32_t o_s = (uint32_t) (offsetof(tpc::desc, so) / 4);
+                const uint32_t n_s = (uint32_t) ((sizeof(tpc::desc) - offsetof(tpc::desc, so)) / 4);
+                const auto *   w   = reinterpret_cast<const uint32_t *>(&d);
+                pb.wreg_bulk(tpc::qm_tensor_0, w, n_t, cb::barrier::eng_msg);
+                pb.wreg_bulk(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so), w + o_s, n_s - 1,
+                             cb::barrier::msg);
+                pb.wreg32(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so) + (n_s - 1) * 4,
+                          w[o_s + n_s - 1], cb::barrier::msg);
+                pb.wreg32(tpc::tpc_cmd, tpc_cmd_v, cb::barrier::eng_msg);
+                pb.wreg32(tpc::tpc_execute, 1, cb::barrier::msg);
+                const size_t body       = pb.bytes().size();
+                const size_t closing    = sizeof(uint32_t) * 2u;
+                const size_t align_fill = (64u - (body + closing) % 64u) % 64u;
+                for (size_t k = 0; k < align_fill / 8u; k++) {
+                    pb.nop();
+                }
+                const uint32_t finish[2] = { 0u, (0xAu << 24) | (1u << 29) | (1u << 30) | (1u << 31) };
+                pb.raw_bytes(finish, sizeof(finish));
+                return pb.bytes();
+            };
+            std::vector<std::vector<uint8_t>> cb2_cbs(tpc_cpus);
+            std::vector<ecb::static_desc>     cb2_pdesc(tpc_cpus), cb2_cdesc(tpc_cpus);
+            bool                              b2b_build_ok = true;
+            for (uint32_t i = 0; i < tpc_cpus; i++) {
+                tpc::desc cd   = {};
+                cd.tensors[0]  = tpc::make_tensor_1d(to_va, tn, 4);         // P's destination slice
+                cd.tensors[1]  = tpc::make_tensor_1d(tb_va, tn, 4);         // + 2.25
+                cd.tensors[2]  = tpc::make_tensor_1d(b2b_to2_va, tn, 4);    // the second destination
+                cd.so.message  = tpc_so_msg;
+                cd.so.addr     = (uint32_t) (smsync::sob_addr(i / 6u, tpc_so_index) & 0xFFFFFFFFull);
+                cd.k.kernel_base_lo = (uint32_t) (k_va & 0xFFFFFFFFu);
+                cd.k.kernel_base_hi = (uint32_t) (k_va >> 32);
+                const uint32_t first = tpc_points * i / tpc_active;
+                cd.k.tid[0][0]       = first;
+                cd.k.tid[0][1]       = tpc_points * (i + 1) / tpc_active - first;
+                cd.k.kernel_config   = tpc::default_kernel_config(0);
+                cd.k.kernel_id       = 0;
+                cb2_cbs[i]           = build_form1_cb(cd);
+                if (cb2_cbs[i].size() > B2B_CCB_STRIDE) {
+                    printf("[H696 FAIL] b2b consumer CB %u is %zu B > stride %u — no submit made\n", i,
+                           cb2_cbs[i].size(), B2B_CCB_STRIDE);
+                    b2b_build_ok = false;
+                    break;
+                }
+                cb2_pdesc[i] = { (uint32_t) tpc_cbs[i].size(), (uint32_t) RECIPE_IDX_PATCHING,
+                                 (uint32_t) ((TPC_CBS_OFF - RECIPE_OFF) + i * TPC_CB_STRIDE), i };
+                cb2_cdesc[i] = { (uint32_t) cb2_cbs[i].size(), (uint32_t) RECIPE_IDX_PATCHING,
+                                 (uint32_t) ((B2B_CCBS_OFF - RECIPE_OFF) + i * B2B_CCB_STRIDE), i };
+            }
+            if (!b2b_build_ok) {
+                return finish(1);
+            }
+            if (ecb::build_dynamic_ecb_list_2chunk(tpc_img + B2B_DYN_OFF, region_bytes - B2B_DYN_OFF) == 0 ||
+                ecb::build_static_ecb_list_2chunk_padend(tpc_img + B2B_STAT_OFF,
+                                                         region_bytes - B2B_STAT_OFF, cb2_pdesc.data(),
+                                                         tpc_cpus, tpc_op) == 0 ||
+                ecb::build_dynamic_ecb_list_2chunk(tpc_img + B2B_CDYN_OFF, region_bytes - B2B_CDYN_OFF) == 0 ||
+                ecb::build_static_ecb_list_2chunk_padend(tpc_img + B2B_CSTAT_OFF,
+                                                         region_bytes - B2B_CSTAT_OFF, cb2_cdesc.data(),
+                                                         tpc_cpus, tpc_op) == 0) {
+                printf("[H696 FAIL] b2b list build — no submit made\n");
+                return finish(1);
+            }
+            for (uint32_t i = 0; i < tpc_cpus; i++) {
+                memcpy(cb_img + B2B_CCBS_OFF + i * B2B_CCB_STRIDE, cb2_cbs[i].data(), cb2_cbs[i].size());
+            }
+            printf("[H1222] b2b layout: P dyn=+0x%x stat=+0x%x | C dyn=+0x%x stat=+0x%x | consumer CBs "
+                   "+0x%x stride 0x%x x%u (each %zu B), end=+0x%x of 0x%x | both static ends are ONE "
+                   "padding NOP (padend), opcode=%u\n",
+                   B2B_DYN_OFF, B2B_STAT_OFF, B2B_CDYN_OFF, B2B_CSTAT_OFF, B2B_CCBS_OFF, B2B_CCB_STRIDE,
+                   tpc_cpus, cb2_cbs[0].size(), B2B_CCBS_OFF + (uint32_t) tpc_cpus * B2B_CCB_STRIDE,
+                   region_bytes, tpc_op);
+        }
         if (h706_820) {
             printf("[H706] TPC CB at recipe_base+0x%x (off 0x%x, eng=%s)\n", tpc_cb_off, tpc_cb_off,
                    cell == "tpc820e" ? "256" : "0");
@@ -28464,8 +28624,14 @@ int rung_h696_mixed() {
     if (do_tpc) {
         pub_ok = pub_ok && pdma_h2d((const uint8_t *) ta.data(), ta_va, (uint32_t) t_bytes, "ta") &&
                  pdma_h2d((const uint8_t *) tb.data(), tb_va, (uint32_t) t_bytes, "tb") &&
-                 pdma_h2d((const uint8_t *) to_in.data(), to_va, (uint32_t) t_bytes, "to-in") &&
-                 pdma_h2d(tpc.tpc_binary, k_va, tpc.tpc_binary_size, "kernel");
+                 pdma_h2d((const uint8_t *) to_in.data(), to_va, (uint32_t) t_bytes, "to-in");
+        // h1311 C1 round 2: the consumer destination starts at the same -1
+        // sentinel, so a consumer that runs before its producer reads it.
+        if (b2b_forms != 0u) {
+            pub_ok = pub_ok && pdma_h2d((const uint8_t *) to_in.data(), b2b_to2_va, (uint32_t) t_bytes,
+                                        "b2b-c-in");
+        }
+        pub_ok = pub_ok && pdma_h2d(tpc.tpc_binary, k_va, tpc.tpc_binary_size, "kernel");
     }
     // PDMA destination pre-fill (distinct 0xA5) + stage source (0x00..0xFF ramp)
     std::vector<uint8_t> pdma_init(4096, 0xA5u), pdma_src(4096);
@@ -28629,7 +28795,30 @@ int rung_h696_mixed() {
     // the engine's command-buffer fetch (the recipe base) moves to SRAM.
     const uint32_t tpc_core = reg_core;
     if (emit_tpc) {
-        if (pereng != 0u) {
+        if (b2b_forms != 0u) {
+            // h1311 C1 round 2: P and/or C back to back in ONE program, with
+            // no barrier, no fence and no host wait between them. Each dispatch
+            // names its own (dynamic, static) pair at +0x100 within the pair.
+            auto put_p = [&]() {
+                put_dispatch(SCHED_GROUP_TPC_COMPUTE, B2B_STAT_OFF - B2B_DYN_OFF, 0u,
+                             tpc_core + B2B_DYN_OFF, /*gc_nop*/ false);
+            };
+            auto put_c = [&]() {
+                put_dispatch(SCHED_GROUP_TPC_COMPUTE, B2B_CSTAT_OFF - B2B_CDYN_OFF, 0u,
+                             tpc_core + B2B_CDYN_OFF, /*gc_nop*/ false);
+            };
+            if (b2b_forms == 1u) {        // form 1: producer then consumer
+                put_p();
+                put_c();
+            } else if (b2b_forms == 2u) { // form 2 (plant): consumer then producer
+                put_c();
+                put_p();
+            } else if (b2b_forms == 3u) { // form 3: producer alone
+                put_p();
+            } else {                      // form 4: consumer alone
+                put_c();
+            }
+        } else if (pereng != 0u) {
             // one DISPATCH_COMPUTE_ECB_LIST_V3 per engine, each naming its own
             // (dynamic, static) pair at +0x100 within the pair.
             for (uint32_t i = 0; i < tpc_cpus; i++) {
@@ -28721,6 +28910,17 @@ int rung_h696_mixed() {
         printf(" %02x", prog[i]);
     }
     printf(" ...\n");
+    if (b2b_forms != 0u) {
+        // h1311 C1 round 2: the one-chunk contract. A 320-B program that
+        // spanned two 256-B scheduler chunks faulted the card (§11.205), so the
+        // B2B program must fit in ONE chunk; assert it and print the size.
+        if (np > 256u) {
+            printf("[H696 FAIL] b2b program %u B exceeds one 256-B scheduler chunk — no submit made\n", np);
+            return finish(1);
+        }
+        printf("[H1222] b2b program: form=%u dispatches=%u, %u B (fits one 256-B scheduler chunk)\n",
+               b2b_forms, (b2b_forms == 1u || b2b_forms == 2u) ? 2u : 1u, np);
+    }
     if (pereng != 0u) {
         // h1311 C1: the program size and every list pair's core address.
         printf("[H1222] pereng: %u list pairs at +0x%x stride 0x%x | program %u B spans %u scheduler chunks "
@@ -28771,6 +28971,11 @@ int rung_h696_mixed() {
     // launch entry, so rep k must show k * per_rep_delta; each successful wait
     // advances the baseline so the next rep must advance it again.
     const uint32_t per_rep_delta = multidesc != 0u ? tpc_cpus : std::min(tpc_cpus, 6u);
+    // h1311 C1 round 2: forms 1 and 2 issue TWO dispatches per rep, so the
+    // dcore-0 sync object must advance by 2 x (engines on dcore 0) = 12; the
+    // controls (forms 3, 4) issue one and advance by 6.
+    const uint32_t b2b_dispatches = (b2b_forms == 1u || b2b_forms == 2u) ? 2u : 1u;
+    const uint32_t b2b_delta      = b2b_dispatches * std::min(tpc_cpus, 6u);
     uint32_t       sob_base      = sob_before;
     auto sob_wait = [&](uint32_t expected_delta) -> int {
         const auto start = std::chrono::steady_clock::now();
@@ -28909,18 +29114,53 @@ int rung_h696_mixed() {
             if (!dr.mme_ok) rc = 1;
         }
         if (do_tpc) {
-            std::vector<float> got(tn, 0);
-            const bool rok = rx_d2h(to_va, (uint8_t *) got.data(), t_bytes, "to-out");
-            size_t hits = 0, vac = 0;
-            for (uint32_t i = 0; i < tn; i++) {
-                if (std::fabs(got[i] - 3.75f) < 1e-3f) hits++;
-                if (got[i] == -1.0f) vac++;
+            if (b2b_forms != 0u) {
+                // h1311 C1 round 2: read BOTH destinations. P (to_va) holds 3.75
+                // when the producer ran; C (the second destination) holds 6.0
+                // (P ran first), 1.25 (C read the -1 sentinel) or -1 (C alone).
+                // A mix (other > 0) means the two dispatches overlapped.
+                std::vector<float> pg(tn, 0), cg(tn, 0);
+                const bool rok = rx_d2h(to_va, (uint8_t *) pg.data(), t_bytes, "to-out") &&
+                                 rx_d2h(b2b_to2_va, (uint8_t *) cg.data(), t_bytes, "b2b-c");
+                size_t p_prod = 0, p_sent = 0, p_other = 0;
+                size_t c_six = 0, c_one = 0, c_sent = 0, c_other = 0;
+                for (uint32_t i = 0; i < tn; i++) {
+                    if (pg[i] == 3.75f) p_prod++;
+                    else if (pg[i] == -1.0f) p_sent++;
+                    else p_other++;
+                    if (cg[i] == 6.0f) c_six++;
+                    else if (cg[i] == 1.25f) c_one++;
+                    else if (cg[i] == -1.0f) c_sent++;
+                    else c_other++;
+                }
+                const bool want_p_prod = (b2b_forms == 1u || b2b_forms == 2u || b2b_forms == 3u);
+                const bool want_c_six  = (b2b_forms == 1u);
+                const bool want_c_one  = (b2b_forms == 2u || b2b_forms == 4u);
+                const bool want_c_sent = (b2b_forms == 3u);
+                const bool p_ok = want_p_prod ? (p_prod == tn) : (p_sent == tn);
+                const bool c_ok = want_c_six ? (c_six == tn)
+                                : (want_c_one ? (c_one == tn) : (want_c_sent && c_sent == tn));
+                dr.tpc_ok = rok && p_ok && c_ok && p_other == 0 && c_other == 0;
+                printf("[H1222] b2b form=%u readback=%d | P: prod=%zu sentinel=%zu other=%zu (want %s) | "
+                       "C: six=%zu one=%zu sentinel=%zu other=%zu (want %s)\n",
+                       b2b_forms, (int) rok, p_prod, p_sent, p_other, want_p_prod ? "3.75" : "-1.0",
+                       c_six, c_one, c_sent, c_other,
+                       want_c_six ? "6.0" : (want_c_one ? "1.25" : "-1.0"));
+                if (!dr.tpc_ok) rc = 1;
+            } else {
+                std::vector<float> got(tn, 0);
+                const bool rok = rx_d2h(to_va, (uint8_t *) got.data(), t_bytes, "to-out");
+                size_t hits = 0, vac = 0;
+                for (uint32_t i = 0; i < tn; i++) {
+                    if (std::fabs(got[i] - 3.75f) < 1e-3f) hits++;
+                    if (got[i] == -1.0f) vac++;
+                }
+                dr.tpc_ok = rok && hits == tn;
+                printf("[H696] TPC to: %s readback=%d hits=%zu/%u vacuous=%zu (want 3.75)\n",
+                       dr.tpc_ok ? "NONVACUOUS-MATCH" : (vac == tn ? "VACUOUS (all -1.0 pre-fill)" : "MISMATCH"), (int) rok, hits, tn, vac);
+                if (vac == tn) any_vacuous = true;
+                if (!dr.tpc_ok) rc = 1;
             }
-            dr.tpc_ok = rok && hits == tn;
-            printf("[H696] TPC to: %s readback=%d hits=%zu/%u vacuous=%zu (want 3.75)\n",
-                   dr.tpc_ok ? "NONVACUOUS-MATCH" : (vac == tn ? "VACUOUS (all -1.0 pre-fill)" : "MISMATCH"), (int) rok, hits, tn, vac);
-            if (vac == tn) any_vacuous = true;
-            if (!dr.tpc_ok) rc = 1;
         }
         if (do_pdma_grp || do_pdma_sig) {
             std::vector<uint8_t> got(4096, 0);
@@ -28951,6 +29191,11 @@ int rung_h696_mixed() {
             }
             if (do_tpc) {
                 refill_ok = refill_ok && pdma_h2d((const uint8_t *) to_in.data(), to_va, (uint32_t) t_bytes, "to-in");
+                // h1311 C1 round 2 (REPS=1 is enforced, kept for completeness).
+                if (b2b_forms != 0u) {
+                    refill_ok = refill_ok && pdma_h2d((const uint8_t *) to_in.data(), b2b_to2_va,
+                                                      (uint32_t) t_bytes, "b2b-c-in");
+                }
             }
             if (do_pdma_grp || do_pdma_sig) {
                 refill_ok = refill_ok && pdma_h2d(pdma_init.data(), pdma_dst_va, 4096, "pdma-in");
@@ -29011,7 +29256,7 @@ int rung_h696_mixed() {
             // WAIT=1 meters the rep on the descriptor's dcore-0 SOB instead; the
             // target does not advance (no CG credit exists without barriers).
             const auto ws = std::chrono::steady_clock::now();
-            const int lw = wait != 0 ? sob_wait(per_rep_delta)
+            const int lw = wait != 0 ? sob_wait(b2b_forms != 0u ? b2b_delta : per_rep_delta)
                                      : cg_wait(cg, target + expect_credits, 5000000);
             const unsigned long long wall = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - ws).count();
@@ -29034,7 +29279,8 @@ int rung_h696_mixed() {
         // WAIT=1: wait on the descriptor's sync object; the last sob_wait result is
         // lw. No CG credit exists without barriers, so the extra-credit probe is
         // skipped and the target never advances by credits.
-        const int lw = wait != 0 ? sob_wait(per_rep_delta) : cg_wait(cg, target + 1, 5000000);  // target += 1 for the barrier
+        const int lw = wait != 0 ? sob_wait(b2b_forms != 0u ? b2b_delta : per_rep_delta)
+                                 : cg_wait(cg, target + 1, 5000000);  // target += 1 for the barrier
         const unsigned long long wall = (unsigned long long) std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - ws).count();
         printf("[H696] barrier wait rc=%d (target %u) wall %llu us\n", lw, target + 1, wall);
