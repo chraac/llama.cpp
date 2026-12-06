@@ -541,9 +541,10 @@ class hlthunk_launcher final : public launcher {
             batch_ = strcmp(v, "0") != 0;
         }
         // h1312: fold each partition's wait chunk into its op chunk, so a pass
-        // submits one CB per partition instead of two. Default OFF; with the
-        // knob unset (or exactly "0") the chunk list is byte-for-byte the
-        // pre-change list. Read once, in this per-launcher constructor.
+        // submits one CB per partition instead of two. Default ON (2026-12-06);
+        // with the knob unset or empty the chunk list is the merged one, and
+        // only the literal "0" restores the pre-change (unfolded) list. Read
+        // once, in this per-launcher constructor.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_MERGE_WAIT"); v != nullptr && v[0] != '\0') {
             merge_wait_ = strcmp(v, "0") != 0;
         }
@@ -3064,10 +3065,11 @@ class hlthunk_launcher final : public launcher {
     const loaded_kernel * signal_kernel_ = nullptr;  // TPC-side completion publish
     // h1312: GGML_GAUDI_BATCH_MERGE_WAIT — fold a partition's wait_idx chunk
     // into its op chunk (wait program first, each 64-B aligned), so a pass
-    // submits one CB per partition instead of two. Off by default; only the
-    // default wait_idx regime folds (order fence / driver wait / nospin / the
-    // wait_so carrier keep two chunks).
-    bool     merge_wait_     = false;
+    // submits one CB per partition instead of two. On by default (unset or
+    // empty); only the literal "0" turns it off. Only the default wait_idx
+    // regime folds (order fence / driver wait / nospin / the wait_so carrier
+    // keep two chunks).
+    bool     merge_wait_     = true;
     uint64_t merged_chunks_  = 0;  // census: op chunks that carry their wait
     bool                              order_fence_    = false;  // S26: fence gate instead of the wait chunk
     bool                              order_so_move_  = false;  // S26 §16 probe: move only so.addr
