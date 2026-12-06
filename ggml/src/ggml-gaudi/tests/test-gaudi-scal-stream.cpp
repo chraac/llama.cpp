@@ -474,6 +474,10 @@ TEST_F(ScalStreamTest, ScalTpcPassProgramFitsOneChunkAndRefusesForty) {
     }
     scal_pass_opts opts{};
     opts.recipe_base_va = base;
+    // h1317: the stub has no scal operand shim, so the submit path is driven
+    // through its explicit pre-h1317 ECB-area control. The refusal below is the
+    // builder's, before any home is touched.
+    opts.list_home = scal_pass_list_home::ecb_area;
 
     std::vector<uint8_t> area(65536, 0);
     std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
@@ -656,6 +660,10 @@ TEST_F(ScalStreamTest, ScalTpcPassSubmitRunsEveryDescriptor) {
     opts.sob_addr       = 0x400;
     opts.expected_delta = 0;  // the stub cannot model the SOB read (READBLOCK)
     opts.timeout_us     = 1000;
+    // h1317: with no scal operand shim on the stub, the submit drives its
+    // explicit pre-h1317 ECB-area control. The default home is scal_dram; the
+    // ScalTpcPassScalDramRefusesWithoutShim test pins that default and refusal.
+    opts.list_home = scal_pass_list_home::ecb_area;
 
     std::string err;
     ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, chunks, n, opts, &err)) << err;
@@ -677,6 +685,51 @@ TEST_F(ScalStreamTest, ScalTpcPassSubmitRunsEveryDescriptor) {
     }
 }
 
+
+// h1317 Item 2: the default list home is the scal-DRAM home, and a scal_dram
+// submit with no operand shim REFUSES by name — it never falls back to the ECB
+// area the card proved is not executed. The CI stub has no scal_init, so this
+// is exactly the shim-absent path.
+TEST_F(ScalStreamTest, ScalTpcPassScalDramRefusesWithoutShim) {
+    scal_pass_opts opts{};
+    EXPECT_EQ(opts.list_home, scal_pass_list_home::scal_dram);
+    EXPECT_EQ(std::string(scal_pass_list_home_name(opts.list_home)), "scal_dram");
+    EXPECT_EQ(std::string(scal_pass_list_home_name(scal_pass_list_home::ecb_area)), "ecb_area");
+
+    uint8_t src[16] = {};
+    uint8_t dst[16] = {};
+    uint64_t cb_handle = 0;
+    ASSERT_EQ(hlthunk_request_command_buffer(fd, 64, &cb_handle), 0);
+    uint64_t cb_va = 0;
+    ASSERT_EQ(hlthunk_get_mapped_cb_device_va_by_handle(fd, cb_handle, &cb_va), 0);
+    cb::builder b;
+    b.lin_dma((uint64_t) (uintptr_t) src, (uint64_t) (uintptr_t) dst, sizeof(src));
+    ASSERT_LE(b.bytes().size(), 64u);
+    memcpy((void *) (uintptr_t) cb_handle, b.bytes().data(), b.bytes().size());
+    const uint32_t cb_bytes = (uint32_t) b.bytes().size();
+
+    const uint32_t tpc_in[2] = { 0, 1 };
+    scal_pass_chunk chunks[2] = {
+        { cb_va, cb_bytes, tpc_qid(tpc_in[0]) },
+        { cb_va, cb_bytes, tpc_qid(tpc_in[1]) },
+    };
+    opts.recipe_base_va = cb_va;
+
+    std::string        err;
+    scal_tpc_pass_plan plan;
+    EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, chunks, 2, opts, &err, &plan));
+    EXPECT_NE(err.find("scal operand shim"), std::string::npos) << err;
+    EXPECT_NE(err.find("GGML_GAUDI_SCAL_OPERANDS"), std::string::npos) << err;
+
+    // a refusal is neither a submit nor a fallback: no list home was allocated,
+    // no packet reached the ring and no descriptor ran.
+    scal_stream * ss = scal_stream::acquire(fd);
+    ASSERT_NE(ss, nullptr);
+    EXPECT_EQ(ss->list_home_va(), 0u);
+    EXPECT_EQ(ss->list_home_core(), 0u);
+    EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
+    EXPECT_EQ(api.count(), 0u);
+}
 
 TEST_F(ScalStreamTest, SubmitRejectsUnregisteredStream) {
     scal_stream * ss = scal_stream::acquire(fd);

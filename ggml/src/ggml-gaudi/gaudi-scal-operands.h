@@ -85,6 +85,13 @@ class scal_operands {
     void * alloc(pool p, size_t size, uint64_t * va, const char * tag = nullptr);
     void   free(void * buff);
 
+    // h1317 Item 2: the 32-bit scal core address recorded for a buffer alloc()
+    // returned (scal_buffer_info::core_address). A scheduler dispatch carries a
+    // core address, not a device VA, so the scal-DRAM list home needs this.
+    // Returns false on a null handle, an unavailable scal_buffer_get_info, a
+    // refusal, or a zero core address; *core is 0 on every false return.
+    bool buffer_core_address(void * buff, uint32_t * core) const;
+
     // free/total bytes of the `global_hbm` pool (for ggml_backend_dev
     // get_memory). false when the pool info is unavailable.
     bool pool_info(size_t * free_bytes, size_t * total_bytes) const;

@@ -25,7 +25,9 @@
 #include "gaudi-scal-tpc-pass.h"
 
 #include "gaudi-ecb-list.h"
+#include "gaudi-hlthunk-session.h"  // h1317: the per-fd scal shim + copy transport
 #include "gaudi-mme-desc.h"  // detail::mme_sob_read — the backend-linked SOB read
+#include "gaudi-ops.h"       // knob_getenv (the list-home control)
 #include "gaudi-qids.h"
 #include "gaudi-scal-stream.h"
 
@@ -57,6 +59,26 @@ bool refusef(std::string * err, const char * fmt, Args... args) {
     char msg[320];
     std::snprintf(msg, sizeof(msg), fmt, args...);
     return refuse(err, msg);
+}
+
+// h1317 Item 2: GGML_GAUDI_SCAL_PASS_LIST_HOME=ecb selects the pre-h1317 ECB
+// area (the card-proven failing control), so the same binary can reproduce the
+// old form. OFF when unset, empty, or exactly "0" — a string compare, not
+// env_on (which reads "0" as ON). Any other value keeps `opts.list_home`; the
+// knob is read per submit because this is a per-pass decision, not a hot path.
+bool knob_uses_ecb_area() {
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_HOME");
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+        return false;
+    }
+    if (std::strcmp(v, "ecb") == 0 || std::strcmp(v, "ecb_area") == 0) {
+        return true;
+    }
+    if (std::strcmp(v, "scal_dram") != 0) {
+        GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_LIST_HOME='%s' "
+                      "(want 'ecb' or 'scal_dram'); keeping the option's home\n", v);
+    }
+    return false;
 }
 
 constexpr uint32_t kRecipeIndex = RECIPE_IDX_PATCHING;  // 0; index 6 faults (§11.200)
@@ -238,6 +260,11 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             plan->n_descriptors = desc_total;
             plan->program_bytes = w;
             plan->area_bytes    = (uint32_t) area_bytes;
+            // The pure builder writes to the caller's buffer; report the home
+            // the caller asked for. The submit path overrides this with the
+            // effective home and the bytes it actually staged.
+            plan->list_home     = o.list_home;
+            plan->staged_bytes  = 0;
         }
     }
     return true;
@@ -252,14 +279,77 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
                        acquire_err.empty() ? "(no reason reported)" : acquire_err.c_str());
     }
 
-    // Validate/build FIRST: a refused pass registers no ring, reads no sync
-    // object and submits nothing.
-    uint8_t                    program[SCAL_PASS_PROGRAM_LIMIT] = {};
-    scal_tpc_pass_plan         plan;
-    if (!scal_tpc_pass_build(chunks, n, o, ss->ecb_area(), ss->ecb_area_size(), ss->ecb_area_core_addr(),
-                             program, sizeof(program), &plan, err)) {
+    // h1317 Item 2: the list home. scal_dram (the card-proven home) is the
+    // default; the knob forces the pre-h1317 ECB area for the A/B control.
+    const scal_pass_list_home home =
+        knob_uses_ecb_area() ? scal_pass_list_home::ecb_area : o.list_home;
+
+    // Validate/build FIRST: a refused pass writes no list, stages nothing,
+    // registers no ring, reads no sync object and submits nothing. For the
+    // scal-DRAM home the lists are built into this stack stage. The one-chunk
+    // program ceiling caps an acceptable pass at SCAL_PASS_MAX_DISPATCHES (19)
+    // list pairs, so the stage is the largest area the builder can accept and
+    // there is no per-pass allocation.
+    uint8_t program[SCAL_PASS_PROGRAM_LIMIT] = {};
+    uint8_t list_stage[SCAL_PASS_MAX_DISPATCHES * SCAL_PASS_LIST_PAIR_BYTES] = {};
+
+    uint8_t * list_area       = nullptr;
+    uint32_t  list_area_bytes = 0;
+    uint32_t  list_area_core  = 0;
+    uint64_t  list_area_va    = 0;
+
+    if (home == scal_pass_list_home::ecb_area) {
+        list_area       = ss->ecb_area();
+        list_area_bytes = ss->ecb_area_size();
+        list_area_core  = ss->ecb_area_core_addr();
+    } else {
+        // The operand shim (scal's hbm_shared pool, region 5) and the PDMA copy
+        // transport are REFUSALS, never a silent fallback to the ECB area — the
+        // card proved a TPC static list there is never executed (h1317 U1). Both
+        // must be reachable before the build because the program carries the
+        // buffer's core address.
+        hlthunk_session & sess = gaudi_session_for_fd(fd);
+        if (sess.scal() == nullptr) {
+            return refusef(err,
+                           "list home scal_dram needs the scal operand shim (GGML_GAUDI_SCAL_OPERANDS=1 so "
+                           "scal_init runs); refusing rather than using the ECB area");
+        }
+        if (sess.scal_copy_transport() == nullptr) {
+            return refusef(err,
+                           "list home scal_dram needs the scal copy transport (GGML_GAUDI_SCAL_COPY=1); "
+                           "refusing rather than using the ECB area");
+        }
+        // Allocate ONCE per fd (later passes reuse the buffer); report the
+        // staging destination VA and the dispatch's core address.
+        if (!ss->list_home(SCAL_PASS_DEFAULT_AREA, &list_area_va, &list_area_core, err)) {
+            return false;  // list_home named and logged the reason
+        }
+        list_area       = list_stage;
+        list_area_bytes = sizeof(list_stage);
+    }
+
+    scal_tpc_pass_plan plan;
+    if (!scal_tpc_pass_build(chunks, n, o, list_area, list_area_bytes, list_area_core, program,
+                             sizeof(program), &plan, err)) {
         return false;
     }
+
+    // Stage the lists into the scal-DRAM home over the PDMA transport. h2d waits
+    // its own completion group, so the bytes are in DRAM before the scheduler
+    // program is submitted.
+    if (home == scal_pass_list_home::scal_dram) {
+        scal_copy * sc = gaudi_session_for_fd(fd).scal_copy_transport();
+        if (sc == nullptr) {  // the check above passed; this is unreachable
+            return refusef(err, "list home scal_dram: the scal copy transport is unavailable at the stage");
+        }
+        if (!sc->h2d(list_area_va, list_stage, plan.area_bytes)) {
+            return refusef(err, "list home scal_dram: staging %u B to va 0x%llx failed", plan.area_bytes,
+                           (unsigned long long) list_area_va);
+        }
+        plan.staged_bytes = plan.area_bytes;
+    }
+    plan.list_home = home;
+
     if (plan_out != nullptr) {
         *plan_out = plan;
     }
@@ -288,8 +378,9 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         return refusef(err, "scal submit failed: %s",
                        submit_err.empty() ? "(no reason reported)" : submit_err.c_str());
     }
-    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches, program %u B, lists %u B\n", plan.n_lists,
-                   plan.program_bytes, plan.area_bytes);
+    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches, program %u B, lists %u B home=%s staged=%u B\n",
+                   plan.n_lists, plan.program_bytes, plan.area_bytes, scal_pass_list_home_name(plan.list_home),
+                   plan.staged_bytes);
 
     if (o.expected_delta == 0) {
         return true;

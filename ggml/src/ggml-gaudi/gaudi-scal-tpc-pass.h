@@ -37,10 +37,16 @@
 //     per-queue FIFO, so the grouping below reproduces it exactly.
 //   * `cpu_index` is GROUP-LOCAL: the linear TPC index 0..23, never the global
 //     ARC id gaudi2_queue_to_arc_cpu(qid) returns (6..29).
-//   * the lists live in the stream's ECB area (a scal host-mapped region with
-//     a 32-bit core address the scheduler reads); the command buffers stay in
-//     the launcher's hlthunk SRAM and `recipe_base_va` is the SRAM base their
-//     `cb_va` values are offsets from (§11.206 R3).
+//   * the lists live in a scal DRAM list home by default (allocated once per fd
+//     from the operand shim's hbm_shared pool, region 5 — the core-addressable
+//     pool the card proved; global_hbm is not addressable by the cores —
+//     staged with a scal PDMA copy BEFORE the program is submitted); the
+//     command buffers stay in the launcher's hlthunk SRAM and `recipe_base_va`
+//     is the SRAM base their `cb_va` values are offsets from (§11.206 R3). The
+//     pre-h1317 form kept the lists in the stream's ECB area; the card proved a
+//     TPC static list there is never fetched (§11.209 U1), so that is an
+//     explicit control only (`scal_pass_opts::list_home == ecb_area`,
+//     GGML_GAUDI_SCAL_PASS_LIST_HOME).
 //   * the scheduler program must fit ONE 256-byte chunk: a two-chunk program
 //     faulted the card in round 1. The proven barrier-less form is a recipe
 //     update + the 8-byte sched NOP + one 12-byte dispatch per list; with one
@@ -65,11 +71,23 @@ struct scal_pass_chunk {
     uint32_t qid;      // a stream-0 TPC launch queue (gaudi2_tpc_qid(t, 0), t in 0..23)
 };
 
+// Where a pass's static lists live. h1317: the card proved a TPC static list
+// in the stream's ECB area is never executed (U1), while the same bytes in a
+// scal DRAM image retire (U0), so scal_dram is the default. `ecb_area` keeps
+// the pre-h1317 behaviour as the same-binary A/B control
+// (GGML_GAUDI_SCAL_PASS_LIST_HOME=ecb).
+enum class scal_pass_list_home { scal_dram, ecb_area };
+
+inline const char * scal_pass_list_home_name(scal_pass_list_home h) {
+    return h == scal_pass_list_home::ecb_area ? "ecb_area" : "scal_dram";
+}
+
 struct scal_pass_opts {
-    uint64_t recipe_base_va;  // the SRAM arena base cb_va values are offsets from
-    uint32_t sob_addr;        // 32-bit sync-object address the completion poll reads
-    uint32_t expected_delta;  // how many increments that object must gain (0 = don't wait)
-    uint32_t timeout_us;      // the wait's bound, in scal's unit (microseconds)
+    uint64_t            recipe_base_va;  // the SRAM arena base cb_va values are offsets from
+    uint32_t            sob_addr;        // 32-bit sync-object address the completion poll reads
+    uint32_t            expected_delta;  // how many increments that object must gain (0 = don't wait)
+    uint32_t            timeout_us;      // the wait's bound, in scal's unit (microseconds)
+    scal_pass_list_home list_home = scal_pass_list_home::scal_dram;  // h1317: list placement
 };
 
 // The one-chunk scheduler-program contract. 256 B is the firmware's window; a
@@ -93,6 +111,11 @@ struct scal_tpc_pass_plan {
     uint32_t n_descriptors = 0;  // total chunks carried (== n on success)
     uint32_t program_bytes = 0;
     uint32_t area_bytes    = 0;  // n_lists * SCAL_PASS_LIST_PAIR_BYTES
+    // h1317: the home the submit actually used, and how many bytes it staged
+    // into it (area_bytes for scal_dram, 0 for the pre-existing ECB area). The
+    // hook prints both; a pure build reports the home opts asked for.
+    scal_pass_list_home list_home    = scal_pass_list_home::scal_dram;
+    uint32_t            staged_bytes = 0;
 };
 
 // Validate, group, build every list pair into `list_area` and the ONE scheduler
@@ -105,16 +128,21 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                          uint8_t * program, uint32_t program_capacity, scal_tpc_pass_plan * plan,
                          std::string * err);
 
-// Submit one pass on scal's compute0 stream and wait for completion. Takes the
-// stream's ECB area and ring, builds through scal_tpc_pass_build, submits the
-// program with ONE submit_packet, then polls `sob_addr` until it has gained
+// Submit one pass on scal's compute0 stream and wait for completion. Chooses
+// the list home from `o.list_home` (overridden to ecb_area by
+// GGML_GAUDI_SCAL_PASS_LIST_HOME=ecb), builds through scal_tpc_pass_build,
+// stages the lists into the scal-DRAM home when that home is selected, submits
+// the program with ONE submit_packet, then polls `sob_addr` until it has gained
 // `expected_delta` (or `timeout_us` elapses; `expected_delta == 0` submits and
 // returns without waiting). Returns false with a named reason on any refusal or
-// timeout. Needs scal_init to have run (the live scal handle is borrowed).
+// timeout — including an unavailable operand shim or scal copy transport, which
+// are refusals, never a fallback to the ECB area. Needs scal_init to have run
+// (the live scal handle is borrowed).
 //
 // `plan_out`, when non-null, receives the plan the build produced (the dispatch
-// count and program/area sizes) so a caller can log what it dispatched. It is
-// an optional report of the same build, not a change to the submit semantics.
+// count and program/area sizes) plus the home and staged byte count, so a caller
+// can log what it dispatched. It is an optional report of the same build, not a
+// change to the submit semantics.
 bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
                           std::string * err = nullptr, scal_tpc_pass_plan * plan_out = nullptr);
 

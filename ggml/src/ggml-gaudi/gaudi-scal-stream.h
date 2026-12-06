@@ -122,6 +122,25 @@ class scal_stream {
                        uint32_t ring_bytes = 0);
     bool registered() const { return registered_; }
 
+    // ---- h1317 Item 2: the scal-DRAM home for TPC static lists -----------
+    // Allocate ONCE per fd a `bytes`-byte (256-byte aligned) list buffer from
+    // the session's scal operand shim (`hbm_shared`, region 5 — the pool the
+    // card proved core-addressable; `global_hbm` is not addressable by the
+    // cores, so its "core address" is only a pool offset) and report the device
+    // VA a staging copy writes plus the 32-bit core address the scheduler
+    // program dispatches. The buffer is owned by THIS object: teardown()
+    // releases it while scal is still alive (the device dtor destroys the
+    // session before scal_destroy; a free after scal_destroy is UB). A second
+    // call returns the same buffer (refusing when it is smaller than asked).
+    // Returns false with a named reason when the operand shim is absent
+    // (GGML_GAUDI_SCAL_OPERANDS), the allocation fails, or the addresses are
+    // not 256-byte aligned. This is the list home the card proved fetchable;
+    // the stream's ECB area is NOT a TPC static-list home (h1317 U1).
+    bool list_home(uint32_t bytes, uint64_t * va, uint32_t * core, std::string * err);
+    uint64_t list_home_va() const { return list_home_va_; }
+    uint32_t list_home_core() const { return list_home_core_; }
+    uint32_t list_home_bytes() const { return list_home_bytes_; }
+
     // Host-side activation of the production firmware: writes
     // SCAL_INIT_COMPLETED into the sched canary (scal activateEngines). Only
     // valid once the FW config scratchpads are set up — see plan §H3c.4.
@@ -183,6 +202,13 @@ class scal_stream {
     void * ecb_list_buf_         = nullptr;             // scal host_shared buffer handle
     int  (*ecb_list_free_)(void *) = nullptr;           // scal_free_buffer
     bool   ecb_list_host_shared_ = false;               // true when ecb_area_ is the scal buffer
+
+    // h1317 Item 2: the scal-DRAM list home (hbm_shared, region 5), owned here
+    // so it is freed from teardown() before the device's scal_destroy.
+    void *   list_home_buf_   = nullptr;  // scal buffer handle
+    uint64_t list_home_va_    = 0;        // device VA the staging copy writes
+    uint32_t list_home_core_  = 0;        // 32-bit core address the dispatch carries
+    uint32_t list_home_bytes_ = 0;        // its size (a repeated ask must fit)
 
     uint32_t pi_ = 0;  // cumulative ring byte position (mod ring_size)
     scal_fw_state fw_;

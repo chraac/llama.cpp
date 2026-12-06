@@ -363,6 +363,22 @@ void scal_stream::teardown() {
         ecb_list_buf_         = nullptr;
         ecb_list_host_shared_ = false;
     }
+    // h1317 Item 2: reclaim the scal-DRAM list home on the same rule — free it
+    // while the shim (and therefore scal) is alive; when the session has already
+    // been erased from the cache (the device dtor's gaudi_session_release), skip
+    // the free and let scal_destroy reclaim the whole pool. Never free after
+    // scal_destroy (UB).
+    if (list_home_buf_ != nullptr) {
+        hlthunk_session * sess = gaudi_session_peek(fd_);
+        scal_operands *   ops  = sess != nullptr ? sess->scal() : nullptr;
+        if (ops != nullptr) {
+            ops->free(list_home_buf_);
+        }
+        list_home_buf_   = nullptr;
+        list_home_va_    = 0;
+        list_home_core_  = 0;
+        list_home_bytes_ = 0;
+    }
     ring_ = nullptr;
     ecb_area_ = nullptr;
 #if defined(__unix__) || defined(__APPLE__)
@@ -568,6 +584,96 @@ bool scal_stream::submit_packet(const void * pkt, uint32_t size, std::string * e
 
     GGML_LOG_DEBUG("ggml-gaudi: scal-stream: submit %u bytes at 0x%x (pi %u)\n", size, offset, pi_);
     return doorbell(pi_, err);
+}
+
+// h1317 Item 2: the scal-DRAM home for a pass's static lists. The card proved a
+// TPC static list in the stream's ECB area is never fetched (U1: SOB 0 -> 0, no
+// fault), while the same bytes in a scal DRAM image retire (U0). Allocate once
+// per fd from the operand shim's `hbm_shared` pool (region 5) and expose both
+// the device VA (the staging copy's destination) and the core address (the
+// dispatch's list address). `hbm_shared`, not `global_hbm`: the latter is not
+// addressable by the cores, so its "core address" is only a pool offset. The
+// buffer belongs to this object so teardown() reclaims it while scal is alive.
+bool scal_stream::list_home(uint32_t bytes, uint64_t * va, uint32_t * core, std::string * err) {
+    if (va != nullptr) {
+        *va = 0;
+    }
+    if (core != nullptr) {
+        *core = 0;
+    }
+    if (bytes == 0 || (bytes & 0xFFu) != 0) {
+        set_err(err, "list home: size must be a non-zero multiple of 256 bytes");
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s (%u B)\n",
+                       err != nullptr ? err->c_str() : "list home size", bytes);
+        return false;
+    }
+    if (list_home_buf_ != nullptr) {
+        if (bytes > list_home_bytes_) {
+            set_err(err, "list home: the per-fd buffer is smaller than this pass needs");
+            GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s (%u B asked, %u B held)\n",
+                           err != nullptr ? err->c_str() : "list home too small", bytes, list_home_bytes_);
+            return false;
+        }
+        if (va != nullptr) {
+            *va = list_home_va_;
+        }
+        if (core != nullptr) {
+            *core = list_home_core_;
+        }
+        return true;
+    }
+
+    // The shim is the per-fd device owner of scal's pools (scal_init must have
+    // run — GGML_GAUDI_SCAL_OPERANDS). Refuse by name rather than falling back
+    // to the ECB area, the known-broken home.
+    hlthunk_session * sess = gaudi_session_peek(fd_);
+    scal_operands *   ops  = sess != nullptr ? sess->scal() : nullptr;
+    if (ops == nullptr) {
+        set_err(err, "list home: the scal operand shim is unavailable (set GGML_GAUDI_SCAL_OPERANDS=1 so "
+                     "scal_init runs); refusing rather than using the ECB area");
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s\n",
+                       err != nullptr ? err->c_str() : "list home: no operand shim");
+        return false;
+    }
+
+    uint64_t dev_va = 0;
+    // region 5: the pool the card proved core-addressable (U0, core 0x52019000).
+    void * buf = ops->alloc(scal_operands::pool::hbm_shared, bytes, &dev_va, "scal-pass-lists");
+    if (buf == nullptr || dev_va == 0) {
+        set_err(err, "list home: allocating the scal-DRAM list buffer failed");
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s (%u B from hbm_shared)\n",
+                       err != nullptr ? err->c_str() : "list home allocation failed", bytes);
+        return false;
+    }
+    uint32_t core_addr = 0;
+    if (!ops->buffer_core_address(buf, &core_addr) || core_addr == 0) {
+        ops->free(buf);
+        set_err(err, "list home: scal did not report a core address for the list buffer");
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s\n",
+                       err != nullptr ? err->c_str() : "list home: no core address");
+        return false;
+    }
+    if ((core_addr & 0xFFu) != 0) {
+        ops->free(buf);
+        set_err(err, "list home: the core address is not 256-byte aligned");
+        GGML_LOG_ERROR("ggml-gaudi: scal-stream: %s (0x%x)\n",
+                       err != nullptr ? err->c_str() : "list home: unaligned core address", core_addr);
+        return false;
+    }
+
+    list_home_buf_   = buf;
+    list_home_va_    = dev_va;
+    list_home_core_  = core_addr;
+    list_home_bytes_ = bytes;
+    GGML_LOG_INFO("ggml-gaudi: scal-stream: list home ready (va 0x%llx core 0x%08x, %u B)\n",
+                  (unsigned long long) list_home_va_, list_home_core_, list_home_bytes_);
+    if (va != nullptr) {
+        *va = list_home_va_;
+    }
+    if (core != nullptr) {
+        *core = list_home_core_;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------

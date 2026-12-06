@@ -248,6 +248,23 @@ void scal_operands::free(void * buff) {
     }
 }
 
+bool scal_operands::buffer_core_address(void * buff, uint32_t * core) const {
+    if (core != nullptr) {
+        *core = 0;
+    }
+    if (buff == nullptr || fn_buf_info_ == nullptr) {
+        return false;
+    }
+    scal_buffer_info info = {};
+    if (fn_buf_info_(buff, &info) != 0 || info.core_address == 0) {
+        return false;
+    }
+    if (core != nullptr) {
+        *core = info.core_address;
+    }
+    return true;
+}
+
 bool scal_operands::pool_info(size_t * free_bytes, size_t * total_bytes) const {
     if (pool_ == nullptr || fn_pool_info_ == nullptr) {
         return false;
@@ -290,6 +307,13 @@ void * scal_operands::alloc(pool, size_t, uint64_t *, const char *) {
 }
 
 void scal_operands::free(void *) {}
+
+bool scal_operands::buffer_core_address(void *, uint32_t * core) const {
+    if (core != nullptr) {
+        *core = 0;
+    }
+    return false;
+}
 
 bool scal_operands::pool_info(size_t *, size_t *) const {
     return false;
