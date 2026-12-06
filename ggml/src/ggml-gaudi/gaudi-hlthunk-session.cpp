@@ -306,6 +306,12 @@ hlthunk_session::~hlthunk_session() {
     // while the session cache is itself being destroyed.
 }
 
+// h1311: the three lazily-owned scal facilities (see the header). Const and
+// allocation-free: it only reads the borrowed pointer and two unique_ptrs.
+bool hlthunk_session::scal_active() const {
+    return scal_ops_ != nullptr || stream_ != nullptr || scal_copy_ != nullptr;
+}
+
 bool hlthunk_session::attach(int fd) {
     if (fd < 0) {
         return false;
@@ -1534,6 +1540,23 @@ bool hlthunk_session::copy_d2h_direct(void * dst, uint64_t src_va, size_t size) 
 // device impl owns them); a null entry keeps a default (ok()==false) session.
 // (Tracked as the D10/D11 "state keyed by fd" debt: moving it behind the
 // device object is a registry-API change, not a teardown fix.)
+//
+// TEARDOWN ORDER (h1311). Function-local statics are destroyed in reverse of
+// the completion of their construction. This cache is normally constructed on
+// the first launch/copy, i.e. AFTER ggml_backend_gaudi_reg() built the device
+// registry, so it is destroyed FIRST and every session (and its scal ring /
+// scal copy buffers) dies while scal and the fd are still alive.
+//
+// The one exception is GGML_GAUDI_SCAL_OPERANDS: scal_operands::open() enters
+// debug mode and binds the operands shim through gaudi_session_for_fd() from
+// the device CONSTRUCTOR (gaudi-scal-operands.cpp:105,156), i.e. while the
+// device registry is still being constructed. This cache then COMPLETES first
+// and the device registry completes last, so the registry (and its
+// ~ggml_backend_gaudi_device_impl, which runs scal_destroy and hlthunk_close)
+// is destroyed BEFORE this cache — the sessions would otherwise be destroyed
+// after scal_destroy and after the fd closes. gaudi_session_release() is what
+// keeps that path safe: the device dtor destroys its session explicitly,
+// before scal_destroy, while both are alive.
 namespace {
 
 std::unordered_map<int, std::unique_ptr<hlthunk_session>> & session_cache() {
@@ -1564,6 +1587,27 @@ hlthunk_session * gaudi_session_peek(int fd) {
     std::lock_guard<std::mutex> lock(session_cache_mutex());
     auto it = session_cache().find(fd);
     return it == session_cache().end() ? nullptr : it->second.get();
+}
+
+// h1311: destroy the cached session for `fd` now (see the TEARDOWN ORDER note
+// above the cache). The entry is pulled out and erased under the lock, then
+// destroyed AFTER the lock is released: scal_stream::teardown() calls the
+// non-creating gaudi_session_peek(fd) to free its host_shared ECB buffer, and
+// this mutex is not recursive. Once erased, that peek returns nullptr, so the
+// ECB buffer is left for scal_destroy to reclaim instead of being freed —
+// harmless, the whole pool is about to be torn down by the caller.
+void gaudi_session_release(int fd) {
+    std::unique_ptr<hlthunk_session> doomed;
+    {
+        std::lock_guard<std::mutex> lock(session_cache_mutex());
+        auto it = session_cache().find(fd);
+        if (it == session_cache().end()) {
+            return;
+        }
+        doomed = std::move(it->second);
+        session_cache().erase(it);
+    }
+    // `doomed` is destroyed here, outside the lock.
 }
 
 // h612: the per-fd scal ring, owned by this long-standing object. Created on

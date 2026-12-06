@@ -133,6 +133,18 @@ class hlthunk_session {
     scal_operands * scal() const { return scal_ops_; }
     void            set_scal_operands(scal_operands * ops) { scal_ops_ = ops; }
 
+    // h1311: is any scal facility up on this session's fd? True iff the device
+    // ctor bound the borrowed operands shim (scal_init ran under
+    // GGML_GAUDI_SCAL_OPERANDS), or this session lazily created its scal ccb
+    // ring, or its scal copy transport. Cheap and side-effect-free: it never
+    // creates anything. NOTE: only the operands shim and the copy transport
+    // imply scal_init has run; a ccb ring alone does not (the ring's init
+    // never calls scal_init), and it is scal_init that stops a legacy hlthunk
+    // CS from ever completing (B1). A caller that needs "a legacy wait can
+    // never retire" must test scal() != nullptr, not this predicate. No caller
+    // yet; a later h1311 unit wires it.
+    bool scal_active() const;
+
     const hlthunk_hw_ip_info & hw_ip() const { return hw_ip_; }
 
     // copy qid: first user-owned PDMA channel (pdma_user_owned_ch_mask),
@@ -403,6 +415,12 @@ hlthunk_session & gaudi_session_for_fd(int fd);
 // Used by teardown paths (scal_stream::release/find) that must not attach a
 // new session just to drop one.
 hlthunk_session * gaudi_session_peek(int fd);
+
+// h1311: destroy the cached session for `fd` now (non-creating; no-op when
+// none). The device dtor calls this before scal_destroy and hlthunk_close so
+// the session-owned scal ring / scal copy buffers are freed while scal and the
+// fd are both still alive. See the teardown-order note at the session cache.
+void gaudi_session_release(int fd);
 
 #if defined(__GNUC__) || defined(__clang__)
 // real session copies (gaudi-hlthunk-session.cpp, GNU/Clang: shares gaudi-cb)

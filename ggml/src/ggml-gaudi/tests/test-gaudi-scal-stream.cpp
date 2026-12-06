@@ -121,6 +121,21 @@ std::vector<uint8_t> sched_nop_packet(uint32_t pad_bytes) {
     return pkt;
 }
 
+// h1311: the scal-active predicate sees a real scal facility — the acquired
+// ccb ring — turn ON, and release turn it back OFF. SetUp releases any ring
+// and resets the emulated FW before each test, so the session starts OFF.
+TEST_F(ScalStreamTest, ScalActiveTracksRingFacility) {
+    hlthunk_session & sess = gaudi_session_for_fd(fd);
+    EXPECT_FALSE(sess.scal_active());
+
+    scal_stream * ss = scal_stream::acquire(fd);
+    ASSERT_NE(ss, nullptr);
+    EXPECT_TRUE(sess.scal_active());
+
+    scal_stream::release(fd);
+    EXPECT_FALSE(sess.scal_active());
+}
+
 TEST_F(ScalStreamTest, AcquireMapsArcBlocksAndHostRing) {
     std::string err;
     scal_stream * ss = scal_stream::acquire(fd, &err);

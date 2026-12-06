@@ -351,4 +351,18 @@ TEST_F(SessionTest, SessionForFdCache) {
     EXPECT_EQ(memcmp(in, out, sizeof(in)), 0);
 }
 
+// h1311: the scal-active predicate is OFF on a fresh session. The CI stub has
+// no scal_init, no operands shim and no copy/ring transport, so all three
+// facilities are absent — this pins the OFF value the launcher relies on.
+// (The ON value needs a live facility; it is pinned in test-gaudi-scal-stream,
+// whose harness is the one that drives stream creation on the stub.)
+TEST_F(SessionTest, ScalActiveOffWithoutFacility) {
+    hlthunk_session s;
+    ASSERT_TRUE(s.attach(SessionTest::fd));
+    EXPECT_FALSE(s.scal_active());
+
+    // the cached per-fd session is likewise fresh (nothing here creates scal)
+    EXPECT_FALSE(gaudi_session_for_fd(SessionTest::fd).scal_active());
+}
+
 } // namespace

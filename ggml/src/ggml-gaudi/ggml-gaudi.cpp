@@ -1626,16 +1626,22 @@ struct ggml_backend_gaudi_device_impl {
 
     ~ggml_backend_gaudi_device_impl() {
 #if defined(__GNUC__) || defined(__clang__)
-        // h700: drop the session's borrowed pointer, then scal_destroy the shim
-        // BEFORE the fd closes (scal_destroy releases the pool and the FW it
-        // started). `scal_ops` is always null off GNU (the shim stub), and the
-        // session registry is GNU-only, so this block is GNU-only too.
-        if (scal_ops != nullptr) {
-            if (ggml::gaudi::hlthunk_session * s = ggml::gaudi::gaudi_session_peek(fd)) {
-                s->set_scal_operands(nullptr);
-            }
-            scal_ops.reset();
+        // h1311: destroy this fd's session FIRST — while scal and the fd are
+        // both still alive. With GGML_GAUDI_SCAL_OPERANDS on, scal_operands::
+        // open() binds through gaudi_session_for_fd() from THIS constructor,
+        // so the session cache completes its construction before this device
+        // registry does and is therefore destroyed after it at exit. Without
+        // this explicit release the session's scal_stream/scal_copy
+        // destructors would free scal buffers (and unmap through the fd)
+        // after scal_destroy and after hlthunk_close. See the TEARDOWN ORDER
+        // note above session_cache() in gaudi-hlthunk-session.cpp.
+        if (fd >= 0) {
+            ggml::gaudi::gaudi_session_release(fd);
         }
+        // h700: scal_destroy the shim BEFORE the fd closes (scal_destroy
+        // releases the pool and the FW it started). The session that held the
+        // borrowed pointer is already gone.
+        scal_ops.reset();
 #endif
         if (fd >= 0) {
             hlthunk_close(fd);
@@ -3160,6 +3166,11 @@ static uint64_t gaudi_proc_arena_touch(int fd) {
 
 // backend registry, called only once for the gaudi backend
 ggml_backend_reg_t ggml_backend_gaudi_reg() {
+    // h1311: this static may complete its construction AFTER the per-fd session
+    // cache (scal_operands::open() builds sessions from the device ctor), so
+    // it can be destroyed before that cache. The device dtor therefore releases
+    // its session explicitly before scal_destroy/close; see the TEARDOWN ORDER
+    // note above session_cache() in gaudi-hlthunk-session.cpp.
     static ggml_backend_gaudi_reg_context registry;
 
     return &registry.reg;
