@@ -968,6 +968,9 @@ class hlthunk_launcher final : public launcher {
                     hlthunk_memory_unmap(session_->fd(), one_va_);
                     hlthunk_device_memory_free(session_->fd(), one_handle_);
                 }
+                if (batch_seq_scal_buff_ != nullptr && scal != nullptr) {
+                    scal->free(batch_seq_scal_buff_);  // h1317 Item 6
+                }
             }
             // h900: free the arenas, not the entries -- an entry's VA is a
             // sub-range of one, and unmapping it would unmap the whole block.
@@ -3525,6 +3528,14 @@ class hlthunk_launcher final : public launcher {
     // what producers publish and consumers wait on: the args page (arena) or
     // the constant-1 word (the pre-S13-B ring image)
     uint64_t  batch_wait_va_ = 0;
+    // h1317 Item 6: GGML_GAUDI_BATCH_SEQ_DEVICE keeps that sequence word in a
+    // 64-byte scal hbm_shared buffer instead of the host-mapped args page, so
+    // it is written by the session's scal copy transport (a DMA) rather than a
+    // plain host store. Off (unset/empty/exactly "0") leaves batch_wait_va_ on
+    // the args page and the memcpy byte-identical.
+    bool      batch_seq_device_    = false;
+    void *    batch_seq_scal_buff_ = nullptr;  // the hbm_shared handle (freed with the session)
+    uint64_t  batch_seq_va_        = 0;        // ... and its device VA (batch_wait_va_ when on)
 
     // h38 is why every content key in this file is a CANDIDATE, not a verdict:
     // the old final fold was `h0 ^= h1 + (h2 << 13) + (h3 >> 7)`, which drops
@@ -3877,6 +3888,20 @@ class hlthunk_launcher final : public launcher {
         if (batch_mailbox_host_) {
             GGML_LOG_INFO("ggml-gaudi: batch: word wait reads a host-page completion word\n");
         }
+        // h1317 Item 6: two default-off instruments for the pass-7 stall. Both
+        // are presence checks (unset/empty/exactly "0" = OFF, any other
+        // non-empty = ON), never env_on (which reads "0" as ON).
+        //   BATCH_SEQ_DEVICE: hold the pass sequence in a device buffer written
+        //     over the scal copy transport instead of the host-mapped args page.
+        //   BATCH_WITNESS: add one signal chunk on the closer's queue that
+        //     publishes what a TPC reads from the args page into a spare slot,
+        //     then have the host print it after a mailbox miss.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_SEQ_DEVICE"); v != nullptr && v[0] != '\0') {
+            batch_seq_device_ = strcmp(v, "0") != 0;
+        }
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WITNESS"); v != nullptr && v[0] != '\0') {
+            batch_witness_ = strcmp(v, "0") != 0;
+        }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
@@ -3994,6 +4019,33 @@ class hlthunk_launcher final : public launcher {
             memset(args_page_.host, 0, 4096);
             args_ready_    = true;
             batch_wait_va_ = args_page_.host_va;  // [0] = the pass sequence
+            // h1317 Item 6: move the sequence word into a device buffer when the
+            // knob is on. The operands shim, the allocation and the copy
+            // transport are all required; a missing piece is a named error and
+            // no silent fallback to the args page.
+            if (batch_seq_device_) {
+                if (scal == nullptr) {
+                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE needs the scal operands shim "
+                                   "(GGML_GAUDI_SCAL_OPERANDS); refusing\n");
+                    return false;
+                }
+                batch_seq_scal_buff_ = scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, 64,
+                                                   &batch_seq_va_, "batch-seq");
+                if (batch_seq_scal_buff_ == nullptr || batch_seq_va_ == 0) {
+                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: hbm_shared 64-byte alloc failed\n");
+                    batch_seq_scal_buff_ = nullptr;
+                    batch_seq_va_        = 0;
+                    return false;
+                }
+                if (session_->scal_copy_transport() == nullptr) {
+                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE needs the scal copy transport "
+                                   "(GGML_GAUDI_SCAL_COPY); refusing\n");
+                    return false;
+                }
+                batch_wait_va_ = batch_seq_va_;
+                GGML_LOG_INFO("ggml-gaudi: batch: pass sequence in device memory 0x%llx "
+                              "(GGML_GAUDI_BATCH_SEQ_DEVICE)\n", (unsigned long long) batch_seq_va_);
+            }
             arena_ready_   = true;
             GGML_LOG_INFO("ggml-gaudi: batch: CB arena at SRAM 0x%llx (%u KiB), args page 0x%llx"
                           " (host %p)\n",
@@ -4345,6 +4397,19 @@ class hlthunk_launcher final : public launcher {
                 widx.push_back((uint32_t) ((kv.second - mail_va_) / sizeof(int32_t)));
             }
         }
+        // h1317 Item 6: the witness signal. One extra signal on this queue,
+        // after the tail signals and before the closer's wait_idx, publishing
+        // whatever a TPC reads from the args page right now into op 0 slot 23
+        // (unused by this pass: the closer waits only on batch_last_word_, and
+        // the host word list never includes this slot). The host reads it after
+        // a miss to separate "the TPC's read returned 0" from "the store did
+        // not land".
+        if (batch_witness_) {
+            const uint64_t witness_va = mail_va_ + (uint64_t) 23 * sizeof(int32_t);
+            if (!batch_push_publish(qid, dcore, witness_va)) {
+                return false;
+            }
+        }
         if (!batch_push_wait_idx(qid, dcore, widx, /*carry*/ 0)) {
             return false;
         }
@@ -4353,6 +4418,24 @@ class hlthunk_launcher final : public launcher {
         }
         batch_mirror_closed_ = true;
         return true;
+    }
+
+    // h1317 Item 6: after a mailbox miss (or in the plain copy-read fallback)
+    // read the witness slot and print ONE line: the value a TPC published from
+    // the args page, the in-flight pass index, the sequence and the expected
+    // value. Guarded to one line per pass; a no-op when the knob is off.
+    void batch_witness_report(const char * where) {
+        if (!batch_witness_ || witness_reported_pass_ == batch_inflight_pass_) {
+            return;
+        }
+        witness_reported_pass_ = batch_inflight_pass_;
+        const uint64_t wva = mail_va_ + (uint64_t) 23 * sizeof(int32_t);
+        int32_t        wit = 0;
+        const bool     got = session_ != nullptr && session_->copy_d2h(&wit, wva, sizeof(wit));
+        fprintf(stderr,
+                "ggml-gaudi: batch: witness [%s] slot 23 = %d%s (pass %llu, seq %d, want %d)\n",
+                where, got ? wit : 0, got ? "" : " [read failed]",
+                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
     }
 
     // The host-page word wait: a volatile load, a pause between loads, bounded
@@ -4383,6 +4466,7 @@ class hlthunk_launcher final : public launcher {
                         "ggml-gaudi: batch: mailbox host wait missed (word %d != %d, %zu polls, %llu us) — "
                         "falling back to the copy read for this pass\n",
                         last, want, polls, (unsigned long long) us);
+                batch_witness_report("host miss");
                 return batch_wait_words_pass();
             }
             mirror_pause();
@@ -5607,6 +5691,7 @@ class hlthunk_launcher final : public launcher {
                                 r ? "" : " [read failed]");
                     }
                 }
+                batch_witness_report("fallback");
                 return false;
             }
             usleep(50);
@@ -5862,7 +5947,24 @@ class hlthunk_launcher final : public launcher {
         // does). A plain host store into mapped memory: no DMA, no CS.
         if (img_arena_ && ok) {
             batch_seq_++;
-            memcpy(args_page_.host, &batch_seq_, sizeof(batch_seq_));
+            if (batch_seq_device_) {
+                // h1317 Item 6: the sequence word is the device buffer; write it
+                // over the scal copy transport, in the same slot in the pass
+                // ordering. A missing transport or a refused copy fails the pass
+                // by name — never a silent fall back to the args page.
+                scal_copy * sc = session_->scal_copy_transport();
+                if (sc == nullptr) {
+                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: scal copy transport unavailable; "
+                                   "refusing the pass\n");
+                    ok = false;
+                } else if (!sc->h2d(batch_seq_va_, &batch_seq_, sizeof(batch_seq_))) {
+                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: sequence h2d to 0x%llx failed; "
+                                   "refusing the pass\n", (unsigned long long) batch_seq_va_);
+                    ok = false;
+                }
+            } else {
+                memcpy(args_page_.host, &batch_seq_, sizeof(batch_seq_));
+            }
         }
         // item 1: submit the pass as ranges, split at the arm chunks. An arm's
         // packet_fence waits on its producers' SOBs, so it must not share a CS
@@ -6074,6 +6176,7 @@ class hlthunk_launcher final : public launcher {
             // args page (arena) or the constant `one` (per-pass image).
             batch_inflight_words_ = std::move(batch_build_words_);
             batch_inflight_expected_ = img_arena_ ? (int32_t) batch_seq_ : batch_one_;
+            batch_inflight_pass_    = batch_passes_;  // h1317 Item 6: the witness line names this pass
             // h1297: this pass carries a closer (built now, or stored+replayed).
             batch_inflight_mirror_ =
                 batch_mailbox_host_ && !batch_inflight_words_.empty() && (batch_mirror_closed_ || batch_replay_active_);
@@ -6538,6 +6641,14 @@ class hlthunk_launcher final : public launcher {
     bool                     batch_mirror_closed_  = false;  // the closer is in this pass's chunk list
     bool                     batch_inflight_mirror_ = false; // the in-flight pass carries a closer
     bool                     batch_replay_active_  = false;  // pass_cache_replay's chunk list is prebuilt
+    // h1317 Item 6: GGML_GAUDI_BATCH_WITNESS adds one signal chunk to the
+    // closer's queue (after the tail signals, before the closer wait) that
+    // publishes whatever a TPC reads from the args page into unused op 0 slot 23.
+    // After a mailbox miss the host reads that slot and prints one line. Off
+    // (unset/empty/exactly "0") adds no chunk and prints nothing.
+    bool                     batch_witness_        = false;
+    uint64_t                 batch_inflight_pass_  = 0;      // index of the pass in flight (for the witness line)
+    uint64_t                 witness_reported_pass_ = UINT64_MAX;  // one witness line per pass
     bool                     mirror_ready_         = false;
     size_t                   mirror_host_success_  = 0;
     size_t                   mirror_host_fallbacks_ = 0;
