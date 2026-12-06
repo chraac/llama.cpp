@@ -3084,6 +3084,10 @@ class hlthunk_launcher final : public launcher {
     const loaded_kernel * wait_idx_kernel_ = nullptr;  // merged per-queue waiter
     const loaded_kernel * wait_nop_kernel_ = nullptr;  // h28 probe A: a wait chunk that does not wait
     const loaded_kernel * signal_kernel_ = nullptr;  // TPC-side completion publish
+    // h1317 Item 8: the same publish with a bounded retry on a zero read of the
+    // sequence word, selected by GGML_GAUDI_BATCH_SIGNAL_RETRY. Loaded only when
+    // that knob is ON; a missing ELF is fatal (no silent fallback to `signal`).
+    const loaded_kernel * signal_retry_kernel_ = nullptr;
     // h1312: GGML_GAUDI_BATCH_MERGE_WAIT — fold a partition's wait_idx chunk
     // into its op chunk (wait program first, each 64-B aligned), so a pass
     // submits one CB per partition instead of two. On by default (unset or
@@ -3362,12 +3366,43 @@ class hlthunk_launcher final : public launcher {
         }
     }
     uint32_t                            batch_so_next_[4] = { 0, 0, 0, 0 };  // per-pass SO slots
+    // h1317 Item 8b: dump a signal chunk's command buffer (the tail signals, the
+    // closer signal, the witness chunks). Same directory as the op-CB dump;
+    // filename <seq>_signal_q<qid>_<n>.bin, where seq is the shared dump counter
+    // (so it orders against the op dumps) and n is a per-launcher signal-chunk
+    // counter. Logs one line with the pass index, qid, word VA, byte size, and
+    // where the chunk landed in the arena/image (offset relative to the recipe
+    // base the scal pass reports). No-op when GGML_GAUDI_CB_DUMP is off.
+    void cb_dump_signal(uint32_t qid, uint64_t word_va, const uint8_t * cb, uint32_t cb_size,
+                        uint64_t cb_va, uint32_t arena_size) {
+        const char * dir = cb_dump_dir_;
+        if (dir == nullptr || cb_dump_n_ >= cb_dump_max_) {
+            return;
+        }
+        const uint64_t seq = cb_dump_n_++;
+        const uint64_t n   = cb_dump_signal_n_++;
+        char           path[768];
+        snprintf(path, sizeof(path), "%s/%06llu_signal_q%u_%llu.bin", dir,
+                 (unsigned long long) seq, qid, (unsigned long long) n);
+        if (FILE * f = fopen(path, "wb")) {
+            fwrite(cb, 1, cb_size, f);
+            fclose(f);
+        }
+        const uint64_t base = img_arena_ ? arena_sram_va_ : batch_pass_sram_;
+        const uint64_t off  = cb_va >= base ? cb_va - base : 0;
+        GGML_LOG_INFO("ggml-gaudi: cb-dump signal pass=%llu qid=%u word=0x%llx cb=%uB "
+                      "arena_va=0x%llx arena_off=%llu arena_size=%u seq=%llu file=%s\n",
+                      (unsigned long long) batch_passes_, qid, (unsigned long long) word_va,
+                      cb_size, (unsigned long long) cb_va, (unsigned long long) off, arena_size,
+                      (unsigned long long) seq, path);
+    }
     // h38 item 0: per-CB dump (both carriers). Pointers into the environment,
     // which outlives the launcher.
     const char * cb_dump_dir_    = nullptr;  // GGML_GAUDI_CB_DUMP
     const char * cb_dump_filter_ = nullptr;  // GGML_GAUDI_CB_DUMP_KERNEL
     uint64_t     cb_dump_max_    = 2048;     // GGML_GAUDI_CB_DUMP_MAX
     uint64_t     cb_dump_n_      = 0;
+    uint64_t     cb_dump_signal_n_ = 0;      // h1317 Item 8b: signal-chunk dump counter
 
     // The SM's SO object pool holds 437 objects on this part, and a slot index
     // past it trips its overflow/underflow check, which RESETS the device
@@ -3902,6 +3937,36 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WITNESS"); v != nullptr && v[0] != '\0') {
             batch_witness_ = strcmp(v, "0") != 0;
         }
+        // h1317 Item 8: two more default-off instruments for the same pass-7
+        // stall, presence checks (unset/empty/exactly "0" = OFF, any other
+        // non-empty = ON), never env_on (which reads "0" as ON).
+        //   BATCH_SIGNAL_RETRY: the publish chunks built by batch_push_publish
+        //     use signal_retry (the read retried while it returns 0) instead of
+        //     signal. A missing retry ELF is a named error, never a fallback.
+        //   BATCH_WITNESS_PRE: add one signal chunk on the closer's queue,
+        //     BEFORE that queue's tail signals, publishing what a TPC reads from
+        //     the args page into unused op 0 slot 22; the host prints it after a
+        //     mailbox miss. Off adds no chunk and prints nothing.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_SIGNAL_RETRY"); v != nullptr && v[0] != '\0') {
+            batch_signal_retry_ = strcmp(v, "0") != 0;
+        }
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WITNESS_PRE"); v != nullptr && v[0] != '\0') {
+            batch_witness_pre_ = strcmp(v, "0") != 0;
+        }
+        // h1317 Item 8: load the retry publish ELF only under the knob, and ONLY
+        // after GGML_GAUDI_BATCH_SIGNAL_RETRY has been parsed above (the first
+        // version sat upstream of the parse, so the knob never turned it on and
+        // every publish failed with a null kernel). A missing ELF is refused by
+        // name — never a silent fallback to `signal`.
+        if (batch_signal_retry_) {
+            signal_retry_kernel_ = kernels_->get("signal_retry");
+            if (signal_retry_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SIGNAL_RETRY is set but the "
+                               "signal_retry kernel could not be loaded (signal_retry_gaudi2.o)\n");
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: batch: publish chunks use the signal_retry kernel\n");
+        }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
@@ -4289,7 +4354,10 @@ class hlthunk_launcher final : public launcher {
     // pass, independent of every ordering knob). The kernel also flushes its
     // data cache, so the store that announces the data cannot pass it.
     bool batch_push_publish(uint32_t qid, uint32_t dcore, uint64_t word_va) {
-        if (signal_kernel_ == nullptr) {
+        // h1317 Item 8: the retry body only differs in the read; the descriptor,
+        // the store path and the launch shape are the shipped signal's.
+        const loaded_kernel * sk = batch_signal_retry_ ? signal_retry_kernel_ : signal_kernel_;
+        if (sk == nullptr) {
             return false;
         }
         tpc::desc sd   = {};
@@ -4301,22 +4369,34 @@ class hlthunk_launcher final : public launcher {
             return false;  // arena: slot 0, a constant (see the main loop)
         }
         sd.so.addr     = gaudi_so_addr(dcore, sslot);
-        sd.k.kernel_base_lo = (uint32_t) (signal_kernel_->device_addr & 0xFFFFFFFFu);
-        sd.k.kernel_base_hi = (uint32_t) (signal_kernel_->device_addr >> 32);
+        sd.k.kernel_base_lo = (uint32_t) (sk->device_addr & 0xFFFFFFFFu);
+        sd.k.kernel_base_hi = (uint32_t) (sk->device_addr >> 32);
         sd.k.tid[0][1]      = 1;
         sd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
-        tpc::build_program(b, sd, signal_kernel_->device_addr, nullptr, /*pulses*/ 0,
+        tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: publish chunk qid %u word 0x%llx\n", qid,
                           (unsigned long long) word_va);
         }
         b.align_to(64);
-        const bool pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
+        // h1317 Item 8b: capture the chunk count so the landed VA/size (assigned
+        // inside batch_push) can be reported for this exact signal chunk.
+        const size_t before = batch_chunks_.size();
+        const bool   pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
         if (pushed) {
             order_tag('P', qid);  // publish: signals the queue's next word
             pub_chunks_++;
+            if (cb_dump_dir_ != nullptr) {
+                uint64_t cva = 0;
+                uint32_t csz = 0;
+                if (batch_chunks_.size() > before) {
+                    cva = batch_chunks_.back().cb_va;
+                    csz = batch_chunks_.back().cb_size;
+                }
+                cb_dump_signal(qid, word_va, b.bytes().data(), (uint32_t) b.bytes().size(), cva, csz);
+            }
         }
         return pushed;
     }
@@ -4357,6 +4437,18 @@ class hlthunk_launcher final : public launcher {
         return true;
     }
 
+    // The queue the closer (batch_mirror_close) joins, and the queue the
+    // pre-tail witness rides (h1317 Item 8): the LAST op record's first queue.
+    // Mirrors the reverse scan batch_mirror_close used inline.
+    uint32_t batch_closer_qid() const {
+        for (auto it = batch_op_recs_.rbegin(); it != batch_op_recs_.rend(); ++it) {
+            if (!it->qids.empty()) {
+                return it->qids[0];
+            }
+        }
+        return gaudi2_tpc_qid(0);
+    }
+
     // Append this pass's closer to the chunk list: wait_idx on each queue's
     // LAST published word, then a same-queue signal writing the sequence into
     // the host page. Must run before the staging upload so both CBs land in
@@ -4370,13 +4462,7 @@ class hlthunk_launcher final : public launcher {
         if (!mirror_ready_ || wait_idx_kernel_ == nullptr) {
             return true;
         }
-        uint32_t qid = gaudi2_tpc_qid(0);
-        for (auto it = batch_op_recs_.rbegin(); it != batch_op_recs_.rend(); ++it) {
-            if (!it->qids.empty()) {
-                qid = it->qids[0];
-                break;
-            }
-        }
+        const uint32_t qid = batch_closer_qid();
         const uint32_t        dcore = gaudi2_qid_dcore(qid);
         std::vector<uint32_t> widx;
         // h1298: wait on each queue's LAST published word only. Every earlier
@@ -4438,6 +4524,24 @@ class hlthunk_launcher final : public launcher {
                 (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
     }
 
+    // h1317 Item 8: the pre-tail witness report. Same shape as the slot-23
+    // report above, reading op 0 slot 22 (the value a TPC read from the args
+    // page immediately after the last op chunk, before the tail signal). One
+    // line per pass; a no-op when the knob is off.
+    void batch_witness_pre_report(const char * where) {
+        if (!batch_witness_pre_ || witness_pre_reported_pass_ == batch_inflight_pass_) {
+            return;
+        }
+        witness_pre_reported_pass_ = batch_inflight_pass_;
+        const uint64_t wva = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+        int32_t        pre = 0;
+        const bool     got = session_ != nullptr && session_->copy_d2h(&pre, wva, sizeof(pre));
+        fprintf(stderr,
+                "ggml-gaudi: batch: witness-pre [%s] slot 22 = %d%s (pass %llu, seq %d, want %d)\n",
+                where, got ? pre : 0, got ? "" : " [read failed]",
+                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+    }
+
     // The host-page word wait: a volatile load, a pause between loads, bounded
     // by the batch budget. On a miss print one line and run the ordinary copy
     // read for this pass, so the run always completes.
@@ -4467,6 +4571,7 @@ class hlthunk_launcher final : public launcher {
                         "falling back to the copy read for this pass\n",
                         last, want, polls, (unsigned long long) us);
                 batch_witness_report("host miss");
+                batch_witness_pre_report("host miss");
                 return batch_wait_words_pass();
             }
             mirror_pause();
@@ -5235,9 +5340,26 @@ class hlthunk_launcher final : public launcher {
         if (!pub_behalf_) {
             return true;
         }
+        // h1317 Item 8: the pre-tail witness. One signal chunk on the closer's
+        // queue, pushed BEFORE that queue's tail signal (so it sits immediately
+        // after the last op chunk on it), publishing what a TPC reads from the
+        // args page into unused op 0 slot 22. Gated like the closer so it exists
+        // only in a pass that actually gets one.
+        const bool witness_pre = batch_witness_pre_ && batch_mailbox_host_ &&
+                                 !batch_build_words_.empty() && !batch_replay_active_ &&
+                                 mirror_ready_ && wait_idx_kernel_ != nullptr;
+        const uint32_t witness_qid = witness_pre ? batch_closer_qid() : 0;
+        bool           witness_pushed = false;
         for (const auto & kv : batch_pub_pending_) {
             if (kv.second == 0) {
                 continue;
+            }
+            if (witness_pre && !witness_pushed && kv.first == witness_qid) {
+                const uint64_t pre_va = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+                if (!batch_push_publish(kv.first, gaudi2_qid_dcore(kv.first), pre_va)) {
+                    return false;
+                }
+                witness_pushed = true;
             }
             if (!batch_push_publish(kv.first, gaudi2_qid_dcore(kv.first), kv.second)) {
                 return false;
@@ -5249,6 +5371,15 @@ class hlthunk_launcher final : public launcher {
                 batch_last_word_[kv.first] = kv.second;
             }
             sig_tail_chunks_++;
+        }
+        // The closer's queue had no pending tail word: still put the witness
+        // immediately after its last op chunk (there is no tail signal to
+        // precede it). Only reachable when the closer itself will run.
+        if (witness_pre && !witness_pushed) {
+            const uint64_t pre_va = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+            if (!batch_push_publish(witness_qid, gaudi2_qid_dcore(witness_qid), pre_va)) {
+                return false;
+            }
         }
         batch_pub_pending_.clear();
         return true;
@@ -5692,6 +5823,7 @@ class hlthunk_launcher final : public launcher {
                     }
                 }
                 batch_witness_report("fallback");
+                batch_witness_pre_report("fallback");
                 return false;
             }
             usleep(50);
@@ -6649,6 +6781,14 @@ class hlthunk_launcher final : public launcher {
     bool                     batch_witness_        = false;
     uint64_t                 batch_inflight_pass_  = 0;      // index of the pass in flight (for the witness line)
     uint64_t                 witness_reported_pass_ = UINT64_MAX;  // one witness line per pass
+    // h1317 Item 8: GGML_GAUDI_BATCH_SIGNAL_RETRY makes the publish chunks use
+    // signal_retry (a bounded retry on a 0 read); GGML_GAUDI_BATCH_WITNESS_PRE
+    // adds one signal chunk immediately after the closer queue's last op and
+    // before its tail signals, publishing op 0 slot 22, printed after a miss.
+    // Both are off on unset/empty/exactly "0".
+    bool                     batch_signal_retry_ = false;
+    bool                     batch_witness_pre_  = false;
+    uint64_t                 witness_pre_reported_pass_ = UINT64_MAX;  // one witness-pre line per pass
     bool                     mirror_ready_         = false;
     size_t                   mirror_host_success_  = 0;
     size_t                   mirror_host_fallbacks_ = 0;
