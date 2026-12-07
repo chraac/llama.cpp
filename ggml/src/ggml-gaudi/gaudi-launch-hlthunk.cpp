@@ -3117,6 +3117,9 @@ class hlthunk_launcher final : public launcher {
     // fence after its store, selected for the MAILBOX-WORD publish chunks by
     // BATCH_SIGNAL_FENCE; the closer signal (host mirror page) keeps `signal`.
     const loaded_kernel * signal_fence_kernel_ = nullptr;
+    // h1317 Item 14: the same signal_const ELF, used by the same-queue tail
+    // witness (stores the constant 1 into op 0 slot 22).
+    const loaded_kernel * tail_witness_kernel_ = nullptr;
     // h1312: GGML_GAUDI_BATCH_MERGE_WAIT — fold a partition's wait_idx chunk
     // into its op chunk (wait program first, each 64-B aligned), so a pass
     // submits one CB per partition instead of two. On by default (unset or
@@ -3982,6 +3985,13 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WITNESS_PRE"); v != nullptr && v[0] != '\0') {
             batch_witness_pre_ = strcmp(v, "0") != 0;
         }
+        // h1317 Item 14: the same-queue tail witness. One signal_const chunk on
+        // the TAIL SIGNAL's queue, immediately after it, word = op 0 slot 22;
+        // the host pre-writes slot 22 = 0x5A5A5A5A before each pass and prints
+        // it after a miss. Presence check (unset/empty/exactly "0" = OFF).
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_TAIL_WITNESS"); v != nullptr && v[0] != '\0') {
+            batch_tail_witness_ = strcmp(v, "0") != 0;
+        }
         // h1317 Item 9: two default-off separators for the same stall, presence
         // checks (unset/empty/exactly "0" = OFF), never env_on.
         //   BATCH_SIGNAL_DUAL: the publish chunks built by batch_push_publish
@@ -4137,6 +4147,18 @@ class hlthunk_launcher final : public launcher {
             }
             GGML_LOG_INFO("ggml-gaudi: batch: mailbox-word publish chunks use the signal_fence kernel "
                           "(vendor aso fence after the store; the closer signal keeps `signal` for the host page)\n");
+        }
+        // h1317 Item 14: the tail witness uses the existing signal_const ELF. The
+        // load sits AFTER the knob parse (trap 77); a missing ELF is a named
+        // refusal. The engagement line is printed at the first pass that pushes
+        // the chunk, not here, so the arm proves the chunk was placed.
+        if (batch_tail_witness_) {
+            tail_witness_kernel_ = kernels_->get("signal_const");
+            if (tail_witness_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_TAIL_WITNESS is set but the "
+                               "signal_const kernel could not be loaded (signal_const_gaudi2.o)\n");
+                return false;
+            }
         }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
@@ -4524,7 +4546,8 @@ class hlthunk_launcher final : public launcher {
     // multi-op pass incoherent with that publish and coherent with one op per
     // pass, independent of every ordering knob). The kernel also flushes its
     // data cache, so the store that announces the data cannot pass it.
-    bool batch_push_publish(uint32_t qid, uint32_t dcore, uint64_t word_va) {
+    bool batch_push_publish(uint32_t qid, uint32_t dcore, uint64_t word_va,
+                            const loaded_kernel * forced_kernel = nullptr) {
         // h1317 Item 8: the retry body only differs in the read; the descriptor,
         // the store path and the launch shape are the shipped signal's.
         // h1317 Item 9: signal_dual differs only in a second store of the same
@@ -4547,7 +4570,8 @@ class hlthunk_launcher final : public launcher {
         // on for the sequence) keeps the shipped `signal`.
         const bool fence_word = batch_signal_fence_ &&
                                 !(mirror_ready_ && word_va == mirror_page_.host_va);
-        const loaded_kernel * sk = fence_word               ? signal_fence_kernel_
+        const loaded_kernel * sk = forced_kernel != nullptr ? forced_kernel
+                                 : fence_word               ? signal_fence_kernel_
                                  : const_word              ? signal_const_kernel_
                                  : selfwitness_word        ? signal_selfwitness_kernel_
                                  : batch_signal_sentinel_  ? signal_sentinel_kernel_
@@ -4755,6 +4779,23 @@ class hlthunk_launcher final : public launcher {
                 (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
     }
 
+    // h1317 Item 14: the same-queue tail-witness report. Reads op 0 slot 22
+    // (the word the signal_const chunk placed immediately after the tail signal
+    // stored 1 into). One line per pass; a no-op when the knob is off.
+    void batch_tail_witness_report(const char * where) {
+        if (!batch_tail_witness_ || tail_witness_reported_pass_ == batch_inflight_pass_) {
+            return;
+        }
+        tail_witness_reported_pass_ = batch_inflight_pass_;
+        const uint64_t wva = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+        int32_t        tw  = 0;
+        const bool     got = session_ != nullptr && session_->copy_d2h(&tw, wva, sizeof(tw));
+        fprintf(stderr,
+                "ggml-gaudi: batch: tail-witness [%s] slot22=%d (0x%08x)%s (pass %llu, seq %d, want %d)\n",
+                where, got ? tw : 0, got ? (uint32_t) tw : 0u, got ? "" : " [read failed]",
+                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+    }
+
     // h1317 Item 9: the dual-store witness report. Same shape as the reports
     // above, reading op 0 slot 21 (the second word signal_dual stored the value
     // it read into). Slot 21 = expected with slot 0 = 0 means the load was fine
@@ -4849,6 +4890,7 @@ class hlthunk_launcher final : public launcher {
                         last, want, polls, (unsigned long long) us);
                 batch_witness_report("host miss");
                 batch_witness_pre_report("host miss");
+                batch_tail_witness_report("host miss");
                 batch_witness_dual_report("host miss");
                 batch_witness_sentinel_report("host miss");
                 batch_witness_self_report("host miss");
@@ -5629,6 +5671,15 @@ class hlthunk_launcher final : public launcher {
                                  !batch_build_words_.empty() && !batch_replay_active_ &&
                                  mirror_ready_ && wait_idx_kernel_ != nullptr;
         const uint32_t witness_qid = witness_pre ? batch_closer_qid() : 0;
+        // h1317 Item 14: the same-queue tail witness. One signal_const chunk on
+        // the closer queue (the tail signal's queue), immediately AFTER that
+        // queue's tail signal, storing the constant 1 into op 0 slot 22. Gated
+        // like the other pass instruments (a real, non-replay pass with the
+        // closer).
+        const bool tail_witness = batch_tail_witness_ && batch_mailbox_host_ &&
+                                  !batch_build_words_.empty() && !batch_replay_active_ &&
+                                  mirror_ready_ && tail_witness_kernel_ != nullptr;
+        const uint32_t tail_witness_qid = tail_witness ? batch_closer_qid() : 0;
         bool           witness_pushed = false;
         for (const auto & kv : batch_pub_pending_) {
             if (kv.second == 0) {
@@ -5643,6 +5694,21 @@ class hlthunk_launcher final : public launcher {
             }
             if (!batch_push_publish(kv.first, gaudi2_qid_dcore(kv.first), kv.second)) {
                 return false;
+            }
+            // h1317 Item 14: immediately after the tail signal on its own queue,
+            // one signal_const chunk storing 1 into op 0 slot 22.
+            if (tail_witness && kv.first == tail_witness_qid) {
+                const uint64_t w22 = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+                if (!batch_push_publish(kv.first, gaudi2_qid_dcore(kv.first), w22, tail_witness_kernel_)) {
+                    return false;
+                }
+                if (!tail_witness_engaged_) {
+                    tail_witness_engaged_ = true;
+                    GGML_LOG_INFO("ggml-gaudi: batch: tail-witness engaged — signal_const chunk on qid %u "
+                                  "immediately after the tail signal, word = op 0 slot 22 "
+                                  "(GGML_GAUDI_BATCH_TAIL_WITNESS; host pre-writes 0x5A5A5A5A each pass)\n",
+                                  kv.first);
+                }
             }
             // h1298: this signal is the queue's LAST publish in the pass (it
             // sits after every earlier chunk on the FIFO queue), so it is the
@@ -6136,6 +6202,7 @@ class hlthunk_launcher final : public launcher {
                 }
                 batch_witness_report("fallback");
                 batch_witness_pre_report("fallback");
+                batch_tail_witness_report("fallback");
                 batch_witness_dual_report("fallback");
                 batch_witness_sentinel_report("fallback");
                 batch_witness_self_report("fallback");
@@ -6437,6 +6504,31 @@ class hlthunk_launcher final : public launcher {
                         GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SIGNAL_SELFWITNESS: slot-21 sentinel h2d "
                                        "to 0x%llx failed; refusing the pass\n",
                                        (unsigned long long) slot21_va);
+                        ok = false;
+                    }
+                }
+            }
+            // h1317 Item 14: pre-write op 0 slot 22 (the tail-witness word) with
+            // the constant sentinel 0x5A5A5A5A, completion-waited scal h2d, at
+            // the same pass-ordering point as the other pre-pass stores. The
+            // signal_const chunk placed immediately after the tail signal stores
+            // 1, so a slot 22 still holding the sentinel after a miss means that
+            // chunk did not execute. A missing transport or a refused copy is a
+            // named refusal of the pass.
+            if (ok && batch_tail_witness_) {
+                scal_copy * sc = session_->scal_copy_transport();
+                const uint64_t slot22_va = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+                if (sc == nullptr) {
+                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_TAIL_WITNESS needs the scal copy "
+                                   "transport (GGML_GAUDI_SCAL_COPY) for the per-pass slot-22 sentinel; "
+                                   "refusing the pass\n");
+                    ok = false;
+                } else {
+                    const int32_t sentinel = (int32_t) 0x5A5A5A5A;
+                    if (!sc->h2d(slot22_va, &sentinel, sizeof(sentinel))) {
+                        GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_TAIL_WITNESS: slot-22 sentinel h2d "
+                                       "to 0x%llx failed; refusing the pass\n",
+                                       (unsigned long long) slot22_va);
                         ok = false;
                     }
                 }
@@ -7159,6 +7251,13 @@ class hlthunk_launcher final : public launcher {
     bool                     batch_signal_retry_ = false;
     bool                     batch_witness_pre_  = false;
     uint64_t                 witness_pre_reported_pass_ = UINT64_MAX;  // one witness-pre line per pass
+    // h1317 Item 14: GGML_GAUDI_BATCH_TAIL_WITNESS adds one signal_const chunk
+    // on the tail signal's queue immediately after it (word = op 0 slot 22; the
+    // host pre-writes 0x5A5A5A5A each pass and prints it after a miss). Off on
+    // unset/empty/exactly "0".
+    bool                     batch_tail_witness_   = false;
+    bool                     tail_witness_engaged_ = false;  // one engagement line at the first pass
+    uint64_t                 tail_witness_reported_pass_ = UINT64_MAX;
     // h1317 Item 9: GGML_GAUDI_BATCH_SIGNAL_DUAL makes the publish chunks use
     // signal_dual (the same value stored into slot 0 and op 0 slot 21, printed
     // as `witness-dual` after a miss); GGML_GAUDI_BATCH_WAIT_FLUSH makes the
