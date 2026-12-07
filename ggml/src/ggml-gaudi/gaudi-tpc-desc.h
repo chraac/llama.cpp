@@ -387,6 +387,67 @@ inline bool     tpc_cmd_sync_ok() { return tpc_cmd_sync_state().ok; }
 // The default argument's sentinel: "use the OP class's knob value".
 inline constexpr uint32_t tpc_cmd_from_knob = 0xFFFFFFFFu;
 
+// h1317 Item 18: Synapse's launch form, behind GGML_GAUDI_TPC_LAUNCH_FORM.
+//   unset / empty -> today's form (one combined tpc_cmd write), byte for byte.
+//   "vendor"      -> when the class's tpc_cmd still has the 0x10 prefetch bit
+//                    (today's 0x1F), prepend the vendor's separate prefetch
+//                    command: 13 padding WReg32s to tsb_cfg_mtrr_2 (value 0),
+//                    icache base low masked to 0xFFFFE000, icache base high,
+//                    then tpc_cmd = 0x10 with the engine barrier; the main
+//                    tpc_cmd write then carries the class value with 0x10
+//                    cleared (0x0F). When the class value has no 0x10 bit
+//                    (0x0F via the Item 16/17 knobs) no prefix is emitted and
+//                    only the class value is written.
+//   "vendor_nomask" -> the same with the icache base low written unmasked.
+//   any other value -> one named error and the launch is refused (build_program
+//                    emits no bytes; the caller/unit refuses a zero-length CB).
+//
+// The padding register is tsb_cfg_mtrr_2 in the TPC block ("using
+// TSB_CFG_MTRR_2 for EB bug Padding", Synapse gaudi2 graph_compiler
+// block_data.h). Its offset was derived on 2026-12-07 by compiling against
+// specs/gaudi2/asic_reg_structs/tpc_regs.h from Intel_Gaudi3_Software with
+// g++ 13.3: offsetof(gaudi2::block_tpc, tsb_cfg_mtrr_2) = 0xC38, and the same
+// header asserts tpc_cmd = 0xD94, tpc_execute = 0xD98, icache_base_adderess_low
+// = 0xDA0, icache_base_adderess_high = 0xDA4 (all matching this file's map).
+inline constexpr uint32_t tpc_pad_reg                 = tpc_block_base + 0xC38u;  // 0xBC38
+inline constexpr uint32_t tpc_prefetch_align_mask     = 0xFFFFE000u;  // 13-bit alignment
+inline constexpr uint32_t tpc_prefetch_padding_packets = 13;          // Synapse numUploadKernelEbPad
+inline constexpr uint32_t tpc_cmd_prefetch            = 0x10u;        // icache_prefetch_64kb
+
+struct tpc_launch_form_state {
+    bool     ok;    // false: an invalid value was seen (the error was printed)
+    uint32_t form;  // 0 = today, 1 = vendor (masked), 2 = vendor_nomask
+};
+
+inline const tpc_launch_form_state & tpc_launch_form() {
+    static const tpc_launch_form_state s = []() -> tpc_launch_form_state {
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+        if (v == nullptr || v[0] == '\0') {
+            return tpc_launch_form_state{ true, 0 };
+        }
+        if (std::strcmp(v, "vendor") == 0) {
+            std::fprintf(stderr,
+                         "ggml-gaudi: tpc: launch form vendor — 13-packet prefetch to tsb_cfg_mtrr_2, "
+                         "icache base masked to 0xFFFFE000, prefetch tpc_cmd 0x10, launch tpc_cmd 0x0f "
+                         "(GGML_GAUDI_TPC_LAUNCH_FORM)\n");
+            return tpc_launch_form_state{ true, 1 };
+        }
+        if (std::strcmp(v, "vendor_nomask") == 0) {
+            std::fprintf(stderr,
+                         "ggml-gaudi: tpc: launch form vendor_nomask — 13-packet prefetch to "
+                         "tsb_cfg_mtrr_2, icache base UNMASKED, prefetch tpc_cmd 0x10, launch tpc_cmd 0x0f "
+                         "(GGML_GAUDI_TPC_LAUNCH_FORM)\n");
+            return tpc_launch_form_state{ true, 2 };
+        }
+        std::fprintf(stderr,
+                     "ggml-gaudi: tpc: GGML_GAUDI_TPC_LAUNCH_FORM must be unset/empty, \"vendor\" or "
+                     "\"vendor_nomask\" (got \"%s\"); refusing the launch\n",
+                     v);
+        return tpc_launch_form_state{ false, 0 };
+    }();
+    return s;
+}
+
 inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,
                                     const uint64_t lut[4] = nullptr, uint32_t pulses = 0,
                                     bool exec_eng_barrier = false,
@@ -395,9 +456,27 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
     if (!k.ok) {
         return program_layout{};  // refused: no bytes emitted, the caller's check rejects the launch
     }
+    const tpc_launch_form_state & lf = tpc_launch_form();
+    if (!lf.ok) {
+        return program_layout{};  // refused: no bytes emitted
+    }
     const uint32_t cmd = tpc_cmd_value == tpc_cmd_from_knob ? k.value : tpc_cmd_value;
+    const bool     prefetch = lf.form != 0 && (cmd & tpc_cmd_prefetch) != 0;
     program_layout lay;
     const size_t   start = b.bytes().size();
+    if (prefetch) {
+        // Synapse's separate prefetch command (Prefetch HW Bug WA): 13 padding
+        // WReg32s, the 13-bit-aligned icache base, then tpc_cmd = 0x10 with the
+        // engine barrier on the tpc_cmd write only.
+        for (uint32_t i = 0; i < tpc_prefetch_padding_packets; i++) {
+            b.wreg32(tpc_pad_reg, 0, cb::barrier::none);
+        }
+        b.wreg32(icache_base_lo,
+                 lf.form == 1 ? (uint32_t) (kernel_va & tpc_prefetch_align_mask) : (uint32_t) kernel_va,
+                 cb::barrier::none);
+        b.wreg32(icache_base_hi, (uint32_t) (kernel_va >> 32), cb::barrier::none);
+        b.wreg32(tpc_cmd, tpc_cmd_prefetch, cb::barrier::eng);
+    }
     b.wreg32(icache_base_hi, (uint32_t) (kernel_va >> 32), cb::barrier::none);
     if (lut != nullptr) {
         b.wreg32(lut_func256_lo, (uint32_t) lut[3], cb::barrier::none);
@@ -418,7 +497,12 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
     for (uint32_t i = 0; i < pulses; i++) {
         b.wreg32(tpc_block_base + 0xE0, 1, cb::barrier::none);
     }
-    b.wreg32(tpc_cmd, tpc_cmd_value, cb::barrier::eng);
+    // h1317 Item 18: the launch's tpc_cmd. Under the vendor form the prefetch
+    // command above already carried 0x10, so this write clears it (0x0F); a
+    // class value without the bit is written as given. (h1317 Items 16/17 bug:
+    // this write used the raw parameter instead of the resolved `cmd`, so a
+    // default-path program wrote the 0xFFFFFFFF sentinel — fixed here.)
+    b.wreg32(tpc_cmd, prefetch ? (cmd & ~tpc_cmd_prefetch) : cmd, cb::barrier::eng);
     b.wreg32(tpc_execute, 1, exec_eng_barrier ? cb::barrier::eng : cb::barrier::none);
     lay.bytes = (uint32_t) (b.bytes().size() - start);
     return lay;
