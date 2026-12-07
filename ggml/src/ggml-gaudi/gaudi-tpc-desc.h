@@ -299,9 +299,13 @@ struct program_layout {
 // launch (card A/B: without it a large kernel is still running at CS time).
 // Returns the CB offsets of the fields a launcher re-points per partition (see
 // program_layout); callers that build a one-off program ignore the result.
+// h1317 Item 12d: `tpc_cmd_value` is the value written to tpc_cmd on every
+// launch. The default (0x1F) keeps every previously emitted byte identical;
+// the vendor's exec form is 0x0F (InvalidateTPCCaches::calcTpcCmdVal), with
+// the 0x10 icache-prefetch bit a separate one-time command (Prefetch HW Bug WA).
 inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,
                                     const uint64_t lut[4] = nullptr, uint32_t pulses = 0,
-                                    bool exec_eng_barrier = false) {
+                                    bool exec_eng_barrier = false, uint32_t tpc_cmd_value = 0x1F) {
     program_layout lay;
     const size_t   start = b.bytes().size();
     b.wreg32(icache_base_hi, (uint32_t) (kernel_va >> 32), cb::barrier::none);
@@ -324,7 +328,7 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
     for (uint32_t i = 0; i < pulses; i++) {
         b.wreg32(tpc_block_base + 0xE0, 1, cb::barrier::none);
     }
-    b.wreg32(tpc_cmd, 0x1F, cb::barrier::eng);
+    b.wreg32(tpc_cmd, tpc_cmd_value, cb::barrier::eng);
     b.wreg32(tpc_execute, 1, exec_eng_barrier ? cb::barrier::eng : cb::barrier::none);
     lay.bytes = (uint32_t) (b.bytes().size() - start);
     return lay;

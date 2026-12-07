@@ -47,6 +47,11 @@ uint64_t stage_func_luts(hlthunk_session & session, const std::string & dir, uin
 struct loaded_kernel {
     uint64_t               device_addr = 0;  // device DRAM VA of the TPC binary
     uint32_t               size        = 0;
+    // h1317 Item 12d: the pool the ELF came from and the buffer's core address
+    // (0 when the shim does not report one). Synapse keeps TPC code in global
+    // HBM and only the ECB lists in hbm_shared; GGML_GAUDI_KERNEL_POOL selects.
+    uint32_t               core_addr   = 0;
+    const char *           pool_name   = "hbm_shared";
     tpc_program_header_v20 header;
 };
 

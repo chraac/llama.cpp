@@ -81,13 +81,26 @@ bool kernel_loader::upload(const std::string & name) {
     // with the process (the cache is process-lifetime, like the G1 recipe's
     // program buffer). h738: seam-on the ELF comes from scal's hbm_shared pool
     // (likewise never freed); seam-off the two hlthunk calls are the old path
-    // verbatim.
+    // verbatim. h1317 Item 12d: GGML_GAUDI_KERNEL_POOL=global_hbm selects
+    // scal's global_hbm pool instead (Synapse keeps TPC code in global HBM and
+    // only the ECB lists in hbm_shared; exact string compare, unset/empty/"0"
+    // keeps hbm_shared).
+    const char * pool_env     = knob_getenv("GGML_GAUDI_KERNEL_POOL");
+    const bool   want_global  = pool_env != nullptr && std::strcmp(pool_env, "global_hbm") == 0;
+    const auto   which_pool   = want_global ? ggml::gaudi::scal_operands::pool::global_hbm
+                                            : ggml::gaudi::scal_operands::pool::hbm_shared;
+    const char * pool_name    = want_global ? "global_hbm" : "hbm_shared";
     ggml::gaudi::scal_operands * scal   = session_.scal();
     uint64_t                     handle = 0;
     uint64_t                     va     = 0;
+    uint32_t                     core   = 0;
     if (scal != nullptr) {
-        (void) scal->alloc(ggml::gaudi::scal_operands::pool::hbm_shared, kernel.tpc_binary_size, &va, "elf");
+        void * buf = scal->alloc(which_pool, kernel.tpc_binary_size, &va, "elf");
+        if (buf != nullptr) {
+            (void) scal->buffer_core_address(buf, &core);
+        }
     } else {
+        pool_name = "hlthunk";
         handle = hlthunk_device_memory_alloc(session_.fd(), kernel.tpc_binary_size, 0, true, false);
         va     = handle != 0 ? hlthunk_device_memory_map(session_.fd(), handle, 0) : 0;
     }
@@ -95,6 +108,9 @@ bool kernel_loader::upload(const std::string & name) {
         GGML_LOG_ERROR("ggml-gaudi: device alloc/map failed for %s (%u bytes)\n", name.c_str(), kernel.tpc_binary_size);
         return false;
     }
+    GGML_LOG_INFO("ggml-gaudi: kernel %s: pool=%s size=%u va=0x%llx core=0x%x%s\n", name.c_str(), pool_name,
+                  kernel.tpc_binary_size, (unsigned long long) va, core,
+                  (va & 0x1FFFull) == 0 ? " (0x2000-aligned)" : " (NOT 0x2000-aligned)");
 
     // the bounce path (copy_h2d): one d2d DMA out of the session's mapped copy
     // staging buffer, so the upload costs no hlthunk_host_memory_map/unmap --
@@ -107,6 +123,8 @@ bool kernel_loader::upload(const std::string & name) {
     loaded_kernel & k = cache_[name];
     k.device_addr = va;
     k.size        = kernel.tpc_binary_size;
+    k.core_addr   = core;
+    k.pool_name   = pool_name;
     k.header      = kernel.header;
     uploads_++;
     return true;

@@ -27482,7 +27482,11 @@ int rung_h696_mixed() {
     // check: 16 = the wait kernel alone with the rung's own image upload,
     // 17 = the same through the launcher's kernel_loader, 18 = signal_const then
     // the wait (the production-like pair) through the launcher's loader.
-    const bool     unit_wait  = unit_arm >= 16u && unit_arm <= 18u;
+    const bool     unit_wait  = unit_arm >= 16u && unit_arm <= 20u;
+    // h1317 Item 12d: u17/u18 stage the recipe image through the launcher's scal
+    // copy transport instead of the rung's raw pdma_tx0 (one user on that
+    // stream). u16/u19/u20 keep the raw u16-proven path (it is their point).
+    const bool     wait_scal_stage = unit_arm == 17u || unit_arm == 18u;
     const char *   unit_name = unit_arm == 1u ? "U0" : unit_arm == 2u ? "U1"
                              : unit_arm == 3u ? "U2" : unit_arm == 4u ? "U3"
                              : unit_arm == 5u ? "U5" : unit_arm == 6u ? "U6"
@@ -27491,7 +27495,8 @@ int rung_h696_mixed() {
                              : unit_arm == 11u ? "U11" : unit_arm == 12u ? "U12"
                              : unit_arm == 13u ? "U13" : unit_arm == 14u ? "U14"
                              : unit_arm == 15u ? "U15" : unit_arm == 16u ? "U16"
-                             : unit_arm == 17u ? "U17" : unit_arm == 18u ? "U18" : "-";
+                             : unit_arm == 17u ? "U17" : unit_arm == 18u ? "U18"
+                             : unit_arm == 19u ? "U19" : unit_arm == 20u ? "U20" : "-";
     // h1317 Item 7: the probe arms take their iteration count from the same
     // GAUDI_H696_REPS knob (already card-classified), with the probe default of
     // 500 when it is unset. The rung's own launch loop is bypassed for them.
@@ -27604,9 +27609,9 @@ int rung_h696_mixed() {
     // Arm U7 (knob 7): the proven U0 pass through the unit's OWN submit route
     // (register_ring + submit_packet + the ACP PI doorbell), not the rung's
     // compute0 submit — the last structural difference from production.
-    if (unit_arm > 18u) {
-        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..18 (U0..U3, U5, U6, U7, "
-               "the sequence-probe shapes U8..U15, and the wait-kernel shapes U16..U18) — no submit made\n");
+    if (unit_arm > 20u) {
+        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..20 (U0..U3, U5, U6, U7, "
+               "the sequence-probe shapes U8..U15, and the wait-kernel shapes U16..U20) — no submit made\n");
         return 2;
     }
     if (unit_arm != 0u) {
@@ -29016,7 +29021,9 @@ int rung_h696_mixed() {
         d.k.kernel_id      = 0;
         cb::builder pb;
         pb.reserve(4096);
-        tpc::build_program(pb, d, kernel_va, nullptr, 0u, false);
+        // h1317 Item 12d: the launch's tpc_cmd value is the rung's knob
+        // (GAUDI_H696_TPC_CMD, default 0x1F; the vendor exec form is 0x0F).
+        tpc::build_program(pb, d, kernel_va, nullptr, 0u, false, tpc_cmd_v);
         const size_t body       = pb.bytes().size();
         const size_t closing    = sizeof(uint32_t) * 2u;
         const size_t align_fill = (64u - (body + closing) % 64u) % 64u;
@@ -29129,27 +29136,36 @@ int rung_h696_mixed() {
         }
     }
 
-    // ---- h1317 Item 12: the wait-kernel isolation setup ---------------------
-    // Units 16..18 run N iterations of ONE program whose lists are all on qid
+    // ---- h1317 Item 12/12d: the wait-kernel isolation setup -----------------
+    // Units 16..20 run N iterations of ONE program whose lists are all on qid
     // 20, wait only the descriptors' sync objects, and read mailbox word 0 back
     // as a final check.
-    //   16: wait_idx_const_flush alone, image uploaded by the rung's own
-    //       load_tpc_elf + pdma_h2d (the probe arms' path).
-    //   17: the same, image uploaded by the launcher's kernel_loader
-    //       (hbm_shared allocation + the session's copy_h2d).
-    //   18: signal_const then wait_idx_const_flush (the production-like pair),
-    //       both through the launcher's kernel_loader.
-    // The mailbox is an hbm_shared 16-word buffer; word 0 is pre-written to 1
-    // (16/17) or 0 (18) with a completion-waited scal h2d before each iteration.
-    // `idx` is a one-element i32 holding 0; `target_t` is a real 4-byte device
-    // word the wait never reads; `pub_word` is the empty record (dim 0) exactly
-    // as the closer wait binds it.
+    //   16: wait_idx_const_flush alone, gp image (load_tpc_elf + pdma_h2d),
+    //       probe CB form (the control).
+    //   17: the same kernel through the launcher's kernel_loader, production CB.
+    //   18: signal_const then wait_idx_const_flush, launcher loader, production CB.
+    //   19: signal_fence alone, gp image, probe CB (the fence kernel isolated).
+    //   20: signal_fence then the shipped wait_idx, gp image, probe CB.
+    // The mailbox is an hbm_shared 16-word buffer. Word 0 is pre-written 1 for
+    // 16/17 and 0 for 18/19/20; the index line is 0; the target/value line is 0
+    // for 16/17/18 and 1 for 19/20 (signal_fence reads value_t; wait_idx reads
+    // target_t). `pub_word` is the empty record (dim 0) the closer wait binds.
     uint64_t wait_mail_va = 0, wait_idx_va = 0, wait_tgt_va = 0;
     uint64_t wait_sig_kva = 0, wait_kva = 0;
     uint64_t wait_cb1_va  = 0, wait_cb2_va = 0;
     uint32_t wait_cb1_size = 0, wait_cb2_size = 0;
     uint32_t wait_iters    = 1;
     bool     wait_stage_ok = true;
+    const char * wait_img_pool = "-";
+    const char * sig_img_pool  = "-";
+    uint32_t     wait_img_core = 0;
+    uint32_t     sig_img_core  = 0;
+    // h1317 Item 12d shape map.
+    const bool uw_pair      = unit_arm == 18u || unit_arm == 20u;  // two lists
+    const bool uw_sig       = unit_arm == 18u || unit_arm == 19u || unit_arm == 20u;  // a signal kernel is first (19: only)
+    const bool uw_sig_only  = unit_arm == 19u;                    // one list, the signal
+    const bool uw_fence     = unit_arm == 19u || unit_arm == 20u; // signal_fence (gp)
+    const bool uw_prod_cb   = unit_arm == 17u || unit_arm == 18u; // production CB form
     // h1317 Item 12c diagnostics: the expected `.text` for the kernel-image
     // readback check, kept beside the device image.
     std::vector<uint8_t> wait_text, sig_text;
@@ -29202,8 +29218,72 @@ int rung_h696_mixed() {
                 wait_tgt_va  = wbi.device_address + 0x140u;  // one i32, unread by the wait
             }
 
-            if (wait_stage_ok && unit_arm != 16u) {
-                // the launcher's own kernel-ELF path: hbm_shared alloc + copy_h2d
+            // the rung's own gp image path (load_tpc_elf + pdma_h2d), used by
+            // 16/19/20; the U16 shape is the card-proven one.
+            auto load_gp_kernel = [&](const char * name, uint64_t & kva,
+                                      std::vector<uint8_t> & text) -> bool {
+                char p[512];
+                snprintf(p, sizeof(p), "%s/%s_gaudi2.o", GAUDI_KERNEL_ELF_DIR, name);
+                std::string file = p;
+                if (access(p, R_OK) != 0) {
+                    file = std::string("kernels/") + name + "_gaudi2.o";
+                }
+                FILE * fh = fopen(file.c_str(), "rb");
+                if (fh == nullptr) {
+                    printf("[H1222] wait: cannot open kernel %s — no submit made\n", file.c_str());
+                    return false;
+                }
+                std::vector<uint8_t> elf;
+                uint8_t              buf[4096];
+                size_t               n;
+                while ((n = fread(buf, 1, sizeof(buf), fh)) > 0) {
+                    elf.insert(elf.end(), buf, buf + n);
+                }
+                fclose(fh);
+                tpc_elf     k{};
+                std::string e;
+                if (!load_tpc_elf(elf.data(), elf.size(), k, e)) {
+                    printf("[H1222] wait: %s: %s — no submit made\n", file.c_str(), e.c_str());
+                    return false;
+                }
+                void *           kb = nullptr;
+                scal_buffer_info kbi{};
+                if ((size_t) k.tpc_binary_size > 0x10000u || alloc_buf(gp, 0x10000u, &kb) != 0 ||
+                    kb == nullptr || buf_info(kb, &kbi) != 0 || kbi.device_address == 0) {
+                    printf("[H1222] wait: kernel %s .text %u B / device slot unavailable — no submit made\n",
+                           k.kernel_name.c_str(), k.tpc_binary_size);
+                    return false;
+                }
+                kva = kbi.device_address;
+                text.assign(k.tpc_binary, k.tpc_binary + k.tpc_binary_size);
+                printf("[H1222] wait: rung image %s .text %u B -> va 0x%llx (pool=global_hbm, core=unreported)\n",
+                       k.kernel_name.c_str(), k.tpc_binary_size, (unsigned long long) kva);
+                return pdma_h2d(k.tpc_binary, kva, k.tpc_binary_size, "wait-k");
+            };
+
+            if (wait_stage_ok && !uw_prod_cb) {
+                // units 16, 19, 20: the rung's gp image path
+                if (unit_arm == 16u) {
+                    wait_stage_ok = load_gp_kernel("wait_idx_const_flush", wait_kva, wait_text);
+                    wait_img_pool = "global_hbm (rung pdma)";
+                } else {
+                    wait_stage_ok = load_gp_kernel("signal_fence", wait_sig_kva, sig_text);
+                    sig_img_pool  = "global_hbm (rung pdma)";
+                    if (wait_stage_ok && unit_arm == 20u) {
+                        wait_stage_ok = load_gp_kernel("wait_idx", wait_kva, wait_text);
+                        wait_img_pool = "global_hbm (rung pdma)";
+                    }
+                    if (wait_stage_ok && unit_arm == 19u) {
+                        // the single list IS the signal kernel
+                        wait_kva      = wait_sig_kva;
+                        wait_text     = sig_text;
+                        wait_img_pool = sig_img_pool;
+                    }
+                }
+            }
+
+            if (wait_stage_ok && uw_prod_cb) {
+                // units 17, 18: the launcher's kernel_loader (pool selectable)
                 kernel_loader kl(gaudi_session_for_fd(fd));
                 const loaded_kernel * wk = kl.get("wait_idx_const_flush");
                 if (wk == nullptr) {
@@ -29211,6 +29291,8 @@ int rung_h696_mixed() {
                     wait_stage_ok = false;
                 } else {
                     wait_kva = wk->device_addr;
+                    wait_img_pool = wk->pool_name;
+                    wait_img_core = wk->core_addr;
                     if (!load_text_file("wait_idx_const_flush", wait_text)) {
                         printf("[H1222] wait: expected .text for wait_idx_const_flush unavailable\n");
                     }
@@ -29222,55 +29304,18 @@ int rung_h696_mixed() {
                         wait_stage_ok = false;
                     } else {
                         wait_sig_kva = sk->device_addr;
+                        sig_img_pool = sk->pool_name;
+                        sig_img_core = sk->core_addr;
                         if (!load_text_file("signal_const", sig_text)) {
                             printf("[H1222] wait: expected .text for signal_const unavailable\n");
                         }
                     }
                 }
                 if (wait_stage_ok) {
-                    printf("[H1222] wait: launcher kernel_loader images -> wait 0x%llx signal 0x%llx\n",
-                           (unsigned long long) wait_kva, (unsigned long long) wait_sig_kva);
-                }
-            }
-
-            if (wait_stage_ok && unit_arm == 16u) {
-                // the rung's own path: load_tpc_elf + pdma_h2d into a gp buffer
-                char wpath[512];
-                snprintf(wpath, sizeof(wpath), "%s/wait_idx_const_flush_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
-                const char * wfile = access(wpath, R_OK) == 0 ? wpath : "kernels/wait_idx_const_flush_gaudi2.o";
-                FILE *       wf    = fopen(wfile, "rb");
-                std::vector<uint8_t> welf;
-                if (wf == nullptr) {
-                    printf("[H1222] wait: cannot open kernel %s — no submit made\n", wfile);
-                    wait_stage_ok = false;
-                } else {
-                    uint8_t chunk[4096];
-                    size_t  n;
-                    while ((n = fread(chunk, 1, sizeof(chunk), wf)) > 0) {
-                        welf.insert(welf.end(), chunk, chunk + n);
-                    }
-                    fclose(wf);
-                    tpc_elf     wt{};
-                    std::string werr;
-                    void *      wkbuf = nullptr;
-                    scal_buffer_info wkbi{};
-                    if (!load_tpc_elf(welf.data(), welf.size(), wt, werr)) {
-                        printf("[H1222] wait: %s: %s — no submit made\n", wfile, werr.c_str());
-                        wait_stage_ok = false;
-                    } else if ((size_t) wt.tpc_binary_size > 0x10000u ||
-                               alloc_buf(gp, 0x10000u, &wkbuf) != 0 || wkbuf == nullptr ||
-                               buf_info(wkbuf, &wkbi) != 0 || wkbi.device_address == 0) {
-                        printf("[H1222] wait: kernel %s .text %u B / device slot unavailable — no submit made\n",
-                               wt.kernel_name.c_str(), wt.tpc_binary_size);
-                        wait_stage_ok = false;
-                    } else {
-                        wait_kva = wkbi.device_address;
-                        wait_text.assign(wt.tpc_binary, wt.tpc_binary + wt.tpc_binary_size);
-                        printf("[H1222] wait: rung image %s .text %u B -> va 0x%llx\n",
-                               wt.kernel_name.c_str(), wt.tpc_binary_size,
-                               (unsigned long long) wait_kva);
-                        wait_stage_ok = pdma_h2d(wt.tpc_binary, wait_kva, wt.tpc_binary_size, "wait-k");
-                    }
+                    printf("[H1222] wait: launcher kernel_loader images -> wait 0x%llx (%s core 0x%x) "
+                           "signal 0x%llx (%s core 0x%x)\n",
+                           (unsigned long long) wait_kva, wait_img_pool, wait_img_core,
+                           (unsigned long long) wait_sig_kva, sig_img_pool, sig_img_core);
                 }
             }
 
@@ -29281,60 +29326,73 @@ int rung_h696_mixed() {
             // pdma_tx0 kernel staging immediately preceded the open.
 
             if (wait_stage_ok) {
-                // The wait CB: mailbox (16 words), idx (1), target_t (1), and
-                // the empty pub_word record. Unit 18's signal carries the sync
-                // object at tpc_so_index; the wait takes tpc_so_index + 1 so
-                // both descriptors are independent completion witnesses.
-                tpc::tensor_desc wtens[4];
-                wtens[0] = tpc::make_tensor_1d(wait_mail_va, 16u, 4);
-                wtens[1] = tpc::make_tensor_1d(wait_idx_va, 1u, 4);
-                wtens[2] = tpc::make_tensor_1d(wait_tgt_va, 1u, 4);
-                wtens[3] = tpc::tensor_desc{};
-                const uint32_t so_wait = unit_arm == 18u ? tpc_so_index + 1u : tpc_so_index;
-                // h1317 Item 12c: u17/u18 use the PRODUCTION CB form
-                // (tpc::build_program: icache-base registers + tensor 0's base
-                // low word); u16 keeps the probe form (descriptor kernel_base
-                // only). This is the one variable between the launcher-loaded
-                // and gp-loaded image paths.
-                const bool prod_cb = unit_arm != 16u;
-                std::vector<uint8_t> wcb = prod_cb ? build_program_cb(wait_kva, wtens, 4u, so_wait)
-                                                   : build_kernel_cb(wait_kva, wtens, 4u, so_wait);
-                std::vector<uint8_t> scb;
-                if (unit_arm == 18u) {
+                // h1317 Item 12d CB map. The FIRST list (when present) is the
+                // signal kernel (signal_const for 18, signal_fence for 19/20)
+                // with two tensors (word, value); the LAST list is the wait
+                // kernel (const-flush for 16..18, the shipped wait_idx for 20)
+                // with four tensors (mailbox, idx, target_t, empty pub_word).
+                // 19 is the signal alone. The signal carries the SO at
+                // tpc_so_index; the last list takes +1 when both are present.
+                const bool prod_cb = uw_prod_cb;
+                std::vector<uint8_t> cb_first, cb_last;
+                if (uw_sig) {
                     tpc::tensor_desc stens[2];
                     stens[0] = tpc::make_tensor_1d(wait_mail_va, 1u, 4);  // the mailbox word
-                    stens[1] = tpc::make_tensor_1d(wait_tgt_va, 1u, 4);   // bound, unread
-                    scb      = build_program_cb(wait_sig_kva, stens, 2u, tpc_so_index);
+                    stens[1] = tpc::make_tensor_1d(wait_tgt_va, 1u, 4);   // value (1 in 19/20)
+                    cb_first = prod_cb ? build_program_cb(wait_sig_kva, stens, 2u, tpc_so_index)
+                                       : build_kernel_cb(wait_sig_kva, stens, 2u, tpc_so_index);
+                }
+                if (!uw_sig_only) {
+                    tpc::tensor_desc wtens[4];
+                    wtens[0] = tpc::make_tensor_1d(wait_mail_va, 16u, 4);
+                    wtens[1] = tpc::make_tensor_1d(wait_idx_va, 1u, 4);
+                    wtens[2] = tpc::make_tensor_1d(wait_tgt_va, 1u, 4);
+                    wtens[3] = tpc::tensor_desc{};
+                    const uint32_t so_wait = uw_pair ? tpc_so_index + 1u : tpc_so_index;
+                    cb_last = prod_cb ? build_program_cb(wait_kva, wtens, 4u, so_wait)
+                                      : build_kernel_cb(wait_kva, wtens, 4u, so_wait);
                 }
                 printf("[H1222] wait: CB form=%s\n",
                        prod_cb ? "production tpc::build_program (icache base + tensor0 wreg32)"
                                : "probe build_kernel_cb (descriptor kernel_base only)");
-                if (wcb.empty() || wcb.size() > 0x1000u || (unit_arm == 18u && (scb.empty() || scb.size() > 0x1000u))) {
+                const bool cb_bad = (uw_sig && (cb_first.empty() || cb_first.size() > 0x1000u)) ||
+                                    (!uw_sig_only && (cb_last.empty() || cb_last.size() > 0x1000u));
+                if (cb_bad) {
                     printf("[H1222] wait: CB build failed or exceeds its 4-KiB slot — no submit made\n");
                     wait_stage_ok = false;
-                } else if (unit_arm == 18u) {
-                    memcpy(image.data() + PROBE_CB_OFF, scb.data(), scb.size());
-                    memcpy(image.data() + PROBE_CB2_OFF, wcb.data(), wcb.size());
+                } else if (uw_pair) {
+                    memcpy(image.data() + PROBE_CB_OFF, cb_first.data(), cb_first.size());
+                    memcpy(image.data() + PROBE_CB2_OFF, cb_last.data(), cb_last.size());
                     wait_cb1_va   = reg_dev + PROBE_CB_OFF;
-                    wait_cb1_size = (uint32_t) scb.size();
+                    wait_cb1_size = (uint32_t) cb_first.size();
                     wait_cb2_va   = reg_dev + PROBE_CB2_OFF;
-                    wait_cb2_size = (uint32_t) wcb.size();
-                } else {
-                    memcpy(image.data() + PROBE_CB_OFF, wcb.data(), wcb.size());
+                    wait_cb2_size = (uint32_t) cb_last.size();
+                } else if (uw_sig_only) {
+                    memcpy(image.data() + PROBE_CB_OFF, cb_first.data(), cb_first.size());
                     wait_cb1_va   = reg_dev + PROBE_CB_OFF;
-                    wait_cb1_size = (uint32_t) wcb.size();
+                    wait_cb1_size = (uint32_t) cb_first.size();
+                } else {
+                    memcpy(image.data() + PROBE_CB_OFF, cb_last.data(), cb_last.size());
+                    wait_cb1_va   = reg_dev + PROBE_CB_OFF;
+                    wait_cb1_size = (uint32_t) cb_last.size();
                 }
             }
 
             if (wait_stage_ok) {
                 printf("[H1222] wait plan: unit=%u iters=%u mailbox=0x%llx idx=0x%llx target=0x%llx | "
-                       "wait image 0x%llx%s | CB1 %u B at 0x%llx%s | so signal=0x%x wait=0x%x\n",
+                       "last kernel 0x%llx pool=%s core=0x%x 0x2000=%s | CB1 %u B at 0x%llx | "
+                       "so first=0x%x second=0x%x\n",
                        unit_arm, wait_iters, (unsigned long long) wait_mail_va,
                        (unsigned long long) wait_idx_va, (unsigned long long) wait_tgt_va,
-                       (unsigned long long) wait_kva, unit_arm == 16u ? " (rung load_tpc_elf+pdma_h2d)" : " (kernel_loader)",
-                       wait_cb1_size, (unsigned long long) wait_cb1_va,
-                       unit_arm == 18u ? " (signal_const, then the wait in CB2)" : "",
-                       tpc_so_index, unit_arm == 18u ? tpc_so_index + 1u : tpc_so_index);
+                       (unsigned long long) wait_kva, wait_img_pool, wait_img_core,
+                       (wait_kva & 0x1FFFull) == 0 ? "yes" : "NO", wait_cb1_size,
+                       (unsigned long long) wait_cb1_va, tpc_so_index,
+                       uw_pair ? tpc_so_index + 1u : tpc_so_index);
+                if (uw_pair) {
+                    printf("[H1222] wait image: signal kernel 0x%llx pool=%s core=0x%x 0x2000=%s\n",
+                           (unsigned long long) wait_sig_kva, sig_img_pool, sig_img_core,
+                           (wait_sig_kva & 0x1FFFull) == 0 ? "yes" : "NO");
+                }
             }
         }
         if (!wait_stage_ok) {
@@ -29348,7 +29406,21 @@ int rung_h696_mixed() {
     // and the DRAM image (the TPC lists, and the MME's region when it is active)
     // is staged as always. The per-chunk submit/wait lines that pdma_h2d prints
     // are the staging's wait status.
-    if (cbhome != 0u) {
+    // h1317 Item 12d: u17/u18 stage the recipe image through the launcher's scal
+    // copy transport and skip the rung's raw ta/tb/to-in/b2b/kernel staging,
+    // which those arms never use. pdma_tx0 then has ONE user (the scal copy
+    // transport), the condition Synapse's own staging holds.
+    if (wait_scal_stage) {
+        scal_copy * wsc = gaudi_session_for_fd(fd).scal_copy_transport();
+        if (wsc == nullptr) {
+            printf("[H1222] wait: the scal copy transport is unavailable for the image staging — no launch\n");
+            pub_ok = false;
+        } else {
+            printf("[H1222] wait: staging the recipe image via scal_copy %u B -> 0x%llx\n", region_bytes,
+                   (unsigned long long) reg_dev);
+            pub_ok = wsc->h2d(reg_dev, image.data(), region_bytes);
+        }
+    } else if (cbhome != 0u) {
         const bool sram_ok = pdma_h2d(sram_image.data(), sram_region_va, region_bytes, "tpc-sram");
         pub_ok             = pub_ok && sram_ok;
         pub_ok             = pub_ok && pdma_h2d(image.data(), reg_dev, region_bytes, "image");
@@ -29358,12 +29430,12 @@ int rung_h696_mixed() {
     } else {
         pub_ok = pub_ok && pdma_h2d(image.data(), reg_dev, region_bytes, "image");
     }
-    if (do_mme) {
+    if (!wait_scal_stage && do_mme) {
         pub_ok = pub_ok && pdma_h2d((const uint8_t *) a16.data(), a_va, (uint32_t) a_bytes, "A") &&
                  pdma_h2d((const uint8_t *) b16.data(), b_va, (uint32_t) b_bytes, "B") &&
                  pdma_h2d((const uint8_t *) c16.data(), c_va, (uint32_t) c_bytes, "C-in");
     }
-    if (do_tpc) {
+    if (!wait_scal_stage && do_tpc) {
         pub_ok = pub_ok && pdma_h2d((const uint8_t *) ta.data(), ta_va, (uint32_t) t_bytes, "ta") &&
                  pdma_h2d((const uint8_t *) tb.data(), tb_va, (uint32_t) t_bytes, "tb") &&
                  pdma_h2d((const uint8_t *) to_in.data(), to_va, (uint32_t) t_bytes, "to-in");
@@ -29386,13 +29458,14 @@ int rung_h696_mixed() {
         return finish(1);
     }
 
-    // ---- h1317 Item 12: the wait-kernel isolation loop ----------------------
+    // ---- h1317 Item 12/12d: the wait-kernel isolation loop ------------------
     // One program per iteration. Units 16/17: one list (the wait alone); the
-    // mailbox word is pre-written to 1 so the spin exits at once. Unit 18: two
-    // lists in program order (signal_const writes 1, then the wait polls it);
-    // the word is pre-written to 0 so the signal's store is what the wait sees.
-    // The host waits the descriptors' sync objects only and then reads word 0
-    // back: 1 is the expected final value in every shape.
+    // mailbox word is pre-written to 1 so the spin exits at once. Unit 18:
+    // signal_const writes 1, then the wait polls it (word pre-written 0). Unit
+    // 19: signal_fence alone (word 0; value_t 1). Unit 20: signal_fence then
+    // the shipped wait_idx (word 0; value_t/target_t 1). The host waits the
+    // descriptors' sync objects only and then reads word 0 back: 1 is the
+    // expected final value in every shape.
     if (unit_wait) {
         scal_copy * sc = gaudi_session_for_fd(fd).scal_copy_transport();
         if (sc == nullptr) {
@@ -29400,7 +29473,7 @@ int rung_h696_mixed() {
                    "no runs made\n");
             return finish(1);
         }
-        const bool     pair       = unit_arm == 18u;
+        const bool     pair       = uw_pair;
         // h1317 Item 12b: mme_sob_read takes the LOW 32 BITS OF THE REGISTER
         // ADDRESS (it forms 0x1000007FFC000000 | (sob32 & 0x0FFFFFFF)), not the
         // raw object index. 12's loop passed tpc_so_index here, so u17 polled
@@ -29541,7 +29614,7 @@ int rung_h696_mixed() {
                    sob_first, last_first, sob_second, last_second);
             diag_word(tag);
             dump_read("wait-kernel", wait_kva, wait_text);
-            if (unit_arm == 18u) {
+            if (uw_pair) {
                 dump_read("signal-kernel", wait_sig_kva, sig_text);
             }
             dump_list();
@@ -29552,21 +29625,27 @@ int rung_h696_mixed() {
         uint32_t abort_i = 0;
         std::string abort_why;
         for (uint32_t i = 0; i < wait_iters && !aborted; ++i) {
-            // 1. pre-write mailbox word 0 (1 for the wait alone, 0 for the pair)
+            // 1. pre-write mailbox word 0. 1 for 16/17 (the wait spin exits at
+            // once); 0 for 18/19/20 (the signal writes it).
             std::vector<uint8_t> line(64, 0);
-            const int32_t        pre = pair ? 0 : 1;
+            const int32_t        pre = (uw_pair || unit_arm == 19u) ? 0 : 1;
             memcpy(line.data(), &pre, 4);
             if (!sc->h2d(wait_mail_va, line.data(), line.size())) {
                 diag_all("mailbox pre-write h2d failed", 0, 0);
                 aborted = true; abort_i = i; abort_why = "mailbox pre-write h2d failed"; break;
             }
-            // 1b. idx = 0, target = 0: 64-byte zeroed lines. h1317 Item 12c: the
-            // copy transport's first use is HERE, after the image staging (the
-            // u8-u15 proven order), not in the setup block.
+            // 1b. idx = 0; the target/value line is 0 for 16/17/18 and 1 for
+            // 19/20 (signal_fence's value_t, wait_idx's target_t). 64-byte lines,
+            // written HERE (after the image staging) so the copy transport's
+            // first use is the u8-proven one.
             {
                 std::vector<uint8_t> zero_line(64, 0);
+                std::vector<uint8_t> one_line(64, 0);
+                const int32_t        one = 1;
+                memcpy(one_line.data(), &one, 4);
+                const uint8_t * tline = uw_fence ? one_line.data() : zero_line.data();
                 if (!sc->h2d(wait_idx_va, zero_line.data(), zero_line.size()) ||
-                    !sc->h2d(wait_tgt_va, zero_line.data(), zero_line.size())) {
+                    !sc->h2d(wait_tgt_va, tline, zero_line.size())) {
                     diag_all("idx/target h2d failed", 0, 0);
                     aborted = true; abort_i = i; abort_why = "idx/target h2d failed"; break;
                 }

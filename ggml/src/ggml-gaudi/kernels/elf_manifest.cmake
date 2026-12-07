@@ -362,6 +362,11 @@ set(ELF_MANIFEST_ROWS
     # 1 (selected by GGML_GAUDI_BATCH_PUBLISH_CONST for every mailbox-word
     # publish; card-only, no glue blob, no sim test by design).
     "signal_const|1|0|-||-1||||1"
+    # h1317 Item 12d: the shipped signal with the vendor fence idiom
+    # (aso(SW_INC|SW_VPU); aso(SW_DEC|SW_SPU);) between the store and the
+    # trailing flush; isolated by the h1222 u19/u20 arms (card-only, no glue
+    # blob, no sim test by design).
+    "signal_fence|1|0|-||-1||||1"
     # h1317 Item 10: the sentinel publish — shipped load, then value into slot 0
     # and op 0 slot 21 and the constant 0x5A5A5A5A into op 0 slot 20 (selected by
     # GGML_GAUDI_BATCH_SIGNAL_SENTINEL; card-only, no glue blob, no sim test).
