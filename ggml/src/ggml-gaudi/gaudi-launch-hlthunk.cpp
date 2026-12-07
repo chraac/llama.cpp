@@ -3086,6 +3086,11 @@ class hlthunk_launcher final : public launcher {
     // invalidate, selected for the closer wait by GGML_GAUDI_BATCH_WAIT_FLUSH.
     // Loaded only when that knob is ON; a missing ELF is fatal (no fallback).
     const loaded_kernel * wait_idx_flush_kernel_ = nullptr;
+    // h1317 Item 19: wait_idx with Synapse's data-prefetcher-reset invalidate
+    // (cache_invalidate(SW_D | SW_RST_D_PREF) in the target read and the poll
+    // loop), selected for the closer wait by GGML_GAUDI_BATCH_WAIT_RSTPREF.
+    // Loaded only when that knob is ON; a missing ELF is fatal (no fallback).
+    const loaded_kernel * wait_idx_rstpref_kernel_ = nullptr;
     const loaded_kernel * wait_nop_kernel_ = nullptr;  // h28 probe A: a wait chunk that does not wait
     const loaded_kernel * signal_kernel_ = nullptr;  // TPC-side completion publish
     // h1317 Item 8: the same publish with a bounded retry on a zero read of the
@@ -4006,6 +4011,14 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WAIT_FLUSH"); v != nullptr && v[0] != '\0') {
             batch_wait_flush_ = strcmp(v, "0") != 0;
         }
+        // h1317 Item 19: the closer wait uses wait_idx_rstpref (Synapse's
+        // cache_invalidate(SW_D | SW_RST_D_PREF) in both the target read and the
+        // poll loop). Presence check (unset/empty/exactly "0" = OFF); the load
+        // sits after this parse (trap 77), and it is mutually exclusive with
+        // BATCH_WAIT_FLUSH by name.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_WAIT_RSTPREF"); v != nullptr && v[0] != '\0') {
+            batch_wait_rstpref_ = strcmp(v, "0") != 0;
+        }
         // h1317 Item 8: load the retry publish ELF only under the knob, and ONLY
         // after GGML_GAUDI_BATCH_SIGNAL_RETRY has been parsed above (the first
         // version sat upstream of the parse, so the knob never turned it on and
@@ -4041,6 +4054,23 @@ class hlthunk_launcher final : public launcher {
             }
             GGML_LOG_INFO("ggml-gaudi: batch: the closer wait uses the wait_idx_flush kernel "
                           "(flush before invalidate)\n");
+        }
+        // h1317 Item 19: load the reset-prefetch wait after its parse; refuse by
+        // name when combined with BATCH_WAIT_FLUSH or when the ELF is missing.
+        if (batch_wait_rstpref_ && batch_wait_flush_) {
+            GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_WAIT_RSTPREF and GGML_GAUDI_BATCH_WAIT_FLUSH are "
+                           "mutually exclusive; refusing the pass\n");
+            return false;
+        }
+        if (batch_wait_rstpref_) {
+            wait_idx_rstpref_kernel_ = kernels_->get("wait_idx_rstpref");
+            if (wait_idx_rstpref_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_WAIT_RSTPREF is set but the "
+                               "wait_idx_rstpref kernel could not be loaded (wait_idx_rstpref_gaudi2.o)\n");
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: batch: the closer wait uses the wait_idx_rstpref kernel "
+                          "(cache_invalidate(SW_D | SW_RST_D_PREF) before the target read and every poll)\n");
         }
         // h1317 Item 10: the const-flag protocol and the sentinel publish. Both
         // are presence checks (unset / empty / exactly "0" = OFF), never env_on,
@@ -4739,7 +4769,7 @@ class hlthunk_launcher final : public launcher {
             }
         }
         if (!batch_push_wait_idx(qid, dcore, widx, /*carry*/ 0, nullptr, nullptr,
-                                 /*flush_kernel*/ batch_wait_flush_)) {
+                                 /*flush_kernel*/ batch_wait_flush_, /*closer*/ true)) {
             return false;
         }
         if (!batch_push_publish(qid, dcore, mirror_page_.host_va)) {
@@ -5748,7 +5778,8 @@ class hlthunk_launcher final : public launcher {
     // verify the bytes).
     bool batch_push_wait_idx(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & widx,
                             uint64_t carry = 0, std::vector<uint8_t> * capture = nullptr,
-                            uint64_t * capture_key = nullptr, bool flush_kernel = false) {
+                            uint64_t * capture_key = nullptr, bool flush_kernel = false,
+                            bool closer = false) {
         // h28 probe A swaps only the kernel; the index list, the target word
         // and the chunk shape stay exactly as shipped, so the difference
         // between the two arms is the dependency and nothing else.
@@ -5756,6 +5787,13 @@ class hlthunk_launcher final : public launcher {
         // the invalidate) for the closer wait. The ELF is loaded at init under
         // the knob, so a null here is a bug and is refused, not skipped.
         if (flush_kernel && wait_idx_flush_kernel_ == nullptr) {
+            return false;
+        }
+        // h1317 Item 19: the closer wait's reset-prefetch variant (Synapse's
+        // cache_invalidate(SW_D | SW_RST_D_PREF)). Loaded at init under its knob;
+        // a null here is a refusal, never a fallback to the shipped wait.
+        const bool rstpref = batch_wait_rstpref_ && closer && !order_nospin_;
+        if (rstpref && wait_idx_rstpref_kernel_ == nullptr) {
             return false;
         }
         // h1317 Item 10: under the const protocol every wait chunk on the
@@ -5774,6 +5812,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         const loaded_kernel * wk = order_nospin_          ? wait_nop_kernel_
+                                 : rstpref                ? wait_idx_rstpref_kernel_
                                  : (batch_publish_const_ && flush_kernel) ? wait_idx_const_flush_kernel_
                                  : batch_publish_const_   ? wait_idx_const_kernel_
                                  : flush_kernel           ? wait_idx_flush_kernel_
@@ -5813,7 +5852,7 @@ class hlthunk_launcher final : public launcher {
         // the shipped program argument (the wait_idx address) byte-identical.
         // h1317 Item 10: the same holds for the const kernel (and the shipped
         // order_nospin_ form is left exactly as it was).
-        const bool     alt_wait = !order_nospin_ && (batch_publish_const_ || flush_kernel);
+        const bool     alt_wait = !order_nospin_ && (batch_publish_const_ || flush_kernel || rstpref);
         const uint64_t wait_kva = alt_wait ? wk->device_addr : wait_idx_kernel_->device_addr;
         // h1317 Item 17: sync-class launch (closer wait)
         if (!tpc::tpc_cmd_sync_ok()) {
@@ -7278,6 +7317,10 @@ class hlthunk_launcher final : public launcher {
     // closer's wait_idx chunk use wait_idx_flush. Both off on unset/empty/"0".
     bool                     batch_signal_dual_ = false;
     bool                     batch_wait_flush_  = false;
+    // h1317 Item 19: GGML_GAUDI_BATCH_WAIT_RSTPREF makes the closer wait use
+    // wait_idx_rstpref (Synapse's SW_D | SW_RST_D_PREF invalidate). Off on
+    // unset/empty/"0"; mutually exclusive with BATCH_WAIT_FLUSH.
+    bool                     batch_wait_rstpref_ = false;
     uint64_t                 witness_dual_reported_pass_ = UINT64_MAX;  // one witness-dual line per pass
     // h1317 Item 10: GGML_GAUDI_BATCH_PUBLISH_CONST selects the constant-flag
     // protocol (signal_const / wait_idx_const, per-pass mailbox zeroing);

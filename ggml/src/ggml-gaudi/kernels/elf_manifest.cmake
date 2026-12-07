@@ -397,6 +397,11 @@ set(ELF_MANIFEST_ROWS
     # selected by GGML_GAUDI_BATCH_WAIT_FLUSH for the closer wait; card-only,
     # no glue blob, no sim test by design).
     "wait_idx_flush|1|0|-||-1||||1"
+    # h1317 Item 19: wait_idx with Synapse's data-prefetcher-reset invalidate
+    # (cache_invalidate(SW_D | SW_RST_D_PREF) instead of SW_D, both the target
+    # read and the poll loop), selected for the closer wait by
+    # GGML_GAUDI_BATCH_WAIT_RSTPREF; card-only, no glue blob, no sim test.
+    "wait_idx_rstpref|1|0|-||-1||||1"
     # h1317 Item 10: wait_idx with the target READ removed — the constant 1 is
     # used for the publish-on-behalf prologue and the spin comparison (selected
     # by GGML_GAUDI_BATCH_PUBLISH_CONST for every wait chunk on the ordering
