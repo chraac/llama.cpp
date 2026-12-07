@@ -122,6 +122,15 @@ scal_pass_route pass_submit_route() {
     return scal_pass_route::raw_ring;
 }
 
+// h1317 Item 26: GGML_GAUDI_SCAL_PASS_BARRIERS brackets every dispatch with the
+// vendor's per-launch ALLOC_BARRIER_V2 + DISPATCH_BARRIER pair. OFF when unset,
+// empty or exactly "0" (a string compare, not env_on); any other value is ON.
+// Read per submit because it is a per-pass decision, not a hot path.
+bool pass_adds_barriers() {
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_BARRIERS");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 constexpr uint32_t kRecipeIndex = RECIPE_IDX_PATCHING;  // 0; index 6 faults (§11.200)
 constexpr uint32_t kDescSizeMax = 0x1FFF;               // STATIC_DESC_V2's 13-bit field
 // One list never carries more descriptors than there are engines (a repeated
@@ -209,15 +218,22 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         }
         const uint32_t n_lists = nl + 1;
 
+        // h1317 Item 26: with the barrier bracket on, each dispatch carries an
+        // ALLOC_BARRIER_V2 before it and a DISPATCH_BARRIER after it (32 B per
+        // list); off, the bare 12-B dispatch is the only per-list byte.
+        const uint64_t per_list_bytes =
+            o.barrier_bracket ? SCAL_PASS_BRACKET_BYTES : SCAL_PASS_DISPATCH_BYTES;
         const uint64_t prog_bytes = SCAL_PASS_UPDATE_BYTES + SCAL_PASS_NOP_BYTES +
-                                    (uint64_t) SCAL_PASS_DISPATCH_BYTES * n_lists;
+                                    per_list_bytes * n_lists;
         // ---- 4 (checked before writing) the one-chunk program -------------
         if (prog_bytes > SCAL_PASS_PROGRAM_LIMIT) {
             return refusef(err,
-                           "pass needs %u launches -> scheduler program %llu B exceeds one %u-B chunk (at most "
-                           "%u dispatches; a multi-chunk program faults the card)",
+                           "pass needs %u launches -> scheduler program %llu B exceeds one %u-B chunk (%s; at most "
+                           "%u dispatches%s; a multi-chunk program faults the card)",
                            n_lists, (unsigned long long) prog_bytes, SCAL_PASS_PROGRAM_LIMIT,
-                           SCAL_PASS_MAX_DISPATCHES);
+                           o.barrier_bracket ? "alloc+dispatch barrier per dispatch" : "barrier-less",
+                           o.barrier_bracket ? SCAL_PASS_MAX_DISPATCHES_BRACKETED : SCAL_PASS_MAX_DISPATCHES,
+                           o.barrier_bracket ? " with the barrier bracket" : "");
         }
         if (prog_bytes > program_capacity) {
             return refusef(err, "scheduler program %llu B does not fit the caller's %u-B buffer",
@@ -282,6 +298,30 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         w += SCAL_PASS_NOP_BYTES;
         for (uint32_t l = 0; l < n_lists; l++) {
             const uint32_t dyn_core = list_area_core_addr + l * SCAL_PASS_LIST_PAIR_BYTES;
+            // h1317 Item 26: the vendor's per-launch alloc barrier, IDENTICAL in
+            // shape and value to the card-proven raw-dispatch builder
+            // (gaudi-scal-stream.cpp:895-911 with a TPC qid: comp_group_index 0 =
+            // compute_completion_queue0, target 25 = 24 TPC engines + force_order,
+            // alloc+release in the same packet, one group = SCHED_GROUP_TPC_COMPUTE,
+            // no b2b fence, mcid degrade 1 / discard 0 as production's captured
+            // program). OFF keeps every following byte as before.
+            if (o.barrier_bracket) {
+                ecb::alloc_barrier abar{};
+                abar.comp_group_index      = 0;
+                abar.target_value          = SCAL_PASS_TPC_BARRIER_TARGET;
+                abar.rel_so_set            = 1;
+                abar.allocate_so_set       = 1;
+                abar.b2b_exec_with_no_fence = 0;
+                abar.num_engine_group_type = 1;
+                abar.engine_group_type[0]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+                abar.degrade_mcid_count    = 1;
+                abar.discard_mcid_count    = 0;
+                const uint32_t na = ecb::build_alloc_barrier_v2(program + w, program_capacity - w, abar);
+                if (na == 0) {
+                    return refuse(err, "alloc barrier build failed");
+                }
+                w += na;
+            }
             uint32_t *     dw       = reinterpret_cast<uint32_t *>(program + w);
             dw[0] = sched_dispatch_ecb_list_word0(SCHED_GROUP_TPC_COMPUTE, /*single_static_chunk=*/true,
                                                   /*single_dynamic_chunk=*/true, /*cmpt_stream_index=*/0,
@@ -290,6 +330,20 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             // The E1/proven high-24 wire position of the 256-B dynamic address.
             dw[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
             w += SCAL_PASS_DISPATCH_BYTES;
+            // h1317 Item 26: the vendor's per-launch dispatch barrier, one group
+            // (SCHED_GROUP_TPC_COMPUTE) and no watchdog (the production TDR value
+            // is not ours; scal_stream_compute.cpp:200 emits 0 when TDR is off).
+            if (o.barrier_bracket) {
+                ecb::dispatch_barrier dbar{};
+                dbar.watchdog              = 0;
+                dbar.num_engine_group_type = 1;
+                dbar.engine_group_type[0]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+                const uint32_t nd = ecb::build_dispatch_barrier(program + w, program_capacity - w, dbar);
+                if (nd == 0) {
+                    return refuse(err, "dispatch barrier build failed");
+                }
+                w += nd;
+            }
         }
         if (w != prog_bytes) {
             return refusef(err, "scheduler program size mismatch (%u built, %llu planned)", w,
@@ -373,8 +427,13 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         list_area_bytes = sizeof(list_stage);
     }
 
+    // h1317 Item 26: the barrier bracket is a per-pass decision read here, so
+    // the pure builder stays env-free and the caller's opts are not mutated.
+    scal_pass_opts build_opts  = o;
+    build_opts.barrier_bracket = pass_adds_barriers();
+
     scal_tpc_pass_plan plan;
-    if (!scal_tpc_pass_build(chunks, n, o, list_area, list_area_bytes, list_area_core, program,
+    if (!scal_tpc_pass_build(chunks, n, build_opts, list_area, list_area_bytes, list_area_core, program,
                              sizeof(program), &plan, err)) {
         return false;
     }

@@ -104,6 +104,10 @@ struct scal_pass_opts {
     uint32_t            expected_delta;  // how many increments that object must gain (0 = don't wait)
     uint32_t            timeout_us;      // the wait's bound, in scal's unit (microseconds)
     scal_pass_list_home list_home = scal_pass_list_home::scal_dram;  // h1317: list placement
+    // h1317 Item 26: bracket EVERY dispatch with the vendor's per-launch
+    // ALLOC_BARRIER_V2 + DISPATCH_BARRIER pair (GGML_GAUDI_SCAL_PASS_BARRIERS,
+    // read per submit). false = today's byte-identical barrier-less program.
+    bool                barrier_bracket = false;
 };
 
 // The one-chunk scheduler-program contract. 256 B is the firmware's window; a
@@ -115,6 +119,23 @@ constexpr uint32_t SCAL_PASS_NOP_BYTES      = 8;
 constexpr uint32_t SCAL_PASS_DISPATCH_BYTES = 12;
 constexpr uint32_t SCAL_PASS_MAX_DISPATCHES =
     (SCAL_PASS_PROGRAM_LIMIT - SCAL_PASS_UPDATE_BYTES - SCAL_PASS_NOP_BYTES) / SCAL_PASS_DISPATCH_BYTES;  // 19
+
+// h1317 Item 26: the vendor's per-launch barrier pair. ALLOC_BARRIER_V2 is 12 B
+// (3 dwords: bit-field word + engine_group_type[4] + mcid counts) and
+// DISPATCH_BARRIER 8 B (2 dwords). Bracketing one dispatch therefore costs
+// 12 (alloc) + 12 (dispatch) + 8 (dispatch barrier) = 32 B, so a bracketed
+// program holds at most 7 dispatches in the one 256-B chunk ((256-24)/32 = 7).
+constexpr uint32_t SCAL_PASS_ALLOC_BARRIER_BYTES    = 12;
+constexpr uint32_t SCAL_PASS_DISPATCH_BARRIER_BYTES = 8;
+constexpr uint32_t SCAL_PASS_BRACKET_BYTES =
+    SCAL_PASS_ALLOC_BARRIER_BYTES + SCAL_PASS_DISPATCH_BYTES + SCAL_PASS_DISPATCH_BARRIER_BYTES;  // 32
+constexpr uint32_t SCAL_PASS_MAX_DISPATCHES_BRACKETED =
+    (SCAL_PASS_PROGRAM_LIMIT - SCAL_PASS_UPDATE_BYTES - SCAL_PASS_NOP_BYTES) / SCAL_PASS_BRACKET_BYTES;  // 7
+// The alloc barrier's completion target for a TPC-group dispatch is the STREAM's
+// TPC engine total, 24 engines + force_order = 25 (gaudi-launch.h:103,
+// tools/check_ecb_bytes.py:8, record §11.77 and §11.188's t24 TARGET=25). It is
+// a group property, not the count of descriptors in one list.
+constexpr uint32_t SCAL_PASS_TPC_BARRIER_TARGET = 25;
 
 // One list pair = a 256-B dynamic shell + a 256-B static list, 0x100 apart.
 // The stream's ECB area is 64 KiB (CCB_MIN_SIZE), i.e. 128 pairs; a decode
