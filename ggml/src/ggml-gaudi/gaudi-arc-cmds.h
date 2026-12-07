@@ -83,7 +83,7 @@ struct sched_arc_dispatch_cmd {
     uint32_t size() const { return dword[1]; }
     uint32_t engine_cpu_id() const { return dword[2]; }
     uint64_t addr() const { return (uint64_t) dword[3] | ((uint64_t) dword[4] << 32); }
-};
+} __attribute__ ((aligned(4), __packed__));
 static_assert(sizeof(sched_arc_dispatch_cmd) == 20, "envelope must match the 20-byte packed vendor struct");
 
 inline sched_arc_dispatch_cmd make_sched_arc_dispatch_cmd(uint64_t addr, uint32_t size, uint32_t engine_cpu_id,

@@ -1160,7 +1160,7 @@ struct scal_pdma_pkt_c {
     uint32_t transfer_size;
     uint64_t src_addr;
     uint64_t dst_addr;
-} __attribute__((packed));
+} __attribute__ ((aligned(4), __packed__));
 static_assert(sizeof(scal_pdma_pkt_c) == 36, "PDMA batch packet is 36 B");
 
 constexpr uint32_t kScalCcbBytes      = 0x10000;   // 64 KB command buffer (the rungs')

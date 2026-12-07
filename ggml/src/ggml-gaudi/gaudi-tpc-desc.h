@@ -87,14 +87,14 @@ struct tensor_desc {
     uint32_t dim[5][2];      // 0x10: [dim][0] = size, [dim][1] = stride
     uint32_t pref_stride;    // 0x38
     uint32_t dim_high[5];    // 0x3C (size_high<<16 | stride_high, 44-bit mode only)
-};
+} __attribute__ ((aligned(4), __packed__));
 static_assert(sizeof(tensor_desc) == 0x50, "block_tpc_tensor layout");
 
 // 0x8 bytes
 struct sync_object {
     uint32_t message;  // 0x00: SO operation | write value (0x80000001 = add 1)
     uint32_t addr;     // 0x04: SOB address low
-};
+} __attribute__ ((aligned(4), __packed__));
 
 // 0xD4 bytes
 struct non_tensor_desc {
@@ -109,14 +109,14 @@ struct non_tensor_desc {
     uint32_t srf[32];         // 0x3C: SRF preloads
     uint32_t kernel_id_inc;   // 0xBC
     uint32_t tid_high[5];     // 0xC0: base/size high halves (44-bit mode)
-};
+} __attribute__ ((aligned(4), __packed__));
 static_assert(sizeof(non_tensor_desc) == 0xD4, "block_tpc_non_tensor_descriptor layout");
 
 struct desc {
     tensor_desc    tensors[16];  // 0x000
     sync_object    so;           // 0x500
     non_tensor_desc k;           // 0x508
-};
+} __attribute__ ((aligned(4), __packed__));
 static_assert(offsetof(desc, so) == 0x500, "qm_sync_object offset");
 static_assert(offsetof(desc, k) == 0x508, "qm non-tensor offset");
 static_assert(sizeof(desc) == 0x5DC, "Gaudi2TpcDesc size");
