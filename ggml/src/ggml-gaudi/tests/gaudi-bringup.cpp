@@ -27816,7 +27816,16 @@ int rung_h696_mixed() {
     if (sobdump) {
         gaudi_h1222_sobdump(fd, "before", false, 0);
     }
-    const int init_rc = scal_init(fd, ":/default.json", &sh, nullptr);
+    // h1317 Item 15: the ARC-FW synapse config for scal_init, selected by
+    // GGML_GAUDI_SCAL_FW_SYNC_SCHEME (parsed before the call; an invalid value
+    // refuses by name, never a silent fallback to the legacy scheme).
+    std::string fw_sync_err;
+    void *      fw_sync_cfg = ggml::gaudi::scal_fw_sync_config_arg(&fw_sync_err);
+    if (!fw_sync_err.empty()) {
+        printf("[H696 FAIL] scal: %s — no submit made\n", fw_sync_err.c_str());
+        return finish(1);
+    }
+    const int init_rc = scal_init(fd, ":/default.json", &sh, fw_sync_cfg);
     if (qmread != 0) {
         gaudi_h1222_qmread_dump(fd, "after");
     }

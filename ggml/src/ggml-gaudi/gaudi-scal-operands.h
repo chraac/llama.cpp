@@ -43,8 +43,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace ggml::gaudi {
+
+// h1317 Item 15: the fourth argument to scal_init — the ARC-FW synapse config
+// selected by GGML_GAUDI_SCAL_FW_SYNC_SCHEME.
+//
+//   unset / empty      -> nullptr and an empty *err: the legacy scheme 0, every
+//                         byte and call exactly as before.
+//   exactly "1"        -> a pointer to a static, zero-initialised
+//                         arc_fw_synapse_config_t with sync_scheme_mode = 1
+//                         (ARC_FW_GAUDI2_SYNC_SCHEME, what Synapse passes on
+//                         Gaudi2); one INFO line. The object outlives the call
+//                         (libscal copies it in its constructor).
+//   any other value    -> nullptr and a non-empty *err: the caller MUST refuse
+//                         the init by name, never fall back to OFF.
+void * scal_fw_sync_config_arg(std::string * err);
 
 class scal_operands {
   public:

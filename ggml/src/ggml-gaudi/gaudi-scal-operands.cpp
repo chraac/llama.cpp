@@ -32,6 +32,7 @@
 #include "gaudi-hlthunk-session.h"  // gaudi_session_for_fd: register the shim
 #include "gaudi-sched-arc.h"        // gaudi_sched_arc_debug_mode_enter/release
 #include "gaudi-ops.h"              // h1266: knob_getenv (the seam knob)
+#include "vendor/scal/gaudi2_fw_config.h"  // h1317 Item 15: ARC_FW_* synapse config
 
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +40,34 @@
 #include <dlfcn.h>
 
 namespace ggml::gaudi {
+
+// h1317 Item 15: the ARC-FW synapse config for scal_init. Function-local static
+// so it outlives the call (libscal copies it in its constructor). OFF passes
+// nullptr exactly as every recorded arm did.
+void * scal_fw_sync_config_arg(std::string * err) {
+    if (err != nullptr) {
+        err->clear();
+    }
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_FW_SYNC_SCHEME");
+    if (v == nullptr || v[0] == '\0') {
+        return nullptr;  // OFF: the legacy scheme 0, nullptr exactly as today
+    }
+    if (std::strcmp(v, "1") != 0) {
+        if (err != nullptr) {
+            *err = std::string("GGML_GAUDI_SCAL_FW_SYNC_SCHEME must be unset/empty or exactly \"1\" (got \"") +
+                   v + "\"); refusing scal_init rather than falling back to the legacy scheme 0";
+        }
+        return nullptr;
+    }
+    static fwcfg::arc_fw_synapse_config cfg{};
+    static_assert(sizeof(cfg) == (size_t) fwcfg::ARC_FW_SYNAPSE_CONFIG_DWORDS * sizeof(uint32_t),
+                  "arc_fw_synapse_config must be ARC_FW_SYNAPSE_CONFIG_DWORDS (16) dwords");
+    cfg.params[0] = fwcfg::ARC_FW_GAUDI2_SYNC_SCHEME;  // sync_scheme_mode = 1 (Synapse's Gaudi2 value)
+    fprintf(stderr,
+            "ggml-gaudi: scal: ARC-FW sync scheme 1 (Gaudi2) passed to scal_init "
+            "(GGML_GAUDI_SCAL_FW_SYNC_SCHEME)\n");
+    return &cfg;
+}
 
 namespace {
 
@@ -131,10 +160,18 @@ std::unique_ptr<scal_operands> scal_operands::open(int fd) {
 
     // scal_init claims the whole DRAM for FullPool, so it must run before the
     // first hlthunk_device_memory_alloc on this fd. In the device ctor it runs
-    // right after open_fd() and before memory_total. fwCfg = nullptr is the
-    // probes' proven call.
+    // right after open_fd() and before memory_total. fwCfg is nullptr (the
+    // probes' proven call) unless GGML_GAUDI_SCAL_FW_SYNC_SCHEME=1 selects the
+    // Gaudi2 ARC-FW sync scheme 1 (h1317 Item 15); an invalid value refuses the
+    // seam by name, never a silent fallback to OFF (parsed before the call).
+    std::string fwerr;
+    void *      fwcfg = scal_fw_sync_config_arg(&fwerr);
+    if (!fwerr.empty()) {
+        fprintf(stderr, "ggml-gaudi: scal: %s\n", fwerr.c_str());
+        return nullptr;
+    }
     void * sh = nullptr;
-    if (scal_init(fd, ":/default.json", &sh, nullptr) != 0 || sh == nullptr) {
+    if (scal_init(fd, ":/default.json", &sh, fwcfg) != 0 || sh == nullptr) {
         return nullptr;
     }
     ops->scal_ = sh;
@@ -287,6 +324,14 @@ bool scal_operands::pool_info(size_t * free_bytes, size_t * total_bytes) const {
 #else  // non-GNU hosts: there is no dlopen/scal — link-only stubs, seam always off
 
 namespace ggml::gaudi {
+
+// h1317 Item 15: no scal on these hosts — always OFF (nullptr, empty error).
+void * scal_fw_sync_config_arg(std::string * err) {
+    if (err != nullptr) {
+        err->clear();
+    }
+    return nullptr;
+}
 
 scal_operands::~scal_operands() = default;
 
