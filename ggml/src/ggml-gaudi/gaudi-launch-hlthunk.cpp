@@ -557,6 +557,18 @@ class hlthunk_launcher final : public launcher {
             strcmp(v, "0") != 0) {
             scal_pass_on_ = true;
         }
+        // h1317 Item 36: when the scal pass is engaged — the flag above AND the
+        // scal session the device constructor brought up — Synapse's launch
+        // form becomes the process default. Armed HERE, in the per-launcher
+        // constructor: no build_program call exists in this constructor and the
+        // launcher is fully constructed before any launch method runs, so the
+        // default is in force before this process builds its first program (the
+        // wait/signal CBs, the pass cache and the per-op CBs are all built from
+        // launch methods, never the constructor). GGML_GAUDI_TPC_LAUNCH_FORM=
+        // default restores our form under the scal pass.
+        if (scal_pass_on_ && session_->scal() != nullptr) {
+            tpc::tpc_arm_scal_pass_default(true);
+        }
         // h38 item 0: opt-in CB dump. Read once here, not per partition: this
         // sits on the build path every op takes, and three getenv scans per
         // partition CB would show up in the host term.

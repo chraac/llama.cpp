@@ -388,7 +388,13 @@ inline bool     tpc_cmd_sync_ok() { return tpc_cmd_sync_state().ok; }
 inline constexpr uint32_t tpc_cmd_from_knob = 0xFFFFFFFFu;
 
 // h1317 Item 18: Synapse's launch form, behind GGML_GAUDI_TPC_LAUNCH_FORM.
-//   unset / empty -> today's form (one combined tpc_cmd write), byte for byte.
+//   unset / empty -> today's form (one combined tpc_cmd write), byte for byte —
+//                    unless the scal pass is engaged (h1317 Item 36), in which
+//                    case Synapse's vendor form is the process default and ONE
+//                    engagement line is printed (armed by the launcher
+//                    constructor, see tpc_arm_scal_pass_default below).
+//   "default"     -> today's form EVERYWHERE, including under the scal pass
+//                    (the h1317 Item 36 A/B control, loadable by name).
 //   "vendor"      -> when the class's tpc_cmd still has the 0x10 prefetch bit
 //                    (today's 0x1F), prepend the vendor's separate prefetch
 //                    command: 13 padding WReg32s to tsb_cfg_mtrr_2 (value 0),
@@ -419,33 +425,101 @@ struct tpc_launch_form_state {
     uint32_t form;  // 0 = today, 1 = vendor (masked), 2 = vendor_nomask
 };
 
+// h1317 Item 36: the scal-pass engagement, a process-wide flag. The launcher
+// constructor arms it (GGML_GAUDI_SCAL_PASS on AND the scal session up) before
+// any build_program call; tpc_launch_form() reads it at call time, so the
+// default is in force for every program the process builds after arming.
+inline bool & tpc_scal_pass_default_armed_slot() {
+    static bool armed = false;
+    return armed;
+}
+inline void tpc_arm_scal_pass_default(bool on) { tpc_scal_pass_default_armed_slot() = on; }
+inline bool tpc_scal_pass_default_armed() { return tpc_scal_pass_default_armed_slot(); }
+
+// The GGML_GAUDI_TPC_LAUNCH_FORM value, parsed ONCE per process (trap 77; the
+// read costs a getenv plus strcmps, and this is the per-program-build path).
+// Only the explicit value is cached here; the scal-pass default is applied at
+// call time so arming is order-independent. A test-only resetter follows.
+struct tpc_launch_form_env {
+    bool     parsed;        // the cache below is filled
+    bool     ok;            // false: an invalid explicit value (error printed)
+    bool     explicit_set;  // a non-empty value was given (including "default")
+    uint32_t explicit_form; // 0 today, 1 vendor (masked), 2 vendor_nomask
+};
+inline tpc_launch_form_env & tpc_launch_form_env_slot() {
+    static tpc_launch_form_env s{ false, true, false, 0 };
+    return s;
+}
+inline bool & tpc_launch_form_engagement_line_printed() {
+    static bool printed = false;
+    return printed;
+}
+
 inline const tpc_launch_form_state & tpc_launch_form() {
-    static const tpc_launch_form_state s = []() -> tpc_launch_form_state {
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    static const tpc_launch_form_state ours{ true, 0 };
+    static const tpc_launch_form_state vendor{ true, 1 };
+    static const tpc_launch_form_state vendor_nomask{ true, 2 };
+    static const tpc_launch_form_state refused{ false, 0 };
+
+    tpc_launch_form_env & e = tpc_launch_form_env_slot();
+    if (!e.parsed) {
+        e.parsed        = true;
+        const char * v  = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_LAUNCH_FORM");
         if (v == nullptr || v[0] == '\0') {
-            return tpc_launch_form_state{ true, 0 };
-        }
-        if (std::strcmp(v, "vendor") == 0) {
+            e.explicit_set  = false;
+            e.explicit_form = 0;
+        } else if (std::strcmp(v, "default") == 0) {
+            e.explicit_set  = true;
+            e.explicit_form = 0;
+        } else if (std::strcmp(v, "vendor") == 0) {
             std::fprintf(stderr,
                          "ggml-gaudi: tpc: launch form vendor — 13-packet prefetch to tsb_cfg_mtrr_2, "
                          "icache base masked to 0xFFFFE000, prefetch tpc_cmd 0x10, launch tpc_cmd 0x0f "
                          "(GGML_GAUDI_TPC_LAUNCH_FORM)\n");
-            return tpc_launch_form_state{ true, 1 };
-        }
-        if (std::strcmp(v, "vendor_nomask") == 0) {
+            e.explicit_set  = true;
+            e.explicit_form = 1;
+        } else if (std::strcmp(v, "vendor_nomask") == 0) {
             std::fprintf(stderr,
                          "ggml-gaudi: tpc: launch form vendor_nomask — 13-packet prefetch to "
                          "tsb_cfg_mtrr_2, icache base UNMASKED, prefetch tpc_cmd 0x10, launch tpc_cmd 0x0f "
                          "(GGML_GAUDI_TPC_LAUNCH_FORM)\n");
-            return tpc_launch_form_state{ true, 2 };
+            e.explicit_set  = true;
+            e.explicit_form = 2;
+        } else {
+            std::fprintf(stderr,
+                         "ggml-gaudi: tpc: GGML_GAUDI_TPC_LAUNCH_FORM must be unset/empty, \"vendor\", "
+                         "\"vendor_nomask\" or \"default\" (got \"%s\"); refusing the launch\n",
+                         v);
+            e.ok = false;
         }
-        std::fprintf(stderr,
-                     "ggml-gaudi: tpc: GGML_GAUDI_TPC_LAUNCH_FORM must be unset/empty, \"vendor\" or "
-                     "\"vendor_nomask\" (got \"%s\"); refusing the launch\n",
-                     v);
-        return tpc_launch_form_state{ false, 0 };
-    }();
-    return s;
+    }
+    if (!e.ok) {
+        return refused;
+    }
+    if (e.explicit_set) {
+        return e.explicit_form == 1 ? vendor : (e.explicit_form == 2 ? vendor_nomask : ours);
+    }
+    // unset/empty: the h1317 Item 36 scal-pass default.
+    if (tpc_scal_pass_default_armed()) {
+        if (!tpc_launch_form_engagement_line_printed()) {
+            tpc_launch_form_engagement_line_printed() = true;
+            std::fprintf(stderr,
+                         "ggml-gaudi: tpc: launch form vendor (scal pass default — 13-packet prefetch "
+                         "to tsb_cfg_mtrr_2, icache base masked to 0xFFFFE000, prefetch tpc_cmd 0x10, "
+                         "launch tpc_cmd 0x0f; GGML_GAUDI_TPC_LAUNCH_FORM=default restores our form)\n");
+        }
+        return vendor;
+    }
+    return ours;
+}
+
+// Test-only: clear the process-wide caches so one test process can walk every
+// GGML_GAUDI_TPC_LAUNCH_FORM value and the scal-pass arming in turn. No
+// production caller invokes it (the state is deliberately process-lifetime).
+inline void tpc_launch_form_reset_for_test() {
+    tpc_launch_form_env_slot()                = tpc_launch_form_env{ false, true, false, 0 };
+    tpc_launch_form_engagement_line_printed() = false;
+    tpc_scal_pass_default_armed_slot()        = false;
 }
 
 inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,

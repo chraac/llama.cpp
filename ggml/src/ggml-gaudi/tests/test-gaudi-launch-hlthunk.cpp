@@ -37,6 +37,7 @@
 #include "../gaudi-scal-sync.h"  // S26 item 0: the fence-value predicates
 #include "../gaudi-timing.h"
 #include "../gaudi-tpc-elf.h"
+#include "../gaudi-tpc-desc.h"  // h1317 Item 36: the launch form + build_program
 #include "../test_stubs/hlthunk_stub_journal.h"
 // vendored HabanaLabs uapi layout: anonymous struct/union members trip
 // -Wpedantic; suppress at the include, keep the file upstream-verbatim
@@ -349,6 +350,131 @@ TEST_F(HlthunkLauncherTest, LaunchSequenceJournaledAndUploadHappensOnce) {
     EXPECT_EQ(uploads, 1u) << "kernel ELF must upload once across launches";
     EXPECT_EQ(launches, 2u);
     EXPECT_EQ(copies, 2u) << "one CB staging copy per launch";
+}
+
+// h1317 Item 36: the scal-pass default for GGML_GAUDI_TPC_LAUNCH_FORM. The
+// launcher constructor arms Synapse's vendor form as the process default when
+// the scal pass is engaged; "default" restores our form, and the knob unset on
+// the hlthunk route stays byte- and silence-identical. The pins drive
+// tpc::build_program directly (a tiny three-tensor descriptor) so the bytes,
+// not just the packet counts, are compared.
+
+static tpc::desc launch_form_test_desc() {
+    tpc::desc d = {};
+    d.tensors[0]       = tpc::make_tensor_1d(0x0001001800000100ull, 64, 4);
+    d.tensors[1]       = tpc::make_tensor_1d(0x0001001800000500ull, 64, 4);
+    d.tensors[2]       = tpc::make_tensor_1d(0x0001001800000900ull, 64, 4);
+    d.so.addr          = 0xFC1006D8u;
+    d.so.message       = 0;
+    d.k.kernel_base_lo = 0x00000200u;
+    d.k.kernel_base_hi = 0x00010018u;
+    d.k.tid[0][1]      = 1;
+    d.k.kernel_config  = tpc::default_kernel_config(0);
+    return d;
+}
+
+static std::vector<uint8_t> launch_form_build(uint64_t kernel_va) {
+    cb::builder b;
+    const tpc::desc d = launch_form_test_desc();
+    tpc::build_program(b, d, kernel_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true);
+    return b.bytes();
+}
+
+// Today's form, built by hand: icache hi/lo, tensor0, the descriptor bulk,
+// tpc_cmd = 0x1F, tpc_execute = 1. This is the byte reference pin (a)/(c)
+// compare against and it does not go through the launch-form resolver.
+static std::vector<uint8_t> launch_form_todays_bytes(uint64_t kernel_va) {
+    cb::builder b;
+    const tpc::desc d = launch_form_test_desc();
+    b.wreg32(tpc::icache_base_hi, (uint32_t) (kernel_va >> 32), cb::barrier::none);
+    b.wreg32(tpc::icache_base_lo, (uint32_t) kernel_va, cb::barrier::none);
+    b.wreg32(tpc::qm_tensor_0, d.tensors[0].base_addr_lo, cb::barrier::none);
+    b.wreg_bulk(tpc::qm_tensor_0 + 4, reinterpret_cast<const uint32_t *>(&d) + 1,
+                (sizeof(tpc::desc) - 4) / sizeof(uint32_t), cb::barrier::none);
+    b.wreg32(tpc::tpc_cmd, 0x1Fu, cb::barrier::eng);
+    b.wreg32(tpc::tpc_execute, 1u, cb::barrier::eng);
+    return b.bytes();
+}
+
+// WReg32 packet layout (vendor/gaudi2_packets.h): dword0 = value, dword1 = ctl
+// with reg_offset at bits 8..23. Used to prove the vendor prefix targets
+// tsb_cfg_mtrr_2 and writes tpc_cmd = 0x10.
+static uint32_t launch_form_pkt_reg(const std::vector<uint8_t> & bytes, size_t pkt) {
+    uint32_t ctl = 0;
+    memcpy(&ctl, bytes.data() + pkt * sizeof(packet_wreg32) + sizeof(uint32_t), sizeof(ctl));
+    return (ctl >> 8) & 0xFFFFu;
+}
+static uint32_t launch_form_pkt_val(const std::vector<uint8_t> & bytes, size_t pkt) {
+    uint32_t val = 0;
+    memcpy(&val, bytes.data() + pkt * sizeof(packet_wreg32), sizeof(val));
+    return val;
+}
+
+TEST(LaunchForm, ScalPassDefaultIsVendorAndDefaultRestoresOurs) {
+    const uint64_t kernel_va = 0x0001001800002000ull;
+
+    // (a) knob unset, scal-pass default NOT armed -> today's bytes, unchanged.
+    tpc::tpc_launch_form_reset_for_test();
+    unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    const tpc::tpc_launch_form_state lf_ours = tpc::tpc_launch_form();
+    ASSERT_TRUE(lf_ours.ok);
+    EXPECT_EQ(lf_ours.form, 0u) << "unset + not armed must resolve to our form";
+    const std::vector<uint8_t> ours = launch_form_build(kernel_va);
+    EXPECT_EQ(ours, launch_form_todays_bytes(kernel_va))
+        << "our form must be byte-identical to the hand-built today's bytes";
+
+    // reference: the explicit vendor form.
+    tpc::tpc_launch_form_reset_for_test();
+    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor", 1);
+    ASSERT_EQ(tpc::tpc_launch_form().form, 1u);
+    const std::vector<uint8_t> vendor_bytes = launch_form_build(kernel_va);
+    ASSERT_EQ(vendor_bytes.size(), ours.size() + 16u * sizeof(packet_wreg32))
+        << "the vendor form prepends 16 WReg32 packets (13 pad + icache lo/hi + prefetch cmd)";
+    EXPECT_NE(vendor_bytes, ours);
+    // the longer program must stay inside the scal pass's STATIC_DESC_V2 13-bit
+    // size field (kDescSizeMax = 0x1FFF; the launch path's own cap is 0x2000).
+    EXPECT_LE(vendor_bytes.size(), (size_t) 0x1FFF);
+    // and the prefix is Synapse's: 13 zero WReg32s at tsb_cfg_mtrr_2, then
+    // icache lo/hi and the prefetch tpc_cmd = 0x10.
+    for (size_t i = 0; i < tpc::tpc_prefetch_padding_packets; i++) {
+        EXPECT_EQ(launch_form_pkt_reg(vendor_bytes, i), tpc::tpc_pad_reg);
+        EXPECT_EQ(launch_form_pkt_val(vendor_bytes, i), 0u);
+    }
+    EXPECT_EQ(launch_form_pkt_reg(vendor_bytes, 13), tpc::icache_base_lo);
+    EXPECT_EQ(launch_form_pkt_reg(vendor_bytes, 14), tpc::icache_base_hi);
+    EXPECT_EQ(launch_form_pkt_reg(vendor_bytes, 15), tpc::tpc_cmd);
+    EXPECT_EQ(launch_form_pkt_val(vendor_bytes, 15), tpc::tpc_cmd_prefetch);
+
+    // (c) explicit "default" WITH the scal-pass default armed -> today's bytes.
+    tpc::tpc_launch_form_reset_for_test();
+    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "default", 1);
+    tpc::tpc_arm_scal_pass_default(true);
+    EXPECT_EQ(tpc::tpc_launch_form().form, 0u)
+        << "\"default\" must restore our form even under the scal pass";
+    EXPECT_EQ(launch_form_build(kernel_va), launch_form_todays_bytes(kernel_va));
+
+    // (b) knob unset + scal-pass default armed -> the explicit vendor bytes.
+    tpc::tpc_launch_form_reset_for_test();
+    unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    tpc::tpc_arm_scal_pass_default(true);
+    const tpc::tpc_launch_form_state lf_armed = tpc::tpc_launch_form();
+    ASSERT_TRUE(lf_armed.ok);
+    EXPECT_EQ(lf_armed.form, 1u) << "armed + unset must resolve to the vendor form";
+    EXPECT_EQ(launch_form_build(kernel_va), vendor_bytes)
+        << "the armed scal-pass default must equal the explicit vendor form";
+
+    // (d) an unknown value still refuses: ok == false and no bytes are emitted.
+    tpc::tpc_launch_form_reset_for_test();
+    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "bogus", 1);
+    EXPECT_FALSE(tpc::tpc_launch_form().ok);
+    cb::builder refused;
+    const tpc::desc d = launch_form_test_desc();
+    tpc::build_program(refused, d, kernel_va, nullptr, 0, /*exec_eng_barrier*/ true);
+    EXPECT_TRUE(refused.bytes().empty()) << "a refused form must emit no bytes";
+
+    // restore the process-wide state for any test that runs after this one.
+    tpc::tpc_launch_form_reset_for_test();
+    unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
 }
 
 TEST_F(HlthunkLauncherTest, UnknownKernelFailsCleanly) {
