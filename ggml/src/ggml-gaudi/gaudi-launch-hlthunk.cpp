@@ -4235,6 +4235,22 @@ class hlthunk_launcher final : public launcher {
                 return false;
             }
         }
+        // h1317 Item 24: retarget the closer signal's store from the host mirror
+        // page into a DEVICE mailbox word (op 0 slot 24, the first word past the
+        // 24-slot per-op stride; free on the one-op pass). Presence check (unset /
+        // empty / exactly "0" = OFF); with the knob off the closer signal still
+        // stores mirror_page_.host_va and every command buffer is unchanged. The
+        // explicit `closer` flag threaded into batch_push_publish keeps the
+        // shipped `signal` kernel for the retargeted chunk (the word is no longer
+        // the host page, so the old address test would misclassify it).
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CLOSER_DEVICE"); v != nullptr && v[0] != '\0') {
+            batch_closer_device_ = strcmp(v, "0") != 0;
+        }
+        if (batch_closer_device_) {
+            GGML_LOG_INFO("ggml-gaudi: batch: the closer signal stores into a DEVICE mailbox word "
+                          "(mail_va_ + 24*4 = op 0 slot 24) instead of the host mirror page "
+                          "(GGML_GAUDI_BATCH_CLOSER_DEVICE); the host page will miss every pass\n");
+        }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
@@ -4622,7 +4638,8 @@ class hlthunk_launcher final : public launcher {
     // pass, independent of every ordering knob). The kernel also flushes its
     // data cache, so the store that announces the data cannot pass it.
     bool batch_push_publish(uint32_t qid, uint32_t dcore, uint64_t word_va,
-                            const loaded_kernel * forced_kernel = nullptr) {
+                            const loaded_kernel * forced_kernel = nullptr,
+                            bool closer = false) {
         // h1317 Item 8: the retry body only differs in the read; the descriptor,
         // the store path and the launch shape are the shipped signal's.
         // h1317 Item 9: signal_dual differs only in a second store of the same
@@ -4633,18 +4650,24 @@ class hlthunk_launcher final : public launcher {
         // because the host waits on that page for the pass sequence (and that
         // read is not on the ordering path). The sentinel differs only in the
         // extra stores into op 0 slots 21 / 20.
-        const bool closer_signal = batch_publish_const_ && mirror_ready_ && word_va == mirror_page_.host_va;
+        // h1317 Item 24: GGML_GAUDI_BATCH_CLOSER_DEVICE retargets the closer
+        // signal's store off the host mirror page onto a DEVICE mailbox word, so
+        // the address test below no longer identifies it. The call site passes
+        // `closer = true` explicitly; the same exclusions (const / self-witness /
+        // fence) then still keep the shipped `signal` for that chunk. With the
+        // knob off `closer` is only ever true for a word that equals the host
+        // page, so `closer_word` is byte-for-byte the old test.
+        const bool closer_word   = closer || (mirror_ready_ && word_va == mirror_page_.host_va);
+        const bool closer_signal = batch_publish_const_ && closer_word;
         const bool const_word    = batch_publish_const_ && !closer_signal;
         // h1317 Item 11: the self-witnessing publish covers every mailbox-word
         // chunk; the closer signal (its word is the host mirror page, which the
         // host waits on for the sequence) keeps the shipped `signal`.
-        const bool selfwitness_word = batch_signal_selfwitness_ &&
-                                      !(mirror_ready_ && word_va == mirror_page_.host_va);
+        const bool selfwitness_word = batch_signal_selfwitness_ && !closer_word;
         // h1317 Item 13: the fence publish covers every MAILBOX-WORD chunk; the
         // closer signal (its word is the host mirror page, which the host waits
         // on for the sequence) keeps the shipped `signal`.
-        const bool fence_word = batch_signal_fence_ &&
-                                !(mirror_ready_ && word_va == mirror_page_.host_va);
+        const bool fence_word = batch_signal_fence_ && !closer_word;
         const loaded_kernel * sk = forced_kernel != nullptr ? forced_kernel
                                  : fence_word               ? signal_fence_kernel_
                                  : const_word              ? signal_const_kernel_
@@ -4832,7 +4855,18 @@ class hlthunk_launcher final : public launcher {
                               qid);
             }
         }
-        if (!batch_push_publish(qid, dcore, mirror_page_.host_va)) {
+        // h1317 Item 24: with GGML_GAUDI_BATCH_CLOSER_DEVICE the closer
+        // signal's store targets a DEVICE mailbox word (op 0 slot 24,
+        // mail_va_ + 24 * 4) instead of the host mirror page; everything else is
+        // unchanged. With the knob off the chunk stores mirror_page_.host_va
+        // exactly as before (every CB is unchanged). The explicit `closer` flag
+        // keeps the shipped `signal` kernel even though the retargeted word is no
+        // longer the host page (the const / self-witness / fence exclusions key
+        // on that flag, not on the address).
+        const uint64_t closer_word_va = batch_closer_device_
+                                            ? mail_va_ + (uint64_t) 24 * sizeof(int32_t)
+                                            : mirror_page_.host_va;
+        if (!batch_push_publish(qid, dcore, closer_word_va, nullptr, /*closer*/ true)) {
             return false;
         }
         batch_mirror_closed_ = true;
@@ -7427,6 +7461,12 @@ class hlthunk_launcher final : public launcher {
     bool                     batch_closer_witness_    = false;
     bool                     closer_witness_engaged_  = false;  // one engagement line at the first pass
     uint64_t                 closer_witness_reported_pass_ = UINT64_MAX;
+    // h1317 Item 24: GGML_GAUDI_BATCH_CLOSER_DEVICE retargets the closer
+    // signal's store from the host mirror page (mirror_page_.host_va) to a
+    // DEVICE mailbox word, op 0 slot 24 (mail_va_ + 24*4). Everything else in
+    // the pass is unchanged. Off on unset/empty/exactly "0" — the closer stores
+    // the host page exactly as before and no command buffer changes.
+    bool                     batch_closer_device_   = false;
     // h1317 Item 9: GGML_GAUDI_BATCH_SIGNAL_DUAL makes the publish chunks use
     // signal_dual (the same value stored into slot 0 and op 0 slot 21, printed
     // as `witness-dual` after a miss); GGML_GAUDI_BATCH_WAIT_FLUSH makes the
