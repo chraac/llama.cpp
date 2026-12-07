@@ -27474,7 +27474,15 @@ int rung_h696_mixed() {
     // shape, the shape number == the knob value). They reuse the scal stream,
     // the recipe region and the unit's build/submit path but run their own
     // N-iteration loop and never submit the rung's program.
-    const bool     unit_probe = unit_arm >= 8u;
+    const bool     unit_probe = unit_arm >= 8u && unit_arm <= 15u;
+    // h1317 Item 12: units 16..18 isolate wait_idx_const_flush (the h1317 Item 11
+    // kernel that faulted the device at pass 0 of the production pass) in this
+    // rung. Each runs N iterations of ONE program on qid 20, waits only the
+    // descriptors' sync objects and reads the mailbox word back as a final
+    // check: 16 = the wait kernel alone with the rung's own image upload,
+    // 17 = the same through the launcher's kernel_loader, 18 = signal_const then
+    // the wait (the production-like pair) through the launcher's loader.
+    const bool     unit_wait  = unit_arm >= 16u && unit_arm <= 18u;
     const char *   unit_name = unit_arm == 1u ? "U0" : unit_arm == 2u ? "U1"
                              : unit_arm == 3u ? "U2" : unit_arm == 4u ? "U3"
                              : unit_arm == 5u ? "U5" : unit_arm == 6u ? "U6"
@@ -27482,7 +27490,8 @@ int rung_h696_mixed() {
                              : unit_arm == 9u ? "U9" : unit_arm == 10u ? "U10"
                              : unit_arm == 11u ? "U11" : unit_arm == 12u ? "U12"
                              : unit_arm == 13u ? "U13" : unit_arm == 14u ? "U14"
-                             : unit_arm == 15u ? "U15" : "-";
+                             : unit_arm == 15u ? "U15" : unit_arm == 16u ? "U16"
+                             : unit_arm == 17u ? "U17" : unit_arm == 18u ? "U18" : "-";
     // h1317 Item 7: the probe arms take their iteration count from the same
     // GAUDI_H696_REPS knob (already card-classified), with the probe default of
     // 500 when it is unset. The rung's own launch loop is bypassed for them.
@@ -27500,8 +27509,8 @@ int rung_h696_mixed() {
         printf("[H696 FAIL] GAUDI_H696_TPC_SO_INDEX must be <= 0xFFF\n");
         return 2;
     }
-    if (reps < 1u || (unit_probe ? reps > 1000u : reps > 8u)) {
-        printf("[H696 FAIL] GAUDI_H696_REPS must be 1..8 (1..1000 for the sequence probe) — no submit made\n");
+    if (reps < 1u || ((unit_probe || unit_wait) ? reps > 1000u : reps > 8u)) {
+        printf("[H696 FAIL] GAUDI_H696_REPS must be 1..8 (1..1000 for the sequence probe and the wait-kernel arms) — no submit made\n");
         return 2;
     }
     if (h2d > 1u) {
@@ -27595,9 +27604,9 @@ int rung_h696_mixed() {
     // Arm U7 (knob 7): the proven U0 pass through the unit's OWN submit route
     // (register_ring + submit_packet + the ACP PI doorbell), not the rung's
     // compute0 submit — the last structural difference from production.
-    if (unit_arm > 15u) {
-        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..15 (U0..U3, U5, U6, U7, "
-               "and the sequence-probe shapes U8..U15) — no submit made\n");
+    if (unit_arm > 18u) {
+        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..18 (U0..U3, U5, U6, U7, "
+               "the sequence-probe shapes U8..U15, and the wait-kernel shapes U16..U18) — no submit made\n");
         return 2;
     }
     if (unit_arm != 0u) {
@@ -27610,15 +27619,16 @@ int rung_h696_mixed() {
                    "must be 0 — no submit made\n");
             return 2;
         }
-        if (tpc_form != 1u || tpc_cpus != 24u || (!unit_probe && reps != 1u) || tpc_pad != 0u) {
+        if (tpc_form != 1u || tpc_cpus != 24u || (!unit_probe && !unit_wait && reps != 1u) || tpc_pad != 0u) {
             printf("[H696 FAIL] GAUDI_H1222_UNIT needs FORM=1, CPUS=24, PAD=0%s — no submit made\n",
-                   unit_probe ? "" : ", REPS=1");
+                   (unit_probe || unit_wait) ? "" : ", REPS=1");
             return 2;
         }
-        if ((!unit_probe && (barriers != 1u || wait != 1u)) || tpc_so_index == 0u ||
-            tpc_so_msg != 0x80000001u || (unit_probe && tpc_so_index >= 0xFFFu)) {
+        if ((!unit_probe && !unit_wait && (barriers != 1u || wait != 1u)) || tpc_so_index == 0u ||
+            tpc_so_msg != 0x80000001u || ((unit_probe || unit_wait) && tpc_so_index >= 0xFFFu)) {
             printf("[H696 FAIL] GAUDI_H1222_UNIT needs %sSO_INDEX in 1..%u, SO_MSG=0x80000001 — "
-                   "no submit made\n", unit_probe ? "" : "BARRIERS=1, WAIT=1, ", unit_probe ? 0xFFEu : 0xFFFu);
+                   "no submit made\n", (unit_probe || unit_wait) ? "" : "BARRIERS=1, WAIT=1, ",
+                   (unit_probe || unit_wait) ? 0xFFEu : 0xFFFu);
             return 2;
         }
     }
@@ -27724,7 +27734,7 @@ int rung_h696_mixed() {
             // transport and the borrowed shim. Destroy the session while scal
             // is alive (the device-dtor ordering), then drop the borrow, THEN
             // scal_destroy — a stream teardown after scal_destroy would be UB.
-            if (unit_arm == 7u || unit_probe) {
+            if (unit_arm == 7u || unit_probe || unit_wait) {
                 gaudi_session_release(fd);
                 unit_ops.reset();
             }
@@ -28487,7 +28497,7 @@ int rung_h696_mixed() {
         // build but let scal_tpc_pass_build write their lists and program.
         // h1317 Item 7: the sequence-probe arms build their own one-engine CBs
         // below, so this two-list apparatus is bypassed for them.
-        if (b2b_forms != 0u || (unit_arm != 0u && !unit_probe)) {
+        if (b2b_forms != 0u || (unit_arm != 0u && !unit_probe && !unit_wait)) {
             // The consumer command buffer is the producer's proven form-1 body
             // (msg barriers, tpc_cmd, execute, trailing switch NOP) with
             // tensors[0] = the producer's destination slice and tensors[2] =
@@ -28936,6 +28946,87 @@ int rung_h696_mixed() {
         pb.raw_bytes(finish, sizeof(finish));
         return pb.bytes();
     };
+    // h1317 Item 12: the SAME command-buffer form as build_probe_cb, generalized
+    // to a kernel VA, an arbitrary tensor-record count (signal_const = 2,
+    // wait_idx_const_flush = 4) and the descriptor's sync-object index. Nothing
+    // else moves: the descriptor's sync object, tpc_cmd and tpc_execute are the
+    // form the sequence-probe arms prove on this card.
+    auto build_kernel_cb = [&](uint64_t kernel_va, const tpc::tensor_desc * tensors, uint32_t n_tensors,
+                               uint32_t so_index) -> std::vector<uint8_t> {
+        tpc::desc d = {};
+        if (n_tensors > 16u) {
+            return {};
+        }
+        for (uint32_t i = 0; i < n_tensors; i++) {
+            d.tensors[i] = tensors[i];
+        }
+        d.so.message        = tpc_so_msg;
+        d.so.addr           = (uint32_t) (smsync::sob_addr(0u, so_index) & 0xFFFFFFFFull);
+        d.k.kernel_base_lo  = (uint32_t) (kernel_va & 0xFFFFFFFFu);
+        d.k.kernel_base_hi  = (uint32_t) (kernel_va >> 32);
+        d.k.tid[0][0]       = 0;
+        d.k.tid[0][1]       = 1;
+        d.k.kernel_config   = tpc::default_kernel_config(0);
+        d.k.kernel_id       = 0;
+        cb::builder pb;
+        pb.reserve(4096);
+        const uint32_t n_t = n_tensors * (uint32_t) (sizeof(tpc::tensor_desc) / 4);
+        const uint32_t o_s = (uint32_t) (offsetof(tpc::desc, so) / 4);
+        const uint32_t n_s = (uint32_t) ((sizeof(tpc::desc) - offsetof(tpc::desc, so)) / 4);
+        const auto *   w   = reinterpret_cast<const uint32_t *>(&d);
+        pb.wreg_bulk(tpc::qm_tensor_0, w, n_t, cb::barrier::eng_msg);
+        pb.wreg_bulk(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so), w + o_s, n_s - 1,
+                     cb::barrier::msg);
+        pb.wreg32(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so) + (n_s - 1) * 4, w[o_s + n_s - 1],
+                  cb::barrier::msg);
+        pb.wreg32(tpc::tpc_cmd, tpc_cmd_v, cb::barrier::eng_msg);
+        pb.wreg32(tpc::tpc_execute, 1, cb::barrier::msg);
+        const size_t body       = pb.bytes().size();
+        const size_t closing    = sizeof(uint32_t) * 2u;
+        const size_t align_fill = (64u - (body + closing) % 64u) % 64u;
+        for (size_t k = 0; k < align_fill / 8u; k++) {
+            pb.nop();
+        }
+        const uint32_t finish[2] = { 0u, (0xAu << 24) | (1u << 29) | (1u << 30) | (1u << 31) };
+        pb.raw_bytes(finish, sizeof(finish));
+        return pb.bytes();
+    };
+    // h1317 Item 12c: the launcher's own CB form (tpc::build_program): icache
+    // base hi/lo registers, tensor 0's base low word by wreg32, then the whole
+    // descriptor by one bulk write, tpc_cmd and tpc_execute. The probe form
+    // above writes only the descriptor's kernel_base_lo/hi (no icache bases).
+    // The closing is kept identical to build_kernel_cb (64-byte align + the
+    // switch-NOP finish) so the two arms differ only in the fetch setup.
+    auto build_program_cb = [&](uint64_t kernel_va, const tpc::tensor_desc * tensors, uint32_t n_tensors,
+                                uint32_t so_index) -> std::vector<uint8_t> {
+        tpc::desc d = {};
+        if (n_tensors > 16u) {
+            return {};
+        }
+        for (uint32_t i = 0; i < n_tensors; i++) {
+            d.tensors[i] = tensors[i];
+        }
+        d.so.message       = tpc_so_msg;
+        d.so.addr          = (uint32_t) (smsync::sob_addr(0u, so_index) & 0xFFFFFFFFull);
+        d.k.kernel_base_lo = (uint32_t) (kernel_va & 0xFFFFFFFFu);
+        d.k.kernel_base_hi = (uint32_t) (kernel_va >> 32);
+        d.k.tid[0][0]      = 0;
+        d.k.tid[0][1]      = 1;
+        d.k.kernel_config  = tpc::default_kernel_config(0);
+        d.k.kernel_id      = 0;
+        cb::builder pb;
+        pb.reserve(4096);
+        tpc::build_program(pb, d, kernel_va, nullptr, 0u, false);
+        const size_t body       = pb.bytes().size();
+        const size_t closing    = sizeof(uint32_t) * 2u;
+        const size_t align_fill = (64u - (body + closing) % 64u) % 64u;
+        for (size_t k = 0; k < align_fill / 8u; k++) {
+            pb.nop();
+        }
+        const uint32_t finish[2] = { 0u, (0xAu << 24) | (1u << 29) | (1u << 30) | (1u << 31) };
+        pb.raw_bytes(finish, sizeof(finish));
+        return pb.bytes();
+    };
     if (unit_probe) {
         probe_shape = unit_arm;                              // 8..15 == the shape number
         probe_mode  = unit_arm >= 11u ? unit_arm - 10u : 0u; // 11..14 -> modes 1..4; else mode 0
@@ -29038,6 +29129,219 @@ int rung_h696_mixed() {
         }
     }
 
+    // ---- h1317 Item 12: the wait-kernel isolation setup ---------------------
+    // Units 16..18 run N iterations of ONE program whose lists are all on qid
+    // 20, wait only the descriptors' sync objects, and read mailbox word 0 back
+    // as a final check.
+    //   16: wait_idx_const_flush alone, image uploaded by the rung's own
+    //       load_tpc_elf + pdma_h2d (the probe arms' path).
+    //   17: the same, image uploaded by the launcher's kernel_loader
+    //       (hbm_shared allocation + the session's copy_h2d).
+    //   18: signal_const then wait_idx_const_flush (the production-like pair),
+    //       both through the launcher's kernel_loader.
+    // The mailbox is an hbm_shared 16-word buffer; word 0 is pre-written to 1
+    // (16/17) or 0 (18) with a completion-waited scal h2d before each iteration.
+    // `idx` is a one-element i32 holding 0; `target_t` is a real 4-byte device
+    // word the wait never reads; `pub_word` is the empty record (dim 0) exactly
+    // as the closer wait binds it.
+    uint64_t wait_mail_va = 0, wait_idx_va = 0, wait_tgt_va = 0;
+    uint64_t wait_sig_kva = 0, wait_kva = 0;
+    uint64_t wait_cb1_va  = 0, wait_cb2_va = 0;
+    uint32_t wait_cb1_size = 0, wait_cb2_size = 0;
+    uint32_t wait_iters    = 1;
+    bool     wait_stage_ok = true;
+    // h1317 Item 12c diagnostics: the expected `.text` for the kernel-image
+    // readback check, kept beside the device image.
+    std::vector<uint8_t> wait_text, sig_text;
+    auto load_text_file = [&](const char * name, std::vector<uint8_t> & out) -> bool {
+        char        path[512];
+        snprintf(path, sizeof(path), "%s/%s_gaudi2.o", GAUDI_KERNEL_ELF_DIR, name);
+        const std::string f = access(path, R_OK) == 0 ? std::string(path)
+                                                      : (std::string("kernels/") + name + "_gaudi2.o");
+        FILE * fh = fopen(f.c_str(), "rb");
+        if (fh == nullptr) {
+            return false;
+        }
+        std::vector<uint8_t> elf;
+        uint8_t              buf[4096];
+        size_t               n;
+        while ((n = fread(buf, 1, sizeof(buf), fh)) > 0) {
+            elf.insert(elf.end(), buf, buf + n);
+        }
+        fclose(fh);
+        tpc_elf     k{};
+        std::string e;
+        if (!load_tpc_elf(elf.data(), elf.size(), k, e)) {
+            return false;
+        }
+        out.assign(k.tpc_binary, k.tpc_binary + k.tpc_binary_size);
+        return true;
+    };
+    if (unit_wait) {
+        wait_iters = reps_set ? reps : 30u;
+        // the borrowed operand shim must be bound before the launcher's loader
+        // (its upload takes hbm_shared through session_.scal()) and before the
+        // scal copy transport (it needs scal()).
+        unit_ops = scal_operands::adopt(fd, sh);
+        if (unit_ops == nullptr) {
+            printf("[H1222] wait: scal_operands::adopt failed — no runs made\n");
+            wait_stage_ok = false;
+        } else {
+            gaudi_session_for_fd(fd).set_scal_operands(unit_ops.get());
+
+            void *           wbuf = nullptr;
+            scal_buffer_info wbi{};
+            const bool       wbuf_ok = alloc_buf(dp, 0x1000u, &wbuf) == 0 && wbuf != nullptr &&
+                                       buf_info(wbuf, &wbi) == 0 && wbi.device_address != 0;
+            if (!wbuf_ok) {
+                printf("[H1222] wait: mailbox/index/target buffer unavailable — no runs made\n");
+                wait_stage_ok = false;
+            } else {
+                wait_mail_va = wbi.device_address;         // 16 words (64 B)
+                wait_idx_va  = wbi.device_address + 0x100u;  // one i32 = 0
+                wait_tgt_va  = wbi.device_address + 0x140u;  // one i32, unread by the wait
+            }
+
+            if (wait_stage_ok && unit_arm != 16u) {
+                // the launcher's own kernel-ELF path: hbm_shared alloc + copy_h2d
+                kernel_loader kl(gaudi_session_for_fd(fd));
+                const loaded_kernel * wk = kl.get("wait_idx_const_flush");
+                if (wk == nullptr) {
+                    printf("[H1222] wait: kernel_loader.get(wait_idx_const_flush) failed — no submit made\n");
+                    wait_stage_ok = false;
+                } else {
+                    wait_kva = wk->device_addr;
+                    if (!load_text_file("wait_idx_const_flush", wait_text)) {
+                        printf("[H1222] wait: expected .text for wait_idx_const_flush unavailable\n");
+                    }
+                }
+                if (wait_stage_ok && unit_arm == 18u) {
+                    const loaded_kernel * sk = kl.get("signal_const");
+                    if (sk == nullptr) {
+                        printf("[H1222] wait: kernel_loader.get(signal_const) failed — no submit made\n");
+                        wait_stage_ok = false;
+                    } else {
+                        wait_sig_kva = sk->device_addr;
+                        if (!load_text_file("signal_const", sig_text)) {
+                            printf("[H1222] wait: expected .text for signal_const unavailable\n");
+                        }
+                    }
+                }
+                if (wait_stage_ok) {
+                    printf("[H1222] wait: launcher kernel_loader images -> wait 0x%llx signal 0x%llx\n",
+                           (unsigned long long) wait_kva, (unsigned long long) wait_sig_kva);
+                }
+            }
+
+            if (wait_stage_ok && unit_arm == 16u) {
+                // the rung's own path: load_tpc_elf + pdma_h2d into a gp buffer
+                char wpath[512];
+                snprintf(wpath, sizeof(wpath), "%s/wait_idx_const_flush_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
+                const char * wfile = access(wpath, R_OK) == 0 ? wpath : "kernels/wait_idx_const_flush_gaudi2.o";
+                FILE *       wf    = fopen(wfile, "rb");
+                std::vector<uint8_t> welf;
+                if (wf == nullptr) {
+                    printf("[H1222] wait: cannot open kernel %s — no submit made\n", wfile);
+                    wait_stage_ok = false;
+                } else {
+                    uint8_t chunk[4096];
+                    size_t  n;
+                    while ((n = fread(chunk, 1, sizeof(chunk), wf)) > 0) {
+                        welf.insert(welf.end(), chunk, chunk + n);
+                    }
+                    fclose(wf);
+                    tpc_elf     wt{};
+                    std::string werr;
+                    void *      wkbuf = nullptr;
+                    scal_buffer_info wkbi{};
+                    if (!load_tpc_elf(welf.data(), welf.size(), wt, werr)) {
+                        printf("[H1222] wait: %s: %s — no submit made\n", wfile, werr.c_str());
+                        wait_stage_ok = false;
+                    } else if ((size_t) wt.tpc_binary_size > 0x10000u ||
+                               alloc_buf(gp, 0x10000u, &wkbuf) != 0 || wkbuf == nullptr ||
+                               buf_info(wkbuf, &wkbi) != 0 || wkbi.device_address == 0) {
+                        printf("[H1222] wait: kernel %s .text %u B / device slot unavailable — no submit made\n",
+                               wt.kernel_name.c_str(), wt.tpc_binary_size);
+                        wait_stage_ok = false;
+                    } else {
+                        wait_kva = wkbi.device_address;
+                        wait_text.assign(wt.tpc_binary, wt.tpc_binary + wt.tpc_binary_size);
+                        printf("[H1222] wait: rung image %s .text %u B -> va 0x%llx\n",
+                               wt.kernel_name.c_str(), wt.tpc_binary_size,
+                               (unsigned long long) wait_kva);
+                        wait_stage_ok = pdma_h2d(wt.tpc_binary, wait_kva, wt.tpc_binary_size, "wait-k");
+                    }
+                }
+            }
+
+            // h1317 Item 12c: the scal copy transport and the idx/target writes
+            // are NOT opened here. They move into the loop, after the image
+            // staging, exactly where the u8-u15 probe first uses the transport —
+            // u16's 4-B and 64-B first copies both timed out when the raw
+            // pdma_tx0 kernel staging immediately preceded the open.
+
+            if (wait_stage_ok) {
+                // The wait CB: mailbox (16 words), idx (1), target_t (1), and
+                // the empty pub_word record. Unit 18's signal carries the sync
+                // object at tpc_so_index; the wait takes tpc_so_index + 1 so
+                // both descriptors are independent completion witnesses.
+                tpc::tensor_desc wtens[4];
+                wtens[0] = tpc::make_tensor_1d(wait_mail_va, 16u, 4);
+                wtens[1] = tpc::make_tensor_1d(wait_idx_va, 1u, 4);
+                wtens[2] = tpc::make_tensor_1d(wait_tgt_va, 1u, 4);
+                wtens[3] = tpc::tensor_desc{};
+                const uint32_t so_wait = unit_arm == 18u ? tpc_so_index + 1u : tpc_so_index;
+                // h1317 Item 12c: u17/u18 use the PRODUCTION CB form
+                // (tpc::build_program: icache-base registers + tensor 0's base
+                // low word); u16 keeps the probe form (descriptor kernel_base
+                // only). This is the one variable between the launcher-loaded
+                // and gp-loaded image paths.
+                const bool prod_cb = unit_arm != 16u;
+                std::vector<uint8_t> wcb = prod_cb ? build_program_cb(wait_kva, wtens, 4u, so_wait)
+                                                   : build_kernel_cb(wait_kva, wtens, 4u, so_wait);
+                std::vector<uint8_t> scb;
+                if (unit_arm == 18u) {
+                    tpc::tensor_desc stens[2];
+                    stens[0] = tpc::make_tensor_1d(wait_mail_va, 1u, 4);  // the mailbox word
+                    stens[1] = tpc::make_tensor_1d(wait_tgt_va, 1u, 4);   // bound, unread
+                    scb      = build_program_cb(wait_sig_kva, stens, 2u, tpc_so_index);
+                }
+                printf("[H1222] wait: CB form=%s\n",
+                       prod_cb ? "production tpc::build_program (icache base + tensor0 wreg32)"
+                               : "probe build_kernel_cb (descriptor kernel_base only)");
+                if (wcb.empty() || wcb.size() > 0x1000u || (unit_arm == 18u && (scb.empty() || scb.size() > 0x1000u))) {
+                    printf("[H1222] wait: CB build failed or exceeds its 4-KiB slot — no submit made\n");
+                    wait_stage_ok = false;
+                } else if (unit_arm == 18u) {
+                    memcpy(image.data() + PROBE_CB_OFF, scb.data(), scb.size());
+                    memcpy(image.data() + PROBE_CB2_OFF, wcb.data(), wcb.size());
+                    wait_cb1_va   = reg_dev + PROBE_CB_OFF;
+                    wait_cb1_size = (uint32_t) scb.size();
+                    wait_cb2_va   = reg_dev + PROBE_CB2_OFF;
+                    wait_cb2_size = (uint32_t) wcb.size();
+                } else {
+                    memcpy(image.data() + PROBE_CB_OFF, wcb.data(), wcb.size());
+                    wait_cb1_va   = reg_dev + PROBE_CB_OFF;
+                    wait_cb1_size = (uint32_t) wcb.size();
+                }
+            }
+
+            if (wait_stage_ok) {
+                printf("[H1222] wait plan: unit=%u iters=%u mailbox=0x%llx idx=0x%llx target=0x%llx | "
+                       "wait image 0x%llx%s | CB1 %u B at 0x%llx%s | so signal=0x%x wait=0x%x\n",
+                       unit_arm, wait_iters, (unsigned long long) wait_mail_va,
+                       (unsigned long long) wait_idx_va, (unsigned long long) wait_tgt_va,
+                       (unsigned long long) wait_kva, unit_arm == 16u ? " (rung load_tpc_elf+pdma_h2d)" : " (kernel_loader)",
+                       wait_cb1_size, (unsigned long long) wait_cb1_va,
+                       unit_arm == 18u ? " (signal_const, then the wait in CB2)" : "",
+                       tpc_so_index, unit_arm == 18u ? tpc_so_index + 1u : tpc_so_index);
+            }
+        }
+        if (!wait_stage_ok) {
+            return finish(1);
+        }
+    }
+
     bool pub_ok = true;
     // the whole image in one transfer (it carries the lists + CBs)
     // h1311 C1: with CBHOME the command buffers are staged to the SRAM window
@@ -29080,6 +29384,257 @@ int rung_h696_mixed() {
     if (!pub_ok) {
         printf("[H696 FAIL] publish did not land — no launch\n");
         return finish(1);
+    }
+
+    // ---- h1317 Item 12: the wait-kernel isolation loop ----------------------
+    // One program per iteration. Units 16/17: one list (the wait alone); the
+    // mailbox word is pre-written to 1 so the spin exits at once. Unit 18: two
+    // lists in program order (signal_const writes 1, then the wait polls it);
+    // the word is pre-written to 0 so the signal's store is what the wait sees.
+    // The host waits the descriptors' sync objects only and then reads word 0
+    // back: 1 is the expected final value in every shape.
+    if (unit_wait) {
+        scal_copy * sc = gaudi_session_for_fd(fd).scal_copy_transport();
+        if (sc == nullptr) {
+            printf("[H1222] wait: the scal copy transport is unavailable (set GGML_GAUDI_SCAL_COPY=1) — "
+                   "no runs made\n");
+            return finish(1);
+        }
+        const bool     pair       = unit_arm == 18u;
+        // h1317 Item 12b: mme_sob_read takes the LOW 32 BITS OF THE REGISTER
+        // ADDRESS (it forms 0x1000007FFC000000 | (sob32 & 0x0FFFFFFF)), not the
+        // raw object index. 12's loop passed tpc_so_index here, so u17 polled
+        // 0x1000007FFC000400 (an unrelated aligned register) and u18's 0x401
+        // was rejected as unaligned. Use the same expression the probe uses; the
+        // CB descriptors already do (smsync::sob_addr in build_kernel_cb).
+        const uint32_t sob_first  = (uint32_t) (smsync::sob_addr(0u, tpc_so_index) & 0xFFFFFFFFull);
+        const uint32_t sob_second = (uint32_t) (smsync::sob_addr(0u, tpc_so_index + 1u) & 0xFFFFFFFFull);
+        // h1317 Item 12b diagnostic: on an SO wait timeout or a baseline read
+        // failure, show the last SO value and (if the d2h works) mailbox word 0,
+        // so an abort says whether the kernel retired and what it saw.
+        auto diag_word = [&](const char * tag) {
+            std::vector<uint8_t> rd(64, 0);
+            int32_t              mw  = 0;
+            const bool           mok = sc->d2h(rd.data(), wait_mail_va, rd.size());
+            if (mok) {
+                memcpy(&mw, rd.data(), 4);
+                printf("[H1222] wait DIAG %s: mailbox0=%d\n", tag, (int) mw);
+            } else {
+                printf("[H1222] wait DIAG %s: mailbox0 unreadable\n", tag);
+            }
+        };
+        auto sob_read = [&](uint32_t addr, uint32_t * v) -> bool {
+            return ggml::gaudi::detail::mme_sob_read(fd, addr, v);
+        };
+        auto sob_wait = [&](uint32_t addr, uint32_t base, uint32_t want, uint32_t timeout_us,
+                            uint32_t * out) -> int {
+            const auto start = std::chrono::steady_clock::now();
+            uint32_t   last  = base;
+            for (;;) {
+                uint32_t v = 0;
+                if (sob_read(addr, &v)) {
+                    last = v;
+                    if ((uint32_t) (v - base) >= want) {
+                        *out = v;
+                        return 0;
+                    }
+                }
+                const auto el = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start).count();
+                if (el >= (long long) timeout_us) {
+                    *out = last;
+                    return -2;
+                }
+                usleep(20);
+            }
+        };
+        auto read_word = [&](uint64_t va, int32_t * out) -> bool {
+            std::vector<uint8_t> rd(64, 0);
+            if (!sc->d2h(rd.data(), va, rd.size())) {
+                return false;
+            }
+            memcpy(out, rd.data(), 4);
+            return true;
+        };
+
+        scal_pass_opts popts{};
+        popts.recipe_base_va = reg_dev + RECIPE_OFF;
+        popts.sob_addr       = 0;
+        popts.expected_delta = 0;  // the host waits on the descriptors' SOs itself
+        popts.timeout_us     = 0;
+
+        // h1317 Item 12c: abort diagnostics. Read back the kernel image(s) the
+        // arm loaded and the list home the pass staged, against the expected
+        // bytes, so a non-retiring descriptor says whether the images are right.
+        auto fnv64 = [](const uint8_t * p, size_t n) -> uint64_t {
+            uint64_t h = 1469598103934665603ull;
+            for (size_t k = 0; k < n; k++) {
+                h ^= (uint64_t) p[k];
+                h *= 1099511628211ull;
+            }
+            return h;
+        };
+        auto dump_read = [&](const char * tag, uint64_t va, const std::vector<uint8_t> & expect) {
+            if (va == 0 || expect.empty()) {
+                printf("[H1222] wait DIAG %s: unavailable (va=0x%llx expected=%zu B)\n", tag,
+                       (unsigned long long) va, expect.size());
+                return;
+            }
+            std::vector<uint8_t> got(expect.size(), 0);
+            if (!sc->d2h(got.data(), va, got.size())) {
+                printf("[H1222] wait DIAG %s: d2h failed (va=0x%llx, %zu B)\n", tag,
+                       (unsigned long long) va, got.size());
+                return;
+            }
+            printf("[H1222] wait DIAG %s first64:", tag);
+            for (size_t k = 0; k < 64u && k < got.size(); k++) {
+                printf("%02x", got[k]);
+            }
+            printf("\n");
+            printf("[H1222] wait DIAG %s: image fnv=0x%016llx %zu B | expected fnv=0x%016llx %zu B | %s\n",
+                   tag, (unsigned long long) fnv64(got.data(), got.size()), got.size(),
+                   (unsigned long long) fnv64(expect.data(), expect.size()), expect.size(),
+                   got == expect ? "MATCH" : "DIFFER");
+        };
+        auto dump_list = [&]() {
+            scal_stream * ss = scal_stream::find(fd);
+            const uint64_t lva   = ss != nullptr ? ss->list_home_va() : 0;
+            const uint32_t lcore = ss != nullptr ? ss->list_home_core() : 0;
+            if (lva == 0 || lcore == 0) {
+                printf("[H1222] wait DIAG list home: not allocated (no submit yet)\n");
+                return;
+            }
+            scal_pass_chunk chunks[2];
+            size_t           nch = 0;
+            chunks[nch++] = { wait_cb1_va, wait_cb1_size, gaudi2_tpc_qid(0u, 0u) };
+            if (pair) {
+                chunks[nch++] = { wait_cb2_va, wait_cb2_size, gaudi2_tpc_qid(0u, 0u) };
+            }
+            std::vector<uint8_t> larea(SCAL_PASS_MAX_DISPATCHES * SCAL_PASS_LIST_PAIR_BYTES, 0);
+            std::vector<uint8_t> lprog(SCAL_PASS_PROGRAM_LIMIT, 0);
+            scal_tpc_pass_plan   lp{};
+            std::string          berr;
+            if (!scal_tpc_pass_build(chunks, nch, popts, larea.data(), (uint32_t) larea.size(), lcore,
+                                     lprog.data(), (uint32_t) lprog.size(), &lp, &berr)) {
+                printf("[H1222] wait DIAG list home: local build failed: %s\n", berr.c_str());
+                return;
+            }
+            const size_t         n = lp.area_bytes;
+            std::vector<uint8_t> got(n, 0);
+            if (n == 0 || !sc->d2h(got.data(), lva, got.size())) {
+                printf("[H1222] wait DIAG list home: d2h failed (va=0x%llx, %zu B)\n",
+                       (unsigned long long) lva, n);
+                return;
+            }
+            printf("[H1222] wait DIAG list home first64:");
+            for (size_t k = 0; k < 64u && k < got.size(); k++) {
+                printf("%02x", got[k]);
+            }
+            printf("\n");
+            printf("[H1222] wait DIAG list home: image fnv=0x%016llx %zu B | staged fnv=0x%016llx %zu B | %s\n",
+                   (unsigned long long) fnv64(got.data(), got.size()), got.size(),
+                   (unsigned long long) fnv64(larea.data(), n), n,
+                   memcmp(got.data(), larea.data(), n) == 0 ? "MATCH" : "DIFFER");
+        };
+        auto diag_all = [&](const char * tag, uint32_t last_first, uint32_t last_second) {
+            printf("[H1222] wait DIAG abort=%s | SO first=0x%x last=0x%x | second=0x%x last=0x%x\n", tag,
+                   sob_first, last_first, sob_second, last_second);
+            diag_word(tag);
+            dump_read("wait-kernel", wait_kva, wait_text);
+            if (unit_arm == 18u) {
+                dump_read("signal-kernel", wait_sig_kva, sig_text);
+            }
+            dump_list();
+        };
+
+        uint32_t n_ok = 0, n_bad = 0;
+        bool     aborted = false;
+        uint32_t abort_i = 0;
+        std::string abort_why;
+        for (uint32_t i = 0; i < wait_iters && !aborted; ++i) {
+            // 1. pre-write mailbox word 0 (1 for the wait alone, 0 for the pair)
+            std::vector<uint8_t> line(64, 0);
+            const int32_t        pre = pair ? 0 : 1;
+            memcpy(line.data(), &pre, 4);
+            if (!sc->h2d(wait_mail_va, line.data(), line.size())) {
+                diag_all("mailbox pre-write h2d failed", 0, 0);
+                aborted = true; abort_i = i; abort_why = "mailbox pre-write h2d failed"; break;
+            }
+            // 1b. idx = 0, target = 0: 64-byte zeroed lines. h1317 Item 12c: the
+            // copy transport's first use is HERE, after the image staging (the
+            // u8-u15 proven order), not in the setup block.
+            {
+                std::vector<uint8_t> zero_line(64, 0);
+                if (!sc->h2d(wait_idx_va, zero_line.data(), zero_line.size()) ||
+                    !sc->h2d(wait_tgt_va, zero_line.data(), zero_line.size())) {
+                    diag_all("idx/target h2d failed", 0, 0);
+                    aborted = true; abort_i = i; abort_why = "idx/target h2d failed"; break;
+                }
+            }
+            // 2. the descriptor sync-object baselines
+            uint32_t   b1 = 0, b2 = 0;
+            const bool rb1 = sob_read(sob_first, &b1);
+            const bool rb2 = pair ? sob_read(sob_second, &b2) : true;
+            if (!rb1 || !rb2) {
+                printf("[H1222] wait DIAG baseline read failed (pair=%d): first so=0x%x %s b=0x%x | "
+                       "second so=0x%x %s b=0x%x\n",
+                       pair ? 1 : 0, sob_first, rb1 ? "ok" : "FAIL", b1, sob_second, rb2 ? "ok" : "FAIL", b2);
+                diag_all("sync-object baseline read failed", b1, b2);
+                aborted = true; abort_i = i; abort_why = "sync-object baseline read failed"; break;
+            }
+            // 3. ONE program whose lists are all on qid 20 in array order
+            scal_pass_chunk chunks[2];
+            size_t           nch = 0;
+            chunks[nch++] = { wait_cb1_va, wait_cb1_size, gaudi2_tpc_qid(0u, 0u) };
+            if (pair) {
+                chunks[nch++] = { wait_cb2_va, wait_cb2_size, gaudi2_tpc_qid(0u, 0u) };
+            }
+            scal_tpc_pass_plan plan{};
+            std::string        perr;
+            if (!scal_tpc_pass_submit(fd, chunks, nch, popts, &perr, &plan)) {
+                diag_all("scal_tpc_pass_submit failed", 0, 0);
+                aborted = true; abort_i = i; abort_why = "scal_tpc_pass_submit: " + perr; break;
+            }
+            // 4. wait only the descriptors: the signal first, then the wait
+            uint32_t v = 0;
+            if (sob_wait(sob_first, b1, 1u, 500000u, &v) != 0) {
+                printf("[H1222] wait DIAG first SO did not advance: so=0x%x base=0x%x last=0x%x\n", sob_first,
+                       b1, v);
+                diag_all("first SO did not advance", v, 0);
+                aborted = true; abort_i = i; abort_why = "first sync object did not advance (500 ms)"; break;
+            }
+            if (pair && sob_wait(sob_second, b2, 1u, 500000u, &v) != 0) {
+                printf("[H1222] wait DIAG wait SO did not advance: so=0x%x base=0x%x last=0x%x\n", sob_second,
+                       b2, v);
+                diag_all("wait SO did not advance", 0, v);
+                aborted = true; abort_i = i; abort_why = "wait sync object did not advance (500 ms)"; break;
+            }
+            // 5. the final check: mailbox word 0 must still read 1
+            int32_t got = 0;
+            if (!read_word(wait_mail_va, &got)) {
+                diag_all("mailbox d2h failed", 0, 0);
+                aborted = true; abort_i = i; abort_why = "mailbox d2h failed"; break;
+            }
+            if (got == 1) {
+                n_ok++;
+            } else {
+                if (n_bad < 10u) {
+                    printf("[H1222] wait MISMATCH unit=%u i=%u mailbox0=%d want=1\n", unit_arm, i, (int) got);
+                }
+                n_bad++;
+            }
+            if ((i + 1u) % 10u == 0u) {
+                printf("[H1222] wait progress: unit=%u i=%u/%u\n", unit_arm, i + 1u, wait_iters);
+            }
+        }
+        printf("[H1222] wait witness: unit=%u iters=%u mailbox0=1 on %u/%u\n", unit_arm, wait_iters, n_ok,
+               n_ok + n_bad);
+        if (aborted) {
+            printf("[H1222] wait ABORT unit=%u i=%u: %s\n", unit_arm, abort_i, abort_why.c_str());
+        }
+        printf("[H1222] wait VERDICT unit=%u iters=%u aborted=%d bad=%u -> %s\n", unit_arm, wait_iters,
+               aborted ? 1 : 0, n_bad, aborted ? "ABORTED" : (n_bad == 0u ? "EXACT" : "HAZARD"));
+        return finish(aborted ? 1 : 0);
     }
 
     // ---- h1317 Item 7: the sequence-read probe loop -------------------------
