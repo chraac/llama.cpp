@@ -168,6 +168,47 @@ bool pass_cpu_all() {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
+// h1320 Item 3: the pass's own host cost. OFF when unset, empty or exactly "0"
+// (a string compare, not env_on, which reads "0" as ON). Read ONCE via a
+// function-local static: the run services forward it as a per-process constant,
+// so a cached flag is enough and the OFF path pays one check.
+bool scal_pass_timing_enabled_impl() {
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_TIMING");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+// One steady-clock bucket: how many samples, their sum, the largest. The summed
+// buckets are printed at exit; `count` is kept so a caller can tell a bucket
+// that never ran from one that summed to zero.
+struct scal_pass_timing_bucket {
+    uint64_t count  = 0;
+    double   sum_us = 0.0;
+    double   max_us = 0.0;
+};
+
+struct scal_pass_timing_state {
+    scal_pass_timing_bucket build;
+    scal_pass_timing_bucket stage;
+    scal_pass_timing_bucket submit;
+    scal_pass_timing_bucket wait_prev;
+    uint64_t                passes   = 0;
+    uint64_t                programs = 0;
+};
+
+scal_pass_timing_state g_scal_pass_timing;
+
+double scal_pass_elapsed_us(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+    return std::chrono::duration<double, std::micro>(b - a).count();
+}
+
+void scal_pass_timing_add(scal_pass_timing_bucket * b, double us) {
+    b->count++;
+    b->sum_us += us;
+    if (us > b->max_us) {
+        b->max_us = us;
+    }
+}
+
 constexpr uint32_t kRecipeIndex = RECIPE_IDX_PATCHING;  // 0; index 6 faults (§11.200)
 constexpr uint32_t kDescSizeMax = 0x1FFF;               // STATIC_DESC_V2's 13-bit field
 // h1317 Item 29: the static descriptor's broadcast engine tag (CPU_INDEX_ALL,
@@ -533,6 +574,43 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
     return true;
 }
 
+bool scal_pass_timing_enabled() {
+    static const bool on = scal_pass_timing_enabled_impl();
+    return on;
+}
+
+void scal_pass_timing_add_build(double us) {
+    g_scal_pass_timing.passes++;
+    scal_pass_timing_add(&g_scal_pass_timing.build, us);
+}
+
+void scal_pass_timing_add_stage(double us) {
+    scal_pass_timing_add(&g_scal_pass_timing.stage, us);
+}
+
+void scal_pass_timing_add_submit(double us, uint32_t programs) {
+    g_scal_pass_timing.programs += programs;
+    scal_pass_timing_add(&g_scal_pass_timing.submit, us);
+}
+
+void scal_pass_timing_add_wait_prev(double us) {
+    scal_pass_timing_add(&g_scal_pass_timing.wait_prev, us);
+}
+
+void scal_pass_timing_dump() {
+    if (!scal_pass_timing_enabled() || g_scal_pass_timing.passes == 0) {
+        return;
+    }
+    const scal_pass_timing_state & t          = g_scal_pass_timing;
+    const double                    exposed_us = t.stage.sum_us + t.submit.sum_us;
+    std::fprintf(stderr,
+                 "[scal-pass-timing] passes=%llu build_us=%.0f stage_us=%.0f submit_us=%.0f exposed_us=%.0f "
+                 "wait_prev_us=%.0f | max: build=%.0f stage=%.0f submit=%.0f wait_prev=%.0f | programs=%llu\n",
+                 (unsigned long long) t.passes, t.build.sum_us, t.stage.sum_us, t.submit.sum_us, exposed_us,
+                 t.wait_prev.sum_us, t.build.max_us, t.stage.max_us, t.submit.max_us, t.wait_prev.max_us,
+                 (unsigned long long) t.programs);
+}
+
 bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
                           std::string * err, scal_tpc_pass_plan * plan_out) {
     std::string acquire_err;
@@ -614,8 +692,22 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     }
 
     scal_tpc_pass_plan plan;
-    if (!scal_tpc_pass_build(chunks, n, build_opts, list_area, list_area_bytes, list_area_core, program,
-                             sizeof(program), &plan, err)) {
+    // h1320 Item 3: time the list build, the list staging and the submit loop
+    // only when GGML_GAUDI_SCAL_PASS_TIMING is on. OFF = one cached flag check
+    // and no clock read, so the submitted bytes and the pass's behaviour are
+    // unchanged.
+    const bool                timing = scal_pass_timing_enabled();
+    std::chrono::steady_clock::time_point build_t0;
+    if (timing) {
+        build_t0 = std::chrono::steady_clock::now();
+    }
+    const bool built = scal_tpc_pass_build(chunks, n, build_opts, list_area, list_area_bytes, list_area_core,
+                                           program, sizeof(program), &plan, err);
+    if (timing) {
+        scal_pass_timing_add_build(
+            scal_pass_elapsed_us(build_t0, std::chrono::steady_clock::now()));
+    }
+    if (!built) {
         return false;
     }
 
@@ -627,7 +719,18 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         if (sc == nullptr) {  // the check above passed; this is unreachable
             return refusef(err, "list home scal_dram: the scal copy transport is unavailable at the stage");
         }
-        if (!sc->h2d(list_area_va, list_stage.data(), plan.area_bytes)) {
+        // h1320 Item 3: h2d waits its own completion group, so this bucket is
+        // the exposed list staging (the copy AND its completion wait).
+        std::chrono::steady_clock::time_point stage_t0;
+        if (timing) {
+            stage_t0 = std::chrono::steady_clock::now();
+        }
+        const bool staged = sc->h2d(list_area_va, list_stage.data(), plan.area_bytes);
+        if (timing) {
+            scal_pass_timing_add_stage(
+                scal_pass_elapsed_us(stage_t0, std::chrono::steady_clock::now()));
+        }
+        if (!staged) {
             return refusef(err, "list home scal_dram: staging %u B to va 0x%llx failed", plan.area_bytes,
                            (unsigned long long) list_area_va);
         }
@@ -684,6 +787,12 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // a program that would straddle a 256-B window in the stream's command buffer
     // is padded by the STREAM, never here. A failure after an earlier program was
     // accepted leaves a PARTLY submitted pass; report that by name.
+    // h1320 Item 3: the submit loop (all programs) is one bucket — the exposed
+    // per-program submit work on the host.
+    std::chrono::steady_clock::time_point submit_t0;
+    if (timing) {
+        submit_t0 = std::chrono::steady_clock::now();
+    }
     for (uint32_t p = 0; p < plan.n_programs; p++) {
         const uint8_t * prog      = program + plan.program_offset[p];
         const uint32_t  prog_bytes = plan.program_size[p];
@@ -717,6 +826,10 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
                                submit_err.empty() ? "(no reason reported)" : submit_err.c_str());
             }
         }
+    }
+    if (timing) {
+        scal_pass_timing_add_submit(scal_pass_elapsed_us(submit_t0, std::chrono::steady_clock::now()),
+                                    plan.n_programs);
     }
     GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches in %u program(s), %u B total, lists %u B "
                    "home=%s staged=%u B via %s%s%s\n",

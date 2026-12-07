@@ -55,6 +55,7 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -262,6 +263,9 @@ void l10_census_emit() {
                 (unsigned long long) g_l10.pc_hits, (unsigned long long) g_l10.pc_misses, hr,
                 (unsigned long long) g_l10.pc_stores, (unsigned long long) g_l10.pc_keys);
     }
+    // h1320 Item 3: the scal pass's own host-cost summary, beside the census.
+    // A no-op unless GGML_GAUDI_SCAL_PASS_TIMING is on and a pass was timed.
+    ggml::gaudi::scal_pass_timing_dump();
 }
 
 struct l10_census_atexit {
@@ -6625,8 +6629,24 @@ class hlthunk_launcher final : public launcher {
         // flight and so needs no cross-pass dependency edge. The ring clear
         // also belongs here: it rewrites words a running pass may still be
         // waiting on.
-        if (batch_pipe_ && !batch_wait_inflight()) {
-            return -1;
+        if (batch_pipe_) {
+            // h1320 Item 3: the previous pass's retirement — the host wait for
+            // the pass before this one — timed under GGML_GAUDI_SCAL_PASS_TIMING
+            // on the scal route only. OFF costs one cached flag check.
+            const bool                            timing_wait = scal_pass && scal_pass_timing_enabled();
+            std::chrono::steady_clock::time_point wait_t0;
+            if (timing_wait) {
+                wait_t0 = std::chrono::steady_clock::now();
+            }
+            const bool waited = batch_wait_inflight();
+            if (timing_wait) {
+                scal_pass_timing_add_wait_prev(
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - wait_t0)
+                        .count());
+            }
+            if (!waited) {
+                return -1;
+            }
         }
         // item 0: this pass restarts the 7-bit generation at 1, so the previous
         // cycle's generation-127 values must not survive in the ordering SOBs.

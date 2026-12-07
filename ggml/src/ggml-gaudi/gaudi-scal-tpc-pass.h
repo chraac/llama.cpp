@@ -277,4 +277,25 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
 bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
                           std::string * err = nullptr, scal_tpc_pass_plan * plan_out = nullptr);
 
+// h1320 Item 3: the pass's own host cost, under GGML_GAUDI_SCAL_PASS_TIMING.
+// Unset / empty / exactly "0" = OFF (a string compare, not env_on); any other
+// value = ON. Read once (a function-local static) — the run services forward it
+// as a per-process constant. OFF costs one cached flag check per pass and per
+// pipelined wait; nothing is timed and nothing is printed, so every submitted
+// object's bytes are unchanged.
+//
+// When ON, the unit accumulates three steady-clock buckets per pass under the
+// scal route — the list build (scal_tpc_pass_build), the list staging
+// (scal_copy::h2d including its completion wait) and the submit loop (all
+// programs) — and the launcher adds the previous pass's retirement
+// (batch_wait_inflight in the pipelined branch, i.e. the host wait for the
+// previous pass). scal_pass_timing_dump() prints ONE summary line at exit,
+// beside the [gaudi-timing] census lines.
+bool scal_pass_timing_enabled();
+void scal_pass_timing_add_build(double us);
+void scal_pass_timing_add_stage(double us);
+void scal_pass_timing_add_submit(double us, uint32_t programs);
+void scal_pass_timing_add_wait_prev(double us);
+void scal_pass_timing_dump();
+
 }  // namespace ggml::gaudi
