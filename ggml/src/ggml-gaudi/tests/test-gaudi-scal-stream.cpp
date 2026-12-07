@@ -467,6 +467,49 @@ TEST_F(ScalStreamTest, ScalTpcPassGroupsByEngineKeepingArrayOrder) {
     EXPECT_EQ(seen, 7u);
 }
 
+// h1319 Item 0: the plan carries the number of DISTINCT TPC engines the pass
+// names (popcount of the builder's engine mask), so the per-pass trace line can
+// print `engines=<n>`. A one-engine pass reports 1; a multi-engine pass reports
+// the count of distinct engines, independent of how the chunks group into lists.
+TEST_F(ScalStreamTest, ScalTpcPassEngineCount) {
+    constexpr uint64_t base = 0x10000u;
+
+    auto build = [&](const uint32_t * tpc_in, size_t n, scal_tpc_pass_plan * plan) {
+        std::vector<scal_pass_chunk> chunks(n);
+        for (size_t i = 0; i < n; i++) {
+            chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(tpc_in[i]) };
+        }
+        scal_pass_opts              opts{};
+        opts.recipe_base_va = base;
+        std::vector<uint8_t>        area(16384, 0);
+        std::vector<uint8_t>        program(SCAL_PASS_PROGRAM_LIMIT, 0);
+        std::string                 err;
+        return ggml::gaudi::scal_tpc_pass_build(chunks.data(), n, opts, area.data(), (uint32_t) area.size(),
+                                                0x90010000u, program.data(), (uint32_t) program.size(), plan, &err);
+    };
+
+    // one engine, three chunks -> still one distinct engine
+    {
+        const uint32_t       one[3] = { 4, 4, 4 };
+        scal_tpc_pass_plan   plan;
+        std::string          err;
+        ASSERT_TRUE(build(one, 3, &plan)) << err;
+        EXPECT_EQ(plan.n_engines, 1u);
+    }
+
+    // several engines {2, 9, 15} over 5 chunks -> three distinct engines
+    {
+        const uint32_t       multi[5] = { 2, 9, 2, 15, 9 };
+        scal_tpc_pass_plan   plan;
+        std::string          err;
+        ASSERT_TRUE(build(multi, 5, &plan)) << err;
+        EXPECT_EQ(plan.n_engines, 3u);
+        // and the fan-out is independent of the list grouping
+        EXPECT_EQ(plan.n_lists, 2u);  // L0 {2,9}, L1 {2,15,9}
+        EXPECT_EQ(plan.n_descriptors, 5u);
+    }
+}
+
 // h1317 Item 29: the two program-shape knobs. `cpu_all` names a ONE-engine
 // pass's descriptors CPU_INDEX_ALL (0xFE) and is refused for a multi-engine
 // pass (descriptors keep their group-local tags); `list_end=switch` ends each

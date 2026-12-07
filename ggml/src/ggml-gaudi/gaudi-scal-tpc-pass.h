@@ -202,6 +202,10 @@ constexpr uint32_t SCAL_PASS_MAX_PROGRAM_STAGE =
 struct scal_tpc_pass_plan {
     uint32_t n_lists       = 0;  // per-launch lists == dispatches across all programs
     uint32_t n_descriptors = 0;  // total chunks carried (== n on success)
+    // h1319 Item 0: the number of DISTINCT TPC engines the pass names (popcount
+    // of the builder's engine mask). The per-pass trace line prints it; no model
+    // run had ever reported the engine fan-out of a real pass.
+    uint32_t n_engines     = 0;
     // h1317 Item 38: the SUM of every scheduled program's bytes. It is identical
     // to the single program's size when n_programs == 1, i.e. every pre-Item-38
     // shape is unchanged. n_lists is still the total list/dispatch count.

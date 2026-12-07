@@ -509,6 +509,13 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         if (plan != nullptr) {
             plan->n_lists           = n_lists;
             plan->n_descriptors     = desc_total;
+            // h1319 Item 0: the distinct engines this pass names (popcount of
+            // the mask the validation loop built at chunk level).
+            uint32_t n_engines = 0;
+            for (uint32_t m = engines; m != 0; m &= m - 1) {
+                n_engines++;
+            }
+            plan->n_engines         = n_engines;
             plan->program_bytes     = (uint32_t) prog_off;  // the SUM across programs
             plan->area_bytes        = (uint32_t) area_bytes;
             plan->n_programs        = n_programs;
