@@ -84,13 +84,16 @@ inline const char * scal_pass_list_home_name(scal_pass_list_home h) {
     return h == scal_pass_list_home::ecb_area ? "ecb_area" : "scal_dram";
 }
 
-// h1317 Item 29: which NOP ends each static list. `pad` is the shipped
-// padding-only end (ecb::build_static_ecb_list_2chunk_padend); `switch_cq` is
-// Synapse's end (ecb::build_static_ecb_list_2chunk: a switch_cq=1 NOP after the
-// last descriptor, then a filler NOP — "to ensure the workload ends while the
-// Arc is on the dynamic CQ fetcher", recipe_ecb.cpp:139-145).
-// GGML_GAUDI_SCAL_PASS_LIST_END=switch selects it; unset / empty / `pad` is the
-// shipped default and keeps every list byte as before.
+// h1317 Item 29/30: which NOP ends each static list. `switch_cq` is Synapse's
+// end (ecb::build_static_ecb_list_2chunk: a switch_cq=1 NOP after the last
+// descriptor, then a filler NOP — "to ensure the workload ends while the Arc is
+// on the dynamic CQ fetcher", recipe_ecb.cpp:139-145) and is the DEFAULT: with
+// it the pass COMPLETES (Item 29; Item 30 showed the production polling closer
+// also completes without the witness knobs under it). `pad` is the pre-Item-29
+// padding-only end (ecb::build_static_ecb_list_2chunk_padend); it STALLS at
+// pass 4 and is retained by name as the A/B control.
+// GGML_GAUDI_SCAL_PASS_LIST_END: unset / empty / `switch` = the switch end;
+// `pad` = the control; any other value = one named warning + the switch end.
 enum class scal_pass_list_end { pad, switch_cq };
 
 inline const char * scal_pass_list_end_name(scal_pass_list_end e) {
@@ -121,9 +124,10 @@ struct scal_pass_opts {
     // ALLOC_BARRIER_V2 + DISPATCH_BARRIER pair (GGML_GAUDI_SCAL_PASS_BARRIERS,
     // read per submit). false = today's byte-identical barrier-less program.
     bool                barrier_bracket = false;
-    // h1317 Item 29: the NOP that ends each static list
-    // (GGML_GAUDI_SCAL_PASS_LIST_END=switch). pad = the shipped end.
-    scal_pass_list_end  list_end = scal_pass_list_end::pad;
+    // h1317 Item 29/30: the NOP that ends each static list
+    // (GGML_GAUDI_SCAL_PASS_LIST_END). switch_cq is the DEFAULT; pad is the
+    // A/B control.
+    scal_pass_list_end  list_end = scal_pass_list_end::switch_cq;
     // h1317 Item 29: name every static descriptor's engine CPU_INDEX_ALL (0xFE)
     // instead of its group-local index (GGML_GAUDI_SCAL_PASS_CPU_ALL). Applied
     // ONLY when the pass names exactly ONE distinct engine (a one-partition
@@ -184,6 +188,9 @@ struct scal_tpc_pass_plan {
     // which has no named scal stream). The pure build reports raw_ring / "".
     scal_pass_route route       = scal_pass_route::raw_ring;
     const char *    stream_name = "";
+    // h1317 Item 31: the end the build used (switch_cq by default, pad under the
+    // A/B control), so the per-pass trace line can name it on every path.
+    scal_pass_list_end list_end = scal_pass_list_end::switch_cq;
 };
 
 // Validate, group, build every list pair into `list_area` and the ONE scheduler

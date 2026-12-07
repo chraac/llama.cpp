@@ -131,22 +131,23 @@ bool pass_adds_barriers() {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
-// h1317 Item 29: GGML_GAUDI_SCAL_PASS_LIST_END selects the NOP that ends each
-// static list. Unset / empty / "pad" -> the shipped padding-only end; "switch"
-// -> Synapse's switch_cq=1 end (ecb::build_static_ecb_list_2chunk). Any other
-// value is a named warning and the shipped end. Read per submit; the pure
-// builder stays env-free.
+// h1317 Item 29/30: GGML_GAUDI_SCAL_PASS_LIST_END selects the NOP that ends each
+// static list. Unset / empty / "switch" -> Synapse's switch_cq=1 end
+// (ecb::build_static_ecb_list_2chunk), the DEFAULT that completes the pass;
+// "pad" -> the padding-only end (ecb::build_static_ecb_list_2chunk_padend), the
+// A/B control that stalls at pass 4. Any other value is a named warning and the
+// switch end. Read per submit; the pure builder stays env-free.
 scal_pass_list_end pass_list_end() {
     const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_END");
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "pad") == 0) {
-        return scal_pass_list_end::pad;
-    }
-    if (std::strcmp(v, "switch") == 0) {
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "switch") == 0) {
         return scal_pass_list_end::switch_cq;
     }
+    if (std::strcmp(v, "pad") == 0) {
+        return scal_pass_list_end::pad;
+    }
     GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_LIST_END='%s' "
-                  "(want 'switch', or unset/empty/pad); keeping the padding-only end\n", v);
-    return scal_pass_list_end::pad;
+                  "(want 'pad', or unset/empty/switch); keeping the switch end\n", v);
+    return scal_pass_list_end::switch_cq;
 }
 
 // h1317 Item 29: GGML_GAUDI_SCAL_PASS_CPU_ALL names every static descriptor's
@@ -323,14 +324,15 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                 const uint32_t cpu = broadcast ? kCpuIndexAll : tpc[i];
                 descs[nd++] = ecb::static_desc{ chunks[i].cb_size, kRecipeIndex, off[i], cpu };
             }
-            // The end: the shipped padding-only NOP (default), or Synapse's
-            // switch-CQ NOP + filler under GGML_GAUDI_SCAL_PASS_LIST_END=switch
-            // (ecb::build_static_ecb_list_2chunk). The switch-CQ NOP at a static
-            // list's end stops a SECOND launch of it from executing (§11.200,
-            // §11.203). NOTE: the scal-DRAM list home is ONE fixed 64 KiB buffer
-            // re-staged from offset 0 on every pass, so the same list addresses
-            // ARE reused pass to pass (the fresh addresses are the vendor
-            // command buffer's, not the lists'). Read arm A against §11.200.
+            // The end: Synapse's switch-CQ NOP + filler under the DEFAULT
+            // (ecb::build_static_ecb_list_2chunk), or the padding-only NOP under
+            // GGML_GAUDI_SCAL_PASS_LIST_END=pad (the A/B control). The switch-CQ
+            // NOP at a static list's end stops a SECOND launch of it from
+            // executing (§11.200, §11.203). NOTE: the scal-DRAM list home is ONE
+            // fixed 64 KiB buffer re-staged from offset 0 on every pass, so the
+            // same list addresses ARE reused pass to pass (the fresh addresses are
+            // the vendor command buffer's, not the lists'). Read arm A against
+            // §11.200.
             // The FW command nibble MUST be 5, not the vendored header's
             // ECB_CMD_STATIC_DESC_V2 (= 4): the card's firmware inserts
             // SCHED_DMA_V2 = 4 and shifts STATIC_DESC_V2 -> 5, so nibble 4 is
@@ -426,6 +428,9 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             // effective home and the bytes it actually staged.
             plan->list_home     = o.list_home;
             plan->staged_bytes  = 0;
+            // h1317 Item 31: report the end the build used so the per-pass trace
+            // line can name it on every path.
+            plan->list_end      = o.list_end;
         }
     }
     return true;
@@ -502,9 +507,9 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     build_opts.barrier_bracket = pass_adds_barriers();
     build_opts.list_end        = list_end;
     build_opts.cpu_all         = cpu_all;
-    // h1317 Item 29: engagement proof — ONE line at pass init when either new
-    // knob is non-default. Nothing is printed on the default path.
-    if (list_end != scal_pass_list_end::pad || cpu_all) {
+    // h1317 Item 29 / Item 31: engagement proof — ONE line at pass init when
+    // either new knob is non-default. Nothing is printed on the default path.
+    if (list_end != scal_pass_list_end::switch_cq || cpu_all) {
         GGML_LOG_INFO("[scal-pass] list_end=%s cpu_all=%d\n", scal_pass_list_end_name(list_end),
                       cpu_all ? 1 : 0);
     }

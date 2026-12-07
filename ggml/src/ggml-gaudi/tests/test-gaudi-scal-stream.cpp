@@ -372,6 +372,9 @@ TEST_F(ScalStreamTest, ScalTpcPassGroupsByEngineKeepingArrayOrder) {
     }
     scal_pass_opts opts{};
     opts.recipe_base_va = base;
+    // h1317 Item 31: switch is now the builder default; pin the pre-Item-31
+    // bytes explicitly with the pad end (the A/B control).
+    opts.list_end = scal_pass_list_end::pad;
 
     std::vector<uint8_t>        area(16384, 0);
     std::vector<uint8_t>        program(SCAL_PASS_PROGRAM_LIMIT, 0);
@@ -468,8 +471,9 @@ TEST_F(ScalStreamTest, ScalTpcPassGroupsByEngineKeepingArrayOrder) {
 // pass's descriptors CPU_INDEX_ALL (0xFE) and is refused for a multi-engine
 // pass (descriptors keep their group-local tags); `list_end=switch` ends each
 // static list with Synapse's switch_cq NOP while the descriptors and the
-// scheduler program are unchanged. The shipped default (pad, cpu_all off) is
-// pinned by ScalTpcPassGroupsByEngineKeepingArrayOrder above.
+// scheduler program are unchanged. Item 31 made switch the DEFAULT; the pins
+// here use the pad end explicitly (the A/B control), and
+// ScalTpcPassListEndDefaultsToSwitch pins the default end.
 TEST_F(ScalStreamTest, ScalTpcPassCpuAllAndSwitchEnd) {
     constexpr uint64_t base = 0x10000u;
     const uint32_t     one_engine[3] = { 7, 7, 7 };
@@ -486,6 +490,7 @@ TEST_F(ScalStreamTest, ScalTpcPassCpuAllAndSwitchEnd) {
     scal_pass_opts opts{};
     opts.recipe_base_va = base;
     opts.cpu_all        = true;
+    opts.list_end       = scal_pass_list_end::pad;  // Item 31: pin the control bytes
     ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 3, opts, area.data(), (uint32_t) area.size(),
                                                  0x90010000u, program.data(), (uint32_t) program.size(), &plan, &err))
         << err;
@@ -549,6 +554,119 @@ TEST_F(ScalStreamTest, ScalTpcPassCpuAllAndSwitchEnd) {
         EXPECT_NE(switch_nop & (1u << 8), 0u) << "list " << l;
         EXPECT_EQ(decode_static_list(pad_stat).size(), decode_static_list(switch_stat).size());
     }
+}
+
+// h1317 Item 31: the default end is Synapse's switch-CQ NOP. The pure builder's
+// default opts produce it, and the env read (GGML_GAUDI_SCAL_PASS_LIST_END)
+// yields switch for unset/empty/switch and pad for pad, with any other value
+// falling back to switch. Every pin above that needed the pre-Item-31 bytes
+// passes list_end = pad explicitly; this test pins the new default on both the
+// pure build and the real submit path.
+TEST_F(ScalStreamTest, ScalTpcPassListEndDefaultsToSwitch) {
+    // (a) the builder's default opts and the name table.
+    scal_pass_opts defaults{};
+    EXPECT_EQ((int) defaults.list_end, (int) scal_pass_list_end::switch_cq);
+    EXPECT_STREQ(scal_pass_list_end_name(defaults.list_end), "switch");
+    EXPECT_STREQ(scal_pass_list_end_name(scal_pass_list_end::pad), "pad");
+
+    // (b) the pure builder: default opts -> switch end on every list; the same
+    // chunks with explicit pad differ ONLY in the tail NOP; an explicit switch
+    // matches the default byte for byte.
+    constexpr uint64_t base = 0x10000u;
+    const uint32_t     tpc_in[3] = { 0, 5, 12 };  // distinct engines -> ONE list (a list starts on a repeat)
+    scal_pass_chunk    chunks[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(tpc_in[i]) };
+    }
+    std::vector<uint8_t> def_area(16384, 0), pad_area(16384, 0), sw_area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+
+    scal_pass_opts def_opts{};
+    def_opts.recipe_base_va = base;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 3, def_opts, def_area.data(),
+                                                 (uint32_t) def_area.size(), 0x90010000u, program.data(),
+                                                 (uint32_t) program.size(), &plan, &err)) << err;
+    EXPECT_EQ((int) plan.list_end, (int) scal_pass_list_end::switch_cq);
+
+    scal_pass_opts pad_opts = def_opts;
+    pad_opts.list_end       = scal_pass_list_end::pad;
+    scal_tpc_pass_plan pad_plan;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 3, pad_opts, pad_area.data(),
+                                                 (uint32_t) pad_area.size(), 0x90010000u, program.data(),
+                                                 (uint32_t) program.size(), &pad_plan, &err)) << err;
+    EXPECT_EQ((int) pad_plan.list_end, (int) scal_pass_list_end::pad);
+
+    scal_pass_opts sw_opts = def_opts;
+    sw_opts.list_end       = scal_pass_list_end::switch_cq;
+    scal_tpc_pass_plan sw_plan;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 3, sw_opts, sw_area.data(),
+                                                 (uint32_t) sw_area.size(), 0x90010000u, program.data(),
+                                                 (uint32_t) program.size(), &sw_plan, &err)) << err;
+
+    ASSERT_EQ(plan.n_lists, 1u);
+    ASSERT_EQ(plan.n_descriptors, 3u);
+    EXPECT_EQ(def_area, sw_area);   // the default IS the switch end
+    EXPECT_NE(def_area, pad_area);  // pad differs
+    for (uint32_t l = 0; l < plan.n_lists; l++) {
+        const uint8_t * def_stat = def_area.data() + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES +
+                                   STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+        const uint8_t * pad_stat = pad_area.data() + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES +
+                                   STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+        const uint32_t n_desc = 3u;  // all three chunks share the one list
+        const uint32_t tail   = 4u + 8u * n_desc;
+        uint32_t       def_nop = 0, pad_nop = 0;
+        memcpy(&def_nop, def_stat + tail, sizeof(def_nop));
+        memcpy(&pad_nop, pad_stat + tail, sizeof(pad_nop));
+        EXPECT_NE(def_nop & (1u << 8), 0u) << "default list " << l << " must end switch";
+        EXPECT_EQ(pad_nop & (1u << 8), 0u) << "pad list " << l << " must not end switch";
+    }
+
+    // (c) the env read, through the real submit path: unset / empty / "switch"
+    // -> the switch end; "pad" -> the pad end; an unknown value -> a named
+    // warning and the switch end. The one-list ECB area is read back from the
+    // stream after each submit.
+    uint8_t  src[16] = {};
+    uint8_t  dst[16] = {};
+    uint64_t cb_handle = 0;
+    ASSERT_EQ(hlthunk_request_command_buffer(fd, 64, &cb_handle), 0);
+    uint64_t cb_va = 0;
+    ASSERT_EQ(hlthunk_get_mapped_cb_device_va_by_handle(fd, cb_handle, &cb_va), 0);
+    cb::builder b;
+    b.lin_dma((uint64_t) (uintptr_t) src, (uint64_t) (uintptr_t) dst, sizeof(src));
+    memcpy((void *) (uintptr_t) cb_handle, b.bytes().data(), b.bytes().size());
+    scal_pass_chunk one = { cb_va, (uint32_t) b.bytes().size(), tpc_qid(0) };
+    scal_pass_opts  sub_opts{};
+    sub_opts.recipe_base_va = cb_va;
+    sub_opts.expected_delta = 0;  // submit, do not wait on the stub's unmodelled READBLOCK
+    sub_opts.timeout_us     = 1000;
+    sub_opts.list_home      = scal_pass_list_home::ecb_area;  // no operand shim on the stub
+
+    auto submit_end = [&](const char * value) -> scal_pass_list_end {
+        if (value == nullptr) {
+            unsetenv("GGML_GAUDI_SCAL_PASS_LIST_END");
+        } else {
+            setenv("GGML_GAUDI_SCAL_PASS_LIST_END", value, 1);
+        }
+        scal_tpc_pass_plan p;
+        std::string        e;
+        EXPECT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &one, 1, sub_opts, &e, &p)) << e;
+        scal_stream * ss = scal_stream::acquire(fd);
+        EXPECT_NE(ss, nullptr);
+        uint32_t tail_nop = 0;
+        memcpy(&tail_nop, ss->ecb_area() + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE + 12, sizeof(tail_nop));
+        EXPECT_EQ((int) p.list_end, (tail_nop & (1u << 8)) != 0 ? (int) scal_pass_list_end::switch_cq
+                                                                : (int) scal_pass_list_end::pad);
+        return p.list_end;
+    };
+
+    EXPECT_EQ((int) submit_end(nullptr), (int) scal_pass_list_end::switch_cq);   // unset
+    EXPECT_EQ((int) submit_end(""), (int) scal_pass_list_end::switch_cq);        // empty
+    EXPECT_EQ((int) submit_end("switch"), (int) scal_pass_list_end::switch_cq);  // explicit
+    EXPECT_EQ((int) submit_end("pad"), (int) scal_pass_list_end::pad);           // control
+    EXPECT_EQ((int) submit_end("bogus"), (int) scal_pass_list_end::switch_cq);   // warn + default
+    unsetenv("GGML_GAUDI_SCAL_PASS_LIST_END");
 }
 
 // (e) the one-chunk program limit: 14 dispatches fit, 40 are refused by name

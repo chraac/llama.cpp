@@ -6473,8 +6473,10 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         GGML_LOG_INFO("ggml-gaudi: [gaudi-scal-pass] pass=%llu chunks=%zu lists=%u descriptors=%u "
+                      "end=%s "
                       "program=%uB area=%uB home=%s staged=%uB route=%s stream=%u recipe=0x%llx completion=words(%zu)\n",
                       (unsigned long long) batch_passes_, chunks.size(), plan.n_lists, plan.n_descriptors,
+                      scal_pass_list_end_name(plan.list_end),
                       plan.program_bytes, plan.area_bytes, scal_pass_list_home_name(plan.list_home),
                       plan.staged_bytes, scal_pass_route_name(plan.route), plan.stream_id,
                       (unsigned long long) opts.recipe_base_va, batch_build_words_.size());
