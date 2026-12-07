@@ -4190,6 +4190,31 @@ class hlthunk_launcher final : public launcher {
                 return false;
             }
         }
+        // h1317 Item 22: the closer wait's non-waiting body (the h28 wait_nop
+        // ELF), a diagnostic that separates the wait's reads from its launch
+        // WITHOUT touching MAILBOX_HOST/the closer. Presence check (unset/empty/
+        // exactly "0" = OFF). Mutually exclusive by name with the other
+        // closer-wait selectors; the load sits after every parse and before the
+        // pass build (trap 77); a missing ELF is a named refusal.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CLOSER_NOP"); v != nullptr && v[0] != '\0') {
+            batch_closer_nop_ = strcmp(v, "0") != 0;
+        }
+        if (batch_closer_nop_) {
+            if (batch_wait_flush_ || batch_wait_rstpref_ || batch_publish_const_ || order_nospin_) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_NOP is mutually exclusive with "
+                               "GGML_GAUDI_BATCH_WAIT_FLUSH, GGML_GAUDI_BATCH_WAIT_RSTPREF, "
+                               "GGML_GAUDI_BATCH_PUBLISH_CONST and GGML_GAUDI_ORDER_NOSPIN; refusing the pass\n");
+                return false;
+            }
+            wait_nop_kernel_ = kernels_->get("wait_nop");
+            if (wait_nop_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_NOP is set but the "
+                               "wait_nop kernel could not be loaded (wait_nop_gaudi2.o)\n");
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: batch: the closer wait uses the wait_nop kernel (does not poll; "
+                          "diagnostic only)\n");
+        }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
@@ -5811,7 +5836,15 @@ class hlthunk_launcher final : public launcher {
         if (flush_kernel && batch_publish_const_ && wait_idx_const_flush_kernel_ == nullptr) {
             return false;
         }
-        const loaded_kernel * wk = order_nospin_          ? wait_nop_kernel_
+        // h1317 Item 22: the closer wait's non-waiting body (diagnostic). The
+        // descriptor AND the program's icache-base argument must both name
+        // wait_nop (the alt_wait form below), unlike ORDER_NOSPIN's form.
+        const bool closer_nop = batch_closer_nop_ && closer;
+        if (closer_nop && wait_nop_kernel_ == nullptr) {
+            return false;
+        }
+        const loaded_kernel * wk = closer_nop             ? wait_nop_kernel_
+                                 : order_nospin_          ? wait_nop_kernel_
                                  : rstpref                ? wait_idx_rstpref_kernel_
                                  : (batch_publish_const_ && flush_kernel) ? wait_idx_const_flush_kernel_
                                  : batch_publish_const_   ? wait_idx_const_kernel_
@@ -5852,7 +5885,8 @@ class hlthunk_launcher final : public launcher {
         // the shipped program argument (the wait_idx address) byte-identical.
         // h1317 Item 10: the same holds for the const kernel (and the shipped
         // order_nospin_ form is left exactly as it was).
-        const bool     alt_wait = !order_nospin_ && (batch_publish_const_ || flush_kernel || rstpref);
+        const bool     alt_wait = !order_nospin_ &&
+                                  (batch_publish_const_ || flush_kernel || rstpref || closer_nop);
         const uint64_t wait_kva = alt_wait ? wk->device_addr : wait_idx_kernel_->device_addr;
         // h1317 Item 17: sync-class launch (closer wait)
         if (!tpc::tpc_cmd_sync_ok()) {
@@ -7321,6 +7355,10 @@ class hlthunk_launcher final : public launcher {
     // wait_idx_rstpref (Synapse's SW_D | SW_RST_D_PREF invalidate). Off on
     // unset/empty/"0"; mutually exclusive with BATCH_WAIT_FLUSH.
     bool                     batch_wait_rstpref_ = false;
+    // h1317 Item 22: GGML_GAUDI_BATCH_CLOSER_NOP gives the closer wait the
+    // wait_nop body (diagnostic: does not poll) while keeping MAILBOX_HOST and
+    // the closer signal; mutually exclusive with the other wait selectors.
+    bool                     batch_closer_nop_   = false;
     uint64_t                 witness_dual_reported_pass_ = UINT64_MAX;  // one witness-dual line per pass
     // h1317 Item 10: GGML_GAUDI_BATCH_PUBLISH_CONST selects the constant-flag
     // protocol (signal_const / wait_idx_const, per-pass mailbox zeroing);

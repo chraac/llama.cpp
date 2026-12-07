@@ -27482,13 +27482,13 @@ int rung_h696_mixed() {
     // check: 16 = the wait kernel alone with the rung's own image upload,
     // 17 = the same through the launcher's kernel_loader, 18 = signal_const then
     // the wait (the production-like pair) through the launcher's loader.
-    const bool     unit_wait  = unit_arm >= 16u && unit_arm <= 21u;
+    const bool     unit_wait  = unit_arm >= 16u && unit_arm <= 22u;
     // h1317 Item 12d: u17/u18 stage the recipe image through the launcher's scal
     // copy transport instead of the rung's raw pdma_tx0 (one user on that
     // stream). u16/u19/u20 keep the raw u16-proven path (it is their point).
     // h1317 Item 19: u21 is a launcher-loader arm too (both kernels through the
     // loader), so its recipe image stages through the same scal copy transport.
-    const bool     wait_scal_stage = unit_arm == 17u || unit_arm == 18u || unit_arm == 21u;
+    const bool     wait_scal_stage = unit_arm == 17u || unit_arm == 18u || unit_arm == 21u || unit_arm == 22u;
     const char *   unit_name = unit_arm == 1u ? "U0" : unit_arm == 2u ? "U1"
                              : unit_arm == 3u ? "U2" : unit_arm == 4u ? "U3"
                              : unit_arm == 5u ? "U5" : unit_arm == 6u ? "U6"
@@ -27498,7 +27498,7 @@ int rung_h696_mixed() {
                              : unit_arm == 13u ? "U13" : unit_arm == 14u ? "U14"
                              : unit_arm == 15u ? "U15" : unit_arm == 16u ? "U16"
                              : unit_arm == 17u ? "U17" : unit_arm == 18u ? "U18"
-                             : unit_arm == 19u ? "U19" : unit_arm == 20u ? "U20" : unit_arm == 21u ? "U21" : "-";
+                             : unit_arm == 19u ? "U19" : unit_arm == 20u ? "U20" : unit_arm == 21u ? "U21" : unit_arm == 22u ? "U22" : "-";
     // h1317 Item 7: the probe arms take their iteration count from the same
     // GAUDI_H696_REPS knob (already card-classified), with the probe default of
     // 500 when it is unset. The rung's own launch loop is bypassed for them.
@@ -27611,9 +27611,9 @@ int rung_h696_mixed() {
     // Arm U7 (knob 7): the proven U0 pass through the unit's OWN submit route
     // (register_ring + submit_packet + the ACP PI doorbell), not the rung's
     // compute0 submit — the last structural difference from production.
-    if (unit_arm > 21u) {
-        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..21 (U0..U3, U5, U6, U7, "
-               "the sequence-probe shapes U8..U15, and the wait-kernel shapes U16..U21) — no submit made\n");
+    if (unit_arm > 22u) {
+        printf("[H696 FAIL] GAUDI_H1222_UNIT must be 0..22 (U0..U3, U5, U6, U7, "
+               "the sequence-probe shapes U8..U15, and the wait-kernel shapes U16..U22) — no submit made\n");
         return 2;
     }
     if (unit_arm != 0u) {
@@ -29189,11 +29189,11 @@ int rung_h696_mixed() {
     uint32_t     wait_img_core = 0;
     uint32_t     sig_img_core  = 0;
     // h1317 Item 12d/19 shape map.
-    const bool uw_pair      = unit_arm == 18u || unit_arm == 20u || unit_arm == 21u;  // two lists
-    const bool uw_sig       = unit_arm == 18u || unit_arm == 19u || unit_arm == 20u || unit_arm == 21u;
+    const bool uw_pair      = unit_arm == 18u || unit_arm == 20u || unit_arm == 21u || unit_arm == 22u;  // two lists
+    const bool uw_sig       = unit_arm == 18u || unit_arm == 19u || unit_arm == 20u || unit_arm == 21u || unit_arm == 22u;
     const bool uw_sig_only  = unit_arm == 19u;                    // one list, the signal
-    const bool uw_fence     = unit_arm == 19u || unit_arm == 20u || unit_arm == 21u; // signal_fence
-    const bool uw_prod_cb   = unit_arm == 17u || unit_arm == 18u || unit_arm == 21u; // production CB form
+    const bool uw_fence     = unit_arm == 19u || unit_arm == 20u || unit_arm == 21u || unit_arm == 22u; // signal_fence
+    const bool uw_prod_cb   = unit_arm == 17u || unit_arm == 18u || unit_arm == 21u || unit_arm == 22u; // production CB form
     // h1317 Item 12c diagnostics: the expected `.text` for the kernel-image
     // readback check, kept beside the device image.
     std::vector<uint8_t> wait_text, sig_text;
@@ -29314,7 +29314,9 @@ int rung_h696_mixed() {
                 // units 17, 18, 21: the launcher's kernel_loader (pool selectable).
                 // h1317 Item 19: u21's last kernel is wait_idx_rstpref, its first
                 // is signal_fence (both through the launcher's loader).
-                const char * wait_kname = unit_arm == 21u ? "wait_idx_rstpref" : "wait_idx_const_flush";
+                const char * wait_kname = unit_arm == 21u ? "wait_idx_rstpref"
+                                                  : unit_arm == 22u ? "wait_nop"
+                                                                    : "wait_idx_const_flush";
                 kernel_loader kl(gaudi_session_for_fd(fd));
                 const loaded_kernel * wk = kl.get(wait_kname);
                 if (wk == nullptr) {
@@ -29329,7 +29331,7 @@ int rung_h696_mixed() {
                     }
                 }
                 if (wait_stage_ok && uw_sig) {
-                    const char * sig_kname = unit_arm == 21u ? "signal_fence" : "signal_const";
+                    const char * sig_kname = unit_arm >= 21u ? "signal_fence" : "signal_const";
                     const loaded_kernel * sk = kl.get(sig_kname);
                     if (sk == nullptr) {
                         printf("[H1222] wait: kernel_loader.get(%s) failed — no submit made\n", sig_kname);
