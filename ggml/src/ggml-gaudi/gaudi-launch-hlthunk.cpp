@@ -3113,6 +3113,10 @@ class hlthunk_launcher final : public launcher {
     // a named refusal (no silent fallback).
     const loaded_kernel * wait_idx_const_flush_kernel_ = nullptr;
     const loaded_kernel * signal_selfwitness_kernel_   = nullptr;
+    // h1317 Item 13: the fence publish — the shipped signal plus the vendor aso
+    // fence after its store, selected for the MAILBOX-WORD publish chunks by
+    // BATCH_SIGNAL_FENCE; the closer signal (host mirror page) keeps `signal`.
+    const loaded_kernel * signal_fence_kernel_ = nullptr;
     // h1312: GGML_GAUDI_BATCH_MERGE_WAIT — fold a partition's wait_idx chunk
     // into its op chunk (wait program first, each 64-B aligned), so a pass
     // submits one CB per partition instead of two. On by default (unset or
@@ -4115,6 +4119,25 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_INFO("ggml-gaudi: batch: publish chunks use the signal_selfwitness kernel "
                           "(invalidate + read the word back into op 0 slot 21; host pre-writes slot 21 = 0x5A5A5A5A)\n");
         }
+        // h1317 Item 13: the fence publish — the shipped signal plus the vendor
+        // aso fence (SW_INC/SW_VPU then SW_DEC/SW_SPU) between the store and the
+        // trailing flush. Presence check (unset/empty/exactly "0" = OFF). The
+        // load sits AFTER this parse (trap 77); a missing ELF is a named refusal.
+        // Only the MAILBOX-WORD publish chunks use it: the closer signal, whose
+        // word is the host mirror page, keeps the shipped `signal`.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_SIGNAL_FENCE"); v != nullptr && v[0] != '\0') {
+            batch_signal_fence_ = strcmp(v, "0") != 0;
+        }
+        if (batch_signal_fence_) {
+            signal_fence_kernel_ = kernels_->get("signal_fence");
+            if (signal_fence_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SIGNAL_FENCE is set but the "
+                               "signal_fence kernel could not be loaded (signal_fence_gaudi2.o)\n");
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: batch: mailbox-word publish chunks use the signal_fence kernel "
+                          "(vendor aso fence after the store; the closer signal keeps `signal` for the host page)\n");
+        }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
@@ -4519,7 +4542,13 @@ class hlthunk_launcher final : public launcher {
         // host waits on for the sequence) keeps the shipped `signal`.
         const bool selfwitness_word = batch_signal_selfwitness_ &&
                                       !(mirror_ready_ && word_va == mirror_page_.host_va);
-        const loaded_kernel * sk = const_word              ? signal_const_kernel_
+        // h1317 Item 13: the fence publish covers every MAILBOX-WORD chunk; the
+        // closer signal (its word is the host mirror page, which the host waits
+        // on for the sequence) keeps the shipped `signal`.
+        const bool fence_word = batch_signal_fence_ &&
+                                !(mirror_ready_ && word_va == mirror_page_.host_va);
+        const loaded_kernel * sk = fence_word               ? signal_fence_kernel_
+                                 : const_word              ? signal_const_kernel_
                                  : selfwitness_word        ? signal_selfwitness_kernel_
                                  : batch_signal_sentinel_  ? signal_sentinel_kernel_
                                  : batch_signal_dual_      ? signal_dual_kernel_
@@ -7154,6 +7183,10 @@ class hlthunk_launcher final : public launcher {
     // `witness-self`. Off on unset/empty/exactly "0".
     bool                     batch_signal_selfwitness_ = false;
     uint64_t                 witness_self_reported_pass_ = UINT64_MAX;  // one witness-self line per pass
+    // h1317 Item 13: GGML_GAUDI_BATCH_SIGNAL_FENCE selects the fence publish
+    // for mailbox-word chunks (the closer signal keeps `signal`); off on
+    // unset/empty/exactly "0".
+    bool                     batch_signal_fence_       = false;
     int32_t                  batch_inflight_host_want_ = 0;
     bool                     mirror_ready_         = false;
     size_t                   mirror_host_success_  = 0;

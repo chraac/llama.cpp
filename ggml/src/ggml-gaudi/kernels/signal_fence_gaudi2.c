@@ -3,8 +3,12 @@
 //
 // Isolation (2026-12-07, h1317 Item 12d): CLEARED in the h1222 rung -- u19
 // (this kernel alone) and u20 (this kernel then the shipped wait_idx, two
-// lists on qid 20) are both EXACT 30/30 with no device fault. It has NOT run
-// in the production scal pass; that arm is a separate decision.
+// lists on qid 20) are both EXACT 30/30 with no device fault.
+//
+// Production (2026-12-07, h1317 Item 13): ran in the production scal pass
+// (GGML_GAUDI_BATCH_SIGNAL_FENCE=1) with NO device fault, and it does NOT fix
+// the pass-7 stall -- the stall reproduces with the identical signature
+// (mailbox word 0 = 0). The fence is not the missing piece.
 //
 // The body is byte-for-byte signal_gaudi2.c except that the store is followed
 // by the vendor fence idiom used by Synapse/1Cat kernels after a store whose
