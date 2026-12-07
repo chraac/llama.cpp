@@ -670,7 +670,10 @@ TEST_F(ScalStreamTest, ScalTpcPassListEndDefaultsToSwitch) {
 }
 
 // (e) the one-chunk program limit: 14 dispatches fit, 40 are refused by name
-// and the full submit path makes no submission for the refused pass.
+// and the full submit path makes no submission for the refused pass. This is
+// the split-OFF control (h1317 Item 38): the pre-Item-38 single program and its
+// refusal, byte for byte. With split on (the default) the 40-list pass is
+// scheduled as several programs instead — ScalTpcPassSplitFortyOneEngine.
 TEST_F(ScalStreamTest, ScalTpcPassProgramFitsOneChunkAndRefusesForty) {
     constexpr uint64_t base = 0x10000u;
     scal_pass_chunk    chunks[64];
@@ -679,6 +682,7 @@ TEST_F(ScalStreamTest, ScalTpcPassProgramFitsOneChunkAndRefusesForty) {
     }
     scal_pass_opts opts{};
     opts.recipe_base_va = base;
+    opts.split          = false;  // Item 38: pin the pre-split single program
     // h1317: the stub has no scal operand shim, so the submit path is driven
     // through its explicit pre-h1317 ECB-area control. The refusal below is the
     // builder's, before any home is touched.
@@ -708,11 +712,339 @@ TEST_F(ScalStreamTest, ScalTpcPassProgramFitsOneChunkAndRefusesForty) {
     EXPECT_EQ(area[0], 0xA5u);     // no list written
     EXPECT_EQ(program[0], 0xA5u);  // no program written
 
-    // and through the real submit path: refused before any ring or submit
+    // and through the real submit path: refused before any ring or submit. The
+    // submit reads the split knob per pass (the struct field is overridden), so
+    // set it OFF explicitly for this control.
+    setenv("GGML_GAUDI_SCAL_PASS_SPLIT", "0", 1);
     EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, chunks, 40, opts, &err));
+    unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
     EXPECT_NE(err.find("exceeds one"), std::string::npos) << err;
     EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
     EXPECT_EQ(api.count(), 0u);
+}
+
+// (e2) h1317 Item 38: split on. 40 one-engine chunks form 40 lists (a repeated
+// engine starts a new list); the barrier-less 256-B window holds 19, so they are
+// scheduled as THREE programs of 19, 19 and 2. The lists themselves are untouched
+// (list l stays at l*SCAL_PASS_LIST_PAIR_BYTES) and every dispatch packet points
+// at its own list's dynamic core address.
+TEST_F(ScalStreamTest, ScalTpcPassSplitFortyOneEngine) {
+    constexpr uint64_t base  = 0x10000u;
+    constexpr uint32_t n     = 40;
+    constexpr uint32_t core0 = 0x90010000u;
+    scal_pass_chunk    chunks[n];
+    for (uint32_t i = 0; i < n; i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(0) };  // one engine -> one list per chunk
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;
+    opts.split          = true;  // (the struct default too)
+    opts.list_end       = scal_pass_list_end::switch_cq;
+
+    std::vector<uint8_t> area(SCAL_PASS_DEFAULT_AREA, 0);
+    std::vector<uint8_t> program(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, n, opts, area.data(), (uint32_t) area.size(), core0,
+                                                 program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+
+    ASSERT_EQ(plan.n_lists, n);
+    ASSERT_EQ(plan.n_programs, 3u);
+    EXPECT_EQ(plan.program_dispatches[0], 19u);
+    EXPECT_EQ(plan.program_dispatches[1], 19u);
+    EXPECT_EQ(plan.program_dispatches[2], 2u);
+    EXPECT_EQ(plan.program_size[0], 24u + 19u * 12u);  // 252
+    EXPECT_EQ(plan.program_size[1], 24u + 19u * 12u);
+    EXPECT_EQ(plan.program_size[2], 24u + 2u * 12u);   // 48
+    EXPECT_EQ(plan.program_bytes, 252u + 252u + 48u);  // the SUM across programs
+    EXPECT_EQ(plan.max_program_bytes, 252u);
+    EXPECT_EQ(plan.area_bytes, n * SCAL_PASS_LIST_PAIR_BYTES);
+    EXPECT_EQ(plan.program_offset[0], 0u);
+    EXPECT_EQ(plan.program_offset[1], plan.program_size[0]);
+    EXPECT_EQ(plan.program_offset[2], plan.program_size[0] + plan.program_size[1]);
+    for (uint32_t p = 0; p < plan.n_programs; p++) {
+        EXPECT_LE(plan.program_size[p], SCAL_PASS_PROGRAM_LIMIT) << "program " << p;
+    }
+
+    // Every dispatch packet points at ITS list's dynamic core address. The
+    // barrier-less layout is header (24 B) + one 12-B dispatch per list.
+    uint32_t l = 0;
+    for (uint32_t p = 0; p < plan.n_programs; p++) {
+        const uint8_t * pp = program.data() + plan.program_offset[p];
+        uint32_t        w0 = 0;
+        memcpy(&w0, pp, sizeof(w0));
+        EXPECT_EQ(w0 & 0x1F, SCHED_CMD_UPDATE_RECIPE_BASE_V2) << "program " << p;
+        for (uint32_t k = 0; k < plan.program_dispatches[p]; k++, l++) {
+            uint32_t     dw0 = 0, dw1 = 0, dw2 = 0;
+            const size_t off = 24u + 12u * (size_t) k;
+            memcpy(&dw0, pp + off, 4);
+            memcpy(&dw1, pp + off + 4, 4);
+            memcpy(&dw2, pp + off + 8, 4);
+            EXPECT_EQ(dw0 & 0x1F, SCHED_CMD_DISPATCH_COMPUTE_ECB_LIST_V3 & 0x1F)
+                << "program " << p << " list " << l;
+            EXPECT_EQ(dw1, sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, 0));
+            const uint32_t dyn_core = core0 + l * SCAL_PASS_LIST_PAIR_BYTES;
+            EXPECT_EQ(dw2, sched_dispatch_ecb_list_word2_hi24(dyn_core)) << "program " << p << " list " << l;
+            EXPECT_EQ(dw2, dyn_core);  // 256-aligned -> the high-24 form carries the address
+        }
+    }
+    EXPECT_EQ(l, n);
+
+    // The list area is exactly what the single-program (split-off) builder
+    // produces for the same chunks: the first 19 fit one program, and every
+    // remaining list is compared against a one-chunk reference (the list bytes
+    // depend only on the chunk, not on its list index).
+    {
+        std::vector<uint8_t> ref_area(SCAL_PASS_MAX_DISPATCHES * SCAL_PASS_LIST_PAIR_BYTES, 0);
+        std::vector<uint8_t> ref_prog(SCAL_PASS_PROGRAM_LIMIT, 0);
+        scal_pass_opts       ref_opts = opts;
+        ref_opts.split                = false;
+        scal_tpc_pass_plan ref_plan;
+        ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, SCAL_PASS_MAX_DISPATCHES, ref_opts, ref_area.data(),
+                                                     (uint32_t) ref_area.size(), core0, ref_prog.data(),
+                                                     (uint32_t) ref_prog.size(), &ref_plan, &err))
+            << err;
+        ASSERT_EQ(ref_plan.n_programs, 1u);
+        EXPECT_EQ(memcmp(area.data(), ref_area.data(), (size_t) SCAL_PASS_MAX_DISPATCHES * SCAL_PASS_LIST_PAIR_BYTES), 0);
+    }
+    for (uint32_t i = SCAL_PASS_MAX_DISPATCHES; i < n; i++) {
+        std::vector<uint8_t> ref_area(SCAL_PASS_LIST_PAIR_BYTES, 0);
+        std::vector<uint8_t> ref_prog(SCAL_PASS_PROGRAM_LIMIT, 0);
+        scal_pass_opts       ref_opts = opts;
+        ref_opts.split                = false;
+        scal_tpc_pass_plan ref_plan;
+        ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(&chunks[i], 1, ref_opts, ref_area.data(),
+                                                     (uint32_t) ref_area.size(), core0, ref_prog.data(),
+                                                     (uint32_t) ref_prog.size(), &ref_plan, &err))
+            << err;
+        EXPECT_EQ(memcmp(area.data() + (size_t) i * SCAL_PASS_LIST_PAIR_BYTES, ref_area.data(),
+                         SCAL_PASS_LIST_PAIR_BYTES), 0) << "list " << i;
+    }
+}
+
+// (e3) the same 40 one-engine chunks with the barrier bracket on. Each list
+// then costs 32 B (alloc 12 + dispatch 12 + dispatch barrier 8), so the window
+// holds 7 and the pass is 6 programs of 7,7,7,7,7 and 5dispatches, each <= 256 B.
+TEST_F(ScalStreamTest, ScalTpcPassSplitFortyOneEngineBracketed) {
+    constexpr uint64_t base  = 0x10000u;
+    constexpr uint32_t n     = 40;
+    constexpr uint32_t core0 = 0x90010000u;
+    scal_pass_chunk    chunks[n];
+    for (uint32_t i = 0; i < n; i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(0) };
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va  = base;
+    opts.split           = true;
+    opts.barrier_bracket = true;
+    opts.list_end        = scal_pass_list_end::switch_cq;
+
+    std::vector<uint8_t> area(SCAL_PASS_DEFAULT_AREA, 0);
+    std::vector<uint8_t> program(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, n, opts, area.data(), (uint32_t) area.size(), core0,
+                                                 program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+
+    ASSERT_EQ(plan.n_lists, n);
+    ASSERT_EQ(plan.n_programs, 6u);  // ceil(40 / 7)
+    const uint32_t expect_disp[6] = { 7, 7, 7, 7, 7, 5 };
+    uint32_t       l              = 0;
+    for (uint32_t p = 0; p < plan.n_programs; p++) {
+        EXPECT_EQ(plan.program_dispatches[p], expect_disp[p]) << "program " << p;
+        const uint32_t expect_bytes = 24u + expect_disp[p] * 32u;
+        EXPECT_EQ(plan.program_size[p], expect_bytes) << "program " << p;
+        EXPECT_LE(plan.program_size[p], SCAL_PASS_PROGRAM_LIMIT) << "program " << p;
+        // bracket layout: header(24) + [alloc 12 + dispatch 12 + barrier 8] per list
+        const uint8_t * pp = program.data() + plan.program_offset[p];
+        EXPECT_LE(24u + 32u * plan.program_dispatches[p], plan.program_size[p]);
+        for (uint32_t k = 0; k < plan.program_dispatches[p]; k++, l++) {
+            uint32_t     dw0 = 0, dw2 = 0;
+            const size_t doff = 24u + 32u * (size_t) k + 12u;  // after the alloc barrier
+            memcpy(&dw0, pp + doff, 4);
+            memcpy(&dw2, pp + doff + 8, 4);
+            EXPECT_EQ(dw0 & 0x1F, SCHED_CMD_DISPATCH_COMPUTE_ECB_LIST_V3 & 0x1F)
+                << "program " << p << " list " << l;
+            const uint32_t dyn_core = core0 + l * SCAL_PASS_LIST_PAIR_BYTES;
+            EXPECT_EQ(dw2, sched_dispatch_ecb_list_word2_hi24(dyn_core)) << "program " << p << " list " << l;
+        }
+    }
+    EXPECT_EQ(l, n);
+    EXPECT_EQ(plan.max_program_bytes, 24u + 7u * 32u);  // 248
+}
+
+// (e4) h1317 Item 38: the split knob, off. With split OFF the pre-Item-38
+// single program refuses 20 lists with today's exact text, through the builder
+// and through the real submit path (which reads GGML_GAUDI_SCAL_PASS_SPLIT per
+// pass, like the barrier knob). The env is ON for unset / empty / any value but
+// exactly "0".
+TEST_F(ScalStreamTest, ScalTpcPassSplitOffRefusesTwenty) {
+    EXPECT_TRUE(scal_pass_opts{}.split);  // default ON
+
+    constexpr uint64_t base = 0x10000u;
+    scal_pass_chunk    chunks[20];
+    for (uint32_t i = 0; i < 20; i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(0) };  // 20 lists
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;
+    opts.split          = false;
+
+    std::vector<uint8_t> area(SCAL_PASS_DEFAULT_AREA, 0);
+    std::vector<uint8_t> program(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
+    std::fill(area.begin(), area.end(), 0xA5);
+    std::fill(program.begin(), program.end(), 0xA5);
+    std::string err;
+    EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_build(chunks, 20, opts, area.data(), (uint32_t) area.size(),
+                                                  0x90010000u, program.data(), (uint32_t) program.size(), nullptr,
+                                                  &err));
+    EXPECT_NE(err.find("exceeds one"), std::string::npos) << err;
+    EXPECT_NE(err.find("264"), std::string::npos) << err;  // 24 + 20*12
+    EXPECT_EQ(area[0], 0xA5u);     // no list written
+    EXPECT_EQ(program[0], 0xA5u);  // no program written
+
+    // The env path: one CB reused by all 20 chunks, the ECB list home (no shim).
+    uint8_t  src[16] = {};
+    uint8_t  dst[16] = {};
+    uint64_t cb_handle = 0;
+    ASSERT_EQ(hlthunk_request_command_buffer(fd, 64, &cb_handle), 0);
+    uint64_t cb_va = 0;
+    ASSERT_EQ(hlthunk_get_mapped_cb_device_va_by_handle(fd, cb_handle, &cb_va), 0);
+    cb::builder b;
+    b.lin_dma((uint64_t) (uintptr_t) src, (uint64_t) (uintptr_t) dst, sizeof(src));
+    memcpy((void *) (uintptr_t) cb_handle, b.bytes().data(), b.bytes().size());
+    const uint32_t cb_bytes = (uint32_t) b.bytes().size();
+    scal_pass_chunk many[20];
+    for (uint32_t i = 0; i < 20; i++) {
+        many[i] = { cb_va, cb_bytes, tpc_qid(0) };
+    }
+    scal_pass_opts sub{};
+    sub.recipe_base_va = cb_va;
+    sub.expected_delta = 0;
+    sub.timeout_us     = 1000;
+    sub.list_home      = scal_pass_list_home::ecb_area;
+
+    // exactly "0" -> off -> the pre-Item-38 refusal, before any submit
+    setenv("GGML_GAUDI_SCAL_PASS_SPLIT", "0", 1);
+    err.clear();
+    EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, many, 20, sub, &err));
+    EXPECT_NE(err.find("exceeds one"), std::string::npos) << err;
+    EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
+    EXPECT_EQ(api.count(), 0u);
+
+    // unset / empty / "1" / an unknown value -> ON -> 20 lists fit 2 programs
+    auto splits_two = [&](const char * value) {
+        if (value == nullptr) {
+            unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
+        } else {
+            setenv("GGML_GAUDI_SCAL_PASS_SPLIT", value, 1);
+        }
+        scal_tpc_pass_plan p{};
+        std::string        e;
+        EXPECT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, many, 20, sub, &e, &p)) << e;
+        EXPECT_EQ(p.n_programs, 2u) << "value " << (value != nullptr ? value : "(unset)");
+        EXPECT_EQ(p.program_dispatches[0], 19u);
+        EXPECT_EQ(p.program_dispatches[1], 1u);
+    };
+    splits_two(nullptr);  // unset -> on (the default)
+    splits_two("");       // empty -> on
+    splits_two("1");      // any value but "0" -> on
+    splits_two("bogus");  // unknown -> on (never off)
+    unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
+}
+
+// (e5) h1317 Item 38: the pass's LIST AREA, not the single-program window, is
+// the ceiling. 10 lists fit one program, so only the area can refuse: give it 9
+// pairs and the new, named refusal fires before anything is written. Through the
+// real submit the ECB home is 64 KiB (128 pairs), so 129 lists are refused by
+// the same message and nothing is submitted.
+TEST_F(ScalStreamTest, ScalTpcPassSplitAreaRefusal) {
+    constexpr uint64_t base = 0x10000u;
+    scal_pass_chunk    chunks[10];
+    for (uint32_t i = 0; i < 10; i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(0) };  // 10 lists
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;
+    opts.split          = true;
+
+    std::vector<uint8_t> area(9 * SCAL_PASS_LIST_PAIR_BYTES, 0);  // 9 pairs, needs 10
+    std::vector<uint8_t> program(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
+    std::fill(area.begin(), area.end(), 0xA5);
+    std::fill(program.begin(), program.end(), 0xA5);
+    std::string err;
+    EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_build(chunks, 10, opts, area.data(), (uint32_t) area.size(),
+                                                  0x90010000u, program.data(), (uint32_t) program.size(), nullptr,
+                                                  &err));
+    EXPECT_NE(err.find("list area holds"), std::string::npos) << err;
+    EXPECT_NE(err.find("10 lists"), std::string::npos) << err;
+    EXPECT_NE(err.find("5120"), std::string::npos) << err;        // 10 * 512
+    EXPECT_NE(err.find("4608"), std::string::npos) << err;        // the 9-pair area
+    EXPECT_EQ(area[0], 0xA5u);     // no list written
+    EXPECT_EQ(program[0], 0xA5u);  // no program written
+
+    // submit path: 129 lists exceed the 64 KiB (128-pair) ECB home.
+    uint8_t  src[16] = {};
+    uint8_t  dst[16] = {};
+    uint64_t cb_handle = 0;
+    ASSERT_EQ(hlthunk_request_command_buffer(fd, 64, &cb_handle), 0);
+    uint64_t cb_va = 0;
+    ASSERT_EQ(hlthunk_get_mapped_cb_device_va_by_handle(fd, cb_handle, &cb_va), 0);
+    cb::builder b;
+    b.lin_dma((uint64_t) (uintptr_t) src, (uint64_t) (uintptr_t) dst, sizeof(src));
+    memcpy((void *) (uintptr_t) cb_handle, b.bytes().data(), b.bytes().size());
+    std::vector<scal_pass_chunk> many(129, scal_pass_chunk{ cb_va, (uint32_t) b.bytes().size(), tpc_qid(0) });
+    scal_pass_opts               sub{};
+    sub.recipe_base_va = cb_va;
+    sub.expected_delta = 0;
+    sub.timeout_us     = 1000;
+    sub.list_home      = scal_pass_list_home::ecb_area;
+    err.clear();
+    EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, many.data(), many.size(), sub, &err));
+    EXPECT_NE(err.find("list area holds"), std::string::npos) << err;
+    EXPECT_NE(err.find("129 lists"), std::string::npos) << err;
+    EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
+    EXPECT_EQ(api.count(), 0u);
+}
+
+// (e6) h1317 Item 38: every pre-Item-38 shape is unchanged. A 5-list pass fits
+// one window, so split ON produces exactly ONE program, byte-identical to the
+// split-OFF build (program and list area), with program_bytes == the single
+// program's size and max_program_bytes == program_bytes.
+TEST_F(ScalStreamTest, ScalTpcPassSplitSingleProgramUnchanged) {
+    constexpr uint64_t base = 0x10000u;
+    scal_pass_chunk    chunks[5];
+    for (uint32_t i = 0; i < 5; i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(0) };  // 5 lists
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;
+    opts.split          = true;
+    opts.list_end       = scal_pass_list_end::switch_cq;
+
+    std::vector<uint8_t> on_area(SCAL_PASS_DEFAULT_AREA, 0), off_area(SCAL_PASS_DEFAULT_AREA, 0);
+    std::vector<uint8_t> on_prog(SCAL_PASS_MAX_PROGRAM_STAGE, 0), off_prog(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
+    scal_tpc_pass_plan   on_plan, off_plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 5, opts, on_area.data(), (uint32_t) on_area.size(),
+                                                 0x90010000u, on_prog.data(), (uint32_t) on_prog.size(), &on_plan,
+                                                 &err)) << err;
+    scal_pass_opts off_opts = opts;
+    off_opts.split          = false;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 5, off_opts, off_area.data(), (uint32_t) off_area.size(),
+                                                 0x90010000u, off_prog.data(), (uint32_t) off_prog.size(), &off_plan,
+                                                 &err)) << err;
+
+    ASSERT_EQ(on_plan.n_programs, 1u);
+    EXPECT_EQ(on_plan.program_offset[0], 0u);
+    EXPECT_EQ(on_plan.program_bytes, 24u + 5u * 12u);  // 84
+    EXPECT_EQ(on_plan.program_size[0], on_plan.program_bytes);
+    EXPECT_EQ(on_plan.max_program_bytes, on_plan.program_bytes);
+    EXPECT_EQ(on_plan.program_bytes, off_plan.program_bytes);
+    EXPECT_EQ(memcmp(on_prog.data(), off_prog.data(), on_plan.program_bytes), 0);
+    EXPECT_EQ(on_area, off_area);
 }
 
 // (e2) h1313: the shape the launcher hook hands the unit — a decode pass's

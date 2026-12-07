@@ -131,6 +131,15 @@ bool pass_adds_barriers() {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
+// h1317 Item 38: GGML_GAUDI_SCAL_PASS_SPLIT lets a pass be scheduled as several
+// one-window programs. ON when unset, empty, or any value EXCEPT exactly "0" (a
+// string compare, not env_on, so "0" is the only OFF); off keeps the
+// pre-Item-38 single program and its refusal byte for byte. Read per submit.
+bool pass_splits() {
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_SPLIT");
+    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+}
+
 // h1317 Item 29/30: GGML_GAUDI_SCAL_PASS_LIST_END selects the NOP that ends each
 // static list. Unset / empty / "switch" -> Synapse's switch_cq=1 end
 // (ecb::build_static_ecb_list_2chunk), the DEFAULT that completes the pass;
@@ -274,31 +283,67 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         // h1317 Item 26: with the barrier bracket on, each dispatch carries an
         // ALLOC_BARRIER_V2 before it and a DISPATCH_BARRIER after it (32 B per
         // list); off, the bare 12-B dispatch is the only per-list byte.
-        const uint64_t per_list_bytes =
+        const uint32_t per_list_bytes =
             o.barrier_bracket ? SCAL_PASS_BRACKET_BYTES : SCAL_PASS_DISPATCH_BYTES;
-        const uint64_t prog_bytes = SCAL_PASS_UPDATE_BYTES + SCAL_PASS_NOP_BYTES +
-                                    per_list_bytes * n_lists;
-        // ---- 4 (checked before writing) the one-chunk program -------------
-        if (prog_bytes > SCAL_PASS_PROGRAM_LIMIT) {
-            return refusef(err,
-                           "pass needs %u launches -> scheduler program %llu B exceeds one %u-B chunk (%s; at most "
-                           "%u dispatches%s; a multi-chunk program faults the card)",
-                           n_lists, (unsigned long long) prog_bytes, SCAL_PASS_PROGRAM_LIMIT,
-                           o.barrier_bracket ? "alloc+dispatch barrier per dispatch" : "barrier-less",
-                           o.barrier_bracket ? SCAL_PASS_MAX_DISPATCHES_BRACKETED : SCAL_PASS_MAX_DISPATCHES,
-                           o.barrier_bracket ? " with the barrier bracket" : "");
-        }
-        if (prog_bytes > program_capacity) {
-            return refusef(err, "scheduler program %llu B does not fit the caller's %u-B buffer",
-                           (unsigned long long) prog_bytes, program_capacity);
-        }
-        const uint64_t area_bytes = (uint64_t) n_lists * SCAL_PASS_LIST_PAIR_BYTES;
-        if (area_bytes > list_area_bytes) {
-            return refusef(err,
-                           "pass needs %u list pairs (%llu B) but the list area holds %u B (%u pairs) — no "
-                           "truncation",
-                           n_lists, (unsigned long long) area_bytes, list_area_bytes,
-                           list_area_bytes / SCAL_PASS_LIST_PAIR_BYTES);
+        const uint32_t header_bytes = SCAL_PASS_UPDATE_BYTES + SCAL_PASS_NOP_BYTES;  // recipe update + sched NOP
+        const uint64_t area_bytes   = (uint64_t) n_lists * SCAL_PASS_LIST_PAIR_BYTES;
+
+        // ---- 4. decide the program grouping BEFORE writing anything --------
+        // h1317 Item 38. With split OFF this is the pre-Item-38 single program
+        // and its refusal (byte for byte, including the check order). With split
+        // ON the list indices are cut into consecutive groups whose program fits
+        // one 256-B window: the largest group g is the one with
+        // header + g * per_list <= 256 (19 barrier-less, 7 bracketed).
+        uint32_t per_group        = n_lists;
+        uint32_t n_programs       = 1;
+        uint64_t total_prog_bytes = (uint64_t) header_bytes + (uint64_t) per_list_bytes * n_lists;
+        if (!o.split) {
+            if (total_prog_bytes > SCAL_PASS_PROGRAM_LIMIT) {
+                return refusef(err,
+                               "pass needs %u launches -> scheduler program %llu B exceeds one %u-B chunk (%s; at most "
+                               "%u dispatches%s; a multi-chunk program faults the card)",
+                               n_lists, (unsigned long long) total_prog_bytes, SCAL_PASS_PROGRAM_LIMIT,
+                               o.barrier_bracket ? "alloc+dispatch barrier per dispatch" : "barrier-less",
+                               o.barrier_bracket ? SCAL_PASS_MAX_DISPATCHES_BRACKETED : SCAL_PASS_MAX_DISPATCHES,
+                               o.barrier_bracket ? " with the barrier bracket" : "");
+            }
+            if (total_prog_bytes > program_capacity) {
+                return refusef(err, "scheduler program %llu B does not fit the caller's %u-B buffer",
+                               (unsigned long long) total_prog_bytes, program_capacity);
+            }
+            if (area_bytes > list_area_bytes) {
+                return refusef(err,
+                               "pass needs %u list pairs (%llu B) but the list area holds %u B (%u pairs) — no "
+                               "truncation",
+                               n_lists, (unsigned long long) area_bytes, list_area_bytes,
+                               list_area_bytes / SCAL_PASS_LIST_PAIR_BYTES);
+            }
+        } else {
+            const uint32_t group_max = (SCAL_PASS_PROGRAM_LIMIT - header_bytes) / per_list_bytes;
+            // The LIST AREA is the ceiling now (both homes are 64 KiB = 128
+            // pairs). Refuse before writing: a list may not be truncated or split
+            // across the area, and a pass that needs more is out of contract.
+            if (area_bytes > list_area_bytes) {
+                return refusef(err,
+                               "pass needs %u lists (%llu B of list pairs) but this pass's list area holds %u B "
+                               "(%u pairs); a list cannot be truncated or split across the area — refusing",
+                               n_lists, (unsigned long long) area_bytes, list_area_bytes,
+                               list_area_bytes / SCAL_PASS_LIST_PAIR_BYTES);
+            }
+            per_group  = group_max;
+            n_programs = (n_lists + group_max - 1) / group_max;
+            if (n_programs > SCAL_PASS_MAX_PROGRAMS) {
+                return refusef(err,
+                               "pass needs %u lists -> %u scheduler programs, more than the %u-program plan "
+                               "(list area %u B)",
+                               n_lists, n_programs, SCAL_PASS_MAX_PROGRAMS, list_area_bytes);
+            }
+            total_prog_bytes = (uint64_t) n_programs * header_bytes + (uint64_t) per_list_bytes * n_lists;
+            if (total_prog_bytes > program_capacity) {
+                return refusef(err,
+                               "pass needs %u scheduler programs (%llu B) but the caller's program buffer holds %u B",
+                               n_programs, (unsigned long long) total_prog_bytes, program_capacity);
+            }
         }
 
         // ---- 3. build every list pair (256-B dynamic + 256-B static) ------
@@ -350,87 +395,132 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             desc_total += nd;
         }
 
-        // ---- 4. emit ONE scheduler program ---------------------------------
+        // ---- 4. emit the scheduler program(s) ------------------------------
+        // h1317 Item 38: every program starts at its OWN byte offset 0 and is at
+        // most one 256-B window. The programs are written back to back into the
+        // caller's buffer; the submit queues them in order on the same stream.
+        // Cross-program order rests on each engine executing ITS OWN lists in
+        // FIFO order (a list carries at most one descriptor per engine and the
+        // groups are consecutive list ranges), so per-engine order is the array
+        // order with NO barrier between programs. The publish, closer-wait and
+        // closer-signal chunks are the last chunks of the array, and grouping
+        // keeps list order, so they are in the LAST program by construction. A
+        // program that would cross a 256-B window inside the stream's command
+        // buffer is padded by the stream (submit_packet / submit_vendor_program),
+        // never by this unit: each program here is one self-contained <=256-B
+        // window.
         const uint64_t base = o.recipe_base_va;
         const uint8_t  idx[1] = { (uint8_t) kRecipeIndex };
         const uint8_t  grp[1] = { (uint8_t) SCHED_GROUP_TPC_COMPUTE };
-        uint32_t       w = sched_write_update_recipe_base(program, &base, idx, 1, 1, grp);
-        if (w != SCAL_PASS_UPDATE_BYTES) {
-            return refuse(err, "recipe-base update build failed");
-        }
-        // The sched NOP scal carries after the recipe update (0x00000025).
-        const uint32_t nop = sched_nop_word(1);
-        std::memcpy(program + w, &nop, 4);
-        const uint32_t zero = 0;
-        std::memcpy(program + w + 4, &zero, 4);
-        w += SCAL_PASS_NOP_BYTES;
-        for (uint32_t l = 0; l < n_lists; l++) {
-            const uint32_t dyn_core = list_area_core_addr + l * SCAL_PASS_LIST_PAIR_BYTES;
-            // h1317 Item 26: the vendor's per-launch alloc barrier, IDENTICAL in
-            // shape and value to the card-proven raw-dispatch builder
-            // (gaudi-scal-stream.cpp:895-911 with a TPC qid: comp_group_index 0 =
-            // compute_completion_queue0, target 25 = 24 TPC engines + force_order,
-            // alloc+release in the same packet, one group = SCHED_GROUP_TPC_COMPUTE,
-            // no b2b fence, mcid degrade 1 / discard 0 as production's captured
-            // program). OFF keeps every following byte as before.
-            if (o.barrier_bracket) {
-                ecb::alloc_barrier abar{};
-                abar.comp_group_index      = 0;
-                abar.target_value          = SCAL_PASS_TPC_BARRIER_TARGET;
-                abar.rel_so_set            = 1;
-                abar.allocate_so_set       = 1;
-                abar.b2b_exec_with_no_fence = 0;
-                abar.num_engine_group_type = 1;
-                abar.engine_group_type[0]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
-                abar.degrade_mcid_count    = 1;
-                abar.discard_mcid_count    = 0;
-                const uint32_t na = ecb::build_alloc_barrier_v2(program + w, program_capacity - w, abar);
-                if (na == 0) {
-                    return refuse(err, "alloc barrier build failed");
-                }
-                w += na;
+        uint32_t       l_begin = 0;
+        uint64_t       prog_off = 0;
+        uint32_t       max_prog = 0;
+        for (uint32_t p = 0; p < n_programs; p++) {
+            const uint32_t g = (l_begin + per_group <= n_lists) ? per_group : (n_lists - l_begin);
+            const uint64_t pbytes = (uint64_t) header_bytes + (uint64_t) per_list_bytes * g;
+            if (prog_off + pbytes > program_capacity) {
+                return refusef(err, "scheduler program %u (%llu B) does not fit the caller's %u-B buffer", p,
+                               (unsigned long long) pbytes, program_capacity);
             }
-            uint32_t *     dw       = reinterpret_cast<uint32_t *>(program + w);
-            dw[0] = sched_dispatch_ecb_list_word0(SCHED_GROUP_TPC_COMPUTE, /*single_static_chunk=*/true,
-                                                  /*single_dynamic_chunk=*/true, /*cmpt_stream_index=*/0,
-                                                  /*use_gc_nop=*/false);
-            dw[1] = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, /*eng_offset=*/0);
-            // The E1/proven high-24 wire position of the 256-B dynamic address.
-            dw[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
-            w += SCAL_PASS_DISPATCH_BYTES;
-            // h1317 Item 26: the vendor's per-launch dispatch barrier, one group
-            // (SCHED_GROUP_TPC_COMPUTE) and no watchdog (the production TDR value
-            // is not ours; scal_stream_compute.cpp:200 emits 0 when TDR is off).
-            if (o.barrier_bracket) {
-                ecb::dispatch_barrier dbar{};
-                dbar.watchdog              = 0;
-                dbar.num_engine_group_type = 1;
-                dbar.engine_group_type[0]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
-                const uint32_t nd = ecb::build_dispatch_barrier(program + w, program_capacity - w, dbar);
-                if (nd == 0) {
-                    return refuse(err, "dispatch barrier build failed");
-                }
-                w += nd;
+            uint8_t * pp = program + prog_off;
+            uint32_t  w  = sched_write_update_recipe_base(pp, &base, idx, 1, 1, grp);
+            if (w != SCAL_PASS_UPDATE_BYTES) {
+                return refuse(err, "recipe-base update build failed");
             }
+            // The sched NOP scal carries after the recipe update (0x00000025).
+            const uint32_t nop = sched_nop_word(1);
+            std::memcpy(pp + w, &nop, 4);
+            const uint32_t zero = 0;
+            std::memcpy(pp + w + 4, &zero, 4);
+            w += SCAL_PASS_NOP_BYTES;
+            for (uint32_t k = 0; k < g; k++) {
+                const uint32_t l        = l_begin + k;
+                const uint32_t dyn_core = list_area_core_addr + l * SCAL_PASS_LIST_PAIR_BYTES;
+                // h1317 Item 26: the vendor's per-launch alloc barrier, IDENTICAL
+                // in shape and value to the card-proven raw-dispatch builder
+                // (gaudi-scal-stream.cpp:895-911 with a TPC qid: comp_group_index 0
+                // = compute_completion_queue0, target 25 = 24 TPC engines +
+                // force_order, alloc+release in the same packet, one group =
+                // SCHED_GROUP_TPC_COMPUTE, no b2b fence, mcid degrade 1 / discard
+                // 0 as production's captured program). OFF keeps every following
+                // byte as before.
+                if (o.barrier_bracket) {
+                    ecb::alloc_barrier abar{};
+                    abar.comp_group_index       = 0;
+                    abar.target_value           = SCAL_PASS_TPC_BARRIER_TARGET;
+                    abar.rel_so_set             = 1;
+                    abar.allocate_so_set        = 1;
+                    abar.b2b_exec_with_no_fence = 0;
+                    abar.num_engine_group_type  = 1;
+                    abar.engine_group_type[0]   = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+                    abar.degrade_mcid_count     = 1;
+                    abar.discard_mcid_count     = 0;
+                    const uint32_t na = ecb::build_alloc_barrier_v2(
+                        pp + w, program_capacity - (uint32_t) (prog_off + w), abar);
+                    if (na == 0) {
+                        return refuse(err, "alloc barrier build failed");
+                    }
+                    w += na;
+                }
+                uint32_t * dw = reinterpret_cast<uint32_t *>(pp + w);
+                dw[0] = sched_dispatch_ecb_list_word0(SCHED_GROUP_TPC_COMPUTE, /*single_static_chunk=*/true,
+                                                      /*single_dynamic_chunk=*/true, /*cmpt_stream_index=*/0,
+                                                      /*use_gc_nop=*/false);
+                dw[1] = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, /*eng_offset=*/0);
+                // The E1/proven high-24 wire position of the 256-B dynamic address.
+                dw[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
+                w += SCAL_PASS_DISPATCH_BYTES;
+                // h1317 Item 26: the vendor's per-launch dispatch barrier, one
+                // group (SCHED_GROUP_TPC_COMPUTE) and no watchdog (the production
+                // TDR value is not ours; scal_stream_compute.cpp:200 emits 0 when
+                // TDR is off).
+                if (o.barrier_bracket) {
+                    ecb::dispatch_barrier dbar{};
+                    dbar.watchdog              = 0;
+                    dbar.num_engine_group_type = 1;
+                    dbar.engine_group_type[0]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+                    const uint32_t nd = ecb::build_dispatch_barrier(
+                        pp + w, program_capacity - (uint32_t) (prog_off + w), dbar);
+                    if (nd == 0) {
+                        return refuse(err, "dispatch barrier build failed");
+                    }
+                    w += nd;
+                }
+            }
+            if ((uint64_t) w != pbytes) {
+                return refusef(err, "scheduler program %u size mismatch (%u built, %llu planned)", p, w,
+                               (unsigned long long) pbytes);
+            }
+            if (plan != nullptr) {
+                plan->program_offset[p]     = (uint32_t) prog_off;
+                plan->program_size[p]       = w;
+                plan->program_dispatches[p] = g;
+            }
+            if (w > max_prog) {
+                max_prog = w;
+            }
+            prog_off += pbytes;
+            l_begin += g;
         }
-        if (w != prog_bytes) {
-            return refusef(err, "scheduler program size mismatch (%u built, %llu planned)", w,
-                           (unsigned long long) prog_bytes);
+        if (l_begin != n_lists) {
+            return refusef(err, "scheduler program grouping fault (%u of %u lists covered)", l_begin, n_lists);
         }
 
         if (plan != nullptr) {
-            plan->n_lists       = n_lists;
-            plan->n_descriptors = desc_total;
-            plan->program_bytes = w;
-            plan->area_bytes    = (uint32_t) area_bytes;
+            plan->n_lists           = n_lists;
+            plan->n_descriptors     = desc_total;
+            plan->program_bytes     = (uint32_t) prog_off;  // the SUM across programs
+            plan->area_bytes        = (uint32_t) area_bytes;
+            plan->n_programs        = n_programs;
+            plan->max_program_bytes = max_prog;
             // The pure builder writes to the caller's buffer; report the home
             // the caller asked for. The submit path overrides this with the
             // effective home and the bytes it actually staged.
-            plan->list_home     = o.list_home;
-            plan->staged_bytes  = 0;
+            plan->list_home         = o.list_home;
+            plan->staged_bytes      = 0;
             // h1317 Item 31: report the end the build used so the per-pass trace
             // line can name it on every path.
-            plan->list_end      = o.list_end;
+            plan->list_end          = o.list_end;
         }
     }
     return true;
@@ -456,12 +546,12 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
 
     // Validate/build FIRST: a refused pass writes no list, stages nothing,
     // registers no ring, reads no sync object and submits nothing. For the
-    // scal-DRAM home the lists are built into this stack stage. The one-chunk
-    // program ceiling caps an acceptable pass at SCAL_PASS_MAX_DISPATCHES (19)
-    // list pairs, so the stage is the largest area the builder can accept and
-    // there is no per-pass allocation.
-    uint8_t program[SCAL_PASS_PROGRAM_LIMIT] = {};
-    uint8_t list_stage[SCAL_PASS_MAX_DISPATCHES * SCAL_PASS_LIST_PAIR_BYTES] = {};
+    // scal-DRAM home the lists are built into a heap stage sized to the home:
+    // Item 38 raised that cap from the 19-pair single-program limit to the
+    // home's SCAL_PASS_MAX_LISTS (128) pairs. The program stage holds every
+    // split program back to back (SCAL_PASS_MAX_PROGRAM_STAGE).
+    uint8_t              program[SCAL_PASS_MAX_PROGRAM_STAGE] = {};
+    std::vector<uint8_t> list_stage;
 
     uint8_t * list_area       = nullptr;
     uint32_t  list_area_bytes = 0;
@@ -494,19 +584,21 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         if (!ss->list_home(SCAL_PASS_DEFAULT_AREA, &list_area_va, &list_area_core, err)) {
             return false;  // list_home named and logged the reason
         }
-        list_area       = list_stage;
-        list_area_bytes = sizeof(list_stage);
+        list_stage.assign(SCAL_PASS_DEFAULT_AREA, 0);
+        list_area       = list_stage.data();
+        list_area_bytes = (uint32_t) list_stage.size();
     }
 
-    // h1317 Item 26 / Item 29: the program-shape knobs are per-pass decisions
-    // read here, so the pure builder stays env-free and the caller's opts are
-    // not mutated.
+    // h1317 Item 26 / Item 29 / Item 38: the program-shape knobs are per-pass
+    // decisions read here, so the pure builder stays env-free and the caller's
+    // opts are not mutated.
     const scal_pass_list_end list_end = pass_list_end();
     const bool               cpu_all  = pass_cpu_all();
     scal_pass_opts build_opts  = o;
     build_opts.barrier_bracket = pass_adds_barriers();
     build_opts.list_end        = list_end;
     build_opts.cpu_all         = cpu_all;
+    build_opts.split           = pass_splits();
     // h1317 Item 29 / Item 31: engagement proof — ONE line at pass init when
     // either new knob is non-default. Nothing is printed on the default path.
     if (list_end != scal_pass_list_end::switch_cq || cpu_all) {
@@ -528,7 +620,7 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         if (sc == nullptr) {  // the check above passed; this is unreachable
             return refusef(err, "list home scal_dram: the scal copy transport is unavailable at the stage");
         }
-        if (!sc->h2d(list_area_va, list_stage, plan.area_bytes)) {
+        if (!sc->h2d(list_area_va, list_stage.data(), plan.area_bytes)) {
             return refusef(err, "list home scal_dram: staging %u B to va 0x%llx failed", plan.area_bytes,
                            (unsigned long long) list_area_va);
         }
@@ -578,26 +670,51 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         }
     }
 
-    if (route == scal_pass_route::vendor) {
-        // The vendor route: lay the program at the compute0 command buffer's
-        // cumulative pi and call scal_stream_submit (SCAL_STREAM's own API). It
-        // neither registers the raw ring nor rings the ACP PI doorbell.
-        std::string vendor_err;
-        if (!ss->submit_vendor_program(program, plan.program_bytes, &vendor_err)) {
-            return refusef(err, "vendor compute0 submit failed: %s",
-                           vendor_err.empty() ? "(no reason reported)" : vendor_err.c_str());
-        }
-    } else {
-        std::string submit_err;
-        if (!ss->submit_packet(program, plan.program_bytes, &submit_err)) {
-            return refusef(err, "scal submit failed: %s",
-                           submit_err.empty() ? "(no reason reported)" : submit_err.c_str());
+    // h1317 Item 38: queue every program of the pass on the same stream, in
+    // order, with no wait and no other operation between them (the completion
+    // seed above was read ONCE, before the first). The list area was staged once,
+    // above; each program is self-contained (<=256 B, its own recipe update), and
+    // a program that would straddle a 256-B window in the stream's command buffer
+    // is padded by the STREAM, never here. A failure after an earlier program was
+    // accepted leaves a PARTLY submitted pass; report that by name.
+    for (uint32_t p = 0; p < plan.n_programs; p++) {
+        const uint8_t * prog      = program + plan.program_offset[p];
+        const uint32_t  prog_bytes = plan.program_size[p];
+        if (route == scal_pass_route::vendor) {
+            // The vendor route: lay the program at the compute0 command buffer's
+            // cumulative pi and call scal_stream_submit (SCAL_STREAM's own API).
+            // It neither registers the raw ring nor rings the ACP PI doorbell.
+            std::string vendor_err;
+            if (!ss->submit_vendor_program(prog, prog_bytes, &vendor_err)) {
+                if (p == 0) {
+                    return refusef(err, "vendor compute0 submit failed: %s",
+                                   vendor_err.empty() ? "(no reason reported)" : vendor_err.c_str());
+                }
+                return refusef(err,
+                               "vendor compute0 submit failed at program %u of %u — the pass is PARTLY "
+                               "SUBMITTED (%u of %u programs queued): %s",
+                               p, plan.n_programs, p, plan.n_programs,
+                               vendor_err.empty() ? "(no reason reported)" : vendor_err.c_str());
+            }
+        } else {
+            std::string submit_err;
+            if (!ss->submit_packet(prog, prog_bytes, &submit_err)) {
+                if (p == 0) {
+                    return refusef(err, "scal submit failed: %s",
+                                   submit_err.empty() ? "(no reason reported)" : submit_err.c_str());
+                }
+                return refusef(err,
+                               "scal submit failed at program %u of %u — the pass is PARTLY SUBMITTED "
+                               "(%u of %u programs queued): %s",
+                               p, plan.n_programs, p, plan.n_programs,
+                               submit_err.empty() ? "(no reason reported)" : submit_err.c_str());
+            }
         }
     }
-    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches, program %u B, lists %u B home=%s staged=%u B "
-                   "via %s%s%s\n",
-                   plan.n_lists, plan.program_bytes, plan.area_bytes, scal_pass_list_home_name(plan.list_home),
-                   plan.staged_bytes, scal_pass_route_name(plan.route),
+    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches in %u program(s), %u B total, lists %u B "
+                   "home=%s staged=%u B via %s%s%s\n",
+                   plan.n_lists, plan.n_programs, plan.program_bytes, plan.area_bytes,
+                   scal_pass_list_home_name(plan.list_home), plan.staged_bytes, scal_pass_route_name(plan.route),
                    plan.stream_name[0] != '\0' ? " " : "", plan.stream_name);
 
     if (o.expected_delta == 0) {

@@ -134,6 +134,18 @@ struct scal_pass_opts {
     // pass); a pass that names more than one engine is left unchanged and says
     // so — 24 engines must never each run a partition-specific command buffer.
     bool                cpu_all = false;
+    // h1317 Item 38: schedule the pass as SEVERAL one-window programs when its
+    // list count does not fit one 256-B scheduler window. The lists themselves
+    // are unchanged (all laid out in the list area, list l at
+    // l * SCAL_PASS_LIST_PAIR_BYTES); the list indices are cut into consecutive
+    // groups whose program fits one window and the submit queues one program per
+    // group on the same stream with no wait between them.
+    // GGML_GAUDI_SCAL_PASS_SPLIT is read per submit (like BARRIERS): unset /
+    // empty / anything except exactly "0" -> on (the default); exactly "0" ->
+    // off, which keeps the pre-Item-38 single program and its refusal byte for
+    // byte (the A/B control). The struct default governs a pure build; the
+    // submit overrides it from the env.
+    bool                split = true;
 };
 
 // The one-chunk scheduler-program contract. 256 B is the firmware's window; a
@@ -169,9 +181,30 @@ constexpr uint32_t SCAL_PASS_TPC_BARRIER_TARGET = 25;
 constexpr uint32_t SCAL_PASS_LIST_PAIR_BYTES  = 512;
 constexpr uint32_t SCAL_PASS_DEFAULT_AREA     = 0x10000;  // 64 KiB -> 128 pairs
 
+// h1317 Item 38: once a pass may be split across several one-window programs,
+// the LIST AREA is the ceiling, not the single program. Both homes are 64 KiB
+// (SCAL_PASS_DEFAULT_AREA for scal-DRAM, scal_stream::ecb_area_size() for the
+// ECB area), so a pass holds at most 128 lists. The smallest group a split
+// program may carry is the bracketed window's 7 dispatches, so a full 128-list
+// pass needs at most ceil(128 / 7) = 19 programs.
+constexpr uint32_t SCAL_PASS_MAX_LISTS =
+    SCAL_PASS_DEFAULT_AREA / SCAL_PASS_LIST_PAIR_BYTES;  // 128
+constexpr uint32_t SCAL_PASS_MAX_PROGRAMS =
+    (SCAL_PASS_MAX_LISTS + SCAL_PASS_MAX_DISPATCHES_BRACKETED - 1) /
+    SCAL_PASS_MAX_DISPATCHES_BRACKETED;  // 19
+// Every program carries its own 24-B header (recipe update + sched NOP) and each
+// list contributes at most the 32 B bracketed dispatch (12 barrier-less). With
+// one list per program as the worst case, the total is bounded by
+// SCAL_PASS_MAX_LISTS * (header + bracket); this is the submit's staging size.
+constexpr uint32_t SCAL_PASS_MAX_PROGRAM_STAGE =
+    SCAL_PASS_MAX_LISTS * (SCAL_PASS_UPDATE_BYTES + SCAL_PASS_NOP_BYTES + SCAL_PASS_BRACKET_BYTES);  // 7168 B
+
 struct scal_tpc_pass_plan {
-    uint32_t n_lists       = 0;  // per-launch lists == dispatches in the program
+    uint32_t n_lists       = 0;  // per-launch lists == dispatches across all programs
     uint32_t n_descriptors = 0;  // total chunks carried (== n on success)
+    // h1317 Item 38: the SUM of every scheduled program's bytes. It is identical
+    // to the single program's size when n_programs == 1, i.e. every pre-Item-38
+    // shape is unchanged. n_lists is still the total list/dispatch count.
     uint32_t program_bytes = 0;
     uint32_t area_bytes    = 0;  // n_lists * SCAL_PASS_LIST_PAIR_BYTES
     // h1317: the home the submit actually used, and how many bytes it staged
@@ -191,13 +224,27 @@ struct scal_tpc_pass_plan {
     // h1317 Item 31: the end the build used (switch_cq by default, pad under the
     // A/B control), so the per-pass trace line can name it on every path.
     scal_pass_list_end list_end = scal_pass_list_end::switch_cq;
+    // h1317 Item 38: the program split. n_programs == 1 is every pre-Item-38
+    // shape (and every pass whose lists fit one 256-B window). program_offset[p]
+    // is program p's byte offset in the builder's `program` buffer (each program
+    // starts at its OWN internal offset 0), program_size[p] its bytes (<= 256),
+    // program_dispatches[p] the consecutive lists it dispatches (the sum is
+    // n_lists), and max_program_bytes the largest single program (== program_bytes
+    // when n_programs == 1).
+    uint32_t n_programs       = 1;
+    uint32_t max_program_bytes = 0;
+    uint32_t program_offset[SCAL_PASS_MAX_PROGRAMS]     = {};
+    uint32_t program_size[SCAL_PASS_MAX_PROGRAMS]       = {};
+    uint32_t program_dispatches[SCAL_PASS_MAX_PROGRAMS] = {};
 };
 
-// Validate, group, build every list pair into `list_area` and the ONE scheduler
-// program into `program`. Pure: no device access, no submission — the host
-// test drives this directly. `list_area_core_addr` is the 32-bit core address
-// of list_area[0]. Returns false and a named reason (err) when anything is out
-// of contract; on false nothing is submitted and no list is written.
+// Validate, group, build every list pair into `list_area` and the scheduler
+// program(s) into `program` (one program when the lists fit one 256-B window, or
+// `o.split` cuts them into consecutive one-window programs). Pure: no device
+// access, no submission — the host test drives this directly.
+// `list_area_core_addr` is the 32-bit core address of list_area[0]. Returns
+// false and a named reason (err) when anything is out of contract; on false
+// nothing is submitted and no list is written.
 bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
                          uint8_t * list_area, uint32_t list_area_bytes, uint32_t list_area_core_addr,
                          uint8_t * program, uint32_t program_capacity, scal_tpc_pass_plan * plan,
@@ -207,9 +254,12 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
 // the list home from `o.list_home` (overridden to ecb_area by
 // GGML_GAUDI_SCAL_PASS_LIST_HOME=ecb), builds through scal_tpc_pass_build,
 // stages the lists into the scal-DRAM home when that home is selected, submits
-// the program (`raw_ring`: ONE submit_packet on our ccb ring; `vendor`: the
-// vendor's scal_stream_submit on compute0, selected by
-// GGML_GAUDI_SCAL_PASS_ROUTE=vendor), then polls `sob_addr` until it has gained
+// the program(s) (`raw_ring`: one submit_packet per program on our ccb ring;
+// `vendor`: one scal_stream_submit per program on compute0, selected by
+// GGML_GAUDI_SCAL_PASS_ROUTE=vendor). Item 38: GGML_GAUDI_SCAL_PASS_SPLIT
+// (default on) may cut the lists into several one-window programs, queued back
+// to back on the same stream with no wait between them; with split off there is
+// exactly one program, as before. Then polls `sob_addr` until it has gained
 // `expected_delta` (or `timeout_us` elapses; `expected_delta == 0` submits and
 // returns without waiting). Returns false with a named reason on any refusal or
 // timeout — including an unavailable operand shim or scal copy transport, which
