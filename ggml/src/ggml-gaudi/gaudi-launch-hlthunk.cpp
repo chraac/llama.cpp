@@ -4610,8 +4610,14 @@ class hlthunk_launcher final : public launcher {
         sd.k.tid[0][1]      = 1;
         sd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
+        // h1317 Item 17: sync-class launch (publish/tail signal) — the sync
+        // knob (or the op knob it follows) selects its tpc_cmd; an invalid
+        // value refuses the chunk by name.
+        if (!tpc::tpc_cmd_sync_ok()) {
+            return false;
+        }
         tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true);
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync());
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: publish chunk qid %u word 0x%llx\n", qid,
                           (unsigned long long) word_va);
@@ -5809,8 +5815,12 @@ class hlthunk_launcher final : public launcher {
         // order_nospin_ form is left exactly as it was).
         const bool     alt_wait = !order_nospin_ && (batch_publish_const_ || flush_kernel);
         const uint64_t wait_kva = alt_wait ? wk->device_addr : wait_idx_kernel_->device_addr;
+        // h1317 Item 17: sync-class launch (closer wait)
+        if (!tpc::tpc_cmd_sync_ok()) {
+            return false;
+        }
         tpc::build_program(b, wd, wait_kva, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true);
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync());
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: %s chunk qid %u words %u (idx at 0x%llx) publishes 0x%llx\n",
                           order_nospin_ ? "wait_nop" : "wait_idx",
@@ -5874,8 +5884,12 @@ class hlthunk_launcher final : public launcher {
         wd.k.tid[0][1]      = 1;
         wd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
+        // h1317 Item 17: sync-class launch (wait)
+        if (!tpc::tpc_cmd_sync_ok()) {
+            return false;
+        }
         tpc::build_program(b, wd, wait_kernel_->device_addr, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true);
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync());
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: wait chunk qid %u dep %u words %u at 0x%llx target 0x%llx\n",
                           qid, dep_op, rec.parts, (unsigned long long) rec.slots,

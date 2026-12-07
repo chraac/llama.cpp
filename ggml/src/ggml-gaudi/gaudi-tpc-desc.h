@@ -306,32 +306,37 @@ struct program_layout {
 // launch (card A/B: without it a large kernel is still running at CS time).
 // Returns the CB offsets of the fields a launcher re-points per partition (see
 // program_layout); callers that build a one-off program ignore the result.
-// h1317 Item 16: the launch-time tpc_cmd value, settable in production.
-//   unset / empty            -> 0x1F (today's bytes: the four invalidate bits
-//                               plus the icache-prefetch bit).
-//   exactly "0x0F"/"0x0f"/"15" -> 0x0F (Synapse's per-launch exec form), one
-//                               INFO line on the first program build.
-//   any other value          -> ONE named error and the launch is refused: a
-//                               program built with the knob defaults emits no
-//                               bytes, and every caller's size/refusal check
-//                               rejects the launch (the pass unit refuses a
-//                               zero-length command buffer by name). Never a
-//                               silent fallback to 0x1F.
-// The function-local static is parsed once, before the first program is built.
+// h1317 Item 16/17: the launch-time tpc_cmd value, split by launch class.
+//   OP launches (op chunks)      : GGML_GAUDI_TPC_CMD
+//   SYNC launches (publish/tail signal, wait, closer wait, closer signal):
+//                                  GGML_GAUDI_TPC_CMD_SYNC
+// For each knob: unset/empty -> 0x1F (the class's value; the sync class also
+// follows GGML_GAUDI_TPC_CMD when its own knob is unset, so with both unset
+// every launch is 0x1F byte for byte as before); exactly "0x0F"/"0x0f"/"15" ->
+// 0x0F for that class (one INFO line per class when a non-0x1F value is in
+// force); any other value -> ONE named error and the launch is refused (for
+// build_program's default: no bytes are emitted and the caller/unit refuses a
+// zero-length command buffer; the sync call sites pre-check `tpc_cmd_sync_ok`).
+// Never a silent fallback to 0x1F. The function-local statics are parsed once,
+// before the first program is built (trap 77).
 struct tpc_cmd_knob_state {
     bool     ok;      // false: an invalid value was seen (the error was printed)
-    bool     active;  // true: GGML_GAUDI_TPC_CMD selected a value
+    bool     active;  // true: a non-default value is in force for this class
     uint32_t value;   // 0x1F (default) or 0x0F (active)
 };
 
-inline const tpc_cmd_knob_state & tpc_cmd_knob() {
+inline bool tpc_cmd_knob_is_0f(const char * v) {
+    return std::strcmp(v, "0x0F") == 0 || std::strcmp(v, "0x0f") == 0 || std::strcmp(v, "15") == 0;
+}
+
+inline const tpc_cmd_knob_state & tpc_cmd_op_state() {
     static const tpc_cmd_knob_state s = []() -> tpc_cmd_knob_state {
         const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_CMD");
         if (v == nullptr || v[0] == '\0') {
             return tpc_cmd_knob_state{ true, false, 0x1F };
         }
-        if (std::strcmp(v, "0x0F") == 0 || std::strcmp(v, "0x0f") == 0 || std::strcmp(v, "15") == 0) {
-            std::fprintf(stderr, "ggml-gaudi: tpc: tpc_cmd 0x0f on every launch (GGML_GAUDI_TPC_CMD)\n");
+        if (tpc_cmd_knob_is_0f(v)) {
+            std::fprintf(stderr, "ggml-gaudi: tpc: tpc_cmd 0x0f on op launches (GGML_GAUDI_TPC_CMD)\n");
             return tpc_cmd_knob_state{ true, true, 0x0F };
         }
         std::fprintf(stderr,
@@ -343,14 +348,50 @@ inline const tpc_cmd_knob_state & tpc_cmd_knob() {
     return s;
 }
 
-// The default argument's sentinel: "use the knob's value".
+inline const tpc_cmd_knob_state & tpc_cmd_sync_state() {
+    static const tpc_cmd_knob_state s = []() -> tpc_cmd_knob_state {
+        const tpc_cmd_knob_state & op = tpc_cmd_op_state();
+        const char *               v  = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_CMD_SYNC");
+        if (v == nullptr || v[0] == '\0') {
+            // follow the OP class (so Item 16's global knob keeps its meaning)
+            if (!op.ok) {
+                return tpc_cmd_knob_state{ false, false, 0x1F };
+            }
+            if (op.value != 0x1F) {
+                std::fprintf(stderr,
+                             "ggml-gaudi: tpc: tpc_cmd 0x0f on sync launches: publish, wait, closer "
+                             "(follows GGML_GAUDI_TPC_CMD)\n");
+            }
+            return tpc_cmd_knob_state{ true, op.active, op.value };
+        }
+        if (tpc_cmd_knob_is_0f(v)) {
+            std::fprintf(stderr,
+                         "ggml-gaudi: tpc: tpc_cmd 0x0f on sync launches: publish, wait, closer "
+                         "(GGML_GAUDI_TPC_CMD_SYNC)\n");
+            return tpc_cmd_knob_state{ true, true, 0x0F };
+        }
+        std::fprintf(stderr,
+                     "ggml-gaudi: tpc: GGML_GAUDI_TPC_CMD_SYNC must be unset/empty, 0x0F/0x0f or 15 (got "
+                     "\"%s\"); refusing the launch\n",
+                     v);
+        return tpc_cmd_knob_state{ false, false, 0x1F };
+    }();
+    return s;
+}
+
+inline uint32_t tpc_cmd_op() { return tpc_cmd_op_state().value; }
+inline uint32_t tpc_cmd_sync() { return tpc_cmd_sync_state().value; }
+inline bool     tpc_cmd_op_ok() { return tpc_cmd_op_state().ok; }
+inline bool     tpc_cmd_sync_ok() { return tpc_cmd_sync_state().ok; }
+
+// The default argument's sentinel: "use the OP class's knob value".
 inline constexpr uint32_t tpc_cmd_from_knob = 0xFFFFFFFFu;
 
 inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,
                                     const uint64_t lut[4] = nullptr, uint32_t pulses = 0,
                                     bool exec_eng_barrier = false,
                                     uint32_t tpc_cmd_value = tpc_cmd_from_knob) {
-    const tpc_cmd_knob_state & k = tpc_cmd_knob();
+    const tpc_cmd_knob_state & k = tpc_cmd_op_state();
     if (!k.ok) {
         return program_layout{};  // refused: no bytes emitted, the caller's check rejects the launch
     }

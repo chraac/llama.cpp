@@ -28967,10 +28967,11 @@ int rung_h696_mixed() {
     // form the sequence-probe arms prove on this card.
     auto build_kernel_cb = [&](uint64_t kernel_va, const tpc::tensor_desc * tensors, uint32_t n_tensors,
                                uint32_t so_index) -> std::vector<uint8_t> {
-        // h1317 Item 16: GGML_GAUDI_TPC_CMD (when set) is the launch-time
-        // tpc_cmd for every program this rung builds; an invalid value refuses
-        // (the knob's static prints the named error on first read).
-        const tpc::tpc_cmd_knob_state & cmdk = tpc::tpc_cmd_knob();
+        // h1317 Item 17: the rung's wait/signal CBs are SYNC-class launches;
+        // use the sync knob's value when a non-default value is in force,
+        // otherwise the arm's GAUDI_H696_TPC_CMD value unchanged. An invalid
+        // sync value refuses (the state's static prints the named error).
+        const tpc::tpc_cmd_knob_state & cmdk = tpc::tpc_cmd_sync_state();
         if (!cmdk.ok) {
             return {};
         }
@@ -29021,9 +29022,10 @@ int rung_h696_mixed() {
     // switch-NOP finish) so the two arms differ only in the fetch setup.
     auto build_program_cb = [&](uint64_t kernel_va, const tpc::tensor_desc * tensors, uint32_t n_tensors,
                                 uint32_t so_index) -> std::vector<uint8_t> {
-        // h1317 Item 16: the knob (when active) sets the launch-time tpc_cmd;
-        // otherwise the arm's GAUDI_H696_TPC_CMD value is used unchanged.
-        const tpc::tpc_cmd_knob_state & cmdk = tpc::tpc_cmd_knob();
+        // h1317 Item 17: the production-form CB built here is a sync-class
+        // launch; the sync knob's value is used when active, else the arm's
+        // GAUDI_H696_TPC_CMD value unchanged.
+        const tpc::tpc_cmd_knob_state & cmdk = tpc::tpc_cmd_sync_state();
         if (!cmdk.ok) {
             return {};
         }
