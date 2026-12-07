@@ -464,6 +464,93 @@ TEST_F(ScalStreamTest, ScalTpcPassGroupsByEngineKeepingArrayOrder) {
     EXPECT_EQ(seen, 7u);
 }
 
+// h1317 Item 29: the two program-shape knobs. `cpu_all` names a ONE-engine
+// pass's descriptors CPU_INDEX_ALL (0xFE) and is refused for a multi-engine
+// pass (descriptors keep their group-local tags); `list_end=switch` ends each
+// static list with Synapse's switch_cq NOP while the descriptors and the
+// scheduler program are unchanged. The shipped default (pad, cpu_all off) is
+// pinned by ScalTpcPassGroupsByEngineKeepingArrayOrder above.
+TEST_F(ScalStreamTest, ScalTpcPassCpuAllAndSwitchEnd) {
+    constexpr uint64_t base = 0x10000u;
+    const uint32_t     one_engine[3] = { 7, 7, 7 };
+    scal_pass_chunk    chunks[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(one_engine[i]) };
+    }
+    std::vector<uint8_t> area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+
+    // (1) one-partition pass + cpu_all: every descriptor is CPU_INDEX_ALL.
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;
+    opts.cpu_all        = true;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 3, opts, area.data(), (uint32_t) area.size(),
+                                                 0x90010000u, program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+    ASSERT_EQ(plan.n_lists, 3u);
+    for (uint32_t l = 0; l < plan.n_lists; l++) {
+        const auto descs = decode_static_list(area.data() + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES +
+                                              STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+        ASSERT_EQ(descs.size(), 1u);
+        EXPECT_EQ(descs[0].cpu_index, 0xFEu) << "list " << l;
+        EXPECT_EQ(descs[0].addr_offset, chunks[l].cb_va - base);
+    }
+
+    // (2) the guard: a multi-engine pass keeps its per-engine tags.
+    const uint32_t    multi_eng[3] = { 0, 5, 12 };
+    scal_pass_chunk   multi[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        multi[i] = { base + 0x40ull * i, 24u, tpc_qid(multi_eng[i]) };
+    }
+    scal_tpc_pass_plan multi_plan;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(multi, 3, opts, area.data(), (uint32_t) area.size(), 0x90010000u,
+                                                 program.data(), (uint32_t) program.size(), &multi_plan, &err))
+        << err;
+    ASSERT_EQ(multi_plan.n_lists, 1u);  // three distinct engines -> one list
+    {
+        const auto descs = decode_static_list(area.data() + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+        ASSERT_EQ(descs.size(), 3u);
+        for (uint32_t i = 0; i < 3; i++) {
+            EXPECT_EQ(descs[i].cpu_index, multi_eng[i]) << "descriptor " << i;
+        }
+    }
+
+    // (3) list_end=switch changes only the list's tail NOP: the scheduler
+    // program is byte-identical to the pad build and each list ends with a
+    // switch_cq NOP (bit 8) right after its last descriptor.
+    scal_pass_opts pad_opts = opts;
+    pad_opts.cpu_all        = false;
+    std::vector<uint8_t> pad_area(16384, 0), switch_area(16384, 0);
+    std::vector<uint8_t> pad_prog(SCAL_PASS_PROGRAM_LIMIT, 0), switch_prog(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan pad_plan, switch_plan;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 3, pad_opts, pad_area.data(), (uint32_t) pad_area.size(),
+                                                 0x90010000u, pad_prog.data(), (uint32_t) pad_prog.size(),
+                                                 &pad_plan, &err)) << err;
+    scal_pass_opts switch_opts = pad_opts;
+    switch_opts.list_end       = scal_pass_list_end::switch_cq;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 3, switch_opts, switch_area.data(),
+                                                 (uint32_t) switch_area.size(), 0x90010000u, switch_prog.data(),
+                                                 (uint32_t) switch_prog.size(), &switch_plan, &err)) << err;
+    EXPECT_EQ(pad_plan.program_bytes, switch_plan.program_bytes);
+    EXPECT_EQ(pad_prog, switch_prog);
+    EXPECT_NE(pad_area, switch_area);
+    for (uint32_t l = 0; l < switch_plan.n_lists; l++) {
+        const uint8_t * pad_stat = pad_area.data() + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES +
+                                   STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+        const uint8_t * switch_stat = switch_area.data() + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES +
+                                      STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+        // one descriptor -> the trailing NOP is at offset 12
+        uint32_t pad_nop = 0, switch_nop = 0;
+        memcpy(&pad_nop, pad_stat + 12, sizeof(pad_nop));
+        memcpy(&switch_nop, switch_stat + 12, sizeof(switch_nop));
+        EXPECT_EQ(pad_nop & (1u << 8), 0u) << "list " << l;
+        EXPECT_NE(switch_nop & (1u << 8), 0u) << "list " << l;
+        EXPECT_EQ(decode_static_list(pad_stat).size(), decode_static_list(switch_stat).size());
+    }
+}
+
 // (e) the one-chunk program limit: 14 dispatches fit, 40 are refused by name
 // and the full submit path makes no submission for the refused pass.
 TEST_F(ScalStreamTest, ScalTpcPassProgramFitsOneChunkAndRefusesForty) {

@@ -131,8 +131,40 @@ bool pass_adds_barriers() {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
+// h1317 Item 29: GGML_GAUDI_SCAL_PASS_LIST_END selects the NOP that ends each
+// static list. Unset / empty / "pad" -> the shipped padding-only end; "switch"
+// -> Synapse's switch_cq=1 end (ecb::build_static_ecb_list_2chunk). Any other
+// value is a named warning and the shipped end. Read per submit; the pure
+// builder stays env-free.
+scal_pass_list_end pass_list_end() {
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_END");
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "pad") == 0) {
+        return scal_pass_list_end::pad;
+    }
+    if (std::strcmp(v, "switch") == 0) {
+        return scal_pass_list_end::switch_cq;
+    }
+    GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_LIST_END='%s' "
+                  "(want 'switch', or unset/empty/pad); keeping the padding-only end\n", v);
+    return scal_pass_list_end::pad;
+}
+
+// h1317 Item 29: GGML_GAUDI_SCAL_PASS_CPU_ALL names every static descriptor's
+// engine CPU_INDEX_ALL (0xFE). OFF when unset, empty or exactly "0" (a string
+// compare, not env_on); any other value is ON. The one-partition guard lives in
+// the builder, which sees the distinct engines of the whole pass.
+bool pass_cpu_all() {
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_CPU_ALL");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 constexpr uint32_t kRecipeIndex = RECIPE_IDX_PATCHING;  // 0; index 6 faults (§11.200)
 constexpr uint32_t kDescSizeMax = 0x1FFF;               // STATIC_DESC_V2's 13-bit field
+// h1317 Item 29: the static descriptor's broadcast engine tag (CPU_INDEX_ALL,
+// gaudi-ecb-list.h:87; gaudi-launch.h:127). Every engine of the group runs the
+// CB; valid only when the whole pass names ONE engine (the one-partition guard
+// in scal_tpc_pass_build).
+constexpr uint32_t kCpuIndexAll = 0xFE;
 // One list never carries more descriptors than there are engines (a repeated
 // engine starts a new list), so the 256-B static list's 30-descriptor cap is
 // unreachable by construction. Keep a fixed stack array at the hard ceiling.
@@ -166,6 +198,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
     // which returns the global ARC id 6..29.
     std::vector<uint32_t> tpc(n);
     std::vector<uint32_t> off(n);
+    uint32_t              engines = 0;  // bit mask of the distinct built engines
     for (size_t i = 0; i < n; i++) {
         const scal_pass_chunk & c = chunks[i];
         const uint32_t t = gaudi2_tpc_index_for_qid(c.qid);
@@ -195,6 +228,25 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         }
         tpc[i] = t;
         off[i] = (uint32_t) delta;
+        engines |= 1u << t;
+    }
+
+    // h1317 Item 29: CPU_INDEX_ALL broadcasts a descriptor to every engine of
+    // the group, so it is only valid when the pass names exactly ONE engine (a
+    // one-partition pass). A multi-engine pass must keep its per-engine tags:
+    // 24 engines must never each run a partition-specific command buffer.
+    bool broadcast = o.cpu_all;
+    if (broadcast) {
+        uint32_t n_engines = 0;
+        for (uint32_t m = engines; m != 0; m &= m - 1) {
+            n_engines++;
+        }
+        if (n_engines != 1) {
+            GGML_LOG_INFO("ggml-gaudi: scal-tpc-pass: GGML_GAUDI_SCAL_PASS_CPU_ALL not applied: the pass "
+                          "names %u engines (CPU_INDEX_ALL is one-partition only); running unchanged\n",
+                          n_engines);
+            broadcast = false;
+        }
     }
 
     // ---- 2. group the chunks into per-launch lists -------------------------
@@ -266,17 +318,31 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                     return refusef(err, "list %u: more than %u descriptors (internal grouping fault)", l,
                                    kMaxDescsPerList);
                 }
-                descs[nd++] = ecb::static_desc{ chunks[i].cb_size, kRecipeIndex, off[i], tpc[i] };
+                // h1317 Item 29: CPU_INDEX_ALL when the knob asked for it AND
+                // the pass names one engine; otherwise the group-local index.
+                const uint32_t cpu = broadcast ? kCpuIndexAll : tpc[i];
+                descs[nd++] = ecb::static_desc{ chunks[i].cb_size, kRecipeIndex, off[i], cpu };
             }
-            // The padding-only end: the switch-CQ NOP at a static list's end
-            // stops a SECOND launch of it from executing (§11.200, §11.203).
+            // The end: the shipped padding-only NOP (default), or Synapse's
+            // switch-CQ NOP + filler under GGML_GAUDI_SCAL_PASS_LIST_END=switch
+            // (ecb::build_static_ecb_list_2chunk). The switch-CQ NOP at a static
+            // list's end stops a SECOND launch of it from executing (§11.200,
+            // §11.203). NOTE: the scal-DRAM list home is ONE fixed 64 KiB buffer
+            // re-staged from offset 0 on every pass, so the same list addresses
+            // ARE reused pass to pass (the fresh addresses are the vendor
+            // command buffer's, not the lists'). Read arm A against §11.200.
             // The FW command nibble MUST be 5, not the vendored header's
             // ECB_CMD_STATIC_DESC_V2 (= 4): the card's firmware inserts
             // SCHED_DMA_V2 = 4 and shifts STATIC_DESC_V2 -> 5, so nibble 4 is
             // decoded as SCHED_DMA_V2 and no descriptor is fetched (§11.159,
             // §11.180). Every card-proven arm passes 5 (ecb::kStaticDescV2Fw).
-            if (ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
-                                                         ecb::kStaticDescV2Fw) == 0) {
+            const uint32_t stat_bytes =
+                o.list_end == scal_pass_list_end::switch_cq
+                    ? ecb::build_static_ecb_list_2chunk(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                        ecb::kStaticDescV2Fw)
+                    : ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                               ecb::kStaticDescV2Fw);
+            if (stat_bytes == 0) {
                 return refusef(err, "list %u: static list build failed (%u descriptors)", l, nd);
             }
             desc_total += nd;
@@ -427,10 +493,21 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         list_area_bytes = sizeof(list_stage);
     }
 
-    // h1317 Item 26: the barrier bracket is a per-pass decision read here, so
-    // the pure builder stays env-free and the caller's opts are not mutated.
+    // h1317 Item 26 / Item 29: the program-shape knobs are per-pass decisions
+    // read here, so the pure builder stays env-free and the caller's opts are
+    // not mutated.
+    const scal_pass_list_end list_end = pass_list_end();
+    const bool               cpu_all  = pass_cpu_all();
     scal_pass_opts build_opts  = o;
     build_opts.barrier_bracket = pass_adds_barriers();
+    build_opts.list_end        = list_end;
+    build_opts.cpu_all         = cpu_all;
+    // h1317 Item 29: engagement proof — ONE line at pass init when either new
+    // knob is non-default. Nothing is printed on the default path.
+    if (list_end != scal_pass_list_end::pad || cpu_all) {
+        GGML_LOG_INFO("[scal-pass] list_end=%s cpu_all=%d\n", scal_pass_list_end_name(list_end),
+                      cpu_all ? 1 : 0);
+    }
 
     scal_tpc_pass_plan plan;
     if (!scal_tpc_pass_build(chunks, n, build_opts, list_area, list_area_bytes, list_area_core, program,
