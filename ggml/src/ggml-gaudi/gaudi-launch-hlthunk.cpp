@@ -3125,6 +3125,10 @@ class hlthunk_launcher final : public launcher {
     // h1317 Item 14: the same signal_const ELF, used by the same-queue tail
     // witness (stores the constant 1 into op 0 slot 22).
     const loaded_kernel * tail_witness_kernel_ = nullptr;
+    // h1317 Item 23: the closer witness — a signal_const chunk between the
+    // closer wait and the closer signal (slot 23), selected by
+    // GGML_GAUDI_BATCH_CLOSER_WITNESS.
+    const loaded_kernel * closer_witness_kernel_ = nullptr;
     // h1312: GGML_GAUDI_BATCH_MERGE_WAIT — fold a partition's wait_idx chunk
     // into its op chunk (wait program first, each 64-B aligned), so a pass
     // submits one CB per partition instead of two. On by default (unset or
@@ -4215,6 +4219,22 @@ class hlthunk_launcher final : public launcher {
             GGML_LOG_INFO("ggml-gaudi: batch: the closer wait uses the wait_nop kernel (does not poll; "
                           "diagnostic only)\n");
         }
+        // h1317 Item 23: a signal_const witness chunk between the closer wait
+        // and the closer signal, on the same queue (slot 23). It runs only if
+        // the closer wait chunk before it retired. Presence check (unset/empty/
+        // exactly "0" = OFF); parsed and the ELF loaded before the pass build
+        // (trap 77); a missing ELF is a named refusal.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CLOSER_WITNESS"); v != nullptr && v[0] != '\0') {
+            batch_closer_witness_ = strcmp(v, "0") != 0;
+        }
+        if (batch_closer_witness_) {
+            closer_witness_kernel_ = kernels_->get("signal_const");
+            if (closer_witness_kernel_ == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_WITNESS is set but the "
+                               "signal_const kernel could not be loaded (signal_const_gaudi2.o)\n");
+                return false;
+            }
+        }
         // h840: the claim's scoped drain. Explicit "0" is OFF (env_on treats "0"
         // as ON), and compose forwards unset knobs as empty strings.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCOPED_DRAIN"); v != nullptr && v[0] != '\0') {
@@ -4797,6 +4817,21 @@ class hlthunk_launcher final : public launcher {
                                  /*flush_kernel*/ batch_wait_flush_, /*closer*/ true)) {
             return false;
         }
+        // h1317 Item 23: the closer witness runs only if the closer wait chunk
+        // before it on this queue dispatched and retired (same-engine FIFO).
+        if (batch_closer_witness_) {
+            if (!batch_push_publish(qid, dcore, mail_va_ + (uint64_t) 23 * sizeof(int32_t),
+                                    closer_witness_kernel_)) {
+                return false;
+            }
+            if (!closer_witness_engaged_) {
+                closer_witness_engaged_ = true;
+                GGML_LOG_INFO("ggml-gaudi: batch: closer-witness engaged — signal_const chunk on qid %u "
+                              "between the closer wait and the closer signal, word = op 0 slot 23 "
+                              "(GGML_GAUDI_BATCH_CLOSER_WITNESS)\n",
+                              qid);
+            }
+        }
         if (!batch_push_publish(qid, dcore, mirror_page_.host_va)) {
             return false;
         }
@@ -4854,6 +4889,23 @@ class hlthunk_launcher final : public launcher {
         fprintf(stderr,
                 "ggml-gaudi: batch: tail-witness [%s] slot22=%d (0x%08x)%s (pass %llu, seq %d, want %d)\n",
                 where, got ? tw : 0, got ? (uint32_t) tw : 0u, got ? "" : " [read failed]",
+                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+    }
+
+    // h1317 Item 23: the closer-witness report — op 0 slot 23, written by the
+    // signal_const chunk placed between the closer wait and the closer signal.
+    // One line per pass; a no-op when the knob is off.
+    void batch_closer_witness_report(const char * where) {
+        if (!batch_closer_witness_ || closer_witness_reported_pass_ == batch_inflight_pass_) {
+            return;
+        }
+        closer_witness_reported_pass_ = batch_inflight_pass_;
+        const uint64_t wva = mail_va_ + (uint64_t) 23 * sizeof(int32_t);
+        int32_t        cw  = 0;
+        const bool     got = session_ != nullptr && session_->copy_d2h(&cw, wva, sizeof(cw));
+        fprintf(stderr,
+                "ggml-gaudi: batch: closer-witness [%s] slot23=%d (0x%08x)%s (pass %llu, seq %d, want %d)\n",
+                where, got ? cw : 0, got ? (uint32_t) cw : 0u, got ? "" : " [read failed]",
                 (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
     }
 
@@ -4952,6 +5004,7 @@ class hlthunk_launcher final : public launcher {
                 batch_witness_report("host miss");
                 batch_witness_pre_report("host miss");
                 batch_tail_witness_report("host miss");
+                batch_closer_witness_report("host miss");
                 batch_witness_dual_report("host miss");
                 batch_witness_sentinel_report("host miss");
                 batch_witness_self_report("host miss");
@@ -6290,6 +6343,7 @@ class hlthunk_launcher final : public launcher {
                 batch_witness_report("fallback");
                 batch_witness_pre_report("fallback");
                 batch_tail_witness_report("fallback");
+                batch_closer_witness_report("fallback");
                 batch_witness_dual_report("fallback");
                 batch_witness_sentinel_report("fallback");
                 batch_witness_self_report("fallback");
@@ -6616,6 +6670,27 @@ class hlthunk_launcher final : public launcher {
                         GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_TAIL_WITNESS: slot-22 sentinel h2d "
                                        "to 0x%llx failed; refusing the pass\n",
                                        (unsigned long long) slot22_va);
+                        ok = false;
+                    }
+                }
+            }
+            // h1317 Item 23: pre-write op 0 slot 23 (the closer-witness word)
+            // with the same sentinel, completion-waited scal h2d. The closer
+            // witness chunk stores 1 only if the closer wait before it retired.
+            if (ok && batch_closer_witness_) {
+                scal_copy * sc = session_->scal_copy_transport();
+                const uint64_t slot23_va = mail_va_ + (uint64_t) 23 * sizeof(int32_t);
+                if (sc == nullptr) {
+                    GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_WITNESS needs the scal copy "
+                                   "transport (GGML_GAUDI_SCAL_COPY) for the per-pass slot-23 sentinel; "
+                                   "refusing the pass\n");
+                    ok = false;
+                } else {
+                    const int32_t sentinel = (int32_t) 0x5A5A5A5A;
+                    if (!sc->h2d(slot23_va, &sentinel, sizeof(sentinel))) {
+                        GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_WITNESS: slot-23 sentinel h2d "
+                                       "to 0x%llx failed; refusing the pass\n",
+                                       (unsigned long long) slot23_va);
                         ok = false;
                     }
                 }
@@ -7345,6 +7420,13 @@ class hlthunk_launcher final : public launcher {
     bool                     batch_tail_witness_   = false;
     bool                     tail_witness_engaged_ = false;  // one engagement line at the first pass
     uint64_t                 tail_witness_reported_pass_ = UINT64_MAX;
+    // h1317 Item 23: GGML_GAUDI_BATCH_CLOSER_WITNESS inserts a signal_const
+    // chunk between the closer wait and the closer signal (slot 23), so slot 23
+    // = 1 means the closer wait chunk dispatched and retired. Off on
+    // unset/empty/exactly "0".
+    bool                     batch_closer_witness_    = false;
+    bool                     closer_witness_engaged_  = false;  // one engagement line at the first pass
+    uint64_t                 closer_witness_reported_pass_ = UINT64_MAX;
     // h1317 Item 9: GGML_GAUDI_BATCH_SIGNAL_DUAL makes the publish chunks use
     // signal_dual (the same value stored into slot 0 and op 0 slot 21, printed
     // as `witness-dual` after a miss); GGML_GAUDI_BATCH_WAIT_FLUSH makes the
