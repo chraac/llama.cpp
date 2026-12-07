@@ -46,6 +46,13 @@
 
 #include "gaudi-cb.h"
 
+namespace ggml::gaudi {
+// gaudi-ops.cpp: the typed env reader the rest of the backend uses (records the
+// knob for the one `[gaudi-knobs]` census line). Declared here so this header
+// can read GGML_GAUDI_TPC_CMD without dragging gaudi-ops.h into the TPC layer.
+const char * knob_getenv(const char * name);
+}  // namespace ggml::gaudi
+
 namespace ggml::gaudi::tpc {
 
 // ---- register map (QMAN engine-cfg window, TPC block base 0xB000) ----
@@ -299,13 +306,55 @@ struct program_layout {
 // launch (card A/B: without it a large kernel is still running at CS time).
 // Returns the CB offsets of the fields a launcher re-points per partition (see
 // program_layout); callers that build a one-off program ignore the result.
-// h1317 Item 12d: `tpc_cmd_value` is the value written to tpc_cmd on every
-// launch. The default (0x1F) keeps every previously emitted byte identical;
-// the vendor's exec form is 0x0F (InvalidateTPCCaches::calcTpcCmdVal), with
-// the 0x10 icache-prefetch bit a separate one-time command (Prefetch HW Bug WA).
+// h1317 Item 16: the launch-time tpc_cmd value, settable in production.
+//   unset / empty            -> 0x1F (today's bytes: the four invalidate bits
+//                               plus the icache-prefetch bit).
+//   exactly "0x0F"/"0x0f"/"15" -> 0x0F (Synapse's per-launch exec form), one
+//                               INFO line on the first program build.
+//   any other value          -> ONE named error and the launch is refused: a
+//                               program built with the knob defaults emits no
+//                               bytes, and every caller's size/refusal check
+//                               rejects the launch (the pass unit refuses a
+//                               zero-length command buffer by name). Never a
+//                               silent fallback to 0x1F.
+// The function-local static is parsed once, before the first program is built.
+struct tpc_cmd_knob_state {
+    bool     ok;      // false: an invalid value was seen (the error was printed)
+    bool     active;  // true: GGML_GAUDI_TPC_CMD selected a value
+    uint32_t value;   // 0x1F (default) or 0x0F (active)
+};
+
+inline const tpc_cmd_knob_state & tpc_cmd_knob() {
+    static const tpc_cmd_knob_state s = []() -> tpc_cmd_knob_state {
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_CMD");
+        if (v == nullptr || v[0] == '\0') {
+            return tpc_cmd_knob_state{ true, false, 0x1F };
+        }
+        if (std::strcmp(v, "0x0F") == 0 || std::strcmp(v, "0x0f") == 0 || std::strcmp(v, "15") == 0) {
+            std::fprintf(stderr, "ggml-gaudi: tpc: tpc_cmd 0x0f on every launch (GGML_GAUDI_TPC_CMD)\n");
+            return tpc_cmd_knob_state{ true, true, 0x0F };
+        }
+        std::fprintf(stderr,
+                     "ggml-gaudi: tpc: GGML_GAUDI_TPC_CMD must be unset/empty, 0x0F/0x0f or 15 (got \"%s\"); "
+                     "refusing the launch\n",
+                     v);
+        return tpc_cmd_knob_state{ false, false, 0x1F };
+    }();
+    return s;
+}
+
+// The default argument's sentinel: "use the knob's value".
+inline constexpr uint32_t tpc_cmd_from_knob = 0xFFFFFFFFu;
+
 inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,
                                     const uint64_t lut[4] = nullptr, uint32_t pulses = 0,
-                                    bool exec_eng_barrier = false, uint32_t tpc_cmd_value = 0x1F) {
+                                    bool exec_eng_barrier = false,
+                                    uint32_t tpc_cmd_value = tpc_cmd_from_knob) {
+    const tpc_cmd_knob_state & k = tpc_cmd_knob();
+    if (!k.ok) {
+        return program_layout{};  // refused: no bytes emitted, the caller's check rejects the launch
+    }
+    const uint32_t cmd = tpc_cmd_value == tpc_cmd_from_knob ? k.value : tpc_cmd_value;
     program_layout lay;
     const size_t   start = b.bytes().size();
     b.wreg32(icache_base_hi, (uint32_t) (kernel_va >> 32), cb::barrier::none);

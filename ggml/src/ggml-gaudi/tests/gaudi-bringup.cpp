@@ -28967,6 +28967,14 @@ int rung_h696_mixed() {
     // form the sequence-probe arms prove on this card.
     auto build_kernel_cb = [&](uint64_t kernel_va, const tpc::tensor_desc * tensors, uint32_t n_tensors,
                                uint32_t so_index) -> std::vector<uint8_t> {
+        // h1317 Item 16: GGML_GAUDI_TPC_CMD (when set) is the launch-time
+        // tpc_cmd for every program this rung builds; an invalid value refuses
+        // (the knob's static prints the named error on first read).
+        const tpc::tpc_cmd_knob_state & cmdk = tpc::tpc_cmd_knob();
+        if (!cmdk.ok) {
+            return {};
+        }
+        const uint32_t cmd = cmdk.active ? cmdk.value : tpc_cmd_v;
         tpc::desc d = {};
         if (n_tensors > 16u) {
             return {};
@@ -28993,7 +29001,7 @@ int rung_h696_mixed() {
                      cb::barrier::msg);
         pb.wreg32(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so) + (n_s - 1) * 4, w[o_s + n_s - 1],
                   cb::barrier::msg);
-        pb.wreg32(tpc::tpc_cmd, tpc_cmd_v, cb::barrier::eng_msg);
+        pb.wreg32(tpc::tpc_cmd, cmd, cb::barrier::eng_msg);
         pb.wreg32(tpc::tpc_execute, 1, cb::barrier::msg);
         const size_t body       = pb.bytes().size();
         const size_t closing    = sizeof(uint32_t) * 2u;
@@ -29013,6 +29021,13 @@ int rung_h696_mixed() {
     // switch-NOP finish) so the two arms differ only in the fetch setup.
     auto build_program_cb = [&](uint64_t kernel_va, const tpc::tensor_desc * tensors, uint32_t n_tensors,
                                 uint32_t so_index) -> std::vector<uint8_t> {
+        // h1317 Item 16: the knob (when active) sets the launch-time tpc_cmd;
+        // otherwise the arm's GAUDI_H696_TPC_CMD value is used unchanged.
+        const tpc::tpc_cmd_knob_state & cmdk = tpc::tpc_cmd_knob();
+        if (!cmdk.ok) {
+            return {};
+        }
+        const uint32_t cmd = cmdk.active ? cmdk.value : tpc_cmd_v;
         tpc::desc d = {};
         if (n_tensors > 16u) {
             return {};
@@ -29030,9 +29045,9 @@ int rung_h696_mixed() {
         d.k.kernel_id      = 0;
         cb::builder pb;
         pb.reserve(4096);
-        // h1317 Item 12d: the launch's tpc_cmd value is the rung's knob
-        // (GAUDI_H696_TPC_CMD, default 0x1F; the vendor exec form is 0x0F).
-        tpc::build_program(pb, d, kernel_va, nullptr, 0u, false, tpc_cmd_v);
+        // h1317 Item 16: the knob when active, else the arm's
+        // GAUDI_H696_TPC_CMD value (default 0x1F; the vendor exec form is 0x0F).
+        tpc::build_program(pb, d, kernel_va, nullptr, 0u, false, cmd);
         const size_t body       = pb.bytes().size();
         const size_t closing    = sizeof(uint32_t) * 2u;
         const size_t align_fill = (64u - (body + closing) % 64u) % 64u;
