@@ -1435,4 +1435,17 @@ TEST_F(ScalStreamTest, SubmitRejectsUnregisteredStream) {
     EXPECT_FALSE(ss->submit_packet(nop.data(), 300, &err)); // outside one window
 }
 
+// h1322 lever A: GGML_GAUDI_SCAL_PASS_TRACE's parse. Unset (nullptr), empty and
+// exactly "0" are OFF; any other value ("1") is ON. This is the exact parse
+// scal_pass_trace_enabled() caches (a plain getenv + strcmp, not env_on, whose
+// "0" arm is ON), exposed as a pure predicate because the cache binds once per
+// process and one gtest binary cannot exercise several values through it.
+TEST_F(ScalStreamTest, ScalTpcPassTraceKnobParse) {
+    EXPECT_FALSE(ggml::gaudi::scal_pass_trace_value_on(nullptr));  // unset
+    EXPECT_FALSE(ggml::gaudi::scal_pass_trace_value_on(""));       // empty
+    EXPECT_FALSE(ggml::gaudi::scal_pass_trace_value_on("0"));      // exactly "0"
+    EXPECT_TRUE(ggml::gaudi::scal_pass_trace_value_on("1"));       // on
+    EXPECT_TRUE(ggml::gaudi::scal_pass_trace_value_on("anything-else"));
+}
+
 }  // namespace

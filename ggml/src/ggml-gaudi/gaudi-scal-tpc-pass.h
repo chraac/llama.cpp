@@ -59,6 +59,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "vendor/scal/gaudi2_stream_pkts.h"  // CCB_DEFAULT_STREAM_ID (the raw ring's id)
@@ -297,5 +298,20 @@ void scal_pass_timing_add_stage(double us);
 void scal_pass_timing_add_submit(double us, uint32_t programs);
 void scal_pass_timing_add_wait_prev(double us);
 void scal_pass_timing_dump();
+
+// h1322 lever A: GGML_GAUDI_SCAL_PASS_TRACE gates the launcher's per-pass
+// `[gaudi-scal-pass] pass=…` line (11 integers per pass, which the shipped
+// route never prints and which, under -v, is a fputs + fflush). Unset / empty /
+// exactly "0" = OFF (a string compare, not env_on, whose "0" arm is ON); any
+// other value = print exactly as today. Read ONCE per process (a cached
+// static) — the run services forward it as a per-process constant. OFF costs
+// one cached flag check and evaluates none of the line's arguments.
+bool scal_pass_trace_enabled();
+
+// The pure parse scal_pass_trace_enabled() uses, exposed for the host test:
+// OFF for nullptr / empty / exactly "0", ON for any other value.
+inline bool scal_pass_trace_value_on(const char * v) {
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
 
 }  // namespace ggml::gaudi

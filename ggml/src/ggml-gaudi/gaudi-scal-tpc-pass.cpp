@@ -579,6 +579,13 @@ bool scal_pass_timing_enabled() {
     return on;
 }
 
+// h1322 lever A: the per-pass trace line. Read ONCE (a function-local static);
+// the parse is scal_pass_trace_value_on (unset/empty/exactly "0" = OFF).
+bool scal_pass_trace_enabled() {
+    static const bool on = scal_pass_trace_value_on(knob_getenv("GGML_GAUDI_SCAL_PASS_TRACE"));
+    return on;
+}
+
 void scal_pass_timing_add_build(double us) {
     g_scal_pass_timing.passes++;
     scal_pass_timing_add(&g_scal_pass_timing.build, us);
