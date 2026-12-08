@@ -32969,6 +32969,176 @@ int rung_h1312_merge_wait() {
            add_k.tpc_binary_size, n, getenv("GAUDI_H1312_Q") ? getenv("GAUDI_H1312_Q") : "1,24",
            reps, (unsigned long long) sram, (unsigned long long) off);
 
+    // =====================================================================
+    // h1322 lever B: the three-program command buffer.
+    //   [signal_const -> A] ; [wait_idx on A, publishes B] ; [signal reads B -> C]
+    // ONE CB, ONE queue. Every program is sync-class with the engine barrier.
+    // GOOD order [A;B;C]: signal_const sets A, wait_idx passes and sets B,
+    // signal reads B (==1) into C -> A=1, B=1, C=1.
+    // PLANT [signal -> const -> wait]: the signal reads B before the wait writes
+    // it, so C reads 0 (differs from the good arm's 1). This is BOUNDED: the
+    // wait polls A, which the middle program set, so it passes at once. (An
+    // earlier design put the wait BEFORE its producer so its 2^30 spin would
+    // time out — but that spin outlives the driver's 30 s CS watchdog and RESET
+    // the device; the bounded plant proves the same program order on a correct
+    // card and never spins.)
+    // GAUDI_H1312_SCAL_PASS routes the SAME good CB through the scal pass
+    // builder (Synapse's launch form) instead of a raw legacy CS. The two modes
+    // are separate processes: scal_init stops a legacy CS from retiring.
+    // =====================================================================
+    // The mode is gated on the already-forwarded GGML_GAUDI_SCAL_PASS (PASSON),
+    // so no new compose knob is needed: R1 runs without PASSON (raw), R2 with it
+    // (the scal pass builder). scal_operands_open needs GGML_GAUDI_SCAL_OPERANDS
+    // and the copy transport needs GGML_GAUDI_SCAL_COPY, both in PASSON.
+    const char * sp_env    = getenv("GGML_GAUDI_SCAL_PASS");
+    const bool   scal_mode = sp_env != nullptr && sp_env[0] != '\0' && strcmp(sp_env, "0") != 0;
+
+    uint64_t toff = off;
+    const uint64_t t_ksconst = sram + toff; toff += 0x8000;
+    const uint64_t t_kwidx   = sram + toff; toff += 0x8000;
+    const uint64_t t_ksig    = sram + toff; toff += 0x8000;
+    toff = (toff + 0xFFu) & ~(uint64_t) 0xFFu;
+    const uint64_t t_words = sram + toff; toff += 0x100;
+    const uint64_t t_wA = t_words, t_wB = t_words + 4, t_wC = t_words + 8,
+                   t_wtgt = t_words + 12, t_widx = t_words + 16;
+    toff = (toff + 0xFFFu) & ~(uint64_t) 0xFFFu;
+    const uint64_t t_cbg = sram + toff; toff += 0x2000;
+    const uint64_t t_cbp = sram + toff; toff += 0x2000;
+    if (toff > sram_size) {
+        printf("[H1312 FAIL] three-program CB layout needs 0x%llx of SRAM (have 0x%x)\n",
+               (unsigned long long) toff, sram_size);
+        hlthunk_close(fd);
+        return 1;
+    }
+    char scp[640], wip[640], sgp[640];
+    s11_kernel_path("GAUDI_H1312_SC_TEXT", "signal_const_gaudi2.o", scp, sizeof(scp));
+    s11_kernel_path("GAUDI_H1312_WI_TEXT", "wait_idx_gaudi2.o", wip, sizeof(wip));
+    s11_kernel_path("GAUDI_H1312_SG_TEXT", "signal_gaudi2.o", sgp, sizeof(sgp));
+    tpc_elf              sc_k{}, wi_k{}, sg_k{};
+    std::vector<uint8_t> sc_e, wi_e, sg_e;
+    if (!s11_load_elf(scp, sc_e, sc_k) || !s11_load_elf(wip, wi_e, wi_k) ||
+        !s11_load_elf(sgp, sg_e, sg_k)) {
+        hlthunk_close(fd);
+        return 1;
+    }
+    if (sc_k.tpc_binary_size > 0x8000 || wi_k.tpc_binary_size > 0x8000 || sg_k.tpc_binary_size > 0x8000) {
+        printf("[H1312 FAIL] a tail kernel .text exceeds 0x8000\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint32_t t_dcore = gaudi2_qid_dcore(gaudi2_tpc_qid(0, 0));
+    const auto     tprog   = [&](uint64_t kva, std::initializer_list<tpc::tensor_desc> ts) {
+        tpc::desc d = {};
+        size_t    i = 0;
+        for (const auto & t : ts) {
+            if (i < 16) {
+                d.tensors[i++] = t;
+            }
+        }
+        d.so.message       = 0u;
+        d.so.addr          = gaudi_so_addr(t_dcore, 0);
+        d.k.kernel_base_lo = (uint32_t) (kva & 0xFFFFFFFFu);
+        d.k.kernel_base_hi = (uint32_t) (kva >> 32);
+        d.k.tid[0][0]      = 0;
+        d.k.tid[0][1]      = 1;
+        d.k.kernel_config  = tpc::default_kernel_config(0);
+        cb::builder b;
+        tpc::build_program(b, d, kva, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync());
+        b.align_to(64);
+        return std::vector<uint8_t>(b.bytes().begin(), b.bytes().end());
+    };
+    // signal_const: word = A (value_t bound but unread)
+    const std::vector<uint8_t> p_const = tprog(t_ksconst, { tpc::make_tensor_1d(t_wA, 1, 4),
+                                                            tpc::make_tensor_1d(t_wtgt, 1, 4) });
+    // wait_idx: mailbox {A}, idx {0 -> A}, target {1}, pub word {B}
+    const std::vector<uint8_t> p_wait  = tprog(t_kwidx, { tpc::make_tensor_1d(t_wA, 1, 4),
+                                                         tpc::make_tensor_1d(t_widx, 1, 4),
+                                                         tpc::make_tensor_1d(t_wtgt, 1, 4),
+                                                         tpc::make_tensor_1d(t_wB, 1, 4) });
+    // signal: word = C, value = B (C := B)
+    const std::vector<uint8_t> p_sig   = tprog(t_ksig, { tpc::make_tensor_1d(t_wC, 1, 4),
+                                                        tpc::make_tensor_1d(t_wB, 1, 4) });
+    const auto tcat3 = [](const std::vector<uint8_t> & x, const std::vector<uint8_t> & y,
+                          const std::vector<uint8_t> & z) {
+        std::vector<uint8_t> o(x.size() + y.size() + z.size());
+        memcpy(o.data(), x.data(), x.size());
+        memcpy(o.data() + x.size(), y.data(), y.size());
+        memcpy(o.data() + x.size() + y.size(), z.data(), z.size());
+        return o;
+    };
+    const std::vector<uint8_t> good_cb  = tcat3(p_const, p_wait, p_sig);  // [A;B;C]
+    const std::vector<uint8_t> plant_cb = tcat3(p_sig, p_const, p_wait);  // [C;A;wait], bounded
+    if (good_cb.size() > 0x1FFF || plant_cb.size() > 0x1FFF) {
+        printf("[H1312 FAIL] three-program CB %zu/%zu B exceeds the 13-bit descriptor field\n",
+               good_cb.size(), plant_cb.size());
+        hlthunk_close(fd);
+        return 1;
+    }
+    printf("[H1312 TAIL] 3-program CB good=%zu B plant=%zu B (const %u, wait %u, sig %u .text)\n",
+           good_cb.size(), plant_cb.size(), sc_k.tpc_binary_size, wi_k.tpc_binary_size,
+           sg_k.tpc_binary_size);
+
+    // ---- R2: the good CB through the scal pass builder (PASSON) -------------
+    if (scal_mode) {
+        std::unique_ptr<scal_operands> ops = scal_operands_open(fd);
+        if (!ops) {
+            printf("[H1312 TAIL FAIL] scal_operands_open (scal_init) refused\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+        // Synapse's launch form is the scal pass's default; arm it exactly as
+        // the launcher constructor does, before any program is built for submit.
+        tpc::tpc_arm_scal_pass_default(true);
+        hlthunk_session & rs  = gaudi_session_for_fd(fd);
+        const auto        stg = [&](uint64_t va, const void * p, size_t nb) { return rs.copy_h2d(va, p, nb); };
+        const auto        get = [&](uint64_t va, void * p, size_t nb) { return rs.copy_d2h(p, va, nb); };
+        int32_t           words[5] = { 0, 0, 0, 1, 0 };  // A, B, C, target=1, idx=0
+        bool              ok = stg(t_ksconst, sc_k.tpc_binary, sc_k.tpc_binary_size) &&
+                              stg(t_kwidx, wi_k.tpc_binary, wi_k.tpc_binary_size) &&
+                              stg(t_ksig, sg_k.tpc_binary, sg_k.tpc_binary_size) &&
+                              stg(t_words, words, sizeof(words)) &&
+                              stg(t_cbg, good_cb.data(), good_cb.size());
+        scal_pass_opts    opts{};
+        opts.recipe_base_va = sram;
+        opts.sob_addr       = 0;
+        opts.expected_delta = 0;
+        opts.timeout_us     = 0;
+        scal_pass_chunk chunk = { t_cbg, (uint32_t) good_cb.size(), gaudi2_tpc_qid(0, 0) };
+        scal_tpc_pass_plan plan{};
+        std::string        perr;
+        const bool         built = ok && scal_tpc_pass_submit(fd, &chunk, 1, opts, &perr, &plan);
+        int32_t            got[3] = { -1, -1, -1 };
+        bool               landed = false;
+        if (built) {
+            for (int i = 0; i < 2000 && !landed; i++) {  // ~10 s budget
+                if (!get(t_wA, &got[0], 4) || !get(t_wB, &got[1], 4) || !get(t_wC, &got[2], 4)) {
+                    break;
+                }
+                if (got[0] == 1 && got[1] == 1 && got[2] == 1) {
+                    landed = true;
+                    break;
+                }
+                usleep(5000);
+            }
+        }
+        ok = built && landed;
+        printf("[H1312 TAIL ARM] scal-pass good: submit=%s lists=%u programs=%u A=%d B=%d C=%d\n",
+               built ? "YES" : "NO", plan.n_lists, plan.n_programs, got[0], got[1], got[2]);
+        if (!built) {
+            printf("[H1312 TAIL] scal_tpc_pass_submit: %s\n", perr.c_str());
+        }
+        printf("[H1312 %s] 3-program CB through the scal pass builder\n", ok ? "PASS" : "FAIL");
+        // Teardown order (h696): the per-fd session owns the scal stream that
+        // scal_tpc_pass_submit acquired. Tear it down while scal and hl_logger
+        // are alive, THEN scal_destroy; a stream teardown after scal_destroy is
+        // UB and segfaults at process exit ("signal 11 after hl_logger
+        // destruction" — the exit-139 this branch first hit).
+        gaudi_session_release(fd);
+        ops.reset();  // scal_destroy while the fd is still open
+        hlthunk_close(fd);
+        return ok ? 0 : 1;
+    }
+
     // ---- data ----------------------------------------------------------------
     std::vector<float> av(n, 1.5f), bv(n, 2.25f);
     if (!sram_write(fd, s, k_va, add_k.tpc_binary, add_k.tpc_binary_size, "kernel") ||
@@ -33166,6 +33336,72 @@ int rung_h1312_merge_wait() {
                "%u elems)\n", qn, cs3.size(), w3, plant_ok ? "YES" : "NO", differ_q, qn, diff_elems);
         printf("[H1312 %s] Q=%u: arm2 bit-exact=%d arm3 differs=%d\n", arm_ok ? "PASS" : "FAIL", qn,
                exact ? 1 : 0, plant_ok ? 1 : 0);
+    }
+
+    // ---- R1: the three-program CB on the shipped route (raw legacy CS) ------
+    {
+        int32_t words[5] = { 0, 0, 0, 1, 0 };  // A, B, C, target=1, idx=0
+        bool    staged   = sram_write(fd, s, t_ksconst, sc_k.tpc_binary, sc_k.tpc_binary_size, "sc") &&
+                         sram_write(fd, s, t_kwidx, wi_k.tpc_binary, wi_k.tpc_binary_size, "wi") &&
+                         sram_write(fd, s, t_ksig, sg_k.tpc_binary, sg_k.tpc_binary_size, "sg") &&
+                         sram_write(fd, s, t_words, words, sizeof(words), "words") &&
+                         sram_write(fd, s, t_cbg, good_cb.data(), good_cb.size(), "cbg") &&
+                         sram_write(fd, s, t_cbp, plant_cb.data(), plant_cb.size(), "cbp");
+        if (!staged) {
+            printf("[H1312 TAIL FAIL] raw staging\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+        const uint32_t q0 = gaudi2_tpc_qid(0, 0);
+        // Good arm: N repetitions, A/B/C reset each rep (target=1, idx=0 stay).
+        uint32_t nreps = reps > 50 ? 50 : reps;
+        if (nreps == 0) {
+            nreps = 1;
+        }
+        std::vector<hlthunk_session::cb_at> one = { { t_cbg, (uint32_t) good_cb.size(), q0 } };
+        uint32_t good_ok = 0, good_bad = 0;
+        for (uint32_t rep = 0; rep < nreps; rep++) {
+            int32_t zero[3] = { 0, 0, 0 };
+            if (!s.copy_h2d(t_wA, zero, sizeof(zero))) {
+                printf("[H1312 TAIL FAIL] reset\n");
+                break;
+            }
+            const uint64_t cs = s.submit_at_group(one.data(), 1);
+            uint32_t       st = 0;
+            if (cs == 0 || !s.wait(cs, g_timeout_us, &st)) {
+                good_bad++;
+                continue;
+            }
+            int32_t g[3] = { -1, -1, -1 };
+            const bool rid = sram_read(fd, s, t_wA, &g[0], 4) & sram_read(fd, s, t_wB, &g[1], 4) &
+                             sram_read(fd, s, t_wC, &g[2], 4);
+            if (rid && g[0] == 1 && g[1] == 1 && g[2] == 1) {
+                good_ok++;
+            } else {
+                good_bad++;
+            }
+        }
+        // Plant [C;A;wait]: BOUNDED. The signal (first) reads B before the wait
+        // (last) writes it, so C reads 0 — differs from the good arm's 1 — while
+        // the wait polls A (set by the middle program) and passes at once, so no
+        // program spins (an earlier wait-before-producer plant spun past the
+        // driver's 30 s CS watchdog and reset the device). PASS = the CS completes
+        // and C != 1.
+        std::vector<hlthunk_session::cb_at> plant = { { t_cbp, (uint32_t) plant_cb.size(), q0 } };
+        int32_t                             zero[3] = { 0, 0, 0 };
+        s.copy_h2d(t_wA, zero, sizeof(zero));
+        const uint64_t pcs = s.submit_at_group(plant.data(), 1);
+        uint32_t       pst = 0;
+        const bool     p_done = pcs != 0 && s.wait(pcs, g_timeout_us, &pst);
+        int32_t        pg[3] = { -1, -1, -1 };
+        const bool     p_read = p_done && sram_read(fd, s, t_wC, &pg[2], 4);
+        const bool     plant_pass = p_read && pg[2] != 1;  // differs from the good arm
+        const bool tail_ok = good_bad == 0 && good_ok == nreps && plant_pass;
+        all_ok = all_ok && tail_ok;
+        printf("[H1312 TAIL ARM] raw good N=%u ok=%u bad=%u; plant done=%d C=%d (want !=1) max_cb=%zu\n",
+               nreps, good_ok, good_bad, p_done ? 1 : 0, pg[2],
+               good_cb.size() > plant_cb.size() ? good_cb.size() : plant_cb.size());
+        printf("[H1312 %s] 3-program CB on the shipped route\n", tail_ok ? "PASS" : "FAIL");
     }
 
     printf("[H1312 %s] merge-wait program order\n", all_ok ? "PASS" : "FAIL");
