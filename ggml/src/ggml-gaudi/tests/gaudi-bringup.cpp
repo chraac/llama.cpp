@@ -33409,6 +33409,327 @@ int rung_h1312_merge_wait() {
     return all_ok ? 0 : 1;
 }
 
+// ── h1322 lever E (first step): does an unchanged, once-staged scal list
+// re-dispatch? ───────────────────────────────────────────────────────────────
+// Lever E2 (a prepared-pass cache) wants to leave a pass's static lists in their
+// scal-DRAM slot and re-dispatch them WITHOUT re-staging. Its core is unproven:
+// §11.200's old arm reports that a list staged ONCE does not execute on its
+// SECOND launch when the static list ends in the switch-CQ NOP (the
+// "second-launch gate"), while the production pass dispatches the SAME list
+// addresses with a REWRITE (re-stage) between and ran every time (h1317 Item 29).
+//
+// This arm stages ONE list once and submits the SAME scheduler program N times
+// with NOTHING between; the rotating variant stages the SAME list bytes into TWO
+// slots and alternates them. The count is the descriptor's sync object (d.so
+// message 0x80000001 = add 1 per retirement): it is EXACTLY the per-execution
+// device-word witness the old arms used to say "did not execute" (§11.200:
+// "descriptor SOB 0 -> 2"; §11.202: "SOB wait rc=-2 ... to vacuous"). The
+// destination word W is the kernel-body witness (signal_gaudi2 copies src -> W).
+// A per-execution DESTINATION count would need a read-add-store kernel; none
+// exists (only constant stores), and interleaving a second once-staged list does
+// not help when the gate applies to it too, so the sync object is the counter.
+//
+// Apparatus mirrors the gate-green h1312 scal-pass arm: device open + session,
+// scal_operands_open (scal_init; PASSON's GGML_GAUDI_SCAL_OPERANDS), the
+// session's scal copy transport for staging, kernel/CB/words in the SRAM window,
+// the list in the scal-DRAM list home (scal_stream::list_home) staged with
+// scal_copy, the programs built by scal_tpc_pass_build and submitted with
+// scal_stream::submit_vendor_program (the vendor compute0 route = PASSON).
+// Launch form: the rung does NOT arm Synapse's default, so this runs OUR form —
+// the form the committed h1312 scal arm proved for a sync-class signal CB. The
+// list end is the pass DEFAULT (switch-CQ) and the route is vendor, i.e. the
+// same list end and route as the production pass; only the re-stage differs.
+// Every wait is bounded by g_timeout_us (5 s); there is no unbounded kernel spin.
+int rung_h1322_elist() {
+    using namespace ggml::gaudi;
+    using clk = std::chrono::steady_clock;
+    if (on_stub()) {
+        printf("[H1322 SKIP] card-only probe (the stub has no TPC engine)\n");
+        return 0;
+    }
+    // Fixed (no env knobs): the probe registry requires every knob read by this
+    // file to be forwarded by a run service or declared in
+    // probe_registry_card_only.def, and this task may change only this file.
+    // N=20 is the brief; 0x400 is the card-proven solo descriptor SO (§11.202).
+    const uint32_t N        = 20u;
+    const uint32_t so_index = 0x400u;
+    const int32_t  vA       = (int32_t) 0x11111111, vB = (int32_t) 0x22222222;
+
+    // ---- kernel ELF --------------------------------------------------------
+    // Same resolution s11_kernel_path uses, without the env override (see above).
+    char kpath[640];
+    snprintf(kpath, sizeof(kpath), "%s/signal_gaudi2.o", GAUDI_KERNEL_ELF_DIR);
+    if (access(kpath, R_OK) != 0) {
+        snprintf(kpath, sizeof(kpath), "kernels/signal_gaudi2.o");
+    }
+    tpc_elf              sig_k{};
+    std::vector<uint8_t> sig_e;
+    if (!s11_load_elf(kpath, sig_e, sig_k)) {
+        return 1;
+    }
+    if (sig_k.tpc_binary_size == 0u || sig_k.tpc_binary_size > 0x8000u) {
+        printf("[H1322 E-ARM FAIL] signal .text %u B (must be 1..0x8000)\n", sig_k.tpc_binary_size);
+        return 1;
+    }
+
+    // ---- device ------------------------------------------------------------
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[H1322 E-ARM FAIL] device open\n");
+        return 1;
+    }
+    hlthunk_hw_ip_info hw{};
+    if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0 || hw.sram_size == 0) {
+        printf("[H1322 E-ARM FAIL] hw_ip\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t sram = hw.sram_base_address;
+    // SRAM carve: [signal .text 0x8000][words 0x100][cbA 0x2000][cbB 0x2000]
+    const uint64_t k_off    = 0x0000;
+    const uint64_t w_off    = 0x8000;
+    const uint64_t cba_off  = 0x8100;
+    const uint64_t cbb_off  = 0xA100;
+    const uint64_t carve    = cbb_off + 0x2000;
+    if (carve > hw.sram_size) {
+        printf("[H1322 E-ARM FAIL] SRAM carve 0x%llx > 0x%x\n", (unsigned long long) carve, hw.sram_size);
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t k_va    = sram + k_off;
+    const uint64_t srcA_va = sram + w_off;       // word 0 = vA
+    const uint64_t srcB_va = sram + w_off + 4;   // word 1 = vB
+    const uint64_t W_va    = sram + w_off + 8;   // word 2 = destination
+    const uint64_t cba_va  = sram + cba_off;
+    const uint64_t cbb_va  = sram + cbb_off;
+
+    // ---- scal operands (scal_init) + copy transport + stream ---------------
+    std::unique_ptr<scal_operands> ops = scal_operands_open(fd);
+    if (!ops) {
+        printf("[H1322 E-ARM FAIL] scal_operands_open (scal_init) refused — need GGML_GAUDI_SCAL_OPERANDS=1 and the pass\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    hlthunk_session & rs = gaudi_session_for_fd(fd);
+    scal_copy *       sc = rs.scal_copy_transport();
+    std::string       sserr;
+    scal_stream *     ss = (sc != nullptr) ? scal_stream::acquire(fd, &sserr) : nullptr;
+    uint64_t          lva   = 0;
+    uint32_t          lcore = 0;
+    bool              setup_ok = sc != nullptr && ss != nullptr;
+    if (setup_ok && !ss->list_home(SCAL_PASS_DEFAULT_AREA, &lva, &lcore, &sserr)) {
+        setup_ok = false;
+    }
+    if (!setup_ok) {
+        printf("[H1322 E-ARM FAIL] scal transport/stream/list home: %s\n",
+               sc == nullptr ? "the scal copy transport is unavailable (GGML_GAUDI_SCAL_COPY=1)"
+                             : (sserr.empty() ? "scal_stream::acquire" : sserr.c_str()));
+        gaudi_session_release(fd);
+        ops.reset();
+        hlthunk_close(fd);
+        return 1;
+    }
+    if ((lcore & 0xFFu) != 0u) {
+        printf("[H1322 E-ARM FAIL] list home core 0x%x is not 256-byte aligned\n", lcore);
+        gaudi_session_release(fd);
+        ops.reset();
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // ---- the two signal CBs (srcA -> W, srcB -> W) -------------------------
+    const uint32_t sob32 = (uint32_t) (smsync::sob_addr(0u, so_index) & 0xFFFFFFFFull);
+    auto build_sig_cb = [&](uint64_t src_va) -> std::vector<uint8_t> {
+        tpc::desc d         = {};
+        d.tensors[0]        = tpc::make_tensor_1d(W_va, 1, 4);
+        d.tensors[1]        = tpc::make_tensor_1d(src_va, 1, 4);
+        d.so.message        = 0x80000001u;  // value 1 | inc bit -> add 1 per execution
+        d.so.addr           = sob32;
+        d.k.kernel_base_lo  = (uint32_t) (k_va & 0xFFFFFFFFu);
+        d.k.kernel_base_hi  = (uint32_t) (k_va >> 32);
+        d.k.tid[0][0]       = 0;
+        d.k.tid[0][1]       = 1;
+        d.k.kernel_config   = tpc::default_kernel_config(0);
+        d.k.kernel_id       = 0;
+        cb::builder b;
+        tpc::build_program(b, d, k_va, nullptr, /*pulses*/ 0u, /*exec_eng_barrier*/ true);
+        b.align_to(64);
+        return std::vector<uint8_t>(b.bytes().begin(), b.bytes().end());
+    };
+    const std::vector<uint8_t> cbA = build_sig_cb(srcA_va);
+    const std::vector<uint8_t> cbB = build_sig_cb(srcB_va);
+    if (cbA.empty() || cbA.size() > 0x1FFF || cbB.empty() || cbB.size() > 0x1FFF) {
+        printf("[H1322 E-ARM FAIL] signal CB %zu / %zu B (must be 1..0x1FFF)\n", cbA.size(), cbB.size());
+        gaudi_session_release(fd);
+        ops.reset();
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // ---- stage kernel + words + CBs ONCE -----------------------------------
+    const int32_t words[3] = { vA, vB, 0 };
+    bool stage_ok = rs.copy_h2d(k_va, sig_k.tpc_binary, sig_k.tpc_binary_size) &&
+                    rs.copy_h2d(srcA_va, words, sizeof(words)) &&
+                    rs.copy_h2d(cba_va, cbA.data(), cbA.size()) &&
+                    rs.copy_h2d(cbb_va, cbB.data(), cbB.size());
+    if (!stage_ok) {
+        printf("[H1322 E-ARM FAIL] staging kernel/words/CBs\n");
+        gaudi_session_release(fd);
+        ops.reset();
+        hlthunk_close(fd);
+        return 1;
+    }
+    printf("[H1322 E-ARM] kernel=%s .text=%u B | SRAM k=0x%llx wA=0x%llx cbA=0x%llx cbB=0x%llx | "
+           "list home va=0x%llx core=0x%x area=%u | SO index=0x%x addr=0x%x | N=%u\n",
+           sig_k.kernel_name.c_str(), sig_k.tpc_binary_size, (unsigned long long) k_va,
+           (unsigned long long) srcA_va, (unsigned long long) cba_va, (unsigned long long) cbb_va,
+           (unsigned long long) lva, lcore, (unsigned) SCAL_PASS_DEFAULT_AREA, so_index, sob32, N);
+
+    // ---- build + stage the list(s) ONCE ------------------------------------
+    // slot 0:    cbA list (the target)
+    // slot 512:  the SAME cbA list bytes (the rotating partner)
+    // slot 1024: cbB list (a different constant, staged but only a witness)
+    scal_pass_opts opts{};
+    opts.recipe_base_va = sram;
+    opts.expected_delta = 0;  // the arm polls the descriptor SO itself
+    opts.timeout_us     = 0;
+    struct staged_list {
+        uint32_t             slot = 0;
+        std::vector<uint8_t> list;
+        std::vector<uint8_t> prog;
+        scal_tpc_pass_plan   plan{};
+        std::string          perr;
+        bool                 ok = false;
+    };
+    auto build_one = [&](const scal_pass_chunk & chunk, uint32_t slot) {
+        staged_list L;
+        L.slot = slot;
+        L.list.assign(SCAL_PASS_LIST_PAIR_BYTES, 0);
+        L.prog.assign(SCAL_PASS_PROGRAM_LIMIT, 0);
+        L.ok = scal_tpc_pass_build(&chunk, 1, opts, L.list.data(), (uint32_t) L.list.size(),
+                                   lcore + slot, L.prog.data(), (uint32_t) L.prog.size(), &L.plan, &L.perr);
+        if (L.ok) {
+            L.list.resize(L.plan.area_bytes);
+        }
+        return L;
+    };
+    const scal_pass_chunk chunkA = { cba_va, (uint32_t) cbA.size(), gaudi2_tpc_qid(0u, 0u) };
+    const scal_pass_chunk chunkB = { cbb_va, (uint32_t) cbB.size(), gaudi2_tpc_qid(0u, 0u) };
+    staged_list L0 = build_one(chunkA, 0u);
+    staged_list LR = build_one(chunkA, (uint32_t) SCAL_PASS_LIST_PAIR_BYTES);
+    staged_list LM = build_one(chunkB, 2u * (uint32_t) SCAL_PASS_LIST_PAIR_BYTES);
+    bool build_ok = L0.ok && LR.ok && LM.ok;
+    if (!build_ok) {
+        printf("[H1322 E-ARM FAIL] list build: L0=%s LR=%s LM=%s\n",
+               L0.ok ? "ok" : L0.perr.c_str(), LR.ok ? "ok" : LR.perr.c_str(), LM.ok ? "ok" : LM.perr.c_str());
+        gaudi_session_release(fd);
+        ops.reset();
+        hlthunk_close(fd);
+        return 1;
+    }
+    const bool list_stage_ok = sc->h2d(lva + L0.slot, L0.list.data(), L0.list.size()) &&
+                               sc->h2d(lva + LR.slot, LR.list.data(), LR.list.size()) &&
+                               sc->h2d(lva + LM.slot, LM.list.data(), LM.list.size());
+    if (!list_stage_ok) {
+        printf("[H1322 E-ARM FAIL] staging the lists to the scal-DRAM home\n");
+        gaudi_session_release(fd);
+        ops.reset();
+        hlthunk_close(fd);
+        return 1;
+    }
+    // The rotating partner's list bytes must be identical to the target's.
+    printf("[H1322 E-ARM] lists: target slot0 %zu B prog %u B | rotating slot%u %zu B (same bytes=%s) | "
+           "marker slot%u %zu B | end=%s\n",
+           L0.list.size(), L0.plan.program_size[0], LR.slot, LR.list.size(),
+           memcmp(L0.list.data(), LR.list.data(), L0.list.size()) == 0 ? "YES" : "NO", LM.slot,
+           LM.list.size(), scal_pass_list_end_name(opts.list_end));
+
+    // ---- the execution counter (the descriptor sync object) -----------------
+    auto read_so = [&](uint32_t * v) -> bool { return detail::mme_sob_read(fd, sob32, v); };
+    auto wait_so = [&](uint32_t base, uint32_t want, uint32_t timeout_us, uint32_t * out) -> int {
+        const auto t0   = clk::now();
+        uint32_t   last = base;
+        for (;;) {
+            uint32_t v = 0;
+            if (read_so(&v)) {
+                last = v;
+                if ((uint32_t) (v - base) >= want) {
+                    *out = v;
+                    return 0;
+                }
+            }
+            const auto el = std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - t0).count();
+            if (el >= (long long) timeout_us) {
+                *out = last;
+                return -2;
+            }
+            usleep(20);
+        }
+    };
+    auto submit_prog = [&](const staged_list & L) -> bool {
+        std::string e;
+        const bool  ok = ss->submit_vendor_program(L.prog.data(), L.plan.program_size[0], &e);
+        if (!ok) {
+            printf("[H1322 E-ARM] submit_vendor_program failed: %s\n", e.c_str());
+        }
+        return ok;
+    };
+    auto read_W = [&](int32_t * w) -> bool { return rs.copy_d2h(w, W_va, sizeof(int32_t)); };
+
+    uint32_t base = 0;
+    if (!read_so(&base)) {
+        printf("[H1322 E-ARM FAIL] cannot read the descriptor SO 0x%x before the submits\n", sob32);
+        gaudi_session_release(fd);
+        ops.reset();
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // ---- L1: the SAME list, staged once, N submits with NOTHING between ----
+    bool     sub_ok = true;
+    uint32_t s1     = base;
+    for (uint32_t i = 0; i < N && sub_ok; i++) {
+        sub_ok = submit_prog(L0);
+    }
+    const int rc1 = sub_ok ? wait_so(base, N, (uint32_t) g_timeout_us, &s1) : -3;
+    const uint32_t same_exec = (uint32_t) (s1 - base);
+    int32_t        w_same    = 0;
+    read_W(&w_same);
+    printf("[H1322 E-ARM] same-list dispatches N=%u executed=%u so=0x%x->0x%x%s w=%d list=switch route=vendor\n",
+           N, same_exec, base, s1, rc1 == -2 ? " (BOUNDED WAIT TIMEOUT)" : "", (int) w_same);
+
+    // ---- L2: the SAME list bytes in TWO slots, alternating A B A B --------
+    uint32_t r0 = s1;
+    if (read_so(&r0)) {
+        base = r0;
+    }
+    bool     rok = true;
+    uint32_t r1  = base;
+    for (uint32_t i = 0; i < N && rok; i++) {
+        rok = submit_prog((i & 1u) ? LR : L0);
+    }
+    const int rc2 = rok ? wait_so(base, N, (uint32_t) g_timeout_us, &r1) : -3;
+    const uint32_t rot_exec = (uint32_t) (r1 - base);
+    int32_t        w_rot    = 0;
+    read_W(&w_rot);
+    printf("[H1322 E-ARM] rotating executed=%u so=0x%x->0x%x%s w=%d slots=2\n", rot_exec, base, r1,
+           rc2 == -2 ? " (BOUNDED WAIT TIMEOUT)" : "", (int) w_rot);
+
+    // ---- verdict -----------------------------------------------------------
+    // The brief: the count below N is the RESULT, not an arm failure. The arm
+    // fails only on an apparatus error (submit rejected, transport down).
+    const bool app_ok = sub_ok && rok && rc1 != -3 && rc2 != -3;
+    printf("[H1322 E-ARM] %s — same-list executed=%u of N=%u | rotating executed=%u of N=%u | "
+           "readout: %s\n",
+           app_ok ? "PASS" : "FAIL", same_exec, N, rot_exec, N,
+           same_exec == N ? "the second-launch gate does NOT apply to today's form (switch end, vendor route, staged once)"
+                          : "same-list below N: the gate applies to unchanged lists");
+    gaudi_session_release(fd);
+    ops.reset();  // scal_destroy while the fd is still open (h1312 teardown order)
+    hlthunk_close(fd);
+    return app_ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // card triage: the driver SIGKILLs the process on a device fault, which
     // would drop block-buffered rung output — keep the log line-buffered
@@ -33605,6 +33926,8 @@ int main(int argc, char ** argv) {
         rc = rung_h1306_submit_cost();
     } else if (rung == "h1312_merge_wait") {
         rc = rung_h1312_merge_wait();
+    } else if (rung == "h1322_elist") {
+        rc = rung_h1322_elist();
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {
