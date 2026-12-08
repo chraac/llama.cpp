@@ -1495,7 +1495,9 @@ TEST(ScalListCacheHost, OffStagesEveryPass) {
     scal_pass_opts  opts{};
     opts.recipe_base_va = 0x10000u;
     scal_list_cache cache;
-    cache.configure(false, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+    const scal_list_cache_cfg cfg = scal_list_cache_parse("0");  // exactly "0" = OFF (the A/B control)
+    ASSERT_FALSE(cfg.on);
+    cache.configure(cfg.on, cfg.budget);
     list_cache_probe probe;
     std::string      err;
     for (int i = 0; i < 3; i++) {
@@ -1568,6 +1570,85 @@ TEST(ScalListCacheHost, EvictedEntryIsStagedAgain) {
     EXPECT_EQ(probe.stage_calls, 4u);
     EXPECT_EQ(probe.submit_calls, 4u);
     EXPECT_EQ(cache.hits(), 0u);  // every pass here was a miss (eviction cleared a and b)
+}
+
+// (e) unset / empty is ON with the 32 MiB default budget.
+TEST(ScalListCacheHost, UnsetIsOnWithDefaultBudget) {
+    const scal_list_cache_cfg unset = scal_list_cache_parse(nullptr);
+    EXPECT_TRUE(unset.on);
+    EXPECT_TRUE(unset.budget_is_default);
+    EXPECT_EQ(unset.budget, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+
+    const scal_list_cache_cfg empty = scal_list_cache_parse("");
+    EXPECT_TRUE(empty.on);
+    EXPECT_TRUE(empty.budget_is_default);
+    EXPECT_EQ(empty.budget, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+
+    EXPECT_EQ(SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET, 32u * 1024u * 1024u);
+}
+
+// (f) an unparsable value, or one below one 64 KiB area, selects the default.
+TEST(ScalListCacheHost, BelowMinimumOrUnparsableSelectsDefault) {
+    const uint32_t def = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
+    for (const char * v : { "1", "65535", "0x10", "notanumber", "12x" }) {
+        const scal_list_cache_cfg c = scal_list_cache_parse(v);
+        EXPECT_TRUE(c.on) << v;
+        EXPECT_TRUE(c.budget_is_default) << v;
+        EXPECT_EQ(c.budget, def) << v;
+    }
+    // A well-formed budget at or above one area is taken as the budget (and is
+    // rounded down to a whole 256-byte list slot).
+    const scal_list_cache_cfg custom = scal_list_cache_parse("1048576");  // 1 MiB
+    EXPECT_TRUE(custom.on);
+    EXPECT_FALSE(custom.budget_is_default);
+    EXPECT_EQ(custom.budget, 1048576u);
+}
+
+// (g) a pass whose worst case exceeds an empty home is staged at 0 and never
+// recorded.
+TEST(ScalListCacheHost, PassLargerThanEmptyHomeStagesAtZeroAndIsNotCached) {
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_list_cache cache;
+    cache.configure(true, 512);  // one 512-B list slot; a 2-chunk pass needs 1024 B
+    list_cache_probe probe;
+    std::string      err;
+    scal_pass_chunk  chunks[2] = { { 0x10000u, 24u, tpc_qid(0) }, { 0x10100u, 24u, tpc_qid(0) } };
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 2, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(probe.last_off, 0u);   // staged at 0
+    EXPECT_EQ(cache.entries(), 0u);  // never recorded
+    EXPECT_EQ(cache.hits(), 0u);
+    // The same pass again: still not cached, so it builds and stages again.
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 2, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 2u);
+    EXPECT_EQ(probe.submit_calls, 2u);
+    EXPECT_EQ(cache.entries(), 0u);
+}
+
+// (h) after an all-or-nothing eviction, no entry of the old generation is found.
+TEST(ScalListCacheHost, EvictionLeavesNoOldGenerationEntry) {
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_list_cache cache;
+    cache.configure(true, 1024);  // exactly two 512-B list slots
+    list_cache_probe probe;
+    std::string      err;
+    scal_pass_chunk  a = { 0x10000u, 24u, tpc_qid(0) };
+    scal_pass_chunk  b = { 0x10100u, 24u, tpc_qid(0) };
+    scal_pass_chunk  c = { 0x10200u, 24u, tpc_qid(0) };
+    ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;  // off 0
+    ASSERT_TRUE(run_cache_pass(cache, &b, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;  // off 512
+    EXPECT_EQ(cache.entries(), 2u);
+    // c does not fit: the table clears (all-or-nothing) and c stages at 0.
+    ASSERT_TRUE(run_cache_pass(cache, &c, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(cache.entries(), 1u);
+    // a and b belong to the evicted generation: neither key is found.
+    const auto ma = scal_list_cache_key_material(&a, 1, opts, opts.recipe_base_va);
+    const auto mb = scal_list_cache_key_material(&b, 1, opts, opts.recipe_base_va);
+    EXPECT_EQ(cache.find(ma), nullptr);
+    EXPECT_EQ(cache.find(mb), nullptr);
+    EXPECT_EQ(cache.hits(), 0u);  // the two lookups above did not hit
 }
 
 }  // namespace

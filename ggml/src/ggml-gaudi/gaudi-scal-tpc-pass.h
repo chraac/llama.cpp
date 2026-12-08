@@ -336,11 +336,27 @@ inline bool scal_pass_trace_value_on(const char * v) {
 // ever points at a rewritten slot. A pass whose worst case does not fit an
 // empty home is staged at 0 and NOT cached (correctness over hit rate).
 //
-// OFF by default: unset / empty / exactly "0" keeps today's path byte for byte.
-// Any other value turns it on and is read as the device byte budget; a value
-// below one 64 KiB area, or "1", selects the default budget.
-constexpr uint32_t SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET = 4u * 1024u * 1024u;  // 4 MiB
+// ON BY DEFAULT under the scal pass (h1324): unset or empty turns it on with
+// SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET (32 MiB, sized for the 27B). Exactly "0"
+// is OFF and keeps the pre-cache path byte for byte (the A/B control). Any
+// other value is ON and read as the device byte budget; a value that does not
+// parse, or is below one 64 KiB area, selects the default. A refused home falls
+// back to the 64 KiB home with the cache off, and one warning is then the only
+// sign the cache is not active.
+constexpr uint32_t SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET = 32u * 1024u * 1024u;  // 32 MiB
 constexpr uint32_t SCAL_PASS_LIST_CACHE_MIN_BUDGET     = SCAL_PASS_DEFAULT_AREA;  // 64 KiB
+
+// The knob's parse, pure so the host test can exercise every arm without the
+// process environment. `nullptr` (unset) or "" is ON with the default budget;
+// exactly "0" is OFF; any other value is ON and read as the byte budget, with an
+// unparsable value or one below one 64 KiB area selecting the default.
+// `budget_is_default` lets the engagement line say where the budget came from.
+struct scal_list_cache_cfg {
+    bool     on                = true;
+    bool     budget_is_default = true;
+    uint32_t budget            = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
+};
+scal_list_cache_cfg scal_list_cache_parse(const char * v);
 
 // One cached pass: the slot it was staged into, the list bytes it used, and the
 // scheduler program built for that slot's core address.

@@ -168,33 +168,16 @@ bool pass_cpu_all() {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
-// h1322 lever E2: GGML_GAUDI_SCAL_PASS_LIST_CACHE. Unset / empty / exactly "0"
-// keeps today's list path byte for byte (OFF). Any other value turns the cache
-// on; the value is the device byte budget. A value that does not parse, or is
-// below one 64 KiB list area (including the natural "1"), selects the default
-// budget so `=1` is a usable "on with default". Read per submit (a per-pass
-// decision; the run services forward it as a process constant).
-struct scal_list_cache_cfg {
-    bool     on     = false;
-    uint32_t budget = SCAL_PASS_LIST_CACHE_MIN_BUDGET;
-};
-
+// h1322 lever E2 (h1324: ON BY DEFAULT): GGML_GAUDI_SCAL_PASS_LIST_CACHE. Unset
+// or empty turns the cache ON with the default byte budget; exactly "0" keeps
+// today's list path byte for byte (OFF, the A/B control); any other value turns
+// it on and is the device byte budget. A value that does not parse, or is below
+// one 64 KiB list area (including the natural "1"), selects the default budget.
+// Read per submit (a per-pass decision; the run services forward it as a
+// process constant). The parse itself is pure (scal_list_cache_parse) so the
+// host test can exercise every arm.
 scal_list_cache_cfg list_cache_cfg() {
-    scal_list_cache_cfg cfg;
-    const char *        v = knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_CACHE");
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
-        return cfg;  // OFF
-    }
-    cfg.on = true;
-    char *              end = nullptr;
-    const unsigned long long n = std::strtoull(v, &end, 0);
-    if (end != v && end != nullptr && *end == '\0' && n >= SCAL_PASS_LIST_CACHE_MIN_BUDGET) {
-        // round DOWN to a whole 256-byte list slot; the home is 256-aligned.
-        cfg.budget = (uint32_t) (n & ~0xFFull);
-    } else {
-        cfg.budget = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
-    }
-    return cfg;
+    return scal_list_cache_parse(knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_CACHE"));
 }
 
 // h1320 Item 3: the pass's own host cost. OFF when unset, empty or exactly "0"
@@ -676,6 +659,29 @@ scal_list_cache_registry & cache_registry() {
 
 }  // namespace
 
+scal_list_cache_cfg scal_list_cache_parse(const char * v) {
+    scal_list_cache_cfg cfg;
+    if (v != nullptr && std::strcmp(v, "0") == 0) {
+        cfg.on = false;  // exactly "0": OFF, the pre-cache path byte for byte
+        return cfg;
+    }
+    if (v == nullptr || v[0] == '\0') {
+        return cfg;  // unset / empty: ON with the default budget
+    }
+    cfg.on                = true;
+    cfg.budget_is_default = false;
+    char *                   end = nullptr;
+    const unsigned long long n   = std::strtoull(v, &end, 0);
+    if (end != v && end != nullptr && *end == '\0' && n >= SCAL_PASS_LIST_CACHE_MIN_BUDGET) {
+        // round DOWN to a whole 256-byte list slot; the home is 256-aligned.
+        cfg.budget = (uint32_t) (n & ~0xFFull);
+    } else {
+        cfg.budget            = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
+        cfg.budget_is_default = true;
+    }
+    return cfg;
+}
+
 void scal_list_cache::configure(bool on, uint32_t budget_bytes) {
     if (on_ != on || budget_ != budget_bytes) {
         // A different home budget is a different cache: drop every entry and
@@ -954,7 +960,9 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
                 return false;  // list_home named and logged the reason
             }
             GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: list cache home of %u B unavailable; falling back to "
-                          "the %u-B home and disabling the list cache\n", cfg.budget, SCAL_PASS_DEFAULT_AREA);
+                          "the %u-B home and disabling the list cache — the list cache is NOT active for "
+                          "this process (with the cache on by default, this warning is the only sign)\n",
+                          cfg.budget, SCAL_PASS_DEFAULT_AREA);
             cache_active = false;
             if (!ss->list_home(SCAL_PASS_DEFAULT_AREA, &list_area_va, &list_area_core, err)) {
                 return false;
@@ -1002,7 +1010,8 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         cache.configure(true, cfg.budget);
         if (!cache_registry().engaged) {
             cache_registry().engaged = true;
-            GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: on, budget %u B\n", cfg.budget);
+            GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: on, budget %u B (%s)\n", cfg.budget,
+                          cfg.budget_is_default ? "default" : "set");
         }
         scal_copy * sc = gaudi_session_for_fd(fd).scal_copy_transport();
         if (sc == nullptr) {  // the check above passed; this is unreachable
