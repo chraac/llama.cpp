@@ -33774,7 +33774,9 @@ int rung_h1322_elist() {
 // Exit 0 clean, 1 mismatch, 2 apparatus/timeout, 3 refusal (shape inexpressible).
 // Card-only. Knobs (all GAUDI_H1325_*): _ARM, _ROUNDS (1), _ENGINES (1),
 // _CHUNKS (1), _REPS (20), _WARMUP (3), _DESC (2), _N (64), _POLL_US (5),
-// _TIMEOUT_US (0 => 5 s), _TEXT (add_f32), _SC_TEXT/_WI_TEXT/_SG_TEXT (protocol).
+// _TIMEOUT_US (0 => 5 s), _TEXT (add_f32), _SC_TEXT/_WI_TEXT/_SG_TEXT (protocol),
+// _BURST (1; K > 1 submits K passes back to back and waits once -- the form
+// that lifts the SO poll's ~60 us floor off the per-pass figure).
 int rung_h1325_price() {
     using namespace ggml::gaudi;
     using clk = std::chrono::steady_clock;
@@ -33830,6 +33832,23 @@ int rung_h1325_price() {
     }
     if (poll_us == 0) {
         poll_us = 1;
+    }
+    // h1325 Item 4, the floor: with one wait per pass the SO poll measured a
+    // flat 59.9-60.9 us over 1..16 lists, 1..121 chunks and 1..24 engines --
+    // the witness (ioctl poll + sleep), not the card. GAUDI_H1325_BURST=K
+    // submits K passes back to back and waits ONCE, so the wait's floor is
+    // paid once per K passes and the per-pass device time is the slope of
+    // (total / K) against K. Not with the protocol chunk: its anchor reset is
+    // a blocking copy that must not land under a running pass.
+    uint32_t burst = env_u32("GAUDI_H1325_BURST", 1);
+    if (burst == 0 || burst > 200) {
+        printf("[H1325 FAIL] GAUDI_H1325_BURST=%u (1..200)\n", burst);
+        return 2;
+    }
+    if (burst > 1 && is_base) {
+        printf("[H1325 REFUSE] burst=%u needs an arm without the protocol chunk (notail | floor | oneeng)\n",
+               burst);
+        return 3;
     }
     if (is_floor) {
         rounds = 1;
@@ -34304,6 +34323,8 @@ int rung_h1325_price() {
         // ---- repetitions: submit, then wait on the sync object --------------
         const uint32_t      want       = n_ops + (proto ? 1u : 0u);
         const uint32_t      total_reps = warm + reps;
+        // What ONE timed sample adds to the sync object: burst passes.
+        const uint64_t      want_burst = (uint64_t) want * (uint64_t) burst;
         // The descriptor SO is 15 bits and the rung never resets it: one
         // increment per descriptor, so the WHOLE process must stay under
         // 0x7FFF or the SM reports a calculated SO overflow and RESETS the
@@ -34314,18 +34335,19 @@ int rung_h1325_price() {
         // (sob_base), not on zero: whether scal_init clears the object per
         // process is not established, so earlier processes of one ladder
         // count too.
-        if (sob_base > 30000u || (uint64_t) sob_base + (uint64_t) total_reps * (uint64_t) want > 30000u) {
-            printf("[H1325 FAIL] sync object 0x%08x reads %u and this run adds %u: over the rung's 30000 headroom "
+        if (sob_base > 30000u || (uint64_t) sob_base + (uint64_t) total_reps * want_burst > 30000u) {
+            printf("[H1325 FAIL] sync object 0x%08x reads %u and this run adds %llu: over the rung's 30000 headroom "
                    "line (the 15-bit object saturates at 32768 and resets the device); lower GAUDI_H1325_REPS, "
-                   "the shape, or reset the card first\n",
-                   sob32, sob_base, (unsigned int) ((uint64_t) total_reps * (uint64_t) want));
+                   "GAUDI_H1325_BURST, the shape, or reset the card first\n",
+                   sob32, sob_base, (unsigned long long) ((uint64_t) total_reps * want_burst));
             return 2;
         }
-        if ((uint64_t) total_reps * (uint64_t) want > 16000u) {
-            printf("[H1325 FAIL] %u reps x +%u increments = %llu on sync object 0x%08x exceeds the rung's "
+        if ((uint64_t) total_reps * want_burst > 16000u) {
+            printf("[H1325 FAIL] %u samples x +%llu increments = %llu on sync object 0x%08x exceeds the rung's "
                    "16000-increment bound (the 15-bit object saturates at 32768 and resets the device); lower "
-                   "GAUDI_H1325_REPS or the shape\n",
-                   total_reps, want, (unsigned long long) ((uint64_t) total_reps * (uint64_t) want), sob32);
+                   "GAUDI_H1325_REPS, GAUDI_H1325_BURST or the shape\n",
+                   total_reps, (unsigned long long) want_burst,
+                   (unsigned long long) ((uint64_t) total_reps * want_burst), sob32);
             return 2;
         }
         std::vector<double> pass_us, submit_us, wait_us;
@@ -34346,12 +34368,15 @@ int rung_h1325_price() {
             }
             const clk::time_point t0 = clk::now();
             bool                  sub_ok = true;
-            for (const auto & p : progs) {
-                std::string e;
-                if (!ss->submit_vendor_program(p.p, p.n, &e)) {
-                    printf("[H1325 FAIL] submit_vendor_program rep=%u: %s\n", rep, e.c_str());
-                    sub_ok = false;
-                    break;
+            for (uint32_t bi = 0; bi < burst && sub_ok; bi++) {
+                for (const auto & p : progs) {
+                    std::string e;
+                    if (!ss->submit_vendor_program(p.p, p.n, &e)) {
+                        printf("[H1325 FAIL] submit_vendor_program rep=%u burst_item=%u: %s\n", rep, bi,
+                               e.c_str());
+                        sub_ok = false;
+                        break;
+                    }
                 }
             }
             const clk::time_point ts = clk::now();
@@ -34367,13 +34392,13 @@ int rung_h1325_price() {
                 uint32_t v = 0;
                 if (detail::mme_sob_read(fd, sob32, &v)) {
                     last = v;
-                    if ((uint32_t) (v - base) >= want) {
+                    if ((uint64_t) (v - base) >= want_burst) {
                         out = v;
                         wrc = 0;
                         break;
                     }
                 }
-                if (us_between(w0, clk::now()) >= (double) timeout_us) {
+                if (us_between(w0, clk::now()) >= (double) timeout_us * (double) burst) {
                     out = last;
                     wrc = -2;
                     break;
@@ -34382,20 +34407,22 @@ int rung_h1325_price() {
             }
             const clk::time_point t1 = clk::now();
             if (wrc != 0) {
-                printf("[H1325 FAIL] rep=%u: sync object 0x%08x gained +%u of +%u within %llu us (bounded "
-                       "wait)\n", rep, sob32, (uint32_t) (out - base), want, (unsigned long long) timeout_us);
+                printf("[H1325 FAIL] rep=%u: sync object 0x%08x gained +%u of +%llu within %llu us (bounded "
+                       "wait)\n", rep, sob32, (uint32_t) (out - base), (unsigned long long) want_burst,
+                       (unsigned long long) ((double) timeout_us * (double) burst));
                 app_ok = false;
                 break;
             }
-            const uint32_t gained = (uint32_t) (out - base);
-            if (gained != want) {
-                printf("[H1325 FAIL] rep=%u: sync object gained +%u, expected +%u\n", rep, gained, want);
+            const uint64_t gained = (uint64_t) (out - base);
+            if (gained != want_burst) {
+                printf("[H1325 FAIL] rep=%u: sync object gained +%llu, expected +%llu\n", rep,
+                       (unsigned long long) gained, (unsigned long long) want_burst);
                 delta_ok = false;
             }
             base = out;
             if (rep >= warm) {
-                pass_us.push_back(us_between(t0, t1));
-                submit_us.push_back(us_between(t0, ts));
+                pass_us.push_back(us_between(t0, t1) / (double) burst);
+                submit_us.push_back(us_between(t0, ts) / (double) burst);
                 wait_us.push_back(us_between(ts, t1));
             }
         }
@@ -34461,16 +34488,16 @@ int rung_h1325_price() {
         const uint32_t n_rounds = is_oneeng ? 1u : rounds;
         const double per_round  = n_rounds ? med / (double) n_rounds : -1.0;
         printf("[H1325 CFG] arm=%s rounds=%u engines=%u chunks_per_engine=%u descs=%u n=%u reps=%u warmup=%u "
-               "poll_us=%u timeout_us=%llu proto=%d\n", arm.c_str(), rounds, engines, chunks, descs, n, reps,
-               warm, poll_us, (unsigned long long) timeout_us, proto ? 1 : 0);
+               "poll_us=%u timeout_us=%llu proto=%d burst=%u\n", arm.c_str(), rounds, engines, chunks, descs, n, reps,
+               warm, poll_us, (unsigned long long) timeout_us, proto ? 1 : 0, burst);
         printf("[H1325 ARM] %s lists=%u chunks=%u programs=%u engines=%u op_chunks=%u proto_chunks=%u max_cb=%u "
-               "B\n", arm.c_str(), rep_lists, rep_chunks, rep_programs, rep_engines, n_ops, proto ? 1u : 0u,
-               max_cb);
+               "B sob_read=%u\n", arm.c_str(), rep_lists, rep_chunks, rep_programs, rep_engines, n_ops, proto ? 1u : 0u,
+               max_cb, sob_base);
         if (!pass_us.empty()) {
-            printf("[H1325 PRICE] %s reps=%zu pass_us med=%.3f p10=%.3f p90=%.3f | submit_us med=%.3f "
+            printf("[H1325 PRICE] %s burst=%u reps=%zu pass_us med=%.3f p10=%.3f p90=%.3f | submit_us med=%.3f "
                    "wait_us med=%.3f | per_list=%.3f per_chunk=%.3f per_round=%.3f per_engine=%.3f us\n",
-                   arm.c_str(), pass_us.size(), med, p10, p90, med_sub, med_wait, per_list, per_chunk, per_round,
-                   per_engine);
+                   arm.c_str(), burst, pass_us.size(), med, p10, p90, med_sub, med_wait, per_list, per_chunk,
+                   per_round, per_engine);
         } else {
             printf("[H1325 PRICE] %s no timed samples (apparatus)\n", arm.c_str());
         }
