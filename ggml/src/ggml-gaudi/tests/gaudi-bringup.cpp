@@ -34310,7 +34310,17 @@ int rung_h1325_price() {
         // device (measured 2026-10-30: the death lands exactly on launch
         // 32,768; gaudi-launch-hlthunk.cpp's per-op SO comment). Bound it at
         // half, so a later rung that reuses the object in the same boot
-        // still has room.
+        // still has room -- and the check is on the value READ at start
+        // (sob_base), not on zero: whether scal_init clears the object per
+        // process is not established, so earlier processes of one ladder
+        // count too.
+        if (sob_base > 30000u || (uint64_t) sob_base + (uint64_t) total_reps * (uint64_t) want > 30000u) {
+            printf("[H1325 FAIL] sync object 0x%08x reads %u and this run adds %u: over the rung's 30000 headroom "
+                   "line (the 15-bit object saturates at 32768 and resets the device); lower GAUDI_H1325_REPS, "
+                   "the shape, or reset the card first\n",
+                   sob32, sob_base, (unsigned int) ((uint64_t) total_reps * (uint64_t) want));
+            return 2;
+        }
         if ((uint64_t) total_reps * (uint64_t) want > 16000u) {
             printf("[H1325 FAIL] %u reps x +%u increments = %llu on sync object 0x%08x exceeds the rung's "
                    "16000-increment bound (the 15-bit object saturates at 32768 and resets the device); lower "
