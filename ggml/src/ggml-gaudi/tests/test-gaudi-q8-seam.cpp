@@ -13,6 +13,7 @@
 //                            may override the shipped tok4 tile; any other
 //                            name is refused and falls back to the tile.
 
+#include "gaudi-q6-kernel-name.h"
 #include "gaudi-q8-kernel-name.h"
 
 #include <gtest/gtest.h>
@@ -149,4 +150,78 @@ TEST(q8_gate, seam_presence_is_empty_aware) {
     EXPECT_FALSE(ggml::gaudi::q8_seam_set(nullptr));
     EXPECT_FALSE(ggml::gaudi::q8_seam_set(""));
     EXPECT_TRUE (ggml::gaudi::q8_seam_set(Q8_KERNEL_BC));
+}
+
+// ---------------------------------------------------------------------------
+// h1274 item 0 / h1304 Part C: the q6_K decode-only seam and its parts hint.
+//
+// The defect: GGML_GAUDI_Q6K_KERNEL used to outrank the shipped per-column
+// chain at EVERY n_tok, so a named body replaced the >= 2-column prefill tiles
+// (h1263's pp512 regressed ~1.0-1.5 %). The rule: the named body applies at
+// n_tok == 1 only; every n_tok >= 2 launch is exactly the seam-off body.
+// ---------------------------------------------------------------------------
+
+using ggml::gaudi::Q6_KERNEL_LANES;
+using ggml::gaudi::Q6_KERNEL_TOK2;
+using ggml::gaudi::Q6_KERNEL_TOK4;
+using ggml::gaudi::q6_decode_parts_apply;
+using ggml::gaudi::q6_gemv_kernel_name;
+using ggml::gaudi::q6_seam_set;
+using ggml::gaudi::q6_shipped_body;
+
+namespace {
+constexpr const char * SEAM_Q6_C = "ggml_gemv_q6_k_lanes_c";  // h1254 reader-only body
+}  // namespace
+
+// (a) seam off: decode and prefill bodies are the shipped chain, unchanged.
+TEST(q6_seam, seam_off_is_the_shipped_chain) {
+    for (uint32_t n_tok : {1u, 2u, 3u, 4u, 8u, 512u}) {
+        EXPECT_STREQ(q6_shipped_body(n_tok), q6_gemv_kernel_name(n_tok, nullptr));
+        EXPECT_STREQ(q6_shipped_body(n_tok), q6_gemv_kernel_name(n_tok, ""));  // empty env = unset
+    }
+    EXPECT_STREQ(Q6_KERNEL_LANES, q6_gemv_kernel_name(1, nullptr));
+    EXPECT_STREQ(Q6_KERNEL_TOK2,  q6_gemv_kernel_name(2, nullptr));
+    EXPECT_STREQ(Q6_KERNEL_TOK2,  q6_gemv_kernel_name(3, nullptr));
+    EXPECT_STREQ(Q6_KERNEL_TOK4,  q6_gemv_kernel_name(4, nullptr));
+    EXPECT_STREQ(Q6_KERNEL_TOK4,  q6_gemv_kernel_name(512, nullptr));
+    EXPECT_FALSE(q6_seam_set(nullptr));
+    EXPECT_FALSE(q6_seam_set(""));
+    EXPECT_TRUE (q6_seam_set(SEAM_Q6_C));
+}
+
+// (b) seam on: the named body at n_tok == 1 only; every n_tok >= 2 is exactly
+// the seam-off body (prefill byte-identical to the seam-off path).
+TEST(q6_seam, seam_on_is_decode_only) {
+    EXPECT_STREQ(SEAM_Q6_C, q6_gemv_kernel_name(1, SEAM_Q6_C));
+    for (uint32_t n_tok : {2u, 3u, 4u, 8u, 512u}) {
+        EXPECT_STREQ(q6_shipped_body(n_tok), q6_gemv_kernel_name(n_tok, SEAM_Q6_C));
+        // the seam-on prefill name is identical to the seam-off prefill name
+        EXPECT_STREQ(q6_gemv_kernel_name(n_tok, nullptr), q6_gemv_kernel_name(n_tok, SEAM_Q6_C));
+    }
+    EXPECT_STREQ(Q6_KERNEL_TOK2, q6_gemv_kernel_name(2, SEAM_Q6_C));
+    EXPECT_STREQ(Q6_KERNEL_TOK4, q6_gemv_kernel_name(4, SEAM_Q6_C));
+}
+
+// (iv) the plant: the OLD unguarded selector (the seam wins at every n_tok)
+// leaks the named body into prefill. It must not match the real rule -- proof
+// the assertions above bite. It does agree at the decode column.
+TEST(q6_seam, planted_unguarded_selector_fails) {
+    auto planted = [](uint32_t n_tok, const char * seam) {
+        return (seam != nullptr && seam[0] != '\0') ? seam : q6_shipped_body(n_tok);
+    };
+    EXPECT_STREQ(SEAM_Q6_C, planted(2, SEAM_Q6_C));                            // the leak
+    EXPECT_STRNE(q6_gemv_kernel_name(2, SEAM_Q6_C), planted(2, SEAM_Q6_C));    // the rule rejects it
+    EXPECT_STREQ(q6_gemv_kernel_name(1, SEAM_Q6_C), planted(1, SEAM_Q6_C));    // agree at decode
+}
+
+// (c) the parts hint: unset (0) leaves the count alone at both token counts;
+// an explicit value applies only at n_tok == 1.
+TEST(q6_parts, hint_is_decode_only) {
+    EXPECT_EQ(0u,  q6_decode_parts_apply(1, 0));    // unset: decode untouched
+    EXPECT_EQ(0u,  q6_decode_parts_apply(2, 0));    // unset: prefill untouched
+    EXPECT_EQ(0u,  q6_decode_parts_apply(512, 0));
+    EXPECT_EQ(24u, q6_decode_parts_apply(1, 24));   // explicit: decode takes it
+    EXPECT_EQ(0u,  q6_decode_parts_apply(2, 24));   // ... and prefill never does
+    EXPECT_EQ(0u,  q6_decode_parts_apply(512, 24));
+    EXPECT_EQ(8u,  q6_decode_parts_apply(1, 8));
 }

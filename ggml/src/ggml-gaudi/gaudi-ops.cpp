@@ -31,6 +31,7 @@
 #include "gaudi-ecb-list.h"  // h596: SCHED_GROUP_MME_COMPUTE / RECIPE_IDX_PATCHING
 #include "gaudi-host-map.h"
 #include "gaudi-mme-desc.h"  // h596: the `abt` emitter + the claim seam's plan
+#include "gaudi-q6-kernel-name.h"
 #include "gaudi-q8-kernel-name.h"
 #include "gaudi-qids.h"  // h597: gaudi2_qid_dcore for the MME sync-object address
 #include "gaudi-repack.h"
@@ -978,11 +979,28 @@ void q4_removed_knob_refuse() {
 // static), logged once at first use. Applied only on the q4_blk128 descriptor
 // (n_tok == 1); the launcher's S13 min-items rule exempts ggml_gemv, so the
 // hint survives to the chunk plan. The q6_K LM head never takes this hint.
+// Gate (h1300, kept by the user 2026-12-06): 27B tg64 +1.62 % (95 % CI -0.53/+3.77 %, four processes per arm), 1B tg64 -1.37 %: the interval spans zero; the user kept 24 anyway.
+// h1323 census, per 27B decode token, gemv_q4_0_blk128shuf_xp: 17 parts (x128), 20 (x48), 24 (x16), 12 (x48), 2 (x32), 10 (x1): the item cap, not the hint, decides for most ops.
 uint32_t q4_decode_parts_hint() {
     static const uint32_t n = [] {
         const char *   v = ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_DECODE_PARTS");
         const uint32_t n = (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 24u;
         GGML_LOG_INFO("ggml-gaudi: Q4 decode GEMV parts hint = %u (GGML_GAUDI_Q4_DECODE_PARTS)\n", n);
+        return n;
+    }();
+    return n;
+}
+
+// h1304 Part C: the optional Q6_K decode fan-out hint. Unset (or exactly 0)
+// keeps the launcher's per-graph policy -- the Q6 LM head has never taken a
+// hint, so an unset knob must change nothing. Any other value is used as
+// given and applied only where q6k && n_tok == 1 (the head's one launch per
+// token, 970 items). Read once (magic static), logged once at first use.
+uint32_t q6_decode_parts_hint() {
+    static const uint32_t n = [] {
+        const char *   v = ggml::gaudi::knob_getenv("GGML_GAUDI_Q6_DECODE_PARTS");
+        const uint32_t n = (v != nullptr && v[0] != '\0') ? (uint32_t) strtoul(v, nullptr, 0) : 0u;
+        GGML_LOG_INFO("ggml-gaudi: Q6 decode GEMV parts hint = %u (GGML_GAUDI_Q6_DECODE_PARTS)\n", n);
         return n;
     }();
     return n;
@@ -4873,10 +4891,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // 4-column default) and ships under the counted
                     // check_no_vlm exception in kernels/CMakeLists.txt. Decode
                     // and short tiles keep the 2-column/untiled bodies.
+                    // h1274: the seam is DECODE-ONLY -- a named body applies at
+                    // n_tok == 1 only; every n_tok >= 2 launch is exactly the
+                    // seam-off body (h1263's pp512 regression came from the old
+                    // unguarded `q6kk_on`). The choice is the pure header below.
                     const char * q6kk    = q6k ? seams.q6k : nullptr;
-                    const bool   q6kk_on = q6kk != nullptr && q6kk[0] != '\0';
-                    const bool   q6k_tok = q6k && n_tok >= 2;
-                    const bool   q6k_tok4 = q6k && n_tok >= 4;
                     // K38: IQ4_XS ships untiled and tiled like MXFP4
                     const char * iqxk    = iqx ? seams.iqx : nullptr;
                     const bool   iqxk_on = iqxk != nullptr && iqxk[0] != '\0';
@@ -4914,10 +4933,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                          : iqx ? (iqxk_on ? iqxk
                                                    : (iqx_tok ? "ggml_gemv_iq4_xs_lanes_tok4"
                                                               : "ggml_gemv_iq4_xs_lanes"))
-                                         : q6k ? (q6kk_on ? q6kk
-                                                          : (q6k_tok4 ? "ggml_gemv_q6_k_tok4_uj2"
-                                                                      : (q6k_tok ? "ggml_gemv_q6_k_lanes_tok2"
-                                                                                 : "ggml_gemv_q6_k_lanes")))
+                                         : q6k ? ggml::gaudi::q6_gemv_kernel_name(n_tok, q6kk)
                                          : mx ? (mxk_on ? mxk
                                                    : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
                                                              : "ggml_gemv_mxfp4_lanes"))
@@ -4973,6 +4989,18 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // plan. 0 = unset = the shipped per-graph policy.
                     if (q4_blk128) {
                         d.parts_hint = q4_decode_parts_hint();
+                    }
+                    // h1304 Part C: the Q6 decode fan-out hint, decode only
+                    // (the LM head's one launch per token). Unset/0 leaves the
+                    // launcher's per-graph policy untouched; the launcher's S13
+                    // min-items rule exempts ggml_gemv, so an explicit value
+                    // reaches the chunk plan like the Q4 hint.
+                    if (q6k) {
+                        const uint32_t q6_parts =
+                            ggml::gaudi::q6_decode_parts_apply(n_tok, q6_decode_parts_hint());
+                        if (q6_parts != 0) {
+                            d.parts_hint = q6_parts;
+                        }
                     }
                     // h138/h142: the column-split Q4_0 prefill body folds the
                     // column tile into dim0 (one item per row block x column

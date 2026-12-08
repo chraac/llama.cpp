@@ -20,9 +20,9 @@ set(SPILL_BUDGETS
     "gemv_q8_0_k2_u16            40  2048  240"   # probe, K2_UQ=16
     "gemv_q8_0_k2_c8             40  7168  272"   # probe, K2_NC=8 - the chain axis VRF wall (u16's mirror); spills by design, not for dispatch
     "gemv_q8_0_k2_noact_c8       40  4608  128"   # probe, NOACT+c8 interaction; spills by design, not for dispatch
-    "gemv_q8_0_k2_noact_u16      40     0   56"   # probe, NOACT u16 depth point; SLM-only overflow, not for dispatch
+    "gemv_q8_0_k2_noact_u16      20     0   56"   # probe, NOACT u16 depth point; SLM-only overflow, not for dispatch; h1278 tightened VRF 40->20 to the measured report
     "gemv_mxfp4_abl_act          40  1024    0"
-    "gemv_q4_0_acc16c2          40  9728    0"   # probe, acc16+c2 first form - the explicit zp subs + f32 merge temps eat the accumulator savings; not for dispatch   # probe, mx ablation (ACT collapse adds a live vector); not for dispatch
+    "gemv_q4_0_acc16c2          40  9472    0"   # probe, acc16+c2 first form - the explicit zp subs + f32 merge temps eat the accumulator savings; not for dispatch   # probe, mx ablation (ACT collapse adds a live vector); not for dispatch; h1278 tightened spillVLM 9728->9472 to the measured report
     "gemv_mxfp4_abl_mac          40   768   28"   # probe, mx ablation; not for dispatch
     # h156: the tiled packed-broadcast form -- SIM-EXACT (6/6 shapes) but 3.25x the
     # shipped tile's 2048 B allowance, which is the item closing. Recorded so the
@@ -41,7 +41,7 @@ set(SPILL_BUDGETS
     # bitwise sim can run; it is NOT dispatched by default and its card price
     # (the campaign's 1B A/B) is a later slot. Reduce the spill before shipping
     # if the price does not clear the bar.
-    "gemv_q8_0_lanes_c           40    0   52"
+    "gemv_q8_0_lanes_c           21    0   52"
     # h1265: the h307 gemv_q4_0_blk128c4 wright-addressing probe was retired
     # (source deleted).
     # h1180: the SSM_CONV depthwise-conv body. 41 is 40 general VRF +
@@ -55,7 +55,7 @@ set(SPILL_BUDGETS
     # h982 D1 measurement for the HEAVIER bias+scale form (41 VRF / 0 VLM);
     # bias-only is strictly smaller, and 0 VLM is the hard gate -- a wide-vector
     # spill is sim-invisible and computes garbage on the card.
-    "gemv_q4_0_blk128bias       41    0    0"
+    "gemv_q4_0_blk128bias       41    0    0"   # h1278: LIST_A=0 sim-only body -- built for the simulator, no device .spill.txt; the row stays for the sim oracle, which the census reads as NO OBJECT (sim-only)
     # h1239 item 3: the same fused body with the per-block x_d scalar load
     # replaced by one 64-lane x_d tensor read per 64 blocks + a lane broadcast.
     # Measured 41 printed VRF (40 general + %V_LANE_ID_8) / 0 VLM / 0 SLM on the
@@ -112,7 +112,7 @@ set(SPILL_BUDGETS
     "gemv_q8_0_lanes_gu_hoist    21     0    4"
     "gemv_q4_0_lanes_gu          27     0   40"
     "gemv_q4_0_lanes_guw         27     0   40"
-    "gemv_q4_k_lanes_gu          35     0   40"
+    "gemv_q4_k_lanes_gu          29     0   40"   # h1278: tightened VRF 35->29 to the measured base (the h251 "base 35" below was the pre-h1278 headroom figure)
     # h251: the four gate+up PAIR probe arms (the h251 U4CVT/EPI_X2 A/B) carry
     # the SHIPPED pair's exact SLM baseline above -- 40 B, 0 VLM -- on every
     # arm, so neither knob adds a spill (base 35 VRF, u4 29, u4_epi 29, epi 34;
