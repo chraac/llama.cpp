@@ -1448,4 +1448,126 @@ TEST_F(ScalStreamTest, ScalTpcPassTraceKnobParse) {
     EXPECT_TRUE(ggml::gaudi::scal_pass_trace_value_on("anything-else"));
 }
 
+// ---------------------------------------------------------------------------
+// h1322 lever E2: the list-layer cache, host-only (no card, no submit). The
+// build+stage callback runs the REAL scal_tpc_pass_build into a host buffer at
+// core base+off, so the "identical program bytes" assertion compares real
+// builder output across a miss and a hit.
+// ---------------------------------------------------------------------------
+struct list_cache_probe {
+    uint32_t             stage_calls  = 0;  // build+stage invocations
+    uint32_t             submit_calls = 0;  // times the caller would submit
+    uint32_t             last_off     = 0;
+    uint32_t             core_base    = 0x52000000u;
+    std::vector<uint8_t> last_program;
+};
+
+static bool run_cache_pass(scal_list_cache & cache, const scal_pass_chunk * chunks, size_t n,
+                           const scal_pass_opts & opts, uint64_t recipe_base, list_cache_probe * probe,
+                           scal_tpc_pass_plan * plan_out, std::string * err) {
+    std::vector<uint8_t> built_program;
+    const uint8_t *      program_ptr = nullptr;
+    scal_tpc_pass_plan   plan;
+    auto build_stage = [&](uint32_t off, scal_tpc_pass_plan * p, std::vector<uint8_t> * prog,
+                           std::string * e) -> bool {
+        probe->stage_calls++;
+        probe->last_off = off;
+        std::vector<uint8_t> area(n * SCAL_PASS_LIST_PAIR_BYTES, 0);
+        prog->assign(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
+        return scal_tpc_pass_build(chunks, n, opts, area.data(), (uint32_t) area.size(),
+                                   probe->core_base + off, prog->data(), (uint32_t) prog->size(), p, e);
+    };
+    if (!scal_tpc_pass_cache_select(cache, chunks, n, opts, recipe_base, &plan, &program_ptr, &built_program,
+                                    build_stage, err)) {
+        return false;
+    }
+    probe->submit_calls++;
+    probe->last_program.assign(program_ptr, program_ptr + plan.program_bytes);
+    if (plan_out != nullptr) {
+        *plan_out = plan;
+    }
+    return true;
+}
+
+// (a) key off: the stage runs once per pass, as before.
+TEST(ScalListCacheHost, OffStagesEveryPass) {
+    scal_pass_chunk chunks[2] = { { 0x10000u, 24u, tpc_qid(0) }, { 0x10100u, 24u, tpc_qid(0) } };
+    scal_pass_opts  opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_list_cache cache;
+    cache.configure(false, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+    list_cache_probe probe;
+    std::string      err;
+    for (int i = 0; i < 3; i++) {
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 2, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    }
+    EXPECT_EQ(probe.stage_calls, 3u);   // every pass builds + stages
+    EXPECT_EQ(probe.submit_calls, 3u);
+    EXPECT_EQ(cache.hits(), 0u);
+    EXPECT_EQ(cache.entries(), 0u);
+}
+
+// (b) key on, the same chunk list twice: one stage, two submits, identical
+// program bytes.
+TEST(ScalListCacheHost, HitSkipsTheStageAndKeepsTheBytes) {
+    scal_pass_chunk chunks[3] = {
+        { 0x10000u, 24u, tpc_qid(0) }, { 0x10100u, 24u, tpc_qid(0) }, { 0x10200u, 24u, tpc_qid(0) } };
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_list_cache cache;
+    cache.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+    list_cache_probe probe;
+    std::string      err;
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    const std::vector<uint8_t> first     = probe.last_program;
+    const uint32_t             first_off = probe.last_off;
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 1u);   // one stage across both passes
+    EXPECT_EQ(probe.submit_calls, 2u);  // two submits
+    EXPECT_EQ(cache.hits(), 1u);
+    EXPECT_EQ(probe.last_off, first_off);
+    EXPECT_EQ(probe.last_program, first);  // identical program bytes on the hit
+    EXPECT_FALSE(first.empty());
+}
+
+// (c) two different chunk lists of the same length get different keys.
+TEST(ScalListCacheHost, DifferentListsSameLengthDifferentKeys) {
+    scal_pass_chunk a[2] = { { 0x10000u, 24u, tpc_qid(0) }, { 0x10100u, 24u, tpc_qid(0) } };
+    scal_pass_chunk b[2] = { { 0x10000u, 24u, tpc_qid(0) }, { 0x10900u, 24u, tpc_qid(0) } };  // 2nd differs
+    scal_pass_opts  opts{};
+    opts.recipe_base_va = 0x10000u;
+    const auto ma  = scal_list_cache_key_material(a, 2, opts, opts.recipe_base_va);
+    const auto mb  = scal_list_cache_key_material(b, 2, opts, opts.recipe_base_va);
+    const auto ma2 = scal_list_cache_key_material(a, 2, opts, opts.recipe_base_va);
+    EXPECT_EQ(ma.size(), mb.size());  // same length
+    EXPECT_NE(scal_list_cache_key(ma), scal_list_cache_key(mb));
+    EXPECT_EQ(scal_list_cache_key(ma), scal_list_cache_key(ma2));  // determinism
+}
+
+// (d) an evicted entry is staged again.
+TEST(ScalListCacheHost, EvictedEntryIsStagedAgain) {
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_list_cache cache;
+    cache.configure(true, 1024);  // exactly two 512-B list slots
+    list_cache_probe probe;
+    std::string      err;
+    scal_pass_chunk  a = { 0x10000u, 24u, tpc_qid(0) };  // one chunk -> one list -> 512 B
+    scal_pass_chunk  b = { 0x10100u, 24u, tpc_qid(0) };
+    scal_pass_chunk  c = { 0x10200u, 24u, tpc_qid(0) };
+    ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;  // off 0
+    ASSERT_TRUE(run_cache_pass(cache, &b, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;  // off 512
+    EXPECT_EQ(probe.stage_calls, 2u);
+    EXPECT_EQ(cache.entries(), 2u);
+    // c does not fit: the table clears and c stages at 0
+    ASSERT_TRUE(run_cache_pass(cache, &c, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 3u);
+    EXPECT_EQ(cache.entries(), 1u);  // only c survives
+    // a was evicted, so it must build + stage again
+    ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 4u);
+    EXPECT_EQ(probe.submit_calls, 4u);
+    EXPECT_EQ(cache.hits(), 0u);  // every pass here was a miss (eviction cleared a and b)
+}
+
 }  // namespace

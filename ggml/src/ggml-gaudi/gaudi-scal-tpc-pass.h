@@ -60,7 +60,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <string>
+#include <vector>
 
 #include "vendor/scal/gaudi2_stream_pkts.h"  // CCB_DEFAULT_STREAM_ID (the raw ring's id)
 
@@ -313,5 +316,102 @@ bool scal_pass_trace_enabled();
 inline bool scal_pass_trace_value_on(const char * v) {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
+
+// ---------------------------------------------------------------------------
+// h1322 lever E2 — GGML_GAUDI_SCAL_PASS_LIST_CACHE: a bounded, content-addressed
+// cache of one pass's built static lists, kept in the scal-DRAM list home so a
+// replayed pass does not rebuild, clear or re-stage the list layer. The design
+// is card-free below; the device-side question (does a list staged once
+// re-launch when it is dispatched again?) is measured by the ladder, not here.
+//
+// The list bytes are a pure function of the chunk (cb_va, cb_size, qid)
+// sequence and the pass options; the scheduler program additionally names the
+// slot's core address, so each entry stores ITS OWN program. A pass whose key
+// matches an entry hits: it skips the build and the staging copy with its
+// completion wait, and re-submits the stored program. A miss builds and stages
+// exactly as today, then records the entry.
+//
+// Eviction is all-or-nothing: when a new pass does not fit the bounded home the
+// whole table is cleared and the cursor restarts at 0, so no surviving entry
+// ever points at a rewritten slot. A pass whose worst case does not fit an
+// empty home is staged at 0 and NOT cached (correctness over hit rate).
+//
+// OFF by default: unset / empty / exactly "0" keeps today's path byte for byte.
+// Any other value turns it on and is read as the device byte budget; a value
+// below one 64 KiB area, or "1", selects the default budget.
+constexpr uint32_t SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET = 4u * 1024u * 1024u;  // 4 MiB
+constexpr uint32_t SCAL_PASS_LIST_CACHE_MIN_BUDGET     = SCAL_PASS_DEFAULT_AREA;  // 64 KiB
+
+// One cached pass: the slot it was staged into, the list bytes it used, and the
+// scheduler program built for that slot's core address.
+struct scal_list_cache_entry {
+    uint32_t             offset     = 0;  // byte offset in the list home
+    uint32_t             area_bytes = 0;  // plan.area_bytes staged there
+    scal_tpc_pass_plan   plan;
+    std::vector<uint8_t> program;   // plan.program_bytes, concatenated programs
+    std::vector<uint8_t> material;  // the exact key material (the verdict)
+};
+
+// The bounded host cache. One instance per fd (the submit owns it); the host
+// test constructs one directly. Device-free: it only decides hit/miss and where
+// a miss stages; the caller does the build and the copy.
+class scal_list_cache {
+  public:
+    void     configure(bool on, uint32_t budget_bytes);
+    bool     enabled() const { return on_; }
+    uint32_t budget() const { return budget_; }
+    // Find by material; a hash match whose stored material differs is a miss
+    // (the raw material is the verdict, the 64-bit key is only a candidate).
+    // Counts a hit on success.
+    const scal_list_cache_entry * find(const std::vector<uint8_t> & material);
+    // Reserve `worst_bytes` at the bump cursor. On a full home the table is
+    // cleared and the cursor restarts at 0. Returns false when `worst_bytes`
+    // cannot fit an empty home (the caller stages at 0 and does not cache).
+    bool reserve(uint32_t worst_bytes, uint32_t * off, bool * evicted);
+    // Advance the cursor past an uncached (too-big) pass staged at 0.
+    void skip(uint32_t area_bytes);
+    // Record a built+staged entry at `off`; advances the cursor by area_bytes.
+    void commit(const std::vector<uint8_t> & material, uint32_t off, const scal_tpc_pass_plan & plan,
+                const std::vector<uint8_t> & program);
+    void note_miss() { misses_++; }
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+    uint64_t staged_bytes() const { return staged_bytes_; }
+    size_t   entries() const { return entries_.size(); }
+
+  private:
+    bool                                   on_     = false;
+    uint32_t                               budget_ = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
+    uint32_t                               cursor_ = 0;
+    uint64_t                               hits_ = 0, misses_ = 0, staged_bytes_ = 0;
+    std::map<uint64_t, scal_list_cache_entry> entries_;  // 64-bit key -> entry
+};
+
+// The exact bytes the key is derived from: (n, recipe_base, the four options
+// that change the built bytes, then each chunk's cb_va/cb_size/qid). Pure.
+std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks, size_t n,
+                                                  const scal_pass_opts & build_opts, uint64_t recipe_base);
+
+// 64-bit FNV-1a over the material; the material's length is folded in. The
+// leading u64 n already makes two lists of different length differ; the length
+// fold covers a truncated/odd material defensively.
+uint64_t scal_list_cache_key(const std::vector<uint8_t> & material);
+
+// The device-free cache core: selects the plan and program for this pass. On a
+// miss (or with the cache disabled) it calls `build_stage` (which builds the
+// lists into a host buffer and copies them to the slot at `off`) and, on a miss
+// that fits the home, records the entry; on a hit it builds and stages nothing.
+// `*program_ptr` points into `*built_program` on a miss and into the cache entry
+// on a hit (valid until the next commit/eviction; the caller submits at once).
+// The real submit wires `build_stage` to the builder + scal copy; the host test
+// wires it to counters. Returns false on a build/stage failure.
+using scal_cache_build_stage_fn =
+    std::function<bool(uint32_t off, scal_tpc_pass_plan * plan, std::vector<uint8_t> * program, std::string * err)>;
+
+bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk * chunks, size_t n,
+                                const scal_pass_opts & build_opts, uint64_t recipe_base,
+                                scal_tpc_pass_plan * plan_out, const uint8_t ** program_ptr,
+                                std::vector<uint8_t> * built_program, const scal_cache_build_stage_fn & build_stage,
+                                std::string * err);
 
 }  // namespace ggml::gaudi

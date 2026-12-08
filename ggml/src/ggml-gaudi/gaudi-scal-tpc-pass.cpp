@@ -168,6 +168,35 @@ bool pass_cpu_all() {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
+// h1322 lever E2: GGML_GAUDI_SCAL_PASS_LIST_CACHE. Unset / empty / exactly "0"
+// keeps today's list path byte for byte (OFF). Any other value turns the cache
+// on; the value is the device byte budget. A value that does not parse, or is
+// below one 64 KiB list area (including the natural "1"), selects the default
+// budget so `=1` is a usable "on with default". Read per submit (a per-pass
+// decision; the run services forward it as a process constant).
+struct scal_list_cache_cfg {
+    bool     on     = false;
+    uint32_t budget = SCAL_PASS_LIST_CACHE_MIN_BUDGET;
+};
+
+scal_list_cache_cfg list_cache_cfg() {
+    scal_list_cache_cfg cfg;
+    const char *        v = knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_CACHE");
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+        return cfg;  // OFF
+    }
+    cfg.on = true;
+    char *              end = nullptr;
+    const unsigned long long n = std::strtoull(v, &end, 0);
+    if (end != v && end != nullptr && *end == '\0' && n >= SCAL_PASS_LIST_CACHE_MIN_BUDGET) {
+        // round DOWN to a whole 256-byte list slot; the home is 256-aligned.
+        cfg.budget = (uint32_t) (n & ~0xFFull);
+    } else {
+        cfg.budget = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
+    }
+    return cfg;
+}
+
 // h1320 Item 3: the pass's own host cost. OFF when unset, empty or exactly "0"
 // (a string compare, not env_on, which reads "0" as ON). Read ONCE via a
 // function-local static: the run services forward it as a per-process constant,
@@ -586,6 +615,239 @@ bool scal_pass_trace_enabled() {
     return on;
 }
 
+// ---------------------------------------------------------------------------
+// h1322 lever E2: the list-layer cache.
+// ---------------------------------------------------------------------------
+namespace {
+
+// The 32-bit option words a built list/program depends on, kept in one place so
+// the material and the on/off line agree. list_end / cpu_all / split change
+// the bytes; barrier_bracket changes the program size.
+void put_u32_bytes(std::vector<uint8_t> * m, uint32_t v) {
+    for (int i = 0; i < 4; i++) {
+        m->push_back((uint8_t) (v >> (8 * i)));
+    }
+}
+void put_u64_bytes(std::vector<uint8_t> * m, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        m->push_back((uint8_t) (v >> (8 * i)));
+    }
+}
+
+// One registry for the process. A function-local static is destroyed at exit
+// AFTER main, so its destructor prints the FINAL census from live counters. The
+// launcher submits synchronously (one producer per fd), so no lock is needed.
+struct scal_list_cache_registry {
+    std::map<int, scal_list_cache> by_fd;
+    bool                           engaged = false;
+
+    ~scal_list_cache_registry() {
+        uint64_t hits = 0, misses = 0, staged = 0;
+        size_t   entries = 0;
+        for (auto & kv : by_fd) {
+            hits += kv.second.hits();
+            misses += kv.second.misses();
+            staged += kv.second.staged_bytes();
+            entries += kv.second.entries();
+        }
+        if (hits + misses == 0) {
+            return;  // the cache never looked anything up
+        }
+        const double pct = 100.0 * (double) hits / (double) (hits + misses);
+        // h1322 lever E2: the `[gaudi-scal-cache]` tag is load-bearing. The
+        // census prints during context teardown (the Gaudi library's static
+        // destructor runs inside llama_free), i.e. between llama-cli's prompt
+        // echo and its `[ Prompt:` perf line, so an untagged line enters the
+        // generated-text span and makes cli_text_diff read DIFFERENT on byte-
+        // identical text. cli_text_diff strips from `[gaudi-` to end of line
+        // (h1246/h1319), so the tag keeps the gate honest.
+        std::fprintf(stderr,
+                     "[gaudi-scal-cache] scal list cache FINAL: %llu hits, %llu misses (%.2f %% hit), %llu B "
+                     "staged, %zu entries\n",
+                     (unsigned long long) hits, (unsigned long long) misses, pct, (unsigned long long) staged,
+                     entries);
+    }
+};
+
+scal_list_cache_registry & cache_registry() {
+    static scal_list_cache_registry r;
+    return r;
+}
+
+}  // namespace
+
+void scal_list_cache::configure(bool on, uint32_t budget_bytes) {
+    if (on_ != on || budget_ != budget_bytes) {
+        // A different home budget is a different cache: drop every entry and
+        // restart the cursor. (The submit calls this every pass with the same
+        // arguments, so the reset happens only on a real change.)
+        entries_.clear();
+        cursor_ = 0;
+    }
+    on_     = on;
+    budget_ = budget_bytes;
+}
+
+const scal_list_cache_entry * scal_list_cache::find(const std::vector<uint8_t> & material) {
+    if (!on_ || material.empty()) {
+        return nullptr;
+    }
+    const uint64_t key = scal_list_cache_key(material);
+    const auto     it  = entries_.find(key);
+    if (it == entries_.end() || it->second.material != material) {
+        return nullptr;  // absent, or a 64-bit collision the verdict rejects
+    }
+    hits_++;
+    return &it->second;
+}
+
+bool scal_list_cache::reserve(uint32_t worst_bytes, uint32_t * off, bool * evicted) {
+    if (evicted != nullptr) {
+        *evicted = false;
+    }
+    if (worst_bytes == 0 || worst_bytes > budget_) {
+        // Cannot fit an empty home: clear it so staging at 0 corrupts nothing,
+        // and tell the caller to bypass the cache for this pass.
+        entries_.clear();
+        cursor_ = 0;
+        if (off != nullptr) {
+            *off = 0;
+        }
+        return false;
+    }
+    if (cursor_ + (uint64_t) worst_bytes > budget_) {
+        entries_.clear();
+        cursor_ = 0;
+        if (evicted != nullptr) {
+            *evicted = true;
+        }
+    }
+    if (off != nullptr) {
+        *off = cursor_;
+    }
+    return true;
+}
+
+void scal_list_cache::skip(uint32_t area_bytes) {
+    // An uncached pass was staged at 0; leave the cursor after it so the next
+    // entry does not overlap it within this generation.
+    cursor_ = area_bytes;
+}
+
+void scal_list_cache::commit(const std::vector<uint8_t> & material, uint32_t off, const scal_tpc_pass_plan & plan,
+                             const std::vector<uint8_t> & program) {
+    if (!on_ || material.empty() || plan.area_bytes == 0) {
+        return;
+    }
+    if (off != cursor_) {
+        // The reservation and the cursor disagree (a logic fault): refuse to
+        // record a slot that might overlap an earlier entry.
+        return;
+    }
+    scal_list_cache_entry e;
+    e.offset     = off;
+    e.area_bytes = plan.area_bytes;
+    e.plan       = plan;
+    e.program    = program;
+    e.material   = material;
+    entries_[scal_list_cache_key(material)] = std::move(e);
+    staged_bytes_ += plan.area_bytes;
+    cursor_ += plan.area_bytes;
+}
+
+std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks, size_t n,
+                                                  const scal_pass_opts & o, uint64_t recipe_base) {
+    std::vector<uint8_t> m;
+    if (chunks == nullptr) {
+        n = 0;
+    }
+    m.reserve(8 + 8 + 16 + n * 16);
+    put_u64_bytes(&m, (uint64_t) n);                                 // length first: mixed in
+    put_u64_bytes(&m, recipe_base);
+    put_u32_bytes(&m, (uint32_t) o.list_end);
+    put_u32_bytes(&m, o.barrier_bracket ? 1u : 0u);
+    put_u32_bytes(&m, o.cpu_all ? 1u : 0u);
+    put_u32_bytes(&m, o.split ? 1u : 0u);
+    for (size_t i = 0; i < n; i++) {
+        put_u64_bytes(&m, chunks[i].cb_va);
+        put_u32_bytes(&m, chunks[i].cb_size);
+        put_u32_bytes(&m, chunks[i].qid);
+    }
+    return m;
+}
+
+uint64_t scal_list_cache_key(const std::vector<uint8_t> & material) {
+    uint64_t h = 1469598103934665603ull;  // FNV-1a offset basis
+    for (uint8_t b : material) {
+        h ^= b;
+        h *= 1099511628211ull;
+    }
+    h ^= (uint64_t) material.size();  // fold the length in explicitly too
+    h *= 1099511628211ull;
+    return h;
+}
+
+bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk * chunks, size_t n,
+                                const scal_pass_opts & build_opts, uint64_t recipe_base,
+                                scal_tpc_pass_plan * plan_out, const uint8_t ** program_ptr,
+                                std::vector<uint8_t> * built_program, const scal_cache_build_stage_fn & build_stage,
+                                std::string * err) {
+    scal_tpc_pass_plan plan;
+
+    if (!cache.enabled()) {
+        // Today's path: build + stage at offset 0, never record.
+        if (!build_stage(0, &plan, built_program, err)) {
+            return false;
+        }
+        if (plan_out != nullptr) {
+            *plan_out = plan;
+        }
+        if (program_ptr != nullptr) {
+            *program_ptr = built_program->data();
+        }
+        return true;
+    }
+
+    const std::vector<uint8_t> material = scal_list_cache_key_material(chunks, n, build_opts, recipe_base);
+    if (const scal_list_cache_entry * hit = cache.find(material)) {
+        scal_tpc_pass_plan p = hit->plan;
+        p.staged_bytes       = 0;  // nothing was staged this pass
+        if (plan_out != nullptr) {
+            *plan_out = p;
+        }
+        if (program_ptr != nullptr) {
+            *program_ptr = hit->program.data();
+        }
+        return true;  // build_stage NOT called: the build, clear and stage are saved
+    }
+
+    cache.note_miss();
+    // The worst case for this pass's list area is one list pair per chunk; the
+    // builder never uses more than n_lists (<= n) pairs.
+    uint32_t off     = 0;
+    bool     evicted = false;
+    const bool fits  = cache.reserve((uint32_t) (n * SCAL_PASS_LIST_PAIR_BYTES), &off, &evicted);
+    if (!build_stage(off, &plan, built_program, err)) {
+        return false;
+    }
+    if (plan_out != nullptr) {
+        *plan_out = plan;
+    }
+    if (fits) {
+        // Store only the program bytes the builder produced, not the whole
+        // scratch capacity; then point the caller at it.
+        built_program->resize(plan.program_bytes);
+        cache.commit(material, off, plan, *built_program);
+    } else {
+        cache.skip(plan.area_bytes);
+    }
+    if (program_ptr != nullptr) {
+        *program_ptr = built_program->data();
+    }
+    return true;
+}
+
+
 void scal_pass_timing_add_build(double us) {
     g_scal_pass_timing.passes++;
     scal_pass_timing_add(&g_scal_pass_timing.build, us);
@@ -636,6 +898,12 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // card-proven route for this shape). The list home and staging are common.
     const scal_pass_route route = pass_submit_route();
 
+    // h1322 lever E2: the list-layer cache is engaged only on the scal-DRAM home
+    // (the ECB area is a fixed shared control, not sized for a cache). OFF is
+    // today's path byte for byte.
+    scal_list_cache_cfg cfg = list_cache_cfg();
+    bool                cache_active = cfg.on && home == scal_pass_list_home::scal_dram;
+
     // Validate/build FIRST: a refused pass writes no list, stages nothing,
     // registers no ring, reads no sync object and submits nothing. For the
     // scal-DRAM home the lists are built into a heap stage sized to the home:
@@ -672,13 +940,31 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
                            "refusing rather than using the ECB area");
         }
         // Allocate ONCE per fd (later passes reuse the buffer); report the
-        // staging destination VA and the dispatch's core address.
-        if (!ss->list_home(SCAL_PASS_DEFAULT_AREA, &list_area_va, &list_area_core, err)) {
-            return false;  // list_home named and logged the reason
+        // staging destination VA and the dispatch's core address. The first ask
+        // fixes the size: the cache reserves its whole budget up front, and a
+        // refused budget falls back to today's 64 KiB home (cache degraded, not
+        // the pass refused). A home already fixed smaller than the budget keeps
+        // the cache off (no repeated refuse-and-fallback).
+        if (cache_active && ss->list_home_bytes() != 0 && ss->list_home_bytes() < cfg.budget) {
+            cache_active = false;
         }
-        list_stage.assign(SCAL_PASS_DEFAULT_AREA, 0);
-        list_area       = list_stage.data();
-        list_area_bytes = (uint32_t) list_stage.size();
+        const uint32_t home_bytes = cache_active ? cfg.budget : SCAL_PASS_DEFAULT_AREA;
+        if (!ss->list_home(home_bytes, &list_area_va, &list_area_core, err)) {
+            if (!cache_active) {
+                return false;  // list_home named and logged the reason
+            }
+            GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: list cache home of %u B unavailable; falling back to "
+                          "the %u-B home and disabling the list cache\n", cfg.budget, SCAL_PASS_DEFAULT_AREA);
+            cache_active = false;
+            if (!ss->list_home(SCAL_PASS_DEFAULT_AREA, &list_area_va, &list_area_core, err)) {
+                return false;
+            }
+        }
+        if (!cache_active) {
+            list_stage.assign(SCAL_PASS_DEFAULT_AREA, 0);
+            list_area       = list_stage.data();
+            list_area_bytes = (uint32_t) list_stage.size();
+        }
     }
 
     // h1317 Item 26 / Item 29 / Item 38: the program-shape knobs are per-pass
@@ -703,45 +989,107 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // only when GGML_GAUDI_SCAL_PASS_TIMING is on. OFF = one cached flag check
     // and no clock read, so the submitted bytes and the pass's behaviour are
     // unchanged.
-    const bool                timing = scal_pass_timing_enabled();
-    std::chrono::steady_clock::time_point build_t0;
-    if (timing) {
-        build_t0 = std::chrono::steady_clock::now();
-    }
-    const bool built = scal_tpc_pass_build(chunks, n, build_opts, list_area, list_area_bytes, list_area_core,
-                                           program, sizeof(program), &plan, err);
-    if (timing) {
-        scal_pass_timing_add_build(
-            scal_pass_elapsed_us(build_t0, std::chrono::steady_clock::now()));
-    }
-    if (!built) {
-        return false;
-    }
+    const bool timing = scal_pass_timing_enabled();
+    // The program the submit loop reads: the stack buffer on today's path, or
+    // the built/cached bytes under the list cache.
+    std::vector<uint8_t> built_program;
+    const uint8_t *      program_ptr = nullptr;
 
-    // Stage the lists into the scal-DRAM home over the PDMA transport. h2d waits
-    // its own completion group, so the bytes are in DRAM before the scheduler
-    // program is submitted.
-    if (home == scal_pass_list_home::scal_dram) {
+    if (cache_active) {
+        // h1322 lever E2: build and stage only on a miss; a hit re-submits the
+        // lists already resident in their slot and the program built for it.
+        scal_list_cache & cache = cache_registry().by_fd[fd];
+        cache.configure(true, cfg.budget);
+        if (!cache_registry().engaged) {
+            cache_registry().engaged = true;
+            GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: on, budget %u B\n", cfg.budget);
+        }
         scal_copy * sc = gaudi_session_for_fd(fd).scal_copy_transport();
         if (sc == nullptr) {  // the check above passed; this is unreachable
             return refusef(err, "list home scal_dram: the scal copy transport is unavailable at the stage");
         }
-        // h1320 Item 3: h2d waits its own completion group, so this bucket is
-        // the exposed list staging (the copy AND its completion wait).
-        std::chrono::steady_clock::time_point stage_t0;
+        auto build_stage = [&](uint32_t off, scal_tpc_pass_plan * p, std::vector<uint8_t> * prog,
+                               std::string * e) -> bool {
+            // Worst case for this pass's list area: one pair per chunk.
+            const uint32_t       worst = (uint32_t) (n * SCAL_PASS_LIST_PAIR_BYTES);
+            std::vector<uint8_t> stage(worst, 0);
+            prog->assign(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
+            std::chrono::steady_clock::time_point b0;
+            if (timing) {
+                b0 = std::chrono::steady_clock::now();
+            }
+            const bool ok = scal_tpc_pass_build(chunks, n, build_opts, stage.data(), (uint32_t) stage.size(),
+                                                list_area_core + off, prog->data(), (uint32_t) prog->size(), p, e);
+            if (timing) {
+                scal_pass_timing_add_build(scal_pass_elapsed_us(b0, std::chrono::steady_clock::now()));
+            }
+            if (!ok) {
+                return false;
+            }
+            std::chrono::steady_clock::time_point s0;
+            if (timing) {
+                s0 = std::chrono::steady_clock::now();
+            }
+            const bool staged = sc->h2d(list_area_va + off, stage.data(), p->area_bytes);
+            if (timing) {
+                scal_pass_timing_add_stage(scal_pass_elapsed_us(s0, std::chrono::steady_clock::now()));
+            }
+            if (!staged) {
+                if (e != nullptr) {
+                    char msg[192];
+                    std::snprintf(msg, sizeof(msg), "list home scal_dram: staging %u B to va 0x%llx failed",
+                                  p->area_bytes, (unsigned long long) (list_area_va + off));
+                    *e = msg;
+                }
+                return false;
+            }
+            p->staged_bytes = p->area_bytes;
+            return true;
+        };
+        if (!scal_tpc_pass_cache_select(cache, chunks, n, build_opts, build_opts.recipe_base_va, &plan,
+                                        &program_ptr, &built_program, build_stage, err)) {
+            return false;
+        }
+    } else {
+        // Today's path: build into the host stage/ECB area and, for the scal-DRAM
+        // home, stage the used prefix to the base.
+        std::chrono::steady_clock::time_point build_t0;
         if (timing) {
-            stage_t0 = std::chrono::steady_clock::now();
+            build_t0 = std::chrono::steady_clock::now();
         }
-        const bool staged = sc->h2d(list_area_va, list_stage.data(), plan.area_bytes);
+        const bool built = scal_tpc_pass_build(chunks, n, build_opts, list_area, list_area_bytes, list_area_core,
+                                               program, sizeof(program), &plan, err);
         if (timing) {
-            scal_pass_timing_add_stage(
-                scal_pass_elapsed_us(stage_t0, std::chrono::steady_clock::now()));
+            scal_pass_timing_add_build(scal_pass_elapsed_us(build_t0, std::chrono::steady_clock::now()));
         }
-        if (!staged) {
-            return refusef(err, "list home scal_dram: staging %u B to va 0x%llx failed", plan.area_bytes,
-                           (unsigned long long) list_area_va);
+        if (!built) {
+            return false;
         }
-        plan.staged_bytes = plan.area_bytes;
+        // Stage the lists into the scal-DRAM home over the PDMA transport. h2d
+        // waits its own completion group, so the bytes are in DRAM before the
+        // scheduler program is submitted.
+        if (home == scal_pass_list_home::scal_dram) {
+            scal_copy * sc = gaudi_session_for_fd(fd).scal_copy_transport();
+            if (sc == nullptr) {  // the check above passed; this is unreachable
+                return refusef(err, "list home scal_dram: the scal copy transport is unavailable at the stage");
+            }
+            // h1320 Item 3: h2d waits its own completion group, so this bucket is
+            // the exposed list staging (the copy AND its completion wait).
+            std::chrono::steady_clock::time_point stage_t0;
+            if (timing) {
+                stage_t0 = std::chrono::steady_clock::now();
+            }
+            const bool staged = sc->h2d(list_area_va, list_stage.data(), plan.area_bytes);
+            if (timing) {
+                scal_pass_timing_add_stage(scal_pass_elapsed_us(stage_t0, std::chrono::steady_clock::now()));
+            }
+            if (!staged) {
+                return refusef(err, "list home scal_dram: staging %u B to va 0x%llx failed", plan.area_bytes,
+                               (unsigned long long) list_area_va);
+            }
+            plan.staged_bytes = plan.area_bytes;
+        }
+        program_ptr = program;
     }
     plan.list_home = home;
     // h1317 Item 3: the ring's stream id. compute0's firmware index is 0; the
@@ -801,7 +1149,7 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         submit_t0 = std::chrono::steady_clock::now();
     }
     for (uint32_t p = 0; p < plan.n_programs; p++) {
-        const uint8_t * prog      = program + plan.program_offset[p];
+        const uint8_t * prog      = program_ptr + plan.program_offset[p];
         const uint32_t  prog_bytes = plan.program_size[p];
         if (route == scal_pass_route::vendor) {
             // The vendor route: lay the program at the compute0 command buffer's
