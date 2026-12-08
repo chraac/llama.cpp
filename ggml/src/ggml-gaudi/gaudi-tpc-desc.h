@@ -387,6 +387,13 @@ inline bool     tpc_cmd_sync_ok() { return tpc_cmd_sync_state().ok; }
 // The default argument's sentinel: "use the OP class's knob value".
 inline constexpr uint32_t tpc_cmd_from_knob = 0xFFFFFFFFu;
 
+// h1326: the program class, for the class-scoped vendor forms (vendor_wait /
+// vendor_op). It is passed explicitly because the launch value cannot name the
+// class — with the tpc_cmd knobs unset, tpc_cmd_sync() and tpc_cmd_op() are
+// both 0x1F. Defaults to op so every call site that does not name a role keeps
+// its bytes under the existing forms (the role is read only by the new forms).
+enum class program_role : uint8_t { op = 0, sync = 1 };
+
 // h1317 Item 18: Synapse's launch form, behind GGML_GAUDI_TPC_LAUNCH_FORM.
 //   unset / empty -> today's form (one combined tpc_cmd write), byte for byte —
 //                    unless the scal pass is engaged (h1317 Item 36), in which
@@ -405,6 +412,12 @@ inline constexpr uint32_t tpc_cmd_from_knob = 0xFFFFFFFFu;
 //                    (0x0F via the Item 16/17 knobs) no prefix is emitted and
 //                    only the class value is written.
 //   "vendor_nomask" -> the same with the icache base low written unmasked.
+//   "vendor_wait" -> h1326: the vendor prefix emitted for the SYNC class only
+//                    (the wait and signal programs, told apart by the explicit
+//                    program_role parameter below); op programs are written
+//                    without the prefix. Both classes still launch with the
+//                    class value's 0x10 bit cleared (0x0F).
+//   "vendor_op"   -> the mirror: the prefix for OP programs only.
 //   any other value -> one named error and the launch is refused (build_program
 //                    emits no bytes; the caller/unit refuses a zero-length CB).
 //
@@ -422,7 +435,7 @@ inline constexpr uint32_t tpc_cmd_prefetch            = 0x10u;        // icache_
 
 struct tpc_launch_form_state {
     bool     ok;    // false: an invalid value was seen (the error was printed)
-    uint32_t form;  // 0 = today, 1 = vendor (masked), 2 = vendor_nomask
+    uint32_t form;  // 0 = today, 1 = vendor (masked), 2 = vendor_nomask, 3 = vendor_wait, 4 = vendor_op
 };
 
 // h1317 Item 36: the scal-pass engagement, a process-wide flag. The launcher
@@ -444,7 +457,7 @@ struct tpc_launch_form_env {
     bool     parsed;        // the cache below is filled
     bool     ok;            // false: an invalid explicit value (error printed)
     bool     explicit_set;  // a non-empty value was given (including "default")
-    uint32_t explicit_form; // 0 today, 1 vendor (masked), 2 vendor_nomask
+    uint32_t explicit_form; // 0 today, 1 vendor (masked), 2 vendor_nomask, 3 vendor_wait, 4 vendor_op
 };
 inline tpc_launch_form_env & tpc_launch_form_env_slot() {
     static tpc_launch_form_env s{ false, true, false, 0 };
@@ -459,6 +472,8 @@ inline const tpc_launch_form_state & tpc_launch_form() {
     static const tpc_launch_form_state ours{ true, 0 };
     static const tpc_launch_form_state vendor{ true, 1 };
     static const tpc_launch_form_state vendor_nomask{ true, 2 };
+    static const tpc_launch_form_state vendor_wait{ true, 3 };
+    static const tpc_launch_form_state vendor_op{ true, 4 };
     static const tpc_launch_form_state refused{ false, 0 };
 
     tpc_launch_form_env & e = tpc_launch_form_env_slot();
@@ -485,10 +500,27 @@ inline const tpc_launch_form_state & tpc_launch_form() {
                          "(GGML_GAUDI_TPC_LAUNCH_FORM)\n");
             e.explicit_set  = true;
             e.explicit_form = 2;
+        } else if (std::strcmp(v, "vendor_wait") == 0) {
+            std::fprintf(stderr,
+                         "ggml-gaudi: tpc: launch form vendor_wait — 13-packet prefetch to "
+                         "tsb_cfg_mtrr_2, icache base masked to 0xFFFFE000, prefetch tpc_cmd 0x10, "
+                         "launch tpc_cmd 0x0f; the prefix is emitted for the WAIT/SIGNAL programs only "
+                         "(GGML_GAUDI_TPC_LAUNCH_FORM)\n");
+            e.explicit_set  = true;
+            e.explicit_form = 3;
+        } else if (std::strcmp(v, "vendor_op") == 0) {
+            std::fprintf(stderr,
+                         "ggml-gaudi: tpc: launch form vendor_op — 13-packet prefetch to "
+                         "tsb_cfg_mtrr_2, icache base masked to 0xFFFFE000, prefetch tpc_cmd 0x10, "
+                         "launch tpc_cmd 0x0f; the prefix is emitted for the OP programs only "
+                         "(GGML_GAUDI_TPC_LAUNCH_FORM)\n");
+            e.explicit_set  = true;
+            e.explicit_form = 4;
         } else {
             std::fprintf(stderr,
                          "ggml-gaudi: tpc: GGML_GAUDI_TPC_LAUNCH_FORM must be unset/empty, \"vendor\", "
-                         "\"vendor_nomask\" or \"default\" (got \"%s\"); refusing the launch\n",
+                         "\"vendor_nomask\", \"vendor_wait\", \"vendor_op\" or \"default\" (got \"%s\"); "
+                         "refusing the launch\n",
                          v);
             e.ok = false;
         }
@@ -497,7 +529,13 @@ inline const tpc_launch_form_state & tpc_launch_form() {
         return refused;
     }
     if (e.explicit_set) {
-        return e.explicit_form == 1 ? vendor : (e.explicit_form == 2 ? vendor_nomask : ours);
+        switch (e.explicit_form) {
+            case 1: return vendor;
+            case 2: return vendor_nomask;
+            case 3: return vendor_wait;
+            case 4: return vendor_op;
+            default: return ours;
+        }
     }
     // unset/empty: the h1317 Item 36 scal-pass default.
     if (tpc_scal_pass_default_armed()) {
@@ -525,7 +563,8 @@ inline void tpc_launch_form_reset_for_test() {
 inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,
                                     const uint64_t lut[4] = nullptr, uint32_t pulses = 0,
                                     bool exec_eng_barrier = false,
-                                    uint32_t tpc_cmd_value = tpc_cmd_from_knob) {
+                                    uint32_t tpc_cmd_value = tpc_cmd_from_knob,
+                                    program_role role = program_role::op) {
     const tpc_cmd_knob_state & k = tpc_cmd_op_state();
     if (!k.ok) {
         return program_layout{};  // refused: no bytes emitted, the caller's check rejects the launch
@@ -535,7 +574,16 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
         return program_layout{};  // refused: no bytes emitted
     }
     const uint32_t cmd = tpc_cmd_value == tpc_cmd_from_knob ? k.value : tpc_cmd_value;
-    const bool     prefetch = lf.form != 0 && (cmd & tpc_cmd_prefetch) != 0;
+    // h1326: the launch write clears 0x10 for EVERY program under every vendor
+    // form, whether or not the prefetch prefix was emitted. Keying it on the
+    // form (not on the per-program prefix) is byte-identical for forms 0/1/2 and
+    // is what makes vendor_wait/vendor_op differ from vendor only in the
+    // prefix's presence.
+    const bool vendor_launch = lf.form != 0;
+    bool       prefetch      = vendor_launch && (cmd & tpc_cmd_prefetch) != 0;
+    if ((lf.form == 3 && role != program_role::sync) || (lf.form == 4 && role != program_role::op)) {
+        prefetch = false;  // the class-scoped forms emit the prefix for one class only
+    }
     program_layout lay;
     const size_t   start = b.bytes().size();
     if (prefetch) {
@@ -576,7 +624,9 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
     // class value without the bit is written as given. (h1317 Items 16/17 bug:
     // this write used the raw parameter instead of the resolved `cmd`, so a
     // default-path program wrote the 0xFFFFFFFF sentinel — fixed here.)
-    b.wreg32(tpc_cmd, prefetch ? (cmd & ~tpc_cmd_prefetch) : cmd, cb::barrier::eng);
+    // h1326: keyed on the form, so a vendor_wait/vendor_op program that emitted
+    // no prefix still launches with the 0x10 bit cleared.
+    b.wreg32(tpc_cmd, vendor_launch ? (cmd & ~tpc_cmd_prefetch) : cmd, cb::barrier::eng);
     b.wreg32(tpc_execute, 1, exec_eng_barrier ? cb::barrier::eng : cb::barrier::none);
     lay.bytes = (uint32_t) (b.bytes().size() - start);
     return lay;

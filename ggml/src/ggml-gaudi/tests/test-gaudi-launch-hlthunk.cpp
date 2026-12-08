@@ -373,10 +373,12 @@ static tpc::desc launch_form_test_desc() {
     return d;
 }
 
-static std::vector<uint8_t> launch_form_build(uint64_t kernel_va) {
+static std::vector<uint8_t> launch_form_build(uint64_t kernel_va,
+                                              tpc::program_role role = tpc::program_role::op) {
     cb::builder b;
     const tpc::desc d = launch_form_test_desc();
-    tpc::build_program(b, d, kernel_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true);
+    tpc::build_program(b, d, kernel_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true,
+                       tpc::tpc_cmd_from_knob, role);
     return b.bytes();
 }
 
@@ -471,6 +473,58 @@ TEST(LaunchForm, ScalPassDefaultIsVendorAndDefaultRestoresOurs) {
     const tpc::desc d = launch_form_test_desc();
     tpc::build_program(refused, d, kernel_va, nullptr, 0, /*exec_eng_barrier*/ true);
     EXPECT_TRUE(refused.bytes().empty()) << "a refused form must emit no bytes";
+
+    // restore the process-wide state for any test that runs after this one.
+    tpc::tpc_launch_form_reset_for_test();
+    unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+}
+
+// h1326: the two class-scoped vendor forms. Each is byte-identical to the
+// existing "vendor" form on its own class and equal to that form minus the
+// 16-packet prefix on the other class; the OTHER class's launch write still
+// carries tpc_cmd 0x0f (only the prefix's presence changes).
+TEST(LaunchForm, VendorWaitAndVendorOpScopeThePrefixToTheirClass) {
+    const uint64_t kernel_va = 0x0001001800002000ull;
+
+    // reference: the base vendor form, role-independent.
+    tpc::tpc_launch_form_reset_for_test();
+    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor", 1);
+    const std::vector<uint8_t> vendor_sync = launch_form_build(kernel_va, tpc::program_role::sync);
+    const std::vector<uint8_t> vendor_op   = launch_form_build(kernel_va, tpc::program_role::op);
+    ASSERT_EQ(vendor_sync, vendor_op) << "the base vendor form must not depend on the role";
+    ASSERT_EQ(vendor_sync.size(),
+              launch_form_todays_bytes(kernel_va).size() + 16u * sizeof(packet_wreg32));
+
+    // the no-prefix program: the vendor bytes without the 16-packet prefix.
+    std::vector<uint8_t> no_prefix = vendor_sync;
+    no_prefix.erase(no_prefix.begin(), no_prefix.begin() + 16 * sizeof(packet_wreg32));
+    ASSERT_EQ(no_prefix.size(), launch_form_todays_bytes(kernel_va).size());
+
+    // vendor_wait: the prefix on the sync class only.
+    tpc::tpc_launch_form_reset_for_test();
+    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_wait", 1);
+    ASSERT_TRUE(tpc::tpc_launch_form().ok);
+    EXPECT_EQ(tpc::tpc_launch_form().form, 3u);
+    EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::sync), vendor_sync)
+        << "vendor_wait must keep the full prefix on a sync program";
+    EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::op), no_prefix)
+        << "vendor_wait must drop the prefix on an op program (launch tpc_cmd stays 0x0f)";
+
+    // vendor_op: the mirror.
+    tpc::tpc_launch_form_reset_for_test();
+    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_op", 1);
+    ASSERT_TRUE(tpc::tpc_launch_form().ok);
+    EXPECT_EQ(tpc::tpc_launch_form().form, 4u);
+    EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::op), vendor_op)
+        << "vendor_op must keep the full prefix on an op program";
+    EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::sync), no_prefix)
+        << "vendor_op must drop the prefix on a sync program (launch tpc_cmd stays 0x0f)";
+
+    // an explicit new value still wins over the armed scal-pass default.
+    tpc::tpc_launch_form_reset_for_test();
+    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_wait", 1);
+    tpc::tpc_arm_scal_pass_default(true);
+    EXPECT_EQ(tpc::tpc_launch_form().form, 3u) << "an explicit value must beat the armed default";
 
     // restore the process-wide state for any test that runs after this one.
     tpc::tpc_launch_form_reset_for_test();

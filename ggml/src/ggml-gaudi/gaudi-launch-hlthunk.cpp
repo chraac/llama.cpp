@@ -4731,7 +4731,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync());
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: publish chunk qid %u word 0x%llx\n", qid,
                           (unsigned long long) word_va);
@@ -5996,7 +5996,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         tpc::build_program(b, wd, wait_kva, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync());
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: %s chunk qid %u words %u (idx at 0x%llx) publishes 0x%llx\n",
                           order_nospin_ ? "wait_nop" : "wait_idx",
@@ -6065,7 +6065,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         tpc::build_program(b, wd, wait_kernel_->device_addr, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync());
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
         if (env_on("GGML_GAUDI_BATCH_TRACE")) {
             GGML_LOG_INFO("ggml-gaudi: wait chunk qid %u dep %u words %u at 0x%llx target 0x%llx\n",
                           qid, dep_op, rec.parts, (unsigned long long) rec.slots,
