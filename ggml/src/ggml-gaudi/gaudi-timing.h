@@ -41,6 +41,11 @@
 
 namespace ggml::gaudi {
 
+// gaudi-ops.cpp: the typed env reader (records the knob for the one
+// `[gaudi-knobs]` census line). Declared here so this header reads its knob
+// through the registry without dragging gaudi-ops.h in.
+const char * knob_getenv(const char * name);
+
 struct timing {
     struct bucket {
         double us = 0.0;
@@ -49,7 +54,7 @@ struct timing {
 
     static bool enabled() {
         static const bool e = [] {
-            const char * v = getenv("GGML_GAUDI_LAUNCH_TIMING");
+            const char * v = knob_getenv("GGML_GAUDI_LAUNCH_TIMING");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
         return e;

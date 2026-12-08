@@ -533,7 +533,7 @@ class hlthunk_launcher final : public launcher {
         // the launch path is direct-CS by construction (SRAM CBs, device-VA
         // chunks, per-op waits); the group form (S1) is legacy-only, so make
         // legacy the transport when the caller did not pick one explicitly
-        if (const char * t = getenv("GAUDI_SUBMIT"); t == nullptr || t[0] == '\0') {
+        if (const char * t = ggml::gaudi::knob_getenv("GAUDI_SUBMIT"); t == nullptr || t[0] == '\0') {
             setenv("GAUDI_SUBMIT", "legacy", 1);
         }
         // S11: one CS per graph pass. Needs the legacy group submit and the

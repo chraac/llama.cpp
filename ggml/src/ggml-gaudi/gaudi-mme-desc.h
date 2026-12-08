@@ -274,7 +274,7 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
     // publishes engine 0's descriptor to BOTH chunks, so the control must cover
     // exactly half the output; same binary, same operands.
     {
-        const char * e1 = std::getenv("GGML_GAUDI_MME_ENG1");
+        const char * e1 = knob_getenv("GGML_GAUDI_MME_ENG1");
         if (e1 != nullptr && e1[0] == '0' && e1[1] == '\0') {
             std::memcpy(plan.desc[1], plan.desc[0], desc_bytes);
             std::fprintf(stderr, "ggml-gaudi: mme-mulmat seam: ENGINE-1 CONTROL (descriptor 0 in both chunks)\n");

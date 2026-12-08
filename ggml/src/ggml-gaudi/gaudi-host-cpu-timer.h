@@ -73,6 +73,13 @@
 #include <cstdio>
 #include <cstdlib>
 
+namespace ggml::gaudi {
+// gaudi-ops.cpp: the typed env reader (records the knob for the one
+// `[gaudi-knobs]` census line). Declared here so this header reads its knob
+// through the registry without dragging gaudi-ops.h in.
+const char * knob_getenv(const char * name);
+}  // namespace ggml::gaudi
+
 namespace ggml::gaudi::hostcpu {
 
 // Monotonic wall clock, microseconds. HOSTCPU_PLANT_MUTANT swaps in a
@@ -145,7 +152,7 @@ static inline timer_state & state() {
 // knobs as empty strings, so presence is not "enabled").
 static inline bool enabled() {
     static const bool e = [] {
-        const char * v = getenv("GGML_GAUDI_HOST_CPU_TIMER");
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_HOST_CPU_TIMER");
         return v != nullptr && v[0] != '\0';
     }();
     return e;

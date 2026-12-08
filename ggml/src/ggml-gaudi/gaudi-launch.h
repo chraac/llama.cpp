@@ -47,6 +47,11 @@ struct ggml_tensor;  // global forward decl; keep this header ggml-header-free
 
 namespace ggml::gaudi {
 
+// gaudi-ops.cpp: the typed env reader (records the knob for the one
+// `[gaudi-knobs]` census line). Declared here so this header reads
+// GGML_GAUDI_RAW_DISPATCH through the registry without dragging gaudi-ops.h in.
+const char * knob_getenv(const char * name);
+
 // tensor operand view. dims are logical, FCD (fastest-varying) first — the
 // Synapse/TPC convention; trailing dims are 0.
 struct gaudi_tensor_view {
@@ -144,7 +149,7 @@ struct gaudi_raw_dispatch {
 // documented as empty assignments; the literal "0" is ON for env_on, so this
 // check deliberately matches only "absent/empty" as OFF).
 inline bool gaudi_raw_dispatch_enabled() {
-    const char * v = std::getenv("GGML_GAUDI_RAW_DISPATCH");
+    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_RAW_DISPATCH");
     return v != nullptr && v[0] != '\0';
 }
 

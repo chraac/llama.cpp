@@ -131,6 +131,17 @@ const char * const k_routed_files[] = {
     "gaudi-hlthunk-session.cpp", "gaudi-kernel-loader.cpp", "gaudi-host-map.cpp",
     "gaudi-scal-init.cpp",       "gaudi-scal-operands.cpp", "gaudi-scal-stream.cpp",
     "gaudi-launch-mock.cpp",     "gaudi-repack.cpp",        "gaudi-hlthunk-shim.cpp",
+    // h1278: the launcher's own GAUDI_SUBMIT read moved to knob_getenv too.
+    "gaudi-launch-hlthunk.cpp",
+};
+
+// h1278: the raw getenv sites the earlier lane left in headers were routed to
+// knob_getenv, so the same census now holds these headers to the one rule.
+// gaudi-prof.h's sites sit under GGML_GAUDI_PROFILING and gaudi-mme-desc.h's one
+// under the card rung's inline path, but the SOURCE text is always scanned.
+const char * const k_routed_headers[] = {
+    "gaudi-launch.h", "gaudi-host-cpu-timer.h", "gaudi-timing.h", "gaudi-prof.h",
+    "gaudi-mme-desc.h",
 };
 
 }  // namespace
@@ -191,6 +202,20 @@ TEST(knobs, census_flags_a_planted_raw_getter) {
 TEST(knobs, routed_backend_files_have_no_raw_GGML_GAUDI_getenv) {
     std::string report;
     for (const char * file : k_routed_files) {
+        const std::string path = std::string(GAUDI_SOURCE_DIR) + "/" + file;
+        const std::string text = read_file(path);
+        ASSERT_FALSE(text.empty()) << "cannot read " << path << " (census would be vacuous)";
+        for (const auto & v : scan_source(text, file)) {
+            report += v.file + ":" + std::to_string(v.line) + ": raw getenv(\"" + v.name + "\")\n";
+        }
+    }
+    EXPECT_TRUE(report.empty()) << "unregistered GGML_GAUDI_* getenv sites remain:\n" << report;
+}
+
+// h1278: the headers routed in this lane carry no raw GGML_GAUDI_* getenv.
+TEST(knobs, routed_headers_have_no_raw_GGML_GAUDI_getenv) {
+    std::string report;
+    for (const char * file : k_routed_headers) {
         const std::string path = std::string(GAUDI_SOURCE_DIR) + "/" + file;
         const std::string text = read_file(path);
         ASSERT_FALSE(text.empty()) << "cannot read " << path << " (census would be vacuous)";

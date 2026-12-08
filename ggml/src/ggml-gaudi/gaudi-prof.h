@@ -62,6 +62,11 @@
 
 namespace ggml::gaudi {
 
+// gaudi-ops.cpp: the typed env reader (records the knob for the one
+// `[gaudi-knobs]` census line). Declared here so this header reads its knobs
+// through the registry without dragging gaudi-ops.h in.
+const char * knob_getenv(const char * name);
+
 class profiler {
   public:
     static profiler & get() {
@@ -89,7 +94,7 @@ class profiler {
 
   private:
     profiler() {
-        const char * v = getenv("GGML_GAUDI_PROFILE");
+        const char * v = knob_getenv("GGML_GAUDI_PROFILE");
         if (v == nullptr || v[0] == '\0' || v[0] == '0') {
             return;
         }
@@ -181,9 +186,9 @@ class perf_logger {
 
   private:
     perf_logger() {
-        const char * v = getenv("GGML_GAUDI_PERF_LOGGER");
+        const char * v = knob_getenv("GGML_GAUDI_PERF_LOGGER");
         on_ = v != nullptr && v[0] != '\0' && v[0] != '0';
-        if (const char * f = getenv("GGML_GAUDI_PERF_LOGGER_FREQUENCY"); f != nullptr && f[0] != '\0') {
+        if (const char * f = knob_getenv("GGML_GAUDI_PERF_LOGGER_FREQUENCY"); f != nullptr && f[0] != '\0') {
             const unsigned long n = strtoul(f, nullptr, 0);
             if (n > 0) {
                 freq_ = n;
