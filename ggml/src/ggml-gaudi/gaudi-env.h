@@ -33,7 +33,11 @@ inline char ** gaudi_environ() {
     return *_get_environ();
 }
 #else
+// C linkage, exactly as <unistd.h> declares it: a C++-linkage redeclaration is
+// a conflicting declaration in any translation unit that includes <unistd.h>.
+extern "C" {
 extern char ** environ;
+}
 inline char ** gaudi_environ() {
     return environ;
 }
