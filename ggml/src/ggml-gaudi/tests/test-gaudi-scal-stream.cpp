@@ -1340,9 +1340,11 @@ TEST_F(ScalStreamTest, ScalTpcPassRingStreamKnob) {
 
     // h1317 Item 3: "0" is compute0's firmware index, not an OFF value.
     setenv("GGML_GAUDI_SCAL_PASS_STREAM", "0", 1);
+    ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err)) << err;
     EXPECT_EQ(scal_stream::acquire(fd)->stream_id(), 0u);
     unsetenv("GGML_GAUDI_SCAL_PASS_STREAM");
+    ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
 
     // unset -> the raw ring's default; the unit re-registers when the id moves.
     ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err)) << err;
@@ -1371,6 +1373,7 @@ TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToRawRing) {
     EXPECT_EQ(std::string(scal_pass_route_name(scal_pass_route::vendor)), "vendor");
 
     unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+    ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     std::string        err;
     scal_tpc_pass_plan plan;
     ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan)) << err;
@@ -1384,11 +1387,13 @@ TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToRawRing) {
 
     // an unknown value is a named warning + the raw ring, never vendor
     setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "bogus", 1);
+    ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     scal_tpc_pass_plan plan2;
     err.clear();
     ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan2)) << err;
     EXPECT_EQ(plan2.route, scal_pass_route::raw_ring);
     unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+    ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
 }
 
 // h1317: the vendor route refuses by name when there is no scal handle (the CI
@@ -1410,10 +1415,12 @@ TEST_F(ScalStreamTest, ScalTpcPassVendorRouteRefusesWithoutShim) {
     opts.list_home      = scal_pass_list_home::ecb_area;  // isolate the vendor refusal
 
     setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "vendor", 1);
+    ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     std::string        err;
     scal_tpc_pass_plan plan;
     EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan));
     unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+    ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
 
     EXPECT_NE(err.find("vendor route"), std::string::npos) << err;
     EXPECT_NE(err.find("GGML_GAUDI_SCAL_OPERANDS"), std::string::npos) << err;

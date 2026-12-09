@@ -14,8 +14,10 @@
 //
 // Header-only so any file that needs a scal-pass knob can ask for it.
 
-#include "gaudi-ops.h"            // knob_getenv, ggml.h (GGML_LOG_WARN)
+#include "gaudi-ops.h"            // knob_getenv
 #include "gaudi-scal-tpc-pass.h"  // the enums, scal_list_cache_cfg and its parser, the stream constants
+
+#include "../ggml-impl.h"  // GGML_LOG_WARN (ggml.h declares the function, not the macro)
 
 #include <cstdint>
 #include <cstdlib>  // std::strtoul
