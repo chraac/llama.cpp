@@ -74,6 +74,13 @@ static bool env_off(const char * name) {
     return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
 
+// h1327: read once, not on every tensor copy (moves to the knob table after
+// the re-run).
+static bool q8_trace_on() {
+    static const bool on = env_on("GGML_GAUDI_Q8_TRACE");
+    return on;
+}
+
 // h1293: Route A -- the decode-only conv-cluster claim. OFF unless set to a
 // value other than ""/"0" (compose forwards an unset knob as empty).
 static bool concat_decode_on() {
@@ -503,7 +510,7 @@ struct ggml_backend_gaudi_buffer_impl {
             // performs the same copy, so both worlds share one path
             ggml::gaudi::gaudi_session_copy_h2d(from_buffer(buffer)->fd, (uint64_t) tensor->data + offset, data, size);
         }
-        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+        if (q8_trace_on()) {
             GGML_LOG_INFO("ggml-gaudi: set_tensor: %s (%s) host %d offset %zu size %zu\n", tensor->name,
                           ggml_op_name(tensor->op), (int) from_buffer(buffer)->host, offset, size);
         }
@@ -518,7 +525,7 @@ struct ggml_backend_gaudi_buffer_impl {
                            void *                     data,
                            size_t                     offset,
                            size_t                     size) {
-        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+        if (q8_trace_on()) {
             // h961/h968: the device VA is the only field that says whether two
             // copies of one CPU split share a contiguous range. It is logged
             // here (not a new knob) so the copy census can certify adjacency
@@ -664,7 +671,7 @@ struct ggml_backend_gaudi_buffer_type_impl {
                 return nullptr;
             }
         }
-        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+        if (q8_trace_on()) {
             GGML_LOG_INFO("ggml-gaudi: device buffer alloc: %.2f MiB at 0x%llx\n", size / 1024.0 / 1024.0,
                           (unsigned long long) base);
         }
@@ -738,7 +745,7 @@ struct ggml_backend_gaudi_host_buffer_type {
             GGML_LOG_ERROR("%s: allocating %.2f MiB: malloc failed\n", __func__, size / 1024.0 / 1024.0);
             return nullptr;
         }
-        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+        if (q8_trace_on()) {
             GGML_LOG_INFO("ggml-gaudi: host buffer alloc: %.2f MiB at %p\n", size / 1024.0 / 1024.0, host_ptr);
         }
 
@@ -1138,6 +1145,12 @@ struct ggml_backend_gaudi_context {
     split_gap_state                              split_gap;
 #endif
     ggml_backend                                 backend;  // handed out as a non-const handle, so not const
+    // h1327: read once per context, not on every graph
+    const bool q8_trace_ = env_on("GGML_GAUDI_Q8_TRACE");
+    const bool pipeline_ = [] {
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PIPELINE");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
 
     explicit ggml_backend_gaudi_context(int32_t device) :
         device(device),
@@ -1257,7 +1270,7 @@ struct ggml_backend_gaudi_context {
 
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
         ggml_backend_gaudi_context * ctx = from_backend(backend);
-        const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
+        const bool trace = ctx->q8_trace_;
         // h1256: the ONE `[gaudi-knobs]` line, emitted at the end of the first
         // graph_compute (RAII covers every return). It fires after the node loop
         // has run the dispatch-site parsers, so the line names knobs that a
@@ -1382,11 +1395,7 @@ struct ggml_backend_gaudi_context {
         // model is coherent only with per-op waits). Enable with
         // `GGML_GAUDI_PIPELINE=1` for measurement until S11 orders chunks with
         // SOB dependencies.
-        const bool pipeline = [] {
-            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PIPELINE");
-            return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
-        }();
-        ctx->launcher->set_pipeline(pipeline);
+        ctx->launcher->set_pipeline(ctx->pipeline_);
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
 
@@ -1699,11 +1708,11 @@ struct ggml_backend_gaudi_device_impl {
     static ggml_backend_t init_backend(ggml_backend_dev_t dev, const char * params) {
         GGML_UNUSED(params);
 
-        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+        if (q8_trace_on()) {
             GGML_LOG_INFO("ggml-gaudi: init_backend: enter\n");
         }
         ggml_backend_t b = ggml_backend_gaudi_init(from_dev(dev)->device);
-        if (env_on("GGML_GAUDI_Q8_TRACE")) {
+        if (q8_trace_on()) {
             GGML_LOG_INFO("ggml-gaudi: init_backend: %s\n", b != nullptr ? "ok" : "failed");
         }
         return b;

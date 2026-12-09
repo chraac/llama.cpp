@@ -284,6 +284,12 @@ static bool env_on(const char * name) {
     return v != nullptr && v[0] != '\0';
 }
 
+// "on unless exactly 0" (the CS_SINGLE / SO_PER_PART shape); init-time only
+static bool env_not_zero(const char * name) {
+    const char * v = ggml::gaudi::knob_getenv(name);
+    return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+}
+
 // h1191: default-ON bisect knob for the host-KV L10 fault. MULTI=0 refuses any
 // prepared-pass entry with more than one pass (single-pass entries still cache).
 // Inert when unset/empty.
@@ -760,13 +766,33 @@ class hlthunk_launcher final : public launcher {
         }
         // h1327: everything batch_flush() used to ask the environment, asked
         // here once. The flush path reads no knob.
-        batch_trace_    = batch_trace_;
-        op_trace_       = op_trace_;
+        batch_trace_    = env_on("GGML_GAUDI_BATCH_TRACE");
+        op_trace_       = env_on("GGML_GAUDI_OP_TRACE");
         img_hash_path_  = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_HASH");
         img_dump_dir_   = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_DUMP");
         img_dump_range_ = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_DUMP_RANGE");
         // and the scal pass's own knobs are loaded now, not on the first pass
         (void) ggml::gaudi::scal_pass_knobs::instance();
+        // h1327: and everything launch() / scratch() asked on every op.
+        q8_trace_            = env_on("GGML_GAUDI_Q8_TRACE");
+        dump_desc_           = ggml::gaudi::knob_getenv("GGML_GAUDI_DUMP_DESC");
+        batch_alldeps_       = env_on("GGML_GAUDI_BATCH_ALLDEPS");
+        pub_chunk_forced_    = env_on("GGML_GAUDI_BATCH_PUB_CHUNK");
+        batch_scratch_epoch_ = env_on("GGML_GAUDI_BATCH_SCRATCH_EPOCH");
+        cs_single_           = env_not_zero("GGML_GAUDI_CS_SINGLE");
+        so_per_part_         = env_not_zero("GGML_GAUDI_SO_PER_PART");
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_DECODE_PARTS"); v != nullptr && v[0] != '\0') {
+            decode_parts_knob_ = (int64_t) strtoul(v, nullptr, 0);
+        }
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_PARTS"); v != nullptr && v[0] != '\0') {
+            tpc_parts_knob_ = (int64_t) strtoul(v, nullptr, 0);
+        }
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_SO_FIXED"); v != nullptr && v[0] != '\0') {
+            so_fixed_knob_ = strtoull(v, nullptr, 0) & 0xFFFFFFFFu;
+        }
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_DELAY_US"); v != nullptr && v[0] != '\0') {
+            batch_delay_us_ = (useconds_t) strtoul(v, nullptr, 0);
+        }
         // S20: the graph boundary is not a barrier. graph_compute() ends with
         // end_graph(), which closes the pass without draining it, so the host
         // runs the next graph's splits while this one executes. =0 restores the
@@ -1062,7 +1088,7 @@ class hlthunk_launcher final : public launcher {
                           (unsigned long long) d.raw.cb_dev_va, d.raw.cb_bytes, ok ? "submitted" : "FAILED");
             return ok ? 0 : -1;
         }
-        const bool trace = env_on("GGML_GAUDI_Q8_TRACE");
+        const bool trace = q8_trace_;
         if (trace) {
             // h1256: fprintf, not GGML_LOG_INFO -- a trace line a gate reads must
             // survive a run WITHOUT -v (the `[gaudi-op]` precedent).
@@ -1156,7 +1182,7 @@ class hlthunk_launcher final : public launcher {
         // descriptor evidence (§27.1): dump the built descriptor next to
         // the reference conventions so field-level diffs are possible in logs.
         // Empty-string check: compose forwards unset knobs as "" (§16 gotcha).
-        if (const char * dump = ggml::gaudi::knob_getenv("GGML_GAUDI_DUMP_DESC"); dump != nullptr && dump[0] != '\0') {
+        if (const char * dump = dump_desc_; dump != nullptr && dump[0] != '\0') {
             GGML_LOG_INFO("[gaudi-desc] hdr kernel=%s n_in=%u n_out=%u parts=%u\n",
                           d.kernel_name, d.n_inputs, d.n_outputs, d.parts_hint);
             GGML_LOG_INFO("%s", tpc::desc_dump(desc, n_tensors, d.kernel_name).c_str());
@@ -1219,15 +1245,15 @@ class hlthunk_launcher final : public launcher {
         // whose graphs land in 16..300 -- re-measure before trusting it there.
         // GGML_GAUDI_DECODE_PARTS still overrides both arms.
         uint32_t       decode_parts = decode_parts_for_graph();
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_DECODE_PARTS"); v != nullptr && v[0] != '\0') {
-            decode_parts = (uint32_t) strtoul(v, nullptr, 0);
+        if (decode_parts_knob_ >= 0) {
+            decode_parts = (uint32_t) decode_parts_knob_;
         }
         uint32_t parts = cols > 1 ? sram_parts_ : std::min(sram_parts_, decode_parts);
         if (d.parts_hint != 0) {
             parts = d.parts_hint;  // K22: split-K launches fill every TPC
         }
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_PARTS"); v != nullptr && v[0] != '\0') {
-            parts = (uint32_t) strtoul(v, nullptr, 0);  // experiment override
+        if (tpc_parts_knob_ >= 0) {
+            parts = (uint32_t) tpc_parts_knob_;  // experiment override
         }
         if (parts > sram_parts_) {
             parts = sram_parts_;
@@ -1410,7 +1436,7 @@ class hlthunk_launcher final : public launcher {
                 deps.push_back(batch_op - 1);
                 g_war_prevdep++;  // h913: the fallback's population, counted apart
             }
-            if (env_on("GGML_GAUDI_BATCH_ALLDEPS")) {
+            if (batch_alldeps_) {
                 // measurement knob: order against every earlier op in the pass
                 // (the "did we miss a writer?" falsifier)
                 deps.clear();
@@ -1444,10 +1470,7 @@ class hlthunk_launcher final : public launcher {
         // on this driver, i.e. 384 us of a 700 us launch at N=K=4096
         // (h4-oracle-notes §9). Keep the one-shot form only as a fallback.
         // GGML_GAUDI_CS_SINGLE=0 restores the per-partition submit/wait form.
-        const bool group_cs = [] {
-            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CS_SINGLE");
-            return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
-        }();
+        const bool group_cs = cs_single_;
 
         // ---- S11 in-kernel ordering (batch mode): the op's chunks carry the
         // pass's completion ring, the indices of the producer words they must
@@ -1511,7 +1534,7 @@ class hlthunk_launcher final : public launcher {
         // point of view. The signal chunk is a separate kernel launch that
         // runs after the producer retires, and that kernel boundary is what
         // makes the publish safe. (PUB=msg stays the measured-dead-end A/B.)
-        const bool pub_chunk_forced = env_on("GGML_GAUDI_BATCH_PUB_CHUNK");  // old bisector knob
+        const bool pub_chunk_forced = pub_chunk_forced_;  // old bisector knob
         const bool pub_kernel       = !batch_pub_signal_ && !pub_chunk_forced && !batch_noorder_;
         // h29 publish-on-behalf replaces this whole loop: a producer's word is
         // carried by the next chunk on its own queue, so an op nobody consumes
@@ -1524,19 +1547,13 @@ class hlthunk_launcher final : public launcher {
             }
         }
 
-        uint64_t so_fixed = 0;
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_SO_FIXED"); v != nullptr && v[0] != '\0') {
-            so_fixed = strtoull(v, nullptr, 0) & 0xFFFFFFFFu;
-        }
+        const uint64_t so_fixed = so_fixed_knob_;
 
         // N1: one SOB slot per partition within its dcore group. The address
         // only has to be valid now that the descriptor writes 0 (see
         // desc.so.message above), but keeping the slots distinct costs
         // nothing and keeps GGML_GAUDI_SO_FIXED/SO_PER_PART meaningful probes.
-        const bool so_per_part = [] {
-            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_SO_PER_PART");
-            return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
-        }();
+        const bool so_per_part = so_per_part_;
         uint32_t so_slot[4] = { 0, 0, 0, 0 };
 
         // S8/S11-lite: pick the next launch image slot. In pipeline mode a
@@ -2873,7 +2890,7 @@ class hlthunk_launcher final : public launcher {
         // size-keyed buffers and gets the WAR edge from the dependency tracker
         // instead (batch_war_, on by default there): a later quantizer waits
         // for the earlier GEMV that reads the same half.
-        const bool per_op_scratch = batch_ && env_on("GGML_GAUDI_BATCH_SCRATCH_EPOCH");
+        const bool per_op_scratch = batch_ && batch_scratch_epoch_;
         const uint64_t key = per_op_scratch
                                  ? (((scratch_epoch_ % batch_scratch_slices) << 40) | bytes)
                                  : (uint64_t) bytes;
@@ -7259,8 +7276,8 @@ class hlthunk_launcher final : public launcher {
         batch_region_++;  // next pass takes the other image region
         // measurement knob: does a device write into host-mapped memory (the
         // -nkvo 1 KV cache) become visible to the CPU before the CS retires?
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_DELAY_US"); v != nullptr && v[0] != '\0') {
-            usleep((useconds_t) strtoul(v, nullptr, 0));
+        if (batch_delay_us_ != 0) {
+            usleep(batch_delay_us_);
         }
         batch_chunks_.clear();
         batch_sram_used_ = 0;
@@ -7444,6 +7461,17 @@ class hlthunk_launcher final : public launcher {
     const char *                   img_dump_range_ = nullptr;
     bool                           batch_trace_    = false;    // cached GGML_GAUDI_BATCH_TRACE
     bool                           op_trace_       = false;    // cached GGML_GAUDI_OP_TRACE
+    bool                           q8_trace_            = false;    // cached GGML_GAUDI_Q8_TRACE
+    const char *                   dump_desc_           = nullptr;  // cached GGML_GAUDI_DUMP_DESC
+    bool                           batch_alldeps_       = false;    // cached GGML_GAUDI_BATCH_ALLDEPS
+    bool                           pub_chunk_forced_    = false;    // cached GGML_GAUDI_BATCH_PUB_CHUNK
+    bool                           batch_scratch_epoch_ = false;    // cached GGML_GAUDI_BATCH_SCRATCH_EPOCH
+    bool                           cs_single_           = true;     // cached GGML_GAUDI_CS_SINGLE
+    bool                           so_per_part_         = true;     // cached GGML_GAUDI_SO_PER_PART
+    int64_t                        decode_parts_knob_   = -1;       // GGML_GAUDI_DECODE_PARTS, -1 = unset
+    int64_t                        tpc_parts_knob_      = -1;       // GGML_GAUDI_TPC_PARTS, -1 = unset
+    uint64_t                       so_fixed_knob_       = 0;        // GGML_GAUDI_SO_FIXED
+    useconds_t                     batch_delay_us_      = 0;        // GGML_GAUDI_BATCH_DELAY_US
     uint64_t                       img_hash_passes_ = 0;
     // S13 chunk diet: minimum work items per partition for non-GEMV decode
     // launches (GGML_GAUDI_MIN_ITEMS_PER_PART, 0 disables). 8 is the value that

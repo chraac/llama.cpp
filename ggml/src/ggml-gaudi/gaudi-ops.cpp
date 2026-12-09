@@ -120,6 +120,13 @@ static bool env_on(const char * name) {
     return v != nullptr && v[0] != '\0';
 }
 
+// h1327: the OP_TRACE flag for the builders that sit above op_trace_on()'s
+// definition (moves to the knob table after the re-run).
+static bool op_trace_flag_on() {
+    static const bool on = env_on("GGML_GAUDI_OP_TRACE");
+    return on;
+}
+
 // h1312 Round 2 — the graph's token count for the decode-only wait fold.
 //
 // `gaudi_launch_desc::n_tok` is the number of tokens (columns) a launch
@@ -659,13 +666,42 @@ bool quant_cache_matches(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool
 // buffers (h31: the shared 1 MiB slot aliases them and the dependency tracker
 // then serializes the two shapes' quantizers against each other's GEMVs).
 bool quant_cache_slot_on() {
-    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D6_SLOT");
-    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    // h1327: read once, not on every MUL_MAT (moves to the knob table with
+    // the other accessors after the re-run).
+    static const bool on = [] {
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D6_SLOT");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
 }
 
 bool quant_cache_slot_per_shape() {
-    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D6_SLOT");
-    return v != nullptr && strcmp(v, "2") == 0;
+    static const bool on = [] {
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_D6_SLOT");
+        return v != nullptr && strcmp(v, "2") == 0;
+    }();
+    return on;
+}
+
+// h1327: once per process, not per MUL_MAT (see quant_cache_slot_on).
+static bool batch_drain_on() {
+    static const bool on = env_on("GGML_GAUDI_BATCH_DRAIN");
+    return on;
+}
+
+static bool dump_gemv_on() {
+    static const bool on = env_on("GGML_GAUDI_DUMP_GEMV");
+    return on;
+}
+
+static bool dump_gemv_hex_on() {
+    static const bool on = env_on("GGML_GAUDI_DUMP_GEMV_HEX");
+    return on;
+}
+
+static bool dump_gemv_hash_on() {
+    static const bool on = env_on("GGML_GAUDI_DUMP_GEMV_HASH");
+    return on;
 }
 
 // The slot: [x_q | x_d | x_s] with 64 B aligned planes, rounded up to 1 MiB so
@@ -1754,7 +1790,7 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, c
     f.tensors[7]     = cur_is_up ? held.tensors[4] : cur_out;  // out, gate
     f.n_inputs       = 6;
     f.n_outputs      = 2;
-    if (env_on("GGML_GAUDI_OP_TRACE")) {
+    if (op_trace_flag_on()) {
         fprintf(stderr, "[gaudi-d4] fused %s K %u n_tok %u nrb %u x_q 0x%llx\n", tag, k, n_tok, nrb,
                 (unsigned long long) x_q);
     }
@@ -2106,7 +2142,7 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, c
             }
         }
     }
-    if (ok && env_on("GGML_GAUDI_DUMP_GEMV") && held_state.dst != nullptr) {
+    if (ok && dump_gemv_on() && held_state.dst != nullptr) {
         // h33 diagnostic: read the same first-8-float oracle the single-op
         // path prints, for BOTH projections, so a fused-vs-two-launch diff
         // separates a kernel arithmetic change from a downstream one.
@@ -2127,11 +2163,11 @@ bool d4_launch_fused(ggml::gaudi::launcher & l, const d4_pending & held_state, c
                       "| out: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n",
                       gate_t->name, n_pad, n_tok, k, xv[0], xv[1], xv[2], xv[3], gate_v[0], gate_v[1],
                       gate_v[2], gate_v[3], gate_v[4], gate_v[5], gate_v[6], gate_v[7]);
-        if (env_on("GGML_GAUDI_DUMP_GEMV_HEX")) {
+        if (dump_gemv_hex_on()) {
             dump_gemv_hex(up_t, up_v, xv);
             dump_gemv_hex(gate_t, gate_v, xv);
         }
-        if (env_on("GGML_GAUDI_DUMP_GEMV_HASH")) {
+        if (dump_gemv_hash_on()) {
             GGML_LOG_INFO("%s", dump_gemv_hash(up_t));
             GGML_LOG_INFO("%s", dump_gemv_hash(gate_t));
         }
@@ -2189,7 +2225,7 @@ bool d4_launch_fused_q4k(ggml::gaudi::launcher & l, const d4_pending & held_stat
     f.n_outputs      = 2;
     GGML_ASSERT(f.n_inputs + f.n_outputs == 11);
     GGML_ASSERT(f.n_inputs + f.n_outputs <= GAUDI_MAX_TENSORS);
-    if (env_on("GGML_GAUDI_OP_TRACE")) {
+    if (op_trace_flag_on()) {
         fprintf(stderr, "[gaudi-d4] fused q4k %s K %u n_tok %u nrb %u x_q 0x%llx\n", tag, k, n_tok, nrb,
                 (unsigned long long) x_q);
     }
@@ -4571,7 +4607,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                       (unsigned long long) x_q, (unsigned long long) x_d,
                                       d6_hit ? "hit" : "miss");
                     }
-                    if (env_on("GGML_GAUDI_OP_TRACE")) {
+                    if (op_trace_on()) {
                         fprintf(stderr, "[gaudi-d6] %s K %u n_tok %u x %p d6 %s "
                                         "x_q 0x%llx x_d 0x%llx x_s 0x%llx\n",
                                 q4 ? "q4" : "q8", k, n_tok, (const void *) x, d6_hit ? "hit" : "miss",
@@ -4650,7 +4686,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                     // quantizer's x_q/x_d outputs — and a drain here would
                     // split every MUL_MAT into two passes, which at 7 GEMVs per
                     // layer is most of a decode graph's passes.
-                    if ((!l.batches() || env_on("GGML_GAUDI_BATCH_DRAIN")) && l.synchronize() != 0) {
+                    if ((!l.batches() || batch_drain_on()) && l.synchronize() != 0) {
                         GGML_LOG_ERROR("ggml-gaudi: %s: quantize drain failed\n", q4 ? "q4" : "q8");
                         return false;
                     }
@@ -5205,7 +5241,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                         bias_state.blk128 = blk128_bias_shape;
                         return true;
                     }
-                    if (env_on("GGML_GAUDI_DUMP_GEMV")) {
+                    if (dump_gemv_on()) {
                         // canary: if the output still holds this after the
                         // launch, the kernel's store loop never executed
                         const float canary[8] = { -777.0f, -777.0f, -777.0f, -777.0f,
@@ -5231,7 +5267,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                             return false;
                         }
                     }
-                    if (rc == 0 && env_on("GGML_GAUDI_DUMP_GEMV")) {
+                    if (rc == 0 && dump_gemv_on()) {
                         // diagnostic oracle: the same dispatch runs under the
                         // mock (stub) with the same real weights/activations, so
                         // comparing these lines between card and stub says
@@ -5245,10 +5281,10 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                       "| out: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n", dst->name, n,
                                       n_tok, k, xv[0], xv[1], xv[2], xv[3], v[0], v[1], v[2], v[3], v[4],
                                       v[5], v[6], v[7]);
-                        if (env_on("GGML_GAUDI_DUMP_GEMV_HEX")) {
+                        if (dump_gemv_hex_on()) {
                             dump_gemv_hex(dst, v, xv);
                         }
-                        if (env_on("GGML_GAUDI_DUMP_GEMV_HASH")) {
+                        if (dump_gemv_hash_on()) {
                             GGML_LOG_INFO("%s", dump_gemv_hash(dst));
                         }
                     }
