@@ -96,16 +96,29 @@ class scal_pass_knobs {
         });
     }
 
-    // h1317 Item 26: GGML_GAUDI_SCAL_PASS_BARRIERS brackets every dispatch with
-    // the vendor's per-launch ALLOC_BARRIER_V2 + DISPATCH_BARRIER pair. OFF when
-    // unset, empty or exactly "0" (a string compare, not env_on); any other value
-    // is ON.
-    bool adds_barriers() {
-        return read(adds_barriers_, []() -> bool {
+    // h1317 Item 26 / h1331: GGML_GAUDI_SCAL_PASS_BARRIERS selects the program's
+    // bracket shape. Unset, empty or exactly "0" -> none (today's byte-identical
+    // barrier-less program). "launch" -> the per-launch single
+    // ALLOC_BARRIER_V2 + DISPATCH_BARRIER pair Synapse's RecipeLauncher emits
+    // (h1331). Any other value -> dispatch: the historical per-dispatch bracket,
+    // exactly today's "1" behaviour.
+    scal_pass_bracket bracket() {
+        return read(bracket_, []() -> scal_pass_bracket {
             const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_BARRIERS");
-            return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+                return scal_pass_bracket::none;
+            }
+            if (std::strcmp(v, "launch") == 0) {
+                return scal_pass_bracket::launch;
+            }
+            return scal_pass_bracket::dispatch;
         });
     }
+
+    // The historical boolean view: true for the per-dispatch bracket only.
+    // "launch" is a different shape and returns false here; the submit path
+    // reads bracket() for the full value.
+    bool adds_barriers() { return bracket() == scal_pass_bracket::dispatch; }
 
     // h1317 Item 38: GGML_GAUDI_SCAL_PASS_SPLIT lets a pass be scheduled as
     // several one-window programs. ON when unset, empty, or any value EXCEPT
@@ -187,7 +200,7 @@ class scal_pass_knobs {
         uses_ecb_area_  = {};
         ring_stream_id_ = {};
         submit_route_   = {};
-        adds_barriers_  = {};
+        bracket_        = {};
         splits_         = {};
         list_end_       = {};
         cpu_all_        = {};
@@ -206,7 +219,7 @@ class scal_pass_knobs {
         (void) uses_ecb_area();
         (void) ring_stream_id();
         (void) submit_route();
-        (void) adds_barriers();
+        (void) bracket();
         (void) splits();
         (void) list_end();
         (void) cpu_all();
@@ -231,7 +244,7 @@ class scal_pass_knobs {
     once<bool>                uses_ecb_area_;
     once<uint32_t>            ring_stream_id_;
     once<scal_pass_route>     submit_route_;
-    once<bool>                adds_barriers_;
+    once<scal_pass_bracket>   bracket_;
     once<bool>                splits_;
     once<scal_pass_list_end>  list_end_;
     once<bool>                cpu_all_;

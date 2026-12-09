@@ -208,12 +208,30 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         }
         const uint32_t n_lists = nl + 1;
 
-        // h1317 Item 26: with the barrier bracket on, each dispatch carries an
-        // ALLOC_BARRIER_V2 before it and a DISPATCH_BARRIER after it (32 B per
-        // list); off, the bare 12-B dispatch is the only per-list byte.
+        // h1317 Item 26 / h1331: the bracket shape. `bracket` is the explicit
+        // control and wins; `barrier_bracket` is the historical dispatch alias.
+        // h1331: `launch` brackets the WHOLE program with ONE alloc/dispatch
+        // barrier pair instead of bracketing every dispatch.
+        const scal_pass_bracket bracket =
+            o.bracket != scal_pass_bracket::none
+                ? o.bracket
+                : (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
+        const bool dispatch_bracket = bracket == scal_pass_bracket::dispatch;
+        const bool launch_bracket   = bracket == scal_pass_bracket::launch;
+        // With the dispatch bracket each dispatch carries an ALLOC_BARRIER_V2
+        // before it and a DISPATCH_BARRIER after it (32 B per list); otherwise
+        // the bare 12-B dispatch is the only per-list byte. The launch bracket
+        // is paid once outside the dispatch loop (12 + 8 B).
         const uint32_t per_list_bytes =
-            o.barrier_bracket ? SCAL_PASS_BRACKET_BYTES : SCAL_PASS_DISPATCH_BYTES;
-        const uint32_t header_bytes = SCAL_PASS_UPDATE_BYTES + SCAL_PASS_NOP_BYTES;  // recipe update + sched NOP
+            dispatch_bracket ? SCAL_PASS_BRACKET_BYTES : SCAL_PASS_DISPATCH_BYTES;
+        const uint32_t launch_extra_bytes =
+            launch_bracket ? (SCAL_PASS_ALLOC_BARRIER_BYTES + SCAL_PASS_DISPATCH_BARRIER_BYTES) : 0u;
+        // h1331: skip_recipe_base_update drops the 16-byte UPDATE_RECIPE_BASE_V2
+        // from every program; the 8-byte sched NOP that scal carries after it
+        // stays. The caller contracts that the base is unchanged since the
+        // previous program on this stream.
+        const uint32_t update_bytes = o.skip_recipe_base_update ? 0u : SCAL_PASS_UPDATE_BYTES;
+        const uint32_t header_bytes = update_bytes + SCAL_PASS_NOP_BYTES;
         const uint64_t area_bytes   = (uint64_t) n_lists * SCAL_PASS_LIST_PAIR_BYTES;
 
         // ---- 4. decide the program grouping BEFORE writing anything --------
@@ -221,19 +239,23 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         // and its refusal (byte for byte, including the check order). With split
         // ON the list indices are cut into consecutive groups whose program fits
         // one 256-B window: the largest group g is the one with
-        // header + g * per_list <= 256 (19 barrier-less, 7 bracketed).
+        // header + g * per_list + launch_extra <= 256 (19 barrier-less, 7
+        // dispatch-bracketed, 17 launch-bracketed).
         uint32_t per_group        = n_lists;
         uint32_t n_programs       = 1;
-        uint64_t total_prog_bytes = (uint64_t) header_bytes + (uint64_t) per_list_bytes * n_lists;
+        uint64_t total_prog_bytes =
+            (uint64_t) header_bytes + (uint64_t) per_list_bytes * n_lists + launch_extra_bytes;
         if (!o.split) {
             if (total_prog_bytes > SCAL_PASS_PROGRAM_LIMIT) {
                 return refusef(err,
                                "pass needs %u launches -> scheduler program %llu B exceeds one %u-B chunk (%s; at most "
                                "%u dispatches%s; a multi-chunk program faults the card)",
                                n_lists, (unsigned long long) total_prog_bytes, SCAL_PASS_PROGRAM_LIMIT,
-                               o.barrier_bracket ? "alloc+dispatch barrier per dispatch" : "barrier-less",
-                               o.barrier_bracket ? SCAL_PASS_MAX_DISPATCHES_BRACKETED : SCAL_PASS_MAX_DISPATCHES,
-                               o.barrier_bracket ? " with the barrier bracket" : "");
+                               dispatch_bracket ? "alloc+dispatch barrier per dispatch" :
+                               launch_bracket   ? "one alloc+dispatch barrier pair per launch" :
+                                                  "barrier-less",
+                               (SCAL_PASS_PROGRAM_LIMIT - header_bytes - launch_extra_bytes) / per_list_bytes,
+                               dispatch_bracket ? " with the barrier bracket" : "");
             }
             if (total_prog_bytes > program_capacity) {
                 return refusef(err, "scheduler program %llu B does not fit the caller's %u-B buffer",
@@ -247,7 +269,8 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                                list_area_bytes / SCAL_PASS_LIST_PAIR_BYTES);
             }
         } else {
-            const uint32_t group_max = (SCAL_PASS_PROGRAM_LIMIT - header_bytes) / per_list_bytes;
+            const uint32_t group_max =
+                (SCAL_PASS_PROGRAM_LIMIT - header_bytes - launch_extra_bytes) / per_list_bytes;
             // The LIST AREA is the ceiling now (both homes are 64 KiB = 128
             // pairs). Refuse before writing: a list may not be truncated or split
             // across the area, and a pass that needs more is out of contract.
@@ -266,7 +289,8 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                                "(list area %u B)",
                                n_lists, n_programs, SCAL_PASS_MAX_PROGRAMS, list_area_bytes);
             }
-            total_prog_bytes = (uint64_t) n_programs * header_bytes + (uint64_t) per_list_bytes * n_lists;
+            total_prog_bytes =
+                (uint64_t) n_programs * header_bytes + (uint64_t) per_list_bytes * n_lists + launch_extra_bytes;
             if (total_prog_bytes > program_capacity) {
                 return refusef(err,
                                "pass needs %u scheduler programs (%llu B) but the caller's program buffer holds %u B",
@@ -340,20 +364,80 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         const uint64_t base = o.recipe_base_va;
         const uint8_t  idx[1] = { (uint8_t) kRecipeIndex };
         const uint8_t  grp[1] = { (uint8_t) SCHED_GROUP_TPC_COMPUTE };
+        // h1331: the vendor's alloc/dispatch barrier packets, with the Gaudi2
+        // field values production uses. Provenance:
+        //   * recipe_launcher.cpp:1401-1403 calls
+        //     addAllocBarrierForLaunch(/*allocSoSet=*/true, /*relSoSet=*/true,
+        //     mcidInfo, false) with mcidInfo =
+        //     {.mcidDegradeCount = recipe->max_used_mcid_degrade,
+        //      .mcidDiscardCount = recipe->max_used_mcid_discard};
+        //   * scal_stream_compute.cpp:124-130 passes
+        //     resourcesInfo[COMPUTE].targetVal (:126, the stream's engine
+        //     total) and engineGrpArr; addAllocBarrierV2
+        //     (scal_stream_compute.cpp:145-165) fills comp_group_index =
+        //     m_pScalCompletionGroup->getIndexInScheduler() (:147),
+        //     num_engine_group_type = engineGrpArr.numEngineGroups,
+        //     engineGrpArr.eng, mcidDegradeCount, mcidDiscardCount. It takes no
+        //     b2b argument, so b2b_exec_with_no_fence stays 0.
+        //   * recipe_launcher.cpp:1449 calls
+        //     addDispatchBarrier(ResourceStreamType::COMPUTE, true, true,
+        //     m_longSoCompute, nbExtTensors); scal_stream_compute.cpp:195-208
+        //     emits num_engine_group_type = engineGrpArr.numEngineGroups,
+        //     engineGrpArr.eng, and watchdogVal = tdr_enabled ? (1 +
+        //     additionalTdrIncrement) : 0 (:203).
+        // The packet layouts are qman_fw/engines-arc/include/
+        // gaudi2_arc_sched_packets.h:588-627 and :669-689.
+        // The values here are the SAME ones the dispatch bracket has carried
+        // since h1317 (the card-proven production program): completion group 0,
+        // target 25 = 24 TPC engines + force_order, alloc+release, one
+        // SCHED_GROUP_TPC_COMPUTE group, mcid degrade 1 / discard 0, no b2b
+        // fence, watchdog 0 (TDR off; Habana's 0 arm).
+        const auto emit_alloc_barrier = [](uint8_t * dst, uint32_t capacity) -> uint32_t {
+            ecb::alloc_barrier abar{};
+            abar.comp_group_index       = 0;  // compute completion queue 0
+            abar.target_value           = SCAL_PASS_TPC_BARRIER_TARGET;  // 25
+            abar.rel_so_set             = 1;  // addAllocBarrierForLaunch relSoSet=true
+            abar.allocate_so_set        = 1;  // addAllocBarrierForLaunch allocSoSet=true
+            abar.b2b_exec_with_no_fence = 0;
+            abar.num_engine_group_type  = 1;
+            abar.engine_group_type[0]   = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+            abar.degrade_mcid_count     = 1;  // recipe max_used_mcid_degrade
+            abar.discard_mcid_count     = 0;  // recipe max_used_mcid_discard
+            return ecb::build_alloc_barrier_v2(dst, capacity, abar);
+        };
+        const auto emit_dispatch_barrier = [](uint8_t * dst, uint32_t capacity) -> uint32_t {
+            ecb::dispatch_barrier dbar{};
+            dbar.watchdog              = 0;  // TDR off (scal_stream_compute.cpp:203)
+            dbar.num_engine_group_type = 1;
+            dbar.engine_group_type[0]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+            return ecb::build_dispatch_barrier(dst, capacity, dbar);
+        };
         uint32_t       l_begin = 0;
         uint64_t       prog_off = 0;
         uint32_t       max_prog = 0;
         for (uint32_t p = 0; p < n_programs; p++) {
             const uint32_t g = (l_begin + per_group <= n_lists) ? per_group : (n_lists - l_begin);
-            const uint64_t pbytes = (uint64_t) header_bytes + (uint64_t) per_list_bytes * g;
+            // h1331: the launch bracket's one alloc barrier opens program 0 and
+            // its one dispatch barrier closes the last program.
+            const uint32_t p_alloc_bytes = (launch_bracket && p == 0) ? SCAL_PASS_ALLOC_BARRIER_BYTES : 0u;
+            const uint32_t p_dbar_bytes =
+                (launch_bracket && p + 1 == n_programs) ? SCAL_PASS_DISPATCH_BARRIER_BYTES : 0u;
+            const uint64_t pbytes =
+                (uint64_t) header_bytes + (uint64_t) per_list_bytes * g + p_alloc_bytes + p_dbar_bytes;
             if (prog_off + pbytes > program_capacity) {
                 return refusef(err, "scheduler program %u (%llu B) does not fit the caller's %u-B buffer", p,
                                (unsigned long long) pbytes, program_capacity);
             }
             uint8_t * pp = program + prog_off;
-            uint32_t  w  = sched_write_update_recipe_base(pp, &base, idx, 1, 1, grp);
-            if (w != SCAL_PASS_UPDATE_BYTES) {
-                return refuse(err, "recipe-base update build failed");
+            uint32_t  w  = 0;
+            // h1331: the caller may contract that the recipe base is unchanged
+            // since the previous program on this stream, in which case the
+            // 16-byte UPDATE_RECIPE_BASE_V2 is omitted. The sched NOP stays.
+            if (!o.skip_recipe_base_update) {
+                w = sched_write_update_recipe_base(pp, &base, idx, 1, 1, grp);
+                if (w != SCAL_PASS_UPDATE_BYTES) {
+                    return refuse(err, "recipe-base update build failed");
+                }
             }
             // The sched NOP scal carries after the recipe update (0x00000025).
             const uint32_t nop = sched_nop_word(1);
@@ -361,6 +445,14 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             const uint32_t zero = 0;
             std::memcpy(pp + w + 4, &zero, 4);
             w += SCAL_PASS_NOP_BYTES;
+            if (launch_bracket && p == 0) {
+                const uint32_t na =
+                    emit_alloc_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
+                if (na != SCAL_PASS_ALLOC_BARRIER_BYTES) {
+                    return refuse(err, "launch alloc barrier build failed");
+                }
+                w += na;
+            }
             for (uint32_t k = 0; k < g; k++) {
                 const uint32_t l        = l_begin + k;
                 const uint32_t dyn_core = list_area_core_addr + l * SCAL_PASS_LIST_PAIR_BYTES;
@@ -372,19 +464,9 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                 // SCHED_GROUP_TPC_COMPUTE, no b2b fence, mcid degrade 1 / discard
                 // 0 as production's captured program). OFF keeps every following
                 // byte as before.
-                if (o.barrier_bracket) {
-                    ecb::alloc_barrier abar{};
-                    abar.comp_group_index       = 0;
-                    abar.target_value           = SCAL_PASS_TPC_BARRIER_TARGET;
-                    abar.rel_so_set             = 1;
-                    abar.allocate_so_set        = 1;
-                    abar.b2b_exec_with_no_fence = 0;
-                    abar.num_engine_group_type  = 1;
-                    abar.engine_group_type[0]   = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
-                    abar.degrade_mcid_count     = 1;
-                    abar.discard_mcid_count     = 0;
-                    const uint32_t na = ecb::build_alloc_barrier_v2(
-                        pp + w, program_capacity - (uint32_t) (prog_off + w), abar);
+                if (dispatch_bracket) {
+                    const uint32_t na =
+                        emit_alloc_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
                     if (na == 0) {
                         return refuse(err, "alloc barrier build failed");
                     }
@@ -400,20 +482,26 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                 w += SCAL_PASS_DISPATCH_BYTES;
                 // h1317 Item 26: the vendor's per-launch dispatch barrier, one
                 // group (SCHED_GROUP_TPC_COMPUTE) and no watchdog (the production
-                // TDR value is not ours; scal_stream_compute.cpp:200 emits 0 when
+                // TDR value is not ours; scal_stream_compute.cpp:203 emits 0 when
                 // TDR is off).
-                if (o.barrier_bracket) {
-                    ecb::dispatch_barrier dbar{};
-                    dbar.watchdog              = 0;
-                    dbar.num_engine_group_type = 1;
-                    dbar.engine_group_type[0]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
-                    const uint32_t nd = ecb::build_dispatch_barrier(
-                        pp + w, program_capacity - (uint32_t) (prog_off + w), dbar);
+                if (dispatch_bracket) {
+                    const uint32_t nd =
+                        emit_dispatch_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
                     if (nd == 0) {
                         return refuse(err, "dispatch barrier build failed");
                     }
                     w += nd;
                 }
+            }
+            // h1331: the launch bracket's closing DISPATCH_BARRIER, after the
+            // last dispatch of the last program.
+            if (launch_bracket && p + 1 == n_programs) {
+                const uint32_t nd =
+                    emit_dispatch_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
+                if (nd != SCAL_PASS_DISPATCH_BARRIER_BYTES) {
+                    return refuse(err, "launch dispatch barrier build failed");
+                }
+                w += nd;
             }
             if ((uint64_t) w != pbytes) {
                 return refusef(err, "scheduler program %u size mismatch (%u built, %llu planned)", p, w,
@@ -456,6 +544,9 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             // h1317 Item 31: report the end the build used so the per-pass trace
             // line can name it on every path.
             plan->list_end          = o.list_end;
+            // h1331: what the program actually carries.
+            plan->bracket                 = bracket;
+            plan->skip_recipe_base_update = o.skip_recipe_base_update;
         }
     }
     return true;
@@ -640,11 +731,18 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
     if (chunks == nullptr) {
         n = 0;
     }
-    m.reserve(m.size() + 8 + 8 + 16 + n * 16);
+    m.reserve(m.size() + 8 + 8 + 24 + n * 16);
     put_u64_bytes(&m, (uint64_t) n);                                 // length first: mixed in
     put_u64_bytes(&m, recipe_base);
     put_u32_bytes(&m, (uint32_t) build_opts.list_end);
-    put_u32_bytes(&m, build_opts.barrier_bracket ? 1u : 0u);
+    // h1331: the effective bracket (explicit enum wins over the historical
+    // barrier_bracket alias) and the recipe-update skip both change the bytes.
+    const scal_pass_bracket bracket =
+        build_opts.bracket != scal_pass_bracket::none
+            ? build_opts.bracket
+            : (build_opts.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
+    put_u32_bytes(&m, (uint32_t) bracket);
+    put_u32_bytes(&m, build_opts.skip_recipe_base_update ? 1u : 0u);
     put_u32_bytes(&m, build_opts.cpu_all ? 1u : 0u);
     put_u32_bytes(&m, build_opts.split ? 1u : 0u);
     for (size_t i = 0; i < n; i++) {
@@ -867,6 +965,10 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     const scal_pass_list_end list_end = scal_pass_knobs::instance().list_end();
     const bool               cpu_all  = scal_pass_knobs::instance().cpu_all();
     scal_pass_opts build_opts  = o;
+    // h1331: GGML_GAUDI_SCAL_PASS_BARRIERS now parses to none/dispatch/launch;
+    // unset/empty/"0" is none (today), "launch" is the per-launch pair, any
+    // other value is the historical per-dispatch bracket.
+    build_opts.bracket         = scal_pass_knobs::instance().bracket();
     build_opts.barrier_bracket = scal_pass_knobs::instance().adds_barriers();
     build_opts.list_end        = list_end;
     build_opts.cpu_all         = cpu_all;

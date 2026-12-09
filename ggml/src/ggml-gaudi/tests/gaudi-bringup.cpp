@@ -33768,10 +33768,43 @@ int rung_h1322_elist() {
 //          ecb/desc emit helpers the builder uses. The builder is called once
 //          first only to PRINT how it would split the same chunks.
 //
+// h1331 additions (the ablation ladder):
+//   sep    oneeng's scal twin: the same D dependent descriptors aimed at ONE
+//          engine, but D one-descriptor lists in ONE program. The existing
+//          builder already produces exactly this at ROUNDS=D, ENGINES=1,
+//          CHUNKS=1, so the arm calls scal_tpc_pass_build with those knobs and
+//          prints [H1325 SEP]. sep - oneeng at equal D isolates the list split.
+//   legacy        the legacy control: the SAME add CBs (same ELF text, grid,
+//          descriptor fields and chunk count) submitted through the shipped
+//          route's direct-CS transport — N chunks over E engines in ONE command
+//          stream (submit_at_group), one submission, one session CS wait.
+//   legacy_chain_a D dependent kernels on ONE engine as D separate command
+//          streams (submit_at), submitted back to back and waited once at the
+//          end.
+//   legacy_chain_b D dependent kernels in ONE command stream (submit_at_group
+//          on one qid), one wait.
+//          The legacy arms do NOT open the scal operand shim (a legacy CS never
+//          retires under scal_init, B1); they use the vendor launch form, so
+//          the CB bytes match the scal arms' apart from layout (packed 64-B
+//          operand/CB slots) and the addresses that follow from it.
+//   base_launch    base + the vendor per-launch bracket: ONE ALLOC_BARRIER_V2
+//                  before all dispatches and ONE DISPATCH_BARRIER after them
+//                  (scal_pass_bracket::launch).
+//   base_dispatch  base + the h1317 per-dispatch bracket
+//                  (GGML_GAUDI_SCAL_PASS_BARRIERS' historical meaning).
+//   base_norecipe  base with UPDATE_RECIPE_BASE_V2 omitted from every program
+//                  (the caller contracts the recipe base is unchanged). This
+//                  rung does NOT warm the base first, so a base that is not
+//                  already sram shows up as an output mismatch (exit 1) or a
+//                  bounded-wait timeout (exit 2), never as a silent pass.
+//
 // Output per arm: median/p10/p90 pass us from the host wait, the list / chunk /
 // program / engine counts the build actually produced, and us per list, chunk,
-// round and engine, so a reader can fit the pass price. Every wait is bounded
-// (GAUDI_H1325_TIMEOUT_US, default the global 5 s; a timeout is exit 2).
+// round and engine, so a reader can fit the pass price. The legacy arms print
+// the same [H1325 CFG]/[H1325 ARM]/[H1325 PRICE]/[H1325 OUT] lines plus
+// [H1325 LEGACY] (lists/streams, descriptors, engines, submissions, CB bytes)
+// and [H1325 LEGACY PRICE] (per_kernel / per_dependent_step). Every wait is
+// bounded (GAUDI_H1325_TIMEOUT_US, default the global 5 s; a timeout is exit 2).
 // Exit 0 clean, 1 mismatch, 2 apparatus/timeout, 3 refusal (shape inexpressible).
 // Card-only. Knobs (all GAUDI_H1325_*): _ARM, _ROUNDS (1), _ENGINES (1),
 // _CHUNKS (1), _REPS (20), _WARMUP (3), _DESC (2), _N (64), _POLL_US (5),
@@ -33811,12 +33844,38 @@ int rung_h1325_price() {
     // ---- knobs -------------------------------------------------------------
     const char *      arm_env = getenv("GAUDI_H1325_ARM");
     const std::string arm     = (arm_env != nullptr && arm_env[0] != '\0') ? arm_env : "base";
-    const bool        is_base   = arm == "base";
+    // h1331: the base-shape variants (same op lists + protocol chunk) differ
+    // only in the builder options; `base` itself is the unchanged h1325 arm.
+    const bool        is_base_launch   = arm == "base_launch";
+    const bool        is_base_dispatch = arm == "base_dispatch";
+    const bool        is_base_norecipe = arm == "base_norecipe";
+    const bool        is_base_variant  = is_base_launch || is_base_dispatch || is_base_norecipe;
+    const bool        is_base   = arm == "base" || is_base_variant;
     const bool        is_notail = arm == "notail";
     const bool        is_floor  = arm == "floor";
     const bool        is_oneeng = arm == "oneeng";
-    if (!is_base && !is_notail && !is_floor && !is_oneeng) {
-        printf("[H1325 FAIL] GAUDI_H1325_ARM='%s' (want base | notail | floor | oneeng)\n", arm.c_str());
+    // h1331: the scal twin of oneeng: D one-descriptor lists in ONE program
+    // (the existing builder at ROUNDS=D, ENGINES=1, CHUNKS=1).
+    const bool        is_sep    = arm == "sep";
+    // h1331: the missing legacy control. The SAME add CBs the scal arms build,
+    // submitted through the shipped route's legacy command stream and waited
+    // with the session's CS wait.
+    //   legacy         N chunks over E engines in ONE command stream, one wait
+    //   legacy_chain_a D dependent kernels, D separate command streams, one
+    //                  wait at the end
+    //   legacy_chain_b D dependent kernels in ONE command stream, one wait
+    const bool        is_legacy_par     = arm == "legacy";
+    const bool        is_legacy_chain_a = arm == "legacy_chain_a";
+    const bool        is_legacy_chain_b = arm == "legacy_chain_b";
+    const bool        is_legacy_chain   = is_legacy_chain_a || is_legacy_chain_b;
+    const bool        is_legacy         = is_legacy_par || is_legacy_chain;
+    // The dependent chain (op i reads op i-1's output): oneeng, its scal twin
+    // sep, and both legacy chain forms.
+    const bool        chained = is_oneeng || is_sep || is_legacy_chain;
+    if (!is_base && !is_notail && !is_floor && !is_oneeng && !is_sep && !is_legacy_par && !is_legacy_chain_a &&
+        !is_legacy_chain_b) {
+        printf("[H1325 FAIL] GAUDI_H1325_ARM='%s' (want base | notail | floor | oneeng | sep | legacy | "
+               "legacy_chain_a | legacy_chain_b | base_launch | base_dispatch | base_norecipe)\n", arm.c_str());
         return 2;
     }
     uint32_t rounds   = env_u32("GAUDI_H1325_ROUNDS", 1);
@@ -33856,6 +33915,20 @@ int rung_h1325_price() {
         engines = 1;
         chunks = 1;
     }
+    if (is_sep) {
+        // h1331: sep is oneeng's scal twin: D one-descriptor lists in ONE
+        // program. The existing builder already emits exactly that for
+        // ROUNDS=D, ENGINES=1, CHUNKS=1 (a repeated engine starts a new list),
+        // so the arm calls the builder with those knobs instead of a second
+        // emitter.
+        rounds  = descs;
+        engines = 1;
+        chunks  = 1;
+    }
+    if (is_legacy_chain) {
+        // h1331: D dependent kernels on one engine; D is GAUDI_H1325_DESC.
+        descs = descs == 0 ? 2 : descs;
+    }
     if (rounds == 0 || rounds > 128 || engines == 0 || engines > 24 || chunks == 0) {
         printf("[H1325 FAIL] shape rounds=%u engines=%u chunks=%u (rounds 1..128, engines 1..24, chunks >= 1)\n",
                rounds, engines, chunks);
@@ -33883,11 +33956,32 @@ int rung_h1325_price() {
             return 3;
         }
         n_ops64 = descs;
+    } else if (is_sep) {
+        // sep was reshaped to ROUNDS=D, ENGINES=1, CHUNKS=1 above.
+        if (descs < 2) {
+            printf("[H1325 FAIL] sep needs GAUDI_H1325_DESC >= 2 (got %u)\n", descs);
+            return 2;
+        }
+        if (descs > SCAL_PASS_MAX_DISPATCHES) {
+            printf("[H1325 REFUSE] sep D=%u: the builder's one 256-B program window holds at most %u "
+                   "one-descriptor dispatches (a larger D would be split across programs)\n", descs,
+                   SCAL_PASS_MAX_DISPATCHES);
+            return 3;
+        }
+        n_ops64 = descs;
+    } else if (is_legacy_chain) {
+        if (descs < 2) {
+            printf("[H1325 FAIL] a legacy chain needs GAUDI_H1325_DESC >= 2 (got %u)\n", descs);
+            return 2;
+        }
+        n_ops64 = descs;
     } else {
         n_ops64 = (uint64_t) rounds * (uint64_t) engines * (uint64_t) chunks;
     }
-    if (n_ops64 == 0 || n_ops64 > 120) {
-        printf("[H1325 FAIL] %llu op chunks exceeds the rung's 120-chunk bound\n", (unsigned long long) n_ops64);
+    const uint64_t op_cap = is_legacy_par ? 512u : 120u;
+    if (n_ops64 == 0 || n_ops64 > op_cap) {
+        printf("[H1325 FAIL] %llu op chunks exceeds the rung's %llu-chunk bound\n", (unsigned long long) n_ops64,
+               (unsigned long long) op_cap);
         return 2;
     }
     const uint32_t n_ops    = (uint32_t) n_ops64;
@@ -33952,11 +34046,6 @@ int rung_h1325_price() {
             printf("[H1325 FAIL] device open\n");
             return 2;
         }
-        // The seam is scoped to this rung (one rung per process): set it before
-        // scal_operands_open (seam_on) and before the first scal_copy::enabled().
-        env_writer::setenv("GGML_GAUDI_SCAL_OPERANDS", "1", 1);
-        env_writer::setenv("GGML_GAUDI_SCAL_COPY", "1", 1);
-
         hlthunk_hw_ip_info hw{};
         if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0 || hw.sram_size == 0) {
             printf("[H1325 FAIL] hw_ip\n");
@@ -33969,6 +34058,326 @@ int rung_h1325_price() {
                    "kernels)\n", (unsigned long long) sram);
             return 2;
         }
+
+        // ── h1331: the legacy control arm ───────────────────────────────────
+        // The SAME add command buffers the scal arms build (same ELF text, same
+        // grid, same descriptor fields, same count), submitted through the
+        // shipped route: device-resident CBs on the compute stream via
+        // hlthunk_session::submit_at_group / submit_at, waited with the
+        // session's CS wait. This process has NOT run scal_init (no operand
+        // shim is opened here), because a legacy CS never retires under
+        // scal_init (B1). Nothing below touches the scal stream, lists,
+        // programs or the protocol kernels.
+        if (is_legacy) {
+            if (gaudi_submit_transport_from_env() != submit_transport::legacy) {
+                printf("[H1325 REFUSE] the legacy arm needs the direct-CS transport (GAUDI_SUBMIT=legacy); "
+                       "unset GAUDI_SUBMIT\n");
+                return 3;
+            }
+            hlthunk_session & rs = gaudi_session_for_fd(fd);
+            // The same launch form the scal arms use: the vendor prefetch is part
+            // of the CB bytes, not the transport.
+            tpc::tpc_arm_scal_pass_default(true);
+            printf("[H1325 FORM] Synapse vendor launch form armed before the first build\n");
+
+            // The legacy layout packs the operand and CB slots at 64-byte
+            // alignment (not the scal arms' 4 KiB slot stride) so the ladder's
+            // largest shape, E=24 x C=7 = 168 chunks, fits the 1 MiB SRAM with
+            // room for the ~1.8 KiB CBs. Tensor base addresses are layout, not
+            // descriptor content; the kernel text, grid, tensor shapes and SO
+            // are identical to the scal arms.
+            const uint64_t buf_slot = (((uint64_t) n * 4) + 63ull) & ~(uint64_t) 63ull;
+            const uint64_t k_off    = 0;
+            const uint64_t a_off    = k_off + 0x8000;
+            const uint64_t b_off    = a_off + buf_slot;
+            const uint64_t out_off  = b_off + buf_slot;
+            const uint64_t cb_arena = (out_off + buf_slot * (uint64_t) n_ops + 0xFFull) & ~(uint64_t) 0xFFull;
+            const uint64_t k_va     = sram + k_off;
+            const uint64_t a_va     = sram + a_off;
+            const uint64_t b_va     = sram + b_off;
+            const auto     out_va   = [&](uint32_t j) { return sram + out_off + (uint64_t) j * buf_slot; };
+
+            const uint32_t sob32 = (uint32_t) (smsync::sob_addr(0u, 0x400u) & 0xFFFFFFFFull);
+            uint32_t       sob_base = 0;
+            if (!detail::mme_sob_read(fd, sob32, &sob_base)) {
+                printf("[H1325 FAIL] cannot read the descriptor SO 0x%08x before the submits\n", sob32);
+                return 2;
+            }
+
+            const uint32_t items = (n + 63) / 64;
+            const auto build_add_cb = [&](uint64_t in_va, uint64_t dst_va) -> std::vector<uint8_t> {
+                tpc::desc d         = {};
+                d.tensors[0]        = tpc::make_tensor_1d(in_va, n, 4);
+                d.tensors[1]        = tpc::make_tensor_1d(b_va, n, 4);
+                d.tensors[2]        = tpc::make_tensor_1d(dst_va, n, 4);
+                d.so.message        = 0x80000001u;  // add 1 to the SO per retirement
+                d.so.addr           = sob32;
+                d.k.kernel_base_lo  = (uint32_t) (k_va & 0xFFFFFFFFu);
+                d.k.kernel_base_hi  = (uint32_t) (k_va >> 32);
+                d.k.tid[0][0]       = 0;
+                d.k.tid[0][1]       = items;
+                d.k.kernel_config   = tpc::default_kernel_config(0);
+                d.k.kernel_id       = 0;
+                cb::builder b;
+                tpc::build_program(b, d, k_va, nullptr, /*pulses*/ 0u, /*exec_eng_barrier*/ true,
+                                   tpc::tpc_cmd_op());
+                b.align_to(64);
+                return std::vector<uint8_t>(b.bytes().begin(), b.bytes().end());
+            };
+
+            // Chunk order: for the parallel arm the scal arms' array order
+            // (round-major, then chunk, then engine); for a chain, op order on
+            // one engine.
+            std::vector<uint32_t> op_qid(n_ops, gaudi2_tpc_qid(0u, 0u));
+            if (is_legacy_par) {
+                uint32_t j = 0;
+                for (uint32_t r = 0; r < rounds; r++) {
+                    for (uint32_t c = 0; c < chunks; c++) {
+                        for (uint32_t e = 0; e < engines; e++) {
+                            op_qid[j++] = gaudi2_tpc_qid(e, 0u);
+                        }
+                    }
+                }
+            }
+
+            std::vector<std::vector<uint8_t>> cbs(n_ops);
+            std::vector<uint64_t>             cb_vas(n_ops);
+            uint64_t                          cb_cursor = cb_arena;
+            size_t                            cb_max    = 0;
+            for (uint32_t j = 0; j < n_ops; j++) {
+                // A chain's op j reads op j-1's output; the parallel arm reads a.
+                const uint64_t in_va = (is_legacy_chain && j != 0) ? out_va(j - 1) : a_va;
+                cbs[j] = build_add_cb(in_va, out_va(j));
+                if (cbs[j].empty()) {
+                    printf("[H1325 FAIL] legacy op CB %u emitted no bytes (launch form refused)\n", j);
+                    return 2;
+                }
+                if (cbs[j].size() > 0x1FFF) {
+                    printf("[H1325 REFUSE] legacy op CB %u is %zu B; the descriptor's 13-bit size field cannot "
+                           "carry it\n", j, cbs[j].size());
+                    return 3;
+                }
+                cb_vas[j] = sram + cb_cursor;
+                cb_cursor = (cb_cursor + cbs[j].size() + 63ull) & ~(uint64_t) 63ull;
+                cb_max    = std::max(cb_max, cbs[j].size());
+            }
+            const uint64_t cb_image_bytes = cb_cursor - cb_arena;
+            if (cb_cursor > sram_size) {
+                printf("[H1325 FAIL] legacy layout needs 0x%llx of SRAM (have 0x%x): shrink R/E/C/D/N\n",
+                       (unsigned long long) cb_cursor, sram_size);
+                return 2;
+            }
+
+            // Stage the kernel, operands, out slots (one add's worth of -1 per
+            // slot) and the packed CB arena.
+            std::vector<float>   av(n, 1.5f), bv(n, 2.25f);
+            std::vector<float>   out_img((size_t) n_ops * n, -1.0f);
+            std::vector<uint8_t> cb_img((size_t) cb_image_bytes, 0);
+            for (uint32_t j = 0; j < n_ops; j++) {
+                std::memcpy(cb_img.data() + (size_t) (cb_vas[j] - sram - cb_arena), cbs[j].data(), cbs[j].size());
+            }
+            const bool staged = rs.copy_h2d(k_va, add_k.tpc_binary, add_k.tpc_binary_size) &&
+                                rs.copy_h2d(a_va, av.data(), (size_t) n * 4) &&
+                                rs.copy_h2d(b_va, bv.data(), (size_t) n * 4) &&
+                                rs.copy_h2d(sram + out_off, out_img.data(), out_img.size() * sizeof(float)) &&
+                                rs.copy_h2d(sram + cb_arena, cb_img.data(), cb_img.size());
+            if (!staged) {
+                printf("[H1325 FAIL] legacy staging kernel/operands/CBs\n");
+                return 2;
+            }
+
+            // What this arm actually submits, in the same vocabulary the scal
+            // arms report: a "list" is one command stream here; there is no
+            // scal scheduler program, so programs/program_bytes are 0 and the
+            // launch bytes are the command buffers themselves.
+            const uint32_t submissions = is_legacy_chain_a ? n_ops : 1u;
+            const uint32_t leg_engines = is_legacy_par ? engines : 1u;
+            printf("[H1325 LEGACY] arm=%s shape=%s lists=%u(=command streams) descriptors=%u engines=%u "
+                   "programs=0 program_bytes=0 cb_bytes=%llu cb_max=%zu B submissions=%u launch_form=vendor "
+                   "wait=session-cs transport=legacy\n",
+                   arm.c_str(), is_legacy_par ? "parallel" : is_legacy_chain_a ? "chain_a" : "chain_b",
+                   submissions, n_ops, leg_engines, (unsigned long long) cb_image_bytes, cb_max, submissions);
+
+            const uint32_t total_reps = warm + reps;
+            const uint64_t want_burst = (uint64_t) n_ops * (uint64_t) burst;
+            if (sob_base > 30000u || (uint64_t) sob_base + (uint64_t) total_reps * want_burst > 30000u) {
+                printf("[H1325 FAIL] sync object 0x%08x reads %u and this run adds %llu: over the rung's 30000 "
+                       "headroom line; lower GAUDI_H1325_REPS, GAUDI_H1325_BURST or the shape\n",
+                       sob32, sob_base, (unsigned long long) ((uint64_t) total_reps * want_burst));
+                return 2;
+            }
+            if ((uint64_t) total_reps * want_burst > 16000u) {
+                printf("[H1325 FAIL] %u samples x +%llu increments = %llu on sync object 0x%08x exceeds the "
+                       "rung's 16000-increment bound; lower GAUDI_H1325_REPS, GAUDI_H1325_BURST or the shape\n",
+                       total_reps, (unsigned long long) want_burst,
+                       (unsigned long long) ((uint64_t) total_reps * want_burst), sob32);
+                return 2;
+            }
+
+            std::vector<double> pass_us, submit_us, wait_us;
+            pass_us.reserve(reps);
+            submit_us.reserve(reps);
+            wait_us.reserve(reps);
+            bool     app_ok   = true;
+            bool     delta_ok = true;
+            uint32_t base     = sob_base;
+            std::vector<hlthunk_session::cb_at> group(n_ops);
+            for (uint32_t j = 0; j < n_ops; j++) {
+                group[j] = hlthunk_session::cb_at{ cb_vas[j], (uint32_t) cbs[j].size(), op_qid[j] };
+            }
+            for (uint32_t rep = 0; rep < total_reps; rep++) {
+                const clk::time_point t0 = clk::now();
+                std::vector<uint64_t> seqs;
+                seqs.reserve(is_legacy_chain_a ? (size_t) burst * n_ops : (size_t) burst);
+                bool sub_ok = true;
+                for (uint32_t bi = 0; bi < burst && sub_ok; bi++) {
+                    if (is_legacy_chain_a) {
+                        for (uint32_t j = 0; j < n_ops && sub_ok; j++) {
+                            const uint64_t s = rs.submit_at(cb_vas[j], (uint32_t) cbs[j].size(), op_qid[j]);
+                            if (s == 0) {
+                                printf("[H1325 FAIL] legacy submit_at rep=%u burst=%u chunk=%u rejected\n", rep, bi,
+                                       j);
+                                sub_ok = false;
+                            } else {
+                                seqs.push_back(s);
+                            }
+                        }
+                    } else {
+                        const uint64_t s = rs.submit_at_group(group.data(), n_ops);
+                        if (s == 0) {
+                            printf("[H1325 FAIL] legacy submit_at_group rep=%u burst=%u rejected (%u chunks)\n",
+                                   rep, bi, n_ops);
+                            sub_ok = false;
+                        } else {
+                            seqs.push_back(s);
+                        }
+                    }
+                }
+                const clk::time_point ts = clk::now();
+                if (!sub_ok) {
+                    app_ok = false;
+                    break;
+                }
+                // Wait the CS seq(s). submit_at_group is one CS for the whole
+                // pass; chain_a is D CSs submitted back to back and drained only
+                // now, so the submissions overlap on the queue. Every wait is
+                // bounded; a timeout is apparatus (exit 2).
+                uint32_t st  = 0;
+                bool     wok = true;
+                for (size_t i = 0; i < seqs.size() && wok; i++) {
+                    if (!rs.wait(seqs[i], timeout_us, &st)) {
+                        printf("[H1325 FAIL] legacy CS %llu (of %zu) not completed within %llu us (status %u) — "
+                               "bounded wait\n", (unsigned long long) seqs[i], seqs.size(),
+                               (unsigned long long) timeout_us, st);
+                        wok = false;
+                    }
+                }
+                const clk::time_point t1 = clk::now();
+                if (!wok) {
+                    app_ok = false;
+                    break;
+                }
+                // The kernels' own sync object is the same one the scal arms
+                // poll; read it after the CS wait and require exactly one
+                // increment per submitted descriptor (a falsifier for "same
+                // chunks").
+                uint32_t now = base;
+                if (!detail::mme_sob_read(fd, sob32, &now)) {
+                    printf("[H1325 FAIL] cannot read the sync object 0x%08x after rep %u\n", sob32, rep);
+                    app_ok = false;
+                    break;
+                }
+                const uint64_t gained = (uint64_t) (now - base);
+                if (gained != want_burst) {
+                    printf("[H1325 FAIL] rep=%u: sync object gained +%llu, expected +%llu\n", rep,
+                           (unsigned long long) gained, (unsigned long long) want_burst);
+                    delta_ok = false;
+                }
+                base = now;
+                if (rep >= warm) {
+                    pass_us.push_back(us_between(t0, t1) / (double) burst);
+                    submit_us.push_back(us_between(t0, ts) / (double) burst);
+                    wait_us.push_back(us_between(ts, t1));
+                }
+            }
+
+            // ---- correctness: one host read of every output slot ----------------
+            uint32_t bad_slots = 0, bad_elems = 0;
+            bool     read_ok   = app_ok;
+            std::vector<float> host(n, 0.0f);
+            if (read_ok) {
+                for (uint32_t j = 0; j < n_ops; j++) {
+                    if (!rs.copy_d2h(host.data(), out_va(j), (size_t) n * 4)) {
+                        printf("[H1325 FAIL] reading out slot %u\n", j);
+                        read_ok = false;
+                        break;
+                    }
+                    float want_v = 3.75f;  // a(1.5) + b(2.25)
+                    if (chained) {
+                        float r = 1.5f;
+                        for (uint32_t k = 0; k <= j; k++) {
+                            r = r + 2.25f;  // op i reads op i-1's output
+                        }
+                        want_v = r;
+                    }
+                    bool slot_ok = true;
+                    for (uint32_t i = 0; i < n; i++) {
+                        if (host[i] != want_v) {
+                            slot_ok = false;
+                            bad_elems++;
+                        }
+                    }
+                    if (!slot_ok) {
+                        bad_slots++;
+                    }
+                }
+            }
+
+            // ---- report (the scal arms' format) --------------------------------
+            const bool   out_ok    = read_ok && bad_slots == 0;
+            const bool   shape_ok  = app_ok && delta_ok && out_ok;
+            const double med       = median_of(pass_us);
+            const double p10       = pct_of(pass_us, 0.10);
+            const double p90       = pct_of(pass_us, 0.90);
+            const double med_sub   = median_of(submit_us);
+            const double med_wait  = median_of(wait_us);
+            const uint32_t n_rounds = is_legacy_par ? rounds : 1u;
+            const double per_list   = med / (double) submissions;
+            const double per_chunk  = med / (double) n_ops;
+            const double per_engine = med / (double) leg_engines;
+            const double per_round  = (med >= 0.0 && n_rounds) ? med / (double) n_rounds : -1.0;
+            printf("[H1325 CFG] arm=%s rounds=%u engines=%u chunks_per_engine=%u descs=%u n=%u reps=%u warmup=%u "
+                   "poll_us=%u timeout_us=%llu proto=%d burst=%u\n", arm.c_str(), is_legacy_par ? rounds : 1u,
+                   is_legacy_par ? engines : 1u, is_legacy_par ? chunks : 1u, descs, n, reps, warm, poll_us,
+                   (unsigned long long) timeout_us, proto ? 1 : 0, burst);
+            printf("[H1325 ARM] %s lists=%u chunks=%u programs=%u engines=%u op_chunks=%u proto_chunks=0 "
+                   "max_cb=%zu B sob_read=%u\n", arm.c_str(), submissions, n_ops, submissions, leg_engines, n_ops,
+                   cb_max, sob_base);
+            if (!pass_us.empty()) {
+                printf("[H1325 PRICE] %s burst=%u reps=%zu pass_us med=%.3f p10=%.3f p90=%.3f | submit_us med=%.3f "
+                       "wait_us med=%.3f | per_list=%.3f per_chunk=%.3f per_round=%.3f per_engine=%.3f us\n",
+                       arm.c_str(), burst, pass_us.size(), med, p10, p90, med_sub, med_wait, per_list, per_chunk,
+                       per_round, per_engine);
+            } else {
+                printf("[H1325 PRICE] %s no timed samples (apparatus)\n", arm.c_str());
+            }
+            printf("[H1325 LEGACY PRICE] %s per_kernel=%.3f per_dependent_step=%.3f per_submission=%.3f "
+                   "per_engine=%.3f us\n", arm.c_str(), is_legacy_par ? per_chunk : -1.0,
+                   is_legacy_chain ? per_chunk : -1.0, per_list, per_engine);
+            printf("[H1325 OUT] %s slots=%u bad_slots=%u bad_elems=%u read=%s\n", arm.c_str(), n_ops, bad_slots,
+                   bad_elems, read_ok ? "ok" : "FAIL");
+            printf("[H1325 %s] %s: %u submission(s)/stream(s), %u chunks, %u engine(s), legacy CS wait\n",
+                   shape_ok ? "PASS" : "FAIL", arm.c_str(), submissions, n_ops, leg_engines);
+            if (!app_ok) {
+                return 2;
+            }
+            return (delta_ok && out_ok) ? 0 : 1;
+        }
+
+        // The seam is scoped to this rung (one rung per process): set it before
+        // scal_operands_open (seam_on) and before the first scal_copy::enabled().
+        env_writer::setenv("GGML_GAUDI_SCAL_OPERANDS", "1", 1);
+        env_writer::setenv("GGML_GAUDI_SCAL_COPY", "1", 1);
 
         ops = scal_operands_open(fd);
         if (!ops) {
@@ -34111,7 +34520,7 @@ int rung_h1325_price() {
         std::vector<chunk_rec> op_cb(n_ops);
         uint32_t               max_cb = 0;
         for (uint32_t j = 0; j < n_ops; j++) {
-            const uint64_t in_va = is_oneeng ? (j == 0 ? a_va : out_va(j - 1)) : a_va;
+            const uint64_t in_va = chained ? (j == 0 ? a_va : out_va(j - 1)) : a_va;
             std::vector<uint8_t> cb = build_add_cb(in_va, out_va(j));
             if (cb.empty()) {
                 printf("[H1325 FAIL] op CB %u emitted no bytes (launch form refused)\n", j);
@@ -34291,7 +34700,11 @@ int rung_h1325_price() {
             opts.expected_delta = 0;  // the rung polls the SO itself
             opts.timeout_us     = 0;
             opts.list_home      = scal_pass_list_home::scal_dram;
-            opts.barrier_bracket = false;
+            // h1331: the base-shape variants differ only in these builder
+            // options; `base` itself keeps none/skip=0 and its bytes.
+            opts.bracket                 = is_base_launch ? scal_pass_bracket::launch : scal_pass_bracket::none;
+            opts.barrier_bracket         = is_base_dispatch;
+            opts.skip_recipe_base_update = is_base_norecipe;
             opts.list_end       = scal_pass_list_end::switch_cq;
             opts.cpu_all        = false;
             opts.split          = true;
@@ -34319,6 +34732,21 @@ int rung_h1325_price() {
                    "(max %u) end=%s route=vendor\n", arm.c_str(), plan.n_lists, plan.n_descriptors,
                    plan.n_programs, plan.n_engines, plan.area_bytes, plan.program_bytes,
                    plan.max_program_bytes, scal_pass_list_end_name(opts.list_end));
+            if (is_sep) {
+                // h1331: prove the split is the builder's own, not a second
+                // emitter: D one-descriptor lists in ONE program (ROUNDS=D,
+                // ENGINES=1, CHUNKS=1).
+                printf("[H1325 SEP] arm=sep built by scal_tpc_pass_build at ROUNDS=%u ENGINES=1 CHUNKS=1: "
+                       "lists=%u descriptors=%u programs=%u engines=%u — %u separate one-descriptor lists "
+                       "aimed at one engine, one program\n", descs, plan.n_lists, plan.n_descriptors,
+                       plan.n_programs, plan.n_engines, descs);
+            }
+            if (is_base_variant) {
+                printf("[H1325 BRACKET] arm=%s bracket=%s skip_recipe_base_update=%d list_end=%s program=%u B "
+                       "(max %u B)\n", arm.c_str(), scal_pass_bracket_name(plan.bracket),
+                       plan.skip_recipe_base_update ? 1 : 0, scal_pass_list_end_name(opts.list_end),
+                       plan.program_bytes, plan.max_program_bytes);
+            }
         }
 
         // ---- repetitions: submit, then wait on the sync object --------------
@@ -34440,7 +34868,7 @@ int rung_h1325_price() {
                     break;
                 }
                 float want_v = 3.75f;  // a(1.5) + b(2.25)
-                if (is_oneeng) {
+                if (chained) {
                     float r = 1.5f;
                     for (uint32_t k = 0; k <= j; k++) {
                         r = r + 2.25f;  // op i reads op i-1's output

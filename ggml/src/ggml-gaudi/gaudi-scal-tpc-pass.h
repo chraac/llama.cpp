@@ -118,6 +118,24 @@ inline const char * scal_pass_route_name(scal_pass_route r) {
     return r == scal_pass_route::vendor ? "vendor" : "raw_ring";
 }
 
+// h1331: how the scheduler program brackets its dispatches.
+//   none     today's byte-identical barrier-less program (one 12-B dispatch per
+//            list; the default).
+//   dispatch the h1317 Item 26 form: an ALLOC_BARRIER_V2 before and a
+//            DISPATCH_BARRIER after EVERY dispatch (32 B per list), i.e.
+//            GGML_GAUDI_SCAL_PASS_BARRIERS as it has meant since h1317.
+//   launch   the shape Synapse's RecipeLauncher itself emits per launch
+//            (recipe_launcher.cpp addEcbListWithBarrierAndSend): ONE
+//            ALLOC_BARRIER_V2 before all dispatches and ONE DISPATCH_BARRIER
+//            after them. The field values are the same ones the dispatch form
+//            already carries (see the builder's comment for the file:line
+//            provenance).
+enum class scal_pass_bracket { none, dispatch, launch };
+
+inline const char * scal_pass_bracket_name(scal_pass_bracket b) {
+    return b == scal_pass_bracket::dispatch ? "dispatch" : b == scal_pass_bracket::launch ? "launch" : "none";
+}
+
 struct scal_pass_opts {
     uint64_t            recipe_base_va;  // the SRAM arena base cb_va values are offsets from
     uint32_t            sob_addr;        // 32-bit sync-object address the completion poll reads
@@ -127,7 +145,22 @@ struct scal_pass_opts {
     // h1317 Item 26: bracket EVERY dispatch with the vendor's per-launch
     // ALLOC_BARRIER_V2 + DISPATCH_BARRIER pair (GGML_GAUDI_SCAL_PASS_BARRIERS,
     // read per submit). false = today's byte-identical barrier-less program.
+    // h1331: kept as the dispatch-bracket convenience alias for the existing
+    // callers/tests; `bracket` (below) is the explicit control and wins when it
+    // is not `none`.
     bool                barrier_bracket = false;
+    // h1331: the explicit bracket shape. `none` (the default) plus
+    // barrier_bracket == false is today's program byte for byte. `dispatch` is
+    // the same bytes as barrier_bracket == true. `launch` is the per-launch
+    // single pair the vendor runtime emits (see scal_pass_bracket).
+    // GGML_GAUDI_SCAL_PASS_BARRIERS values: unset/empty/"0" -> none, "launch"
+    // -> launch, anything else -> dispatch (the historical ON value, "1").
+    scal_pass_bracket   bracket = scal_pass_bracket::none;
+    // h1331: when the caller says the recipe base is unchanged since the
+    // previous program on this stream, omit the 16-byte
+    // UPDATE_RECIPE_BASE_V2 from every program (the 8-byte sched NOP stays).
+    // OFF by default, so a program's bytes are unchanged.
+    bool                skip_recipe_base_update = false;
     // h1317 Item 29/30: the NOP that ends each static list
     // (GGML_GAUDI_SCAL_PASS_LIST_END). switch_cq is the DEFAULT; pad is the
     // A/B control.
@@ -232,6 +265,11 @@ struct scal_tpc_pass_plan {
     // h1317 Item 31: the end the build used (switch_cq by default, pad under the
     // A/B control), so the per-pass trace line can name it on every path.
     scal_pass_list_end list_end = scal_pass_list_end::switch_cq;
+    // h1331: the bracket the build actually emitted and whether the programs
+    // carry the 16-byte recipe-base update, so a caller can print exactly what
+    // it submitted.
+    scal_pass_bracket   bracket                 = scal_pass_bracket::none;
+    bool                skip_recipe_base_update = false;
     // h1317 Item 38: the program split. n_programs == 1 is every pre-Item-38
     // shape (and every pass whose lists fit one 256-B window). program_offset[p]
     // is program p's byte offset in the builder's `program` buffer (each program
