@@ -43,6 +43,7 @@
 #include "gaudi-cb.h"
 #include "gaudi-arc-cmds.h"    // S26: qid -> QMAN ARC (the fence's DCCM window)
 #include "gaudi-ops.h"         // h1256: knob_getenv (the registry wrapper)
+#include "gaudi-session-knobs.h"  // h1327: every session knob, read once at init
 #include "gaudi-prof.h"
 #include "gaudi-repack.h"          // L10: gaudi_repack_generation() (repack side-effect stamp)
 #include "gaudi-hlthunk-shim.h"
@@ -119,7 +120,7 @@ state & st() {
     // emit over a destroyed static reads freed memory (h558 measured this).
     static state * s = [] {
         state *      x = new state();
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_LPRE_SPLIT");
+        const char * v = ggml::gaudi::session_knobs::instance().lpre_split();
         if (v == nullptr || v[0] == '\0') {
             return x;
         }
@@ -294,8 +295,7 @@ static bool env_not_zero(const char * name) {
 // prepared-pass entry with more than one pass (single-pass entries still cache).
 // Inert when unset/empty.
 static bool pass_cache_multi_on() {
-    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PASS_CACHE_MULTI");
-    return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    return session_knobs::instance().pass_cache_multi();
 }
 
 // h838/R1 — defined in gaudi-hlthunk-session.cpp: prints the live (un-retired)
@@ -491,6 +491,8 @@ class prepared_pass_table {
 
 class hlthunk_launcher final : public launcher {
   public:    explicit hlthunk_launcher(int fd = -1) {
+        // h1327: build the session knob table now, before any launch method runs.
+        (void) session_knobs::instance();
         if (fd >= 0) {
             // share the backend's device: this driver allows one hlthunk_open
             // per device per process (a second attempt returns -1)
@@ -1195,7 +1197,7 @@ class hlthunk_launcher final : public launcher {
         // faults the device (tpc_hbw_rresp_err + PMMU page fault). ADD never
         // reaches a lookup, so it passed without this.
         const uint64_t * luts = kernels_->func_luts();
-        if (luts == nullptr && env_on("GGML_GAUDI_REQUIRE_LUTS")) {
+        if (luts == nullptr && session_knobs::instance().require_luts()) {
             GGML_LOG_ERROR("ggml-gaudi: %s needs a TPC LUT payload (not found)\n", d.kernel_name);
             return -1;
         }
@@ -2981,7 +2983,7 @@ class hlthunk_launcher final : public launcher {
         if (probe_done_) {
             return;
         }
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ALLOC_PROBE");
+        const char * v = session_knobs::instance().alloc_probe();
         if (v == nullptr || v[0] == '\0') {
             probe_done_ = true;
             return;
@@ -3100,15 +3102,10 @@ class hlthunk_launcher final : public launcher {
     // binary can A/B it inside one container (the h489 knob discipline: an
     // A/B control, never a cell). Default on.
     static bool l9_off() {
-        static const bool off = [] {
-            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_L9");
-            return v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0;
-        }();
-        return off;
+        return session_knobs::instance().l9_off();
     }
     static bool order_wdump_on() {
-        static const bool on = env_on("GGML_GAUDI_ORDER_WDUMP");
-        return on;
+        return session_knobs::instance().order_wdump();
     }
 
     bool     batch_sync_kernel_ = false;
@@ -5492,7 +5489,7 @@ class hlthunk_launcher final : public launcher {
         //             q, i.e. the launches behind that gate;
         //   safe      target <= live at this build position (the pre-registered
         //             falsifier's condition).
-        if (env_on("GGML_GAUDI_ORDER_FENCE_TRACE")) {
+        if (session_knobs::instance().order_fence_trace()) {
             const uint32_t arm_chunk = (uint32_t) batch_chunks_.size();
             for (uint32_t dep : deps) {
                 const batch_op_rec & rec = batch_op_recs_[dep];
@@ -5603,7 +5600,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
 
-        if (env_on("GGML_GAUDI_ORDER_FENCE_TRACE")) {
+        if (session_knobs::instance().order_fence_trace()) {
             fprintf(stderr, "[s26-arm] qid %u dcore %u seq %u mon %u fence0 0x%llx producers %zu",
                     qid, dcore, oseq, mon0, (unsigned long long) order_fence_addr(qid, 0), pq.size());
             for (uint32_t q : pq) {
@@ -7351,10 +7348,7 @@ class hlthunk_launcher final : public launcher {
         // anything runs out: user SRAM is 48 MiB and the launch ring keeps its
         // 64-slot cap at every mask. Multi-dcore is safe since S9/N1 gave every
         // partition its own SOB slot and each launch resets it (§7/§9/§13).
-        uint32_t dcore_mask = 0xFu;
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_TPC_DCORE_MASK"); v != nullptr && v[0] != '\0') {
-            dcore_mask = (uint32_t) strtoul(v, nullptr, 0) & 0xFu;
-        }
+        const uint32_t dcore_mask = session_knobs::instance().tpc_dcore_mask();
 
         // Launch/pass image slot granule. Every staged byte crosses PCIe
         // (the image lives in host memory mapped into the device MMU) at
@@ -7366,15 +7360,8 @@ class hlthunk_launcher final : public launcher {
         // pp32 250 -> 274 t/s, and 27B Q4_0 3.74 -> 4.09 / 27.7 -> 29.1; the
         // op gate stays 387/387 and the determinism hash stays the CPU's
         // (2026-10-30). The knob widens the granule for A/B on the CB fetch.
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_SLOT"); v != nullptr && v[0] != '\0') {
-            const unsigned long n = strtoul(v, nullptr, 0);
-            if (n >= 64 && n <= 0x4000) {
-                uint32_t g = 64;
-                while (g < n) {
-                    g <<= 1;
-                }
-                img_slot_ = g;
-            }
+        if (const uint32_t slot = session_knobs::instance().img_slot(); slot != 0) {
+            img_slot_ = slot;
         }
 
         tpc_ids_.clear();

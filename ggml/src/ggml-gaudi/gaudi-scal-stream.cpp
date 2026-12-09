@@ -32,6 +32,7 @@
 #include "gaudi-launch.h"  // h292: gaudi_raw_dispatch (the launcher contract)
 #include "gaudi-sched-arc.h"
 #include "gaudi-ops.h"  // h1266: knob_getenv (the scal/MME stream knobs)
+#include "gaudi-session-knobs.h"  // h1327: every session/transport knob, read once
 
 #include "ggml-impl.h"
 
@@ -71,8 +72,7 @@ void put_u32(uint8_t * p, uint32_t offset, uint32_t value) {
 // the env is exactly "host_shared": then ecb_area_ keeps host_+ring_size_ and
 // the shipped path is unchanged byte for byte.
 bool list_area_host_shared_on() {
-    const char * v = knob_getenv("GGML_GAUDI_LIST_AREA");
-    return v != nullptr && strcmp(v, "host_shared") == 0;
+    return session_knobs::instance().list_area_host_shared();
 }
 
 // h799 — GGML_GAUDI_CCB_AREA=host_shared moves the WHOLE 128 KB host buffer
@@ -83,8 +83,7 @@ bool list_area_host_shared_on() {
 // with its binary image. This knob moves that ring too. OFF unless exactly
 // "host_shared".
 bool ccb_area_host_shared_on() {
-    const char * v = knob_getenv("GGML_GAUDI_CCB_AREA");
-    return v != nullptr && strcmp(v, "host_shared") == 0;
+    return session_knobs::instance().ccb_area_host_shared();
 }
 
 // map one ARC block (DCCM / ACP) through the hw-block ioctl. On a device the
@@ -695,17 +694,7 @@ namespace {
 // stream instead. Opt-in and absent/empty by default, so the shipped program and
 // every existing byte are unchanged.
 static uint32_t ring_stream_id() {
-    const char * v = knob_getenv("GGML_GAUDI_MME_STREAM");
-    if (v != nullptr && v[0] != '\0') {
-        char *              end = nullptr;
-        const unsigned long id  = std::strtoul(v, &end, 0);
-        if (end != v && id < SCHED_ARC_MAX_STREAMS) {
-            return (uint32_t) id;
-        }
-        GGML_LOG_WARN("ggml-gaudi: scal-stream: ignoring GGML_GAUDI_MME_STREAM='%s' (need 0..%u)\n", v,
-                      SCHED_ARC_MAX_STREAMS - 1);
-    }
-    return CCB_DEFAULT_STREAM_ID;
+    return session_knobs::instance().mme_stream_id();
 }
 
 // The fields one ccb-ring dispatch needs. `target_value == 0` = no barrier
@@ -802,7 +791,7 @@ uint32_t build_launch(const ecb_dispatch_cfg & c, uint8_t * area, uint32_t area_
     // other group reads the shipped default. Env-gated, so OFF (unset/empty) is
     // byte-identical (shape_env stays nullptr either way when the env is unset).
     const bool   shape_ok         = c.group == SCHED_GROUP_MME_COMPUTE;
-    const char * shape_env        = shape_ok ? knob_getenv("GGML_GAUDI_MME_SHAPE") : nullptr;
+    const char * shape_env        = shape_ok ? session_knobs::instance().mme_shape() : nullptr;
     const bool   shape_production = shape_env != nullptr &&
                                   (std::strcmp(shape_env, "production") == 0 ||
                                    std::strcmp(shape_env, "production-fence") == 0);
@@ -836,7 +825,7 @@ uint32_t build_launch(const ecb_dispatch_cfg & c, uint8_t * area, uint32_t area_
         // shipped carrier); =6|sfg6 selects 6 (kSfgFw = the FW's SFG), the
         // negative control that must NOT execute; unset/any other => 4 (the
         // old-enum static-desc byte, the byte-identical shipped default).
-        const char * sfg  = knob_getenv("GGML_GAUDI_MME_STATIC_OPCODE");
+        const char * sfg  = session_knobs::instance().mme_static_opcode();
         const bool   sel5 = sfg != nullptr && (std::strcmp(sfg, "sfg") == 0 || std::strcmp(sfg, "5") == 0);
         const bool   sel6 = sfg != nullptr && (std::strcmp(sfg, "sfg6") == 0 || std::strcmp(sfg, "6") == 0);
         const uint32_t static_op = sel6   ? ecb::kSfgFw
@@ -1071,8 +1060,7 @@ bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw) {
     // MME form has always used the scal ring at CCB_DEFAULT_STREAM_ID=31. This
     // submits the SAME CB through the sched-arc path — one variable, opt-in
     // only, so the shipped default is unchanged.
-    if (const char * t = knob_getenv("GGML_GAUDI_MME_TRANSPORT");
-        t != nullptr && std::strcmp(t, "sched") == 0) {
+    if (session_knobs::instance().mme_transport_sched()) {
         GGML_LOG_INFO("ggml-gaudi: scal-stream: raw dispatch via sched-arc (arm B) qid %u cb 0x%llx/%u B\n",
                       raw.qid, (unsigned long long) raw.cb_dev_va, raw.cb_bytes);
         return gaudi_sched_arc_dispatch_ecb(fd, raw.cb_dev_va, raw.cb_bytes, raw.qid);
@@ -1103,11 +1091,7 @@ bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw) {
 bool scal_copy::enabled() {
     // OFF when unset, empty, or exactly "0" (compose forwards "" for an unset
     // knob and an A/B can set "0"). Same pattern as the operands seam.
-    static const bool on = [] {
-        const char * v = knob_getenv("GGML_GAUDI_SCAL_COPY");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
-    }();
-    return on;
+    return session_knobs::instance().scal_copy();
 }
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -1635,11 +1619,7 @@ bool scal_copy::d2h(void * dest, uint64_t src_va, size_t size) {
 // reusing that name with value "1" would move the TPC cast's ring to stream 1.
 // ===========================================================================
 static bool mme_stream_submit_on() {
-    static const bool on = [] {
-        const char * v = knob_getenv("GGML_GAUDI_MME_STREAM_SUBMIT");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
-    }();
-    return on;
+    return session_knobs::instance().mme_stream_submit();
 }
 
 class scal_mme_stream {
@@ -2061,8 +2041,7 @@ bool scal_cg_wait_compute(int, uint64_t, uint64_t, std::string * err) {
 }
 
 bool gaudi_mme_stream_enabled() {
-    const char * v = knob_getenv("GGML_GAUDI_MME_STREAM_SUBMIT");
-    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    return session_knobs::instance().mme_stream_submit();
 }
 bool gaudi_dispatch_ecb_raw_stream(int, const gaudi_raw_dispatch &) {
     return false;

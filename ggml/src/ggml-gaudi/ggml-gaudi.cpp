@@ -32,11 +32,13 @@
 
 #include "ggml-gaudi.h"
 
+#include "gaudi-backend-knobs.h"
 #include "gaudi-host-cpu-timer.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-host-map.h"
 #include "gaudi-ops.h"
+#include "gaudi-ops-knobs.h"
 #include "gaudi-prof.h"
 #include "gaudi-scal-operands.h"
 #include "gaudi-timing.h"
@@ -61,37 +63,25 @@
 #define GGML_GAUDI_NAME "GAUDI"
 
 // compose forwards unset knobs as EMPTY STRINGS, so a presence check is not an
-// "is enabled" check
-static bool env_on(const char * name) {
-    const char * v = ggml::gaudi::knob_getenv(name);
-    return v != nullptr && v[0] != '\0';
-}
+// "is enabled" check. The values themselves are read once, in backend_knobs.
 
-// Default-on knob: set to an explicit "0" to turn it off. An empty string is
-// what compose forwards for an unset variable, so it counts as ON.
-static bool env_off(const char * name) {
-    const char * v = ggml::gaudi::knob_getenv(name);
-    return v != nullptr && v[0] == '0' && v[1] == '\0';
-}
-
-// h1327: read once, not on every tensor copy (moves to the knob table after
-// the re-run).
+// h1327: a plain member read, not a per-copy environment lookup.
 static bool q8_trace_on() {
-    static const bool on = env_on("GGML_GAUDI_Q8_TRACE");
-    return on;
+    return ggml::gaudi::backend_knobs::instance().q8_trace();
 }
 
 // h1293: Route A -- the decode-only conv-cluster claim. OFF unless set to a
 // value other than ""/"0" (compose forwards an unset knob as empty).
 static bool concat_decode_on() {
-    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CONCAT_DECODE");
-    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+    return ggml::gaudi::backend_knobs::instance().concat_decode();
 }
 
 // h1191: default-ON bisect knob for the host-KV L10 fault. FILL=0 stops the
 // build recording GGML_OP_FILL into the prepared-pass entry AND restores the
 // h1187 bypass (a fill-bearing graph is not cached at all). Inert when unset.
-static bool pass_cache_fill_on() { return !env_off("GGML_GAUDI_PASS_CACHE_FILL"); }
+static bool pass_cache_fill_on() {
+    return ggml::gaudi::backend_knobs::instance().pass_cache_fill();
+}
 
 // h1240: can the softplus x scale fusion take THIS softplus node? The fusion
 // (gaudi-ops.cpp: bias_sp_pairs / bias_mul_pairs, armed by gemv_sp_on() and
@@ -160,35 +150,26 @@ static bool sp_fusable(const struct ggml_tensor * sp) {
     return w->type == GGML_TYPE_Q4_0 && gemv->ne[0] == 48 && w->ne[0] == 5120 && x->ne[1] == 1;
 }
 
-// h192: STRICT opt-in knob for the strided RMS_NORM claim. Unlike env_on(),
-// the literal "0" is the OFF arm: compose always sets a listed knob, and the
-// pre-card A/B needs a host-set value that rejects the claim (h194 reads it).
-// OFF when unset, empty, or exactly "0"; ON otherwise. Default OFF.
+// h192: STRICT opt-in knob for the strided RMS_NORM claim. Unlike an on-form
+// knob, the literal "0" is the OFF arm: compose always sets a listed knob, and
+// the pre-card A/B needs a host-set value that rejects the claim (h194 reads
+// it). OFF when unset, empty, or exactly "0"; ON otherwise. Default OFF.
 static bool rms_strided_enabled() {
-    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_RMS_STRIDED");
-    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    return ggml::gaudi::backend_knobs::instance().rms_strided();
 }
 
-// h1201: the two knobs behind the scalar l2-norm SCALE fold claim. Read here as
-// local statics (the supports_op analogue of gaudi-ops.cpp's rms_norm_scale_on /
-// rms_norm_scale_s_on) so this TU never references the gaudi-ops.cpp
-// anonymous-namespace predicates directly. The semantics MUST match those
-// definitions byte for byte:
+// h1201: the two knobs behind the scalar l2-norm SCALE fold claim. Read from
+// the backend knob table (the supports_op analogue of gaudi-ops.cpp's
+// rms_norm_scale_on / rms_norm_scale_s_on) so this TU never references the
+// gaudi-ops.cpp anonymous-namespace predicates directly. The semantics MUST
+// match those definitions byte for byte:
 //   hold (GGML_GAUDI_RMS_NORM_SCALE)    : default ON  (unset/empty/"0"[no] ... on)
 //   fold (GGML_GAUDI_RMS_NORM_SCALE_S)  : default ON  (unset/empty/"0"[no] ... on; "0" is the same-binary OFF A/B arm)
 static bool rms_norm_scale_hold_on() {
-    static const bool on = [] {
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_RMS_NORM_SCALE");
-        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
-    }();
-    return on;
+    return ggml::gaudi::backend_knobs::instance().rms_norm_scale();
 }
 static bool rms_norm_scale_fold_on() {
-    static const bool on = [] {
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_RMS_NORM_SCALE_S");
-        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
-    }();
-    return on;
+    return ggml::gaudi::backend_knobs::instance().rms_norm_scale_s();
 }
 
 // h747: opt-in device-resident BF16 weights (design (a) from h739). STRICT
@@ -205,19 +186,17 @@ static bool rms_norm_scale_fold_on() {
 // a CPU node exactly as shipped; only the 512-token placement probe is admitted.
 // BF16-only in effect: F16/F32/quant weights take their existing branches.
 static bool weight_on_device_enabled() {
-    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_WEIGHT_ON_DEVICE");
-    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    return ggml::gaudi::backend_knobs::instance().weight_on_device();
 }
 
 // h783: copied from gaudi-ops.cpp's mme_seam_dtype_bf16() (NOT shared across
 // TUs). GGML_GAUDI_MME_DT selects the seam's operand dtype: the literal "bf16"
 // is a bf16 weight, absent/empty/anything-else is the fp16 default. A string
-// compare, not env_on() (which treats "0" as ON and cannot express the fp16
-// default). Mirrors the claim's dtype match so the supports_op term stays a
-// subset of it.
+// compare at load time, not an on-form knob (which treats "0" as ON and cannot
+// express the fp16 default). Mirrors the claim's dtype match so the supports_op
+// term stays a subset of it.
 static bool mme_dt_is_bf16() {
-    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_MME_DT");
-    return v != nullptr && strcmp(v, "bf16") == 0;
+    return ggml::gaudi::backend_knobs::instance().mme_dt_bf16();
 }
 
 // h758: the DEVICE buffer type's per-allocation ceiling. ggml's
@@ -232,25 +211,17 @@ static bool mme_dt_is_bf16() {
 // page, so the default is picked for zero page waste at that size: 12 GiB = 16
 // pages, 4 chunks x 16 = 64 pages = 48 GiB exactly, whereas 16 GiB = 22/22/21
 // pages = 65 pages (one page wasted). The value is a projection from h760's
-// arithmetic until the card accepts it (h759).
+// arithmetic until the card accepts it (h759). Read once in backend_knobs.
 static size_t device_max_alloc_bytes() {
-    size_t mb = 12288;  // 12 GiB
-    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_DEVICE_MAX_ALLOC_MB");
-    if (v != nullptr && v[0] != '\0') {
-        const unsigned long long parsed = strtoull(v, nullptr, 10);
-        // absent/empty/0/garbage keeps the default; guard the MiB->byte multiply
-        if (parsed > 0 && parsed <= (SIZE_MAX >> 20)) {
-            mb = (size_t) parsed;
-        }
-    }
-    return mb << 20;
+    return ggml::gaudi::backend_knobs::instance().device_max_alloc_bytes();
 }
 
 // Debug: `GGML_GAUDI_CLAIM_OFF=GLU,MUL_MAT,...` (comma list of ggml op names)
 // makes supports_op reject those ops, so one card run per op can bisect a
-// composed-graph numerics problem down to the claim that causes it.
+// composed-graph numerics problem down to the claim that causes it. The
+// environment read is in backend_knobs; the per-node list scan stays here.
 static bool claim_off(const char * op_name) {
-    const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_OFF");
+    const char * v = ggml::gaudi::backend_knobs::instance().claim_off();
     if (v == nullptr || v[0] == '\0') {
         return false;
     }
@@ -1066,11 +1037,7 @@ struct fold_clock {
     }
 };
 bool fold_time_on() {
-    static const bool on = [] {
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_FOLD_TIME");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
-    }();
-    return on;
+    return ggml::gaudi::backend_knobs::instance().fold_time();
 }
 }  // namespace
 
@@ -1145,12 +1112,11 @@ struct ggml_backend_gaudi_context {
     split_gap_state                              split_gap;
 #endif
     ggml_backend                                 backend;  // handed out as a non-const handle, so not const
-    // h1327: read once per context, not on every graph
-    const bool q8_trace_ = env_on("GGML_GAUDI_Q8_TRACE");
-    const bool pipeline_ = [] {
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PIPELINE");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
-    }();
+    // h1327: read once per context, not on every graph. The values come from
+    // backend_knobs, whose constructor ran at device init.
+    const bool q8_trace_ = ggml::gaudi::backend_knobs::instance().q8_trace();
+    const bool pipeline_ = ggml::gaudi::backend_knobs::instance().pipeline();
+    const bool pc_diff_  = ggml::gaudi::backend_knobs::instance().pc_diff();
 
     explicit ggml_backend_gaudi_context(int32_t device) :
         device(device),
@@ -1168,6 +1134,14 @@ struct ggml_backend_gaudi_context {
         if (arena != nullptr) {
             gaudi_context_acquire(*arena);
         }
+        // h1327: build the process knob tables here, at device init, instead of
+        // on the first node the graph computes (or the first op, for the ops
+        // table). Every value is then a plain member read.
+        (void) ggml::gaudi::backend_knobs::instance();
+        (void) ggml::gaudi::ops_knobs::instance();
+        ggml::gaudi::ops_knobs::instance().report();
+        // h878: the census rides on the same record; it never decides a replay.
+        g_pc_diff.enabled = pc_diff_;
     }
 
     static ggml_backend_gaudi_context * from_backend(ggml_backend_t backend) {
@@ -1338,10 +1312,7 @@ struct ggml_backend_gaudi_context {
             ctx->launcher->pass_cache_graph_begin();
             // h878 item 0: the key-diff census rides on the same record and
             // never decides a replay. Off unless GGML_GAUDI_PC_DIFF is set.
-            static const bool pc_diff = [] {
-                g_pc_diff.enabled = env_on("GGML_GAUDI_PC_DIFF");
-                return g_pc_diff.enabled;
-            }();
+            const bool pc_diff = ctx->pc_diff_;
             std::vector<uint8_t> pass_classes;
             uint64_t             pass_struct_key = 0;
             auto                 fold_one = [&]() {
@@ -1726,8 +1697,7 @@ struct ggml_backend_gaudi_device_impl {
     // 82.4 / 17.8 with them off. On by default; GGML_GAUDI_HOST_BUFT=0 restores
     // the old placement (it is a global scheduler change, so keep the escape).
     static bool host_buft_on() {
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_HOST_BUFT");
-        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+        return ggml::gaudi::backend_knobs::instance().host_buft();
     }
 
     static bool supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -1761,6 +1731,10 @@ struct ggml_backend_gaudi_device_impl {
 
     static bool supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
         GGML_UNUSED(dev);
+
+        // h1327: one reference to the process knob table; every gate below is a
+        // plain member read. (supports_op runs for every node of every token.)
+        const ggml::gaudi::backend_knobs & kb = ggml::gaudi::backend_knobs::instance();
 
         // leaf/input tensors (src-less GGML_OP_NONE) must be accepted: the
         // scheduler and test-backend-ops probe every tensor in the context,
@@ -1845,10 +1819,10 @@ struct ggml_backend_gaudi_device_impl {
             // (K37) is the same affine split with 5-bit codes in a byte plane;
             // IQ4_XS (K38) is MXFP4's machinery with the kvalues_iq4nl table
             // and a signed f32 scale, also a 256 multiple.
-            const bool q6k       = w->type == GGML_TYPE_Q6_K && !env_off("GGML_GAUDI_Q6_K");
-            const bool q4k       = w->type == GGML_TYPE_Q4_K && !env_off("GGML_GAUDI_Q4_K");
-            const bool q5k       = w->type == GGML_TYPE_Q5_K && !env_off("GGML_GAUDI_Q5_K");
-            const bool iqx       = w->type == GGML_TYPE_IQ4_XS && !env_off("GGML_GAUDI_IQ4_XS");
+            const bool q6k       = w->type == GGML_TYPE_Q6_K && !kb.q6k_off();
+            const bool q4k       = w->type == GGML_TYPE_Q4_K && !kb.q4k_off();
+            const bool q5k       = w->type == GGML_TYPE_Q5_K && !kb.q5k_off();
+            const bool iqx       = w->type == GGML_TYPE_IQ4_XS && !kb.iq4_xs_off();
             const bool quant     = q8 || q4 || mxfp4 || q6k || q4k || q5k || iqx;
             const bool weight_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16 ||
                                    w->type == GGML_TYPE_F16 || quant;
@@ -1886,9 +1860,7 @@ struct ggml_backend_gaudi_device_impl {
             // fallback (1B F16 pp512 363.53 vs 389.77 t/s, -6.75 %), so the
             // shipped default stays the CPU path. GGML_GAUDI_F16_GEMM=1 enables
             // it (coverage/MME experiments); the ELF and claim stay loadable.
-            static const char * const f16g = ggml::gaudi::knob_getenv("GGML_GAUDI_F16_GEMM");
-            const bool f16g_on = f16g != nullptr && f16g[0] != '\0' &&
-                                 !(f16g[0] == '0' && f16g[1] == '\0');
+            const bool f16g_on = kb.f16_gemm();
             const bool f16_gemm = f16g_on && w->type == GGML_TYPE_F16 && x->ne[1] >= 8 &&
                                   (x->ne[1] % 8) == 0 && (w->ne[1] % 128) == 0 &&
                                   !gaudi_hlthunk_is_stub();
@@ -1915,7 +1887,7 @@ struct ggml_backend_gaudi_device_impl {
             // opposite of the 0-byte placement probe above) for a multi-token
             // MUL_MAT, but ONLY inside a deliberate MME run. This term is a
             // verbatim subset of mme_mul_mat_claim's guard (gaudi-ops.cpp:2451-
-            // 2463): the same env_on(MME_MUL_MAT) and the same bf16 dtype match
+            // 2463): the same on-form MME_MUL_MAT read and the same bf16 dtype match
             // (mme_dt_is_bf16 vs mme_seam_dtype_bf16), plus the device
             // residency the claim's w->data-as-VA assumes, plus
             // !gaudi_hlthunk_is_stub() (the supports_op analogue of the claim's
@@ -1926,7 +1898,7 @@ struct ggml_backend_gaudi_device_impl {
             const bool bf16_mme_prefill =
                 weight_on_device_enabled() && w->type == GGML_TYPE_BF16 && x->ne[1] > 1 &&
                 w->data != nullptr && w->buffer != nullptr &&
-                !ggml_backend_buffer_is_host(w->buffer) && env_on("GGML_GAUDI_MME_MUL_MAT") &&
+                !ggml_backend_buffer_is_host(w->buffer) && kb.mme_mul_mat() &&
                 mme_dt_is_bf16() && !gaudi_hlthunk_is_stub();
             if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32 || f16_gemm || bf16_placement_probe ||
                                   bf16_mme_prefill)) {
@@ -2086,14 +2058,13 @@ struct ggml_backend_gaudi_device_impl {
             // copy census: if the bucket falls by ~96 the copy is removed; if
             // only the op field flips (RMS_NORM-out -> SCALE-out) it is
             // relabelled, and the consumer (GATED_DELTA_NET, still CPU under
-            // -nkvo 1) keeps the crossing. Empty = OFF; env_on("0") is ON, so
+            // -nkvo 1) keeps the crossing. Empty = OFF; the on-form check reads "0" as ON, so
             // the OFF arm must be an empty assignment (the compose forward).
             // h1190 bisect: GGML_GAUDI_CLAIM_SCALE=0 suppresses only the EXTRA
             // contribution (graph token scaling); the residency rule still
             // claims device-resident state planes exactly as at the D cell.
-            const bool extra_scale = env_on("GGML_GAUDI_CLAIM_EXTRA") && !env_off("GGML_GAUDI_CLAIM_SCALE");
-            const char * scale_knob = ggml::gaudi::knob_getenv("GGML_GAUDI_CLAIM_SCALE");
-            const bool scale_on_knob = scale_knob != nullptr && scale_knob[0] != '\0' && strcmp(scale_knob, "0") != 0;
+            const bool extra_scale = kb.claim_extra() && !kb.claim_scale_off();
+            const bool scale_on_knob = kb.claim_scale_on();
             if (!extra_scale && !gaudi_gdn_block_enabled() &&
                 !scale_on_knob && !resident) {
                 return false;
@@ -2142,11 +2113,8 @@ struct ggml_backend_gaudi_device_impl {
             // opt-in form, so on the flagless default SOFTPLUS was never
             // claimed and the measured fusion only ran with the knob set by
             // hand. The claim is scoped by sp_fusable() below.
-            static const bool sp_fuse = [] {
-                const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_GEMV_SP");
-                return !(v != nullptr && v[0] == '0' && v[1] == '\0');
-            }();
-            const bool claim_all = env_on("GGML_GAUDI_CLAIM_EXTRA") || gaudi_gdn_block_enabled();
+            const bool sp_fuse = kb.gemv_sp();
+            const bool claim_all = kb.claim_extra() || gaudi_gdn_block_enabled();
             if (!claim_all && !sp_fuse) {
                 return false;
             }
@@ -2169,11 +2137,11 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             // h1190 bisect: per-op OFF knobs (default ON; unset leaves the cell
-            // byte-identical). env_off() is exactly "0", so an empty/absent
+            // byte-identical). The off-form check is exactly "0", so an empty/absent
             // value keeps every op claimed.
-            if (uop == GGML_UNARY_OP_SILU     && env_off("GGML_GAUDI_CLAIM_SILU"))     return false;
-            if (uop == GGML_UNARY_OP_SIGMOID  && env_off("GGML_GAUDI_CLAIM_SIGMOID"))  return false;
-            if (uop == GGML_UNARY_OP_SOFTPLUS && env_off("GGML_GAUDI_CLAIM_SOFTPLUS")) return false;
+            if (uop == GGML_UNARY_OP_SILU     && kb.claim_silu_off())     return false;
+            if (uop == GGML_UNARY_OP_SIGMOID  && kb.claim_sigmoid_off())  return false;
+            if (uop == GGML_UNARY_OP_SOFTPLUS && kb.claim_softplus_off()) return false;
             if (op->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32) {
                 return false;
             }
@@ -2220,7 +2188,7 @@ struct ggml_backend_gaudi_device_impl {
             float         ext_factor;
             memcpy(&ext_factor, op->op_params + 7, sizeof(ext_factor));
 
-            if (env_on("GGML_GAUDI_CLAIM_TRACE")) {
+            if (kb.claim_trace()) {
                 GGML_LOG_INFO("ggml-gaudi: rope probe: n_dims %d mode %d n_offs %d ext %g type %d ne0 %lld ne2 %lld po0 %lld cont %d/%d\n",
                               n_dims, mode, n_offs, ext_factor, (int) op->type, (long long) a->ne[0],
                               (long long) a->ne[2], (long long) pos->ne[0],
@@ -2257,8 +2225,8 @@ struct ggml_backend_gaudi_device_impl {
         // {D, n_tok, n_head} and k/v to {DK, n_head_kv, n_kv}, so the kernel
         // sees one layout and the descriptors keep the element strides.
         if (op->op == GGML_OP_FLASH_ATTN_EXT) {
-            auto rej = [](int line) {
-                if (env_on("GGML_GAUDI_CLAIM_TRACE")) {
+            auto rej = [&](int line) {
+                if (kb.claim_trace()) {
                     GGML_LOG_INFO("ggml-gaudi: fattn reject at line %d\n", line);
                 }
                 return false;
@@ -2277,7 +2245,7 @@ struct ggml_backend_gaudi_device_impl {
             // trailed on, so the pair wins as a default. The old opt-in note
             // (tg16 26.46 -> 23.27 under per-op waits) was the per-op path,
             // not the fused kernel. GGML_GAUDI_ATTN=0 opts out.
-            if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_ATTN"); v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0) {
+            if (kb.attn_off()) {
                 return rej(__LINE__);
             }
             const struct ggml_tensor * q = op->src[0];
@@ -2341,7 +2309,7 @@ struct ggml_backend_gaudi_device_impl {
             // a body that runs several independent chains per work item (the
             // FA tiling item): this shape cannot be fixed by masking tricks,
             // the plain body is ~2.6x the CPU at pp512 even on real work.
-            if (n_tok > 1 && !env_on("GGML_GAUDI_ATTN_PREFILL")) {
+            if (n_tok > 1 && !kb.attn_prefill()) {
                 return rej(__LINE__);
             }
             // the kernel walks a head row in 64-lane chunks: 64, 128 or 256
@@ -2367,7 +2335,7 @@ struct ggml_backend_gaudi_device_impl {
             // knob. The same claim also cannot fire at prefill at any width:
             // the n_tok > 1 refusal above sends prefill to the CPU tower
             // (unless GGML_GAUDI_ATTN_PREFILL). `"0"` is the same-binary OFF
-            // A/B (env_off semantics: unset/empty = ON).
+            // A/B (off-form semantics: unset/empty = ON).
             const auto fa_root = [](const struct ggml_tensor * t) {
                 while (t->view_src != nullptr) { t = t->view_src; }
                 return t;
@@ -2376,7 +2344,7 @@ struct ggml_backend_gaudi_device_impl {
                 const struct ggml_tensor * r = fa_root(t);
                 return r->buffer != nullptr && ggml_backend_buffer_is_host(r->buffer);
             };
-            const bool d256_ok = hd == 256 && !env_off("GGML_GAUDI_ATTN_D256") &&
+            const bool d256_ok = hd == 256 && !kb.attn_d256_off() &&
                                  !fa_host(k) && !fa_host(v);
             const bool    hd_ok = hd == 64 || hd == 128 || d256_ok;
             if (!hd_ok || k->ne[0] != hd || v->ne[0] != hd) {
@@ -2406,7 +2374,7 @@ struct ggml_backend_gaudi_device_impl {
             float max_bias, softcap;
             memcpy(&max_bias, op->op_params + 1, sizeof(float));
             memcpy(&softcap,  op->op_params + 2, sizeof(float));
-            if (env_on("GGML_GAUDI_CLAIM_TRACE")) {
+            if (kb.claim_trace()) {
                 // backing sizes: the FA kernel walks K/V by descriptor strides,
                 // so what matters is not ne[] but whether the highest legal
                 // index stays inside the tensor's allocation. The 2026-10-30
@@ -2473,7 +2441,7 @@ struct ggml_backend_gaudi_device_impl {
             if (op->ne[1] != q->ne[2] || op->ne[2] != q->ne[1]) {
                 return rej(__LINE__);
             }
-            if (env_on("GGML_GAUDI_CLAIM_TRACE")) { GGML_LOG_INFO("ggml-gaudi: fattn CLAIMED\n"); } return ggml_is_contiguous(op);
+            if (kb.claim_trace()) { GGML_LOG_INFO("ggml-gaudi: fattn CLAIMED\n"); } return ggml_is_contiguous(op);
         }
 
         // P1b: SET_ROWS, the KV-cache write. src[0] holds the f32 rows,
@@ -2547,8 +2515,8 @@ struct ggml_backend_gaudi_device_impl {
             // h1190 bisect: GGML_GAUDI_CLAIM_CPY=0 drops only the EXTRA path
             // (host-side copies); the residency rule still claims device-side
             // copies exactly as at the D cell.
-            if ((!env_on("GGML_GAUDI_CLAIM_EXTRA") || env_off("GGML_GAUDI_CLAIM_CPY")) &&
-                !(!env_off("GGML_GAUDI_CLAIM_DELTA") && env_on("GGML_GAUDI_CLAIM_DELTA_CPY")) &&
+            if ((!kb.claim_extra() || kb.claim_cpy_off()) &&
+                !(!kb.claim_delta_off() && kb.claim_delta_cpy()) &&
                 !device_side(op)) {
                 return false;
             }
@@ -2653,10 +2621,10 @@ struct ggml_backend_gaudi_device_impl {
             // h36 item 1: the block needs the op on the device -- llama.cpp's
             // fused-op resolver disables the fused GDN when this claim is off
             // (the decomposed path emits no GATED_DELTA_NET at all).
-            // h1204: default-ON. `"0"` is the same-binary OFF A/B (env_off
+            // h1204: default-ON. `"0"` is the same-binary OFF A/B (off-form
             // semantics: unset/empty = ON); the delta-net block switch still
             // overrides it on.
-            if (env_off("GGML_GAUDI_CLAIM_DELTA") && !gaudi_gdn_block_enabled()) {
+            if (kb.claim_delta_off() && !gaudi_gdn_block_enabled()) {
                 return false;
             }
             const struct ggml_tensor * q    = op->src[0];
@@ -2791,10 +2759,10 @@ struct ggml_backend_gaudi_device_impl {
         // Opt-in with the same switch as SCALE/UNARY: `-nkvo 0` needs it and
         // the shipped default keeps the CPU op.
         if (op->op == GGML_OP_CONCAT) {
-            if (env_off("GGML_GAUDI_CLAIM_CONCAT")) {
+            if (kb.claim_concat_off()) {
                 return false;
             }
-            if (!env_on("GGML_GAUDI_CLAIM_EXTRA") && !gaudi_gdn_block_enabled() &&
+            if (!kb.claim_extra() && !gaudi_gdn_block_enabled() &&
                 !concat_decode_on()) {
                 return false;
             }
@@ -2845,8 +2813,8 @@ struct ggml_backend_gaudi_device_impl {
         if (op->op == GGML_OP_SSM_CONV) {
             // h1293: the decode-only knob admits this claim too; the gate
             // below keeps prefill on the CPU.
-            if ((!env_on("GGML_GAUDI_CLAIM_EXTRA") && !concat_decode_on()) ||
-                env_off("GGML_GAUDI_CLAIM_SSM_CONV")) {
+            if ((!kb.claim_extra() && !concat_decode_on()) ||
+                kb.claim_ssm_conv_off()) {
                 return false;
             }
             const struct ggml_tensor * sx = op->src[0];

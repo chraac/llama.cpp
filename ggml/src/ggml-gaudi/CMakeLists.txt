@@ -33,7 +33,7 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-tpc-elf.cpp
     gaudi-ecb-list.h
     gaudi-ecb-list.cpp
-    gaudi-env.h  # h1327: the environment as a self-checking hash table (knob_getenv)
+    gaudi-env.h  # h1327: the environment as a std::unordered_map (knob_getenv)
     gaudi-hlthunk-shim.cpp
     gaudi-hlthunk-shim.h
     gaudi-hlthunk-session.h
@@ -41,6 +41,9 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-scal-stream.h
     gaudi-scal-tpc-pass.h
     gaudi-scal-pass-knobs.h
+    gaudi-ops-knobs.h  # h1327: the dispatch knobs, read in the constructor
+    gaudi-backend-knobs.h  # h1327: the backend's claim and route knobs
+    gaudi-session-knobs.h  # h1327: the session, stream and launcher knobs
     gaudi-scal-init.h
     gaudi-scal-sync.h
     gaudi-completion.h

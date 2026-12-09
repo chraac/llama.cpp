@@ -35,6 +35,7 @@
 #include "gaudi-prof.h"
 #include "gaudi-timing.h"
 #include "gaudi-ops.h"  // h1266: knob_getenv for the dispatch-teardown reads
+#include "gaudi-session-knobs.h"  // h1327: every session knob, read once at construction
 
 // ggml_aligned_malloc/free: the 64 B-aligned allocator ggml itself uses (it pads
 // to 64, 256 on s390x), instead of a per-platform pair in this file.
@@ -65,11 +66,7 @@ namespace ggml::gaudi {
 namespace {
 
 bool cs_trace_on() {
-    static const bool on = [] {
-        const char * v = knob_getenv("GGML_GAUDI_CS_TRACE");
-        return v != nullptr && v[0] != '\0';
-    }();
-    return on;
+    return session_knobs::instance().cs_trace();
 }
 
 }  // namespace
@@ -190,18 +187,11 @@ void gaudi_cs_live_report(int fd, const char * tag) {
 // read. The success path is unchanged (the flag is read only on timeout).
 // Unset/empty/exactly "0" = OFF: no flag, no print, byte-identical submit.
 static bool group_skip_reset_enabled() {
-    static const bool on = [] {
-        const char * v = knob_getenv("GGML_GAUDI_GROUP_SKIP_RESET");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
-    }();
-    return on;
+    return session_knobs::instance().group_skip_reset();
 }
 
 static int cs_submit(int fd, hlthunk_cs_in * in, hlthunk_cs_out * out) {
-    static const uint32_t secs = [] {
-        const char * s = knob_getenv("GGML_GAUDI_CS_TIMEOUT_S");
-        return (s != nullptr && s[0] != '\0') ? (uint32_t) strtoul(s, nullptr, 0) : 0u;
-    }();
+    const uint32_t secs = session_knobs::instance().cs_timeout_s();
     // h849: cs_submit maps in->flags to the KMD cs_flags verbatim (the timeout
     // path ORs CUSTOM_TIMEOUT on top), so the two flags compose.
     if (group_skip_reset_enabled()) {
@@ -218,17 +208,16 @@ static int cs_submit(int fd, hlthunk_cs_in * in, hlthunk_cs_out * out) {
     return hlthunk_command_submission(fd, in, out);
 }
 
-// read per call so tests/scripts can flip it without restarting the process
+// Read once, in the session_knobs constructor (a test changes the environment
+// and calls session_knobs::instance().reset()).
 submit_transport gaudi_submit_transport_from_env() {
-    const char * t = getenv("GAUDI_SUBMIT");
-    if (t != nullptr && strcmp(t, "legacy") == 0) {
-        return submit_transport::legacy;
-    }
-    if (t != nullptr && strcmp(t, "stream") == 0) {
-        return submit_transport::stream;  // rung-1 v3: scal ccb ring
-    }
-    if (t != nullptr && strcmp(t, "sched") == 0) {
-        return submit_transport::sched_arc;  // rung-1 v2 envelope
+    switch (session_knobs::instance().submit_kind()) {
+        case 1:
+            return submit_transport::stream;  // rung-1 v3: scal ccb ring
+        case 2:
+            return submit_transport::sched_arc;  // rung-1 v2 envelope
+        default:
+            break;
     }
     // Default: the direct-CS path. Both envelope transports need scal/ZMQ
     // firmware on the device; the production card runs without it, and on a
@@ -247,6 +236,12 @@ void kernel_loader_deleter::operator()(kernel_loader * p) const {
 // value buffer via cb_free_host, whose definition sits further down.
 static void * cb_alloc_host(size_t bytes);
 static void   cb_free_host(void * p, size_t bytes);
+
+// h1327: build the per-process knob table when the session is created, so the
+// submit/wait/staging paths only ever read a member.
+hlthunk_session::hlthunk_session() {
+    session_knobs::instance();
+}
 
 hlthunk_session::~hlthunk_session() {
     // h838/R1: teardown runs after the device has hlthunk_close()d the fd; the
@@ -295,7 +290,7 @@ bool hlthunk_session::attach(int fd) {
         return false;
     }
 
-    if (!gaudi_hlthunk_version_check() && knob_getenv("GGML_GAUDI_STRICT_VERSION") != nullptr) {
+    if (!gaudi_hlthunk_version_check() && session_knobs::instance().strict_version()) {
         return false;
     }
 
@@ -323,11 +318,8 @@ bool hlthunk_session::attach(int fd) {
             }
         }
     }
-    if (const char * v = knob_getenv("GGML_GAUDI_TPC"); v != nullptr && v[0] != '\0') {
-        const unsigned long n = strtoul(v, nullptr, 0);
-        if (n < GAUDI2_NUM_TPCS) {
-            tpc = (uint32_t) n;
-        }
+    if (const uint32_t tpc_env = session_knobs::instance().tpc(); tpc_env < GAUDI2_NUM_TPCS) {
+        tpc = tpc_env;
     }
     launch_qid_ = gaudi2_tpc_qid(tpc);
 
@@ -336,11 +328,8 @@ bool hlthunk_session::attach(int fd) {
     // size field is 32-bit, so the cap may be conservative, and the host-mapped
     // staging image is PCIe-bound — fewer, larger packets may pay. The probe
     // knob is GGML_GAUDI_STAGE_CHUNK (bytes, 4 KiB..4 MiB).
-    if (const char * v = knob_getenv("GGML_GAUDI_STAGE_CHUNK"); v != nullptr && v[0] != '\0') {
-        const unsigned long n = strtoul(v, nullptr, 0);
-        if (n >= 0x1000 && n <= 0x400000) {
-            stage_chunk_ = n;
-        }
+    if (const uint32_t chunk = session_knobs::instance().stage_chunk(); chunk != 0) {
+        stage_chunk_ = chunk;
     }
 
     fd_ = fd;
@@ -482,11 +471,7 @@ constexpr uint32_t W_PQ_CFG1_0 = 0x0B0, W_PQ_STS0_0 = 0x0C0, W_CQ_STS0_0 = 0x0F4
                    W_CP_EXT_SWITCH = 0x894;
 
 bool qman_restore_enabled() {
-    static const bool on = [] {
-        const char * v = knob_getenv("GGML_GAUDI_QMAN_RESTORE");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
-    }();
-    return on;
+    return session_knobs::instance().qman_restore();
 }
 
 // h944: the sacrificial submission qid. The shipped restore rides the copy qid,
@@ -504,7 +489,7 @@ static uint32_t qman_restore_submit_qid(uint32_t copy_qid) {
     if (copy_qid >= GAUDI2_QID_DCORE0_EDMA_0_0) {
         return copy_qid;
     }
-    const char * v = knob_getenv("GGML_GAUDI_QMAN_RESTORE_QID");
+    const char * v = session_knobs::instance().qman_restore_qid();
     if (v == nullptr || v[0] == '\0' || strcmp(v, "copy") == 0) {
         return copy_qid;
     }
@@ -594,7 +579,7 @@ void hlthunk_session::maybe_restore_qman(uint32_t qid) {
         return;
     }
     qman_restored_[qid] = true;
-    if (const char * t = knob_getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+    if (session_knobs::instance().cs_trace()) {
         fprintf(stderr, "[cs-trace] qman-restore qid=%u\n", qid);
     }
     // before-value (for the copy qid's PDMA0 QMAN): proves whether scal's writes
@@ -635,7 +620,7 @@ uint64_t hlthunk_session::submit_at(uint64_t cb_va, uint32_t cb_size, uint32_t q
         return 0;
     }
     maybe_restore_qman(qid);  // h855: env-off returns immediately, byte-identical
-    if (const char * t = knob_getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+    if (session_knobs::instance().cs_trace()) {
         fprintf(stderr, "[cs-trace] submit_at cb=0x%llx size=%u qid=%u\n",
                 (unsigned long long) cb_va, cb_size, qid);
     }
@@ -690,7 +675,7 @@ uint64_t hlthunk_session::submit_at_group(const cb_at * cbs, uint32_t n) {
     }
     last_was_sched_ = false;  // wait() must use hlthunk_wait_for_cs for this CS
 
-    if (const char * t = knob_getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+    if (session_knobs::instance().cs_trace()) {
         for (uint32_t i = 0; i < n; i++) {
             fprintf(stderr, "[cs-trace] submit_group[%u/%u] cb=0x%llx size=%u qid=%u\n", i, n,
                     (unsigned long long) cbs[i].cb_va, cbs[i].cb_size, cbs[i].qid);
@@ -728,11 +713,8 @@ uint64_t hlthunk_session::submit_at_group(const cb_at * cbs, uint32_t n) {
 }
 
 uint32_t hlthunk_session::completion_dcore(uint32_t qid) {
-    if (const char * v = getenv("GAUDI_SM_DCORE"); v != nullptr && v[0] != '\0') {
-        const unsigned long n = strtoul(v, nullptr, 0);
-        if (n < 4) {
-            return (uint32_t) n;
-        }
+    if (const int32_t n = session_knobs::instance().sm_dcore(); n >= 0) {
+        return (uint32_t) n;
     }
     const uint32_t dcore = gaudi2_qid_dcore(qid);
     return dcore < 4 ? dcore : 0;  // global QMAN: the historic dcore0
@@ -744,7 +726,7 @@ uint64_t hlthunk_session::submit(cb_buffer & cb, uint32_t payload_bytes, uint32_
     }
 
     const submit_transport transport = gaudi_submit_transport_from_env();
-    if (const char * t = knob_getenv("GGML_GAUDI_CS_TRACE"); t != nullptr && t[0] != '\0') {
+    if (session_knobs::instance().cs_trace()) {
         fprintf(stderr, "[cs-trace] submit cb=0x%llx size=%u qid=%u transport=%d\n",
                 (unsigned long long) cb.device_va, payload_bytes, qid, (int) transport);
     }
@@ -853,11 +835,7 @@ bool hlthunk_session::wait(uint64_t seq, uint64_t timeout_us, uint32_t * status)
 // message-barrier packet make the copy CS report COMPLETED?
 // Default OFF: unset / empty / "0" emit the byte-identical legacy packet stream.
 static bool cb_msg_barrier_enabled() {
-    static const bool on = [] {
-        const char * v = knob_getenv("GGML_GAUDI_CB_MSG_BARRIER");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
-    }();
-    return on;
+    return session_knobs::instance().cb_msg_barrier();
 }
 
 hlthunk_session::cb_buffer & hlthunk_session::copy_cb_for(size_t bytes) {
@@ -920,11 +898,7 @@ static constexpr size_t copy_stage_max = 32u << 20;   // h552: 4 -> 32 MiB; the 
 // A/B kill switch for the bounce path (GGML_GAUDI_BOUNCE=0 restores the
 // per-copy host map/unmap), so the effect can be attributed in one build.
 static bool bounce_enabled() {
-    static const bool on = [] {
-        const char * v = knob_getenv("GGML_GAUDI_BOUNCE");
-        return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
-    }();
-    return on;
+    return session_knobs::instance().bounce();
 }
 
 bool hlthunk_session::copy_h2d(uint64_t dst_va, const void * src, size_t size) {
@@ -1098,11 +1072,7 @@ void hlthunk_session::staging_free(staging_buffer & s) {
 bool hlthunk_session::staging_cg_enabled() {
     // a real default: unset, empty, or exactly "0" are OFF. NOT env_on (which
     // treats "0" as ON).
-    static const bool on = [] {
-        const char * v = knob_getenv("GGML_GAUDI_STAGING_CG");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
-    }();
-    return on;
+    return session_knobs::instance().staging_cg();
 }
 
 bool hlthunk_session::staging_cg_init() {
@@ -1218,22 +1188,10 @@ struct staging_qid_sel {
 };
 
 static staging_qid_sel staging_qid_from_env() {
-    static const staging_qid_sel v = [] {
-        staging_qid_sel sel;
-        const char * s = knob_getenv("GGML_GAUDI_STAGING_QID");
-        if (s != nullptr && s[0] != '\0') {
-            if (strcmp(s, "rr") == 0) {
-                sel.rr = true;
-            } else {
-                const long long q = strtoll(s, nullptr, 0);
-                if (q > 0) {
-                    sel.qid = (uint32_t) q;
-                }
-            }
-        }
-        return sel;
-    }();
-    return v;
+    staging_qid_sel sel;
+    sel.rr  = session_knobs::instance().staging_qid_rr();
+    sel.qid = session_knobs::instance().staging_qid();
+    return sel;
 }
 
 bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t size) {
@@ -1248,11 +1206,7 @@ bool hlthunk_session::staging_upload(staging_buffer & s, uint64_t dst_va, size_t
 // OFF issues no ioctl, prints nothing, and touches no returned value --
 // byte-identical to the shipped path.
 static bool staging_cg_wait_cs_enabled() {
-    static const bool on = [] {
-        const char * v = knob_getenv("GGML_GAUDI_STAGING_CG_WAIT");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
-    }();
-    return on;
+    return session_knobs::instance().staging_cg_wait();
 }
 
 bool hlthunk_session::staging_upload_at(staging_buffer & s, size_t src_off, uint64_t dst_va,

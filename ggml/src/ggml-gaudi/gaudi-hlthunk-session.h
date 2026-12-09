@@ -82,7 +82,9 @@ struct scal_mme_caches_deleter {
 
 class hlthunk_session {
   public:
-    hlthunk_session() = default;
+    // Builds the per-process knob table (gaudi-session-knobs.h) up front, so
+    // every submit/wait/staging path reads a member, never the environment.
+    hlthunk_session();
     hlthunk_session(const hlthunk_session &)             = delete;
     hlthunk_session & operator=(const hlthunk_session &) = delete;
     ~hlthunk_session();  // never closes an attached fd

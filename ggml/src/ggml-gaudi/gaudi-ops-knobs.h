@@ -1,0 +1,404 @@
+#pragma once
+
+// h1327: the gaudi-ops dispatch knobs, read ONCE per process.
+//
+// Every knob read in gaudi-ops.cpp used to sit behind a function-local static
+// (or worse, a per-dispatch knob_getenv), which is an environment lookup on
+// the per-op decode path. The environment cannot change during a run, so the
+// constructor reads every value once and each getter below is a plain member
+// read: no lookup, no branch, no first-call initialisation.
+//
+// Header-only so any file that needs a dispatch knob can ask for it. A host
+// test that changes a knob with setenv / unsetenv calls
+// ops_knobs::instance().reset() before the next dispatch.
+//
+// Semantics are the ones the old inline reads had, family by family:
+//   on         — set and non-empty (the env_on convention; "0" is ON)
+//   not_zero   — ON unless exactly "0" (unset and empty are ON)
+//   set_nonzero— set, non-empty and not exactly "0" (unset is OFF)
+// Strings are the environment's pointers (stable for the process lifetime).
+
+#include "gaudi-d4-kernel-name.h"  // d4_pair_kernel_name, copy_packed_kernel_name, the xd predicates
+#include "gaudi-ops.h"             // knob_getenv
+
+#include "../ggml-impl.h"  // GGML_LOG_WARN (ggml.h declares the function, not the macro)
+
+#include <cstdint>
+#include <cstdlib>  // std::strtoul
+#include <cstring>  // std::strcmp
+
+namespace ggml::gaudi {
+
+// The two-state Q4_0 xd-in-plane reader (h1253: xp | xr).
+enum class q4_xd_in_plane_t : uint8_t { xp, xr };
+
+class ops_knobs {
+  public:
+    static ops_knobs & instance() {
+        // never deleted: teardown code can read a knob after static destruction
+        static ops_knobs * const k = new ops_knobs();
+        return *k;
+    }
+
+    // D6: the cross-op quantized-activation cache. Default ON; exactly "0" is
+    // the same-binary A/B.
+    bool d6() const { return d6_; }
+    // D6_SLOT: probe slot modes. `on` is any value but "0"; per-shape is "2".
+    bool d6_slot() const { return d6_slot_; }
+    bool d6_slot_per_shape() const { return d6_slot_per_shape_; }
+    bool batch_drain() const { return batch_drain_; }
+    bool dump_gemv() const { return dump_gemv_; }
+    bool dump_gemv_hex() const { return dump_gemv_hex_; }
+    bool dump_gemv_hash() const { return dump_gemv_hash_; }
+    // GEMV_SP / GEMV_BIAS / GEMV_BIAS_BLK128: default ON, exactly "0" is OFF.
+    bool gemv_sp() const { return gemv_sp_; }
+    bool gemv_bias() const { return gemv_bias_; }
+    bool gemv_bias_blk128() const { return gemv_bias_blk128_; }
+    // gemv_bias_blk128_all: unset, empty or the literal "all" widen the gate.
+    bool gemv_bias_blk128_all() const { return gemv_bias_blk128_all_; }
+    // Q4_XD_IN_PLANE: the state (xp | xr), plus the raw values the removed-knob
+    // refusal quotes back.
+    q4_xd_in_plane_t q4_xd_in_plane() const { return q4_xd_in_plane_; }
+    const char *     q4_xd() const { return q4_xd_; }
+    const char *     q4_xd_bias() const { return q4_xd_bias_; }
+    const char *     q4_rot() const { return q4_rot_; }
+    bool             q4_removed() const { return q4_removed_; }
+    uint32_t         q4_decode_parts() const { return q4_decode_parts_; }
+    uint32_t         q6_decode_parts() const { return q6_decode_parts_; }
+    bool             chain_dump() const { return chain_dump_; }
+    bool             rms_norm_scale() const { return rms_norm_scale_; }
+    bool             rms_norm_scale_s() const { return rms_norm_scale_s_; }
+    bool             d4() const { return d4_; }
+    bool             d4_q4() const { return d4_q4_; }
+    bool             d4_q4k() const { return d4_q4k_; }
+    bool             d4_q5k() const { return d4_q5k_; }
+    const char *     d4_q4_kernel() const { return d4_q4_kernel_; }
+    const char *     d4_q8_kernel() const { return d4_q8_kernel_; }
+    bool             d4_vk() const { return d4_vk_; }
+    bool             d4_check_sync() const { return d4_check_sync_; }
+    bool             d4_check_on() const { return d4_check_on_; }
+    bool             d4_check_s8() const { return d4_check_s8_; }
+    const char *     gemv_bias_perturb() const { return gemv_bias_perturb_; }
+    bool             op_trace() const { return op_trace_; }
+    bool             q8_trace() const { return q8_trace_; }
+    bool             gdn_block() const { return gdn_block_; }
+    int              gdn_block_check() const { return gdn_block_check_; }
+    bool             gdn_fused() const { return gdn_fused_; }
+    uint32_t         gdn_row_blocks() const { return gdn_row_blocks_; }
+    const char *     gdn_kernel() const { return gdn_kernel_; }
+    bool             gdn_trace() const { return gdn_trace_; }
+    const char *     cpy_packed_kernel() const { return cpy_packed_kernel_; }
+    bool             add_tail() const { return add_tail_; }
+    bool             add_bcast() const { return add_bcast_; }
+    bool             mme_dt_bf16() const { return mme_dt_bf16_; }
+    bool             mme_cg() const { return mme_cg_; }
+    bool             mme_mul_mat() const { return mme_mul_mat_; }
+    const char *     gemv_sp_kernel() const { return gemv_sp_kernel_; }
+    bool             cpy_packed() const { return cpy_packed_; }
+    const char *     fa_kernel() const { return fa_kernel_; }
+    bool             claim_trace() const { return claim_trace_; }
+    const char *     splitk() const { return splitk_; }
+    const char *     q4_kernel() const { return q4_kernel_; }
+    const char *     q4_tok_kernel() const { return q4_tok_kernel_; }
+    const char *     mx_kernel() const { return mx_kernel_; }
+    const char *     q8_kernel() const { return q8_kernel_; }
+    const char *     q4k_kernel() const { return q4k_kernel_; }
+    const char *     q5k_kernel() const { return q5k_kernel_; }
+    const char *     q6k_kernel() const { return q6k_kernel_; }
+    const char *     iqx_kernel() const { return iqx_kernel_; }
+    bool             gemv_lanes() const { return gemv_lanes_; }
+    bool             f16_gemm() const { return f16_gemm_; }
+    bool             wide_act() const { return wide_act_; }
+    const char *     f32_kernel() const { return f32_kernel_; }
+    uint32_t         tpc_rows() const { return tpc_rows_; }
+
+    // Test-only: re-read every value from the environment.
+    // No production caller invokes it.
+    void reset() { load(); }
+    // Print the three state lines the dispatch path used to print on first use.
+    // Called once, at device init: a test that re-reads the table prints nothing.
+    void report() const {
+        if (q4_xd_in_plane_ == q4_xd_in_plane_t::xr) {
+            GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane XR (GGML_GAUDI_Q4_XD_IN_PLANE=xr): reader "
+                          "ggml_gemv_q4_0_blk128shuf_xr + producer ggml_quantize_q8_1_pack "
+                          "(the shipped packer; plain x_d, plain plane)\n");
+        } else {
+            GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ON (default): reader ggml_gemv_q4_0_blk128shuf_xp + "
+                          "producer ggml_quantize_q8_1_pack_xp (GGML_GAUDI_Q4_XD_IN_PLANE; \"xr\" = "
+                          "the reader-only body; \"0\" was removed at h1253 and refuses)\n");
+        }
+        GGML_LOG_INFO("ggml-gaudi: Q4 decode GEMV parts hint = %u (GGML_GAUDI_Q4_DECODE_PARTS)\n",
+                      q4_decode_parts_);
+        GGML_LOG_INFO("ggml-gaudi: Q6 decode GEMV parts hint = %u (GGML_GAUDI_Q6_DECODE_PARTS)\n",
+                      q6_decode_parts_);
+    }
+
+  private:
+    ops_knobs() { load(); }
+
+    // Read every knob now. The constructor calls this, so nothing on the
+    // dispatch path reads the environment.
+    void load() {
+        d6_       = not_zero("GGML_GAUDI_D6");
+        d6_slot_  = set_nonzero("GGML_GAUDI_D6_SLOT");
+        {
+            const char * v     = str("GGML_GAUDI_D6_SLOT");
+            d6_slot_per_shape_ = v != nullptr && std::strcmp(v, "2") == 0;
+        }
+        batch_drain_    = on("GGML_GAUDI_BATCH_DRAIN");
+        dump_gemv_      = on("GGML_GAUDI_DUMP_GEMV");
+        dump_gemv_hex_  = on("GGML_GAUDI_DUMP_GEMV_HEX");
+        dump_gemv_hash_ = on("GGML_GAUDI_DUMP_GEMV_HASH");
+
+        gemv_sp_                = not_zero("GGML_GAUDI_GEMV_SP");
+        gemv_bias_              = not_zero("GGML_GAUDI_GEMV_BIAS");
+        gemv_bias_blk128_       = not_zero("GGML_GAUDI_GEMV_BIAS_BLK128");
+        {
+            const char * v          = str("GGML_GAUDI_GEMV_BIAS_BLK128");
+            gemv_bias_blk128_all_   = v == nullptr || v[0] == '\0' || std::strcmp(v, "all") == 0;
+        }
+
+        // Q4 xd-in-plane: two-state, plus the three removed control spellings
+        // the refusal still quotes. The state is logged once per process,
+        // exactly as the old magic static did on first use.
+        q4_xd_      = str("GGML_GAUDI_Q4_XD_IN_PLANE");
+        q4_xd_bias_ = str("GGML_GAUDI_Q4_XD_IN_PLANE_BIAS");
+        q4_rot_     = str("GGML_GAUDI_Q4_ROT");
+        {
+            const bool xr    = q4_xd_plane_is_xr(q4_xd_);
+            q4_xd_in_plane_  = xr ? q4_xd_in_plane_t::xr : q4_xd_in_plane_t::xp;
+        }
+        q4_removed_ = q4_xd_in_plane_removed(q4_xd_) || q4_xd_bias_removed(q4_xd_bias_) ||
+                      q4_rot_removed(q4_rot_);
+
+        // Q4_DECODE_PARTS: unset/empty is 24; any other text is used as given.
+        {
+            const char * v       = str("GGML_GAUDI_Q4_DECODE_PARTS");
+            q4_decode_parts_     = (v != nullptr && v[0] != '\0') ? (uint32_t) std::strtoul(v, nullptr, 0) : 24u;
+        }
+        // Q6_DECODE_PARTS: unset/empty is 0 (the launcher's per-graph policy).
+        {
+            const char * v   = str("GGML_GAUDI_Q6_DECODE_PARTS");
+            q6_decode_parts_ = (v != nullptr && v[0] != '\0') ? (uint32_t) std::strtoul(v, nullptr, 0) : 0u;
+        }
+
+        chain_dump_        = on("GGML_GAUDI_CHAIN_DUMP");
+        rms_norm_scale_    = not_zero("GGML_GAUDI_RMS_NORM_SCALE");
+        rms_norm_scale_s_  = not_zero("GGML_GAUDI_RMS_NORM_SCALE_S");
+        d4_                = not_zero("GGML_GAUDI_D4");
+        d4_q4_             = set_nonzero("GGML_GAUDI_D4_Q4");
+        d4_q4k_            = not_zero("GGML_GAUDI_D4_Q4K");
+        d4_q5k_            = not_zero("GGML_GAUDI_D4_Q5K");
+        {
+            const seam_kernel_choice c =
+                d4_pair_kernel_name(true, str("GGML_GAUDI_D4_Q4_KERNEL"));
+            if (c.refused) {
+                GGML_LOG_WARN("ggml-gaudi: d4: GGML_GAUDI_D4_Q4_KERNEL names a single-slot body; "
+                              "the fused gate+up pair needs a `_gu` body, refusing the seam\n");
+            }
+            d4_q4_kernel_ = c.name;
+        }
+        {
+            const seam_kernel_choice c =
+                d4_pair_kernel_name(false, str("GGML_GAUDI_D4_Q8_KERNEL"));
+            if (c.refused) {
+                GGML_LOG_WARN("ggml-gaudi: d4: GGML_GAUDI_D4_Q8_KERNEL names a single-slot body; "
+                              "the fused gate+up / v+k pair needs a `_gu` body, refusing the seam\n");
+            }
+            d4_q8_kernel_ = c.name;
+        }
+        d4_vk_ = not_zero("GGML_GAUDI_D4_VK");
+        {
+            const char * v   = str("GGML_GAUDI_D4_Q4_CHECK");
+            d4_check_sync_   = v != nullptr && v[0] == '2' && v[1] == '\0';
+            d4_check_on_     = v != nullptr && v[0] != '\0';
+            d4_check_s8_     = v != nullptr && v[0] == '3' && v[1] == '\0';
+        }
+        gemv_bias_perturb_ = str("GGML_GAUDI_GEMV_BIAS_PERTURB");
+
+        op_trace_        = on("GGML_GAUDI_OP_TRACE");
+        q8_trace_        = on("GGML_GAUDI_Q8_TRACE");
+        {
+            const char * v = str("GGML_GAUDI_GDN_BLOCK");
+            gdn_block_     = v != nullptr && v[0] == '1' && v[1] == '\0';
+        }
+        {
+            const char * v    = str("GGML_GAUDI_GDN_BLOCK_CHECK");
+            gdn_block_check_  = v != nullptr && v[0] >= '0' && v[0] <= '2' ? v[0] - '0' : 0;
+        }
+        gdn_kernel_ = str("GGML_GAUDI_GDN_KERNEL");
+        gdn_fused_  = gdn_kernel_ != nullptr && std::strcmp(gdn_kernel_, "ggml_gated_delta_net_f32_fused") == 0;
+        gdn_row_blocks_ = gdn_row_blocks_from(gdn_kernel_);
+        gdn_trace_      = on("GGML_GAUDI_GDN_TRACE");
+        {
+            const seam_kernel_choice c = copy_packed_kernel_name(str("GGML_GAUDI_CPY_PACKED_KERNEL"));
+            if (c.refused) {
+                GGML_LOG_WARN("ggml-gaudi: cpy: GGML_GAUDI_CPY_PACKED_KERNEL names a body that is not "
+                              "the packed conv-state copy; refusing the seam (needs copy_packed_f32"
+                              " or copy_packed_f32_sqz0probe)\n");
+            }
+            cpy_packed_kernel_ = c.name;
+        }
+        cpy_packed_ = not_zero("GGML_GAUDI_CPY_PACKED");
+        add_tail_   = not_zero("GGML_GAUDI_ADD_TAIL");
+        add_bcast_  = not_zero("GGML_GAUDI_ADD_BCAST");
+
+        {
+            const char * v = str("GGML_GAUDI_MME_DT");
+            mme_dt_bf16_   = v != nullptr && std::strcmp(v, "bf16") == 0;
+        }
+        mme_cg_      = set_nonzero("GGML_GAUDI_MME_CG");
+        mme_mul_mat_ = on("GGML_GAUDI_MME_MUL_MAT");
+        gemv_sp_kernel_ = str("GGML_GAUDI_GEMV_SP_KERNEL");
+        {
+            const char * v = str("GGML_GAUDI_FA_KERNEL");
+            fa_kernel_     = (v != nullptr && v[0] != '\0') ? v : "ggml_flash_attn_ext_f32_chains2";
+        }
+        claim_trace_ = on("GGML_GAUDI_CLAIM_TRACE");
+        splitk_      = str("GGML_GAUDI_SPLITK");
+        q4_kernel_   = str("GGML_GAUDI_Q4_KERNEL");
+        q4_tok_kernel_ = str("GGML_GAUDI_Q4_TOK_KERNEL");
+        mx_kernel_     = str("GGML_GAUDI_MX_KERNEL");
+        q8_kernel_     = str("GGML_GAUDI_Q8_KERNEL");
+        q4k_kernel_    = str("GGML_GAUDI_Q4K_KERNEL");
+        q5k_kernel_    = str("GGML_GAUDI_Q5K_KERNEL");
+        q6k_kernel_    = str("GGML_GAUDI_Q6K_KERNEL");
+        iqx_kernel_    = str("GGML_GAUDI_IQX_KERNEL");
+        {
+            const char * v = str("GGML_GAUDI_GEMV_LANES");
+            gemv_lanes_    = v != nullptr && std::strcmp(v, "1") == 0;
+        }
+        f16_gemm_ = set_nonzero("GGML_GAUDI_F16_GEMM");
+        wide_act_ = not_zero("GGML_GAUDI_WIDE_ACT");
+        f32_kernel_ = str("GGML_GAUDI_F32_KERNEL");
+        {
+            const char * v = str("GGML_GAUDI_TPC_ROWS");
+            const uint32_t r = (v != nullptr && v[0] != '\0') ? (uint32_t) std::strtoul(v, nullptr, 0) : 0u;
+            tpc_rows_ = (r == 2 || r == 4 || r == 8 || r == 16) ? r : 1u;
+        }
+    }
+
+    // The GDN kernel name's row decomposition (see the GDN dispatch comment).
+    static uint32_t gdn_row_blocks_from(const char * gdn_env) {
+        if (gdn_env == nullptr || gdn_env[0] == '\0' || std::strcmp(gdn_env, "ggml_gated_delta_net_f32") == 0 ||
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_rb2") == 0 ||
+            std::strcmp(gdn_env, "ggml_gdn_red_x2q_rb2") == 0 ||
+            // h180: 2-block timing ablations (skeleton / flushless).
+            // h183: the four 2-block single-class ablations.
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_skel2") == 0 ||
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_noflush2") == 0 ||
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_load") == 0 ||
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_state") == 0 ||
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_attn") == 0 ||
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_reduce") == 0 ||
+            // h186: the two token-level classes (q/k loads, kq reduce).
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_qk") == 0 ||
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_kq") == 0 ||
+            // h195: the scalar-prologue class-price body (2 blocks, timing-only).
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_pro") == 0 ||
+            // h190: the cross-token q/k load-pipeline body (2 blocks).
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_pipe") == 0 ||
+            // h202: the cephes-exp prologue body (2 blocks, opt-in).
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_cephes") == 0 ||
+            // h401: the fused body's grid is the shipped 2-block one.
+            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_fused") == 0) {
+            return 2;
+        }
+        // h173: the block-count curve below 4. rb1/x2q_rb1 are the 1-block
+        // bodies; rb4/x2q_rb4 are the h171 4-block control.
+        if (std::strcmp(gdn_env, "ggml_gated_delta_net_f32_rb4") == 0 ||
+            std::strcmp(gdn_env, "ggml_gdn_red_x2q_rb4") == 0) {
+            return 4;
+        }
+        if (std::strcmp(gdn_env, "ggml_gated_delta_net_f32_rb1") == 0 ||
+            std::strcmp(gdn_env, "ggml_gdn_red_x2q_rb1") == 0) {
+            return 1;
+        }
+        if (std::strcmp(gdn_env, "ggml_gated_delta_net_f32_rb16") == 0) {
+            return 16;
+        }
+        return 8;
+    }
+
+    // The env-value families (see the header comment).
+    static bool on(const char * n) {
+        const char * v = knob_getenv(n);
+        return v != nullptr && v[0] != '\0';
+    }
+    static bool not_zero(const char * n) {
+        const char * v = knob_getenv(n);
+        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+    }
+    static bool set_nonzero(const char * n) {
+        const char * v = knob_getenv(n);
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }
+    static const char * str(const char * n) { return knob_getenv(n); }
+
+    bool             d6_                   = false;
+    bool             d6_slot_              = false;
+    bool             d6_slot_per_shape_    = false;
+    bool             batch_drain_          = false;
+    bool             dump_gemv_            = false;
+    bool             dump_gemv_hex_        = false;
+    bool             dump_gemv_hash_       = false;
+    bool             gemv_sp_              = true;
+    bool             gemv_bias_            = true;
+    bool             gemv_bias_blk128_     = true;
+    bool             gemv_bias_blk128_all_ = true;
+    q4_xd_in_plane_t q4_xd_in_plane_       = q4_xd_in_plane_t::xp;
+    const char *     q4_xd_                = nullptr;
+    const char *     q4_xd_bias_           = nullptr;
+    const char *     q4_rot_               = nullptr;
+    bool             q4_removed_           = false;
+    uint32_t         q4_decode_parts_      = 24u;
+    uint32_t         q6_decode_parts_      = 0u;
+    bool             chain_dump_           = false;
+    bool             rms_norm_scale_       = true;
+    bool             rms_norm_scale_s_     = true;
+    bool             d4_                   = true;
+    bool             d4_q4_                = false;
+    bool             d4_q4k_               = true;
+    bool             d4_q5k_               = true;
+    const char *     d4_q4_kernel_         = "ggml_gemv_q4_0_lanes_gu";
+    const char *     d4_q8_kernel_         = "ggml_gemv_q8_0_lanes_gu";
+    bool             d4_vk_                = true;
+    bool             d4_check_sync_        = false;
+    bool             d4_check_on_          = false;
+    bool             d4_check_s8_          = false;
+    const char *     gemv_bias_perturb_    = nullptr;
+    bool             op_trace_             = false;
+    bool             q8_trace_             = false;
+    bool             gdn_block_            = false;
+    int              gdn_block_check_      = 0;
+    bool             gdn_fused_            = false;
+    uint32_t         gdn_row_blocks_       = 8u;
+    const char *     gdn_kernel_           = nullptr;
+    bool             gdn_trace_            = false;
+    const char *     cpy_packed_kernel_    = "ggml_copy_packed_f32_sqz0probe";
+    bool             add_tail_             = true;
+    bool             add_bcast_            = true;
+    bool             mme_dt_bf16_          = false;
+    bool             mme_cg_               = false;
+    bool             mme_mul_mat_          = false;
+    const char *     gemv_sp_kernel_       = nullptr;
+    bool             cpy_packed_           = true;
+    const char *     fa_kernel_            = "ggml_flash_attn_ext_f32_chains2";
+    bool             claim_trace_          = false;
+    const char *     splitk_               = nullptr;
+    const char *     q4_kernel_            = nullptr;
+    const char *     q4_tok_kernel_        = nullptr;
+    const char *     mx_kernel_            = nullptr;
+    const char *     q8_kernel_            = nullptr;
+    const char *     q4k_kernel_           = nullptr;
+    const char *     q5k_kernel_           = nullptr;
+    const char *     q6k_kernel_           = nullptr;
+    const char *     iqx_kernel_           = nullptr;
+    bool             gemv_lanes_           = false;
+    bool             f16_gemm_             = false;
+    bool             wide_act_             = true;
+    const char *     f32_kernel_           = nullptr;
+    uint32_t         tpc_rows_             = 1u;
+};
+
+}  // namespace ggml::gaudi

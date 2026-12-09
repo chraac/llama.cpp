@@ -1,0 +1,279 @@
+#pragma once
+
+// h1327: the backend's claim knobs, read ONCE per process.
+//
+// supports_op runs for every node of every decode graph, and it used to scan
+// the environment (one knob_getenv per knob per node -- now a hash lookup plus
+// the first-use registry, formerly a full libc getenv scan). The environment
+// cannot change during a run, so every value is read in the constructor below
+// and a getter is a plain member read: no lookup, no branch, no first-call
+// initialisation.
+//
+// One instance per process, NEVER deleted: teardown code can read a knob after
+// static destruction has begun (the launcher's destructor, the fold clock's
+// exit print, the backend context's free), and a function-local static object
+// would already be gone. A host test that changes a knob with setenv /
+// unsetenv calls backend_knobs::instance().reset() before the next read.
+//
+// Header-only so any file in the backend can ask for a backend knob.
+
+#include "gaudi-ops.h"  // knob_getenv
+
+#include <cstddef>  // std::size_t, SIZE_MAX
+#include <cstdint>
+#include <cstdlib>  // std::strtoull
+#include <cstring>  // std::strcmp
+
+namespace ggml::gaudi {
+
+class backend_knobs {
+  public:
+    static backend_knobs & instance() {
+        // Never deleted: a teardown path may read a knob after static
+        // destruction (see the header comment).
+        static backend_knobs * const k = new backend_knobs();
+        return *k;
+    }
+
+    // GGML_GAUDI_Q8_TRACE: per-copy/per-init trace lines. ON when set and
+    // non-empty (compose forwards an unset knob as "").
+    bool q8_trace() const { return q8_trace_; }
+
+    // GGML_GAUDI_CONCAT_DECODE (h1293): Route A, the decode-only conv-cluster
+    // claim. OFF when unset, empty, or exactly "0"; ON for any other value.
+    bool concat_decode() const { return concat_decode_; }
+
+    // GGML_GAUDI_PASS_CACHE_FILL (h1191): default-ON. OFF only for an explicit
+    // "0"; unset/empty counts as ON.
+    bool pass_cache_fill() const { return pass_cache_fill_; }
+
+    // GGML_GAUDI_RMS_STRIDED (h192): STRICT opt-in. OFF when unset, empty or
+    // exactly "0"; ON otherwise.
+    bool rms_strided() const { return rms_strided_; }
+
+    // GGML_GAUDI_RMS_NORM_SCALE (h1201): the SCALE fold's hold half. Default
+    // ON; exactly "0" is the same-binary OFF A/B arm.
+    bool rms_norm_scale() const { return rms_norm_scale_; }
+    // GGML_GAUDI_RMS_NORM_SCALE_S: the fold half. Same semantics.
+    bool rms_norm_scale_s() const { return rms_norm_scale_s_; }
+
+    // GGML_GAUDI_WEIGHT_ON_DEVICE (h747): STRICT opt-in device-resident BF16
+    // weights. OFF when unset, empty or exactly "0".
+    bool weight_on_device() const { return weight_on_device_; }
+
+    // GGML_GAUDI_MME_DT (h783): the MME seam operand dtype. true only for the
+    // literal "bf16"; unset/empty/anything else is the fp16 default.
+    bool mme_dt_bf16() const { return mme_dt_bf16_; }
+
+    // GGML_GAUDI_DEVICE_MAX_ALLOC_MB (h758): the DEVICE buffer type's
+    // per-allocation ceiling, in bytes. Unset/empty/0/garbage keeps 12 GiB
+    // (the zero-page-waste pick at the KMD's 768 MiB page).
+    std::size_t device_max_alloc_bytes() const { return device_max_alloc_bytes_; }
+
+    // GGML_GAUDI_CLAIM_OFF: the raw comma list of op names to reject, or
+    // nullptr. The per-node string comparison stays at the call site.
+    const char * claim_off() const { return claim_off_str_; }
+
+    // GGML_GAUDI_FOLD_TIME (h908): price the per-pass key fold. OFF unless
+    // set to a non-empty value other than exactly "0".
+    bool fold_time() const { return fold_time_; }
+
+    // GGML_GAUDI_PIPELINE: the launcher's pipeline mode. OFF unless set to a
+    // non-empty value other than exactly "0".
+    bool pipeline() const { return pipeline_; }
+
+    // GGML_GAUDI_PC_DIFF (h878): the key-diff census. ON when set and
+    // non-empty.
+    bool pc_diff() const { return pc_diff_; }
+
+    // GGML_GAUDI_HOST_BUFT (P1a/P1b): default-ON host-buffer placement. OFF
+    // only for an explicit "0".
+    bool host_buft() const { return host_buft_; }
+
+    // The quantized-weight type gates. Each is OFF (the claim refused) only
+    // for an explicit "0"; unset/empty keeps the type claimed.
+    bool q6k_off() const { return q6k_off_; }
+    bool q4k_off() const { return q4k_off_; }
+    bool q5k_off() const { return q5k_off_; }
+    bool iq4_xs_off() const { return iq4_xs_off_; }
+
+    // GGML_GAUDI_F16_GEMM (h133): the opt-in f16 prefill GEMM. OFF unless set
+    // to a non-empty value other than exactly "0".
+    bool f16_gemm() const { return f16_gemm_; }
+
+    // GGML_GAUDI_MME_MUL_MAT (h774): the MME seam's claim gate. ON when set
+    // and non-empty.
+    bool mme_mul_mat() const { return mme_mul_mat_; }
+
+    // GGML_GAUDI_CLAIM_EXTRA: the broad claim family. ON when set and
+    // non-empty (empty is the OFF arm).
+    bool claim_extra() const { return claim_extra_; }
+
+    // GGML_GAUDI_CLAIM_SCALE: read in two forms, kept separate because they
+    // differ on an unset knob:
+    //   off: env_off semantics -- true only for exactly "0";
+    //   on : STRICT -- true only when set, non-empty and not exactly "0".
+    bool claim_scale_off() const { return claim_scale_off_; }
+    bool claim_scale_on() const { return claim_scale_on_; }
+
+    // GGML_GAUDI_GEMV_SP (h1240): the softplus x scale fusion, default ON.
+    // OFF only for exactly "0".
+    bool gemv_sp() const { return gemv_sp_; }
+
+    // Per-op OFF knobs (h1190 bisect). Each is true only for exactly "0".
+    bool claim_silu_off() const { return claim_silu_off_; }
+    bool claim_sigmoid_off() const { return claim_sigmoid_off_; }
+    bool claim_softplus_off() const { return claim_softplus_off_; }
+
+    // GGML_GAUDI_CLAIM_TRACE: the claim census lines. ON when set and
+    // non-empty.
+    bool claim_trace() const { return claim_trace_; }
+
+    // GGML_GAUDI_ATTN: the fused-attention claim, default ON. OFF only for
+    // exactly "0".
+    bool attn_off() const { return attn_off_; }
+    // GGML_GAUDI_ATTN_PREFILL: admit n_tok > 1. ON when set and non-empty.
+    bool attn_prefill() const { return attn_prefill_; }
+    // GGML_GAUDI_ATTN_D256 (h1204): the 256-wide head claim, default ON.
+    // OFF only for exactly "0".
+    bool attn_d256_off() const { return attn_d256_off_; }
+
+    // GGML_GAUDI_CLAIM_CPY / _DELTA / _DELTA_CPY (h42). The first three are
+    // off-form (true only for exactly "0"); DELTA_CPY is on-form.
+    bool claim_cpy_off() const { return claim_cpy_off_; }
+    bool claim_delta_off() const { return claim_delta_off_; }
+    bool claim_delta_cpy() const { return claim_delta_cpy_; }
+
+    // GGML_GAUDI_CLAIM_CONCAT / _SSM_CONV (h54/h1180). Off-form.
+    bool claim_concat_off() const { return claim_concat_off_; }
+    bool claim_ssm_conv_off() const { return claim_ssm_conv_off_; }
+
+    // Test-only: re-read every value from the environment. No production
+    // caller invokes it.
+    void reset() { load(); }
+
+  private:
+    backend_knobs() { load(); }
+
+    // Read every knob now. The constructor calls this, so nothing on the
+    // per-node path reads the environment.
+    void load() {
+        q8_trace_         = on("GGML_GAUDI_Q8_TRACE");
+        concat_decode_    = strict_on("GGML_GAUDI_CONCAT_DECODE");
+        pass_cache_fill_  = not_zero("GGML_GAUDI_PASS_CACHE_FILL");
+        rms_strided_      = strict_on("GGML_GAUDI_RMS_STRIDED");
+        rms_norm_scale_   = not_zero("GGML_GAUDI_RMS_NORM_SCALE");
+        rms_norm_scale_s_ = not_zero("GGML_GAUDI_RMS_NORM_SCALE_S");
+        weight_on_device_ = strict_on("GGML_GAUDI_WEIGHT_ON_DEVICE");
+        mme_dt_bf16_      = str_eq("GGML_GAUDI_MME_DT", "bf16");
+
+        // h758: the same parse and validation as the original helper:
+        // unset/empty/0/garbage keeps the default, and the MiB->byte multiply
+        // is guarded.
+        device_max_alloc_bytes_ = (std::size_t) 12288 << 20;  // 12 GiB
+        if (const char * v = knob_getenv("GGML_GAUDI_DEVICE_MAX_ALLOC_MB"); v != nullptr && v[0] != '\0') {
+            const unsigned long long parsed = std::strtoull(v, nullptr, 10);
+            if (parsed > 0 && parsed <= (SIZE_MAX >> 20)) {
+                device_max_alloc_bytes_ = (std::size_t) parsed << 20;
+            }
+        }
+
+        claim_off_str_      = str("GGML_GAUDI_CLAIM_OFF");
+        fold_time_          = strict_on("GGML_GAUDI_FOLD_TIME");
+        pipeline_           = strict_on("GGML_GAUDI_PIPELINE");
+        pc_diff_            = on("GGML_GAUDI_PC_DIFF");
+        host_buft_          = not_zero("GGML_GAUDI_HOST_BUFT");
+        q6k_off_            = off("GGML_GAUDI_Q6_K");
+        q4k_off_            = off("GGML_GAUDI_Q4_K");
+        q5k_off_            = off("GGML_GAUDI_Q5_K");
+        iq4_xs_off_         = off("GGML_GAUDI_IQ4_XS");
+        f16_gemm_           = strict_on("GGML_GAUDI_F16_GEMM");
+        mme_mul_mat_        = on("GGML_GAUDI_MME_MUL_MAT");
+        claim_extra_        = on("GGML_GAUDI_CLAIM_EXTRA");
+        claim_scale_off_    = off("GGML_GAUDI_CLAIM_SCALE");
+        claim_scale_on_     = strict_on("GGML_GAUDI_CLAIM_SCALE");
+        gemv_sp_            = not_zero("GGML_GAUDI_GEMV_SP");
+        claim_silu_off_     = off("GGML_GAUDI_CLAIM_SILU");
+        claim_sigmoid_off_  = off("GGML_GAUDI_CLAIM_SIGMOID");
+        claim_softplus_off_ = off("GGML_GAUDI_CLAIM_SOFTPLUS");
+        claim_trace_        = on("GGML_GAUDI_CLAIM_TRACE");
+        attn_off_           = off("GGML_GAUDI_ATTN");
+        attn_prefill_       = on("GGML_GAUDI_ATTN_PREFILL");
+        attn_d256_off_      = off("GGML_GAUDI_ATTN_D256");
+        claim_cpy_off_      = off("GGML_GAUDI_CLAIM_CPY");
+        claim_delta_off_    = off("GGML_GAUDI_CLAIM_DELTA");
+        claim_delta_cpy_    = on("GGML_GAUDI_CLAIM_DELTA_CPY");
+        claim_concat_off_   = off("GGML_GAUDI_CLAIM_CONCAT");
+        claim_ssm_conv_off_ = off("GGML_GAUDI_CLAIM_SSM_CONV");
+    }
+
+    // set and non-empty (compose forwards an unset knob as "")
+    static bool on(const char * n) {
+        const char * v = knob_getenv(n);
+        return v != nullptr && v[0] != '\0';
+    }
+
+    // exactly "0"
+    static bool off(const char * n) {
+        const char * v = knob_getenv(n);
+        return v != nullptr && v[0] == '0' && v[1] == '\0';
+    }
+
+    // unset, empty or any value except exactly "0"
+    static bool not_zero(const char * n) {
+        const char * v = knob_getenv(n);
+        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+    }
+
+    // set, non-empty, and not exactly "0"
+    static bool strict_on(const char * n) {
+        const char * v = knob_getenv(n);
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }
+
+    static bool str_eq(const char * n, const char * want) {
+        const char * v = knob_getenv(n);
+        return v != nullptr && std::strcmp(v, want) == 0;
+    }
+
+    static const char * str(const char * n) { return knob_getenv(n); }
+
+    bool        q8_trace_         = false;
+    bool        concat_decode_    = false;
+    bool        pass_cache_fill_  = true;
+    bool        rms_strided_      = false;
+    bool        rms_norm_scale_   = true;
+    bool        rms_norm_scale_s_ = true;
+    bool        weight_on_device_ = false;
+    bool        mme_dt_bf16_      = false;
+    std::size_t device_max_alloc_bytes_ = (std::size_t) 12288 << 20;
+    const char * claim_off_str_   = nullptr;
+    bool        fold_time_        = false;
+    bool        pipeline_         = false;
+    bool        pc_diff_          = false;
+    bool        host_buft_        = true;
+    bool        q6k_off_          = false;
+    bool        q4k_off_          = false;
+    bool        q5k_off_          = false;
+    bool        iq4_xs_off_       = false;
+    bool        f16_gemm_         = false;
+    bool        mme_mul_mat_      = false;
+    bool        claim_extra_      = false;
+    bool        claim_scale_off_  = false;
+    bool        claim_scale_on_   = false;
+    bool        gemv_sp_          = true;
+    bool        claim_silu_off_   = false;
+    bool        claim_sigmoid_off_ = false;
+    bool        claim_softplus_off_ = false;
+    bool        claim_trace_      = false;
+    bool        attn_off_         = false;
+    bool        attn_prefill_     = false;
+    bool        attn_d256_off_    = false;
+    bool        claim_cpy_off_    = false;
+    bool        claim_delta_off_  = false;
+    bool        claim_delta_cpy_  = false;
+    bool        claim_concat_off_ = false;
+    bool        claim_ssm_conv_off_ = false;
+};
+
+}  // namespace ggml::gaudi
