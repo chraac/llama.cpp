@@ -33797,6 +33797,13 @@ int rung_h1322_elist() {
 //                  rung does NOT warm the base first, so a base that is not
 //                  already sram shows up as an output mismatch (exit 1) or a
 //                  bounded-wait timeout (exit 2), never as a silent pass.
+//   notail_launch    notail + the vendor per-launch bracket
+//                    (scal_pass_bracket::launch). `notail` has no protocol
+//                    chunk, so GAUDI_H1325_BURST > 1 is allowed -- the burst
+//                    sweeps in docker-gaudi/h1331_probe.sh run this arm.
+//   notail_dispatch  notail + the per-dispatch bracket
+//                    (scal_pass_bracket::dispatch). The no-protocol twin of
+//                    base_dispatch; burst-able like notail_launch.
 //
 // Output per arm: median/p10/p90 pass us from the host wait, the list / chunk /
 // program / engine counts the build actually produced, and us per list, chunk,
@@ -33851,7 +33858,12 @@ int rung_h1325_price() {
     const bool        is_base_norecipe = arm == "base_norecipe";
     const bool        is_base_variant  = is_base_launch || is_base_dispatch || is_base_norecipe;
     const bool        is_base   = arm == "base" || is_base_variant;
-    const bool        is_notail = arm == "notail";
+    // h1331: the burst-able twins of base_launch / base_dispatch. They are the
+    // notail shape (no protocol chunk, so GAUDI_H1325_BURST > 1 is allowed) and
+    // differ from notail only in the builder option below.
+    const bool        is_notail_launch   = arm == "notail_launch";
+    const bool        is_notail_dispatch = arm == "notail_dispatch";
+    const bool        is_notail = arm == "notail" || is_notail_launch || is_notail_dispatch;
     const bool        is_floor  = arm == "floor";
     const bool        is_oneeng = arm == "oneeng";
     // h1331: the scal twin of oneeng: D one-descriptor lists in ONE program
@@ -33875,7 +33887,8 @@ int rung_h1325_price() {
     if (!is_base && !is_notail && !is_floor && !is_oneeng && !is_sep && !is_legacy_par && !is_legacy_chain_a &&
         !is_legacy_chain_b) {
         printf("[H1325 FAIL] GAUDI_H1325_ARM='%s' (want base | notail | floor | oneeng | sep | legacy | "
-               "legacy_chain_a | legacy_chain_b | base_launch | base_dispatch | base_norecipe)\n", arm.c_str());
+               "legacy_chain_a | legacy_chain_b | base_launch | base_dispatch | base_norecipe | notail_launch | "
+               "notail_dispatch)\n", arm.c_str());
         return 2;
     }
     uint32_t rounds   = env_u32("GAUDI_H1325_ROUNDS", 1);
@@ -34700,9 +34713,12 @@ int rung_h1325_price() {
             opts.expected_delta = 0;  // the rung polls the SO itself
             opts.timeout_us     = 0;
             opts.list_home      = scal_pass_list_home::scal_dram;
-            // h1331: the base-shape variants differ only in these builder
-            // options; `base` itself keeps none/skip=0 and its bytes.
-            opts.bracket                 = is_base_launch ? scal_pass_bracket::launch : scal_pass_bracket::none;
+            // h1331: the base-shape variants and their burst-able notail twins
+            // differ only in these builder options; `base`/`notail` themselves
+            // keep none/skip=0 and their bytes.
+            opts.bracket                 = (is_base_launch || is_notail_launch) ? scal_pass_bracket::launch
+                                         : is_notail_dispatch ? scal_pass_bracket::dispatch
+                                                              : scal_pass_bracket::none;
             opts.barrier_bracket         = is_base_dispatch;
             opts.skip_recipe_base_update = is_base_norecipe;
             opts.list_end       = scal_pass_list_end::switch_cq;
@@ -34741,7 +34757,7 @@ int rung_h1325_price() {
                        "aimed at one engine, one program\n", descs, plan.n_lists, plan.n_descriptors,
                        plan.n_programs, plan.n_engines, descs);
             }
-            if (is_base_variant) {
+            if (is_base_variant || is_notail_launch || is_notail_dispatch) {
                 printf("[H1325 BRACKET] arm=%s bracket=%s skip_recipe_base_update=%d list_end=%s program=%u B "
                        "(max %u B)\n", arm.c_str(), scal_pass_bracket_name(plan.bracket),
                        plan.skip_recipe_base_update ? 1 : 0, scal_pass_list_end_name(opts.list_end),
