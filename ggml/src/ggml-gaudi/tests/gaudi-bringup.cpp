@@ -40,6 +40,7 @@
 //                      [--stub <libggml-gaudi-stub.so>]
 // Card runbook: see --help; debugfs readbacks (rungs 2-3) need root.
 
+#include "knob_env.h"
 #include "../gaudi-hlthunk-session.h"
 #include "../gaudi-kernel-loader.h"
 #include "../gaudi-launch.h"
@@ -1198,7 +1199,7 @@ int rung_sob_monitor_gate() {
     printf("[SOBGATE MARK] start\n");
     // the S24 question is about the QMAN packet set, so submit the CBs
     // directly (rung_sm_env_check's transport for the same reason)
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
     const int fd = hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
     hlthunk_session s;
     if (fd < 0 || !s.attach(fd)) {
@@ -1805,7 +1806,7 @@ int rung_eml_probe() {
         hlthunk_close(fd);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     const char * dma_env = getenv("GAUDI_EML_DMA");
     if (dma_env != nullptr && dma_env[0] != '\0' && strcmp(dma_env, "0") != 0) {
@@ -1936,7 +1937,7 @@ int rung_sram_cb() {
         hlthunk_close(fd);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     hlthunk_hw_ip_info hw{};
     if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0 || hw.sram_size == 0) {
@@ -2168,7 +2169,7 @@ int rung_tpc_launch() {
         hlthunk_close(fd);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     hlthunk_hw_ip_info hw{};
     if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
@@ -2619,7 +2620,7 @@ int rung_s11_order() {
             hlthunk_close(fd);
             return 1;
         }
-        setenv("GAUDI_SUBMIT", "legacy", 1);
+        env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
         hlthunk_hw_ip_info hw{};
         if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
@@ -3008,7 +3009,7 @@ int rung_handoff_probe() {
         printf("[HANDOFF FAIL] open/attach\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // submit_at_group is direct-CS only
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // submit_at_group is direct-CS only
     hlthunk_hw_ip_info hw{};
     if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
         printf("[HANDOFF FAIL] hw_ip\n");
@@ -3379,7 +3380,7 @@ int rung_fence_multi() {
     // the default transport is the sched-ARC envelope; every rung that submits
     // a raw CB forces the legacy route (submitting the envelope with these
     // monitor/SOB addresses faults the QMAN: "CQ AXI HBW error" + PMMU).
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     // qid 132 — the queue whose derived fence address 0x1000007FFC60A290 is the
     // one card-proven by `sob_fence0 --lbwprobe` and §13 ("before=0, after=1").
@@ -3799,7 +3800,7 @@ int rung_fence_cycle() {
         printf("[FCYCLE FAIL] no session\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     const uint32_t q0      = g_qid_override ? g_qid_override : gaudi2_tpc_qid(18);
     const uint32_t q1      = q0 + 4;
@@ -4066,7 +4067,7 @@ int rung_signal_wait() {
         printf("[SW FAIL] no session\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     const uint32_t q0    = g_qid_override ? g_qid_override : gaudi2_tpc_qid(18);
     const uint32_t q1    = q0 + 4;
@@ -4259,7 +4260,7 @@ int rung_so_signal() {
         printf("[SOSIG FAIL] open/attach\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
     hlthunk_hw_ip_info hw{};
     if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
         printf("[SOSIG FAIL] hw_ip\n");
@@ -4865,7 +4866,7 @@ int rung_gemv_probe() {
         hlthunk_close(fd);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     hlthunk_hw_ip_info hw{};
     if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
@@ -5215,7 +5216,7 @@ int rung_pdma_bw() {
         printf("[PDMA FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
         printf("[PDMA FAIL] session attach\n");
@@ -5480,7 +5481,7 @@ int rung_imac_probe() {
         printf("[IMAC FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
         printf("[IMAC FAIL] session attach\n");
@@ -5571,7 +5572,7 @@ int rung_pad_probe() {
         printf("[PADPROBE FAIL] open"); putchar(10);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
         printf("[PADPROBE FAIL] session attach"); putchar(10);
@@ -5700,8 +5701,8 @@ int rung_s4_probe() {
         printf("[S4PROBE FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
         printf("[S4PROBE FAIL] session attach\n");
@@ -5829,8 +5830,8 @@ int rung_x2_zp_probe() {
         printf("[ZPPROBE FAIL] open"); putchar(10);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time: the readback must see it
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time: the readback must see it
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
         printf("[ZPPROBE FAIL] session attach"); putchar(10);
@@ -6219,7 +6220,7 @@ static bool m6_positive_control(int fd) {
         printf("[M6DCCM POS] FAIL: session attach\n");
         return false;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // the so_signal launch path
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // the so_signal launch path
     hlthunk_hw_ip_info hw{};
     if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
         printf("[M6DCCM POS] FAIL: hw_ip\n");
@@ -6318,10 +6319,10 @@ static bool m6_positive_control(int fd) {
 // Returns the live launcher — the caller deletes it next to the fd, keeping the
 // initialised context up across the reads — or nullptr.
 static launcher * m6_launcher_arm_init(int fd) {
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // the fixtures' direct-CS path
-    setenv("GGML_GAUDI_BATCH", "0", 1);   // one launch per CS
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // the fixtures' direct-CS path
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);   // one launch per CS
     if (const char * m = getenv("GGML_GAUDI_TPC_DCORE_MASK"); m == nullptr || m[0] == '\0') {
-        setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);  // dcore0: the blocks read below
+        env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);  // dcore0: the blocks read below
     }
 
     hlthunk_session & s = gaudi_session_for_fd(fd);
@@ -6635,8 +6636,8 @@ int rung_q8_ab() {
         printf("[Q8 AB FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
 
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
@@ -6858,8 +6859,8 @@ int rung_copy_ab() {
         printf("[COPY AB FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
 
     hlthunk_session & sess = gaudi_session_for_fd(fd);
     if (!sess.ok()) {
@@ -7169,8 +7170,8 @@ int rung_quant_probe() {
         printf("[QUANT PROBE FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
         printf("[QUANT PROBE FAIL] session attach\n");
@@ -7256,7 +7257,7 @@ int rung_quant_probe() {
 
     auto run = [&](const char * dir, std::vector<int8_t> & q, std::vector<float> & d,
                    std::vector<float> & sm) -> bool {
-        setenv("GGML_GAUDI_KERNEL_PATH", dir, 1);
+        env_writer::setenv("GGML_GAUDI_KERNEL_PATH", dir, 1);
         launcher * l = create_hlthunk_launcher(fd);
         if (l == nullptr) {
             printf("[QUANT PROBE FAIL] launcher for %s\n", dir);
@@ -7371,8 +7372,8 @@ int rung_fattn_kv() {
         printf("[FA KV FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
 
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
@@ -7641,8 +7642,8 @@ int rung_gdn() {
         printf("[GDN FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);  // one launch at a time
 
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
@@ -7972,9 +7973,9 @@ int rung_q8_perf() {
         printf("[Q8 FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
     // rung: one launch per measurement, so no batch passes (h4-notes §23)
-    setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
     hlthunk_session & s = gaudi_session_for_fd(fd);
 
     const uint64_t xq_bytes = (uint64_t) k * tok, xd_bytes = (uint64_t) nb * 4 * tok;
@@ -8280,12 +8281,12 @@ int rung_gemv_perf() {
         printf("[GEMV PERF FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // H4 rungs measure the direct-CS path
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // H4 rungs measure the direct-CS path
     // batch mode is the backend default since S11 (launches queue into passes
     // and submit at a graph boundary); a rung measures ONE launch, so it must
     // stay on the per-op path. This is why the rung's spot-check has been
     // failing since S11 landed (h4-oracle-notes §22.6).
-    setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
 
     // the launcher shares this per-fd session (one hlthunk_open per device)
     hlthunk_session & s = gaudi_session_for_fd(fd);
@@ -8587,8 +8588,8 @@ int rung_gemv_bias_perf() {
         printf("[GEMV BIAS PERF FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // the direct-CS path the rungs measure
-    setenv("GGML_GAUDI_BATCH", "0", 1);   // ONE launch per submit, as the rung intends
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // the direct-CS path the rungs measure
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);   // ONE launch per submit, as the rung intends
 
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
@@ -8946,7 +8947,7 @@ int rung_stream_probe() {
     // per-phase policy (decode -> 12) cannot cap the sweep
     const char * mask_env = getenv("GAUDI_STREAM_DCORE_MASK");
     if (mask_env != nullptr && mask_env[0] != '\0') {
-        setenv("GGML_GAUDI_TPC_DCORE_MASK", mask_env, 1);
+        env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", mask_env, 1);
     }
     char parts_env[16];
     const uint32_t mask = mask_env != nullptr && mask_env[0] != '\0'
@@ -8958,19 +8959,19 @@ int rung_stream_probe() {
     }
     const uint32_t parts = gemv_env_u32("GAUDI_STREAM_PARTS", tpc_count);
     snprintf(parts_env, sizeof(parts_env), "%u", parts);
-    setenv("GGML_GAUDI_TPC_PARTS", parts_env, 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", parts_env, 1);
 
     const int fd = open_device_retry();
     if (fd < 0) {
         printf("[STREAM FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path the rungs use
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path the rungs use
     // batch mode (the backend default since S11) queues launches into passes and
     // only submits them at a graph boundary, which a bare rung never reaches --
     // the launch returns, the work has not run, and the readback is garbage.
     // Rungs measure single launches, so they must stay on the per-op path.
-    setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
 
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
@@ -9360,7 +9361,7 @@ int rung_stage_probe() {
     // the mask/parts are read by the launcher at construction
     const char * mask_env = getenv("GAUDI_STAGE_DCORE_MASK");
     if (mask_env != nullptr && mask_env[0] != '\0') {
-        setenv("GGML_GAUDI_TPC_DCORE_MASK", mask_env, 1);
+        env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", mask_env, 1);
     }
     const uint32_t mask = (mask_env != nullptr && mask_env[0] != '\0')
                               ? (uint32_t) strtoul(mask_env, nullptr, 0) & 0xFu : 0xFu;
@@ -9371,15 +9372,15 @@ int rung_stage_probe() {
     const uint32_t parts = (uint32_t) stage_env_u64("GAUDI_STAGE_PARTS", tpc_count);
     char parts_env[16];
     snprintf(parts_env, sizeof(parts_env), "%u", parts);
-    setenv("GGML_GAUDI_TPC_PARTS", parts_env, 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", parts_env, 1);
 
     const int fd = open_device_retry();
     if (fd < 0) {
         printf("[STAGE FAIL] open\n");
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);  // a rung never reaches a graph boundary
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);  // a rung never reaches a graph boundary
 
     hlthunk_session & s = gaudi_session_for_fd(fd);
     if (!s.ok()) {
@@ -9905,7 +9906,7 @@ static bool counters_fixture_open(counters_fixture & f, const char * tag) {
     // per-phase policy (decode -> 12) cannot cap the arm
     const char * mask_env = getenv("GAUDI_STREAM_DCORE_MASK");
     if (mask_env != nullptr && mask_env[0] != '\0') {
-        setenv("GGML_GAUDI_TPC_DCORE_MASK", mask_env, 1);
+        env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", mask_env, 1);
     }
     f.mask = mask_env != nullptr && mask_env[0] != '\0'
                  ? (uint32_t) strtoul(mask_env, nullptr, 0) & 0xFu
@@ -9917,7 +9918,7 @@ static bool counters_fixture_open(counters_fixture & f, const char * tag) {
     f.parts = gemv_env_u32("GAUDI_STREAM_PARTS", tpc_count);
     char parts_env[16];
     snprintf(parts_env, sizeof(parts_env), "%u", f.parts);
-    setenv("GGML_GAUDI_TPC_PARTS", parts_env, 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", parts_env, 1);
     for (uint32_t b = 0; b < 4; b++) {
         if ((f.mask >> b) & 1u) {
             f.dcore = b;
@@ -9930,8 +9931,8 @@ static bool counters_fixture_open(counters_fixture & f, const char * tag) {
         printf("[%s FAIL] open\n", tag);
         return false;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path the rungs use
-    setenv("GGML_GAUDI_BATCH", "0", 1);   // rungs measure single launches
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path the rungs use
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);   // rungs measure single launches
 
     hlthunk_session & s = gaudi_session_for_fd(f.fd);
     if (!s.ok()) {
@@ -10258,17 +10259,17 @@ static bool spmu_gemv_fixture_open(spmu_gemv_fixture & f, const char * tag) {
     }
     char env_buf[24];
     snprintf(env_buf, sizeof(env_buf), "%u", f.parts);
-    setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
     snprintf(env_buf, sizeof(env_buf), "0x%x", f.mask);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
+    env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
 
     f.fd = open_device_retry();
     if (f.fd < 0) {
         printf("[%s FAIL] open\n", tag);
         return false;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path gemv_perf uses
-    setenv("GGML_GAUDI_BATCH", "0", 1);   // rungs measure single launches
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path gemv_perf uses
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);   // rungs measure single launches
     hlthunk_session & s = gaudi_session_for_fd(f.fd);
     if (!s.ok()) {
         printf("[%s FAIL] session attach\n", tag);
@@ -10489,9 +10490,9 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
     {
         char env_buf[24];
         snprintf(env_buf, sizeof(env_buf), "%u", f.parts);
-        setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
+        env_writer::setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
         snprintf(env_buf, sizeof(env_buf), "0x%x", f.mask);
-        setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
+        env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
     }
 
     // h1264 item 0: which q8 body to launch, decided before the planes so the
@@ -10512,8 +10513,8 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
         printf("[%s FAIL] open\n", tag);
         return false;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path rung_q8_perf uses
-    setenv("GGML_GAUDI_BATCH", "0", 1);   // rungs measure single launches
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // same direct-CS path rung_q8_perf uses
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);   // rungs measure single launches
     hlthunk_session & s = gaudi_session_for_fd(f.fd);
     if (!s.ok()) {
         printf("[%s FAIL] session attach\n", tag);
@@ -10791,9 +10792,9 @@ static void spmu_q6k_fixture_parts(spmu_q6k_fixture & f) {
     }
     char env_buf[24];
     snprintf(env_buf, sizeof(env_buf), "%u", f.parts);
-    setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
     snprintf(env_buf, sizeof(env_buf), "0x%x", f.mask);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
+    env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
 }
 
 static void spmu_q6k_fixture_close(spmu_q6k_fixture & f) {
@@ -10830,8 +10831,8 @@ static bool spmu_q6k_fixture_open(spmu_q6k_fixture & f, const char * tag) {
         printf("[%s FAIL] open\n", tag);
         return false;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
     hlthunk_session & s = gaudi_session_for_fd(f.fd);
     if (!s.ok()) {
         printf("[%s FAIL] session attach\n", tag);
@@ -11089,9 +11090,9 @@ static void spmu_q4x_fixture_parts(spmu_q4x_fixture & f) {
     }
     char env_buf[24];
     snprintf(env_buf, sizeof(env_buf), "%u", f.parts);
-    setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", env_buf, 1);
     snprintf(env_buf, sizeof(env_buf), "0x%x", f.mask);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
+    env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", env_buf, 1);
 }
 
 static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
@@ -11160,8 +11161,8 @@ static bool spmu_q4x_fixture_open(spmu_q4x_fixture & f, const char * tag) {
         printf("[%s FAIL] open\n", tag);
         return false;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
     hlthunk_session & s = gaudi_session_for_fd(f.fd);
     if (!s.ok()) {
         printf("[%s FAIL] session attach\n", tag);
@@ -11828,10 +11829,10 @@ int rung_q4t_perrow() {
                (unsigned long long) sz);
     }
 
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
     const int fd = open_device_retry();
     if (fd < 0) {
         printf("[H328 FAIL] open\n");
@@ -12194,10 +12195,10 @@ int rung_gemv_perrow() {
 
     h390_stage(c);
 
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
     const int fd = open_device_retry();
     if (fd < 0) {
         printf("[H390 FAIL] open\n");
@@ -12329,16 +12330,16 @@ static bool spmu_q4x_gu_fixture_open(spmu_q4x_gu_fixture & f, const char * tag) 
     f.parts = 1;
     f.mask  = 0x1;
     f.dcore = 0;
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
 
     f.fd = open_device_retry();
     if (f.fd < 0) {
         printf("[%s FAIL] open\n", tag);
         return false;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
     hlthunk_session & s = gaudi_session_for_fd(f.fd);
     if (!s.ok()) {
         printf("[%s FAIL] session attach\n", tag);
@@ -12576,16 +12577,16 @@ static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
     f.parts = 1;
     f.mask  = 0x1;
     f.dcore = 0;
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
 
     f.fd = open_device_retry();
     if (f.fd < 0) {
         printf("[%s FAIL] open\n", tag);
         return false;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
     hlthunk_session & s = gaudi_session_for_fd(f.fd);
     if (!s.ok()) {
         printf("[%s FAIL] session attach\n", tag);
@@ -12795,16 +12796,16 @@ static bool spmu_fa_fixture_open(spmu_fa_fixture & f, const char * tag) {
     f.parts = 1;
     f.mask  = 0x1;
     f.dcore = 0;
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
-    setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
 
     f.fd = open_device_retry();
     if (f.fd < 0) {
         printf("[%s FAIL] open\n", tag);
         return false;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
     hlthunk_session & s = gaudi_session_for_fd(f.fd);
     if (!s.ok()) {
         printf("[%s FAIL] session attach\n", tag);
@@ -13439,7 +13440,7 @@ int rung_tpc_replay() {
         hlthunk_close(fd);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     hlthunk_hw_ip_info hw{};
     if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
@@ -13701,7 +13702,7 @@ int rung_qman_reset() {
     // the envelope transport needs running FW, so force the direct-CS path
     const char * prev = getenv("GAUDI_SUBMIT");
     const std::string prev_val = prev != nullptr ? prev : "";
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     const qman_reset_program prog = build_qman_reset_program(pdma);
     int rc = 1;
@@ -13726,9 +13727,9 @@ int rung_qman_reset() {
     }
 
     if (prev != nullptr) {
-        setenv("GAUDI_SUBMIT", prev_val.c_str(), 1);
+        env_writer::setenv("GAUDI_SUBMIT", prev_val.c_str(), 1);
     } else {
-        unsetenv("GAUDI_SUBMIT");
+        env_writer::unsetenv("GAUDI_SUBMIT");
     }
     hlthunk_close(fd);
     if (rc != 0) {
@@ -13872,7 +13873,7 @@ int rung_fw_hbm() {
     }
     // bring-up runs before the firmware exists, so it must use the plain
     // user-CB path (the envelope and the ccb ring both need running FW)
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     if (!bringup_reset_qman(s, s.launch_qid(), "FWH") || !bringup_reset_qman(s, s.copy_qid(), "FWH")) {
         hlthunk_close(fd);
@@ -13984,7 +13985,7 @@ int rung_fw_config_eng() {
         hlthunk_close(fd);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     // fw_bringup and fw_sm_config both enter debug mode before touching the
     // device; this rung never did. scal's API trace (2026-11-08 capture) is
@@ -15295,7 +15296,7 @@ int rung_fw_sm_config() {
         hlthunk_close(fd);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // no FW on a fresh load
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // no FW on a fresh load
     // the hw-block ioctl (every DCCM/SM map below) is debug-mode gated on the
     // real driver; the stub mirrors the gate
     if (!gaudi_sched_arc_debug_mode_enter(fd)) {
@@ -15476,7 +15477,7 @@ fw_bringup_init_result fw_bringup_init(int fd, fw_bringup_state & st) {
         printf("[FWB FAIL] session attach\n");
         return { steps, 1, true };
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // nothing is running yet
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // nothing is running yet
     if (!gaudi_sched_arc_debug_mode_enter(fd)) {
         printf("[FWB FAIL] debug mode\n");
         return { steps, 1, true };
@@ -16334,7 +16335,7 @@ int rung_poll_gate() {
     }
     // raw CBs on a device whose FW is absent: the sched-ARC envelope faults
     // with these SM addresses (fence_multi/so_signal convention)
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     hlthunk_hw_ip_info hw{};
     if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
@@ -17112,7 +17113,7 @@ int rung_mme_hello_mul() {
     constexpr size_t   C_BYTES    = 1u << 19;  // 2x the template's Cout
 
     printf("[MME MARK] start\n");
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
     const int fd = g_fd_override != 0 ? g_fd_override : hlthunk_open(HLTHUNK_DEVICE_DONT_CARE, nullptr);
     hlthunk_session s;
     if (fd < 0 || !s.attach(fd)) {
@@ -18035,9 +18036,9 @@ int rung_raw_dispatch() {
            ((const uint32_t *) cbb.bytes().data())[0], ((const uint32_t *) cbb.bytes().data())[191]);
 
     // the seam default is OFF; the mock gate turns it on explicitly
-    unsetenv("GGML_GAUDI_RAW_DISPATCH");
-    setenv("GGML_GAUDI_DUMP_DESC", "1", 1);
-    setenv("GGML_GAUDI_STUB_COMPUTE", "0", 1);  // record/dump only, never CPU-compute
+    env_writer::unsetenv("GGML_GAUDI_RAW_DISPATCH");
+    env_writer::setenv("GGML_GAUDI_DUMP_DESC", "1", 1);
+    env_writer::setenv("GGML_GAUDI_STUB_COMPUTE", "0", 1);  // record/dump only, never CPU-compute
     launcher * l = create_launcher(launch_mode::MOCK, -1);
     if (l == nullptr) {
         printf("[H292 FAIL] mock launcher\n");
@@ -18057,7 +18058,7 @@ int rung_raw_dispatch() {
 
     // the same control with the seam ON: no raw form is attached, so the dump
     // must be the identical [gaudi-desc] block
-    setenv("GGML_GAUDI_RAW_DISPATCH", "1", 1);
+    env_writer::setenv("GGML_GAUDI_RAW_DISPATCH", "1", 1);
     printf("[H292] TPC control (seam on):\n");
     const int tpc_on = l->launch(tpc);
 
@@ -18091,14 +18092,14 @@ int rung_raw_dispatch() {
         raw2.raw.static_chunks                     = 2;
         raw2.raw.static_ecb_list_eng_offset_chunks = 1;
         raw2.raw.single_static_chunk               = 1;
-        setenv("GGML_GAUDI_RAW_DISPATCH", "1", 1);
+        env_writer::setenv("GGML_GAUDI_RAW_DISPATCH", "1", 1);
         printf("[H586] raw dispatch (two-chunk carrier):\n");
         const int raw2_rc = l->launch(raw2);
         printf("[H586 RESULT] two_chunk_rc=%d\n", raw2_rc);
     }
 
     // the seam-off refusal: the same raw form must not reach the carrier
-    unsetenv("GGML_GAUDI_RAW_DISPATCH");
+    env_writer::unsetenv("GGML_GAUDI_RAW_DISPATCH");
     printf("[H292] raw dispatch (seam off, expect refusal):\n");
     const int raw_off = l->launch(raw);
 
@@ -21133,12 +21134,12 @@ int rung_mme_claim_parity() {
     // compute CS is BUSY forever under scal_init, h667). The launcher reads
     // these in its constructor, so set them before create_hlthunk_launcher.
     if (a_cast) {
-        setenv("GGML_GAUDI_BATCH", "1", 1);
-        setenv("GAUDI_SUBMIT", "legacy", 1);
-        setenv("GGML_GAUDI_BATCH_WAIT", "words", 1);
+        env_writer::setenv("GGML_GAUDI_BATCH", "1", 1);
+        env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+        env_writer::setenv("GGML_GAUDI_BATCH_WAIT", "words", 1);
         // h1301: MAILBOX_HOST defaults on for the product path; this rung was
         // written for the copy read of the words, so ask for it explicitly.
-        setenv("GGML_GAUDI_MAILBOX_HOST", "0", 1);
+        env_writer::setenv("GGML_GAUDI_MAILBOX_HOST", "0", 1);
     }
 
     // ---- 1. the scal runtime (scal.h is not installed; ABI as h295/raw_mme) --
@@ -23904,7 +23905,7 @@ int rung_h666_legacy_copy() {
     };
 
     // the copy always rides the legacy user-CB CS; make the transport explicit
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
 
     const int fd = open_device_retry();
     if (fd < 0) {
@@ -24102,15 +24103,15 @@ int rung_h667_tpc_pass() {
     // for. PASS_CACHE_WORDS defaults on and is read at process start, so launch
     // the rung with GGML_GAUDI_PASS_CACHE_WORDS=0 (or GGML_GAUDI_PASS_CACHE=0)
     // to keep every pass built.
-    setenv("GGML_GAUDI_BATCH", "1", 1);
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH_TRACE", "1", 1);
-    setenv("GGML_GAUDI_BATCH_WAIT_TRACE", "1", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "1", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH_TRACE", "1", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH_WAIT_TRACE", "1", 1);
     if (words) {
-        setenv("GGML_GAUDI_BATCH_WAIT", "words", 1);
-        setenv("GGML_GAUDI_MAILBOX_HOST", "0", 1);
+        env_writer::setenv("GGML_GAUDI_BATCH_WAIT", "words", 1);
+        env_writer::setenv("GGML_GAUDI_MAILBOX_HOST", "0", 1);
     } else {
-        setenv("GGML_GAUDI_BATCH_WAIT", "cs", 1);
+        env_writer::setenv("GGML_GAUDI_BATCH_WAIT", "cs", 1);
     }
 
     // ---- fd + SET_MODE (open -> SET_MODE -> scal_init) ----------------------
@@ -24413,7 +24414,7 @@ int rung_h637_scal_arena() {
     const bool        raw_arm = strcmp(arm_s, "rawedma") == 0;
     hlthunk_session * rq      = nullptr;
     if (raw_arm) {
-        setenv("GAUDI_SUBMIT", "legacy", 1);
+        env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
         rq = &gaudi_session_for_fd(fd);
         if (!rq->ok()) {
             printf("[H637 FAIL] hlthunk session attach (rawedma) — no submit made\n");
@@ -26035,8 +26036,8 @@ int rung_mme_chain() {
     // the backend launcher over this fd (the TPC producer). Created AFTER
     // scal_init; if its post-init submission faults, that names the
     // launcher/scal coexistence, and the sentinel fallback below still reports.
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
     hlthunk_session & sess = gaudi_session_for_fd(fd);
     if (!sess.ok()) {
         printf("[CHAIN FAIL] session\n");
@@ -26865,8 +26866,8 @@ int rung_dequant_perf() {
 
     const int fd = open_device_retry();
     if (fd < 0) { printf("[DQ FAIL] open\n"); return 1; }
-    setenv("GAUDI_SUBMIT", "legacy", 1);
-    setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
     hlthunk_session & sess = gaudi_session_for_fd(fd);
     if (!sess.ok()) { printf("[DQ FAIL] session\n"); hlthunk_close(fd); return 1; }
 
@@ -31819,7 +31820,7 @@ int rung_h1296_host_store() {
         hlthunk_close(fd);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // submit_at_group is direct-CS only
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // submit_at_group is direct-CS only
 
     hlthunk_hw_ip_info hw{};
     if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0) {
@@ -32393,7 +32394,7 @@ int rung_h1306_submit_cost() {
         hlthunk_close(fd);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // submit_at_group is direct-CS only
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // submit_at_group is direct-CS only
 
     const uint32_t qid = g_qid_override ? g_qid_override : s.copy_qid();
 
@@ -32921,7 +32922,7 @@ int rung_h1312_merge_wait() {
         hlthunk_close(fd);
         return 1;
     }
-    setenv("GAUDI_SUBMIT", "legacy", 1);  // submit_at_group is direct-CS only
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);  // submit_at_group is direct-CS only
 
     hlthunk_hw_ip_info hw{};
     if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0 || hw.sram_size == 0) {
@@ -33953,8 +33954,8 @@ int rung_h1325_price() {
         }
         // The seam is scoped to this rung (one rung per process): set it before
         // scal_operands_open (seam_on) and before the first scal_copy::enabled().
-        setenv("GGML_GAUDI_SCAL_OPERANDS", "1", 1);
-        setenv("GGML_GAUDI_SCAL_COPY", "1", 1);
+        env_writer::setenv("GGML_GAUDI_SCAL_OPERANDS", "1", 1);
+        env_writer::setenv("GGML_GAUDI_SCAL_COPY", "1", 1);
 
         hlthunk_hw_ip_info hw{};
         if (hlthunk_get_hw_ip_info(fd, &hw) != 0 || hw.sram_base_address == 0 || hw.sram_size == 0) {
@@ -34544,9 +34545,9 @@ int main(int argc, char ** argv) {
             // transport override (same knob as the GAUDI_SUBMIT env): sched
             // (default) or legacy
             if (strcmp(argv[i + 1], "sched") == 0 || strcmp(argv[i + 1], "sched-arc") == 0) {
-                unsetenv("GAUDI_SUBMIT");
+                env_writer::unsetenv("GAUDI_SUBMIT");
             } else {
-                setenv("GAUDI_SUBMIT", argv[i + 1], 1);
+                env_writer::setenv("GAUDI_SUBMIT", argv[i + 1], 1);
             }
             i++;
         } else if (strcmp(argv[i], "--dump") == 0) {
@@ -34554,7 +34555,7 @@ int main(int argc, char ** argv) {
         } else if (strcmp(argv[i], "--fw-dir") == 0 && i + 1 < argc) {
             g_fw_dir = argv[++i];
         } else if (strcmp(argv[i], "--stub") == 0 && i + 1 < argc) {
-            setenv("GGML_GAUDI_FAKE", argv[++i], 1);
+            env_writer::setenv("GGML_GAUDI_FAKE", argv[++i], 1);
         } else {
             usage();
             return 2;

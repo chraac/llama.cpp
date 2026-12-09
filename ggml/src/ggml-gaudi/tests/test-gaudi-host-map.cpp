@@ -26,6 +26,7 @@
 // buffer, views translate by offset, unmap by base. The card-side alignment
 // and rate questions belong to the `host_map` bring-up rung.
 
+#include "knob_env.h"
 #include "../gaudi-hlthunk-shim.h"
 #include "../gaudi-host-map.h"
 
@@ -57,7 +58,7 @@ std::string stub_module_path() {
 class HostMapTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
+        env_writer::setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
         ASSERT_TRUE(gaudi_hlthunk_load());
         fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
         ASSERT_GE(fd, 0);

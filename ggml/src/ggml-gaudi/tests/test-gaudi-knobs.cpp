@@ -14,6 +14,7 @@
  * registry read, test-gaudi-knobs fails before the tree's own sources matter.
  */
 
+#include "knob_env.h"
 #include "gaudi-env.h"  // h1327: the environment table behind knob_getenv
 #include "gaudi-ops.h"
 
@@ -157,7 +158,7 @@ TEST(knobs, registry_records_only_knob_getenv_reads) {
     const std::string        raw_recorded = plant_raw + "=";
 
     std::string before = capture_stderr([&] {
-        setenv(plant_raw.c_str(), "raw", 1);
+        env_writer::setenv(plant_raw.c_str(), "raw", 1);
         const char * raw = std::getenv(plant_raw.c_str());
         ASSERT_NE(raw, nullptr);
         ASSERT_STREQ(raw, "raw");
@@ -165,7 +166,7 @@ TEST(knobs, registry_records_only_knob_getenv_reads) {
     EXPECT_TRUE(before.empty()) << "a raw read must not print before the first dispatch";
 
     std::string control = capture_stderr([&] {
-        setenv(plant_ctl.c_str(), "ctl", 1);
+        env_writer::setenv(plant_ctl.c_str(), "ctl", 1);
         const char * v = ggml::gaudi::knob_getenv(plant_ctl.c_str());
         ASSERT_NE(v, nullptr);
         ASSERT_STREQ(v, "ctl");
@@ -227,44 +228,52 @@ TEST(knobs, routed_headers_have_no_raw_GGML_GAUDI_getenv) {
     EXPECT_TRUE(report.empty()) << "unregistered GGML_GAUDI_* getenv sites remain:\n" << report;
 }
 
-// h1327: knob_getenv reads a hash table of the environment, not libc getenv.
-// What the table must keep is that a read stays LIVE: a name set, changed or
-// unset after the first read is seen on the next read, exactly as getenv saw
-// it. This goes through the table directly, so an in-process flip leaves no
-// stale pointer in the knob registry's record (that record is tested above).
-TEST(knobs, env_snapshot_follows_in_process_changes) {
+// h1327: knob_getenv reads a std::unordered_map of the environment, not libc
+// getenv. The map is built once, so a change is seen after the view's
+// setenv / unsetenv rebuilt it, and not before. This goes through the view
+// directly, so the knob registry's record (tested above) is not involved.
+TEST(knobs, env_snapshot_sees_a_change_after_it_is_applied) {
     // assembled at runtime: the allowlist gate reads every GGML_GAUDI_* literal
     // in the sources, so a host test's own names must not look like a knob.
     static const std::string    name = knob_name("H1327_ENV_SNAPSHOT");
     static const std::string    late = knob_name("H1327_ENV_SNAPSHOT_LATE");
     ggml::gaudi::env_snapshot & env  = ggml::gaudi::env_snapshot::instance();
 
-    unsetenv(name.c_str());
+    env_writer::unsetenv(name.c_str());
     EXPECT_EQ(env.find(name.c_str()), nullptr) << "an unset name must read as unset";
 
-    setenv(name.c_str(), "one", 1);
+    env_writer::setenv(name.c_str(), "one", 1);
     ASSERT_NE(env.find(name.c_str()), nullptr);
     EXPECT_STREQ(env.find(name.c_str()), "one");
 
-    setenv(name.c_str(), "two", 1);  // overwritten in place
+    env_writer::setenv(name.c_str(), "two", 1);  // overwritten in place
     ASSERT_NE(env.find(name.c_str()), nullptr);
     EXPECT_STREQ(env.find(name.c_str()), "two");
 
-    setenv(name.c_str(), "", 1);  // an empty value is "", not unset
+    env_writer::setenv(name.c_str(), "", 1);  // an empty value is "", not unset
     ASSERT_NE(env.find(name.c_str()), nullptr);
     EXPECT_STREQ(env.find(name.c_str()), "");
 
-    unsetenv(name.c_str());
+    env_writer::unsetenv(name.c_str());
     EXPECT_EQ(env.find(name.c_str()), nullptr) << "an unset after the first read must be seen";
 
-    // a name first seen after the table was built
-    setenv(late.c_str(), "late", 1);
+    // a name first seen after the map was last rebuilt
+    env_writer::setenv(late.c_str(), "late", 1);
     ASSERT_NE(env.find(late.c_str()), nullptr);
     EXPECT_STREQ(env.find(late.c_str()), "late");
-    unsetenv(late.c_str());
+    env_writer::unsetenv(late.c_str());
     EXPECT_EQ(env.find(late.c_str()), nullptr);
 
-    // a name that was already in the environment when the table was built
+    // A libc change made behind the view's back is not seen. That is what lets
+    // a read be a plain lookup; this is the one deliberate raw setenv in tests/.
+    env_writer::setenv(name.c_str(), "two", 1);
+    setenv(name.c_str(), "three", 1);
+    EXPECT_STREQ(env.find(name.c_str()), "two");
+    env_writer::setenv(name.c_str(), "three", 1);
+    EXPECT_STREQ(env.find(name.c_str()), "three");
+    env_writer::unsetenv(name.c_str());
+
+    // a name that was already in the environment when the map was built
     if (const char * path = std::getenv("PATH"); path != nullptr) {
         EXPECT_STREQ(env.find("PATH"), path);
     }

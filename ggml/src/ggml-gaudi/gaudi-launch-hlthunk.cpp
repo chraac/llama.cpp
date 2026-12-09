@@ -535,6 +535,8 @@ class hlthunk_launcher final : public launcher {
         // legacy the transport when the caller did not pick one explicitly
         if (const char * t = ggml::gaudi::knob_getenv("GAUDI_SUBMIT"); t == nullptr || t[0] == '\0') {
             setenv("GAUDI_SUBMIT", "legacy", 1);
+            // h1327: a libc setenv on purpose. The session reads GAUDI_SUBMIT with
+            // libc getenv; nothing reads it through gaudi-env.h's map.
         }
         // S11: one CS per graph pass. Needs the legacy group submit and the
         // ordering chunks, so it supersedes the S8 pipeline knob. ON by default

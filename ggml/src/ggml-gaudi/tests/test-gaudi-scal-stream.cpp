@@ -26,6 +26,7 @@
 // launch whose static descriptor lands in the stub's Tier-3 scheduler and runs
 // the CB through the Tier-2 interpreter. Linux-only (procfs + stub module).
 
+#include "knob_env.h"
 #include "../gaudi-cb.h"
 #include "../gaudi-ecb-list.h"
 #include "../gaudi-hlthunk-session.h"
@@ -79,7 +80,7 @@ struct stub_api {
 class ScalStreamTest : public ::testing::Test {
   protected:
     static void SetUpTestSuite() {
-        setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
+        env_writer::setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
         ASSERT_TRUE(gaudi_hlthunk_load());
 
         fd = hlthunk_open(HLTHUNK_DEVICE_GAUDI2, nullptr);
@@ -690,9 +691,9 @@ TEST_F(ScalStreamTest, ScalTpcPassListEndDefaultsToSwitch) {
 
     auto submit_end = [&](const char * value) -> scal_pass_list_end {
         if (value == nullptr) {
-            unsetenv("GGML_GAUDI_SCAL_PASS_LIST_END");
+            env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_LIST_END");
         } else {
-            setenv("GGML_GAUDI_SCAL_PASS_LIST_END", value, 1);
+            env_writer::setenv("GGML_GAUDI_SCAL_PASS_LIST_END", value, 1);
         }
         ggml::gaudi::scal_pass_knobs::instance().reset();
         scal_tpc_pass_plan p;
@@ -712,7 +713,7 @@ TEST_F(ScalStreamTest, ScalTpcPassListEndDefaultsToSwitch) {
     EXPECT_EQ((int) submit_end("switch"), (int) scal_pass_list_end::switch_cq);  // explicit
     EXPECT_EQ((int) submit_end("pad"), (int) scal_pass_list_end::pad);           // control
     EXPECT_EQ((int) submit_end("bogus"), (int) scal_pass_list_end::switch_cq);   // warn + default
-    unsetenv("GGML_GAUDI_SCAL_PASS_LIST_END");
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_LIST_END");
 }
 
 // (e) the one-chunk program limit: 14 dispatches fit, 40 are refused by name
@@ -761,10 +762,10 @@ TEST_F(ScalStreamTest, ScalTpcPassProgramFitsOneChunkAndRefusesForty) {
     // and through the real submit path: refused before any ring or submit. The
     // submit reads the split knob once per process (the struct field is
     // overridden), so set it OFF explicitly and reset the cached value.
-    setenv("GGML_GAUDI_SCAL_PASS_SPLIT", "0", 1);
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS_SPLIT", "0", 1);
     ggml::gaudi::scal_pass_knobs::instance().reset();
     EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, chunks, 40, opts, &err));
-    unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
     ggml::gaudi::scal_pass_knobs::instance().reset();
     EXPECT_NE(err.find("exceeds one"), std::string::npos) << err;
     EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
@@ -975,7 +976,7 @@ TEST_F(ScalStreamTest, ScalTpcPassSplitOffRefusesTwenty) {
     sub.list_home      = scal_pass_list_home::ecb_area;
 
     // exactly "0" -> off -> the pre-Item-38 refusal, before any submit
-    setenv("GGML_GAUDI_SCAL_PASS_SPLIT", "0", 1);
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS_SPLIT", "0", 1);
     ggml::gaudi::scal_pass_knobs::instance().reset();
     err.clear();
     EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, many, 20, sub, &err));
@@ -986,9 +987,9 @@ TEST_F(ScalStreamTest, ScalTpcPassSplitOffRefusesTwenty) {
     // unset / empty / "1" / an unknown value -> ON -> 20 lists fit 2 programs
     auto splits_two = [&](const char * value) {
         if (value == nullptr) {
-            unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
+            env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
         } else {
-            setenv("GGML_GAUDI_SCAL_PASS_SPLIT", value, 1);
+            env_writer::setenv("GGML_GAUDI_SCAL_PASS_SPLIT", value, 1);
         }
         ggml::gaudi::scal_pass_knobs::instance().reset();
         scal_tpc_pass_plan p{};
@@ -1002,7 +1003,7 @@ TEST_F(ScalStreamTest, ScalTpcPassSplitOffRefusesTwenty) {
     splits_two("");       // empty -> on
     splits_two("1");      // any value but "0" -> on
     splits_two("bogus");  // unknown -> on (never off)
-    unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
     ggml::gaudi::scal_pass_knobs::instance().reset();
 }
 
@@ -1339,11 +1340,11 @@ TEST_F(ScalStreamTest, ScalTpcPassRingStreamKnob) {
     std::string err;
 
     // h1317 Item 3: "0" is compute0's firmware index, not an OFF value.
-    setenv("GGML_GAUDI_SCAL_PASS_STREAM", "0", 1);
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS_STREAM", "0", 1);
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err)) << err;
     EXPECT_EQ(scal_stream::acquire(fd)->stream_id(), 0u);
-    unsetenv("GGML_GAUDI_SCAL_PASS_STREAM");
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_STREAM");
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
 
     // unset -> the raw ring's default; the unit re-registers when the id moves.
@@ -1372,7 +1373,7 @@ TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToRawRing) {
     EXPECT_EQ(std::string(scal_pass_route_name(scal_pass_route::raw_ring)), "raw_ring");
     EXPECT_EQ(std::string(scal_pass_route_name(scal_pass_route::vendor)), "vendor");
 
-    unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     std::string        err;
     scal_tpc_pass_plan plan;
@@ -1386,13 +1387,13 @@ TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToRawRing) {
     EXPECT_GT(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
 
     // an unknown value is a named warning + the raw ring, never vendor
-    setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "bogus", 1);
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "bogus", 1);
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     scal_tpc_pass_plan plan2;
     err.clear();
     ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan2)) << err;
     EXPECT_EQ(plan2.route, scal_pass_route::raw_ring);
-    unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
 }
 
@@ -1414,12 +1415,12 @@ TEST_F(ScalStreamTest, ScalTpcPassVendorRouteRefusesWithoutShim) {
     opts.recipe_base_va = cb_va;
     opts.list_home      = scal_pass_list_home::ecb_area;  // isolate the vendor refusal
 
-    setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "vendor", 1);
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "vendor", 1);
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     std::string        err;
     scal_tpc_pass_plan plan;
     EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan));
-    unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
 
     EXPECT_NE(err.find("vendor route"), std::string::npos) << err;

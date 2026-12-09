@@ -25,6 +25,7 @@
 // per-op launch sequence (TCL writes + CP_DMA + SOB). Numeric ADD execution
 // stays card-only by design — the stub deliberately does not model TPCs.
 
+#include "knob_env.h"
 #include "../gaudi-launch.h"
 
 // h237: gaudi_build() is a header template over real ggml_tensor operands;
@@ -124,24 +125,24 @@ TEST(GaudiSoAddr, PerPartitionSlotsAreDistinctPerDcore) {
 class HlthunkLauncherTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
-        setenv("GGML_GAUDI_KERNEL_PATH", GAUDI_KERNEL_ELF_DIR, 1);
+        env_writer::setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
+        env_writer::setenv("GGML_GAUDI_KERNEL_PATH", GAUDI_KERNEL_ELF_DIR, 1);
         // These cases pin the per-op CS path (one submit + wait per launch, one
         // SB marker per partition, one staging copy per launch). The S11 batch
         // pass is the launcher's default since 2026-10-28 and defers the submit
         // to synchronize(), so opt out explicitly here.
-        setenv("GGML_GAUDI_BATCH", "0", 1);
+        env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
         // h455: the kernel-ELF/LUT cache is now per-fd and process-wide, and
         // every stub launcher in this file reports the same fd. A shared cache
         // would let an earlier test's upload satisfy a later test, which is why
         // the "uploads once" assertions need the per-launcher cache. This is
         // the same knob the card A/B uses as its control.
-        setenv("GGML_GAUDI_KERNEL_CACHE", "0", 1);
+        env_writer::setenv("GGML_GAUDI_KERNEL_CACHE", "0", 1);
         // ... and they pin the partition *mechanism*, so the S13 chunk diet
         // (which scales the partition count down for elementwise kernels) is
         // off here: the policy is measured on the card, its mechanics are what
         // these cases assert.
-        setenv("GGML_GAUDI_MIN_ITEMS_PER_PART", "0", 1);
+        env_writer::setenv("GGML_GAUDI_MIN_ITEMS_PER_PART", "0", 1);
         ASSERT_TRUE(gaudi_hlthunk_load());
 
         if (!journal.count) {
@@ -288,7 +289,7 @@ static uint32_t expected_kernel_text_size() {
 TEST_F(HlthunkLauncherTest, LaunchSequenceJournaledAndUploadHappensOnce) {
     // single-CTA form: one CB per launch(), which the journal contract below
     // asserts. Partitioning is covered by PartitionedLaunchUsesOneCbPerTpc.
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
 
@@ -417,7 +418,7 @@ TEST(LaunchForm, ScalPassDefaultIsVendorAndDefaultRestoresOurs) {
 
     // (a) knob unset, scal-pass default NOT armed -> today's bytes, unchanged.
     tpc::tpc_launch_form_reset_for_test();
-    unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
     const tpc::tpc_launch_form_state lf_ours = tpc::tpc_launch_form();
     ASSERT_TRUE(lf_ours.ok);
     EXPECT_EQ(lf_ours.form, 0u) << "unset + not armed must resolve to our form";
@@ -427,7 +428,7 @@ TEST(LaunchForm, ScalPassDefaultIsVendorAndDefaultRestoresOurs) {
 
     // reference: the explicit vendor form.
     tpc::tpc_launch_form_reset_for_test();
-    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor", 1);
     ASSERT_EQ(tpc::tpc_launch_form().form, 1u);
     const std::vector<uint8_t> vendor_bytes = launch_form_build(kernel_va);
     ASSERT_EQ(vendor_bytes.size(), ours.size() + 16u * sizeof(packet_wreg32))
@@ -449,7 +450,7 @@ TEST(LaunchForm, ScalPassDefaultIsVendorAndDefaultRestoresOurs) {
 
     // (c) explicit "default" WITH the scal-pass default armed -> today's bytes.
     tpc::tpc_launch_form_reset_for_test();
-    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "default", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "default", 1);
     tpc::tpc_arm_scal_pass_default(true);
     EXPECT_EQ(tpc::tpc_launch_form().form, 0u)
         << "\"default\" must restore our form even under the scal pass";
@@ -457,7 +458,7 @@ TEST(LaunchForm, ScalPassDefaultIsVendorAndDefaultRestoresOurs) {
 
     // (b) knob unset + scal-pass default armed -> the explicit vendor bytes.
     tpc::tpc_launch_form_reset_for_test();
-    unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
     tpc::tpc_arm_scal_pass_default(true);
     const tpc::tpc_launch_form_state lf_armed = tpc::tpc_launch_form();
     ASSERT_TRUE(lf_armed.ok);
@@ -467,7 +468,7 @@ TEST(LaunchForm, ScalPassDefaultIsVendorAndDefaultRestoresOurs) {
 
     // (d) an unknown value still refuses: ok == false and no bytes are emitted.
     tpc::tpc_launch_form_reset_for_test();
-    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "bogus", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "bogus", 1);
     EXPECT_FALSE(tpc::tpc_launch_form().ok);
     cb::builder refused;
     const tpc::desc d = launch_form_test_desc();
@@ -476,7 +477,7 @@ TEST(LaunchForm, ScalPassDefaultIsVendorAndDefaultRestoresOurs) {
 
     // restore the process-wide state for any test that runs after this one.
     tpc::tpc_launch_form_reset_for_test();
-    unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
 }
 
 // h1326: the two class-scoped vendor forms. Each is byte-identical to the
@@ -488,7 +489,7 @@ TEST(LaunchForm, VendorWaitAndVendorOpScopeThePrefixToTheirClass) {
 
     // reference: the base vendor form, role-independent.
     tpc::tpc_launch_form_reset_for_test();
-    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor", 1);
     const std::vector<uint8_t> vendor_sync = launch_form_build(kernel_va, tpc::program_role::sync);
     const std::vector<uint8_t> vendor_op   = launch_form_build(kernel_va, tpc::program_role::op);
     ASSERT_EQ(vendor_sync, vendor_op) << "the base vendor form must not depend on the role";
@@ -502,7 +503,7 @@ TEST(LaunchForm, VendorWaitAndVendorOpScopeThePrefixToTheirClass) {
 
     // vendor_wait: the prefix on the sync class only.
     tpc::tpc_launch_form_reset_for_test();
-    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_wait", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_wait", 1);
     ASSERT_TRUE(tpc::tpc_launch_form().ok);
     EXPECT_EQ(tpc::tpc_launch_form().form, 3u);
     EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::sync), vendor_sync)
@@ -512,7 +513,7 @@ TEST(LaunchForm, VendorWaitAndVendorOpScopeThePrefixToTheirClass) {
 
     // vendor_op: the mirror.
     tpc::tpc_launch_form_reset_for_test();
-    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_op", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_op", 1);
     ASSERT_TRUE(tpc::tpc_launch_form().ok);
     EXPECT_EQ(tpc::tpc_launch_form().form, 4u);
     EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::op), vendor_op)
@@ -522,13 +523,13 @@ TEST(LaunchForm, VendorWaitAndVendorOpScopeThePrefixToTheirClass) {
 
     // an explicit new value still wins over the armed scal-pass default.
     tpc::tpc_launch_form_reset_for_test();
-    setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_wait", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_wait", 1);
     tpc::tpc_arm_scal_pass_default(true);
     EXPECT_EQ(tpc::tpc_launch_form().form, 3u) << "an explicit value must beat the armed default";
 
     // restore the process-wide state for any test that runs after this one.
     tpc::tpc_launch_form_reset_for_test();
-    unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
 }
 
 TEST_F(HlthunkLauncherTest, UnknownKernelFailsCleanly) {
@@ -546,7 +547,7 @@ TEST_F(HlthunkLauncherTest, UnknownKernelFailsCleanly) {
 // core does it (one CB per TPC, tid_base = slice start). The stub's device has
 // no partition cap, so GGML_GAUDI_TPC_PARTS is the deterministic input here.
 TEST_F(HlthunkLauncherTest, PartitionedLaunchUsesOneCbPerTpc) {
-    setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
 
@@ -578,7 +579,7 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchUsesOneCbPerTpc) {
     EXPECT_EQ(launches, 2u) << "one CB per TPC partition";
     EXPECT_EQ(q20, 1u) << "partition 0 runs on TPC0 (qid 20)";
     EXPECT_EQ(q24, 1u) << "partition 1 runs on TPC1 (qid 24)";
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 // A launch CB must carry NO sync-object update at all. The descriptor's SO
@@ -591,7 +592,7 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchUsesOneCbPerTpc) {
 // (msg_short mode 0 is not "set") — is gone. Nothing in a launch CB may write
 // a sync object, or the counter comes back.
 TEST_F(HlthunkLauncherTest, LaunchCbWritesNoSyncObject) {
-    setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
 
@@ -620,14 +621,14 @@ TEST_F(HlthunkLauncherTest, LaunchCbWritesNoSyncObject) {
     ASSERT_EQ(l->launch(d), 0);
     EXPECT_EQ(launch_msg_short(), 0u) << "a partition CB must not update an SOB";
 
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 // H4 Phase 1 (S1/S3): a partitioned launch is ONE CS — both TPC chunks share
 // a seq with chunk_count 2 — and ONE staging LIN_DMA covers both slots (the
 // old form paid one PDMA CS per partition).
 TEST_F(HlthunkLauncherTest, PartitionedLaunchIsOneCsOneStagingCopy) {
-    setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
 
@@ -674,7 +675,7 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchIsOneCsOneStagingCopy) {
     EXPECT_EQ(seqs[0], seqs[1]) << "S1: the partitions are chunks of one CS";
     EXPECT_EQ(group_stage, 1u) << "S3: one staging copy for all partitions";
     EXPECT_EQ(other_lin, 1u) << "kernel ELF still uploads once";
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 // S8/S11-lite: pipeline mode submits without waiting; each in-flight launch
@@ -682,7 +683,7 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchIsOneCsOneStagingCopy) {
 // and synchronize() drains the queue. A shared slot would let the next launch
 // overwrite a CB the QMAN has not executed yet.
 TEST_F(HlthunkLauncherTest, PipelinedLaunchesUseDistinctSramSlots) {
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
 
@@ -715,7 +716,7 @@ TEST_F(HlthunkLauncherTest, PipelinedLaunchesUseDistinctSramSlots) {
     }
     ASSERT_EQ(stage_dsts.size(), 2u) << "one staging copy per launch";
     EXPECT_NE(stage_dsts[0], stage_dsts[1]) << "pipelined launches must not share an SRAM slot";
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 TEST_F(HlthunkLauncherTest, SteadyStateLaunchDoesNoHostRemap) {
@@ -724,7 +725,7 @@ TEST_F(HlthunkLauncherTest, SteadyStateLaunchDoesNoHostRemap) {
     // staging source and a scratch CB per launch — 384 us of a 700 us launch at
     // N=K=4096. The staging image and its LIN_DMA CB are now allocated once and
     // stay mapped, so a warm launch must not touch either ioctl at all.
-    setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
 
@@ -765,7 +766,7 @@ TEST_F(HlthunkLauncherTest, SteadyStateLaunchDoesNoHostRemap) {
     EXPECT_EQ(t.unmap_stage.n, 1u) << "the staging image mapping";
     EXPECT_EQ(t.unmap_cb.n, 1u) << "its LIN_DMA command buffer";
 
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 // S26 item 0: a launch's completion value is (generation << 8) | index, and
@@ -939,13 +940,13 @@ struct cb_dump_env {
             dir = p;
         }
         if (!dir.empty()) {
-            setenv("GGML_GAUDI_CB_DUMP", dir.c_str(), 1);
-            setenv("GGML_GAUDI_CB_DUMP_MAX", "16", 1);  // <= 4 dumps per case
+            env_writer::setenv("GGML_GAUDI_CB_DUMP", dir.c_str(), 1);
+            env_writer::setenv("GGML_GAUDI_CB_DUMP_MAX", "16", 1);  // <= 4 dumps per case
         }
     }
     ~cb_dump_env() {
-        unsetenv("GGML_GAUDI_CB_DUMP");
-        unsetenv("GGML_GAUDI_CB_DUMP_MAX");
+        env_writer::unsetenv("GGML_GAUDI_CB_DUMP");
+        env_writer::unsetenv("GGML_GAUDI_CB_DUMP_MAX");
         if (dir.empty()) {
             return;
         }
@@ -983,7 +984,7 @@ static gaudi_launch_desc add_desc_u32() {
 // the t<n..n+2> lines would then carry tensor_desc{} -- base/config/dim0 all
 // zero -- instead of the caller's records.
 TEST_F(HlthunkLauncherTest, SyncTagRecordsLandInTheCb) {
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
     cb_dump_env dump("land");
     ASSERT_FALSE(dump.dir.empty()) << "mkdtemp failed";
 
@@ -1017,11 +1018,11 @@ TEST_F(HlthunkLauncherTest, SyncTagRecordsLandInTheCb) {
     EXPECT_EQ(t.t[5].base, 0xB0002000ull) << "rec[2].va";
     EXPECT_EQ(t.t[5].dim0, 32u) << "rec[2].elems";
     EXPECT_EQ(t.t[5].config, 0x100u) << "rec[2].es = 1";
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 TEST_F(HlthunkLauncherTest, SyncTagEmptyRecordsStayEmpty) {
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
     cb_dump_env dump("empty");
     ASSERT_FALSE(dump.dir.empty()) << "mkdtemp failed";
 
@@ -1047,14 +1048,14 @@ TEST_F(HlthunkLauncherTest, SyncTagEmptyRecordsStayEmpty) {
     EXPECT_EQ(t.t[5].base, 0u) << "r >= n_records stays tensor_desc{}";
     EXPECT_EQ(t.t[5].config, 0u);
     EXPECT_EQ(t.t[5].dim0, 0u);
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 // h234's contract: mode 0 is the launcher's own policy, whatever the other
 // sync fields say. The CB must stay byte-identical to a no-tag launch and the
 // dump must not bind the three records.
 TEST_F(HlthunkLauncherTest, SyncTagModeZeroKeepsTheCbByteIdentical) {
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
     cb_dump_env dump("identity");
     ASSERT_FALSE(dump.dir.empty()) << "mkdtemp failed";
 
@@ -1084,7 +1085,7 @@ TEST_F(HlthunkLauncherTest, SyncTagModeZeroKeepsTheCbByteIdentical) {
     ASSERT_TRUE(parse_cb_dump_txt(cb_dump_path(dump.dir, 1, 0, "txt"), t));
     EXPECT_EQ(t.records, 3u) << "mode 0 never appends the three records";
     EXPECT_EQ(t.off_pub, 0u) << "off_pub is only set when the records are bound";
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 // patch_carry 0/1. The carry is the word the SAME partition published on its
@@ -1097,7 +1098,7 @@ TEST_F(HlthunkLauncherTest, SyncTagModeZeroKeepsTheCbByteIdentical) {
 // is 4. patch_carry=1 writes make_tensor_1d(carry,1,4) at tensor_off(n_tensors
 // + 2) (:1350-1359); patch_carry=0 leaves the tag's rec[2] (0xB0002000).
 TEST_F(HlthunkLauncherTest, SyncTagPatchCarryFollowsTheFlag) {
-    setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "2", 1);
 
     {
         cb_dump_env dump("carry1");
@@ -1149,7 +1150,7 @@ TEST_F(HlthunkLauncherTest, SyncTagPatchCarryFollowsTheFlag) {
         EXPECT_EQ(bin_u64(cb, t.off_pub), 0xB0002000ull)
             << "patch_carry=0 must leave the caller's rec[2] in the CB";
     }
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 // The CB bytes are the build key's proxy: key_nt = n_tensors + 3 when the tag
@@ -1157,7 +1158,7 @@ TEST_F(HlthunkLauncherTest, SyncTagPatchCarryFollowsTheFlag) {
 // build_cache_material (:1222/:2294), so a record change must move the CB and
 // an identical descriptor must reproduce it. (The key VALUE is not exposed.)
 TEST_F(HlthunkLauncherTest, SyncTagCbDiscriminatesOnARecord) {
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
     cb_dump_env dump("key");
     ASSERT_FALSE(dump.dir.empty()) << "mkdtemp failed";
 
@@ -1187,7 +1188,7 @@ TEST_F(HlthunkLauncherTest, SyncTagCbDiscriminatesOnARecord) {
     ASSERT_EQ(cb0.size(), cb2.size());
     EXPECT_NE(0, memcmp(cb0.data(), cb2.data(), cb0.size()))
         << "a single record change must move the CB bytes (the key input)";
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 // h243 Item 1: the operand cap is the caller's array, not the hardware's 16.
@@ -1202,7 +1203,7 @@ TEST_F(HlthunkLauncherTest, SyncTagCbDiscriminatesOnARecord) {
 // 13-operand descriptor would fall through the check, read past the caller's
 // 12-entry tensors[] in the entry copy, and return 0.
 TEST_F(HlthunkLauncherTest, LaunchRejectsOperandsPastTheCallerArray) {
-    setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
 
@@ -1246,7 +1247,7 @@ TEST_F(HlthunkLauncherTest, LaunchRejectsOperandsPastTheCallerArray) {
         EXPECT_EQ(l->launch(d), -1)
             << (GAUDI_MAX_TENSORS + 1) << " operands read past the caller's tensors[] array";
     }
-    unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
 }
 
 // ---------------------------------------------------------------------------

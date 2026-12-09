@@ -28,6 +28,7 @@
 // under test too. Linux-only (procfs + mmap stub) — runs in the builder
 // container under GGML_GAUDI_TESTS.
 
+#include "knob_env.h"
 #include "../gaudi-hlthunk-shim.h"
 #include "../test_stubs/hlthunk_stub_journal.h"
 // vendored HabanaLabs uapi layout: anonymous struct/union members trip
@@ -78,7 +79,7 @@ struct stub_journal_api {
 class ShimCsTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1 /* overwrite */);
+        env_writer::setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1 /* overwrite */);
         ASSERT_TRUE(gaudi_hlthunk_load()) << "stub module: " << stub_module_path();
         ASSERT_TRUE(gaudi_hlthunk_is_stub());
 

@@ -7,12 +7,11 @@
 // reads it on per-op and per-pass paths (launch(), batch_flush(), the claim
 // functions), so that scan was paid dozens of times per op.
 //
-// The map is rebuilt whenever the `environ` pointer array differs from the
-// copy taken when it was built. setenv / unsetenv / putenv each change at
-// least one pointer in that array, so the getter stays LIVE: code that changes
-// the environment after the first read (the launcher's own GAUDI_SUBMIT
-// default, a host test, a bring-up rung) is still seen, and nothing has to be
-// reset.
+// The map is built once, in the constructor, and a read is a plain lookup. The
+// environment cannot change during a run, so nothing is revalidated. A host
+// test or a bring-up rung that changes it in-process goes through `env_writer`
+// in tests/knob_env.h, the only code allowed to mutate the view. The launcher's
+// own GAUDI_SUBMIT default is a libc setenv; nothing reads it through this map.
 //
 // Keys and values are views into the environment's own NAME=VALUE strings, so a
 // lookup allocates nothing. Header-only, so any file can ask for a value
@@ -20,9 +19,9 @@
 // through libc getenv (GAUDI_SUBMIT in the session) stays on libc getenv.
 
 #include <cstddef>
+#include <cstdlib>
 #include <string_view>
 #include <unordered_map>
-#include <vector>
 
 #if defined(_WIN32)
 #    include <stdlib.h>  // _get_environ
@@ -57,38 +56,33 @@ class env_snapshot {
 
     // The value of `name`, or nullptr when it is unset. An empty value ("NAME=")
     // reads as "" exactly as getenv returns it.
-    const char * find(const char * name) {
-        char ** env = gaudi_environ();
-        if (!same_array(env)) {
-            rebuild(env);
-        }
+    const char * find(const char * name) const {
         const auto it = entries_.find(std::string_view(name));
         return it == entries_.end() ? nullptr : it->second.data();
     }
 
-  private:
-    env_snapshot() = default;
-
-    // True when `env` is the same array, entry for entry, the map was built
-    // from. Any setenv / unsetenv / putenv breaks this.
-    bool same_array(char ** env) const {
-        if (env == nullptr) {
-            return seen_.empty();
-        }
-        size_t i = 0;
-        for (; env[i] != nullptr; ++i) {
-            if (i >= seen_.size() || seen_[i] != env[i]) {
-                return false;
-            }
-        }
-        return i == seen_.size();
+  protected:
+    // For a writer in test scope (tests/knob_env.h): the only way to change the
+    // environment in-process and have find() see it. Static because a derived
+    // class may not call a protected non-static member through a base object;
+    // they act on the one instance, from inside the view.
+    static void set(const char * name, const char * value, int overwrite) {
+        ::setenv(name, value, overwrite);
+        instance().reset();
     }
 
-    void rebuild(char ** env) {
-        seen_.clear();
+    static void unset(const char * name) {
+        ::unsetenv(name);
+        instance().reset();
+    }
+
+  private:
+    env_snapshot() { reset(); }
+
+    // Rebuild the map from the environment as it is now.
+    void reset() {
         entries_.clear();
-        for (char ** e = env; e != nullptr && *e != nullptr; ++e) {
-            seen_.push_back(*e);
+        for (char ** e = gaudi_environ(); e != nullptr && *e != nullptr; ++e) {
             const std::string_view entry(*e);
             const size_t           eq = entry.find('=');
             if (eq == std::string_view::npos || eq == 0) {
@@ -99,8 +93,7 @@ class env_snapshot {
         }
     }
 
-    std::vector<const char *>                              seen_;     // the array the map was built from
-    std::unordered_map<std::string_view, std::string_view> entries_;  // name -> value, views into `seen_`
+    std::unordered_map<std::string_view, std::string_view> entries_;
 };
 
 }  // namespace ggml::gaudi

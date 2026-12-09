@@ -25,6 +25,7 @@
 // allocation and submission (journaled by the stub), and the LIN_DMA copy
 // path that backs device set/get_tensor. Linux-only (procfs + stub module).
 
+#include "knob_env.h"
 #include "../gaudi-hlthunk-session.h"
 
 #include "../gaudi-cb.h"
@@ -82,7 +83,7 @@ struct stub_journal_api {
 class SessionTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
+        env_writer::setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
         ASSERT_TRUE(gaudi_hlthunk_load());
 
         if (fd < 0) {
@@ -143,13 +144,13 @@ struct env_guard {
         if (had) {
             old = p;
         }
-        setenv(n, v, 1);
+        env_writer::setenv(n, v, 1);
     }
     ~env_guard() {
         if (had) {
-            setenv(name, old.c_str(), 1);
+            env_writer::setenv(name, old.c_str(), 1);
         } else {
-            unsetenv(name);
+            env_writer::unsetenv(name);
         }
     }
 };
@@ -236,7 +237,7 @@ TEST_F(SessionTest, AllocCbSubmitsJournaledPayload) {
 }
 
 TEST_F(SessionTest, LegacyTransportSubmitsDirectChunks) {
-    setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
     hlthunk_session s;
     ASSERT_TRUE(s.attach(SessionTest::fd));
 
@@ -261,7 +262,7 @@ TEST_F(SessionTest, LegacyTransportSubmitsDirectChunks) {
     EXPECT_EQ(e->cb_size, b.bytes().size());  // no completion tail appended
     s.free_cb(cb);
 
-    unsetenv("GAUDI_SUBMIT");
+    env_writer::unsetenv("GAUDI_SUBMIT");
 }
 
 // H4 Phase 1 (S1): one CS, N device-resident chunks on different queues —
@@ -494,8 +495,8 @@ TEST_F(SessionTest, H1311CopyPathsKnobOnLegacyInFreshProcess) {
     ASSERT_GE(pid, 0);
     if (pid == 0) {
         // child: fresh process, the knob latch takes ON, output captured for the parent
-        setenv("GGML_GAUDI_SCAL_COPY", "1", 1);
-        setenv("H1311_COPY_CHILD", "1", 1);
+        env_writer::setenv("GGML_GAUDI_SCAL_COPY", "1", 1);
+        env_writer::setenv("H1311_COPY_CHILD", "1", 1);
         const int out = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (out >= 0) {
             dup2(out, STDOUT_FILENO);
