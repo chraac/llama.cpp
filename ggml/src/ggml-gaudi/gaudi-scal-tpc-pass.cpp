@@ -78,6 +78,13 @@ struct scal_pass_timing_state {
     scal_pass_timing_bucket stage;
     scal_pass_timing_bucket submit;
     scal_pass_timing_bucket wait_prev;
+    // h1331: the host time around the unit, so the gap between two launches
+    // splits. prep: the launcher, from the wait for the previous pass
+    // returning to the unit call. unit: the whole scal_tpc_pass_submit call.
+    // tail: the launcher, from the unit returning to the pass row's stamp.
+    scal_pass_timing_bucket prep;
+    scal_pass_timing_bucket unit;
+    scal_pass_timing_bucket tail;
     uint64_t                passes   = 0;
     uint64_t                programs = 0;
 };
@@ -853,6 +860,18 @@ void scal_pass_timing_add_wait_prev(double us) {
     scal_pass_timing_add(&g_scal_pass_timing.wait_prev, us);
 }
 
+void scal_pass_timing_add_prep(double us) {
+    scal_pass_timing_add(&g_scal_pass_timing.prep, us);
+}
+
+void scal_pass_timing_add_unit(double us) {
+    scal_pass_timing_add(&g_scal_pass_timing.unit, us);
+}
+
+void scal_pass_timing_add_tail(double us) {
+    scal_pass_timing_add(&g_scal_pass_timing.tail, us);
+}
+
 void scal_pass_timing_dump() {
     if (!scal_pass_timing_enabled() || g_scal_pass_timing.passes == 0) {
         return;
@@ -861,10 +880,14 @@ void scal_pass_timing_dump() {
     const double                    exposed_us = t.stage.sum_us + t.submit.sum_us;
     std::fprintf(stderr,
                  "[scal-pass-timing] passes=%llu build_us=%.0f stage_us=%.0f submit_us=%.0f exposed_us=%.0f "
-                 "wait_prev_us=%.0f | max: build=%.0f stage=%.0f submit=%.0f wait_prev=%.0f | programs=%llu\n",
+                 "wait_prev_us=%.0f | max: build=%.0f stage=%.0f submit=%.0f wait_prev=%.0f | programs=%llu "
+                 "prep_us=%.0f unit_us=%.0f tail_us=%.0f prep_n=%llu unit_n=%llu tail_n=%llu "
+                 "| max: prep=%.0f unit=%.0f tail=%.0f\n",
                  (unsigned long long) t.passes, t.build.sum_us, t.stage.sum_us, t.submit.sum_us, exposed_us,
                  t.wait_prev.sum_us, t.build.max_us, t.stage.max_us, t.submit.max_us, t.wait_prev.max_us,
-                 (unsigned long long) t.programs);
+                 (unsigned long long) t.programs, t.prep.sum_us, t.unit.sum_us, t.tail.sum_us,
+                 (unsigned long long) t.prep.count, (unsigned long long) t.unit.count,
+                 (unsigned long long) t.tail.count, t.prep.max_us, t.unit.max_us, t.tail.max_us);
 }
 
 bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,

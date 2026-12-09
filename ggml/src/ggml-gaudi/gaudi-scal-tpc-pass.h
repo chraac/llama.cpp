@@ -338,6 +338,10 @@ void scal_pass_timing_add_build(double us);
 void scal_pass_timing_add_stage(double us);
 void scal_pass_timing_add_submit(double us, uint32_t programs);
 void scal_pass_timing_add_wait_prev(double us);
+// h1331: the host time around the unit (see scal_pass_timing_state).
+void scal_pass_timing_add_prep(double us);
+void scal_pass_timing_add_unit(double us);
+void scal_pass_timing_add_tail(double us);
 void scal_pass_timing_dump();
 
 // h1322 lever A: GGML_GAUDI_SCAL_PASS_TRACE gates the launcher's per-pass

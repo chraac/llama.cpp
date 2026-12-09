@@ -6519,7 +6519,18 @@ class hlthunk_launcher final : public launcher {
         opts.timeout_us     = 0;
         scal_tpc_pass_plan plan{};
         std::string        err;
-        if (!scal_tpc_pass_submit(session_->fd(), chunks.data(), chunks.size(), opts, &err, &plan)) {
+        const bool timing = scal_pass_timing_enabled();
+        if (timing) {
+            scal_pass_timing_add_prep(
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - pass_pre_t0_).count());
+        }
+        const auto unit_t0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool submitted = scal_tpc_pass_submit(session_->fd(), chunks.data(), chunks.size(), opts, &err, &plan);
+        if (timing) {
+            scal_pass_timing_add_unit(
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - unit_t0).count());
+        }
+        if (!submitted) {
             GGML_LOG_ERROR("ggml-gaudi: scal-pass: submit refused (pass %llu, %zu chunks): %s\n",
                            (unsigned long long) batch_passes_, chunks.size(),
                            err.empty() ? "(no reason reported)" : err.c_str());
@@ -6673,6 +6684,11 @@ class hlthunk_launcher final : public launcher {
         // flight and so needs no cross-pass dependency edge. The ring clear
         // also belongs here: it rewrites words a running pass may still be
         // waiting on.
+        // h1331: the pass's own host time around the unit, under the same flag
+        const bool pass_timing = scal_pass && scal_pass_timing_enabled();
+        if (pass_timing) {
+            pass_pre_t0_ = std::chrono::steady_clock::now();
+        }
         if (batch_pipe_) {
             // h1320 Item 3: the previous pass's retirement — the host wait for
             // the pass before this one — timed under GGML_GAUDI_SCAL_PASS_TIMING
@@ -6687,6 +6703,7 @@ class hlthunk_launcher final : public launcher {
                 scal_pass_timing_add_wait_prev(
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - wait_t0)
                         .count());
+                pass_pre_t0_ = std::chrono::steady_clock::now();  // h1331: prep starts when the wait returns
             }
             if (!waited) {
                 return -1;
@@ -6927,6 +6944,9 @@ class hlthunk_launcher final : public launcher {
                 // is {0, n_chunks}; the unit reproduces the legacy per-queue
                 // order across program-ordered per-launch dispatches.
                 ok = scal_pass_submit_chunks();
+                if (pass_timing) {
+                    pass_submit_done_ = std::chrono::steady_clock::now();
+                }
             } else {
                 size_t dw_cursor = 0;
                 for (size_t i = 0; i + 1 < cuts.size() && ok; i++) {
@@ -7124,6 +7144,11 @@ class hlthunk_launcher final : public launcher {
                     }
                     usleep((useconds_t) (order_poll_ms_ * 1000));
                 }
+            }
+            if (pass_timing) {
+                scal_pass_timing_add_tail(
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - pass_submit_done_)
+                        .count());
             }
             batch_pass_t0_     = prof_now_us();
             batch_pass_ops_    = (long) batch_ops_;
@@ -7664,6 +7689,8 @@ class hlthunk_launcher final : public launcher {
     uint64_t                        drains_       = 0;     // host copies that had to drain (debug_dump)
     // profiler bookkeeping for a pass span that closes at the deferred wait
     double   batch_pass_t0_     = 0.0;
+    std::chrono::steady_clock::time_point pass_pre_t0_;        // h1331: timing only
+    std::chrono::steady_clock::time_point pass_submit_done_;   // h1331: timing only
     long     batch_pass_ops_    = 0;
     long     batch_pass_chunks_ = 0;
     // h28: chunk census for the S23 carrier work — every chunk pushed, and the
