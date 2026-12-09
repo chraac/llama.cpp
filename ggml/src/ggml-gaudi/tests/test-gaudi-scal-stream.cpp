@@ -640,10 +640,10 @@ TEST_F(ScalStreamTest, ScalTpcPassSplitIgnoresRoundMarks) {
     EXPECT_EQ(grouping[0], (std::vector<uint32_t>{ 0, 1 }));  // both waits, nothing else
 }
 
-// h1331 (c): the merge rounding. The flagged waits keep the old rule among
-// themselves in their own leading lists; every chunk after them goes into one
-// merged list, engine repeats allowed, in array order, cut at the list's 30-
-// descriptor budget. An engine's descriptors are never out of array order.
+// h1331 (c): the one-op-carrier shape. The waits lead the array, so the
+// segment-wise merge gives them one list and the chunks after them one merged
+// list (engine repeats allowed, array order), cut at the list's 30-descriptor
+// budget. An engine's descriptors are never out of array order.
 TEST_F(ScalStreamTest, ScalTpcPassMergePutsWaitsFirstAndCutsAtTheDescriptorBudget) {
     constexpr uint64_t base = 0x10000u;
     // two leading waits on distinct engines (one wait list) + 35 non-wait
@@ -716,6 +716,80 @@ TEST_F(ScalStreamTest, ScalTpcPassMergePutsWaitsFirstAndCutsAtTheDescriptorBudge
                                                  &err)) << err;
     EXPECT_EQ(plain_plan.n_lists, 1u);
     EXPECT_EQ(plain_plan.n_descriptors, 3u);
+}
+
+// h1331 (c2): the product carrier's shape. Its wait chunks sit BETWEEN ops, not
+// at the front, so the merge is segment-wise: each wait opens its own list, the
+// chunks after it up to the next wait merge into one list, and no chunk is
+// MOVED (the lists concatenated in order are 0..n-1). Split on the same array
+// is today's rule and differs.
+TEST_F(ScalStreamTest, ScalTpcPassMergeKeepsInterleavedWaitsInPlace) {
+    constexpr uint64_t base = 0x10000u;
+    // op(e0), op(e5), WAIT(e9), op(e9), op(e5), WAIT(e7), op(e7), closer(e0)
+    const std::vector<uint32_t> tpc_in = { 0, 5, 9, 9, 5, 7, 7, 0 };
+    const std::vector<uint32_t> flags  = { 0, 0, SCAL_PASS_CHUNK_BEGINS_ROUND, 0, 0,
+                                           SCAL_PASS_CHUNK_BEGINS_ROUND, 0, 0 };
+    std::vector<scal_pass_chunk> chunks(tpc_in.size());
+    for (size_t i = 0; i < tpc_in.size(); i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(tpc_in[i]), flags[i] };
+    }
+
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;
+    opts.rounding       = scal_pass_rounding::merge;
+
+    std::vector<uint8_t> area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks.data(), chunks.size(), opts, area.data(),
+                                                 (uint32_t) area.size(), 0x90010000u, program.data(),
+                                                 (uint32_t) program.size(), &plan, &err)) << err;
+
+    // [op op] [wait] [op op] [wait] [op closer]
+    ASSERT_EQ(plan.n_lists, 5u);
+    const auto grouping = grouping_from_area(area, plan.n_lists);
+    ASSERT_EQ(grouping.size(), 5u);
+    EXPECT_EQ(grouping[0], (std::vector<uint32_t>{ 0, 1 }));
+    EXPECT_EQ(grouping[1], (std::vector<uint32_t>{ 2 }));
+    EXPECT_EQ(grouping[2], (std::vector<uint32_t>{ 3, 4 }));
+    EXPECT_EQ(grouping[3], (std::vector<uint32_t>{ 5 }));
+    EXPECT_EQ(grouping[4], (std::vector<uint32_t>{ 6, 7 }));
+
+    // no chunk is moved: the lists concatenated in order are 0..n-1
+    std::vector<uint32_t> flat, want;
+    for (const auto & l : grouping) {
+        flat.insert(flat.end(), l.begin(), l.end());
+    }
+    for (uint32_t i = 0; i < (uint32_t) tpc_in.size(); i++) {
+        want.push_back(i);
+    }
+    EXPECT_EQ(flat, want);
+
+    // no list mixes a wait with a non-wait; per-engine order is the array order
+    std::vector<int> last_chunk_for_tpc(24, -1);
+    for (uint32_t l = 0; l < grouping.size(); l++) {
+        bool has_wait = false, has_plain = false;
+        for (uint32_t i : grouping[l]) {
+            ((flags[i] & SCAL_PASS_CHUNK_BEGINS_ROUND) != 0 ? has_wait : has_plain) = true;
+            EXPECT_GT((int) i, last_chunk_for_tpc[tpc_in[i]])
+                << "engine " << tpc_in[i] << " chunk " << i << " after " << last_chunk_for_tpc[tpc_in[i]];
+            last_chunk_for_tpc[tpc_in[i]] = (int) i;
+        }
+        EXPECT_FALSE(has_wait && has_plain) << "list " << l << " mixes a wait with a non-wait";
+    }
+
+    // split on the same array is today's rule and differs: {0,1,2} {3,4,5} {6,7}
+    scal_pass_opts split_opts = opts;
+    split_opts.rounding       = scal_pass_rounding::split;
+    std::vector<uint8_t> split_area(16384, 0);
+    scal_tpc_pass_plan   split_plan;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks.data(), chunks.size(), split_opts, split_area.data(),
+                                                 (uint32_t) split_area.size(), 0x90010000u, program.data(),
+                                                 (uint32_t) program.size(), &split_plan, &err)) << err;
+    const auto split_grouping = grouping_from_area(split_area, split_plan.n_lists);
+    EXPECT_EQ(split_grouping, lists_from_list_of(old_rule_list_of(tpc_in)));
+    EXPECT_NE(split_grouping, grouping);
 }
 
 // h1331 (d): GGML_GAUDI_SCAL_PASS_ROUNDING's parse, through the test-scope

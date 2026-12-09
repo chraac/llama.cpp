@@ -6530,8 +6530,9 @@ class hlthunk_launcher final : public launcher {
     // saturates the 15-bit object and resets the device), so there is no SO
     // delta to poll and the unit is submitted with expected_delta == 0.
     // h1331: the chunks that begin a round carry SCAL_PASS_CHUNK_BEGINS_ROUND
-    // (from batch_wait_at_); GGML_GAUDI_SCAL_PASS_ROUNDING=merge folds the op
-    // round, the publish round and the closer into one list under them.
+    // (from batch_wait_at_); GGML_GAUDI_SCAL_PASS_ROUNDING=merge runs them
+    // segment-wise: each flagged wait opens a list and the chunks after it up
+    // to the next wait (op round, publish round, closer) merge into one list.
     bool scal_pass_submit_chunks() {
         std::vector<scal_pass_chunk> chunks;
         chunks.reserve(batch_chunks_.size());
@@ -6541,8 +6542,7 @@ class hlthunk_launcher final : public launcher {
         // h1331: mark the chunks that begin a round with the parallel record the
         // launcher kept as they were pushed. Nothing about a chunk's bytes or its
         // position in this array changes; the default `split` rounding ignores
-        // the flags, and `merge` uses them to lift the leading waits into their
-        // own lists.
+        // the flags, and `merge` uses them to open a list at each wait.
         for (uint32_t i : batch_wait_at_) {
             if (i < chunks.size()) {
                 chunks[i].flags |= SCAL_PASS_CHUNK_BEGINS_ROUND;

@@ -133,9 +133,10 @@ class scal_pass_knobs {
 
     // h1331: GGML_GAUDI_SCAL_PASS_ROUNDING selects the grouping rule. Unset,
     // empty, exactly "split" or exactly "0" -> split (today's rule, byte for
-    // byte). "merge" -> merge (the flagged wait chunks in their own leading
-    // lists, everything after them in one list). Any other value is a named
-    // warning and split. A string compare, not env_on (which reads "0" as ON).
+    // byte). "merge" -> merge (segment-wise: each round-start wait opens a
+    // list and the chunks after it up to the next wait merge into one list).
+    // Any other value is a named warning and split. A string compare, not
+    // env_on (which reads "0" as ON).
     scal_pass_rounding rounding() {
         return read(rounding_, []() -> scal_pass_rounding {
             const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_ROUNDING");

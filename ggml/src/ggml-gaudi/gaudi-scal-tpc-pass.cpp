@@ -203,59 +203,71 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
     // engine starts the next list. That reproduces, across the program-ordered
     // dispatches, exactly the per-engine order the array has today.
     //
-    // h1331 (`merge`): the chunks the launcher flags BEGINS_ROUND are waits
-    // that lead a round. They keep the same repeat rule among themselves and
-    // always sit in their own lists first; every chunk after them goes into ONE
-    // list, engine repeats allowed, in array order, cut only when a list holds
-    // its kMaxDescsPerList budget. An engine executes the descriptors of a list
-    // in order, so its own chunks are still the array order — which is what
-    // makes the merge safe (and the closer, which is not flagged, stays after
-    // the publish chunks it waits on). `split` (the default) ignores the flags
-    // entirely, so a flagged array builds today's lists byte for byte.
+    // h1331 (`merge`): segment-wise. A chunk the launcher flags BEGINS_ROUND
+    // OPENS a segment: it starts a new list, and consecutive round-start chunks
+    // share that list under today's engine-repeat rule among themselves. Every
+    // non-wait chunk up to the next round-start chunk then goes into ONE list
+    // for the segment, in array order, engine repeats allowed, cut only when a
+    // list holds its kMaxDescsPerList budget (the next list continues in array
+    // order). No chunk is ever MOVED: a list is a contiguous run of the array,
+    // so the lists concatenated in order are 0..n-1. That is what makes the
+    // merge safe on the product carrier, where the wait chunks sit BETWEEN ops
+    // (the one-op carrier's wait-first array is simply the case where chunk 0
+    // begins a round): an engine executes the descriptors of a list in order,
+    // so its own chunks are still the array order, and each wait keeps its
+    // place immediately before the chunks it was pushed to gate. The closer is
+    // not flagged (it ENDS the pass), so it stays in the trailing merged list
+    // after the publish chunks it waits on. `split` (the default) ignores the
+    // flags entirely, so a flagged array builds today's lists byte for byte.
     std::vector<uint32_t> list_of(n);
     {
         uint32_t n_lists = 0;
         if (o.rounding == scal_pass_rounding::merge) {
-            uint32_t mask       = 0;      // engines already named in the current WAIT list
-            uint32_t nl         = 0;      // current wait list index
-            bool     any_wait   = false;
-            bool     seen_plain = false;
-            for (size_t i = 0; i < n; i++) {
-                if ((chunks[i].flags & SCAL_PASS_CHUNK_BEGINS_ROUND) == 0) {
-                    seen_plain = true;
-                    continue;
-                }
-                if (seen_plain) {
-                    return refusef(err,
-                                   "chunk %zu begins a round but follows a chunk that does not; the merge rounding "
-                                   "needs every round-start wait before the chunks it leads",
-                                   i);
-                }
-                any_wait = true;
-                const uint32_t bit = 1u << tpc[i];
-                if ((mask & bit) != 0) {
-                    nl++;
-                    mask = 0;
-                }
-                list_of[i] = nl;
-                mask |= bit;
-            }
-            // Every non-wait chunk: one merged list in array order, repeated
-            // engines allowed, cut at the list's descriptor budget.
-            uint32_t next = any_wait ? nl + 1 : 0;
-            uint32_t nd   = 0;
+            uint32_t nl          = 0;      // list being filled
+            uint32_t wait_mask   = 0;      // engines named in the current WAIT run's list
+            bool     in_wait_run = false;  // the previous chunk began a round
+            bool     list_open   = false;  // nl already holds a descriptor
+            uint32_t nd          = 0;      // descriptors in the current merged list
             for (size_t i = 0; i < n; i++) {
                 if ((chunks[i].flags & SCAL_PASS_CHUNK_BEGINS_ROUND) != 0) {
-                    continue;
+                    if (!in_wait_run) {
+                        // a new segment opens a new list (unless this is chunk 0)
+                        if (i != 0) {
+                            nl++;
+                        }
+                        in_wait_run = true;
+                        wait_mask   = 0;
+                        list_open   = false;
+                        nd          = 0;
+                    }
+                    const uint32_t bit = 1u << tpc[i];
+                    if (list_open && (wait_mask & bit) != 0) {
+                        nl++;  // today's repeat rule among the run's consecutive waits
+                        wait_mask = 0;
+                    }
+                    list_of[i] = nl;
+                    wait_mask |= bit;
+                    list_open = true;
+                } else {
+                    if (in_wait_run) {
+                        // the run ends: the segment's non-waits open their own list
+                        nl++;
+                        in_wait_run = false;
+                        list_open   = false;
+                        nd          = 0;
+                    }
+                    if (!list_open) {
+                        list_open = true;
+                        nd        = 0;
+                    } else if (nd == kMaxDescsPerList) {
+                        nl++;
+                        nd = 0;
+                    }
+                    list_of[i] = nl;
+                    nd++;
                 }
-                if (nd == kMaxDescsPerList) {
-                    next++;
-                    nd = 0;
-                }
-                list_of[i] = next;
-                nd++;
             }
-            n_lists = nd != 0 ? next + 1 : (any_wait ? nl + 1 : 0);
+            n_lists = nl + 1;
         } else {
             uint32_t mask = 0;  // engines already named in the list being built
             uint32_t nl   = 0;

@@ -73,8 +73,9 @@ namespace ggml::gaudi {
 // chunks that lead an op round (a standalone wait_idx chunk, not the pass's
 // closer, which ENDS a round and rides after the publish chunks). The default
 // `split` rounding ignores it, so every chunk array built before h1331 keeps
-// its lists byte for byte; the `merge` rounding uses it to put those waits in
-// their own lists ahead of everything they lead.
+// its lists byte for byte; the `merge` rounding uses it to open a segment: the
+// wait (and any consecutive waits) gets its own list, and the chunks after it
+// up to the next round-start wait merge into one list.
 constexpr uint32_t SCAL_PASS_CHUNK_BEGINS_ROUND = 1u << 0;
 
 // One launcher chunk, the same triple submit_at_group takes: the command
@@ -91,12 +92,15 @@ struct scal_pass_chunk {
 // h1331: how a pass's chunks are grouped into static lists.
 //   split  today's rule (default, byte for byte): a new list whenever an engine
 //          already appears in the current one. The chunk flags are IGNORED.
-//   merge  the wait chunks (SCAL_PASS_CHUNK_BEGINS_ROUND) keep the split rule
-//          among themselves and sit in their own lists first; every chunk that
-//          follows goes into ONE list, engine repeats allowed, in array order,
-//          cut only when a list holds its 30-descriptor budget. An engine runs
-//          its descriptors in order, so per-engine order is still the array
-//          order.
+//   merge  segment-wise: a chunk flagged BEGINS_ROUND opens a new segment (a new
+//          list); consecutive round-start chunks share that list under the split
+//          rule among themselves. Every non-wait chunk up to the next round-start
+//          chunk goes into ONE list for the segment, in array order, engine
+//          repeats allowed, cut only when a list holds its 30-descriptor budget.
+//          No chunk is moved, so the lists concatenated in order are 0..n-1 and
+//          per-engine order is still the array order — a wait keeps its place
+//          between the chunks it gates (on the product carrier the waits sit
+//          between ops, not at the front).
 // GGML_GAUDI_SCAL_PASS_ROUNDING selects it (unset/empty/split/0 = split,
 // merge = merge, anything else = a named warning and split).
 enum class scal_pass_rounding { split, merge };
@@ -213,11 +217,11 @@ struct scal_pass_opts {
     bool                split = true;
     // h1331: how the chunks are grouped into lists. `split` (the default) is
     // today's engine-repeat rule, byte for byte, and ignores every chunk flag;
-    // `merge` puts the flagged wait chunks in their own leading lists and every
-    // chunk after them into one list (engine repeats allowed, array order),
-    // cut at the 30-descriptor list budget. GGML_GAUDI_SCAL_PASS_ROUNDING; the
-    // struct default governs a pure build, the submit overrides it from the
-    // knob class.
+    // `merge` is segment-wise: each round-start wait opens a list and the
+    // non-wait chunks after it up to the next round-start merge into one list
+    // (engine repeats allowed, array order, cut at the 30-descriptor budget).
+    // GGML_GAUDI_SCAL_PASS_ROUNDING; the struct default governs a pure build,
+    // the submit overrides it from the knob class.
     scal_pass_rounding   rounding = scal_pass_rounding::split;
 };
 
