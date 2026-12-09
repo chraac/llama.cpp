@@ -1833,7 +1833,7 @@ int rung_eml_probe() {
             memcpy(ccb.host, c.bytes().data(), c.bytes().size());
             const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
             uint32_t       st  = 0;
-            ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+            ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
             printf("[EML %s] LIN_DMA probe (seq %llu, status %u)\n", ok ? "PASS" : "FAIL",
                    (unsigned long long) seq, st);
             s.free_cb(ccb);
@@ -1895,7 +1895,7 @@ int rung_eml_probe() {
         memcpy(ccb.host, c.bytes().data(), c.bytes().size());
         const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
         uint32_t       st  = 0;
-        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
         printf("[EML %s] stage CB -> SRAM 0x%llx (seq %llu, status %u)\n", ok ? "PASS" : "FAIL",
                (unsigned long long) sram_va, (unsigned long long) seq, st);
         s.free_cb(ccb);
@@ -1907,7 +1907,7 @@ int rung_eml_probe() {
     if (ok) {
         seq = s.submit_at(sram_va, cb_size, g_qid_override ? g_qid_override : 20u);
         uint32_t st = 0;
-        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
         printf("[EML %s] WRegBulk offset 0x%x on qid %u (seq %llu, status %u)\n",
                ok ? "PASS" : "FAIL", off, g_qid_override ? g_qid_override : 20u,
                (unsigned long long) seq, st);
@@ -1986,7 +1986,7 @@ int rung_sram_cb() {
     memcpy(ccb.host, c.bytes().data(), c.bytes().size());
     uint64_t seq    = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
     uint32_t status = 0;
-    bool     ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &status);
+    bool     ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &status);
     printf("[SRAM %s] stage copy qid %u -> SRAM 0x%llx (seq %llu, status %u)\n", ok ? "PASS" : "FAIL",
            s.copy_qid(), (unsigned long long) sram_va, (unsigned long long) seq, status);
     s.free_cb(ccb);
@@ -2001,7 +2001,7 @@ int rung_sram_cb() {
     // the launch form under test: the chunk names the SRAM CB, flags 0
     seq    = s.submit_at(sram_va, cb_size, qid);
     status = 0;
-    ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &status);
+    ok     = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &status);
     printf("[SRAM %s] TPC qid %u SRAM CB (seq %llu, status %u)\n", ok ? "PASS" : "FAIL", qid,
            (unsigned long long) seq, status);
     hlthunk_close(fd);
@@ -2045,7 +2045,7 @@ static bool sram_write(int fd, hlthunk_session & s, uint64_t dst, const void * s
         memcpy(ccb.host, c.bytes().data(), c.bytes().size());
         const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
         uint32_t       st  = 0;
-        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
         printf("[TPC %s] stage %zu B -> 0x%llx (seq %llu, status %u)\n", ok ? "PASS" : "FAIL", bytes,
                (unsigned long long) dst, (unsigned long long) seq, st);
         s.free_cb(ccb);
@@ -2076,7 +2076,7 @@ static bool sram_read(int fd, hlthunk_session & s, uint64_t src, void * dst, siz
         memcpy(ccb.host, c.bytes().data(), c.bytes().size());
         const uint64_t seq = s.submit(ccb, (uint32_t) c.bytes().size(), s.copy_qid());
         uint32_t       st  = 0;
-        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
         if (ok) {
             memcpy(dst, stage, bytes);
         }
@@ -2335,7 +2335,7 @@ int rung_tpc_launch() {
     const uint32_t qid = g_qid_override ? g_qid_override : 20u;  // dcore0/TPC0
     const uint64_t seq = s.submit_at(sram_cb, cb_size, qid);
     uint32_t       st  = 0;
-    ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+    ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
     printf("[TPC %s] launch qid %u (seq %llu, status %u, %u pulses)\n", ok ? "PASS" : "FAIL", qid,
            (unsigned long long) seq, st, pulses);
     if (!ok) {
@@ -4309,7 +4309,7 @@ int rung_so_signal() {
         memcpy(cbs.host, b.bytes().data(), pay);
         const uint64_t seq = s.submit_group(&cbs, &pay, 1, qid);
         uint32_t       st  = 0xFFFF;
-        const bool     ok  = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+        const bool     ok  = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
         s.free_cb(cbs);
         printf("[SOSIG %s] %s (seq %llu status %u)\n", ok ? "PASS" : "FAIL", tag,
                (unsigned long long) seq, st);
@@ -5073,7 +5073,7 @@ int rung_gemv_probe() {
         const uint32_t q = (g_qid_override ? g_qid_override : 20u) + part * 4u;  // TPC0,1,2,...
         const uint64_t seq = s.submit_at(slot, cb_sz, q);
         uint32_t       st  = 0;
-        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+        ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
         printf("[GEMV %s] launch qid %u tid0=(%u,%u) (seq %llu, status %u)\n", ok ? "PASS" : "FAIL", q,
                base, size, (unsigned long long) seq, st);
     }
@@ -5425,7 +5425,7 @@ int rung_pdma_bw() {
         const auto t0 = std::chrono::steady_clock::now();
         const uint64_t seq = s.submit_at_group(chunks.data(), (uint32_t) chunks.size());
         uint32_t       st  = 0;
-        const bool     ok  = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+        const bool     ok  = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
         const auto     t1  = std::chrono::steady_clock::now();
         const double   t   = std::chrono::duration<double, std::micro>(t1 - t0).count();
         if (!ok) {
@@ -6254,7 +6254,7 @@ static bool m6_positive_control(int fd) {
         memcpy(cbs.host, b.bytes().data(), pay);
         const uint64_t seq = s.submit_group(&cbs, &pay, 1, qid);
         uint32_t       st  = 0xFFFF;
-        const bool     ok  = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+        const bool     ok  = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
         s.free_cb(cbs);
         printf("[M6DCCM POS] %s (seq %llu status %u)\n", tag, (unsigned long long) seq, st);
         return ok;
@@ -13594,7 +13594,7 @@ int rung_tpc_replay() {
     const uint32_t qid   = g_qid_override ? g_qid_override : 20u;
     const uint64_t seq   = s.submit_at(cb_va, cb_size, qid);
     uint32_t       st    = 0;
-    const bool     cs_ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us(), &st);
+    const bool     cs_ok = seq != 0 && s.wait(seq, hlthunk_session::default_timeout_us, &st);
     printf("[RPL %s] replay qid %u (seq %llu, status %u)\n", cs_ok ? "PASS" : "FAIL", qid,
            (unsigned long long) seq, st);
 
@@ -22927,7 +22927,7 @@ int rung_h656_scal_arm0() {
 
                 const uint64_t s  = sess.submit(ccb, (uint32_t) b.bytes().size(), h677_qid);
                 uint32_t       st = 0;
-                a0 = s != 0 && sess.wait(s, hlthunk_session::default_timeout_us(), &st) &&
+                a0 = s != 0 && sess.wait(s, hlthunk_session::default_timeout_us, &st) &&
                      st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
 
                 const bool q_post = gaudi_cfg_read_block(fd, pool_va + 4096, q_dst1.data(), (uint32_t) N);
@@ -23018,7 +23018,7 @@ int rung_h656_scal_arm0() {
                     const uint64_t s  = sess.submit(ccb, wrapSize, cqid);
                     uint32_t       st = 0;
                     const bool c_retired = s != 0 &&
-                                           sess.wait(s, hlthunk_session::default_timeout_us(), &st) &&
+                                           sess.wait(s, hlthunk_session::default_timeout_us, &st) &&
                                            st == GAUDI_HL_WAIT_CS_STATUS_COMPLETED;
                     std::vector<uint8_t> a_src(N), a_dst(N);
                     const bool c_post = gaudi_cfg_read_block(fd, pool_va, a_src.data(), (uint32_t) N) &&
@@ -23177,7 +23177,7 @@ int rung_h656_scal_arm0() {
         bool     retired = false;
         if (staged) {
             seq     = sess.submit_at(cb_va, cb_size, qid);
-            retired = seq != 0 && sess.wait(seq, hlthunk_session::default_timeout_us(), &st);
+            retired = seq != 0 && sess.wait(seq, hlthunk_session::default_timeout_us, &st);
         }
         uint32_t bad = 0;
         std::vector<float> got(n, 0.0f);

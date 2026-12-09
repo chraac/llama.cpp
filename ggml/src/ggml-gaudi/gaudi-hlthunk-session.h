@@ -299,9 +299,9 @@ class hlthunk_session {
     bool copy_h2d_direct_cg(uint64_t dst_va, const void * src, size_t size);
 
     // CS wait timeout: a hung-device watchdog, not a latency bound. 5 s is
-    // ample for one launch (a decode op is milliseconds).
-    // GGML_GAUDI_CS_TIMEOUT_US overrides it without a rebuild.
-    static uint64_t default_timeout_us();
+    // ample for one launch (a decode op is milliseconds). A compile-time
+    // constant: the wait path reads no environment.
+    static constexpr uint64_t default_timeout_us = 5ull * 1000 * 1000;
 
     // ... but a *batch pass* is a chain of up to GGML_GAUDI_BATCH_CHUNKS chunks
     // and can legitimately occupy the device for seconds: the perf suite's FA
@@ -310,8 +310,9 @@ class hlthunk_session {
     // gave up and tore the context down under a CS that was still running, and
     // the driver reset the card (HMMU write-permission faults on the tensors
     // the live kernel was reading + a TPC read error). The pass gets its own,
-    // much larger budget; GGML_GAUDI_BATCH_TIMEOUT_US overrides it.
-    static uint64_t batch_timeout_us();
+    // much larger budget. A compile-time constant: the wait path reads no
+    // environment.
+    static constexpr uint64_t batch_timeout_us = 60ull * 1000 * 1000;
 
     // per-CS execute-chunk cap. The KMD's command_submission.c only rejects
     // num_chunks_execute == 0 (it copy_from_user's the array), so this is a

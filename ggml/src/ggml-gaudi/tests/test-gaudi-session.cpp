@@ -214,7 +214,7 @@ TEST_F(SessionTest, AllocCbSubmitsJournaledPayload) {
     memcpy(cb.host, b.bytes().data(), b.bytes().size());
     const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.launch_qid());
     ASSERT_NE(seq, 0u);
-    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us()));
+    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us));
 
     // default transport: the launch CB arrived via the envelope on the TPC
     // engine ARC (launch qid 20 -> CPU_ID_TPC_QMAN_ARC0=6, TPC group 1); the
@@ -252,7 +252,7 @@ TEST_F(SessionTest, LegacyTransportSubmitsDirectChunks) {
     // stock-system path: plain CS chunks, no envelope, no debug mode
     const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.launch_qid());
     ASSERT_NE(seq, 0u);
-    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us()));
+    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us));
 
     const ggml_gaudi_stub_journal_entry * e = journal.get(journal.count() - 1);
     ASSERT_NE(e, nullptr);
@@ -292,7 +292,7 @@ TEST_F(SessionTest, SubmitAtGroupOneCsMultipleQueues) {
                                                { vas[1], sizes[1], gaudi2_tpc_qid(1) } };
     const uint64_t seq = s.submit_at_group(chunks, 2);
     ASSERT_NE(seq, 0u);
-    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us()));
+    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us));
 
     ASSERT_EQ(journal.count(), 2u);
     for (uint32_t i = 0; i < 2; i++) {
@@ -339,7 +339,7 @@ TEST_F(SessionTest, SchedArcEntersDebugMode) {
     const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.launch_qid());
     ASSERT_NE(seq, 0u);
     EXPECT_EQ(debug_mode(), 1u);
-    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us()));
+    ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us));
     s.free_cb(cb);
 }
 

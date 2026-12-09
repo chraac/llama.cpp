@@ -7,10 +7,10 @@
 // carrier that submits one pass per launch. The environment cannot change
 // during a run, so each value is read on first use and kept.
 //
-// One instance per process, built on first use. The submit path is
-// single-threaded (one launcher per process), so the lazy reads need no lock.
-// A host test that changes a knob with setenv / unsetenv calls
-// scal_pass_knobs::instance().reset() before the next submit.
+// One instance per process. The launcher builds it during its own
+// initialisation, so a getter on the pass path is a member read and never
+// an environment read. A host test that changes a knob with setenv /
+// unsetenv calls scal_pass_knobs::instance().reset() before the next submit.
 //
 // Header-only so any file that needs a scal-pass knob can ask for it.
 
@@ -163,7 +163,25 @@ class scal_pass_knobs {
         });
     }
 
-    // Test-only: forget every value, so the next call re-reads the environment.
+    // h1320 Item 3: GGML_GAUDI_SCAL_PASS_TIMING, the pass's own host cost.
+    // OFF when unset, empty or exactly "0" (a string compare, not env_on,
+    // which reads "0" as ON).
+    bool timing() {
+        return read(timing_, []() -> bool {
+            const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_TIMING");
+            return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+        });
+    }
+
+    // h1322 lever A: GGML_GAUDI_SCAL_PASS_TRACE, the per-pass line. The parse
+    // is the pure scal_pass_trace_value_on (unset/empty/exactly "0" = OFF).
+    bool trace() {
+        return read(trace_, []() -> bool {
+            return scal_pass_trace_value_on(knob_getenv("GGML_GAUDI_SCAL_PASS_TRACE"));
+        });
+    }
+
+    // Test-only: re-read every value from the environment.
     // No production caller invokes it.
     void reset() {
         uses_ecb_area_  = {};
@@ -174,10 +192,28 @@ class scal_pass_knobs {
         list_end_       = {};
         cpu_all_        = {};
         list_cache_cfg_ = {};
+        timing_         = {};
+        trace_          = {};
+        load();
     }
 
   private:
-    scal_pass_knobs() = default;
+    scal_pass_knobs() { load(); }
+
+    // Read every knob now. The constructor calls this, so nothing on the pass
+    // path reads the environment.
+    void load() {
+        (void) uses_ecb_area();
+        (void) ring_stream_id();
+        (void) submit_route();
+        (void) adds_barriers();
+        (void) splits();
+        (void) list_end();
+        (void) cpu_all();
+        (void) list_cache_cfg();
+        (void) timing();
+        (void) trace();
+    }
 
     template <typename T> struct once {
         bool loaded = false;
@@ -200,6 +236,8 @@ class scal_pass_knobs {
     once<scal_pass_list_end>  list_end_;
     once<bool>                cpu_all_;
     once<scal_list_cache_cfg> list_cache_cfg_;
+    once<bool>                timing_;
+    once<bool>                trace_;
 };
 
 }  // namespace ggml::gaudi

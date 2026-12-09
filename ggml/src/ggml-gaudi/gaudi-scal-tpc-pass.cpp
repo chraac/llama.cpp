@@ -64,15 +64,6 @@ bool refusef(std::string * err, const char * fmt, Args... args) {
 }
 
 
-// h1320 Item 3: the pass's own host cost. OFF when unset, empty or exactly "0"
-// (a string compare, not env_on, which reads "0" as ON). Read ONCE via a
-// function-local static: the run services forward it as a per-process constant,
-// so a cached flag is enough and the OFF path pays one check.
-bool scal_pass_timing_enabled_impl() {
-    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_TIMING");
-    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
-}
-
 // One steady-clock bucket: how many samples, their sum, the largest. The summed
 // buckets are printed at exit; `count` is kept so a caller can tell a bucket
 // that never ran from one that summed to zero.
@@ -471,15 +462,14 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
 }
 
 bool scal_pass_timing_enabled() {
-    static const bool on = scal_pass_timing_enabled_impl();
-    return on;
+    return scal_pass_knobs::instance().timing();
 }
 
-// h1322 lever A: the per-pass trace line. Read ONCE (a function-local static);
-// the parse is scal_pass_trace_value_on (unset/empty/exactly "0" = OFF).
+// h1322 lever A: the per-pass trace line. The parse is the pure
+// scal_pass_trace_value_on (unset/empty/exactly "0" = OFF); scal_pass_knobs
+// reads it in its constructor.
 bool scal_pass_trace_enabled() {
-    static const bool on = scal_pass_trace_value_on(knob_getenv("GGML_GAUDI_SCAL_PASS_TRACE"));
-    return on;
+    return scal_pass_knobs::instance().trace();
 }
 
 // ---------------------------------------------------------------------------

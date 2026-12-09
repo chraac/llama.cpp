@@ -50,6 +50,7 @@
 #include "gaudi-scal-operands.h"  // h700: seam-on scratch allocations from global_hbm
 #include "gaudi-scal-sync.h"   // S26: monitor programming (msg_long at absolute OBJS)
 #include "gaudi-scal-tpc-pass.h"  // h1313: the h1311 scal TPC-pass submit unit
+#include "gaudi-scal-pass-knobs.h"  // h1327: the scal-pass knobs, loaded at init
 #include "gaudi-timing.h"
 #include "gaudi-tpc-desc.h"
 #include "ggml-impl.h"
@@ -757,6 +758,15 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_PIPE"); v != nullptr && v[0] != '\0') {
             batch_pipe_ = strcmp(v, "0") != 0;
         }
+        // h1327: everything batch_flush() used to ask the environment, asked
+        // here once. The flush path reads no knob.
+        batch_trace_    = batch_trace_;
+        op_trace_       = op_trace_;
+        img_hash_path_  = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_HASH");
+        img_dump_dir_   = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_DUMP");
+        img_dump_range_ = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_DUMP_RANGE");
+        // and the scal pass's own knobs are loaded now, not on the first pass
+        (void) ggml::gaudi::scal_pass_knobs::instance();
         // S20: the graph boundary is not a barrier. graph_compute() ends with
         // end_graph(), which closes the pass without draining it, so the host
         // runs the next graph's splits while this one executes. =0 restores the
@@ -942,7 +952,7 @@ class hlthunk_launcher final : public launcher {
                 }
             }
         }
-        if (env_on("GGML_GAUDI_OP_TRACE")) {
+        if (op_trace_) {
             for (const auto & [k, s] : scratch_) {
                 fprintf(stderr, "[gaudi-scratch] key 0x%llx bytes %llu va 0x%llx\n",
                         (unsigned long long) k, (unsigned long long) (k & 0xFFFFFFFFFFull),
@@ -1366,7 +1376,7 @@ class hlthunk_launcher final : public launcher {
                     have = true;
                 }
             }
-            if (deps.empty() && env_on("GGML_GAUDI_BATCH_TRACE")) {
+            if (deps.empty() && batch_trace_) {
                 // the range check found no writer for any operand. Print the
                 // operand ranges, and (for the first few) everything the pass
                 // has written, so the missed edge can be read off the log.
@@ -1535,7 +1545,7 @@ class hlthunk_launcher final : public launcher {
         if (pipeline_) {
             while (pending_.size() >= sram_ring_) {
                 uint32_t st = 0;
-                if (!session_->wait(pending_.front(), hlthunk_session::default_timeout_us(), &st)) {
+                if (!session_->wait(pending_.front(), hlthunk_session::default_timeout_us, &st)) {
                     GGML_LOG_ERROR("ggml-gaudi: pipelined CS %llu not completed (status %u)\n",
                                    (unsigned long long) pending_.front(), st);
                     return -1;
@@ -2192,7 +2202,7 @@ class hlthunk_launcher final : public launcher {
             if (built == 0) {
                 return -1;
             }
-            if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+            if (batch_trace_) {
                 std::string dl;
                 for (uint32_t dep : deps) {
                     dl += ' ';
@@ -2320,7 +2330,7 @@ class hlthunk_launcher final : public launcher {
                 return 0;
             }
             uint32_t st = 0;
-            if (!session_->wait(seq, hlthunk_session::default_timeout_us(), &st)) {
+            if (!session_->wait(seq, hlthunk_session::default_timeout_us, &st)) {
                 GGML_LOG_ERROR("ggml-gaudi: group launch of %s: CS %llu not completed (status %u,"
                                " %u chunks)\n", d.kernel_name, (unsigned long long) seq, st,
                                (uint32_t) chunks.size());
@@ -2348,7 +2358,7 @@ class hlthunk_launcher final : public launcher {
                 return -1;
             }
             for (uint32_t i = 0; i < chunks.size() && ok; i++) {
-                ok = session_->wait(seqs[i], hlthunk_session::default_timeout_us());
+                ok = session_->wait(seqs[i], hlthunk_session::default_timeout_us);
                 if (!ok) {
                     GGML_LOG_ERROR("ggml-gaudi: launch of %s failed (part %u, seq %llu)\n", d.kernel_name,
                                    i, (unsigned long long) seqs[i]);
@@ -2375,7 +2385,7 @@ class hlthunk_launcher final : public launcher {
         }
         for (uint64_t seq : pending_) {
             uint32_t st = 0;
-            if (!session_->wait(seq, hlthunk_session::default_timeout_us(), &st)) {
+            if (!session_->wait(seq, hlthunk_session::default_timeout_us, &st)) {
                 GGML_LOG_ERROR("ggml-gaudi: pipelined CS %llu not completed (status %u)\n",
                                (unsigned long long) seq, st);
                 ok = false;
@@ -2443,7 +2453,7 @@ class hlthunk_launcher final : public launcher {
         const auto elapsed_us = [&t0] {
             return std::chrono::duration<double, std::micro>(scoped_clock::now() - t0).count();
         };
-        const double bud = (double) hlthunk_session::batch_timeout_us();
+        const double bud = (double) hlthunk_session::batch_timeout_us;
         size_t       polls = 0;
         size_t       miss  = 0;
         for (;;) {
@@ -2458,7 +2468,7 @@ class hlthunk_launcher final : public launcher {
             // under the existing BATCH_TRACE (no new knob). This is the datum
             // that separates a word that publishes from one bound to the wrong
             // op index/VA (never in this set) or a target that ran ahead.
-            if (polls == 1 && env_on("GGML_GAUDI_BATCH_TRACE")) {
+            if (polls == 1 && batch_trace_) {
                 for (const batch_word & w : batch_inflight_words_) {
                     if (w.op != op) {
                         continue;
@@ -2476,10 +2486,11 @@ class hlthunk_launcher final : public launcher {
             if (miss == 0) {
                 break;
             }
-            if (elapsed_us() > bud) {
+            const double elapsed_now_us = elapsed_us();
+            if (elapsed_now_us > bud) {
                 fprintf(stderr, "[h840-scoped] op %u: %zu/%zu own words not reached after %zu polls "
                                 "(%llu us, want %d)\n", op, miss, n, polls,
-                        (unsigned long long) elapsed_us(), want);
+                        (unsigned long long) elapsed_now_us, want);
                 for (const batch_word & w : batch_inflight_words_) {
                     if (w.op != op) {
                         continue;
@@ -2494,7 +2505,7 @@ class hlthunk_launcher final : public launcher {
             }
             usleep(50);
         }
-        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+        if (batch_trace_) {
             for (const batch_word & w : batch_inflight_words_) {
                 if (w.op != op) {
                     continue;
@@ -2923,7 +2934,7 @@ class hlthunk_launcher final : public launcher {
         a.used = need;
         scratch_arenas_.push_back(a);
         scratch_[key] = scratch_alloc{ 0, va, nullptr };
-        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+        if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: scratch %zu B -> key 0x%llx va 0x%llx (%zu KiB arena, %zu total)\n",
                           bytes, (unsigned long long) key, (unsigned long long) va, cap >> 10,
                           scratch_arenas_.size());
@@ -3780,7 +3791,7 @@ class hlthunk_launcher final : public launcher {
         // the entries' `gen` check alone would also reject them, this is the
         // invariant spelled out where the VAs move.
         pass_cache_.clear();
-        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+        if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: arena reset %llu (device idle), %llu hits / %llu misses so far\n",
                           (unsigned long long) arena_resets_, (unsigned long long) arena_hits_,
                           (unsigned long long) arena_misses_);
@@ -4649,7 +4660,7 @@ class hlthunk_launcher final : public launcher {
             }
         }
         rec.published = true;
-        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+        if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: published op %u (%u part(s))\n", op, rec.parts);
         }
         return true;
@@ -4742,7 +4753,7 @@ class hlthunk_launcher final : public launcher {
         }
         tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
-        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+        if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: publish chunk qid %u word 0x%llx\n", qid,
                           (unsigned long long) word_va);
         }
@@ -5043,7 +5054,7 @@ class hlthunk_launcher final : public launcher {
         // this wait targets the sequence, not the mailbox flags (which are 1
         // under const and feed only the fallback copy read).
         const int32_t want = batch_inflight_host_want_;
-        const double  bud  = (double) hlthunk_session::batch_timeout_us();
+        static const double  bud  = (double) hlthunk_session::batch_timeout_us;
         const host_clock::time_point t0 = host_clock::now();
         size_t  polls = 0;
         int32_t last  = 0;
@@ -5583,7 +5594,7 @@ class hlthunk_launcher final : public launcher {
             }
             fprintf(stderr, "\n");
         }
-        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+        if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: arm qid %u dcore %u seq %u: %zu monitor(s)\n", qid, dcore, oseq,
                           pq.size());
         }
@@ -6007,7 +6018,7 @@ class hlthunk_launcher final : public launcher {
         }
         tpc::build_program(b, wd, wait_kva, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
-        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+        if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: %s chunk qid %u words %u (idx at 0x%llx) publishes 0x%llx\n",
                           order_nospin_ ? "wait_nop" : "wait_idx",
                           qid, (uint32_t) widx.size(), (unsigned long long) idx_va,
@@ -6076,7 +6087,7 @@ class hlthunk_launcher final : public launcher {
         }
         tpc::build_program(b, wd, wait_kernel_->device_addr, nullptr, /*pulses*/ 0,
                            /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
-        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+        if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: wait chunk qid %u dep %u words %u at 0x%llx target 0x%llx\n",
                           qid, dep_op, rec.parts, (unsigned long long) rec.slots,
                           (unsigned long long) batch_wait_va_);
@@ -6160,7 +6171,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         uint32_t st = 0;
-        if (!session_->wait(seq, hlthunk_session::batch_timeout_us(), &st)) {
+        if (!session_->wait(seq, hlthunk_session::batch_timeout_us, &st)) {
             GGML_LOG_ERROR("ggml-gaudi: S26: ordering-SOB reset CS %llu not completed (status %u)\n",
                            (unsigned long long) seq, st);
             return false;
@@ -6347,7 +6358,7 @@ class hlthunk_launcher final : public launcher {
         const auto elapsed_us = [&t0] {
             return std::chrono::duration<double, std::micro>(h667_clock::now() - t0).count();
         };
-        const double bud = (double) hlthunk_session::batch_timeout_us();
+        static const double bud = (double) hlthunk_session::batch_timeout_us;
         size_t       polls = 0;
         size_t       miss  = 0;
         for (;;) {
@@ -6366,10 +6377,11 @@ class hlthunk_launcher final : public launcher {
             if (miss == 0) {
                 break;
             }
-            if (elapsed_us() > bud) {
+            const double elapsed_now_us = elapsed_us();
+            if (elapsed_now_us > bud) {
                 GGML_LOG_ERROR("ggml-gaudi: batch: %zu/%zu published words not reached after %zu polls "
                                "(%llu us)\n", miss, batch_inflight_words_.size(), polls,
-                               (unsigned long long) elapsed_us());
+                               (unsigned long long) elapsed_now_us);
                 for (const batch_word & w : batch_inflight_words_) {
                     const int32_t v = buf[(size_t) ((w.va - lo) / sizeof(int32_t))];
                     if (v != want) {
@@ -6442,9 +6454,10 @@ class hlthunk_launcher final : public launcher {
             // gets the batch budget rather than the per-launch watchdog (h11 item 0).
             // item 1: a split pass is several CSs on independent queues, each of
             // which retires on its own, so every seq must be waited.
+            const uint64_t wait_us = hlthunk_session::batch_timeout_us;
             for (uint64_t seq : batch_inflight_) {
                 uint32_t st = 0;
-                if (!session_->wait(seq, hlthunk_session::batch_timeout_us(), &st)) {
+                if (!session_->wait(seq, wait_us, &st)) {
                     GGML_LOG_ERROR("ggml-gaudi: batch: CS %llu not completed (status %u)\n",
                                    (unsigned long long) seq, st);
                     order_dump_stall(seq);
@@ -6584,7 +6597,7 @@ class hlthunk_launcher final : public launcher {
         // launcher cannot answer it from the outside — the image is rebuilt
         // from descriptors whose addresses only exist here.
         // GGML_GAUDI_IMG_HASH=<path> appends "pass,bytes,hash" per flush.
-        if (const char * hpath = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_HASH"); hpath != nullptr && hpath[0] != '\0') {
+        if (const char * hpath = img_hash_path_; hpath != nullptr && hpath[0] != '\0') {
             if (img_hash_f_ == nullptr) {
                 img_hash_f_ = fopen(hpath, "w");
             }
@@ -6614,8 +6627,8 @@ class hlthunk_launcher final : public launcher {
                 // *which* descriptor fields move in decode (SO slot, mailbox
                 // ring position, tensor addresses), i.e. what S13 has to make
                 // static before any of it can be cached.
-                const char * dr = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_DUMP");
-                const char * rr = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_DUMP_RANGE");
+                const char * dr = img_dump_dir_;
+                const char * rr = img_dump_range_;
                 if (dr != nullptr && dr[0] != '\0') {
                     unsigned long lo = 0, hi = 0;
                     if (rr == nullptr || sscanf(rr, "%lu:%lu", &lo, &hi) != 2) {
@@ -6844,6 +6857,7 @@ class hlthunk_launcher final : public launcher {
             if (!ok) {
                 GGML_LOG_ERROR("ggml-gaudi: S26: fence-counter reset CB failed\n");
             }
+            const uint64_t arm_wait_us = hlthunk_session::batch_timeout_us;
             for (const auto & a : order_arms_) {
                 arm_cs.push_back({ a.dev_va, a.size, a.qid });
             }
@@ -6860,7 +6874,7 @@ class hlthunk_launcher final : public launcher {
                 // handful of SM writes and retires immediately; this is the
                 // price of an edge-triggered arm.
                 uint32_t st = 0;
-                if (!session_->wait(s, hlthunk_session::batch_timeout_us(), &st)) {
+                if (!session_->wait(s, arm_wait_us, &st)) {
                     GGML_LOG_ERROR("ggml-gaudi: S26: arm CS %llu not completed (status %u)\n",
                                    (unsigned long long) s, st);
                     ok = false;
@@ -6950,7 +6964,7 @@ class hlthunk_launcher final : public launcher {
                 }
             }
         }
-        if (ok && env_on("GGML_GAUDI_ORDER_FENCE_TRACE")) {
+        if (ok && order_trace_) {
             // h68: the one question left — can the producer queue REACH every
             // threshold armed against it? total = launches pushed this pass,
             // max_sod = the highest completion any consumer waits for.
@@ -6982,13 +6996,13 @@ class hlthunk_launcher final : public launcher {
                 }
             }
         }
-        if (env_on("GGML_GAUDI_BATCH_TRACE")) {
+        if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: batch pass: %u ops, %zu chunks in %zu CS, %u KiB %s, max CB %u B\n",
                           batch_ops_, batch_chunks_.size(), pass_seqs.size(),
                           (img_arena_ ? arena_used_ - arena_pass0_ : batch_sram_used_) / 1024,
                           img_arena_ ? "new" : "image", batch_max_cb_);
         }
-        if (env_on("GGML_GAUDI_OP_TRACE")) {
+        if (op_trace_) {
             fprintf(stderr, "[gaudi-pass] %u ops, %zu chunks, %llu edges\n", batch_ops_,
                     batch_chunks_.size(), (unsigned long long) dep_edges_);
         }
@@ -6996,9 +7010,10 @@ class hlthunk_launcher final : public launcher {
             // a later range failed after earlier ones were submitted: retire
             // them, so the pass image this build references cannot be reused
             // under a live CS. Nothing in flight means the next flush is clean.
+            const uint64_t wait_us = hlthunk_session::batch_timeout_us;
             for (uint64_t s : pass_seqs) {
                 uint32_t st = 0;
-                session_->wait(s, hlthunk_session::batch_timeout_us(), &st);
+                session_->wait(s, wait_us, &st);
             }
             pass_seqs.clear();
             batch_build_words_.clear();  // h667: this pass was not submitted
@@ -7141,7 +7156,7 @@ class hlthunk_launcher final : public launcher {
                     order_dbg_qid_, off, got ? val : 0, got ? "" : " [read failed]",
                     (unsigned long long) batch_passes_, smsync::fence_generation(batch_passes_));
         }
-        if (ok && env_on("GGML_GAUDI_BATCH_TRACE")) {
+        if (ok && batch_trace_) {
             int32_t probe_words[8] = { 0 };
             const uint64_t at = mail_va_ + (uint64_t) (mail_pos() * batch_max_ops) *
                                             batch_max_slots * sizeof(int32_t);
@@ -7424,6 +7439,11 @@ class hlthunk_launcher final : public launcher {
     bool                           staging_ready_ = false;
     size_t                         launches_   = 0;
     FILE *                         img_hash_f_ = nullptr;   // S13 probe (GGML_GAUDI_IMG_HASH)
+    const char *                   img_hash_path_  = nullptr;  // h1327: read once at init
+    const char *                   img_dump_dir_   = nullptr;
+    const char *                   img_dump_range_ = nullptr;
+    bool                           batch_trace_    = false;    // cached GGML_GAUDI_BATCH_TRACE
+    bool                           op_trace_       = false;    // cached GGML_GAUDI_OP_TRACE
     uint64_t                       img_hash_passes_ = 0;
     // S13 chunk diet: minimum work items per partition for non-GEMV decode
     // launches (GGML_GAUDI_MIN_ITEMS_PER_PART, 0 disables). 8 is the value that
