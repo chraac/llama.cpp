@@ -4298,8 +4298,16 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CHUNKS"); v != nullptr && v[0] != '\0') {
             const unsigned long n = strtoul(v, nullptr, 0);
             // 512 is exactly the driver's per-CS limit and it rejects the ioctl
-            // (EINVAL) rather than truncating, so stop below it
-            if (n >= 16 && n <= 448) {
+            // (EINVAL) rather than truncating, so stop below it.
+            // h1327: the floor was 16 (the knob's first commit gave no reason
+            // for it). 1..15 is now accepted because 1 makes the batch carrier
+            // the per-op carrier: the flush below runs before an op is added
+            // once the pass holds one chunk, so every op that launches gets a
+            // pass of its own -- on BOTH transports. The per-op carrier proper
+            // (GGML_GAUDI_BATCH=0) is refused under the scal pass (h1313), so
+            // this is the only way to price one op there. The default (256) is
+            // unchanged and a value outside 1..448 is still ignored.
+            if (n >= 1 && n <= 448) {
                 batch_max_chunks_ = (uint32_t) n;
             }
         }
