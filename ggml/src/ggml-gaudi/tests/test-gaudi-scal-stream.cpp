@@ -33,6 +33,7 @@
 #include "../gaudi-qids.h"
 #include "../gaudi-scal-stream.h"
 #include "../gaudi-scal-tpc-pass.h"
+#include "../gaudi-scal-pass-knobs.h"  // h1327: the scal-pass knobs (read once per process)
 #include "../test_stubs/hlthunk_stub_journal.h"
 
 #include <gtest/gtest.h>
@@ -100,6 +101,7 @@ class ScalStreamTest : public ::testing::Test {
     }
 
     void SetUp() override {
+        ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process; every test starts fresh
         // drop the transport first so its ring mapping is unmapped, then
         // reset the emulated FW state (ccb[] entries, CIs, PI doorbells)
         scal_stream::release(fd);
@@ -692,6 +694,7 @@ TEST_F(ScalStreamTest, ScalTpcPassListEndDefaultsToSwitch) {
         } else {
             setenv("GGML_GAUDI_SCAL_PASS_LIST_END", value, 1);
         }
+        ggml::gaudi::scal_pass_knobs::instance().reset();
         scal_tpc_pass_plan p;
         std::string        e;
         EXPECT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &one, 1, sub_opts, &e, &p)) << e;
@@ -756,11 +759,13 @@ TEST_F(ScalStreamTest, ScalTpcPassProgramFitsOneChunkAndRefusesForty) {
     EXPECT_EQ(program[0], 0xA5u);  // no program written
 
     // and through the real submit path: refused before any ring or submit. The
-    // submit reads the split knob per pass (the struct field is overridden), so
-    // set it OFF explicitly for this control.
+    // submit reads the split knob once per process (the struct field is
+    // overridden), so set it OFF explicitly and reset the cached value.
     setenv("GGML_GAUDI_SCAL_PASS_SPLIT", "0", 1);
+    ggml::gaudi::scal_pass_knobs::instance().reset();
     EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, chunks, 40, opts, &err));
     unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
+    ggml::gaudi::scal_pass_knobs::instance().reset();
     EXPECT_NE(err.find("exceeds one"), std::string::npos) << err;
     EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
     EXPECT_EQ(api.count(), 0u);
@@ -920,9 +925,9 @@ TEST_F(ScalStreamTest, ScalTpcPassSplitFortyOneEngineBracketed) {
 
 // (e4) h1317 Item 38: the split knob, off. With split OFF the pre-Item-38
 // single program refuses 20 lists with today's exact text, through the builder
-// and through the real submit path (which reads GGML_GAUDI_SCAL_PASS_SPLIT per
-// pass, like the barrier knob). The env is ON for unset / empty / any value but
-// exactly "0".
+// and through the real submit path (which reads GGML_GAUDI_SCAL_PASS_SPLIT once
+// per process; the test resets the cached value after each change). The env is
+// ON for unset / empty / any value but exactly "0".
 TEST_F(ScalStreamTest, ScalTpcPassSplitOffRefusesTwenty) {
     EXPECT_TRUE(scal_pass_opts{}.split);  // default ON
 
@@ -971,6 +976,7 @@ TEST_F(ScalStreamTest, ScalTpcPassSplitOffRefusesTwenty) {
 
     // exactly "0" -> off -> the pre-Item-38 refusal, before any submit
     setenv("GGML_GAUDI_SCAL_PASS_SPLIT", "0", 1);
+    ggml::gaudi::scal_pass_knobs::instance().reset();
     err.clear();
     EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, many, 20, sub, &err));
     EXPECT_NE(err.find("exceeds one"), std::string::npos) << err;
@@ -984,6 +990,7 @@ TEST_F(ScalStreamTest, ScalTpcPassSplitOffRefusesTwenty) {
         } else {
             setenv("GGML_GAUDI_SCAL_PASS_SPLIT", value, 1);
         }
+        ggml::gaudi::scal_pass_knobs::instance().reset();
         scal_tpc_pass_plan p{};
         std::string        e;
         EXPECT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, many, 20, sub, &e, &p)) << e;
@@ -996,6 +1003,7 @@ TEST_F(ScalStreamTest, ScalTpcPassSplitOffRefusesTwenty) {
     splits_two("1");      // any value but "0" -> on
     splits_two("bogus");  // unknown -> on (never off)
     unsetenv("GGML_GAUDI_SCAL_PASS_SPLIT");
+    ggml::gaudi::scal_pass_knobs::instance().reset();
 }
 
 // (e5) h1317 Item 38: the pass's LIST AREA, not the single-program window, is

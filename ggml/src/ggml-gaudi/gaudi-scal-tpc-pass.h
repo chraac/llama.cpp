@@ -394,6 +394,9 @@ class scal_list_cache {
     uint64_t misses() const { return misses_; }
     uint64_t staged_bytes() const { return staged_bytes_; }
     size_t   entries() const { return entries_.size(); }
+    // h1327: the buffer the per-pass key material is built into. Reused, so a
+    // pass allocates nothing; its contents are valid until the next call.
+    std::vector<uint8_t> & key_scratch() { return key_scratch_; }
 
   private:
     bool                                   on_     = false;
@@ -401,12 +404,18 @@ class scal_list_cache {
     uint32_t                               cursor_ = 0;
     uint64_t                               hits_ = 0, misses_ = 0, staged_bytes_ = 0;
     std::map<uint64_t, scal_list_cache_entry> entries_;  // 64-bit key -> entry
+    std::vector<uint8_t>                     key_scratch_;
 };
 
 // The exact bytes the key is derived from: (n, recipe_base, the four options
 // that change the built bytes, then each chunk's cb_va/cb_size/qid). Pure.
 std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks, size_t n,
                                                   const scal_pass_opts & build_opts, uint64_t recipe_base);
+
+// h1327: the same bytes, appended to a caller-owned buffer (the submit builds
+// them into the cache's scratch, so a pass no longer allocates a vector).
+void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass_chunk * chunks, size_t n,
+                                       const scal_pass_opts & build_opts, uint64_t recipe_base);
 
 // 64-bit FNV-1a over the material; the material's length is folded in. The
 // leading u64 n already makes two lists of different length differ; the length

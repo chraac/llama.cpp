@@ -23,6 +23,7 @@
 // gaudi-scal-tpc-pass.cpp — see gaudi-scal-tpc-pass.h.
 
 #include "gaudi-scal-tpc-pass.h"
+#include "gaudi-scal-pass-knobs.h"  // h1327: the scal-pass knobs, read once per process
 
 #include "gaudi-ecb-list.h"
 #include "gaudi-hlthunk-session.h"  // h1317: the per-fd scal shim + copy transport
@@ -62,123 +63,6 @@ bool refusef(std::string * err, const char * fmt, Args... args) {
     return refuse(err, msg);
 }
 
-// h1317 Item 2: GGML_GAUDI_SCAL_PASS_LIST_HOME=ecb selects the pre-h1317 ECB
-// area (the card-proven failing control), so the same binary can reproduce the
-// old form. OFF when unset, empty, or exactly "0" — a string compare, not
-// env_on (which reads "0" as ON). Any other value keeps `opts.list_home`; the
-// knob is read per submit because this is a per-pass decision, not a hot path.
-bool knob_uses_ecb_area() {
-    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_HOME");
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
-        return false;
-    }
-    if (std::strcmp(v, "ecb") == 0 || std::strcmp(v, "ecb_area") == 0) {
-        return true;
-    }
-    if (std::strcmp(v, "scal_dram") != 0) {
-        GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_LIST_HOME='%s' "
-                      "(want 'ecb' or 'scal_dram'); keeping the option's home\n", v);
-    }
-    return false;
-}
-
-// h1317 Item 3: GGML_GAUDI_SCAL_PASS_STREAM. Unset or empty -> the raw ring's
-// default id (CCB_DEFAULT_STREAM_ID = 31, today's behaviour). Otherwise an
-// integer 0..31: scal's compute set is ids 0..2 and stream 31 is outside every
-// configured set (§11.118), so this lets the ring follow a configured compute
-// stream (compute0 = 0, the stream every proven TPC arm went out on). Out of
-// range or non-numeric is a named warn and the default. Read per submit.
-uint32_t pass_ring_stream_id() {
-    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_STREAM");
-    if (v == nullptr || v[0] == '\0') {
-        return CCB_DEFAULT_STREAM_ID;
-    }
-    char *              end = nullptr;
-    const unsigned long id  = std::strtoul(v, &end, 0);
-    if (end != v && end != nullptr && *end == '\0' && id < SCHED_ARC_MAX_STREAMS) {
-        return (uint32_t) id;
-    }
-    GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_STREAM='%s' (need 0..%u)\n", v,
-                  SCHED_ARC_MAX_STREAMS - 1);
-    return CCB_DEFAULT_STREAM_ID;
-}
-
-// h1317: GGML_GAUDI_SCAL_PASS_ROUTE selects the submit transport. Unset, empty
-// or exactly "0" -> the raw ccb ring (today's behaviour). "vendor" -> the
-// vendor's own scal_stream_submit on compute0 (the card-proven route for this
-// program shape, §11.213). Any other value is a named warning and the raw ring.
-// A string compare, not env_on (which reads "0" as ON). Read per submit because
-// the route is a per-pass decision, not a hot path.
-scal_pass_route pass_submit_route() {
-    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_ROUTE");
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
-        return scal_pass_route::raw_ring;
-    }
-    if (std::strcmp(v, "vendor") == 0) {
-        return scal_pass_route::vendor;
-    }
-    GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_ROUTE='%s' "
-                  "(want 'vendor', or unset/empty/0 for the raw ring); keeping the raw ring\n", v);
-    return scal_pass_route::raw_ring;
-}
-
-// h1317 Item 26: GGML_GAUDI_SCAL_PASS_BARRIERS brackets every dispatch with the
-// vendor's per-launch ALLOC_BARRIER_V2 + DISPATCH_BARRIER pair. OFF when unset,
-// empty or exactly "0" (a string compare, not env_on); any other value is ON.
-// Read per submit because it is a per-pass decision, not a hot path.
-bool pass_adds_barriers() {
-    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_BARRIERS");
-    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
-}
-
-// h1317 Item 38: GGML_GAUDI_SCAL_PASS_SPLIT lets a pass be scheduled as several
-// one-window programs. ON when unset, empty, or any value EXCEPT exactly "0" (a
-// string compare, not env_on, so "0" is the only OFF); off keeps the
-// pre-Item-38 single program and its refusal byte for byte. Read per submit.
-bool pass_splits() {
-    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_SPLIT");
-    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
-}
-
-// h1317 Item 29/30: GGML_GAUDI_SCAL_PASS_LIST_END selects the NOP that ends each
-// static list. Unset / empty / "switch" -> Synapse's switch_cq=1 end
-// (ecb::build_static_ecb_list_2chunk), the DEFAULT that completes the pass;
-// "pad" -> the padding-only end (ecb::build_static_ecb_list_2chunk_padend), the
-// A/B control that stalls at pass 4. Any other value is a named warning and the
-// switch end. Read per submit; the pure builder stays env-free.
-scal_pass_list_end pass_list_end() {
-    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_END");
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "switch") == 0) {
-        return scal_pass_list_end::switch_cq;
-    }
-    if (std::strcmp(v, "pad") == 0) {
-        return scal_pass_list_end::pad;
-    }
-    GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_LIST_END='%s' "
-                  "(want 'pad', or unset/empty/switch); keeping the switch end\n", v);
-    return scal_pass_list_end::switch_cq;
-}
-
-// h1317 Item 29: GGML_GAUDI_SCAL_PASS_CPU_ALL names every static descriptor's
-// engine CPU_INDEX_ALL (0xFE). OFF when unset, empty or exactly "0" (a string
-// compare, not env_on); any other value is ON. The one-partition guard lives in
-// the builder, which sees the distinct engines of the whole pass.
-bool pass_cpu_all() {
-    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_CPU_ALL");
-    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
-}
-
-// h1322 lever E2 (h1324: ON BY DEFAULT): GGML_GAUDI_SCAL_PASS_LIST_CACHE. Unset
-// or empty turns the cache ON with the default byte budget; exactly "0" keeps
-// today's list path byte for byte (OFF, the A/B control); any other value turns
-// it on and is the device byte budget. A value that does not parse, or is below
-// one 64 KiB list area (including the natural "1"), selects the default budget.
-// Read per submit (a per-pass decision; the run services forward it as a
-// process constant). The parse itself is pure (scal_list_cache_parse) so the
-// host test can exercise every arm.
-scal_list_cache_cfg list_cache_cfg() {
-    return scal_list_cache_parse(knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_CACHE"));
-}
 
 // h1320 Item 3: the pass's own host cost. OFF when unset, empty or exactly "0"
 // (a string compare, not env_on, which reads "0" as ON). Read ONCE via a
@@ -761,24 +645,29 @@ void scal_list_cache::commit(const std::vector<uint8_t> & material, uint32_t off
     cursor_ += plan.area_bytes;
 }
 
-std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks, size_t n,
-                                                  const scal_pass_opts & o, uint64_t recipe_base) {
-    std::vector<uint8_t> m;
+void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass_chunk * chunks, size_t n,
+                                       const scal_pass_opts & build_opts, uint64_t recipe_base) {
     if (chunks == nullptr) {
         n = 0;
     }
-    m.reserve(8 + 8 + 16 + n * 16);
+    m.reserve(m.size() + 8 + 8 + 16 + n * 16);
     put_u64_bytes(&m, (uint64_t) n);                                 // length first: mixed in
     put_u64_bytes(&m, recipe_base);
-    put_u32_bytes(&m, (uint32_t) o.list_end);
-    put_u32_bytes(&m, o.barrier_bracket ? 1u : 0u);
-    put_u32_bytes(&m, o.cpu_all ? 1u : 0u);
-    put_u32_bytes(&m, o.split ? 1u : 0u);
+    put_u32_bytes(&m, (uint32_t) build_opts.list_end);
+    put_u32_bytes(&m, build_opts.barrier_bracket ? 1u : 0u);
+    put_u32_bytes(&m, build_opts.cpu_all ? 1u : 0u);
+    put_u32_bytes(&m, build_opts.split ? 1u : 0u);
     for (size_t i = 0; i < n; i++) {
         put_u64_bytes(&m, chunks[i].cb_va);
         put_u32_bytes(&m, chunks[i].cb_size);
         put_u32_bytes(&m, chunks[i].qid);
     }
+}
+
+std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks, size_t n,
+                                                  const scal_pass_opts & o, uint64_t recipe_base) {
+    std::vector<uint8_t> m;
+    scal_list_cache_key_material_into(m, chunks, n, o, recipe_base);
     return m;
 }
 
@@ -814,7 +703,11 @@ bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk *
         return true;
     }
 
-    const std::vector<uint8_t> material = scal_list_cache_key_material(chunks, n, build_opts, recipe_base);
+    // h1327: build the key into the cache's scratch, so a pass allocates no
+    // vector; `material` is valid until the next call on this cache.
+    std::vector<uint8_t> & material = cache.key_scratch();
+    material.clear();
+    scal_list_cache_key_material_into(material, chunks, n, build_opts, recipe_base);
     if (const scal_list_cache_entry * hit = cache.find(material)) {
         scal_tpc_pass_plan p = hit->plan;
         p.staged_bytes       = 0;  // nothing was staged this pass
@@ -889,7 +782,9 @@ void scal_pass_timing_dump() {
 bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
                           std::string * err, scal_tpc_pass_plan * plan_out) {
     std::string acquire_err;
-    scal_stream * ss = scal_stream::acquire(fd, &acquire_err);
+    // h1327: one session lookup per pass (each takes a mutex and a map lookup).
+    hlthunk_session & sess = gaudi_session_for_fd(fd);
+    scal_stream *    ss   = sess.stream(true, &acquire_err);
     if (ss == nullptr) {
         return refusef(err, "scal stream acquire failed: %s",
                        acquire_err.empty() ? "(no reason reported)" : acquire_err.c_str());
@@ -898,16 +793,16 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // h1317 Item 2: the list home. scal_dram (the card-proven home) is the
     // default; the knob forces the pre-h1317 ECB area for the A/B control.
     const scal_pass_list_home home =
-        knob_uses_ecb_area() ? scal_pass_list_home::ecb_area : o.list_home;
+        scal_pass_knobs::instance().uses_ecb_area() ? scal_pass_list_home::ecb_area : o.list_home;
     // h1317: the submit transport. raw_ring is shipped; `vendor` routes the
     // program through the vendor's scal_stream_submit on compute0 (the
     // card-proven route for this shape). The list home and staging are common.
-    const scal_pass_route route = pass_submit_route();
+    const scal_pass_route route = scal_pass_knobs::instance().submit_route();
 
     // h1322 lever E2: the list-layer cache is engaged only on the scal-DRAM home
     // (the ECB area is a fixed shared control, not sized for a cache). OFF is
     // today's path byte for byte.
-    scal_list_cache_cfg cfg = list_cache_cfg();
+    scal_list_cache_cfg cfg = scal_pass_knobs::instance().list_cache_cfg();
     bool                cache_active = cfg.on && home == scal_pass_list_home::scal_dram;
 
     // Validate/build FIRST: a refused pass writes no list, stages nothing,
@@ -916,7 +811,9 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // Item 38 raised that cap from the 19-pair single-program limit to the
     // home's SCAL_PASS_MAX_LISTS (128) pairs. The program stage holds every
     // split program back to back (SCAL_PASS_MAX_PROGRAM_STAGE).
-    uint8_t              program[SCAL_PASS_MAX_PROGRAM_STAGE] = {};
+    // h1327: the non-cache path builds into this and allocates/zeros it there;
+    // the list-cache path uses `built_program` and leaves it empty.
+    std::vector<uint8_t> program;
     std::vector<uint8_t> list_stage;
 
     uint8_t * list_area       = nullptr;
@@ -934,7 +831,6 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         // card proved a TPC static list there is never executed (h1317 U1). Both
         // must be reachable before the build because the program carries the
         // buffer's core address.
-        hlthunk_session & sess = gaudi_session_for_fd(fd);
         if (sess.scal() == nullptr) {
             return refusef(err,
                            "list home scal_dram needs the scal operand shim (GGML_GAUDI_SCAL_OPERANDS=1 so "
@@ -978,13 +874,13 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // h1317 Item 26 / Item 29 / Item 38: the program-shape knobs are per-pass
     // decisions read here, so the pure builder stays env-free and the caller's
     // opts are not mutated.
-    const scal_pass_list_end list_end = pass_list_end();
-    const bool               cpu_all  = pass_cpu_all();
+    const scal_pass_list_end list_end = scal_pass_knobs::instance().list_end();
+    const bool               cpu_all  = scal_pass_knobs::instance().cpu_all();
     scal_pass_opts build_opts  = o;
-    build_opts.barrier_bracket = pass_adds_barriers();
+    build_opts.barrier_bracket = scal_pass_knobs::instance().adds_barriers();
     build_opts.list_end        = list_end;
     build_opts.cpu_all         = cpu_all;
-    build_opts.split           = pass_splits();
+    build_opts.split           = scal_pass_knobs::instance().splits();
     // h1317 Item 29 / Item 31: engagement proof — ONE line at pass init when
     // either new knob is non-default. Nothing is printed on the default path.
     if (list_end != scal_pass_list_end::switch_cq || cpu_all) {
@@ -998,8 +894,8 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // and no clock read, so the submitted bytes and the pass's behaviour are
     // unchanged.
     const bool timing = scal_pass_timing_enabled();
-    // The program the submit loop reads: the stack buffer on today's path, or
-    // the built/cached bytes under the list cache.
+    // The program the submit loop reads: `program` on today's path, or the
+    // built/cached bytes under the list cache.
     std::vector<uint8_t> built_program;
     const uint8_t *      program_ptr = nullptr;
 
@@ -1013,7 +909,7 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
             GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: on, budget %u B (%s)\n", cfg.budget,
                           cfg.budget_is_default ? "default" : "set");
         }
-        scal_copy * sc = gaudi_session_for_fd(fd).scal_copy_transport();
+        scal_copy * sc = sess.scal_copy_transport();
         if (sc == nullptr) {  // the check above passed; this is unreachable
             return refusef(err, "list home scal_dram: the scal copy transport is unavailable at the stage");
         }
@@ -1066,8 +962,9 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         if (timing) {
             build_t0 = std::chrono::steady_clock::now();
         }
+        program.assign(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
         const bool built = scal_tpc_pass_build(chunks, n, build_opts, list_area, list_area_bytes, list_area_core,
-                                               program, sizeof(program), &plan, err);
+                                               program.data(), (uint32_t) program.size(), &plan, err);
         if (timing) {
             scal_pass_timing_add_build(scal_pass_elapsed_us(build_t0, std::chrono::steady_clock::now()));
         }
@@ -1078,7 +975,7 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         // waits its own completion group, so the bytes are in DRAM before the
         // scheduler program is submitted.
         if (home == scal_pass_list_home::scal_dram) {
-            scal_copy * sc = gaudi_session_for_fd(fd).scal_copy_transport();
+            scal_copy * sc = sess.scal_copy_transport();
             if (sc == nullptr) {  // the check above passed; this is unreachable
                 return refusef(err, "list home scal_dram: the scal copy transport is unavailable at the stage");
             }
@@ -1098,13 +995,13 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
             }
             plan.staged_bytes = plan.area_bytes;
         }
-        program_ptr = program;
+        program_ptr = program.data();
     }
     plan.list_home = home;
     // h1317 Item 3: the ring's stream id. compute0's firmware index is 0; the
     // raw ring's default (31) is outside every configured compute set. The
     // knob lets the ring follow a configured compute stream.
-    plan.stream_id = pass_ring_stream_id();
+    plan.stream_id = scal_pass_knobs::instance().ring_stream_id();
     // h1317: the route the submit used. The vendor route submits on scal's
     // named compute0 stream, so it reports that name; the raw ring has no
     // named scal stream and leaves it empty.

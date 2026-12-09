@@ -1,0 +1,203 @@
+#pragma once
+
+// h1327: the scal-pass knobs, read ONCE per process.
+//
+// Every pass submit used to scan the environment eight times (knob_getenv is
+// getenv, a linear scan of the whole environment), which is microseconds on a
+// carrier that submits one pass per launch. The environment cannot change
+// during a run, so each value is read on first use and kept.
+//
+// One instance per process, built on first use. The submit path is
+// single-threaded (one launcher per process), so the lazy reads need no lock.
+// A host test that changes a knob with setenv / unsetenv calls
+// scal_pass_knobs::instance().reset() before the next submit.
+//
+// Header-only so any file that needs a scal-pass knob can ask for it.
+
+#include "gaudi-ops.h"            // knob_getenv, ggml.h (GGML_LOG_WARN)
+#include "gaudi-scal-tpc-pass.h"  // the enums, scal_list_cache_cfg and its parser, the stream constants
+
+#include <cstdint>
+#include <cstdlib>  // std::strtoul
+#include <cstring>  // std::strcmp
+
+namespace ggml::gaudi {
+
+class scal_pass_knobs {
+  public:
+    static scal_pass_knobs & instance() {
+        static scal_pass_knobs knobs;
+        return knobs;
+    }
+
+    // h1317 Item 2: GGML_GAUDI_SCAL_PASS_LIST_HOME=ecb selects the pre-h1317 ECB
+    // area (the card-proven failing control), so the same binary can reproduce
+    // the old form. OFF when unset, empty, or exactly "0" — a string compare,
+    // not env_on (which reads "0" as ON). Any other value keeps `opts.list_home`.
+    bool uses_ecb_area() {
+        return read(uses_ecb_area_, []() -> bool {
+            const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_HOME");
+            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+                return false;
+            }
+            if (std::strcmp(v, "ecb") == 0 || std::strcmp(v, "ecb_area") == 0) {
+                return true;
+            }
+            if (std::strcmp(v, "scal_dram") != 0) {
+                GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_LIST_HOME='%s' "
+                              "(want 'ecb' or 'scal_dram'); keeping the option's home\n", v);
+            }
+            return false;
+        });
+    }
+
+    // h1317 Item 3: GGML_GAUDI_SCAL_PASS_STREAM. Unset or empty -> the raw ring's
+    // default id (CCB_DEFAULT_STREAM_ID = 31, today's behaviour). Otherwise an
+    // integer 0..31: scal's compute set is ids 0..2 and stream 31 is outside every
+    // configured set (§11.118), so this lets the ring follow a configured compute
+    // stream (compute0 = 0, the stream every proven TPC arm went out on). Out of
+    // range or non-numeric is a named warn and the default.
+    uint32_t ring_stream_id() {
+        return read(ring_stream_id_, []() -> uint32_t {
+            const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_STREAM");
+            if (v == nullptr || v[0] == '\0') {
+                return CCB_DEFAULT_STREAM_ID;
+            }
+            char *              end = nullptr;
+            const unsigned long id  = std::strtoul(v, &end, 0);
+            if (end != v && end != nullptr && *end == '\0' && id < SCHED_ARC_MAX_STREAMS) {
+                return (uint32_t) id;
+            }
+            GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_STREAM='%s' (need 0..%u)\n", v,
+                          SCHED_ARC_MAX_STREAMS - 1);
+            return CCB_DEFAULT_STREAM_ID;
+        });
+    }
+
+    // h1317: GGML_GAUDI_SCAL_PASS_ROUTE selects the submit transport. Unset,
+    // empty or exactly "0" -> the raw ccb ring (today's behaviour). "vendor" ->
+    // the vendor's own scal_stream_submit on compute0 (the card-proven route for
+    // this program shape, §11.213). Any other value is a named warning and the
+    // raw ring. A string compare, not env_on (which reads "0" as ON).
+    scal_pass_route submit_route() {
+        return read(submit_route_, []() -> scal_pass_route {
+            const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+                return scal_pass_route::raw_ring;
+            }
+            if (std::strcmp(v, "vendor") == 0) {
+                return scal_pass_route::vendor;
+            }
+            GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_ROUTE='%s' "
+                          "(want 'vendor', or unset/empty/0 for the raw ring); keeping the raw ring\n", v);
+            return scal_pass_route::raw_ring;
+        });
+    }
+
+    // h1317 Item 26: GGML_GAUDI_SCAL_PASS_BARRIERS brackets every dispatch with
+    // the vendor's per-launch ALLOC_BARRIER_V2 + DISPATCH_BARRIER pair. OFF when
+    // unset, empty or exactly "0" (a string compare, not env_on); any other value
+    // is ON.
+    bool adds_barriers() {
+        return read(adds_barriers_, []() -> bool {
+            const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_BARRIERS");
+            return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+        });
+    }
+
+    // h1317 Item 38: GGML_GAUDI_SCAL_PASS_SPLIT lets a pass be scheduled as
+    // several one-window programs. ON when unset, empty, or any value EXCEPT
+    // exactly "0" (a string compare, not env_on, so "0" is the only OFF); off
+    // keeps the pre-Item-38 single program and its refusal byte for byte.
+    bool splits() {
+        return read(splits_, []() -> bool {
+            const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_SPLIT");
+            return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+        });
+    }
+
+    // h1317 Item 29/30: GGML_GAUDI_SCAL_PASS_LIST_END selects the NOP that ends
+    // each static list. Unset / empty / "switch" -> Synapse's switch_cq=1 end
+    // (ecb::build_static_ecb_list_2chunk), the DEFAULT that completes the pass;
+    // "pad" -> the padding-only end (ecb::build_static_ecb_list_2chunk_padend),
+    // the A/B control that stalls at pass 4. Any other value is a named warning
+    // and the switch end. The pure builder stays env-free.
+    scal_pass_list_end list_end() {
+        return read(list_end_, []() -> scal_pass_list_end {
+            const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_END");
+            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "switch") == 0) {
+                return scal_pass_list_end::switch_cq;
+            }
+            if (std::strcmp(v, "pad") == 0) {
+                return scal_pass_list_end::pad;
+            }
+            GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_LIST_END='%s' "
+                          "(want 'pad', or unset/empty/switch); keeping the switch end\n", v);
+            return scal_pass_list_end::switch_cq;
+        });
+    }
+
+    // h1317 Item 29: GGML_GAUDI_SCAL_PASS_CPU_ALL names every static descriptor's
+    // engine CPU_INDEX_ALL (0xFE). OFF when unset, empty or exactly "0" (a string
+    // compare, not env_on); any other value is ON. The one-partition guard lives
+    // in the builder, which sees the distinct engines of the whole pass.
+    bool cpu_all() {
+        return read(cpu_all_, []() -> bool {
+            const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_CPU_ALL");
+            return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+        });
+    }
+
+    // h1322 lever E2 (h1324: ON BY DEFAULT): GGML_GAUDI_SCAL_PASS_LIST_CACHE.
+    // Unset or empty turns the cache ON with the default byte budget; exactly "0"
+    // keeps today's list path byte for byte (OFF, the A/B control); any other
+    // value turns it on and is the device byte budget. A value that does not
+    // parse, or is below one 64 KiB list area (including the natural "1"),
+    // selects the default budget. The parse itself is pure
+    // (scal_list_cache_parse) so the host test can exercise every arm.
+    scal_list_cache_cfg list_cache_cfg() {
+        return read(list_cache_cfg_, []() -> scal_list_cache_cfg {
+            return scal_list_cache_parse(knob_getenv("GGML_GAUDI_SCAL_PASS_LIST_CACHE"));
+        });
+    }
+
+    // Test-only: forget every value, so the next call re-reads the environment.
+    // No production caller invokes it.
+    void reset() {
+        uses_ecb_area_  = {};
+        ring_stream_id_ = {};
+        submit_route_   = {};
+        adds_barriers_  = {};
+        splits_         = {};
+        list_end_       = {};
+        cpu_all_        = {};
+        list_cache_cfg_ = {};
+    }
+
+  private:
+    scal_pass_knobs() = default;
+
+    template <typename T> struct once {
+        bool loaded = false;
+        T    value  = T{};
+    };
+
+    template <typename T, typename F> static T read(once<T> & slot, F && fn) {
+        if (!slot.loaded) {
+            slot.value  = fn();
+            slot.loaded = true;
+        }
+        return slot.value;
+    }
+
+    once<bool>                uses_ecb_area_;
+    once<uint32_t>            ring_stream_id_;
+    once<scal_pass_route>     submit_route_;
+    once<bool>                adds_barriers_;
+    once<bool>                splits_;
+    once<scal_pass_list_end>  list_end_;
+    once<bool>                cpu_all_;
+    once<scal_list_cache_cfg> list_cache_cfg_;
+};
+
+}  // namespace ggml::gaudi

@@ -39,6 +39,7 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-sched-arc.h
     gaudi-scal-stream.h
     gaudi-scal-tpc-pass.h
+    gaudi-scal-pass-knobs.h
     gaudi-scal-init.h
     gaudi-scal-sync.h
     gaudi-completion.h
