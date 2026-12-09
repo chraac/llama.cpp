@@ -34791,9 +34791,12 @@ int rung_h1325_price() {
         // block, so neither program waits on anything the other produces —
         // the arm cannot hang on a cross-program dependency.
         if (is_xprog) {
-            if (gaudi_submit_transport_from_env() == submit_transport::legacy) {
-                printf("[H1325 REFUSE] xprog is a scal arm (two programs queued on the scal stream); unset "
-                       "GAUDI_SUBMIT\n");
+            // h1331: the direct-CS transport is the default when GAUDI_SUBMIT is unset, and it is
+            // what the other scal arms run on (they submit through scal_stream themselves); refuse
+            // only the other transports.
+            if (gaudi_submit_transport_from_env() != submit_transport::legacy) {
+                printf("[H1325 REFUSE] xprog needs the direct-CS transport the other scal arms run on "
+                       "(GAUDI_SUBMIT unset or legacy)\n");
                 return 3;
             }
             env_writer::setenv("GGML_GAUDI_SCAL_OPERANDS", "1", 1);
