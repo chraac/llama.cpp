@@ -131,6 +131,26 @@ class scal_pass_knobs {
         });
     }
 
+    // h1331: GGML_GAUDI_SCAL_PASS_ROUNDING selects the grouping rule. Unset,
+    // empty, exactly "split" or exactly "0" -> split (today's rule, byte for
+    // byte). "merge" -> merge (the flagged wait chunks in their own leading
+    // lists, everything after them in one list). Any other value is a named
+    // warning and split. A string compare, not env_on (which reads "0" as ON).
+    scal_pass_rounding rounding() {
+        return read(rounding_, []() -> scal_pass_rounding {
+            const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_ROUNDING");
+            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "split") == 0 || std::strcmp(v, "0") == 0) {
+                return scal_pass_rounding::split;
+            }
+            if (std::strcmp(v, "merge") == 0) {
+                return scal_pass_rounding::merge;
+            }
+            GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_ROUNDING='%s' "
+                          "(want 'merge', or unset/empty/split/0); keeping the split rounding\n", v);
+            return scal_pass_rounding::split;
+        });
+    }
+
     // h1317 Item 29/30: GGML_GAUDI_SCAL_PASS_LIST_END selects the NOP that ends
     // each static list. Unset / empty / "switch" -> Synapse's switch_cq=1 end
     // (ecb::build_static_ecb_list_2chunk), the DEFAULT that completes the pass;
@@ -202,6 +222,7 @@ class scal_pass_knobs {
         submit_route_   = {};
         bracket_        = {};
         splits_         = {};
+        rounding_       = {};
         list_end_       = {};
         cpu_all_        = {};
         list_cache_cfg_ = {};
@@ -221,6 +242,7 @@ class scal_pass_knobs {
         (void) submit_route();
         (void) bracket();
         (void) splits();
+        (void) rounding();
         (void) list_end();
         (void) cpu_all();
         (void) list_cache_cfg();
@@ -246,6 +268,7 @@ class scal_pass_knobs {
     once<scal_pass_route>     submit_route_;
     once<scal_pass_bracket>   bracket_;
     once<bool>                splits_;
+    once<scal_pass_rounding>  rounding_;
     once<scal_pass_list_end>  list_end_;
     once<bool>                cpu_all_;
     once<scal_list_cache_cfg> list_cache_cfg_;

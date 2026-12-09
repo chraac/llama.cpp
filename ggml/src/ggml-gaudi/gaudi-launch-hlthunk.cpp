@@ -348,6 +348,9 @@ class prepared_pass_table {
     struct pass {
         uint32_t                            ops    = 0;  // ops the pass held
         std::vector<hlthunk_session::cb_at> chunks;     // the finished chunk list
+        // h1331: indices into `chunks` of the chunks that begin a round. Stored
+        // with the pass so a replay carries the same merge flags.
+        std::vector<uint32_t>               wait_at;
         std::vector<byte_range>             ranges;     // S20 operand ranges
         std::vector<batch_word>             words;      // h1294: the completion words it publishes
     };
@@ -2189,6 +2192,10 @@ class hlthunk_launcher final : public launcher {
                                 }
                                 order_tag('W', p.qid);
                                 wait_chunks_++;
+                                // h1331: an unfolded leading wait begins its round.
+                                if (!batch_chunks_.empty()) {
+                                    batch_wait_at_.push_back((uint32_t) batch_chunks_.size() - 1);
+                                }
                             }
                             if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
                                 return -1;
@@ -2766,6 +2773,7 @@ class hlthunk_launcher final : public launcher {
                 }
                 const prepared_pass_table::pass & p = hit->passes[i];
                 batch_chunks_ = p.chunks;
+                batch_wait_at_ = p.wait_at;  // h1331: the same round starts on a replay
                 batch_build_words_ = p.words;  // h1294: the words this pass published
                 batch_ranges_ = p.ranges;  // S20: a host copy still drains this pass
                 batch_ops_    = p.ops;
@@ -3348,6 +3356,14 @@ class hlthunk_launcher final : public launcher {
     // regression can be attributed to the barrier choice.
     cb::barrier                       order_bar_      = cb::barrier::none;
     std::vector<hlthunk_session::cb_at> batch_chunks_;
+    // h1331: the indices (into batch_chunks_) of the chunks that BEGIN a round —
+    // the standalone wait chunks a partition's op round opens with. A parallel
+    // record so hlthunk_session::cb_at (and every chunk's bytes/order) is
+    // untouched; scal_pass_submit_chunks turns these into
+    // SCAL_PASS_CHUNK_BEGINS_ROUND flags for the merge rounding. The pass's
+    // closer is a wait too, but it ENDS a round (it spins on the published
+    // words after the publish chunks) and is deliberately not listed here.
+    std::vector<uint32_t>               batch_wait_at_;
     hlthunk_session::staging_buffer     batch_stage_{};
     hlthunk_session::staging_buffer     zero_buf_{};   // persistent zero page
     bool                                zero_ready_ = false;
@@ -6066,6 +6082,11 @@ class hlthunk_launcher final : public launcher {
         if (pushed) {
             order_tag('W', qid);  // wait_idx: spins on the indexed dep words
             wait_chunks_++;
+            // h1331: a standalone wait begins its partition's round; the
+            // closer (closer == true) ends the pass and is not flagged.
+            if (!closer && !batch_chunks_.empty()) {
+                batch_wait_at_.push_back((uint32_t) batch_chunks_.size() - 1);
+            }
             if (carry != 0) {
                 behalf_chunks_++;
             }
@@ -6124,6 +6145,10 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         order_tag('W', dep_op);  // spin on one dep op's words
+        // h1331: this wait leads the consumer's round, so it begins one.
+        if (!batch_chunks_.empty()) {
+            batch_wait_at_.push_back((uint32_t) batch_chunks_.size() - 1);
+        }
         return true;
     }
 
@@ -6504,11 +6529,24 @@ class hlthunk_launcher final : public launcher {
     // slot rather than increment it (see the per-op SO comment — an increment
     // saturates the 15-bit object and resets the device), so there is no SO
     // delta to poll and the unit is submitted with expected_delta == 0.
+    // h1331: the chunks that begin a round carry SCAL_PASS_CHUNK_BEGINS_ROUND
+    // (from batch_wait_at_); GGML_GAUDI_SCAL_PASS_ROUNDING=merge folds the op
+    // round, the publish round and the closer into one list under them.
     bool scal_pass_submit_chunks() {
         std::vector<scal_pass_chunk> chunks;
         chunks.reserve(batch_chunks_.size());
         for (const hlthunk_session::cb_at & c : batch_chunks_) {
             chunks.push_back({ c.cb_va, c.cb_size, c.qid });
+        }
+        // h1331: mark the chunks that begin a round with the parallel record the
+        // launcher kept as they were pushed. Nothing about a chunk's bytes or its
+        // position in this array changes; the default `split` rounding ignores
+        // the flags, and `merge` uses them to lift the leading waits into their
+        // own lists.
+        for (uint32_t i : batch_wait_at_) {
+            if (i < chunks.size()) {
+                chunks[i].flags |= SCAL_PASS_CHUNK_BEGINS_ROUND;
+            }
         }
         scal_pass_opts opts{};
         // The engine fetches a CB from the SRAM region its cb_va values live in
@@ -7237,6 +7275,7 @@ class hlthunk_launcher final : public launcher {
             prepared_pass_table::pass sp;
             sp.ops    = batch_ops_;
             sp.chunks = batch_chunks_;   // includes this pass's tail signals
+            sp.wait_at = batch_wait_at_;  // h1331: the round starts, for a replay's flags
             sp.ranges = std::move(pass_cache_ranges_cur_);
             sp.words  = std::move(pass_cache_words_cur_);   // h1294: replay waits these
             pass_cache_stage_.push_back(std::move(sp));
@@ -7302,6 +7341,7 @@ class hlthunk_launcher final : public launcher {
             usleep(batch_delay_us_);
         }
         batch_chunks_.clear();
+        batch_wait_at_.clear();  // h1331: its round-start indices go with it
         batch_sram_used_ = 0;
         batch_ops_       = 0;
         batch_max_cb_    = 0;

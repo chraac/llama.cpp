@@ -69,13 +69,41 @@
 
 namespace ggml::gaudi {
 
+// One chunk flag: this chunk BEGINS a round. The launcher sets it on the wait
+// chunks that lead an op round (a standalone wait_idx chunk, not the pass's
+// closer, which ENDS a round and rides after the publish chunks). The default
+// `split` rounding ignores it, so every chunk array built before h1331 keeps
+// its lists byte for byte; the `merge` rounding uses it to put those waits in
+// their own lists ahead of everything they lead.
+constexpr uint32_t SCAL_PASS_CHUNK_BEGINS_ROUND = 1u << 0;
+
 // One launcher chunk, the same triple submit_at_group takes: the command
 // buffer's device VA, its byte length, and the TPC launch queue it belongs to.
+// `flags` is a bit set of SCAL_PASS_CHUNK_*; every pre-h1331 brace initialiser
+// `{cb_va, cb_size, qid}` still compiles and means flags = 0.
 struct scal_pass_chunk {
     uint64_t cb_va;    // >= opts.recipe_base_va; the descriptor offset is cb_va - base
     uint32_t cb_size;  // 1..0x1FFF (the STATIC_DESC_V2 13-bit size field)
     uint32_t qid;      // a stream-0 TPC launch queue (gaudi2_tpc_qid(t, 0), t in 0..23)
+    uint32_t flags = 0;  // SCAL_PASS_CHUNK_BEGINS_ROUND
 };
+
+// h1331: how a pass's chunks are grouped into static lists.
+//   split  today's rule (default, byte for byte): a new list whenever an engine
+//          already appears in the current one. The chunk flags are IGNORED.
+//   merge  the wait chunks (SCAL_PASS_CHUNK_BEGINS_ROUND) keep the split rule
+//          among themselves and sit in their own lists first; every chunk that
+//          follows goes into ONE list, engine repeats allowed, in array order,
+//          cut only when a list holds its 30-descriptor budget. An engine runs
+//          its descriptors in order, so per-engine order is still the array
+//          order.
+// GGML_GAUDI_SCAL_PASS_ROUNDING selects it (unset/empty/split/0 = split,
+// merge = merge, anything else = a named warning and split).
+enum class scal_pass_rounding { split, merge };
+
+inline const char * scal_pass_rounding_name(scal_pass_rounding r) {
+    return r == scal_pass_rounding::merge ? "merge" : "split";
+}
 
 // Where a pass's static lists live. h1317: the card proved a TPC static list
 // in the stream's ECB area is never executed (U1), while the same bytes in a
@@ -183,6 +211,14 @@ struct scal_pass_opts {
     // byte (the A/B control). The struct default governs a pure build; the
     // submit overrides it from the env.
     bool                split = true;
+    // h1331: how the chunks are grouped into lists. `split` (the default) is
+    // today's engine-repeat rule, byte for byte, and ignores every chunk flag;
+    // `merge` puts the flagged wait chunks in their own leading lists and every
+    // chunk after them into one list (engine repeats allowed, array order),
+    // cut at the 30-descriptor list budget. GGML_GAUDI_SCAL_PASS_ROUNDING; the
+    // struct default governs a pure build, the submit overrides it from the
+    // knob class.
+    scal_pass_rounding   rounding = scal_pass_rounding::split;
 };
 
 // The one-chunk scheduler-program contract. 256 B is the firmware's window; a
@@ -305,7 +341,9 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
 // GGML_GAUDI_SCAL_PASS_ROUTE=vendor). Item 38: GGML_GAUDI_SCAL_PASS_SPLIT
 // (default on) may cut the lists into several one-window programs, queued back
 // to back on the same stream with no wait between them; with split off there is
-// exactly one program, as before. Then polls `sob_addr` until it has gained
+// exactly one program, as before. h1331: GGML_GAUDI_SCAL_PASS_ROUNDING picks the
+// grouping rule (split, the default, or merge) and is applied to the build the
+// way the other knob-backed options are. Then polls `sob_addr` until it has gained
 // `expected_delta` (or `timeout_us` elapses; `expected_delta == 0` submits and
 // returns without waiting). Returns false with a named reason on any refusal or
 // timeout — including an unavailable operand shim or scal copy transport, which
@@ -449,8 +487,12 @@ class scal_list_cache {
     std::vector<uint8_t>                     key_scratch_;
 };
 
-// The exact bytes the key is derived from: (n, recipe_base, the four options
-// that change the built bytes, then each chunk's cb_va/cb_size/qid). Pure.
+// The exact bytes the key is derived from: (n, recipe_base, every option that
+// changes the built bytes — list_end, the effective bracket,
+// skip_recipe_base_update, cpu_all, split and the h1331 rounding — then each
+// chunk's cb_va/cb_size/qid and its flags). The rounding and the flags are in
+// the material because a merged and a split build of the SAME chunk array
+// produce different lists. Pure.
 std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks, size_t n,
                                                   const scal_pass_opts & build_opts, uint64_t recipe_base);
 

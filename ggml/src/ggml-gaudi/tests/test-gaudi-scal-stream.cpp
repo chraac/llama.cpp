@@ -361,6 +361,54 @@ namespace {
 // tpc index -> a stream-0 qid (the launcher's own mapping)
 uint32_t tpc_qid(uint32_t t) { return gaudi2_tpc_qid(t, 0); }
 
+// h1331: the pre-h1331 grouping rule, computed independently in the test: a new
+// list whenever the chunk's engine already appears in the list being built.
+// Element i is chunk i's list index.
+std::vector<uint32_t> old_rule_list_of(const std::vector<uint32_t> & tpc_in) {
+    std::vector<uint32_t> list_of(tpc_in.size());
+    uint32_t              mask = 0;
+    uint32_t              nl   = 0;
+    for (size_t i = 0; i < tpc_in.size(); i++) {
+        const uint32_t bit = 1u << tpc_in[i];
+        if ((mask & bit) != 0) {
+            nl++;
+            mask = 0;
+        }
+        list_of[i] = nl;
+        mask |= bit;
+    }
+    return list_of;
+}
+
+// list index per chunk -> list index -> chunk indices, for comparing against the
+// builder's output.
+std::vector<std::vector<uint32_t>> lists_from_list_of(const std::vector<uint32_t> & list_of) {
+    std::vector<std::vector<uint32_t>> out;
+    for (size_t i = 0; i < list_of.size(); i++) {
+        if (out.size() <= list_of[i]) {
+            out.resize(list_of[i] + 1);
+        }
+        out[list_of[i]].push_back((uint32_t) i);
+    }
+    return out;
+}
+
+// The grouping the builder produced, read back from the built static lists. The
+// chunks in these tests use cb_va = base + 0x40 * i, so a descriptor's
+// addr_offset identifies its chunk.
+std::vector<std::vector<uint32_t>> grouping_from_area(const std::vector<uint8_t> & area, uint32_t n_lists) {
+    std::vector<std::vector<uint32_t>> out(n_lists);
+    for (uint32_t l = 0; l < n_lists; l++) {
+        const auto descs = decode_static_list(area.data() + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES +
+                                              STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+        for (const decoded_desc & d : descs) {
+            EXPECT_EQ(d.addr_offset % 0x40u, 0u) << "list " << l << " offset " << d.addr_offset;
+            out[l].push_back(d.addr_offset / 0x40u);
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 // (a)-(d): the grouping rule and every descriptor field, from the built bytes.
@@ -512,6 +560,188 @@ TEST_F(ScalStreamTest, ScalTpcPassEngineCount) {
         EXPECT_EQ(plan.n_descriptors, 5u);
     }
 }
+
+// h1331 (a): with every chunk flag zero the split rounding is exactly today's
+// grouping, compared against the rule recomputed here in the test.
+TEST_F(ScalStreamTest, ScalTpcPassSplitZeroFlagsReproducesTodaysGrouping) {
+    constexpr uint64_t          base = 0x10000u;
+    const std::vector<uint32_t> tpc_in = { 0, 5, 0, 12, 5, 0, 23 };
+    std::vector<scal_pass_chunk> chunks(tpc_in.size());
+    for (size_t i = 0; i < tpc_in.size(); i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(tpc_in[i]) };  // flags = 0
+        EXPECT_EQ(chunks[i].flags, 0u);
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;  // split is the default rounding
+    EXPECT_EQ((int) opts.rounding, (int) scal_pass_rounding::split);
+
+    std::vector<uint8_t> area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks.data(), chunks.size(), opts, area.data(),
+                                                 (uint32_t) area.size(), 0x90010000u, program.data(),
+                                                 (uint32_t) program.size(), &plan, &err)) << err;
+
+    const auto expected = lists_from_list_of(old_rule_list_of(tpc_in));
+    ASSERT_EQ(plan.n_lists, expected.size());
+    EXPECT_EQ(plan.n_descriptors, (uint32_t) tpc_in.size());
+    EXPECT_EQ(grouping_from_area(area, plan.n_lists), expected);
+    EXPECT_EQ(plan.n_lists, 3u);  // L0 {0,5}  L1 {0,12,5}  L2 {0,23}
+}
+
+// h1331 (b): flags set, split rounding. The flags change nothing: wait chunks
+// stay where today's rule puts them (in this array that is their own list) and
+// the rest group as today, byte for byte.
+TEST_F(ScalStreamTest, ScalTpcPassSplitIgnoresRoundMarks) {
+    constexpr uint64_t          base = 0x10000u;
+    // two leading waits on distinct engines, then op/pub chunks whose first
+    // chunk repeats a wait's engine (so today's rule starts the second list
+    // there: the waits end up in a list of their own).
+    const std::vector<uint32_t> tpc_in = { 3, 7, 3, 9, 3, 7 };
+    const std::vector<uint32_t> flags  = { SCAL_PASS_CHUNK_BEGINS_ROUND, SCAL_PASS_CHUNK_BEGINS_ROUND, 0, 0, 0, 0 };
+    std::vector<scal_pass_chunk> chunks(tpc_in.size());
+    std::vector<scal_pass_chunk> plain(tpc_in.size());
+    for (size_t i = 0; i < tpc_in.size(); i++) {
+        chunks[i] = { base + 0x40ull * i, 24u, tpc_qid(tpc_in[i]), flags[i] };
+        plain[i]  = { base + 0x40ull * i, 24u, tpc_qid(tpc_in[i]) };  // flags = 0
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;
+
+    std::vector<uint8_t> area(16384, 0), area_plain(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan, plan_plain;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks.data(), chunks.size(), opts, area.data(),
+                                                 (uint32_t) area.size(), 0x90010000u, program.data(),
+                                                 (uint32_t) program.size(), &plan, &err)) << err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(plain.data(), plain.size(), opts, area_plain.data(),
+                                                 (uint32_t) area_plain.size(), 0x90010000u, program.data(),
+                                                 (uint32_t) program.size(), &plan_plain, &err)) << err;
+
+    // the default path's bytes are unchanged by the flags
+    EXPECT_EQ(area, area_plain);
+    EXPECT_EQ(plan.n_lists, plan_plain.n_lists);
+
+    // and today's rule is what the test computes: L0 {0,1}  L1 {2,3}  L2 {4,5}
+    const auto expected = lists_from_list_of(old_rule_list_of(tpc_in));
+    EXPECT_EQ(grouping_from_area(area, plan.n_lists), expected);
+    ASSERT_EQ(plan.n_lists, 3u);
+    // the waits are in their own list; no wait shares a list with a non-wait
+    const auto grouping = grouping_from_area(area, plan.n_lists);
+    for (uint32_t l = 0; l < grouping.size(); l++) {
+        bool has_wait = false, has_plain = false;
+        for (uint32_t i : grouping[l]) {
+            ((flags[i] & SCAL_PASS_CHUNK_BEGINS_ROUND) != 0 ? has_wait : has_plain) = true;
+        }
+        EXPECT_FALSE(has_wait && has_plain) << "list " << l << " mixes a wait with a non-wait";
+    }
+    EXPECT_EQ(grouping[0], (std::vector<uint32_t>{ 0, 1 }));  // both waits, nothing else
+}
+
+// h1331 (c): the merge rounding. The flagged waits keep the old rule among
+// themselves in their own leading lists; every chunk after them goes into one
+// merged list, engine repeats allowed, in array order, cut at the list's 30-
+// descriptor budget. An engine's descriptors are never out of array order.
+TEST_F(ScalStreamTest, ScalTpcPassMergePutsWaitsFirstAndCutsAtTheDescriptorBudget) {
+    constexpr uint64_t base = 0x10000u;
+    // two leading waits on distinct engines (one wait list) + 35 non-wait
+    // chunks cycling 17 engines (so repeats are everywhere).
+    std::vector<uint32_t>        tpc_in;
+    std::vector<scal_pass_chunk> chunks;
+    tpc_in.push_back(3);
+    tpc_in.push_back(7);
+    for (uint32_t i = 0; i < 35; i++) {
+        tpc_in.push_back(i % 17u);
+    }
+    const size_t n = tpc_in.size();
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t fl = i < 2 ? SCAL_PASS_CHUNK_BEGINS_ROUND : 0u;
+        chunks.push_back({ base + 0x40ull * i, 24u, tpc_qid(tpc_in[i]), fl });
+    }
+
+    scal_pass_opts opts{};
+    opts.recipe_base_va = base;
+    opts.rounding       = scal_pass_rounding::merge;
+
+    std::vector<uint8_t> area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks.data(), n, opts, area.data(), (uint32_t) area.size(),
+                                                 0x90010000u, program.data(), (uint32_t) program.size(), &plan,
+                                                 &err)) << err;
+
+    // waits: one list {0,1}; every non-wait: 30 descriptors, then 5 -> L1, L2.
+    ASSERT_EQ(plan.n_lists, 3u);
+    EXPECT_EQ(plan.n_descriptors, (uint32_t) n);
+    const auto grouping = grouping_from_area(area, plan.n_lists);
+    ASSERT_EQ(grouping.size(), 3u);
+    EXPECT_EQ(grouping[0], (std::vector<uint32_t>{ 0, 1 }));
+    std::vector<uint32_t> want1, want2;
+    for (uint32_t i = 2; i < 2 + 30; i++) {
+        want1.push_back(i);
+    }
+    for (uint32_t i = 2 + 30; i < (uint32_t) n; i++) {
+        want2.push_back(i);
+    }
+    EXPECT_EQ(grouping[1], want1);  // exactly the 30-descriptor budget, array order
+    EXPECT_EQ(grouping[2], want2);  // the remainder, array order
+
+    // No list mixes a wait with a non-wait, and per-engine order is the array
+    // order (the merge's safety property).
+    std::vector<int> last_chunk_for_tpc(24, -1);
+    for (uint32_t l = 0; l < grouping.size(); l++) {
+        bool has_wait = false, has_plain = false;
+        ASSERT_LE(grouping[l].size(), (size_t) ecb::MAX_STATIC_DESCS_2CHUNK) << "list " << l;
+        for (uint32_t i : grouping[l]) {
+            const bool is_wait = (chunks[i].flags & SCAL_PASS_CHUNK_BEGINS_ROUND) != 0;
+            (is_wait ? has_wait : has_plain) = true;
+            EXPECT_GT((int) i, last_chunk_for_tpc[tpc_in[i]])
+                << "engine " << tpc_in[i] << " chunk " << i << " after " << last_chunk_for_tpc[tpc_in[i]];
+            last_chunk_for_tpc[tpc_in[i]] = (int) i;
+        }
+        EXPECT_FALSE(has_wait && has_plain) << "list " << l << " mixes a wait with a non-wait";
+    }
+
+    // A pass with no waits merges every chunk into one list.
+    scal_pass_opts plain_opts = opts;
+    for (scal_pass_chunk & c : chunks) {
+        c.flags = 0;
+    }
+    scal_tpc_pass_plan plain_plan;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks.data(), 3, plain_opts, area.data(), (uint32_t) area.size(),
+                                                 0x90010000u, program.data(), (uint32_t) program.size(), &plain_plan,
+                                                 &err)) << err;
+    EXPECT_EQ(plain_plan.n_lists, 1u);
+    EXPECT_EQ(plain_plan.n_descriptors, 3u);
+}
+
+// h1331 (d): GGML_GAUDI_SCAL_PASS_ROUNDING's parse, through the test-scope
+// env_writer (the knob class reads once per process and the writer re-reads it).
+TEST_F(ScalStreamTest, ScalTpcPassRoundingKnob) {
+    using ggml::gaudi::scal_pass_knobs;
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUNDING");
+    EXPECT_EQ((int) scal_pass_knobs::instance().rounding(), (int) scal_pass_rounding::split);
+
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS_ROUNDING", "merge", 1);
+    EXPECT_EQ((int) scal_pass_knobs::instance().rounding(), (int) scal_pass_rounding::merge);
+
+    for (const char * v : { "split", "0", "" }) {
+        env_writer::setenv("GGML_GAUDI_SCAL_PASS_ROUNDING", v, 1);
+        EXPECT_EQ((int) scal_pass_knobs::instance().rounding(), (int) scal_pass_rounding::split) << "value '" << v << "'";
+    }
+    // anything else is split (with a named warning)
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS_ROUNDING", "round", 1);
+    EXPECT_EQ((int) scal_pass_knobs::instance().rounding(), (int) scal_pass_rounding::split);
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUNDING");
+
+    // the name table
+    EXPECT_STREQ(scal_pass_rounding_name(scal_pass_rounding::split), "split");
+    EXPECT_STREQ(scal_pass_rounding_name(scal_pass_rounding::merge), "merge");
+}
+
 
 // h1317 Item 29: the two program-shape knobs. `cpu_all` names a ONE-engine
 // pass's descriptors CPU_INDEX_ALL (0xFE) and is refused for a multi-engine

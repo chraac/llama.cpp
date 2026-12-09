@@ -110,10 +110,12 @@ constexpr uint32_t kDescSizeMax = 0x1FFF;               // STATIC_DESC_V2's 13-b
 // CB; valid only when the whole pass names ONE engine (the one-partition guard
 // in scal_tpc_pass_build).
 constexpr uint32_t kCpuIndexAll = 0xFE;
-// One list never carries more descriptors than there are engines (a repeated
-// engine starts a new list), so the 256-B static list's 30-descriptor cap is
-// unreachable by construction. Keep a fixed stack array at the hard ceiling.
-constexpr uint32_t kMaxDescsPerList = 24;
+// The 256-B static list's own descriptor budget (4 B LIST_SIZE + 8 B per
+// descriptor + 4 B switch NOP + 4 B filler = 252 <= 256). Under the `split`
+// rounding a list never carries more than the 24 TPC engines (a repeated engine
+// starts a new list), so this bound is unreachable there; under `merge` a list
+// is cut exactly at it. Keep the fixed stack array at the hard ceiling.
+constexpr uint32_t kMaxDescsPerList = ecb::MAX_STATIC_DESCS_2CHUNK;  // 30
 
 }  // namespace
 
@@ -197,23 +199,77 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
     // ---- 2. group the chunks into per-launch lists -------------------------
     // LOAD-BEARING: the legacy chunk array is submitted in order and each
     // queue's FIFO gives that engine its chunks in array order. A scal list
-    // carries at most one descriptor per engine, so a repeated engine starts
-    // the next list. That reproduces, across the program-ordered dispatches,
-    // exactly the per-engine order the array has today.
+    // carries at most one descriptor per engine under `split`, so a repeated
+    // engine starts the next list. That reproduces, across the program-ordered
+    // dispatches, exactly the per-engine order the array has today.
+    //
+    // h1331 (`merge`): the chunks the launcher flags BEGINS_ROUND are waits
+    // that lead a round. They keep the same repeat rule among themselves and
+    // always sit in their own lists first; every chunk after them goes into ONE
+    // list, engine repeats allowed, in array order, cut only when a list holds
+    // its kMaxDescsPerList budget. An engine executes the descriptors of a list
+    // in order, so its own chunks are still the array order — which is what
+    // makes the merge safe (and the closer, which is not flagged, stays after
+    // the publish chunks it waits on). `split` (the default) ignores the flags
+    // entirely, so a flagged array builds today's lists byte for byte.
     std::vector<uint32_t> list_of(n);
     {
-        uint32_t mask = 0;  // engines already named in the list being built
-        uint32_t nl   = 0;
-        for (size_t i = 0; i < n; i++) {
-            const uint32_t bit = 1u << tpc[i];
-            if ((mask & bit) != 0) {
-                nl++;
-                mask = 0;
+        uint32_t n_lists = 0;
+        if (o.rounding == scal_pass_rounding::merge) {
+            uint32_t mask       = 0;      // engines already named in the current WAIT list
+            uint32_t nl         = 0;      // current wait list index
+            bool     any_wait   = false;
+            bool     seen_plain = false;
+            for (size_t i = 0; i < n; i++) {
+                if ((chunks[i].flags & SCAL_PASS_CHUNK_BEGINS_ROUND) == 0) {
+                    seen_plain = true;
+                    continue;
+                }
+                if (seen_plain) {
+                    return refusef(err,
+                                   "chunk %zu begins a round but follows a chunk that does not; the merge rounding "
+                                   "needs every round-start wait before the chunks it leads",
+                                   i);
+                }
+                any_wait = true;
+                const uint32_t bit = 1u << tpc[i];
+                if ((mask & bit) != 0) {
+                    nl++;
+                    mask = 0;
+                }
+                list_of[i] = nl;
+                mask |= bit;
             }
-            list_of[i] = nl;
-            mask |= bit;
+            // Every non-wait chunk: one merged list in array order, repeated
+            // engines allowed, cut at the list's descriptor budget.
+            uint32_t next = any_wait ? nl + 1 : 0;
+            uint32_t nd   = 0;
+            for (size_t i = 0; i < n; i++) {
+                if ((chunks[i].flags & SCAL_PASS_CHUNK_BEGINS_ROUND) != 0) {
+                    continue;
+                }
+                if (nd == kMaxDescsPerList) {
+                    next++;
+                    nd = 0;
+                }
+                list_of[i] = next;
+                nd++;
+            }
+            n_lists = nd != 0 ? next + 1 : (any_wait ? nl + 1 : 0);
+        } else {
+            uint32_t mask = 0;  // engines already named in the list being built
+            uint32_t nl   = 0;
+            for (size_t i = 0; i < n; i++) {
+                const uint32_t bit = 1u << tpc[i];
+                if ((mask & bit) != 0) {
+                    nl++;
+                    mask = 0;
+                }
+                list_of[i] = nl;
+                mask |= bit;
+            }
+            n_lists = nl + 1;
         }
-        const uint32_t n_lists = nl + 1;
 
         // h1317 Item 26 / h1331: the bracket shape. `bracket` is the explicit
         // control and wins; `barrier_bracket` is the historical dispatch alias.
@@ -738,7 +794,7 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
     if (chunks == nullptr) {
         n = 0;
     }
-    m.reserve(m.size() + 8 + 8 + 24 + n * 16);
+    m.reserve(m.size() + 8 + 8 + 28 + n * 20);
     put_u64_bytes(&m, (uint64_t) n);                                 // length first: mixed in
     put_u64_bytes(&m, recipe_base);
     put_u32_bytes(&m, (uint32_t) build_opts.list_end);
@@ -752,10 +808,15 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
     put_u32_bytes(&m, build_opts.skip_recipe_base_update ? 1u : 0u);
     put_u32_bytes(&m, build_opts.cpu_all ? 1u : 0u);
     put_u32_bytes(&m, build_opts.split ? 1u : 0u);
+    // h1331: the rounding and the chunk flags both change the built lists (a
+    // merged and a split build of the same chunks must never alias), so both
+    // are part of the material.
+    put_u32_bytes(&m, (uint32_t) build_opts.rounding);
     for (size_t i = 0; i < n; i++) {
         put_u64_bytes(&m, chunks[i].cb_va);
         put_u32_bytes(&m, chunks[i].cb_size);
         put_u32_bytes(&m, chunks[i].qid);
+        put_u32_bytes(&m, chunks[i].flags);
     }
 }
 
@@ -996,6 +1057,9 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     build_opts.list_end        = list_end;
     build_opts.cpu_all         = cpu_all;
     build_opts.split           = scal_pass_knobs::instance().splits();
+    // h1331: the grouping rule. split (the default) keeps today's lists byte
+    // for byte, whatever the chunk flags say; merge honours them.
+    build_opts.rounding        = scal_pass_knobs::instance().rounding();
     // h1317 Item 29 / Item 31: engagement proof — ONE line at pass init when
     // either new knob is non-default. Nothing is printed on the default path.
     if (list_end != scal_pass_list_end::switch_cq || cpu_all) {
