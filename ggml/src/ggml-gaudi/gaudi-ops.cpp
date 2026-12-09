@@ -29,6 +29,7 @@
 
 #include "gaudi-d4-kernel-name.h"
 #include "gaudi-ecb-list.h"  // h596: SCHED_GROUP_MME_COMPUTE / RECIPE_IDX_PATCHING
+#include "gaudi-env.h"       // h1327: the environment as a self-checking hash table
 #include "gaudi-host-map.h"
 #include "gaudi-mme-desc.h"  // h596: the `abt` emitter + the claim seam's plan
 #include "gaudi-q6-kernel-name.h"
@@ -54,8 +55,12 @@
 // knob_getenv() instead of getenv() directly, so the ONE `[gaudi-knobs]` line
 // names every state the backend read. The recorded value pointer is the
 // environment's; getenv storage is stable for the process lifetime. Once the
-// line has been emitted the hot path is a relaxed load + getenv (no lock), so a
-// per-op knob read costs what it did before.
+// line has been emitted the hot path is a relaxed load + the lookup (no lock).
+//
+// h1327: the lookup is no longer libc getenv (a linear scan of the whole
+// environment) but env_snapshot, a hash table that is rebuilt whenever the
+// `environ` array changes. A read is still live: a knob set after the first
+// read is seen, exactly as getenv saw it.
 namespace {
 struct knob_registry {
     std::mutex             mu;
@@ -71,7 +76,7 @@ knob_registry & knobs() {
 namespace ggml::gaudi {
 
 const char * knob_getenv(const char * name) {
-    const char * v = getenv(name);
+    const char * v = env_snapshot::instance().find(name);
     if (!knobs().emitted.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lock(knobs().mu);
         if (!knobs().emitted.load(std::memory_order_relaxed)) {

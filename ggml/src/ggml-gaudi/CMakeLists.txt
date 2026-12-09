@@ -33,6 +33,7 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-tpc-elf.cpp
     gaudi-ecb-list.h
     gaudi-ecb-list.cpp
+    gaudi-env.h  # h1327: the environment as a self-checking hash table (knob_getenv)
     gaudi-hlthunk-shim.cpp
     gaudi-hlthunk-shim.h
     gaudi-hlthunk-session.h

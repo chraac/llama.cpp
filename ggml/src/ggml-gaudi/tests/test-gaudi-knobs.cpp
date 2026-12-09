@@ -14,6 +14,7 @@
  * registry read, test-gaudi-knobs fails before the tree's own sources matter.
  */
 
+#include "gaudi-env.h"  // h1327: the environment table behind knob_getenv
 #include "gaudi-ops.h"
 
 #include <gtest/gtest.h>
@@ -224,4 +225,47 @@ TEST(knobs, routed_headers_have_no_raw_GGML_GAUDI_getenv) {
         }
     }
     EXPECT_TRUE(report.empty()) << "unregistered GGML_GAUDI_* getenv sites remain:\n" << report;
+}
+
+// h1327: knob_getenv reads a hash table of the environment, not libc getenv.
+// What the table must keep is that a read stays LIVE: a name set, changed or
+// unset after the first read is seen on the next read, exactly as getenv saw
+// it. This goes through the table directly, so an in-process flip leaves no
+// stale pointer in the knob registry's record (that record is tested above).
+TEST(knobs, env_snapshot_follows_in_process_changes) {
+    // assembled at runtime: the allowlist gate reads every GGML_GAUDI_* literal
+    // in the sources, so a host test's own names must not look like a knob.
+    static const std::string    name = knob_name("H1327_ENV_SNAPSHOT");
+    static const std::string    late = knob_name("H1327_ENV_SNAPSHOT_LATE");
+    ggml::gaudi::env_snapshot & env  = ggml::gaudi::env_snapshot::instance();
+
+    unsetenv(name.c_str());
+    EXPECT_EQ(env.find(name.c_str()), nullptr) << "an unset name must read as unset";
+
+    setenv(name.c_str(), "one", 1);
+    ASSERT_NE(env.find(name.c_str()), nullptr);
+    EXPECT_STREQ(env.find(name.c_str()), "one");
+
+    setenv(name.c_str(), "two", 1);  // overwritten in place
+    ASSERT_NE(env.find(name.c_str()), nullptr);
+    EXPECT_STREQ(env.find(name.c_str()), "two");
+
+    setenv(name.c_str(), "", 1);  // an empty value is "", not unset
+    ASSERT_NE(env.find(name.c_str()), nullptr);
+    EXPECT_STREQ(env.find(name.c_str()), "");
+
+    unsetenv(name.c_str());
+    EXPECT_EQ(env.find(name.c_str()), nullptr) << "an unset after the first read must be seen";
+
+    // a name first seen after the table was built
+    setenv(late.c_str(), "late", 1);
+    ASSERT_NE(env.find(late.c_str()), nullptr);
+    EXPECT_STREQ(env.find(late.c_str()), "late");
+    unsetenv(late.c_str());
+    EXPECT_EQ(env.find(late.c_str()), nullptr);
+
+    // a name that was already in the environment when the table was built
+    if (const char * path = std::getenv("PATH"); path != nullptr) {
+        EXPECT_STREQ(env.find("PATH"), path);
+    }
 }
