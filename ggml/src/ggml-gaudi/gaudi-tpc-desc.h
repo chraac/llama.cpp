@@ -601,16 +601,25 @@ inline const tpc_launch_form_state & tpc_launch_form() {
             default: return ours;
         }
     }
-    // unset/empty: the h1317 Item 36 scal-pass default.
+    // unset/empty: the scal-pass default. h1317 Item 36 armed `vendor` (the
+    // prefix before every kernel program); h1331 makes it `vendor_init` (the
+    // prefix once per TPC engine per pass), the user's decision of 2026-12-10
+    // after the four-process interleaves: the pass reads -4.16 % against
+    // shipped on the 27B tg64 and -5.52 % on the 1B with it, against -10.18 %
+    // and -15.52 % with `vendor`. `vendor` stays reachable by name as the A/B
+    // control; `default` still restores our form.
     if (tpc_scal_pass_default_armed()) {
         if (!tpc_launch_form_engagement_line_printed()) {
             tpc_launch_form_engagement_line_printed() = true;
             std::fprintf(stderr,
-                         "ggml-gaudi: tpc: launch form vendor (scal pass default — 13-packet prefetch "
-                         "to tsb_cfg_mtrr_2, icache base masked to 0xFFFFE000, prefetch tpc_cmd 0x10, "
-                         "launch tpc_cmd 0x0f; GGML_GAUDI_TPC_LAUNCH_FORM=default restores our form)\n");
+                         "ggml-gaudi: tpc: launch form vendor_init (scal pass default — 13-packet "
+                         "prefetch to tsb_cfg_mtrr_2, icache base masked to 0xFFFFE000, prefetch "
+                         "tpc_cmd 0x10, launch tpc_cmd 0x0f; the prefix is emitted once per TPC engine "
+                         "per pass, as the head of that engine's first program; "
+                         "GGML_GAUDI_TPC_LAUNCH_FORM=vendor restores the prefix before every program, "
+                         "=default restores our form)\n");
         }
-        return vendor;
+        return vendor_init;
     }
     return ours;
 }

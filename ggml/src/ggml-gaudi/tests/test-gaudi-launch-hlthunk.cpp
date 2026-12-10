@@ -427,7 +427,7 @@ static uint32_t launch_form_pkt_val(const std::vector<uint8_t> & bytes, size_t p
     return val;
 }
 
-TEST(LaunchForm, ScalPassDefaultIsVendorAndDefaultRestoresOurs) {
+TEST(LaunchForm, ScalPassDefaultIsVendorInitAndDefaultRestoresOurs) {
     const uint64_t kernel_va = 0x0001001800002000ull;
 
     // (a) knob unset, scal-pass default NOT armed -> today's bytes, unchanged.
@@ -470,15 +470,26 @@ TEST(LaunchForm, ScalPassDefaultIsVendorAndDefaultRestoresOurs) {
         << "\"default\" must restore our form even under the scal pass";
     EXPECT_EQ(launch_form_build(kernel_va), launch_form_todays_bytes(kernel_va));
 
-    // (b) knob unset + scal-pass default armed -> the explicit vendor bytes.
+    // (b) knob unset + scal-pass default armed -> vendor_init (h1331: the user's
+    // decision of 2026-12-10; it was `vendor` under h1317 Item 36). A build that
+    // names no engine keeps the prefix on every program, so the first program's
+    // bytes equal the explicit vendor form; a later program on the same engine
+    // drops the prefix, which is what tells the two defaults apart.
     tpc::tpc_launch_form_reset_for_test();
     env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
     tpc::tpc_arm_scal_pass_default(true);
     const tpc::tpc_launch_form_state lf_armed = tpc::tpc_launch_form();
     ASSERT_TRUE(lf_armed.ok);
-    EXPECT_EQ(lf_armed.form, 1u) << "armed + unset must resolve to the vendor form";
+    EXPECT_EQ(lf_armed.form, 5u) << "armed + unset must resolve to the vendor_init form";
     EXPECT_EQ(launch_form_build(kernel_va), vendor_bytes)
-        << "the armed scal-pass default must equal the explicit vendor form";
+        << "the armed default's first program (no engine named) must equal the explicit vendor form";
+    const std::vector<uint8_t> armed_first  = launch_form_build(kernel_va, tpc::program_role::op, 3u);
+    const std::vector<uint8_t> armed_second = launch_form_build(kernel_va, tpc::program_role::op, 3u);
+    EXPECT_EQ(armed_first, vendor_bytes) << "the first program on an engine carries the prefix";
+    EXPECT_NE(armed_second, vendor_bytes) << "a later program on that engine must not";
+    EXPECT_EQ(armed_second.size(), launch_form_todays_bytes(kernel_va).size())
+        << "a later program is the unprefixed body";
+    tpc::tpc_prefetch_pass_reset_for_test();
 
     // (d) an unknown value still refuses: ok == false and no bytes are emitted.
     tpc::tpc_launch_form_reset_for_test();
