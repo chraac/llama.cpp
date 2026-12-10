@@ -2005,6 +2005,22 @@ TEST(ScalListCacheHost, FlatMailboxHoldsOneVariantPerConfig) {
     EXPECT_EQ(caches[0].hits() + caches[1].hits(), 30u);
 }
 
+// h1326 Item 1: the list cache is bypassed under the vendor_init launch form.
+// A cached list names CB image addresses whose bytes carry the per-engine
+// prefix decision, so the safe choice is to rebuild and restage every pass while
+// that form is active. The decision is pure (scal_list_cache_active), which is
+// what the device-path submit calls.
+TEST(ScalListCacheHost, VendorInitBypassesTheListCache) {
+    using H = scal_pass_list_home;
+    // vendor_init: never active on the scal-DRAM home, whatever the knob says.
+    EXPECT_FALSE(scal_list_cache_active(true, H::scal_dram, /*vendor_init_form=*/true));
+    // every other form keeps today's rule.
+    EXPECT_TRUE(scal_list_cache_active(true, H::scal_dram, false));
+    EXPECT_FALSE(scal_list_cache_active(false, H::scal_dram, false));  // knob off
+    EXPECT_FALSE(scal_list_cache_active(true, H::ecb_area, false));    // ECB control home
+    EXPECT_FALSE(scal_list_cache_active(false, H::ecb_area, true));
+}
+
 // ---------------------------------------------------------------------------
 // R11: the pending-pass bookkeeping, device-free. Depth 1 is the shipped
 // one-pass queue; depth 2 is the scal launch queue. These tests pin the four

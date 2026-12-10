@@ -575,6 +575,11 @@ class hlthunk_launcher final : public launcher {
         if (scal_pass_on_ && session_->scal() != nullptr) {
             tpc::tpc_arm_scal_pass_default(true);
         }
+        // h1326 Item 1: resolve the launch form ONCE here, after the default is
+        // armed (the first tpc_launch_form() call prints the engagement line).
+        // Only vendor_init (5) adds the per-engine prefetch tracking; the value
+        // is read again nowhere on the build path.
+        launch_form_ = tpc::tpc_launch_form().form;
         // R2/R9/R10: the scal pass's launch-queue depth, read ONCE here (the
         // scal-pass knob class's constructor). `1` is today's behaviour; `2`
         // submits pass N before retiring N-1 on the scal route. The queue only
@@ -1348,6 +1353,11 @@ class hlthunk_launcher final : public launcher {
             // init (the args page's [0] or the BATCH_SEQ_DEVICE buffer). Depth 2
             // advances its VALUE on the device; the ADDRESS never moves, so the
             // chunks of a graph are identical for every pass (L10, one entry).
+            // h1326 Item 1: a pass starts here, so the per-engine "already
+            // prefetched" set is cleared before the first program is built.
+            if (launch_form_ == 5) {
+                tpc::tpc_prefetch_pass_begin();
+            }
         }
         const uint32_t batch_op  = batch_ ? batch_ops_++ : 0;
         const uint64_t slot_base = batch_
@@ -1972,7 +1982,13 @@ class hlthunk_launcher final : public launcher {
                 // Address keys alias on shape in prefill (one buffer at
                 // ne1 = 2/4/7/42) and do not in decode; either way an aliased
                 // key costs this compare, then a miss.
-                const bool cache_on = build_cache_on && batch_op_delay_ == 0;
+                // h1326 Item 1: the build-skip cache stores bytes that do not
+                // depend on the per-engine prefix decision, so under vendor_init
+                // a hit could return a prefixed program where a plain one (or
+                // vice versa) is required. It is opt-in anyway; disable it while
+                // this form is active so the per-engine set stays authoritative.
+                const bool cache_on = build_cache_on && batch_op_delay_ == 0 &&
+                                      !(batch_ && launch_form_ == 5);
                 cb_key_rec      key_rec;
                 uint64_t        key           = 0;
                 const built_cb * hit          = nullptr;
@@ -2025,8 +2041,37 @@ class hlthunk_launcher final : public launcher {
                     if (batch_ && batch_op > 0 && batch_op_delay_ != 0) {
                         prog.wait(batch_op_delay_, 0, 0, cb::barrier::none);
                     }
+                    // h1326 Item 1 (vendor_init): ONE program template serves
+                    // every partition of this op, and the prefix is identical for
+                    // every engine (same kernel VA). The template carries the
+                    // prefix iff ANY of the op's partition engines is still
+                    // unseen this pass; a prefix on an already-prefetched engine
+                    // is the vendor form's cost, never a card hazard, so this
+                    // conservative rule can never leave a first-on-engine program
+                    // unprefixed. Every partition engine is then marked so later
+                    // ops see them (and the common uniform-engine pass emits the
+                    // prefix exactly once per engine, on the first op that names
+                    // it). A non-batch launch keeps the per-program prefix.
+                    uint32_t op_engine = tpc::tpc_engine_none;
+                    if (batch_ && launch_form_ == 5) {
+                        for (const partition & p : part_list) {
+                            if (!tpc::tpc_prefetch_pass_slot().contains(p.qid)) {
+                                op_engine = p.qid;  // build_program claims it -> prefix
+                                break;
+                            }
+                        }
+                        if (op_engine == tpc::tpc_engine_none) {
+                            op_engine = part_list[0].qid;  // all seen -> no prefix
+                        }
+                    }
                     lay = tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
-                                             /*exec_eng_barrier*/ true);
+                                             /*exec_eng_barrier*/ true, tpc::tpc_cmd_from_knob,
+                                             tpc::program_role::op, op_engine);
+                    if (batch_ && launch_form_ == 5) {
+                        for (const partition & p : part_list) {
+                            tpc::tpc_prefetch_pass_slot().mark(p.qid);
+                        }
+                    }
                     if (msg_long) {
                         // QMAN publish (the pre-2026-10-28 form): a msg_long packet
                         // after the execute. Kept for A/B only — a queue is FIFO for
@@ -3238,6 +3283,11 @@ class hlthunk_launcher final : public launcher {
     // buffers go out through scal_tpc_pass_submit instead of the legacy group
     // CS. OFF (unset/empty/exactly "0") leaves the submit path byte-identical.
     bool     scal_pass_on_   = false;
+    // h1326 Item 1: the resolved launch form, read ONCE at init (after the
+    // scal-pass default is armed) so no launch or pass re-derives it. Only 5
+    // (vendor_init) turns on the per-engine prefetch tracking; every other form
+    // keeps its bytes and adds no lookup.
+    uint32_t launch_form_    = 0;
     bool                              order_fence_    = false;  // S26: fence gate instead of the wait chunk
     bool                              order_so_move_  = false;  // S26 §16 probe: move only so.addr
     bool                              order_fence_nowait_ = false;  // S26 probe: arm but do not wait
@@ -4904,7 +4954,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: publish chunk qid %u word 0x%llx\n", qid,
                           (unsigned long long) word_va);
@@ -6205,7 +6255,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         tpc::build_program(b, wd, wait_kva, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: %s chunk qid %u words %u (idx at 0x%llx) publishes 0x%llx\n",
                           order_nospin_ ? "wait_nop" : "wait_idx",
@@ -6279,7 +6329,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         tpc::build_program(b, wd, wait_kernel_->device_addr, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: wait chunk qid %u dep %u words %u at 0x%llx target 0x%llx\n",
                           qid, dep_op, rec.parts, (unsigned long long) rec.slots,
@@ -6597,7 +6647,7 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: seq_advance chunk qid %u word 0x%llx\n", qid,
                           (unsigned long long) batch_wait_va_);

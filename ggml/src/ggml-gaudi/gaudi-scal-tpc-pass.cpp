@@ -31,6 +31,7 @@
 #include "gaudi-ops.h"       // knob_getenv (the list-home control)
 #include "gaudi-qids.h"
 #include "gaudi-scal-stream.h"
+#include "gaudi-tpc-desc.h"  // h1326: the resolved launch form (vendor_init bypass)
 
 #include "vendor/scal/gaudi2_stream_pkts.h"
 
@@ -1002,7 +1003,13 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // (the ECB area is a fixed shared control, not sized for a cache). OFF is
     // today's path byte for byte.
     scal_list_cache_cfg cfg = scal_pass_knobs::instance().list_cache_cfg();
-    bool                cache_active = cfg.on && home == scal_pass_list_home::scal_dram;
+    // h1326 Item 1: under the vendor_init launch form the list cache is bypassed
+    // (see scal_list_cache_active): the cached list names CB image addresses
+    // whose bytes carry the per-engine prefix decision, and the form rebuilds
+    // those CBs every pass anyway. The form is resolved once at init, so this is
+    // a cached compare, never an env read; every other form is byte-identical.
+    const bool vendor_init_form = tpc::tpc_launch_form_is_vendor_init();
+    bool       cache_active     = scal_list_cache_active(cfg.on, home, vendor_init_form);
     // R8: the list home is split into one region per possible in-flight pass.
     // Depth 1 uses one slot at offset 0, so every address and staged byte is
     // exactly today's. Depth 2 alternates two slots by pass parity.

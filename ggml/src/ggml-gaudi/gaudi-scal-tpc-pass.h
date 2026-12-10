@@ -450,6 +450,22 @@ struct scal_list_cache_cfg {
 };
 scal_list_cache_cfg scal_list_cache_parse(const char * v);
 
+// h1326 Item 1: whether the list-layer cache may serve this pass.
+//   * the knob must be on (the caller already resolved `cfg_on`);
+//   * the ECB-area home is a fixed control, never cached;
+//   * under the vendor_init launch form the cache is BYPASSED. The cached bytes
+//     are a list of descriptors into the CB image, and the vendor_init prefix
+//     lives in those CBs (a prefixed program is 16 packets longer than a
+//     no-prefix one, so its cb_size — and usually its cb_va — differ and the
+//     key would in fact distinguish them). That indirect coupling is fragile,
+//     and the pass is a performance candidate whose cost is already dominated
+//     by the per-pass CB build, so the safe choice is to rebuild and restage
+//     the lists every pass while the form is active. Pure and device-free so
+//     the host test pins the bypass.
+inline bool scal_list_cache_active(bool cfg_on, scal_pass_list_home home, bool vendor_init_form) {
+    return cfg_on && home == scal_pass_list_home::scal_dram && !vendor_init_form;
+}
+
 // One cached pass: the slot it was staged into, the list bytes it used, and the
 // scheduler program built for that slot's core address.
 struct scal_list_cache_entry {

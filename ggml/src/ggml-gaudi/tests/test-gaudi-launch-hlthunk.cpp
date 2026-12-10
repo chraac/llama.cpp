@@ -375,11 +375,12 @@ static tpc::desc launch_form_test_desc() {
 }
 
 static std::vector<uint8_t> launch_form_build(uint64_t kernel_va,
-                                              tpc::program_role role = tpc::program_role::op) {
+                                              tpc::program_role role = tpc::program_role::op,
+                                              uint32_t engine = tpc::tpc_engine_none) {
     cb::builder b;
     const tpc::desc d = launch_form_test_desc();
     tpc::build_program(b, d, kernel_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true,
-                       tpc::tpc_cmd_from_knob, role);
+                       tpc::tpc_cmd_from_knob, role, engine);
     return b.bytes();
 }
 
@@ -572,6 +573,88 @@ TEST(LaunchForm, VendorFormsMaskTheIcacheBaseUnlessNomask) {
     }
 
     // restore the process-wide state for any test that runs after this one.
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+}
+
+// h1326 Item 1: vendor_init emits the prefix once per TPC engine per pass. The
+// first program on an engine carries the full (masked) prefix, every later
+// program on that engine is byte-identical to the other vendor forms' no-prefix
+// program, a different engine is still first, and a fresh pass (the per-pass
+// reset) prefixes every engine again. The rule is role-independent ("first
+// program", op or sync alike).
+TEST(LaunchForm, VendorInitPrefetchesOncePerEnginePerPass) {
+    const uint64_t kernel_va = 0x0001001800002000ull;
+    const uint32_t e0        = 0;  // two arbitrary distinct TPC launch queue ids
+    const uint32_t e1        = 6;
+
+    // reference: the vendor prefix program and the prefix-stripped body.
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor", 1);
+    const std::vector<uint8_t> vendor_first = launch_form_build(kernel_va, tpc::program_role::op);
+    std::vector<uint8_t>       no_prefix    = vendor_first;
+    no_prefix.erase(no_prefix.begin(), no_prefix.begin() + 16 * sizeof(packet_wreg32));
+    ASSERT_EQ(no_prefix.size(), launch_form_todays_bytes(kernel_va).size());
+
+    // vendor_init on a fresh set.
+    tpc::tpc_launch_form_reset_for_test();  // also clears the per-engine set
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_init", 1);
+    ASSERT_TRUE(tpc::tpc_launch_form().ok);
+    EXPECT_EQ(tpc::tpc_launch_form().form, 5u);
+    EXPECT_TRUE(tpc::tpc_launch_form_is_vendor_init());
+    EXPECT_EQ(tpc::tpc_prefetch_pass_slot().size(), 0u);
+
+    // first program on e0: full masked prefix.
+    const std::vector<uint8_t> e0_first = launch_form_build(kernel_va, tpc::program_role::op, e0);
+    EXPECT_EQ(e0_first, vendor_first) << "the first program on an engine must carry the full prefix";
+    for (size_t i = 0; i < tpc::tpc_prefetch_padding_packets; i++) {
+        EXPECT_EQ(launch_form_pkt_reg(e0_first, i), tpc::tpc_pad_reg);
+        EXPECT_EQ(launch_form_pkt_val(e0_first, i), 0u);
+    }
+    EXPECT_EQ(launch_form_pkt_reg(e0_first, 13), tpc::icache_base_lo);
+    EXPECT_EQ(launch_form_pkt_reg(e0_first, 15), tpc::tpc_cmd);
+    EXPECT_EQ(launch_form_pkt_val(e0_first, 15), tpc::tpc_cmd_prefetch);
+
+    // second program on e0: no prefix, identical to the vendor no-prefix body.
+    const std::vector<uint8_t> e0_second = launch_form_build(kernel_va, tpc::program_role::op, e0);
+    EXPECT_EQ(e0_second, no_prefix)
+        << "a later program on the same engine must equal the vendor no-prefix bytes";
+
+    // a different engine is still first: full prefix.
+    EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::op, e1), vendor_first);
+
+    // a sync program follows the same per-engine rule (role-independent).
+    EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::sync, e0), no_prefix);
+    EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::sync, e1), no_prefix);
+
+    // the per-pass reset makes every engine first again.
+    tpc::tpc_prefetch_pass_reset_for_test();
+    EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::op, e0), vendor_first);
+    EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::sync, e1), vendor_first);
+
+    // restore the process-wide state for any test that runs after this one.
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+}
+
+// h1326: vendor_init's prefix masks the icache base (the form 1/3/4 rule),
+// visible only with a VA whose low 13 bits are not zero.
+TEST(LaunchForm, VendorInitMasksTheIcacheBase) {
+    const uint64_t kernel_va   = 0x0001001800002ABCull;
+    const uint32_t masked_lo   = (uint32_t) (kernel_va & tpc::tpc_prefetch_align_mask);
+    const uint32_t unmasked_lo = (uint32_t) kernel_va;
+    ASSERT_NE(masked_lo, unmasked_lo) << "the pin VA must not be 0x2000-aligned";
+
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_init", 1);
+    ASSERT_TRUE(tpc::tpc_launch_form().ok);
+    const std::vector<uint8_t> bytes = launch_form_build(kernel_va, tpc::program_role::op, 3u);
+    ASSERT_GT(bytes.size(), 16u * sizeof(packet_wreg32));
+    EXPECT_EQ(launch_form_pkt_reg(bytes, 13), tpc::icache_base_lo);
+    EXPECT_EQ(launch_form_pkt_val(bytes, 13), masked_lo)
+        << "vendor_init must mask the icache base like forms 1/3/4";
+    EXPECT_EQ(launch_form_pkt_val(bytes, 14), (uint32_t) (kernel_va >> 32));
+
     tpc::tpc_launch_form_reset_for_test();
     env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
 }
