@@ -37064,6 +37064,15 @@ int rung_h1325_price() {
 // wall time of the whole loop. The copy runs in whatever route the environment
 // selected: the legacy batch pass (shipped) or the scal pass.
 //
+// GEMV MODE. `operand_bw gemv` runs a REAL decode GEMV instead of the copy: the
+// shipped `ggml_gemv_q4_0_zp` body at rung_gemv_bias_perf's K=5120 x N=48,
+// with that rung's planes, tensor dims and index-space rule, all five operands
+// in the measured region. The fill is the session copy for hlthunk and the
+// driver's scal-copy transport (copy_h2d) for the scal pools; if that transport
+// is not up the operands stay uninitialised and the region line says so. Same
+// 5 warm-up + 20 timed launches and the same [OPERAND BW] line, with
+// kernel=<name> and shape=<...> added. No argument keeps the copy byte-for-byte.
+//
 // REGIONS. hlthunk is measured only when scal_init has NOT run in this process
 // (the shipped route). global_hbm / hbm_shared are measured only when the scal
 // operand shim is up AND GGML_GAUDI_SCAL_PASS is engaged; they are allocated
@@ -37073,7 +37082,16 @@ int rung_h1325_price() {
 // No knob is added, no environment is read per launch, and no production path
 // is changed. Output: one [OPERAND BW] line per region plus a route/form line.
 // ---------------------------------------------------------------------------
-int rung_operand_bw() {
+int rung_operand_bw(const char * mode) {
+    // The optional positional mode after the rung name. nullptr keeps the copy
+    // probe byte-identical; "gemv" selects the real decode-GEMV probe; anything
+    // else is named and refused on one line, never silently treated as a copy.
+    const bool gemv_mode = mode != nullptr;
+    if (gemv_mode && strcmp(mode, "gemv") != 0) {
+        printf("[OPERAND BW] unknown argument '%s' (accepted: gemv)\n", mode);
+        return 2;
+    }
+
     if (on_stub()) {
         printf("[OPERAND BW SKIP] card-only probe (the stub has no TPC engine)\n");
         return 0;
@@ -37197,6 +37215,194 @@ int rung_operand_bw() {
 
     int rc = 0;
 
+    if (gemv_mode) {
+        // ---- gemv mode: a real decode GEMV (rung_gemv_bias_perf's fixture) -
+        // Reused from rung_gemv_bias_perf (the h486 bias-epilogue price rung):
+        // the shipped decode body `ggml_gemv_q4_0_zp` at that rung's default
+        // K=5120 / N=48, with its planes (int8 activation, f32 activation
+        // scales, int8 nibbles, f16 weight scales), its tensor dims and its
+        // index-space rule index_space[0] = n_pad/256. All five operands sit in
+        // the measured region, carved from ONE 256-B-aligned allocation.
+        const uint32_t gk     = 5120;  // rung_gemv_bias_perf GAUDI_GEMV_K default
+        const uint32_t gn     = 48;    // ... and GAUDI_GEMV_N default
+        const uint32_t g_nb   = gk / 32;
+        const uint32_t g_npad = (gn + 255) / 256 * 256;
+        const uint32_t g_nrb  = g_npad / 256;
+        const uint64_t g_xq   = gk;
+        const uint64_t g_xd   = (uint64_t) g_nb * 4;
+        const uint64_t g_wq   = (uint64_t) g_npad * (gk / 2);
+        const uint64_t g_wd   = (uint64_t) g_npad * g_nb * 2;
+        const uint64_t g_ob   = (uint64_t) g_npad * 4;
+
+        std::vector<int8_t>   xq(gk);
+        std::vector<float>    xd(g_nb);
+        std::vector<int8_t>   wq((size_t) g_npad * (gk / 2), 0);
+        std::vector<uint16_t> wd((size_t) g_npad * g_nb);
+        {
+            std::vector<int> qw((size_t) gk * gn);
+            for (uint32_t kk = 0; kk < gk; kk++) {
+                xq[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
+            }
+            for (uint32_t b = 0; b < g_nb; b++) {
+                xd[b] = (float) (b % 3) * 0.5f + 0.5f;  // 0.5 / 1.0 / 1.5
+            }
+            auto f16_bits = [](uint32_t i) -> uint16_t {
+                switch (i % 3) {
+                    case 0: return 0x3800;  // 0.5
+                    case 1: return 0x3C00;  // 1.0
+                    default: return 0x3E00; // 1.5
+                }
+            };
+            for (uint32_t row = 0; row < gn; row++) {
+                for (uint32_t kk = 0; kk < gk; kk++) {
+                    qw[(size_t) row * gk + kk] = (int) (((row * 3 + kk * 5) % 16) - 8);
+                }
+            }
+            for (uint32_t row = 0; row < gn; row++) {
+                const uint32_t blk = row / 256;
+                const uint32_t loc = row % 256;
+                const uint32_t pos = 4 * (loc & 63) + 2 * ((loc >> 7) & 1) + ((loc >> 6) & 1);
+                for (uint32_t b = 0; b < g_nb; b++) {
+                    wd[(size_t) b * g_npad + row] = f16_bits(row + b);
+                    for (uint32_t j = 0; j < 16; j++) {
+                        const int qlo = qw[(size_t) row * gk + b * 32 + j];
+                        const int qhi = qw[(size_t) row * gk + b * 32 + j + 16];
+                        const uint8_t byte = (uint8_t) (((qhi + 8) << 4) | (qlo + 8));
+                        wq[(size_t) (b * 16 + j) * g_npad + blk * 256 + pos] = (int8_t) byte;
+                    }
+                }
+            }
+        }
+
+        const auto     align256 = [](uint64_t v) { return (v + 255u) & ~(uint64_t) 255u; };
+        const uint64_t off_xq   = 0;
+        const uint64_t off_xd   = align256(off_xq + g_xq);
+        const uint64_t off_wq   = align256(off_xd + g_xd);
+        const uint64_t off_wd   = align256(off_wq + g_wq);
+        const uint64_t off_out  = align256(off_wd + g_wd);
+        const uint64_t g_bytes  = align256(off_out + g_ob);
+
+        // The h2d fill for the scal pools is the driver's copy_h2d, which under
+        // the pass route runs the scal-copy transport (GGML_GAUDI_SCAL_COPY=1
+        // on the pass command line). If that transport is not up, the operands
+        // stay uninitialised and the region line says so.
+        const bool scal_fill = sess.scal_copy_transport() != nullptr;
+
+        auto measure_gemv = [&](const char * region, uint64_t vxq, uint64_t vxd, uint64_t vwq,
+                                uint64_t vwd, uint64_t vout) -> int {
+            gaudi_launch_desc d = {};
+            d.kernel_name    = "ggml_gemv_q4_0_zp";  // the shipped decode body
+            d.index_space[0] = g_nrb;
+            d.index_space[1] = 1;
+            d.index_space[2] = 1;
+            d.tensors[0]     = { vxq, { gk, 1, 0, 0, 0 }, 1, {} };
+            d.tensors[1]     = { vxd, { g_nb, 1, 0, 0, 0 }, 4, {} };
+            d.tensors[2]     = { vwq, { g_npad * (gk / 2), 0, 0, 0, 0 }, 1, {} };
+            d.tensors[3]     = { vwd, { g_npad, g_nb, 0, 0, 0 }, 2, {} };
+            d.tensors[4]     = { vout, { gn, 1, 0, 0, 0 }, 4, {} };
+            d.n_inputs       = 4;
+            d.n_outputs      = 1;
+            for (uint32_t i = 0; i < 5; i++) {
+                if (l->launch(d) != 0 || l->synchronize() != 0) {
+                    printf("[OPERAND BW FAIL] region=%s gemv warmup launch %u\n", region, i);
+                    return 1;
+                }
+            }
+            std::vector<double> us;
+            us.reserve(20);
+            for (uint32_t i = 0; i < 20; i++) {
+                const auto t0 = std::chrono::steady_clock::now();
+                int        lrc = l->launch(d);  // build + (batch) enqueue
+                if (lrc == 0) {
+                    lrc = l->synchronize();  // submit + wait: the device-completion edge
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                if (lrc != 0) {
+                    printf("[OPERAND BW FAIL] region=%s gemv timed launch %u\n", region, i);
+                    return 1;
+                }
+                us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
+            std::sort(us.begin(), us.end());
+            const double   med    = us[us.size() / 2];
+            const uint64_t sbytes = g_xq + g_xd + g_wq + g_wd;  // operands read
+            const uint64_t dbytes = (uint64_t) gn * 4;          // the descriptor's {n,1} output
+            const double   gbps   = med > 0.0 ? (double) (sbytes + dbytes) / (med * 1e-6) / 1e9 : 0.0;
+            printf("[OPERAND BW] region=%s kernel=ggml_gemv_q4_0_zp shape=K%uxN%u src_bytes=%llu "
+                   "dst_bytes=%llu bytes_moved=%llu launches=%u med_us=%.3f gbps=%.2f\n",
+                   region, gk, gn, (unsigned long long) sbytes, (unsigned long long) dbytes,
+                   (unsigned long long) (sbytes + dbytes), 20u, med, gbps);
+            return 0;
+        };
+
+        if (!scal_up) {
+            // ---- region 1: hlthunk device memory (the shipped route) --------
+            const uint64_t h    = hlthunk_device_memory_alloc(fd, g_bytes, 0, true, false);
+            const uint64_t base = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (base == 0) {
+                printf("[OPERAND BW FAIL] region=hlthunk gemv alloc\n");
+                rc = 1;
+            } else {
+                printf("[OPERAND BW] region=hlthunk fill=session_copy (gemv operands)\n");
+                if (!(sess.copy_h2d_direct(base + off_xq, xq.data(), xq.size()) &&
+                      sess.copy_h2d_direct(base + off_xd, xd.data(), xd.size() * 4) &&
+                      sess.copy_h2d_direct(base + off_wq, wq.data(), wq.size()) &&
+                      sess.copy_h2d_direct(base + off_wd, wd.data(), wd.size() * 2))) {
+                    printf("[OPERAND BW FAIL] region=hlthunk gemv staging\n");
+                    rc = 1;
+                } else if (measure_gemv("hlthunk", base + off_xq, base + off_xd, base + off_wq,
+                                        base + off_wd, base + off_out) != 0) {
+                    rc = 1;
+                }
+            }
+            if (base != 0) {
+                hlthunk_memory_unmap(fd, base);
+            }
+            if (h != 0) {
+                hlthunk_device_memory_free(fd, h);
+            }
+        } else {
+            printf("[OPERAND BW] region=hlthunk status=skipped reason=scal-initialised\n");
+        }
+
+        if (pass_engaged) {
+            // ---- regions 2 and 3: scal's two HBM pools (the pass route) -----
+            const scal_operands::pool pools[2]     = { scal_operands::pool::global_hbm,
+                                                       scal_operands::pool::hbm_shared };
+            const char * const       pool_names[2] = { "global_hbm", "hbm_shared" };
+            for (int pi = 0; pi < 2; pi++) {
+                const scal_operands::pool p    = pools[pi];
+                const char *              name = pool_names[pi];
+                uint64_t                  base = 0;
+                void *                    buf  = scal->alloc(p, (size_t) g_bytes, &base, "operand_bw_gemv");
+                if (buf == nullptr || base == 0) {
+                    printf("[OPERAND BW] region=%s status=skipped reason=pool-unavailable\n", name);
+                    if (buf != nullptr) {
+                        scal->free(buf);
+                    }
+                    continue;
+                }
+                printf("[OPERAND BW] region=%s fill=%s (gemv operands)\n", name,
+                       scal_fill ? "scal_copy" : "none-uninitialised");
+                if (scal_fill &&
+                    !(sess.copy_h2d(base + off_xq, xq.data(), xq.size()) &&
+                      sess.copy_h2d(base + off_xd, xd.data(), xd.size() * 4) &&
+                      sess.copy_h2d(base + off_wq, wq.data(), wq.size()) &&
+                      sess.copy_h2d(base + off_wd, wd.data(), wd.size() * 2))) {
+                    printf("[OPERAND BW FAIL] region=%s gemv staging\n", name);
+                    rc = 1;
+                } else if (measure_gemv(name, base + off_xq, base + off_xd, base + off_wq,
+                                        base + off_wd, base + off_out) != 0) {
+                    rc = 1;
+                }
+                scal->free(buf);
+            }
+        } else {
+            printf("[OPERAND BW] region=global_hbm status=skipped reason=scal-pass-not-engaged\n");
+            printf("[OPERAND BW] region=hbm_shared status=skipped reason=scal-pass-not-engaged\n");
+        }
+    } else {
+    // copy mode, unchanged: the 32 MiB streaming copy in every region.
     if (!scal_up) {
         // ---- region 1: hlthunk device memory (the shipped route) -----------
         uint64_t sh = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
@@ -37267,6 +37473,7 @@ int rung_operand_bw() {
         printf("[OPERAND BW] region=global_hbm status=skipped reason=scal-pass-not-engaged\n");
         printf("[OPERAND BW] region=hbm_shared status=skipped reason=scal-pass-not-engaged\n");
     }
+    }  // copy mode
 
     delete l;
     // h696/h1312 teardown order: the per-fd session owns the scal stream the
@@ -37287,6 +37494,10 @@ int main(int argc, char ** argv) {
         return 2;
     }
     std::string rung = argv[1];
+    // operand_bw's one optional positional mode ("gemv") after the rung name.
+    // The rung validates the value and names the accepted arguments on a
+    // refusal; every other rung still refuses extra positionals here.
+    const char * operand_bw_mode = nullptr;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--timeout-us") == 0 && i + 1 < argc) {
             g_timeout_us = strtoull(argv[++i], nullptr, 0);
@@ -37307,6 +37518,8 @@ int main(int argc, char ** argv) {
             g_fw_dir = argv[++i];
         } else if (strcmp(argv[i], "--stub") == 0 && i + 1 < argc) {
             env_writer::setenv("GGML_GAUDI_FAKE", argv[++i], 1);
+        } else if (rung == "operand_bw" && operand_bw_mode == nullptr && argv[i][0] != '-') {
+            operand_bw_mode = argv[i];
         } else {
             usage();
             return 2;
@@ -37479,7 +37692,7 @@ int main(int argc, char ** argv) {
     } else if (rung == "h1325_price") {
         rc = rung_h1325_price();
     } else if (rung == "operand_bw") {
-        rc = rung_operand_bw();
+        rc = rung_operand_bw(operand_bw_mode);
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {
