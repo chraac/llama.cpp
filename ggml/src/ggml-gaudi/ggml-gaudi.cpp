@@ -53,6 +53,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -3141,8 +3144,44 @@ static uint64_t gaudi_proc_arena_touch(int fd) {
     return ggml::gaudi::gaudi_arena_touch(d->repack, fd);
 }
 
+// h1331: the fault reporter. The card image has no debugger, and the card
+// host's apport drops the core of a container process (its executable path
+// does not exist on the host), so a host-side crash in a card run left no
+// trace. With GGML_GAUDI_FAULT_TRACE=1 the backend prints the signal and
+// every frame as <library>+<offset> (offset from the library's load base, so
+// the unstripped build tree resolves it), then re-raises with the default
+// disposition, so the exit status is the crash's own.
+namespace {
+
+void gaudi_fault_report(int sig) {
+    void *    frames[64];
+    const int n = backtrace(frames, 64);
+    fprintf(stderr, "[gaudi-fault] signal %d, %d frames (library+0xoffset symbol):\n", sig, n);
+    for (int i = 0; i < n; i++) {
+        Dl_info info{};
+        if (dladdr(frames[i], &info) != 0 && info.dli_fname != nullptr) {
+            fprintf(stderr, "[gaudi-fault] #%d %s+0x%lx %s\n", i, info.dli_fname,
+                    (unsigned long) ((uintptr_t) frames[i] - (uintptr_t) info.dli_fbase),
+                    info.dli_sname != nullptr ? info.dli_sname : "?");
+        } else {
+            fprintf(stderr, "[gaudi-fault] #%d %p\n", i, frames[i]);
+        }
+    }
+    fflush(stderr);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+}  // namespace
+
 // backend registry, called only once for the gaudi backend
 ggml_backend_reg_t ggml_backend_gaudi_reg() {
+    // h1331: before anything else, so a fault anywhere below is reported
+    if (ggml::gaudi::backend_knobs::instance().fault_trace()) {
+        std::signal(SIGSEGV, gaudi_fault_report);
+        std::signal(SIGBUS, gaudi_fault_report);
+                fprintf(stderr, "[gaudi-fault] reporter armed (GGML_GAUDI_FAULT_TRACE=1)\n");
+    }
     // h1311: this static may complete its construction AFTER the per-fd session
     // cache (scal_operands::open() builds sessions from the device ctor), so
     // it can be destroyed before that cache. The device dtor therefore releases

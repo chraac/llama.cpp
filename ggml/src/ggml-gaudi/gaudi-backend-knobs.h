@@ -86,6 +86,10 @@ class backend_knobs {
     // non-empty.
     bool pc_diff() const { return pc_diff_; }
 
+    // h1331: install the fault reporter at backend registration (the card
+    // image has no debugger and apport drops a container process's core).
+    bool fault_trace() const { return fault_trace_; }
+
     // GGML_GAUDI_HOST_BUFT (P1a/P1b): default-ON host-buffer placement. OFF
     // only for an explicit "0".
     bool host_buft() const { return host_buft_; }
@@ -182,6 +186,7 @@ class backend_knobs {
         fold_time_          = strict_on("GGML_GAUDI_FOLD_TIME");
         pipeline_           = strict_on("GGML_GAUDI_PIPELINE");
         pc_diff_            = on("GGML_GAUDI_PC_DIFF");
+        fault_trace_        = strict_on("GGML_GAUDI_FAULT_TRACE");
         host_buft_          = not_zero("GGML_GAUDI_HOST_BUFT");
         q6k_off_            = off("GGML_GAUDI_Q6_K");
         q4k_off_            = off("GGML_GAUDI_Q4_K");
@@ -251,6 +256,7 @@ class backend_knobs {
     bool        fold_time_        = false;
     bool        pipeline_         = false;
     bool        pc_diff_          = false;
+    bool        fault_trace_      = false;
     bool        host_buft_        = true;
     bool        q6k_off_          = false;
     bool        q4k_off_          = false;
