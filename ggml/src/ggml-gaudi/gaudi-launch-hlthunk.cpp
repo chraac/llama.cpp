@@ -6779,6 +6779,14 @@ class hlthunk_launcher final : public launcher {
         if (!seq_word_device_advanced(queue_depth_)) {
             return true;
         }
+        // Nothing has ever been built or submitted (the first pass's image, the
+        // args page and the sequence word all come up in ensure_batch), so the
+        // device holds nothing of ours and the word does not exist to read: the
+        // carrier calls synchronize() at context construction, before any
+        // launch. Reading the word then dereferenced a null args page.
+        if (!batch_ready_ || batch_wait_va_ == 0) {
+            return true;
+        }
         const int32_t want = seq_word_next(batch_seq_);
         using host_clock = std::chrono::steady_clock;
         const host_clock::time_point t0 = host_clock::now();
