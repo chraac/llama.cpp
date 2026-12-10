@@ -96,8 +96,11 @@ class scal_operands {
     // success writes the device VA to *va and returns an opaque buffer handle;
     // nullptr on failure. free() takes that handle back.
     //
-    // h738 dev print: when `tag` is non-null (every seam-ON site passes its
-    // name), a successful allocation prints ONE line
+    // h738 dev print, compiled ONLY in a `-DGGML_GAUDI_PROFILING=on` build (the
+    // user's request, 2026-12-10: a release run must not print one line per
+    // allocation now that the scal pass is the default route). When `tag` is
+    // non-null (every seam-ON site passes its name), a successful allocation
+    // prints ONE line
     //     [h738] scal alloc site=<tag> pool=<pool> size=<n> va=0x<hex>
     // so the model-free smoke can check each site returned a non-zero VA. The
     // seam-OFF path never calls alloc(), so the print is inert there.

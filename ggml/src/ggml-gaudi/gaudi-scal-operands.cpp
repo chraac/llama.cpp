@@ -274,11 +274,16 @@ void * scal_operands::alloc(pool p, size_t size, uint64_t * va, const char * tag
     }
     // h738 dev print (seam-ON only; OFF never reaches alloc): one line per
     // site so the smoke can assert a non-zero VA for each of the five groups.
+    // Compiled ONLY in a profiling build: with the scal pass as the default
+    // route a release run printed one line per allocation (the user's request,
+    // 2026-12-10).
+#if defined(GGML_GAUDI_PROFILING)
     if (tag != nullptr) {
         fprintf(stderr, "[h738] scal alloc site=%s pool=%s size=%zu va=0x%llx\n", tag,
                 p == pool::hbm_shared ? "hbm_shared" : "global_hbm", size,
                 (unsigned long long) info.device_address);
     }
+#endif
     return buf;
 }
 
