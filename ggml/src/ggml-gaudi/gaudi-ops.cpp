@@ -3202,10 +3202,27 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
         return false;
     }
     // C: the MME stores fp16 (the full-store dtype, §11.96); dst is f32.
-    const size_t c_bytes = (size_t) n * n_tok * 2u;
-    const uint64_t c_va  = l.scratch_slot(2, c_bytes);
+    // The device widen walks C as a linear 64-lane block of 64*nb*n_tok
+    // elements (nb = ceil(n/64)); source and destination offsets are identical,
+    // so it is an identity copy of that block, and the real C data is its first
+    // n*n_tok elements. Size the slot to the WALKED extent, not n*n_tok, or the
+    // widen's read runs past it at n % 64 != 0 (the pre-fix destination overrun
+    // is the test-backend-ops sent_3 sentinel mismatch).
+    const uint32_t c_nb    = (n + 63) / 64;
+    const size_t   c_elems = (size_t) 64u * c_nb * n_tok;
+    const size_t   c_bytes = c_elems * 2u;
+    const uint64_t c_va    = l.scratch_slot(2, c_bytes);
     if (c_va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: no C scratch\n");
+        return false;
+    }
+    // The widen lands in its own f32 scratch plane (same padded extent): the
+    // padded plane is larger than dst's n*n_tok f32 elements, so a clipped
+    // flat copy trims it after the widen retires. Distinct scratch slot (4):
+    // slots 1 (A) and 2 (C) are above, and mme_submit_fp16_abt takes 3 (CB).
+    const uint64_t d32_va = l.scratch_slot(4, c_elems * 4u);
+    if (d32_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: no f32 C scratch\n");
         return false;
     }
     const uint64_t b_va = gaudi_tensor_addr(w, fd);
@@ -3261,9 +3278,26 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     // scratch and writes its own dst (h33: no side-read). This removes the d2h
     // (1,722 us) + host widen (17,730 us = 65 % of the node) + h2d (7,220 us) of
     // h697's node.
-    if (!desc_cast_f16_to_f32(l, c_va, gaudi_tensor_addr(dst, fd), n, n_tok)) {
+    if (!desc_cast_f16_to_f32(l, c_va, d32_va, n, n_tok)) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: device C widen failed\n");
         return false;
+    }
+    // The widen wrote the padded {64, nb, n_tok} f32 plane; dst holds only
+    // n*n_tok. Trim with the shipped clipped flat copy: copy_f32 stores the
+    // tail with v_f32_st_tnsr_partial at the declared extent, so a flat view
+    // of n*n_tok elements writes exactly that many floats and nothing else.
+    // Both sides are raw 4 B f32 VAs; shape mirrors desc_copy_flat.
+    const uint64_t copy_len = (uint64_t) n * (uint64_t) n_tok;
+    {
+        ggml::gaudi::gaudi_launch_desc cd = ggml::gaudi::gaudi_build(
+            l, "ggml_copy_f32", { (uint32_t) ((copy_len + 63) / 64), 1, 1 },
+            ggml::gaudi::in(ggml::gaudi::raw_va(d32_va, { (uint32_t) copy_len, 0, 0, 0, 0 }, 4)),
+            ggml::gaudi::out(ggml::gaudi::raw_va(gaudi_tensor_addr(dst, fd), { (uint32_t) copy_len, 0, 0, 0, 0 }, 4)));
+        cd.n_tok = n_tok;  // this copy's token count: decode folds, prefill does not
+        if (l.launch(cd) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: C trim copy failed\n");
+            return false;
+        }
     }
     GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s wall=%llu us (A 0x%llx B 0x%llx C 0x%llx)\n",
                   dst->name, (unsigned long long) wall, (unsigned long long) a_va,
