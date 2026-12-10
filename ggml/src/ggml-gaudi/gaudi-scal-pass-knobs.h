@@ -76,23 +76,30 @@ class scal_pass_knobs {
         });
     }
 
-    // h1317: GGML_GAUDI_SCAL_PASS_ROUTE selects the submit transport. Unset,
-    // empty or exactly "0" -> the raw ccb ring (today's behaviour). "vendor" ->
-    // the vendor's own scal_stream_submit on compute0 (the card-proven route for
-    // this program shape, §11.213). Any other value is a named warning and the
-    // raw ring. A string compare, not env_on (which reads "0" as ON).
+    // h1317/h1332: GGML_GAUDI_SCAL_PASS_ROUTE selects the submit transport.
+    // Unset or empty -> the pass DEFAULT, vendor (2026-12-10). It follows
+    // GGML_GAUDI_SCAL_PASS for the opt-out: under GGML_GAUDI_SCAL_PASS=0 (and
+    // this knob unset) the route is the raw ccb ring, exactly as before the
+    // flip. Exactly "0" -> the raw ring (explicit). "vendor" -> the vendor's
+    // own scal_stream_submit on compute0 (the card-proven route for this
+    // program shape, §11.213). Any other value is a named warning and the new
+    // default (vendor). A string compare, not env_on (which reads "0" as ON).
     scal_pass_route submit_route() {
         return read(submit_route_, []() -> scal_pass_route {
             const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_ROUTE");
-            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+            if (v == nullptr || v[0] == '\0') {
+                return scal_pass_knob_off() ? scal_pass_route::raw_ring : scal_pass_route::vendor;
+            }
+            if (std::strcmp(v, "0") == 0) {
                 return scal_pass_route::raw_ring;
             }
             if (std::strcmp(v, "vendor") == 0) {
                 return scal_pass_route::vendor;
             }
             GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_ROUTE='%s' "
-                          "(want 'vendor', or unset/empty/0 for the raw ring); keeping the raw ring\n", v);
-            return scal_pass_route::raw_ring;
+                          "(want 'vendor', or unset/empty for the pass default, or 0 for the raw ring); "
+                          "keeping the vendor route\n", v);
+            return scal_pass_route::vendor;
         });
     }
 

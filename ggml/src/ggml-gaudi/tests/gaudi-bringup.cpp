@@ -32987,12 +32987,13 @@ int rung_h1312_merge_wait() {
     // builder (Synapse's launch form) instead of a raw legacy CS. The two modes
     // are separate processes: scal_init stops a legacy CS from retiring.
     // =====================================================================
-    // The mode is gated on the already-forwarded GGML_GAUDI_SCAL_PASS (PASSON),
-    // so no new compose knob is needed: R1 runs without PASSON (raw), R2 with it
-    // (the scal pass builder). scal_operands_open needs GGML_GAUDI_SCAL_OPERANDS
-    // and the copy transport needs GGML_GAUDI_SCAL_COPY, both in PASSON.
-    const char * sp_env    = getenv("GGML_GAUDI_SCAL_PASS");
-    const bool   scal_mode = sp_env != nullptr && sp_env[0] != '\0' && strcmp(sp_env, "0") != 0;
+    // The mode follows GGML_GAUDI_SCAL_PASS, whose backend default flipped ON
+    // on 2026-12-10: unset/empty select the scal pass builder, and only the
+    // literal "0" (the explicit opt-out) selects the raw arm R1. scal_operands_open
+    // needs GGML_GAUDI_SCAL_OPERANDS and the copy transport needs
+    // GGML_GAUDI_SCAL_COPY, both of which also default ON (they follow the pass
+    // knob) since the flip.
+    const bool scal_mode = env_flag_default_on("GGML_GAUDI_SCAL_PASS");
 
     uint64_t toff = off;
     const uint64_t t_ksconst = sram + toff; toff += 0x8000;
@@ -33733,7 +33734,7 @@ int rung_h1322_elist() {
 
 // ── h1325 Item 4 — the scal pass price ladder, model-free ────────────────────
 //
-// The scal pass (GGML_GAUDI_SCAL_PASS, OFF by default) is the experimental
+// The scal pass (GGML_GAUDI_SCAL_PASS, ON by default since 2026-12-10) is the
 // batched TPC launch route: ~9-12 % slower than the shipped route on decode but
 // the route the MME work may ride. This rung prices it on shapes the production
 // path actually submits, using the SAME code the pass uses:
@@ -37098,11 +37099,15 @@ int rung_operand_bw(const char * mode) {
     }
 
     // ---- route, read ONCE at start ----------------------------------------
-    // A string compare on each route knob: empty (what compose forwards for an
-    // unset knob) and the literal "0" are both OFF, exactly as the operand seam
-    // and the launcher read them.
-    const bool operands_seam = env_flag("GGML_GAUDI_SCAL_OPERANDS");
-    const bool pass_knob     = env_flag("GGML_GAUDI_SCAL_PASS");
+    // The backend default flipped ON on 2026-12-10: GGML_GAUDI_SCAL_PASS is ON
+    // unless exactly "0", and GGML_GAUDI_SCAL_OPERANDS follows it when unset or
+    // empty (explicit values still win). The rung mirrors those rules so a
+    // flagless invocation measures the default route and GGML_GAUDI_SCAL_PASS=0
+    // restores the pre-flip raw arm.
+    const bool   pass_knob = env_flag_default_on("GGML_GAUDI_SCAL_PASS");
+    const char * seam_env  = getenv("GGML_GAUDI_SCAL_OPERANDS");
+    const bool   operands_seam =
+        (seam_env == nullptr || seam_env[0] == '\0') ? pass_knob : env_flag("GGML_GAUDI_SCAL_OPERANDS");
     if (operands_seam && !pass_knob) {
         printf("[OPERAND BW REFUSE] GGML_GAUDI_SCAL_OPERANDS is set but GGML_GAUDI_SCAL_PASS is not; the scal "
                "operands are forbidden without the pass. Set the pass route or unset the operands seam.\n");

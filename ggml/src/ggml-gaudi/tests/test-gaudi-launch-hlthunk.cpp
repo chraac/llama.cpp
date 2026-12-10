@@ -557,6 +557,35 @@ TEST(LaunchForm, VendorWaitAndVendorOpScopeThePrefixToTheirClass) {
     env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
 }
 
+// h1332: the pass defers to the configured default only when the operand shim
+// is up. On the CI stub (no scal_init) a flagless launcher has scal_pass_on_
+// true but no scal session, so the pass must not engage and the scal-pass
+// default launch form must not be armed: the process keeps our form. The same
+// holds under the explicit legacy opt-out GGML_GAUDI_SCAL_PASS=0.
+TEST_F(HlthunkLauncherTest, DefaultScalPassCannotEngageWithoutTheShim) {
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
+    tpc::tpc_launch_form_reset_for_test();
+    {
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        EXPECT_FALSE(tpc::tpc_scal_pass_default_armed())
+            << "no scal session on the stub, so the pass default cannot arm";
+        EXPECT_EQ(tpc::tpc_launch_form().form, 0u) << "the launcher keeps our form";
+    }
+
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS", "0", 1);
+    tpc::tpc_launch_form_reset_for_test();
+    {
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        EXPECT_FALSE(tpc::tpc_scal_pass_default_armed()) << "the explicit opt-out never arms the pass default";
+        EXPECT_EQ(tpc::tpc_launch_form().form, 0u);
+    }
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
+    tpc::tpc_launch_form_reset_for_test();
+}
+
 // h1331: the icache base in the prefetch prefix is masked for every form whose
 // engagement line says "masked to 0xFFFFE000" -- vendor, vendor_wait and
 // vendor_op -- and unmasked only for vendor_nomask. The pins above use a

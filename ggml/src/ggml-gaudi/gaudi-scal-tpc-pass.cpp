@@ -993,9 +993,10 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // default; the knob forces the pre-h1317 ECB area for the A/B control.
     const scal_pass_list_home home =
         scal_pass_knobs::instance().uses_ecb_area() ? scal_pass_list_home::ecb_area : o.list_home;
-    // h1317: the submit transport. raw_ring is shipped; `vendor` routes the
-    // program through the vendor's scal_stream_submit on compute0 (the
-    // card-proven route for this shape). The list home and staging are common.
+    // h1317/h1332: the submit transport. `vendor` is the pass DEFAULT since
+    // 2026-12-10 (the card-proven route for this program shape); the raw ccb
+    // ring is the explicit opt-out (GGML_GAUDI_SCAL_PASS_ROUTE=0, or unset with
+    // GGML_GAUDI_SCAL_PASS=0). The list home and staging are common.
     const scal_pass_route route = scal_pass_knobs::instance().submit_route();
 
     // h1322 lever E2: the list-layer cache is engaged only on the scal-DRAM home

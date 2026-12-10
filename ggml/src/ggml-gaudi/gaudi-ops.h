@@ -47,6 +47,31 @@ namespace ggml::gaudi {
 const char * knob_getenv(const char * name);
 void         knob_emit();
 
+// h1332: the scal-pass default (2026-12-10). GGML_GAUDI_SCAL_PASS is ON unless
+// its value is EXACTLY "0"; unset and empty are ON (the launcher's scal_pass_on_
+// and, by the follow rule below, the operands seam and the copy transport all
+// share this one compare). A string compare, not env_on, whose "0" arm is ON.
+//
+// INIT TIME ONLY: the three readers call it while their own knob table or object
+// is constructed (the launcher constructor, scal_operands::open, session_knobs'
+// load). No per-pass or per-launch path may reach the environment through it.
+inline bool scal_pass_knob_off() {
+    const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS");
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
+}
+
+// The follow rule for GGML_GAUDI_SCAL_OPERANDS and GGML_GAUDI_SCAL_COPY: unset
+// or empty follows GGML_GAUDI_SCAL_PASS (ON unless the pass knob is exactly
+// "0"); exactly "0" is OFF; any other value is ON. An explicit value is never
+// overridden by the pass knob.
+inline bool scal_knob_follows_pass(const char * name) {
+    const char * v = knob_getenv(name);
+    if (v == nullptr || v[0] == '\0') {
+        return !scal_pass_knob_off();
+    }
+    return !(v[0] == '0' && v[1] == '\0');
+}
+
 // D10/D17: the weight-repack planes.
 //
 // A repack is one or more device sub-allocations for a single weight tensor

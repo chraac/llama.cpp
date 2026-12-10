@@ -1089,8 +1089,9 @@ bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw) {
 // ===========================================================================
 
 bool scal_copy::enabled() {
-    // OFF when unset, empty, or exactly "0" (compose forwards "" for an unset
-    // knob and an A/B can set "0"). Same pattern as the operands seam.
+    // h1332: unset/empty follows GGML_GAUDI_SCAL_PASS (ON unless it is exactly
+    // "0"); exactly "0" is OFF; any other value is ON. Same follow rule as the
+    // operands seam; an explicit value is never overridden.
     return session_knobs::instance().scal_copy();
 }
 

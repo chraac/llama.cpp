@@ -468,12 +468,20 @@ void expect_h1311_census(const h1311_copy_census & c) {
 }
 
 TEST_F(SessionTest, H1311CopyPathsLegacyKnobOff) {
-    // The gate runs with GGML_GAUDI_SCAL_COPY unset: the early routes are inert,
-    // the three copies round-trip and each bills its bucket exactly once.
+    // h1332: GGML_GAUDI_SCAL_COPY follows GGML_GAUDI_SCAL_PASS when unset, so
+    // the opt-out (pass = 0, copy unset) is what reproduces the pre-flip
+    // "knob off" arm here. The early routes are then inert and the three copies
+    // round-trip, each billing its bucket exactly once.
+    env_writer::unsetenv("GGML_GAUDI_SCAL_COPY");
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS", "0", 1);
+    EXPECT_FALSE(scal_copy::enabled()) << "the pass=0 opt-out must turn the copy transport off";
+
     const h1311_copy_result r = run_h1311_copy_paths(SessionTest::fd);
     ASSERT_TRUE(r.direct_exact) << "copy_h2d_direct/copy_d2h_direct round trip";
     ASSERT_TRUE(r.stage_exact) << "staging_upload_at round trip";
     expect_h1311_census(r.census);
+
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
 }
 
 // The knob predicates are process-lifetime statics, so the ON arm needs a

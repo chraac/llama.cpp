@@ -107,6 +107,12 @@ class ScalStreamTest : public ::testing::Test {
 
     void SetUp() override {
         ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process; every test starts fresh
+        // h1332: GGML_GAUDI_SCAL_PASS_ROUTE now defaults to the vendor route,
+        // which needs the operand shim this CI stub does not have. Every test in
+        // this file except the route test drives the raw-ring control, so pin the
+        // explicit opt-out here; the route test unsets/changes it itself.
+        env_writer::setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "0", 1);
+        ggml::gaudi::scal_pass_knobs::instance().reset();
         // drop the transport first so its ring mapping is unmapped, then
         // reset the emulated FW state (ccb[] entries, CIs, PI doorbells)
         scal_stream::release(fd);
@@ -1660,10 +1666,13 @@ TEST_F(ScalStreamTest, ScalTpcPassRingStreamKnob) {
     EXPECT_EQ(scal_stream::acquire(fd)->stream_id(), CCB_DEFAULT_STREAM_ID);
 }
 
-// h1317: the route knob. Unset / exactly "0" / any unknown value all keep the
-// shipped raw ccb ring; only "vendor" switches transport. Pins the default and
-// the unknown-value fallback (a named warning, not an enable).
-TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToRawRing) {
+// h1317/h1332: the route knob. The default flipped to the vendor route on
+// 2026-12-10: unset / empty select `vendor` (refused by name here because the
+// CI stub has no operand shim), "0" is the explicit raw-ring opt-out, and an
+// unknown value is a named warning + the new vendor default. Under
+// GGML_GAUDI_SCAL_PASS=0 the unset route follows the pass knob back to the raw
+// ring, i.e. exactly the pre-flip behaviour.
+TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToVendorAndZeroIsTheOptOut) {
     uint8_t  src[16] = {};
     uint8_t  dst[16] = {};
     uint64_t cb_handle = 0;
@@ -1681,27 +1690,57 @@ TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToRawRing) {
     EXPECT_EQ(std::string(scal_pass_route_name(scal_pass_route::raw_ring)), "raw_ring");
     EXPECT_EQ(std::string(scal_pass_route_name(scal_pass_route::vendor)), "vendor");
 
+    // (a) unset route with the pass knob unset -> the vendor default. The stub
+    // has no shim, so the submit refuses by name: no ring, no packet, no run.
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
     env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     std::string        err;
     scal_tpc_pass_plan plan;
-    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan)) << err;
-    EXPECT_EQ(plan.route, scal_pass_route::raw_ring);
-    EXPECT_STREQ(plan.stream_name, "");
+    EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan));
+    EXPECT_EQ(plan.route, scal_pass_route::vendor);
+    EXPECT_STREQ(plan.stream_name, "compute0");
+    EXPECT_NE(err.find("vendor route"), std::string::npos) << err;
+    EXPECT_NE(err.find("GGML_GAUDI_SCAL_OPERANDS"), std::string::npos) << err;
     scal_stream * ss = scal_stream::acquire(fd);
     ASSERT_NE(ss, nullptr);
+    EXPECT_FALSE(ss->registered());
+    EXPECT_EQ(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
+    EXPECT_EQ(api.count(), 0u);
+
+    // (b) exactly "0" -> the raw ccb ring; the pass runs as before the flip.
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "0", 1);
+    ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
+    scal_tpc_pass_plan plan0;
+    err.clear();
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan0)) << err;
+    EXPECT_EQ(plan0.route, scal_pass_route::raw_ring);
+    EXPECT_STREQ(plan0.stream_name, "");
     EXPECT_TRUE(ss->registered());
     EXPECT_EQ(ss->stream_id(), CCB_DEFAULT_STREAM_ID);
     EXPECT_GT(api.scal_pi(fd, CCB_DEFAULT_STREAM_ID), 0u);
 
-    // an unknown value is a named warning + the raw ring, never vendor
+    // (c) an unknown value is a named warning + the new vendor default (the
+    // refusal here is the missing shim, not the value).
     env_writer::setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "bogus", 1);
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     scal_tpc_pass_plan plan2;
     err.clear();
-    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan2)) << err;
-    EXPECT_EQ(plan2.route, scal_pass_route::raw_ring);
+    EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan2));
+    EXPECT_EQ(plan2.route, scal_pass_route::vendor);
+
+    // (d) GGML_GAUDI_SCAL_PASS=0 with the route unset -> the raw ring: the
+    // opt-out restores the pre-flip route selection.
     env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+    env_writer::setenv("GGML_GAUDI_SCAL_PASS", "0", 1);
+    ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
+    scal_tpc_pass_plan plan3;
+    err.clear();
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan3)) << err;
+    EXPECT_EQ(plan3.route, scal_pass_route::raw_ring);
+
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
+    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
 }
 

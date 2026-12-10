@@ -561,14 +561,13 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_MERGE_WAIT"); v != nullptr && v[0] != '\0') {
             merge_wait_ = strcmp(v, "0") != 0;
         }
-        // h1313: route a batch pass's TPC command buffers through the h1311 scal
-        // submit unit (per-launch static lists, program order, compute0). OFF
-        // when unset/empty/exactly "0" — not env_on, which reads "0" as ON.
-        // Read once, in this per-launcher constructor.
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_SCAL_PASS"); v != nullptr && v[0] != '\0' &&
-            strcmp(v, "0") != 0) {
-            scal_pass_on_ = true;
-        }
+        // h1313/h1332: route a batch pass's TPC command buffers through the
+        // h1311 scal submit unit (per-launch static lists, program order,
+        // compute0). The DEFAULT route since 2026-12-10: the pass is ON unless
+        // GGML_GAUDI_SCAL_PASS is exactly "0", the explicit opt-out that leaves
+        // the legacy submit path byte-identical to the pre-change backend. Read
+        // once, in this per-launcher constructor.
+        scal_pass_on_ = !ggml::gaudi::scal_pass_knob_off();
         // h1317 Item 36: when the scal pass is engaged — the flag above AND the
         // scal session the device constructor brought up — Synapse's launch
         // form becomes the process default. Armed HERE, in the per-launcher
@@ -592,8 +591,8 @@ class hlthunk_launcher final : public launcher {
         // exists once scal_init has run: without it, keep depth 1 by name.
         queue_depth_ = ggml::gaudi::scal_pass_knobs::instance().queue_depth();
         if (queue_depth_ > 1 && !(scal_pass_on_ && session_ != nullptr && session_->scal() != nullptr)) {
-            GGML_LOG_WARN("ggml-gaudi: scal-pass: GGML_GAUDI_SCAL_PASS_QUEUE=2 needs GGML_GAUDI_SCAL_PASS=1 "
-                          "and the scal session; keeping depth 1\n");
+            GGML_LOG_WARN("ggml-gaudi: scal-pass: GGML_GAUDI_SCAL_PASS_QUEUE=2 needs the scal pass (on unless "
+                          "GGML_GAUDI_SCAL_PASS=0) and the scal session; keeping depth 1\n");
             queue_depth_ = 1;
         }
         batch_pending_ = pending_pass_queue(queue_depth_);
@@ -3307,10 +3306,12 @@ class hlthunk_launcher final : public launcher {
     // keep two chunks).
     bool     merge_wait_     = true;
     uint64_t merged_chunks_  = 0;  // census: op chunks that carry their wait
-    // h1313: GGML_GAUDI_SCAL_PASS. When ON and the operands seam brought
-    // scal_init up (session_->scal() != nullptr), a batch pass's TPC command
-    // buffers go out through scal_tpc_pass_submit instead of the legacy group
-    // CS. OFF (unset/empty/exactly "0") leaves the submit path byte-identical.
+    // h1313/h1332: GGML_GAUDI_SCAL_PASS. DEFAULT ON since 2026-12-10: when the
+    // operands seam brought scal_init up (session_->scal() != nullptr), a batch
+    // pass's TPC command buffers go out through scal_tpc_pass_submit instead of
+    // the legacy group CS. Only the literal "0" opts out; with the pass off the
+    // submit path is byte-identical to the pre-change backend. The pass cannot
+    // engage without the shim (every consumer also tests session_->scal()).
     bool     scal_pass_on_   = false;
     // h1326 Item 1: the resolved launch form, read ONCE at init (after the
     // scal-pass default is armed) so no launch or pass re-derives it. Only 5

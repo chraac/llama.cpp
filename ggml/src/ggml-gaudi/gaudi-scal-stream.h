@@ -248,10 +248,13 @@ class scal_stream {
 // hlthunk_session; the command buffers are allocated once from scal's
 // host_shared pool (not per copy).
 //
-// The seam is OFF when GGML_GAUDI_SCAL_COPY is unset / empty / "0": open() is
-// never called and no scal symbol is touched, so the shipped copy path runs
-// byte-identically. It needs scal_init to have run (GGML_GAUDI_SCAL_OPERANDS),
-// whose live handle it borrows.
+// The seam FOLLOWS GGML_GAUDI_SCAL_PASS when GGML_GAUDI_SCAL_COPY is unset or
+// empty (ON unless the pass knob is exactly "0"); exactly "0" is OFF; any other
+// value is ON (explicit wins). When off, open() is never called and no scal
+// symbol is touched, so the shipped copy path runs byte-identically. It needs
+// scal_init to have run (GGML_GAUDI_SCAL_OPERANDS), whose live handle it
+// borrows; without it enabled() is still true but the transport resolves to
+// nullptr and the legacy body runs.
 // ---------------------------------------------------------------------------
 class scal_copy {
   public:

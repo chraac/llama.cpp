@@ -109,8 +109,10 @@ class session_knobs {
     // GGML_GAUDI_MME_TRANSPORT: exactly "sched".
     bool mme_transport_sched() const { return mme_transport_sched_; }
 
-    // GGML_GAUDI_SCAL_COPY / GGML_GAUDI_MME_STREAM_SUBMIT: set, non-empty and
-    // not exactly "0".
+    // GGML_GAUDI_SCAL_COPY: FOLLOWS GGML_GAUDI_SCAL_PASS when unset or empty
+    // (ON unless the pass knob is exactly "0"); exactly "0" is OFF; any other
+    // value is ON. GGML_GAUDI_MME_STREAM_SUBMIT: set, non-empty and not exactly
+    // "0".
     bool scal_copy() const { return scal_copy_; }
     bool mme_stream_submit() const { return mme_stream_submit_; }
 
@@ -234,7 +236,9 @@ class session_knobs {
             mme_transport_sched_ = std::strcmp(t, "sched") == 0;
         }
 
-        scal_copy_         = set_not_zero("GGML_GAUDI_SCAL_COPY");
+        // h1332: unset/empty follows GGML_GAUDI_SCAL_PASS (the default flip);
+        // exactly "0" is OFF; any other value is ON (explicit wins).
+        scal_copy_         = scal_knob_follows_pass("GGML_GAUDI_SCAL_COPY");
         mme_stream_submit_ = set_not_zero("GGML_GAUDI_MME_STREAM_SUBMIT");
 
         lpre_split_ = str("GGML_GAUDI_LPRE_SPLIT");

@@ -27,12 +27,16 @@
 // (FullPool, scal_init_gaudi2.cpp:317-325). This shim lets the backend move its
 // *operand* allocations onto that pool behind one env seam:
 //
-//   GGML_GAUDI_SCAL_OPERANDS   default OFF. OFF when unset, empty, or exactly
-//                              "0" (compose forwards "" for an unset knob and
-//                              can set "0"; the h192 rms_strided pattern). With
-//                              the seam OFF open() returns nullptr BEFORE any
-//                              dlopen or scal symbol: the shipped path is the
-//                              old one, byte for byte.
+//   GGML_GAUDI_SCAL_OPERANDS   default: FOLLOWS GGML_GAUDI_SCAL_PASS (ON since
+//                              the 2026-12-10 flip). Unset or empty takes the
+//                              pass knob's value (ON unless it is exactly "0");
+//                              exactly "0" is OFF; any other value is ON. An
+//                              explicit value is never overridden. With the seam
+//                              OFF open() returns nullptr BEFORE any dlopen or
+//                              scal symbol: the shipped path is the old one,
+//                              byte for byte. With GGML_GAUDI_SCAL_PASS=0 (and
+//                              this knob unset) the seam is OFF too, so the
+//                              process is the pre-flip backend exactly.
 //
 // Owned by the device impl (one per fd). The per-fd hlthunk_session borrows a
 // raw pointer (set once, cleared by the device dtor before scal_destroy) so the
