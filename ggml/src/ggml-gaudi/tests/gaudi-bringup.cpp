@@ -37043,6 +37043,241 @@ int rung_h1325_price() {
     return rc;
 }
 
+// ---------------------------------------------------------------------------
+// operand_bw — the operand-region bandwidth probe.
+//
+// WHY. The scal pass under the vendor_init launch form is slower than the
+// shipped route by a non-uniform amount: bandwidth-bound ops cost +20-35 %
+// (ffn_up/ffn_gate GEMV, the r-cache copy, the delta-net kernel) while
+// latency-bound ops cost +2-4 us or nothing. A leading hypothesis is the
+// OPERAND MEMORY REGION: the shipped route's tensors live in hlthunk device
+// memory; the pass route (which needs scal_init) allocates every tensor from
+// scal's global_hbm pool through the operand shim (ggml-gaudi.cpp:627). The two
+// regions cannot coexist in one process (scal_init claims the whole DRAM; an
+// hlthunk alloc then returns 0), so this rung measures ONE region per process
+// and the numbers are compared across processes.
+//
+// WHAT. A pure streaming TPC copy (ggml_copy_f32, 32 MiB src -> 32 MiB dst,
+// both f32 and both in the SAME region). 5 warm-up launches, then 20 timed
+// ones; the reported value is the median launch()+synchronize() interval — the
+// submit-to-completion time the one-op-per-pass carrier pays — NOT the host
+// wall time of the whole loop. The copy runs in whatever route the environment
+// selected: the legacy batch pass (shipped) or the scal pass.
+//
+// REGIONS. hlthunk is measured only when scal_init has NOT run in this process
+// (the shipped route). global_hbm / hbm_shared are measured only when the scal
+// operand shim is up AND GGML_GAUDI_SCAL_PASS is engaged; they are allocated
+// through scal_operands::alloc. The rung refuses the scal operands without the
+// pass (the standing rule) rather than working around it.
+//
+// No knob is added, no environment is read per launch, and no production path
+// is changed. Output: one [OPERAND BW] line per region plus a route/form line.
+// ---------------------------------------------------------------------------
+int rung_operand_bw() {
+    if (on_stub()) {
+        printf("[OPERAND BW SKIP] card-only probe (the stub has no TPC engine)\n");
+        return 0;
+    }
+
+    // ---- route, read ONCE at start ----------------------------------------
+    // A string compare on each route knob: empty (what compose forwards for an
+    // unset knob) and the literal "0" are both OFF, exactly as the operand seam
+    // and the launcher read them.
+    const bool operands_seam = env_flag("GGML_GAUDI_SCAL_OPERANDS");
+    const bool pass_knob     = env_flag("GGML_GAUDI_SCAL_PASS");
+    if (operands_seam && !pass_knob) {
+        printf("[OPERAND BW REFUSE] GGML_GAUDI_SCAL_OPERANDS is set but GGML_GAUDI_SCAL_PASS is not; the scal "
+               "operands are forbidden without the pass. Set the pass route or unset the operands seam.\n");
+        return 1;
+    }
+    if (pass_knob && !operands_seam) {
+        printf("[OPERAND BW REFUSE] GGML_GAUDI_SCAL_PASS is set but GGML_GAUDI_SCAL_OPERANDS is not; the scal "
+               "pass needs the operand shim. Set the four route knobs or unset the pass.\n");
+        return 1;
+    }
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[OPERAND BW FAIL] device open\n");
+        return 1;
+    }
+    hlthunk_session & sess = gaudi_session_for_fd(fd);
+    if (!sess.ok()) {
+        printf("[OPERAND BW FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // Bring the scal operands up only when the pass route is engaged; this is
+    // the one scal_init of the process (an hlthunk alloc after it returns 0).
+    std::unique_ptr<scal_operands> scal_holder;
+    scal_operands *                scal = sess.scal();
+    if (scal == nullptr && pass_knob) {
+        scal_holder = scal_operands_open(fd);
+        scal        = scal_holder.get();
+        if (scal == nullptr) {
+            printf("[OPERAND BW FAIL] GGML_GAUDI_SCAL_PASS is set but the scal operand shim could not be opened "
+                   "(scal_init/FW/pool); the pass route is not available in this process\n");
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+    const bool scal_up      = scal != nullptr;
+    const bool pass_engaged = scal_up && pass_knob;
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[OPERAND BW FAIL] launcher\n");
+        gaudi_session_release(fd);
+        scal_holder.reset();
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // ---- route + form, read once (the launcher ctor resolved the form) -----
+    const tpc::tpc_launch_form_state & lf   = tpc::tpc_launch_form();
+    const char *                       form = "refused";
+    if (lf.ok) {
+        switch (lf.form) {
+            case 0: form = "default"; break;
+            case 1: form = "vendor"; break;
+            case 2: form = "vendor_nomask"; break;
+            case 3: form = "vendor_wait"; break;
+            case 4: form = "vendor_op"; break;
+            case 5: form = "vendor_init"; break;
+            default: form = "?"; break;
+        }
+    }
+    printf("[OPERAND BW] route=%s form=%s\n", pass_engaged ? "scal_pass" : "legacy", form);
+
+    const size_t bytes = ((size_t) 32) << 20;  // 32 MiB each (fits hbm_shared's 128 MB pair)
+    const size_t n     = bytes / sizeof(float);
+
+    auto measure = [&](const char * region, uint64_t src_va, uint64_t dst_va) -> int {
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_copy_f32";  // the shipped flat copy (desc_copy_flat shape)
+        d.index_space[0]    = (uint32_t) ((n + 63) / 64);
+        d.index_space[1]    = 1;
+        d.index_space[2]    = 1;
+        d.tensors[0]        = { src_va, { (uint32_t) n, 0, 0, 0, 0 }, 4, {} };
+        d.tensors[1]        = { dst_va, { (uint32_t) n, 0, 0, 0, 0 }, 4, {} };
+        d.n_inputs          = 1;
+        d.n_outputs         = 1;
+        for (uint32_t i = 0; i < 5; i++) {
+            if (l->launch(d) != 0 || l->synchronize() != 0) {
+                printf("[OPERAND BW FAIL] region=%s warmup launch %u\n", region, i);
+                return 1;
+            }
+        }
+        std::vector<double> us;
+        us.reserve(20);
+        for (uint32_t i = 0; i < 20; i++) {
+            const auto t0 = std::chrono::steady_clock::now();
+            int        rc = l->launch(d);  // build + (batch) enqueue
+            if (rc == 0) {
+                rc = l->synchronize();  // submit + wait: the device-completion edge
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            if (rc != 0) {
+                printf("[OPERAND BW FAIL] region=%s timed launch %u\n", region, i);
+                return 1;
+            }
+            us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        std::sort(us.begin(), us.end());
+        const double   med   = us[us.size() / 2];
+        const uint64_t moved = 2ull * (uint64_t) bytes;
+        const double   gbps  = med > 0.0 ? (double) moved / (med * 1e-6) / 1e9 : 0.0;
+        printf("[OPERAND BW] region=%s src_bytes=%llu dst_bytes=%llu bytes_moved=%llu launches=%u "
+               "med_us=%.3f gbps=%.2f\n",
+               region, (unsigned long long) bytes, (unsigned long long) bytes,
+               (unsigned long long) moved, 20u, med, gbps);
+        return 0;
+    };
+
+    int rc = 0;
+
+    if (!scal_up) {
+        // ---- region 1: hlthunk device memory (the shipped route) -----------
+        uint64_t sh = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
+        uint64_t dh = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
+        uint64_t sv = sh != 0 ? hlthunk_device_memory_map(fd, sh, 0) : 0;
+        uint64_t dv = dh != 0 ? hlthunk_device_memory_map(fd, dh, 0) : 0;
+        if (sv == 0 || dv == 0) {
+            printf("[OPERAND BW FAIL] region=hlthunk alloc src=%s dst=%s\n", sv != 0 ? "ok" : "fail",
+                   dv != 0 ? "ok" : "fail");
+            rc = 1;
+        } else {
+            // fill src host-side (the copy_ab staging form)
+            std::vector<float> host(n);
+            for (size_t e = 0; e < n; e++) {
+                host[e] = (float) (e & 0x3fffu) * 0.25f;
+            }
+            if (!sess.copy_h2d_direct(sv, host.data(), bytes)) {
+                printf("[OPERAND BW FAIL] region=hlthunk staging\n");
+                rc = 1;
+            } else if (measure("hlthunk", sv, dv) != 0) {
+                rc = 1;
+            }
+        }
+        if (sv != 0) {
+            hlthunk_memory_unmap(fd, sv);
+        }
+        if (dv != 0) {
+            hlthunk_memory_unmap(fd, dv);
+        }
+        if (sh != 0) {
+            hlthunk_device_memory_free(fd, sh);
+        }
+        if (dh != 0) {
+            hlthunk_device_memory_free(fd, dh);
+        }
+    } else {
+        printf("[OPERAND BW] region=hlthunk status=skipped reason=scal-initialised\n");
+    }
+
+    if (pass_engaged) {
+        // ---- regions 2 and 3: scal's two HBM pools (the pass route) --------
+        const scal_operands::pool pools[2]     = { scal_operands::pool::global_hbm,
+                                                   scal_operands::pool::hbm_shared };
+        const char * const       pool_names[2] = { "global_hbm", "hbm_shared" };
+        for (int pi = 0; pi < 2; pi++) {
+            const scal_operands::pool p    = pools[pi];
+            const char *              name = pool_names[pi];
+            uint64_t sv = 0, dv = 0;
+            void *   sb = scal->alloc(p, bytes, &sv, "operand_bw_src");
+            void *   db = scal->alloc(p, bytes, &dv, "operand_bw_dst");
+            if (sb == nullptr || db == nullptr || sv == 0 || dv == 0) {
+                printf("[OPERAND BW] region=%s status=skipped reason=pool-unavailable\n", name);
+                if (sb != nullptr) {
+                    scal->free(sb);
+                }
+                if (db != nullptr) {
+                    scal->free(db);
+                }
+                continue;
+            }
+            if (measure(name, sv, dv) != 0) {
+                rc = 1;
+            }
+            scal->free(sb);
+            scal->free(db);
+        }
+    } else {
+        printf("[OPERAND BW] region=global_hbm status=skipped reason=scal-pass-not-engaged\n");
+        printf("[OPERAND BW] region=hbm_shared status=skipped reason=scal-pass-not-engaged\n");
+    }
+
+    delete l;
+    // h696/h1312 teardown order: the per-fd session owns the scal stream the
+    // pass acquired; release it while scal is alive, THEN scal_destroy (which
+    // the holder's reset runs), then close the fd.
+    gaudi_session_release(fd);
+    scal_holder.reset();
+    hlthunk_close(fd);
+    return rc;
+}
+
 int main(int argc, char ** argv) {
     // card triage: the driver SIGKILLs the process on a device fault, which
     // would drop block-buffered rung output — keep the log line-buffered
@@ -37243,6 +37478,8 @@ int main(int argc, char ** argv) {
         rc = rung_h1322_elist();
     } else if (rung == "h1325_price") {
         rc = rung_h1325_price();
+    } else if (rung == "operand_bw") {
+        rc = rung_operand_bw();
     } else if (rung == "full") {
         rc = rung_smoke() | rung_load_and_exe() | rung_tcl_readback() | rung_add_launch() | rung_sob_chain();
     } else {
