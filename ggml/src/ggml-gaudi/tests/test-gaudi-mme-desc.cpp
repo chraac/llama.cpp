@@ -985,3 +985,143 @@ TEST(GaudiMmeSeam, BindOperandsAndCb) {
     EXPECT_EQ(build_mme_cb(small, sizeof(small), plan.desc[0]), 0u);
 }
 
+// h1334 A1 — the shape census behind the f16 GEMM gate.
+//
+// supports_op's `f16_mme_prefill` term (ggml-gaudi.cpp) admits a multi-token
+// f16 MUL_MAT to the MME claim only for a shape class the descriptor emitter
+// emits as a SINGLE activation: emit_desc refuses a shape whose brain splits
+// into more than one activation (gaudi-mme-desc.cpp:186) and
+// plan_fp16_abt_pair/publish carries exactly one. This test runs
+// generate_fp16_ab on the host, engine 0, over every DISTINCT f16 x f32 and
+// bf16 x f32 MUL_MAT shape test-backend-ops generates for a contiguous,
+// unbatched (bs = nr = {1,1}), unpermuted graph — the shapes that can reach the
+// claim. Batched/permuted/non-contiguous and src1-precision cases are rejected
+// by the existing admission before the claim, so they are out of scope.
+//
+// Terms: test-backend-ops passes (m, n, k) as a{k,m} x b{k,n}; in the backend
+// the weight is a (M = rows = m) against the activation b (n_tok = n), and the
+// claim submits desc_shape{n_tok, n_weight, k} (gaudi-ops.cpp:3219). The
+// emitter is therefore called with {m = n_tok, n = rows, k}.
+//
+// One [census] line prints per shape (both term sets) with ACCEPTED / REFUSED
+// and the emitter's diagnostic. The pins are the measured outcome of the h1334
+// build: of 196 distinct shapes, 195 emit as one activation (f16 103, bf16 92)
+// and exactly ONE is refused — the 2,105,344-token f16 GEMM, which the brain
+// splits into 9 activations. That shape is far outside the gate's class
+// (n_tok <= 8), so every shape the gate admits is in the accepted set. A later
+// change that splits/refuses any other shape, or accepts this one, turns these
+// red and names the shape in the [census] line above.
+TEST(GaudiMmeDesc, CensusF16GemmShapes) {
+    struct entry {
+        ggml::gaudi::mme::desc_dtype dt;
+        uint32_t n_tok;  // test-backend-ops n (the backend's desc m)
+        uint32_t rows;   // test-backend-ops m (the backend's desc n)
+        uint32_t k;      // both
+        const char * src;  // the test-backend-ops.cpp registration (line)
+    };
+    std::vector<entry> shapes;
+    auto add = [&](ggml::gaudi::mme::desc_dtype dt, const char * src,
+                   std::initializer_list<uint32_t> n_toks, uint32_t rows,
+                   std::initializer_list<uint32_t> ks) {
+        for (uint32_t n_tok : n_toks) {
+            for (uint32_t k : ks) {
+                bool dup = false;
+                for (const entry & e : shapes) {
+                    if (e.dt == dt && e.n_tok == n_tok && e.rows == rows && e.k == k) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    shapes.push_back({dt, n_tok, rows, k, src});
+                }
+            }
+        }
+    };
+
+    using dt16 = ggml::gaudi::mme::desc_dtype;
+    const dt16 f16_dt  = dt16::fp16;
+    const dt16 bf16_dt = dt16::bf16;
+
+    // Shapes both f16 and bf16 weights generate (test-backend-ops.cpp line tags).
+    for (dt16 dt : {f16_dt, bf16_dt}) {
+        add(dt, "13611", {9, 33, 128}, 100, {16, 32, 48});               // small-K LoRA
+        add(dt, "13675", {1, 2, 3, 4, 5, 6, 7, 8, 9}, 16, {256});       // all_types ladder
+        add(dt, "13687", {1, 8}, 16, {4096});                            // 16*256 ladder
+        add(dt, "13789", {2, 3, 5, 8, 9, 13, 16}, 48, {2560});          // spec-verify rows
+        add(dt, "13790", {2, 3, 5, 8, 9, 13, 16}, 1000, {1024});
+        add(dt, "13791", {2, 3, 5, 8, 9, 13, 16}, 3000, {512});
+        add(dt, "13792", {2, 3, 5, 8, 9, 13, 16}, 4100, {256});
+        add(dt, "13796", {2, 3, 5, 8, 9, 13, 16}, 100, {96});           // K not a 64 chunk
+        add(dt, "14084", {64}, 1, {256});                                // (m=1, n=64, k=256)
+        add(dt, "14094", {17}, 64, {1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48});  // SIMD K tails
+        add(dt, "14100", {32}, 64, {80});
+        add(dt, "16023", {1, 2, 3, 4, 5, 8, 512}, 4096, {14336});        // big-K ladder
+        add(dt, "16037", {1}, 4096, {4096});
+    }
+    // f16-only registrations.
+    add(f16_dt, "13715", {512}, 1, {2048});                              // m == 1
+    add(f16_dt, "13717", {509}, 1, {2051});
+    add(f16_dt, "13742", {2105344}, 16, {32});                           // very large n
+    add(f16_dt, "13799", {2, 3, 5, 8, 9, 13, 16}, 2048, {2048});         // test_mul_mat_add
+    add(f16_dt, "13807", {2, 3, 5, 8, 9, 13, 16}, 8192, {512});
+    add(f16_dt, "13864", {1, 16}, 16, {256, 4});                         // base_types ladder
+    add(f16_dt, "15696", {512}, 2048, {16, 32, 48, 64});                 // LoRA prefill
+    add(f16_dt, "15359", {1, 2, 4, 8}, 32, {256});                       // fusion, batch {1,1}
+    // bf16-only registrations.
+    add(bf16_dt, "13924", {2, 3, 4, 5, 8}, 320, {10240});
+    add(bf16_dt, "13926", {2, 3, 4, 5, 8}, 512, {2560});
+    add(bf16_dt, "13927", {2, 3, 4, 5, 8}, 128, {2560});
+    add(bf16_dt, "13997", {1}, 16, {1, 256});                            // other_types k=blck
+
+    size_t f16_acc = 0, bf16_acc = 0, refused = 0;
+    // The one table shape the emitter splits (measured by the h1334 build):
+    // the 2,105,344-token GEMM (test-backend-ops.cpp:13742). Pinned by its
+    // terms and by the diagnostic so a change in WHICH shape splits is caught.
+    uint32_t refused_n_tok = 0, refused_rows = 0, refused_k = 0;
+    std::string refused_err;
+    for (const entry & e : shapes) {
+        uint32_t words[ggml::gaudi::mme::desc_dwords] = {};
+        std::string err;
+        const bool ok = ggml::gaudi::mme::generate_fp16_ab(
+            {e.n_tok, e.rows, e.k}, /*engine=*/0, words, &err, e.dt);
+        const char * dt_name = e.dt == f16_dt ? "f16" : "bf16";
+        if (ok) {
+            if (e.dt == f16_dt) {
+                ++f16_acc;
+            } else {
+                ++bf16_acc;
+            }
+            std::printf("[census] dt=%s tbo{m=%u,n=%u,k=%u} backend{m=%u,n=%u,k=%u} ACCEPTED (%s)\n",
+                        dt_name, e.rows, e.n_tok, e.k, e.n_tok, e.rows, e.k, e.src);
+        } else {
+            ++refused;
+            refused_n_tok = e.n_tok;
+            refused_rows  = e.rows;
+            refused_k     = e.k;
+            refused_err   = err;
+            std::printf("[census] dt=%s tbo{m=%u,n=%u,k=%u} backend{m=%u,n=%u,k=%u} REFUSED: %s (%s)\n",
+                        dt_name, e.rows, e.n_tok, e.k, e.n_tok, e.rows, e.k,
+                        err.empty() ? "no diagnostic" : err.c_str(), e.src);
+        }
+    }
+    std::printf("[census] distinct shapes=%zu f16 accepted=%zu bf16 accepted=%zu refused=%zu\n",
+                shapes.size(), f16_acc, bf16_acc, refused);
+
+    // The pins, from the h1334 census run: 196 distinct shapes, 195 emit as a
+    // single activation (f16 103, bf16 92), exactly one is refused -- the
+    // 2,105,344-token f16 GEMM, split into 9 activations. It is far outside the
+    // gate's class (n_tok <= 8), so the gate's class is fully accepted. A later
+    // emitter change that splits/refuses any other shape, or accepts this one,
+    // turns these red.
+    EXPECT_EQ(shapes.size(), 196u);
+    EXPECT_EQ(f16_acc, 103u);
+    EXPECT_EQ(bf16_acc, 92u);
+    EXPECT_EQ(refused, 1u);
+    EXPECT_EQ(refused_n_tok, 2105344u);
+    EXPECT_EQ(refused_rows, 16u);
+    EXPECT_EQ(refused_k, 32u);
+    EXPECT_NE(refused_err.find("9 activations"), std::string::npos) << refused_err;
+}
+
+

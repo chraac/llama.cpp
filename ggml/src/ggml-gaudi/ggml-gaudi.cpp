@@ -1903,8 +1903,28 @@ struct ggml_backend_gaudi_device_impl {
                 w->data != nullptr && w->buffer != nullptr &&
                 !ggml_backend_buffer_is_host(w->buffer) && kb.mme_mul_mat() &&
                 mme_dt_is_bf16() && !gaudi_hlthunk_is_stub();
+            // h1334 A1: admit an f16 multi-token MUL_MAT to the same MME claim
+            // when the descriptor emitter emits it as a SINGLE activation (the
+            // port carries exactly one; gaudi-mme-desc.cpp:186 rejects a split
+            // shape, and a claimed node whose claim refuses at dispatch fails
+            // the op). The h1334 census (test-gaudi-mme-desc,
+            // GaudiMmeDesc.CensusF16GemmShapes) pins the shape class as fully
+            // accepted: n_tok <= 8 with a 256-aligned K. Narrow on purpose --
+            // every other f16 GEMM shape stays unclaimed. Same guards as
+            // bf16_mme_prefill, with the f16 side of the dtype switch
+            // (!mme_dt_is_bf16, the claim's fp16 default,
+            // gaudi-ops.cpp:3158-3162). kb.mme_mul_mat() is
+            // GGML_GAUDI_MME_MUL_MAT, ON only when set and non-empty, so with
+            // the knob unset this term is false and the default path is
+            // byte-identical: the node stays a CPU fallback and pays 0.
+            const bool f16_mme_prefill =
+                weight_on_device_enabled() && w->type == GGML_TYPE_F16 && x->ne[1] > 1 &&
+                x->ne[1] <= 8 && (w->ne[0] % 256) == 0 &&
+                w->data != nullptr && w->buffer != nullptr &&
+                !ggml_backend_buffer_is_host(w->buffer) && kb.mme_mul_mat() &&
+                !mme_dt_is_bf16() && !gaudi_hlthunk_is_stub();
             if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32 || f16_gemm || bf16_placement_probe ||
-                                  bf16_mme_prefill)) {
+                                  bf16_mme_prefill || f16_mme_prefill)) {
                 return false;
             }
             if (w->ne[0] != x->ne[0] || op->ne[0] != w->ne[1]) {
