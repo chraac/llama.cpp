@@ -86,6 +86,23 @@ struct pending_pass {
     std::vector<byte_range> ranges;             // S20 operand ranges
 };
 
+// h1331 fix: the mailbox/sequence-word slot a pass owns while it may be in
+// flight. Depth 1 keeps the shipped flat mailbox (the launcher still honours
+// batch_ring_pos_ when the word ring is explicitly on). Depth 2 has at most TWO
+// passes in flight (the launch queue's depth), so the pass parity separates
+// them: pass N and N+1 never share a slot, and pass N+2 reuses N's slot only
+// after N has been retired.
+//
+// This must stay the parity, not the larger word-ring rotation: the op CBs
+// embed their publish words (the h29 carry, which is slot_base + part*4), so a
+// 16-slot rotation changed the CB BYTES, hence the CBs' arena addresses, on
+// every pass; the list cache keys a pass's lists on the chunks' CB VAs, so it
+// saw up to 16 list materials per op instead of 1 (h1327 measured 10,280 list
+// misses under the queue against 1,360 with it off).
+inline uint32_t batch_mail_slot(uint32_t queue_depth, uint64_t pass_no) {
+    return queue_depth > 1 ? (uint32_t) (pass_no & 1u) : 0u;
+}
+
 // The bounded FIFO of pending passes. `push` appends; the caller retires the
 // oldest until `size() <= depth()`. Depth 1 is the shipped behaviour: push one,
 // retire it before the next submission. Depth 2 is the scal launch queue.

@@ -4356,10 +4356,13 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_RING_WORDS"); v != nullptr && v[0] != '\0') {
             batch_ring_words_ = strcmp(v, "0") != 0;
         }
-        // R4: depth 2 needs each pass's mailbox words in its OWN ring slot, so
-        // the const-protocol zeroing and the h1297/witness pre-writes of pass
-        // N+1 cannot touch words pass N still polls. That is exactly the
-        // ring-words mode; force it on under depth 2 (depth 1 is unchanged).
+        // R4: depth 2 needs each pass's mailbox words in its OWN slot, so the
+        // const-protocol zeroing and the h1297/witness pre-writes of pass N+1
+        // cannot touch words pass N still polls. That is exactly the ring-words
+        // mode; force it on under depth 2 (depth 1 is unchanged). The slot
+        // itself is the pass parity (mail_pos -> batch_mail_slot): the queue
+        // holds at most two passes, so the larger word-ring rotation is neither
+        // needed for safety nor free (it multiplies the list cache's keys).
         // Depth 2 also requires the CB arena and the word wait, because the
         // per-pass sequence word and the per-pass completion words live there.
         if (queue_depth_ > 1) {
@@ -6421,7 +6424,20 @@ class hlthunk_launcher final : public launcher {
     // without the arena the ring has always been per-pass. mail_ring() is the
     // number of pass slots the mailbox holds.
     uint32_t mail_ring() const { return (img_arena_ && !batch_ring_words_) ? 1u : batch_ring; }
-    uint32_t mail_pos()  const { return (img_arena_ && !batch_ring_words_) ? 0u : batch_ring_pos_; }
+    uint32_t mail_pos() const {
+        if (img_arena_ && !batch_ring_words_) {
+            return 0u;  // the shipped flat mailbox
+        }
+        // h1331 fix: the launch queue has at most two passes in flight, so the
+        // pass parity is a sufficient slot (batch_mail_slot). Rotating the whole
+        // word ring here baked 16 different publish-word bases into the op CBs,
+        // which changed their arena addresses and made the list cache miss on
+        // every ring position. Depth 1 keeps batch_ring_pos_ byte for byte.
+        if (queue_depth_ > 1) {
+            return batch_mail_slot(queue_depth_, batch_passes_);
+        }
+        return batch_ring_pos_;
+    }
 
     // h1331/R4: the base of THIS pass's mailbox words. Depth 1 keeps the
     // shipped addressing byte for byte (`mail_va_`); depth 2 runs with the ring
@@ -6440,7 +6456,9 @@ class hlthunk_launcher final : public launcher {
     // publishes pass N+1 the only pending pass is N, so N+1's slot is the one
     // pass N-1 used, and N-1 was retired by the previous flush.
     uint64_t batch_seq_slot_va(uint32_t pass_no) const {
-        const uint32_t slot = queue_depth_ > 1 ? (pass_no & 1u) : 0u;
+        // The sequence word and the mailbox words share the same slot rule, so
+        // one helper keeps them aligned (batch_mail_slot).
+        const uint32_t slot = batch_mail_slot(queue_depth_, pass_no);
         const uint64_t base = batch_seq_device_ ? batch_seq_va_ : args_page_.host_va;
         return base + (uint64_t) slot * sizeof(int32_t);
     }

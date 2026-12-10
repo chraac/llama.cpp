@@ -1974,6 +1974,46 @@ TEST(ScalListCacheHost, EvictionLeavesNoOldGenerationEntry) {
     EXPECT_EQ(cache.hits(), 0u);  // the two lookups above did not hit
 }
 
+// h1331 regression: the list cache keys a pass's lists on its chunks' CB virtual
+// addresses (scal_list_cache_key_material_into), and under the launch queue an
+// op CB embeds its pass's publish words (the h29 carry = slot_base + part*4), so
+// the CB's bytes and therefore its arena address move with the pass's mailbox
+// slot. The slot must have exactly TWO values (the two in-flight passes'
+// parities): a 16-slot word-ring rotation made the same op's lists distinct once
+// per ring slot (h1327 measured 10,280 misses against 1,360 with the queue off).
+// Each list slot (pass parity) owns its own cache, so each cache must see ONE
+// mailbox variant; this test simulates 32 passes and pins that.
+TEST(ScalListCacheHost, MailboxSlotBoundedSoEachSlotCacheHoldsOneVariant) {
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_list_cache caches[2];
+    for (scal_list_cache & c : caches) {
+        c.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+    }
+    list_cache_probe probe;
+    std::string      err;
+    for (uint32_t pass = 0; pass < 32; pass++) {
+        // The launcher's list slot is the pass parity (opts.list_slot), which
+        // must equal the mailbox slot: then a slot cache never sees the other
+        // parity's CB addresses.
+        const uint32_t list_slot = pass & 1u;
+        const uint32_t mail_slot = batch_mail_slot(2, pass);
+        ASSERT_EQ(mail_slot, list_slot) << "pass " << pass;
+        // One op config; its CB VA is shifted by the mailbox slot exactly as the
+        // arena would place it once the CB bytes embed a different word base.
+        scal_pass_chunk chunk = { opts.recipe_base_va + 0x100u + (uint64_t) mail_slot * 0x10000u, 24u,
+                                  tpc_qid(0) };
+        opts.list_slot = list_slot;
+        ASSERT_TRUE(run_cache_pass(caches[mail_slot], &chunk, 1, opts, opts.recipe_base_va, &probe, nullptr,
+                                   &err))
+            << err;
+    }
+    EXPECT_EQ(probe.stage_calls, 2u);  // one per slot; every later pass is a hit
+    EXPECT_EQ(caches[0].entries(), 1u);
+    EXPECT_EQ(caches[1].entries(), 1u);
+    EXPECT_EQ(caches[0].hits() + caches[1].hits(), 30u);
+}
+
 // ---------------------------------------------------------------------------
 // R11: the pending-pass bookkeeping, device-free. Depth 1 is the shipped
 // one-pass queue; depth 2 is the scal launch queue. These tests pin the four
@@ -1981,6 +2021,27 @@ TEST(ScalListCacheHost, EvictionLeavesNoOldGenerationEntry) {
 // oldest), the range test over EVERY pending pass, retire-all, and the wrap-safe
 // sequence-completion rule (R5).
 // ---------------------------------------------------------------------------
+
+// h1331 fix: the mailbox/sequence-word slot is the pass parity under the launch
+// queue, so two consecutive (both possibly in-flight) passes never share one and
+// the slot has exactly two values over any run. Depth 1 keeps slot 0 (the flat
+// mailbox / the launcher's own word-ring rotation).
+TEST(PassQueueHost, MailboxSlotIsThePassParity) {
+    uint32_t seen = 0;
+    for (uint64_t pass = 0; pass < 16; pass++) {
+        const uint32_t slot = batch_mail_slot(2, pass);
+        EXPECT_EQ(slot, (uint32_t) (pass & 1u)) << "pass " << pass;
+        EXPECT_LT(slot, 2u) << "pass " << pass;  // the queue holds two passes
+        seen |= 1u << slot;
+        if (pass != 0) {
+            EXPECT_NE(batch_mail_slot(2, pass), batch_mail_slot(2, pass - 1)) << "pass " << pass;
+        }
+    }
+    EXPECT_EQ(seen, 3u);  // both slots, no third
+    for (uint64_t pass = 0; pass < 16; pass++) {
+        EXPECT_EQ(batch_mail_slot(1, pass), 0u) << "pass " << pass;
+    }
+}
 
 TEST(PassQueueHost, PushThenRetireOldestKeepsTheDepthBound) {
     pending_pass_queue q(2);
