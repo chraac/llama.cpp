@@ -1917,11 +1917,17 @@ struct ggml_backend_gaudi_device_impl {
             // GGML_GAUDI_MME_MUL_MAT, ON only when set and non-empty, so with
             // the knob unset this term is false and the default path is
             // byte-identical: the node stays a CPU fallback and pays 0.
+            // h1334 A3: the weight must be where the MME can read it. A PLACED weight has to be on a device
+            // buffer (a host-resident weight would hand the descriptor a host address). test-backend-ops asks
+            // supports_op BEFORE it allocates (tests/test-backend-ops.cpp:1489-1500), so a harness tensor has
+            // no buffer yet and is allocated on the backend under test right after; a not-yet-allocated weight
+            // is therefore admitted, a placed one is checked. (The bf16 term above keeps its placed-only rule.)
+            const bool f16_mme_weight_ok =
+                w->buffer == nullptr || (w->data != nullptr && !ggml_backend_buffer_is_host(w->buffer));
             const bool f16_mme_prefill =
                 weight_on_device_enabled() && w->type == GGML_TYPE_F16 && x->ne[1] > 1 &&
                 x->ne[1] <= 8 && (w->ne[0] % 256) == 0 &&
-                w->data != nullptr && w->buffer != nullptr &&
-                !ggml_backend_buffer_is_host(w->buffer) && kb.mme_mul_mat() &&
+                f16_mme_weight_ok && kb.mme_mul_mat() &&
                 !mme_dt_is_bf16() && !gaudi_hlthunk_is_stub();
             if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32 || f16_gemm || bf16_placement_probe ||
                                   bf16_mme_prefill || f16_mme_prefill)) {
