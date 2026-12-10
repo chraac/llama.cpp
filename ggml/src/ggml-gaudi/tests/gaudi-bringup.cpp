@@ -37228,8 +37228,27 @@ int rung_operand_bw(const char * mode) {
         // scales, int8 nibbles, f16 weight scales), its tensor dims and its
         // index-space rule index_space[0] = n_pad/256. All five operands sit in
         // the measured region, carved from ONE 256-B-aligned allocation.
-        const uint32_t gk     = 5120;  // rung_gemv_bias_perf GAUDI_GEMV_K default
-        const uint32_t gn     = 48;    // ... and GAUDI_GEMV_N default
+        // h1333: rung-local controls, read ONCE here (no per-launch read). The
+        // defaults keep today's shape and today's line byte for byte.
+        //   GAUDI_OBW_N       the GEMV's N (rows); 17408 = the 27B's ffn_up.
+        //   GAUDI_OBW_CHAIN   dependent launches enqueued before ONE
+        //                     synchronize(). Launch c > 0 reads launch c-1's
+        //                     output as its activation, so the launcher's own
+        //                     RAW rule (gaudi-launch-hlthunk.cpp:1385-1409)
+        //                     makes it a true one-dependency chain; repeating
+        //                     one identical descriptor would not be.
+        //   GAUDI_OBW_SAMPLES 1 = one marker line per timed sample, to count
+        //                     passes per sample under a trace knob.
+        const uint32_t gk      = 5120;  // rung_gemv_bias_perf GAUDI_GEMV_K default
+        const uint32_t gn      = env_u32("GAUDI_OBW_N", 48);
+        const uint32_t g_chain = env_u32("GAUDI_OBW_CHAIN", 1);
+        const bool     g_marks = env_u32("GAUDI_OBW_SAMPLES", 0) != 0;
+        if (gn == 0 || gn > (1u << 20) || g_chain == 0 || g_chain > 64) {
+            printf("[OPERAND BW REFUSE] GAUDI_OBW_N=%u GAUDI_OBW_CHAIN=%u out of range "
+                   "(N 1..1048576, chain 1..64)\n",
+                   gn, g_chain);
+            return 1;
+        }
         const uint32_t g_nb   = gk / 32;
         const uint32_t g_npad = (gn + 255) / 256 * 256;
         const uint32_t g_nrb  = g_npad / 256;
@@ -37244,7 +37263,6 @@ int rung_operand_bw(const char * mode) {
         std::vector<int8_t>   wq((size_t) g_npad * (gk / 2), 0);
         std::vector<uint16_t> wd((size_t) g_npad * g_nb);
         {
-            std::vector<int> qw((size_t) gk * gn);
             for (uint32_t kk = 0; kk < gk; kk++) {
                 xq[kk] = (int8_t) (((kk * 7 + 11) % 61) - 30);
             }
@@ -37258,11 +37276,10 @@ int rung_operand_bw(const char * mode) {
                     default: return 0x3E00; // 1.5
                 }
             };
-            for (uint32_t row = 0; row < gn; row++) {
-                for (uint32_t kk = 0; kk < gk; kk++) {
-                    qw[(size_t) row * gk + kk] = (int) (((row * 3 + kk * 5) % 16) - 8);
-                }
-            }
+            // The weight nibble at (row, kk) is ((row*3 + kk*5) % 16) - 8. It used
+            // to be materialised in a host `qw` vector of gk*gn ints (356 MB at
+            // N = 17408, on a 14 GB card host); it is the same value computed in
+            // place, so the operands are byte-identical at every N.
             for (uint32_t row = 0; row < gn; row++) {
                 const uint32_t blk = row / 256;
                 const uint32_t loc = row % 256;
@@ -37270,8 +37287,8 @@ int rung_operand_bw(const char * mode) {
                 for (uint32_t b = 0; b < g_nb; b++) {
                     wd[(size_t) b * g_npad + row] = f16_bits(row + b);
                     for (uint32_t j = 0; j < 16; j++) {
-                        const int qlo = qw[(size_t) row * gk + b * 32 + j];
-                        const int qhi = qw[(size_t) row * gk + b * 32 + j + 16];
+                        const int qlo = (int) (((row * 3 + (b * 32 + j) * 5) % 16) - 8);
+                        const int qhi = (int) (((row * 3 + (b * 32 + j + 16) * 5) % 16) - 8);
                         const uint8_t byte = (uint8_t) (((qhi + 8) << 4) | (qlo + 8));
                         wq[(size_t) (b * 16 + j) * g_npad + blk * 256 + pos] = (int8_t) byte;
                     }
@@ -37285,7 +37302,12 @@ int rung_operand_bw(const char * mode) {
         const uint64_t off_wq   = align256(off_xd + g_xd);
         const uint64_t off_wd   = align256(off_wq + g_wq);
         const uint64_t off_out  = align256(off_wd + g_wd);
-        const uint64_t g_bytes  = align256(off_out + g_ob);
+        // h1333: one output slot per launch of the chain (slots 0 .. chain-1). A
+        // slot is at least g_xq bytes wide, so launch c's activation range (g_xq
+        // bytes at slot c-1) lies inside launch c-1's written range. With the
+        // default chain of 1 there is one slot and g_bytes is what it was.
+        const uint64_t g_slot   = g_chain > 1 ? align256(g_ob > g_xq ? g_ob : g_xq) : 0;
+        const uint64_t g_bytes  = align256(off_out + g_ob + (uint64_t) (g_chain - 1) * g_slot);
 
         // The h2d fill for the scal pools is the driver's copy_h2d, which under
         // the pass route runs the scal-copy transport (GGML_GAUDI_SCAL_COPY=1
@@ -37307,8 +37329,27 @@ int rung_operand_bw(const char * mode) {
             d.tensors[4]     = { vout, { gn, 1, 0, 0, 0 }, 4, {} };
             d.n_inputs       = 4;
             d.n_outputs      = 1;
+            // h1333: one sample = g_chain dependent launches, then ONE
+            // synchronize(). Launch 0 is the descriptor as built; launch c > 0
+            // reads slot c-1 (launch c-1's output) as its activation and writes
+            // slot c, which no earlier launch touched: exactly one dependency
+            // per launch, the shape a pass of dependent ops has.
+            auto sample = [&]() -> int {
+                for (uint32_t c = 0; c < g_chain; c++) {
+                    gaudi_launch_desc dc = d;
+                    if (c > 0) {
+                        dc.tensors[0].device_addr = vout + (uint64_t) (c - 1) * g_slot;
+                    }
+                    dc.tensors[4].device_addr = vout + (uint64_t) c * g_slot;
+                    const int lrc = l->launch(dc);  // build + (batch) enqueue
+                    if (lrc != 0) {
+                        return lrc;
+                    }
+                }
+                return l->synchronize();  // submit + wait: the device-completion edge
+            };
             for (uint32_t i = 0; i < 5; i++) {
-                if (l->launch(d) != 0 || l->synchronize() != 0) {
+                if (sample() != 0) {
                     printf("[OPERAND BW FAIL] region=%s gemv warmup launch %u\n", region, i);
                     return 1;
                 }
@@ -37316,12 +37357,15 @@ int rung_operand_bw(const char * mode) {
             std::vector<double> us;
             us.reserve(20);
             for (uint32_t i = 0; i < 20; i++) {
-                const auto t0 = std::chrono::steady_clock::now();
-                int        lrc = l->launch(d);  // build + (batch) enqueue
-                if (lrc == 0) {
-                    lrc = l->synchronize();  // submit + wait: the device-completion edge
+                if (g_marks) {
+                    printf("[OPERAND BW] sample=%u begin chain=%u\n", i, g_chain);
                 }
-                const auto t1 = std::chrono::steady_clock::now();
+                const auto t0  = std::chrono::steady_clock::now();
+                const int  lrc = sample();
+                const auto t1  = std::chrono::steady_clock::now();
+                if (g_marks) {
+                    printf("[OPERAND BW] sample=%u end rc=%d\n", i, lrc);
+                }
                 if (lrc != 0) {
                     printf("[OPERAND BW FAIL] region=%s gemv timed launch %u\n", region, i);
                     return 1;
@@ -37333,10 +37377,18 @@ int rung_operand_bw(const char * mode) {
             const uint64_t sbytes = g_xq + g_xd + g_wq + g_wd;  // operands read
             const uint64_t dbytes = (uint64_t) gn * 4;          // the descriptor's {n,1} output
             const double   gbps   = med > 0.0 ? (double) (sbytes + dbytes) / (med * 1e-6) / 1e9 : 0.0;
-            printf("[OPERAND BW] region=%s kernel=ggml_gemv_q4_0_zp shape=K%uxN%u src_bytes=%llu "
-                   "dst_bytes=%llu bytes_moved=%llu launches=%u med_us=%.3f gbps=%.2f\n",
-                   region, gk, gn, (unsigned long long) sbytes, (unsigned long long) dbytes,
-                   (unsigned long long) (sbytes + dbytes), 20u, med, gbps);
+            if (g_chain == 1 && gn == 48) {
+                printf("[OPERAND BW] region=%s kernel=ggml_gemv_q4_0_zp shape=K%uxN%u src_bytes=%llu "
+                       "dst_bytes=%llu bytes_moved=%llu launches=%u med_us=%.3f gbps=%.2f\n",
+                       region, gk, gn, (unsigned long long) sbytes, (unsigned long long) dbytes,
+                       (unsigned long long) (sbytes + dbytes), 20u, med, gbps);
+            } else {
+                printf("[OPERAND BW] region=%s kernel=ggml_gemv_q4_0_zp shape=K%uxN%u src_bytes=%llu "
+                       "dst_bytes=%llu bytes_moved=%llu launches=%u med_us=%.3f gbps=%.2f "
+                       "chain=%u samples=20 us_per_launch=%.3f\n",
+                       region, gk, gn, (unsigned long long) sbytes, (unsigned long long) dbytes,
+                       (unsigned long long) (sbytes + dbytes), 20u, med, gbps, g_chain, med / g_chain);
+            }
             return 0;
         };
 
