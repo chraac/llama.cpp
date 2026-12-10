@@ -1344,13 +1344,10 @@ class hlthunk_launcher final : public launcher {
             arena_pass0_ = arena_used_;
             batch_build_words_.clear();  // h667: this pass publishes its own words
             batch_last_word_.clear();    // h1298: ... and its own per-queue tail words
-            // R4: depth 2 gives this pass its OWN sequence word. Every publish
-            // and wait chunk bakes this address when it is built, so it must be
-            // chosen at pass start, before the first chunk. Depth 1 leaves the
-            // shipped single word untouched.
-            if (queue_depth_ > 1) {
-                batch_wait_va_ = batch_seq_slot_va((uint32_t) (batch_passes_ & 1u));
-            }
+            // h1331: the sequence word is the single flat word, chosen once at
+            // init (the args page's [0] or the BATCH_SEQ_DEVICE buffer). Depth 2
+            // advances its VALUE on the device; the ADDRESS never moves, so the
+            // chunks of a graph are identical for every pass (L10, one entry).
         }
         const uint32_t batch_op  = batch_ ? batch_ops_++ : 0;
         const uint64_t slot_base = batch_
@@ -2608,16 +2605,13 @@ class hlthunk_launcher final : public launcher {
     // The ring-words refusal is about the SLOT: with the ring on, mail_pos()
     // moves per pass and the chunk CBs bake that pass's mailbox word (and
     // sequence-word) addresses, so a stored chunk list is valid only for the
-    // slot layout it was built in. Depth 1 has no per-pass slot state to key on,
-    // so it keeps the flat-mailbox requirement exactly as shipped. Depth 2 gives
-    // each pass a slot by parity (batch_mail_slot) and keys the stored pass by
-    // the graph's start slot (pass_cache_slot_key), so a replay can only select
-    // an entry built in the same slot layout -- see pass_cache_replay(),
-    // pass_cache_store() and pass_cache_words_pure().
+    // slot layout it was built in. Under the launch queue (depth 2) the mailbox
+    // stays flat and the single sequence word is addressed once, only its VALUE
+    // is advanced by the device -- so a graph's chunk list is identical for
+    // every pass and L10 works exactly as at depth 1, one entry per graph.
     bool pass_cache_on() const override {
-        const bool mailbox_flat = !batch_ring_words_ || queue_depth_ > 1;
         return pass_cache_on_ && batch_ && batch_ready_ && img_arena_ && arena_ready_ &&
-               mailbox_flat && (!batch_wait_words_ || pass_cache_words_on_) &&
+               !batch_ring_words_ && (!batch_wait_words_ || pass_cache_words_on_) &&
                !batch_flush_each_ &&
                !publish_witness_ && !claim_scoped_drain_ && !order_fence_ && !order_drv_wait_ &&
                !order_wdump_on();
@@ -2627,12 +2621,6 @@ class hlthunk_launcher final : public launcher {
         pass_cache_key_ = 0;
         pass_cache_words_.clear();
         pass_cache_flushes_ = 0;
-        // L10 under the launch queue: the slot the graph's FIRST pass will run
-        // in, fixed now (batch_passes_ is the next pass number; a pass's slot is
-        // its parity, batch_mail_slot). The graph key is salted with it, so pass
-        // i is stored and replayed in slot (pass0 + i) & 1. Depth 1 records 0 and
-        // the key is unchanged.
-        pass_cache_pass0_ = batch_passes_;
         // L10 multi-pass: this graph's finished passes are staged here as each
         // flush completes, then committed as one ordered entry by the flush that
         // closes an armed store. Drop anything half-staged from the last graph.
@@ -2734,30 +2722,23 @@ class hlthunk_launcher final : public launcher {
     }
 
     // h1294: a stored word list is replayable only if every word is a pure
-    // function of the node list. Under the flat mailbox (depth 1) each word VA
-    // is mail_va_ + op*batch_max_slots*4 + part*4, which needs mail_pos()==0 (the
+    // function of the node list. Under the flat mailbox each word VA is
+    // mail_va_ + op*batch_max_slots*4 + part*4, which needs mail_pos()==0 (the
     // arena's flat slot; pass_cache_on also requires it) and no publish witness
-    // (so_addr). Under the launch queue (depth 2) the mailbox ring is on and each
-    // pass's words live in its parity slot: pass i was built at pass number
-    // pass_cache_pass0_ + i, so its VAs must fall inside that slot's window, and
-    // the replayed pass (same start parity, because the key carries it) runs in
-    // the same slot. A list that fails any check is refused, never replayed.
+    // (so_addr). The launch queue keeps this flat mailbox (only the sequence
+    // word's VALUE is device-advanced), so the same check holds at depth 2. A
+    // list that fails any check is refused, never replayed.
     bool pass_cache_words_pure(const std::vector<prepared_pass_table::pass> & passes) const {
-        if (publish_witness_) {
+        if (mail_pos() != 0 || publish_witness_) {
             return false;
         }
-        // One mailbox slot's word span, shared by the word ring and the parity
-        // slot geometry (mail_pos() * batch_max_ops * batch_max_slots * 4).
-        const uint64_t slot_bytes =
-            (uint64_t) batch_max_ops * batch_max_slots * (uint64_t) sizeof(int32_t);
-        for (size_t i = 0; i < passes.size(); i++) {
-            const prepared_pass_table::pass & p = passes[i];
+        const uint64_t base = mail_va_;
+        const uint64_t end  = mail_va_ + (uint64_t) mail_ring() * batch_max_ops * batch_max_slots *
+                                  (uint64_t) sizeof(int32_t);
+        for (const prepared_pass_table::pass & p : passes) {
             if (p.ops != 0 && p.words.empty()) {
                 return false;  // a pass with ops must have published its words
             }
-            const uint32_t slot = batch_mail_slot(queue_depth_, pass_cache_pass0_ + i);
-            const uint64_t base = mail_va_ + (uint64_t) slot * slot_bytes;
-            const uint64_t end  = base + slot_bytes;
             for (const batch_word & w : p.words) {
                 if (w.so_addr != 0 || w.op >= batch_max_ops || w.part >= batch_max_slots) {
                     return false;
@@ -2774,13 +2755,11 @@ class hlthunk_launcher final : public launcher {
         if (!pass_cache_on() || batch_ops_ != 0 || !batch_chunks_.empty()) {
             return 1;  // not at a graph boundary: never replay over a live build
         }
-        // L10 under the launch queue: the graph key names the node list, not the
-        // mailbox layout. Salt it with the slot this graph's first pass will run
-        // in (pass_cache_pass0_, fixed at graph_begin) so the lookup selects only
-        // an entry built in the same slot layout -- the stored chunk CBs and the
-        // stored word VAs bake that slot.
-        const uint64_t table_key =
-            pass_cache_slot_key(key, batch_mail_slot(queue_depth_, pass_cache_pass0_));
+        // L10 under the launch queue: the graph's chunk list is identical for
+        // every pass (flat mailbox, one fixed sequence-word address), so the
+        // table key is the graph key itself -- one entry per graph, exactly as
+        // at depth 1 (pass_cache_table_key is the identity).
+        const uint64_t table_key = pass_cache_table_key(key);
         // The whole verdict is the table's: arena window, then the repack
         // generation (a plane created or freed since the entry was built makes
         // a chunk VA name a different plane), then the word record (the key is
@@ -2833,14 +2812,9 @@ class hlthunk_launcher final : public launcher {
                 batch_ranges_ = p.ranges;  // S20: a host copy still drains this pass
                 batch_ops_    = p.ops;
                 arena_pass0_  = arena_used_;  // a prepared pass appends no arena bytes
-                // R4: the pass's sequence word lives in its own slot. The build
-                // chose it at pass start (launch(), batch_seq_slot_va); a replay
-                // skips that, so choose it here for the pass batch_flush() is
-                // about to publish. batch_passes_ is this pass's number and the
-                // key guarantees its parity matches the stored layout.
-                if (queue_depth_ > 1) {
-                    batch_wait_va_ = batch_seq_slot_va((uint32_t) (batch_passes_ & 1u));
-                }
+                // h1331: the sequence word's ADDRESS is fixed (flat, chosen at
+                // init), so a replay needs no retarget: the stored chunks already
+                // name it, and their advancing chunk increments its VALUE.
                 const int rc = (i + 1 < npass) ? batch_flush() : end_graph();
                 if (rc != 0) {
                     batch_replay_active_ = false;
@@ -2906,13 +2880,10 @@ class hlthunk_launcher final : public launcher {
             g_l10.repack++;
             return;
         }
-        // L10 under the launch queue: store under the same slot-salted key the
-        // lookup will use, so both parities can each keep one entry per graph.
-        // pass_cache_pass0_ is this graph's first pass number (set at
-        // graph_begin), so pass i's slot is batch_mail_slot(pass0 + i), matching
-        // the layout its chunk CBs and word VAs baked. Depth 1 salts with 0 and
-        // the key is unchanged.
-        pass_cache_key_   = pass_cache_slot_key(key, batch_mail_slot(queue_depth_, pass_cache_pass0_));
+        // L10 under the launch queue: store under the same key the lookup uses.
+        // The graph's chunk list is identical for every pass, so this is the
+        // graph key itself -- one entry per graph, the same as depth 1.
+        pass_cache_key_   = pass_cache_table_key(key);
         pass_cache_words_ = std::move(words);
     }
 
@@ -3250,6 +3221,10 @@ class hlthunk_launcher final : public launcher {
     // closer wait and the closer signal (slot 23), selected by
     // GGML_GAUDI_BATCH_CLOSER_WITNESS.
     const loaded_kernel * closer_witness_kernel_ = nullptr;
+    // h1331: the device-advanced pass sequence for the launch queue (depth 2).
+    // One integer kernel: load the single sequence word, add one, store it back.
+    // Loaded only under depth 2; a missing ELF downgrades the queue to depth 1.
+    const loaded_kernel * seq_advance_kernel_ = nullptr;
     // h1312: GGML_GAUDI_BATCH_MERGE_WAIT — fold a partition's wait_idx chunk
     // into its op chunk (wait program first, each 64-B aligned), so a pass
     // submits one CB per partition instead of two. On by default (unset or
@@ -3729,7 +3704,7 @@ class hlthunk_launcher final : public launcher {
     // so the host updates it with a plain store (no DMA per pass)
     hlthunk_session::staging_buffer args_page_{};
     bool      args_ready_   = false;
-    int32_t   batch_seq_    = 0;      // sequence of the last submitted pass
+    int32_t   batch_seq_    = 0;      // sequence of the last COMMITTED pass (pass 1 = 1)
     // what producers publish and consumers wait on: the args page (arena) or
     // the constant-1 word (the pre-S13-B ring image)
     uint64_t  batch_wait_va_ = 0;
@@ -3942,6 +3917,12 @@ class hlthunk_launcher final : public launcher {
         // the merged per-queue waiter (indices, so one chunk covers several
         // deps); missing is not fatal — falls back to the per-dep wait_so
         wait_idx_kernel_ = kernels_->get("wait_idx");
+        // h1331: the launch queue's device-advanced sequence word. Loaded only
+        // when depth 2 is armed; the engagement gate below downgrades to depth 1
+        // if the ELF is missing, rather than failing an unrelated run.
+        if (queue_depth_ > 1) {
+            seq_advance_kernel_ = kernels_->get("seq_advance");
+        }
         // h28 probe A: the empty-bodied twin of wait_idx, selected by the
         // launcher. Only the body differs — descriptor, queue and barrier are
         // the same shape, so the chunk's cost is identical and only the
@@ -4406,37 +4387,64 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_RING_WORDS"); v != nullptr && v[0] != '\0') {
             batch_ring_words_ = strcmp(v, "0") != 0;
         }
-        // R4: depth 2 needs each pass's mailbox words in its OWN slot, so the
-        // const-protocol zeroing and the h1297/witness pre-writes of pass N+1
-        // cannot touch words pass N still polls. That is exactly the ring-words
-        // mode; force it on under depth 2 (depth 1 is unchanged). The slot
-        // itself is the pass parity (mail_pos -> batch_mail_slot): the queue
-        // holds at most two passes, so the larger word-ring rotation is neither
-        // needed for safety nor free (it multiplies the list cache's keys).
-        // Depth 2 also requires the CB arena and the word wait, because the
-        // per-pass sequence word and the per-pass completion words live there.
+        // h1331: the launch queue's depth-2 design. The sequence word is ONE
+        // flat word advanced by the device at the end of each pass (seq_advance,
+        // in the closing chunk), and the mailbox words are the shipped flat
+        // set, shared by the two in-flight passes. That is only sound with:
+        //   * the CB arena and the word wait (the shipped fast path; the
+        //     per-pass image and the CS wait have no place for the advance);
+        //   * MAILBOX_HOST on: its closer is the P1 fence. The closer's wait_idx
+        //     spins on every queue's last published word, so every sequence-word
+        //     read of the pass has completed before the closer signal and the
+        //     advancing chunk run on that same FIFO queue;
+        //   * the SEQUENCE protocol, not the const one: const publishes the
+        //     constant 1 and needs the mailbox zeroed before every pass, which a
+        //     flat mailbox shared with a still-executing pass cannot do;
+        //   * the closer signal writing the host page (not CLOSER_DEVICE): the
+        //     host-page completion target is the pass sequence (P3);
+        //   * a real spin (not ORDER_NOSPIN) and both the closer wait and the
+        //     advance kernels present.
+        // Depth 1 is unchanged: it keeps the host per-pass store and emits no
+        // advancing chunk.
         if (queue_depth_ > 1) {
-            if (!img_arena_ || !batch_wait_words_) {
-                GGML_LOG_WARN("ggml-gaudi: scal-pass: launch queue depth 2 needs the CB arena and BATCH_WAIT=words "
-                              "(arena=%d words=%d); keeping depth 1\n", (int) img_arena_, (int) batch_wait_words_);
+            const char * why = nullptr;
+            if (!img_arena_) {
+                why = "needs the CB arena (GGML_GAUDI_IMG_ARENA=1)";
+            } else if (!batch_wait_words_) {
+                why = "needs BATCH_WAIT=words";
+            } else if (!batch_mailbox_host_) {
+                why = "needs GGML_GAUDI_MAILBOX_HOST (its closer is the sequence-word fence)";
+            } else if (batch_publish_const_) {
+                why = "cannot share the flat mailbox with GGML_GAUDI_BATCH_PUBLISH_CONST's per-pass zeroing";
+            } else if (batch_closer_device_) {
+                why = "needs the closer signal on the host page, not GGML_GAUDI_BATCH_CLOSER_DEVICE";
+            } else if (order_nospin_) {
+                why = "needs a real closer wait, not GGML_GAUDI_ORDER_NOSPIN";
+            } else if (batch_closer_nop_) {
+                why = "needs a real closer wait, not GGML_GAUDI_BATCH_CLOSER_NOP";
+            } else if (wait_idx_kernel_ == nullptr) {
+                why = "needs the wait_idx kernel";
+            } else if (seq_advance_kernel_ == nullptr) {
+                why = "needs the seq_advance kernel";
+            }
+            if (why != nullptr) {
+                GGML_LOG_WARN("ggml-gaudi: scal-pass: launch queue depth 2 %s; keeping depth 1\n", why);
                 queue_depth_ = 1;
                 batch_pending_ = pending_pass_queue(1);
             } else {
-                batch_ring_words_ = true;
                 // R9: ONE engagement line naming the depth and the forced
                 // bracket. An unconditional fprintf (the text/bench gates run
                 // untraced, where GGML_LOG_INFO is suppressed); the `[gaudi-`
                 // tag keeps cli_text_diff from reading it as generated text.
-                // R7: it also states whether L10 is on, so a run can be checked
-                // for the prepared-pass cache under the queue. `pass_cache_on_`
-                // is the knob; under depth 2 the slot-keyed layout is now legal,
-                // so an armed knob means L10 runs (the runtime readiness bits --
-                // arena, word wait -- are the ones this block just required).
+                // R7: it also states whether L10 is on; with the single flat
+                // mailbox and the device-advanced word the graph's chunk list is
+                // identical for every pass, so L10 keys on the graph alone (ONE
+                // entry per graph, as at depth 1).
                 fprintf(stderr,
                         "[gaudi-scal-pass] launch queue depth 2 engaged: the per-launch barrier bracket "
-                        "is forced on every program (GGML_GAUDI_SCAL_PASS_QUEUE=2); "
-                        "L10 %s\n",
-                        pass_cache_on_ ? "pass cache ON (slot-keyed, one entry per graph per parity)"
+                        "is forced on every program (GGML_GAUDI_SCAL_PASS_QUEUE=2); the sequence word is "
+                        "advanced by the device (seq_advance); L10 %s\n",
+                        pass_cache_on_ ? "pass cache ON (one entry per graph)"
                                        : "pass cache OFF (GGML_GAUDI_PASS_CACHE unset/0)");
             }
         }
@@ -4579,6 +4587,15 @@ class hlthunk_launcher final : public launcher {
                 return false;
             }
             batch_wait_va_ = one_va_;
+        }
+        // h1331: the launch queue's single sequence word is initialised ONCE to
+        // the value pass 1 reads (`seq_word_next(0) == 1`). The device advances
+        // it at the end of every pass thereafter; the host writes it again only
+        // when a flush finds the device idle (seq_word_host_store -- the resync
+        // after a failed or drained pass). Depth 1 never reaches here: it stores
+        // its sequence into this word before every pass.
+        if (seq_word_device_advanced(queue_depth_) && !batch_seq_store(seq_word_next(batch_seq_))) {
+            return false;
         }
         // h1297: map the host completion page once (never per pass; h782: a map
         // is ~35 us). The closer's signal writes this pass's sequence here and
@@ -4856,13 +4873,13 @@ class hlthunk_launcher final : public launcher {
         if (batch_signal_sentinel_) {
             // word2 = op 0 slot 21 (the value), word3 = op 0 slot 20 (the
             // constant 0x5A5A5A5A inside the kernel), value_t = the sequence.
-            sd.tensors[1] = tpc::make_tensor_1d(batch_mail_base() + (uint64_t) 21 * sizeof(int32_t), 1, 4);
-            sd.tensors[2] = tpc::make_tensor_1d(batch_mail_base() + (uint64_t) 20 * sizeof(int32_t), 1, 4);
+            sd.tensors[1] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 21 * sizeof(int32_t), 1, 4);
+            sd.tensors[2] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 20 * sizeof(int32_t), 1, 4);
             sd.tensors[3] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);
         } else if (batch_signal_dual_ || selfwitness_word) {
             // the spare word: op 0 slot 21 (signal_dual and signal_selfwitness
             // share the same three-tensor layout: word, word2, value_t).
-            sd.tensors[1] = tpc::make_tensor_1d(batch_mail_base() + (uint64_t) 21 * sizeof(int32_t), 1, 4);
+            sd.tensors[1] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 21 * sizeof(int32_t), 1, 4);
             sd.tensors[2] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the value to publish
         } else {
             // signal / signal_retry / signal_const: the value tensor is bound but
@@ -4971,10 +4988,29 @@ class hlthunk_launcher final : public launcher {
     // stored with the pass).
     bool batch_mirror_close() {
         batch_mirror_closed_ = false;
-        if (!batch_mailbox_host_ || batch_build_words_.empty() || batch_replay_active_) {
+        if (batch_replay_active_) {
+            return true;  // the stored chunk list already carries the closer + advance
+        }
+        if (!batch_mailbox_host_ || batch_build_words_.empty()) {
+            // Depth 2 uses the closer's wait as its sequence-word fence and its
+            // advancing chunk as the last action. A pass with no closer would
+            // leave the advance unfenced (a later pass could read the word after
+            // the increment) or absent (the next pass deadlocks). The engagement
+            // gate requires MAILBOX_HOST and a flushed pass always publishes
+            // words, so this is a refusal, never a silent skip.
+            if (queue_depth_ > 1) {
+                GGML_LOG_ERROR("ggml-gaudi: scal-pass: depth 2 needs the closer (mailbox host %d, %zu words); "
+                               "refusing the pass\n", (int) batch_mailbox_host_, batch_build_words_.size());
+                return false;
+            }
             return true;
         }
         if (!mirror_ready_ || wait_idx_kernel_ == nullptr) {
+            if (queue_depth_ > 1) {
+                GGML_LOG_ERROR("ggml-gaudi: scal-pass: depth 2 needs the closer wait (mirror %d, wait_idx %d); "
+                               "refusing the pass\n", (int) mirror_ready_, (int) (wait_idx_kernel_ != nullptr));
+                return false;
+            }
             return true;
         }
         const uint32_t qid = batch_closer_qid();
@@ -5006,7 +5042,7 @@ class hlthunk_launcher final : public launcher {
         // a miss to separate "the TPC's read returned 0" from "the store did
         // not land".
         if (batch_witness_) {
-            const uint64_t witness_va = batch_mail_base() + (uint64_t) 23 * sizeof(int32_t);
+            const uint64_t witness_va = mail_va_ + (uint64_t) 23 * sizeof(int32_t);
             if (!batch_push_publish(qid, dcore, witness_va)) {
                 return false;
             }
@@ -5018,7 +5054,7 @@ class hlthunk_launcher final : public launcher {
         // h1317 Item 23: the closer witness runs only if the closer wait chunk
         // before it on this queue dispatched and retired (same-engine FIFO).
         if (batch_closer_witness_) {
-            if (!batch_push_publish(qid, dcore, batch_mail_base() + (uint64_t) 23 * sizeof(int32_t),
+            if (!batch_push_publish(qid, dcore, mail_va_ + (uint64_t) 23 * sizeof(int32_t),
                                     closer_witness_kernel_)) {
                 return false;
             }
@@ -5039,10 +5075,21 @@ class hlthunk_launcher final : public launcher {
         // longer the host page (the const / self-witness / fence exclusions key
         // on that flag, not on the address).
         const uint64_t closer_word_va = batch_closer_device_
-                                            ? batch_mail_base() + (uint64_t) 24 * sizeof(int32_t)
+                                            ? mail_va_ + (uint64_t) 24 * sizeof(int32_t)
                                             : mirror_page_.host_va;
         if (!batch_push_publish(qid, dcore, closer_word_va, nullptr, /*closer*/ true)) {
             return false;
+        }
+        // h1331: the launch queue's device-advanced sequence. This is the VERY
+        // LAST chunk of the pass, on the closer's queue, after the closer wait
+        // (which fenced every queue's last publish) and after the closer signal
+        // (which read the old value for the host page). Same-engine FIFO makes it
+        // run only after both; the per-launch bracket keeps the next pass from
+        // starting before it. Depth 1 emits no such chunk.
+        if (seq_word_device_advanced(queue_depth_)) {
+            if (!batch_push_seq_advance(qid, dcore)) {
+                return false;
+            }
         }
         batch_mirror_closed_ = true;
         return true;
@@ -6012,7 +6059,7 @@ class hlthunk_launcher final : public launcher {
                 continue;
             }
             if (witness_pre && !witness_pushed && kv.first == witness_qid) {
-                const uint64_t pre_va = batch_mail_base() + (uint64_t) 22 * sizeof(int32_t);
+                const uint64_t pre_va = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
                 if (!batch_push_publish(kv.first, gaudi2_qid_dcore(kv.first), pre_va)) {
                     return false;
                 }
@@ -6024,7 +6071,7 @@ class hlthunk_launcher final : public launcher {
             // h1317 Item 14: immediately after the tail signal on its own queue,
             // one signal_const chunk storing 1 into op 0 slot 22.
             if (tail_witness && kv.first == tail_witness_qid) {
-                const uint64_t w22 = batch_mail_base() + (uint64_t) 22 * sizeof(int32_t);
+                const uint64_t w22 = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
                 if (!batch_push_publish(kv.first, gaudi2_qid_dcore(kv.first), w22, tail_witness_kernel_)) {
                     return false;
                 }
@@ -6048,7 +6095,7 @@ class hlthunk_launcher final : public launcher {
         // immediately after its last op chunk (there is no tail signal to
         // precede it). Only reachable when the closer itself will run.
         if (witness_pre && !witness_pushed) {
-            const uint64_t pre_va = batch_mail_base() + (uint64_t) 22 * sizeof(int32_t);
+            const uint64_t pre_va = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
             if (!batch_push_publish(witness_qid, gaudi2_qid_dcore(witness_qid), pre_va)) {
                 return false;
             }
@@ -6482,43 +6529,81 @@ class hlthunk_launcher final : public launcher {
     // without the arena the ring has always been per-pass. mail_ring() is the
     // number of pass slots the mailbox holds.
     uint32_t mail_ring() const { return (img_arena_ && !batch_ring_words_) ? 1u : batch_ring; }
-    uint32_t mail_pos() const {
-        if (img_arena_ && !batch_ring_words_) {
-            return 0u;  // the shipped flat mailbox
+    uint32_t mail_pos() const { return (img_arena_ && !batch_ring_words_) ? 0u : batch_ring_pos_; }
+
+    // h1331: write the single pass-sequence word (the args page's [0], or the
+    // BATCH_SEQ_DEVICE buffer). Depth 1 calls this before every pass; depth 2
+    // only at init and at a resync (seq_word_host_store). A missing transport or
+    // a refused copy refuses the pass by name, never a silent fallback.
+    bool batch_seq_store(int32_t value) {
+        if (batch_seq_device_) {
+            scal_copy * sc = session_->scal_copy_transport();
+            if (sc == nullptr) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: scal copy transport unavailable; "
+                               "refusing the pass\n");
+                return false;
+            }
+            if (!sc->h2d(batch_wait_va_, &value, sizeof(value))) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: sequence h2d to 0x%llx failed; "
+                               "refusing the pass\n", (unsigned long long) batch_wait_va_);
+                return false;
+            }
+            return true;
         }
-        // h1331 fix: the launch queue has at most two passes in flight, so the
-        // pass parity is a sufficient slot (batch_mail_slot). Rotating the whole
-        // word ring here baked 16 different publish-word bases into the op CBs,
-        // which changed their arena addresses and made the list cache miss on
-        // every ring position. Depth 1 keeps batch_ring_pos_ byte for byte.
-        if (queue_depth_ > 1) {
-            return batch_mail_slot(queue_depth_, batch_passes_);
-        }
-        return batch_ring_pos_;
+        uint8_t * seq_host = static_cast<uint8_t *>(args_page_.host) +
+                             (size_t) (batch_wait_va_ - args_page_.host_va);
+        memcpy(seq_host, &value, sizeof(value));
+        return true;
     }
 
-    // h1331/R4: the base of THIS pass's mailbox words. Depth 1 keeps the
-    // shipped addressing byte for byte (`mail_va_`); depth 2 runs with the ring
-    // words on (mail_pos() is the pass's slot), so the host pre-writes for the
-    // const protocol and the h1297/witness sentinels must target this pass's
-    // slot, never the flat base another queued pass is still polling.
-    uint64_t batch_mail_base() const {
-        return queue_depth_ > 1 ? mail_va_ + (uint64_t) mail_pos() * batch_max_ops * batch_max_slots *
-                                               sizeof(int32_t)
-                                : mail_va_;
+    // h1331: read the single pass-sequence word back (the device advances it).
+    // Used only at a drain (synchronize, arena reset, teardown) to prove the
+    // last pass's advancing chunk has run -- the host page is written by the
+    // closer signal BEFORE that chunk, so it cannot witness it. Depth 2 only.
+    bool batch_seq_read(int32_t * out) {
+        if (batch_seq_device_) {
+            return session_ != nullptr && session_->copy_d2h(out, batch_wait_va_, sizeof(*out));
+        }
+        memcpy(out, static_cast<uint8_t *>(args_page_.host) +
+                       (size_t) (batch_wait_va_ - args_page_.host_va), sizeof(*out));
+        return true;
     }
 
-    // R4: the sequence word this pass's chunks read at run time. Depth 1 keeps
-    // the shipped single word (the args page's [0], or the BATCH_SEQ_DEVICE
-    // buffer). Depth 2 alternates two words by pass parity: at the flush that
-    // publishes pass N+1 the only pending pass is N, so N+1's slot is the one
-    // pass N-1 used, and N-1 was retired by the previous flush.
-    uint64_t batch_seq_slot_va(uint32_t pass_no) const {
-        // The sequence word and the mailbox words share the same slot rule, so
-        // one helper keeps them aligned (batch_mail_slot).
-        const uint32_t slot = batch_mail_slot(queue_depth_, pass_no);
-        const uint64_t base = batch_seq_device_ ? batch_seq_va_ : args_page_.host_va;
-        return base + (uint64_t) slot * sizeof(int32_t);
+    // h1331: append the closing chunk that advances the single sequence word by
+    // one (launch queue depth 2). It runs on the closer's queue AFTER the closer
+    // signal (same-engine FIFO), and the closer's wait_idx has already spun on
+    // every queue's last published word, so no chunk of this pass can still read
+    // the word when this store lands (see seq_advance_gaudi2.c and the P1 table).
+    bool batch_push_seq_advance(uint32_t qid, uint32_t dcore) {
+        const loaded_kernel * sk = seq_advance_kernel_;
+        if (sk == nullptr || batch_wait_va_ == 0) {
+            return false;
+        }
+        tpc::desc sd   = {};
+        sd.tensors[0]  = tpc::make_tensor_1d(batch_wait_va_, 1, 4);
+        sd.so.message  = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
+        uint32_t sslot = 0;
+        if (!img_arena_ && !next_so_slot(dcore, sslot)) {
+            return false;  // arena: slot 0, a constant (see the main loop)
+        }
+        sd.so.addr     = gaudi_so_addr(dcore, sslot);
+        sd.k.kernel_base_lo = (uint32_t) (sk->device_addr & 0xFFFFFFFFu);
+        sd.k.kernel_base_hi = (uint32_t) (sk->device_addr >> 32);
+        sd.k.tid[0][1]      = 1;
+        sd.k.kernel_config  = tpc::default_kernel_config(0);
+        cb::builder b;
+        // h1317 Item 17: sync-class launch (sequence advance)
+        if (!tpc::tpc_cmd_sync_ok()) {
+            return false;
+        }
+        tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
+                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync);
+        if (batch_trace_) {
+            GGML_LOG_INFO("ggml-gaudi: seq_advance chunk qid %u word 0x%llx\n", qid,
+                          (unsigned long long) batch_wait_va_);
+        }
+        b.align_to(64);
+        return batch_push(b.bytes().data(), b.bytes().size(), qid);
     }
 
     // h667: the pass-level wait on the words the pass publishes. Called instead
@@ -6684,14 +6769,53 @@ class hlthunk_launcher final : public launcher {
         return ok;
     }
 
+    // h1331: the launch queue's last action is the advancing chunk, which the
+    // host page (written by the closer signal, one chunk earlier) does not
+    // witness. Any drain that will free or overwrite device resources -- the
+    // arena reset, teardown, synchronize -- must also see the word advanced:
+    // after every committed pass has run, the word holds batch_seq_ + 1. This is
+    // depth-2 only; depth 1 returns immediately (no advancing chunk).
+    bool batch_wait_device_idle() {
+        if (!seq_word_device_advanced(queue_depth_)) {
+            return true;
+        }
+        const int32_t want = seq_word_next(batch_seq_);
+        using host_clock = std::chrono::steady_clock;
+        const host_clock::time_point t0 = host_clock::now();
+        static const double          bud = (double) hlthunk_session::batch_timeout_us;
+        for (;;) {
+            int32_t v = 0;
+            if (!batch_seq_read(&v)) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: sequence word read-back failed\n");
+                return false;
+            }
+            // Reached or passed (the same wrap-safe rule the word waits use): a
+            // newer pass's advance also proves this one finished.
+            if (pending_pass_queue::completed(v, want)) {
+                return true;
+            }
+            const double us = std::chrono::duration<double, std::micro>(host_clock::now() - t0).count();
+            if (us > bud) {
+                GGML_LOG_ERROR("ggml-gaudi: batch: sequence word %d did not reach %d after %.0f us "
+                               "(the advancing chunk did not run)\n", v, want, us);
+                return false;
+            }
+            usleep(50);
+        }
+    }
+
     // Retire EVERY pending pass (synchronize, teardown, the arena reset and the
-    // failure path). Depth 1: the same one pass as before.
+    // failure path), then wait out the device's advancing chunk. Depth 1: the
+    // same one pass as before, with no extra wait.
     bool batch_wait_all() {
         bool ok = true;
         while (!batch_pending_.empty()) {
             if (!batch_wait_inflight()) {
                 ok = false;
             }
+        }
+        if (!batch_wait_device_idle()) {
+            ok = false;
         }
         return ok;
     }
@@ -6953,22 +7077,23 @@ class hlthunk_launcher final : public launcher {
                                         sizeof(int32_t);
             ok = session_->staging_upload(zero_buf_, mail_va_, ring_bytes);
         }
-        // S13-B: publish this pass's sequence *here* and before this pass is
-        // submitted (every producer reads it when its signal chunk runs, every
-        // consumer when its wait chunk does). Depth 1 publishes after the
-        // deferred wait retired the previous pass; depth 2 publishes into this
-        // pass's OWN sequence slot (batch_wait_va_, chosen at pass start), so
-        // the still-queued previous pass keeps reading its own slot. A plain
-        // host store into mapped memory: no DMA, no CS.
+        // S13-B: publish this pass's sequence before this pass is submitted
+        // (every producer reads it when its signal chunk runs, every consumer
+        // when its wait chunk does). Depth 1 writes the host counter every pass.
+        // Depth 2 leaves the one word to the DEVICE -- the closing chunk adds
+        // one at the end of each pass -- and the host writes only when the
+        // device is idle (init and resync). A plain host store into mapped
+        // memory: no DMA, no CS.
         if (img_arena_ && ok) {
             // h1317 Item 10: the const-flag protocol. Zero the mailbox's first
             // 16 words (a pass's per-queue words) with a completion-waited scal
             // h2d, so a stale 1 from the previous pass cannot let a multi-part
             // closer wait pass before this pass's tail signals store their 1.
-            // The zeroing targets THIS pass's mailbox slot (batch_mail_base()):
-            // at depth 1 the previous pass is already retired; at depth 2 it is
-            // still queued but reads its OWN slot, so these words are not in its
-            // path. A missing transport or a refused copy is a named refusal.
+            // The zeroing targets the flat mailbox base (mail_va_): the previous
+            // pass is retired at this point at depth 1, and depth 2 refuses the
+            // const protocol (its per-pass zeroing cannot share the flat mailbox
+            // with a still-executing pass). A missing transport or a refused
+            // copy is a named refusal.
             if (batch_publish_const_) {
                 scal_copy * sc = session_->scal_copy_transport();
                 if (sc == nullptr) {
@@ -6978,10 +7103,10 @@ class hlthunk_launcher final : public launcher {
                     ok = false;
                 } else {
                     const int32_t zeros16[16] = {0};
-                    if (!sc->h2d(batch_mail_base(), zeros16, sizeof(zeros16))) {
+                    if (!sc->h2d(mail_va_, zeros16, sizeof(zeros16))) {
                         GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_PUBLISH_CONST: mailbox zeroing h2d "
                                        "to 0x%llx failed; refusing the pass\n",
-                                       (unsigned long long) batch_mail_base());
+                                       (unsigned long long) mail_va_);
                         ok = false;
                     }
                 }
@@ -6995,7 +7120,7 @@ class hlthunk_launcher final : public launcher {
             // or a refused copy is a named refusal of the pass.
             if (ok && batch_signal_selfwitness_) {
                 scal_copy * sc = session_->scal_copy_transport();
-                const uint64_t slot21_va = batch_mail_base() + (uint64_t) 21 * sizeof(int32_t);
+                const uint64_t slot21_va = mail_va_ + (uint64_t) 21 * sizeof(int32_t);
                 if (sc == nullptr) {
                     GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SIGNAL_SELFWITNESS needs the scal copy "
                                    "transport (GGML_GAUDI_SCAL_COPY) for the per-pass slot-21 sentinel; "
@@ -7020,7 +7145,7 @@ class hlthunk_launcher final : public launcher {
             // named refusal of the pass.
             if (ok && batch_tail_witness_) {
                 scal_copy * sc = session_->scal_copy_transport();
-                const uint64_t slot22_va = batch_mail_base() + (uint64_t) 22 * sizeof(int32_t);
+                const uint64_t slot22_va = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
                 if (sc == nullptr) {
                     GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_TAIL_WITNESS needs the scal copy "
                                    "transport (GGML_GAUDI_SCAL_COPY) for the per-pass slot-22 sentinel; "
@@ -7041,7 +7166,7 @@ class hlthunk_launcher final : public launcher {
             // witness chunk stores 1 only if the closer wait before it retired.
             if (ok && batch_closer_witness_) {
                 scal_copy * sc = session_->scal_copy_transport();
-                const uint64_t slot23_va = batch_mail_base() + (uint64_t) 23 * sizeof(int32_t);
+                const uint64_t slot23_va = mail_va_ + (uint64_t) 23 * sizeof(int32_t);
                 if (sc == nullptr) {
                     GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_WITNESS needs the scal copy "
                                    "transport (GGML_GAUDI_SCAL_COPY) for the per-pass slot-23 sentinel; "
@@ -7058,32 +7183,25 @@ class hlthunk_launcher final : public launcher {
                 }
             }
             if (ok) {
-                // R5: advance the 32-bit sequence without signed-overflow UB;
-                // the value written is identical to the old `batch_seq_++`.
-                batch_seq_ = (int32_t) ((uint32_t) batch_seq_ + 1u);
-                // R4: `batch_wait_va_` is THIS pass's sequence word (the args
-                // page's [0] at depth 1; a per-pass slot at depth 2), chosen at
-                // pass start before any chunk baked the address.
-                if (batch_seq_device_) {
-                    // h1317 Item 6: the sequence word is the device buffer; write it
-                    // over the scal copy transport, in the same slot in the pass
-                    // ordering. A missing transport or a refused copy fails the pass
-                    // by name — never a silent fall back to the args page.
-                    scal_copy * sc = session_->scal_copy_transport();
-                    if (sc == nullptr) {
-                        GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: scal copy transport unavailable; "
-                                       "refusing the pass\n");
-                        ok = false;
-                    } else if (!sc->h2d(batch_wait_va_, &batch_seq_, sizeof(batch_seq_))) {
-                        GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: sequence h2d to 0x%llx failed; "
-                                       "refusing the pass\n", (unsigned long long) batch_wait_va_);
-                        ok = false;
-                    }
-                } else {
-                    uint8_t * seq_host = static_cast<uint8_t *>(args_page_.host) +
-                                         (size_t) (batch_wait_va_ - args_page_.host_va);
-                    memcpy(seq_host, &batch_seq_, sizeof(batch_seq_));
+                if (!seq_word_device_advanced(queue_depth_)) {
+                    // Depth 1: the shipped per-pass host store. Advance the
+                    // 32-bit counter without signed-overflow UB (the same value
+                    // as the old `batch_seq_++`) and write this pass's sequence.
+                    batch_seq_ = seq_word_next(batch_seq_);
+                    ok         = batch_seq_store(batch_seq_);
+                } else if (seq_word_host_store(queue_depth_, batch_pending_.size())) {
+                    // Depth 2: the device advances the word at the end of the
+                    // pass; the host writes only when the device is idle -- the
+                    // start value before pass 1, and the resync after a failed
+                    // or drained pass. With a pass in flight its closing advance
+                    // will produce this pass's value; a host store here would
+                    // race that pass's reads and the device's load-add-store.
+                    ok = batch_seq_store(seq_word_next(batch_seq_));
                 }
+                // Depth 2 commits batch_seq_ only after the submit succeeds (in
+                // the pending-pass branch below), so a refused submit leaves
+                // the host counter and the device word at the last committed
+                // pass (the next idle flush rewrites the same value).
             }
         }
         // item 1: submit the pass as ranges, split at the arm chunks. An arm's
@@ -7304,6 +7422,12 @@ class hlthunk_launcher final : public launcher {
             // R2/R3: record this pass's completion state as ONE pending entry.
             // Every field below used to be a single launcher member; the queue
             // now holds one entry per submitted-but-not-retired pass.
+            // h1331: depth 2 commits the host sequence HERE, after the submit
+            // succeeded; the pass's closing chunk advances the device word to
+            // the next pass's value. Depth 1 already advanced it above.
+            if (seq_word_device_advanced(queue_depth_)) {
+                batch_seq_ = seq_word_next(batch_seq_);
+            }
             pending_pass pp;
             pp.cs            = std::move(pass_seqs);
             pp.words         = std::move(batch_build_words_);
@@ -7319,7 +7443,7 @@ class hlthunk_launcher final : public launcher {
             pp.mirror        = batch_mailbox_host_ && !pp.words.empty() &&
                                (batch_mirror_closed_ || batch_replay_active_);
             pp.scal          = scal_pass;
-            pp.mail_base     = batch_mail_base();  // R4: this pass's mailbox slot
+            pp.mail_base     = mail_va_;  // the flat mailbox base (witness reads)
             batch_mirror_closed_ = false;
             if (order_poll_ms_ > 0 && order_dbg_last_.npq > 0) {
                 // S26: sample the SO state while the pass is in flight. This is
@@ -7410,9 +7534,9 @@ class hlthunk_launcher final : public launcher {
             pp.ranges.swap(batch_ranges_);
             batch_ranges_.clear();
             // L10: capture this pass's ranges and words before a retire empties
-            // the entry. (Under depth 2 the pass is in its parity slot; the store
-            // is keyed by that same slot layout, so the captured words carry the
-            // addresses the replay will expect.)
+            // the entry. The mailbox is flat and the sequence word is one fixed
+            // address, so the captured words carry the addresses a replay of
+            // this graph will expect at any pass number.
             if (pass_cache_stage_eligible_) {
                 pass_cache_ranges_cur_ = pp.ranges;
                 pass_cache_words_cur_  = pp.words;
@@ -7833,7 +7957,7 @@ class hlthunk_launcher final : public launcher {
     bool                     batch_mailbox_host_   = false;
     bool                     batch_mirror_closed_  = false;  // the closer is in this pass's chunk list
     bool                     batch_inflight_mirror_ = false; // the in-flight pass carries a closer
-    uint64_t                 batch_inflight_mail_base_ = 0;  // R4: the retiring pass's mailbox slot base (reports)
+    uint64_t                 batch_inflight_mail_base_ = 0;  // the flat mailbox base (witness reads)
     bool                     batch_replay_active_  = false;  // pass_cache_replay's chunk list is prebuilt
     // h1317 Item 6: GGML_GAUDI_BATCH_WITNESS adds one signal chunk to the
     // closer's queue (after the tail signals, before the closer wait) that
@@ -7933,7 +8057,6 @@ class hlthunk_launcher final : public launcher {
     prepared_pass_table   pass_cache_;
     uint64_t              pass_cache_key_   = 0;      // store armed for this key (0 = none)
     std::vector<uint64_t> pass_cache_words_;          // ... and its record
-    uint64_t              pass_cache_pass0_ = 0;      // pass number of this graph's first pass (L10 slot)
     uint32_t              pass_cache_flushes_ = 0;    // batch_flush() calls this graph
     uint64_t              pass_cache_gen_begin_ = 0;  // repack generation at graph entry
     // L10 multi-pass: this graph's finished passes, staged at each flush and

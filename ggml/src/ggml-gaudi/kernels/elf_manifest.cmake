@@ -376,6 +376,12 @@ set(ELF_MANIFEST_ROWS
     # word (op 0 slot 21) (selected by GGML_GAUDI_BATCH_SIGNAL_SELFWITNESS for
     # every mailbox-word publish; card-only, no glue blob, no sim test).
     "signal_selfwitness|1|0|-||-1||||1"
+    # h1331: the device-advanced pass sequence for the launch queue (depth 2).
+    # Loads the single sequence word, adds one and stores it back; appended last
+    # in a pass's closing chunk, after the closer wait and the closer signal, so
+    # it cannot race a read. Card-only, no glue blob, no sim test (the protocol
+    # kernels have none by design).
+    "seq_advance|1|0|-||-1||||1"
     # h1180: the SSM_CONV depthwise conv body (d_conv == 4). Card-only: it is
     # claimed through the backend, not driven by a sim fixture, so it carries no
     # glue blob and no named sim test.

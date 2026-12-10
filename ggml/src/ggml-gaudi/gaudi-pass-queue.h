@@ -80,44 +80,54 @@ struct pending_pass {
     int32_t                 mail_expected = 0;  // mailbox-word completion target
     bool                    mirror        = false;
     bool                    scal          = false;
-    uint64_t                mail_base     = 0;  // this pass's mailbox slot base (R4)
+    uint64_t                mail_base     = 0;  // the flat mailbox base (witness reads)
     std::vector<uint64_t>   cs;                 // compute CS sequentials (legacy route)
     std::vector<batch_word> words;              // published words this pass consumes
     std::vector<byte_range> ranges;             // S20 operand ranges
 };
 
-// h1331 fix: the mailbox/sequence-word slot a pass owns while it may be in
-// flight. Depth 1 keeps the shipped flat mailbox (the launcher still honours
-// batch_ring_pos_ when the word ring is explicitly on). Depth 2 has at most TWO
-// passes in flight (the launch queue's depth), so the pass parity separates
-// them: pass N and N+1 never share a slot, and pass N+2 reuses N's slot only
-// after N has been retired.
+// ---- the single sequence word, advanced by the DEVICE (launch queue depth 2)
 //
-// This must stay the parity, not the larger word-ring rotation: the op CBs
-// embed their publish words (the h29 carry, which is slot_base + part*4), so a
-// 16-slot rotation changed the CB BYTES, hence the CBs' arena addresses, on
-// every pass; the list cache keys a pass's lists on the chunks' CB VAs, so it
-// saw up to 16 list materials per op instead of 1 (h1327 measured 10,280 list
-// misses under the queue against 1,360 with it off).
-inline uint32_t batch_mail_slot(uint32_t queue_depth, uint64_t pass_no) {
-    return queue_depth > 1 ? (uint32_t) (pass_no & 1u) : 0u;
+// Depth 1 stores the host's per-pass sequence into the one args-page word before
+// every pass. Depth 2 removes the per-pass reason for a slot: the pass's closing
+// chunk loads that same word, adds one and stores it back, and a per-launch
+// barrier bracket keeps pass N+1 from starting before pass N (and its advance)
+// completes. The host keeps its own counter in lockstep and writes the word only
+// when the device is idle. These three rules are the launcher's, lifted here so
+// the host tests can pin them without a device.
+//
+// Why no per-parity slot: a shared word is safe because the two in-flight passes
+// never execute concurrently (the bracket serialises them) and the host never
+// writes it while a pass is in flight, so every chunk of a pass reads the same
+// value -- exactly the depth-1 contract. The mailbox words are likewise flat, so
+// a graph's chunk list is identical for every pass and L10 keeps ONE entry per
+// graph (pass_cache_table_key is the identity).
+inline bool seq_word_device_advanced(uint32_t queue_depth) {
+    return queue_depth > 1;
 }
 
-// L10 under the launch queue: fold the pass's mailbox slot into the prepared-pass
-// table key. A stored chunk list bakes its pass's mailbox word addresses (and the
-// sequence-word address), so it is only valid for the slot layout it was built
-// in. The graph key the backend folds from the node list does not name a slot, so
-// the launcher salts it with the slot of the graph's FIRST pass (batch_mail_slot
-// at graph entry); pass i then runs in slot (first + i) & 1 under either layout.
-// A graph therefore has at most two table entries, one per start parity, and a
-// replay only ever selects the entry built at the parity it will run in.
-//
-// Slot 0 is the identity, so depth 1 (and an even start under depth 2) keeps the
-// unsalted key bit for bit. Slot 1 XORs a fixed odd constant: for a fixed slot
-// XOR is a bijection, so two slots never collide for the same graph key. Standard
-// library only; the host tests exercise it without a device.
-inline uint64_t pass_cache_slot_key(uint64_t graph_key, uint32_t slot) {
-    return graph_key ^ ((uint64_t) slot * 0x9E3779B97F4A7C15ull);
+// The sequence a pass reads, publishes and reports: one more than the last
+// committed pass. Pass 1 reads 1 (the host writes `first` at initialisation).
+inline int32_t seq_word_next(int32_t committed) {
+    return (int32_t) ((uint32_t) committed + 1u);
+}
+
+// Must the host write the sequence word before submitting a pass?
+//   depth 1: yes, every pass (the shipped per-pass host store);
+//   depth 2: only when no pass is in flight. While one is in flight its closing
+//            chunk advances the word to this pass's value; a host store here
+//            would race the in-flight pass's reads and the device's add.
+inline bool seq_word_host_store(uint32_t queue_depth, size_t pending_passes) {
+    return queue_depth <= 1 || pending_passes == 0;
+}
+
+// L10 (prepared-pass cache) under the launch queue: the table key is the graph
+// key, with NO slot salt. With the single flat mailbox and the device-advanced
+// sequence word, a graph's chunk list (word addresses, sequence-word address,
+// CB bytes) is identical for every pass, so a graph has exactly ONE entry -- the
+// same as depth 1. Kept as a named function so the host test pins the identity.
+inline uint64_t pass_cache_table_key(uint64_t graph_key) {
+    return graph_key;
 }
 
 // The bounded FIFO of pending passes. `push` appends; the caller retires the

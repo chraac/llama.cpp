@@ -1975,16 +1975,12 @@ TEST(ScalListCacheHost, EvictionLeavesNoOldGenerationEntry) {
     EXPECT_EQ(cache.hits(), 0u);  // the two lookups above did not hit
 }
 
-// h1331 regression: the list cache keys a pass's lists on its chunks' CB virtual
-// addresses (scal_list_cache_key_material_into), and under the launch queue an
-// op CB embeds its pass's publish words (the h29 carry = slot_base + part*4), so
-// the CB's bytes and therefore its arena address move with the pass's mailbox
-// slot. The slot must have exactly TWO values (the two in-flight passes'
-// parities): a 16-slot word-ring rotation made the same op's lists distinct once
-// per ring slot (h1327 measured 10,280 misses against 1,360 with the queue off).
-// Each list slot (pass parity) owns its own cache, so each cache must see ONE
-// mailbox variant; this test simulates 32 passes and pins that.
-TEST(ScalListCacheHost, MailboxSlotBoundedSoEachSlotCacheHoldsOneVariant) {
+// h1331: with the single flat mailbox the op CB addresses no longer move with
+// the pass parity (the per-parity mailbox slot is gone), so each list-home
+// slot's cache sees ONE variant of an op config however many passes run. The
+// two list-home slots themselves stay (pass N+1's staging must not overwrite a
+// still-queued pass's lists); only the mailbox slot they were keyed on is gone.
+TEST(ScalListCacheHost, FlatMailboxHoldsOneVariantPerConfig) {
     scal_pass_opts opts{};
     opts.recipe_base_va = 0x10000u;
     scal_list_cache caches[2];
@@ -1994,22 +1990,16 @@ TEST(ScalListCacheHost, MailboxSlotBoundedSoEachSlotCacheHoldsOneVariant) {
     list_cache_probe probe;
     std::string      err;
     for (uint32_t pass = 0; pass < 32; pass++) {
-        // The launcher's list slot is the pass parity (opts.list_slot), which
-        // must equal the mailbox slot: then a slot cache never sees the other
-        // parity's CB addresses.
-        const uint32_t list_slot = pass & 1u;
-        const uint32_t mail_slot = batch_mail_slot(2, pass);
-        ASSERT_EQ(mail_slot, list_slot) << "pass " << pass;
-        // One op config; its CB VA is shifted by the mailbox slot exactly as the
-        // arena would place it once the CB bytes embed a different word base.
-        scal_pass_chunk chunk = { opts.recipe_base_va + 0x100u + (uint64_t) mail_slot * 0x10000u, 24u,
-                                  tpc_qid(0) };
+        const uint32_t list_slot = pass & 1u;  // the list-home slot still alternates
+        // The CB address is pass-invariant: the mailbox is flat, so no pass's
+        // chunk bytes (hence its arena address) differ.
+        scal_pass_chunk chunk = { opts.recipe_base_va + 0x100u, 24u, tpc_qid(0) };
         opts.list_slot = list_slot;
-        ASSERT_TRUE(run_cache_pass(caches[mail_slot], &chunk, 1, opts, opts.recipe_base_va, &probe, nullptr,
+        ASSERT_TRUE(run_cache_pass(caches[list_slot], &chunk, 1, opts, opts.recipe_base_va, &probe, nullptr,
                                    &err))
             << err;
     }
-    EXPECT_EQ(probe.stage_calls, 2u);  // one per slot; every later pass is a hit
+    EXPECT_EQ(probe.stage_calls, 2u);  // one per list slot; every later pass is a hit
     EXPECT_EQ(caches[0].entries(), 1u);
     EXPECT_EQ(caches[1].entries(), 1u);
     EXPECT_EQ(caches[0].hits() + caches[1].hits(), 30u);
@@ -2023,25 +2013,117 @@ TEST(ScalListCacheHost, MailboxSlotBoundedSoEachSlotCacheHoldsOneVariant) {
 // sequence-completion rule (R5).
 // ---------------------------------------------------------------------------
 
-// h1331 fix: the mailbox/sequence-word slot is the pass parity under the launch
-// queue, so two consecutive (both possibly in-flight) passes never share one and
-// the slot has exactly two values over any run. Depth 1 keeps slot 0 (the flat
-// mailbox / the launcher's own word-ring rotation).
-TEST(PassQueueHost, MailboxSlotIsThePassParity) {
-    uint32_t seen = 0;
-    for (uint64_t pass = 0; pass < 16; pass++) {
-        const uint32_t slot = batch_mail_slot(2, pass);
-        EXPECT_EQ(slot, (uint32_t) (pass & 1u)) << "pass " << pass;
-        EXPECT_LT(slot, 2u) << "pass " << pass;  // the queue holds two passes
-        seen |= 1u << slot;
-        if (pass != 0) {
-            EXPECT_NE(batch_mail_slot(2, pass), batch_mail_slot(2, pass - 1)) << "pass " << pass;
+// ---------------------------------------------------------------------------
+// h1331: the device-advanced sequence word. Depth 2 uses ONE flat word that the
+// pass's closing chunk advances on the device; the host keeps its own counter in
+// lockstep and writes the word only when the device is idle. Depth 1 keeps the
+// host per-pass store and emits no advancing chunk. These pin the launcher's
+// rules (gaudi-pass-queue.h) without a device.
+// ---------------------------------------------------------------------------
+
+TEST(SeqWordHost, OnlyDepth2IsDeviceAdvanced) {
+    EXPECT_FALSE(seq_word_device_advanced(1));
+    EXPECT_TRUE(seq_word_device_advanced(2));
+}
+
+TEST(SeqWordHost, Depth1EmitsNoAdvancingChunk) {
+    // The advancing chunk exists only under the device-advanced depth. Depth 1
+    // stores the host counter itself (every pass), so it must never emit one.
+    EXPECT_FALSE(seq_word_device_advanced(1));
+    EXPECT_TRUE(seq_word_host_store(1, 0));  // the per-pass host store
+    EXPECT_TRUE(seq_word_host_store(1, 1));
+}
+
+TEST(SeqWordHost, HostStoresOnlyWhenTheDeviceIsIdleAtDepth2) {
+    // Depth 1 stores every pass, whatever is pending.
+    EXPECT_TRUE(seq_word_host_store(1, 0));
+    EXPECT_TRUE(seq_word_host_store(1, 1));
+    EXPECT_TRUE(seq_word_host_store(1, 2));
+    // Depth 2 stores at init (nothing pending) and at a resync after a drain;
+    // never while a pass is in flight (its closing chunk will advance instead).
+    EXPECT_TRUE(seq_word_host_store(2, 0));
+    EXPECT_FALSE(seq_word_host_store(2, 1));
+    EXPECT_FALSE(seq_word_host_store(2, 2));
+}
+
+TEST(SeqWordHost, TheNextValueIsOneMoreThanTheLastCommittedPass) {
+    EXPECT_EQ(seq_word_next(0), 1);  // pass 1 reads the initialised start value
+    EXPECT_EQ(seq_word_next(1), 2);
+    EXPECT_EQ(seq_word_next(41), 42);
+    // Wrap is the same modular 32-bit counter the device and the waits use.
+    EXPECT_EQ(seq_word_next(std::numeric_limits<int32_t>::max()), std::numeric_limits<int32_t>::min());
+}
+
+TEST(SeqWordHost, HostAndDeviceCountersStayInLockstep) {
+    // The device word after `runs` advances is start + runs; the host's next()
+    // must equal it once every committed pass has run. Simulate a run of passes
+    // with one pass in flight (depth 2) and check the invariant at every step.
+    int32_t  device_word = seq_word_next(0);  // the host wrote the start value once
+    uint64_t committed   = 0;                 // host: passes whose submit succeeded
+    for (uint64_t pass = 1; pass <= 1000; pass++) {
+        // Before the pass runs, the device word holds exactly the value it will
+        // publish: advanced by the previous pass, or written at init.
+        ASSERT_EQ(device_word, seq_word_next((int32_t) committed)) << "pass " << pass;
+        // The pass reads it; its closing chunk advances the device word.
+        device_word = seq_word_next(device_word);
+        // The host commits the pass after its submit succeeds.
+        committed++;
+        ASSERT_EQ(device_word, seq_word_next((int32_t) committed)) << "pass " << pass;
+    }
+}
+
+TEST(SeqWordHost, RefusedAndFailedPassesResyncSafely) {
+    // The launcher's depth-2 rules, modelled:
+    //   * init: host writes seq_word_next(0) once;
+    //   * before a pass: if seq_word_host_store(depth, pending) the host rewrites
+    //     the pass value (idempotent when it already holds it);
+    //   * a refused submit: no host commit, no device advance;
+    //   * a submitted pass: host commits; its closing chunk advances the device;
+    //   * a failed/drained pass: the advance may or may not have run, so the
+    //     next idle flush rewrites committed+1 and the invariant is restored.
+    const uint32_t depth        = 2;
+    int32_t        device_word  = seq_word_next(0);
+    int32_t        committed    = 0;
+    auto begin_pass = [&](size_t pending) {
+        const int32_t target = seq_word_next(committed);
+        if (seq_word_host_store(depth, pending)) {
+            device_word = target;
         }
-    }
-    EXPECT_EQ(seen, 3u);  // both slots, no third
-    for (uint64_t pass = 0; pass < 16; pass++) {
-        EXPECT_EQ(batch_mail_slot(1, pass), 0u) << "pass " << pass;
-    }
+        return target;
+    };
+    auto commit         = [&]() { committed++; };
+    auto device_advance = [&]() { device_word = seq_word_next(device_word); };
+
+    // Pass 1: idle -> the host writes 1; the pass runs and advances; commit.
+    EXPECT_EQ(1, begin_pass(0));
+    EXPECT_EQ(1, device_word);
+    device_advance();
+    commit();
+    EXPECT_EQ(2, device_word);
+
+    // Pass 2: one in flight -> no host store (the advance already set 2); REFUSED
+    // before submit: no advance, no commit. The word stays where the last pass
+    // left it.
+    EXPECT_EQ(2, begin_pass(1));
+    EXPECT_EQ(2, device_word);
+    EXPECT_EQ(1, committed);
+
+    // Pass 2 retried while idle: the host rewrites 2 (idempotent resync), then
+    // the pass runs and advances.
+    EXPECT_EQ(2, begin_pass(0));
+    device_advance();
+    commit();
+    EXPECT_EQ(3, device_word);
+
+    // Pass 3 SUBMITS (commit) but its wait FAILS, so the drain leaves the device
+    // having run 0 or 1 advance. Either way the next idle flush rewrites
+    // committed+1 and the invariant holds.
+    EXPECT_EQ(3, begin_pass(1));  // the previous advance set 3
+    commit();                     // the submit succeeded
+    device_word = 7;              // worst case: the word diverged out of band
+    EXPECT_EQ(4, begin_pass(0));  // idle resync rewrites the pass value
+    EXPECT_EQ(4, device_word);
+    EXPECT_EQ(seq_word_next(committed), device_word);
 }
 
 TEST(PassQueueHost, PushThenRetireOldestKeepsTheDepthBound) {
@@ -2163,60 +2245,33 @@ TEST(PassQueueHost, SequenceCompletionHandlesTheWrap) {
 }
 
 // ---------------------------------------------------------------------------
-// R2/R8: L10 under the launch queue, device-free. The prepared-pass table key
-// is the backend's node-list fold salted by the slot of the graph's FIRST pass
-// (batch_mail_slot at graph entry). A graph therefore has at most two entries --
-// one per start parity -- and a replay selects the entry built at the parity it
-// will run in, which is the parity whose chunk CBs and word VAs it bakes.
+// h1331: L10 under the launch queue, device-free. With the single flat mailbox
+// and the device-advanced sequence word a graph's chunk list (word addresses,
+// sequence-word address, CB bytes) is identical for every pass, so the table key
+// is the graph key itself -- ONE entry per graph, exactly as at depth 1. (The old
+// per-parity salted key stored every graph twice, which is what overflowed the
+// CB arena and cleared the cache on the 27B.)
 // ---------------------------------------------------------------------------
 
-TEST(PassCacheSlotKeyHost, SlotZeroIsTheGraphKey) {
-    // Depth 1, and every even start under depth 2, keep the unsalted key bit for
-    // bit: the shipped flat mailbox is unchanged.
+TEST(PassCacheKeyHost, TheTableKeyIsTheGraphKeyAtEveryDepth) {
     const uint64_t keys[] = { 0ull, 1ull, 0xdeadbeefull, 0x00c0ffee12345678ull, ~0ull };
     for (uint64_t k : keys) {
-        EXPECT_EQ(pass_cache_slot_key(k, 0), k) << "graph key " << k;
+        EXPECT_EQ(pass_cache_table_key(k), k) << "graph key " << k;
     }
 }
 
-TEST(PassCacheSlotKeyHost, TheTwoParitySlotsNeverCollide) {
-    // For one graph key the two parity slots map to different table keys, so a
-    // lookup cannot select the other slot's entry. XOR with a fixed odd constant
-    // is a bijection per slot.
-    for (uint64_t k = 0; k < 4096; k++) {
-        const uint64_t k0 = pass_cache_slot_key(k, batch_mail_slot(2, 0));
-        const uint64_t k1 = pass_cache_slot_key(k, batch_mail_slot(2, 1));
-        EXPECT_NE(k0, k1) << "graph key " << k;
-    }
-    // Depth 1 has exactly one slot, so every pass keeps the key unchanged.
-    for (uint64_t pass = 0; pass < 8; pass++) {
-        EXPECT_EQ(pass_cache_slot_key(0x1234ull, batch_mail_slot(1, pass)), 0x1234ull)
-            << "pass " << pass;
-    }
-}
-
-TEST(PassCacheSlotKeyHost, AGraphHasAtMostTwoEntriesSelectedByParity) {
-    // Model the table's selection: one entry per (graph, start slot). Two builds
-    // of the same graph, one starting at each parity, fill both slots.
-    std::unordered_map<uint64_t, int> table;  // salted key -> entry id
+TEST(PassCacheKeyHost, AGraphHasExactlyOneEntry) {
+    std::unordered_map<uint64_t, int> table;  // table key -> entry id
     const uint64_t graph = 0xabc0000000001234ull;
-    table[pass_cache_slot_key(graph, batch_mail_slot(2, 0))] = 10;
-    table[pass_cache_slot_key(graph, batch_mail_slot(2, 1))] = 11;
-    EXPECT_EQ(table.size(), 2u);  // at most two entries per graph
-
-    // A replay at start parity p selects exactly the entry built at parity p.
-    for (uint64_t start = 0; start < 8; start++) {
-        const uint64_t k = pass_cache_slot_key(graph, batch_mail_slot(2, start));
-        ASSERT_EQ(table.count(k), 1u) << "start " << start;
-        EXPECT_EQ(table[k], (start & 1u) ? 11 : 10) << "start " << start;
+    // Every pass of the graph, whatever its number, looks up and stores the
+    // same key.
+    for (uint64_t pass = 0; pass < 1000; pass++) {
+        table[pass_cache_table_key(graph)] = (int) pass;
     }
-
-    // A DIFFERENT graph never selects either entry (the graph fold is the base).
-    const uint64_t other = graph ^ 1ull;
-    for (uint64_t start = 0; start < 2; start++) {
-        EXPECT_EQ(table.count(pass_cache_slot_key(other, batch_mail_slot(2, start))), 0u)
-            << "start " << start;
-    }
+    EXPECT_EQ(table.size(), 1u);
+    EXPECT_EQ(table.count(pass_cache_table_key(graph)), 1u);
+    // A different graph never selects it (the graph fold is the base).
+    EXPECT_EQ(table.count(pass_cache_table_key(graph ^ 1ull)), 0u);
 }
 
 }  // namespace
