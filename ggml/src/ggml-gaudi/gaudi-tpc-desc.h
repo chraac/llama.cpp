@@ -593,8 +593,13 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
         for (uint32_t i = 0; i < tpc_prefetch_padding_packets; i++) {
             b.wreg32(tpc_pad_reg, 0, cb::barrier::none);
         }
+        // h1331: every form whose engagement line says "icache base masked to
+        // 0xFFFFE000" masks it. Only vendor_nomask (form 2) writes it unmasked.
+        // The class-scoped forms (3, 4) were built writing the unmasked base
+        // while their lines said masked; with the 0x2000-aligned VA the unit
+        // test pins use, the two are the same bytes, so nothing caught it.
         b.wreg32(icache_base_lo,
-                 lf.form == 1 ? (uint32_t) (kernel_va & tpc_prefetch_align_mask) : (uint32_t) kernel_va,
+                 lf.form == 2 ? (uint32_t) kernel_va : (uint32_t) (kernel_va & tpc_prefetch_align_mask),
                  cb::barrier::none);
         b.wreg32(icache_base_hi, (uint32_t) (kernel_va >> 32), cb::barrier::none);
         b.wreg32(tpc_cmd, tpc_cmd_prefetch, cb::barrier::eng);

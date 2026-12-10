@@ -532,6 +532,50 @@ TEST(LaunchForm, VendorWaitAndVendorOpScopeThePrefixToTheirClass) {
     env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
 }
 
+// h1331: the icache base in the prefetch prefix is masked for every form whose
+// engagement line says "masked to 0xFFFFE000" -- vendor, vendor_wait and
+// vendor_op -- and unmasked only for vendor_nomask. The pins above use a
+// 0x2000-aligned VA, where masked and unmasked are the same bytes; this one
+// uses a VA whose low 13 bits are not zero, so the difference is visible.
+TEST(LaunchForm, VendorFormsMaskTheIcacheBaseUnlessNomask) {
+    const uint64_t kernel_va  = 0x0001001800002ABCull;
+    const uint32_t masked_lo  = (uint32_t) (kernel_va & tpc::tpc_prefetch_align_mask);
+    const uint32_t unmasked_lo = (uint32_t) kernel_va;
+    ASSERT_NE(masked_lo, unmasked_lo) << "the pin VA must not be 0x2000-aligned";
+    ASSERT_EQ(masked_lo, 0x00002000u);
+
+    struct pin {
+        const char * form;
+        uint32_t     expect;  // tpc_launch_form_state::form
+        bool         masked;
+        tpc::program_role role;  // the class that carries the prefix
+    };
+    const pin pins[] = {
+        { "vendor", 1u, true, tpc::program_role::op },
+        { "vendor_nomask", 2u, false, tpc::program_role::op },
+        { "vendor_wait", 3u, true, tpc::program_role::sync },
+        { "vendor_op", 4u, true, tpc::program_role::op },
+    };
+    for (const pin & p : pins) {
+        tpc::tpc_launch_form_reset_for_test();
+        env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", p.form, 1);
+        ASSERT_TRUE(tpc::tpc_launch_form().ok) << p.form;
+        ASSERT_EQ(tpc::tpc_launch_form().form, p.expect) << p.form;
+        const std::vector<uint8_t> bytes = launch_form_build(kernel_va, p.role);
+        // the prefixed program: 13 pads, icache lo, icache hi, the prefetch cmd.
+        ASSERT_GT(bytes.size(), 16u * sizeof(packet_wreg32)) << p.form;
+        EXPECT_EQ(launch_form_pkt_reg(bytes, 13), tpc::icache_base_lo) << p.form;
+        EXPECT_EQ(launch_form_pkt_reg(bytes, 14), tpc::icache_base_hi) << p.form;
+        EXPECT_EQ(launch_form_pkt_val(bytes, 13), p.masked ? masked_lo : unmasked_lo)
+            << p.form << " must write the " << (p.masked ? "masked" : "unmasked") << " icache base";
+        EXPECT_EQ(launch_form_pkt_val(bytes, 14), (uint32_t) (kernel_va >> 32)) << p.form;
+    }
+
+    // restore the process-wide state for any test that runs after this one.
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+}
+
 TEST_F(HlthunkLauncherTest, UnknownKernelFailsCleanly) {
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
