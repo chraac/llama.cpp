@@ -223,6 +223,14 @@ struct scal_pass_opts {
     // GGML_GAUDI_SCAL_PASS_ROUNDING; the struct default governs a pure build,
     // the submit overrides it from the knob class.
     scal_pass_rounding   rounding = scal_pass_rounding::split;
+    // R8: list-slot selection. When more than one pass may be in flight the
+    // launcher splits the list home into `list_slots` equal regions and points
+    // pass P at region `list_slot` (a function of P's parity), so the staging
+    // (or a cache eviction) of pass P+1 can never overwrite lists pass P still
+    // references. Depth 1 uses list_slots = 1, list_slot = 0, i.e. today's
+    // whole-home staging byte for byte.
+    uint32_t             list_slot  = 0;
+    uint32_t             list_slots = 1;
 };
 
 // The one-chunk scheduler-program contract. 256 B is the firmware's window; a

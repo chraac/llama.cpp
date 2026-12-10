@@ -52,6 +52,7 @@
 #include "gaudi-scal-sync.h"   // S26: monitor programming (msg_long at absolute OBJS)
 #include "gaudi-scal-tpc-pass.h"  // h1313: the h1311 scal TPC-pass submit unit
 #include "gaudi-scal-pass-knobs.h"  // h1327: the scal-pass knobs, loaded at init
+#include "gaudi-pass-queue.h"       // the pending-pass bookkeeping (depth 2 launch queue)
 #include "gaudi-timing.h"
 #include "gaudi-tpc-desc.h"
 #include "ggml-impl.h"
@@ -305,23 +306,10 @@ void gaudi_cs_live_report(int fd, const char * tag);
 
 namespace {
 
-// S20's operand range — hoisted out of the launcher so L10's table can name it.
-// Same two words as before; the launcher's members still resolve to this.
-struct byte_range {
-    uint64_t lo, hi;
-};
-
-// h1294: one completion word published by one op partition of a pass. Hoisted
-// out of the launcher so L10's prepared-pass table can carry the word list
-// through store and replay: under GGML_GAUDI_PASS_CACHE_WORDS a replayed pass
-// must be waited on the same words it published when it was built.
-struct batch_word {
-    uint64_t va;    // the mailbox word this op partition publishes
-    uint32_t qid;   // the queue whose producer writes it
-    uint32_t op;    // pass-local op index
-    uint32_t part;  // which partition of the op
-    uint32_t so_addr;  // h861: the partition's own SO slot (0 unless PUBLISH_WITNESS)
-};
+// S20's operand range (`byte_range`) and h1294's one published completion word
+// (`batch_word`) now live in gaudi-pass-queue.h, beside the pending-pass queue
+// that owns one entry per submitted-but-not-retired pass. Hoisted there so the
+// launcher and the device-free host test share the definitions.
 
 // L10: the prepared pass's table and its rules, as one object.
 //
@@ -587,6 +575,17 @@ class hlthunk_launcher final : public launcher {
         if (scal_pass_on_ && session_->scal() != nullptr) {
             tpc::tpc_arm_scal_pass_default(true);
         }
+        // R2/R9/R10: the scal pass's launch-queue depth, read ONCE here (the
+        // scal-pass knob class's constructor). `1` is today's behaviour; `2`
+        // submits pass N before retiring N-1 on the scal route. The queue only
+        // exists once scal_init has run: without it, keep depth 1 by name.
+        queue_depth_ = ggml::gaudi::scal_pass_knobs::instance().queue_depth();
+        if (queue_depth_ > 1 && !(scal_pass_on_ && session_ != nullptr && session_->scal() != nullptr)) {
+            GGML_LOG_WARN("ggml-gaudi: scal-pass: GGML_GAUDI_SCAL_PASS_QUEUE=2 needs GGML_GAUDI_SCAL_PASS=1 "
+                          "and the scal session; keeping depth 1\n");
+            queue_depth_ = 1;
+        }
+        batch_pending_ = pending_pass_queue(queue_depth_);
         // h38 item 0: opt-in CB dump. Read once here, not per partition: this
         // sits on the build path every op takes, and three getenv scans per
         // partition CB would show up in the host term.
@@ -846,9 +845,11 @@ class hlthunk_launcher final : public launcher {
     ~hlthunk_launcher() override {
         launcher_unregister(this);
         // S20: a deferred pass may still be executing out of SRAM/DRAM that the
-        // teardown below frees. Drain before the buffers go away.
+        // teardown below frees. Drain every pending pass before the buffers go
+        // away (depth 1: the one; depth 2: at most one after each flush, and
+        // any left by a failed submit).
         if (batch_ready_) {
-            batch_wait_inflight();
+            batch_wait_all();
         }
         // h1256: the pass cache's chatter prints HERE, at teardown, never on the
         // launch path. The periodic stored/hits snapshot rides LAUNCH_TIMING (it
@@ -1343,6 +1344,13 @@ class hlthunk_launcher final : public launcher {
             arena_pass0_ = arena_used_;
             batch_build_words_.clear();  // h667: this pass publishes its own words
             batch_last_word_.clear();    // h1298: ... and its own per-queue tail words
+            // R4: depth 2 gives this pass its OWN sequence word. Every publish
+            // and wait chunk bakes this address when it is built, so it must be
+            // chosen at pass start, before the first chunk. Depth 1 leaves the
+            // shipped single word untouched.
+            if (queue_depth_ > 1) {
+                batch_wait_va_ = batch_seq_slot_va((uint32_t) (batch_passes_ & 1u));
+            }
         }
         const uint32_t batch_op  = batch_ ? batch_ops_++ : 0;
         const uint64_t slot_base = batch_
@@ -2402,11 +2410,18 @@ class hlthunk_launcher final : public launcher {
 
     int synchronize() override {
         if (batch_ && batch_flush() != 0) {
+            // R12: a failed flush must not leave a previously queued pass
+            // spinning; depth 1 has already retired it before this point.
+            if (queue_depth_ > 1) {
+                batch_wait_all();
+            }
             return -1;
         }
         bool ok = true;
-        // S13 item 2: the last batch pass left its wait to us
-        if (batch_ && !batch_wait_inflight()) {
+        // S13 item 2: the last batch pass left its wait to us. R6: drain EVERY
+        // pending pass (depth 1 has one; depth 2 may have one, and a failed
+        // flush can leave more).
+        if (batch_ && !batch_wait_all()) {
             ok = false;
         }
         for (uint64_t seq : pending_) {
@@ -2449,18 +2464,24 @@ class hlthunk_launcher final : public launcher {
         // the last one handed out.
         const uint32_t op = batch_ops_ - 1;
         // Flush: submit the cast's CB and fix the pass sequence its words publish.
-        // Under the overlap this defers the wait (batch_inflight_words_ is set);
-        // without it the flush already waited the whole pass and cleared them.
+        // Under the overlap this defers the wait (the pending entry carries the
+        // words); without it the flush already waited the whole pass.
         if (batch_flush() != 0) {
             return -1;
         }
-        if (batch_inflight_words_.empty()) {
+        if (batch_pending_.empty()) {
             return 0;  // non-pipe flush retired the pass already (its wait passed)
         }
-        const int32_t want = batch_inflight_expected_;
+        // The newest entry is the pass this flush just submitted; its words stay
+        // in the queue for the graph's normal drain.
+        const pending_pass & pp = batch_pending_.newest();
+        if (pp.words.empty()) {
+            return 0;
+        }
+        const int32_t want = pp.mail_expected;
         uint64_t lo = UINT64_MAX, hi = 0;
         size_t   n = 0;
-        for (const batch_word & w : batch_inflight_words_) {
+        for (const batch_word & w : pp.words) {
             if (w.op != op) {
                 continue;
             }
@@ -2495,7 +2516,7 @@ class hlthunk_launcher final : public launcher {
             // that separates a word that publishes from one bound to the wrong
             // op index/VA (never in this set) or a target that ran ahead.
             if (polls == 1 && batch_trace_) {
-                for (const batch_word & w : batch_inflight_words_) {
+                for (const batch_word & w : pp.words) {
                     if (w.op != op) {
                         continue;
                     }
@@ -2504,7 +2525,7 @@ class hlthunk_launcher final : public launcher {
                             buf[(size_t) ((w.va - lo) / sizeof(int32_t))], want);
                 }
             }
-            for (const batch_word & w : batch_inflight_words_) {
+            for (const batch_word & w : pp.words) {
                 if (w.op == op && buf[(size_t) ((w.va - lo) / sizeof(int32_t))] != want) {
                     miss++;
                 }
@@ -2517,7 +2538,7 @@ class hlthunk_launcher final : public launcher {
                 fprintf(stderr, "[h840-scoped] op %u: %zu/%zu own words not reached after %zu polls "
                                 "(%llu us, want %d)\n", op, miss, n, polls,
                         (unsigned long long) elapsed_now_us, want);
-                for (const batch_word & w : batch_inflight_words_) {
+                for (const batch_word & w : pp.words) {
                     if (w.op != op) {
                         continue;
                     }
@@ -2532,7 +2553,7 @@ class hlthunk_launcher final : public launcher {
             usleep(50);
         }
         if (batch_trace_) {
-            for (const batch_word & w : batch_inflight_words_) {
+            for (const batch_word & w : pp.words) {
                 if (w.op != op) {
                     continue;
                 }
@@ -2858,20 +2879,19 @@ class hlthunk_launcher final : public launcher {
     // Does a submitted-but-not-retired pass still read or write this range?
     // The launcher records every operand range of the pass at submit time;
     // copies between splits are the only host operation that can race it.
+    // R6: depth 2 means the range may belong to ANY pending pass, so the test
+    // scans every entry, and synchronize() (the drain) retires all of them.
     bool inflight_touches(uint64_t addr, uint64_t bytes) const override {
         if (!cross_graph_) {
             return false;
         }
         drain_queries_++;
-        if (batch_inflight_.empty() || bytes == 0) {
+        if (batch_pending_.empty() || bytes == 0) {
             return false;
         }
-        const uint64_t hi = addr + bytes;
-        for (const auto & r : inflight_ranges_) {
-            if (r.lo < hi && addr < r.hi) {
-                drain_hits_++;
-                return true;
-            }
+        if (batch_pending_.touches(addr, bytes)) {
+            drain_hits_++;
+            return true;
         }
         return false;
     }
@@ -3564,9 +3584,9 @@ class hlthunk_launcher final : public launcher {
     //     bytes recur and stages only the suffix appended since the last flush.
     //
     // Ordering is the S11 lesson: the arena never rewrites a resident slot
-    // while a pass can still read it. A full arena is reset only when the
-    // device is idle (after the deferred wait), which is the same point the
-    // old image was free to overwrite.
+    // while a pass can still read it. A full arena is reset only after EVERY
+    // pending pass has been retired (batch_wait_all), which is the same point
+    // the old image was free to overwrite.
     bool     img_arena_     = true;   // GGML_GAUDI_IMG_ARENA=0 -> the per-pass image
     // h850: GGML_GAUDI_BATCH_RING_WORDS=1 -> the mailbox words get their own
     // per-pass slot (batch_ring_pos_ honored) even under img_arena_. The arena
@@ -3803,11 +3823,12 @@ class hlthunk_launcher final : public launcher {
     }
 
     // Forget the arena's contents. The only moment a resident CB may be
-    // overwritten is when no pass can still read it: S18 keeps at most one
-    // compute CS in flight, and draining that is what this does (the same
-    // point at which the old per-pass image was free to be overwritten).
+    // overwritten is when no pass can still read it, so this drains EVERY
+    // pending pass first (depth 1: the one; depth 2: the queued pass).
     bool arena_reset() {
-        if (!batch_wait_inflight()) {
+        // R7: the arena is rewritten from 0, so EVERY pending pass must be
+        // retired first (depth 1: the one; depth 2: the one still in flight).
+        if (!batch_wait_all()) {
             return false;
         }
         arena_.clear();
@@ -4335,6 +4356,29 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_RING_WORDS"); v != nullptr && v[0] != '\0') {
             batch_ring_words_ = strcmp(v, "0") != 0;
         }
+        // R4: depth 2 needs each pass's mailbox words in its OWN ring slot, so
+        // the const-protocol zeroing and the h1297/witness pre-writes of pass
+        // N+1 cannot touch words pass N still polls. That is exactly the
+        // ring-words mode; force it on under depth 2 (depth 1 is unchanged).
+        // Depth 2 also requires the CB arena and the word wait, because the
+        // per-pass sequence word and the per-pass completion words live there.
+        if (queue_depth_ > 1) {
+            if (!img_arena_ || !batch_wait_words_) {
+                GGML_LOG_WARN("ggml-gaudi: scal-pass: launch queue depth 2 needs the CB arena and BATCH_WAIT=words "
+                              "(arena=%d words=%d); keeping depth 1\n", (int) img_arena_, (int) batch_wait_words_);
+                queue_depth_ = 1;
+                batch_pending_ = pending_pass_queue(1);
+            } else {
+                batch_ring_words_ = true;
+                // R9: ONE engagement line naming the depth and the forced
+                // bracket. An unconditional fprintf (the text/bench gates run
+                // untraced, where GGML_LOG_INFO is suppressed); the `[gaudi-`
+                // tag keeps cli_text_diff from reading it as generated text.
+                fprintf(stderr,
+                        "[gaudi-scal-pass] launch queue depth 2 engaged: the per-launch barrier bracket "
+                        "is forced on every program (GGML_GAUDI_SCAL_PASS_QUEUE=2)\n");
+            }
+        }
         // pass size: a decode token is ~440 ops and each pass costs ~220 us of
         // host-side build/stage/submit plus a CS round trip, so the chunk cap
         // is what sets the per-token overhead. The driver rejects > 512.
@@ -4751,13 +4795,13 @@ class hlthunk_launcher final : public launcher {
         if (batch_signal_sentinel_) {
             // word2 = op 0 slot 21 (the value), word3 = op 0 slot 20 (the
             // constant 0x5A5A5A5A inside the kernel), value_t = the sequence.
-            sd.tensors[1] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 21 * sizeof(int32_t), 1, 4);
-            sd.tensors[2] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 20 * sizeof(int32_t), 1, 4);
+            sd.tensors[1] = tpc::make_tensor_1d(batch_mail_base() + (uint64_t) 21 * sizeof(int32_t), 1, 4);
+            sd.tensors[2] = tpc::make_tensor_1d(batch_mail_base() + (uint64_t) 20 * sizeof(int32_t), 1, 4);
             sd.tensors[3] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);
         } else if (batch_signal_dual_ || selfwitness_word) {
             // the spare word: op 0 slot 21 (signal_dual and signal_selfwitness
             // share the same three-tensor layout: word, word2, value_t).
-            sd.tensors[1] = tpc::make_tensor_1d(mail_va_ + (uint64_t) 21 * sizeof(int32_t), 1, 4);
+            sd.tensors[1] = tpc::make_tensor_1d(batch_mail_base() + (uint64_t) 21 * sizeof(int32_t), 1, 4);
             sd.tensors[2] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the value to publish
         } else {
             // signal / signal_retry / signal_const: the value tensor is bound but
@@ -4828,8 +4872,11 @@ class hlthunk_launcher final : public launcher {
     }
 
     // Map the host page once (staging_alloc zeroes it). The first pass's target
-    // is 1 and a stale word can only ever hold an older pass's sequence, so the
-    // page never needs clearing again.
+    // is 1 and the closers write the sequence in execution order, so the page
+    // only ever advances; the wait below uses the wrap-safe reached-or-passed
+    // rule (pending_pass_queue::completed), never equality, which also makes a
+    // page already showing a NEWER pass's sequence (depth 2) count as complete
+    // for the older pending pass. The page never needs clearing again.
     bool batch_mirror_init() {
         if (!img_arena_ || batch_wait_va_ == 0 || session_ == nullptr) {
             return false;
@@ -4898,7 +4945,7 @@ class hlthunk_launcher final : public launcher {
         // a miss to separate "the TPC's read returned 0" from "the store did
         // not land".
         if (batch_witness_) {
-            const uint64_t witness_va = mail_va_ + (uint64_t) 23 * sizeof(int32_t);
+            const uint64_t witness_va = batch_mail_base() + (uint64_t) 23 * sizeof(int32_t);
             if (!batch_push_publish(qid, dcore, witness_va)) {
                 return false;
             }
@@ -4910,7 +4957,7 @@ class hlthunk_launcher final : public launcher {
         // h1317 Item 23: the closer witness runs only if the closer wait chunk
         // before it on this queue dispatched and retired (same-engine FIFO).
         if (batch_closer_witness_) {
-            if (!batch_push_publish(qid, dcore, mail_va_ + (uint64_t) 23 * sizeof(int32_t),
+            if (!batch_push_publish(qid, dcore, batch_mail_base() + (uint64_t) 23 * sizeof(int32_t),
                                     closer_witness_kernel_)) {
                 return false;
             }
@@ -4931,7 +4978,7 @@ class hlthunk_launcher final : public launcher {
         // longer the host page (the const / self-witness / fence exclusions key
         // on that flag, not on the address).
         const uint64_t closer_word_va = batch_closer_device_
-                                            ? mail_va_ + (uint64_t) 24 * sizeof(int32_t)
+                                            ? batch_mail_base() + (uint64_t) 24 * sizeof(int32_t)
                                             : mirror_page_.host_va;
         if (!batch_push_publish(qid, dcore, closer_word_va, nullptr, /*closer*/ true)) {
             return false;
@@ -4949,13 +4996,13 @@ class hlthunk_launcher final : public launcher {
             return;
         }
         witness_reported_pass_ = batch_inflight_pass_;
-        const uint64_t wva = mail_va_ + (uint64_t) 23 * sizeof(int32_t);
+        const uint64_t wva = batch_inflight_mail_base_ + (uint64_t) 23 * sizeof(int32_t);
         int32_t        wit = 0;
         const bool     got = session_ != nullptr && session_->copy_d2h(&wit, wva, sizeof(wit));
         fprintf(stderr,
                 "ggml-gaudi: batch: witness [%s] slot 23 = %d%s (pass %llu, seq %d, want %d)\n",
                 where, got ? wit : 0, got ? "" : " [read failed]",
-                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+                (unsigned long long) batch_inflight_pass_, batch_inflight_seq_, batch_inflight_expected_);
     }
 
     // h1317 Item 8: the pre-tail witness report. Same shape as the slot-23
@@ -4967,13 +5014,13 @@ class hlthunk_launcher final : public launcher {
             return;
         }
         witness_pre_reported_pass_ = batch_inflight_pass_;
-        const uint64_t wva = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+        const uint64_t wva = batch_inflight_mail_base_ + (uint64_t) 22 * sizeof(int32_t);
         int32_t        pre = 0;
         const bool     got = session_ != nullptr && session_->copy_d2h(&pre, wva, sizeof(pre));
         fprintf(stderr,
                 "ggml-gaudi: batch: witness-pre [%s] slot 22 = %d%s (pass %llu, seq %d, want %d)\n",
                 where, got ? pre : 0, got ? "" : " [read failed]",
-                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+                (unsigned long long) batch_inflight_pass_, batch_inflight_seq_, batch_inflight_expected_);
     }
 
     // h1317 Item 14: the same-queue tail-witness report. Reads op 0 slot 22
@@ -4984,13 +5031,13 @@ class hlthunk_launcher final : public launcher {
             return;
         }
         tail_witness_reported_pass_ = batch_inflight_pass_;
-        const uint64_t wva = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+        const uint64_t wva = batch_inflight_mail_base_ + (uint64_t) 22 * sizeof(int32_t);
         int32_t        tw  = 0;
         const bool     got = session_ != nullptr && session_->copy_d2h(&tw, wva, sizeof(tw));
         fprintf(stderr,
                 "ggml-gaudi: batch: tail-witness [%s] slot22=%d (0x%08x)%s (pass %llu, seq %d, want %d)\n",
                 where, got ? tw : 0, got ? (uint32_t) tw : 0u, got ? "" : " [read failed]",
-                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+                (unsigned long long) batch_inflight_pass_, batch_inflight_seq_, batch_inflight_expected_);
     }
 
     // h1317 Item 23: the closer-witness report — op 0 slot 23, written by the
@@ -5001,13 +5048,13 @@ class hlthunk_launcher final : public launcher {
             return;
         }
         closer_witness_reported_pass_ = batch_inflight_pass_;
-        const uint64_t wva = mail_va_ + (uint64_t) 23 * sizeof(int32_t);
+        const uint64_t wva = batch_inflight_mail_base_ + (uint64_t) 23 * sizeof(int32_t);
         int32_t        cw  = 0;
         const bool     got = session_ != nullptr && session_->copy_d2h(&cw, wva, sizeof(cw));
         fprintf(stderr,
                 "ggml-gaudi: batch: closer-witness [%s] slot23=%d (0x%08x)%s (pass %llu, seq %d, want %d)\n",
                 where, got ? cw : 0, got ? (uint32_t) cw : 0u, got ? "" : " [read failed]",
-                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+                (unsigned long long) batch_inflight_pass_, batch_inflight_seq_, batch_inflight_expected_);
     }
 
     // h1317 Item 9: the dual-store witness report. Same shape as the reports
@@ -5020,13 +5067,13 @@ class hlthunk_launcher final : public launcher {
             return;
         }
         witness_dual_reported_pass_ = batch_inflight_pass_;
-        const uint64_t wva = mail_va_ + (uint64_t) 21 * sizeof(int32_t);
+        const uint64_t wva = batch_inflight_mail_base_ + (uint64_t) 21 * sizeof(int32_t);
         int32_t        dual = 0;
         const bool     got = session_ != nullptr && session_->copy_d2h(&dual, wva, sizeof(dual));
         fprintf(stderr,
                 "ggml-gaudi: batch: witness-dual [%s] slot 21 = %d%s (pass %llu, seq %d, want %d)\n",
                 where, got ? dual : 0, got ? "" : " [read failed]",
-                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+                (unsigned long long) batch_inflight_pass_, batch_inflight_seq_, batch_inflight_expected_);
     }
     // h1317 Item 10: the sentinel witness report. Same shape as the reports
     // above, reading op 0 slot 20 (the constant 0x5A5A5A5A signal_sentinel
@@ -5038,13 +5085,13 @@ class hlthunk_launcher final : public launcher {
             return;
         }
         witness_sentinel_reported_pass_ = batch_inflight_pass_;
-        const uint64_t wva = mail_va_ + (uint64_t) 20 * sizeof(int32_t);
+        const uint64_t wva = batch_inflight_mail_base_ + (uint64_t) 20 * sizeof(int32_t);
         int32_t        sen = 0;
         const bool     got = session_ != nullptr && session_->copy_d2h(&sen, wva, sizeof(sen));
         fprintf(stderr,
                 "ggml-gaudi: batch: witness-sentinel [%s] slot 20 = %d (0x%08x)%s (pass %llu, seq %d, want %d)\n",
                 where, got ? sen : 0, (unsigned) (got ? sen : 0), got ? "" : " [read failed]",
-                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+                (unsigned long long) batch_inflight_pass_, batch_inflight_seq_, batch_inflight_expected_);
     }
     // h1317 Item 11: the self-witness report. Reads op 0 slot 21 (what the
     // self-witnessing publish read back from its own word) AND op 0 slot 0 (the
@@ -5058,8 +5105,8 @@ class hlthunk_launcher final : public launcher {
             return;
         }
         witness_self_reported_pass_ = batch_inflight_pass_;
-        const uint64_t w21 = mail_va_ + (uint64_t) 21 * sizeof(int32_t);
-        const uint64_t w0  = mail_va_;
+        const uint64_t w21 = batch_inflight_mail_base_ + (uint64_t) 21 * sizeof(int32_t);
+        const uint64_t w0  = batch_inflight_mail_base_;
         int32_t        v21 = 0;
         int32_t        v0  = 0;
         const bool     got21 = session_ != nullptr && session_->copy_d2h(&v21, w21, sizeof(v21));
@@ -5068,7 +5115,7 @@ class hlthunk_launcher final : public launcher {
                 "ggml-gaudi: batch: witness-self [%s] slot 21 = %d (0x%08x), slot 0 = %d%s (pass %llu, seq %d, want %d)\n",
                 where, got21 ? v21 : 0, (unsigned) (got21 ? v21 : 0), got0 ? v0 : 0,
                 (got21 && got0) ? "" : " [read failed]",
-                (unsigned long long) batch_inflight_pass_, batch_seq_, batch_inflight_expected_);
+                (unsigned long long) batch_inflight_pass_, batch_inflight_seq_, batch_inflight_expected_);
     }
     // The host-page word wait: a volatile load, a pause between loads, bounded
     // by the batch budget. On a miss print one line and run the ordinary copy
@@ -5091,7 +5138,10 @@ class hlthunk_launcher final : public launcher {
         for (;;) {
             last = *word;
             polls++;
-            if (last == want) {
+            // R5: the page may already hold a NEWER pass's sequence (the
+            // closer of pass N ran before the host looked for N-1). Completion
+            // is "reached or passed", wrap-safe, never equality.
+            if (pending_pass_queue::completed(last, want)) {
                 break;
             }
             const double us = std::chrono::duration<double, std::micro>(host_clock::now() - t0).count();
@@ -5901,7 +5951,7 @@ class hlthunk_launcher final : public launcher {
                 continue;
             }
             if (witness_pre && !witness_pushed && kv.first == witness_qid) {
-                const uint64_t pre_va = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+                const uint64_t pre_va = batch_mail_base() + (uint64_t) 22 * sizeof(int32_t);
                 if (!batch_push_publish(kv.first, gaudi2_qid_dcore(kv.first), pre_va)) {
                     return false;
                 }
@@ -5913,7 +5963,7 @@ class hlthunk_launcher final : public launcher {
             // h1317 Item 14: immediately after the tail signal on its own queue,
             // one signal_const chunk storing 1 into op 0 slot 22.
             if (tail_witness && kv.first == tail_witness_qid) {
-                const uint64_t w22 = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+                const uint64_t w22 = batch_mail_base() + (uint64_t) 22 * sizeof(int32_t);
                 if (!batch_push_publish(kv.first, gaudi2_qid_dcore(kv.first), w22, tail_witness_kernel_)) {
                     return false;
                 }
@@ -5937,7 +5987,7 @@ class hlthunk_launcher final : public launcher {
         // immediately after its last op chunk (there is no tail signal to
         // precede it). Only reachable when the closer itself will run.
         if (witness_pre && !witness_pushed) {
-            const uint64_t pre_va = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+            const uint64_t pre_va = batch_mail_base() + (uint64_t) 22 * sizeof(int32_t);
             if (!batch_push_publish(witness_qid, gaudi2_qid_dcore(witness_qid), pre_va)) {
                 return false;
             }
@@ -6373,6 +6423,28 @@ class hlthunk_launcher final : public launcher {
     uint32_t mail_ring() const { return (img_arena_ && !batch_ring_words_) ? 1u : batch_ring; }
     uint32_t mail_pos()  const { return (img_arena_ && !batch_ring_words_) ? 0u : batch_ring_pos_; }
 
+    // h1331/R4: the base of THIS pass's mailbox words. Depth 1 keeps the
+    // shipped addressing byte for byte (`mail_va_`); depth 2 runs with the ring
+    // words on (mail_pos() is the pass's slot), so the host pre-writes for the
+    // const protocol and the h1297/witness sentinels must target this pass's
+    // slot, never the flat base another queued pass is still polling.
+    uint64_t batch_mail_base() const {
+        return queue_depth_ > 1 ? mail_va_ + (uint64_t) mail_pos() * batch_max_ops * batch_max_slots *
+                                               sizeof(int32_t)
+                                : mail_va_;
+    }
+
+    // R4: the sequence word this pass's chunks read at run time. Depth 1 keeps
+    // the shipped single word (the args page's [0], or the BATCH_SEQ_DEVICE
+    // buffer). Depth 2 alternates two words by pass parity: at the flush that
+    // publishes pass N+1 the only pending pass is N, so N+1's slot is the one
+    // pass N-1 used, and N-1 was retired by the previous flush.
+    uint64_t batch_seq_slot_va(uint32_t pass_no) const {
+        const uint32_t slot = queue_depth_ > 1 ? (pass_no & 1u) : 0u;
+        const uint64_t base = batch_seq_device_ ? batch_seq_va_ : args_page_.host_va;
+        return base + (uint64_t) slot * sizeof(int32_t);
+    }
+
     // h667: the pass-level wait on the words the pass publishes. Called instead
     // of the CS waits when GGML_GAUDI_BATCH_WAIT=words. Reads the words back
     // from the mailbox arena over the copy qid (a copy CS retires where the
@@ -6409,7 +6481,10 @@ class hlthunk_launcher final : public launcher {
             polls++;
             miss = 0;
             for (const batch_word & w : batch_inflight_words_) {
-                if (buf[(size_t) ((w.va - lo) / sizeof(int32_t))] != want) {
+                // R5: depth 2 means the word may already show a NEWER pass's
+                // sequence (pass N completed before the host looked for N-1).
+                // "Reached" is the wrap-safe >= rule, not equality.
+                if (!pending_pass_queue::completed(buf[(size_t) ((w.va - lo) / sizeof(int32_t))], want)) {
                     miss++;
                 }
             }
@@ -6476,10 +6551,23 @@ class hlthunk_launcher final : public launcher {
         return true;
     }
 
+    // Retire the OLDEST submitted pass. Depth 1: the only one, i.e. the shipped
+    // "wait the pass before submitting the next". Depth 2: after pass N has been
+    // submitted and recorded, this retires N-1 and leaves N in flight.
     bool batch_wait_inflight() {
-        if (batch_inflight_.empty() && batch_inflight_words_.empty()) {
+        if (batch_pending_.empty()) {
             return true;
         }
+        pending_pass p = batch_pending_.pop_oldest();
+        batch_inflight_           = std::move(p.cs);
+        batch_inflight_words_     = std::move(p.words);
+        batch_inflight_expected_  = p.mail_expected;
+        batch_inflight_host_want_ = p.host_want;
+        batch_inflight_pass_      = p.pass_no;
+        batch_inflight_seq_       = p.seq;
+        batch_inflight_mirror_    = p.mirror;
+        batch_inflight_mail_base_ = p.mail_base;
+        inflight_ranges_          = std::move(p.ranges);
         bool ok = true;
         if (batch_wait_words_ && !batch_inflight_words_.empty()) {
             // h667: the ONE variable — the wait target is the published words,
@@ -6520,6 +6608,18 @@ class hlthunk_launcher final : public launcher {
         return ok;
     }
 
+    // Retire EVERY pending pass (synchronize, teardown, the arena reset and the
+    // failure path). Depth 1: the same one pass as before.
+    bool batch_wait_all() {
+        bool ok = true;
+        while (!batch_pending_.empty()) {
+            if (!batch_wait_inflight()) {
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
     // h1313: hand this pass's TPC chunks to the h1311 scal submit unit. The unit
     // groups them into per-launch static lists (a new list whenever an engine
     // already appears in the current one), reproduces the array's per-queue
@@ -6555,6 +6655,11 @@ class hlthunk_launcher final : public launcher {
         opts.sob_addr       = 0;  // no SO delta: completion is the published words
         opts.expected_delta = 0;  // submit, do not wait (batch_wait_inflight waits)
         opts.timeout_us     = 0;
+        // R8: depth 2 may have two passes in flight, so the lists of pass N must
+        // not be overwritten by pass N+1's staging. Split the list home into two
+        // per-pass slots and alternate by pass parity (depth 1: one slot, 0).
+        opts.list_slots = queue_depth_ > 1 ? 2u : 1u;
+        opts.list_slot  = queue_depth_ > 1 ? (uint32_t) (batch_passes_ & 1u) : 0u;
         scal_tpc_pass_plan plan{};
         std::string        err;
         const bool timing = scal_pass_timing_enabled();
@@ -6716,18 +6821,22 @@ class hlthunk_launcher final : public launcher {
         if (!batch_flush_stage()) {
             return -1;
         }
-        // S13 item 2: retire the previous pass before submitting this one. It
-        // has had this pass's whole host build and staging DMA to run, which is
-        // the overlap; waiting here is what keeps exactly one compute CS in
+        // S13 item 2 (depth 1): retire the previous pass before submitting this
+        // one. It has had this pass's whole host build and staging DMA to run,
+        // which is the overlap; waiting here keeps exactly one compute CS in
         // flight and so needs no cross-pass dependency edge. The ring clear
         // also belongs here: it rewrites words a running pass may still be
-        // waiting on.
+        // waiting on. R2 (depth 2): this wait moves to AFTER the submit+record
+        // below, so the scheduler picks this pass up while the previous runs.
         // h1331: the pass's own host time around the unit, under the same flag
         const bool pass_timing = scal_pass && scal_pass_timing_enabled();
         if (pass_timing) {
             pass_pre_t0_ = std::chrono::steady_clock::now();
         }
-        if (batch_pipe_) {
+        if (batch_pipe_ && queue_depth_ == 1) {
+            // Depth 1: retire the previous pass BEFORE submitting this one (the
+            // shipped order). Depth 2 skips this: pass N is published, submitted
+            // and recorded first, and only then is N-1 retired (R2 below).
             // h1320 Item 3: the previous pass's retirement — the host wait for
             // the pass before this one — timed under GGML_GAUDI_SCAL_PASS_TIMING
             // on the scal route only. OFF costs one cached flag check.
@@ -6750,8 +6859,10 @@ class hlthunk_launcher final : public launcher {
         // item 0: this pass restarts the 7-bit generation at 1, so the previous
         // cycle's generation-127 values must not survive in the ordering SOBs.
         // The previous pass is retired at this point under either pipe mode
-        // (above, or synchronously at the end of the previous flush), so the
-        // reset CS cannot race a producer that is still writing the object.
+        // (above at depth 1, or synchronously at the end of the previous flush),
+        // so the reset CS cannot race a producer that is still writing the
+        // object. The S26 carrier is refused on the scal route, which is the
+        // only route depth 2 runs on, so no queued pass survives this point.
         if (order_fence_ && smsync::fence_generation_wrap(batch_passes_)) {
             if (!batch_reset_order_sobs()) {
                 return -1;
@@ -6759,23 +6870,29 @@ class hlthunk_launcher final : public launcher {
         }
         bool ok = true;
         if (zero_ready_ && batch_pipe_ && batch_passes_ % batch_ring == 0) {
+            // The per-pass-image ring clear. `zero_ready_` is allocated only
+            // when the CB arena is off, and depth 2 requires the arena, so this
+            // never runs with a queued pass.
             const uint64_t ring_bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots *
                                         sizeof(int32_t);
             ok = session_->staging_upload(zero_buf_, mail_va_, ring_bytes);
         }
-        // S13-B: publish this pass's sequence *here* — after the deferred wait
-        // retired the previous pass (no chunk of it can still be polling the
-        // target word) and before this pass is submitted (every producer reads
-        // it when its signal chunk runs, every consumer when its wait chunk
-        // does). A plain host store into mapped memory: no DMA, no CS.
+        // S13-B: publish this pass's sequence *here* and before this pass is
+        // submitted (every producer reads it when its signal chunk runs, every
+        // consumer when its wait chunk does). Depth 1 publishes after the
+        // deferred wait retired the previous pass; depth 2 publishes into this
+        // pass's OWN sequence slot (batch_wait_va_, chosen at pass start), so
+        // the still-queued previous pass keeps reading its own slot. A plain
+        // host store into mapped memory: no DMA, no CS.
         if (img_arena_ && ok) {
             // h1317 Item 10: the const-flag protocol. Zero the mailbox's first
             // 16 words (a pass's per-queue words) with a completion-waited scal
             // h2d, so a stale 1 from the previous pass cannot let a multi-part
             // closer wait pass before this pass's tail signals store their 1.
-            // The previous pass is retired at this point (the deferred wait
-            // above), so no chunk of it is still polling these words. A missing
-            // transport or a refused copy is a named refusal of the pass.
+            // The zeroing targets THIS pass's mailbox slot (batch_mail_base()):
+            // at depth 1 the previous pass is already retired; at depth 2 it is
+            // still queued but reads its OWN slot, so these words are not in its
+            // path. A missing transport or a refused copy is a named refusal.
             if (batch_publish_const_) {
                 scal_copy * sc = session_->scal_copy_transport();
                 if (sc == nullptr) {
@@ -6785,9 +6902,10 @@ class hlthunk_launcher final : public launcher {
                     ok = false;
                 } else {
                     const int32_t zeros16[16] = {0};
-                    if (!sc->h2d(mail_va_, zeros16, sizeof(zeros16))) {
+                    if (!sc->h2d(batch_mail_base(), zeros16, sizeof(zeros16))) {
                         GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_PUBLISH_CONST: mailbox zeroing h2d "
-                                       "to 0x%llx failed; refusing the pass\n", (unsigned long long) mail_va_);
+                                       "to 0x%llx failed; refusing the pass\n",
+                                       (unsigned long long) batch_mail_base());
                         ok = false;
                     }
                 }
@@ -6801,7 +6919,7 @@ class hlthunk_launcher final : public launcher {
             // or a refused copy is a named refusal of the pass.
             if (ok && batch_signal_selfwitness_) {
                 scal_copy * sc = session_->scal_copy_transport();
-                const uint64_t slot21_va = mail_va_ + (uint64_t) 21 * sizeof(int32_t);
+                const uint64_t slot21_va = batch_mail_base() + (uint64_t) 21 * sizeof(int32_t);
                 if (sc == nullptr) {
                     GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SIGNAL_SELFWITNESS needs the scal copy "
                                    "transport (GGML_GAUDI_SCAL_COPY) for the per-pass slot-21 sentinel; "
@@ -6826,7 +6944,7 @@ class hlthunk_launcher final : public launcher {
             // named refusal of the pass.
             if (ok && batch_tail_witness_) {
                 scal_copy * sc = session_->scal_copy_transport();
-                const uint64_t slot22_va = mail_va_ + (uint64_t) 22 * sizeof(int32_t);
+                const uint64_t slot22_va = batch_mail_base() + (uint64_t) 22 * sizeof(int32_t);
                 if (sc == nullptr) {
                     GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_TAIL_WITNESS needs the scal copy "
                                    "transport (GGML_GAUDI_SCAL_COPY) for the per-pass slot-22 sentinel; "
@@ -6847,7 +6965,7 @@ class hlthunk_launcher final : public launcher {
             // witness chunk stores 1 only if the closer wait before it retired.
             if (ok && batch_closer_witness_) {
                 scal_copy * sc = session_->scal_copy_transport();
-                const uint64_t slot23_va = mail_va_ + (uint64_t) 23 * sizeof(int32_t);
+                const uint64_t slot23_va = batch_mail_base() + (uint64_t) 23 * sizeof(int32_t);
                 if (sc == nullptr) {
                     GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_WITNESS needs the scal copy "
                                    "transport (GGML_GAUDI_SCAL_COPY) for the per-pass slot-23 sentinel; "
@@ -6864,7 +6982,12 @@ class hlthunk_launcher final : public launcher {
                 }
             }
             if (ok) {
-                batch_seq_++;
+                // R5: advance the 32-bit sequence without signed-overflow UB;
+                // the value written is identical to the old `batch_seq_++`.
+                batch_seq_ = (int32_t) ((uint32_t) batch_seq_ + 1u);
+                // R4: `batch_wait_va_` is THIS pass's sequence word (the args
+                // page's [0] at depth 1; a per-pass slot at depth 2), chosen at
+                // pass start before any chunk baked the address.
                 if (batch_seq_device_) {
                     // h1317 Item 6: the sequence word is the device buffer; write it
                     // over the scal copy transport, in the same slot in the pass
@@ -6875,13 +6998,15 @@ class hlthunk_launcher final : public launcher {
                         GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: scal copy transport unavailable; "
                                        "refusing the pass\n");
                         ok = false;
-                    } else if (!sc->h2d(batch_seq_va_, &batch_seq_, sizeof(batch_seq_))) {
+                    } else if (!sc->h2d(batch_wait_va_, &batch_seq_, sizeof(batch_seq_))) {
                         GGML_LOG_ERROR("ggml-gaudi: batch: GGML_GAUDI_BATCH_SEQ_DEVICE: sequence h2d to 0x%llx failed; "
-                                       "refusing the pass\n", (unsigned long long) batch_seq_va_);
+                                       "refusing the pass\n", (unsigned long long) batch_wait_va_);
                         ok = false;
                     }
                 } else {
-                    memcpy(args_page_.host, &batch_seq_, sizeof(batch_seq_));
+                    uint8_t * seq_host = static_cast<uint8_t *>(args_page_.host) +
+                                         (size_t) (batch_wait_va_ - args_page_.host_va);
+                    memcpy(seq_host, &batch_seq_, sizeof(batch_seq_));
                 }
             }
         }
@@ -7089,26 +7214,36 @@ class hlthunk_launcher final : public launcher {
             }
             pass_seqs.clear();
             batch_build_words_.clear();  // h667: this pass was not submitted
+            // R12: a refused submit must not leave the PREVIOUS pass spinning.
+            // Depth 1 already retired it before this point; depth 2 defers that
+            // retire, so drain every pending pass before reporting failure.
+            if (queue_depth_ > 1) {
+                batch_wait_all();
+            }
         } else {
             // profile: the pass row is submit..wait, i.e. device time. With the
             // overlap on, the wait lands in the next flush (or synchronize()).
             // Every compute CS of the pass is tracked: a multi-queue group
             // completes independently, so the last seq is not a pass barrier.
-            batch_inflight_ = std::move(pass_seqs);
-            // h667: hand this pass's published words to the deferred wait. The
-            // value they must reach is the pass sequence just stored into the
-            // args page (arena) or the constant `one` (per-pass image).
-            batch_inflight_words_ = std::move(batch_build_words_);
+            // R2/R3: record this pass's completion state as ONE pending entry.
+            // Every field below used to be a single launcher member; the queue
+            // now holds one entry per submitted-but-not-retired pass.
+            pending_pass pp;
+            pp.cs            = std::move(pass_seqs);
+            pp.words         = std::move(batch_build_words_);
+            pp.pass_no       = batch_passes_;
+            pp.seq           = batch_seq_;
             // h1317 Item 10: the host page (written by the closer signal) holds
             // the pass SEQUENCE, so its target is unchanged; the mailbox words
             // the fallback copy read polls hold the constant flag 1 under the
             // const protocol.
-            batch_inflight_host_want_ = img_arena_ ? (int32_t) batch_seq_ : batch_one_;
-            batch_inflight_expected_ = batch_publish_const_ ? 1 : batch_inflight_host_want_;
-            batch_inflight_pass_    = batch_passes_;  // h1317 Item 6: the witness line names this pass
+            pp.host_want     = img_arena_ ? (int32_t) batch_seq_ : batch_one_;
+            pp.mail_expected = batch_publish_const_ ? 1 : pp.host_want;
             // h1297: this pass carries a closer (built now, or stored+replayed).
-            batch_inflight_mirror_ =
-                batch_mailbox_host_ && !batch_inflight_words_.empty() && (batch_mirror_closed_ || batch_replay_active_);
+            pp.mirror        = batch_mailbox_host_ && !pp.words.empty() &&
+                               (batch_mirror_closed_ || batch_replay_active_);
+            pp.scal          = scal_pass;
+            pp.mail_base     = batch_mail_base();  // R4: this pass's mailbox slot
             batch_mirror_closed_ = false;
             if (order_poll_ms_ > 0 && order_dbg_last_.npq > 0) {
                 // S26: sample the SO state while the pass is in flight. This is
@@ -7188,24 +7323,53 @@ class hlthunk_launcher final : public launcher {
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - pass_submit_done_)
                         .count());
             }
-            batch_pass_t0_     = prof_now_us();
-            batch_pass_ops_    = (long) batch_ops_;
-            batch_pass_chunks_ = (long) batch_chunks_.size();
-            batch_pass_bytes_  = (long) (img_arena_ ? arena_used_ - arena_pass0_ : batch_sram_used_);
-            // S20: the ranges this pass still owns once it is submitted
-            inflight_ranges_.swap(batch_ranges_);
+            // Profiler row for THIS pass. Deferred to after the retire: the
+            // retire of pass N-1 emits ITS row from these members, which must
+            // still hold N-1's values when that happens (depth 2).
+            const double new_pass_t0     = prof_now_us();
+            const long   new_pass_ops    = (long) batch_ops_;
+            const long   new_pass_chunks = (long) batch_chunks_.size();
+            const long   new_pass_bytes  = (long) (img_arena_ ? arena_used_ - arena_pass0_ : batch_sram_used_);
+            // S20/R3: the ranges this pass owns while it is pending.
+            pp.ranges.swap(batch_ranges_);
             batch_ranges_.clear();
-            // L10: the store below runs after the possible synchronous wait,
-            // which EMPTIES inflight_ranges_ (nothing is in flight any more).
-            // Keep a copy now, for EVERY pass of a graph being staged: it is the
-            // set a replay of that pass has to restore. (Captured before the
-            // wait; the staged copy is moved into the entry at the store site.)
+            // L10: capture this pass's ranges and words before a retire empties
+            // the entry. (L10 is OFF under depth 2: pass_cache_on() requires
+            // !batch_ring_words_, and depth 2 forces the ring words on.)
             if (pass_cache_stage_eligible_) {
-                pass_cache_ranges_cur_ = inflight_ranges_;
-                pass_cache_words_cur_  = batch_inflight_words_;  // h1294: before the wait empties it
+                pass_cache_ranges_cur_ = pp.ranges;
+                pass_cache_words_cur_  = pp.words;
             }
-            if (!batch_pipe_) {
-                ok = batch_wait_inflight();
+            batch_pending_.push(std::move(pp));
+            if (queue_depth_ > 1) {
+                // R2: pass N is now published, submitted and recorded. Only NOW
+                // retire pass N-1, so exactly one pass stays in flight between
+                // flushes (one executing, one just queued during the flush).
+                const bool                            timing_wait = scal_pass && scal_pass_timing_enabled();
+                std::chrono::steady_clock::time_point wait_t0;
+                if (timing_wait) {
+                    wait_t0 = std::chrono::steady_clock::now();
+                }
+                while (batch_pending_.size() > 1 && ok) {
+                    ok = batch_wait_inflight();
+                }
+                if (timing_wait) {
+                    scal_pass_timing_add_wait_prev(
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - wait_t0)
+                            .count());
+                }
+                batch_pass_t0_     = new_pass_t0;
+                batch_pass_ops_    = new_pass_ops;
+                batch_pass_chunks_ = new_pass_chunks;
+                batch_pass_bytes_  = new_pass_bytes;
+            } else {
+                batch_pass_t0_     = new_pass_t0;
+                batch_pass_ops_    = new_pass_ops;
+                batch_pass_chunks_ = new_pass_chunks;
+                batch_pass_bytes_  = new_pass_bytes;
+                if (!batch_pipe_) {
+                    ok = batch_wait_inflight();
+                }
             }
         }
         if (ok && order_dbg_qid_ != UINT32_MAX) {
@@ -7250,7 +7414,9 @@ class hlthunk_launcher final : public launcher {
         // it happens on the pass that opens a cycle, when nothing is running:
         // for the per-pass form that is right after this pass retired (below),
         // with the overlap it is the deferred wait above, before this pass is
-        // submitted.
+        // submitted. This is the per-pass-IMAGE form only (`zero_ready_` is
+        // allocated when the arena is off); depth 2 requires the arena, so it
+        // never runs with a queued pass.
         if (ok && !batch_pipe_ && zero_ready_ && batch_passes_ % batch_ring == 0) {
             const uint64_t ring_bytes = (uint64_t) batch_ring * batch_max_ops * batch_max_slots *
                                         sizeof(int32_t);
@@ -7552,6 +7718,13 @@ class hlthunk_launcher final : public launcher {
     bool     batch_pipe_        = true;   // GGML_GAUDI_BATCH_PIPE=0 disables
     uint32_t batch_region_      = 0;      // region the *next* pass will use
     std::vector<uint64_t> batch_inflight_;  // submitted, not yet waited compute CSs (item 1: N)
+    // R2/R3: the launch queue's depth and the submitted-but-not-retired passes.
+    // Depth 1 keeps exactly one pending pass (the shipped behaviour); depth 2
+    // (GGML_GAUDI_SCAL_PASS_QUEUE on the scal route) submits pass N before
+    // retiring N-1. `batch_inflight_*` below are the entry currently being
+    // retired (loaded from the queue in batch_wait_inflight).
+    pending_pass_queue batch_pending_{ 1 };
+    uint32_t          queue_depth_ = 1;   // GGML_GAUDI_SCAL_PASS_QUEUE (read once)
     uint64_t batch_pass_sram_   = 0;      // this pass's image base (region-selected)
 
     // h667 — the pass's completion-wait target. GGML_GAUDI_BATCH_WAIT=words
@@ -7576,12 +7749,14 @@ class hlthunk_launcher final : public launcher {
     std::unordered_map<uint32_t, uint64_t> batch_last_word_; // h1298: per queue, the last word published this pass
     std::vector<batch_word>  batch_inflight_words_;          // ... of the pass in flight (waited)
     int32_t                  batch_inflight_expected_ = 0;   // the value those words must reach
+    int32_t                  batch_inflight_seq_ = 0;        // R3: the retiring pass's own sequence (reports)
     uint64_t                 word_waits_          = 0;       // census: words waited, total
     // h1297: GGML_GAUDI_MAILBOX_HOST (default on; "0" is off). The closer's signal writes
     // this pass's sequence into `mirror_page_`; the host polls it with a load.
     bool                     batch_mailbox_host_   = false;
     bool                     batch_mirror_closed_  = false;  // the closer is in this pass's chunk list
     bool                     batch_inflight_mirror_ = false; // the in-flight pass carries a closer
+    uint64_t                 batch_inflight_mail_base_ = 0;  // R4: the retiring pass's mailbox slot base (reports)
     bool                     batch_replay_active_  = false;  // pass_cache_replay's chunk list is prebuilt
     // h1317 Item 6: GGML_GAUDI_BATCH_WITNESS adds one signal chunk to the
     // closer's queue (after the tail signals, before the closer wait) that

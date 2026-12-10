@@ -35,6 +35,7 @@
 #include "../gaudi-scal-stream.h"
 #include "../gaudi-scal-tpc-pass.h"
 #include "../gaudi-scal-pass-knobs.h"  // h1327: the scal-pass knobs (read once per process)
+#include "../gaudi-pass-queue.h"       // the pending-pass bookkeeping (depth 2 launch queue)
 #include "../test_stubs/hlthunk_stub_journal.h"
 
 #include <gtest/gtest.h>
@@ -45,8 +46,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <limits>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1969,6 +1972,132 @@ TEST(ScalListCacheHost, EvictionLeavesNoOldGenerationEntry) {
     EXPECT_EQ(cache.find(ma), nullptr);
     EXPECT_EQ(cache.find(mb), nullptr);
     EXPECT_EQ(cache.hits(), 0u);  // the two lookups above did not hit
+}
+
+// ---------------------------------------------------------------------------
+// R11: the pending-pass bookkeeping, device-free. Depth 1 is the shipped
+// one-pass queue; depth 2 is the scal launch queue. These tests pin the four
+// rules the launcher's depth-2 flush relies on: the depth bound (retire the
+// oldest), the range test over EVERY pending pass, retire-all, and the wrap-safe
+// sequence-completion rule (R5).
+// ---------------------------------------------------------------------------
+
+TEST(PassQueueHost, PushThenRetireOldestKeepsTheDepthBound) {
+    pending_pass_queue q(2);
+    EXPECT_EQ(q.depth(), 2u);
+    EXPECT_TRUE(q.empty());
+
+    pending_pass p0;
+    p0.pass_no = 10;
+    EXPECT_FALSE(q.push(std::move(p0)));  // 1 <= 2: within the bound
+    pending_pass p1;
+    p1.pass_no = 11;
+    EXPECT_FALSE(q.push(std::move(p1)));  // 2 <= 2
+    pending_pass p2;
+    p2.pass_no = 12;
+    EXPECT_TRUE(q.push(std::move(p2)));   // 3 > 2: the caller must retire
+    EXPECT_EQ(q.size(), 3u);
+
+    EXPECT_EQ(q.oldest().pass_no, 10u);
+    q.pop_oldest();
+    EXPECT_EQ(q.size(), 2u);
+    EXPECT_EQ(q.oldest().pass_no, 11u);
+    q.pop_oldest();
+    EXPECT_EQ(q.oldest().pass_no, 12u);
+    q.pop_oldest();
+    EXPECT_TRUE(q.empty());
+
+    // Depth 1: one entry, then over.
+    pending_pass_queue one(1);
+    pending_pass       a;
+    a.pass_no = 1;
+    EXPECT_FALSE(one.push(std::move(a)));
+    pending_pass b;
+    b.pass_no = 2;
+    EXPECT_TRUE(one.push(std::move(b)));
+    one.clear();
+    EXPECT_TRUE(one.empty());
+}
+
+TEST(PassQueueHost, RangeTouchingAnyPendingPassIsReported) {
+    pending_pass_queue q(2);
+    pending_pass       a;
+    a.pass_no = 0;
+    a.ranges.push_back({ 0x1000, 0x1100 });
+    q.push(std::move(a));
+    pending_pass b;
+    b.pass_no = 1;
+    b.ranges.push_back({ 0x5000, 0x5100 });
+    q.push(std::move(b));
+
+    // A hit in the OLDER pass, the newer pass and the overlap edges.
+    EXPECT_TRUE(q.touches(0x1080, 0x10));    // inside pass 0
+    EXPECT_TRUE(q.touches(0x5080, 0x10));    // inside pass 1
+    EXPECT_TRUE(q.touches(0x0F00, 0x200));   // straddles pass 0's lo edge
+    EXPECT_TRUE(q.touches(0x50F0, 0x20));    // straddles pass 1's hi edge
+    EXPECT_TRUE(q.touches(0x4000, 0x2000));  // spans both
+    // Half-open rule: hi is exclusive, an adjacent range does not touch.
+    EXPECT_FALSE(q.touches(0x1100, 0x10));
+    EXPECT_FALSE(q.touches(0x5100, 0x10));
+    EXPECT_FALSE(q.touches(0x2000, 0x10));
+    EXPECT_FALSE(q.touches(0x1000, 0));  // a zero-length access touches nothing
+
+    q.pop_oldest();  // pass 0 retired: its range is no longer reported
+    EXPECT_FALSE(q.touches(0x1080, 0x10));
+    EXPECT_TRUE(q.touches(0x5080, 0x10));
+}
+
+TEST(PassQueueHost, RetireAllEmptiesEveryPendingPass) {
+    pending_pass_queue q(2);
+    pending_pass       a;
+    a.pass_no = 7;
+    q.push(std::move(a));
+    pending_pass b;
+    b.pass_no = 8;
+    q.push(std::move(b));
+    EXPECT_EQ(q.size(), 2u);
+
+    size_t retired = 0;
+    while (!q.empty()) {
+        const pending_pass & p = q.oldest();
+        EXPECT_EQ(p.pass_no, 7u + retired);  // oldest first
+        q.pop_oldest();
+        retired++;
+    }
+    EXPECT_EQ(retired, 2u);
+    EXPECT_TRUE(q.empty());
+    EXPECT_FALSE(q.touches(0, 0xFFFFFFFFull));
+}
+
+TEST(PassQueueHost, SequenceCompletionIsReachedOrPassed) {
+    // Exact, ahead by one, behind by one.
+    EXPECT_TRUE(pending_pass_queue::completed(5, 5));
+    EXPECT_TRUE(pending_pass_queue::completed(6, 5));
+    EXPECT_TRUE(pending_pass_queue::completed(100, 5));
+    EXPECT_FALSE(pending_pass_queue::completed(4, 5));
+    EXPECT_FALSE(pending_pass_queue::completed(0, 5));
+    // The constant-flag protocol's target (1): a 0 has not reached it.
+    EXPECT_FALSE(pending_pass_queue::completed(0, 1));
+    EXPECT_TRUE(pending_pass_queue::completed(1, 1));
+    // The host page may show a NEWER pass's sequence, which implies the older
+    // target is complete.
+    EXPECT_TRUE(pending_pass_queue::completed(11, 10));
+}
+
+TEST(PassQueueHost, SequenceCompletionHandlesTheWrap) {
+    const int32_t max = std::numeric_limits<int32_t>::max();
+    const int32_t min = std::numeric_limits<int32_t>::min();
+    // target = INT32_MAX, observed = the next sequence (wrapped to INT32_MIN).
+    EXPECT_TRUE(pending_pass_queue::completed(min, max));
+    // target = INT32_MAX, observed one BEHIND must not complete.
+    EXPECT_FALSE(pending_pass_queue::completed(max - 1, max));
+    // target = INT32_MIN, observed = INT32_MIN + 1 (ahead).
+    EXPECT_TRUE(pending_pass_queue::completed(min + 1, min));
+    // target wrapped just past INT32_MAX: observed a few steps into the new
+    // cycle is ahead, and completes.
+    EXPECT_TRUE(pending_pass_queue::completed(min + 5, max));
+    // ... but an observed 2^30 behind is still "behind" (the modular window).
+    EXPECT_FALSE(pending_pass_queue::completed(0, (int32_t) 0x40000001));
 }
 
 }  // namespace

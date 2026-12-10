@@ -215,6 +215,29 @@ class scal_pass_knobs {
         });
     }
 
+    // h1331/R2: GGML_GAUDI_SCAL_PASS_QUEUE, the launch queue's depth on the
+    // scal pass route. `1` (unset, empty, or exactly "1") is today's behaviour:
+    // retire the previous pass before submitting the next one. `2` submits
+    // pass N before retiring N-1, with at most two passes in flight, and forces
+    // the per-launch barrier bracket on every program. Any other value is a
+    // named warning and 1.
+    uint32_t queue_depth() {
+        return read(queue_depth_, []() -> uint32_t {
+            const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_QUEUE");
+            if (v == nullptr || v[0] == '\0') {
+                return 1;
+            }
+            char *              end = nullptr;
+            const unsigned long d   = std::strtoul(v, &end, 0);
+            if (end != v && end != nullptr && *end == '\0' && (d == 1 || d == 2)) {
+                return (uint32_t) d;
+            }
+            GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: ignoring GGML_GAUDI_SCAL_PASS_QUEUE='%s' (want 1 or 2); "
+                          "keeping depth 1\n", v);
+            return 1;
+        });
+    }
+
     // Test-only: re-read every value from the environment.
     // No production caller invokes it.
     void reset() {
@@ -229,6 +252,7 @@ class scal_pass_knobs {
         list_cache_cfg_ = {};
         timing_         = {};
         trace_          = {};
+        queue_depth_    = {};
         load();
     }
 
@@ -249,6 +273,7 @@ class scal_pass_knobs {
         (void) list_cache_cfg();
         (void) timing();
         (void) trace();
+        (void) queue_depth();
     }
 
     template <typename T> struct once {
@@ -275,6 +300,7 @@ class scal_pass_knobs {
     once<scal_list_cache_cfg> list_cache_cfg_;
     once<bool>                timing_;
     once<bool>                trace_;
+    once<uint32_t>            queue_depth_;
 };
 
 }  // namespace ggml::gaudi

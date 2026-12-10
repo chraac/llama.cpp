@@ -41,6 +41,7 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-scal-stream.h
     gaudi-scal-tpc-pass.h
     gaudi-scal-pass-knobs.h
+    gaudi-pass-queue.h  # the pending-pass bookkeeping (GGML_GAUDI_SCAL_PASS_QUEUE)
     gaudi-ops-knobs.h  # h1327: the dispatch knobs, read in the constructor
     gaudi-backend-knobs.h  # h1327: the backend's claim and route knobs
     gaudi-session-knobs.h  # h1327: the session, stream and launcher knobs
