@@ -37163,6 +37163,7 @@ int rung_operand_bw(const char * mode) {
             case 3: form = "vendor_wait"; break;
             case 4: form = "vendor_op"; break;
             case 5: form = "vendor_init"; break;
+            case 6: form = "vendor_init_pf"; break;
             default: form = "?"; break;
         }
     }

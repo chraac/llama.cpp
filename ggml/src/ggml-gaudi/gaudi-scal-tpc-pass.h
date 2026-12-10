@@ -79,14 +79,15 @@ namespace ggml::gaudi {
 constexpr uint32_t SCAL_PASS_CHUNK_BEGINS_ROUND = 1u << 0;
 
 // h1326 Item 1: this chunk's command buffer was built with the vendor
-// icache-prefetch prefix. Under the vendor_init launch form only the first
-// program on each TPC engine in a pass carries that prefix (see
-// tpc::build_program in gaudi-tpc-desc.h), so two otherwise identical chunk
-// arrays can name CBs with different prefix layouts. The launcher sets this bit
-// from the per-chunk record it keeps while building the pass; the list cache
-// folds the whole flag word into its key, so a cached list is only served when
-// every CB it references has the same prefix layout. It is set ONLY under form
-// 5, so every other form's chunk flags, keys and bytes are unchanged.
+// icache-prefetch prefix. Under the per-engine init launch forms (vendor_init /
+// vendor_init_pf) only the first program on each TPC engine in a pass carries
+// that prefix (see tpc::build_program in gaudi-tpc-desc.h), so two otherwise
+// identical chunk arrays can name CBs with different prefix layouts. The
+// launcher sets this bit from the per-chunk record it keeps while building the
+// pass; the list cache folds the whole flag word into its key, so a cached list
+// is only served when every CB it references has the same prefix layout. It is
+// set ONLY under the per-engine init forms (vendor_init / vendor_init_pf), so
+// every other form's chunk flags, keys and bytes are unchanged.
 constexpr uint32_t SCAL_PASS_CHUNK_PREFIXED = 1u << 1;
 
 // One launcher chunk, the same triple submit_at_group takes: the command
@@ -108,8 +109,8 @@ struct scal_pass_chunk {
 // device-free: the launcher calls it on the live arrays and the host test calls
 // it to prove a stored-and-restored record produces the same flags (and hence
 // the same list-cache key) as the build that stored it. The caller passes a
-// null/empty `prefixed_at` for every launch form except vendor_init, so those
-// forms never get the bit.
+// null/empty `prefixed_at` for every launch form except the per-engine init
+// forms (vendor_init / vendor_init_pf), so those forms never get the bit.
 inline void scal_pass_chunk_apply_flags(scal_pass_chunk * chunks, size_t n,
                                         const uint32_t * wait_at, size_t n_wait,
                                         const uint32_t * prefixed_at, size_t n_prefixed) {

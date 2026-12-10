@@ -340,8 +340,8 @@ class prepared_pass_table {
         // with the pass so a replay carries the same merge flags.
         std::vector<uint32_t>               wait_at;
         // h1326 Item 1: indices into `chunks` of the chunks whose CB was built
-        // with the vendor icache prefix (vendor_init form only). Stored with the
-        // pass for the same reason as wait_at: a replay recomputes the submit
+        // with the vendor icache prefix (per-engine init forms only). Stored with
+        // the pass for the same reason as wait_at: a replay recomputes the submit
         // chunks and their list-cache key from this record, and without the flag
         // it could be served a list built for another prefix layout.
         std::vector<uint32_t>               prefixed_at;
@@ -583,9 +583,12 @@ class hlthunk_launcher final : public launcher {
         }
         // h1326 Item 1: resolve the launch form ONCE here, after the default is
         // armed (the first tpc_launch_form() call prints the engagement line).
-        // Only vendor_init (5) adds the per-engine prefetch tracking; the value
-        // is read again nowhere on the build path.
-        launch_form_ = tpc::tpc_launch_form().form;
+        // Only the per-engine init forms (vendor_init 5 / vendor_init_pf 6) add
+        // the prefetch tracking; the value is read again nowhere on the build
+        // path. h1331: one bool decides every per-engine site below, so form 6
+        // can never be silently skipped by a `== 5` comparison.
+        launch_form_           = tpc::tpc_launch_form().form;
+        launch_form_is_init_   = tpc::tpc_launch_form_is_init_form(launch_form_);
         // R2/R9/R10: the scal pass's launch-queue depth, read ONCE here (the
         // scal-pass knob class's constructor). `1` is today's behaviour; `2`
         // submits pass N before retiring N-1 on the scal route. The queue only
@@ -1361,7 +1364,7 @@ class hlthunk_launcher final : public launcher {
             // chunks of a graph are identical for every pass (L10, one entry).
             // h1326 Item 1: a pass starts here, so the per-engine "already
             // prefetched" set is cleared before the first program is built.
-            if (launch_form_ == 5) {
+            if (launch_form_is_init_) {
                 tpc::tpc_prefetch_pass_begin();
             }
         }
@@ -1997,12 +2000,13 @@ class hlthunk_launcher final : public launcher {
                 // ne1 = 2/4/7/42) and do not in decode; either way an aliased
                 // key costs this compare, then a miss.
                 // h1326 Item 1: the build-skip cache stores bytes that do not
-                // depend on the per-engine prefix decision, so under vendor_init
-                // a hit could return a prefixed program where a plain one (or
-                // vice versa) is required. It is opt-in anyway; disable it while
-                // this form is active so the per-engine set stays authoritative.
+                // depend on the per-engine prefix decision, so under the init
+                // forms a hit could return a prefixed program where a plain one
+                // (or vice versa) is required. It is opt-in anyway; disable it
+                // while either init form is active so the per-engine set stays
+                // authoritative.
                 const bool cache_on = build_cache_on && batch_op_delay_ == 0 &&
-                                      !(batch_ && launch_form_ == 5);
+                                      !(batch_ && launch_form_is_init_);
                 cb_key_rec      key_rec;
                 uint64_t        key           = 0;
                 const built_cb * hit          = nullptr;
@@ -2055,19 +2059,19 @@ class hlthunk_launcher final : public launcher {
                     if (batch_ && batch_op > 0 && batch_op_delay_ != 0) {
                         prog.wait(batch_op_delay_, 0, 0, cb::barrier::none);
                     }
-                    // h1326 Item 1 (vendor_init): ONE program template serves
-                    // every partition of this op, and the prefix is identical for
-                    // every engine (same kernel VA). The template carries the
-                    // prefix iff ANY of the op's partition engines is still
-                    // unseen this pass; a prefix on an already-prefetched engine
-                    // is the vendor form's cost, never a card hazard, so this
-                    // conservative rule can never leave a first-on-engine program
-                    // unprefixed. Every partition engine is then marked so later
-                    // ops see them (and the common uniform-engine pass emits the
-                    // prefix exactly once per engine, on the first op that names
-                    // it). A non-batch launch keeps the per-program prefix.
+                    // h1326 Item 1 (vendor_init/vendor_init_pf): ONE program
+                    // template serves every partition of this op, and the prefix
+                    // is identical for every engine (same kernel VA). The template
+                    // carries the prefix iff ANY of the op's partition engines is
+                    // still unseen this pass; a prefix on an already-prefetched
+                    // engine is the vendor form's cost, never a card hazard, so
+                    // this conservative rule can never leave a first-on-engine
+                    // program unprefixed. Every partition engine is then marked so
+                    // later ops see them (and the common uniform-engine pass emits
+                    // the prefix exactly once per engine, on the first op that
+                    // names it). A non-batch launch keeps the per-program prefix.
                     uint32_t op_engine = tpc::tpc_engine_none;
-                    if (batch_ && launch_form_ == 5) {
+                    if (batch_ && launch_form_is_init_) {
                         for (const partition & p : part_list) {
                             if (!tpc::tpc_prefetch_pass_slot().contains(p.qid)) {
                                 op_engine = p.qid;  // build_program claims it -> prefix
@@ -2081,7 +2085,7 @@ class hlthunk_launcher final : public launcher {
                     lay = tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
                                              /*exec_eng_barrier*/ true, tpc::tpc_cmd_from_knob,
                                              tpc::program_role::op, op_engine);
-                    if (batch_ && launch_form_ == 5) {
+                    if (batch_ && launch_form_is_init_) {
                         for (const partition & p : part_list) {
                             tpc::tpc_prefetch_pass_slot().mark(p.qid);
                         }
@@ -3313,10 +3317,13 @@ class hlthunk_launcher final : public launcher {
     // CS. OFF (unset/empty/exactly "0") leaves the submit path byte-identical.
     bool     scal_pass_on_   = false;
     // h1326 Item 1: the resolved launch form, read ONCE at init (after the
-    // scal-pass default is armed) so no launch or pass re-derives it. Only 5
-    // (vendor_init) turns on the per-engine prefetch tracking; every other form
-    // keeps its bytes and adds no lookup.
-    uint32_t launch_form_    = 0;
+    // scal-pass default is armed) so no launch or pass re-derives it. Only the
+    // per-engine init forms (5 vendor_init, 6 vendor_init_pf) turn on the
+    // per-engine prefetch tracking; every other form keeps its bytes and adds no
+    // lookup. `launch_form_is_init_` is the single boolean every per-engine site
+    // reads -- never a `launch_form_ == 5` comparison, which would skip form 6.
+    uint32_t launch_form_          = 0;
+    bool     launch_form_is_init_  = false;
     bool                              order_fence_    = false;  // S26: fence gate instead of the wait chunk
     bool                              order_so_move_  = false;  // S26 §16 probe: move only so.addr
     bool                              order_fence_nowait_ = false;  // S26 probe: arm but do not wait
@@ -3489,10 +3496,10 @@ class hlthunk_launcher final : public launcher {
     // words after the publish chunks) and is deliberately not listed here.
     std::vector<uint32_t>               batch_wait_at_;
     // h1326 Item 1: the indices (into batch_chunks_) of the chunks whose CB was
-    // built with the vendor icache prefix. Populated ONLY under launch form 5
-    // (vendor_init); every other form leaves it empty and pays one bool check
-    // per chunk push. scal_pass_submit_chunks turns these into
-    // SCAL_PASS_CHUNK_PREFIXED flags so the list-cache key distinguishes the
+    // built with the vendor icache prefix. Populated ONLY under the per-engine
+    // init forms (vendor_init / vendor_init_pf); every other form leaves it empty
+    // and pays one bool check per chunk push. scal_pass_submit_chunks turns these
+    // into SCAL_PASS_CHUNK_PREFIXED flags so the list-cache key distinguishes the
     // prefix layout; the prepared-pass record stores it for a replay.
     std::vector<uint32_t>               batch_prefixed_at_;
     hlthunk_session::staging_buffer     batch_stage_{};
@@ -4785,7 +4792,7 @@ class hlthunk_launcher final : public launcher {
     // chunk is noted; a data-only push (qid == UINT32_MAX) adds none, and a
     // refusal is not a chunk.
     void batch_note_prefixed(size_t before, bool prefixed) {
-        if (prefixed && launch_form_ == 5 && batch_chunks_.size() == before + 1) {
+        if (prefixed && launch_form_is_init_ && batch_chunks_.size() == before + 1) {
             batch_prefixed_at_.push_back((uint32_t) before);
         }
     }
@@ -6969,10 +6976,11 @@ class hlthunk_launcher final : public launcher {
         // launcher kept as they were pushed. Nothing about a chunk's bytes or its
         // position in this array changes; the default `split` rounding ignores
         // the flags, and `merge` uses them to open a list at each wait.
-        // h1326 Item 1: under vendor_init also mark every chunk whose CB was
-        // built with the icache prefix. Every other form passes an empty list,
-        // so its flags (and therefore its list-cache keys) are unchanged.
-        const uint32_t * prefixed = (launch_form_ == 5 && !batch_prefixed_at_.empty())
+        // h1326 Item 1: under the init forms (vendor_init/vendor_init_pf) also
+        // mark every chunk whose CB was built with the icache prefix. Every
+        // other form passes an empty list, so its flags (and therefore its
+        // list-cache keys) are unchanged.
+        const uint32_t * prefixed = (launch_form_is_init_ && !batch_prefixed_at_.empty())
                                         ? batch_prefixed_at_.data()
                                         : nullptr;
         scal_pass_chunk_apply_flags(chunks.data(), chunks.size(), batch_wait_at_.data(),
