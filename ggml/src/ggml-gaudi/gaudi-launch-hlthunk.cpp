@@ -2599,14 +2599,25 @@ class hlthunk_launcher final : public launcher {
     // would for a built pass.
     //
     // Every knob whose per-pass state lives OUTSIDE the chunk list disables the
-    // replay: the per-pass mailbox ring (mail_pos() != 0 would move every word),
-    // the word-drain wait unless PASS_CACHE_WORDS carries the word list through
+    // replay: the per-pass mailbox ring when the pass has no fixed slot, the
+    // word-drain wait unless PASS_CACHE_WORDS carries the word list through
     // the entry (h1294), the S26 fence and driver carriers (per-pass arm CBs,
     // launch indices, wait points), and the diagnostics that append state of
     // their own. All are off on the shipped decode path.
+    //
+    // The ring-words refusal is about the SLOT: with the ring on, mail_pos()
+    // moves per pass and the chunk CBs bake that pass's mailbox word (and
+    // sequence-word) addresses, so a stored chunk list is valid only for the
+    // slot layout it was built in. Depth 1 has no per-pass slot state to key on,
+    // so it keeps the flat-mailbox requirement exactly as shipped. Depth 2 gives
+    // each pass a slot by parity (batch_mail_slot) and keys the stored pass by
+    // the graph's start slot (pass_cache_slot_key), so a replay can only select
+    // an entry built in the same slot layout -- see pass_cache_replay(),
+    // pass_cache_store() and pass_cache_words_pure().
     bool pass_cache_on() const override {
+        const bool mailbox_flat = !batch_ring_words_ || queue_depth_ > 1;
         return pass_cache_on_ && batch_ && batch_ready_ && img_arena_ && arena_ready_ &&
-               !batch_ring_words_ && (!batch_wait_words_ || pass_cache_words_on_) &&
+               mailbox_flat && (!batch_wait_words_ || pass_cache_words_on_) &&
                !batch_flush_each_ &&
                !publish_witness_ && !claim_scoped_drain_ && !order_fence_ && !order_drv_wait_ &&
                !order_wdump_on();
@@ -2616,6 +2627,12 @@ class hlthunk_launcher final : public launcher {
         pass_cache_key_ = 0;
         pass_cache_words_.clear();
         pass_cache_flushes_ = 0;
+        // L10 under the launch queue: the slot the graph's FIRST pass will run
+        // in, fixed now (batch_passes_ is the next pass number; a pass's slot is
+        // its parity, batch_mail_slot). The graph key is salted with it, so pass
+        // i is stored and replayed in slot (pass0 + i) & 1. Depth 1 records 0 and
+        // the key is unchanged.
+        pass_cache_pass0_ = batch_passes_;
         // L10 multi-pass: this graph's finished passes are staged here as each
         // flush completes, then committed as one ordered entry by the flush that
         // closes an armed store. Drop anything half-staged from the last graph.
@@ -2717,21 +2734,30 @@ class hlthunk_launcher final : public launcher {
     }
 
     // h1294: a stored word list is replayable only if every word is a pure
-    // function of the node list. The mailbox geometry fixes each VA as
-    // mail_va_ + op*batch_max_slots*4 + part*4, which needs mail_pos()==0 (the
+    // function of the node list. Under the flat mailbox (depth 1) each word VA
+    // is mail_va_ + op*batch_max_slots*4 + part*4, which needs mail_pos()==0 (the
     // arena's flat slot; pass_cache_on also requires it) and no publish witness
-    // (so_addr). A list that fails any check is refused, never replayed.
+    // (so_addr). Under the launch queue (depth 2) the mailbox ring is on and each
+    // pass's words live in its parity slot: pass i was built at pass number
+    // pass_cache_pass0_ + i, so its VAs must fall inside that slot's window, and
+    // the replayed pass (same start parity, because the key carries it) runs in
+    // the same slot. A list that fails any check is refused, never replayed.
     bool pass_cache_words_pure(const std::vector<prepared_pass_table::pass> & passes) const {
-        if (mail_pos() != 0 || publish_witness_) {
+        if (publish_witness_) {
             return false;
         }
-        const uint64_t base = mail_va_;
-        const uint64_t end  = mail_va_ + (uint64_t) mail_ring() * batch_max_ops * batch_max_slots *
-                                  (uint64_t) sizeof(int32_t);
-        for (const auto & p : passes) {
+        // One mailbox slot's word span, shared by the word ring and the parity
+        // slot geometry (mail_pos() * batch_max_ops * batch_max_slots * 4).
+        const uint64_t slot_bytes =
+            (uint64_t) batch_max_ops * batch_max_slots * (uint64_t) sizeof(int32_t);
+        for (size_t i = 0; i < passes.size(); i++) {
+            const prepared_pass_table::pass & p = passes[i];
             if (p.ops != 0 && p.words.empty()) {
                 return false;  // a pass with ops must have published its words
             }
+            const uint32_t slot = batch_mail_slot(queue_depth_, pass_cache_pass0_ + i);
+            const uint64_t base = mail_va_ + (uint64_t) slot * slot_bytes;
+            const uint64_t end  = base + slot_bytes;
             for (const batch_word & w : p.words) {
                 if (w.so_addr != 0 || w.op >= batch_max_ops || w.part >= batch_max_slots) {
                     return false;
@@ -2748,13 +2774,20 @@ class hlthunk_launcher final : public launcher {
         if (!pass_cache_on() || batch_ops_ != 0 || !batch_chunks_.empty()) {
             return 1;  // not at a graph boundary: never replay over a live build
         }
+        // L10 under the launch queue: the graph key names the node list, not the
+        // mailbox layout. Salt it with the slot this graph's first pass will run
+        // in (pass_cache_pass0_, fixed at graph_begin) so the lookup selects only
+        // an entry built in the same slot layout -- the stored chunk CBs and the
+        // stored word VAs bake that slot.
+        const uint64_t table_key =
+            pass_cache_slot_key(key, batch_mail_slot(queue_depth_, pass_cache_pass0_));
         // The whole verdict is the table's: arena window, then the repack
         // generation (a plane created or freed since the entry was built makes
         // a chunk VA name a different plane), then the word record (the key is
         // a candidate, the record is the verdict), then every chunk of every
         // pass still inside the live arena.
         const prepared_pass_table::entry * hit = pass_cache_.find(
-            key, words, arena_resets_, arena_sram_va_, gaudi_repack_generation(),
+            table_key, words, arena_resets_, arena_sram_va_, gaudi_repack_generation(),
             arena_sram_va_, (size_t) arena_used_);
         if (hit != nullptr) {
             // h1294: never replay a hit whose word list the word wait cannot
@@ -2788,6 +2821,7 @@ class hlthunk_launcher final : public launcher {
             for (size_t i = 0; i < npass; i++) {
                 while (fi < nfill && hit->fills[fi].pass_ordinal == (uint32_t) i) {
                     if (!replay_fill(hit->fills[fi])) {
+                        batch_replay_active_ = false;
                         return -1;
                     }
                     fi++;
@@ -2799,8 +2833,17 @@ class hlthunk_launcher final : public launcher {
                 batch_ranges_ = p.ranges;  // S20: a host copy still drains this pass
                 batch_ops_    = p.ops;
                 arena_pass0_  = arena_used_;  // a prepared pass appends no arena bytes
+                // R4: the pass's sequence word lives in its own slot. The build
+                // chose it at pass start (launch(), batch_seq_slot_va); a replay
+                // skips that, so choose it here for the pass batch_flush() is
+                // about to publish. batch_passes_ is this pass's number and the
+                // key guarantees its parity matches the stored layout.
+                if (queue_depth_ > 1) {
+                    batch_wait_va_ = batch_seq_slot_va((uint32_t) (batch_passes_ & 1u));
+                }
                 const int rc = (i + 1 < npass) ? batch_flush() : end_graph();
                 if (rc != 0) {
+                    batch_replay_active_ = false;
                     return -1;
                 }
             }
@@ -2810,6 +2853,7 @@ class hlthunk_launcher final : public launcher {
             // run it after the graph rather than drop it silently).
             while (fi < nfill) {
                 if (!replay_fill(hit->fills[fi])) {
+                    batch_replay_active_ = false;
                     return -1;
                 }
                 fi++;
@@ -2862,7 +2906,13 @@ class hlthunk_launcher final : public launcher {
             g_l10.repack++;
             return;
         }
-        pass_cache_key_   = key;
+        // L10 under the launch queue: store under the same slot-salted key the
+        // lookup will use, so both parities can each keep one entry per graph.
+        // pass_cache_pass0_ is this graph's first pass number (set at
+        // graph_begin), so pass i's slot is batch_mail_slot(pass0 + i), matching
+        // the layout its chunk CBs and word VAs baked. Depth 1 salts with 0 and
+        // the key is unchanged.
+        pass_cache_key_   = pass_cache_slot_key(key, batch_mail_slot(queue_depth_, pass_cache_pass0_));
         pass_cache_words_ = std::move(words);
     }
 
@@ -4377,9 +4427,17 @@ class hlthunk_launcher final : public launcher {
                 // bracket. An unconditional fprintf (the text/bench gates run
                 // untraced, where GGML_LOG_INFO is suppressed); the `[gaudi-`
                 // tag keeps cli_text_diff from reading it as generated text.
+                // R7: it also states whether L10 is on, so a run can be checked
+                // for the prepared-pass cache under the queue. `pass_cache_on_`
+                // is the knob; under depth 2 the slot-keyed layout is now legal,
+                // so an armed knob means L10 runs (the runtime readiness bits --
+                // arena, word wait -- are the ones this block just required).
                 fprintf(stderr,
                         "[gaudi-scal-pass] launch queue depth 2 engaged: the per-launch barrier bracket "
-                        "is forced on every program (GGML_GAUDI_SCAL_PASS_QUEUE=2)\n");
+                        "is forced on every program (GGML_GAUDI_SCAL_PASS_QUEUE=2); "
+                        "L10 %s\n",
+                        pass_cache_on_ ? "pass cache ON (slot-keyed, one entry per graph per parity)"
+                                       : "pass cache OFF (GGML_GAUDI_PASS_CACHE unset/0)");
             }
         }
         // pass size: a decode token is ~440 ops and each pass costs ~220 us of
@@ -7352,8 +7410,9 @@ class hlthunk_launcher final : public launcher {
             pp.ranges.swap(batch_ranges_);
             batch_ranges_.clear();
             // L10: capture this pass's ranges and words before a retire empties
-            // the entry. (L10 is OFF under depth 2: pass_cache_on() requires
-            // !batch_ring_words_, and depth 2 forces the ring words on.)
+            // the entry. (Under depth 2 the pass is in its parity slot; the store
+            // is keyed by that same slot layout, so the captured words carry the
+            // addresses the replay will expect.)
             if (pass_cache_stage_eligible_) {
                 pass_cache_ranges_cur_ = pp.ranges;
                 pass_cache_words_cur_  = pp.words;
@@ -7874,6 +7933,7 @@ class hlthunk_launcher final : public launcher {
     prepared_pass_table   pass_cache_;
     uint64_t              pass_cache_key_   = 0;      // store armed for this key (0 = none)
     std::vector<uint64_t> pass_cache_words_;          // ... and its record
+    uint64_t              pass_cache_pass0_ = 0;      // pass number of this graph's first pass (L10 slot)
     uint32_t              pass_cache_flushes_ = 0;    // batch_flush() calls this graph
     uint64_t              pass_cache_gen_begin_ = 0;  // repack generation at graph entry
     // L10 multi-pass: this graph's finished passes, staged at each flush and

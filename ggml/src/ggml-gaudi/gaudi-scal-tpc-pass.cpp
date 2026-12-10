@@ -811,6 +811,16 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
     if (chunks == nullptr) {
         n = 0;
     }
+    // The chunk VAs are part of the material because the built LIST bytes embed
+    // them (each dispatch names its CB's address); a cached list is only valid
+    // for the exact addresses it was built from. A call site that rebuilds its
+    // chunks each pass therefore only caches while those addresses are stable.
+    // The launcher's CB arena is append-only and reset when full, so a rebuilt
+    // multi-op pass moves its cb_va set whenever the arena churns; the prepared
+    // pass (L10) is the layer that keeps a chunk list -- and hence this key --
+    // fixed across tokens. This is why L10 OFF under the depth-2 queue measured
+    // ~8 % list hits on the product carrier (cb_va churn) while L10 ON holds
+    // (the stored chunk list is reused, so no arena append and no key change).
     m.reserve(m.size() + 8 + 8 + 28 + n * 20);
     put_u64_bytes(&m, (uint64_t) n);                                 // length first: mixed in
     put_u64_bytes(&m, recipe_base);

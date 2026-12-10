@@ -49,6 +49,7 @@
 #include <limits>
 #include <string>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -2159,6 +2160,63 @@ TEST(PassQueueHost, SequenceCompletionHandlesTheWrap) {
     EXPECT_TRUE(pending_pass_queue::completed(min + 5, max));
     // ... but an observed 2^30 behind is still "behind" (the modular window).
     EXPECT_FALSE(pending_pass_queue::completed(0, (int32_t) 0x40000001));
+}
+
+// ---------------------------------------------------------------------------
+// R2/R8: L10 under the launch queue, device-free. The prepared-pass table key
+// is the backend's node-list fold salted by the slot of the graph's FIRST pass
+// (batch_mail_slot at graph entry). A graph therefore has at most two entries --
+// one per start parity -- and a replay selects the entry built at the parity it
+// will run in, which is the parity whose chunk CBs and word VAs it bakes.
+// ---------------------------------------------------------------------------
+
+TEST(PassCacheSlotKeyHost, SlotZeroIsTheGraphKey) {
+    // Depth 1, and every even start under depth 2, keep the unsalted key bit for
+    // bit: the shipped flat mailbox is unchanged.
+    const uint64_t keys[] = { 0ull, 1ull, 0xdeadbeefull, 0x00c0ffee12345678ull, ~0ull };
+    for (uint64_t k : keys) {
+        EXPECT_EQ(pass_cache_slot_key(k, 0), k) << "graph key " << k;
+    }
+}
+
+TEST(PassCacheSlotKeyHost, TheTwoParitySlotsNeverCollide) {
+    // For one graph key the two parity slots map to different table keys, so a
+    // lookup cannot select the other slot's entry. XOR with a fixed odd constant
+    // is a bijection per slot.
+    for (uint64_t k = 0; k < 4096; k++) {
+        const uint64_t k0 = pass_cache_slot_key(k, batch_mail_slot(2, 0));
+        const uint64_t k1 = pass_cache_slot_key(k, batch_mail_slot(2, 1));
+        EXPECT_NE(k0, k1) << "graph key " << k;
+    }
+    // Depth 1 has exactly one slot, so every pass keeps the key unchanged.
+    for (uint64_t pass = 0; pass < 8; pass++) {
+        EXPECT_EQ(pass_cache_slot_key(0x1234ull, batch_mail_slot(1, pass)), 0x1234ull)
+            << "pass " << pass;
+    }
+}
+
+TEST(PassCacheSlotKeyHost, AGraphHasAtMostTwoEntriesSelectedByParity) {
+    // Model the table's selection: one entry per (graph, start slot). Two builds
+    // of the same graph, one starting at each parity, fill both slots.
+    std::unordered_map<uint64_t, int> table;  // salted key -> entry id
+    const uint64_t graph = 0xabc0000000001234ull;
+    table[pass_cache_slot_key(graph, batch_mail_slot(2, 0))] = 10;
+    table[pass_cache_slot_key(graph, batch_mail_slot(2, 1))] = 11;
+    EXPECT_EQ(table.size(), 2u);  // at most two entries per graph
+
+    // A replay at start parity p selects exactly the entry built at parity p.
+    for (uint64_t start = 0; start < 8; start++) {
+        const uint64_t k = pass_cache_slot_key(graph, batch_mail_slot(2, start));
+        ASSERT_EQ(table.count(k), 1u) << "start " << start;
+        EXPECT_EQ(table[k], (start & 1u) ? 11 : 10) << "start " << start;
+    }
+
+    // A DIFFERENT graph never selects either entry (the graph fold is the base).
+    const uint64_t other = graph ^ 1ull;
+    for (uint64_t start = 0; start < 2; start++) {
+        EXPECT_EQ(table.count(pass_cache_slot_key(other, batch_mail_slot(2, start))), 0u)
+            << "start " << start;
+    }
 }
 
 }  // namespace

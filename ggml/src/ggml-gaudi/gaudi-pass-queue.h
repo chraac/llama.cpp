@@ -103,6 +103,23 @@ inline uint32_t batch_mail_slot(uint32_t queue_depth, uint64_t pass_no) {
     return queue_depth > 1 ? (uint32_t) (pass_no & 1u) : 0u;
 }
 
+// L10 under the launch queue: fold the pass's mailbox slot into the prepared-pass
+// table key. A stored chunk list bakes its pass's mailbox word addresses (and the
+// sequence-word address), so it is only valid for the slot layout it was built
+// in. The graph key the backend folds from the node list does not name a slot, so
+// the launcher salts it with the slot of the graph's FIRST pass (batch_mail_slot
+// at graph entry); pass i then runs in slot (first + i) & 1 under either layout.
+// A graph therefore has at most two table entries, one per start parity, and a
+// replay only ever selects the entry built at the parity it will run in.
+//
+// Slot 0 is the identity, so depth 1 (and an even start under depth 2) keeps the
+// unsalted key bit for bit. Slot 1 XORs a fixed odd constant: for a fixed slot
+// XOR is a bijection, so two slots never collide for the same graph key. Standard
+// library only; the host tests exercise it without a device.
+inline uint64_t pass_cache_slot_key(uint64_t graph_key, uint32_t slot) {
+    return graph_key ^ ((uint64_t) slot * 0x9E3779B97F4A7C15ull);
+}
+
 // The bounded FIFO of pending passes. `push` appends; the caller retires the
 // oldest until `size() <= depth()`. Depth 1 is the shipped behaviour: push one,
 // retire it before the next submission. Depth 2 is the scal launch queue.
