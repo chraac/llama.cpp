@@ -1002,12 +1002,12 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // (the ECB area is a fixed shared control, not sized for a cache). OFF is
     // today's path byte for byte.
     scal_list_cache_cfg cfg = scal_pass_knobs::instance().list_cache_cfg();
-    // h1326 Item 1: the cache stays ACTIVE under the per-engine init launch
-    // forms (vendor_init / vendor_init_pf). The prefix layout is carried in every
-    // chunk's flags (SCAL_PASS_CHUNK_PREFIXED, from tpc::program_layout::prefixed)
-    // and the key material folds the whole flag word in, so a cached list is only
-    // served when every CB it references has the same prefix layout. No form is
-    // special-cased here: the launcher only sets the bit under the init forms.
+    // h1326 Item 1: the cache stays ACTIVE under the vendor_init launch form.
+    // The prefix layout is carried in every chunk's flags
+    // (SCAL_PASS_CHUNK_PREFIXED, from tpc::program_layout::prefixed) and the key
+    // material folds the whole flag word in, so a cached list is only served
+    // when every CB it references has the same prefix layout. No form is
+    // special-cased here: the launcher only sets the bit under form 5.
     bool       cache_active     = scal_list_cache_active(cfg.on, home);
     // R8: the list home is split into one region per possible in-flight pass.
     // Depth 1 uses one slot at offset 0, so every address and staged byte is

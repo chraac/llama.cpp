@@ -268,11 +268,10 @@ struct program_layout {
     uint32_t bulk  = 0;  // CB offset of descriptor byte 4 (every other desc byte)
     // h1326: did THIS program carry the vendor icache-prefetch prefix? True for
     // every vendor form's program when the class still has the 0x10 bit, and
-    // (under vendor_init / vendor_init_pf) only for the program that is first on
-    // its engine in the pass. It is the per-program fact the launcher records in
-    // the chunk's scal_pass_chunk flags so a cached list is only served for a
-    // matching prefix layout. Default-initialised, so every pre-h1326 caller is
-    // unchanged.
+    // (under vendor_init) only for the program that is first on its engine in
+    // the pass. It is the per-program fact the launcher records in the chunk's
+    // scal_pass_chunk flags so a cached list is only served for a matching
+    // prefix layout. Default-initialised, so every pre-h1326 caller is unchanged.
     bool     prefixed = false;
 
     // descriptor-relative offsets of the per-partition words
@@ -404,16 +403,16 @@ inline constexpr uint32_t tpc_cmd_from_knob = 0xFFFFFFFFu;
 enum class program_role : uint8_t { op = 0, sync = 1 };
 
 // h1326 Item 1: the per-pass record of which TPC engines have already received
-// the vendor icache-prefetch prefix. Under the vendor_init / vendor_init_pf
-// launch forms (5/6) the prefix is the head of each engine's FIRST program in a
-// pass and omitted on every later program on that engine, so a program with no
-// prefix can never be first on its engine. The launcher clears the set when a
-// pass starts (tpc_prefetch_pass_begin) and threads each chunk's launch queue id
-// into build_program; build_program claims the engine. The slot is process-wide
+// the vendor icache-prefetch prefix. Under the vendor_init launch form (5) the
+// prefix is the head of each engine's FIRST program in a pass and omitted on
+// every later program on that engine, so a program with no prefix can never be
+// first on its engine. The launcher clears the set when a pass starts
+// (tpc_prefetch_pass_begin) and threads each chunk's launch queue id into
+// build_program; build_program claims the engine. The slot is process-wide
 // because build_program is a free function and one launcher builds one pass at
 // a time; unit tests reach the same slot through tpc_prefetch_pass_reset_for_test.
-// It is touched ONLY when the resolved form is a per-engine init form, so every
-// other form pays nothing for it.
+// It is touched ONLY when the resolved form is vendor_init, so every other form
+// pays nothing for it.
 //
 // A caller that names no engine (tpc_engine_none, the default) gets the legacy
 // "prefix on every program" bytes, which is the vendor form's safe over-prefetch.
@@ -472,16 +471,6 @@ inline void tpc_prefetch_pass_reset_for_test() { tpc_prefetch_pass_slot().clear(
 //                    prefetched engines (tpc_prefetch_pass below) is consulted
 //                    by build_program and cleared when a pass starts. Only ever
 //                    a candidate together with the scal pass.
-//   "vendor_init_pf" -> vendor_init with ONE difference: a program that does NOT
-//                    carry the prefix launches with the class command UNCHANGED
-//                    (its prefetch bit still set, i.e. 0x1f), instead of with
-//                    the bit cleared (0x0f). The prefix still goes on the first
-//                    program of each TPC engine per pass and on no later
-//                    program on that engine, so a later program installs its
-//                    body with the shipped route's combined invalidate+prefetch
-//                    command. Everything else — masked base, per-engine set,
-//                    list-cache flags, build-skip gate, replay record — is
-//                    vendor_init's.
 //   any other value -> one named error and the launch is refused (build_program
 //                    emits no bytes; the caller/unit refuses a zero-length CB).
 //
@@ -500,8 +489,7 @@ inline constexpr uint32_t tpc_cmd_prefetch            = 0x10u;        // icache_
 struct tpc_launch_form_state {
     bool     ok;    // false: an invalid value was seen (the error was printed)
     uint32_t form;  // 0 = today, 1 = vendor (masked), 2 = vendor_nomask,
-                    // 3 = vendor_wait, 4 = vendor_op, 5 = vendor_init (per-engine),
-                    // 6 = vendor_init_pf (per-engine, unprefixed launches keep 0x1f)
+                    // 3 = vendor_wait, 4 = vendor_op, 5 = vendor_init (per-engine)
 };
 
 // h1317 Item 36: the scal-pass engagement, a process-wide flag. The launcher
@@ -523,8 +511,7 @@ struct tpc_launch_form_env {
     bool     parsed;        // the cache below is filled
     bool     ok;            // false: an invalid explicit value (error printed)
     bool     explicit_set;  // a non-empty value was given (including "default")
-    uint32_t explicit_form; // 0 today, 1 vendor (masked), 2 vendor_nomask, 3 vendor_wait,
-                            // 4 vendor_op, 5 vendor_init, 6 vendor_init_pf
+    uint32_t explicit_form; // 0 today, 1 vendor (masked), 2 vendor_nomask, 3 vendor_wait, 4 vendor_op, 5 vendor_init
 };
 inline tpc_launch_form_env & tpc_launch_form_env_slot() {
     static tpc_launch_form_env s{ false, true, false, 0 };
@@ -542,7 +529,6 @@ inline const tpc_launch_form_state & tpc_launch_form() {
     static const tpc_launch_form_state vendor_wait{ true, 3 };
     static const tpc_launch_form_state vendor_op{ true, 4 };
     static const tpc_launch_form_state vendor_init{ true, 5 };
-    static const tpc_launch_form_state vendor_init_pf{ true, 6 };
     static const tpc_launch_form_state refused{ false, 0 };
 
     tpc_launch_form_env & e = tpc_launch_form_env_slot();
@@ -593,20 +579,11 @@ inline const tpc_launch_form_state & tpc_launch_form() {
                          "the head of that engine's first program (GGML_GAUDI_TPC_LAUNCH_FORM)\n");
             e.explicit_set  = true;
             e.explicit_form = 5;
-        } else if (std::strcmp(v, "vendor_init_pf") == 0) {
-            std::fprintf(stderr,
-                         "ggml-gaudi: tpc: launch form vendor_init_pf — 13-packet prefetch to "
-                         "tsb_cfg_mtrr_2, icache base masked to 0xFFFFE000, prefetch tpc_cmd 0x10; "
-                         "the prefix is emitted once per TPC engine per pass, as the head of that "
-                         "engine's first program; every later program on that engine launches with "
-                         "the class command's prefetch bit set (GGML_GAUDI_TPC_LAUNCH_FORM)\n");
-            e.explicit_set  = true;
-            e.explicit_form = 6;
         } else {
             std::fprintf(stderr,
                          "ggml-gaudi: tpc: GGML_GAUDI_TPC_LAUNCH_FORM must be unset/empty, \"vendor\", "
-                         "\"vendor_nomask\", \"vendor_wait\", \"vendor_op\", \"vendor_init\", "
-                         "\"vendor_init_pf\" or \"default\" (got \"%s\"); refusing the launch\n",
+                         "\"vendor_nomask\", \"vendor_wait\", \"vendor_op\", \"vendor_init\" or \"default\" "
+                         "(got \"%s\"); refusing the launch\n",
                          v);
             e.ok = false;
         }
@@ -621,7 +598,6 @@ inline const tpc_launch_form_state & tpc_launch_form() {
             case 3: return vendor_wait;
             case 4: return vendor_op;
             case 5: return vendor_init;
-            case 6: return vendor_init_pf;
             default: return ours;
         }
     }
@@ -639,20 +615,11 @@ inline const tpc_launch_form_state & tpc_launch_form() {
     return ours;
 }
 
-// h1326/h1331: does `form` emit the prefix once per TPC engine per pass? True
-// for vendor_init (5) and vendor_init_pf (6); the two differ ONLY in the launch
-// command of a program that carries no prefix. Every launcher site that used to
-// compare `launch_form_ == 5` routes through this so neither form is skipped.
-inline constexpr bool tpc_launch_form_is_init_form(uint32_t form) {
-    return form == 5 || form == 6;
-}
-
-// h1326: true when the resolved (once, at init) form is a per-engine init form
-// (vendor_init or vendor_init_pf). The scal pass and the launcher read this
-// instead of re-deriving the number.
+// h1326: true when the resolved (once, at init) form is vendor_init. The scal
+// pass and the launcher read this instead of re-deriving the number.
 inline bool tpc_launch_form_is_vendor_init() {
     const tpc_launch_form_state & lf = tpc_launch_form();
-    return lf.ok && tpc_launch_form_is_init_form(lf.form);
+    return lf.ok && lf.form == 5;
 }
 
 // Test-only: clear the process-wide caches so one test process can walk every
@@ -684,24 +651,21 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
     // form, whether or not the prefetch prefix was emitted. Keying it on the
     // form (not on the per-program prefix) is byte-identical for forms 0/1/2 and
     // is what makes vendor_wait/vendor_op differ from vendor only in the
-    // prefix's presence. vendor_init_pf (6) is the one exception: a program that
-    // carries no prefix launches with the class command UNCHANGED, so the body
-    // is installed by the same combined invalidate+prefetch write the shipped
-    // route uses (the launch write below).
+    // prefix's presence.
     const bool vendor_launch = lf.form != 0;
     bool       prefetch      = vendor_launch && (cmd & tpc_cmd_prefetch) != 0;
     if ((lf.form == 3 && role != program_role::sync) || (lf.form == 4 && role != program_role::op)) {
         prefetch = false;  // the class-scoped forms emit the prefix for one class only
     }
-    // h1326 Item 1 (vendor_init/vendor_init_pf): the prefix is the head of each
-    // TPC engine's FIRST program in a pass and is omitted on every later program
-    // on that engine, so a no-prefix program can never be first on its engine.
-    // The engine is the chunk's launch queue id, threaded from the launcher. A
+    // h1326 Item 1 (vendor_init): the prefix is the head of each TPC engine's
+    // FIRST program in a pass and is omitted on every later program on that
+    // engine, so a no-prefix program can never be first on its engine. The
+    // engine is the chunk's launch queue id, threaded from the launcher. A
     // caller that names none keeps the legacy per-program prefix (safe
     // over-prefetch, the vendor form). The claim is short-circuited away when
     // the class value has no 0x10 bit, so a knob that disables the prefetch
     // command disables the tracking too.
-    if (tpc_launch_form_is_init_form(lf.form) && engine != tpc_engine_none) {
+    if (lf.form == 5 && engine != tpc_engine_none) {
         prefetch = prefetch && tpc_prefetch_pass_slot().claim(engine);
     }
     program_layout lay;
@@ -754,15 +718,7 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
     // default-path program wrote the 0xFFFFFFFF sentinel — fixed here.)
     // h1326: keyed on the form, so a vendor_wait/vendor_op program that emitted
     // no prefix still launches with the 0x10 bit cleared.
-    // h1331 (vendor_init_pf, form 6): the ONE difference from vendor_init — a
-    // program that emitted no prefix launches with the class command unchanged
-    // (e.g. 0x1F), so its body is installed by the combined invalidate+prefetch
-    // write. Forms 0-5 keep their previous expression byte for byte.
-    uint32_t launch_cmd = cmd;
-    if (vendor_launch) {
-        launch_cmd = (lf.form == 6 && !prefetch) ? cmd : (cmd & ~tpc_cmd_prefetch);
-    }
-    b.wreg32(tpc_cmd, launch_cmd, cb::barrier::eng);
+    b.wreg32(tpc_cmd, vendor_launch ? (cmd & ~tpc_cmd_prefetch) : cmd, cb::barrier::eng);
     b.wreg32(tpc_execute, 1, exec_eng_barrier ? cb::barrier::eng : cb::barrier::none);
     lay.bytes = (uint32_t) (b.bytes().size() - start);
     return lay;
