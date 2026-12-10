@@ -266,6 +266,13 @@ struct program_layout {
     uint32_t bytes = 0;  // stream size after build_program (before align_to)
     uint32_t t0    = 0;  // CB offset of tensors[0].base_addr_lo (+4 = its high word)
     uint32_t bulk  = 0;  // CB offset of descriptor byte 4 (every other desc byte)
+    // h1326: did THIS program carry the vendor icache-prefetch prefix? True for
+    // every vendor form's program when the class still has the 0x10 bit, and
+    // (under vendor_init) only for the program that is first on its engine in
+    // the pass. It is the per-program fact the launcher records in the chunk's
+    // scal_pass_chunk flags so a cached list is only served for a matching
+    // prefix layout. Default-initialised, so every pre-h1326 caller is unchanged.
+    bool     prefixed = false;
 
     // descriptor-relative offsets of the per-partition words
     static constexpr uint32_t so_msg    = offsetof(desc, so);                                 // 0x500
@@ -662,6 +669,9 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
         prefetch = prefetch && tpc_prefetch_pass_slot().claim(engine);
     }
     program_layout lay;
+    // The prefix decision, reported to the caller. Set before emission so the
+    // refusal returns above (empty layout) stay `prefixed == false`.
+    lay.prefixed = prefetch;
     const size_t   start = b.bytes().size();
     if (prefetch) {
         // Synapse's separate prefetch command (Prefetch HW Bug WA): 13 padding

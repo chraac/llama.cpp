@@ -384,6 +384,19 @@ static std::vector<uint8_t> launch_form_build(uint64_t kernel_va,
     return b.bytes();
 }
 
+// The same build, reporting the layout so a test can pin `prefixed` itself
+// rather than infer it from the byte length.
+static tpc::program_layout launch_form_build_lay(uint64_t kernel_va,
+                                                 tpc::program_role role = tpc::program_role::op,
+                                                 uint32_t engine = tpc::tpc_engine_none) {
+    cb::builder b;
+    const tpc::desc d = launch_form_test_desc();
+    tpc::program_layout lay = tpc::build_program(b, d, kernel_va, nullptr, /*pulses*/ 0,
+                                                 /*exec_eng_barrier*/ true, tpc::tpc_cmd_from_knob, role,
+                                                 engine);
+    return lay;
+}
+
 // Today's form, built by hand: icache hi/lo, tensor0, the descriptor bulk,
 // tpc_cmd = 0x1F, tpc_execute = 1. This is the byte reference pin (a)/(c)
 // compare against and it does not go through the launch-form resolver.
@@ -654,6 +667,50 @@ TEST(LaunchForm, VendorInitMasksTheIcacheBase) {
     EXPECT_EQ(launch_form_pkt_val(bytes, 13), masked_lo)
         << "vendor_init must mask the icache base like forms 1/3/4";
     EXPECT_EQ(launch_form_pkt_val(bytes, 14), (uint32_t) (kernel_va >> 32));
+
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+}
+
+// h1326: build_program reports whether THIS program emitted the vendor
+// icache-prefetch prefix, from the same `prefetch` decision that emits it. The
+// launcher records that fact per chunk (SCAL_PASS_CHUNK_PREFIXED) so the list
+// cache's key can carry the prefix layout.
+TEST(LaunchForm, ProgramLayoutReportsThePrefix) {
+    const uint64_t kernel_va = 0x0001001800002000ull;
+    const uint32_t e0        = 0;
+    const uint32_t e1        = 6;
+
+    // our form: no prefix ever.
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    EXPECT_FALSE(launch_form_build_lay(kernel_va).prefixed);
+
+    // the vendor forms emit it on every program.
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor", 1);
+    EXPECT_TRUE(launch_form_build_lay(kernel_va).prefixed);
+    // an engine-less vendor_init build keeps the legacy per-program prefix.
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_init", 1);
+    EXPECT_TRUE(launch_form_build_lay(kernel_va).prefixed)
+        << "an engine-less caller must keep the safe over-prefetch";
+    EXPECT_TRUE(launch_form_build_lay(kernel_va, tpc::program_role::sync, e0).prefixed)
+        << "the first program on an engine is prefixed";
+    EXPECT_FALSE(launch_form_build_lay(kernel_va, tpc::program_role::op, e0).prefixed)
+        << "a later program on a prefetched engine is not";
+    EXPECT_TRUE(launch_form_build_lay(kernel_va, tpc::program_role::op, e1).prefixed)
+        << "a different engine is still first";
+
+    // and the flag agrees with the bytes: a prefixed program is exactly 16
+    // WReg32 packets longer than the no-prefix body.
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    const std::vector<uint8_t> plain = launch_form_build(kernel_va);
+    tpc::tpc_launch_form_reset_for_test();
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor", 1);
+    const std::vector<uint8_t> prefixed = launch_form_build(kernel_va);
+    EXPECT_EQ(prefixed.size(), plain.size() + 16u * sizeof(packet_wreg32));
 
     tpc::tpc_launch_form_reset_for_test();
     env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");

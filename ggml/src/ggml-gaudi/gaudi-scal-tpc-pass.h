@@ -78,6 +78,17 @@ namespace ggml::gaudi {
 // up to the next round-start wait merge into one list.
 constexpr uint32_t SCAL_PASS_CHUNK_BEGINS_ROUND = 1u << 0;
 
+// h1326 Item 1: this chunk's command buffer was built with the vendor
+// icache-prefetch prefix. Under the vendor_init launch form only the first
+// program on each TPC engine in a pass carries that prefix (see
+// tpc::build_program in gaudi-tpc-desc.h), so two otherwise identical chunk
+// arrays can name CBs with different prefix layouts. The launcher sets this bit
+// from the per-chunk record it keeps while building the pass; the list cache
+// folds the whole flag word into its key, so a cached list is only served when
+// every CB it references has the same prefix layout. It is set ONLY under form
+// 5, so every other form's chunk flags, keys and bytes are unchanged.
+constexpr uint32_t SCAL_PASS_CHUNK_PREFIXED = 1u << 1;
+
 // One launcher chunk, the same triple submit_at_group takes: the command
 // buffer's device VA, its byte length, and the TPC launch queue it belongs to.
 // `flags` is a bit set of SCAL_PASS_CHUNK_*; every pre-h1331 brace initialiser
@@ -86,8 +97,40 @@ struct scal_pass_chunk {
     uint64_t cb_va;    // >= opts.recipe_base_va; the descriptor offset is cb_va - base
     uint32_t cb_size;  // 1..0x1FFF (the STATIC_DESC_V2 13-bit size field)
     uint32_t qid;      // a stream-0 TPC launch queue (gaudi2_tpc_qid(t, 0), t in 0..23)
-    uint32_t flags = 0;  // SCAL_PASS_CHUNK_BEGINS_ROUND
+    uint32_t flags = 0;  // SCAL_PASS_CHUNK_BEGINS_ROUND | SCAL_PASS_CHUNK_PREFIXED
 };
+
+// h1331/h1326: assemble a submit chunk array's flags from the launcher's
+// parallel index records. `wait_at` lists the indices of chunks that BEGIN a
+// round; `prefixed_at` lists the indices of chunks whose command buffer was
+// built with the vendor prefix. Both are indices into `chunks[0..n)`, exactly
+// like the launcher's batch_wait_at_ / batch_prefixed_at_. Pure and
+// device-free: the launcher calls it on the live arrays and the host test calls
+// it to prove a stored-and-restored record produces the same flags (and hence
+// the same list-cache key) as the build that stored it. The caller passes a
+// null/empty `prefixed_at` for every launch form except vendor_init, so those
+// forms never get the bit.
+inline void scal_pass_chunk_apply_flags(scal_pass_chunk * chunks, size_t n,
+                                        const uint32_t * wait_at, size_t n_wait,
+                                        const uint32_t * prefixed_at, size_t n_prefixed) {
+    if (chunks == nullptr) {
+        return;
+    }
+    if (wait_at != nullptr) {
+        for (size_t i = 0; i < n_wait; i++) {
+            if (wait_at[i] < n) {
+                chunks[wait_at[i]].flags |= SCAL_PASS_CHUNK_BEGINS_ROUND;
+            }
+        }
+    }
+    if (prefixed_at != nullptr) {
+        for (size_t i = 0; i < n_prefixed; i++) {
+            if (prefixed_at[i] < n) {
+                chunks[prefixed_at[i]].flags |= SCAL_PASS_CHUNK_PREFIXED;
+            }
+        }
+    }
+}
 
 // h1331: how a pass's chunks are grouped into static lists.
 //   split  today's rule (default, byte for byte): a new list whenever an engine
@@ -452,18 +495,15 @@ scal_list_cache_cfg scal_list_cache_parse(const char * v);
 
 // h1326 Item 1: whether the list-layer cache may serve this pass.
 //   * the knob must be on (the caller already resolved `cfg_on`);
-//   * the ECB-area home is a fixed control, never cached;
-//   * under the vendor_init launch form the cache is BYPASSED. The cached bytes
-//     are a list of descriptors into the CB image, and the vendor_init prefix
-//     lives in those CBs (a prefixed program is 16 packets longer than a
-//     no-prefix one, so its cb_size — and usually its cb_va — differ and the
-//     key would in fact distinguish them). That indirect coupling is fragile,
-//     and the pass is a performance candidate whose cost is already dominated
-//     by the per-pass CB build, so the safe choice is to rebuild and restage
-//     the lists every pass while the form is active. Pure and device-free so
-//     the host test pins the bypass.
-inline bool scal_list_cache_active(bool cfg_on, scal_pass_list_home home, bool vendor_init_form) {
-    return cfg_on && home == scal_pass_list_home::scal_dram && !vendor_init_form;
+//   * the ECB-area home is a fixed control, never cached.
+// It is ACTIVE under the vendor_init launch form too. The prefix layout is no
+// longer an implicit property of the cached bytes: the launcher records it per
+// chunk (SCAL_PASS_CHUNK_PREFIXED, from tpc::program_layout::prefixed) and the
+// key material folds every chunk's whole flag word in, so a list built for one
+// prefix layout can never be served for another. Pure and device-free so the
+// host test pins the rule.
+inline bool scal_list_cache_active(bool cfg_on, scal_pass_list_home home) {
+    return cfg_on && home == scal_pass_list_home::scal_dram;
 }
 
 // One cached pass: the slot it was staged into, the list bytes it used, and the
@@ -520,7 +560,8 @@ class scal_list_cache {
 // skip_recipe_base_update, cpu_all, split and the h1331 rounding — then each
 // chunk's cb_va/cb_size/qid and its flags). The rounding and the flags are in
 // the material because a merged and a split build of the SAME chunk array
-// produce different lists. Pure.
+// produce different lists, and (h1326) because SCAL_PASS_CHUNK_PREFIXED records
+// a per-chunk prefix layout the cached list must match. Pure.
 std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks, size_t n,
                                                   const scal_pass_opts & build_opts, uint64_t recipe_base);
 

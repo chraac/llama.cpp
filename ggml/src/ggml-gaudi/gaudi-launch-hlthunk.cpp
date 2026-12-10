@@ -339,6 +339,12 @@ class prepared_pass_table {
         // h1331: indices into `chunks` of the chunks that begin a round. Stored
         // with the pass so a replay carries the same merge flags.
         std::vector<uint32_t>               wait_at;
+        // h1326 Item 1: indices into `chunks` of the chunks whose CB was built
+        // with the vendor icache prefix (vendor_init form only). Stored with the
+        // pass for the same reason as wait_at: a replay recomputes the submit
+        // chunks and their list-cache key from this record, and without the flag
+        // it could be served a list built for another prefix layout.
+        std::vector<uint32_t>               prefixed_at;
         std::vector<byte_range>             ranges;     // S20 operand ranges
         std::vector<batch_word>             words;      // h1294: the completion words it publishes
     };
@@ -1639,9 +1645,14 @@ class hlthunk_launcher final : public launcher {
                 !order_drv_wait_ && !order_nospin_ && !batch_sync_kernel_ && !batch_noorder_;
             std::vector<std::vector<uint8_t>> wait_by_part;
             std::vector<uint64_t>             wait_key_by_part;
+            // h1326 Item 1: whether each captured wait program was built with
+            // the vendor prefix. The folded chunk's head is the wait program, so
+            // its prefix layout is part of that chunk's list-cache identity.
+            std::vector<uint8_t>              wait_prefixed_by_part;
             if (merge_wait_ctx) {
                 wait_by_part.resize(parts);
                 wait_key_by_part.resize(parts);
+                wait_prefixed_by_part.resize(parts);
             }
 
             for (uint32_t part = 0; part < parts; part++) {
@@ -1858,6 +1869,9 @@ class hlthunk_launcher final : public launcher {
                                                          : nullptr,
                                                      merge_wait_ctx
                                                          ? &wait_key_by_part[part_list.size()]
+                                                         : nullptr,
+                                                     merge_wait_ctx
+                                                         ? &wait_prefixed_by_part[part_list.size()]
                                                          : nullptr)) {
                                 return -1;
                             }
@@ -2218,10 +2232,17 @@ class hlthunk_launcher final : public launcher {
                             // flush trace can compare it with the fence chunks
                             order_launch_chunk_[p.qid].push_back((uint32_t) batch_chunks_.size());
                         }
+                        // h1326 Item 1: the merged chunk's head is the wait
+                        // program, so the chunk is "prefixed" if either program
+                        // in it was built with the prefix (the list-cache
+                        // identity must carry the layout either way).
+                        const bool wait_pref = i < wait_prefixed_by_part.size() &&
+                                               wait_prefixed_by_part[i] != 0;
                         if (fold) {
                             std::vector<uint8_t> merged(wait_cb->size() + cb_size);
                             memcpy(merged.data(), wait_cb->data(), wait_cb->size());
                             memcpy(merged.data() + wait_cb->size(), part_cb, cb_size);
+                            const size_t merged_before = batch_chunks_.size();
                             if (img_arena_) {
                                 // arena_push_keyed does not count its chunk;
                                 // batch_push_keyed's census lives here
@@ -2232,14 +2253,17 @@ class hlthunk_launcher final : public launcher {
                             } else if (!batch_push(merged.data(), merged.size(), p.qid)) {
                                 return -1;
                             }
+                            batch_note_prefixed(merged_before, lay.prefixed || wait_pref);
                             merged_chunks_++;
                         } else {
                             if (wait_cb != nullptr) {
                                 // the folded CB would overflow the slot: push the
                                 // two chunks as today
+                                const size_t wait_before = batch_chunks_.size();
                                 if (!batch_push(wait_cb->data(), wait_cb->size(), p.qid)) {
                                     return -1;
                                 }
+                                batch_note_prefixed(wait_before, wait_pref);
                                 order_tag('W', p.qid);
                                 wait_chunks_++;
                                 // h1331: an unfolded leading wait begins its round.
@@ -2247,9 +2271,11 @@ class hlthunk_launcher final : public launcher {
                                     batch_wait_at_.push_back((uint32_t) batch_chunks_.size() - 1);
                                 }
                             }
+                            const size_t op_before = batch_chunks_.size();
                             if (!batch_push_keyed(pkey, part_cb, cb_size, p.qid)) {
                                 return -1;
                             }
+                            batch_note_prefixed(op_before, lay.prefixed);
                         }
                         // p.so_msg is fence_so_value(gen, lidx) = (gen<<8)|lidx
                         order_tag('L', p.so_msg & 0xFFu);
@@ -2853,6 +2879,9 @@ class hlthunk_launcher final : public launcher {
                 const prepared_pass_table::pass & p = hit->passes[i];
                 batch_chunks_ = p.chunks;
                 batch_wait_at_ = p.wait_at;  // h1331: the same round starts on a replay
+                // h1326 Item 1: the stored prefix-layout record goes with it, so
+                // a replay's list-cache key matches the build that stored it.
+                batch_prefixed_at_ = p.prefixed_at;
                 batch_build_words_ = p.words;  // h1294: the words this pass published
                 batch_ranges_ = p.ranges;  // S20: a host copy still drains this pass
                 batch_ops_    = p.ops;
@@ -3459,6 +3488,13 @@ class hlthunk_launcher final : public launcher {
     // closer is a wait too, but it ENDS a round (it spins on the published
     // words after the publish chunks) and is deliberately not listed here.
     std::vector<uint32_t>               batch_wait_at_;
+    // h1326 Item 1: the indices (into batch_chunks_) of the chunks whose CB was
+    // built with the vendor icache prefix. Populated ONLY under launch form 5
+    // (vendor_init); every other form leaves it empty and pays one bool check
+    // per chunk push. scal_pass_submit_chunks turns these into
+    // SCAL_PASS_CHUNK_PREFIXED flags so the list-cache key distinguishes the
+    // prefix layout; the prepared-pass record stores it for a replay.
+    std::vector<uint32_t>               batch_prefixed_at_;
     hlthunk_session::staging_buffer     batch_stage_{};
     hlthunk_session::staging_buffer     zero_buf_{};   // persistent zero page
     bool                                zero_ready_ = false;
@@ -4742,6 +4778,18 @@ class hlthunk_launcher final : public launcher {
         return batch_push(cb, n, qid);
     }
 
+    // h1326 Item 1: record that the chunk pushed at index `before` (the
+    // batch_chunks_ size captured BEFORE the push) carries the vendor prefix.
+    // Guarded on the resolved form so forms 0-4 record nothing (and their keys
+    // stay byte-identical). Only a prefix-emitting push that added exactly one
+    // chunk is noted; a data-only push (qid == UINT32_MAX) adds none, and a
+    // refusal is not a chunk.
+    void batch_note_prefixed(size_t before, bool prefixed) {
+        if (prefixed && launch_form_ == 5 && batch_chunks_.size() == before + 1) {
+            batch_prefixed_at_.push_back((uint32_t) before);
+        }
+    }
+
     // S13-B: place one CB (or data block) in the durable arena and record its
     // chunk. Bytes that recur — the same op at the same position with the same
     // tensors — are already resident, so nothing is appended and the flush has
@@ -4953,8 +5001,9 @@ class hlthunk_launcher final : public launcher {
         if (!tpc::tpc_cmd_sync_ok()) {
             return false;
         }
-        tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
+        tpc::program_layout play = tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
+                                                      /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(),
+                                                      tpc::program_role::sync, qid);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: publish chunk qid %u word 0x%llx\n", qid,
                           (unsigned long long) word_va);
@@ -4965,6 +5014,7 @@ class hlthunk_launcher final : public launcher {
         const size_t before = batch_chunks_.size();
         const bool   pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
         if (pushed) {
+            batch_note_prefixed(before, play.prefixed);  // h1326: the publish program's own prefix
             order_tag('P', qid);  // publish: signals the queue's next word
             pub_chunks_++;
             if (cb_dump_dir_ != nullptr) {
@@ -5098,6 +5148,7 @@ class hlthunk_launcher final : public launcher {
             }
         }
         if (!batch_push_wait_idx(qid, dcore, widx, /*carry*/ 0, nullptr, nullptr,
+                                 /*capture_prefixed*/ nullptr,
                                  /*flush_kernel*/ batch_wait_flush_, /*closer*/ true)) {
             return false;
         }
@@ -6165,7 +6216,8 @@ class hlthunk_launcher final : public launcher {
     // verify the bytes).
     bool batch_push_wait_idx(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & widx,
                             uint64_t carry = 0, std::vector<uint8_t> * capture = nullptr,
-                            uint64_t * capture_key = nullptr, bool flush_kernel = false,
+                            uint64_t * capture_key = nullptr, uint8_t * capture_prefixed = nullptr,
+                            bool flush_kernel = false,
                             bool closer = false) {
         // h28 probe A swaps only the kernel; the index list, the target word
         // and the chunk shape stay exactly as shipped, so the difference
@@ -6254,8 +6306,9 @@ class hlthunk_launcher final : public launcher {
         if (!tpc::tpc_cmd_sync_ok()) {
             return false;
         }
-        tpc::build_program(b, wd, wait_kva, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
+        tpc::program_layout wlay = tpc::build_program(b, wd, wait_kva, nullptr, /*pulses*/ 0,
+                                                      /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(),
+                                                      tpc::program_role::sync, qid);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: %s chunk qid %u words %u (idx at 0x%llx) publishes 0x%llx\n",
                           order_nospin_ ? "wait_nop" : "wait_idx",
@@ -6281,13 +6334,19 @@ class hlthunk_launcher final : public launcher {
                 h          = arena_mix(h, wd.k.kernel_config);
                 *capture_key = h;
             }
+            if (capture_prefixed != nullptr) {
+                // h1326 Item 1: the folded chunk's head is this wait program.
+                *capture_prefixed = wlay.prefixed ? 1u : 0u;
+            }
             if (carry != 0) {
                 behalf_chunks_++;
             }
             return true;
         }
+        const size_t wait_before = batch_chunks_.size();
         const bool pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
         if (pushed) {
+            batch_note_prefixed(wait_before, wlay.prefixed);  // h1326: the wait program's own prefix
             order_tag('W', qid);  // wait_idx: spins on the indexed dep words
             wait_chunks_++;
             // h1331: a standalone wait begins its partition's round; the
@@ -6328,8 +6387,9 @@ class hlthunk_launcher final : public launcher {
         if (!tpc::tpc_cmd_sync_ok()) {
             return false;
         }
-        tpc::build_program(b, wd, wait_kernel_->device_addr, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
+        tpc::program_layout wlay = tpc::build_program(b, wd, wait_kernel_->device_addr, nullptr, /*pulses*/ 0,
+                                                      /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(),
+                                                      tpc::program_role::sync, qid);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: wait chunk qid %u dep %u words %u at 0x%llx target 0x%llx\n",
                           qid, dep_op, rec.parts, (unsigned long long) rec.slots,
@@ -6349,9 +6409,11 @@ class hlthunk_launcher final : public launcher {
             }
         }
         b.align_to(64);
+        const size_t wait_before = batch_chunks_.size();
         if (!batch_push(b.bytes().data(), b.bytes().size(), qid)) {
             return false;
         }
+        batch_note_prefixed(wait_before, wlay.prefixed);  // h1326: the wait program's own prefix
         order_tag('W', dep_op);  // spin on one dep op's words
         // h1331: this wait leads the consumer's round, so it begins one.
         if (!batch_chunks_.empty()) {
@@ -6646,14 +6708,20 @@ class hlthunk_launcher final : public launcher {
         if (!tpc::tpc_cmd_sync_ok()) {
             return false;
         }
-        tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
-                           /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
+        tpc::program_layout play = tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
+                                                      /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(),
+                                                      tpc::program_role::sync, qid);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: seq_advance chunk qid %u word 0x%llx\n", qid,
                           (unsigned long long) batch_wait_va_);
         }
         b.align_to(64);
-        return batch_push(b.bytes().data(), b.bytes().size(), qid);
+        const size_t adv_before = batch_chunks_.size();
+        if (!batch_push(b.bytes().data(), b.bytes().size(), qid)) {
+            return false;
+        }
+        batch_note_prefixed(adv_before, play.prefixed);  // h1326: the advance program's own prefix
+        return true;
     }
 
     // h667: the pass-level wait on the words the pass publishes. Called instead
@@ -6901,11 +6969,15 @@ class hlthunk_launcher final : public launcher {
         // launcher kept as they were pushed. Nothing about a chunk's bytes or its
         // position in this array changes; the default `split` rounding ignores
         // the flags, and `merge` uses them to open a list at each wait.
-        for (uint32_t i : batch_wait_at_) {
-            if (i < chunks.size()) {
-                chunks[i].flags |= SCAL_PASS_CHUNK_BEGINS_ROUND;
-            }
-        }
+        // h1326 Item 1: under vendor_init also mark every chunk whose CB was
+        // built with the icache prefix. Every other form passes an empty list,
+        // so its flags (and therefore its list-cache keys) are unchanged.
+        const uint32_t * prefixed = (launch_form_ == 5 && !batch_prefixed_at_.empty())
+                                        ? batch_prefixed_at_.data()
+                                        : nullptr;
+        scal_pass_chunk_apply_flags(chunks.data(), chunks.size(), batch_wait_at_.data(),
+                                    batch_wait_at_.size(), prefixed,
+                                    prefixed != nullptr ? batch_prefixed_at_.size() : 0);
         scal_pass_opts opts{};
         // The engine fetches a CB from the SRAM region its cb_va values live in
         // (the arena base in the default path). Every cb_va is base + offset.
@@ -7701,6 +7773,7 @@ class hlthunk_launcher final : public launcher {
             sp.ops    = batch_ops_;
             sp.chunks = batch_chunks_;   // includes this pass's tail signals
             sp.wait_at = batch_wait_at_;  // h1331: the round starts, for a replay's flags
+            sp.prefixed_at = batch_prefixed_at_;  // h1326: the prefix layout, for a replay's key
             sp.ranges = std::move(pass_cache_ranges_cur_);
             sp.words  = std::move(pass_cache_words_cur_);   // h1294: replay waits these
             pass_cache_stage_.push_back(std::move(sp));
@@ -7767,6 +7840,7 @@ class hlthunk_launcher final : public launcher {
         }
         batch_chunks_.clear();
         batch_wait_at_.clear();  // h1331: its round-start indices go with it
+        batch_prefixed_at_.clear();  // h1326: its prefix-layout indices go with it
         batch_sram_used_ = 0;
         batch_ops_       = 0;
         batch_max_cb_    = 0;

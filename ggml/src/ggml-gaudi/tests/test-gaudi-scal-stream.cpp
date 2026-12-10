@@ -2005,20 +2005,101 @@ TEST(ScalListCacheHost, FlatMailboxHoldsOneVariantPerConfig) {
     EXPECT_EQ(caches[0].hits() + caches[1].hits(), 30u);
 }
 
-// h1326 Item 1: the list cache is bypassed under the vendor_init launch form.
-// A cached list names CB image addresses whose bytes carry the per-engine
-// prefix decision, so the safe choice is to rebuild and restage every pass while
-// that form is active. The decision is pure (scal_list_cache_active), which is
-// what the device-path submit calls.
-TEST(ScalListCacheHost, VendorInitBypassesTheListCache) {
+// h1326 Item 1: the list cache stays ACTIVE under the vendor_init launch form.
+// The prefix layout is carried per chunk (SCAL_PASS_CHUNK_PREFIXED) and folded
+// into the key, so the form no longer needs to bypass the cache.
+TEST(ScalListCacheHost, VendorInitKeepsTheListCacheActive) {
     using H = scal_pass_list_home;
-    // vendor_init: never active on the scal-DRAM home, whatever the knob says.
-    EXPECT_FALSE(scal_list_cache_active(true, H::scal_dram, /*vendor_init_form=*/true));
-    // every other form keeps today's rule.
-    EXPECT_TRUE(scal_list_cache_active(true, H::scal_dram, false));
-    EXPECT_FALSE(scal_list_cache_active(false, H::scal_dram, false));  // knob off
-    EXPECT_FALSE(scal_list_cache_active(true, H::ecb_area, false));    // ECB control home
-    EXPECT_FALSE(scal_list_cache_active(false, H::ecb_area, true));
+    EXPECT_TRUE(scal_list_cache_active(true, H::scal_dram));
+    EXPECT_FALSE(scal_list_cache_active(false, H::scal_dram));  // knob off
+    EXPECT_FALSE(scal_list_cache_active(true, H::ecb_area));    // ECB control home
+    EXPECT_FALSE(scal_list_cache_active(false, H::ecb_area));
+}
+
+// h1326 Item 1: two chunk arrays that differ ONLY in SCAL_PASS_CHUNK_PREFIXED
+// must not alias in the list cache. The key material already folds every
+// chunk's flags word in, so the bit discriminates on any chunk of the list (not
+// just a round-start chunk); identical arrays still hit.
+TEST(ScalListCacheHost, PrefixedFlagChangesTheListCacheKey) {
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_list_cache cache;
+    cache.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+    list_cache_probe probe;
+    std::string      err;
+
+    // Identical chunk array, two prefix layouts.
+    scal_pass_chunk plain[3] = {
+        { 0x10000u, 24u, tpc_qid(0) }, { 0x10100u, 24u, tpc_qid(0) }, { 0x10200u, 24u, tpc_qid(0) } };
+    scal_pass_chunk prefixed[3] = {
+        { 0x10000u, 24u, tpc_qid(0) }, { 0x10100u, 24u, tpc_qid(0) }, { 0x10200u, 24u, tpc_qid(0) } };
+    // Difference is on the LAST chunk, proving every chunk's flag counts.
+    prefixed[2].flags |= SCAL_PASS_CHUNK_PREFIXED;
+
+    // Different material and key.
+    const auto mp = scal_list_cache_key_material(plain, 3, opts, opts.recipe_base_va);
+    const auto mf = scal_list_cache_key_material(prefixed, 3, opts, opts.recipe_base_va);
+    EXPECT_NE(mp, mf);
+    EXPECT_NE(scal_list_cache_key(mp), scal_list_cache_key(mf));
+
+    // No cross-hit: the plain list is staged first, then the prefixed list
+    // misses (it is not served the plain list) and stages its own entry.
+    ASSERT_TRUE(run_cache_pass(cache, plain, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    ASSERT_TRUE(run_cache_pass(cache, prefixed, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 2u) << "the prefixed list must not be served the plain list";
+    EXPECT_EQ(cache.entries(), 2u);
+
+    // Equal layouts hit: each array again is a hit, no stage.
+    ASSERT_TRUE(run_cache_pass(cache, plain, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    ASSERT_TRUE(run_cache_pass(cache, prefixed, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 2u);
+    EXPECT_EQ(cache.hits(), 2u);
+}
+
+// h1326 Item 1: the launcher's flag assembly from its parallel index records.
+// This is exactly what a replay does: the prepared-pass record stores
+// batch_wait_at_ and batch_prefixed_at_, and the replay restores both before
+// assembling the submit chunks. Applying the restored indices to a fresh chunk
+// array must reproduce the flags -- and therefore the list-cache key material --
+// of the build that stored them.
+TEST(ScalListCacheHost, PrefixAndRoundIndicesComposeAndReplayIdentically) {
+    // The build's chunk list (as the launcher records it).
+    scal_pass_chunk built[4] = { { 0x10000u, 24u, tpc_qid(0) },
+                                 { 0x10100u, 24u, tpc_qid(0) },
+                                 { 0x10200u, 24u, tpc_qid(0) },
+                                 { 0x10300u, 24u, tpc_qid(0) } };
+    // Chunk 1 begins a round; chunks 0 and 2 were built with the prefix.
+    const std::vector<uint32_t> wait_at     = { 1 };
+    const std::vector<uint32_t> prefixed_at = { 0, 2 };
+    scal_pass_chunk_apply_flags(built, 4, wait_at.data(), wait_at.size(), prefixed_at.data(),
+                                prefixed_at.size());
+    EXPECT_EQ(built[0].flags, SCAL_PASS_CHUNK_PREFIXED);
+    EXPECT_EQ(built[1].flags, SCAL_PASS_CHUNK_BEGINS_ROUND);
+    EXPECT_EQ(built[2].flags, SCAL_PASS_CHUNK_PREFIXED);
+    EXPECT_EQ(built[3].flags, 0u);
+
+    // The prepared-pass record: chunks + the two index lists. A replay restores
+    // them into a fresh array and rebuilds the same flags.
+    std::vector<scal_pass_chunk> replayed;
+    for (const scal_pass_chunk & c : built) {
+        replayed.push_back({ c.cb_va, c.cb_size, c.qid });  // flags NOT stored in the chunk
+    }
+    const std::vector<uint32_t> wait_restored     = wait_at;      // p.wait_at
+    const std::vector<uint32_t> prefixed_restored = prefixed_at;  // p.prefixed_at
+    scal_pass_chunk_apply_flags(replayed.data(), replayed.size(), wait_restored.data(),
+                                wait_restored.size(), prefixed_restored.data(), prefixed_restored.size());
+    for (size_t i = 0; i < replayed.size(); i++) {
+        EXPECT_EQ(replayed[i].flags, built[i].flags) << "chunk " << i;
+    }
+
+    // Gone through the real key builder, the replayed list has the build's key.
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    const auto m_build    = scal_list_cache_key_material(built, 4, opts, opts.recipe_base_va);
+    const auto m_replayed = scal_list_cache_key_material(replayed.data(), replayed.size(), opts,
+                                                         opts.recipe_base_va);
+    EXPECT_EQ(m_build, m_replayed);
+    EXPECT_EQ(scal_list_cache_key(m_build), scal_list_cache_key(m_replayed));
 }
 
 // ---------------------------------------------------------------------------
