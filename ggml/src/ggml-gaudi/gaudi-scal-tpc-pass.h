@@ -211,6 +211,30 @@ inline const char * scal_pass_bracket_name(scal_pass_bracket b) {
     return b == scal_pass_bracket::dispatch ? "dispatch" : b == scal_pass_bracket::launch ? "launch" : "none";
 }
 
+// h1337 Item 0/1 — an MME dispatch that rides the SAME scheduler program as the
+// pass's TPC lists. The claim (mme_mul_mat_claim) queues this instead of
+// submitting the MME program on its own transport; the launcher folds it into
+// the pass being built. The two engine groups keep separate recipe-base tables
+// (the card-proven mixed form, mme-code-research.md §11.206 `c1_sram`): the
+// builder emits one UPDATE_RECIPE_BASE_V2 for the MME group and one for the TPC
+// group, and the launch bracket names both groups.
+struct scal_pass_mme {
+    bool     present = false;       // false = today's TPC-only pass, byte for byte
+    uint64_t recipe_base_va = 0;    // the engine fetches CBs at base + offset (global_hbm)
+    uint32_t cb_va_offset = 0;      // CB chunk 0's offset within the base (0x820); chunk 1 = +0x400
+    uint32_t cb_size = 0;           // the QMAN CB size (768 B)
+    uint32_t recipe_base_index = 0; // RECIPE_IDX_PATCHING
+    uint32_t target_value = 5;      // MME engine total (2 engines x 2 signals + force_order)
+    uint32_t cmpt_group_index = 0;
+    uint32_t static_chunks = 2;     // the MME's two-engine static pair
+    uint32_t eng_offset_chunks = 1; // static_ecb_list_eng_offset in 256-B chunks
+    // Emit the MME dispatch after this many TPC chunks (the claim's anchor: the
+    // chunks it queued before the MME are the cast; the widen/trim follow). A
+    // list boundary is forced at this chunk so the MME dispatch sits between
+    // the cast's lists and the widen's.
+    uint32_t after_chunks = 0;
+};
+
 struct scal_pass_opts {
     uint64_t            recipe_base_va;  // the SRAM arena base cb_va values are offsets from
     uint32_t            sob_addr;        // 32-bit sync-object address the completion poll reads
@@ -274,6 +298,10 @@ struct scal_pass_opts {
     // whole-home staging byte for byte.
     uint32_t             list_slot  = 0;
     uint32_t             list_slots = 1;
+    // h1337 Item 0/1: an MME dispatch that rides this pass's one scheduler
+    // program. Absent (present == false) keeps every byte and every program
+    // grouping exactly as before.
+    scal_pass_mme        mme;
 };
 
 // The one-chunk scheduler-program contract. 256 B is the firmware's window; a
@@ -302,6 +330,21 @@ constexpr uint32_t SCAL_PASS_MAX_DISPATCHES_BRACKETED =
 // tools/check_ecb_bytes.py:8, record §11.77 and §11.188's t24 TARGET=25). It is
 // a group property, not the count of descriptors in one list.
 constexpr uint32_t SCAL_PASS_TPC_BARRIER_TARGET = 25;
+
+// h1337 Item 0/1: the merged (TPC + MME) program. One MME list pair is a 256-B
+// dynamic shell plus a 512-B static pair (two 256-B chunks, one descriptor per
+// MME engine), 768 B. The program is UPDATE_RECIPE_BASE_V2 {MME,2 bases} 24 B +
+// UPDATE_RECIPE_BASE_V2 {TPC,1 base} 16 B + sched NOP 8 B + ALLOC_BARRIER_V2
+// {MME,TPC} 12 B + one 12-B dispatch per list + DISPATCH_BARRIER {MME,TPC} 8 B.
+// It must fit ONE 256-B scheduler chunk (a program spanning two chunks faulted
+// and reset the card, §11.205); the builder refuses above it by name.
+constexpr uint32_t SCAL_PASS_MME_PAIR_BYTES          = 3u * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;  // 768
+constexpr uint32_t SCAL_PASS_MME_UPDATE_BYTES        = 24;
+constexpr uint32_t SCAL_PASS_MME_DISPATCH_BARRIER_BYTES = 8;
+// The mixed launch's target: MME 5 (2 engines x 2 signals + force_order) + TPC
+// 25 (24 engines + force_order) = 30, the vendor formula force_order +
+// mme.nc + tpc.nc (record §11.185, mix24: 5 + 24 = 29 for 24 TPC engines).
+constexpr uint32_t SCAL_PASS_MME_BARRIER_TARGET      = 5 + SCAL_PASS_TPC_BARRIER_TARGET;  // 30
 
 // One list pair = a 256-B dynamic shell + a 256-B static list, 0x100 apart.
 // The stream's ECB area is 64 KiB (CCB_MIN_SIZE), i.e. 128 pairs; a decode

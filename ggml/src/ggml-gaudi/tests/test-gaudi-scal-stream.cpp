@@ -2410,4 +2410,111 @@ TEST(PassCacheKeyHost, AGraphHasExactlyOneEntry) {
     EXPECT_EQ(table.count(pass_cache_table_key(graph ^ 1ull)), 0u);
 }
 
+// h1337 Item 0: ONE program carries a TPC list AND an MME list. This pins the
+// emitted scheduler-program bytes for the smallest case (one TPC list, one MME
+// list) -- not a field-by-field decode, the whole array -- so a change to the
+// merged program shape (a packet added, a field moved, the target or a group
+// byte changed) fails here. The layout for one TPC chunk on engine 0, one MME
+// list at after_chunks = 1, recipe bases TPC 0x10000 / MME 0x1001600152008000,
+// list core 0x90010000:
+//   MME UPDATE_RECIPE_BASE_V2 {idx 0,2} group MME     24 B
+//   TPC UPDATE_RECIPE_BASE_V2 {idx 0}   group TPC     16 B
+//   sched NOP                                          8 B
+//   ALLOC_BARRIER_V2 {MME,TPC} target 30              12 B
+//   TPC dispatch                                       12 B
+//   MME dispatch                                       12 B
+//   DISPATCH_BARRIER {MME,TPC}                          8 B
+// = 92 B.
+TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPinsTheMergedProgramBytes) {
+    constexpr uint64_t tpc_base  = 0x10000u;
+    constexpr uint64_t mme_base  = 0x1001600152008000ull;
+    constexpr uint32_t list_core = 0x90010000u;
+    scal_pass_chunk    chunk     = { tpc_base + 0x40u, 24u, tpc_qid(0) };
+    scal_pass_opts     opts{};
+    opts.recipe_base_va        = tpc_base;
+    opts.list_end              = scal_pass_list_end::pad;  // the proven mixed form
+    opts.mme.present           = true;
+    opts.mme.recipe_base_va    = mme_base;
+    opts.mme.cb_va_offset      = 0x820;
+    opts.mme.cb_size           = 768;
+    opts.mme.recipe_base_index = 0;  // RECIPE_IDX_PATCHING
+    opts.mme.static_chunks     = 2;
+    opts.mme.eng_offset_chunks = 1;
+    opts.mme.after_chunks      = 1;  // the MME rides after the (one) cast chunk
+
+    std::vector<uint8_t> area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(&chunk, 1, opts, area.data(), (uint32_t) area.size(),
+                                                 list_core, program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+    ASSERT_EQ(plan.n_programs, 1u);
+    ASSERT_EQ(plan.program_bytes, 92u);
+    EXPECT_EQ(plan.n_lists, 2u);  // one TPC list + the MME dispatch
+
+    const uint32_t expect[23] = {
+        0x00200149u, 0x00000000u, 0x52008000u, 0x10016001u, 0x52008000u, 0x10016001u,  // MME recipe base
+        0x00000129u, 0x00000001u, 0x00010000u, 0x00000000u,                            // TPC recipe base
+        0x00000025u, 0x00000000u,                                                      // sched NOP
+        0x21803C06u, 0x00000100u, 0x00000001u,                                         // alloc {MME,TPC} target 30
+        0x0000C407u, 0x00000001u, 0x90010000u,                                         // TPC dispatch
+        0x0000C007u, 0x00010001u, 0x90010200u,                                         // MME dispatch
+        0x02000003u, 0x00000100u,                                                      // dispatch barrier
+    };
+    for (uint32_t i = 0; i < 23; i++) {
+        uint32_t got = 0;
+        memcpy(&got, program.data() + 4u * i, sizeof(got));
+        EXPECT_EQ(got, expect[i]) << "program dword " << i;
+    }
+
+    // The MME list pair is past the one TPC pair: a 256-B dynamic shell and a
+    // 512-B static PAIR, i.e. TWO 256-B lists (build_static_pair_2chunk writes
+    // one descriptor per 256-B chunk), so each is decoded on its own. Their
+    // descriptors point at the MME CB chunks (0x820 / 0xC20).
+    const uint8_t * mme_stat = area.data() + SCAL_PASS_LIST_PAIR_BYTES + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+    const auto      d0       = decode_static_list(mme_stat);
+    const auto      d1       = decode_static_list(mme_stat + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+    ASSERT_EQ(d0.size(), 1u);
+    ASSERT_EQ(d1.size(), 1u);
+    EXPECT_EQ(d0[0].cb_size, 768u);
+    EXPECT_EQ(d0[0].addr_index, 0u);
+    EXPECT_EQ(d0[0].addr_offset, 0x820u);
+    EXPECT_EQ(d0[0].cpu_index, 0u);
+    EXPECT_EQ(d1[0].cb_size, 768u);
+    EXPECT_EQ(d1[0].addr_offset, 0xC20u);
+    EXPECT_EQ(d1[0].cpu_index, 1u);
+}
+
+// h1337 Item 0: with the MME absent the builder takes the pre-change path
+// byte for byte. Pin the TPC-only program for the same one-chunk pass; it is
+// the UPDATE_RECIPE_BASE_V2 + NOP + one 12-B dispatch (36 B) every existing
+// pin already assumes, so the merged branch cannot have moved it.
+TEST_F(ScalStreamTest, ScalTpcPassMmeAbsentKeepsTheTpcOnlyProgramBytes) {
+    constexpr uint64_t base      = 0x10000u;
+    constexpr uint32_t list_core = 0x90010000u;
+    scal_pass_chunk    chunk     = { base + 0x40u, 24u, tpc_qid(0) };
+    scal_pass_opts     opts{};
+    opts.recipe_base_va = base;
+    opts.list_end       = scal_pass_list_end::pad;
+    // opts.mme.present stays false (the default).
+
+    std::vector<uint8_t> area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(&chunk, 1, opts, area.data(), (uint32_t) area.size(),
+                                                 list_core, program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+    ASSERT_EQ(plan.program_bytes, 36u);
+    const uint32_t expect[9] = { 0x00000129u, 0x00000001u, 0x00010000u, 0x00000000u,
+                                 0x00000025u, 0x00000000u,
+                                 0x0000C407u, 0x00000001u, 0x90010000u };
+    for (uint32_t i = 0; i < 9; i++) {
+        uint32_t got = 0;
+        memcpy(&got, program.data() + 4u * i, sizeof(got));
+        EXPECT_EQ(got, expect[i]) << "program dword " << i;
+    }
+}
+
 }  // namespace

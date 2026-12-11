@@ -93,6 +93,8 @@ class ops_knobs {
     bool             mme_dt_bf16() const { return mme_dt_bf16_; }
     bool             mme_cg() const { return mme_cg_; }
     bool             mme_mul_mat() const { return mme_mul_mat_; }
+    // h1337 Item 1: the claim's MME dispatch rides the pass's scheduler program.
+    bool             mme_in_pass() const { return mme_in_pass_; }
     const char *     gemv_sp_kernel() const { return gemv_sp_kernel_; }
     bool             cpy_packed() const { return cpy_packed_; }
     const char *     fa_kernel() const { return fa_kernel_; }
@@ -249,6 +251,7 @@ class ops_knobs {
         }
         mme_cg_      = set_nonzero("GGML_GAUDI_MME_CG");
         mme_mul_mat_ = on("GGML_GAUDI_MME_MUL_MAT");
+        mme_in_pass_ = set_nonzero("GGML_GAUDI_MME_IN_PASS");
         gemv_sp_kernel_ = str("GGML_GAUDI_GEMV_SP_KERNEL");
         {
             const char * v = str("GGML_GAUDI_FA_KERNEL");
@@ -381,6 +384,7 @@ class ops_knobs {
     bool             mme_dt_bf16_          = false;
     bool             mme_cg_               = false;
     bool             mme_mul_mat_          = false;
+    bool             mme_in_pass_          = false;
     const char *     gemv_sp_kernel_       = nullptr;
     bool             cpy_packed_           = true;
     const char *     fa_kernel_            = "ggml_flash_attn_ext_f32_chains2";

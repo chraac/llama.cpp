@@ -3191,13 +3191,21 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast failed\n");
         return false;
     }
+    // h1337 Item 1 — the merged-program transport. When the launcher can fold
+    // the MME dispatch into the pass's scheduler program (the MME_IN_PASS knob
+    // plus the batch + scal-pass launcher), the cast stays enqueued, the MME is
+    // queued at the cast's anchor with NO drain and NO poll, and the widen/trim
+    // follow it as ordinary lists. Otherwise this is the shipped path unchanged.
+    const bool merged = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
     // The MME dispatch rides the scal stream, not the launcher's CS: drain the
     // cast first or a batched/pipelined launcher would let the engine read A
     // before the TPC wrote it. h840: drain_claim_cast() is the scoped arm
     // (GGML_GAUDI_CLAIM_SCOPED_DRAIN=1) — wait only this cast's own words, so a
     // neighbour op's unreached word in the same pass does not fail the claim.
     // Default: the full synchronize() (byte-identical to the shipped path).
-    if (l.drain_claim_cast() != 0) {
+    // Merged: the cast is NOT drained — it and the MME ride one program (the
+    // pass's words are the only wait, the next flush's).
+    if (!merged && l.drain_claim_cast() != 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast did not drain\n");
         return false;
     }
@@ -3243,33 +3251,53 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     // the dispatch (a credit that lands earlier would be inside the seed and
     // never waited for), dispatch without the SOB poll, then wait for exactly
     // one credit — one alloc+release barrier per launch.
-    const bool cg_on = mme_cg_on();
-    uint64_t   cg_seed = 0;
-    if (cg_on) {
-        std::string cg_err;
-        if (!scal_cg_seed_compute(fd, &cg_seed, &cg_err)) {
-            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: GGML_GAUDI_MME_CG: seed: %s\n",
-                           cg_err.empty() ? "(no reason)" : cg_err.c_str());
+    if (merged) {
+        // h1337 Item 1: prepare (plan + bind + publish both QMAN CBs) WITHOUT a
+        // dispatch, then queue it into the pending pass at the cast's anchor.
+        // No host wait: the MME and the cast ride one program, and the widen/trim
+        // queued below are the pass's published words.
+        gaudi_raw_dispatch mme_raw{};
+        if (!mme_prepare_fp16_abt(l, shape, ops, &mme_raw, dt, &err)) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: prepare: %s\n",
+                           err.empty() ? "(no reason)" : err.c_str());
             return false;
         }
-        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: completion on scal compute_completion_queue0, seed %llu\n",
-                      (unsigned long long) cg_seed);
-    }
-    if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on)) {
-        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: submit: %s\n", err.empty() ? "(no reason)" : err.c_str());
-        return false;
-    }
-    if (cg_on) {
-        std::string cg_err;
-        const uint64_t kMmeCgTimeoutUs = 2000000;  // the SOB poll's 2 s budget
-        if (!scal_cg_wait_compute(fd, cg_seed + 1, kMmeCgTimeoutUs, &cg_err)) {
-            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: GGML_GAUDI_MME_CG: wait: %s\n",
-                           cg_err.empty() ? "(no reason)" : cg_err.c_str());
+        if (!gaudi_launcher_queue_mme(l, mme_raw)) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: queue-in-pass refused\n");
             return false;
         }
-        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: completion on scal compute_completion_queue0, "
-                      "credit %llu -> %llu\n",
-                      (unsigned long long) cg_seed, (unsigned long long) (cg_seed + 1));
+        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam QUEUED-IN-PASS M=%u N=%u K=%u (the MME list rides the "
+                      "pass's program; A 0x%llx C 0x%llx)\n",
+                      shape.m, shape.n, shape.k, (unsigned long long) a_va, (unsigned long long) c_va);
+    } else {
+        const bool cg_on = mme_cg_on();
+        uint64_t   cg_seed = 0;
+        if (cg_on) {
+            std::string cg_err;
+            if (!scal_cg_seed_compute(fd, &cg_seed, &cg_err)) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: GGML_GAUDI_MME_CG: seed: %s\n",
+                               cg_err.empty() ? "(no reason)" : cg_err.c_str());
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: completion on scal compute_completion_queue0, seed %llu\n",
+                          (unsigned long long) cg_seed);
+        }
+        if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on)) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: submit: %s\n", err.empty() ? "(no reason)" : err.c_str());
+            return false;
+        }
+        if (cg_on) {
+            std::string cg_err;
+            const uint64_t kMmeCgTimeoutUs = 2000000;  // the SOB poll's 2 s budget
+            if (!scal_cg_wait_compute(fd, cg_seed + 1, kMmeCgTimeoutUs, &cg_err)) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: GGML_GAUDI_MME_CG: wait: %s\n",
+                               cg_err.empty() ? "(no reason)" : cg_err.c_str());
+                return false;
+            }
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: completion on scal compute_completion_queue0, "
+                          "credit %llu -> %llu\n",
+                          (unsigned long long) cg_seed, (unsigned long long) (cg_seed + 1));
+        }
     }
 
     // h721: widen C on the DEVICE (fp16 plane -> f32 dst), no host round-trip.
@@ -3299,9 +3327,15 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
             return false;
         }
     }
-    GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s wall=%llu us (A 0x%llx B 0x%llx C 0x%llx)\n",
-                  dst->name, (unsigned long long) wall, (unsigned long long) a_va,
-                  (unsigned long long) b_va, (unsigned long long) c_va);
+    if (merged) {
+        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s in-pass (A 0x%llx B 0x%llx C 0x%llx)\n",
+                      dst->name, (unsigned long long) a_va, (unsigned long long) b_va,
+                      (unsigned long long) c_va);
+    } else {
+        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s wall=%llu us (A 0x%llx B 0x%llx C 0x%llx)\n",
+                      dst->name, (unsigned long long) wall, (unsigned long long) a_va,
+                      (unsigned long long) b_va, (unsigned long long) c_va);
+    }
     return true;
 }
 

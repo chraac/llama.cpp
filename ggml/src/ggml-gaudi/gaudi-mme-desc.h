@@ -384,5 +384,77 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
     return true;
 }
 
+// h1337 Item 1 — the pass-program transport. The claim's MME dispatch can ride
+// the SAME scheduler program as the pass's TPC lists (its cast and widen)
+// instead of being submitted on its own transport. `mme_prepare_fp16_abt` is
+// the device-free half of `mme_submit_fp16_abt` WITHOUT the dispatch: it plans
+// and binds the two descriptors, builds and publishes both QMAN CBs into the
+// launcher's scratch, and fills `raw` with the carrier fields the pass builder
+// needs. `gaudi_launcher_queue_mme` records that carrier into the launcher's
+// pending pass at the current TPC-chunk anchor; the submission happens when the
+// pass flushes. Both launcher bridges are no-ops (false) for the mock and for a
+// launcher with no scal session, so the claim falls back to the shipped path.
+inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
+                                 gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error) {
+    const int fd = l.device_fd();
+    auto fail = [&](const char * what) {
+        if (error != nullptr) {
+            *error = what;
+        }
+        std::fprintf(stderr, "ggml-gaudi: mme-mulmat seam: %s\n", what);
+        return false;
+    };
+    if (fd < 0 || raw == nullptr) {
+        return fail("no device fd");
+    }
+    if (shape.m == 0 || shape.n == 0 || shape.k == 0) {
+        return fail("empty shape");
+    }
+    using namespace mme;
+    const uint32_t recipe_base_offset = 0x820;
+    const size_t   cb_span   = (size_t) recipe_base_offset + seam_engine_stride + mme_cb_bytes;
+    const uint64_t cb_base   = l.scratch_slot(3, cb_span);
+    if (cb_base == 0) {
+        return fail("no CB scratch");
+    }
+    seam_plan plan;
+    if (!plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan, error, dtype)) {
+        return fail("descriptor plan failed");
+    }
+    if (!bind_seam_operands(&plan, ops, error)) {
+        return fail("operand binding refused");
+    }
+    uint8_t cb[mme_cb_bytes];
+    for (uint32_t e = 0; e < engine_nr; ++e) {
+        const uint32_t n = build_mme_cb(cb, sizeof(cb), plan.desc[e]);
+        if (n != mme_cb_bytes) {
+            return fail("CB build failed");
+        }
+        if (!gaudi_session_copy_h2d(fd, plan.cb_va[e], cb, n)) {
+            return fail("CB publish failed");
+        }
+    }
+    std::fprintf(stderr, "%s\n", plan.trace);
+    gaudi_raw_dispatch out = {};
+    out.present                           = 1;
+    out.cb_bytes                          = mme_cb_bytes;
+    out.cb_dev_va                         = plan.cb_va[0];
+    out.engine_group                      = SCHED_GROUP_MME_COMPUTE;
+    out.qid                               = GAUDI2_QID_DCORE0_MME_0_0;
+    out.target_value                      = 5;
+    out.cmpt_group_index                  = 0;
+    out.recipe_base_index                 = RECIPE_IDX_PATCHING;
+    out.recipe_base_offset                = plan.recipe_base_offset;
+    out.cpu_index                         = 0xFE;  // CPU_INDEX_ALL; the static chunks carry the engine tags
+    out.static_chunks                     = plan.static_chunks;
+    out.static_ecb_list_eng_offset_chunks = plan.static_ecb_list_eng_offset_chunks;
+    out.single_static_chunk               = plan.single_static_chunk;
+    *raw = out;
+    return true;
+}
+
+bool gaudi_launcher_mme_in_pass_ready(launcher & l);
+bool gaudi_launcher_queue_mme(launcher & l, const gaudi_raw_dispatch & raw);
+
 } // namespace gaudi
 } // namespace ggml

@@ -39,6 +39,7 @@
 #include "gaudi-host-map.h"
 #include "gaudi-kernel-loader.h"
 #include "gaudi-launch.h"
+#include "gaudi-mme-desc.h"  // h1337 Item 1: the launcher bridge declarations + mme_prepare_fp16_abt
 
 #include "gaudi-cb.h"
 #include "gaudi-arc-cmds.h"    // S26: qid -> QMAN ARC (the fence's DCCM window)
@@ -568,6 +569,16 @@ class hlthunk_launcher final : public launcher {
         // the legacy submit path byte-identical to the pre-change backend. Read
         // once, in this per-launcher constructor.
         scal_pass_on_ = !ggml::gaudi::scal_pass_knob_off();
+        // h1337 Item 1: the claim's MME dispatch rides the pass's scheduler
+        // program instead of its own transport. Default OFF; exactly "0" or
+        // unset/empty is OFF. Read once, here, in the per-launcher constructor.
+        // While ON, the L10 prepared-pass cache is disabled for the process:
+        // a replayed pass would omit the MME dispatch, which is not part of the
+        // stored chunk list (see pass_cache_on()).
+        {
+            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_MME_IN_PASS");
+            claim_mme_in_pass_ = v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+        }
         // h1317 Item 36: when the scal pass is engaged — the flag above AND the
         // scal session the device constructor brought up — Synapse's launch
         // form becomes the process default. Armed HERE, in the per-launcher
@@ -2638,6 +2649,27 @@ class hlthunk_launcher final : public launcher {
         return 0;
     }
 
+    // h1337 Item 1: the merged-program transport for the claim's MME dispatch.
+    // `mme_in_pass_ready` is the cheap eligibility probe the claim asks BEFORE
+    // it casts (so an ineligible launcher falls back to the shipped drain +
+    // submit path without paying the CB build twice). `queue_mme_in_pass`
+    // records a prepared dispatch and its anchor (the TPC chunks queued so far)
+    // for scal_pass_submit_chunks() to fold into the pass's one program; it
+    // does not submit anything.
+    bool mme_in_pass_ready() const {
+        return claim_mme_in_pass_ && batch_ && batch_ready_ && scal_pass_on_ && session_ != nullptr &&
+               session_->scal() != nullptr;
+    }
+    bool queue_mme_in_pass(const gaudi_raw_dispatch & raw) {
+        if (!mme_in_pass_ready() || raw.present == 0 || pending_mme_valid_) {
+            return false;
+        }
+        pending_mme_raw_          = raw;
+        pending_mme_after_chunks_ = (uint32_t) batch_chunks_.size();
+        pending_mme_valid_        = true;
+        return true;
+    }
+
     // batch owns the SRAM image and defers submission to synchronize(), so the
     // S8 pipeline ring (which would overlap the batch area) stays off
     void set_pipeline(bool on) override { pipeline_ = on && !batch_; }
@@ -2686,6 +2718,7 @@ class hlthunk_launcher final : public launcher {
                !batch_ring_words_ && (!batch_wait_words_ || pass_cache_words_on_) &&
                !batch_flush_each_ &&
                !publish_witness_ && !claim_scoped_drain_ && !order_fence_ && !order_drv_wait_ &&
+               !claim_mme_in_pass_ &&  // h1337: a replay would omit the pass's MME dispatch
                !order_wdump_on();
     }
 
@@ -3315,6 +3348,17 @@ class hlthunk_launcher final : public launcher {
     // submit path is byte-identical to the pre-change backend. The pass cannot
     // engage without the shim (every consumer also tests session_->scal()).
     bool     scal_pass_on_   = false;
+    // h1337 Item 1: GGML_GAUDI_MME_IN_PASS, read ONCE in the constructor. When
+    // set, the claim queues its MME dispatch into the pass being built instead
+    // of submitting it on its own transport, and the L10 prepared-pass cache is
+    // disabled (a replay would omit the MME, which is not a chunk).
+    bool     claim_mme_in_pass_ = false;
+    // The pending MME dispatch the claim queued for the pass being built: the
+    // raw carrier fields and the TPC-chunk count at which it was queued (its
+    // anchor). Consumed (and cleared) by scal_pass_submit_chunks().
+    bool                pending_mme_valid_ = false;
+    gaudi_raw_dispatch  pending_mme_raw_{};
+    uint32_t            pending_mme_after_chunks_ = 0;
     // h1326 Item 1: the resolved launch form, read ONCE at init (after the
     // scal-pass default is armed) so no launch or pass re-derives it. Only 5
     // (vendor_init) turns on the per-engine prefetch tracking; every other form
@@ -6993,6 +7037,23 @@ class hlthunk_launcher final : public launcher {
         // per-pass slots and alternate by pass parity (depth 1: one slot, 0).
         opts.list_slots = queue_depth_ > 1 ? 2u : 1u;
         opts.list_slot  = queue_depth_ > 1 ? (uint32_t) (batch_passes_ & 1u) : 0u;
+        // h1337 Item 1: fold the claim's pending MME dispatch into this pass's
+        // one scheduler program. The builder emits the MME list pair and one
+        // dispatch at the anchor the claim recorded (the chunks queued before
+        // it are its cast; the widen/trim follow it). No cache: scal_tpc_pass_
+        // submit disables the list cache for a pass that carries an MME.
+        if (pending_mme_valid_) {
+            opts.mme.present           = true;
+            opts.mme.recipe_base_va    = pending_mme_raw_.cb_dev_va - pending_mme_raw_.recipe_base_offset;
+            opts.mme.cb_va_offset      = pending_mme_raw_.recipe_base_offset;
+            opts.mme.cb_size           = pending_mme_raw_.cb_bytes;
+            opts.mme.recipe_base_index = pending_mme_raw_.recipe_base_index;
+            opts.mme.target_value      = pending_mme_raw_.target_value;
+            opts.mme.cmpt_group_index  = pending_mme_raw_.cmpt_group_index;
+            opts.mme.static_chunks     = pending_mme_raw_.static_chunks;
+            opts.mme.eng_offset_chunks = pending_mme_raw_.static_ecb_list_eng_offset_chunks;
+            opts.mme.after_chunks      = pending_mme_after_chunks_;
+        }
         scal_tpc_pass_plan plan{};
         std::string        err;
         const bool timing = scal_pass_timing_enabled();
@@ -7002,6 +7063,7 @@ class hlthunk_launcher final : public launcher {
         }
         const auto unit_t0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool submitted = scal_tpc_pass_submit(session_->fd(), chunks.data(), chunks.size(), opts, &err, &plan);
+        pending_mme_valid_ = false;  // consumed by this pass (success or not)
         if (timing) {
             scal_pass_timing_add_unit(
                 std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - unit_t0).count());
@@ -8251,6 +8313,21 @@ class hlthunk_launcher final : public launcher {
     uint64_t wait_chunks_  = 0;
     long     batch_pass_bytes_  = 0;
 };
+
+// h1337 Item 1: the launcher-side bridges the MME claim uses to fold its
+// dispatch into the pass's program. Defined after hlthunk_launcher so the
+// concrete type is complete; a launcher that is not the real hlthunk one (the
+// mock) has no pending pass and answers false, so the claim keeps the shipped
+// drain + submit path.
+bool gaudi_launcher_mme_in_pass_ready(launcher & l) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->mme_in_pass_ready();
+}
+
+bool gaudi_launcher_queue_mme(launcher & l, const gaudi_raw_dispatch & raw) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->queue_mme_in_pass(raw);
+}
 
 launcher * create_hlthunk_launcher(int fd) {
     auto * l = new hlthunk_launcher(fd);
