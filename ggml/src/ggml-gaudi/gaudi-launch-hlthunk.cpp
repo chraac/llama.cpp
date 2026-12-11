@@ -579,6 +579,19 @@ class hlthunk_launcher final : public launcher {
             const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_MME_IN_PASS");
             claim_mme_in_pass_ = v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
         }
+        // h1337 diagnostic bisect: GGML_GAUDI_MME_IN_PASS_DIAG is a bitmask,
+        // meaningful only under MME_IN_PASS, read ONCE here. 1: no widen fence;
+        // 2: no cast->MME fence (MME buffers unfenced, mons 1300/1301 off);
+        // 4: no per-op object resets; 8: no per-op re-arm words; 16: print
+        // dcore0 SOB 0x401/0x400 before each merged program and when its pass's
+        // words are reached or time out. It changes only the mechanism's
+        // packets; with it unset the knob path is byte-identical.
+        if (claim_mme_in_pass_) {
+            if (const char * d = ggml::gaudi::knob_getenv("GGML_GAUDI_MME_IN_PASS_DIAG");
+                d != nullptr && d[0] != '\0') {
+                mme_diag_ = (uint32_t) std::strtoul(d, nullptr, 0);
+            }
+        }
         // h1317 Item 36: when the scal pass is engaged — the flag above AND the
         // scal session the device constructor brought up — Synapse's launch
         // form becomes the process default. Armed HERE, in the per-launcher
@@ -2704,8 +2717,28 @@ class hlthunk_launcher final : public launcher {
         if (!mme_in_pass_ready()) {
             return false;
         }
-        mme_fence_next_tpc_ = true;
+        // DIAG bit 1: no widen fence (no head packet).
+        if ((mme_diag_ & 1u) == 0u) {
+            mme_fence_next_tpc_ = true;
+        }
         return true;
+    }
+    // DIAG bit 2: the MME CBs are unfenced (the claim asks before prepare).
+    bool mme_buffers_fenced() const { return mme_in_pass_ready() && (mme_diag_ & 2u) == 0u; }
+    // DIAG bit 16: print dcore0 SOB 0x401 (cast) and 0x400 (MME) with the same
+    // host debug read the claim's poll uses. Used pre-submit and at the word wait.
+    void mme_diag_print(const char * when) const {
+        if ((mme_diag_ & 16u) == 0u || session_ == nullptr) {
+            return;
+        }
+        uint32_t   v401 = 0, v400 = 0;
+        const bool r401 = detail::mme_sob_read(session_->fd(),
+                                               (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), &v401);
+        const bool r400 = detail::mme_sob_read(session_->fd(),
+                                               (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), &v400);
+        fprintf(stderr, "[mme-diag] %s pass=%llu cast401=%s%u mme400=%s%u\n", when,
+                (unsigned long long) batch_inflight_pass_, r401 ? "" : "?", r401 ? v401 : 0u, r400 ? "" : "?",
+                r400 ? v400 : 0u);
     }
 
     // batch owns the SRAM image and defers submission to synchronize(), so the
@@ -3406,6 +3439,11 @@ class hlthunk_launcher final : public launcher {
     uint32_t mme_cast_sob_      = 0;
     bool     mme_fence_next_tpc_ = false;
     bool     mme_monitors_armed_ = false;
+    // h1337 diagnostic bisect (GGML_GAUDI_MME_IN_PASS_DIAG), read once in the
+    // constructor. `mme_diag_pass_` is the pass number that carried the last
+    // merged MME, so the word wait can print the objects for THAT pass.
+    uint32_t mme_diag_      = 0;
+    uint64_t mme_diag_pass_ = UINT64_MAX;
     // h1326 Item 1: the resolved launch form, read ONCE at init (after the
     // scal-pass default is armed) so no launch or pass re-derives it. Only 5
     // (vendor_init) turns on the per-engine prefetch tracking; every other form
@@ -6906,6 +6944,8 @@ class hlthunk_launcher final : public launcher {
                 batch_witness_dual_report("fallback");
                 batch_witness_sentinel_report("fallback");
                 batch_witness_self_report("fallback");
+                // h1337 DIAG bit 16: the objects at the pass's wait timeout.
+                mme_diag_print("post-wait-timeout");
                 return false;
             }
             usleep(50);
@@ -6921,6 +6961,8 @@ class hlthunk_launcher final : public launcher {
         fprintf(stderr, "[gaudi-h667-words] %zu published words reached value %d (one per op partition), "
                         "%zu polls, %llu us\n", batch_inflight_words_.size(), want, polls,
                         (unsigned long long) elapsed_us());
+        // h1337 DIAG bit 16: the objects when the pass's words are reached.
+        mme_diag_print("post-wait-reached");
         return true;
     }
 
@@ -7106,21 +7148,47 @@ class hlthunk_launcher final : public launcher {
             // dcore0/dcore2 MME QMAN fence registers; 1302 watches the MME object
             // (target 2, both engines) and credits the widen engine's (TPC0)
             // fence register. The one-time arming runs before the first merged
-            // pass; the arm words are re-written every op.
-            opts.mme.n_reset   = 2;
-            opts.mme.reset[0]  = { (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), 0 };
-            opts.mme.reset[1]  = { (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), 0 };
-            opts.mme.n_mon     = 3;
-            opts.mme.mon[0]    = { 1300u, 0x1000007ffc0ca2dcull, sm_objs::mon_arm_for_sob(0x401u, 1u, false) };
-            opts.mme.mon[1]    = { 1301u, 0x1000007ffc4ca2dcull, sm_objs::mon_arm_for_sob(0x401u, 1u, false) };
-            opts.mme.mon[2]    = { 1302u, 0x1000007ffc00a2dcull, sm_objs::mon_arm_for_sob(0x400u, 2u, false) };
-            opts.mme.n_arm     = opts.mme.n_mon;
-            for (uint32_t mi = 0; mi < opts.mme.n_arm; mi++) {
-                opts.mme.arm[mi].addr =
-                    (uint32_t) (smsync::mon_addr(0, opts.mme.mon[mi].id, smsync::mon_reg::arm) & 0xFFFFFFFFull);
-                opts.mme.arm[mi].val = opts.mme.mon[mi].arm_word;
+            // pass; the arm words are re-written every op. The DIAG bitmask drops
+            // the pieces it names (meaningful only under MME_IN_PASS):
+            //   1 -> no monitor 1302 (no widen fence)
+            //   2 -> no monitors 1300/1301 (no cast->MME fence)
+            //   4 -> no resets; 8 -> no re-arm words.
+            if ((mme_diag_ & 4u) == 0u) {
+                opts.mme.n_reset  = 2;
+                opts.mme.reset[0] = { (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), 0 };
+                opts.mme.reset[1] = { (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), 0 };
+            }
+            uint32_t nm = 0;
+            if ((mme_diag_ & 2u) == 0u) {
+                opts.mme.mon[nm++] = { 1300u, 0x1000007ffc0ca2dcull, sm_objs::mon_arm_for_sob(0x401u, 1u, false) };
+                opts.mme.mon[nm++] = { 1301u, 0x1000007ffc4ca2dcull, sm_objs::mon_arm_for_sob(0x401u, 1u, false) };
+            }
+            if ((mme_diag_ & 1u) == 0u) {
+                opts.mme.mon[nm++] = { 1302u, 0x1000007ffc00a2dcull, sm_objs::mon_arm_for_sob(0x400u, 2u, false) };
+            }
+            opts.mme.n_mon = nm;
+            if ((mme_diag_ & 8u) == 0u) {
+                opts.mme.n_arm = nm;
+                for (uint32_t mi = 0; mi < opts.mme.n_arm; mi++) {
+                    opts.mme.arm[mi].addr =
+                        (uint32_t) (smsync::mon_addr(0, opts.mme.mon[mi].id, smsync::mon_reg::arm) & 0xFFFFFFFFull);
+                    opts.mme.arm[mi].val = opts.mme.mon[mi].arm_word;
+                }
             }
             opts.mme.arm_due = !mme_monitors_armed_;
+            // DIAG bit 16: the object values immediately before this merged
+            // program is submitted, and the pass number the word wait reports.
+            mme_diag_pass_ = batch_passes_;
+            if ((mme_diag_ & 16u) != 0u) {
+                uint32_t v401 = 0xFFFFFFFFu, v400 = 0xFFFFFFFFu;
+                const bool r401 = detail::mme_sob_read(session_->fd(),
+                                                       (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), &v401);
+                const bool r400 = detail::mme_sob_read(session_->fd(),
+                                                       (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), &v400);
+                fprintf(stderr, "[mme-diag] pre-submit pass=%llu cast401=%s%u mme400=%s%u\n",
+                        (unsigned long long) batch_passes_, r401 ? "" : "?", r401 ? v401 : 0u,
+                        r400 ? "" : "?", r400 ? v400 : 0u);
+            }
         }
         scal_tpc_pass_plan plan{};
         std::string        err;
@@ -8408,6 +8476,11 @@ bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32) {
 bool gaudi_launcher_mme_fence_widen(launcher & l) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
     return h != nullptr && h->mme_fence_widen();
+}
+
+bool gaudi_launcher_mme_buffers_fenced(launcher & l) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->mme_buffers_fenced();
 }
 
 launcher * create_hlthunk_launcher(int fd) {

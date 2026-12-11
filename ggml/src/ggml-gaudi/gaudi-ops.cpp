@@ -3273,7 +3273,7 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
         // No host wait: the MME and the cast ride one program, and the widen/trim
         // queued below are the pass's published words.
         gaudi_raw_dispatch mme_raw{};
-        if (!mme_prepare_fp16_abt(l, shape, ops, &mme_raw, dt, &err)) {
+        if (!mme_prepare_fp16_abt(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l))) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: prepare: %s\n",
                            err.empty() ? "(no reason)" : err.c_str());
             return false;

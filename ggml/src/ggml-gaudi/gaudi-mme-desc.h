@@ -415,7 +415,8 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
 // pass flushes. Both launcher bridges are no-ops (false) for the mock and for a
 // launcher with no scal session, so the claim falls back to the shipped path.
 inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
-                                 gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error) {
+                                 gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
+                                 bool fence = true) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -435,10 +436,12 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
     // h1337 Item 3: each MME QMAN CB begins with packet_fence{id 3, target 1,
     // dec 1} (8 B), so the engine waits for its monitor credit (the cast
     // finishing) before executing the descriptor. The CB span grows by the 8-B
-    // head so chunk 1 (at +0xC20, a 0x300-B slot) still holds 776 B.
-    const uint32_t mme_fence_bytes = 8;
-    const size_t   cb_span   = (size_t) recipe_base_offset + seam_engine_stride + mme_cb_bytes + mme_fence_bytes;
-    const uint64_t cb_base   = l.scratch_slot(3, cb_span);
+    // head so chunk 1 (at +0xC20, a 0x300-B slot) still holds 776 B. `fence`
+    // false is the DIAG bit-2 control: the plain 768-B CB, no head packet.
+    const uint32_t fence_bytes = fence ? mme_fence_bytes : 0u;
+    const uint32_t cb_bytes    = mme_cb_bytes + fence_bytes;
+    const size_t   cb_span = (size_t) recipe_base_offset + seam_engine_stride + cb_bytes;
+    const uint64_t cb_base = l.scratch_slot(3, cb_span);
     if (cb_base == 0) {
         return fail("no CB scratch");
     }
@@ -451,8 +454,9 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
     }
     uint8_t cb[mme_fenced_cb_bytes];
     for (uint32_t e = 0; e < engine_nr; ++e) {
-        const uint32_t n = build_mme_cb_fenced(cb, sizeof(cb), plan.desc[e]);
-        if (n != mme_fenced_cb_bytes) {
+        const uint32_t n = fence ? build_mme_cb_fenced(cb, sizeof(cb), plan.desc[e])
+                                 : build_mme_cb(cb, sizeof(cb), plan.desc[e]);
+        if (n != cb_bytes) {
             return fail("CB build failed");
         }
         if (!gaudi_session_copy_h2d(fd, plan.cb_va[e], cb, n)) {
@@ -462,7 +466,7 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
     std::fprintf(stderr, "%s\n", plan.trace);
     gaudi_raw_dispatch out = {};
     out.present                           = 1;
-    out.cb_bytes                          = mme_fenced_cb_bytes;
+    out.cb_bytes                          = cb_bytes;
     out.cb_dev_va                         = plan.cb_va[0];
     out.engine_group                      = SCHED_GROUP_MME_COMPUTE;
     out.qid                               = GAUDI2_QID_DCORE0_MME_0_0;
@@ -486,6 +490,8 @@ bool gaudi_launcher_queue_mme(launcher & l, const gaudi_raw_dispatch & raw);
 // head with the engine fence packet the MME monitors credit (id 3, target 1).
 bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32);
 bool gaudi_launcher_mme_fence_widen(launcher & l);
+// h1337 DIAG bit 2: true = fence the MME CBs (default); false = the unfenced control.
+bool gaudi_launcher_mme_buffers_fenced(launcher & l);
 
 } // namespace gaudi
 } // namespace ggml
