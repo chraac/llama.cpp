@@ -2433,6 +2433,7 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPinsTheMergedProgramBytes) {
     scal_pass_opts     opts{};
     opts.recipe_base_va        = tpc_base;
     opts.list_end              = scal_pass_list_end::switch_cq;  // the pass default (h1337: one variable)
+    opts.bracket               = scal_pass_bracket::launch;      // the 92-B (barriered) case
     opts.mme.present           = true;
     opts.mme.recipe_base_va    = mme_base;
     opts.mme.cb_va_offset      = 0x820;
@@ -2453,6 +2454,7 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPinsTheMergedProgramBytes) {
     ASSERT_EQ(plan.program_bytes, 92u);
     EXPECT_EQ(plan.n_lists, 2u);  // one TPC list + the MME dispatch
     EXPECT_EQ(plan.list_end, scal_pass_list_end::switch_cq);  // reported from o.list_end
+    EXPECT_EQ(plan.bracket, scal_pass_bracket::launch);       // reported from o.bracket
 
     const uint32_t expect[23] = {
         0x00200149u, 0x00000000u, 0x52008000u, 0x10016001u, 0x52008000u, 0x10016001u,  // MME recipe base
@@ -2511,6 +2513,7 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPadEndTail) {
     scal_pass_opts     opts{};
     opts.recipe_base_va        = tpc_base;
     opts.list_end              = scal_pass_list_end::pad;
+    opts.bracket               = scal_pass_bracket::launch;  // hold the bracket: the ONE variable here is the end
     opts.mme.present           = true;
     opts.mme.recipe_base_va    = mme_base;
     opts.mme.cb_va_offset      = 0x820;
@@ -2532,6 +2535,54 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPadEndTail) {
     memcpy(&tpc_tail, area.data() + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE + 12, sizeof(tpc_tail));
     EXPECT_EQ(tpc_tail, ecb_nop_word(/*pad=*/60, /*switch_cq=*/false, 0, false));  // 0x7801
     EXPECT_EQ(tpc_tail, 0x7801u);
+}
+
+// h1337 leg 4: the barrier-less (`none`, the pass default) merged program. No
+// alloc barrier, no dispatch barrier: the MME recipe base (24 B), the TPC recipe
+// base (16 B), the sched NOP (8 B) and one 12-B dispatch per list -> 72 B for one
+// TPC list + one MME list. This pins the whole array so the `none` case cannot
+// silently grow a barrier.
+TEST_F(ScalStreamTest, ScalTpcPassMmeInPassNoBracketPinsTheBarrierlessProgram) {
+    constexpr uint64_t tpc_base  = 0x10000u;
+    constexpr uint64_t mme_base  = 0x1001600152008000ull;
+    constexpr uint32_t list_core = 0x90010000u;
+    scal_pass_chunk    chunk     = { tpc_base + 0x40u, 24u, tpc_qid(0) };
+    scal_pass_opts     opts{};
+    opts.recipe_base_va        = tpc_base;
+    opts.list_end              = scal_pass_list_end::switch_cq;
+    opts.bracket               = scal_pass_bracket::none;
+    opts.mme.present           = true;
+    opts.mme.recipe_base_va    = mme_base;
+    opts.mme.cb_va_offset      = 0x820;
+    opts.mme.cb_size           = 768;
+    opts.mme.recipe_base_index = 0;
+    opts.mme.static_chunks     = 2;
+    opts.mme.eng_offset_chunks = 1;
+    opts.mme.after_chunks      = 1;
+
+    std::vector<uint8_t> area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(&chunk, 1, opts, area.data(), (uint32_t) area.size(),
+                                                 list_core, program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+    ASSERT_EQ(plan.n_programs, 1u);
+    ASSERT_EQ(plan.program_bytes, 72u);
+    EXPECT_EQ(plan.bracket, scal_pass_bracket::none);
+
+    const uint32_t expect[18] = {
+        0x00200149u, 0x00000000u, 0x52008000u, 0x10016001u, 0x52008000u, 0x10016001u,  // MME recipe base
+        0x00000129u, 0x00000001u, 0x00010000u, 0x00000000u,                            // TPC recipe base
+        0x00000025u, 0x00000000u,                                                      // sched NOP (no alloc barrier)
+        0x0000C407u, 0x00000001u, 0x90010000u,                                         // TPC dispatch
+        0x0000C007u, 0x00010001u, 0x90010200u,                                         // MME dispatch (no dispatch barrier)
+    };
+    for (uint32_t i = 0; i < 18; i++) {
+        uint32_t got = 0;
+        memcpy(&got, program.data() + 4u * i, sizeof(got));
+        EXPECT_EQ(got, expect[i]) << "program dword " << i;
+    }
 }
 
 // h1337 Item 0: with the MME absent the builder takes the pre-change path

@@ -250,20 +250,37 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         const uint32_t n_tpc_lists = n == 0 ? 0 : list_of[n - 1] + 1;
         const uint32_t anchor_list = o.mme.after_chunks < n ? list_of[o.mme.after_chunks] : n_tpc_lists;
 
+        // h1337 leg 4: the merged branch honours the caller's bracket exactly as
+        // the TPC-only path does. `none` (the pass default) is barrier-less: the
+        // MME recipe base, the TPC recipe base, the sched NOP and one 12-B
+        // dispatch per list (72 B for one TPC list + one MME list). `launch`
+        // keeps the 92-B form (one ALLOC_BARRIER_V2 over {MME,TPC} target 30, then
+        // one DISPATCH_BARRIER). `dispatch` is refused by name for a merged pass.
+        const scal_pass_bracket bracket =
+            o.bracket != scal_pass_bracket::none
+                ? o.bracket
+                : (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
+        if (bracket == scal_pass_bracket::dispatch) {
+            return refuse(err,
+                          "mme list: the merged program does not support the per-dispatch bracket (use none or "
+                          "launch)");
+        }
+        const bool     launch_bracket = bracket == scal_pass_bracket::launch;
+        const uint32_t launch_extra_bytes =
+            launch_bracket ? (SCAL_PASS_ALLOC_BARRIER_BYTES + SCAL_PASS_MME_DISPATCH_BARRIER_BYTES) : 0u;
+
         const uint32_t tpc_update_bytes = o.skip_recipe_base_update ? 0u : SCAL_PASS_UPDATE_BYTES;
         const uint64_t prog_bytes =
             (uint64_t) SCAL_PASS_MME_UPDATE_BYTES + (uint64_t) tpc_update_bytes + (uint64_t) SCAL_PASS_NOP_BYTES +
-            (uint64_t) SCAL_PASS_ALLOC_BARRIER_BYTES +
-            (uint64_t) SCAL_PASS_DISPATCH_BYTES * ((uint64_t) n_tpc_lists + 1u) +
-            (uint64_t) SCAL_PASS_MME_DISPATCH_BARRIER_BYTES;
+            (uint64_t) launch_extra_bytes +
+            (uint64_t) SCAL_PASS_DISPATCH_BYTES * ((uint64_t) n_tpc_lists + 1u);
         if (prog_bytes > SCAL_PASS_PROGRAM_LIMIT) {
             return refusef(err,
                            "mme list: %u TPC lists + 1 MME dispatch -> scheduler program %llu B exceeds one %u-B "
                            "chunk (at most %u dispatches; a program that spans two chunks faults the card)",
                            n_tpc_lists, (unsigned long long) prog_bytes, SCAL_PASS_PROGRAM_LIMIT,
                            (SCAL_PASS_PROGRAM_LIMIT - SCAL_PASS_MME_UPDATE_BYTES - tpc_update_bytes -
-                            SCAL_PASS_NOP_BYTES - SCAL_PASS_ALLOC_BARRIER_BYTES -
-                            SCAL_PASS_MME_DISPATCH_BARRIER_BYTES) / SCAL_PASS_DISPATCH_BYTES);
+                            SCAL_PASS_NOP_BYTES - launch_extra_bytes) / SCAL_PASS_DISPATCH_BYTES);
         }
         if (prog_bytes > program_capacity) {
             return refusef(err, "mme list: scheduler program %llu B does not fit the caller's %u-B buffer",
@@ -355,7 +372,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             std::memcpy(program + w + 4, &z, 4);
             w += SCAL_PASS_NOP_BYTES;
         }
-        {
+        if (launch_bracket) {
             ecb::alloc_barrier ab{};
             ab.comp_group_index       = 0;  // compute_completion_queue0
             ab.target_value           = SCAL_PASS_MME_BARRIER_TARGET;  // 30 = 5 (MME) + 25 (TPC)
@@ -396,7 +413,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         if (anchor_list == n_tpc_lists) {
             emit_mme_dispatch();
         }
-        {
+        if (launch_bracket) {
             ecb::dispatch_barrier db{};
             db.watchdog              = 0;  // TDR off
             db.num_engine_group_type = 2;
@@ -425,7 +442,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             plan->list_home             = o.list_home;
             plan->staged_bytes          = 0;
             plan->list_end              = o.list_end;
-            plan->bracket               = scal_pass_bracket::launch;
+            plan->bracket               = bracket;
             plan->skip_recipe_base_update = o.skip_recipe_base_update;
             plan->n_programs            = 1;
             plan->max_program_bytes     = w;
