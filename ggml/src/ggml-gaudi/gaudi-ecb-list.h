@@ -395,6 +395,18 @@ uint32_t build_fence_inc_immediate(uint8_t * out, uint32_t out_capacity);
 // target > 0x3F, or no room).
 uint32_t build_fence_wait(uint8_t * out, uint32_t out_capacity, uint8_t fence_id, uint8_t target);
 
+// h1337 Item 3 — one scheduler LBW_WRITE (opcode 1, 12 B): write `value` to the
+// LBU address `dst_lbu`. The vendored struct
+// (qman_fw/engines-arc/include/gaudi2_arc_sched_packets.h:772-798) is
+// `opcode:5 | reserved:25 | block_next:1 | wait_for_completion:1`, then
+// `dst_addr` (an LBU address, 0xFxxxxxxx — the low-32 alias of a
+// 0x1000007FF... register block), then `src_data`. block_next and
+// wait_for_completion are 0 (GaudiInfer's `lbw()`, direct_mme.cpp:477-483).
+// This is what arms the SM monitor registers ahead of the dispatches. Returns
+// 12, or 0 on a null/small buffer.
+constexpr uint32_t SCHED_LBW_WRITE_BYTES = 12;
+uint32_t sched_write_lbw(uint8_t * out, uint32_t out_capacity, uint32_t dst_lbu, uint32_t value);
+
 // Write the E1 launch program (LAUNCH_PROGRAM_E1_SIZE, 80 B). Returns the byte
 // count or 0 on error. Requires the two-chunk, two-engine carrier (a 512-B
 // static pair), the two-chunk dynamic list, and barriers.present with the

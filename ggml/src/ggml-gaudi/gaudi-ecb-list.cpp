@@ -339,6 +339,17 @@ uint32_t build_fence_wait(uint8_t * out, uint32_t out_capacity, uint8_t fence_id
     return FENCE_WAIT_BYTES;
 }
 
+// h1337 Item 3 — scheduler LBW_WRITE (opcode 1, 12 B). See gaudi-ecb-list.h.
+uint32_t sched_write_lbw(uint8_t * out, uint32_t out_capacity, uint32_t dst_lbu, uint32_t value) {
+    if (out == nullptr || out_capacity < SCHED_LBW_WRITE_BYTES) {
+        return 0;
+    }
+    put_u32(out, 0, SCHED_CMD_LBW_WRITE & 0x1Fu);  // opcode 1; block_next=0, wait_for_completion=0
+    put_u32(out, 4, dst_lbu);
+    put_u32(out, 8, value);
+    return SCHED_LBW_WRITE_BYTES;
+}
+
 // h627 — the E1 form. Byte-for-byte the packet sequence of
 // h495_sob_probe.c append_launch_formA / arm B (run_logs/gaudi/device/
 // arm_B.log:30) and h402_c_fp16_probe.c append_launch: the 2-base UPDATE,

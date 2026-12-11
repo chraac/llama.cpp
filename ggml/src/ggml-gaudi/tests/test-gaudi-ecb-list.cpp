@@ -775,3 +775,18 @@ TEST(GaudiEcbList, StaticList2ChunkPadEndRejectsBadGeometry) {
     EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk_padend(buf, sizeof(buf), &d, ecb::MAX_STATIC_DESCS_2CHUNK + 1));
     EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk_padend(buf, sizeof(buf), nullptr, 1));
 }
+
+// h1337 Item 3 — the scheduler LBW_WRITE's 12 bytes. dst = 0xFC100000 (dcore0 SM
+// OBJS LBU alias) + 0x10000 (monitor config base) + 1300*4 (monitor id), value
+// = the arm word for SOB 0x401 (SID 0x80, mask 0xFD, >=, SOD 1).
+TEST(GaudiEcbList, SchedLbwWriteGolden) {
+    uint8_t buf[16] = {};
+    const uint32_t dst = 0xFC100000u + 0x10000u + 1300u * 4u;  // 0xFC111450
+    EXPECT_EQ(0xFC111450u, dst);
+    EXPECT_EQ(12u, ecb::sched_write_lbw(buf, sizeof(buf), dst, 0x0020FD80u));
+    EXPECT_EQ(0x00000001u, buf[0] | (buf[1] << 8) | (buf[2] << 16) | (uint32_t(buf[3]) << 24));  // opcode 1
+    EXPECT_EQ(dst,          buf[4] | (buf[5] << 8) | (buf[6] << 16) | (uint32_t(buf[7]) << 24));  // dst LBU
+    EXPECT_EQ(0x0020FD80u,  buf[8] | (buf[9] << 8) | (buf[10] << 16) | (uint32_t(buf[11]) << 24));  // value
+    EXPECT_EQ(0u, ecb::sched_write_lbw(buf, 11, dst, 0x20FD80u));  // too small
+    EXPECT_EQ(0u, ecb::sched_write_lbw(nullptr, sizeof(buf), dst, 0x20FD80u));
+}
