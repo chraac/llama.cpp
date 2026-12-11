@@ -1145,4 +1145,24 @@ TEST(GaudiMmeDesc, FencedCbIs776WithHeadFence) {
     EXPECT_EQ(memcmp(fenced + ggml::gaudi::mme::mme_fence_bytes, body, ggml::gaudi::mme::mme_cb_bytes), 0);
 }
 
+// h1338: the one-token weight-size gate. 48 MiB is m = 4096, k = 6144 -- the
+// smallest shape the sweep measured as an MME win; one k-step (256) below it
+// is refused. Above one token the gate never refuses.
+TEST(GaudiMmeDesc, OneTokenWeightGate) {
+    using ggml::gaudi::mme::mme_min_weight_bytes;
+    using ggml::gaudi::mme::mme_weight_worth_it;
+
+    EXPECT_EQ(mme_min_weight_bytes, (size_t) 48 << 20);
+    EXPECT_EQ(mme_min_weight_bytes, (size_t) 4096 * 6144 * 2);
+
+    EXPECT_TRUE(mme_weight_worth_it(4096, 14336, 1));   // 117.44 MB
+    EXPECT_TRUE(mme_weight_worth_it(2048, 14336, 1));   // 58.72 MB
+    EXPECT_TRUE(mme_weight_worth_it(4096, 6144, 1));    // 50.33 MB, exactly at the threshold
+    EXPECT_FALSE(mme_weight_worth_it(4096, 5888, 1));   // 48.23 MB, one k-step under
+    EXPECT_FALSE(mme_weight_worth_it(4096, 4096, 1));   // 33.55 MB, the shape the MME loses
+
+    EXPECT_TRUE(mme_weight_worth_it(16, 256, 2));       // 8 KB, two tokens: still engaged
+    EXPECT_TRUE(mme_weight_worth_it(16, 256, 8));
+}
+
 

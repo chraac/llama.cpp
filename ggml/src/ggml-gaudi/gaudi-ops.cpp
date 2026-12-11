@@ -3176,6 +3176,14 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     }
     using namespace ggml::gaudi;
 
+    // h1338: the weight-size gate (mme::mme_weight_worth_it). At one token a
+    // weight under 48 MiB stays on the TPC GEMV, which is faster there; above
+    // one token every shape stays engaged. Refused before the scratch slot, so
+    // a refused op leaves nothing behind and falls through to the TPC path.
+    if (!mme::mme_weight_worth_it(n, k, n_tok)) {
+        return false;
+    }
+
     // A: the f32 activation -> the seam's operand dtype by a shipped cast
     // kernel (device side, the K15 body), into a scratch plane the MME reads as
     // [n_tok][k]. The fp16 seam uses ggml_cast_f32_to_f16; the bf16 seam uses

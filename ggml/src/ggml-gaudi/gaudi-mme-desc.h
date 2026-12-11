@@ -191,6 +191,31 @@ struct seam_operands {
 // aligned, is refused (the MME would fault at a VA the host cannot see).
 bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string * error = nullptr);
 
+// h1338: the weight-size gate. At one token the claim is worth its host cost
+// only where the weight stream dominates: the 2026-12-11 sweep on the merged
+// path (rev 4c54ad2947, one op per pass, same binary, `m1sweep` / `m1sweepc` /
+// `m1sweepc24`) measured per run, m = 4096 unless noted:
+//
+//   weights   MME      TPC (default / 24 parts)
+//   33.55 MB  156.96   151.06 / 159.18     <- the only shape the MME loses
+//   50.33 MB  157.61   177.63 / 173.30
+//   58.72 MB  157.80   185.36 / 165.58     (m = 2048)
+//   100.66 MB 172.32   287.78 / 261.29
+//   117.44 MB 178.90   323.10 / 277.21
+//   234.88 MB 231.17   597.93 / 495.20     (m = 8192)
+//
+// The MME wall is a flat host-bound ~157 us at the small end (device wait
+// 30-52 us); the TPC wall is its device wait and grows with the bytes. The
+// lines cross at about 37 MB against the default fan-out, and the 24-part TPC
+// passes the default at about 44.5 MB. The threshold is the smallest measured
+// win (m = 4096, k = 6144), which keeps a margin over both crossovers. Above
+// one token the TPC has no f16 GEMM, so those stay engaged at any weight size.
+constexpr size_t mme_min_weight_bytes = (size_t) 48 << 20;
+
+constexpr bool mme_weight_worth_it(uint32_t n, uint32_t k, uint32_t n_tok) {
+    return n_tok > 1 || (size_t) n * k * 2u >= mme_min_weight_bytes;
+}
+
 // Emit the 768-B QMAN CB carrying one descriptor blob. Returns the byte count
 // written, or 0 when out_bytes is too small.
 uint32_t build_mme_cb(uint8_t * out, size_t out_bytes, const uint32_t * desc_words);
