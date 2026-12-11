@@ -2432,7 +2432,7 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPinsTheMergedProgramBytes) {
     scal_pass_chunk    chunk     = { tpc_base + 0x40u, 24u, tpc_qid(0) };
     scal_pass_opts     opts{};
     opts.recipe_base_va        = tpc_base;
-    opts.list_end              = scal_pass_list_end::pad;  // the proven mixed form
+    opts.list_end              = scal_pass_list_end::switch_cq;  // the pass default (h1337: one variable)
     opts.mme.present           = true;
     opts.mme.recipe_base_va    = mme_base;
     opts.mme.cb_va_offset      = 0x820;
@@ -2452,6 +2452,7 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPinsTheMergedProgramBytes) {
     ASSERT_EQ(plan.n_programs, 1u);
     ASSERT_EQ(plan.program_bytes, 92u);
     EXPECT_EQ(plan.n_lists, 2u);  // one TPC list + the MME dispatch
+    EXPECT_EQ(plan.list_end, scal_pass_list_end::switch_cq);  // reported from o.list_end
 
     const uint32_t expect[23] = {
         0x00200149u, 0x00000000u, 0x52008000u, 0x10016001u, 0x52008000u, 0x10016001u,  // MME recipe base
@@ -2467,6 +2468,19 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPinsTheMergedProgramBytes) {
         memcpy(&got, program.data() + 4u * i, sizeof(got));
         EXPECT_EQ(got, expect[i]) << "program dword " << i;
     }
+
+    // The TPC static list's TAIL is the end o.list_end names. TPC list 0's
+    // static chunk starts at area + 256; with one 8-B descriptor the tail begins
+    // at +12. switch_cq end: a switch NOP (ECB_CMD_NOP=1 | switch bit 8 = 0x101)
+    // then a filler NOP (pad 59 dwords = 0x7601). The merged branch must not
+    // force the padding end (h1337; the padding end froze the production pass).
+    uint32_t tpc_tail = 0, tpc_fill = 0;
+    const uint8_t * tpc_stat = area.data() + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+    memcpy(&tpc_tail, tpc_stat + 12, sizeof(tpc_tail));
+    memcpy(&tpc_fill, tpc_stat + 16, sizeof(tpc_fill));
+    EXPECT_EQ(tpc_tail, ecb_nop_word(/*pad=*/0, /*switch_cq=*/true, 0, false));   // 0x101
+    EXPECT_EQ(tpc_tail, 0x101u);
+    EXPECT_EQ(tpc_fill, ecb_nop_word(/*pad=*/59, /*switch_cq=*/false, 0, false)); // 0x7601
 
     // The MME list pair is past the one TPC pair: a 256-B dynamic shell and a
     // 512-B static PAIR, i.e. TWO 256-B lists (build_static_pair_2chunk writes
@@ -2484,6 +2498,40 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPinsTheMergedProgramBytes) {
     EXPECT_EQ(d1[0].cb_size, 768u);
     EXPECT_EQ(d1[0].addr_offset, 0xC20u);
     EXPECT_EQ(d1[0].cpu_index, 1u);
+}
+
+// h1337: the padding-end case kept as the A/B control. The same merged pass
+// built with `pad` ends the TPC static list with ONE padding NOP (pad 60 dwords,
+// switch off = 0x7801) instead of the switch NOP + filler, and reports pad.
+TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPadEndTail) {
+    constexpr uint64_t tpc_base  = 0x10000u;
+    constexpr uint64_t mme_base  = 0x1001600152008000ull;
+    constexpr uint32_t list_core = 0x90010000u;
+    scal_pass_chunk    chunk     = { tpc_base + 0x40u, 24u, tpc_qid(0) };
+    scal_pass_opts     opts{};
+    opts.recipe_base_va        = tpc_base;
+    opts.list_end              = scal_pass_list_end::pad;
+    opts.mme.present           = true;
+    opts.mme.recipe_base_va    = mme_base;
+    opts.mme.cb_va_offset      = 0x820;
+    opts.mme.cb_size           = 768;
+    opts.mme.static_chunks     = 2;
+    opts.mme.eng_offset_chunks = 1;
+    opts.mme.after_chunks      = 1;
+
+    std::vector<uint8_t> area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(&chunk, 1, opts, area.data(), (uint32_t) area.size(),
+                                                 list_core, program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+    ASSERT_EQ(plan.program_bytes, 92u);  // the program is independent of the list end
+    EXPECT_EQ(plan.list_end, scal_pass_list_end::pad);
+    uint32_t tpc_tail = 0;
+    memcpy(&tpc_tail, area.data() + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE + 12, sizeof(tpc_tail));
+    EXPECT_EQ(tpc_tail, ecb_nop_word(/*pad=*/60, /*switch_cq=*/false, 0, false));  // 0x7801
+    EXPECT_EQ(tpc_tail, 0x7801u);
 }
 
 // h1337 Item 0: with the MME absent the builder takes the pre-change path

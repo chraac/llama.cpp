@@ -297,8 +297,20 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                 }
                 descs[nd++] = ecb::static_desc{ chunks[i].cb_size, kRecipeIndex, off[i], tpc[i] };
             }
-            if (ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
-                                                         ecb::kStaticDescV2Fw) == 0) {
+            // The TPC list's end is the one the caller's options name, exactly as
+            // the TPC-only path selects it (switch_cq is the pass default; pad is
+            // the A/B control). h1337: the merged branch must NOT hard-code the
+            // padding end — the padding end froze the production TPC pass at pass
+            // 7 (words that never publish, later passes that do not run) until the
+            // switch end became the default (h1317 Items 25-31); the same
+            // signature froze the merged arm at pass 6.
+            const uint32_t stat_bytes =
+                o.list_end == scal_pass_list_end::switch_cq
+                    ? ecb::build_static_ecb_list_2chunk(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                        ecb::kStaticDescV2Fw)
+                    : ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                               ecb::kStaticDescV2Fw);
+            if (stat_bytes == 0) {
                 return refusef(err, "mme list %u: static list build failed (%u descriptors)", l, nd);
             }
             desc_total += nd;
@@ -412,7 +424,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             plan->area_bytes            = (uint32_t) area_bytes;
             plan->list_home             = o.list_home;
             plan->staged_bytes          = 0;
-            plan->list_end              = scal_pass_list_end::pad;
+            plan->list_end              = o.list_end;
             plan->bracket               = scal_pass_bracket::launch;
             plan->skip_recipe_base_update = o.skip_recipe_base_update;
             plan->n_programs            = 1;
