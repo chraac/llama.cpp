@@ -33,6 +33,7 @@
 #include "gaudi-sched-arc.h"
 #include "gaudi-ops.h"  // h1266: knob_getenv (the scal/MME stream knobs)
 #include "gaudi-session-knobs.h"  // h1327: every session/transport knob, read once
+#include "gaudi-scal-pass-knobs.h"  // h1338: the pass trace flag (GGML_GAUDI_SCAL_PASS_TRACE)
 
 #include "ggml-impl.h"
 
@@ -1311,8 +1312,15 @@ bool scal_stream::submit_vendor_program(const void * program, uint32_t program_b
         set_err(err, "vendor compute0 submit was rejected");
         return false;
     }
-    GGML_LOG_DEBUG("ggml-gaudi: scal-stream: vendor compute0 submitted %u B at pi %llu\n", program_bytes,
-                   (unsigned long long) v.off);
+    // h1338: this was an unconditional GGML_LOG_DEBUG, and ggml's default
+    // callback prints every level, so a release test-backend-ops run wrote one
+    // line per submitted program (120,422 lines in one perf log). It now shares
+    // the pass's trace flag (GGML_GAUDI_SCAL_PASS_TRACE, h1322 lever A): OFF by
+    // default, one cached read, and the arguments are not evaluated when off.
+    if (scal_pass_knobs::instance().trace()) {
+        GGML_LOG_DEBUG("ggml-gaudi: scal-stream: vendor compute0 submitted %u B at pi %llu\n", program_bytes,
+                       (unsigned long long) v.off);
+    }
     return true;
 }
 

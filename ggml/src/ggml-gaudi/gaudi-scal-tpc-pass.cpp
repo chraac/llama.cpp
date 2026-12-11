@@ -1699,11 +1699,18 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         scal_pass_timing_add_submit(scal_pass_elapsed_us(submit_t0, std::chrono::steady_clock::now()),
                                     plan.n_programs);
     }
-    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches in %u program(s), %u B total, lists %u B "
-                   "home=%s staged=%u B via %s%s%s\n",
-                   plan.n_lists, plan.n_programs, plan.program_bytes, plan.area_bytes,
-                   scal_pass_list_home_name(plan.list_home), plan.staged_bytes, scal_pass_route_name(plan.route),
-                   plan.stream_name[0] != '\0' ? " " : "", plan.stream_name);
+    // h1338: this was an unconditional GGML_LOG_DEBUG, and ggml's default
+    // callback prints every level, so a release test-backend-ops run wrote one
+    // line per pass (71,564 lines in one perf log). It now shares the launcher's
+    // per-pass trace flag (GGML_GAUDI_SCAL_PASS_TRACE, h1322 lever A): OFF by
+    // default, one cached flag, and the arguments are not evaluated when off.
+    if (scal_pass_trace_enabled()) {
+        GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches in %u program(s), %u B total, lists %u B "
+                       "home=%s staged=%u B via %s%s%s\n",
+                       plan.n_lists, plan.n_programs, plan.program_bytes, plan.area_bytes,
+                       scal_pass_list_home_name(plan.list_home), plan.staged_bytes,
+                       scal_pass_route_name(plan.route), plan.stream_name[0] != '\0' ? " " : "", plan.stream_name);
+    }
 
     if (o.expected_delta == 0) {
         return true;
