@@ -641,6 +641,15 @@ inline void tpc_launch_form_reset_for_test() {
     tpc_prefetch_pass_reset_for_test();
 }
 
+// h1337 Item 3 fix: whether the per-partition `so.message` word is patched into
+// a TPC command buffer. The S26 ordering-fence path writes it; the armed MME
+// cast (GGML_GAUDI_MME_IN_PASS) writes it too, independent of the fence, so its
+// +1 producer signal reaches the descriptor. The default path writes nothing.
+// Pure and card-free, so a host test pins the decision the launcher applies.
+inline bool tpc_so_msg_written(bool order_fence, bool order_so_write, bool order_signal_qman, bool mme_cast) {
+    return (order_fence && order_so_write && !order_signal_qman) || mme_cast;
+}
+
 inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,
                                     const uint64_t lut[4] = nullptr, uint32_t pulses = 0,
                                     bool exec_eng_barrier = false,

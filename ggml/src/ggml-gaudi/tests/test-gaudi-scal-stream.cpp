@@ -2748,4 +2748,17 @@ TEST(ScalTpcPassWidenFence, HeadFenceShiftsTheProgramBy8) {
     EXPECT_EQ(fenced.bytes().size(), plain.bytes().size() + 8);
 }
 
+// h1337 Item 3 fix: the so.message patch decision. The S26 ordering-fence path
+// writes it; the armed MME cast writes it with no fence (the fix); the default
+// path (no fence, no cast) writes nothing. This is the exact decision the
+// launcher applies at the per-partition CB patch.
+TEST(ScalTpcPassCastSoMsg, WrittenForTheArmedCastWithoutTheFence) {
+    // (order_fence, order_so_write, order_signal_qman, mme_cast)
+    EXPECT_FALSE(ggml::gaudi::tpc::tpc_so_msg_written(false, true, false, false));  // default: nothing
+    EXPECT_TRUE(ggml::gaudi::tpc::tpc_so_msg_written(true, true, false, false));   // order-fence: written
+    EXPECT_FALSE(ggml::gaudi::tpc::tpc_so_msg_written(true, false, false, false));  // fence off: nothing
+    EXPECT_TRUE(ggml::gaudi::tpc::tpc_so_msg_written(false, true, false, true));   // armed cast: written
+    EXPECT_TRUE(ggml::gaudi::tpc::tpc_so_msg_written(true, true, false, true));    // both
+}
+
 }  // namespace

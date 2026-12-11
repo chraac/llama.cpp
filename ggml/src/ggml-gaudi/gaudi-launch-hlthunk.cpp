@@ -1655,6 +1655,10 @@ class hlthunk_launcher final : public launcher {
             };
             std::vector<partition> part_list;
             part_list.reserve(parts);
+            // h1337 Item 3 fix: is THIS launch the armed cast? Captured for the
+            // per-partition so_msg patch below (the flag is cleared after the
+            // partition build, but the patch runs later).
+            const bool mme_cast_launch = mme_cast_armed_;
 
             // h1312: when the wait fold is active, each partition's wait chunk
             // bytes and its O(1) content key are captured here (indexed like
@@ -2200,7 +2204,12 @@ class hlthunk_launcher final : public launcher {
                         memcpy(dst + off, &v, sizeof(v));
                     };
                     put(lay.at(tpc::program_layout::so_addr), p.so_addr);
-                    if (order_fence_ && order_so_write_ && !order_signal_qman_) {
+                    // h1337 Item 3 fix: the armed cast's so.message (0x80000001,
+                    // SOB add 1) must reach the CB even without the S26 ordering
+                    // fence. The order-fence path keeps its own condition (the OR);
+                    // the default path (neither) writes nothing, unchanged.
+                    if (tpc::tpc_so_msg_written(order_fence_, order_so_write_, order_signal_qman_,
+                                                mme_cast_launch)) {
                         put(lay.at(tpc::program_layout::so_msg), p.so_msg);
                     }
                     put(lay.at(tpc::program_layout::tid0_base), p.tid_base);
@@ -2687,10 +2696,15 @@ class hlthunk_launcher final : public launcher {
     // records a prepared dispatch and its anchor (the TPC chunks queued so far)
     // for scal_pass_submit_chunks() to fold into the pass's one program; it
     // does not submit anything.
-    bool mme_in_pass_ready() const {
-        return claim_mme_in_pass_ && batch_ && batch_ready_ && scal_pass_on_ && session_ != nullptr &&
-               session_->scal() != nullptr;
+    // h1337 Item 3 fix: MODE does not require batch_ready_, which ensure_batch()
+    // sets lazily on the first launch(). The claim's `merged` and its cast signal
+    // run before that launch, so they must not fail on the process's first op
+    // (the one-token decode case). The queue and the MME-CB fence query run after
+    // the cast launch has ensured the batch, so they keep the full readiness.
+    bool mme_in_pass_mode() const {
+        return claim_mme_in_pass_ && batch_ && scal_pass_on_ && session_ != nullptr && session_->scal() != nullptr;
     }
+    bool mme_in_pass_ready() const { return mme_in_pass_mode() && batch_ready_; }
     bool queue_mme_in_pass(const gaudi_raw_dispatch & raw) {
         if (!mme_in_pass_ready() || raw.present == 0 || pending_mme_valid_) {
             return false;
@@ -2706,7 +2720,7 @@ class hlthunk_launcher final : public launcher {
     // `mme_fence_widen` makes the NEXT launch's per-partition CBs begin with the
     // engine fence packet (id 3, target 1, dec 1) that the MME monitors credit.
     bool mme_cast_signal(uint32_t sob32) {
-        if (!mme_in_pass_ready()) {
+        if (!mme_in_pass_mode()) {  // mode: the cast precedes the first ensure_batch()
             return false;
         }
         mme_cast_sob_   = sob32;
@@ -2714,7 +2728,7 @@ class hlthunk_launcher final : public launcher {
         return true;
     }
     bool mme_fence_widen() {
-        if (!mme_in_pass_ready()) {
+        if (!mme_in_pass_mode()) {
             return false;
         }
         // DIAG bit 1: no widen fence (no head packet).
@@ -2724,7 +2738,7 @@ class hlthunk_launcher final : public launcher {
         return true;
     }
     // DIAG bit 2: the MME CBs are unfenced (the claim asks before prepare).
-    bool mme_buffers_fenced() const { return mme_in_pass_ready() && (mme_diag_ & 2u) == 0u; }
+    bool mme_buffers_fenced() const { return mme_in_pass_mode() && (mme_diag_ & 2u) == 0u; }
     // DIAG bit 16: print dcore0 SOB 0x401 (cast) and 0x400 (MME) with the same
     // host debug read the claim's poll uses. Used pre-submit and at the word wait.
     void mme_diag_print(const char * when) const {
@@ -8460,7 +8474,9 @@ class hlthunk_launcher final : public launcher {
 // drain + submit path.
 bool gaudi_launcher_mme_in_pass_ready(launcher & l) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
-    return h != nullptr && h->mme_in_pass_ready();
+    // h1337 Item 3 fix: MODE, not the full readiness — the claim's `merged`
+    // decision and its cast signal precede the first ensure_batch().
+    return h != nullptr && h->mme_in_pass_mode();
 }
 
 bool gaudi_launcher_queue_mme(launcher & l, const gaudi_raw_dispatch & raw) {
