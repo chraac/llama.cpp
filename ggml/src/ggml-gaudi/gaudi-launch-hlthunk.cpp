@@ -2617,7 +2617,9 @@ class hlthunk_launcher final : public launcher {
                 }
                 return -1;
             }
-            usleep(50);
+            // h1336: no sleep here. The poll at the top of this loop is
+            // re-issued at once; the copy's own DMA wait paces it and the
+            // elapsed_us() budget above bounds the spin.
         }
         if (batch_trace_) {
             for (const batch_word & w : pp.words) {
