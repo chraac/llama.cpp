@@ -233,7 +233,35 @@ struct scal_pass_mme {
     // list boundary is forced at this chunk so the MME dispatch sits between
     // the cast's lists and the widen's.
     uint32_t after_chunks = 0;
+
+    // h1337 Item 3 — the device-side dependency (the monitor-and-fence form).
+    // The producer objects are reset at the head of every per-op program and
+    // every monitor's arm word is re-written after the resets (an armed monitor
+    // must not be assumed to stay armed after it fires). Each skip is a 12-B
+    // scheduler LBW_WRITE; the addresses are dcore0 OBJS-block 32-bit LBUs.
+    struct mme_lbw { uint32_t addr; uint32_t val; };
+    static constexpr uint32_t mme_max_lbw = 8;
+    mme_lbw  reset[2]         = {};  // 0x400 (MME) and 0x401 (cast) -> 0
+    uint32_t n_reset          = 0;
+    mme_lbw  arm[mme_max_lbw] = {};  // one arm word per monitor, per op
+    uint32_t n_arm            = 0;
+    // The one-time arming (config + payload address lo/hi + data + arm, once):
+    // a dcore0 monitor id, the consumer QMAN fence register it credits, and its
+    // arm word (also re-written per op above).
+    struct mme_mon { uint32_t id; uint64_t pay; uint32_t arm_word; };
+    mme_mon  mon[mme_max_lbw] = {};
+    uint32_t n_mon            = 0;
+    bool     arm_due          = false;  // submit the one-time arming program before this pass
 };
+
+// h1337 Item 3: build the ONE-TIME monitor-arming program (LBW_WRITEs only, in
+// scal's configure order: config, payload address lo, hi, data, arm — 5 per
+// monitor). `out` is dword aligned; returns the byte count or 0 on overflow. The
+// per-op reset/re-arm writes live in scal_pass_mme and are emitted by
+// scal_tpc_pass_build inline. Pure: no device access.
+uint32_t scal_tpc_pass_build_arm(const scal_pass_mme::mme_mon * mon, uint32_t n, uint8_t * out,
+                                 uint32_t capacity);
+constexpr uint32_t SCAL_PASS_LBW_WRITE_BYTES = 12;
 
 struct scal_pass_opts {
     uint64_t            recipe_base_va;  // the SRAM arena base cb_va values are offsets from

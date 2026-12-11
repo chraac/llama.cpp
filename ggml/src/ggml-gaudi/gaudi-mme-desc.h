@@ -195,6 +195,26 @@ bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string
 // written, or 0 when out_bytes is too small.
 uint32_t build_mme_cb(uint8_t * out, size_t out_bytes, const uint32_t * desc_words);
 
+// h1337 Item 3: the same CB with packet_fence{id 3, target 1, dec 1} at its head
+// (8 B: cfg 0xC0010001, ctl 0x88000000) — the engine waits for its monitor's
+// credit (the cast completing) before executing the descriptor. Returns 776 B
+// (768 + 8), or 0. Pure and card-free (pinned by test-gaudi-mme-desc).
+constexpr uint32_t mme_fence_bytes   = 8;
+constexpr uint32_t mme_fenced_cb_bytes = mme_cb_bytes + mme_fence_bytes;  // 776
+constexpr uint32_t mme_fence_cfg     = 0xC0010001u;  // dec 1 | target 1 << 16 | id 3 << 30
+constexpr uint32_t mme_fence_ctl     = 0x88000000u;  // PACKET_FENCE(8) << 24 | msg_barrier
+
+inline uint32_t build_mme_cb_fenced(uint8_t * out, size_t out_bytes, const uint32_t * desc_words) {
+    if (out == nullptr || out_bytes < mme_fenced_cb_bytes) {
+        return 0;
+    }
+    uint32_t * hdr = reinterpret_cast<uint32_t *>(out);
+    hdr[0]         = mme_fence_cfg;
+    hdr[1]         = mme_fence_ctl;
+    const uint32_t n = build_mme_cb(out + mme_fence_bytes, out_bytes - mme_fence_bytes, desc_words);
+    return n == 0 ? 0u : n + mme_fence_bytes;
+}
+
 // The card half (defined below, inline): bind -> build/publish both CBs into
 // the launcher's scratch -> gaudi_dispatch_ecb_raw (static_chunks = 2, engine
 // offset 1, ssc = 1) -> wait for the engine's sync object to move. `wall_us`
@@ -412,7 +432,12 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
     }
     using namespace mme;
     const uint32_t recipe_base_offset = 0x820;
-    const size_t   cb_span   = (size_t) recipe_base_offset + seam_engine_stride + mme_cb_bytes;
+    // h1337 Item 3: each MME QMAN CB begins with packet_fence{id 3, target 1,
+    // dec 1} (8 B), so the engine waits for its monitor credit (the cast
+    // finishing) before executing the descriptor. The CB span grows by the 8-B
+    // head so chunk 1 (at +0xC20, a 0x300-B slot) still holds 776 B.
+    const uint32_t mme_fence_bytes = 8;
+    const size_t   cb_span   = (size_t) recipe_base_offset + seam_engine_stride + mme_cb_bytes + mme_fence_bytes;
     const uint64_t cb_base   = l.scratch_slot(3, cb_span);
     if (cb_base == 0) {
         return fail("no CB scratch");
@@ -424,10 +449,10 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
     if (!bind_seam_operands(&plan, ops, error)) {
         return fail("operand binding refused");
     }
-    uint8_t cb[mme_cb_bytes];
+    uint8_t cb[mme_fenced_cb_bytes];
     for (uint32_t e = 0; e < engine_nr; ++e) {
-        const uint32_t n = build_mme_cb(cb, sizeof(cb), plan.desc[e]);
-        if (n != mme_cb_bytes) {
+        const uint32_t n = build_mme_cb_fenced(cb, sizeof(cb), plan.desc[e]);
+        if (n != mme_fenced_cb_bytes) {
             return fail("CB build failed");
         }
         if (!gaudi_session_copy_h2d(fd, plan.cb_va[e], cb, n)) {
@@ -437,7 +462,7 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
     std::fprintf(stderr, "%s\n", plan.trace);
     gaudi_raw_dispatch out = {};
     out.present                           = 1;
-    out.cb_bytes                          = mme_cb_bytes;
+    out.cb_bytes                          = mme_fenced_cb_bytes;
     out.cb_dev_va                         = plan.cb_va[0];
     out.engine_group                      = SCHED_GROUP_MME_COMPUTE;
     out.qid                               = GAUDI2_QID_DCORE0_MME_0_0;
@@ -455,6 +480,12 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
 
 bool gaudi_launcher_mme_in_pass_ready(launcher & l);
 bool gaudi_launcher_queue_mme(launcher & l, const gaudi_raw_dispatch & raw);
+// h1337 Item 3: the claim's one-shot dependency signals. `gaudi_launcher_mme_cast_signal`
+// makes the next launch's descriptors add 1 into `sob32` (the cast object);
+// `gaudi_launcher_mme_fence_widen` makes the next launch's per-partition CBs
+// head with the engine fence packet the MME monitors credit (id 3, target 1).
+bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32);
+bool gaudi_launcher_mme_fence_widen(launcher & l);
 
 } // namespace gaudi
 } // namespace ggml

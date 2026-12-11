@@ -29,10 +29,12 @@
 #include "knob_env.h"
 #include "../gaudi-cb.h"
 #include "../gaudi-ecb-list.h"
+#include "../gaudi-tpc-desc.h"  // h1337 Item 3: the widen head-fence layout pin
 #include "../gaudi-hlthunk-session.h"
 #include "../gaudi-hlthunk-shim.h"
 #include "../gaudi-qids.h"
 #include "../gaudi-scal-stream.h"
+#include "../gaudi-scal-sync.h"  // h1337 Item 3: smsync::mon_addr (the arming pin)
 #include "../gaudi-scal-tpc-pass.h"
 #include "../gaudi-scal-pass-knobs.h"  // h1327: the scal-pass knobs (read once per process)
 #include "../gaudi-pass-queue.h"       // the pending-pass bookkeeping (depth 2 launch queue)
@@ -2614,6 +2616,136 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeAbsentKeepsTheTpcOnlyProgramBytes) {
         memcpy(&got, program.data() + 4u * i, sizeof(got));
         EXPECT_EQ(got, expect[i]) << "program dword " << i;
     }
+}
+
+// h1337 Item 3: the PER-OP merged program with the dependency: header (48),
+// two object-reset LBWs, three monitor re-arm LBWs, then the dispatches. The
+// unit case is one cast + one widen + one trim (three TPC lists on three
+// engines) + the MME => 39 dwords = 156 B. This pins the whole array (packet
+// count, order, addresses and values), so a dropped reset, a skipped re-arm or
+// a moved packet fails here.
+TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPerOpResetsAndArms) {
+    constexpr uint64_t tpc_base  = 0x10000u;
+    constexpr uint64_t mme_base  = 0x1001600152008000ull;
+    constexpr uint32_t list_core = 0x90010000u;
+    scal_pass_chunk    chunks[3] = {
+        // Under parts_hint=1 the cast, the widen and the trim all run on ONE
+        // engine: the split rule then starts a new list per repeated engine, so
+        // three lists (three dispatches) plus the MME = four dispatches.
+        { tpc_base + 0x40u, 24u, tpc_qid(0) },  // the cast (engine 0)
+        { tpc_base + 0x80u, 24u, tpc_qid(0) },  // the widen (engine 0)
+        { tpc_base + 0xC0u, 24u, tpc_qid(0) },  // the trim (engine 0)
+    };
+    scal_pass_opts opts{};
+    opts.recipe_base_va        = tpc_base;
+    opts.list_end              = scal_pass_list_end::switch_cq;
+    opts.bracket               = scal_pass_bracket::none;  // 156-B barrier-less unit case
+    opts.mme.present           = true;
+    opts.mme.recipe_base_va    = mme_base;
+    opts.mme.cb_va_offset      = 0x820;
+    opts.mme.cb_size           = 776;  // the fenced CB (768 + 8)
+    opts.mme.recipe_base_index = 0;
+    opts.mme.static_chunks     = 2;
+    opts.mme.eng_offset_chunks = 1;
+    opts.mme.after_chunks      = 1;  // the MME rides after the cast
+    opts.mme.n_reset           = 2;
+    opts.mme.reset[0]          = { 0xFC101000u, 0u };  // MME object 0x400 -> 0
+    opts.mme.reset[1]          = { 0xFC101004u, 0u };  // cast object 0x401 -> 0
+    opts.mme.n_arm             = 3;
+    opts.mme.arm[0]            = { 0xFC10F450u, 0x2FD80u };  // mon 1300: 0x401 target 1
+    opts.mme.arm[1]            = { 0xFC10F454u, 0x2FD80u };  // mon 1301
+    opts.mme.arm[2]            = { 0xFC10F458u, 0x4FE80u };  // mon 1302: 0x400 target 2
+
+    std::vector<uint8_t> area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 3, opts, area.data(), (uint32_t) area.size(),
+                                                 list_core, program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+    ASSERT_EQ(plan.n_programs, 1u);
+    ASSERT_EQ(plan.program_bytes, 156u);
+    ASSERT_EQ(plan.n_lists, 4u);  // 3 TPC lists + the MME dispatch
+
+    const uint32_t expect[39] = {
+        0x00200149u, 0x00000000u, 0x52008000u, 0x10016001u, 0x52008000u, 0x10016001u,  // MME recipe base
+        0x00000129u, 0x00000001u, 0x00010000u, 0x00000000u,                            // TPC recipe base
+        0x00000025u, 0x00000000u,                                                      // sched NOP
+        0x00000001u, 0xFC101000u, 0x00000000u,                                         // reset MME object 0x400
+        0x00000001u, 0xFC101004u, 0x00000000u,                                         // reset cast object 0x401
+        0x00000001u, 0xFC10F450u, 0x0002FD80u,                                         // re-arm monitor 1300
+        0x00000001u, 0xFC10F454u, 0x0002FD80u,                                         // re-arm monitor 1301
+        0x00000001u, 0xFC10F458u, 0x0004FE80u,                                         // re-arm monitor 1302
+        0x0000C407u, 0x00000001u, 0x90010000u,                                         // cast dispatch (list 0)
+        0x0000C007u, 0x00010001u, 0x90010600u,                                         // MME dispatch (after list 0)
+        0x0000C407u, 0x00000001u, 0x90010200u,                                         // widen dispatch (list 1)
+        0x0000C407u, 0x00000001u, 0x90010400u,                                         // trim dispatch (list 2)
+    };
+    for (uint32_t i = 0; i < 39; i++) {
+        uint32_t got = 0;
+        memcpy(&got, program.data() + 4u * i, sizeof(got));
+        EXPECT_EQ(got, expect[i]) << "program dword " << i;
+    }
+}
+
+// h1337 Item 3: the ONE-TIME arming program. Three monitors, scal's configure
+// order (config, payload addr lo, hi, data, arm) = 15 LBW_WRITEs = 180 B. Each
+// LBW's opcode/address/value are checked so the packet count, order and
+// addresses cannot drift.
+TEST(ScalTpcPassArm, PinsFifteenLbwsForThreeMonitors) {
+    using namespace ggml::gaudi;
+    scal_pass_mme::mme_mon mons[3] = {
+        { 1300u, 0x1000007ffc0ca2dcull, 0x2FD80u },
+        { 1301u, 0x1000007ffc4ca2dcull, 0x2FD80u },
+        { 1302u, 0x1000007ffc00a2dcull, 0x4FE80u },
+    };
+    uint8_t  out[256] = {};
+    const uint32_t n   = scal_tpc_pass_build_arm(mons, 3, out, sizeof(out));
+    ASSERT_EQ(n, 15u * SCAL_PASS_LBW_WRITE_BYTES);
+    for (uint32_t mi = 0; mi < 3; mi++) {
+        const uint32_t exp_addr[5] = {
+            (uint32_t) (smsync::mon_addr(0, mons[mi].id, smsync::mon_reg::config) & 0xFFFFFFFFull),
+            (uint32_t) (smsync::mon_addr(0, mons[mi].id, smsync::mon_reg::pay_addrl) & 0xFFFFFFFFull),
+            (uint32_t) (smsync::mon_addr(0, mons[mi].id, smsync::mon_reg::pay_addrh) & 0xFFFFFFFFull),
+            (uint32_t) (smsync::mon_addr(0, mons[mi].id, smsync::mon_reg::pay_data) & 0xFFFFFFFFull),
+            (uint32_t) (smsync::mon_addr(0, mons[mi].id, smsync::mon_reg::arm) & 0xFFFFFFFFull),
+        };
+        const uint32_t exp_val[5] = { 0u, (uint32_t) (mons[mi].pay & 0xFFFFFFFFull),
+                                      (uint32_t) (mons[mi].pay >> 32), 1u, mons[mi].arm_word };
+        for (uint32_t r = 0; r < 5; r++) {
+            const uint32_t base = (mi * 5u + r) * SCAL_PASS_LBW_WRITE_BYTES;
+            uint32_t       w0 = 0, w1 = 0, w2 = 0;
+            memcpy(&w0, out + base, 4);
+            memcpy(&w1, out + base + 4, 4);
+            memcpy(&w2, out + base + 8, 4);
+            EXPECT_EQ(w0 & 0x1Fu, 1u) << "mon " << mi << " reg " << r;  // SCHED_CMD_LBW_WRITE
+            EXPECT_EQ(w1, exp_addr[r]) << "mon " << mi << " reg " << r;
+            EXPECT_EQ(w2, exp_val[r]) << "mon " << mi << " reg " << r;
+        }
+    }
+}
+
+// h1337 Item 3: the widen's head fence. A builder that carries packet_fence{id 3,
+// target 1, dec 1} (8 B) as its first packet, passed to build_program, yields a
+// layout whose descriptor offsets are shifted by exactly 8 and a body of the
+// same size — i.e. the prepend is transparent to the per-partition patches.
+TEST(ScalTpcPassWidenFence, HeadFenceShiftsTheProgramBy8) {
+    using namespace ggml::gaudi;
+    tpc::desc      d{};
+    cb::builder    plain;
+    const tpc::program_layout lp = tpc::build_program(plain, d, 0x1000, nullptr, /*pulses*/ 0, true);
+    cb::builder    fenced;
+    fenced.fence(3, 1, 1, cb::barrier::msg);  // the widen's head fence
+    const tpc::program_layout lf = tpc::build_program(fenced, d, 0x1000, nullptr, /*pulses*/ 0, true);
+    uint32_t w0 = 0, w1 = 0;
+    memcpy(&w0, fenced.bytes().data(), 4);
+    memcpy(&w1, fenced.bytes().data() + 4, 4);
+    EXPECT_EQ(w0, 0xC0010001u);  // packet_fence cfg: dec 1 | target 1 << 16 | id 3 << 30
+    EXPECT_EQ(w1, 0x88000000u);  // ctl: PACKET_FENCE(8) << 24 | msg_barrier
+    EXPECT_EQ(lf.bytes, lp.bytes);        // the body is unchanged
+    EXPECT_EQ(lf.t0, lp.t0 + 8);
+    EXPECT_EQ(lf.bulk, lp.bulk + 8);
+    EXPECT_EQ(fenced.bytes().size(), plain.bytes().size() + 8);
 }
 
 }  // namespace

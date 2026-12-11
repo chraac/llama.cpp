@@ -1124,4 +1124,25 @@ TEST(GaudiMmeDesc, CensusF16GemmShapes) {
     EXPECT_NE(refused_err.find("9 activations"), std::string::npos) << refused_err;
 }
 
+// h1337 Item 3: the fenced MME QMAN CB is 776 B and begins with
+// packet_fence{id 3, target 1, dec 1}; its 768-B body is unchanged.
+TEST(GaudiMmeDesc, FencedCbIs776WithHeadFence) {
+    uint32_t desc[ggml::gaudi::mme::desc_dwords] = {};
+    uint8_t  body[ggml::gaudi::mme::mme_cb_bytes] = {};
+    ASSERT_EQ(ggml::gaudi::mme::build_mme_cb(body, sizeof(body), desc), ggml::gaudi::mme::mme_cb_bytes);
+
+    uint8_t        fenced[ggml::gaudi::mme::mme_fenced_cb_bytes] = {};
+    const uint32_t n = ggml::gaudi::mme::build_mme_cb_fenced(fenced, sizeof(fenced), desc);
+    ASSERT_EQ(n, ggml::gaudi::mme::mme_fenced_cb_bytes);  // 776
+    EXPECT_EQ(ggml::gaudi::mme::mme_fenced_cb_bytes, 776u);
+    uint32_t w0 = 0, w1 = 0;
+    memcpy(&w0, fenced, 4);
+    memcpy(&w1, fenced + 4, 4);
+    EXPECT_EQ(w0, ggml::gaudi::mme::mme_fence_cfg);  // 0xC0010001
+    EXPECT_EQ(w1, ggml::gaudi::mme::mme_fence_ctl);  // 0x88000000
+    EXPECT_EQ(w0, 0xC0010001u);
+    EXPECT_EQ(w1, 0x88000000u);
+    EXPECT_EQ(memcmp(fenced + ggml::gaudi::mme::mme_fence_bytes, body, ggml::gaudi::mme::mme_cb_bytes), 0);
+}
+
 

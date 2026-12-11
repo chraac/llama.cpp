@@ -1903,8 +1903,15 @@ class hlthunk_launcher final : public launcher {
                 // SOBs are reset before the cycle's first pass (item 0).
                 const uint32_t lidx = order_fence_ ? order_launch_idx_[qid]++ : 0u;
                 const uint32_t lmsg = order_fence_ ? smsync::fence_so_value(oseq, lidx) : 0u;
-                part_list.push_back({ qid, tid_base, tid_size, so_addr, lmsg });
+                // h1337 Item 3: under MME_IN_PASS the claim's cast launch makes
+                // every partition add 1 into the cast object (0x401) instead of
+                // writing 0 into its per-partition slot — the producer signal the
+                // cast->MME monitors watch. One-shot per launch.
+                const uint32_t part_so_addr = mme_cast_armed_ ? mme_cast_sob_ : so_addr;
+                const uint32_t part_so_msg  = mme_cast_armed_ ? 0x80000001u : lmsg;  // SOB add 1
+                part_list.push_back({ qid, tid_base, tid_size, part_so_addr, part_so_msg });
             }
+            mme_cast_armed_ = false;  // consumed by this launch's partitions
 
             h579_mark(ggml::gaudi::h579::l_pre_plan);
             if (h579_on) {
@@ -2088,9 +2095,20 @@ class hlthunk_launcher final : public launcher {
                             op_engine = part_list[0].qid;  // all seen -> no prefix
                         }
                     }
+                    // h1337 Item 3: the widen's per-partition CB begins with the
+                    // engine fence the MME monitors credit (id 3, target 1, dec 1).
+                    // build_program's layout offsets then include the 8-B head, so
+                    // the per-partition patches stay right. One-shot per launch.
+                    const bool tpc_fence = mme_fence_next_tpc_;
+                    if (tpc_fence) {
+                        prog.fence(3, 1, 1, cb::barrier::msg);
+                    }
                     lay = tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
                                              /*exec_eng_barrier*/ true, tpc::tpc_cmd_from_knob,
                                              tpc::program_role::op, op_engine);
+                    if (tpc_fence) {
+                        mme_fence_next_tpc_ = false;
+                    }
                     if (batch_ && launch_form_ == 5) {
                         for (const partition & p : part_list) {
                             tpc::tpc_prefetch_pass_slot().mark(p.qid);
@@ -2667,6 +2685,26 @@ class hlthunk_launcher final : public launcher {
         pending_mme_raw_          = raw;
         pending_mme_after_chunks_ = (uint32_t) batch_chunks_.size();
         pending_mme_valid_        = true;
+        return true;
+    }
+
+    // h1337 Item 3: the claim's one-shot signals. `mme_cast_signal` makes the
+    // NEXT launch's descriptors add 1 into `sob32` (the cast object, 0x401);
+    // `mme_fence_widen` makes the NEXT launch's per-partition CBs begin with the
+    // engine fence packet (id 3, target 1, dec 1) that the MME monitors credit.
+    bool mme_cast_signal(uint32_t sob32) {
+        if (!mme_in_pass_ready()) {
+            return false;
+        }
+        mme_cast_sob_   = sob32;
+        mme_cast_armed_ = true;
+        return true;
+    }
+    bool mme_fence_widen() {
+        if (!mme_in_pass_ready()) {
+            return false;
+        }
+        mme_fence_next_tpc_ = true;
         return true;
     }
 
@@ -3359,6 +3397,15 @@ class hlthunk_launcher final : public launcher {
     bool                pending_mme_valid_ = false;
     gaudi_raw_dispatch  pending_mme_raw_{};
     uint32_t            pending_mme_after_chunks_ = 0;
+    // h1337 Item 3: the claim's one-shot signals. `mme_cast_armed_` makes the
+    // NEXT launch's partitions write +1 into `mme_cast_sob_` (the cast object);
+    // `mme_fence_next_tpc_` makes the NEXT launch's per-partition CBs head with
+    // packet_fence{id 3, target 1, dec 1} (the widen). `mme_monitors_armed_`
+    // records that the one-time arming program has been submitted.
+    bool     mme_cast_armed_    = false;
+    uint32_t mme_cast_sob_      = 0;
+    bool     mme_fence_next_tpc_ = false;
+    bool     mme_monitors_armed_ = false;
     // h1326 Item 1: the resolved launch form, read ONCE at init (after the
     // scal-pass default is armed) so no launch or pass re-derives it. Only 5
     // (vendor_init) turns on the per-engine prefetch tracking; every other form
@@ -7053,6 +7100,27 @@ class hlthunk_launcher final : public launcher {
             opts.mme.static_chunks     = pending_mme_raw_.static_chunks;
             opts.mme.eng_offset_chunks = pending_mme_raw_.static_ecb_list_eng_offset_chunks;
             opts.mme.after_chunks      = pending_mme_after_chunks_;
+            // h1337 Item 3: the per-op object resets (dcore0 SOB 0x400 = the MME
+            // object, 0x401 = the cast object) and the per-monitor re-arm words.
+            // Monitors: 1300/1301 watch the cast object (target 1) and credit the
+            // dcore0/dcore2 MME QMAN fence registers; 1302 watches the MME object
+            // (target 2, both engines) and credits the widen engine's (TPC0)
+            // fence register. The one-time arming runs before the first merged
+            // pass; the arm words are re-written every op.
+            opts.mme.n_reset   = 2;
+            opts.mme.reset[0]  = { (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), 0 };
+            opts.mme.reset[1]  = { (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), 0 };
+            opts.mme.n_mon     = 3;
+            opts.mme.mon[0]    = { 1300u, 0x1000007ffc0ca2dcull, sm_objs::mon_arm_for_sob(0x401u, 1u, false) };
+            opts.mme.mon[1]    = { 1301u, 0x1000007ffc4ca2dcull, sm_objs::mon_arm_for_sob(0x401u, 1u, false) };
+            opts.mme.mon[2]    = { 1302u, 0x1000007ffc00a2dcull, sm_objs::mon_arm_for_sob(0x400u, 2u, false) };
+            opts.mme.n_arm     = opts.mme.n_mon;
+            for (uint32_t mi = 0; mi < opts.mme.n_arm; mi++) {
+                opts.mme.arm[mi].addr =
+                    (uint32_t) (smsync::mon_addr(0, opts.mme.mon[mi].id, smsync::mon_reg::arm) & 0xFFFFFFFFull);
+                opts.mme.arm[mi].val = opts.mme.mon[mi].arm_word;
+            }
+            opts.mme.arm_due = !mme_monitors_armed_;
         }
         scal_tpc_pass_plan plan{};
         std::string        err;
@@ -7064,6 +7132,9 @@ class hlthunk_launcher final : public launcher {
         const auto unit_t0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool submitted = scal_tpc_pass_submit(session_->fd(), chunks.data(), chunks.size(), opts, &err, &plan);
         pending_mme_valid_ = false;  // consumed by this pass (success or not)
+        if (submitted && opts.mme.arm_due) {
+            mme_monitors_armed_ = true;  // the one-time arming program went out before this pass
+        }
         if (timing) {
             scal_pass_timing_add_unit(
                 std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - unit_t0).count());
@@ -8327,6 +8398,16 @@ bool gaudi_launcher_mme_in_pass_ready(launcher & l) {
 bool gaudi_launcher_queue_mme(launcher & l, const gaudi_raw_dispatch & raw) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
     return h != nullptr && h->queue_mme_in_pass(raw);
+}
+
+bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->mme_cast_signal(sob32);
+}
+
+bool gaudi_launcher_mme_fence_widen(launcher & l) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->mme_fence_widen();
 }
 
 launcher * create_hlthunk_launcher(int fd) {

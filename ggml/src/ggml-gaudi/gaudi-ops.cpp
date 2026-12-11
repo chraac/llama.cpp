@@ -2576,13 +2576,14 @@ bool desc_cast_f32_f16(ggml::gaudi::launcher & l, const ggml_tensor * x, uint64_
 // h726: a dim0=64 view (64 x ceil(n/64) x n_tok) so the f16 line reads
 // LINEARLY -- the 128-lane form de-interleaved against a linear f32 store.
 bool desc_cast_f16_to_f32(ggml::gaudi::launcher & l, uint64_t c16_va, uint64_t d32_va,
-                          uint32_t n, uint32_t n_tok) {
+                          uint32_t n, uint32_t n_tok, uint32_t parts_hint = 0) {
     const uint32_t nb = (n + 63) / 64;
     auto d = ggml::gaudi::gaudi_build(
         l, "ggml_cast_f16_to_f32", { nb, n_tok },
         ggml::gaudi::in(ggml::gaudi::raw_va(c16_va, { 64, nb, n_tok, 0, 0 }, 2)),
         ggml::gaudi::out(ggml::gaudi::raw_va(d32_va, { 64, nb, n_tok, 0, 0 }, 4)));
     d.n_tok = n_tok;  // h1312 Round 2
+    d.parts_hint = parts_hint;  // h1337 Item 3: one engine under MME_IN_PASS
     return l.launch(d) == 0;
 }
 
@@ -2600,12 +2601,13 @@ bool desc_gemm_f16_wide_tok(ggml::gaudi::launcher & l, uint64_t x16_va, uint64_t
 
 // K3/K15: cast the f32 activation once into scratch (f16 or bf16 body).
 bool desc_cast_wide_act(ggml::gaudi::launcher & l, const char * kernel, const ggml_tensor * x,
-                        uint64_t x16_va, uint32_t k, uint32_t n_tok) {
+                        uint64_t x16_va, uint32_t k, uint32_t n_tok, uint32_t parts_hint = 0) {
     auto d = ggml::gaudi::gaudi_build(
         l, kernel, { (k + 127) / 128, n_tok },
         ggml::gaudi::in(x),
         ggml::gaudi::out(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)));
     d.n_tok = n_tok;  // h1312 Round 2
+    d.parts_hint = parts_hint;  // h1337 Item 3: one engine under MME_IN_PASS
     return l.launch(d) == 0;
 }
 
@@ -3186,8 +3188,7 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     const size_t a_bytes = (size_t) k * n_tok * 2u;
     const size_t a_alloc = (a_bytes + 0xFFFFFu) & ~(size_t) 0xFFFFFu;
     const uint64_t a_va  = l.scratch_slot(1, a_alloc);
-    if (a_va == 0 || !desc_cast_wide_act(l, dt_bf16 ? "ggml_cast_f32_to_bf16" : "ggml_cast_f32_to_f16",
-                                         x, a_va, k, n_tok)) {
+    if (a_va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast failed\n");
         return false;
     }
@@ -3197,6 +3198,21 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     // queued at the cast's anchor with NO drain and NO poll, and the widen/trim
     // follow it as ordinary lists. Otherwise this is the shipped path unchanged.
     const bool merged = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
+    // h1337 Item 3: under the knob the cast is the producer of the chain. It
+    // adds 1 into dcore0 SOB 0x401 (the object the two cast->MME monitors
+    // watch), and runs on one TPC engine so the increment is exactly 1.
+    if (merged) {
+        const uint32_t cast_sob32 = (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull);
+        if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: cast signal not armed\n");
+            return false;
+        }
+    }
+    if (!desc_cast_wide_act(l, dt_bf16 ? "ggml_cast_f32_to_bf16" : "ggml_cast_f32_to_f16", x, a_va, k, n_tok,
+                            merged ? 1u : 0u)) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast failed\n");
+        return false;
+    }
     // The MME dispatch rides the scal stream, not the launcher's CS: drain the
     // cast first or a batched/pipelined launcher would let the engine read A
     // before the TPC wrote it. h840: drain_claim_cast() is the scoped arm
@@ -3306,7 +3322,15 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     // scratch and writes its own dst (h33: no side-read). This removes the d2h
     // (1,722 us) + host widen (17,730 us = 65 % of the node) + h2d (7,220 us) of
     // h697's node.
-    if (!desc_cast_f16_to_f32(l, c_va, d32_va, n, n_tok)) {
+    // h1337 Item 3: under the knob the widen is the TPC consumer of the chain —
+    // the next launch's CB heads with packet_fence{id 3, target 1, dec 1}, which
+    // the MME-object monitors credit when the MME completes. It runs on one TPC
+    // engine (the trim follows on the same engine's FIFO order).
+    if (merged && !gaudi_launcher_mme_fence_widen(l)) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: widen fence not armed\n");
+        return false;
+    }
+    if (!desc_cast_f16_to_f32(l, c_va, d32_va, n, n_tok, merged ? 1u : 0u)) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: device C widen failed\n");
         return false;
     }
@@ -3322,6 +3346,7 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
             ggml::gaudi::in(ggml::gaudi::raw_va(d32_va, { (uint32_t) copy_len, 0, 0, 0, 0 }, 4)),
             ggml::gaudi::out(ggml::gaudi::raw_va(gaudi_tensor_addr(dst, fd), { (uint32_t) copy_len, 0, 0, 0, 0 }, 4)));
         cd.n_tok = n_tok;  // this copy's token count: decode folds, prefill does not
+        cd.parts_hint = merged ? 1u : 0u;  // h1337 Item 3: the widen's engine (FIFO order)
         if (l.launch(cd) != 0) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: C trim copy failed\n");
             return false;

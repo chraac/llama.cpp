@@ -31,6 +31,7 @@
 #include "gaudi-ops.h"       // knob_getenv (the list-home control)
 #include "gaudi-qids.h"
 #include "gaudi-scal-stream.h"
+#include "gaudi-scal-sync.h"  // h1337 Item 3: smsync::mon_addr / mon_reg (the one-time arming)
 
 #include "vendor/scal/gaudi2_stream_pkts.h"
 
@@ -270,17 +271,22 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             launch_bracket ? (SCAL_PASS_ALLOC_BARRIER_BYTES + SCAL_PASS_MME_DISPATCH_BARRIER_BYTES) : 0u;
 
         const uint32_t tpc_update_bytes = o.skip_recipe_base_update ? 0u : SCAL_PASS_UPDATE_BYTES;
+        // h1337 Item 3: the per-op LBW writes (object resets, then arm words) sit
+        // after the header (and the launch's alloc barrier when bracketed) and
+        // before every dispatch.
+        const uint64_t lbw_bytes = (uint64_t) (o.mme.n_reset + o.mme.n_arm) * SCAL_PASS_LBW_WRITE_BYTES;
         const uint64_t prog_bytes =
             (uint64_t) SCAL_PASS_MME_UPDATE_BYTES + (uint64_t) tpc_update_bytes + (uint64_t) SCAL_PASS_NOP_BYTES +
-            (uint64_t) launch_extra_bytes +
+            (uint64_t) launch_extra_bytes + lbw_bytes +
             (uint64_t) SCAL_PASS_DISPATCH_BYTES * ((uint64_t) n_tpc_lists + 1u);
         if (prog_bytes > SCAL_PASS_PROGRAM_LIMIT) {
             return refusef(err,
-                           "mme list: %u TPC lists + 1 MME dispatch -> scheduler program %llu B exceeds one %u-B "
-                           "chunk (at most %u dispatches; a program that spans two chunks faults the card)",
-                           n_tpc_lists, (unsigned long long) prog_bytes, SCAL_PASS_PROGRAM_LIMIT,
+                           "mme list: %u TPC lists + 1 MME dispatch + %u LBW -> scheduler program %llu B exceeds "
+                           "one %u-B chunk (at most %u dispatches; a program that spans two chunks faults the card)",
+                           n_tpc_lists, o.mme.n_reset + o.mme.n_arm, (unsigned long long) prog_bytes,
+                           SCAL_PASS_PROGRAM_LIMIT,
                            (SCAL_PASS_PROGRAM_LIMIT - SCAL_PASS_MME_UPDATE_BYTES - tpc_update_bytes -
-                            SCAL_PASS_NOP_BYTES - launch_extra_bytes) / SCAL_PASS_DISPATCH_BYTES);
+                            SCAL_PASS_NOP_BYTES - launch_extra_bytes - lbw_bytes) / SCAL_PASS_DISPATCH_BYTES);
         }
         if (prog_bytes > program_capacity) {
             return refusef(err, "mme list: scheduler program %llu B does not fit the caller's %u-B buffer",
@@ -387,6 +393,26 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                 return refuse(err, "mme list: alloc barrier build failed");
             }
             w += SCAL_PASS_ALLOC_BARRIER_BYTES;
+        }
+        // h1337 Item 3: object resets first (so the producer's +1 starts at 0),
+        // then each monitor's arm word (re-armed every op — never assume it stays
+        // armed after it fires). Both are scheduler LBW_WRITEs, before the
+        // dispatches.
+        for (uint32_t i = 0; i < o.mme.n_reset; i++) {
+            const uint32_t nb = ecb::sched_write_lbw(program + w, program_capacity - w, o.mme.reset[i].addr,
+                                                     o.mme.reset[i].val);
+            if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
+                return refuse(err, "mme list: object-reset LBW build failed");
+            }
+            w += nb;
+        }
+        for (uint32_t i = 0; i < o.mme.n_arm; i++) {
+            const uint32_t nb = ecb::sched_write_lbw(program + w, program_capacity - w, o.mme.arm[i].addr,
+                                                     o.mme.arm[i].val);
+            if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
+                return refuse(err, "mme list: monitor re-arm LBW build failed");
+            }
+            w += nb;
         }
         const uint32_t mme_dyn_core = list_area_core_addr + n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES;
         const auto     emit_mme_dispatch = [&]() {
@@ -1235,6 +1261,40 @@ void scal_pass_timing_dump() {
                  (unsigned long long) t.tail.count, t.prep.max_us, t.unit.max_us, t.tail.max_us);
 }
 
+uint32_t scal_tpc_pass_build_arm(const scal_pass_mme::mme_mon * mon, uint32_t n, uint8_t * out,
+                                 uint32_t capacity) {
+    if (out == nullptr || (reinterpret_cast<uintptr_t>(out) & 3u) != 0 || mon == nullptr || n == 0 ||
+        n > scal_pass_mme::mme_max_lbw) {
+        return 0;
+    }
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        // scal's Monitor::configure order: config, payload addr lo, hi, data, arm.
+        const uint32_t addr[5] = {
+            (uint32_t) (smsync::mon_addr(0, mon[i].id, smsync::mon_reg::config) & 0xFFFFFFFFull),
+            (uint32_t) (smsync::mon_addr(0, mon[i].id, smsync::mon_reg::pay_addrl) & 0xFFFFFFFFull),
+            (uint32_t) (smsync::mon_addr(0, mon[i].id, smsync::mon_reg::pay_addrh) & 0xFFFFFFFFull),
+            (uint32_t) (smsync::mon_addr(0, mon[i].id, smsync::mon_reg::pay_data) & 0xFFFFFFFFull),
+            (uint32_t) (smsync::mon_addr(0, mon[i].id, smsync::mon_reg::arm) & 0xFFFFFFFFull),
+        };
+        const uint32_t val[5] = {
+            0u,                                     // config: long_sob 0, cq_en 0, lbw_en 0
+            (uint32_t) (mon[i].pay & 0xFFFFFFFFull),// payload address low
+            (uint32_t) (mon[i].pay >> 32),          // payload address high
+            1u,                                     // payload data: credit 1
+            mon[i].arm_word,
+        };
+        for (uint32_t r = 0; r < 5; r++) {
+            const uint32_t nb = ecb::sched_write_lbw(out + w, capacity - w, addr[r], val[r]);
+            if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
+                return 0;
+            }
+            w += nb;
+        }
+    }
+    return w;
+}
+
 bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
                           std::string * err, scal_tpc_pass_plan * plan_out) {
     std::string acquire_err;
@@ -1581,6 +1641,25 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     std::chrono::steady_clock::time_point submit_t0;
     if (timing) {
         submit_t0 = std::chrono::steady_clock::now();
+    }
+    // h1337 Item 3: the ONE-TIME monitor arming program, on the same stream and
+    // BEFORE the first merged pass's program (program order). It writes config,
+    // payload address and data (and the arm) once; each per-op program re-writes
+    // the arm word for every monitor (an armed monitor is not assumed to stay
+    // armed). A build/submit failure refuses the pass by name.
+    if (o.mme.arm_due) {
+        uint8_t        arm_prog[256] = {};
+        const uint32_t an            = scal_tpc_pass_build_arm(o.mme.mon, o.mme.n_mon, arm_prog, sizeof(arm_prog));
+        if (an == 0) {
+            return refuse(err, "mme list: one-time arming program build failed");
+        }
+        std::string aerr;
+        const bool  aok = route == scal_pass_route::vendor ? ss->submit_vendor_program(arm_prog, an, &aerr)
+                                                           : ss->submit_packet(arm_prog, an, &aerr);
+        if (!aok) {
+            return refusef(err, "mme list: one-time arming submit failed: %s",
+                           aerr.empty() ? "(no reason reported)" : aerr.c_str());
+        }
     }
     for (uint32_t p = 0; p < plan.n_programs; p++) {
         const uint8_t * prog      = program_ptr + plan.program_offset[p];
