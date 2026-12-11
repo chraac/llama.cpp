@@ -26748,11 +26748,11 @@ int rung_mme_chain_prog_impl(bool chain_a, bool plant, bool fence = false) {
             return finish(1);
         }
         for (uint32_t e = 0; e < ggml::gaudi::mme::engine_nr; ++e) {
-            // h1337 Item 3 edge C: the dcore0 engine (plan engine 0) gets a
-            // packet_fence at the head of its 768-B CB; the dcore2 engine
-            // (engine 1) runs unfenced this leg. fence(8) + body(760) = 768 B
-            // (the body's trailing NOP pad absorbs the 8 B).
-            const bool head_fence = fence && chain_a && e == 0;
+            // h1337 Item 3: chain A fences BOTH MME engines — engine 0 (dcore0)
+            // and engine 1 (dcore2) each get a packet_fence at the head of
+            // their 768-B CB. fence(8) + body(760) = 768 B (the body's trailing
+            // NOP pad absorbs the 8 B). chain B does not touch the MME CBs.
+            const bool head_fence = fence && chain_a;
             if (!head_fence) {
                 if (ggml::gaudi::mme::build_mme_cb(img.data() + MME_CB0_OFF + e * 0x400u,
                                                    ggml::gaudi::mme::mme_cb_bytes, plan.desc[e]) !=
@@ -26770,11 +26770,11 @@ int rung_mme_chain_prog_impl(bool chain_a, bool plant, bool fence = false) {
                 cb::builder fb;
                 fb.fence(3u, 1u, 1u, cb::barrier::msg);  // id 3, dec 1, target 1
                 const std::vector<uint8_t> fbytes = fb.bytes();
-                uint8_t *                  out    = img.data() + MME_CB0_OFF;
+                uint8_t *                  out    = img.data() + MME_CB0_OFF + e * 0x400u;  // engine e's CB
                 memcpy(out, fbytes.data(), fbytes.size());
                 memcpy(out + fbytes.size(), body.data(), body.size() - fbytes.size());
-                printf("[CHAINP] fence: packet_fence{id=3,target=1,dec=1} at the head of MME engine 0's CB "
-                       "(dcore0); engine 1 (dcore2) unfenced\n");
+                printf("[CHAINP] fence: packet_fence{id=3,target=1,dec=1} at the head of MME engine %u's CB "
+                       "(dcore%u)\n", e, e == 0 ? 0u : 2u);
             }
         }
         printf("[CHAINP] MME %ux%ux%u pair: A=0x%llx B=0x%llx C=0x%llx sob=0x%08x | CB0=0x%llx CB1=0x%llx\n",
@@ -26983,36 +26983,44 @@ int rung_mme_chain_prog_impl(bool chain_a, bool plant, bool fence = false) {
         memcpy(prog + np + 4, &z, 4);
         np += 8;
     }
-    // ---- h1337 Item 3: arm ONE monitor by scheduler LBW_WRITEs (before the
-    // dispatches). dcore0 SM; id 1300 is outside dcore0's only scal monitor
-    // pool (dcore_0_reserved_monitors, base 995 size 230 -> ids 995..1224;
-    // scal/configs/gaudi2/default.json). chain A watches the TPC SOB 0x401
-    // (target 1) and writes 1 to the dcore0 MME QMAN fence (id 3, 0x...0ca2dc);
-    // chain B watches the MME SOB 0x400 (target 2, both engines) and writes 1
-    // to the TPC0 QMAN fence (id 3, 0x...0a2dc). chain A fences only the
-    // dcore0 MME engine (engine 0's CB).
-    constexpr uint32_t MON_ID = 1300u;
+    // ---- h1337 Item 3: arm the monitors by scheduler LBW_WRITEs (before the
+    // dispatches). dcore0 SM; ids 1300/1301 are outside dcore0's only scal
+    // monitor pool (dcore_0_reserved_monitors, base 995 size 230 -> 995..1224;
+    // scal/configs/gaudi2/default.json). chain A arms TWO monitors, both
+    // watching the TPC SOB 0x401 (target 1): 1300 writes 1 to the dcore0 MME
+    // QMAN fence (id 3, 0x...0ca2dc); 1301 writes 1 to the dcore2 MME QMAN
+    // fence (id 3, 0x...4ca2dc) — a CROSS-DCORE monitor payload. chain B keeps
+    // one monitor (1300) watching the MME SOB 0x400 (target 2) -> the TPC0
+    // fence (0x...0a2dc).
     if (fence) {
         const uint32_t mon_sob = chain_a ? 0x401u : 0x400u;
         const uint32_t mon_sod = chain_a ? 1u : 2u;
-        const uint64_t mon_pay = chain_a ? 0x1000007ffc0ca2dcull : 0x1000007ffc00a2dcull;
         const uint32_t mon_cfg = 0u;  // msb_sid=0, wr_num=0, cq_en=0, lbw_en=0, long_sob=0
         const uint32_t mon_arm = ((mon_sob >> 3) & 0xFFu) |
                                  (((~(1u << (mon_sob & 7u))) & 0xFFu) << 8) |
                                  (mon_sod << 17);  // SID, MASK, mode 0 (>=), SOD
-        auto put_lbw = [&](smsync::mon_reg r, uint32_t val) {
-            const uint64_t a = smsync::mon_addr(0u, MON_ID, r);
-            np += ecb::sched_write_lbw(prog + np, (uint32_t) (sizeof(prog) - np),
-                                       (uint32_t) (a & 0xFFFFFFFFull), val);
+        struct mon_t { uint32_t id; uint64_t pay; };
+        const mon_t mons[2] = {
+            { 1300u, chain_a ? 0x1000007ffc0ca2dcull : 0x1000007ffc00a2dcull },
+            { 1301u, 0x1000007ffc4ca2dcull },  // chain A only: dcore2 MME fence (cross-dcore payload)
         };
-        put_lbw(smsync::mon_reg::config, mon_cfg);
-        put_lbw(smsync::mon_reg::pay_addrl, (uint32_t) (mon_pay & 0xFFFFFFFFull));
-        put_lbw(smsync::mon_reg::pay_addrh, (uint32_t) (mon_pay >> 32));
-        put_lbw(smsync::mon_reg::pay_data, 1u);
-        put_lbw(smsync::mon_reg::arm, mon_arm);
-        printf("[CHAINP] fence: monitor id=%u (dcore0) watch SOB 0x%x target %u | cfg=0x%x arm=0x%x | "
-               "payload 1 -> 0x%llx | program after arm %u B\n", MON_ID, mon_sob, mon_sod, mon_cfg, mon_arm,
-               (unsigned long long) mon_pay, np);
+        const uint32_t nmon = chain_a ? 2u : 1u;
+        for (uint32_t mi = 0; mi < nmon; mi++) {
+            const mon_t & m = mons[mi];
+            auto put_lbw = [&](smsync::mon_reg r, uint32_t val) {
+                const uint64_t a = smsync::mon_addr(0u, m.id, r);
+                np += ecb::sched_write_lbw(prog + np, (uint32_t) (sizeof(prog) - np),
+                                           (uint32_t) (a & 0xFFFFFFFFull), val);
+            };
+            put_lbw(smsync::mon_reg::config, mon_cfg);
+            put_lbw(smsync::mon_reg::pay_addrl, (uint32_t) (m.pay & 0xFFFFFFFFull));
+            put_lbw(smsync::mon_reg::pay_addrh, (uint32_t) (m.pay >> 32));
+            put_lbw(smsync::mon_reg::pay_data, 1u);
+            put_lbw(smsync::mon_reg::arm, mon_arm);
+            printf("[CHAINP] fence: monitor id=%u (dcore0) watch SOB 0x%x target %u | cfg=0x%x arm=0x%x | "
+                   "payload 1 -> 0x%llx | program after arm %u B\n", m.id, mon_sob, mon_sod, mon_cfg, mon_arm,
+                   (unsigned long long) m.pay, np);
+        }
     }
     auto put_dispatch = [&](uint32_t group, uint32_t soff, uint32_t eoff, uint32_t dyn_core) {
         uint32_t * w = reinterpret_cast<uint32_t *>(prog + np);
@@ -27138,10 +27146,9 @@ int rung_mme_chain_prog_impl(bool chain_a, bool plant, bool fence = false) {
         if (ok && fence) {
             // The two MME engines differ only by the generator's cCoreOffset
             // (=0 for engine 0/dcore0, =dimK=256 elements for engine 1/dcore2;
-            // mme_descriptor_generator.cpp:229). We fenced only dcore0, so the
-            // dcore0-written part must be the 1536 class. Report where the 1536s
-            // land so the split is visible: the two 64K halves, and the
-            // 256-element block parity (the cCoreOffset=dimK interleave).
+            // mme_descriptor_generator.cpp:229). Both engines are fenced now, so
+            // ALL of C should be 1536; the split (two 64K halves and the
+            // 256-element block parity = the cCoreOffset interleave) shows that.
             size_t h_lo = 0, h_hi = 0, b_even = 0, b_odd = 0;
             for (size_t i = 0; i < tot; i++) {
                 if (got[i] != w1536) continue;
