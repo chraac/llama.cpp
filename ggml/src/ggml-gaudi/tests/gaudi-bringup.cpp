@@ -26437,6 +26437,12 @@ int rung_mme_chain() {
 int rung_mme_chain_prog_impl(bool chain_a, bool plant) {
     using namespace ggml::gaudi;
 
+    // h1337 leg 3: the readback switch. Read ONCE here (not on any launch
+    // path). Set (and not "0") -> the rung prints its sync-object waits and
+    // exits WITHOUT any host copy (isolates the teardown from the readback).
+    const char * skip_env      = getenv("GAUDI_CHAIN_SKIP_READBACK");
+    const bool   skip_readback = skip_env != nullptr && skip_env[0] != '\0' && strcmp(skip_env, "0") != 0;
+
     const std::string kind  = chain_a ? std::string("tpc_mme") : std::string("mme_tpc");
     const std::string order = plant ? std::string("plant") : std::string("ord");
     if (on_stub()) {
@@ -26562,8 +26568,8 @@ int rung_mme_chain_prog_impl(bool chain_a, bool plant) {
         uint64_t device_address;
     };
     void *           hp = nullptr, * dp = nullptr, * gp = nullptr;
-    void *           ccb = nullptr, * stage = nullptr, * reg = nullptr, * ops = nullptr;
-    scal_buffer_info ccb_bi{}, stage_bi{}, reg_bi{}, ops_bi{}, wit_bi{};
+    void *           ccb = nullptr, * stage = nullptr, * reg = nullptr, * ops = nullptr, * ccb_rx = nullptr;
+    scal_buffer_info ccb_bi{}, stage_bi{}, reg_bi{}, ops_bi{}, wit_bi{}, ccb_rx_bi{};
     void *           wit = nullptr;
     const int hprc = get_pool(sh, "host_shared", &hp);
     const int dprc = get_pool(sh, "hbm_shared", &dp);
@@ -26572,34 +26578,37 @@ int rung_mme_chain_prog_impl(bool chain_a, bool plant) {
            dp, dprc, gp, gprc);
     const bool pools_ok = hprc == 0 && hp != nullptr && dprc == 0 && dp != nullptr && gprc == 0 && gp != nullptr;
     // recipe image (hbm_shared `reg`), A/B/kernel (global_hbm `ops`), C/out
-    // (hbm_shared `wit` — sram_read's proven pool)
-    const int rc_ccb   = pools_ok ? alloc_buf(hp, 0x10000u, &ccb) : -1;
-    const int rc_stage = (rc_ccb == 0) ? alloc_buf(hp, STAGE_BYTES, &stage) : -1;
-    const int rc_reg   = (rc_stage == 0) ? alloc_buf(dp, IMG_BYTES, &reg) : -1;
-    const int rc_ops   = (rc_reg == 0) ? alloc_buf(gp, OP_BYTES, &ops) : -1;
-    const int rc_wit   = (rc_ops == 0) ? alloc_buf(dp, WIT_BYTES, &wit) : -1;
-    const int ri_ccb   = (rc_ccb == 0 && ccb != nullptr) ? buf_info(ccb, &ccb_bi) : -1;
-    const int ri_stage = (rc_stage == 0 && stage != nullptr) ? buf_info(stage, &stage_bi) : -1;
-    const int ri_reg   = (rc_reg == 0 && reg != nullptr) ? buf_info(reg, &reg_bi) : -1;
-    const int ri_ops   = (rc_ops == 0 && ops != nullptr) ? buf_info(ops, &ops_bi) : -1;
-    const int ri_wit   = (rc_wit == 0 && wit != nullptr) ? buf_info(wit, &wit_bi) : -1;
+    // (hbm_shared `wit`); ccb_rx is the pdma_rx0 command ring for the readback
+    const int rc_ccb    = pools_ok ? alloc_buf(hp, 0x10000u, &ccb) : -1;
+    const int rc_stage  = (rc_ccb == 0) ? alloc_buf(hp, STAGE_BYTES, &stage) : -1;
+    const int rc_ccb_rx = (rc_stage == 0) ? alloc_buf(hp, 0x10000u, &ccb_rx) : -1;
+    const int rc_reg    = (rc_ccb_rx == 0) ? alloc_buf(dp, IMG_BYTES, &reg) : -1;
+    const int rc_ops    = (rc_reg == 0) ? alloc_buf(gp, OP_BYTES, &ops) : -1;
+    const int rc_wit    = (rc_ops == 0) ? alloc_buf(dp, WIT_BYTES, &wit) : -1;
+    const int ri_ccb    = (rc_ccb == 0 && ccb != nullptr) ? buf_info(ccb, &ccb_bi) : -1;
+    const int ri_stage  = (rc_stage == 0 && stage != nullptr) ? buf_info(stage, &stage_bi) : -1;
+    const int ri_ccb_rx = (rc_ccb_rx == 0 && ccb_rx != nullptr) ? buf_info(ccb_rx, &ccb_rx_bi) : -1;
+    const int ri_reg    = (rc_reg == 0 && reg != nullptr) ? buf_info(reg, &reg_bi) : -1;
+    const int ri_ops    = (rc_ops == 0 && ops != nullptr) ? buf_info(ops, &ops_bi) : -1;
+    const int ri_wit    = (rc_wit == 0 && wit != nullptr) ? buf_info(wit, &wit_bi) : -1;
     const bool alloc_ok = pools_ok && rc_ccb == 0 && ccb != nullptr && rc_stage == 0 && stage != nullptr &&
-                          rc_reg == 0 && reg != nullptr && rc_ops == 0 && ops != nullptr && rc_wit == 0 &&
-                          wit != nullptr && ri_ccb == 0 && ri_stage == 0 && ri_reg == 0 && ri_ops == 0 &&
+                          rc_ccb_rx == 0 && ccb_rx != nullptr && rc_reg == 0 && reg != nullptr &&
+                          rc_ops == 0 && ops != nullptr && rc_wit == 0 && wit != nullptr &&
+                          ri_ccb == 0 && ri_stage == 0 && ri_ccb_rx == 0 && ri_reg == 0 && ri_ops == 0 &&
                           ri_wit == 0 && ccb_bi.host_address != nullptr && stage_bi.host_address != nullptr &&
-                          reg_bi.device_address != 0 && reg_bi.core_address != 0 && ops_bi.device_address != 0 &&
-                          wit_bi.device_address != 0;
+                          ccb_rx_bi.host_address != nullptr && reg_bi.device_address != 0 &&
+                          reg_bi.core_address != 0 && ops_bi.device_address != 0 && wit_bi.device_address != 0;
     // NB `reg`/`wit` are hbm_shared (an HBM pool): their host_address is null,
     // and the recipe image is staged from the host `img` vector by PDMA, not by
     // writing the buffer's host mapping — so no host_address check on them
     // (h696 likewise checks only device/core for its hbm_shared region).
     if (!alloc_ok) {
-        printf("[CHAINP FAIL] pool/buffer: pools_ok=%d | alloc ccb=%d stage=%d reg=%d ops=%d wit=%d | info "
-               "ccb=%d stage=%d reg=%d ops=%d wit=%d | reg_dev=0x%llx reg_core=0x%08x ops_dev=0x%llx "
-               "wit_dev=0x%llx — no submit made\n", (int) pools_ok, rc_ccb, rc_stage, rc_reg, rc_ops, rc_wit,
-               ri_ccb, ri_stage, ri_reg, ri_ops, ri_wit, (unsigned long long) reg_bi.device_address,
-               reg_bi.core_address, (unsigned long long) ops_bi.device_address,
-               (unsigned long long) wit_bi.device_address);
+        printf("[CHAINP FAIL] pool/buffer: pools_ok=%d | alloc ccb=%d stage=%d ccb_rx=%d reg=%d ops=%d wit=%d | "
+               "info ccb=%d stage=%d ccb_rx=%d reg=%d ops=%d wit=%d | reg_dev=0x%llx reg_core=0x%08x "
+               "ops_dev=0x%llx wit_dev=0x%llx — no submit made\n", (int) pools_ok, rc_ccb, rc_stage, rc_ccb_rx,
+               rc_reg, rc_ops, rc_wit, ri_ccb, ri_stage, ri_ccb_rx, ri_reg, ri_ops, ri_wit,
+               (unsigned long long) reg_bi.device_address, reg_bi.core_address,
+               (unsigned long long) ops_bi.device_address, (unsigned long long) wit_bi.device_address);
         return finish(1);
     }
     const uint64_t reg_dev  = reg_bi.device_address;
@@ -26627,6 +26636,33 @@ int rung_mme_chain_prog_impl(bool chain_a, bool plant) {
         printf("[CHAINP FAIL] compute0 stream / completion group (cg=%d cgi=%d st=%d buf=%d info=%d)\n",
                cg_rc, cgi_rc, st_rc, buf_rc, sinfo_rc);
         return finish(1);
+    }
+
+    // ---- pdma_rx0 d2h stream — the PROVEN readback path ---------------------
+    // Copied from rung_h696_mixed: the stream/CG setup at gaudi-bringup.cpp:
+    // 28564-28581 (get pdma_rx0 + pdma_rx_completion_queue0, bind the ccb_rx
+    // ring), and the transfer itself from `rx_d2h` at gaudi-bringup.cpp:31038-
+    // 31090 (a SCHED_GROUP_PDMA_RX batch transfer device->the host `stage`
+    // buffer, signalled to pdma_rx_completion_queue0, waited with cg_wait).
+    // This is how the h696 mix arms read C and their TPC destinations back
+    // under scal after an MME dispatch; do NOT use sram_read/READBLOCK here.
+    void *                st_rx = nullptr, * cg_rx = nullptr;
+    h295_scal_cg_info     cgi_rx{};
+    h295_scal_stream_info si_rx{};
+    const char *          rx_name = nullptr;
+    if (get_stream(sh, "pdma_rx0", &st_rx) == 0 && st_rx != nullptr) {
+        rx_name = "pdma_rx0";
+    } else if (get_stream(sh, "pdma_rx", &st_rx) == 0 && st_rx != nullptr) {
+        rx_name = "pdma_rx";
+    }
+    const bool rx_ok = rx_name != nullptr && stream_setbuf(st_rx, ccb_rx) == 0 &&
+                       stream_info(st_rx, &si_rx) == 0 && get_cg(sh, "pdma_rx_completion_queue0", &cg_rx) == 0 &&
+                       cg_rx != nullptr && cg_info(cg_rx, &cgi_rx) == 0;
+    printf("[CHAINP] d2h stream '%s' %s | cg idx %u cur %llu\n", rx_name != nullptr ? rx_name : "-",
+           rx_ok ? "READY" : "unavailable", rx_ok ? cgi_rx.index_in_scheduler : 0u,
+           rx_ok ? (unsigned long long) cgi_rx.current_value : 0ull);
+    if (ccb_rx_bi.host_address != nullptr) {
+        memset(ccb_rx_bi.host_address, 0, 0x10000u);
     }
 
     // ---- the two descriptors' sync objects ---------------------------------
@@ -26827,6 +26863,63 @@ int rung_mme_chain_prog_impl(bool chain_a, bool plant) {
         return rc == 0 && w == 0;
     };
 
+    // the proven readback: pdma_rx d2h, copied from gaudi-bringup.cpp:31038-31090
+    unsigned rx_off    = 0;
+    uint64_t rx_target = rx_ok ? (uint64_t) cgi_rx.current_value : 0ull;
+    auto rx_d2h = [&](uint64_t src_va, uint8_t * dst, size_t bytes, const char * tag) -> bool {
+        if (!rx_ok) {
+            return false;
+        }
+        uint8_t *      R      = (uint8_t *) ccb_rx_bi.host_address;
+        const unsigned ralign = si_rx.command_alignment != 0 ? si_rx.command_alignment : 256u;
+        const unsigned rsub   = si_rx.submission_alignment != 0 ? si_rx.submission_alignment : 1u;
+        const unsigned pszr   = (unsigned) sizeof(h295_pdma_pkt);
+        size_t         o      = 0;
+        bool           ok     = true;
+        while (o < bytes && ok) {
+            const uint32_t n = (uint32_t) std::min<size_t>(STAGE_BYTES, bytes - o);
+            auto place = [&]() {
+                if ((rx_off % ralign) + pszr <= ralign) {
+                    return;
+                }
+                const unsigned rem = ralign - (rx_off % ralign);
+                memset(R + rx_off, 0, rem);
+                if (rem >= 4) {
+                    const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                    memcpy(R + rx_off, &nop, 4);
+                }
+                rx_off += rem;
+            };
+            place();
+            h295_pdma_pkt * t = (h295_pdma_pkt *) (R + rx_off);
+            memset(t, 0, pszr);
+            t->d0            = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_RX << 5);
+            t->d1            = 1u << 18;
+            t->src_addr      = src_va + o;
+            t->dst_addr      = stage_bi.device_address;
+            t->transfer_size = n;
+            rx_off += pszr;
+            place();
+            h295_pdma_pkt * b = (h295_pdma_pkt *) (R + rx_off);
+            memset(b, 0, pszr);
+            b->d0       = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_RX << 5) | (1u << 10);
+            b->d1       = 1u << 18;
+            b->pay_addr = cgi_rx.index_in_scheduler;
+            rx_off += pszr;
+            const int rc = stream_submit(st_rx, rx_off, rsub);
+            ++rx_target;
+            const int w = (rc == 0) ? cg_wait(cg_rx, rx_target, 5000000) : -99;
+            ok = (rc == 0 && w == 0);
+            printf("[CHAINP] rx %-8s src=0x%llx+0x%05zx len=%u submit=%d wait=%d\n", tag,
+                   (unsigned long long) src_va, o, n, rc, w);
+            if (ok) {
+                memcpy(dst + o, S, n);
+            }
+            o += n;
+        }
+        return ok;
+    };
+
     std::vector<uint16_t> a16((size_t) M * K, ggml_fp32_to_fp16(3.0f));
     std::vector<uint16_t> b16((size_t) N * K, ggml_fp32_to_fp16(-1.0f));
     std::vector<uint16_t> c16((size_t) M * N, ggml_fp32_to_fp16(-1.0f));
@@ -26951,17 +27044,15 @@ int rung_mme_chain_prog_impl(bool chain_a, bool plant) {
         return finish(2);
     }
 
-    // ---- the witness --------------------------------------------------------
+    if (skip_readback) {
+        printf("[CHAINP] readback SKIPPED (GAUDI_CHAIN_SKIP_READBACK) — both descriptor sync objects moved; "
+               "exiting with no host copy\n");
+        return finish(0);
+    }
+
+    // ---- the witness — read with the proven pdma_rx d2h (never sram_read) ---
     auto read_region = [&](uint64_t va, void * dst, uint32_t bytes) -> bool {
-        for (uint32_t o = 0; o < bytes; o += 0x10000u) {
-            const uint32_t n = (bytes - o < 0x10000u) ? (bytes - o) : 0x10000u;
-            if (!sram_read(fd, sess, va + o, (uint8_t *) dst + o, n)) {
-                if (!gaudi_cfg_read_block(fd, va + o, (uint8_t *) dst + o, n)) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        return rx_d2h(va, (uint8_t *) dst, bytes, "witness");
     };
     bool ok = true;
     if (chain_a) {
