@@ -26397,6 +26397,650 @@ int rung_mme_chain() {
     return finish(rc);
 }
 
+// ⓞ mme_chain_prog — h1337 Items 2/4 (2026-12-11): ONE barrier-less scheduler
+// program that carries a TPC dispatch AND an MME dispatch, in a chosen order,
+// to ask whether PROGRAM ORDER holds across the two engine groups. Each chain
+// has its swapped-order plant; a chain whose plant does not differ is not a
+// proof. The apparatus is the h696_mixed "mix" cell minus its barriers and
+// minus 23 TPC engines: the MME's two-engine `abt` pair (plan_fp16_abt_pair +
+// build_static_pair_2chunk) and one 1-descriptor TPC static list ending in the
+// padding-only NOP (build_static_ecb_list_2chunk_padend). The recipe image
+// (CBs + lists) lives in a small hbm_shared buffer; the operands and the TPC
+// kernel .text live in a global_hbm buffer (the h696-proven split — hbm_shared
+// is a small pool). One UPDATE_RECIPE_BASE_V2 registers base indices {0,2} for
+// BOTH groups; then two DISPATCH_COMPUTE_ECB_LIST_V3 packets. No ALLOC_BARRIER,
+// no DISPATCH_BARRIER, no FENCE (§11.202/203 barrier-less form). The host waits
+// BOTH descriptors' sync objects (dcore0 SOB 0x400 = MME, 0x401 = TPC) and
+// reads the witness.
+//
+// GAUDI_CHAIN_KIND  = tpc_mme (A) | mme_tpc (B)
+// GAUDI_CHAIN_ORDER = ord       | plant
+//
+// (The four arms are registered as four rung names — chain_tpc_mme_ord,
+// chain_tpc_mme_plant, chain_mme_tpc_ord, chain_mme_tpc_plant — so the rung
+// reads no new environment knob; the host gate requires every knob the probe
+// reads to be forwarded by both run services.)
+//
+// Chain A (TPC -> MME): the TPC `mme_chain` kernel fills the MME's B tile
+// (N x K f16) with 2.0 from the `bit` operand, where the memory holds -1; A is
+// 3.0. The MME's C (M x N f16, first 131072 elements) is the witness: 1536 when
+// the MME read the TPC's 2.0, -768 when it read the pre-staged -1 sentinel, and
+// the C sentinel -1 when the MME never wrote C at all. ord = TPC then MME (want
+// 1536); plant = MME then TPC (want -768).
+//
+// Chain B (MME -> TPC): the MME writes C = -768 (B tile -1, A 3.0); the TPC
+// `cast_f16_to_f32` kernel reads C and writes it (f16->f32) into its own
+// destination `out` (the c2_b2b consumer's read-producer-write-destination
+// shape). Witness: -768 when the TPC read the MME's C, -1 when it read the
+// pre-staged C sentinel, 7.0 when the TPC never ran. ord = MME then TPC (want
+// -768); plant = TPC then MME (want -1).
+int rung_mme_chain_prog_impl(bool chain_a, bool plant) {
+    using namespace ggml::gaudi;
+
+    const std::string kind  = chain_a ? std::string("tpc_mme") : std::string("mme_tpc");
+    const std::string order = plant ? std::string("plant") : std::string("ord");
+    if (on_stub()) {
+        printf("[CHAINP] card-only rung: the stub cannot order two engine groups\n");
+        return 1;
+    }
+
+    // ---- geometry: the h289 mme_chain shape (A 3.0, B 2.0/-1, K 256) -------
+    constexpr uint32_t M = 512u, N = 256u, K = 256u;   // C = M x N, A = M x K, B = N x K
+    constexpr size_t   A_BYTES   = (size_t) M * K * 2;  // 0x40000
+    constexpr size_t   B_BYTES   = (size_t) N * K * 2;  // 0x20000
+    constexpr size_t   C_BYTES   = (size_t) M * N * 2;  // 0x40000
+    constexpr size_t   OUT_ELEMS = (size_t) M * N;      // 131072
+    constexpr size_t   OUT_BYTES = OUT_ELEMS * 4;       // 0x80000
+    // the recipe image (device offsets from `reg`; the recipe base is `reg`'s
+    // base, so CB0 is at +0x820). A/B and the kernel .text live in a global_hbm
+    // buffer (`ops`); C and `out` live in an hbm_shared buffer (`wit`) so the
+    // host can read the witness with sram_read — proven on hbm_shared, and it
+    // does NOT read a global_hbm VA (READBLOCK is blocked after an MME dispatch).
+    constexpr size_t CTXT_OFF     = 0x0000;  // MME WorkDist ctxt (36 B)
+    constexpr size_t MME_CB0_OFF  = 0x0820;  // the MME pair's chunk 0
+    constexpr size_t MME_CB1_OFF  = 0x0C20;  // chunk 1 (chunk 0 + 0x400)
+    constexpr size_t BIT_OFF      = 0x1000;  // the TPC producer's fill value (2.0 f16)
+    constexpr size_t TPC_CB_OFF   = 0x2000;  // the single TPC engine's QMAN CB
+    constexpr size_t MME_DYN_OFF  = 0x3000;  // MME dynamic list (WorkDist shell, 256 B)
+    constexpr size_t MME_STAT_OFF = 0x3100;  // MME static pair (2 x 256 B)
+    constexpr size_t TPC_DYN_OFF  = 0x3300;  // TPC dynamic list (256 B)
+    constexpr size_t TPC_STAT_OFF = 0x3400;  // TPC static list (256 B, padend)
+    constexpr size_t IMG_BYTES    = 0x4000;  // the recipe/CB/list/bit image (in `reg`, hbm_shared)
+    // `ops` (global_hbm): A (M x K), B (N x K), kernel .text
+    constexpr size_t A_OFF        = 0x0000;
+    constexpr size_t B_OFF        = A_OFF + A_BYTES;
+    constexpr size_t KERN_OFF     = B_OFF + B_BYTES;
+    constexpr size_t KERN_MAX     = 0x20000;
+    constexpr size_t OP_BYTES     = ((KERN_OFF + KERN_MAX) + 0xFFFFu) & ~(size_t) 0xFFFFu;
+    // `wit` (hbm_shared): C (M x N f16), out (M x N f32)
+    constexpr size_t W_C_OFF      = 0x0000;
+    constexpr size_t W_OUT_OFF    = W_C_OFF + C_BYTES;
+    constexpr size_t WIT_BYTES    = ((W_OUT_OFF + OUT_BYTES) + 0xFFFFu) & ~(size_t) 0xFFFFu;
+    constexpr size_t STAGE_BYTES  = 1u << 20;
+    constexpr uint32_t MME_SO_IDX = 0x400u;
+    constexpr uint32_t TPC_SO_IDX = 0x401u;
+
+    // ---- the scal runtime (dlopen: scal.h is not installed in the image) ----
+    dlopen("libhl_logger.so", RTLD_NOW | RTLD_GLOBAL);
+    void * hscal = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
+    if (hscal == nullptr) {
+        printf("[CHAINP FAIL] libscal.so not loadable (%s) — no submit made\n", dlerror());
+        return 1;
+    }
+    using scal_init_fn       = int (*)(int, const char *, void **, void *);
+    using scal_destroy_fn    = int (*)(void *);
+    using scal_get_pool_fn   = int (*)(void *, const char *, void **);
+    using scal_alloc_fn      = int (*)(void *, uint64_t, void **);
+    using scal_info_fn       = int (*)(void *, void *);
+    using scal_get_stream_fn = int (*)(void *, const char *, void **);
+    using scal_prio_fn       = int (*)(void *, unsigned);
+    using scal_setbuf_fn     = int (*)(void *, void *);
+    using scal_sinfo_fn      = int (*)(void *, h295_scal_stream_info *);
+    using scal_get_cg_fn     = int (*)(void *, const char *, void **);
+    using scal_cginfo_fn     = int (*)(void *, h295_scal_cg_info *);
+    using scal_submit_fn     = int (*)(void *, unsigned, unsigned);
+    using scal_cgwait_fn     = int (*)(void *, uint64_t, uint64_t);
+    auto scal_init     = (scal_init_fn) dlsym(hscal, "scal_init");
+    auto scal_destroy  = (scal_destroy_fn) dlsym(hscal, "scal_destroy");
+    auto get_pool      = (scal_get_pool_fn) dlsym(hscal, "scal_get_pool_handle_by_name");
+    auto alloc_buf     = (scal_alloc_fn) dlsym(hscal, "scal_allocate_buffer");
+    auto buf_info      = (scal_info_fn) dlsym(hscal, "scal_buffer_get_info");
+    auto get_stream    = (scal_get_stream_fn) dlsym(hscal, "scal_get_stream_handle_by_name");
+    auto stream_prio   = (scal_prio_fn) dlsym(hscal, "scal_stream_set_priority");
+    auto stream_setbuf = (scal_setbuf_fn) dlsym(hscal, "scal_stream_set_commands_buffer");
+    auto stream_info   = (scal_sinfo_fn) dlsym(hscal, "scal_stream_get_info");
+    auto get_cg        = (scal_get_cg_fn) dlsym(hscal, "scal_get_completion_group_handle_by_name");
+    auto cg_info       = (scal_cginfo_fn) dlsym(hscal, "scal_completion_group_get_info");
+    auto stream_submit = (scal_submit_fn) dlsym(hscal, "scal_stream_submit");
+    auto cg_wait       = (scal_cgwait_fn) dlsym(hscal, "scal_completion_group_wait");
+    if (!scal_init || !scal_destroy || !get_pool || !alloc_buf || !buf_info || !get_stream ||
+        !stream_prio || !stream_setbuf || !stream_info || !get_cg || !cg_info || !stream_submit || !cg_wait) {
+        printf("[CHAINP FAIL] libscal.so lacks the init/stream/cg symbols — no submit made\n");
+        return 1;
+    }
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[CHAINP FAIL] no device — no submit made\n");
+        return 1;
+    }
+    if (!gaudi_sched_arc_debug_mode_enter(fd)) {
+        printf("[CHAINP FAIL] debug mode — no submit made\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
+    hlthunk_session & sess = gaudi_session_for_fd(fd);
+    if (!sess.ok()) {
+        printf("[CHAINP FAIL] session\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    void * sh = nullptr;
+    auto finish = [&](int rc) {
+        if (sh != nullptr) {
+            scal_destroy(sh);
+            sh = nullptr;
+        }
+        hlthunk_close(fd);
+        return rc;
+    };
+
+    const int init_rc = scal_init(fd, ":/default.json", &sh, nullptr);
+    printf("[CHAINP] scal_init rc=%d\n", init_rc);
+    if (init_rc != 0) {
+        printf("[CHAINP FAIL] scal_init refused — no submit made\n");
+        return finish(1);
+    }
+
+    struct scal_buffer_info {
+        void *   pool;
+        uint32_t core_address;
+        void *   host_address;
+        uint64_t device_address;
+    };
+    void *           hp = nullptr, * dp = nullptr, * gp = nullptr;
+    void *           ccb = nullptr, * stage = nullptr, * reg = nullptr, * ops = nullptr;
+    scal_buffer_info ccb_bi{}, stage_bi{}, reg_bi{}, ops_bi{}, wit_bi{};
+    void *           wit = nullptr;
+    const int hprc = get_pool(sh, "host_shared", &hp);
+    const int dprc = get_pool(sh, "hbm_shared", &dp);
+    const int gprc = get_pool(sh, "global_hbm", &gp);
+    printf("[CHAINP] pools: host_shared=%p(rc %d) hbm_shared=%p(rc %d) global_hbm=%p(rc %d)\n", hp, hprc,
+           dp, dprc, gp, gprc);
+    const bool pools_ok = hprc == 0 && hp != nullptr && dprc == 0 && dp != nullptr && gprc == 0 && gp != nullptr;
+    // recipe image (hbm_shared `reg`), A/B/kernel (global_hbm `ops`), C/out
+    // (hbm_shared `wit` — sram_read's proven pool)
+    const int rc_ccb   = pools_ok ? alloc_buf(hp, 0x10000u, &ccb) : -1;
+    const int rc_stage = (rc_ccb == 0) ? alloc_buf(hp, STAGE_BYTES, &stage) : -1;
+    const int rc_reg   = (rc_stage == 0) ? alloc_buf(dp, IMG_BYTES, &reg) : -1;
+    const int rc_ops   = (rc_reg == 0) ? alloc_buf(gp, OP_BYTES, &ops) : -1;
+    const int rc_wit   = (rc_ops == 0) ? alloc_buf(dp, WIT_BYTES, &wit) : -1;
+    const int ri_ccb   = (rc_ccb == 0 && ccb != nullptr) ? buf_info(ccb, &ccb_bi) : -1;
+    const int ri_stage = (rc_stage == 0 && stage != nullptr) ? buf_info(stage, &stage_bi) : -1;
+    const int ri_reg   = (rc_reg == 0 && reg != nullptr) ? buf_info(reg, &reg_bi) : -1;
+    const int ri_ops   = (rc_ops == 0 && ops != nullptr) ? buf_info(ops, &ops_bi) : -1;
+    const int ri_wit   = (rc_wit == 0 && wit != nullptr) ? buf_info(wit, &wit_bi) : -1;
+    const bool alloc_ok = pools_ok && rc_ccb == 0 && ccb != nullptr && rc_stage == 0 && stage != nullptr &&
+                          rc_reg == 0 && reg != nullptr && rc_ops == 0 && ops != nullptr && rc_wit == 0 &&
+                          wit != nullptr && ri_ccb == 0 && ri_stage == 0 && ri_reg == 0 && ri_ops == 0 &&
+                          ri_wit == 0 && ccb_bi.host_address != nullptr && stage_bi.host_address != nullptr &&
+                          reg_bi.device_address != 0 && reg_bi.core_address != 0 && ops_bi.device_address != 0 &&
+                          wit_bi.device_address != 0;
+    // NB `reg`/`wit` are hbm_shared (an HBM pool): their host_address is null,
+    // and the recipe image is staged from the host `img` vector by PDMA, not by
+    // writing the buffer's host mapping — so no host_address check on them
+    // (h696 likewise checks only device/core for its hbm_shared region).
+    if (!alloc_ok) {
+        printf("[CHAINP FAIL] pool/buffer: pools_ok=%d | alloc ccb=%d stage=%d reg=%d ops=%d wit=%d | info "
+               "ccb=%d stage=%d reg=%d ops=%d wit=%d | reg_dev=0x%llx reg_core=0x%08x ops_dev=0x%llx "
+               "wit_dev=0x%llx — no submit made\n", (int) pools_ok, rc_ccb, rc_stage, rc_reg, rc_ops, rc_wit,
+               ri_ccb, ri_stage, ri_reg, ri_ops, ri_wit, (unsigned long long) reg_bi.device_address,
+               reg_bi.core_address, (unsigned long long) ops_bi.device_address,
+               (unsigned long long) wit_bi.device_address);
+        return finish(1);
+    }
+    const uint64_t reg_dev  = reg_bi.device_address;
+    const uint32_t reg_core = reg_bi.core_address;
+    const uint64_t op_dev   = ops_bi.device_address;
+    const uint64_t wit_dev  = wit_bi.device_address;
+    const uint64_t a_va     = op_dev + A_OFF;
+    const uint64_t b_va     = op_dev + B_OFF;
+    const uint64_t c_va     = wit_dev + W_C_OFF;
+    const uint64_t out_va   = wit_dev + W_OUT_OFF;
+    const uint64_t k_va     = op_dev + KERN_OFF;
+
+    // ---- compute0 stream + completion group ---------------------------------
+    void *            cg = nullptr, * st = nullptr;
+    h295_scal_cg_info cgi{};
+    h295_scal_stream_info si{};
+    const int cg_rc    = get_cg(sh, "compute_completion_queue0", &cg);
+    const int cgi_rc   = (cg_rc == 0 && cg != nullptr) ? cg_info(cg, &cgi) : -1;
+    const int st_rc    = get_stream(sh, "compute0", &st);
+    const int prio_rc __attribute__((unused)) = (st_rc == 0 && st) ? stream_prio(st, 1) : -1;
+    const int buf_rc   = (st_rc == 0 && st) ? stream_setbuf(st, ccb) : -1;
+    const int sinfo_rc = (buf_rc == 0) ? stream_info(st, &si) : -1;
+    if (cg_rc != 0 || cg == nullptr || cgi_rc != 0 || st_rc != 0 || st == nullptr || buf_rc != 0 ||
+        sinfo_rc != 0) {
+        printf("[CHAINP FAIL] compute0 stream / completion group (cg=%d cgi=%d st=%d buf=%d info=%d)\n",
+               cg_rc, cgi_rc, st_rc, buf_rc, sinfo_rc);
+        return finish(1);
+    }
+
+    // ---- the two descriptors' sync objects ---------------------------------
+    const uint32_t mme_sob32 =
+        (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), MME_SO_IDX) & 0xFFFFFFFFull);
+    const uint32_t tpc_sob32 = (uint32_t) (smsync::sob_addr(0u, TPC_SO_IDX) & 0xFFFFFFFFull);
+
+    // ---- the TPC kernel (chain A: fills B; chain B: reads C) ----------------
+    char kpath[512];
+    snprintf(kpath, sizeof(kpath), "%s/%s", GAUDI_KERNEL_ELF_DIR,
+             chain_a ? "mme_chain_gaudi2.o" : "cast_f16_to_f32_gaudi2.o");
+    const char * kenv  = getenv("GAUDI_TPC_TEXT");
+    const char * kfile = (kenv != nullptr && kenv[0] != '\0')
+                             ? kenv
+                             : (access(kpath, R_OK) == 0 ? kpath
+                                                         : (chain_a ? "kernels/mme_chain_gaudi2.o"
+                                                                    : "kernels/cast_f16_to_f32_gaudi2.o"));
+    std::vector<uint8_t> elf_bytes;
+    tpc_elf              tpc{};
+    {
+        FILE * f = fopen(kfile, "rb");
+        if (f == nullptr) {
+            printf("[CHAINP FAIL] cannot open TPC kernel %s — no submit made\n", kfile);
+            return finish(1);
+        }
+        uint8_t chunk[4096];
+        size_t  n = 0;
+        while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+            elf_bytes.insert(elf_bytes.end(), chunk, chunk + n);
+        }
+        fclose(f);
+        std::string kerr;
+        if (!load_tpc_elf(elf_bytes.data(), elf_bytes.size(), tpc, kerr)) {
+            printf("[CHAINP FAIL] %s: %s — no submit made\n", kfile, kerr.c_str());
+            return finish(1);
+        }
+        printf("[CHAINP] TPC kernel %s (%s) .text %u B at 0x%llx\n", tpc.kernel_name.c_str(), kfile,
+               tpc.tpc_binary_size, (unsigned long long) k_va);
+        if ((size_t) tpc.tpc_binary_size > KERN_MAX) {
+            printf("[CHAINP FAIL] TPC .text %u B > %zu — no submit made\n", tpc.tpc_binary_size, KERN_MAX);
+            return finish(1);
+        }
+    }
+
+    // form-1 TPC QMAN CB (the proven b2b/mix consumer form, tpc_cmd 0x0F)
+    auto build_form1_cb = [&](const tpc::desc & d) -> std::vector<uint8_t> {
+        cb::builder pb;
+        pb.reserve(4096);
+        const uint32_t n_t = 3u * (uint32_t) (sizeof(tpc::tensor_desc) / 4);
+        const uint32_t o_s = (uint32_t) (offsetof(tpc::desc, so) / 4);
+        const uint32_t n_s = (uint32_t) ((sizeof(tpc::desc) - offsetof(tpc::desc, so)) / 4);
+        const auto *   w   = reinterpret_cast<const uint32_t *>(&d);
+        pb.wreg_bulk(tpc::qm_tensor_0, w, n_t, cb::barrier::eng_msg);
+        pb.wreg_bulk(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so), w + o_s, n_s - 1,
+                     cb::barrier::msg);
+        pb.wreg32(tpc::qm_tensor_0 + (uint32_t) offsetof(tpc::desc, so) + (n_s - 1) * 4,
+                  w[o_s + n_s - 1], cb::barrier::msg);
+        pb.wreg32(tpc::tpc_cmd, 0x0Fu, cb::barrier::eng_msg);
+        pb.wreg32(tpc::tpc_execute, 1, cb::barrier::msg);
+        const size_t body       = pb.bytes().size();
+        const size_t closing    = sizeof(uint32_t) * 2u;
+        const size_t align_fill = (64u - (body + closing) % 64u) % 64u;
+        for (size_t k = 0; k < align_fill / 8u; k++) {
+            pb.nop();
+        }
+        const uint32_t fin[2] = { 0u, (0xAu << 24) | (1u << 29) | (1u << 30) | (1u << 31) };
+        pb.raw_bytes(fin, sizeof(fin));
+        return pb.bytes();
+    };
+
+    // ---- build the host image (CBs, bit, lists) ----------------------------
+    std::vector<uint8_t> img(IMG_BYTES, 0);
+    // MME pair: two engine descriptors bound to a/b/c, CBs at +0x820/+0xC20
+    {
+        ggml::gaudi::mme::desc_shape    shape = { M, N, K };
+        ggml::gaudi::mme::seam_operands ops   = { a_va, b_va, c_va, mme_sob32, true };
+        ggml::gaudi::mme::seam_plan     plan;
+        std::string                     merr;
+        if (!ggml::gaudi::mme::plan_fp16_abt_pair(shape, reg_dev, (uint32_t) MME_CB0_OFF, nullptr, 0, &plan,
+                                                  &merr) ||
+            !ggml::gaudi::mme::bind_seam_operands(&plan, ops, &merr)) {
+            printf("[CHAINP FAIL] MME plan/bind: %s — no submit made\n", merr.c_str());
+            return finish(1);
+        }
+        for (uint32_t e = 0; e < ggml::gaudi::mme::engine_nr; ++e) {
+            if (ggml::gaudi::mme::build_mme_cb(img.data() + MME_CB0_OFF + e * 0x400u,
+                                               ggml::gaudi::mme::mme_cb_bytes, plan.desc[e]) !=
+                ggml::gaudi::mme::mme_cb_bytes) {
+                printf("[CHAINP FAIL] MME CB build (engine %u) — no submit made\n", e);
+                return finish(1);
+            }
+        }
+        printf("[CHAINP] MME %ux%ux%u pair: A=0x%llx B=0x%llx C=0x%llx sob=0x%08x | CB0=0x%llx CB1=0x%llx\n",
+               M, N, K, (unsigned long long) a_va, (unsigned long long) b_va, (unsigned long long) c_va,
+               mme_sob32, (unsigned long long) (reg_dev + MME_CB0_OFF),
+               (unsigned long long) (reg_dev + MME_CB1_OFF));
+    }
+    memcpy(img.data() + CTXT_OFF, H627_WORKDIST_CTXT, sizeof(H627_WORKDIST_CTXT));
+    memcpy(img.data() + MME_DYN_OFF, H627_WORKDIST_DYN, sizeof(H627_WORKDIST_DYN));
+    {
+        std::vector<uint16_t> bit(128, ggml_fp32_to_fp16(2.0f));
+        memcpy(img.data() + BIT_OFF, bit.data(), bit.size() * 2u);
+    }
+    // the one TPC engine's descriptor / CB
+    std::vector<uint8_t> tpc_cb;
+    {
+        tpc::desc d = {};
+        if (chain_a) {
+            d.tensors[0] = tpc::make_tensor_1d(reg_dev + BIT_OFF, 128u, 2);
+            const uint32_t dims_b[5] = { N, K, 0, 0, 0 };  // the B tile (N x K f16)
+            d.tensors[1] = tpc::make_tensor(b_va, dims_b, 2);
+            d.k.tid[0][0] = 0u;
+            d.k.tid[0][1] = N / 128u;  // two row blocks of 128
+            d.k.tid[1][0] = 0u;
+            d.k.tid[1][1] = K;
+        } else {
+            const uint32_t dims_c[5] = { 64u, (uint32_t) (OUT_ELEMS / 64u), 0, 0, 0 };
+            d.tensors[0] = tpc::make_tensor(c_va, dims_c, 2);    // MME C, f16
+            d.tensors[1] = tpc::make_tensor(out_va, dims_c, 4);  // the destination, f32
+            d.k.tid[0][0] = 0u;
+            d.k.tid[0][1] = (uint32_t) (OUT_ELEMS / 64u);
+            d.k.tid[1][0] = 0u;
+            d.k.tid[1][1] = 1u;
+        }
+        d.so.message            = 0x80000001u;  // add 1
+        d.so.addr               = tpc_sob32;
+        d.k.kernel_base_lo      = (uint32_t) (k_va & 0xFFFFFFFFu);
+        d.k.kernel_base_hi      = (uint32_t) (k_va >> 32);
+        d.k.kernel_config       = tpc::default_kernel_config(0);
+        d.k.kernel_id           = 0;
+        tpc_cb                  = build_form1_cb(d);
+        if (tpc_cb.size() > (TPC_DYN_OFF - TPC_CB_OFF)) {
+            printf("[CHAINP FAIL] TPC CB %zu B > %zu B slot — no submit made\n", tpc_cb.size(),
+                   (size_t) (TPC_DYN_OFF - TPC_CB_OFF));
+            return finish(1);
+        }
+        memcpy(img.data() + TPC_CB_OFF, tpc_cb.data(), tpc_cb.size());
+    }
+    // lists: MME pair + WorkDist dynamic; TPC dynamic + static (padding end)
+    const ecb::static_desc tpc_sd = { (uint32_t) tpc_cb.size(), (uint32_t) RECIPE_IDX_PATCHING,
+                                      (uint32_t) TPC_CB_OFF, 0 };
+    const uint32_t opc_tpc = ecb::kStaticDescV2Fw;  // 5: the FW's STATIC_DESC_V2
+    const uint32_t opc_mme = ecb::kStaticDescV2Fw;  // 5: h1316's proven MME nibble
+    if (ecb::build_static_pair_2chunk(img.data() + MME_STAT_OFF, IMG_BYTES - MME_STAT_OFF,
+                                      ggml::gaudi::mme::mme_cb_bytes, RECIPE_IDX_PATCHING,
+                                      (uint32_t) MME_CB0_OFF, opc_mme) == 0 ||
+        ecb::build_dynamic_ecb_list_2chunk(img.data() + TPC_DYN_OFF, IMG_BYTES - TPC_DYN_OFF) == 0 ||
+        ecb::build_static_ecb_list_2chunk_padend(img.data() + TPC_STAT_OFF, IMG_BYTES - TPC_STAT_OFF,
+                                                 &tpc_sd, 1, opc_tpc) == 0) {
+        printf("[CHAINP FAIL] list build — no submit made\n");
+        return finish(1);
+    }
+    printf("[CHAINP] lists: MME dyn=+0x%x stat=+0x%x (opcode %u) | TPC dyn=+0x%x stat=+0x%x (opcode %u, padend) "
+           "| TPC CB %zu B at +0x%x | kernel at +0x%x | buf %zu B\n",
+           (uint32_t) MME_DYN_OFF, (uint32_t) MME_STAT_OFF, opc_mme, (uint32_t) TPC_DYN_OFF,
+           (uint32_t) TPC_STAT_OFF, opc_tpc, tpc_cb.size(), (uint32_t) TPC_CB_OFF, (uint32_t) KERN_OFF, OP_BYTES);
+
+    // ---- stage everything (one PDMA per region; the launch is barrier-less) --
+    uint8_t * P = (uint8_t *) ccb_bi.host_address;
+    uint8_t * S = (uint8_t *) stage_bi.host_address;
+    unsigned  off = 0, target = 0;
+    const unsigned align = si.command_alignment ? si.command_alignment : 256u;
+    auto pdma = [&](const void * src, uint64_t dst, uint32_t len, const char * tag) -> bool {
+        if ((size_t) len > STAGE_BYTES) {
+            printf("[CHAINP FAIL] pdma %s: %u B > stage %zu\n", tag, len, STAGE_BYTES);
+            return false;
+        }
+        memcpy(S, src, len);
+        const unsigned psz = (unsigned) sizeof(h295_pdma_pkt);
+        if ((off % align) + 2 * psz > align) {
+            const unsigned rem = align - (off % align);
+            memset(P + off, 0, rem);
+            if (rem >= 4) {
+                const uint32_t nop = sched_nop_word((rem - 4) / 4);
+                memcpy(P + off, &nop, 4);
+            }
+            off += rem;
+        }
+        h295_pdma_pkt * t = (h295_pdma_pkt *) (P + off);
+        memset(t, 0, psz);
+        t->d0            = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_TX_DATA << 5);
+        t->d1            = 1u << 18;
+        t->src_addr      = stage_bi.device_address;
+        t->dst_addr      = dst;
+        t->transfer_size = len;
+        off += psz;
+        h295_pdma_pkt * b = (h295_pdma_pkt *) (P + off);
+        memset(b, 0, psz);
+        b->d0       = SCHED_CMD_PDMA_BATCH_TRANSFER | (SCHED_GROUP_PDMA_TX_DATA << 5) | (1u << 10);
+        b->d1       = 1u << 18;
+        b->pay_addr = cgi.index_in_scheduler;
+        off += psz;
+        const int rc = stream_submit(st, off, si.submission_alignment);
+        target++;
+        const int w = (rc == 0) ? cg_wait(cg, target, 5000000) : -99;
+        printf("[CHAINP] pdma %-6s dst=0x%llx len=%u submit=%d wait=%d\n", tag, (unsigned long long) dst, len,
+               rc, w);
+        return rc == 0 && w == 0;
+    };
+
+    std::vector<uint16_t> a16((size_t) M * K, ggml_fp32_to_fp16(3.0f));
+    std::vector<uint16_t> b16((size_t) N * K, ggml_fp32_to_fp16(-1.0f));
+    std::vector<uint16_t> c16((size_t) M * N, ggml_fp32_to_fp16(-1.0f));
+    std::vector<float>    out_init((size_t) OUT_ELEMS, 7.0f);
+    bool pub_ok = pdma(img.data(), reg_dev, (uint32_t) IMG_BYTES, "img") &&
+                  pdma(a16.data(), a_va, (uint32_t) A_BYTES, "A") &&
+                  pdma(b16.data(), b_va, (uint32_t) B_BYTES, "B") &&
+                  pdma(c16.data(), c_va, (uint32_t) C_BYTES, "C-in") &&
+                  pdma(out_init.data(), out_va, (uint32_t) OUT_BYTES, "out-in") &&
+                  pdma(tpc.tpc_binary, k_va, tpc.tpc_binary_size, "kern");
+    if (!pub_ok) {
+        printf("[CHAINP FAIL] staging did not land — no launch\n");
+        return finish(1);
+    }
+
+    // ---- the ONE barrier-less program: UPDATE_RECIPE + NOP + two dispatches --
+    uint8_t  prog[256] = {};
+    uint32_t np        = 0;
+    {
+        const uint64_t addrs2[2] = { reg_dev, reg_dev };
+        const uint8_t  idx2[2]   = { (uint8_t) RECIPE_IDX_PATCHING, (uint8_t) RECIPE_IDX_DYNAMIC };
+        const uint8_t  grp[2]    = { (uint8_t) SCHED_GROUP_MME_COMPUTE, (uint8_t) SCHED_GROUP_TPC_COMPUTE };
+        np += sched_write_update_recipe_base(prog + np, addrs2, idx2, 2, 2, grp);
+    }
+    {
+        const uint32_t nop = sched_nop_word(1);
+        memcpy(prog + np, &nop, 4);
+        const uint32_t z = 0;
+        memcpy(prog + np + 4, &z, 4);
+        np += 8;
+    }
+    auto put_dispatch = [&](uint32_t group, uint32_t soff, uint32_t eoff, uint32_t dyn_core) {
+        uint32_t * w = reinterpret_cast<uint32_t *>(prog + np);
+        w[0] = sched_dispatch_ecb_list_word0(group, /*ssc*/ true, /*sdc*/ true, 0, /*gc_nop*/ false);
+        w[1] = sched_dispatch_ecb_list_word1(soff, eoff);
+        w[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
+        np += SCHED_PKT_DISPATCH_ECB_LIST_WORDS * 4;
+    };
+    auto put_mme = [&]() {
+        put_dispatch(SCHED_GROUP_MME_COMPUTE, (uint32_t) (MME_STAT_OFF - MME_DYN_OFF), 256u,
+                     reg_core + (uint32_t) MME_DYN_OFF);
+    };
+    auto put_tpc = [&]() {
+        put_dispatch(SCHED_GROUP_TPC_COMPUTE, (uint32_t) (TPC_STAT_OFF - TPC_DYN_OFF), 0u,
+                     reg_core + (uint32_t) TPC_DYN_OFF);
+    };
+    // producer/consumer roles are fixed; the switch is the ORDER under test
+    const bool tpc_first = chain_a ? !plant : plant;
+    if (tpc_first) {
+        put_tpc();
+        put_mme();
+    } else {
+        put_mme();
+        put_tpc();
+    }
+    if (np > 256u) {
+        printf("[CHAINP FAIL] program %u B exceeds one 256-B scheduler chunk — no submit made\n", np);
+        return finish(1);
+    }
+    printf("[CHAINP] arm kind=%s order=%s | dispatch order: %s then %s | program %u B (barrier-less):",
+           kind.c_str(), order.c_str(), tpc_first ? "TPC" : "MME", tpc_first ? "MME" : "TPC", np);
+    for (uint32_t i = 0; i < np && i < 64; i++) {
+        printf(" %02x", prog[i]);
+    }
+    printf(" ...\n");
+
+    // ---- record the SOB baselines, then submit -----------------------------
+    uint32_t mme_before = 0, tpc_before = 0;
+    if (!ggml::gaudi::detail::mme_sob_read(fd, mme_sob32, &mme_before) ||
+        !ggml::gaudi::detail::mme_sob_read(fd, tpc_sob32, &tpc_before)) {
+        printf("[CHAINP FAIL] SOB baseline read — no submit made\n");
+        return finish(1);
+    }
+    if ((off % align) != 0) {  // start the program on a fresh scheduler chunk
+        const unsigned rem = align - (off % align);
+        memset(P + off, 0, rem);
+        if (rem >= 4) {
+            const uint32_t nop = sched_nop_word((rem - 4) / 4);
+            memcpy(P + off, &nop, 4);
+        }
+        off += rem;
+    }
+    memcpy(P + off, prog, np);
+    off += np;
+    const int lrc = stream_submit(st, off, si.submission_alignment);
+    printf("[CHAINP] launch submit rc=%d (%u B at +0x%x) | MME SOB 0x%08x before=%u | TPC SOB 0x%08x before=%u\n",
+           lrc, np, off - np, mme_sob32, mme_before, tpc_sob32, tpc_before);
+    if (lrc != 0) {
+        printf("[CHAINP FAIL] launch submit rejected — no dispatch made\n");
+        return finish(1);
+    }
+
+    // ---- wait BOTH descriptor sync objects (bounded; no CG credit exists) ---
+    auto sob_changed = [&](uint32_t sob32, uint32_t base, uint32_t * out) -> int {
+        const auto start = std::chrono::steady_clock::now();
+        uint32_t   last  = base;
+        for (;;) {
+            uint32_t v = 0;
+            if (ggml::gaudi::detail::mme_sob_read(fd, sob32, &v)) {
+                last = v;
+                if (v != base) {
+                    *out = v;
+                    return 0;
+                }
+            }
+            const auto el = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - start).count();
+            if (el >= 5000000) {
+                *out = last;
+                return -2;
+            }
+            usleep(20);
+        }
+    };
+    uint32_t mme_after = mme_before, tpc_after = tpc_before;
+    const int mw = sob_changed(mme_sob32, mme_before, &mme_after);
+    const int tw = sob_changed(tpc_sob32, tpc_before, &tpc_after);
+    printf("[CHAINP] SOB waits: MME rc=%d before=%u after=%u | TPC rc=%d before=%u after=%u\n", mw, mme_before,
+           mme_after, tw, tpc_before, tpc_after);
+    if (mw != 0 || tw != 0) {
+        printf("[CHAINP FAIL] a descriptor sync object did not move (MME rc=%d, TPC rc=%d) — STOP\n", mw, tw);
+        return finish(2);
+    }
+
+    // ---- the witness --------------------------------------------------------
+    auto read_region = [&](uint64_t va, void * dst, uint32_t bytes) -> bool {
+        for (uint32_t o = 0; o < bytes; o += 0x10000u) {
+            const uint32_t n = (bytes - o < 0x10000u) ? (bytes - o) : 0x10000u;
+            if (!sram_read(fd, sess, va + o, (uint8_t *) dst + o, n)) {
+                if (!gaudi_cfg_read_block(fd, va + o, (uint8_t *) dst + o, n)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    bool ok = true;
+    if (chain_a) {
+        std::vector<uint16_t> got((size_t) M * N, 0);
+        ok = read_region(c_va, got.data(), (uint32_t) C_BYTES);
+        size_t n1536 = 0, nneg768 = 0, nneg1 = 0, nother = 0;
+        const uint16_t w1536 = ggml_fp32_to_fp16(1536.0f), wneg768 = ggml_fp32_to_fp16(-768.0f),
+                       wneg1 = ggml_fp32_to_fp16(-1.0f);
+        if (ok) {
+            for (auto v : got) {
+                if (v == w1536) ++n1536;
+                else if (v == wneg768) ++nneg768;
+                else if (v == wneg1) ++nneg1;
+                else ++nother;
+            }
+        }
+        const size_t tot = got.size();
+        printf("[CHAINP] witness C[0..%zu] f16: 1536 x%zu | -768 x%zu | -1(sentinel) x%zu | other x%zu\n", tot,
+               n1536, nneg768, nneg1, nother);
+        if (!ok) {
+            printf("[CHAINP FAIL] C readback failed\n");
+            return finish(1);
+        }
+        if (n1536 == tot) {
+            printf("[CHAINP %s] chain A %s: MME read the TPC's B tile -> C=1536 everywhere\n",
+                   plant ? "REORDER" : "PASS", order.c_str());
+        } else if (nneg768 == tot) {
+            printf("[CHAINP %s] chain A %s: MME read the -1 sentinel -> C=-768 everywhere\n",
+                   plant ? "PASS" : "NOT-ORDERED", order.c_str());
+        } else if (nneg1 == tot) {
+            printf("[CHAINP SETUP] chain A %s: C is still the pre-staged -1 — the MME never wrote C "
+                   "(did not run / wrong opcode)\n", order.c_str());
+            return finish(2);
+        } else {
+            printf("[CHAINP %s] chain A %s: C is MIXED (%zu 1536, %zu -768, %zu -1, %zu other) — a partial/racy "
+                   "read\n", plant ? "MIXED" : "MIXED", order.c_str(), n1536, nneg768, nneg1, nother);
+        }
+    } else {
+        std::vector<float> got((size_t) OUT_ELEMS, 0.0f);
+        ok = read_region(out_va, got.data(), (uint32_t) OUT_BYTES);
+        size_t nneg768 = 0, nneg1 = 0, n7 = 0, nother = 0;
+        if (ok) {
+            for (auto v : got) {
+                if (v == -768.0f) ++nneg768;
+                else if (v == -1.0f) ++nneg1;
+                else if (v == 7.0f) ++n7;
+                else ++nother;
+            }
+        }
+        const size_t tot = got.size();
+        printf("[CHAINP] witness out[0..%zu] f32: -768 x%zu | -1 x%zu | 7.0(sentinel) x%zu | other x%zu\n", tot,
+               nneg768, nneg1, n7, nother);
+        if (!ok) {
+            printf("[CHAINP FAIL] out readback failed\n");
+            return finish(1);
+        }
+        if (nneg768 == tot) {
+            printf("[CHAINP %s] chain B %s: TPC read the MME's C -> out=-768 everywhere\n",
+                   plant ? "REORDER" : "PASS", order.c_str());
+        } else if (nneg1 == tot) {
+            printf("[CHAINP %s] chain B %s: TPC read the -1 sentinel -> out=-1 everywhere\n",
+                   plant ? "PASS" : "NOT-ORDERED", order.c_str());
+        } else if (n7 == tot) {
+            printf("[CHAINP SETUP] chain B %s: out is still 7.0 — the TPC never ran\n", order.c_str());
+            return finish(2);
+        } else {
+            printf("[CHAINP MIXED] chain B %s: out is MIXED (%zu -768, %zu -1, %zu 7.0, %zu other) — a partial/racy "
+                   "read\n", order.c_str(), nneg768, nneg1, n7, nother);
+        }
+    }
+    return finish(0);
+}
+
+// the four chain arms (h1337 Items 2/4). Distinct rung names, no new knob.
+int rung_chain_tpc_mme_ord()   { return rung_mme_chain_prog_impl(/*chain_a=*/true,  /*plant=*/false); }
+int rung_chain_tpc_mme_plant() { return rung_mme_chain_prog_impl(/*chain_a=*/true,  /*plant=*/true);  }
+int rung_chain_mme_tpc_ord()   { return rung_mme_chain_prog_impl(/*chain_a=*/false, /*plant=*/false); }
+int rung_chain_mme_tpc_plant() { return rung_mme_chain_prog_impl(/*chain_a=*/false, /*plant=*/true);  }
+
 // ── h196: is the strided RMS_NORM descriptor honoured? ─────────────────────
 //
 // The h192 strided body (kernels/rms_norm_f32_strided_gaudi2.c) and the shipped
@@ -37710,6 +38354,14 @@ int main(int argc, char ** argv) {
         rc = rung_raw_mme();
     } else if (rung == "mme_chain") {
         rc = rung_mme_chain();
+    } else if (rung == "chain_tpc_mme_ord") {
+        rc = rung_chain_tpc_mme_ord();
+    } else if (rung == "chain_tpc_mme_plant") {
+        rc = rung_chain_tpc_mme_plant();
+    } else if (rung == "chain_mme_tpc_ord") {
+        rc = rung_chain_mme_tpc_ord();
+    } else if (rung == "chain_mme_tpc_plant") {
+        rc = rung_chain_mme_tpc_plant();
     } else if (rung == "mme_mulmat") {
         rc = rung_mme_mulmat();
     } else if (rung == "mme_scal_carrier") {
