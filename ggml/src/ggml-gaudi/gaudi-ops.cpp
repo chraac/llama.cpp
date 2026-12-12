@@ -39,6 +39,7 @@
 #include "gaudi-repack.h"
 #include "gaudi-scal-stream.h"  // h766: scal_cg_{seed,wait}_compute (GGML_GAUDI_MME_CG)
 #include "gaudi-scal-sync.h"  // h597: smsync::sob_addr (the seam's completion witness)
+#include "gaudi-session-knobs.h"  // h31 item 0: the alloc-probe knob, read once in its constructor
 #include "gaudi-timing.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
@@ -3382,7 +3383,13 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
     }
     // h31 item 0: the extra-allocation probe (GGML_GAUDI_ALLOC_PROBE), fired by
     // op name so the same build can price construct / first / matmul / norm.
-    l.probe_alloc(ggml_op_name(dst->op));
+    // The knob was read once, in the knobs constructor. With it off the call is
+    // skipped outright: entering the launcher once per op (virtual call, op
+    // name, one bool) only to learn there is no probe is work a run should not do.
+    if (const char * probe = ggml::gaudi::session_knobs::instance().alloc_probe();
+        probe != nullptr && probe[0] != '\0') {
+        l.probe_alloc(ggml_op_name(dst->op));
+    }
     // D4: a held up-projection is released here unless this dispatch is the
     // gate it pairs with. That keeps the hold window to exactly one node.
     if (d4_state.armed && !d4_pairs(dst) && !gaudi_d4_flush(l)) {
@@ -3433,8 +3440,12 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
     // profile: one row per op, so the summariser can rank ops by host enqueue
     // cost and compare the total against the device time of the passes.
     GGML_GAUDI_PROF_SPAN(prof_op, "op", ggml_op_name(dst->op), -1, -1, -1);
+#if defined(GGML_GAUDI_PROFILING)
     // per-op table row (GGML_GAUDI_PERF_LOGGER): signature + FLOPs, and the
-    // pass accumulator's delta gives this op's device time on the per-op carrier
+    // pass accumulator's delta gives this op's device time on the per-op carrier.
+    // The whole row is compiled only in a profiling build: the off form of
+    // GGML_GAUDI_PROF_OP_STAT only *uses* its arguments, so without this guard a
+    // release build formats the signature (one snprintf per op) for nothing.
     char        op_sig[96];
     double      op_flops = 0.0;
     if (dst->op == GGML_OP_MUL_MAT) {
@@ -3449,6 +3460,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                  (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2]);
     }
     GGML_GAUDI_PROF_OP_STAT(op_stat, op_sig, op_flops);
+#endif
     // P1a: every host-resident operand must be mapped before any descriptor
     // is built. A failed map yields address 0 and would fault the TPC, so
     // refuse the launch instead of submitting it.
