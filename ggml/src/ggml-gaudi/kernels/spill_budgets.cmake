@@ -65,6 +65,8 @@ set(SPILL_BUDGETS
     # rejects at budget-1. 0 VLM is the hard gate (sim-invisible, garbage on the
     # card); .text byte-identical to the card-proven object.
     "gemv_q4_0_blk128bias_xr    41    0    0"
+    # h1345: the fused quantizer + GEMV probe body, same 41 printed VRF, 0 spill
+    "gemv_q4_0_blk128bias_xr_fq 41    0    0"
     # h323: the PREFILL probe on the blk128 plane. 41 VRF (the 4-byte
     # activation view's lane-id/dir vectors plus four weight cursors); the
     # 1024 B is the FOUR float accumulators parked around the counted loop
