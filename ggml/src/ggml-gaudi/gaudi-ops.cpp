@@ -3373,6 +3373,1125 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l, const ggml_tensor * w, 
     return true;
 }
 
+// The MUL_MAT dispatch, moved out of ggml_gaudi_compute_forward's switch so
+// that the switch stays a dispatch table (the user's request, 2026-12-12).
+// Same parameters as the caller; the body's `return` statements are its own.
+static bool gaudi_compute_mul_mat(ggml::gaudi::launcher & l, ggml_tensor * dst,
+                                  ggml::gaudi::gaudi_dispatch_state & state) {
+    // GEMV: one work item per output row (gemv_f32), or R rows
+    // per work item in the block form (H4 Phase 2 / K1) —
+    // GGML_GAUDI_TPC_ROWS picks R (default 1). The launcher's
+    // tid slicing is opaque work-item counts, so partitioning
+    // needs no change. Tensor order matches the kernel
+    // signature: (activation, weight, output).
+    const ggml_tensor * w = dst->src[0];  // {K, N}, FCD-first
+    const ggml_tensor * x = dst->src[1];  // {K, 1}
+
+    const uint32_t n = (uint32_t) w->ne[1];
+    const uint32_t k = (uint32_t) w->ne[0];
+    // K16: batch axis. n_tok == 1 is the decode GEMV; n_tok > 1 is
+    // prefill (and the loader's 512-token weight probe). The
+    // kernels carry it as index-space dim1 — one launch per op.
+    const uint32_t n_tok = (uint32_t) x->ne[1];
+
+    // h596: the MME claim seam. Off by default; fp16 weights only.
+    // When it engages it owns the op (returns handled), else the
+    // shipped TPC GEMV/GEMM path below runs unchanged.
+    if (mme_mul_mat_claim(l, w, dst, n, k, n_tok)) {
+        return true;
+    }
+
+    ggml::gaudi::gaudi_launch_desc d = {};
+
+    // Quantized weights (catalogue K8a / D1): the int8 MAC kernel.
+    // Rows live in the 256 MAC lanes and K is the software loop,
+    // so the weight needs the interleaved repack and the
+    // activation needs quantizing first (x_q + x_d in launcher
+    // scratch). Rows pad up to a 256 multiple; the kernel
+    // predicates its tail store on the real output extent.
+    //
+    // Q4_0 rides the same machinery: the weight plane is one
+    // packed byte per (row, 2 weights) — half the Q8_0 bytes — and
+    // the kernel unpacks the nibbles, pairing the low with element
+    // j and the high with j+16 (ggml's block order).
+    if (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 ||
+        w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_Q6_K ||
+        w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ||
+        w->type == GGML_TYPE_IQ4_XS) {
+        const bool     q4    = w->type == GGML_TYPE_Q4_0;
+        // h1253/D3: the three REMOVED Q4 blk128 control knobs (the
+        // plain "0" off arm, the old-fused _BIAS arm and Q4_ROT)
+        // refuse loudly at the first decode dispatch: one ERROR
+        // naming the removal rev, then a non-zero exit. A silent
+        // default would let an old A/B script compare the default
+        // with itself.
+        if (q4 && n_tok == 1) {
+            q4_removed_knob_refuse();
+        }
+        const bool     mx    = w->type == GGML_TYPE_MXFP4;
+        const bool     q6k   = w->type == GGML_TYPE_Q6_K;
+        const bool     q4k   = w->type == GGML_TYPE_Q4_K;
+        const bool     q5k   = w->type == GGML_TYPE_Q5_K;
+        const bool     iqx   = w->type == GGML_TYPE_IQ4_XS;
+        // the affine types share the scale+min planes and the
+        // quantizer variant that also emits the block sums
+        const bool     affine = q4k || q5k;
+        const bool     super  = q6k || q4k || q5k || iqx;  // QK_K types
+        const uint32_t nb    = k / 32;
+        const uint32_t n_pad = (n + 255) / 256 * 256;
+        // GGML_GAUDI_Q8_TRACE: step-by-step progress, for card bring-up
+        const bool trace = q8_trace_on();
+        if (nb == 0 || x->type != GGML_TYPE_F32 ||
+            (super && (k % 256) != 0) ||
+            (uint64_t) n_pad * k > 0x7FFFFFFFu || l.device_fd() < 0) {
+            return false;
+        }
+        // Q4_K/Q5_K are affine (d*sc*q - dmin*m), so they carry a
+        // third plane for the min and need the activation's block
+        // sums. IQ4_XS has no min term: it is MXFP4's pair with the
+        // kvalues_iq4nl table instead of E2M1.
+        uint64_t   w_q = 0, w_d = 0, w_m = 0;
+        // h481: the bias-pair shape -- the census's ssm_alpha GEMV
+        // (m=48, k=5120, one column). It keeps the natural 256-row
+        // weight plane, so the bias body's row0 = rb*256 addressing
+        // and w_d plane are the shipped zp body's; blk128 is off.
+        // The flag is read last so non-Q4_0 types short-circuit.
+        //
+        // h1005: the residual family (64 attn + 64 ffn ADDs/token;
+        // n == 5120 with k in {6144, 17408}) fuses behind
+        // GGML_GAUDI_GEMV_BIAS_BLK128 on the blk128 plane. The gate
+        // is tied to the ACTUAL plane choice (q4_blk128_selected)
+        // so the stub/mock -- which has no blk128 arithmetic because
+        // real_device() is false -- never names the blk128bias body
+        // over a natural-plane descriptor.
+        // h1250: the "all" arm widens the shape to every Q4_0
+        // model's residual pairs (n >= 512 AND a 512-row multiple, so
+        // n_pad is the plane's 512-row geometry; k a 32 multiple; the
+        // 1B is 2048x2048 and 2048x8192). The fused body is generic
+        // over (n, k), and the hold/flush replays the plain launch
+        // on a pattern break, so only this allow-list changes.
+        bool blk128_bias_shape = gemv_bias_blk128_on() && q4 && n_tok == 1 &&
+                                 (gemv_bias_blk128_all()
+                                      ? (n >= 512 && (n % 512) == 0 && (k % 32) == 0)
+                                      : (n == 5120 && (k == 6144 || k == 17408))) &&
+                                 q4_blk128_selected(n_tok, dst, l.real_device());
+        bool gemv_bias_shape = q4 && n_tok == 1 &&
+                               ((n == 48 && k == 5120) || blk128_bias_shape) &&
+                               gemv_bias_on();
+        // h266: a decode Q4_0 MUL_MAT reads the block-128 plane
+        // (the 51-cw body); every other Q4_0 reader -- the >= 4-col
+        // prefill tile and the D4 gate/up pair -- keeps the natural
+        // plane. Two maps, one selection, no key rewrite. w_pad is
+        // the 512-row-padded row count on the blk128 plane.
+        // h1005: the blk128 bias family KEEPS the blk128 plane (the
+        // natural-plane h481 shape is the only one that turns it
+        // off).
+        bool     q4_blk128 = q4 && q4_blk128_selected(n_tok, dst, l.real_device()) &&
+                             !(gemv_bias_shape && !blk128_bias_shape);
+        uint32_t w_pad     = n_pad;
+        // h323: the blk128-weights PREFILL probe. Opt-in by name
+        // through Q4_TOK_KERNEL (the prefill seam), never default:
+        // it reads the blk128 weight plane with its own flat grid.
+        // The plane choice has to know here, before the seam struct
+        // is built below, so read the two vars directly.
+        const char * const q4t_seam_env = ops_knobs::instance().q4_tok_kernel();
+        const char * const q4k_seam_env = ops_knobs::instance().q4_kernel();
+        const bool q4t_blk128probe = q4 && n_tok >= 4 && q4t_seam_env != nullptr &&
+            (strcmp(q4t_seam_env, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0 ||
+             strcmp(q4t_seam_env, "gemv_q4_0_lanes_tok_blk128probe") == 0) &&
+            // a Q4_KERNEL force (any name that is NOT a blk128 gate
+            // selector) keeps its meaning: the probe must not
+            // override it. h1253: use the ONE gate list (the retired
+            // plain name and the `blk128` token included) so the
+            // retired literal does not survive as a stale dispatch
+            // name.
+            !(q4k_seam_env != nullptr && q4k_seam_env[0] != '\0' &&
+              !ggml::gaudi::blk128_gate_body_ok(q4k_seam_env));
+        const bool repacked =
+            q5k ? ggml::gaudi::gaudi_q5_k_repack(*state.arena, l.device_fd(), w, w_q, w_d, w_m)
+            : q4k ? ggml::gaudi::gaudi_q4_k_repack(*state.arena, l.device_fd(), w, w_q, w_d, w_m)
+            : iqx ? ggml::gaudi::gaudi_iq4_xs_repack(*state.arena, l.device_fd(), w, w_q, w_d)
+            : mx ? ggml::gaudi::gaudi_mxfp4_repack(*state.arena, l.device_fd(), w, w_q, w_d)
+                 : (q4 ? ((q4_blk128 || q4t_blk128probe)
+                              ? ggml::gaudi::gaudi_q4_0_blk128_repack(*state.arena, l.device_fd(), w, w_q,
+                                                                      w_d, w_pad)
+                              : ggml::gaudi::gaudi_q4_0_repack(*state.arena, l.device_fd(), w, w_q, w_d))
+                       : (q6k ? ggml::gaudi::gaudi_q6_k_repack(*state.arena, l.device_fd(), w, w_q, w_d)
+                              : ggml::gaudi::gaudi_q8_0_repack(*state.arena, l.device_fd(), w, w_q, w_d)));
+        if (!repacked) {
+            return false;
+        }
+        // K19/K38: the 16-entry decode table, replicated over 256 B
+        // and uploaded once per fd
+        const uint64_t lut = mx   ? ggml::gaudi::gaudi_mxfp4_lut(state, l.device_fd())
+                             : iqx ? ggml::gaudi::gaudi_iq4_xs_lut(state, l.device_fd())
+                                   : 0;
+        if ((mx || iqx) && lut == 0) {
+            return false;
+        }
+        // K16: the quantizer writes x_q/x_d and the GEMV reads
+        // them, but they are two launches and a command submission
+        // is only FIFO *per queue*. The two use different
+        // partition counts (dim0 = K/32 blocks vs N_pad/256 row
+        // blocks), so a GEMV partition can start on a TPC while
+        // another TPC is still writing the activation it reads.
+        // Card evidence (h4-notes §16): with S8 pipelining on,
+        // every mid-size n > 1 case failed its NMSE gate
+        // (1e-3..6e-3 vs 5e-4) and GGML_GAUDI_PIPELINE=0 made the
+        // whole suite green. Drain after the quantizer.
+        //
+        // The scratch is double-buffered for the same reason: with
+        // pipelining the *next* op's quantizer is submitted while
+        // this op's GEMV is still in flight, and a single buffer
+        // would be overwritten underneath it. A buffer is only
+        // reused two ops later, and every op drains at this point,
+        // so two slots are enough.
+        static std::atomic<uint32_t> quant_rot{0};
+        const bool     use_hi   = (quant_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+        const size_t   xq_bytes = (size_t) k * n_tok;
+        const size_t   xd_bytes = (size_t) nb * n_tok * sizeof(float);
+
+        // D6: one quantize per distinct activation. `build_lora_mm`
+        // hands the same `cur` to wq/wk/wv and gate/up, so a layer
+        // emits 7 quantizer launches for 4 activations. Reuse the
+        // cached planes when the activation object repeats; see the
+        // cache's comment at the top of the file for why pointer
+        // identity is the sound key.
+        const bool d6_hit = quant_cache_on() && quant_cache_matches(x, k, n_tok, affine);
+        uint64_t   x_q = 0, x_d = 0, x_s = 0;
+        if (d6_hit) {
+            x_q = quant_cache_state.x_q;
+            x_d = quant_cache_state.x_d;
+            x_s = quant_cache_state.x_s;
+            ggml::gaudi::timing::get().quant_hits++;
+        } else {
+            // h1044 (instrument only -- reads the same state that
+            // quant_cache_matches() read above; no behaviour
+            // change): name why this quantize missed.
+            //   (a) cls 0: the cache holds a live plane for THIS
+            //       tensor but the key differs (k / n_tok / affine);
+            //   (b) cls 1: no live plane for this tensor -- the
+            //       per-graph reset fired (cache empty) or the
+            //       entry is a different tensor object (re-alloc);
+            //   (c) cls 2: quant_cache_on() is false -- every
+            //       counted quantizer is this one call site, so the
+            //       only "bypassed" case is the GGML_GAUDI_D6 gate;
+            //   (d) cls 3: none of the above (x matches but no
+            //       plane -- should stay 0).
+            {
+                const bool have_record = quant_cache_state.x_q != 0;
+                const int  cls = !quant_cache_on()                              ? 2
+                                 : (quant_cache_state.x == x && have_record)    ? 0
+                                 : (quant_cache_state.x != x)                   ? 1
+                                                                                : 3;
+                ggml::gaudi::timing::get().note_quant_miss(
+                    cls, k, n_tok, affine, !have_record, quant_cache_state.k,
+                    quant_cache_state.n_tok, quant_cache_state.affine);
+            }
+            // h31 item 0 probe: h30's own-allocation form behind a
+            // knob (it hangs under -nkvo 1; the shipped path below
+            // uses scratch()'s low half instead).
+            const uint64_t slot = (quant_cache_on() && quant_cache_slot_on())
+                                      ? quant_cache_slot(l, xq_bytes, xd_bytes, affine)
+                                      : 0;
+            const uint64_t xq_base = slot != 0 ? slot : l.scratch(2 * xq_bytes);
+            // Q4_K/Q5_K also need the per-block activation sums, one
+            // f32 per (block, column) — the same size as x_d, and
+            // double-buffered for the same reason. One allocation
+            // split in four keeps a single distinct scratch size per
+            // shape.
+            const uint64_t xd_base =
+                slot != 0 ? slot + ((xq_bytes + 63) & ~(size_t) 63)
+                          : l.scratch(affine ? 4 * xd_bytes : 2 * xd_bytes);
+            if (xq_base == 0 || xd_base == 0) {
+                return false;
+            }
+            // D6 pins the cached planes to the low half: the cache
+            // outlives the op, so it must not ride the rotation.
+            // batch_war_ orders a later same-size quantizer behind
+            // the GEMV that reads this half. The slot form has no
+            // rotation either: it is a dedicated buffer.
+            const bool lo = quant_cache_on() || slot != 0;
+            x_q = (use_hi && !lo) ? xq_base + xq_bytes : xq_base;
+            x_d = (use_hi && !lo) ? xd_base + xd_bytes : xd_base;
+            // scratch(): lo x_d | hi x_d | lo x_s | hi x_s
+            // slot:     x_d | x_s
+            x_s = !affine ? 0
+                  : slot != 0 ? xd_base + xd_bytes
+                              : ((use_hi && !lo) ? xd_base + 3 * xd_bytes : xd_base + 2 * xd_bytes);
+        }
+        if (x_q == 0 || x_d == 0) {
+            return false;
+        }
+        if (trace) {
+            // h1256: fprintf under the same Q8_TRACE knob -- the trace
+            // survives without -v (the `[gaudi-op]` precedent).
+            fprintf(stderr, "ggml-gaudi: %s trace: K %u N %u N_pad %u, w_q 0x%llx w_d 0x%llx "
+                          "scratch 0x%llx/0x%llx d6 %s\n", q4 ? "q4" : "q8", k, n, n_pad,
+                          (unsigned long long) w_q, (unsigned long long) w_d,
+                          (unsigned long long) x_q, (unsigned long long) x_d,
+                          d6_hit ? "hit" : "miss");
+        }
+        if (op_trace_on()) {
+            fprintf(stderr, "[gaudi-d6] %s K %u n_tok %u x %p d6 %s "
+                            "x_q 0x%llx x_d 0x%llx x_s 0x%llx\n",
+                    q4 ? "q4" : "q8", k, n_tok, (const void *) x, d6_hit ? "hit" : "miss",
+                    (unsigned long long) x_q, (unsigned long long) x_d,
+                    (unsigned long long) x_s);
+        }
+
+        // 1) quantize the activation: {K, n_tok} f32 -> i8 + f32
+        //    block scales, one launch over all columns. Skipped when
+        //    D6 hit: the cached planes already hold exactly these
+        //    bytes, and the launcher's address-range dependencies
+        //    still order this GEMV behind the quantizer that wrote
+        //    them.
+        // h270: with the blk128 GEMV selected, the activation
+        // quantizer also writes the packed plane (the PACK=1
+        // body): ONE launch carries x_q, x_d and the plane. A D6
+        // hit reuses the plane the cached quantize wrote. If the
+        // arena cannot be had, x_q_blk stays 0 and this op keeps
+        // the shipped quantizer, the natural plane and the body.
+        // h271: the plane is keyed by this activation, so only
+        // this activation's GEMVs read it.
+        uint64_t x_q_blk = 0;
+        if (q4_blk128) {
+            x_q_blk = d6_hit ? quant_cache_state.x_q_blk
+                             : ggml::gaudi::gaudi_q4_0_blk128_plane(state,
+                                                                    l.device_fd(), k,
+                                                                    n_tok, x);
+        }
+        if (!d6_hit) {
+        ggml::gaudi::gaudi_launch_desc q = {};
+        const bool quant_pack = q4_blk128 && x_q_blk != 0;
+        // h1237: the xr state keeps the SHIPPED packer (the plain
+        // x_d + plain plane); only the xp state names the xp
+        // producer. quant_pack is false for every n_tok != 1
+        // launch, so neither name is reachable from prefill.
+        // h1253: the state is two-state (xp | xr), so xp is "not
+        // reader-only".
+        const bool quant_pack_xp = quant_pack && !q4_xd_in_plane_reader_only();
+        q.kernel_name    = quant_pack ? (quant_pack_xp ? "ggml_quantize_q8_1_pack_xp"
+                                                       : "ggml_quantize_q8_1_pack")
+                           : affine    ? "ggml_quantize_q8_1s"
+                                       : "ggml_quantize_q8_1";
+        // K35: both vector quantizers own 8 blocks (256 elements)
+        // per work item (keep in sync with K35_BLOCKS_PER_ITEM in
+        // the kernels).
+        q.index_space[0] = (nb + 7) / 8;
+        q.index_space[1] = n_tok;
+        q.n_tok          = n_tok;  // h1312 Round 2: decode-only fold gate
+        q.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
+        q.tensors[1]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
+        q.tensors[2]     = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
+        q.n_inputs       = 1;
+        q.n_outputs      = 2;
+        if (quant_pack) {
+            // the blk128 packed activation plane: 4 x 256 B per
+            // 32-k block, the map the GEMV body reads
+            q.tensors[3] = { x_q_blk, { nb * 1024, n_tok, 0, 0, 0 }, 1, {} };
+            q.n_outputs  = 3;
+        } else if (affine) {
+            // the block sums the affine min term reads
+            q.tensors[3] = { x_s, { nb, n_tok, 0, 0, 0 }, 4, {} };
+            q.n_outputs  = 3;
+        }
+        if (trace) {
+            fprintf(stderr, "ggml-gaudi: %s trace: launching quantize\n", q4 ? "q4" : "q8");
+        }
+        ggml::gaudi::timing::get().quant_launches++;
+        if (l.launch(q) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: %s: quantize launch failed\n", q4 ? "q4" : "q8");
+            return false;
+        }
+        // ordering barrier (see the scratch comment above): the
+        // GEMV must not read x_q/x_d until every quantizer
+        // partition has retired. A batching launcher orders it
+        // itself — the pass's address-range dependencies see the
+        // quantizer's x_q/x_d outputs — and a drain here would
+        // split every MUL_MAT into two passes, which at 7 GEMVs per
+        // layer is most of a decode graph's passes.
+        if ((!l.batches() || batch_drain_on()) && l.synchronize() != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: %s: quantize drain failed\n", q4 ? "q4" : "q8");
+            return false;
+        }
+        if (trace) {
+            fprintf(stderr, "ggml-gaudi: %s trace: quantize done\n", q4 ? "q4" : "q8");
+        }
+        if (quant_cache_on()) {
+            quant_cache_store(x, k, n_tok, affine, x_q, x_d, x_s);
+            // h270: the D6 entry must know the plane exists, so a
+            // q/k/v trio (one activation) re-reads this exact
+            // buffer instead of launching a producer
+            quant_cache_state.x_q_blk = quant_pack ? x_q_blk : 0;
+        }
+        }
+
+        // h266/h270: the packed activation plane the blk128 body
+        // reads is the quantizer's third output (above), so there
+        // is no producer launch here: the GEMV reads the plane the
+        // quantize wrote -- or, on a D6 hit, the one its cached
+        // quantize wrote. If it could not be produced, drop back
+        // to the natural plane and the shipped body.
+        if (q4_blk128 && x_q_blk == 0) {
+            q4_blk128 = false;
+            w_pad     = n_pad;
+            // h1005: the plane fallback also invalidates a blk128
+            // bias hold -- the descriptor below is now the natural
+            // plane, so hold only the natural 48/5120 shape; a
+            // residual GEMV takes the shipped two-launch chain.
+            if (blk128_bias_shape) {
+                blk128_bias_shape = false;
+                gemv_bias_shape   = q4 && n_tok == 1 && n == 48 && k == 5120 &&
+                                  gemv_bias_on();
+            }
+            if (!ggml::gaudi::gaudi_q4_0_repack(*state.arena, l.device_fd(), w, w_q, w_d)) {
+                return false;
+            }
+        }
+
+        // 2) int8 GEMV: w_q is flat bytes (one per weight for Q8_0,
+        //    one per 2 weights for Q4_0), w_d is {N_pad, blocks}
+        //    fp16 in natural row order. The output descriptor keeps
+        //    the real N, which is what bounds the tail store.
+        //
+        // K22: rows live in the 256 MAC lanes, so a launch has only
+        // N_pad/256 work items -- 16 at N=4096, against 24 TPCs.
+        // Below that the kernel is item-starved (311 GB/s at 16
+        // items vs 576 at 256, h4-notes §23.1), so Q8_0 splits K
+        // four ways and reduces: 200.2 -> 132.1 us at
+        // K=14336/N=4096 (§23.2). Q4_0/MXFP4 keep the split-1 path
+        // until they are measured the same way.
+        const uint32_t nrb         = n_pad / 256;
+        // OPT-IN: the split-K path is correct in the sim and in the
+        // mock (which agree with the reference on every shape) but
+        // wrong on the card, and the difference is not yet explained
+        // -- see h4-notes §23.3. Off by default so the shipped path
+        // stays the numeric one; GGML_GAUDI_SPLITK=1 enables it.
+        // ON by default for PREFILL only: with split-K the decode
+        // bench drops 39.1 -> 33.1 t/s (a second launch per GEMV, and
+        // decode is chunk-bound) while prefill goes 223.9 -> 253.4.
+        // GGML_GAUDI_SPLITK=0 disables, =1 forces it on for decode too.
+        // h32 item 0: the kernel-name and split-K seams are
+        // process-lifetime constants; h1327 moved every read into
+        // the knob table, so this block (which runs for every
+        // quantized GEMV, 3584 dispatches per pp32 iteration) only
+        // touches members.
+        struct gemv_seams_t {
+            const char * splitk;
+            const char * q4;
+            const char * q4_tok;
+            const char * mx;
+            const char * q8;
+            const char * q4k;
+            const char * q5k;
+            const char * q6k;
+            const char * iqx;
+        };
+        const ops_knobs & opsk = ops_knobs::instance();
+        const gemv_seams_t seams = {
+            opsk.splitk(),   opsk.q4_kernel(), opsk.q4_tok_kernel(),
+            opsk.mx_kernel(), opsk.q8_kernel(), opsk.q4k_kernel(),
+            opsk.q5k_kernel(), opsk.q6k_kernel(), opsk.iqx_kernel(),
+        };
+        const char * sk_env = seams.splitk;
+        const bool   sk_off = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "0") == 0;
+        const bool   sk_all = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "1") == 0;
+        // "1" forces split-K for decode as well (the old meaning of
+        // any non-"0" value); any other non-empty value is a kernel
+        // name for the prefill path -- the same-binary A/B seam (K42:
+        // "ggml_gemv_q8_0_lanes_splitk4_k2").
+        const bool   sk_named = sk_env != nullptr && sk_env[0] != '\0' && !sk_off && !sk_all;
+        const bool   split_k = !sk_off && !q4 && !mx && !q6k && !affine && !iqx &&
+                               nrb < 32u && (n_tok > 1 || sk_all);
+        const uint32_t split_s     = split_k ? 4u : 1u;
+        // scratch() is keyed by size and every distinct size costs a full 768 MiB
+        // page (the driver rounds allocations), so an exact per-shape
+        // request starves the repack arena across many shapes. Round to
+        // 1 MiB buckets: a handful of sizes instead of one per shape.
+        const size_t partials_bytes =
+            split_k ? (((size_t) n * n_tok * split_s * sizeof(float)) + 0xFFFFF) & ~(size_t) 0xFFFFF
+                    : 0;
+        const uint64_t partials_va = partials_bytes != 0 ? l.scratch(partials_bytes) : 0;
+        const bool     use_splitk  = split_k && partials_va != 0;
+        if (split_k && !use_splitk) {
+            GGML_LOG_WARN("ggml-gaudi: q8: split-K scratch unavailable, using the split-1 kernel\n");
+        }
+
+        // Probe seam: a Q4_0 kernel variant can be A/B'd through the
+        // real dispatch path (test-backend-ops / llama-bench) with
+        // GGML_GAUDI_Q4_KERNEL, without touching the shipped
+        // default. Same convention as the rung's GAUDI_Q8_KERNEL:
+        // the loader maps a dispatch name to kernels/<name>.o
+        // (e.g. ggml_gemv_q4_0_k2_pipe2). Empty/unset = shipped.
+        // (`q4kern`, not `q4k`: the latter is the Q4_K type flag.)
+        const char * q4kern = q4 ? seams.q4 : nullptr;
+        const bool   q4kern_on = q4kern != nullptr && q4kern[0] != '\0';
+        // h266: the blk128 body is shape-gated (n_tok == 1) and its
+        // plane is 512-row. A seam naming it must NOT force it at
+        // prefill: the natural plane and a 256-row index space would
+        // be launched with the blk body (OOB). It is a gate
+        // selector, not a kernel-name force.
+        const bool q4kern_blk =
+            q4kern_on && (ggml::gaudi::blk128_gate_body_ok(q4kern) ||
+                          // h388: a blk128-plane body name on the
+                          // decode seam is a gate selector, not a
+                          // force. Forcing the prefill probe here
+                          // would launch it against the NATURAL
+                          // plane, where it reads n_pad/256 items
+                          // as 512-row blocks (2x the rows; h364
+                          // row 7). Refused: the name falls back
+                          // to the natural q4_0_zp body below.
+                          strcmp(q4kern, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0 ||
+                          strcmp(q4kern, "gemv_q4_0_lanes_tok_blk128probe") == 0);
+        const bool q4kern_force = q4kern_on && !q4kern_blk;
+        // Prefill (>= 4 columns) uses the token-tiled Q4_0 kernel:
+        // one weight load/unpack feeds 4 columns, worth 1.30x at n=8
+        // and 1.20x at n=512 (h4-notes §25.2). Its last tile clamps
+        // dead columns onto the last real one, so it must not be used
+        // below 4 columns -- decode would do 4x the work for one.
+        const bool   q4_tok = q4 && n_tok >= 4;
+        // K21/Q4_0 zero-point diet: A/B the tiled prefill kernel
+        // without touching the shipped default. Only consulted on
+        // the tiled path (n_tok >= 4); decode uses Q4_KERNEL above.
+        const char * q4t = q4 ? seams.q4_tok : nullptr;
+        const bool   q4t_on = q4t != nullptr && q4t[0] != '\0';
+        // h142: ship the column-split body only on the shape the
+        // class measured a win for. `nrb == 1` is one 256-row
+        // weight tile -- m <= 256, the starved shape whose split
+        // pays 5.05x; every wider tile loses (h141: the broad
+        // `nrb < 24` gate is -0.64 % at n=8, -4.21 % at n=512).
+        // An explicit env name still wins, so the seam keeps its
+        // zw4/tok4/csplit controls. This is ONE predicate consumed
+        // by both the kernel name and the index space: splitting
+        // either one alone is h138's silent-mismatch trap.
+        // `!q4kern_force`: the decode seam's named body keeps its
+        // unsplit index space. (The blk128 seam name is a gate
+        // selector, not a force, so it does not disable the split.)
+        const bool q4t_split = q4 && q4_tok && !q4kern_force &&
+            (q4t_on ? strcmp(q4t, "ggml_gemv_q4_0_lanes_tok_zw4_csplit") == 0
+                    : nrb == 1);
+        // MXFP4 has the same loop nest, same tiling, same guard
+        const bool   mx_tok = mx && n_tok >= 4;
+        // same seam for Q8_0; not applied to the split-K path, which
+        // has its own kernel and its own probe
+        const char * mxk = mx ? seams.mx : nullptr;
+        const bool   mxk_on = mxk != nullptr && mxk[0] != '\0';
+        const char * q8k = (!q4 && !mx && !q6k && !affine && !iqx && !use_splitk) ? seams.q8 : nullptr;
+        // K25: on the split-1 route (i.e. when split-K is off, or
+        // its scratch is unavailable) prefill tiles 4 columns per
+        // weight load, exactly like Q4_0/MXFP4. It is *only* the
+        // split-1 route: split-K stays the shipped prefill default
+        // because its f32 partial-sum order is what keeps the card
+        // bit-identical to the CPU (h4-notes §25.5), and tiling a
+        // path nothing dispatches would just be dead code. Below
+        // 4 columns the last tile clamps dead lanes onto the last
+        // real column -- 4x the work for one -- so decode keeps the
+        // untiled kernel.
+        const bool   q8_tok = !q4 && !mx && !q6k && !affine && !iqx && !use_splitk && n_tok >= 4;
+        // h157: the q8 kernel-name choice is a pure function
+        // (gaudi-q8-kernel-name.h) so its seam guard has a
+        // card-free test. The split-K route keeps its own kernel;
+        // decode (< 4 columns) may name any body; prefill may only
+        // be overridden by a name that is itself a tile variant
+        // (`_tok`), because any other named body silently replaced
+        // the tok4 tile and invalidated h155's pp rows.
+        const char * q8_splitk_name =
+            use_splitk ? (sk_named ? sk_env
+                                   : (n_tok >= 2 ? "ggml_gemv_q8_0_lanes_splitk4_tok2_adiet"
+                                                 : "ggml_gemv_q8_0_lanes_splitk4"))
+                       : nullptr;
+        // h158: shape-gated `_bc` selection at decode. The gate is
+        // a pure shape predicate (gaudi-q8-kernel-name.h) built from
+        // h157's five deployed-shape rows; it never overrides an
+        // explicit seam (the control/arms name their body), and it
+        // never runs on the split-K route or above 1 column.
+        // q8_seam_set: compose always assigns the knob, so "unset"
+        // arrives as "" -- the h158 trace caught a null-only check
+        // that silently selected nothing (0 `_bc` launches).
+        const char * q8_seam = q8k;
+        if (!ggml::gaudi::q8_seam_set(q8_seam) && !use_splitk &&
+            !q4 && !mx && !q6k && !affine && !iqx && !q8_tok &&
+            ggml::gaudi::q8_prefers_bc_body(n_tok, nrb, k)) {
+            q8_seam = ggml::gaudi::Q8_KERNEL_BC;
+        }
+        const ggml::gaudi::q8_kernel_choice q8_choice =
+            ggml::gaudi::q8_gemv_kernel_name(q8_splitk_name, q8_tok, q8_seam);
+        if (q8_choice.refused) {
+            // once per process: this block runs per quantized GEMV
+            static const bool logged = [] {
+                GGML_LOG_WARN("ggml-gaudi: q8: GGML_GAUDI_Q8_KERNEL names a non-tile "
+                              "body; prefill selects the tok4 tile, refusing the seam "
+                              "(a tile variant must contain \"_tok\")\n");
+                return true;
+            }();
+            (void) logged;
+        }
+
+        // K36/K37: the affine types get the same token tile at
+        // prefill (>= 4 columns; the tile clamps dead columns onto
+        // the last real one, so below that it would do 4x the work).
+        // They stay out of split-K. Each seam selects a grid variant
+        // by name (e.g. ggml_gemv_q4_k_tok2_uj4) for the card sweep.
+        const char * q4kk    = q4k ? seams.q4k : nullptr;
+        const bool   q4kk_on = q4kk != nullptr && q4kk[0] != '\0';
+        const bool   q4k_tok = q4k && n_tok >= 4;
+        const char * q5kk    = q5k ? seams.q5k : nullptr;
+        const bool   q5kk_on = q5kk != nullptr && q5kk[0] != '\0';
+        const bool   q5k_tok = q5k && n_tok >= 4;
+        // K43: q6_K body/tile A/B by name. Empty = the shipped
+        // tiled body; ggml_gemv_q6_k_lanes_pre_k21 is the pre-K21
+        // control and ggml_gemv_q6_k_lanes the untiled control.
+        // h76: the 4-column prefill point is the n_tok >= 4 body.
+        // h75/h76 card: 1.63x n=8 / 1.51x n=512, exact 532/532, and
+        // 1B Q4_K_M pp32 735.89 -> 774.64 t/s (+5.27 %); it spills
+        // 2816 B / 11 st_l_v (fewer than every other shipped
+        // 4-column default) and ships under the counted
+        // check_no_vlm exception in kernels/CMakeLists.txt. Decode
+        // and short tiles keep the 2-column/untiled bodies.
+        // h1274: the seam is DECODE-ONLY -- a named body applies at
+        // n_tok == 1 only; every n_tok >= 2 launch is exactly the
+        // seam-off body (h1263's pp512 regression came from the old
+        // unguarded `q6kk_on`). The choice is the pure header below.
+        const char * q6kk    = q6k ? seams.q6k : nullptr;
+        // K38: IQ4_XS ships untiled and tiled like MXFP4
+        const char * iqxk    = iqx ? seams.iqx : nullptr;
+        const bool   iqxk_on = iqxk != nullptr && iqxk[0] != '\0';
+        const bool   iqx_tok = iqx && n_tok >= 4;
+
+        // 2026-10-30: both Q4_0 defaults are the zero-point + index-walk
+        // kernels (K26/K21). Decode 266.74 -> 254.83 us (-4.5 %), prefill
+        // n=512 37.78 -> 35.53 ms (-6.0 %), 296/296, arithmetic exact.
+        // The pre-diet kernels stay loadable by name for A/B:
+        // Q4_KERNEL=ggml_gemv_q4_0_lanes, Q4_TOK_KERNEL=ggml_gemv_q4_0_lanes_tok4.
+        // h1234: decode-only engagement proof, once per process.
+        // q4_blk128 is true only for n_tok == 1, so this (and the
+        // xp name below) cannot fire on any prefill/batched launch.
+        if (q4_blk128) {
+            static std::atomic<bool> xd_logged{false};
+            if (!xd_logged.exchange(true)) {
+                // h1237: the state's own pair, once per process
+                if (q4_xd_in_plane_reader_only()) {
+                    GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ENGAGED (decode, xr: reader "
+                                  "ggml_gemv_q4_0_blk128shuf_xr, producer "
+                                  "ggml_quantize_q8_1_pack)\n");
+                } else {
+                    GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ENGAGED (decode: reader "
+                                  "ggml_gemv_q4_0_blk128shuf_xp, producer "
+                                  "ggml_quantize_q8_1_pack_xp)\n");
+                }
+            }
+        }
+        d.kernel_name    = q5k ? (q5kk_on ? q5kk
+                                       : (q5k_tok ? "ggml_gemv_q5_k_lanes_tok4"
+                                                  : "ggml_gemv_q5_k_lanes"))
+                             : q4k ? (q4kk_on ? q4kk
+                                       : (q4k_tok ? "ggml_gemv_q4_k_lanes_tok4"
+                                                  : "ggml_gemv_q4_k_lanes"))
+                             : iqx ? (iqxk_on ? iqxk
+                                       : (iqx_tok ? "ggml_gemv_iq4_xs_lanes_tok4"
+                                                  : "ggml_gemv_iq4_xs_lanes"))
+                             : q6k ? ggml::gaudi::q6_gemv_kernel_name(n_tok, q6kk)
+                             : mx ? (mxk_on ? mxk
+                                       : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
+                                                 : "ggml_gemv_mxfp4_lanes"))
+                             : (q4 ? (q4_blk128
+                                              // h1253: two states only.
+                                              // "xr" = the reader-only body
+                                              // (x_d read as a tensor row);
+                                              // every other value is the xp body.
+                                              ? (q4_xd_in_plane_reader_only()
+                                                     ? "ggml_gemv_q4_0_blk128shuf_xr"
+                                                     : "ggml_gemv_q4_0_blk128shuf_xp")
+                                              : (q4kern_force
+                                                     ? q4kern
+                                                     : (q4t_blk128probe
+                                                            ? "ggml_gemv_q4_0_lanes_tok_blk128probe"
+                                                            : (q4_tok
+                                                                   ? (q4t_on
+                                                                          ? q4t
+                                                                          : (q4t_split ? "ggml_gemv_q4_0_lanes_tok_zw4_csplit"
+                                                                                       : "ggml_gemv_q4_0_lanes_tok_zw4"))
+                                                                   : "ggml_gemv_q4_0_zp"))))
+                                   : q8_choice.name);
+        // h1249: name the FIRST launched Q4_0 decode body once per
+        // process, so a log says which ELF ran and which gate value
+        // selected it. "unset" means the variable was absent or
+        // empty (compose forwards unset as EMPTY).
+        if (q4 && n_tok == 1) {
+            static std::atomic<bool> decode_body_logged{false};
+            if (!decode_body_logged.exchange(true)) {
+                const char * q4_gate =
+                    (q4kern != nullptr && q4kern[0] != '\0') ? q4kern : "unset";
+                GGML_LOG_INFO("ggml-gaudi: Q4 decode body: %s "
+                              "(gate GGML_GAUDI_Q4_KERNEL='%s')\n",
+                              d.kernel_name, q4_gate);
+            }
+        }
+        // h1249: GGML_GAUDI_D4_Q4 fuses gate/up on the NATURAL
+        // plane, so those two halves leave the blk128 plane. Once
+        // per process.
+        if (d4_on() && d4_q4_on()) {
+            static std::atomic<bool> d4_q4_blk128_warned{false};
+            if (!d4_q4_blk128_warned.exchange(true)) {
+                GGML_LOG_WARN("ggml-gaudi: GGML_GAUDI_D4_Q4=1: gate/up are fused on the "
+                              "natural plane and leave the blk128 plane\n");
+            }
+        }
+        // h1238: widen ONLY the Q4_0 blk128 decode GEMV's fan-out
+        // (n_tok == 1 only -- q4_blk128 is set only there). The
+        // hint is applied by the launcher before its caps (the TPC count and the
+        // item count) and before
+        // the S13 min-items rule (which exempts ggml_gemv); the
+        // same `parts` feeds the per-op and the batch-carrier chunk
+        // plan. 0 = unset = the shipped per-graph policy.
+        if (q4_blk128) {
+            d.parts_hint = q4_decode_parts_hint();
+        }
+        // h1304 Part C: the Q6 decode fan-out hint, decode only
+        // (the LM head's one launch per token). Unset/0 leaves the
+        // launcher's per-graph policy untouched; the launcher's S13
+        // min-items rule exempts ggml_gemv, so an explicit value
+        // reaches the chunk plan like the Q4 hint.
+        if (q6k) {
+            const uint32_t q6_parts =
+                ggml::gaudi::q6_decode_parts_apply(n_tok, q6_decode_parts_hint());
+            if (q6_parts != 0) {
+                d.parts_hint = q6_parts;
+            }
+        }
+        // h138/h142: the column-split Q4_0 prefill body folds the
+        // column tile into dim0 (one item per row block x column
+        // tile), so it needs a flat index space instead of
+        // dim1 = n_tok. The same `q4t_split` predicate selected
+        // the kernel name above -- they must move together.
+        // h266: the blk128 body's item is a 512-row block.
+        // h323: the probe's item is (512-row block, ONE column), so
+        // dim0 = (w_pad/512) * n_tok and dim1 = 1.
+        d.index_space[0] = q4t_blk128probe
+                               ? (w_pad / 512) * n_tok
+                               : (q4t_split
+                                      ? nrb * ((n_tok + 3) / 4)
+                                      : (q4_blk128 ? w_pad / 512
+                                                   : nrb * (use_splitk ? split_s : 1u)));
+        d.index_space[1] = (q4t_split || q4t_blk128probe) ? 1u : n_tok;
+        // h1312 Round 2: the MUL_MAT's token axis is x->ne[1], not
+        // index_space[1] (the Q4 column-split body leaves that at 1
+        // in prefill). Partitions fold only at decode (1).
+        d.n_tok          = n_tok;
+        g_graph_n_tok    = n_tok;
+        if (affine) {
+            // six operands: activation (q, scale, block sum) then
+            // weight (codes, scale, min), output last. Q4_K packs
+            // two codes per byte, Q5_K one per byte.
+            d.tensors[0] = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
+            d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
+            d.tensors[2] = { x_s, { nb, n_tok, 0, 0, 0 }, 4, {} };
+            d.tensors[3] = { w_q, { n_pad * (q5k ? k : k / 2), 0, 0, 0, 0 }, 1, {} };
+            d.tensors[4] = { w_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
+            d.tensors[5] = { w_m, { n_pad, nb, 0, 0, 0 }, 2, {} };
+            d.tensors[6] = gaudi_tensor_view(dst, l.device_fd());
+            d.n_inputs   = 6;
+        } else {
+            // h155/W-B: the `_bc` seam body reads x_q through a
+            // 4-byte-element i32 view {K/4, n} (one packed load
+            // feeds four broadcasts); every other body takes one
+            // byte per element. Arithmetic is identical.
+            const size_t qkl   = strlen(d.kernel_name);
+            const bool   q8_bc = qkl > 3 && strcmp(d.kernel_name + qkl - 3, "_bc") == 0;
+            if (q4t_blk128probe) {
+                // h323: the blk128 weight plane + the `_bc` 4-byte
+                // activation view; the body mints the acc16 low/high
+                // operands with two lane-parity shuffles.
+                d.tensors[0] = { x_q, { k / 4, n_tok, 0, 0, 0 }, 4, {} };
+                d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
+                d.tensors[2] = { w_q, { w_pad * (k / 2), 0, 0, 0, 0 }, 1, {} };
+                d.tensors[3] = { w_d, { w_pad, nb, 0, 0, 0 }, 2, {} };
+                d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
+                d.n_inputs   = 4;
+            } else if (q4_blk128) {
+                // h266: flat packed activation plane (4 x 256 B per
+                // 32-k block) and a 512-row-padded weight item; the
+                // body walks both as flat byte addresses.
+                d.tensors[0] = { x_q_blk, { nb * 1024, n_tok, 0, 0, 0 }, 1, {} };
+                d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
+                d.tensors[2] = { w_q, { w_pad * (k / 2), 0, 0, 0, 0 }, 1, {} };
+                d.tensors[3] = { w_d, { w_pad, nb, 0, 0, 0 }, 2, {} };
+                d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
+                d.n_inputs   = 4;
+            } else if (q8_bc) {
+                d.tensors[0] = { x_q, { k / 4, n_tok, 0, 0, 0 }, 4, {} };
+            } else {
+                d.tensors[0] = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
+            }
+            if (!q4_blk128 && !q4t_blk128probe) {
+                d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
+                d.tensors[2] = { w_q, { (q4 || mx || iqx) ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
+                // MXFP4's block scale is E8M0 (2^(e-128)) and IQ4_XS's
+                // is the signed d*(ls-32); both live in f32 and the
+                // kernel loads them directly. Q6_K's scale block is 16
+                // elements (ggml's sub-scale granularity), not the
+                // activation quantizer's 32.
+                d.tensors[3] = { w_d, { n_pad, q6k ? k / 16 : nb, 0, 0, 0 }, (mx || iqx) ? 4u : 2u, {} };
+            }
+            if (mx || iqx) {
+                d.tensors[4] = { lut, { 256, 0, 0, 0, 0 }, 1, {} };
+                d.tensors[5] = gaudi_tensor_view(dst, l.device_fd());
+                d.n_inputs   = 5;
+            } else if (use_splitk) {
+                d.tensors[4] = { partials_va, { n, split_s, n_tok, 0, 0 }, 4, {} };
+                d.n_inputs   = 4;
+            } else {
+                d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
+                d.n_inputs   = 4;
+            }
+        }
+        d.n_outputs      = 1;
+        if (use_splitk) {
+            // the items exist now, so every TPC can be filled (the
+            // S7b decode cap was set from a 16-item shape)
+            d.parts_hint = 24;  // clamped to the launcher's TPC count
+        }
+        if (trace) {
+            fprintf(stderr, "ggml-gaudi: %s trace: launching gemv (items %u, kernel %s)\n",
+                    q4 ? "q4" : "q8", d.index_space[0], d.kernel_name);
+        }
+        // D4: gate and up as one launch. h33 extends it to Q4_0
+        // (the 27B's ffn pair) through GGML_GAUDI_D4_Q4, which is
+        // DEFAULT OFF since h1088: the fused body is stuck on the
+        // natural plane (96 cw/8192) where the unfused halves get
+        // the 51-cw blk128 body, and unfusing measured +5.48 % 27B
+        // tg64 / +4.52 % 1B tg16 (the table is in d4_q4_on()).
+        // NOT the reason: the h33 batch-carrier divergence, which
+        // h38 fixed. Split-K and the >= 4-column token tile have
+        // their own kernels and stay two-launch.
+        const bool d4_q4_ok = q4 && !q4_tok && d4_q4_on();
+        // h104: the affine Q4_K pair. h112 adds the same pair for
+        // Q5_K (opt-in until its card gate): the >= 4-column
+        // prefill tile keeps its own two-launch kernel (`*_tok`).
+        const bool d4_q4k_ok = q4k && !q4k_tok && d4_q4k_on();
+        const bool d4_q5k_ok = q5k && !q5k_tok && d4_q5k_on();
+        const bool d4_ok = d4_on() && l.real_device() && !mx && !q6k && !iqx &&
+                           !use_splitk && !q8_tok && (!q5k || d4_q5k_ok) &&
+                           (!q4k || d4_q4k_ok) && (!q4 || d4_q4_ok);
+        if (op_trace_on() && strstr(dst->name, "ffn") != nullptr) {
+            fprintf(stderr, "[gaudi-d4] cand %s ok %d pairs %d held %d\n", dst->name, (int) d4_ok,
+                    (int) d4_pairs(dst), (int) d4_state.armed);
+        }
+        const int d4_h = d4_ok ? d4_half(dst) : 0;
+        if (d4_h != 0 && d4_pairs(dst)) {
+            if (affine) {
+                // affine pair: 11 operands (see d4_launch_fused_q4k)
+                const bool fused = d4_launch_fused_q4k(l, d4_state, dst, d4_h, x_q, x_d, x_s,
+                                                       w_q, w_d, w_m, k, n_tok, nb, n_pad, nrb,
+                                                       q5k, "up+gate");
+                d4_state.armed = false;
+                return fused;
+            }
+            const uint32_t wq_n = q4 ? n_pad * (k / 2) : n_pad * k;
+            const bool fused = d4_launch_fused(l, d4_state, dst, d4_h, x_q, x_d, w_q, w_d, k, n_tok,
+                                               nb, n_pad, nrb, wq_n,
+                                               q4 ? d4_q4_kernel_name()
+                                                  : d4_q8_kernel_name(),
+                                               "up+gate");
+            d4_state.armed = false;
+            return fused;
+        }
+        if (d4_h != 0) {
+            // hold this launch for one dispatch; the next node is
+            // either the other half (fuse) or something else (flush
+            // first, at the dispatch entry)
+            d4_state           = d4_pending{};
+            d4_state.armed     = true;
+            d4_state.half      = d4_h;
+            d4_state.d         = d;
+            d4_state.x         = x;
+            d4_state.w         = w;
+            d4_state.dst       = dst;
+            d4_state.n         = n;
+            d4_state.k         = k;
+            d4_state.n_tok     = n_tok;
+            return true;
+        }
+        // h89: V+K as one launch. Same one-node hold rule; the
+        // shipped pair kernel is valid here because V and K share
+        // the activation, K and the padded row count (the kernel
+        // derives nrb from wd_a and uses one row0 for both slots).
+        // Q8_0 plain lanes only: the Q4_0 half is the 27B's, whose
+        // own fused path has separate guards.
+        const bool vk_ok = vk_on() && l.real_device() && !q4 && !mx && !q6k && !affine &&
+                           !iqx && !use_splitk && !q8_tok;
+        const int vk_h = vk_ok ? vk_half(dst) : 0;
+        if (vk_h != 0 && vk_pairs(dst)) {
+            const bool fused = d4_launch_fused(l, vk_state, dst, vk_h, x_q, x_d, w_q, w_d, k, n_tok,
+                                               nb, n_pad, nrb, n_pad * k,
+                                               d4_q8_kernel_name(), "v+k");
+            vk_state.armed = false;
+            return fused;
+        }
+        if (vk_h != 0) {
+            vk_state           = d4_pending{};
+            vk_state.armed     = true;
+            vk_state.half      = vk_h;
+            vk_state.d         = d;
+            vk_state.x         = x;
+            vk_state.w         = w;
+            vk_state.dst       = dst;
+            vk_state.n         = n;
+            vk_state.k         = k;
+            vk_state.n_tok     = n_tok;
+            return true;
+        }
+        // h481: hold the census's GEMV for its bias-pair ADD. The
+        // held descriptor keeps the ordinary Q4_0 kernel name: if
+        // the next node is not the paired ADD, bias_flush launches
+        // it exactly as the shipped path would. Only the fused
+        // launch below renames it.
+        if (gemv_bias_shape) {
+            bias_state       = bias_pending{};
+            bias_state.stage = bias_pending::gemv;
+            bias_state.d     = d;
+            bias_state.dst   = dst;
+            bias_state.n     = n;
+            bias_state.k     = k;
+            // h1005: pick the fused body by the plane actually held
+            bias_state.blk128 = blk128_bias_shape;
+            return true;
+        }
+        if (dump_gemv_on()) {
+            // canary: if the output still holds this after the
+            // launch, the kernel's store loop never executed
+            const float canary[8] = { -777.0f, -777.0f, -777.0f, -777.0f,
+                                      -777.0f, -777.0f, -777.0f, -777.0f };
+            ggml_backend_tensor_set(dst, canary, 0, sizeof(canary));
+        }
+        const int rc = l.launch(d);
+        if (trace) {
+            fprintf(stderr, "ggml-gaudi: %s trace: gemv done rc=%d\n", q4 ? "q4" : "q8", rc);
+        }
+        if (rc == 0 && use_splitk) {
+            // K22: sum the S partials into dst. Both launches land in
+            // the same pass; the pass's address-range dependencies see
+            // partials as this launch's output and the reduce's input,
+            // so no drain is needed here.
+            const ggml::gaudi::gaudi_launch_desc r =
+                desc_reduce_splitk(l, partials_va, n, split_s, n_tok, dst);
+            if (trace) {
+                fprintf(stderr, "ggml-gaudi: q8 trace: reduce launch (items %u)\n", r.index_space[0]);
+            }
+            if (l.launch(r) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: q8: split-K reduce launch failed\n");
+                return false;
+            }
+        }
+        if (rc == 0 && dump_gemv_on()) {
+            // diagnostic oracle: the same dispatch runs under the
+            // mock (stub) with the same real weights/activations, so
+            // comparing these lines between card and stub says
+            // whether the device kernel or the wiring is wrong
+            l.synchronize();
+            float v[8] = {};
+            float xv[4] = {};
+            ggml_backend_tensor_get(dst, v, 0, sizeof(v));
+            ggml_backend_tensor_get(dst->src[1], xv, 0, sizeof(xv));
+            GGML_LOG_INFO("ggml-gaudi: DUMP_GEMV %s [%u x %u, k %u] x: %.6f %.6f %.6f %.6f "
+                          "| out: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n", dst->name, n,
+                          n_tok, k, xv[0], xv[1], xv[2], xv[3], v[0], v[1], v[2], v[3], v[4],
+                          v[5], v[6], v[7]);
+            if (dump_gemv_hex_on()) {
+                dump_gemv_hex(dst, v, xv);
+            }
+            if (dump_gemv_hash_on()) {
+                GGML_LOG_INFO("%s", dump_gemv_hash(dst));
+            }
+        }
+        return rc == 0;
+    }
+
+    // K5 (default): 64 output rows in the 64 lanes. Needs a
+    // N-fastest weight copy — the tensor unit will not walk a
+    // non-unit dim0 stride (h4-oracle-notes §6), so the first GEMV
+    // on a weight materialises one (2x device memory for f32).
+    // Falls back to the row-per-item kernel whenever that is not
+    // possible (mock launcher, N % 64 != 0, allocation failure).
+    // GGML_GAUDI_GEMV_LANES=0 forces the old path.
+    {
+        // OPT-IN while the kernel's per-k broadcast is unresolved:
+        // v_f32_mov_b does not broadcast (the .tpcasm reuses one
+        // vector for every MAC), which x==1 hides — see
+        // h4-oracle-notes §6. Enable with GGML_GAUDI_GEMV_LANES=1
+        // only for further probing. f32 only: the N-fastest
+        // repack is an f32 copy.
+        const bool want = ops_knobs::instance().gemv_lanes();
+        if (want && n_tok == 1 && w->type == GGML_TYPE_F32 && n >= 64 && (n % 64) == 0 &&
+            l.device_fd() >= 0) {
+            const uint64_t repacked = ggml::gaudi::gaudi_gemv_repack(*state.arena, l.device_fd(), w);
+            if (repacked != 0) {
+                d.kernel_name    = "ggml_gemv_lanes";
+                d.index_space[0] = n / 64;
+                d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
+                d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
+                d.tensors[1].device_addr = repacked;
+                // {N, K} over the N-fastest copy: dim0 (rows) is
+                // contiguous, so a 64-lane load walks rows
+                d.tensors[1].dims[0]    = n;
+                d.tensors[1].dims[1]    = k;
+                d.tensors[1].strides[0] = 1;
+                d.tensors[1].strides[1] = n;
+                d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
+                d.n_inputs       = 2;
+                d.n_outputs      = 1;
+                return l.launch(d) == 0;
+            }
+        }
+    }
+
+    // bf16 / f16 weights (H4 Phase 4 / catalogue D1): the H2 bf16
+    // kernel and its f16 twin upconvert the weight row exactly
+    // (convert_{bfloat,half}128_to_float128) and run the same f32
+    // MAC + reduce, so the launch form is unchanged — only the
+    // weight descriptor's element size (2 B -> element-size type 1)
+    // and the load intrinsic differ.
+    if (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16) {
+        if (n_tok != 1) {
+            // h133: the f16 token-tile prefill GEMM. The f32
+            // activation is cast once into scratch (exactly like
+            // the K3/K15 wide-activation GEMV path), the weight is
+            // repacked N-fastest once per tensor, and one launch
+            // covers ceil(N/128) row blocks x ceil(n_tok/8) column
+            // tiles, 8 MACs per weight load. The shape gates match
+            // supports_op: N % 128 == 0 (full 128-lane stores),
+            // n_tok % 8 == 0 (full column tiles).
+            // GGML_GAUDI_F16_GEMM=1 enables it: the card A/B at
+            // ce59a1e00 measured the GEMM SLOWER than the CPU
+            // fallback (1B F16 pp512 363.53 vs 389.77 t/s, -6.75 %),
+            // so the shipped default is the CPU path. bf16 keeps
+            // the old decode-only path until its own twin lands.
+            // Mock/stub runs never take this (real_device()).
+            const bool f16g_on = ops_knobs::instance().f16_gemm();
+            const bool f16_gemm = f16g_on && l.real_device() && w->type == GGML_TYPE_F16 &&
+                                  n_tok >= 8 && (n_tok % 8) == 0 && (n % 128) == 0;
+            if (!f16_gemm) {
+                // the upconvert kernels carry no token axis
+                // (supports_op rejects this form; keep the
+                // dispatcher honest)
+                return false;
+            }
+            static std::atomic<uint32_t> wide_rot{0};
+            const size_t x16_bytes = (size_t) k * n_tok * 2;
+            const size_t x16_alloc = (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF;
+            const uint64_t x16_base = l.scratch(2 * x16_alloc);
+            const bool      use_hi =
+                (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+            const uint64_t x16_va =
+                x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
+            if (x16_va == 0) {
+                return false;
+            }
+            if (!desc_cast_f32_f16(l, x, x16_va, k, n_tok)) {
+                GGML_LOG_ERROR("ggml-gaudi: f16 GEMM: cast launch failed\n");
+                return false;
+            }
+            const uint64_t w16_va = f16_repack_ensure(*state.arena, l.device_fd(), w);
+            if (w16_va == 0) {
+                return false;
+            }
+            // 128 output rows per item, K2_N = 8 columns per item
+            return desc_gemm_f16_wide_tok(l, x16_va, w16_va, dst, k, n_tok, n);
+        }
+        // K3/K15 (measured 2026-10-31): a 16-bit ACTIVATION turns
+        // the per-row upconvert + 2 f32 MACs into one
+        // v_bf16/f16_mac_acc32_b (128 MACs, f32 accumulate) and 3
+        // loads into 2 -- 699.4 -> 404.5 us at m=4096/k=14336/6
+        // parts, 416.7 -> 250.8 at 12 parts (1.66-1.73x). The
+        // activation is cast once into scratch (K/128 work items
+        // against the GEMV's N rows), so the GEMV never re-pays it.
+        // Numerics: bf16 activation NMSE 3.2e-6 / f16 3.0e-8 at
+        // k=14336 against the MUL_MAT gate's 5e-4.
+        // GGML_GAUDI_WIDE_ACT=0 restores the upconvert kernels (the
+        // A/B). Default on for a real TPC device only: the mock
+        // launcher CPU-computes a fixed kernel set and has neither
+        // the cast nor the wide bodies, and its device_fd() is the
+        // fake device's, so the discriminator is real_device().
+        const bool f16w     = w->type == GGML_TYPE_F16;
+        bool       wide_act = l.real_device() && ops_knobs::instance().wide_act();
+        if (wide_act) {
+            // double-buffered like the quantizer: with S18's pass
+            // overlap the next op's cast can be in flight while this
+            // GEMV still reads the previous slot.
+            static std::atomic<uint32_t> wide_rot{0};
+            const size_t x16_bytes = (size_t) k * n_tok * 2;
+            const size_t x16_alloc = (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF;
+            const uint64_t x16_base  = l.scratch(2 * x16_alloc);
+            const bool     use_hi =
+                (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+            const uint64_t x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
+            if (x16_va == 0) {
+                wide_act = false;  // no scratch: fall back to upconvert
+            } else {
+                if (!desc_cast_wide_act(l, f16w ? "ggml_cast_f32_to_f16" : "ggml_cast_f32_to_bf16",
+                                        x, x16_va, k, n_tok)) {
+                    GGML_LOG_ERROR("ggml-gaudi: cast: launch failed\n");
+                    return false;
+                }
+                return desc_gemv_wide_act(l, f16w ? "ggml_gemv_f16a" : "ggml_gemv_bf16a",
+                                          x16_va, w, dst, k, n_tok, n);
+            }
+        }
+        return desc_gemv_upconvert(l, w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16",
+                                   x, w, dst, n);
+    }
+
+    // h73 item 0: f32 token tile. The shipped body runs its k loop
+    // inside the column loop and the launcher partitions only dim0,
+    // so every work item re-reads the whole weight plane per token
+    // prefill. GGML_GAUDI_F32_KERNEL names a variant through this
+    // same dispatch path (the loader maps the name to
+    // kernels/<name>.o): ggml_gemv_f32_tok4 (the shipping shape, four
+    // columns share each weight load) or ggml_gemv_f32_tok2 (the
+    // low-pressure control). Empty/unset = the shipped untiled call,
+    // byte-identical. Below 2 columns a tile would re-read the one
+    // real column K2_TOK times, so decode never takes it. The mock
+    // launcher CPU-computes a fixed kernel set and knows neither
+    // body, so the discriminator is real_device().
+    if (l.real_device() && w->type == GGML_TYPE_F32 && n_tok >= 2) {
+        // read once in the knob table (h31's seam cache)
+        const char * const f32k_env = ops_knobs::instance().f32_kernel();
+        if (f32k_env != nullptr && f32k_env[0] != '\0' && strcmp(f32k_env, "0") != 0) {
+            // dim1 is COLUMNS, not tiles: dispatch and simulation use
+            // the same index space as the shipped f32 GEMV, and the
+            // kernel advances its own c0 loop by K2_TOK.
+            return desc_gemv_f32_tok(
+                l, strcmp(f32k_env, "1") == 0 ? "ggml_gemv_f32_tok4" : f32k_env,
+                x, w, dst, n, n_tok);
+        }
+    }
+
+    // R rows per work item is a decode-only form: the block kernel
+    // has no token axis, so a batched launch stays at R = 1.
+    uint32_t rows = 1;
+    if (n_tok == 1) {
+        rows = ops_knobs::instance().tpc_rows();
+    }
+
+    d.kernel_name    = gemv_kernel_name(rows);
+    d.index_space[0] = (n + rows - 1) / rows;
+    d.index_space[1] = n_tok;
+    d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
+    d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
+    if (rows > 1) {
+        // the block kernel reads N from the weight descriptor to
+        // bound its tail rows: keep dim1 declared even when N == 1
+        // (the backend otherwise trims a {K,1} weight to 1-D)
+        d.tensors[1].dims[1] = n;
+    }
+    d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
+    d.n_inputs       = 2;
+    d.n_outputs      = 1;
+
+    return l.launch(d) == 0;
+}
+
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                                 ggml::gaudi::gaudi_dispatch_state & state) {
     // D17: the arena lives on the owning device object; a state without one is
@@ -4244,1120 +5363,8 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher & l, ggml_tensor * dst,
                 return l.launch(d) == 0;
             }
         case GGML_OP_MUL_MAT:
-            {
-                // GEMV: one work item per output row (gemv_f32), or R rows
-                // per work item in the block form (H4 Phase 2 / K1) —
-                // GGML_GAUDI_TPC_ROWS picks R (default 1). The launcher's
-                // tid slicing is opaque work-item counts, so partitioning
-                // needs no change. Tensor order matches the kernel
-                // signature: (activation, weight, output).
-                const ggml_tensor * w = dst->src[0];  // {K, N}, FCD-first
-                const ggml_tensor * x = dst->src[1];  // {K, 1}
-
-                const uint32_t n = (uint32_t) w->ne[1];
-                const uint32_t k = (uint32_t) w->ne[0];
-                // K16: batch axis. n_tok == 1 is the decode GEMV; n_tok > 1 is
-                // prefill (and the loader's 512-token weight probe). The
-                // kernels carry it as index-space dim1 — one launch per op.
-                const uint32_t n_tok = (uint32_t) x->ne[1];
-
-                // h596: the MME claim seam. Off by default; fp16 weights only.
-                // When it engages it owns the op (returns handled), else the
-                // shipped TPC GEMV/GEMM path below runs unchanged.
-                if (mme_mul_mat_claim(l, w, dst, n, k, n_tok)) {
-                    return true;
-                }
-
-                ggml::gaudi::gaudi_launch_desc d = {};
-
-                // Quantized weights (catalogue K8a / D1): the int8 MAC kernel.
-                // Rows live in the 256 MAC lanes and K is the software loop,
-                // so the weight needs the interleaved repack and the
-                // activation needs quantizing first (x_q + x_d in launcher
-                // scratch). Rows pad up to a 256 multiple; the kernel
-                // predicates its tail store on the real output extent.
-                //
-                // Q4_0 rides the same machinery: the weight plane is one
-                // packed byte per (row, 2 weights) — half the Q8_0 bytes — and
-                // the kernel unpacks the nibbles, pairing the low with element
-                // j and the high with j+16 (ggml's block order).
-                if (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 ||
-                    w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_Q6_K ||
-                    w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ||
-                    w->type == GGML_TYPE_IQ4_XS) {
-                    const bool     q4    = w->type == GGML_TYPE_Q4_0;
-                    // h1253/D3: the three REMOVED Q4 blk128 control knobs (the
-                    // plain "0" off arm, the old-fused _BIAS arm and Q4_ROT)
-                    // refuse loudly at the first decode dispatch: one ERROR
-                    // naming the removal rev, then a non-zero exit. A silent
-                    // default would let an old A/B script compare the default
-                    // with itself.
-                    if (q4 && n_tok == 1) {
-                        q4_removed_knob_refuse();
-                    }
-                    const bool     mx    = w->type == GGML_TYPE_MXFP4;
-                    const bool     q6k   = w->type == GGML_TYPE_Q6_K;
-                    const bool     q4k   = w->type == GGML_TYPE_Q4_K;
-                    const bool     q5k   = w->type == GGML_TYPE_Q5_K;
-                    const bool     iqx   = w->type == GGML_TYPE_IQ4_XS;
-                    // the affine types share the scale+min planes and the
-                    // quantizer variant that also emits the block sums
-                    const bool     affine = q4k || q5k;
-                    const bool     super  = q6k || q4k || q5k || iqx;  // QK_K types
-                    const uint32_t nb    = k / 32;
-                    const uint32_t n_pad = (n + 255) / 256 * 256;
-                    // GGML_GAUDI_Q8_TRACE: step-by-step progress, for card bring-up
-                    const bool trace = q8_trace_on();
-                    if (nb == 0 || x->type != GGML_TYPE_F32 ||
-                        (super && (k % 256) != 0) ||
-                        (uint64_t) n_pad * k > 0x7FFFFFFFu || l.device_fd() < 0) {
-                        return false;
-                    }
-                    // Q4_K/Q5_K are affine (d*sc*q - dmin*m), so they carry a
-                    // third plane for the min and need the activation's block
-                    // sums. IQ4_XS has no min term: it is MXFP4's pair with the
-                    // kvalues_iq4nl table instead of E2M1.
-                    uint64_t   w_q = 0, w_d = 0, w_m = 0;
-                    // h481: the bias-pair shape -- the census's ssm_alpha GEMV
-                    // (m=48, k=5120, one column). It keeps the natural 256-row
-                    // weight plane, so the bias body's row0 = rb*256 addressing
-                    // and w_d plane are the shipped zp body's; blk128 is off.
-                    // The flag is read last so non-Q4_0 types short-circuit.
-                    //
-                    // h1005: the residual family (64 attn + 64 ffn ADDs/token;
-                    // n == 5120 with k in {6144, 17408}) fuses behind
-                    // GGML_GAUDI_GEMV_BIAS_BLK128 on the blk128 plane. The gate
-                    // is tied to the ACTUAL plane choice (q4_blk128_selected)
-                    // so the stub/mock -- which has no blk128 arithmetic because
-                    // real_device() is false -- never names the blk128bias body
-                    // over a natural-plane descriptor.
-                    // h1250: the "all" arm widens the shape to every Q4_0
-                    // model's residual pairs (n >= 512 AND a 512-row multiple, so
-                    // n_pad is the plane's 512-row geometry; k a 32 multiple; the
-                    // 1B is 2048x2048 and 2048x8192). The fused body is generic
-                    // over (n, k), and the hold/flush replays the plain launch
-                    // on a pattern break, so only this allow-list changes.
-                    bool blk128_bias_shape = gemv_bias_blk128_on() && q4 && n_tok == 1 &&
-                                             (gemv_bias_blk128_all()
-                                                  ? (n >= 512 && (n % 512) == 0 && (k % 32) == 0)
-                                                  : (n == 5120 && (k == 6144 || k == 17408))) &&
-                                             q4_blk128_selected(n_tok, dst, l.real_device());
-                    bool gemv_bias_shape = q4 && n_tok == 1 &&
-                                           ((n == 48 && k == 5120) || blk128_bias_shape) &&
-                                           gemv_bias_on();
-                    // h266: a decode Q4_0 MUL_MAT reads the block-128 plane
-                    // (the 51-cw body); every other Q4_0 reader -- the >= 4-col
-                    // prefill tile and the D4 gate/up pair -- keeps the natural
-                    // plane. Two maps, one selection, no key rewrite. w_pad is
-                    // the 512-row-padded row count on the blk128 plane.
-                    // h1005: the blk128 bias family KEEPS the blk128 plane (the
-                    // natural-plane h481 shape is the only one that turns it
-                    // off).
-                    bool     q4_blk128 = q4 && q4_blk128_selected(n_tok, dst, l.real_device()) &&
-                                         !(gemv_bias_shape && !blk128_bias_shape);
-                    uint32_t w_pad     = n_pad;
-                    // h323: the blk128-weights PREFILL probe. Opt-in by name
-                    // through Q4_TOK_KERNEL (the prefill seam), never default:
-                    // it reads the blk128 weight plane with its own flat grid.
-                    // The plane choice has to know here, before the seam struct
-                    // is built below, so read the two vars directly.
-                    const char * const q4t_seam_env = ops_knobs::instance().q4_tok_kernel();
-                    const char * const q4k_seam_env = ops_knobs::instance().q4_kernel();
-                    const bool q4t_blk128probe = q4 && n_tok >= 4 && q4t_seam_env != nullptr &&
-                        (strcmp(q4t_seam_env, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0 ||
-                         strcmp(q4t_seam_env, "gemv_q4_0_lanes_tok_blk128probe") == 0) &&
-                        // a Q4_KERNEL force (any name that is NOT a blk128 gate
-                        // selector) keeps its meaning: the probe must not
-                        // override it. h1253: use the ONE gate list (the retired
-                        // plain name and the `blk128` token included) so the
-                        // retired literal does not survive as a stale dispatch
-                        // name.
-                        !(q4k_seam_env != nullptr && q4k_seam_env[0] != '\0' &&
-                          !ggml::gaudi::blk128_gate_body_ok(q4k_seam_env));
-                    const bool repacked =
-                        q5k ? ggml::gaudi::gaudi_q5_k_repack(*state.arena, l.device_fd(), w, w_q, w_d, w_m)
-                        : q4k ? ggml::gaudi::gaudi_q4_k_repack(*state.arena, l.device_fd(), w, w_q, w_d, w_m)
-                        : iqx ? ggml::gaudi::gaudi_iq4_xs_repack(*state.arena, l.device_fd(), w, w_q, w_d)
-                        : mx ? ggml::gaudi::gaudi_mxfp4_repack(*state.arena, l.device_fd(), w, w_q, w_d)
-                             : (q4 ? ((q4_blk128 || q4t_blk128probe)
-                                          ? ggml::gaudi::gaudi_q4_0_blk128_repack(*state.arena, l.device_fd(), w, w_q,
-                                                                                  w_d, w_pad)
-                                          : ggml::gaudi::gaudi_q4_0_repack(*state.arena, l.device_fd(), w, w_q, w_d))
-                                   : (q6k ? ggml::gaudi::gaudi_q6_k_repack(*state.arena, l.device_fd(), w, w_q, w_d)
-                                          : ggml::gaudi::gaudi_q8_0_repack(*state.arena, l.device_fd(), w, w_q, w_d)));
-                    if (!repacked) {
-                        return false;
-                    }
-                    // K19/K38: the 16-entry decode table, replicated over 256 B
-                    // and uploaded once per fd
-                    const uint64_t lut = mx   ? ggml::gaudi::gaudi_mxfp4_lut(state, l.device_fd())
-                                         : iqx ? ggml::gaudi::gaudi_iq4_xs_lut(state, l.device_fd())
-                                               : 0;
-                    if ((mx || iqx) && lut == 0) {
-                        return false;
-                    }
-                    // K16: the quantizer writes x_q/x_d and the GEMV reads
-                    // them, but they are two launches and a command submission
-                    // is only FIFO *per queue*. The two use different
-                    // partition counts (dim0 = K/32 blocks vs N_pad/256 row
-                    // blocks), so a GEMV partition can start on a TPC while
-                    // another TPC is still writing the activation it reads.
-                    // Card evidence (h4-notes §16): with S8 pipelining on,
-                    // every mid-size n > 1 case failed its NMSE gate
-                    // (1e-3..6e-3 vs 5e-4) and GGML_GAUDI_PIPELINE=0 made the
-                    // whole suite green. Drain after the quantizer.
-                    //
-                    // The scratch is double-buffered for the same reason: with
-                    // pipelining the *next* op's quantizer is submitted while
-                    // this op's GEMV is still in flight, and a single buffer
-                    // would be overwritten underneath it. A buffer is only
-                    // reused two ops later, and every op drains at this point,
-                    // so two slots are enough.
-                    static std::atomic<uint32_t> quant_rot{0};
-                    const bool     use_hi   = (quant_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
-                    const size_t   xq_bytes = (size_t) k * n_tok;
-                    const size_t   xd_bytes = (size_t) nb * n_tok * sizeof(float);
-
-                    // D6: one quantize per distinct activation. `build_lora_mm`
-                    // hands the same `cur` to wq/wk/wv and gate/up, so a layer
-                    // emits 7 quantizer launches for 4 activations. Reuse the
-                    // cached planes when the activation object repeats; see the
-                    // cache's comment at the top of the file for why pointer
-                    // identity is the sound key.
-                    const bool d6_hit = quant_cache_on() && quant_cache_matches(x, k, n_tok, affine);
-                    uint64_t   x_q = 0, x_d = 0, x_s = 0;
-                    if (d6_hit) {
-                        x_q = quant_cache_state.x_q;
-                        x_d = quant_cache_state.x_d;
-                        x_s = quant_cache_state.x_s;
-                        ggml::gaudi::timing::get().quant_hits++;
-                    } else {
-                        // h1044 (instrument only -- reads the same state that
-                        // quant_cache_matches() read above; no behaviour
-                        // change): name why this quantize missed.
-                        //   (a) cls 0: the cache holds a live plane for THIS
-                        //       tensor but the key differs (k / n_tok / affine);
-                        //   (b) cls 1: no live plane for this tensor -- the
-                        //       per-graph reset fired (cache empty) or the
-                        //       entry is a different tensor object (re-alloc);
-                        //   (c) cls 2: quant_cache_on() is false -- every
-                        //       counted quantizer is this one call site, so the
-                        //       only "bypassed" case is the GGML_GAUDI_D6 gate;
-                        //   (d) cls 3: none of the above (x matches but no
-                        //       plane -- should stay 0).
-                        {
-                            const bool have_record = quant_cache_state.x_q != 0;
-                            const int  cls = !quant_cache_on()                              ? 2
-                                             : (quant_cache_state.x == x && have_record)    ? 0
-                                             : (quant_cache_state.x != x)                   ? 1
-                                                                                            : 3;
-                            ggml::gaudi::timing::get().note_quant_miss(
-                                cls, k, n_tok, affine, !have_record, quant_cache_state.k,
-                                quant_cache_state.n_tok, quant_cache_state.affine);
-                        }
-                        // h31 item 0 probe: h30's own-allocation form behind a
-                        // knob (it hangs under -nkvo 1; the shipped path below
-                        // uses scratch()'s low half instead).
-                        const uint64_t slot = (quant_cache_on() && quant_cache_slot_on())
-                                                  ? quant_cache_slot(l, xq_bytes, xd_bytes, affine)
-                                                  : 0;
-                        const uint64_t xq_base = slot != 0 ? slot : l.scratch(2 * xq_bytes);
-                        // Q4_K/Q5_K also need the per-block activation sums, one
-                        // f32 per (block, column) — the same size as x_d, and
-                        // double-buffered for the same reason. One allocation
-                        // split in four keeps a single distinct scratch size per
-                        // shape.
-                        const uint64_t xd_base =
-                            slot != 0 ? slot + ((xq_bytes + 63) & ~(size_t) 63)
-                                      : l.scratch(affine ? 4 * xd_bytes : 2 * xd_bytes);
-                        if (xq_base == 0 || xd_base == 0) {
-                            return false;
-                        }
-                        // D6 pins the cached planes to the low half: the cache
-                        // outlives the op, so it must not ride the rotation.
-                        // batch_war_ orders a later same-size quantizer behind
-                        // the GEMV that reads this half. The slot form has no
-                        // rotation either: it is a dedicated buffer.
-                        const bool lo = quant_cache_on() || slot != 0;
-                        x_q = (use_hi && !lo) ? xq_base + xq_bytes : xq_base;
-                        x_d = (use_hi && !lo) ? xd_base + xd_bytes : xd_base;
-                        // scratch(): lo x_d | hi x_d | lo x_s | hi x_s
-                        // slot:     x_d | x_s
-                        x_s = !affine ? 0
-                              : slot != 0 ? xd_base + xd_bytes
-                                          : ((use_hi && !lo) ? xd_base + 3 * xd_bytes : xd_base + 2 * xd_bytes);
-                    }
-                    if (x_q == 0 || x_d == 0) {
-                        return false;
-                    }
-                    if (trace) {
-                        // h1256: fprintf under the same Q8_TRACE knob -- the trace
-                        // survives without -v (the `[gaudi-op]` precedent).
-                        fprintf(stderr, "ggml-gaudi: %s trace: K %u N %u N_pad %u, w_q 0x%llx w_d 0x%llx "
-                                      "scratch 0x%llx/0x%llx d6 %s\n", q4 ? "q4" : "q8", k, n, n_pad,
-                                      (unsigned long long) w_q, (unsigned long long) w_d,
-                                      (unsigned long long) x_q, (unsigned long long) x_d,
-                                      d6_hit ? "hit" : "miss");
-                    }
-                    if (op_trace_on()) {
-                        fprintf(stderr, "[gaudi-d6] %s K %u n_tok %u x %p d6 %s "
-                                        "x_q 0x%llx x_d 0x%llx x_s 0x%llx\n",
-                                q4 ? "q4" : "q8", k, n_tok, (const void *) x, d6_hit ? "hit" : "miss",
-                                (unsigned long long) x_q, (unsigned long long) x_d,
-                                (unsigned long long) x_s);
-                    }
-
-                    // 1) quantize the activation: {K, n_tok} f32 -> i8 + f32
-                    //    block scales, one launch over all columns. Skipped when
-                    //    D6 hit: the cached planes already hold exactly these
-                    //    bytes, and the launcher's address-range dependencies
-                    //    still order this GEMV behind the quantizer that wrote
-                    //    them.
-                    // h270: with the blk128 GEMV selected, the activation
-                    // quantizer also writes the packed plane (the PACK=1
-                    // body): ONE launch carries x_q, x_d and the plane. A D6
-                    // hit reuses the plane the cached quantize wrote. If the
-                    // arena cannot be had, x_q_blk stays 0 and this op keeps
-                    // the shipped quantizer, the natural plane and the body.
-                    // h271: the plane is keyed by this activation, so only
-                    // this activation's GEMVs read it.
-                    uint64_t x_q_blk = 0;
-                    if (q4_blk128) {
-                        x_q_blk = d6_hit ? quant_cache_state.x_q_blk
-                                         : ggml::gaudi::gaudi_q4_0_blk128_plane(state,
-                                                                                l.device_fd(), k,
-                                                                                n_tok, x);
-                    }
-                    if (!d6_hit) {
-                    ggml::gaudi::gaudi_launch_desc q = {};
-                    const bool quant_pack = q4_blk128 && x_q_blk != 0;
-                    // h1237: the xr state keeps the SHIPPED packer (the plain
-                    // x_d + plain plane); only the xp state names the xp
-                    // producer. quant_pack is false for every n_tok != 1
-                    // launch, so neither name is reachable from prefill.
-                    // h1253: the state is two-state (xp | xr), so xp is "not
-                    // reader-only".
-                    const bool quant_pack_xp = quant_pack && !q4_xd_in_plane_reader_only();
-                    q.kernel_name    = quant_pack ? (quant_pack_xp ? "ggml_quantize_q8_1_pack_xp"
-                                                                   : "ggml_quantize_q8_1_pack")
-                                       : affine    ? "ggml_quantize_q8_1s"
-                                                   : "ggml_quantize_q8_1";
-                    // K35: both vector quantizers own 8 blocks (256 elements)
-                    // per work item (keep in sync with K35_BLOCKS_PER_ITEM in
-                    // the kernels).
-                    q.index_space[0] = (nb + 7) / 8;
-                    q.index_space[1] = n_tok;
-                    q.n_tok          = n_tok;  // h1312 Round 2: decode-only fold gate
-                    q.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
-                    q.tensors[1]     = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
-                    q.tensors[2]     = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
-                    q.n_inputs       = 1;
-                    q.n_outputs      = 2;
-                    if (quant_pack) {
-                        // the blk128 packed activation plane: 4 x 256 B per
-                        // 32-k block, the map the GEMV body reads
-                        q.tensors[3] = { x_q_blk, { nb * 1024, n_tok, 0, 0, 0 }, 1, {} };
-                        q.n_outputs  = 3;
-                    } else if (affine) {
-                        // the block sums the affine min term reads
-                        q.tensors[3] = { x_s, { nb, n_tok, 0, 0, 0 }, 4, {} };
-                        q.n_outputs  = 3;
-                    }
-                    if (trace) {
-                        fprintf(stderr, "ggml-gaudi: %s trace: launching quantize\n", q4 ? "q4" : "q8");
-                    }
-                    ggml::gaudi::timing::get().quant_launches++;
-                    if (l.launch(q) != 0) {
-                        GGML_LOG_ERROR("ggml-gaudi: %s: quantize launch failed\n", q4 ? "q4" : "q8");
-                        return false;
-                    }
-                    // ordering barrier (see the scratch comment above): the
-                    // GEMV must not read x_q/x_d until every quantizer
-                    // partition has retired. A batching launcher orders it
-                    // itself — the pass's address-range dependencies see the
-                    // quantizer's x_q/x_d outputs — and a drain here would
-                    // split every MUL_MAT into two passes, which at 7 GEMVs per
-                    // layer is most of a decode graph's passes.
-                    if ((!l.batches() || batch_drain_on()) && l.synchronize() != 0) {
-                        GGML_LOG_ERROR("ggml-gaudi: %s: quantize drain failed\n", q4 ? "q4" : "q8");
-                        return false;
-                    }
-                    if (trace) {
-                        fprintf(stderr, "ggml-gaudi: %s trace: quantize done\n", q4 ? "q4" : "q8");
-                    }
-                    if (quant_cache_on()) {
-                        quant_cache_store(x, k, n_tok, affine, x_q, x_d, x_s);
-                        // h270: the D6 entry must know the plane exists, so a
-                        // q/k/v trio (one activation) re-reads this exact
-                        // buffer instead of launching a producer
-                        quant_cache_state.x_q_blk = quant_pack ? x_q_blk : 0;
-                    }
-                    }
-
-                    // h266/h270: the packed activation plane the blk128 body
-                    // reads is the quantizer's third output (above), so there
-                    // is no producer launch here: the GEMV reads the plane the
-                    // quantize wrote -- or, on a D6 hit, the one its cached
-                    // quantize wrote. If it could not be produced, drop back
-                    // to the natural plane and the shipped body.
-                    if (q4_blk128 && x_q_blk == 0) {
-                        q4_blk128 = false;
-                        w_pad     = n_pad;
-                        // h1005: the plane fallback also invalidates a blk128
-                        // bias hold -- the descriptor below is now the natural
-                        // plane, so hold only the natural 48/5120 shape; a
-                        // residual GEMV takes the shipped two-launch chain.
-                        if (blk128_bias_shape) {
-                            blk128_bias_shape = false;
-                            gemv_bias_shape   = q4 && n_tok == 1 && n == 48 && k == 5120 &&
-                                              gemv_bias_on();
-                        }
-                        if (!ggml::gaudi::gaudi_q4_0_repack(*state.arena, l.device_fd(), w, w_q, w_d)) {
-                            return false;
-                        }
-                    }
-
-                    // 2) int8 GEMV: w_q is flat bytes (one per weight for Q8_0,
-                    //    one per 2 weights for Q4_0), w_d is {N_pad, blocks}
-                    //    fp16 in natural row order. The output descriptor keeps
-                    //    the real N, which is what bounds the tail store.
-                    //
-                    // K22: rows live in the 256 MAC lanes, so a launch has only
-                    // N_pad/256 work items -- 16 at N=4096, against 24 TPCs.
-                    // Below that the kernel is item-starved (311 GB/s at 16
-                    // items vs 576 at 256, h4-notes §23.1), so Q8_0 splits K
-                    // four ways and reduces: 200.2 -> 132.1 us at
-                    // K=14336/N=4096 (§23.2). Q4_0/MXFP4 keep the split-1 path
-                    // until they are measured the same way.
-                    const uint32_t nrb         = n_pad / 256;
-                    // OPT-IN: the split-K path is correct in the sim and in the
-                    // mock (which agree with the reference on every shape) but
-                    // wrong on the card, and the difference is not yet explained
-                    // -- see h4-notes §23.3. Off by default so the shipped path
-                    // stays the numeric one; GGML_GAUDI_SPLITK=1 enables it.
-                    // ON by default for PREFILL only: with split-K the decode
-                    // bench drops 39.1 -> 33.1 t/s (a second launch per GEMV, and
-                    // decode is chunk-bound) while prefill goes 223.9 -> 253.4.
-                    // GGML_GAUDI_SPLITK=0 disables, =1 forces it on for decode too.
-                    // h32 item 0: the kernel-name and split-K seams are
-                    // process-lifetime constants; h1327 moved every read into
-                    // the knob table, so this block (which runs for every
-                    // quantized GEMV, 3584 dispatches per pp32 iteration) only
-                    // touches members.
-                    struct gemv_seams_t {
-                        const char * splitk;
-                        const char * q4;
-                        const char * q4_tok;
-                        const char * mx;
-                        const char * q8;
-                        const char * q4k;
-                        const char * q5k;
-                        const char * q6k;
-                        const char * iqx;
-                    };
-                    const ops_knobs & opsk = ops_knobs::instance();
-                    const gemv_seams_t seams = {
-                        opsk.splitk(),   opsk.q4_kernel(), opsk.q4_tok_kernel(),
-                        opsk.mx_kernel(), opsk.q8_kernel(), opsk.q4k_kernel(),
-                        opsk.q5k_kernel(), opsk.q6k_kernel(), opsk.iqx_kernel(),
-                    };
-                    const char * sk_env = seams.splitk;
-                    const bool   sk_off = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "0") == 0;
-                    const bool   sk_all = sk_env != nullptr && sk_env[0] != '\0' && strcmp(sk_env, "1") == 0;
-                    // "1" forces split-K for decode as well (the old meaning of
-                    // any non-"0" value); any other non-empty value is a kernel
-                    // name for the prefill path -- the same-binary A/B seam (K42:
-                    // "ggml_gemv_q8_0_lanes_splitk4_k2").
-                    const bool   sk_named = sk_env != nullptr && sk_env[0] != '\0' && !sk_off && !sk_all;
-                    const bool   split_k = !sk_off && !q4 && !mx && !q6k && !affine && !iqx &&
-                                           nrb < 32u && (n_tok > 1 || sk_all);
-                    const uint32_t split_s     = split_k ? 4u : 1u;
-                    // scratch() is keyed by size and every distinct size costs a full 768 MiB
-                    // page (the driver rounds allocations), so an exact per-shape
-                    // request starves the repack arena across many shapes. Round to
-                    // 1 MiB buckets: a handful of sizes instead of one per shape.
-                    const size_t partials_bytes =
-                        split_k ? (((size_t) n * n_tok * split_s * sizeof(float)) + 0xFFFFF) & ~(size_t) 0xFFFFF
-                                : 0;
-                    const uint64_t partials_va = partials_bytes != 0 ? l.scratch(partials_bytes) : 0;
-                    const bool     use_splitk  = split_k && partials_va != 0;
-                    if (split_k && !use_splitk) {
-                        GGML_LOG_WARN("ggml-gaudi: q8: split-K scratch unavailable, using the split-1 kernel\n");
-                    }
-
-                    // Probe seam: a Q4_0 kernel variant can be A/B'd through the
-                    // real dispatch path (test-backend-ops / llama-bench) with
-                    // GGML_GAUDI_Q4_KERNEL, without touching the shipped
-                    // default. Same convention as the rung's GAUDI_Q8_KERNEL:
-                    // the loader maps a dispatch name to kernels/<name>.o
-                    // (e.g. ggml_gemv_q4_0_k2_pipe2). Empty/unset = shipped.
-                    // (`q4kern`, not `q4k`: the latter is the Q4_K type flag.)
-                    const char * q4kern = q4 ? seams.q4 : nullptr;
-                    const bool   q4kern_on = q4kern != nullptr && q4kern[0] != '\0';
-                    // h266: the blk128 body is shape-gated (n_tok == 1) and its
-                    // plane is 512-row. A seam naming it must NOT force it at
-                    // prefill: the natural plane and a 256-row index space would
-                    // be launched with the blk body (OOB). It is a gate
-                    // selector, not a kernel-name force.
-                    const bool q4kern_blk =
-                        q4kern_on && (ggml::gaudi::blk128_gate_body_ok(q4kern) ||
-                                      // h388: a blk128-plane body name on the
-                                      // decode seam is a gate selector, not a
-                                      // force. Forcing the prefill probe here
-                                      // would launch it against the NATURAL
-                                      // plane, where it reads n_pad/256 items
-                                      // as 512-row blocks (2x the rows; h364
-                                      // row 7). Refused: the name falls back
-                                      // to the natural q4_0_zp body below.
-                                      strcmp(q4kern, "ggml_gemv_q4_0_lanes_tok_blk128probe") == 0 ||
-                                      strcmp(q4kern, "gemv_q4_0_lanes_tok_blk128probe") == 0);
-                    const bool q4kern_force = q4kern_on && !q4kern_blk;
-                    // Prefill (>= 4 columns) uses the token-tiled Q4_0 kernel:
-                    // one weight load/unpack feeds 4 columns, worth 1.30x at n=8
-                    // and 1.20x at n=512 (h4-notes §25.2). Its last tile clamps
-                    // dead columns onto the last real one, so it must not be used
-                    // below 4 columns -- decode would do 4x the work for one.
-                    const bool   q4_tok = q4 && n_tok >= 4;
-                    // K21/Q4_0 zero-point diet: A/B the tiled prefill kernel
-                    // without touching the shipped default. Only consulted on
-                    // the tiled path (n_tok >= 4); decode uses Q4_KERNEL above.
-                    const char * q4t = q4 ? seams.q4_tok : nullptr;
-                    const bool   q4t_on = q4t != nullptr && q4t[0] != '\0';
-                    // h142: ship the column-split body only on the shape the
-                    // class measured a win for. `nrb == 1` is one 256-row
-                    // weight tile -- m <= 256, the starved shape whose split
-                    // pays 5.05x; every wider tile loses (h141: the broad
-                    // `nrb < 24` gate is -0.64 % at n=8, -4.21 % at n=512).
-                    // An explicit env name still wins, so the seam keeps its
-                    // zw4/tok4/csplit controls. This is ONE predicate consumed
-                    // by both the kernel name and the index space: splitting
-                    // either one alone is h138's silent-mismatch trap.
-                    // `!q4kern_force`: the decode seam's named body keeps its
-                    // unsplit index space. (The blk128 seam name is a gate
-                    // selector, not a force, so it does not disable the split.)
-                    const bool q4t_split = q4 && q4_tok && !q4kern_force &&
-                        (q4t_on ? strcmp(q4t, "ggml_gemv_q4_0_lanes_tok_zw4_csplit") == 0
-                                : nrb == 1);
-                    // MXFP4 has the same loop nest, same tiling, same guard
-                    const bool   mx_tok = mx && n_tok >= 4;
-                    // same seam for Q8_0; not applied to the split-K path, which
-                    // has its own kernel and its own probe
-                    const char * mxk = mx ? seams.mx : nullptr;
-                    const bool   mxk_on = mxk != nullptr && mxk[0] != '\0';
-                    const char * q8k = (!q4 && !mx && !q6k && !affine && !iqx && !use_splitk) ? seams.q8 : nullptr;
-                    // K25: on the split-1 route (i.e. when split-K is off, or
-                    // its scratch is unavailable) prefill tiles 4 columns per
-                    // weight load, exactly like Q4_0/MXFP4. It is *only* the
-                    // split-1 route: split-K stays the shipped prefill default
-                    // because its f32 partial-sum order is what keeps the card
-                    // bit-identical to the CPU (h4-notes §25.5), and tiling a
-                    // path nothing dispatches would just be dead code. Below
-                    // 4 columns the last tile clamps dead lanes onto the last
-                    // real column -- 4x the work for one -- so decode keeps the
-                    // untiled kernel.
-                    const bool   q8_tok = !q4 && !mx && !q6k && !affine && !iqx && !use_splitk && n_tok >= 4;
-                    // h157: the q8 kernel-name choice is a pure function
-                    // (gaudi-q8-kernel-name.h) so its seam guard has a
-                    // card-free test. The split-K route keeps its own kernel;
-                    // decode (< 4 columns) may name any body; prefill may only
-                    // be overridden by a name that is itself a tile variant
-                    // (`_tok`), because any other named body silently replaced
-                    // the tok4 tile and invalidated h155's pp rows.
-                    const char * q8_splitk_name =
-                        use_splitk ? (sk_named ? sk_env
-                                               : (n_tok >= 2 ? "ggml_gemv_q8_0_lanes_splitk4_tok2_adiet"
-                                                             : "ggml_gemv_q8_0_lanes_splitk4"))
-                                   : nullptr;
-                    // h158: shape-gated `_bc` selection at decode. The gate is
-                    // a pure shape predicate (gaudi-q8-kernel-name.h) built from
-                    // h157's five deployed-shape rows; it never overrides an
-                    // explicit seam (the control/arms name their body), and it
-                    // never runs on the split-K route or above 1 column.
-                    // q8_seam_set: compose always assigns the knob, so "unset"
-                    // arrives as "" -- the h158 trace caught a null-only check
-                    // that silently selected nothing (0 `_bc` launches).
-                    const char * q8_seam = q8k;
-                    if (!ggml::gaudi::q8_seam_set(q8_seam) && !use_splitk &&
-                        !q4 && !mx && !q6k && !affine && !iqx && !q8_tok &&
-                        ggml::gaudi::q8_prefers_bc_body(n_tok, nrb, k)) {
-                        q8_seam = ggml::gaudi::Q8_KERNEL_BC;
-                    }
-                    const ggml::gaudi::q8_kernel_choice q8_choice =
-                        ggml::gaudi::q8_gemv_kernel_name(q8_splitk_name, q8_tok, q8_seam);
-                    if (q8_choice.refused) {
-                        // once per process: this block runs per quantized GEMV
-                        static const bool logged = [] {
-                            GGML_LOG_WARN("ggml-gaudi: q8: GGML_GAUDI_Q8_KERNEL names a non-tile "
-                                          "body; prefill selects the tok4 tile, refusing the seam "
-                                          "(a tile variant must contain \"_tok\")\n");
-                            return true;
-                        }();
-                        (void) logged;
-                    }
-
-                    // K36/K37: the affine types get the same token tile at
-                    // prefill (>= 4 columns; the tile clamps dead columns onto
-                    // the last real one, so below that it would do 4x the work).
-                    // They stay out of split-K. Each seam selects a grid variant
-                    // by name (e.g. ggml_gemv_q4_k_tok2_uj4) for the card sweep.
-                    const char * q4kk    = q4k ? seams.q4k : nullptr;
-                    const bool   q4kk_on = q4kk != nullptr && q4kk[0] != '\0';
-                    const bool   q4k_tok = q4k && n_tok >= 4;
-                    const char * q5kk    = q5k ? seams.q5k : nullptr;
-                    const bool   q5kk_on = q5kk != nullptr && q5kk[0] != '\0';
-                    const bool   q5k_tok = q5k && n_tok >= 4;
-                    // K43: q6_K body/tile A/B by name. Empty = the shipped
-                    // tiled body; ggml_gemv_q6_k_lanes_pre_k21 is the pre-K21
-                    // control and ggml_gemv_q6_k_lanes the untiled control.
-                    // h76: the 4-column prefill point is the n_tok >= 4 body.
-                    // h75/h76 card: 1.63x n=8 / 1.51x n=512, exact 532/532, and
-                    // 1B Q4_K_M pp32 735.89 -> 774.64 t/s (+5.27 %); it spills
-                    // 2816 B / 11 st_l_v (fewer than every other shipped
-                    // 4-column default) and ships under the counted
-                    // check_no_vlm exception in kernels/CMakeLists.txt. Decode
-                    // and short tiles keep the 2-column/untiled bodies.
-                    // h1274: the seam is DECODE-ONLY -- a named body applies at
-                    // n_tok == 1 only; every n_tok >= 2 launch is exactly the
-                    // seam-off body (h1263's pp512 regression came from the old
-                    // unguarded `q6kk_on`). The choice is the pure header below.
-                    const char * q6kk    = q6k ? seams.q6k : nullptr;
-                    // K38: IQ4_XS ships untiled and tiled like MXFP4
-                    const char * iqxk    = iqx ? seams.iqx : nullptr;
-                    const bool   iqxk_on = iqxk != nullptr && iqxk[0] != '\0';
-                    const bool   iqx_tok = iqx && n_tok >= 4;
-
-                    // 2026-10-30: both Q4_0 defaults are the zero-point + index-walk
-                    // kernels (K26/K21). Decode 266.74 -> 254.83 us (-4.5 %), prefill
-                    // n=512 37.78 -> 35.53 ms (-6.0 %), 296/296, arithmetic exact.
-                    // The pre-diet kernels stay loadable by name for A/B:
-                    // Q4_KERNEL=ggml_gemv_q4_0_lanes, Q4_TOK_KERNEL=ggml_gemv_q4_0_lanes_tok4.
-                    // h1234: decode-only engagement proof, once per process.
-                    // q4_blk128 is true only for n_tok == 1, so this (and the
-                    // xp name below) cannot fire on any prefill/batched launch.
-                    if (q4_blk128) {
-                        static std::atomic<bool> xd_logged{false};
-                        if (!xd_logged.exchange(true)) {
-                            // h1237: the state's own pair, once per process
-                            if (q4_xd_in_plane_reader_only()) {
-                                GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ENGAGED (decode, xr: reader "
-                                              "ggml_gemv_q4_0_blk128shuf_xr, producer "
-                                              "ggml_quantize_q8_1_pack)\n");
-                            } else {
-                                GGML_LOG_INFO("ggml-gaudi: Q4 xd-in-plane ENGAGED (decode: reader "
-                                              "ggml_gemv_q4_0_blk128shuf_xp, producer "
-                                              "ggml_quantize_q8_1_pack_xp)\n");
-                            }
-                        }
-                    }
-                    d.kernel_name    = q5k ? (q5kk_on ? q5kk
-                                                   : (q5k_tok ? "ggml_gemv_q5_k_lanes_tok4"
-                                                              : "ggml_gemv_q5_k_lanes"))
-                                         : q4k ? (q4kk_on ? q4kk
-                                                   : (q4k_tok ? "ggml_gemv_q4_k_lanes_tok4"
-                                                              : "ggml_gemv_q4_k_lanes"))
-                                         : iqx ? (iqxk_on ? iqxk
-                                                   : (iqx_tok ? "ggml_gemv_iq4_xs_lanes_tok4"
-                                                              : "ggml_gemv_iq4_xs_lanes"))
-                                         : q6k ? ggml::gaudi::q6_gemv_kernel_name(n_tok, q6kk)
-                                         : mx ? (mxk_on ? mxk
-                                                   : (mx_tok ? "ggml_gemv_mxfp4_lanes_tok4"
-                                                             : "ggml_gemv_mxfp4_lanes"))
-                                         : (q4 ? (q4_blk128
-                                                          // h1253: two states only.
-                                                          // "xr" = the reader-only body
-                                                          // (x_d read as a tensor row);
-                                                          // every other value is the xp body.
-                                                          ? (q4_xd_in_plane_reader_only()
-                                                                 ? "ggml_gemv_q4_0_blk128shuf_xr"
-                                                                 : "ggml_gemv_q4_0_blk128shuf_xp")
-                                                          : (q4kern_force
-                                                                 ? q4kern
-                                                                 : (q4t_blk128probe
-                                                                        ? "ggml_gemv_q4_0_lanes_tok_blk128probe"
-                                                                        : (q4_tok
-                                                                               ? (q4t_on
-                                                                                      ? q4t
-                                                                                      : (q4t_split ? "ggml_gemv_q4_0_lanes_tok_zw4_csplit"
-                                                                                                   : "ggml_gemv_q4_0_lanes_tok_zw4"))
-                                                                               : "ggml_gemv_q4_0_zp"))))
-                                               : q8_choice.name);
-                    // h1249: name the FIRST launched Q4_0 decode body once per
-                    // process, so a log says which ELF ran and which gate value
-                    // selected it. "unset" means the variable was absent or
-                    // empty (compose forwards unset as EMPTY).
-                    if (q4 && n_tok == 1) {
-                        static std::atomic<bool> decode_body_logged{false};
-                        if (!decode_body_logged.exchange(true)) {
-                            const char * q4_gate =
-                                (q4kern != nullptr && q4kern[0] != '\0') ? q4kern : "unset";
-                            GGML_LOG_INFO("ggml-gaudi: Q4 decode body: %s "
-                                          "(gate GGML_GAUDI_Q4_KERNEL='%s')\n",
-                                          d.kernel_name, q4_gate);
-                        }
-                    }
-                    // h1249: GGML_GAUDI_D4_Q4 fuses gate/up on the NATURAL
-                    // plane, so those two halves leave the blk128 plane. Once
-                    // per process.
-                    if (d4_on() && d4_q4_on()) {
-                        static std::atomic<bool> d4_q4_blk128_warned{false};
-                        if (!d4_q4_blk128_warned.exchange(true)) {
-                            GGML_LOG_WARN("ggml-gaudi: GGML_GAUDI_D4_Q4=1: gate/up are fused on the "
-                                          "natural plane and leave the blk128 plane\n");
-                        }
-                    }
-                    // h1238: widen ONLY the Q4_0 blk128 decode GEMV's fan-out
-                    // (n_tok == 1 only -- q4_blk128 is set only there). The
-                    // hint is applied by the launcher before its caps (the TPC count and the
-                    // item count) and before
-                    // the S13 min-items rule (which exempts ggml_gemv); the
-                    // same `parts` feeds the per-op and the batch-carrier chunk
-                    // plan. 0 = unset = the shipped per-graph policy.
-                    if (q4_blk128) {
-                        d.parts_hint = q4_decode_parts_hint();
-                    }
-                    // h1304 Part C: the Q6 decode fan-out hint, decode only
-                    // (the LM head's one launch per token). Unset/0 leaves the
-                    // launcher's per-graph policy untouched; the launcher's S13
-                    // min-items rule exempts ggml_gemv, so an explicit value
-                    // reaches the chunk plan like the Q4 hint.
-                    if (q6k) {
-                        const uint32_t q6_parts =
-                            ggml::gaudi::q6_decode_parts_apply(n_tok, q6_decode_parts_hint());
-                        if (q6_parts != 0) {
-                            d.parts_hint = q6_parts;
-                        }
-                    }
-                    // h138/h142: the column-split Q4_0 prefill body folds the
-                    // column tile into dim0 (one item per row block x column
-                    // tile), so it needs a flat index space instead of
-                    // dim1 = n_tok. The same `q4t_split` predicate selected
-                    // the kernel name above -- they must move together.
-                    // h266: the blk128 body's item is a 512-row block.
-                    // h323: the probe's item is (512-row block, ONE column), so
-                    // dim0 = (w_pad/512) * n_tok and dim1 = 1.
-                    d.index_space[0] = q4t_blk128probe
-                                           ? (w_pad / 512) * n_tok
-                                           : (q4t_split
-                                                  ? nrb * ((n_tok + 3) / 4)
-                                                  : (q4_blk128 ? w_pad / 512
-                                                               : nrb * (use_splitk ? split_s : 1u)));
-                    d.index_space[1] = (q4t_split || q4t_blk128probe) ? 1u : n_tok;
-                    // h1312 Round 2: the MUL_MAT's token axis is x->ne[1], not
-                    // index_space[1] (the Q4 column-split body leaves that at 1
-                    // in prefill). Partitions fold only at decode (1).
-                    d.n_tok          = n_tok;
-                    g_graph_n_tok    = n_tok;
-                    if (affine) {
-                        // six operands: activation (q, scale, block sum) then
-                        // weight (codes, scale, min), output last. Q4_K packs
-                        // two codes per byte, Q5_K one per byte.
-                        d.tensors[0] = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
-                        d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
-                        d.tensors[2] = { x_s, { nb, n_tok, 0, 0, 0 }, 4, {} };
-                        d.tensors[3] = { w_q, { n_pad * (q5k ? k : k / 2), 0, 0, 0, 0 }, 1, {} };
-                        d.tensors[4] = { w_d, { n_pad, nb, 0, 0, 0 }, 2, {} };
-                        d.tensors[5] = { w_m, { n_pad, nb, 0, 0, 0 }, 2, {} };
-                        d.tensors[6] = gaudi_tensor_view(dst, l.device_fd());
-                        d.n_inputs   = 6;
-                    } else {
-                        // h155/W-B: the `_bc` seam body reads x_q through a
-                        // 4-byte-element i32 view {K/4, n} (one packed load
-                        // feeds four broadcasts); every other body takes one
-                        // byte per element. Arithmetic is identical.
-                        const size_t qkl   = strlen(d.kernel_name);
-                        const bool   q8_bc = qkl > 3 && strcmp(d.kernel_name + qkl - 3, "_bc") == 0;
-                        if (q4t_blk128probe) {
-                            // h323: the blk128 weight plane + the `_bc` 4-byte
-                            // activation view; the body mints the acc16 low/high
-                            // operands with two lane-parity shuffles.
-                            d.tensors[0] = { x_q, { k / 4, n_tok, 0, 0, 0 }, 4, {} };
-                            d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
-                            d.tensors[2] = { w_q, { w_pad * (k / 2), 0, 0, 0, 0 }, 1, {} };
-                            d.tensors[3] = { w_d, { w_pad, nb, 0, 0, 0 }, 2, {} };
-                            d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
-                            d.n_inputs   = 4;
-                        } else if (q4_blk128) {
-                            // h266: flat packed activation plane (4 x 256 B per
-                            // 32-k block) and a 512-row-padded weight item; the
-                            // body walks both as flat byte addresses.
-                            d.tensors[0] = { x_q_blk, { nb * 1024, n_tok, 0, 0, 0 }, 1, {} };
-                            d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
-                            d.tensors[2] = { w_q, { w_pad * (k / 2), 0, 0, 0, 0 }, 1, {} };
-                            d.tensors[3] = { w_d, { w_pad, nb, 0, 0, 0 }, 2, {} };
-                            d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
-                            d.n_inputs   = 4;
-                        } else if (q8_bc) {
-                            d.tensors[0] = { x_q, { k / 4, n_tok, 0, 0, 0 }, 4, {} };
-                        } else {
-                            d.tensors[0] = { x_q, { k, n_tok, 0, 0, 0 }, 1, {} };
-                        }
-                        if (!q4_blk128 && !q4t_blk128probe) {
-                            d.tensors[1] = { x_d, { nb, n_tok, 0, 0, 0 }, 4, {} };
-                            d.tensors[2] = { w_q, { (q4 || mx || iqx) ? n_pad * (k / 2) : n_pad * k, 0, 0, 0, 0 }, 1, {} };
-                            // MXFP4's block scale is E8M0 (2^(e-128)) and IQ4_XS's
-                            // is the signed d*(ls-32); both live in f32 and the
-                            // kernel loads them directly. Q6_K's scale block is 16
-                            // elements (ggml's sub-scale granularity), not the
-                            // activation quantizer's 32.
-                            d.tensors[3] = { w_d, { n_pad, q6k ? k / 16 : nb, 0, 0, 0 }, (mx || iqx) ? 4u : 2u, {} };
-                        }
-                        if (mx || iqx) {
-                            d.tensors[4] = { lut, { 256, 0, 0, 0, 0 }, 1, {} };
-                            d.tensors[5] = gaudi_tensor_view(dst, l.device_fd());
-                            d.n_inputs   = 5;
-                        } else if (use_splitk) {
-                            d.tensors[4] = { partials_va, { n, split_s, n_tok, 0, 0 }, 4, {} };
-                            d.n_inputs   = 4;
-                        } else {
-                            d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
-                            d.n_inputs   = 4;
-                        }
-                    }
-                    d.n_outputs      = 1;
-                    if (use_splitk) {
-                        // the items exist now, so every TPC can be filled (the
-                        // S7b decode cap was set from a 16-item shape)
-                        d.parts_hint = 24;  // clamped to the launcher's TPC count
-                    }
-                    if (trace) {
-                        fprintf(stderr, "ggml-gaudi: %s trace: launching gemv (items %u, kernel %s)\n",
-                                q4 ? "q4" : "q8", d.index_space[0], d.kernel_name);
-                    }
-                    // D4: gate and up as one launch. h33 extends it to Q4_0
-                    // (the 27B's ffn pair) through GGML_GAUDI_D4_Q4, which is
-                    // DEFAULT OFF since h1088: the fused body is stuck on the
-                    // natural plane (96 cw/8192) where the unfused halves get
-                    // the 51-cw blk128 body, and unfusing measured +5.48 % 27B
-                    // tg64 / +4.52 % 1B tg16 (the table is in d4_q4_on()).
-                    // NOT the reason: the h33 batch-carrier divergence, which
-                    // h38 fixed. Split-K and the >= 4-column token tile have
-                    // their own kernels and stay two-launch.
-                    const bool d4_q4_ok = q4 && !q4_tok && d4_q4_on();
-                    // h104: the affine Q4_K pair. h112 adds the same pair for
-                    // Q5_K (opt-in until its card gate): the >= 4-column
-                    // prefill tile keeps its own two-launch kernel (`*_tok`).
-                    const bool d4_q4k_ok = q4k && !q4k_tok && d4_q4k_on();
-                    const bool d4_q5k_ok = q5k && !q5k_tok && d4_q5k_on();
-                    const bool d4_ok = d4_on() && l.real_device() && !mx && !q6k && !iqx &&
-                                       !use_splitk && !q8_tok && (!q5k || d4_q5k_ok) &&
-                                       (!q4k || d4_q4k_ok) && (!q4 || d4_q4_ok);
-                    if (op_trace_on() && strstr(dst->name, "ffn") != nullptr) {
-                        fprintf(stderr, "[gaudi-d4] cand %s ok %d pairs %d held %d\n", dst->name, (int) d4_ok,
-                                (int) d4_pairs(dst), (int) d4_state.armed);
-                    }
-                    const int d4_h = d4_ok ? d4_half(dst) : 0;
-                    if (d4_h != 0 && d4_pairs(dst)) {
-                        if (affine) {
-                            // affine pair: 11 operands (see d4_launch_fused_q4k)
-                            const bool fused = d4_launch_fused_q4k(l, d4_state, dst, d4_h, x_q, x_d, x_s,
-                                                                   w_q, w_d, w_m, k, n_tok, nb, n_pad, nrb,
-                                                                   q5k, "up+gate");
-                            d4_state.armed = false;
-                            return fused;
-                        }
-                        const uint32_t wq_n = q4 ? n_pad * (k / 2) : n_pad * k;
-                        const bool fused = d4_launch_fused(l, d4_state, dst, d4_h, x_q, x_d, w_q, w_d, k, n_tok,
-                                                           nb, n_pad, nrb, wq_n,
-                                                           q4 ? d4_q4_kernel_name()
-                                                              : d4_q8_kernel_name(),
-                                                           "up+gate");
-                        d4_state.armed = false;
-                        return fused;
-                    }
-                    if (d4_h != 0) {
-                        // hold this launch for one dispatch; the next node is
-                        // either the other half (fuse) or something else (flush
-                        // first, at the dispatch entry)
-                        d4_state           = d4_pending{};
-                        d4_state.armed     = true;
-                        d4_state.half      = d4_h;
-                        d4_state.d         = d;
-                        d4_state.x         = x;
-                        d4_state.w         = w;
-                        d4_state.dst       = dst;
-                        d4_state.n         = n;
-                        d4_state.k         = k;
-                        d4_state.n_tok     = n_tok;
-                        return true;
-                    }
-                    // h89: V+K as one launch. Same one-node hold rule; the
-                    // shipped pair kernel is valid here because V and K share
-                    // the activation, K and the padded row count (the kernel
-                    // derives nrb from wd_a and uses one row0 for both slots).
-                    // Q8_0 plain lanes only: the Q4_0 half is the 27B's, whose
-                    // own fused path has separate guards.
-                    const bool vk_ok = vk_on() && l.real_device() && !q4 && !mx && !q6k && !affine &&
-                                       !iqx && !use_splitk && !q8_tok;
-                    const int vk_h = vk_ok ? vk_half(dst) : 0;
-                    if (vk_h != 0 && vk_pairs(dst)) {
-                        const bool fused = d4_launch_fused(l, vk_state, dst, vk_h, x_q, x_d, w_q, w_d, k, n_tok,
-                                                           nb, n_pad, nrb, n_pad * k,
-                                                           d4_q8_kernel_name(), "v+k");
-                        vk_state.armed = false;
-                        return fused;
-                    }
-                    if (vk_h != 0) {
-                        vk_state           = d4_pending{};
-                        vk_state.armed     = true;
-                        vk_state.half      = vk_h;
-                        vk_state.d         = d;
-                        vk_state.x         = x;
-                        vk_state.w         = w;
-                        vk_state.dst       = dst;
-                        vk_state.n         = n;
-                        vk_state.k         = k;
-                        vk_state.n_tok     = n_tok;
-                        return true;
-                    }
-                    // h481: hold the census's GEMV for its bias-pair ADD. The
-                    // held descriptor keeps the ordinary Q4_0 kernel name: if
-                    // the next node is not the paired ADD, bias_flush launches
-                    // it exactly as the shipped path would. Only the fused
-                    // launch below renames it.
-                    if (gemv_bias_shape) {
-                        bias_state       = bias_pending{};
-                        bias_state.stage = bias_pending::gemv;
-                        bias_state.d     = d;
-                        bias_state.dst   = dst;
-                        bias_state.n     = n;
-                        bias_state.k     = k;
-                        // h1005: pick the fused body by the plane actually held
-                        bias_state.blk128 = blk128_bias_shape;
-                        return true;
-                    }
-                    if (dump_gemv_on()) {
-                        // canary: if the output still holds this after the
-                        // launch, the kernel's store loop never executed
-                        const float canary[8] = { -777.0f, -777.0f, -777.0f, -777.0f,
-                                                  -777.0f, -777.0f, -777.0f, -777.0f };
-                        ggml_backend_tensor_set(dst, canary, 0, sizeof(canary));
-                    }
-                    const int rc = l.launch(d);
-                    if (trace) {
-                        fprintf(stderr, "ggml-gaudi: %s trace: gemv done rc=%d\n", q4 ? "q4" : "q8", rc);
-                    }
-                    if (rc == 0 && use_splitk) {
-                        // K22: sum the S partials into dst. Both launches land in
-                        // the same pass; the pass's address-range dependencies see
-                        // partials as this launch's output and the reduce's input,
-                        // so no drain is needed here.
-                        const ggml::gaudi::gaudi_launch_desc r =
-                            desc_reduce_splitk(l, partials_va, n, split_s, n_tok, dst);
-                        if (trace) {
-                            fprintf(stderr, "ggml-gaudi: q8 trace: reduce launch (items %u)\n", r.index_space[0]);
-                        }
-                        if (l.launch(r) != 0) {
-                            GGML_LOG_ERROR("ggml-gaudi: q8: split-K reduce launch failed\n");
-                            return false;
-                        }
-                    }
-                    if (rc == 0 && dump_gemv_on()) {
-                        // diagnostic oracle: the same dispatch runs under the
-                        // mock (stub) with the same real weights/activations, so
-                        // comparing these lines between card and stub says
-                        // whether the device kernel or the wiring is wrong
-                        l.synchronize();
-                        float v[8] = {};
-                        float xv[4] = {};
-                        ggml_backend_tensor_get(dst, v, 0, sizeof(v));
-                        ggml_backend_tensor_get(dst->src[1], xv, 0, sizeof(xv));
-                        GGML_LOG_INFO("ggml-gaudi: DUMP_GEMV %s [%u x %u, k %u] x: %.6f %.6f %.6f %.6f "
-                                      "| out: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n", dst->name, n,
-                                      n_tok, k, xv[0], xv[1], xv[2], xv[3], v[0], v[1], v[2], v[3], v[4],
-                                      v[5], v[6], v[7]);
-                        if (dump_gemv_hex_on()) {
-                            dump_gemv_hex(dst, v, xv);
-                        }
-                        if (dump_gemv_hash_on()) {
-                            GGML_LOG_INFO("%s", dump_gemv_hash(dst));
-                        }
-                    }
-                    return rc == 0;
-                }
-
-                // K5 (default): 64 output rows in the 64 lanes. Needs a
-                // N-fastest weight copy — the tensor unit will not walk a
-                // non-unit dim0 stride (h4-oracle-notes §6), so the first GEMV
-                // on a weight materialises one (2x device memory for f32).
-                // Falls back to the row-per-item kernel whenever that is not
-                // possible (mock launcher, N % 64 != 0, allocation failure).
-                // GGML_GAUDI_GEMV_LANES=0 forces the old path.
-                {
-                    // OPT-IN while the kernel's per-k broadcast is unresolved:
-                    // v_f32_mov_b does not broadcast (the .tpcasm reuses one
-                    // vector for every MAC), which x==1 hides — see
-                    // h4-oracle-notes §6. Enable with GGML_GAUDI_GEMV_LANES=1
-                    // only for further probing. f32 only: the N-fastest
-                    // repack is an f32 copy.
-                    const bool want = ops_knobs::instance().gemv_lanes();
-                    if (want && n_tok == 1 && w->type == GGML_TYPE_F32 && n >= 64 && (n % 64) == 0 &&
-                        l.device_fd() >= 0) {
-                        const uint64_t repacked = ggml::gaudi::gaudi_gemv_repack(*state.arena, l.device_fd(), w);
-                        if (repacked != 0) {
-                            d.kernel_name    = "ggml_gemv_lanes";
-                            d.index_space[0] = n / 64;
-                            d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
-                            d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
-                            d.tensors[1].device_addr = repacked;
-                            // {N, K} over the N-fastest copy: dim0 (rows) is
-                            // contiguous, so a 64-lane load walks rows
-                            d.tensors[1].dims[0]    = n;
-                            d.tensors[1].dims[1]    = k;
-                            d.tensors[1].strides[0] = 1;
-                            d.tensors[1].strides[1] = n;
-                            d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
-                            d.n_inputs       = 2;
-                            d.n_outputs      = 1;
-                            return l.launch(d) == 0;
-                        }
-                    }
-                }
-
-                // bf16 / f16 weights (H4 Phase 4 / catalogue D1): the H2 bf16
-                // kernel and its f16 twin upconvert the weight row exactly
-                // (convert_{bfloat,half}128_to_float128) and run the same f32
-                // MAC + reduce, so the launch form is unchanged — only the
-                // weight descriptor's element size (2 B -> element-size type 1)
-                // and the load intrinsic differ.
-                if (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16) {
-                    if (n_tok != 1) {
-                        // h133: the f16 token-tile prefill GEMM. The f32
-                        // activation is cast once into scratch (exactly like
-                        // the K3/K15 wide-activation GEMV path), the weight is
-                        // repacked N-fastest once per tensor, and one launch
-                        // covers ceil(N/128) row blocks x ceil(n_tok/8) column
-                        // tiles, 8 MACs per weight load. The shape gates match
-                        // supports_op: N % 128 == 0 (full 128-lane stores),
-                        // n_tok % 8 == 0 (full column tiles).
-                        // GGML_GAUDI_F16_GEMM=1 enables it: the card A/B at
-                        // ce59a1e00 measured the GEMM SLOWER than the CPU
-                        // fallback (1B F16 pp512 363.53 vs 389.77 t/s, -6.75 %),
-                        // so the shipped default is the CPU path. bf16 keeps
-                        // the old decode-only path until its own twin lands.
-                        // Mock/stub runs never take this (real_device()).
-                        const bool f16g_on = ops_knobs::instance().f16_gemm();
-                        const bool f16_gemm = f16g_on && l.real_device() && w->type == GGML_TYPE_F16 &&
-                                              n_tok >= 8 && (n_tok % 8) == 0 && (n % 128) == 0;
-                        if (!f16_gemm) {
-                            // the upconvert kernels carry no token axis
-                            // (supports_op rejects this form; keep the
-                            // dispatcher honest)
-                            return false;
-                        }
-                        static std::atomic<uint32_t> wide_rot{0};
-                        const size_t x16_bytes = (size_t) k * n_tok * 2;
-                        const size_t x16_alloc = (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF;
-                        const uint64_t x16_base = l.scratch(2 * x16_alloc);
-                        const bool      use_hi =
-                            (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
-                        const uint64_t x16_va =
-                            x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
-                        if (x16_va == 0) {
-                            return false;
-                        }
-                        if (!desc_cast_f32_f16(l, x, x16_va, k, n_tok)) {
-                            GGML_LOG_ERROR("ggml-gaudi: f16 GEMM: cast launch failed\n");
-                            return false;
-                        }
-                        const uint64_t w16_va = f16_repack_ensure(*state.arena, l.device_fd(), w);
-                        if (w16_va == 0) {
-                            return false;
-                        }
-                        // 128 output rows per item, K2_N = 8 columns per item
-                        return desc_gemm_f16_wide_tok(l, x16_va, w16_va, dst, k, n_tok, n);
-                    }
-                    // K3/K15 (measured 2026-10-31): a 16-bit ACTIVATION turns
-                    // the per-row upconvert + 2 f32 MACs into one
-                    // v_bf16/f16_mac_acc32_b (128 MACs, f32 accumulate) and 3
-                    // loads into 2 -- 699.4 -> 404.5 us at m=4096/k=14336/6
-                    // parts, 416.7 -> 250.8 at 12 parts (1.66-1.73x). The
-                    // activation is cast once into scratch (K/128 work items
-                    // against the GEMV's N rows), so the GEMV never re-pays it.
-                    // Numerics: bf16 activation NMSE 3.2e-6 / f16 3.0e-8 at
-                    // k=14336 against the MUL_MAT gate's 5e-4.
-                    // GGML_GAUDI_WIDE_ACT=0 restores the upconvert kernels (the
-                    // A/B). Default on for a real TPC device only: the mock
-                    // launcher CPU-computes a fixed kernel set and has neither
-                    // the cast nor the wide bodies, and its device_fd() is the
-                    // fake device's, so the discriminator is real_device().
-                    const bool f16w     = w->type == GGML_TYPE_F16;
-                    bool       wide_act = l.real_device() && ops_knobs::instance().wide_act();
-                    if (wide_act) {
-                        // double-buffered like the quantizer: with S18's pass
-                        // overlap the next op's cast can be in flight while this
-                        // GEMV still reads the previous slot.
-                        static std::atomic<uint32_t> wide_rot{0};
-                        const size_t x16_bytes = (size_t) k * n_tok * 2;
-                        const size_t x16_alloc = (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF;
-                        const uint64_t x16_base  = l.scratch(2 * x16_alloc);
-                        const bool     use_hi =
-                            (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
-                        const uint64_t x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
-                        if (x16_va == 0) {
-                            wide_act = false;  // no scratch: fall back to upconvert
-                        } else {
-                            if (!desc_cast_wide_act(l, f16w ? "ggml_cast_f32_to_f16" : "ggml_cast_f32_to_bf16",
-                                                    x, x16_va, k, n_tok)) {
-                                GGML_LOG_ERROR("ggml-gaudi: cast: launch failed\n");
-                                return false;
-                            }
-                            return desc_gemv_wide_act(l, f16w ? "ggml_gemv_f16a" : "ggml_gemv_bf16a",
-                                                      x16_va, w, dst, k, n_tok, n);
-                        }
-                    }
-                    return desc_gemv_upconvert(l, w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16",
-                                               x, w, dst, n);
-                }
-
-                // h73 item 0: f32 token tile. The shipped body runs its k loop
-                // inside the column loop and the launcher partitions only dim0,
-                // so every work item re-reads the whole weight plane per token
-                // prefill. GGML_GAUDI_F32_KERNEL names a variant through this
-                // same dispatch path (the loader maps the name to
-                // kernels/<name>.o): ggml_gemv_f32_tok4 (the shipping shape, four
-                // columns share each weight load) or ggml_gemv_f32_tok2 (the
-                // low-pressure control). Empty/unset = the shipped untiled call,
-                // byte-identical. Below 2 columns a tile would re-read the one
-                // real column K2_TOK times, so decode never takes it. The mock
-                // launcher CPU-computes a fixed kernel set and knows neither
-                // body, so the discriminator is real_device().
-                if (l.real_device() && w->type == GGML_TYPE_F32 && n_tok >= 2) {
-                    // read once in the knob table (h31's seam cache)
-                    const char * const f32k_env = ops_knobs::instance().f32_kernel();
-                    if (f32k_env != nullptr && f32k_env[0] != '\0' && strcmp(f32k_env, "0") != 0) {
-                        // dim1 is COLUMNS, not tiles: dispatch and simulation use
-                        // the same index space as the shipped f32 GEMV, and the
-                        // kernel advances its own c0 loop by K2_TOK.
-                        return desc_gemv_f32_tok(
-                            l, strcmp(f32k_env, "1") == 0 ? "ggml_gemv_f32_tok4" : f32k_env,
-                            x, w, dst, n, n_tok);
-                    }
-                }
-
-                // R rows per work item is a decode-only form: the block kernel
-                // has no token axis, so a batched launch stays at R = 1.
-                uint32_t rows = 1;
-                if (n_tok == 1) {
-                    rows = ops_knobs::instance().tpc_rows();
-                }
-
-                d.kernel_name    = gemv_kernel_name(rows);
-                d.index_space[0] = (n + rows - 1) / rows;
-                d.index_space[1] = n_tok;
-                d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
-                d.tensors[1]     = gaudi_tensor_view(w, l.device_fd());
-                if (rows > 1) {
-                    // the block kernel reads N from the weight descriptor to
-                    // bound its tail rows: keep dim1 declared even when N == 1
-                    // (the backend otherwise trims a {K,1} weight to 1-D)
-                    d.tensors[1].dims[1] = n;
-                }
-                d.tensors[2]     = gaudi_tensor_view(dst, l.device_fd());
-                d.n_inputs       = 2;
-                d.n_outputs      = 1;
-
-                return l.launch(d) == 0;
-            }
+            // Moved out of the switch: see gaudi_compute_mul_mat above.
+            return gaudi_compute_mul_mat(l, dst, state);
         case GGML_OP_SSM_CONV:
             {
                 // h1180: depthwise 1-D conv, f32, d_conv == 4 (the supports_op
