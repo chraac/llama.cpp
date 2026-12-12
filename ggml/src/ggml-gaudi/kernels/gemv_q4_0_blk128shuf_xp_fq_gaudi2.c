@@ -27,8 +27,9 @@
 //   bytes 8..11, 72..75, 136..139, 200..203 of every vector (the xp format,
 //   which the reader's one-shuffle broadcast reads).
 //
-// LOCAL MEMORY: pass 1 leaves B x 1024 B in the TPC's vector local memory --
-// 160 KB at K = 5120, 544 KB at K = 17408. That is deliberate, not a spill
+// LOCAL MEMORY: pass 1 leaves FQ_PLANE_BASE + B x 1024 B in the TPC's vector
+// local memory -- 164 KB at K = 5120, 548 KB at K = 17408, both over the
+// 80 KB the card holds (h1348); it fits up to K = 2048 (69.6 KB). That is deliberate, not a spill
 // (the compiler reports 0 B spilled), and its size is NOT verified on the
 // card.
 //
@@ -47,6 +48,11 @@
 // drives it yet). It is never selected by a shipped dispatch.
 
 #include "sync_gaudi2.h"
+
+// h1348: the plane starts above the first 256 B of local memory, which the
+// LUT reciprocal clobbers (measured with vlm_size_probe: the vector at
+// offset 0 reads back as a constant, every other vector is exact).
+#define FQ_PLANE_BASE 4096
 
 void main(tensor x, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
@@ -84,7 +90,9 @@ void main(tensor x, tensor w_q, tensor w_d, tensor output, tensor mailbox, tenso
             const float64 xv = v_f32_ld_tnsr_b((int5) { b * 32, c, 0, 0, 0 }, x);
             const float64 xh = v_f32_ld_tnsr_b((int5) { b * 32 + 16, c, 0, 0, 0 }, x);
             float64       m  = v_f32_max_b(v_f32_abs_b(xv), v_f32_abs_b(xh));
-            m = v_f32_max_b(m, v_f32_shuffle_b(m, (uchar256) 0xA0, 0, m));
+            // h1348: the first step is element 8 of the 16-lane group (0x88). 0xA0 was
+            // element 0 with bit 5 set, so the tree reduced 8 lanes, not 16.
+            m = v_f32_max_b(m, v_f32_shuffle_b(m, (uchar256) 0x88, 0, m));
             m = v_f32_max_b(m, v_f32_shuffle_b(m, (uchar256) 0x84, 0, m));
             m = v_f32_max_b(m, v_f32_shuffle_b(m, (uchar256) 0x82, 0, m));
             m = v_f32_max_b(m, v_f32_shuffle_b(m, (uchar256) 0x81, 0, m));
@@ -104,7 +112,7 @@ void main(tensor x, tensor w_q, tensor w_d, tensor output, tensor mailbox, tenso
             // group, the block's f32 scale in bytes 8..11 (the reader
             // broadcasts it with one shuffle)
             const char256 sp = v_i8_and_b((char256) d, dead07);
-            const int     xa = b * 1024;
+            const int     xa = FQ_PLANE_BASE + b * 1024;
             v_i8_st_l_v(xa, v_i8_or_b(v_i8_and_b(v_i8_shuffle_b(src, pk0, 0, (char256) 0), keep07), sp));
             v_i8_st_l_v(xa + 256, v_i8_or_b(v_i8_and_b(v_i8_shuffle_b(src, v_u8_add_b(pk0, (uchar256) 8), 0, (char256) 0), keep07), sp));
             v_i8_st_l_v(xa + 512, v_i8_or_b(v_i8_and_b(v_i8_shuffle_b(src, v_u8_add_b(pk0, (uchar256) 16), 0, (char256) 0), keep07), sp));
@@ -162,7 +170,7 @@ void main(tensor x, tensor w_q, tensor w_d, tensor output, tensor mailbox, tenso
                 {
                     // the plane vectors the shipped reader loads from x_q; here
                     // from local memory, where pass 1 left the column's blocks
-                    const int      xa  = b * 1024 + 512 * c0;
+                    const int      xa  = FQ_PLANE_BASE + b * 1024 + 512 * c0;
                     const char256  xv0 = v_i8_ld_l_v_b(xa);
                     const char256  xv1 = v_i8_ld_l_v_b(xa + 256);
                     // the shipped reader's in-plane scale broadcast

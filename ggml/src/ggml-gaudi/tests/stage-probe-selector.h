@@ -20,6 +20,10 @@ enum class Body {
     Shuf,      // gemv_q4_0_blk128shuf_xr (the reader-only shipped body)
     Bias,      // gemv_q4_0_blk128bias_xr (the fused GEMV+ADD reader-only body)
     Xdrow,     // xdrow_blk128 (the h1237 item 1 lane-order witness)
+    Vlm,       // vlm_size_probe (h1348 Item 1: the vector local memory size probe)
+    Xp,        // gemv_q4_0_blk128shuf_xp on the rung's own stuffed plane (h1348 baseline)
+    Chain,     // quantize_q8_1_pack_xp, then gemv_q4_0_blk128shuf_xp, on one f32 activation (h1348)
+    Fq,        // gemv_q4_0_blk128shuf_xp_fqc, the fused body, on the same activation (h1348)
 };
 
 // Parse GAUDI_STAGE_BODY. Empty/null is refused: the old "empty == stage 0"
@@ -32,6 +36,10 @@ inline Body parse(const char * s) {
     if (std::strcmp(s, "shuf")  == 0) { return Body::Shuf;  }
     if (std::strcmp(s, "bias")  == 0) { return Body::Bias;  }
     if (std::strcmp(s, "xdrow") == 0) { return Body::Xdrow; }
+    if (std::strcmp(s, "vlm")   == 0) { return Body::Vlm;   }
+    if (std::strcmp(s, "xp")    == 0) { return Body::Xp;    }
+    if (std::strcmp(s, "chain") == 0) { return Body::Chain; }
+    if (std::strcmp(s, "fq")    == 0) { return Body::Fq;    }
     return Body::Invalid;   // "stage", "half", "0", "5", ...: retired at h1265
 }
 

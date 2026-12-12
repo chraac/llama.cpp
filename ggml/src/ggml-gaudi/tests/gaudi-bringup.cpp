@@ -9313,6 +9313,21 @@ int rung_stage_probe() {
     // h1237 item 1: the lane-order witness (xdrow_blk128), loaded by name like
     // the staged probes. It reads only x_d and dumps XDROW_OUT_FLOATS f32.
     const bool   body_xdrow = body == gaudi_stage_probe::Body::Xdrow;
+    // h1348 Item 1: the vector local memory size probe (vlm_size_probe). One
+    // work item; it stores the staged x_d pattern into local memory and
+    // reloads it. Its window is GAUDI_STAGE_VLM_KB (four 256-B vectors per KB).
+    const bool   body_vlm   = body == gaudi_stage_probe::Body::Vlm;
+    // h1348: the fused quantizer + GEMV gate's three arms. xp is the shipped
+    // in-plane reader on the rung's own stuffed plane (the rung's baseline);
+    // chain is the product's two dispatches on one f32 activation (the
+    // producer, then the reader); fq is the fused body on the same activation.
+    const bool   body_xp    = body == gaudi_stage_probe::Body::Xp;
+    const bool   body_chain = body == gaudi_stage_probe::Body::Chain;
+    const bool   body_fq    = body == gaudi_stage_probe::Body::Fq;
+    const bool   body_fused = body_chain || body_fq;                 // takes the f32 activation
+    const bool   body_gemv  = body_real || body_xp || body_fused;    // stores the {w_pad,1} f32 output
+    const uint64_t vlm_kb   = body_vlm ? stage_env_u64("GAUDI_STAGE_VLM_KB", 4) : 0;
+    const uint64_t vlm_nvec = vlm_kb * 4;
     const uint64_t work_items = (uint64_t) items;
     if (k == 0 || k % 32 != 0 || items == 0 || runs == 0) {
         printf("[STAGE FAIL] bad shape k=%u (%%32) items=%u runs=%u\n", k, items, runs);
@@ -9320,9 +9335,13 @@ int rung_stage_probe() {
     }
     const uint64_t nb       = k / 32;                 // 32-k blocks
     const uint64_t w_pad    = (uint64_t) items * 512; // 512-row padded rows
-    const uint64_t wq_bytes = w_pad * (k / 2);        // blk128 weight plane
-    const uint64_t wd_bytes = w_pad * nb * 2;         // f16 scales
-    const uint64_t xq_bytes = nb * 1024;              // packed activation plane
+    // h1348 Item 1: the local-memory probe touches only x_d (the pattern it
+    // stores) and its 192-float output; the other three buffers are bound
+    // because the rung's descriptor carries five tensors, so they are sized at
+    // 1 KiB. Nothing below may assume nb*1024 for them on that arm.
+    const uint64_t wq_bytes = body_vlm ? 1024 : w_pad * (k / 2);   // blk128 weight plane
+    const uint64_t wd_bytes = body_vlm ? 1024 : w_pad * nb * 2;    // f16 scales
+    const uint64_t xq_bytes = body_vlm ? 1024 : nb * 1024;         // packed activation plane
     // x_d is one f32 per 32-k block; stage 4 reads it through a 64-lane
     // v_f32_ld_g at {b,c}, so allocate 64 lanes of slack past the last block.
     // h1239 item 1: the bias arm sizes x_d EXACTLY nb*4 (no slack) and puts
@@ -9331,7 +9350,7 @@ int rung_stage_probe() {
     // b = nb-1, the xr body's 64-lane tensor read of the last group -- lands
     // in the bias's first floats instead of slack: the production over-read
     // (the real x_d is a page-rounded sub-range) is TESTED, not hidden.
-    const uint64_t xd_bytes   = body_bias ? nb * 4 : (nb + 64) * 4;   // activation scales (+slack)
+    const uint64_t xd_bytes   = body_vlm ? vlm_nvec * 256 : body_bias ? nb * 4 : (nb + 64) * 4;   // activation scales (+slack)
     const uint64_t bias_bytes = body_bias ? w_pad * 4 : 0;            // the fused body's ADD bias {w_pad} f32
     // h1237 item 1: the witness reads the 64 f32 at x_d[64*G .. 64*G+63] and the
     // readback expects them from the HOST buffer (the 1 MiB-capped pattern the
@@ -9349,7 +9368,8 @@ int rung_stage_probe() {
     // stage 4 stores the body's f32 output {w_pad, 1} (w_pad*4 B); stages
     // 2/3/5/6/7 store one float64 digest per item (items*64 f32 = items*256 B);
     // stages 0/1 a byte digest. Only stage 4 takes the body's {w_pad, 1} size.
-    const uint64_t out_bytes = (stage == 4 || body_real) ? w_pad * 4
+    const uint64_t out_bytes = body_vlm ? vlm_nvec * 256
+                           : (stage == 4 || body_gemv) ? w_pad * 4
                            : body_xdrow ? (uint64_t) XDROW_OUT_FLOATS * 4
                                         : (uint64_t) items * 256;
     if (wq_bytes > 0xFFFFFFFFull) {
@@ -9394,7 +9414,7 @@ int rung_stage_probe() {
     // SEPARATE allocations could never put the next buffer past x_d's end.
     // Knob off, bias_bytes is 0 and every size is today's.
     const uint64_t sizes[5] = { xq_bytes, xd_bytes + bias_bytes, wq_bytes, wd_bytes, out_bytes };
-    uint64_t       va[6]    = { 0, 0, 0, 0, 0, 0 };
+    uint64_t       va[7]    = { 0, 0, 0, 0, 0, 0, 0 };
     for (int i = 0; i < 5; i++) {
         const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
         va[i]            = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
@@ -9406,6 +9426,17 @@ int rung_stage_probe() {
     }
     if (body_bias) {
         va[5] = va[1] + xd_bytes;   // h1239: the bias begins where x_d (nb*4 B) ends
+    }
+    if (body_fused) {
+        // h1348: the f32 activation {k, 1} and, right behind it in the same
+        // allocation, the k code bytes the producer writes (chain only).
+        const uint64_t h = hlthunk_device_memory_alloc(fd, (uint64_t) k * 5, 0, true, false);
+        va[6]            = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+        if (va[6] == 0) {
+            printf("[STAGE FAIL] DRAM alloc 6 (x, %u B)\n", k * 5);
+            hlthunk_close(fd);
+            return 1;
+        }
     }
 
     // deterministic planes: w_q = (i & 0x7F) + 1 (nonzero, so the int8 add
@@ -9428,7 +9459,7 @@ int rung_stage_probe() {
     // v_f32_shuffle_b instead of a per-block v_f32_ld_g. Default 0 keeps
     // today's synthetic activation bytes byte-for-byte; the x_d plane is only
     // filled for a real body, so the knob is inert otherwise.
-    const bool xdip = stage_env_u64("GAUDI_STAGE_XD_IN_PLANE", 0) != 0 && body_real;
+    const bool xdip = stage_env_u64("GAUDI_STAGE_XD_IN_PLANE", 0) != 0 && (body_real || body_xp);
     float      xdip_p0 = 0.0f, xdip_x0 = 0.0f, xdip_pn = 0.0f, xdip_xn = 0.0f;
     // h1237 item 0: GAUDI_STAGE_XD_PATTERN=1 REPLACES the 16-periodic x_d host
     // pattern (0.5 + 0.0625*(i & 0xF): x_d[16] == x_d[0], so a group-relative
@@ -9444,6 +9475,9 @@ int rung_stage_probe() {
     // h1237 item 1: the witness readback's expected values come from the SAME
     // host bytes that were uploaded (kept past the staging scope below)
     std::vector<float> xd_host;
+    // h1348 Item 1: the local-memory probe's expected values come from the
+    // SAME host bytes it stages (kept past the staging scope below).
+    std::vector<float> vlm_host;
     // h1239 item 1: the bias samples the verify line prints (bias[0..3] and
     // bias[w_pad-1]); all zero unless the bias arm staged the vector
     float      bias_v[5]   = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
@@ -9453,7 +9487,8 @@ int rung_stage_probe() {
         // replicated 32x). Built over the whole (per-token) plane so stage 3
         // reads the addresses the dispatch would.
         std::vector<uint8_t> xq((size_t) xq_bytes);
-        for (uint64_t bb = 0; bb < nb; bb++) {
+        // h1348 Item 1: the probe's x_q is a bound 1 KiB buffer, not a plane.
+        for (uint64_t bb = 0; bb < (body_vlm ? 0 : nb); bb++) {
             for (int j = 0; j < 4; j++) {
                 for (int l = 0; l < 256; l++) {
                     xq[(size_t) (bb * 1024 + j * 256 + l)] =
@@ -9483,6 +9518,17 @@ int rung_stage_probe() {
             for (size_t i = 0; i < xn; i++) {
                 xf[i] = 0.5f + 0.0625f * (float) (i & 0xF);   // varied, all positive
             }
+        }
+        // h1348 Item 1: the local-memory probe's pattern. Every element differs
+        // across the window (period 9973 > 5120 = the largest window in floats),
+        // so a wrapped or aliased vector changes the XOR the body returns.
+        if (body_vlm) {
+            float * xf = reinterpret_cast<float *>(xd.data());
+            const size_t xn = xd.size() / sizeof(float);
+            for (size_t i = 0; i < xn; i++) {
+                xf[i] = 0.5f + 0.001f * (float) (i % 9973);
+            }
+            vlm_host.assign(xf, xf + xn);
         }
         // h1237 item 0: the non-periodic overwrite, placed BEFORE the h1233
         // stuffing so that path copies the same values. Purely additive: with
@@ -9566,6 +9612,42 @@ int rung_stage_probe() {
                 return 1;
             }
         }
+        if (body_fused) {
+            // h1348: the f32 activation. The default pattern is varied and
+            // mixed-sign; GAUDI_STAGE_X_EDGE=1 puts the contract's edge cases
+            // in the first blocks: ties at .5 (block 0, amax = 63 * 0.125 so
+            // the scale is exactly 0.125), an all-zero block, a tiny amax, and
+            // a block with one element.
+            std::vector<float> xf((size_t) k);
+            for (uint32_t i = 0; i < k; i++) {
+                xf[i] = ((int) ((i * 37u + 11u) % 101u) - 50) * 0.01f;
+            }
+            if (stage_env_u64("GAUDI_STAGE_X_EDGE", 0) != 0) {
+                const float d = 0.125f;
+                const float tie[8] = { 1.5f * d, 2.5f * d, 3.5f * d, -1.5f * d, 0.5f * d, 4.5f * d, -2.5f * d, 63.0f * d };
+                for (int j = 0; j < 8; j++) {
+                    xf[j] = tie[j];
+                }
+                if (k >= 64) {
+                    for (uint32_t i = 32; i < 64; i++) {
+                        xf[i] = 0.0f;
+                    }
+                }
+                if (k >= 128) {
+                    for (uint32_t i = 64; i < 128; i++) {
+                        xf[i] = 0.0f;
+                    }
+                    xf[64] = 1.0e-30f;
+                    xf[69] = -1.0e-30f;
+                    xf[96] = 0.25f;
+                }
+            }
+            if (!s.copy_h2d_direct(va[6], xf.data(), xf.size() * sizeof(float))) {
+                printf("[STAGE FAIL] staging x\n");
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
     }
 
     launcher * l = create_hlthunk_launcher(fd);
@@ -9580,6 +9662,10 @@ int rung_stage_probe() {
     // (shuf/bias) and the xdrow witness. The staged and half bodies were retired.
     d.kernel_name    = body_shuf ? "gemv_q4_0_blk128shuf_xr"  // the reader-only 512-row body
                      : body_bias ? "gemv_q4_0_blk128bias_xr"  // the fused GEMV+ADD reader-only body
+                     : body_vlm  ? "vlm_size_probe"           // h1348 Item 1: the local-memory size probe
+                     : body_xp    ? "gemv_q4_0_blk128shuf_xp"     // h1348: the shipped in-plane reader (baseline)
+                     : body_chain ? "gemv_q4_0_blk128shuf_xp"     // h1348: the reader; the producer runs first
+                     : body_fq    ? "gemv_q4_0_blk128shuf_xp_fq"  // h1348: the fused body (plane in local memory)
                                  : "xdrow_blk128";            // h1237 item 1: the lane-order witness
     d.index_space[0] = (uint32_t) work_items; // 512-row blocks (shuf/bias) or the 1-item xdrow
     d.index_space[1] = 1;       // n_tok = 1
@@ -9610,6 +9696,41 @@ int rung_stage_probe() {
     }
     d.n_inputs       = 4;
     d.n_outputs      = 1;
+    if (body_vlm) {
+        // h1348 Item 1: ONE work item; nvec rides on x_d's dim1 as nvec + 1
+        // (the xdrow form), dim0 is the pattern's length in floats.
+        d.index_space[0] = 1;
+        d.tensors[0]     = { va[0], { 1024, 1, 0, 0, 0 }, 1, {} };
+        d.tensors[1]     = { va[1], { (uint32_t) (vlm_nvec * 64), (uint32_t) vlm_nvec + 1, 0, 0, 0 }, 4, {} };
+        d.tensors[2]     = { va[2], { 1024, 0, 0, 0, 0 }, 1, {} };
+        d.tensors[3]     = { va[3], { 512, 1, 0, 0, 0 }, 2, {} };
+        d.tensors[4]     = { va[4], { (uint32_t) (vlm_nvec * 64), 1, 0, 0, 0 }, 4, {} };
+        d.tensors[5]     = { va[0], { 64, 1, 0, 0, 0 }, 4, {} };   // the reciprocal accumulator
+        d.n_outputs      = 2;
+    }
+    if (body_fq) {
+        // h1348: the fused body's operands are the activation, the weights and
+        // the output (the product dispatch's tensor list, minus the plane).
+        d.tensors[0] = { va[6], { k, 1, 0, 0, 0 }, 4, {} };
+        d.tensors[1] = { va[2], { (uint32_t) wq_bytes, 0, 0, 0, 0 }, 1, {} };
+        d.tensors[2] = { va[3], { (uint32_t) w_pad, (uint32_t) nb, 0, 0, 0 }, 2, {} };
+        d.tensors[3] = { va[4], { (uint32_t) w_pad, 1, 0, 0, 0 }, 4, {} };
+        d.n_inputs   = 3;
+    }
+    gaudi_launch_desc qd = {};
+    if (body_chain) {
+        // h1348: the producer as the product launches it (gaudi-ops.cpp:3790-
+        // 3817): one input, three outputs (codes, scales, the packed plane).
+        qd.kernel_name    = "quantize_q8_1_pack_xp";
+        qd.index_space[0] = (uint32_t) ((nb + 7) / 8);
+        qd.index_space[1] = 1;
+        qd.tensors[0]     = { va[6], { k, 1, 0, 0, 0 }, 4, {} };
+        qd.tensors[1]     = { va[6] + (uint64_t) k * 4, { k, 1, 0, 0, 0 }, 1, {} };
+        qd.tensors[2]     = { va[1], { (uint32_t) nb, 1, 0, 0, 0 }, 4, {} };
+        qd.tensors[3]     = { va[0], { (uint32_t) xq_bytes, 1, 0, 0, 0 }, 1, {} };
+        qd.n_inputs       = 1;
+        qd.n_outputs      = 3;
+    }
     if (body_bias) {
         // h1239 item 1: the fused body's operand order is the production
         // dispatch's (gaudi-ops.cpp bias_flush / the ADD case: tensors[4] =
@@ -9643,7 +9764,8 @@ int rung_stage_probe() {
            " xd-in-plane=%d xd-pattern=%d"
            " | w_q %.2f MB (weights), x_q %.2f MB (+%.1f%%), w_d-read %.2f MB (+%.1f%%),"
            " x_d-read %.3f MB | reads %.2f MB\n",
-           body_xdrow ? "xdrow" : body_shuf ? "shuf" : "bias", d.kernel_name,
+           body_vlm ? "vlm" : body_xdrow ? "xdrow" : body_shuf ? "shuf" : body_bias ? "bias"
+           : body_xp ? "xp" : body_chain ? "chain" : body_fq ? "fq" : "?", d.kernel_name,
            stage, k, items, (unsigned long long) work_items, (unsigned long long) nb,
            parts, mask, runs, warm, (int) xdip, (int) xdpat,
            (double) wq_bytes / 1e6, (double) act_bytes / 1e6,
@@ -9682,7 +9804,17 @@ int rung_stage_probe() {
     }
 
     for (uint32_t i = 0; i < warm; i++) {
-        if (l->launch(d) != 0) {
+        int wrc = 0;
+        if (body_chain) {
+            wrc = l->launch(qd);
+            if (wrc == 0) {
+                wrc = l->synchronize();
+            }
+        }
+        if (wrc == 0) {
+            wrc = l->launch(d);
+        }
+        if (wrc != 0) {
             printf("[STAGE FAIL] warmup launch %u\n", i);
             delete l;
             hlthunk_close(fd);
@@ -9706,7 +9838,16 @@ int rung_stage_probe() {
     std::vector<double> us(runs);
     for (uint32_t i = 0; i < runs; i++) {
         const auto t0 = std::chrono::steady_clock::now();
-        const int  rc = l->launch(d);
+        int rc = 0;
+        if (body_chain) {
+            rc = l->launch(qd);
+            if (rc == 0) {
+                rc = l->synchronize();
+            }
+        }
+        if (rc == 0) {
+            rc = l->launch(d);
+        }
         const auto t1 = std::chrono::steady_clock::now();
         if (rc != 0) {
             printf("[STAGE FAIL] timed launch %u\n", i);
@@ -9761,6 +9902,57 @@ int rung_stage_probe() {
                        c, (unsigned) n, bits, out[idx], xd_host[(size_t) (g0 + n)], bits == ebits ? 1 : 0);
             }
         }
+    }
+
+    // h1348 Item 1: the local-memory probe's readback. output[64*i .. 64*i+63]
+    // is vector i as it read back from local memory after every store; each is
+    // compared here with the bytes that were staged, so a wrapped, aliased or
+    // dropped vector names itself. acc_out[0..63] is the reciprocal accumulator
+    // (kept only so the lookup cannot be optimized away).
+    if (body_vlm) {
+        std::vector<uint8_t> buf((size_t) vlm_nvec * 256);
+        std::vector<uint8_t> abuf(256);
+        if (!s.copy_d2h_direct(buf.data(), va[4], buf.size()) || !s.copy_d2h_direct(abuf.data(), va[0], abuf.size())) {
+            printf("[STAGE FAIL] vlm readback\n");
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        const float * out = reinterpret_cast<const float *>(buf.data());
+        const float * acc = reinterpret_cast<const float *>(abuf.data());
+        uint64_t vec_ok = 0;
+        int64_t  first_bad = -1;
+        int      bad_lanes = 0;
+        for (uint64_t i = 0; i < vlm_nvec; i++) {
+            bool ok = true;
+            for (int l = 0; l < 64; l++) {
+                uint32_t got = 0, want = 0;
+                std::memcpy(&got, &out[64 * i + (uint64_t) l], 4);
+                std::memcpy(&want, &vlm_host[(size_t) (64 * i + (uint64_t) l)], 4);
+                if (got != want) {
+                    ok = false;
+                    bad_lanes++;
+                }
+            }
+            if (ok) {
+                vec_ok++;
+            } else if (first_bad < 0) {
+                first_bad = (int64_t) i;
+            }
+        }
+        int acc_finite = 0;
+        for (int l = 0; l < 64; l++) {
+            const float a = acc[l];
+            if (a == a && a > -3.0e38f && a < 3.0e38f) {
+                acc_finite++;
+            }
+        }
+        const bool holds = vec_ok == vlm_nvec;
+        printf("[STAGE] vlm kb=%llu nvec=%llu bytes=%llu vec_ok=%llu/%llu first_bad_vec=%lld bad_lanes=%d acc_finite=%d/64\n",
+               (unsigned long long) vlm_kb, (unsigned long long) vlm_nvec,
+               (unsigned long long) (vlm_nvec * 256), (unsigned long long) vec_ok,
+               (unsigned long long) vlm_nvec, (long long) first_bad, bad_lanes, acc_finite);
+        printf("[STAGE] vlm verdict: %s\n", holds ? "HOLDS" : "DOES NOT HOLD");
     }
 
     // h1064 item 3: dump the f32 output for an off-line bitwise diff. Guarded by

@@ -430,6 +430,10 @@ set(ELF_MANIFEST_ROWS
     # Card-only, loaded by name from the stage_probe rung (GAUDI_STAGE_BODY=
     # xdrow, kernels/tests/); no glue blob, no sim test -- the stage probe shape.
     "xdrow_blk128|1|0|-||-1||||1"
+    # h1348 Item 1: the vector local memory size probe. Card-only, loaded by
+    # name from the stage_probe rung (GAUDI_STAGE_BODY=vlm, kernels/tests/); no
+    # glue blob, no sim test -- the stage probe shape.
+    "vlm_size_probe|1|0|-||-1||||1"
 )
 
 # ENV_UNFORWARDED_OK -- the classification half of place 9 (P9), h231.
