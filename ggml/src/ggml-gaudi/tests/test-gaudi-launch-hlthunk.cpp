@@ -263,6 +263,16 @@ TEST(GaudiLaunchBuild, SyncTagFoldsWithoutChangingTheOperandPack) {
     }
 }
 
+// h1357: flush_pass() is the claim's pass-isolation hook. Its default must be a
+// no-op so a launcher with no pending pass (the mock, or this inert one) keeps
+// every non-batch path unchanged: the claim asks it before its cast and after
+// its trim, and a mock that answered non-zero would make the claim fall back.
+TEST(GaudiLaunchBuild, FlushPassDefaultIsAnInertZero) {
+    inert_launcher l;
+    EXPECT_EQ(l.flush_pass(), 0);
+    EXPECT_EQ(l.flush_pass(), 0) << "the default flush must stay side-effect free";
+}
+
 // The kernel .text upload is the one LIN_DMA a launch path is not allowed to
 // confuse with the CB staging copy; identify it by the ELF's text size so the
 // staging assertion stays exact as the image is packed smaller (GGML_GAUDI_

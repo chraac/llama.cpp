@@ -3389,6 +3389,16 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // queued at the cast's anchor with NO drain and NO poll, and the widen/trim
     // follow it as ordinary lists. Otherwise this is the shipped path unchanged.
     const bool merged = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
+    // h1357: the claimed op gets a pass of its own. A real decode pass carries
+    // many TPC lists; with this MME folded in it exceeds the one-256-B-chunk
+    // scheduler-program limit and the merged path refuses the whole pass. Flush
+    // whatever the graph built so far (it is always correct, it costs a submit +
+    // wait) so the cast, MME, widen and trim below form a small pass by
+    // themselves. This must precede the cast launch and the queue.
+    if (merged && l.flush_pass() != 0) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: pass flush before the claim failed\n");
+        return false;
+    }
     // h1337 Item 3: under the knob the cast is the producer of the chain. It
     // adds 1 into dcore0 SOB 0x401 (the object the two cast->MME monitors
     // watch), and runs on one TPC engine so the increment is exactly 1.
@@ -3519,10 +3529,16 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // the MME-object monitors credit when the MME completes. It runs on one TPC
     // engine (the trim follows on the same engine's FIFO order).
     if (merged && !gaudi_launcher_mme_fence_widen(l)) {
+        // h1357: the queued MME is already in the launcher; drop it or a later
+        // pass would fold in an abandoned dispatch at the wrong anchor.
+        gaudi_launcher_clear_pending_mme(l);
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: widen fence not armed\n");
         return false;
     }
     if (!desc_cast_f16_to_f32(l, c_va, d32_va, n, n_tok, merged ? 1u : 0u)) {
+        if (merged) {
+            gaudi_launcher_clear_pending_mme(l);
+        }
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: device C widen failed\n");
         return false;
     }
@@ -3540,9 +3556,20 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         cd.n_tok      = n_tok;             // this copy's token count: decode folds, prefill does not
         cd.parts_hint = merged ? 1u : 0u;  // h1337 Item 3: the widen's engine (FIFO order)
         if (l.launch(cd) != 0) {
+            if (merged) {
+                gaudi_launcher_clear_pending_mme(l);
+            }
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: C trim copy failed\n");
             return false;
         }
+    }
+    // h1357: close the claim's own pass (cast + MME + widen + trim) so the
+    // graph's next op starts a fresh one. A failed flush is a real failure: the
+    // MME may or may not have been consumed, so clear it as on the paths above.
+    if (merged && l.flush_pass() != 0) {
+        gaudi_launcher_clear_pending_mme(l);
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: pass flush after the claim failed\n");
+        return false;
     }
     if (merged) {
         GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s in-pass (A 0x%llx B 0x%llx C 0x%llx)\n", dst->name,

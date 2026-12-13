@@ -229,6 +229,14 @@ class launcher {
     // Default: the full synchronize() (the shipped path, byte-identical).
     virtual int drain_claim_cast() { return synchronize(); }
 
+    // h1357: close the pass being built and submit it. The MME claim calls this
+    // before its cast and again after its trim so the claimed op rides a pass of
+    // its own: a real decode pass (26 TPC lists) plus the MME would exceed the
+    // one-256-B-chunk scheduler-program limit, and the merged path refuses such
+    // a pass rather than spanning chunks. A launcher with no pending pass (the
+    // mock) returns 0, so every non-batch path is unchanged.
+    virtual int flush_pass() { return 0; }
+
     // device fd backing this launcher, or -1 when it has none (the mock).
     // gaudi-ops uses it for one-time weight repacks that need the shim's
     // alloc/copy path (the K5 lanes=rows kernel needs N-fastest weights).

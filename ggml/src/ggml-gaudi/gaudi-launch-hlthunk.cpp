@@ -2663,6 +2663,12 @@ class hlthunk_launcher final : public launcher {
         return 0;
     }
 
+    // h1357: the claim's pass-isolation flush. batch_flush() already returns 0
+    // on an empty pass, so a claim that runs before the batch is up (the first
+    // op of the process) is a no-op here; a batch-off launcher has no pass and
+    // answers 0 without touching batch_flush().
+    int flush_pass() override { return batch_ ? batch_flush() : 0; }
+
     // h1337 Item 1: the merged-program transport for the claim's MME dispatch.
     // `mme_in_pass_ready` is the cheap eligibility probe the claim asks BEFORE
     // it casts (so an ineligible launcher falls back to the shipped drain +
@@ -2690,6 +2696,12 @@ class hlthunk_launcher final : public launcher {
         pending_mme_valid_        = true;
         return true;
     }
+
+    // h1357: drop a queued MME on a claim failure. The dispatch is consumed
+    // only when a pass is submitted; after a queued dispatch's widen or trim
+    // fails it must not be folded into a later pass, which would run an MME the
+    // claim already abandoned and hand it another pass's anchor.
+    void clear_pending_mme() { pending_mme_valid_ = false; }
 
     // h1337 Item 3: the claim's one-shot signals. `mme_cast_signal` makes the
     // NEXT launch's descriptors add 1 into `sob32` (the cast object, 0x401);
@@ -8561,6 +8573,12 @@ bool gaudi_launcher_mme_in_pass_ready(launcher & l) {
 bool gaudi_launcher_queue_mme(launcher & l, const gaudi_raw_dispatch & raw) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
     return h != nullptr && h->queue_mme_in_pass(raw);
+}
+
+void gaudi_launcher_clear_pending_mme(launcher & l) {
+    if (hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l)) {
+        h->clear_pending_mme();
+    }
 }
 
 bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32) {

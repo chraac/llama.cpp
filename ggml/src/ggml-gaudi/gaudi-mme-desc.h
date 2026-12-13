@@ -509,6 +509,9 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
 
 bool gaudi_launcher_mme_in_pass_ready(launcher & l);
 bool gaudi_launcher_queue_mme(launcher & l, const gaudi_raw_dispatch & raw);
+// h1357: drop a queued MME after a claim failure so it is not folded into a
+// later pass. A launcher that is not the hlthunk one has nothing queued.
+void gaudi_launcher_clear_pending_mme(launcher & l);
 // h1337 Item 3: the claim's one-shot dependency signals. `gaudi_launcher_mme_cast_signal`
 // makes the next launch's descriptors add 1 into `sob32` (the cast object);
 // `gaudi_launcher_mme_fence_widen` makes the next launch's per-partition CBs
