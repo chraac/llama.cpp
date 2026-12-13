@@ -434,11 +434,18 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
 // instead of being submitted on its own transport. `mme_prepare_fp16_abt` is
 // the device-free half of `mme_submit_fp16_abt` WITHOUT the dispatch: it plans
 // and binds the two descriptors, builds and publishes both QMAN CBs into the
-// launcher's scratch, and fills `raw` with the carrier fields the pass builder
-// needs. `gaudi_launcher_queue_mme` records that carrier into the launcher's
-// pending pass at the current TPC-chunk anchor; the submission happens when the
-// pass flushes. Both launcher bridges are no-ops (false) for the mock and for a
-// launcher with no scal session, so the claim falls back to the shipped path.
+// launcher's scratch, fills `raw` with the carrier fields the pass builder
+// needs, and (h1357) hands the two published images to the launcher for the
+// pass record. `gaudi_launcher_queue_mme` records that carrier into the
+// launcher's pending pass at the current TPC-chunk anchor; the submission
+// happens when the pass flushes. Both launcher bridges are no-ops (false) for
+// the mock and for a launcher with no scal session, so the claim falls back to
+// the shipped path.
+//
+// h1357: declared before the inline prepare below because its body calls it.
+// Defined in gaudi-launch-hlthunk.cpp beside the other launcher bridges.
+bool gaudi_launcher_mme_images(launcher & l, const uint8_t * cb0, uint32_t cb0_bytes,
+                               const uint8_t * cb1, uint32_t cb1_bytes);
 inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                  gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
                                  bool fence = true) {
@@ -477,16 +484,24 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
     if (!bind_seam_operands(&plan, ops, error)) {
         return fail("operand binding refused");
     }
-    uint8_t cb[mme_fenced_cb_bytes];
+    uint8_t cb0[mme_fenced_cb_bytes];
+    uint8_t cb1[mme_fenced_cb_bytes];
     for (uint32_t e = 0; e < engine_nr; ++e) {
-        const uint32_t n = fence ? build_mme_cb_fenced(cb, sizeof(cb), plan.desc[e])
-                                 : build_mme_cb(cb, sizeof(cb), plan.desc[e]);
+        uint8_t *      image = e == 0 ? cb0 : cb1;
+        const uint32_t n     = fence ? build_mme_cb_fenced(image, sizeof(cb0), plan.desc[e])
+                                     : build_mme_cb(image, sizeof(cb0), plan.desc[e]);
         if (n != cb_bytes) {
             return fail("CB build failed");
         }
-        if (!gaudi_session_copy_h2d(fd, plan.cb_va[e], cb, n)) {
+        if (!gaudi_session_copy_h2d(fd, plan.cb_va[e], image, n)) {
             return fail("CB publish failed");
         }
+    }
+    // h1357: hand the exact published images to the launcher so the pass record
+    // can store them; a replay re-publishes these bytes instead of rebuilding a
+    // descriptor. The queue that follows takes them for the pending pass.
+    if (!gaudi_launcher_mme_images(l, cb0, cb_bytes, cb1, cb_bytes)) {
+        return fail("CB image stash failed");
     }
     std::fprintf(stderr, "%s\n", plan.trace);
     gaudi_raw_dispatch out = {};

@@ -27,6 +27,7 @@
 
 #include "knob_env.h"
 #include "../gaudi-launch.h"
+#include "../gaudi-pass-table.h"  // h1357: the L10 table + the merged-MME replay apply
 
 // h237: gaudi_build() is a header template over real ggml_tensor operands;
 // the descriptor fold (type/ne -> gaudi_tensor_view) is the only thing this
@@ -1687,6 +1688,139 @@ TEST(GaudiClaimEdges, ControlWithoutTheClaimIsUnchanged) {
     EXPECT_TRUE(has(d, 7, 6)) << "the scale MUL still waits on the ADD";
     EXPECT_TRUE(has(d, 8, 7)) << "the GDN still waits on the scale MUL";
     EXPECT_FALSE(has(d, 2, 1)) << "two readers must not create a WAR edge";
+}
+
+// h1357: L10 stores a pass that carries a merged MME and its liveness rule is
+// unchanged. The same arena/repack stamps and word record find the entry; a
+// changed generation, base, repack generation, word record, or a chunk past the
+// live arena window does not. The MME record survives the store intact.
+TEST(GaudiPassTable, MmePassFoundOnlyUnderMatchingStamps) {
+    prepared_pass_table   table;
+    constexpr uint64_t    key       = 0x1234;
+    constexpr uint64_t    sram      = 0x90000000ull;
+    constexpr uint64_t    window    = 0x1000;
+    std::vector<uint64_t> words     = { 0x11, 0x22 };
+
+    prepared_pass_table::entry e;
+    e.gen        = 7;
+    e.base       = sram;
+    e.gen_repack = 3;
+    e.words      = words;
+    prepared_pass_table::pass p;
+    p.ops    = 4;
+    p.chunks = { { sram + 0x40u, 24u, 20u }, { sram + 0x80u, 24u, 21u } };
+    p.mme.present      = true;
+    p.mme.raw.present  = 1;
+    p.mme.raw.cb_bytes = 768;
+    p.mme.raw.cb_dev_va = sram + 0x10000u;
+    p.mme.after_chunks = 2;
+    p.mme.cb0.assign(768, 0xA5);
+    p.mme.cb1.assign(768, 0x5A);
+    ASSERT_TRUE(prepared_mme_valid(p));
+    e.passes.push_back(std::move(p));
+
+    ASSERT_EQ(table.insert(key, std::move(e), /*repack_moved=*/false, /*multi_on=*/true), -1);
+
+    const prepared_pass_table::entry * hit = table.find(key, words, 7, sram, 3, sram, (size_t) window);
+    ASSERT_NE(hit, nullptr);
+    ASSERT_EQ(hit->passes.size(), 1u);
+    EXPECT_TRUE(hit->passes[0].mme.present);
+    EXPECT_EQ(hit->passes[0].mme.after_chunks, 2u);
+    EXPECT_EQ(hit->passes[0].mme.cb0, std::vector<uint8_t>(768, 0xA5));
+    EXPECT_EQ(hit->passes[0].mme.cb1, std::vector<uint8_t>(768, 0x5A));
+    EXPECT_TRUE(prepared_mme_valid(hit->passes[0]));
+
+    // Every stamp the rule checks rejects the entry when it differs.
+    EXPECT_EQ(table.find(key, words, 8, sram, 3, sram, (size_t) window), nullptr) << "arena generation";
+    EXPECT_EQ(table.find(key, words, 7, sram + 0x1000u, 3, sram, (size_t) window), nullptr) << "arena base";
+    EXPECT_EQ(table.find(key, words, 7, sram, 4, sram, (size_t) window), nullptr) << "repack generation";
+    EXPECT_EQ(table.find(key, { 0x11, 0x23 }, 7, sram, 3, sram, (size_t) window), nullptr) << "word record";
+    EXPECT_EQ(table.find(key, words, 7, sram, 3, sram, /*arena_used=*/0x30), nullptr) << "arena window";
+
+    // The record's own validity: a bad anchor or an image of the wrong size is
+    // refused, which is what makes the store site reject the graph.
+    prepared_pass_table::pass bad = hit->passes[0];
+    bad.mme.after_chunks          = 3;  // > chunks.size()
+    EXPECT_FALSE(prepared_mme_valid(bad));
+    bad                = hit->passes[0];
+    bad.mme.cb1.resize(100);
+    EXPECT_FALSE(prepared_mme_valid(bad));
+    bad                = hit->passes[0];
+    bad.mme.raw.cb_bytes = 700;
+    EXPECT_FALSE(prepared_mme_valid(bad));
+}
+
+// h1357: the replay apply half, driven with a fake sink. A pass that carries a
+// merged MME installs the exact dispatch, copies both images to the stored CB
+// VA and one stride later, and leaves the claim's one-shot cast/fence flags
+// false. A pass without one touches neither the slot nor the flags, and a copy
+// failure clears the pending slot so the dispatch cannot be folded later.
+TEST(GaudiPassReplay, MmeApplyPublishesBothImagesAndLeavesSignalsOff) {
+    prepared_pass_table::pass p;
+    p.mme.present       = true;
+    p.mme.raw.present   = 1;
+    p.mme.raw.cb_bytes  = 776;
+    p.mme.raw.cb_dev_va = 0xABCD0000ull;
+    p.mme.after_chunks  = 1;
+    p.mme.cb0.assign(776, 0x11);
+    p.mme.cb1.assign(776, 0x22);
+    p.chunks.push_back({ 0x1000ull, 24u, 0u });  // the anchor is inside the list
+
+    bool                 pending = false;
+    gaudi_raw_dispatch   raw{};
+    uint32_t             after      = 99;
+    std::vector<uint8_t> cb0, cb1;
+    bool                 cast_armed = true, fence_armed = true;
+    std::vector<uint64_t>              copied_at;
+    std::vector<std::vector<uint8_t>>  copied_img;
+    auto copy = [&](uint64_t va, const std::vector<uint8_t> & img) {
+        copied_at.push_back(va);
+        copied_img.push_back(img);
+        return true;
+    };
+    ASSERT_TRUE(mme_replay_apply(p, pending, raw, after, cb0, cb1, cast_armed, fence_armed, copy));
+    EXPECT_TRUE(pending);
+    EXPECT_EQ(raw.cb_dev_va, 0xABCD0000ull);
+    EXPECT_EQ(raw.cb_bytes, 776u);
+    EXPECT_EQ(after, 1u);
+    EXPECT_FALSE(cast_armed) << "a replay must not re-arm the cast signal";
+    EXPECT_FALSE(fence_armed) << "a replay must not re-arm the widen fence";
+    ASSERT_EQ(copied_at.size(), 2u);
+    EXPECT_EQ(copied_at[0], 0xABCD0000ull);
+    EXPECT_EQ(copied_at[1], 0xABCD0000ull + 0x400u) << "engine 1 is one seam stride later";
+    EXPECT_EQ(copied_img[0], p.mme.cb0);
+    EXPECT_EQ(copied_img[1], p.mme.cb1);
+    EXPECT_EQ(cb0, p.mme.cb0);
+    EXPECT_EQ(cb1, p.mme.cb1);
+
+    // A pass without an MME leaves everything exactly as it was.
+    prepared_pass_table::pass plain;
+    bool                 pending2 = true;
+    gaudi_raw_dispatch   raw2{};
+    uint32_t             after2      = 7;
+    std::vector<uint8_t> c02, c12;
+    bool                 cast2 = true, fence2 = true;
+    int                  copies2 = 0;
+    auto noop = [&](uint64_t, const std::vector<uint8_t> &) {
+        copies2++;
+        return true;
+    };
+    EXPECT_TRUE(mme_replay_apply(plain, pending2, raw2, after2, c02, c12, cast2, fence2, noop));
+    EXPECT_TRUE(pending2);
+    EXPECT_EQ(after2, 7u);
+    EXPECT_TRUE(cast2);
+    EXPECT_TRUE(fence2);
+    EXPECT_EQ(copies2, 0);
+
+    // A refused copy abandons the dispatch.
+    bool                 pending3 = false;
+    gaudi_raw_dispatch   raw3{};
+    uint32_t             after3      = 0;
+    std::vector<uint8_t> c03, c13;
+    bool                 cast3 = true, fence3 = true;
+    auto fail_copy = [&](uint64_t, const std::vector<uint8_t> &) { return false; };
+    EXPECT_FALSE(mme_replay_apply(p, pending3, raw3, after3, c03, c13, cast3, fence3, fail_copy));
+    EXPECT_FALSE(pending3) << "a failed restore must never fold the dispatch later";
 }
 
 } // namespace

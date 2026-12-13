@@ -45,6 +45,7 @@
 #include "gaudi-mme-desc.h"         // h1337 Item 1: the launcher bridge declarations + mme_prepare_fp16_abt
 #include "gaudi-ops.h"              // h1256: knob_getenv (the registry wrapper)
 #include "gaudi-pass-queue.h"       // the pending-pass bookkeeping (depth 2 launch queue)
+#include "gaudi-pass-table.h"       // h1357: L10's table (+ the merged MME record and replay apply)
 #include "gaudi-prof.h"
 #include "gaudi-repack.h"           // L10: gaudi_repack_generation() (repack side-effect stamp)
 #include "gaudi-scal-init.h"        // S26: the QMAN DCCM window the fence lives in
@@ -278,6 +279,15 @@ struct l10_census_atexit {
 
 namespace ggml::gaudi {
 
+// h1357: gaudi-pass-table.h carries the MME stride/size literals so that header
+// stays free of the vendored mme headers. Pin them to the real values here.
+static_assert(prepared_mme_engine_stride == mme::seam_engine_stride,
+              "gaudi-pass-table.h: MME engine stride drifted from gaudi-mme-desc.h");
+static_assert(prepared_mme_cb_bytes == mme::mme_cb_bytes,
+              "gaudi-pass-table.h: MME CB size drifted from gaudi-mme-desc.h");
+static_assert(prepared_mme_fenced_bytes == mme::mme_fenced_cb_bytes,
+              "gaudi-pass-table.h: fenced MME CB size drifted from gaudi-mme-desc.h");
+
 // compose forwards unset knobs as EMPTY STRINGS, so a presence check is not an
 // "is enabled" check (same helper as gaudi-ops.cpp)
 static bool env_on(const char * name) {
@@ -307,188 +317,9 @@ namespace {
 
 // S20's operand range (`byte_range`) and h1294's one published completion word
 // (`batch_word`) now live in gaudi-pass-queue.h, beside the pending-pass queue
-// that owns one entry per submitted-but-not-retired pass. Hoisted there so the
-// launcher and the device-free host test share the definitions.
-
-// L10: the prepared pass's table and its rules, as one object.
-//
-// It owns no device state and reaches into nothing: every question the
-// launcher asks arrives as an argument (the arena generation and base, the
-// repack generation, the live arena window), so the liveness rule and the
-// eviction rule can be read -- and, if a test file ever wants to, exercised --
-// without a card or a launcher.
-//
-// What deliberately stays in the launcher: `pass_cache_on()`'s guard list
-// (eleven knobs), and the apply half of a replay (assigning `batch_chunks_`
-// and calling `end_graph()`). Those are submission policy, not table policy.
-//
-// The rule lives here ONCE. Before this, the caps and the repack re-check were
-// written twice -- in `pass_cache_store()` (the arming refusal) and again
-// inline at the flush site -- and the two copies had to agree forever.
-class prepared_pass_table {
-  public:
-    // One finished pass of a graph: the chunk list exactly as batch_flush()
-    // submitted it (arena VAs, sizes, queues), its op count, and the operand
-    // ranges S20 needs a host copy to drain against. The pass SEQUENCE is not
-    // stored -- it lives in the host-mapped args page, and the flush that
-    // submits a prepared pass advances it (see the launcher's replay).
-    struct pass {
-        uint32_t                            ops = 0;  // ops the pass held
-        std::vector<hlthunk_session::cb_at> chunks;   // the finished chunk list
-        // h1331: indices into `chunks` of the chunks that begin a round. Stored
-        // with the pass so a replay carries the same merge flags.
-        std::vector<uint32_t>               wait_at;
-        // h1326 Item 1: indices into `chunks` of the chunks whose CB was built
-        // with the vendor icache prefix (vendor_init form only). Stored with the
-        // pass for the same reason as wait_at: a replay recomputes the submit
-        // chunks and their list-cache key from this record, and without the flag
-        // it could be served a list built for another prefix layout.
-        std::vector<uint32_t>               prefixed_at;
-        std::vector<byte_range>             ranges;  // S20 operand ranges
-        std::vector<batch_word>             words;   // h1294: the completion words it publishes
-    };
-
-    // One finished graph: the whole graph's word record (the compare that makes
-    // the key a candidate rather than a verdict, the cb_key_rec rule), the
-    // arena/repack stamps every pass must share, and the ORDERED pass list a
-    // replay submits in order. A single-pass graph is a one-element list; a
-    // graph that flushed mid-build (a pass-cap split, a mid-graph drain) is N.
-    //
-    // h1188: a FILL is a host buffer write, not a launcher descriptor, so it
-    // cannot live in a pass's chunk list. Record it here instead, ordered by the
-    // pass it precedes: `pass_ordinal` is the number of passes the build had
-    // FLUSHED when the fill executed (== the index of the pass it must run
-    // before). The destination is the absolute device VA the fill wrote; the
-    // word record already folds the fill node's `data` (and op_params), so a
-    // moved/re-keyed destination changes the words and the entry never replays.
-    struct fill {
-        uint32_t pass_ordinal = 0;  // replay before passes[pass_ordinal]
-        uint64_t va           = 0;  // destination device VA
-        uint64_t nbytes       = 0;  // byte length of the write
-        uint32_t value_bits   = 0;  // the constant's float bits (0 == +0.0f)
-        uint8_t  dtype        = 0;  // GGML_TYPE_F32 / GGML_TYPE_F16
-    };
-
-    struct entry {
-        uint64_t              gen        = 0;  // arena_resets_ at build
-        uint64_t              base       = 0;  // arena_sram_va_ at build
-        uint64_t              gen_repack = 0;  // repack planes at build
-        std::vector<uint64_t> words;           // exact node-list record (whole graph)
-        std::vector<pass>     passes;          // the graph, in submission order
-        std::vector<fill>     fills;           // the graph's host fills, by pass
-    };
-
-    // The replay question, in the order that makes the key a candidate and the
-    // record the verdict: arena window -> repack generation -> words -> every
-    // chunk still inside the live arena. Returns the entry to replay, or null.
-    const entry * find(uint64_t                      key,
-                       const std::vector<uint64_t> & words,
-                       uint64_t                      gen,
-                       uint64_t                      base,
-                       uint64_t                      gen_repack,
-                       uint64_t                      sram_va,
-                       size_t                        arena_used) const {
-        const auto it = map_.find(key);
-        if (it == map_.end()) {
-            return nullptr;
-        }
-        for (const entry & e : it->second) {
-            // The chunk VAs are arena offsets. A reset moves every one of them
-            // and is also what bumps `gen`; the window check rejects a block
-            // that a later append could have overwritten (it cannot in an
-            // append-only arena, but the check costs nothing).
-            if (e.gen != gen || e.base != base) {
-                continue;
-            }
-            if (e.gen_repack != gen_repack) {
-                continue;  // a plane was created/freed since this pass was built
-            }
-            if (e.words != words) {
-                continue;  // the key is a candidate; the record is the verdict
-            }
-            if (!live_in_arena(e, sram_va, arena_used)) {
-                continue;
-            }
-            return &e;
-        }
-        return nullptr;
-    }
-
-    // The store question: the caps first (an oversized word list is simply not
-    // cached, and the running total is what the key/per-key caps cannot bound),
-    // then the caller's repack re-check, then the eviction, then the push.
-    //
-    // Returns -1 when the entry was stored, otherwise the refusal that blocked
-    // it, so the caller keeps both census counters in one place. `repack_moved`
-    // is the caller's: a held flush between arming and this flush can create a
-    // plane, and the store must not outlive a repack-table move.
-    int insert(uint64_t key, entry e, bool repack_moved) {
-        // an empty graph or one with too many passes is not cached; the word
-        // record (ONE per graph, not per pass) carries the existing word caps.
-        if (e.passes.empty() || e.passes.size() > max_passes || e.words.size() > max_words ||
-            words_total_ + e.words.size() > max_total_words) {
-            return pass_cache_refused_caps;
-        }
-        // h1191: MULTI=0 refuses multi-pass entries outright (the bisect knob);
-        // single-pass entries still cache. Counted with the caps refusal so the
-        // existing census keeps one bucket for "not stored".
-        if (!pass_cache_multi_on() && e.passes.size() > 1) {
-            return pass_cache_refused_caps;
-        }
-        if (repack_moved) {
-            return pass_cache_refused_repack;
-        }
-        if (map_.size() >= max_keys) {
-            map_.clear();
-            words_total_ = 0;
-        }
-        std::vector<entry> & bucket = map_[key];
-        if (bucket.size() >= max_per_key) {
-            words_total_ -= bucket.front().words.size();
-            bucket.erase(bucket.begin());
-        }
-        words_total_ += e.words.size();
-        bucket.push_back(std::move(e));
-        return -1;
-    }
-
-    void clear() {
-        map_.clear();
-        words_total_ = 0;
-    }
-
-    size_t keys() const { return map_.size(); }
-
-    size_t words_held() const { return words_total_; }
-
-  private:
-    // a bound on the stored per-graph word list (an oversized graph is simply
-    // not cached) and on the entry count (a mis-keyed client cannot grow it)
-    static constexpr size_t max_words       = 1u << 16;  // 64 Ki words = 512 KiB
-    static constexpr size_t max_per_key     = 4;         // one entry per arena gen
-    static constexpr size_t max_keys        = 2048;
-    // L10 multi-pass: the most passes ONE graph may store. A graph flushes only
-    // at a pass cap or a drain, so N is small (census ~1.45); this bounds the
-    // per-entry chunk footprint a single graph can pin.
-    static constexpr size_t max_passes      = 16;
-    // and on the records the whole table keeps (a running sum, so the key and
-    // per-key caps alone cannot add up to an unbounded footprint)
-    static constexpr size_t max_total_words = 8u << 20;  // 64 MiB
-
-    static bool live_in_arena(const entry & e, uint64_t sram_va, size_t arena_used) {
-        for (const auto & p : e.passes) {
-            for (const auto & c : p.chunks) {
-                if (c.cb_size == 0 || c.cb_va < sram_va || c.cb_va - sram_va + c.cb_size > arena_used) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    std::unordered_map<uint64_t, std::vector<entry>> map_;
-    size_t                                           words_total_ = 0;  // records the table holds
-};
+// that owns one entry per submitted-but-not-retired pass, and h1357's
+// prepared-pass table lives in gaudi-pass-table.h. Hoisted so the launcher and
+// the device-free host tests share the definitions.
 
 }  // namespace
 
@@ -578,9 +409,10 @@ class hlthunk_launcher final : public launcher {
         // h1337 Item 1: the claim's MME dispatch rides the pass's scheduler
         // program instead of its own transport. Default OFF; exactly "0" or
         // unset/empty is OFF. Read once, here, in the per-launcher constructor.
-        // While ON, the L10 prepared-pass cache is disabled for the process:
-        // a replayed pass would omit the MME dispatch, which is not part of the
-        // stored chunk list (see pass_cache_on()).
+        // h1357: the L10 prepared-pass cache is NO LONGER disabled under this
+        // knob: a pass that carries a merged MME stores the dispatch and its two
+        // CB images with the chunk list, and a replay re-publishes them (see
+        // pass_cache_on() and pass_cache_replay()).
         {
             const char * v     = ggml::gaudi::knob_getenv("GGML_GAUDI_MME_IN_PASS");
             claim_mme_in_pass_ = v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
@@ -2687,13 +2519,32 @@ class hlthunk_launcher final : public launcher {
 
     bool mme_in_pass_ready() const { return mme_in_pass_mode() && batch_ready_; }
 
+    // h1357: mme_prepare_fp16_abt builds both QMAN CBs and hands their exact
+    // bytes here, right after it publishes them, so the pending pass can store
+    // the images instead of the store site rebuilding the descriptors.
+    bool stash_mme_images(const uint8_t * cb0, uint32_t n0, const uint8_t * cb1, uint32_t n1) {
+        if (cb0 == nullptr || cb1 == nullptr || n0 == 0 || n0 != n1) {
+            return false;
+        }
+        prepared_mme_cb0_.assign(cb0, cb0 + n0);
+        prepared_mme_cb1_.assign(cb1, cb1 + n1);
+        return true;
+    }
+
     bool queue_mme_in_pass(const gaudi_raw_dispatch & raw) {
         if (!mme_in_pass_ready() || raw.present == 0 || pending_mme_valid_) {
             return false;
         }
         pending_mme_raw_          = raw;
         pending_mme_after_chunks_ = (uint32_t) batch_chunks_.size();
-        pending_mme_valid_        = true;
+        // h1357: the images prepare just published belong to this dispatch. If a
+        // prepare ran without a stash the record is incomplete and the store
+        // site refuses to keep it (prepared_mme_valid), never a silent replay.
+        pending_mme_cb0_ = std::move(prepared_mme_cb0_);
+        pending_mme_cb1_ = std::move(prepared_mme_cb1_);
+        prepared_mme_cb0_.clear();
+        prepared_mme_cb1_.clear();
+        pending_mme_valid_ = true;
         return true;
     }
 
@@ -2701,7 +2552,27 @@ class hlthunk_launcher final : public launcher {
     // only when a pass is submitted; after a queued dispatch's widen or trim
     // fails it must not be folded into a later pass, which would run an MME the
     // claim already abandoned and hand it another pass's anchor.
-    void clear_pending_mme() { pending_mme_valid_ = false; }
+    void clear_pending_mme() {
+        pending_mme_valid_ = false;
+        pending_mme_cb0_.clear();
+        pending_mme_cb1_.clear();
+    }
+
+    // h1357: restore a stored pass's merged MME for a replay. The apply half is
+    // the shared, host-testable helper (gaudi-pass-table.h); this wrapper gives
+    // it the session copy and clears the pending slot on every failure, so an
+    // abandoned dispatch is never folded into a later pass.
+    bool restore_mme(const prepared_pass_table::pass & p) {
+        auto copy = [this](uint64_t va, const std::vector<uint8_t> & img) {
+            return session_ != nullptr && !img.empty() && session_->copy_h2d(va, img.data(), img.size());
+        };
+        const bool ok = mme_replay_apply(p, pending_mme_valid_, pending_mme_raw_, pending_mme_after_chunks_,
+                                         pending_mme_cb0_, pending_mme_cb1_, mme_cast_armed_, mme_fence_next_tpc_, copy);
+        if (!ok) {
+            clear_pending_mme();
+        }
+        return ok;
+    }
 
     // h1337 Item 3: the claim's one-shot signals. `mme_cast_signal` makes the
     // NEXT launch's descriptors add 1 into `sob32` (the cast object, 0x401);
@@ -2792,9 +2663,10 @@ class hlthunk_launcher final : public launcher {
     bool pass_cache_on() const override {
         return pass_cache_on_ && batch_ && batch_ready_ && img_arena_ && arena_ready_ && !batch_ring_words_ &&
                (!batch_wait_words_ || pass_cache_words_on_) && !batch_flush_each_ && !publish_witness_ &&
-               !claim_scoped_drain_ && !order_fence_ && !order_drv_wait_ &&
-               !claim_mme_in_pass_ &&  // h1337: a replay would omit the pass's MME dispatch
-               !order_wdump_on();
+               !claim_scoped_drain_ && !order_fence_ && !order_drv_wait_ && !order_wdump_on();
+        // h1357: a graph carrying a merged MME is storable too (the dispatch and
+        // its CB images ride the pass record); the store site refuses the shapes
+        // a replay cannot reproduce (queue depth > 1, a non-vendor_init form).
     }
 
     void pass_cache_graph_begin() override {
@@ -2807,6 +2679,7 @@ class hlthunk_launcher final : public launcher {
         pass_cache_stage_.clear();
         pass_cache_ranges_cur_.clear();
         pass_cache_words_cur_.clear();  // h1294: a failed pass's words never outlive the graph
+        pass_cache_mme_cur_ = {};       // h1357: nor a half-captured MME dispatch
         // h1188: the host fills this graph executed, staged with every pass and
         // committed with them by the closing flush (see pass_cache_note_fill).
         pass_cache_fills_.clear();
@@ -2931,6 +2804,34 @@ class hlthunk_launcher final : public launcher {
         return true;
     }
 
+    // h1357: may this graph's staged passes be stored? A graph with no merged
+    // MME always may. A graph that carries one is storable only where a replay
+    // reproduces the dispatch exactly:
+    //   - queue depth 1. Under the launch queue nothing drains before the slot-3
+    //     image copy; at depth 1 the flush retires the previous pass before it
+    //     submits the next, so a copy made just before a pass's flush is safe.
+    //     At depth 2 the previous pass may still read slot 3.
+    //   - the vendor_init launch form (5). Only there is the CB build cache
+    //     forced off, so the cast/widen one-shot signals the claim armed are
+    //     provably in the stored TPC chunk bytes; a replay must not re-arm them.
+    // A malformed record (bad anchor or image size) is refused here too.
+    bool pass_cache_mme_storable() const {
+        bool any = false;
+        for (const prepared_pass_table::pass & p : pass_cache_stage_) {
+            if (!p.mme.present) {
+                continue;
+            }
+            any = true;
+            if (!prepared_mme_valid(p)) {
+                return false;
+            }
+        }
+        if (!any) {
+            return true;
+        }
+        return queue_depth_ <= 1 && launch_form_ == 5;
+    }
+
     int pass_cache_replay(uint64_t key, const std::vector<uint64_t> & words) override {
         if (!pass_cache_on() || batch_ops_ != 0 || !batch_chunks_.empty()) {
             return 1;  // not at a graph boundary: never replay over a live build
@@ -2961,6 +2862,13 @@ class hlthunk_launcher final : public launcher {
             pass_cache_key_ = 0;
             pass_cache_words_.clear();
             pass_cache_stage_eligible_ = false;
+            // h1357: a replay never re-arms the claim's one-shot signals -- the
+            // cast guard and the widen fence are baked into the stored TPC chunk
+            // bytes. Force both off so a stale arm from the build cannot fire on
+            // a replayed pass.
+            mme_cast_armed_     = false;
+            mme_fence_next_tpc_ = false;
+            clear_pending_mme();  // h1357: start from a clean slot; a failure leaves it clean
             // L10 multi-pass: submit every stored pass in order, exactly as the
             // build did when it split -- batch_flush() for a mid-graph pass
             // (its wait deferred under S20), end_graph() for the graph's close.
@@ -2986,6 +2894,14 @@ class hlthunk_launcher final : public launcher {
                     fi++;
                 }
                 const prepared_pass_table::pass & p = hit->passes[i];
+                // h1357: re-publish this pass's MME images and stage its dispatch
+                // before the flush that submits it. Depth 1 is the only stored
+                // shape (pass_cache_mme_storable); a failure clears the pending
+                // slot inside restore_mme.
+                if (!restore_mme(p)) {
+                    batch_replay_active_ = false;
+                    return -1;
+                }
                 batch_chunks_                       = p.chunks;
                 batch_wait_at_                      = p.wait_at;  // h1331: the same round starts on a replay
                 // h1326 Item 1: the stored prefix-layout record goes with it, so
@@ -3431,15 +3347,24 @@ class hlthunk_launcher final : public launcher {
     bool                  scal_pass_on_                = false;
     // h1337 Item 1: GGML_GAUDI_MME_IN_PASS, read ONCE in the constructor. When
     // set, the claim queues its MME dispatch into the pass being built instead
-    // of submitting it on its own transport, and the L10 prepared-pass cache is
-    // disabled (a replay would omit the MME, which is not a chunk).
+    // of submitting it on its own transport. h1357: the L10 prepared-pass cache
+    // is no longer disabled under it -- a pass that carries a merged MME stores
+    // the dispatch and its two CB images, and a replay re-publishes them.
     bool                  claim_mme_in_pass_           = false;
     // The pending MME dispatch the claim queued for the pass being built: the
-    // raw carrier fields and the TPC-chunk count at which it was queued (its
-    // anchor). Consumed (and cleared) by scal_pass_submit_chunks().
+    // raw carrier fields, the TPC-chunk count at which it was queued (its
+    // anchor), and h1357 the two QMAN CB images prepare built. Consumed (moved
+    // into `pass_cache_mme_cur_`) by batch_flush() before the submit.
     bool                  pending_mme_valid_           = false;
     gaudi_raw_dispatch    pending_mme_raw_{};
     uint32_t              pending_mme_after_chunks_ = 0;
+    std::vector<uint8_t>  pending_mme_cb0_;  // h1357: engine 0's image
+    std::vector<uint8_t>  pending_mme_cb1_;  // h1357: engine 1's image
+    // h1357: the images mme_prepare_fp16_abt just published, held until the
+    // claim's queue_mme_in_pass() takes them. Separate from the pending pair so
+    // a refused queue cannot overwrite an already-queued dispatch's images.
+    std::vector<uint8_t>  prepared_mme_cb0_;
+    std::vector<uint8_t>  prepared_mme_cb1_;
     // h1337 Item 3: the claim's one-shot signals. `mme_cast_armed_` makes the
     // NEXT launch's partitions write +1 into `mme_cast_sob_` (the cast object);
     // `mme_fence_next_tpc_` makes the NEXT launch's per-partition CBs head with
@@ -7230,17 +7155,21 @@ class hlthunk_launcher final : public launcher {
         // dispatch at the anchor the claim recorded (the chunks queued before
         // it are its cast; the widen/trim follow it). No cache: scal_tpc_pass_
         // submit disables the list cache for a pass that carries an MME.
-        if (pending_mme_valid_) {
+        // h1357: read the flush's captured cursor, not the live pending members
+        // -- batch_flush() took ownership of them before the submit, so the
+        // store site can still see this pass's dispatch after the submit.
+        if (pass_cache_mme_cur_.present) {
+            const gaudi_raw_dispatch & mme_raw = pass_cache_mme_cur_.raw;
             opts.mme.present           = true;
-            opts.mme.recipe_base_va    = pending_mme_raw_.cb_dev_va - pending_mme_raw_.recipe_base_offset;
-            opts.mme.cb_va_offset      = pending_mme_raw_.recipe_base_offset;
-            opts.mme.cb_size           = pending_mme_raw_.cb_bytes;
-            opts.mme.recipe_base_index = pending_mme_raw_.recipe_base_index;
-            opts.mme.target_value      = pending_mme_raw_.target_value;
-            opts.mme.cmpt_group_index  = pending_mme_raw_.cmpt_group_index;
-            opts.mme.static_chunks     = pending_mme_raw_.static_chunks;
-            opts.mme.eng_offset_chunks = pending_mme_raw_.static_ecb_list_eng_offset_chunks;
-            opts.mme.after_chunks      = pending_mme_after_chunks_;
+            opts.mme.recipe_base_va    = mme_raw.cb_dev_va - mme_raw.recipe_base_offset;
+            opts.mme.cb_va_offset      = mme_raw.recipe_base_offset;
+            opts.mme.cb_size           = mme_raw.cb_bytes;
+            opts.mme.recipe_base_index = mme_raw.recipe_base_index;
+            opts.mme.target_value      = mme_raw.target_value;
+            opts.mme.cmpt_group_index  = mme_raw.cmpt_group_index;
+            opts.mme.static_chunks     = mme_raw.static_chunks;
+            opts.mme.eng_offset_chunks = mme_raw.static_ecb_list_eng_offset_chunks;
+            opts.mme.after_chunks      = pass_cache_mme_cur_.after_chunks;
             // h1337 Item 3: the per-op object resets (dcore0 SOB 0x400 = the MME
             // object, 0x401 = the cast object) and the per-monitor re-arm words.
             // Monitors: 1300/1301 watch the cast object (target 1) and credit the
@@ -7298,7 +7227,9 @@ class hlthunk_launcher final : public launcher {
         }
         const auto unit_t0   = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool submitted = scal_tpc_pass_submit(session_->fd(), chunks.data(), chunks.size(), opts, &err, &plan);
-        pending_mme_valid_   = false;    // consumed by this pass (success or not)
+        // h1357: the dispatch was already moved out of the live pending members
+        // into `pass_cache_mme_cur_` by batch_flush(), so nothing is consumed
+        // here; the cursor is cleared by the store site or the next flush.
         if (submitted && opts.mme.arm_due) {
             mme_monitors_armed_ = true;  // the one-time arming program went out before this pass
         }
@@ -7340,6 +7271,20 @@ class hlthunk_launcher final : public launcher {
         std::vector<uint64_t> pass_store_words = std::move(pass_cache_words_);
         pass_cache_key_                        = 0;
         pass_cache_words_.clear();
+        // h1357: capture this pass's merged MME, and take ownership of it, before
+        // the submit consumes the live members. The store site runs after the
+        // submit, so it reads this cursor. Taking ownership here also means a
+        // flush that fails below abandons the dispatch instead of folding it into
+        // a later pass at the wrong anchor.
+        pass_cache_mme_cur_ = {};
+        if (pending_mme_valid_) {
+            pass_cache_mme_cur_.present      = true;
+            pass_cache_mme_cur_.raw          = pending_mme_raw_;
+            pass_cache_mme_cur_.after_chunks = pending_mme_after_chunks_;
+            pass_cache_mme_cur_.cb0          = std::move(pending_mme_cb0_);
+            pass_cache_mme_cur_.cb1          = std::move(pending_mme_cb1_);
+            clear_pending_mme();
+        }
         if (batch_chunks_.empty()) {
             return 0;
         }
@@ -8082,6 +8027,10 @@ class hlthunk_launcher final : public launcher {
             sp.prefixed_at = batch_prefixed_at_;                // h1326: the prefix layout, for a replay's key
             sp.ranges      = std::move(pass_cache_ranges_cur_);
             sp.words       = std::move(pass_cache_words_cur_);  // h1294: replay waits these
+            // h1357: this pass's merged MME, if it carried one (captured by
+            // batch_flush before the submit). The cursor never outlives the pass.
+            sp.mme              = std::move(pass_cache_mme_cur_);
+            pass_cache_mme_cur_ = {};
             pass_cache_stage_.push_back(std::move(sp));
             pass_cache_ranges_cur_.clear();
             pass_cache_words_cur_.clear();
@@ -8095,6 +8044,12 @@ class hlthunk_launcher final : public launcher {
                     // h1294: a word list a replay could not reproduce. Keep it
                     // out of the table (counted as not stored) rather than wait
                     // on the wrong words; the graph itself still ran.
+                    g_l10.caps++;
+                } else if (!pass_cache_mme_storable()) {
+                    // h1357: an MME-bearing graph a replay cannot reproduce
+                    // exactly (depth > 1, a non-vendor_init form, or a malformed
+                    // record). Counted with the not-stored refusals; the graph
+                    // itself still ran.
                     g_l10.caps++;
                 } else {
                     const bool                 multi_pass = pass_cache_stage_.size() > 1;
@@ -8111,7 +8066,8 @@ class hlthunk_launcher final : public launcher {
                     // re-check is ours because only the launcher knows when a
                     // held flush could have created a plane during the build.
                     const int refused =
-                        pass_cache_.insert(pass_store_key, std::move(e), gen_repack != pass_cache_gen_begin_);
+                        pass_cache_.insert(pass_store_key, std::move(e), gen_repack != pass_cache_gen_begin_,
+                                           pass_cache_multi_on());
                     if (refused < 0) {
                         pass_cache_stores_++;
                         g_l10.pc_stores++;
@@ -8510,6 +8466,9 @@ class hlthunk_launcher final : public launcher {
     std::vector<prepared_pass_table::fill> pass_cache_fills_;      // h1188: host fills, by pass
     std::vector<byte_range>                pass_cache_ranges_cur_;
     std::vector<batch_word>                pass_cache_words_cur_;  // h1294: words of the pass being staged
+    // h1357: the merged MME the pass being flushed carries, captured from the
+    // live pending members before the submit and moved into the staged pass.
+    prepared_pass_table::mme_record        pass_cache_mme_cur_;
     bool                                   pass_cache_stage_eligible_ = false;
     uint64_t                               pass_cache_gen_first_      = 0;
     uint64_t                               pass_cache_base_first_     = 0;
@@ -8573,6 +8532,12 @@ bool gaudi_launcher_mme_in_pass_ready(launcher & l) {
 bool gaudi_launcher_queue_mme(launcher & l, const gaudi_raw_dispatch & raw) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
     return h != nullptr && h->queue_mme_in_pass(raw);
+}
+
+bool gaudi_launcher_mme_images(launcher & l, const uint8_t * cb0, uint32_t cb0_bytes, const uint8_t * cb1,
+                               uint32_t cb1_bytes) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->stash_mme_images(cb0, cb0_bytes, cb1, cb1_bytes);
 }
 
 void gaudi_launcher_clear_pending_mme(launcher & l) {

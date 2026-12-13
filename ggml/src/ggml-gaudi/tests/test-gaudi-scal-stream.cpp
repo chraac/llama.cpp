@@ -2537,6 +2537,48 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPinsTheMergedProgramBytes) {
     EXPECT_EQ(d1[0].cpu_index, 1u);
 }
 
+// h1357: the merged program is a pure function of the chunks and `opts.mme`.
+// Building the same pass twice must be byte-identical in BOTH the scheduler
+// program and the list area -- the premise a stored-and-replayed MME pass rests
+// on (the replay restores the same opts and chunks the build used).
+TEST_F(ScalStreamTest, ScalTpcPassMmeInPassBuildsByteIdenticalTwice) {
+    constexpr uint64_t tpc_base  = 0x10000u;
+    constexpr uint64_t mme_base  = 0x1001600152008000ull;
+    constexpr uint32_t list_core = 0x90010000u;
+    scal_pass_chunk    chunks[3] = { { tpc_base + 0x40u, 24u, tpc_qid(0) },
+                                     { tpc_base + 0x80u, 24u, tpc_qid(1) },
+                                     { tpc_base + 0xC0u, 24u, tpc_qid(0) } };
+    scal_pass_opts     opts{};
+    opts.recipe_base_va        = tpc_base;
+    opts.list_end              = scal_pass_list_end::switch_cq;
+    opts.bracket               = scal_pass_bracket::launch;
+    opts.mme.present           = true;
+    opts.mme.recipe_base_va    = mme_base;
+    opts.mme.cb_va_offset      = 0x820;
+    opts.mme.cb_size           = 768;
+    opts.mme.recipe_base_index = 0;
+    opts.mme.static_chunks     = 2;
+    opts.mme.eng_offset_chunks = 1;
+    opts.mme.after_chunks      = 2;  // after the two cast chunks
+
+    std::vector<uint8_t> area_a(16384, 0), area_b(16384, 0);
+    std::vector<uint8_t> prog_a(SCAL_PASS_PROGRAM_LIMIT, 0), prog_b(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan_a, plan_b;
+    std::string          err_a, err_b;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 3, opts, area_a.data(), (uint32_t) area_a.size(),
+                                                 list_core, prog_a.data(), (uint32_t) prog_a.size(), &plan_a, &err_a))
+        << err_a;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 3, opts, area_b.data(), (uint32_t) area_b.size(),
+                                                 list_core, prog_b.data(), (uint32_t) prog_b.size(), &plan_b, &err_b))
+        << err_b;
+
+    EXPECT_EQ(plan_a.program_bytes, plan_b.program_bytes);
+    EXPECT_EQ(plan_a.n_lists, plan_b.n_lists);
+    EXPECT_EQ(plan_a.n_programs, plan_b.n_programs);
+    ASSERT_EQ(prog_a, prog_b) << "the merged scheduler program must be byte-identical";
+    ASSERT_EQ(area_a, area_b) << "the list area must be byte-identical";
+}
+
 // h1337: the padding-end case kept as the A/B control. The same merged pass
 // built with `pad` ends the TPC static list with ONE padding NOP (pad 60 dwords,
 // switch off = 0x7801) instead of the switch NOP + filler, and reports pad.
