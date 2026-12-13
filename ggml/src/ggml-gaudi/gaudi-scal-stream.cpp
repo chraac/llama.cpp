@@ -824,8 +824,9 @@ uint32_t build_launch(const ecb_dispatch_cfg & c, uint8_t * area, uint32_t area_
         // and the vendor list that computed bit-exact 1536.0, §11.95).
         // GGML_GAUDI_MME_STATIC_OPCODE =sfg|5 selects 5 (kStaticDescV2Fw, the
         // shipped carrier); =6|sfg6 selects 6 (kSfgFw = the FW's SFG), the
-        // negative control that must NOT execute; unset/any other => 4 (the
-        // old-enum static-desc byte, the byte-identical shipped default).
+        // negative control that must NOT execute; any other non-empty value
+        // => 4 (the old-enum static-desc byte). h1357: unset/empty is "sfg"
+        // (the session_knobs default), so a flagless run selects 5.
         const char * sfg  = session_knobs::instance().mme_static_opcode();
         const bool   sel5 = sfg != nullptr && (std::strcmp(sfg, "sfg") == 0 || std::strcmp(sfg, "5") == 0);
         const bool   sel6 = sfg != nullptr && (std::strcmp(sfg, "sfg6") == 0 || std::strcmp(sfg, "6") == 0);

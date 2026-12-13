@@ -72,6 +72,24 @@ inline bool scal_knob_follows_pass(const char * name) {
     return !(v[0] == '0' && v[1] == '\0');
 }
 
+// h1357: GGML_GAUDI_MME_DT is a three-state seam selector, not an on/off knob.
+//   auto_ — unset or empty: follow the weight's type (BF16 -> bf16 seam,
+//           F16 -> fp16 seam). This is the DEFAULT.
+//   bf16  — the literal "bf16": the bf16 seam only.
+//   fp16  — any other non-empty value: the fp16 seam only (the pre-flip
+//           meaning, so an explicitly-set knob parses exactly as before).
+// Both knob classes (ops_knobs for the claim, backend_knobs for supports_op)
+// read this selector once in their constructor.
+enum class mme_dt_t : uint8_t { auto_, fp16, bf16 };
+
+// The claim's seam choice from the selector and the weight's type: an explicit
+// selector pins the dtype; auto_ follows the weight. (The claim separately
+// refuses a weight whose type does not match the resulting seam, which is what
+// makes an explicit bf16 refuse an F16 weight and vice versa.)
+inline bool mme_seam_is_bf16(mme_dt_t dt, ggml_type weight_type) {
+    return dt == mme_dt_t::bf16 || (dt == mme_dt_t::auto_ && weight_type == GGML_TYPE_BF16);
+}
+
 // D10/D17: the weight-repack planes.
 //
 // A repack is one or more device sub-allocations for a single weight tensor

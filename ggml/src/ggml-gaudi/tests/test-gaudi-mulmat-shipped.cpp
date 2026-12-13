@@ -68,10 +68,13 @@
 // the driver's fp16 pipeline: A (the f32 activation) is rounded to bf16 and B
 // (the weight) is decoded from bf16 before the product, the f32 accumulate is
 // the same, and each output is rounded to fp16 (the shipped C store). The
-// operand dtype knob is a STRING compare against "bf16" (gaudi-ops.cpp:2427
-// mme_seam_dtype_bf16), exactly like the backend; never env_on(), which treats
-// the literal "0" as ON. With the knob unset the fp16 arm is byte-identical
-// (exact-integer operands, fp16 reference, finite-exact gate). The bf16 arm
+// operand dtype knob is the three-state selector (h1357, gaudi-ops.cpp
+// mme_seam_dt / mme_seam_is_bf16): "bf16" pins the bf16 seam, any other
+// non-empty value pins fp16, and unset/empty is AUTO, which follows the weight.
+// The fixture below builds an F16 weight when the knob is not "bf16", so AUTO
+// and the old fp16 default select the same arm here, and the fp16 arm stays
+// byte-identical (exact-integer operands, fp16 reference, finite-exact gate).
+// The bf16 arm
 // uses fractional 0.5*lcg operands (mirroring h749's mme_scal_carrier) so the
 // bf16 operand rounding is observable — 0/1 integers are exact in both dtypes
 // and would make it a no-op — and it is gated on NMSE <= 1e-05 vs the CPU-bf16
@@ -169,9 +172,9 @@ static float lcg_unit(uint32_t & s) {
 static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok) {
     // The device ctor (and its scal_init under GGML_GAUDI_SCAL_OPERANDS) runs on
     // the first registry touch inside this call, so the caller's env is in force.
-    // h757: the operand dtype knob. A STRING compare against "bf16", matching
-    // gaudi-ops.cpp:2427 mme_seam_dtype_bf16() exactly — never env_on(), which
-    // treats the literal "0" as ON and would make the fp16 default inexpressible.
+    // h757/h1357: the operand dtype selector. The fixture's F16 weight takes
+    // the fp16 seam unless the knob pins "bf16", so this compare matches the
+    // backend's AUTO behaviour for these fixtures (mme_seam_is_bf16).
     const char * dt_env  = getenv("GGML_GAUDI_MME_DT");
     const bool   dt_bf16 = dt_env != nullptr && strcmp(dt_env, "bf16") == 0;
     printf("[MULMAT %s] axis n=%u k=%u n_tok=%u  (MME_MUL_MAT=%s SCAL_OPERANDS=%s MME_DT=%s weight=%s)\n",
@@ -180,8 +183,10 @@ static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok)
            getenv("GGML_GAUDI_SCAL_OPERANDS") ? getenv("GGML_GAUDI_SCAL_OPERANDS") : "(unset)",
            dt_env ? dt_env : "(unset-fp16)", dt_bf16 ? "BF16" : "F16");
 
-    ASSERT_NE(getenv("GGML_GAUDI_MME_MUL_MAT"), nullptr)
-        << "set GGML_GAUDI_MME_MUL_MAT=1 or the seam is a no-op and this tests the TPC path";
+    // h1357: the claim is DEFAULT ON; only the literal "0" opts out.
+    const char * mm_env = getenv("GGML_GAUDI_MME_MUL_MAT");
+    ASSERT_TRUE(mm_env == nullptr || strcmp(mm_env, "0") != 0)
+        << "GGML_GAUDI_MME_MUL_MAT=0 opts out; the seam is then a no-op and this tests the TPC path";
 
     // (1) a real gaudi backend context — carries the HLTHUNK launcher, the
     //     device fd, the dispatch state + arena, and (with SCAL_OPERANDS) scal.
@@ -378,8 +383,10 @@ static void run_multi_op(const char * label, uint32_t n, uint32_t k, uint32_t n_
     const char * dt_env = getenv("GGML_GAUDI_MME_DT");
     ASSERT_TRUE(dt_env == nullptr || dt_env[0] == '\0' || strcmp(dt_env, "bf16") != 0)
         << "the multi-op fixture is the fp16 seam; do not set GGML_GAUDI_MME_DT=bf16";
-    ASSERT_NE(getenv("GGML_GAUDI_MME_MUL_MAT"), nullptr)
-        << "set GGML_GAUDI_MME_MUL_MAT=1 or the seam is a no-op and this tests the TPC path";
+    // h1357: the claim is DEFAULT ON; only the literal "0" opts out.
+    const char * mm_env = getenv("GGML_GAUDI_MME_MUL_MAT");
+    ASSERT_TRUE(mm_env == nullptr || strcmp(mm_env, "0") != 0)
+        << "GGML_GAUDI_MME_MUL_MAT=0 opts out; the seam is then a no-op and this tests the TPC path";
     printf("[MULMAT %s] multi-op fixture n=%u k=%u n_tok=%u (claim MUL_MAT, then a plain TPC ADD)\n",
            label, n, k, n_tok);
 
@@ -484,8 +491,10 @@ static void run_multi_op_noadd(const char * label, uint32_t n, uint32_t k, uint3
     const char * dt_env = getenv("GGML_GAUDI_MME_DT");
     ASSERT_TRUE(dt_env == nullptr || dt_env[0] == '\0' || strcmp(dt_env, "bf16") != 0)
         << "the multi-op fixture is the fp16 seam; do not set GGML_GAUDI_MME_DT=bf16";
-    ASSERT_NE(getenv("GGML_GAUDI_MME_MUL_MAT"), nullptr)
-        << "set GGML_GAUDI_MME_MUL_MAT=1 or the seam is a no-op and this tests the TPC path";
+    // h1357: the claim is DEFAULT ON; only the literal "0" opts out.
+    const char * mm_env = getenv("GGML_GAUDI_MME_MUL_MAT");
+    ASSERT_TRUE(mm_env == nullptr || strcmp(mm_env, "0") != 0)
+        << "GGML_GAUDI_MME_MUL_MAT=0 opts out; the seam is then a no-op and this tests the TPC path";
     printf("[MULMAT %s] multi-op fixture n=%u k=%u n_tok=%u (claim MUL_MAT only, NO trailing ADD)\n",
            label, n, k, n_tok);
 

@@ -249,6 +249,10 @@ inline uint32_t build_mme_cb_fenced(uint8_t * out, size_t out_bytes, const uint3
 // Why inline: the h597 card rung lives in gaudi-bringup, which links the
 // launcher/transport sources but not gaudi-ops.cpp (its CMake target is not
 // ours to edit this lane). One definition, no link order to get wrong.
+// `trace` (last argument) gates the per-claim identity lines (BOUND / RETIRED /
+// DISPATCHED); the backend claim passes GGML_GAUDI_CLAIM_TRACE from its
+// ops-knobs constructor, while the card rungs keep the default (on). Errors
+// and failures print regardless.
 
 } // namespace mme
 
@@ -256,7 +260,8 @@ class launcher;
 
 inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                 uint64_t * wall_us = nullptr, std::string * error = nullptr,
-                                mme::desc_dtype dtype = mme::desc_dtype::fp16, bool skip_sob_wait = false);
+                                mme::desc_dtype dtype = mme::desc_dtype::fp16, bool skip_sob_wait = false,
+                                bool trace = true);
 
 namespace detail {
 
@@ -284,7 +289,8 @@ inline bool mme_sob_read(int fd, uint32_t sob32, uint32_t * out) {
 }  // namespace detail
 
 inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
-                                uint64_t * wall_us, std::string * error, mme::desc_dtype dtype, bool skip_sob_wait) {
+                                uint64_t * wall_us, std::string * error, mme::desc_dtype dtype, bool skip_sob_wait,
+                                bool trace) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -322,7 +328,9 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
         const char * e1 = knob_getenv("GGML_GAUDI_MME_ENG1");
         if (e1 != nullptr && e1[0] == '0' && e1[1] == '\0') {
             std::memcpy(plan.desc[1], plan.desc[0], desc_bytes);
-            std::fprintf(stderr, "ggml-gaudi: mme-mulmat seam: ENGINE-1 CONTROL (descriptor 0 in both chunks)\n");
+            if (trace) {
+                std::fprintf(stderr, "ggml-gaudi: mme-mulmat seam: ENGINE-1 CONTROL (descriptor 0 in both chunks)\n");
+            }
         }
     }
     // The engine's input is a QMAN command buffer per engine, 768 B each.
@@ -336,7 +344,9 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
             return fail("CB publish failed");
         }
     }
-    std::fprintf(stderr, "%s\n", plan.trace);
+    if (trace) {
+        std::fprintf(stderr, "%s\n", plan.trace);
+    }
 
     // h766 — GGML_GAUDI_MME_CG (arm A/B): the caller owns the completion. The
     // descriptor's own SOB (dword 0x144) does not move under scal_init (h756),
@@ -386,10 +396,12 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
         if (wall_us != nullptr) {
             *wall_us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
         }
-        std::fprintf(stderr,
-                     "ggml-gaudi: mme-mulmat seam DISPATCHED M=%u N=%u K=%u (completion on scal "
-                     "compute_completion_queue0, target %u)\n",
-                     shape.m, shape.n, shape.k, raw.target_value);
+        if (trace) {
+            std::fprintf(stderr,
+                         "ggml-gaudi: mme-mulmat seam DISPATCHED M=%u N=%u K=%u (completion on scal "
+                         "compute_completion_queue0, target %u)\n",
+                         shape.m, shape.n, shape.k, raw.target_value);
+        }
         return true;
     }
 
@@ -423,9 +435,11 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
                      smq_rc == 0 ? smq.first_available_sync_object : 0u, smq_rc);
         return fail("completion STALLED: the SOB did not move in 2 s");
     }
-    std::fprintf(stderr, "ggml-gaudi: mme-mulmat seam RETIRED M=%u N=%u K=%u sob %u->%u wall=%llu us\n",
-                 shape.m, shape.n, shape.k, sob_before, sob_now,
-                 (unsigned long long) (wall_us != nullptr ? *wall_us : 0));
+    if (trace) {
+        std::fprintf(stderr, "ggml-gaudi: mme-mulmat seam RETIRED M=%u N=%u K=%u sob %u->%u wall=%llu us\n",
+                     shape.m, shape.n, shape.k, sob_before, sob_now,
+                     (unsigned long long) (wall_us != nullptr ? *wall_us : 0));
+    }
     return true;
 }
 
@@ -448,7 +462,7 @@ bool gaudi_launcher_mme_images(launcher & l, const uint8_t * cb0, uint32_t cb0_b
                                const uint8_t * cb1, uint32_t cb1_bytes);
 inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                  gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
-                                 bool fence = true) {
+                                 bool fence = true, bool trace = true) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -503,7 +517,9 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
     if (!gaudi_launcher_mme_images(l, cb0, cb_bytes, cb1, cb_bytes)) {
         return fail("CB image stash failed");
     }
-    std::fprintf(stderr, "%s\n", plan.trace);
+    if (trace) {
+        std::fprintf(stderr, "%s\n", plan.trace);
+    }
     gaudi_raw_dispatch out = {};
     out.present                           = 1;
     out.cb_bytes                          = cb_bytes;

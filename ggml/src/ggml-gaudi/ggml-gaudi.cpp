@@ -192,14 +192,14 @@ static bool weight_on_device_enabled() {
     return ggml::gaudi::backend_knobs::instance().weight_on_device();
 }
 
-// h783: copied from gaudi-ops.cpp's mme_seam_dtype_bf16() (NOT shared across
-// TUs). GGML_GAUDI_MME_DT selects the seam's operand dtype: the literal "bf16"
-// is a bf16 weight, absent/empty/anything-else is the fp16 default. A string
-// compare at load time, not an on-form knob (which treats "0" as ON and cannot
-// express the fp16 default). Mirrors the claim's dtype match so the supports_op
-// term stays a subset of it.
-static bool mme_dt_is_bf16() {
-    return ggml::gaudi::backend_knobs::instance().mme_dt_bf16();
+// h783/h1357: the supports_op copy of the claim's seam selector (NOT shared
+// across TUs). GGML_GAUDI_MME_DT is three-state: absent/empty is AUTO (follow
+// the weight: BF16 -> bf16 seam, F16 -> fp16 seam); the literal "bf16" pins
+// the bf16 seam; any other non-empty value pins the fp16 seam. This returns the
+// same enum the claim's ops_knobs does, and mme_seam_is_bf16() is the same
+// rule, so the supports_op terms stay a subset of the claim.
+static ggml::gaudi::mme_dt_t mme_dt_selector() {
+    return ggml::gaudi::backend_knobs::instance().mme_dt();
 }
 
 // h758: the DEVICE buffer type's per-allocation ceiling. ggml's
@@ -1905,31 +1905,29 @@ struct ggml_backend_gaudi_device_impl {
                 weight_on_device_enabled() && w->type == GGML_TYPE_BF16 && x->ne[1] > 1 &&
                 w->buffer != nullptr && w->data == nullptr &&
                 !ggml_backend_buffer_is_host(w->buffer);
-            // h774/h783: admit a PLACED bf16 weight (w->data != nullptr -- the
-            // opposite of the 0-byte placement probe above) for a multi-token
-            // MUL_MAT, but ONLY inside a deliberate MME run. This term is a
-            // verbatim subset of mme_mul_mat_claim's guard (gaudi-ops.cpp:2451-
-            // 2463): the same on-form MME_MUL_MAT read and the same bf16 dtype match
-            // (mme_dt_is_bf16 vs mme_seam_dtype_bf16), plus the device
-            // residency the claim's w->data-as-VA assumes, plus
-            // !gaudi_hlthunk_is_stub() (the supports_op analogue of the claim's
-            // l.real_device()). It does NOT widen onto the TPC path (f16_gemm
-            // needs GGML_TYPE_F16). Every conjunct is false with no
-            // GGML_GAUDI_* knob set, so the OFF path is byte-identical: the
-            // node stays a CPU fallback and pays 0 until the claim engages.
+            // h774/h783/h1357: admit a PLACED bf16 weight (w->data != nullptr --
+            // the opposite of the 0-byte placement probe above) for a
+            // multi-token MUL_MAT. The claim is DEFAULT ON now, so this is the
+            // shipped prefill admission: the same MME_MUL_MAT gate as the claim
+            // (unset/empty = ON, "0" = the opt-out), the bf16 side of the dt
+            // selector (auto or bf16), the device residency the claim's
+            // w->data-as-VA assumes, and !gaudi_hlthunk_is_stub() (the
+            // supports_op analogue of the claim's l.real_device()). It does NOT
+            // widen onto the TPC path (f16_gemm needs GGML_TYPE_F16).
             // h1334 A4: the weight must be where the MME can read it. A PLACED weight has to be on a device
             // buffer (a host-resident weight would hand the descriptor a host address). test-backend-ops asks
             // supports_op BEFORE it allocates (tests/test-backend-ops.cpp:1489-1500), so a harness tensor has
             // no buffer yet and is allocated on the backend under test right after; a not-yet-allocated weight
             // is therefore admitted, a placed one is checked. Both MME terms below use it. A runtime node
-            // always has a buffer, so the rule adds nothing outside the harness, and both terms are still
-            // false with no GGML_GAUDI_* knob set.
+            // always has a buffer, so the rule adds nothing outside the harness.
             const bool mme_weight_ok =
                 w->buffer == nullptr || (w->data != nullptr && !ggml_backend_buffer_is_host(w->buffer));
+            const ggml::gaudi::mme_dt_t mme_dt      = mme_dt_selector();
+            const bool                  mme_dt_auto = mme_dt == ggml::gaudi::mme_dt_t::auto_;
             const bool bf16_mme_prefill =
-                weight_on_device_enabled() && w->type == GGML_TYPE_BF16 && x->ne[1] > 1 &&
+                w->type == GGML_TYPE_BF16 && x->ne[1] > 1 &&
                 mme_weight_ok && kb.mme_mul_mat() &&
-                mme_dt_is_bf16() && !gaudi_hlthunk_is_stub();
+                (mme_dt_auto || mme_dt == ggml::gaudi::mme_dt_t::bf16) && !gaudi_hlthunk_is_stub();
             // h1334 A1: admit an f16 multi-token MUL_MAT to the same MME claim
             // when the descriptor emitter emits it as a SINGLE activation (the
             // port carries exactly one; gaudi-mme-desc.cpp:186 rejects a split
@@ -1938,22 +1936,15 @@ struct ggml_backend_gaudi_device_impl {
             // GaudiMmeDesc.CensusF16GemmShapes) pins the shape class as fully
             // accepted: n_tok <= 8 with a 256-aligned K. Narrow on purpose --
             // every other f16 GEMM shape stays unclaimed. Same guards as
-            // bf16_mme_prefill, with the f16 side of the dtype switch
-            // (!mme_dt_is_bf16, the claim's fp16 default,
-            // gaudi-ops.cpp:3158-3162). kb.mme_mul_mat() is
-            // GGML_GAUDI_MME_MUL_MAT, ON only when set and non-empty, so with
-            // the knob unset this term is false and the default path is
-            // byte-identical: the node stays a CPU fallback and pays 0.
-            // h1334 A3: the weight must be where the MME can read it. A PLACED weight has to be on a device
-            // buffer (a host-resident weight would hand the descriptor a host address). test-backend-ops asks
-            // supports_op BEFORE it allocates (tests/test-backend-ops.cpp:1489-1500), so a harness tensor has
-            // no buffer yet and is allocated on the backend under test right after; a not-yet-allocated weight
-            // is therefore admitted, a placed one is checked (the shared predicate is defined above).
+            // bf16_mme_prefill, with the f16 side of the dt selector (auto or
+            // an explicit fp16; an explicit bf16 pins the seam away from F16).
+            // h1334 A3: the weight must be where the MME can read it (the
+            // shared predicate above).
             const bool f16_mme_prefill =
-                weight_on_device_enabled() && w->type == GGML_TYPE_F16 && x->ne[1] > 1 &&
+                w->type == GGML_TYPE_F16 && x->ne[1] > 1 &&
                 x->ne[1] <= 8 && (w->ne[0] % 256) == 0 &&
                 mme_weight_ok && kb.mme_mul_mat() &&
-                !mme_dt_is_bf16() && !gaudi_hlthunk_is_stub();
+                (mme_dt_auto || mme_dt == ggml::gaudi::mme_dt_t::fp16) && !gaudi_hlthunk_is_stub();
             if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32 || f16_gemm || bf16_placement_probe ||
                                   bf16_mme_prefill || f16_mme_prefill)) {
                 return false;

@@ -351,3 +351,109 @@ TEST(knobs, scal_pass_defaults_and_opt_out) {
 
     clear();
 }
+
+// h1357: the MME default flip. GGML_GAUDI_MME_MUL_MAT and GGML_GAUDI_MME_IN_PASS
+// are ON unless exactly "0" (unset and empty are ON); GGML_GAUDI_MME_STATIC_OPCODE
+// defaults to "sfg" when unset/empty and keeps any other value; GGML_GAUDI_MME_DT
+// is a three-state selector (auto / fp16 / bf16). Both knob classes are checked
+// because the claim and supports_op deliberately keep separate copies.
+TEST(knobs, mme_defaults_and_opt_outs) {
+    auto clear = [] {
+        env_writer::unsetenv("GGML_GAUDI_MME_MUL_MAT");
+        env_writer::unsetenv("GGML_GAUDI_MME_IN_PASS");
+        env_writer::unsetenv("GGML_GAUDI_MME_STATIC_OPCODE");
+        env_writer::unsetenv("GGML_GAUDI_MME_DT");
+    };
+    clear();
+
+    using ggml::gaudi::mme_dt_t;
+
+    // MME_MUL_MAT / MME_IN_PASS: unset and empty are ON (the flagless flip).
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mme_mul_mat());
+    EXPECT_TRUE(ggml::gaudi::backend_knobs::instance().mme_mul_mat());
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mme_in_pass());
+    env_writer::setenv("GGML_GAUDI_MME_MUL_MAT", "", 1);
+    env_writer::setenv("GGML_GAUDI_MME_IN_PASS", "", 1);
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mme_mul_mat());
+    EXPECT_TRUE(ggml::gaudi::backend_knobs::instance().mme_mul_mat());
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mme_in_pass());
+    // exactly "0" is the opt-out; "1" (and anything else) is ON.
+    env_writer::setenv("GGML_GAUDI_MME_MUL_MAT", "0", 1);
+    env_writer::setenv("GGML_GAUDI_MME_IN_PASS", "0", 1);
+    EXPECT_FALSE(ggml::gaudi::ops_knobs::instance().mme_mul_mat());
+    EXPECT_FALSE(ggml::gaudi::backend_knobs::instance().mme_mul_mat());
+    EXPECT_FALSE(ggml::gaudi::ops_knobs::instance().mme_in_pass());
+    env_writer::setenv("GGML_GAUDI_MME_MUL_MAT", "1", 1);
+    env_writer::setenv("GGML_GAUDI_MME_IN_PASS", "1", 1);
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mme_mul_mat());
+    EXPECT_TRUE(ggml::gaudi::backend_knobs::instance().mme_mul_mat());
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mme_in_pass());
+
+    // MME_STATIC_OPCODE: unset and empty default to "sfg" (nibble 5).
+    env_writer::unsetenv("GGML_GAUDI_MME_STATIC_OPCODE");
+    EXPECT_STREQ(ggml::gaudi::session_knobs::instance().mme_static_opcode(), "sfg");
+    env_writer::setenv("GGML_GAUDI_MME_STATIC_OPCODE", "", 1);
+    EXPECT_STREQ(ggml::gaudi::session_knobs::instance().mme_static_opcode(), "sfg");
+    // Any non-empty value keeps its old meaning, including the negative control.
+    for (const char * v : { "0", "1", "sfg", "sfg6", "5", "6" }) {
+        env_writer::setenv("GGML_GAUDI_MME_STATIC_OPCODE", v, 1);
+        EXPECT_STREQ(ggml::gaudi::session_knobs::instance().mme_static_opcode(), v);
+    }
+
+    // MME_DT: unset and empty are AUTO; "bf16" pins bf16; any other non-empty
+    // value pins fp16 (the pre-flip meaning).
+    env_writer::unsetenv("GGML_GAUDI_MME_DT");
+    EXPECT_EQ(static_cast<int>(ggml::gaudi::ops_knobs::instance().mme_dt()),
+              static_cast<int>(mme_dt_t::auto_));
+    EXPECT_EQ(static_cast<int>(ggml::gaudi::backend_knobs::instance().mme_dt()),
+              static_cast<int>(mme_dt_t::auto_));
+    env_writer::setenv("GGML_GAUDI_MME_DT", "", 1);
+    EXPECT_EQ(static_cast<int>(ggml::gaudi::ops_knobs::instance().mme_dt()),
+              static_cast<int>(mme_dt_t::auto_));
+    EXPECT_EQ(static_cast<int>(ggml::gaudi::backend_knobs::instance().mme_dt()),
+              static_cast<int>(mme_dt_t::auto_));
+    for (const char * v : { "0", "1", "f16" }) {
+        env_writer::setenv("GGML_GAUDI_MME_DT", v, 1);
+        EXPECT_EQ(static_cast<int>(ggml::gaudi::ops_knobs::instance().mme_dt()),
+                  static_cast<int>(mme_dt_t::fp16)) << v;
+        EXPECT_EQ(static_cast<int>(ggml::gaudi::backend_knobs::instance().mme_dt()),
+                  static_cast<int>(mme_dt_t::fp16)) << v;
+    }
+    env_writer::setenv("GGML_GAUDI_MME_DT", "bf16", 1);
+    EXPECT_EQ(static_cast<int>(ggml::gaudi::ops_knobs::instance().mme_dt()),
+              static_cast<int>(mme_dt_t::bf16));
+    EXPECT_EQ(static_cast<int>(ggml::gaudi::backend_knobs::instance().mme_dt()),
+              static_cast<int>(mme_dt_t::bf16));
+
+    clear();
+}
+
+// h1357: the seam choice. Under AUTO a BF16 weight selects the bf16 seam and an
+// F16 weight the fp16 seam; an explicit selector pins the seam regardless of the
+// weight (the claim's separate type-match then refuses the mismatched weight).
+TEST(knobs, mme_dt_auto_follows_the_weight_and_explicit_pins) {
+    using ggml::gaudi::mme_dt_t;
+    using ggml::gaudi::mme_seam_is_bf16;
+
+    env_writer::unsetenv("GGML_GAUDI_MME_DT");
+    const mme_dt_t auto_dt = ggml::gaudi::backend_knobs::instance().mme_dt();
+    ASSERT_EQ(static_cast<int>(auto_dt), static_cast<int>(mme_dt_t::auto_));
+    EXPECT_TRUE(mme_seam_is_bf16(auto_dt, GGML_TYPE_BF16));
+    EXPECT_FALSE(mme_seam_is_bf16(auto_dt, GGML_TYPE_F16));
+
+    env_writer::setenv("GGML_GAUDI_MME_DT", "bf16", 1);
+    const mme_dt_t pinned_bf16 = ggml::gaudi::backend_knobs::instance().mme_dt();
+    EXPECT_EQ(static_cast<int>(pinned_bf16), static_cast<int>(mme_dt_t::bf16));
+    EXPECT_TRUE(mme_seam_is_bf16(pinned_bf16, GGML_TYPE_BF16));
+    // pinned bf16: the seam stays bf16 even for an F16 weight; the claim's
+    // type-match is what refuses that combination.
+    EXPECT_TRUE(mme_seam_is_bf16(pinned_bf16, GGML_TYPE_F16));
+
+    env_writer::setenv("GGML_GAUDI_MME_DT", "f16", 1);
+    const mme_dt_t pinned_f16 = ggml::gaudi::backend_knobs::instance().mme_dt();
+    EXPECT_EQ(static_cast<int>(pinned_f16), static_cast<int>(mme_dt_t::fp16));
+    EXPECT_FALSE(mme_seam_is_bf16(pinned_f16, GGML_TYPE_BF16));
+    EXPECT_FALSE(mme_seam_is_bf16(pinned_f16, GGML_TYPE_F16));
+
+    env_writer::unsetenv("GGML_GAUDI_MME_DT");
+}

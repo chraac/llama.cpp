@@ -3302,18 +3302,20 @@ static const char * gemv_kernel_name(uint32_t rows) {
 // MUL_MAT is planned as the two `abt` engine descriptors, the f32 activation is
 // cast into a f16 scratch by the shipped K15 cast kernel, the fp16 output plane
 // is read back and widened into the f32 destination, and the pair is submitted
-// through mme_submit_fp16_abt. Off by default (absent/empty env = OFF). Real
+// through mme_submit_fp16_abt. DEFAULT ON since h1357 (unset/empty or any
+// value but exactly "0"); GGML_GAUDI_MME_MUL_MAT=0 is the opt-out. Real
 // device only (the mock CPU-computes a fixed kernel set and has no scal-ccb
 // transport). h21's rule: an engaged claim prints a trace line naming the seam,
 // both CB VAs and both descriptor md5s — a claimed op with no trace line is a
-// no-op.
-// h737 — the shipped seam's operand dtype. GGML_GAUDI_MME_DT selects it:
-// absent/empty (or any value other than "bf16") = fp16, the shipped default;
-// the literal "bf16" = bf16 weights (A/W bf16, C still fp16). A string compare,
-// not env_on: env_on treats "0" as ON, which would make the fp16 default
-// impossible to express. The value is a dtype selector, not an on/off flag.
-static bool mme_seam_dtype_bf16() {
-    return ops_knobs::instance().mme_dt_bf16();
+// no-op. h1357: those trace lines are gated behind GGML_GAUDI_CLAIM_TRACE, so
+// a flagless run prints nothing per claimed op.
+// h737 — the shipped seam's operand dtype. GGML_GAUDI_MME_DT is a three-state
+// selector (h1357): absent/empty = AUTO, which follows the weight's type
+// (BF16 -> bf16 seam, F16 -> fp16 seam); the literal "bf16" pins the bf16 seam;
+// any other non-empty value pins the fp16 seam (the pre-flip default). Parsed
+// once in ops_knobs; mme_seam_is_bf16() is the same rule supports_op uses.
+static ggml::gaudi::mme_dt_t mme_seam_dt() {
+    return ops_knobs::instance().mme_dt();
 }
 
 // h766 — GGML_GAUDI_MME_CG: where the claim's completion comes from. Unset,
@@ -3337,11 +3339,16 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     if (!ops_knobs::instance().mme_mul_mat()) {
         return false;
     }
-    // h737: admit F16 (fp16 seam) or BF16 (bf16 seam), but the weight's type
-    // MUST match the knob's dtype or the descriptor and the operand bytes
-    // disagree. knob absent => dt_bf16 false => only F16 engages, so a bf16
-    // weight still falls back (the fp16 path is byte-identical, opt-in bf16).
-    const bool dt_bf16 = mme_seam_dtype_bf16();
+    // h1357: the per-claim trace lines are gated on GGML_GAUDI_CLAIM_TRACE,
+    // read once in the ops-knobs constructor. Unset => a claimed op prints
+    // nothing (errors and failures below still print).
+    const bool trace = ops_knobs::instance().claim_trace();
+    // h737/h1357: admit F16 (fp16 seam) or BF16 (bf16 seam), but the weight's
+    // type MUST match the seam dtype or the descriptor and the operand bytes
+    // disagree. The seam follows an explicit GGML_GAUDI_MME_DT; under AUTO
+    // (unset/empty) it follows the weight, so a bf16 weight now engages by
+    // default while an F16 weight keeps the fp16 seam.
+    const bool dt_bf16 = ggml::gaudi::mme_seam_is_bf16(mme_seam_dt(), w->type);
     if ((w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) || ((w->type == GGML_TYPE_BF16) != dt_bf16) ||
         dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
         return false;
@@ -3358,6 +3365,23 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         return false;
     }
     using namespace ggml::gaudi;
+
+    // h1357: the weight must be on a DEVICE buffer, and this is decided BEFORE
+    // anything else happens. The claim is the default now, so a flagless
+    // f16/bf16 model whose weights are host-resident reaches this line on every
+    // large MUL_MAT. Such a weight never had a card-proven MME path (h769: it
+    // fails at the first MUL_MAT with `host map failed`), so the claim refuses
+    // it quietly here and the op takes the TPC path with nothing left behind --
+    // no pass flush, no armed cast signal, no cast launch, no scratch slot, no
+    // host-map attempt and no error line per op. A refusal that is the designed
+    // fallback is not an error; the diagnostic stays under GGML_GAUDI_CLAIM_TRACE.
+    // The multi-token supports_op terms use the same rule (mme_weight_ok).
+    if (w->buffer == nullptr || ggml_backend_buffer_is_host(w->buffer)) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: weight is not on a device buffer (refused)\n");
+        }
+        return false;
+    }
 
     // h1338: the weight-size gate (mme::mme_weight_worth_it). At one token a
     // weight under 48 MiB stays on the TPC GEMV, which is faster there; above
@@ -3450,6 +3474,8 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: no f32 C scratch\n");
         return false;
     }
+    // A device-buffer weight's address is its own data pointer (the early guard
+    // refused a host-resident one), so this only catches an unplaced weight.
     const uint64_t b_va = gaudi_tensor_addr(w, fd);
     if (b_va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: weight has no device address\n");
@@ -3474,7 +3500,8 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         // No host wait: the MME and the cast ride one program, and the widen/trim
         // queued below are the pass's published words.
         gaudi_raw_dispatch mme_raw{};
-        if (!mme_prepare_fp16_abt(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l))) {
+        if (!mme_prepare_fp16_abt(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l),
+                                  trace)) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: prepare: %s\n", err.empty() ? "(no reason)" : err.c_str());
             return false;
         }
@@ -3482,10 +3509,12 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: queue-in-pass refused\n");
             return false;
         }
-        GGML_LOG_INFO(
-            "ggml-gaudi: mme-mulmat seam QUEUED-IN-PASS M=%u N=%u K=%u (the MME list rides the "
-            "pass's program; A 0x%llx C 0x%llx)\n",
-            shape.m, shape.n, shape.k, (unsigned long long) a_va, (unsigned long long) c_va);
+        if (trace) {
+            GGML_LOG_INFO(
+                "ggml-gaudi: mme-mulmat seam QUEUED-IN-PASS M=%u N=%u K=%u (the MME list rides the "
+                "pass's program; A 0x%llx C 0x%llx)\n",
+                shape.m, shape.n, shape.k, (unsigned long long) a_va, (unsigned long long) c_va);
+        }
     } else {
         const bool cg_on   = mme_cg_on();
         uint64_t   cg_seed = 0;
@@ -3496,10 +3525,12 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
                                cg_err.empty() ? "(no reason)" : cg_err.c_str());
                 return false;
             }
-            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: completion on scal compute_completion_queue0, seed %llu\n",
-                          (unsigned long long) cg_seed);
+            if (trace) {
+                GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: completion on scal compute_completion_queue0, seed %llu\n",
+                              (unsigned long long) cg_seed);
+            }
         }
-        if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on)) {
+        if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on, trace)) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: submit: %s\n", err.empty() ? "(no reason)" : err.c_str());
             return false;
         }
@@ -3511,10 +3542,12 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
                                cg_err.empty() ? "(no reason)" : cg_err.c_str());
                 return false;
             }
-            GGML_LOG_INFO(
-                "ggml-gaudi: mme-mulmat seam: completion on scal compute_completion_queue0, "
-                "credit %llu -> %llu\n",
-                (unsigned long long) cg_seed, (unsigned long long) (cg_seed + 1));
+            if (trace) {
+                GGML_LOG_INFO(
+                    "ggml-gaudi: mme-mulmat seam: completion on scal compute_completion_queue0, "
+                    "credit %llu -> %llu\n",
+                    (unsigned long long) cg_seed, (unsigned long long) (cg_seed + 1));
+            }
         }
     }
 
@@ -3571,13 +3604,15 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: pass flush after the claim failed\n");
         return false;
     }
-    if (merged) {
-        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s in-pass (A 0x%llx B 0x%llx C 0x%llx)\n", dst->name,
-                      (unsigned long long) a_va, (unsigned long long) b_va, (unsigned long long) c_va);
-    } else {
-        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s wall=%llu us (A 0x%llx B 0x%llx C 0x%llx)\n", dst->name,
-                      (unsigned long long) wall, (unsigned long long) a_va, (unsigned long long) b_va,
-                      (unsigned long long) c_va);
+    if (trace) {
+        if (merged) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s in-pass (A 0x%llx B 0x%llx C 0x%llx)\n", dst->name,
+                          (unsigned long long) a_va, (unsigned long long) b_va, (unsigned long long) c_va);
+        } else {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s wall=%llu us (A 0x%llx B 0x%llx C 0x%llx)\n", dst->name,
+                          (unsigned long long) wall, (unsigned long long) a_va, (unsigned long long) b_va,
+                          (unsigned long long) c_va);
+        }
     }
     return true;
 }
@@ -3604,9 +3639,10 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
     // kernels carry it as index-space dim1 — one launch per op.
     const uint32_t n_tok = (uint32_t) x->ne[1];
 
-    // h596: the MME claim seam. Off by default; fp16 weights only.
-    // When it engages it owns the op (returns handled), else the
-    // shipped TPC GEMV/GEMM path below runs unchanged.
+    // h596/h1357: the MME claim seam, DEFAULT ON (GGML_GAUDI_MME_MUL_MAT=0 is
+    // the opt-out); f16 or bf16 weights by MME_DT (AUTO follows the weight).
+    // When it engages it owns the op (returns handled), else the shipped TPC
+    // GEMV/GEMM path below runs unchanged.
     if (mme_mul_mat_claim(l, w, dst, n, k, n_tok)) {
         return true;
     }

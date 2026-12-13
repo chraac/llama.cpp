@@ -101,8 +101,10 @@ class session_knobs {
     // CCB_DEFAULT_STREAM_ID when unset, empty or invalid.
     uint32_t mme_stream_id() const { return mme_stream_id_; }
 
-    // GGML_GAUDI_MME_SHAPE / GGML_GAUDI_MME_STATIC_OPCODE: raw strings (nullptr
-    // when unset); the callers compare them by value as before.
+    // GGML_GAUDI_MME_SHAPE / GGML_GAUDI_MME_STATIC_OPCODE: raw strings. SHAPE
+    // is nullptr when unset; STATIC_OPCODE defaults to "sfg" (nibble 5, the
+    // carrier every measured run used) when unset or empty, and any non-empty
+    // value keeps its old meaning (the scal-stream mapping).
     const char * mme_shape() const { return mme_shape_; }
     const char * mme_static_opcode() const { return mme_static_opcode_; }
 
@@ -229,7 +231,13 @@ class session_knobs {
         }
 
         mme_shape_         = str("GGML_GAUDI_MME_SHAPE");
+        // h1357: DEFAULT "sfg" (nibble 5, the shipped carrier) when unset or
+        // empty; any non-empty value keeps its meaning (including the "6" /
+        // "sfg6" negative control).
         mme_static_opcode_ = str("GGML_GAUDI_MME_STATIC_OPCODE");
+        if (mme_static_opcode_ == nullptr || mme_static_opcode_[0] == '\0') {
+            mme_static_opcode_ = "sfg";
+        }
 
         mme_transport_sched_ = false;
         if (const char * t = knob_getenv("GGML_GAUDI_MME_TRANSPORT"); t != nullptr) {
@@ -321,7 +329,7 @@ class session_knobs {
     bool     ccb_area_host_shared_  = false;
     uint32_t mme_stream_id_         = CCB_DEFAULT_STREAM_ID;
     const char * mme_shape_         = nullptr;
-    const char * mme_static_opcode_ = nullptr;
+    const char * mme_static_opcode_ = "sfg";
     bool     mme_transport_sched_   = false;
     bool     scal_copy_             = false;
     bool     mme_stream_submit_     = false;

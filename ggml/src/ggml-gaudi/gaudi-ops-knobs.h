@@ -16,6 +16,8 @@
 //   on         — set and non-empty (the env_on convention; "0" is ON)
 //   not_zero   — ON unless exactly "0" (unset and empty are ON)
 //   set_nonzero— set, non-empty and not exactly "0" (unset is OFF)
+// GGML_GAUDI_MME_DT is none of these: it is a three-state dtype selector
+// (auto_ / fp16 / bf16) defined in gaudi-ops.h.
 // Strings are the environment's pointers (stable for the process lifetime).
 
 #include "gaudi-d4-kernel-name.h"  // d4_pair_kernel_name, copy_packed_kernel_name, the xd predicates
@@ -101,10 +103,16 @@ class ops_knobs {
     const char *     cpy_packed_kernel() const { return cpy_packed_kernel_; }
     bool             add_tail() const { return add_tail_; }
     bool             add_bcast() const { return add_bcast_; }
-    bool             mme_dt_bf16() const { return mme_dt_bf16_; }
+    // h1357: the three-state MME seam selector (GGML_GAUDI_MME_DT): auto_ when
+    // unset/empty (follow the weight), the literal "bf16", or fp16 for any
+    // other non-empty value.
+    mme_dt_t         mme_dt() const { return mme_dt_; }
     bool             mme_cg() const { return mme_cg_; }
+    // h1357: the MME claim gate is DEFAULT ON: unset/empty (and any value but
+    // exactly "0") engages it; GGML_GAUDI_MME_MUL_MAT=0 is the opt-out.
     bool             mme_mul_mat() const { return mme_mul_mat_; }
-    // h1337 Item 1: the claim's MME dispatch rides the pass's scheduler program.
+    // h1357: DEFAULT ON like mme_mul_mat: the claim's MME dispatch rides the
+    // pass's scheduler program unless GGML_GAUDI_MME_IN_PASS is exactly "0".
     bool             mme_in_pass() const { return mme_in_pass_; }
     const char *     gemv_sp_kernel() const { return gemv_sp_kernel_; }
     bool             cpy_packed() const { return cpy_packed_; }
@@ -265,13 +273,21 @@ class ops_knobs {
         add_tail_   = not_zero("GGML_GAUDI_ADD_TAIL");
         add_bcast_  = not_zero("GGML_GAUDI_ADD_BCAST");
 
+        // h1357: GGML_GAUDI_MME_DT is a three-state seam selector: unset/empty
+        // is AUTO (follow the weight: BF16 -> bf16, F16 -> fp16); the literal
+        // "bf16" is the bf16 seam only; any other non-empty value is the fp16
+        // seam only (the pre-flip meaning kept for an explicit value).
         {
             const char * v = str("GGML_GAUDI_MME_DT");
-            mme_dt_bf16_   = v != nullptr && std::strcmp(v, "bf16") == 0;
+            mme_dt_        = v == nullptr || v[0] == '\0' ? mme_dt_t::auto_
+                          : std::strcmp(v, "bf16") == 0   ? mme_dt_t::bf16
+                                                          : mme_dt_t::fp16;
         }
         mme_cg_      = set_nonzero("GGML_GAUDI_MME_CG");
-        mme_mul_mat_ = on("GGML_GAUDI_MME_MUL_MAT");
-        mme_in_pass_ = set_nonzero("GGML_GAUDI_MME_IN_PASS");
+        // h1357: DEFAULT ON (unset/empty and any value but exactly "0"); the
+        // literal "0" is the opt-out (not_zero, not on).
+        mme_mul_mat_ = not_zero("GGML_GAUDI_MME_MUL_MAT");
+        mme_in_pass_ = not_zero("GGML_GAUDI_MME_IN_PASS");
         gemv_sp_kernel_ = str("GGML_GAUDI_GEMV_SP_KERNEL");
         {
             const char * v = str("GGML_GAUDI_FA_KERNEL");
@@ -403,10 +419,10 @@ class ops_knobs {
     const char *     cpy_packed_kernel_    = "ggml_copy_packed_f32_sqz0probe";
     bool             add_tail_             = true;
     bool             add_bcast_            = true;
-    bool             mme_dt_bf16_          = false;
+    mme_dt_t         mme_dt_               = mme_dt_t::auto_;
     bool             mme_cg_               = false;
-    bool             mme_mul_mat_          = false;
-    bool             mme_in_pass_          = false;
+    bool             mme_mul_mat_          = true;
+    bool             mme_in_pass_          = true;
     const char *     gemv_sp_kernel_       = nullptr;
     bool             cpy_packed_           = true;
     const char *     fa_kernel_            = "ggml_flash_attn_ext_f32_chains2";

@@ -61,9 +61,12 @@ class backend_knobs {
     // weights. OFF when unset, empty or exactly "0".
     bool weight_on_device() const { return weight_on_device_; }
 
-    // GGML_GAUDI_MME_DT (h783): the MME seam operand dtype. true only for the
-    // literal "bf16"; unset/empty/anything else is the fp16 default.
-    bool mme_dt_bf16() const { return mme_dt_bf16_; }
+    // GGML_GAUDI_MME_DT (h783, h1357): the MME seam operand-dtype selector.
+    // auto_ when unset/empty (follow the weight: BF16 -> bf16 seam, F16 ->
+    // fp16), the literal "bf16", or fp16 for any other non-empty value. The
+    // string parse lives in load(); this is the same three-state type the
+    // claim's ops_knobs returns.
+    mme_dt_t mme_dt() const { return mme_dt_; }
 
     // GGML_GAUDI_DEVICE_MAX_ALLOC_MB (h758): the DEVICE buffer type's
     // per-allocation ceiling, in bytes. Unset/empty/0/garbage keeps 12 GiB
@@ -105,8 +108,9 @@ class backend_knobs {
     // to a non-empty value other than exactly "0".
     bool f16_gemm() const { return f16_gemm_; }
 
-    // GGML_GAUDI_MME_MUL_MAT (h774): the MME seam's claim gate. ON when set
-    // and non-empty.
+    // GGML_GAUDI_MME_MUL_MAT (h774, h1357): the MME seam's claim gate. DEFAULT
+    // ON: unset/empty (and any value but exactly "0") claims; "0" is the
+    // opt-out.
     bool mme_mul_mat() const { return mme_mul_mat_; }
 
     // GGML_GAUDI_CLAIM_EXTRA: the broad claim family. ON when set and
@@ -169,7 +173,14 @@ class backend_knobs {
         rms_norm_scale_   = not_zero("GGML_GAUDI_RMS_NORM_SCALE");
         rms_norm_scale_s_ = not_zero("GGML_GAUDI_RMS_NORM_SCALE_S");
         weight_on_device_ = strict_on("GGML_GAUDI_WEIGHT_ON_DEVICE");
-        mme_dt_bf16_      = str_eq("GGML_GAUDI_MME_DT", "bf16");
+        // h1357: three-state seam selector: unset/empty = AUTO (follow the
+        // weight's type), "bf16" = bf16 only, any other non-empty = fp16 only.
+        {
+            const char * v = knob_getenv("GGML_GAUDI_MME_DT");
+            mme_dt_        = v == nullptr || v[0] == '\0' ? mme_dt_t::auto_
+                          : std::strcmp(v, "bf16") == 0   ? mme_dt_t::bf16
+                                                          : mme_dt_t::fp16;
+        }
 
         // h758: the same parse and validation as the original helper:
         // unset/empty/0/garbage keeps the default, and the MiB->byte multiply
@@ -193,7 +204,7 @@ class backend_knobs {
         q5k_off_            = off("GGML_GAUDI_Q5_K");
         iq4_xs_off_         = off("GGML_GAUDI_IQ4_XS");
         f16_gemm_           = strict_on("GGML_GAUDI_F16_GEMM");
-        mme_mul_mat_        = on("GGML_GAUDI_MME_MUL_MAT");
+        mme_mul_mat_        = not_zero("GGML_GAUDI_MME_MUL_MAT");
         claim_extra_        = on("GGML_GAUDI_CLAIM_EXTRA");
         claim_scale_off_    = off("GGML_GAUDI_CLAIM_SCALE");
         claim_scale_on_     = strict_on("GGML_GAUDI_CLAIM_SCALE");
@@ -236,11 +247,6 @@ class backend_knobs {
         return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
     }
 
-    static bool str_eq(const char * n, const char * want) {
-        const char * v = knob_getenv(n);
-        return v != nullptr && std::strcmp(v, want) == 0;
-    }
-
     static const char * str(const char * n) { return knob_getenv(n); }
 
     bool        q8_trace_         = false;
@@ -250,7 +256,7 @@ class backend_knobs {
     bool        rms_norm_scale_   = true;
     bool        rms_norm_scale_s_ = true;
     bool        weight_on_device_ = false;
-    bool        mme_dt_bf16_      = false;
+    mme_dt_t    mme_dt_           = mme_dt_t::auto_;
     std::size_t device_max_alloc_bytes_ = (std::size_t) 12288 << 20;
     const char * claim_off_str_   = nullptr;
     bool        fold_time_        = false;
@@ -263,7 +269,7 @@ class backend_knobs {
     bool        q5k_off_          = false;
     bool        iq4_xs_off_       = false;
     bool        f16_gemm_         = false;
-    bool        mme_mul_mat_      = false;
+    bool        mme_mul_mat_      = true;
     bool        claim_extra_      = false;
     bool        claim_scale_off_  = false;
     bool        claim_scale_on_   = false;

@@ -407,15 +407,16 @@ class hlthunk_launcher final : public launcher {
         // once, in this per-launcher constructor.
         scal_pass_on_ = !ggml::gaudi::scal_pass_knob_off();
         // h1337 Item 1: the claim's MME dispatch rides the pass's scheduler
-        // program instead of its own transport. Default OFF; exactly "0" or
-        // unset/empty is OFF. Read once, here, in the per-launcher constructor.
+        // program instead of its own transport. h1357: DEFAULT ON — unset or
+        // empty (and any value but exactly "0") engages it; the literal "0"
+        // is the opt-out. Read once, here, in the per-launcher constructor.
         // h1357: the L10 prepared-pass cache is NO LONGER disabled under this
         // knob: a pass that carries a merged MME stores the dispatch and its two
         // CB images with the chunk list, and a replay re-publishes them (see
         // pass_cache_on() and pass_cache_replay()).
         {
             const char * v     = ggml::gaudi::knob_getenv("GGML_GAUDI_MME_IN_PASS");
-            claim_mme_in_pass_ = v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+            claim_mme_in_pass_ = v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
         }
         // h1337 diagnostic bisect: GGML_GAUDI_MME_IN_PASS_DIAG is a bitmask,
         // meaningful only under MME_IN_PASS, read ONCE here. 1: no widen fence;
@@ -3345,11 +3346,12 @@ class hlthunk_launcher final : public launcher {
     // submit path is byte-identical to the pre-change backend. The pass cannot
     // engage without the shim (every consumer also tests session_->scal()).
     bool                  scal_pass_on_                = false;
-    // h1337 Item 1: GGML_GAUDI_MME_IN_PASS, read ONCE in the constructor. When
-    // set, the claim queues its MME dispatch into the pass being built instead
-    // of submitting it on its own transport. h1357: the L10 prepared-pass cache
-    // is no longer disabled under it -- a pass that carries a merged MME stores
-    // the dispatch and its two CB images, and a replay re-publishes them.
+    // h1337 Item 1: GGML_GAUDI_MME_IN_PASS, read ONCE in the constructor.
+    // DEFAULT ON (h1357): unset/empty and any value but exactly "0" queue the
+    // claim's MME dispatch into the pass being built instead of submitting it
+    // on its own transport; "0" is the opt-out. h1357: the L10 prepared-pass
+    // cache is no longer disabled under it -- a pass that carries a merged MME
+    // stores the dispatch and its two CB images, and a replay re-publishes them.
     bool                  claim_mme_in_pass_           = false;
     // The pending MME dispatch the claim queued for the pass being built: the
     // raw carrier fields, the TPC-chunk count at which it was queued (its
