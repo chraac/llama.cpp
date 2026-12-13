@@ -41,6 +41,7 @@ const Case kCases[] = {
     {"fq",     Body::Fq},        // h1348: the fused body
     {"fqd",    Body::Fqd},       // h1349 Item 1: the fused body with the plane write-back
     {"fs",     Body::Fs},        // h1350: the fused body with its plane in a scratch tensor
+    {"fr",     Body::Fr},        // h1352: the same with pass 1 hand-pipelined
     {"",       Body::Invalid},   // the retired "empty == stage 0" default
     {nullptr,  Body::Invalid},
     {"stage",  Body::Invalid},   // the staged ELF arm (retired)

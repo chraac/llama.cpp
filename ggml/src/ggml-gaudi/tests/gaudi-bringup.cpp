@@ -9328,7 +9328,12 @@ int rung_stage_probe() {
     // h1350: the fused body with its plane in a SCRATCH TENSOR, on the same
     // activation (the user's shape: pass 1 stores, pass 2 is the shipped reader).
     const bool   body_fs    = body == gaudi_stage_probe::Body::Fs;
-    const bool   body_fused = body_chain || body_fq || body_fqd || body_fs;      // takes the f32 activation
+    // h1352: the same body with pass 1 hand-pipelined (one block per iteration:
+    // stage A of block b+1 is issued with stage B of block b); the register-relief
+    // winner, same operands, same scratch plane.
+    const bool   body_fr    = body == gaudi_stage_probe::Body::Fr;
+    const bool   body_scr   = body_fs || body_fr;                          // takes the scratch plane
+    const bool   body_fused = body_chain || body_fq || body_fqd || body_scr;     // takes the f32 activation
     const bool   body_gemv  = body_real || body_xp || body_fused;    // stores the {w_pad,1} f32 output
     const uint64_t vlm_kb   = body_vlm ? stage_env_u64("GAUDI_STAGE_VLM_KB", 4) : 0;
     const uint64_t vlm_nvec = vlm_kb * 4;
@@ -9359,7 +9364,7 @@ int rung_stage_probe() {
     // h1350: the scratch plane of the fs arm -- one region of nb x 1024 B per
     // 512-row item; the work item whose first row block is start[0] owns region
     // start[0], so every partition has its own bytes.
-    const uint64_t pl_bytes   = body_fs ? (uint64_t) items * nb * 1024 : 0;
+    const uint64_t pl_bytes   = body_scr ? (uint64_t) items * nb * 1024 : 0;
     // h1237 item 1: the witness reads the 64 f32 at x_d[64*G .. 64*G+63] and the
     // readback expects them from the HOST buffer (the 1 MiB-capped pattern the
     // device plane is tiled from), so the read must end inside
@@ -9446,8 +9451,8 @@ int rung_stage_probe() {
             return 1;
         }
     }
-    if (body_fs) {
-        // h1350: the fs arm's scratch plane ({items * nb * 1024, 1} u8)
+    if (body_scr) {
+        // h1350: the fs arm's scratch plane (the fr arm's too) ({items * nb * 1024, 1} u8)
         const uint64_t h = hlthunk_device_memory_alloc(fd, pl_bytes, 0, true, false);
         va[7]            = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
         if (va[7] == 0) {
@@ -9685,6 +9690,7 @@ int rung_stage_probe() {
                      : body_chain ? "gemv_q4_0_blk128shuf_xp"     // h1348: the reader; the producer runs first
                      : body_fq    ? "gemv_q4_0_blk128shuf_xp_fq"  // h1348: the fused body (plane in local memory)
                      : body_fqd   ? "gemv_q4_0_blk128shuf_xp_fqd" // h1349 Item 1: the fused body writing its plane back
+                     : body_fr    ? "gemv_q4_0_blk128shuf_xp_fr"  // h1352: the same, pass 1 hand-pipelined
                      : body_fs    ? "gemv_q4_0_blk128shuf_xp_fs"  // h1350: the fused body, plane in a scratch tensor
                                  : "xdrow_blk128";            // h1237 item 1: the lane-order witness
     d.index_space[0] = (uint32_t) work_items; // 512-row blocks (shuf/bias) or the 1-item xdrow
@@ -9748,7 +9754,7 @@ int rung_stage_probe() {
         d.tensors[4] = { va[4], { (uint32_t) w_pad, 1, 0, 0, 0 }, 4, {} };
         d.n_inputs   = 4;
     }
-    if (body_fs) {
+    if (body_scr) {
         // h1350: the scratch-tensor body's operands are the activation, the
         // weights, the scratch plane and the output.
         d.tensors[0] = { va[6], { k, 1, 0, 0, 0 }, 4, {} };
@@ -9806,7 +9812,7 @@ int rung_stage_probe() {
            " | w_q %.2f MB (weights), x_q %.2f MB (+%.1f%%), w_d-read %.2f MB (+%.1f%%),"
            " x_d-read %.3f MB | reads %.2f MB\n",
            body_vlm ? "vlm" : body_xdrow ? "xdrow" : body_shuf ? "shuf" : body_bias ? "bias"
-           : body_xp ? "xp" : body_chain ? "chain" : body_fq ? "fq" : body_fqd ? "fqd" : body_fs ? "fs" : "?", d.kernel_name,
+           : body_xp ? "xp" : body_chain ? "chain" : body_fq ? "fq" : body_fqd ? "fqd" : body_fr ? "fr" : body_fs ? "fs" : "?", d.kernel_name,
            stage, k, items, (unsigned long long) work_items, (unsigned long long) nb,
            parts, mask, runs, warm, (int) xdip, (int) xdpat,
            (double) wq_bytes / 1e6, (double) act_bytes / 1e6,
@@ -10044,9 +10050,9 @@ int rung_stage_probe() {
     // scratch plane (va[7], its region 0, the work item whose start[0] is 0);
     // nb x 1024 B.
     if (const char * plane_path = getenv("GAUDI_STAGE_DUMPFILE_PLANE");
-        plane_path != nullptr && plane_path[0] != '\0' && (body_chain || body_fqd || body_fs)) {
+        plane_path != nullptr && plane_path[0] != '\0' && (body_chain || body_fqd || body_scr)) {
         std::vector<uint8_t> pbuf((size_t) xq_bytes);
-        bool pok = s.copy_d2h_direct(pbuf.data(), body_fs ? va[7] : va[0], pbuf.size());
+        bool pok = s.copy_d2h_direct(pbuf.data(), body_scr ? va[7] : va[0], pbuf.size());
         FILE * pf = pok ? fopen(plane_path, "wb") : nullptr;
         if (pf != nullptr) {
             pok = fwrite(pbuf.data(), 1, pbuf.size(), pf) == pbuf.size();

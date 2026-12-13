@@ -212,6 +212,9 @@ set(ELF_MANIFEST_ROWS
     # h1350: the fused body with its plane in a scratch tensor (the user's shape);
     # its own ELF, loaded by name from the fixture's fs arm.
     "gemv_q4_0_blk128shuf_xp_fs|1|0|-||-1||||1"
+    # h1352: the same body with pass 1 hand-pipelined (one block per iteration);
+    # its own ELF, loaded by name from the fixture's fr arm.
+    "gemv_q4_0_blk128shuf_xp_fr|1|0|-||-1||||1"
     # h1237 item 4: the same body as a READER-ONLY x_d elimination -- one 64-lane
     # x_d tensor read per 64 blocks + a lane broadcast, bitwise the shipped
     # body's (card-proven). Own ELF, opt-in by GGML_GAUDI_Q4_XD_IN_PLANE=xr;
