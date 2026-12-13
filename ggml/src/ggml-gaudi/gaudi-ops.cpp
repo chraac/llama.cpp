@@ -843,6 +843,17 @@ const char * bias_fused_kernel() {
     return "ggml_gemv_q4_0_blk128bias_xr";
 }
 
+// h1353: one self-contained trace line per q4 GEMV launch (GGML_GAUDI_Q8_TRACE),
+// so a census can count launches per (kernel, k, n, items) from a log alone --
+// including the launches a hold releases one dispatch later, whose dispatch
+// line and launch line are not adjacent.
+void trace_q4_launch(const char * kernel, uint32_t k, uint32_t n, uint32_t n_tok, uint32_t items) {
+    if (ops_knobs::instance().q8_trace()) {
+        fprintf(stderr, "ggml-gaudi: q4 trace: LAUNCH kernel %s k %u n %u n_tok %u items %u\n", kernel, k, n, n_tok,
+                items);
+    }
+}
+
 bool bias_armed() {
     return bias_state.stage != bias_pending::none;
 }
@@ -1052,6 +1063,7 @@ bool bias_flush(ggml::gaudi::launcher & l) {
     }
     bias_state.stage = bias_pending::none;
     if (stage == bias_pending::gemv) {
+        trace_q4_launch(bias_state.d.kernel_name, bias_state.k, bias_state.n, 1, bias_state.d.index_space[0]);
         return l.launch(bias_state.d) == 0;
     }
     {
@@ -1061,6 +1073,7 @@ bool bias_flush(ggml::gaudi::launcher & l) {
         f.tensors[5]                     = gaudi_tensor_view(bias_state.add_dst, l.device_fd());
         f.n_inputs                       = 5;
         f.n_outputs                      = 1;
+        trace_q4_launch(f.kernel_name, bias_state.k, bias_state.n, 1, f.index_space[0]);
         if (l.launch(f) != 0) {
             return false;
         }
@@ -3571,6 +3584,10 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             l.device_fd() < 0) {
             return false;
         }
+        if (trace && q4) {
+            // h1353: one line per q4 MUL_MAT dispatch, before any path choice.
+            fprintf(stderr, "ggml-gaudi: q4 trace: DISPATCH dst %s k %u n %u n_tok %u\n", dst->name, k, n, n_tok);
+        }
         // Q4_K/Q5_K are affine (d*sc*q - dmin*m), so they carry a
         // third plane for the min and need the activation's block
         // sums. IQ4_XS has no min term: it is MXFP4's pair with the
@@ -3649,6 +3666,86 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                                    0;
         if ((mx || iqx) && lut == 0) {
             return false;
+        }
+        // h1353: the fused quantizer + GEMV route for the q4 blk128 xp decode
+        // GEMV (GGML_GAUDI_Q4_FUSE_KMAX, default 0 = OFF). One launch takes the
+        // f32 activation and does the quantizer's work inside the reader, so the
+        // quantizer launch, its ordering barrier and the D6 entry below never
+        // run for this GEMV. Decode only (n_tok == 1, which q4_blk128 already
+        // requires), the xp state only, and never on a shape another path owns:
+        // the bias hold replays a held descriptor under another kernel name, and
+        // D4 holds the ffn pair (D4 itself is on by default for Q8_0; the Q4 pair
+        // is GGML_GAUDI_D4_Q4, off by default, and q4_blk128_eligible already
+        // keeps the ffn halves off the blk128 plane when it is on). A real
+        // device only -- the ELF has no glue, so the mock cannot compute it. No
+        // fallback: a scratch failure is an error, because a per-launch fallback
+        // with identical graph-node words could replay the other route's
+        // prepared pass.
+        const uint32_t fuse_kmax = ops_knobs::instance().q4_fuse_kmax();
+        const bool     fuse      = q4_blk128 && fuse_kmax != 0 && n_tok == 1 && k <= fuse_kmax &&
+                              !q4_xd_in_plane_reader_only() && !gemv_bias_shape && !blk128_bias_shape &&
+                              !(d4_on() && d4_q4_on()) && l.real_device();
+        if (fuse) {
+            static std::atomic<bool> fuse_logged{ false };
+            if (!fuse_logged.exchange(true)) {
+                GGML_LOG_INFO(
+                    "ggml-gaudi: Q4 fused quantizer+GEMV ENGAGED (decode, xp: "
+                    "ggml_gemv_q4_0_blk128shuf_xp_fr for k <= %u, GGML_GAUDI_Q4_FUSE_KMAX)\n",
+                    fuse_kmax);
+            }
+            // The scratch plane: one region of B x 1024 B per work item, as
+            // h1350's body addresses it (start[0] * B * 1024). The launcher's
+            // scratch is keyed by byte size and never freed, so the key is the
+            // exact size: two shapes that differ keep distinct buffers and can
+            // run in one pass, and only same-size launches share.
+            const uint32_t items      = w_pad / 512;
+            const size_t   plane_dim0 = (size_t) items * nb * 1024;
+            const uint64_t plane      = l.scratch(plane_dim0);
+            if (plane == 0) {
+                GGML_LOG_ERROR("ggml-gaudi: q4 fused: scratch plane unavailable (%zu B)\n", plane_dim0);
+                return false;
+            }
+            d.kernel_name    = "ggml_gemv_q4_0_blk128shuf_xp_fr";
+            d.index_space[0] = items;
+            d.index_space[1] = 1;
+            d.n_tok          = n_tok;
+            g_graph_n_tok    = n_tok;
+            d.parts_hint     = q4_decode_parts_hint();
+            d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
+            d.tensors[1]     = {
+                w_q, { w_pad * (k / 2), 0, 0, 0, 0 },
+                 1, {}
+            };
+            d.tensors[2] = {
+                w_d, { w_pad, nb, 0, 0, 0 },
+                 2, {}
+            };
+            // The plane is the kernel's fourth positional operand and an
+            // OUTPUT here. h150: a consumer's INPUT waits only on records that
+            // actually wrote the range, so two same-size fused launches would
+            // not be ordered through a plane declared as an input on both (each
+            // would skip the other's read-only record). As an output the later
+            // launch waits for the earlier one, which is what the shared
+            // size-keyed buffer needs.
+            d.tensors[3] = {
+                plane, { (uint32_t) plane_dim0, 1, 0, 0, 0 },
+                 1, {}
+            };
+            d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
+            d.n_inputs   = 3;
+            d.n_outputs  = 2;
+            ggml::gaudi::timing::get().fused_launches++;
+            if (trace) {
+                fprintf(stderr,
+                        "ggml-gaudi: q4 trace: launching FUSED gemv (k %u, n %u, items %u, plane %zu B, kernel %s)\n",
+                        k, n, items, plane_dim0, d.kernel_name);
+            }
+            trace_q4_launch(d.kernel_name, k, n, n_tok, items);
+            const int rc = l.launch(d);
+            if (trace) {
+                fprintf(stderr, "ggml-gaudi: q4 trace: fused gemv done rc=%d\n", rc);
+            }
+            return rc == 0;
         }
         // K16: the quantizer writes x_q/x_d and the GEMV reads
         // them, but they are two launches and a command submission
@@ -4333,6 +4430,9 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             fprintf(stderr, "ggml-gaudi: %s trace: launching gemv (items %u, kernel %s)\n", q4 ? "q4" : "q8",
                     d.index_space[0], d.kernel_name);
         }
+        if (q4) {
+            trace_q4_launch(d.kernel_name, k, n, n_tok, d.index_space[0]);
+        }
         // D4: gate and up as one launch. h33 extends it to Q4_0
         // (the 27B's ffn pair) through GGML_GAUDI_D4_Q4, which is
         // DEFAULT OFF since h1088: the fused body is stuck on the
@@ -4785,6 +4885,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                     f.tensors[5]                     = gaudi_tensor_view(dst, l.device_fd());          // the ADD's dst
                     f.n_inputs                       = 5;
                     f.n_outputs                      = 1;
+                    trace_q4_launch(f.kernel_name, bias_state.k, bias_state.n, 1, f.index_space[0]);
                     return l.launch(f) == 0;
                 }
                 // elementwise: 1-D index space, one work item per 64-lane

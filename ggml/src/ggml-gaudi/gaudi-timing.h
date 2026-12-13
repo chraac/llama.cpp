@@ -110,6 +110,9 @@ struct timing {
     // headline; a hit that is not followed by a launch is the whole saving.
     size_t quant_launches = 0;
     size_t quant_hits     = 0;
+    // h1353: q4 decode GEMVs that took the fused quantizer + GEMV route
+    // (GGML_GAUDI_Q4_FUSE_KMAX): one launch, no quantizer launch counted above.
+    size_t fused_launches = 0;
 
     // h1044: why each D6 miss happened. The census above says a token launches
     // 65.3 quantizers, 48.3 of them served from the cache and 17.1 not; h1034
@@ -261,6 +264,9 @@ struct timing {
         // D6 census: quantizer launches, and the GEMVs that skipped one
         fprintf(stderr, "[gaudi-timing] --- quantize: %zu launches, %zu hits ---\n", quant_launches,
                 quant_hits);
+        if (fused_launches != 0) {
+            fprintf(stderr, "[gaudi-timing] --- fused q4 gemv: %zu launches ---\n", fused_launches);
+        }
         // h1044: the misses behind the launch count, classified -- why each
         // quantize did not reuse a cached plane. Sum of the four == launches
         // in a clean run (every counted quantizer is one miss here).

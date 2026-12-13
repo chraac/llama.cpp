@@ -65,6 +65,11 @@ class ops_knobs {
     bool             q4_removed() const { return q4_removed_; }
     uint32_t         q4_decode_parts() const { return q4_decode_parts_; }
     uint32_t         q6_decode_parts() const { return q6_decode_parts_; }
+    // h1353: the fused quantizer + GEMV route for the q4 blk128 xp decode GEMV.
+    // 0 (unset / empty) is OFF: the shipped two-dispatch chain. A value K fuses
+    // every xp decode GEMV (n_tok == 1) whose k is <= K. Off by default; the
+    // default flip is the user's after the h1353 gate.
+    uint32_t q4_fuse_kmax() const { return q4_fuse_kmax_; }
     bool             chain_dump() const { return chain_dump_; }
     bool             rms_norm_scale() const { return rms_norm_scale_; }
     bool             rms_norm_scale_s() const { return rms_norm_scale_s_; }
@@ -182,6 +187,12 @@ class ops_knobs {
         {
             const char * v   = str("GGML_GAUDI_Q6_DECODE_PARTS");
             q6_decode_parts_ = (v != nullptr && v[0] != '\0') ? (uint32_t) std::strtoul(v, nullptr, 0) : 0u;
+        }
+        // h1353: Q4_FUSE_KMAX: unset/empty is 0 (OFF, the two-dispatch chain);
+        // any other text is the largest k the fused route takes.
+        {
+            const char * v = str("GGML_GAUDI_Q4_FUSE_KMAX");
+            q4_fuse_kmax_  = (v != nullptr && v[0] != '\0') ? (uint32_t) std::strtoul(v, nullptr, 0) : 0u;
         }
 
         chain_dump_        = on("GGML_GAUDI_CHAIN_DUMP");
@@ -356,6 +367,7 @@ class ops_knobs {
     bool             q4_removed_           = false;
     uint32_t         q4_decode_parts_      = 24u;
     uint32_t         q6_decode_parts_      = 0u;
+    uint32_t         q4_fuse_kmax_         = 0u;
     bool             chain_dump_           = false;
     bool             rms_norm_scale_       = true;
     bool             rms_norm_scale_s_     = true;
