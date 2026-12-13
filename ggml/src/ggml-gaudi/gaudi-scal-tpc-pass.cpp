@@ -1395,8 +1395,20 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         // pass refused). A home already fixed smaller than the budget keeps
         // the cache off (no repeated refuse-and-fallback). R8: the plain home
         // is `list_slots` 64 KiB regions, one per possible in-flight pass.
+        // h1357: an active cache holds its budget AND one plain home, so an
+        // uncached pass (e.g. one carrying an MME dispatch) has a region of its
+        // own that the cache never writes; see scal_pass_plain_slot_off. The
+        // sum must not wrap: a budget that large would fail the allocation
+        // anyway, so degrade the cache rather than reserve a short home.
         const uint32_t plain_home = (uint32_t) SCAL_PASS_DEFAULT_AREA * list_slots;
-        uint32_t       home_bytes = cache_active ? cfg.budget : plain_home;
+        uint32_t       home_bytes = plain_home;
+        if (cache_active) {
+            if (cfg.budget > 0xFFFFFFFFu - plain_home) {
+                cache_active = false;
+            } else {
+                home_bytes = cfg.budget + plain_home;
+            }
+        }
         if (cache_active && ss->list_home_bytes() != 0 && ss->list_home_bytes() < home_bytes) {
             cache_active = false;
             home_bytes   = plain_home;
@@ -1423,6 +1435,13 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         slot_va         = list_area_va + slot_off;
         slot_core       = list_area_core + slot_off;
         if (!cache_active) {
+            // h1357: never stage over the cache's region. When the held home
+            // also reserves the cache's budget, the plain path takes the last
+            // SCAL_PASS_DEFAULT_AREA bytes of this slot; with a plain-only home
+            // the offset is 0 and today's addresses are unchanged.
+            const uint32_t plain_off = scal_pass_plain_slot_off(held, list_slots);
+            slot_va   += plain_off;
+            slot_core += plain_off;
             // The plain path stages one pass's lists into its slot. Cap the host
             // stage at one 64 KiB area even if a larger buffer is held.
             const uint32_t stage_bytes = slot_home_bytes < SCAL_PASS_DEFAULT_AREA ? slot_home_bytes

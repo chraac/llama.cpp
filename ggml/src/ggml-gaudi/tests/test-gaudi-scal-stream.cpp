@@ -2057,6 +2057,39 @@ TEST(ScalListCacheHost, VendorInitKeepsTheListCacheActive) {
     EXPECT_FALSE(scal_list_cache_active(false, H::ecb_area));
 }
 
+// h1357: an uncached pass (e.g. one carrying an MME dispatch) must stage in a
+// region the list cache never uses. The cache owns the first per-slot budget
+// bytes; the plain path owns the LAST SCAL_PASS_DEFAULT_AREA bytes of each
+// slot. With the cache off (the held home is exactly the plain home) the offset
+// is 0, so every cache-off address is unchanged; with the cache's home held it
+// is the slot's size minus one plain area, and the two regions never overlap —
+// for one slot and for the depth-2 two-slot home alike.
+TEST(ScalListCacheHost, PlainSlotRegionDoesNotOverlapTheCache) {
+    // Cache off: the held home is exactly the plain home -> offset 0, for one
+    // and two slots.
+    EXPECT_EQ(scal_pass_plain_slot_off(SCAL_PASS_DEFAULT_AREA * 1, 1), 0u);
+    EXPECT_EQ(scal_pass_plain_slot_off(SCAL_PASS_DEFAULT_AREA * 2, 2), 0u);
+
+    for (uint32_t slots : { 1u, 2u }) {
+        const uint32_t plain_home = SCAL_PASS_DEFAULT_AREA * slots;
+        for (uint32_t budget : { SCAL_PASS_LIST_CACHE_MIN_BUDGET, 512u << 10, 1u << 20 }) {
+            budget &= ~0xFFu;
+            const uint32_t held            = budget + plain_home;  // the cache's home
+            const uint32_t slot_home       = (held / slots) & ~0xFFu;
+            const uint32_t per_slot_budget = (budget / slots) & ~0xFFu;
+            const uint32_t off             = scal_pass_plain_slot_off(held, slots);
+            // The plain offset is the slot size minus one plain area, and it is
+            // exactly where the cache's per-slot region ends.
+            EXPECT_EQ(off, slot_home - SCAL_PASS_DEFAULT_AREA) << "slots " << slots << " budget " << budget;
+            EXPECT_EQ(off, per_slot_budget) << "slots " << slots << " budget " << budget;
+            // The cache region [0, per_slot_budget) and the plain region
+            // [off, off + 64 KiB) do not overlap and both fit the slot.
+            EXPECT_LE(per_slot_budget, off) << "slots " << slots << " budget " << budget;
+            EXPECT_LE(off + SCAL_PASS_DEFAULT_AREA, slot_home) << "slots " << slots << " budget " << budget;
+        }
+    }
+}
+
 // h1326 Item 1: two chunk arrays that differ ONLY in SCAL_PASS_CHUNK_PREFIXED
 // must not alias in the list cache. The key material already folds every
 // chunk's flags word in, so the bit discriminates on any chunk of the list (not

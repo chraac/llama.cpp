@@ -380,6 +380,23 @@ constexpr uint32_t SCAL_PASS_MME_BARRIER_TARGET      = 5 + SCAL_PASS_TPC_BARRIER
 constexpr uint32_t SCAL_PASS_LIST_PAIR_BYTES  = 512;
 constexpr uint32_t SCAL_PASS_DEFAULT_AREA     = 0x10000;  // 64 KiB -> 128 pairs
 
+// h1357: where an UNCACHED pass stages its lists inside one list slot. When the
+// list cache is active it owns the first `per_slot_budget` bytes of each slot
+// (its entries start at the slot's base); an uncached pass staged there would
+// overwrite the cache's earliest entries without clearing them, so a later hit
+// would be served lists that now hold another pass's bytes. The plain path
+// therefore takes the LAST SCAL_PASS_DEFAULT_AREA bytes of the slot — one plain
+// area per slot, which scal_tpc_pass_build already caps a pass at. The held home
+// is split into `list_slots` slots and rounded down to a 256-byte list slot,
+// exactly the geometry the submit computes. A home fixed at the plain home (the
+// cache off) yields 0, so every cache-off address is unchanged. Pure and
+// device-free so the host test pins it.
+inline uint32_t scal_pass_plain_slot_off(uint32_t held_bytes, uint32_t list_slots) {
+    list_slots = list_slots == 0 ? 1u : list_slots;
+    const uint32_t slot_home = (held_bytes / list_slots) & ~0xFFu;
+    return slot_home > SCAL_PASS_DEFAULT_AREA ? slot_home - SCAL_PASS_DEFAULT_AREA : 0u;
+}
+
 // h1317 Item 38: once a pass may be split across several one-window programs,
 // the LIST AREA is the ceiling, not the single program. Both homes are 64 KiB
 // (SCAL_PASS_DEFAULT_AREA for scal-DRAM, scal_stream::ecb_area_size() for the
