@@ -4430,9 +4430,6 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             fprintf(stderr, "ggml-gaudi: %s trace: launching gemv (items %u, kernel %s)\n", q4 ? "q4" : "q8",
                     d.index_space[0], d.kernel_name);
         }
-        if (q4) {
-            trace_q4_launch(d.kernel_name, k, n, n_tok, d.index_space[0]);
-        }
         // D4: gate and up as one launch. h33 extends it to Q4_0
         // (the 27B's ffn pair) through GGML_GAUDI_D4_Q4, which is
         // DEFAULT OFF since h1088: the fused body is stuck on the
@@ -4534,6 +4531,11 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             // launch, the kernel's store loop never executed
             const float canary[8] = { -777.0f, -777.0f, -777.0f, -777.0f, -777.0f, -777.0f, -777.0f, -777.0f };
             ggml_backend_tensor_set(dst, canary, 0, sizeof(canary));
+        }
+        if (q4) {
+            // h1353: after the holds, so a deferred launch prints once, at its
+            // real launch site (bias_flush or the ADD's fused bias launch).
+            trace_q4_launch(d.kernel_name, k, n, n_tok, d.index_space[0]);
         }
         const int rc = l.launch(d);
         if (trace) {
