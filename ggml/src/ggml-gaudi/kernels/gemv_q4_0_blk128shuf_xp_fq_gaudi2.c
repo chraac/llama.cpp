@@ -54,7 +54,12 @@
 // offset 0 reads back as a constant, every other vector is exact).
 #define FQ_PLANE_BASE 4096
 
+#ifdef FQ_DUMP_PLANE
+// h1349: the write-back variant takes the plane as a fourth input, after w_d.
+void main(tensor x, tensor w_q, tensor w_d, tensor dbg, tensor output, tensor mailbox, tensor dep_idx, tensor word)
+#else
 void main(tensor x, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
+#endif
 {
     sync_publish_behalf(dep_idx, word);
 
@@ -62,6 +67,10 @@ void main(tensor x, tensor w_q, tensor w_d, tensor output, tensor mailbox, tenso
     const int5 end   = get_index_space_size() + start;
 
     const int B = get_dim_size(w_d, 1);  // dim1 = 32-element scale blocks
+
+    // h1349: the producer's masked reduce keys on the 64-lane id.
+    const uint64 lane = read_lane_id_4b_b();
+    const uint64 m32  = (uint64) 32;
 
     // Real index vectors (the shipped reader's). The i8 shuffle gather is
     // group-relative (source = 64*(l>>6) + (dir&0x7f)), so the dir low bits
@@ -88,17 +97,13 @@ void main(tensor x, tensor w_q, tensor w_d, tensor output, tensor mailbox, tenso
         for (int b = 0; b < B; ++b)
         {
             const float64 xv = v_f32_ld_tnsr_b((int5) { b * 32, c, 0, 0, 0 }, x);
-            const float64 xh = v_f32_ld_tnsr_b((int5) { b * 32 + 16, c, 0, 0, 0 }, x);
-            float64       m  = v_f32_max_b(v_f32_abs_b(xv), v_f32_abs_b(xh));
-            // h1348: the first step is element 8 of the 16-lane group (0x88). 0xA0 was
-            // element 0 with bit 5 set, so the tree reduced 8 lanes, not 16.
-            m = v_f32_max_b(m, v_f32_shuffle_b(m, (uchar256) 0x88, 0, m));
-            m = v_f32_max_b(m, v_f32_shuffle_b(m, (uchar256) 0x84, 0, m));
-            m = v_f32_max_b(m, v_f32_shuffle_b(m, (uchar256) 0x82, 0, m));
-            m = v_f32_max_b(m, v_f32_shuffle_b(m, (uchar256) 0x81, 0, m));
-            const float64 am = (float64) v_i8_mov_dual_group_all_b((char256) m, 0xFFFFFFFFu, 0, 0, 0, 0,
-                                                                   MkWrA(3, 3, 3, 3), (char256) 0);
-            const float64 a  = v_f32_shuffle_b(am, (uchar256) 0x80, 0, am);
+            // h1349: the block max is the producer's masked reduce over the low
+            // 32 lanes (block b), broadcast to every lane. The constant-direction
+            // tree it replaces read one fixed element per 16-lane group (0x88,
+            // 0x84, 0x82, 0x81 -> 0, 4, 2, 1), so it reduced 4 lanes, not 16, and
+            // every block was scaled by a partial max.
+            const float64 a  = v_f32_reduce_max(
+                v_f32_sel_less_u32_b(lane, m32, v_f32_abs_b(xv), (float64) 0));
             const float64 d  = v_f32_mul_b(a, 1.0f / 63.0f);
             const float64 id = v_f32_sel_eq_f32_b(a, (float64) 0, (float64) 0, v_reciprocal_f32(d));
             float256 qv;
@@ -119,6 +124,23 @@ void main(tensor x, tensor w_q, tensor w_d, tensor output, tensor mailbox, tenso
             v_i8_st_l_v(xa + 768, v_i8_or_b(v_i8_and_b(v_i8_shuffle_b(src, v_u8_add_b(pk0, (uchar256) 24), 0, (char256) 0), keep07), sp));
         }
     }
+
+#ifdef FQ_DUMP_PLANE
+    // h1349 Item 1: write pass 1's plane back, block by block, in the layout the
+    // producer's x_pack holds ({B * 1024, n} u8). Every work item writes the same
+    // bytes.
+    for (int c = start[1]; c < end[1]; ++c)
+    {
+        for (int b = 0; b < B; ++b)
+        {
+            const int xa = FQ_PLANE_BASE + b * 1024;
+            for (int j = 0; j < 4; ++j)
+            {
+                v_i8_st_tnsr((int5) { b * 1024 + j * 256, c, 0, 0, 0 }, dbg, v_i8_ld_l_v_b(xa + j * 256));
+            }
+        }
+    }
+#endif
 
     for (int rb = start[0]; rb < end[0]; ++rb)
     {

@@ -23,7 +23,8 @@ enum class Body {
     Vlm,       // vlm_size_probe (h1348 Item 1: the vector local memory size probe)
     Xp,        // gemv_q4_0_blk128shuf_xp on the rung's own stuffed plane (h1348 baseline)
     Chain,     // quantize_q8_1_pack_xp, then gemv_q4_0_blk128shuf_xp, on one f32 activation (h1348)
-    Fq,        // gemv_q4_0_blk128shuf_xp_fqc, the fused body, on the same activation (h1348)
+    Fq,        // gemv_q4_0_blk128shuf_xp_fq, the fused body, on the same activation (h1348)
+    Fqd,       // gemv_q4_0_blk128shuf_xp_fqd, the fused body writing its plane back (h1349 Item 1)
 };
 
 // Parse GAUDI_STAGE_BODY. Empty/null is refused: the old "empty == stage 0"
@@ -40,6 +41,7 @@ inline Body parse(const char * s) {
     if (std::strcmp(s, "xp")    == 0) { return Body::Xp;    }
     if (std::strcmp(s, "chain") == 0) { return Body::Chain; }
     if (std::strcmp(s, "fq")    == 0) { return Body::Fq;    }
+    if (std::strcmp(s, "fqd")   == 0) { return Body::Fqd;   }
     return Body::Invalid;   // "stage", "half", "0", "5", ...: retired at h1265
 }
 

@@ -67,6 +67,11 @@ set(SPILL_BUDGETS
     "gemv_q4_0_blk128bias_xr    41    0    0"
     # h1345: the fused quantizer + GEMV probe body, same 41 printed VRF, 0 spill
     "gemv_q4_0_blk128bias_xr_fq 41    0    0"
+    # h1349: the fused quantizer + GEMV probe body (xp form) with the producer's
+    # masked reduce for the block max. 41 printed VRF = 39 general (%V0..%V38) +
+    # %V_LANE_ID_8 + %V_LANE_ID_32, 0 VLM, 0 SLM; the write-back variant the same.
+    "gemv_q4_0_blk128shuf_xp_fq  41    0    0"
+    "gemv_q4_0_blk128shuf_xp_fqd 41    0    0"
     # h323: the PREFILL probe on the blk128 plane. 41 VRF (the 4-byte
     # activation view's lane-id/dir vectors plus four weight cursors); the
     # 1024 B is the FOUR float accumulators parked around the counted loop

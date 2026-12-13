@@ -206,6 +206,9 @@ set(ELF_MANIFEST_ROWS
     # arithmetic body on the same plane.
     "gemv_q4_0_blk128shuf_xp|1|1|generic|gemv_q4_0_blk128shuf_xp|82|ggml_gemv_q4_0_blk128shuf_xp_gaudi2|instantiate_gemv_q4_0_blk128shuf_xp||1"
     "gemv_q4_0_blk128shuf_xp_fq|1|0|-||-1||||1"
+    # h1349 Item 1: the same body built with FQ_DUMP_PLANE (writes pass 1's plane
+    # to a debug tensor); its own ELF, loaded by name from the fixture's fqd arm.
+    "gemv_q4_0_blk128shuf_xp_fqd|1|0|-||-1||||1"
     # h1237 item 4: the same body as a READER-ONLY x_d elimination -- one 64-lane
     # x_d tensor read per 64 blocks + a lane broadcast, bitwise the shipped
     # body's (card-proven). Own ELF, opt-in by GGML_GAUDI_Q4_XD_IN_PLANE=xr;

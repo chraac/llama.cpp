@@ -39,6 +39,7 @@ const Case kCases[] = {
     {"xp",     Body::Xp},        // h1348: the shipped in-plane reader (baseline)
     {"chain",  Body::Chain},     // h1348: the product's two dispatches
     {"fq",     Body::Fq},        // h1348: the fused body
+    {"fqd",    Body::Fqd},       // h1349 Item 1: the fused body with the plane write-back
     {"",       Body::Invalid},   // the retired "empty == stage 0" default
     {nullptr,  Body::Invalid},
     {"stage",  Body::Invalid},   // the staged ELF arm (retired)
