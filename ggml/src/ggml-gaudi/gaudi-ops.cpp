@@ -649,6 +649,21 @@ struct quant_cache_entry {
 
 quant_cache_entry quant_cache_state;
 
+// h1353: the fused route's own activation record. A fused launch writes no D6
+// entry (there is no quantizer), so "would this launch have been a D6 hit" --
+// a second consumer of one activation another GEMV already quantized -- cannot
+// be read from the cache: it is the same key test against the last activation
+// a fused launch saw in this graph. Trace only; reset with the D6 entry at
+// graph entry.
+struct fuse_seen_t {
+    const ggml_tensor * x      = nullptr;
+    uint32_t            k      = 0;
+    uint32_t            n_tok  = 0;
+    bool                affine = false;
+};
+
+fuse_seen_t fuse_seen;
+
 bool quant_cache_on() {
     // default ON; "0" is the same-binary A/B (env_on would treat "0" as on).
     // h1327: a plain member read (the value is loaded once with the other
@@ -750,6 +765,7 @@ void gaudi_quant_cache_reset() {
     quant_cache_state.x_d     = 0;
     quant_cache_state.x_s     = 0;
     quant_cache_state.x_q_blk = 0;
+    fuse_seen                 = fuse_seen_t{};  // h1353: per-graph like the D6 key
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,6 +1066,33 @@ bool bias_pairs(const ggml_tensor * dst) {
     return bias_src0_is_held(a) && b != nullptr && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
            (uint32_t) b->ne[0] == bias_state.n && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
            ggml_nelements(dst) == bias_state.n;
+}
+
+// h1353: the pairing test as a pure function of (the held GEMV's output, its
+// width, the candidate ADD), mirroring bias_src0_is_held + bias_pairs. The
+// fused quantizer + GEMV route asks it about the NEXT node before it takes a
+// launch; bias_pairs stays the stateful test the hold itself runs, so the
+// shipped path is untouched.
+bool bias_pair_shape(const ggml_tensor * held, uint32_t held_n, const ggml_tensor * add) {
+    if (held == nullptr || add == nullptr || add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    bool a_is_held = a == held;
+    if (!a_is_held) {
+        const ggml_tensor * root = a;
+        while (root->view_src != nullptr) {
+            root = root->view_src;
+        }
+        a_is_held = root == held && a->data == held->data && ggml_is_contiguous(a) &&
+                    ggml_nelements(a) == ggml_nelements(held) && (uint32_t) a->ne[0] == held_n && a->ne[1] == 1;
+    }
+    return a_is_held && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && (uint32_t) b->ne[0] == held_n &&
+           b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && ggml_nelements(add) == held_n;
 }
 
 // release whatever the hold owns, in chain order (the one-node rule, and the
@@ -3584,10 +3627,6 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             l.device_fd() < 0) {
             return false;
         }
-        if (trace && q4) {
-            // h1353: one line per q4 MUL_MAT dispatch, before any path choice.
-            fprintf(stderr, "ggml-gaudi: q4 trace: DISPATCH dst %s k %u n %u n_tok %u\n", dst->name, k, n, n_tok);
-        }
         // Q4_K/Q5_K are affine (d*sc*q - dmin*m), so they carry a
         // third plane for the min and need the activation's block
         // sums. IQ4_XS has no min term: it is MXFP4's pair with the
@@ -3628,6 +3667,23 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         bool q4_blk128 =
             q4 && q4_blk128_selected(n_tok, dst, l.real_device()) && !(gemv_bias_shape && !blk128_bias_shape);
         uint32_t           w_pad        = n_pad;
+        // h1353: would the bias hold really pair this GEMV with the next node?
+        // The hold is ARMED for every n >= 512 that is a multiple of 512 (the
+        // widened h1250 gate) and pairs only when the next node is the ADD of
+        // this output and a 1-D bias of the same width. The chain launches a
+        // paired GEMV as the fused bias body and every other armed GEMV as the
+        // plain xp reader, so this is the exact test of which launches the
+        // fused route may take. `state.next_node` is set by the graph loop.
+        // The test runs only when the route is on or the trace asks for it, so
+        // the shipped path with the knob off does no extra work.
+        const uint32_t fuse_kmax = ops_knobs::instance().q4_fuse_kmax();
+        const bool     bias_would_pair = (fuse_kmax != 0 || trace) && gemv_bias_shape &&
+                                         state.next_node != nullptr && bias_pair_shape(dst, n, state.next_node);
+        if (trace && q4) {
+            // h1353: one line per q4 MUL_MAT dispatch, before any path choice.
+            fprintf(stderr, "ggml-gaudi: q4 trace: DISPATCH dst %s k %u n %u n_tok %u armed %d would_pair %d\n",
+                    dst->name, k, n, n_tok, (int) gemv_bias_shape, (int) bias_would_pair);
+        }
         // h323: the blk128-weights PREFILL probe. Opt-in by name
         // through Q4_TOK_KERNEL (the prefill seam), never default:
         // it reads the blk128 weight plane with its own flat grid.
@@ -3672,18 +3728,17 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // f32 activation and does the quantizer's work inside the reader, so the
         // quantizer launch, its ordering barrier and the D6 entry below never
         // run for this GEMV. Decode only (n_tok == 1, which q4_blk128 already
-        // requires), the xp state only, and never on a shape another path owns:
-        // the bias hold replays a held descriptor under another kernel name, and
-        // D4 holds the ffn pair (D4 itself is on by default for Q8_0; the Q4 pair
-        // is GGML_GAUDI_D4_Q4, off by default, and q4_blk128_eligible already
-        // keeps the ffn halves off the blk128 plane when it is on). A real
-        // device only -- the ELF has no glue, so the mock cannot compute it. No
-        // fallback: a scratch failure is an error, because a per-launch fallback
-        // with identical graph-node words could replay the other route's
-        // prepared pass.
-        const uint32_t fuse_kmax = ops_knobs::instance().q4_fuse_kmax();
+        // requires), the xp state only, and never on a launch another path
+        // owns: a GEMV the bias hold would really pair (bias_would_pair, the
+        // next node) stays on the chain, and D4 holds the ffn pair (D4 itself is
+        // on by default for Q8_0; the Q4 pair is GGML_GAUDI_D4_Q4, off by
+        // default, and q4_blk128_eligible already keeps the ffn halves off the
+        // blk128 plane when it is on). A real device only -- the ELF has no
+        // glue, so the mock cannot compute it. No fallback: a scratch failure is
+        // an error, because a per-launch fallback with identical graph-node
+        // words could replay the other route's prepared pass.
         const bool     fuse      = q4_blk128 && fuse_kmax != 0 && n_tok == 1 && k <= fuse_kmax &&
-                              !q4_xd_in_plane_reader_only() && !gemv_bias_shape && !blk128_bias_shape &&
+                              !q4_xd_in_plane_reader_only() && !bias_would_pair &&
                               !(d4_on() && d4_q4_on()) && l.real_device();
         if (fuse) {
             static std::atomic<bool> fuse_logged{ false };
@@ -3736,9 +3791,21 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             d.n_outputs  = 2;
             ggml::gaudi::timing::get().fused_launches++;
             if (trace) {
+                // The chain's D6 test on this activation: a second consumer of
+                // one another GEMV already quantized. The fused route publishes
+                // nothing, so it is asked of fuse_seen (see its declaration).
+                const bool d6_would_hit = quant_cache_on() && fuse_seen.x == x && fuse_seen.k == k &&
+                                          fuse_seen.n_tok == n_tok && fuse_seen.affine == affine;
                 fprintf(stderr,
-                        "ggml-gaudi: q4 trace: launching FUSED gemv (k %u, n %u, items %u, plane %zu B, kernel %s)\n",
-                        k, n, items, plane_dim0, d.kernel_name);
+                        "ggml-gaudi: q4 trace: launching FUSED gemv (k %u, n %u, items %u, plane %zu B, kernel %s, "
+                        "d6_would_hit %d)\n",
+                        k, n, items, plane_dim0, d.kernel_name, (int) d6_would_hit);
+            }
+            if (quant_cache_on()) {
+                fuse_seen.x      = x;
+                fuse_seen.k      = k;
+                fuse_seen.n_tok  = n_tok;
+                fuse_seen.affine = affine;
             }
             trace_q4_launch(d.kernel_name, k, n, n_tok, items);
             const int rc = l.launch(d);

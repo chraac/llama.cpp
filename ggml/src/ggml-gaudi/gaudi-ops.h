@@ -188,6 +188,12 @@ struct gaudi_dispatch_state {
     // struct must not free device memory. Null in tests that build a bare
     // state (the repack paths then fall back).
     gaudi_arena * arena = nullptr;
+
+    // h1353: the next node the graph loop will dispatch after the one in
+    // flight (nullptr at the end of the graph). The fused quantizer + GEMV
+    // route reads it to ask whether the bias hold would really pair this GEMV
+    // with a following ADD before it takes the launch; nothing else reads it.
+    const struct ggml_tensor * next_node = nullptr;
 };
 
 }  // namespace ggml::gaudi

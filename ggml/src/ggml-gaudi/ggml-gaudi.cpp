@@ -1370,16 +1370,32 @@ struct ggml_backend_gaudi_context {
         // `GGML_GAUDI_PIPELINE=1` for measurement until S11 orders chunks with
         // SOB dependencies.
         ctx->launcher->set_pipeline(ctx->pipeline_);
+        // the loop's skip test, in one place (h1353's next-node scan uses it too)
+        const auto skipped = [](const ggml_tensor * t) {
+            return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+                   t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE ||
+                   (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
+        };
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
 
-            if (ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE ||
-                node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE) {
+            if (skipped(node)) {
                 continue;
             }
 
-            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                continue;
+            // h1353: the next node this loop will dispatch (nullptr at the
+            // end). The fused quantizer + GEMV route asks whether the bias hold
+            // would really pair this GEMV with a following ADD; nothing else
+            // reads it.
+            {
+                const ggml_tensor * next = nullptr;
+                for (int j = i + 1; j < cgraph->n_nodes; j++) {
+                    if (!skipped(cgraph->nodes[j])) {
+                        next = cgraph->nodes[j];
+                        break;
+                    }
+                }
+                ctx->dispatch.next_node = next;
             }
 
             if (trace) {
