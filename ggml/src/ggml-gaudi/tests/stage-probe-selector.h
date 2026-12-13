@@ -25,6 +25,7 @@ enum class Body {
     Chain,     // quantize_q8_1_pack_xp, then gemv_q4_0_blk128shuf_xp, on one f32 activation (h1348)
     Fq,        // gemv_q4_0_blk128shuf_xp_fq, the fused body, on the same activation (h1348)
     Fqd,       // gemv_q4_0_blk128shuf_xp_fqd, the fused body writing its plane back (h1349 Item 1)
+    Fs,        // gemv_q4_0_blk128shuf_xp_fs, the fused body with its plane in a scratch tensor (h1350)
 };
 
 // Parse GAUDI_STAGE_BODY. Empty/null is refused: the old "empty == stage 0"
@@ -42,6 +43,7 @@ inline Body parse(const char * s) {
     if (std::strcmp(s, "chain") == 0) { return Body::Chain; }
     if (std::strcmp(s, "fq")    == 0) { return Body::Fq;    }
     if (std::strcmp(s, "fqd")   == 0) { return Body::Fqd;   }
+    if (std::strcmp(s, "fs")    == 0) { return Body::Fs;    }
     return Body::Invalid;   // "stage", "half", "0", "5", ...: retired at h1265
 }
 

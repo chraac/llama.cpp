@@ -72,6 +72,9 @@ set(SPILL_BUDGETS
     # %V_LANE_ID_8 + %V_LANE_ID_32, 0 VLM, 0 SLM; the write-back variant the same.
     "gemv_q4_0_blk128shuf_xp_fq  41    0    0"
     "gemv_q4_0_blk128shuf_xp_fqd 41    0    0"
+    # h1350: the fused body with its plane in a scratch tensor (tensor stores
+    # for the local-memory ones); 41 printed VRF, 0 VLM, 0 SLM as its siblings.
+    "gemv_q4_0_blk128shuf_xp_fs  41    0    0"
     # h323: the PREFILL probe on the blk128 plane. 41 VRF (the 4-byte
     # activation view's lane-id/dir vectors plus four weight cursors); the
     # 1024 B is the FOUR float accumulators parked around the counted loop
