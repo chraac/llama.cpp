@@ -3677,7 +3677,8 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // The test runs only when the route is on or the trace asks for it, so
         // the shipped path with the knob off does no extra work.
         const uint32_t fuse_kmax = ops_knobs::instance().q4_fuse_kmax();
-        const bool     bias_would_pair = (fuse_kmax != 0 || trace) && gemv_bias_shape &&
+        const bool     skip_knob = ops_knobs::instance().q4_skip_quant();
+        const bool     bias_would_pair = (fuse_kmax != 0 || skip_knob || trace) && gemv_bias_shape &&
                                          state.next_node != nullptr && bias_pair_shape(dst, n, state.next_node);
         if (trace && q4) {
             // h1353: one line per q4 MUL_MAT dispatch, before any path choice.
@@ -3740,6 +3741,24 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         const bool     fuse      = q4_blk128 && fuse_kmax != 0 && n_tok == 1 && k <= fuse_kmax &&
                               !q4_xd_in_plane_reader_only() && !bias_would_pair &&
                               !(d4_on() && d4_q4_on()) && l.real_device();
+        // h1356: the skip-quantizer timing probe (GGML_GAUDI_Q4_SKIP_QUANT,
+        // default 0 = OFF). The same launches the fused route would take, with
+        // the K test dropped; the fused route wins when both knobs are on. No
+        // quantizer launch, no ordering barrier, no D6 entry: the xp reader
+        // runs on the plane an earlier launch left in this activation's arena.
+        // The output is WRONG by design; this prices one quantizer launch.
+        const bool     skip_quant = skip_knob && !fuse && q4_blk128 && n_tok == 1 &&
+                                !q4_xd_in_plane_reader_only() && !bias_would_pair &&
+                                !(d4_on() && d4_q4_on()) && l.real_device();
+        if (skip_quant) {
+            static std::atomic<bool> skip_logged{ false };
+            if (!skip_logged.exchange(true)) {
+                GGML_LOG_WARN(
+                    "ggml-gaudi: Q4 SKIP-QUANT ENGAGED (decode, xp): the quantizer launch is skipped and the GEMV "
+                    "reads a stale plane. The output is WRONG by design; timing probe only "
+                    "(GGML_GAUDI_Q4_SKIP_QUANT)\n");
+            }
+        }
         if (fuse) {
             static std::atomic<bool> fuse_logged{ false };
             if (!fuse_logged.exchange(true)) {
@@ -3948,7 +3967,10 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             x_q_blk = d6_hit ? quant_cache_state.x_q_blk :
                                ggml::gaudi::gaudi_q4_0_blk128_plane(state, l.device_fd(), k, n_tok, x);
         }
-        if (!d6_hit) {
+        if (skip_quant && trace && !d6_hit) {
+            fprintf(stderr, "ggml-gaudi: q4 trace: quantize SKIPPED (skip-quant probe; the GEMV reads a stale plane)\n");
+        }
+        if (!d6_hit && !skip_quant) {
             ggml::gaudi::gaudi_launch_desc q             = {};
             const bool                     quant_pack    = q4_blk128 && x_q_blk != 0;
             // h1237: the xr state keeps the SHIPPED packer (the plain

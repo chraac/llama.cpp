@@ -70,6 +70,12 @@ class ops_knobs {
     // every xp decode GEMV (n_tok == 1) whose k is <= K. Off by default; the
     // default flip is the user's after the h1353 gate.
     uint32_t q4_fuse_kmax() const { return q4_fuse_kmax_; }
+    // h1356: the skip-quantizer timing probe. Off by default. When on, a q4
+    // blk128 xp decode GEMV the fused route could take skips its quantizer
+    // launch and reads the plane an earlier launch left behind: the output is
+    // WRONG by design. It prices one quantizer launch; never a shipping
+    // setting.
+    bool q4_skip_quant() const { return q4_skip_quant_; }
     bool             chain_dump() const { return chain_dump_; }
     bool             rms_norm_scale() const { return rms_norm_scale_; }
     bool             rms_norm_scale_s() const { return rms_norm_scale_s_; }
@@ -194,6 +200,9 @@ class ops_knobs {
             const char * v = str("GGML_GAUDI_Q4_FUSE_KMAX");
             q4_fuse_kmax_  = (v != nullptr && v[0] != '\0') ? (uint32_t) std::strtoul(v, nullptr, 0) : 0u;
         }
+        // h1356: Q4_SKIP_QUANT: unset, empty or "0" is OFF; any other text is
+        // ON (the timing probe; see q4_skip_quant()).
+        q4_skip_quant_ = set_nonzero("GGML_GAUDI_Q4_SKIP_QUANT");
 
         chain_dump_        = on("GGML_GAUDI_CHAIN_DUMP");
         rms_norm_scale_    = not_zero("GGML_GAUDI_RMS_NORM_SCALE");
@@ -368,6 +377,7 @@ class ops_knobs {
     uint32_t         q4_decode_parts_      = 24u;
     uint32_t         q6_decode_parts_      = 0u;
     uint32_t         q4_fuse_kmax_         = 0u;
+    bool             q4_skip_quant_        = false;
     bool             chain_dump_           = false;
     bool             rms_norm_scale_       = true;
     bool             rms_norm_scale_s_     = true;
