@@ -4942,6 +4942,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                     f.tensors[6]                           = gaudi_tensor_view(dst, l.device_fd());          // output
                     f.n_inputs                             = 6;
                     f.n_outputs                            = 1;
+                    trace_q4_launch(f.kernel_name, bias_state.k, bias_state.n, 1, f.index_space[0]);
                     // h981: perturb (dump-gated) -> submit -> the dump's d2h
                     // forces completion -> restore. All three are no-ops with
                     // the chain dump off, so the default launch is unchanged.
