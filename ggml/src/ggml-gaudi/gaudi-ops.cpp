@@ -3749,13 +3749,19 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                     fuse_kmax);
             }
             // The scratch plane: one region of B x 1024 B per work item, as
-            // h1350's body addresses it (start[0] * B * 1024). The launcher's
-            // scratch is keyed by byte size and never freed, so the key is the
-            // exact size: two shapes that differ keep distinct buffers and can
-            // run in one pass, and only same-size launches share.
+            // h1350's body addresses it (start[0] * B * 1024). h1355: two slots,
+            // alternating per fused launch in this graph, so the two same-size
+            // launches of one pass (the ffn gate and up, Kcur and Vcur) write
+            // different planes; with one size-keyed buffer they shared a plane
+            // and, as outputs, were ordered through it. The counter is per graph
+            // (reset at graph entry), so the slot a launch gets is the same on
+            // every rebuild of that pass.
             const uint32_t items      = w_pad / 512;
             const size_t   plane_dim0 = (size_t) items * nb * 1024;
-            const uint64_t plane      = l.scratch(plane_dim0);
+            const uint32_t slot       = ggml::gaudi::kQ4FuseScratchSlotBase +
+                                         (state.fused_in_graph % ggml::gaudi::kQ4FuseScratchSlots);
+            state.fused_in_graph++;
+            const uint64_t plane      = l.scratch_slot(slot, plane_dim0);
             if (plane == 0) {
                 GGML_LOG_ERROR("ggml-gaudi: q4 fused: scratch plane unavailable (%zu B)\n", plane_dim0);
                 return false;
@@ -3779,9 +3785,10 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             // OUTPUT here. h150: a consumer's INPUT waits only on records that
             // actually wrote the range, so two same-size fused launches would
             // not be ordered through a plane declared as an input on both (each
-            // would skip the other's read-only record). As an output the later
-            // launch waits for the earlier one, which is what the shared
-            // size-keyed buffer needs.
+            // would skip the other's read-only record). As an output a later
+            // launch on the SAME slot waits for the earlier one, which is what
+            // a shared buffer needs; h1355's two slots keep the same-size
+            // launches of one pass off the same buffer.
             d.tensors[3] = {
                 plane, { (uint32_t) plane_dim0, 1, 0, 0, 0 },
                  1, {}
@@ -3798,8 +3805,8 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                                           fuse_seen.n_tok == n_tok && fuse_seen.affine == affine;
                 fprintf(stderr,
                         "ggml-gaudi: q4 trace: launching FUSED gemv (k %u, n %u, items %u, plane %zu B, kernel %s, "
-                        "d6_would_hit %d)\n",
-                        k, n, items, plane_dim0, d.kernel_name, (int) d6_would_hit);
+                        "d6_would_hit %d, slot %u)\n",
+                        k, n, items, plane_dim0, d.kernel_name, (int) d6_would_hit, slot);
             }
             if (quant_cache_on()) {
                 fuse_seen.x      = x;

@@ -143,6 +143,14 @@ struct gaudi_arena {
 // Every device VA these caches hand out comes from the per-fd repack arena,
 // whose chunks live until the fd closes, so destroying this struct only
 // forgets the keys — it must not free device memory.
+// h1355: the fused route's scratch slots. Two, alternating per fused launch
+// in a graph, so the two same-size launches of one pass (the ffn gate and up,
+// Kcur and Vcur) write different planes. A constant, not a knob.
+static constexpr uint32_t kQ4FuseScratchSlots = 2;
+// The slot tags start above every other scratch_slot user (1, 2, 4 and D6's
+// tag), so a fused plane can never share a key with one of them.
+static constexpr uint32_t kQ4FuseScratchSlotBase = 0x51;
+
 struct gaudi_dispatch_state {
     // scalar-f32 broadcast cache (inventory row: "scalar-f32 broadcast
     // cache"): RMS_NORM's eps, SCALE's factor and the attention scale are
@@ -194,6 +202,12 @@ struct gaudi_dispatch_state {
     // route reads it to ask whether the bias hold would really pair this GEMV
     // with a following ADD before it takes the launch; nothing else reads it.
     const struct ggml_tensor * next_node = nullptr;
+
+    // h1355: fused launches this graph has taken so far. It picks the fused
+    // route's scratch slot, so two same-size fused launches of one pass (the
+    // ffn gate and up, Kcur and Vcur) write different planes and the launcher
+    // orders neither through the other. Reset at graph entry beside the D6 key.
+    uint32_t fused_in_graph = 0;
 };
 
 }  // namespace ggml::gaudi

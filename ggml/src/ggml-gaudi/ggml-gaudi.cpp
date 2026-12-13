@@ -1280,6 +1280,9 @@ struct ggml_backend_gaudi_context {
         // objects between tokens), so the cross-op quantized-activation cache
         // is dropped here and nowhere else.
         gaudi_quant_cache_reset();
+        // h1355: the fused route's per-graph slot counter (two scratch slots,
+        // alternating); like the D6 key it is per-graph and nothing else.
+        ctx->dispatch.fused_in_graph = 0;
         // h275: build the blk128 weight planes at graph entry rather than on the
         // first decode MUL_MAT, which charged the one-time repack to llama-cli's
         // Generation window. Every graph is walked: the warmup split carries only
