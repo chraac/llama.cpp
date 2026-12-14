@@ -33,7 +33,11 @@
 #include "gaudi-f16-copy.h"
 
 #include "ggml-impl.h"
-#include "ggml-common.h"  // block_q4_0, QK4_0 (ggml-impl.h does not pull it in)
+// block_q4_0, QK4_0: ggml-common.h declares nothing unless one of the
+// GGML_COMMON_DECL_* macros is set first. This TU had never been compiled, so
+// the missing macro was latent until the host test target pulled it in.
+#define GGML_COMMON_DECL_CPP
+#include "ggml-common.h"
 
 #if !defined(GAUDI_F16_COPY_HOST_ONLY)
 #include "gaudi-hlthunk-session.h"
