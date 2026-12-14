@@ -35,6 +35,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1122,6 +1123,82 @@ TEST(GaudiMmeDesc, CensusF16GemmShapes) {
     EXPECT_EQ(refused_rows, 16u);
     EXPECT_EQ(refused_k, 32u);
     EXPECT_NE(refused_err.find("9 activations"), std::string::npos) << refused_err;
+}
+
+// Activation-split ladder: run the vendored Gaudi2 generator through the same
+// `abt` param construction plan_fp16_abt_pair uses over a (rows, K, tokens,
+// dtype) ladder and print the activation count per cell. The generator's
+// activation count is the number of recipe sub-view iterations
+// (mme_descriptor_generator.cpp:603-640); the port refuses any count != 1
+// (gaudi-mme-desc.cpp:186). Only the three shapes already observed on the
+// card are asserted: 248320x512x5120 splits; 248320x16x5120 and
+// 17408x512x5120 do not.
+TEST(GaudiMmeDesc, ActivationSplitLadder) {
+    using ggml::gaudi::mme::desc_dtype;
+    using ggml::gaudi::mme::desc_shape;
+
+    const std::array<uint32_t, 9> rows = {
+        4096, 8192, 17408, 32768, 65536, 131072, 248320, 262144, 524288,
+    };
+    const std::array<uint32_t, 2> ks = { 5120, 14336 };
+    const std::array<uint32_t, 21> tokens = {
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512, 1024, 2048,
+        4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288,
+    };
+    const std::array<desc_dtype, 2> dtypes = { desc_dtype::fp16, desc_dtype::bf16 };
+
+    uint32_t obs_split      = 0;  // 248320 x 512 x 5120
+    uint32_t obs_248320_t16 = 0;  // 248320 x 16 x 5120
+    uint32_t obs_17408_t512 = 0;  // 17408 x 512 x 5120
+
+    for (const desc_dtype dt : dtypes) {
+        const char * dt_name = (dt == desc_dtype::fp16) ? "fp16" : "bf16";
+        for (const uint32_t k : ks) {
+            for (const uint32_t n_rows : rows) {
+                for (const uint32_t n_tok : tokens) {
+                    // The backend's shape is {m = tokens, n = rows, k}; the
+                    // same order plan_fp16_abt_pair receives (h1334 census).
+                    const desc_shape shape = { n_tok, n_rows, k };
+                    uint32_t words[ggml::gaudi::mme::desc_dwords] = {};
+                    std::string err;
+                    const bool ok = ggml::gaudi::mme::generate_fp16_abt(
+                        shape, /*engine=*/0, words, &err, dt);
+
+                    uint32_t activations = 1;
+                    if (!ok) {
+                        // emit_desc's refusal names the count:
+                        // "the generator emitted N activations; ..."
+                        const std::string needle = "emitted ";
+                        const size_t at = err.find(needle);
+                        if (at != std::string::npos) {
+                            activations = (uint32_t) std::strtoul(err.c_str() + at + needle.size(), nullptr, 10);
+                        }
+                        if (activations == 0) {
+                            std::printf("[split-ladder-diag] rows=%u k=%u tokens=%u dtype=%s err=%s\n",
+                                        n_rows, k, n_tok, dt_name, err.empty() ? "(no diagnostic)" : err.c_str());
+                        }
+                    }
+
+                    std::printf("[split-ladder] rows=%u k=%u tokens=%u dtype=%s activations=%u\n",
+                                n_rows, k, n_tok, dt_name, activations);
+
+                    if (dt == desc_dtype::bf16 && k == 5120) {
+                        if (n_rows == 248320 && n_tok == 512) {
+                            obs_split = activations;
+                        } else if (n_rows == 248320 && n_tok == 16) {
+                            obs_248320_t16 = activations;
+                        } else if (n_rows == 17408 && n_tok == 512) {
+                            obs_17408_t512 = activations;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    EXPECT_GT(obs_split, 1u) << "248320 rows x 512 tokens x 5120 K splits on the card";
+    EXPECT_EQ(obs_248320_t16, 1u) << "248320 rows x 16 tokens x 5120 K is one activation on the card";
+    EXPECT_EQ(obs_17408_t512, 1u) << "17408 rows x 512 tokens x 5120 K is one activation on the card";
 }
 
 // h1337 Item 3: the fenced MME QMAN CB is 776 B and begins with
