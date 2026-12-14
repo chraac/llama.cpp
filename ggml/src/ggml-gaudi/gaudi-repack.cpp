@@ -533,6 +533,7 @@ void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad,
 #include "gaudi-scal-operands.h"  // h738: seam-on repack chunks from global_hbm
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <vector>
@@ -714,7 +715,7 @@ uint64_t gaudi_repack_generation() {
     return repack_generation_v;
 }
 
-repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes) {
+repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes, size_t reserve, bool place) {
     // 256 B alignment keeps the tensor-unit address math and the bulk-store
     // offsets happy for every plane the kernels read
     bytes = (bytes + 255) & ~(size_t) 255;
@@ -740,28 +741,75 @@ repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes) {
         : granule != 0     ? (bytes + granule - 1) / granule * granule
                            : std::max<uint64_t>(bytes, 1u << 20);
 
-    if (arena.chunks.empty() || arena.used + bytes > arena.chunks.back().size) {
+    // h1335 Item 3: placement is engaged only on the seam-on route (the
+    // global_hbm pool), with the arena flag on (read once in the device
+    // constructor), for a request that fits one placement cycle. Everything
+    // else keeps the bump-allocation path byte for byte.
+    const bool placed = place && scal != nullptr && arena.place_weights &&
+                        bytes + reserve <= ggml::gaudi::kRepackPlacePeriod;
+
+    if (placed || arena.chunks.empty() || arena.used + bytes > arena.chunks.back().size) {
         repack_alloc c;
-        c.size = chunk;
-        if (scal != nullptr) {
-            c.scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, chunk, &c.va, "repack");
+        if (placed) {
+            // a placed chunk always starts fresh: allocate the usable size plus
+            // one full period of slack, then move the start to the next phase
+            // address inside that allocation. The unused prefix/suffix stays
+            // owned by the chunk's scal handle and is freed with it.
+            const uint64_t chunk_total = std::max<uint64_t>(bytes, 1u << 20) + reserve;
+            const uint64_t alloc_bytes = chunk_total + ggml::gaudi::kRepackPlacePeriod;
+            c.scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, alloc_bytes, &c.va,
+                                      "repack");
             if (c.scal_buff == nullptr || c.va == 0) {
-                return repack_alloc{};
-            }
-        } else {
-            c.handle = hlthunk_device_memory_alloc(fd, chunk, 0, /*contiguous*/ true, false);
-            if (c.handle != 0) {
-                c.va = hlthunk_device_memory_map(fd, c.handle, 0);
-            }
-            if (c.va == 0) {
-                if (c.handle != 0) {
-                    hlthunk_device_memory_free(fd, c.handle);
+                // fall back once to the unpadded chunk size; the model must
+                // still load
+                arena.place_fallbacks++;
+                fprintf(stderr,
+                        "ggml-gaudi: repack placement: padded allocation of %llu B failed -- retrying "
+                        "unpadded\n",
+                        (unsigned long long) alloc_bytes);
+                c = repack_alloc{};
+                c.scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, chunk_total, &c.va,
+                                          "repack");
+                if (c.scal_buff == nullptr || c.va == 0) {
+                    return repack_alloc{};
                 }
-                return repack_alloc{};
+                c.size = chunk_total;
+            } else {
+                const uint64_t period = ggml::gaudi::kRepackPlacePeriod;
+                const uint64_t move   = (ggml::gaudi::kRepackPlacePhase + period - c.va % period) % period;
+                c.va += move;
+                c.size = chunk_total;
+                arena.placed_chunks++;
+                if (arena.placed_chunks == 1) {
+                    fprintf(stderr, "repack placement: first chunk %llu B at 0x%llx, pad %llu\n",
+                            (unsigned long long) chunk_total, (unsigned long long) c.va,
+                            (unsigned long long) period);
+                }
             }
+            arena.chunks.push_back(c);
+            arena.used = 0;
+        } else {
+            c.size = chunk;
+            if (scal != nullptr) {
+                c.scal_buff = scal->alloc(ggml::gaudi::scal_operands::pool::global_hbm, chunk, &c.va, "repack");
+                if (c.scal_buff == nullptr || c.va == 0) {
+                    return repack_alloc{};
+                }
+            } else {
+                c.handle = hlthunk_device_memory_alloc(fd, chunk, 0, /*contiguous*/ true, false);
+                if (c.handle != 0) {
+                    c.va = hlthunk_device_memory_map(fd, c.handle, 0);
+                }
+                if (c.va == 0) {
+                    if (c.handle != 0) {
+                        hlthunk_device_memory_free(fd, c.handle);
+                    }
+                    return repack_alloc{};
+                }
+            }
+            arena.chunks.push_back(c);
+            arena.used = 0;
         }
-        arena.chunks.push_back(c);
-        arena.used = 0;
     }
 
     repack_alloc out;
@@ -1107,7 +1155,9 @@ bool q4_0_blk128_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w, 
     ggml::gaudi::q4_0_blk128_repack_host(host.data(), k, n, n_pad, dst_q.data(), dst_d.data());
     std::vector<uint8_t>().swap(host);
 
-    repack_alloc aq = repack_alloc_device(ar, fd, wq_bytes);
+    // h1335 Item 3: the wq plane asks for placement with the wd plane's bytes
+    // reserved in the same chunk; wd is then bump-allocated right after it.
+    repack_alloc aq = repack_alloc_device(ar, fd, wq_bytes, wd_bytes, true);
     repack_alloc ad = repack_alloc_device(ar, fd, wd_bytes);
     if (aq.va == 0 || ad.va == 0) {
         GGML_LOG_WARN("ggml-gaudi: Q4_0 blk128 repack: %.1f MiB allocation failed — blk128 "

@@ -49,7 +49,6 @@ const Case kCases[] = {
     {"xp256noactc0x2", Body::Xp256NoactC0x2},  // h1362: the noact ablation with c0 unrolled by 2
     {"xp256noactbx2",  Body::Xp256NoactBx2},   // h1362: the noact ablation with b unrolled by 2
     {"xp256c0x2",      Body::Xp256C0x2},       // h1362: the exact 256-row body with c0 unrolled by 2
-    {"xpc0x2",         Body::XpC0x2},          // h1362: the exact 512-row body with c0 unrolled by 2
     {"",       Body::Invalid},   // the retired "empty == stage 0" default
     {nullptr,  Body::Invalid},
     {"stage",  Body::Invalid},   // the staged ELF arm (retired)

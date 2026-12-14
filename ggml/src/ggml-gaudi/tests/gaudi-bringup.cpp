@@ -9346,12 +9346,11 @@ int rung_stage_probe() {
     // h1362 unrolled noact timing ablations: c0 loop x2 (c0x2) and b loop x2 (bx2).
     const bool   body_xp256noactc0x2 = body == gaudi_stage_probe::Body::Xp256NoactC0x2;
     const bool   body_xp256noactbx2  = body == gaudi_stage_probe::Body::Xp256NoactBx2;
-    // h1362 exact bodies: the xp reader with the c0 loop unrolled by 2, at a
-    // 256-row and at the shipped 512-row work item.
+    // h1362 exact body: the xp reader with the c0 loop unrolled by 2, at a
+    // 256-row work item.
     const bool   body_xp256c0x2 = body == gaudi_stage_probe::Body::Xp256C0x2;
-    const bool   body_xpc0x2    = body == gaudi_stage_probe::Body::XpC0x2;
     const bool   body_xp256any    = body_xp256 || body_xp256noshuf || body_xp256noact || body_xp256noactc0x2 || body_xp256noactbx2 || body_xp256c0x2;
-    const bool   body_xpf   = body_xp || body_xp256any || body_xp128 || body_xpc0x2;      // the in-plane readers
+    const bool   body_xpf   = body_xp || body_xp256any || body_xp128;      // the in-plane readers
     const bool   body_scr   = body_fs || body_fr;                          // takes the scratch plane
     const bool   body_fused = body_chain || body_fq || body_fqd || body_scr;     // takes the f32 activation
     const bool   body_gemv  = body_real || body_xpf || body_fused;    // stores the {w_pad,1} f32 output
@@ -9735,7 +9734,6 @@ int rung_stage_probe() {
                      : body_xp256noactc0x2 ? "gemv_q4_0_blk128shuf_xp_r256_noact_c0x2" // h1362 timing ablation: noact, c0 unrolled by 2
                      : body_xp256noactbx2  ? "gemv_q4_0_blk128shuf_xp_r256_noact_bx2"  // h1362 timing ablation: noact, b unrolled by 2
                      : body_xp256c0x2 ? "gemv_q4_0_blk128shuf_xp_r256_c0x2" // h1362 exact: 256 rows, c0 unrolled by 2
-                     : body_xpc0x2    ? "gemv_q4_0_blk128shuf_xp_c0x2"      // h1362 exact: 512 rows, c0 unrolled by 2
                                  : "xdrow_blk128";            // h1237 item 1: the lane-order witness
     d.index_space[0] = (uint32_t) work_items; // 512-row blocks (shuf/bias), 2x/4x that for xp256/xp128, or the 1-item xdrow
     d.index_space[1] = 1;       // n_tok = 1
@@ -9857,7 +9855,7 @@ int rung_stage_probe() {
            " x_d-read %.3f MB | reads %.2f MB\n",
            body_vlm ? "vlm" : body_xdrow ? "xdrow" : body_shuf ? "shuf" : body_bias ? "bias"
            : body_xp ? "xp" : body_chain ? "chain" : body_fq ? "fq" : body_fqd ? "fqd" : body_fr ? "fr" : body_fs ? "fs"
-           : body_xp256 ? "xp256" : body_xp128 ? "xp128" : body_xp256noshuf ? "xp256noshuf" : body_xp256noact ? "xp256noact" : body_xp256noactc0x2 ? "xp256noactc0x2" : body_xp256noactbx2 ? "xp256noactbx2" : body_xp256c0x2 ? "xp256c0x2" : body_xpc0x2 ? "xpc0x2" : "?", d.kernel_name,
+           : body_xp256 ? "xp256" : body_xp128 ? "xp128" : body_xp256noshuf ? "xp256noshuf" : body_xp256noact ? "xp256noact" : body_xp256noactc0x2 ? "xp256noactc0x2" : body_xp256noactbx2 ? "xp256noactbx2" : body_xp256c0x2 ? "xp256c0x2" : "?", d.kernel_name,
            stage, k, items, (unsigned long long) work_items, (unsigned long long) nb,
            parts, mask, runs, warm, (int) xdip, (int) xdpat, (int) wtag,
            (double) wq_bytes / 1e6, (double) act_bytes / 1e6,
@@ -38395,14 +38393,190 @@ int rung_operand_bw(const char * mode) {
         //                     one identical descriptor would not be.
         //   GAUDI_OBW_SAMPLES 1 = one marker line per timed sample, to count
         //                     passes per sample under a trace knob.
-        const uint32_t gk      = 5120;  // rung_gemv_bias_perf GAUDI_GEMV_K default
-        const uint32_t gn      = env_u32("GAUDI_OBW_N", 48);
-        const uint32_t g_chain = env_u32("GAUDI_OBW_CHAIN", 1);
-        const bool     g_marks = env_u32("GAUDI_OBW_SAMPLES", 0) != 0;
-        if (gn == 0 || gn > (1u << 20) || g_chain == 0 || g_chain > 64) {
-            printf("[OPERAND BW REFUSE] GAUDI_OBW_N=%u GAUDI_OBW_CHAIN=%u out of range "
-                   "(N 1..1048576, chain 1..64)\n",
-                   gn, g_chain);
+        //   GAUDI_OBW_SLOTS  k = 1..4 (h1335 Item 0b): the same operands placed
+        //                     k times in ONE allocation at k offsets, each copy
+        //                     timed in turn. See the slot block below.
+        //   GAUDI_OBW_OFFSETS h1335 Item 3's sizing measurement: a
+        //                     comma-separated list of 1..256 byte offsets (decimal
+        //                     or 0x hex, each a multiple of 256, all distinct, the
+        //                     largest at most 32 GiB -- raised from 16 GiB for
+        //                     the product's 15-29 GiB repacked-plane offsets)
+        //                     placing the same operands at
+        //                     those offsets inside ONE allocation of size
+        //                     g_bytes + max(offset). When set it replaces the
+        //                     fixed four-offset table and GAUDI_OBW_SLOTS is
+        //                     ignored; slot 0 is still measured again at the end
+        //                     (repeat=1), so passes = entries + 1. Anything
+        //                     malformed, out of range or duplicated is refused,
+        //                     never silently replaced by the fixed table.
+        //   GAUDI_OBW_XOFF    h1335: separates the small operands' placement
+        //                     from the weight planes'. When set (environment
+        //                     present, including 0), the small operands keep
+        //                     their relative layout but sit at allocation base
+        //                     + g_xoff for every slot (activation at +0, scales
+        //                     at +off_xd, output slots at +off_out); the weight
+        //                     planes stay at allocation base + slot offset +
+        //                     off_wq / off_wd, and the allocation is g_xoff +
+        //                     g_bytes + g_span. Unset = small operands move with
+        //                     the slot (today's layout). Validation: a multiple
+        //                     of 256 and at most 1 GiB, else refused.
+        const uint32_t gk        = 5120;  // rung_gemv_bias_perf GAUDI_GEMV_K default
+        const uint32_t gn        = env_u32("GAUDI_OBW_N", 48);
+        const uint32_t g_chain   = env_u32("GAUDI_OBW_CHAIN", 1);
+        const uint32_t g_slots_env = env_u32("GAUDI_OBW_SLOTS", 1);
+        const bool     g_marks   = env_u32("GAUDI_OBW_SAMPLES", 0) != 0;
+        uint64_t               g_xoff     = 0;
+        bool                   g_xoff_set = false;
+        if (const char * xoff_env = getenv("GAUDI_OBW_XOFF")) {
+            const char *       bad = xoff_env[0] == '\0' ? "empty" : nullptr;
+            const char *       p   = xoff_env;
+            unsigned long long val = 0;
+            bool               ok  = bad == nullptr;
+            if (ok && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+                p += 2;
+                if (*p == '\0') {
+                    ok = false;
+                }
+                for (; ok && *p; p++) {
+                    const char c = *p;
+                    unsigned   d;
+                    if (c >= '0' && c <= '9') {
+                        d = (unsigned) (c - '0');
+                    } else if (c >= 'a' && c <= 'f') {
+                        d = (unsigned) (c - 'a' + 10);
+                    } else if (c >= 'A' && c <= 'F') {
+                        d = (unsigned) (c - 'A' + 10);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                    if (val > (0xFFFFFFFFFFFFFFFFull - d) / 16) {
+                        ok = false;
+                        break;
+                    }
+                    val = val * 16 + d;
+                }
+            } else if (ok) {
+                for (; ok && *p; p++) {
+                    const char c = *p;
+                    if (c < '0' || c > '9') {
+                        ok = false;
+                        break;
+                    }
+                    const unsigned d = (unsigned) (c - '0');
+                    if (val > (0xFFFFFFFFFFFFFFFFull - d) / 10) {
+                        ok = false;
+                        break;
+                    }
+                    val = val * 10 + d;
+                }
+            }
+            if (!ok && bad == nullptr) {
+                bad = "malformed";
+            }
+            if (bad == nullptr && val % 256 != 0) {
+                bad = "not a multiple of 256";
+            }
+            if (bad == nullptr && val > (1ull << 30)) {
+                bad = "above 1 GiB";
+            }
+            if (bad != nullptr) {
+                printf("[OPERAND BW REFUSE] GAUDI_OBW_XOFF=%s %s\n", xoff_env, bad);
+                return 1;
+            }
+            g_xoff     = (uint64_t) val;
+            g_xoff_set = true;
+        }
+        std::vector<uint64_t> g_offsets;
+        bool                  g_offsets_set = false;
+        if (const char * offsets_env = getenv("GAUDI_OBW_OFFSETS")) {
+            const char * bad = offsets_env[0] == '\0' ? "empty list" : nullptr;
+            const std::string s(offsets_env);
+            size_t            pos = 0;
+            while (bad == nullptr) {
+                const size_t      comma = s.find(',', pos);
+                const std::string tok   = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                if (tok.empty()) {
+                    bad = "empty entry";
+                    break;
+                }
+                unsigned long long val = 0;
+                bool               ok  = true;
+                if (tok.size() >= 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+                    if (tok.size() == 2) {
+                        ok = false;
+                    }
+                    for (size_t k = 2; ok && k < tok.size(); k++) {
+                        const char c = tok[k];
+                        unsigned   d;
+                        if (c >= '0' && c <= '9') {
+                            d = (unsigned) (c - '0');
+                        } else if (c >= 'a' && c <= 'f') {
+                            d = (unsigned) (c - 'a' + 10);
+                        } else if (c >= 'A' && c <= 'F') {
+                            d = (unsigned) (c - 'A' + 10);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                        if (val > (0xFFFFFFFFFFFFFFFFull - d) / 16) {
+                            ok = false;
+                            break;
+                        }
+                        val = val * 16 + d;
+                    }
+                } else {
+                    for (char c : tok) {
+                        if (c < '0' || c > '9') {
+                            ok = false;
+                            break;
+                        }
+                        const unsigned d = (unsigned) (c - '0');
+                        if (val > (0xFFFFFFFFFFFFFFFFull - d) / 10) {
+                            ok = false;
+                            break;
+                        }
+                        val = val * 10 + d;
+                    }
+                }
+                if (!ok) {
+                    bad = "malformed entry";
+                    break;
+                }
+                if (val % 256 != 0) {
+                    bad = "offset not a multiple of 256";
+                    break;
+                }
+                if (val > (32ull << 30)) {
+                    bad = "offset above 32 GiB";
+                    break;
+                }
+                if (std::find(g_offsets.begin(), g_offsets.end(), (uint64_t) val) != g_offsets.end()) {
+                    bad = "duplicate offset";
+                    break;
+                }
+                if (g_offsets.size() >= 256) {
+                    bad = "more than 256 entries";
+                    break;
+                }
+                g_offsets.push_back((uint64_t) val);
+                if (comma == std::string::npos) {
+                    break;
+                }
+                pos = comma + 1;
+            }
+            if (bad != nullptr) {
+                printf("[OPERAND BW REFUSE] GAUDI_OBW_OFFSETS=%s %s\n", offsets_env, bad);
+                return 1;
+            }
+            g_offsets_set = true;
+        }
+        const uint32_t g_slots = g_offsets_set ? 1 : g_slots_env;
+        if (gn == 0 || gn > (1u << 20) || g_chain == 0 || g_chain > 64 ||
+            (!g_offsets_set && (g_slots_env == 0 || g_slots_env > 4))) {
+            printf("[OPERAND BW REFUSE] GAUDI_OBW_N=%u GAUDI_OBW_CHAIN=%u GAUDI_OBW_SLOTS=%u out of range "
+                   "(N 1..1048576, chain 1..64, slots 1..4)\n",
+                   gn, g_chain, g_slots_env);
             return 1;
         }
         const uint32_t g_nb   = gk / 32;
@@ -38464,6 +38638,31 @@ int rung_operand_bw(const char * mode) {
         // default chain of 1 there is one slot and g_bytes is what it was.
         const uint64_t g_slot   = g_chain > 1 ? align256(g_ob > g_xq ? g_ob : g_xq) : 0;
         const uint64_t g_bytes  = align256(off_out + g_ob + (uint64_t) (g_chain - 1) * g_slot);
+        // h1335 Item 0b: GAUDI_OBW_SLOTS=<k>. The same operands are placed k times
+        // in ONE allocation at k offsets above its base (0, 1 MiB + 4 KiB, 3 MiB,
+        // 64 MiB; each 256-B aligned as today) and each copy is timed in turn with
+        // the same chain. Every copy takes the identical launcher path, so a
+        // difference between copies is placement and nothing else. Default 1 =
+        // today's single allocation and today's lines byte for byte.
+        // h1335 Item 3 (the sizing measurement): GAUDI_OBW_OFFSETS replaces
+        // this fixed table with the caller's list (g_offsets, validated above);
+        // the allocation is still g_bytes + max(offset) and slots is ignored.
+        static const uint64_t slot_offsets[4] = { 0, (1ull << 20) + 4096ull, 3ull << 20, 64ull << 20 };
+        const bool     g_slot_lines = g_offsets_set || g_slots > 1;
+        const uint32_t g_n_slots    = g_offsets_set ? (uint32_t) g_offsets.size() : g_slots;
+        const uint64_t g_span       = g_offsets_set ? *std::max_element(g_offsets.begin(), g_offsets.end())
+                                                    : slot_offsets[g_slots - 1];
+        // h1335 GAUDI_OBW_XOFF: the small block moves to base + g_xoff for
+        // every slot when set; the allocation reserves g_xoff + g_bytes + g_span.
+        const uint64_t g_alloc      = g_xoff + g_bytes + g_span;
+        auto slot_offset = [&](uint32_t i) -> uint64_t {
+            return g_offsets_set ? g_offsets[i] : slot_offsets[i];
+        };
+        // With k > 1 -- or any GAUDI_OBW_OFFSETS list -- slot 0 is measured a
+        // second time at the end (repeat=1): the two readings of the SAME copy
+        // bracket the slots and give the drift of the measurement order, so an
+        // order effect cannot be read as placement.
+        const uint32_t g_passes = g_slot_lines ? g_n_slots + 1 : 1;
 
         // The h2d fill for the scal pools is the driver's copy_h2d, which under
         // the pass route runs the scal-copy transport (GGML_GAUDI_SCAL_COPY=1
@@ -38550,22 +38749,40 @@ int rung_operand_bw(const char * mode) {
 
         if (!scal_up) {
             // ---- region 1: hlthunk device memory (the shipped route) --------
-            const uint64_t h    = hlthunk_device_memory_alloc(fd, g_bytes, 0, true, false);
+            const uint64_t h    = hlthunk_device_memory_alloc(fd, g_alloc, 0, true, false);
             const uint64_t base = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
             if (base == 0) {
                 printf("[OPERAND BW FAIL] region=hlthunk gemv alloc\n");
                 rc = 1;
             } else {
-                printf("[OPERAND BW] region=hlthunk fill=session_copy (gemv operands)\n");
-                if (!(sess.copy_h2d_direct(base + off_xq, xq.data(), xq.size()) &&
-                      sess.copy_h2d_direct(base + off_xd, xd.data(), xd.size() * 4) &&
-                      sess.copy_h2d_direct(base + off_wq, wq.data(), wq.size()) &&
-                      sess.copy_h2d_direct(base + off_wd, wd.data(), wd.size() * 2))) {
-                    printf("[OPERAND BW FAIL] region=hlthunk gemv staging\n");
-                    rc = 1;
-                } else if (measure_gemv("hlthunk", base + off_xq, base + off_xd, base + off_wq,
-                                        base + off_wd, base + off_out) != 0) {
-                    rc = 1;
+                for (uint32_t si = 0; si < g_passes; si++) {
+                    const uint32_t idx  = si < g_n_slots ? si : 0;
+                    const uint64_t soff = slot_offset(idx);
+                    const uint64_t sb   = base + soff;
+                    const uint64_t blk  = g_xoff_set ? base + g_xoff : sb;
+                    const uint64_t wva  = sb + off_wq;
+                    if (g_slot_lines) {
+                        printf("[OPERAND BW] slot=%u offset=%llu va=0x%llx wva=0x%llx xoff=%llu region=hlthunk repeat=%u\n",
+                               idx, (unsigned long long) soff, (unsigned long long) blk,
+                               (unsigned long long) wva, (unsigned long long) g_xoff,
+                               si == g_n_slots ? 1u : 0u);
+                    }
+                    if (si < g_n_slots) {
+                        printf("[OPERAND BW] region=hlthunk fill=session_copy (gemv operands)\n");
+                        if (!(sess.copy_h2d_direct(blk + off_xq, xq.data(), xq.size()) &&
+                              sess.copy_h2d_direct(blk + off_xd, xd.data(), xd.size() * 4) &&
+                              sess.copy_h2d_direct(sb + off_wq, wq.data(), wq.size()) &&
+                              sess.copy_h2d_direct(sb + off_wd, wd.data(), wd.size() * 2))) {
+                            printf("[OPERAND BW FAIL] region=hlthunk gemv staging\n");
+                            rc = 1;
+                            break;
+                        }
+                    }
+                    if (measure_gemv("hlthunk", blk + off_xq, blk + off_xd, sb + off_wq,
+                                     sb + off_wd, blk + off_out) != 0) {
+                        rc = 1;
+                        break;
+                    }
                 }
             }
             if (base != 0) {
@@ -38587,7 +38804,7 @@ int rung_operand_bw(const char * mode) {
                 const scal_operands::pool p    = pools[pi];
                 const char *              name = pool_names[pi];
                 uint64_t                  base = 0;
-                void *                    buf  = scal->alloc(p, (size_t) g_bytes, &base, "operand_bw_gemv");
+                void *                    buf  = scal->alloc(p, (size_t) g_alloc, &base, "operand_bw_gemv");
                 if (buf == nullptr || base == 0) {
                     printf("[OPERAND BW] region=%s status=skipped reason=pool-unavailable\n", name);
                     if (buf != nullptr) {
@@ -38595,18 +38812,36 @@ int rung_operand_bw(const char * mode) {
                     }
                     continue;
                 }
-                printf("[OPERAND BW] region=%s fill=%s (gemv operands)\n", name,
-                       scal_fill ? "scal_copy" : "none-uninitialised");
-                if (scal_fill &&
-                    !(sess.copy_h2d(base + off_xq, xq.data(), xq.size()) &&
-                      sess.copy_h2d(base + off_xd, xd.data(), xd.size() * 4) &&
-                      sess.copy_h2d(base + off_wq, wq.data(), wq.size()) &&
-                      sess.copy_h2d(base + off_wd, wd.data(), wd.size() * 2))) {
-                    printf("[OPERAND BW FAIL] region=%s gemv staging\n", name);
-                    rc = 1;
-                } else if (measure_gemv(name, base + off_xq, base + off_xd, base + off_wq,
-                                        base + off_wd, base + off_out) != 0) {
-                    rc = 1;
+                for (uint32_t si = 0; si < g_passes; si++) {
+                    const uint32_t idx  = si < g_n_slots ? si : 0;
+                    const uint64_t soff = slot_offset(idx);
+                    const uint64_t sb   = base + soff;
+                    const uint64_t blk  = g_xoff_set ? base + g_xoff : sb;
+                    const uint64_t wva  = sb + off_wq;
+                    if (g_slot_lines) {
+                        printf("[OPERAND BW] slot=%u offset=%llu va=0x%llx wva=0x%llx xoff=%llu region=%s repeat=%u\n",
+                               idx, (unsigned long long) soff, (unsigned long long) blk,
+                               (unsigned long long) wva, (unsigned long long) g_xoff, name,
+                               si == g_n_slots ? 1u : 0u);
+                    }
+                    if (si < g_n_slots) {
+                        printf("[OPERAND BW] region=%s fill=%s (gemv operands)\n", name,
+                               scal_fill ? "scal_copy" : "none-uninitialised");
+                        if (scal_fill &&
+                            !(sess.copy_h2d(blk + off_xq, xq.data(), xq.size()) &&
+                              sess.copy_h2d(blk + off_xd, xd.data(), xd.size() * 4) &&
+                              sess.copy_h2d(sb + off_wq, wq.data(), wq.size()) &&
+                              sess.copy_h2d(sb + off_wd, wd.data(), wd.size() * 2))) {
+                            printf("[OPERAND BW FAIL] region=%s gemv staging\n", name);
+                            rc = 1;
+                            break;
+                        }
+                    }
+                    if (measure_gemv(name, blk + off_xq, blk + off_xd, sb + off_wq,
+                                     sb + off_wd, blk + off_out) != 0) {
+                        rc = 1;
+                        break;
+                    }
                 }
                 scal->free(buf);
             }

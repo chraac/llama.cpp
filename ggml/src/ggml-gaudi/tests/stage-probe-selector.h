@@ -34,7 +34,6 @@ enum class Body {
     Xp256NoactC0x2,  // gemv_q4_0_blk128shuf_xp_r256_noact_c0x2, the noact ablation with c0 unrolled by 2 (h1362)
     Xp256NoactBx2,   // gemv_q4_0_blk128shuf_xp_r256_noact_bx2, the noact ablation with b unrolled by 2 (h1362)
     Xp256C0x2,       // gemv_q4_0_blk128shuf_xp_r256_c0x2, the exact 256-row body with c0 unrolled by 2 (h1362)
-    XpC0x2,          // gemv_q4_0_blk128shuf_xp_c0x2, the exact 512-row body with c0 unrolled by 2 (h1362)
 };
 
 // Parse GAUDI_STAGE_BODY. Empty/null is refused: the old "empty == stage 0"
@@ -61,7 +60,6 @@ inline Body parse(const char * s) {
     if (std::strcmp(s, "xp256noactc0x2") == 0) { return Body::Xp256NoactC0x2; }
     if (std::strcmp(s, "xp256noactbx2") == 0) { return Body::Xp256NoactBx2; }
     if (std::strcmp(s, "xp256c0x2") == 0) { return Body::Xp256C0x2; }
-    if (std::strcmp(s, "xpc0x2") == 0) { return Body::XpC0x2; }
     return Body::Invalid;   // "stage", "half", "0", "5", ...: retired at h1265
 }
 

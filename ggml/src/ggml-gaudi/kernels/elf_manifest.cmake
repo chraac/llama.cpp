@@ -220,9 +220,8 @@ set(ELF_MANIFEST_ROWS
     # the h1362 fixture.
     "gemv_q4_0_blk128shuf_xp_r128|1|0|-||-1||||1"
     "gemv_q4_0_blk128shuf_xp_r256|1|0|-||-1||||1"
-    # h1362: the two exact xp bodies (512-row and 256-row) with the c0 loop
-    # unrolled by 2; own ELFs, loaded by name from the h1362 fixture.
-    "gemv_q4_0_blk128shuf_xp_c0x2|1|0|-||-1||||1"
+    # h1362: the exact 256-row xp body with the c0 loop unrolled by 2; own ELF,
+    # loaded by name from the h1362 fixture.
     "gemv_q4_0_blk128shuf_xp_r256_c0x2|1|0|-||-1||||1"
     # h1362: the 256-row body as two timing ablations (the operand shuffles
     # gone; the shuffles AND the activation loads gone); own ELFs, loaded by

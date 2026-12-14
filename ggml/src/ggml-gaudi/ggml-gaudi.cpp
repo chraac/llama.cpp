@@ -1624,7 +1624,18 @@ struct ggml_backend_gaudi_device_impl {
         description(make_description(fd)),
         dev(ggml_backend_device{ /* .iface   = */ iface,
                                  /* .reg     = */ reg,
-                                 /* .context = */ this }) {}
+                                 /* .context = */ this }) {
+        // h1335 Item 3: weight-plane placement knob, read once here. Exactly
+        // "1" is ON; unset, empty and "0" are OFF; anything else is OFF with
+        // one warning line.
+        const char * place = ggml::gaudi::knob_getenv("GGML_GAUDI_REPACK_PLACE");
+        if (place != nullptr && place[0] == '1' && place[1] == '\0') {
+            repack.arena.place_weights = true;
+        } else if (place != nullptr && place[0] != '\0' && !(place[0] == '0' && place[1] == '\0')) {
+            fprintf(stderr, "ggml-gaudi: GGML_GAUDI_REPACK_PLACE='%s' is not 1 or 0 -- repack placement OFF\n",
+                    place);
+        }
+    }
 
     ~ggml_backend_gaudi_device_impl() {
 #if defined(__GNUC__) || defined(__clang__)

@@ -456,8 +456,18 @@ bool release_fd_arena(ggml::gaudi::gaudi_arena & ar, int fd) {
             hlthunk_device_memory_free(fd, c.handle);
         }
     }
+    const bool     place_on       = ar.arena.place_weights;
+    const uint64_t placed_chunks  = ar.arena.placed_chunks;
+    const uint64_t place_fallbacks = ar.arena.place_fallbacks;
     ar.arena.chunks.clear();
     ar.arena.used = 0;
+    ar.arena.placed_chunks = 0;
+    ar.arena.place_fallbacks = 0;
+    if (place_on) {
+        // h1335 Item 3: the arena-release half of the placement evidence.
+        fprintf(stderr, "repack placement: %llu chunks placed, %llu fallbacks\n",
+                (unsigned long long) placed_chunks, (unsigned long long) place_fallbacks);
+    }
     return true;
 }
 

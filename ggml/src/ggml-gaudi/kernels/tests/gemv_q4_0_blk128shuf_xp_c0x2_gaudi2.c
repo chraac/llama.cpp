@@ -1,6 +1,10 @@
 // gemv_q4_0_blk128shuf_xp_c0x2_gaudi2.c — h1362: the shipped Q4_0 blk128 xp
 // decode body (gemv_q4_0_blk128shuf_xp_gaudi2.c) with its c0 loop unrolled by 2.
 //
+// NOT BUILT: the unrolled 512-row body needs 41 VRF and spills 15104 B to VLM
+// (build9, check_spill_counts). It is kept as the record of the register wall
+// and is off every build list.
+//
 // EXACT BODY: the output is the base body's, bit for bit. The c0 loop is
 // unrolled (one straight-line pass per 32-k block: xv0 / xv1 are loaded once
 // per chunk pair and the block scale is broadcast once) and the eight chunk

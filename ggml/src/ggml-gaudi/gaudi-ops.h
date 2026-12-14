@@ -138,11 +138,24 @@ struct gaudi_tensor_extra {
 // process-lifetime), replacing the old file-scope map<int, repack_arena>.
 // live_contexts counts contexts bound to the device; live_entries counts
 // surviving weight repack entries (natural + blk128) that point into it.
+// h1335 Item 3: the placement cycle for a blk128 Q4_0 weight plane's start in
+// scal's global_hbm pool (48 MiB period, 16 MiB phase). The pool's first free
+// address on this card is 0 in the cycle, so the rule is also pool offset
+// 16 MiB (mod 48 MiB).
+inline constexpr uint64_t kRepackPlacePeriod = 48ull << 20;
+inline constexpr uint64_t kRepackPlacePhase  = 16ull << 20;
+
 struct repack_arena {
     std::vector<repack_alloc> chunks;
     uint64_t                  used          = 0;  // bytes used in the last chunk
     int                       live_contexts = 0;
     int                       live_entries  = 0;
+    // h1335 Item 3: weight-plane placement (GGML_GAUDI_REPACK_PLACE). The flag
+    // is read once in the device constructor; false on every other construction
+    // path. placed_chunks / place_fallbacks are the evidence counters.
+    bool                      place_weights   = false;
+    uint64_t                  placed_chunks   = 0;
+    uint64_t                  place_fallbacks = 0;
 };
 
 // D17: the device object owns the arena and the single lock that guards it

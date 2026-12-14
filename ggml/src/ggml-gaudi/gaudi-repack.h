@@ -33,7 +33,12 @@ namespace ggml::gaudi {
 
 // device allocation + mapping for a repack copy, sub-allocated from the
 // device's bump arena; empty on failure. Caller holds ar.mu.
-repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes);
+// h1335 Item 3: `reserve` leases extra bytes in the same chunk (for a plane
+// bumped right after this one); `place` requests a new chunk whose start sits
+// kRepackPlacePhase into the kRepackPlacePeriod cycle (gated by the arena's
+// knob flag and the seam; defaults keep the old bump path byte for byte).
+repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes, size_t reserve = 0,
+                                 bool place = false);
 
 // h133: the f16 N-fastest repack for the token-tile prefill GEMM, materialised
 // on first use (0 on failure — the caller falls back to the CPU path).
