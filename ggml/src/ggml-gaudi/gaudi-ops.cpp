@@ -3376,6 +3376,19 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     }
     using namespace ggml::gaudi;
 
+    // h1363: the descriptor generator splits some shapes into several
+    // activations, and the plan below carries exactly one (gaudi-mme-desc.cpp
+    // refuses any count != 1), so a split shape fails the op mid-graph. Refuse
+    // it here, before any side effect (scratch/list-cache slots, the pass
+    // flush, the cast, the submit), so the op falls through to the TPC path
+    // with nothing left behind. Same predicate and seam dtype (dt_bf16, the
+    // shared mme_seam_is_bf16 rule) as the supports_op terms, and the same
+    // shape the plan builds ({ n_tok, n, k }), so the two can never disagree.
+    if (!mme::fits_one_activation({ n_tok, n, k },
+                                  dt_bf16 ? mme::desc_dtype::bf16 : mme::desc_dtype::fp16)) {
+        return false;
+    }
+
     // h1357: the weight must be on a DEVICE buffer, and this is decided BEFORE
     // anything else happens. The claim is the default now, so a flagless
     // f16/bf16 model whose weights are host-resident reaches this line on every

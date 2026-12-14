@@ -1935,9 +1935,27 @@ struct ggml_backend_gaudi_device_impl {
                 w->buffer == nullptr || (w->data != nullptr && !ggml_backend_buffer_is_host(w->buffer));
             const ggml::gaudi::mme_dt_t mme_dt      = mme_dt_selector();
             const bool                  mme_dt_auto = mme_dt == ggml::gaudi::mme_dt_t::auto_;
+            // h1363: the MME plan carries exactly ONE activation, and the
+            // vendored generator splits some multi-token shapes into several
+            // (GaudiMmeDesc.ActivationSplitLadder). Ask the exact memoized
+            // predicate about the shape the claim plans -- {m = tokens,
+            // n = weight rows, k = contraction} (gaudi-ops.cpp's plan shape) --
+            // with the seam dtype the claim resolves by the same shared
+            // mme_seam_is_bf16 rule from its own MME_DT read. Only asked for
+            // f16/bf16 weights with more than one token while the claim is on,
+            // so every other op keeps today's verdict with no predicate call.
+            const ggml::gaudi::mme::desc_dtype mme_dtype =
+                ggml::gaudi::mme_seam_is_bf16(mme_dt, w->type)
+                    ? ggml::gaudi::mme::desc_dtype::bf16
+                    : ggml::gaudi::mme::desc_dtype::fp16;
+            const bool mme_one_activation =
+                !((w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && x->ne[1] > 1 &&
+                  kb.mme_mul_mat()) ||
+                ggml::gaudi::mme::fits_one_activation(
+                    { (uint32_t) x->ne[1], (uint32_t) w->ne[1], (uint32_t) w->ne[0] }, mme_dtype);
             const bool bf16_mme_prefill =
                 w->type == GGML_TYPE_BF16 && x->ne[1] > 1 &&
-                mme_weight_ok && kb.mme_mul_mat() &&
+                mme_weight_ok && kb.mme_mul_mat() && mme_one_activation &&
                 (mme_dt_auto || mme_dt == ggml::gaudi::mme_dt_t::bf16) && !gaudi_hlthunk_is_stub();
             // h1334 A1: admit an f16 multi-token MUL_MAT to the same MME claim
             // when the descriptor emitter emits it as a SINGLE activation (the
@@ -1954,7 +1972,7 @@ struct ggml_backend_gaudi_device_impl {
             const bool f16_mme_prefill =
                 w->type == GGML_TYPE_F16 && x->ne[1] > 1 &&
                 x->ne[1] <= 8 && (w->ne[0] % 256) == 0 &&
-                mme_weight_ok && kb.mme_mul_mat() &&
+                mme_weight_ok && kb.mme_mul_mat() && mme_one_activation &&
                 (mme_dt_auto || mme_dt == ggml::gaudi::mme_dt_t::fp16) && !gaudi_hlthunk_is_stub();
             if (x->ne[1] > 1 && !(quant || w->type == GGML_TYPE_F32 || f16_gemm || bf16_placement_probe ||
                                   bf16_mme_prefill || f16_mme_prefill)) {
