@@ -27,6 +27,14 @@ enum class Body {
     Fqd,       // gemv_q4_0_blk128shuf_xp_fqd, the fused body writing its plane back (h1349 Item 1)
     Fs,        // gemv_q4_0_blk128shuf_xp_fs, the fused body with its plane in a scratch tensor (h1350)
     Fr,        // gemv_q4_0_blk128shuf_xp_fr, the same with pass 1 hand-pipelined (h1352)
+    Xp256,     // gemv_q4_0_blk128shuf_xp_r256, the xp body at 256 rows per item (h1362)
+    Xp128,     // gemv_q4_0_blk128shuf_xp_r128, the xp body at 128 rows per item (h1362)
+    Xp256Noshuf,  // gemv_q4_0_blk128shuf_xp_r256_noshuf, the 256-row body without its operand shuffles (h1362)
+    Xp256Noact,   // gemv_q4_0_blk128shuf_xp_r256_noact, the 256-row body without its shuffles and activation loads (h1362)
+    Xp256NoactC0x2,  // gemv_q4_0_blk128shuf_xp_r256_noact_c0x2, the noact ablation with c0 unrolled by 2 (h1362)
+    Xp256NoactBx2,   // gemv_q4_0_blk128shuf_xp_r256_noact_bx2, the noact ablation with b unrolled by 2 (h1362)
+    Xp256C0x2,       // gemv_q4_0_blk128shuf_xp_r256_c0x2, the exact 256-row body with c0 unrolled by 2 (h1362)
+    XpC0x2,          // gemv_q4_0_blk128shuf_xp_c0x2, the exact 512-row body with c0 unrolled by 2 (h1362)
 };
 
 // Parse GAUDI_STAGE_BODY. Empty/null is refused: the old "empty == stage 0"
@@ -46,6 +54,14 @@ inline Body parse(const char * s) {
     if (std::strcmp(s, "fqd")   == 0) { return Body::Fqd;   }
     if (std::strcmp(s, "fs")    == 0) { return Body::Fs;    }
     if (std::strcmp(s, "fr")    == 0) { return Body::Fr;    }
+    if (std::strcmp(s, "xp256") == 0) { return Body::Xp256; }
+    if (std::strcmp(s, "xp128") == 0) { return Body::Xp128; }
+    if (std::strcmp(s, "xp256noshuf") == 0) { return Body::Xp256Noshuf; }
+    if (std::strcmp(s, "xp256noact") == 0) { return Body::Xp256Noact; }
+    if (std::strcmp(s, "xp256noactc0x2") == 0) { return Body::Xp256NoactC0x2; }
+    if (std::strcmp(s, "xp256noactbx2") == 0) { return Body::Xp256NoactBx2; }
+    if (std::strcmp(s, "xp256c0x2") == 0) { return Body::Xp256C0x2; }
+    if (std::strcmp(s, "xpc0x2") == 0) { return Body::XpC0x2; }
     return Body::Invalid;   // "stage", "half", "0", "5", ...: retired at h1265
 }
 

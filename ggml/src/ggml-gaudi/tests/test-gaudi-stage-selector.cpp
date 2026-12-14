@@ -42,6 +42,14 @@ const Case kCases[] = {
     {"fqd",    Body::Fqd},       // h1349 Item 1: the fused body with the plane write-back
     {"fs",     Body::Fs},        // h1350: the fused body with its plane in a scratch tensor
     {"fr",     Body::Fr},        // h1352: the same with pass 1 hand-pipelined
+    {"xp256",  Body::Xp256},     // h1362: the xp body at 256 rows per item
+    {"xp128",  Body::Xp128},     // h1362: the xp body at 128 rows per item
+    {"xp256noshuf", Body::Xp256Noshuf},  // h1362: the 256-row body without its operand shuffles
+    {"xp256noact",  Body::Xp256Noact},   // h1362: the 256-row body without its shuffles and activation loads
+    {"xp256noactc0x2", Body::Xp256NoactC0x2},  // h1362: the noact ablation with c0 unrolled by 2
+    {"xp256noactbx2",  Body::Xp256NoactBx2},   // h1362: the noact ablation with b unrolled by 2
+    {"xp256c0x2",      Body::Xp256C0x2},       // h1362: the exact 256-row body with c0 unrolled by 2
+    {"xpc0x2",         Body::XpC0x2},          // h1362: the exact 512-row body with c0 unrolled by 2
     {"",       Body::Invalid},   // the retired "empty == stage 0" default
     {nullptr,  Body::Invalid},
     {"stage",  Body::Invalid},   // the staged ELF arm (retired)

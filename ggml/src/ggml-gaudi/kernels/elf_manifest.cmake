@@ -215,6 +215,25 @@ set(ELF_MANIFEST_ROWS
     # h1352: the same body with pass 1 hand-pipelined (one block per iteration);
     # its own ELF, loaded by name from the fixture's fr arm.
     "gemv_q4_0_blk128shuf_xp_fr|1|0|-||-1||||1"
+    # h1362: the shipped xp body at a 128-row and a 256-row work item (the
+    # weight plane's 128-row tiles; no re-pack); own ELFs, loaded by name from
+    # the h1362 fixture.
+    "gemv_q4_0_blk128shuf_xp_r128|1|0|-||-1||||1"
+    "gemv_q4_0_blk128shuf_xp_r256|1|0|-||-1||||1"
+    # h1362: the two exact xp bodies (512-row and 256-row) with the c0 loop
+    # unrolled by 2; own ELFs, loaded by name from the h1362 fixture.
+    "gemv_q4_0_blk128shuf_xp_c0x2|1|0|-||-1||||1"
+    "gemv_q4_0_blk128shuf_xp_r256_c0x2|1|0|-||-1||||1"
+    # h1362: the 256-row body as two timing ablations (the operand shuffles
+    # gone; the shuffles AND the activation loads gone); own ELFs, loaded by
+    # name from the h1362 fixture, wrong output by design.
+    "gemv_q4_0_blk128shuf_xp_r256_noact|1|0|-||-1||||1"
+    "gemv_q4_0_blk128shuf_xp_r256_noshuf|1|0|-||-1||||1"
+    # h1362: the noact ablation with its c0 loop unrolled by 2 and its b loop
+    # unrolled by 2; own ELFs, loaded by name from the h1362 fixture, wrong
+    # output by design.
+    "gemv_q4_0_blk128shuf_xp_r256_noact_c0x2|1|0|-||-1||||1"
+    "gemv_q4_0_blk128shuf_xp_r256_noact_bx2|1|0|-||-1||||1"
     # h1237 item 4: the same body as a READER-ONLY x_d elimination -- one 64-lane
     # x_d tensor read per 64 blocks + a lane broadcast, bitwise the shipped
     # body's (card-proven). Own ELF, opt-in by GGML_GAUDI_Q4_XD_IN_PLANE=xr;
