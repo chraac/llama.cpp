@@ -65,20 +65,16 @@ constexpr uint32_t desc_bytes  = desc_dwords * 4;
 // The descriptor pair the MME's two engines (dcore0/dcore1) each consume.
 constexpr uint32_t engine_nr = 2;
 
-// h737 — the operand element type the generator presents to its views. The
-// engine is bf16-native (gaudi2_utils.cpp:14/16/39); the header's dataTypeIn is
-// derived from operand A's elementType (mme_descriptor_generator.cpp:509) and
+// h737 — desc_dtype and desc_shape (and the h1363 fits_one_activation
+// predicate, including activation_cache_entries()) are declared in
+// gaudi-launch.h, included above, so a translation unit without the vendored
+// headers can still ask whether a shape is one MME activation. desc_dtype is
+// the operand element type the generator presents to its views: the engine is
+// bf16-native (gaudi2_utils.cpp:14/16/39); the header's dataTypeIn is derived
+// from operand A's elementType (mme_descriptor_generator.cpp:509) and
 // dataTypeOut from C's (:510). fp16 is the shipped default and is byte-for-byte
 // unchanged: both types are 2 B, so a same-shape fp16/bf16 plan differs only in
-// the type field the generator sets. Kept a narrow enum (not the vendored
-// MmeCommon::EMmeDataType) so the vendored headers stay out of this header.
-enum class desc_dtype { fp16, bf16 };
-
-struct desc_shape {
-    uint32_t m = 0;
-    uint32_t n = 0;
-    uint32_t k = 0;
-};
+// the type field the generator sets.
 
 // Emit the descriptor for an fp16 A[m x k] * fp16 B[n x k]^T -> fp16 C[m x n]
 // GEMM (op `ab`, B in "nk" layout) on `engine` (0 or 1), at the geometry the

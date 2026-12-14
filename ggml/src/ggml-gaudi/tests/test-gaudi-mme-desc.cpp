@@ -1242,4 +1242,112 @@ TEST(GaudiMmeDesc, OneTokenWeightGate) {
     EXPECT_TRUE(mme_weight_worth_it(16, 256, 8));
 }
 
+// h1363 — fits_one_activation on the three card cells of the split ladder:
+// 248320 rows x 512 tokens x 5120 K splits; 248320 x 16 and 17408 x 512 do not.
+TEST(GaudiMmeDesc, FitsOneActivationCardCells) {
+    using namespace ggml::gaudi::mme;
+    for (const desc_dtype dt : { desc_dtype::fp16, desc_dtype::bf16 }) {
+        EXPECT_FALSE(fits_one_activation({ 512, 248320, 5120 }, dt))
+            << "248320 rows x 512 tokens splits";
+        EXPECT_TRUE(fits_one_activation({ 16, 248320, 5120 }, dt))
+            << "248320 rows x 16 tokens is one activation";
+        EXPECT_TRUE(fits_one_activation({ 512, 17408, 5120 }, dt))
+            << "17408 rows x 512 tokens is one activation";
+    }
+}
+
+// h1363 — the boundary cells of the pinned ladder (shape = {tokens, rows, k}):
+// rows 4096..65536 fit to 131072 tokens and split at 262144; rows 131072 fit
+// to 384 and split from 512; rows 248320 fit to 128, split at 256, fit at 384,
+// split from 512; rows 524288 split even at one token.
+TEST(GaudiMmeDesc, FitsOneActivationBoundaries) {
+    using namespace ggml::gaudi::mme;
+    for (const desc_dtype dt : { desc_dtype::fp16, desc_dtype::bf16 }) {
+        for (const uint32_t k : { 5120u, 14336u }) {
+            EXPECT_TRUE (fits_one_activation({ 131072, 65536, k }, dt));
+            EXPECT_FALSE(fits_one_activation({ 262144, 65536, k }, dt));
+            EXPECT_TRUE (fits_one_activation({ 384, 131072, k }, dt));
+            EXPECT_FALSE(fits_one_activation({ 512, 131072, k }, dt));
+            EXPECT_TRUE (fits_one_activation({ 128, 248320, k }, dt));
+            EXPECT_FALSE(fits_one_activation({ 256, 248320, k }, dt));
+            EXPECT_TRUE (fits_one_activation({ 384, 248320, k }, dt));
+            EXPECT_FALSE(fits_one_activation({ 512, 248320, k }, dt));
+            EXPECT_FALSE(fits_one_activation({ 1, 524288, k }, dt));
+        }
+    }
+}
+
+// h1363 — the predicate agrees with the real emitter on the ladder sample:
+// all 21 token counts at rows 17408 and 248320, both dtypes and both Ks.
+TEST(GaudiMmeDesc, FitsOneActivationAgreesWithEmitter) {
+    using namespace ggml::gaudi::mme;
+    const std::array<uint32_t, 2> rows = { 17408, 248320 };
+    const std::array<uint32_t, 21> tokens = {
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512, 1024, 2048,
+        4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288,
+    };
+    const std::array<uint32_t, 2> ks = { 5120, 14336 };
+    const std::array<desc_dtype, 2> dtypes = { desc_dtype::fp16, desc_dtype::bf16 };
+
+    size_t cells = 0;
+    for (const desc_dtype dt : dtypes) {
+        for (const uint32_t k : ks) {
+            for (const uint32_t n_rows : rows) {
+                for (const uint32_t n_tok : tokens) {
+                    const desc_shape shape = { n_tok, n_rows, k };
+                    uint32_t words[desc_dwords] = {};
+                    std::string err;
+                    const bool emit_ok = generate_fp16_abt(shape, /*engine=*/0, words, &err, dt);
+                    if (!emit_ok) {
+                        // The only refusal in this sample is the split count.
+                        EXPECT_NE(err.find("activations"), std::string::npos)
+                            << "rows=" << n_rows << " tokens=" << n_tok << " k=" << k << ": " << err;
+                    }
+                    EXPECT_EQ(fits_one_activation(shape, dt), emit_ok)
+                        << "rows=" << n_rows << " tokens=" << n_tok << " k=" << k
+                        << " dtype=" << (dt == desc_dtype::fp16 ? "fp16" : "bf16");
+                    ++cells;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(cells, 168u);
+}
+
+// h1363 — the cache holds one entry per distinct (m, n, k, dtype). The count
+// delta is order-independent; the shapes are outside the ladder's set so no
+// earlier test has cached them.
+TEST(GaudiMmeDesc, ActivationCacheHoldsOneEntryPerShape) {
+    using namespace ggml::gaudi::mme;
+    const desc_shape a = { 3, 17408, 5120 };
+    const desc_shape b = { 5, 17408, 5120 };
+    const desc_shape c = { 6, 17408, 5120 };
+
+    const size_t before = activation_cache_entries();
+
+    const bool a_fp16 = fits_one_activation(a, desc_dtype::fp16);
+    for (int i = 0; i < 7; ++i) {
+        EXPECT_EQ(fits_one_activation(a, desc_dtype::fp16), a_fp16);
+    }
+    EXPECT_EQ(activation_cache_entries(), before + 1)
+        << "repeated calls for one shape+dtype must reuse the entry";
+
+    const bool a_bf16 = fits_one_activation(a, desc_dtype::bf16);
+    for (int i = 0; i < 7; ++i) {
+        EXPECT_EQ(fits_one_activation(a, desc_dtype::bf16), a_bf16);
+    }
+    EXPECT_EQ(activation_cache_entries(), before + 2)
+        << "dtype is part of the key, so the second dtype is its own entry";
+
+    (void) fits_one_activation(b, desc_dtype::fp16);
+    (void) fits_one_activation(c, desc_dtype::fp16);
+    EXPECT_EQ(activation_cache_entries(), before + 4)
+        << "one entry per distinct shape";
+    const bool b_fp16 = fits_one_activation(b, desc_dtype::fp16);
+    EXPECT_EQ(fits_one_activation(b, desc_dtype::fp16), b_fp16);
+    EXPECT_EQ(activation_cache_entries(), before + 4)
+        << "a hit must not add an entry";
+}
+
+
 

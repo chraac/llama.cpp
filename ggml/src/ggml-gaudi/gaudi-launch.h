@@ -37,6 +37,56 @@
 
 struct ggml_tensor;  // global forward decl; keep this header ggml-header-free
 
+// ---------------------------------------------------------------------------
+// h1363 — the MME one-activation predicate.
+//
+// The MME claim plans a GEMM as ONE activation. The rule, pinned on the host by
+// GaudiMmeDesc.ActivationSplitLadder (tests/test-gaudi-mme-desc.cpp) and the
+// vendored generator's activation loop:
+//
+//   activations = ceil(rows / (W * 256)) * ceil(tokens / (H * 256))
+//
+// with desc_shape{m = tokens, n = rows, k}; K does not split and fp16/bf16
+// agree. The emitter refuses any count != 1 (gaudi-mme-desc.cpp:186). This
+// predicate is the exact, cheap form of that question for supports_op and the
+// claim: same emitter path on a cache miss, one map lookup on a hit.
+//
+// The shape/dtype types and the declaration live here (header-only std
+// includes) because gaudi-launch.h is the lightest header both ggml-gaudi.cpp
+// and gaudi-ops.cpp already include, without dragging the vendored MME headers
+// in via gaudi-mme-desc.h.
+// ---------------------------------------------------------------------------
+namespace ggml {
+namespace gaudi {
+namespace mme {
+
+// h737 — the operand element type the generator presents to its views. Kept a
+// narrow enum (not the vendored MmeCommon::EMmeDataType) so the vendored
+// headers stay out of this header.
+enum class desc_dtype { fp16, bf16 };
+
+struct desc_shape {
+    uint32_t m = 0;  // tokens
+    uint32_t n = 0;  // rows
+    uint32_t k = 0;  // contraction dim
+};
+
+// True iff `shape`/`dtype` is ONE MME activation (the plan carries exactly
+// one). Cached per (m, n, k, dtype): a miss runs the same `abt` emitter path
+// the plan uses and stores the answer; a hit is a lookup and nothing else. A
+// shape the vendored MME_ASSERT rejects is caught and stored as false, never
+// propagated. Reads no environment. Pinned by GaudiMmeDesc.FitsOneActivation*
+// and GaudiMmeDesc.ActivationSplitLadder in tests/test-gaudi-mme-desc.cpp.
+bool fits_one_activation(const desc_shape & shape, desc_dtype dtype);
+
+// TEST HOOK ONLY: the number of cached (m, n, k, dtype) entries. Pinned by
+// GaudiMmeDesc.ActivationCacheHoldsOneEntryPerShape.
+std::size_t activation_cache_entries();
+
+}  // namespace mme
+}  // namespace gaudi
+}  // namespace ggml
+
 // h32: 8 -> 12. A fused delta block (q,k,v, conv state in/out, conv kernel,
 // gate/beta raw, recurrent state in/out, output) needs 11 operands, and an
 // affine Q4_K gate/up pair needs 11. The hardware descriptor has 16 tensor

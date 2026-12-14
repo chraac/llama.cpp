@@ -34,6 +34,8 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <map>
+#include <tuple>
 
 #include "gaudi-ecb-list.h"  // ecb::md5_hex (RFC 1321, header-only, device-free)
 
@@ -210,6 +212,64 @@ bool emit_desc(const desc_shape & shape, EMmeOpType op, bool w_transposed, uint3
 }
 
 } // namespace
+
+namespace {
+
+// h1363 — the one-activation predicate's cache. A standard-library map inside
+// a function-local static object: one entry per distinct (m, n, k, dtype).
+// No environment read, no file-scope global, no custom container.
+struct activation_cache_key {
+    uint32_t   m;
+    uint32_t   n;
+    uint32_t   k;
+    desc_dtype dtype;
+
+    bool operator<(const activation_cache_key & other) const {
+        return std::tie(m, n, k, dtype) < std::tie(other.m, other.n, other.k, other.dtype);
+    }
+};
+
+struct activation_cache {
+    std::map<activation_cache_key, bool> entries;
+};
+
+activation_cache & activation_cache_instance() {
+    static activation_cache cache;
+    return cache;
+}
+
+}  // namespace
+
+bool fits_one_activation(const desc_shape & shape, desc_dtype dtype) {
+    activation_cache & cache = activation_cache_instance();
+    const activation_cache_key key{shape.m, shape.n, shape.k, dtype};
+    const auto it = cache.entries.find(key);
+    if (it != cache.entries.end()) {
+        return it->second;
+    }
+
+    bool fits = false;
+    try {
+        uint32_t    words[desc_dwords] = {};
+        std::string error;
+        // The plan's own `abt` emitter, engine 0: success means the generator
+        // emitted exactly ONE activation (emit_desc refuses any other count),
+        // and its activation carries a descriptor for each engine master
+        // (MME_CORE_MASTERS_NR = 2). Any refusal -- a split, no activation, or
+        // a thrown vendored MME_ASSERT on an invalid shape -- stores false.
+        fits = generate_fp16_abt(shape, /*engine=*/0, words, &error, dtype);
+    } catch (const std::exception &) {
+        fits = false;
+    } catch (...) {
+        fits = false;
+    }
+    cache.entries.emplace(key, fits);
+    return fits;
+}
+
+std::size_t activation_cache_entries() {
+    return activation_cache_instance().entries.size();
+}
 
 bool generate_fp16_ab(const desc_shape & shape, uint32_t engine, uint32_t * out_words,
                       std::string * error, desc_dtype dt) {
