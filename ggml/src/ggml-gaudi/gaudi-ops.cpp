@@ -30,6 +30,7 @@
 #include "gaudi-d4-kernel-name.h"
 #include "gaudi-ecb-list.h"   // h596: SCHED_GROUP_MME_COMPUTE / RECIPE_IDX_PATCHING
 #include "gaudi-env.h"        // h1327: the environment as a self-checking hash table
+#include "gaudi-f16-copy.h"   // h1363: the resident f16 copy (claim + load hook)
 #include "gaudi-host-map.h"
 #include "gaudi-mme-desc.h"   // h596: the `abt` emitter + the claim seam's plan
 #include "gaudi-ops-knobs.h"  // h1327: every knob read once, in one constructor
@@ -3359,8 +3360,16 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // (unset/empty) it follows the weight, so a bf16 weight now engages by
     // default while an F16 weight keeps the fp16 seam.
     const bool dt_bf16 = ggml::gaudi::mme_seam_is_bf16(mme_seam_dt(), w->type);
-    if ((w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) || ((w->type == GGML_TYPE_BF16) != dt_bf16) ||
-        dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+    // h1363: a Q4_0 weight with a resident f16 copy (built at set_tensor) is
+    // admitted for more than one token when the seam dtype is fp16 (the copy
+    // is f16; an explicit GGML_GAUDI_MME_DT=bf16 pins bf16 and refuses it).
+    // One token is never claimed here: it stays on the TPC's Q4 path.
+    const bool q4_f16copy = w->type == GGML_TYPE_Q4_0 &&
+                            ggml::gaudi::q4_f16_copy_knob::instance().enabled() &&
+                            n_tok > 1 && !dt_bf16;
+    const bool f16_or_bf16 = (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) &&
+                             ((w->type == GGML_TYPE_BF16) == dt_bf16);
+    if ((!q4_f16copy && !f16_or_bf16) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
         return false;
     }
     if (!l.real_device()) {
@@ -3373,6 +3382,15 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     const ggml_tensor * x = dst->src[1];
     if (x == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(w)) {
         return false;
+    }
+    // The copy must actually exist on the tensor before any side effect; the
+    // claim reads B from its device address, never from gaudi_tensor_addr(w).
+    uint64_t q4_copy_va = 0;
+    if (q4_f16copy) {
+        q4_copy_va = ggml::gaudi::f16_plane_cached_va(w);
+        if (q4_copy_va == 0) {
+            return false;
+        }
     }
     using namespace ggml::gaudi;
 
@@ -3499,7 +3517,9 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     }
     // A device-buffer weight's address is its own data pointer (the early guard
     // refused a host-resident one), so this only catches an unplaced weight.
-    const uint64_t b_va = gaudi_tensor_addr(w, fd);
+    // h1363: a Q4_0 weight with the resident f16 copy takes B from the copy's
+    // device VA instead (the MME reads the [N][K] K-contiguous f16 plane).
+    const uint64_t b_va = q4_f16copy ? q4_copy_va : gaudi_tensor_addr(w, fd);
     if (b_va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: weight has no device address\n");
         return false;
@@ -3628,6 +3648,10 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         return false;
     }
     if (trace) {
+        if (q4_f16copy) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: f16-copy claim %s (Q4_0 weight %s, B = cached f16 copy 0x%llx)\n",
+                          dst->name, w->name, (unsigned long long) b_va);
+        }
         if (merged) {
             GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam ENGAGED %s in-pass (A 0x%llx B 0x%llx C 0x%llx)\n", dst->name,
                           (unsigned long long) a_va, (unsigned long long) b_va, (unsigned long long) c_va);

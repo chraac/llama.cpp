@@ -125,8 +125,13 @@ struct repack_entry {
 struct gaudi_tensor_extra {
     repack_entry natural;
     repack_entry blk128;
+    // h1363: the resident f16 copy of a Q4_0 weight (GGML_GAUDI_Q4_F16_COPY),
+    // built at set_tensor from the host bytes that arrived. Same lifetime and
+    // stale check as natural/blk128; `src` is the tensor's device VA.
+    repack_entry f16copy;
     bool         has_natural = false;
     bool         has_blk128  = false;
+    bool         has_f16copy = false;
 };
 
 // Gaudi2 rounds EVERY hlthunk_device_memory_alloc up to the DRAM page size

@@ -33,6 +33,7 @@
 #include "ggml-gaudi.h"
 
 #include "gaudi-backend-knobs.h"
+#include "gaudi-f16-copy.h"
 #include "gaudi-host-cpu-timer.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
@@ -345,6 +346,10 @@ static ggml::gaudi::gaudi_arena * ggml_gaudi_device_repack(int32_t device);
 // h700: the device's scal operand shim (null unless GGML_GAUDI_SCAL_OPERANDS
 // brought scal up); defined after the device impl like the fd/arena accessors.
 static ggml::gaudi::scal_operands * ggml_gaudi_device_scal(int32_t device);
+// h1363: free/total device memory for the load hook's f16-copy check; same
+// numbers as ggml_backend_dev get_memory (scal pool when available, else the
+// device's usable DRAM), defined after the device object.
+static void ggml_gaudi_device_memory(int fd, size_t * free_bytes, size_t * total_bytes);
 
 struct ggml_backend_gaudi_buffer_impl {
     const int      fd;
@@ -491,6 +496,39 @@ struct ggml_backend_gaudi_buffer_impl {
         // a rewritten tensor invalidates any K5 weight repack made from it
         if (!from_buffer(buffer)->host && from_buffer(buffer)->arena != nullptr) {
             gaudi_gemv_repack_forget(*from_buffer(buffer)->arena, tensor);
+            // h1363: with GGML_GAUDI_Q4_F16_COPY on, build the resident f16
+            // copy here, from the bytes that just arrived on the host (never
+            // inside dispatch), behind a size threshold and a free-memory
+            // check. Any failure leaves the tensor without a copy and continues
+            // on the existing path; at most one warning is printed per process.
+            if (ggml::gaudi::q4_f16_copy_knob::instance().enabled() && tensor->type == GGML_TYPE_Q4_0 &&
+                tensor->extra != nullptr && data != nullptr && offset == 0 && size == ggml_nbytes(tensor)) {
+                ggml::gaudi::f16_plane_spec spec;
+                if (ggml::gaudi::f16_plane_spec_of(tensor, &spec) &&
+                    spec.bytes >= ggml::gaudi::kQ4F16CopyMinPlaneBytes) {
+                    size_t free_bytes  = 0;
+                    size_t total_bytes = 0;
+                    ggml_gaudi_device_memory(from_buffer(buffer)->fd, &free_bytes, &total_bytes);
+                    bool copy_failed = false;
+                    if (free_bytes < spec.bytes + ggml::gaudi::kQ4F16CopyMemoryMarginBytes) {
+                        copy_failed = true;
+                    } else if (ggml::gaudi::f16_plane_materialise(*from_buffer(buffer)->arena,
+                                                                 from_buffer(buffer)->fd, tensor, data,
+                                                                 size) == 0) {
+                        copy_failed = true;
+                    }
+                    if (copy_failed) {
+                        static bool warned = false;
+                        if (!warned) {
+                            warned = true;
+                            GGML_LOG_WARN("ggml-gaudi: GGML_GAUDI_Q4_F16_COPY: no f16 copy for %s "
+                                          "(free memory, host allocation or device build/upload failed); "
+                                          "continuing on the existing path\n",
+                                          tensor->name);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1142,6 +1180,7 @@ struct ggml_backend_gaudi_context {
         // table). Every value is then a plain member read.
         (void) ggml::gaudi::backend_knobs::instance();
         (void) ggml::gaudi::ops_knobs::instance();
+        (void) ggml::gaudi::q4_f16_copy_knob::instance();
         ggml::gaudi::ops_knobs::instance().report();
         // h878: the census rides on the same record; it never decides a replay.
         g_pc_diff.enabled = pc_diff_;
@@ -3162,6 +3201,29 @@ static ggml_backend_gaudi_device_impl * gaudi_device_for_fd(int fd) {
         }
     }
     return nullptr;
+}
+
+// h1363: free/total device memory for the load hook. Mirrors
+// ggml_backend_gaudi_device_impl::get_memory: scal's global_hbm pool when the
+// operand shim is up (the default scal-pass route), otherwise the device's
+// usable DRAM (the seam-off path has no allocation accounting, exactly as
+// get_memory reports it).
+static void ggml_gaudi_device_memory(int fd, size_t * free_bytes, size_t * total_bytes) {
+    size_t                            free_b  = 0;
+    size_t                            total_b = 0;
+    ggml_backend_gaudi_device_impl * d      = gaudi_device_for_fd(fd);
+    if (d != nullptr) {
+        if (d->scal_ops == nullptr || !d->scal_ops->pool_info(&free_b, &total_b)) {
+            free_b  = d->memory_total;
+            total_b = d->memory_total;
+        }
+    }
+    if (free_bytes != nullptr) {
+        *free_bytes = free_b;
+    }
+    if (total_bytes != nullptr) {
+        *total_bytes = total_b;
+    }
 }
 
 static void gaudi_proc_arena_stats(int * fds, int * chunks) {

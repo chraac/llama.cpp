@@ -17,6 +17,8 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-repack.cpp
     gaudi-ops.h
     gaudi-repack.h
+    gaudi-f16-copy.cpp
+    gaudi-f16-copy.h
     gaudi-q8-kernel-name.h
     gaudi-launch.h
     gaudi-host-map.h

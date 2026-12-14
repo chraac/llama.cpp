@@ -72,8 +72,10 @@
 //
 // REGISTRATION: h1363 compiles the host half of this TU into the
 // test-gaudi-f16-copy target (GAUDI_F16_COPY_HOST_ONLY drops materialise and
-// its device/repack includes); the device path is not wired into any backend
-// target yet. h628/h635 wire it in and add the load hook.
+// its device/repack includes) and the same TU into the ggml-gaudi backend
+// library with the device path enabled. The load hook in ggml-gaudi.cpp
+// (set_tensor) builds and installs the copy behind GGML_GAUDI_Q4_F16_COPY;
+// the MME claim in gaudi-ops.cpp reads the cached plane.
 
 #pragma once
 
@@ -83,6 +85,37 @@
 #include <cstdint>
 
 namespace ggml::gaudi {
+
+// The opt-in knob (GGML_GAUDI_Q4_F16_COPY): unset, empty or exactly "0" is
+// OFF; any other non-empty value is ON. It is read ONCE, in this singleton's
+// constructor, through knob_getenv so the ONE `[gaudi-knobs]` line lists it.
+// Both the load hook (ggml-gaudi.cpp) and the claim (gaudi-ops.cpp) read this
+// same object, so the two sides cannot disagree. Never deleted: teardown code
+// may read it after static destruction has begun.
+class q4_f16_copy_knob {
+  public:
+    static q4_f16_copy_knob & instance() {
+        static q4_f16_copy_knob * const k = new q4_f16_copy_knob();
+        return *k;
+    }
+
+    bool enabled() const { return enabled_; }
+
+  private:
+    q4_f16_copy_knob() {
+        const char * v = knob_getenv("GGML_GAUDI_Q4_F16_COPY");
+        enabled_ = v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+    }
+
+    bool enabled_ = false;
+};
+
+// Load-hook bounds (a constant is `inline constexpr` in a header):
+//   - the plane must be at least 1 MiB (an f16 plane; 480 KiB for a 5120x48
+//     Q4_0 weight is the smallest shape in the 27B and stays on the TPC),
+//   - the build needs free device memory >= the plane plus a 16 GiB reserve.
+inline constexpr size_t kQ4F16CopyMinPlaneBytes     = size_t(1) << 20;
+inline constexpr size_t kQ4F16CopyMemoryMarginBytes = size_t(16) << 30;
 
 // The plane's shape, derived from a ggml tensor. `n` = w->ne[1] (output rows),
 // `k` = w->ne[0] (contraction / contiguous dim).
@@ -130,12 +163,23 @@ size_t f16_plane_build_host(const struct ggml_tensor * w, const f16_plane_spec &
 // (null pointer, zero shape, or k not a multiple of 32) without writing.
 size_t f16_plane_build_host_q4_0(const uint8_t * src, uint32_t n, uint32_t k, uint16_t * dst);
 
-// Materialise the plane in the device's repack arena and return its device VA
-// (0 on failure). This is stateless by design: it allocates a fresh plane every
-// call, so the CALLER owns the cache (the shipped pattern keeps per-tensor planes
-// on gaudi_tensor_extra; this TU may not add a slot to that struct at the gate).
-// Call once per tensor, on first use — not per token.
-uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const struct ggml_tensor * w);
+// Materialise the plane in the device's shared repack arena and return its
+// device VA (0 on failure, nothing stored on the tensor). The source is the
+// host buffer `src` of `src_size` bytes that just arrived in set_tensor (the
+// original Q4_0 weight image, ggml_nbytes(w)); reading the tensor back from
+// the device is deliberately avoided, and the host `std::vector<uint16_t>`
+// plane is allocated and freed inside this call. The plane is sub-allocated
+// from `ar` (the arena that owns the natural/blk128 planes), uploaded, and
+// recorded on the tensor's `gaudi_tensor_extra::f16copy` entry with the same
+// lifetime as the other two planes. Call once per tensor, at load — never
+// inside dispatch.
+uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const struct ggml_tensor * w,
+                               const void * src, size_t src_size);
+
+// The device VA of w's installed f16 copy, or 0 when the tensor has none (or
+// the entry is stale for a rewritten tensor). The claim uses this as B's
+// address instead of gaudi_tensor_addr(w, fd).
+uint64_t f16_plane_cached_va(const struct ggml_tensor * w);
 
 // The layout gate as executable code: builds a tiny [N=2][K=3] plane from an f16
 // source with distinct values, checks the identity destination, and checks that

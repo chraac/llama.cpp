@@ -39,14 +39,13 @@
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
 
-#if !defined(GAUDI_F16_COPY_HOST_ONLY)
+#include <cstring>
+#include <exception>
+#include <limits>
+#if !defined(GAUDI_F16_COPY_HOST_ONLY) && (defined(__GNUC__) || defined(__clang__))
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-repack.h"
-#endif
 
-#include <cstring>
-#include <limits>
-#if !defined(GAUDI_F16_COPY_HOST_ONLY)
 #include <mutex>
 #include <vector>
 #endif
@@ -159,39 +158,96 @@ size_t f16_plane_build_host(const ggml_tensor * w, const f16_plane_spec & spec, 
 }
 
 #if !defined(GAUDI_F16_COPY_HOST_ONLY)
-uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w) {
+#if defined(__GNUC__) || defined(__clang__)
+uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, const void * src,
+                               size_t src_size) {
+    if (fd < 0 || w == nullptr || src == nullptr || w->type != GGML_TYPE_Q4_0) {
+        return 0;
+    }
     f16_plane_spec spec;
-    if (fd < 0 || !f16_plane_spec_of(w, &spec)) {
+    if (!f16_plane_spec_of(w, &spec) || spec.bytes == 0 || spec.n == 0 || spec.k == 0) {
+        return 0;
+    }
+    // The hook hands us the original Q4_0 image; refuse a partial or mismatched
+    // buffer before touching the device arena.
+    const size_t q4_bytes = static_cast<size_t>(spec.k) / QK4_0 * sizeof(block_q4_0) * spec.n;
+    if (src_size != q4_bytes || ggml_nbytes(w) != q4_bytes) {
+        return 0;
+    }
+    gaudi_tensor_extra * ex = static_cast<gaudi_tensor_extra *>(w->extra);
+    if (ex == nullptr) {
         return 0;
     }
 
     // Build on the host first so the only step after the allocation is the
-    // upload (an arena sub-allocation is not individually releasable).
-    std::vector<uint16_t> plane(spec.bytes / sizeof(uint16_t));
-    if (!f16_plane_build_host(w, spec, plane.data())) {
-        GGML_LOG_ERROR("ggml-gaudi: f16 plane: build failed for %s (%.2f MiB)\n",
-                       w->name, spec.bytes / 1024.0 / 1024.0);
+    // upload (an arena sub-allocation is not individually releasable). This
+    // vector is the only host copy: it is freed at the end of this function.
+    std::vector<uint16_t> plane;
+    try {
+        plane.resize(spec.bytes / sizeof(uint16_t));
+    } catch (const std::exception &) {
+        return 0;
+    }
+    if (f16_plane_build_host_q4_0(static_cast<const uint8_t *>(src), spec.n, spec.k, plane.data()) !=
+        static_cast<size_t>(spec.n) * spec.k) {
         return 0;
     }
 
-    repack_alloc a;
-    {
-        std::lock_guard<std::mutex> lock(ar.mu);
-        a = repack_alloc_device(ar, fd, spec.bytes);
+    std::lock_guard<std::mutex> lock(ar.mu);
+    if (ex->has_f16copy) {
+        // Replacing a stale/rebuilt entry: arena sub-allocations are never
+        // individually released, so only the cache reference and the entry
+        // count change here.
+        ex->f16copy     = repack_entry{};
+        ex->has_f16copy = false;
+        if (ar.arena.live_entries > 0) {
+            --ar.arena.live_entries;
+        }
     }
+    repack_alloc a = repack_alloc_device(ar, fd, spec.bytes);
     if (a.va == 0) {
-        GGML_LOG_WARN("ggml-gaudi: f16 plane: %.2f MiB allocation failed\n",
-                      spec.bytes / 1024.0 / 1024.0);
         return 0;
     }
     if (!gaudi_session_copy_h2d(fd, a.va, plane.data(), spec.bytes)) {
-        GGML_LOG_WARN("ggml-gaudi: f16 plane: upload failed\n");
+        // The bump-allocated range stays unusable inside the arena chunk; no
+        // entry is installed, so the tensor simply has no copy.
         return 0;
     }
-    GGML_LOG_INFO("ggml-gaudi: f16 plane %u x %u (%.2f MiB, [N][K] K-contiguous) built for %s\n",
-                  spec.k, spec.n, spec.bytes / 1024.0 / 1024.0, w->name);
+    ex->f16copy     = repack_entry{ fd, (uint64_t) w->data, { a } };
+    ex->has_f16copy = true;
+    ++ar.arena.live_entries;
+    GGML_LOG_INFO("ggml-gaudi: f16 copy %u x %u (%.2f MiB, [N][K] K-contiguous) built for %s at 0x%llx\n",
+                  spec.k, spec.n, spec.bytes / 1024.0 / 1024.0, w->name, (unsigned long long) a.va);
     return a.va;
 }
+
+uint64_t f16_plane_cached_va(const ggml_tensor * w) {
+    if (w == nullptr) {
+        return 0;
+    }
+    const gaudi_tensor_extra * ex = static_cast<const gaudi_tensor_extra *>(w->extra);
+    if (ex == nullptr || !ex->has_f16copy || ex->f16copy.src != (uint64_t) w->data ||
+        ex->f16copy.allocs.empty()) {
+        return 0;
+    }
+    return ex->f16copy.allocs[0].va;
+}
+#else
+// Non-GNU toolchains never reach the hlthunk launcher: no device path.
+uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, const void * src,
+                               size_t src_size) {
+    GGML_UNUSED(ar);
+    GGML_UNUSED(fd);
+    GGML_UNUSED(w);
+    GGML_UNUSED(src);
+    GGML_UNUSED(src_size);
+    return 0;
+}
+uint64_t f16_plane_cached_va(const ggml_tensor * w) {
+    GGML_UNUSED(w);
+    return 0;
+}
+#endif
 #endif  // !GAUDI_F16_COPY_HOST_ONLY
 
 bool f16_plane_layout_gate() {
