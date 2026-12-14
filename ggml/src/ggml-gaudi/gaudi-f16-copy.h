@@ -70,8 +70,10 @@
 //   h603's "in-place per-layer adds 0.75 GiB" is that per-layer figure rounded;
 //   the per-*tensor* build this TU implements lowers the bound to 170.00 MiB.
 //
-// REGISTRATION: this TU is NOT in any CMakeLists yet (h634 is a code gate; the
-// grant forbids touching the build). h628/h635 wire it in and add the load hook.
+// REGISTRATION: h1363 compiles the host half of this TU into the
+// test-gaudi-f16-copy target (GAUDI_F16_COPY_HOST_ONLY drops materialise and
+// its device/repack includes); the device path is not wired into any backend
+// target yet. h628/h635 wire it in and add the load hook.
 
 #pragma once
 
@@ -117,8 +119,16 @@ bool f16_plane_spec_of(const struct ggml_tensor * w, f16_plane_spec * out);
 // `spec.bytes / 2` uint16_t; the element at f16_plane_element_index(n, k, K)
 // receives the source element (n, k). Sources: F16 (straight copy), F32
 // (widen/round), Q4_0 (dequant, the 27B's 13.65 GiB population). Any other type
-// returns false — extend deliberately, never by falling back to a repack.
-bool f16_plane_build_host(const struct ggml_tensor * w, const f16_plane_spec & spec, uint16_t * dst);
+// is refused — extend deliberately, never by falling back to a repack.
+// Returns the number of f16 elements written (n*k), or 0 on refusal.
+size_t f16_plane_build_host(const struct ggml_tensor * w, const f16_plane_spec & spec, uint16_t * dst);
+
+// The raw-bytes Q4_0 host builder: dequantize `n` rows of `k` values from a
+// contiguous Q4_0 image (`src`, `n * k/32` blocks of 18 bytes) into the [n][k]
+// K-contiguous f16 plane at `dst`. `k` must be a positive multiple of QK4_0
+// (32). Returns the number of f16 elements written (n*k), or 0 on refusal
+// (null pointer, zero shape, or k not a multiple of 32) without writing.
+size_t f16_plane_build_host_q4_0(const uint8_t * src, uint32_t n, uint32_t k, uint16_t * dst);
 
 // Materialise the plane in the device's repack arena and return its device VA
 // (0 on failure). This is stateless by design: it allocates a fresh plane every

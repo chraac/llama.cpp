@@ -32,14 +32,20 @@
 
 #include "gaudi-f16-copy.h"
 
-#include "gaudi-hlthunk-session.h"
-#include "gaudi-repack.h"
 #include "ggml-impl.h"
 #include "ggml-common.h"  // block_q4_0, QK4_0 (ggml-impl.h does not pull it in)
 
+#if !defined(GAUDI_F16_COPY_HOST_ONLY)
+#include "gaudi-hlthunk-session.h"
+#include "gaudi-repack.h"
+#endif
+
 #include <cstring>
+#include <limits>
+#if !defined(GAUDI_F16_COPY_HOST_ONLY)
 #include <mutex>
 #include <vector>
+#endif
 
 namespace ggml::gaudi {
 
@@ -102,10 +108,28 @@ bool f16_plane_spec_of(const ggml_tensor * w, f16_plane_spec * out) {
     return true;
 }
 
-bool f16_plane_build_host(const ggml_tensor * w, const f16_plane_spec & spec, uint16_t * dst) {
+size_t f16_plane_build_host_q4_0(const uint8_t * src, uint32_t n, uint32_t k, uint16_t * dst) {
+    if (src == nullptr || dst == nullptr || n == 0 || k == 0 || (k % QK4_0) != 0 ||
+        static_cast<size_t>(n) > std::numeric_limits<size_t>::max() / k) {
+        return 0;
+    }
+    const size_t count     = static_cast<size_t>(n) * k;
+    const size_t row_bytes = static_cast<size_t>(k) / QK4_0 * sizeof(block_q4_0);
+    for (uint32_t n_row = 0; n_row < n; ++n_row) {
+        // row n_row -> dst[n_row*K .. n_row*K + K): K contiguous, K-major rows
+        dequant_row_q4_0(src + static_cast<size_t>(n_row) * row_bytes,
+                         dst + f16_plane_element_index(n_row, 0, k), k);
+    }
+    return count;
+}
+
+size_t f16_plane_build_host(const ggml_tensor * w, const f16_plane_spec & spec, uint16_t * dst) {
     if (dst == nullptr || !is_dense_2d_weight(w) || spec.n == 0 || spec.k == 0 ||
         spec.n != static_cast<uint32_t>(w->ne[1]) || spec.k != static_cast<uint32_t>(w->ne[0])) {
-        return false;
+        return 0;
+    }
+    if (w->data == nullptr) {
+        return 0;
     }
     const size_t count = static_cast<size_t>(spec.n) * spec.k;
     const auto * src   = static_cast<const uint8_t *>(w->data);
@@ -114,31 +138,23 @@ bool f16_plane_build_host(const ggml_tensor * w, const f16_plane_spec & spec, ui
         case GGML_TYPE_F16:
             // the identity: the plane is the tensor's own contiguous image
             std::memcpy(dst, src, count * sizeof(uint16_t));
-            return true;
+            return count;
         case GGML_TYPE_F32: {
             const float * f = reinterpret_cast<const float *>(src);
             for (size_t i = 0; i < count; ++i) {
                 dst[i] = GGML_FP32_TO_FP16(f[i]);
             }
-            return true;
+            return count;
         }
-        case GGML_TYPE_Q4_0: {
-            if ((spec.k % QK4_0) != 0) {
-                return false;  // q4_0 rows are whole 32-value blocks
-            }
-            const size_t row_bytes = static_cast<size_t>(spec.k) / QK4_0 * sizeof(block_q4_0);
-            for (uint32_t n = 0; n < spec.n; ++n) {
-                // row n -> dst[n*K .. n*K + K): K contiguous, K-major rows
-                dequant_row_q4_0(src + static_cast<size_t>(n) * row_bytes,
-                                 dst + f16_plane_element_index(n, 0, spec.k), spec.k);
-            }
-            return true;
-        }
+        case GGML_TYPE_Q4_0:
+            // q4_0 rows are whole 32-value blocks; the raw builder refuses k%32
+            return f16_plane_build_host_q4_0(src, spec.n, spec.k, dst);
         default:
-            return false;
+            return 0;
     }
 }
 
+#if !defined(GAUDI_F16_COPY_HOST_ONLY)
 uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w) {
     f16_plane_spec spec;
     if (fd < 0 || !f16_plane_spec_of(w, &spec)) {
@@ -172,6 +188,7 @@ uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w) 
                   spec.k, spec.n, spec.bytes / 1024.0 / 1024.0, w->name);
     return a.va;
 }
+#endif  // !GAUDI_F16_COPY_HOST_ONLY
 
 bool f16_plane_layout_gate() {
     // A [N=2][K=3] f16 source with values v(n,k) = 10*n + k + 1, so every

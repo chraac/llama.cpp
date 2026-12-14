@@ -325,6 +325,20 @@ if (GGML_GAUDI_TESTS)
             target_link_libraries(test-gaudi-mme-desc PRIVATE GTest::gtest_main)
         endif()
 
+        # h1363: the host half of the resident f16 copy. Compiles
+        # gaudi-f16-copy.cpp with GAUDI_F16_COPY_HOST_ONLY (no device upload /
+        # repack deps) and checks every element of the [N][K] K-contiguous plane
+        # bit-exact against ggml's CPU dequant + ggml_fp32_to_fp16.
+        add_executable(test-gaudi-f16-copy tests/test-gaudi-f16-copy.cpp
+            gaudi-f16-copy.cpp)
+        target_include_directories(test-gaudi-f16-copy PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_compile_definitions(test-gaudi-f16-copy PRIVATE
+            GAUDI_F16_COPY_HOST_ONLY=1)
+        target_link_libraries(test-gaudi-f16-copy PRIVATE GTest::gtest_main ggml-base)
+        add_test(NAME test-gaudi-f16-copy COMMAND test-gaudi-f16-copy)
+
         # h741: the SHIPPED MUL_MAT seam (mme_mul_mat_claim) on a model-free
         # carrier at the two MME axes (512x17408x5120 N, 512x5120x17408 K).
         # Drives ggml_backend_graph_compute directly to bypass supports_op,
