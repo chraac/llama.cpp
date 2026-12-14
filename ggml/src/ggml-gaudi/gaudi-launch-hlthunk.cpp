@@ -1190,7 +1190,12 @@ class hlthunk_launcher final : public launcher {
         const bool arena_full = batch_ && img_arena_ && arena_used_ + arena_op_bytes(parts) > arena_bytes_;
         if (batch_ &&
             (batch_ops_ >= batch_max_ops || batch_chunks_.size() >= batch_max_chunks_ ||
-             (arena_full && batch_ops_ > 0)) &&
+             (arena_full && batch_ops_ > 0) ||
+             // h1358: the op-count cut, decode only. A launch that carries one
+             // token finds a pass already holding batch_cut_ops_ dispatches and
+             // is flushed to a pass of its own; 0 (the default) never cuts,
+             // and a launch of unknown width (d.n_tok == 0) never triggers it.
+             (batch_cut_ops_ != 0 && d.n_tok == 1 && batch_ops_ >= batch_cut_ops_)) &&
             batch_flush() != 0) {
             return -1;  // soft cap: flushing mid-graph is still correct
         }
@@ -3774,6 +3779,10 @@ class hlthunk_launcher final : public launcher {
     // limit, which keeps a wide margin against the driver's check).
     static constexpr uint32_t batch_max_chunks_default = 256;
     uint32_t                  batch_max_chunks_        = batch_max_chunks_default;
+    // h1358: the decode-only op-count cut (GGML_GAUDI_BATCH_CUT_OPS). A pass
+    // that already holds this many dispatches is flushed before the next
+    // single-token launch is added. 0 = off (the default).
+    uint32_t                  batch_cut_ops_           = 0;
     // per-op scratch slices (see scratch()); 32 covers a whole layer's GEMVs
     static constexpr uint64_t batch_scratch_slices     = 32;
     static constexpr uint32_t batch_max_slots          = 24;
@@ -4695,6 +4704,15 @@ class hlthunk_launcher final : public launcher {
             // unchanged and a value outside 1..448 is still ignored.
             if (n >= 1 && n <= 448) {
                 batch_max_chunks_ = (uint32_t) n;
+            }
+        }
+        // h1358: the decode-only op-count cut. Read once, here, in the
+        // constructor; the per-launch test reads the member and no
+        // environment. Unset, empty or outside 1..batch_max_ops leaves it off.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CUT_OPS"); v != nullptr && v[0] != '\0') {
+            const unsigned long n = strtoul(v, nullptr, 0);
+            if (n >= 1 && n <= batch_max_ops) {
+                batch_cut_ops_ = (uint32_t) n;
             }
         }
         // S13-B: no ring. Words are indexed by (op in pass, partition) and the
