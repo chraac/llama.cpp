@@ -78,6 +78,11 @@ class ops_knobs {
     // WRONG by design. It prices one quantizer launch; never a shipping
     // setting.
     bool q4_skip_quant() const { return q4_skip_quant_; }
+    // decode-optimization-phase4 item A: opt-in (default OFF) select for the
+    // 256-row unrolled (c0x2) form of the fused blk128 residual body, taken
+    // only by the 27B ffn_out launch (Q4_0, n_tok == 1, n == 5120, k == 17408).
+    // Read once in the constructor; no dispatch path reads the environment.
+    bool gemv_ffn_out_r256() const { return gemv_ffn_out_r256_; }
     bool             chain_dump() const { return chain_dump_; }
     bool             rms_norm_scale() const { return rms_norm_scale_; }
     bool             rms_norm_scale_s() const { return rms_norm_scale_s_; }
@@ -211,6 +216,9 @@ class ops_knobs {
         // h1356: Q4_SKIP_QUANT: unset, empty or "0" is OFF; any other text is
         // ON (the timing probe; see q4_skip_quant()).
         q4_skip_quant_ = set_nonzero("GGML_GAUDI_Q4_SKIP_QUANT");
+        // phase4 item A: GEMV_FFN_OUT_R256: unset/empty/"0" is OFF; any other
+        // text is ON (the opt-in 256-row unrolled ffn_out body).
+        gemv_ffn_out_r256_ = set_nonzero("GGML_GAUDI_GEMV_FFN_OUT_R256");
 
         chain_dump_        = on("GGML_GAUDI_CHAIN_DUMP");
         rms_norm_scale_    = not_zero("GGML_GAUDI_RMS_NORM_SCALE");
@@ -394,6 +402,7 @@ class ops_knobs {
     uint32_t         q6_decode_parts_      = 0u;
     uint32_t         q4_fuse_kmax_         = 0u;
     bool             q4_skip_quant_        = false;
+    bool             gemv_ffn_out_r256_    = false;
     bool             chain_dump_           = false;
     bool             rms_norm_scale_       = true;
     bool             rms_norm_scale_s_     = true;

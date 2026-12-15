@@ -863,9 +863,25 @@ bias_pending bias_state;
 // blk128_bias_shape), so no n_tok != 1 launch ever reaches the xr name; the
 // natural-plane h481 shape keeps gemv_q4_0_bias. Both fused-launch sites
 // (bias_flush and the ADD dispatch) go through this one function.
+// decode-optimization-phase4 item A: the 256-row unrolled (c0x2) form of the
+// fused blk128 residual body, opt-in by GGML_GAUDI_GEMV_FFN_OUT_R256 (default
+// OFF, read once in ops_knobs). Taken ONLY by the 27B ffn_out fused launch
+// (n == 5120, k == 17408, n_tok == 1 -- bias_state is set only from the
+// n_tok == 1 blk128 hold, and the shape test narrows it to ffn_out); its
+// index space is N/256 = 2 x the shipped 512-row item count. The held
+// descriptor keeps its shipped name and item count so the non-paired replay
+// (bias_flush stage gemv) is byte-identical to the shipped path.
+bool bias_fused_r256() {
+    return bias_state.blk128 && ops_knobs::instance().gemv_ffn_out_r256() && bias_state.n == 5120 &&
+           bias_state.k == 17408;
+}
+
 const char * bias_fused_kernel() {
     if (!bias_state.blk128) {
         return "ggml_gemv_q4_0_bias";
+    }
+    if (bias_fused_r256()) {
+        return "ggml_gemv_q4_0_blk128bias_xr_r256_c0x2";
     }
     return "ggml_gemv_q4_0_blk128bias_xr";
 }
@@ -1123,6 +1139,9 @@ bool bias_flush(ggml::gaudi::launcher & l) {
     {
         ggml::gaudi::gaudi_launch_desc f = bias_state.d;
         f.kernel_name                    = bias_fused_kernel();  // h1005: natural h481 or blk128bias
+        if (bias_fused_r256()) {
+            f.index_space[0] *= 2;  // phase4 item A: 256-row items, N/256
+        }
         f.tensors[4]                     = gaudi_tensor_view(bias_state.add_dst->src[1], l.device_fd());
         f.tensors[5]                     = gaudi_tensor_view(bias_state.add_dst, l.device_fd());
         f.n_inputs                       = 5;
@@ -5089,6 +5108,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                     ggml::gaudi::gaudi_launch_desc f = bias_state.d;
                     bias_state.stage                 = bias_pending::none;
                     f.kernel_name                    = bias_fused_kernel();  // h1005: h481 or blk128bias
+                    if (bias_fused_r256()) {
+                        f.index_space[0] *= 2;  // phase4 item A: 256-row items, N/256
+                    }
                     f.tensors[4]                     = gaudi_tensor_view(dst->src[1], l.device_fd());  // bias
                     f.tensors[5]                     = gaudi_tensor_view(dst, l.device_fd());          // the ADD's dst
                     f.n_inputs                       = 5;

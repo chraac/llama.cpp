@@ -199,6 +199,11 @@ set(ELF_MANIFEST_ROWS
     "gemv_q4_0_blk128bias_xr|1|1|generic|gemv_q4_0_blk128bias_xr|87|ggml_gemv_q4_0_blk128bias_xr_gaudi2|instantiate_gemv_q4_0_blk128bias_xr||1"
     # h1345: the fused quantizer + GEMV probe bodies (named ELFs, no glue, no sim test)
     "gemv_q4_0_blk128bias_xr_fq|1|0|-||-1||||1"
+    # decode-optimization-phase4 item A: the fused residual body (bias_xr) at a
+    # 256-row work item with the c0 loop unrolled by 2; own ELF, no glue blob,
+    # no sim test -- loaded by name from the stage_probe fixture (bias256c0x2)
+    # or gated by GGML_GAUDI_GEMV_FFN_OUT_R256 for ffn_out (n 5120, k 17408).
+    "gemv_q4_0_blk128bias_xr_r256_c0x2|1|0|-||-1||||1"
     # h1013: the shipped blk128 decode body with its four 2 KiB weight loads
     # issued in the per-partition rotated order (rb + k) % 4 (own ELF, opt-in by
     # GGML_GAUDI_Q4_ROT). Glue-registered so the sim can instantiate it; no sim

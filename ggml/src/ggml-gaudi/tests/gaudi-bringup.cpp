@@ -9297,13 +9297,18 @@ int rung_stage_probe() {
     const char * body_env = getenv("GAUDI_STAGE_BODY");
     const gaudi_stage_probe::Body body = gaudi_stage_probe::parse(body_env);
     if (body == gaudi_stage_probe::Body::Invalid) {
-        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be shuf|bias|xdrow|vlm|xp|chain|fq|fqd|fs|fr|xp256|xp128|xp256noshuf|xp256noact|xp256noactc0x2|xp256noactbx2 (got '%s');"
+        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be shuf|bias|xdrow|vlm|xp|chain|fq|fqd|fs|fr|xp256|xp128|xp256noshuf|xp256noact|xp256noactc0x2|xp256noactbx2|bias256c0x2 (got '%s');"
                " the staged (stage) and half arms were retired at h1265\n",
                body_env != nullptr ? body_env : "");
         return 1;
     }
     const bool   body_shuf  = body == gaudi_stage_probe::Body::Shuf;
     const bool   body_bias  = body == gaudi_stage_probe::Body::Bias;
+    // phase4 item A: the fused residual body (bias_xr) at a 256-row work item
+    // with the c0 loop unrolled by 2 (own ELF, loaded by name; same bias
+    // operand + exact-x_d contract as the 512-row bias arm, index space x2).
+    const bool   body_bias256 = body == gaudi_stage_probe::Body::Bias256C0x2;
+    const bool   body_biased  = body_bias || body_bias256;
     // h1239 item 1: BODY=bias launches the FUSED residual body by name
     // (gemv_q4_0_blk128bias = the blk128shuf matmul + the bias-only epilogue,
     // h1005). It is a real body on the stage-4 / production planes PLUS a sixth
@@ -9357,7 +9362,7 @@ int rung_stage_probe() {
     const bool   body_gemv  = body_real || body_xpf || body_fused;    // stores the {w_pad,1} f32 output
     const uint64_t vlm_kb   = body_vlm ? stage_env_u64("GAUDI_STAGE_VLM_KB", 4) : 0;
     const uint64_t vlm_nvec = vlm_kb * 4;
-    const uint64_t work_items = (uint64_t) items * (body_xp256any ? 2u : body_xp128 ? 4u : 1u);
+    const uint64_t work_items = (uint64_t) items * ((body_xp256any || body_bias256) ? 2u : body_xp128 ? 4u : 1u);
     if (k == 0 || k % 32 != 0 || items == 0 || runs == 0) {
         printf("[STAGE FAIL] bad shape k=%u (%%32) items=%u runs=%u\n", k, items, runs);
         return 1;
@@ -9379,8 +9384,8 @@ int rung_stage_probe() {
     // b = nb-1, the xr body's 64-lane tensor read of the last group -- lands
     // in the bias's first floats instead of slack: the production over-read
     // (the real x_d is a page-rounded sub-range) is TESTED, not hidden.
-    const uint64_t xd_bytes   = body_vlm ? vlm_nvec * 256 : body_bias ? nb * 4 : (nb + 64) * 4;   // activation scales (+slack)
-    const uint64_t bias_bytes = body_bias ? w_pad * 4 : 0;            // the fused body's ADD bias {w_pad} f32
+    const uint64_t xd_bytes   = body_vlm ? vlm_nvec * 256 : body_biased ? nb * 4 : (nb + 64) * 4;   // activation scales (+slack)
+    const uint64_t bias_bytes = body_biased ? w_pad * 4 : 0;          // the fused body's ADD bias {w_pad} f32
     // h1350: the scratch plane of the fs arm -- one region of nb x 1024 B per
     // 512-row item; the work item whose first row block is start[0] owns region
     // start[0], so every partition has its own bytes.
@@ -9457,7 +9462,7 @@ int rung_stage_probe() {
             return 1;
         }
     }
-    if (body_bias) {
+    if (body_biased) {
         va[5] = va[1] + xd_bytes;   // h1239: the bias begins where x_d (nb*4 B) ends
     }
     if (body_fused) {
@@ -9655,7 +9660,7 @@ int rung_stage_probe() {
         // load-bearing (a body that dropped, zeroed or mis-indexed the bias
         // cannot match the reference dump). It also sits right behind x_d
         // (ONE allocation), so a tail over-read of x_d reads THESE bytes.
-        if (body_bias) {
+        if (body_biased) {
             std::vector<uint8_t> bi((size_t) bias_bytes);
             float * bf = reinterpret_cast<float *>(bi.data());
             for (uint64_t i = 0; i < w_pad; i++) {
@@ -9721,6 +9726,7 @@ int rung_stage_probe() {
     // (shuf/bias) and the xdrow witness. The staged and half bodies were retired.
     d.kernel_name    = body_shuf ? "gemv_q4_0_blk128shuf_xr"  // the reader-only 512-row body
                      : body_bias ? "gemv_q4_0_blk128bias_xr"  // the fused GEMV+ADD reader-only body
+                     : body_bias256 ? "gemv_q4_0_blk128bias_xr_r256_c0x2" // phase4 item A: fused bias_xr, 256 rows, c0 unrolled by 2
                      : body_vlm  ? "vlm_size_probe"           // h1348 Item 1: the local-memory size probe
                      : body_xp    ? "gemv_q4_0_blk128shuf_xp"     // h1348: the shipped in-plane reader (baseline)
                      : body_chain ? "gemv_q4_0_blk128shuf_xp"     // h1348: the reader; the producer runs first
@@ -9821,7 +9827,7 @@ int rung_stage_probe() {
         qd.n_inputs       = 1;
         qd.n_outputs      = 3;
     }
-    if (body_bias) {
+    if (body_biased) {
         // h1239 item 1: the fused body's operand order is the production
         // dispatch's (gaudi-ops.cpp bias_flush / the ADD case: tensors[4] =
         // the ADD's bias, tensors[5] = the ADD's destination, n_inputs 5):
@@ -9854,7 +9860,7 @@ int rung_stage_probe() {
            " xd-in-plane=%d xd-pattern=%d w-tile-tag=%d"
            " | w_q %.2f MB (weights), x_q %.2f MB (+%.1f%%), w_d-read %.2f MB (+%.1f%%),"
            " x_d-read %.3f MB | reads %.2f MB\n",
-           body_vlm ? "vlm" : body_xdrow ? "xdrow" : body_shuf ? "shuf" : body_bias ? "bias"
+           body_vlm ? "vlm" : body_xdrow ? "xdrow" : body_shuf ? "shuf" : body_bias ? "bias" : body_bias256 ? "bias256c0x2"
            : body_xp ? "xp" : body_chain ? "chain" : body_fq ? "fq" : body_fqd ? "fqd" : body_fr ? "fr" : body_fs ? "fs"
            : body_xp256 ? "xp256" : body_xp128 ? "xp128" : body_xp256noshuf ? "xp256noshuf" : body_xp256noact ? "xp256noact" : body_xp256noactc0x2 ? "xp256noactc0x2" : body_xp256noactbx2 ? "xp256noactbx2" : body_xp256c0x2 ? "xp256c0x2" : "?", d.kernel_name,
            stage, k, items, (unsigned long long) work_items, (unsigned long long) nb,
@@ -9881,7 +9887,7 @@ int rung_stage_probe() {
         printf("[STAGE] xd-in-plane verify: b0 plane=%.9g x_d=%.9g | b%llu plane=%.9g x_d=%.9g\n",
                xdip_p0, xdip_x0, (unsigned long long) (nb - 1), xdip_pn, xdip_xn);
     }
-    if (body_bias) {
+    if (body_biased) {
         // h1239 item 1: the fused body's two contracts on one line -- the bias
         // is REAL (non-zero, mixed signs; bias[w_pad-1] proves the whole {w_pad}
         // vector went up) and x_d is EXACT with the bias right behind it in one

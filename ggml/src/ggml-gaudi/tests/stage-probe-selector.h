@@ -34,6 +34,7 @@ enum class Body {
     Xp256NoactC0x2,  // gemv_q4_0_blk128shuf_xp_r256_noact_c0x2, the noact ablation with c0 unrolled by 2 (h1362)
     Xp256NoactBx2,   // gemv_q4_0_blk128shuf_xp_r256_noact_bx2, the noact ablation with b unrolled by 2 (h1362)
     Xp256C0x2,       // gemv_q4_0_blk128shuf_xp_r256_c0x2, the exact 256-row body with c0 unrolled by 2 (h1362)
+    Bias256C0x2,     // gemv_q4_0_blk128bias_xr_r256_c0x2, the fused residual body at 256 rows with c0 unrolled by 2 (phase4 item A)
 };
 
 // Parse GAUDI_STAGE_BODY. Empty/null is refused: the old "empty == stage 0"
@@ -60,11 +61,12 @@ inline Body parse(const char * s) {
     if (std::strcmp(s, "xp256noactc0x2") == 0) { return Body::Xp256NoactC0x2; }
     if (std::strcmp(s, "xp256noactbx2") == 0) { return Body::Xp256NoactBx2; }
     if (std::strcmp(s, "xp256c0x2") == 0) { return Body::Xp256C0x2; }
+    if (std::strcmp(s, "bias256c0x2") == 0) { return Body::Bias256C0x2; }
     return Body::Invalid;   // "stage", "half", "0", "5", ...: retired at h1265
 }
 
-// The two "real" bodies run on the stage-4 / production planes and store the
+// The "real" bodies run on the stage-4 / production planes and store the
 // body's f32 output; xdrow is the small lane-order witness (its own output).
-inline bool is_real(Body b) { return b == Body::Shuf || b == Body::Bias; }
+inline bool is_real(Body b) { return b == Body::Shuf || b == Body::Bias || b == Body::Bias256C0x2; }
 
 }  // namespace gaudi_stage_probe
