@@ -40,10 +40,11 @@
 //
 // INDEX SPACE: N / 256 items (the shipped 512-row body's index space x 2).
 //
-// DISPATCH: opt-in GGML_GAUDI_GEMV_FFN_OUT_R256 (default OFF, read once in
-// ops_knobs), ONLY the fused blk128 residual launch at n == 5120 && k == 17408
-// && n_tok == 1 (the 27B ffn_out); the fixture loads it by name
-// (GAUDI_STAGE_BODY=bias256c0x2).
+// DISPATCH: GGML_GAUDI_GEMV_FFN_OUT_R256 (default ON; exactly "0" opts out;
+// read once in ops_knobs), the fused blk128 residual launch at n == 5120 &&
+// k == 17408 && n_tok == 1 (the 27B ffn_out; K 6144 by opt-in
+// GGML_GAUDI_GEMV_K6144_R256, closed at fixture); the fixture loads it by
+// name (GAUDI_STAGE_BODY=bias256c0x2).
 //
 // Probe ELF, like the h1362 r256 bodies: no default dispatch names it, the
 // two candidate-stage knobs gate it. Spill/budget numbers live in
