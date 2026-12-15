@@ -864,16 +864,27 @@ bias_pending bias_state;
 // natural-plane h481 shape keeps gemv_q4_0_bias. Both fused-launch sites
 // (bias_flush and the ADD dispatch) go through this one function.
 // decode-optimization-phase4 item A: the 256-row unrolled (c0x2) form of the
-// fused blk128 residual body, opt-in by GGML_GAUDI_GEMV_FFN_OUT_R256 (default
-// OFF, read once in ops_knobs). Taken ONLY by the 27B ffn_out fused launch
-// (n == 5120, k == 17408, n_tok == 1 -- bias_state is set only from the
-// n_tok == 1 blk128 hold, and the shape test narrows it to ffn_out); its
+// fused blk128 residual body. The 27B ffn_out launch (n == 5120, k == 17408)
+// takes it by default (GGML_GAUDI_GEMV_FFN_OUT_R256; exactly "0" opts out);
+// the k == 6144 out-projection launches (linear_attn_out, attn_output; n ==
+// 5120) take it only by opt-in (GGML_GAUDI_GEMV_K6144_R256, default OFF).
+// Both knobs are read once in ops_knobs. Only n_tok == 1 fused blk128
+// residual launches reach here: bias_state.blk128 is set only from the
+// n_tok == 1 blk128 hold, and the shape test narrows it to those two k. Its
 // index space is N/256 = 2 x the shipped 512-row item count. The held
 // descriptor keeps its shipped name and item count so the non-paired replay
 // (bias_flush stage gemv) is byte-identical to the shipped path.
 bool bias_fused_r256() {
-    return bias_state.blk128 && ops_knobs::instance().gemv_ffn_out_r256() && bias_state.n == 5120 &&
-           bias_state.k == 17408;
+    if (!bias_state.blk128 || bias_state.n != 5120) {
+        return false;
+    }
+    if (bias_state.k == 17408) {
+        return ops_knobs::instance().gemv_ffn_out_r256();
+    }
+    if (bias_state.k == 6144) {
+        return ops_knobs::instance().gemv_k6144_r256();
+    }
+    return false;
 }
 
 const char * bias_fused_kernel() {
