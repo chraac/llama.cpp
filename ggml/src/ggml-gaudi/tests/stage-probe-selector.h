@@ -35,6 +35,7 @@ enum class Body {
     Xp256NoactBx2,   // gemv_q4_0_blk128shuf_xp_r256_noact_bx2, the noact ablation with b unrolled by 2 (h1362)
     Xp256C0x2,       // gemv_q4_0_blk128shuf_xp_r256_c0x2, the exact 256-row body with c0 unrolled by 2 (h1362)
     Bias256C0x2,     // gemv_q4_0_blk128bias_xr_r256_c0x2, the fused residual body at 256 rows with c0 unrolled by 2 (phase4 item A)
+    Xp768C0x2,       // gemv_q4_0_blk128shuf_xp_r768_c0x2, the exact 768-row (3 looped 256-row pairs) xp body (phase4 item B)
 };
 
 // Parse GAUDI_STAGE_BODY. Empty/null is refused: the old "empty == stage 0"
@@ -62,6 +63,7 @@ inline Body parse(const char * s) {
     if (std::strcmp(s, "xp256noactbx2") == 0) { return Body::Xp256NoactBx2; }
     if (std::strcmp(s, "xp256c0x2") == 0) { return Body::Xp256C0x2; }
     if (std::strcmp(s, "bias256c0x2") == 0) { return Body::Bias256C0x2; }
+    if (std::strcmp(s, "xp768c0x2") == 0) { return Body::Xp768C0x2; }
     return Body::Invalid;   // "stage", "half", "0", "5", ...: retired at h1265
 }
 

@@ -232,6 +232,11 @@ set(ELF_MANIFEST_ROWS
     # h1362: the exact 256-row xp body with the c0 loop unrolled by 2; own ELF,
     # loaded by name from the h1362 fixture.
     "gemv_q4_0_blk128shuf_xp_r256_c0x2|1|0|-||-1||||1"
+    # decode-optimization-phase4 item B: the exact 768-row (3 looped 256-row
+    # tile pairs) xp body; own ELF, no glue blob, no sim test -- loaded by name
+    # from the stage_probe fixture (xp768c0x2) or gated by
+    # GGML_GAUDI_GEMV_GATEUP_R768 for gate/up (k 5120, n 17408).
+    "gemv_q4_0_blk128shuf_xp_r768_c0x2|1|0|-||-1||||1"
     # h1362: the 256-row body as two timing ablations (the operand shuffles
     # gone; the shuffles AND the activation loads gone); own ELFs, loaded by
     # name from the h1362 fixture, wrong output by design.

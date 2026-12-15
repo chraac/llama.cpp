@@ -50,6 +50,7 @@ const Case kCases[] = {
     {"xp256noactbx2",  Body::Xp256NoactBx2},   // h1362: the noact ablation with b unrolled by 2
     {"xp256c0x2",      Body::Xp256C0x2},       // h1362: the exact 256-row body with c0 unrolled by 2
     {"bias256c0x2",    Body::Bias256C0x2},     // phase4 item A: the fused bias_xr body at 256 rows, c0 unrolled by 2
+    {"xp768c0x2",      Body::Xp768C0x2},       // phase4 item B: the exact 768-row (3 looped 256-row pairs) xp body
     {"",       Body::Invalid},   // the retired "empty == stage 0" default
     {nullptr,  Body::Invalid},
     {"stage",  Body::Invalid},   // the staged ELF arm (retired)

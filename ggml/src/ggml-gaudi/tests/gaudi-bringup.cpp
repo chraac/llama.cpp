@@ -9297,7 +9297,7 @@ int rung_stage_probe() {
     const char * body_env = getenv("GAUDI_STAGE_BODY");
     const gaudi_stage_probe::Body body = gaudi_stage_probe::parse(body_env);
     if (body == gaudi_stage_probe::Body::Invalid) {
-        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be shuf|bias|xdrow|vlm|xp|chain|fq|fqd|fs|fr|xp256|xp128|xp256noshuf|xp256noact|xp256noactc0x2|xp256noactbx2|bias256c0x2 (got '%s');"
+        printf("[STAGE FAIL] GAUDI_STAGE_BODY must be shuf|bias|xdrow|vlm|xp|chain|fq|fqd|fs|fr|xp256|xp128|xp256noshuf|xp256noact|xp256noactc0x2|xp256noactbx2|bias256c0x2|xp768c0x2 (got '%s');"
                " the staged (stage) and half arms were retired at h1265\n",
                body_env != nullptr ? body_env : "");
         return 1;
@@ -9355,14 +9355,19 @@ int rung_stage_probe() {
     // h1362 exact body: the xp reader with the c0 loop unrolled by 2, at a
     // 256-row work item.
     const bool   body_xp256c0x2 = body == gaudi_stage_probe::Body::Xp256C0x2;
+    // phase4 item B: the exact xp body at a 768-row work item (6 x 128-row
+    // tiles, 3 looped 256-row pairs; the rung's `items` stays 512-row groups,
+    // so this runs ceil(items*4/6) work items of 768 rows over the same plane).
+    const bool   body_xp768c0x2 = body == gaudi_stage_probe::Body::Xp768C0x2;
     const bool   body_xp256any    = body_xp256 || body_xp256noshuf || body_xp256noact || body_xp256noactc0x2 || body_xp256noactbx2 || body_xp256c0x2;
-    const bool   body_xpf   = body_xp || body_xp256any || body_xp128;      // the in-plane readers
+    const bool   body_xpf   = body_xp || body_xp256any || body_xp128 || body_xp768c0x2;      // the in-plane readers
     const bool   body_scr   = body_fs || body_fr;                          // takes the scratch plane
     const bool   body_fused = body_chain || body_fq || body_fqd || body_scr;     // takes the f32 activation
     const bool   body_gemv  = body_real || body_xpf || body_fused;    // stores the {w_pad,1} f32 output
     const uint64_t vlm_kb   = body_vlm ? stage_env_u64("GAUDI_STAGE_VLM_KB", 4) : 0;
     const uint64_t vlm_nvec = vlm_kb * 4;
-    const uint64_t work_items = (uint64_t) items * ((body_xp256any || body_bias256) ? 2u : body_xp128 ? 4u : 1u);
+    const uint64_t work_items = body_xp768c0x2 ? (((uint64_t) items * 4 + 5) / 6)
+                                               : (uint64_t) items * ((body_xp256any || body_bias256) ? 2u : body_xp128 ? 4u : 1u);
     if (k == 0 || k % 32 != 0 || items == 0 || runs == 0) {
         printf("[STAGE FAIL] bad shape k=%u (%%32) items=%u runs=%u\n", k, items, runs);
         return 1;
@@ -9741,6 +9746,7 @@ int rung_stage_probe() {
                      : body_xp256noactc0x2 ? "gemv_q4_0_blk128shuf_xp_r256_noact_c0x2" // h1362 timing ablation: noact, c0 unrolled by 2
                      : body_xp256noactbx2  ? "gemv_q4_0_blk128shuf_xp_r256_noact_bx2"  // h1362 timing ablation: noact, b unrolled by 2
                      : body_xp256c0x2 ? "gemv_q4_0_blk128shuf_xp_r256_c0x2" // h1362 exact: 256 rows, c0 unrolled by 2
+                     : body_xp768c0x2 ? "gemv_q4_0_blk128shuf_xp_r768_c0x2" // phase4 item B exact: 768 rows (3 looped 256-row pairs)
                                  : "xdrow_blk128";            // h1237 item 1: the lane-order witness
     d.index_space[0] = (uint32_t) work_items; // 512-row blocks (shuf/bias), 2x/4x that for xp256/xp128, or the 1-item xdrow
     d.index_space[1] = 1;       // n_tok = 1
@@ -9862,7 +9868,7 @@ int rung_stage_probe() {
            " x_d-read %.3f MB | reads %.2f MB\n",
            body_vlm ? "vlm" : body_xdrow ? "xdrow" : body_shuf ? "shuf" : body_bias ? "bias" : body_bias256 ? "bias256c0x2"
            : body_xp ? "xp" : body_chain ? "chain" : body_fq ? "fq" : body_fqd ? "fqd" : body_fr ? "fr" : body_fs ? "fs"
-           : body_xp256 ? "xp256" : body_xp128 ? "xp128" : body_xp256noshuf ? "xp256noshuf" : body_xp256noact ? "xp256noact" : body_xp256noactc0x2 ? "xp256noactc0x2" : body_xp256noactbx2 ? "xp256noactbx2" : body_xp256c0x2 ? "xp256c0x2" : "?", d.kernel_name,
+           : body_xp256 ? "xp256" : body_xp128 ? "xp128" : body_xp256noshuf ? "xp256noshuf" : body_xp256noact ? "xp256noact" : body_xp256noactc0x2 ? "xp256noactc0x2" : body_xp256noactbx2 ? "xp256noactbx2" : body_xp256c0x2 ? "xp256c0x2" : body_xp768c0x2 ? "xp768c0x2" : "?", d.kernel_name,
            stage, k, items, (unsigned long long) work_items, (unsigned long long) nb,
            parts, mask, runs, warm, (int) xdip, (int) xdpat, (int) wtag,
            (double) wq_bytes / 1e6, (double) act_bytes / 1e6,

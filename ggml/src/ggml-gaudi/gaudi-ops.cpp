@@ -3806,6 +3806,13 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // off).
         bool q4_blk128 =
             q4 && q4_blk128_selected(n_tok, dst, l.real_device()) && !(gemv_bias_shape && !blk128_bias_shape);
+        // decode-optimization-phase4 item B: opt-in 768-row (6 x 128-row tile)
+        // exact xp body for the 27B gate/up launches only (Q4_0 decode, xp
+        // plane, k == 5120, n == 17408). q4_blk128 already restricts this to
+        // n_tok == 1 / real device / the blk128 plane; the shadow check keeps
+        // the xr reader untouched. Read once in ops_knobs.
+        const bool     gateup_r768 = q4_blk128 && !q4_xd_in_plane_reader_only() && k == 5120 && n == 17408 &&
+                                 ops_knobs::instance().gemv_gateup_r768();
         uint32_t           w_pad        = n_pad;
         // h1353: would the bias hold really pair this GEMV with the next node?
         // The hold is ARMED for every n >= 512 that is a multiple of 512 (the
@@ -4454,6 +4461,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                            // every other value is the xp body.
                             ?
                             (q4_xd_in_plane_reader_only() ? "ggml_gemv_q4_0_blk128shuf_xr" :
+                             gateup_r768 ? "ggml_gemv_q4_0_blk128shuf_xp_r768_c0x2" :
                                                             "ggml_gemv_q4_0_blk128shuf_xp") :
                             (q4kern_force ? q4kern :
                                             (q4t_blk128probe ?
@@ -4520,7 +4528,9 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         d.index_space[0] =
             q4t_blk128probe ?
                 (w_pad / 512) * n_tok :
-                (q4t_split ? nrb * ((n_tok + 3) / 4) : (q4_blk128 ? w_pad / 512 : nrb * (use_splitk ? split_s : 1u)));
+                (q4t_split ? nrb * ((n_tok + 3) / 4) :
+                             (q4_blk128 ? (gateup_r768 ? (w_pad / 128 + 5) / 6 : w_pad / 512) :
+                                          nrb * (use_splitk ? split_s : 1u)));
         d.index_space[1] = (q4t_split || q4t_blk128probe) ? 1u : n_tok;
         // h1312 Round 2: the MUL_MAT's token axis is x->ne[1], not
         // index_space[1] (the Q4 column-split body leaves that at 1

@@ -88,6 +88,11 @@ class ops_knobs {
     // fused launches (Q4_0, n_tok == 1, n == 5120: linear_attn_out and
     // attn_output). Read once in the constructor.
     bool gemv_k6144_r256() const { return gemv_k6144_r256_; }
+    // decode-optimization-phase4 item B: opt-in (default OFF) select for the
+    // 768-row (6 x 128-row tile, 3 looped pairs) exact xp body on the 27B
+    // gate/up launches (Q4_0, n_tok == 1, k == 5120, n == 17408). Read once in
+    // the constructor; no dispatch path reads the environment.
+    bool gemv_gateup_r768() const { return gemv_gateup_r768_; }
     bool             chain_dump() const { return chain_dump_; }
     bool             rms_norm_scale() const { return rms_norm_scale_; }
     bool             rms_norm_scale_s() const { return rms_norm_scale_s_; }
@@ -227,6 +232,9 @@ class ops_knobs {
         // phase4 item A, K=6144 arm: GEMV_K6144_R256: unset/empty/"0" is OFF;
         // any other text is ON (opt-in 256-row unrolled body for k == 6144).
         gemv_k6144_r256_ = set_nonzero("GGML_GAUDI_GEMV_K6144_R256");
+        // phase4 item B: GEMV_GATEUP_R768: unset/empty/"0" is OFF; any other
+        // text is ON (opt-in 768-row exact xp body for k == 5120, n == 17408).
+        gemv_gateup_r768_ = set_nonzero("GGML_GAUDI_GEMV_GATEUP_R768");
 
         chain_dump_        = on("GGML_GAUDI_CHAIN_DUMP");
         rms_norm_scale_    = not_zero("GGML_GAUDI_RMS_NORM_SCALE");
@@ -412,6 +420,7 @@ class ops_knobs {
     bool             q4_skip_quant_        = false;
     bool             gemv_ffn_out_r256_    = true;
     bool             gemv_k6144_r256_      = false;
+    bool             gemv_gateup_r768_     = false;
     bool             chain_dump_           = false;
     bool             rms_norm_scale_       = true;
     bool             rms_norm_scale_s_     = true;
