@@ -1195,7 +1195,13 @@ class hlthunk_launcher final : public launcher {
              // token finds a pass already holding batch_cut_ops_ dispatches and
              // is flushed to a pass of its own; 0 (the default) never cuts,
              // and a launch of unknown width (d.n_tok == 0) never triggers it.
-             (batch_cut_ops_ != 0 && d.n_tok == 1 && batch_ops_ >= batch_cut_ops_)) &&
+             // h1361: the cut is guarded to the small announced graph shape
+             // (decode_small_graph: graph_nodes_ != 0 && <= kSmallGraphMax,
+             // set by graph_begin() from ggml-gaudi.cpp:1336). The 27B decode
+             // graphs are small (1..28 nodes on the current logs), the 1B's
+             // main decode graph is 310 ops; an unannounced graph (0) and a
+             // large one both keep their pass uncut.
+             (batch_cut_ops_ != 0 && d.n_tok == 1 && batch_ops_ >= batch_cut_ops_ && decode_small_graph())) &&
             batch_flush() != 0) {
             return -1;  // soft cap: flushing mid-graph is still correct
         }
@@ -3781,7 +3787,8 @@ class hlthunk_launcher final : public launcher {
     uint32_t                  batch_max_chunks_        = batch_max_chunks_default;
     // h1358: the decode-only op-count cut (GGML_GAUDI_BATCH_CUT_OPS). A pass
     // that already holds this many dispatches is flushed before the next
-    // single-token launch is added. 0 = off (the default).
+    // single-token launch is added. 0 = off (the default). h1361: only on a
+    // small announced graph (decode_small_graph(); see the cut site).
     uint32_t                  batch_cut_ops_           = 0;
     // per-op scratch slices (see scratch()); 32 covers a whole layer's GEMVs
     static constexpr uint64_t batch_scratch_slices     = 32;
@@ -8515,8 +8522,16 @@ class hlthunk_launcher final : public launcher {
     static constexpr uint32_t kSmallGraphMax         = 64;  // the gap is 15 .. 310
     uint32_t                  graph_nodes_           = 0;
 
+    // h1361: the announced-graph predicate shared by the decode partition rule
+    // and the op-count cut's guard. graph_nodes_ is set by graph_begin() from
+    // ggml-gaudi.cpp:1336 (cgraph->n_nodes of the backend graph being
+    // computed); 0 = no graph announced (mock, probe paths), never small.
+    bool decode_small_graph() const {
+        return graph_nodes_ != 0 && graph_nodes_ <= kSmallGraphMax;
+    }
+
     uint32_t decode_parts_for_graph() const {
-        return (graph_nodes_ > 0 && graph_nodes_ <= kSmallGraphMax) ? kDecodePartsSmallGraph : 8;
+        return decode_small_graph() ? kDecodePartsSmallGraph : 8;
     }
 
     uint64_t                              defer_graphs_  = 0;  // end_graph() calls that deferred
