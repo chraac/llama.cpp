@@ -86,9 +86,9 @@
 
 namespace ggml::gaudi {
 
-// The opt-in knob (GGML_GAUDI_Q4_F16_COPY): unset, empty or exactly "0" is
-// OFF; any other non-empty value is ON. It is read ONCE, in this singleton's
-// constructor, through knob_getenv so the ONE `[gaudi-knobs]` line lists it.
+// The knob (GGML_GAUDI_Q4_F16_COPY): ON by default; exactly "0" is the opt-out
+// (the `not_zero` rule of the other default-on knobs). It is read ONCE, in this
+// singleton's constructor, through knob_getenv so the ONE `[gaudi-knobs]` line lists it.
 // Both the load hook (ggml-gaudi.cpp) and the claim (gaudi-ops.cpp) read this
 // same object, so the two sides cannot disagree. Never deleted: teardown code
 // may read it after static destruction has begun.
@@ -103,8 +103,10 @@ class q4_f16_copy_knob {
 
   private:
     q4_f16_copy_knob() {
+        // ON unless exactly "0" (unset and empty are ON): the rule of
+        // backend_knobs::not_zero.
         const char * v = knob_getenv("GGML_GAUDI_Q4_F16_COPY");
-        enabled_ = v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+        enabled_ = v == nullptr || v[0] == '\0' || !(v[0] == '0' && v[1] == '\0');
     }
 
     bool enabled_ = false;
