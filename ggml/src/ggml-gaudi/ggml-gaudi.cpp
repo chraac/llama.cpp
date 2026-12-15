@@ -1257,6 +1257,12 @@ struct ggml_backend_gaudi_context {
                                  void *                     data,
                                  size_t                     offset,
                                  size_t                     size) {
+        // h1359 Item 0(b): llama.cpp reads the output row through the owning
+        // backend once per decode, after the scheduler has run the token's
+        // splits -- the one token boundary this backend observes. Drop the D6
+        // records (harmless when the cross-split knob is off: the map is
+        // already empty at every graph_compute entry).
+        gaudi_quant_cache_clear(from_backend(backend)->dispatch);
 #if defined(GGML_GAUDI_PROFILING)
         // h499: llama.cpp reads the row's logits through the owning backend
         // once per decode, after the scheduler has run the token's splits.
@@ -1314,11 +1320,15 @@ struct ggml_backend_gaudi_context {
         // everything between two of them is host-side llama.cpp (scheduler,
         // CPU-side ops, copies between splits, sampler). GGML_GAUDI_PROFILE.
         GGML_GAUDI_PROF_SPAN(prof_graph, "graph", "gaudi", -1, -1, -1);
-        // D6: tensor pointers identify values only inside one graph (the
-        // llama.cpp build context and the graph allocator reuse tensor
-        // objects between tokens), so the cross-op quantized-activation cache
-        // is dropped here and nowhere else.
-        gaudi_quant_cache_reset();
+        // D6: tensor pointers identify values only inside one logical graph
+        // (the llama.cpp build context and the graph allocator reuse tensor
+        // objects between tokens). The shipped form drops the cache here, at
+        // every graph_compute entry; with GGML_GAUDI_D6_ACROSS_SPLITS the
+        // records persist across the Gaudi splits of one decode token and are
+        // invalidated per activation by the producer op's dispatch
+        // (ggml_gaudi_compute_forward), on a pass-cache replay hit (below) and
+        // at get_tensor_async (the one per-decode boundary this backend sees).
+        gaudi_quant_cache_graph_entry(ctx->dispatch);
         // h1355: the fused route's per-graph slot counter (two scratch slots,
         // alternating); like the D6 key it is per-graph and nothing else.
         ctx->dispatch.fused_in_graph = 0;
@@ -1385,6 +1395,12 @@ struct ggml_backend_gaudi_context {
                                    ? 1
                                    : ctx->launcher->pass_cache_replay(pass_key, pass_words);
             if (replay == 0) {
+                // h1359 Item 0(b): a replayed pass skips the node loop, so the
+                // host did not see any producer dispatch in this split; the D6
+                // records from an earlier split may name planes this replay
+                // did not refresh. Drop them: a later split of this token that
+                // has to rebuild starts from an empty map and re-quantizes.
+                gaudi_quant_cache_clear(ctx->dispatch);
                 GGML_GAUDI_PROF_SET(prof_graph, 0, -1, -1);
                 GGML_GAUDI_PROF_PRINT();
                 return GGML_STATUS_SUCCESS;

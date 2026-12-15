@@ -638,42 +638,33 @@ uint64_t gaudi_desc_addr(const ggml_tensor * t, int fd) {
 // one graph_compute the value of a tensor is a function of the node, not of
 // its device address (the graph allocator does reuse addresses between dead
 // tensors — keying on the address would alias two activations; keying on the
-// tensor *object* cannot). The backend therefore resets this entry at
-// graph_compute entry (gaudi_quant_cache_reset) and keys on nothing else.
+// tensor *object* cannot). The shipped form therefore keeps one entry and
+// drops it at graph_compute entry (gaudi_quant_cache_graph_entry), keying on
+// nothing else.
+//
+// h1359 Item 0(b): the 27B decode is 257 alternating CPU/GAUDI splits per
+// token = 257 backend graph_compute calls, so the per-graph_compute reset makes
+// a reader in a later split re-quantize an activation an earlier split already
+// quantized (64 xp + 48 natural quantizer launches/token: Vcur after Qcur, z-0
+// after node_, node_46 after node_19). With GGML_GAUDI_D6_ACROSS_SPLITS=1 the
+// records (on the context's gaudi_dispatch_state, see gaudi-ops.h) persist
+// across the splits of one token and freshness is per activation: the producer
+// op's dispatch erases the records for its dst, a prepared-pass replay hit
+// clears the whole map, and get_tensor_async (the one per-decode boundary the
+// backend observes) clears the whole map. A quantizer is deterministic in the
+// activation's f32 bytes, so every reuse is bit-identical.
 //
 // The planes ride scratch()'s low half (see quant_cache_slot's note below).
+//
+// D17: the cache itself lives on the owning context's gaudi_dispatch_state
+// (gaudi-ops.h); nothing here is file-scope mutable state any more.
 namespace {
 
-struct quant_cache_entry {
-    const ggml_tensor * x       = nullptr;  // the activation's SSA identity
-    uint32_t            k       = 0;
-    uint32_t            n_tok   = 0;
-    bool                affine  = false;  // which quantizer variant wrote it
-    uint64_t            x_q     = 0;
-    uint64_t            x_d     = 0;
-    uint64_t            x_s     = 0;  // block sums (affine types only)
-    // h266: the packed blk128 activation plane for this same activation, so
-    // q/k/v (one `cur`, one quantize) also share one 32x-expanded copy instead
-    // of re-reading and re-uploading it. 0 = not produced (natural readers).
-    uint64_t            x_q_blk = 0;
-};
+using ggml::gaudi::fuse_seen_t;
+using ggml::gaudi::quant_cache_entry;
 
-quant_cache_entry quant_cache_state;
-
-// h1353: the fused route's own activation record. A fused launch writes no D6
-// entry (there is no quantizer), so "would this launch have been a D6 hit" --
-// a second consumer of one activation another GEMV already quantized -- cannot
-// be read from the cache: it is the same key test against the last activation
-// a fused launch saw in this graph. Trace only; reset with the D6 entry at
-// graph entry.
-struct fuse_seen_t {
-    const ggml_tensor * x      = nullptr;
-    uint32_t            k      = 0;
-    uint32_t            n_tok  = 0;
-    bool                affine = false;
-};
-
-fuse_seen_t fuse_seen;
+// Inner key of the D6 map: the fields that pick the quantizer body.
+using quant_cache_ikey = std::tuple<uint32_t, uint32_t, bool>;
 
 bool quant_cache_on() {
     // default ON; "0" is the same-binary A/B (env_on would treat "0" as on).
@@ -682,9 +673,22 @@ bool quant_cache_on() {
     return ops_knobs::instance().d6();
 }
 
-bool quant_cache_matches(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool affine) {
-    const quant_cache_entry & c = quant_cache_state;
-    return c.x == x && c.k == k && c.n_tok == n_tok && c.affine == affine && c.x_q != 0;
+// The D6 lookup: a record for this activation and quantizer variant whose
+// plane VA is live. Returns false when absent; `out` receives the entry.
+bool quant_cache_find(const ggml::gaudi::gaudi_dispatch_state & state, const ggml_tensor * x, uint32_t k,
+                      uint32_t n_tok, bool affine, const quant_cache_entry ** out) {
+    const auto it = state.quant_cache.find(x);
+    if (it == state.quant_cache.end()) {
+        return false;
+    }
+    const auto e = it->second.find(quant_cache_ikey{ k, n_tok, affine });
+    if (e == it->second.end() || e->second.x_q == 0) {
+        return false;
+    }
+    if (out != nullptr) {
+        *out = &e->second;
+    }
+    return true;
 }
 
 // h31 item 0: h30's hanging form, as a probe. GGML_GAUDI_D6_SLOT=1 gives the
@@ -735,21 +739,71 @@ uint64_t quant_cache_slot(ggml::gaudi::launcher & l, size_t xq_bytes, size_t xd_
     return slot;
 }
 
-void quant_cache_store(const ggml_tensor * x,
-                       uint32_t            k,
-                       uint32_t            n_tok,
-                       bool                affine,
-                       uint64_t            x_q,
-                       uint64_t            x_d,
-                       uint64_t            x_s) {
-    quant_cache_state.x       = x;
-    quant_cache_state.k       = k;
-    quant_cache_state.n_tok   = n_tok;
-    quant_cache_state.affine  = affine;
-    quant_cache_state.x_q     = x_q;
-    quant_cache_state.x_d     = x_d;
-    quant_cache_state.x_s     = x_s;
-    quant_cache_state.x_q_blk = 0;  // a new activation invalidates the packed copy
+// h1359: two records alias when any of their scratch plane VAs coincide. The
+// launcher's scratch() bump-arena hands each distinct byte size its own
+// page-aligned range, so equal addresses mean the same plane was overwritten.
+bool quant_planes_alias(const quant_cache_entry & a, const quant_cache_entry & b) {
+    const uint64_t av[3] = { a.x_q, a.x_d, a.x_s };
+    const uint64_t bv[3] = { b.x_q, b.x_d, b.x_s };
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            if (av[i] != 0 && av[i] == bv[j]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void quant_cache_store(ggml::gaudi::gaudi_dispatch_state & state,
+                       const ggml_tensor *                   x,
+                       uint32_t                              k,
+                       uint32_t                              n_tok,
+                       bool                                  affine,
+                       uint64_t                              x_q,
+                       uint64_t                              x_d,
+                       uint64_t                              x_s,
+                       uint64_t                              x_q_blk) {
+    const quant_cache_ikey key{ k, n_tok, affine };
+    if (!ops_knobs::instance().d6_across_splits()) {
+        // Shipped single-entry form: a new activation replaces the record.
+        state.quant_cache.clear();
+        state.quant_cache[x][key] = quant_cache_entry{ x_q, x_d, x_s, x_q_blk };
+        return;
+    }
+    // h1359: x_q/x_d ride the launcher's per-size scratch low half
+    // (l.scratch(2 * xq_bytes)); two activations sharing a byte size share
+    // those addresses, so a record for Y must evict any other record whose
+    // planes alias Y's. The packed blk128 plane is per-activation
+    // (state.blk128_act) and does not alias.
+    const quant_cache_entry fresh{ x_q, x_d, x_s, x_q_blk };
+    for (auto ox = state.quant_cache.begin(); ox != state.quant_cache.end();) {
+        auto & inner = ox->second;
+        for (auto oe = inner.begin(); oe != inner.end();) {
+            const bool self = ox->first == x && oe->first == key;
+            if (!self && quant_planes_alias(oe->second, fresh)) {
+                oe = inner.erase(oe);
+            } else {
+                ++oe;
+            }
+        }
+        if (inner.empty()) {
+            ox = state.quant_cache.erase(ox);
+        } else {
+            ++ox;
+        }
+    }
+    quant_cache_entry & e = state.quant_cache[x][key];
+    // A natural quantizer (x_q_blk == 0) must not drop a packed plane the same
+    // activation already carries: the pack producer writes x_q/x_d
+    // bit-identical to quantize_q8_1, and the plane is still this activation's
+    // value (a producer rewrite erases the record; a natural quantizer does
+    // not touch the plane).
+    const uint64_t keep_blk = e.x_q_blk;
+    e.x_q                   = x_q;
+    e.x_d                   = x_d;
+    e.x_s                   = x_s;
+    e.x_q_blk               = x_q_blk != 0 ? x_q_blk : keep_blk;
 }
 
 // The planes ride the quantizer's existing size-keyed scratch() buffer, low
@@ -769,14 +823,36 @@ void quant_cache_store(const ggml_tensor * x,
 
 }  // namespace
 
-void gaudi_quant_cache_reset() {
-    // the key is per-graph; the buffers are the launcher's and survive
-    quant_cache_state.x       = nullptr;
-    quant_cache_state.x_q     = 0;
-    quant_cache_state.x_d     = 0;
-    quant_cache_state.x_s     = 0;
-    quant_cache_state.x_q_blk = 0;
-    fuse_seen                 = fuse_seen_t{};  // h1353: per-graph like the D6 key
+void gaudi_quant_cache_graph_entry(ggml::gaudi::gaudi_dispatch_state & state) {
+    // h1359 Item 0(b): with D6_ACROSS_SPLITS on the records persist across the
+    // Gaudi splits of one decode token (see the D6 comment above); the shipped
+    // form drops them at every graph_compute entry.
+    if (ops_knobs::instance().d6_across_splits()) {
+        return;
+    }
+    state.quant_cache.clear();
+    state.fuse_seen = fuse_seen_t{};  // h1353: per-graph like the D6 key
+}
+
+void gaudi_quant_cache_clear(ggml::gaudi::gaudi_dispatch_state & state) {
+    // The buffers a record names are the launcher's / the activation plane's
+    // and survive; only the host-side records are dropped.
+    state.quant_cache.clear();
+    state.fuse_seen = fuse_seen_t{};
+}
+
+void gaudi_quant_cache_invalidate(ggml::gaudi::gaudi_dispatch_state & state, const ggml_tensor * x) {
+    if (!ops_knobs::instance().d6_across_splits()) {
+        return;  // shipped form: the per-graph_compute reset is the only rule
+    }
+    // This op wrote `x` (its producer dispatched): any record anchored on the
+    // tensor object describes the old value. Generic over every claimed op's
+    // dst, so a producer that is not a GEMV (RMS_NORM, MUL, ...) is covered
+    // without a per-op list.
+    state.quant_cache.erase(x);
+    if (state.fuse_seen.x == x) {
+        state.fuse_seen = fuse_seen_t{};
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3967,18 +4043,18 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 // The chain's D6 test on this activation: a second consumer of
                 // one another GEMV already quantized. The fused route publishes
                 // nothing, so it is asked of fuse_seen (see its declaration).
-                const bool d6_would_hit = quant_cache_on() && fuse_seen.x == x && fuse_seen.k == k &&
-                                          fuse_seen.n_tok == n_tok && fuse_seen.affine == affine;
+                const bool d6_would_hit = quant_cache_on() && state.fuse_seen.x == x && state.fuse_seen.k == k &&
+                                          state.fuse_seen.n_tok == n_tok && state.fuse_seen.affine == affine;
                 fprintf(stderr,
                         "ggml-gaudi: q4 trace: launching FUSED gemv (k %u, n %u, items %u, plane %zu B, kernel %s, "
                         "d6_would_hit %d, slot %u)\n",
                         k, n, items, plane_dim0, d.kernel_name, (int) d6_would_hit, slot);
             }
             if (quant_cache_on()) {
-                fuse_seen.x      = x;
-                fuse_seen.k      = k;
-                fuse_seen.n_tok  = n_tok;
-                fuse_seen.affine = affine;
+                state.fuse_seen.x      = x;
+                state.fuse_seen.k      = k;
+                state.fuse_seen.n_tok  = n_tok;
+                state.fuse_seen.affine = affine;
             }
             trace_q4_launch(d.kernel_name, k, n, n_tok, items);
             const int rc = l.launch(d);
@@ -4015,21 +4091,22 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // cached planes when the activation object repeats; see the
         // cache's comment at the top of the file for why pointer
         // identity is the sound key.
-        const bool d6_hit = quant_cache_on() && quant_cache_matches(x, k, n_tok, affine);
+        const ggml::gaudi::quant_cache_entry * d6_ent = nullptr;
+        const bool d6_hit = quant_cache_on() && quant_cache_find(state, x, k, n_tok, affine, &d6_ent);
         uint64_t   x_q = 0, x_d = 0, x_s = 0;
         if (d6_hit) {
-            x_q = quant_cache_state.x_q;
-            x_d = quant_cache_state.x_d;
-            x_s = quant_cache_state.x_s;
+            x_q = d6_ent->x_q;
+            x_d = d6_ent->x_d;
+            x_s = d6_ent->x_s;
             ggml::gaudi::timing::get().quant_hits++;
         } else {
             // h1044 (instrument only -- reads the same state that
-            // quant_cache_matches() read above; no behaviour
+            // quant_cache_find() read above; no behaviour
             // change): name why this quantize missed.
             //   (a) cls 0: the cache holds a live plane for THIS
             //       tensor but the key differs (k / n_tok / affine);
             //   (b) cls 1: no live plane for this tensor -- the
-            //       per-graph reset fired (cache empty) or the
+            //       reset fired (cache empty) or the
             //       entry is a different tensor object (re-alloc);
             //   (c) cls 2: quant_cache_on() is false -- every
             //       counted quantizer is this one call site, so the
@@ -4037,13 +4114,16 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             //   (d) cls 3: none of the above (x matches but no
             //       plane -- should stay 0).
             {
-                const bool have_record = quant_cache_state.x_q != 0;
-                const int  cls         = !quant_cache_on()                         ? 2 :
-                                         (quant_cache_state.x == x && have_record) ? 0 :
-                                         (quant_cache_state.x != x)                ? 1 :
-                                                                                     3;
-                ggml::gaudi::timing::get().note_quant_miss(cls, k, n_tok, affine, !have_record, quant_cache_state.k,
-                                                           quant_cache_state.n_tok, quant_cache_state.affine);
+                const auto cite        = state.quant_cache.find(x);
+                const bool same_tensor = cite != state.quant_cache.end() && !cite->second.empty();
+                const bool have_record = same_tensor && cite->second.begin()->second.x_q != 0;
+                const int  cls         = !quant_cache_on()          ? 2 :
+                                         (same_tensor && have_record) ? 0 :
+                                         !same_tensor                ? 1 :
+                                                                       3;
+                const quant_cache_ikey held = same_tensor ? cite->second.begin()->first : quant_cache_ikey{ 0, 0, false };
+                ggml::gaudi::timing::get().note_quant_miss(cls, k, n_tok, affine, !have_record, std::get<0>(held),
+                                                           std::get<1>(held), std::get<2>(held));
             }
             // h31 item 0 probe: h30's own-allocation form behind a
             // knob (it hangs under -nkvo 1; the shipped path below
@@ -4111,7 +4191,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // this activation's GEMVs read it.
         uint64_t x_q_blk = 0;
         if (q4_blk128) {
-            x_q_blk = d6_hit ? quant_cache_state.x_q_blk :
+            x_q_blk = d6_hit ? d6_ent->x_q_blk :
                                ggml::gaudi::gaudi_q4_0_blk128_plane(state, l.device_fd(), k, n_tok, x);
         }
         if (skip_quant && trace && !d6_hit) {
@@ -4186,11 +4266,10 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 fprintf(stderr, "ggml-gaudi: %s trace: quantize done\n", q4 ? "q4" : "q8");
             }
             if (quant_cache_on()) {
-                quant_cache_store(x, k, n_tok, affine, x_q, x_d, x_s);
-                // h270: the D6 entry must know the plane exists, so a
-                // q/k/v trio (one activation) re-reads this exact
-                // buffer instead of launching a producer
-                quant_cache_state.x_q_blk = quant_pack ? x_q_blk : 0;
+                // h270: the record knows whether the packed plane exists, so a
+                // q/k/v trio (one activation) re-reads this exact buffer
+                // instead of launching a producer.
+                quant_cache_store(state, x, k, n_tok, affine, x_q, x_d, x_s, quant_pack ? x_q_blk : 0);
             }
         }
 
@@ -5011,6 +5090,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
     if (state.arena == nullptr) {
         return false;
     }
+    // h1359 Item 0(b): this op writes `dst`, so any D6 record anchored on that
+    // tensor object describes the old value. No-op unless
+    // GGML_GAUDI_D6_ACROSS_SPLITS is on (the shipped cache is dropped at every
+    // graph_compute entry instead).
+    gaudi_quant_cache_invalidate(state, dst);
     // h31 item 0: the extra-allocation probe (GGML_GAUDI_ALLOC_PROBE), fired by
     // op name so the same build can price construct / first / matmul / norm.
     // The knob was read once, in the knobs constructor. With it off the call is

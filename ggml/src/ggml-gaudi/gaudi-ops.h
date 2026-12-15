@@ -187,6 +187,38 @@ static constexpr uint32_t kQ4FuseScratchSlots = 2;
 // tag), so a fused plane can never share a key with one of them.
 static constexpr uint32_t kQ4FuseScratchSlotBase = 0x51;
 
+// D6 / h1359 Item 0(b): the quantized-activation cache. A decoder layer runs
+// several GEMVs on one activation (q/k/v on `cur`, gate/up on `post_norm`),
+// so the backend caches the quantizer's planes keyed by the activation's
+// tensor OBJECT (the graph allocator reuses addresses between dead tensors, so
+// the object is the only sound key) plus (k, n_tok, affine). Value = the plane
+// VAs the quantizer launch wrote.
+//
+// Under the shipped form (GGML_GAUDI_D6_ACROSS_SPLITS off) the cache holds one
+// entry and is dropped at every backend graph_compute entry, so its soundness
+// rests on one graph_compute evaluating each tensor node once. With the knob
+// on the entries persist across the Gaudi splits of one decode token (the 27B
+// decode is 257 alternating CPU/GAUDI splits = 257 graph_compute calls), and a
+// record is valid only while the activation's value is unchanged: the producer
+// op's dispatch erases the records for its dst, a prepared-pass replay hit
+// drops every record, and get_tensor_async (the one per-decode boundary the
+// backend observes) drops every record.
+struct quant_cache_entry {
+    uint64_t x_q     = 0;
+    uint64_t x_d     = 0;
+    uint64_t x_s     = 0;  // block sums (affine types only)
+    uint64_t x_q_blk = 0;  // h266: packed blk128 activation plane (0 = none)
+};
+
+// h1353: the fused route's own activation record (trace only): the last
+// activation a fused launch saw, so "d6_would_hit" can be asked of it.
+struct fuse_seen_t {
+    const struct ggml_tensor * x      = nullptr;
+    uint32_t                   k      = 0;
+    uint32_t                   n_tok  = 0;
+    bool                       affine = false;
+};
+
 struct gaudi_dispatch_state {
     // scalar-f32 broadcast cache (inventory row: "scalar-f32 broadcast
     // cache"): RMS_NORM's eps, SCALE's factor and the attention scale are
@@ -244,6 +276,16 @@ struct gaudi_dispatch_state {
     // ffn gate and up, Kcur and Vcur) write different planes and the launcher
     // orders neither through the other. Reset at graph entry beside the D6 key.
     uint32_t fused_in_graph = 0;
+
+    // D17/h1359: the D6 cache, moved off file scope to the owning context.
+    // Outer key = activation tensor object; inner key = (k, n_tok, affine);
+    // value = the planes' device VAs (borrowed from the launcher's scratch()
+    // low half and the per-activation blk128 plane arena -- nothing here is
+    // owned, so this struct must not free device memory).
+    std::map<const struct ggml_tensor *, std::map<std::tuple<uint32_t, uint32_t, bool>, quant_cache_entry>>
+                 quant_cache;
+    // h1353: fused-route trace record, cleared with the cache.
+    fuse_seen_t  fuse_seen;
 };
 
 }  // namespace ggml::gaudi
@@ -287,11 +329,21 @@ bool release_fd_arena(ggml::gaudi::gaudi_arena & ar, int fd);
 void gaudi_context_acquire(ggml::gaudi::gaudi_arena & ar);
 void gaudi_context_release(ggml::gaudi::gaudi_arena & ar);
 
-// D6: drop the cross-op quantized-activation cache. Must be called at
-// graph_compute entry — a tensor's *pointer* identifies its value only inside
-// one graph (the graph allocator and the llama.cpp context reuse tensor objects
-// across tokens), and the backend keys the cache on nothing else.
-void gaudi_quant_cache_reset();
+// D6: the quantized-activation cache lifecycle (all on the owning context's
+// dispatch state; D17 moved the cache off file scope).
+//   gaudi_quant_cache_graph_entry: called at every backend graph_compute
+//     entry. With GGML_GAUDI_D6_ACROSS_SPLITS off it drops every record (the
+//     shipped per-graph reset: a tensor pointer identifies its value only
+//     inside one graph_compute). With the knob on it keeps the records across
+//     the Gaudi splits of one decode token.
+//   gaudi_quant_cache_clear: drop every record (pass-cache replay hit, token
+//     boundary).
+//   gaudi_quant_cache_invalidate: an op dispatched with `dst` as its output;
+//     drop the records anchored on that tensor object (no-op with the knob
+//     off, preserving the shipped single-entry semantics exactly).
+void gaudi_quant_cache_graph_entry(ggml::gaudi::gaudi_dispatch_state & state);
+void gaudi_quant_cache_clear(ggml::gaudi::gaudi_dispatch_state & state);
+void gaudi_quant_cache_invalidate(ggml::gaudi::gaudi_dispatch_state & state, const struct ggml_tensor * x);
 
 // D4: gate and up as one GEMV launch. The up projection is held for exactly one
 // dispatch; if the next node is the gate on the same activation, one launch
