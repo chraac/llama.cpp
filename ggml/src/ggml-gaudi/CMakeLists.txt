@@ -21,6 +21,7 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-f16-copy.h
     gaudi-q8-kernel-name.h
     gaudi-launch.h
+    gaudi-quant-cache.h
     gaudi-host-map.h
     gaudi-host-map.cpp
     # h700: the per-fd scal operand shim. Compiled on every toolchain; the
@@ -225,9 +226,11 @@ if (GGML_GAUDI_TESTS)
     # h440: and the D4 pair / packed-copy seam guards (test-gaudi-d4-seam.cpp).
     # h1253: and the Q4 blk128 knob retirement / gate-token guards
     # (test-gaudi-q4-knobs.cpp).
+    # D6 soundness: the quant-cache snapshot/invalidation state machine
+    # (test-gaudi-quant-cache.cpp).
     add_executable(test-gaudi-q8-repack tests/test-gaudi-q8-repack.cpp
         tests/test-gaudi-q8-seam.cpp tests/test-gaudi-d4-seam.cpp
-        tests/test-gaudi-q4-knobs.cpp gaudi-repack.cpp)
+        tests/test-gaudi-q4-knobs.cpp tests/test-gaudi-quant-cache.cpp gaudi-repack.cpp)
     target_include_directories(test-gaudi-q8-repack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(test-gaudi-q8-repack PRIVATE GAUDI_REPACK_HOST_ONLY=1)
     target_link_libraries(test-gaudi-q8-repack PRIVATE GTest::gtest_main ggml)

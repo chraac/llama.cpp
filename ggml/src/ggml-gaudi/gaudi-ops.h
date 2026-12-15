@@ -26,6 +26,7 @@
 #pragma once
 
 #include "gaudi-launch.h"
+#include "gaudi-quant-cache.h"
 #include "ggml.h"
 
 #include <cstddef>
@@ -187,37 +188,11 @@ static constexpr uint32_t kQ4FuseScratchSlots = 2;
 // tag), so a fused plane can never share a key with one of them.
 static constexpr uint32_t kQ4FuseScratchSlotBase = 0x51;
 
-// D6 / h1359 Item 0(b): the quantized-activation cache. A decoder layer runs
-// several GEMVs on one activation (q/k/v on `cur`, gate/up on `post_norm`),
-// so the backend caches the quantizer's planes keyed by the activation's
-// tensor OBJECT (the graph allocator reuses addresses between dead tensors, so
-// the object is the only sound key) plus (k, n_tok, affine). Value = the plane
-// VAs the quantizer launch wrote.
-//
-// Under the shipped form (GGML_GAUDI_D6_ACROSS_SPLITS off) the cache holds one
-// entry and is dropped at every backend graph_compute entry, so its soundness
-// rests on one graph_compute evaluating each tensor node once. With the knob
-// on the entries persist across the Gaudi splits of one decode token (the 27B
-// decode is 257 alternating CPU/GAUDI splits = 257 graph_compute calls), and a
-// record is valid only while the activation's value is unchanged: the producer
-// op's dispatch erases the records for its dst, a prepared-pass replay hit
-// drops every record, and get_tensor_async (the one per-decode boundary the
-// backend observes) drops every record.
-struct quant_cache_entry {
-    uint64_t x_q     = 0;
-    uint64_t x_d     = 0;
-    uint64_t x_s     = 0;  // block sums (affine types only)
-    uint64_t x_q_blk = 0;  // h266: packed blk128 activation plane (0 = none)
-};
-
-// h1353: the fused route's own activation record (trace only): the last
-// activation a fused launch saw, so "d6_would_hit" can be asked of it.
-struct fuse_seen_t {
-    const struct ggml_tensor * x      = nullptr;
-    uint32_t                   k      = 0;
-    uint32_t                   n_tok  = 0;
-    bool                       affine = false;
-};
+// D6 / h1359 Item 0(b): the quantized-activation cache state machine lives in
+// gaudi-quant-cache.h (quant_cache_entry, quant_cache_state, fuse_seen_t). A
+// record is sound only while the activation snapshot, the buffer/range write
+// history and the launcher scratch handout generations all still match; the
+// owning context's gaudi_dispatch_state holds the state below.
 
 struct gaudi_dispatch_state {
     // scalar-f32 broadcast cache (inventory row: "scalar-f32 broadcast
@@ -278,14 +253,37 @@ struct gaudi_dispatch_state {
     uint32_t fused_in_graph = 0;
 
     // D17/h1359: the D6 cache, moved off file scope to the owning context.
-    // Outer key = activation tensor object; inner key = (k, n_tok, affine);
-    // value = the planes' device VAs (borrowed from the launcher's scratch()
-    // low half and the per-activation blk128 plane arena -- nothing here is
-    // owned, so this struct must not free device memory).
-    std::map<const struct ggml_tensor *, std::map<std::tuple<uint32_t, uint32_t, bool>, quant_cache_entry>>
-                 quant_cache;
-    // h1353: fused-route trace record, cleared with the cache.
-    fuse_seen_t  fuse_seen;
+    // quant_cache_state owns the activation-snapshot entries, the epoch counter
+    // and the fused-route trace record. The planes are borrowed from the
+    // launcher's scratch() low half / the per-activation blk128 plane arena, so
+    // this struct must not free device memory.
+    quant_cache_state quant_cache;
+};
+
+// D6 invalidation hub (one per device, owned by the device impl). Backend
+// contexts attach their dispatch state here; the Gaudi buffer vtables report
+// writes/frees (set_tensor, memset_tensor, clear, free_buffer) to every
+// attached context on that device. The lock guards only the state vector and
+// the fan-out; each quant_cache_state has its own lock. This keeps the D6
+// records invalidated by host/CPU split writes the backend never dispatches,
+// including the test-backend-ops case that reuses tensor addresses.
+class gaudi_dispatch_hub {
+  public:
+    void attach(gaudi_dispatch_state & state);
+    void detach(gaudi_dispatch_state & state);
+    // A tensor/range was written (set_tensor, memset_tensor, clear's range).
+    void notify_write(const quant_write_event & ev);
+    // A whole-buffer clear: erase records in/overlapping the buffer range.
+    void notify_clear(const struct ggml_backend_buffer * buffer, uint64_t raw_begin, uint64_t raw_end,
+                      uint64_t dev_begin, uint64_t dev_end);
+    // A whole-buffer free: erase intersecting records, then clear every record
+    // and bump the epoch (the freed range may be reused by a new allocation).
+    void notify_free(const struct ggml_backend_buffer * buffer, uint64_t raw_begin, uint64_t raw_end,
+                     uint64_t dev_begin, uint64_t dev_end);
+
+  private:
+    mutable std::mutex                 mu;
+    std::vector<gaudi_dispatch_state *> states;
 };
 
 }  // namespace ggml::gaudi
@@ -332,15 +330,15 @@ void gaudi_context_release(ggml::gaudi::gaudi_arena & ar);
 // D6: the quantized-activation cache lifecycle (all on the owning context's
 // dispatch state; D17 moved the cache off file scope).
 //   gaudi_quant_cache_graph_entry: called at every backend graph_compute
-//     entry. With GGML_GAUDI_D6_ACROSS_SPLITS off it drops every record (the
-//     shipped per-graph reset: a tensor pointer identifies its value only
-//     inside one graph_compute). With the knob on it keeps the records across
-//     the Gaudi splits of one decode token.
-//   gaudi_quant_cache_clear: drop every record (pass-cache replay hit, token
-//     boundary).
+//     entry. With GGML_GAUDI_D6_ACROSS_SPLITS off it drops every record and
+//     bumps the epoch (the shipped per-graph reset). With the knob on it keeps
+//     same-epoch records across the Gaudi splits of one decode token and drops
+//     stale-epoch records; fuse_seen is reset per graph in both modes.
+//   gaudi_quant_cache_clear: drop every record and bump the epoch (pass-cache
+//     replay hit, token boundary, context teardown).
 //   gaudi_quant_cache_invalidate: an op dispatched with `dst` as its output;
-//     drop the records anchored on that tensor object (no-op with the knob
-//     off, preserving the shipped single-entry semantics exactly).
+//     erase records anchored on that tensor's root or whose activation/plane
+//     ranges overlap the written range (no-op when the cache is empty).
 void gaudi_quant_cache_graph_entry(ggml::gaudi::gaudi_dispatch_state & state);
 void gaudi_quant_cache_clear(ggml::gaudi::gaudi_dispatch_state & state);
 void gaudi_quant_cache_invalidate(ggml::gaudi::gaudi_dispatch_state & state, const struct ggml_tensor * x);

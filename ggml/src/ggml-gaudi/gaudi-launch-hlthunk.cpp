@@ -3074,6 +3074,7 @@ class hlthunk_launcher final : public launcher {
         }
         const auto it = scratch_.find(key);
         if (it != scratch_.end()) {
+            note_scratch_handout(it->second.va, bytes);
             return it->second.va;
         }
         // h900: a bump arena, not one allocation per distinct size.
@@ -3094,6 +3095,7 @@ class hlthunk_launcher final : public launcher {
                 const uint64_t va = a.va + a.used;
                 a.used += need;
                 scratch_[key] = scratch_alloc{ 0, va, nullptr };
+                note_scratch_handout(va, bytes);
                 return va;
             }
         }
@@ -3122,6 +3124,7 @@ class hlthunk_launcher final : public launcher {
         a.used            = need;
         scratch_arenas_.push_back(a);
         scratch_[key] = scratch_alloc{ 0, va, nullptr };
+        note_scratch_handout(va, bytes);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: scratch %zu B -> key 0x%llx va 0x%llx (%zu KiB arena, %zu total)\n", bytes,
                           (unsigned long long) key, (unsigned long long) va, cap >> 10, scratch_arenas_.size());

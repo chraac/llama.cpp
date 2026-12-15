@@ -660,35 +660,13 @@ uint64_t gaudi_desc_addr(const ggml_tensor * t, int fd) {
 // (gaudi-ops.h); nothing here is file-scope mutable state any more.
 namespace {
 
-using ggml::gaudi::fuse_seen_t;
 using ggml::gaudi::quant_cache_entry;
-
-// Inner key of the D6 map: the fields that pick the quantizer body.
-using quant_cache_ikey = std::tuple<uint32_t, uint32_t, bool>;
 
 bool quant_cache_on() {
     // default ON; "0" is the same-binary A/B (env_on would treat "0" as on).
     // h1327: a plain member read (the value is loaded once with the other
     // knobs); this sits on the per-MUL_MAT path.
     return ops_knobs::instance().d6();
-}
-
-// The D6 lookup: a record for this activation and quantizer variant whose
-// plane VA is live. Returns false when absent; `out` receives the entry.
-bool quant_cache_find(const ggml::gaudi::gaudi_dispatch_state & state, const ggml_tensor * x, uint32_t k,
-                      uint32_t n_tok, bool affine, const quant_cache_entry ** out) {
-    const auto it = state.quant_cache.find(x);
-    if (it == state.quant_cache.end()) {
-        return false;
-    }
-    const auto e = it->second.find(quant_cache_ikey{ k, n_tok, affine });
-    if (e == it->second.end() || e->second.x_q == 0) {
-        return false;
-    }
-    if (out != nullptr) {
-        *out = &e->second;
-    }
-    return true;
 }
 
 // h31 item 0: h30's hanging form, as a probe. GGML_GAUDI_D6_SLOT=1 gives the
@@ -739,23 +717,12 @@ uint64_t quant_cache_slot(ggml::gaudi::launcher & l, size_t xq_bytes, size_t xd_
     return slot;
 }
 
-// h1359: two records alias when any of their scratch plane VAs coincide. The
-// launcher's scratch() bump-arena hands each distinct byte size its own
-// page-aligned range, so equal addresses mean the same plane was overwritten.
-bool quant_planes_alias(const quant_cache_entry & a, const quant_cache_entry & b) {
-    const uint64_t av[3] = { a.x_q, a.x_d, a.x_s };
-    const uint64_t bv[3] = { b.x_q, b.x_d, b.x_s };
-    for (int i = 0; i < 3; ++i) {
-        for (int j = 0; j < 3; ++j) {
-            if (av[i] != 0 && av[i] == bv[j]) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
+// h1359: store a fresh D6 record. The planes are range-snapshotted (including
+// the packed blk128 plane), the activation snapshot is taken inside the cache,
+// and the launcher scratch-handout generation of each plane is recorded so a
+// later non-D6 scratch user cannot silently reuse a cached plane range.
 void quant_cache_store(ggml::gaudi::gaudi_dispatch_state & state,
+                       ggml::gaudi::launcher &               l,
                        const ggml_tensor *                   x,
                        uint32_t                              k,
                        uint32_t                              n_tok,
@@ -763,47 +730,21 @@ void quant_cache_store(ggml::gaudi::gaudi_dispatch_state & state,
                        uint64_t                              x_q,
                        uint64_t                              x_d,
                        uint64_t                              x_s,
-                       uint64_t                              x_q_blk) {
-    const quant_cache_ikey key{ k, n_tok, affine };
-    if (!ops_knobs::instance().d6_across_splits()) {
-        // Shipped single-entry form: a new activation replaces the record.
-        state.quant_cache.clear();
-        state.quant_cache[x][key] = quant_cache_entry{ x_q, x_d, x_s, x_q_blk };
-        return;
-    }
-    // h1359: x_q/x_d ride the launcher's per-size scratch low half
-    // (l.scratch(2 * xq_bytes)); two activations sharing a byte size share
-    // those addresses, so a record for Y must evict any other record whose
-    // planes alias Y's. The packed blk128 plane is per-activation
-    // (state.blk128_act) and does not alias.
-    const quant_cache_entry fresh{ x_q, x_d, x_s, x_q_blk };
-    for (auto ox = state.quant_cache.begin(); ox != state.quant_cache.end();) {
-        auto & inner = ox->second;
-        for (auto oe = inner.begin(); oe != inner.end();) {
-            const bool self = ox->first == x && oe->first == key;
-            if (!self && quant_planes_alias(oe->second, fresh)) {
-                oe = inner.erase(oe);
-            } else {
-                ++oe;
-            }
-        }
-        if (inner.empty()) {
-            ox = state.quant_cache.erase(ox);
-        } else {
-            ++ox;
-        }
-    }
-    quant_cache_entry & e = state.quant_cache[x][key];
-    // A natural quantizer (x_q_blk == 0) must not drop a packed plane the same
-    // activation already carries: the pack producer writes x_q/x_d
-    // bit-identical to quantize_q8_1, and the plane is still this activation's
-    // value (a producer rewrite erases the record; a natural quantizer does
-    // not touch the plane).
-    const uint64_t keep_blk = e.x_q_blk;
-    e.x_q                   = x_q;
-    e.x_d                   = x_d;
-    e.x_s                   = x_s;
-    e.x_q_blk               = x_q_blk != 0 ? x_q_blk : keep_blk;
+                       uint64_t                              x_q_blk,
+                       uint64_t                              x_dev_addr,
+                       uint64_t                              x_dev_bytes) {
+    const size_t        nb       = (size_t) k / 32;
+    const size_t        xq_bytes = (size_t) k * n_tok;
+    const size_t        xd_bytes = nb * n_tok * sizeof(float);
+    const size_t        xb_bytes = nb * 1024 * n_tok;
+    quant_cache_entry   fresh;
+    fresh.x_q     = ggml::gaudi::quant_make_plane(x_q, xq_bytes, &l);
+    fresh.x_d     = ggml::gaudi::quant_make_plane(x_d, xd_bytes, &l);
+    fresh.x_s     = x_s != 0 ? ggml::gaudi::quant_make_plane(x_s, xd_bytes, &l) : ggml::gaudi::quant_plane{};
+    fresh.x_q_blk = x_q_blk != 0 ? ggml::gaudi::quant_make_arena_plane(x_q_blk, xb_bytes) :
+                                   ggml::gaudi::quant_plane{};
+    state.quant_cache.store(x, k, n_tok, affine, fresh, x_dev_addr, x_dev_bytes,
+                            ops_knobs::instance().d6_across_splits());
 }
 
 // The planes ride the quantizer's existing size-keyed scratch() buffer, low
@@ -824,36 +765,103 @@ void quant_cache_store(ggml::gaudi::gaudi_dispatch_state & state,
 }  // namespace
 
 void gaudi_quant_cache_graph_entry(ggml::gaudi::gaudi_dispatch_state & state) {
-    // h1359 Item 0(b): with D6_ACROSS_SPLITS on the records persist across the
-    // Gaudi splits of one decode token (see the D6 comment above); the shipped
-    // form drops them at every graph_compute entry.
-    if (ops_knobs::instance().d6_across_splits()) {
-        return;
-    }
-    state.quant_cache.clear();
-    state.fuse_seen = fuse_seen_t{};  // h1353: per-graph like the D6 key
+    // Knob off: the shipped per-graph reset (clear + epoch bump). Knob on:
+    // keep same-epoch records across splits, prune stale epochs. fuse_seen is
+    // per-graph in both modes (the h1359 early return left a stale record).
+    state.quant_cache.graph_entry(ops_knobs::instance().d6_across_splits());
 }
 
 void gaudi_quant_cache_clear(ggml::gaudi::gaudi_dispatch_state & state) {
     // The buffers a record names are the launcher's / the activation plane's
-    // and survive; only the host-side records are dropped.
-    state.quant_cache.clear();
-    state.fuse_seen = fuse_seen_t{};
+    // and survive; only the host-side records are dropped. The epoch bump
+    // invalidates anything already holding a snapshot.
+    state.quant_cache.clear_and_bump();
 }
 
-void gaudi_quant_cache_invalidate(ggml::gaudi::gaudi_dispatch_state & state, const ggml_tensor * x) {
-    if (!ops_knobs::instance().d6_across_splits()) {
-        return;  // shipped form: the per-graph_compute reset is the only rule
+void gaudi_quant_cache_invalidate(ggml::gaudi::gaudi_dispatch_state & state, const ggml_tensor * dst) {
+    if (dst == nullptr) {
+        return;
     }
-    // This op wrote `x` (its producer dispatched): any record anchored on the
-    // tensor object describes the old value. Generic over every claimed op's
-    // dst, so a producer that is not a GEMV (RMS_NORM, MUL, ...) is covered
-    // without a per-op list.
-    state.quant_cache.erase(x);
-    if (state.fuse_seen.x == x) {
-        state.fuse_seen = fuse_seen_t{};
+    // This op wrote `dst` (its producer dispatched): erase every record based
+    // on dst's root or whose activation/plane byte ranges overlap the written
+    // range. Generic over every claimed op's dst, so a producer that is not a
+    // GEMV (RMS_NORM, MUL, ...) is covered without a per-op list; views and
+    // base tensors alias through the root/range test.
+    ggml::gaudi::quant_write_event ev;
+    ev.tensor = dst;
+    const ggml_tensor * root = ggml::gaudi::quant_root_tensor(dst);
+    ev.buffer                = root != nullptr ? root->buffer : dst->buffer;
+    const uint64_t raw       = (uint64_t) (uintptr_t) dst->data;
+    const size_t   nbytes    = ggml_nbytes(dst);
+    if (raw != 0 && nbytes != 0) {
+        ev.raw = ggml::gaudi::quant_byte_range{ raw, raw + (uint64_t) nbytes };
+        const bool host_buf = ev.buffer != nullptr && ggml_backend_buffer_is_host(ev.buffer);
+        if (!host_buf) {
+            ev.dev = ev.raw;
+        }
+    }
+    state.quant_cache.invalidate_write(ev);
+}
+
+// D6 invalidation hub: the device object owns one and every Gaudi context on
+// the device attaches its dispatch state. Buffer vtable writes/frees fan out
+// to every attached state through the state's own quant_cache lock.
+namespace ggml::gaudi {
+void gaudi_dispatch_hub::attach(gaudi_dispatch_state & state) {
+    std::lock_guard<std::mutex> lock(mu);
+    states.push_back(&state);
+}
+
+void gaudi_dispatch_hub::detach(gaudi_dispatch_state & state) {
+    std::lock_guard<std::mutex> lock(mu);
+    states.erase(std::remove(states.begin(), states.end(), &state), states.end());
+}
+
+void gaudi_dispatch_hub::notify_write(const quant_write_event & ev) {
+    std::lock_guard<std::mutex> lock(mu);
+    for (gaudi_dispatch_state * s : states) {
+        if (s != nullptr) {
+            s->quant_cache.invalidate_write(ev);
+        }
     }
 }
+
+void gaudi_dispatch_hub::notify_clear(const struct ggml_backend_buffer * buffer, uint64_t raw_begin,
+                                      uint64_t raw_end, uint64_t dev_begin, uint64_t dev_end) {
+    quant_byte_range raw;
+    quant_byte_range dev;
+    if (raw_begin != 0 && raw_end > raw_begin) {
+        raw = quant_byte_range{ raw_begin, raw_end };
+    }
+    if (dev_begin != 0 && dev_end > dev_begin) {
+        dev = quant_byte_range{ dev_begin, dev_end };
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    for (gaudi_dispatch_state * s : states) {
+        if (s != nullptr) {
+            s->quant_cache.invalidate_buffer(buffer, raw, dev, /*free_epoch*/ false);
+        }
+    }
+}
+
+void gaudi_dispatch_hub::notify_free(const struct ggml_backend_buffer * buffer, uint64_t raw_begin,
+                                     uint64_t raw_end, uint64_t dev_begin, uint64_t dev_end) {
+    quant_byte_range raw;
+    quant_byte_range dev;
+    if (raw_begin != 0 && raw_end > raw_begin) {
+        raw = quant_byte_range{ raw_begin, raw_end };
+    }
+    if (dev_begin != 0 && dev_end > dev_begin) {
+        dev = quant_byte_range{ dev_begin, dev_end };
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    for (gaudi_dispatch_state * s : states) {
+        if (s != nullptr) {
+            s->quant_cache.invalidate_buffer(buffer, raw, dev, /*free_epoch*/ true);
+        }
+    }
+}
+}  // namespace ggml::gaudi
 
 // ---------------------------------------------------------------------------
 // D4 — gate and up as one GEMV launch
@@ -4043,18 +4051,15 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 // The chain's D6 test on this activation: a second consumer of
                 // one another GEMV already quantized. The fused route publishes
                 // nothing, so it is asked of fuse_seen (see its declaration).
-                const bool d6_would_hit = quant_cache_on() && state.fuse_seen.x == x && state.fuse_seen.k == k &&
-                                          state.fuse_seen.n_tok == n_tok && state.fuse_seen.affine == affine;
+                const bool d6_would_hit =
+                    quant_cache_on() && state.quant_cache.fuse_would_hit(x, k, n_tok, affine);
                 fprintf(stderr,
                         "ggml-gaudi: q4 trace: launching FUSED gemv (k %u, n %u, items %u, plane %zu B, kernel %s, "
                         "d6_would_hit %d, slot %u)\n",
                         k, n, items, plane_dim0, d.kernel_name, (int) d6_would_hit, slot);
             }
             if (quant_cache_on()) {
-                state.fuse_seen.x      = x;
-                state.fuse_seen.k      = k;
-                state.fuse_seen.n_tok  = n_tok;
-                state.fuse_seen.affine = affine;
+                state.quant_cache.fuse_note(x, k, n_tok, affine);
             }
             trace_q4_launch(d.kernel_name, k, n, n_tok, items);
             const int rc = l.launch(d);
@@ -4087,17 +4092,21 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
 
         // D6: one quantize per distinct activation. `build_lora_mm`
         // hands the same `cur` to wq/wk/wv and gate/up, so a layer
-        // emits 7 quantizer launches for 4 activations. Reuse the
-        // cached planes when the activation object repeats; see the
-        // cache's comment at the top of the file for why pointer
-        // identity is the sound key.
-        const ggml::gaudi::quant_cache_entry * d6_ent = nullptr;
-        const bool d6_hit = quant_cache_on() && quant_cache_find(state, x, k, n_tok, affine, &d6_ent);
-        uint64_t   x_q = 0, x_d = 0, x_s = 0;
+        // emits 7 quantizer launches for 4 activations. The lookup
+        // re-validates the store-time activation snapshot (object,
+        // root, buffer, ranges, type, extents, strides, view offset,
+        // epoch) and each plane's scratch-handout generation; any
+        // mismatch erases the record and misses.
+        const uint64_t x_dev_addr  = gaudi_tensor_addr(x, l.device_fd());
+        const uint64_t x_dev_bytes = (uint64_t) ggml_nbytes(x);
+        quant_cache_entry d6_ent;
+        const bool d6_hit = quant_cache_on() &&
+                            state.quant_cache.lookup(x, k, n_tok, affine, x_dev_addr, x_dev_bytes, &l, &d6_ent);
+        uint64_t x_q = 0, x_d = 0, x_s = 0;
         if (d6_hit) {
-            x_q = d6_ent->x_q;
-            x_d = d6_ent->x_d;
-            x_s = d6_ent->x_s;
+            x_q = d6_ent.x_q.va();
+            x_d = d6_ent.x_d.va();
+            x_s = d6_ent.x_s.va();
             ggml::gaudi::timing::get().quant_hits++;
         } else {
             // h1044 (instrument only -- reads the same state that
@@ -4114,16 +4123,15 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             //   (d) cls 3: none of the above (x matches but no
             //       plane -- should stay 0).
             {
-                const auto cite        = state.quant_cache.find(x);
-                const bool same_tensor = cite != state.quant_cache.end() && !cite->second.empty();
-                const bool have_record = same_tensor && cite->second.begin()->second.x_q != 0;
+                const ggml::gaudi::quant_cache_probe p = state.quant_cache.probe(x);
+                const bool same_tensor = p.same_tensor;
+                const bool have_record = p.have_record;
                 const int  cls         = !quant_cache_on()          ? 2 :
                                          (same_tensor && have_record) ? 0 :
                                          !same_tensor                ? 1 :
                                                                        3;
-                const quant_cache_ikey held = same_tensor ? cite->second.begin()->first : quant_cache_ikey{ 0, 0, false };
-                ggml::gaudi::timing::get().note_quant_miss(cls, k, n_tok, affine, !have_record, std::get<0>(held),
-                                                           std::get<1>(held), std::get<2>(held));
+                ggml::gaudi::timing::get().note_quant_miss(cls, k, n_tok, affine, !have_record, p.k, p.n_tok,
+                                                           p.affine);
             }
             // h31 item 0 probe: h30's own-allocation form behind a
             // knob (it hangs under -nkvo 1; the shipped path below
@@ -4191,7 +4199,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // this activation's GEMVs read it.
         uint64_t x_q_blk = 0;
         if (q4_blk128) {
-            x_q_blk = d6_hit ? d6_ent->x_q_blk :
+            x_q_blk = d6_hit ? d6_ent.x_q_blk.va() :
                                ggml::gaudi::gaudi_q4_0_blk128_plane(state, l.device_fd(), k, n_tok, x);
         }
         if (skip_quant && trace && !d6_hit) {
@@ -4269,7 +4277,8 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 // h270: the record knows whether the packed plane exists, so a
                 // q/k/v trio (one activation) re-reads this exact buffer
                 // instead of launching a producer.
-                quant_cache_store(state, x, k, n_tok, affine, x_q, x_d, x_s, quant_pack ? x_q_blk : 0);
+                quant_cache_store(state, l, x, k, n_tok, affine, x_q, x_d, x_s, quant_pack ? x_q_blk : 0, x_dev_addr,
+                                  x_dev_bytes);
             }
         }
 
@@ -4356,10 +4365,21 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // 1 MiB buckets: a handful of sizes instead of one per shape.
         const size_t   partials_bytes =
             split_k ? (((size_t) n * n_tok * split_s * sizeof(float)) + 0xFFFFF) & ~(size_t) 0xFFFFF : 0;
-        const uint64_t partials_va = partials_bytes != 0 ? l.scratch(partials_bytes) : 0;
-        const bool     use_splitk  = split_k && partials_va != 0;
+        uint64_t partials_va = partials_bytes != 0 ? l.scratch(partials_bytes) : 0;
+        bool     use_splitk  = split_k && partials_va != 0;
+        if (use_splitk && quant_cache_on() &&
+            state.quant_cache.range_overlaps_planes(x, k, n_tok, affine, partials_va, partials_va + partials_bytes)) {
+            // The split-K partials scratch request returned a range that
+            // aliases one of the cached/just-stored activation planes. Skip
+            // split-K for this op rather than overwriting the planes it reads;
+            // the handout itself already bumped that range's scratch
+            // generation, so the D6 record is invalidated for future lookups.
+            partials_va = 0;
+            use_splitk  = false;
+        }
         if (split_k && !use_splitk) {
-            GGML_LOG_WARN("ggml-gaudi: q8: split-K scratch unavailable, using the split-1 kernel\n");
+            GGML_LOG_WARN("ggml-gaudi: q8: split-K scratch unavailable or aliases D6 planes, using the split-1 "
+                          "kernel\n");
         }
 
         // Probe seam: a Q4_0 kernel variant can be A/B'd through the
@@ -5091,9 +5111,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
         return false;
     }
     // h1359 Item 0(b): this op writes `dst`, so any D6 record anchored on that
-    // tensor object describes the old value. No-op unless
-    // GGML_GAUDI_D6_ACROSS_SPLITS is on (the shipped cache is dropped at every
-    // graph_compute entry instead).
+    // tensor's root or whose activation/plane range overlaps the written range
+    // describes stale bytes. Buffer set_tensor/memset/clear/free hooks cover
+    // host and CPU-split writes; this covers every claimed op's output.
     gaudi_quant_cache_invalidate(state, dst);
     // h31 item 0: the extra-allocation probe (GGML_GAUDI_ALLOC_PROBE), fired by
     // op name so the same build can price construct / first / matmul / norm.

@@ -357,6 +357,7 @@ class mock_launcher : public launcher {
     uint64_t scratch_keyed(uint64_t key, size_t bytes) {
         const auto it = scratch_.find(key);
         if (it != scratch_.end()) {
+            note_scratch_handout(it->second.va, bytes);
             return it->second.va;
         }
         const uint64_t handle = hlthunk_device_memory_alloc(fd_, bytes, 0, true, false);
@@ -366,6 +367,7 @@ class mock_launcher : public launcher {
             return 0;
         }
         scratch_[key] = scratch_alloc{ handle, va };
+        note_scratch_handout(va, bytes);
         return va;
     }
 

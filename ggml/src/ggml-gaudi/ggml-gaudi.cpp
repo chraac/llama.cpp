@@ -350,6 +350,11 @@ static ggml::gaudi::scal_operands * ggml_gaudi_device_scal(int32_t device);
 // numbers as ggml_backend_dev get_memory (scal pool when available, else the
 // device's usable DRAM), defined after the device object.
 static void ggml_gaudi_device_memory(int fd, size_t * free_bytes, size_t * total_bytes);
+// D6 invalidation hub: one per device impl (defined after the device object),
+// borrowed by Gaudi buffers and attached to by backend contexts. A host buffer
+// has no owning device, so it notifies every device's hub.
+static ggml::gaudi::gaudi_dispatch_hub * ggml_gaudi_device_hub(int32_t device);
+static std::vector<ggml::gaudi::gaudi_dispatch_hub *> ggml_gaudi_device_hubs_all();
 
 struct ggml_backend_gaudi_buffer_impl {
     const int      fd;
@@ -367,18 +372,76 @@ struct ggml_backend_gaudi_buffer_impl {
     // shipped (seam-off) buffer takes the hlthunk handle path below verbatim.
     ggml::gaudi::scal_operands * const scal_ops;
     void * const                       scal_buff;
+    // D6 invalidation hubs this buffer reports set_tensor/memset_tensor/clear/
+    // free_buffer writes to: the owning device's hub for device buffers, every
+    // device's hub for the stateless host buffer type.
+    std::vector<ggml::gaudi::gaudi_dispatch_hub *> hubs;
 
     ggml_backend_gaudi_buffer_impl(int fd, uint64_t handle, uint64_t base, bool host,
                                    ggml::gaudi::gaudi_arena * arena = nullptr,
                                    ggml::gaudi::scal_operands * scal_ops = nullptr,
-                                   void *                       scal_buff = nullptr) :
+                                   void *                       scal_buff = nullptr,
+                                   std::vector<ggml::gaudi::gaudi_dispatch_hub *> hubs = {}) :
         fd(fd),
         handle(handle),
         base(base),
         host(host),
         arena(arena),
         scal_ops(scal_ops),
-        scal_buff(scal_buff) {}
+        scal_buff(scal_buff),
+        hubs(std::move(hubs)) {}
+
+    void notify_tensor_write(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, size_t offset,
+                             size_t size) {
+        if (hubs.empty() || tensor == nullptr || tensor->data == nullptr || size == 0) {
+            return;
+        }
+        ggml::gaudi::quant_write_event ev;
+        ev.tensor = tensor;
+        ev.buffer = buffer;
+        const uint64_t begin = (uint64_t) (uintptr_t) ((const char *) tensor->data + offset);
+        ev.raw = ggml::gaudi::quant_byte_range{ begin, begin + (uint64_t) size };
+        if (!host) {
+            ev.dev = ev.raw;
+        }
+        for (auto * h : hubs) {
+            if (h != nullptr) {
+                h->notify_write(ev);
+            }
+        }
+    }
+
+    void notify_buffer_clear(ggml_backend_buffer_t buffer) {
+        if (hubs.empty()) {
+            return;
+        }
+        const uint64_t raw_begin = base;
+        const uint64_t raw_end   = base + buffer->size;
+        const uint64_t dev_begin = host ? 0 : raw_begin;
+        const uint64_t dev_end   = host ? 0 : raw_end;
+        for (auto * h : hubs) {
+            if (h != nullptr) {
+                h->notify_clear((const struct ggml_backend_buffer *) buffer, raw_begin, raw_end, dev_begin,
+                                dev_end);
+            }
+        }
+    }
+
+    void notify_buffer_free(ggml_backend_buffer_t buffer) {
+        if (hubs.empty()) {
+            return;
+        }
+        const uint64_t raw_begin = base;
+        const uint64_t raw_end   = base + buffer->size;
+        const uint64_t dev_begin = host ? 0 : raw_begin;
+        const uint64_t dev_end   = host ? 0 : raw_end;
+        for (auto * h : hubs) {
+            if (h != nullptr) {
+                h->notify_free((const struct ggml_backend_buffer *) buffer, raw_begin, raw_end, dev_begin,
+                               dev_end);
+            }
+        }
+    }
 
     ~ggml_backend_gaudi_buffer_impl() {
         if (host) {
@@ -409,12 +472,16 @@ struct ggml_backend_gaudi_buffer_impl {
     }
 
     static void free_buffer(ggml_backend_buffer_t buffer) {
+        // D6: a freed buffer's activation/plane ranges and the tensor objects
+        // it held are gone; invalidate every record anchored on/overlapping it
+        // and bump the epoch before the memory is released.
+        auto * impl = from_buffer(buffer);
+        impl->notify_buffer_free(buffer);
         // D17: release the repack planes this buffer's tensors own, then retry
         // the arena release — the model buffers are usually freed after the
         // backend context, so this is the point where the arena's last
         // references go. The extras are owned by this buffer (init_tensor), so
         // every entry here belongs to this buffer's tensors.
-        auto * impl = from_buffer(buffer);
         if (!impl->host && impl->arena != nullptr) {
             for (auto & ex : impl->extras) {
                 gaudi_repack_extra_clear(*impl->arena, *ex);
@@ -460,6 +527,8 @@ struct ggml_backend_gaudi_buffer_impl {
                               size_t                size) {
         // S20: a deferred pass may still be reading or writing this range
         ggml::gaudi::launcher_drain_for_range((uint64_t) tensor->data + offset, size);
+        // D6: a written range invalidates cached activations/planes it touches.
+        from_buffer(buffer)->notify_tensor_write(buffer, tensor, offset, size);
         if (from_buffer(buffer)->host) {
             memset((char *) tensor->data + offset, value, size);
         } else {
@@ -481,6 +550,9 @@ struct ggml_backend_gaudi_buffer_impl {
         // S20: the host is about to overwrite this range; a deferred pass that
         // still touches it must finish first (see launcher_drain_for_range).
         ggml::gaudi::launcher_drain_for_range((uint64_t) tensor->data + offset, size);
+        // D6: graph-input leaves and CPU-split writes arrive through this
+        // vtable; invalidate any cached activation/plane range they touch.
+        from_buffer(buffer)->notify_tensor_write(buffer, tensor, offset, size);
         if (from_buffer(buffer)->host) {
             memcpy((char *) tensor->data + offset, data, size);
         } else {
@@ -560,6 +632,8 @@ struct ggml_backend_gaudi_buffer_impl {
         ggml_backend_gaudi_buffer_impl * ctx = from_buffer(buffer);
         // S20: the whole buffer is about to be rewritten on the host
         ggml::gaudi::launcher_drain_for_range(ctx->base, buffer->size);
+        // D6: a clear rewrites the whole buffer range.
+        ctx->notify_buffer_clear(buffer);
 
         if (ctx->host) {
             memset((void *) (uintptr_t) ctx->base, value, buffer->size);
@@ -688,10 +762,14 @@ struct ggml_backend_gaudi_buffer_type_impl {
                           (unsigned long long) base);
         }
 
+        std::vector<ggml::gaudi::gaudi_dispatch_hub *> dev_hubs;
+        if (auto * h = ggml_gaudi_device_hub(type->device)) {
+            dev_hubs.push_back(h);
+        }
         return ggml_backend_buffer_init(buft, ggml_backend_gaudi_buffer_impl::iface,
                                         new ggml_backend_gaudi_buffer_impl(
                                             fd, handle, base, false, ggml_gaudi_device_repack(type->device), scal,
-                                            scal_buff),
+                                            scal_buff, std::move(dev_hubs)),
                                         size);
     }
 
@@ -763,7 +841,9 @@ struct ggml_backend_gaudi_host_buffer_type {
 
         return ggml_backend_buffer_init(
             buft, ggml_backend_gaudi_buffer_impl::iface,
-            new ggml_backend_gaudi_buffer_impl(/*fd*/ -1, /*handle*/ 0, (uint64_t) host_ptr, true), size);
+            new ggml_backend_gaudi_buffer_impl(/*fd*/ -1, /*handle*/ 0, (uint64_t) host_ptr, true, nullptr, nullptr,
+                                               nullptr, ggml_gaudi_device_hubs_all()),
+            size);
     }
 
     static size_t get_alignment(ggml_backend_buffer_type_t buft) {
@@ -1148,6 +1228,10 @@ struct ggml_backend_gaudi_context {
     // process-lifetime). `dispatch.arena` below points at the same object for
     // the descriptor builders.
     ggml::gaudi::gaudi_arena *                   arena;
+    // D6: the owning device's invalidation hub (borrowed; device process-
+    // lifetime). Attached in the constructor, detached in free() before the
+    // dispatch state is destroyed.
+    ggml::gaudi::gaudi_dispatch_hub *            hub;
 #if defined(GGML_GAUDI_PROFILING)
     // h499: CPU-split inter-call gap bookkeeping (see split_gap_state above).
     split_gap_state                              split_gap;
@@ -1164,6 +1248,7 @@ struct ggml_backend_gaudi_context {
         launcher(ggml::gaudi::create_launcher(ggml::gaudi::launch_mode::AUTO, ggml_gaudi_device_fd(device))),
         dispatch(),
         arena(ggml_gaudi_device_repack(device)),
+        hub(ggml_gaudi_device_hub(device)),
         backend(ggml_backend{ /* .guid      = */ ggml_backend_gaudi_guid(),
                               /* .interface = */ iface,
                               /* .device    = */ ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device),
@@ -1174,6 +1259,11 @@ struct ggml_backend_gaudi_context {
         dispatch.arena = arena;
         if (arena != nullptr) {
             gaudi_context_acquire(*arena);
+        }
+        // D6: the device's buffer hooks invalidate this context's cache on
+        // host/CPU writes and buffer frees.
+        if (hub != nullptr) {
+            hub->attach(dispatch);
         }
         // h1327: build the process knob tables here, at device init, instead of
         // on the first node the graph computes (or the first op, for the ops
@@ -1216,6 +1306,13 @@ struct ggml_backend_gaudi_context {
         if (ctx->launcher) {
             ctx->launcher->synchronize();
         }
+
+        // D6: detach from the device hub first, then drop every record and
+        // bump the epoch before the dispatch state is destroyed.
+        if (ctx->hub != nullptr) {
+            ctx->hub->detach(ctx->dispatch);
+        }
+        gaudi_quant_cache_clear(ctx->dispatch);
 
         ctx->dispatch.blk128_act.clear();
         ctx->dispatch.scalar_f32.clear();
@@ -1648,6 +1745,9 @@ struct ggml_backend_gaudi_device_impl {
     // per-tensor repack entries, whose release mutates its counters). Replaces
     // the old file-scope map<int, repack_arena> + mutex.
     ggml::gaudi::gaudi_arena repack;
+    // D6: this device's invalidation hub; backend contexts attach their
+    // dispatch state and the Gaudi buffer vtables notify writes/frees.
+    ggml::gaudi::gaudi_dispatch_hub hub;
     ggml_backend_device dev;  // handed out as a non-const handle, so not const
 
     // constructor helpers (static: no members touched)
@@ -3100,6 +3200,26 @@ static ggml::gaudi::scal_operands * ggml_gaudi_device_scal(int32_t device) {
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device);
 
     return dev != nullptr ? ggml_backend_gaudi_device_impl::from_dev(dev)->scal_ops.get() : nullptr;
+}
+
+// D6: the device's invalidation hub (one per device object; process-lifetime).
+static ggml::gaudi::gaudi_dispatch_hub * ggml_gaudi_device_hub(int32_t device) {
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device);
+
+    return dev != nullptr ? &ggml_backend_gaudi_device_impl::from_dev(dev)->hub : nullptr;
+}
+
+// The Gaudi host buffer type is a stateless singleton with no device of its
+// own, so a host-buffer write/free notifies every device's hub.
+static std::vector<ggml::gaudi::gaudi_dispatch_hub *> ggml_gaudi_device_hubs_all() {
+    std::vector<ggml::gaudi::gaudi_dispatch_hub *> hubs;
+    const int32_t                                  n = ggml_gaudi_info().device_count;
+    for (int32_t i = 0; i < n; ++i) {
+        if (auto * h = ggml_gaudi_device_hub(i)) {
+            hubs.push_back(h);
+        }
+    }
+    return hubs;
 }
 
 // h272: proc-address form of the device fd, for the recreate driver. The fd is

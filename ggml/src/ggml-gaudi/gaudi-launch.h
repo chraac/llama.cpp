@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -317,6 +318,49 @@ class launcher {
         return scratch(bytes);
     }
 
+    // D6 scratch-range tracking. Every scratch()/scratch_slot() implementation
+    // calls note_scratch_handout(va, bytes) for the range it returns (including
+    // the cached-hit path). scratch_range_generation() folds the per-range
+    // handout counters of every tracked range overlapping [va, va + bytes); a
+    // cached quantizer plane records this at store time and re-checks it on
+    // every lookup, so a later non-D6 scratch user that reuses the same range
+    // invalidates the record instead of silently overwriting its plane.
+    void note_scratch_handout(uint64_t va, size_t bytes) {
+        if (va == 0 || bytes == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scratch_track_mu_);
+        for (auto & t : scratch_track_) {
+            if (t.va == va) {
+                t.generation++;
+                if (bytes > t.bytes) {
+                    t.bytes = bytes;
+                }
+                return;
+            }
+        }
+        scratch_track_.push_back(scratch_track{ va, (uint64_t) bytes, 1 });
+    }
+
+    uint64_t scratch_range_generation(uint64_t va, size_t bytes) const {
+        if (va == 0 || bytes == 0) {
+            return 0;
+        }
+        const uint64_t end = va + (uint64_t) bytes;
+        if (end <= va) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(scratch_track_mu_);
+        uint64_t                    sig = 0;
+        for (const auto & t : scratch_track_) {
+            if (t.va < end && va < t.va + t.bytes) {
+                // Sum of per-range generations: any increment changes the sum.
+                sig += t.generation * 0x9E3779B97F4A7C15ull;
+            }
+        }
+        return sig;
+    }
+
     // h31 item 0 probe: allocate ONE extra launcher buffer of `bytes` and never
     // use it, at the point named by GGML_GAUDI_ALLOC_PROBE. Prices the -nkvo 1
     // trap: is any extra device allocation fatal, or only one made while a pass
@@ -440,6 +484,15 @@ class launcher {
 
     // mock: dump recorded launches for debugging
     virtual void debug_dump() {}
+
+  private:
+    struct scratch_track {
+        uint64_t va         = 0;
+        uint64_t bytes      = 0;
+        uint64_t generation = 0;
+    };
+    mutable std::mutex         scratch_track_mu_;
+    std::vector<scratch_track> scratch_track_;
 };
 
 // ---------------------------------------------------------------------------
