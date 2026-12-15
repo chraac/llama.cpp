@@ -45,11 +45,12 @@ class ops_knobs {
     // D6: the cross-op quantized-activation cache. Default ON; exactly "0" is
     // the same-binary A/B.
     bool d6() const { return d6_; }
-    // h1359 Item 0(b): D6_ACROSS_SPLITS: opt-in, default OFF. With it on the
-    // D6 records persist across the Gaudi graph_compute splits of one decode
-    // token (27B decode = 257 splits) and are dropped per activation by the
-    // producer op's dispatch, on a pass-cache replay hit, and at the token
-    // boundary (get_tensor_async); with it off the shipped single-entry
+    // h1359 Item 0(b): D6_ACROSS_SPLITS: default ON; exactly "0" is the
+    // same-binary A/B. The D6 records persist across the Gaudi graph_compute
+    // splits of one decode token (27B decode = 257 splits) and are dropped per
+    // activation by the producer op's dispatch, on a pass-cache replay hit, on
+    // host writes/buffer frees (the invalidation hub), and at the token
+    // boundary (get_tensor_async); with it off the single-entry
     // per-graph_compute reset runs unchanged. Read once in the constructor.
     bool d6_across_splits() const { return d6_across_splits_; }
     // D6_SLOT: probe slot modes. `on` is any value but "0"; per-shape is "2".
@@ -184,9 +185,9 @@ class ops_knobs {
     void load() {
         d6_       = not_zero("GGML_GAUDI_D6");
         d6_slot_  = set_nonzero("GGML_GAUDI_D6_SLOT");
-        // h1359 Item 0(b): D6_ACROSS_SPLITS: unset/empty/"0" is OFF; any other
-        // text is ON (opt-in cross-split D6 persistence, see d6_across_splits()).
-        d6_across_splits_ = set_nonzero("GGML_GAUDI_D6_ACROSS_SPLITS");
+        // h1359 Item 0(b): D6_ACROSS_SPLITS: default ON (unset/empty/"0"[no] ...
+        // on; exactly "0" is the same-binary OFF A/B; see d6_across_splits()).
+        d6_across_splits_ = not_zero("GGML_GAUDI_D6_ACROSS_SPLITS");
         {
             const char * v     = str("GGML_GAUDI_D6_SLOT");
             d6_slot_per_shape_ = v != nullptr && std::strcmp(v, "2") == 0;
@@ -411,7 +412,7 @@ class ops_knobs {
     bool             d6_                   = false;
     bool             d6_slot_              = false;
     bool             d6_slot_per_shape_    = false;
-    bool             d6_across_splits_     = false;
+    bool             d6_across_splits_     = true;
     bool             batch_drain_          = false;
     bool             dump_gemv_            = false;
     bool             dump_gemv_hex_        = false;
