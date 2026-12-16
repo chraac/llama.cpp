@@ -223,6 +223,12 @@ struct gaudi_launch_desc {
     // dim1 = 1 (gaudi-ops.cpp:4852-4858). Zero-initialised at every `= {}`
     // site, so an unset descriptor keeps today's behaviour.
     uint32_t          n_tok = 0;
+    // h1365: this launch's work items are independent long streams (the FA
+    // body's one item per (q head, q token), each with its own K/V walk and
+    // direct store), so the S13 decode chunk diet's `items / 8` floor must not
+    // cut its fan-out. Kept as a descriptor flag rather than a kernel-name
+    // check in the launcher. Zero-initialised at every `= {}` site.
+    bool              items_are_streams = false;
     gaudi_sync_cfg    sync;  // h234: all-zero (mode 0) = the launcher's records
     // h292: all-zero (present 0) = the TPC path, byte-identical. The raw form
     // replaces the kernel/CB build with a prebuilt CB carried to an engine

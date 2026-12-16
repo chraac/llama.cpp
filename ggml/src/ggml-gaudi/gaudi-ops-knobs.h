@@ -140,6 +140,12 @@ class ops_knobs {
     const char *     gemv_sp_kernel() const { return gemv_sp_kernel_; }
     bool             cpy_packed() const { return cpy_packed_; }
     const char *     fa_kernel() const { return fa_kernel_; }
+    // h1365: head-parallel FA decode fill. DEFAULT ON (unset/empty and any
+    // value but exactly "0"): the decode FA dispatch sets parts_hint to the
+    // head count and marks its items streams, so 24 heads fill 24 TPCs instead
+    // of the launcher floor's 3. Exactly "0" restores the old partition policy
+    // (the same-binary A/B). Read once in the constructor.
+    bool             fa_head_parallel() const { return fa_head_parallel_; }
     bool             claim_trace() const { return claim_trace_; }
     const char *     splitk() const { return splitk_; }
     const char *     q4_kernel() const { return q4_kernel_; }
@@ -328,6 +334,9 @@ class ops_knobs {
             const char * v = str("GGML_GAUDI_FA_KERNEL");
             fa_kernel_     = (v != nullptr && v[0] != '\0') ? v : "ggml_flash_attn_ext_f32_chains2";
         }
+        // h1365: FA_HEAD_PARALLEL: ON by default (unset/empty/any non-"0");
+        // exactly "0" opts out (the same-binary A/B).
+        fa_head_parallel_ = not_zero("GGML_GAUDI_FA_HEAD_PARALLEL");
         claim_trace_ = on("GGML_GAUDI_CLAIM_TRACE");
         splitk_      = str("GGML_GAUDI_SPLITK");
         q4_kernel_   = str("GGML_GAUDI_Q4_KERNEL");
@@ -465,6 +474,7 @@ class ops_knobs {
     const char *     gemv_sp_kernel_       = nullptr;
     bool             cpy_packed_           = true;
     const char *     fa_kernel_            = "ggml_flash_attn_ext_f32_chains2";
+    bool             fa_head_parallel_     = true;
     bool             claim_trace_          = false;
     const char *     splitk_               = nullptr;
     const char *     q4_kernel_            = nullptr;

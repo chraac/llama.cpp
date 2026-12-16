@@ -5924,6 +5924,20 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 // the flat item range.
                 d.index_space[0]                              = (uint32_t) (n_head * n_tok);
                 d.index_space[1]                              = (uint32_t) n_tok;
+                // h1365: head-parallel decode fill. One work item per (q head,
+                // q token) and the body slices start[0]..end[0] with direct
+                // per-item stores, so at decode (n_tok == 1) one head per TPC
+                // is exact. Without this the launcher's decode cap (16) and
+                // its S13 items/8 floor would leave 24 heads on 3 TPCs; the
+                // hint fills every TPC (clamped to the launcher's TPC count
+                // and to the item count) and the stream flag exempts the
+                // launch from the floor. Prefill (n_tok > 1) keeps the
+                // launcher policy. GGML_GAUDI_FA_HEAD_PARALLEL=0 is the
+                // same-binary A/B.
+                if (n_tok == 1 && ops_knobs::instance().fa_head_parallel()) {
+                    d.parts_hint        = (uint32_t) (n_head * n_tok);
+                    d.items_are_streams = true;
+                }
                 // q / out normalized to {D, n_tok, n_head}; out is ggml's
                 // {DV, q->ne[2], q->ne[1]}, so its axes are swapped exactly
                 // when q's are not.

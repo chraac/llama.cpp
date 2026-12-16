@@ -61,6 +61,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <memory>
+#include <set>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -815,6 +816,68 @@ TEST_F(HlthunkLauncherTest, PartitionedLaunchUsesOneCbPerTpc) {
     EXPECT_EQ(q20, 1u) << "partition 0 runs on TPC0 (qid 20)";
     EXPECT_EQ(q24, 1u) << "partition 1 runs on TPC1 (qid 24)";
     env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
+}
+
+// h1365: the FA decode fill. Its index space is 24 items (24 q heads x 1
+// token) at the 27B decode shape, and the small-graph decode cap is 16; the
+// S13 items/8 floor would cut 24 items to 3 partitions. A launch that declares
+// its items streams (gaudi_launch_desc::items_are_streams, set by the FA
+// dispatch alongside parts_hint = items) is exempt from the floor and fills
+// every TPC, while an ordinary non-stream decode launch keeps the floor and
+// prefill keeps the every-TPC policy.
+TEST_F(HlthunkLauncherTest, StreamItemsLiftDecodeFloorAndPrefillIsUnchanged) {
+    env_writer::setenv("GGML_GAUDI_MIN_ITEMS_PER_PART", "8", 1);
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+    l->graph_begin(24);  // the 27B decode graph shape (<= kSmallGraphMax)
+
+    auto make_desc = [](uint32_t items, uint32_t cols, uint32_t hint, bool streams) {
+        gaudi_launch_desc d = {};
+        d.kernel_name        = "ggml_add_f32";
+        d.index_space[0]     = items;
+        d.index_space[1]     = cols;
+        d.parts_hint         = hint;
+        d.items_are_streams  = streams;
+        d.n_inputs           = 2;
+        d.n_outputs          = 1;
+        for (int i = 0; i < 3; i++) {
+            d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+            d.tensors[i].dims[0]      = 512;
+            d.tensors[i].element_size = 4;
+        }
+        return d;
+    };
+    auto launch_qids = [&] {
+        std::vector<uint32_t> qids;
+        for (uint32_t i = 0; i < journal.count(); i++) {
+            const ggml_gaudi_stub_journal_entry * e = journal.get(i);
+            EXPECT_NE(e, nullptr);
+            if (e != nullptr && count_opcodes(e, PACKET_WREG_BULK) == 1) {
+                qids.push_back(e->qid);
+            }
+        }
+        return qids;
+    };
+
+    // Control: a non-stream decode launch keeps the items/8 floor: 24/8 = 3.
+    journal.reset();
+    ASSERT_EQ(l->launch(make_desc(24, 1, 0, false)), 0);
+    EXPECT_EQ(launch_qids().size(), 3u) << "the items/8 floor still applies to ordinary decode launches";
+
+    // FA decode: hint = 24 items, stream flag set -> one head per TPC.
+    journal.reset();
+    ASSERT_EQ(l->launch(make_desc(24, 1, 24, true)), 0);
+    const std::vector<uint32_t> stream_qids = launch_qids();
+    EXPECT_EQ(stream_qids.size(), 24u) << "stream launch fills every TPC (24 heads -> 24 partitions)";
+    EXPECT_EQ(std::set<uint32_t>(stream_qids.begin(), stream_qids.end()).size(), 24u)
+        << "each partition runs on its own TPC";
+
+    // Prefill (cols > 1) was already outside the floor and stays every-TPC.
+    journal.reset();
+    ASSERT_EQ(l->launch(make_desc(48, 2, 0, false)), 0);
+    EXPECT_EQ(launch_qids().size(), 24u) << "prefill policy unchanged";
+
+    env_writer::setenv("GGML_GAUDI_MIN_ITEMS_PER_PART", "0", 1);
 }
 
 // A launch CB must carry NO sync-object update at all. The descriptor's SO

@@ -1161,7 +1161,11 @@ class hlthunk_launcher final : public launcher {
         // pp32) and measured -13 % there. GEMV is exempt on purpose: its items
         // are long dependent streams and the item-count curve (K22: 16 items
         // 311 GB/s, 64 -> 467, 256 -> 576) is exactly why a wide fan-out pays.
-        if (min_items_per_part_ > 1 && cols <= 1 && strncmp(d.kernel_name, "ggml_gemv", 9) != 0) {
+        // h1365: so is any launch that declares its items streams
+        // (gaudi_launch_desc::items_are_streams — the FA decode dispatch, whose
+        // 24 heads would otherwise be cut 24 -> 3 partitions by this floor).
+        if (min_items_per_part_ > 1 && cols <= 1 && !d.items_are_streams &&
+            strncmp(d.kernel_name, "ggml_gemv", 9) != 0) {
             const uint32_t fit = items / min_items_per_part_;
             if (fit < parts) {
                 parts = fit > 0 ? fit : 1;
