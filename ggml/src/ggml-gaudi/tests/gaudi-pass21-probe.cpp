@@ -84,13 +84,18 @@ struct cfg {
     int     rows   = 1;
     int     iters  = 30;
     int     warmup = 5;
+    bool    alt    = false;  // h1371: odd ops are the ggml_mul_f32 kernel (program-switch arm)
+    bool    chain  = false;  // h1371: op i reads y_{i-1} (real dependency chain)
 };
 
 void usage(const char * argv0) {
     fprintf(stderr,
-            "usage: %s [--ops N] [--k K] [--rows R] [--iters I] [--warmup W]\n"
+            "usage: %s [--ops N] [--k K] [--rows R] [--iters I] [--warmup W] [--alt] [--chain]\n"
             "  builds one graph of N fused rms_norm_scale_f32 launches (y = rms_norm(x)*w)\n"
-            "  and computes it warmup+iters times on the Gaudi backend.\n",
+            "  and computes it warmup+iters times on the Gaudi backend.\n"
+            "  --ops 0   empty graph (no nodes, no pass)\n"
+            "  --alt     alternate fused rms_norm_scale_f32 and plain mul_f32 launches\n"
+            "  --chain   op i consumes y_{i-1} (dependency chain; not with --alt)\n",
             argv0);
 }
 
@@ -139,6 +144,14 @@ int main(int argc, char ** argv) {
             usage(argv[0]);
             return 0;
         }
+        if (strcmp(a, "--alt") == 0) {
+            c.alt = true;
+            continue;
+        }
+        if (strcmp(a, "--chain") == 0) {
+            c.chain = true;
+            continue;
+        }
         int * dst = nullptr;
         if (strcmp(a, "--ops") == 0) {
             dst = &c.ops;
@@ -158,12 +171,12 @@ int main(int argc, char ** argv) {
         }
         ++i;
     }
-    if (c.ops < 1 || c.ops > 64 || c.k < 64 || c.k > 65536 || (c.k % 64) != 0 || c.rows < 1 || c.rows > 4096 ||
-        c.iters < 1 || c.iters > 10000 || c.warmup < 0 || c.warmup > 10000) {
+    if (c.ops < 0 || c.ops > 64 || c.k < 64 || c.k > 65536 || (c.k % 64) != 0 || c.rows < 1 || c.rows > 4096 ||
+        c.iters < 1 || c.iters > 10000 || c.warmup < 0 || c.warmup > 10000 || (c.alt && c.chain)) {
         fprintf(stderr,
-                "[H1370 FAIL] out of range: ops=%d (1..64) k=%d (64..65536, %%64==0) rows=%d (1..4096) "
-                "iters=%d (1..10000) warmup=%d (0..10000)\n",
-                c.ops, c.k, c.rows, c.iters, c.warmup);
+                "[H1370 FAIL] out of range: ops=%d (0..64) k=%d (64..65536, %%64==0) rows=%d (1..4096) "
+                "iters=%d (1..10000) warmup=%d (0..10000) alt=%d chain=%d\n",
+                c.ops, c.k, c.rows, c.iters, c.warmup, (int) c.alt, (int) c.chain);
         return 2;
     }
 
@@ -193,36 +206,58 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
-    std::vector<ggml_tensor *>  tx(c.ops), tw(c.ops), ty(c.ops);
+    std::vector<ggml_tensor *>  tx(c.ops, nullptr), tw(c.ops, nullptr), ty(c.ops, nullptr);
     std::vector<std::vector<float>> xv(c.ops), wv(c.ops);
     for (int i = 0; i < c.ops; ++i) {
-        tx[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.k, c.rows);
+        if (!c.chain || i == 0) {
+            tx[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.k, c.rows);
+            char nm[32];
+            snprintf(nm, sizeof(nm), "x_%d", i);
+            ggml_set_name(tx[i], nm);
+        }
         tw[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.k);
         char nm[32];
-        snprintf(nm, sizeof(nm), "x_%d", i);
-        ggml_set_name(tx[i], nm);
         snprintf(nm, sizeof(nm), "w_%d", i);
         ggml_set_name(tw[i], nm);
-        ggml_tensor * n = ggml_rms_norm(ctx, tx[i], EPS);
-        ty[i]           = ggml_mul(ctx, n, tw[i]);
+        ggml_tensor * in = nullptr;
+        if (c.chain) {
+            in = i == 0 ? tx[0] : ty[i - 1];
+        } else {
+            in = tx[i];
+        }
+        if (c.alt && (i & 1)) {
+            // h1371: alternating program arm -- plain ggml_mul_f32 launch on the
+            // same shape and item count as the fused norm launch
+            ty[i] = ggml_mul(ctx, in, tw[i]);
+        } else {
+            ggml_tensor * n = ggml_rms_norm(ctx, in, EPS);
+            ty[i]            = ggml_mul(ctx, n, tw[i]);
+        }
         snprintf(nm, sizeof(nm), "y_%d", i);
         ggml_set_name(ty[i], nm);
-        xv[i].resize((size_t) c.k * (size_t) c.rows);
+        if (!c.chain || i == 0) {
+            xv[i].resize((size_t) c.k * (size_t) c.rows);
+            fill_vec(xv[i], 12345u + (uint32_t) i * 101u, -2.0f, 4.0f);
+        }
         wv[i].resize((size_t) c.k);
-        fill_vec(xv[i], 12345u + (uint32_t) i * 101u, -2.0f, 4.0f);
         fill_vec(wv[i], 999u + (uint32_t) i * 103u, 0.5f, 1.0f);
     }
 
-    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
-    if (buf == nullptr) {
-        fprintf(stderr, "[H1370 FAIL] tensor allocation failed\n");
-        ggml_free(ctx);
-        ggml_backend_free(backend);
-        return 2;
-    }
-    for (int i = 0; i < c.ops; ++i) {
-        ggml_backend_tensor_set(tx[i], xv[i].data(), 0, ggml_nbytes(tx[i]));
-        ggml_backend_tensor_set(tw[i], wv[i].data(), 0, ggml_nbytes(tw[i]));
+    ggml_backend_buffer_t buf = nullptr;
+    if (c.ops > 0) {
+        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (buf == nullptr) {
+            fprintf(stderr, "[H1370 FAIL] tensor allocation failed\n");
+            ggml_free(ctx);
+            ggml_backend_free(backend);
+            return 2;
+        }
+        for (int i = 0; i < c.ops; ++i) {
+            if (tx[i] != nullptr) {
+                ggml_backend_tensor_set(tx[i], xv[i].data(), 0, ggml_nbytes(tx[i]));
+            }
+            ggml_backend_tensor_set(tw[i], wv[i].data(), 0, ggml_nbytes(tw[i]));
+        }
     }
 
     struct ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -231,25 +266,52 @@ int main(int argc, char ** argv) {
     }
     // Proof that the graph is the fused pattern the ladder assumes: every pair
     // is [RMS_NORM, MUL(rms_out, w)] in that order, so the backend's one-node
-    // hold turns each pair into ONE ggml_rms_norm_scale_f32 launch.
+    // hold turns each pair into ONE ggml_rms_norm_scale_f32 launch. --alt makes
+    // the odd ops a single MUL node (the ggml_mul_f32 program); --chain makes
+    // op i consume y_{i-1}.
     int pairs_ok = 0;
     const int n_nodes = ggml_graph_n_nodes(gf);
-    if (n_nodes == 2 * c.ops) {
-        for (int i = 0; i < c.ops; ++i) {
-            ggml_tensor * n = ggml_graph_node(gf, 2 * i);
-            ggml_tensor * y = ggml_graph_node(gf, 2 * i + 1);
-            if (n->op == GGML_OP_RMS_NORM && y->op == GGML_OP_MUL && y->src[0] == n) {
+    int node_i = 0;
+    bool struct_ok = true;
+    for (int i = 0; i < c.ops && struct_ok; ++i) {
+        ggml_tensor * in = c.chain ? (i == 0 ? tx[0] : ty[i - 1]) : tx[i];
+        if (c.alt && (i & 1)) {
+            if (node_i >= n_nodes) {
+                struct_ok = false;
+                break;
+            }
+            ggml_tensor * m = ggml_graph_node(gf, node_i++);
+            if (!(m == ty[i] && m->op == GGML_OP_MUL && m->src[0] == in && m->src[1] == tw[i])) {
+                struct_ok = false;
+            }
+        } else {
+            if (node_i + 1 >= n_nodes) {
+                struct_ok = false;
+                break;
+            }
+            ggml_tensor * n = ggml_graph_node(gf, node_i++);
+            ggml_tensor * y = ggml_graph_node(gf, node_i++);
+            if (n->op == GGML_OP_RMS_NORM && y->op == GGML_OP_MUL && y == ty[i] && n->src[0] == in &&
+                y->src[0] == n && y->src[1] == tw[i]) {
                 pairs_ok++;
+            } else {
+                struct_ok = false;
             }
         }
     }
-    printf("[H1370 CFG] ops=%d k=%d rows=%d iters=%d warmup=%d nodes=%d pairs=%d\n", c.ops, c.k, c.rows,
-           c.iters, c.warmup, n_nodes, pairs_ok);
+    if (node_i != n_nodes) {
+        struct_ok = false;
+    }
+    const int pairs_want = c.alt ? (c.ops + 1) / 2 : c.ops;
+    printf("[H1370 CFG] ops=%d k=%d rows=%d iters=%d warmup=%d nodes=%d pairs=%d alt=%d chain=%d\n", c.ops, c.k,
+           c.rows, c.iters, c.warmup, n_nodes, pairs_ok, (int) c.alt, (int) c.chain);
     fflush(stdout);
-    if (pairs_ok != c.ops) {
-        fprintf(stderr, "[H1370 FAIL] graph is not %d fused rms_norm_scale_f32 pairs (nodes=%d pairs=%d)\n",
-                c.ops, n_nodes, pairs_ok);
-        ggml_backend_buffer_free(buf);
+    if (!struct_ok || pairs_ok != pairs_want) {
+        fprintf(stderr, "[H1370 FAIL] graph is not the expected %d launch(es) (nodes=%d pairs=%d alt=%d chain=%d)\n",
+                pairs_want, n_nodes, pairs_ok, (int) c.alt, (int) c.chain);
+        if (buf != nullptr) {
+            ggml_backend_buffer_free(buf);
+        }
         ggml_free(ctx);
         ggml_backend_free(backend);
         return 2;
@@ -292,23 +354,36 @@ int main(int argc, char ** argv) {
     size_t checked = 0, mismatches = 0;
     double max_abs = 0.0, max_rel = 0.0;
     if (status_ok) {
+        std::vector<float> chain_in;
+        if (c.chain && c.ops > 0) {
+            chain_in = xv[0];
+        }
         for (int i = 0; i < c.ops && status_ok; ++i) {
             std::vector<float> got((size_t) c.k * (size_t) c.rows, 0.0f);
             ggml_backend_tensor_get(ty[i], got.data(), 0, ggml_nbytes(ty[i]));
-            const std::vector<float> & x = xv[i];
+            const std::vector<float> & x = c.chain ? chain_in : xv[i];
             const std::vector<float> & w = wv[i];
+            const bool                 mul_only   = c.alt && (i & 1);
+            std::vector<float>         next_ref(c.chain ? x.size() : 0, 0.0f);
             for (int r = 0; r < c.rows; ++r) {
-                const float * xr = x.data() + (size_t) r * (size_t) c.k;
-                const float * gr = got.data() + (size_t) r * (size_t) c.k;
-                double ss = 0.0;
-                for (int k = 0; k < c.k; ++k) {
-                    ss += (double) xr[k] * (double) xr[k];
+                const float *    xr  = x.data() + (size_t) r * (size_t) c.k;
+                const float *    gr  = got.data() + (size_t) r * (size_t) c.k;
+                float *          nr  = c.chain ? next_ref.data() + (size_t) r * (size_t) c.k : nullptr;
+                double           inv = 1.0;
+                if (!mul_only) {
+                    double ss = 0.0;
+                    for (int k = 0; k < c.k; ++k) {
+                        ss += (double) xr[k] * (double) xr[k];
+                    }
+                    inv = 1.0 / std::sqrt(ss / (double) c.k + (double) EPS);
                 }
-                const double inv = 1.0 / std::sqrt(ss / (double) c.k + (double) EPS);
                 for (int k = 0; k < c.k; ++k) {
                     const double want = (double) xr[k] * inv * (double) w[k];
-                    const double d    = std::fabs((double) gr[k] - want);
-                    const double rel  = d / std::max(1.0, std::fabs(want));
+                    if (nr != nullptr) {
+                        nr[k] = (float) want;
+                    }
+                    const double d   = std::fabs((double) gr[k] - want);
+                    const double rel = d / std::max(1.0, std::fabs(want));
                     if (!std::isfinite((double) gr[k]) || d > 2e-3 + 2e-3 * std::fabs(want)) {
                         mismatches++;
                     }
@@ -321,6 +396,9 @@ int main(int argc, char ** argv) {
                     checked++;
                 }
             }
+            if (c.chain) {
+                chain_in.swap(next_ref);
+            }
         }
     }
     const bool ok = status_ok && mismatches == 0 && checked == (size_t) c.ops * (size_t) c.k * (size_t) c.rows;
@@ -330,7 +408,6 @@ int main(int argc, char ** argv) {
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     ggml_backend_free(backend);  // teardown: flushes the last pass + prints timing/census
-
     const double mean = wall.empty() ? -1.0 : [&] {
         double s = 0.0;
         for (double v : wall) {
