@@ -233,21 +233,22 @@ int main(int argc, char ** argv) {
     // is [RMS_NORM, MUL(rms_out, w)] in that order, so the backend's one-node
     // hold turns each pair into ONE ggml_rms_norm_scale_f32 launch.
     int pairs_ok = 0;
-    if (gf->n_nodes == 2 * c.ops) {
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    if (n_nodes == 2 * c.ops) {
         for (int i = 0; i < c.ops; ++i) {
-            ggml_tensor * n = gf->nodes[2 * i];
-            ggml_tensor * y = gf->nodes[2 * i + 1];
+            ggml_tensor * n = ggml_graph_node(gf, 2 * i);
+            ggml_tensor * y = ggml_graph_node(gf, 2 * i + 1);
             if (n->op == GGML_OP_RMS_NORM && y->op == GGML_OP_MUL && y->src[0] == n) {
                 pairs_ok++;
             }
         }
     }
     printf("[H1370 CFG] ops=%d k=%d rows=%d iters=%d warmup=%d nodes=%d pairs=%d\n", c.ops, c.k, c.rows,
-           c.iters, c.warmup, (int) gf->n_nodes, pairs_ok);
+           c.iters, c.warmup, n_nodes, pairs_ok);
     fflush(stdout);
     if (pairs_ok != c.ops) {
         fprintf(stderr, "[H1370 FAIL] graph is not %d fused rms_norm_scale_f32 pairs (nodes=%d pairs=%d)\n",
-                c.ops, (int) gf->n_nodes, pairs_ok);
+                c.ops, n_nodes, pairs_ok);
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
         ggml_backend_free(backend);
