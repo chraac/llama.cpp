@@ -457,3 +457,99 @@ TEST(knobs, mme_dt_auto_follows_the_weight_and_explicit_pins) {
 
     env_writer::unsetenv("GGML_GAUDI_MME_DT");
 }
+
+// h1377: GGML_GAUDI_WAIT_CLOCK_THROTTLE is a strict opt-in (unset/empty/exactly
+// "0" = OFF, any other non-empty value = ON), read once through the backend
+// knob table.
+TEST(knobs, wait_clock_throttle_is_strict_opt_in) {
+    auto clear = [] { env_writer::unsetenv("GGML_GAUDI_WAIT_CLOCK_THROTTLE"); };
+    clear();
+    EXPECT_FALSE(ggml::gaudi::backend_knobs::instance().wait_clock_throttle());
+
+    env_writer::setenv("GGML_GAUDI_WAIT_CLOCK_THROTTLE", "", 1);
+    EXPECT_FALSE(ggml::gaudi::backend_knobs::instance().wait_clock_throttle());
+
+    env_writer::setenv("GGML_GAUDI_WAIT_CLOCK_THROTTLE", "0", 1);
+    EXPECT_FALSE(ggml::gaudi::backend_knobs::instance().wait_clock_throttle());
+
+    for (const char * v : { "1", "on", "00", "0x0" }) {
+        env_writer::setenv("GGML_GAUDI_WAIT_CLOCK_THROTTLE", v, 1);
+        EXPECT_TRUE(ggml::gaudi::backend_knobs::instance().wait_clock_throttle()) << v;
+    }
+    clear();
+}
+
+// h1377: a simulated poll loop with the throttled clock still checks the word
+// every poll, still times out, and bounds the timeout overrun to one interval.
+TEST(knobs, wait_clock_throttle_preserves_completion_and_bounded_timeout) {
+    using ggml::gaudi::k_wait_clock_throttle_polls;
+    using ggml::gaudi::wait_clock_due;
+
+    EXPECT_TRUE(wait_clock_due(1, false));
+    EXPECT_TRUE(wait_clock_due(2, false));
+    EXPECT_TRUE(wait_clock_due(1025, false));
+
+    EXPECT_TRUE(wait_clock_due(1, true));
+    EXPECT_FALSE(wait_clock_due(2, true));
+    EXPECT_FALSE(wait_clock_due(k_wait_clock_throttle_polls - 1, true));
+    EXPECT_TRUE(wait_clock_due(k_wait_clock_throttle_polls, true));
+    EXPECT_FALSE(wait_clock_due(k_wait_clock_throttle_polls + 1, true));
+    EXPECT_TRUE(wait_clock_due(2 * k_wait_clock_throttle_polls, true));
+
+    struct sim_result {
+        size_t polls         = 0;
+        size_t clock_reads   = 0;
+        size_t completed_at  = 0;
+        bool   timed_out     = false;
+    };
+    // The word changes only at `complete_at` (0 = never), the check runs on
+    // every poll, each failed poll advances the fake clock `us_per_poll`, and
+    // the timeout clock is read only when wait_clock_due says so.
+    auto run = [](bool throttle, size_t complete_at, double us_per_poll, double bud) {
+        sim_result r;
+        double     now = 0.0;
+        for (;;) {
+            r.polls++;
+            now += us_per_poll;
+            if (complete_at != 0 && r.polls == complete_at) {
+                r.completed_at = r.polls;
+                break;
+            }
+            if (wait_clock_due(r.polls, throttle)) {
+                r.clock_reads++;
+                if (now > bud) {
+                    r.timed_out = true;
+                    break;
+                }
+            }
+        }
+        return r;
+    };
+
+    // OFF: every failed poll reads the clock; times out on poll 101.
+    const sim_result off = run(false, 0, 1.0, 100.0);
+    EXPECT_TRUE(off.timed_out);
+    EXPECT_EQ(off.polls, 101u);
+    EXPECT_EQ(off.clock_reads, off.polls);
+
+    // ON: the first failed poll still checks the clock, so the budget bounds
+    // from t0; the next check is at poll 1024, within one interval of `bud`.
+    const sim_result on = run(true, 0, 1.0, 100.0);
+    EXPECT_TRUE(on.timed_out);
+    EXPECT_EQ(on.polls, k_wait_clock_throttle_polls);
+    EXPECT_EQ(on.clock_reads, 2u);
+    EXPECT_LE((double) on.polls * 1.0, 100.0 + (double) k_wait_clock_throttle_polls);
+
+    // ON with the first poll already past the budget: the first check fires.
+    const sim_result early = run(true, 0, 10.0, 5.0);
+    EXPECT_TRUE(early.timed_out);
+    EXPECT_EQ(early.polls, 1u);
+    EXPECT_EQ(early.clock_reads, 1u);
+
+    // ON with completion on a non-clock poll: the word check is never skipped.
+    const sim_result done = run(true, 5000, 1.0, 100.0);
+    EXPECT_FALSE(done.timed_out);
+    EXPECT_EQ(done.polls, 5000u);
+    EXPECT_EQ(done.completed_at, 5000u);
+    EXPECT_EQ(done.clock_reads, 1u + 5000u / k_wait_clock_throttle_polls);
+}

@@ -89,6 +89,13 @@ class backend_knobs {
     // non-empty value other than exactly "0".
     bool pipeline() const { return pipeline_; }
 
+    // GGML_GAUDI_WAIT_CLOCK_THROTTLE (h1377): the batch wait loops read the
+    // timeout clock on every failed poll. STRICT opt-in: OFF when unset, empty
+    // or exactly "0"; ON otherwise. When ON the word/state load and completion
+    // check still run every poll; the clock is read on the first failed poll
+    // and then every k_wait_clock_throttle_polls failed polls.
+    bool wait_clock_throttle() const { return wait_clock_throttle_; }
+
     // GGML_GAUDI_PC_DIFF (h878): the key-diff census. ON when set and
     // non-empty.
     bool pc_diff() const { return pc_diff_; }
@@ -201,6 +208,7 @@ class backend_knobs {
         fold_time_          = strict_on("GGML_GAUDI_FOLD_TIME");
         pass_key_fast_      = strict_on("GGML_GAUDI_PASS_KEY_FAST");
         pipeline_           = strict_on("GGML_GAUDI_PIPELINE");
+        wait_clock_throttle_ = strict_on("GGML_GAUDI_WAIT_CLOCK_THROTTLE");
         pc_diff_            = on("GGML_GAUDI_PC_DIFF");
         fault_trace_        = strict_on("GGML_GAUDI_FAULT_TRACE");
         host_buft_          = not_zero("GGML_GAUDI_HOST_BUFT");
@@ -267,6 +275,7 @@ class backend_knobs {
     bool        fold_time_        = false;
     bool        pass_key_fast_    = false;
     bool        pipeline_         = false;
+    bool        wait_clock_throttle_ = false;
     bool        pc_diff_          = false;
     bool        fault_trace_      = false;
     bool        host_buft_        = true;
@@ -293,5 +302,21 @@ class backend_knobs {
     bool        claim_concat_off_ = false;
     bool        claim_ssm_conv_off_ = false;
 };
+
+// h1377: the wait-loop timeout clock throttle interval. A power of two keeps
+// the per-poll decision a mask and bounds the timeout overrun to one interval:
+// a hung wait times out within `bud + k_wait_clock_throttle_polls * per_poll`.
+inline constexpr std::size_t k_wait_clock_throttle_polls = 1024;
+static_assert(k_wait_clock_throttle_polls > 0 &&
+              (k_wait_clock_throttle_polls & (k_wait_clock_throttle_polls - 1)) == 0,
+              "the wait-clock throttle interval must be a power of two");
+
+// `polls` is the 1-based count of failed polls so far. With the throttle OFF
+// the clock is due on every failed poll (the exact pre-h1377 behavior); with it
+// ON the first failed poll is always checked (so the budget still measures from
+// the same t0) and then every k_wait_clock_throttle_polls polls.
+constexpr bool wait_clock_due(std::size_t polls, bool throttle) {
+    return !throttle || polls == 1 || (polls & (k_wait_clock_throttle_polls - 1)) == 0;
+}
 
 }  // namespace ggml::gaudi

@@ -37,6 +37,7 @@
 // clean isolation from the buffer path; hlthunk handles multi-fd clients).
 
 #include "gaudi-arc-cmds.h"  // S26: qid -> QMAN ARC (the fence's DCCM window)
+#include "gaudi-backend-knobs.h"    // h1377: GGML_GAUDI_WAIT_CLOCK_THROTTLE (read once, via the backend knob table)
 #include "gaudi-cb.h"
 #include "gaudi-closer-plan.h"  // h1372 C1: the fused closer's chunk plan / wait indices
 #include "gaudi-hlthunk-shim.h"
@@ -4305,6 +4306,15 @@ class hlthunk_launcher final : public launcher {
         if (batch_mailbox_host_) {
             GGML_LOG_INFO("ggml-gaudi: batch: word wait reads a host-page completion word\n");
         }
+        // h1377: strict opt-in throttle of the timeout clock reads in the word
+        // wait loops. Read once here (the backend knob table is loaded once per
+        // process), never on the per-pass/per-poll path. OFF prints nothing.
+        batch_wait_clock_throttle_ = ggml::gaudi::backend_knobs::instance().wait_clock_throttle();
+        if (batch_wait_clock_throttle_) {
+            GGML_LOG_INFO("ggml-gaudi: batch: %s wait: timeout clock every %zu polls (GGML_GAUDI_WAIT_CLOCK_THROTTLE)\n",
+                          batch_mailbox_host_ ? "mailbox host" : "word",
+                          ggml::gaudi::k_wait_clock_throttle_polls);
+        }
         // h1317 Item 6: two default-off instruments for the pass-7 stall. Both
         // are presence checks (unset/empty/exactly "0" = OFF, any other
         // non-empty = ON), never env_on (which reads "0" as ON).
@@ -5630,10 +5640,11 @@ class hlthunk_launcher final : public launcher {
         // this wait targets the sequence, not the mailbox flags (which are 1
         // under const and feed only the fallback copy read).
         const int32_t                want  = batch_inflight_host_want_;
-        static const double          bud   = (double) hlthunk_session::batch_timeout_us;
-        const host_clock::time_point t0    = host_clock::now();
-        size_t                       polls = 0;
-        int32_t                      last  = 0;
+        static const double          bud      = (double) hlthunk_session::batch_timeout_us;
+        const host_clock::time_point t0       = host_clock::now();
+        const bool                   throttle = batch_wait_clock_throttle_;
+        size_t                       polls    = 0;
+        int32_t                      last     = 0;
         for (;;) {
             last = *word;
             polls++;
@@ -5643,22 +5654,27 @@ class hlthunk_launcher final : public launcher {
             if (pending_pass_queue::completed(last, want)) {
                 break;
             }
-            const double us = std::chrono::duration<double, std::micro>(host_clock::now() - t0).count();
-            if (us > bud) {
-                mirror_host_polls_ += polls;
-                mirror_host_fallbacks_++;
-                fprintf(stderr,
-                        "ggml-gaudi: batch: mailbox host wait missed (word %d != %d, %zu polls, %llu us) — "
-                        "falling back to the copy read for this pass\n",
-                        last, want, polls, (unsigned long long) us);
-                batch_witness_report("host miss");
-                batch_witness_pre_report("host miss");
-                batch_tail_witness_report("host miss");
-                batch_closer_witness_report("host miss");
-                batch_witness_dual_report("host miss");
-                batch_witness_sentinel_report("host miss");
-                batch_witness_self_report("host miss");
-                return batch_wait_words_pass();
+            // h1377: the completed() check still runs every poll; the clock is
+            // read every poll with the knob OFF, else on the first failed poll
+            // and every k_wait_clock_throttle_polls polls thereafter.
+            if (wait_clock_due(polls, throttle)) {
+                const double us = std::chrono::duration<double, std::micro>(host_clock::now() - t0).count();
+                if (us > bud) {
+                    mirror_host_polls_ += polls;
+                    mirror_host_fallbacks_++;
+                    fprintf(stderr,
+                            "ggml-gaudi: batch: mailbox host wait missed (word %d != %d, %zu polls, %llu us) — "
+                            "falling back to the copy read for this pass\n",
+                            last, want, polls, (unsigned long long) us);
+                    batch_witness_report("host miss");
+                    batch_witness_pre_report("host miss");
+                    batch_tail_witness_report("host miss");
+                    batch_closer_witness_report("host miss");
+                    batch_witness_dual_report("host miss");
+                    batch_witness_sentinel_report("host miss");
+                    batch_witness_self_report("host miss");
+                    return batch_wait_words_pass();
+                }
             }
             mirror_pause();
         }
@@ -7051,9 +7067,10 @@ class hlthunk_launcher final : public launcher {
         const auto                   elapsed_us = [&t0] {
             return std::chrono::duration<double, std::micro>(h667_clock::now() - t0).count();
         };
-        static const double bud   = (double) hlthunk_session::batch_timeout_us;
-        size_t              polls = 0;
-        size_t              miss  = 0;
+        static const double bud      = (double) hlthunk_session::batch_timeout_us;
+        const bool          throttle = batch_wait_clock_throttle_;
+        size_t              polls    = 0;
+        size_t              miss     = 0;
         for (;;) {
             if (!session_->copy_d2h(buf.data(), lo, nwords * sizeof(int32_t))) {
                 GGML_LOG_ERROR("ggml-gaudi: batch: word read-back failed (copy qid %u)\n", session_->copy_qid());
@@ -7072,52 +7089,57 @@ class hlthunk_launcher final : public launcher {
             if (miss == 0) {
                 break;
             }
-            const double elapsed_now_us = elapsed_us();
-            if (elapsed_now_us > bud) {
-                GGML_LOG_ERROR(
-                    "ggml-gaudi: batch: %zu/%zu published words not reached after %zu polls "
-                    "(%llu us)\n",
-                    miss, batch_inflight_words_.size(), polls, (unsigned long long) elapsed_now_us);
-                for (const batch_word & w : batch_inflight_words_) {
-                    const int32_t v = buf[(size_t) ((w.va - lo) / sizeof(int32_t))];
-                    if (v != want) {
-                        GGML_LOG_ERROR(
-                            "ggml-gaudi: batch: word STUCK op %u part %u qid %u va 0x%llx "
-                            "= %d (want %d)\n",
-                            w.op, w.part, w.qid, (unsigned long long) w.va, v, want);
-                    }
-                }
-                if (publish_witness_) {
-                    // h861: the SO witness. Each partition has its own SO slot,
-                    // which its TPC writes/increments when the descriptor
-                    // completes — so reading it after the drain separates "chunk
-                    // never dispatched" (SOB unchanged) from "descriptor ran but
-                    // the store never landed" (SOB changed). Read the same
-                    // 0x1000007F aperture the [s26-sob] block uses, one line per
-                    // stuck partition. Caveat (h661): the in-band SOB increment is
-                    // NOT ordered after the engine/DMA, so an unchanged SOB is the
-                    // strong signal (never ran) while a changed one is weaker (ran,
-                    // the store may still be unordered).
+            // h1377: the word check still runs every poll; the timeout clock is
+            // read every poll with the knob OFF, else on the first failed poll
+            // and every k_wait_clock_throttle_polls polls thereafter.
+            if (wait_clock_due(polls, throttle)) {
+                const double elapsed_now_us = elapsed_us();
+                if (elapsed_now_us > bud) {
+                    GGML_LOG_ERROR(
+                        "ggml-gaudi: batch: %zu/%zu published words not reached after %zu polls "
+                        "(%llu us)\n",
+                        miss, batch_inflight_words_.size(), polls, (unsigned long long) elapsed_now_us);
                     for (const batch_word & w : batch_inflight_words_) {
-                        if (buf[(size_t) ((w.va - lo) / sizeof(int32_t))] == want) {
-                            continue;
+                        const int32_t v = buf[(size_t) ((w.va - lo) / sizeof(int32_t))];
+                        if (v != want) {
+                            GGML_LOG_ERROR(
+                                "ggml-gaudi: batch: word STUCK op %u part %u qid %u va 0x%llx "
+                                "= %d (want %d)\n",
+                                w.op, w.part, w.qid, (unsigned long long) w.va, v, want);
                         }
-                        uint32_t   sob = 0;
-                        const bool r   = order_dbg_read(0x1000007F00000000ull | w.so_addr, &sob);
-                        fprintf(stderr, "[h861-sob] op %u part %u qid %u so 0x%08x -> %u%s\n", w.op, w.part, w.qid,
-                                w.so_addr, r ? sob : 0u, r ? "" : " [read failed]");
                     }
+                    if (publish_witness_) {
+                        // h861: the SO witness. Each partition has its own SO slot,
+                        // which its TPC writes/increments when the descriptor
+                        // completes — so reading it after the drain separates "chunk
+                        // never dispatched" (SOB unchanged) from "descriptor ran but
+                        // the store never landed" (SOB changed). Read the same
+                        // 0x1000007F aperture the [s26-sob] block uses, one line per
+                        // stuck partition. Caveat (h661): the in-band SOB increment is
+                        // NOT ordered after the engine/DMA, so an unchanged SOB is the
+                        // strong signal (never ran) while a changed one is weaker (ran,
+                        // the store may still be unordered).
+                        for (const batch_word & w : batch_inflight_words_) {
+                            if (buf[(size_t) ((w.va - lo) / sizeof(int32_t))] == want) {
+                                continue;
+                            }
+                            uint32_t   sob = 0;
+                            const bool r   = order_dbg_read(0x1000007F00000000ull | w.so_addr, &sob);
+                            fprintf(stderr, "[h861-sob] op %u part %u qid %u so 0x%08x -> %u%s\n", w.op, w.part,
+                                    w.qid, w.so_addr, r ? sob : 0u, r ? "" : " [read failed]");
+                        }
+                    }
+                    batch_witness_report("fallback");
+                    batch_witness_pre_report("fallback");
+                    batch_tail_witness_report("fallback");
+                    batch_closer_witness_report("fallback");
+                    batch_witness_dual_report("fallback");
+                    batch_witness_sentinel_report("fallback");
+                    batch_witness_self_report("fallback");
+                    // h1337 DIAG bit 16: the objects at the pass's wait timeout.
+                    mme_diag_print("post-wait-timeout");
+                    return false;
                 }
-                batch_witness_report("fallback");
-                batch_witness_pre_report("fallback");
-                batch_tail_witness_report("fallback");
-                batch_closer_witness_report("fallback");
-                batch_witness_dual_report("fallback");
-                batch_witness_sentinel_report("fallback");
-                batch_witness_self_report("fallback");
-                // h1337 DIAG bit 16: the objects at the pass's wait timeout.
-                mme_diag_print("post-wait-timeout");
-                return false;
             }
             usleep(50);
         }
@@ -8488,6 +8510,7 @@ class hlthunk_launcher final : public launcher {
     // so the prepared-pass table can carry the word list through a replay.
     bool                                   batch_wait_words_   = false;  // GGML_GAUDI_BATCH_WAIT (unset/empty = words)
     bool                                   batch_wait_trace_   = false;  // GGML_GAUDI_BATCH_WAIT_TRACE=1
+    bool                                   batch_wait_clock_throttle_ = false;  // h1377: GGML_GAUDI_WAIT_CLOCK_THROTTLE
     bool                                   publish_witness_    = false;  // GGML_GAUDI_PUBLISH_WITNESS (h861)
     bool                                   claim_scoped_drain_ = false;  // GGML_GAUDI_CLAIM_SCOPED_DRAIN=1 (h840)
     int32_t                                batch_one_          = 1;      // the non-arena publish target
