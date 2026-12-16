@@ -81,6 +81,10 @@ class backend_knobs {
     // set to a non-empty value other than exactly "0".
     bool fold_time() const { return fold_time_; }
 
+    // GGML_GAUDI_PASS_KEY_FAST (h1369): the fast L10 prepared-pass key fold.
+    // STRICT opt-in: OFF when unset, empty or exactly "0"; ON otherwise.
+    bool pass_key_fast() const { return pass_key_fast_; }
+
     // GGML_GAUDI_PIPELINE: the launcher's pipeline mode. OFF unless set to a
     // non-empty value other than exactly "0".
     bool pipeline() const { return pipeline_; }
@@ -195,6 +199,7 @@ class backend_knobs {
 
         claim_off_str_      = str("GGML_GAUDI_CLAIM_OFF");
         fold_time_          = strict_on("GGML_GAUDI_FOLD_TIME");
+        pass_key_fast_      = strict_on("GGML_GAUDI_PASS_KEY_FAST");
         pipeline_           = strict_on("GGML_GAUDI_PIPELINE");
         pc_diff_            = on("GGML_GAUDI_PC_DIFF");
         fault_trace_        = strict_on("GGML_GAUDI_FAULT_TRACE");
@@ -260,6 +265,7 @@ class backend_knobs {
     std::size_t device_max_alloc_bytes_ = (std::size_t) 12288 << 20;
     const char * claim_off_str_   = nullptr;
     bool        fold_time_        = false;
+    bool        pass_key_fast_    = false;
     bool        pipeline_         = false;
     bool        pc_diff_          = false;
     bool        fault_trace_      = false;

@@ -1,0 +1,540 @@
+// tests/test-gaudi-pass-fold.cpp — h1369: the L10 prepared-pass key fold, the
+// reference fold vs the fast fold, host-side and device-free.
+//
+// The prepared-pass cache lookup requires the key to stay bit-identical: the
+// words are compared word-for-word and the FNV-1a hash selects the candidate.
+// Every case drives both ggml::gaudi::gaudi_pass_words (the pre-h1369 body) and
+// ggml::gaudi::gaudi_pass_words_fast (the h1369 body) on the same graph and
+// pins the full word list, the key, the word classes and the structure key.
+// The golden record's key/classes/struct-key literals were derived independently
+// from the fold specification (the GGML_OP / GGML_TYPE values in ggml.h).
+//
+// Also pins the constructor-read knob: GGML_GAUDI_PASS_KEY_FAST is a strict
+// opt-in (unset/empty/"0" OFF).
+
+#include "gaudi-pass-fold.h"
+#if !defined(_WIN32)
+// knob_env.h's env_writer is POSIX-only; the fold cases above it are portable
+// so the MSVC smoke harness can run the differential without it.
+#    include "knob_env.h"
+#endif
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+namespace {
+
+using namespace ggml::gaudi;
+
+uint64_t fnv_words(const std::vector<uint64_t> & words) {
+    uint64_t h = pass_fold_offset;
+    for (uint64_t w : words) {
+        h = (h ^ w) * pass_fold_prime;
+    }
+    return h;
+}
+
+uint64_t fnv_struct_key(const std::vector<uint64_t> & words, const std::vector<uint8_t> & classes) {
+    uint64_t h = pass_fold_offset;
+    for (size_t i = 0; i < words.size(); i++) {
+        const uint8_t cls = classes[i];
+        const bool    volatile_word = cls == PC_DST_VA || cls == PC_SRC_VA || cls == PC_OP_PARAMS;
+        h = (h ^ (volatile_word ? 0ull : words[i])) * pass_fold_prime;
+    }
+    return h;
+}
+
+// A graph's tensor storage: sized once so every tensor pointer stays stable
+// while sources and nodes are linked.
+struct tensor_pool {
+    std::vector<ggml_tensor>   pool;
+    std::vector<uint8_t>       data;
+    std::vector<ggml_tensor *> nodes;
+    size_t                     cursor = 0;
+
+    explicit tensor_pool(size_t n) : pool(n), data(n * 64, 0x5a) {}
+
+    ggml_tensor * make(ggml_op op, ggml_type type, uint64_t seed, bool compute = true) {
+        ggml_tensor * t = &pool[cursor];
+        std::memset(t, 0, sizeof(*t));
+        t->op    = op;
+        t->type  = type;
+        t->flags = compute ? GGML_TENSOR_FLAG_COMPUTE : 0;
+        t->data  = data.data() + cursor * 64;
+        t->ne[0] = 5120 + (int64_t) (seed % 7);
+        t->ne[1] = 1 + (int64_t) (seed % 3);
+        t->ne[2] = 1;
+        t->ne[3] = 1;
+        t->nb[0] = 1 + (seed % 5);
+        t->nb[1] = t->nb[0] * (size_t) t->ne[0];
+        t->nb[2] = t->nb[1] * (size_t) t->ne[1];
+        t->nb[3] = t->nb[2] * (size_t) t->ne[2];
+        for (int k = 0; k < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); k++) {
+            t->op_params[k] = (int32_t) (seed * 131 + (uint64_t) k * 7) - (k == 1 ? 1000 : 0);
+        }
+        cursor++;
+        return t;
+    }
+};
+
+ggml_type type_cycle(int i) {
+    switch (i % 5) {
+        case 0: return GGML_TYPE_F32;
+        case 1: return GGML_TYPE_F16;
+        case 2: return GGML_TYPE_Q4_0;
+        case 3: return GGML_TYPE_Q8_0;
+        default: return GGML_TYPE_Q4_K;
+    }
+}
+
+// A decode-shaped graph: mixed non-null source counts (including a source in a
+// high slot), a skipped op, a non-compute node, a null node entry and an empty
+// tensor interleaved.
+void build_decode_graph(tensor_pool & g, int n_nodes, int salt, bool with_skipped) {
+    for (int i = 0; i < n_nodes; i++) {
+        if (with_skipped && i % 6 == 5) {
+            g.nodes.push_back(g.make(GGML_OP_RESHAPE, GGML_TYPE_F32, (uint64_t) (salt + i)));
+            continue;
+        }
+        if (with_skipped && i % 7 == 6) {
+            g.nodes.push_back(nullptr);
+            continue;
+        }
+        if (with_skipped && i % 8 == 7) {
+            ggml_tensor * empty_node = g.make(GGML_OP_ADD, GGML_TYPE_F32, (uint64_t) (salt + i));
+            empty_node->ne[3]             = 0;  // ggml_is_empty
+            g.nodes.push_back(empty_node);
+            continue;
+        }
+        ggml_tensor * t = g.make((i % 3 == 0) ? GGML_OP_ADD : (i % 3 == 1) ? GGML_OP_MUL_MAT : GGML_OP_MUL,
+                                 type_cycle(i + salt), (uint64_t) (salt + i));
+        const int nsrc  = 1 + (i + salt) % 3;  // 1..3 non-null sources
+        for (int s = 0; s < nsrc; s++) {
+            t->src[s] = g.make(GGML_OP_NONE, type_cycle(i + s + 1), (uint64_t) (salt + i * 11 + s));
+        }
+        if (i % 4 == 0) {
+            t->src[GGML_MAX_SRC - 1] = g.make(GGML_OP_NONE, GGML_TYPE_F16, (uint64_t) (salt + i * 13 + 9));
+        }
+        g.nodes.push_back(t);
+    }
+    // one node without the COMPUTE flag, when the graph is large enough
+    if (with_skipped && n_nodes >= 6) {
+        ggml_tensor * nocompute = g.make(GGML_OP_MUL, GGML_TYPE_F32, (uint64_t) (salt + 77), false);
+        g.nodes.push_back(nocompute);
+    }
+}
+
+struct golden_graph {
+    tensor_pool * p;
+    ggml_tensor * a;
+    ggml_tensor * a_src0;
+    ggml_tensor * a_src2;
+    ggml_tensor * skip;
+    ggml_tensor * b;
+    ggml_tensor * b_src0;
+};
+
+// The address-independent golden record: every data pointer is null (so every
+// VA word is 0) and every other folded field is fixed.
+golden_graph make_golden(tensor_pool & g) {
+    golden_graph r = {};
+    r.p            = &g;
+
+    r.a          = g.make(GGML_OP_ADD, GGML_TYPE_F32, 0);
+    r.a->data    = nullptr;
+    r.a->ne[0]   = 4;
+    r.a->ne[1]   = 2;
+    r.a->ne[2]   = 1;
+    r.a->ne[3]   = 1;
+    r.a->nb[0]   = 4;
+    r.a->nb[1]   = 16;
+    r.a->nb[2]   = 32;
+    r.a->nb[3]   = 64;
+    r.a->op_params[0] = -1;
+    r.a->op_params[1] = std::numeric_limits<int32_t>::min();
+    for (int k = 2; k <= 14; k++) {
+        r.a->op_params[k] = k - 2;
+    }
+    r.a->op_params[15] = 0x7f7f7f7f;
+
+    r.a_src0            = g.make(GGML_OP_NONE, GGML_TYPE_Q4_0, 1);
+    r.a_src0->data      = nullptr;
+    r.a_src0->ne[0]     = 8;
+    r.a_src0->ne[1]     = 3;
+    r.a_src0->ne[2]     = 1;
+    r.a_src0->ne[3]     = 1;
+    r.a_src0->nb[0]     = 1;
+    r.a_src0->nb[1]     = 8;
+    r.a_src0->nb[2]     = 24;
+    r.a_src0->nb[3]     = 24;
+
+    r.a_src2        = g.make(GGML_OP_NONE, GGML_TYPE_F16, 2);
+    r.a_src2->data  = nullptr;
+    r.a_src2->ne[0] = 16;
+    r.a_src2->ne[1] = 1;
+    r.a_src2->ne[2] = 1;
+    r.a_src2->ne[3] = 1;
+    r.a_src2->nb[0] = 2;
+    r.a_src2->nb[1] = 32;
+    r.a_src2->nb[2] = 32;
+    r.a_src2->nb[3] = 32;
+
+    r.a->src[0] = r.a_src0;
+    r.a->src[2] = r.a_src2;
+
+    r.skip = g.make(GGML_OP_RESHAPE, GGML_TYPE_F32, 3);  // skipped by op
+
+    r.b        = g.make(GGML_OP_MUL_MAT, GGML_TYPE_Q4_K, 4);
+    r.b->data  = nullptr;
+    r.b->ne[0] = 5120;
+    r.b->ne[1] = 1;
+    r.b->ne[2] = 1;
+    r.b->ne[3] = 1;
+    r.b->nb[0] = 1;
+    r.b->nb[1] = 5120;
+    r.b->nb[2] = 5120;
+    r.b->nb[3] = 5120;
+    r.b->op_params[0] = 0x11223344;
+    r.b->op_params[1] = -5;
+    for (int k = 2; k <= 15; k++) {
+        r.b->op_params[k] = 4 + k;  // 6..19
+    }
+
+    r.b_src0        = g.make(GGML_OP_NONE, GGML_TYPE_Q8_0, 5);
+    r.b_src0->data  = nullptr;
+    r.b_src0->ne[0] = 5120;
+    r.b_src0->ne[1] = 1;
+    r.b_src0->ne[2] = 1;
+    r.b_src0->ne[3] = 1;
+    r.b_src0->nb[0] = 1;
+    r.b_src0->nb[1] = 5120;
+    r.b_src0->nb[2] = 5120;
+    r.b_src0->nb[3] = 5120;
+
+    r.b->src[0] = r.b_src0;
+    g.nodes     = { r.a, r.skip, nullptr, r.b };
+    return r;
+}
+
+void expect_same_fold(const std::vector<ggml_tensor *> & nodes, bool with_diff = true) {
+    const ggml_tensor * const * ptr = nodes.empty() ? nullptr : nodes.data();
+    const int                   n   = (int) nodes.size();
+
+    std::vector<uint64_t> old_words;
+    const uint64_t        old_h = gaudi_pass_words(ptr, n, old_words);
+
+    std::vector<uint64_t> fast_words(37, 0xDEADBEEFCAFEBABEull);  // stale garbage must be overwritten
+    const uint64_t        fast_h = gaudi_pass_words_fast(ptr, n, fast_words);
+
+    EXPECT_EQ(old_words, fast_words);
+    EXPECT_EQ(old_h, fast_h);
+    EXPECT_EQ(old_h, fnv_words(old_words));
+    EXPECT_EQ(old_words.size(), gaudi_pass_word_count(ptr, n));
+    EXPECT_FALSE(old_words.empty());
+    EXPECT_EQ(old_words.back(), pass_fold_term);
+
+    if (!with_diff) {
+        return;
+    }
+    std::vector<uint64_t> old_diag_words;
+    std::vector<uint8_t>  old_classes;
+    std::vector<uint8_t>  fast_classes(11, 0xEE);
+    uint64_t              old_struct = 0;
+    uint64_t              fast_struct = 0;
+    const uint64_t        old_diag_h =
+        gaudi_pass_words(ptr, n, old_diag_words, &old_classes, &old_struct);
+    std::vector<uint64_t> fast_diag_words(37, 0xDEADBEEFCAFEBABEull);
+    const uint64_t fast_diag_h =
+        gaudi_pass_words_fast(ptr, n, fast_diag_words, &fast_classes, &fast_struct);
+    EXPECT_EQ(old_diag_h, fast_diag_h);
+    EXPECT_EQ(old_diag_h, old_h);
+    EXPECT_EQ(fast_diag_words, old_diag_words);
+    EXPECT_EQ(old_diag_words, old_words);
+    EXPECT_EQ(fast_classes, old_classes);
+    EXPECT_EQ(old_classes.size(), old_diag_words.size());
+    EXPECT_EQ(old_struct, fast_struct);
+    EXPECT_EQ(old_struct, fnv_struct_key(old_diag_words, old_classes));
+}
+
+}  // namespace
+
+// An empty graph (and any graph with only skipped nodes) folds to the terminator
+// alone; the hash is the pinned terminator-only FNV value.
+TEST(GaudiPassFold, EmptyAndAllSkippedGraphsAreTerminatorOnly) {
+    std::vector<uint64_t> words;
+    const uint64_t        h = gaudi_pass_words(nullptr, 0, words);
+    EXPECT_EQ(words, std::vector<uint64_t>{ pass_fold_term });
+    EXPECT_EQ(h, 0x27a3eeb23259be90ull);
+
+    std::vector<uint64_t> fast_words;
+    const uint64_t        fast_h = gaudi_pass_words_fast(nullptr, 0, fast_words);
+    EXPECT_EQ(fast_words, words);
+    EXPECT_EQ(fast_h, h);
+
+    // null node, every skipped op, a no-COMPUTE node and an empty tensor
+    tensor_pool g(12);
+    std::vector<ggml_tensor *> nodes;
+    nodes.push_back(nullptr);
+    nodes.push_back(g.make(GGML_OP_RESHAPE, GGML_TYPE_F32, 0));
+    nodes.push_back(g.make(GGML_OP_TRANSPOSE, GGML_TYPE_F32, 1));
+    nodes.push_back(g.make(GGML_OP_VIEW, GGML_TYPE_F16, 2));
+    nodes.push_back(g.make(GGML_OP_PERMUTE, GGML_TYPE_F32, 3));
+    nodes.push_back(g.make(GGML_OP_NONE, GGML_TYPE_F32, 4));
+    nodes.push_back(g.make(GGML_OP_ADD, GGML_TYPE_F32, 5, /*compute=*/false));
+    ggml_tensor * empty_node = g.make(GGML_OP_MUL_MAT, GGML_TYPE_Q4_0, 6);
+    empty_node->ne[0]        = 0;
+    nodes.push_back(empty_node);
+    ggml_tensor * empty_node1 = g.make(GGML_OP_MUL_MAT, GGML_TYPE_Q4_0, 7);
+    empty_node1->ne[1]        = 0;
+    nodes.push_back(empty_node1);
+
+    std::vector<uint64_t> old_words;
+    const uint64_t        old_h = gaudi_pass_words(nodes.data(), (int) nodes.size(), old_words);
+    std::vector<uint64_t> skipped_words;
+    const uint64_t        skipped_h = gaudi_pass_words_fast(nodes.data(), (int) nodes.size(), skipped_words);
+    EXPECT_EQ(old_words, std::vector<uint64_t>{ pass_fold_term });
+    EXPECT_EQ(old_h, 0x27a3eeb23259be90ull);
+    EXPECT_EQ(skipped_words, old_words);
+    EXPECT_EQ(skipped_h, old_h);
+}
+
+// The golden two-node record, pinned word-for-word and hash-for-hash. The key
+// 0x4947e0c212d1ec80, the structure key 0x0f0d5e31d5b4c1e4 and the 102-word
+// length come from an independent fold of the same fields.
+TEST(GaudiPassFold, GoldenTwoNodeRecordKeyAndStructureKey) {
+    tensor_pool  g(8);
+    golden_graph r = make_golden(g);
+
+    const ggml_tensor * const * ptr = g.nodes.data();
+    const int                   n   = (int) g.nodes.size();
+
+    std::vector<uint64_t> old_words;
+    std::vector<uint8_t>  old_classes;
+    uint64_t              old_struct = 0;
+    const uint64_t        old_h = gaudi_pass_words(ptr, n, old_words, &old_classes, &old_struct);
+
+    std::vector<uint64_t> fast_words;
+    std::vector<uint8_t>  fast_classes;
+    uint64_t              fast_struct = 0;
+    const uint64_t        fast_h = gaudi_pass_words_fast(ptr, n, fast_words, &fast_classes, &fast_struct);
+
+    EXPECT_EQ(old_words.size(), 102u);
+    EXPECT_EQ(gaudi_pass_word_count(ptr, n), 102u);
+    EXPECT_EQ(old_h, 0x4947e0c212d1ec80ull);
+    EXPECT_EQ(old_struct, 0x0f0d5e31d5b4c1e4ull);
+    EXPECT_EQ(fast_h, old_h);
+    EXPECT_EQ(fast_struct, old_struct);
+    EXPECT_EQ(fast_words, old_words);
+    EXPECT_EQ(fast_classes, old_classes);
+    EXPECT_EQ(fast_h, fnv_words(fast_words));
+    EXPECT_EQ(fast_struct, fnv_struct_key(fast_words, fast_classes));
+
+    // the first twelve words: op, dstVA, dstType, dst ne0/nb0/ne1/nb1/ne2/nb2/ne3/nb3
+    // and op_params[0] = -1 (zero-extended to 0xffffffff)
+    const uint64_t head[12] = { (uint64_t) GGML_OP_ADD, 0, (uint64_t) GGML_TYPE_F32, 4, 4,
+                                2,                     16, 1,                     32, 1, 64, 0xffffffffull };
+    for (int i = 0; i < 12; i++) {
+        ASSERT_EQ(old_words[(size_t) i], head[i]);
+    }
+    EXPECT_EQ(old_words.back(), pass_fold_term);
+    // class order of the head and the terminator
+    EXPECT_EQ(old_classes[0], (uint8_t) PC_OP);
+    EXPECT_EQ(old_classes[1], (uint8_t) PC_DST_VA);
+    EXPECT_EQ(old_classes[2], (uint8_t) PC_DST_TYPE);
+    EXPECT_EQ(old_classes[3], (uint8_t) PC_DST_NE);
+    EXPECT_EQ(old_classes[4], (uint8_t) PC_DST_NB);
+    EXPECT_EQ(old_classes[11], (uint8_t) PC_OP_PARAMS);
+    EXPECT_EQ(old_classes.back(), (uint8_t) PC_TERM);
+    // the skipped node contributed nothing, and the null source slots are VA=0
+    // words only (a.s src[1] and src[3..9] are ten words before b)
+    (void) r;
+}
+
+// Every folded field mutation changes the key, and the fast fold tracks the
+// reference fold on each one (op, dst VA/type/ne/nb/op_params, src VA/type/ne/nb,
+// source presence, compute flag).
+TEST(GaudiPassFold, FieldMutationsKeepTheFoldsIdentical) {
+    tensor_pool  g(8);
+    // baseline on the golden record with data pointers made non-null so the VA
+    // mutations have a pointer to change
+    golden_graph r = make_golden(g);
+    r.a->data      = g.data.data();
+    r.a_src0->data = g.data.data() + 64;
+    r.a_src2->data = g.data.data() + 128;
+    r.b->data      = g.data.data() + 192;
+    r.b_src0->data = g.data.data() + 256;
+
+    const ggml_tensor * const * ptr = g.nodes.data();
+    const int                   n   = (int) g.nodes.size();
+
+    auto fold_both = [&](std::vector<uint64_t> & ref_words) -> bool {
+        std::vector<uint64_t> ow;
+        const uint64_t        oh = gaudi_pass_words(ptr, n, ow);
+        std::vector<uint64_t> fw;
+        const uint64_t        fh = gaudi_pass_words_fast(ptr, n, fw);
+        ref_words = ow;
+        return oh == fh && ow == fw;
+    };
+
+    std::vector<uint64_t> base_words;
+    ASSERT_TRUE(fold_both(base_words));
+    const uint64_t base_h = fnv_words(base_words);
+
+    auto check_changed = [&](const char * what) {
+        std::vector<uint64_t> words;
+        const bool            same = fold_both(words);
+        EXPECT_TRUE(same);
+        EXPECT_NE(fnv_words(words), base_h);
+        (void) what;
+    };
+
+    ggml_tensor * saved = r.a;
+    r.a->op             = GGML_OP_MUL;
+    check_changed("dst op");
+    r.a->op = saved->op;
+
+    auto * saved_data = r.a->data;
+    r.a->data         = g.data.data() + 512;
+    check_changed("dst VA");
+    r.a->data = saved_data;
+
+    const ggml_type saved_type = r.a->type;
+    r.a->type                  = GGML_TYPE_F16;
+    check_changed("dst type");
+    r.a->type = saved_type;
+
+    const int64_t saved_ne = r.a->ne[0];
+    r.a->ne[0]             = saved_ne + 1;
+    check_changed("dst ne");
+    r.a->ne[0] = saved_ne;
+
+    const size_t saved_nb = r.a->nb[2];
+    r.a->nb[2]            = saved_nb + 1;
+    check_changed("dst nb");
+    r.a->nb[2] = saved_nb;
+
+    const int32_t saved_param = r.a->op_params[15];
+    r.a->op_params[15]        = saved_param + 1;
+    check_changed("op_params");
+    r.a->op_params[15] = saved_param;
+
+    auto * saved_src_data = r.a_src0->data;
+    r.a_src0->data        = g.data.data() + 576;
+    check_changed("src VA");
+    r.a_src0->data = saved_src_data;
+
+    const ggml_type saved_src_type = r.a_src0->type;
+    r.a_src0->type                 = GGML_TYPE_Q8_0;
+    check_changed("src type");
+    r.a_src0->type = saved_src_type;
+
+    const int64_t saved_src_ne = r.a_src0->ne[0];
+    r.a_src0->ne[0]            = saved_src_ne + 1;
+    check_changed("src ne");
+    r.a_src0->ne[0] = saved_src_ne;
+
+    const size_t saved_src_nb = r.a_src0->nb[3];
+    r.a_src0->nb[3]           = saved_src_nb + 1;
+    check_changed("src nb");
+    r.a_src0->nb[3] = saved_src_nb;
+
+    r.a->src[1] = r.a_src2;  // a previously-null source slot becomes non-null
+    std::vector<uint64_t> src1_words;
+    EXPECT_TRUE(fold_both(src1_words));
+    EXPECT_EQ(src1_words.size(), base_words.size() + 9u);
+    EXPECT_NE(fnv_words(src1_words), base_h);
+    r.a->src[1] = nullptr;
+
+    r.a->flags &= ~GGML_TENSOR_FLAG_COMPUTE;  // node skipped entirely
+    std::vector<uint64_t> skipped_words;
+    EXPECT_TRUE(fold_both(skipped_words));
+    EXPECT_EQ(skipped_words.size(), base_words.size() - 55u);
+    r.a->flags |= GGML_TENSOR_FLAG_COMPUTE;
+}
+
+// The decode shapes: an average-sized (7-node) graph and a 13-node graph, with
+// skipped nodes/sources interleaved. Also pins scratch reuse across changing
+// graph sizes and both diagnostic-argument subsets.
+TEST(GaudiPassFold, DecodeShapeGraphsDifferentialAndScratchReuse) {
+    tensor_pool g7(7 * 8 + 32);
+    build_decode_graph(g7, 7, 0, /*with_skipped=*/true);
+    tensor_pool g13(13 * 8 + 32);
+    build_decode_graph(g13, 13, 3, /*with_skipped=*/true);
+
+    expect_same_fold(g7.nodes);
+    expect_same_fold(g13.nodes);
+
+    // the constructed shapes carry the intended word scale (340 words around a
+    // 6.6-node graph, ~670 around 13 nodes), and the exact count agrees
+    std::vector<uint64_t> ref7;
+    std::vector<uint64_t> ref13;
+    const uint64_t        h7  = gaudi_pass_words(g7.nodes.data(), (int) g7.nodes.size(), ref7);
+    const uint64_t        h13 = gaudi_pass_words(g13.nodes.data(), (int) g13.nodes.size(), ref13);
+    EXPECT_EQ(ref7.size(), gaudi_pass_word_count(g7.nodes.data(), (int) g7.nodes.size()));
+    EXPECT_EQ(ref13.size(), gaudi_pass_word_count(g13.nodes.data(), (int) g13.nodes.size()));
+    EXPECT_GT(ref7.size(), 200u);
+    EXPECT_GT(ref13.size(), 400u);
+    EXPECT_LT(ref7.size(), ref13.size());
+
+    // one scratch vector, alternating graph sizes: the fast fold overwrites and
+    // resizes exactly, leaving no stale tail
+    std::vector<uint64_t> scratch;
+    EXPECT_EQ(gaudi_pass_words_fast(g13.nodes.data(), (int) g13.nodes.size(), scratch), h13);
+    EXPECT_EQ(scratch, ref13);
+    EXPECT_EQ(gaudi_pass_words_fast(g7.nodes.data(), (int) g7.nodes.size(), scratch), h7);
+    EXPECT_EQ(scratch, ref7);
+    EXPECT_EQ(gaudi_pass_words_fast(g13.nodes.data(), (int) g13.nodes.size(), scratch), h13);
+    EXPECT_EQ(scratch, ref13);
+
+    // diagnostic subsets: classes only (struct_key untouched), struct_key only
+    // (classes untouched)
+    {
+        std::vector<uint8_t> old_cls;
+        std::vector<uint8_t> fast_cls;
+        const uint64_t oh = gaudi_pass_words(g13.nodes.data(), (int) g13.nodes.size(), ref13);
+        const uint64_t fh =
+            gaudi_pass_words_fast(g13.nodes.data(), (int) g13.nodes.size(), scratch, &fast_cls, nullptr);
+        std::vector<uint64_t> ref_words;
+        const uint64_t oh2 = gaudi_pass_words(g13.nodes.data(), (int) g13.nodes.size(), ref_words, &old_cls,
+                                              nullptr);
+        EXPECT_EQ(oh2, oh);
+        EXPECT_EQ(fh, oh);
+        EXPECT_EQ(fast_cls, old_cls);
+        EXPECT_EQ(fast_cls.size(), ref_words.size());
+
+        uint64_t old_sk = 0;
+        uint64_t fast_sk = 0;
+        std::vector<uint64_t> ref_words2;
+        const uint64_t oh3 = gaudi_pass_words(g13.nodes.data(), (int) g13.nodes.size(), ref_words2, nullptr,
+                                              &old_sk);
+        const uint64_t fh3 = gaudi_pass_words_fast(g13.nodes.data(), (int) g13.nodes.size(), scratch, nullptr,
+                                                   &fast_sk);
+        EXPECT_EQ(oh3, oh);
+        EXPECT_EQ(fh3, oh);
+        EXPECT_EQ(old_sk, fast_sk);
+    }
+}
+
+// GGML_GAUDI_PASS_KEY_FAST is a strict opt-in: unset, empty and exactly "0"
+// are OFF; any other non-empty value is ON.
+#if !defined(_WIN32)
+TEST(GaudiPassFold, KnobStrictOptIn) {
+    env_writer::unsetenv("GGML_GAUDI_PASS_KEY_FAST");
+    EXPECT_FALSE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
+    env_writer::setenv("GGML_GAUDI_PASS_KEY_FAST", "", 1);
+    EXPECT_FALSE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
+    env_writer::setenv("GGML_GAUDI_PASS_KEY_FAST", "0", 1);
+    EXPECT_FALSE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
+    env_writer::setenv("GGML_GAUDI_PASS_KEY_FAST", "1", 1);
+    EXPECT_TRUE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
+    env_writer::setenv("GGML_GAUDI_PASS_KEY_FAST", "yes", 1);
+    EXPECT_TRUE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
+    env_writer::setenv("GGML_GAUDI_PASS_KEY_FAST", "00", 1);
+    EXPECT_TRUE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
+    env_writer::unsetenv("GGML_GAUDI_PASS_KEY_FAST");
+}
+#endif

@@ -40,6 +40,7 @@
 #include "gaudi-host-map.h"
 #include "gaudi-ops.h"
 #include "gaudi-ops-knobs.h"
+#include "gaudi-pass-fold.h"
 #include "gaudi-prof.h"
 #include "gaudi-scal-operands.h"
 #include "gaudi-timing.h"
@@ -1000,45 +1001,25 @@ struct split_gap_guard {
 // key's three fields — the type, extents and byte strides of every operand and
 // the op's scalar parameters — because those are what turn the same addresses
 // into a different descriptor (the prefill alias), and they are cheap to fold.
-static bool gaudi_pass_node(const ggml_tensor * node) {
-    return !(ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE ||
-             node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE) &&
-           (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
-}
-
-// h878 item 0 — the word classes. A record word's class is what a key-diff
-// census has to name: the route out of a 0.5 % hit rate is different for
-// "op_params only" (patch per pass) than for "addresses" (re-patch the CBs or
-// need address-stable buffers). Keep in sync with gaudi_pass_words below.
-enum pc_word_class : uint8_t {
-    PC_OP       = 0,
-    PC_DST_VA   = 1,
-    PC_DST_TYPE = 2,
-    PC_DST_NE   = 3,
-    PC_DST_NB   = 4,
-    PC_OP_PARAMS = 5,
-    PC_SRC_VA   = 6,
-    PC_SRC_TYPE = 7,
-    PC_SRC_NE   = 8,
-    PC_SRC_NB   = 9,
-    PC_TERM     = 10,
-    PC_CLASS_N  = 11,
-};
+//
+// h1369: the fold itself and the word classes live in gaudi-pass-fold.h, so
+// the device-free host test pins the reference and fast folds against each
+// other word-for-word and hash-for-hash.
 
 static const char * pc_class_name(int c) {
     switch (c) {
-        case PC_OP:        return "op";
-        case PC_DST_VA:    return "dstVA";
-        case PC_DST_TYPE:  return "dstType";
-        case PC_DST_NE:    return "dstNE";
-        case PC_DST_NB:    return "dstNB";
-        case PC_OP_PARAMS: return "opParams";
-        case PC_SRC_VA:    return "srcVA";
-        case PC_SRC_TYPE:  return "srcType";
-        case PC_SRC_NE:    return "srcNE";
-        case PC_SRC_NB:    return "srcNB";
-        case PC_TERM:      return "terminator";
-        default:           return "length";
+        case ggml::gaudi::PC_OP:        return "op";
+        case ggml::gaudi::PC_DST_VA:    return "dstVA";
+        case ggml::gaudi::PC_DST_TYPE:  return "dstType";
+        case ggml::gaudi::PC_DST_NE:    return "dstNE";
+        case ggml::gaudi::PC_DST_NB:    return "dstNB";
+        case ggml::gaudi::PC_OP_PARAMS: return "opParams";
+        case ggml::gaudi::PC_SRC_VA:    return "srcVA";
+        case ggml::gaudi::PC_SRC_TYPE:  return "srcType";
+        case ggml::gaudi::PC_SRC_NE:    return "srcNE";
+        case ggml::gaudi::PC_SRC_NB:    return "srcNB";
+        case ggml::gaudi::PC_TERM:      return "terminator";
+        default:                        return "length";
     }
 }
 
@@ -1057,8 +1038,8 @@ struct pc_diff_state {
     uint64_t recurring = 0;  // a structure key seen before
     uint64_t identical = 0;  // ... and the whole record matched (a legal store candidate)
     uint64_t length_differs = 0;
-    uint64_t diff_hist[PC_CLASS_N] = {};
-    uint64_t seen_hist[PC_CLASS_N] = {};  // class of the first difference among ALL recurring
+    uint64_t diff_hist[ggml::gaudi::PC_CLASS_N] = {};
+    uint64_t seen_hist[ggml::gaudi::PC_CLASS_N] = {};  // class of the first difference among ALL recurring
     std::unordered_map<uint64_t, std::vector<uint64_t>> first;  // structure key -> first record
     std::unordered_map<uint64_t, std::vector<uint8_t>>  first_cls;
     size_t   words_held = 0;
@@ -1079,7 +1060,7 @@ static void pc_diff_emit() {
             s.graphs ? 100.0 * (double) s.recurring / (double) s.graphs : 0.0,
             (unsigned long long) s.identical, (unsigned long long) s.length_differs);
     fprintf(stderr, "[gaudi-pc-diff] --- first difference by class:");
-    for (int c = 0; c < PC_CLASS_N; c++) {
+    for (int c = 0; c < ggml::gaudi::PC_CLASS_N; c++) {
         if (s.diff_hist[c] != 0) {
             fprintf(stderr, " %s %llu", pc_class_name(c), (unsigned long long) s.diff_hist[c]);
         }
@@ -1135,8 +1116,8 @@ static void pc_diff_observe(uint64_t struct_key, const std::vector<uint64_t> & w
         s.identical++;
         return;
     }
-    const uint8_t cls = i < classes.size() ? classes[i] : (uint8_t) PC_CLASS_N;
-    if (cls < PC_CLASS_N) {
+    const uint8_t cls = i < classes.size() ? classes[i] : (uint8_t) ggml::gaudi::PC_CLASS_N;
+    if (cls < ggml::gaudi::PC_CLASS_N) {
         s.diff_hist[cls]++;
     }
 }
@@ -1164,58 +1145,6 @@ bool fold_time_on() {
 
 static fold_clock g_fold;
 
-static uint64_t gaudi_pass_words(const ggml_cgraph * cgraph, std::vector<uint64_t> & words,
-                                 std::vector<uint8_t> * classes = nullptr,
-                                 uint64_t *          struct_key = nullptr) {
-    uint64_t h  = 0xcbf29ce484222325ull;  // FNV-1a, the launcher's own fold
-    uint64_t hs = 0xcbf29ce484222325ull;  // the same fold with the volatile classes zeroed
-    auto     eat = [&](uint64_t v, uint8_t cls) {
-        words.push_back(v);
-        h = (h ^ v) * 0x100000001b3ull;
-        if (classes != nullptr) {
-            classes->push_back(cls);
-        }
-        if (struct_key != nullptr) {
-            const bool volatile_word = cls == PC_DST_VA || cls == PC_SRC_VA || cls == PC_OP_PARAMS;
-            hs = (hs ^ (volatile_word ? 0ull : v)) * 0x100000001b3ull;
-        }
-    };
-    for (int i = 0; i < cgraph->n_nodes; i++) {
-        const ggml_tensor * n = cgraph->nodes[i];
-        if (n == nullptr || !gaudi_pass_node(n)) {
-            continue;
-        }
-        eat((uint64_t) (uint32_t) n->op, PC_OP);
-        eat((uint64_t) (uintptr_t) n->data, PC_DST_VA);
-        eat((uint64_t) (uint32_t) n->type, PC_DST_TYPE);
-        for (int d = 0; d < GGML_MAX_DIMS; d++) {
-            eat(n->ne[d], PC_DST_NE);
-            eat(n->nb[d], PC_DST_NB);
-        }
-        // the op's scalar arguments (scale, eps, ...) — part of the descriptor
-        for (size_t k = 0; k < sizeof(n->op_params) / sizeof(n->op_params[0]); k++) {
-            eat((uint64_t) (uint32_t) n->op_params[k], PC_OP_PARAMS);
-        }
-        for (int s = 0; s < GGML_MAX_SRC; s++) {
-            const ggml_tensor * src = n->src[s];
-            eat(src != nullptr ? (uint64_t) (uintptr_t) src->data : 0ull, PC_SRC_VA);
-            if (src == nullptr) {
-                continue;
-            }
-            eat((uint64_t) (uint32_t) src->type, PC_SRC_TYPE);
-            for (int d = 0; d < GGML_MAX_DIMS; d++) {
-                eat(src->ne[d], PC_SRC_NE);
-                eat(src->nb[d], PC_SRC_NB);
-            }
-        }
-    }
-    eat(0x9E3779B97F4A7C15ull, PC_TERM);  // terminator: an empty list has its own key
-    if (struct_key != nullptr) {
-        *struct_key = hs;
-    }
-    return h;
-}
-
 struct ggml_backend_gaudi_context {
     const int32_t                                device;
     const std::unique_ptr<ggml::gaudi::launcher> launcher;
@@ -1242,6 +1171,14 @@ struct ggml_backend_gaudi_context {
     const bool q8_trace_ = ggml::gaudi::backend_knobs::instance().q8_trace();
     const bool pipeline_ = ggml::gaudi::backend_knobs::instance().pipeline();
     const bool pc_diff_  = ggml::gaudi::backend_knobs::instance().pc_diff();
+    // h1369: the fast L10 key fold (GGML_GAUDI_PASS_KEY_FAST, strict opt-in,
+    // constructor-read). OFF keeps the reference fold and a fresh per-call
+    // vector, so the same-binary A/B compares the whole change.
+    const bool pass_key_fast_ = ggml::gaudi::backend_knobs::instance().pass_key_fast();
+    // h1369: the fast fold's reusable word scratch (per backend context, so no
+    // per-pass allocation and no cross-graph state: every call overwrites it
+    // from index 0 with that graph's exact word list).
+    std::vector<uint64_t> pass_words_scratch_;
 
     explicit ggml_backend_gaudi_context(int32_t device) :
         device(device),
@@ -1457,9 +1394,14 @@ struct ggml_backend_gaudi_context {
         // moved buffer changes the words and the entry never replays. So the
         // h1187 bypass that disabled the cache for any FILL-bearing graph is
         // gone and L10 is back on the 27B.
-        const bool            pass_cache = ctx->launcher->pass_cache_on();
-        std::vector<uint64_t> pass_words;
-        uint64_t              pass_key = 0;
+        const bool            pass_cache    = ctx->launcher->pass_cache_on();
+        const bool            pass_key_fast = ctx->pass_key_fast_;
+        // h1369: the fast fold reuses one per-context scratch vector (no
+        // per-pass allocation); the reference arm keeps a fresh vector per
+        // call so the same-binary A/B compares the whole change.
+        std::vector<uint64_t> pass_words_local;
+        std::vector<uint64_t> & pass_words = pass_key_fast ? ctx->pass_words_scratch_ : pass_words_local;
+        uint64_t              pass_key     = 0;
         if (pass_cache) {
             ctx->launcher->pass_cache_graph_begin();
             // h878 item 0: the key-diff census rides on the same record and
@@ -1468,8 +1410,14 @@ struct ggml_backend_gaudi_context {
             std::vector<uint8_t> pass_classes;
             uint64_t             pass_struct_key = 0;
             auto                 fold_one = [&]() {
-                return pc_diff ? gaudi_pass_words(cgraph, pass_words, &pass_classes, &pass_struct_key)
-                               : gaudi_pass_words(cgraph, pass_words);
+                if (pass_key_fast) {
+                    return pc_diff ? ggml::gaudi::gaudi_pass_words_fast(cgraph->nodes, cgraph->n_nodes, pass_words,
+                                                                        &pass_classes, &pass_struct_key)
+                                   : ggml::gaudi::gaudi_pass_words_fast(cgraph->nodes, cgraph->n_nodes, pass_words);
+                }
+                return pc_diff ? ggml::gaudi::gaudi_pass_words(cgraph->nodes, cgraph->n_nodes, pass_words,
+                                                               &pass_classes, &pass_struct_key)
+                               : ggml::gaudi::gaudi_pass_words(cgraph->nodes, cgraph->n_nodes, pass_words);
             };
             if (fold_time_on()) {
                 const auto t0 = std::chrono::steady_clock::now();
@@ -1638,7 +1586,13 @@ struct ggml_backend_gaudi_context {
                 ctx->launcher->pass_cache_note_refused(
                     ::ggml::gaudi::pass_cache_refused_fill);
             } else if (!gaudi_holds_armed()) {
-                ctx->launcher->pass_cache_store(pass_key, std::move(pass_words));
+                if (pass_key_fast) {
+                    // h1369: the scratch stays reusable; the launcher takes
+                    // ownership of a copy (stores are the rare miss path).
+                    ctx->launcher->pass_cache_store(pass_key, std::vector<uint64_t>(pass_words));
+                } else {
+                    ctx->launcher->pass_cache_store(pass_key, std::move(pass_words));
+                }
             } else {
                 // Counted, not stored: the guard above is unchanged.
                 ctx->launcher->pass_cache_note_refused(
