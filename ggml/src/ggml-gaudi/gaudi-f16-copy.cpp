@@ -39,15 +39,17 @@
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
 
+#include <algorithm>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <thread>
+#include <vector>
 #if !defined(GAUDI_F16_COPY_HOST_ONLY) && (defined(__GNUC__) || defined(__clang__))
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-repack.h"
 
 #include <mutex>
-#include <vector>
 #endif
 
 namespace ggml::gaudi {
@@ -88,6 +90,30 @@ void dequant_row_q4_0(const uint8_t * src, uint16_t * dst, uint32_t k) {
     }
 }
 
+// Dequantize the half-open row range [row_begin, row_end) into its destination
+// rows. Rows are independent and each row's output offset is the same
+// `f16_plane_element_index(row, 0, k)` the serial loop used, so any partition
+// of [0, n) produces byte-identical planes.
+void dequant_rows_q4_0(const uint8_t * src, uint32_t row_begin, uint32_t row_end, uint32_t k,
+                       size_t row_bytes, uint16_t * dst) {
+    for (uint32_t row = row_begin; row < row_end; ++row) {
+        dequant_row_q4_0(src + static_cast<size_t>(row) * row_bytes,
+                         dst + f16_plane_element_index(row, 0, k), k);
+    }
+}
+
+// Contiguous, disjoint row range for worker `worker` of `workers`: the first
+// `n % workers` workers take one extra row so the split covers [0, n) exactly.
+void split_rows_q4_0(uint32_t n, unsigned worker, unsigned workers, uint32_t * row_begin,
+                     uint32_t * row_end) {
+    const uint32_t base  = n / workers;
+    const uint32_t rem   = n % workers;
+    const uint32_t extra = worker < rem ? 1u : 0u;
+    const uint32_t begin = worker * base + std::min<unsigned>(worker, rem);
+    *row_begin           = begin;
+    *row_end             = begin + base + extra;
+}
+
 }  // namespace
 
 bool f16_plane_spec_of(const ggml_tensor * w, f16_plane_spec * out) {
@@ -118,10 +144,49 @@ size_t f16_plane_build_host_q4_0(const uint8_t * src, uint32_t n, uint32_t k, ui
     }
     const size_t count     = static_cast<size_t>(n) * k;
     const size_t row_bytes = static_cast<size_t>(k) / QK4_0 * sizeof(block_q4_0);
-    for (uint32_t n_row = 0; n_row < n; ++n_row) {
-        // row n_row -> dst[n_row*K .. n_row*K + K): K contiguous, K-major rows
-        dequant_row_q4_0(src + static_cast<size_t>(n_row) * row_bytes,
-                         dst + f16_plane_element_index(n_row, 0, k), k);
+
+    // Small inputs (and single-row / single-core hosts) stay serial: thread
+    // creation would cost more than the dequant. Large planes split independent
+    // rows across up to kQ4F16PlaneMaxWorkers workers.
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) {
+        hw = 1;
+    }
+    const unsigned workers =
+        std::min<unsigned>(std::min<unsigned>(kQ4F16PlaneMaxWorkers, hw), n);
+    if (count < kQ4F16PlaneThreadMinElements || workers <= 1) {
+        dequant_rows_q4_0(src, 0, n, k, row_bytes, dst);
+        return count;
+    }
+
+    std::vector<std::thread> threads;
+    try {
+        threads.reserve(workers - 1);
+        for (unsigned w = 1; w < workers; ++w) {
+            uint32_t row_begin = 0;
+            uint32_t row_end   = 0;
+            split_rows_q4_0(n, w, workers, &row_begin, &row_end);
+            threads.emplace_back(dequant_rows_q4_0, src, row_begin, row_end, k, row_bytes, dst);
+        }
+    } catch (const std::exception &) {
+        // Thread creation failed after some workers started: join them before
+        // falling back to the serial build (which rewrites the same bytes).
+        for (std::thread & t : threads) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        dequant_rows_q4_0(src, 0, n, k, row_bytes, dst);
+        return count;
+    }
+
+    // Worker 0 runs on the calling thread; the rest are joined before return.
+    uint32_t row_begin = 0;
+    uint32_t row_end   = 0;
+    split_rows_q4_0(n, 0, workers, &row_begin, &row_end);
+    dequant_rows_q4_0(src, row_begin, row_end, k, row_bytes, dst);
+    for (std::thread & t : threads) {
+        t.join();
     }
     return count;
 }

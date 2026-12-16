@@ -398,6 +398,75 @@ TEST(GaudiF16Copy, F16IsIdentity) {
     check_f16_shape(7, 160);
 }
 
+TEST(GaudiF16Copy, Q4_0ThreadedMatchesSerialAndDeterministic) {
+    const ggml_type_traits * traits = ggml_get_type_traits(GGML_TYPE_Q4_0);
+    ASSERT_NE(traits, nullptr);
+    ASSERT_NE(traits->to_float, nullptr);
+    ASSERT_GE(ggml::gaudi::kQ4F16PlaneMaxWorkers, 2u);
+
+    // Both shapes are above the threading threshold; 37 rows also checks an
+    // uneven split across workers. The reference is built serially row by row
+    // through ggml's own to_float + ggml_fp32_to_fp16.
+    const uint32_t shapes[][2] = {{64, 4096}, {37, 4096}};
+    const bool plant = plant_expected();
+    for (const auto & shape : shapes) {
+        const uint32_t n = shape[0];
+        const uint32_t k = shape[1];
+        const size_t count = static_cast<size_t>(n) * k;
+        ASSERT_GE(count, ggml::gaudi::kQ4F16PlaneThreadMinElements);
+        const std::vector<uint8_t> src = make_q4_0(n, k);
+        const size_t row_bytes = static_cast<size_t>(k / 32) * sizeof(q4_0_block);
+
+        std::vector<uint16_t> first(count + kSlackElements, kSentinel);
+        std::vector<uint16_t> second(count + kSlackElements, kSentinel);
+        ASSERT_EQ(f16_plane_build_host_q4_0(src.data(), n, k, first.data()), count);
+        ASSERT_EQ(f16_plane_build_host_q4_0(src.data(), n, k, second.data()), count);
+
+        std::vector<uint16_t> serial(count, 0);
+        std::vector<float> row_f32(k);
+        for (uint32_t r = 0; r < n; ++r) {
+            traits->to_float(src.data() + static_cast<size_t>(r) * row_bytes, row_f32.data(),
+                             static_cast<int64_t>(k));
+            for (uint32_t c = 0; c < k; ++c) {
+                serial[static_cast<size_t>(r) * k + c] = ggml_fp32_to_fp16(row_f32[c]);
+            }
+        }
+        if (plant) {
+            serial[0] ^= 1u;
+        }
+
+        size_t mismatches_serial = 0;
+        size_t mismatches_determinism = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (first[i] != serial[i]) {
+                if (mismatches_serial < 8) {
+                    std::printf("  [f16-copy] threaded Q4_0 %ux%u element %zu: got 0x%04x want 0x%04x\n",
+                                n, k, i, first[i], serial[i]);
+                }
+                ++mismatches_serial;
+            }
+            if (first[i] != second[i]) {
+                ++mismatches_determinism;
+            }
+        }
+        size_t slack_bad = 0;
+        for (size_t i = count; i < count + kSlackElements; ++i) {
+            if (first[i] != kSentinel || second[i] != kSentinel) {
+                ++slack_bad;
+            }
+        }
+        EXPECT_EQ(mismatches_serial, 0u)
+            << "Q4_0 " << n << "x" << k << ": threaded plane differs from serial reference";
+        EXPECT_EQ(mismatches_determinism, 0u)
+            << "Q4_0 " << n << "x" << k << ": two threaded builds differ";
+        EXPECT_EQ(slack_bad, 0u) << "Q4_0 " << n << "x" << k << ": wrote past N*K elements";
+        std::printf("[f16-copy] threaded vs serial Q4_0 %ux%u: elements %llu, serial_mismatches %zu, "
+                    "determinism_mismatches %zu, slack_bad %zu\n",
+                    n, k, static_cast<unsigned long long>(count), mismatches_serial,
+                    mismatches_determinism, slack_bad);
+    }
+}
+
 TEST(GaudiF16Copy, Q4_0RefusesInvalidShape) {
     uint16_t dst[16];
     for (uint16_t & v : dst) {
@@ -432,12 +501,12 @@ TEST(GaudiF16Copy, TimingQ4_0_17408x5120) {
     const double projected_s = ns_per_element * kModelElements / 1e9;
 
     std::printf("[f16-copy] timing Q4_0 17408x5120: %.1f us, %.3f ns/element, "
-                "projected 26.05e9 elements = %.1f s (single-threaded)\n",
+                "projected 26.05e9 elements = %.1f s (threaded builder)\n",
                 us, ns_per_element, projected_s);
     if (projected_s >= 300.0) {
-        std::printf("[f16-copy] WARNING: projected load %.1f s exceeds the 300 s single-threaded budget\n",
+        std::printf("[f16-copy] WARNING: projected load %.1f s exceeds the 300 s budget\n",
                     projected_s);
     }
     EXPECT_GT(us, 0.0);
-    EXPECT_LT(projected_s, 300.0) << "projected load time exceeds 300 s single-threaded";
+    EXPECT_LT(projected_s, 300.0) << "projected load time exceeds 300 s";
 }

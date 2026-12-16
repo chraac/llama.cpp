@@ -158,11 +158,21 @@ bool f16_plane_spec_of(const struct ggml_tensor * w, f16_plane_spec * out);
 // Returns the number of f16 elements written (n*k), or 0 on refusal.
 size_t f16_plane_build_host(const struct ggml_tensor * w, const f16_plane_spec & spec, uint16_t * dst);
 
+// Threading thresholds for the raw Q4_0 builder below.
+inline constexpr size_t   kQ4F16PlaneThreadMinElements = size_t(1) << 17;
+inline constexpr unsigned kQ4F16PlaneMaxWorkers        = 8;
+
 // The raw-bytes Q4_0 host builder: dequantize `n` rows of `k` values from a
 // contiguous Q4_0 image (`src`, `n * k/32` blocks of 18 bytes) into the [n][k]
 // K-contiguous f16 plane at `dst`. `k` must be a positive multiple of QK4_0
 // (32). Returns the number of f16 elements written (n*k), or 0 on refusal
 // (null pointer, zero shape, or k not a multiple of 32) without writing.
+//
+// Rows are independent, so a plane of at least kQ4F16PlaneThreadMinElements is
+// split across up to kQ4F16PlaneMaxWorkers std::thread workers (contiguous row
+// ranges, each row written at its own f16_plane_element_index offset). The
+// output bytes are bit-identical to the serial build; smaller inputs and
+// workers <= 1 stay serial.
 size_t f16_plane_build_host_q4_0(const uint8_t * src, uint32_t n, uint32_t k, uint16_t * dst);
 
 // Materialise the plane in the device's shared repack arena and return its
