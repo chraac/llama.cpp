@@ -38,6 +38,7 @@
 
 #include "gaudi-arc-cmds.h"  // S26: qid -> QMAN ARC (the fence's DCCM window)
 #include "gaudi-cb.h"
+#include "gaudi-closer-plan.h"  // h1372 C1: the fused closer's chunk plan / wait indices
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-host-map.h"
 #include "gaudi-kernel-loader.h"
@@ -3298,6 +3299,11 @@ class hlthunk_launcher final : public launcher {
     void *                one_scal_buff_           = nullptr;  // h738: hbm_shared handle when the seam is on
     const loaded_kernel * wait_kernel_             = nullptr;
     const loaded_kernel * wait_idx_kernel_         = nullptr;  // merged per-queue waiter
+    // h1372 candidate C1: the fused closer (wait_idx + host-page signal in one
+    // TPC launch), selected by GGML_GAUDI_BATCH_CLOSER_FUSED. Loaded only when
+    // that knob is ON and no closer diagnostic blocks it; a missing ELF is a
+    // named refusal (no silent fallback).
+    const loaded_kernel * closer_fused_kernel_     = nullptr;
     // h1317 Item 9: wait_idx that opens with cache_flush() before its
     // invalidate, selected for the closer wait by GGML_GAUDI_BATCH_WAIT_FLUSH.
     // Loaded only when that knob is ON; a missing ELF is fatal (no fallback).
@@ -4560,6 +4566,15 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CLOSER_NOP"); v != nullptr && v[0] != '\0') {
             batch_closer_nop_ = strcmp(v, "0") != 0;
         }
+        // h1372 candidate C1: fuse the closer's wait_idx chunk and host-page
+        // signal chunk into one closer_fused kernel. Presence check (unset/
+        // empty/exactly "0" = OFF, the shipped split closer). Read once here
+        // with the other batch knobs; eligibility (every closer diagnostic and
+        // depth 2 refuse it) is resolved after all knobs and the launch-queue
+        // depth are final, and the ELF is loaded only then.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CLOSER_FUSED"); v != nullptr && v[0] != '\0') {
+            batch_closer_fused_ = strcmp(v, "0") != 0;
+        }
         if (batch_closer_nop_) {
             if (batch_wait_flush_ || batch_wait_rstpref_ || batch_publish_const_ || order_nospin_) {
                 GGML_LOG_ERROR(
@@ -4699,6 +4714,46 @@ class hlthunk_launcher final : public launcher {
                         "advanced by the device (seq_advance); L10 %s\n",
                         pass_cache_on_ ? "pass cache ON (one entry per graph)" :
                                          "pass cache OFF (GGML_GAUDI_PASS_CACHE unset/0)");
+            }
+        }
+        // h1372 candidate C1: resolve the fused closer after every knob parse
+        // and the final launch-queue depth. Every closer/publish diagnostic is
+        // mutually exclusive with the fused mode so those arms keep their exact
+        // chunk lists; the ELF is loaded only after the refusal check, and a
+        // missing ELF is a named refusal (never a silent fallback).
+        if (batch_closer_fused_) {
+            closer_conflict_flags cf;
+            cf.mailbox_host       = batch_mailbox_host_;
+            cf.order_nospin       = order_nospin_;
+            cf.closer_nop         = batch_closer_nop_;
+            cf.wait_flush         = batch_wait_flush_;
+            cf.wait_rstpref       = batch_wait_rstpref_;
+            cf.publish_const      = batch_publish_const_;
+            cf.closer_device      = batch_closer_device_;
+            cf.witness            = batch_witness_;
+            cf.witness_pre        = batch_witness_pre_;
+            cf.tail_witness       = batch_tail_witness_;
+            cf.closer_witness     = batch_closer_witness_;
+            cf.signal_dual        = batch_signal_dual_;
+            cf.signal_retry       = batch_signal_retry_;
+            cf.signal_sentinel    = batch_signal_sentinel_;
+            cf.signal_selfwitness = batch_signal_selfwitness_;
+            cf.signal_fence       = batch_signal_fence_;
+            cf.depth2             = queue_depth_ > 1;
+            if (const char * why = closer_fused_refusal(cf)) {
+                GGML_LOG_INFO(
+                    "ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_FUSED ignored (%s); using the split closer\n", why);
+                batch_closer_fused_ = false;
+            } else {
+                closer_fused_kernel_ = kernels_->get("closer_fused");
+                if (closer_fused_kernel_ == nullptr) {
+                    GGML_LOG_ERROR(
+                        "ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_FUSED is set but the closer_fused kernel could "
+                        "not be loaded (closer_fused_gaudi2.o)\n");
+                    return false;
+                }
+                GGML_LOG_INFO(
+                    "ggml-gaudi: batch: closer uses the fused wait+publish kernel (GGML_GAUDI_BATCH_CLOSER_FUSED)\n");
             }
         }
         // pass size: a decode token is ~440 ops and each pass costs ~220 us of
@@ -5281,7 +5336,8 @@ class hlthunk_launcher final : public launcher {
             }
             return true;
         }
-        if (!mirror_ready_ || wait_idx_kernel_ == nullptr) {
+        const bool wait_ready = batch_closer_fused_ ? (closer_fused_kernel_ != nullptr) : (wait_idx_kernel_ != nullptr);
+        if (!mirror_ready_ || !wait_ready) {
             if (queue_depth_ > 1) {
                 GGML_LOG_ERROR(
                     "ggml-gaudi: scal-pass: depth 2 needs the closer wait (mirror %d, wait_idx %d); "
@@ -5291,9 +5347,10 @@ class hlthunk_launcher final : public launcher {
             }
             return true;
         }
-        const uint32_t        qid   = batch_closer_qid();
-        const uint32_t        dcore = gaudi2_qid_dcore(qid);
-        std::vector<uint32_t> widx;
+        const uint32_t qid   = batch_closer_qid();
+        const uint32_t dcore = gaudi2_qid_dcore(qid);
+        const closer_kind plan = closer_plan_select(batch_mailbox_host_, !batch_build_words_.empty(), mirror_ready_,
+                                                    wait_ready, batch_closer_fused_);
         // h1298: wait on each queue's LAST published word only. Every earlier
         // word on that queue is published by a later chunk on the same queue
         // (the carry prologue, or that queue's tail signal), and a TPC runs a
@@ -5302,16 +5359,18 @@ class hlthunk_launcher final : public launcher {
         // batch_publish_tails(). The full-list fallback only fires if the
         // bookkeeping disagrees with the word list; it keeps the wait sound
         // rather than signalling the host page early.
-        widx.reserve(batch_last_word_.empty() ? batch_build_words_.size() : batch_last_word_.size());
-        if (batch_last_word_.empty()) {
-            for (const batch_word & w : batch_build_words_) {
-                widx.push_back((uint32_t) ((w.va - mail_va_) / sizeof(int32_t)));
+        std::vector<uint32_t> widx = closer_wait_indices(mail_va_, batch_last_word_, batch_build_words_);
+        // h1372 candidate C1: with GGML_GAUDI_BATCH_CLOSER_FUSED one fused
+        // chunk replaces the wait_idx chunk (and its witness instruments) plus
+        // the closer signal; the kernel spins on the same index list and
+        // writes the host page only after the whole loop. Every diagnostic
+        // that sits between or around those two chunks is refused under fused
+        // (see closer_fused_refusal), so this branch has no witness chunks.
+        if (plan == closer_kind::fused) {
+            if (!batch_push_closer_fused(qid, dcore, widx, mirror_page_.host_va)) {
+                return false;
             }
         } else {
-            for (const auto & kv : batch_last_word_) {
-                widx.push_back((uint32_t) ((kv.second - mail_va_) / sizeof(int32_t)));
-            }
-        }
         // h1317 Item 6: the witness signal. One extra signal on this queue,
         // after the tail signals and before the closer's wait_idx, publishing
         // whatever a TPC reads from the args page right now into op 0 slot 23
@@ -5358,6 +5417,7 @@ class hlthunk_launcher final : public launcher {
         if (!batch_push_publish(qid, dcore, closer_word_va, nullptr, /*closer*/ true)) {
             return false;
         }
+        }
         // h1331: the launch queue's device-advanced sequence. This is the VERY
         // LAST chunk of the pass, on the closer's queue, after the closer wait
         // (which fenced every queue's last publish) and after the closer signal
@@ -5371,6 +5431,61 @@ class hlthunk_launcher final : public launcher {
         }
         batch_mirror_closed_ = true;
         return true;
+    }
+
+    // h1372 candidate C1: the fused closer chunk — one TPC launch that spins on
+    // every index in `widx` (each queue's last published word, or the full word
+    // list fallback) and ONLY THEN stores the pass sequence into `word_va` (the
+    // host-mapped completion page). Descriptor: mailbox {W}, idx {N} (empty when
+    // no words), target sequence {1}, word {1}. Same sync-class program shape as
+    // batch_push_wait_idx / batch_push_publish. An empty wait list is legal:
+    // the kernel's loop is skipped and the page is still written (the same
+    // completion semantics as a skipped wait chunk + signal).
+    bool batch_push_closer_fused(uint32_t qid, uint32_t dcore, const std::vector<uint32_t> & widx, uint64_t word_va) {
+        if (closer_fused_kernel_ == nullptr) {
+            return false;  // loaded only under the knob; a null here is a bug
+        }
+        if (!tpc::tpc_cmd_sync_ok()) {
+            return false;
+        }
+        const uint64_t idx_va = widx.empty() ? 0 : batch_push_data(widx.data(), widx.size() * sizeof(uint32_t));
+        if (!widx.empty() && idx_va == 0) {
+            return false;
+        }
+        tpc::desc wd  = {};
+        wd.tensors[0] = tpc::make_tensor_1d(mail_va_, (uint32_t) batch_mail_words_, 4);
+        wd.tensors[1] = widx.empty() ? tpc::tensor_desc{} : tpc::make_tensor_1d(idx_va, (uint32_t) widx.size(), 4);
+        wd.tensors[2] = tpc::make_tensor_1d(batch_wait_va_, 1, 4);  // the pass sequence to reach
+        wd.tensors[3] = tpc::make_tensor_1d(word_va, 1, 4);         // the host completion page word
+        wd.so.message = 0u;  // never increment: a 15-bit SO overflows (see desc.so.message)
+        uint32_t sslot = 0;
+        if (!img_arena_ && !next_so_slot(dcore, sslot)) {
+            return false;  // arena: slot 0, a constant (see the main loop)
+        }
+        wd.so.addr          = gaudi_so_addr(dcore, sslot);
+        wd.k.kernel_base_lo = (uint32_t) (closer_fused_kernel_->device_addr & 0xFFFFFFFFu);
+        wd.k.kernel_base_hi = (uint32_t) (closer_fused_kernel_->device_addr >> 32);
+        wd.k.tid[0][1]      = 1;
+        wd.k.kernel_config  = tpc::default_kernel_config(0);
+        cb::builder b;
+        tpc::program_layout play = tpc::build_program(b, wd, closer_fused_kernel_->device_addr, nullptr, /*pulses*/ 0,
+                                                      /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(),
+                                                      tpc::program_role::sync, qid);
+        if (batch_trace_) {
+            GGML_LOG_INFO("ggml-gaudi: closer_fused chunk qid %u words %zu (idx at 0x%llx) word 0x%llx\n", qid,
+                          widx.size(), (unsigned long long) idx_va, (unsigned long long) word_va);
+        }
+        b.align_to(64);
+        const size_t before = batch_chunks_.size();
+        const bool   pushed = batch_push(b.bytes().data(), b.bytes().size(), qid);
+        if (pushed) {
+            batch_note_prefixed(before, play.prefixed);
+            // One chunk plays both roles: counted as publish so the census
+            // remainder (total - publish - wait) stays exactly the op chunks.
+            order_tag('P', qid);
+            pub_chunks_++;
+        }
+        return pushed;
     }
 
     // h1317 Item 6: after a mailbox miss (or in the plain copy-read fallback)
@@ -8440,6 +8555,10 @@ class hlthunk_launcher final : public launcher {
     // wait_nop body (diagnostic: does not poll) while keeping MAILBOX_HOST and
     // the closer signal; mutually exclusive with the other wait selectors.
     bool                            batch_closer_nop_               = false;
+    // h1372 candidate C1: GGML_GAUDI_BATCH_CLOSER_FUSED (default OFF, opt-in
+    // knob). When ON (and no closer diagnostic blocks it) the closer is one
+    // closer_fused chunk instead of wait_idx + host-page signal.
+    bool                            batch_closer_fused_             = false;
     uint64_t                        witness_dual_reported_pass_     = UINT64_MAX;  // one witness-dual line per pass
     // h1317 Item 10: GGML_GAUDI_BATCH_PUBLISH_CONST selects the constant-flag
     // protocol (signal_const / wait_idx_const, per-pass mailbox zeroing);

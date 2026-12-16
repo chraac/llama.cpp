@@ -60,6 +60,12 @@ set(ELF_MANIFEST_ROWS
     "cast_f32_to_bf16|1|1|generic|h1213_glue_registration|72|ggml_cast_f32_to_bf16|instantiate_cast|i|1"
     "cast_f32_to_f16|1|1|generic|h1213_glue_registration|73|ggml_cast_f32_to_f16|instantiate_cast|i|1"
     "cast_f16_to_f32|1|1|generic|h1213_glue_registration|74|ggml_cast_f16_to_f32|instantiate_cast|i|1"
+    # h1372 candidate C1: the fused pass closer — one TPC launch that spins on
+    # every queue's last published word, then stores the pass sequence into the
+    # host-mapped completion page (its own ELF, selected by
+    # GGML_GAUDI_BATCH_CLOSER_FUSED; card-only, no glue blob, no sim test by
+    # design, like the other protocol kernels).
+    "closer_fused|1|0|-||-1||||1"
     "concat_f32|1|1|generic|concat_f32|47|ggml_concat_f32_gaudi2|instantiate_concat_f32||1"
     "copy_f32|1|1|generic|copy_f32|32|ggml_copy_f32_gaudi2|instantiate_copy_f32||1"
     # h299: the packed conv-state copy (decode view form). Own ELF so the
