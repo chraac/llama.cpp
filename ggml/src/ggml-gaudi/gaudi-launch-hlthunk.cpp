@@ -4566,15 +4566,14 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CLOSER_NOP"); v != nullptr && v[0] != '\0') {
             batch_closer_nop_ = strcmp(v, "0") != 0;
         }
-        // h1372 candidate C1: fuse the closer's wait_idx chunk and host-page
-        // signal chunk into one closer_fused kernel. Presence check (unset/
-        // empty/exactly "0" = OFF, the shipped split closer). Read once here
-        // with the other batch knobs; eligibility (every closer diagnostic and
-        // depth 2 refuse it) is resolved after all knobs and the launch-queue
-        // depth are final, and the ELF is loaded only then.
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CLOSER_FUSED"); v != nullptr && v[0] != '\0') {
-            batch_closer_fused_ = strcmp(v, "0") != 0;
-        }
+        // h1372 C1: fuse the closer's wait_idx chunk and host-page signal
+        // chunk into one closer_fused kernel. DEFAULT ON: unset, empty and any
+        // value except the literal "0" select it (env_not_zero, the CS_SINGLE /
+        // SO_PER_PART shape); "0" keeps the split closer. Read once here with
+        // the other batch knobs; eligibility (every closer diagnostic and depth
+        // 2 refuse it) is resolved after all knobs and the launch-queue depth
+        // are final, and the ELF is loaded only then.
+        batch_closer_fused_ = env_not_zero("GGML_GAUDI_BATCH_CLOSER_FUSED");
         if (batch_closer_nop_) {
             if (batch_wait_flush_ || batch_wait_rstpref_ || batch_publish_const_ || order_nospin_) {
                 GGML_LOG_ERROR(
@@ -8555,10 +8554,10 @@ class hlthunk_launcher final : public launcher {
     // wait_nop body (diagnostic: does not poll) while keeping MAILBOX_HOST and
     // the closer signal; mutually exclusive with the other wait selectors.
     bool                            batch_closer_nop_               = false;
-    // h1372 candidate C1: GGML_GAUDI_BATCH_CLOSER_FUSED (default OFF, opt-in
-    // knob). When ON (and no closer diagnostic blocks it) the closer is one
-    // closer_fused chunk instead of wait_idx + host-page signal.
-    bool                            batch_closer_fused_             = false;
+    // h1372 C1: GGML_GAUDI_BATCH_CLOSER_FUSED (default ON: unset/empty = ON,
+    // the literal "0" = OFF). When ON (and no closer diagnostic blocks it) the
+    // closer is one closer_fused chunk instead of wait_idx + host-page signal.
+    bool                            batch_closer_fused_             = true;
     uint64_t                        witness_dual_reported_pass_     = UINT64_MAX;  // one witness-dual line per pass
     // h1317 Item 10: GGML_GAUDI_BATCH_PUBLISH_CONST selects the constant-flag
     // protocol (signal_const / wait_idx_const, per-pass mailbox zeroing);

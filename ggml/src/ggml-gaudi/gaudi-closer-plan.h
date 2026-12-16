@@ -24,14 +24,15 @@
 // one header so the device-free host test exercises the same predicates the
 // launcher uses.
 //
-// The shipped closer (GGML_GAUDI_BATCH_CLOSER_FUSED off) appends TWO chunks on
-// the closer queue: a wait_idx chunk spinning on every queue's last published
-// word, then a signal chunk writing the pass sequence into the host completion
-// page. Candidate C1 fuses them into ONE chunk (kernels/closer_fused_gaudi2.c)
-// that emits the same host-page store only after the same wait completes.
+// The split closer (GGML_GAUDI_BATCH_CLOSER_FUSED=0) appends TWO chunks on the
+// closer queue: a wait_idx chunk spinning on every queue's last published word,
+// then a signal chunk writing the pass sequence into the host completion page.
+// C1 fuses them into ONE chunk (kernels/closer_fused_gaudi2.c) that emits the
+// same host-page store only after the same wait completes; it is the DEFAULT
+// (unset/empty = ON, the literal "0" = OFF).
 //
 // Everything here is constructor-read / per-pass-pure: no environment reads and
-// no device calls. The knob itself (GGML_GAUDI_BATCH_CLOSER_FUSED, default OFF)
+// no device calls. The knob itself (GGML_GAUDI_BATCH_CLOSER_FUSED, default ON)
 // is read once in ensure_batch() with the other batch knobs; this header only
 // decides eligibility from the resolved flags and builds the wait index list.
 

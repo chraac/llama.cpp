@@ -4,8 +4,8 @@
 // The launcher's batch_mirror_close() uses gaudi-closer-plan.h to decide the
 // closer plan, refuse the fused mode under every diagnostic knob, and build the
 // wait index list. These cases pin that decomposition:
-//   * the fused knob's eligibility rules (default OFF; every diagnostic and
-//     depth 2 refuse it by name; the shipped split path is unchanged);
+//   * the fused knob's eligibility rules (default ON; every diagnostic and
+//     depth 2 refuse it by name; the split path stays the fallback);
 //   * the closer chunk counts — split = 2 (+ witness chunks), fused = 1, so a
 //     pass's total chunks are n_queues+2 (split) vs n_queues+1 (fused);
 //   * the wait list picks each queue's LAST word (multi-queue p8/p16 cover all
