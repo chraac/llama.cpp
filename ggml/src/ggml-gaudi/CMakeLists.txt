@@ -378,6 +378,17 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-exact-device PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-exact-device PRIVATE "LINKER:--no-as-needed")
 
+        # h1370: the model-free pass-row ladder probe. One graph of N fused
+        # rms_norm_scale_f32 launches; the profiling CSV's `pass` rows carry
+        # the one batch pass per graph (a=ops, b=chunks). Links the shipped
+        # backend like test-gaudi-exact-device; it is only run on the card.
+        add_executable(gaudi-pass21-probe tests/gaudi-pass21-probe.cpp)
+        target_include_directories(gaudi-pass21-probe PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(gaudi-pass21-probe PRIVATE ggml)
+        target_link_options(gaudi-pass21-probe PRIVATE "LINKER:--no-as-needed")
+
         # H3 rung-1 v3: the scal-ccb transport against the stub's Tier-3
         # scheduler emulator (ARC block maps, ccb registration, PI doorbell,
         # window padding, a full update_recipe_base + dispatch launch)
