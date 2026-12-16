@@ -222,6 +222,16 @@ class scal_pass_knobs {
         });
     }
 
+    // h1375: GGML_GAUDI_LIST_KEY_FAST, the strict opt-in fast list-cache key
+    // path (word-wise field hash, no key-material build on hits). OFF when
+    // unset, empty or exactly "0"; any other non-empty value is ON. Read once
+    // per process; the parse is the pure scal_list_key_fast_value_on.
+    bool list_key_fast() {
+        return read(list_key_fast_, []() -> bool {
+            return scal_list_key_fast_value_on(knob_getenv("GGML_GAUDI_LIST_KEY_FAST"));
+        });
+    }
+
     // h1331/R2: GGML_GAUDI_SCAL_PASS_QUEUE, the launch queue's depth on the
     // scal pass route. `1` (unset, empty, or exactly "1") is today's behaviour:
     // retire the previous pass before submitting the next one. `2` submits
@@ -259,6 +269,7 @@ class scal_pass_knobs {
         list_cache_cfg_ = {};
         timing_         = {};
         trace_          = {};
+        list_key_fast_  = {};
         queue_depth_    = {};
         load();
     }
@@ -280,6 +291,7 @@ class scal_pass_knobs {
         (void) list_cache_cfg();
         (void) timing();
         (void) trace();
+        (void) list_key_fast();
         (void) queue_depth();
     }
 
@@ -307,6 +319,7 @@ class scal_pass_knobs {
     once<scal_list_cache_cfg> list_cache_cfg_;
     once<bool>                timing_;
     once<bool>                trace_;
+    once<bool>                list_key_fast_;
     once<uint32_t>            queue_depth_;
 };
 

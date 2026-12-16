@@ -2177,6 +2177,393 @@ TEST(ScalListCacheHost, PrefixAndRoundIndicesComposeAndReplayIdentically) {
 }
 
 // ---------------------------------------------------------------------------
+// h1375: GGML_GAUDI_LIST_KEY_FAST — the strict opt-in fast list-cache key path
+// (word-wise field hash, no material build on hits, full verdict). Host-only.
+// ---------------------------------------------------------------------------
+struct list_key_fast_guard {
+    explicit list_key_fast_guard(bool on) {
+        if (on) {
+            env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "1", 1);
+        } else {
+            env_writer::unsetenv("GGML_GAUDI_LIST_KEY_FAST");
+        }
+        scal_pass_knobs::instance().reset();  // explicit: the knob is read once per process
+    }
+    ~list_key_fast_guard() {
+        env_writer::unsetenv("GGML_GAUDI_LIST_KEY_FAST");
+        scal_pass_knobs::instance().reset();
+    }
+};
+
+struct cache_pass_record {
+    uint32_t             stage_calls   = 0;
+    uint32_t             last_off      = 0;
+    uint32_t             area_bytes    = 0;
+    uint32_t             program_bytes = 0;
+    uint32_t             staged_bytes  = 0;
+    uint32_t             n_lists       = 0;
+    std::vector<uint8_t> program;
+    uint64_t             hits = 0, misses = 0, staged = 0;
+    size_t               entries = 0;
+};
+
+// The same pass sequence on a fresh cache, under the requested arm: misses,
+// hits, a second distinct pass, an all-or-nothing eviction and a 2-chunk pass.
+// The test asserts the two arms produce identical records pass by pass.
+static std::vector<cache_pass_record> run_cache_arm_sequence(bool fast) {
+    list_key_fast_guard guard(fast);
+    scal_pass_opts      opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_list_cache cache;
+    cache.configure(true, 1024);  // two 512-B list slots -> eviction happens
+    list_cache_probe probe;
+    std::string      err;
+    scal_pass_chunk  a       = { 0x10000u, 24u, tpc_qid(0) };
+    scal_pass_chunk  b       = { 0x10100u, 24u, tpc_qid(0) };
+    scal_pass_chunk  c       = { 0x10200u, 24u, tpc_qid(0) };
+    scal_pass_chunk  two[2]  = { { 0x10000u, 24u, tpc_qid(0) }, { 0x10100u, 24u, tpc_qid(0) } };
+
+    std::vector<cache_pass_record> out;
+    auto record = [&](uint32_t before_stage, const scal_tpc_pass_plan & plan) {
+        cache_pass_record r;
+        r.stage_calls   = probe.stage_calls - before_stage;
+        r.last_off      = probe.last_off;
+        r.area_bytes    = plan.area_bytes;
+        r.program_bytes = plan.program_bytes;
+        r.staged_bytes  = plan.staged_bytes;
+        r.n_lists       = plan.n_lists;
+        r.program       = probe.last_program;
+        r.hits          = cache.hits();
+        r.misses        = cache.misses();
+        r.staged        = cache.staged_bytes();
+        r.entries       = cache.entries();
+        out.push_back(std::move(r));
+    };
+    auto run = [&](const scal_pass_chunk * chunks, size_t n) {
+        const uint32_t      before = probe.stage_calls;
+        scal_tpc_pass_plan  plan;
+        EXPECT_TRUE(run_cache_pass(cache, chunks, n, opts, opts.recipe_base_va, &probe, &plan, &err)) << err;
+        record(before, plan);
+    };
+
+    run(&a, 1);      // miss, stage at 0
+    run(&a, 1);      // hit
+    run(&b, 1);      // miss, stage at 512
+    run(&a, 1);      // hit
+    run(&c, 1);      // miss, evicts a and b, stage at 0
+    run(&a, 1);      // miss, stage at 512
+    run(&a, 1);      // hit
+    run(two, 2);     // 2-chunk pass: different key (n), evicts, stage at 0
+    run(two, 2);     // hit
+    return out;
+}
+
+TEST(ScalListCacheHost, FastAndLegacyArmsAgreePassByPass) {
+    const std::vector<cache_pass_record> legacy = run_cache_arm_sequence(false);
+    const std::vector<cache_pass_record> fast   = run_cache_arm_sequence(true);
+    ASSERT_EQ(legacy.size(), fast.size());
+    ASSERT_EQ(legacy.size(), 9u);
+    for (size_t i = 0; i < legacy.size(); i++) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(fast[i].stage_calls, legacy[i].stage_calls);
+        EXPECT_EQ(fast[i].last_off, legacy[i].last_off);
+        EXPECT_EQ(fast[i].area_bytes, legacy[i].area_bytes);
+        EXPECT_EQ(fast[i].program_bytes, legacy[i].program_bytes);
+        EXPECT_EQ(fast[i].staged_bytes, legacy[i].staged_bytes);
+        EXPECT_EQ(fast[i].n_lists, legacy[i].n_lists);
+        EXPECT_EQ(fast[i].program, legacy[i].program);
+        EXPECT_EQ(fast[i].hits, legacy[i].hits);
+        EXPECT_EQ(fast[i].misses, legacy[i].misses);
+        EXPECT_EQ(fast[i].staged, legacy[i].staged);
+        EXPECT_EQ(fast[i].entries, legacy[i].entries);
+    }
+    // Sanity: the sequence really exercised misses, hits and eviction.
+    EXPECT_GT(fast.back().hits, 0u);
+    EXPECT_GT(fast.back().misses, 0u);
+    EXPECT_GT(fast.back().staged, 0u);
+}
+
+TEST(ScalListCacheHost, FastHitDoesNotBuildKeyMaterial) {
+    list_key_fast_guard guard(true);
+    scal_pass_opts      opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_pass_chunk chunks[2] = { { 0x10000u, 24u, tpc_qid(0) }, { 0x10100u, 24u, tpc_qid(0) } };
+    scal_list_cache cache;
+    cache.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+    list_cache_probe probe;
+    std::string      err;
+
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 2, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    ASSERT_EQ(probe.stage_calls, 1u);
+    // A fast hit must neither refill nor clear the key-material scratch. Plant a
+    // sentinel and prove the hit leaves it untouched (no material build).
+    const std::vector<uint8_t> sentinel(7, 0xAB);
+    cache.key_scratch() = sentinel;
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 2, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(cache.hits(), 1u);
+    EXPECT_EQ(cache.key_scratch(), sentinel);
+    // The legacy arm builds the material into the scratch on every pass.
+    {
+        list_key_fast_guard legacy(false);
+        scal_list_cache      lcache;
+        lcache.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+        list_cache_probe lprobe;
+        ASSERT_TRUE(run_cache_pass(lcache, chunks, 2, opts, opts.recipe_base_va, &lprobe, nullptr, &err))
+            << err;
+        lcache.key_scratch() = sentinel;
+        ASSERT_TRUE(run_cache_pass(lcache, chunks, 2, opts, opts.recipe_base_va, &lprobe, nullptr, &err))
+            << err;
+        EXPECT_EQ(lprobe.stage_calls, 1u);
+        EXPECT_EQ(lcache.hits(), 1u);
+        EXPECT_NE(lcache.key_scratch(), sentinel);  // legacy rebuilt the material on the hit
+        EXPECT_EQ(lcache.key_scratch(),
+                  scal_list_cache_key_material(chunks, 2, opts, opts.recipe_base_va));
+    }
+}
+
+TEST(ScalListCacheHost, FastKeyAndVerdictDiscriminateEveryField) {
+    scal_pass_chunk base_chunks[2] = { { 0x10000u, 24u, tpc_qid(0), 0u },
+                                       { 0x10100u, 24u, tpc_qid(0), 0u } };
+    scal_pass_opts  opts{};
+    opts.recipe_base_va = 0x10000u;
+    const uint64_t base_rb  = opts.recipe_base_va;
+    const auto     base_mat = scal_list_cache_key_material(base_chunks, 2, opts, base_rb);
+    const uint64_t base_key = scal_list_cache_key_fast_fields(base_chunks, 2, opts, base_rb);
+    EXPECT_EQ(base_key, scal_list_cache_key_fast_material(base_mat));
+    EXPECT_TRUE(scal_list_cache_material_matches_fields(base_mat, base_chunks, 2, opts, base_rb));
+
+    auto expect_distinct = [&](const std::string & what, const scal_pass_chunk * ch, size_t n,
+                               const scal_pass_opts & o, uint64_t rb) {
+        const auto     m = scal_list_cache_key_material(ch, n, o, rb);
+        const uint64_t k = scal_list_cache_key_fast_fields(ch, n, o, rb);
+        EXPECT_NE(k, base_key) << what;
+        EXPECT_EQ(k, scal_list_cache_key_fast_material(m)) << what;
+        EXPECT_TRUE(scal_list_cache_material_matches_fields(m, ch, n, o, rb)) << what;
+        EXPECT_FALSE(scal_list_cache_material_matches_fields(base_mat, ch, n, o, rb)) << what;
+    };
+
+    // Canonicalisation: nullptr chunks is n = 0 (same as a pointer with n = 0).
+    EXPECT_EQ(scal_list_cache_key_fast_fields(nullptr, 0, opts, base_rb),
+              scal_list_cache_key_fast_fields(base_chunks, 0, opts, base_rb));
+    const auto m_null = scal_list_cache_key_material(nullptr, 0, opts, base_rb);
+    const auto m_zero = scal_list_cache_key_material(base_chunks, 0, opts, base_rb);
+    EXPECT_EQ(m_null, m_zero);
+    EXPECT_TRUE(scal_list_cache_material_matches_fields(m_null, nullptr, 0, opts, base_rb));
+    EXPECT_TRUE(scal_list_cache_material_matches_fields(m_null, base_chunks, 0, opts, base_rb));
+    EXPECT_EQ(scal_list_cache_key_fast_fields(nullptr, 0, opts, base_rb),
+              scal_list_cache_key_fast_material(m_null));
+
+    // n
+    expect_distinct("n", base_chunks, 1, opts, base_rb);
+    expect_distinct("n=0", base_chunks, 0, opts, base_rb);
+
+    // recipe_base
+    expect_distinct("recipe_base", base_chunks, 2, opts, base_rb + 0x1000u);
+
+    // list_end
+    {
+        scal_pass_opts o = opts;
+        o.list_end       = scal_pass_list_end::pad;
+        expect_distinct("list_end", base_chunks, 2, o, base_rb);
+    }
+    // effective bracket: explicit enum and the historical alias agree; each
+    // bracket value distinct from none.
+    {
+        scal_pass_opts o_disp = opts;
+        o_disp.bracket        = scal_pass_bracket::dispatch;
+        expect_distinct("bracket dispatch", base_chunks, 2, o_disp, base_rb);
+
+        scal_pass_opts o_alias = opts;
+        o_alias.barrier_bracket = true;
+        EXPECT_EQ(scal_list_cache_key_fast_fields(base_chunks, 2, o_disp, base_rb),
+                  scal_list_cache_key_fast_fields(base_chunks, 2, o_alias, base_rb));
+        EXPECT_EQ(scal_list_cache_key_material(base_chunks, 2, o_disp, base_rb),
+                  scal_list_cache_key_material(base_chunks, 2, o_alias, base_rb));
+
+        scal_pass_opts o_launch = opts;
+        o_launch.bracket        = scal_pass_bracket::launch;
+        expect_distinct("bracket launch", base_chunks, 2, o_launch, base_rb);
+    }
+    // skip_recipe_base_update
+    {
+        scal_pass_opts o = opts;
+        o.skip_recipe_base_update = true;
+        expect_distinct("skip_recipe_base_update", base_chunks, 2, o, base_rb);
+    }
+    // cpu_all
+    {
+        scal_pass_opts o = opts;
+        o.cpu_all         = true;
+        expect_distinct("cpu_all", base_chunks, 2, o, base_rb);
+    }
+    // split
+    {
+        scal_pass_opts o = opts;
+        o.split           = false;
+        expect_distinct("split", base_chunks, 2, o, base_rb);
+    }
+    // rounding
+    {
+        scal_pass_opts o = opts;
+        o.rounding        = scal_pass_rounding::merge;
+        expect_distinct("rounding", base_chunks, 2, o, base_rb);
+    }
+    // per chunk: cb_va, cb_size, qid, flags (both positions).
+    for (size_t i = 0; i < 2; i++) {
+        {
+            scal_pass_chunk c[2] = { base_chunks[0], base_chunks[1] };
+            c[i].cb_va ^= 0x1000u;
+            expect_distinct("chunk " + std::to_string(i) + " cb_va", c, 2, opts, base_rb);
+        }
+        {
+            scal_pass_chunk c[2] = { base_chunks[0], base_chunks[1] };
+            c[i].cb_size += 8u;
+            expect_distinct("chunk " + std::to_string(i) + " cb_size", c, 2, opts, base_rb);
+        }
+        {
+            scal_pass_chunk c[2] = { base_chunks[0], base_chunks[1] };
+            c[i].qid             = tpc_qid(1);
+            expect_distinct("chunk " + std::to_string(i) + " qid", c, 2, opts, base_rb);
+        }
+        {
+            scal_pass_chunk c[2] = { base_chunks[0], base_chunks[1] };
+            c[i].flags |= SCAL_PASS_CHUNK_PREFIXED;
+            expect_distinct("chunk " + std::to_string(i) + " flags", c, 2, opts, base_rb);
+        }
+    }
+}
+
+TEST(ScalListCacheHost, FastKeyCollisionWithDifferentMaterialIsAMiss) {
+    list_key_fast_guard guard(true);
+    scal_pass_opts      opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_pass_chunk a   = { 0x10000u, 24u, tpc_qid(0) };
+    scal_pass_chunk b   = { 0x10100u, 24u, tpc_qid(0) };
+    const auto     ma   = scal_list_cache_key_material(&a, 1, opts, opts.recipe_base_va);
+    const auto     mb   = scal_list_cache_key_material(&b, 1, opts, opts.recipe_base_va);
+    ASSERT_NE(ma, mb);
+    const uint64_t key_a = scal_list_cache_key_fast_fields(&a, 1, opts, opts.recipe_base_va);
+
+    scal_list_cache cache;
+    cache.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+    uint32_t off     = 0;
+    bool     evicted = false;
+    ASSERT_TRUE(cache.reserve(SCAL_PASS_LIST_PAIR_BYTES, &off, &evicted));
+    EXPECT_EQ(off, 0u);
+    scal_tpc_pass_plan plan{};
+    plan.area_bytes    = SCAL_PASS_LIST_PAIR_BYTES;
+    plan.program_bytes = 3;
+    const std::vector<uint8_t> program = { 1, 2, 3 };
+    // Store b's material under a's key: a 64-bit key collision.
+    cache.commit_fast(key_a, mb, off, plan, program);
+    EXPECT_EQ(cache.entries(), 1u);
+
+    // Key matches, material differs: rejected as a miss (no hit counted).
+    EXPECT_EQ(cache.find_fast(key_a, &a, 1, opts, opts.recipe_base_va), nullptr);
+    EXPECT_EQ(cache.hits(), 0u);
+    // Field/material equality passes for b itself: the verdict is equality, not
+    // the key alone.
+    const scal_list_cache_entry * e = cache.find_fast(key_a, &b, 1, opts, opts.recipe_base_va);
+    ASSERT_NE(e, nullptr);
+    EXPECT_EQ(e->offset, off);
+    EXPECT_EQ(e->program, program);
+    EXPECT_EQ(cache.hits(), 1u);
+
+    // Through the full select path too: a must stage (miss) at the next cursor.
+    list_cache_probe probe;
+    std::string      err;
+    ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(probe.last_off, SCAL_PASS_LIST_PAIR_BYTES);
+    EXPECT_EQ(cache.hits(), 1u);  // the select was a miss
+    EXPECT_EQ(cache.misses(), 1u);
+    // The colliding entry was overwritten by a's material: b no longer matches.
+    EXPECT_EQ(cache.find_fast(key_a, &b, 1, opts, opts.recipe_base_va), nullptr);
+}
+
+static void expect_hit_and_eviction(bool fast) {
+    list_key_fast_guard guard(fast);
+    scal_pass_opts      opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_list_cache cache;
+    cache.configure(true, 1024);  // exactly two 512-B list slots
+    list_cache_probe probe;
+    std::string      err;
+    scal_pass_chunk  a = { 0x10000u, 24u, tpc_qid(0) };
+    scal_pass_chunk  b = { 0x10100u, 24u, tpc_qid(0) };
+    scal_pass_chunk  c = { 0x10200u, 24u, tpc_qid(0) };
+
+    ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    ASSERT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(probe.last_off, 0u);
+    const std::vector<uint8_t> first_program = probe.last_program;
+    EXPECT_EQ(cache.entries(), 1u);
+
+    // Hit re-submit: no stage, same offset, identical program bytes.
+    ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(probe.last_off, 0u);
+    EXPECT_EQ(probe.last_program, first_program);
+    EXPECT_EQ(cache.hits(), 1u);
+
+    ASSERT_TRUE(run_cache_pass(cache, &b, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 2u);
+    EXPECT_EQ(probe.last_off, SCAL_PASS_LIST_PAIR_BYTES);
+    EXPECT_EQ(cache.entries(), 2u);
+
+    // c does not fit: the table clears and c stages at 0.
+    ASSERT_TRUE(run_cache_pass(cache, &c, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 3u);
+    EXPECT_EQ(probe.last_off, 0u);
+    EXPECT_EQ(cache.entries(), 1u);
+
+    // a was evicted, so it must build + stage again at the next slot.
+    ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 4u);
+    EXPECT_EQ(probe.last_off, SCAL_PASS_LIST_PAIR_BYTES);
+    EXPECT_EQ(cache.hits(), 1u);
+}
+
+TEST(ScalListCacheHost, FastAndLegacyArmsShareHitAndEvictionOutcomes) {
+    expect_hit_and_eviction(false);
+    expect_hit_and_eviction(true);
+}
+
+TEST(ScalListCacheHost, ListKeyFastKnobStrictOptInAndReset) {
+    // Pure parse: unset, empty and exactly "0" are OFF; any other non-empty
+    // value is ON ("00" and "false" included).
+    EXPECT_FALSE(scal_list_key_fast_value_on(nullptr));
+    EXPECT_FALSE(scal_list_key_fast_value_on(""));
+    EXPECT_FALSE(scal_list_key_fast_value_on("0"));
+    EXPECT_TRUE(scal_list_key_fast_value_on("1"));
+    EXPECT_TRUE(scal_list_key_fast_value_on("yes"));
+    EXPECT_TRUE(scal_list_key_fast_value_on("00"));
+    EXPECT_TRUE(scal_list_key_fast_value_on("false"));
+
+    // Through the process knob (env_writer resets the tables; reset() is the
+    // explicit re-read).
+    env_writer::unsetenv("GGML_GAUDI_LIST_KEY_FAST");
+    scal_pass_knobs::instance().reset();
+    EXPECT_FALSE(scal_pass_knobs::instance().list_key_fast());
+
+    env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "", 1);
+    EXPECT_FALSE(scal_pass_knobs::instance().list_key_fast());
+    env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "0", 1);
+    EXPECT_FALSE(scal_pass_knobs::instance().list_key_fast());
+    env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "1", 1);
+    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
+    scal_pass_knobs::instance().reset();
+    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
+    env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "00", 1);
+    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
+
+    env_writer::unsetenv("GGML_GAUDI_LIST_KEY_FAST");
+    scal_pass_knobs::instance().reset();
+    EXPECT_FALSE(scal_pass_knobs::instance().list_key_fast());
+}
+
+// ---------------------------------------------------------------------------
 // R11: the pending-pass bookkeeping, device-free. Depth 1 is the shipped
 // one-pass queue; depth 2 is the scal launch queue. These tests pin the four
 // rules the launcher's depth-2 flush relies on: the depth bound (retire the

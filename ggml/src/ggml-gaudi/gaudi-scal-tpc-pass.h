@@ -540,6 +540,13 @@ inline bool scal_pass_trace_value_on(const char * v) {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
+// The pure parse for GGML_GAUDI_LIST_KEY_FAST, the strict opt-in fast list-cache
+// key path: OFF for nullptr / empty / exactly "0", ON for any other non-empty
+// value. Kept beside the knob so the host test can exercise every arm.
+inline bool scal_list_key_fast_value_on(const char * v) {
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 // ---------------------------------------------------------------------------
 // h1322 lever E2 — GGML_GAUDI_SCAL_PASS_LIST_CACHE: a bounded, content-addressed
 // cache of one pass's built static lists, kept in the scal-DRAM list home so a
@@ -616,6 +623,12 @@ class scal_list_cache {
     // (the raw material is the verdict, the 64-bit key is only a candidate).
     // Counts a hit on success.
     const scal_list_cache_entry * find(const std::vector<uint8_t> & material);
+    // Fast path (GGML_GAUDI_LIST_KEY_FAST): the caller hashes the canonical
+    // fields directly and looks the entry up by that key. The verdict is still a
+    // full field-vs-material equality check, so a key collision with differing
+    // material is a miss. Counts a hit on success.
+    const scal_list_cache_entry * find_fast(uint64_t key, const scal_pass_chunk * chunks, size_t n,
+                                            const scal_pass_opts & build_opts, uint64_t recipe_base);
     // Reserve `worst_bytes` at the bump cursor. On a full home the table is
     // cleared and the cursor restarts at 0. Returns false when `worst_bytes`
     // cannot fit an empty home (the caller stages at 0 and does not cache).
@@ -625,6 +638,10 @@ class scal_list_cache {
     // Record a built+staged entry at `off`; advances the cursor by area_bytes.
     void commit(const std::vector<uint8_t> & material, uint32_t off, const scal_tpc_pass_plan & plan,
                 const std::vector<uint8_t> & program);
+    // Fast-path record: the key was computed from the fields (no material build
+    // on a hit); the material is still stored as the verdict.
+    void commit_fast(uint64_t key, const std::vector<uint8_t> & material, uint32_t off,
+                     const scal_tpc_pass_plan & plan, const std::vector<uint8_t> & program);
     void note_miss() { misses_++; }
     uint64_t hits() const { return hits_; }
     uint64_t misses() const { return misses_; }
@@ -635,6 +652,8 @@ class scal_list_cache {
     std::vector<uint8_t> & key_scratch() { return key_scratch_; }
 
   private:
+    void commit_keyed(uint64_t key, const std::vector<uint8_t> & material, uint32_t off,
+                      const scal_tpc_pass_plan & plan, const std::vector<uint8_t> & program);
     bool                                   on_     = false;
     uint32_t                               budget_ = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
     uint32_t                               cursor_ = 0;
@@ -662,6 +681,28 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
 // leading u64 n already makes two lists of different length differ; the length
 // fold covers a truncated/odd material defensively.
 uint64_t scal_list_cache_key(const std::vector<uint8_t> & material);
+
+// GGML_GAUDI_LIST_KEY_FAST: a word-wise 64-bit hash over the SAME canonical
+// fields as scal_list_cache_key_material_into (n, recipe_base, list_end,
+// effective bracket, skip_recipe_base_update, cpu_all, split, rounding, then
+// per chunk cb_va/cb_size/qid/flags), computed without materialising the byte
+// vector. The mapping from fields to 64-bit words is injective (two u32 fields
+// per word, one u64); only the final hash can collide, and every lookup still
+// verifies a full equality verdict against the stored entry material.
+uint64_t scal_list_cache_key_fast_fields(const scal_pass_chunk * chunks, size_t n,
+                                         const scal_pass_opts & build_opts, uint64_t recipe_base);
+
+// The same fast key decoded from canonical material bytes. It equals the
+// fields key for every material the builder produces; used by the legacy
+// find(material)/commit(material) entry points when the fast knob is on, so
+// those keep their material-based semantics under either arm.
+uint64_t scal_list_cache_key_fast_material(const std::vector<uint8_t> & material);
+
+// Full equality verdict for the fast path without building the material bytes:
+// does `material` equal exactly the canonical encoding of these fields? Pure.
+bool scal_list_cache_material_matches_fields(const std::vector<uint8_t> & material,
+                                             const scal_pass_chunk * chunks, size_t n,
+                                             const scal_pass_opts & build_opts, uint64_t recipe_base);
 
 // The device-free cache core: selects the plan and program for this pass. On a
 // miss (or with the cache disabled) it calls `build_stage` (which builds the
