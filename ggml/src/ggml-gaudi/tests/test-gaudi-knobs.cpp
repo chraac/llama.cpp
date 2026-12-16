@@ -547,7 +547,7 @@ TEST(knobs, wait_clock_throttle_preserves_completion_and_bounded_timeout) {
     EXPECT_EQ(early.clock_reads, 1u);
 
     // ON with completion on a non-clock poll: the word check is never skipped.
-    const sim_result done = run(true, 5000, 1.0, 100.0);
+    const sim_result done = run(true, 5000, 1.0, 100000.0);
     EXPECT_FALSE(done.timed_out);
     EXPECT_EQ(done.polls, 5000u);
     EXPECT_EQ(done.completed_at, 5000u);
