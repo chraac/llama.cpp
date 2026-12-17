@@ -23,25 +23,26 @@
 // gaudi-scal-tpc-pass.cpp — see gaudi-scal-tpc-pass.h.
 
 #include "gaudi-scal-tpc-pass.h"
-#include "gaudi-scal-pass-knobs.h"  // h1327: the scal-pass knobs, read once per process
 
 #include "gaudi-ecb-list.h"
 #include "gaudi-hlthunk-session.h"  // h1317: the per-fd scal shim + copy transport
-#include "gaudi-mme-desc.h"  // detail::mme_sob_read — the backend-linked SOB read
-#include "gaudi-ops.h"       // knob_getenv (the list-home control)
+#include "gaudi-mme-desc.h"         // detail::mme_sob_read — the backend-linked SOB read
+#include "gaudi-ops.h"              // knob_getenv (the list-home control)
 #include "gaudi-qids.h"
+#include "gaudi-scal-pass-knobs.h"  // h1327: the scal-pass knobs, read once per process
 #include "gaudi-scal-stream.h"
-#include "gaudi-scal-sync.h"  // h1337 Item 3: smsync::mon_addr / mon_reg (the one-time arming)
-
-#include "vendor/scal/gaudi2_stream_pkts.h"
-
+#include "gaudi-scal-sync.h"        // h1337 Item 3: smsync::mon_addr / mon_reg (the one-time arming)
 #include "ggml-impl.h"
+#include "vendor/scal/gaudi2_stream_pkts.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ggml::gaudi {
@@ -57,13 +58,11 @@ bool refuse(std::string * err, const char * what) {
 }
 
 // Format + refuse. Keeps every out-of-contract message named and distinct.
-template <typename... Args>
-bool refusef(std::string * err, const char * fmt, Args... args) {
+template <typename... Args> bool refusef(std::string * err, const char * fmt, Args... args) {
     char msg[320];
     std::snprintf(msg, sizeof(msg), fmt, args...);
     return refuse(err, msg);
 }
-
 
 // One steady-clock bucket: how many samples, their sum, the largest. The summed
 // buckets are printed at exit; `count` is kept so a caller can tell a bucket
@@ -104,13 +103,13 @@ void scal_pass_timing_add(scal_pass_timing_bucket * b, double us) {
     }
 }
 
-constexpr uint32_t kRecipeIndex = RECIPE_IDX_PATCHING;  // 0; index 6 faults (§11.200)
-constexpr uint32_t kDescSizeMax = 0x1FFF;               // STATIC_DESC_V2's 13-bit field
+constexpr uint32_t kRecipeIndex     = RECIPE_IDX_PATCHING;  // 0; index 6 faults (§11.200)
+constexpr uint32_t kDescSizeMax     = 0x1FFF;               // STATIC_DESC_V2's 13-bit field
 // h1317 Item 29: the static descriptor's broadcast engine tag (CPU_INDEX_ALL,
 // gaudi-ecb-list.h:87; gaudi-launch.h:127). Every engine of the group runs the
 // CB; valid only when the whole pass names ONE engine (the one-partition guard
 // in scal_tpc_pass_build).
-constexpr uint32_t kCpuIndexAll = 0xFE;
+constexpr uint32_t kCpuIndexAll     = 0xFE;
 // The 256-B static list's own descriptor budget (4 B LIST_SIZE + 8 B per
 // descriptor + 4 B switch NOP + 4 B filler = 252 <= 256). Under the `split`
 // rounding a list never carries more than the 24 TPC engines (a repeated engine
@@ -120,9 +119,16 @@ constexpr uint32_t kMaxDescsPerList = ecb::MAX_STATIC_DESCS_2CHUNK;  // 30
 
 }  // namespace
 
-bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o, uint8_t * list_area,
-                         uint32_t list_area_bytes, uint32_t list_area_core_addr, uint8_t * program,
-                         uint32_t program_capacity, scal_tpc_pass_plan * plan, std::string * err) {
+bool scal_tpc_pass_build(const scal_pass_chunk * chunks,
+                         size_t                  n,
+                         const scal_pass_opts &  o,
+                         uint8_t *               list_area,
+                         uint32_t                list_area_bytes,
+                         uint32_t                list_area_core_addr,
+                         uint8_t *               program,
+                         uint32_t                program_capacity,
+                         scal_tpc_pass_plan *    plan,
+                         std::string *           err) {
     if (plan != nullptr) {
         *plan = scal_tpc_pass_plan{};
     }
@@ -149,7 +155,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
     uint32_t              engines = 0;  // bit mask of the distinct built engines
     for (size_t i = 0; i < n; i++) {
         const scal_pass_chunk & c = chunks[i];
-        const uint32_t t = gaudi2_tpc_index_for_qid(c.qid);
+        const uint32_t          t = gaudi2_tpc_index_for_qid(c.qid);
         if (t == GAUDI2_TPC_INDEX_INVALID) {
             return refusef(err,
                            "chunk %zu: qid %u is not a stream-0 TPC launch queue (tpc index 0..23; the "
@@ -160,8 +166,8 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             return refusef(err, "chunk %zu: zero-length command buffer", i);
         }
         if (c.cb_size > kDescSizeMax) {
-            return refusef(err, "chunk %zu: cb_size %u exceeds the 13-bit descriptor field (max %u)", i,
-                           c.cb_size, kDescSizeMax);
+            return refusef(err, "chunk %zu: cb_size %u exceeds the 13-bit descriptor field (max %u)", i, c.cb_size,
+                           kDescSizeMax);
         }
         if (c.cb_va < o.recipe_base_va) {
             return refusef(err,
@@ -190,9 +196,10 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             n_engines++;
         }
         if (n_engines != 1) {
-            GGML_LOG_INFO("ggml-gaudi: scal-tpc-pass: GGML_GAUDI_SCAL_PASS_CPU_ALL not applied: the pass "
-                          "names %u engines (CPU_INDEX_ALL is one-partition only); running unchanged\n",
-                          n_engines);
+            GGML_LOG_INFO(
+                "ggml-gaudi: scal-tpc-pass: GGML_GAUDI_SCAL_PASS_CPU_ALL not applied: the pass "
+                "names %u engines (CPU_INDEX_ALL is one-partition only); running unchanged\n",
+                n_engines);
             broadcast = false;
         }
     }
@@ -258,9 +265,9 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         // keeps the 92-B form (one ALLOC_BARRIER_V2 over {MME,TPC} target 30, then
         // one DISPATCH_BARRIER). `dispatch` is refused by name for a merged pass.
         const scal_pass_bracket bracket =
-            o.bracket != scal_pass_bracket::none
-                ? o.bracket
-                : (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
+            o.bracket != scal_pass_bracket::none ?
+                o.bracket :
+                (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
         if (bracket == scal_pass_bracket::dispatch) {
             return refuse(err,
                           "mme list: the merged program does not support the per-dispatch bracket (use none or "
@@ -274,11 +281,10 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         // h1337 Item 3: the per-op LBW writes (object resets, then arm words) sit
         // after the header (and the launch's alloc barrier when bracketed) and
         // before every dispatch.
-        const uint64_t lbw_bytes = (uint64_t) (o.mme.n_reset + o.mme.n_arm) * SCAL_PASS_LBW_WRITE_BYTES;
-        const uint64_t prog_bytes =
-            (uint64_t) SCAL_PASS_MME_UPDATE_BYTES + (uint64_t) tpc_update_bytes + (uint64_t) SCAL_PASS_NOP_BYTES +
-            (uint64_t) launch_extra_bytes + lbw_bytes +
-            (uint64_t) SCAL_PASS_DISPATCH_BYTES * ((uint64_t) n_tpc_lists + 1u);
+        const uint64_t lbw_bytes        = (uint64_t) (o.mme.n_reset + o.mme.n_arm) * SCAL_PASS_LBW_WRITE_BYTES;
+        const uint64_t prog_bytes       = (uint64_t) SCAL_PASS_MME_UPDATE_BYTES + (uint64_t) tpc_update_bytes +
+                                    (uint64_t) SCAL_PASS_NOP_BYTES + (uint64_t) launch_extra_bytes + lbw_bytes +
+                                    (uint64_t) SCAL_PASS_DISPATCH_BYTES * ((uint64_t) n_tpc_lists + 1u);
         if (prog_bytes > SCAL_PASS_PROGRAM_LIMIT) {
             return refusef(err,
                            "mme list: %u TPC lists + 1 MME dispatch + %u LBW -> scheduler program %llu B exceeds "
@@ -286,17 +292,16 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                            n_tpc_lists, o.mme.n_reset + o.mme.n_arm, (unsigned long long) prog_bytes,
                            SCAL_PASS_PROGRAM_LIMIT,
                            (SCAL_PASS_PROGRAM_LIMIT - SCAL_PASS_MME_UPDATE_BYTES - tpc_update_bytes -
-                            SCAL_PASS_NOP_BYTES - launch_extra_bytes - lbw_bytes) / SCAL_PASS_DISPATCH_BYTES);
+                            SCAL_PASS_NOP_BYTES - launch_extra_bytes - lbw_bytes) /
+                               SCAL_PASS_DISPATCH_BYTES);
         }
         if (prog_bytes > program_capacity) {
             return refusef(err, "mme list: scheduler program %llu B does not fit the caller's %u-B buffer",
                            (unsigned long long) prog_bytes, program_capacity);
         }
-        const uint64_t area_bytes =
-            (uint64_t) n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES + SCAL_PASS_MME_PAIR_BYTES;
+        const uint64_t area_bytes = (uint64_t) n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES + SCAL_PASS_MME_PAIR_BYTES;
         if (area_bytes > list_area_bytes) {
-            return refusef(err,
-                           "mme list: %u TPC lists + the MME pair need %llu B but the list area holds %u B",
+            return refusef(err, "mme list: %u TPC lists + the MME pair need %llu B but the list area holds %u B",
                            n_tpc_lists, (unsigned long long) area_bytes, list_area_bytes);
         }
 
@@ -328,11 +333,11 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             // switch end became the default (h1317 Items 25-31); the same
             // signature froze the merged arm at pass 6.
             const uint32_t stat_bytes =
-                o.list_end == scal_pass_list_end::switch_cq
-                    ? ecb::build_static_ecb_list_2chunk(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
-                                                        ecb::kStaticDescV2Fw)
-                    : ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
-                                                               ecb::kStaticDescV2Fw);
+                o.list_end == scal_pass_list_end::switch_cq ?
+                    ecb::build_static_ecb_list_2chunk(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                      ecb::kStaticDescV2Fw) :
+                    ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                             ecb::kStaticDescV2Fw);
             if (stat_bytes == 0) {
                 return refusef(err, "mme list %u: static list build failed (%u descriptors)", l, nd);
             }
@@ -344,19 +349,18 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         uint8_t * mme_pair = list_area + (size_t) n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES;
         if (ecb::build_dynamic_ecb_list_2chunk(mme_pair, SCAL_PASS_MME_PAIR_BYTES) == 0 ||
             ecb::build_static_pair_2chunk(mme_pair + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                          SCAL_PASS_MME_PAIR_BYTES - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                          o.mme.cb_size, o.mme.recipe_base_index, o.mme.cb_va_offset,
-                                          ecb::kStaticDescV2Fw) == 0) {
+                                          SCAL_PASS_MME_PAIR_BYTES - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, o.mme.cb_size,
+                                          o.mme.recipe_base_index, o.mme.cb_va_offset, ecb::kStaticDescV2Fw) == 0) {
             return refuse(err, "mme list: MME list pair build failed");
         }
 
         // ---- emit the one program -------------------------------------------
         uint32_t w = 0;
         {
-            const uint64_t base      = o.mme.recipe_base_va;
-            const uint64_t addrs[2]  = { base, base };
-            const uint8_t  idx[2]    = { (uint8_t) o.mme.recipe_base_index, (uint8_t) RECIPE_IDX_DYNAMIC };
-            const uint8_t  grp[1]    = { (uint8_t) SCHED_GROUP_MME_COMPUTE };
+            const uint64_t base     = o.mme.recipe_base_va;
+            const uint64_t addrs[2] = { base, base };
+            const uint8_t  idx[2]   = { (uint8_t) o.mme.recipe_base_index, (uint8_t) RECIPE_IDX_DYNAMIC };
+            const uint8_t  grp[1]   = { (uint8_t) SCHED_GROUP_MME_COMPUTE };
             if (sched_write_update_recipe_base(program + w, addrs, idx, 2, 1, grp) != SCAL_PASS_MME_UPDATE_BYTES) {
                 return refuse(err, "mme list: MME recipe-base update build failed");
             }
@@ -380,15 +384,15 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         }
         if (launch_bracket) {
             ecb::alloc_barrier ab{};
-            ab.comp_group_index       = 0;  // compute_completion_queue0
-            ab.target_value           = SCAL_PASS_MME_BARRIER_TARGET;  // 30 = 5 (MME) + 25 (TPC)
-            ab.rel_so_set             = 1;  // vendor per-launch lifecycle (alloc+release in one packet)
-            ab.allocate_so_set        = 1;
-            ab.num_engine_group_type  = 2;
-            ab.engine_group_type[0]   = (uint8_t) SCHED_GROUP_MME_COMPUTE;
-            ab.engine_group_type[1]   = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
-            ab.degrade_mcid_count     = 1;
-            ab.discard_mcid_count     = 0;
+            ab.comp_group_index      = 0;                             // compute_completion_queue0
+            ab.target_value          = SCAL_PASS_MME_BARRIER_TARGET;  // 30 = 5 (MME) + 25 (TPC)
+            ab.rel_so_set            = 1;  // vendor per-launch lifecycle (alloc+release in one packet)
+            ab.allocate_so_set       = 1;
+            ab.num_engine_group_type = 2;
+            ab.engine_group_type[0]  = (uint8_t) SCHED_GROUP_MME_COMPUTE;
+            ab.engine_group_type[1]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+            ab.degrade_mcid_count    = 1;
+            ab.discard_mcid_count    = 0;
             if (ecb::build_alloc_barrier_v2(program + w, program_capacity - w, ab) != SCAL_PASS_ALLOC_BARRIER_BYTES) {
                 return refuse(err, "mme list: alloc barrier build failed");
             }
@@ -399,29 +403,29 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         // armed after it fires). Both are scheduler LBW_WRITEs, before the
         // dispatches.
         for (uint32_t i = 0; i < o.mme.n_reset; i++) {
-            const uint32_t nb = ecb::sched_write_lbw(program + w, program_capacity - w, o.mme.reset[i].addr,
-                                                     o.mme.reset[i].val);
+            const uint32_t nb =
+                ecb::sched_write_lbw(program + w, program_capacity - w, o.mme.reset[i].addr, o.mme.reset[i].val);
             if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
                 return refuse(err, "mme list: object-reset LBW build failed");
             }
             w += nb;
         }
         for (uint32_t i = 0; i < o.mme.n_arm; i++) {
-            const uint32_t nb = ecb::sched_write_lbw(program + w, program_capacity - w, o.mme.arm[i].addr,
-                                                     o.mme.arm[i].val);
+            const uint32_t nb =
+                ecb::sched_write_lbw(program + w, program_capacity - w, o.mme.arm[i].addr, o.mme.arm[i].val);
             if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
                 return refuse(err, "mme list: monitor re-arm LBW build failed");
             }
             w += nb;
         }
-        const uint32_t mme_dyn_core = list_area_core_addr + n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES;
+        const uint32_t mme_dyn_core      = list_area_core_addr + n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES;
         const auto     emit_mme_dispatch = [&]() {
             uint32_t * dw = reinterpret_cast<uint32_t *>(program + w);
-            dw[0] = sched_dispatch_ecb_list_word0(SCHED_GROUP_MME_COMPUTE, /*ssc=*/true, /*sdc=*/true,
-                                                  /*cmpt_stream_index=*/0, /*use_gc_nop=*/false);
-            dw[1] = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                                  o.mme.eng_offset_chunks * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
-            dw[2] = sched_dispatch_ecb_list_word2_hi24(mme_dyn_core);
+            dw[0]         = sched_dispatch_ecb_list_word0(SCHED_GROUP_MME_COMPUTE, /*ssc=*/true, /*sdc=*/true,
+                                                              /*cmpt_stream_index=*/0, /*use_gc_nop=*/false);
+            dw[1]         = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                                              o.mme.eng_offset_chunks * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+            dw[2]         = sched_dispatch_ecb_list_word2_hi24(mme_dyn_core);
             w += SCAL_PASS_DISPATCH_BYTES;
         };
         for (uint32_t l = 0; l < n_tpc_lists; l++) {
@@ -430,8 +434,8 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             }
             const uint32_t dyn_core = list_area_core_addr + l * SCAL_PASS_LIST_PAIR_BYTES;
             uint32_t *     dw       = reinterpret_cast<uint32_t *>(program + w);
-            dw[0] = sched_dispatch_ecb_list_word0(SCHED_GROUP_TPC_COMPUTE, /*ssc=*/true, /*sdc=*/true,
-                                                  /*cmpt_stream_index=*/0, /*use_gc_nop=*/false);
+            dw[0]                   = sched_dispatch_ecb_list_word0(SCHED_GROUP_TPC_COMPUTE, /*ssc=*/true, /*sdc=*/true,
+                                                                    /*cmpt_stream_index=*/0, /*use_gc_nop=*/false);
             dw[1] = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, /*eng_offset=*/0);
             dw[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
             w += SCAL_PASS_DISPATCH_BYTES;
@@ -460,21 +464,21 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             for (uint32_t m = engines; m != 0; m &= m - 1) {
                 n_engines++;
             }
-            plan->n_lists               = n_tpc_lists + 1;  // dispatches (the MME is one)
-            plan->n_descriptors         = desc_total;
-            plan->n_engines             = n_engines;
-            plan->program_bytes         = w;
-            plan->area_bytes            = (uint32_t) area_bytes;
-            plan->list_home             = o.list_home;
-            plan->staged_bytes          = 0;
-            plan->list_end              = o.list_end;
-            plan->bracket               = bracket;
+            plan->n_lists                 = n_tpc_lists + 1;  // dispatches (the MME is one)
+            plan->n_descriptors           = desc_total;
+            plan->n_engines               = n_engines;
+            plan->program_bytes           = w;
+            plan->area_bytes              = (uint32_t) area_bytes;
+            plan->list_home               = o.list_home;
+            plan->staged_bytes            = 0;
+            plan->list_end                = o.list_end;
+            plan->bracket                 = bracket;
             plan->skip_recipe_base_update = o.skip_recipe_base_update;
-            plan->n_programs            = 1;
-            plan->max_program_bytes     = w;
-            plan->program_offset[0]     = 0;
-            plan->program_size[0]       = w;
-            plan->program_dispatches[0] = n_tpc_lists + 1;
+            plan->n_programs              = 1;
+            plan->max_program_bytes       = w;
+            plan->program_offset[0]       = 0;
+            plan->program_size[0]         = w;
+            plan->program_dispatches[0]   = n_tpc_lists + 1;
         }
         return true;
     }
@@ -571,17 +575,16 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         // h1331: `launch` brackets the WHOLE program with ONE alloc/dispatch
         // barrier pair instead of bracketing every dispatch.
         const scal_pass_bracket bracket =
-            o.bracket != scal_pass_bracket::none
-                ? o.bracket
-                : (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
-        const bool dispatch_bracket = bracket == scal_pass_bracket::dispatch;
-        const bool launch_bracket   = bracket == scal_pass_bracket::launch;
+            o.bracket != scal_pass_bracket::none ?
+                o.bracket :
+                (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
+        const bool     dispatch_bracket = bracket == scal_pass_bracket::dispatch;
+        const bool     launch_bracket   = bracket == scal_pass_bracket::launch;
         // With the dispatch bracket each dispatch carries an ALLOC_BARRIER_V2
         // before it and a DISPATCH_BARRIER after it (32 B per list); otherwise
         // the bare 12-B dispatch is the only per-list byte. The launch bracket
         // is paid once outside the dispatch loop (12 + 8 B).
-        const uint32_t per_list_bytes =
-            dispatch_bracket ? SCAL_PASS_BRACKET_BYTES : SCAL_PASS_DISPATCH_BYTES;
+        const uint32_t per_list_bytes   = dispatch_bracket ? SCAL_PASS_BRACKET_BYTES : SCAL_PASS_DISPATCH_BYTES;
         const uint32_t launch_extra_bytes =
             launch_bracket ? (SCAL_PASS_ALLOC_BARRIER_BYTES + SCAL_PASS_DISPATCH_BARRIER_BYTES) : 0u;
         // h1331: skip_recipe_base_update drops the 16-byte UPDATE_RECIPE_BASE_V2
@@ -601,8 +604,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         // dispatch-bracketed, 17 launch-bracketed).
         uint32_t per_group        = n_lists;
         uint32_t n_programs       = 1;
-        uint64_t total_prog_bytes =
-            (uint64_t) header_bytes + (uint64_t) per_list_bytes * n_lists + launch_extra_bytes;
+        uint64_t total_prog_bytes = (uint64_t) header_bytes + (uint64_t) per_list_bytes * n_lists + launch_extra_bytes;
         if (!o.split) {
             if (total_prog_bytes > SCAL_PASS_PROGRAM_LIMIT) {
                 return refusef(err,
@@ -627,8 +629,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                                list_area_bytes / SCAL_PASS_LIST_PAIR_BYTES);
             }
         } else {
-            const uint32_t group_max =
-                (SCAL_PASS_PROGRAM_LIMIT - header_bytes - launch_extra_bytes) / per_list_bytes;
+            const uint32_t group_max = (SCAL_PASS_PROGRAM_LIMIT - header_bytes - launch_extra_bytes) / per_list_bytes;
             // The LIST AREA is the ceiling now (both homes are 64 KiB = 128
             // pairs). Refuse before writing: a list may not be truncated or split
             // across the area, and a pass that needs more is out of contract.
@@ -677,7 +678,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                 // h1317 Item 29: CPU_INDEX_ALL when the knob asked for it AND
                 // the pass names one engine; otherwise the group-local index.
                 const uint32_t cpu = broadcast ? kCpuIndexAll : tpc[i];
-                descs[nd++] = ecb::static_desc{ chunks[i].cb_size, kRecipeIndex, off[i], cpu };
+                descs[nd++]        = ecb::static_desc{ chunks[i].cb_size, kRecipeIndex, off[i], cpu };
             }
             // The end: Synapse's switch-CQ NOP + filler under the DEFAULT
             // (ecb::build_static_ecb_list_2chunk), or the padding-only NOP under
@@ -694,11 +695,11 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             // decoded as SCHED_DMA_V2 and no descriptor is fetched (§11.159,
             // §11.180). Every card-proven arm passes 5 (ecb::kStaticDescV2Fw).
             const uint32_t stat_bytes =
-                o.list_end == scal_pass_list_end::switch_cq
-                    ? ecb::build_static_ecb_list_2chunk(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
-                                                        ecb::kStaticDescV2Fw)
-                    : ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
-                                                               ecb::kStaticDescV2Fw);
+                o.list_end == scal_pass_list_end::switch_cq ?
+                    ecb::build_static_ecb_list_2chunk(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                      ecb::kStaticDescV2Fw) :
+                    ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                             ecb::kStaticDescV2Fw);
             if (stat_bytes == 0) {
                 return refusef(err, "list %u: static list build failed (%u descriptors)", l, nd);
             }
@@ -719,9 +720,9 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         // buffer is padded by the stream (submit_packet / submit_vendor_program),
         // never by this unit: each program here is one self-contained <=256-B
         // window.
-        const uint64_t base = o.recipe_base_va;
-        const uint8_t  idx[1] = { (uint8_t) kRecipeIndex };
-        const uint8_t  grp[1] = { (uint8_t) SCHED_GROUP_TPC_COMPUTE };
+        const uint64_t base               = o.recipe_base_va;
+        const uint8_t  idx[1]             = { (uint8_t) kRecipeIndex };
+        const uint8_t  grp[1]             = { (uint8_t) SCHED_GROUP_TPC_COMPUTE };
         // h1331: the vendor's alloc/dispatch barrier packets, with the Gaudi2
         // field values production uses. Provenance:
         //   * recipe_launcher.cpp:1401-1403 calls
@@ -750,12 +751,12 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         // target 25 = 24 TPC engines + force_order, alloc+release, one
         // SCHED_GROUP_TPC_COMPUTE group, mcid degrade 1 / discard 0, no b2b
         // fence, watchdog 0 (TDR off; Habana's 0 arm).
-        const auto emit_alloc_barrier = [](uint8_t * dst, uint32_t capacity) -> uint32_t {
+        const auto     emit_alloc_barrier = [](uint8_t * dst, uint32_t capacity) -> uint32_t {
             ecb::alloc_barrier abar{};
-            abar.comp_group_index       = 0;  // compute completion queue 0
+            abar.comp_group_index       = 0;                             // compute completion queue 0
             abar.target_value           = SCAL_PASS_TPC_BARRIER_TARGET;  // 25
-            abar.rel_so_set             = 1;  // addAllocBarrierForLaunch relSoSet=true
-            abar.allocate_so_set        = 1;  // addAllocBarrierForLaunch allocSoSet=true
+            abar.rel_so_set             = 1;                             // addAllocBarrierForLaunch relSoSet=true
+            abar.allocate_so_set        = 1;                             // addAllocBarrierForLaunch allocSoSet=true
             abar.b2b_exec_with_no_fence = 0;
             abar.num_engine_group_type  = 1;
             abar.engine_group_type[0]   = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
@@ -770,11 +771,11 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             dbar.engine_group_type[0]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
             return ecb::build_dispatch_barrier(dst, capacity, dbar);
         };
-        uint32_t       l_begin = 0;
-        uint64_t       prog_off = 0;
-        uint32_t       max_prog = 0;
+        uint32_t l_begin  = 0;
+        uint64_t prog_off = 0;
+        uint32_t max_prog = 0;
         for (uint32_t p = 0; p < n_programs; p++) {
-            const uint32_t g = (l_begin + per_group <= n_lists) ? per_group : (n_lists - l_begin);
+            const uint32_t g             = (l_begin + per_group <= n_lists) ? per_group : (n_lists - l_begin);
             // h1331: the launch bracket's one alloc barrier opens program 0 and
             // its one dispatch barrier closes the last program.
             const uint32_t p_alloc_bytes = (launch_bracket && p == 0) ? SCAL_PASS_ALLOC_BARRIER_BYTES : 0u;
@@ -804,8 +805,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             std::memcpy(pp + w + 4, &zero, 4);
             w += SCAL_PASS_NOP_BYTES;
             if (launch_bracket && p == 0) {
-                const uint32_t na =
-                    emit_alloc_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
+                const uint32_t na = emit_alloc_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
                 if (na != SCAL_PASS_ALLOC_BARRIER_BYTES) {
                     return refuse(err, "launch alloc barrier build failed");
                 }
@@ -823,28 +823,26 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                 // 0 as production's captured program). OFF keeps every following
                 // byte as before.
                 if (dispatch_bracket) {
-                    const uint32_t na =
-                        emit_alloc_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
+                    const uint32_t na = emit_alloc_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
                     if (na == 0) {
                         return refuse(err, "alloc barrier build failed");
                     }
                     w += na;
                 }
                 uint32_t * dw = reinterpret_cast<uint32_t *>(pp + w);
-                dw[0] = sched_dispatch_ecb_list_word0(SCHED_GROUP_TPC_COMPUTE, /*single_static_chunk=*/true,
-                                                      /*single_dynamic_chunk=*/true, /*cmpt_stream_index=*/0,
-                                                      /*use_gc_nop=*/false);
-                dw[1] = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, /*eng_offset=*/0);
+                dw[0]         = sched_dispatch_ecb_list_word0(SCHED_GROUP_TPC_COMPUTE, /*single_static_chunk=*/true,
+                                                              /*single_dynamic_chunk=*/true, /*cmpt_stream_index=*/0,
+                                                              /*use_gc_nop=*/false);
+                dw[1]         = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, /*eng_offset=*/0);
                 // The E1/proven high-24 wire position of the 256-B dynamic address.
-                dw[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
+                dw[2]         = sched_dispatch_ecb_list_word2_hi24(dyn_core);
                 w += SCAL_PASS_DISPATCH_BYTES;
                 // h1317 Item 26: the vendor's per-launch dispatch barrier, one
                 // group (SCHED_GROUP_TPC_COMPUTE) and no watchdog (the production
                 // TDR value is not ours; scal_stream_compute.cpp:203 emits 0 when
                 // TDR is off).
                 if (dispatch_bracket) {
-                    const uint32_t nd =
-                        emit_dispatch_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
+                    const uint32_t nd = emit_dispatch_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
                     if (nd == 0) {
                         return refuse(err, "dispatch barrier build failed");
                     }
@@ -854,8 +852,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             // h1331: the launch bracket's closing DISPATCH_BARRIER, after the
             // last dispatch of the last program.
             if (launch_bracket && p + 1 == n_programs) {
-                const uint32_t nd =
-                    emit_dispatch_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
+                const uint32_t nd = emit_dispatch_barrier(pp + w, program_capacity - (uint32_t) (prog_off + w));
                 if (nd != SCAL_PASS_DISPATCH_BARRIER_BYTES) {
                     return refuse(err, "launch dispatch barrier build failed");
                 }
@@ -881,27 +878,27 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         }
 
         if (plan != nullptr) {
-            plan->n_lists           = n_lists;
-            plan->n_descriptors     = desc_total;
+            plan->n_lists       = n_lists;
+            plan->n_descriptors = desc_total;
             // h1319 Item 0: the distinct engines this pass names (popcount of
             // the mask the validation loop built at chunk level).
-            uint32_t n_engines = 0;
+            uint32_t n_engines  = 0;
             for (uint32_t m = engines; m != 0; m &= m - 1) {
                 n_engines++;
             }
-            plan->n_engines         = n_engines;
-            plan->program_bytes     = (uint32_t) prog_off;  // the SUM across programs
-            plan->area_bytes        = (uint32_t) area_bytes;
-            plan->n_programs        = n_programs;
-            plan->max_program_bytes = max_prog;
+            plan->n_engines               = n_engines;
+            plan->program_bytes           = (uint32_t) prog_off;  // the SUM across programs
+            plan->area_bytes              = (uint32_t) area_bytes;
+            plan->n_programs              = n_programs;
+            plan->max_program_bytes       = max_prog;
             // The pure builder writes to the caller's buffer; report the home
             // the caller asked for. The submit path overrides this with the
             // effective home and the bytes it actually staged.
-            plan->list_home         = o.list_home;
-            plan->staged_bytes      = 0;
+            plan->list_home               = o.list_home;
+            plan->staged_bytes            = 0;
             // h1317 Item 31: report the end the build used so the per-pass trace
             // line can name it on every path.
-            plan->list_end          = o.list_end;
+            plan->list_end                = o.list_end;
             // h1331: what the program actually carries.
             plan->bracket                 = bracket;
             plan->skip_recipe_base_update = o.skip_recipe_base_update;
@@ -934,6 +931,7 @@ void put_u32_bytes(std::vector<uint8_t> * m, uint32_t v) {
         m->push_back((uint8_t) (v >> (8 * i)));
     }
 }
+
 void put_u64_bytes(std::vector<uint8_t> * m, uint64_t v) {
     for (int i = 0; i < 8; i++) {
         m->push_back((uint8_t) (v >> (8 * i)));
@@ -944,9 +942,9 @@ void put_u64_bytes(std::vector<uint8_t> * m, uint64_t v) {
 // barrier_bracket alias. Shared by the material builder and the fast key so
 // both see the same field.
 scal_pass_bracket effective_pass_bracket(const scal_pass_opts & o) {
-    return o.bracket != scal_pass_bracket::none
-               ? o.bracket
-               : (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
+    return o.bracket != scal_pass_bracket::none ?
+               o.bracket :
+               (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
 }
 
 // GGML_GAUDI_LIST_KEY_FAST: the word-wise 64-bit hash. The fields are packed
@@ -995,9 +993,15 @@ bool material_is_u64(const std::vector<uint8_t> & m, size_t pos, uint64_t v) {
 // list home and its own cursor, so a miss/eviction in the slot of pass P+1 can
 // never clear or overwrite an entry the still-pending pass P references in the
 // other slot.
+struct scal_list_cache_key_hash {
+    size_t operator()(const std::pair<int, uint32_t> & k) const noexcept {
+        return std::hash<uint64_t>{}(((uint64_t) (uint32_t) k.first << 32) | (uint64_t) k.second);
+    }
+};
+
 struct scal_list_cache_registry {
-    std::map<std::pair<int, uint32_t>, scal_list_cache> by_fd_slot;
-    bool                                               engaged = false;
+    std::unordered_map<std::pair<int, uint32_t>, scal_list_cache, scal_list_cache_key_hash> by_fd_slot;
+    bool                                                                                    engaged = false;
 
     ~scal_list_cache_registry() {
         uint64_t hits = 0, misses = 0, staged = 0;
@@ -1022,8 +1026,7 @@ struct scal_list_cache_registry {
         std::fprintf(stderr,
                      "[gaudi-scal-cache] scal list cache FINAL: %llu hits, %llu misses (%.2f %% hit), %llu B "
                      "staged, %zu entries\n",
-                     (unsigned long long) hits, (unsigned long long) misses, pct, (unsigned long long) staged,
-                     entries);
+                     (unsigned long long) hits, (unsigned long long) misses, pct, (unsigned long long) staged, entries);
     }
 };
 
@@ -1043,8 +1046,8 @@ scal_list_cache_cfg scal_list_cache_parse(const char * v) {
     if (v == nullptr || v[0] == '\0') {
         return cfg;  // unset / empty: ON with the default budget
     }
-    cfg.on                = true;
-    cfg.budget_is_default = false;
+    cfg.on                       = true;
+    cfg.budget_is_default        = false;
     char *                   end = nullptr;
     const unsigned long long n   = std::strtoull(v, &end, 0);
     if (end != v && end != nullptr && *end == '\0' && n >= SCAL_PASS_LIST_CACHE_MIN_BUDGET) {
@@ -1075,9 +1078,8 @@ const scal_list_cache_entry * scal_list_cache::find(const std::vector<uint8_t> &
     }
     // OFF keeps the FNV key byte for byte; ON uses the word-wise key of the
     // same material so legacy find(material) still finds fast-committed entries.
-    const uint64_t key = scal_pass_knobs::instance().list_key_fast()
-                             ? scal_list_cache_key_fast_material(material)
-                             : scal_list_cache_key(material);
+    const uint64_t key = scal_pass_knobs::instance().list_key_fast() ? scal_list_cache_key_fast_material(material) :
+                                                                       scal_list_cache_key(material);
     const auto     it  = entries_.find(key);
     if (it == entries_.end() || it->second.material != material) {
         return nullptr;  // absent, or a 64-bit collision the verdict rejects
@@ -1086,9 +1088,11 @@ const scal_list_cache_entry * scal_list_cache::find(const std::vector<uint8_t> &
     return &it->second;
 }
 
-const scal_list_cache_entry * scal_list_cache::find_fast(uint64_t key, const scal_pass_chunk * chunks, size_t n,
-                                                          const scal_pass_opts & build_opts,
-                                                          uint64_t recipe_base) {
+const scal_list_cache_entry * scal_list_cache::find_fast(uint64_t                key,
+                                                         const scal_pass_chunk * chunks,
+                                                         size_t                  n,
+                                                         const scal_pass_opts &  build_opts,
+                                                         uint64_t                recipe_base) {
     if (!on_) {
         return nullptr;
     }
@@ -1134,8 +1138,11 @@ void scal_list_cache::skip(uint32_t area_bytes) {
     cursor_ = area_bytes;
 }
 
-void scal_list_cache::commit_keyed(uint64_t key, const std::vector<uint8_t> & material, uint32_t off,
-                                   const scal_tpc_pass_plan & plan, const std::vector<uint8_t> & program) {
+void scal_list_cache::commit_keyed(uint64_t                     key,
+                                   const std::vector<uint8_t> & material,
+                                   uint32_t                     off,
+                                   const scal_tpc_pass_plan &   plan,
+                                   const std::vector<uint8_t> & program) {
     if (!on_ || material.empty() || plan.area_bytes == 0) {
         return;
     }
@@ -1145,34 +1152,41 @@ void scal_list_cache::commit_keyed(uint64_t key, const std::vector<uint8_t> & ma
         return;
     }
     scal_list_cache_entry e;
-    e.offset     = off;
-    e.area_bytes = plan.area_bytes;
-    e.plan       = plan;
-    e.program    = program;
-    e.material   = material;
+    e.offset      = off;
+    e.area_bytes  = plan.area_bytes;
+    e.plan        = plan;
+    e.program     = program;
+    e.material    = material;
     entries_[key] = std::move(e);
     staged_bytes_ += plan.area_bytes;
     cursor_ += plan.area_bytes;
 }
 
-void scal_list_cache::commit(const std::vector<uint8_t> & material, uint32_t off, const scal_tpc_pass_plan & plan,
+void scal_list_cache::commit(const std::vector<uint8_t> & material,
+                             uint32_t                     off,
+                             const scal_tpc_pass_plan &   plan,
                              const std::vector<uint8_t> & program) {
     if (!on_ || material.empty() || plan.area_bytes == 0) {
         return;
     }
-    const uint64_t key = scal_pass_knobs::instance().list_key_fast()
-                             ? scal_list_cache_key_fast_material(material)
-                             : scal_list_cache_key(material);
+    const uint64_t key = scal_pass_knobs::instance().list_key_fast() ? scal_list_cache_key_fast_material(material) :
+                                                                       scal_list_cache_key(material);
     commit_keyed(key, material, off, plan, program);
 }
 
-void scal_list_cache::commit_fast(uint64_t key, const std::vector<uint8_t> & material, uint32_t off,
-                                  const scal_tpc_pass_plan & plan, const std::vector<uint8_t> & program) {
+void scal_list_cache::commit_fast(uint64_t                     key,
+                                  const std::vector<uint8_t> & material,
+                                  uint32_t                     off,
+                                  const scal_tpc_pass_plan &   plan,
+                                  const std::vector<uint8_t> & program) {
     commit_keyed(key, material, off, plan, program);
 }
 
-void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass_chunk * chunks, size_t n,
-                                       const scal_pass_opts & build_opts, uint64_t recipe_base) {
+void scal_list_cache_key_material_into(std::vector<uint8_t> &  m,
+                                       const scal_pass_chunk * chunks,
+                                       size_t                  n,
+                                       const scal_pass_opts &  build_opts,
+                                       uint64_t                recipe_base) {
     if (chunks == nullptr) {
         n = 0;
     }
@@ -1187,7 +1201,7 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
     // ~8 % list hits on the product carrier (cb_va churn) while L10 ON holds
     // (the stored chunk list is reused, so no arena append and no key change).
     m.reserve(m.size() + 8 + 8 + 28 + n * 20);
-    put_u64_bytes(&m, (uint64_t) n);                                 // length first: mixed in
+    put_u64_bytes(&m, (uint64_t) n);  // length first: mixed in
     put_u64_bytes(&m, recipe_base);
     put_u32_bytes(&m, (uint32_t) build_opts.list_end);
     // h1331: the effective bracket (explicit enum wins over the historical
@@ -1209,8 +1223,10 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
     }
 }
 
-std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks, size_t n,
-                                                  const scal_pass_opts & o, uint64_t recipe_base) {
+std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks,
+                                                  size_t                  n,
+                                                  const scal_pass_opts &  o,
+                                                  uint64_t                recipe_base) {
     std::vector<uint8_t> m;
     scal_list_cache_key_material_into(m, chunks, n, o, recipe_base);
     return m;
@@ -1227,8 +1243,10 @@ uint64_t scal_list_cache_key(const std::vector<uint8_t> & material) {
     return h;
 }
 
-uint64_t scal_list_cache_key_fast_fields(const scal_pass_chunk * chunks, size_t n,
-                                         const scal_pass_opts & build_opts, uint64_t recipe_base) {
+uint64_t scal_list_cache_key_fast_fields(const scal_pass_chunk * chunks,
+                                         size_t                  n,
+                                         const scal_pass_opts &  build_opts,
+                                         uint64_t                recipe_base) {
     if (chunks == nullptr) {
         n = 0;
     }
@@ -1236,12 +1254,11 @@ uint64_t scal_list_cache_key_fast_fields(const scal_pass_chunk * chunks, size_t 
     uint64_t                h       = SCAL_LIST_FAST_KEY_BASIS;
     scal_list_fast_word(h, (uint64_t) n);
     scal_list_fast_word(h, recipe_base);
-    scal_list_fast_word(h, ((uint64_t) (uint32_t) build_opts.list_end) |
-                               ((uint64_t) (uint32_t) bracket << 32));
+    scal_list_fast_word(h, ((uint64_t) (uint32_t) build_opts.list_end) | ((uint64_t) (uint32_t) bracket << 32));
     scal_list_fast_word(h, ((uint64_t) (build_opts.skip_recipe_base_update ? 1u : 0u)) |
                                ((uint64_t) (build_opts.cpu_all ? 1u : 0u) << 32));
-    scal_list_fast_word(h, ((uint64_t) (build_opts.split ? 1u : 0u)) |
-                               ((uint64_t) (uint32_t) build_opts.rounding << 32));
+    scal_list_fast_word(h,
+                        ((uint64_t) (build_opts.split ? 1u : 0u)) | ((uint64_t) (uint32_t) build_opts.rounding << 32));
     for (size_t i = 0; i < n; i++) {
         scal_list_fast_word(h, chunks[i].cb_va);
         scal_list_fast_word(h, ((uint64_t) chunks[i].cb_size) | ((uint64_t) chunks[i].qid << 32));
@@ -1283,8 +1300,10 @@ uint64_t scal_list_cache_key_fast_material(const std::vector<uint8_t> & material
 }
 
 bool scal_list_cache_material_matches_fields(const std::vector<uint8_t> & material,
-                                             const scal_pass_chunk * chunks, size_t n,
-                                             const scal_pass_opts & build_opts, uint64_t recipe_base) {
+                                             const scal_pass_chunk *      chunks,
+                                             size_t                       n,
+                                             const scal_pass_opts &       build_opts,
+                                             uint64_t                     recipe_base) {
     if (chunks == nullptr) {
         n = 0;
     }
@@ -1317,11 +1336,16 @@ bool scal_list_cache_material_matches_fields(const std::vector<uint8_t> & materi
     return true;
 }
 
-bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk * chunks, size_t n,
-                                const scal_pass_opts & build_opts, uint64_t recipe_base,
-                                scal_tpc_pass_plan * plan_out, const uint8_t ** program_ptr,
-                                std::vector<uint8_t> * built_program, const scal_cache_build_stage_fn & build_stage,
-                                std::string * err) {
+bool scal_tpc_pass_cache_select(scal_list_cache &                 cache,
+                                const scal_pass_chunk *           chunks,
+                                size_t                            n,
+                                const scal_pass_opts &            build_opts,
+                                uint64_t                          recipe_base,
+                                scal_tpc_pass_plan *              plan_out,
+                                const uint8_t **                  program_ptr,
+                                std::vector<uint8_t> *            built_program,
+                                const scal_cache_build_stage_fn & build_stage,
+                                std::string *                     err) {
     scal_tpc_pass_plan plan;
 
     if (!cache.enabled()) {
@@ -1343,10 +1367,10 @@ bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk *
     // GGML_GAUDI_LIST_KEY_FAST: hash the canonical fields directly and verify
     // the stored material against the fields, so a hit never materialises the
     // key bytes. The material is built only on a miss, for the committed entry.
-    const bool             fast     = scal_pass_knobs::instance().list_key_fast();
-    std::vector<uint8_t> & material = cache.key_scratch();
-    uint64_t               fast_key = 0;
-    const scal_list_cache_entry * hit = nullptr;
+    const bool                    fast     = scal_pass_knobs::instance().list_key_fast();
+    std::vector<uint8_t> &        material = cache.key_scratch();
+    uint64_t                      fast_key = 0;
+    const scal_list_cache_entry * hit      = nullptr;
     if (fast) {
         fast_key = scal_list_cache_key_fast_fields(chunks, n, build_opts, recipe_base);
         hit      = cache.find_fast(fast_key, chunks, n, build_opts, recipe_base);
@@ -1374,9 +1398,9 @@ bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk *
     }
     // The worst case for this pass's list area is one list pair per chunk; the
     // builder never uses more than n_lists (<= n) pairs.
-    uint32_t off     = 0;
-    bool     evicted = false;
-    const bool fits  = cache.reserve((uint32_t) (n * SCAL_PASS_LIST_PAIR_BYTES), &off, &evicted);
+    uint32_t   off     = 0;
+    bool       evicted = false;
+    const bool fits    = cache.reserve((uint32_t) (n * SCAL_PASS_LIST_PAIR_BYTES), &off, &evicted);
     if (!build_stage(off, &plan, built_program, err)) {
         return false;
     }
@@ -1400,7 +1424,6 @@ bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk *
     }
     return true;
 }
-
 
 void scal_pass_timing_add_build(double us) {
     g_scal_pass_timing.passes++;
@@ -1437,7 +1460,7 @@ void scal_pass_timing_dump() {
         return;
     }
     const scal_pass_timing_state & t          = g_scal_pass_timing;
-    const double                    exposed_us = t.stage.sum_us + t.submit.sum_us;
+    const double                   exposed_us = t.stage.sum_us + t.submit.sum_us;
     std::fprintf(stderr,
                  "[scal-pass-timing] passes=%llu build_us=%.0f stage_us=%.0f submit_us=%.0f exposed_us=%.0f "
                  "wait_prev_us=%.0f | max: build=%.0f stage=%.0f submit=%.0f wait_prev=%.0f | programs=%llu "
@@ -1450,8 +1473,7 @@ void scal_pass_timing_dump() {
                  (unsigned long long) t.tail.count, t.prep.max_us, t.unit.max_us, t.tail.max_us);
 }
 
-uint32_t scal_tpc_pass_build_arm(const scal_pass_mme::mme_mon * mon, uint32_t n, uint8_t * out,
-                                 uint32_t capacity) {
+uint32_t scal_tpc_pass_build_arm(const scal_pass_mme::mme_mon * mon, uint32_t n, uint8_t * out, uint32_t capacity) {
     if (out == nullptr || (reinterpret_cast<uintptr_t>(out) & 3u) != 0 || mon == nullptr || n == 0 ||
         n > scal_pass_mme::mme_max_lbw) {
         return 0;
@@ -1467,10 +1489,10 @@ uint32_t scal_tpc_pass_build_arm(const scal_pass_mme::mme_mon * mon, uint32_t n,
             (uint32_t) (smsync::mon_addr(0, mon[i].id, smsync::mon_reg::arm) & 0xFFFFFFFFull),
         };
         const uint32_t val[5] = {
-            0u,                                     // config: long_sob 0, cq_en 0, lbw_en 0
-            (uint32_t) (mon[i].pay & 0xFFFFFFFFull),// payload address low
-            (uint32_t) (mon[i].pay >> 32),          // payload address high
-            1u,                                     // payload data: credit 1
+            0u,                                       // config: long_sob 0, cq_en 0, lbw_en 0
+            (uint32_t) (mon[i].pay & 0xFFFFFFFFull),  // payload address low
+            (uint32_t) (mon[i].pay >> 32),            // payload address high
+            1u,                                       // payload data: credit 1
             mon[i].arm_word,
         };
         for (uint32_t r = 0; r < 5; r++) {
@@ -1484,12 +1506,16 @@ uint32_t scal_tpc_pass_build_arm(const scal_pass_mme::mme_mon * mon, uint32_t n,
     return w;
 }
 
-bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
-                          std::string * err, scal_tpc_pass_plan * plan_out) {
-    std::string acquire_err;
+bool scal_tpc_pass_submit(int                     fd,
+                          const scal_pass_chunk * chunks,
+                          size_t                  n,
+                          const scal_pass_opts &  o,
+                          std::string *           err,
+                          scal_tpc_pass_plan *    plan_out) {
+    std::string       acquire_err;
     // h1327: one session lookup per pass (each takes a mutex and a map lookup).
     hlthunk_session & sess = gaudi_session_for_fd(fd);
-    scal_stream *    ss   = sess.stream(true, &acquire_err);
+    scal_stream *     ss   = sess.stream(true, &acquire_err);
     if (ss == nullptr) {
         return refusef(err, "scal stream acquire failed: %s",
                        acquire_err.empty() ? "(no reason reported)" : acquire_err.c_str());
@@ -1508,23 +1534,24 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // h1322 lever E2: the list-layer cache is engaged only on the scal-DRAM home
     // (the ECB area is a fixed shared control, not sized for a cache). OFF is
     // today's path byte for byte.
-    scal_list_cache_cfg cfg = scal_pass_knobs::instance().list_cache_cfg();
+    scal_list_cache_cfg cfg          = scal_pass_knobs::instance().list_cache_cfg();
     // h1326 Item 1: the cache stays ACTIVE under the vendor_init launch form.
     // The prefix layout is carried in every chunk's flags
     // (SCAL_PASS_CHUNK_PREFIXED, from tpc::program_layout::prefixed) and the key
     // material folds the whole flag word in, so a cached list is only served
     // when every CB it references has the same prefix layout. No form is
     // special-cased here: the launcher only sets the bit under form 5.
-    bool       cache_active     = scal_list_cache_active(cfg.on, home) && !o.mme.present;
+    bool                cache_active = scal_list_cache_active(cfg.on, home) && !o.mme.present;
     // R8: the list home is split into one region per possible in-flight pass.
     // Depth 1 uses one slot at offset 0, so every address and staged byte is
     // exactly today's. Depth 2 alternates two slots by pass parity.
-    const uint32_t list_slots = o.list_slots == 0 ? 1u : o.list_slots;
-    const uint32_t list_slot  = o.list_slot % list_slots;
+    const uint32_t      list_slots   = o.list_slots == 0 ? 1u : o.list_slots;
+    const uint32_t      list_slot    = o.list_slot % list_slots;
     if (cache_active && ((cfg.budget / list_slots) & ~0xFFu) < SCAL_PASS_LIST_CACHE_MIN_BUDGET) {
-        GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: list cache budget %u B over %u pass slot(s) is below the "
-                      "%u-B minimum; the list cache is NOT active for this process\n", cfg.budget, list_slots,
-                      SCAL_PASS_LIST_CACHE_MIN_BUDGET);
+        GGML_LOG_WARN(
+            "ggml-gaudi: scal-tpc-pass: list cache budget %u B over %u pass slot(s) is below the "
+            "%u-B minimum; the list cache is NOT active for this process\n",
+            cfg.budget, list_slots, SCAL_PASS_LIST_CACHE_MIN_BUDGET);
         cache_active = false;
     }
 
@@ -1554,13 +1581,13 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     if (home == scal_pass_list_home::ecb_area) {
         const uint32_t ecb_bytes = ss->ecb_area_size();
         // Depth 1 uses the whole area exactly (today's list_area_bytes).
-        slot_home_bytes = list_slots > 1 ? (ecb_bytes / list_slots) & ~0xFFu : ecb_bytes;
-        slot_off        = list_slot * slot_home_bytes;
-        list_area       = ss->ecb_area() + slot_off;
-        list_area_bytes = slot_home_bytes;
-        list_area_core  = ss->ecb_area_core_addr();
-        slot_core       = list_area_core + slot_off;
-        slot_va         = 0;  // the ECB area is host-shared; no staging copy
+        slot_home_bytes          = list_slots > 1 ? (ecb_bytes / list_slots) & ~0xFFu : ecb_bytes;
+        slot_off                 = list_slot * slot_home_bytes;
+        list_area                = ss->ecb_area() + slot_off;
+        list_area_bytes          = slot_home_bytes;
+        list_area_core           = ss->ecb_area_core_addr();
+        slot_core                = list_area_core + slot_off;
+        slot_va                  = 0;  // the ECB area is host-shared; no staging copy
     } else {
         // The operand shim (scal's hbm_shared pool, region 5) and the PDMA copy
         // transport are REFUSALS, never a silent fallback to the ECB area — the
@@ -1606,10 +1633,11 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
             if (!cache_active) {
                 return false;  // list_home named and logged the reason
             }
-            GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: list cache home of %u B unavailable; falling back to "
-                          "the %u-B home and disabling the list cache — the list cache is NOT active for "
-                          "this process (with the cache on by default, this warning is the only sign)\n",
-                          cfg.budget, plain_home);
+            GGML_LOG_WARN(
+                "ggml-gaudi: scal-tpc-pass: list cache home of %u B unavailable; falling back to "
+                "the %u-B home and disabling the list cache — the list cache is NOT active for "
+                "this process (with the cache on by default, this warning is the only sign)\n",
+                cfg.budget, plain_home);
             cache_active = false;
             if (!ss->list_home(plain_home, &list_area_va, &list_area_core, err)) {
                 return false;
@@ -1619,22 +1647,22 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         // smaller ask returns the larger first-ask buffer), so every pass
         // computes the same offsets.
         const uint32_t held = ss->list_home_bytes();
-        slot_home_bytes = (held / list_slots) & ~0xFFu;
-        slot_off        = list_slot * slot_home_bytes;
-        slot_va         = list_area_va + slot_off;
-        slot_core       = list_area_core + slot_off;
+        slot_home_bytes     = (held / list_slots) & ~0xFFu;
+        slot_off            = list_slot * slot_home_bytes;
+        slot_va             = list_area_va + slot_off;
+        slot_core           = list_area_core + slot_off;
         if (!cache_active) {
             // h1357: never stage over the cache's region. When the held home
             // also reserves the cache's budget, the plain path takes the last
             // SCAL_PASS_DEFAULT_AREA bytes of this slot; with a plain-only home
             // the offset is 0 and today's addresses are unchanged.
             const uint32_t plain_off = scal_pass_plain_slot_off(held, list_slots);
-            slot_va   += plain_off;
+            slot_va += plain_off;
             slot_core += plain_off;
             // The plain path stages one pass's lists into its slot. Cap the host
             // stage at one 64 KiB area even if a larger buffer is held.
-            const uint32_t stage_bytes = slot_home_bytes < SCAL_PASS_DEFAULT_AREA ? slot_home_bytes
-                                                                                 : SCAL_PASS_DEFAULT_AREA;
+            const uint32_t stage_bytes =
+                slot_home_bytes < SCAL_PASS_DEFAULT_AREA ? slot_home_bytes : SCAL_PASS_DEFAULT_AREA;
             list_stage.assign(stage_bytes, 0);
             list_area       = list_stage.data();
             list_area_bytes = stage_bytes;
@@ -1644,14 +1672,14 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // h1317 Item 26 / Item 29 / Item 38: the program-shape knobs are per-pass
     // decisions read here, so the pure builder stays env-free and the caller's
     // opts are not mutated.
-    const scal_pass_list_end list_end = scal_pass_knobs::instance().list_end();
-    const bool               cpu_all  = scal_pass_knobs::instance().cpu_all();
-    scal_pass_opts build_opts  = o;
+    const scal_pass_list_end list_end   = scal_pass_knobs::instance().list_end();
+    const bool               cpu_all    = scal_pass_knobs::instance().cpu_all();
+    scal_pass_opts           build_opts = o;
     // h1331: GGML_GAUDI_SCAL_PASS_BARRIERS now parses to none/dispatch/launch;
     // unset/empty/"0" is none (today), "launch" is the per-launch pair, any
     // other value is the historical per-dispatch bracket.
-    build_opts.bracket         = scal_pass_knobs::instance().bracket();
-    build_opts.barrier_bracket = scal_pass_knobs::instance().adds_barriers();
+    build_opts.bracket                  = scal_pass_knobs::instance().bracket();
+    build_opts.barrier_bracket          = scal_pass_knobs::instance().adds_barriers();
     // R9: depth 2 queues the next program before the previous pass is retired.
     // A bracket-less program let two queued programs run out of order (the
     // second finished 2.8 us before the first), so a wait chunk could spin on
@@ -1662,25 +1690,24 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         build_opts.bracket         = scal_pass_bracket::launch;
         build_opts.barrier_bracket = false;
     }
-    build_opts.list_end        = list_end;
-    build_opts.cpu_all         = cpu_all;
-    build_opts.split           = scal_pass_knobs::instance().splits();
+    build_opts.list_end = list_end;
+    build_opts.cpu_all  = cpu_all;
+    build_opts.split    = scal_pass_knobs::instance().splits();
     // h1331: the grouping rule. split (the default) keeps today's lists byte
     // for byte, whatever the chunk flags say; merge honours them.
-    build_opts.rounding        = scal_pass_knobs::instance().rounding();
+    build_opts.rounding = scal_pass_knobs::instance().rounding();
     // h1317 Item 29 / Item 31: engagement proof — ONE line at pass init when
     // either new knob is non-default. Nothing is printed on the default path.
     if (list_end != scal_pass_list_end::switch_cq || cpu_all) {
-        GGML_LOG_INFO("[scal-pass] list_end=%s cpu_all=%d\n", scal_pass_list_end_name(list_end),
-                      cpu_all ? 1 : 0);
+        GGML_LOG_INFO("[scal-pass] list_end=%s cpu_all=%d\n", scal_pass_list_end_name(list_end), cpu_all ? 1 : 0);
     }
 
-    scal_tpc_pass_plan plan;
+    scal_tpc_pass_plan   plan;
     // h1320 Item 3: time the list build, the list staging and the submit loop
     // only when GGML_GAUDI_SCAL_PASS_TIMING is on. OFF = one cached flag check
     // and no clock read, so the submitted bytes and the pass's behaviour are
     // unchanged.
-    const bool timing = scal_pass_timing_enabled();
+    const bool           timing = scal_pass_timing_enabled();
     // The program the submit loop reads: `program` on today's path, or the
     // built/cached bytes under the list cache.
     std::vector<uint8_t> built_program;
@@ -1690,15 +1717,15 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         // h1322 lever E2: build and stage only on a miss; a hit re-submits the
         // lists already resident in their slot and the program built for it.
         // R8: one cache per (fd, list slot); each owns its own half of the home.
-        const uint32_t   per_slot_budget = (cfg.budget / list_slots) & ~0xFFu;
-        scal_list_cache & cache         = cache_registry().by_fd_slot[{ fd, list_slot }];
+        const uint32_t    per_slot_budget = (cfg.budget / list_slots) & ~0xFFu;
+        scal_list_cache & cache           = cache_registry().by_fd_slot[{ fd, list_slot }];
         cache.configure(true, per_slot_budget);
         if (!cache_registry().engaged) {
             cache_registry().engaged = true;
             // Depth 1 prints the shipped line byte for byte.
             if (list_slots > 1) {
-                GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: on, budget %u B (%s), %u pass slot(s)\n",
-                              cfg.budget, cfg.budget_is_default ? "default" : "set", list_slots);
+                GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: on, budget %u B (%s), %u pass slot(s)\n", cfg.budget,
+                              cfg.budget_is_default ? "default" : "set", list_slots);
             } else {
                 GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: on, budget %u B (%s)\n", cfg.budget,
                               cfg.budget_is_default ? "default" : "set");
@@ -1707,11 +1734,13 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
             // once at engagement (never per pass). The OFF line names the
             // literal "0" opt-out so a log says which arm ran.
             if (scal_pass_knobs::instance().list_key_fast()) {
-                GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: fast key path on "
-                              "(GGML_GAUDI_LIST_KEY_FAST)\n");
+                GGML_LOG_INFO(
+                    "[gaudi-scal-cache] scal list cache: fast key path on "
+                    "(GGML_GAUDI_LIST_KEY_FAST)\n");
             } else {
-                GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: fast key path off "
-                              "(GGML_GAUDI_LIST_KEY_FAST=0)\n");
+                GGML_LOG_INFO(
+                    "[gaudi-scal-cache] scal list cache: fast key path off "
+                    "(GGML_GAUDI_LIST_KEY_FAST=0)\n");
             }
         }
         scal_copy * sc = sess.scal_copy_transport();
@@ -1740,7 +1769,7 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
             if (timing) {
                 s0 = std::chrono::steady_clock::now();
             }
-            const uint64_t dst = slot_va + off;
+            const uint64_t dst    = slot_va + off;
             const bool     staged = sc->h2d(dst, stage.data(), p->area_bytes);
             if (timing) {
                 scal_pass_timing_add_stage(scal_pass_elapsed_us(s0, std::chrono::steady_clock::now()));
@@ -1757,8 +1786,8 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
             p->staged_bytes = p->area_bytes;
             return true;
         };
-        if (!scal_tpc_pass_cache_select(cache, chunks, n, build_opts, build_opts.recipe_base_va, &plan,
-                                        &program_ptr, &built_program, build_stage, err)) {
+        if (!scal_tpc_pass_cache_select(cache, chunks, n, build_opts, build_opts.recipe_base_va, &plan, &program_ptr,
+                                        &built_program, build_stage, err)) {
             return false;
         }
     } else {
@@ -1803,11 +1832,11 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         }
         program_ptr = program.data();
     }
-    plan.list_home = home;
+    plan.list_home   = home;
     // h1317 Item 3: the ring's stream id. compute0's firmware index is 0; the
     // raw ring's default (31) is outside every configured compute set. The
     // knob lets the ring follow a configured compute stream.
-    plan.stream_id = scal_pass_knobs::instance().ring_stream_id();
+    plan.stream_id   = scal_pass_knobs::instance().ring_stream_id();
     // h1317: the route the submit used. The vendor route submits on scal's
     // named compute0 stream, so it reports that name; the raw ring has no
     // named scal stream and leaves it empty.
@@ -1872,15 +1901,15 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
             return refuse(err, "mme list: one-time arming program build failed");
         }
         std::string aerr;
-        const bool  aok = route == scal_pass_route::vendor ? ss->submit_vendor_program(arm_prog, an, &aerr)
-                                                           : ss->submit_packet(arm_prog, an, &aerr);
+        const bool  aok = route == scal_pass_route::vendor ? ss->submit_vendor_program(arm_prog, an, &aerr) :
+                                                             ss->submit_packet(arm_prog, an, &aerr);
         if (!aok) {
             return refusef(err, "mme list: one-time arming submit failed: %s",
                            aerr.empty() ? "(no reason reported)" : aerr.c_str());
         }
     }
     for (uint32_t p = 0; p < plan.n_programs; p++) {
-        const uint8_t * prog      = program_ptr + plan.program_offset[p];
+        const uint8_t * prog       = program_ptr + plan.program_offset[p];
         const uint32_t  prog_bytes = plan.program_size[p];
         if (route == scal_pass_route::vendor) {
             // The vendor route: lay the program at the compute0 command buffer's
@@ -1914,8 +1943,7 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         }
     }
     if (timing) {
-        scal_pass_timing_add_submit(scal_pass_elapsed_us(submit_t0, std::chrono::steady_clock::now()),
-                                    plan.n_programs);
+        scal_pass_timing_add_submit(scal_pass_elapsed_us(submit_t0, std::chrono::steady_clock::now()), plan.n_programs);
     }
     // h1338: this was an unconditional GGML_LOG_DEBUG, and ggml's default
     // callback prints every level, so a release test-backend-ops run wrote one
@@ -1923,11 +1951,12 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // per-pass trace flag (GGML_GAUDI_SCAL_PASS_TRACE, h1322 lever A): OFF by
     // default, one cached flag, and the arguments are not evaluated when off.
     if (scal_pass_trace_enabled()) {
-        GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: submitted %u launches in %u program(s), %u B total, lists %u B "
-                       "home=%s staged=%u B via %s%s%s\n",
-                       plan.n_lists, plan.n_programs, plan.program_bytes, plan.area_bytes,
-                       scal_pass_list_home_name(plan.list_home), plan.staged_bytes,
-                       scal_pass_route_name(plan.route), plan.stream_name[0] != '\0' ? " " : "", plan.stream_name);
+        GGML_LOG_DEBUG(
+            "ggml-gaudi: scal-tpc-pass: submitted %u launches in %u program(s), %u B total, lists %u B "
+            "home=%s staged=%u B via %s%s%s\n",
+            plan.n_lists, plan.n_programs, plan.program_bytes, plan.area_bytes,
+            scal_pass_list_home_name(plan.list_home), plan.staged_bytes, scal_pass_route_name(plan.route),
+            plan.stream_name[0] != '\0' ? " " : "", plan.stream_name);
     }
 
     if (o.expected_delta == 0) {
@@ -1952,8 +1981,8 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         }
     }
     const auto t1 = std::chrono::steady_clock::now();
-    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: retired sob 0x%08x %u -> %u (+%u) in %lld us\n", o.sob_addr, seed,
-                   now, (uint32_t) (now - seed),
+    GGML_LOG_DEBUG("ggml-gaudi: scal-tpc-pass: retired sob 0x%08x %u -> %u (+%u) in %lld us\n", o.sob_addr, seed, now,
+                   (uint32_t) (now - seed),
                    (long long) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
     return true;
 }
