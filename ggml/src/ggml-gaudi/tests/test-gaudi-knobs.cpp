@@ -16,12 +16,15 @@
 
 #include "knob_env.h"
 #include "gaudi-env.h"  // h1327: the environment table behind knob_getenv
+#include "gaudi-closer-plan.h"  // h1381/h1382/h1383: the closer plan predicates
 #include "gaudi-ops.h"
+#include "gaudi-qids.h"  // h1381: real TPC launch queue ids in the idle-queue tests
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +32,7 @@
 #include <functional>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <unistd.h>
@@ -552,4 +556,339 @@ TEST(knobs, wait_clock_throttle_preserves_completion_and_bounded_timeout) {
     EXPECT_EQ(done.polls, 5000u);
     EXPECT_EQ(done.completed_at, 5000u);
     EXPECT_EQ(done.clock_reads, 1u + 5000u / k_wait_clock_throttle_polls);
+}
+
+// ---------------------------------------------------------------------------
+// h1381 (C-A: GGML_GAUDI_BATCH_CLOSER_EARLY), h1382 (C-C:
+// GGML_GAUDI_BATCH_CLOSER_TAILFOLD), h1383 (C-B:
+// GGML_GAUDI_BATCH_CLOSER_RRPOLL): strict opt-in closer knobs. Pure predicates,
+// card-free.
+// ---------------------------------------------------------------------------
+
+// Strict opt-in parse: unset / empty / exactly "0" = OFF; exactly "1" = ON;
+// anything else is invalid (OFF, the launcher warns once).
+TEST(knobs, closer_knobs_are_strict_opt_in) {
+    using ggml::gaudi::backend_knobs;
+    using ggml::gaudi::closer_opt_in;
+
+    const char * names[3] = { "GGML_GAUDI_BATCH_CLOSER_EARLY", "GGML_GAUDI_BATCH_CLOSER_TAILFOLD",
+                              "GGML_GAUDI_BATCH_CLOSER_RRPOLL" };
+    auto state_of = [](int which) {
+        const auto & kb = backend_knobs::instance();
+        return which == 0   ? kb.batch_closer_early_state()
+               : which == 1 ? kb.batch_closer_tailfold_state()
+                            : kb.batch_closer_rrpoll_state();
+    };
+    auto clear = [&] {
+        for (const char * n : names) {
+            env_writer::unsetenv(n);
+        }
+    };
+    clear();
+    for (int i = 0; i < 3; i++) {
+        EXPECT_EQ((int) state_of(i), (int) closer_opt_in::off) << names[i];
+
+        env_writer::setenv(names[i], "", 1);
+        EXPECT_EQ((int) state_of(i), (int) closer_opt_in::off) << names[i];
+        env_writer::setenv(names[i], "0", 1);
+        EXPECT_EQ((int) state_of(i), (int) closer_opt_in::off) << names[i];
+        env_writer::setenv(names[i], "1", 1);
+        EXPECT_EQ((int) state_of(i), (int) closer_opt_in::on) << names[i];
+
+        for (const char * v : { "2", "on", "true", "00", "01", "0x1", " 1", "1 ", "10" }) {
+            env_writer::setenv(names[i], v, 1);
+            EXPECT_EQ((int) state_of(i), (int) closer_opt_in::invalid) << names[i] << "=" << v;
+            EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse(v), (int) closer_opt_in::invalid);
+        }
+        env_writer::unsetenv(names[i]);
+        EXPECT_EQ((int) state_of(i), (int) closer_opt_in::off) << names[i];
+    }
+    EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse(nullptr), (int) closer_opt_in::off);
+    EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse(""), (int) closer_opt_in::off);
+    EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse("0"), (int) closer_opt_in::off);
+    EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse("1"), (int) closer_opt_in::on);
+    clear();
+}
+
+// h1381 (C-A): idle-TPC-queue selection, the all-queues-used fallback, the
+// depth-not-1 / split-closer fallbacks and the knob-off path.
+TEST(knobs, closer_early_picks_an_idle_tpc_queue_and_falls_back) {
+    using namespace ggml::gaudi;
+
+    std::vector<uint32_t> all_qids;
+    for (uint32_t t = 0; t < 24; t++) {
+        all_qids.push_back(gaudi2_tpc_qid(t, 0));
+    }
+    const uint32_t fb = all_qids[0];
+
+    // Knob off: shipped placement (the last op's first queue).
+    {
+        const auto p = closer_early_select(false, closer_kind::fused, 1, { all_qids[0] }, all_qids, fb);
+        EXPECT_FALSE(p.early);
+        EXPECT_EQ((int) p.fallback, (int) closer_early_fallback::knob_off);
+        EXPECT_EQ(p.qid, fb);
+    }
+    // 1-queue pass: the first candidate queue not used (TPC 1's queue).
+    {
+        const auto p = closer_early_select(true, closer_kind::fused, 1, { all_qids[0] }, all_qids, fb);
+        EXPECT_TRUE(p.early);
+        EXPECT_EQ((int) p.fallback, (int) closer_early_fallback::none);
+        EXPECT_EQ(p.qid, gaudi2_tpc_qid(1, 0));
+    }
+    // 8-queue pass: every used queue is skipped; TPC 8's queue is chosen.
+    {
+        std::vector<uint32_t> used(all_qids.begin(), all_qids.begin() + 8);
+        const auto p = closer_early_select(true, closer_kind::fused, 1, used, all_qids, fb);
+        EXPECT_TRUE(p.early);
+        EXPECT_EQ(p.qid, gaudi2_tpc_qid(8, 0));
+    }
+    // 16-queue pass: TPC 16's queue is chosen.
+    {
+        std::vector<uint32_t> used(all_qids.begin(), all_qids.begin() + 16);
+        const auto p = closer_early_select(true, closer_kind::fused, 1, used, all_qids, fb);
+        EXPECT_TRUE(p.early);
+        EXPECT_EQ(p.qid, gaudi2_tpc_qid(16, 0));
+    }
+    // 24-part pass: every queue used -> today's placement, all_used.
+    {
+        const auto p = closer_early_select(true, closer_kind::fused, 1, all_qids, all_qids, fb);
+        EXPECT_FALSE(p.early);
+        EXPECT_EQ((int) p.fallback, (int) closer_early_fallback::all_used);
+        EXPECT_EQ(p.qid, fb);
+    }
+    // A shrunken candidate set (SRAM-clamped or dcore-masked TPCs) all used.
+    {
+        std::vector<uint32_t> cand(all_qids.begin(), all_qids.begin() + 4);
+        const auto p = closer_early_select(true, closer_kind::fused, 1, cand, cand, fb);
+        EXPECT_FALSE(p.early);
+        EXPECT_EQ((int) p.fallback, (int) closer_early_fallback::all_used);
+        EXPECT_EQ(p.qid, fb);
+    }
+    // Depth != 1 never moves the closer, even with idle queues available.
+    {
+        const auto p = closer_early_select(true, closer_kind::fused, 2, { all_qids[0] }, all_qids, fb);
+        EXPECT_FALSE(p.early);
+        EXPECT_EQ((int) p.fallback, (int) closer_early_fallback::depth_not_1);
+        EXPECT_EQ(p.qid, fb);
+    }
+    // Split closer (fused refused by a diagnostic) falls back too.
+    {
+        const auto p = closer_early_select(true, closer_kind::split, 1, { all_qids[0] }, all_qids, fb);
+        EXPECT_FALSE(p.early);
+        EXPECT_EQ((int) p.fallback, (int) closer_early_fallback::not_fused);
+        EXPECT_EQ(p.qid, fb);
+    }
+    // No known TPC launch queues at all.
+    {
+        const std::vector<uint32_t> no_qids;
+        const auto p = closer_early_select(true, closer_kind::fused, 1, no_qids, no_qids, fb);
+        EXPECT_FALSE(p.early);
+        EXPECT_EQ((int) p.fallback, (int) closer_early_fallback::no_candidates);
+        EXPECT_EQ(p.qid, fb);
+    }
+    // Duplicate/foreign qids in `used_qids` do not confuse the scan.
+    {
+        const auto p = closer_early_select(true, closer_kind::fused, 1,
+                                           { all_qids[0], all_qids[0], gaudi2_tpc_qid(24, 0) }, all_qids, fb);
+        EXPECT_TRUE(p.early);
+        EXPECT_EQ(p.qid, gaudi2_tpc_qid(1, 0));
+    }
+}
+
+// h1382 (C-C): the tailfold predicate selects only the depth-1 fused closer on
+// a built pass whose closer queue still owns a pending completion word.
+TEST(knobs, closer_tailfold_folds_only_the_fused_depth1_closer_queue) {
+    using namespace ggml::gaudi;
+
+    const uint32_t q0 = gaudi2_tpc_qid(0, 0);
+    const uint32_t q1 = gaudi2_tpc_qid(1, 0);
+    const uint32_t q2 = gaudi2_tpc_qid(2, 0);
+    const uint64_t w0 = 0x100000000ull;
+    const uint64_t w1 = 0x100000004ull;
+    const std::unordered_map<uint32_t, uint64_t> pending = { { q0, w0 }, { q1, w1 } };
+
+    {
+        const auto p = closer_tailfold_select(true, closer_kind::fused, 1, false, q0, pending);
+        EXPECT_TRUE(p.fold);
+        EXPECT_EQ(p.pub_va, w0);
+    }
+    EXPECT_FALSE(closer_tailfold_select(false, closer_kind::fused, 1, false, q0, pending).fold);
+    EXPECT_FALSE(closer_tailfold_select(true, closer_kind::fused, 2, false, q0, pending).fold);
+    EXPECT_FALSE(closer_tailfold_select(true, closer_kind::split, 1, false, q0, pending).fold);
+    EXPECT_FALSE(closer_tailfold_select(true, closer_kind::none, 1, false, q0, pending).fold);
+    EXPECT_FALSE(closer_tailfold_select(true, closer_kind::fused, 1, true, q0, pending).fold);
+    EXPECT_FALSE(closer_tailfold_select(true, closer_kind::fused, 1, false, q2, pending).fold);
+    const std::unordered_map<uint32_t, uint64_t> zero = { { q0, 0 } };
+    EXPECT_FALSE(closer_tailfold_select(true, closer_kind::fused, 1, false, q0, zero).fold);
+}
+
+// h1381/h1382: C-A and C-C are mutually exclusive in v1; C-A wins and C-C is
+// dropped. C-B is orthogonal to both.
+TEST(knobs, closer_knobs_mutual_exclusion_c_a_wins) {
+    using ggml::gaudi::closer_knobs_resolve;
+
+    {
+        const auto s = closer_knobs_resolve(false, false, false);
+        EXPECT_FALSE(s.early);
+        EXPECT_FALSE(s.tailfold);
+        EXPECT_FALSE(s.rrpoll);
+        EXPECT_FALSE(s.tailfold_dropped);
+    }
+    {
+        const auto s = closer_knobs_resolve(true, false, false);
+        EXPECT_TRUE(s.early);
+        EXPECT_FALSE(s.tailfold);
+        EXPECT_FALSE(s.rrpoll);
+        EXPECT_FALSE(s.tailfold_dropped);
+    }
+    {
+        const auto s = closer_knobs_resolve(false, true, false);
+        EXPECT_FALSE(s.early);
+        EXPECT_TRUE(s.tailfold);
+        EXPECT_FALSE(s.rrpoll);
+        EXPECT_FALSE(s.tailfold_dropped);
+    }
+    {
+        const auto s = closer_knobs_resolve(false, false, true);
+        EXPECT_FALSE(s.early);
+        EXPECT_FALSE(s.tailfold);
+        EXPECT_TRUE(s.rrpoll);
+        EXPECT_FALSE(s.tailfold_dropped);
+    }
+    {
+        // Both requested: C-A wins, C-C dropped.
+        const auto s = closer_knobs_resolve(true, true, false);
+        EXPECT_TRUE(s.early);
+        EXPECT_FALSE(s.tailfold);
+        EXPECT_FALSE(s.rrpoll);
+        EXPECT_TRUE(s.tailfold_dropped);
+    }
+    {
+        const auto s = closer_knobs_resolve(true, true, true);
+        EXPECT_TRUE(s.early);
+        EXPECT_FALSE(s.tailfold);
+        EXPECT_TRUE(s.rrpoll);
+        EXPECT_TRUE(s.tailfold_dropped);
+    }
+    {
+        // C-B combines with C-C.
+        const auto s = closer_knobs_resolve(false, true, true);
+        EXPECT_FALSE(s.early);
+        EXPECT_TRUE(s.tailfold);
+        EXPECT_TRUE(s.rrpoll);
+        EXPECT_FALSE(s.tailfold_dropped);
+    }
+}
+
+// h1381/h1382/h1383: the OFF path (unset, "", "0", garbage) reproduces the
+// pre-h1381 closer plan. The expected values below were read from the code
+// BEFORE the edit: fused plan selection, chunk counts (op chunks + one tail
+// signal per queue + one fused closer chunk) and the wait-index list (each
+// queue's last word; the full word list only when the last-word map is empty).
+TEST(knobs, closer_knobs_off_path_matches_pre_h1381_plan) {
+    using namespace ggml::gaudi;
+
+    struct test_word {
+        uint64_t va = 0;
+    };
+    const uint64_t mail_va = 0x100000000ull;
+    std::vector<test_word> build;
+    for (uint32_t i = 0; i < 8; i++) {
+        build.push_back({ mail_va + (uint64_t) i * 4u });
+    }
+
+    // Pre-change plan selection and closer chunk counts (C1 default ON).
+    EXPECT_EQ((int) closer_plan_select(true, true, true, true, true), (int) closer_kind::fused);
+    EXPECT_EQ((int) closer_plan_select(true, true, true, true, false), (int) closer_kind::split);
+    EXPECT_EQ(closer_chunk_count(closer_kind::fused), 1u);
+    EXPECT_EQ(closer_chunk_count(closer_kind::split), 2u);
+
+    // Pre-change pass shapes: total chunks = op chunks + n_queues tail signals
+    // + 1 fused closer; widx = one last word per queue.
+    struct pass_shape {
+        uint32_t op_chunks;
+        uint32_t queues;
+        uint32_t pre_chunks;
+        size_t   pre_widx;
+    };
+    const pass_shape shapes[] = {
+        { 1u, 1u, 3u, 1u },
+        { 8u, 1u, 10u, 1u },
+        { 8u, 8u, 17u, 8u },
+        { 16u, 16u, 33u, 16u },
+        { 24u, 24u, 49u, 24u },
+    };
+    for (const pass_shape & s : shapes) {
+        std::unordered_map<uint32_t, uint64_t> last;
+        for (uint32_t q = 0; q < s.queues; q++) {
+            last[gaudi2_tpc_qid(q, 0)] = mail_va + (uint64_t) q * 4u;
+        }
+        const std::vector<test_word> words = build;
+        const auto widx = closer_wait_indices(mail_va, last, words);
+        EXPECT_EQ(widx.size(), s.pre_widx) << s.queues << " queue(s)";
+        EXPECT_EQ(s.op_chunks + s.queues + closer_chunk_count(closer_kind::fused), s.pre_chunks);
+    }
+
+    const std::unordered_map<uint32_t, uint64_t> last1 = { { 20u, mail_va } };
+    const auto w1 = closer_wait_indices(mail_va, last1, build);
+    ASSERT_EQ(w1.size(), 1u);
+    EXPECT_EQ(w1[0], 0u);
+
+    std::unordered_map<uint32_t, uint64_t> last8;
+    for (uint32_t q = 0; q < 8u; q++) {
+        last8[20u + q] = mail_va + (uint64_t) q * 4u;
+    }
+    const auto w8 = closer_wait_indices(mail_va, last8, build);
+    ASSERT_EQ(w8.size(), 8u);
+    for (uint32_t q = 0; q < 8u; q++) {
+        EXPECT_NE(std::find(w8.begin(), w8.end(), q), w8.end()) << q;
+    }
+
+    // Empty last-word bookkeeping: full word list fallback, in index order.
+    const std::unordered_map<uint32_t, uint64_t> none;
+    const auto wf = closer_wait_indices(mail_va, none, build);
+    ASSERT_EQ(wf.size(), 8u);
+    for (uint32_t i = 0; i < 8u; i++) {
+        EXPECT_EQ(wf[i], i);
+    }
+    // No words at all: empty wait list.
+    const std::vector<test_word> no_words;
+    EXPECT_TRUE(closer_wait_indices(mail_va, none, no_words).empty());
+
+    // Every OFF spelling resolves to the pre-change plan: no early queue move,
+    // no tailfold, no round-robin, and the same wait list as the 3-argument
+    // pre-change call.
+    for (const char * v : { (const char *) nullptr, "", "0", "garbage", "2", "on" }) {
+        const closer_opt_in st = closer_opt_in_parse(v);
+        const bool         on = st == closer_opt_in::on;
+        EXPECT_FALSE(on) << (v == nullptr ? "<unset>" : v);
+        const closer_knob_selection sel = closer_knobs_resolve(on, on, on);
+        EXPECT_FALSE(sel.early);
+        EXPECT_FALSE(sel.tailfold);
+        EXPECT_FALSE(sel.rrpoll);
+        EXPECT_FALSE(sel.tailfold_dropped);
+
+        const closer_early_pick p =
+            closer_early_select(sel.early, closer_kind::fused, 1, { 20u }, { 20u }, 20u);
+        EXPECT_FALSE(p.early);
+        EXPECT_EQ((int) p.fallback, (int) closer_early_fallback::knob_off);
+        EXPECT_EQ(p.qid, 20u);
+
+        const std::unordered_map<uint32_t, uint64_t> pending = { { 20u, mail_va } };
+        EXPECT_FALSE(closer_tailfold_select(sel.tailfold, closer_kind::fused, 1, false, 20u, pending).fold);
+        EXPECT_FALSE(closer_rrpoll_active(sel.rrpoll, closer_kind::fused));
+        EXPECT_EQ(closer_wait_indices(mail_va, last8, build, UINT32_MAX), w8);
+        EXPECT_EQ(closer_wait_indices(mail_va, last8, build), w8);
+    }
+
+    // The tailfold drop only bites when asked: dropping one queue's entry
+    // leaves the others; dropping the only queue leaves an EMPTY list (no
+    // fallback to the full word list).
+    const std::unordered_map<uint32_t, uint64_t> two = { { 20u, mail_va }, { 24u, mail_va + 4u } };
+    const auto dropped = closer_wait_indices(mail_va, two, build, 20u);
+    ASSERT_EQ(dropped.size(), 1u);
+    EXPECT_EQ(dropped[0], 1u);
+    const auto sole = closer_wait_indices(mail_va, last1, build, 20u);
+    EXPECT_TRUE(sole.empty());
+    EXPECT_EQ(closer_wait_indices(mail_va, last1, build), w1);
 }

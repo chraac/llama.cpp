@@ -40,6 +40,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace ggml::gaudi {
@@ -172,9 +173,19 @@ inline uint32_t closer_chunk_count(closer_kind k, bool witness = false, bool clo
 // the last-word entries are (qid, word VA) pairs and the build words expose
 // `.va`. Both lists empty -> empty index list (the fused kernel waits on
 // nothing and still writes the host page; the split path skips its wait chunk).
+//
+// h1382 (C-C): `drop_qid` removes the closer queue's own last word from the
+// last-word list when its tail is folded into the fused closer's prologue
+// (that kernel publishes the word itself before the spin). UINT32_MAX (the
+// default, and every qid in practice) drops nothing, so callers that do not
+// use C-C get the pre-h1382 list byte for byte. The full-list fallback is
+// keyed on `last_word` being empty BEFORE the drop: a pass whose only queue
+// is the closer's legitimately yields an empty wait list (the closer is FIFO
+// behind that queue's last op), and must not widen to the full word list.
 template <class LastMap, class WordVec>
 inline std::vector<uint32_t> closer_wait_indices(uint64_t mail_va, const LastMap & last_word,
-                                                 const WordVec & build_words) {
+                                                 const WordVec & build_words,
+                                                 uint32_t drop_qid = UINT32_MAX) {
     std::vector<uint32_t> widx;
     widx.reserve(last_word.empty() ? build_words.size() : last_word.size());
     if (last_word.empty()) {
@@ -183,10 +194,163 @@ inline std::vector<uint32_t> closer_wait_indices(uint64_t mail_va, const LastMap
         }
     } else {
         for (const auto & kv : last_word) {
+            if (kv.first == drop_qid) {
+                continue;  // h1382 (C-C): published by the closer's prologue
+            }
             widx.push_back((uint32_t) ((kv.second - mail_va) / sizeof(int32_t)));
         }
     }
     return widx;
+}
+
+// ---------------------------------------------------------------------------
+// h1381 (C-A), h1382 (C-C), h1383 (C-B): the three strict opt-in batch-closer
+// knobs' pure predicates. Everything below is constructor-read / per-pass-pure:
+// no environment reads and no device calls; the launcher resolves the flags
+// once in ensure_batch() and the hot path consults only the resolved members.
+// ---------------------------------------------------------------------------
+
+// h1381/h1382: C-A (early idle-queue placement) and C-C (tailfold into the
+// fused closer's prologue) are mutually exclusive in v1; when both are
+// requested C-A wins and C-C is dropped (the launcher logs the dropped knob
+// once). C-B (round-robin poll) is orthogonal to both.
+struct closer_knob_selection {
+    bool early            = false;
+    bool tailfold         = false;
+    bool rrpoll           = false;
+    bool tailfold_dropped = false;
+};
+
+inline closer_knob_selection closer_knobs_resolve(bool early_req, bool tailfold_req, bool rrpoll_req) {
+    closer_knob_selection s;
+    s.early            = early_req;
+    s.tailfold         = tailfold_req && !early_req;
+    s.rrpoll           = rrpoll_req;
+    s.tailfold_dropped = early_req && tailfold_req;
+    return s;
+}
+
+// h1381 (C-A): where the fused closer's chunk is queued. The shipped placement
+// is the last op's first queue (`fallback_qid`), where the closer arrives FIFO
+// behind that queue's last op and its tail signal. With C-A the closer is
+// placed on a stream-0 TPC launch queue no chunk of this pass already uses, so
+// its program is resident and spinning while the ops run. The closer kernel is
+// safe there: it waits only on the completion words in `idx` (DRAM loads with
+// cache_invalidate) and on nothing about program order on its own queue, and
+// its host-page store sits after the whole spin. Eligible only for the depth-1
+// fused closer; when every candidate queue is used (e.g. a 24-part pass) or
+// any blocker holds, the pick falls back to `fallback_qid`.
+enum class closer_early_fallback : uint8_t {
+    none = 0,          // early placement engaged
+    knob_off = 1,      // C-A not selected
+    not_fused = 2,     // split closer (or no closer)
+    depth_not_1 = 3,   // launch queue depth > 1
+    no_candidates = 4, // no TPC launch queue known
+    all_used = 5,      // every candidate queue already carries a chunk this pass
+};
+
+inline const char * closer_early_fallback_name(closer_early_fallback r) {
+    switch (r) {
+        case closer_early_fallback::none:
+            return "engaged";
+        case closer_early_fallback::knob_off:
+            return "knob off";
+        case closer_early_fallback::not_fused:
+            return "split closer";
+        case closer_early_fallback::depth_not_1:
+            return "launch queue depth != 1";
+        case closer_early_fallback::no_candidates:
+            return "no TPC queues";
+        case closer_early_fallback::all_used:
+            return "every TPC queue used";
+    }
+    return "unknown";
+}
+
+struct closer_early_pick {
+    bool                  early    = false;
+    closer_early_fallback fallback = closer_early_fallback::knob_off;
+    uint32_t              qid      = 0;
+};
+
+// `used_qids`: the qids of the chunks already in this pass (ops, folded waits,
+// tail signals), in any order. `candidate_qids`: the stream-0 TPC launch
+// queues in tpc_ids_ order. `fallback_qid`: today's placement.
+inline closer_early_pick closer_early_select(bool knob_on, closer_kind plan, uint32_t depth,
+                                             const std::vector<uint32_t> & used_qids,
+                                             const std::vector<uint32_t> & candidate_qids,
+                                             uint32_t fallback_qid) {
+    closer_early_pick p;
+    p.qid = fallback_qid;
+    if (!knob_on) {
+        p.fallback = closer_early_fallback::knob_off;
+        return p;
+    }
+    if (plan != closer_kind::fused) {
+        p.fallback = closer_early_fallback::not_fused;
+        return p;
+    }
+    if (depth != 1) {
+        p.fallback = closer_early_fallback::depth_not_1;
+        return p;
+    }
+    if (candidate_qids.empty()) {
+        p.fallback = closer_early_fallback::no_candidates;
+        return p;
+    }
+    for (uint32_t q : candidate_qids) {
+        bool used = false;
+        for (uint32_t u : used_qids) {
+            if (u == q) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) {
+            p.early    = true;
+            p.fallback = closer_early_fallback::none;
+            p.qid      = q;
+            return p;
+        }
+    }
+    p.fallback = closer_early_fallback::all_used;
+    return p;
+}
+
+// h1382 (C-C): fold the closer queue's own tail signal into the fused closer's
+// prologue. The prologue publishes the queue's pending completion word after
+// cache_flush/cache_invalidate (the same on-behalf store wait_idx_gaudi2.c
+// uses), which is the guarantee the skipped tail chunk bought: the closer
+// chunk is FIFO behind that queue's last op, so the store lands only after
+// the op retired, and it happens BEFORE the spin. Sound only for the depth-1
+// fused closer on a built (non-replay) pass whose closer queue still owns a
+// pending completion word.
+struct closer_tailfold_pick {
+    bool     fold   = false;
+    uint64_t pub_va = 0;  // the closer queue's pending word to publish on behalf
+};
+
+inline closer_tailfold_pick closer_tailfold_select(
+    bool knob_on, closer_kind plan, uint32_t depth, bool replay, uint32_t closer_qid,
+    const std::unordered_map<uint32_t, uint64_t> & pending) {
+    closer_tailfold_pick p;
+    if (!knob_on || replay || plan != closer_kind::fused || depth != 1) {
+        return p;
+    }
+    const auto it = pending.find(closer_qid);
+    if (it == pending.end() || it->second == 0) {
+        return p;
+    }
+    p.fold   = true;
+    p.pub_va = it->second;
+    return p;
+}
+
+// h1383 (C-B): the round-robin poll applies to the fused closer kernel only;
+// the split closer's wait_idx stays serial, and a pass with no closer has
+// nothing to poll.
+inline bool closer_rrpoll_active(bool knob_on, closer_kind plan) {
+    return knob_on && plan == closer_kind::fused;
 }
 
 }  // namespace ggml::gaudi
