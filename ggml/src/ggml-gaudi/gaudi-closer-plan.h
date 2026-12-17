@@ -176,9 +176,9 @@ inline uint32_t closer_chunk_count(closer_kind k, bool witness = false, bool clo
 //
 // h1382 (C-C): `drop_qid` removes the closer queue's own last word from the
 // last-word list when its tail is folded into the fused closer's prologue
-// (that kernel publishes the word itself before the spin). UINT32_MAX (the
-// default, and every qid in practice) drops nothing, so callers that do not
-// use C-C get the pre-h1382 list byte for byte. The full-list fallback is
+// (the tailfold kernel publishes the word itself before the spin).
+// UINT32_MAX (the default, and every qid in practice) drops nothing, so
+// callers that do not use C-C get the pre-h1382 list byte for byte. The full-list fallback is
 // keyed on `last_word` being empty BEFORE the drop: a pass whose only queue
 // is the closer's legitimately yields an empty wait list (the closer is FIFO
 // behind that queue's last op), and must not widen to the full word list.
@@ -204,28 +204,26 @@ inline std::vector<uint32_t> closer_wait_indices(uint64_t mail_va, const LastMap
 }
 
 // ---------------------------------------------------------------------------
-// h1381 (C-A), h1382 (C-C), h1383 (C-B): the three strict opt-in batch-closer
-// knobs' pure predicates. Everything below is constructor-read / per-pass-pure:
-// no environment reads and no device calls; the launcher resolves the flags
-// once in ensure_batch() and the hot path consults only the resolved members.
+// h1381 (C-A), h1382 (C-C): the two strict opt-in batch-closer knobs' pure
+// predicates. Everything below is constructor-read / per-pass-pure: no
+// environment reads and no device calls; the launcher resolves the flags once
+// in ensure_batch() and the hot path consults only the resolved members.
 // ---------------------------------------------------------------------------
 
 // h1381/h1382: C-A (early idle-queue placement) and C-C (tailfold into the
-// fused closer's prologue) are mutually exclusive in v1; when both are
-// requested C-A wins and C-C is dropped (the launcher logs the dropped knob
-// once). C-B (round-robin poll) is orthogonal to both.
+// tailfold closer's prologue, its own ELF) are mutually exclusive in v1; when
+// both are requested C-A wins and C-C is dropped (the launcher logs the
+// dropped knob once).
 struct closer_knob_selection {
     bool early            = false;
     bool tailfold         = false;
-    bool rrpoll           = false;
     bool tailfold_dropped = false;
 };
 
-inline closer_knob_selection closer_knobs_resolve(bool early_req, bool tailfold_req, bool rrpoll_req) {
+inline closer_knob_selection closer_knobs_resolve(bool early_req, bool tailfold_req) {
     closer_knob_selection s;
     s.early            = early_req;
     s.tailfold         = tailfold_req && !early_req;
-    s.rrpoll           = rrpoll_req;
     s.tailfold_dropped = early_req && tailfold_req;
     return s;
 }
@@ -317,14 +315,14 @@ inline closer_early_pick closer_early_select(bool knob_on, closer_kind plan, uin
     return p;
 }
 
-// h1382 (C-C): fold the closer queue's own tail signal into the fused closer's
-// prologue. The prologue publishes the queue's pending completion word after
-// cache_flush/cache_invalidate (the same on-behalf store wait_idx_gaudi2.c
-// uses), which is the guarantee the skipped tail chunk bought: the closer
-// chunk is FIFO behind that queue's last op, so the store lands only after
-// the op retired, and it happens BEFORE the spin. Sound only for the depth-1
-// fused closer on a built (non-replay) pass whose closer queue still owns a
-// pending completion word.
+// h1382 (C-C): fold the closer queue's own tail signal into the tailfold
+// closer's prologue (kernels/closer_fused_tailfold_gaudi2.c). The prologue
+// publishes the queue's pending completion word after cache_flush/
+// cache_invalidate (the same on-behalf store wait_idx_gaudi2.c uses), which is
+// the guarantee the skipped tail chunk bought: the closer chunk is FIFO behind
+// that queue's last op, so the store lands only after the op retired, and it
+// happens BEFORE the spin. Sound only for the depth-1 fused closer on a built
+// (non-replay) pass whose closer queue still owns a pending completion word.
 struct closer_tailfold_pick {
     bool     fold   = false;
     uint64_t pub_va = 0;  // the closer queue's pending word to publish on behalf
@@ -344,13 +342,6 @@ inline closer_tailfold_pick closer_tailfold_select(
     p.fold   = true;
     p.pub_va = it->second;
     return p;
-}
-
-// h1383 (C-B): the round-robin poll applies to the fused closer kernel only;
-// the split closer's wait_idx stays serial, and a pass with no closer has
-// nothing to poll.
-inline bool closer_rrpoll_active(bool knob_on, closer_kind plan) {
-    return knob_on && plan == closer_kind::fused;
 }
 
 }  // namespace ggml::gaudi

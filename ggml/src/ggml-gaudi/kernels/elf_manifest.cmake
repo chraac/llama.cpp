@@ -65,7 +65,15 @@ set(ELF_MANIFEST_ROWS
     # host-mapped completion page (its own ELF, selected by
     # GGML_GAUDI_BATCH_CLOSER_FUSED; card-only, no glue blob, no sim test by
     # design, like the other protocol kernels).
+    # h1383: DO NOT GROW THIS KERNEL — its image size is paid per pass (the
+    # in-place C-C/C-B edit grew it 10.3 KB vs 5.8 KB and cost 3.1 % tg256 with
+    # every knob OFF); variants get their own ELF below.
     "closer_fused|1|0|-||-1||||1"
+    # h1382 (C-C): the fused closer with its publish-on-behalf prologue
+    # (5 tensors, pub_word), its own ELF so the shipped closer stays
+    # byte-identical (default 40 VRF / 0 VLM / 0 SLM spill budget). Card-only,
+    # selected by GGML_GAUDI_BATCH_CLOSER_TAILFOLD; no glue blob, no sim test.
+    "closer_fused_tailfold|1|0|-||-1||||1"
     "concat_f32|1|1|generic|concat_f32|47|ggml_concat_f32_gaudi2|instantiate_concat_f32||1"
     "copy_f32|1|1|generic|copy_f32|32|ggml_copy_f32_gaudi2|instantiate_copy_f32||1"
     # h299: the packed conv-state copy (decode view form). Own ELF so the

@@ -16,7 +16,7 @@
 
 #include "knob_env.h"
 #include "gaudi-env.h"  // h1327: the environment table behind knob_getenv
-#include "gaudi-closer-plan.h"  // h1381/h1382/h1383: the closer plan predicates
+#include "gaudi-closer-plan.h"  // h1381/h1382: the closer plan predicates
 #include "gaudi-ops.h"
 #include "gaudi-qids.h"  // h1381: real TPC launch queue ids in the idle-queue tests
 
@@ -560,9 +560,8 @@ TEST(knobs, wait_clock_throttle_preserves_completion_and_bounded_timeout) {
 
 // ---------------------------------------------------------------------------
 // h1381 (C-A: GGML_GAUDI_BATCH_CLOSER_EARLY), h1382 (C-C:
-// GGML_GAUDI_BATCH_CLOSER_TAILFOLD), h1383 (C-B:
-// GGML_GAUDI_BATCH_CLOSER_RRPOLL): strict opt-in closer knobs. Pure predicates,
-// card-free.
+// GGML_GAUDI_BATCH_CLOSER_TAILFOLD): strict opt-in closer knobs. Pure
+// predicates, card-free.
 // ---------------------------------------------------------------------------
 
 // Strict opt-in parse: unset / empty / exactly "0" = OFF; exactly "1" = ON;
@@ -571,13 +570,10 @@ TEST(knobs, closer_knobs_are_strict_opt_in) {
     using ggml::gaudi::backend_knobs;
     using ggml::gaudi::closer_opt_in;
 
-    const char * names[3] = { "GGML_GAUDI_BATCH_CLOSER_EARLY", "GGML_GAUDI_BATCH_CLOSER_TAILFOLD",
-                              "GGML_GAUDI_BATCH_CLOSER_RRPOLL" };
+    const char * names[2] = { "GGML_GAUDI_BATCH_CLOSER_EARLY", "GGML_GAUDI_BATCH_CLOSER_TAILFOLD" };
     auto state_of = [](int which) {
         const auto & kb = backend_knobs::instance();
-        return which == 0   ? kb.batch_closer_early_state()
-               : which == 1 ? kb.batch_closer_tailfold_state()
-                            : kb.batch_closer_rrpoll_state();
+        return which == 0 ? kb.batch_closer_early_state() : kb.batch_closer_tailfold_state();
     };
     auto clear = [&] {
         for (const char * n : names) {
@@ -585,7 +581,7 @@ TEST(knobs, closer_knobs_are_strict_opt_in) {
         }
     };
     clear();
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 2; i++) {
         EXPECT_EQ((int) state_of(i), (int) closer_opt_in::off) << names[i];
 
         env_writer::setenv(names[i], "", 1);
@@ -723,64 +719,38 @@ TEST(knobs, closer_tailfold_folds_only_the_fused_depth1_closer_queue) {
 }
 
 // h1381/h1382: C-A and C-C are mutually exclusive in v1; C-A wins and C-C is
-// dropped. C-B is orthogonal to both.
+// dropped.
 TEST(knobs, closer_knobs_mutual_exclusion_c_a_wins) {
     using ggml::gaudi::closer_knobs_resolve;
 
     {
-        const auto s = closer_knobs_resolve(false, false, false);
+        const auto s = closer_knobs_resolve(false, false);
         EXPECT_FALSE(s.early);
         EXPECT_FALSE(s.tailfold);
-        EXPECT_FALSE(s.rrpoll);
         EXPECT_FALSE(s.tailfold_dropped);
     }
     {
-        const auto s = closer_knobs_resolve(true, false, false);
+        const auto s = closer_knobs_resolve(true, false);
         EXPECT_TRUE(s.early);
         EXPECT_FALSE(s.tailfold);
-        EXPECT_FALSE(s.rrpoll);
         EXPECT_FALSE(s.tailfold_dropped);
     }
     {
-        const auto s = closer_knobs_resolve(false, true, false);
+        const auto s = closer_knobs_resolve(false, true);
         EXPECT_FALSE(s.early);
         EXPECT_TRUE(s.tailfold);
-        EXPECT_FALSE(s.rrpoll);
-        EXPECT_FALSE(s.tailfold_dropped);
-    }
-    {
-        const auto s = closer_knobs_resolve(false, false, true);
-        EXPECT_FALSE(s.early);
-        EXPECT_FALSE(s.tailfold);
-        EXPECT_TRUE(s.rrpoll);
         EXPECT_FALSE(s.tailfold_dropped);
     }
     {
         // Both requested: C-A wins, C-C dropped.
-        const auto s = closer_knobs_resolve(true, true, false);
+        const auto s = closer_knobs_resolve(true, true);
         EXPECT_TRUE(s.early);
         EXPECT_FALSE(s.tailfold);
-        EXPECT_FALSE(s.rrpoll);
         EXPECT_TRUE(s.tailfold_dropped);
-    }
-    {
-        const auto s = closer_knobs_resolve(true, true, true);
-        EXPECT_TRUE(s.early);
-        EXPECT_FALSE(s.tailfold);
-        EXPECT_TRUE(s.rrpoll);
-        EXPECT_TRUE(s.tailfold_dropped);
-    }
-    {
-        // C-B combines with C-C.
-        const auto s = closer_knobs_resolve(false, true, true);
-        EXPECT_FALSE(s.early);
-        EXPECT_TRUE(s.tailfold);
-        EXPECT_TRUE(s.rrpoll);
-        EXPECT_FALSE(s.tailfold_dropped);
     }
 }
 
-// h1381/h1382/h1383: the OFF path (unset, "", "0", garbage) reproduces the
+// h1381/h1382: the OFF path (unset, "", "0", garbage) reproduces the
 // pre-h1381 closer plan. The expected values below were read from the code
 // BEFORE the edit: fused plan selection, chunk counts (op chunks + one tail
 // signal per queue + one fused closer chunk) and the wait-index list (each
@@ -856,16 +826,14 @@ TEST(knobs, closer_knobs_off_path_matches_pre_h1381_plan) {
     EXPECT_TRUE(closer_wait_indices(mail_va, none, no_words).empty());
 
     // Every OFF spelling resolves to the pre-change plan: no early queue move,
-    // no tailfold, no round-robin, and the same wait list as the 3-argument
-    // pre-change call.
+    // no tailfold, and the same wait list as the 3-argument pre-change call.
     for (const char * v : { (const char *) nullptr, "", "0", "garbage", "2", "on" }) {
         const closer_opt_in st = closer_opt_in_parse(v);
         const bool         on = st == closer_opt_in::on;
         EXPECT_FALSE(on) << (v == nullptr ? "<unset>" : v);
-        const closer_knob_selection sel = closer_knobs_resolve(on, on, on);
+        const closer_knob_selection sel = closer_knobs_resolve(on, on);
         EXPECT_FALSE(sel.early);
         EXPECT_FALSE(sel.tailfold);
-        EXPECT_FALSE(sel.rrpoll);
         EXPECT_FALSE(sel.tailfold_dropped);
 
         const closer_early_pick p =
@@ -876,7 +844,6 @@ TEST(knobs, closer_knobs_off_path_matches_pre_h1381_plan) {
 
         const std::unordered_map<uint32_t, uint64_t> pending = { { 20u, mail_va } };
         EXPECT_FALSE(closer_tailfold_select(sel.tailfold, closer_kind::fused, 1, false, 20u, pending).fold);
-        EXPECT_FALSE(closer_rrpoll_active(sel.rrpoll, closer_kind::fused));
         EXPECT_EQ(closer_wait_indices(mail_va, last8, build, UINT32_MAX), w8);
         EXPECT_EQ(closer_wait_indices(mail_va, last8, build), w8);
     }

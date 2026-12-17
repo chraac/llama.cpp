@@ -26,9 +26,9 @@
 
 namespace ggml::gaudi {
 
-// h1381/h1382/h1383: the strict opt-in parse the three batch-closer knobs
-// share. Unset, empty and exactly "0" are OFF; exactly "1" is ON; anything
-// else is OFF and flagged `invalid` so the launcher can print its one warning.
+// h1381/h1382: the strict opt-in parse the two batch-closer knobs share.
+// Unset, empty and exactly "0" are OFF; exactly "1" is ON; anything else is
+// OFF and flagged `invalid` so the launcher can print its one warning.
 // Unlike strict_on() (ON for any value but exactly "0"), only the literal "1"
 // arms these candidates.
 enum class closer_opt_in : uint8_t {
@@ -118,15 +118,13 @@ class backend_knobs {
     bool wait_clock_throttle() const { return wait_clock_throttle_; }
 
     // h1381 (C-A): GGML_GAUDI_BATCH_CLOSER_EARLY, h1382 (C-C):
-    // GGML_GAUDI_BATCH_CLOSER_TAILFOLD, h1383 (C-B):
-    // GGML_GAUDI_BATCH_CLOSER_RRPOLL. Strict opt-in: OFF when unset, empty or
+    // GGML_GAUDI_BATCH_CLOSER_TAILFOLD. Strict opt-in: OFF when unset, empty or
     // exactly "0"; ON only for exactly "1"; any other value is OFF and kept
     // `invalid` so the launcher prints one warning. The launcher copies the
     // resolved state into members in ensure_batch(); nothing on the per-pass /
     // per-launch path reads these.
     closer_opt_in batch_closer_early_state() const { return batch_closer_early_; }
     closer_opt_in batch_closer_tailfold_state() const { return batch_closer_tailfold_; }
-    closer_opt_in batch_closer_rrpoll_state() const { return batch_closer_rrpoll_; }
 
     // GGML_GAUDI_PC_DIFF (h878): the key-diff census. ON when set and
     // non-empty.
@@ -243,7 +241,6 @@ class backend_knobs {
         wait_clock_throttle_ = strict_on("GGML_GAUDI_WAIT_CLOCK_THROTTLE");
         batch_closer_early_    = closer_opt_in_parse(knob_getenv("GGML_GAUDI_BATCH_CLOSER_EARLY"));
         batch_closer_tailfold_ = closer_opt_in_parse(knob_getenv("GGML_GAUDI_BATCH_CLOSER_TAILFOLD"));
-        batch_closer_rrpoll_   = closer_opt_in_parse(knob_getenv("GGML_GAUDI_BATCH_CLOSER_RRPOLL"));
         pc_diff_            = on("GGML_GAUDI_PC_DIFF");
         fault_trace_        = strict_on("GGML_GAUDI_FAULT_TRACE");
         host_buft_          = not_zero("GGML_GAUDI_HOST_BUFT");
@@ -313,7 +310,6 @@ class backend_knobs {
     bool        wait_clock_throttle_ = false;
     closer_opt_in batch_closer_early_    = closer_opt_in::off;
     closer_opt_in batch_closer_tailfold_ = closer_opt_in::off;
-    closer_opt_in batch_closer_rrpoll_   = closer_opt_in::off;
     bool        pc_diff_          = false;
     bool        fault_trace_      = false;
     bool        host_buft_        = true;
