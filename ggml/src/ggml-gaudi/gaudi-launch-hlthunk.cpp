@@ -4781,31 +4781,39 @@ class hlthunk_launcher final : public launcher {
                     "ggml-gaudi: batch: closer uses the fused wait+publish kernel (GGML_GAUDI_BATCH_CLOSER_FUSED)\n");
             }
         }
-        // h1381 (C-A), h1382 (C-C): the two strict opt-in closer knobs. Read
-        // once here from the process knob table (loaded once) into members, so
-        // the per-pass/per-launch path reads no environment. Unset/empty/
-        // exactly "0" = OFF; exactly "1" = ON; any other value is OFF with one
+        // h1381 (C-A), h1382 (C-C): the two closer knobs. Read once here from
+        // the process knob table (loaded once) into members, so the per-pass/
+        // per-launch path reads no environment. C-A (early queue) is default ON
+        // since h1386: unset/empty/anything but exactly "0" = ON, exactly "0" =
+        // the same-binary OFF arm, other non-"1" values stay ON with one
+        // warning line. C-C (tailfold) stays strict opt-in: unset/empty/
+        // exactly "0" = OFF, exactly "1" = ON, any other value is OFF with one
         // warning line. C-A wins over C-C in v1 and the dropped C-C is named
-        // once.
+        // once (set C-A="0" to run C-C).
         {
             const auto &       kb       = ggml::gaudi::backend_knobs::instance();
             const closer_opt_in early    = kb.batch_closer_early_state();
             const closer_opt_in tailfold = kb.batch_closer_tailfold_state();
             if (early == closer_opt_in::invalid) {
                 GGML_LOG_WARN(
-                    "ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_EARLY is not 0 or 1; treating it as OFF\n");
+                    "ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_EARLY is not 0 or 1; treating it as ON\n");
             }
             if (tailfold == closer_opt_in::invalid) {
                 GGML_LOG_WARN(
                     "ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_TAILFOLD is not 0 or 1; treating it as OFF\n");
             }
-            const closer_knob_selection ck =
-                closer_knobs_resolve(early == closer_opt_in::on, tailfold == closer_opt_in::on);
+            const closer_knob_selection ck = closer_knobs_resolve(
+                early != closer_opt_in::off, tailfold == closer_opt_in::on);
             batch_closer_early_    = ck.early;
             batch_closer_tailfold_ = ck.tailfold;
             if (ck.tailfold_dropped) {
                 GGML_LOG_WARN("ggml-gaudi: batch: GGML_GAUDI_BATCH_CLOSER_TAILFOLD ignored because "
-                              "GGML_GAUDI_BATCH_CLOSER_EARLY is set (C-A wins)\n");
+                              "GGML_GAUDI_BATCH_CLOSER_EARLY is on (default ON since h1386; set it to 0); "
+                              "C-A wins\n");
+            }
+            if (!batch_closer_early_) {
+                GGML_LOG_INFO("ggml-gaudi: batch: closer stays on the last op's queue "
+                              "(GGML_GAUDI_BATCH_CLOSER_EARLY=0)\n");
             }
         }
         // h1382 (C-C): the tailfold closer is its own ELF, loaded only under
@@ -5439,10 +5447,11 @@ class hlthunk_launcher final : public launcher {
                                                     wait_ready, batch_closer_fused_);
         // h1381 (C-A): place the fused closer on a TPC launch queue no chunk of
         // this pass uses, so it is resident and spinning while the ops run.
+        // Default ON since h1386; GGML_GAUDI_BATCH_CLOSER_EARLY=0 opts out.
         // `batch_chunks_` at this point holds every chunk the pass has built
         // (op chunks, folded waits, tail signals), so its qids are exactly the
         // used queues. The pick falls back to the shipped last-op queue when
-        // the knob is off, the plan is not fused, the depth is not 1, or every
+        // the knob is 0, the plan is not fused, the depth is not 1, or every
         // TPC queue is already used (e.g. a 24-part pass).
         closer_early_pick pick;
         pick.qid = fallback_qid;
@@ -8823,10 +8832,11 @@ class hlthunk_launcher final : public launcher {
     // the literal "0" = OFF). When ON (and no closer diagnostic blocks it) the
     // closer is one closer_fused chunk instead of wait_idx + host-page signal.
     bool                            batch_closer_fused_             = true;
-    // h1381 (C-A): GGML_GAUDI_BATCH_CLOSER_EARLY -- strict opt-in placement of
-    // the fused closer on a TPC launch queue no chunk of the pass uses (depth 1
-    // only; falls back to the shipped last-op queue when every queue is used).
-    bool                            batch_closer_early_             = false;
+    // h1381 (C-A): GGML_GAUDI_BATCH_CLOSER_EARLY -- placement of the fused
+    // closer on a TPC launch queue no chunk of the pass uses (depth 1 only;
+    // falls back to the shipped last-op queue when every queue is used).
+    // Default ON since h1386; exactly "0" is the same-binary opt-out.
+    bool                            batch_closer_early_             = true;
     // h1382 (C-C): GGML_GAUDI_BATCH_CLOSER_TAILFOLD -- strict opt-in fold of
     // the closer queue's own tail signal into the tailfold closer's prologue
     // (its own ELF; mutually exclusive with C-A, C-A wins). Per-pass record of

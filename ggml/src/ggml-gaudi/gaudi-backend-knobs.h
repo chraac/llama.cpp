@@ -26,11 +26,19 @@
 
 namespace ggml::gaudi {
 
-// h1381/h1382: the strict opt-in parse the two batch-closer knobs share.
-// Unset, empty and exactly "0" are OFF; exactly "1" is ON; anything else is
-// OFF and flagged `invalid` so the launcher can print its one warning.
-// Unlike strict_on() (ON for any value but exactly "0"), only the literal "1"
-// arms these candidates.
+// h1381/h1382: the parse the two batch-closer knobs share.
+//
+// closer_opt_in_parse (h1382 C-C, tailfold): strict opt-in. Unset, empty and
+// exactly "0" are OFF; exactly "1" is ON; anything else is OFF and flagged
+// `invalid` so the launcher can print its one warning.
+//
+// closer_default_on_parse (h1381 C-A, early queue, default ON since h1386):
+// unset, empty and exactly "1" are ON; exactly "0" is the same-binary opt-out
+// (OFF); anything else is ON and flagged `invalid` so the launcher can print
+// its one warning. Only the literal "0" disarms C-A.
+//
+// Unlike strict_on() (ON for any value but exactly "0"), tailfold arms only
+// on the literal "1".
 enum class closer_opt_in : uint8_t {
     off     = 0,
     on      = 1,
@@ -42,6 +50,16 @@ inline closer_opt_in closer_opt_in_parse(const char * v) {
         return closer_opt_in::off;
     }
     if (v[0] == '1' && v[1] == '\0') {
+        return closer_opt_in::on;
+    }
+    return closer_opt_in::invalid;
+}
+
+inline closer_opt_in closer_default_on_parse(const char * v) {
+    if (v != nullptr && v[0] == '0' && v[1] == '\0') {
+        return closer_opt_in::off;
+    }
+    if (v == nullptr || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) {
         return closer_opt_in::on;
     }
     return closer_opt_in::invalid;
@@ -117,12 +135,15 @@ class backend_knobs {
     // and then every k_wait_clock_throttle_polls failed polls.
     bool wait_clock_throttle() const { return wait_clock_throttle_; }
 
-    // h1381 (C-A): GGML_GAUDI_BATCH_CLOSER_EARLY, h1382 (C-C):
-    // GGML_GAUDI_BATCH_CLOSER_TAILFOLD. Strict opt-in: OFF when unset, empty or
-    // exactly "0"; ON only for exactly "1"; any other value is OFF and kept
-    // `invalid` so the launcher prints one warning. The launcher copies the
-    // resolved state into members in ensure_batch(); nothing on the per-pass /
-    // per-launch path reads these.
+    // h1381 (C-A): GGML_GAUDI_BATCH_CLOSER_EARLY. Default ON since h1386:
+    // unset, empty and anything but exactly "0" are ON; exactly "0" is the
+    // same-binary opt-out (OFF); other non-"1" values stay ON and are kept
+    // `invalid` so the launcher prints one warning.
+    // h1382 (C-C): GGML_GAUDI_BATCH_CLOSER_TAILFOLD. Strict opt-in: OFF when
+    // unset, empty or exactly "0"; ON only for exactly "1"; any other value is
+    // OFF and kept `invalid` so the launcher prints one warning. The launcher
+    // copies the resolved state into members in ensure_batch(); nothing on the
+    // per-pass / per-launch path reads these.
     closer_opt_in batch_closer_early_state() const { return batch_closer_early_; }
     closer_opt_in batch_closer_tailfold_state() const { return batch_closer_tailfold_; }
 
@@ -239,7 +260,7 @@ class backend_knobs {
         pass_key_fast_      = not_zero("GGML_GAUDI_PASS_KEY_FAST");
         pipeline_           = strict_on("GGML_GAUDI_PIPELINE");
         wait_clock_throttle_ = strict_on("GGML_GAUDI_WAIT_CLOCK_THROTTLE");
-        batch_closer_early_    = closer_opt_in_parse(knob_getenv("GGML_GAUDI_BATCH_CLOSER_EARLY"));
+        batch_closer_early_    = closer_default_on_parse(knob_getenv("GGML_GAUDI_BATCH_CLOSER_EARLY"));
         batch_closer_tailfold_ = closer_opt_in_parse(knob_getenv("GGML_GAUDI_BATCH_CLOSER_TAILFOLD"));
         pc_diff_            = on("GGML_GAUDI_PC_DIFF");
         fault_trace_        = strict_on("GGML_GAUDI_FAULT_TRACE");
@@ -308,7 +329,7 @@ class backend_knobs {
     bool        pass_key_fast_    = true;
     bool        pipeline_         = false;
     bool        wait_clock_throttle_ = false;
-    closer_opt_in batch_closer_early_    = closer_opt_in::off;
+    closer_opt_in batch_closer_early_    = closer_opt_in::on;
     closer_opt_in batch_closer_tailfold_ = closer_opt_in::off;
     bool        pc_diff_          = false;
     bool        fault_trace_      = false;

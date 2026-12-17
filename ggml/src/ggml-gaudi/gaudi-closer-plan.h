@@ -204,16 +204,18 @@ inline std::vector<uint32_t> closer_wait_indices(uint64_t mail_va, const LastMap
 }
 
 // ---------------------------------------------------------------------------
-// h1381 (C-A), h1382 (C-C): the two strict opt-in batch-closer knobs' pure
-// predicates. Everything below is constructor-read / per-pass-pure: no
-// environment reads and no device calls; the launcher resolves the flags once
-// in ensure_batch() and the hot path consults only the resolved members.
+// h1381 (C-A), h1382 (C-C): the two batch-closer knobs' pure predicates. C-A
+// (early idle-queue placement) is default ON since h1386 ("0" opts out); C-C
+// (tailfold) stays strict opt-in. Everything below is constructor-read /
+// per-pass-pure: no environment reads and no device calls; the launcher
+// resolves the flags once in ensure_batch() and the hot path consults only the
+// resolved members.
 // ---------------------------------------------------------------------------
 
 // h1381/h1382: C-A (early idle-queue placement) and C-C (tailfold into the
 // tailfold closer's prologue, its own ELF) are mutually exclusive in v1; when
 // both are requested C-A wins and C-C is dropped (the launcher logs the
-// dropped knob once).
+// dropped knob once). C-A is default ON since h1386, so C-C needs C-A="0".
 struct closer_knob_selection {
     bool early            = false;
     bool tailfold         = false;
@@ -228,8 +230,9 @@ inline closer_knob_selection closer_knobs_resolve(bool early_req, bool tailfold_
     return s;
 }
 
-// h1381 (C-A): where the fused closer's chunk is queued. The shipped placement
-// is the last op's first queue (`fallback_qid`), where the closer arrives FIFO
+// h1381 (C-A): where the fused closer's chunk is queued. Default ON since
+// h1386 ("0" opts out). The shipped placement is the last op's first queue
+// (`fallback_qid`), where the closer arrives FIFO
 // behind that queue's last op and its tail signal. With C-A the closer is
 // placed on a stream-0 TPC launch queue no chunk of this pass already uses, so
 // its program is resident and spinning while the ops run. The closer kernel is

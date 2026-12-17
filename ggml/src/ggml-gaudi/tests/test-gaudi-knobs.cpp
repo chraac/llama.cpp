@@ -559,51 +559,76 @@ TEST(knobs, wait_clock_throttle_preserves_completion_and_bounded_timeout) {
 }
 
 // ---------------------------------------------------------------------------
-// h1381 (C-A: GGML_GAUDI_BATCH_CLOSER_EARLY), h1382 (C-C:
-// GGML_GAUDI_BATCH_CLOSER_TAILFOLD): strict opt-in closer knobs. Pure
+// h1381 (C-A: GGML_GAUDI_BATCH_CLOSER_EARLY, default ON since h1386), h1382
+// (C-C: GGML_GAUDI_BATCH_CLOSER_TAILFOLD, strict opt-in): closer knobs. Pure
 // predicates, card-free.
 // ---------------------------------------------------------------------------
 
-// Strict opt-in parse: unset / empty / exactly "0" = OFF; exactly "1" = ON;
-// anything else is invalid (OFF, the launcher warns once).
-TEST(knobs, closer_knobs_are_strict_opt_in) {
+// C-A default-on parse: unset / empty / exactly "1" = ON; exactly "0" = OFF
+// (the same-binary opt-out); anything else is invalid (still ON, the launcher
+// warns once).
+TEST(knobs, closer_early_is_default_on_with_zero_opt_out) {
     using ggml::gaudi::backend_knobs;
     using ggml::gaudi::closer_opt_in;
 
-    const char * names[2] = { "GGML_GAUDI_BATCH_CLOSER_EARLY", "GGML_GAUDI_BATCH_CLOSER_TAILFOLD" };
-    auto state_of = [](int which) {
-        const auto & kb = backend_knobs::instance();
-        return which == 0 ? kb.batch_closer_early_state() : kb.batch_closer_tailfold_state();
-    };
-    auto clear = [&] {
-        for (const char * n : names) {
-            env_writer::unsetenv(n);
-        }
-    };
-    clear();
-    for (int i = 0; i < 2; i++) {
-        EXPECT_EQ((int) state_of(i), (int) closer_opt_in::off) << names[i];
+    const char * name = "GGML_GAUDI_BATCH_CLOSER_EARLY";
+    env_writer::unsetenv(name);
+    EXPECT_EQ((int) backend_knobs::instance().batch_closer_early_state(), (int) closer_opt_in::on);
 
-        env_writer::setenv(names[i], "", 1);
-        EXPECT_EQ((int) state_of(i), (int) closer_opt_in::off) << names[i];
-        env_writer::setenv(names[i], "0", 1);
-        EXPECT_EQ((int) state_of(i), (int) closer_opt_in::off) << names[i];
-        env_writer::setenv(names[i], "1", 1);
-        EXPECT_EQ((int) state_of(i), (int) closer_opt_in::on) << names[i];
+    env_writer::setenv(name, "", 1);
+    EXPECT_EQ((int) backend_knobs::instance().batch_closer_early_state(), (int) closer_opt_in::on);
+    env_writer::setenv(name, "0", 1);
+    EXPECT_EQ((int) backend_knobs::instance().batch_closer_early_state(), (int) closer_opt_in::off);
+    env_writer::setenv(name, "1", 1);
+    EXPECT_EQ((int) backend_knobs::instance().batch_closer_early_state(), (int) closer_opt_in::on);
 
-        for (const char * v : { "2", "on", "true", "00", "01", "0x1", " 1", "1 ", "10" }) {
-            env_writer::setenv(names[i], v, 1);
-            EXPECT_EQ((int) state_of(i), (int) closer_opt_in::invalid) << names[i] << "=" << v;
-            EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse(v), (int) closer_opt_in::invalid);
-        }
-        env_writer::unsetenv(names[i]);
-        EXPECT_EQ((int) state_of(i), (int) closer_opt_in::off) << names[i];
+    for (const char * v : { "2", "on", "true", "00", "01", "0x1", " 1", "1 ", "10" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_EQ((int) backend_knobs::instance().batch_closer_early_state(), (int) closer_opt_in::invalid) << v;
+        EXPECT_EQ((int) ggml::gaudi::closer_default_on_parse(v), (int) closer_opt_in::invalid) << v;
+        // The launcher treats invalid as ON (early != off).
+        EXPECT_NE((int) backend_knobs::instance().batch_closer_early_state(), (int) closer_opt_in::off) << v;
     }
+    env_writer::unsetenv(name);
+    EXPECT_EQ((int) backend_knobs::instance().batch_closer_early_state(), (int) closer_opt_in::on);
+
+    EXPECT_EQ((int) ggml::gaudi::closer_default_on_parse(nullptr), (int) closer_opt_in::on);
+    EXPECT_EQ((int) ggml::gaudi::closer_default_on_parse(""), (int) closer_opt_in::on);
+    EXPECT_EQ((int) ggml::gaudi::closer_default_on_parse("0"), (int) closer_opt_in::off);
+    EXPECT_EQ((int) ggml::gaudi::closer_default_on_parse("1"), (int) closer_opt_in::on);
+    env_writer::unsetenv(name);
+}
+
+// C-C strict opt-in parse: unset / empty / exactly "0" = OFF; exactly "1" = ON;
+// anything else is invalid (OFF, the launcher warns once).
+TEST(knobs, closer_tailfold_is_strict_opt_in) {
+    using ggml::gaudi::backend_knobs;
+    using ggml::gaudi::closer_opt_in;
+
+    const char * name = "GGML_GAUDI_BATCH_CLOSER_TAILFOLD";
+    env_writer::unsetenv(name);
+    EXPECT_EQ((int) backend_knobs::instance().batch_closer_tailfold_state(), (int) closer_opt_in::off);
+
+    env_writer::setenv(name, "", 1);
+    EXPECT_EQ((int) backend_knobs::instance().batch_closer_tailfold_state(), (int) closer_opt_in::off);
+    env_writer::setenv(name, "0", 1);
+    EXPECT_EQ((int) backend_knobs::instance().batch_closer_tailfold_state(), (int) closer_opt_in::off);
+    env_writer::setenv(name, "1", 1);
+    EXPECT_EQ((int) backend_knobs::instance().batch_closer_tailfold_state(), (int) closer_opt_in::on);
+
+    for (const char * v : { "2", "on", "true", "00", "01", "0x1", " 1", "1 ", "10" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_EQ((int) backend_knobs::instance().batch_closer_tailfold_state(), (int) closer_opt_in::invalid) << v;
+        EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse(v), (int) closer_opt_in::invalid) << v;
+    }
+    env_writer::unsetenv(name);
+    EXPECT_EQ((int) backend_knobs::instance().batch_closer_tailfold_state(), (int) closer_opt_in::off);
+
     EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse(nullptr), (int) closer_opt_in::off);
     EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse(""), (int) closer_opt_in::off);
     EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse("0"), (int) closer_opt_in::off);
     EXPECT_EQ((int) ggml::gaudi::closer_opt_in_parse("1"), (int) closer_opt_in::on);
-    clear();
+    env_writer::unsetenv(name);
 }
 
 // h1381 (C-A): idle-TPC-queue selection, the all-queues-used fallback, the
@@ -750,7 +775,7 @@ TEST(knobs, closer_knobs_mutual_exclusion_c_a_wins) {
     }
 }
 
-// h1381/h1382: the OFF path (unset, "", "0", garbage) reproduces the
+// h1381/h1382: the OFF path (C-A="0" with C-C unset/"0"/"") reproduces the
 // pre-h1381 closer plan. The expected values below were read from the code
 // BEFORE the edit: fused plan selection, chunk counts (op chunks + one tail
 // signal per queue + one fused closer chunk) and the wait-index list (each
@@ -825,13 +850,18 @@ TEST(knobs, closer_knobs_off_path_matches_pre_h1381_plan) {
     const std::vector<test_word> no_words;
     EXPECT_TRUE(closer_wait_indices(mail_va, none, no_words).empty());
 
+    // The OFF arm is C-A="0" (the same-binary opt-out) and C-C unset/"0"/"".
     // Every OFF spelling resolves to the pre-change plan: no early queue move,
     // no tailfold, and the same wait list as the 3-argument pre-change call.
-    for (const char * v : { (const char *) nullptr, "", "0", "garbage", "2", "on" }) {
+    {
+        const closer_opt_in e_off = closer_default_on_parse("0");
+        EXPECT_EQ((int) e_off, (int) closer_opt_in::off);
+    }
+    for (const char * v : { (const char *) nullptr, "", "0" }) {
         const closer_opt_in st = closer_opt_in_parse(v);
         const bool         on = st == closer_opt_in::on;
         EXPECT_FALSE(on) << (v == nullptr ? "<unset>" : v);
-        const closer_knob_selection sel = closer_knobs_resolve(on, on);
+        const closer_knob_selection sel = closer_knobs_resolve(false, on);
         EXPECT_FALSE(sel.early);
         EXPECT_FALSE(sel.tailfold);
         EXPECT_FALSE(sel.tailfold_dropped);
