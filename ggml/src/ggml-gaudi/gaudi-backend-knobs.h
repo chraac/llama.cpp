@@ -103,7 +103,7 @@ class backend_knobs {
     bool fold_time() const { return fold_time_; }
 
     // GGML_GAUDI_PASS_KEY_FAST (h1369): the fast L10 prepared-pass key fold.
-    // STRICT opt-in: OFF when unset, empty or exactly "0"; ON otherwise.
+    // Default ON since h1385: OFF only for exactly "0" (unset and empty are ON).
     bool pass_key_fast() const { return pass_key_fast_; }
 
     // GGML_GAUDI_PIPELINE: the launcher's pipeline mode. OFF unless set to a
@@ -238,7 +238,7 @@ class backend_knobs {
 
         claim_off_str_      = str("GGML_GAUDI_CLAIM_OFF");
         fold_time_          = strict_on("GGML_GAUDI_FOLD_TIME");
-        pass_key_fast_      = strict_on("GGML_GAUDI_PASS_KEY_FAST");
+        pass_key_fast_      = not_zero("GGML_GAUDI_PASS_KEY_FAST");
         pipeline_           = strict_on("GGML_GAUDI_PIPELINE");
         wait_clock_throttle_ = strict_on("GGML_GAUDI_WAIT_CLOCK_THROTTLE");
         batch_closer_early_    = closer_opt_in_parse(knob_getenv("GGML_GAUDI_BATCH_CLOSER_EARLY"));
@@ -308,7 +308,7 @@ class backend_knobs {
     std::size_t device_max_alloc_bytes_ = (std::size_t) 12288 << 20;
     const char * claim_off_str_   = nullptr;
     bool        fold_time_        = false;
-    bool        pass_key_fast_    = false;
+    bool        pass_key_fast_    = true;
     bool        pipeline_         = false;
     bool        wait_clock_throttle_ = false;
     closer_opt_in batch_closer_early_    = closer_opt_in::off;

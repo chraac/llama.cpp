@@ -540,11 +540,11 @@ inline bool scal_pass_trace_value_on(const char * v) {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
-// The pure parse for GGML_GAUDI_LIST_KEY_FAST, the strict opt-in fast list-cache
-// key path: OFF for nullptr / empty / exactly "0", ON for any other non-empty
-// value. Kept beside the knob so the host test can exercise every arm.
+// The pure parse for GGML_GAUDI_LIST_KEY_FAST, the fast list-cache key path:
+// default ON since h1385; OFF only for exactly "0" (nullptr / empty are ON).
+// Kept beside the knob so the host test can exercise every arm.
 inline bool scal_list_key_fast_value_on(const char * v) {
-    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
 }
 
 // ---------------------------------------------------------------------------

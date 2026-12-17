@@ -1703,12 +1703,15 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
                 GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: on, budget %u B (%s)\n", cfg.budget,
                               cfg.budget_is_default ? "default" : "set");
             }
-            // h1375: the strict opt-in fast key path, named once at engagement
-            // (never per pass). OFF prints nothing extra, so its log is
-            // byte-identical.
+            // h1375/h1385: the fast key path, default ON since h1385, named
+            // once at engagement (never per pass). The OFF line names the
+            // literal "0" opt-out so a log says which arm ran.
             if (scal_pass_knobs::instance().list_key_fast()) {
                 GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: fast key path on "
                               "(GGML_GAUDI_LIST_KEY_FAST)\n");
+            } else {
+                GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: fast key path off "
+                              "(GGML_GAUDI_LIST_KEY_FAST=0)\n");
             }
         }
         scal_copy * sc = sess.scal_copy_transport();

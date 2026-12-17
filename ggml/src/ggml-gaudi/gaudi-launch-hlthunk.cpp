@@ -1209,13 +1209,12 @@ class hlthunk_launcher final : public launcher {
         if (batch_ &&
             (batch_ops_ >= batch_max_ops || batch_chunks_.size() >= batch_max_chunks_ ||
              (arena_full && batch_ops_ > 0) ||
-             // h1358: the op-count cut, decode only. A launch that carries one
-             // token finds a pass already holding batch_cut_ops_ dispatches and
-             // is flushed to a pass of its own; 0 (the default) never cuts,
-             // and a launch of unknown width (d.n_tok == 0) never triggers it.
-             // h1361: the cut is guarded to the small announced graph shape
-             // (decode_small_graph: graph_nodes_ != 0 && <= kSmallGraphMax,
-             // set by graph_begin() from ggml-gaudi.cpp:1336). The 27B decode
+             // h1358/h1361/h1385: the op-count cut, decode only and guarded to
+             // the small announced graph shape (decode_small_graph:
+             // graph_nodes_ != 0 && <= kSmallGraphMax, set by graph_begin()
+             // from ggml-gaudi.cpp:1336). Default ON since h1385 at 7; exactly
+             // "0" opts out (batch_cut_ops_ == 0 never cuts), and a launch of
+             // unknown width (d.n_tok == 0) never triggers it. The 27B decode
              // graphs are small (1..28 nodes on the current logs), the 1B's
              // main decode graph is 310 ops; an unannounced graph (0) and a
              // large one both keep their pass uncut.
@@ -3813,9 +3812,11 @@ class hlthunk_launcher final : public launcher {
     uint32_t                  batch_max_chunks_        = batch_max_chunks_default;
     // h1358: the decode-only op-count cut (GGML_GAUDI_BATCH_CUT_OPS). A pass
     // that already holds this many dispatches is flushed before the next
-    // single-token launch is added. 0 = off (the default). h1361: only on a
-    // small announced graph (decode_small_graph(); see the cut site).
-    uint32_t                  batch_cut_ops_           = 0;
+    // single-token launch is added. Default ON since h1385 at 7; exactly "0"
+    // opts out (the same-binary OFF arm). h1361: only on a small announced
+    // graph (decode_small_graph(); see the cut site).
+    static constexpr uint32_t batch_cut_ops_default      = 7;
+    uint32_t                  batch_cut_ops_             = batch_cut_ops_default;
     // per-op scratch slices (see scratch()); 32 covers a whole layer's GEMVs
     static constexpr uint64_t batch_scratch_slices     = 32;
     static constexpr uint32_t batch_max_slots          = 24;
@@ -4837,13 +4838,19 @@ class hlthunk_launcher final : public launcher {
                 batch_max_chunks_ = (uint32_t) n;
             }
         }
-        // h1358: the decode-only op-count cut. Read once, here, in the
+        // h1358/h1385: the decode-only op-count cut. Read once, here, in the
         // constructor; the per-launch test reads the member and no
-        // environment. Unset, empty or outside 1..batch_max_ops leaves it off.
+        // environment. Default ON since h1385 at 7; exactly "0" opts out
+        // (batch_cut_ops_ = 0); an explicit value in 1..batch_max_ops
+        // overrides the threshold; unset, empty or any other value keeps 7.
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CUT_OPS"); v != nullptr && v[0] != '\0') {
-            const unsigned long n = strtoul(v, nullptr, 0);
-            if (n >= 1 && n <= batch_max_ops) {
-                batch_cut_ops_ = (uint32_t) n;
+            if (v[0] == '0' && v[1] == '\0') {
+                batch_cut_ops_ = 0;
+            } else {
+                const unsigned long n = strtoul(v, nullptr, 0);
+                if (n >= 1 && n <= batch_max_ops) {
+                    batch_cut_ops_ = (uint32_t) n;
+                }
             }
         }
         // S13-B: no ring. Words are indexed by (op in pass, partition) and the

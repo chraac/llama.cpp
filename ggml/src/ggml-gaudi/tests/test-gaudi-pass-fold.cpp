@@ -9,8 +9,9 @@
 // The golden record's key/classes/struct-key literals were derived independently
 // from the fold specification (the GGML_OP / GGML_TYPE values in ggml.h).
 //
-// Also pins the constructor-read knob: GGML_GAUDI_PASS_KEY_FAST is a strict
-// opt-in (unset/empty/"0" OFF).
+// Also pins the constructor-read knob: GGML_GAUDI_PASS_KEY_FAST is default ON
+// since h1385 (unset/empty and every value except exactly "0" are ON; "0" opts
+// out).
 
 #include "gaudi-pass-fold.h"
 #if !defined(_WIN32)
@@ -519,14 +520,14 @@ TEST(GaudiPassFold, DecodeShapeGraphsDifferentialAndScratchReuse) {
     }
 }
 
-// GGML_GAUDI_PASS_KEY_FAST is a strict opt-in: unset, empty and exactly "0"
-// are OFF; any other non-empty value is ON.
+// GGML_GAUDI_PASS_KEY_FAST is default ON since h1385: unset, empty and every
+// value except exactly "0" are ON; exactly "0" is OFF.
 #if !defined(_WIN32)
-TEST(GaudiPassFold, KnobStrictOptIn) {
+TEST(GaudiPassFold, KnobDefaultOnOptOut) {
     env_writer::unsetenv("GGML_GAUDI_PASS_KEY_FAST");
-    EXPECT_FALSE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
+    EXPECT_TRUE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
     env_writer::setenv("GGML_GAUDI_PASS_KEY_FAST", "", 1);
-    EXPECT_FALSE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
+    EXPECT_TRUE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
     env_writer::setenv("GGML_GAUDI_PASS_KEY_FAST", "0", 1);
     EXPECT_FALSE(ggml::gaudi::backend_knobs::instance().pass_key_fast());
     env_writer::setenv("GGML_GAUDI_PASS_KEY_FAST", "1", 1);

@@ -1171,9 +1171,10 @@ struct ggml_backend_gaudi_context {
     const bool q8_trace_ = ggml::gaudi::backend_knobs::instance().q8_trace();
     const bool pipeline_ = ggml::gaudi::backend_knobs::instance().pipeline();
     const bool pc_diff_  = ggml::gaudi::backend_knobs::instance().pc_diff();
-    // h1369: the fast L10 key fold (GGML_GAUDI_PASS_KEY_FAST, strict opt-in,
-    // constructor-read). OFF keeps the reference fold and a fresh per-call
-    // vector, so the same-binary A/B compares the whole change.
+    // h1369/h1385: the fast L10 key fold (GGML_GAUDI_PASS_KEY_FAST, default ON
+    // since h1385, constructor-read; exactly "0" opts out). OFF keeps the
+    // reference fold and a fresh per-call vector, so the same-binary A/B
+    // compares the whole change.
     const bool pass_key_fast_ = ggml::gaudi::backend_knobs::instance().pass_key_fast();
     // h1369: the fast fold's reusable word scratch (per backend context, so no
     // per-pass allocation and no cross-graph state: every call overwrites it

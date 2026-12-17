@@ -222,10 +222,10 @@ class scal_pass_knobs {
         });
     }
 
-    // h1375: GGML_GAUDI_LIST_KEY_FAST, the strict opt-in fast list-cache key
-    // path (word-wise field hash, no key-material build on hits). OFF when
-    // unset, empty or exactly "0"; any other non-empty value is ON. Read once
-    // per process; the parse is the pure scal_list_key_fast_value_on.
+    // h1375/h1385: GGML_GAUDI_LIST_KEY_FAST, the fast list-cache key path
+    // (word-wise field hash, no key-material build on hits). Default ON since
+    // h1385: OFF only for exactly "0" (unset and empty are ON). Read once per
+    // process; the parse is the pure scal_list_key_fast_value_on.
     bool list_key_fast() {
         return read(list_key_fast_, []() -> bool {
             return scal_list_key_fast_value_on(knob_getenv("GGML_GAUDI_LIST_KEY_FAST"));

@@ -2177,16 +2177,14 @@ TEST(ScalListCacheHost, PrefixAndRoundIndicesComposeAndReplayIdentically) {
 }
 
 // ---------------------------------------------------------------------------
-// h1375: GGML_GAUDI_LIST_KEY_FAST — the strict opt-in fast list-cache key path
-// (word-wise field hash, no material build on hits, full verdict). Host-only.
+// h1375/h1385: GGML_GAUDI_LIST_KEY_FAST — the fast list-cache key path
+// (word-wise field hash, no material build on hits, full verdict). Default ON
+// since h1385; exactly "0" is the OFF arm. Host-only.
 // ---------------------------------------------------------------------------
 struct list_key_fast_guard {
     explicit list_key_fast_guard(bool on) {
-        if (on) {
-            env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "1", 1);
-        } else {
-            env_writer::unsetenv("GGML_GAUDI_LIST_KEY_FAST");
-        }
+        // h1385: the fast key path is default ON; exactly "0" opts out.
+        env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", on ? "1" : "0", 1);
         scal_pass_knobs::instance().reset();  // explicit: the knob is read once per process
     }
     ~list_key_fast_guard() {
@@ -2530,11 +2528,11 @@ TEST(ScalListCacheHost, FastAndLegacyArmsShareHitAndEvictionOutcomes) {
     expect_hit_and_eviction(true);
 }
 
-TEST(ScalListCacheHost, ListKeyFastKnobStrictOptInAndReset) {
-    // Pure parse: unset, empty and exactly "0" are OFF; any other non-empty
-    // value is ON ("00" and "false" included).
-    EXPECT_FALSE(scal_list_key_fast_value_on(nullptr));
-    EXPECT_FALSE(scal_list_key_fast_value_on(""));
+TEST(ScalListCacheHost, ListKeyFastKnobDefaultOnAndOptOut) {
+    // Pure parse: default ON since h1385; OFF only for exactly "0" (nullptr,
+    // empty, "1", "yes", "00" and "false" are all ON).
+    EXPECT_TRUE(scal_list_key_fast_value_on(nullptr));
+    EXPECT_TRUE(scal_list_key_fast_value_on(""));
     EXPECT_FALSE(scal_list_key_fast_value_on("0"));
     EXPECT_TRUE(scal_list_key_fast_value_on("1"));
     EXPECT_TRUE(scal_list_key_fast_value_on("yes"));
@@ -2545,10 +2543,10 @@ TEST(ScalListCacheHost, ListKeyFastKnobStrictOptInAndReset) {
     // explicit re-read).
     env_writer::unsetenv("GGML_GAUDI_LIST_KEY_FAST");
     scal_pass_knobs::instance().reset();
-    EXPECT_FALSE(scal_pass_knobs::instance().list_key_fast());
+    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
 
     env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "", 1);
-    EXPECT_FALSE(scal_pass_knobs::instance().list_key_fast());
+    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
     env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "0", 1);
     EXPECT_FALSE(scal_pass_knobs::instance().list_key_fast());
     env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "1", 1);
@@ -2560,7 +2558,7 @@ TEST(ScalListCacheHost, ListKeyFastKnobStrictOptInAndReset) {
 
     env_writer::unsetenv("GGML_GAUDI_LIST_KEY_FAST");
     scal_pass_knobs::instance().reset();
-    EXPECT_FALSE(scal_pass_knobs::instance().list_key_fast());
+    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
 }
 
 // ---------------------------------------------------------------------------
