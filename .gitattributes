@@ -1,3 +1,7 @@
+vendor/wuffs/wuffs-v0.4.c linguist-generated=true -diff
+vendor/miniaudio/miniaudio.h linguist-generated=true
+tests/pre-tokenizer/** linguist-generated=true
+
 # Golden byte vectors (test-gaudi-cb) are compared byte-for-byte against the
 # emitted command buffers; a CRLF checkout must not change them.
 ggml/src/ggml-gaudi/tests/cb_golden/** -text
