@@ -137,6 +137,11 @@ class ops_knobs {
     // h1357: DEFAULT ON like mme_mul_mat: the claim's MME dispatch rides the
     // pass's scheduler program unless GGML_GAUDI_MME_IN_PASS is exactly "0".
     bool             mme_in_pass() const { return mme_in_pass_; }
+    // h1392: the Q4_0 multi-token KxN on-the-fly strip route. Opt-in, default
+    // OFF: unset, empty or exactly "0" is OFF; any other non-empty value is ON
+    // (the set_nonzero family). Read once in the constructor; the dispatch seam
+    // and the host tests read only this member.
+    bool             q4_kxn() const { return q4_kxn_; }
     const char *     gemv_sp_kernel() const { return gemv_sp_kernel_; }
     bool             cpy_packed() const { return cpy_packed_; }
     const char *     fa_kernel() const { return fa_kernel_; }
@@ -329,6 +334,9 @@ class ops_knobs {
         // literal "0" is the opt-out (not_zero, not on).
         mme_mul_mat_ = not_zero("GGML_GAUDI_MME_MUL_MAT");
         mme_in_pass_ = not_zero("GGML_GAUDI_MME_IN_PASS");
+        // h1392: Q4_KXN: unset, empty or exactly "0" is OFF (opt-in); any other
+        // non-empty text is ON (set_nonzero, the Q4_FUSE_KMAX / D4_Q4 family).
+        q4_kxn_ = set_nonzero("GGML_GAUDI_Q4_KXN");
         gemv_sp_kernel_ = str("GGML_GAUDI_GEMV_SP_KERNEL");
         {
             const char * v = str("GGML_GAUDI_FA_KERNEL");
@@ -446,6 +454,7 @@ class ops_knobs {
     bool             mme_cg_               = false;
     bool             mme_mul_mat_          = true;
     bool             mme_in_pass_          = true;
+    bool             q4_kxn_               = false;
     const char *     gemv_sp_kernel_       = nullptr;
     bool             cpy_packed_           = true;
     const char *     fa_kernel_            = "ggml_flash_attn_ext_f32_chains2";

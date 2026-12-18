@@ -33,11 +33,14 @@
 // the apply half of a replay (assigning `batch_chunks_` and calling
 // `end_graph()`). Those are submission policy, not table policy.
 //
-// h1357: a stored pass may now carry the claim's merged MME dispatch. The pass
-// record holds the carrier fields, the TPC-chunk anchor and the two QMAN CB
-// images the build published; `mme_replay_apply` below is the apply half that
-// restores them for a replay. A record with `present == false` is every
-// pre-change pass, byte for byte.
+// h1357/h1391: a stored pass may now carry the claim's merged MME dispatches
+// as an ordered vector of records (the KxN strip apparatus). Each record holds
+// the carrier fields, the TPC-chunk anchor, the two QMAN CB images the build
+// published, its fenced state and its monitor/reset requirement mask;
+// `mme_replay_apply` below is the apply half that restores the full vector for
+// a replay. An empty vector is every pre-change pass, byte for byte. A record
+// that cannot be stored or replayed is refused by name (prepared_mme_refusal /
+// prepared_mme_store_refusal), never silently dropped.
 
 #pragma once
 
@@ -47,6 +50,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -63,17 +67,26 @@ constexpr uint32_t prepared_mme_fenced_bytes  = 776;
 
 class prepared_pass_table {
   public:
-    // h1357: the pass's merged MME dispatch, when it carried one. A replay
-    // skips the node loop, so the claim never runs; the queued dispatch and its
-    // command-buffer images must be stored with the pass. `raw.cb_dev_va` names
-    // engine 0's CB (engine 1 is one stride later); the images are the exact
-    // bytes the build published, never a descriptor rebuilt from raw.
+    // h1357/h1391: one merged MME dispatch of a pass. A pass may carry several
+    // (the KxN strip apparatus): each record has its own anchor, its own CB
+    // pair/recipe base/CB size/target/completion group, its own fenced state
+    // and its own monitor/reset requirement mask (GAUDI_MME_REQ_* in
+    // gaudi-launch.h). `raw.cb_dev_va` names engine 0's CB (engine 1 is one
+    // stride later); the images are the exact bytes the build published, never
+    // a descriptor rebuilt from raw.
     struct mme_record {
         bool                 present = false;
         gaudi_raw_dispatch   raw{};
         uint32_t             after_chunks = 0;  // TPC chunks queued before the dispatch (the anchor)
         std::vector<uint8_t> cb0;               // engine 0's image (768 or 776 B)
         std::vector<uint8_t> cb1;               // engine 1's image
+        bool                 fenced = true;     // CBs carry the 8-B head fence (776 B)
+        uint32_t             mme_req = 0;       // GAUDI_MME_REQ_* monitor/reset requirements
+        // h1391 gap B: the cast monitor target -- the number of partition CBs
+        // the producer launch armed for this record actually ran (each adds +1
+        // into the cast SOB). 1 for every K=1 cast (the arm words stay
+        // byte-identical); a 24-partition strip producer sets 24. Must be >= 1.
+        uint32_t             cast_sod = 1;
     };
 
     // One finished pass of a graph: the chunk list exactly as batch_flush()
@@ -95,8 +108,9 @@ class prepared_pass_table {
         std::vector<uint32_t>               prefixed_at;
         std::vector<byte_range>             ranges;  // S20 operand ranges
         std::vector<batch_word>             words;   // h1294: the completion words it publishes
-        // h1357: the claim's merged MME dispatch, when present (see mme_record).
-        mme_record                          mme;
+        // h1357/h1391: the pass's merged MME dispatches, in queue order. Empty
+        // for every pre-change pass, byte for byte.
+        std::vector<mme_record>             mmes;
     };
 
     // One finished graph: the whole graph's word record (the compare that makes
@@ -243,60 +257,153 @@ class prepared_pass_table {
     size_t                                           words_total_ = 0;  // records the table holds
 };
 
-// h1357: a stored MME record is replayable only when its anchor is inside the
-// pass's chunk list and each image is one of the two legal QMAN CB sizes (the
-// plain 768-B form or the 776-B fenced form), matching the carrier's own
-// cb_bytes. A record that fails any check is refused at store and at replay.
-inline bool prepared_mme_valid(const prepared_pass_table::pass & p) {
-    const prepared_pass_table::mme_record & m = p.mme;
-    if (!m.present) {
-        return true;
-    }
-    if (m.raw.present == 0 || m.raw.cb_dev_va == 0) {
+// h1391: append one queued MME record to the pending list. The launcher's
+// queue_mme_in_pass() calls this with the images mme_prepare_* stashed, the
+// requirement bitmask derived from its process-constant diagnostics and the
+// producer launch's captured partition count as cast_sod (default 1 for the
+// K=1 casts). `raw.present == 0` is refused (nothing is appended); a record
+// whose images are missing is still appended here and refused later by name at
+// store, exactly as h1357 did, so nothing is silently dropped. Pure and
+// device-free.
+inline bool prepared_mme_queue(std::vector<prepared_pass_table::mme_record> & pending,
+                               const gaudi_raw_dispatch & raw, uint32_t after_chunks,
+                               const std::vector<uint8_t> & cb0, const std::vector<uint8_t> & cb1,
+                               uint32_t mme_req, uint32_t cast_sod = 1) {
+    if (raw.present == 0) {
         return false;
     }
-    if (m.after_chunks > p.chunks.size()) {
-        return false;
-    }
-    if (m.raw.cb_bytes != prepared_mme_cb_bytes && m.raw.cb_bytes != prepared_mme_fenced_bytes) {
-        return false;
-    }
-    if (m.cb0.size() != m.raw.cb_bytes || m.cb1.size() != m.raw.cb_bytes) {
-        return false;
-    }
+    prepared_pass_table::mme_record rec;
+    rec.present      = true;
+    rec.raw          = raw;
+    rec.after_chunks = after_chunks;
+    rec.cb0          = cb0;
+    rec.cb1          = cb1;
+    rec.fenced       = raw.cb_bytes == prepared_mme_fenced_bytes;
+    rec.mme_req      = mme_req;
+    rec.cast_sod     = cast_sod;
+    pending.push_back(std::move(rec));
     return true;
 }
 
-// h1357: the apply half of a replay's merged MME, factored out of the launcher
-// so a host test can drive it with a fake sink. `copy(va, image)` publishes one
-// image at `va` and returns whether it landed. A pass without an MME leaves the
-// pending slot and both one-shot flags untouched; a pass WITH one clears the
-// cast/fence flags (the claim's signals are baked into the stored TPC chunk
-// bytes under vendor_init, so a replay must not re-arm them), installs the
-// stored dispatch, and re-publishes the two images to `raw.cb_dev_va` and one
-// stride later. Any failure clears the pending slot so an abandoned dispatch is
-// never folded into a later pass.
+// h1391: WHY a pass's MME records cannot be stored or replayed, by name.
+// Returns nullptr when every record is valid (or the pass carries none). The
+// rule is stricter than h1357's single record on purpose: a vector entry that
+// is not a complete, consistent record is refused rather than skipped -- a
+// dropped strip MME is a silent wrong answer. Checks, in order:
+//   present, raw.present, cb_dev_va, cb_bytes in {768, 776}, fenced agrees
+//   with cb_bytes, anchor inside the chunk list, both image sizes equal
+//   cb_bytes, recipe base does not underflow cb_dev_va, cast_sod in 1..0x7FFF
+//   (the monitor arm target is a 15-bit field), requirement bits are known,
+//   and anchors are non-decreasing across the list (the order the builder
+//   emits the dispatches in).
+inline const char * prepared_mme_refusal(const prepared_pass_table::pass & p) {
+    uint32_t prev_anchor = 0;
+    for (size_t i = 0; i < p.mmes.size(); i++) {
+        const prepared_pass_table::mme_record & m = p.mmes[i];
+        if (!m.present) {
+            return "mme record is marked not present";
+        }
+        if (m.raw.present == 0) {
+            return "mme record has no raw dispatch";
+        }
+        if (m.raw.cb_dev_va == 0) {
+            return "mme record has no CB device VA";
+        }
+        if (m.raw.cb_bytes != prepared_mme_cb_bytes && m.raw.cb_bytes != prepared_mme_fenced_bytes) {
+            return "mme record CB size is neither 768 nor 776";
+        }
+        if (m.fenced != (m.raw.cb_bytes == prepared_mme_fenced_bytes)) {
+            return "mme record fenced flag disagrees with the CB size";
+        }
+        if (m.after_chunks > p.chunks.size()) {
+            return "mme record anchor is past the chunk list";
+        }
+        if (m.cb0.size() != m.raw.cb_bytes || m.cb1.size() != m.raw.cb_bytes) {
+            return "mme record CB image size does not match cb_bytes";
+        }
+        if (m.raw.cb_dev_va < m.raw.recipe_base_offset) {
+            return "mme record recipe base offset underflows the CB VA";
+        }
+        if (m.cast_sod == 0u) {
+            return "mme record cast_sod is zero";
+        }
+        if (m.cast_sod > 0x7FFFu) {
+            return "mme record cast_sod exceeds the 15-bit monitor target";
+        }
+        if ((m.mme_req & ~GAUDI_MME_REQ_KNOWN_MASK) != 0) {
+            return "mme record has unknown requirement bits";
+        }
+        if (i > 0 && m.after_chunks < prev_anchor) {
+            return "mme records are not in non-decreasing anchor order";
+        }
+        prev_anchor = m.after_chunks;
+    }
+    return nullptr;
+}
+
+inline bool prepared_mme_valid(const prepared_pass_table::pass & p) {
+    return prepared_mme_refusal(p) == nullptr;
+}
+
+// h1391: the L10 store rule for an MME-bearing pass. Beyond each record's own
+// validity, a replay reproduces the dispatch only at launch-queue depth 1 and
+// under the vendor_init launch form (h1357: the cast/widen one-shot signals are
+// then baked into the stored TPC chunk bytes). Returns the refusal's name, or
+// nullptr when the pass is storable.
+inline const char * prepared_mme_store_refusal(const prepared_pass_table::pass & p, bool queue_depth_one,
+                                               bool vendor_init_form) {
+    if (const char * why = prepared_mme_refusal(p)) {
+        return why;
+    }
+    if (p.mmes.empty()) {
+        return nullptr;
+    }
+    if (!queue_depth_one) {
+        return "mme pass cannot be replayed at launch-queue depth > 1";
+    }
+    if (!vendor_init_form) {
+        return "mme pass cannot be replayed outside the vendor_init launch form";
+    }
+    return nullptr;
+}
+
+// h1357/h1391: the apply half of a replay's merged MME records, factored out of
+// the launcher so a host test can drive it with a fake sink. `copy(va, image)`
+// publishes one image at `va` and returns whether it landed. A pass without an
+// MME leaves the pending list and both one-shot flags untouched; a pass WITH
+// records clears the cast/fence flags (the claim's signals are baked into the
+// stored TPC chunk bytes under vendor_init, so a replay must not re-arm them),
+// installs the full record list (cast_sod included, so the replay's monitor
+// arm words match the build's), and re-publishes every record's two images to
+// its `raw.cb_dev_va` and one stride later. Any invalid record or copy failure
+// clears the pending list so an abandoned dispatch set is never folded into a
+// later pass; `err` names the refusal.
 template <typename Copy>
 inline bool mme_replay_apply(const prepared_pass_table::pass & p,
-                             bool & pending, gaudi_raw_dispatch & raw, uint32_t & after_chunks,
-                             std::vector<uint8_t> & cb0, std::vector<uint8_t> & cb1,
-                             bool & cast_armed, bool & fence_armed, Copy && copy) {
-    if (!p.mme.present) {
+                             std::vector<prepared_pass_table::mme_record> & pending,
+                             bool & cast_armed, bool & fence_armed, Copy && copy,
+                             std::string * err = nullptr) {
+    if (p.mmes.empty()) {
         return true;
     }
-    if (!prepared_mme_valid(p)) {
+    if (const char * why = prepared_mme_refusal(p)) {
+        pending.clear();
+        if (err != nullptr) {
+            *err = why;
+        }
         return false;
     }
     cast_armed  = false;
     fence_armed = false;
-    raw          = p.mme.raw;
-    after_chunks = p.mme.after_chunks;
-    cb0          = p.mme.cb0;
-    cb1          = p.mme.cb1;
-    pending      = true;
-    if (!copy(raw.cb_dev_va, cb0) || !copy(raw.cb_dev_va + prepared_mme_engine_stride, cb1)) {
-        pending = false;
-        return false;
+    pending     = p.mmes;
+    for (const prepared_pass_table::mme_record & m : p.mmes) {
+        if (!copy(m.raw.cb_dev_va, m.cb0) || !copy(m.raw.cb_dev_va + prepared_mme_engine_stride, m.cb1)) {
+            pending.clear();
+            if (err != nullptr) {
+                *err = "mme replay image publish failed";
+            }
+            return false;
+        }
     }
     return true;
 }

@@ -65,6 +65,8 @@
 #include <string>
 #include <vector>
 
+#include "gaudi-launch.h"  // h1391: GAUDI_MME_REQ_* / per-record handshake geometry
+#include "gaudi-scal-sync.h"   // h1391: smsync::mon_addr / sob_addr + sm_objs::mon_arm_for_sob
 #include "vendor/scal/gaudi2_stream_pkts.h"  // CCB_DEFAULT_STREAM_ID (the raw ring's id)
 
 namespace ggml::gaudi {
@@ -218,11 +220,22 @@ inline const char * scal_pass_bracket_name(scal_pass_bracket b) {
 // (the card-proven mixed form, mme-code-research.md §11.206 `c1_sram`): the
 // builder emits one UPDATE_RECIPE_BASE_V2 for the MME group and one for the TPC
 // group, and the launch bracket names both groups.
+//
+// h1391: a pass carries ZERO OR MORE of these (`scal_pass_opts::mmes`). Each
+// record has its own QMAN CB pair, recipe base/index, CB size, target/completion
+// group, TPC-chunk anchor and monitor/reset requirement mask. The builder emits
+// one MME list pair per record and one dispatch per record at its own anchor;
+// the handshake per record is the proven h1337/h1364 chain, replicated with the
+// disjoint objects of gaudi-launch.h (record i: gaudi_mme_sob_mme(i),
+// gaudi_mme_sob_cast(i), monitors from gaudi_mme_mon_base(i)). One record is the
+// shipped K=1 path, byte for byte. K>1 must fit ONE 256-B scheduler program or
+// the builder refuses by name; the canonical two-strip program with per-record
+// resets/arms is 264 B and refuses (fallback:
+// gaudi_launcher_strip_per_pass_flush in gaudi-launch.h).
 struct scal_pass_mme {
-    bool     present = false;       // false = today's TPC-only pass, byte for byte
     uint64_t recipe_base_va = 0;    // the engine fetches CBs at base + offset (global_hbm)
     uint32_t cb_va_offset = 0;      // CB chunk 0's offset within the base (0x820); chunk 1 = +0x400
-    uint32_t cb_size = 0;           // the QMAN CB size (768 B)
+    uint32_t cb_size = 0;           // the QMAN CB size (768 or 776 B)
     uint32_t recipe_base_index = 0; // RECIPE_IDX_PATCHING
     uint32_t target_value = 5;      // MME engine total (2 engines x 2 signals + force_order)
     uint32_t cmpt_group_index = 0;
@@ -234,6 +247,12 @@ struct scal_pass_mme {
     // the cast's lists and the widen's.
     uint32_t after_chunks = 0;
 
+    // h1391: per-record CB fence state and monitor/reset requirements, the same
+    // bits the L10 pass record stores (GAUDI_MME_REQ_*). The launcher fills them
+    // from the queued record so a replay rebuilds the identical program.
+    bool     fenced  = true;  // CBs carry the 8-B head fence packet (776 B)
+    uint32_t mme_req = 0;     // GAUDI_MME_REQ_CAST_MONITORS | _MME_MONITOR | _RESETS | _REARM
+
     // h1337 Item 3 — the device-side dependency (the monitor-and-fence form).
     // The producer objects are reset at the head of every per-op program and
     // every monitor's arm word is re-written after the resets (an armed monitor
@@ -241,10 +260,10 @@ struct scal_pass_mme {
     // scheduler LBW_WRITE; the addresses are dcore0 OBJS-block 32-bit LBUs.
     struct mme_lbw { uint32_t addr; uint32_t val; };
     static constexpr uint32_t mme_max_lbw = 8;
-    mme_lbw  reset[2]         = {};  // 0x400 (MME) and 0x401 (cast) -> 0
-    uint32_t n_reset          = 0;
-    mme_lbw  arm[mme_max_lbw] = {};  // one arm word per monitor, per op
-    uint32_t n_arm            = 0;
+    mme_lbw  reset[mme_max_lbw] = {};  // e.g. 0x400 (MME) and 0x401 (cast) -> 0
+    uint32_t n_reset            = 0;
+    mme_lbw  arm[mme_max_lbw]   = {};  // one arm word per monitor, per op
+    uint32_t n_arm              = 0;
     // The one-time arming (config + payload address lo/hi + data + arm, once):
     // a dcore0 monitor id, the consumer QMAN fence register it credits, and its
     // arm word (also re-written per op above).
@@ -253,6 +272,64 @@ struct scal_pass_mme {
     uint32_t n_mon            = 0;
     bool     arm_due          = false;  // submit the one-time arming program before this pass
 };
+
+// h1391 gap B: build one record's scal_pass_mme from its queued L10 record
+// (record `ri` of the pass). Factored out of scal_pass_submit_chunks so the
+// host test drives the real monitor/arm-word construction. Record ri owns the
+// disjoint pair of SOB objects and monitor triple (ri == 0 reproduces the
+// shipped K=1 chain: 0x400/0x401 and monitors 1300/1301/1302). The cast
+// monitors (and their per-op re-arm words) target `rec.cast_sod` -- the actual
+// partition count of the producer launch that armed this record -- instead of
+// a fixed 1; the MME monitor still targets 2. `arm_due` is the launcher's
+// per-monitor armed-state question and is left false here. Templated on the
+// record type so this header stays free of the L10 pass-table include.
+template <typename Rec>
+inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri) {
+    const gaudi_raw_dispatch & mme_raw = rec.raw;
+    scal_pass_mme              m{};
+    m.recipe_base_va    = mme_raw.cb_dev_va - mme_raw.recipe_base_offset;
+    m.cb_va_offset      = mme_raw.recipe_base_offset;
+    m.cb_size           = mme_raw.cb_bytes;
+    m.recipe_base_index = mme_raw.recipe_base_index;
+    m.target_value      = mme_raw.target_value;
+    m.cmpt_group_index  = mme_raw.cmpt_group_index;
+    m.static_chunks     = mme_raw.static_chunks;
+    m.eng_offset_chunks = mme_raw.static_ecb_list_eng_offset_chunks;
+    m.after_chunks      = rec.after_chunks;
+    m.fenced            = rec.fenced;
+    m.mme_req           = rec.mme_req;
+    const uint32_t mme_sob  = gaudi_mme_sob_mme(ri);
+    const uint32_t cast_sob = gaudi_mme_sob_cast(ri);
+    if ((rec.mme_req & GAUDI_MME_REQ_RESETS) != 0u) {
+        m.n_reset  = 2;
+        m.reset[0] = { (uint32_t) (smsync::sob_addr(0, mme_sob) & 0xFFFFFFFFull), 0 };
+        m.reset[1] = { (uint32_t) (smsync::sob_addr(0, cast_sob) & 0xFFFFFFFFull), 0 };
+    }
+    uint32_t       nm       = 0;
+    const uint32_t mon_base = gaudi_mme_mon_base(ri);
+    const uint16_t cast_sod = (uint16_t) rec.cast_sod;
+    if ((rec.mme_req & GAUDI_MME_REQ_CAST_MONITORS) != 0u) {
+        m.mon[nm++] = { mon_base + 0u, 0x1000007ffc0ca2dcull,
+                        sm_objs::mon_arm_for_sob(cast_sob, cast_sod, false) };
+        m.mon[nm++] = { mon_base + 1u, 0x1000007ffc4ca2dcull,
+                        sm_objs::mon_arm_for_sob(cast_sob, cast_sod, false) };
+    }
+    if ((rec.mme_req & GAUDI_MME_REQ_MME_MONITOR) != 0u) {
+        m.mon[nm++] = { mon_base + 2u, 0x1000007ffc00a2dcull,
+                        sm_objs::mon_arm_for_sob(mme_sob, 2u, false) };
+    }
+    m.n_mon = nm;
+    if ((rec.mme_req & GAUDI_MME_REQ_REARM) != 0u) {
+        m.n_arm = nm;
+        for (uint32_t mi = 0; mi < m.n_arm; mi++) {
+            m.arm[mi].addr =
+                (uint32_t) (smsync::mon_addr(0, m.mon[mi].id, smsync::mon_reg::arm) & 0xFFFFFFFFull);
+            m.arm[mi].val = m.mon[mi].arm_word;
+        }
+    }
+    m.arm_due = false;
+    return m;
+}
 
 // h1337 Item 3: build the ONE-TIME monitor-arming program (LBW_WRITEs only, in
 // scal's configure order: config, payload address lo, hi, data, arm — 5 per
@@ -326,10 +403,11 @@ struct scal_pass_opts {
     // whole-home staging byte for byte.
     uint32_t             list_slot  = 0;
     uint32_t             list_slots = 1;
-    // h1337 Item 0/1: an MME dispatch that rides this pass's one scheduler
-    // program. Absent (present == false) keeps every byte and every program
-    // grouping exactly as before.
-    scal_pass_mme        mme;
+    // h1337 Item 0/1 / h1391: MME dispatches that ride this pass's one scheduler
+    // program, in emission order. Empty keeps every byte and every program
+    // grouping exactly as before; one element is the shipped K=1 program byte
+    // for byte; K>1 refuses by name when the one 256-B program cannot hold it.
+    std::vector<scal_pass_mme> mmes;
 };
 
 // The one-chunk scheduler-program contract. 256 B is the firmware's window; a

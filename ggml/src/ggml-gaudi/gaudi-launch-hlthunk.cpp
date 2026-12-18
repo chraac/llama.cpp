@@ -72,6 +72,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 // ---------------------------------------------------------------------------
 // h579: the l_pre internal split. Self-contained host timer (inert unless
@@ -1772,7 +1773,14 @@ class hlthunk_launcher final : public launcher {
                 const uint32_t part_so_msg  = mme_cast_armed_ ? 0x80000001u : lmsg;  // SOB add 1
                 part_list.push_back({ qid, tid_base, tid_size, part_so_addr, part_so_msg });
             }
-            mme_cast_armed_ = false;  // consumed by this launch's partitions
+            if (mme_cast_armed_) {
+                // h1391 gap B: the armed cast adds +1 into its cast SOB once
+                // per partition CB. Remember the ACTUAL partition count this
+                // launch runs (part_list holds exactly the per-partition CBs)
+                // so the next queued MME arms its cast monitor at that target.
+                mme_cast_sod_   = gaudi_mme_cast_sod_for_parts((uint32_t) part_list.size());
+                mme_cast_armed_ = false;  // consumed by this launch's partitions
+            }
 
             h579_mark(ggml::gaudi::h579::l_pre_plan);
             if (h579_on) {
@@ -2557,45 +2565,78 @@ class hlthunk_launcher final : public launcher {
         return true;
     }
 
+    // h1391: the monitor/reset requirement mask for one queued record, from the
+    // process-constant DIAG bits: bit 2 drops cast monitors, 1 drops the MME
+    // monitor, 4 drops the resets, 8 drops the re-arm words.
+    uint32_t mme_requirement_bits() const {
+        uint32_t req = 0;
+        if ((mme_diag_ & 2u) == 0u) {
+            req |= GAUDI_MME_REQ_CAST_MONITORS;
+        }
+        if ((mme_diag_ & 1u) == 0u) {
+            req |= GAUDI_MME_REQ_MME_MONITOR;
+        }
+        if ((mme_diag_ & 4u) == 0u) {
+            req |= GAUDI_MME_REQ_RESETS;
+        }
+        if ((mme_diag_ & 8u) == 0u) {
+            req |= GAUDI_MME_REQ_REARM;
+        }
+        return req;
+    }
+
+    // h1391: append one MME record at the current chunk anchor. The claim's
+    // `gaudi_launcher_queue_mme` still queues one record per call; a pass may
+    // carry several (the KxN strip apparatus). The images prepare published are
+    // taken by this record; an incomplete record is refused by name at the L10
+    // store (prepared_mme_refusal), never silently dropped.
     bool queue_mme_in_pass(const gaudi_raw_dispatch & raw) {
-        if (!mme_in_pass_ready() || raw.present == 0 || pending_mme_valid_) {
+        if (!mme_in_pass_ready() || raw.present == 0) {
             return false;
         }
-        pending_mme_raw_          = raw;
-        pending_mme_after_chunks_ = (uint32_t) batch_chunks_.size();
-        // h1357: the images prepare just published belong to this dispatch. If a
-        // prepare ran without a stash the record is incomplete and the store
-        // site refuses to keep it (prepared_mme_valid), never a silent replay.
-        pending_mme_cb0_ = std::move(prepared_mme_cb0_);
-        pending_mme_cb1_ = std::move(prepared_mme_cb1_);
+        const uint32_t anchor = (uint32_t) batch_chunks_.size();
+        const uint32_t req    = mme_requirement_bits();
+        // h1391 gap B: attach the producer launch's actual partition count as
+        // this record's cast SOB target (1 when no armed cast was captured,
+        // keeping every K=1 cast byte-identical). Consumed by this record.
+        const uint32_t sod    = mme_cast_sod_;
+        pending_mme_.reserve(pending_mme_.size() + 1);
+        if (!prepared_mme_queue(pending_mme_, raw, anchor, prepared_mme_cb0_, prepared_mme_cb1_, req, sod)) {
+            return false;
+        }
         prepared_mme_cb0_.clear();
         prepared_mme_cb1_.clear();
-        pending_mme_valid_ = true;
+        mme_cast_sod_ = 1;
         return true;
     }
 
-    // h1357: drop a queued MME on a claim failure. The dispatch is consumed
-    // only when a pass is submitted; after a queued dispatch's widen or trim
-    // fails it must not be folded into a later pass, which would run an MME the
-    // claim already abandoned and hand it another pass's anchor.
+    // h1357/h1391: drop every queued MME after a claim failure. A dispatch is
+    // consumed only when a pass is submitted; after a queued dispatch's widen
+    // or trim fails it must not be folded into a later pass, which would run an
+    // MME the claim already abandoned and hand it another pass's anchor.
     void clear_pending_mme() {
-        pending_mme_valid_ = false;
-        pending_mme_cb0_.clear();
-        pending_mme_cb1_.clear();
+        pending_mme_.clear();
+        prepared_mme_cb0_.clear();
+        prepared_mme_cb1_.clear();
+        mme_cast_sod_ = 1;
     }
 
-    // h1357: restore a stored pass's merged MME for a replay. The apply half is
-    // the shared, host-testable helper (gaudi-pass-table.h); this wrapper gives
-    // it the session copy and clears the pending slot on every failure, so an
-    // abandoned dispatch is never folded into a later pass.
+    // h1357/h1391: restore a stored pass's MME records for a replay. The apply
+    // half is the shared, host-testable helper (gaudi-pass-table.h); this
+    // wrapper gives it the session copy and clears the pending list on every
+    // failure, refusing by name, so an abandoned dispatch (or set) is never
+    // folded into a later pass.
     bool restore_mme(const prepared_pass_table::pass & p) {
         auto copy = [this](uint64_t va, const std::vector<uint8_t> & img) {
             return session_ != nullptr && !img.empty() && session_->copy_h2d(va, img.data(), img.size());
         };
-        const bool ok = mme_replay_apply(p, pending_mme_valid_, pending_mme_raw_, pending_mme_after_chunks_,
-                                         pending_mme_cb0_, pending_mme_cb1_, mme_cast_armed_, mme_fence_next_tpc_, copy);
+        std::string why;
+        const bool  ok =
+            mme_replay_apply(p, pending_mme_, mme_cast_armed_, mme_fence_next_tpc_, copy, &why);
         if (!ok) {
             clear_pending_mme();
+            GGML_LOG_ERROR("ggml-gaudi: scal-pass: replay refused the pass's MME record(s): %s\n",
+                           why.empty() ? "(no reason reported)" : why.c_str());
         }
         return ok;
     }
@@ -2610,6 +2651,7 @@ class hlthunk_launcher final : public launcher {
         }
         mme_cast_sob_   = sob32;
         mme_cast_armed_ = true;
+        mme_cast_sod_   = 1;  // re-captured by the armed launch's partition count
         return true;
     }
 
@@ -2841,22 +2883,31 @@ class hlthunk_launcher final : public launcher {
     //     forced off, so the cast/widen one-shot signals the claim armed are
     //     provably in the stored TPC chunk bytes; a replay must not re-arm them.
     // A malformed record (bad anchor or image size) is refused here too.
-    bool pass_cache_mme_storable() const {
-        bool any = false;
+    // h1357/h1391: WHY this graph's staged passes cannot be stored (nullptr =
+    // storable). A graph with no merged MME always may. A graph that carries
+    // one or more is storable only where a replay reproduces every record
+    // exactly:
+    //   - queue depth 1 (at depth 2 the previous pass may still read slot 3);
+    //   - the vendor_init launch form (5), so the cast/widen one-shot signals
+    //     the claim armed are provably in the stored TPC chunk bytes and a
+    //     replay must not re-arm them;
+    //   - every record valid and complete (prepared_mme_refusal), with anchors
+    //     in non-decreasing order.
+    // The name is returned so the store site can refuse by name: a dropped
+    // strip MME would be a silent wrong answer.
+    const char * pass_cache_mme_storable_reason() const {
         for (const prepared_pass_table::pass & p : pass_cache_stage_) {
-            if (!p.mme.present) {
+            if (p.mmes.empty()) {
                 continue;
             }
-            any = true;
-            if (!prepared_mme_valid(p)) {
-                return false;
+            if (const char * why = prepared_mme_store_refusal(p, queue_depth_ <= 1, launch_form_ == 5)) {
+                return why;
             }
         }
-        if (!any) {
-            return true;
-        }
-        return queue_depth_ <= 1 && launch_form_ == 5;
+        return nullptr;
     }
+
+    bool pass_cache_mme_storable() const { return pass_cache_mme_storable_reason() == nullptr; }
 
     int pass_cache_replay(uint64_t key, const std::vector<uint64_t> & words) override {
         if (!pass_cache_on() || batch_ops_ != 0 || !batch_chunks_.empty()) {
@@ -3391,29 +3442,33 @@ class hlthunk_launcher final : public launcher {
     // cache is no longer disabled under it -- a pass that carries a merged MME
     // stores the dispatch and its two CB images, and a replay re-publishes them.
     bool                  claim_mme_in_pass_           = false;
-    // The pending MME dispatch the claim queued for the pass being built: the
-    // raw carrier fields, the TPC-chunk count at which it was queued (its
-    // anchor), and h1357 the two QMAN CB images prepare built. Consumed (moved
-    // into `pass_cache_mme_cur_`) by batch_flush() before the submit.
-    bool                  pending_mme_valid_           = false;
-    gaudi_raw_dispatch    pending_mme_raw_{};
-    uint32_t              pending_mme_after_chunks_ = 0;
-    std::vector<uint8_t>  pending_mme_cb0_;  // h1357: engine 0's image
-    std::vector<uint8_t>  pending_mme_cb1_;  // h1357: engine 1's image
+    // The pending MME dispatches the claim queued for the pass being built, in
+    // queue order (h1391: a vector of records, each with its own anchor, CB
+    // pair and monitor/reset requirements; h1357's single record is a
+    // one-element vector byte for byte). Consumed (moved into
+    // `pass_cache_mme_cur_`) by batch_flush() before the submit.
+    std::vector<prepared_pass_table::mme_record> pending_mme_;
     // h1357: the images mme_prepare_fp16_abt just published, held until the
-    // claim's queue_mme_in_pass() takes them. Separate from the pending pair so
-    // a refused queue cannot overwrite an already-queued dispatch's images.
+    // claim's queue_mme_in_pass() takes them. Separate from the pending records
+    // so a refused queue cannot overwrite an already-queued dispatch's images.
     std::vector<uint8_t>  prepared_mme_cb0_;
     std::vector<uint8_t>  prepared_mme_cb1_;
     // h1337 Item 3: the claim's one-shot signals. `mme_cast_armed_` makes the
     // NEXT launch's partitions write +1 into `mme_cast_sob_` (the cast object);
     // `mme_fence_next_tpc_` makes the NEXT launch's per-partition CBs head with
     // packet_fence{id 3, target 1, dec 1} (the widen). `mme_monitors_armed_`
-    // records that the one-time arming program has been submitted.
+    // records which monitor ids the one-time arming program has scoped
+    // (h1391: per monitor id, so each record's monitor triple is armed once).
     bool                  mme_cast_armed_           = false;
+    // h1391 gap B: the actual partition count of the armed cast launch, taken
+    // by the next queued MME record as its cast SOB target (1 = unset/K=1).
+    uint32_t              mme_cast_sod_             = 1;
     uint32_t              mme_cast_sob_             = 0;
     bool                  mme_fence_next_tpc_       = false;
-    bool                  mme_monitors_armed_       = false;
+    std::unordered_set<uint32_t> mme_monitors_armed_;
+    // h1391: the last L10 MME-store refusal name logged, so a refused graph
+    // names itself once instead of once per token.
+    const char *          pass_cache_mme_refusal_logged_ = nullptr;
     // h1337 diagnostic bisect (GGML_GAUDI_MME_IN_PASS_DIAG), read once in the
     // constructor. `mme_diag_pass_` is the pass number that carried the last
     // merged MME, so the word wait can print the objects for THAT pass.
@@ -7578,55 +7633,26 @@ class hlthunk_launcher final : public launcher {
         // h1357: read the flush's captured cursor, not the live pending members
         // -- batch_flush() took ownership of them before the submit, so the
         // store site can still see this pass's dispatch after the submit.
-        if (pass_cache_mme_cur_.present) {
-            const gaudi_raw_dispatch & mme_raw = pass_cache_mme_cur_.raw;
-            opts.mme.present           = true;
-            opts.mme.recipe_base_va    = mme_raw.cb_dev_va - mme_raw.recipe_base_offset;
-            opts.mme.cb_va_offset      = mme_raw.recipe_base_offset;
-            opts.mme.cb_size           = mme_raw.cb_bytes;
-            opts.mme.recipe_base_index = mme_raw.recipe_base_index;
-            opts.mme.target_value      = mme_raw.target_value;
-            opts.mme.cmpt_group_index  = mme_raw.cmpt_group_index;
-            opts.mme.static_chunks     = mme_raw.static_chunks;
-            opts.mme.eng_offset_chunks = mme_raw.static_ecb_list_eng_offset_chunks;
-            opts.mme.after_chunks      = pass_cache_mme_cur_.after_chunks;
-            // h1337 Item 3: the per-op object resets (dcore0 SOB 0x400 = the MME
-            // object, 0x401 = the cast object) and the per-monitor re-arm words.
-            // Monitors: 1300/1301 watch the cast object (target 1) and credit the
-            // dcore0/dcore2 MME QMAN fence registers; 1302 watches the MME object
-            // (target 2, both engines) and credits the widen engine's (TPC0)
-            // fence register. The one-time arming runs before the first merged
-            // pass; the arm words are re-written every op. The DIAG bitmask drops
-            // the pieces it names (meaningful only under MME_IN_PASS):
-            //   1 -> no monitor 1302 (no widen fence)
-            //   2 -> no monitors 1300/1301 (no cast->MME fence)
-            //   4 -> no resets; 8 -> no re-arm words.
-            if ((mme_diag_ & 4u) == 0u) {
-                opts.mme.n_reset  = 2;
-                opts.mme.reset[0] = { (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), 0 };
-                opts.mme.reset[1] = { (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), 0 };
-            }
-            uint32_t nm = 0;
-            if ((mme_diag_ & 2u) == 0u) {
-                opts.mme.mon[nm++] = { 1300u, 0x1000007ffc0ca2dcull, sm_objs::mon_arm_for_sob(0x401u, 1u, false) };
-                opts.mme.mon[nm++] = { 1301u, 0x1000007ffc4ca2dcull, sm_objs::mon_arm_for_sob(0x401u, 1u, false) };
-            }
-            if ((mme_diag_ & 1u) == 0u) {
-                opts.mme.mon[nm++] = { 1302u, 0x1000007ffc00a2dcull, sm_objs::mon_arm_for_sob(0x400u, 2u, false) };
-            }
-            opts.mme.n_mon = nm;
-            if ((mme_diag_ & 8u) == 0u) {
-                opts.mme.n_arm = nm;
-                for (uint32_t mi = 0; mi < opts.mme.n_arm; mi++) {
-                    opts.mme.arm[mi].addr =
-                        (uint32_t) (smsync::mon_addr(0, opts.mme.mon[mi].id, smsync::mon_reg::arm) & 0xFFFFFFFFull);
-                    opts.mme.arm[mi].val = opts.mme.mon[mi].arm_word;
+        if (!pass_cache_mme_cur_.empty()) {
+            const uint32_t k_mme = (uint32_t) pass_cache_mme_cur_.size();
+            opts.mmes.reserve(k_mme);
+            for (uint32_t ri = 0; ri < k_mme; ri++) {
+                // h1391: the record's full scal_pass_mme form (disjoint SOB
+                // pair + monitor triple + cast_sod arm words) is the shared
+                // device-free builder; only arm_due is the launcher's state.
+                scal_pass_mme m = prepared_mme_to_scal(pass_cache_mme_cur_[ri], ri);
+                m.arm_due       = false;
+                for (uint32_t mi = 0; mi < m.n_mon; mi++) {
+                    if (mme_monitors_armed_.count(m.mon[mi].id) == 0) {
+                        m.arm_due = true;
+                        break;
+                    }
                 }
+                opts.mmes.push_back(m);
             }
-            opts.mme.arm_due = !mme_monitors_armed_;
             // DIAG bit 16: the object values immediately before this merged
             // program is submitted, and the pass number the word wait reports.
-            mme_diag_pass_   = batch_passes_;
+            mme_diag_pass_ = batch_passes_;
             if ((mme_diag_ & 16u) != 0u) {
                 uint32_t   v401 = 0xFFFFFFFFu, v400 = 0xFFFFFFFFu;
                 const bool r401 = detail::mme_sob_read(session_->fd(),
@@ -7650,8 +7676,17 @@ class hlthunk_launcher final : public launcher {
         // h1357: the dispatch was already moved out of the live pending members
         // into `pass_cache_mme_cur_` by batch_flush(), so nothing is consumed
         // here; the cursor is cleared by the store site or the next flush.
-        if (submitted && opts.mme.arm_due) {
-            mme_monitors_armed_ = true;  // the one-time arming program went out before this pass
+        if (submitted) {
+            // h1391: record every monitor id whose one-time arming program went
+            // out before this pass (K=1: the one triple, as before).
+            for (const scal_pass_mme & m : opts.mmes) {
+                if (!m.arm_due) {
+                    continue;
+                }
+                for (uint32_t mi = 0; mi < m.n_mon; mi++) {
+                    mme_monitors_armed_.insert(m.mon[mi].id);
+                }
+            }
         }
         if (timing) {
             scal_pass_timing_add_unit(
@@ -7691,19 +7726,16 @@ class hlthunk_launcher final : public launcher {
         std::vector<uint64_t> pass_store_words = std::move(pass_cache_words_);
         pass_cache_key_                        = 0;
         pass_cache_words_.clear();
-        // h1357: capture this pass's merged MME, and take ownership of it, before
-        // the submit consumes the live members. The store site runs after the
-        // submit, so it reads this cursor. Taking ownership here also means a
-        // flush that fails below abandons the dispatch instead of folding it into
-        // a later pass at the wrong anchor.
-        pass_cache_mme_cur_ = {};
-        if (pending_mme_valid_) {
-            pass_cache_mme_cur_.present      = true;
-            pass_cache_mme_cur_.raw          = pending_mme_raw_;
-            pass_cache_mme_cur_.after_chunks = pending_mme_after_chunks_;
-            pass_cache_mme_cur_.cb0          = std::move(pending_mme_cb0_);
-            pass_cache_mme_cur_.cb1          = std::move(pending_mme_cb1_);
-            clear_pending_mme();
+        // h1357/h1391: capture this pass's merged MME records, and take
+        // ownership of them, before the submit consumes the live members. The
+        // store site runs after the submit, so it reads this cursor. Taking
+        // ownership here also means a flush that fails below abandons the
+        // dispatches instead of folding them into a later pass at the wrong
+        // anchors. The full ordered vector is moved.
+        pass_cache_mme_cur_.clear();
+        if (!pending_mme_.empty()) {
+            pass_cache_mme_cur_ = std::move(pending_mme_);
+            pending_mme_.clear();
         }
         if (batch_chunks_.empty()) {
             return 0;
@@ -8447,10 +8479,11 @@ class hlthunk_launcher final : public launcher {
             sp.prefixed_at = batch_prefixed_at_;                // h1326: the prefix layout, for a replay's key
             sp.ranges      = std::move(pass_cache_ranges_cur_);
             sp.words       = std::move(pass_cache_words_cur_);  // h1294: replay waits these
-            // h1357: this pass's merged MME, if it carried one (captured by
-            // batch_flush before the submit). The cursor never outlives the pass.
-            sp.mme              = std::move(pass_cache_mme_cur_);
-            pass_cache_mme_cur_ = {};
+            // h1357/h1391: this pass's merged MME records, if it carried any
+            // (captured by batch_flush before the submit). The cursor never
+            // outlives the pass; the full ordered vector is stored.
+            sp.mmes              = std::move(pass_cache_mme_cur_);
+            pass_cache_mme_cur_.clear();
             pass_cache_stage_.push_back(std::move(sp));
             pass_cache_ranges_cur_.clear();
             pass_cache_words_cur_.clear();
@@ -8465,12 +8498,18 @@ class hlthunk_launcher final : public launcher {
                     // out of the table (counted as not stored) rather than wait
                     // on the wrong words; the graph itself still ran.
                     g_l10.caps++;
-                } else if (!pass_cache_mme_storable()) {
-                    // h1357: an MME-bearing graph a replay cannot reproduce
-                    // exactly (depth > 1, a non-vendor_init form, or a malformed
-                    // record). Counted with the not-stored refusals; the graph
-                    // itself still ran.
+                } else if (const char * mme_refusal = pass_cache_mme_storable_reason()) {
+                    // h1357/h1391: an MME-bearing graph a replay cannot
+                    // reproduce exactly (depth > 1, a non-vendor_init form, a
+                    // malformed/incomplete record, or anchors out of order).
+                    // Counted with the not-stored refusals; refused by name
+                    // (once per distinct reason) so a strip MME is never
+                    // silently dropped; the graph itself still ran.
                     g_l10.caps++;
+                    if (pass_cache_mme_refusal_logged_ != mme_refusal) {
+                        pass_cache_mme_refusal_logged_ = mme_refusal;
+                        GGML_LOG_WARN("ggml-gaudi: pass-cache: MME-bearing graph refused: %s\n", mme_refusal);
+                    }
                 } else {
                     const bool                 multi_pass = pass_cache_stage_.size() > 1;
                     prepared_pass_table::entry e;
@@ -8917,7 +8956,7 @@ class hlthunk_launcher final : public launcher {
     std::vector<batch_word>                pass_cache_words_cur_;  // h1294: words of the pass being staged
     // h1357: the merged MME the pass being flushed carries, captured from the
     // live pending members before the submit and moved into the staged pass.
-    prepared_pass_table::mme_record        pass_cache_mme_cur_;
+    std::vector<prepared_pass_table::mme_record> pass_cache_mme_cur_;
     bool                                   pass_cache_stage_eligible_ = false;
     uint64_t                               pass_cache_gen_first_      = 0;
     uint64_t                               pass_cache_base_first_     = 0;

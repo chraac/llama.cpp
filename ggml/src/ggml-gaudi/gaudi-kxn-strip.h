@@ -1,0 +1,255 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+
+// gaudi-kxn-strip.h — h1392: the Q4_0 multi-token KxN on-the-fly strip route
+// (GGML_GAUDI_Q4_KXN, opt-in). Header-only, pure, no environment reads, so the
+// host tests exercise the exact strip decomposition and the exact guard order
+// the dispatch seam (mme_mul_mat_kxn_claim in gaudi-ops.cpp) runs before any
+// side effect.
+//
+// The route dequantizes the weight N output rows per strip into a scratch f16
+// plane in the MME `ab` B sense ({rows, K}, dim0 = rows fastest) and runs one
+// serial K=1 strip pass per strip (dequant -> MME -> strip store -> flush):
+//   strip i : row0 = i * 4096, rows = min(4096, n - row0)
+// Every strip must satisfy rows % 128 == 0 (the dequant body's 128-row vector
+// store) and row0 % 512 == 0 (the blk128 plane's 512-row item base), so n must
+// be a 128-row multiple and the tail (n % 4096) a 128-row multiple. A 27B
+// shape (n = 17408) is 4 x 4096 + 1024.
+
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+namespace ggml::gaudi {
+
+inline constexpr uint32_t kKxnStripRows          = 4096u;
+inline constexpr uint32_t kKxnStripDequantParts  = 24u;  // the dequant body fills all 24 TPCs
+inline constexpr uint32_t kKxnStripScratchASlot  = 20u;  // A f32->f16, {K, n_tok}
+inline constexpr uint32_t kKxnStripScratchBSlot  = 21u;  // one strip's f16 B, {rows, K}
+inline constexpr uint32_t kKxnStripScratchCSlot  = 22u;  // one strip's fp16 C, {rows, n_tok}
+
+struct kxn_strip {
+    uint32_t row0 = 0;
+    uint32_t rows = 0;
+};
+
+// Decompose n output rows into kKxnStripRows strips plus a tail of n % 4096
+// when nonzero. Refused (returns false and leaves `out` empty) unless n > 0,
+// n % 128 == 0, and every strip's rows % 128 == 0 and row0 % 512 == 0.
+inline bool kxn_strip_decompose(uint32_t n, std::vector<kxn_strip> & out) {
+    out.clear();
+    if (n == 0 || (n % 128u) != 0) {
+        return false;
+    }
+    uint32_t row0 = 0;
+    while (row0 < n) {
+        const uint32_t rem  = n - row0;
+        const uint32_t rows = rem > kKxnStripRows ? kKxnStripRows : rem;
+        if ((rows % 128u) != 0 || (row0 % 512u) != 0) {
+            out.clear();
+            return false;
+        }
+        out.push_back({ row0, rows });
+        row0 += rows;
+    }
+    return !out.empty();
+}
+
+// The refusal names, in the exact order the guards are checked.
+enum class kxn_refusal : uint8_t {
+    ok = 0,
+    knob_off,
+    n_tok_le_1,
+    weight_type,
+    bf16_seam,
+    dst_type,
+    not_real_device,
+    bad_shape,
+    x_type,
+    weight_not_contiguous,
+    weight_not_device,
+    tpc_ineligible,
+    strips_invalid,
+    layout_overflow,
+    not_one_activation,
+    strip_not_one_activation,
+    weight_not_worth_it,
+    mme_mul_mat_off,
+    mme_in_pass_off,
+    mme_in_pass_not_ready,
+    mme_not_fenced,
+    no_blk128_planes,
+};
+
+inline const char * kxn_refusal_name(kxn_refusal r) {
+    switch (r) {
+        case kxn_refusal::ok:
+            return "ok";
+        case kxn_refusal::knob_off:
+            return "knob off";
+        case kxn_refusal::n_tok_le_1:
+            return "n_tok <= 1";
+        case kxn_refusal::weight_type:
+            return "weight is not Q4_0";
+        case kxn_refusal::bf16_seam:
+            return "bf16 seam (the strip is fp16)";
+        case kxn_refusal::dst_type:
+            return "dst is not contiguous f32";
+        case kxn_refusal::not_real_device:
+            return "not a real device";
+        case kxn_refusal::bad_shape:
+            return "bad fd/shape";
+        case kxn_refusal::x_type:
+            return "activation is not contiguous f32";
+        case kxn_refusal::weight_not_contiguous:
+            return "weight is not contiguous";
+        case kxn_refusal::weight_not_device:
+            return "weight is not on a device buffer";
+        case kxn_refusal::tpc_ineligible:
+            return "shape is not blk128-dequant eligible";
+        case kxn_refusal::strips_invalid:
+            return "strip decomposition invalid";
+        case kxn_refusal::layout_overflow:
+            return "blk128 plane layout overflows 32-bit dims";
+        case kxn_refusal::not_one_activation:
+            return "shape is not one MME activation";
+        case kxn_refusal::strip_not_one_activation:
+            return "a strip shape is not one MME activation";
+        case kxn_refusal::weight_not_worth_it:
+            return "weight below the MME worth-it gate";
+        case kxn_refusal::mme_mul_mat_off:
+            return "MME MUL_MAT knob off";
+        case kxn_refusal::mme_in_pass_off:
+            return "MME IN_PASS knob off";
+        case kxn_refusal::mme_in_pass_not_ready:
+            return "in-pass MME mode not ready";
+        case kxn_refusal::mme_not_fenced:
+            return "MME CBs are unfenced";
+        case kxn_refusal::no_blk128_planes:
+            return "blk128 q/d planes are not materialised";
+    }
+    return "unknown";
+}
+
+// Every guard input is a pure read taken by the dispatch seam BEFORE its first
+// side effect (no scratch_slot, no flush_pass, no cast, no submit).
+struct kxn_guard_inputs {
+    uint32_t n             = 0;      // weight output rows
+    uint32_t k             = 0;      // contraction dim
+    bool     knob_on       = false;  // GGML_GAUDI_Q4_KXN (ops_knobs, read once)
+    bool     n_tok_gt_1    = true;
+    bool     weight_q4_0   = true;
+    bool     seam_fp16     = true;
+    bool     dst_f32_contig = true;
+    bool     real_device   = true;
+    bool     fd_and_shape  = true;
+    bool     x_f32_contig  = true;
+    bool     w_contig      = true;
+    bool     w_device_buffer = true;
+    bool     tpc_eligible  = true;
+    bool     strips_valid  = true;
+    bool     one_activation = true;
+    bool     strip_plans_ok = true;
+    bool     worth_it      = true;
+    bool     mme_mul_mat   = true;
+    bool     mme_in_pass   = true;
+    bool     in_pass_ready = true;
+    bool     buffers_fenced = true;
+    bool     blk128_planes = true;
+};
+
+inline kxn_refusal kxn_claim_guards(const kxn_guard_inputs & g) {
+    if (!g.knob_on) {
+        return kxn_refusal::knob_off;
+    }
+    if (!g.n_tok_gt_1) {
+        return kxn_refusal::n_tok_le_1;
+    }
+    if (!g.weight_q4_0) {
+        return kxn_refusal::weight_type;
+    }
+    if (!g.seam_fp16) {
+        return kxn_refusal::bf16_seam;
+    }
+    if (!g.dst_f32_contig) {
+        return kxn_refusal::dst_type;
+    }
+    if (!g.real_device) {
+        return kxn_refusal::not_real_device;
+    }
+    if (!g.fd_and_shape) {
+        return kxn_refusal::bad_shape;
+    }
+    if (!g.x_f32_contig) {
+        return kxn_refusal::x_type;
+    }
+    if (!g.w_contig) {
+        return kxn_refusal::weight_not_contiguous;
+    }
+    if (!g.w_device_buffer) {
+        return kxn_refusal::weight_not_device;
+    }
+    if (!g.tpc_eligible) {
+        return kxn_refusal::tpc_ineligible;
+    }
+    if (!g.strips_valid) {
+        return kxn_refusal::strips_invalid;
+    }
+    if (g.n == 0 || g.k == 0 || (g.k % 32u) != 0) {
+        return kxn_refusal::layout_overflow;
+    }
+    {
+        const uint64_t n_pad   = ((uint64_t) g.n + 511u) / 512u * 512u;
+        const uint64_t q_bytes = (n_pad / 512u) * (uint64_t) (g.k / 32u) * 8192u;
+        if (q_bytes == 0 || q_bytes > 0xFFFFFFFFull) {
+            return kxn_refusal::layout_overflow;
+        }
+    }
+    if (!g.one_activation) {
+        return kxn_refusal::not_one_activation;
+    }
+    if (!g.strip_plans_ok) {
+        return kxn_refusal::strip_not_one_activation;
+    }
+    if (!g.worth_it) {
+        return kxn_refusal::weight_not_worth_it;
+    }
+    if (!g.mme_mul_mat) {
+        return kxn_refusal::mme_mul_mat_off;
+    }
+    if (!g.mme_in_pass) {
+        return kxn_refusal::mme_in_pass_off;
+    }
+    if (!g.in_pass_ready) {
+        return kxn_refusal::mme_in_pass_not_ready;
+    }
+    if (!g.buffers_fenced) {
+        return kxn_refusal::mme_not_fenced;
+    }
+    if (!g.blk128_planes) {
+        return kxn_refusal::no_blk128_planes;
+    }
+    return kxn_refusal::ok;
+}
+
+}  // namespace ggml::gaudi

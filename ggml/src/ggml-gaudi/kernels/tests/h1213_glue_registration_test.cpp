@@ -16,6 +16,7 @@
 // enum-only SimHarness cannot express their arity. They stay card-only by
 // design (see elf_manifest.cmake's exclusion note).
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -218,6 +219,122 @@ void expect_distinct(const char * name, uint32_t id, setup_fn setup,
     }
 }
 
+// h1391 Item 2: execute the registered ggml_cast_f16_to_f32 body as the
+// strip-store contract. The widen reads/writes through EACH operand's own
+// descriptor, so no new ELF is needed for an MME strip's C -> full-N f32 dst:
+//   src {64, nb, n_tok} f16, strides {1, 64, strip_n}  (strip C, token stride strip_n)
+//   dst {64, nb, n_tok} f32, strides {1, 64, N}, base = dst + row0 floats
+// Element (r, tok) must land at dst[tok*N + row0 + r] bit-exact (the exact
+// f16 -> f32 widening) and no element outside the strip's rows may be written.
+// SIM_PLANT_REF=1 flips one expected bit: the test must then fail.
+void run_strip_store_case(uint32_t strip_n, uint32_t row0, uint32_t N, uint32_t n_tok) {
+    const uint32_t nb           = strip_n / 64u;
+    const size_t   dense_floats = (size_t) strip_n * n_tok;
+    const size_t   total_floats = (size_t) N * n_tok + 64;  // + trailing guard
+    const size_t   slack_bytes  = (total_floats - dense_floats) * sizeof(float);
+    const uint32_t sentinel     = 0xA5A5A5A5u;  // no f16->f32 bit pattern ends thus
+
+    SimTensor src({64, nb, n_tok}, DATA_F16, 256);  // slack: a discarded 128-lane line over-read
+    SimTensor dst({64, nb, n_tok}, DATA_F32, slack_bytes);
+
+    static const uint16_t edge[16] = {
+        0x0000, 0x8000, 0x0001, 0x8001, 0x03FF, 0x83FF, 0x0400, 0x8400,
+        0x3C00, 0xBC00, 0x3555, 0xB555, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00
+    };
+    const uint32_t seed = 0x53545250u ^ strip_n ^ (row0 << 8) ^ n_tok;
+    for (size_t i = 0; i < dense_floats; i++) {
+        const uint32_t x = (uint32_t) (i + 1) * 2654435761u ^ (seed + 1u) * 2246822519u;
+        uint16_t       h = 0;
+        if ((x & 7u) == 0u) {
+            h = edge[(x >> 3) & 15u];
+        } else {
+            const uint16_t sign = (uint16_t) ((x >> 16) & 0x8000u);
+            const uint16_t expo = (uint16_t) ((x >> 10) % 31u);
+            h                   = (uint16_t) (sign | (expo << 10) | (x & 0x3FFu));
+        }
+        src.f16()[i] = h;
+    }
+    memset(dst.data.data(), 0xA5, dst.data.size());
+
+    SimHarness h;
+    h.in_defs.inputTensorNr = 1;
+    h.load_tensor(&h.in_defs.inputTensors[0], src);
+    h.in_defs.outputTensorNr = 1;
+    h.load_tensor(&h.in_defs.outputTensors[0], dst);
+
+    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_CAST_F16_TO_F32), GLUE_SUCCESS)
+        << "instantiate failed for cast_f16_to_f32";
+
+    std::vector<tpc_tests::TensorDesc2> descs = { src.descriptor(), dst.descriptor() };
+    descs[0].dimDescriptors[0].size   = 64;
+    descs[0].dimDescriptors[0].stride = 1;
+    descs[0].dimDescriptors[1].size   = nb;
+    descs[0].dimDescriptors[1].stride = 64;
+    descs[0].dimDescriptors[2].size   = n_tok;
+    descs[0].dimDescriptors[2].stride = strip_n;
+    descs[1].baseAddrUnion.baseAddr   = (uint64_t) (dst.f32() + row0);
+    descs[1].dimDescriptors[0].size   = 64;
+    descs[1].dimDescriptors[0].stride = 1;
+    descs[1].dimDescriptors[1].size   = nb;
+    descs[1].dimDescriptors[1].stride = 64;
+    descs[1].dimDescriptors[2].size   = n_tok;
+    descs[1].dimDescriptors[2].stride = N;
+    h.run(descs);
+
+    const bool plant = plant_ref();
+    if (plant) {
+        printf("SIM_PLANT_REF=1: reference is planted\n");
+    }
+    auto count_mismatches = [&](bool flip, uint64_t & bad, uint64_t & outside_bad) {
+        bad         = 0;
+        outside_bad = 0;
+        for (uint32_t tok = 0; tok < n_tok; tok++) {
+            for (uint32_t r = 0; r < N; r++) {
+                const size_t idx = (size_t) tok * N + r;
+                uint32_t     got = 0;
+                memcpy(&got, &dst.f32()[idx], sizeof(got));
+                if (r >= row0 && r < row0 + strip_n) {
+                    const uint16_t hv   = src.f16()[(size_t) tok * strip_n + (r - row0)];
+                    const float    wf   = f16_bits_to_f32(hv);
+                    uint32_t       want = 0;
+                    memcpy(&want, &wf, sizeof(want));
+                    if (flip && tok == 0 && r == row0) {
+                        want ^= 1u;
+                    }
+                    if (got != want) {
+                        if (bad < 8 && !flip) {
+                            printf("  strip_n=%u row0=%u N=%u n_tok=%u tok=%u r=%u: got 0x%08x want 0x%08x\n",
+                                   strip_n, row0, N, n_tok, tok, r, got, want);
+                        }
+                        bad++;
+                    }
+                } else if (got != sentinel) {
+                    outside_bad++;
+                }
+            }
+        }
+        for (size_t i = (size_t) N * n_tok; i < total_floats; i++) {
+            uint32_t got = 0;
+            memcpy(&got, &dst.f32()[i], sizeof(got));
+            if (got != sentinel) {
+                outside_bad++;
+            }
+        }
+    };
+    uint64_t bad = 0, outside_bad = 0;
+    count_mismatches(plant, bad, outside_bad);
+    uint64_t bite_bad = 0, bite_outside = 0;
+    count_mismatches(true, bite_bad, bite_outside);  // the comparator must bite
+    printf("[cast_f16_to_f32 strip twin] strip_n=%u row0=%u N=%u n_tok=%u: compared %llu elements, "
+           "mismatches %llu, outside_bad %llu\n",
+           strip_n, row0, N, n_tok, (unsigned long long) dense_floats,
+           (unsigned long long) bad, (unsigned long long) outside_bad);
+    EXPECT_GT(bite_bad, 0u) << "the comparator does not bite on a flipped expected bit";
+    EXPECT_EQ(bite_outside, 0u);
+    ASSERT_EQ(bad, 0u);
+    ASSERT_EQ(outside_bad, 0u);
+}
+
 }  // namespace
 
 TEST(H1213GlueRegistration, CastsAreRegistered) {
@@ -256,4 +373,15 @@ TEST(H1213GlueRegistration, GuPairsAreRegistered) {
                     setup_gu_q4, GGML_GAUDI2_KERNEL_GEMV_Q4_0, setup_q4);
     expect_distinct("gemv_q8_0_lanes_gu", GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU,
                     setup_gu_q8, GGML_GAUDI2_KERNEL_GEMV_Q8_0, setup_q8);
+}
+
+// h1391 Item 2: the strip-store descriptor contract (see run_strip_store_case).
+TEST(H1213GlueRegistration, CastF16ToF32StridedStripStore) {
+    // the 27B down-projection shape at n_tok = 2: first, a middle and the tail strip
+    run_strip_store_case(4096, 0, 17408, 2);
+    run_strip_store_case(4096, 4096, 17408, 2);
+    run_strip_store_case(1024, 16384, 17408, 2);
+    // an odd N (not a 64/nb multiple) and a 3-token batch: proves the token
+    // stride is the descriptor's N, not a dense product
+    run_strip_store_case(256, 64, 1000, 3);
 }

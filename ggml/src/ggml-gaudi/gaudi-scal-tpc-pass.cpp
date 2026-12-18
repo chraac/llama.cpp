@@ -204,49 +204,89 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         }
     }
 
-    // ---- h1337 Item 0/1: ONE program, TWO engine groups ---------------------
-    // A pass that carries an MME dispatch builds ONE scheduler program holding
-    // the TPC lists (padding-only end, the card-proven mixed form) and the MME
-    // list (dynamic shell + the two-engine static pair). It is the mixed form
-    // of mme-code-research.md §11.206 `c1_sram`, reduced to one program:
+    // ---- h1337 Item 0/1, h1391: ONE program, K MME records ---------------
+    // A pass that carries one or more MME dispatches builds ONE scheduler
+    // program holding the TPC lists and one MME list pair per record (dynamic
+    // shell + the two-engine static pair, 768 B each). It is the mixed form of
+    // mme-code-research.md §11.206 `c1_sram`, reduced to one program:
     //
-    //   UPDATE_RECIPE_BASE_V2 {MME, bases {0,2}}      24 B
-    //   UPDATE_RECIPE_BASE_V2 {TPC, base  0   }       16 B
-    //   sched NOP                                      8 B
-    //   ALLOC_BARRIER_V2 {MME, TPC}, target 30        12 B
-    //   TPC dispatch(es) + the MME dispatch           12 B each
-    //   DISPATCH_BARRIER {MME, TPC}                    8 B
+    //   UPDATE_RECIPE_BASE_V2 {MME, record 0 bases {0,2}}        24 B
+    //   [per later record with a different base/index: 24 B at its anchor]
+    //   UPDATE_RECIPE_BASE_V2 {TPC, base  0   }                  16 B
+    //   sched NOP                                                 8 B
+    //   ALLOC_BARRIER_V2 {MME, TPC}, target 30 (launch bracket)  12 B
+    //   [resets of every record, then arm words of every record] 12 B each
+    //   TPC dispatch(es) + one MME dispatch per record           12 B each
+    //   DISPATCH_BARRIER {MME, TPC} (launch bracket)               8 B
     //
-    // The MME dispatch sits at o.mme.after_chunks: a list boundary is forced at
-    // that chunk so the chunks the claim queued AFTER the dispatch (its widen
-    // and trim) land in a later list than its cast. No data-dependency packet
-    // is added between the cast and the MME (that is h1337 Items 2-3); the
-    // launch's alloc barrier only waits for the PREVIOUS dispatch to be over.
-    // The TPC-only path never reaches this block, so its bytes are unchanged.
-    if (o.mme.present) {
-        if (o.mme.static_chunks != 2 || o.mme.cb_size == 0 || o.mme.recipe_base_va == 0 ||
-            o.mme.recipe_base_index > 7) {
-            return refuse(err,
-                          "mme list: incomplete dispatch (needs 2 static chunks, a CB size, a recipe base and "
-                          "a 0..7 base index)");
+    // Record r's dispatch sits at its own `after_chunks` anchor: a list
+    // boundary is forced at every anchor so the chunks a record's cast queued
+    // before it land in earlier lists than its widen/trim. The dependency per
+    // record is the h1337/h1364 chain: the record's own cast SOB, cast monitors,
+    // MME SOB and MME monitor (disjoint objects per record, see gaudi-launch.h),
+    // emitted as the record's reset/arm LBWs at the program head. For K=1 the
+    // bytes are exactly the pre-h1391 program. K>1 must fit the one 256-B
+    // scheduler chunk; the canonical two-strip program with per-record
+    // resets/arms is 264 B and refuses by name (the fallback is
+    // gaudi_launcher_strip_per_pass_flush, gaudi-launch.h). The TPC-only path
+    // never reaches this block, so its bytes are unchanged.
+    if (!o.mmes.empty()) {
+        const uint32_t k_mme = (uint32_t) o.mmes.size();
+        for (uint32_t r = 0; r < k_mme; r++) {
+            const scal_pass_mme & m = o.mmes[r];
+            if (m.static_chunks != 2 || m.cb_size == 0 || m.recipe_base_va == 0 || m.recipe_base_index > 7) {
+                if (k_mme == 1) {
+                    return refuse(err,
+                                  "mme list: incomplete dispatch (needs 2 static chunks, a CB size, a recipe base and "
+                                  "a 0..7 base index)");
+                }
+                return refusef(err,
+                               "mme list %u: incomplete dispatch (needs 2 static chunks, a CB size, a recipe base and "
+                               "a 0..7 base index)",
+                               r);
+            }
+            if (m.after_chunks > n) {
+                if (k_mme == 1) {
+                    return refusef(err, "mme list: anchor %u is past the pass's %zu chunks", m.after_chunks, n);
+                }
+                return refusef(err, "mme list %u: anchor %u is past the pass's %zu chunks", r, m.after_chunks, n);
+            }
+            if (m.n_reset > scal_pass_mme::mme_max_lbw || m.n_arm > scal_pass_mme::mme_max_lbw ||
+                m.n_mon > scal_pass_mme::mme_max_lbw) {
+                return refusef(err, "mme list %u: too many LBW writes/monitors (max %u each)", r,
+                               scal_pass_mme::mme_max_lbw);
+            }
+            if ((m.mme_req & ~GAUDI_MME_REQ_KNOWN_MASK) != 0) {
+                return refusef(err, "mme list %u: unknown requirement bits 0x%x", r, m.mme_req);
+            }
+            if (r > 0 && m.after_chunks < o.mmes[r - 1].after_chunks) {
+                return refusef(err, "mme list %u: anchors are not in non-decreasing order (%u after %u)", r,
+                               m.after_chunks, o.mmes[r - 1].after_chunks);
+            }
         }
         if (o.rounding != scal_pass_rounding::split) {
             return refuse(err, "mme list: the merged program supports the split rounding only");
         }
-        if (o.mme.after_chunks > n) {
-            return refusef(err, "mme list: anchor %u is past the pass's %zu chunks", o.mme.after_chunks, n);
-        }
 
         // Grouping: today's split rule, plus a forced list boundary exactly at
-        // the MME anchor. The chunk at the anchor (the first chunk queued after
-        // the MME) always opens a new list, even when its engine did not repeat.
+        // every record's anchor. The chunk at an anchor (the first chunk queued
+        // after that MME) always opens a new list, even when its engine did not
+        // repeat.
         std::vector<uint32_t> list_of(n);
         {
             uint32_t nl   = 0;
             uint32_t mask = 0;
             for (size_t i = 0; i < n; i++) {
-                const uint32_t bit    = 1u << tpc[i];
-                const bool     anchor = (i == o.mme.after_chunks && i != 0);
+                const uint32_t bit = 1u << tpc[i];
+                bool           anchor = false;
+                if (i != 0) {
+                    for (uint32_t r = 0; r < k_mme; r++) {
+                        if (o.mmes[r].after_chunks == i) {
+                            anchor = true;
+                            break;
+                        }
+                    }
+                }
                 if (i != 0 && ((mask & bit) != 0 || anchor)) {
                     nl++;
                     mask = 0;
@@ -255,8 +295,12 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                 mask |= bit;
             }
         }
-        const uint32_t n_tpc_lists = n == 0 ? 0 : list_of[n - 1] + 1;
-        const uint32_t anchor_list = o.mme.after_chunks < n ? list_of[o.mme.after_chunks] : n_tpc_lists;
+        const uint32_t        n_tpc_lists = n == 0 ? 0 : list_of[n - 1] + 1;
+        std::vector<uint32_t> anchor_list(k_mme);
+        for (uint32_t r = 0; r < k_mme; r++) {
+            anchor_list[r] =
+                o.mmes[r].after_chunks < n ? list_of[o.mmes[r].after_chunks] : n_tpc_lists;
+        }
 
         // h1337 leg 4: the merged branch honours the caller's bracket exactly as
         // the TPC-only path does. `none` (the pass default) is barrier-less: the
@@ -278,36 +322,78 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             launch_bracket ? (SCAL_PASS_ALLOC_BARRIER_BYTES + SCAL_PASS_MME_DISPATCH_BARRIER_BYTES) : 0u;
 
         const uint32_t tpc_update_bytes = o.skip_recipe_base_update ? 0u : SCAL_PASS_UPDATE_BYTES;
+        // h1391: how many MME recipe-base updates the program carries beyond the
+        // header's one? Every record whose base/index differs from the active one
+        // gets its own update immediately before its dispatch.
+        uint32_t mme_updates = 1;
+        {
+            uint64_t active_base = o.mmes[0].recipe_base_va;
+            uint32_t active_idx  = o.mmes[0].recipe_base_index;
+            for (uint32_t r = 1; r < k_mme; r++) {
+                if (o.mmes[r].recipe_base_va != active_base || o.mmes[r].recipe_base_index != active_idx) {
+                    mme_updates++;
+                    active_base = o.mmes[r].recipe_base_va;
+                    active_idx  = o.mmes[r].recipe_base_index;
+                }
+            }
+        }
+        const uint32_t extra_mme_updates      = mme_updates - 1u;
+        const uint64_t extra_mme_update_bytes = (uint64_t) extra_mme_updates * SCAL_PASS_MME_UPDATE_BYTES;
         // h1337 Item 3: the per-op LBW writes (object resets, then arm words) sit
         // after the header (and the launch's alloc barrier when bracketed) and
-        // before every dispatch.
-        const uint64_t lbw_bytes = (uint64_t) (o.mme.n_reset + o.mme.n_arm) * SCAL_PASS_LBW_WRITE_BYTES;
+        // before every dispatch. h1391: one record's resets/arms per record, all
+        // resets then all arms (record order) so K=1 is byte-identical.
+        uint64_t lbw_bytes = 0;
+        for (uint32_t r = 0; r < k_mme; r++) {
+            lbw_bytes += (uint64_t) (o.mmes[r].n_reset + o.mmes[r].n_arm) * SCAL_PASS_LBW_WRITE_BYTES;
+        }
         const uint64_t prog_bytes =
-            (uint64_t) SCAL_PASS_MME_UPDATE_BYTES + (uint64_t) tpc_update_bytes + (uint64_t) SCAL_PASS_NOP_BYTES +
-            (uint64_t) launch_extra_bytes + lbw_bytes +
-            (uint64_t) SCAL_PASS_DISPATCH_BYTES * ((uint64_t) n_tpc_lists + 1u);
+            (uint64_t) SCAL_PASS_MME_UPDATE_BYTES + extra_mme_update_bytes + (uint64_t) tpc_update_bytes +
+            (uint64_t) SCAL_PASS_NOP_BYTES + (uint64_t) launch_extra_bytes + lbw_bytes +
+            (uint64_t) SCAL_PASS_DISPATCH_BYTES * ((uint64_t) n_tpc_lists + k_mme);
         if (prog_bytes > SCAL_PASS_PROGRAM_LIMIT) {
+            const uint64_t fixed =
+                (uint64_t) SCAL_PASS_MME_UPDATE_BYTES + extra_mme_update_bytes + (uint64_t) tpc_update_bytes +
+                (uint64_t) SCAL_PASS_NOP_BYTES + (uint64_t) launch_extra_bytes + lbw_bytes;
+            const uint64_t max_disp =
+                SCAL_PASS_PROGRAM_LIMIT > fixed
+                    ? ((uint64_t) SCAL_PASS_PROGRAM_LIMIT - fixed) / SCAL_PASS_DISPATCH_BYTES
+                    : 0;
+            if (k_mme == 1) {
+                const uint64_t lbw1 = (uint64_t) (o.mmes[0].n_reset + o.mmes[0].n_arm);
+                return refusef(err,
+                               "mme list: %u TPC lists + 1 MME dispatch + %llu LBW -> scheduler program %llu B exceeds "
+                               "one %u-B chunk (at most %llu dispatches; a program that spans two chunks faults the "
+                               "card)",
+                               n_tpc_lists, (unsigned long long) lbw1, (unsigned long long) prog_bytes,
+                               SCAL_PASS_PROGRAM_LIMIT, (unsigned long long) max_disp);
+            }
             return refusef(err,
-                           "mme list: %u TPC lists + 1 MME dispatch + %u LBW -> scheduler program %llu B exceeds "
-                           "one %u-B chunk (at most %u dispatches; a program that spans two chunks faults the card)",
-                           n_tpc_lists, o.mme.n_reset + o.mme.n_arm, (unsigned long long) prog_bytes,
-                           SCAL_PASS_PROGRAM_LIMIT,
-                           (SCAL_PASS_PROGRAM_LIMIT - SCAL_PASS_MME_UPDATE_BYTES - tpc_update_bytes -
-                            SCAL_PASS_NOP_BYTES - launch_extra_bytes - lbw_bytes) / SCAL_PASS_DISPATCH_BYTES);
+                           "mme list: %u TPC lists + %u MME dispatches + %llu LBW + %u extra recipe-base update(s) -> "
+                           "scheduler program %llu B exceeds one %u-B chunk (at most %llu dispatches; a program that "
+                           "spans two chunks faults the card)",
+                           n_tpc_lists, k_mme, (unsigned long long) (lbw_bytes / SCAL_PASS_LBW_WRITE_BYTES),
+                           extra_mme_updates, (unsigned long long) prog_bytes, SCAL_PASS_PROGRAM_LIMIT,
+                           (unsigned long long) max_disp);
         }
         if (prog_bytes > program_capacity) {
             return refusef(err, "mme list: scheduler program %llu B does not fit the caller's %u-B buffer",
                            (unsigned long long) prog_bytes, program_capacity);
         }
         const uint64_t area_bytes =
-            (uint64_t) n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES + SCAL_PASS_MME_PAIR_BYTES;
+            (uint64_t) n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES + (uint64_t) k_mme * SCAL_PASS_MME_PAIR_BYTES;
         if (area_bytes > list_area_bytes) {
+            if (k_mme == 1) {
+                return refusef(err,
+                               "mme list: %u TPC lists + the MME pair need %llu B but the list area holds %u B",
+                               n_tpc_lists, (unsigned long long) area_bytes, list_area_bytes);
+            }
             return refusef(err,
-                           "mme list: %u TPC lists + the MME pair need %llu B but the list area holds %u B",
-                           n_tpc_lists, (unsigned long long) area_bytes, list_area_bytes);
+                           "mme list: %u TPC lists + %u MME pairs need %llu B but the list area holds %u B",
+                           n_tpc_lists, k_mme, (unsigned long long) area_bytes, list_area_bytes);
         }
 
-        // Build every TPC list (padding-only end: the proven mixed form).
+        // Build every TPC list (switch/pad end chosen by the caller's options).
         uint32_t desc_total = 0;
         for (uint32_t l = 0; l < n_tpc_lists; l++) {
             uint8_t * dyn  = list_area + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES;
@@ -345,25 +431,33 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             }
             desc_total += nd;
         }
-        // The MME's own list pair, past the TPC lists: a 256-B dynamic shell and
-        // the two-engine static pair (chunk 0 -> base + cb_va_offset, chunk 1 ->
-        // +0x400), exactly the standalone claim's `build_static_pair_2chunk`.
-        uint8_t * mme_pair = list_area + (size_t) n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES;
-        if (ecb::build_dynamic_ecb_list_2chunk(mme_pair, SCAL_PASS_MME_PAIR_BYTES) == 0 ||
-            ecb::build_static_pair_2chunk(mme_pair + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                          SCAL_PASS_MME_PAIR_BYTES - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                          o.mme.cb_size, o.mme.recipe_base_index, o.mme.cb_va_offset,
-                                          ecb::kStaticDescV2Fw) == 0) {
-            return refuse(err, "mme list: MME list pair build failed");
+        // Each record's own MME list pair, past the TPC lists: a 256-B dynamic
+        // shell and the two-engine static pair (chunk 0 -> base + cb_va_offset,
+        // chunk 1 -> +0x400), exactly the standalone claim's
+        // `build_static_pair_2chunk`.
+        for (uint32_t r = 0; r < k_mme; r++) {
+            const scal_pass_mme & m        = o.mmes[r];
+            uint8_t *             mme_pair = list_area + (size_t) n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES +
+                                 (size_t) r * SCAL_PASS_MME_PAIR_BYTES;
+            if (ecb::build_dynamic_ecb_list_2chunk(mme_pair, SCAL_PASS_MME_PAIR_BYTES) == 0 ||
+                ecb::build_static_pair_2chunk(mme_pair + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                              SCAL_PASS_MME_PAIR_BYTES - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                              m.cb_size, m.recipe_base_index, m.cb_va_offset,
+                                              ecb::kStaticDescV2Fw) == 0) {
+                if (k_mme == 1) {
+                    return refuse(err, "mme list: MME list pair build failed");
+                }
+                return refusef(err, "mme list %u: MME list pair build failed", r);
+            }
         }
 
         // ---- emit the one program -------------------------------------------
         uint32_t w = 0;
         {
-            const uint64_t base      = o.mme.recipe_base_va;
-            const uint64_t addrs[2]  = { base, base };
-            const uint8_t  idx[2]    = { (uint8_t) o.mme.recipe_base_index, (uint8_t) RECIPE_IDX_DYNAMIC };
-            const uint8_t  grp[1]    = { (uint8_t) SCHED_GROUP_MME_COMPUTE };
+            const uint64_t base     = o.mmes[0].recipe_base_va;
+            const uint64_t addrs[2] = { base, base };
+            const uint8_t  idx[2]   = { (uint8_t) o.mmes[0].recipe_base_index, (uint8_t) RECIPE_IDX_DYNAMIC };
+            const uint8_t  grp[1]   = { (uint8_t) SCHED_GROUP_MME_COMPUTE };
             if (sched_write_update_recipe_base(program + w, addrs, idx, 2, 1, grp) != SCAL_PASS_MME_UPDATE_BYTES) {
                 return refuse(err, "mme list: MME recipe-base update build failed");
             }
@@ -387,15 +481,15 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         }
         if (launch_bracket) {
             ecb::alloc_barrier ab{};
-            ab.comp_group_index       = 0;  // compute_completion_queue0
-            ab.target_value           = SCAL_PASS_MME_BARRIER_TARGET;  // 30 = 5 (MME) + 25 (TPC)
-            ab.rel_so_set             = 1;  // vendor per-launch lifecycle (alloc+release in one packet)
-            ab.allocate_so_set        = 1;
-            ab.num_engine_group_type  = 2;
-            ab.engine_group_type[0]   = (uint8_t) SCHED_GROUP_MME_COMPUTE;
-            ab.engine_group_type[1]   = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
-            ab.degrade_mcid_count     = 1;
-            ab.discard_mcid_count     = 0;
+            ab.comp_group_index      = 0;  // compute_completion_queue0
+            ab.target_value          = SCAL_PASS_MME_BARRIER_TARGET;  // 30 = 5 (MME) + 25 (TPC)
+            ab.rel_so_set            = 1;  // vendor per-launch lifecycle
+            ab.allocate_so_set       = 1;
+            ab.num_engine_group_type = 2;
+            ab.engine_group_type[0]  = (uint8_t) SCHED_GROUP_MME_COMPUTE;
+            ab.engine_group_type[1]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+            ab.degrade_mcid_count    = 1;
+            ab.discard_mcid_count    = 0;
             if (ecb::build_alloc_barrier_v2(program + w, program_capacity - w, ab) != SCAL_PASS_ALLOC_BARRIER_BYTES) {
                 return refuse(err, "mme list: alloc barrier build failed");
             }
@@ -403,37 +497,66 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
         }
         // h1337 Item 3: object resets first (so the producer's +1 starts at 0),
         // then each monitor's arm word (re-armed every op — never assume it stays
-        // armed after it fires). Both are scheduler LBW_WRITEs, before the
-        // dispatches.
-        for (uint32_t i = 0; i < o.mme.n_reset; i++) {
-            const uint32_t nb = ecb::sched_write_lbw(program + w, program_capacity - w, o.mme.reset[i].addr,
-                                                     o.mme.reset[i].val);
-            if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
-                return refuse(err, "mme list: object-reset LBW build failed");
+        // armed after it fires). h1391: every record's resets, then every
+        // record's arms, each in record order.
+        for (uint32_t r = 0; r < k_mme; r++) {
+            const scal_pass_mme & m = o.mmes[r];
+            for (uint32_t i = 0; i < m.n_reset; i++) {
+                const uint32_t nb =
+                    ecb::sched_write_lbw(program + w, program_capacity - w, m.reset[i].addr, m.reset[i].val);
+                if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
+                    return refuse(err, "mme list: object-reset LBW build failed");
+                }
+                w += nb;
             }
-            w += nb;
         }
-        for (uint32_t i = 0; i < o.mme.n_arm; i++) {
-            const uint32_t nb = ecb::sched_write_lbw(program + w, program_capacity - w, o.mme.arm[i].addr,
-                                                     o.mme.arm[i].val);
-            if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
-                return refuse(err, "mme list: monitor re-arm LBW build failed");
+        for (uint32_t r = 0; r < k_mme; r++) {
+            const scal_pass_mme & m = o.mmes[r];
+            for (uint32_t i = 0; i < m.n_arm; i++) {
+                const uint32_t nb = ecb::sched_write_lbw(program + w, program_capacity - w, m.arm[i].addr, m.arm[i].val);
+                if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
+                    return refuse(err, "mme list: monitor re-arm LBW build failed");
+                }
+                w += nb;
             }
-            w += nb;
         }
-        const uint32_t mme_dyn_core = list_area_core_addr + n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES;
-        const auto     emit_mme_dispatch = [&]() {
+        uint64_t active_base = o.mmes[0].recipe_base_va;
+        uint32_t active_idx  = o.mmes[0].recipe_base_index;
+        const auto emit_record = [&](uint32_t r) -> bool {
+            const scal_pass_mme & m = o.mmes[r];
+            if (m.recipe_base_va != active_base || m.recipe_base_index != active_idx) {
+                const uint64_t base     = m.recipe_base_va;
+                const uint64_t addrs[2] = { base, base };
+                const uint8_t  idx[2]   = { (uint8_t) m.recipe_base_index, (uint8_t) RECIPE_IDX_DYNAMIC };
+                const uint8_t  grp[1]   = { (uint8_t) SCHED_GROUP_MME_COMPUTE };
+                if (w + SCAL_PASS_MME_UPDATE_BYTES > program_capacity ||
+                    sched_write_update_recipe_base(program + w, addrs, idx, 2, 1, grp) !=
+                        SCAL_PASS_MME_UPDATE_BYTES) {
+                    refuse(err, "mme list: MME recipe-base update build failed");
+                    return false;
+                }
+                w += SCAL_PASS_MME_UPDATE_BYTES;
+                active_base = m.recipe_base_va;
+                active_idx  = m.recipe_base_index;
+            }
+            const uint32_t mme_dyn_core =
+                list_area_core_addr + n_tpc_lists * SCAL_PASS_LIST_PAIR_BYTES + r * SCAL_PASS_MME_PAIR_BYTES;
             uint32_t * dw = reinterpret_cast<uint32_t *>(program + w);
             dw[0] = sched_dispatch_ecb_list_word0(SCHED_GROUP_MME_COMPUTE, /*ssc=*/true, /*sdc=*/true,
                                                   /*cmpt_stream_index=*/0, /*use_gc_nop=*/false);
             dw[1] = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
-                                                  o.mme.eng_offset_chunks * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+                                                  m.eng_offset_chunks * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
             dw[2] = sched_dispatch_ecb_list_word2_hi24(mme_dyn_core);
             w += SCAL_PASS_DISPATCH_BYTES;
+            return true;
         };
         for (uint32_t l = 0; l < n_tpc_lists; l++) {
-            if (l == anchor_list) {
-                emit_mme_dispatch();
+            for (uint32_t r = 0; r < k_mme; r++) {
+                if (anchor_list[r] == l) {
+                    if (!emit_record(r)) {
+                        return false;
+                    }
+                }
             }
             const uint32_t dyn_core = list_area_core_addr + l * SCAL_PASS_LIST_PAIR_BYTES;
             uint32_t *     dw       = reinterpret_cast<uint32_t *>(program + w);
@@ -443,8 +566,12 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             dw[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
             w += SCAL_PASS_DISPATCH_BYTES;
         }
-        if (anchor_list == n_tpc_lists) {
-            emit_mme_dispatch();
+        for (uint32_t r = 0; r < k_mme; r++) {
+            if (anchor_list[r] == n_tpc_lists) {
+                if (!emit_record(r)) {
+                    return false;
+                }
+            }
         }
         if (launch_bracket) {
             ecb::dispatch_barrier db{};
@@ -467,7 +594,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             for (uint32_t m = engines; m != 0; m &= m - 1) {
                 n_engines++;
             }
-            plan->n_lists               = n_tpc_lists + 1;  // dispatches (the MME is one)
+            plan->n_lists               = n_tpc_lists + k_mme;  // dispatches (one per record)
             plan->n_descriptors         = desc_total;
             plan->n_engines             = n_engines;
             plan->program_bytes         = w;
@@ -481,7 +608,7 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             plan->max_program_bytes     = w;
             plan->program_offset[0]     = 0;
             plan->program_size[0]       = w;
-            plan->program_dispatches[0] = n_tpc_lists + 1;
+            plan->program_dispatches[0] = n_tpc_lists + k_mme;
         }
         return true;
     }
@@ -1528,7 +1655,7 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // material folds the whole flag word in, so a cached list is only served
     // when every CB it references has the same prefix layout. No form is
     // special-cased here: the launcher only sets the bit under form 5.
-    bool       cache_active     = scal_list_cache_active(cfg.on, home) && !o.mme.present;
+    bool       cache_active     = scal_list_cache_active(cfg.on, home) && o.mmes.empty();
     // R8: the list home is split into one region per possible in-flight pass.
     // Depth 1 uses one slot at offset 0, so every address and staged byte is
     // exactly today's. Depth 2 alternates two slots by pass parity.
@@ -1877,18 +2004,31 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // BEFORE the first merged pass's program (program order). It writes config,
     // payload address and data (and the arm) once; each per-op program re-writes
     // the arm word for every monitor (an armed monitor is not assumed to stay
-    // armed). A build/submit failure refuses the pass by name.
-    if (o.mme.arm_due) {
+    // armed). A build/submit failure refuses the pass by name. h1391: one
+    // arming program per MME record that is due (each record owns its monitor
+    // triple; a K=1 pass emits exactly one, the shipped bytes).
+    for (size_t r = 0; r < o.mmes.size(); r++) {
+        const scal_pass_mme & m = o.mmes[r];
+        if (!m.arm_due) {
+            continue;
+        }
         uint8_t        arm_prog[256] = {};
-        const uint32_t an            = scal_tpc_pass_build_arm(o.mme.mon, o.mme.n_mon, arm_prog, sizeof(arm_prog));
+        const uint32_t an            = scal_tpc_pass_build_arm(m.mon, m.n_mon, arm_prog, sizeof(arm_prog));
         if (an == 0) {
-            return refuse(err, "mme list: one-time arming program build failed");
+            if (o.mmes.size() == 1) {
+                return refuse(err, "mme list: one-time arming program build failed");
+            }
+            return refusef(err, "mme list %zu: one-time arming program build failed", r);
         }
         std::string aerr;
         const bool  aok = route == scal_pass_route::vendor ? ss->submit_vendor_program(arm_prog, an, &aerr)
                                                            : ss->submit_packet(arm_prog, an, &aerr);
         if (!aok) {
-            return refusef(err, "mme list: one-time arming submit failed: %s",
+            if (o.mmes.size() == 1) {
+                return refusef(err, "mme list: one-time arming submit failed: %s",
+                               aerr.empty() ? "(no reason reported)" : aerr.c_str());
+            }
+            return refusef(err, "mme list %zu: one-time arming submit failed: %s", r,
                            aerr.empty() ? "(no reason reported)" : aerr.c_str());
         }
     }

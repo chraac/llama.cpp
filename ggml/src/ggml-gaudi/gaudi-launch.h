@@ -503,6 +503,64 @@ class launcher {
 };
 
 // ---------------------------------------------------------------------------
+// h1391 — multiple MME records in one merged pass (the KxN strip apparatus).
+//
+// A pass may carry K MME dispatches, each with its own QMAN CB pair, its own
+// TPC-chunk anchor and its own producer/consumer chain. The chain is the proven
+// h1337/h1364 one (cast adds 1 into the cast SOB -> cast monitors credit the two
+// MME QMAN fence registers -> the fenced MME CB waits; the MME adds 2 into the
+// MME SOB -> the MME monitor credits the widen engine's fence register),
+// replicated per record with DISJOINT objects so two records never share a
+// producer/consumer counter or race:
+//   record i: cast SOB = gaudi_mme_sob_cast(i), MME SOB = gaudi_mme_sob_mme(i),
+//             monitor triple starting at gaudi_mme_mon_base(i): +0/+1 watch the
+//             cast SOB (target 1), +2 watches the MME SOB (target 2).
+// i = 0 reproduces the shipped K=1 objects exactly (cast SOB 0x401, MME SOB
+// 0x400, monitors 1300/1301/1302). The per-record requirement bitmask records
+// which LBWs a record's program carries; the L10 pass record stores the mask so
+// a replay rebuilds the same program.
+//
+// K>1 ids (SOB 0x402/0x403, monitors 1303+) and the reuse of the same QMAN
+// fence registers across records are card-free choices: the h1391 card run
+// must prove them free and that each record's fence credit is consumed by its
+// own dispatch. The canonical two-strip program (3 TPC lists + per-record
+// resets/arms per strip) is 264 B and is REFUSED by name at build; see
+// gaudi_launcher_strip_per_pass_flush below for the fallback.
+// ---------------------------------------------------------------------------
+constexpr uint32_t gaudi_mme_sob_mme(uint32_t i) { return 0x400u + 2u * i; }
+constexpr uint32_t gaudi_mme_sob_cast(uint32_t i) { return 0x401u + 2u * i; }
+constexpr uint32_t gaudi_mme_mon_base(uint32_t i) { return 1300u + 3u * i; }
+
+// h1391 gap B: the cast SOB target (cast_sod) is the number of partition CBs
+// the armed producer launch actually runs -- every partition adds +1 into the
+// cast SOB, so an N-partition launch fires a `>=` monitor armed at N only once
+// the last partition has retired (armed at the old fixed 1 it fired on the
+// first). At least 1 so a cast never arms a monitor at 0; the K=1 casts keep 1
+// and their arm words byte-identical.
+constexpr uint32_t gaudi_mme_cast_sod_for_parts(uint32_t launched_parts) {
+    return launched_parts == 0u ? 1u : launched_parts;
+}
+
+constexpr uint32_t GAUDI_MME_REQ_CAST_MONITORS = 1u << 0;  // monitors +0/+1 on cast SOB
+constexpr uint32_t GAUDI_MME_REQ_MME_MONITOR   = 1u << 1;  // monitor +2 on MME SOB
+constexpr uint32_t GAUDI_MME_REQ_RESETS        = 1u << 2;  // reset the record's MME/cast SOBs
+constexpr uint32_t GAUDI_MME_REQ_REARM         = 1u << 3;  // re-write every monitor arm word per op
+constexpr uint32_t GAUDI_MME_REQ_KNOWN_MASK    = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR |
+                                                 GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM;
+
+// h1391 Item 1 fallback: a strip-per-pass route. One MME strip per pass: after
+// each strip's (cast -> MME -> widen -> trim) the claim flushes the pass, so
+// every pass carries K=1 (the proven chain) and the next strip starts a fresh
+// program. Boundary cost plan (h1342 measured a pass boundary at 1.4-4.9 us,
+// NOT one merged-dispatch H ~ 9.95 us): a 17408-row weight is 4 x 4096 + 1024
+// = 5 strips = 4 boundaries between strips, i.e. 5.6-19.6 us per op. Against
+// the serial strip cost (dequant 219.0 us + MME pass 168.5 us @16 tokens =
+// 387.5 us; 2302.1 us @512) that is +1.4..5.1 % at n=16 and < 1 % at n=512.
+// The strip cap sits with the caller; this helper is the named flush between
+// strips so the fallback cannot silently reuse K>1.
+inline int gaudi_launcher_strip_per_pass_flush(launcher & l) { return l.flush_pass(); }
+
+// ---------------------------------------------------------------------------
 // h224 / D12 — the variadic launch core
 //
 // A descriptor is a fixed array whose positions are known at compile time, so

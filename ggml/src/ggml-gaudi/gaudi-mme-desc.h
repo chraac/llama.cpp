@@ -227,6 +227,18 @@ uint32_t build_mme_cb(uint8_t * out, size_t out_bytes, const uint32_t * desc_wor
 constexpr uint32_t mme_fence_bytes   = 8;
 constexpr uint32_t mme_fenced_cb_bytes = mme_cb_bytes + mme_fence_bytes;  // 776
 constexpr uint32_t mme_fence_cfg     = 0xC0010001u;  // dec 1 | target 1 << 16 | id 3 << 30
+
+// h1391 gap A: the launcher's slot-3 CB scratch is one fixed 4 KiB window.
+// A prepare's CB pair occupies recipe_base_offset .. + seam_engine_stride +
+// cb_bytes (record 0 at 0x820..0xF28, a second record at 0x100..0x808), so two
+// prepares on one launcher share the same slot-3 allocation and recipe base
+// without overwriting each other. A fixed allocation size keeps
+// scratch_slot(3, mme_cb_slot3_bytes) keyed to the same base for every offset.
+// The offset is refused when the pair's extent does not fit the window.
+constexpr uint32_t mme_cb_slot3_bytes = 0x1000;
+constexpr bool     mme_cb_slot3_fits(uint32_t recipe_base_offset, uint32_t cb_bytes) {
+    return (uint64_t) recipe_base_offset + seam_engine_stride + cb_bytes <= mme_cb_slot3_bytes;
+}
 constexpr uint32_t mme_fence_ctl     = 0x88000000u;  // PACKET_FENCE(8) << 24 | msg_barrier
 
 inline uint32_t build_mme_cb_fenced(uint8_t * out, size_t out_bytes, const uint32_t * desc_words) {
@@ -476,10 +488,17 @@ inline bool mme_submit_fp16_ab(launcher & l, const mme::desc_shape & shape, cons
 // launcher's scratch, fills `raw` with the carrier fields the pass builder
 // needs, and (h1357) hands the two published images to the launcher for the
 // pass record. `gaudi_launcher_queue_mme` records that carrier into the
-// launcher's pending pass at the current TPC-chunk anchor; the submission
-// happens when the pass flushes. Both launcher bridges are no-ops (false) for
-// the mock and for a launcher with no scal session, so the claim falls back to
-// the shipped path.
+// launcher's pending pass list at the current TPC-chunk anchor; repeated calls
+// append more records (h1391: a pass may carry K MME dispatches). The
+// submission happens when the pass flushes. Both launcher bridges are no-ops
+// (false) for the mock and for a launcher with no scal session, so the claim
+// falls back to the shipped path.
+//
+// h1391 gap A: `recipe_base_offset` (default 0x820) places the CB pair within
+// the fixed 4 KiB slot-3 allocation (mme_cb_slot3_bytes), so a second prepare
+// on the same launcher can sit at e.g. 0x100 in the SAME allocation/recipe base
+// (record 0 0x820..0xF28, record 1 0x100..0x808); an offset whose pair extent
+// exceeds the window is refused by name.
 //
 // h1357: declared before the inline prepare below because its body calls it.
 // Defined in gaudi-launch-hlthunk.cpp beside the other launcher bridges.
@@ -487,7 +506,8 @@ bool gaudi_launcher_mme_images(launcher & l, const uint8_t * cb0, uint32_t cb0_b
                                const uint8_t * cb1, uint32_t cb1_bytes);
 inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                    gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
-                                   bool fence, bool trace, bool w_transposed) {
+                                   bool fence, bool trace, bool w_transposed,
+                                   uint32_t recipe_base_offset = 0x820) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -503,16 +523,19 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
         return fail("empty shape");
     }
     using namespace mme;
-    const uint32_t recipe_base_offset = 0x820;
     // h1337 Item 3: each MME QMAN CB begins with packet_fence{id 3, target 1,
     // dec 1} (8 B), so the engine waits for its monitor credit (the cast
     // finishing) before executing the descriptor. The CB span grows by the 8-B
-    // head so chunk 1 (at +0xC20, a 0x300-B slot) still holds 776 B. `fence`
-    // false is the DIAG bit-2 control: the plain 768-B CB, no head packet.
+    // head so chunk 1 (at +0x400 past the offset, a 0x300-B slot) still holds
+    // 776 B. `fence` false is the DIAG bit-2 control: the plain 768-B CB, no
+    // head packet. h1391 gap A: the offset is a parameter (default 0x820); the
+    // pair's extent must fit the fixed slot-3 window and is refused by name.
     const uint32_t fence_bytes = fence ? mme_fence_bytes : 0u;
     const uint32_t cb_bytes    = mme_cb_bytes + fence_bytes;
-    const size_t   cb_span = (size_t) recipe_base_offset + seam_engine_stride + cb_bytes;
-    const uint64_t cb_base = l.scratch_slot(3, cb_span);
+    if (!mme_cb_slot3_fits(recipe_base_offset, cb_bytes)) {
+        return fail("CB pair is out of bounds for the slot-3 CB allocation");
+    }
+    const uint64_t cb_base = l.scratch_slot(3, mme_cb_slot3_bytes);
     if (cb_base == 0) {
         return fail("no CB scratch");
     }
@@ -572,14 +595,16 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
 
 inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                  gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
-                                 bool fence = true, bool trace = true) {
-    return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/true);
+                                 bool fence = true, bool trace = true, uint32_t recipe_base_offset = 0x820) {
+    return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/true,
+                                  recipe_base_offset);
 }
 
 inline bool mme_prepare_fp16_ab(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                 gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
-                                bool fence = true, bool trace = true) {
-    return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/false);
+                                bool fence = true, bool trace = true, uint32_t recipe_base_offset = 0x820) {
+    return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/false,
+                                  recipe_base_offset);
 }
 
 bool gaudi_launcher_mme_in_pass_ready(launcher & l);

@@ -32,6 +32,7 @@
 #include "gaudi-env.h"        // h1327: the environment as a self-checking hash table
 #include "gaudi-f16-copy.h"   // h1363: the resident f16 copy (claim + load hook)
 #include "gaudi-host-map.h"
+#include "gaudi-kxn-strip.h"  // h1392: the Q4_0 KxN strip decomposition + guard order
 #include "gaudi-mme-desc.h"   // h596: the `abt` emitter + the claim seam's plan
 #include "gaudi-ops-knobs.h"  // h1327: every knob read once, in one constructor
 #include "gaudi-q6-kernel-name.h"
@@ -2865,6 +2866,65 @@ bool desc_cast_f16_to_f32(ggml::gaudi::launcher & l,
     return l.launch(d) == 0;
 }
 
+// h1391 Item 2: the strip-aware C widen+store — a strip MME's fp16 C lands
+// bit-exact in the final f32 dst at dst[row0 + r + tok*N] for every strip.
+//   c16_va : the strip C, fp16 {strip_n, n_tok}, token stride strip_n (the
+//            MME plan's y view {n = strip_n, m = n_tok}, strides {1, strip_n});
+//            the shipped full-op widen's dense {64, nb, n_tok} view equals this
+//            token stride only when strip_n % 64 == 0.
+//   dst_va : the full f32 {N, n_tok} plane, token stride N.
+// The shipped ggml_cast_f16_to_f32 body already walks {64, nb, n_tok} and
+// stores at the same coordinate through EACH operand's own descriptor, so no
+// new ELF is needed (and no launcher change): the tensor unit honours explicit
+// element strides (make_tensor_strided; gdn_blk_strided / desc_copy_packed use
+// the same mechanism). Here the src view declares strides {1, 64, strip_n} and
+// the dst view declares strides {1, 64, N} with its base shifted by row0*4 B,
+// so one 64-lane store writes exactly dst[row0 + b*64 .. +64) of one token.
+// Gate (until the card settles the widen's stride assumption): strip_n % 64
+// == 0, which makes nb = strip_n/64 and 64*nb == strip_n; row0 % 64 == 0
+// keeps the shifted dst base 256-B aligned; the strip must lie inside N.
+bool desc_cast_f16_to_f32_strip(ggml::gaudi::launcher & l,
+                                uint64_t                c16_va,
+                                uint64_t                dst_va,
+                                uint32_t                row0,
+                                uint32_t                strip_n,
+                                uint32_t                n,
+                                uint32_t                n_tok,
+                                uint32_t                parts_hint = 0) {
+    if (c16_va == 0 || dst_va == 0 || strip_n == 0 || n_tok == 0 || (strip_n % 64u) != 0 ||
+        (row0 % 64u) != 0 || row0 > n || strip_n > n - row0) {
+        return false;
+    }
+    const uint32_t                  nb = strip_n / 64u;
+    ggml::gaudi::gaudi_launch_desc d  = {};
+    d.kernel_name                     = "ggml_cast_f16_to_f32";
+    d.index_space[0]                  = nb;
+    d.index_space[1]                  = n_tok;
+    d.n_inputs                        = 1;
+    d.n_outputs                       = 1;
+    d.n_tok                           = n_tok;
+    d.parts_hint                      = parts_hint;
+    // src: the strip C fp16 {64, nb, n_tok}, element strides {1, 64, strip_n}
+    d.tensors[0].device_addr  = c16_va;
+    d.tensors[0].dims[0]      = 64;
+    d.tensors[0].dims[1]      = nb;
+    d.tensors[0].dims[2]      = n_tok;
+    d.tensors[0].element_size = 2;
+    d.tensors[0].strides[0]   = 1;
+    d.tensors[0].strides[1]   = 64;
+    d.tensors[0].strides[2]   = strip_n;
+    // dst: full-N f32 {64, nb, n_tok}, strides {1, 64, N}, base + row0*4 B
+    d.tensors[1].device_addr  = dst_va + (uint64_t) row0 * 4u;
+    d.tensors[1].dims[0]      = 64;
+    d.tensors[1].dims[1]      = nb;
+    d.tensors[1].dims[2]      = n_tok;
+    d.tensors[1].element_size = 4;
+    d.tensors[1].strides[0]   = 1;
+    d.tensors[1].strides[1]   = 64;
+    d.tensors[1].strides[2]   = n;
+    return l.launch(d) == 0;
+}
+
 // h133: the f16 prefill GEMM proper (repacked N-fastest weight).
 bool desc_gemm_f16_wide_tok(ggml::gaudi::launcher & l,
                             uint64_t                x16_va,
@@ -3789,6 +3849,223 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     return true;
 }
 
+// h1392: read the decode blk128 weight planes already materialised on the
+// tensor — the same q/d pair the decode GEMV reads, built by the load hook's
+// TPC copy builder (f16_plane_materialise, COPY on) or by
+// gaudi_q4_0_blk128_prewarm / the first decode dispatch (COPY off). A plane
+// that is not there is a refusal: the strip seam never runs a second repack,
+// so a tensor without the shared planes falls through to the copy / TPC path.
+static bool kxn_blk128_planes(const ggml_tensor * w, uint32_t n, uint32_t k, uint64_t & q_va,
+                              uint64_t & d_va, uint32_t & n_pad) {
+    const auto * ex = static_cast<const ggml::gaudi::gaudi_tensor_extra *>(w->extra);
+    if (ex == nullptr || !ex->has_blk128 || ex->blk128.src != (uint64_t) w->data ||
+        ex->blk128.allocs.size() < 2 || ex->blk128.allocs[0].va == 0 || ex->blk128.allocs[1].va == 0) {
+        return false;
+    }
+    if ((k % 32u) != 0 || n == 0) {
+        return false;
+    }
+    n_pad = (n + 511u) / 512u * 512u;
+    q_va  = ex->blk128.allocs[0].va;
+    d_va  = ex->blk128.allocs[1].va;
+    return true;
+}
+
+// h1392 Item 1 — the Q4_0 multi-token KxN on-the-fly strip claim, a sibling of
+// mme_mul_mat_claim tried BEFORE it when GGML_GAUDI_Q4_KXN is on (opt-in,
+// default OFF). It dequantizes the weight N output rows per strip into one
+// scratch f16 plane (the MME `ab` B sense) and runs a serial strip-per-pass
+// program (dequant -> MME -> strip store -> flush) exactly as the card-proven
+// h1391 rung (tests/gaudi-bringup.cpp: rung_kxn_strip) wired it:
+//   A  : f32 -> f16 cast once into scratch, its own pass flushed before the loop
+//   strip i: arm the cast signal (0x401), launch dequant_q4_0_f16_blk128
+//            (parts_hint 24) into slot B, prepare + queue the fenced `ab` MME
+//            (0x400), arm the widen fence, launch the strided strip store
+//            (ggml_cast_f16_to_f32, row0-aware), flush the strip's pass.
+// Every guard is checked through kxn_claim_guards BEFORE any side effect
+// (scratch slot, flush, cast, submit); a refusal falls through unchanged.
+bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
+                           const ggml_tensor *     w,
+                           ggml_tensor *           dst,
+                           uint32_t                n,
+                           uint32_t                k,
+                           uint32_t                n_tok) {
+    // The knob is read once in the ops_knobs constructor; this is the first
+    // guard, so the default-off path costs one bool read.
+    if (!ops_knobs::instance().q4_kxn()) {
+        return false;
+    }
+    using namespace ggml::gaudi;
+    const bool trace = ops_knobs::instance().claim_trace();
+    const bool dt_bf16 = mme_seam_is_bf16(mme_seam_dt(), w->type);
+    const ggml_tensor * x = dst->src[1];
+
+    uint64_t q_va = 0, d_va = 0;
+    uint32_t w_pad = 0;
+    std::vector<kxn_strip> strips;
+    kxn_guard_inputs g;
+    g.n              = n;
+    g.k              = k;
+    g.knob_on        = true;
+    g.n_tok_gt_1     = n_tok > 1u;
+    g.weight_q4_0    = w->type == GGML_TYPE_Q4_0;
+    g.seam_fp16      = !dt_bf16;
+    g.dst_f32_contig = dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst);
+    g.real_device    = l.real_device();
+    g.fd_and_shape   = l.device_fd() >= 0 && n > 0 && k > 0 && n_tok > 0;
+    g.x_f32_contig   = x != nullptr && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x);
+    g.w_contig       = ggml_is_contiguous(w);
+    g.w_device_buffer = w->buffer != nullptr && !ggml_backend_buffer_is_host(w->buffer) && w->data != nullptr;
+    g.tpc_eligible   = f16_plane_tpc_eligible(n, k);
+    // Staged guard evaluation: the exact order of kxn_claim_guards is kept,
+    // while the decomposition and the MME plan predicates (which build the
+    // vendor descriptor on a cache miss) run only once every cheaper guard has
+    // passed. Every phase is pure — no side effect before the guard is ok.
+    kxn_refusal gr = kxn_claim_guards(g);
+    if (gr == kxn_refusal::ok) {
+        g.strips_valid   = kxn_strip_decompose(n, strips);
+        g.worth_it       = mme::mme_weight_worth_it(n, k, n_tok);
+        g.mme_mul_mat    = ops_knobs::instance().mme_mul_mat();
+        g.mme_in_pass    = ops_knobs::instance().mme_in_pass();
+        g.in_pass_ready  = g.mme_in_pass && gaudi_launcher_mme_in_pass_ready(l);
+        g.buffers_fenced = g.in_pass_ready && gaudi_launcher_mme_buffers_fenced(l);
+        g.blk128_planes  = kxn_blk128_planes(w, n, k, q_va, d_va, w_pad);
+        gr               = kxn_claim_guards(g);
+    }
+    if (gr == kxn_refusal::ok) {
+        g.one_activation = mme::fits_one_activation({ n_tok, n, k }, mme::desc_dtype::fp16,
+                                                    /*w_transposed=*/false);
+        g.strip_plans_ok = g.one_activation;
+        for (const kxn_strip & s : strips) {
+            if (!g.strip_plans_ok) {
+                break;
+            }
+            if (!mme::fits_one_activation({ n_tok, s.rows, k }, mme::desc_dtype::fp16,
+                                          /*w_transposed=*/false)) {
+                g.strip_plans_ok = false;
+                break;
+            }
+        }
+        gr = kxn_claim_guards(g);
+    }
+    if (gr != kxn_refusal::ok) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: strip claim refused %s (%s)\n", dst->name,
+                          kxn_refusal_name(gr));
+        }
+        return false;
+    }
+    // -- all guards passed: the first side effect is below ------------------
+    const int      fd     = l.device_fd();
+    const uint64_t dst_va = gaudi_tensor_addr(dst, fd);
+    if (dst_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: dst has no device address\n");
+        return false;
+    }
+    const uint32_t B       = k / 32u;
+    uint32_t       max_rows = 0;
+    for (const kxn_strip & s : strips) {
+        if (s.rows > max_rows) {
+            max_rows = s.rows;
+        }
+    }
+    const size_t a16_bytes = (size_t) k * n_tok * 2u;
+    const size_t b_bytes   = (size_t) max_rows * k * 2u;
+    const size_t c_bytes   = (size_t) max_rows * n_tok * 2u;
+    const uint64_t a16_va  = l.scratch_slot(kKxnStripScratchASlot, a16_bytes);
+    const uint64_t b_va    = l.scratch_slot(kKxnStripScratchBSlot, b_bytes);
+    const uint64_t c_va    = l.scratch_slot(kKxnStripScratchCSlot, c_bytes);
+    if (a16_va == 0 || b_va == 0 || c_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: scratch slots unavailable\n");
+        return false;
+    }
+    if (trace) {
+        GGML_LOG_INFO(
+            "ggml-gaudi: mme-mulmat seam: strip claim %s strips %u strip_n %u (N=%u K=%u n_tok=%u, "
+            "Q4_0 weight %s, blk128 q 0x%llx d 0x%llx)\n",
+            dst->name, (uint32_t) strips.size(), kKxnStripRows, n, k, n_tok, w->name,
+            (unsigned long long) q_va, (unsigned long long) d_va);
+    }
+    // A: cast the f32 activation once, its own pass flushed before the loop
+    // (the rung's mme2_cast_desc shape: parts_hint 1, one engine).
+    if (!desc_cast_wide_act(l, "ggml_cast_f32_to_f16", x, a16_va, k, n_tok, 1u)) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: activation cast failed\n");
+        return false;
+    }
+    if (l.flush_pass() != 0) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: cast pass flush failed\n");
+        return false;
+    }
+    const uint32_t cast_sob32 = (uint32_t) (smsync::sob_addr(0u, gaudi_mme_sob_cast(0)) & 0xFFFFFFFFull);
+    const uint32_t mme_sob32  = (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0),
+                                                            gaudi_mme_sob_mme(0)) & 0xFFFFFFFFull);
+    const uint64_t q_bytes    = (uint64_t) (w_pad / 512u) * B * 8192u;
+    for (uint32_t si = 0; si < (uint32_t) strips.size(); ++si) {
+        const kxn_strip & s = strips[si];
+        if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: cast signal not armed (strip %u)\n", si);
+            return false;
+        }
+        gaudi_launch_desc dq = {};
+        dq.kernel_name       = "dequant_q4_0_f16_blk128";
+        dq.index_space[0]    = (s.rows / 128u) * B;
+        dq.index_space[1]    = 0;
+        dq.n_inputs          = 2;
+        dq.n_outputs         = 1;
+        dq.parts_hint        = kKxnStripDequantParts;
+        dq.tensors[0]        = { q_va + (uint64_t) (s.row0 / 512u) * B * 8192u,
+                                 { (uint32_t) q_bytes, 0, 0, 0, 0 }, 1, {} };
+        dq.tensors[1]        = { d_va + (uint64_t) s.row0 * 2u, { w_pad, B, 0, 0, 0 }, 2, {} };
+        dq.tensors[2]        = { b_va, { s.rows, k, 0, 0, 0 }, 2, {} };
+        if (l.launch(dq) != 0) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: dequant launch failed (strip %u row0 %u "
+                           "rows %u)\n",
+                           si, s.row0, s.rows);
+            return false;
+        }
+        const mme::desc_shape  shape = { n_tok, s.rows, k };
+        const mme::seam_operands ops = { a16_va, b_va, c_va, mme_sob32, /*bind_sob=*/true };
+        gaudi_raw_dispatch       raw{};
+        std::string              err;
+        if (!mme_prepare_fp16_ab(l, shape, ops, &raw, mme::desc_dtype::fp16, &err, /*fence=*/true, trace)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: prepare strip %u: %s\n", si,
+                           err.empty() ? "(no reason)" : err.c_str());
+            return false;
+        }
+        if (!gaudi_launcher_queue_mme(l, raw)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: queue-in-pass refused (strip %u)\n", si);
+            return false;
+        }
+        if (!gaudi_launcher_mme_fence_widen(l)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: widen fence not armed (strip %u)\n", si);
+            return false;
+        }
+        if (!desc_cast_f16_to_f32_strip(l, c_va, dst_va, s.row0, s.rows, n, n_tok, 1u)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: strip store failed (strip %u row0 %u rows "
+                           "%u)\n",
+                           si, s.row0, s.rows);
+            return false;
+        }
+        if (gaudi_launcher_strip_per_pass_flush(l) != 0) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: strip %u pass flush failed\n", si);
+            return false;
+        }
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: strip ENGAGED %s strip %u/%u row0 %u rows %u "
+                          "(A 0x%llx B 0x%llx C 0x%llx)\n",
+                          dst->name, si + 1u, (uint32_t) strips.size(), s.row0, s.rows,
+                          (unsigned long long) a16_va, (unsigned long long) b_va, (unsigned long long) c_va);
+        }
+    }
+    return true;
+}
+
 // The MUL_MAT dispatch, moved out of ggml_gaudi_compute_forward's switch so
 // that the switch stays a dispatch table (the user's request, 2026-12-12).
 // Same parameters as the caller; the body's `return` statements are its own.
@@ -3815,6 +4092,12 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
     // the opt-out); f16 or bf16 weights by MME_DT (AUTO follows the weight).
     // When it engages it owns the op (returns handled), else the shipped TPC
     // GEMV/GEMM path below runs unchanged.
+    // h1392: the Q4_0 multi-token KxN strip route is tried FIRST, only when
+    // its opt-in knob is on, so one binary A/Bs strips / resident copy / TPC.
+    // A guard refusal falls through to the copy claim and then the TPC path.
+    if (ops_knobs::instance().q4_kxn() && mme_mul_mat_kxn_claim(l, w, dst, n, k, n_tok)) {
+        return true;
+    }
     if (mme_mul_mat_claim(l, w, dst, n, k, n_tok)) {
         return true;
     }

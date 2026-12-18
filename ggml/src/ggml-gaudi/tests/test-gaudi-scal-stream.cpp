@@ -2854,14 +2854,14 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPinsTheMergedProgramBytes) {
     opts.recipe_base_va        = tpc_base;
     opts.list_end              = scal_pass_list_end::switch_cq;  // the pass default (h1337: one variable)
     opts.bracket               = scal_pass_bracket::launch;      // the 92-B (barriered) case
-    opts.mme.present           = true;
-    opts.mme.recipe_base_va    = mme_base;
-    opts.mme.cb_va_offset      = 0x820;
-    opts.mme.cb_size           = 768;
-    opts.mme.recipe_base_index = 0;  // RECIPE_IDX_PATCHING
-    opts.mme.static_chunks     = 2;
-    opts.mme.eng_offset_chunks = 1;
-    opts.mme.after_chunks      = 1;  // the MME rides after the (one) cast chunk
+    auto & mme = opts.mmes.emplace_back();
+    mme.recipe_base_va    = mme_base;
+    mme.cb_va_offset      = 0x820;
+    mme.cb_size           = 768;
+    mme.recipe_base_index = 0;  // RECIPE_IDX_PATCHING
+    mme.static_chunks     = 2;
+    mme.eng_offset_chunks = 1;
+    mme.after_chunks      = 1;  // the MME rides after the (one) cast chunk
 
     std::vector<uint8_t> area(16384, 0);
     std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
@@ -2922,7 +2922,7 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPinsTheMergedProgramBytes) {
     EXPECT_EQ(d1[0].cpu_index, 1u);
 }
 
-// h1357: the merged program is a pure function of the chunks and `opts.mme`.
+// h1357: the merged program is a pure function of the chunks and `opts.mmes`.
 // Building the same pass twice must be byte-identical in BOTH the scheduler
 // program and the list area -- the premise a stored-and-replayed MME pass rests
 // on (the replay restores the same opts and chunks the build used).
@@ -2937,14 +2937,14 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassBuildsByteIdenticalTwice) {
     opts.recipe_base_va        = tpc_base;
     opts.list_end              = scal_pass_list_end::switch_cq;
     opts.bracket               = scal_pass_bracket::launch;
-    opts.mme.present           = true;
-    opts.mme.recipe_base_va    = mme_base;
-    opts.mme.cb_va_offset      = 0x820;
-    opts.mme.cb_size           = 768;
-    opts.mme.recipe_base_index = 0;
-    opts.mme.static_chunks     = 2;
-    opts.mme.eng_offset_chunks = 1;
-    opts.mme.after_chunks      = 2;  // after the two cast chunks
+    auto & mme = opts.mmes.emplace_back();
+    mme.recipe_base_va    = mme_base;
+    mme.cb_va_offset      = 0x820;
+    mme.cb_size           = 768;
+    mme.recipe_base_index = 0;
+    mme.static_chunks     = 2;
+    mme.eng_offset_chunks = 1;
+    mme.after_chunks      = 2;  // after the two cast chunks
 
     std::vector<uint8_t> area_a(16384, 0), area_b(16384, 0);
     std::vector<uint8_t> prog_a(SCAL_PASS_PROGRAM_LIMIT, 0), prog_b(SCAL_PASS_PROGRAM_LIMIT, 0);
@@ -2976,13 +2976,13 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPadEndTail) {
     opts.recipe_base_va        = tpc_base;
     opts.list_end              = scal_pass_list_end::pad;
     opts.bracket               = scal_pass_bracket::launch;  // hold the bracket: the ONE variable here is the end
-    opts.mme.present           = true;
-    opts.mme.recipe_base_va    = mme_base;
-    opts.mme.cb_va_offset      = 0x820;
-    opts.mme.cb_size           = 768;
-    opts.mme.static_chunks     = 2;
-    opts.mme.eng_offset_chunks = 1;
-    opts.mme.after_chunks      = 1;
+    auto & mme = opts.mmes.emplace_back();
+    mme.recipe_base_va    = mme_base;
+    mme.cb_va_offset      = 0x820;
+    mme.cb_size           = 768;
+    mme.static_chunks     = 2;
+    mme.eng_offset_chunks = 1;
+    mme.after_chunks      = 1;
 
     std::vector<uint8_t> area(16384, 0);
     std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
@@ -3013,14 +3013,14 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassNoBracketPinsTheBarrierlessProgram) {
     opts.recipe_base_va        = tpc_base;
     opts.list_end              = scal_pass_list_end::switch_cq;
     opts.bracket               = scal_pass_bracket::none;
-    opts.mme.present           = true;
-    opts.mme.recipe_base_va    = mme_base;
-    opts.mme.cb_va_offset      = 0x820;
-    opts.mme.cb_size           = 768;
-    opts.mme.recipe_base_index = 0;
-    opts.mme.static_chunks     = 2;
-    opts.mme.eng_offset_chunks = 1;
-    opts.mme.after_chunks      = 1;
+    auto & mme = opts.mmes.emplace_back();
+    mme.recipe_base_va    = mme_base;
+    mme.cb_va_offset      = 0x820;
+    mme.cb_size           = 768;
+    mme.recipe_base_index = 0;
+    mme.static_chunks     = 2;
+    mme.eng_offset_chunks = 1;
+    mme.after_chunks      = 1;
 
     std::vector<uint8_t> area(16384, 0);
     std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
@@ -3058,7 +3058,7 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeAbsentKeepsTheTpcOnlyProgramBytes) {
     scal_pass_opts     opts{};
     opts.recipe_base_va = base;
     opts.list_end       = scal_pass_list_end::pad;
-    // opts.mme.present stays false (the default).
+    // opts.mmes stays empty (the default).
 
     std::vector<uint8_t> area(16384, 0);
     std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
@@ -3100,21 +3100,21 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeInPassPerOpResetsAndArms) {
     opts.recipe_base_va        = tpc_base;
     opts.list_end              = scal_pass_list_end::switch_cq;
     opts.bracket               = scal_pass_bracket::none;  // 156-B barrier-less unit case
-    opts.mme.present           = true;
-    opts.mme.recipe_base_va    = mme_base;
-    opts.mme.cb_va_offset      = 0x820;
-    opts.mme.cb_size           = 776;  // the fenced CB (768 + 8)
-    opts.mme.recipe_base_index = 0;
-    opts.mme.static_chunks     = 2;
-    opts.mme.eng_offset_chunks = 1;
-    opts.mme.after_chunks      = 1;  // the MME rides after the cast
-    opts.mme.n_reset           = 2;
-    opts.mme.reset[0]          = { 0xFC101000u, 0u };  // MME object 0x400 -> 0
-    opts.mme.reset[1]          = { 0xFC101004u, 0u };  // cast object 0x401 -> 0
-    opts.mme.n_arm             = 3;
-    opts.mme.arm[0]            = { 0xFC10F450u, 0x2FD80u };  // mon 1300: 0x401 target 1
-    opts.mme.arm[1]            = { 0xFC10F454u, 0x2FD80u };  // mon 1301
-    opts.mme.arm[2]            = { 0xFC10F458u, 0x4FE80u };  // mon 1302: 0x400 target 2
+    auto & mme = opts.mmes.emplace_back();
+    mme.recipe_base_va    = mme_base;
+    mme.cb_va_offset      = 0x820;
+    mme.cb_size           = 776;  // the fenced CB (768 + 8)
+    mme.recipe_base_index = 0;
+    mme.static_chunks     = 2;
+    mme.eng_offset_chunks = 1;
+    mme.after_chunks      = 1;  // the MME rides after the cast
+    mme.n_reset           = 2;
+    mme.reset[0]          = { 0xFC101000u, 0u };  // MME object 0x400 -> 0
+    mme.reset[1]          = { 0xFC101004u, 0u };  // cast object 0x401 -> 0
+    mme.n_arm             = 3;
+    mme.arm[0]            = { 0xFC10F450u, 0x2FD80u };  // mon 1300: 0x401 target 1
+    mme.arm[1]            = { 0xFC10F454u, 0x2FD80u };  // mon 1301
+    mme.arm[2]            = { 0xFC10F458u, 0x4FE80u };  // mon 1302: 0x400 target 2
 
     std::vector<uint8_t> area(16384, 0);
     std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
@@ -3219,6 +3219,257 @@ TEST(ScalTpcPassCastSoMsg, WrittenForTheArmedCastWithoutTheFence) {
     EXPECT_FALSE(ggml::gaudi::tpc::tpc_so_msg_written(true, false, false, false));  // fence off: nothing
     EXPECT_TRUE(ggml::gaudi::tpc::tpc_so_msg_written(false, true, false, true));   // armed cast: written
     EXPECT_TRUE(ggml::gaudi::tpc::tpc_so_msg_written(true, true, false, true));    // both
+}
+
+
+// h1391: two MME records in one merged program, without per-record LBW chains
+// (the diagnostic no-reset/no-arm arm), fit one 256-B program and are emitted at
+// their own anchors with their own list pairs. Program = header 48 B + 8
+// dispatches (6 TPC lists + 2 MME) = 144 B. Chunks 0..5 all run on engine 0 so
+// the split rule makes six TPC lists; record 0 anchors after chunk 1 (list 1),
+// record 1 after chunk 4 (list 4).
+TEST_F(ScalStreamTest, ScalTpcPassMmeK2FitsWithoutLbwAndAnchorsBothRecords) {
+    constexpr uint64_t tpc_base  = 0x10000u;
+    constexpr uint64_t mme_base  = 0x1001600152008000ull;
+    constexpr uint64_t mme_base2 = 0x1001600152010000ull;
+    constexpr uint32_t list_core = 0x90010000u;
+    scal_pass_chunk    chunks[6];
+    for (uint32_t i = 0; i < 6; i++) {
+        chunks[i] = { tpc_base + 0x40u * i, 24u, tpc_qid(0) };
+    }
+    scal_pass_opts opts{};
+    opts.recipe_base_va = tpc_base;
+    opts.list_end       = scal_pass_list_end::switch_cq;
+    opts.bracket        = scal_pass_bracket::none;
+    opts.mmes.resize(2);
+    opts.mmes[0].recipe_base_va    = mme_base;
+    opts.mmes[0].cb_va_offset      = 0x820;
+    opts.mmes[0].cb_size           = 768;
+    opts.mmes[0].recipe_base_index = 0;
+    opts.mmes[0].static_chunks     = 2;
+    opts.mmes[0].eng_offset_chunks = 1;
+    opts.mmes[0].after_chunks      = 1;
+    opts.mmes[1].recipe_base_va    = mme_base;
+    opts.mmes[1].cb_va_offset      = 0x1020;
+    opts.mmes[1].cb_size           = 768;
+    opts.mmes[1].recipe_base_index = 0;
+    opts.mmes[1].static_chunks     = 2;
+    opts.mmes[1].eng_offset_chunks = 1;
+    opts.mmes[1].after_chunks      = 4;
+
+    std::vector<uint8_t> area(16384, 0);
+    std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+    scal_tpc_pass_plan   plan;
+    std::string          err;
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 6, opts, area.data(), (uint32_t) area.size(),
+                                                 list_core, program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+    ASSERT_EQ(plan.n_programs, 1u);
+    ASSERT_EQ(plan.n_lists, 8u);  // 6 TPC lists + 2 MME records
+    ASSERT_EQ(plan.program_bytes, 144u);
+    EXPECT_EQ(plan.area_bytes, 6u * SCAL_PASS_LIST_PAIR_BYTES + 2u * SCAL_PASS_MME_PAIR_BYTES);
+
+    const uint32_t expect[36] = {
+        0x00200149u, 0x00000000u, 0x52008000u, 0x10016001u, 0x52008000u, 0x10016001u,  // MME base (rec 0)
+        0x00000129u, 0x00000001u, 0x00010000u, 0x00000000u,                            // TPC base
+        0x00000025u, 0x00000000u,                                                      // sched NOP
+        0x0000C407u, 0x00000001u, 0x90010000u,                                         // TPC list 0
+        0x0000C007u, 0x00010001u, 0x90010C00u,                                         // MME record 0 (anchor 1)
+        0x0000C407u, 0x00000001u, 0x90010200u,                                         // TPC list 1
+        0x0000C407u, 0x00000001u, 0x90010400u,                                         // TPC list 2
+        0x0000C407u, 0x00000001u, 0x90010600u,                                         // TPC list 3
+        0x0000C007u, 0x00010001u, 0x90010F00u,                                         // MME record 1 (anchor 4)
+        0x0000C407u, 0x00000001u, 0x90010800u,                                         // TPC list 4
+        0x0000C407u, 0x00000001u, 0x90010A00u,                                         // TPC list 5
+    };
+    for (uint32_t i = 0; i < 36; i++) {
+        uint32_t got = 0;
+        memcpy(&got, program.data() + 4u * i, sizeof(got));
+        EXPECT_EQ(got, expect[i]) << "program dword " << i;
+    }
+
+    // Each record has its own MME list pair past the six TPC pairs; their
+    // static descriptors use that record's cb_va_offset.
+    const uint8_t * pair0 = area.data() + 6u * SCAL_PASS_LIST_PAIR_BYTES;
+    const uint8_t * pair1 = pair0 + SCAL_PASS_MME_PAIR_BYTES;
+    const auto      a0d0  = decode_static_list(pair0 + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+    const auto      a0d1  = decode_static_list(pair0 + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE + 256);
+    const auto      a1d0  = decode_static_list(pair1 + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+    const auto      a1d1  = decode_static_list(pair1 + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE + 256);
+    ASSERT_EQ(a0d0.size(), 1u);
+    ASSERT_EQ(a0d1.size(), 1u);
+    ASSERT_EQ(a1d0.size(), 1u);
+    ASSERT_EQ(a1d1.size(), 1u);
+    EXPECT_EQ(a0d0[0].addr_offset, 0x820u);
+    EXPECT_EQ(a0d1[0].addr_offset, 0xC20u);
+    EXPECT_EQ(a1d0[0].addr_offset, 0x1020u);
+    EXPECT_EQ(a1d1[0].addr_offset, 0x1420u);
+    EXPECT_EQ(a0d0[0].cb_size, 768u);
+    EXPECT_EQ(a1d0[0].cb_size, 768u);
+
+    // A distinct recipe base for record 1 adds its own 24-B update right
+    // before its dispatch: 144 + 24 = 168 B, update at dwords 27..32.
+    opts.mmes[1].recipe_base_va = mme_base2;
+    std::fill(program.begin(), program.end(), 0);
+    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 6, opts, area.data(), (uint32_t) area.size(),
+                                                 list_core, program.data(), (uint32_t) program.size(), &plan, &err))
+        << err;
+    ASSERT_EQ(plan.program_bytes, 168u);
+    const uint32_t expect_upd[6] = { 0x00200149u, 0x00000000u, 0x52010000u, 0x10016001u,
+                                     0x52010000u, 0x10016001u };
+    for (uint32_t i = 0; i < 6; i++) {
+        uint32_t got = 0;
+        memcpy(&got, program.data() + 4u * (27u + i), sizeof(got));
+        EXPECT_EQ(got, expect_upd[i]) << "extra update dword " << i;
+    }
+    uint32_t mme1_core = 0;
+    memcpy(&mme1_core, program.data() + 4u * 35u, sizeof(mme1_core));
+    EXPECT_EQ(mme1_core, 0x90010F00u);  // MME record 1 immediately follows its update
+}
+
+// h1391: the 256-B program budget arithmetic and the named refusal path.
+// K=1: header 48 + per-op LBWs (2 resets + 3 arms = 60) + (n_tpc_lists + 1) * 12.
+//   11 TPC lists -> 48 + 60 + 12*12 = 252 B fits.
+//   12 TPC lists -> 48 + 60 + 13*12 = 264 B refuses.
+// K=2 (three TPC lists per strip, the canonical strip shape):
+//   48 + 2*(2 resets + 3 arms)*12 (=120) + (6 + 2)*12 (=96) = 264 B refuses;
+//   with record 1 on a distinct recipe base, +24 = 288 B refuses and the name
+//   says so.
+TEST_F(ScalStreamTest, ScalTpcPassMmeBudgetArithmeticAndRefusal) {
+    constexpr uint64_t tpc_base  = 0x10000u;
+    constexpr uint64_t mme_base  = 0x1001600152008000ull;
+    constexpr uint64_t mme_base2 = 0x1001600152010000ull;
+    constexpr uint32_t list_core = 0x90010000u;
+
+    auto fill_chain = [](scal_pass_mme & m, uint64_t base, uint32_t after) {
+        m.recipe_base_va    = base;
+        m.cb_va_offset      = 0x820;
+        m.cb_size           = 776;
+        m.recipe_base_index = 0;
+        m.static_chunks     = 2;
+        m.eng_offset_chunks = 1;
+        m.after_chunks      = after;
+        m.n_reset           = 2;
+        m.reset[0]          = { 0xFC101000u, 0u };
+        m.reset[1]          = { 0xFC101004u, 0u };
+        m.n_arm             = 3;
+        m.arm[0]            = { 0xFC10F450u, 0x2FD80u };
+        m.arm[1]            = { 0xFC10F454u, 0x2FD80u };
+        m.arm[2]            = { 0xFC10F458u, 0x4FE80u };
+        m.n_mon             = 3;
+    };
+
+    // K=1 fits at 252 B with 11 same-engine TPC chunks (each repeated engine
+    // opens a list: 11 TPC lists + 1 MME = 12 dispatches).
+    {
+        scal_pass_chunk chunks[11];
+        for (uint32_t i = 0; i < 11; i++) {
+            chunks[i] = { tpc_base + 0x40u * i, 24u, tpc_qid(0) };
+        }
+        scal_pass_opts opts{};
+        opts.recipe_base_va = tpc_base;
+        opts.bracket        = scal_pass_bracket::none;
+        opts.mmes.resize(1);
+        fill_chain(opts.mmes[0], mme_base, 1);
+        std::vector<uint8_t> area(16384, 0);
+        std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+        scal_tpc_pass_plan   plan;
+        std::string          err;
+        ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 11, opts, area.data(), (uint32_t) area.size(),
+                                                     list_core, program.data(), (uint32_t) program.size(), &plan,
+                                                     &err))
+            << err;
+        EXPECT_EQ(plan.program_bytes, 48u + 60u + 12u * 12u);
+        EXPECT_EQ(plan.program_bytes, 252u);
+        EXPECT_EQ(plan.n_lists, 12u);
+        EXPECT_LE(plan.program_bytes, SCAL_PASS_PROGRAM_LIMIT);
+    }
+
+    // K=1 refuses at 264 B with 12 same-engine TPC chunks (each repeated
+    // engine opens a list: 12 TPC lists + 1 MME = 13 dispatches).
+    {
+        scal_pass_chunk chunks[12];
+        for (uint32_t i = 0; i < 12; i++) {
+            chunks[i] = { tpc_base + 0x40u * i, 24u, tpc_qid(0) };
+        }
+        scal_pass_opts opts{};
+        opts.recipe_base_va = tpc_base;
+        opts.bracket        = scal_pass_bracket::none;
+        opts.mmes.resize(1);
+        fill_chain(opts.mmes[0], mme_base, 1);
+        std::vector<uint8_t> area(16384, 0);
+        std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+        scal_tpc_pass_plan   plan;
+        std::string          err;
+        EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_build(chunks, 12, opts, area.data(), (uint32_t) area.size(),
+                                                      list_core, program.data(), (uint32_t) program.size(), &plan,
+                                                      &err));
+        EXPECT_NE(err.find("264"), std::string::npos) << err;
+        EXPECT_NE(err.find("exceeds one 256-B chunk"), std::string::npos) << err;
+        EXPECT_NE(err.find("1 MME dispatch"), std::string::npos) << err;
+    }
+
+    // K=2 canonical strip shape: 6 TPC lists (3 per strip), 2 records with
+    // per-record chains -> 264 B, refused by name.
+    {
+        scal_pass_chunk chunks[6];
+        for (uint32_t i = 0; i < 6; i++) {
+            chunks[i] = { tpc_base + 0x40u * i, 24u, tpc_qid(0) };
+        }
+        scal_pass_opts opts{};
+        opts.recipe_base_va = tpc_base;
+        opts.bracket        = scal_pass_bracket::none;
+        opts.mmes.resize(2);
+        fill_chain(opts.mmes[0], mme_base, 1);
+        fill_chain(opts.mmes[1], mme_base, 4);
+        opts.mmes[1].cb_va_offset = 0x1020;
+        std::vector<uint8_t> area(16384, 0);
+        std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+        scal_tpc_pass_plan   plan;
+        std::string          err;
+        EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_build(chunks, 6, opts, area.data(), (uint32_t) area.size(),
+                                                      list_core, program.data(), (uint32_t) program.size(), &plan,
+                                                      &err));
+        EXPECT_NE(err.find("264"), std::string::npos) << err;
+        EXPECT_NE(err.find("exceeds one 256-B chunk"), std::string::npos) << err;
+        EXPECT_NE(err.find("2 MME dispatches"), std::string::npos) << err;
+
+        // Distinct recipe bases add one 24-B update: 288 B, named.
+        opts.mmes[1].recipe_base_va = mme_base2;
+        std::string err2;
+        EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_build(chunks, 6, opts, area.data(), (uint32_t) area.size(),
+                                                      list_core, program.data(), (uint32_t) program.size(), &plan,
+                                                      &err2));
+        EXPECT_NE(err2.find("288"), std::string::npos) << err2;
+        EXPECT_NE(err2.find("1 extra recipe-base update"), std::string::npos) << err2;
+    }
+
+    // K=2 with per-record chains but only 2 TPC lists (one strip chunk each):
+    // 48 + 120 + (2 + 2)*12 = 216 B fits when each record anchors after its
+    // chunk. Chunk 0's anchor opens the second TPC list; chunk 1's engine is
+    // distinct, which would share the list without the anchor.
+    {
+        scal_pass_chunk chunks[2] = { { tpc_base + 0x40u, 24u, tpc_qid(0) },
+                                      { tpc_base + 0x80u, 24u, tpc_qid(1) } };
+        scal_pass_opts opts{};
+        opts.recipe_base_va = tpc_base;
+        opts.bracket        = scal_pass_bracket::none;
+        opts.mmes.resize(2);
+        fill_chain(opts.mmes[0], mme_base, 1);
+        fill_chain(opts.mmes[1], mme_base, 2);
+        opts.mmes[1].cb_va_offset = 0x1020;
+        std::vector<uint8_t> area(16384, 0);
+        std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+        scal_tpc_pass_plan   plan;
+        std::string          err;
+        ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_build(chunks, 2, opts, area.data(), (uint32_t) area.size(),
+                                                     list_core, program.data(), (uint32_t) program.size(), &plan,
+                                                     &err))
+            << err;
+        EXPECT_EQ(plan.program_bytes, 48u + 120u + 4u * 12u);
+        EXPECT_EQ(plan.program_bytes, 216u);
+        EXPECT_EQ(plan.n_lists, 4u);
+    }
 }
 
 }  // namespace

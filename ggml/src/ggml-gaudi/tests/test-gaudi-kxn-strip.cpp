@@ -1,0 +1,477 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+
+// test-gaudi-kxn-strip.cpp — h1392 Item 1: host-side pins for the Q4_0
+// multi-token KxN strip route (GGML_GAUDI_Q4_KXN).
+//
+//   1. the strip decomposition: 17408 -> 4 x 4096 + 1024, 5120 -> 4096 + 1024,
+//      1024 -> 1024, and a non-128-multiple n refused;
+//   2. the exact guard order (kxn_claim_guards): one flag off at a time maps to
+//      its named refusal, earlier guards win when several are false;
+//   3. the knob default OFF (unset / empty / exact "0") and read ONCE in the
+//      ops_knobs constructor (a raw env change behind the table is invisible
+//      until reset());
+//   4. the production seam (mme_mul_mat_kxn_claim) on a recording launcher:
+//      every guard refusal returns false with zero scratch / flush / cast /
+//      launch / synchronize side effects (the falsifier in the h1392 plan).
+// Card-free: the recording launcher never allocates, the tensors are
+// metadata-only, and every refusal returns before the MME plan predicates
+// (the vendor generator) or any launcher call is reached.
+
+#include "gaudi-kxn-strip.h"
+#include "gaudi-ops.h"
+#include "knob_env.h"
+
+#include "ggml.h"
+#include "ggml-backend-impl.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+using ggml::gaudi::kxn_claim_guards;
+using ggml::gaudi::kxn_guard_inputs;
+using ggml::gaudi::kxn_refusal;
+using ggml::gaudi::kxn_refusal_name;
+using ggml::gaudi::kxn_strip;
+using ggml::gaudi::kxn_strip_decompose;
+using ggml::gaudi::ops_knobs;
+
+// A launcher that counts every entry point the strip seam can reach. A guard
+// refusal must leave every counter at zero.
+struct recording_launcher : ggml::gaudi::launcher {
+    int  launch_calls    = 0;
+    int  sync_calls      = 0;
+    int  drain_calls     = 0;
+    int  flush_calls     = 0;
+    int  scratch_calls   = 0;
+    int  end_graph_calls = 0;
+    int  fd              = 7;
+    bool real            = true;
+
+    int launch(const ggml::gaudi::gaudi_launch_desc &) override {
+        launch_calls++;
+        return 0;
+    }
+    int synchronize() override {
+        sync_calls++;
+        return 0;
+    }
+    int drain_claim_cast() override {
+        drain_calls++;
+        return 0;
+    }
+    int flush_pass() override {
+        flush_calls++;
+        return 0;
+    }
+    int device_fd() const override { return fd; }
+    bool real_device() const override { return real; }
+    uint64_t scratch(size_t) override {
+        scratch_calls++;
+        return 0;
+    }
+    uint64_t scratch_slot(uint32_t, size_t) override {
+        scratch_calls++;
+        return 0;
+    }
+    int end_graph() override {
+        end_graph_calls++;
+        return 0;
+    }
+    bool quiet() const {
+        return launch_calls == 0 && sync_calls == 0 && drain_calls == 0 && flush_calls == 0 &&
+               scratch_calls == 0 && end_graph_calls == 0;
+    }
+};
+
+// Fake buffer types: ggml_backend_buft_is_host reads iface.is_host (null =>
+// non-host), so a zero-init type is a "device" buffer type and a type with
+// is_host returning true is the host arm.
+ggml_backend_buffer_type * dev_buft() {
+    static ggml_backend_buffer_type t = {};
+    return &t;
+}
+bool host_is_host(ggml_backend_buffer_type_t) { return true; }
+ggml_backend_buffer_type * host_buft() {
+    static ggml_backend_buffer_type t = [] {
+        ggml_backend_buffer_type b = {};
+        b.iface.is_host = &host_is_host;
+        return b;
+    }();
+    return &t;
+}
+ggml_backend_buffer * dev_buffer() {
+    static ggml_backend_buffer b = [] {
+        ggml_backend_buffer x = {};
+        x.buft = dev_buft();
+        x.size = 1;
+        return x;
+    }();
+    return &b;
+}
+ggml_backend_buffer * host_buffer() {
+    static ggml_backend_buffer b = [] {
+        ggml_backend_buffer x = {};
+        x.buft = host_buft();
+        x.size = 1;
+        return x;
+    }();
+    return &b;
+}
+
+// Metadata-only MUL_MAT node: w {k, n} of `wt`, x {k, n_tok} f32, dst {n, n_tok}
+// f32; w is placed on the fake device buffer unless the caller changes it.
+struct kxn_tensors {
+    ggml_context * ctx = nullptr;
+    ggml_tensor *  w   = nullptr;
+    ggml_tensor *  x   = nullptr;
+    ggml_tensor *  dst = nullptr;
+
+    kxn_tensors(ggml_type wt, uint32_t n, uint32_t k, uint32_t n_tok) {
+        ggml_init_params ip = {
+            /*.mem_size =*/ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc =*/ true,
+        };
+        ctx = ggml_init(ip);
+        w   = ggml_new_tensor_2d(ctx, wt, (int64_t) k, (int64_t) n);
+        x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) k, (int64_t) n_tok);
+        dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) n, (int64_t) n_tok);
+        dst->op     = GGML_OP_MUL_MAT;
+        dst->src[0] = w;
+        dst->src[1] = x;
+        w->buffer   = dev_buffer();
+        w->data     = (void *) (uintptr_t) 0x1000;
+    }
+    ~kxn_tensors() {
+        if (ctx != nullptr) {
+            ggml_free(ctx);
+        }
+    }
+    kxn_tensors(const kxn_tensors &)            = delete;
+    kxn_tensors & operator=(const kxn_tensors &) = delete;
+};
+
+// env_snapshot::set without knob-table resets: proves the knob is a
+// constructor read rather than a per-dispatch environment lookup.
+struct raw_env : ggml::gaudi::env_snapshot {
+    static void set(const char * name, const char * value) {
+        env_snapshot::set(name, value, 1);
+    }
+};
+
+kxn_guard_inputs base_guards() {
+    kxn_guard_inputs g;
+    g.n       = 17408;
+    g.k       = 5120;
+    g.knob_on = true;  // every other flag defaults true
+    return g;
+}
+
+}  // namespace
+
+// 1. Strip decomposition.
+TEST(GaudiKxnStrip, Decompose27BAndSmallShapes) {
+    std::vector<kxn_strip> s;
+    ASSERT_TRUE(kxn_strip_decompose(17408, s));
+    ASSERT_EQ(s.size(), 5u);
+    EXPECT_EQ(s[0].row0, 0u);
+    EXPECT_EQ(s[0].rows, 4096u);
+    EXPECT_EQ(s[1].row0, 4096u);
+    EXPECT_EQ(s[1].rows, 4096u);
+    EXPECT_EQ(s[2].row0, 8192u);
+    EXPECT_EQ(s[2].rows, 4096u);
+    EXPECT_EQ(s[3].row0, 12288u);
+    EXPECT_EQ(s[3].rows, 4096u);
+    EXPECT_EQ(s[4].row0, 16384u);
+    EXPECT_EQ(s[4].rows, 1024u);
+
+    ASSERT_TRUE(kxn_strip_decompose(5120, s));
+    ASSERT_EQ(s.size(), 2u);
+    EXPECT_EQ(s[0].row0, 0u);
+    EXPECT_EQ(s[0].rows, 4096u);
+    EXPECT_EQ(s[1].row0, 4096u);
+    EXPECT_EQ(s[1].rows, 1024u);
+
+    ASSERT_TRUE(kxn_strip_decompose(1024, s));
+    ASSERT_EQ(s.size(), 1u);
+    EXPECT_EQ(s[0].row0, 0u);
+    EXPECT_EQ(s[0].rows, 1024u);
+
+    ASSERT_TRUE(kxn_strip_decompose(4096, s));
+    ASSERT_EQ(s.size(), 1u);
+    EXPECT_EQ(s[0].rows, 4096u);
+
+    ASSERT_TRUE(kxn_strip_decompose(4224, s));
+    ASSERT_EQ(s.size(), 2u);
+    EXPECT_EQ(s[0].rows, 4096u);
+    EXPECT_EQ(s[1].row0, 4096u);
+    EXPECT_EQ(s[1].rows, 128u);
+
+    // 640 rows: a single valid 128-multiple strip at row0 = 0.
+    ASSERT_TRUE(kxn_strip_decompose(640, s));
+    ASSERT_EQ(s.size(), 1u);
+    EXPECT_EQ(s[0].rows, 640u);
+}
+
+TEST(GaudiKxnStrip, DecomposeRefusesNon128Rows) {
+    std::vector<kxn_strip> s;
+    s.push_back({ 1, 2 });  // sentinel: refusal must clear the output
+    EXPECT_FALSE(kxn_strip_decompose(0, s));
+    EXPECT_TRUE(s.empty());
+    EXPECT_FALSE(kxn_strip_decompose(4160, s));  // 4096 + 64: tail % 128 != 0
+    EXPECT_TRUE(s.empty());
+    EXPECT_FALSE(kxn_strip_decompose(100, s));
+    EXPECT_FALSE(kxn_strip_decompose(127, s));
+    EXPECT_TRUE(s.empty());
+}
+
+// 2. Guard order, one flag off at a time.
+TEST(GaudiKxnStrip, GuardFunctionRefusesEachGuardByName) {
+    const kxn_guard_inputs base = base_guards();
+    ASSERT_EQ(kxn_claim_guards(base), kxn_refusal::ok) << kxn_refusal_name(kxn_claim_guards(base));
+
+    struct one_off {
+        kxn_guard_inputs g;
+        kxn_refusal      want;
+    };
+    auto with = [&](auto mutate) {
+        kxn_guard_inputs g = base;
+        mutate(g);
+        return g;
+    };
+    const std::vector<one_off> cases = {
+        { with([](kxn_guard_inputs & g) { g.knob_on = false; }), kxn_refusal::knob_off },
+        { with([](kxn_guard_inputs & g) { g.n_tok_gt_1 = false; }), kxn_refusal::n_tok_le_1 },
+        { with([](kxn_guard_inputs & g) { g.weight_q4_0 = false; }), kxn_refusal::weight_type },
+        { with([](kxn_guard_inputs & g) { g.seam_fp16 = false; }), kxn_refusal::bf16_seam },
+        { with([](kxn_guard_inputs & g) { g.dst_f32_contig = false; }), kxn_refusal::dst_type },
+        { with([](kxn_guard_inputs & g) { g.real_device = false; }), kxn_refusal::not_real_device },
+        { with([](kxn_guard_inputs & g) { g.fd_and_shape = false; }), kxn_refusal::bad_shape },
+        { with([](kxn_guard_inputs & g) { g.x_f32_contig = false; }), kxn_refusal::x_type },
+        { with([](kxn_guard_inputs & g) { g.w_contig = false; }), kxn_refusal::weight_not_contiguous },
+        { with([](kxn_guard_inputs & g) { g.w_device_buffer = false; }), kxn_refusal::weight_not_device },
+        { with([](kxn_guard_inputs & g) { g.tpc_eligible = false; }), kxn_refusal::tpc_ineligible },
+        { with([](kxn_guard_inputs & g) { g.strips_valid = false; }), kxn_refusal::strips_invalid },
+        { with([](kxn_guard_inputs & g) { g.n = 0; }), kxn_refusal::layout_overflow },
+        { with([](kxn_guard_inputs & g) { g.k = 16; }), kxn_refusal::layout_overflow },
+        { with([](kxn_guard_inputs & g) { g.n = 524288; g.k = 524288; }), kxn_refusal::layout_overflow },
+        { with([](kxn_guard_inputs & g) { g.one_activation = false; }), kxn_refusal::not_one_activation },
+        { with([](kxn_guard_inputs & g) { g.strip_plans_ok = false; }), kxn_refusal::strip_not_one_activation },
+        { with([](kxn_guard_inputs & g) { g.worth_it = false; }), kxn_refusal::weight_not_worth_it },
+        { with([](kxn_guard_inputs & g) { g.mme_mul_mat = false; }), kxn_refusal::mme_mul_mat_off },
+        { with([](kxn_guard_inputs & g) { g.mme_in_pass = false; }), kxn_refusal::mme_in_pass_off },
+        { with([](kxn_guard_inputs & g) { g.in_pass_ready = false; }), kxn_refusal::mme_in_pass_not_ready },
+        { with([](kxn_guard_inputs & g) { g.buffers_fenced = false; }), kxn_refusal::mme_not_fenced },
+        { with([](kxn_guard_inputs & g) { g.blk128_planes = false; }), kxn_refusal::no_blk128_planes },
+    };
+    for (const one_off & c : cases) {
+        const kxn_refusal r = kxn_claim_guards(c.g);
+        EXPECT_EQ(r, c.want) << "got " << kxn_refusal_name(r) << ", want " << kxn_refusal_name(c.want);
+        EXPECT_STRNE(kxn_refusal_name(c.want), "ok");
+    }
+
+    // Earlier guards win when several are false.
+    {
+        kxn_guard_inputs g = base;
+        g.n_tok_gt_1 = false;
+        g.weight_q4_0 = false;
+        g.blk128_planes = false;
+        EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_le_1);
+    }
+    {
+        kxn_guard_inputs g = base;
+        g.knob_on = false;
+        g.weight_q4_0 = false;
+        EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::knob_off);
+    }
+    {
+        kxn_guard_inputs g = base;
+        g.tpc_eligible = false;
+        g.one_activation = false;
+        EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::tpc_ineligible);
+    }
+}
+
+// 3. Knob: opt-in default OFF, and read once in the constructor.
+TEST(GaudiKxnStrip, KnobDefaultOffAndReadOnce) {
+    const char * name = "GGML_GAUDI_Q4_KXN";
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(ops_knobs::instance().q4_kxn()) << "unset must be OFF";
+
+    env_writer::setenv(name, "", 1);
+    EXPECT_FALSE(ops_knobs::instance().q4_kxn()) << "empty must be OFF";
+
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(ops_knobs::instance().q4_kxn()) << "exact \"0\" must be OFF";
+
+    for (const char * v : { "1", "on", "00", "0x0" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(ops_knobs::instance().q4_kxn()) << v;
+    }
+
+    // Read once: change the environment snapshot behind the knob table's back
+    // (no reset) and the cached value must not move.
+    env_writer::setenv(name, "1", 1);
+    ASSERT_TRUE(ops_knobs::instance().q4_kxn());
+    raw_env::set(name, "0");
+    EXPECT_TRUE(ops_knobs::instance().q4_kxn())
+        << "the knob must be a constructor read, not a per-dispatch env lookup";
+    ops_knobs::instance().reset();
+    EXPECT_FALSE(ops_knobs::instance().q4_kxn());
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(ops_knobs::instance().q4_kxn());
+}
+
+// 4. Production seam: every guard refusal returns false and leaves no side
+// effect on the launcher (and therefore no scratch slot, flush, cast, submit).
+TEST(GaudiKxnStrip, ClaimRefusalsLeaveNoSideEffects) {
+    const char * kxn = "GGML_GAUDI_Q4_KXN";
+    env_writer::unsetenv("GGML_GAUDI_MME_DT");
+    env_writer::unsetenv("GGML_GAUDI_MME_MUL_MAT");
+    env_writer::unsetenv("GGML_GAUDI_MME_IN_PASS");
+
+    auto expect_refused_quietly = [](kxn_tensors & t, recording_launcher & l, uint32_t n, uint32_t k,
+                                     uint32_t n_tok, const char * what) {
+        const bool engaged = mme_mul_mat_kxn_claim(l, t.w, t.dst, n, k, n_tok);
+        EXPECT_FALSE(engaged) << what;
+        EXPECT_TRUE(l.quiet()) << what << ": launch=" << l.launch_calls << " sync=" << l.sync_calls
+                               << " drain=" << l.drain_calls << " flush=" << l.flush_calls
+                               << " scratch=" << l.scratch_calls;
+    };
+
+    // knob off
+    {
+        env_writer::unsetenv(kxn);
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "knob off");
+    }
+
+    env_writer::setenv(kxn, "1", 1);
+
+    // n_tok <= 1 (the decode GEMV stays on the TPC path)
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 1);
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 1, "n_tok == 1");
+    }
+    // weight type
+    {
+        kxn_tensors t(GGML_TYPE_Q8_0, 4096, 5120, 2);
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "Q8_0 weight");
+    }
+    // bf16 seam (GGML_GAUDI_MME_DT=bf16 pins the seam away from the f16 strip)
+    {
+        env_writer::setenv("GGML_GAUDI_MME_DT", "bf16", 1);
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "bf16 seam");
+        env_writer::unsetenv("GGML_GAUDI_MME_DT");
+    }
+    // dst type / contiguity
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        t.dst->type = GGML_TYPE_F16;
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "dst not f32");
+    }
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        t.dst->nb[1] += 4;
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "dst not contiguous");
+    }
+    // not a real device
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        recording_launcher l;
+        l.real = false;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "not a real device");
+    }
+    // bad fd
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        recording_launcher l;
+        l.fd = -1;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "fd < 0");
+    }
+    // activation type / contiguity
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        t.x->type = GGML_TYPE_F16;
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "x not f32");
+    }
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        t.dst->src[1] = nullptr;
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "x null");
+    }
+    // weight contiguity
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        t.w->nb[1] += 64;
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "w not contiguous");
+    }
+    // weight not on a device buffer (null / host)
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        t.w->buffer = nullptr;
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "w buffer null");
+    }
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        t.w->buffer = host_buffer();
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "w host buffer");
+    }
+    // blk128-dequant shape contract: n % 128 == 0, k % 32 == 0
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4160, 5120, 2);
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4160, 5120, 2, "n % 128 != 0");
+    }
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5119, 2, "k % 32 != 0");
+    }
+    // past every cheap guard, the recording launcher is not an in-pass MME
+    // launcher: refuse quietly with nothing allocated or flushed.
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 2, "in-pass MME not ready");
+    }
+
+    env_writer::unsetenv(kxn);
+}

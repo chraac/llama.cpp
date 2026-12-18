@@ -547,3 +547,16 @@ uint64_t gaudi_scalar_f32(ggml::gaudi::gaudi_dispatch_state & state, int fd, flo
 // model.
 uint64_t gaudi_arena_touch(ggml::gaudi::gaudi_arena & ar, int fd);
 }  // namespace ggml::gaudi
+
+// h1392: the Q4_0 multi-token KxN on-the-fly strip claim (GGML_GAUDI_Q4_KXN,
+// opt-in). A sibling of the static mme_mul_mat_claim, tried before it in
+// gaudi_compute_mul_mat when the knob is on. Every guard refuses before any
+// side effect, leaving the op to fall through to the copy or TPC path.
+// Defined in gaudi-ops.cpp; declared here so the host guard/ordering test
+// (tests/test-gaudi-kxn-strip.cpp) drives the production seam.
+bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
+                           const struct ggml_tensor * w,
+                           struct ggml_tensor * dst,
+                           uint32_t n,
+                           uint32_t k,
+                           uint32_t n_tok);
