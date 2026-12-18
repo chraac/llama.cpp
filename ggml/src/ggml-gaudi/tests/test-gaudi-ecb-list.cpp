@@ -60,6 +60,11 @@ TEST(GaudiEcbList, DynamicListGolden) {
     for (size_t i = sizeof(golden); i < bytes.size(); i++) {
         ASSERT_EQ(bytes[i], 0) << "byte " << i;
     }
+
+    // h1389: canonical output md5 pin (hand-derived from the golden bytes)
+    char md[33];
+    ecb::md5_hex(buf, sizeof(buf), md);
+    EXPECT_STREQ("ffe7ddfa1b928a70f6d581dcfdb13b85", md);
 }
 
 TEST(GaudiEcbList, StaticListGoldenSingleCb) {
@@ -84,6 +89,11 @@ TEST(GaudiEcbList, StaticListGoldenSingleCb) {
     for (size_t i = sizeof(golden); i < bytes.size(); i++) {
         ASSERT_EQ(bytes[i], 0) << "byte " << i;
     }
+
+    // h1389: canonical output md5 pin (hand-derived from the golden bytes)
+    char md[33];
+    ecb::md5_hex(buf, sizeof(buf), md);
+    EXPECT_STREQ("a7df6325859d5b88a3fcfc4efd457ba4", md);
 }
 
 TEST(GaudiEcbList, StaticListGoldenTwoCbs) {
@@ -774,6 +784,189 @@ TEST(GaudiEcbList, StaticList2ChunkPadEndRejectsBadGeometry) {
     EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk_padend(nullptr, ecb::ECB_LIST_2CHUNK_SIZE, &d, 1));
     EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk_padend(buf, sizeof(buf), &d, ecb::MAX_STATIC_DESCS_2CHUNK + 1));
     EXPECT_EQ(0u, ecb::build_static_ecb_list_2chunk_padend(buf, sizeof(buf), nullptr, 1));
+}
+
+// Full-chunk edge rows (n == 30) for the two 256-B static variants: the 2-chunk
+// switch-CQ form (switch NOP @244, filler pad 1 @248) and the pad-end form (one
+// NOP @244, pad 2 = 62 - 2*30). Both were untested at the cap before h1389.
+TEST(GaudiEcbList, StaticList2ChunkFull30) {
+    ecb::static_desc d[ecb::MAX_STATIC_DESCS_2CHUNK];
+    for (uint32_t i = 0; i < ecb::MAX_STATIC_DESCS_2CHUNK; i++) {
+        d[i] = { 0x10, 0, i * 0x10, CPU_ID_ALL };
+    }
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE] = {};
+    ASSERT_EQ(ecb::build_static_ecb_list_2chunk(buf, sizeof(buf), d, ecb::MAX_STATIC_DESCS_2CHUNK),
+              ecb::ECB_LIST_2CHUNK_SIZE);
+    // last descriptor @4 + 8*29 = 236: cmd 4, cpu 0xFE, size 0x10, idx 0, offset 0x1D0
+    EXPECT_EQ(0x04u, buf[236]);
+    EXPECT_EQ(0xFEu, buf[237]);
+    EXPECT_EQ(0x10u, buf[238]);
+    EXPECT_EQ(0x00u, buf[239]);
+    EXPECT_EQ(0xD0u, buf[240]);
+    EXPECT_EQ(0x01u, buf[241]);
+    EXPECT_EQ(0x00u, buf[242]);
+    EXPECT_EQ(0x00u, buf[243]);
+    // switch_cq NOP @244 (padding 0), filler NOP @248 (padding 1 = 61 - 2*30)
+    const uint8_t tail[] = { 0x01, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00 };
+    ASSERT_EQ(0, memcmp(buf + 244, tail, sizeof(tail)));
+    for (uint32_t i = 252; i < ecb::ECB_LIST_2CHUNK_SIZE; i++) {
+        ASSERT_EQ(0u, buf[i]) << "byte " << i;
+    }
+    char md[33];
+    ecb::md5_hex(buf, sizeof(buf), md);
+    EXPECT_STREQ("fdee2188b6c905312705c5c93c3d06a5", md);
+}
+
+TEST(GaudiEcbList, StaticList2ChunkPadEndFull30) {
+    ecb::static_desc d[ecb::MAX_STATIC_DESCS_2CHUNK];
+    for (uint32_t i = 0; i < ecb::MAX_STATIC_DESCS_2CHUNK; i++) {
+        d[i] = { 0x10, 0, i * 0x10, CPU_ID_ALL };
+    }
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE] = {};
+    ASSERT_EQ(ecb::build_static_ecb_list_2chunk_padend(buf, sizeof(buf), d, ecb::MAX_STATIC_DESCS_2CHUNK),
+              ecb::ECB_LIST_2CHUNK_SIZE);
+    // last descriptor @236: same word/offset as StaticList2ChunkFull30
+    EXPECT_EQ(0x04u, buf[236]);
+    EXPECT_EQ(0xFEu, buf[237]);
+    EXPECT_EQ(0x10u, buf[238]);
+    EXPECT_EQ(0x00u, buf[239]);
+    EXPECT_EQ(0xD0u, buf[240]);
+    EXPECT_EQ(0x01u, buf[241]);
+    EXPECT_EQ(0x00u, buf[242]);
+    EXPECT_EQ(0x00u, buf[243]);
+    // ONE switch_cq=0 padding NOP @244 with padding 2 = (256 - 244 - 4)/4
+    const uint8_t tail[] = { 0x01, 0x04, 0x00, 0x00 };
+    ASSERT_EQ(0, memcmp(buf + 244, tail, sizeof(tail)));
+    for (uint32_t i = 248; i < ecb::ECB_LIST_2CHUNK_SIZE; i++) {
+        ASSERT_EQ(0u, buf[i]) << "byte " << i;
+    }
+    char md[33];
+    ecb::md5_hex(buf, sizeof(buf), md);
+    EXPECT_STREQ("8ec47e88eb06553723bdee0e4265d0fc", md);
+}
+
+// h1389 — h748 three-descriptor static list: the LAST descriptor carries
+// yield=1 (vendor yieldEn on static_desc_v2[2]); the 256-B shell is the
+// two-chunk form with switch_cq NOP then filler.
+TEST(GaudiEcbList, StaticList3DescGolden) {
+    const ecb::static_desc d[3] = {
+        { 0x100, /*addr_index=*/0, /*addr_offset=*/0x0000, CPU_ID_ALL },
+        { 0x040, /*addr_index=*/1, /*addr_offset=*/0x0200, CPU_ID_TPC_QMAN_ARC0 },
+        { 0x300, /*addr_index=*/0, /*addr_offset=*/0x0820, CPU_ID_ALL },
+    };
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE] = {};
+    ASSERT_EQ(ecb::build_static_ecb_list_3desc(buf, sizeof(buf), d, 3), ecb::ECB_LIST_2CHUNK_SIZE);
+
+    const uint8_t golden[] = {
+        // LIST_SIZE: 256 bytes, topology_start, yield OFF
+        0x20, 0x00, 0x01, 0x00,
+        // desc 0: cmd 4, yield 0, cpu 0xFE, size 0x100, idx 0; offset 0
+        0x04, 0xFE, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        // desc 1: cmd 4, yield 0, cpu 6, size 0x40, idx 1; offset 0x200
+        0x04, 0x06, 0x40, 0x20, 0x00, 0x02, 0x00, 0x00,
+        // desc 2 (last): cmd 4, yield 1, cpu 0xFE, size 0x300, idx 0; offset 0x820
+        0x14, 0xFE, 0x00, 0x03, 0x20, 0x08, 0x00, 0x00,
+        // switch_cq NOP after the last command: cmd 1, switch_cq, padding 0
+        0x01, 0x01, 0x00, 0x00,
+        // filler NOP: padding 55 = 61 - 2*3 dwords
+        0x01, 0x6E, 0x00, 0x00,
+    };
+    const std::vector<uint8_t> bytes = bytes_of(buf, sizeof(buf));
+    ASSERT_EQ(0, memcmp(bytes.data(), golden, sizeof(golden)));
+    for (size_t i = sizeof(golden); i < bytes.size(); i++) {
+        ASSERT_EQ(bytes[i], 0) << "byte " << i;
+    }
+    char md[33];
+    ecb::md5_hex(buf, sizeof(buf), md);
+    EXPECT_STREQ("196af06124696de2cded96b7e9095232", md);
+
+    // h327 opcode overwrite moves only the low nibble; the last desc keeps yield
+    uint8_t buf5[ecb::ECB_LIST_2CHUNK_SIZE] = {};
+    ASSERT_EQ(ecb::build_static_ecb_list_3desc(buf5, sizeof(buf5), d, 3, /*opcode=*/5), ecb::ECB_LIST_2CHUNK_SIZE);
+    EXPECT_EQ(0x05u, buf5[4]);
+    EXPECT_EQ(0x05u, buf5[12]);
+    EXPECT_EQ(0x15u, buf5[20]);
+
+    // n == 0 is valid: LIST_SIZE, switch_cq NOP @4, filler pad 61 @8
+    uint8_t buf0[ecb::ECB_LIST_2CHUNK_SIZE] = {};
+    ASSERT_EQ(ecb::build_static_ecb_list_3desc(buf0, sizeof(buf0), nullptr, 0), ecb::ECB_LIST_2CHUNK_SIZE);
+    const uint8_t head0[] = {
+        0x20, 0x00, 0x01, 0x00,
+        0x01, 0x01, 0x00, 0x00,
+        0x01, 0x7A, 0x00, 0x00,
+    };
+    ASSERT_EQ(0, memcmp(buf0, head0, sizeof(head0)));
+
+    // full chunk: 30 descriptors, last one yields; switch NOP @244, filler @248
+    ecb::static_desc d30[ecb::MAX_STATIC_DESCS_2CHUNK];
+    for (uint32_t i = 0; i < ecb::MAX_STATIC_DESCS_2CHUNK; i++) {
+        d30[i] = { 0x10, 0, i * 0x10, CPU_ID_ALL };
+    }
+    uint8_t full[ecb::ECB_LIST_2CHUNK_SIZE] = {};
+    ASSERT_EQ(ecb::build_static_ecb_list_3desc(full, sizeof(full), d30, ecb::MAX_STATIC_DESCS_2CHUNK),
+              ecb::ECB_LIST_2CHUNK_SIZE);
+    // desc 29 @236: cmd 4 | yield 1, cpu 0xFE, size 0x10, idx 0; offset 0x1D0
+    const uint8_t last[] = { 0x14, 0xFE, 0x10, 0x00, 0xD0, 0x01, 0x00, 0x00 };
+    ASSERT_EQ(0, memcmp(full + 236, last, sizeof(last)));
+    const uint8_t tail30[] = { 0x01, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00 };
+    ASSERT_EQ(0, memcmp(full + 244, tail30, sizeof(tail30)));
+    for (uint32_t i = 252; i < ecb::ECB_LIST_2CHUNK_SIZE; i++) {
+        ASSERT_EQ(0u, full[i]) << "byte " << i;
+    }
+}
+
+TEST(GaudiEcbList, StaticList3DescRejectsBadGeometry) {
+    const ecb::static_desc d = { 768, 0, 0x820, CPU_ID_ALL };
+    uint8_t buf[ecb::ECB_LIST_2CHUNK_SIZE];
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_3desc(buf, ecb::ECB_LIST_2CHUNK_SIZE - 1, &d, 1));
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_3desc(nullptr, ecb::ECB_LIST_2CHUNK_SIZE, &d, 1));
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_3desc(buf, sizeof(buf), &d, ecb::MAX_STATIC_DESCS_2CHUNK + 1));
+    EXPECT_EQ(0u, ecb::build_static_ecb_list_3desc(buf, sizeof(buf), nullptr, 1));
+}
+
+// h1389 — h748 TPC blobs (previously untested). packet_wreg_bulk header =
+// size64 (n) | reg_offset<<8 | opcode 2<<24 | msg_barrier 1<<31, then n LE
+// 64-bit addresses; baseRegLatencyWaBlob = WREG_32(1 -> 0xA2C8) + FENCE.
+TEST(GaudiEcbList, TpcPatchingBlobGolden) {
+    const uint64_t addrs[2] = { 0x1122334455667788ull, 0x0000000090001234ull };
+    uint8_t buf[24] = {};
+    ASSERT_EQ(24u, ecb::build_tpc_patching_blob(buf, sizeof(buf), addrs, 2));
+    const uint8_t golden[] = {
+        // size64 = 2
+        0x02, 0x00, 0x00, 0x00,
+        // reg_offset 0xA900<<8 | WREG_BULK 2<<24 | msg_barrier 1<<31 = 0x82A90000
+        0x00, 0x00, 0xA9, 0x82,
+        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        0x34, 0x12, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00,
+    };
+    ASSERT_EQ(0, memcmp(buf, golden, sizeof(golden)));
+    EXPECT_EQ(ecb::TPC_PATCHING_REG, 0xA900u);
+
+    uint8_t tiny[23];
+    EXPECT_EQ(0u, ecb::build_tpc_patching_blob(tiny, sizeof(tiny), addrs, 2));
+    EXPECT_EQ(0u, ecb::build_tpc_patching_blob(buf, sizeof(buf), addrs, 0));
+    EXPECT_EQ(0u, ecb::build_tpc_patching_blob(buf, sizeof(buf), nullptr, 1));
+    EXPECT_EQ(0u, ecb::build_tpc_patching_blob(nullptr, sizeof(buf), addrs, 1));
+    EXPECT_EQ(0u, ecb::build_tpc_patching_blob(buf, sizeof(buf), addrs, 0x10000u));
+}
+
+TEST(GaudiEcbList, TpcLatencyWaBlobGolden) {
+    uint8_t buf[ecb::TPC_LATENCYWA_BYTES] = {};
+    ASSERT_EQ(16u, ecb::build_tpc_latencywa_blob(buf, sizeof(buf)));
+    const uint8_t golden[] = {
+        // WREG_32 value 1
+        0x01, 0x00, 0x00, 0x00,
+        // reg 0xA2C8<<8 | WREG_32 1<<24 | msg_barrier 1<<31 = 0x81A2C800
+        0x00, 0xC8, 0xA2, 0x81,
+        // fence dec 1 | target 1<<16 | id 2<<30 = 0x80010001
+        0x01, 0x00, 0x01, 0x80,
+        // fence opcode 8<<24 = 0x08000000
+        0x00, 0x00, 0x00, 0x08,
+    };
+    ASSERT_EQ(0, memcmp(buf, golden, sizeof(golden)));
+    uint8_t tiny[15];
+    EXPECT_EQ(0u, ecb::build_tpc_latencywa_blob(tiny, sizeof(tiny)));
+    EXPECT_EQ(0u, ecb::build_tpc_latencywa_blob(nullptr, sizeof(buf)));
 }
 
 // h1337 Item 3 — the scheduler LBW_WRITE's 12 bytes. dst = 0xFC100000 (dcore0 SM

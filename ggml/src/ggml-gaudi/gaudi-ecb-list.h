@@ -45,12 +45,20 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 
 #include "gaudi-arc-cmds.h"  // CPU_ID_* live next to the other transports' tables
 #include "vendor/scal/gaudi2_stream_pkts.h"
+
+// The ECB list wire format is little-endian; the packet structs below are
+// memcpy'd to the wire directly, so a big-endian target must not build this.
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "gaudi-ecb-list wire packets require a little-endian target"
+#endif
 
 namespace ggml::gaudi::ecb {
 
@@ -72,6 +80,52 @@ namespace ggml::gaudi::ecb {
 // ---------------------------------------------------------------------------
 constexpr uint32_t kStaticDescV2Fw = 5;
 constexpr uint32_t kSfgFw          = 6;
+
+// ---------------------------------------------------------------------------
+// h1389 — ECB list wire packets. Every member is uint32_t, so natural
+// alignment adds no hidden padding; the bit packing stays in the vendored
+// ecb_*_word helpers. A NOP's header is followed in the list by
+// `padding_dwords` zero dwords (the stage's zero-initialised bytes).
+// ---------------------------------------------------------------------------
+namespace wire {
+
+struct ecb_list_size_pkt {
+    uint32_t word0;  // @0, 4 B: cmd:4 | yield:1 | topology_start:1 | list_bytes:24
+    static inline ecb_list_size_pkt make(uint32_t list_bytes, bool topology_start, bool yield) {
+        return { ecb_list_size_word(list_bytes, topology_start, yield) };
+    }
+};
+
+struct ecb_nop_pkt {
+    uint32_t word0;  // @0, 4 B header; padding_dwords zero dwords follow in the list
+    static inline ecb_nop_pkt make(uint32_t padding_dwords, bool switch_cq, uint32_t dma_completion, bool yield) {
+        return { ecb_nop_word(padding_dwords, switch_cq, dma_completion, yield) };
+    }
+};
+
+struct ecb_static_desc_pkt {
+    uint32_t word0;        // @0, cmd|yield|cpu_index|size_bytes|addr_index
+    uint32_t addr_offset;  // @4, bytes
+    static inline ecb_static_desc_pkt make(uint32_t cpu_index, uint32_t size_bytes, uint32_t addr_index,
+                                           uint32_t addr_offset, bool yield, uint32_t opcode) {
+        uint32_t w0 = ecb_static_desc_word0(cpu_index, size_bytes, addr_index, yield);
+        w0          = (w0 & ~0xFu) | (opcode & 0xFu);  // h327 opcode overwrite, same as before
+        return { w0, addr_offset };
+    }
+};
+
+static_assert(sizeof(ecb_list_size_pkt) == 4 && alignof(ecb_list_size_pkt) == 4);
+static_assert(sizeof(ecb_nop_pkt) == 4 && alignof(ecb_nop_pkt) == 4);
+static_assert(sizeof(ecb_static_desc_pkt) == 8 && alignof(ecb_static_desc_pkt) == 4);
+static_assert(offsetof(ecb_list_size_pkt, word0) == 0);
+static_assert(offsetof(ecb_nop_pkt, word0) == 0);
+static_assert(offsetof(ecb_static_desc_pkt, word0) == 0);
+static_assert(offsetof(ecb_static_desc_pkt, addr_offset) == 4);
+static_assert(std::is_trivially_copyable_v<ecb_list_size_pkt>);
+static_assert(std::is_trivially_copyable_v<ecb_nop_pkt>);
+static_assert(std::is_trivially_copyable_v<ecb_static_desc_pkt>);
+
+}  // namespace wire
 
 // ---------------------------------------------------------------------------
 // ECB lists

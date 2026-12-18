@@ -24,6 +24,8 @@
 
 #include "gaudi-ecb-list.h"
 
+#include <array>
+#include <cassert>
 #include <cstring>
 
 namespace ggml::gaudi::ecb {
@@ -34,14 +36,25 @@ void put_u32(uint8_t * p, uint32_t offset, uint32_t value) {
     memcpy(p + offset, &value, sizeof(value));
 }
 
-// A trailing NOP that pads the rest of the chunk: 4 bytes of header plus
-// `pad_dwords` dwords of payload (eng_arc_cmd_nop_t.padding). h340: the
-// chunk-terminating NOP of a 256-B list carries switch_cq; the shipped
-// one-chunk call sites leave it false, so their bytes are unchanged.
-void put_pad_nop(uint8_t * p, uint32_t offset, uint32_t chunk_end, bool switch_cq = false) {
-    const uint32_t remaining = chunk_end - offset;
-    const uint32_t pad_dwords = (remaining - 4) / 4;
-    put_u32(p, offset, ecb_nop_word(pad_dwords, switch_cq, /*dma_completion=*/0, /*yield=*/false));
+// h1389 — a fixed-capacity byte stage filled with typed wire packets and
+// emitted in one memcpy. The array is zero-initialised, which supplies the
+// zero payload dwords of a NOP without any extra writes (replaces memset).
+template <size_t N>
+struct ecb_list_stage {
+    std::array<uint8_t, N> bytes{};  // zero-initialised: NOP payload padding stays zero
+    uint32_t               off = 0;
+    template <typename Pkt>
+    void put(const Pkt & pkt) {
+        static_assert(std::is_trivially_copyable_v<Pkt>);
+        assert(off + sizeof(Pkt) <= N);
+        memcpy(bytes.data() + off, &pkt, sizeof(Pkt));
+        off += sizeof(Pkt);
+    }
+};
+
+wire::ecb_static_desc_pkt static_desc_pkt(const static_desc & d, bool yield, uint32_t opcode) {
+    return wire::ecb_static_desc_pkt::make(d.cpu_index, d.size_bytes & 0x1FFF, d.addr_index, d.addr_offset, yield,
+                                           opcode);
 }
 
 }  // namespace
@@ -53,27 +66,19 @@ uint32_t build_static_ecb_list(uint8_t * out, uint32_t out_capacity, const stati
         return 0;
     }
 
-    memset(out, 0, total);
-
+    ecb_list_stage<ECB_CHUNK_SIZE> st;
     // LIST_SIZE first: total list bytes including this command, start of a
     // new topology, yield on list end (reference: createSingleValidEcbList).
-    put_u32(out, 0, ecb_list_size_word(total, /*topology_start=*/true, /*yield=*/true));
+    st.put(wire::ecb_list_size_pkt::make(total, /*topology_start=*/true, /*yield=*/true));
 
-    uint32_t off = 4;
     for (uint32_t i = 0; i < n_descs; i++) {
-        ecb_write_static_desc(out + off, descs[i].cpu_index, descs[i].size_bytes & 0x1FFF, descs[i].addr_index,
-                              descs[i].addr_offset, /*yield=*/false);
-        // h327: the vendored writer hard-codes ECB_CMD_STATIC_DESC_V2 in the
-        // low nibble; overwrite it with the caller's opcode. The default is
-        // that same value, so the default path stays byte-identical.
-        uint32_t w0 = 0;
-        memcpy(&w0, out + off, sizeof(w0));
-        w0 = (w0 & ~0xFu) | (opcode & 0xFu);
-        memcpy(out + off, &w0, sizeof(w0));
-        off += ECB_PKT_STATIC_DESC_WORDS * 4;
+        st.put(static_desc_pkt(descs[i], /*yield=*/false, opcode));
     }
 
-    put_pad_nop(out, off, total);
+    // Trailing NOP pads the rest of the chunk: padding = 30 - 2n dwords.
+    st.put(wire::ecb_nop_pkt::make((total - st.off - 4) / 4, /*switch_cq=*/false, /*dma_completion=*/0,
+                                   /*yield=*/false));
+    memcpy(out, st.bytes.data(), total);
     return total;
 }
 
@@ -81,9 +86,11 @@ uint32_t build_dynamic_ecb_list(uint8_t * out, uint32_t out_capacity) {
     if (out == nullptr || out_capacity < DYNAMIC_LIST_SIZE) {
         return 0;
     }
-    memset(out, 0, DYNAMIC_LIST_SIZE);
-    put_u32(out, 0, ecb_list_size_word(DYNAMIC_LIST_SIZE, /*topology_start=*/true, /*yield=*/true));
-    put_pad_nop(out, 4, DYNAMIC_LIST_SIZE);
+    ecb_list_stage<ECB_CHUNK_SIZE> st;
+    st.put(wire::ecb_list_size_pkt::make(DYNAMIC_LIST_SIZE, /*topology_start=*/true, /*yield=*/true));
+    st.put(wire::ecb_nop_pkt::make((DYNAMIC_LIST_SIZE - st.off - 4) / 4, /*switch_cq=*/false,
+                                   /*dma_completion=*/0, /*yield=*/false));  // pad 30 dwords
+    memcpy(out, st.bytes.data(), DYNAMIC_LIST_SIZE);
     return DYNAMIC_LIST_SIZE;
 }
 
@@ -94,13 +101,16 @@ uint32_t build_dynamic_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity) {
     if (out == nullptr || out_capacity < total) {
         return 0;
     }
-    memset(out, 0, total);
+    ecb_list_stage<ECB_LIST_2CHUNK_SIZE> st;
     // LIST_SIZE: total bytes, start of topology, yield OFF (inert on HL-225).
-    put_u32(out, 0, ecb_list_size_word(total, /*topology_start=*/true, /*yield=*/false));
+    st.put(wire::ecb_list_size_pkt::make(total, /*topology_start=*/true, /*yield=*/false));
     // The dynamic list's start carries a switch_cq NOP (GC recipe_ecb.cpp:80-82).
-    put_u32(out, 4, ecb_nop_word(/*padding_dwords=*/0, /*switch_cq=*/true, /*dma_completion=*/0, /*yield=*/false));
-    // Filler NOP (switch_cq off) to the 256-byte end.
-    put_pad_nop(out, 8, total);
+    st.put(wire::ecb_nop_pkt::make(/*padding_dwords=*/0, /*switch_cq=*/true, /*dma_completion=*/0,
+                                   /*yield=*/false));
+    // Filler NOP (switch_cq off) to the 256-byte end: padding 61 dwords.
+    st.put(wire::ecb_nop_pkt::make((total - st.off - 4) / 4, /*switch_cq=*/false, /*dma_completion=*/0,
+                                   /*yield=*/false));
+    memcpy(out, st.bytes.data(), total);
     return total;
 }
 
@@ -111,29 +121,22 @@ uint32_t build_static_ecb_list_2chunk(uint8_t * out, uint32_t out_capacity, cons
         return 0;
     }
 
-    memset(out, 0, total);
-
+    ecb_list_stage<ECB_LIST_2CHUNK_SIZE> st;
     // LIST_SIZE: 256 bytes, start of topology, yield OFF.
-    put_u32(out, 0, ecb_list_size_word(total, /*topology_start=*/true, /*yield=*/false));
+    st.put(wire::ecb_list_size_pkt::make(total, /*topology_start=*/true, /*yield=*/false));
 
-    uint32_t off = 4;
     for (uint32_t i = 0; i < n_descs; i++) {
-        ecb_write_static_desc(out + off, descs[i].cpu_index, descs[i].size_bytes & 0x1FFF, descs[i].addr_index,
-                              descs[i].addr_offset, /*yield=*/false);
-        // opcode overwrite (h327 mechanism), default = the vendored writer's.
-        uint32_t w0 = 0;
-        memcpy(&w0, out + off, sizeof(w0));
-        w0 = (w0 & ~0xFu) | (opcode & 0xFu);
-        memcpy(out + off, &w0, sizeof(w0));
-        off += ECB_PKT_STATIC_DESC_WORDS * 4;
+        st.put(static_desc_pkt(descs[i], /*yield=*/false, opcode));
     }
 
     // The static list's END carries the switch_cq NOP (GC recipe_ecb.cpp:139-145):
     // a 4-byte NOP (padding 0) immediately after the last command.
-    put_u32(out, off, ecb_nop_word(/*padding_dwords=*/0, /*switch_cq=*/true, /*dma_completion=*/0, /*yield=*/false));
-    off += 4;
-    // Filler NOP (switch_cq off) to the 256-byte end.
-    put_pad_nop(out, off, total);
+    st.put(wire::ecb_nop_pkt::make(/*padding_dwords=*/0, /*switch_cq=*/true, /*dma_completion=*/0,
+                                   /*yield=*/false));
+    // Filler NOP (switch_cq off) to the 256-byte end: padding 61 - 2n dwords.
+    st.put(wire::ecb_nop_pkt::make((total - st.off - 4) / 4, /*switch_cq=*/false, /*dma_completion=*/0,
+                                   /*yield=*/false));
+    memcpy(out, st.bytes.data(), total);
     return total;
 }
 
@@ -152,25 +155,18 @@ uint32_t build_static_ecb_list_2chunk_padend(uint8_t * out, uint32_t out_capacit
         return 0;
     }
 
-    memset(out, 0, total);
+    ecb_list_stage<ECB_LIST_2CHUNK_SIZE> st;
+    st.put(wire::ecb_list_size_pkt::make(total, /*topology_start=*/true, /*yield=*/false));
 
-    put_u32(out, 0, ecb_list_size_word(total, /*topology_start=*/true, /*yield=*/false));
-
-    uint32_t off = 4;
     for (uint32_t i = 0; i < n_descs; i++) {
-        ecb_write_static_desc(out + off, descs[i].cpu_index, descs[i].size_bytes & 0x1FFF, descs[i].addr_index,
-                              descs[i].addr_offset, /*yield=*/false);
-        // opcode overwrite (h327 mechanism), default = the vendored writer's.
-        uint32_t w0 = 0;
-        memcpy(&w0, out + off, sizeof(w0));
-        w0 = (w0 & ~0xFu) | (opcode & 0xFu);
-        memcpy(out + off, &w0, sizeof(w0));
-        off += ECB_PKT_STATIC_DESC_WORDS * 4;
+        st.put(static_desc_pkt(descs[i], /*yield=*/false, opcode));
     }
 
     // ONE padding NOP immediately after the last descriptor, switch_cq/dma/yield
-    // off; put_pad_nop emits ecb_nop_word((total - off - 4)/4, false, 0, false).
-    put_pad_nop(out, off, total);
+    // off; padding covers the rest of the chunk: 62 - 2n dwords.
+    st.put(wire::ecb_nop_pkt::make((total - st.off - 4) / 4, /*switch_cq=*/false, /*dma_completion=*/0,
+                                   /*yield=*/false));
+    memcpy(out, st.bytes.data(), total);
     return total;
 }
 
@@ -185,25 +181,20 @@ uint32_t build_static_ecb_list_3desc(uint8_t * out, uint32_t out_capacity, const
         return 0;
     }
 
-    memset(out, 0, total);
+    ecb_list_stage<ECB_LIST_2CHUNK_SIZE> st;
+    st.put(wire::ecb_list_size_pkt::make(total, /*topology_start=*/true, /*yield=*/false));
 
-    put_u32(out, 0, ecb_list_size_word(total, /*topology_start=*/true, /*yield=*/false));
-
-    uint32_t off = 4;
     for (uint32_t i = 0; i < n_descs; i++) {
         const bool last = (i + 1 == n_descs);
-        ecb_write_static_desc(out + off, descs[i].cpu_index, descs[i].size_bytes & 0x1FFF, descs[i].addr_index,
-                              descs[i].addr_offset, /*yield=*/last);
-        uint32_t w0 = 0;
-        memcpy(&w0, out + off, sizeof(w0));
-        w0 = (w0 & ~0xFu) | (opcode & 0xFu);
-        memcpy(out + off, &w0, sizeof(w0));
-        off += ECB_PKT_STATIC_DESC_WORDS * 4;
+        st.put(static_desc_pkt(descs[i], /*yield=*/last, opcode));
     }
 
-    put_u32(out, off, ecb_nop_word(/*padding_dwords=*/0, /*switch_cq=*/true, /*dma_completion=*/0, /*yield=*/false));
-    off += 4;
-    put_pad_nop(out, off, total);
+    st.put(wire::ecb_nop_pkt::make(/*padding_dwords=*/0, /*switch_cq=*/true, /*dma_completion=*/0,
+                                   /*yield=*/false));
+    // Filler NOP (switch_cq off) to the 256-byte end: padding 61 - 2n dwords.
+    st.put(wire::ecb_nop_pkt::make((total - st.off - 4) / 4, /*switch_cq=*/false, /*dma_completion=*/0,
+                                   /*yield=*/false));
+    memcpy(out, st.bytes.data(), total);
     return total;
 }
 
