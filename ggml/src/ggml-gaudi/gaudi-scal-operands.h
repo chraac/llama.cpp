@@ -49,6 +49,8 @@
 #include <memory>
 #include <string>
 
+#include "gaudi-scal-iface.h"
+
 namespace ggml::gaudi {
 
 // h1317 Item 15: the fourth argument to scal_init — the ARC-FW synapse config
@@ -123,24 +125,21 @@ class scal_operands {
     // buffers against it — it does NOT call scal_init itself.
     void * scal_handle() const { return scal_; }
 
+    // The libscal.so symbol table bound once by open()/adopt(). Borrowed by the
+    // session's scal-stream/copy/MME-stream/completion helpers so none of them
+    // repeats the dlopen/dlsym (nullptr only when the seam is off).
+    const scal_iface * iface() const { return iface_.get(); }
+
   private:
     scal_operands() = default;
     void destroy();
 
     int    fd_   = -1;
     bool   owned_ = true;    // false when adopt() borrowed the handle (no destroy)
-    void * lib_  = nullptr;  // dlopen("libscal.so") — never dlclose'd
+    std::unique_ptr<scal_iface> iface_;  // libscal.so dlopen + symbols, once
     void * scal_        = nullptr;  // scal_handle_t
     void * pool_        = nullptr;  // scal_pool_handle_t (global_hbm)
     void * pool_shared_ = nullptr;  // scal_pool_handle_t (hbm_shared)
-
-    // the scal C symbols, resolved by open(). void* so the header does not need
-    // scal.h (it is not installed in the image).
-    void * (*fn_alloc_)(void * pool, uint64_t size, uint64_t align, void ** buff) = nullptr;
-    int    (*fn_free_)(void * buff)                                               = nullptr;
-    int    (*fn_buf_info_)(void * buff, void * info)                              = nullptr;
-    int    (*fn_pool_info_)(void * pool, void * info)                             = nullptr;
-    void   (*fn_destroy_)(void * scal)                                            = nullptr;
 };
 
 // free-function form of scal_operands::open (the plan's `scal_operands_open`)

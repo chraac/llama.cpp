@@ -1617,8 +1617,13 @@ scal_copy * hlthunk_session::scal_copy_transport() {
         }
         return nullptr;
     }
-    std::string err;
-    scal_copy_ = scal_copy::open(sh, &err);
+    std::string        err;
+    const scal_iface * iface = ops != nullptr ? ops->iface() : nullptr;
+    if (iface == nullptr) {
+        fprintf(stderr, "ggml-gaudi: GGML_GAUDI_SCAL_COPY: libscal symbols unavailable\n");
+        return nullptr;
+    }
+    scal_copy_ = scal_copy::open(*iface, sh, &err);
     if (!scal_copy_) {
         fprintf(stderr, "ggml-gaudi: GGML_GAUDI_SCAL_COPY: transport open failed: %s\n", err.c_str());
         return nullptr;

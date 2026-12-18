@@ -53,6 +53,7 @@
 namespace ggml::gaudi {
 
 class sched_arc_debug;  // gaudi-sched-arc.h: the per-fd SET_MODE refcount
+class scal_iface;       // gaudi-scal-iface.h: the one libscal.so symbol table
 
 // h1317: the vendor compute0 submit route's state (gaudi-scal-stream.cpp). Held
 // opaquely by scal_stream so the header need not expose the scal ABI structs.
@@ -261,9 +262,11 @@ class scal_copy {
     static bool enabled();
 
     // Resolve scal's pdma_tx0 (h2d) and pdma_rx0 (d2h) streams + completion
-    // groups + host command buffers from `scal_handle`. nullptr on any failure
-    // or when the seam is off (the caller then keeps the seam-off path).
-    static std::unique_ptr<scal_copy> open(void * scal_handle, std::string * err);
+    // groups + host command buffers from `scal_handle` through the caller's
+    // already-resolved libscal symbol table (`iface`, owned by the scal operand
+    // shim). nullptr on any failure or when the seam is off (the caller then
+    // keeps the seam-off path).
+    static std::unique_ptr<scal_copy> open(const scal_iface & iface, void * scal_handle, std::string * err);
     ~scal_copy();
     scal_copy(const scal_copy &)             = delete;
     scal_copy & operator=(const scal_copy &) = delete;

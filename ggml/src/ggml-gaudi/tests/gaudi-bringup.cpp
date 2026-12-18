@@ -31938,6 +31938,17 @@ static int rung_h696_mixed() {
     // destructor frees scal buffers, and the rung's `finish` destroys scal
     // first (scal_free after scal_destroy is UB).
     scal_copy * unit_copy = nullptr;
+    std::unique_ptr<scal_iface> unit_iface;
+    auto                        unit_scal_iface = [&]() -> const scal_iface * {
+        if (unit_iface == nullptr) {
+            std::string ierr;
+            unit_iface = scal_iface::load(&ierr);
+            if (unit_iface == nullptr) {
+                printf("[H696 FAIL] scal_iface load: %s\n", ierr.c_str());
+            }
+        }
+        return unit_iface.get();
+    };
     auto        copy_pair = [&](const char * when) {
         std::vector<uint8_t> src(4096), got(4096, 0);
         for (size_t i = 0; i < src.size(); i++) {
@@ -32022,7 +32033,8 @@ static int rung_h696_mixed() {
     };
     if (unit_arm == 5u) {
         std::string cerr;
-        unit_copy = scal_copy::open(sh, &cerr).release();  // leaked: see BINDING above
+        const scal_iface * cif = unit_scal_iface();
+        unit_copy = cif != nullptr ? scal_copy::open(*cif, sh, &cerr).release() : nullptr;  // leaked: see BINDING above
         if (unit_copy == nullptr) {
             printf("[H696 FAIL] unit U5: scal_copy::open failed (%s) — the pass still runs, no copy pair made\n",
                    cerr.c_str());
@@ -32043,7 +32055,8 @@ static int rung_h696_mixed() {
     }
     if (unit_arm == 6u) {
         std::string cerr;
-        unit_copy = scal_copy::open(sh, &cerr).release();  // leaked: finish destroys scal first
+        const scal_iface * cif = unit_scal_iface();
+        unit_copy = cif != nullptr ? scal_copy::open(*cif, sh, &cerr).release() : nullptr;  // leaked: finish destroys scal first
         if (unit_copy == nullptr) {
             printf("[H696 FAIL] unit U6: scal_copy::open failed (%s) — no copy pair made\n", cerr.c_str());
         } else {
@@ -32255,7 +32268,8 @@ static int rung_h696_mixed() {
     // readbacks (see BINDING in 6b).
     if (unit_arm == 5u) {
         std::string cerr2;
-        scal_copy * post_copy = scal_copy::open(sh, &cerr2).release();  // leaked: see 6b
+        const scal_iface * cif2 = unit_scal_iface();
+        scal_copy * post_copy = cif2 != nullptr ? scal_copy::open(*cif2, sh, &cerr2).release() : nullptr;  // leaked: see 6b
         if (post_copy == nullptr) {
             printf("[H696 FAIL] unit U5: post-pass scal_copy::open failed (%s)\n", cerr2.c_str());
         } else {

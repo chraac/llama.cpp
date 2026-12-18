@@ -48,7 +48,6 @@
 #include <utility>
 
 #if defined(__unix__) || defined(__APPLE__)
-#    include <dlfcn.h>
 #    include <sys/mman.h>
 #    include <unistd.h>
 #endif
@@ -283,22 +282,15 @@ bool scal_stream::init(std::string * err) {
         hlthunk_session * sess = gaudi_session_peek(fd_);
         scal_operands *   ops  = sess != nullptr ? sess->scal() : nullptr;
         void *            sh   = ops != nullptr ? ops->scal_handle() : nullptr;
-        void *            lib  = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
-        auto sym = [lib](const char * n) -> void * { return lib != nullptr ? dlsym(lib, n) : nullptr; };
-        auto get_pool  = (int (*)(void *, const char *, void **)) sym("scal_get_pool_handle_by_name");
-        auto alloc_buf = (int (*)(void *, uint64_t, void **)) sym("scal_allocate_buffer");
-        auto buf_info  = (int (*)(void *, void *)) sym("scal_buffer_get_info");
-        auto free_buf  = (int (*)(void *)) sym("scal_free_buffer");
-        // scal_buffer_info layout (scal.h:176-182), redeclared here so this
-        // pre-namespace function can read it before scal_buffer_info_c exists.
-        struct { void * pool; uint32_t core_address; void * host_address; uint64_t device_address; } bi {};
+        const scal_iface * sc  = ops != nullptr ? ops->iface() : nullptr;
+        scal_buffer_info_t bi{};
         void * hp  = nullptr;
         void * buf = nullptr;
         const bool ok =
-            sh != nullptr && get_pool != nullptr && alloc_buf != nullptr && buf_info != nullptr &&
-            free_buf != nullptr && get_pool(sh, "host_shared", &hp) == 0 && hp != nullptr &&
-            alloc_buf(hp, bytes, &buf) == 0 && buf != nullptr && buf_info(buf, &bi) == 0 &&
-            bi.host_address != nullptr && bi.core_address != 0;
+            sh != nullptr && sc != nullptr && sc->get_pool != nullptr && sc->alloc_buf != nullptr &&
+            sc->buf_info != nullptr && sc->free_buf != nullptr && sc->get_pool(sh, "host_shared", &hp) == 0 &&
+            hp != nullptr && sc->alloc_buf(hp, bytes, &buf) == 0 && buf != nullptr &&
+            sc->buf_info(buf, &bi) == 0 && bi.host_address != nullptr && bi.core_address != 0;
         if (ok) {
             memset(bi.host_address, 0, bytes);
             if (ccb) {
@@ -317,7 +309,7 @@ bool scal_stream::init(std::string * err) {
                 ecb_area_core_addr_ = bi.core_address;
             }
             ecb_list_buf_         = buf;
-            ecb_list_free_        = free_buf;
+            ecb_list_free_        = sc->free_buf;
             ecb_list_host_shared_ = true;
         } else {
             GGML_LOG_WARN("ggml-gaudi: scal-stream: %s=host_shared but the scal host_shared window "
@@ -1104,39 +1096,9 @@ namespace {
 // scal C ABI layouts (scal.h:102-182). scal.h is not installed in the image, so
 // the ABI is redeclared here exactly as gaudi-scal-operands.cpp and the h295/h628
 // probes do. Keep these byte-for-byte with the vendor header.
-struct scal_stream_info_c {
-    const char * name;
-    void *       scheduler_handle;
-    unsigned     index;
-    unsigned     type;
-    unsigned     current_pi;
-    void *       control_core_buffer;
-    unsigned     submission_alignment;
-    unsigned     command_alignment;
-    unsigned     priority;
-    bool         is_direct_mode;
-    uint64_t     fence_counter_address;
-};
-struct scal_cg_info_c {
-    void *   scheduler_handle;
-    unsigned index_in_scheduler;
-    unsigned dcore;
-    unsigned sos_base;
-    unsigned sos_num;
-    unsigned long_so_dcore;
-    unsigned long_so_index;
-    uint64_t current_value;
-    bool     force_order;
-    unsigned num_slave_schedulers;
-    void *   slave_schedulers[5];  // MAX_SLAVES_PER_CQ
-    unsigned index_in_slave_schedulers[5];
-};
-struct scal_buffer_info_c {
-    void *   pool;
-    uint32_t core_address;
-    void *   host_address;
-    uint64_t device_address;
-};
+using scal_stream_info_c = scal_stream_info_t;
+using scal_cg_info_c     = scal_completion_group_info_t;
+using scal_buffer_info_c = scal_buffer_info_t;
 // sched_arc_cmd_pdma_batch_transfer_t (36 B): the SIZE comes FIRST, then src,
 // then dst (gaudi2_arc_sched_packets.h:432-445; the h274 field-order trap).
 struct scal_pdma_pkt_c {
@@ -1216,39 +1178,34 @@ bool scal_stream::submit_vendor_program(const void * program, uint32_t program_b
     }
 
     if (vendor_ == nullptr) {
-        void * lib = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
-        if (lib == nullptr) {
+        const scal_iface * sc = ops != nullptr ? ops->iface() : nullptr;
+        if (sc == nullptr) {
             set_err(err, "vendor route: libscal.so not loadable");
             return false;
         }
         std::unique_ptr<scal_vendor_route> v(new scal_vendor_route());
         v->sh = sh;
-        auto sym = [&](const char * n) -> void * { return dlsym(lib, n); };
-        auto alloc_buf   = (int (*)(void *, uint64_t, void **)) sym("scal_allocate_buffer");
-        auto buf_info    = (int (*)(void *, scal_buffer_info_c *)) sym("scal_buffer_get_info");
-        auto get_stream  = (int (*)(void *, const char *, void **)) sym("scal_get_stream_handle_by_name");
-        auto stream_info = (int (*)(void *, scal_stream_info_c *)) sym("scal_stream_get_info");
-        auto get_pool    = (int (*)(void *, const char *, void **)) sym("scal_get_pool_handle_by_name");
-        v->free_buf      = (decltype(v->free_buf)) sym("scal_free_buffer");
-        v->setbuf        = (decltype(v->setbuf)) sym("scal_stream_set_commands_buffer");
-        v->submit        = (decltype(v->submit)) sym("scal_stream_submit");
-        if (alloc_buf == nullptr || buf_info == nullptr || get_stream == nullptr || stream_info == nullptr ||
-            get_pool == nullptr || v->free_buf == nullptr || v->setbuf == nullptr || v->submit == nullptr) {
+        v->free_buf = sc->free_buf;
+        v->setbuf   = sc->setbuf;
+        v->submit   = sc->submit;
+        if (sc->alloc_buf == nullptr || sc->buf_info == nullptr || sc->get_stream == nullptr ||
+            sc->stream_info == nullptr || sc->get_pool == nullptr || sc->free_buf == nullptr ||
+            sc->setbuf == nullptr || sc->submit == nullptr) {
             set_err(err, "vendor route: libscal.so lacks the compute0 stream symbols");
             return false;
         }
-        if (get_pool(sh, "host_shared", &v->hp) != 0 || v->hp == nullptr) {
+        if (sc->get_pool(sh, "host_shared", &v->hp) != 0 || v->hp == nullptr) {
             set_err(err, "vendor route: host_shared pool unavailable");
             return false;
         }
-        if (get_stream(sh, "compute0", &v->st) != 0 || v->st == nullptr) {
+        if (sc->get_stream(sh, "compute0", &v->st) != 0 || v->st == nullptr) {
             set_err(err, "vendor route: compute0 stream not found");
             return false;
         }
         scal_buffer_info_c bi{};
         scal_stream_info_c si{};
-        if (alloc_buf(v->hp, kScalCcbBytes, &v->ccb) != 0 || v->ccb == nullptr ||
-            buf_info(v->ccb, &bi) != 0 || bi.host_address == nullptr) {
+        if (sc->alloc_buf(v->hp, kScalCcbBytes, &v->ccb) != 0 || v->ccb == nullptr ||
+            sc->buf_info(v->ccb, &bi) != 0 || bi.host_address == nullptr) {
             if (v->ccb != nullptr) {
                 v->free_buf(v->ccb);  // the pool dies with scal; do not leak a refused open
             }
@@ -1261,7 +1218,7 @@ bool scal_stream::submit_vendor_program(const void * program, uint32_t program_b
         // Bind EXACTLY ONCE. setStreamBuffer writes only ccb_addr/ccb_size and
         // does NOT reset the firmware's per-stream consumer index; a second
         // binding strands every later submit on a stale index (trap 63).
-        if (v->setbuf(v->st, v->ccb) != 0 || stream_info(v->st, &si) != 0) {
+        if (v->setbuf(v->st, v->ccb) != 0 || sc->stream_info(v->st, &si) != 0) {
             v->free_buf(v->ccb);
             set_err(err, "vendor route: compute0 set_commands_buffer/get_info failed");
             return false;
@@ -1329,16 +1286,16 @@ struct scal_copy::impl {
     void * sh = nullptr;   // scal_handle_t (borrowed from the operands shim)
     void * hp = nullptr;   // host_shared scal_pool_handle_t
 
-    int (*alloc_buf)(void *, uint64_t, void **)            = nullptr;
-    int (*free_buf)(void *)                                = nullptr;
-    int (*buf_info)(void *, void *)                        = nullptr;
-    int (*get_stream)(void *, const char *, void **)       = nullptr;
-    int (*setbuf)(void *, void *)                          = nullptr;
-    int (*stream_info)(void *, void *)                     = nullptr;
-    int (*get_cg)(void *, const char *, void **)           = nullptr;
-    int (*cg_info)(void *, void *)                         = nullptr;
-    int (*submit)(void *, unsigned, unsigned)              = nullptr;
-    int (*cg_wait)(void *, uint64_t, uint64_t)             = nullptr;
+    int (*alloc_buf)(void *, uint64_t, void **)                            = nullptr;
+    int (*free_buf)(void *)                                                = nullptr;
+    int (*buf_info)(void *, scal_buffer_info_t *)                          = nullptr;
+    int (*get_stream)(void *, const char *, void **)                       = nullptr;
+    int (*setbuf)(void *, void *)                                          = nullptr;
+    int (*stream_info)(void *, scal_stream_info_t *)                       = nullptr;
+    int (*get_cg)(void *, const char *, void **)                           = nullptr;
+    int (*cg_info)(void *, scal_completion_group_info_t *)                 = nullptr;
+    int (*submit)(void *, unsigned, unsigned)                              = nullptr;
+    int (*cg_wait)(void *, uint64_t, uint64_t)                             = nullptr;
 
     // one direction: stream + completion group + its command buffer + the
     // monotone published-byte counter (`off`, the pi) and credit target.
@@ -1485,33 +1442,26 @@ scal_copy::~scal_copy() {
     }
 }
 
-std::unique_ptr<scal_copy> scal_copy::open(void * scal_handle, std::string * err) {
+std::unique_ptr<scal_copy> scal_copy::open(const scal_iface & iface, void * scal_handle, std::string * err) {
     if (!enabled() || scal_handle == nullptr) {
         set_err(err, "seam off or scal_init has not run");
         return nullptr;
     }
-    void * lib = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
-    if (lib == nullptr) {
-        set_err(err, "libscal.so not loadable");
-        GGML_LOG_WARN("ggml-gaudi: scal-copy: %s\n", err != nullptr ? err->c_str() : "libscal");
-        return nullptr;
-    }
     std::unique_ptr<scal_copy> c(new scal_copy());
     c->p_.reset(new impl());
-    impl &              m   = *c->p_;
-    auto                sym = [&](const char * n) -> void * { return dlsym(lib, n); };
+    impl & m      = *c->p_;
     m.sh          = scal_handle;
-    m.alloc_buf   = (decltype(m.alloc_buf)) sym("scal_allocate_buffer");
-    m.free_buf    = (decltype(m.free_buf)) sym("scal_free_buffer");
-    m.buf_info    = (decltype(m.buf_info)) sym("scal_buffer_get_info");
-    m.get_stream  = (decltype(m.get_stream)) sym("scal_get_stream_handle_by_name");
-    m.setbuf      = (decltype(m.setbuf)) sym("scal_stream_set_commands_buffer");
-    m.stream_info = (decltype(m.stream_info)) sym("scal_stream_get_info");
-    m.get_cg      = (decltype(m.get_cg)) sym("scal_get_completion_group_handle_by_name");
-    m.cg_info     = (decltype(m.cg_info)) sym("scal_completion_group_get_info");
-    m.submit      = (decltype(m.submit)) sym("scal_stream_submit");
-    m.cg_wait     = (decltype(m.cg_wait)) sym("scal_completion_group_wait");
-    auto get_pool = (int (*)(void *, const char *, void **)) sym("scal_get_pool_handle_by_name");
+    m.alloc_buf   = iface.alloc_buf;
+    m.free_buf    = iface.free_buf;
+    m.buf_info    = iface.buf_info;
+    m.get_stream  = iface.get_stream;
+    m.setbuf      = iface.setbuf;
+    m.stream_info = iface.stream_info;
+    m.get_cg      = iface.get_cg;
+    m.cg_info     = iface.cg_info;
+    m.submit      = iface.submit;
+    m.cg_wait     = iface.cg_wait;
+    auto get_pool = iface.get_pool;
 
     auto fail = [&](const char * what) -> std::unique_ptr<scal_copy> {
         set_err(err, what);
@@ -1667,11 +1617,11 @@ struct scal_mme_stream::impl {
     uint64_t off = 0;  // cumulative published bytes (sub_align == 1 for a 64 KiB CCB)
 
     int (*alloc_buf)(void *, uint64_t, void **)      = nullptr;
-    int (*buf_info)(void *, void *)                  = nullptr;
+    int (*buf_info)(void *, scal_buffer_info_t *)    = nullptr;
     int (*get_stream)(void *, const char *, void **) = nullptr;
     int (*setprio)(void *, unsigned)                 = nullptr;
     int (*setbuf)(void *, void *)                    = nullptr;
-    int (*stream_info)(void *, void *)               = nullptr;
+    int (*stream_info)(void *, scal_stream_info_t *) = nullptr;
     int (*submit)(void *, unsigned, unsigned)        = nullptr;
 
     std::mutex mu;
@@ -1694,9 +1644,10 @@ struct mme_cache_entry {
 // h766: the completion-group handle + its two entry points (see cg_resolve).
 // Declared here (above the per-fd cache holder) so the holder can name it.
 struct scal_cg_c {
-    void * cg = nullptr;
-    int (*info)(void *, scal_cg_info_c *) = nullptr;
-    int (*wait)(void *, uint64_t, uint64_t) = nullptr;
+    scal_comp_group_handle_t cg                                   = nullptr;
+    int (*info)(const scal_comp_group_handle_t,
+                scal_completion_group_info_t *)                   = nullptr;
+    int (*wait)(const scal_comp_group_handle_t, const uint64_t, const uint64_t) = nullptr;
 };
 
 // h1165: the per-fd MME-stream + completion-group caches. They were the
@@ -1749,20 +1700,19 @@ scal_mme_stream * scal_mme_stream::acquire(int fd, std::string * err) {
     impl &              m   = *ms->p_;
     m.fd = fd;
     m.sh = sh;
-    void * lib = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
-    if (lib == nullptr) {
+    const scal_iface * sc = ops != nullptr ? ops->iface() : nullptr;
+    if (sc == nullptr) {
         set_err(err, "libscal.so not loadable");
         return nullptr;
     }
-    auto sym = [&](const char * n) -> void * { return dlsym(lib, n); };
-    m.alloc_buf   = (decltype(m.alloc_buf)) sym("scal_allocate_buffer");
-    m.buf_info    = (decltype(m.buf_info)) sym("scal_buffer_get_info");
-    m.get_stream  = (decltype(m.get_stream)) sym("scal_get_stream_handle_by_name");
-    m.setprio     = (decltype(m.setprio)) sym("scal_stream_set_priority");
-    m.setbuf      = (decltype(m.setbuf)) sym("scal_stream_set_commands_buffer");
-    m.stream_info = (decltype(m.stream_info)) sym("scal_stream_get_info");
-    m.submit      = (decltype(m.submit)) sym("scal_stream_submit");
-    auto get_pool = (int (*)(void *, const char *, void **)) sym("scal_get_pool_handle_by_name");
+    m.alloc_buf   = sc->alloc_buf;
+    m.buf_info    = sc->buf_info;
+    m.get_stream  = sc->get_stream;
+    m.setprio     = sc->setprio;
+    m.setbuf      = sc->setbuf;
+    m.stream_info = sc->stream_info;
+    m.submit      = sc->submit;
+    auto get_pool = sc->get_pool;
     auto fail = [&](const char * what) -> scal_mme_stream * {
         set_err(err, what);
         GGML_LOG_WARN("ggml-gaudi: scal-mme-stream: %s\n", what);
@@ -1920,27 +1870,19 @@ bool cg_resolve(int fd, scal_cg_c * out, std::string * err) {
         set_err(err, "scal_init has not run (set GGML_GAUDI_SCAL_OPERANDS=1)");
         return false;
     }
-    void * lib = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
-    if (lib == nullptr) {
-        set_err(err, "libscal.so not loadable");
-        return false;
-    }
-    auto get_cg = (int (*)(void *, const char *, void **)) dlsym(lib,
-                                                                  "scal_get_completion_group_handle_by_name");
-    auto info   = (int (*)(void *, scal_cg_info_c *)) dlsym(lib, "scal_completion_group_get_info");
-    auto wait   = (int (*)(void *, uint64_t, uint64_t)) dlsym(lib, "scal_completion_group_wait");
-    if (get_cg == nullptr || info == nullptr || wait == nullptr) {
+    const scal_iface * sc = ops->iface();
+    if (sc == nullptr || sc->get_cg == nullptr || sc->cg_info == nullptr || sc->cg_wait == nullptr) {
         set_err(err, "libscal.so lacks the completion-group symbols");
         return false;
     }
     // the object the alloc barrier publishes into (h295 asserts its index is 0)
     scal_cg_c h;
-    if (get_cg(ops->scal_handle(), "compute_completion_queue0", &h.cg) != 0 || h.cg == nullptr) {
+    if (sc->get_cg(ops->scal_handle(), "compute_completion_queue0", &h.cg) != 0 || h.cg == nullptr) {
         set_err(err, "compute_completion_queue0 not found");
         return false;
     }
-    h.info = info;
-    h.wait = wait;
+    h.info = sc->cg_info;
+    h.wait = sc->cg_wait;
     {
         scal_mme_caches &           caches = sess->scal_caches();
         std::lock_guard<std::mutex> lk(caches.mu);
@@ -2028,7 +1970,7 @@ bool gaudi_dispatch_ecb_raw_stream(int fd, const gaudi_raw_dispatch & raw) {
 struct scal_copy::impl {};
 scal_copy::scal_copy() = default;
 scal_copy::~scal_copy() = default;
-std::unique_ptr<scal_copy> scal_copy::open(void *, std::string * err) {
+std::unique_ptr<scal_copy> scal_copy::open(const scal_iface &, void *, std::string * err) {
     set_err(err, "scal copy transport needs a unix host");
     return nullptr;
 }

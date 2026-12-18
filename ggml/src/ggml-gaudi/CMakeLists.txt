@@ -27,6 +27,7 @@ ggml_add_backend_library(${TARGET_NAME}
     # h700: the per-fd scal operand shim. Compiled on every toolchain; the
     # non-GNU branch is a link-only stub (seam always off) so ggml-gaudi.cpp's
     # call sites resolve on the CI stub build too.
+    gaudi-scal-iface.h
     gaudi-scal-operands.h
     gaudi-scal-operands.cpp
     gaudi-launch-mock.cpp

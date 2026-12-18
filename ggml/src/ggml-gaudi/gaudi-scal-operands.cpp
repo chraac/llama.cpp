@@ -39,7 +39,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 
 namespace ggml::gaudi {
 
@@ -81,25 +80,10 @@ bool seam_on() {
     return scal_knob_follows_pass("GGML_GAUDI_SCAL_OPERANDS");
 }
 
-// scal's C structs we read. scal.h is not installed in the image, so the ABI is
-// declared here (the h295/h649 probes do the same).
-struct scal_buffer_info {
-    void *   pool;
-    uint32_t core_address;
-    void *   host_address;
-    uint64_t device_address;
-};
-
-struct scal_memory_pool_info {
-    void *       scal;
-    const char * name;
-    unsigned     idx;
-    uint64_t     device_base_address;
-    void *       host_base_address;
-    uint32_t     core_base_address;
-    uint64_t     totalSize;
-    uint64_t     freeSize;
-};
+// scal's C structs (scal_buffer_info_t, scal_memory_pool_info) are declared in
+// gaudi-scal-iface.h with the exact scal.h prototypes; the local spelling is
+// kept for the existing call sites.
+using scal_buffer_info = scal_buffer_info_t;
 
 }  // namespace
 
@@ -112,8 +96,8 @@ void scal_operands::destroy() {
     // scal_init and holds the debug-mode refcount, so neither teardown runs
     // here. scal_destroy on it would be a second teardown of a live handle, and
     // releasing a debug hold adopt() never took would underflow the refcount.
-    if (owned_ && scal_ != nullptr && fn_destroy_ != nullptr) {
-        fn_destroy_(scal_);
+    if (owned_ && scal_ != nullptr && iface_ != nullptr && iface_->destroy != nullptr) {
+        iface_->destroy(scal_);
         scal_ = nullptr;
     }
     // libscal is intentionally NOT dlclose'd: other code may still hold
@@ -141,25 +125,20 @@ std::unique_ptr<scal_operands> scal_operands::open(int fd) {
     std::unique_ptr<scal_operands> ops(new scal_operands());
     ops->fd_ = fd;  // so destroy() releases the debug-mode hold on any failure
 
-    (void) dlopen("libhl_logger.so", RTLD_NOW | RTLD_GLOBAL);  // optional logger
-    ops->lib_ = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
-    if (ops->lib_ == nullptr) {
+    // one dlopen + symbol resolve per scal context (kept on the shim, borrowed
+    // by the stream / copy / MME-stream / completion helpers)
+    std::string ierr;
+    ops->iface_ = scal_iface::load(&ierr);
+    if (ops->iface_ == nullptr) {
         return nullptr;  // destructor releases the debug hold
     }
-
-    using scal_init_fn    = int (*)(int, const char *, void **, void *);
-    using scal_get_pool_fn = int (*)(void *, const char *, void **);
-    auto scal_init     = (scal_init_fn) dlsym(ops->lib_, "scal_init");
-    auto get_pool      = (scal_get_pool_fn) dlsym(ops->lib_, "scal_get_pool_handle_by_name");
-    ops->fn_alloc_     = (void * (*)(void *, uint64_t, uint64_t, void **)) dlsym(ops->lib_, "scal_allocate_aligned_buffer");
-    ops->fn_free_      = (int (*)(void *)) dlsym(ops->lib_, "scal_free_buffer");
-    ops->fn_buf_info_  = (int (*)(void *, void *)) dlsym(ops->lib_, "scal_buffer_get_info");
-    ops->fn_pool_info_ = (int (*)(void *, void *)) dlsym(ops->lib_, "scal_pool_get_info");
-    ops->fn_destroy_   = (void (*)(void *)) dlsym(ops->lib_, "scal_destroy");
-    if (scal_init == nullptr || get_pool == nullptr || ops->fn_alloc_ == nullptr || ops->fn_free_ == nullptr ||
-        ops->fn_buf_info_ == nullptr || ops->fn_pool_info_ == nullptr || ops->fn_destroy_ == nullptr) {
+    const scal_iface & sc = *ops->iface_;
+    if (sc.scal_init == nullptr || sc.get_pool == nullptr || sc.alloc_aligned == nullptr ||
+        sc.free_buf == nullptr || sc.buf_info == nullptr || sc.pool_info == nullptr || sc.destroy == nullptr) {
         return nullptr;
     }
+    auto scal_init = sc.scal_init;
+    auto get_pool  = sc.get_pool;
 
     // scal_init claims the whole DRAM for FullPool, so it must run before the
     // first hlthunk_device_memory_alloc on this fd. In the device ctor it runs
@@ -211,23 +190,17 @@ std::unique_ptr<scal_operands> scal_operands::adopt(int fd, void * sh) {
     ops->fd_    = fd;      // recorded for diagnostics; owned_ == false gates teardown
     ops->owned_ = false;   // borrowed handle: the caller destroys it
 
-    (void) dlopen("libhl_logger.so", RTLD_NOW | RTLD_GLOBAL);  // optional logger
-    ops->lib_ = dlopen("libscal.so", RTLD_NOW | RTLD_GLOBAL);
-    if (ops->lib_ == nullptr) {
+    std::string ierr;
+    ops->iface_ = scal_iface::load(&ierr);
+    if (ops->iface_ == nullptr) {
         return nullptr;  // destructor touches neither scal nor debug
     }
-
-    using scal_get_pool_fn = int (*)(void *, const char *, void **);
-    auto get_pool      = (scal_get_pool_fn) dlsym(ops->lib_, "scal_get_pool_handle_by_name");
-    ops->fn_alloc_     = (void * (*)(void *, uint64_t, uint64_t, void **)) dlsym(ops->lib_, "scal_allocate_aligned_buffer");
-    ops->fn_free_      = (int (*)(void *)) dlsym(ops->lib_, "scal_free_buffer");
-    ops->fn_buf_info_  = (int (*)(void *, void *)) dlsym(ops->lib_, "scal_buffer_get_info");
-    ops->fn_pool_info_ = (int (*)(void *, void *)) dlsym(ops->lib_, "scal_pool_get_info");
-    ops->fn_destroy_   = (void (*)(void *)) dlsym(ops->lib_, "scal_destroy");
-    if (get_pool == nullptr || ops->fn_alloc_ == nullptr || ops->fn_free_ == nullptr ||
-        ops->fn_buf_info_ == nullptr || ops->fn_pool_info_ == nullptr || ops->fn_destroy_ == nullptr) {
+    const scal_iface & sc = *ops->iface_;
+    if (sc.get_pool == nullptr || sc.alloc_aligned == nullptr || sc.free_buf == nullptr ||
+        sc.buf_info == nullptr || sc.pool_info == nullptr || sc.destroy == nullptr) {
         return nullptr;
     }
+    auto get_pool = sc.get_pool;
 
     // the caller's already-initialised handle — no scal_init, no canary
     ops->scal_ = sh;
@@ -258,16 +231,17 @@ void * scal_operands::alloc(pool p, size_t size, uint64_t * va, const char * tag
         *va = 0;
     }
     void * h = p == pool::hbm_shared ? pool_shared_ : pool_;
-    if (h == nullptr || fn_alloc_ == nullptr || fn_buf_info_ == nullptr) {
+    if (h == nullptr || iface_ == nullptr || iface_->alloc_aligned == nullptr || iface_->buf_info == nullptr ||
+        iface_->free_buf == nullptr) {
         return nullptr;
     }
     void * buf = nullptr;
-    if (fn_alloc_(h, size, /*alignment*/ 256, &buf) != 0 || buf == nullptr) {
+    if (iface_->alloc_aligned(h, size, /*alignment*/ 256, &buf) != 0 || buf == nullptr) {
         return nullptr;
     }
     scal_buffer_info info = {};
-    if (fn_buf_info_(buf, &info) != 0 || info.device_address == 0) {
-        fn_free_(buf);
+    if (iface_->buf_info(buf, &info) != 0 || info.device_address == 0) {
+        iface_->free_buf(buf);
         return nullptr;
     }
     if (va != nullptr) {
@@ -289,8 +263,8 @@ void * scal_operands::alloc(pool p, size_t size, uint64_t * va, const char * tag
 }
 
 void scal_operands::free(void * buff) {
-    if (buff != nullptr && fn_free_ != nullptr) {
-        fn_free_(buff);
+    if (buff != nullptr && iface_ != nullptr && iface_->free_buf != nullptr) {
+        iface_->free_buf(buff);
     }
 }
 
@@ -298,11 +272,11 @@ bool scal_operands::buffer_core_address(void * buff, uint32_t * core) const {
     if (core != nullptr) {
         *core = 0;
     }
-    if (buff == nullptr || fn_buf_info_ == nullptr) {
+    if (buff == nullptr || iface_ == nullptr || iface_->buf_info == nullptr) {
         return false;
     }
     scal_buffer_info info = {};
-    if (fn_buf_info_(buff, &info) != 0 || info.core_address == 0) {
+    if (iface_->buf_info(buff, &info) != 0 || info.core_address == 0) {
         return false;
     }
     if (core != nullptr) {
@@ -312,11 +286,11 @@ bool scal_operands::buffer_core_address(void * buff, uint32_t * core) const {
 }
 
 bool scal_operands::pool_info(size_t * free_bytes, size_t * total_bytes) const {
-    if (pool_ == nullptr || fn_pool_info_ == nullptr) {
+    if (pool_ == nullptr || iface_ == nullptr || iface_->pool_info == nullptr) {
         return false;
     }
     scal_memory_pool_info info = {};
-    if (fn_pool_info_(pool_, &info) != 0) {
+    if (iface_->pool_info(pool_, &info) != 0) {
         return false;
     }
     if (free_bytes != nullptr) {
