@@ -93,6 +93,9 @@ set(ELF_MANIFEST_ROWS
     # for the card bring-up rung; the sim twin reads the ELF directly without
     # a glue blob, so SIM_GLUE stays 0.
     "dequant_q4_0_f16|1|0|-|dequant_q4_0_f16|-1||||1"
+    # h1364: the repacked-plane (blk128 q/d) -> f16 strip body (kernels/tests/).
+    # Same bring-up rung pattern and direct-ELF sim twin, no glue blob.
+    "dequant_q4_0_f16_blk128|1|0|-|dequant_q4_0_f16_blk128|-1||||1"
     "flash_attn_ext_f32|1|1|generic|flash_attn_ext_f32|18|ggml_flash_attn_ext_f32_gaudi2|instantiate_flash_attn_ext_f32||1"
     "flash_attn_ext_f32_cephes|0|1|generic|flash_attn_ext_f32|57|ggml_flash_attn_ext_f32_cephes|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES|1"
     "flash_attn_ext_f32_chains2|0|1|generic|flash_attn_ext_f32|59|ggml_flash_attn_ext_f32_chains2|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2|1"
