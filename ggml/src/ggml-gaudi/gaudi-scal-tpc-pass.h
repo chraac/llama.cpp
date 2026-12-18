@@ -331,6 +331,73 @@ inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri) {
     return m;
 }
 
+// h1394: build one record's scal_pass_mme for the cumulative-SOB chain (K=2).
+// Records `recs[0..k)` are the pass's MME records in emission order; the chain
+// shares the K=1 objects (cast SOB 0x401, MME SOB 0x400, see gaudi-launch.h):
+//   * cast monitor targets are the inclusive prefix sums of the records'
+//     cast_sod (each partition of each dequant adds +1 into 0x401: 24 then 48);
+//   * MME monitor targets are 2, 4 (each MME CB pair adds +2 into 0x400);
+//   * record 0 owns the shared two resets (0x400, 0x401); record 0 and record 1
+//     each own their three monitors (ids 1306..1311) and their three per-op
+//     arm words, so every one-time arming program holds three monitors (180 B,
+//     inside the 256-B arm buffer) and the program's LBW total is 2 + 6 = 8.
+// `plant` is TEST ONLY: a nonzero value forces record 1's cast monitor target
+// to 1 (the first partition of record 0's dequant), a wrong target that makes
+// record 1's MME fire before its dequant ran. Pure and device-free.
+template <typename Rec>
+inline scal_pass_mme prepared_mme_cumulative_to_scal(const Rec * recs, uint32_t k, uint32_t ri, bool plant = false) {
+    const gaudi_raw_dispatch & mme_raw = recs[ri].raw;
+    scal_pass_mme              m{};
+    m.recipe_base_va    = mme_raw.cb_dev_va - mme_raw.recipe_base_offset;
+    m.cb_va_offset      = mme_raw.recipe_base_offset;
+    m.cb_size           = mme_raw.cb_bytes;
+    m.recipe_base_index = mme_raw.recipe_base_index;
+    m.target_value      = mme_raw.target_value;
+    m.cmpt_group_index  = mme_raw.cmpt_group_index;
+    m.static_chunks     = mme_raw.static_chunks;
+    m.eng_offset_chunks = mme_raw.static_ecb_list_eng_offset_chunks;
+    m.after_chunks      = recs[ri].after_chunks;
+    m.fenced            = recs[ri].fenced;
+    m.mme_req           = recs[ri].mme_req;
+    const uint32_t mme_sob  = gaudi_mme_sob_mme(0);   // 0x400 shared
+    const uint32_t cast_sob = gaudi_mme_sob_cast(0);  // 0x401 shared
+    uint32_t       cast_target = 0;
+    for (uint32_t j = 0; j <= ri && j < k; j++) {
+        cast_target += recs[j].cast_sod;
+    }
+    if (plant && ri == 1u) {
+        cast_target = 1u;
+    }
+    if (ri == 0u && (recs[ri].mme_req & GAUDI_MME_REQ_RESETS) != 0u) {
+        m.n_reset  = 2;
+        m.reset[0] = { (uint32_t) (smsync::sob_addr(0, mme_sob) & 0xFFFFFFFFull), 0 };
+        m.reset[1] = { (uint32_t) (smsync::sob_addr(0, cast_sob) & 0xFFFFFFFFull), 0 };
+    }
+    uint32_t nm = 0;
+    if ((recs[ri].mme_req & GAUDI_MME_REQ_CAST_MONITORS) != 0u) {
+        const uint32_t id  = gaudi_mme_cumulative_mon_cast(ri);
+        const uint32_t arm = sm_objs::mon_arm_for_sob(cast_sob, (uint16_t) cast_target, false);
+        m.mon[nm++]        = { id + 0u, 0x1000007ffc0ca2dcull, arm };
+        m.mon[nm++]        = { id + 1u, 0x1000007ffc4ca2dcull, arm };
+    }
+    if ((recs[ri].mme_req & GAUDI_MME_REQ_MME_MONITOR) != 0u) {
+        const uint32_t target = gaudi_mme_cumulative_mme_target(ri);
+        m.mon[nm++]           = { gaudi_mme_cumulative_mon_mme(ri), 0x1000007ffc00a2dcull,
+                                  sm_objs::mon_arm_for_sob(mme_sob, (uint16_t) target, false) };
+    }
+    m.n_mon = nm;
+    if ((recs[ri].mme_req & GAUDI_MME_REQ_REARM) != 0u) {
+        m.n_arm = nm;
+        for (uint32_t mi = 0; mi < m.n_arm; mi++) {
+            m.arm[mi].addr =
+                (uint32_t) (smsync::mon_addr(0, m.mon[mi].id, smsync::mon_reg::arm) & 0xFFFFFFFFull);
+            m.arm[mi].val = m.mon[mi].arm_word;
+        }
+    }
+    m.arm_due = false;
+    return m;
+}
+
 // h1337 Item 3: build the ONE-TIME monitor-arming program (LBW_WRITEs only, in
 // scal's configure order: config, payload address lo, hi, data, arm — 5 per
 // monitor). `out` is dword aligned; returns the byte count or 0 on overflow. The

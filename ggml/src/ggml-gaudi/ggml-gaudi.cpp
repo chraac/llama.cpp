@@ -63,6 +63,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1196,6 +1197,10 @@ struct ggml_backend_gaudi_context {
     // per-pass allocation and no cross-graph state: every call overwrites it
     // from index 0 with that graph's exact word list).
     std::vector<uint64_t> pass_words_scratch_;
+    // h1396 P1: one-shot cooldown after model load, before this process's
+    // first graph compute (GGML_GAUDI_Q4_F16_LOAD_COOLDOWN_MS). Read once in
+    // this ctor; 0 = off (unset / empty / non-positive / non-numeric).
+    int q4_f16_load_cooldown_ms_ = 0;
 
     explicit ggml_backend_gaudi_context(int32_t device) :
         device(device),
@@ -1226,6 +1231,9 @@ struct ggml_backend_gaudi_context {
         (void) ggml::gaudi::ops_knobs::instance();
         (void) ggml::gaudi::q4_f16_copy_knob::instance();
         (void) ggml::gaudi::q4_f16_tpc_knob::instance();
+        (void) ggml::gaudi::q4_f16_load_mode_knob::instance();
+        q4_f16_load_cooldown_ms_ = ggml::gaudi::q4_f16_load_cooldown_ms_parse(
+            ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_F16_LOAD_COOLDOWN_MS"));
         ggml_gaudi_register_load_launcher(ggml_gaudi_device_fd(device), launcher.get());
         ggml::gaudi::ops_knobs::instance().report();
         // h878: the census rides on the same record; it never decides a replay.
@@ -1346,6 +1354,18 @@ struct ggml_backend_gaudi_context {
 
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
         ggml_backend_gaudi_context * ctx = from_backend(backend);
+        // h1396 P1: one-shot load cooldown (GGML_GAUDI_Q4_F16_LOAD_COOLDOWN_MS,
+        // parsed once in the context ctor) before this process's first graph
+        // compute — the thermal/clock isolation arm for the h1364b decode gap.
+        // std::call_once makes it one sleep per process across contexts.
+        if (ctx->q4_f16_load_cooldown_ms_ > 0) {
+            static std::once_flag cooldown_once;
+            std::call_once(cooldown_once, [ms = ctx->q4_f16_load_cooldown_ms_] {
+                GGML_LOG_INFO("ggml-gaudi: Q4_F16_LOAD_COOLDOWN_MS: sleeping %d ms before first graph compute\n",
+                              ms);
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            });
+        }
         const bool trace = ctx->q8_trace_;
         // h1256: the ONE `[gaudi-knobs]` line, emitted at the end of the first
         // graph_compute (RAII covers every return). It fires after the node loop

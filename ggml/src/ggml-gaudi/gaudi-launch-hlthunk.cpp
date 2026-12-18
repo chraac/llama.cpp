@@ -1261,7 +1261,11 @@ class hlthunk_launcher final : public launcher {
         // op is submitted and waited one at a time; in a pass it must be
         // ordered, so an op depends on everyone that read OR wrote its ranges.
         std::vector<uint32_t> deps;
-        if (batch_ && batch_op > 0 && !batch_noorder_) {
+        // h1394: a launch that declares its ordering (deps_declared: the KxN
+        // strip chain's dequant and strided strip store) feeds on no automatic
+        // range dependency and gets no previous-op fallback. Its operand ranges
+        // are still recorded below as a producer for later ops.
+        if (batch_ && batch_op > 0 && !batch_noorder_ && !d.deps_declared) {
             const uint32_t n_touch = d.n_inputs + d.n_outputs;
             for (uint32_t t = 0; t < n_touch; t++) {
                 const uint64_t lo              = d.tensors[t].device_addr;
@@ -2595,7 +2599,8 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         const uint32_t anchor = (uint32_t) batch_chunks_.size();
-        const uint32_t req    = mme_requirement_bits();
+        const uint32_t req    = mme_requirement_bits() |
+                             (mme_cumulative_ ? GAUDI_MME_REQ_CUMULATIVE : 0u);
         // h1391 gap B: attach the producer launch's actual partition count as
         // this record's cast SOB target (1 when no armed cast was captured,
         // keeping every K=1 cast byte-identical). Consumed by this record.
@@ -2618,7 +2623,20 @@ class hlthunk_launcher final : public launcher {
         pending_mme_.clear();
         prepared_mme_cb0_.clear();
         prepared_mme_cb1_.clear();
-        mme_cast_sod_ = 1;
+        mme_cast_sod_      = 1;
+        mme_cumulative_    = false;
+        mme_cumulative_plant_ = false;
+    }
+
+    // h1394: arm the cumulative-SOB chain for the MME records queued into the
+    // next pass (K=2). `plant` is TEST ONLY (record 1 cast target forced to 1).
+    bool mme_cumulative_chain(bool on, bool plant) {
+        if (!mme_in_pass_mode()) {
+            return false;
+        }
+        mme_cumulative_       = on;
+        mme_cumulative_plant_ = on && plant;
+        return true;
     }
 
     // h1357/h1391: restore a stored pass's MME records for a replay. The apply
@@ -3082,6 +3100,77 @@ class hlthunk_launcher final : public launcher {
         }
     }
 
+    // h1395: consume one armed store and commit the passes staged by this
+    // graph's flushes as a single ordered entry, or refuse by name. Called from
+    // the closing flush that carries the graph's last chunks AND from a closing
+    // flush that finds NO queued chunks (every node already flushed mid-build:
+    // a strip/copy claim flushes per op, so a graph ending in a claimed MUL_MAT
+    // reaches end_graph() with an empty batch_chunks_). Before this, the armed
+    // store was consumed at the top of batch_flush() and then dropped on the
+    // empty early-return, silently discarding the graph's staged passes without
+    // counting a store or a refusal (h1392 PPL: ~11.3k of 31k graphs per arm).
+    // Leaving the stage/files in place on refusal is not an option: the graph's
+    // store is consumed either way.
+    void commit_prepared_store(uint64_t pass_store_key, std::vector<uint64_t> && pass_store_words) {
+        const uint64_t gen_repack = gaudi_repack_generation();
+        if (pass_cache_gen_mixed_) {
+            // a reset mid-build: the passes name VAs from two arenas
+            g_l10.xgen++;
+        } else if (pass_cache_words_on_ && batch_wait_words_ && !pass_cache_words_pure(pass_cache_stage_)) {
+            // h1294: a word list a replay could not reproduce. Keep it out of
+            // the table (counted as not stored) rather than wait on the wrong
+            // words; the graph itself still ran.
+            g_l10.caps++;
+        } else if (const char * mme_refusal = pass_cache_mme_storable_reason()) {
+            // h1357/h1391: an MME-bearing graph a replay cannot reproduce
+            // exactly (depth > 1, a non-vendor_init form, a malformed or
+            // incomplete record, or anchors out of order). Counted with the
+            // not-stored refusals; refused by name (once per distinct reason)
+            // so a strip MME is never silently dropped; the graph still ran.
+            g_l10.caps++;
+            if (pass_cache_mme_refusal_logged_ != mme_refusal) {
+                pass_cache_mme_refusal_logged_ = mme_refusal;
+                GGML_LOG_WARN("ggml-gaudi: pass-cache: MME-bearing graph refused: %s\n", mme_refusal);
+            }
+        } else {
+            const bool                 multi_pass = pass_cache_stage_.size() > 1;
+            prepared_pass_table::entry e;
+            e.gen        = pass_cache_gen_first_;
+            e.base       = pass_cache_base_first_;
+            e.gen_repack = gen_repack;
+            e.words      = std::move(pass_store_words);
+            e.passes     = std::move(pass_cache_stage_);
+            // h1188: the host fills the build executed, ordered by pass. A
+            // replay re-issues each before the pass it precedes.
+            e.fills = std::move(pass_cache_fills_);
+            // The table owns the caps, eviction and counter; the repack
+            // re-check is ours because only the launcher knows when a held
+            // flush could have created a plane during the build.
+            const int refused = pass_cache_.insert(pass_store_key, std::move(e),
+                                                   gen_repack != pass_cache_gen_begin_, pass_cache_multi_on());
+            if (refused < 0) {
+                pass_cache_stores_++;
+                g_l10.pc_stores++;
+                g_l10.pc_keys = pass_cache_.keys();
+                if (multi_pass) {
+                    g_l10.multi_stores++;
+                }
+                // h1256: the periodic `[gaudi-pass-cache] … stored` snapshot is
+                // gone from the store path. The same totals print once at
+                // teardown under LAUNCH_TIMING (the L10 pass cache line in the
+                // destructor); the mid-token interleaver is retired.
+            } else if (refused == pass_cache_refused_caps) {
+                g_l10.caps++;
+            } else if (refused == pass_cache_refused_repack) {
+                g_l10.repack++;
+            }
+        }
+        // The armed store is consumed: nothing more stages this graph.
+        pass_cache_stage_.clear();
+        pass_cache_fills_.clear();
+        pass_cache_stage_eligible_ = false;
+    }
+
     // Does a submitted-but-not-retired pass still read or write this range?
     // The launcher records every operand range of the pass at submit time;
     // copies between splits are the only host operation that can race it.
@@ -3460,6 +3549,13 @@ class hlthunk_launcher final : public launcher {
     // records which monitor ids the one-time arming program has scoped
     // (h1391: per monitor id, so each record's monitor triple is armed once).
     bool                  mme_cast_armed_           = false;
+    // h1394: the next MME records queued into this pass use the cumulative-SOB
+    // chain (shared 0x401/0x400, cumulative targets). Set by the claim/rung
+    // through gaudi_launcher_mme_cumulative; consumed by the flush and cleared
+    // there (or by clear_pending_mme). `mme_cumulative_plant_` is the TEST-ONLY
+    // wrong-target negative control (record 1's cast target forced to 1).
+    bool                  mme_cumulative_           = false;
+    bool                  mme_cumulative_plant_     = false;
     // h1391 gap B: the actual partition count of the armed cast launch, taken
     // by the next queued MME record as its cast SOB target (1 = unset/K=1).
     uint32_t              mme_cast_sod_             = 1;
@@ -3710,14 +3806,10 @@ class hlthunk_launcher final : public launcher {
     std::unordered_map<uint32_t, std::set<uint32_t>> batch_waited_;
 
     static uint64_t view_bytes(const gaudi_tensor_view & v) {
-        uint64_t n = 1;
-        for (uint32_t i = 0; i < GAUDI_MAX_DIMS; i++) {
-            if (v.dims[i] == 0) {
-                break;
-            }
-            n *= v.dims[i];
-        }
-        return n * (v.element_size != 0 ? v.element_size : 1);
+        // h1394: explicit strides bound the real extent (the dense product of
+        // the dims underestimates padded or token-strided views); the pure
+        // helper lives beside the descriptor so the host test pins it.
+        return gaudi_view_span_bytes(v);
     }
 
     // h38 item 0: dump every built partition CB, in BOTH carriers, so the
@@ -7596,7 +7688,7 @@ class hlthunk_launcher final : public launcher {
     // (from batch_wait_at_); GGML_GAUDI_SCAL_PASS_ROUNDING=merge runs them
     // segment-wise: each flagged wait opens a list and the chunks after it up
     // to the next wait (op round, publish round, closer) merge into one list.
-    bool scal_pass_submit_chunks() {
+    bool scal_pass_submit_chunks(bool mme_cumulative_plant) {
         std::vector<scal_pass_chunk> chunks;
         chunks.reserve(batch_chunks_.size());
         for (const hlthunk_session::cb_at & c : batch_chunks_) {
@@ -7634,13 +7726,19 @@ class hlthunk_launcher final : public launcher {
         // -- batch_flush() took ownership of them before the submit, so the
         // store site can still see this pass's dispatch after the submit.
         if (!pass_cache_mme_cur_.empty()) {
-            const uint32_t k_mme = (uint32_t) pass_cache_mme_cur_.size();
+            const uint32_t k_mme      = (uint32_t) pass_cache_mme_cur_.size();
+            const bool     cumulative =
+                (pass_cache_mme_cur_[0].mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0u;
             opts.mmes.reserve(k_mme);
             for (uint32_t ri = 0; ri < k_mme; ri++) {
                 // h1391: the record's full scal_pass_mme form (disjoint SOB
                 // pair + monitor triple + cast_sod arm words) is the shared
                 // device-free builder; only arm_due is the launcher's state.
-                scal_pass_mme m = prepared_mme_to_scal(pass_cache_mme_cur_[ri], ri);
+                // h1394: a cumulative-chain record shares SOB 0x400/0x401 and
+                // carries its cumulative cast/MME targets and monitor ids.
+                scal_pass_mme m = cumulative ? prepared_mme_cumulative_to_scal(pass_cache_mme_cur_.data(), k_mme, ri,
+                                                                               mme_cumulative_plant) :
+                                               prepared_mme_to_scal(pass_cache_mme_cur_[ri], ri);
                 m.arm_due       = false;
                 for (uint32_t mi = 0; mi < m.n_mon; mi++) {
                     if (mme_monitors_armed_.count(m.mon[mi].id) == 0) {
@@ -7737,7 +7835,21 @@ class hlthunk_launcher final : public launcher {
             pass_cache_mme_cur_ = std::move(pending_mme_);
             pending_mme_.clear();
         }
+        // h1394: the cumulative-chain selection belongs to the pass just
+        // captured; clear it so the next K=1 pass keeps the disjoint chain. The
+        // build's TEST-ONLY plant choice rides this flush's submit only.
+        const bool mme_cumulative_plant = mme_cumulative_plant_;
+        mme_cumulative_                 = false;
+        mme_cumulative_plant_           = false;
         if (batch_chunks_.empty()) {
+            // h1395: a graph whose last node already flushed mid-build (a
+            // strip/copy claim calls flush_pass() per op) reaches its closing
+            // flush with no queued chunks. The armed store was consumed above,
+            // so commit the passes staged at those earlier flushes instead of
+            // dropping them silently.
+            if (pass_store_key != 0 && pass_cache_stage_eligible_ && !pass_cache_stage_.empty()) {
+                commit_prepared_store(pass_store_key, std::move(pass_store_words));
+            }
             return 0;
         }
         // h1313: is this pass on the scal transport? Only when the knob is on AND
@@ -8137,7 +8249,7 @@ class hlthunk_launcher final : public launcher {
                 // arm/driver-wait carriers were refused above, so the only cut
                 // is {0, n_chunks}; the unit reproduces the legacy per-queue
                 // order across program-ordered per-launch dispatches.
-                ok = scal_pass_submit_chunks();
+                ok = scal_pass_submit_chunks(mme_cumulative_plant);
                 if (pass_timing) {
                     pass_submit_done_ = std::chrono::steady_clock::now();
                 }
@@ -8489,65 +8601,7 @@ class hlthunk_launcher final : public launcher {
             pass_cache_words_cur_.clear();
             if (pass_store_key != 0) {
                 // The graph's closing flush: commit the whole graph, or refuse.
-                const uint64_t gen_repack = gaudi_repack_generation();
-                if (pass_cache_gen_mixed_) {
-                    // a reset mid-build: the passes name VAs from two arenas
-                    g_l10.xgen++;
-                } else if (pass_cache_words_on_ && batch_wait_words_ && !pass_cache_words_pure(pass_cache_stage_)) {
-                    // h1294: a word list a replay could not reproduce. Keep it
-                    // out of the table (counted as not stored) rather than wait
-                    // on the wrong words; the graph itself still ran.
-                    g_l10.caps++;
-                } else if (const char * mme_refusal = pass_cache_mme_storable_reason()) {
-                    // h1357/h1391: an MME-bearing graph a replay cannot
-                    // reproduce exactly (depth > 1, a non-vendor_init form, a
-                    // malformed/incomplete record, or anchors out of order).
-                    // Counted with the not-stored refusals; refused by name
-                    // (once per distinct reason) so a strip MME is never
-                    // silently dropped; the graph itself still ran.
-                    g_l10.caps++;
-                    if (pass_cache_mme_refusal_logged_ != mme_refusal) {
-                        pass_cache_mme_refusal_logged_ = mme_refusal;
-                        GGML_LOG_WARN("ggml-gaudi: pass-cache: MME-bearing graph refused: %s\n", mme_refusal);
-                    }
-                } else {
-                    const bool                 multi_pass = pass_cache_stage_.size() > 1;
-                    prepared_pass_table::entry e;
-                    e.gen        = pass_cache_gen_first_;
-                    e.base       = pass_cache_base_first_;
-                    e.gen_repack = gen_repack;
-                    e.words      = std::move(pass_store_words);
-                    e.passes     = std::move(pass_cache_stage_);
-                    // h1188: the host fills the build executed, ordered by pass.
-                    // A replay re-issues each before the pass it precedes.
-                    e.fills      = std::move(pass_cache_fills_);
-                    // The table owns the caps, eviction and counter; the repack
-                    // re-check is ours because only the launcher knows when a
-                    // held flush could have created a plane during the build.
-                    const int refused =
-                        pass_cache_.insert(pass_store_key, std::move(e), gen_repack != pass_cache_gen_begin_,
-                                           pass_cache_multi_on());
-                    if (refused < 0) {
-                        pass_cache_stores_++;
-                        g_l10.pc_stores++;
-                        g_l10.pc_keys = pass_cache_.keys();
-                        if (multi_pass) {
-                            g_l10.multi_stores++;
-                        }
-                        // h1256: the periodic `[gaudi-pass-cache] … stored` snapshot
-                        // is gone from the store path. The same totals print once
-                        // at teardown under LAUNCH_TIMING (the L10 pass cache line
-                        // in the destructor); the mid-token interleaver is retired.
-                    } else if (refused == pass_cache_refused_caps) {
-                        g_l10.caps++;
-                    } else if (refused == pass_cache_refused_repack) {
-                        g_l10.repack++;
-                    }
-                }
-                // The armed store is consumed: nothing more stages this graph.
-                pass_cache_stage_.clear();
-                pass_cache_fills_.clear();
-                pass_cache_stage_eligible_ = false;
+                commit_prepared_store(pass_store_key, std::move(pass_store_words));
             }
         }
         pass_cache_flushes_++;
@@ -9050,6 +9104,11 @@ bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32) {
 bool gaudi_launcher_mme_fence_widen(launcher & l) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
     return h != nullptr && h->mme_fence_widen();
+}
+
+bool gaudi_launcher_mme_cumulative(launcher & l, bool on, bool plant) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->mme_cumulative_chain(on, plant);
 }
 
 bool gaudi_launcher_mme_buffers_fenced(launcher & l) {

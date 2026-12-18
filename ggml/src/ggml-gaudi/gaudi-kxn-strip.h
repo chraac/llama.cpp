@@ -21,10 +21,19 @@
  */
 
 // gaudi-kxn-strip.h — h1392: the Q4_0 multi-token KxN on-the-fly strip route
-// (GGML_GAUDI_Q4_KXN, opt-in). Header-only, pure, no environment reads, so the
-// host tests exercise the exact strip decomposition and the exact guard order
-// the dispatch seam (mme_mul_mat_kxn_claim in gaudi-ops.cpp) runs before any
-// side effect.
+// (GGML_GAUDI_Q4_KXN, default AUTO: strips at n_tok >= kKxnAutoMinTok). The
+// knob is three-state:
+//   auto_ — unset, empty or exactly "auto": the strip claim is tried only when
+//           n_tok >= kKxnAutoMinTok (512; the card crossing where strips beat
+//           the resident copy on both 27B shapes); below it the claim refuses
+//           before any side effect and the op falls through to the copy / TPC
+//           path unchanged.
+//   off   — exactly "0": the strip claim is never tried.
+//   force — any other non-empty value (e.g. "1", "on"): the strip claim is
+//           tried for every n_tok > 1 (the same-binary A/B control override).
+// Header-only, pure, no environment reads, so the host tests exercise the exact
+// strip decomposition and the exact guard order the dispatch seam
+// (mme_mul_mat_kxn_claim in gaudi-ops.cpp) runs before any side effect.
 //
 // The route dequantizes the weight N output rows per strip into a scratch f16
 // plane in the MME `ab` B sense ({rows, K}, dim0 = rows fastest) and runs one
@@ -42,11 +51,27 @@
 
 namespace ggml::gaudi {
 
+inline constexpr uint32_t kKxnAutoMinTok         = 512u;   // AUTO engages the strip route from this n_tok
 inline constexpr uint32_t kKxnStripRows          = 4096u;
 inline constexpr uint32_t kKxnStripDequantParts  = 24u;  // the dequant body fills all 24 TPCs
 inline constexpr uint32_t kKxnStripScratchASlot  = 20u;  // A f32->f16, {K, n_tok}
 inline constexpr uint32_t kKxnStripScratchBSlot  = 21u;  // one strip's f16 B, {rows, K}
 inline constexpr uint32_t kKxnStripScratchCSlot  = 22u;  // one strip's fp16 C, {rows, n_tok}
+
+// h1392: the GGML_GAUDI_Q4_KXN three-state mode (see the header comment).
+enum class kxn_mode : uint8_t { off, auto_, force };
+
+inline const char * kxn_mode_name(kxn_mode m) {
+    switch (m) {
+        case kxn_mode::off:
+            return "off";
+        case kxn_mode::auto_:
+            return "auto";
+        case kxn_mode::force:
+            return "force";
+    }
+    return "unknown";
+}
 
 struct kxn_strip {
     uint32_t row0 = 0;
@@ -79,6 +104,7 @@ inline bool kxn_strip_decompose(uint32_t n, std::vector<kxn_strip> & out) {
 enum class kxn_refusal : uint8_t {
     ok = 0,
     knob_off,
+    n_tok_below_auto,
     n_tok_le_1,
     weight_type,
     bf16_seam,
@@ -107,6 +133,8 @@ inline const char * kxn_refusal_name(kxn_refusal r) {
             return "ok";
         case kxn_refusal::knob_off:
             return "knob off";
+        case kxn_refusal::n_tok_below_auto:
+            return "n_tok below the auto threshold (512)";
         case kxn_refusal::n_tok_le_1:
             return "n_tok <= 1";
         case kxn_refusal::weight_type:
@@ -156,8 +184,8 @@ inline const char * kxn_refusal_name(kxn_refusal r) {
 struct kxn_guard_inputs {
     uint32_t n             = 0;      // weight output rows
     uint32_t k             = 0;      // contraction dim
-    bool     knob_on       = false;  // GGML_GAUDI_Q4_KXN (ops_knobs, read once)
-    bool     n_tok_gt_1    = true;
+    uint32_t n_tok         = 0;      // activation tokens
+    kxn_mode mode          = kxn_mode::off;  // GGML_GAUDI_Q4_KXN (ops_knobs, read once)
     bool     weight_q4_0   = true;
     bool     seam_fp16     = true;
     bool     dst_f32_contig = true;
@@ -179,10 +207,13 @@ struct kxn_guard_inputs {
 };
 
 inline kxn_refusal kxn_claim_guards(const kxn_guard_inputs & g) {
-    if (!g.knob_on) {
+    if (g.mode == kxn_mode::off) {
         return kxn_refusal::knob_off;
     }
-    if (!g.n_tok_gt_1) {
+    if (g.mode == kxn_mode::auto_ && g.n_tok < kKxnAutoMinTok) {
+        return kxn_refusal::n_tok_below_auto;
+    }
+    if (g.n_tok <= 1u) {
         return kxn_refusal::n_tok_le_1;
     }
     if (!g.weight_q4_0) {

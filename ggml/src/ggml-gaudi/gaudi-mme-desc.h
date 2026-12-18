@@ -618,6 +618,13 @@ void gaudi_launcher_clear_pending_mme(launcher & l);
 // head with the engine fence packet the MME monitors credit (id 3, target 1).
 bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32);
 bool gaudi_launcher_mme_fence_widen(launcher & l);
+// h1394: select the cumulative-SOB chain (shared cast SOB 0x401 / MME SOB
+// 0x400, cumulative monitor targets; see gaudi-launch.h) for the MME records
+// queued into the next pass. Only K=2 records are supported; the flag attaches
+// to every record queued while it is set and clears at the next flush (or
+// clear), so a following K=1 pass keeps the disjoint chain. `plant`, TEST
+// ONLY, forces record 1's cast monitor target to 1 (the negative control).
+bool gaudi_launcher_mme_cumulative(launcher & l, bool on, bool plant = false);
 // h1337 DIAG bit 2: true = fence the MME CBs (default); false = the unfenced control.
 bool gaudi_launcher_mme_buffers_fenced(launcher & l);
 

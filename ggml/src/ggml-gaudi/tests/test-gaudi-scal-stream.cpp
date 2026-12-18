@@ -36,6 +36,7 @@
 #include "../gaudi-scal-stream.h"
 #include "../gaudi-scal-sync.h"  // h1337 Item 3: smsync::mon_addr (the arming pin)
 #include "../gaudi-scal-tpc-pass.h"
+#include "../gaudi-pass-table.h"       // h1394: cumulative-chain record + conversion
 #include "../gaudi-scal-pass-knobs.h"  // h1327: the scal-pass knobs (read once per process)
 #include "../gaudi-pass-queue.h"       // the pending-pass bookkeeping (depth 2 launch queue)
 #include "../test_stubs/hlthunk_stub_journal.h"
@@ -3469,6 +3470,228 @@ TEST_F(ScalStreamTest, ScalTpcPassMmeBudgetArithmeticAndRefusal) {
         EXPECT_EQ(plan.program_bytes, 48u + 120u + 4u * 12u);
         EXPECT_EQ(plan.program_bytes, 216u);
         EXPECT_EQ(plan.n_lists, 4u);
+    }
+}
+
+// h1394: the cumulative-SOB K=2 chain on the REAL launcher pass chunk shape:
+// two 24-part dequant launches (24 chunks on engines 0..23 each), two 1-part
+// strip stores on engine 0, the launcher's 24 tail signal chunks (one per
+// pending queue) and the fused closer on engine 0. That is 6 TPC lists; the
+// program is 48 (MME+TPC recipe updates + NOP) + 96 (2 resets + 6 arms) +
+// 12*(6+2) = 240 B. One more repeated-engine chunk makes 7 TPC lists = 252 B;
+// two make 8 lists = 264 B, refused by name. K=1 keeps its exact bytes (168 B
+// for the real 4-list strip pass).
+TEST_F(ScalStreamTest, ScalTpcPassMmeK2CumulativeRealPassBudget) {
+    using namespace ggml::gaudi;
+    constexpr uint64_t tpc_base  = 0x10000u;
+    constexpr uint64_t mme_base  = 0x1001600152008000ull;
+    constexpr uint32_t list_core = 0x90010000u;
+
+    auto make_records = [=]() {
+        std::vector<prepared_pass_table::mme_record> recs(2);
+        for (uint32_t ri = 0; ri < 2; ri++) {
+            auto & m                 = recs[ri];
+            m.present                = true;
+            m.raw.present            = 1;
+            m.raw.cb_bytes           = 776;
+            m.raw.cb_dev_va          = mme_base + (ri == 0 ? 0x820u : 0x100u);
+            m.raw.recipe_base_offset = ri == 0 ? 0x820u : 0x100u;
+            m.raw.recipe_base_index  = 0;
+            m.raw.target_value       = 5;
+            m.raw.cmpt_group_index   = 0;
+            m.raw.static_chunks      = 2;
+            m.raw.static_ecb_list_eng_offset_chunks = 1;
+            m.after_chunks           = 24u + 24u * ri;
+            m.fenced                 = true;
+            m.mme_req                = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                        GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_CUMULATIVE;
+            m.cast_sod               = 24u;
+        }
+        return recs;
+    };
+    auto make_chunks = [&](uint32_t extra_repeat_chunks) {
+        std::vector<scal_pass_chunk> chunks;
+        auto push = [&](uint32_t qid) {
+            chunks.push_back({ tpc_base + 0x100000ull + (uint64_t) chunks.size() * 0x800ull, 256u, qid, 0u });
+        };
+        for (uint32_t r = 0; r < 2; r++) {
+            for (uint32_t t = 0; t < 24u; t++) push(tpc_qid(t));  // dq strip r
+        }
+        push(tpc_qid(0));  // store0
+        push(tpc_qid(0));  // store1
+        for (uint32_t t = 0; t < 24u; t++) push(tpc_qid(t));  // launcher tail signals
+        push(tpc_qid(0));  // fused closer
+        for (uint32_t e = 0; e < extra_repeat_chunks; e++) push(tpc_qid(0));  // extra lists
+        return chunks;
+    };
+
+    // ---- 6 TPC lists: 240 B, exact LBWs pinned -----------------------------
+    {
+        const auto recs   = make_records();
+        const auto chunks = make_chunks(0);
+        scal_pass_opts opts{};
+        opts.recipe_base_va = tpc_base + 0x100000ull;
+        opts.list_end       = scal_pass_list_end::switch_cq;
+        opts.bracket        = scal_pass_bracket::none;
+        opts.mmes.push_back(prepared_mme_cumulative_to_scal(recs.data(), 2, 0));
+        opts.mmes.push_back(prepared_mme_cumulative_to_scal(recs.data(), 2, 1));
+        std::vector<uint8_t> area(16384, 0);
+        std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+        scal_tpc_pass_plan   plan;
+        std::string          err;
+        ASSERT_TRUE(scal_tpc_pass_build(chunks.data(), chunks.size(), opts, area.data(), (uint32_t) area.size(),
+                                        list_core, program.data(), (uint32_t) program.size(), &plan, &err))
+            << err;
+        ASSERT_EQ(plan.n_programs, 1u);
+        ASSERT_EQ(plan.program_bytes, 240u);
+        ASSERT_EQ(plan.n_lists, 8u);  // 6 TPC lists + 2 MME records
+        EXPECT_EQ(plan.area_bytes, 6u * SCAL_PASS_LIST_PAIR_BYTES + 2u * SCAL_PASS_MME_PAIR_BYTES);
+
+        std::vector<uint32_t> dwords(plan.program_bytes / 4u, 0);
+        memcpy(dwords.data(), program.data(), plan.program_bytes);
+        ASSERT_EQ(dwords.size(), 60u);
+        const uint32_t header[12] = {
+            0x00200149u, 0x00000000u, 0x52008000u, 0x10016001u, 0x52008000u, 0x10016001u,  // MME base
+            0x00000129u, 0x00000001u, 0x00110000u, 0x00000000u,  // TPC base (header[8] = recipe_base_va 0x110000)
+            0x00000025u, 0x00000000u,                                                      // sched NOP
+        };
+        for (uint32_t i = 0; i < 12u; i++) {
+            EXPECT_EQ(dwords[i], header[i]) << "header dword " << i;
+        }
+        struct lbw_exp {
+            uint32_t addr;
+            uint32_t val;
+        };
+        const uint32_t arm24 = sm_objs::mon_arm_for_sob(0x401u, 24u, false);
+        const uint32_t arm48 = sm_objs::mon_arm_for_sob(0x401u, 48u, false);
+        const lbw_exp  lbws[8] = {
+            { (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), 0u },  // reset shared MME SOB
+            { (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), 0u },  // reset shared cast SOB
+            { (uint32_t) (smsync::mon_addr(0, 1306u, smsync::mon_reg::arm) & 0xFFFFFFFFull), arm24 },
+            { (uint32_t) (smsync::mon_addr(0, 1307u, smsync::mon_reg::arm) & 0xFFFFFFFFull), arm24 },
+            { (uint32_t) (smsync::mon_addr(0, 1310u, smsync::mon_reg::arm) & 0xFFFFFFFFull),
+              sm_objs::mon_arm_for_sob(0x400u, 2u, false) },
+            { (uint32_t) (smsync::mon_addr(0, 1308u, smsync::mon_reg::arm) & 0xFFFFFFFFull), arm48 },
+            { (uint32_t) (smsync::mon_addr(0, 1309u, smsync::mon_reg::arm) & 0xFFFFFFFFull), arm48 },
+            { (uint32_t) (smsync::mon_addr(0, 1311u, smsync::mon_reg::arm) & 0xFFFFFFFFull),
+              sm_objs::mon_arm_for_sob(0x400u, 4u, false) },
+        };
+        for (uint32_t i = 0; i < 8u; i++) {
+            const uint32_t base = 12u + 3u * i;
+            EXPECT_EQ(dwords[base + 0u], 1u) << "LBW " << i << " opcode";
+            EXPECT_EQ(dwords[base + 1u], lbws[i].addr) << "LBW " << i << " addr";
+            EXPECT_EQ(dwords[base + 2u], lbws[i].val) << "LBW " << i << " val";
+        }
+        // 8 dispatches: list0, MME0, list1, MME1, list2..list5. The MME pairs
+        // sit past the 6 TPC pairs at list_core + 6*512 + ri*768.
+        const uint32_t tpc_w0 = 0x0000C407u, tpc_w1 = 0x00000001u;
+        const uint32_t mme_w0 = 0x0000C007u, mme_w1 = 0x00010001u;
+        const uint32_t disp_w0[8] = { tpc_w0, mme_w0, tpc_w0, mme_w0, tpc_w0, tpc_w0, tpc_w0, tpc_w0 };
+        const uint32_t disp_w1[8] = { tpc_w1, mme_w1, tpc_w1, mme_w1, tpc_w1, tpc_w1, tpc_w1, tpc_w1 };
+        const uint32_t disp_core[8] = {
+            list_core + 0u * 512u,
+            list_core + 6u * 512u + 0u * 768u,
+            list_core + 1u * 512u,
+            list_core + 6u * 512u + 1u * 768u,
+            list_core + 2u * 512u,
+            list_core + 3u * 512u,
+            list_core + 4u * 512u,
+            list_core + 5u * 512u,
+        };
+        for (uint32_t d = 0; d < 8u; d++) {
+            const uint32_t base = 36u + 3u * d;
+            EXPECT_EQ(dwords[base + 0u], disp_w0[d]) << "dispatch " << d << " word0";
+            EXPECT_EQ(dwords[base + 1u], disp_w1[d]) << "dispatch " << d << " word1";
+            EXPECT_EQ(dwords[base + 2u], disp_core[d]) << "dispatch " << d << " core";
+        }
+    }
+
+    // ---- 7 TPC lists: 48 + 96 + 12*9 = 252 B fits --------------------------
+    {
+        const auto recs   = make_records();
+        const auto chunks = make_chunks(1);
+        scal_pass_opts opts{};
+        opts.recipe_base_va = tpc_base + 0x100000ull;
+        opts.list_end       = scal_pass_list_end::switch_cq;
+        opts.bracket        = scal_pass_bracket::none;
+        opts.mmes.push_back(prepared_mme_cumulative_to_scal(recs.data(), 2, 0));
+        opts.mmes.push_back(prepared_mme_cumulative_to_scal(recs.data(), 2, 1));
+        std::vector<uint8_t> area(16384, 0);
+        std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+        scal_tpc_pass_plan   plan;
+        std::string          err;
+        ASSERT_TRUE(scal_tpc_pass_build(chunks.data(), chunks.size(), opts, area.data(), (uint32_t) area.size(),
+                                        list_core, program.data(), (uint32_t) program.size(), &plan, &err))
+            << err;
+        EXPECT_EQ(plan.program_bytes, 252u);
+        EXPECT_EQ(plan.n_lists, 9u);  // 7 TPC lists + 2 MME records
+    }
+
+    // ---- 8 TPC lists: 48 + 96 + 12*10 = 264 B refused by name --------------
+    {
+        const auto recs   = make_records();
+        const auto chunks = make_chunks(2);
+        scal_pass_opts opts{};
+        opts.recipe_base_va = tpc_base + 0x100000ull;
+        opts.list_end       = scal_pass_list_end::switch_cq;
+        opts.bracket        = scal_pass_bracket::none;
+        opts.mmes.push_back(prepared_mme_cumulative_to_scal(recs.data(), 2, 0));
+        opts.mmes.push_back(prepared_mme_cumulative_to_scal(recs.data(), 2, 1));
+        std::vector<uint8_t> area(16384, 0);
+        std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+        scal_tpc_pass_plan   plan;
+        std::string          err;
+        EXPECT_FALSE(scal_tpc_pass_build(chunks.data(), chunks.size(), opts, area.data(), (uint32_t) area.size(),
+                                         list_core, program.data(), (uint32_t) program.size(), &plan, &err));
+        EXPECT_NE(err.find("8 TPC lists"), std::string::npos) << err;
+        EXPECT_NE(err.find("2 MME dispatches"), std::string::npos) << err;
+        EXPECT_NE(err.find("8 LBW"), std::string::npos) << err;
+        EXPECT_NE(err.find("264"), std::string::npos) << err;
+        EXPECT_NE(err.find("exceeds one 256-B chunk"), std::string::npos) << err;
+    }
+
+    // ---- K=1 real strip pass unchanged: 48 + 60 + 12*5 = 168 B ------------
+    {
+        std::vector<prepared_pass_table::mme_record> recs(1);
+        auto & m                 = recs[0];
+        m.present                = true;
+        m.raw.present            = 1;
+        m.raw.cb_bytes           = 776;
+        m.raw.cb_dev_va          = mme_base + 0x820u;
+        m.raw.recipe_base_offset = 0x820u;
+        m.raw.recipe_base_index  = 0;
+        m.raw.target_value       = 5;
+        m.raw.cmpt_group_index   = 0;
+        m.raw.static_chunks      = 2;
+        m.raw.static_ecb_list_eng_offset_chunks = 1;
+        m.after_chunks           = 24u;
+        m.fenced                 = true;
+        m.mme_req                = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                    GAUDI_MME_REQ_REARM;
+        m.cast_sod               = 24u;
+        std::vector<scal_pass_chunk> chunks;
+        auto push = [&](uint32_t qid) {
+            chunks.push_back({ tpc_base + 0x100000ull + (uint64_t) chunks.size() * 0x800ull, 256u, qid, 0u });
+        };
+        for (uint32_t t = 0; t < 24u; t++) push(tpc_qid(t));  // dq
+        push(tpc_qid(0));                                     // store
+        for (uint32_t t = 0; t < 24u; t++) push(tpc_qid(t));  // tails
+        push(tpc_qid(0));                                     // closer: 4 TPC lists
+        scal_pass_opts opts{};
+        opts.recipe_base_va = tpc_base + 0x100000ull;
+        opts.list_end       = scal_pass_list_end::switch_cq;
+        opts.bracket        = scal_pass_bracket::none;
+        opts.mmes.push_back(prepared_mme_to_scal(recs[0], 0));
+        std::vector<uint8_t> area(16384, 0);
+        std::vector<uint8_t> program(SCAL_PASS_PROGRAM_LIMIT, 0);
+        scal_tpc_pass_plan   plan;
+        std::string          err;
+        ASSERT_TRUE(scal_tpc_pass_build(chunks.data(), chunks.size(), opts, area.data(), (uint32_t) area.size(),
+                                        list_core, program.data(), (uint32_t) program.size(), &plan, &err))
+            << err;
+        EXPECT_EQ(plan.n_lists, 5u);  // 4 TPC lists + 1 MME
+        EXPECT_EQ(plan.program_bytes, 168u);
+        EXPECT_EQ(plan.program_bytes, 48u + 60u + 12u * 5u);
     }
 }
 

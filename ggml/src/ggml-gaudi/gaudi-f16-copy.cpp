@@ -254,13 +254,33 @@ uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, 
     // through to the host `abt` builder below.
     if (q4_f16_tpc_knob::instance().enabled() && dev != nullptr && dev->real_device() &&
         f16_plane_tpc_eligible(spec.n, spec.k)) {
-        const uint32_t        nb       = spec.k / 32u;
-        const uint32_t        n_pad    = (spec.n + 511u) / 512u * 512u;
-        const size_t          wq_bytes = (size_t) n_pad * (spec.k / 2);
-        const size_t          wd_bytes = (size_t) n_pad * nb * 2;
+        // h1396 P2 (GGML_GAUDI_Q4_F16_LOAD_MODE=host_layout): keep this arm's
+        // allocation order (aq, ad, ap) and its blk128 planes, but build the
+        // resident copy on the host as `abt` (f16copy_ab = false) and skip the
+        // load-time TPC launch.
+        const bool            host_layout = q4_f16_load_mode_knob::instance().host_layout();
+        const uint32_t        nb          = spec.k / 32u;
+        const uint32_t        n_pad       = (spec.n + 511u) / 512u * 512u;
+        const size_t          wq_bytes    = (size_t) n_pad * (spec.k / 2);
+        const size_t          wd_bytes    = (size_t) n_pad * nb * 2;
         std::vector<uint8_t>  dst_q(wq_bytes, 0);
         std::vector<uint16_t> dst_d((size_t) n_pad * nb, 0);
         q4_0_blk128_repack_host(src, spec.k, spec.n, n_pad, dst_q.data(), dst_d.data());
+
+        // P2 builds the [N][K] K-contiguous plane before the arena lock (the
+        // host fallback's rule); the allocations below still run aq, ad, ap.
+        std::vector<uint16_t> plane;
+        if (host_layout) {
+            try {
+                plane.resize(spec.bytes / sizeof(uint16_t));
+            } catch (const std::exception &) {
+                return 0;
+            }
+            if (f16_plane_build_host_q4_0(static_cast<const uint8_t *>(src), spec.n, spec.k,
+                                           plane.data()) != static_cast<size_t>(spec.n) * spec.k) {
+                return 0;
+            }
+        }
 
         std::lock_guard<std::mutex> lock(ar.mu);
         if (ex->has_f16copy) {
@@ -286,7 +306,10 @@ uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, 
             ok = gaudi_session_copy_h2d(fd, aq.va, dst_q.data(), wq_bytes) &&
                  gaudi_session_copy_h2d(fd, ad.va, dst_d.data(), wd_bytes);
         }
-        if (ok) {
+        if (ok && host_layout) {
+            ok = gaudi_session_copy_h2d(fd, ap.va, plane.data(), spec.bytes);
+        }
+        if (ok && !host_layout) {
             ggml::gaudi::gaudi_launch_desc d = {};
             d.kernel_name    = "dequant_q4_0_f16_blk128";
             d.index_space[0] = (spec.n / 128u) * nb;
@@ -315,15 +338,24 @@ uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, 
         if (ok) {
             ex->f16copy     = repack_entry{ fd, (uint64_t) w->data, { ap } };
             ex->has_f16copy = true;
-            ex->f16copy_ab  = true;
+            ex->f16copy_ab  = !host_layout;
             ++ar.arena.live_entries;
             ex->blk128     = repack_entry{ fd, (uint64_t) w->data, { aq, ad } };
             ex->has_blk128 = true;
             ++ar.arena.live_entries;
-            GGML_LOG_INFO("ggml-gaudi: f16 copy %u x %u (%.2f MiB, ab via TPC kernel, blk128 %.1f MiB) "
-                          "built for %s at 0x%llx\n",
-                          spec.k, spec.n, spec.bytes / 1024.0 / 1024.0,
-                          (wq_bytes + wd_bytes) / 1024.0 / 1024.0, w->name, (unsigned long long) ap.va);
+            if (host_layout) {
+                GGML_LOG_INFO("ggml-gaudi: f16 copy %u x %u (%.2f MiB, [N][K] K-contiguous, "
+                              "host builder with TPC-arm layout, blk128 %.1f MiB) built for %s at 0x%llx\n",
+                              spec.k, spec.n, spec.bytes / 1024.0 / 1024.0,
+                              (wq_bytes + wd_bytes) / 1024.0 / 1024.0, w->name,
+                              (unsigned long long) ap.va);
+            } else {
+                GGML_LOG_INFO("ggml-gaudi: f16 copy %u x %u (%.2f MiB, ab via TPC kernel, blk128 %.1f MiB) "
+                              "built for %s at 0x%llx\n",
+                              spec.k, spec.n, spec.bytes / 1024.0 / 1024.0,
+                              (wq_bytes + wd_bytes) / 1024.0 / 1024.0, w->name,
+                              (unsigned long long) ap.va);
+            }
             return ap.va;
         }
     }

@@ -121,6 +121,36 @@ struct gaudi_tensor_view {
     uint32_t padding_value = 0;  // K20; the default keeps { addr, dims, size, {} } sites clean
 };
 
+// h1394: the byte span a tensor view actually touches. With explicit element
+// strides (any entry non-zero) the span is the bounding extent the strides
+// reach, not the dense product of the dims: a zero stride entry falls back to
+// the FCD-derived stride (dim0 fastest), matching the descriptor convention in
+// gaudi-ops.cpp's strided views and the 64-lane strip store. All-zero strides
+// give exactly the old dense product, so every pre-h1394 operand keeps its
+// range byte for byte. Used by the launcher's dependency/range tracking.
+inline uint64_t gaudi_view_span_bytes(const gaudi_tensor_view & v) {
+    uint32_t stride[GAUDI_MAX_DIMS] = {};
+    uint64_t dense                  = 1;
+    int      last                   = -1;
+    for (uint32_t i = 0; i < GAUDI_MAX_DIMS; i++) {
+        if (v.dims[i] == 0) {
+            break;
+        }
+        last     = (int) i;
+        stride[i] = v.strides[i] != 0 ? v.strides[i] : (uint32_t) dense;
+        dense *= (uint64_t) v.dims[i];
+    }
+    if (last < 0) {
+        return 0;
+    }
+    uint64_t max_idx = 0;
+    for (int i = 0; i <= last; i++) {
+        max_idx += (uint64_t) (v.dims[i] - 1u) * (uint64_t) stride[i];
+    }
+    const uint64_t es = v.element_size != 0 ? v.element_size : 1u;
+    return (max_idx + 1u) * es;
+}
+
 // h234: the three sync records a launcher appends past n_tensors (mailbox,
 // wait/dep-index, publish/carry). A call site can set them explicitly with the
 // slotless sync() tag; the all-zero default reproduces the launcher's own
@@ -230,6 +260,14 @@ struct gaudi_launch_desc {
     // cut its fan-out. Kept as a descriptor flag rather than a kernel-name
     // check in the launcher. Zero-initialised at every `= {}` site.
     bool              items_are_streams = false;
+    // h1394: the caller declares this launch's ordering explicitly (the KxN
+    // strip chain orders dequant -> MME -> store through the MME handshake, and
+    // the strip views make the dense range scan over-report overlaps). The
+    // launcher still records this op's operand ranges as a producer, but it
+    // feeds this launch no automatic range dependency and applies no
+    // previous-op fallback. Zero at every `= {}` site, so every existing
+    // launch is unchanged.
+    bool              deps_declared = false;
     gaudi_sync_cfg    sync;  // h234: all-zero (mode 0) = the launcher's records
     // h292: all-zero (present 0) = the TPC path, byte-identical. The raw form
     // replaces the kernel/CB build with a prebuilt CB carried to an engine
@@ -531,6 +569,25 @@ constexpr uint32_t gaudi_mme_sob_mme(uint32_t i) { return 0x400u + 2u * i; }
 constexpr uint32_t gaudi_mme_sob_cast(uint32_t i) { return 0x401u + 2u * i; }
 constexpr uint32_t gaudi_mme_mon_base(uint32_t i) { return 1300u + 3u * i; }
 
+// h1394 — the cumulative-SOB chain for a K=2 merged pass. Instead of disjoint
+// objects per record, both records share the shipped K=1 pair:
+//   * both 24-part dequants add +1 into cast SOB 0x401 -> 24 then 48; cast
+//     monitors at the cumulative cast targets credit the two MME engines
+//     (payloads 0x1000007ffc0ca2dc / 0x1000007ffc4ca2dc per record);
+//   * both MME CB pairs add +2 into MME SOB 0x400 -> 2 then 4; MME monitors
+//     at targets 2 and 4 credit the TPC0 widen fence (payload
+//     0x1000007ffc00a2dc) for store0 and store1.
+// Monitor ids are kept disjoint from the K=1 / disjoint-chain ids 1300..1305
+// (id 1302 carries a different payload in the two chains, and the launcher arms
+// a monitor id once per process): record i's cast pair is 1306+2i / 1307+2i and
+// its MME monitor is 1310+i (1306..1311 for K=2). Per-op LBWs are the two
+// shared resets (0x400, 0x401) plus six re-arm words = 8 LBW = 96 B, so the
+// program budget is 48 + 96 + 12*(n_tpc_lists + 2) <= 256: n_tpc_lists <= 7
+// (6 lists 240 B, 7 lists 252 B, 8 lists 264 B refused by name).
+constexpr uint32_t gaudi_mme_cumulative_mon_cast(uint32_t i) { return 1306u + 2u * i; }
+constexpr uint32_t gaudi_mme_cumulative_mon_mme(uint32_t i) { return 1310u + i; }
+constexpr uint32_t gaudi_mme_cumulative_mme_target(uint32_t i) { return 2u * (i + 1u); }
+
 // h1391 gap B: the cast SOB target (cast_sod) is the number of partition CBs
 // the armed producer launch actually runs -- every partition adds +1 into the
 // cast SOB, so an N-partition launch fires a `>=` monitor armed at N only once
@@ -545,8 +602,12 @@ constexpr uint32_t GAUDI_MME_REQ_CAST_MONITORS = 1u << 0;  // monitors +0/+1 on 
 constexpr uint32_t GAUDI_MME_REQ_MME_MONITOR   = 1u << 1;  // monitor +2 on MME SOB
 constexpr uint32_t GAUDI_MME_REQ_RESETS        = 1u << 2;  // reset the record's MME/cast SOBs
 constexpr uint32_t GAUDI_MME_REQ_REARM         = 1u << 3;  // re-write every monitor arm word per op
+// h1394: every record of a K=2 pass uses the shared cumulative-SOB chain above
+// (all-or-none across the pass; K=1 never sets it and keeps the disjoint bytes).
+constexpr uint32_t GAUDI_MME_REQ_CUMULATIVE    = 1u << 4;
 constexpr uint32_t GAUDI_MME_REQ_KNOWN_MASK    = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR |
-                                                 GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM;
+                                                 GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM |
+                                                 GAUDI_MME_REQ_CUMULATIVE;
 
 // h1391 Item 1 fallback: a strip-per-pass route. One MME strip per pass: after
 // each strip's (cast -> MME -> widen -> trim) the claim flushes the pass, so

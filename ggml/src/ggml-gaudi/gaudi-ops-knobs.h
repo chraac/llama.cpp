@@ -18,9 +18,13 @@
 //   set_nonzero— set, non-empty and not exactly "0" (unset is OFF)
 // GGML_GAUDI_MME_DT is none of these: it is a three-state dtype selector
 // (auto_ / fp16 / bf16) defined in gaudi-ops.h.
+// GGML_GAUDI_Q4_KXN is the other three-state selector (auto / off / force),
+// kxn_mode in gaudi-kxn-strip.h: unset/empty/"auto" = auto, "0" = off, any
+// other non-empty value = force.
 // Strings are the environment's pointers (stable for the process lifetime).
 
 #include "gaudi-d4-kernel-name.h"  // d4_pair_kernel_name, copy_packed_kernel_name, the xd predicates
+#include "gaudi-kxn-strip.h"       // kxn_mode, kKxnAutoMinTok
 #include "gaudi-ops.h"             // knob_getenv
 
 #include "../ggml-impl.h"  // GGML_LOG_WARN (ggml.h declares the function, not the macro)
@@ -137,11 +141,15 @@ class ops_knobs {
     // h1357: DEFAULT ON like mme_mul_mat: the claim's MME dispatch rides the
     // pass's scheduler program unless GGML_GAUDI_MME_IN_PASS is exactly "0".
     bool             mme_in_pass() const { return mme_in_pass_; }
-    // h1392: the Q4_0 multi-token KxN on-the-fly strip route. Opt-in, default
-    // OFF: unset, empty or exactly "0" is OFF; any other non-empty value is ON
-    // (the set_nonzero family). Read once in the constructor; the dispatch seam
-    // and the host tests read only this member.
-    bool             q4_kxn() const { return q4_kxn_; }
+    // h1392: the Q4_0 multi-token KxN on-the-fly strip route, three-state and
+    // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
+    // n_tok >= kKxnAutoMinTok = 512, the card crossing where strips beat the
+    // resident copy on both 27B shapes); exactly "0" is off; any other
+    // non-empty value is force (strips for every n_tok > 1, the A/B control
+    // override). Read once in the constructor; the dispatch seam and the host
+    // tests read only this member. q4_kxn() is the "not off" helper.
+    kxn_mode         q4_kxn_mode() const { return q4_kxn_mode_; }
+    bool             q4_kxn() const { return q4_kxn_mode_ != kxn_mode::off; }
     const char *     gemv_sp_kernel() const { return gemv_sp_kernel_; }
     bool             cpy_packed() const { return cpy_packed_; }
     const char *     fa_kernel() const { return fa_kernel_; }
@@ -334,9 +342,17 @@ class ops_knobs {
         // literal "0" is the opt-out (not_zero, not on).
         mme_mul_mat_ = not_zero("GGML_GAUDI_MME_MUL_MAT");
         mme_in_pass_ = not_zero("GGML_GAUDI_MME_IN_PASS");
-        // h1392: Q4_KXN: unset, empty or exactly "0" is OFF (opt-in); any other
-        // non-empty text is ON (set_nonzero, the Q4_FUSE_KMAX / D4_Q4 family).
-        q4_kxn_ = set_nonzero("GGML_GAUDI_Q4_KXN");
+        // h1392: Q4_KXN: three-state, default AUTO. Unset, empty or exactly
+        // "auto" is auto_ (strips only from kKxnAutoMinTok = 512 tokens);
+        // exactly "0" is off; any other non-empty text is force (strips for
+        // every n_tok > 1, the A/B override). Read through knob_getenv once,
+        // so the `[gaudi-knobs]` line lists the knob and the raw value.
+        {
+            const char * v = str("GGML_GAUDI_Q4_KXN");
+            q4_kxn_mode_   = v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0 ? kxn_mode::auto_
+                           : std::strcmp(v, "0") == 0                                   ? kxn_mode::off
+                                                                                        : kxn_mode::force;
+        }
         gemv_sp_kernel_ = str("GGML_GAUDI_GEMV_SP_KERNEL");
         {
             const char * v = str("GGML_GAUDI_FA_KERNEL");
@@ -454,7 +470,7 @@ class ops_knobs {
     bool             mme_cg_               = false;
     bool             mme_mul_mat_          = true;
     bool             mme_in_pass_          = true;
-    bool             q4_kxn_               = false;
+    kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     const char *     gemv_sp_kernel_       = nullptr;
     bool             cpy_packed_           = true;
     const char *     fa_kernel_            = "ggml_flash_attn_ext_f32_chains2";

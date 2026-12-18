@@ -27,9 +27,10 @@
 //      1024 -> 1024, and a non-128-multiple n refused;
 //   2. the exact guard order (kxn_claim_guards): one flag off at a time maps to
 //      its named refusal, earlier guards win when several are false;
-//   3. the knob default OFF (unset / empty / exact "0") and read ONCE in the
-//      ops_knobs constructor (a raw env change behind the table is invisible
-//      until reset());
+//   3. the knob is three-state and read ONCE in the ops_knobs constructor:
+//      unset / empty / "auto" = AUTO (strips only at n_tok >= kKxnAutoMinTok),
+//      exact "0" = OFF, any other non-empty value = FORCE (a raw env change
+//      behind the table is invisible until reset());
 //   4. the production seam (mme_mul_mat_kxn_claim) on a recording launcher:
 //      every guard refusal returns false with zero scratch / flush / cast /
 //      launch / synchronize side effects (the falsifier in the h1392 plan).
@@ -52,8 +53,10 @@
 
 namespace {
 
+using ggml::gaudi::kKxnAutoMinTok;
 using ggml::gaudi::kxn_claim_guards;
 using ggml::gaudi::kxn_guard_inputs;
+using ggml::gaudi::kxn_mode;
 using ggml::gaudi::kxn_refusal;
 using ggml::gaudi::kxn_refusal_name;
 using ggml::gaudi::kxn_strip;
@@ -186,9 +189,10 @@ struct raw_env : ggml::gaudi::env_snapshot {
 
 kxn_guard_inputs base_guards() {
     kxn_guard_inputs g;
-    g.n       = 17408;
-    g.k       = 5120;
-    g.knob_on = true;  // every other flag defaults true
+    g.n     = 17408;
+    g.k     = 5120;
+    g.n_tok = 512;
+    g.mode  = kxn_mode::force;  // every other flag defaults true
     return g;
 }
 
@@ -265,8 +269,10 @@ TEST(GaudiKxnStrip, GuardFunctionRefusesEachGuardByName) {
         return g;
     };
     const std::vector<one_off> cases = {
-        { with([](kxn_guard_inputs & g) { g.knob_on = false; }), kxn_refusal::knob_off },
-        { with([](kxn_guard_inputs & g) { g.n_tok_gt_1 = false; }), kxn_refusal::n_tok_le_1 },
+        { with([](kxn_guard_inputs & g) { g.mode = kxn_mode::off; }), kxn_refusal::knob_off },
+        { with([](kxn_guard_inputs & g) { g.mode = kxn_mode::auto_; g.n_tok = 256; }),
+          kxn_refusal::n_tok_below_auto },
+        { with([](kxn_guard_inputs & g) { g.n_tok = 1; }), kxn_refusal::n_tok_le_1 },
         { with([](kxn_guard_inputs & g) { g.weight_q4_0 = false; }), kxn_refusal::weight_type },
         { with([](kxn_guard_inputs & g) { g.seam_fp16 = false; }), kxn_refusal::bf16_seam },
         { with([](kxn_guard_inputs & g) { g.dst_f32_contig = false; }), kxn_refusal::dst_type },
@@ -298,16 +304,23 @@ TEST(GaudiKxnStrip, GuardFunctionRefusesEachGuardByName) {
     // Earlier guards win when several are false.
     {
         kxn_guard_inputs g = base;
-        g.n_tok_gt_1 = false;
+        g.n_tok = 1;
         g.weight_q4_0 = false;
         g.blk128_planes = false;
         EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_le_1);
     }
     {
         kxn_guard_inputs g = base;
-        g.knob_on = false;
+        g.mode = kxn_mode::off;
         g.weight_q4_0 = false;
         EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::knob_off);
+    }
+    {
+        kxn_guard_inputs g = base;
+        g.mode = kxn_mode::auto_;
+        g.n_tok = 256;
+        g.weight_q4_0 = false;
+        EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_below_auto);
     }
     {
         kxn_guard_inputs g = base;
@@ -317,34 +330,71 @@ TEST(GaudiKxnStrip, GuardFunctionRefusesEachGuardByName) {
     }
 }
 
-// 3. Knob: opt-in default OFF, and read once in the constructor.
-TEST(GaudiKxnStrip, KnobDefaultOffAndReadOnce) {
+// 3. Knob: three-state, default AUTO, and read once in the constructor.
+TEST(GaudiKxnStrip, KnobThreeStateAutoDefaultAndReadOnce) {
     const char * name = "GGML_GAUDI_Q4_KXN";
     env_writer::unsetenv(name);
-    EXPECT_FALSE(ops_knobs::instance().q4_kxn()) << "unset must be OFF";
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_mode(), kxn_mode::auto_)
+        << "unset must be AUTO";
+    EXPECT_TRUE(ops_knobs::instance().q4_kxn()) << "the not-off helper is true in AUTO";
 
     env_writer::setenv(name, "", 1);
-    EXPECT_FALSE(ops_knobs::instance().q4_kxn()) << "empty must be OFF";
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_mode(), kxn_mode::auto_)
+        << "empty must be AUTO";
+
+    env_writer::setenv(name, "auto", 1);
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_mode(), kxn_mode::auto_)
+        << "exact \"auto\" must be AUTO";
 
     env_writer::setenv(name, "0", 1);
-    EXPECT_FALSE(ops_knobs::instance().q4_kxn()) << "exact \"0\" must be OFF";
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_mode(), kxn_mode::off)
+        << "exact \"0\" must be OFF";
+    EXPECT_FALSE(ops_knobs::instance().q4_kxn());
 
-    for (const char * v : { "1", "on", "00", "0x0" }) {
+    for (const char * v : { "1", "on", "force", "00", "0x0" }) {
         env_writer::setenv(name, v, 1);
+        EXPECT_EQ(ops_knobs::instance().q4_kxn_mode(), kxn_mode::force)
+            << v << " must be FORCE (the A/B control override)";
         EXPECT_TRUE(ops_knobs::instance().q4_kxn()) << v;
     }
 
     // Read once: change the environment snapshot behind the knob table's back
     // (no reset) and the cached value must not move.
     env_writer::setenv(name, "1", 1);
-    ASSERT_TRUE(ops_knobs::instance().q4_kxn());
+    ASSERT_EQ(ops_knobs::instance().q4_kxn_mode(), kxn_mode::force);
     raw_env::set(name, "0");
-    EXPECT_TRUE(ops_knobs::instance().q4_kxn())
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_mode(), kxn_mode::force)
         << "the knob must be a constructor read, not a per-dispatch env lookup";
     ops_knobs::instance().reset();
-    EXPECT_FALSE(ops_knobs::instance().q4_kxn());
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_mode(), kxn_mode::off);
     env_writer::unsetenv(name);
-    EXPECT_FALSE(ops_knobs::instance().q4_kxn());
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_mode(), kxn_mode::auto_);
+}
+
+// 3b. Guard behavior by mode: AUTO refuses below the threshold and accepts at
+// and above it; FORCE accepts n_tok = 2; OFF refuses any n_tok.
+TEST(GaudiKxnStrip, GuardAutoThresholdAndForceModes) {
+    kxn_guard_inputs g = base_guards();
+
+    g.mode  = kxn_mode::auto_;
+    g.n_tok = 256;
+    EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_below_auto);
+    g.n_tok = kKxnAutoMinTok - 1u;
+    EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_below_auto);
+    g.n_tok = kKxnAutoMinTok;
+    EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::ok) << "AUTO must accept n_tok = " << kKxnAutoMinTok;
+    g.n_tok = 1024;
+    EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::ok) << "AUTO must accept n_tok = 1024";
+
+    g.mode  = kxn_mode::force;
+    g.n_tok = 2;
+    EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::ok) << "FORCE must accept n_tok = 2";
+    g.n_tok = 1;
+    EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_le_1);
+
+    g.mode  = kxn_mode::off;
+    g.n_tok = 512;
+    EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::knob_off) << "OFF must refuse n_tok = 512";
 }
 
 // 4. Production seam: every guard refusal returns false and leaves no side
@@ -364,14 +414,22 @@ TEST(GaudiKxnStrip, ClaimRefusalsLeaveNoSideEffects) {
                                << " scratch=" << l.scratch_calls;
     };
 
-    // knob off
+    // knob explicitly off ("0"; unset is AUTO and covered below)
     {
-        env_writer::unsetenv(kxn);
+        env_writer::setenv(kxn, "0", 1);
         kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 2);
         recording_launcher l;
         expect_refused_quietly(t, l, 4096, 5120, 2, "knob off");
     }
-
+    // default AUTO below the threshold (n_tok < 512): refuses quietly so the
+    // op falls through to the copy claim / TPC path unchanged
+    {
+        env_writer::unsetenv(kxn);
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 256);
+        recording_launcher l;
+        expect_refused_quietly(t, l, 4096, 5120, 256, "auto below threshold");
+    }
+    // FORCE ("1") lets the n_tok = 2 cases reach every later guard
     env_writer::setenv(kxn, "1", 1);
 
     // n_tok <= 1 (the decode GEMV stays on the TPC path)

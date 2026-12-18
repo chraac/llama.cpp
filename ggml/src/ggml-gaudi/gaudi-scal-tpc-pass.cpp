@@ -225,10 +225,14 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
     // record is the h1337/h1364 chain: the record's own cast SOB, cast monitors,
     // MME SOB and MME monitor (disjoint objects per record, see gaudi-launch.h),
     // emitted as the record's reset/arm LBWs at the program head. For K=1 the
-    // bytes are exactly the pre-h1391 program. K>1 must fit the one 256-B
-    // scheduler chunk; the canonical two-strip program with per-record
-    // resets/arms is 264 B and refuses by name (the fallback is
-    // gaudi_launcher_strip_per_pass_flush, gaudi-launch.h). The TPC-only path
+    // bytes are exactly the pre-h1391 program. h1394: a K=2 pass marked
+    // GAUDI_MME_REQ_CUMULATIVE instead shares one cast SOB 0x401 / one MME SOB
+    // 0x400 with 2 resets + 6 arms = 8 LBW = 96 B (record 0 carries the resets
+    // and its three arms, record 1 its three arms); the budget becomes
+    // 48 + 96 + 12*(n_tpc_lists + 2) <= 256, i.e. n_tpc_lists <= 7. K>1 must
+    // still fit the one 256-B scheduler chunk or the builder refuses by name;
+    // the per-record disjoint two-strip program is 264 B and refuses (fallback:
+    // gaudi_launcher_strip_per_pass_flush in gaudi-launch.h). The TPC-only path
     // never reaches this block, so its bytes are unchanged.
     if (!o.mmes.empty()) {
         const uint32_t k_mme = (uint32_t) o.mmes.size();
@@ -262,6 +266,21 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
             if (r > 0 && m.after_chunks < o.mmes[r - 1].after_chunks) {
                 return refusef(err, "mme list %u: anchors are not in non-decreasing order (%u after %u)", r,
                                m.after_chunks, o.mmes[r - 1].after_chunks);
+            }
+        }
+        // h1394: the cumulative-SOB chain is a K=2 pass-level property. Every
+        // record must carry the flag and there must be exactly two: the
+        // cumulative geometry has three monitors per record (six total, the
+        // two armings fit 256 B) and the target math is the K=2 prefix sum.
+        {
+            const bool any_cum = (o.mmes[0].mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0u;
+            for (uint32_t r = 1; r < k_mme; r++) {
+                if (((o.mmes[r].mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0u) != any_cum) {
+                    return refuse(err, "mme list: records mix cumulative and disjoint chains");
+                }
+            }
+            if (any_cum && k_mme != 2) {
+                return refuse(err, "mme list: the cumulative-SOB chain needs exactly 2 records");
             }
         }
         if (o.rounding != scal_pass_rounding::split) {
@@ -2006,23 +2025,72 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // the arm word for every monitor (an armed monitor is not assumed to stay
     // armed). A build/submit failure refuses the pass by name. h1391: one
     // arming program per MME record that is due (each record owns its monitor
-    // triple; a K=1 pass emits exactly one, the shipped bytes).
+    // triple; a K=1 pass emits exactly one). The `scal_tpc_pass_build_arm`
+    // bytes are unchanged; only the submit prepends the resets below.
+    //
+    // h1394: a monitor is LEVEL-TRIGGERED AT ARM (the arm write fires it at
+    // once when the watched SOB already satisfies its `>=` target). This
+    // program runs before the pass program's own resets, so a monitor armed
+    // after an earlier pass that left the shared objects high (a K=2 cumulative
+    // pass ends at 0x401=48 / 0x400=4; a K=1 pass at 0x401=24 / 0x400=2) fired
+    // at arm, credited its consumer fence early (the next pass's MME ran before
+    // its dequant), and the per-op re-arm then fired it a second time at target
+    // with no consumer left, leaking a fence credit into every later pass. The
+    // per-op program's reset-before-arm order is proven by the K=1 serial tail;
+    // this program had no resets. Prepend the pass's object resets (the same
+    // writes the per-op program emits at its head) so every watched SOB is 0
+    // when the monitors arm, and the first fire is the real producer's target.
     for (size_t r = 0; r < o.mmes.size(); r++) {
         const scal_pass_mme & m = o.mmes[r];
         if (!m.arm_due) {
             continue;
         }
         uint8_t        arm_prog[256] = {};
-        const uint32_t an            = scal_tpc_pass_build_arm(m.mon, m.n_mon, arm_prog, sizeof(arm_prog));
+        uint32_t       w             = 0;
+        bool           rst_ok        = true;
+        for (size_t rr = 0; rr < o.mmes.size() && rst_ok; rr++) {
+            const scal_pass_mme & mr = o.mmes[rr];
+            for (uint32_t i = 0; i < mr.n_reset; i++) {
+                bool dup = false;
+                for (size_t rp = 0; rp < rr && !dup; rp++) {
+                    for (uint32_t j = 0; j < o.mmes[rp].n_reset; j++) {
+                        if (o.mmes[rp].reset[j].addr == mr.reset[i].addr) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                for (uint32_t j = 0; j < i && !dup; j++) {
+                    if (mr.reset[j].addr == mr.reset[i].addr) {
+                        dup = true;
+                    }
+                }
+                if (dup) {
+                    continue;
+                }
+                const uint32_t nb =
+                    ecb::sched_write_lbw(arm_prog + w, (uint32_t) (sizeof(arm_prog) - w), mr.reset[i].addr,
+                                         mr.reset[i].val);
+                if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
+                    rst_ok = false;
+                    break;
+                }
+                w += nb;
+            }
+        }
+        const uint32_t an =
+            rst_ok ? scal_tpc_pass_build_arm(m.mon, m.n_mon, arm_prog + w, (uint32_t) (sizeof(arm_prog) - w))
+                   : 0u;
         if (an == 0) {
             if (o.mmes.size() == 1) {
                 return refuse(err, "mme list: one-time arming program build failed");
             }
             return refusef(err, "mme list %zu: one-time arming program build failed", r);
         }
+        w += an;
         std::string aerr;
-        const bool  aok = route == scal_pass_route::vendor ? ss->submit_vendor_program(arm_prog, an, &aerr)
-                                                           : ss->submit_packet(arm_prog, an, &aerr);
+        const bool  aok = route == scal_pass_route::vendor ? ss->submit_vendor_program(arm_prog, w, &aerr) :
+                                                             ss->submit_packet(arm_prog, w, &aerr);
         if (!aok) {
             if (o.mmes.size() == 1) {
                 return refusef(err, "mme list: one-time arming submit failed: %s",

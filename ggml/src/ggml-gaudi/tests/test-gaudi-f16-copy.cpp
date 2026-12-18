@@ -57,6 +57,9 @@ using ggml::gaudi::f16_plane_element_index;
 using ggml::gaudi::f16_plane_layout_gate;
 using ggml::gaudi::f16_plane_spec;
 using ggml::gaudi::f16_plane_spec_of;
+using ggml::gaudi::q4_f16_load_cooldown_ms_parse;
+using ggml::gaudi::q4_f16_load_mode;
+using ggml::gaudi::q4_f16_load_mode_parse;
 
 constexpr size_t kSlackElements = 256;
 constexpr uint16_t kSentinel = 0xA5A5u;
@@ -509,6 +512,44 @@ TEST(GaudiF16Copy, TimingQ4_0_17408x5120) {
     }
     EXPECT_GT(us, 0.0);
     EXPECT_LT(projected_s, 300.0) << "projected load time exceeds 300 s";
+}
+
+// h1396 P2 — GGML_GAUDI_Q4_F16_LOAD_MODE parse: unset / empty / "tpc" are the
+// default; exact "host_layout" is the P2 arm; anything else is refused to the
+// default (the singleton additionally warns once).
+TEST(GaudiF16Copy, LoadModeKnobParse) {
+    EXPECT_EQ(static_cast<int>(q4_f16_load_mode_parse(nullptr)),
+              static_cast<int>(q4_f16_load_mode::tpc));
+    EXPECT_EQ(static_cast<int>(q4_f16_load_mode_parse("")),
+              static_cast<int>(q4_f16_load_mode::tpc));
+    EXPECT_EQ(static_cast<int>(q4_f16_load_mode_parse("tpc")),
+              static_cast<int>(q4_f16_load_mode::tpc));
+    EXPECT_EQ(static_cast<int>(q4_f16_load_mode_parse("host_layout")),
+              static_cast<int>(q4_f16_load_mode::host_layout));
+    for (const char * v : { "0", "1", "host", "HOST_LAYOUT", "host_layout ", " tpc", "abt" }) {
+        EXPECT_EQ(static_cast<int>(q4_f16_load_mode_parse(v)),
+                  static_cast<int>(q4_f16_load_mode::tpc))
+            << v;
+    }
+}
+
+// h1396 P1 — GGML_GAUDI_Q4_F16_LOAD_COOLDOWN_MS parse: decimal milliseconds;
+// unset / empty / "0" / non-numeric / negative / out-of-range = 0 (no sleep).
+TEST(GaudiF16Copy, LoadCooldownMsParse) {
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse(nullptr), 0);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse(""), 0);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("0"), 0);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("000"), 0);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("-5"), 0);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("+5"), 0);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("abc"), 0);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("12x"), 0);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse(" 5"), 0);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("99999999999999999999"), 0);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("1"), 1);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("250"), 250);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("007"), 7);
+    EXPECT_EQ(q4_f16_load_cooldown_ms_parse("15000"), 15000);
 }
 
 // h1364b — the TPC builder's shape contract and memory sizing. The blk128

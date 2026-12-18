@@ -2242,6 +2242,132 @@ TEST(GaudiPassTable, CastSodRoundTripsAndZeroIsRefused) {
     EXPECT_EQ(dflt.cast_sod, 1u);
 }
 
+// h1395: a strip graph is the cast pass followed by one K=1 MME-bearing pass
+// per strip (6 passes for 5 strips), and it stores/replays as one ordered
+// multi-pass entry: every strip record keeps its anchor, its two CB images
+// (fenced 776 B), its requirement mask and its 24-part cast_sod; a replay
+// re-publishes both images at raw.cb_dev_va and +stride and clears the one-shot
+// flags; the key is stable across two identical graphs (words record decides);
+// an arena generation change or a table clear (what arena_reset() does when
+// the 48 MiB CB arena wraps) drops the entry; and a graph with three strip
+// MUL_MATs (18 passes) exceeds the 16-pass cap and is refused by name.
+TEST(GaudiPassTable, StripK1PassEntriesRoundTripAndKeyIsStable) {
+    using namespace ggml::gaudi;
+    prepared_pass_table   table;
+    constexpr uint64_t    key     = 0x1395;
+    constexpr uint64_t    sram    = 0x90000000ull;
+    constexpr uint64_t    window  = 0x40000;
+    constexpr uint32_t    n_strip = 5;
+    std::vector<uint64_t> words   = { 0x5100, 0x5200, 0x5300 };
+
+    prepared_pass_table::entry e;
+    e.gen        = 4;
+    e.base       = sram;
+    e.gen_repack = 2;
+    e.words      = words;
+    // pass 0: the A activation cast, no MME.
+    prepared_pass_table::pass cast_pass;
+    cast_pass.ops = 1;
+    cast_pass.chunks.push_back({ sram + 0x40u, 64u, 20u });
+    e.passes.push_back(std::move(cast_pass));
+    // passes 1..5: one K=1 strip pass each (cast signal/dequant/store chunks
+    // plus the merged fenced ab MME record anchored after the dequant chunks).
+    for (uint32_t s = 0; s < n_strip; s++) {
+        prepared_pass_table::pass p;
+        p.ops = 3;
+        for (uint32_t i = 0; i < 4; i++) {
+            p.chunks.push_back({ sram + 0x1000u + (uint64_t) (s * 4u + i) * 0x40u, 24u, 20u + i });
+        }
+        prepared_pass_table::mme_record m;
+        m.present                = true;
+        m.raw.present            = 1;
+        m.raw.cb_bytes           = prepared_mme_fenced_bytes;
+        m.raw.cb_dev_va          = 0x100000000ull + 0x820u;
+        m.raw.recipe_base_offset = 0x820u;
+        m.raw.target_value       = 5;
+        m.raw.cmpt_group_index   = 0;
+        m.after_chunks           = 1;
+        m.cb0.assign(prepared_mme_fenced_bytes, (uint8_t) (0xA0u + s));
+        m.cb1.assign(prepared_mme_fenced_bytes, (uint8_t) (0xB0u + s));
+        m.fenced   = true;
+        m.cast_sod = 24u;
+        m.mme_req  = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                    GAUDI_MME_REQ_REARM;
+        p.mmes.push_back(std::move(m));
+        ASSERT_TRUE(prepared_mme_valid(p));
+        e.passes.push_back(std::move(p));
+    }
+    ASSERT_EQ(e.passes.size(), n_strip + 1u);
+    const prepared_pass_table::entry stored = e;
+    ASSERT_EQ(table.insert(key, std::move(e), /*repack_moved=*/false, /*multi_on=*/true), -1);
+
+    // Stable across two identical graphs: the same key + word record hits.
+    for (int graph = 0; graph < 2; graph++) {
+        const prepared_pass_table::entry * hit = table.find(key, words, 4, sram, 2, sram, (size_t) window);
+        ASSERT_NE(hit, nullptr);
+        ASSERT_EQ(hit->passes.size(), n_strip + 1u);
+        EXPECT_EQ(hit->passes[0].mmes.size(), 0u);
+        for (uint32_t s = 0; s < n_strip; s++) {
+            const prepared_pass_table::pass & p = hit->passes[s + 1u];
+            ASSERT_EQ(p.mmes.size(), 1u);
+            EXPECT_EQ(p.mmes[0].cast_sod, 24u);
+            EXPECT_EQ(p.mmes[0].after_chunks, 1u);
+            EXPECT_EQ(p.mmes[0].raw.cb_bytes, prepared_mme_fenced_bytes);
+            EXPECT_TRUE(p.mmes[0].fenced);
+            EXPECT_EQ(p.mmes[0].cb0, std::vector<uint8_t>(prepared_mme_fenced_bytes, (uint8_t) (0xA0u + s)));
+            EXPECT_EQ(p.mmes[0].cb1, std::vector<uint8_t>(prepared_mme_fenced_bytes, (uint8_t) (0xB0u + s)));
+            EXPECT_EQ(prepared_mme_store_refusal(p, /*queue_depth_one=*/true, /*vendor_init_form=*/true), nullptr);
+        }
+    }
+    // Replay apply: every strip record's two images are re-published at the
+    // stored CB VA and one stride later, and both one-shot flags are cleared.
+    const prepared_pass_table::entry * hit = table.find(key, words, 4, sram, 2, sram, (size_t) window);
+    ASSERT_NE(hit, nullptr);
+    {
+        std::vector<prepared_pass_table::mme_record> pending;
+        bool                                         cast_armed = true, fence_armed = true;
+        std::vector<std::pair<uint64_t, size_t>>     published;
+        std::string                                  why;
+        auto copy = [&](uint64_t va, const std::vector<uint8_t> & img) {
+            published.push_back({ va, img.size() });
+            return true;
+        };
+        ASSERT_TRUE(mme_replay_apply(hit->passes[1], pending, cast_armed, fence_armed, copy, &why)) << why;
+        EXPECT_FALSE(cast_armed);
+        EXPECT_FALSE(fence_armed);
+        ASSERT_EQ(pending.size(), 1u);
+        EXPECT_EQ(pending[0].cast_sod, 24u);
+        ASSERT_EQ(published.size(), 2u);
+        EXPECT_EQ(published[0].first, 0x100000000ull + 0x820u);
+        EXPECT_EQ(published[1].first, 0x100000000ull + 0x820u + prepared_mme_engine_stride);
+        EXPECT_EQ(published[0].second, prepared_mme_fenced_bytes);
+    }
+    // An arena generation/base change rejects the entry (find's stamp rule),
+    // and the arena_reset() clear drops it outright.
+    EXPECT_EQ(table.find(key, words, 5, sram, 2, sram, (size_t) window), nullptr) << "arena generation";
+    EXPECT_EQ(table.find(key, words, 4, sram + 0x40u, 2, sram, (size_t) window), nullptr) << "arena base";
+    table.clear();
+    EXPECT_EQ(table.keys(), 0u);
+    EXPECT_EQ(table.find(key, words, 4, sram, 2, sram, (size_t) window), nullptr);
+
+    // Three strip MUL_MATs (3 x 6 = 18 passes) exceed max_passes = 16 and are
+    // refused by name (counted as caps), not silently truncated.
+    prepared_pass_table::entry big;
+    big.gen    = 4;
+    big.base   = sram;
+    big.words  = words;
+    big.passes = stored.passes;
+    for (uint32_t k = 0; k < 2; k++) {
+        for (const prepared_pass_table::pass & p : stored.passes) {
+            big.passes.push_back(p);
+        }
+    }
+    ASSERT_EQ(big.passes.size(), 3u * (n_strip + 1u));
+    const int refused = table.insert(key, std::move(big), /*repack_moved=*/false, /*multi_on=*/true);
+    EXPECT_EQ(refused, pass_cache_refused_caps);
+    EXPECT_EQ(table.keys(), 0u) << "a cap-refused insert must not create an entry";
+}
+
 // h1391 gap A: two prepares on one launcher at offsets 0x820 and 0x100 share
 // the one fixed 4 KiB slot-3 allocation/recipe base and return distinct,
 // non-overlapping CB VAs (record 0 at base+0x820..0xF28, record 1 at
@@ -2290,6 +2416,224 @@ TEST_F(HlthunkLauncherTest, MmePrepareOffsetsShareOneSlotThreeBase) {
     EXPECT_FALSE(mme_prepare_fp16_ab(*l, shape, ops, &r_bad, mme::desc_dtype::fp16, &err, /*fence=*/true,
                                      /*trace=*/false, /*recipe_base_offset=*/0xF00u));
     EXPECT_NE(err.find("out of bounds"), std::string::npos) << err;
+}
+
+// h1394: the cumulative-SOB K=2 chain. Record 0 owns the two shared resets
+// (0x400, 0x401) and its three monitors; record 1 owns its three monitors and
+// no reset. Cast monitor targets are the cumulative cast_sod sums (24 then 48),
+// MME monitor targets 2 then 4; monitor ids are 1306/1307/1310 (record 0) and
+// 1308/1309/1311 (record 1), disjoint from the K=1/disjoint ids so the
+// launcher's once-per-process arming can mix chains. Total per-op LBWs are
+// 2 resets + 6 arms = 8 = 96 B. The TEST-ONLY plant forces record 1's cast
+// target to 1.
+TEST(GaudiMmeCumulative, ChainTargetsMonitorsAndPlant) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::mme_record recs[2] = {};
+    for (uint32_t ri = 0; ri < 2; ri++) {
+        auto & m                     = recs[ri];
+        m.present                    = true;
+        m.raw.present                = 1;
+        m.raw.cb_bytes               = 776;
+        m.raw.cb_dev_va              = 0x200000000ull + (ri == 0 ? 0x820u : 0x100u);
+        m.raw.recipe_base_offset     = ri == 0 ? 0x820u : 0x100u;
+        m.raw.recipe_base_index      = 0;
+        m.raw.target_value           = 5;
+        m.raw.cmpt_group_index       = 0;
+        m.raw.static_chunks          = 2;
+        m.raw.static_ecb_list_eng_offset_chunks = 1;
+        m.after_chunks               = 24u + 24u * ri;
+        m.fenced                     = true;
+        m.mme_req                    = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                    GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_CUMULATIVE;
+        m.cast_sod                   = 24u;
+    }
+    const scal_pass_mme m0 = prepared_mme_cumulative_to_scal(recs, 2, 0);
+    const scal_pass_mme m1 = prepared_mme_cumulative_to_scal(recs, 2, 1);
+    EXPECT_EQ(m0.recipe_base_va, 0x200000000ull);
+    EXPECT_EQ(m0.cb_va_offset, 0x820u);
+    EXPECT_EQ(m1.cb_va_offset, 0x100u);
+    EXPECT_EQ(m0.recipe_base_va, m1.recipe_base_va) << "one shared slot-3 recipe base";
+    EXPECT_EQ(m0.after_chunks, 24u);
+    EXPECT_EQ(m1.after_chunks, 48u);
+    EXPECT_EQ(m0.mme_req & GAUDI_MME_REQ_CUMULATIVE, GAUDI_MME_REQ_CUMULATIVE);
+
+    EXPECT_EQ(m0.n_reset, 2u) << "record 0 resets the two shared SOBs";
+    EXPECT_EQ(m0.reset[0].addr, (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull));
+    EXPECT_EQ(m0.reset[0].val, 0u);
+    EXPECT_EQ(m0.reset[1].addr, (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull));
+    EXPECT_EQ(m0.reset[1].val, 0u);
+    EXPECT_EQ(m1.n_reset, 0u) << "record 1 carries no resets";
+    EXPECT_EQ(m0.n_mon + m1.n_mon, 6u);
+    EXPECT_EQ(m0.n_arm + m1.n_arm, 6u);
+    EXPECT_EQ(m0.n_reset + m0.n_arm + m1.n_reset + m1.n_arm, 8u) << "96 B of LBWs";
+
+    // Record 0: cast pair 1306/1307 at target 24, MME monitor 1310 at target 2.
+    EXPECT_EQ(m0.mon[0].id, 1306u);
+    EXPECT_EQ(m0.mon[1].id, 1307u);
+    EXPECT_EQ(m0.mon[2].id, 1310u);
+    EXPECT_EQ(m0.mon[0].pay, 0x1000007ffc0ca2dcull);
+    EXPECT_EQ(m0.mon[1].pay, 0x1000007ffc4ca2dcull);
+    EXPECT_EQ(m0.mon[2].pay, 0x1000007ffc00a2dcull);
+    EXPECT_EQ(m0.mon[0].arm_word, sm_objs::mon_arm_for_sob(0x401u, 24u, false));
+    EXPECT_EQ(m0.mon[1].arm_word, sm_objs::mon_arm_for_sob(0x401u, 24u, false));
+    EXPECT_EQ(m0.mon[2].arm_word, sm_objs::mon_arm_for_sob(0x400u, 2u, false));
+    for (uint32_t mi = 0; mi < 3u; mi++) {
+        EXPECT_EQ(m0.arm[mi].addr,
+                  (uint32_t) (smsync::mon_addr(0, m0.mon[mi].id, smsync::mon_reg::arm) & 0xFFFFFFFFull));
+        EXPECT_EQ(m0.arm[mi].val, m0.mon[mi].arm_word);
+    }
+
+    // Record 1: cast pair 1308/1309 at target 48, MME monitor 1311 at target 4.
+    EXPECT_EQ(m1.mon[0].id, 1308u);
+    EXPECT_EQ(m1.mon[1].id, 1309u);
+    EXPECT_EQ(m1.mon[2].id, 1311u);
+    EXPECT_EQ(m1.mon[0].arm_word, sm_objs::mon_arm_for_sob(0x401u, 48u, false));
+    EXPECT_EQ(m1.mon[1].arm_word, sm_objs::mon_arm_for_sob(0x401u, 48u, false));
+    EXPECT_EQ(m1.mon[2].arm_word, sm_objs::mon_arm_for_sob(0x400u, 4u, false));
+    for (uint32_t mi = 0; mi < 3u; mi++) {
+        EXPECT_EQ(m1.arm[mi].addr,
+                  (uint32_t) (smsync::mon_addr(0, m1.mon[mi].id, smsync::mon_reg::arm) & 0xFFFFFFFFull));
+        EXPECT_EQ(m1.arm[mi].val, m1.mon[mi].arm_word);
+    }
+
+    // The one-time arming program per record holds three monitors (180 B).
+    uint8_t arm_out[256] = {};
+    EXPECT_EQ(scal_tpc_pass_build_arm(m0.mon, m0.n_mon, arm_out, sizeof(arm_out)), 15u * SCAL_PASS_LBW_WRITE_BYTES);
+    EXPECT_EQ(scal_tpc_pass_build_arm(m1.mon, m1.n_mon, arm_out, sizeof(arm_out)), 15u * SCAL_PASS_LBW_WRITE_BYTES);
+
+    // TEST-ONLY negative plant: record 1's cast target becomes 1; everything
+    // else (record 0, the MME monitor target) stays.
+    const scal_pass_mme p0 = prepared_mme_cumulative_to_scal(recs, 2, 0, /*plant=*/true);
+    const scal_pass_mme p1 = prepared_mme_cumulative_to_scal(recs, 2, 1, /*plant=*/true);
+    EXPECT_EQ(p0.mon[0].arm_word, m0.mon[0].arm_word);
+    EXPECT_EQ(p1.mon[0].arm_word, sm_objs::mon_arm_for_sob(0x401u, 1u, false));
+    EXPECT_EQ(p1.mon[1].arm_word, sm_objs::mon_arm_for_sob(0x401u, 1u, false));
+    EXPECT_EQ(p1.mon[2].arm_word, m1.mon[2].arm_word);
+    EXPECT_EQ(p1.n_mon, m1.n_mon);
+    EXPECT_EQ(p1.n_arm, m1.n_arm);
+
+    // K=1 / disjoint conversion is untouched: record 0 still uses 1300..1302.
+    const scal_pass_mme d0 = prepared_mme_to_scal(recs[0], 0);
+    EXPECT_EQ(d0.mon[0].id, 1300u);
+    EXPECT_EQ(d0.mon[1].id, 1301u);
+    EXPECT_EQ(d0.mon[2].id, 1302u);
+    EXPECT_EQ(d0.mon[2].arm_word, sm_objs::mon_arm_for_sob(0x400u, 2u, false));
+}
+
+// h1394: the L10 pass record validates the cumulative-chain flag: all-or-none,
+// exactly two records, and the cumulative cast_sod sum inside the 15-bit arm
+// target. A valid cumulative pass stores and replays its flag bits.
+TEST(GaudiPassTable, CumulativeChainValidationAndReplay) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::pass p;
+    p.chunks.resize(4);
+    for (uint32_t i = 0; i < 4; i++) {
+        p.chunks[i] = { 0x90000000ull + 0x40u + (uint64_t) i * 0x20u, 24u, 20u + i };
+    }
+    p.mmes.resize(2);
+    const uint32_t req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                         GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_CUMULATIVE;
+    for (uint32_t ri = 0; ri < 2; ri++) {
+        auto & m                     = p.mmes[ri];
+        m.present                    = true;
+        m.raw.present                = 1;
+        m.raw.cb_bytes               = 776;
+        m.raw.cb_dev_va              = 0x90005000ull + (uint64_t) ri * 0x400ull;
+        m.raw.recipe_base_offset     = ri == 0 ? 0x820u : 0x100u;
+        m.raw.recipe_base_index      = 0;
+        m.raw.target_value           = 5;
+        m.raw.cmpt_group_index       = 0;
+        m.after_chunks               = 1u + 2u * ri;
+        m.cb0.assign(776, (uint8_t) (0x10 + ri));
+        m.cb1.assign(776, (uint8_t) (0x20 + ri));
+        m.fenced                     = true;
+        m.mme_req                    = req;
+        m.cast_sod                   = 24u;
+    }
+    ASSERT_TRUE(prepared_mme_valid(p));
+    EXPECT_EQ(prepared_mme_store_refusal(p, true, true), nullptr);
+
+    prepared_pass_table table;
+    constexpr uint64_t  key    = 0xC0FFEE;
+    constexpr uint64_t  sram   = 0x90000000ull;
+    std::vector<uint64_t> words = { 0x31, 0x32 };
+    prepared_pass_table::entry e;
+    e.gen = 1; e.base = sram; e.gen_repack = 0; e.words = words; e.passes.push_back(p);
+    ASSERT_EQ(table.insert(key, std::move(e), false, true), -1);
+    const prepared_pass_table::entry * hit = table.find(key, words, 1, sram, 0, sram, 0x10000);
+    ASSERT_NE(hit, nullptr);
+    EXPECT_EQ(hit->passes[0].mmes[0].mme_req, req);
+    EXPECT_EQ(hit->passes[0].mmes[1].mme_req, req);
+
+    std::vector<prepared_pass_table::mme_record> pending;
+    bool cast_armed = true, fence_armed = true;
+    int copies = 0;
+    std::string why;
+    ASSERT_TRUE(mme_replay_apply(hit->passes[0], pending, cast_armed, fence_armed,
+                                 [&](uint64_t, const std::vector<uint8_t> &) { copies++; return true; }, &why));
+    EXPECT_EQ(pending.size(), 2u);
+    EXPECT_EQ(pending[0].mme_req & GAUDI_MME_REQ_CUMULATIVE, GAUDI_MME_REQ_CUMULATIVE);
+    EXPECT_EQ(pending[1].mme_req & GAUDI_MME_REQ_CUMULATIVE, GAUDI_MME_REQ_CUMULATIVE);
+    EXPECT_EQ(pending[0].cast_sod, 24u);
+    EXPECT_EQ(pending[1].cast_sod, 24u);
+    EXPECT_EQ(copies, 4);
+
+    auto refusal = [](const prepared_pass_table::pass & x) {
+        const char * w = prepared_mme_refusal(x);
+        return w == nullptr ? std::string() : std::string(w);
+    };
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[1].mme_req &= ~GAUDI_MME_REQ_CUMULATIVE;
+        const std::string r = refusal(bad);
+        EXPECT_NE(r.find("mix cumulative"), std::string::npos) << r;
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes.resize(1);
+        const std::string r = refusal(bad);
+        EXPECT_NE(r.find("exactly 2 records"), std::string::npos) << r;
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[0].cast_sod = 20000u;
+        bad.mmes[1].cast_sod = 20000u;
+        const std::string r = refusal(bad);
+        EXPECT_NE(r.find("15-bit monitor target"), std::string::npos) << r;
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[0].mme_req = 0x1000u;  // still an unknown bit
+        const std::string r = refusal(bad);
+        EXPECT_NE(r.find("unknown requirement bits"), std::string::npos) << r;
+    }
+}
+
+// h1394: the view span used by the launcher's range tracking respects explicit
+// element strides; dense views keep the exact old product.
+TEST(GaudiLaunchDesc, ViewSpanBytesRespectStrides) {
+    using namespace ggml::gaudi;
+    gaudi_tensor_view v = {};
+    v.element_size      = 4;
+    v.dims[0]           = 64;
+    v.dims[1]           = 64;
+    v.dims[2]           = 16;
+    EXPECT_EQ(gaudi_view_span_bytes(v), (uint64_t) 64 * 64 * 16 * 4) << "all-zero strides = dense product";
+    v.strides[0] = 1;
+    v.strides[1] = 64;
+    v.strides[2] = 17408;  // stripped dst {64, nb, n_tok} token stride N
+    EXPECT_EQ(gaudi_view_span_bytes(v), ((uint64_t) (16 - 1) * 17408 + (uint64_t) 64 * 64) * 4);
+    v.element_size = 2;
+    v.strides[2]   = 4096;  // strip src token stride strip_n (dense)
+    EXPECT_EQ(gaudi_view_span_bytes(v), (uint64_t) 64 * 64 * 16 * 2);
+
+    gaudi_tensor_view w = {};
+    w.element_size      = 1;
+    w.dims[0]           = 4;
+    w.dims[1]           = 3;
+    w.strides[0]        = 2;
+    w.strides[1]        = 8;
+    EXPECT_EQ(gaudi_view_span_bytes(w), (uint64_t) 22 + 1u);
 }
 
 } // namespace

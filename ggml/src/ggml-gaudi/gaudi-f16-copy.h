@@ -97,8 +97,12 @@
 
 #include "gaudi-ops.h"
 
+#include "../ggml-impl.h"  // GGML_LOG_WARN (ggml.h declares the function, not the macro)
+
+#include <climits>  // INT_MAX (cooldown parse range)
 #include <cstddef>
 #include <cstdint>
+#include <cstring>  // std::strcmp
 
 namespace ggml::gaudi {
 
@@ -151,6 +155,78 @@ class q4_f16_tpc_knob {
 
     bool enabled_ = false;
 };
+
+// h1396 P2 — the builder-mode selector (GGML_GAUDI_Q4_F16_LOAD_MODE):
+//   unset / empty / "tpc" — the DEFAULT: the TPC dequant kernel builds the
+//                            resident `ab` plane (plus the decode blk128
+//                            planes) at load.
+//   "host_layout"          — the P2 test arm: keep the TPC arm's allocation
+//                            order (aq, ad, ap via repack_alloc_device) and
+//                            its blk128 planes, but build the resident plane on
+//                            the host as `abt` (f16copy_ab = false) with NO
+//                            load-time TPC launch. Isolates layout (#3) from
+//                            load-time launch/state (#1/#2).
+//   anything else          — refused: one-time warning in the singleton ctor,
+//                            treated as "tpc".
+enum class q4_f16_load_mode : uint8_t { tpc, host_layout };
+
+inline q4_f16_load_mode q4_f16_load_mode_parse(const char * v) {
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "tpc") == 0) {
+        return q4_f16_load_mode::tpc;
+    }
+    if (std::strcmp(v, "host_layout") == 0) {
+        return q4_f16_load_mode::host_layout;
+    }
+    return q4_f16_load_mode::tpc;
+}
+
+class q4_f16_load_mode_knob {
+  public:
+    static q4_f16_load_mode_knob & instance() {
+        static q4_f16_load_mode_knob * const k = new q4_f16_load_mode_knob();
+        return *k;
+    }
+
+    q4_f16_load_mode mode() const { return mode_; }
+    bool              host_layout() const { return mode_ == q4_f16_load_mode::host_layout; }
+
+  private:
+    q4_f16_load_mode_knob() {
+        const char * v = knob_getenv("GGML_GAUDI_Q4_F16_LOAD_MODE");
+        mode_          = q4_f16_load_mode_parse(v);
+        if (v != nullptr && v[0] != '\0' && std::strcmp(v, "tpc") != 0 &&
+            std::strcmp(v, "host_layout") != 0) {
+            GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_Q4_F16_LOAD_MODE='%s' "
+                          "(want 'tpc' or 'host_layout'); using tpc\n", v);
+        }
+    }
+
+    q4_f16_load_mode mode_ = q4_f16_load_mode::tpc;
+};
+
+// h1396 P1 — the load cooldown knob (GGML_GAUDI_Q4_F16_LOAD_COOLDOWN_MS): a
+// decimal millisecond count; unset / empty / "0" / non-numeric / negative /
+// out of int range = 0 (no sleep). Read ONCE in the backend context
+// constructor; the context sleeps this long once per process before its first
+// graph compute (the P1 thermal/clock isolation arm). Never read per pass or
+// per launch.
+inline int q4_f16_load_cooldown_ms_parse(const char * v) {
+    if (v == nullptr || v[0] == '\0') {
+        return 0;
+    }
+    long long ms = 0;
+    for (const char * p = v; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+        const int d = *p - '0';
+        if (ms > (INT_MAX - d) / 10) {
+            return 0;  // out of int range: refused
+        }
+        ms = ms * 10 + d;
+    }
+    return static_cast<int>(ms);
+}
 
 // h1364b — the TPC kernel's shape contract (the blk128 dequant body): a
 // 128-row vector store spans 128 rows per k, so n must be a 128-row multiple;

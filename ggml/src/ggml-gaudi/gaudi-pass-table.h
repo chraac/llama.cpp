@@ -294,8 +294,9 @@ inline bool prepared_mme_queue(std::vector<prepared_pass_table::mme_record> & pe
 //   with cb_bytes, anchor inside the chunk list, both image sizes equal
 //   cb_bytes, recipe base does not underflow cb_dev_va, cast_sod in 1..0x7FFF
 //   (the monitor arm target is a 15-bit field), requirement bits are known,
-//   and anchors are non-decreasing across the list (the order the builder
-//   emits the dispatches in).
+//   anchors are non-decreasing across the list (the order the builder emits
+//   the dispatches in), and the cumulative-chain flag is all-or-none with
+//   exactly two records and a cast_sod sum inside the 15-bit arm field.
 inline const char * prepared_mme_refusal(const prepared_pass_table::pass & p) {
     uint32_t prev_anchor = 0;
     for (size_t i = 0; i < p.mmes.size(); i++) {
@@ -337,6 +338,33 @@ inline const char * prepared_mme_refusal(const prepared_pass_table::pass & p) {
             return "mme records are not in non-decreasing anchor order";
         }
         prev_anchor = m.after_chunks;
+    }
+    // h1394: the cumulative-SOB chain is a pass-level property: every record
+    // carries the bit or none does, it exists only for K=2, and the last
+    // record's cumulative cast monitor target (the sum of every record's
+    // cast_sod, each partition adding +1 into the one shared cast SOB) must
+    // fit the 15-bit monitor target field.
+    bool any_cum = false;
+    bool all_cum = !p.mmes.empty();
+    uint32_t cast_sum = 0;
+    for (const prepared_pass_table::mme_record & m : p.mmes) {
+        if ((m.mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0u) {
+            any_cum = true;
+        } else {
+            all_cum = false;
+        }
+        cast_sum += m.cast_sod;
+    }
+    if (any_cum && !all_cum) {
+        return "mme records mix cumulative and disjoint chains";
+    }
+    if (any_cum) {
+        if (p.mmes.size() != 2) {
+            return "mme cumulative chain needs exactly 2 records";
+        }
+        if (cast_sum > 0x7FFFu) {
+            return "mme cumulative cast_sod sum exceeds the 15-bit monitor target";
+        }
     }
     return nullptr;
 }
