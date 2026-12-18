@@ -44,7 +44,7 @@ struct ecb_list_stage {
     std::array<uint8_t, N> bytes{};  // zero-initialised: NOP payload padding stays zero
     uint32_t               off = 0;
     template <typename Pkt>
-    void put(const Pkt & pkt) {
+    inline void put(const Pkt & pkt) {
         static_assert(std::is_trivially_copyable_v<Pkt>);
         assert(off + sizeof(Pkt) <= N);
         memcpy(bytes.data() + off, &pkt, sizeof(Pkt));
