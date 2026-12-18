@@ -850,7 +850,7 @@ uint64_t f16_repack_ensure(gaudi_arena & ar, int fd, const ggml_tensor * w) {
     const size_t   count = (size_t) k * n;
     const size_t   bytes = count * sizeof(uint16_t);
     if (ggml_nbytes(w) != bytes || (n % 128) != 0) {
-        GGML_LOG_ERROR("ggml-gaudi: f16 repack: unexpected tensor size (%zu vs %zu) or N % 128 != 0 (%u)\n",
+        GGML_LOG_ERROR("ggml-gaudi: f16 repack: unexpected tensor size (%zu vs %zu) or N %% 128 != 0 (%u)\n",
                        ggml_nbytes(w), bytes, n);
         return 0;
     }

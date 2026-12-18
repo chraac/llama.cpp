@@ -149,7 +149,7 @@ uint32_t g_graph_n_tok = 0;
 // are 64..256, their embedding dims 2048/5120); a head-wise prefill plane
 // already has dim2 > 1 and never takes that branch. Returns 0 for an empty
 // tensor; every caller either writes it or keeps the carried count.
-uint32_t token_hint(const ggml_tensor * a) {
+static uint32_t token_hint(const ggml_tensor * a) {
     if (a == nullptr) {
         return 0;
     }
@@ -1828,7 +1828,7 @@ const char * dump_gemv_hash(const ggml_tensor * out) {
     for (size_t i = 0; i < n; i++) {
         h = (h ^ buf[i]) * 1099511628211ull;
     }
-    static thread_local char line[96];
+    static thread_local char line[160];
     snprintf(line, sizeof(line), "ggml-gaudi: DUMP_GEMV_HASH %s %016llx\n", out->name, (unsigned long long) h);
     return line;
 }

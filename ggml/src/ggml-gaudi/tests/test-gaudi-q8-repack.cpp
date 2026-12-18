@@ -215,7 +215,7 @@ void check_repack_q4(uint32_t k, uint32_t n) {
 // r / 128+r, folded -- and compare with ggml's dequantizer. This is the byte
 // contract the blk128 body reads; a layout bug here is what the card spot-check
 // would otherwise report as a lane-map bug (h204).
-void check_repack_q4_blk128(uint32_t k, uint32_t n) {
+static void check_repack_q4_blk128(uint32_t k, uint32_t n) {
     const uint32_t nb    = k / 32;
     const uint32_t n_pad = (n + 511) / 512 * 512;
 

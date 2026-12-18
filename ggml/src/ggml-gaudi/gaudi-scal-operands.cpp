@@ -253,6 +253,7 @@ std::unique_ptr<scal_operands> scal_operands_open(int fd) {
 }
 
 void * scal_operands::alloc(pool p, size_t size, uint64_t * va, const char * tag) {
+    (void) tag;
     if (va != nullptr) {
         *va = 0;
     }

@@ -681,6 +681,9 @@ const ggml_backend_buffer_i ggml_backend_gaudi_buffer_impl::iface = {
     /* .cpy_tensor      = */ NULL,  // fall back to the generic set/get path
     /* .clear           = */ ggml_backend_gaudi_buffer_impl::clear,
     /* .reset           = */ NULL,
+    /* .set_tensor_n    = */ NULL,
+    /* .get_tensor_n    = */ NULL,
+    /* .cpy_tensor_n    = */ NULL,
 };
 
 // gaudi device buffer type
@@ -1816,6 +1819,7 @@ struct ggml_backend_gaudi_device_impl {
             /* .buffer_from_host_ptr  = */ false,
             /* .events                = */ false,
             /* .mmap_support          = */ false,
+            /* .fast_async_host_input = */ false,
         };
     }
 

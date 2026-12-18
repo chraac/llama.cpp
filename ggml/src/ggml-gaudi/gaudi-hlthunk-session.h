@@ -419,6 +419,10 @@ hlthunk_session & gaudi_session_for_fd(int fd);
 // new session just to drop one.
 hlthunk_session * gaudi_session_peek(int fd);
 
+// h838/R1: print the live (un-retired) driver-CS list at a drain; environment-
+// gated inside (GGML_GAUDI_CS_TRACE), a no-op unless that variable is set.
+void gaudi_cs_live_report(int fd, const char * tag);
+
 // h1311: destroy the cached session for `fd` now (non-creating; no-op when
 // none). The device dtor calls this before scal_destroy and hlthunk_close so
 // the session-owned scal ring / scal copy buffers are freed while scal and the

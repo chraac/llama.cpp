@@ -4667,23 +4667,37 @@ static constexpr bool probe_rows_duplicate(const probe_body_row * rows, size_t n
     return false;
 }
 
-static constexpr const probe_body_row * probe_body_for_fixture(int fixture, const char * kernel) {
+static constexpr int probe_body_index_for_fixture(int fixture, const char * kernel) {
     if (kernel == nullptr) {
-        return nullptr;
+        return -1;
     }
+    int idx = 0;
     for (const auto & r : k_probe_bodies) {
         if (r.fixture == fixture && probe_ceq(r.kernel, kernel)) {
-            return &r;
+            return idx;
         }
+        idx++;
     }
     if (fixture == PF_SPMU_Q4X) {
+        idx = 0;
         for (const auto & r : k_probe_bodies) {
             if (r.fixture == PF_Q4X_VARIANT && probe_ceq(r.kernel, kernel)) {
-                return &r;
+                return idx;
             }
+            idx++;
         }
     }
-    return nullptr;
+    return -1;
+}
+
+static constexpr const probe_body_row * probe_body_for_fixture(int fixture, const char * kernel) {
+    const int idx = probe_body_index_for_fixture(fixture, kernel);
+    return idx < 0 ? nullptr : &k_probe_bodies[idx];
+}
+
+static constexpr bool probe_body_resolves(int fixture, const char * kernel) {
+    const int idx = probe_body_index_for_fixture(fixture, kernel);
+    return idx >= 0 && probe_ceq(k_probe_bodies[idx].kernel, kernel);
 }
 
 // h1268 item 0: the card-free host test. It runs over the REAL table at compile
@@ -4704,21 +4718,15 @@ static_assert(probe_rows_duplicate(k_probe_dup_plant, 2),
 // self-contradictory (the plain `shuf` name is retired and must NOT resolve);
 // the real gate is the three fixed drop-ins resolve through PF_Q4X_VARIANT,
 // the retired plain name and every unrelated-fixture kernel do not.
-static_assert(probe_body_for_fixture(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128shuf_xr") != nullptr &&
-                  probe_ceq(probe_body_for_fixture(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128shuf_xr")->kernel,
-                            "ggml_gemv_q4_0_blk128shuf_xr"),
+static_assert(probe_body_resolves(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128shuf_xr"),
               "the reader-only xr drop-in must resolve to its own row");
-static_assert(probe_body_for_fixture(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128shuf_xp") != nullptr &&
-                  probe_ceq(probe_body_for_fixture(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128shuf_xp")->kernel,
-                            "ggml_gemv_q4_0_blk128shuf_xp"),
+static_assert(probe_body_resolves(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128shuf_xp"),
               "the in-plane xp drop-in must resolve to its own row");
-static_assert(probe_body_for_fixture(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128bias_xr") != nullptr &&
-                  probe_ceq(probe_body_for_fixture(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128bias_xr")->kernel,
-                            "ggml_gemv_q4_0_blk128bias_xr"),
+static_assert(probe_body_resolves(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128bias_xr"),
               "the fused bias drop-in must resolve to its own row");
-static_assert(probe_body_for_fixture(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128shuf") == nullptr,
+static_assert(probe_body_index_for_fixture(PF_SPMU_Q4X, "ggml_gemv_q4_0_blk128shuf") < 0,
               "the retired plain blk128shuf name must NOT resolve (no silent body)");
-static_assert(probe_body_for_fixture(PF_SPMU_Q4X, "ggml_gemv_q8_0_lanes") == nullptr,
+static_assert(probe_body_index_for_fixture(PF_SPMU_Q4X, "ggml_gemv_q8_0_lanes") < 0,
               "a q8-fixture kernel must not resolve through the q4x fixture");
 
 // h1268: the card-free executable arm of the host test, so the pre-card gate
@@ -19106,9 +19114,9 @@ int rung_raw_mme() {
         uint32_t     before;
         uint32_t     after;
     };
-    wit w[] = { { 0xA1B0, "CQ_TSZ" }, { 0xA1C4, "CQ_PTR" },   { 0xA378, "CP_STS4" },
-                { 0xA38C, "CINST_L" }, { 0xA3A0, "CINST_H" }, { 0xB000, "MME_CTRL" },
-                { 0xB004, "MME_CMD" } };
+    wit w[] = { { 0xA1B0, "CQ_TSZ", 0, 0 },  { 0xA1C4, "CQ_PTR", 0, 0 },   { 0xA378, "CP_STS4", 0, 0 },
+                { 0xA38C, "CINST_L", 0, 0 }, { 0xA3A0, "CINST_H", 0, 0 }, { 0xB000, "MME_CTRL", 0, 0 },
+                { 0xB004, "MME_CMD", 0, 0 } };
     for (auto & r : w) {
         gaudi_cfg_read(fd, qman_base + r.off, &r.before);
     }
@@ -24180,11 +24188,13 @@ int rung_h661_ordering() {
            "instant tail %s, sparse %u/3 bad (+%llu us) | settled %s (%u/%u bad, %llu nonzero)\n",
            order_s, (unsigned long long) seq, st, st == GAUDI_HL_WAIT_CS_STATUS_BUSY ? " BUSY" : (retired ? " retired" : ""),
            sob, sob_before, sob_after, sob_delta, sob_rd_ok ? "" : " [read failed]",
-           signal_us == ~0ull ? 0ull : signal_us, tail_bad == 0 ? "MATCH" : "SHORT", sparse_bad, instant_us,
+           (unsigned long long) (signal_us == ~0ull ? 0ull : signal_us), tail_bad == 0 ? "MATCH" : "SHORT",
+           sparse_bad, (unsigned long long) instant_us,
            settled_match ? "MATCH" : "MISMATCH", mismatch, n, (unsigned long long) dst_nonzero);
     printf("[H661 RESULT] order=%s signal_us=%llu instant_tail_match=%d instant_sparse_bad=%u "
            "settled_match=%d settled_bad=%u sob_delta=%u -> %s\n",
-           order_s, signal_us == ~0ull ? 0ull : signal_us, tail_bad == 0 ? 1 : 0, sparse_bad,
+           order_s, (unsigned long long) (signal_us == ~0ull ? 0ull : signal_us), tail_bad == 0 ? 1 : 0,
+           sparse_bad,
            settled_match ? 1 : 0, mismatch, sob_delta, hint);
 
     const bool pass = sob_delta == 1u && sob_rd_ok && tail_bad == 0 && sparse_bad == 0 && settled_match;
@@ -28389,7 +28399,7 @@ void usage() {
 //   TPC  -> to = ta + tb (add_f32; ta=1.5 tb=2.25 -> 3.75; to-in = -1.0)
 //   PDMA -> dst = the staged pattern (src on host_shared; dst-in = 0xA5)
 // Prints VACUOUS when a destination still holds its pre-fill.
-int rung_h696_mixed() {
+static int rung_h696_mixed() {
     using namespace ggml::gaudi;
 
     constexpr uint32_t REGION_BYTES = 0x10000u;
@@ -32510,7 +32520,7 @@ int rung_h696_mixed() {
 // (65536, nonzero multiple of 64: the unary body has no tail predicate),
 // GAUDI_UNIRACE_LAYOUT (all), GAUDI_UNIRACE_COMBOS (all | triple | pairs |
 // singles | a combo name such as silu+sigmoid).
-int rung_unirace() {
+static int rung_unirace() {
     if (on_stub()) {
         printf("[UNIRACE FAIL] card-only rung: the stub has no TPC; run it on the card\n");
         return 2;
@@ -33094,7 +33104,7 @@ int rung_unirace() {
 // 64,16384,131072,1048576; each a nonzero multiple of 64), _REPS (200),
 // _WARMUP (8), _QID (default gaudi2_tpc_qid(0) = dcore0/tpc0), _TIMEOUT_US (the
 // CS wait budget), GAUDI_H1296_ADD_TEXT / _SIG_TEXT override the ELF paths.
-int rung_h1296_host_store() {
+static int rung_h1296_host_store() {
     if (on_stub()) {
         printf("[H1296 SKIP] card-only probe (the stub has no TPC engine)\n");
         return 0;
@@ -33658,7 +33668,7 @@ int rung_h1296_host_store() {
 // 256,1500,8000,64000), _REPS (200), _WARMUP (20), _QID (default copy qid),
 // _TIMEOUT_US (CS wait), _POLL_US (per-rep host-page poll budget, default 2 s).
 // Card-only numbers; the stub runs the whole grid, table and fit.
-int rung_h1306_submit_cost() {
+static int rung_h1306_submit_cost() {
     using clk = std::chrono::steady_clock;
     const auto us_between = [](clk::time_point a, clk::time_point b) {
         return std::chrono::duration<double, std::micro>(b - a).count();
@@ -34219,7 +34229,7 @@ int rung_h1306_submit_cost() {
 // the rung family's completion mechanism). The wall per rep for arms 1 and 2 is
 // a sanity number, not a gate. Knobs: GAUDI_H1312_Q (default "1,24"), _REPS
 // (50), _N (1024, multiple of 64), _TEXT (the add_f32 ELF).
-int rung_h1312_merge_wait() {
+static int rung_h1312_merge_wait() {
     using clk = std::chrono::steady_clock;
     const auto us_between = [](clk::time_point a, clk::time_point b) {
         return std::chrono::duration<double, std::micro>(b - a).count();
@@ -34797,7 +34807,7 @@ int rung_h1312_merge_wait() {
 // list end is the pass DEFAULT (switch-CQ) and the route is vendor, i.e. the
 // same list end and route as the production pass; only the re-stage differs.
 // Every wait is bounded by g_timeout_us (5 s); there is no unbounded kernel spin.
-int rung_h1322_elist() {
+static int rung_h1322_elist() {
     using namespace ggml::gaudi;
     using clk = std::chrono::steady_clock;
     if (on_stub()) {
@@ -35174,7 +35184,7 @@ int rung_h1322_elist() {
 // _TIMEOUT_US (0 => 5 s), _TEXT (add_f32), _SC_TEXT/_WI_TEXT/_SG_TEXT (protocol),
 // _BURST (1; K > 1 submits K passes back to back and waits once -- the form
 // that lifts the SO poll's ~60 us floor off the per-pass figure).
-int rung_h1325_price() {
+static int rung_h1325_price() {
     using namespace ggml::gaudi;
     using clk = std::chrono::steady_clock;
     const auto us_between = [](clk::time_point a, clk::time_point b) {
@@ -38438,7 +38448,7 @@ int rung_h1325_price() {
 // No knob is added, no environment is read per launch, and no production path
 // is changed. Output: one [OPERAND BW] line per region plus a route/form line.
 // ---------------------------------------------------------------------------
-int rung_operand_bw(const char * mode) {
+static int rung_operand_bw(const char * mode) {
     // The optional positional mode after the rung name. nullptr keeps the copy
     // probe byte-identical; "gemv" selects the real decode-GEMV probe; anything
     // else is named and refused on one line, never silently treated as a copy.

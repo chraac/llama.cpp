@@ -63,7 +63,11 @@ bool refuse(std::string * err, const char * what) {
 template <typename... Args>
 bool refusef(std::string * err, const char * fmt, Args... args) {
     char msg[320];
-    std::snprintf(msg, sizeof(msg), fmt, args...);
+    if constexpr (sizeof...(Args) == 0) {
+        std::snprintf(msg, sizeof(msg), "%s", fmt);
+    } else {
+        std::snprintf(msg, sizeof(msg), fmt, args...);
+    }
     return refuse(err, msg);
 }
 

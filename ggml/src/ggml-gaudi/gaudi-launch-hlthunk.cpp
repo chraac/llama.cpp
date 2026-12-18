@@ -310,10 +310,9 @@ static bool pass_cache_multi_on() {
     return session_knobs::instance().pass_cache_multi();
 }
 
-// h838/R1 — defined in gaudi-hlthunk-session.cpp: prints the live (un-retired)
-// driver-CS list at a drain. Environment-gated inside (GGML_GAUDI_CS_TRACE): a
-// no-op unless that variable is set.
-void gaudi_cs_live_report(int fd, const char * tag);
+// h838/R1 — defined in gaudi-hlthunk-session.cpp (declared in the header):
+// prints the live (un-retired) driver-CS list at a drain. Environment-gated
+// inside (GGML_GAUDI_CS_TRACE): a no-op unless that variable is set.
 
 namespace {
 
