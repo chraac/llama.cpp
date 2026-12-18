@@ -3499,8 +3499,12 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // The copy must actually exist on the tensor before any side effect; the
     // claim reads B from its device address, never from gaudi_tensor_addr(w).
     uint64_t q4_copy_va = 0;
+    bool     q4_copy_ab = false;
     if (q4_f16copy) {
         q4_copy_va = ggml::gaudi::f16_plane_cached_va(w);
+        // h1364b: the TPC-kernel-built copy is in the `ab` B sense ([K][N],
+        // N-fastest); the host fallback keeps the shipped `abt` image.
+        q4_copy_ab = q4_copy_va != 0 && ggml::gaudi::f16_plane_is_ab(w);
         if (q4_copy_va == 0) {
             return false;
         }
@@ -3516,7 +3520,8 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // shared mme_seam_is_bf16 rule) as the supports_op terms, and the same
     // shape the plan builds ({ n_tok, n, k }), so the two can never disagree.
     if (!mme::fits_one_activation({ n_tok, n, k },
-                                  dt_bf16 ? mme::desc_dtype::bf16 : mme::desc_dtype::fp16)) {
+                                  dt_bf16 ? mme::desc_dtype::bf16 : mme::desc_dtype::fp16,
+                                  /*w_transposed=*/!q4_copy_ab)) {
         return false;
     }
 
@@ -3656,8 +3661,11 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         // No host wait: the MME and the cast ride one program, and the widen/trim
         // queued below are the pass's published words.
         gaudi_raw_dispatch mme_raw{};
-        if (!mme_prepare_fp16_abt(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l),
-                                  trace)) {
+        const bool prepared =
+            q4_copy_ab
+                ? mme_prepare_fp16_ab(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l), trace)
+                : mme_prepare_fp16_abt(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l), trace);
+        if (!prepared) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: prepare: %s\n", err.empty() ? "(no reason)" : err.c_str());
             return false;
         }
@@ -3686,7 +3694,11 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
                               (unsigned long long) cg_seed);
             }
         }
-        if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on, trace)) {
+        const bool submitted =
+            q4_copy_ab
+                ? mme_submit_fp16_ab(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on, trace)
+                : mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on, trace);
+        if (!submitted) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: submit: %s\n", err.empty() ? "(no reason)" : err.c_str());
             return false;
         }

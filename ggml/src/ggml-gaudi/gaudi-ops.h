@@ -133,6 +133,11 @@ struct gaudi_tensor_extra {
     bool         has_natural = false;
     bool         has_blk128  = false;
     bool         has_f16copy = false;
+    // h1364b: true when the resident copy is in the MME `ab` B sense
+    // ([K][N] N-fastest, written by the TPC blk128 dequant kernel); false for
+    // the host-built `abt` image ([N][K] K-contiguous). The claim picks the
+    // descriptor sense from this flag, so the two builders cannot disagree.
+    bool         f16copy_ab  = false;
 };
 
 // Gaudi2 rounds EVERY hlthunk_device_memory_alloc up to the DRAM page size

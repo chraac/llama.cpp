@@ -1795,6 +1795,7 @@ void gaudi_gemv_repack_forget(ggml::gaudi::gaudi_arena & ar, const struct ggml_t
     entry_clear(ar, ex->blk128, ex->has_blk128, -1);
     // h1363: the resident f16 copy shares the same lifetime/stale check.
     entry_clear(ar, ex->f16copy, ex->has_f16copy, -1);
+    ex->f16copy_ab = false;
 }
 
 // D17: free_buffer releases everything its tensors' extras own (the buffer's
@@ -1804,6 +1805,7 @@ void gaudi_repack_extra_clear(ggml::gaudi::gaudi_arena & ar, ggml::gaudi::gaudi_
     entry_clear(ar, ex.natural, ex.has_natural, -1);
     entry_clear(ar, ex.blk128, ex.has_blk128, -1);
     entry_clear(ar, ex.f16copy, ex.has_f16copy, -1);
+    ex.f16copy_ab = false;
 }
 
 #else

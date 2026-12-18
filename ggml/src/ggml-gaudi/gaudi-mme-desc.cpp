@@ -223,9 +223,11 @@ struct activation_cache_key {
     uint32_t   n;
     uint32_t   k;
     desc_dtype dtype;
+    bool       w_transposed;
 
     bool operator<(const activation_cache_key & other) const {
-        return std::tie(m, n, k, dtype) < std::tie(other.m, other.n, other.k, other.dtype);
+        return std::tie(m, n, k, dtype, w_transposed) <
+               std::tie(other.m, other.n, other.k, other.dtype, other.w_transposed);
     }
 };
 
@@ -240,9 +242,9 @@ activation_cache & activation_cache_instance() {
 
 }  // namespace
 
-bool fits_one_activation(const desc_shape & shape, desc_dtype dtype) {
+bool fits_one_activation(const desc_shape & shape, desc_dtype dtype, bool w_transposed) {
     activation_cache & cache = activation_cache_instance();
-    const activation_cache_key key{shape.m, shape.n, shape.k, dtype};
+    const activation_cache_key key{shape.m, shape.n, shape.k, dtype, w_transposed};
     const auto it = cache.entries.find(key);
     if (it != cache.entries.end()) {
         return it->second;
@@ -257,7 +259,8 @@ bool fits_one_activation(const desc_shape & shape, desc_dtype dtype) {
         // and its activation carries a descriptor for each engine master
         // (MME_CORE_MASTERS_NR = 2). Any refusal -- a split, no activation, or
         // a thrown vendored MME_ASSERT on an invalid shape -- stores false.
-        fits = generate_fp16_abt(shape, /*engine=*/0, words, &error, dtype);
+        fits = w_transposed ? generate_fp16_abt(shape, /*engine=*/0, words, &error, dtype)
+                            : generate_fp16_ab(shape, /*engine=*/0, words, &error, dtype);
     } catch (const std::exception &) {
         fits = false;
     } catch (...) {
@@ -305,9 +308,11 @@ desc_layout get_desc_layout() {
     return l;
 }
 
-bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
-                        uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
-                        std::string * error, desc_dtype dt) {    if (out == nullptr) {
+// The shared plan body: `w_transposed` picks the B sense (`abt` for true,
+// `ab` for false); every other field, the trace format included, is the same.
+static bool plan_fp16_pair_impl(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
+                                uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
+                                std::string * error, desc_dtype dt, bool w_transposed) {    if (out == nullptr) {
         return false;
     }
     // value-initialise rather than memset: seam_plan holds desc_shape, whose
@@ -334,7 +339,10 @@ bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t 
     }
 
     for (uint32_t e = 0; e < engine_nr; ++e) {
-        if (!generate_fp16_abt(shape, e, out->desc[e], error, dt)) {
+        const bool emitted = w_transposed
+                                 ? generate_fp16_abt(shape, e, out->desc[e], error, dt)
+                                 : generate_fp16_ab(shape, e, out->desc[e], error, dt);
+        if (!emitted) {
             return false;
         }
         out->cb_va[e] = cb_base_va + recipe_base_offset + (uint64_t) e * stride;
@@ -353,6 +361,20 @@ bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t 
                   (unsigned long long) out->cb_va[1], out->md5[1], out->static_chunks,
                   out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
     return true;
+}
+
+bool plan_fp16_ab_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
+                       uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
+                       std::string * error, desc_dtype dt) {
+    return plan_fp16_pair_impl(shape, cb_base_va, recipe_base_offset, cb_buffer, cb_buffer_bytes, out, error, dt,
+                               /*w_transposed=*/false);
+}
+
+bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
+                        uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
+                        std::string * error, desc_dtype dt) {
+    return plan_fp16_pair_impl(shape, cb_base_va, recipe_base_offset, cb_buffer, cb_buffer_bytes, out, error, dt,
+                               /*w_transposed=*/true);
 }
 
 // h597 — bind the operand bases. The offsets come from offsetof on the vendored

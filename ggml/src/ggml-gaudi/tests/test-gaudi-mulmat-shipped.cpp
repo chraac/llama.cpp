@@ -367,6 +367,112 @@ static void run_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok)
     }
 }
 
+// h1364b: the same axis ladder on a Q4_0 weight with the resident f16 copy ON.
+// This is the prefill regime (n_tok = 512) the model runs and test-backend-ops
+// does not cover (its q4_0 cases top out at n_tok = 32): set_tensor builds the
+// copy (TPC blk128 dequant by default -> MME `ab` B sense; GGML_GAUDI_Q4_F16_TPC=0
+// -> host builder `abt`), the shipped claim admits w->type == Q4_0, and the
+// result is checked against an exact integer reference derived from the
+// operands themselves (weights d = 1, nibbles 8/9 -> {0,1}; activations {0,1};
+// w(o,kk) = 1 iff (kk+o)%16 == 0, x(t,kk) = 1 iff (kk+t)%16 == 0 -> out(o,t) =
+// k/16 when o%16 == t%16 else 0; max k/16 = 1088 is exact in fp16). Any wrong
+// B layout/stride/sense shows as a mismatch, and the two senses are compared
+// through the same reference in two processes.
+static void run_q4_axis(const char * label, uint32_t n, uint32_t k, uint32_t n_tok) {
+    const char * dt_env = getenv("GGML_GAUDI_MME_DT");
+    ASSERT_TRUE(dt_env == nullptr || dt_env[0] == '\0' || strcmp(dt_env, "bf16") != 0)
+        << "the Q4_0 copy is f16; do not set GGML_GAUDI_MME_DT=bf16";
+    const char * cp_env = getenv("GGML_GAUDI_Q4_F16_COPY");
+    ASSERT_TRUE(cp_env == nullptr || strcmp(cp_env, "0") != 0)
+        << "GGML_GAUDI_Q4_F16_COPY=0 disables the resident copy; this tests the copy route";
+    printf("[MULMAT %s] Q4_0 axis n=%u k=%u n_tok=%u  (COPY=%s TPC=%s)\n", label, n, k, n_tok,
+           cp_env ? cp_env : "(unset)", getenv("GGML_GAUDI_Q4_F16_TPC") ? getenv("GGML_GAUDI_Q4_F16_TPC") : "(unset)");
+    ASSERT_TRUE(k % 32 == 0) << "Q4_0 requires k % 32 == 0";
+
+    ggml_backend_t backend = ggml_backend_gaudi_init(0);
+    ASSERT_NE(backend, nullptr) << "no gaudi device 0 (card-only; the stub has no real launcher)";
+    ggml_backend_dev_t         dev  = ggml_backend_get_device(backend);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ASSERT_NE(buft, nullptr);
+
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 8 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+    ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, k, n);
+    ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tok);
+    ggml_tensor * dst = ggml_mul_mat(ctx, w, x);
+    ggml_set_name(w, "q4_weight");
+    ggml_set_name(dst, label);
+    ASSERT_EQ(dst->type, GGML_TYPE_F32);
+    ASSERT_TRUE(ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(dst));
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    ASSERT_NE(buf, nullptr) << "device tensor allocation failed";
+
+    const size_t a_elems = (size_t) k * n_tok;
+    const size_t c_elems = (size_t) n * n_tok;
+    const size_t nb      = k / 32;
+    const size_t w_bytes = (size_t) n * nb * 18;
+
+    // weight: raw q4_0 blocks, d = 1.0, nibble 9 -> +1, nibble 8 -> 0
+    std::vector<uint8_t> wraw(w_bytes, 0);
+    const uint16_t d_one = (uint16_t) ggml_fp32_to_fp16(1.0f);
+    for (uint32_t o = 0; o < n; ++o) {
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t * blk = wraw.data() + ((size_t) o * nb + b) * 18;
+            memcpy(blk, &d_one, 2);
+            for (uint32_t j = 0; j < 16; ++j) {
+                const uint32_t e0 = (uint32_t) (b * 32 + j);
+                const uint32_t e1 = (uint32_t) (b * 32 + 16 + j);
+                const uint8_t  n0 = ((e0 + o) % 16 == 0) ? 9u : 8u;
+                const uint8_t  n1 = ((e1 + o) % 16 == 0) ? 9u : 8u;
+                blk[2 + j] = (uint8_t) (n0 | (n1 << 4));
+            }
+        }
+    }
+    std::vector<float> x32(a_elems, 0.0f);
+    for (uint32_t t = 0; t < n_tok; ++t) {
+        for (uint32_t kk = 0; kk < k; ++kk) {
+            x32[(size_t) t * k + kk] = ((kk + t) % 16 == 0) ? 1.0f : 0.0f;
+        }
+    }
+    ggml_backend_tensor_set(w, wraw.data(), 0, w_bytes);
+    ggml_backend_tensor_set(x, x32.data(), 0, a_elems * sizeof(float));
+
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, dst);
+    const enum ggml_status st = ggml_backend_graph_compute(backend, gf);
+    ASSERT_EQ(st, GGML_STATUS_SUCCESS) << "graph_compute failed";
+
+    std::vector<float> got(c_elems);
+    ggml_backend_tensor_get(dst, got.data(), 0, c_elems * sizeof(float));
+
+    const float hit = (float) (k / 16);
+    std::vector<float> ref(c_elems, 0.0f);
+    for (uint32_t o = 0; o < n; ++o) {
+        for (uint32_t t = 0; t < n_tok; ++t) {
+            ref[(size_t) t * n + o] = ((o % 16) == (t % 16)) ? hit : 0.0f;
+        }
+    }
+    const classify_result cr = classify(got.data(), ref.data(), c_elems);
+    report(label, cr);
+    if (cr.first_bad != (size_t) -1) {
+        const size_t idx = cr.first_bad;
+        printf("[MULMAT %s]   first bad idx %zu (o=%zu t=%zu): got %.6f want %.6f\n", label, idx, idx % n,
+               idx / n, (double) got[idx], (double) ref[idx]);
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+
+    EXPECT_TRUE(cr.pass()) << label << ": Q4_0 resident-copy MME output is not exact against the integer reference";
+}
+
 // h839 — the multi-op publish fixture. The guard's fp16 seam (f32 activation ->
 // the claim's cast -> MME MUL_MAT on an F16 weight) followed, IN THE SAME GRAPH,
 // by one plain TPC op: `dst2 = dst + dst` (F32 add of the claim's output to
@@ -607,6 +713,11 @@ TEST(GaudiMulMatShipped, AxisN_512x17408x5120) { run_axis("AXIS_N", 17408, 5120,
 
 // K axis: 512 x 5120 x 17408  (n_tok=512, n=5120, k=17408)
 TEST(GaudiMulMatShipped, AxisK_512x5120x17408) { run_axis("AXIS_K", 5120, 17408, 512); }
+
+// h1364b: Q4_0 weight, resident f16 copy, prefill n_tok=512 — the same two
+// model axes through the copy route (default TPC `ab` vs TPC=0 host `abt`).
+TEST(GaudiMulMatShipped, Q4_AxisN_512x17408x5120) { run_q4_axis("Q4_AXIS_N", 17408, 5120, 512); }
+TEST(GaudiMulMatShipped, Q4_AxisK_512x5120x17408) { run_q4_axis("Q4_AXIS_K", 5120, 17408, 512); }
 
 // h839: the multi-op publish fixture — the claim followed by a plain TPC op, in
 // the same graph, at the known-good MME carrier shape {m=512, n=5120, k=5120}.

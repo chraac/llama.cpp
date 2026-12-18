@@ -20,10 +20,23 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
-// gaudi-f16-copy.h — the fp16 weight plane the MME's `abt` B operand reads
+// gaudi-f16-copy.h — the fp16 weight plane the MME's B operand reads
 // (h634, the pre-card half of the h627/h628 lane).
 //
-// THE LAYOUT (the whole point of this TU; prove it before any build):
+// TWO SENSES (h1364b):
+//   `abt` — the shipped resident copy: [N][K] K-contiguous, built on the host
+//           (f16_plane_build_host_q4_0) and read by the MME's `abt` B view.
+//   `ab`  — the default since h1364b: [K][N] N-fastest, written ON THE DEVICE
+//           by the dequant_q4_0_f16_blk128 TPC kernel from the decode GEMV's
+//           own blk128 repacked planes, and read by the MME's `ab` B view.
+//           The kernel's plane IS the natural layout of its 128-row vectors
+//           (one contiguous 256-B store per k), so no transpose is needed;
+//           the claim picks the descriptor sense from the copy's stored flag.
+//           GGML_GAUDI_Q4_F16_TPC=0 (exact "0") or an ineligible shape
+//           (n % 128 != 0) keeps the host `abt` builder as the fallback.
+//
+// THE LAYOUT OF THE `abt` PLANE (the whole point of this TU; prove it before
+// any build):
 //
 //   A 2D MUL_MAT weight in ggml is `w->ne[0] = K` (the contraction dim, which
 //   ggml keeps dim0-contiguous), `w->ne[1] = N`. Element (n, k) therefore lives
@@ -31,9 +44,9 @@
 //
 //       offset(n, k) = (n * K + k) * 2      (f16, row-major [N][K], K contiguous)
 //
-//   The plane this TU produces is EXACTLY that image: for an f16 source it is a
-//   straight copy (dst[i] == src[i], the identity permutation). No transpose,
-//   no lane interleave.
+//   The plane this TU produces for F16/F32 is EXACTLY that image: for an f16
+//   source it is a straight copy (dst[i] == src[i], the identity permutation).
+//   No transpose, no lane interleave.
 //
 // WHY THAT IS THE MME'S ORDER, NOT A GUESS
 //   The h628 consumer is `mme_mul_mat_claim` (gaudi-ops.cpp:2375, called from
@@ -50,6 +63,9 @@
 //   `bind_seam_operands` then writes only the B *base* (gaudi-mme-desc.cpp:300,
 //   `ops.b` -> baseAddrB); the per-element strides come from mk_view and already
 //   match. So the plane must be the tensor's own contiguous f16 bytes.
+//   For the `ab` sense (`plan_fp16_ab_pair`, w_transposed=false) w_dims is
+//   {N, K} with strides {1, N}: element (n, k) at n + k*N — the N-fastest image
+//   the TPC kernel writes (element (r, k) at k*rows + r, rows == N).
 //
 // THE TRAP THIS TU EXISTS TO AVOID
 //   `f16_repack_ensure` (gaudi-repack.cpp:756) writes the N-fastest form
@@ -111,6 +127,48 @@ class q4_f16_copy_knob {
 
     bool enabled_ = false;
 };
+
+// h1364b — the TPC dequant builder knob (GGML_GAUDI_Q4_F16_TPC): ON by default;
+// exactly "0" is the opt-out (the same not_zero rule). Read ONCE, in this
+// singleton's constructor. ON + an eligible shape + a real device: the
+// resident copy is built by the dequant_q4_0_f16_blk128 TPC kernel from the
+// decode's blk128 planes (`ab` sense). OFF (or ineligible / failed) keeps the
+// host `abt` builder.
+class q4_f16_tpc_knob {
+  public:
+    static q4_f16_tpc_knob & instance() {
+        static q4_f16_tpc_knob * const k = new q4_f16_tpc_knob();
+        return *k;
+    }
+
+    bool enabled() const { return enabled_; }
+
+  private:
+    q4_f16_tpc_knob() {
+        const char * v = knob_getenv("GGML_GAUDI_Q4_F16_TPC");
+        enabled_ = v == nullptr || v[0] == '\0' || !(v[0] == '0' && v[1] == '\0');
+    }
+
+    bool enabled_ = false;
+};
+
+// h1364b — the TPC kernel's shape contract (the blk128 dequant body): a
+// 128-row vector store spans 128 rows per k, so n must be a 128-row multiple;
+// k must be a 32-element block multiple. Everything else stays on the host
+// builder. The extra device bytes the TPC path needs (blk128 q+d planes, same
+// volume as the original Q4_0 weight) are sized here for the load hook's
+// free-memory check.
+constexpr bool f16_plane_tpc_eligible(uint32_t n, uint32_t k) {
+    return n > 0 && k > 0 && (n % 128u) == 0 && (k % 32u) == 0;
+}
+
+constexpr size_t f16_plane_blk128_bytes(uint32_t n, uint32_t k) {
+    if (!f16_plane_tpc_eligible(n, k)) {
+        return 0;
+    }
+    const uint32_t n_pad = (n + 511u) / 512u * 512u;
+    return static_cast<size_t>(n_pad) * (k / 2) + static_cast<size_t>(n_pad) * (k / 32u) * 2;
+}
 
 // Load-hook bounds (a constant is `inline constexpr` in a header):
 //   - the plane must be at least 1 MiB (an f16 plane; 480 KiB for a 5120x48
@@ -179,19 +237,30 @@ size_t f16_plane_build_host_q4_0(const uint8_t * src, uint32_t n, uint32_t k, ui
 // device VA (0 on failure, nothing stored on the tensor). The source is the
 // host buffer `src` of `src_size` bytes that just arrived in set_tensor (the
 // original Q4_0 weight image, ggml_nbytes(w)); reading the tensor back from
-// the device is deliberately avoided, and the host `std::vector<uint16_t>`
-// plane is allocated and freed inside this call. The plane is sub-allocated
-// from `ar` (the arena that owns the natural/blk128 planes), uploaded, and
-// recorded on the tensor's `gaudi_tensor_extra::f16copy` entry with the same
-// lifetime as the other two planes. Call once per tensor, at load — never
-// inside dispatch.
+// the device is deliberately avoided. `dev` is the device's launcher; when it
+// is a real device and GGML_GAUDI_Q4_F16_TPC is on, an eligible shape is
+// dequantized ON THE DEVICE by the dequant_q4_0_f16_blk128 TPC kernel from the
+// blk128 repacked planes (built here from `src`, uploaded, and installed as
+// the tensor's blk128 entry so the decode GEMV reuses the same memory); the
+// plane is then in the `ab` sense. Otherwise (knob off, ineligible shape, no
+// real device, or a failed launch) the host `abt` builder runs exactly as
+// before. The plane is sub-allocated from `ar` (the arena that owns the
+// natural/blk128 planes), uploaded, and recorded on the tensor's
+// `gaudi_tensor_extra::f16copy` entry with the same lifetime as the other two
+// planes. Call once per tensor, at load — never inside dispatch.
+class launcher;
 uint64_t f16_plane_materialise(gaudi_arena & ar, int fd, const struct ggml_tensor * w,
-                               const void * src, size_t src_size);
+                               const void * src, size_t src_size, launcher * dev = nullptr);
 
 // The device VA of w's installed f16 copy, or 0 when the tensor has none (or
 // the entry is stale for a rewritten tensor). The claim uses this as B's
 // address instead of gaudi_tensor_addr(w, fd).
 uint64_t f16_plane_cached_va(const struct ggml_tensor * w);
+
+// h1364b: true iff w's cached copy is in the MME `ab` B sense ([K][N],
+// N-fastest — the TPC-kernel builder); false for the host `abt` image or when
+// there is no copy. The claim selects plan/prepare/submit's sense from this.
+bool f16_plane_is_ab(const struct ggml_tensor * w);
 
 // The layout gate as executable code: builds a tiny [N=2][K=3] plane from an f16
 // source with distinct values, checks the identity destination, and checks that

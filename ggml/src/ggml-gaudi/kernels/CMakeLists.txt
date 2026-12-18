@@ -94,8 +94,9 @@ foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 ge
        # h570: the q4_K / Q8_0 -> f16 dequant pass probes (loaded by name from
        # the dequant_perf rung; no sim test, no glue/blob entry) live under tests/.
        OR k MATCHES "^dequant_pass"
-       # h1364: the blk128 repacked-plane Q4_0 -> f16 strip probe body (tests/)
-       OR k MATCHES "^dequant_q4_0_f16"
+       # h1364: dequant_q4_0_f16_blk128 is SHIPPED since h1364b (the MME's
+       # default Q4_0 resident-copy builder), so its source lives beside the
+       # other production kernels; only its sim twin stays under tests/.
        # h572: the TPC->MME chain probe's producer body (loaded by name from the
        # mme_chain rung; no sim test, no glue/blob entry) lives under tests/.
        OR k MATCHES "^mme_chain"

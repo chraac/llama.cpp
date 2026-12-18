@@ -59,6 +59,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -356,6 +357,12 @@ static void ggml_gaudi_device_memory(int fd, size_t * free_bytes, size_t * total
 // has no owning device, so it notifies every device's hub.
 static ggml::gaudi::gaudi_dispatch_hub * ggml_gaudi_device_hub(int32_t device);
 static std::vector<ggml::gaudi::gaudi_dispatch_hub *> ggml_gaudi_device_hubs_all();
+// h1364b: the device's active backend launcher, keyed by its device fd, for
+// the load hook's TPC dequant launch (set_tensor has no backend context
+// pointer). Registered by the context constructor and removed by free().
+static ggml::gaudi::launcher * ggml_gaudi_load_launcher(int fd);
+static void ggml_gaudi_register_load_launcher(int fd, ggml::gaudi::launcher * l);
+static void ggml_gaudi_unregister_load_launcher(int fd, ggml::gaudi::launcher * l);
 
 struct ggml_backend_gaudi_buffer_impl {
     const int      fd;
@@ -583,11 +590,17 @@ struct ggml_backend_gaudi_buffer_impl {
                     size_t total_bytes = 0;
                     ggml_gaudi_device_memory(from_buffer(buffer)->fd, &free_bytes, &total_bytes);
                     bool copy_failed = false;
-                    if (free_bytes < spec.bytes + ggml::gaudi::kQ4F16CopyMemoryMarginBytes) {
+                    // h1364b: the TPC builder also holds the blk128 planes on
+                    // the device (same byte volume as the original Q4_0).
+                    size_t need_bytes = spec.bytes + ggml::gaudi::kQ4F16CopyMemoryMarginBytes;
+                    if (ggml::gaudi::q4_f16_tpc_knob::instance().enabled()) {
+                        need_bytes += ggml::gaudi::f16_plane_blk128_bytes(spec.n, spec.k);
+                    }
+                    if (free_bytes < need_bytes) {
                         copy_failed = true;
                     } else if (ggml::gaudi::f16_plane_materialise(*from_buffer(buffer)->arena,
                                                                  from_buffer(buffer)->fd, tensor, data,
-                                                                 size) == 0) {
+                                                                 size, ggml_gaudi_load_launcher(from_buffer(buffer)->fd)) == 0) {
                         copy_failed = true;
                     }
                     if (copy_failed) {
@@ -1212,6 +1225,8 @@ struct ggml_backend_gaudi_context {
         (void) ggml::gaudi::backend_knobs::instance();
         (void) ggml::gaudi::ops_knobs::instance();
         (void) ggml::gaudi::q4_f16_copy_knob::instance();
+        (void) ggml::gaudi::q4_f16_tpc_knob::instance();
+        ggml_gaudi_register_load_launcher(ggml_gaudi_device_fd(device), launcher.get());
         ggml::gaudi::ops_knobs::instance().report();
         // h878: the census rides on the same record; it never decides a replay.
         g_pc_diff.enabled = pc_diff_;
@@ -1241,6 +1256,7 @@ struct ggml_backend_gaudi_context {
         // and outlived the context; they now live on the dispatch state).
         ggml_backend_gaudi_context * ctx = from_backend(backend);
         const int                    fd  = ggml_gaudi_device_fd(ctx->device);
+        ggml_gaudi_unregister_load_launcher(fd, ctx->launcher.get());
 
         // h272: end_graph() is not a guaranteed drain, so drain explicitly
         // before any arena VA is dropped.
@@ -3142,6 +3158,62 @@ static int ggml_gaudi_device_fd(int32_t device) {
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_gaudi_reg(), device);
 
     return ggml_backend_gaudi_device_impl::from_dev(dev)->fd;
+}
+
+// h1364b: the active backend launcher per device fd, so the set_tensor load
+// hook can run the TPC dequant kernel at load without a backend pointer. One
+// function-local static table (no file-scope global); registered in the
+// context constructor, removed in free().
+namespace {
+struct load_launcher_registry {
+    std::mutex                             mu;
+    std::map<int, ggml::gaudi::launcher *> by_fd;
+};
+load_launcher_registry & load_launchers() {
+    static load_launcher_registry r;
+    return r;
+}
+}  // namespace
+
+static void ggml_gaudi_register_load_launcher(int fd, ggml::gaudi::launcher * l) {
+    if (fd < 0 || l == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(load_launchers().mu);
+    load_launchers().by_fd[fd] = l;
+}
+
+static void ggml_gaudi_unregister_load_launcher(int fd, ggml::gaudi::launcher * l) {
+    std::lock_guard<std::mutex> lock(load_launchers().mu);
+    auto it = load_launchers().by_fd.find(fd);
+    if (it != load_launchers().by_fd.end() && it->second == l) {
+        load_launchers().by_fd.erase(it);
+    }
+}
+
+static ggml::gaudi::launcher * ggml_gaudi_load_launcher(int fd) {
+    if (fd < 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(load_launchers().mu);
+    auto & by_fd = load_launchers().by_fd;
+    auto   it    = by_fd.find(fd);
+    if (it != by_fd.end()) {
+        return it->second;
+    }
+    // h1364b: model weights arrive through set_tensor BEFORE any backend
+    // context (and its launcher) exists, so the registry is empty at load.
+    // Create a process-lifetime launcher on the shared fd for the load hook's
+    // TPC dequant; the backend's own launcher registers here when the context
+    // is created and takes over. A mock launcher (no real device) is refused
+    // and the host builder runs instead.
+    ggml::gaudi::launcher * l = ggml::gaudi::create_launcher(ggml::gaudi::launch_mode::AUTO, fd);
+    if (l == nullptr || !l->real_device()) {
+        delete l;
+        l = nullptr;
+    }
+    by_fd[fd] = l;
+    return l;
 }
 
 // D17: the device object's repack arena (forward-declared above). One per

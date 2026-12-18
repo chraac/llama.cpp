@@ -73,12 +73,13 @@ struct desc_shape {
 };
 
 // True iff `shape`/`dtype` is ONE MME activation (the plan carries exactly
-// one). Cached per (m, n, k, dtype): a miss runs the same `abt` emitter path
-// the plan uses and stores the answer; a hit is a lookup and nothing else. A
-// shape the vendored MME_ASSERT rejects is caught and stored as false, never
+// one). Cached per (m, n, k, dtype, w_transposed): a miss runs the SAME
+// emitter path the caller's plan uses (`abt` for w_transposed=true, `ab` for
+// false) and stores the answer; a hit is a lookup and nothing else. A shape
+// the vendored MME_ASSERT rejects is caught and stored as false, never
 // propagated. Reads no environment. Pinned by GaudiMmeDesc.FitsOneActivation*
 // and GaudiMmeDesc.ActivationSplitLadder in tests/test-gaudi-mme-desc.cpp.
-bool fits_one_activation(const desc_shape & shape, desc_dtype dtype);
+bool fits_one_activation(const desc_shape & shape, desc_dtype dtype, bool w_transposed = true);
 
 // TEST HOOK ONLY: the number of cached (m, n, k, dtype) entries. Pinned by
 // GaudiMmeDesc.ActivationCacheHoldsOneEntryPerShape.

@@ -145,6 +145,10 @@ struct seam_plan {
 // cb_buffer_bytes to cover recipe_base_offset + seam_engine_stride + desc_bytes.
 // Pass cb_buffer == nullptr for a pure plan (no writes). Returns false on a
 // generator rejection or a too-small buffer; `error` receives the diagnostic.
+bool plan_fp16_ab_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
+                       uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
+                       std::string * error = nullptr, desc_dtype dt = desc_dtype::fp16);
+
 bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
                         uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
                         std::string * error = nullptr, desc_dtype dt = desc_dtype::fp16);
@@ -258,6 +262,10 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
                                 uint64_t * wall_us = nullptr, std::string * error = nullptr,
                                 mme::desc_dtype dtype = mme::desc_dtype::fp16, bool skip_sob_wait = false,
                                 bool trace = true);
+inline bool mme_submit_fp16_ab(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
+                               uint64_t * wall_us = nullptr, std::string * error = nullptr,
+                               mme::desc_dtype dtype = mme::desc_dtype::fp16, bool skip_sob_wait = false,
+                               bool trace = true);
 
 namespace detail {
 
@@ -284,9 +292,9 @@ inline bool mme_sob_read(int fd, uint32_t sob32, uint32_t * out) {
 
 }  // namespace detail
 
-inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
-                                uint64_t * wall_us, std::string * error, mme::desc_dtype dtype, bool skip_sob_wait,
-                                bool trace) {
+inline bool mme_submit_fp16_sense(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
+                                  uint64_t * wall_us, std::string * error, mme::desc_dtype dtype, bool skip_sob_wait,
+                                  bool trace, bool w_transposed) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -311,8 +319,15 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
     }
 
     seam_plan plan;
-    if (!plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan, error, dtype)) {
-        return fail("descriptor plan failed");
+    {
+        const bool planned = w_transposed
+                                 ? plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
+                                                      error, dtype)
+                                 : plan_fp16_ab_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
+                                                     error, dtype);
+        if (!planned) {
+            return fail("descriptor plan failed");
+        }
     }
     if (!bind_seam_operands(&plan, ops, error)) {
         return fail("operand binding refused");
@@ -439,6 +454,20 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
     return true;
 }
 
+inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
+                                uint64_t * wall_us, std::string * error, mme::desc_dtype dtype, bool skip_sob_wait,
+                                bool trace) {
+    return mme_submit_fp16_sense(l, shape, ops, wall_us, error, dtype, skip_sob_wait, trace,
+                                 /*w_transposed=*/true);
+}
+
+inline bool mme_submit_fp16_ab(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
+                               uint64_t * wall_us, std::string * error, mme::desc_dtype dtype, bool skip_sob_wait,
+                               bool trace) {
+    return mme_submit_fp16_sense(l, shape, ops, wall_us, error, dtype, skip_sob_wait, trace,
+                                 /*w_transposed=*/false);
+}
+
 // h1337 Item 1 — the pass-program transport. The claim's MME dispatch can ride
 // the SAME scheduler program as the pass's TPC lists (its cast and widen)
 // instead of being submitted on its own transport. `mme_prepare_fp16_abt` is
@@ -456,9 +485,9 @@ inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, con
 // Defined in gaudi-launch-hlthunk.cpp beside the other launcher bridges.
 bool gaudi_launcher_mme_images(launcher & l, const uint8_t * cb0, uint32_t cb0_bytes,
                                const uint8_t * cb1, uint32_t cb1_bytes);
-inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
-                                 gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
-                                 bool fence = true, bool trace = true) {
+inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
+                                   gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
+                                   bool fence, bool trace, bool w_transposed) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -488,8 +517,15 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
         return fail("no CB scratch");
     }
     seam_plan plan;
-    if (!plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan, error, dtype)) {
-        return fail("descriptor plan failed");
+    {
+        const bool planned = w_transposed
+                                 ? plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
+                                                      error, dtype)
+                                 : plan_fp16_ab_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
+                                                     error, dtype);
+        if (!planned) {
+            return fail("descriptor plan failed");
+        }
     }
     if (!bind_seam_operands(&plan, ops, error)) {
         return fail("operand binding refused");
@@ -532,6 +568,18 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
     out.single_static_chunk               = plan.single_static_chunk;
     *raw = out;
     return true;
+}
+
+inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
+                                 gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
+                                 bool fence = true, bool trace = true) {
+    return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/true);
+}
+
+inline bool mme_prepare_fp16_ab(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
+                                gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
+                                bool fence = true, bool trace = true) {
+    return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/false);
 }
 
 bool gaudi_launcher_mme_in_pass_ready(launcher & l);

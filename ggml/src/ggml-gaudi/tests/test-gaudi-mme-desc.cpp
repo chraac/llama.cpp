@@ -1349,5 +1349,44 @@ TEST(GaudiMmeDesc, ActivationCacheHoldsOneEntryPerShape) {
         << "a hit must not add an entry";
 }
 
+// h1364b — the `ab` plan twin (the TPC blk128 dequant kernel writes the B
+// plane in the `ab` sense: [K][N], N-fastest). plan_fp16_ab_pair must emit,
+// per engine, exactly generate_fp16_ab; the `abt` plan of the same shape must
+// differ (B's view moves); the one-activation predicate accepts the 27B
+// shapes in both senses.
+TEST(GaudiMmeDesc, PlanFp16AbPairMatchesGenerator) {
+    using namespace ggml::gaudi::mme;
+    struct cell {
+        uint32_t m, n, k;
+    };
+    const cell cells[] = {
+        { 2, 17408, 5120 },   { 4, 17408, 5120 },   { 8, 17408, 5120 },
+        { 16, 17408, 5120 },  { 512, 17408, 5120 }, { 16, 5120, 17408 },
+        { 512, 5120, 17408 },
+    };
+    for (const cell & c : cells) {
+        const desc_shape shape = { c.m, c.n, c.k };
+        seam_plan      wa = {};
+        seam_plan      wt = {};
+        std::string    err;
+        ASSERT_TRUE(plan_fp16_ab_pair(shape, 0x100000, 0x820, nullptr, 0, &wa, &err, desc_dtype::fp16))
+            << "m=" << c.m << " n=" << c.n << " k=" << c.k << ": " << err;
+        ASSERT_TRUE(plan_fp16_abt_pair(shape, 0x100000, 0x820, nullptr, 0, &wt, &err, desc_dtype::fp16))
+            << "m=" << c.m << " n=" << c.n << " k=" << c.k << ": " << err;
+        for (uint32_t e = 0; e < engine_nr; ++e) {
+            uint32_t want[desc_dwords] = {};
+            ASSERT_TRUE(generate_fp16_ab(shape, e, want, &err, desc_dtype::fp16))
+                << "m=" << c.m << " n=" << c.n << " k=" << c.k << ": " << err;
+            EXPECT_EQ(std::memcmp(wa.desc[e], want, desc_bytes), 0)
+                << "ab plan differs from the generator at m=" << c.m << " n=" << c.n << " k=" << c.k
+                << " e=" << e;
+            EXPECT_NE(std::memcmp(wa.desc[e], wt.desc[e], desc_bytes), 0)
+                << "ab and abt descriptors must differ (B view) at m=" << c.m << " n=" << c.n << " k=" << c.k;
+        }
+        EXPECT_TRUE(fits_one_activation(shape, desc_dtype::fp16, /*w_transposed=*/false));
+        EXPECT_TRUE(fits_one_activation(shape, desc_dtype::fp16, /*w_transposed=*/true));
+    }
+}
+
 
 

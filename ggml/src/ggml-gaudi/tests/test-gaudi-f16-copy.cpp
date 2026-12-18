@@ -510,3 +510,21 @@ TEST(GaudiF16Copy, TimingQ4_0_17408x5120) {
     EXPECT_GT(us, 0.0);
     EXPECT_LT(projected_s, 300.0) << "projected load time exceeds 300 s";
 }
+
+// h1364b — the TPC builder's shape contract and memory sizing. The blk128
+// dequant kernel stores 128-row f16 vectors, so n must be a 128 multiple and
+// k a 32-block multiple; the extra device bytes are the blk128 q+d planes
+// (n_pad a 512-row multiple), the same byte volume as the original Q4_0.
+TEST(GaudiF16Copy, TpcBuilderContract) {
+    EXPECT_TRUE(ggml::gaudi::f16_plane_tpc_eligible(17408, 5120));
+    EXPECT_TRUE(ggml::gaudi::f16_plane_tpc_eligible(5120, 17408));
+    EXPECT_TRUE(ggml::gaudi::f16_plane_tpc_eligible(128, 32));
+    EXPECT_FALSE(ggml::gaudi::f16_plane_tpc_eligible(0, 5120));
+    EXPECT_FALSE(ggml::gaudi::f16_plane_tpc_eligible(4160, 5120));  // 4160 % 128 != 0
+    EXPECT_FALSE(ggml::gaudi::f16_plane_tpc_eligible(5120, 48));    // 48 % 32 != 0 (q4_0 block is 32)
+    EXPECT_EQ(ggml::gaudi::f16_plane_blk128_bytes(17408, 5120),
+              size_t(17408) * 2560u + size_t(17408) * 160u * 2u);
+    // n not a 512 multiple pads the q/d planes to 512 rows.
+    EXPECT_EQ(ggml::gaudi::f16_plane_blk128_bytes(128, 32), size_t(512) * 16u + size_t(512) * 1u * 2u);
+    EXPECT_EQ(ggml::gaudi::f16_plane_blk128_bytes(4160, 5120), size_t(0));
+}
