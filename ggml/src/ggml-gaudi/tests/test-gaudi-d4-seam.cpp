@@ -15,8 +15,9 @@
 //   a pair body  -> kept, either `ggml_` spelling (the loader strips it)
 //   anything else-> refused, the shipped default is launched, caller logs once
 //
-// Note `ggml_gemv_q4_0_gu1` is refused on purpose: it is the h35
-// one-projection bisector and is the 4-in/1-out form despite its name.
+// Note `ggml_gemv_q4_0_gu1` is refused on purpose: it was the h35
+// one-projection bisector (the 4-in/1-out form despite its name) and h1390
+// retired it with the other superseded Q4_0 pair A/B variants.
 
 #include "gaudi-d4-kernel-name.h"
 
@@ -51,14 +52,11 @@ TEST(d4_seam, defaults) {
     expect(copy_packed_kernel_name(""), CPY_DEFAULT, false);
 }
 
-// The legal A/B set the seams must keep reachable, in both spellings.
+// The legal q4 pair set the seam must keep reachable, in both spellings. The
+// former A/B variants were retired at h1390 and must now be refused.
 TEST(d4_seam, q4_pair_bodies_are_kept) {
     const char * legal[] = {
         "ggml_gemv_q4_0_lanes_gu", "gemv_q4_0_lanes_gu",
-        "ggml_gemv_q4_0_lanes_guw", "gemv_q4_0_lanes_guw",
-        "ggml_gemv_q4_0_lanes_gu1p", "gemv_q4_0_lanes_gu1p",
-        "ggml_gemv_q4_0_lanes_gu2", "gemv_q4_0_lanes_gu2",
-        "ggml_gemv_q4_0_lanes_gu4", "gemv_q4_0_lanes_gu4",
     };
     for (const char * n : legal) {
         expect(d4_pair_kernel_name(true, n), n, false);
@@ -80,7 +78,11 @@ TEST(d4_seam, q8_pair_bodies_are_kept) {
 // Single-slot bodies: refused to the shipped pair, never launched.
 TEST(d4_seam, q4_single_slot_bodies_are_refused) {
     const char * bad[] = {
-        "ggml_gemv_q4_0_gu1",           // the h35 bisector: 4-in/1-out
+        "ggml_gemv_q4_0_gu1",           // the h35 bisector: 4-in/1-out (retired h1390)
+        "ggml_gemv_q4_0_lanes_guw",     // h1390 retired walk A/B
+        "ggml_gemv_q4_0_lanes_gu1p",    // h1390 retired pair A/B
+        "ggml_gemv_q4_0_lanes_gu2",     // h1390 retired pair A/B
+        "ggml_gemv_q4_0_lanes_gu4",     // h1390 retired pair A/B
         "ggml_gemv_q4_0_zp",
         "ggml_gemv_q4_0_lanes",
         "ggml_gemv_q4_0_lanes_tok4",

@@ -153,12 +153,11 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_f16a_gaudi2_o_start, _binary___gemv_f16a_gaudi2_o_end},
     {_binary___gemv_q4_0_bias_splp_gaudi2_o_start, _binary___gemv_q4_0_bias_splp_gaudi2_o_end},
     {_binary___ssm_conv_f32_gaudi2_o_start, _binary___ssm_conv_f32_gaudi2_o_end},
-    // h1269: twins 9-12 -- the Q8_0 gate/up hoist, the delta tower's rb16 body,
-    // the fused GDN block body, and the D4 walk pair.
+    // h1269: twins 9-11 -- the Q8_0 gate/up hoist, the delta tower's rb16 body,
+    // and the fused GDN block body.
     {_binary___gemv_q8_0_lanes_gu_hoist_gaudi2_o_start, _binary___gemv_q8_0_lanes_gu_hoist_gaudi2_o_end},
     {_binary___gated_delta_net_f32_rb16_gaudi2_o_start, _binary___gated_delta_net_f32_rb16_gaudi2_o_end},
     {_binary___gated_delta_net_f32_fused_gaudi2_o_start, _binary___gated_delta_net_f32_fused_gaudi2_o_end},
-    {_binary___gemv_q4_0_lanes_guw_gaudi2_o_start, _binary___gemv_q4_0_lanes_guw_gaudi2_o_end},
     // h1264 item 0: the const-x timing control (xs = 1.0, no x_d load). Own blob.
     {_binary___gemv_q8_0_lanes_const_gaudi2_o_start, _binary___gemv_q8_0_lanes_const_gaudi2_o_end},
     // h1264 item 2: the reader-only C form (x_d read as a tensor row). Own blob.
@@ -272,11 +271,10 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_f16a",
     "ggml_gemv_q4_0_bias_splp",
     "ggml_ssm_conv_f32",
-    // h1269: twins 9-12
+    // h1269: twins 9-11
     "ggml_gemv_q8_0_lanes_gu_hoist",
     "ggml_gated_delta_net_f32_rb16",
     "ggml_gated_delta_net_f32_fused",
-    "ggml_gemv_q4_0_lanes_guw",
     // h1264 item 0: the const-x timing control
     "ggml_gemv_q8_0_lanes_const",
     // h1264 item 2: the reader-only C form
@@ -3627,10 +3625,6 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // h1269: the same Q8_0 pair with the K21 activation walker
                     // hoisted; same 6-in/2-out geometry, own blob.
                     return ggml::gaudi::glue::instantiate_gemv_gu(in_defs, out_defs, /*q4*/ false, i);
-                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_GUW:
-                    // h1269: the same Q4_0 pair with the walked weight index;
-                    // same 6-in/2-out geometry, own blob.
-                    return ggml::gaudi::glue::instantiate_gemv_gu(in_defs, out_defs, /*q4*/ true, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A:
                     // h1260: the wide-activation GEMV pair; instantiate_gemv

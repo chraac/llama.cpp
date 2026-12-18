@@ -362,44 +362,19 @@ class ops_knobs {
     }
 
     // The GDN kernel name's row decomposition (see the GDN dispatch comment).
+    // h1390: the GDN timing/ablation probe variants were retired; the live
+    // names are the shipped body, the fused body, the unroll-8 body (8 blocks)
+    // and rb16.
     static uint32_t gdn_row_blocks_from(const char * gdn_env) {
         if (gdn_env == nullptr || gdn_env[0] == '\0' || std::strcmp(gdn_env, "ggml_gated_delta_net_f32") == 0 ||
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_rb2") == 0 ||
-            std::strcmp(gdn_env, "ggml_gdn_red_x2q_rb2") == 0 ||
-            // h180: 2-block timing ablations (skeleton / flushless).
-            // h183: the four 2-block single-class ablations.
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_skel2") == 0 ||
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_noflush2") == 0 ||
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_load") == 0 ||
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_state") == 0 ||
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_attn") == 0 ||
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_reduce") == 0 ||
-            // h186: the two token-level classes (q/k loads, kq reduce).
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_qk") == 0 ||
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_kq") == 0 ||
-            // h195: the scalar-prologue class-price body (2 blocks, timing-only).
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_abl2_pro") == 0 ||
-            // h190: the cross-token q/k load-pipeline body (2 blocks).
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_pipe") == 0 ||
-            // h202: the cephes-exp prologue body (2 blocks, opt-in).
-            std::strcmp(gdn_env, "ggml_gated_delta_net_f32_cephes") == 0 ||
             // h401: the fused body's grid is the shipped 2-block one.
             std::strcmp(gdn_env, "ggml_gated_delta_net_f32_fused") == 0) {
             return 2;
         }
-        // h173: the block-count curve below 4. rb1/x2q_rb1 are the 1-block
-        // bodies; rb4/x2q_rb4 are the h171 4-block control.
-        if (std::strcmp(gdn_env, "ggml_gated_delta_net_f32_rb4") == 0 ||
-            std::strcmp(gdn_env, "ggml_gdn_red_x2q_rb4") == 0) {
-            return 4;
-        }
-        if (std::strcmp(gdn_env, "ggml_gated_delta_net_f32_rb1") == 0 ||
-            std::strcmp(gdn_env, "ggml_gdn_red_x2q_rb1") == 0) {
-            return 1;
-        }
         if (std::strcmp(gdn_env, "ggml_gated_delta_net_f32_rb16") == 0) {
             return 16;
         }
+        // h139: the unroll-8 body (and an unrecognised name) keeps 8 blocks.
         return 8;
     }
 

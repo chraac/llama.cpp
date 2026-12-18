@@ -94,50 +94,21 @@ set(ELF_MANIFEST_ROWS
     # a glue blob, so SIM_GLUE stays 0.
     "dequant_q4_0_f16|1|0|-|dequant_q4_0_f16|-1||||1"
     "flash_attn_ext_f32|1|1|generic|flash_attn_ext_f32|18|ggml_flash_attn_ext_f32_gaudi2|instantiate_flash_attn_ext_f32||1"
-    "flash_attn_ext_f32_abl_kv|0|0|-||-1||||1"
-    "flash_attn_ext_f32_abl_red|0|0|-||-1||||1"
-    "flash_attn_ext_f32_abl_soft|0|0|-||-1||||1"
     "flash_attn_ext_f32_cephes|0|1|generic|flash_attn_ext_f32|57|ggml_flash_attn_ext_f32_cephes|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES|1"
     "flash_attn_ext_f32_chains2|0|1|generic|flash_attn_ext_f32|59|ggml_flash_attn_ext_f32_chains2|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2|1"
     "flash_attn_ext_f32_chains2_accx2|0|0|-||-1||||1"
-    "flash_attn_ext_f32_maskscalar|0|0|-||-1||||1"
-    "flash_attn_ext_f32_maskscalar_base|0|0|-||-1||||1"
     "flash_attn_ext_f32_x2dot|0|0|-||-1||||1"
     "flash_attn_ext_f32_x2dot_base|0|0|-||-1||||1"
     "gated_delta_net_f32|1|1|generic|gated_delta_net_f32|33|ggml_gated_delta_net_f32_gaudi2|instantiate_gated_delta_net_f32||1"
-    "gated_delta_net_f32_abl2_attn|1|0|-||-1||||1"
-    "gated_delta_net_f32_abl2_kq|1|0|-||-1||||1"
-    "gated_delta_net_f32_abl2_load|1|0|-||-1||||1"
-    "gated_delta_net_f32_abl2_pro|1|0|-||-1||||1"
-    "gated_delta_net_f32_abl2_qk|1|0|-||-1||||1"
-    "gated_delta_net_f32_abl2_reduce|1|0|-||-1||||1"
-    "gated_delta_net_f32_abl2_state|1|0|-||-1||||1"
-    "gated_delta_net_f32_cephes|1|0|-||-1||||1"
-    "gated_delta_net_f32_daddr|1|0|-||-1||||1"
     # h401: the registered 4-row fused GDN body (h392 form), selected by
     # GGML_GAUDI_GDN_KERNEL=ggml_gated_delta_net_f32_fused through the block's
     # descriptor. h1269: glued (own blob, id 95) with an executing-OUTPUT twin.
     "gated_delta_net_f32_fused|1|1|generic|gated_delta_net_f32_fused|95|ggml_gated_delta_net_f32_fused|instantiate_gated_delta_net_f32_fused||1"
-    "gated_delta_net_f32_noflush2|1|0|-||-1||||1"
-    "gated_delta_net_f32_pipe|1|0|-||-1||||1"
-    "gated_delta_net_f32_rb1|1|0|-||-1||||1"
     # h1269: the 27B delta tower's register-blocked body (16 blocks/head,
     # GGML_GAUDI_GDN_KERNEL=ggml_gated_delta_net_f32_rb16); glued (id 94).
     "gated_delta_net_f32_rb16|1|1|generic|gated_delta_net_f32_rb16|94|ggml_gated_delta_net_f32_rb16|instantiate_gated_delta_net_f32_rb16||1"
-    "gated_delta_net_f32_rb2|1|0|-||-1||||1"
-    "gated_delta_net_f32_rb4|1|0|-||-1||||1"
-    "gated_delta_net_f32_skel2|1|0|-||-1||||1"
     "gated_delta_net_f32_uj8|1|1|generic|gated_delta_net_f32_uj8|62|ggml_gated_delta_net_f32_uj8_gaudi2|instantiate_gated_delta_net_f32_uj8||1"
-    "gdn_abl_attn|1|0|-||-1||||1"
-    "gdn_abl_load|1|0|-||-1||||1"
-    "gdn_abl_reduce|1|0|-||-1||||1"
-    "gdn_abl_skeleton|1|0|-||-1||||1"
-    "gdn_abl_state|1|0|-||-1||||1"
     "gdn_block_f32|1|1|generic|gdn_block_f32|43|ggml_gdn_block_f32_gaudi2|instantiate_gdn_block_f32||1"
-    "gdn_red_x2q|1|0|-||-1||||1"
-    "gdn_red_x2q_rb1|1|0|-||-1||||1"
-    "gdn_red_x2q_rb2|1|0|-||-1||||1"
-    "gdn_red_x2q_rb4|1|0|-||-1||||1"
     "gemm_f16_wide_tok|1|1|generic|gemm_f16_wide_tok|61|ggml_gemm_f16_wide_tok_gaudi2|instantiate_gemm_f16|GGML_GAUDI2_KERNEL_GEMM_F16_WIDE_TOK|1"
     "gemv_bf16|1|1|generic|gemv_bf16|2|ggml_gemv_bf16_gaudi2|instantiate_gemv|i|1"
     # h1260: the 16-bit-ACTIVATION wide GEMV bodies are shipped GEMV bodies
@@ -162,18 +133,9 @@ set(ELF_MANIFEST_ROWS
     "gemv_kdim|1|0|-||-1||||1"
     "gemv_lanes|1|0|-||-1||||1"
     "gemv_lddump|1|0|-||-1||||1"
-    "gemv_mxfp4_abl_act|0|0|-||-1||||1"
-    "gemv_mxfp4_abl_idx|0|0|-||-1||||1"
-    "gemv_mxfp4_abl_lut|0|0|-||-1||||1"
-    "gemv_mxfp4_abl_mac|0|0|-||-1||||1"
-    "gemv_mxfp4_abl_wts|0|0|-||-1||||1"
     "gemv_mxfp4_lanes|1|1|generic|gemv_mxfp4|10|ggml_gemv_mxfp4_lanes_gaudi2|instantiate_gemv_mxfp4||1"
     "gemv_mxfp4_lanes_tok4|0|1|generic|h1213_glue_registration|77|ggml_gemv_mxfp4_lanes_tok4|instantiate_gemv_mxfp4|i|1"
-    "gemv_q4_0_abl_act|0|0|-||-1||||1"
     "gemv_q4_0_abl_gone|0|0|-||-1||||1"
-    "gemv_q4_0_abl_mac|0|0|-||-1||||1"
-    "gemv_q4_0_abl_unp|0|0|-||-1||||1"
-    "gemv_q4_0_abl_wts|0|0|-||-1||||1"
     "gemv_q4_0_acc16c2|0|0|-||-1||||1"
     "gemv_q4_0_acc16c2_u2|0|0|-||-1||||1"
     "gemv_q4_0_acc16c2_u4|0|0|-||-1||||1"
@@ -212,7 +174,6 @@ set(ELF_MANIFEST_ROWS
     # registered so the sim instantiates it by its own id (the blob-identity test).
     "gemv_q4_0_blk128bias_xr|1|1|generic|gemv_q4_0_blk128bias_xr|87|ggml_gemv_q4_0_blk128bias_xr_gaudi2|instantiate_gemv_q4_0_blk128bias_xr||1"
     # h1345: the fused quantizer + GEMV probe bodies (named ELFs, no glue, no sim test)
-    "gemv_q4_0_blk128bias_xr_fq|1|0|-||-1||||1"
     # decode-optimization-phase4 item A: the fused residual body (bias_xr) at a
     # 256-row work item with the c0 loop unrolled by 2; own ELF, no glue blob,
     # no sim test -- loaded by name from the stage_probe fixture (bias256c0x2)
@@ -272,24 +233,18 @@ set(ELF_MANIFEST_ROWS
     # sources; no dispatch name or stage-probe arm selects them.
     "gemv_q4_0_epix2|0|0|-||-1||||1"
     "gemv_q4_0_epix2_base|0|0|-||-1||||1"
-    "gemv_q4_0_gu1|1|0|-||-1||||1"
     "gemv_q4_0_k2_pipe0|0|0|-||-1||||1"
     "gemv_q4_0_k2_pipe1|0|0|-||-1||||1"
     "gemv_q4_0_k2_pipe2|0|0|-||-1||||1"
     "gemv_q4_0_k2_pipe4|0|0|-||-1||||1"
     "gemv_q4_0_lanes|1|1|generic|gemv_q4_0|8|ggml_gemv_q4_0_lanes_gaudi2|instantiate_gemv_quant|i,true|1"
     "gemv_q4_0_lanes_gu|1|1|generic|h1213_glue_registration|78|ggml_gemv_q4_0_lanes_gu|instantiate_gemv_gu|true,i|1"
-    "gemv_q4_0_lanes_gu1p|1|0|-||-1||||1"
-    "gemv_q4_0_lanes_gu2|1|0|-||-1||||1"
-    "gemv_q4_0_lanes_gu4|1|0|-||-1||||1"
     # h1269: the D4 precomputed-offset walk body (GGML_GAUDI_D4_Q4_KERNEL); the
     # shipped pair's 6-in/2-out geometry; glued (id 96).
-    "gemv_q4_0_lanes_guw|1|1|generic|gemv_q4_0_lanes_guw|96|ggml_gemv_q4_0_lanes_guw|instantiate_gemv_gu|true,i|1"
     "gemv_q4_0_lanes_tok4|0|1|generic|h1213_glue_registration|79|ggml_gemv_q4_0_lanes_tok4|instantiate_gemv_quant|i,true|1"
     "gemv_q4_0_lanes_tok_blk128probe|0|0|-||-1||||1"
     "gemv_q4_0_lanes_tok_zw4|0|1|generic|h1213_glue_registration|80|ggml_gemv_q4_0_lanes_tok_zw4|instantiate_gemv_quant|i,true|1"
     "gemv_q4_0_lanes_tok_zw4_csplit|0|0|-||-1||||1"
-    "gemv_q4_0_lshr|0|0|-||-1||||1"
     "gemv_q4_0_pdpd|0|0|-||-1||||1"
     "gemv_q4_0_pf4|0|0|-||-1||||1"
     "gemv_q4_0_u4cvt|0|0|-||-1||||1"
@@ -321,7 +276,6 @@ set(ELF_MANIFEST_ROWS
     "gemv_q6_k_lanes_tok2|0|1|generic|gemv_q6_k|46|ggml_gemv_q6_k_lanes_tok2|instantiate_gemv_q6_k|GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK2|1"
     "gemv_q6_k_tok4_uj2|0|1|generic|gemv_q6_k|53|ggml_gemv_q6_k_tok4_uj2|instantiate_gemv_q6_k|GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4|1"
     "gemv_q6_k_tok4_uj2_diet|0|1|generic|gemv_q6_k|54|ggml_gemv_q6_k_tok4_uj2_diet|instantiate_gemv_q6_k|GGML_GAUDI2_KERNEL_GEMV_Q6_K_TOK4_DIET|1"
-    "gemv_q6_k_tok4_uj4|0|0|-||-1||||1"
     "gemv_q8_0_k14_both|0|0|-||-1||||1"
     "gemv_q8_0_k14_split|0|0|-||-1||||1"
     "gemv_q8_0_k14_xhoist|0|0|-||-1||||1"
@@ -345,12 +299,12 @@ set(ELF_MANIFEST_ROWS
     # h1264 item 2: the READER-ONLY C form -- one 64-lane x_d tensor read per 64
     # blocks + a lane broadcast, bitwise the shipped body's. Own ELF; dispatch
     # selects it by name (GGML_GAUDI_Q8_KERNEL=ggml_gemv_q8_0_lanes_c, decode).
-    "gemv_q8_0_lanes_c|1|1|generic|gemv_q8_0_lanes_c|98|ggml_gemv_q8_0_lanes_c|instantiate_gemv_quant|i,false|1"
+    "gemv_q8_0_lanes_c|1|1|generic|gemv_q8_0_lanes_c|97|ggml_gemv_q8_0_lanes_c|instantiate_gemv_quant|i,false|1"
     # h1264 item 0: the model-free TIMING CONTROL -- the shipped Q8_0 decode body
     # with the per-block x_d activation-scale load replaced by xs = 1.0. Own ELF,
     # never selected by dispatch; the SPMU q8 fixture launches it under
     # GAUDI_Q8_CONST=1. A sim test proves xs=1 with x_d poisoned.
-    "gemv_q8_0_lanes_const|1|1|generic|gemv_q8_0_lanes_const|97|ggml_gemv_q8_0_lanes_const|instantiate_gemv_quant|i,false|1"
+    "gemv_q8_0_lanes_const|1|1|generic|gemv_q8_0_lanes_const|96|ggml_gemv_q8_0_lanes_const|instantiate_gemv_quant|i,false|1"
     "gemv_q8_0_lanes_gu|1|1|generic|h1213_glue_registration|81|ggml_gemv_q8_0_lanes_gu|instantiate_gemv_gu|false,i|1"
     # h1269: the Q8_0 gate/up hoist sibling (h1255's live q8_0 route), the
     # shipped pair's 6-in/2-out geometry; glued (id 93).
@@ -375,7 +329,6 @@ set(ELF_MANIFEST_ROWS
     # h1317 Item 7: the sequence-read probe (kernels/tests/). Card-only, loaded
     # by name from the h696_mixed rung's GAUDI_H1222_UNIT 8..15 arms.
     "h1317_seqprobe|1|0|-||-1||||1"
-    "i8_pack_blk128|0|0|-||-1||||1"
     "imac_probe|1|0|-||-1||||1"
     "k35_probe|1|1|generic|k35_probe|37|ggml_k35_probe|instantiate_k35_probe||1"
     "ld_probe|1|1|generic|ld_probe|30|ggml_ld_probe|instantiate_ld_probe||1"
@@ -394,7 +347,6 @@ set(ELF_MANIFEST_ROWS
     # h1245: glued so the sim runs the producer -> reader chain (the xp reader
     # test's plane was host-built; the h1234 producer bug passed it).
     "quantize_q8_1_pack_xp|0|1|generic|quantize_q8_1_pack_xp|84|ggml_quantize_q8_1_pack_xp_gaudi2|instantiate_quantize_q8_1_pack|i|1"
-    "quantize_q8_1_pack_base|0|0|-||-1||||1"
     "quantize_q8_1s|1|1|generic|quantize_q8_1s|36|ggml_quantize_q8_1s|instantiate_quantize_q8_1s||1"
     "reduce_splitk|1|1|generic|gemv_q8_splitk|21|ggml_reduce_splitk|instantiate_reduce_splitk||0"
     "rms_norm_f32|1|1|generic|rms_norm_f32|12|ggml_rms_norm_f32_gaudi2|instantiate_rms_norm_f32||1"

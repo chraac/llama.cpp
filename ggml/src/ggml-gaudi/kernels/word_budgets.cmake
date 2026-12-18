@@ -58,13 +58,9 @@ set(WORD_BUDGETS
     # derived from the build that added it (2026-11-15).
     "gemv_q4_0_lanes_tok_blk128probe 47"
 
-    # device-side i8 packer (h269 byte-exactness oracle; registered, no live
-    # launch). One innermost loop .LBB0_4 (line 83) = 19 cw.
-    "i8_pack_blk128              19"
-
     # PACK=1 quantizer (the fused pack seam; stays OFF by default as of h270).
-    # One innermost loop .LBB0_4 (line 108) = 843 cw; the base control
-    # (quantize_q8_1_pack_base) measured 762 cw in the same h270 round.
+    # One innermost loop .LBB0_4 (line 108) = 843 cw; the retired PACK=0
+    # control measured 762 cw in the same h270 round and was removed at h1390.
     "quantize_q8_1_pack        843"
 
     # h1234: the same PACK=1 body plus the plane-scale splice (one f32 shuffle

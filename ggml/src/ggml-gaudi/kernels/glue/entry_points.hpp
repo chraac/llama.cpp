@@ -295,25 +295,25 @@ enum ggml_gaudi2_kernel : uint32_t {
     // h1260: the shipped depthwise SSM conv (GGML_OP_SSM_CONV, d_conv == 4); two
     // inputs / one output, own blob.
     GGML_GAUDI2_KERNEL_SSM_CONV_F32 = 92,
-    // h1269: the next four shipped bodies with an executing-OUTPUT twin. The
-    // gate/up hoist sibling (own blob, same 6-in/2-out pair geometry), the
-    // delta tower's 16-block register-blocked body, the fused GDN block body
-    // (7-in/2-out, 2 blocks/head), and the D4 precomputed-offset walk body.
+    // h1269: three shipped bodies with an executing-OUTPUT twin. The gate/up
+    // hoist sibling (own blob, same 6-in/2-out pair geometry), the delta
+    // tower's 16-block register-blocked body, and the fused GDN block body
+    // (7-in/2-out, 2 blocks/head). h1390 retired the D4 walk-pair body (id 96)
+    // and renumbered the two Q8_0 control blobs.
     GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_GU_HOIST = 93,
     GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_RB16 = 94,
     GGML_GAUDI2_KERNEL_GATED_DELTA_NET_F32_FUSED = 95,
-    GGML_GAUDI2_KERNEL_GEMV_Q4_0_LANES_GUW = 96,
     // h1264 item 0: the shipped Q8_0 decode body with the per-block x_d
     // activation-scale load replaced by the constant 1.0 (the model-free timing
     // control for the scale-load route). Own ELF, never selected by dispatch;
     // the SPMU q8 fixture launches it under GAUDI_Q8_CONST=1.
-    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_CONST = 97,
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_CONST = 96,
     // h1264 item 2: the reader-only C form of the Q8_0 decode body (one 64-lane
     // x_d tensor read per 64 blocks + a lane broadcast). Bitwise the shipped
     // body's. Own ELF so the shipped body stays the A/B control by name; decode
     // dispatch names it through GGML_GAUDI_Q8_KERNEL.
-    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_C = 98,
-    GGML_GAUDI2_KERNEL_COUNT    = 99,
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_C = 97,
+    GGML_GAUDI2_KERNEL_COUNT    = 98,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

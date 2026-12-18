@@ -25,9 +25,7 @@ set(SPILL_BUDGETS
     "gemv_q8_0_k2_c8             40  7168  272"   # probe, K2_NC=8 - the chain axis VRF wall (u16's mirror); spills by design, not for dispatch
     "gemv_q8_0_k2_noact_c8       40  4608  128"   # probe, NOACT+c8 interaction; spills by design, not for dispatch
     "gemv_q8_0_k2_noact_u16      20     0   56"   # probe, NOACT u16 depth point; SLM-only overflow, not for dispatch; h1278 tightened VRF 40->20 to the measured report
-    "gemv_mxfp4_abl_act          40  1024    0"
-    "gemv_q4_0_acc16c2          40  9472    0"   # probe, acc16+c2 first form - the explicit zp subs + f32 merge temps eat the accumulator savings; not for dispatch   # probe, mx ablation (ACT collapse adds a live vector); not for dispatch; h1278 tightened spillVLM 9728->9472 to the measured report
-    "gemv_mxfp4_abl_mac          40   768   28"   # probe, mx ablation; not for dispatch
+    "gemv_q4_0_acc16c2          40  9472    0"   # probe, acc16+c2 first form - the explicit zp subs + f32 merge temps eat the accumulator savings; not for dispatch; h1278 tightened spillVLM 9728->9472 to the measured report
     # h156: the tiled packed-broadcast form -- SIM-EXACT (6/6 shapes) but 3.25x the
     # shipped tile's 2048 B allowance, which is the item closing. Recorded so the
     # negative probe stays buildable, NOT for dispatch; it is never selected by
@@ -69,8 +67,6 @@ set(SPILL_BUDGETS
     # rejects at budget-1. 0 VLM is the hard gate (sim-invisible, garbage on the
     # card); .text byte-identical to the card-proven object.
     "gemv_q4_0_blk128bias_xr    41    0    0"
-    # h1345: the fused quantizer + GEMV probe body, same 41 printed VRF, 0 spill
-    "gemv_q4_0_blk128bias_xr_fq 41    0    0"
     # h1349: the fused quantizer + GEMV probe body (xp form) with the producer's
     # masked reduce for the block max. 41 printed VRF = 39 general (%V0..%V38) +
     # %V_LANE_ID_8 + %V_LANE_ID_32, 0 VLM, 0 SLM; the write-back variant the same.
@@ -103,7 +99,6 @@ set(SPILL_BUDGETS
     # touch the inner loop's register pressure).
     "gemv_q4_0_lanes_tok_zw4_csplit 40 4608  0"
     "gemv_q4_0_pf4               40  1792   52"
-    "gemv_q6_k_tok4_uj4          40  4352    0"
     "gemv_q6_k_tok4_uj2          40  2816    0"
     "gemv_q6_k_tok4_uj2_diet     40  2560    0"
     # ---- SLM-only spills ---------------------------------------------------
@@ -128,7 +123,6 @@ set(SPILL_BUDGETS
     # shipped only if the h161 card A/B clears its bar.
     "gemv_q8_0_lanes_gu_hoist    21     0    4"
     "gemv_q4_0_lanes_gu          27     0   40"
-    "gemv_q4_0_lanes_guw         27     0   40"
     "gemv_q4_k_lanes_gu          29     0   40"   # h1278: tightened VRF 35->29 to the measured base (the h251 "base 35" below was the pre-h1278 headroom figure)
     # h251: the four gate+up PAIR probe arms (the h251 U4CVT/EPI_X2 A/B) carry
     # the SHIPPED pair's exact SLM baseline above -- 40 B, 0 VLM -- on every

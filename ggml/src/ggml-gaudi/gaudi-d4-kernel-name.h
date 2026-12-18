@@ -11,8 +11,8 @@
 //     family implements that contract. Every other q4_0/q8_0 body is a
 //     single-slot GEMV (4 inputs / 1 output) — named here it would compute
 //     "up" and leave "gate" unwritten, a silent wrong-answer arm. The tempting
-//     near-miss is `ggml_gemv_q4_0_gu1` (the h35 one-projection bisector):
-//     despite the name it is the 4-in/1-out form and is refused.
+//     near-miss is the retired h35 one-projection bisector (`gemv_q4_0_gu1`,
+//     removed at h1390): it was the 4-in/1-out form and is refused.
 //
 //   GGML_GAUDI_CPY_PACKED_KERNEL
 //     The packed conv-state copy launches a 1-input/1-output descriptor with
@@ -43,16 +43,13 @@ inline const char * d4_seam_base(const char * name) {
 
 // The D4 pair bodies the dispatcher's 6-in/2-out descriptor is built for.
 // All are manifest rows with LIST_A=1 (kernels/elf_manifest.cmake):
-//   q4_0: gemv_q4_0_lanes_gu   (shipped), _guw (walk A/B), _gu1p/_gu2/_gu4
+//   q4_0: gemv_q4_0_lanes_gu   (shipped; h1390 retired the walk/bisector A/B
+//                               variants _guw/_gu1p/_gu2/_gu4, which now refuse)
 //   q8_0: gemv_q8_0_lanes_gu   (shipped), _gu_hoist (schedule A/B)
 inline bool d4_pair_body_ok(const char * name, bool q4) {
     const char * b = d4_seam_base(name);
     if (q4) {
-        return std::strcmp(b, "gemv_q4_0_lanes_gu") == 0 ||
-               std::strcmp(b, "gemv_q4_0_lanes_guw") == 0 ||
-               std::strcmp(b, "gemv_q4_0_lanes_gu1p") == 0 ||
-               std::strcmp(b, "gemv_q4_0_lanes_gu2") == 0 ||
-               std::strcmp(b, "gemv_q4_0_lanes_gu4") == 0;
+        return std::strcmp(b, "gemv_q4_0_lanes_gu") == 0;
     }
     return std::strcmp(b, "gemv_q8_0_lanes_gu") == 0 ||
            std::strcmp(b, "gemv_q8_0_lanes_gu_hoist") == 0;

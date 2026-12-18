@@ -1623,10 +1623,9 @@ bool d4_q5k_on() {
 }
 
 // h35 item 0: which ELF the Q4_0 pair launches. The shipped kernel is the
-// precomputed-offset body; the walk variant (gemv_q4_0_lanes_guw) is the A/B
-// for the local-memory spill that makes the pair wrong on a layer set which
-// moves with the allocation layout. Read once: this is on the per-dispatch
-// path, and an env read here measured ~1 % of prefill.
+// precomputed-offset body; h1390 retired the walk A/B variant and the other
+// superseded Q4_0 pair variants (the seam now refuses them). Read once: this
+// is on the per-dispatch path, and an env read here measured ~1 % of prefill.
 // h440: the name is validated against the pair plane before it is launched.
 // The fused descriptor is 6-in/2-out over the NATURAL plane (slot 6 = up,
 // slot 7 = gate); a single-slot body named here would write only "up" and
@@ -5755,12 +5754,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 //
                 // h173: the SHIPPED body is GDN_ROW_BLOCKS 2 (the 4-row
                 // x2-reduce body at two row blocks), so the unset/empty default
-                // and the shipped name take hv * 2. The h171 4-block body is
-                // still loadable by name as the A/B control (rb4 / x2q_rb4).
-                // The probe bodies that are still compiled at 8 (the h139 uj8
-                // body, the h164 daddr body, the h167 ablations, the x2q body at
-                // the old block count) fall through to 8; rb16 is the one
-                // 16-block probe. A new block count must be named here. The
+                // and the shipped name take hv * 2. The h139 uj8 body (and any
+                // unrecognised name) falls through to 8; rb16 is the one
+                // 16-block body. h1390 removed the other GDN probe bodies. A new block count must be named here. The
                 // count is resolved once in the knob table, so this is a plain
                 // member read with no per-dispatch lookup.
                 const uint32_t gdn_row_blocks = ops_knobs::instance().gdn_row_blocks();
