@@ -89,10 +89,6 @@ set(ELF_MANIFEST_ROWS
     # blob, no sim test by design.
     "dequant_pass|1|0|-||-1||||1"
     "dequant_pass_q8|1|0|-||-1||||1"
-    # h1363: the original-GGUF Q4_0 -> f16 strip body (kernels/tests/). Built
-    # for the card bring-up rung; the sim twin reads the ELF directly without
-    # a glue blob, so SIM_GLUE stays 0.
-    "dequant_q4_0_f16|1|0|-|dequant_q4_0_f16|-1||||1"
     # h1364: the repacked-plane (blk128 q/d) -> f16 strip body (kernels/tests/).
     # Same bring-up rung pattern and direct-ELF sim twin, no glue blob.
     "dequant_q4_0_f16_blk128|1|0|-|dequant_q4_0_f16_blk128|-1||||1"

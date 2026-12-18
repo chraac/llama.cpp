@@ -48,9 +48,12 @@
 // The product of two f16 values is exact in f32, so this equals ggml's
 // dequantize_row_q4_0 + ggml_fp32_to_fp16 bit for bit.
 //
-// Index space: dim0 = row_blocks * nb, flat; item = it / nb (row block,
-// rb-major so a TPC's run walks b sequentially through the q plane),
-// b = it % nb.
+// Index space: dim0 = row_blocks * nb, flat; b = it / row_blocks,
+// rb = it % row_blocks (b-major: a TPC's run walks row blocks for one 32-k
+// block, so the w_d reads and each output column's 256-B stores run
+// contiguously). nb = w_d dim1 (K/32); row_blocks = output dim0 / 128. The
+// cc loop is unrolled by 2 so one chunk's load is in flight while the other
+// is decoded (the rolled loop serialized the 8 load-to-use waits).
 
 #include "sync_gaudi2.h"
 
@@ -74,6 +77,31 @@
                                     v_u8_add_b(hs_, ds_));                      \
     }
 
+// One 256-B chunk: 128 rows x 2 packed bytes = 4 consecutive k (CC*4 + q).
+#define DECODE_STORE(CH, CC)                                                   \
+    {                                                                          \
+        const uchar256 chunk_ = (CH);                                          \
+        const int     k0_     = k_blk + (CC) * 4;                              \
+        const uchar256 code_lo_ = v_u8_and_b(chunk_, (uchar256) 0x0F);         \
+        const half256  h_lo_ =                                                 \
+            v_convert_i8_to_f16_all_b(v_i8_sub_b((char256) code_lo_, 8));      \
+        half128 o0_;                                                           \
+        SCALE16(h_lo_.v1, d, o0_)                                              \
+        v_f16_st_tnsr((int5) {row_local, k0_, 0, 0, 0}, output, o0_);          \
+        half128 o2_;                                                           \
+        SCALE16(h_lo_.v2, d, o2_)                                              \
+        v_f16_st_tnsr((int5) {row_local, k0_ + 2, 0, 0, 0}, output, o2_);      \
+        const uchar256 code_hi_ = v_u8_shr_b(chunk_, 4);                       \
+        const half256  h_hi_ =                                                 \
+            v_convert_i8_to_f16_all_b(v_i8_sub_b((char256) code_hi_, 8));      \
+        half128 o1_;                                                           \
+        SCALE16(h_hi_.v1, d, o1_)                                              \
+        v_f16_st_tnsr((int5) {row_local, k0_ + 1, 0, 0, 0}, output, o1_);      \
+        half128 o3_;                                                           \
+        SCALE16(h_hi_.v2, d, o3_)                                              \
+        v_f16_st_tnsr((int5) {row_local, k0_ + 3, 0, 0, 0}, output, o3_);      \
+    }
+
 void main(tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {
     sync_publish_behalf(dep_idx, word);  // h29: publish the previous chunk's word
@@ -81,7 +109,8 @@ void main(tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx,
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
-    const int nb = get_dim_size(w_d, 1);  // 32-element blocks per row (K/32)
+    const int nb   = get_dim_size(w_d, 1);        // 32-element blocks per row (K/32)
+    const int nrb  = get_dim_size(output, 0) >> 7; // 128-row blocks in the strip
 
     const uchar256 lid = read_lane_id_1b_b();
 
@@ -91,45 +120,47 @@ void main(tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx,
     const uchar256 SIGN_CLR = v_u8_or_b(
         v_u8_sub_b((uchar256) 0xFF, P), v_u8_and_b(P, (uchar256) 0x7F));
 
+    // Software-pipelined item loop: each item's w_d delta load is issued one
+    // item ahead, so its latency overlaps the previous item's decode instead
+    // of stalling at every item start (clang does not pipeline the outer loop:
+    // the v2 asm issued ld_tnsr V4 then converted it two bundles later).
+    int rb = start[0] % nrb;
+    int b  = start[0] / nrb;
+    half128 d = v_f16_ld_tnsr_b((int5) {rb * 128, b, 0, 0, 0}, w_d);
     for (int it = start[0]; it < end[0]; ++it)
     {
-        const int rb        = it / nb;          // row block within the strip
-        const int b         = it - rb * nb;     // 32-element block
         const int item      = rb >> 2;          // 512-row item within the strip
         const int bi        = rb & 3;           // 128-row block within the item
         const int row_local = rb * 128;
         const int q_blk     = item * nb * 8192 + bi * 2048 + b * 8192;
         const int k_blk     = b * 32;
 
-        // one 128-lane f16 load: this row block's delta for block b
-        const half128 d = v_f16_ld_tnsr_b((int5) {row_local, b, 0, 0, 0}, w_d);
+        // next item's coordinates (b-major: rb + 1, wrapping to the next b);
+        // the last item reloads its own delta (harmless, keeps the load
+        // unconditional)
+        int rbn = rb + 1;
+        int bn  = b;
+        if (rbn == nrb) {
+            rbn = 0;
+            bn  = b + 1;
+        }
+        if (it + 1 >= end[0]) {
+            rbn = rb;
+            bn  = b;
+        }
+        const half128 d_next = v_f16_ld_tnsr_b((int5) {rbn * 128, bn, 0, 0, 0}, w_d);
 
-        _Pragma("clang loop unroll(disable)")
+        // two chunks per iteration so two chunk loads are in flight; 4
+        // (unroll_count(4)) hit VRF 41 + a 2560-B VLM spill (over budget).
+        _Pragma("clang loop unroll_count(2)")
         for (int cc = 0; cc < 8; ++cc)
         {
-            // one contiguous 256-B tensor load: 128 rows x 2 packed bytes
-            const uchar256 chunk = v_u8_ld_tnsr_b((int5) {q_blk + cc * 256, 0, 0, 0, 0}, w_q);
-            const int k0 = k_blk + cc * 4;
-
-            const uchar256 code_lo = v_u8_and_b(chunk, (uchar256) 0x0F);
-            const half256 h_lo =
-                v_convert_i8_to_f16_all_b(v_i8_sub_b((char256) code_lo, 8));
-            half128 o0;
-            SCALE16(h_lo.v1, d, o0)
-            v_f16_st_tnsr((int5) {row_local, k0, 0, 0, 0}, output, o0);
-            half128 o2;
-            SCALE16(h_lo.v2, d, o2)
-            v_f16_st_tnsr((int5) {row_local, k0 + 2, 0, 0, 0}, output, o2);
-
-            const uchar256 code_hi = v_u8_shr_b(chunk, 4);
-            const half256 h_hi =
-                v_convert_i8_to_f16_all_b(v_i8_sub_b((char256) code_hi, 8));
-            half128 o1;
-            SCALE16(h_hi.v1, d, o1)
-            v_f16_st_tnsr((int5) {row_local, k0 + 1, 0, 0, 0}, output, o1);
-            half128 o3;
-            SCALE16(h_hi.v2, d, o3)
-            v_f16_st_tnsr((int5) {row_local, k0 + 3, 0, 0, 0}, output, o3);
+            const uchar256 chunk =
+                v_u8_ld_tnsr_b((int5) {q_blk + cc * 256, 0, 0, 0, 0}, w_q);
+            DECODE_STORE(chunk, cc)
         }
+        d  = d_next;
+        rb = rbn;
+        b  = bn;
     }
 }
