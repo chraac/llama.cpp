@@ -4446,7 +4446,15 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
         d.index_space[1]    = 1;
         d.n_inputs          = 4;
         d.n_outputs         = 1;
-        d.parts_hint        = fp8::kClaimParts;
+        // h1403 card fix: the merged pass arms mme_fence_widen(), whose 8-B
+        // head packet is ONE engine-fence wait (id 3, target 1, dec 1) credited
+        // once by the MME monitor; the shipped post-MME launches (the f16 GEMM
+        // widen and the strip store) run 1 partition for exactly this reason.
+        // A multi-partition fenced launch leaves every partition but the one
+        // that took the credit spinning on the fence (the device stalls and the
+        // pass never retires). The non-merged fallback has no fence and keeps
+        // the full fan-out.
+        d.parts_hint        = declared ? 1u : fp8::kClaimParts;
         d.n_tok             = n_tok;
         d.deps_declared     = declared;
         d.items_are_streams = true;
@@ -4465,12 +4473,10 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
             return false;
         }
         // h1400 rule: reserve the whole pass's image-arena append up front at
-        // the clean pass boundary (amax + quant + epilogue; the MME CBs live
-        // in slot-3 scratch, not the image arena).
-        uint64_t need = 2u * (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts);
-        if (dyn) {
-            need += (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts);
-        }
+        // the clean pass boundary (amax + quant + 1-part epilogue; the MME CBs
+        // live in slot-3 scratch, not the image arena).
+        uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * (dyn ? 2u : 1u) +
+                        (uint64_t) l.batch_arena_op_bytes(1u);
         if (l.ensure_batch_arena(need) != 0) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: arena reservation failed "
                            "(need %llu B)\n", (unsigned long long) need);
