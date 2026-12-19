@@ -106,16 +106,22 @@ uint64_t fp8_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, 
     // Build the plane and the row_mult vector on the host before touching the
     // arena; the vectors are the only host copies and are freed on return.
     std::vector<uint8_t> plane;
+    std::vector<uint8_t> tpc_plane;
     std::vector<float>   row_mult;
     uint32_t             remapped = 0;
+    const size_t         tpc_bytes = fp8::tpc_plane_bytes(spec.n, spec.k);
     try {
         plane.resize(spec.bytes);
+        tpc_plane.resize(tpc_bytes);
         row_mult.resize(spec.n, 1.0f);
     } catch (const std::exception &) {
         return 0;
     }
     remapped = fp8::map_weight_rows(static_cast<const uint8_t *>(src), spec.n, spec.k, plane.data(),
                                     row_mult.data());
+    // h1404: the TPC decode GEMV reads an N-fastest {NP, K} plane in the fp8
+    // MAC's 4-way row-interleaved order (gaudi-fp8.h map_tpc_plane).
+    fp8::map_tpc_plane(plane.data(), spec.n, spec.k, tpc_plane.data());
 
     std::lock_guard<std::mutex> lock(ar.mu);
     // Replace any existing (stale/rebuilt) plane: arena sub-allocations are
@@ -123,23 +129,26 @@ uint64_t fp8_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, 
     if (ex->has_fp8plane) {
         fp8_entry_clear(ar, *ex);
     }
-    repack_alloc ap = repack_alloc_device(ar, fd, spec.bytes);
-    repack_alloc am = repack_alloc_device(ar, fd, spec.row_mult_bytes);
-    if (ap.va == 0 || am.va == 0) {
+    repack_alloc ap  = repack_alloc_device(ar, fd, spec.bytes);
+    repack_alloc am  = repack_alloc_device(ar, fd, spec.row_mult_bytes);
+    repack_alloc apt = repack_alloc_device(ar, fd, tpc_bytes);
+    if (ap.va == 0 || am.va == 0 || apt.va == 0) {
         return 0;
     }
     if (!gaudi_session_copy_h2d(fd, ap.va, plane.data(), spec.bytes) ||
-        !gaudi_session_copy_h2d(fd, am.va, row_mult.data(), spec.row_mult_bytes)) {
+        !gaudi_session_copy_h2d(fd, am.va, row_mult.data(), spec.row_mult_bytes) ||
+        !gaudi_session_copy_h2d(fd, apt.va, tpc_plane.data(), tpc_bytes)) {
         return 0;
     }
-    ex->fp8plane          = repack_entry{ fd, (uint64_t) w->data, { ap, am } };
+    ex->fp8plane          = repack_entry{ fd, (uint64_t) w->data, { ap, am, apt } };
     ex->has_fp8plane      = true;
     ex->fp8_remapped_rows = remapped;
     ++ar.arena.live_entries;
-    GGML_LOG_INFO("ggml-gaudi: fp8 plane %u x %u (%.2f MiB, %u/%u rows rule-A remapped) built for %s "
-                  "at 0x%llx\n",
+    GGML_LOG_INFO("ggml-gaudi: fp8 plane %u x %u (%.2f MiB, %u/%u rows rule-A remapped, tpc %.2f MiB) "
+                  "built for %s at 0x%llx\n",
                   spec.k, spec.n, spec.bytes / 1024.0 / 1024.0, remapped, spec.n,
-                  w->name != nullptr ? w->name : "(unnamed)", (unsigned long long) ap.va);
+                  tpc_bytes / 1024.0 / 1024.0, w->name != nullptr ? w->name : "(unnamed)",
+                  (unsigned long long) ap.va);
     return ap.va;
 }
 
@@ -163,6 +172,14 @@ bool fp8_plane_cached(const ggml_tensor * w, fp8::plane_view * out) {
     out->row_mult_va   = ex->fp8plane.allocs[1].va;
     out->remapped_rows = ex->fp8_remapped_rows;
     out->bytes         = spec.bytes;
+    // h1404: the TPC decode GEMV plane is optional — a plane entry built
+    // before it existed (or a partially failed build) keeps the MME path.
+    out->tpc_plane_va = 0;
+    out->tpc_bytes    = 0;
+    if (ex->fp8plane.allocs.size() >= 3 && ex->fp8plane.allocs[2].va != 0) {
+        out->tpc_plane_va = ex->fp8plane.allocs[2].va;
+        out->tpc_bytes    = fp8::tpc_plane_bytes(spec.n, spec.k);
+    }
     return true;
 }
 

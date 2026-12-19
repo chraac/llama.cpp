@@ -625,7 +625,8 @@ struct ggml_backend_gaudi_buffer_impl {
             // h1403 Item 1: with GGML_GAUDI_FP8 on, an F8_E4M3 weight gets the
             // rule-A mapped fp8_143 device plane (same byte size as the weight,
             // MME `abt` sense: the ggml [K,N] K-contiguous image is already that
-            // order) plus its f32 [N] row_mult vector (1.0 or 2.0 per row).
+            // order) plus its f32 [N] row_mult vector (1.0 or 2.0 per row) and
+            // (h1404) the N-fastest 4-way row-interleaved TPC GEMV plane.
             // Built from the host bytes that just arrived; any failure leaves
             // the tensor without a plane and supports_op/claim refuse it.
             if (ggml::gaudi::backend_knobs::instance().fp8() && tensor->type == GGML_TYPE_F8_E4M3 &&
@@ -635,8 +636,9 @@ struct ggml_backend_gaudi_buffer_impl {
                     size_t free_bytes  = 0;
                     size_t total_bytes = 0;
                     ggml_gaudi_device_memory(from_buffer(buffer)->fd, &free_bytes, &total_bytes);
-                    const size_t need_bytes =
-                        spec.bytes + spec.row_mult_bytes + ggml::gaudi::fp8::kPlaneMemoryMarginBytes;
+                    const size_t need_bytes = spec.bytes + spec.row_mult_bytes +
+                                              ggml::gaudi::fp8::tpc_plane_bytes(spec.n, spec.k) +
+                                              ggml::gaudi::fp8::kPlaneMemoryMarginBytes;
                     bool plane_failed = free_bytes < need_bytes;
                     if (!plane_failed) {
                         plane_failed = ggml::gaudi::fp8_plane_materialise(*from_buffer(buffer)->arena,

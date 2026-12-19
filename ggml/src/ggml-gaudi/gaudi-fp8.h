@@ -353,7 +353,54 @@ struct plane_view {
     uint64_t row_mult_va  = 0;
     uint32_t remapped_rows = 0;
     size_t   bytes        = 0;
+    // h1404: the TPC decode GEMV plane (N-fastest {NP, K} in the fp8 MAC's
+    // 4-way row-interleaved order; NP = n rounded up to 256).
+    uint64_t tpc_plane_va  = 0;
+    size_t   tpc_bytes     = 0;
 };
+
+// h1404: TPC decode GEMV plane geometry. Output row r lives at plane row
+// blk*256 + P(r % 256) within its 256-row block, blk = r/256,
+// P(loc) = 4*(loc % 64) + loc/64 (the mac.f8_143 acc_fp32 result field j,
+// lane i is input lane 4*i + j, so result field j is the contiguous 64-row
+// chunk row0 + 64*j .. +63). Rows n..NP-1 are zero pad.
+inline uint32_t tpc_padded_rows(uint32_t n) {
+    return ((n + 255u) / 256u) * 256u;
+}
+
+inline size_t tpc_plane_bytes(uint32_t n, uint32_t k) {
+    return static_cast<size_t>(tpc_padded_rows(n)) * static_cast<size_t>(k);
+}
+
+inline uint32_t tpc_row_position(uint32_t loc) {
+    return 4u * (loc % 64u) + loc / 64u;
+}
+
+// Fill the TPC GEMV plane from the rule-A mapped [n][k] image (element
+// (r, kk) at r*k + kk). k-tiled (64 columns per tile) so the column gather
+// reads 64 contiguous bytes per row and the 256-byte stores are contiguous.
+inline void map_tpc_plane(const uint8_t * src, uint32_t n, uint32_t k, uint8_t * dst) {
+    const uint32_t np     = tpc_padded_rows(n);
+    const uint32_t blocks = np / 256u;
+    constexpr uint32_t kc = 64u;
+    uint8_t            tile[256u * kc];
+    for (uint32_t b = 0; b < blocks; ++b) {
+        const uint32_t r0   = b * 256u;
+        const uint32_t rlim = (r0 + 256u <= n) ? 256u : (n - r0);
+        for (uint32_t k0 = 0; k0 < k; k0 += kc) {
+            const uint32_t kklim = (k0 + kc <= k) ? kc : (k - k0);
+            for (uint32_t r = 0; r < rlim; ++r) {
+                std::memcpy(&tile[r * kc], src + static_cast<size_t>(r0 + r) * k + k0, kklim);
+            }
+            for (uint32_t kk = 0; kk < kklim; ++kk) {
+                uint8_t * out = dst + static_cast<size_t>(k0 + kk) * np + r0;
+                for (uint32_t r = 0; r < 256u; ++r) {
+                    out[tpc_row_position(r)] = (r < rlim) ? tile[r * kc + kk] : (uint8_t) 0;
+                }
+            }
+        }
+    }
+}
 
 struct plane_spec {
     uint32_t n = 0;
@@ -371,8 +418,9 @@ inline constexpr uint32_t kScratchCSlot       = 26u;  // bf16 C {N, n_tok}
 inline constexpr uint32_t kScratchPartialSlot = 27u;  // amax partials {64} f32
 inline constexpr uint32_t kScratchXScaleSlot  = 28u;  // dynamic x_scale {1} f32
 
-// Load-hook bounds: the plane is the weight's own byte volume; keep a small
-// device-memory margin for the row_mult vector and the allocator page rounding.
+// Load-hook bounds: the planes are twice the weight's own byte volume (the
+// MME `abt` image + the TPC GEMV N-fastest image); keep a small device-memory
+// margin for the row_mult vector and the allocator page rounding.
 inline constexpr size_t kPlaneMemoryMarginBytes = size_t(1) << 30;
 inline constexpr uint32_t kAmaxPartials         = 64u;
 inline constexpr float    kFp8MaxMagnitude      = 240.0f;

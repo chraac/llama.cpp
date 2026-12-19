@@ -141,8 +141,9 @@ struct gaudi_tensor_extra {
     // h1403: the F8_E4M3 weight's OCP -> Gaudi2 fp8_143 plane (same byte size
     // as the weight, `abt` B sense) and its per-row scale factor vector. Built
     // at set_tensor under GGML_GAUDI_FP8; allocs[0] = plane, allocs[1] = the
-    // f32 [N] row_mult vector (1.0 or 2.0 per rule A). Same lifetime/stale
-    // check as the other planes.
+    // f32 [N] row_mult vector (1.0 or 2.0 per rule A), allocs[2] = the h1404
+    // N-fastest 4-way row-interleaved TPC decode GEMV plane. Same lifetime/
+    // stale check as the other planes.
     repack_entry fp8plane;
     bool         has_fp8plane      = false;
     uint32_t     fp8_remapped_rows = 0;

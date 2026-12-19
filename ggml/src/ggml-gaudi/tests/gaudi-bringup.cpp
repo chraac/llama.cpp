@@ -42738,6 +42738,322 @@ static int rung_operand_bw(const char * mode) {
     return rc;
 }
 
+// gemv_f8 — h1404: FP8 E4M3 TPC decode GEMV (lanes over rows), model-free
+// correctness + rate rung.
+//
+//   dst[row, c] = (sum_k decode_fp8_143(w[row,k]) * decode_fp8_143(x[k,c]))
+//                 * ((w_scale[row] * row_mult[row]) * x_scale)
+//
+// Body: ggml_gemv_f8_e4m3_lanes (kernels/gemv_f8_e4m3_lanes_gaudi2.c): a
+// 256-row work item (dim0 = NP/256), tokens on dim1; per k one 256-lane fp8
+// load across the rows (`v_f8_ld_tnsr_b` on the N-fastest plane {NP,K}, rows
+// in the fp8 MAC's 4-way interleaved order P(r) = 4*(r%64) + r/64 per
+// 256-row block), one
+// global byte broadcast of the token's activation byte (`v_f8_ld_g`), one fp8
+// MAC into an f32 accumulator (`v_f8_mac_acc32_b`), k unrolled by 8 into four
+// accumulators; the per-row combined scale is applied after the K loop.
+//
+// Knobs (all GAUDI_F8_*, read once at rung start):
+//   GAUDI_F8_K       contraction K (default 5120; K % 8 != 0 uses the tail loop)
+//   GAUDI_F8_N       output rows N (default 17408; NP = ceil(N/256)*256)
+//   GAUDI_F8_TOK     tokens / columns n (default 1)
+//   GAUDI_F8_RUNS    timed launches (default 20)
+//   GAUDI_F8_WARMUP  warmup launches (default 5)
+//   GAUDI_F8_CHECK   1 = full CPU reference over every output (default);
+//                    0 = a sampled check (rows 0, 1, N/2, N-1 per token)
+//   GAUDI_F8_PARTS   partitions (default = the TPC count of the mask)
+//   GAUDI_F8_DCORE_MASK  TPC group mask (default 0xF = 24 TPCs)
+//   GAUDI_F8_KERNEL  dispatch kernel name (default "ggml_gemv_f8_e4m3_lanes":
+//                    the exact prefixed loader form, which strips ggml_ to
+//                    gemv_f8_e4m3_lanes_gaudi2.o under GGML_GAUDI_KERNEL_PATH)
+//
+// Fixture (deterministic LCG): weights and activations are fp8_143-safe codes
+// (e < 15, identical to OCP E4M3); w_scale per row in +-{0.25, 1.0}; row_mult
+// 2.0 on every third row else 1.0; x_scale = -0.375. Reference:
+// mme_fp8::decode_ocp_e4m3 decode (cross-checked against decode_fp8_143) and
+// an f32 dot in the kernel's order (8-block into a[j%4], tail into a0,
+// ((a0+a1)+(a2+a3))), scale ((w_scale * row_mult) * x_scale) applied once;
+// the comparison is on the f32 bits, reported as mismatches beside NMSE and
+// max abs error.
+//
+// Output lines:
+//   [F8 GEMV] kernel=K K=.. N=.. n=.. NP=.. parts=.. runs=.. warmup=.. check=..
+//   [F8 GEMV] median X us/run (min A max B) | weights W MB -> G GB/s ...
+//   [F8 GEMV CHECK] compared .. mismatches .. NMSE .. max_abs_err .. exact=..
+//
+// Never set GGML_GAUDI_MME_STREAM_SUBMIT, GGML_GAUDI_TPC_LAUNCH_FORM or any
+// GGML_GAUDI_TPC_CMD*.
+int rung_gemv_f8() {
+    const uint32_t k      = gemv_env_u32("GAUDI_F8_K", 5120);
+    const uint32_t n      = gemv_env_u32("GAUDI_F8_N", 17408);
+    const uint32_t toks   = gemv_env_u32("GAUDI_F8_TOK", 1);
+    const uint32_t runs   = gemv_env_u32("GAUDI_F8_RUNS", 20);
+    const uint32_t warm   = gemv_env_u32("GAUDI_F8_WARMUP", 5);
+    const uint32_t check  = gemv_env_u32("GAUDI_F8_CHECK", 1);
+    const char *   kernel = getenv("GAUDI_F8_KERNEL");
+    if (kernel == nullptr || kernel[0] == '\0') {
+        kernel = "ggml_gemv_f8_e4m3_lanes";
+    }
+    if (k == 0 || n == 0 || k > (1u << 22) || n > (1u << 22) || toks == 0 || toks > 64 || runs == 0) {
+        printf("[F8 GEMV FAIL] bad shape K=%u N=%u TOK=%u RUNS=%u\n", k, n, toks, runs);
+        return 1;
+    }
+    const uint64_t np = ((uint64_t) n + 255) / 256 * 256;
+    if ((uint64_t) np * k > (1ull << 32)) {
+        printf("[F8 GEMV FAIL] weight plane %llu B exceeds the 4 GiB dim0 range\n",
+               (unsigned long long) ((uint64_t) np * k));
+        return 1;
+    }
+    if (on_stub()) {
+        printf("[F8 GEMV] card-only rung: the stub has no fp8 MAC transport\n");
+        return 1;
+    }
+
+    const char * mask_env = getenv("GAUDI_F8_DCORE_MASK");
+    if (mask_env != nullptr && mask_env[0] != '\0') {
+        env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", mask_env, 1);
+    }
+    const uint32_t mask = (mask_env != nullptr && mask_env[0] != '\0')
+                              ? (uint32_t) strtoul(mask_env, nullptr, 0) & 0xFu : 0xFu;
+    uint32_t tpc_count = 0;
+    for (uint32_t b = 0; b < 4; b++) {
+        tpc_count += ((mask >> b) & 1u) * 6u;
+    }
+    const uint32_t parts = (uint32_t) gemv_env_u32("GAUDI_F8_PARTS", tpc_count);
+    char           parts_env[16];
+    snprintf(parts_env, sizeof(parts_env), "%u", parts);
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", parts_env, 1);
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[F8 GEMV FAIL] open\n");
+        return 1;
+    }
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);  // a rung never reaches a graph boundary
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[F8 GEMV FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    // host fixture
+    const uint64_t xq_bytes = (uint64_t) k * toks;
+    const uint64_t wq_bytes = np * k;
+    const uint64_t ws_bytes = (uint64_t) n * 4;
+    const uint64_t rm_bytes = (uint64_t) n * 4;
+    const uint64_t op_bytes = (uint64_t) n * toks * 4;
+    std::vector<uint8_t> xq(xq_bytes), wq(wq_bytes);
+    std::vector<float>   ws(n), rm(n), xs(1), out((size_t) n * toks, -777.0f);
+    uint32_t             seed = 0xF81404F8u ^ (uint32_t) (k * 131u + n * 17u + toks * 7u);
+    auto lcg = [&]() -> uint32_t {
+        seed = seed * 1664525u + 1013904223u;
+        return seed;
+    };
+    auto safe_fp8 = [&]() -> uint8_t {
+        uint8_t c = (uint8_t) (lcg() >> 24);
+        if (((c >> 3) & 0x0Fu) >= 0x0Fu) {
+            c &= (uint8_t) ~0x78u;  // subnormal range: identical in OCP E4M3 and fp8_143
+        }
+        return c;
+    };
+    for (uint64_t i = 0; i < xq_bytes; ++i) {
+        xq[i] = safe_fp8();
+    }
+    // N-fastest plane in the fp8 MAC's 4-way row-interleaved order: output
+    // row r sits at plane position 4*(r%64) + r/64 within its 256-row block
+    // (mac.f8_143 result field j, lane i is input lane 4*i+j, so field j is
+    // the contiguous 64-row chunk row0 + 64*j .. +63).
+    for (uint64_t kk = 0; kk < k; ++kk) {
+        for (uint64_t row = 0; row < n; ++row) {
+            const uint64_t blk = row / 256;
+            const uint64_t loc = row % 256;
+            const uint64_t pos = 4 * (loc % 64) + loc / 64;
+            wq[kk * np + blk * 256 + pos] = safe_fp8();
+        }
+    }
+    for (uint32_t row = 0; row < n; ++row) {
+        const float mag = 0.25f + (float) (row % 13u) * 0.0625f;
+        ws[row]         = (row & 1u) ? -mag : mag;
+        rm[row]         = (row % 3u == 0) ? 2.0f : 1.0f;
+    }
+    const float xsv = -0.375f;
+    xs[0]           = xsv;
+
+    uint64_t va[6] = { 0, 0, 0, 0, 0, 0 };
+    const uint64_t sizes[6] = { xq_bytes, wq_bytes, ws_bytes, rm_bytes, 4, op_bytes };
+    for (int i = 0; i < 6; i++) {
+        const uint64_t h = hlthunk_device_memory_alloc(fd, sizes[i], 0, true, false);
+        va[i]            = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+        if (va[i] == 0) {
+            printf("[F8 GEMV FAIL] DRAM alloc %d\n", i);
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+    if (!(s.copy_h2d_direct(va[0], xq.data(), xq_bytes) &&
+          s.copy_h2d_direct(va[1], wq.data(), wq_bytes) &&
+          s.copy_h2d_direct(va[2], ws.data(), ws_bytes) &&
+          s.copy_h2d_direct(va[3], rm.data(), rm_bytes) &&
+          s.copy_h2d_direct(va[4], xs.data(), 4) &&
+          s.copy_h2d_direct(va[5], out.data(), op_bytes))) {
+        printf("[F8 GEMV FAIL] staging\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[F8 GEMV FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    gaudi_launch_desc d = {};
+    d.kernel_name       = kernel;
+    d.index_space[0]    = (uint32_t) (np / 256);
+    d.index_space[1]    = toks;
+    d.tensors[0]        = { va[0], { k, toks, 0, 0, 0 }, 1, {} };
+    d.tensors[1]        = { va[1], { (uint32_t) np, k, 0, 0, 0 }, 1, {} };
+    d.tensors[2]        = { va[2], { n, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[3]        = { va[3], { n, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[4]        = { va[4], { 1, 0, 0, 0, 0 }, 4, {} };
+    d.tensors[5]        = { va[5], { n, toks, 0, 0, 0 }, 4, {} };
+    d.n_inputs          = 5;
+    d.n_outputs         = 1;
+    printf("[F8 GEMV] kernel=%s K=%u N=%u n=%u NP=%llu parts=%u mask=0x%x runs=%u warmup=%u check=%u\n",
+           kernel, k, n, toks, (unsigned long long) np, parts, mask, runs, warm, check);
+
+    for (uint32_t i = 0; i < warm; i++) {
+        if (l->launch(d) != 0) {
+            printf("[F8 GEMV FAIL] warmup launch %u\n", i);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+
+    timing::get().reset();
+    std::vector<double> us(runs);
+    for (uint32_t i = 0; i < runs; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int  rc = l->launch(d);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (rc != 0) {
+            printf("[F8 GEMV FAIL] timed launch %u\n", i);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        us[i] = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(us.begin(), us.end());
+    const double med   = us[us.size() / 2];
+    const double wmb   = (double) wq_bytes / 1e6;
+    const double readb = (double) wq_bytes + (double) xq_bytes + (double) (ws_bytes + rm_bytes + 4);
+    const double gbps  = (double) wq_bytes / (med * 1e-6) / 1e9;
+    const double rgbps = readb / (med * 1e-6) / 1e9;
+    printf("[F8 GEMV] median %.2f us/run (min %.2f max %.2f) | weights %.2f MB -> %.1f GB/s"
+           " (plane reads %.2f MB -> %.1f GB/s; %.1f GFLOPS)\n",
+           med, us.front(), us.back(), wmb, gbps, readb / 1e6, rgbps,
+           2.0 * (double) k * n * toks / med / 1e3);
+
+    // correctness: read back and compare with the CPU reference
+    std::vector<float> got((size_t) n * toks, 0.0f);
+    if (!s.copy_d2h_direct(got.data(), va[5], op_bytes)) {
+        printf("[F8 GEMV FAIL] readback\n");
+        delete l;
+        hlthunk_close(fd);
+        return 1;
+    }
+    std::vector<float> dec(256);
+    for (int c = 0; c < 256; ++c) {
+        dec[(size_t) c] = mme_fp8::decode_ocp_e4m3((uint8_t) c);
+        if (((c >> 3) & 0x0F) < 0x0F && dec[(size_t) c] != mme_fp8::decode_fp8_143((uint8_t) c)) {
+            printf("[F8 GEMV FAIL] fixture codec disagreement at 0x%02x\n", c);
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+    }
+    auto ref_dot = [&](uint64_t row, uint64_t tok) -> float {
+        const uint8_t * x = xq.data() + tok * k;
+        // output row `row` lives at plane position P(row) in its 256-row block
+        const uint64_t pos = (row / 256) * 256 + 4 * ((row % 256) % 64) + (row % 256) / 64;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint64_t kk = 0;
+        for (; kk + 7 < k; kk += 8) {
+            a0 = a0 + dec[wq[(kk + 0) * np + pos]] * dec[x[kk + 0]];
+            a1 = a1 + dec[wq[(kk + 1) * np + pos]] * dec[x[kk + 1]];
+            a2 = a2 + dec[wq[(kk + 2) * np + pos]] * dec[x[kk + 2]];
+            a3 = a3 + dec[wq[(kk + 3) * np + pos]] * dec[x[kk + 3]];
+            a0 = a0 + dec[wq[(kk + 4) * np + pos]] * dec[x[kk + 4]];
+            a1 = a1 + dec[wq[(kk + 5) * np + pos]] * dec[x[kk + 5]];
+            a2 = a2 + dec[wq[(kk + 6) * np + pos]] * dec[x[kk + 6]];
+            a3 = a3 + dec[wq[(kk + 7) * np + pos]] * dec[x[kk + 7]];
+        }
+        for (; kk < k; ++kk) {
+            a0 = a0 + dec[wq[kk * np + pos]] * dec[x[kk]];
+        }
+        return (a0 + a1) + (a2 + a3);
+    };
+    std::vector<uint64_t> rows;
+    if (check == 1) {
+        rows.reserve(n);
+        for (uint32_t r = 0; r < n; ++r) {
+            rows.push_back(r);
+        }
+    } else {
+        rows = { 0, 1, (uint64_t) n / 2, (uint64_t) n - 1 };
+    }
+    uint64_t bad = 0, compared = 0;
+    double   num = 0.0, den = 0.0, max_abs = 0.0;
+    uint32_t shown = 0;
+    for (uint32_t tok = 0; tok < toks; ++tok) {
+        for (uint64_t row : rows) {
+            if (row >= n) {
+                continue;
+            }
+            const float dot  = ref_dot(row, tok);
+            const float scl  = (ws[row] * rm[row]) * xsv;
+            const float want = dot * scl;
+            const float g    = got[(size_t) tok * n + row];
+            uint32_t    gb = 0, wb = 0;
+            memcpy(&gb, &g, 4);
+            memcpy(&wb, &want, 4);
+            if (gb != wb) {
+                if (shown < 8) {
+                    printf("[F8 GEMV CHECK] tok=%u row=%llu: got %.9g (0x%08x) want %.9g (0x%08x)\n",
+                           tok, (unsigned long long) row, g, gb, want, wb);
+                    shown++;
+                }
+                bad++;
+            }
+            const double diff = (double) g - (double) want;
+            num += diff * diff;
+            den += (double) want * (double) want;
+            if (std::fabs(diff) > max_abs) {
+                max_abs = std::fabs(diff);
+            }
+            compared++;
+        }
+    }
+    const double nmse = den > 0.0 ? num / den : (num > 0.0 ? 1e30 : 0.0);
+    printf("[F8 GEMV CHECK] compared %llu mismatches %llu NMSE %.3e max_abs_err %.3e exact=%d\n",
+           (unsigned long long) compared, (unsigned long long) bad, nmse, max_abs,
+           bad == 0 ? 1 : 0);
+
+    l->debug_dump();
+    delete l;
+    hlthunk_close(fd);
+    if (bad != 0) {
+        printf("[F8 GEMV FAIL] mismatches %llu\n", (unsigned long long) bad);
+        return 1;
+    }
+    printf("[F8 GEMV PASS]\n");
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     // card triage: the driver SIGKILLs the process on a device fault, which
     // would drop block-buffered rung output — keep the log line-buffered
@@ -42854,6 +43170,8 @@ int main(int argc, char ** argv) {
         rc = rung_stream_probe();
     } else if (rung == "stage_probe") {
         rc = rung_stage_probe();
+    } else if (rung == "gemv_f8") {
+        rc = rung_gemv_f8();
     } else if (rung == "bmon_probe") {
         rc = rung_bmon_probe();
     } else if (rung == "spmu_probe") {

@@ -138,6 +138,10 @@ set(ELF_MANIFEST_ROWS
     "gemv_f32_r8|0|1|block_r|gemv_block_f32|5|ggml_gemv_f32_r8_gaudi2|instantiate_gemv_block|i,8|1"
     "gemv_f32_tok2|0|1|generic|gemv_f32|49|ggml_gemv_f32_tok2_gaudi2|instantiate_gemv|i|1"
     "gemv_f32_tok4|0|1|generic|gemv_f32|50|ggml_gemv_f32_tok4_gaudi2|instantiate_gemv|i|1"
+    # h1404: the FP8 E4M3 TPC decode GEMV (v_f8_mac_acc32 lanes-over-rows
+    # body, GGML_GAUDI_FP8 scope); direct-ELF sim twin tests/gemv_f8_e4m3_test.cpp,
+    # rung gemv_f8; own ELF, no glue.
+    "gemv_f8_e4m3_lanes|1|0|-|gemv_f8_e4m3|-1||||1"
     "gemv_flat|1|0|-||-1||||1"
     "gemv_iq4_xs_lanes|1|1|generic|gemv_iq4_xs|41|ggml_gemv_iq4_xs_lanes|instantiate_gemv_mxfp4|GGML_GAUDI2_KERNEL_GEMV_IQ4_XS|1"
     "gemv_iq4_xs_lanes_tok4|0|1|generic|gemv_iq4_xs|42|ggml_gemv_iq4_xs_lanes_tok4|instantiate_gemv_mxfp4|GGML_GAUDI2_KERNEL_GEMV_IQ4_XS_TOK4|1"

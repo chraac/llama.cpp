@@ -614,7 +614,8 @@ TEST(GaudiFp8, PlaneCacheStaleCheck) {
     ex.has_fp8plane          = true;
     ex.fp8plane.src          = (uint64_t) 0xDEADBEEF;
     ex.fp8plane.allocs       = { { 11, (uint64_t) 0x2000, 0, true, nullptr },
-                                 { 11, (uint64_t) 0x4000, 0, true, nullptr } };
+                                 { 11, (uint64_t) 0x4000, 0, true, nullptr },
+                                 { 11, (uint64_t) 0x6000, 0, true, nullptr } };
     ex.fp8_remapped_rows     = 7;
     w->data                  = (void *) (uintptr_t) 0xDEADBEEF;
     w->extra                 = &ex;
@@ -624,11 +625,75 @@ TEST(GaudiFp8, PlaneCacheStaleCheck) {
     EXPECT_EQ(pv.k, 512u);
     EXPECT_EQ(pv.plane_va, (uint64_t) 0x2000);
     EXPECT_EQ(pv.row_mult_va, (uint64_t) 0x4000);
+    EXPECT_EQ(pv.tpc_plane_va, (uint64_t) 0x6000);
+    EXPECT_EQ(pv.tpc_bytes, (size_t) 256 * 512);
     EXPECT_EQ(pv.remapped_rows, 7u);
     EXPECT_EQ(pv.bytes, (size_t) 512 * 64);
+    // h1404: an entry built before the TPC plane existed keeps the MME path
+    ex.fp8plane.allocs.resize(2);
+    ASSERT_TRUE(fp8_plane_cached(w, &pv));
+    EXPECT_EQ(pv.tpc_plane_va, (uint64_t) 0);
+    EXPECT_EQ(pv.tpc_bytes, (size_t) 0);
+    ex.fp8plane.allocs = { { 11, (uint64_t) 0x2000, 0, true, nullptr },
+                           { 11, (uint64_t) 0x4000, 0, true, nullptr } };
     // a rewritten tensor (new data VA) invalidates the entry
     w->data = (void *) (uintptr_t) 0xCAFEF00D;
     EXPECT_FALSE(fp8_plane_cached(w, &pv));
     w->extra = nullptr;
     ggml_free(ctx);
+}
+
+// h1404: the TPC decode GEMV weight plane maps the rule-A image [n][k] into
+// the N-fastest 4-way row-interleaved {NP, K} image the mac.f8_143 lane map
+// needs: output row r -> byte kn*np + (r/256)*256 + 4*((r%256)%64) + (r%256)/64,
+// with rows n..NP-1 zero pad.
+TEST(GaudiFp8, TpcPlaneMapping) {
+    using namespace ggml::gaudi::fp8;
+    struct geom { uint32_t n, k; };
+    const geom gs[] = { { 256, 37 }, { 300, 5 }, { 512, 16 }, { 1, 9 }, { 130, 65 } };
+    for (const geom & g : gs) {
+        const uint32_t np = tpc_padded_rows(g.n);
+        EXPECT_EQ(np % 256, 0u);
+        EXPECT_EQ(tpc_plane_bytes(g.n, g.k), (size_t) np * g.k);
+        std::vector<uint8_t> src((size_t) g.n * g.k);
+        for (uint32_t r = 0; r < g.n; ++r) {
+            for (uint32_t kk = 0; kk < g.k; ++kk) {
+                src[(size_t) r * g.k + kk] = (uint8_t) ((r * 131u + kk * 7u + 3u) & 0xFFu);
+            }
+        }
+        std::vector<uint8_t> dst((size_t) np * g.k, 0xA5);
+        map_tpc_plane(src.data(), g.n, g.k, dst.data());
+        uint64_t bad = 0;
+        for (uint32_t kk = 0; kk < g.k; ++kk) {
+            for (uint32_t r = 0; r < np; ++r) {
+                uint8_t want = 0;
+                if (r < g.n) {
+                    const uint32_t loc = r % 256u;
+                    const uint32_t pos = (r / 256u) * 256u + tpc_row_position(loc);
+                    // read the source row r at column kk
+                    want = src[(size_t) r * g.k + kk];
+                    const uint8_t got = dst[(size_t) kk * np + pos];
+                    if (got != want) {
+                        ++bad;
+                    }
+                } else {
+                    // pad rows: every position of the block is zero
+                    const uint32_t loc = r % 256u;
+                    const uint32_t pos = (r / 256u) * 256u + tpc_row_position(loc);
+                    if (dst[(size_t) kk * np + pos] != 0) {
+                        ++bad;
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(bad, 0u) << "n=" << g.n << " k=" << g.k;
+        // and the inverse: each (kk, plane position) holds its one source byte
+        for (uint32_t kk = 0; kk < g.k; ++kk) {
+            for (uint32_t r = 0; r < g.n; ++r) {
+                const uint32_t loc = r % 256u;
+                const uint32_t pos = (r / 256u) * 256u + tpc_row_position(loc);
+                EXPECT_EQ(dst[(size_t) kk * np + pos], src[(size_t) r * g.k + kk]);
+            }
+        }
+    }
 }

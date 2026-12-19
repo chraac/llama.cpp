@@ -76,6 +76,11 @@ set(WORD_BUDGETS
     "fp8_quant_f32             53"
     "fp8_quant_dyn_f32         57"
     "fp8_epilogue_f32          27"
+    # h1404: the FP8 E4M3 TPC decode GEMV (lanes over rows, 256-row item, k
+    # unrolled by 8 into four fp32 accumulators). Derived 2026-12-19 from the
+    # built tpcasm (tpc-clang 2.7.33): the k loop .LBB0_6 is 34 cw (8
+    # ld_tnsr + 8 ld_g + 8 mac.f8_143 per 8 k); 29 VRF / 0 VLM / 0 SLM.
+    "gemv_f8_e4m3_lanes        34"
     "quantize_q8_1_pack        843"
 
     # h1234: the same PACK=1 body plus the plane-scale splice (one f32 shuffle

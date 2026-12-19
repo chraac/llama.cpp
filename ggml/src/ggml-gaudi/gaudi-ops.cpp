@@ -4376,19 +4376,22 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
     }
 
     // -- all pure guards passed: scratch slots are the first side effect -----
+    // h1404: n_tok == 1 with a TPC plane takes the TPC fp8 GEMV body (no MME C
+    // plane, no epilogue); every other case keeps the h1403 MME path.
+    const bool tpc_gemv   = (n_tok == 1) && (pv.tpc_plane_va != 0);
     const size_t a_bytes  = (size_t) k * (size_t) n_tok;  // 1 B/element fp8_143
-    const size_t c_bytes  = (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u;
+    const size_t c_bytes  = tpc_gemv ? 0u : (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u;
     const size_t p_bytes  = (size_t) fp8::kAmaxPartials * sizeof(float);
     const size_t xs_bytes = 256u;
     const uint64_t a_va   = l.scratch_slot(fp8::kScratchASlot, a_bytes);
-    const uint64_t c_va   = l.scratch_slot(fp8::kScratchCSlot, c_bytes);
+    const uint64_t c_va   = tpc_gemv ? 0u : l.scratch_slot(fp8::kScratchCSlot, c_bytes);
     uint64_t       p_va   = 0;
     uint64_t       xs_va  = 0;
     if (dyn) {
         p_va  = l.scratch_slot(fp8::kScratchPartialSlot, p_bytes);
         xs_va = l.scratch_slot(fp8::kScratchXScaleSlot, xs_bytes);
     }
-    if (a_va == 0 || c_va == 0 || (dyn && (p_va == 0 || xs_va == 0))) {
+    if (a_va == 0 || (!tpc_gemv && c_va == 0) || (dyn && (p_va == 0 || xs_va == 0))) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: scratch slots unavailable\n");
         return false;
     }
@@ -4468,6 +4471,71 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
         d.tensors[4]        = fp8_tensor_view(dst_va, n, n_tok, 4);
         return d;
     };
+
+    if (tpc_gemv) {
+        // h1404: one-token decode on the TPC fp8 GEMV body (lanes over rows,
+        // 256-row items, N-fastest 4-way-interleaved plane). Own pass (h1357):
+        // flush before and after, arena reserved for amax(dyn) + quant + GEMV.
+        if (l.flush_pass() != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: pass flush before the claim "
+                           "failed\n");
+            return false;
+        }
+        const uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * (dyn ? 3u : 2u);
+        if (l.ensure_batch_arena(need) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: arena reservation failed "
+                           "(need %llu B)\n", (unsigned long long) need);
+            return false;
+        }
+        if (dyn) {
+            gaudi_launch_desc d = build_amax();
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: amax launch failed\n");
+                return false;
+            }
+        }
+        {
+            gaudi_launch_desc d = build_quant();
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: activation quant launch "
+                               "failed\n");
+                return false;
+            }
+        }
+        {
+            const uint32_t    np = fp8::tpc_padded_rows(n);
+            gaudi_launch_desc d  = {};
+            d.kernel_name        = "ggml_gemv_f8_e4m3_lanes";
+            d.index_space[0]     = np / 256u;
+            d.index_space[1]     = 1;
+            d.parts_hint         = fp8::kClaimParts;
+            d.n_tok              = 1;
+            d.n_inputs           = 5;
+            d.n_outputs          = 1;
+            d.tensors[0]         = fp8_tensor_view(a_va, k, 1, 1);
+            d.tensors[1]         = fp8_tensor_view(pv.tpc_plane_va, np, k, 1);
+            d.tensors[2]         = fp8_tensor_view(ws_va, sa_scalar ? 1u : n, 0, 4);
+            d.tensors[3]         = fp8_tensor_view(pv.row_mult_va, n, 0, 4);
+            d.tensors[4]         = fp8_tensor_view(dyn ? xs_va : xs_tensor_va, 1, 0, 4);
+            d.tensors[5]         = fp8_tensor_view(dst_va, n, 1, 4);
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: launch failed\n");
+                return false;
+            }
+        }
+        if (l.flush_pass() != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: pass flush failed\n");
+            return false;
+        }
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 GEMV ENGAGED %s (N=%u K=%u n_tok=1, "
+                          "A 0x%llx B 0x%llx, scale %s/%s, %u/%u rows remapped)\n",
+                          dst->name, n, k, (unsigned long long) a_va,
+                          (unsigned long long) pv.tpc_plane_va, sa_scalar ? "scalar" : "per-channel",
+                          dyn ? "dynamic amax/240" : "input_scale", pv.remapped_rows, n);
+        }
+        return true;
+    }
 
     if (merged) {
         // h1357: the claimed op gets a pass of its own.
