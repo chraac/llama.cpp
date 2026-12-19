@@ -59,6 +59,12 @@
 namespace {
 
 using ggml::gaudi::kKxnAutoMinTok;
+using ggml::gaudi::kKxnStripRowsHalf;
+using ggml::gaudi::kKxnStripScratchASlot;
+using ggml::gaudi::kKxnStripScratchB1Slot;
+using ggml::gaudi::kKxnStripScratchBSlot;
+using ggml::gaudi::kKxnStripScratchC1Slot;
+using ggml::gaudi::kKxnStripScratchCSlot;
 using ggml::gaudi::kxn_claim_guards;
 using ggml::gaudi::kxn_guard_inputs;
 using ggml::gaudi::kxn_mode;
@@ -301,6 +307,60 @@ TEST(GaudiKxnStrip, DecomposeRefusesBadRowsOrWidth) {
     }
 }
 
+// h1400: the "half" sentinel decomposes into two equal n/2 strips, valid only
+// when n % 1024 == 0 (n/2 must be a 512-row blk128 plane base, which also
+// implies the 128-row strip multiple). Ineligible n refuses and clears `out`.
+TEST(GaudiKxnStrip, DecomposeHalfTwoEqualStrips) {
+    std::vector<kxn_strip> s;
+    ASSERT_TRUE(kxn_strip_decompose(17408, kKxnStripRowsHalf, s));
+    ASSERT_EQ(s.size(), 2u);
+    EXPECT_EQ(s[0].row0, 0u);
+    EXPECT_EQ(s[0].rows, 8704u);
+    EXPECT_EQ(s[1].row0, 8704u);
+    EXPECT_EQ(s[1].rows, 8704u);
+
+    ASSERT_TRUE(kxn_strip_decompose(5120, kKxnStripRowsHalf, s));
+    ASSERT_EQ(s.size(), 2u);
+    EXPECT_EQ(s[0].row0, 0u);
+    EXPECT_EQ(s[0].rows, 2560u);
+    EXPECT_EQ(s[1].row0, 2560u);
+    EXPECT_EQ(s[1].rows, 2560u);
+
+    ASSERT_TRUE(kxn_strip_decompose(1024, kKxnStripRowsHalf, s));
+    ASSERT_EQ(s.size(), 2u);
+    EXPECT_EQ(s[0].row0, 0u);
+    EXPECT_EQ(s[0].rows, 512u);
+    EXPECT_EQ(s[1].row0, 512u);
+    EXPECT_EQ(s[1].rows, 512u);
+
+    // n % 1024 != 0: 1536 (n/2 = 768, not a 512-row base), 512, 2688, 3968,
+    // 16896, 640 all refuse and clear the output.
+    s.push_back({ 1, 2 });
+    for (uint32_t n : { 512u, 640u, 1536u, 2688u, 3968u, 16896u }) {
+        EXPECT_FALSE(kxn_strip_decompose(n, kKxnStripRowsHalf, s)) << "n " << n << " must be refused";
+        EXPECT_TRUE(s.empty()) << "n " << n << " must clear the output";
+        s.push_back({ 1, 2 });
+    }
+    // Not even a 128-row multiple.
+    s.push_back({ 1, 2 });
+    EXPECT_FALSE(kxn_strip_decompose(100, kKxnStripRowsHalf, s));
+    EXPECT_TRUE(s.empty());
+    EXPECT_FALSE(kxn_strip_decompose(0, kKxnStripRowsHalf, s));
+    EXPECT_TRUE(s.empty());
+}
+
+// h1400: the pair path's extra scratch tags are distinct from the single-strip
+// slots (a collision would alias the two strips' B/C planes).
+TEST(GaudiKxnStrip, PairScratchSlotsAreDistinct) {
+    const uint32_t slots[] = { kKxnStripScratchASlot, kKxnStripScratchBSlot, kKxnStripScratchCSlot,
+                               kKxnStripScratchB1Slot, kKxnStripScratchC1Slot };
+    for (size_t i = 0; i < 5; i++) {
+        for (size_t j = i + 1; j < 5; j++) {
+            EXPECT_NE(slots[i], slots[j]) << "scratch slots " << i << " and " << j << " collide";
+        }
+    }
+}
+
 // 2. Guard order, one flag off at a time.
 TEST(GaudiKxnStrip, GuardFunctionRefusesEachGuardByName) {
     const kxn_guard_inputs base = base_guards();
@@ -449,6 +509,31 @@ TEST(GaudiKxnStrip, KnobStripRowsDefaultAndParse) {
         << "the strip width must be a constructor read, not a per-dispatch env lookup";
     ops_knobs::instance().reset();
     EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 512u);
+    env_writer::unsetenv(name);
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 0u);
+}
+
+// h1400: the literal "half" parses to the two-equal-strip pair sentinel,
+// case-sensitively like auto/full; wrong spellings warn and fall back to the
+// full-M default, and the value is a constructor read like every other knob.
+TEST(GaudiKxnStrip, KnobStripRowsHalfSentinel) {
+    const char * name = "GGML_GAUDI_Q4_KXN_STRIP_ROWS";
+    env_writer::setenv(name, "half", 1);
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), kKxnStripRowsHalf)
+        << "exact \"half\" must select the K=2 cumulative pair sentinel";
+
+    for (const char * v : { "HALF", "Half", "half ", " half", "halves", "half512" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 0u)
+            << "\"" << v << "\" must warn and fall back to one full-M strip";
+    }
+
+    // Read once: a raw env change behind the knob table does not move the value.
+    env_writer::setenv(name, "half", 1);
+    ASSERT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), kKxnStripRowsHalf);
+    raw_env::set(name, "4096");
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), kKxnStripRowsHalf)
+        << "the strip width must be a constructor read, not a per-dispatch env lookup";
     env_writer::unsetenv(name);
     EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 0u);
 }
@@ -616,4 +701,37 @@ TEST(GaudiKxnStrip, ClaimRefusalsLeaveNoSideEffects) {
     }
 
     env_writer::unsetenv(kxn);
+}
+
+// h1400: with GGML_GAUDI_Q4_KXN_STRIP_ROWS=half, an ineligible n (n % 1024 !=
+// 0, so n/2 is not a 512-row blk128 plane base) refuses as strips_invalid
+// before any side effect, and an eligible n still refuses quietly on a
+// non-in-pass launcher (the copy / TPC fallback path).
+TEST(GaudiKxnStrip, HalfStripClaimRefusesQuietly) {
+    env_writer::unsetenv("GGML_GAUDI_Q4_KXN");
+    env_writer::unsetenv("GGML_GAUDI_MME_DT");
+    env_writer::unsetenv("GGML_GAUDI_MME_MUL_MAT");
+    env_writer::unsetenv("GGML_GAUDI_MME_IN_PASS");
+    env_writer::setenv("GGML_GAUDI_Q4_KXN", "1", 1);
+    env_writer::setenv("GGML_GAUDI_Q4_KXN_STRIP_ROWS", "half", 1);
+    ASSERT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), kKxnStripRowsHalf);
+
+    // n = 1536: n/2 = 768 is not a 512-row base -> strips_invalid refusal.
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 1536, 5120, 2);
+        recording_launcher l;
+        EXPECT_FALSE(mme_mul_mat_kxn_claim(l, t.w, t.dst, 1536, 5120, 2));
+        EXPECT_TRUE(l.quiet()) << "half ineligible refusal must leave no side effect";
+    }
+    // n = 5120: eligible two-strip decomposition, refused quietly before the
+    // scratch slots because the recording launcher is not an in-pass launcher.
+    {
+        kxn_tensors t(GGML_TYPE_Q4_0, 5120, 5120, 2);
+        recording_launcher l;
+        EXPECT_FALSE(mme_mul_mat_kxn_claim(l, t.w, t.dst, 5120, 5120, 2));
+        EXPECT_TRUE(l.quiet()) << "half eligible refusal must leave no side effect";
+    }
+
+    env_writer::unsetenv("GGML_GAUDI_Q4_KXN_STRIP_ROWS");
+    env_writer::unsetenv("GGML_GAUDI_Q4_KXN");
 }

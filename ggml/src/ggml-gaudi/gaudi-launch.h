@@ -333,6 +333,26 @@ class launcher {
     // mock) returns 0, so every non-batch path is unchanged.
     virtual int flush_pass() { return 0; }
 
+    // h1400: the K=2 cumulative ping-pong pair (mme_mul_mat_kxn_claim's "half"
+    // strip branch) queues two dequant and two store launches into ONE pass.
+    // The launcher's per-launch image-arena guard would otherwise flush a pass
+    // mid-pair when the append-only arena fills, submitting one pending MME
+    // record under an armed cumulative chain (refused by the scal pass). The
+    // pair asks for its whole reservation before it arms anything:
+    // batch_arena_op_bytes(parts) is the worst-case arena append of one TPC
+    // launch with `parts` partitions (0 when the launcher has no batch arena:
+    // the mock, stubs), and ensure_batch_arena(bytes) guarantees that much
+    // room, resetting the arena at a clean pass boundary when it is short.
+    // Defaults are inert so every non-pair path stays unchanged.
+    virtual uint64_t batch_arena_op_bytes(uint32_t parts) const {
+        (void) parts;
+        return 0;
+    }
+    virtual int ensure_batch_arena(uint64_t bytes) {
+        (void) bytes;
+        return 0;
+    }
+
     // device fd backing this launcher, or -1 when it has none (the mock).
     // gaudi-ops uses it for one-time weight repacks that need the shim's
     // alloc/copy path (the K5 lanes=rows kernel needs N-fastest weights).

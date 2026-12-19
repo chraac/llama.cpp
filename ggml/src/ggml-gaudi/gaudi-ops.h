@@ -550,7 +550,8 @@ uint64_t gaudi_arena_touch(ggml::gaudi::gaudi_arena & ar, int fd);
 
 // h1392: the Q4_0 multi-token KxN on-the-fly strip claim (GGML_GAUDI_Q4_KXN,
 // default AUTO: strips from n_tok >= 256; GGML_GAUDI_Q4_KXN_STRIP_ROWS picks
-// the width, default one full-M strip). A sibling of the static
+// the width, default one full-M strip; "half" selects the h1400 two-equal
+// strip K=2 cumulative-SOB pair pass). A sibling of the static
 // mme_mul_mat_claim, tried before it in gaudi_compute_mul_mat when the knob is
 // on. Every guard refuses before any side effect, leaving the op to fall
 // through to the copy or TPC path.

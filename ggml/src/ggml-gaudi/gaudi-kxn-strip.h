@@ -36,7 +36,13 @@
 // once): 0 / unset / "auto" / "full" is one strip over all n rows (the h1397
 // default: the single strip dominates 4096-row strips at every n_tok and
 // skips the serial pass overhead); a non-zero multiple of 512 splits at that
-// width (4096 restores the legacy 5-strip 27B decomposition).
+// width (4096 restores the legacy 5-strip 27B decomposition); the literal
+// "half" is the two-equal-strip sentinel kKxnStripRowsHalf: two strips of
+// n/2 rows run as ONE K=2 cumulative-SOB ping-pong pass (h1400; eligible only
+// when n % 1024 == 0, i.e. n/2 is a 512-row plane base — otherwise the
+// decomposition refuses as strips_invalid and the op falls through unchanged).
+// Only the "half" value takes the K=2 pair path; decimal widths keep the
+// serial K=1 strip-per-pass loop.
 // Header-only, pure, no environment reads, so the host tests exercise the exact
 // strip decomposition and the exact guard order the dispatch seam
 // (mme_mul_mat_kxn_claim in gaudi-ops.cpp) runs before any side effect.
@@ -46,6 +52,7 @@
 // serial K=1 strip pass per strip (dequant -> MME -> strip store -> flush):
 //   full width (strip_rows == 0) : one strip { row0 = 0, rows = n }
 //   strip_width W (multiple of 512): row0 = i * W, rows = min(W, n - row0)
+//   half sentinel: two strips { 0, n/2 } and { n/2, n/2 } (n % 1024 == 0)
 // Every strip must satisfy rows % 128 == 0 (the dequant body's 128-row vector
 // store) and row0 % 512 == 0 (the blk128 plane's 512-row item base), so n must
 // be a 128-row multiple (the single full-M strip is valid on that condition
@@ -64,10 +71,19 @@ inline constexpr uint32_t kKxnAutoMinTok         = 256u;   // AUTO engages the s
 // GGML_GAUDI_Q4_KXN_STRIP_ROWS=4096 selects it. The default is 0 = one
 // full-M strip (kxn_strip_decompose's strip_rows == 0).
 inline constexpr uint32_t kKxnStripRows          = 4096u;
+// h1400: GGML_GAUDI_Q4_KXN_STRIP_ROWS="half" sentinel: two equal n/2-row
+// strips run as one K=2 cumulative-SOB ping-pong pass in mme_mul_mat_kxn_claim.
+inline constexpr uint32_t kKxnStripRowsHalf      = 0xFFFFFFFFu;
 inline constexpr uint32_t kKxnStripDequantParts  = 24u;  // the dequant body fills all 24 TPCs
 inline constexpr uint32_t kKxnStripScratchASlot  = 20u;  // A f32->f16, {K, n_tok}
-inline constexpr uint32_t kKxnStripScratchBSlot  = 21u;  // one strip's f16 B, {rows, K}
-inline constexpr uint32_t kKxnStripScratchCSlot  = 22u;  // one strip's fp16 C, {rows, n_tok}
+inline constexpr uint32_t kKxnStripScratchBSlot  = 21u;  // strip 0's f16 B, {rows, K}
+inline constexpr uint32_t kKxnStripScratchCSlot  = 22u;  // strip 0's fp16 C, {rows, n_tok}
+inline constexpr uint32_t kKxnStripScratchB1Slot = 23u;  // h1400: half-pair strip 1's f16 B
+inline constexpr uint32_t kKxnStripScratchC1Slot = 24u;  // h1400: half-pair strip 1's fp16 C
+// The K=2 cumulative pair's two QMAN CB-pair offsets inside the fixed 4 KiB
+// slot-3 allocation (record 0 at the default 0x820, record 1 at 0x100).
+inline constexpr uint32_t kKxnStripPairRec0CbOffset = 0x820u;
+inline constexpr uint32_t kKxnStripPairRec1CbOffset = 0x100u;
 
 // h1392: the GGML_GAUDI_Q4_KXN three-state mode (see the header comment).
 enum class kxn_mode : uint8_t { off, auto_, force };
@@ -91,9 +107,12 @@ struct kxn_strip {
 
 // Decompose n output rows into strips of width `strip_rows` plus a tail of
 // n % strip_rows when nonzero. strip_rows == 0 means NO split: one strip
-// {0, n}. A non-zero strip_rows must be a multiple of 512. Refused (returns
-// false and leaves `out` empty) unless n > 0, n % 128 == 0, and every strip's
-// rows % 128 == 0 and row0 % 512 == 0.
+// {0, n}. strip_rows == kKxnStripRowsHalf means TWO equal strips of n/2 rows
+// ({0, n/2} and {n/2, n/2}); it is valid only when n % 1024 == 0 (so both the
+// 512-row plane base row0 and the 128-row strip multiple hold). Otherwise a
+// non-zero strip_rows must be a multiple of 512. Refused (returns false and
+// leaves `out` empty) unless n > 0, n % 128 == 0, and every strip's rows % 128
+// == 0 and row0 % 512 == 0.
 inline bool kxn_strip_decompose(uint32_t n, uint32_t strip_rows, std::vector<kxn_strip> & out) {
     out.clear();
     if (n == 0 || (n % 128u) != 0) {
@@ -101,6 +120,15 @@ inline bool kxn_strip_decompose(uint32_t n, uint32_t strip_rows, std::vector<kxn
     }
     if (strip_rows == 0) {
         out.push_back({ 0u, n });
+        return true;
+    }
+    if (strip_rows == kKxnStripRowsHalf) {
+        if ((n % 1024u) != 0) {
+            return false;
+        }
+        const uint32_t half = n / 2u;
+        out.push_back({ 0u, half });
+        out.push_back({ half, half });
         return true;
     }
     if ((strip_rows % 512u) != 0) {

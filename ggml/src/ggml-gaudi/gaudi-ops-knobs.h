@@ -22,9 +22,11 @@
 // kxn_mode in gaudi-kxn-strip.h: unset/empty/"auto" = auto, "0" = off, any
 // other non-empty value = force.
 // GGML_GAUDI_Q4_KXN_STRIP_ROWS is the strip width (uint32_t): unset/empty/
-// "auto"/"full"/"0" = 0 (one strip over all n rows, the h1397 default); a
-// positive decimal multiple of 512 = that strip width (4096 restores the
-// legacy split); anything else warns once and falls back to 0.
+// "auto"/"full"/"0" = 0 (one strip over all n rows, the h1397 default); the
+// literal "half" = kKxnStripRowsHalf (two equal n/2 strips run as one K=2
+// cumulative-SOB pair pass, h1400); a positive decimal multiple of 512 = that
+// strip width (4096 restores the legacy split); anything else warns once and
+// falls back to 0.
 // Strings are the environment's pointers (stable for the process lifetime).
 
 #include "gaudi-d4-kernel-name.h"  // d4_pair_kernel_name, copy_packed_kernel_name, the xd predicates
@@ -157,9 +159,10 @@ class ops_knobs {
     bool             q4_kxn() const { return q4_kxn_mode_ != kxn_mode::off; }
     // h1397: the strip width for the KxN strip route. 0 is one full-M strip
     // (the default: the single strip dominates 4096-row strips at every
-    // n_tok); a value W > 0 (a multiple of 512) splits the weight rows into
-    // W-row strips (4096 restores the legacy split). Read once in the
-    // constructor; the dispatch seam reads only this member.
+    // n_tok); kKxnStripRowsHalf ("half", h1400) is the two-equal-strip K=2
+    // cumulative pair; a value W > 0 (a multiple of 512) splits the weight
+    // rows into W-row strips (4096 restores the legacy split). Read once in
+    // the constructor; the dispatch seam reads only this member.
     uint32_t         q4_kxn_strip_rows() const { return q4_kxn_strip_rows_; }
     const char *     gemv_sp_kernel() const { return gemv_sp_kernel_; }
     bool             cpy_packed() const { return cpy_packed_; }
@@ -365,8 +368,9 @@ class ops_knobs {
                                                                                         : kxn_mode::force;
         }
         // h1397: Q4_KXN_STRIP_ROWS: unset/empty/"auto"/"full"/"0" is 0 (one
-        // full-M strip, the default); a positive decimal multiple of 512 is
-        // that strip width; anything else warns once and falls back to 0.
+        // full-M strip, the default); the literal "half" is the h1400 two-equal
+        // strip K=2 pair sentinel; a positive decimal multiple of 512 is that
+        // strip width; anything else warns once and falls back to 0.
         q4_kxn_strip_rows_ = kxn_strip_rows_from(str("GGML_GAUDI_Q4_KXN_STRIP_ROWS"));
         gemv_sp_kernel_ = str("GGML_GAUDI_GEMV_SP_KERNEL");
         {
@@ -407,6 +411,10 @@ class ops_knobs {
         if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0 || std::strcmp(v, "full") == 0) {
             return 0u;
         }
+        // h1400: two equal strips (K=2 cumulative pair); case-sensitive like auto/full.
+        if (std::strcmp(v, "half") == 0) {
+            return kKxnStripRowsHalf;
+        }
         bool digits = true;
         for (const char * p = v; *p != '\0'; ++p) {
             if (*p < '0' || *p > '9') {
@@ -424,7 +432,7 @@ class ops_knobs {
         }
         if (!digits || val > 0xFFFFFFFFull || (val != 0 && (val % 512ull) != 0)) {
             GGML_LOG_WARN("ggml-gaudi: kxn: GGML_GAUDI_Q4_KXN_STRIP_ROWS=\"%s\" is not a multiple of "
-                          "512 (or full/auto/0); falling back to one full-M strip\n", v);
+                          "512 (or full/auto/0/half); falling back to one full-M strip\n", v);
             return 0u;
         }
         return (uint32_t) val;

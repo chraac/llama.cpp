@@ -277,6 +277,19 @@ TEST(GaudiLaunchBuild, FlushPassDefaultIsAnInertZero) {
     EXPECT_EQ(l.flush_pass(), 0) << "the default flush must stay side-effect free";
 }
 
+// h1400: the K=2 cumulative pair's arena reservation hooks. A launcher with
+// no batch arena (the mock, this inert one) must answer zero bytes per op and
+// accept any reservation, so the pair path is unchanged where it does not
+// implement them.
+TEST(GaudiLaunchBuild, BatchArenaReservationDefaultsAreInert) {
+    inert_launcher l;
+    EXPECT_EQ(l.batch_arena_op_bytes(0), 0u);
+    EXPECT_EQ(l.batch_arena_op_bytes(1), 0u);
+    EXPECT_EQ(l.batch_arena_op_bytes(24), 0u);
+    EXPECT_EQ(l.ensure_batch_arena(0), 0);
+    EXPECT_EQ(l.ensure_batch_arena(1ull << 30), 0) << "an absent arena never refuses";
+}
+
 // The kernel .text upload is the one LIN_DMA a launch path is not allowed to
 // confuse with the CB staging copy; identify it by the ELF's text size so the
 // staging assertion stays exact as the image is packed smaller (GGML_GAUDI_
@@ -2634,6 +2647,39 @@ TEST(GaudiLaunchDesc, ViewSpanBytesRespectStrides) {
     w.strides[0]        = 2;
     w.strides[1]        = 8;
     EXPECT_EQ(gaudi_view_span_bytes(w), (uint64_t) 22 + 1u);
+}
+
+// h1400: the real launcher's batch-arena reservation hooks report the same
+// worst-case per-launch append the auto-flush guard in launch() uses
+// (parts * 0x2000 + 8 * 0x2000 + 64 KiB), and are inert when the image arena
+// is off. Only the formula and the no-arena answer are pinned here; the
+// arena-reset branch needs a real batch session with a nearly full arena.
+TEST_F(HlthunkLauncherTest, BatchArenaReservationBytesMatchTheAutoFlushGuard) {
+    env_writer::setenv("GGML_GAUDI_BATCH", "1", 1);
+    env_writer::unsetenv("GGML_GAUDI_IMG_ARENA");
+    {
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        const uint64_t base  = 8ull * 0x2000ull + (64ull << 10);
+        const uint64_t op24  = 24ull * 0x2000ull + base;
+        const uint64_t op1   = 1ull * 0x2000ull + base;
+        EXPECT_EQ(l->batch_arena_op_bytes(24), op24);
+        EXPECT_EQ(l->batch_arena_op_bytes(1), op1);
+        EXPECT_EQ(l->ensure_batch_arena(0), 0);
+        // The pair path's reservation is 2 dequant + 2 store launches.
+        const uint64_t pair_need = 2ull * (l->batch_arena_op_bytes(24) + l->batch_arena_op_bytes(1));
+        EXPECT_EQ(pair_need, 2ull * (op24 + op1));
+        EXPECT_LT(pair_need, 1ull << 20) << "the pair's reservation must fit an empty arena";
+    }
+    env_writer::setenv("GGML_GAUDI_IMG_ARENA", "0", 1);
+    {
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        EXPECT_EQ(l->batch_arena_op_bytes(24), 0u) << "no image arena = no reservation";
+        EXPECT_EQ(l->ensure_batch_arena(1ull << 30), 0) << "no image arena = never refuses";
+    }
+    env_writer::unsetenv("GGML_GAUDI_IMG_ARENA");
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
 }
 
 } // namespace

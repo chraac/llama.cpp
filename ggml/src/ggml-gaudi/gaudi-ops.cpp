@@ -3890,7 +3890,10 @@ static bool kxn_blk128_planes(const ggml_tensor * w, uint32_t n, uint32_t k, uin
 //            (ggml_cast_f16_to_f32, row0-aware), flush the strip's pass.
 // The strip width comes from GGML_GAUDI_Q4_KXN_STRIP_ROWS (ops_knobs, read
 // once): 0 is one full-M strip (the h1397 default), a multiple of 512 splits
-// at that width.
+// at that width (serial K=1 loop), and h1400's "half" runs two equal n/2
+// strips as one K=2 cumulative-SOB ping-pong pass (both strips' dequant + MME
+// in one pass, shared 0x401/0x400 chain, recipe offsets 0x820 / 0x100, then
+// two strip stores and one flush; requires n % 1024 == 0, else strips_invalid).
 // Every guard is checked through kxn_claim_guards BEFORE any side effect
 // (scratch slot, flush, cast, submit); a refusal falls through unchanged.
 bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
@@ -3908,8 +3911,11 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
         return false;
     }
     // h1397: the strip width knob, read once in the ops_knobs constructor (0
-    // = one full-M strip, the default; a multiple of 512 = fixed-width split).
+    // = one full-M strip, the default; a multiple of 512 = fixed-width split;
+    // h1400: kKxnStripRowsHalf = two equal n/2 strips on the K=2 cumulative
+    // ping-pong pair path, decimal widths stay on the serial loop).
     const uint32_t strip_width = ops_knobs::instance().q4_kxn_strip_rows();
+    const bool     pair_half   = strip_width == kKxnStripRowsHalf;
     const bool trace = ops_knobs::instance().claim_trace();
     const bool dt_bf16 = mme_seam_is_bf16(mme_seam_dt(), w->type);
     const ggml_tensor * x = dst->src[1];
@@ -3989,16 +3995,35 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
     const uint64_t a16_va  = l.scratch_slot(kKxnStripScratchASlot, a16_bytes);
     const uint64_t b_va    = l.scratch_slot(kKxnStripScratchBSlot, b_bytes);
     const uint64_t c_va    = l.scratch_slot(kKxnStripScratchCSlot, c_bytes);
+    // h1400: the "half" K=2 cumulative pair holds both strips' B and C planes
+    // simultaneously; every other mode keeps the single-strip slots unchanged.
+    uint64_t b1_va = 0, c1_va = 0;
     if (a16_va == 0 || b_va == 0 || c_va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: scratch slots unavailable\n");
         return false;
     }
+    if (pair_half) {
+        b1_va = l.scratch_slot(kKxnStripScratchB1Slot, b_bytes);
+        c1_va = l.scratch_slot(kKxnStripScratchC1Slot, c_bytes);
+        if (b1_va == 0 || c1_va == 0) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair scratch slots unavailable\n");
+            return false;
+        }
+    }
     if (trace) {
-        GGML_LOG_INFO(
-            "ggml-gaudi: mme-mulmat seam: strip claim %s strips %u strip_width %u max_rows %u (N=%u K=%u "
-            "n_tok=%u, Q4_0 weight %s, blk128 q 0x%llx d 0x%llx)\n",
-            dst->name, (uint32_t) strips.size(), strip_width, max_rows, n, k, n_tok, w->name,
-            (unsigned long long) q_va, (unsigned long long) d_va);
+        if (pair_half) {
+            GGML_LOG_INFO(
+                "ggml-gaudi: mme-mulmat seam: strip claim %s strips %u strip_width half (K=2 cumulative pair) "
+                "max_rows %u (N=%u K=%u n_tok=%u, Q4_0 weight %s, blk128 q 0x%llx d 0x%llx)\n",
+                dst->name, (uint32_t) strips.size(), max_rows, n, k, n_tok, w->name,
+                (unsigned long long) q_va, (unsigned long long) d_va);
+        } else {
+            GGML_LOG_INFO(
+                "ggml-gaudi: mme-mulmat seam: strip claim %s strips %u strip_width %u max_rows %u (N=%u K=%u "
+                "n_tok=%u, Q4_0 weight %s, blk128 q 0x%llx d 0x%llx)\n",
+                dst->name, (uint32_t) strips.size(), strip_width, max_rows, n, k, n_tok, w->name,
+                (unsigned long long) q_va, (unsigned long long) d_va);
+        }
     }
     // A: cast the f32 activation once, its own pass flushed before the loop
     // (the rung's mme2_cast_desc shape: parts_hint 1, one engine).
@@ -4010,10 +4035,173 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: cast pass flush failed\n");
         return false;
     }
+    if (pair_half) {
+        // h1400: the half pair puts two dequant launches (kKxnStripDequantParts
+        // partitions) and two strip stores (1 partition) into ONE pass with
+        // two pending MME records under the cumulative-SOB chain. The
+        // launcher's per-launch image-arena guard would flush a pass mid-pair
+        // when the append-only arena fills, and the scal pass refuses one MME
+        // record under an armed cumulative chain ("needs exactly 2 records"),
+        // failing real model runs. Reserve the whole pair up front here, at
+        // the clean pass boundary after the cast flush: the launcher resets
+        // the arena (device idle) when the remaining room is too short. The
+        // MME CB images live in the launcher's slot-3 scratch, not the image
+        // arena, so the four TPC launches are the whole reservation.
+        const uint64_t pair_need = 2u * ((uint64_t) l.batch_arena_op_bytes(kKxnStripDequantParts) +
+                                         l.batch_arena_op_bytes(1u));
+        if (l.ensure_batch_arena(pair_need) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair arena reservation failed "
+                           "(need %llu B, arena not at a pass boundary or reset failed)\n",
+                           (unsigned long long) pair_need);
+            return false;
+        }
+    }
     const uint32_t cast_sob32 = (uint32_t) (smsync::sob_addr(0u, gaudi_mme_sob_cast(0)) & 0xFFFFFFFFull);
     const uint32_t mme_sob32  = (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0),
                                                             gaudi_mme_sob_mme(0)) & 0xFFFFFFFFull);
     const uint64_t q_bytes    = (uint64_t) (w_pad / 512u) * B * 8192u;
+    if (pair_half) {
+        // h1400: the two equal n/2 strips run as ONE K=2 cumulative-SOB pass,
+        // exactly as the card-proven h1394 rung (gaudi-bringup.cpp
+        // rung_kxn_strip: db_pair_pass cumulative branch) wired it:
+        //   * arm the cumulative chain; both records then carry
+        //     GAUDI_MME_REQ_CUMULATIVE and share cast SOB 0x401 / MME SOB 0x400
+        //     (dequant adds +1 into 0x401 -> 24 then 48; each MME CB pair adds
+        //     +2 into 0x400 -> 2 then 4, crediting store0 / store1 in turn);
+        //   * record 0: cast signal -> dequant strip 0 into B0 -> prepare `ab`
+        //     at recipe offset 0x820 (B0/C0) -> queue;
+        //   * record 1: cast signal (same 0x401) -> dequant strip 1 into B1 ->
+        //     prepare `ab` at recipe offset 0x100 (B1/C1) -> queue;
+        //   * fence_widen + strip store 0, fence_widen + strip store 1, then
+        //     ONE pass flush for the pair.
+        if (strips.size() != 2u) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: half pair is not two strips (%u)\n",
+                           (uint32_t) strips.size());
+            return false;
+        }
+        if (!gaudi_launcher_mme_cumulative(l, /*on=*/true, /*plant=*/false)) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: cumulative chain arm refused\n");
+            return false;
+        }
+        auto dq_desc_at = [&](uint32_t row0, uint32_t rows, uint64_t b_dst) {
+            gaudi_launch_desc dq = {};
+            dq.kernel_name       = "dequant_q4_0_f16_blk128";
+            dq.index_space[0]    = (rows / 128u) * B;
+            dq.index_space[1]    = 0;
+            dq.n_inputs          = 2;
+            dq.n_outputs         = 1;
+            dq.parts_hint        = kKxnStripDequantParts;
+            // h1394: ordered by the MME cast monitors; skip the fallback wait.
+            dq.deps_declared     = true;
+            dq.tensors[0]        = { q_va + (uint64_t) (row0 / 512u) * B * 8192u,
+                                     { (uint32_t) q_bytes, 0, 0, 0, 0 }, 1, {} };
+            dq.tensors[1]        = { d_va + (uint64_t) row0 * 2u, { w_pad, B, 0, 0, 0 }, 2, {} };
+            dq.tensors[2]        = { b_dst, { rows, k, 0, 0, 0 }, 2, {} };
+            return dq;
+        };
+        std::string err;
+        // -- record 0 ----------------------------------------------------------
+        if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair strip 0 cast signal not armed\n");
+            return false;
+        }
+        if (l.launch(dq_desc_at(strips[0].row0, strips[0].rows, b_va)) != 0) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair strip 0 dequant launch failed "
+                           "(row0 %u rows %u)\n",
+                           strips[0].row0, strips[0].rows);
+            return false;
+        }
+        {
+            const mme::desc_shape    shape = { n_tok, strips[0].rows, k };
+            const mme::seam_operands ops   = { a16_va, b_va, c_va, mme_sob32, /*bind_sob=*/true };
+            gaudi_raw_dispatch       raw{};
+            if (!mme_prepare_fp16_ab(l, shape, ops, &raw, mme::desc_dtype::fp16, &err, /*fence=*/true, trace,
+                                     kKxnStripPairRec0CbOffset)) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair prepare strip 0: %s\n",
+                               err.empty() ? "(no reason)" : err.c_str());
+                return false;
+            }
+            if (!gaudi_launcher_queue_mme(l, raw)) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair queue-in-pass refused (strip 0)\n");
+                return false;
+            }
+        }
+        // -- record 1 (same shared cast SOB 0x401; own B1/C1 and 0x100 offset) --
+        if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair strip 1 cast signal not armed\n");
+            return false;
+        }
+        if (l.launch(dq_desc_at(strips[1].row0, strips[1].rows, b1_va)) != 0) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair strip 1 dequant launch failed "
+                           "(row0 %u rows %u)\n",
+                           strips[1].row0, strips[1].rows);
+            return false;
+        }
+        {
+            const mme::desc_shape    shape = { n_tok, strips[1].rows, k };
+            const mme::seam_operands ops   = { a16_va, b1_va, c1_va, mme_sob32, /*bind_sob=*/true };
+            gaudi_raw_dispatch       raw{};
+            if (!mme_prepare_fp16_ab(l, shape, ops, &raw, mme::desc_dtype::fp16, &err, /*fence=*/true, trace,
+                                     kKxnStripPairRec1CbOffset)) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair prepare strip 1: %s\n",
+                               err.empty() ? "(no reason)" : err.c_str());
+                return false;
+            }
+            if (!gaudi_launcher_queue_mme(l, raw)) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair queue-in-pass refused (strip 1)\n");
+                return false;
+            }
+        }
+        // -- two fenced strip stores, one pass flush ----------------------------
+        if (!gaudi_launcher_mme_fence_widen(l)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair widen fence not armed (strip 0)\n");
+            return false;
+        }
+        if (!desc_cast_f16_to_f32_strip(l, c_va, dst_va, strips[0].row0, strips[0].rows, n, n_tok, 1u)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair strip 0 store failed (row0 %u rows %u)\n",
+                           strips[0].row0, strips[0].rows);
+            return false;
+        }
+        if (!gaudi_launcher_mme_fence_widen(l)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair widen fence not armed (strip 1)\n");
+            return false;
+        }
+        if (!desc_cast_f16_to_f32_strip(l, c1_va, dst_va, strips[1].row0, strips[1].rows, n, n_tok, 1u)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair strip 1 store failed (row0 %u rows %u)\n",
+                           strips[1].row0, strips[1].rows);
+            return false;
+        }
+        // One pass for the pair (the rung's l->flush_pass(); identical to
+        // gaudi_launcher_strip_per_pass_flush, which is just l.flush_pass()).
+        if (l.flush_pass() != 0) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair pass flush failed\n");
+            return false;
+        }
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: strip ENGAGED %s strip 1/2 row0 %u rows %u "
+                          "(A 0x%llx B 0x%llx C 0x%llx, K=2 cumulative pair)\n",
+                          dst->name, strips[0].row0, strips[0].rows, (unsigned long long) a16_va,
+                          (unsigned long long) b_va, (unsigned long long) c_va);
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: strip ENGAGED %s strip 2/2 row0 %u rows %u "
+                          "(A 0x%llx B 0x%llx C 0x%llx, K=2 cumulative pair)\n",
+                          dst->name, strips[1].row0, strips[1].rows, (unsigned long long) a16_va,
+                          (unsigned long long) b1_va, (unsigned long long) c1_va);
+        }
+        return true;
+    }
     for (uint32_t si = 0; si < (uint32_t) strips.size(); ++si) {
         const kxn_strip & s = strips[si];
         if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {

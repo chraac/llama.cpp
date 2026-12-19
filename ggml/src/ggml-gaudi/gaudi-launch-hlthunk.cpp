@@ -2539,6 +2539,29 @@ class hlthunk_launcher final : public launcher {
     // answers 0 without touching batch_flush().
     int flush_pass() override { return batch_ ? batch_flush() : 0; }
 
+    // h1400: the K=2 cumulative pair's arena reservation (see launcher in
+    // gaudi-launch.h). Only the append-only image arena needs the guarantee;
+    // the per-pass image path and a launcher without a pass answer 0 so the
+    // pair path is unchanged there. ensure_batch_arena refuses when a pass is
+    // still open (batch_ops_ != 0: the caller must be at a pass boundary), and
+    // otherwise resets the arena (which drains pending passes and clears the
+    // L10 table, both required once the arena's offsets restart at 0).
+    uint64_t batch_arena_op_bytes(uint32_t parts) const override {
+        return batch_ && img_arena_ ? arena_op_bytes(parts) : 0;
+    }
+    int ensure_batch_arena(uint64_t bytes) override {
+        if (!batch_ || !img_arena_ || bytes == 0) {
+            return 0;
+        }
+        if ((uint64_t) arena_used_ + bytes <= (uint64_t) arena_bytes_) {
+            return 0;
+        }
+        if (batch_ops_ != 0) {
+            return -1;
+        }
+        return arena_reset() ? 0 : -1;
+    }
+
     // h1337 Item 1: the merged-program transport for the claim's MME dispatch.
     // `mme_in_pass_ready` is the cheap eligibility probe the claim asks BEFORE
     // it casts (so an ineligible launcher falls back to the shipped drain +
