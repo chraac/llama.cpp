@@ -4441,8 +4441,10 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
     auto build_epilogue = [&](bool declared) {
         gaudi_launch_desc d = {};
         d.kernel_name       = "ggml_fp8_epilogue_f32";
-        d.index_space[0]    = ((n + 127u) / 128u) * ((n_tok + fp8::kEpilogueTokenBlock - 1u) /
-                                                      fp8::kEpilogueTokenBlock);
+        // h1403 (W8): one work item per 128-channel block (the kernel loops
+        // every token of the block, so the per-channel scale is loaded once
+        // and the index space is nb, not nb * token blocks).
+        d.index_space[0]    = (n + fp8::kEpilogueChannelBlock - 1u) / fp8::kEpilogueChannelBlock;
         d.index_space[1]    = 1;
         d.n_inputs          = 4;
         d.n_outputs         = 1;

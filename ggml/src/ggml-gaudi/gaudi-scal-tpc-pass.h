@@ -277,6 +277,12 @@ struct scal_pass_mme {
     mme_mon  mon[mme_max_mon] = {};
     uint32_t n_mon            = 0;
     bool     arm_due          = false;  // submit the one-time arming program before this pass
+    // h1403 (W8): bitmask of mon[] entries the one-time arming program must
+    // (re)write; 0 = every entry (the pre-change behaviour, byte for byte).
+    // A fan-out record re-arms on a geometry change with only the changed
+    // groups (plus the reset writes), so a shape switch costs one small
+    // program instead of the whole monitor set.
+    uint32_t mon_arm_mask     = 0;
 };
 
 // h1391 gap B: build one record's scal_pass_mme from its queued L10 record

@@ -652,6 +652,7 @@ constexpr uint32_t GAUDI_MME_REQ_KNOWN_MASK    = GAUDI_MME_REQ_CAST_MONITORS | G
 constexpr uint32_t gaudi_mme_fanout_mon_base(uint32_t g) { return 1312u + 4u * g; }
 constexpr uint32_t gaudi_mme_fanout_max_tpc    = 24u;  // enabled TPC indices 0..23
 constexpr uint32_t gaudi_mme_fanout_group      = 4u;   // max writes per monitor (wr_num 2 bits)
+constexpr uint32_t gaudi_mme_fanout_max_groups = gaudi_mme_fanout_max_tpc / gaudi_mme_fanout_group;  // 6
 // CP_FENCE3_RDATA[4] of TPC tpc_index's QMAN: the register a TPC descriptor's
 // packet_fence{id 3} compares and the monitor payload writes. TPC0 is
 // 0x1000007ffc00a2dc (the shipped single-part widen's payload); each dcore is

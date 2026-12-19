@@ -64,6 +64,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -3675,6 +3676,11 @@ class hlthunk_launcher final : public launcher {
     bool                  mme_fence_fanout_done_    = false;
     std::vector<uint8_t>  mme_fence_tpcs_;
     std::vector<uint8_t>  mme_fanout_armed_tpcs_;
+    // h1403 (W8): the configured destination count per fan-out group index
+    // (0 = not configured). A group's destinations are fixed by its position
+    // (TPCs 4g..4g+3); only the count (wr_num) changes with the geometry, so a
+    // group whose required count matches its configured count needs no rewrite.
+    std::array<uint8_t, gaudi_mme_fanout_max_groups> mme_fanout_group_cnt_{};
     std::unordered_set<uint32_t> mme_monitors_armed_;
     // h1391: the last L10 MME-store refusal name logged, so a refused graph
     // names itself once instead of once per token.
@@ -7858,20 +7864,39 @@ class hlthunk_launcher final : public launcher {
                 const bool fanout =
                     !cumulative && (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_TPC_FANOUT) != 0u;
                 if (fanout) {
-                    // h1403 (W8): the fan-out monitors must be re-configured
-                    // whenever the epilogue's destination set changes (their
-                    // payload banks are written once per id). Re-arm on a
-                    // geometry change or when an armed id was never scoped.
-                    bool need = mme_fanout_armed_tpcs_ != pass_cache_mme_cur_[ri].fence_tpc;
-                    if (!need) {
-                        for (uint32_t mi = 0; mi < m.n_mon; mi++) {
-                            if (m.mon[mi].arm_word != 0u && mme_monitors_armed_.count(m.mon[mi].id) == 0) {
-                                need = true;
-                                break;
+                    // h1403 (W8): the fan-out monitors are configured once per
+                    // armed id and re-configured only when their destination
+                    // geometry changes. Build the mask of mon[] entries that
+                    // need (re)writing: the cast monitors if never armed, and
+                    // every fan-out group whose required count differs from the
+                    // count it was last configured with.
+                    const std::vector<uint8_t> & tpcs = pass_cache_mme_cur_[ri].fence_tpc;
+                    const uint32_t               n_dst = (uint32_t) tpcs.size();
+                    const bool has_cast = (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_CAST_MONITORS) != 0u;
+                    const uint32_t fan_base = has_cast ? 2u : 0u;
+                    uint32_t   mask     = 0;
+                    for (uint32_t mi = 0; mi < m.n_mon; mi++) {
+                        if (m.mon[mi].arm_word == 0u) {
+                            continue;  // payload bank: follows its group's armed slot
+                        }
+                        if (mi < fan_base) {
+                            if (mme_monitors_armed_.count(m.mon[mi].id) == 0) {
+                                mask |= 1u << mi;
+                            }
+                            continue;
+                        }
+                        const uint32_t d = mi - fan_base;
+                        const uint32_t g = d / gaudi_mme_fanout_group;
+                        const uint32_t cnt =
+                            n_dst - d < gaudi_mme_fanout_group ? n_dst - d : gaudi_mme_fanout_group;
+                        if (g < gaudi_mme_fanout_max_groups && mme_fanout_group_cnt_[g] != cnt) {
+                            for (uint32_t j = 0; j < cnt && fan_base + d + j < m.n_mon; j++) {
+                                mask |= 1u << (fan_base + d + j);
                             }
                         }
                     }
-                    m.arm_due = need;
+                    m.mon_arm_mask = mask;
+                    m.arm_due      = mask != 0u;
                 } else {
                     for (uint32_t mi = 0; mi < m.n_mon; mi++) {
                         if (mme_monitors_armed_.count(m.mon[mi].id) == 0) {
@@ -7923,7 +7948,16 @@ class hlthunk_launcher final : public launcher {
                 }
                 if (ri < pass_cache_mme_cur_.size() &&
                     (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_TPC_FANOUT) != 0u) {
-                    mme_fanout_armed_tpcs_ = pass_cache_mme_cur_[ri].fence_tpc;
+                    const std::vector<uint8_t> & tpcs = pass_cache_mme_cur_[ri].fence_tpc;
+                    const uint32_t               n_dst = (uint32_t) tpcs.size();
+                    mme_fanout_armed_tpcs_ = tpcs;
+                    for (uint32_t d = 0; d < n_dst; d += gaudi_mme_fanout_group) {
+                        const uint32_t g = d / gaudi_mme_fanout_group;
+                        if (g < gaudi_mme_fanout_max_groups) {
+                            mme_fanout_group_cnt_[g] =
+                                (uint8_t) (n_dst - d < gaudi_mme_fanout_group ? n_dst - d : gaudi_mme_fanout_group);
+                        }
+                    }
                 }
             }
         }

@@ -2114,6 +2114,16 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
                     gj++;
                 }
             }
+            // h1403 (W8): a non-zero mask selects whole groups only (all slots
+            // of a group share the armed monitor's config write and payload
+            // banks); a group is never split across programs.
+            if (m.mon_arm_mask != 0u) {
+                const uint32_t gmask = ((1u << (gj - gi)) - 1u) << gi;
+                if ((m.mon_arm_mask & gmask) == 0u) {
+                    gi = gj;
+                    continue;
+                }
+            }
             uint32_t g_need = 0;
             for (uint32_t t = gi; t < gj; t++) {
                 g_need += (m.mon[t].arm_word != 0u ? 5u : 4u) * SCAL_PASS_LBW_WRITE_BYTES;

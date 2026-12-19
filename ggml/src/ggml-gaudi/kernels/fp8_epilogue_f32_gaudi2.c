@@ -11,31 +11,33 @@
 //   x_scale  : {1} f32       activation scale (or 1.0 when none)
 //   dst      : {N, M} f32    the ggml f32 MUL_MAT output
 //
-// Work item: one 128-channel block x one 32-token block (index space flattened
-// to nb * ntb with the channel block fastest, so consecutive items stream the
-// C and dst planes in address order). The three scale vectors load ONCE per
-// work item and combine into s_lo / s_hi; the token loop is unrolled by 4 so
-// four 128-lane bf16 loads are in flight before the converts and stores. That
-// is the h1402 epilogue falsifier's fix: the per-channel scale is no longer
-// re-read per token, and each element costs one multiply.
+// Work item: ONE 128-channel block, looping every token of the block. The
+// index space is nb = ceil(N / 128): the channel block is the item, so the
+// three scale vectors are loaded ONCE per channel block and the combined
+// per-channel scale ((w_scale * row_mult) * x_scale) stays in vector registers
+// across the whole token loop. The token loop is unrolled by 4 so four
+// 128-lane bf16 loads are in flight before the converts and stores; each token
+// is scaled by one 128-lane v_f32_mul_x2_b (a scalar pair: s_lo for lanes
+// 0..63, s_hi for 64..127) and stored as two 64-lane f32 vectors. No division
+// or modulo runs per token or per item.
 //
 // The 128-lane bf16 load is linear (h1402 probe, card bit-exact): convert with
 // SW_LINEAR gives .v1 = lanes 0..63, .v2 = lanes 64..127. Lanes past N on the
-// last channel block and tokens past M on the last block read the descriptor
-// pad value 0 and are never stored past dims[0]/dims[1]. Multiply order is
-// (w_scale * row_mult) * x_scale hoisted, then C * s -- the sim twin's host
-// reference reproduces it bit-for-bit.
+// last channel block read the descriptor pad value 0 and are clipped by the
+// tensor descriptor's dims[0]; the multiply order is (w_scale * row_mult) *
+// x_scale hoisted, then C * s -- the sim twin's host reference reproduces it
+// bit-for-bit.
 
 #include "sync_gaudi2.h"
 
 #define FP8_EPI_CHBLOCK 128
-#define FP8_EPI_TBLOCK  32
 
-#define FP8_EPI_STORE_TOKEN(m, c)                                                       \
-    do                                                                                  \
-    {                                                                                   \
-        v_f32_st_tnsr((int5) { n0, (m), 0, 0, 0 }, dst, v_f32_mul_b((c).v1, s_lo));     \
-        v_f32_st_tnsr((int5) { n0 + 64, (m), 0, 0, 0 }, dst, v_f32_mul_b((c).v2, s_hi)); \
+#define FP8_EPI_STORE_TOKEN(m, c)                                                          \
+    do                                                                                     \
+    {                                                                                      \
+        const float128 cs = v_f32_mul_x2_b((c), s_lo, s_hi);                               \
+        v_f32_st_tnsr((int5) { n0, (m), 0, 0, 0 }, dst, cs.v1);                            \
+        v_f32_st_tnsr((int5) { n0 + 64, (m), 0, 0, 0 }, dst, cs.v2);                       \
     } while (0)
 
 void main(tensor src, tensor w_scale, tensor row_mult, tensor x_scale, tensor dst,
@@ -46,29 +48,29 @@ void main(tensor src, tensor w_scale, tensor row_mult, tensor x_scale, tensor ds
     const int5 start = get_index_space_offset();
     const int5 end   = get_index_space_size() + start;
 
-    const int N  = get_dim_size(src, 0);
-    const int M  = get_dim_size(src, 1);
-    const int wd = get_dim_size(w_scale, 0);
-    const int nb  = (N + FP8_EPI_CHBLOCK - 1) / FP8_EPI_CHBLOCK;
+    const int N     = get_dim_size(src, 0);
+    const int M     = get_dim_size(src, 1);
+    const int wd    = get_dim_size(w_scale, 0);
+    const bool wsc  = (wd == 1);
 
-    const int5    z  = { 0, 0, 0, 0, 0 };
-    const float64 xs = v_f32_ld_g(gen_addr(z, x_scale));
-
-    for (int e = start[0]; e < end[0]; ++e)
+    const int5    z   = { 0, 0, 0, 0, 0 };
+    const float64 xs  = v_f32_ld_g(gen_addr(z, x_scale));
+    float64       ws0 = (float64) 0;
+    if (wsc)
     {
-        const int b  = e % nb;
-        const int tb = e / nb;
+        ws0 = v_f32_ld_g(gen_addr(z, w_scale));
+    }
+
+    for (int b = start[0]; b < end[0]; ++b)
+    {
         const int n0 = b * FP8_EPI_CHBLOCK;
-        const int m0 = tb * FP8_EPI_TBLOCK;
-        const int m1 = (m0 + FP8_EPI_TBLOCK < M) ? (m0 + FP8_EPI_TBLOCK) : M;
 
         float64 ws_lo;
         float64 ws_hi;
-        if (wd == 1)
+        if (wsc)
         {
-            const float64 ws = v_f32_ld_g(gen_addr(z, w_scale));
-            ws_lo            = ws;
-            ws_hi            = ws;
+            ws_lo = ws0;
+            ws_hi = ws0;
         }
         else
         {
@@ -81,8 +83,8 @@ void main(tensor src, tensor w_scale, tensor row_mult, tensor x_scale, tensor ds
         const float64 s_lo = v_f32_mul_b(v_f32_mul_b(ws_lo, rm_lo), xs);
         const float64 s_hi = v_f32_mul_b(v_f32_mul_b(ws_hi, rm_hi), xs);
 
-        int m = m0;
-        for (; m + 3 < m1; m += 4)
+        int m = 0;
+        for (; m + 3 < M; m += 4)
         {
             const bfloat128 b0 = v_bf16_ld_tnsr_b((int5) { n0, m, 0, 0, 0 }, src);
             const bfloat128 b1 = v_bf16_ld_tnsr_b((int5) { n0, m + 1, 0, 0, 0 }, src);
@@ -105,7 +107,7 @@ void main(tensor src, tensor w_scale, tensor row_mult, tensor x_scale, tensor ds
                 FP8_EPI_STORE_TOKEN(m + 3, c3);
             }
         }
-        for (; m < m1; ++m)
+        for (; m < M; ++m)
         {
             const float128 c0 =
                 convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5) { n0, m, 0, 0, 0 }, src), SW_LINEAR);

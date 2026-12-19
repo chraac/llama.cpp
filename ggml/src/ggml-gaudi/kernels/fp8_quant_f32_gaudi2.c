@@ -39,10 +39,13 @@ void main(tensor x, tensor x_scale, tensor a, tensor mailbox, tensor dep_idx, te
     const float64 xs  = v_f32_ld_g(gen_addr(z, x_scale));
     const float64 inv = v_f32_sel_eq_f32_b(xs, (float64) 0, (float64) 0, v_reciprocal_f32(xs));
 
+    // h1403 (W8): the flattened index is e = c*nbk + b (k-block fastest); the
+    // per-item division/modulo is hoisted to one division per partition and
+    // the loop carries (b, c) incrementally.
+    int b = start[0] % nbk;
+    int c = start[0] / nbk;
     for (int e = start[0]; e < end[0]; ++e)
     {
-        const int b  = e % nbk;
-        const int c  = e / nbk;
         const int k0 = b * FP8_QUANT_KBLOCK;
 
         float256 v;
@@ -54,5 +57,11 @@ void main(tensor x, tensor x_scale, tensor a, tensor mailbox, tensor dep_idx, te
         const minifloat256 f =
             convert_float256_to_minifloat256(v, SW_LINEAR | SW_RHNE | SW_CLIP_FP | SW_FP8_BIAS7);
         v_f8_st_tnsr((int5) { k0, c, 0, 0, 0 }, a, f);
+
+        if (++b == nbk)
+        {
+            b = 0;
+            ++c;
+        }
     }
 }

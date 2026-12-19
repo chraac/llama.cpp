@@ -377,7 +377,7 @@ inline constexpr size_t kPlaneMemoryMarginBytes = size_t(1) << 30;
 inline constexpr uint32_t kAmaxPartials         = 64u;
 inline constexpr float    kFp8MaxMagnitude      = 240.0f;
 inline constexpr float    kFp8DynamicInvMax     = 1.0f / 240.0f;
-inline constexpr uint32_t kEpilogueTokenBlock   = 32u;
+inline constexpr uint32_t kEpilogueChannelBlock = 128u;
 inline constexpr uint32_t kClaimParts           = 24u;  // TPC fan-out for amax/quant/epilogue
 
 }  // namespace fp8

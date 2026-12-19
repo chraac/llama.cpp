@@ -451,9 +451,8 @@ void test_epilogue(uint64_t N, uint64_t M, bool per_channel, const std::vector<u
     setup_ap(h, xs, 3, false);
     setup_ap(h, dst, 0, true);
     const uint64_t nb  = (N + 127) / 128;
-    const uint64_t ntb = (M + 31) / 32;
     h.out_defs.indexSpaceRank        = 5;
-    h.out_defs.indexSpaceGeometry[0] = (uint32_t) (nb * ntb);
+    h.out_defs.indexSpaceGeometry[0] = (uint32_t) nb;  // one work item per 128-channel block
     for (int d = 1; d < 5; ++d) {
         h.out_defs.indexSpaceGeometry[d] = 1;
     }

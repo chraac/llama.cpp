@@ -66,12 +66,16 @@ set(WORD_BUDGETS
     #   fp8_amax_f32       26 cw  (the 256-element max loop)
     #   fp8_quant_f32      53 cw  (one 256-element convert+store item)
     #   fp8_quant_dyn_f32  57 cw  (same + partial load / reduce / x_scale store)
-    #   fp8_epilogue_f32   26 cw  (the 4-token unrolled load/convert/store body;
-    #                              the 14-cw second loop is the <4-token tail)
+    #   fp8_epilogue_f32   27 cw  (the 4-token unrolled load/convert/mul_x2/
+    #                              store body after the h1403 channel-block
+    #                              recast: one work item per 128-channel block
+    #                              loops all tokens; was 26 cw with the old
+    #                              per-(channel,token-block) item, and the
+    #                              128-lane mul_x2 adds one word)
     "fp8_amax_f32              26"
     "fp8_quant_f32             53"
     "fp8_quant_dyn_f32         57"
-    "fp8_epilogue_f32          26"
+    "fp8_epilogue_f32          27"
     "quantize_q8_1_pack        843"
 
     # h1234: the same PACK=1 body plus the plane-scale splice (one f32 shuffle
