@@ -42,7 +42,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 # loop below.
 # h1383: do not grow closer_fused — its image size is paid per pass (10.3 KB vs
 # 5.8 KB cost 3.1 % tg256); variants (closer_fused_tailfold) get their own ELF.
-foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 gemv_q4_0_blk128shuf_xp_r256_c0x2 gemv_q4_0_blk128shuf_xp_r256_noshuf gemv_q4_0_blk128shuf_xp_r256_noact gemv_q4_0_blk128shuf_xp_r256_noact_c0x2 gemv_q4_0_blk128shuf_xp_r256_noact_bx2 gemv_q4_0_blk128shuf_xp_r256 gemv_q4_0_blk128shuf_xp_r128 gemv_q4_0_blk128shuf_xp_fq gemv_q4_0_blk128shuf_xp_fqd gemv_q4_0_blk128shuf_xp_fs gemv_q4_0_blk128shuf_xp_fr vlm_size_probe add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strided rms_norm_scale_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 ssm_conv_f32 cast_f32_to_bf16 cast_f32_to_f16 cast_f16_to_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 gated_delta_net_f32_rb16 gdn_block_f32 flash_attn_ext_f32 closer_fused closer_fused_tailfold wait_so wait_idx wait_idx_flush wait_idx_rstpref wait_nop signal signal_dual signal_retry signal_const signal_fence signal_sentinel signal_selfwitness seq_advance wait_idx_const wait_idx_const_flush reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemm_f16_wide_tok gemv_q8_0_lanes gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_q8_0_lanes_gu gemv_q8_0_lanes_gu_hoist gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_bias gemv_q4_0_bias_sp gemv_q4_0_bias_splp gemv_q4_0_bias_splp_reord gemv_q4_0_bias_splp_negbias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_c gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes gemv_q5_k_lanes_gu gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad xdrow_blk128 gated_delta_net_f32_fused dequant_pass dequant_pass_q8 mme_chain h1317_seqprobe dequant_q4_0_f16_blk128 dequant_q4_0_f16_blk128_dhoist)
+foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 gemv_q4_0_blk128shuf_xp_r256_c0x2 gemv_q4_0_blk128shuf_xp_r256_noshuf gemv_q4_0_blk128shuf_xp_r256_noact gemv_q4_0_blk128shuf_xp_r256_noact_c0x2 gemv_q4_0_blk128shuf_xp_r256_noact_bx2 gemv_q4_0_blk128shuf_xp_r256 gemv_q4_0_blk128shuf_xp_r128 gemv_q4_0_blk128shuf_xp_fq gemv_q4_0_blk128shuf_xp_fqd gemv_q4_0_blk128shuf_xp_fs gemv_q4_0_blk128shuf_xp_fr vlm_size_probe add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strided rms_norm_scale_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 ssm_conv_f32 cast_f32_to_bf16 cast_f32_to_f16 cast_f16_to_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 gated_delta_net_f32_rb16 gdn_block_f32 flash_attn_ext_f32 closer_fused closer_fused_tailfold wait_so wait_idx wait_idx_flush wait_idx_rstpref wait_nop signal signal_dual signal_retry signal_const signal_fence signal_sentinel signal_selfwitness seq_advance wait_idx_const wait_idx_const_flush reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_bf16 gemv_f16 gemv_bf16a gemv_f16a gemm_f16_wide_tok gemv_q8_0_lanes gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_q8_0_lanes_gu gemv_q8_0_lanes_gu_hoist gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_bias gemv_q4_0_bias_sp gemv_q4_0_bias_splp gemv_q4_0_bias_splp_reord gemv_q4_0_bias_splp_negbias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_c gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes gemv_q5_k_lanes_gu gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad xdrow_blk128 gated_delta_net_f32_fused dequant_pass dequant_pass_q8 mme_chain h1317_seqprobe dequant_q4_0_f16_blk128 dequant_q4_0_f16_blk128_dhoist mme_epilogue_nop mme_epilogue_widen_bf16 mme_epilogue_widen_f32 mme_epilogue_scale_bf16 mme_epilogue_scale_f32 mme_epilogue_sscale_bf16 mme_epilogue_sscale_f32)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     #
@@ -101,6 +101,10 @@ foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 ge
        # ELF, opt-in by GAUDI_DQ4B_KERNEL / GAUDI_KXN_DQ_KERNEL); same tests/
        # home as the other probe-only bodies.
        OR k STREQUAL "dequant_q4_0_f16_blk128_dhoist"
+       # h1402 Item 2: the per-output-channel scale epilogue cost probes (own
+       # ELFs under tests/, loaded by name from the widen_scale_probe rung; no
+       # glue blob, no dispatch).
+       OR k MATCHES "^mme_epilogue_"
        # h572: the TPC->MME chain probe's producer body (loaded by name from the
        # mme_chain rung; no sim test, no glue/blob entry) lives under tests/.
        OR k MATCHES "^mme_chain"
@@ -161,6 +165,12 @@ foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 ge
         # h1349 Item 1: the write-back variant includes the fused body's source
         # from the tree; the loop compiles a copy of its own file only.
         set(k_extra_flags -I${CMAKE_CURRENT_SOURCE_DIR}/..)
+    endif()
+    if(k MATCHES "^mme_epilogue_")
+        # h1402 Item 2: the epilogue probe wrappers include the shared
+        # tests/mme_epilogue_probe.h from the tree, which includes the copied
+        # sync_gaudi2.h from the build dir.
+        set(k_extra_flags -I${CMAKE_CURRENT_SOURCE_DIR}/.. -I${CMAKE_CURRENT_BINARY_DIR})
     endif()
     set(k_compile_cmd ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 ${k_extra_flags} -c ./${k}_gaudi2.c)
     if(k STREQUAL "gdn_block_f32" OR k STREQUAL "ssm_conv_f32")
@@ -2284,7 +2294,7 @@ if (TPC_OBJDUMP)
 endif()
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
-foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_f16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q4_0_bias gemv_q8_0 gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_mxfp4 gemv_q6_k gemv_q6_k_lanes_c gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32 gemm_f16_wide_tok gemv_q4_0_blk128bias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gdn_block_f32 h1213_glue_registration rms_norm_scale_f32 copy_packed_f32_sqz0probe gemv_q4_0_zp quantize_q8_1_pack_xp gemv_bf16a gemv_f16a gemv_q4_0_bias_splp ssm_conv_f32 gemv_q8_0_lanes_gu_hoist gated_delta_net_f32_rb16 gated_delta_net_f32_fused  dequant_q4_0_f16_blk128)
+foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 flash_attn_ext_f32 gemv_f32 gemv_bf16 gemv_f16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q4_0_bias gemv_q8_0 gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_mxfp4 gemv_q6_k gemv_q6_k_lanes_c gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32 gemm_f16_wide_tok gemv_q4_0_blk128bias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gdn_block_f32 h1213_glue_registration rms_norm_scale_f32 copy_packed_f32_sqz0probe gemv_q4_0_zp quantize_q8_1_pack_xp gemv_bf16a gemv_f16a gemv_q4_0_bias_splp ssm_conv_f32 gemv_q8_0_lanes_gu_hoist gated_delta_net_f32_rb16 gated_delta_net_f32_fused  dequant_q4_0_f16_blk128 epilogue_probe)
     add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue
@@ -2304,6 +2314,30 @@ foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
     # actually RUNS it. The gtest binaries were built but never registered.
     add_test(NAME sim-${t} COMMAND sim-${t})
 endforeach()
+
+# h1402 Item 2: the epilogue probe twin (tests/epilogue_probe_test.cpp) reads
+# the built probe ELFs directly (the h1364 dequant twin's direct-ELF pattern,
+# no glue blob) and compares every output element bit-for-bit against the host
+# reference. The plant arm runs the same binary with SIM_PLANT_REF=1 and must
+# fail (WILL_FAIL), proving the comparator bites.
+if (TARGET sim-epilogue_probe)
+    target_compile_definitions(sim-epilogue_probe PRIVATE
+        EPILOGUE_WIDEN_BF16_ELF="${CMAKE_CURRENT_BINARY_DIR}/mme_epilogue_widen_bf16_gaudi2.o"
+        EPILOGUE_WIDEN_F32_ELF="${CMAKE_CURRENT_BINARY_DIR}/mme_epilogue_widen_f32_gaudi2.o"
+        EPILOGUE_SCALE_BF16_ELF="${CMAKE_CURRENT_BINARY_DIR}/mme_epilogue_scale_bf16_gaudi2.o"
+        EPILOGUE_SCALE_F32_ELF="${CMAKE_CURRENT_BINARY_DIR}/mme_epilogue_scale_f32_gaudi2.o"
+        EPILOGUE_SSCALE_BF16_ELF="${CMAKE_CURRENT_BINARY_DIR}/mme_epilogue_sscale_bf16_gaudi2.o"
+        EPILOGUE_SSCALE_F32_ELF="${CMAKE_CURRENT_BINARY_DIR}/mme_epilogue_sscale_f32_gaudi2.o"
+        EPILOGUE_NOP_ELF="${CMAKE_CURRENT_BINARY_DIR}/mme_epilogue_nop_gaudi2.o")
+    add_dependencies(sim-epilogue_probe
+        mme_epilogue_nop-elf mme_epilogue_widen_bf16-elf mme_epilogue_widen_f32-elf
+        mme_epilogue_scale_bf16-elf mme_epilogue_scale_f32-elf
+        mme_epilogue_sscale_bf16-elf mme_epilogue_sscale_f32-elf)
+    add_test(NAME sim-epilogue-probe-plant COMMAND sim-epilogue_probe)
+    set_tests_properties(sim-epilogue-probe-plant PROPERTIES
+        ENVIRONMENT "SIM_PLANT_REF=1"
+        WILL_FAIL TRUE)
+endif()
 
 # h1401: the fp8_143 MME host sim twin (test-gaudi-mme-desc, built by the
 # in-container gtest loop when GGML_GAUDI_TESTS is on). Registered here so

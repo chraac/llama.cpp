@@ -90,6 +90,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <sys/mman.h>
@@ -19454,6 +19455,24 @@ static float mme_lcg(uint32_t & s) {
     return (float) ((s >> 8) & 0xFFFFu) / 32767.5f - 1.0f;
 }
 
+// h1402: GAUDI_MMEMAT_SENSE selects the B weight sense of the mme_mulmat /
+// mme_scal_carrier rungs. ""/"abt" (default) is B = [N][K] (K contiguous, the
+// production GGUF weight layout); "ab" is B = [K][N] (N contiguous). Anything
+// else is refused by name before any device work.
+static bool parse_mme_sense(const char * text, bool * ab, std::string * error) {
+    if (text == nullptr || text[0] == '\0' || mme_fp8::ascii_ieq(text, "abt")) {
+        *ab = false;
+        return true;
+    }
+    if (mme_fp8::ascii_ieq(text, "ab")) {
+        *ab = true;
+        return true;
+    }
+    *ab = false;
+    *error = std::string("GAUDI_MMEMAT_SENSE=\"") + text + "\" unsupported (valid: abt, ab)";
+    return false;
+}
+
 int rung_mme_mulmat() {
     // h1401: strict knob parse + named refusal BEFORE any launcher/device work.
     // GAUDI_MME_DT: ""/8/0x8 fp16, 9/0x9 bf16, 12/0xc fp8_143; anything else is
@@ -19471,6 +19490,14 @@ int rung_mme_mulmat() {
         printf("[MMEMAT FAIL] %s\n", c_sel.error.c_str());
         return 1;
     }
+    const char * sense_env = getenv("GAUDI_MMEMAT_SENSE");
+    bool         sense_ab  = false;
+    std::string  sense_err;
+    if (!parse_mme_sense(sense_env, &sense_ab, &sense_err)) {
+        printf("[MMEMAT FAIL] %s\n", sense_err.c_str());
+        return 1;
+    }
+    const bool skip_ref = env_u32("GAUDI_MMEMAT_SKIP_REF", 0) != 0;
     const bool fp8  = dt_sel.dt == mme_fp8::mme_dt::fp8_143;
     const bool bf16 = dt_sel.dt == mme_fp8::mme_dt::bf16;
     if (!fp8 && c_sel.c != mme_fp8::c_dtype::fp16) {
@@ -19602,11 +19629,17 @@ int rung_mme_mulmat() {
     }
     std::vector<float> ref(c_elems, 0.0f);
     uint32_t           seed = 0x9E3779B9u;
+    // h1402: logical (row, k) -> physical index; B is [N][K] for abt and [K][N]
+    // for ab (N contiguous).
+    auto a_phys = [&](uint32_t i, uint32_t k) -> size_t { return (size_t) i * K + k; };
+    auto b_phys = [&](uint32_t j, uint32_t k) -> size_t {
+        return sense_ab ? (size_t) k * N + j : (size_t) j * K + k;
+    };
 
     if (map_arm) {
         for (uint32_t i = 0; i < M; ++i) {
             for (uint32_t k = 0; k < K; ++k) {
-                enc_ab(k == i ? 1.0f : 0.0f, a_buf.data(), (size_t) i * K + k);
+                enc_ab(k == i ? 1.0f : 0.0f, a_buf.data(), a_phys(i, k));
             }
         }
         for (uint32_t j = 0; j < N; ++j) {
@@ -19621,31 +19654,43 @@ int rung_mme_mulmat() {
                 } else if (k == 15) {
                     v = j == N - 1 ? 1.0f : 0.0f;
                 }
-                enc_ab(v, b_buf.data(), (size_t) j * K + k);
+                enc_ab(v, b_buf.data(), b_phys(j, k));
             }
         }
         // exact reference: C[i][j] = B[j][i] (A is the identity)
         for (uint32_t i = 0; i < M; ++i) {
             for (uint32_t j = 0; j < N; ++j) {
-                ref[(size_t) i * N + j] = dec_ab(b_buf.data(), (size_t) j * K + i);
+                ref[(size_t) i * N + j] = dec_ab(b_buf.data(), b_phys(j, i));
             }
         }
     } else {
         for (size_t i = 0; i < a_elems; ++i) {
             enc_ab(0.5f * mme_lcg(seed), a_buf.data(), i);
         }
-        for (size_t i = 0; i < b_elems; ++i) {
-            enc_ab(0.5f * mme_lcg(seed), b_buf.data(), i);
-        }
-        printf("[MMEMAT] building the host reference GEMM (%zu outputs, K=%u)...\n", c_elems, K);
-        for (uint32_t i = 0; i < M; ++i) {
+        if (sense_ab) {
             for (uint32_t j = 0; j < N; ++j) {
-                float acc = 0.0f;
                 for (uint32_t k = 0; k < K; ++k) {
-                    acc += dec_ab(a_buf.data(), (size_t) i * K + k) *
-                           dec_ab(b_buf.data(), (size_t) j * K + k);
+                    enc_ab(0.5f * mme_lcg(seed), b_buf.data(), b_phys(j, k));
                 }
-                ref[(size_t) i * N + j] = acc;
+            }
+        } else {
+            for (size_t i = 0; i < b_elems; ++i) {
+                enc_ab(0.5f * mme_lcg(seed), b_buf.data(), i);
+            }
+        }
+        if (skip_ref) {
+            printf("[MMEMAT] host reference SKIPPED (GAUDI_MMEMAT_SKIP_REF=1): timing-only arm\n");
+        } else {
+            printf("[MMEMAT] building the host reference GEMM (%zu outputs, K=%u)...\n", c_elems, K);
+            for (uint32_t i = 0; i < M; ++i) {
+                for (uint32_t j = 0; j < N; ++j) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += dec_ab(a_buf.data(), a_phys(i, k)) *
+                               dec_ab(b_buf.data(), b_phys(j, k));
+                    }
+                    ref[(size_t) i * N + j] = acc;
+                }
             }
         }
     }
@@ -19678,7 +19723,9 @@ int rung_mme_mulmat() {
     const ggml::gaudi::mme::desc_dtype seam_dt =
         fp8 ? mme_fp8::desc_dtype_for(dt_sel.dt, c_dt)
             : (bf16 ? ggml::gaudi::mme::desc_dtype::bf16 : ggml::gaudi::mme::desc_dtype::fp16);
-    const bool ok = ggml::gaudi::mme_submit_fp16_abt(*l, shape, ops, &wall, &err, seam_dt);
+    const bool ok = sense_ab
+                        ? ggml::gaudi::mme_submit_fp16_ab(*l, shape, ops, &wall, &err, seam_dt)
+                        : ggml::gaudi::mme_submit_fp16_abt(*l, shape, ops, &wall, &err, seam_dt);
     const int  rc = ok ? 0 : 1;
     if (!ok) {
         printf("[MMEMAT %s] submit: %s (wall %llu us)\n", arm.c_str(),
@@ -19750,6 +19797,15 @@ int rung_mme_mulmat() {
 
     // read C back regardless: a stalled submit that still wrote C is a distinct
     // finding from one that wrote nothing.
+    if (skip_ref) {
+        const double gflop  = 2.0 * (double) M * (double) N * (double) K * 1e-9;
+        const double tflops = wall > 0 ? gflop / ((double) wall * 1e-6) / 1000.0 : 0.0;
+        printf("[MMEMAT TIMING] sense=%s M=%u N=%u K=%u %s fill=default status=%s wall %llu us | "
+               "%.6g GFLOP -> %.2f TFLOPS (skip_ref; %s)\n",
+               sense_ab ? "ab" : "abt", M, N, K, dt_desc, ok ? "OK" : "STALL/REFUSED",
+               (unsigned long long) wall, gflop, tflops, ok ? "retired" : "not retired");
+        return ok ? 0 : 1;
+    }
     std::vector<uint8_t> got(c_elems * c_bpe, 0);
     if (!sess.copy_d2h(got.data(), c_va, got.size())) {
         printf("[MMEMAT FAIL] C read-back\n");
@@ -20168,6 +20224,20 @@ int rung_mme_scal_carrier() {
         printf("[MCARR FAIL] %s\n", c_sel.error.c_str());
         return 1;
     }
+    const char * fp8_mode_env = getenv("GAUDI_MMEMAT_FP8_MODE");
+    const auto   m_sel        = mme_fp8::parse_fp8_mode(fp8_mode_env);
+    if (!m_sel.ok) {
+        printf("[MCARR FAIL] %s\n", m_sel.error.c_str());
+        return 1;
+    }
+    const char * sense_env = getenv("GAUDI_MMEMAT_SENSE");
+    bool         sense_ab  = false;
+    std::string  sense_err;
+    if (!parse_mme_sense(sense_env, &sense_ab, &sense_err)) {
+        printf("[MCARR FAIL] %s\n", sense_err.c_str());
+        return 1;
+    }
+    const bool skip_ref = env_u32("GAUDI_MMEMAT_SKIP_REF", 0) != 0;
     const bool fp8  = dt_sel.dt == mme_fp8::mme_dt::fp8_143;
     const bool bf16 = dt_sel.dt == mme_fp8::mme_dt::bf16;
     if (!fp8 && c_sel.c != mme_fp8::c_dtype::fp16) {
@@ -20175,7 +20245,13 @@ int rung_mme_scal_carrier() {
                fp8_c_env != nullptr ? fp8_c_env : "");
         return 1;
     }
-    const mme_fp8::c_dtype c_dt = fp8 ? c_sel.c : mme_fp8::c_dtype::fp16;
+    if (!fp8 && m_sel.mode != mme_fp8::fp8_fill_mode::default_fill) {
+        printf("[MCARR FAIL] GAUDI_MMEMAT_FP8_MODE=\"%s\" refused: only applies with GAUDI_MME_DT=12/0xc\n",
+               fp8_mode_env != nullptr ? fp8_mode_env : "");
+        return 1;
+    }
+    const mme_fp8::c_dtype       c_dt      = fp8 ? c_sel.c : mme_fp8::c_dtype::fp16;
+    const mme_fp8::fp8_fill_mode fill_mode = fp8 ? m_sel.mode : mme_fp8::fp8_fill_mode::default_fill;
 
     if (on_stub()) {
         printf("[MCARR] card-only rung: the stub has no scal runtime and no MME\n");
@@ -20226,6 +20302,19 @@ int rung_mme_scal_carrier() {
     if (fd < 0) {
         printf("[MCARR FAIL] no device — no submit made\n");
         return 1;
+    }
+    // h1402: device attestation in the launcher's own format so a carrier log
+    // proves the card (the carrier opens the fd directly, no launcher object).
+    {
+        hlthunk_hw_ip_info hw{};
+        if (hlthunk_get_hw_ip_info(fd, &hw) == 0) {
+            char card[GAUDI_HL_INFO_CARD_NAME_MAX_LEN + 1] = {};
+            memcpy(card, hw.card_name, GAUDI_HL_INFO_CARD_NAME_MAX_LEN);
+            printf("[gaudi-device] hlthunk launcher: card \"%s\", device_id 0x%x, fd %d, %.1f GiB HBM, "
+                   "SRAM %u KiB, TPC mask 0x%llx\n",
+                   card, hw.device_id, fd, (double) hw.dram_size / (1024.0 * 1024.0 * 1024.0),
+                   hw.sram_size / 1024, (unsigned long long) hw.tpc_enabled_mask_ext);
+        }
     }
     if (!gaudi_sched_arc_debug_mode_enter(fd)) {
         printf("[MCARR FAIL] debug mode — no submit made\n");
@@ -20291,6 +20380,11 @@ int rung_mme_scal_carrier() {
     const uint32_t M = env_u32("GAUDI_MMEMAT_M", 512);
     const uint32_t N = env_u32("GAUDI_MMEMAT_N", h650_ffn ? 27648u : 5120u);
     const uint32_t K = env_u32("GAUDI_MMEMAT_K", 5120);
+    if (fill_mode == mme_fp8::fp8_fill_mode::exp15 && (M < 10 || N < 10)) {
+        printf("[MCARR FAIL] GAUDI_MMEMAT_FP8_MODE=exp15 needs M>=10 and N>=10 (got M=%u N=%u) — no submit "
+               "made\n", M, N);
+        return finish(1);
+    }
 
     // h749/h1401: GAUDI_MME_DT selects the operand A/B element type — the same
     // knob (and the same enc/dec shape) rung_mme_mulmat uses. h1401 adds the
@@ -20394,57 +20488,127 @@ int rung_mme_scal_carrier() {
     }
     std::vector<float> ref(c_elems, 0.0f);
     uint32_t           seed = 0x9E3779B9u;
-    for (size_t i = 0; i < a_elems; ++i) {
-        enc_ab(0.5f * mme_lcg(seed), a_buf.data(), i);
-    }
-    for (size_t i = 0; i < b_elems; ++i) {
-        enc_ab(0.5f * mme_lcg(seed), b_buf.data(), i);
-    }
-    printf("[MCARR] building the host reference GEMM (%zu outputs, K=%u)...\n", c_elems, K);
-    if (h650_ffn) {
-        // h650: 512x27648x5120 is 72.5 G MACs -- the naive per-element fp16
-        // conversion below would spend minutes on it. Same arithmetic (fp32
-        // accumulation, k ascending, each f16 operand converted once), spread
-        // over the M rows: results are identical per output, no semantic drift.
-        std::vector<float> af(a_elems), bf(b_elems);
-        for (size_t i = 0; i < a_elems; ++i) af[i] = dec_ab(a_buf.data(), i);
-        for (size_t i = 0; i < b_elems; ++i) bf[i] = dec_ab(b_buf.data(), i);
-        unsigned nt = std::thread::hardware_concurrency();
-        if (nt == 0) nt = 4;
-        nt = std::min<unsigned>(nt, 32u);
-        nt = std::min<unsigned>(nt, M);
-        auto part = [&](uint32_t i0, uint32_t i1) {
-            for (uint32_t i = i0; i < i1; ++i) {
-                const float * ar  = &af[(size_t) i * K];
-                float *       out = &ref[(size_t) i * N];
-                for (uint32_t j = 0; j < N; ++j) {
-                    const float * br  = &bf[(size_t) j * K];
-                    float         acc = 0.0f;
-                    for (uint32_t k = 0; k < K; ++k) acc += ar[k] * br[k];
-                    out[j] = acc;
-                }
+    // h1402: logical (row, k) -> physical element index. A is [M][K] row-major
+    // in both senses; B is [N][K] (K contiguous) for abt and [K][N] (N
+    // contiguous) for ab. The default (abt, default fill) is byte-identical to
+    // pre-h1402.
+    auto a_phys = [&](uint32_t i, uint32_t k) -> size_t { return (size_t) i * K + k; };
+    auto b_phys = [&](uint32_t j, uint32_t k) -> size_t {
+        return sense_ab ? (size_t) k * N + j : (size_t) j * K + k;
+    };
+    static const uint8_t exp15_codes[8] = { 0x78, 0x79, 0x7E, 0x7F, 0xF8, 0xF9, 0xFE, 0xFF };
+    auto gen_safe_code = [&]() -> uint8_t {
+        // uniform over all 240 finite fp8_143 codes: magnitudes 0x00..0x77
+        // (zero, subnormals, all normals to 240) x both signs.
+        const float u = mme_lcg(seed);  // [-1, 1)
+        uint32_t    r = (uint32_t) ((u + 1.0f) * 0.5f * 240.0f);
+        if (r >= 240u) r = 239u;
+        return (uint8_t) ((r >= 120u ? 0x80u : 0x00u) | (r % 120u));
+    };
+    auto pattern_code = [&](uint32_t row, uint32_t k, bool is_a) -> uint8_t {
+        switch (fill_mode) {
+            case mme_fp8::fp8_fill_mode::safe:
+                return gen_safe_code();
+            case mme_fp8::fp8_fill_mode::exp15: {
+                // rows 0..7: exp-15 code at k=0, 1.0 (0x38) elsewhere; row 8:
+                // zero at k=0 (the x*0 -> NaN trap); rows >= 9 all 1.0 (safe).
+                if (row < 8) return k == 0 ? exp15_codes[row] : (uint8_t) 0x38;
+                if (row == 8) return k == 0 ? (uint8_t) 0x00 : (uint8_t) 0x38;
+                return 0x38;
             }
-        };
-        std::vector<std::thread> th;
-        th.reserve(nt);
-        for (unsigned t = 0; t < nt; ++t) {
-            const uint32_t i0 = (uint32_t) ((uint64_t) M * t / nt);
-            const uint32_t i1 = (uint32_t) ((uint64_t) M * (t + 1) / nt);
-            th.emplace_back(part, i0, i1);
+            case mme_fp8::fp8_fill_mode::fullscale:
+            case mme_fp8::fp8_fill_mode::fullscale_div16:
+            case mme_fp8::fp8_fill_mode::fullscale_div256: {
+                const uint8_t pos = fill_mode == mme_fp8::fp8_fill_mode::fullscale       ? 0x77  // +240
+                                  : fill_mode == mme_fp8::fp8_fill_mode::fullscale_div16 ? 0x57  // +15
+                                                                                         : 0x37; // +0.9375
+                return (is_a && (row & 1u)) ? (uint8_t) (pos | 0x80u) : pos;
+            }
+            default:
+                return 0x00;
         }
-        for (auto & x : th) x.join();
-        printf("[MCARR] h650 reference done (%u threads over %u rows)\n", nt, M);
-    } else {
+    };
+    if (fp8 && fill_mode != mme_fp8::fp8_fill_mode::default_fill) {
         for (uint32_t i = 0; i < M; ++i) {
+            for (uint32_t k = 0; k < K; ++k) a_buf[a_phys(i, k)] = pattern_code(i, k, true);
+        }
+        for (uint32_t j = 0; j < N; ++j) {
+            for (uint32_t k = 0; k < K; ++k) b_buf[b_phys(j, k)] = pattern_code(j, k, false);
+        }
+    } else {
+        for (size_t i = 0; i < a_elems; ++i) {
+            enc_ab(0.5f * mme_lcg(seed), a_buf.data(), i);
+        }
+        if (sense_ab) {
             for (uint32_t j = 0; j < N; ++j) {
-                float acc = 0.0f;
                 for (uint32_t k = 0; k < K; ++k) {
-                    acc += dec_ab(a_buf.data(), (size_t) i * K + k) *
-                           dec_ab(b_buf.data(), (size_t) j * K + k);
+                    enc_ab(0.5f * mme_lcg(seed), b_buf.data(), b_phys(j, k));
                 }
-                ref[(size_t) i * N + j] = acc;
+            }
+        } else {
+            for (size_t i = 0; i < b_elems; ++i) {
+                enc_ab(0.5f * mme_lcg(seed), b_buf.data(), i);
             }
         }
+    }
+    if (!skip_ref) {
+        printf("[MCARR] building the host reference GEMM (%zu outputs, K=%u)...\n", c_elems, K);
+        if (h650_ffn || fp8) {
+            // h650/h1402: the fp8 default shape and the 27B shapes are too big
+            // for the naive per-element decode loop. Same arithmetic (fp32
+            // accumulation, k ascending, each operand converted once), spread
+            // over the M rows: results are identical per output, no semantic
+            // drift.
+            std::vector<float> af(a_elems), bf(b_elems);
+            for (uint32_t i = 0; i < M; ++i) {
+                for (uint32_t k = 0; k < K; ++k) af[a_phys(i, k)] = dec_ab(a_buf.data(), a_phys(i, k));
+            }
+            for (uint32_t j = 0; j < N; ++j) {
+                for (uint32_t k = 0; k < K; ++k) bf[(size_t) j * K + k] = dec_ab(b_buf.data(), b_phys(j, k));
+            }
+            unsigned nt = std::thread::hardware_concurrency();
+            if (nt == 0) nt = 4;
+            nt = std::min<unsigned>(nt, 32u);
+            nt = std::min<unsigned>(nt, M);
+            auto part = [&](uint32_t i0, uint32_t i1) {
+                for (uint32_t i = i0; i < i1; ++i) {
+                    const float * ar  = &af[(size_t) i * K];
+                    float *       out = &ref[(size_t) i * N];
+                    for (uint32_t j = 0; j < N; ++j) {
+                        const float * br  = &bf[(size_t) j * K];
+                        float         acc = 0.0f;
+                        for (uint32_t k = 0; k < K; ++k) acc += ar[k] * br[k];
+                        out[j] = acc;
+                    }
+                }
+            };
+            std::vector<std::thread> th;
+            th.reserve(nt);
+            for (unsigned t = 0; t < nt; ++t) {
+                const uint32_t i0 = (uint32_t) ((uint64_t) M * t / nt);
+                const uint32_t i1 = (uint32_t) ((uint64_t) M * (t + 1) / nt);
+                th.emplace_back(part, i0, i1);
+            }
+            for (auto & x : th) x.join();
+            if (h650_ffn) {
+                printf("[MCARR] h650 reference done (%u threads over %u rows)\n", nt, M);
+            } else {
+                printf("[MCARR] fp8 reference done (%u threads over %u rows)\n", nt, M);
+            }
+        } else {
+            for (uint32_t i = 0; i < M; ++i) {
+                for (uint32_t j = 0; j < N; ++j) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += dec_ab(a_buf.data(), a_phys(i, k)) *
+                               dec_ab(b_buf.data(), b_phys(j, k));
+                    }
+                    ref[(size_t) i * N + j] = acc;
+                }
+            }
+        }
+    } else {
+        printf("[MCARR] host reference SKIPPED (GAUDI_MMEMAT_SKIP_REF=1): timing-only arm\n");
     }
 
     // ---- 3. the production FW FIRST (h289/h295's order) --------------------
@@ -20654,8 +20818,12 @@ int rung_mme_scal_carrier() {
     const ggml::gaudi::mme::desc_dtype dt =
         fp8 ? mme_fp8::desc_dtype_for(dt_sel.dt, c_dt)
             : (bf16 ? ggml::gaudi::mme::desc_dtype::bf16 : ggml::gaudi::mme::desc_dtype::fp16);
-    if (!ggml::gaudi::mme::plan_fp16_abt_pair(shape, reg_dev + RECIPE_OFF, 0x820, nullptr, 0, &plan, &err,
-                                             dt)) {
+    const bool planned = sense_ab
+                             ? ggml::gaudi::mme::plan_fp16_ab_pair(shape, reg_dev + RECIPE_OFF, 0x820, nullptr, 0,
+                                                                    &plan, &err, dt)
+                             : ggml::gaudi::mme::plan_fp16_abt_pair(shape, reg_dev + RECIPE_OFF, 0x820, nullptr, 0,
+                                                                     &plan, &err, dt);
+    if (!planned) {
         printf("[MCARR FAIL] descriptor plan: %s — no submit made\n", err.c_str());
         return finish(1);
     }
@@ -21161,8 +21329,10 @@ int rung_mme_scal_carrier() {
     // h627.27: how many completion credits did N dispatches actually produce,
     // and WHEN? Probe forward one target at a time and time each arrival. With
     // the release after the last dispatch, the second credit is the only
-    // evidence that reps 1..N-1 ran at all.
-    if (lrc == 0) {
+    // evidence that reps 1..N-1 ran at all. h1402: skipped in timing-only mode
+    // (GAUDI_MMEMAT_SKIP_REF=1), where the 2 s miss on the next credit is dead
+    // time.
+    if (lrc == 0 && !skip_ref) {
         for (uint32_t k = 1; k <= 8u; ++k) {
             const auto t1  = std::chrono::steady_clock::now();
             const bool got = cg_wait(cg, target + k, 2000000) == 0;
@@ -21191,6 +21361,19 @@ int rung_mme_scal_carrier() {
         printf(" %s=0x%08x", ww[i].name, after[i]);
     }
     printf("\n");
+
+    // h1402: timing-only arm (GAUDI_MMEMAT_SKIP_REF=1): no host reference, no
+    // C read-back, no compare. The wall is the same engine-only cg_wait interval
+    // the full arm reports; per_op_us = wall / GAUDI_MCARR_REPS.
+    if (skip_ref) {
+        const double gflop  = 2.0 * (double) M * (double) N * (double) K * 1e-9;
+        const double tflops = wall > 0 ? gflop / ((double) wall * 1e-6) / 1000.0 : 0.0;
+        printf("[MCARR TIMING] sense=%s M=%u N=%u K=%u %s fill=%s reps=%u wall %llu us per_op_us %.3f "
+               "| %.3f GFLOP -> %.2f TFLOPS (skip_ref; cg_wait %d)\n",
+               sense_ab ? "ab" : "abt", M, N, K, dt_desc, mme_fp8::fp8_fill_mode_name(fill_mode), reps,
+               wall, (double) wall / (double) reps, gflop, tflops, lw);
+        return finish((lrc == 0 && lw == 0) ? 0 : 1);
+    }
 
     // ---- 9. C read back BY PDMA (d2h) and compared -------------------------
     // §11.123.2: an HBM pool buffer has no CPU mapping on Gaudi2, and the KMD's
@@ -21361,6 +21544,11 @@ int rung_mme_scal_carrier() {
         }
     }
     size_t sentinel = 0, nan_out = 0, exact = 0, wrong = 0;
+    // h1402: fp8 class accounting (NaN / +/-inf / finite) and finite-mismatch
+    // count, independent of the NMSE metric (which goes NaN/inf on inf/NaN).
+    size_t inf_out = 0, posinf_out = 0, neginf_out = 0, ref_nan = 0, ref_inf = 0;
+    size_t class_bad = 0, fin_mis = 0;
+    double max_got = 0.0;
     double se = 0.0, ss = 0.0, max_abs = 0.0, max_ref = 0.0;
     for (size_t i = 0; i < c_elems; ++i) {
         const uint32_t gw = read_c_word(got, i);
@@ -21376,6 +21564,35 @@ int rung_mme_scal_carrier() {
             ++exact;
         } else if (!std::isnan(g)) {
             ++wrong;
+        }
+        if (fp8) {
+            const bool g_nan = std::isnan(g), r_nan = std::isnan(r);
+            const bool g_inf = std::isinf(g), r_inf = std::isinf(r);
+            if (g_inf) {
+                ++inf_out;
+                if (g > 0.0f) {
+                    ++posinf_out;
+                } else {
+                    ++neginf_out;
+                }
+            } else if (!g_nan) {
+                max_got = std::max(max_got, (double) std::fabs((double) g));
+            }
+            if (r_nan) {
+                ++ref_nan;
+            }
+            if (r_inf) {
+                ++ref_inf;
+            }
+            if (g_nan != r_nan) {
+                ++class_bad;
+            } else if (g_inf || r_inf) {
+                if (!(g_inf && r_inf && ((g < 0.0f) == (r < 0.0f)))) {
+                    ++class_bad;
+                }
+            } else if (!g_nan && !r_nan && gw != enc_c_word(r)) {
+                ++fin_mis;
+            }
         }
         const double d = (double) g - (double) r;
         se += d * d;
@@ -21395,6 +21612,59 @@ int rung_mme_scal_carrier() {
         printf("[MCARR] h650 SUMMARY shape %ux%ux%u | fill B %.2f GB/s (%llu us) | GEMM wall %llu us | "
                "exact %zu/%zu nmse %.3e | MME_CMD 0x%08x\n",
                M, N, K, h650_fill_gbs, h650_fill_us, wall, exact, c_elems, nmse, after[1]);
+    }
+    if (fp8) {
+        printf("[MCARR fp8] fill=%s C=%s sense=%s | nan %zu inf %zu (+%zu/-%zu) ref_nan %zu ref_inf %zu | "
+               "class_bad %zu finite_mismatch %zu max_abs_got %.9g max_abs_ref %.9g\n",
+               mme_fp8::fp8_fill_mode_name(fill_mode), mme_fp8::c_dtype_name(c_dt),
+               sense_ab ? "ab" : "abt", nan_out, inf_out, posinf_out, neginf_out, ref_nan, ref_inf,
+               class_bad, fin_mis, max_got, max_ref);
+        if (fill_mode == mme_fp8::fp8_fill_mode::exp15) {
+            auto c_at = [&](uint32_t i, uint32_t j) -> std::pair<uint32_t, float> {
+                const uint32_t w = read_c_word(got, (size_t) i * N + j);
+                return { w, dec_c_word(w) };
+            };
+            auto cls_of = [](float v) -> const char * {
+                if (std::isnan(v)) return "NaN";
+                if (std::isinf(v)) return v > 0.0f ? "+inf" : "-inf";
+                return "fin";
+            };
+            for (uint32_t r = 0; r < 8; ++r) {
+                const auto  sa = c_at(r, 9);  // A code alone x 1.0 (+ K-1)
+                const auto  sb = c_at(9, r);  // 1.0 x B code alone (+ K-1)
+                const auto  za = c_at(r, 8);  // A code x 0.0 (+ K-1)
+                const auto  zb = c_at(8, r);  // 0.0 x B code (+ K-1)
+                const float rf = mme_fp8::decode_fp8_143(exp15_codes[r]);
+                printf("[MCARR fp8 exp15] code 0x%02x ref=%s: A-solo C[%u][9]=%s[0x%08x] "
+                       "B-solo C[9][%u]=%s[0x%08x] A*0 C[%u][8]=%s[0x%08x] 0*B C[8][%u]=%s[0x%08x]\n",
+                       exp15_codes[r], cls_of(rf), r, cls_of(sa.second), sa.first, r, cls_of(sb.second),
+                       sb.first, r, cls_of(za.second), za.first, r, cls_of(zb.second), zb.first);
+            }
+            printf("[MCARR fp8 exp15] pair matrix C[row=A code][col=B code] (code*code + (K-1)):\n");
+            printf("[MCARR fp8 exp15]        ");
+            for (uint32_t j = 0; j < 8; ++j) {
+                printf("  B=0x%02x", exp15_codes[j]);
+            }
+            printf("\n");
+            for (uint32_t i = 0; i < 8; ++i) {
+                printf("[MCARR fp8 exp15] A=0x%02x:", exp15_codes[i]);
+                for (uint32_t j = 0; j < 8; ++j) {
+                    printf(" %8s", cls_of(c_at(i, j).second));
+                }
+                printf("\n");
+            }
+            const auto base = c_at(9, 9);
+            printf("[MCARR fp8 exp15] safe baseline C[9][9]=%.6g[0x%08x] (ref %u)\n", base.second,
+                   base.first, K);
+        }
+        if (fill_mode == mme_fp8::fp8_fill_mode::fullscale ||
+            fill_mode == mme_fp8::fp8_fill_mode::fullscale_div16 ||
+            fill_mode == mme_fp8::fp8_fill_mode::fullscale_div256) {
+            printf("[MCARR fp8 fullscale] mode=%s K=%u C=%s | max_abs_got %.9g max_abs_ref %.9g | "
+                   "nan %zu inf %zu (+%zu/-%zu) exact %zu wrong %zu sentinel %zu\n",
+                   mme_fp8::fp8_fill_mode_name(fill_mode), K, mme_fp8::c_dtype_name(c_dt), max_got,
+                   max_ref, nan_out, inf_out, posinf_out, neginf_out, exact, wrong, sentinel);
+        }
     }
 
     // h627.20: the two diagnostics that separate "the engine wrote nothing" from
@@ -21432,7 +21702,20 @@ int rung_mme_scal_carrier() {
     // reported as engine-admits-bf16 — the accuracy floor is the fp16 C store,
     // not the engine (gaudi-mme-c-store-fp32-only, h726/h737).
     const double nmse_thr = bf16 ? 1e-5 : 1e-4;
-    const bool pass = lrc == 0 && lw == 0 && covered > 0 && (ss == 0.0 || nmse <= nmse_thr);
+    bool pass;
+    if (fp8 && fill_mode == mme_fp8::fp8_fill_mode::exp15) {
+        // h1402: exp-15 codes must behave as inf/NaN; every output's class
+        // (NaN, +/-inf with sign, finite value) must match the host reference.
+        pass = lrc == 0 && lw == 0 && covered == c_elems && class_bad == 0 && wrong == 0;
+    } else if (fp8 && (fill_mode == mme_fp8::fp8_fill_mode::fullscale ||
+                       fill_mode == mme_fp8::fp8_fill_mode::fullscale_div16 ||
+                       fill_mode == mme_fp8::fp8_fill_mode::fullscale_div256)) {
+        // h1402: range arm. A C-dtype overflow to +/-inf is an observation, not
+        // an engine error; a NaN or a wrong finite value is a failure.
+        pass = lrc == 0 && lw == 0 && covered == c_elems && nan_out == 0 && fin_mis == 0;
+    } else {
+        pass = lrc == 0 && lw == 0 && covered > 0 && (ss == 0.0 || nmse <= nmse_thr);
+    }
     printf("[MCARR %s] coverage %zu/%zu wrong %zu nmse %.3e wall %llu us cg_wait %d\n",
            pass ? "PASS" : "FAIL", covered, c_elems, wrong, nmse, wall, lw);
     if (bf16) {
@@ -28933,6 +29216,608 @@ int rung_strip_store() {
     delete l;
     hlthunk_close(fd);
     printf("[STRIP %s]\n", all_ok ? "PASS" : "FAIL");
+    return all_ok ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// h1402 Item 2 — widen_scale_probe: the per-output-channel scale epilogue cost
+// on the MME C layout.  C {N, M} with N = output channels contiguous (dim0) and
+// M = tokens, element (n, m) at m*N + n; dst f32 {N, M} the same layout (the
+// desc_cast_f16_to_f32_strip convention).  Test-only probe ELFs under
+// kernels/tests/ (one body per ELF):
+//
+//   mme_epilogue_widen_{bf16,f32}    plain widen C -> f32 dst
+//   mme_epilogue_scale_{bf16,f32}    dst[n,m] = (C[n,m] * w_scale[n]) * x_scale
+//                                    (per-output-channel w_scale [N] f32, scalar
+//                                    x_scale {1} f32)
+//   mme_epilogue_sscale_{bf16,f32}   dst[n,m] = (C[n,m] * w_scale) * x_scale
+//                                    (both scales scalar)
+//   mme_epilogue_nop                 the zero reference: same launch geometry,
+//                                    no memory traffic (the launch floor)
+// The f16 C plain control is the SHIPPED ggml_cast_f16_to_f32 body with its
+// dense {64, N/64, M} view (default strides = the same m*N + n layout).
+//
+// A small shape (N=256, M=5) runs a value-exact check against the host
+// reference first, then every arm is timed (median us/run over warmup + runs).
+// Traffic = C bytes in + f32 dst bytes out (+ scale bytes: N*4+4 per-channel,
+// 8 scalar, 0 plain/zero).
+//
+// Knobs (rung-only, ad-hoc card diagnostics):
+//   GAUDI_WIDEN_RUNS    timed launches per (shape, dtype, arm) (default 10)
+//   GAUDI_WIDEN_WARMUP  warmup launches (default 3)
+//   GAUDI_WIDEN_SHAPES  comma list NxM (default "17408x512,5120x512")
+//   GAUDI_WIDEN_DTYPES  comma list f16|bf16|fp32 (default "f16,bf16,fp32")
+//   GAUDI_WIDEN_ARMS    comma list zero|plain|scaled|sscale (default all)
+// N % 128 == 0 (128-channel work item); every token value is a multiple of 128.
+// Card-only.
+enum epi_dtype { EPI_F16 = 0, EPI_BF16 = 1, EPI_F32 = 2 };
+enum epi_arm { EPI_ZERO = 0, EPI_PLAIN = 1, EPI_SCALED = 2, EPI_SSCALE = 3 };
+
+struct epi_shape {
+    uint32_t N, M;
+};
+
+static const char * epi_dtype_name(int dt) {
+    return dt == EPI_F16 ? "f16" : (dt == EPI_BF16 ? "bf16" : "fp32");
+}
+static const char * epi_arm_name(int arm) {
+    return arm == EPI_ZERO ? "zero" : (arm == EPI_PLAIN ? "plain" : (arm == EPI_SCALED ? "scaled" : "sscale"));
+}
+
+static uint32_t epi_f32_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+static float epi_bits_f32(uint32_t u) {
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+// The same deterministic fixtures as kernels/tests/epilogue_probe_test.cpp.
+static uint16_t epi_bf16_plain_bits(uint64_t i) {
+    static const uint16_t edge[16] = {
+        0x0000, 0x8000, 0x0001, 0x8001, 0x007F, 0x807F, 0x0080, 0x8080,
+        0x3F80, 0xBF80, 0x4000, 0xC000, 0x7F7F, 0xFF7F, 0x7F80, 0xFF80
+    };
+    if ((i & 7u) == 0u) {
+        return edge[(i >> 3) & 15u];
+    }
+    const uint32_t x    = (uint32_t) (i * 2654435761u) ^ 0x9E3779B9u;
+    const uint16_t sign = (uint16_t) ((x >> 16) & 0x8000u);
+    const uint16_t expo = (uint16_t) (((x >> 7) % 200u) + 16u);
+    return (uint16_t) (sign | (expo << 7) | (x & 0x7Fu));
+}
+static uint32_t epi_f32_plain_bits(uint64_t i) {
+    static const uint32_t edge[16] = {
+        0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u,
+        0x007FFFFFu, 0x807FFFFFu, 0x00800000u, 0x80800000u,
+        0x3F800000u, 0xBF800000u, 0x40400000u, 0xC0400000u,
+        0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u, 0xFF800000u
+    };
+    if ((i & 7u) == 0u) {
+        return edge[(i >> 3) & 15u];
+    }
+    const uint32_t x    = (uint32_t) (i * 2246822519u) ^ 0x85EBCA6Bu;
+    const uint32_t sign = ((x >> 15) & 1u) << 31;
+    const uint32_t expo = (((x >> 3) % 200u) + 16u) << 23;
+    return sign | expo | (x & 0x7FFFFFu);
+}
+static uint16_t epi_f16_plain_bits(uint64_t i) {
+    static const uint16_t edge[16] = {
+        0x0000, 0x8000, 0x0001, 0x8001, 0x03FF, 0x83FF, 0x0400, 0x8400,
+        0x3C00, 0xBC00, 0x4000, 0xC000, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00
+    };
+    if ((i & 7u) == 0u) {
+        return edge[(i >> 3) & 15u];
+    }
+    const uint32_t x    = (uint32_t) (i * 2654435761u) ^ 0x9E3779B9u;
+    const uint16_t sign = (uint16_t) ((x >> 16) & 0x8000u);
+    const uint16_t expo = (uint16_t) (((x >> 7) % 30u) + 1u);
+    return (uint16_t) (sign | (expo << 10) | (x & 0x3FFu));
+}
+static uint16_t epi_bf16_scaled_bits(uint64_t i) {
+    const uint32_t x    = (uint32_t) (i * 2654435761u) ^ 0xA5A5A5A5u;
+    const uint16_t sign = (uint16_t) ((x >> 16) & 0x8000u);
+    const uint16_t expo = (uint16_t) (((x >> 7) % 15u) + 120u);
+    return (uint16_t) (sign | (expo << 7) | (x & 0x7Fu));
+}
+static uint32_t epi_f32_scaled_bits(uint64_t i) {
+    const uint32_t x    = (uint32_t) (i * 2246822519u) ^ 0xC6BC2796u;
+    const uint32_t sign = ((x >> 15) & 1u) << 31;
+    const uint32_t expo = (((x >> 3) % 15u) + 120u) << 23;
+    return sign | expo | (x & 0x7FFFFFu);
+}
+static float epi_wscale_val(uint32_t n) {
+    const float mag = 0.25f + (float) (n % 13u) * 0.0625f;
+    return (n & 1u) ? -mag : mag;
+}
+static constexpr float EPI_XSCALE = -0.375f;
+
+static const char * epi_kernel_name(int dt, int arm) {
+    if (arm == EPI_ZERO) {
+        return "mme_epilogue_nop";
+    }
+    if (dt == EPI_F16) {
+        return "ggml_cast_f16_to_f32";
+    }
+    static const char * const k_bf16[3] = { "mme_epilogue_widen_bf16", "mme_epilogue_scale_bf16",
+                                            "mme_epilogue_sscale_bf16" };
+    static const char * const k_f32[3]  = { "mme_epilogue_widen_f32", "mme_epilogue_scale_f32",
+                                            "mme_epilogue_sscale_f32" };
+    const int ai = arm == EPI_PLAIN ? 0 : (arm == EPI_SCALED ? 1 : 2);
+    return dt == EPI_BF16 ? k_bf16[ai] : k_f32[ai];
+}
+
+static gaudi_launch_desc epi_make_desc(const char * kernel, int dt, int arm, uint32_t N, uint32_t M,
+                                       uint64_t c_va, uint64_t ws_va, uint64_t xs_va, uint64_t dst_va) {
+    gaudi_launch_desc d = {};
+    d.kernel_name       = kernel;
+    d.n_tok             = M;
+    d.parts_hint        = 24;
+    if (arm == EPI_ZERO) {
+        d.index_space[0]          = N / 128u;
+        d.index_space[1]          = M;
+        d.n_inputs                = 1;
+        d.n_outputs               = 1;
+        d.tensors[0].device_addr  = c_va;
+        d.tensors[0].dims[0]      = N;
+        d.tensors[0].dims[1]      = M;
+        d.tensors[0].element_size = 4;
+        d.tensors[1].device_addr  = dst_va;
+        d.tensors[1].dims[0]      = N;
+        d.tensors[1].dims[1]      = M;
+        d.tensors[1].element_size = 4;
+        return d;
+    }
+    if (dt == EPI_F16) {
+        // the shipped ggml_cast_f16_to_f32 dense {64, N/64, M} view: default
+        // strides give (i0, i1, i2) at i2*N + i1*64 + i0 = m*N + n.
+        const uint32_t nb         = N / 64u;
+        d.index_space[0]          = nb;
+        d.index_space[1]          = M;
+        d.n_inputs                = 1;
+        d.n_outputs               = 1;
+        d.tensors[0].device_addr  = c_va;
+        d.tensors[0].dims[0]      = 64;
+        d.tensors[0].dims[1]      = nb;
+        d.tensors[0].dims[2]      = M;
+        d.tensors[0].element_size = 2;
+        d.tensors[1].device_addr  = dst_va;
+        d.tensors[1].dims[0]      = 64;
+        d.tensors[1].dims[1]      = nb;
+        d.tensors[1].dims[2]      = M;
+        d.tensors[1].element_size = 4;
+        return d;
+    }
+    d.index_space[0]          = N / 128u;
+    d.index_space[1]          = M;
+    const uint32_t c_es       = dt == EPI_F32 ? 4u : 2u;
+    if (arm == EPI_PLAIN) {
+        d.n_inputs                = 1;
+        d.n_outputs               = 1;
+        d.tensors[0].device_addr  = c_va;
+        d.tensors[0].dims[0]      = N;
+        d.tensors[0].dims[1]      = M;
+        d.tensors[0].element_size = c_es;
+        d.tensors[1].device_addr  = dst_va;
+        d.tensors[1].dims[0]      = N;
+        d.tensors[1].dims[1]      = M;
+        d.tensors[1].element_size = 4;
+    } else {
+        const uint32_t ws_n       = arm == EPI_SSCALE ? 1u : N;
+        d.n_inputs                = 3;
+        d.n_outputs               = 1;
+        d.tensors[0].device_addr  = c_va;
+        d.tensors[0].dims[0]      = N;
+        d.tensors[0].dims[1]      = M;
+        d.tensors[0].element_size = c_es;
+        d.tensors[1].device_addr  = ws_va;
+        d.tensors[1].dims[0]      = ws_n;
+        d.tensors[1].element_size = 4;
+        d.tensors[2].device_addr  = xs_va;
+        d.tensors[2].dims[0]      = 1;
+        d.tensors[2].element_size = 4;
+        d.tensors[3].device_addr  = dst_va;
+        d.tensors[3].dims[0]      = N;
+        d.tensors[3].dims[1]      = M;
+        d.tensors[3].element_size = 4;
+    }
+    return d;
+}
+
+int rung_widen_scale_probe() {
+    const uint32_t runs = gemv_env_u32("GAUDI_WIDEN_RUNS", 10);
+    const uint32_t warm = gemv_env_u32("GAUDI_WIDEN_WARMUP", 3);
+    const char *   shapes_env = getenv("GAUDI_WIDEN_SHAPES");
+    const char *   dtypes_env = getenv("GAUDI_WIDEN_DTYPES");
+    const char *   arms_env   = getenv("GAUDI_WIDEN_ARMS");
+    if (runs == 0) {
+        printf("[WIDEN FAIL] runs=0\n");
+        return 1;
+    }
+
+    std::vector<epi_shape> shapes;
+    {
+        const std::string s = (shapes_env != nullptr && shapes_env[0] != '\0') ? shapes_env : "17408x512,5120x512";
+        size_t            pos = 0;
+        while (pos <= s.size()) {
+            const size_t c = s.find(',', pos);
+            const size_t e = c == std::string::npos ? s.size() : c;
+            const std::string tok = s.substr(pos, e - pos);
+            pos = e + 1;
+            if (tok.empty()) {
+                continue;
+            }
+            const size_t x = tok.find_first_of("xX");
+            if (x == std::string::npos || x == 0 || x + 1 >= tok.size()) {
+                printf("[WIDEN FAIL] GAUDI_WIDEN_SHAPES token \"%s\" is not NxM\n", tok.c_str());
+                return 1;
+            }
+            const std::string     ns = tok.substr(0, x);
+            const std::string     ms = tok.substr(x + 1);
+            char *                e1 = nullptr;
+            char *                e2 = nullptr;
+            const unsigned long   N  = strtoul(ns.c_str(), &e1, 10);
+            const unsigned long   M  = strtoul(ms.c_str(), &e2, 10);
+            if (e1 == nullptr || *e1 != '\0' || e2 == nullptr || *e2 != '\0' || N == 0 || M == 0 ||
+                (N % 128u) != 0) {
+                printf("[WIDEN FAIL] GAUDI_WIDEN_SHAPES token \"%s\" refused (need N>0, N %% 128 == 0, M>0)\n",
+                       tok.c_str());
+                return 1;
+            }
+            shapes.push_back({ (uint32_t) N, (uint32_t) M });
+        }
+        if (shapes.empty()) {
+            printf("[WIDEN FAIL] GAUDI_WIDEN_SHAPES selected no shapes\n");
+            return 1;
+        }
+    }
+
+    std::vector<int> dtypes;
+    {
+        const std::string s = (dtypes_env != nullptr && dtypes_env[0] != '\0') ? dtypes_env : "f16,bf16,fp32";
+        size_t            pos = 0;
+        while (pos <= s.size()) {
+            const size_t c = s.find(',', pos);
+            const size_t e = c == std::string::npos ? s.size() : c;
+            const std::string tok = s.substr(pos, e - pos);
+            pos = e + 1;
+            if (tok.empty()) {
+                continue;
+            }
+            if (tok == "f16") {
+                dtypes.push_back(EPI_F16);
+            } else if (tok == "bf16") {
+                dtypes.push_back(EPI_BF16);
+            } else if (tok == "fp32") {
+                dtypes.push_back(EPI_F32);
+            } else {
+                printf("[WIDEN FAIL] GAUDI_WIDEN_DTYPES token \"%s\" unsupported (valid: f16, bf16, fp32)\n",
+                       tok.c_str());
+                return 1;
+            }
+        }
+        if (dtypes.empty()) {
+            printf("[WIDEN FAIL] GAUDI_WIDEN_DTYPES selected no dtypes\n");
+            return 1;
+        }
+    }
+
+    std::vector<int> arms;
+    {
+        const std::string s = (arms_env != nullptr && arms_env[0] != '\0') ? arms_env : "zero,plain,scaled,sscale";
+        size_t            pos = 0;
+        while (pos <= s.size()) {
+            const size_t c = s.find(',', pos);
+            const size_t e = c == std::string::npos ? s.size() : c;
+            const std::string tok = s.substr(pos, e - pos);
+            pos = e + 1;
+            if (tok.empty()) {
+                continue;
+            }
+            if (tok == "zero") {
+                arms.push_back(EPI_ZERO);
+            } else if (tok == "plain") {
+                arms.push_back(EPI_PLAIN);
+            } else if (tok == "scaled") {
+                arms.push_back(EPI_SCALED);
+            } else if (tok == "sscale") {
+                arms.push_back(EPI_SSCALE);
+            } else {
+                printf("[WIDEN FAIL] GAUDI_WIDEN_ARMS token \"%s\" unsupported (valid: zero, plain, scaled, sscale)\n",
+                       tok.c_str());
+                return 1;
+            }
+        }
+        if (arms.empty()) {
+            printf("[WIDEN FAIL] GAUDI_WIDEN_ARMS selected no arms\n");
+            return 1;
+        }
+    }
+    auto has_arm = [&](int a) { return std::find(arms.begin(), arms.end(), a) != arms.end(); };
+
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[WIDEN FAIL] open\n");
+        return 1;
+    }
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
+    hlthunk_session & sess = gaudi_session_for_fd(fd);
+    if (!sess.ok()) {
+        printf("[WIDEN FAIL] session\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[WIDEN FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+
+    printf("[WIDEN INFO] zero = mme_epilogue_nop ELF launch with the same descriptor geometry "
+           "(index_space {N/128, M}, parts_hint 24): launcher+TPC launch floor, no memory traffic "
+           "(a host-only no-launch reference is 0.0 us)\n");
+    printf("[WIDEN INFO] layout src {N, M} dim0=N contiguous (MME C plane), dst f32 {N, M}, "
+           "w_scale {N} f32, x_scale {1} f32; runs=%u warmup=%u\n", runs, warm);
+
+    bool all_ok = true;
+
+    // ---- value-exact check on a small shape before any timing ----
+    {
+        const uint32_t VN = 256, VM = 5;
+        const size_t   vbytes = (size_t) VN * VM * 4u;
+        strip_dev_buf vc(fd, vbytes);
+        strip_dev_buf vd(fd, vbytes);
+        strip_dev_buf vws(fd, (size_t) VN * 4u);
+        strip_dev_buf vxs(fd, 4u);
+        if (!vc.ok() || !vd.ok() || !vws.ok() || !vxs.ok()) {
+            printf("[WIDEN FAIL] verify alloc\n");
+            delete l;
+            hlthunk_close(fd);
+            return 1;
+        }
+        const uint32_t xsb = epi_f32_bits(EPI_XSCALE);
+        std::vector<float> wsh(VN);
+        for (uint32_t n = 0; n < VN; n++) {
+            wsh[n] = epi_wscale_val(n);
+        }
+        bool vstaged = sess.copy_h2d_direct(vxs.va, &xsb, 4) &&
+                       sess.copy_h2d_direct(vws.va, wsh.data(), (size_t) VN * 4u);
+        if (!vstaged) {
+            printf("[WIDEN FAIL] verify scale staging\n");
+            all_ok = false;
+        }
+        if (all_ok && has_arm(EPI_ZERO)) {
+            std::vector<uint32_t> sent((size_t) VN * VM, 0xA5A5A5A5u), back((size_t) VN * VM, 0u);
+            if (!sess.copy_h2d_direct(vd.va, sent.data(), vbytes)) {
+                printf("[WIDEN FAIL] verify zero staging\n");
+                all_ok = false;
+            } else {
+                gaudi_launch_desc d =
+                    epi_make_desc("mme_epilogue_nop", EPI_F32, EPI_ZERO, VN, VM, vc.va, vws.va, vxs.va, vd.va);
+                if (l->launch(d) != 0 || !sram_read(fd, sess, vd.va, back.data(), vbytes)) {
+                    printf("[WIDEN FAIL] verify zero launch/readback\n");
+                    all_ok = false;
+                } else {
+                    uint64_t bad = 0;
+                    for (size_t i = 0; i < back.size(); i++) {
+                        if (back[i] != 0xA5A5A5A5u) {
+                            bad++;
+                        }
+                    }
+                    const bool ok = bad == 0;
+                    all_ok        = all_ok && ok;
+                    printf("[WIDEN VERIFY] dtype=none arm=zero N=%u M=%u: compared %llu sentinel words, "
+                           "mismatches %llu %s\n", VN, VM, (unsigned long long) back.size(),
+                           (unsigned long long) bad, ok ? "PASS" : "FAIL");
+                }
+            }
+        }
+        for (int dt : dtypes) {
+            for (int arm : arms) {
+                if (arm == EPI_ZERO) {
+                    continue;
+                }
+                if (dt == EPI_F16 && arm != EPI_PLAIN) {
+                    printf("[WIDEN SKIP] dtype=f16 arm=%s: no f16 probe body (shipped cast_f16_to_f32 plain "
+                           "widen only)\n", epi_arm_name(arm));
+                    continue;
+                }
+                const bool              scaled = arm != EPI_PLAIN;
+                std::vector<uint8_t>    cbuf(vbytes, 0);
+                std::vector<uint32_t>   want((size_t) VN * VM, 0u);
+                const uint32_t          ws_n = arm == EPI_SSCALE ? 1u : VN;
+                for (uint32_t m = 0; m < VM; m++) {
+                    for (uint32_t n = 0; n < VN; n++) {
+                        const uint64_t i = (uint64_t) m * VN + n;
+                        float          cval = 0.0f;
+                        if (dt == EPI_BF16) {
+                            const uint16_t bits = scaled ? epi_bf16_scaled_bits(i) : epi_bf16_plain_bits(i);
+                            memcpy(cbuf.data() + i * 2u, &bits, 2);
+                            cval = epi_bits_f32((uint32_t) bits << 16);
+                        } else if (dt == EPI_F32) {
+                            const uint32_t bits = scaled ? epi_f32_scaled_bits(i) : epi_f32_plain_bits(i);
+                            memcpy(cbuf.data() + i * 4u, &bits, 4);
+                            cval = epi_bits_f32(bits);
+                        } else {
+                            const uint16_t bits = epi_f16_plain_bits(i);
+                            memcpy(cbuf.data() + i * 2u, &bits, 2);
+                            cval = ggml_fp16_to_fp32((ggml_fp16_t) bits);
+                        }
+                        float r = cval;
+                        if (arm == EPI_SCALED) {
+                            r = (cval * epi_wscale_val(n % ws_n)) * EPI_XSCALE;
+                        } else if (arm == EPI_SSCALE) {
+                            r = (cval * epi_wscale_val(0)) * EPI_XSCALE;
+                        }
+                        want[i] = epi_f32_bits(r);
+                    }
+                }
+                std::vector<uint32_t> sent((size_t) VN * VM, 0xA5A5A5A5u);
+                if (!sess.copy_h2d_direct(vc.va, cbuf.data(), vbytes) ||
+                    !sess.copy_h2d_direct(vd.va, sent.data(), vbytes)) {
+                    printf("[WIDEN FAIL] verify staging dtype=%s arm=%s\n", epi_dtype_name(dt), epi_arm_name(arm));
+                    all_ok = false;
+                    continue;
+                }
+                const char *      kn = epi_kernel_name(dt, arm);
+                gaudi_launch_desc d  = epi_make_desc(kn, dt, arm, VN, VM, vc.va, vws.va, vxs.va, vd.va);
+                if (l->launch(d) != 0) {
+                    printf("[WIDEN FAIL] verify launch dtype=%s arm=%s kernel=%s\n", epi_dtype_name(dt),
+                           epi_arm_name(arm), kn);
+                    all_ok = false;
+                    continue;
+                }
+                std::vector<uint32_t> got((size_t) VN * VM, 0u);
+                if (!sram_read(fd, sess, vd.va, got.data(), vbytes)) {
+                    printf("[WIDEN FAIL] verify readback dtype=%s arm=%s\n", epi_dtype_name(dt), epi_arm_name(arm));
+                    all_ok = false;
+                    continue;
+                }
+                uint64_t bad = 0;
+                for (size_t i = 0; i < want.size(); i++) {
+                    if (got[i] != want[i]) {
+                        if (bad < 8) {
+                            printf("[WIDEN] verify mismatch dtype=%s arm=%s i=%zu got 0x%08x want 0x%08x\n",
+                                   epi_dtype_name(dt), epi_arm_name(arm), i, got[i], want[i]);
+                        }
+                        bad++;
+                    }
+                }
+                const bool ok = bad == 0;
+                all_ok        = all_ok && ok;
+                printf("[WIDEN VERIFY] dtype=%s arm=%s kernel=%s N=%u M=%u: compared %llu elements, "
+                       "mismatches %llu %s\n", epi_dtype_name(dt), epi_arm_name(arm), kn, VN, VM,
+                       (unsigned long long) want.size(), (unsigned long long) bad, ok ? "PASS" : "FAIL");
+            }
+        }
+    }
+
+    // ---- timing on the requested shapes ----
+    auto time_launch = [&](const gaudi_launch_desc & dd, double & med, double & lo, double & hi) -> bool {
+        for (uint32_t i = 0; i < warm; i++) {
+            if (l->launch(dd) != 0) {
+                return false;
+            }
+        }
+        std::vector<double> us;
+        us.reserve(runs);
+        for (uint32_t i = 0; i < runs; i++) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const int  rc = l->launch(dd);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (rc != 0) {
+                return false;
+            }
+            us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        std::sort(us.begin(), us.end());
+        med = us[us.size() / 2u];
+        lo  = us.front();
+        hi  = us.back();
+        return true;
+    };
+
+    for (const epi_shape & sh : shapes) {
+        const uint32_t N         = sh.N;
+        const uint32_t M         = sh.M;
+        const size_t   c_max     = (size_t) N * M * 4u;
+        const size_t   dst_bytes = (size_t) N * M * 4u;
+        strip_dev_buf c_buf(fd, c_max);
+        strip_dev_buf d_buf(fd, dst_bytes);
+        strip_dev_buf w_buf(fd, (size_t) N * 4u);
+        strip_dev_buf x_buf(fd, 4u);
+        if (!c_buf.ok() || !d_buf.ok() || !w_buf.ok() || !x_buf.ok()) {
+            printf("[WIDEN FAIL] perf alloc shape %ux%u\n", N, M);
+            all_ok = false;
+            break;
+        }
+        const uint32_t xsb = epi_f32_bits(EPI_XSCALE);
+        std::vector<float> wsh(N);
+        for (uint32_t n = 0; n < N; n++) {
+            wsh[n] = epi_wscale_val(n);
+        }
+        if (!sess.copy_h2d_direct(x_buf.va, &xsb, 4) ||
+            !sess.copy_h2d_direct(w_buf.va, wsh.data(), (size_t) N * 4u)) {
+            printf("[WIDEN FAIL] perf scale staging shape %ux%u\n", N, M);
+            all_ok = false;
+            continue;
+        }
+        if (has_arm(EPI_ZERO)) {
+            double            med = 0.0, lo = 0.0, hi = 0.0;
+            gaudi_launch_desc d =
+                epi_make_desc("mme_epilogue_nop", EPI_F32, EPI_ZERO, N, M, c_buf.va, w_buf.va, x_buf.va, d_buf.va);
+            if (!time_launch(d, med, lo, hi)) {
+                printf("[WIDEN FAIL] perf zero launch shape=%ux%u\n", N, M);
+                all_ok = false;
+            } else {
+                printf("[WIDEN PERF] shape=%ux%u dtype=none arm=zero kernel=mme_epilogue_nop median %.1f us/run "
+                       "(min %.1f max %.1f), traffic 0.00 MiB -> 0.0 GB/s (zero: nop launch floor, no traffic)\n",
+                       N, M, med, lo, hi);
+            }
+        }
+        for (int dt : dtypes) {
+            const uint32_t c_es    = dt == EPI_F32 ? 4u : 2u;
+            const size_t   c_bytes = (size_t) N * M * c_es;
+            std::vector<uint8_t> cbuf(c_bytes, 0);
+            for (uint32_t m = 0; m < M; m++) {
+                for (uint32_t n = 0; n < N; n++) {
+                    const uint64_t i = (uint64_t) m * N + n;
+                    if (dt == EPI_BF16) {
+                        const uint16_t bits = epi_bf16_scaled_bits(i);
+                        memcpy(cbuf.data() + i * 2u, &bits, 2);
+                    } else if (dt == EPI_F32) {
+                        const uint32_t bits = epi_f32_scaled_bits(i);
+                        memcpy(cbuf.data() + i * 4u, &bits, 4);
+                    } else {
+                        const uint16_t bits = epi_f16_plain_bits(i);
+                        memcpy(cbuf.data() + i * 2u, &bits, 2);
+                    }
+                }
+            }
+            if (!sess.copy_h2d_direct(c_buf.va, cbuf.data(), c_bytes)) {
+                printf("[WIDEN FAIL] perf source staging shape=%ux%u dtype=%s\n", N, M, epi_dtype_name(dt));
+                all_ok = false;
+                continue;
+            }
+            for (int arm : arms) {
+                if (arm == EPI_ZERO) {
+                    continue;
+                }
+                if (dt == EPI_F16 && arm != EPI_PLAIN) {
+                    continue;  // skipped (and named) in the verify stage
+                }
+                const char *      kn = epi_kernel_name(dt, arm);
+                gaudi_launch_desc d  = epi_make_desc(kn, dt, arm, N, M, c_buf.va, w_buf.va, x_buf.va, d_buf.va);
+                double            med = 0.0, lo = 0.0, hi = 0.0;
+                if (!time_launch(d, med, lo, hi)) {
+                    printf("[WIDEN FAIL] perf launch shape=%ux%u dtype=%s arm=%s kernel=%s\n", N, M,
+                           epi_dtype_name(dt), epi_arm_name(arm), kn);
+                    all_ok = false;
+                    continue;
+                }
+                const double in_b    = (double) c_bytes;
+                const double out_b   = (double) N * M * 4.0;
+                const double sc_b    = arm == EPI_SCALED ? (double) N * 4.0 + 4.0 : (arm == EPI_SSCALE ? 8.0 : 0.0);
+                const double traffic = in_b + out_b + sc_b;
+                const double gbps    = med > 0.0 ? traffic / (med * 1e-6) / 1e9 : 0.0;
+                printf("[WIDEN PERF] shape=%ux%u dtype=%s arm=%s kernel=%s median %.1f us/run "
+                       "(min %.1f max %.1f), traffic %.2f MiB (in %.2f + out %.2f + scale %.2f) -> %.1f GB/s\n",
+                       N, M, epi_dtype_name(dt), epi_arm_name(arm), kn, med, lo, hi,
+                       traffic / (1024.0 * 1024.0), in_b / (1024.0 * 1024.0), out_b / (1024.0 * 1024.0),
+                       sc_b / (1024.0 * 1024.0), gbps);
+            }
+        }
+    }
+
+    l->debug_dump();
+    delete l;
+    hlthunk_close(fd);
+    printf("[WIDEN %s]\n", all_ok ? "PASS" : "FAIL");
     return all_ok ? 0 : 1;
 }
 
@@ -41959,6 +42844,8 @@ int main(int argc, char ** argv) {
         rc = rung_dequant_q4_0_f16_blk128();
     } else if (rung == "strip_store") {
         rc = rung_strip_store();
+    } else if (rung == "widen_scale_probe") {
+        rc = rung_widen_scale_probe();
     } else if (rung == "mme2") {
         rc = rung_mme2();
     } else if (rung == "kxn_strip") {

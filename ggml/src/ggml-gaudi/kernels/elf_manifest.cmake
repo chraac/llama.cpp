@@ -340,6 +340,18 @@ set(ELF_MANIFEST_ROWS
     # loaded by name from the mme_chain rung (the h572 probe `ls kernels/
     # mme_chain_gaudi2.o`); no glue blob, no sim test by design.
     "mme_chain|1|0|-||-1||||1"
+    # h1402 Item 2: the per-output-channel scale epilogue cost probes (bodies
+    # under kernels/tests/, shared tests/mme_epilogue_probe.h). Card-only,
+    # loaded by name from the widen_scale_probe rung; no glue blob, no dispatch.
+    # The sim twin (kernels/tests/epilogue_probe_test.cpp) reads each ELF
+    # directly by path, the dequant_q4_0_f16_blk128 pattern.
+    "mme_epilogue_nop|1|0|-|epilogue_probe|-1||||1"
+    "mme_epilogue_scale_bf16|1|0|-|epilogue_probe|-1||||1"
+    "mme_epilogue_scale_f32|1|0|-|epilogue_probe|-1||||1"
+    "mme_epilogue_sscale_bf16|1|0|-|epilogue_probe|-1||||1"
+    "mme_epilogue_sscale_f32|1|0|-|epilogue_probe|-1||||1"
+    "mme_epilogue_widen_bf16|1|0|-|epilogue_probe|-1||||1"
+    "mme_epilogue_widen_f32|1|0|-|epilogue_probe|-1||||1"
     "mul_f32|1|1|generic|mul_f32|11|ggml_mul_f32_gaudi2|instantiate_mul_f32||1"
     "pad_probe|1|0|-||-1||||1"
     "quantize_q8_1|1|1|generic|quantize_q8_1|7|ggml_quantize_q8_1_gaudi2|instantiate_quantize_q8_1||1"

@@ -176,6 +176,71 @@ inline c_dtype_parse_result parse_fp8_c(const char * text) {
     return r;
 }
 
+// GAUDI_MMEMAT_FP8_MODE (h1402): the input code pattern for the fp8_143 rung
+// arms. nullptr/""/"default" is the pre-h1402 fill (0.5f * mme_lcg encoded),
+// byte-identical to today. `safe` is uniform over the 240 finite codes (e < 15,
+// both signs, subnormals, zero, +/-240); `exp15` plants the eight exponent-15
+// codes; `fullscale` fills +/-240 (and the div16 / div256 scale-down arms).
+// Anything else is refused with a named error.
+enum class fp8_fill_mode { default_fill, safe, exp15, fullscale, fullscale_div16, fullscale_div256 };
+
+inline const char * fp8_fill_mode_name(fp8_fill_mode m) {
+    switch (m) {
+        case fp8_fill_mode::default_fill:     return "default";
+        case fp8_fill_mode::safe:             return "safe";
+        case fp8_fill_mode::exp15:            return "exp15";
+        case fp8_fill_mode::fullscale:        return "fullscale";
+        case fp8_fill_mode::fullscale_div16:  return "fullscale_div16";
+        case fp8_fill_mode::fullscale_div256: return "fullscale_div256";
+    }
+    return "unknown";
+}
+
+struct fp8_mode_parse_result {
+    bool           ok   = false;
+    fp8_fill_mode  mode = fp8_fill_mode::default_fill;
+    std::string    error;
+};
+
+inline fp8_mode_parse_result parse_fp8_mode(const char * text) {
+    fp8_mode_parse_result r;
+    if (text == nullptr || text[0] == '\0' || ascii_ieq(text, "default")) {
+        r.ok   = true;
+        r.mode = fp8_fill_mode::default_fill;
+        return r;
+    }
+    if (ascii_ieq(text, "safe")) {
+        r.ok   = true;
+        r.mode = fp8_fill_mode::safe;
+        return r;
+    }
+    if (ascii_ieq(text, "exp15")) {
+        r.ok   = true;
+        r.mode = fp8_fill_mode::exp15;
+        return r;
+    }
+    if (ascii_ieq(text, "fullscale")) {
+        r.ok   = true;
+        r.mode = fp8_fill_mode::fullscale;
+        return r;
+    }
+    if (ascii_ieq(text, "fullscale_div16")) {
+        r.ok   = true;
+        r.mode = fp8_fill_mode::fullscale_div16;
+        return r;
+    }
+    if (ascii_ieq(text, "fullscale_div256")) {
+        r.ok   = true;
+        r.mode = fp8_fill_mode::fullscale_div256;
+        return r;
+    }
+    r.ok   = false;
+    r.mode = fp8_fill_mode::default_fill;
+    r.error = std::string("GAUDI_MMEMAT_FP8_MODE=\"") + text +
+              "\" unsupported (valid: default, safe, exp15, fullscale, fullscale_div16, fullscale_div256)";
+    return r;
+}
+
 inline size_t ab_elem_bytes(mme_dt dt) {
     return dt == mme_dt::fp8_143 ? 1u : 2u;
 }
